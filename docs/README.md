@@ -12,6 +12,7 @@ Andromeda 的目标是探索一个以 AI agent 为核心、覆盖尽可能广泛
 - [目标架构](./v0.2/02-target-architecture.md)
 - [平台版本与打包](./v0.2/03-platforms-and-packaging.md)
 - [改版路线图](./v0.2/04-roadmap.md)
+- [开发文档：模块拆分、共享约定与交接](./v0.2/dev/README.md)
 
 以下各节是 v0.1 的文档，在改版决策确认前保持原样。
 

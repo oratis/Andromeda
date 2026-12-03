@@ -1,0 +1,657 @@
+# T07 · 环境探测与姿态（`andromeda-env`）
+
+> 所属：技术模块。里程碑：M1 Linux；M3 macOS guest 的宿主事实接入（与 T14）；M4 FreeBSD、Android（实现见 T15、T16）。
+> 先读：[00 共享约定](./00-conventions.md)、[T01](./T01-core-contracts.md) §4.9–§4.10、[T06](./T06-executor.md) §4.3.3、§4.9、§4.11、[T04](./T04-daemon.md) §4.2–§4.3、[目标架构 §8.2–§8.3](../02-target-architecture.md)。
+>
+> 陈述分级按 [00 §9.3](./00-conventions.md)：带路径的是**现状**；标“待核实”的是没有在本仓库核对过的第三方或内核行为；标“目标值”的是没有实测的预算；其余都是**设计**。每个探测信号另标可靠度（高 / 中 / 低），这是设计判断，不是测量结果。
+
+## 1. 目的与范围
+
+本模块回答“这台机器处于什么边界内、实际能施加哪些隔离”，产出 T01 的 `Posture`，供 T02 判定（`isolation_satisfied`、模板选择）、T03 信封签发（`posture_digest`）、T06 执行（个人数据挂载的隐藏）与 `andromeda doctor` 使用。范围：
+
+- 由 `andromeda-hardware` 演进：留什么、搬什么、弃什么；
+- Linux 上逐个信号的探测矩阵及其可靠度；
+- `EnvReport` 类型与纯函数的姿态判定算法；`DegradedReason.code` 的稳定注册表；
+- 操作员覆盖（调严免费、调松走 Ring 1 放宽）；
+- 何时重新评估、`posture.determined` 审计、姿态变化如何让信封失效；
+- `GET /v2/posture` 与 `andromeda doctor` 的姿态部分；
+- 平台 trait：Linux 实现，FreeBSD、Android、macOS guest 为桩。
+
+不负责：施加隔离（T06）、策略如何使用姿态（T02）、`doctor` 的渲染与非姿态类检查（T10、F06）。
+
+## 2. 依赖关系
+
+| 方向 | 模块 | 关系 |
+|---|---|---|
+| 依赖 | T01 | `Posture`、`PostureKind`、`MachineBoundary`、`PrincipalSeparation`、`EgressControl`、`SandboxFeature`、`DegradedReason`、`Posture::digest` |
+| 依赖 | T06 | 握手能力报告（T06 §4.3.3），由 `andromedad` 转成本模块的 `SandboxFacts`；本 crate **不依赖** `andromeda-executor` |
+| 依赖 | T04 | 部署配置 `[posture]`（Ring 0）；启动序列 |
+| 依赖 | T08 | `harness.toml` 的 `[posture]` 段（Ring 1，§4.7） |
+| 被依赖 | T02、T03、T04、T06、T10、F06 | 姿态的使用方 |
+
+外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）；`landlock`（只用其 ABI 版本查询，与 T06 同一版本）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
+
+## 3. 现状
+
+现状依据 `crates/andromeda-hardware`。v0.1 的探测面向实体机认证，v0.2 只保留其中与“边界与限额”有关的部分。
+
+| 现有内容 | 位置 | v0.2 处理 |
+|---|---|---|
+| 隐私规则：不采集序列号与稳定设备标识 | [`lib.rs`](../../../crates/andromeda-hardware/src/lib.rs) 3–5 行 | **保留**，扩展为 §4.12 的隐私规则 |
+| 按 `cfg(target_os)` 分派的 `probe_host` | [`probe/mod.rs`](../../../crates/andromeda-hardware/src/probe/mod.rs) 35–44 行 | **演进**为 `EnvProbe` trait（§4.11） |
+| `logical_cores` 用 `available_parallelism` | `probe/mod.rs` 46–48 行 | **保留**为交叉校验项 |
+| 读 DMI 的 `sys_vendor`、`product_name`、`board_name`、`bios_version` | [`probe/linux.rs`](../../../crates/andromeda-hardware/src/probe/linux.rs) 28–31 行 | **搬**：`sys_vendor`、`product_name`、`bios_vendor`（新增）用于判断 VM；`board_name`、`bios_version` 弃用 |
+| 内存取 `/proc/meminfo` 的 `MemTotal` | `probe/linux.rs` 61–66 行 | **修正**：容器里读到的是宿主内存而不是 cgroup 限额（[01 §5](../01-design-and-tech-review.md) T4）。改为 cgroup 链上限与 `MemTotal` 取小（§4.3.2） |
+| `/dev/kvm` 是否存在 | `probe/linux.rs` 45 行 | **保留**，只表示“存在”，不表示“可用” |
+| UEFI、Secure Boot、TPM 2.0 | `probe/linux.rs` 42–44、68–88 行 | **弃用**：HCM 认证专用，与姿态无关 |
+| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-hardware/src/probe/sysfs.rs) 35–118 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
+| 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–21 行 | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
+| 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 125–266 行 | **复用**为本模块的夹具测试（§6） |
+| macOS 主机探测（`sysctl`） | [`probe/macos.rs`](../../../crates/andromeda-hardware/src/probe/macos.rs) 50–60 行 | **弃用**：v0.2 不在 macOS 主机上直接运行 userland（[03 §3.3](../03-platforms-and-packaging.md)）；macOS guest 是 Linux |
+| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-hardware/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`model.rs`](../../../crates/andromeda-hardware/src/model.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
+| `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `model.rs` 69–104 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
+
+## 4. 设计
+
+### 4.1 源码布局与只读文件系统抽象
+
+```text
+crates/andromeda-env/src/
+├── lib.rs            EnvProbe、determine、re-export
+├── report.rs         EnvReport 及子结构（wire 与 golden）
+├── hostfs.rs         HostFs、RealFs、FixtureFs；SysQuery、RealSys、FixtureSys
+├── linux/{boundary,cgroup,kernel,mounts}.rs
+├── decide.rs         determine()：边界裁决、姿态判定、降级原因
+├── registry.rs       DegradedReason 码表与锁定测试
+├── overrides.rs      部署配置与 harness.toml 的 [posture]
+└── platform/{freebsd,android,macos_guest}.rs   桩
+```
+
+```rust
+pub trait HostFs: Send + Sync {
+    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String>;   // 有上限，防异常大文件
+    fn exists(&self, path: &Path) -> bool;
+    fn list(&self, path: &Path) -> io::Result<Vec<String>>;
+    fn kind(&self, path: &Path) -> Option<FileKind>;   // Regular | Dir | Symlink | CharDev{major, minor} | Other
+    fn owner_uid(&self, path: &Path) -> Option<u32>;
+}
+pub trait SysQuery: Send + Sync {
+    fn landlock_abi(&self) -> Option<u8>;              // 无特权的版本查询；ENOSYS/EOPNOTSUPP → None
+    fn euid(&self) -> u32;
+    fn available_parallelism(&self) -> Option<u32>;
+}
+pub struct RealFs;  pub struct RealSys;
+pub struct FixtureFs { root: PathBuf }                 // 绝对路径 /x 映射到 root/x；字符设备由 fixture.toml 声明
+pub struct FixtureSys { /* 由 fixture.toml 填入 */ }
+```
+
+**所有探测只读**：不 fork、不联网、不写任何文件、不需要特权。信号只取自 root 拥有的路径（`owner_uid == 0`，伪文件系统除外），工具进程能写的位置（工作区、`/tmp`）从不作为信号来源。
+
+### 4.2 `EnvReport`
+
+```rust
+pub struct EnvReport {
+    pub schema: u32,                         // 1
+    pub collected_at: DateTime<Utc>,
+    pub platform: Platform,                  // linux | freebsd | android
+    pub os: OsInfo,
+    pub boundary: BoundaryFinding,
+    pub resources: ResourceFinding,
+    pub kernel: KernelFinding,
+    pub sandbox: Option<SandboxFacts>,       // None = 特权助手未连接
+    pub harness_attestation: Option<IsolationAttestation>,   // T06 harness_attestation()
+    pub egress_proxy_running: bool,
+    pub mounts: Vec<MountFinding>,
+    pub identity: IdentityFinding,
+    pub notes: Vec<String>,                  // 读取失败、交叉校验不一致等，面向操作员
+}
+pub struct OsInfo { pub kernel_release: Option<String>, pub arch: String,
+                    pub distro: Option<String>, pub pid1_comm: Option<String> }
+pub enum Reliability { High, Medium, Low }
+pub enum Suggests { Container, Vm, BareMetal }
+pub struct Signal { pub id: String, pub observed: String /* ≤ 128 字符 */, pub suggests: Suggests, pub reliability: Reliability }
+pub struct BoundaryFinding { pub detected: MachineBoundary, pub signals: Vec<Signal> }
+pub enum LimitSource { CgroupV2, CgroupV1, Cpuset, Meminfo, OnlineCpus, Unknown }
+pub struct ResourceFinding {
+    pub cpu_online: Option<u32>, pub cpu_limit_millis: Option<u32>, pub cpu_source: LimitSource,
+    pub memory_total_bytes: Option<u64>, pub memory_limit_bytes: Option<u64>, pub memory_source: LimitSource,
+    pub cgroup: CgroupFinding,
+}
+pub struct CgroupFinding { pub version: CgroupVersion /* V2 | V1 | Hybrid | None */, pub path: Option<String>,
+                           pub chain: Vec<CgroupLevel> /* {path, memory_max, cpu_max, cpuset_cpus} */ }
+pub struct KernelFinding {
+    pub landlock_abi: Option<u8>, pub seccomp_mode: Option<u8>, pub seccomp_filters: Option<u32>,
+    pub no_new_privs: Option<bool>, pub yama_ptrace_scope: Option<u8>,
+    pub userns: UsernsFinding,               // max_user_namespaces、unprivileged_userns_clone、apparmor_restrict
+    pub kvm_present: bool,
+}
+pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCapabilities 转换
+    pub backend: String, pub uid_separation: bool, pub features: BTreeSet<SandboxFeature>,
+    pub landlock_abi: Option<u8>, pub cgroup_delegated: bool, pub egress_filter: bool,
+    pub caps: Vec<String>, pub selftest_failed: Vec<String>, pub namespaces: NamespaceFacts,
+}
+pub enum MountClass { Personal, Ours, System, Other }
+pub struct MountFinding { pub mount_point: PathBuf, pub fstype: String, pub root: String,
+                          pub class: MountClass, pub rule: String, pub reliability: Reliability }
+pub struct IdentityFinding { pub kernel_uid: u32, pub harness_uid: Option<u32>, pub tool_uid: Option<u32> }
+```
+
+`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。
+
+### 4.3 Linux 探测矩阵
+
+#### 4.3.1 边界信号
+
+| id | 读什么 | 指向 | 可靠度 | 说明 |
+|---|---|---|---|---|
+| `pid1_andromeda_init` | `/proc/1/comm` == `andromeda-init` | 容器 | 高 | 本项目的封装约定：`andromeda-init` 只用于容器形态（T04 §4.11） |
+| `dockerenv` | `/.dockerenv` 存在且属 root | 容器 | 高 | 仅 Docker |
+| `containerenv` | `/run/.containerenv` 存在且属 root | 容器 | 高 | Podman |
+| `k8s_serviceaccount` | `/var/run/secrets/kubernetes.io/serviceaccount` 是目录 | 容器 | 高 | 关闭了自动挂载的 Pod 上没有 |
+| `userns_mapped` | `/proc/self/uid_map` 不是 `0 0 4294967295` | 容器 | 中 | 也可能是裸机上的 user namespace 沙箱 |
+| `overlay_root` | `/proc/self/mountinfo` 中 `/` 的文件系统类型为 `overlay` 或 `fuse-overlayfs` | 容器 | 中 | Live 系统也用 overlay 根 |
+| `cgroupns_root` | `/proc/self/cgroup` 为 `0::/` 且 PID 1 不是 `systemd`/`init` | 容器 | 低 | 只作佐证 |
+| `host_channel_vsock` | 部署配置 `host_channel.kind = "vsock"` | VM | 高 | 封装声明：macOS guest（T04 §4.10） |
+| `dmi_vm_vendor` | `/sys/class/dmi/id/{sys_vendor,product_name,bios_vendor}` 匹配 VM 名单：`QEMU`、`KVM`、`VMware`、`VirtualBox`/`innotek`、`Xen`、`Microsoft Corporation`+`Virtual Machine`、`Amazon EC2`、`Google Compute Engine`、`SeaBIOS`、`EFI Development Kit II / OVMF`、`Apple Virtualization`（待核实） | VM | 高 | arm64 上常没有 DMI |
+| `xen_hypervisor` | `/sys/hypervisor/type` 存在 | VM | 高 | |
+| `virtio_bus` | `/sys/bus/virtio/devices` 非空 | VM | 中 | microVM 也有 |
+| `dt_virt` | `/proc/device-tree/compatible` 含 `linux,dummy-virt`，或存在 `/proc/device-tree/hypervisor` | VM | 中 | arm64 |
+| `cpuinfo_hypervisor` | x86 上 `/proc/cpuinfo` 的 `flags` 含 `hypervisor` | VM | 中 | 跑在 VM 上的容器同样为真，所以只在没有容器信号时采用 |
+| `dmi_physical` | x86 上 DMI 存在、不在 VM 名单、没有 `hypervisor` 标志与 virtio | 裸机 | 中 | |
+
+每个信号把 `observed` 记成原始值（截断到 128 字符），便于操作员判断。
+
+#### 4.3.2 CPU 与内存限额（v0.1 `/proc/meminfo` 问题的修正）
+
+```text
+读 /proc/self/cgroup：
+  只有一行 "0::<p>"              → v2
+  有 "0::<p>" 也有其他层级行      → hybrid（memory、cpu 按 v1 读）
+  没有 "0::"                      → v1；文件不存在 → None
+v2：mount = mountinfo 里 fstype 为 cgroup2 的挂载点（通常 /sys/fs/cgroup）；dir = mount + p
+    从 dir 逐级向上到 mount：
+      memory.max   "max" = 无限；数值取最小
+      cpu.max      "<quota> <period>"；"max" = 无限；quota × 1000 / period 取最小
+    cpuset.cpus.effective（只读 dir 这一级）→ CPU 个数
+v1：memory/memory.limit_in_bytes（≥ 2^62 视为无限）；cpu/cpu.cfs_quota_us（-1 无限）与 cpu.cfs_period_us
+memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项
+cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
+在线 CPU：/sys/devices/system/cpu/online 的区间（如 "0-1" → 2）
+```
+
+- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。
+- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额（待核实）；与 `ceil(cpu_limit_millis / 1000)` 不一致时写一条 `notes`，以本模块的结果为准。
+- 可靠度：v2 高；v1 中（hybrid 布局多样）；只有 `MemTotal` 时在容器里**不可信**，记 `memory_source = meminfo` 并加 `notes`。
+
+#### 4.3.3 内核特性
+
+| 字段 | 读什么 | 可靠度 |
+|---|---|---|
+| `landlock_abi` | `SysQuery::landlock_abi()`（`andromedad` 自己查询，不需特权）。助手的报告优先：那是在实际派生的进程里施加并自检过的结果（容器的 seccomp 配置可能让查询成功而施加失败） | 高 |
+| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`、`Seccomp_filters`、`NoNewPrivs` | 高（只说明当前状态；能否再装过滤器以助手自检为准） |
+| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope` | 高 |
+| `userns` | `/proc/sys/user/max_user_namespaces`（0 = 禁用）、`/proc/sys/kernel/unprivileged_userns_clone`（Debian 补丁）、`/proc/sys/kernel/apparmor_restrict_unprivileged_userns`（Ubuntu） | 中：容器的 seccomp 配置还可能拦 `unshare`；以助手的 `namespaces.user` 为准 |
+| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限） |
+| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、`/etc/os-release` 的 `PRETTY_NAME` | 高 |
+
+#### 4.3.4 助手事实
+
+来自 T06 握手（§4.3.3），由 `andromedad` 转成 `SandboxFacts`：`uid_separation`、`features`、`landlock.abi`、`cgroup.delegated`、`egress_filter.installed`、`caps.effective`、`selftest.*.failed`、`namespaces`。这是“实际能施加什么”的唯一权威来源：本模块自己读到的内核特性只用于助手缺席时的展示与 `notes`。
+
+#### 4.3.5 挂载与个人数据
+
+逐行解析 `/proc/self/mountinfo`（挂载点、文件系统类型、root 字段），按下表**自上而下取第一条命中**：
+
+| # | 条件 | 归类 | 可靠度 |
+|---|---|---|---|
+| M1 | 挂载点等于或位于部署配置 `[posture] personal_mounts` 中某项之下 | `Personal`（声明） | 高 |
+| M2 | 文件系统类型属于共享目录类：`virtiofs`、`9p`、`vboxsf`、`vmhgfs`、`fuse.vmhgfs-fuse`、`prl_fs`、`fakeowner`、`fuse.grpcfuse`、`fuse.sshfs`、`nfs`、`nfs4`、`cifs`、`smb3` | `Personal`（共享目录） | 高 |
+| M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL） | `Personal`（宿主家目录绑定） | 高 |
+| M4 | 挂载点为 `/`、`/proc`、`/sys`、`/dev`、`/run`、`/tmp` 及其下的伪文件系统，或类型属于 `proc sysfs tmpfs devtmpfs devpts mqueue cgroup cgroup2 overlay securityfs debugfs tracefs bpf hugetlbfs autofs`；或挂载点是 `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/run/secrets`、`/var/run/secrets/kubernetes.io/serviceaccount` | `System` | 高 |
+| M5 | 挂载点是 `ANDROMEDA_HOME` 或 `/workspace` | `Ours` | 高 |
+| M6 | 绑定挂载（root ≠ `/`），且 root 不以已知的容器卷目录开头（`/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/`） | `Personal`（未知来源的绑定） | 中 |
+| M7 | 其他（整盘、PVC 等，root 为 `/`） | `Other`，只报告 | — |
+
+- M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
+- M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
+- 局限：宿主 `/home` 是独立分区时 root 字段是 `/alice/code`，M3 漏判，会落到 M6（中）。最可靠的方式始终是在部署配置里声明。
+- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项不可被覆盖。
+
+### 4.4 边界裁决
+
+```text
+C_high = 容器类高可靠信号个数；C_med = 容器类中可靠信号个数；V_high、V_med 同理
+if C_high ≥ 1 or C_med ≥ 2           → Container        # 容器信号优先：VM 上的容器，边界是容器
+elif V_high ≥ 1 or V_med ≥ 2         → Vm
+elif 有 dmi_physical 且 arch ∈ {x86_64}  → None           # 裸机：没有外层边界
+else                                  → Unknown
+```
+
+Ring 1 的 `assume_boundary` 只在结果为 `Unknown` 时生效（§4.7）。`Jail`、`AppSandbox` 只由 FreeBSD、Android 的实现产生。
+
+### 4.5 姿态判定
+
+```rust
+/// 纯函数：相同输入相同输出；不读时钟（now 由调用方给）、不做 I/O。
+pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) -> PostureDecision;
+
+pub struct PostureConfig {
+    pub deploy: DeployPosture,     // personal_mounts: Vec<PathBuf>, force_personal: bool   （Ring 0，T04 §4.2）
+    pub harness: HarnessPosture,   // force_personal: bool, not_personal: Vec<PathBuf>, assume_boundary: Option<MachineBoundary>（Ring 1）
+    pub profile: DeployProfile,    // cli | gui
+}
+pub struct PostureDecision { pub posture: Posture, pub explain: Explain }
+pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
+```
+
+算法：
+
+```text
+boundary = report.boundary.detected
+if boundary == Unknown and cfg.harness.assume_boundary ∈ {Container, Vm}:
+    boundary = assume_boundary；overrides_applied += "assume_boundary"
+personal = §4.3.5 得出的 personal_mounts
+
+kind:
+  cfg.deploy.force_personal or cfg.harness.force_personal   → Personal（kind_reasons: forced_personal）
+  boundary ∉ {Container, Vm, Jail}                          → Personal（kind_reasons: no_provable_boundary）
+  personal 非空                                             → Personal（kind_reasons: personal_mounts_present）
+  否则                                                      → Disposable
+
+s = report.sandbox
+principal_separation = Full  当且仅当  s 存在 且 s.uid_separation
+                                       且 identity 中三个 UID 两两不同且都非 0
+                       否则 Degraded
+egress_control = Enforced    若 s 存在 且 s.egress_filter
+               = Cooperative 若 report.egress_proxy_running
+               = None        其他
+sandbox_backend  = s 存在 ? s.backend : "none"
+sandbox_features = s 存在 ? s.features : {}
+cpu_limit_millis、memory_limit_bytes = report.resources 的对应值
+degraded = §4.6 的规则逐条求值，按码排序
+determined_at = now
+```
+
+两点说明：
+
+- `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
+- 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
+
+### 4.6 `DegradedReason` 注册表
+
+码是稳定字符串，改名即破坏性变更；`message` 面向人、可本地化。新增码要改这张表与 `registry.rs` 的锁定测试。“级别”决定 `doctor` 的呈现（§4.10），不进 T01 的结构。
+
+| 码 | 级别 | 条件 | 影响 |
+|---|---|---|---|
+| `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
+| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false`，或三个 UID 不满足两两不同且非 0 | `principal_separation = degraded` |
+| `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
+| `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
+| `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
+| `personal_data_unhidden` | 安全 | `kind = personal`、`personal_mounts` 非空，且特征集合里没有 `PersonalDataHidden` | 个人数据对工具可见；T01 规则下 L2 不满足 |
+| `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
+| `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
+| `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
+| `boundary_unknown` | 安全 | 边界为 `unknown` 且未被 `assume_boundary` 覆盖 | 同上 |
+| `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
+| `single_uid_platform` | 安全 | 平台只能单 UID（Android，T16） | `principal_separation = degraded` |
+| `cgroup_not_delegated` | 资源 | 助手在线而 `cgroup_delegated = false` | 单次执行的内存与进程数退化为 rlimit（T06 §4.10.2） |
+| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB` | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
+| `landlock_abi_limited` | 提示 | Landlock 可用但 ABI < 6（没有信号与抽象 socket 作用域；< 4 时也没有网络规则） | 只提示 |
+
+### 4.7 操作员覆盖
+
+| 层 | 位置 | 键 | 方向 | 生效 |
+|---|---|---|---|---|
+| Ring 0 | `/etc/andromeda/andromedad.toml` `[posture]`（T04 §4.2） | `personal_mounts`（追加声明）、`force_kind = "personal"` | 只能调严 | root 修改后重启 `andromedad` |
+| Ring 1 | `harness.toml` `[posture]`（§10 #2） | `force_kind = "personal"` | 调严 | 变更管线自动放行（T02 §4.10 第 6 行） |
+| Ring 1 | 同上 | `not_personal`（把检测到的 M2/M3/M6 挂载声明为非个人数据） | 放宽 | Ring 1 `loosen`：经人控面带外确认（T02 §4.10 第 4、5 行） |
+| Ring 1 | 同上 | `assume_boundary = "container" \| "vm"`（仅当检测为 `unknown` 时生效） | 放宽 | 同上 |
+
+```toml
+# harness.toml
+[posture]
+force_kind = ""            # "" | "personal"
+not_personal = []          # 绝对路径；只能覆盖检测项，不能覆盖部署配置里的声明
+assume_boundary = ""       # "" | "container" | "vm"
+```
+
+方向判定（供 T08 计算 `ChangeClassification.direction`）：`force_kind` 由 `""` 改为 `"personal"` = 收紧，反之 = 放宽；`not_personal` 增加条目 = 放宽，删除 = 收紧；`assume_boundary` 由空改为有值 = 放宽，反之 = 收紧。与 T02 §4.10 “姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽”一致。
+
+`principal_separation`、`egress_control`、`sandbox_features`、限额是事实，**没有任何覆盖入口**。T10 §9 第 4 问（`setup` 里“选姿态”）的答案：`setup` 以 operator 身份提交一个把 `harness.toml` 的 `force_kind` 设为 `"personal"` 的变更，属于 Ring 1 收紧，自动生效，不需要新端点。
+
+### 4.8 重新评估、审计与信封失效
+
+| 触发 | 来源 | `trigger` |
+|---|---|---|
+| 启动：T04 第 7 步采集 `EnvReport`，第 11 步握手之后判定并写审计（§10 #1） | T04 | `startup` |
+| 助手连上、断开、推送 `capabilities_changed` | T06 | `helper_connected` / `helper_lost` / `helper_changed` |
+| 挂载表变化：对 `/proc/self/mountinfo` 做 `poll` 等 `POLLPRI`（待核实）；不支持时每 60 秒比对一次 | 本模块 | `mounts_changed` |
+| 周期复查 cgroup 限额（例如 Kubernetes 原地调整资源） | 每 300 秒 | `periodic` |
+| 代际激活且 `harness.toml` 的 `[posture]` 有变化 | T08 | `generation_activated` |
+| 宿主通道推送共享目录变化 | T14 | `host_shares_changed` |
+| LISA 重启（`harness_attestation` 可能变化） | T04 | `harness_restarted` |
+
+流程：`collect` → `determine` → 比较 `Posture::digest()`。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
+
+1. 原子替换 `Arc<Posture>`，写 `posture.determined`；
+2. T03：既有信封的 `posture_digest` 不再等于当前值，T02 第 0 步对它们给出 `envelope_stale`；T03 在下次载入会话时按新姿态与新模板重签（`kind` 变化时模板也会变，授权可能变窄）；
+3. 待确认事项：T02 §4.12 的确认摘要包含 `posture_digest`，旧批准对重新提交的调用不再适用（`approval_stale`），需要重新批准；
+4. T06：若 `personal_mounts` 新增了路径，按 T06 §4.14 终止全部工具执行并重启服务以重建沙箱；其他变化不影响正在运行的进程。
+
+`posture.determined` 的 `data`（`summary` 形如 `disposable · container · full · enforced`）：
+
+```json
+{"trigger":"mounts_changed","digest":"5b9e…","previous_digest":"0c47…",
+ "changed":["kind","personal_mounts","degraded"],
+ "posture":{ "…": "T01 Posture 的完整序列化，见 §4.9" },
+ "kind_reasons":["personal_mounts_present"],
+ "boundary_signals":["host_channel_vsock","virtio_bus"],
+ "overrides_applied":[],
+ "report_digest":"e1d2…"}
+```
+
+审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。
+
+### 4.9 `GET /v2/posture`
+
+允许全部主体（00 §4.3）；`report` 字段只对 `operator`、`host` 返回，其他主体省略。
+
+```json
+{
+  "posture": {
+    "kind": "disposable",
+    "boundary": "container",
+    "principal_separation": "full",
+    "egress_control": "enforced",
+    "sandbox_backend": "linux-landlock",
+    "sandbox_features": [{"feature":"uid_separation"},{"feature":"no_new_privs"},{"feature":"rlimits"},
+                         {"feature":"cgroup_limits"},{"feature":"landlock","abi":6},{"feature":"seccomp"},
+                         {"feature":"personal_data_hidden"}],
+    "personal_mounts": [],
+    "cpu_limit_millis": 2000,
+    "memory_limit_bytes": 6442450944,
+    "degraded": [],
+    "determined_at": "2026-12-03T15:00:02Z"
+  },
+  "digest": "5b9e0d4c…",
+  "explain": {
+    "kind_reasons": [],
+    "boundary_signals": [
+      {"id":"pid1_andromeda_init","observed":"andromeda-init","suggests":"container","reliability":"high"},
+      {"id":"dockerenv","observed":"/.dockerenv","suggests":"container","reliability":"high"},
+      {"id":"overlay_root","observed":"overlay","suggests":"container","reliability":"medium"}],
+    "overrides_applied": []
+  },
+  "report": { "schema": 1, "platform": "linux", "os": {"kernel_release":"6.12.48-amd64","arch":"x86_64","distro":"Debian GNU/Linux 13 (trixie)","pid1_comm":"andromeda-init"}, "…": "EnvReport 其余字段" }
+}
+```
+
+响应 DTO 有 golden 测试；`posture` 部分逐字节等于 T01 `Posture` 的序列化。示例数字只是示意。
+
+### 4.10 `andromeda doctor` 的姿态部分
+
+T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `posture.*` 检查。人读姿态块固定 6 行：
+
+| 行 | 内容 |
+|---|---|
+| `姿态` | `kind · 边界 boundary · 主体分离 principal_separation · 出网控制 egress_control` |
+| `边界依据` | 采信的信号（`id` 的中文说明 + 可靠度），最多 3 个；有覆盖时注明 |
+| `沙箱` | `sandbox_backend：特征列表` |
+| `限额` | `CPU <millis>m（来源）· 内存 <GiB>（来源；宿主 MemTotal 与之不同时附上）` |
+| `个人数据` | `personal_mounts` 或“无”；有时注明是否已对工具隐藏 |
+| `降级` | `degraded` 的码，或“无” |
+
+检查项（`name` 稳定，进入 `doctor --json` 的 `checks`）：
+
+| 检查 | 通过 | 警告 | 失败 |
+|---|---|---|---|
+| `posture.boundary` | `container`、`vm`、`jail` | — | `none`、`unknown`（命令执行会被拒绝） |
+| `posture.principal_separation` | `full` | — | `degraded` |
+| `posture.sandbox` | 有 `Landlock` 与 `Seccomp` | 只有 UID 分离、NNP、rlimit | `sandbox_backend = none` |
+| `posture.egress` | `enforced` | `cooperative` | `none` |
+| `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退） | — |
+| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于 | — |
+| `posture.personal_data` | 没有个人数据挂载，或已隐藏 | — | `personal_data_unhidden` |
+| `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
+
+**(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
+
+```console
+姿态       disposable · 边界 container · 主体分离 full · 出网控制 enforced
+边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）· overlay 根（中）
+沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden
+限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 31.3 GiB）
+个人数据   无
+降级       无
+姿态检查 8 项：8 通过
+```
+
+**(b) 受限的容器平台**（Docker 默认能力：有 `SETUID`/`SETGID`/`KILL`，没有 `NET_ADMIN`；cgroup 只读；宿主内核 6.1）：
+
+```console
+姿态       disposable · 边界 container · 主体分离 full · 出网控制 cooperative
+边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）
+沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、landlock(abi 2)、seccomp、personal_data_hidden
+限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）
+个人数据   无
+降级       egress_not_enforced、cgroup_not_delegated、landlock_abi_limited
+姿态检查 8 项：6 通过，2 警告
+  ! posture.egress：出网只是协作式。给容器加 CAP_NET_ADMIN 后重启可改为内核级强制
+  ! posture.limits：cgroup 未委派，单次执行的内存上限不生效（只有进程数的账户级上限）
+```
+
+对应 `doctor --json` 中的姿态检查：
+
+```json
+"checks":[
+  {"name":"posture.boundary","status":"pass","message":"container"},
+  {"name":"posture.principal_separation","status":"pass","message":"full"},
+  {"name":"posture.sandbox","status":"pass","message":"linux-landlock"},
+  {"name":"posture.egress","status":"warn","message":"egress_not_enforced"},
+  {"name":"posture.limits","status":"warn","message":"cgroup_not_delegated"},
+  {"name":"posture.resources","status":"pass","message":"2000m / 6.0 GiB"},
+  {"name":"posture.personal_data","status":"pass","message":"none"},
+  {"name":"posture.harness","status":"pass","message":"sandbox"}]
+```
+
+**(c) macOS guest，用户共享了一个目录**（Virtualization.framework VM、systemd、virtiofs 共享挂在 `/mnt/host/Projects`；挂载点约定待 T14 确定）：
+
+```console
+姿态       personal · 边界 vm · 主体分离 full · 出网控制 enforced
+边界依据   宿主通道 vsock（高，部署配置声明）· virtio 总线（中）
+沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden
+限额       CPU 2000m（在线 CPU）· 内存 5.8 GiB（MemTotal）
+个人数据   /mnt/host/Projects（virtiofs，共享目录）· 已对工具隐藏
+降级       无
+姿态检查 8 项：8 通过
+```
+
+(c) 里 `kind = personal` 不是降级而是事实，原因在 `explain.kind_reasons = ["personal_mounts_present"]`。工具执行因 `PersonalDataHidden` 仍满足 L2（T01 §4.9 规则 2）；要让 agent 访问共享目录，需要人批准或操作员直接授予（T02 §4.9 第 3 条）。
+
+### 4.11 平台 trait
+
+```rust
+pub trait EnvProbe: Send + Sync {
+    fn platform(&self) -> Platform;
+    /// 永不失败：读不到的字段为 None，原因写进 notes。
+    fn collect(&self, ctx: &ProbeContext<'_>) -> EnvReport;
+}
+pub struct ProbeContext<'a> {
+    pub fs: &'a dyn HostFs,
+    pub sys: &'a dyn SysQuery,
+    pub sandbox: Option<&'a SandboxFacts>,            // T06 握手转换而来
+    pub harness_attestation: Option<&'a IsolationAttestation>,
+    pub egress_proxy_running: bool,
+    pub host: Option<&'a HostFacts>,                  // macOS guest：宿主通道给出的共享目录（T14）
+    pub deploy: &'a DeployPosture,
+    pub accounts: &'a ResolvedAccounts,               // T04 启动第 2 步的结果
+    pub now: DateTime<Utc>,
+}
+pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
+```
+
+| 实现 | 状态 | 要点 |
+|---|---|---|
+| `LinuxProbe` | M1，本文 §4.3 | — |
+| `MacosGuestProbe` | 桩，M3 与 T14 | = `LinuxProbe` + `HostFacts`：宿主声明的共享目录（`{guest_path, host_label}`）按 M1 并入个人数据，`rule = "host_declared"`；`host_channel_vsock` 信号恒为高 |
+| `FreebsdProbe` | 桩，M4，T15 | 边界：`security.jail.jailed = 1` → `Jail`，`kern.vm_guest` ≠ `none` → `Vm`；限额：`rctl` 与 `hw.ncpu`、`hw.physmem`；沙箱事实来自 jail 后端 |
+| `AndroidProbe` | 桩，M4，T16 | 边界恒为 `AppSandbox`；`principal_separation = degraded`，附 `single_uid_platform`；出网至多 `cooperative` |
+
+`determine` 对所有平台相同；平台差异只在 `collect`。
+
+### 4.12 失败路径、性能、安全与隐私
+
+| 情况 | 行为 |
+|---|---|
+| 某个文件读不到、格式不认识 | 对应字段为 `None`，`notes` 记一条；不 panic，不中止采集 |
+| cgroup 文件给出非法值 | 当作“无限额”处理并记 `notes`，`memory_source` 回落到 `meminfo`，同时触发 `resources_below_minimum` 的检查 |
+| 助手未连接 | `sandbox = None` → `no_privileged_helper`；其余照常判定 |
+| `determine` | 全函数，任何输入都有结果 |
+
+- **性能（目标值）**：一次 `collect` ≤ 20 ms、读约 30 个小文件；`determine` ≤ 100 µs。空闲时没有轮询（挂载表用 `poll` 事件，cgroup 复查 300 秒一次）。
+- **安全**：探测不对抗操作员（root 可以伪造任何信号）；它要防的是工具进程影响结果，所以信号只来自 root 拥有的路径与伪文件系统，工具能写的位置从不参与判定。证明不了的一律从严：边界不明 → `personal`；来历不明的绑定 → 个人数据。
+- **隐私**：沿用 v0.1 的规则，不读 DMI 的 `product_serial`、`product_uuid`、`board_serial`、`chassis_serial`，不读 MAC 地址、主机名、机器 ID。`EnvReport` 只给 operator 与 host；审计只记摘要（§4.8）。
+
+## 5. 配置项
+
+| 项 | 位置 | 默认 |
+|---|---|---|
+| `personal_mounts`、`force_kind` | 部署配置 `[posture]`（T04 §4.2） | `[]`、`""` |
+| `host_channel.kind` | 部署配置（T04 §4.2），作为边界信号 | `none` |
+| `force_kind`、`not_personal`、`assume_boundary` | `harness.toml` `[posture]`（§4.7） | `""`、`[]`、`""` |
+
+检测名单（VM 厂商、共享目录文件系统类型、容器卷目录前缀）与阈值（2000m、5.5 GiB、复查周期）是编译期常量，不可配置。
+
+## 6. 测试计划
+
+夹具目录 `crates/andromeda-env/tests/fixtures/<名称>/`：
+
+```text
+<名称>/
+├── fixture.toml              非文件事实与期望结果（见下）
+├── proc/self/{cgroup,mountinfo,status,uid_map}  proc/1/comm  proc/meminfo  proc/cpuinfo
+├── proc/sys/kernel/{osrelease,yama/ptrace_scope}  proc/sys/user/max_user_namespaces
+├── sys/fs/cgroup/{memory.max,cpu.max,cpuset.cpus.effective}  sys/devices/system/cpu/online
+├── sys/class/dmi/id/{sys_vendor,product_name,bios_vendor}  sys/bus/virtio/devices/…
+├── etc/os-release
+└── .dockerenv | run/.containerenv | var/run/secrets/kubernetes.io/serviceaccount/   （按需）
+```
+
+```toml
+# fixture.toml
+landlock_abi = 2
+euid = 950
+char_devices = []                       # 例如 [{ path = "/dev/kvm", major = 10, minor = 232 }]
+egress_proxy_running = true
+harness_attestation_level = "sandbox"   # 省略 = LISA 未运行
+host_channel = "none"
+[helper]                                # 省略 = 助手未连接
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "landlock:2", "seccomp", "personal_data_hidden"]
+cgroup_delegated = false
+egress_filter = false
+selftest_failed = []
+[deploy]
+personal_mounts = []
+force_kind = ""
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+[expect]
+boundary = "container"
+kind = "disposable"
+principal_separation = "full"
+egress_control = "cooperative"
+sandbox_backend = "linux-landlock"
+degraded = ["cgroup_not_delegated", "egress_not_enforced", "landlock_abi_limited"]
+cpu_limit_millis = 2000
+memory_limit_bytes = 6442450944
+```
+
+测试对每个夹具运行 `LinuxProbe::collect` + `determine`，断言 `[expect]` 的每一项，并把 `EnvReport` 与 `Posture` 的序列化和 golden 比对。期望结果表：
+
+| 夹具 | 关键输入 | 边界 | 姿态 | 主体分离 | 出网 | 降级（码） |
+|---|---|---|---|---|---|---|
+| `docker-capable` | `.dockerenv`、overlay 根、cgroup v2 6 GiB / 2 核、助手：委派 + `pf` + ABI 6 | container | disposable | full | enforced | — |
+| `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited` |
+| `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable` |
+| `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`no_privileged_helper` |
+| `podman-rootless` | `.containerenv`、`uid_map` 映射；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
+| `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
+| `docker-bind-unknown` | `/data` 的 root 为 `/srv/data` | container | personal | full | enforced | — |
+| `docker-bind-unknown-waived` | 同上 + `not_personal = ["/data"]` | container | disposable | full | enforced | — |
+| `kvm-vm` | DMI `QEMU`、virtio、PID 1 systemd；助手全能力 | vm | disposable | full | enforced | — |
+| `macos-guest-share` | `host_channel = vsock`、virtio、`/mnt/host/Projects` 为 virtiofs | vm | personal | full | enforced | — |
+| `macos-guest-share-no-landlock` | 同上，助手特征无 `landlock`、无 `personal_data_hidden` | vm | personal | full | enforced | `landlock_unavailable`、`personal_data_unhidden` |
+| `container-on-vm` | `.dockerenv` + `hypervisor` 标志 + DMI `KVM` | container | disposable | full | enforced | — |
+| `bare-metal-x86` | DMI 物理厂商、无 `hypervisor`、无容器信号 | none | personal | full | enforced | `no_machine_boundary` |
+| `unknown-arm64` | 无 DMI、无设备树提示、无容器信号 | unknown | personal | full | enforced | `boundary_unknown` |
+| `unknown-arm64-assumed` | 同上 + `assume_boundary = "vm"` | vm | disposable | full | enforced | — |
+| `forced-personal` | `docker-capable` + 部署配置 `force_kind = "personal"` | container | personal | full | enforced | — |
+| `cgroup-v1` | v1 层级，`memory.limit_in_bytes` 4 GiB；助手未委派（T06 只在 v2 上委派） | container | disposable | full | enforced | `cgroup_not_delegated`、`resources_below_minimum` |
+| `meminfo-only` | 无 cgroup 文件，`MemTotal` 64 GiB；助手未委派 | container | disposable | full | enforced | `cgroup_not_delegated`（`memory_source = meminfo`，有 `notes`） |
+| `harness-unsandboxed` | `docker-capable` + `harness_attestation_level = "none"` | container | disposable | full | enforced | `harness_unsandboxed` |
+
+另有：
+
+| 类别 | 内容 |
+|---|---|
+| 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M1–M7 逐行；覆盖的方向判定 |
+| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载 |
+| Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
+| 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
+| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径（对 `HostFs` 的调用记录做检查） |
+
+对应验收门：G-P3、G-P4（平台的姿态报告正确）的 Linux 部分，以及 G-S1 的前提（姿态如实反映隔离）。
+
+## 7. 工作分解
+
+| 编号 | 内容 | 依赖 | 里程碑 | 估时 |
+|---|---|---|---|---|
+| T07-1 | crate 骨架；`HostFs`、`SysQuery`、`FixtureFs`；从 `andromeda-hardware` 迁出 `read_trimmed` 与夹具模式，其余随 T18 归档 | T18 | M1 | 1.5 人日 |
+| T07-2 | `EnvReport` 类型与 golden | T01-7 | M1 | 1 人日 |
+| T07-3 | 边界信号与裁决 | T07-1 | M1 | 2 人日 |
+| T07-4 | cgroup v2 / v1 限额 | T07-1 | M1 | 2 人日 |
+| T07-5 | 内核特性（Landlock ABI、seccomp 状态、userns、kvm、yama） | T07-1 | M1 | 1 人日 |
+| T07-6 | 挂载归类 M1–M7 | T07-1 | M1 | 1.5 人日 |
+| T07-7 | `determine`、`DegradedReason` 注册表与锁定测试 | T07-3 至 T07-6、T06-13 | M1 | 2 人日 |
+| T07-8 | 覆盖：部署配置与 `harness.toml` `[posture]`；方向判定交给 T08 | T07-7、T08-2 | M1（Ring 0）、M2（Ring 1） | 1 人日 |
+| T07-9 | 重新评估循环、挂载表监听、`posture.determined`、通知 T03 与 T06 | T07-7、T04-4 | M1 | 2 人日 |
+| T07-10 | `GET /v2/posture` 与主体视图 | T07-7、T04-3 | M1 | 1 人日 |
+| T07-11 | `doctor` 姿态块与 `posture.*` 检查（与 T10-6 联调） | T07-10 | M1 | 1 人日 |
+| T07-12 | 19 个夹具、期望表测试、真实环境 CI 检查 | T07-7、T17 | M1 | 3 人日 |
+| T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4 | 1 人日 |
+
+合计约 20 人日。
+
+## 8. 完成定义
+
+- §6 期望表的每个夹具通过；`DegradedReason` 码表与 `determine` 的属性测试进 CI；
+- 在默认 Docker 与 QEMU VM 中，`andromeda doctor` 的姿态块与实际一致（真实环境 CI）；
+- 姿态变化时只写一次 `posture.determined`，信封按 T02 第 0 步失效、T03 重签；新增个人数据挂载会触发 T06 重建沙箱；
+- 不采集序列号类信息（隐私测试）；`andromeda-hardware` 的 HCM 部分已随 T18 归档；
+- 没有 `unsafe`，clippy 无告警；本文档与代码一致。
+
+## 9. 未决问题
+
+1. **裸机与边界不明一律判为失败**。按本文，Linux 裸机部署永远不能执行命令（T01 规则 2 要求外层边界）；`assume_boundary` 只覆盖 `unknown`，不覆盖有证据的 `none`。若要支持裸机，需要放宽 T01 的规则或允许 Ring 0 声明，需架构师决定。
+2. **M6（来历不明的绑定挂载按个人数据）是否过严**。它让很多 Kubernetes `hostPath` 与 Docker 绑定挂载默认变成 `personal`，需要操作员显式放宽；反之则可能漏掉宿主个人目录。倾向保持从严。
+3. **`/proc/self/mountinfo` 的 `POLLPRI` 通知**与 tokio 的结合方式待核实；不可用时退回 60 秒轮询。
+4. **macOS guest 共享目录的挂载点约定**与 `HostFacts` 的消息格式由 T14 确定；在那之前 M2（virtiofs）已能识别，只是缺少宿主侧标签。
+5. **“6 GB”的门槛**按 5.5 GiB 判定是否合适，待 M0 在 6 GB VM 里实测 `MemTotal` 后校准。
+
+## 10. 对共享约定的修改建议
+
+| # | 涉及 | 建议 | 本文目前的写法 |
+|---|---|---|---|
+| 1 | T04 §4.3 | 启动第 7 步只采集 `EnvReport`；第 11 步握手后再 `determine` 并写 `posture.determined`，避免启动时写两次、信封立即失效（与 T06 §10 #8 同一条） | 按此写 |
+| 2 | T08 §4.3 | `harness.toml` 增加 `[posture]` 段（`force_kind`、`not_personal`、`assume_boundary`），归类为 `HarnessParam`，方向按 §4.7 | 按 §4.7 |
+| 3 | T02 §4.10 | 方向表里“姿态覆盖”一行细化为 §4.7 的三条（`not_personal` 增加、`assume_boundary` 设值均为放宽） | 按 §4.7 |
+| 4 | T01 §4.10 | 注明 `DegradedReason.code` 的注册表在 T07 §4.6；`MachineBoundary::None` 的含义是“无外层边界（裸机）” | — |
+| 5 | 00 §4.3 | `GET /v2/posture` 的说明补一句：`report` 字段只对 operator、host 返回 | 按 §4.9 |
+| 6 | T10 §4.6.2 | `doctor` 姿态块按 §4.10 的 6 行（在现有“姿态、沙箱、限额”三行之外增加“边界依据、个人数据、降级”），检查名用 `posture.*` | 按 §4.10 |
+| 7 | T01 §4.9 | `PersonalDataHidden` 的定义排除人明确授予的路径（与 T06 §10 #12 同一条） | 按 T06 §4.11 |
+

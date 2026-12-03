@@ -206,7 +206,7 @@ LISA 是 TypeScript 项目，运行在 Node ≥ 22.19 上，MIT 许可，npm 包
 
 ### 6.2 集成风险
 
-以下前六项我在 LISA 代码里亲自复核过，其余为调研结论。
+以下前六项与 L-R13 我在 LISA 代码里亲自复核过，其余为调研结论。L-R13 是在编写开发文档时发现的。
 
 | # | 风险 | 依据 | 对 Andromeda 的含义 |
 |---|---|---|---|
@@ -222,6 +222,7 @@ LISA 是 TypeScript 项目，运行在 Node ≥ 22.19 上，MIT 许可，npm 包
 | L-R10 | **没有 Android 与 BSD 的任何痕迹**；约 24 个文件按 `process.platform` 分支，macOS 专属能力多 | 调研结论 | Unix 版与 Android 版要在 LISA 侧补 CI 验证 |
 | L-R11 | **Improve 已应用的能力可能尚未被消费** | 调研时未找到 `improvements/active/` 的读取方（推断） | 在依赖它之前要先确认并补齐 |
 | L-R12 | **没有机器可读的 CLI 对话模式，也不是库** | `package.json` 无 `main`/`exports`（调研结论） | 集成只能走 HTTP/SSE 契约、MCP、插件，这三条路足够 |
+| L-R13 | **钩子失败时放行（fail-open）** | `src/hooks/runner.ts`：钩子经 `/bin/bash -lc` 运行（第 24 行）；默认 10 秒超时后发 SIGTERM（第 32 行）；被信号杀死时退出码按 0 处理（第 39 行）；PreToolUse **只有退出码恰好为 2 才阻断**（第 71 行） | 策略门钩子一旦超时、崩溃或以 2 以外的码退出，工具调用就绕过门控执行。不改 LISA 的缓解办法见 [T11](./dev/T11-lisa-integration.md)（`exec` 加绝对路径、捕获 SIGTERM 后以 2 退出、调大钩子超时、登录配置文件只读）；SIGKILL 无法捕获，彻底解决要靠上游改为 fail-closed |
 
 另外，Node 22 的 LTS 在 2027 年 4 月结束支持，LISA 的 `engines` 写的是 `>=22.19.0`，
 Andromeda 打包时应直接跟 Node 24 LTS。
