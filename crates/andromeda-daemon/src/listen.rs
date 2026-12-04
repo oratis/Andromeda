@@ -47,10 +47,15 @@ pub struct Identifier {
 /// other layer or handler runs.
 pub async fn identify_caller(
     State(identifier): State<Arc<Identifier>>,
-    ConnectInfo(UdsPeer(cred)): ConnectInfo<UdsPeer>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    // A listener without peer credentials (TCP, or no connect info at all) is
+    // identified with none, which the table maps to `principal_unknown`.
+    let cred = request
+        .extensions()
+        .get::<ConnectInfo<UdsPeer>>()
+        .and_then(|info| info.0.0);
     match identify(identifier.listener, cred.as_ref(), &identifier.accounts) {
         Ok(principal) => {
             request.extensions_mut().insert(Caller {

@@ -566,7 +566,7 @@ fn any_wider_kernel_entry_or_link_refuses_with_a_count() {
             .success()
     );
     mode(&fifo, 0o600);
-    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    let failure = check::state_volume(&home, &kernel, None).unwrap_err();
     assert!(
         failure
             .message
@@ -582,7 +582,7 @@ fn kernel_must_be_a_directory() {
     fs::create_dir(&home).unwrap();
     fs::write(&kernel, "").unwrap();
     mode(&kernel, 0o600);
-    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    let failure = check::state_volume(&home, &kernel, None).unwrap_err();
     assert_eq!(failure.code, "kernel_permissions");
     assert!(failure.message.ends_with("is not a directory"));
 }

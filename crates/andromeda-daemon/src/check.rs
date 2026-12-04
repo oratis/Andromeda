@@ -87,10 +87,11 @@ pub fn run(
     })
 }
 
-/// Ownership and permission checks of startup step 3: everything under
-/// `kernel/` belongs to the kernel account, directories are 0700 or stricter
-/// and files 0600 or stricter (00 §3.3). Symbolic links are refused because
-/// the kernel never creates them and they could redirect a private write.
+/// Ownership and permission checks of startup step 3: `kernel/` is a
+/// directory, everything under it belongs to the kernel account, directories
+/// are 0700 or stricter and files 0600 or stricter (00 §3.3). Symbolic links,
+/// FIFOs, sockets and devices are refused: the kernel never creates them, and
+/// a link could redirect a private write.
 ///
 /// # Errors
 /// `volume_owner` or `kernel_permissions`, naming the first offending entry

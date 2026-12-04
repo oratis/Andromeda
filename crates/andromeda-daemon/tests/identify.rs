@@ -496,3 +496,92 @@ async fn stale_sockets_are_replaced_and_live_ones_are_not() {
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
 }
+
+/// Reads users but fails on groups, like an unreadable `/etc/group`.
+struct NoGroups(MemDb);
+impl AccountDb for NoGroups {
+    fn users(&self) -> std::io::Result<Vec<User>> {
+        self.0.users()
+    }
+    fn groups(&self) -> std::io::Result<Vec<Group>> {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    }
+}
+
+#[test]
+fn an_unreadable_group_database_fails_closed_at_start_and_denies_at_run_time() {
+    // At start the "not an operator" check cannot be skipped.
+    let failure =
+        accounts::resolve(&Accounts::default(), Box::new(NoGroups(standard_db()))).unwrap_err();
+    assert_eq!(failure.code, "account_missing");
+    assert!(
+        failure
+            .message
+            .starts_with("cannot read the account database")
+    );
+    // At run time a read error means "not an operator".
+    let operators = OperatorGroup::new(OPERATORS, Box::new(NoGroups(standard_db())));
+    assert!(!operators.contains(1001));
+    assert!(operators.lookup(1001).is_err());
+}
+
+#[test]
+fn the_peer_gid_never_makes_an_operator() {
+    let a = resolved(&standard_db());
+    let as_group = PeerCred {
+        uid: 1003,
+        gid: OPERATORS,
+        pid: None,
+    };
+    assert_eq!(
+        identify(ListenerKind::Control, Some(&as_group), &a),
+        Err(IdentifyError::UnknownUid(1003))
+    );
+}
+
+#[test]
+fn a_duplicate_name_does_not_borrow_an_operators_membership() {
+    let db = standard_db();
+    // A second "alice" with another uid, listed after the real one.
+    db.users.lock().unwrap().push(user("alice", 1004, 1004));
+    let a = resolved(&db);
+    assert_eq!(
+        identify(ListenerKind::Control, Some(&cred(1001)), &a),
+        Ok(Principal::Operator)
+    );
+    assert_eq!(
+        identify(ListenerKind::Control, Some(&cred(1004)), &a),
+        Err(IdentifyError::UnknownUid(1004))
+    );
+}
+
+#[tokio::test]
+async fn a_request_without_connection_info_is_unknown_with_a_fixed_body() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let identifier = Arc::new(Identifier {
+        listener: ListenerKind::LegacyTcp,
+        accounts: Arc::new(resolved(&standard_db())),
+    });
+    let router =
+        Router::new()
+            .route("/whoami", get(whoami))
+            .layer(axum::middleware::from_fn_with_state(
+                identifier,
+                listen::identify_caller,
+            ));
+    let response = router
+        .oneshot(
+            axum::http::Request::get("/whoami")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        r#"{"error":"principal_unknown","message":"the caller could not be identified as an Andromeda principal"}"#
+    );
+}

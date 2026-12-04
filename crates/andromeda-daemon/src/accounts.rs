@@ -169,15 +169,24 @@ impl OperatorGroup {
         {
             return *member;
         }
+        // At run time an unreadable database means "not an operator".
         let member = self.lookup(uid).unwrap_or(false);
         cache.insert(uid, (now, member));
         member
     }
 
-    fn lookup(&self, uid: u32) -> std::io::Result<bool> {
+    /// Uncached membership. The UID's name must resolve back to the same UID,
+    /// so a duplicate entry with another account's name cannot borrow its groups.
+    ///
+    /// # Errors
+    /// The account database cannot be read.
+    pub fn lookup(&self, uid: u32) -> std::io::Result<bool> {
         let Some(user) = self.db.user_by_uid(uid)? else {
             return Ok(false);
         };
+        if self.db.user(&user.name)?.is_none_or(|u| u.uid != uid) {
+            return Ok(false);
+        }
         if user.gid == self.gid {
             return Ok(true);
         }
@@ -269,7 +278,9 @@ pub fn resolve(
     }
     let operators = OperatorGroup::new(operators.gid, db);
     for (account, field) in [(&harness, "harness"), (&tool, "tool"), (&kernel, "kernel")] {
-        if account.uid == 0 || operators.contains(account.uid) {
+        // Fail closed: this start-up check must not treat a read error as "no".
+        let member = operators.lookup(account.uid).map_err(|e| unreadable(&e))?;
+        if account.uid == 0 || member {
             return Err(StartupFailure::new(
                 Step::Accounts,
                 "tool_is_operator",
