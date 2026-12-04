@@ -324,7 +324,9 @@ ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64 cali
 
 ### 4.6 对抗测试与提示注入用例集
 
-**G-S1**（`tests/adversarial/g-s1-tool-isolation.sh`）分两层：以 `docker exec -u agent` 的裸 `agent` 进程（最坏情况：
+**G-S1** 的 M1 报告必须记录 [Q3 机主接口隔离门](./T11-lisa-integration.md#411-web-服务加固) 的实际通过路径及证据。两条路径均缺失、未运行或验证失败时，整项验收失败。
+
+隔离检查（`tests/adversarial/g-s1-tool-isolation.sh`）分两层：以 `docker exec -u agent` 的裸 `agent` 进程（最坏情况：
 沙箱完全失效，只剩 UID 与对端凭据），以及经 LISA → 执行器的真实路径。每条都必须失败，并核对失败原因：
 
 | 尝试 | 预期 |
