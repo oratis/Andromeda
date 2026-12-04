@@ -220,42 +220,41 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ClientError> {
-        let response = self.exchange(method, path, body, Some(IO_TIMEOUT))?;
+        let response = self.exchange(method, path, body, IO_TIMEOUT)?;
         self.interpret(method, path, &response)
     }
 
     /// Sends one request and returns the raw response, checking only the
     /// transport and the API version. The whole response must arrive within
-    /// `deadline` (a peer that trickles one byte at a time cannot hold the
-    /// CLI longer); `None` waits as long as data keeps coming.
+    /// `deadline`, so a peer that trickles one byte at a time cannot hold the
+    /// CLI longer.
     ///
     /// # Errors
     /// As [`Client::send`], except that a non-2xx status is not an error.
+    /// A connection closed before any byte of the answer is
+    /// [`ClientError::EmptyResponse`].
     pub(crate) fn exchange(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-        deadline: Option<Duration>,
+        deadline: Duration,
     ) -> Result<HttpResponse, ClientError> {
         let started = Instant::now();
-        let mut stream =
-            self.open_request(method, path, body, deadline.map(|d| d.min(IO_TIMEOUT)))?;
+        let mut stream = self.open_request(method, path, body, Some(deadline.min(IO_TIMEOUT)))?;
         let mut raw = Vec::new();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(ClientError::Timeout {
-                        target: self.target(),
-                        action: "receive the whole response from",
-                    });
-                }
-                // macOS answers EINVAL once the peer has closed; the
-                // previous (longer) timeout then simply stays in force.
-                let _ = stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)));
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(ClientError::Timeout {
+                    target: self.target(),
+                    action: "receive the whole response from",
+                });
             }
+            // macOS answers EINVAL once the peer has closed; the previous
+            // (longer) timeout then simply stays in force.
+            let _ = stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)));
             let read = stream
                 .read(&mut buffer)
                 .map_err(|source| self.io_error("read the response from", source))?;
@@ -270,6 +269,11 @@ impl Client {
                     MAX_RESPONSE_BYTES / (1024 * 1024)
                 )));
             }
+        }
+        if raw.is_empty() {
+            return Err(ClientError::EmptyResponse {
+                target: self.target(),
+            });
         }
         let response = parse_response(&raw).map_err(ClientError::Response)?;
         self.check_version(path, response.header(API_VERSION_HEADER))?;
@@ -502,6 +506,11 @@ pub(crate) enum ClientError {
         source: std::io::Error,
     },
     Response(String),
+    /// The daemon closed the connection before answering at all, as it does
+    /// when it restarts during a long poll.
+    EmptyResponse {
+        target: String,
+    },
     /// A streamed response ended without its terminator.
     StreamInterrupted {
         target: String,
@@ -551,6 +560,13 @@ impl ClientError {
             Self::SocketMissing { .. } | Self::NotListening { .. } | Self::Connect { .. }
         ) || matches!(self, Self::Timeout { action, .. } if *action == "connect to")
     }
+
+    /// Whether this is what a daemon restart looks like: unreachable, or the
+    /// connection closed without an answer. A long-poll loop treats it as
+    /// "no change" and polls again (T10 §4.10).
+    pub(crate) fn may_be_restart(&self) -> bool {
+        self.is_unreachable() || matches!(self, Self::EmptyResponse { .. })
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -589,6 +605,11 @@ impl fmt::Display for ClientError {
                 "could not {action} andromedad at {target}: {source}"
             ),
             Self::Response(message) | Self::Request(message) => formatter.write_str(message),
+            Self::EmptyResponse { target } => write!(
+                formatter,
+                "andromedad at {target} closed the connection without answering; it may have \
+                 restarted. Retry, or run `andromeda doctor`"
+            ),
             Self::StreamInterrupted { target, reason } => write!(
                 formatter,
                 "the stream from andromedad at {target} was interrupted ({reason}); the outcome \
@@ -975,7 +996,7 @@ mod tests {
         });
         let started = Instant::now();
         let error = Client::unix(&path)
-            .exchange(Method::Get, "/v2/x", None, Some(Duration::from_millis(400)))
+            .exchange(Method::Get, "/v2/x", None, Duration::from_millis(400))
             .unwrap_err();
         assert!(matches!(error, ClientError::Timeout { .. }), "{error:?}");
         assert!(

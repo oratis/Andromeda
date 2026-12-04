@@ -273,7 +273,7 @@ impl Client {
     ) -> Result<Value, ClientError> {
         let response = self
             .inner
-            .exchange(method, path, body, Some(client::IO_TIMEOUT))
+            .exchange(method, path, body, client::IO_TIMEOUT)
             .map_err(|error| self.translate(error))?;
         if response.status == 401 {
             return Err(ClientError::Unauthorized {
