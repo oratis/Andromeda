@@ -3,7 +3,7 @@
 > 所属：技术模块。里程碑：M0 对接验证，M1 实现，M2 系统技能与 Improve 桥接，M4 多平台。
 > 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)、[T02 §4.13](./T02-policy.md)、
 > [T04 §4.6–§4.7](./T04-daemon.md)、[T08 §4.2、§4.8、§4.9](./T08-harness-capability-store.md)、[目标架构 §6](../02-target-architecture.md)。
-> LISA 基线 v0.34.0 @ `f45c07c`。`src/…` 均指 LISA 仓库（不在本仓库）。没有在 LISA 代码里核对过的说法标 **待核实**。
+> 原设计评审核对 `f45c07c`。T11-1 实测固定发布标签 v0.34.0 的提交为 `016c44c`。[复现步骤与结果](../../../integrations/lisa/conformance/m0/README.md)。`src/…` 均指 LISA 仓库（不在本仓库）。没有在 LISA 代码里核对过的说法标 **待核实**。
 
 ## 1. 目的与范围
 
@@ -35,7 +35,7 @@
 
 | # | 事实（现状） | 出处 | 对设计的影响 |
 |---|---|---|---|
-| F1 | 钩子以 `/bin/bash -lc <command>` 运行，环境 = `childEnv()` 加 `TOOL_NAME`、`TOOL_INPUT`（`JSON.stringify(input)`）、`TOOL_RESULT`、`TOOL_ERROR`、`USER_PROMPT`、`SESSION_ID`、`CLAUDE_PROJECT_DIR`、`LISA_HOME`；超时取 `hooks.json` 的 `timeout`（毫秒，默认 10 000），到时只发 SIGTERM | `src/hooks/runner.ts:5-41` | 载荷走环境变量，单个变量受 Linux 128 KiB 上限约束（**待核实**具体内核值）：大写入的 Pre 钩子派生失败、大结果的 Post 钩子被跳过 |
+| F1 | 钩子以 `/bin/bash -lc <command>` 运行，环境 = `childEnv()` 加 `TOOL_NAME`、`TOOL_INPUT`（`JSON.stringify(input)`）、`TOOL_RESULT`、`TOOL_ERROR`、`USER_PROMPT`、`SESSION_ID`、`CLAUDE_PROJECT_DIR`、`LISA_HOME`；超时取 `hooks.json` 的 `timeout`（毫秒，默认 10 000），到时只发 SIGTERM | `src/hooks/runner.ts:5-41` | 载荷走环境变量，单个变量受 Linux 128 KiB 上限约束（T11-1 在 4 KiB 页的 Linux arm64 测得单条环境项上限为 131072 字节，含变量名、等号和结尾 NUL）：大写入的 Pre 钩子派生失败、大结果的 Post 钩子被跳过 |
 | F2 | 退出码：Pre 与 UserPromptSubmit 为 2 即阻断，stderr 作为原因；Post 为 2 时 stdout 替换结果；派生出错算阻断；**被信号杀死时 `code ?? 0` 记为 0，即放行** | `src/hooks/runner.ts:37-79` | 超时即放行（fail-open）。gate 必须自己捕获 SIGTERM 并以 2 退出 |
 | F3 | 钩子只在 CLI 对话轮次与 Web 对话中触发；子代理（`task` 工具）、心跳、任务引擎、通道、idle 不触发 | `src/cli.ts:952-982`、`src/web/server.ts:6543-6580`；`src/subagent.ts:68-97`、`src/heartbeat/runner.ts:257-271`、`src/tasks/runner.ts:1727`、`src/channels/router.ts:185` | 这些表面的调用 gate 看不到，靠执行垫片与兜底会话（§4.8） |
 | F4 | `UserPromptSubmit` 只在 CLI REPL 触发；`SessionStart`/`SessionEnd` 只在 CLI | `src/cli.ts:1023-1078` | Web 会话在第一次 Pre 钩子时惰性创建 |
@@ -182,7 +182,7 @@ grace_seconds = 10
 | P2 | §4.12 的结构目录与 Ring 0 条目属主、模式正确；不正确且是 `andromeda` 所有的就修正，否则拒绝启动 | 同上 |
 | P3 | 重新物化 Ring 0 条目：`plugins/andromeda/**`（按 `hook_profile` 选 `hooks.json`）、`skills/andromeda-*/**`、`config.env`、`.home/`；内容与出厂不同即覆盖并记 `drift.reverted` | — |
 | P4 | 对 LISA 域受保护路径同步做一次漂移检查（T08 §4.9），保证 LISA 启动时不会加载被植入的插件、`mcp.json` 或 `tool.js` | — |
-| P5 | 就绪后：`GET /healthz` 为 200；任一 `/api/*` 响应头 `X-Lisa-API-Version` 等于锁文件值（具体哪些路由带该头 **待核实**，M0 确认） | 不等即停止服务并标 `Failed` |
+| P5 | 就绪后：`GET /healthz` 为 200；使用令牌访问 `/api/client-capabilities`，响应头 `X-Lisa-API-Version` 等于锁文件值（v0.34.0 实测为 1） | 不等即停止服务并标 `Failed` |
 | P6 | `/etc/andromeda/desktop.toml` 的 `lisa_view = "on"` 时复核 LD1–LD3（§6.1）：无令牌回环请求 `GET /api/client-capabilities` 得 `canApprove: false`，无令牌请求机主级端点得 401 | 写降级原因 `lisa_view_mismatch`；T13 据 `canApprove` 自行拒绝显示 LISA 视图 |
 
 ### 4.3 调度器动作（T04 §4.7）的命令行
