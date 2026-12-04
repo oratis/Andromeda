@@ -488,10 +488,10 @@ pub struct Posture {
     pub determined_at: DateTime<Utc>,
 }
 
-impl Posture { pub fn digest(&self) -> String; }   // 规范化 JSON 的 sha256，不含 determined_at
+impl Posture { pub fn digest(&self) -> Result<String, serde_json::Error>; }   // 规范化 JSON 的 sha256，不含 determined_at
 ```
 
-姿态由 T07 判定，这里只定义形状。
+姿态由 T07 判定。摘要覆盖除 `determined_at` 外的全部线上字段，输出小写十六进制。主机挂载路径含非 UTF-8 字节时，JSON 编码和摘要计算返回错误，T07 将本次采集标记为失败。
 
 ### 4.11 污点
 

@@ -332,7 +332,7 @@ assume_boundary = ""       # "" | "container" | "vm"
 | 宿主通道推送共享目录变化 | T14 | `host_shares_changed` |
 | LISA 重启（`harness_attestation` 可能变化） | T04 | `harness_restarted` |
 
-流程：`collect` → `determine` → 比较 `Posture::digest()`。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
+流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。若本机挂载路径含非 UTF-8 字节，T01 返回 JSON 编码错误；T07 报告本次采集失败，调用方不得以替换过字符的路径发布姿态或签发信封。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
 
 1. 原子替换 `Arc<Posture>`，写 `posture.determined`；
 2. T03：既有信封的 `posture_digest` 不再等于当前值，T02 第 0 步对它们给出 `envelope_stale`；T03 在下次载入会话时按新姿态与新模板重签（`kind` 变化时模板也会变，授权可能变窄）；

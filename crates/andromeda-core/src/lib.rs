@@ -13,6 +13,8 @@ pub mod encoding;
 pub mod envelope;
 pub mod grant;
 pub mod ids;
+pub mod isolation;
+pub mod posture;
 pub mod principal;
 
 pub mod v1;
@@ -37,5 +39,7 @@ pub use ids::{
     ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
     SecretName, SessionId,
 };
+pub use isolation::{IsolationAttestation, MachineBoundary, SandboxFeature, isolation_satisfied};
+pub use posture::{DegradedReason, EgressControl, Posture, PostureKind, PrincipalSeparation};
 pub use principal::{Principal, PrincipalInfo, UnknownPrincipal};
 pub use v1::*;
