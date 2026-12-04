@@ -159,6 +159,12 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 
 ### 4.4 全局约定
 
+现状（T10-3）：已实现 `--socket`、`--json`、`-q`；`--lang` 与中文目录随 T10-4，`--color`、`--yes` 随第一条用到它们的命令加入（输出目前不着色）。
+`--json` 下出错时 stderr 末行的 `error` 取守护进程的错误码，CLI 自身的失败（连不上、版本不符等）记为 `cli_error`。
+退出码按 [`failure.rs`](../../../crates/andromeda-cli/src/failure.rs) 的表逐码锁定：上表未列出的码中，`exec_not_authorized`、`action_mismatch`、`authorization_stale`
+与 `ring0_immutable`、`approval_required`、`posture_violation` 一样为 5；`host_managed` 与其他 403 为 4；`limit_exceeded` 与 429 同为 9；其余 4xx、5xx 为 1。
+401 的说明里用户名取自 `/etc/passwd`（只用于文案，不查目录服务）；403 的说明在 `whoami` 也被拒时退回守护进程原文，退出码不变。
+
 **全局参数**
 
 | 参数 | 环境变量 | 默认 | 说明 |
@@ -519,6 +525,9 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 `andromeda completions bash|zsh|fish` 把补全脚本写到 stdout，用 `clap_complete` 生成（新依赖，MIT 或 Apache-2.0）。
 镜像构建时生成并安装到各 shell 的标准目录（T12）。只补全子命令与参数，不做 ID 的动态补全。
 `andromeda version [--json]` 输出 CLI 版本、构建提交、目标三元组；连得上时附带守护进程版本。
+现状（T10-3）：目标三元组由 `build.rs` 记录；构建提交取构建时的环境变量 `ANDROMEDA_BUILD_COMMIT`（T17 的发布流水线设置），没有则为 `unknown`；
+守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
+`whoami` 的人读输出为 `operator (uid 1001, listener control)` 一行。
 
 ### 4.7 console TUI
 

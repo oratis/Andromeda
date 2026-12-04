@@ -1,0 +1,383 @@
+//! Failures and exit codes (T10 §4.3, §4.4).
+//!
+//! | code | meaning |
+//! |---|---|
+//! | 0 | success |
+//! | 1 | runtime failure: I/O, unparsable response, version mismatch, 500 |
+//! | 2 | usage error (clap); `gate pre`'s "block" is also 2 |
+//! | 3 | `andromedad` unreachable |
+//! | 4 | principal not allowed: 401, 403 `forbidden` |
+//! | 5 | refused by policy or needs approval first |
+//! | 6 | conflict (409) |
+//! | 7 | not found (404) |
+//! | 8 | a check failed (`doctor`, `audit verify`, `keys test`) |
+//! | 9 | emergency stop, or budget exhausted (429) |
+
+use crate::client::{Client, ClientError, Method};
+use crate::messages::{Msg, Who};
+use crate::output::{Output, sanitize};
+
+pub(crate) mod exit {
+    pub(crate) const RUNTIME: u8 = 1;
+    #[allow(dead_code)] // Used by `gate` (T10-7).
+    pub(crate) const USAGE: u8 = 2;
+    pub(crate) const UNREACHABLE: u8 = 3;
+    pub(crate) const PRINCIPAL: u8 = 4;
+    pub(crate) const POLICY: u8 = 5;
+    pub(crate) const CONFLICT: u8 = 6;
+    pub(crate) const NOT_FOUND: u8 = 7;
+    #[allow(dead_code)] // Used by `doctor` and `keys test` (T10-5, T10-6).
+    pub(crate) const CHECK_FAILED: u8 = 8;
+    pub(crate) const STOPPED: u8 = 9;
+}
+
+/// A command's failure: what to print and how to exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CliError {
+    pub(crate) exit: u8,
+    /// Wire error code when the daemon gave one.
+    pub(crate) code: Option<String>,
+    pub(crate) message: String,
+    pub(crate) causes: Vec<String>,
+}
+
+impl CliError {
+    pub(crate) fn runtime(message: impl Into<String>) -> Self {
+        Self {
+            exit: exit::RUNTIME,
+            code: None,
+            message: message.into(),
+            causes: Vec::new(),
+        }
+    }
+
+    /// From any error, exit 1, with its `source()` chain.
+    pub(crate) fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut causes = Vec::new();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            causes.push(cause.to_string());
+            source = cause.source();
+        }
+        Self {
+            exit: exit::RUNTIME,
+            code: None,
+            message: error.to_string(),
+            causes,
+        }
+    }
+
+    /// From a control-interface failure, with the documented exit code and,
+    /// for 401/403, an explanation of who the caller was taken for.
+    pub(crate) fn from_client(error: &ClientError, client: &Client, output: Output) -> Self {
+        let exit = exit_code(error);
+        let code = error.code().map(str::to_owned);
+        let explanation = explain(error, client, output);
+        let message = match explanation {
+            Some(explanation) => {
+                let daemon = daemon_message(error)
+                    .map(|message| format!(" {}", output.render(&Msg::DaemonSaid { message })))
+                    .unwrap_or_default();
+                format!("{explanation}{daemon}")
+            }
+            None => sanitize(&error.to_string()),
+        };
+        Self {
+            exit,
+            code,
+            message,
+            causes: Vec::new(),
+        }
+    }
+}
+
+impl From<ClientError> for CliError {
+    fn from(error: ClientError) -> Self {
+        Self {
+            exit: exit_code(&error),
+            code: error.code().map(str::to_owned),
+            message: sanitize(&error.to_string()),
+            causes: Vec::new(),
+        }
+    }
+}
+
+/// The exit code of a control-interface failure (T10 §4.4, 00 §4.4).
+pub(crate) fn exit_code(error: &ClientError) -> u8 {
+    if error.is_unreachable() {
+        return exit::UNREACHABLE;
+    }
+    let Some(status) = error.status() else {
+        return exit::RUNTIME;
+    };
+    let code = error.code();
+    if code.is_some_and(|code| POLICY_CODES.contains(&code)) {
+        return exit::POLICY;
+    }
+    match status {
+        401 | 403 => exit::PRINCIPAL,
+        404 => exit::NOT_FOUND,
+        409 => exit::CONFLICT,
+        429 => exit::STOPPED,
+        503 if code == Some("stopped") => exit::STOPPED,
+        _ => exit::RUNTIME,
+    }
+}
+
+/// Codes that mean "refused by policy or needs approval first" (exit 5).
+const POLICY_CODES: [&str; 6] = [
+    "ring0_immutable",
+    "exec_not_authorized",
+    "approval_required",
+    "posture_violation",
+    "action_mismatch",
+    "authorization_stale",
+];
+
+fn daemon_message(error: &ClientError) -> Option<String> {
+    match error {
+        ClientError::Http(failure) => failure.message.as_deref().map(sanitize),
+        _ => None,
+    }
+}
+
+/// For 401 and 403 `forbidden`, asks `GET /v2/whoami` (401: uses the local
+/// identity instead) and says who the caller was taken for and what to do.
+fn explain(error: &ClientError, client: &Client, output: Output) -> Option<String> {
+    let message = match (error.status()?, error.code()) {
+        (401, _) => Msg::PrincipalUnknown { who: local_who() },
+        (403, Some("ring0_immutable")) => Msg::Ring0Immutable,
+        (503, Some("stopped")) => Msg::Stopped,
+        (403, Some("forbidden") | None) => {
+            let whoami = client.send(Method::Get, "/v2/whoami", None).ok()?;
+            let principal = whoami.get("principal")?.as_str()?.to_owned();
+            let uid = whoami
+                .get("uid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|uid| u32::try_from(uid).ok());
+            let who = Who {
+                uid,
+                user: uid.and_then(user_name),
+            };
+            match principal.as_str() {
+                "tool" => Msg::NeedsOperatorTool { who },
+                "harness" => Msg::NeedsOperatorHarness { who },
+                "operator" => Msg::OperatorNotAllowed,
+                other => Msg::NeedsOperatorOther {
+                    principal: sanitize(other),
+                    who,
+                },
+            }
+        }
+        _ => return None,
+    };
+    Some(output.render(&message))
+}
+
+/// The calling process's identity, for a 401 the daemon cannot explain.
+pub(crate) fn local_who() -> Who {
+    let uid = rustix::process::getuid().as_raw();
+    Who {
+        uid: Some(uid),
+        user: user_name(uid),
+    }
+}
+
+/// Best-effort user name from `/etc/passwd`. Directory services are not
+/// consulted: this only decorates a message.
+pub(crate) fn user_name(uid: u32) -> Option<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let entry_uid = fields.nth(1)?.parse::<u32>().ok()?;
+        (entry_uid == uid && !name.is_empty()).then(|| name.to_owned())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::client::HttpFailure;
+    use crate::client::testing::SocketServer;
+
+    fn http(status: u16, code: Option<&str>) -> ClientError {
+        ClientError::Http(Box::new(HttpFailure {
+            target: "/run/andromeda/andromedad.sock".into(),
+            request: "POST /v2/x".into(),
+            status,
+            code: code.map(str::to_owned),
+            message: Some("from the daemon".into()),
+            details: None,
+        }))
+    }
+
+    /// 00 §4.4 → T10 §4.4, row by row.
+    #[test]
+    fn every_wire_error_maps_to_its_exit_code() {
+        for (status, code, expected) in [
+            (400, "bad_request", 1),
+            (401, "principal_unknown", 4),
+            (403, "forbidden", 4),
+            (403, "host_managed", 4),
+            (403, "ring0_immutable", 5),
+            (403, "exec_not_authorized", 5),
+            (404, "not_found", 7),
+            (409, "already_exists", 6),
+            (409, "revision_conflict", 6),
+            (409, "generation_conflict", 6),
+            (409, "approval_digest_mismatch", 6),
+            (422, "invalid_task", 1),
+            (422, "invalid_change", 1),
+            (422, "approval_required", 5),
+            (422, "secret_missing", 1),
+            (422, "provider_unknown", 1),
+            (422, "posture_violation", 5),
+            (422, "action_mismatch", 5),
+            (422, "authorization_stale", 5),
+            (429, "budget_exhausted", 9),
+            (429, "limit_exceeded", 9),
+            (503, "stopped", 9),
+            (503, "sandbox_unavailable", 1),
+            (503, "storage_unavailable", 1),
+            (500, "internal_error", 1),
+        ] {
+            assert_eq!(
+                exit_code(&http(status, Some(code))),
+                expected,
+                "{status} {code}"
+            );
+        }
+        assert_eq!(exit_code(&http(403, None)), 4);
+    }
+
+    #[test]
+    fn transport_failures_map_to_unreachable_or_runtime() {
+        assert_eq!(
+            exit_code(&ClientError::SocketMissing { path: "/x".into() }),
+            3
+        );
+        assert_eq!(
+            exit_code(&ClientError::NotListening { path: "/x".into() }),
+            3
+        );
+        assert_eq!(
+            exit_code(&ClientError::VersionMismatch {
+                target: "/x".into(),
+                found: None
+            }),
+            1
+        );
+        assert_eq!(exit_code(&ClientError::Response("bad".into())), 1);
+    }
+
+    fn whoami_server(principal: &'static str, uid: u32) -> SocketServer {
+        SocketServer::spawn(Router::new().route(
+            "/v2/whoami",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    [(
+                        header::HeaderName::from_static("x-andromeda-api-version"),
+                        "2",
+                    )],
+                    axum::Json(json!({"principal": principal, "uid": uid, "listener": "control"})),
+                )
+                    .into_response()
+            }),
+        ))
+    }
+
+    #[test]
+    fn a_403_is_explained_by_who_the_daemon_took_the_caller_for() {
+        for (principal, needle) in [
+            ("tool", "identified as tool (uid=1000"),
+            ("harness", "identified as harness (uid=951"),
+            ("operator", "belongs to the harness"),
+            ("viewer", "not available to the viewer principal"),
+        ] {
+            let uid = if principal == "harness" { 951 } else { 1000 };
+            let server = whoami_server(principal, uid);
+            let client = Client::unix(&server.path);
+            let error =
+                CliError::from_client(&http(403, Some("forbidden")), &client, Output::default());
+            assert_eq!(error.exit, 4);
+            assert!(
+                error.message.contains(needle),
+                "{principal}: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains("andromedad said: from the daemon"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_401_is_explained_with_the_local_identity() {
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let error = CliError::from_client(
+            &http(401, Some("principal_unknown")),
+            &client,
+            Output::default(),
+        );
+        assert_eq!(error.exit, 4);
+        let uid = rustix::process::getuid().as_raw();
+        assert!(
+            error.message.contains(&format!("uid={uid}")),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("andromeda-operators"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn without_whoami_the_plain_error_is_kept() {
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let error =
+            CliError::from_client(&http(403, Some("forbidden")), &client, Output::default());
+        assert_eq!(error.exit, 4);
+        assert!(
+            error.message.contains("HTTP 403 forbidden"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn daemon_text_is_sanitized_before_it_reaches_the_terminal() {
+        let hostile = ClientError::Http(Box::new(HttpFailure {
+            target: "/x".into(),
+            request: "GET /v2/x".into(),
+            status: 409,
+            code: Some("revision_conflict".into()),
+            message: Some("conflict \x1b]52;c;cHduZWQ=\x07 \u{202e}".into()),
+            details: None,
+        }));
+        let error = CliError::from(hostile);
+        assert!(!error.message.contains('\x1b') && !error.message.contains('\u{202e}'));
+        assert!(error.message.contains("\\x1b") && error.message.contains("\\u{202e}"));
+        assert_eq!(error.exit, 6);
+    }
+
+    #[test]
+    fn user_names_come_from_the_passwd_file_when_present() {
+        if std::path::Path::new("/etc/passwd").exists() {
+            assert_eq!(user_name(0).as_deref(), Some("root"));
+        }
+        assert_eq!(user_name(u32::MAX - 7), None);
+        let _: Value = json!(null);
+    }
+}

@@ -1,7 +1,11 @@
-// The v2 commands that use the UNIX-socket transport arrive in T10-3; until
-// then only the v0.1 TCP path (`taskd`) calls into this module.
+// PUT/DELETE, streaming and query helpers are first used by `keys`, `gate`,
+// `exec` and `audit` (T10-5, T10-7, T10-8, T10-11).
 #[allow(dead_code)]
 mod client;
+mod cmd;
+mod failure;
+mod messages;
+mod output;
 mod taskd;
 
 use std::collections::BTreeMap;
@@ -24,9 +28,23 @@ use andromeda_runtime::{
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::failure::CliError;
+use crate::messages::Lang;
+use crate::output::Output;
+
 #[derive(Debug, Parser)]
-#[command(name = "andromeda", about = "Andromeda developer control plane")]
+#[command(name = "andromeda", about = "Andromeda control plane", version)]
 struct Cli {
+    /// The andromedad control socket. Defaults to the platform's
+    /// `andromedad.sock`; there is never a fallback to TCP.
+    #[arg(long, value_name = "PATH", env = "ANDROMEDA_SOCKET", global = true)]
+    socket: Option<PathBuf>,
+    /// Print JSON on stdout: the endpoint's response body, unchanged.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Do not print notes on stderr; errors are still printed.
+    #[arg(short, long, global = true)]
+    quiet: bool,
     /// Read and drive the tasks of a running andromedad over its HTTP
     /// API, for example `http://127.0.0.1:7777`.
     ///
@@ -69,6 +87,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Show the principal andromedad identifies you as.
+    Whoami,
+    /// Show the CLI version, build commit and target, and the daemon's version.
+    Version,
     /// Create, inspect, and evaluate durable tasks.
     Task {
         #[command(subcommand)]
@@ -409,44 +431,62 @@ fn target_banner(target: &TaskTarget) -> String {
     }
 }
 
-/// Runs the CLI, reporting a failure as a *readable* message.
+/// Runs the CLI, reporting a failure as a *readable* message with the exit
+/// code of T10 §4.4.
 ///
 /// `fn main() -> Result<_, _>` prints the error's `Debug`, so a message built
 /// from a `String` arrives wrapped in quotes with its newlines escaped. The
-/// errors here — above all the one that explains the two task stores — exist to
-/// be read, so `main` prints `Display` and walks the `source()` chain, the same
-/// way `andromedad`'s entry point does.
+/// errors here exist to be read, so `main` prints `Display` and the `source()`
+/// chain, or — with `--json` — one JSON line.
 fn main() -> std::process::ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    let output = Output {
+        json: cli.json,
+        quiet: cli.quiet,
+        lang: Lang::En,
+    };
+    match run(cli, output) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
-            let mut source = error.source();
-            while let Some(cause) = source {
-                eprintln!("  caused by: {cause}");
-                source = cause.source();
-            }
-            std::process::ExitCode::FAILURE
+            output.fail(&error);
+            std::process::ExitCode::from(error.exit)
         }
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+fn run(cli: Cli, output: Output) -> Result<(), CliError> {
+    let context = cmd::Context {
+        output,
+        socket: cli.socket.clone().unwrap_or_else(client::default_socket),
+    };
     match cli.command {
+        Command::Whoami => cmd::whoami(&context),
+        Command::Version => cmd::version(&context),
         Command::Task { command } => {
-            let choice = resolve_task_target(cli.connect, cli.state_dir, cli.auth_token_file)?;
-            let target = TaskTarget::open(choice)?;
-            eprintln!("andromeda task: {}", target_banner(&target));
-            match &target {
-                TaskTarget::Local { service, .. } => handle_task(service, command)?,
-                TaskTarget::Connected(client) => handle_task_connected(client, command)?,
-            }
+            run_task(cli.connect, cli.state_dir, cli.auth_token_file, command)
+                .map_err(|error| CliError::from_error(error.as_ref()))
         }
-        Command::Hardware { command } => handle_hardware(&command)?,
+        Command::Hardware { command } => {
+            handle_hardware(&command).map_err(|error| CliError::from_error(error.as_ref()))
+        }
         Command::Migration {
             command: MigrationCommand::Scan(_),
         } => archived("migration scan"),
+    }
+}
+
+fn run_task(
+    connect: Option<String>,
+    state_dir: Option<PathBuf>,
+    auth_token_file: Option<PathBuf>,
+    command: TaskCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let choice = resolve_task_target(connect, state_dir, auth_token_file)?;
+    let target = TaskTarget::open(choice)?;
+    eprintln!("andromeda task: {}", target_banner(&target));
+    match &target {
+        TaskTarget::Local { service, .. } => handle_task(service, command)?,
+        TaskTarget::Connected(client) => handle_task_connected(client, command)?,
     }
     Ok(())
 }
