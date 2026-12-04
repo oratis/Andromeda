@@ -111,10 +111,11 @@ struct Launch {
 /// Do what the helper does, run the launcher and collect everything.
 fn launch_with(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str)) -> Launch {
     let _guard = serialized();
-    launch_locked(spec, write_spec)
+    launch_locked(spec, write_spec, &[])
 }
 
-fn launch_locked(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str)) -> Launch {
+/// `wrap` runs before the launcher, which it must `exec "$@"`.
+fn launch_locked(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str), wrap: &[&str]) -> Launch {
     let dir = private_dir();
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -128,7 +129,16 @@ fn launch_locked(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str)) -> Laun
         Mode::empty(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_andromeda-sandbox"))
+    let bin = env!("CARGO_BIN_EXE_andromeda-sandbox");
+    let mut command = match wrap {
+        [] => Command::new(bin),
+        [first, rest @ ..] => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(bin);
+            c
+        }
+    };
+    let output = command
         .args(["run", "--spawn", &id.to_string()])
         .env_clear()
         .stdin(Stdio::null())
@@ -363,7 +373,7 @@ fn inherited_descriptors_beyond_stdio_are_refused() {
     let guard = serialized();
     // Opened without O_CLOEXEC, so the launcher inherits it.
     let leaked = rustix::fs::open("/etc/hostname", OFlags::RDONLY, Mode::empty()).unwrap();
-    let result = launch_locked(&spec(request("true", &[])), write_private);
+    let result = launch_locked(&spec(request("true", &[])), write_private, &[]);
     drop(leaked);
     drop(guard);
     assert_eq!(result.output.status.code(), Some(125));
@@ -372,4 +382,204 @@ fn inherited_descriptors_beyond_stdio_are_refused() {
         "{:?}",
         result.status
     );
+}
+
+#[test]
+fn limits_umask_and_oom_score_hold_inside_the_target() {
+    if !as_root() {
+        return;
+    }
+    let script = "ulimit -c; ulimit -n; cat /proc/self/oom_score_adj; umask";
+    let launch = run_launcher(&spec(request("sh", &["-c", script])));
+    assert!(launch.output.status.success(), "{:?}", launch.status);
+    assert_eq!(stdout(&launch), "0\n4096\n1000\n0007\n");
+
+    // A higher inherited score is kept: lowering it needs CAP_SYS_RESOURCE,
+    // which a container may not grant.
+    let mut lower = spec(request("cat", &["/proc/self/oom_score_adj"]));
+    lower.resolved.oom_score_adj = 300;
+    let _guard = serialized();
+    let raised = "echo 900 > /proc/self/oom_score_adj && exec \"$@\"";
+    let launch = launch_locked(&lower, write_private, &["/bin/sh", "-c", raised, "sh"]);
+    assert!(launch.output.status.success(), "{:?}", launch.status);
+    assert_eq!(stdout(&launch), "900\n");
+}
+
+/// Run the launcher with a status path that `make_status` prepares instead
+/// of the helper's private FIFO. Returns the exit code and stderr.
+fn launch_with_status(make_status: impl FnOnce(&Path)) -> (Option<i32>, String, bool) {
+    let _guard = serialized();
+    let marker = PathBuf::from(format!(
+        "/var/tmp/andromeda-fifo-ran-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&marker);
+    let spec = spec(request(
+        "sh",
+        &["-c", &format!("echo ran > {}", marker.display())],
+    ));
+    let dir = private_dir();
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = spec.request.spawn_id;
+    let (spec_path, status_path) = spec_paths(&dir, &id);
+    write_private(&spec_path, &serde_json::to_string(&spec).unwrap());
+    make_status(&status_path);
+    let output = Command::new(env!("CARGO_BIN_EXE_andromeda-sandbox"))
+        .args(["run", "--spawn", &id.to_string()])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&status_path);
+    let _ = fs::remove_file(&spec_path);
+    let ran = marker.exists();
+    let _ = fs::remove_file(&marker);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        ran,
+    )
+}
+
+type MakeStatus<'a> = Box<dyn FnOnce(&Path) + 'a>;
+
+fn mkfifo(path: &Path, mode: u32) {
+    rustix::fs::mkfifoat(CWD, path, Mode::from_raw_mode(mode)).unwrap();
+    // mkfifo is subject to the umask.
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Adversarial: the status channel must be a root-owned FIFO without group
+/// or other access, opened without following symlinks, with a reader.
+#[test]
+fn the_status_channel_must_be_a_private_root_fifo_with_a_reader() {
+    if !as_root() {
+        return;
+    }
+    let keep = std::cell::RefCell::new(Vec::new());
+    let cases: Vec<(&str, MakeStatus<'_>)> = vec![
+        ("regular file", Box::new(|p: &Path| write_private(p, ""))),
+        (
+            "owned by nobody",
+            Box::new(|p: &Path| {
+                mkfifo(p, 0o600);
+                rustix::fs::chown(p, Some(rustix::fs::Uid::from_raw(NOBODY)), None).unwrap();
+                keep.borrow_mut().push(reader(p));
+            }),
+        ),
+        (
+            "group writable",
+            Box::new(|p: &Path| {
+                mkfifo(p, 0o620);
+                keep.borrow_mut().push(reader(p));
+            }),
+        ),
+        (
+            "symlink",
+            Box::new(|p: &Path| {
+                let real = p.with_extension("real");
+                mkfifo(&real, 0o600);
+                keep.borrow_mut().push(reader(&real));
+                std::os::unix::fs::symlink(&real, p).unwrap();
+            }),
+        ),
+        ("no reader", Box::new(|p: &Path| mkfifo(p, 0o600))),
+    ];
+    for (name, make) in cases {
+        let (code, stderr, ran) = launch_with_status(make);
+        assert_eq!(code, Some(125), "{name}: {stderr}");
+        assert!(stderr.contains("status"), "{name}: {stderr}");
+        assert!(!ran, "{name}: the target ran");
+    }
+    drop(keep);
+    for entry in fs::read_dir(private_dir()).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "real") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn reader(path: &Path) -> rustix::fd::OwnedFd {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap()
+}
+
+/// `applied.cgroup` is evidence: a path outside the cgroup2 mount is
+/// refused, a missing cgroup is never created, and a joined cgroup is
+/// confirmed by the kernel and must carry the requested limits.
+#[test]
+fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
+    if !as_root() {
+        return;
+    }
+    let mut outside = spec(request("true", &[]));
+    outside.resolved.cgroup_dir = Some("/tmp/notacgroup".into());
+    outside.request.require.cgroup = true;
+    let launch = run_launcher(&outside);
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "spec"));
+    assert!(!Path::new("/tmp/notacgroup").exists());
+
+    let missing = PathBuf::from(format!(
+        "/sys/fs/cgroup/andromeda-missing-{}",
+        std::process::id()
+    ));
+    let mut absent = spec(request("true", &[]));
+    absent.resolved.cgroup_dir = Some(missing.clone());
+    absent.request.require.cgroup = true;
+    let launch = run_launcher(&absent);
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "cgroup"));
+    assert!(!missing.exists());
+
+    let dir = PathBuf::from(format!(
+        "/sys/fs/cgroup/andromeda-launcher-test-{}",
+        std::process::id()
+    ));
+    if let Err(err) = fs::create_dir(&dir) {
+        eprintln!("note: cannot create a cgroup here ({err}); the join cases did not run");
+        return;
+    }
+    let joined = (|| {
+        if !dir.join("memory.max").exists() || !dir.join("pids.max").exists() {
+            return Err("memory or pids controller not enabled".to_owned());
+        }
+        fs::write(dir.join("memory.max"), "268435456").map_err(|e| e.to_string())?;
+        fs::write(dir.join("pids.max"), "64").map_err(|e| e.to_string())?;
+        let mut confirmed = spec(request("cat", &["/proc/self/cgroup"]));
+        confirmed.resolved.cgroup_dir = Some(dir.clone());
+        confirmed.request.require.cgroup = true;
+        confirmed.request.limits.memory_bytes = Some(268_435_456);
+        confirmed.request.limits.max_processes = Some(64);
+        let launch = run_launcher(&confirmed);
+        let ok = launch.output.status.success()
+            && matches!(&launch.status[..], [StatusLine::Applied(a)] if a.cgroup);
+        let want = format!("0::/{}\n", dir.file_name().unwrap().to_str().unwrap());
+        let shown = stdout(&launch);
+
+        // Limits that differ from the request do not count.
+        let mut wrong = confirmed.clone();
+        wrong.request.spawn_id = SpawnId::new();
+        wrong.request.limits.memory_bytes = Some(1 << 30);
+        let required = run_launcher(&wrong);
+        wrong.request.spawn_id = SpawnId::new();
+        wrong.request.require.cgroup = false;
+        let optional = run_launcher(&wrong);
+        Ok((
+            ok,
+            shown == want,
+            required.output.status.code(),
+            matches!(&optional.status[..], [StatusLine::Applied(a)] if !a.cgroup),
+        ))
+    })();
+    let _ = fs::remove_dir(&dir);
+    match joined {
+        Ok(result) => assert_eq!(result, (true, true, Some(125), true)),
+        Err(why) => eprintln!("note: {why}; the join cases did not run"),
+    }
 }

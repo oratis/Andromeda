@@ -108,34 +108,36 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // P2: own session and process group; no controlling terminal.
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
 
-    // P3: join the cgroup before any child can be forked.
-    let mut cgroup = false;
-    if let Some(cgroup_dir) = &resolved.cgroup_dir {
-        let procs = cgroup_dir.join("cgroup.procs");
-        match std::fs::write(&procs, std::process::id().to_string()) {
-            Ok(()) => cgroup = true,
-            Err(err) if request.require.cgroup => {
-                return Err(Failure::io("cgroup", &procs.display().to_string(), &err));
-            }
-            Err(_) => {}
+    // P3: join the cgroup before any child can be forked. `applied.cgroup`
+    // is evidence for the posture, so it is true only when the kernel
+    // confirms the membership and the limits are the requested ones.
+    let cgroup = match &resolved.cgroup_dir {
+        Some(dir) => match join_cgroup(dir, request) {
+            Ok(()) => true,
+            Err(failure) if request.require.cgroup => return Err(failure),
+            Err(_) => false,
+        },
+        None if request.require.cgroup => {
+            return Err(Failure::new(
+                "cgroup",
+                "a cgroup is required but none was resolved",
+            ));
         }
-    }
-    if request.require.cgroup && !cgroup {
-        return Err(Failure::new(
-            "cgroup",
-            "a cgroup is required but none was resolved",
-        ));
-    }
+        None => false,
+    };
 
-    // P4: make the target an early OOM victim. Raising needs no privilege.
-    std::fs::write(
-        "/proc/self/oom_score_adj",
-        resolved.oom_score_adj.to_string(),
-    )
-    .map_err(|err| Failure::io("oom_score_adj", "/proc/self/oom_score_adj", &err))?;
+    // P4: make the target an early OOM victim. Raising needs no privilege;
+    // lowering does (CAP_SYS_RESOURCE, which a container may lack), so a
+    // higher inherited score is kept.
+    raise_oom_score(resolved.oom_score_adj)?;
 
     // Steps 1–3: identity. There is no degraded mode for these steps.
     drop_identity(resolved)?;
+    // As the target, this process must not be ptrace-able by the target's
+    // other processes while it still holds the root-owned status FIFO.
+    // `execve` resets the flag for the target.
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|e| Failure::errno("dumpable", "PR_SET_DUMPABLE", e))?;
 
     // Step 4: resource limits. Values are only ever lowered.
     let rlimits = apply_rlimits(&spec)?;
@@ -168,9 +170,11 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         ));
     }
 
-    // Step 8: working directory.
+    // Step 8: working directory, and the target's umask: the workspace is
+    // shared through its group, so group members keep access (T11 §4.6).
     rustix::process::chdir(&request.cwd)
         .map_err(|e| Failure::errno("chdir", &request.cwd.display().to_string(), e))?;
+    rustix::process::umask(Mode::from_raw_mode(TARGET_UMASK));
 
     // Step 9: resolve as the target, record what was applied, exec.
     let program = match resolve_program(
@@ -214,6 +218,66 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         .write_all(line.as_bytes())
         .map_err(|err| Failure::io("status", "status channel", &err))?;
     Err(exec(request, &program))
+}
+
+/// The umask the target starts with.
+pub const TARGET_UMASK: u32 = 0o007;
+
+/// The kernel's view of this process's cgroup, as a path under the
+/// cgroup2 mount.
+fn own_cgroup() -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = text.lines().find_map(|l| l.strip_prefix("0::"))?;
+    Some(Path::new(super::spec::CGROUP_ROOT).join(relative.trim_start_matches('/')))
+}
+
+/// P3: write this PID into `dir/cgroup.procs` without ever creating the
+/// file, confirm through `/proc/self/cgroup`, and check that `memory.max`
+/// and `pids.max` hold the requested limits (`max` when none).
+fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
+    let procs = dir.join("cgroup.procs");
+    let shown = procs.display().to_string();
+    let fd = rustix::fs::open(
+        &procs,
+        OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| Failure::errno("cgroup", &shown, e))?;
+    File::from(fd)
+        .write_all(std::process::id().to_string().as_bytes())
+        .map_err(|err| Failure::io("cgroup", &shown, &err))?;
+    if own_cgroup().as_deref() != Some(dir) {
+        return Err(Failure::new(
+            "cgroup",
+            format!("/proc/self/cgroup does not show {}", dir.display()),
+        ));
+    }
+    let limits = &request.limits;
+    for (knob, want) in [
+        ("memory.max", limits.memory_bytes.map(|m| m.to_string())),
+        ("pids.max", limits.max_processes.map(|p| p.to_string())),
+    ] {
+        let want = want.unwrap_or_else(|| "max".to_owned());
+        let have = std::fs::read_to_string(dir.join(knob)).unwrap_or_default();
+        if have.trim() != want {
+            return Err(Failure::new(
+                "cgroup",
+                format!("{knob} is {:?}, not {want}", have.trim()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// P4: write `max(requested, current)` to `/proc/self/oom_score_adj`.
+fn raise_oom_score(requested: i32) -> Result<(), Failure> {
+    const PATH: &str = "/proc/self/oom_score_adj";
+    let current = std::fs::read_to_string(PATH)
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .unwrap_or(i32::MIN);
+    std::fs::write(PATH, requested.max(current).to_string())
+        .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
 }
 
 fn drop_identity(resolved: &Resolved) -> Result<(), Failure> {
@@ -350,7 +414,7 @@ fn require_single_thread() -> Result<(), Failure> {
         Ok(())
     } else {
         Err(Failure::new(
-            "spec",
+            "threads",
             "the launcher must be single-threaded before changing identity",
         ))
     }

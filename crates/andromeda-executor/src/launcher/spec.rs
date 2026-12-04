@@ -17,6 +17,8 @@ use crate::proto::{Applied, InetRule, SpawnId, SpawnRequest};
 pub const MAX_SPEC_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest `RLIMIT_NOFILE` the helper may ask for.
 pub const MAX_NOFILE: u64 = 1 << 20;
+/// Where the cgroup v2 hierarchy is mounted; every `cgroup_dir` lies below.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// Exit code when a launcher step fails before `execve`.
 pub const EXIT_LAUNCH_FAILED: u8 = 125;
@@ -88,7 +90,7 @@ pub enum SpecError {
     PrivilegedIdentity { uid: u32, gid: u32 },
     #[error("resolved supplementary groups include GID 0")]
     PrivilegedGroup,
-    #[error("cgroup_dir must be a normalized absolute path")]
+    #[error("cgroup_dir must be a normalized absolute path below /sys/fs/cgroup")]
     CgroupDir,
     #[error("oom_score_adj {0} is outside 0..=1000")]
     OomScore(i32),
@@ -124,7 +126,9 @@ impl SpawnSpec {
             return Err(SpecError::PrivilegedGroup);
         }
         if let Some(dir) = &r.cgroup_dir
-            && normalized_absolute(dir).as_ref().map(|p| p.as_os_str()) != Some(dir.as_os_str())
+            && (normalized_absolute(dir).as_ref().map(|p| p.as_os_str()) != Some(dir.as_os_str())
+                || !dir.starts_with(CGROUP_ROOT)
+                || dir == Path::new(CGROUP_ROOT))
         {
             return Err(SpecError::CgroupDir);
         }
@@ -260,13 +264,21 @@ mod tests {
             spec().validate(&SpawnId::new()),
             Err(SpecError::WrongSpawn { .. })
         ));
-        let cases: [(Edit, &str); 9] = [
+        let cases: [(Edit, &str); 11] = [
             (|s| s.resolved.uid = 0, "privileged"),
             (|s| s.resolved.gid = 0, "privileged"),
             (|s| s.resolved.groups.push(0), "GID 0"),
             (|s| s.resolved.cgroup_dir = Some("cg".into()), "cgroup_dir"),
             (
                 |s| s.resolved.cgroup_dir = Some("/sys/fs/cgroup/../x".into()),
+                "cgroup_dir",
+            ),
+            (
+                |s| s.resolved.cgroup_dir = Some("/tmp/notacgroup".into()),
+                "cgroup_dir",
+            ),
+            (
+                |s| s.resolved.cgroup_dir = Some("/sys/fs/cgroup".into()),
                 "cgroup_dir",
             ),
             (|s| s.resolved.oom_score_adj = -1, "oom_score_adj"),
