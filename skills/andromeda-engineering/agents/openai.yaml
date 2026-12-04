@@ -1,0 +1,4 @@
+interface:
+  display_name: "Andromeda Engineering"
+  short_description: "Develop and verify the Andromeda Linux edge machine"
+  default_prompt: "Use $andromeda-engineering to implement and verify the Andromeda work item."

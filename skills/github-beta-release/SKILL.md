@@ -76,7 +76,7 @@ There is deliberately no automated promotion. When a beta is accepted:
 2. Build stable artifacts through a stable release process with its own
    signing/reproducibility evidence — do not re-label beta assets
    (release evidence requirements live in
-   `skills/andromeda-os-engineering/references/testing-and-release.md`).
+   `skills/andromeda-engineering/references/testing-and-release.md`).
 
 ## Troubleshooting
 

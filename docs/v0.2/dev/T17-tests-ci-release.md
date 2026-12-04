@@ -681,6 +681,7 @@ jobs:
 T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 2026-12-04 使用 RustSec 数据库 `7a3b44c` 核查后，将签名库更新为 ed25519-dalek 3.0.0，
 锁定 curve25519-dalek 5.1.0 以修复 [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)。
+此外，当前时间戳依赖 chrono 已进入无维护状态。CI 摘要显示这类提示；后续迁移须保持现有时间戳的 JSON 表示。见 [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)。
 
 | 输入 | 位置 | 分级 | 固定方式 | 刷新 |
 |---|---|---|---|---|
