@@ -32,3 +32,9 @@ required content of an ADR.
 |---|---|---|
 | [0000](./0000-template.md) | Template (not a decision) | — |
 | [0001](./0001-archive-v0.1-desktop.md) | Archive the v0.1 desktop line | Accepted |
+| [0002](./0002-minimal-debian.md) | Build the Linux edition on minimal Debian | Accepted |
+| [0003](./0003-lisa-harness.md) | Use upstream LISA as the agent harness | Accepted |
+| [0004](./0004-runtime-capability-changes.md) | Apply capability changes in reversible generations | Accepted |
+| [0009](./0009-posix-userland.md) | Deliver the Unix edition as a portable userland | Accepted |
+| [0010](./0010-android-apk.md) | Deliver the Android edition as a standalone APK | Accepted |
+| [0011](./0011-macos-linux-guest.md) | Host the Linux edition in a macOS virtual machine | Accepted |
