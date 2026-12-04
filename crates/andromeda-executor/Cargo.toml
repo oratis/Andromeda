@@ -14,11 +14,15 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "thread"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
 
 [lints]
 workspace = true

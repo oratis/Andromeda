@@ -292,6 +292,8 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 另有一条按 H1 报告的形状检查：`label` 为 1–128 字节、不含空格的可打印 ASCII。H6–H8 的形状部分、H10、H11 与 `label` 检查不依赖档位与账户，实现在 [`proto/validate.rs`](../../../crates/andromeda-executor/src/proto/validate.rs) 的 `SpawnRequest::validate_shape`，助手与启动器共用。
 
+实际检查顺序（`HelperState::admit`）：H2 与 H4 在一次短锁里查（先报 H2），中间插入 H3；然后 H5；然后 `validate_shape` 依次查 H6、H7、H8 的形状、H10、H11、`label`；再由 `check_request` 查 H8 的包含关系与 H9；最后在登记条目的同一把锁里查 H12，并再查一次 H2、H4（防止两次加锁之间状态变化）。与上表唯一的差别是 H10、H11 排在 H8 的包含关系与 H9 之前。
+
 助手**不做**的事：不解析任何来自 harness 的内容（请求只来自 `andromedad`）；不接受客户端给出的 cgroup 路径、UID、组列表或文件描述符；不提供“按任意 PID 发信号”的接口。
 
 #### 4.3.6 事件与其余消息
@@ -316,7 +318,17 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 消息方向写死在类型里：`andromedad` 一侧只解码助手的消息，助手只解码客户端的消息。收到属于反方向的 `type` 按“方向错误”回 `bad_frame`；其余解码失败（未知 `type`、未知字段、非法取值）回 `invalid_request`，`rule = "H1"`。标量枚举只接受字符串形式。实现与 golden 测试：[`proto.rs`](../../../crates/andromeda-executor/src/proto.rs)、[`tests/proto.rs`](../../../crates/andromeda-executor/tests/proto.rs)。
 
-**兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。
+`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组或同一会话里残留的成员一律 KILL（§4.10.2），个数记入 `leftovers_killed`，随后最多再等 2 秒把管道里剩余的输出转发完，`exit` 本身也最多等 2 秒。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
+
+**对端不读时不能卡住监管。** 监管循环里没有任何对客户端的等待：输出以 16 KiB 为单位读取，上一块交给连接之后才读下一块，最多一块在等客户端；等的同时信号、`child.wait()` 与兜底照常运行。客户端不读时管道写满，目标进程自然阻塞在写上，直到 `andromedad` 按墙钟终止它或兜底触发。标准输入由单独的任务写入，队列 4 帧；目标不读输入导致队列写满时，助手关闭它的标准输入（目标读到 EOF），而不是阻塞，因为信号与输入走同一条连接。每条进程连接发往客户端的队列 4 帧、收自客户端的队列 8 帧，使 256 个进程的最坏占用保持在几十 MiB 以内（§4.16）。
+
+**客户端的超时。** 连接加 `hello` 交换 5 秒；控制连接上的请求按序应答，每个请求从轮到它（前面的请求都已应答）开始计时，`capabilities{refresh:true}` 180 秒（要重跑自检），其他请求与 30 秒一次的 `ping` 都是 30 秒。超时即认为助手卡住：断开控制连接、向订阅者发 `Disconnected`、所有未决请求以 `Timeout` 失败（应答已无法再与请求对应），由 T04 的监管重连。帧在单独的任务里整帧读取，等待超时不会丢弃读了一半的帧。
+
+**attach 与退出的竞争。** 监管循环退出后，助手关闭该进程的控制队列并取出其中尚未处理的 `attach`：发起方先收到 `attached{state:"exited"}` 再收到 `exit`。已关闭的队列拒绝新的 `attach` 时，条目的 `attached` 复位，发起方收到 `not_found` 后重试即可拿到保留的 `exit`；`finish` 保留 `exit` 时也复位 `attached`。
+
+**兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。助手不读部署配置的 `[executor]` 段，`kill_grace_seconds` 按缺省值 5 秒计（`BACKSTOP_GRACE` = 35 秒）；兜底只需晚于 `andromedad` 自己的终止，取缺省值即可。
+
+**PID 复用。** 主进程先被回收、再按 pgid 与 sid 扫描残留成员。只要还有成员活着，内核就不会把这个号码分给新进程（它仍被用作进程组号或会话号）；扫描结果为空时不发信号。所以按组 KILL 不会打到复用了该号码的无关进程，除非成员恰好在扫描与 KILL 之间全部退出、且号码立即被一个新的组长复用。cgroup 可用时（§4.10.1）按 cgroup 终止，没有这个窗口。
 
 ### 4.4 特权助手自身的权限边界
 
@@ -326,15 +338,17 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 |---|---|---|
 | 1 | 确认 UID 0；读部署配置（root 拥有、组与其他不可写） | 退出 1 |
 | 2 | 直接读 `/etc/passwd`、`/etc/group`（不经 NSS），解析 `kernel`、`harness`、`tool` 三个账户。校验：三者 UID 两两不同且都非 0；`harness`、`tool` 的主组与附加组不含 GID 0、`andromeda-operators`、kernel 账户的主组、`sudo`、`wheel`、`adm`、`docker`、`disk`、`shadow`、`kmem`、`lxd`、`kvm` | 退出 1，说明哪个账户在哪个组 |
-| 3 | 对自身设置 `PR_SET_NO_NEW_PRIVS`、`PR_SET_DUMPABLE = 0`；`umask 0077` | 退出 1 |
+| 3 | 对自身设置 `PR_SET_NO_NEW_PRIVS`、`PR_SET_DUMPABLE = 0`；`umask 0077`；`RLIMIT_NOFILE` 软限额提到硬限额（至多 65 536），否则缺省的 1024 撑不到 256 个存活进程 | 退出 1 |
 | 4 | 清场：以 `tool`、`harness` 身份各执行一次 `killall`（§4.12.8），清除上一个实例遗留的进程 | 记录后继续 |
-| 5 | 建 `/run/andromeda-sandbox/`（0700 root；已存在则校验属主与权限）；cgroup 准备（§4.10.1）；若持有 `CAP_NET_ADMIN` 且 `[spawner] egress_filter != "off"`，装载并回读出网过滤规则（§4.9.4） | 各项失败只让对应能力不可用 |
+| 5 | 建 `/run/andromeda-sandbox/`（0700 root；已存在则校验属主与权限），删除上一个实例留下的规格文件、状态 FIFO 与临时 socket（规格里有环境变量）；cgroup 准备（§4.10.1）；若持有 `CAP_NET_ADMIN` 且 `[spawner] egress_filter != "off"`，装载并回读出网过滤规则（§4.9.4） | 各项失败只让对应能力不可用 |
 | 6 | 自检（§4.5.4），生成能力报告 | 同上 |
 | 7 | 收窄能力集（§4.4.2），之后不再改变 | 退出 1 |
-| 8 | 监听 `spawner.sock`：路径已存在先 `unlink`；在 umask 0177 下 `bind`；`lchown` 给 kernel 账户；`lstat` 复核“是 socket、属主正确、模式 0600”。全程不跟随符号链接，因为 `/run/andromeda` 属 `andromeda`，它可以在那里放符号链接诱导 root 改错文件的属主 | 退出 1 |
+| 8 | 监听 `spawner.sock`：在 umask 0177 下 `bind` 到私有目录里的临时名 `spawner-<uuid>.sock`；`lchown` 给 kernel 账户；`lstat` 复核“是 socket、属主正确、模式 0600”；再 `rename(2)` 到 `[spawner].socket`，复核目标的设备号与 inode 就是刚建的 socket。`/run/andromeda` 属 `andromeda`，它能在那里放符号链接或在 `bind` 与 `lchown` 之间换掉名字；私有目录只有 root 能进，`rename` 替换目标处的任何东西（符号链接也只替换链接本身）而不跟随。两者必须在同一文件系统（都在 `/run` 下） | 退出 1 |
 | 9 | 就绪：容器形态由 `andromeda-init` 等待 socket 出现；VM 形态向 `NOTIFY_SOCKET` 发 `READY=1` | — |
 
 第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
+
+实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的顶层 `home`、`runtime_dir` 与 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地；在此之前能力报告的 `backend` 为 `linux-uid`，`selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、Landlock、seccomp、出网过滤均报告为不可用，与启动器实际能施加的一致。
 
 #### 4.4.2 能力集
 
@@ -590,7 +604,7 @@ table inet andromeda {
 | `memory_bytes` | 默认**不强制**。档位 `memory_fallback = "rlimit_as"` 时用 `RLIMIT_AS`；它限的是虚拟地址空间，Node、JVM、Go 会预留大量地址，容易误杀 | 无 / 粗 |
 | `max_processes` | `RLIMIT_NPROC = 2048`，按真实 UID 计，`agent` 的全部进程共享 | 账户级，不是每次执行 |
 | `cpu_seconds` | `RLIMIT_CPU`（软限额 = 值，硬限额 = 值 + 5） | 每进程 |
-| 进程树终止 | 进程组与会话：按 `/proc/*/stat` 的 pgid、sid 匹配后 KILL | 调过 `setsid` 的后代能逃掉，直到紧急停止或下一次账户清扫 |
+| 进程树终止 | 进程组与会话：按 `/proc/*/stat` 的 pgid、sid 匹配后 KILL（`set -m` 启动的后台作业有自己的进程组，但仍在会话里，同样被清理；按组发的信号也发给会话里的每个成员） | 调过 `setsid` 的后代能逃掉，直到紧急停止或下一次账户清扫 |
 
 `oom_score_adj`：工具 1000、桌面服务 500、LISA 300；`andromeda-init` 尽力把 `andromedad` 设为 −800、助手 −900（需要 `CAP_SYS_RESOURCE`，容器里常没有）。
 
@@ -892,7 +906,7 @@ impl ExecService {
 ### 4.16 并发、持久化与性能预算
 
 - `andromedad` 侧：每个执行一个 tokio 任务，持有它的进程连接；在途表 ≤ 256 项；执行记录在退出后保留 10 分钟供 `/signal` 查询。
-- 助手：tokio current-thread；每个进程两个读管道任务；控制连接一个任务。不持久化任何状态（重启即清场）。
+- 助手：tokio current-thread；每个进程一个监管任务（读两条管道、收控制消息）与一个写标准输入的任务；控制连接一个任务。不持久化任何状态（重启即清场）。启动器路径取 `current_exe()`：助手本身就是 `andromeda-sandbox`，`/proc/self/exe` 指向的文件 root 所有，不可被替换，与 `Paths::bin` 指向同一文件，测试里又能从复制出的位置运行。
 - 持久化只有在途表与落盘文件。
 
 | 项 | 目标值 |
