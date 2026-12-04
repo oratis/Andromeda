@@ -8,11 +8,18 @@
 //!   their category, ring, kind, ownership and restart effect (T11 §4.12).
 //! - [`prepare`]: creates and repairs the structural and Ring 0 parts of
 //!   `LISA_HOME` before LISA starts (preflight P2 and the fixed part of P3).
+//! - [`plugin`]: renders the `andromeda` LISA plugin (hooks, MCP
+//!   registration) and materializes it into `plugins/andromeda/` (P3).
 
 pub mod layout;
+pub mod plugin;
 pub mod prepare;
 
 pub use layout::{
     Account, Category, Classification, Ownership, PathError, Restart, classify, valid_skill_slug,
+};
+pub use plugin::{
+    HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile, PluginTemplates,
+    materialize, render,
 };
 pub use prepare::{Owners, PrepareError, PrepareReport, prepare_lisa_home};

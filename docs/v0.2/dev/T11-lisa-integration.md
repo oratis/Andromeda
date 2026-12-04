@@ -236,6 +236,13 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
   `<T>` = (F04 `[approvals] call_ttl_seconds` + 60) × 1000，缺省 660000；`<W>` = `call_ttl_seconds` + 30，缺省 630。
   不变量：`<W>` ≤ `<T>`/1000 − 25，即 gate 的期限一定先于 LISA 的超时到达；`andromedad --check` 校验。
 
+现状（T11-5，[`plugin/`](../../../integrations/lisa/plugin/) 与 [`src/plugin.rs`](../../../integrations/lisa/src/plugin.rs)）：出厂模板里二进制路径写作 `@ANDROMEDA@`（由 `Paths::bin(Executable::Andromeda)` 代入，
+仓库里不写死安装路径）、`<W>` 写作 `@WAIT_SECONDS@`、`<T>` 写作字符串 `"@PRE_TIMEOUT_MS@"`（代入为 JSON 数字）、版本写作 `@VERSION@`。
+`render` 拒绝相对路径或含空格、`$`、`;`、`..` 等的二进制路径，并在代入后校验：JSON 合法，每个钩子都是 `type = "command"`、以 `exec <二进制> gate ` 开头、
+不含 `` ` ``、`$`、`;`、`|`、`&`、换行，且有数字 `timeout`；`matcher` 必须带 `^…$` 锚或恰为 `.*`。`HookTiming::from_call_ttl` 按上式算 `<T>`、`<W>` 并检查
+`<W>` ≤ `<T>`/1000 − 25，`call_ttl_seconds` 限 1 秒到 7 天。`materialize` 把渲染结果写成 `plugins/andromeda/` 下属 `andromeda` 的真实目录（目录 0755、文件 0644），
+内容不同即覆盖，多余文件、符号链接一律删除，均计入 `reverted`（T04 记 `drift.reverted`）。插件里的 `skills/` 随 T11-13 的系统技能加入。
+
 `<MATCHER>`（正则，`src/hooks/runner.ts:49-57` 不加锚，这里自己加）：
 
 | 档位 | 正则 | 用途 |
