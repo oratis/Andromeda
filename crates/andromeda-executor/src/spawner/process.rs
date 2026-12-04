@@ -118,7 +118,7 @@ fn resolve(
     cgroup_dir: Option<PathBuf>,
 ) -> Resolved {
     let account = state.accounts.spawnable(request.account);
-    let packet_filter = state.capabilities.egress_filter.installed;
+    let packet_filter = state.capabilities().egress_filter.installed;
     Resolved {
         uid: account.uid,
         gid: account.gid,
