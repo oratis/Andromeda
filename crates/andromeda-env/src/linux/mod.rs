@@ -3,6 +3,7 @@
 
 pub mod boundary;
 pub mod cgroup;
+pub mod kernel;
 pub mod mountinfo;
 
 use std::io;
