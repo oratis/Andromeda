@@ -18,6 +18,19 @@ crate::encoding::string_enum! {
     }
 }
 
+impl PermissionMode {
+    /// Combine independent permission mode restrictions.
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        use PermissionMode::{AskMutating, Auto, ReadOnly};
+        match (self, other) {
+            (ReadOnly, _) | (_, ReadOnly) => ReadOnly,
+            (AskMutating, _) | (_, AskMutating) => AskMutating,
+            (Auto, Auto) => Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "origin", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionOrigin {

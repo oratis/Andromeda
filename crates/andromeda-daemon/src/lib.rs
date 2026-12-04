@@ -1464,6 +1464,20 @@ mod tests {
             "the unit must point taskd at the documented token path"
         );
 
+        assert!(has(&format!(
+            "Environment=ANDROMEDA_STATE_DIR={}",
+            andromeda_core::paths::v1::SYSTEM_STATE_DIR
+        )));
+        let paths = andromeda_core::Paths::for_layout(&andromeda_core::InstallLayout::LinuxFhs)
+            .expect("Linux layout");
+        assert!(has(&format!(
+            "ExecStart={}",
+            paths
+                .bin(andromeda_core::Executable::Andromedad)
+                .expect("installed service executable")
+                .display()
+        )));
+
         // Identity: exactly one runtime identity is declared, and it is the
         // dynamic one. A static `User=`/`Group=` here would reintroduce the
         // two-places problem, because nothing in the tree would own that name.

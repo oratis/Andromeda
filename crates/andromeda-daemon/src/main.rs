@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use andromeda_core::CapabilityKeyring;
+use andromeda_core::paths::v1::{DEV_STATE_DIR, DEV_TOKEN_PATH};
 use andromeda_daemon::Authenticator;
 use andromeda_policy::PolicyEngine;
 use andromeda_runtime::{CapabilityAdmission, FileTaskStore, TaskService};
@@ -15,7 +16,7 @@ use tracing_subscriber::EnvFilter;
 struct Args {
     #[arg(long, env = "ANDROMEDA_LISTEN", default_value = "127.0.0.1:7777")]
     listen: SocketAddr,
-    #[arg(long, env = "ANDROMEDA_STATE_DIR", default_value = ".andromeda/state")]
+    #[arg(long, env = "ANDROMEDA_STATE_DIR", default_value = DEV_STATE_DIR)]
     state_dir: PathBuf,
     /// File holding the local API bearer token.
     ///
@@ -25,12 +26,11 @@ struct Args {
     /// [`Authenticator`], so a missing or unusable token file is a startup
     /// failure, never a downgrade to anonymous access.
     ///
-    /// The shipped unit points this at `/run/andromeda-taskd/token`, inside
-    /// systemd's `RuntimeDirectory=`.
+    /// The shipped unit points this at the token inside systemd's private runtime directory.
     #[arg(
         long,
         env = "ANDROMEDA_AUTH_TOKEN_FILE",
-        default_value = ".andromeda/taskd-token"
+        default_value = DEV_TOKEN_PATH
     )]
     auth_token_file: PathBuf,
     /// JSON file mapping capability issuer key ids to ed25519 verifying keys

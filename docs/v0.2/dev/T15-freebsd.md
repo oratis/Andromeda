@@ -98,39 +98,7 @@ LISA 侧（v0.34.0，只读核对，未运行）：
 
 **`Paths` 抽象。** 路径计算是纯函数，放在 `andromeda-core`（不做 I/O，符合 [T01 §1](./T01-core-contracts.md)；见 §10 第 1 条）：
 
-```rust
-// crates/andromeda-core/src/paths.rs
-pub struct InstallLayout {                 // 只读部分，编译期按 target_os 取默认
-    pub bin_dir: &'static str,             // "/usr/bin" | "/usr/local/bin"
-    pub sbin_dir: &'static str,            // "/usr/bin" | "/usr/local/sbin"
-    pub lib_dir: &'static str,             // "/usr/lib/andromeda" | "/usr/local/lib/andromeda"
-    pub config_file: &'static str,         // "/etc/andromeda/andromedad.toml" | "/usr/local/etc/…"
-    pub runtime_dir: &'static str,         // "/run/andromeda" | "/var/run/andromeda"
-    pub home: &'static str,                // "/var/lib/andromeda" | "/var/db/andromeda"
-}
-pub const fn install_layout() -> Option<InstallLayout>;   // Android 返回 None：一切由部署配置给出（T16）
-
-pub struct PathsConfig {                   // 来自部署配置；缺省项取 install_layout()
-    pub home: Option<PathBuf>, pub runtime_dir: Option<PathBuf>,
-    pub workspace: Option<PathBuf>, pub workspace_aliases: Vec<PathBuf>,
-    pub bin_dir: Option<PathBuf>, pub lib_dir: Option<PathBuf>,   // 只有 Android 需要给出（T16 §4.5）
-}
-pub struct Paths { /* 私有字段，全部为已归一化的绝对路径 */ }
-impl Paths {
-    /// 出错条件：任一路径不是绝对路径或不能通过 normalized_absolute；平台没有默认值且配置未给出。
-    pub fn resolve(layout: Option<InstallLayout>, cfg: &PathsConfig) -> Result<Self, PathsError>;
-    pub fn bin(&self, exe: Executable) -> PathBuf;          // Andromeda | Andromedad | Sandbox | Init
-    pub fn config_file(&self) -> &Path;    pub fn lib_dir(&self) -> &Path;
-    pub fn control_socket(&self) -> PathBuf;  pub fn viewer_socket(&self) -> PathBuf;
-    pub fn spawner_socket(&self) -> PathBuf;  pub fn pid_file(&self) -> PathBuf;
-    pub fn home(&self) -> &Path;           // 以下按 00 §3.3 拼接
-    pub fn kernel_dir(&self) -> PathBuf;   pub fn generations_dir(&self) -> PathBuf;
-    pub fn harness_view(&self) -> PathBuf; pub fn lisa_home(&self) -> PathBuf;
-    pub fn logs_dir(&self) -> PathBuf;     pub fn cache_dir(&self) -> PathBuf;
-    pub fn workspace(&self) -> &Path;      pub fn workspace_aliases(&self) -> &[PathBuf];
-    pub fn builtin_policy(&self) -> PathBuf;  pub fn defaults_harness(&self) -> PathBuf;
-}
-```
+M1 的布局契约位于 [paths.rs](../../../crates/andromeda-core/src/paths.rs)，接口见 [T01 §4.16](./T01-core-contracts.md)。FreeBSD 用 `InstallLayout::FreeBsdLocal`。`Paths::bin` 区分 CLI 和系统服务，未安装的 init 返回 `None`。配置可覆盖 `home`、`runtime_dir`、`workspace`、`workspace_aliases`、`bin_dir`、`lib_dir` 与 `cache_dir`。不指定工作区时，它随状态卷移动。宿主默认没有工作区别名，jail 和 VM 可显式加入 `/workspace`。所有输入都做绝对路径校验，禁止 NUL 和 `..` 分量。路径计算不访问文件系统。
 
 规则：
 
