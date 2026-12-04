@@ -74,6 +74,7 @@ LISA 侧与本文相关的事实（LISA 现状，均为逐行读过的代码）�
 ```text
 crates/andromeda-gateway/src/
 ├── lib.rs           start()、GatewayHandle
+├── config.rs        部署配置的 [secrets]、[gateway] 两段（§5）与网关监听地址校验
 ├── secrets/         mod.rs（SecretStore、SecretValue）、backend.rs（trait）、file.rs、host.rs、import.rs
 ├── registry/        providers.rs、routes.rs、pricing.rs、direction.rs、lisa_env.rs
 ├── token.rs         网关令牌
@@ -889,6 +890,12 @@ total_timeout_seconds = 1800
 require_session = false             # L8 落地后打开
 ca_bundle = ""                      # 留空 = 系统根
 ```
+
+两段的键、缺省值与校验只在 [`config.rs`](../../../crates/andromeda-gateway/src/config.rs) 定义（现状，T05-1）：`andromedad` 解析部署配置时直接嵌入
+`SecretsConfig`、`GatewayConfig`，再以 `GatewayDeploy::new` 组合 `[listen].gateway`。缺省的段与键取上表的值；未知键是错误；
+`import_dir`、`ca_bundle` 为空串表示不设置，否则必须是不含 `..` 的绝对路径；计数、大小与超时不得为 0，`request_body_bytes` 不得大于
+`body_memory_bytes`，连接、首字节与间隔超时不得长于 `total_timeout_seconds`；`[listen].gateway` 只接受回环地址，没有放宽开关；
+`host` 与 `android_keystore` 后端在 T05-17、T05-18 落地前一律拒绝启动。
 
 Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.toml`（§4.5）、`harness.toml` 的 `[budget]`（F05）。
 
