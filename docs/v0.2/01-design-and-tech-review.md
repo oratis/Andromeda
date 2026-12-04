@@ -31,14 +31,14 @@
 | 维度 | 现状 | 出处 |
 |---|---|---|
 | 产品定义 | “面向 PC 与 Mac 硬件的 AI 原生桌面操作系统”，要保留 Windows 的游戏、Office、文件兼容，达到 macOS 的可靠性 | [`README.md`](../../README.md)、[产品开发计划](../legacy/desktop-v0.1/product-development-plan.md) §1 |
-| 系统基座 | Fedora bootc 44 + KDE Plasma 6 + SDDM；镜像内含 LibreOffice、Firefox、Flatpak/Discover、打印扫描、蓝牙、全套 GPU/无线固件、游戏基础包（gamescope、mangohud、i686 图形库）、中文输入法 | [`os/Containerfile`](../../os/Containerfile) |
+| 系统基座 | Fedora bootc 44 + KDE Plasma 6 + SDDM；镜像内含 LibreOffice、Firefox、Flatpak/Discover、打印扫描、蓝牙、全套 GPU/无线固件、游戏基础包（gamescope、mangohud、i686 图形库）、中文输入法 | [`os/Containerfile`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/Containerfile) |
 | 交付形态 | 仅 x86-64 UEFI 离线安装 ISO（记录的 ISO 约 3.8 GiB）；没有容器形态，没有 arm64 | [`README.md`](../../README.md) “Verified evidence”、[`release-beta.yml`](../../.github/workflows/release-beta.yml) |
-| 验收用规格 | 安装验收 VM 为 4 vCPU / 8 GiB 内存 / 64 GiB 磁盘；示例 HCM 要求内存 ≥ 8 GiB | [`os/scripts/test-install.sh`](../../os/scripts/test-install.sh) 第 131、149–150 行；[`examples/hcm/developer-x86_64-pc.json`](../../examples/hcm/developer-x86_64-pc.json) |
+| 验收用规格 | 安装验收 VM 为 4 vCPU / 8 GiB 内存 / 64 GiB 磁盘；示例 HCM 要求内存 ≥ 8 GiB | [`os/scripts/test-install.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-install.sh) 第 131、149–150 行；[`examples/hcm/developer-x86_64-pc.json`](../../examples/hcm/developer-x86_64-pc.json) |
 | Rust 代码 | 7 个 crate，共 16,461 行（含测试）：core 2,047、policy 1,119、runtime 2,856、taskd 2,969、cli 2,698、hardware 3,838、migration 934 | `crates/` |
 | 控制面二进制 | release 构建（macOS arm64）：`andromeda` 2.8 MB，`andromeda-taskd` 4.9 MB；taskd 启动并响应数次请求后常驻内存约 7.7 MB；未带令牌访问 `/healthz` 返回 401，带令牌返回 200 | 本次实测，见下方注 |
 | AI 能力 | **零**。`crates/` 与 `os/` 中没有任何模型调用、provider、MCP、agent loop 代码；没有工具执行器（`Command::new` 只出现在硬件探测与一个测试里） | 全仓 grep |
 | 界面 | GUI 是原样的 KDE Plasma，没有任何 Andromeda 自有界面；CLI 是开发者 CLI（task / hardware / migration 三组子命令） | [`crates/andromeda-cli/src/main.rs`](../../crates/andromeda-cli/src/main.rs) |
-| 控制面服务 | `andromeda-taskd`：回环 HTTP `127.0.0.1:7777`，单一共享 bearer 令牌，systemd `DynamicUser` 单元 | [`crates/andromeda-taskd`](../../crates/andromeda-taskd)、[`andromeda-taskd.service`](../../os/files/usr/lib/systemd/system/andromeda-taskd.service) |
+| 控制面服务 | `andromeda-taskd`：回环 HTTP `127.0.0.1:7777`，单一共享 bearer 令牌，systemd `DynamicUser` 单元 | [`crates/andromeda-taskd`](../../crates/andromeda-taskd)、[`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) |
 | 活跃度 | 212 次提交，集中在 2026-07-26 至 2026-08-14；此后约 3.5 个月无提交 | `git log` |
 
 > 注：二进制体积与内存是在 macOS arm64 上测的，只说明量级；Linux 上的数字要在 M0 重测。
@@ -70,7 +70,7 @@
 | S3 | **隔离与确认都是调用方自报。** `--isolation` 是策略模拟；L3 确认只证明“有人断言确认过” | [任务控制面](../development/task-control-plane.md) “L3 确认的 v0 边界” |
 | S4 | **没有主体身份。** 单一共享令牌，无法区分调用方，不能作为策略的 `subject` | 同上，“明确未实现” |
 | S5 | **范围过宽。** 一份计划同时覆盖游戏、Office、Windows 虚拟机、双平台迁移、实体硬件认证、Mac 裸机、AI 运行时，列了 17 份待写规格，只交付了 4 份 | [实施缺口审计](../legacy/desktop-v0.1/development/implementation-gap-review-2026-08-05.md) |
-| S6 | **停滞与供应链老化。** 3.5 个月无提交；CI 没有 `cargo audit` / `cargo deny`；`fedora-bootc:44` 是未按 digest 固定的滚动标签，Renovate 是否安装仓库自己都无法证明 | `.github/workflows/`、[`os/Containerfile`](../../os/Containerfile) 注释 |
+| S6 | **停滞与供应链老化。** 3.5 个月无提交；CI 没有 `cargo audit` / `cargo deny`；`fedora-bootc:44` 是未按 digest 固定的滚动标签，Renovate 是否安装仓库自己都无法证明 | `.github/workflows/`、[`os/Containerfile`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/Containerfile) 注释 |
 
 S1–S4 是既有评审反复指出、且明确留给“executor 落地前”的问题。v0.2 要引入真实执行（LISA 的 bash、
 写文件、出网），**这四项从“以后再说”变成第一批必须做的工作**。

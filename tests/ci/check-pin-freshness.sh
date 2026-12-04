@@ -71,18 +71,13 @@ MAX_AGE_DAYS="${ANDROMEDA_PIN_MAX_AGE_DAYS:-90}"
 # mistaken for -- a digest the registry no longer serves (UNRESOLVABLE).
 FAIL_ON=""
 
-# Files scanned for image references. os/Containerfile is the Tier A input this
-# script exists for. os/scripts/build-iso.sh is READ ONLY here -- it carries the
-# ghcr.io/osbuild/image-builder-cli pin, which is the same risk class, and
-# reading it costs nothing while leaving ownership of that file untouched.
-SCAN_FILES="os/Containerfile os/scripts/build-iso.sh"
+SCAN_FILES="images/linux/Containerfile"
 
 usage() {
     cat <<'EOF'
 Usage: check-pin-freshness.sh [--fail-on CLASS] [--max-age-days N] [FILE...]
 
-Reports on container image pins found in FILE... (default: os/Containerfile
-and os/scripts/build-iso.sh, relative to the repository root).
+Reports on container image pins found in FILE... (default: images/linux/Containerfile, relative to the repository root).
 
   --fail-on CLASS     promote finding classes to failures. CLASS is one of:
                         unresolvable  fail only when the registry positively
@@ -593,7 +588,7 @@ report_unpinned() {
 # --------------------------------------------------------------------------
 # Containerfile FROM lines are parsed structurally; every other file is swept
 # for digest-bearing references, which is enough to cover pins that live in
-# shell variables (build-iso.sh) without this script needing to know their shape.
+# shell variables without this script needing to know their shape.
 
 DIGEST_RE='[0-9a-f]\{64\}'
 # A reference must START with an alphanumeric. Without that anchor the leading

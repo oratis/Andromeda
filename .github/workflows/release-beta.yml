@@ -8,12 +8,8 @@ name: Beta release
 #
 # Artifacts:
 #   - andromeda CLI binaries for Linux/macOS/Windows (tar.gz / zip + sha256)
-#   - optional Andromeda-Developer-Preview-x86_64.iso (safe interactive
-#     installer, INSTALLER_DEFAULT=0) with sha256 and build manifest
 #   - SHA256SUMS covering every attached asset
 #
-# The destructive *-ci.iso variant is never built here; see
-# skills/github-beta-release/SKILL.md for the full release procedure.
 
 on:
   push:
@@ -25,11 +21,6 @@ on:
         description: "Existing v*-beta* tag to (re)publish"
         required: true
         type: string
-      build_iso:
-        description: "Build and attach the Developer Preview ISO"
-        required: false
-        type: boolean
-        default: true
 
 concurrency:
   group: release-beta-${{ github.event.inputs.tag || github.ref }}
@@ -47,7 +38,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
-      build_iso: ${{ steps.resolve.outputs.build_iso }}
     steps:
       # Pinning policy (matches ci.yml): first-party actions/* are pinned to
       # major tags; third-party actions are pinned to a full commit SHA with a
@@ -56,14 +46,11 @@ jobs:
         id: resolve
         env:
           DISPATCH_TAG: ${{ github.event.inputs.tag }}
-          DISPATCH_BUILD_ISO: ${{ github.event.inputs.build_iso }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             tag="${DISPATCH_TAG}"
-            build_iso="${DISPATCH_BUILD_ISO}"
           else
             tag="${GITHUB_REF_NAME}"
-            build_iso=true
           fi
           case "${tag}" in
             v*-beta*) ;;
@@ -72,8 +59,7 @@ jobs:
               exit 1
               ;;
           esac
-          printf 'tag=%s\nbuild_iso=%s\n' "${tag}" "${build_iso}" \
-            >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "${tag}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.resolve.outputs.tag }}
@@ -156,61 +142,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  iso:
-    name: Developer Preview ISO
-    needs: preflight
-    if: needs.preflight.outputs.build_iso == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.preflight.outputs.tag }}
-      - name: Free runner disk space
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
-        with:
-          tool-cache: true
-          docker-images: true
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes podman runc
-          sudo apt-get clean
-          runtime="$(command -v runc)"
-          printf 'PODMAN_RUNTIME=%s\nBUILDAH_RUNTIME=%s\n' \
-            "${runtime}" "${runtime}" >> "$GITHUB_ENV"
-      - name: Build safe interactive ISO
-        # INSTALLER_DEFAULT=0 (the script default) keeps the interactive
-        # installer as the GRUB default. Never build the destructive
-        # *-ci.iso variant in a release workflow.
-        run: |
-          sudo --preserve-env=PODMAN_RUNTIME,BUILDAH_RUNTIME \
-            os/scripts/build-iso.sh "$GITHUB_WORKSPACE/output"
-          # The oci-archive payload is an E2E-test input, not a release asset.
-          sudo rm -f output/andromeda-v2.tar output/andromeda-v1-history.json
-          sudo chown --recursive "$(id -u):$(id -g)" output
-          ls -lh output
-      - uses: actions/upload-artifact@v4
-        with:
-          name: iso
-          path: |
-            output/Andromeda-Developer-Preview-x86_64.iso
-            output/Andromeda-Developer-Preview-x86_64.iso.sha256
-            output/Andromeda-Developer-Preview-x86_64.manifest.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
   publish:
     name: Publish pre-release
-    needs: [preflight, cli, iso]
-    # Run when the ISO job is skipped (build_iso=false) but never when a
-    # needed job failed.
-    if: >-
-      always() &&
-      needs.preflight.result == 'success' &&
-      needs.cli.result == 'success' &&
-      (needs.iso.result == 'success' || needs.iso.result == 'skipped')
+    needs: [preflight, cli]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -223,39 +157,18 @@ jobs:
           path: assets
           merge-multiple: true
       - name: Assemble assets and SHA256SUMS
-        id: assemble
         run: |
           cd assets
           ls -lh
           # Verify every checksum while all files are still present, then
           # decide what attaches to the release.
           sha256sum --check --strict ./*.sha256
-          # The Developer Preview ISO is ~4 GiB, which is over the 2 GiB
-          # release-asset limit, so in the current steady state it ships as
-          # this run's `iso` workflow artifact and the release notes link to
-          # it. The manifest.json (which records the ISO sha256) still
-          # attaches. This branch flips automatically if the ISO ever fits.
-          iso_note=""
-          iso="Andromeda-Developer-Preview-x86_64.iso"
-          if [[ -f "${iso}" ]]; then
-            size="$(stat --format %s "${iso}")"
-            if (( size > 2147483648 )); then
-              printf 'ISO is %s bytes, over the 2 GiB asset limit.\n' "${size}"
-              rm -f "${iso}" "${iso}.sha256"
-              iso_note="The Developer Preview ISO (${size} bytes) exceeds the"
-              iso_note+=" 2 GiB release-asset limit; download it (with its"
-              iso_note+=" .sha256) from this run's iso artifact: ${GITHUB_SERVER_URL}"
-              iso_note+="/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            fi
-          fi
           rm -f ./*.sha256
           sha256sum ./* > SHA256SUMS
-          printf 'iso_note=%s\n' "${iso_note}" >> "$GITHUB_OUTPUT"
       - name: Create pre-release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.preflight.outputs.tag }}
-          ISO_NOTE: ${{ steps.assemble.outputs.iso_note }}
         run: |
           notes_file="$(mktemp)"
           previous_tag="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
@@ -263,9 +176,6 @@ jobs:
             printf 'Beta pre-release %s. Not a stable release; artifacts are\n' "${TAG}"
             printf 'for testing and feedback only.\n\n'
             printf 'Verify downloads against SHA256SUMS.\n'
-            if [[ -n "${ISO_NOTE}" ]]; then
-              printf '\n%s\n' "${ISO_NOTE}"
-            fi
             if [[ -n "${previous_tag}" ]]; then
               printf '\nFull changelog: %s/%s/compare/%s...%s\n' \
                 "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" \

@@ -43,7 +43,7 @@ VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
 | `ensure_loopback_bind`：启动时拒绝非回环绑定 | 同 `lib.rs` | 沿用于网关与兼容监听 |
 | wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-taskd/src/wire.rs) | 沿用为全部新端点的规范 |
 | 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
-| 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../os/files/usr/lib/systemd/system/andromeda-taskd.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
+| 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromeda-taskd.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
 | 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-taskd/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
 
 crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。

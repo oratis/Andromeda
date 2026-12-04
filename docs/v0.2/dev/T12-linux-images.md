@@ -43,16 +43,16 @@
 
 | 现有内容 | 位置 | v0.2 的处理 |
 |---|---|---|
-| Fedora bootc 44 基座，23 个 `dnf install` 层（KDE、固件、办公、游戏等） | [`os/Containerfile`](../../../os/Containerfile) 39–316 行 | 随桌面路线归档（T18），一个包都不沿用 |
+| Fedora bootc 44 基座，23 个 `dnf install` 层（KDE、固件、办公、游戏等） | [`os/Containerfile`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/Containerfile) 39–316 行 | 随桌面路线归档（T18），一个包都不沿用 |
 | Rust 构建阶段按 digest 固定（`rust:1.85-bookworm@sha256:…`） | 同上 15–21 行 | 做法沿用，换成 trixie 与 T17 更新后的版本 |
 | `fedora-bootc:44` 刻意不按 digest 固定，注释记录了 pin 烂掉的事故（run 30702410393） | 同上 23–39 行；[`supply-chain.md`](../../development/supply-chain.md) | 教训沿用：**先有刷新自动化，再 pin**。Docker Hub 保留历史 digest，风险是“旧”而不是“失效” |
 | `io.andromeda.platform.*` 标签与 `/usr/lib/andromeda/platform.json` | 同上 46–49、324–333 行 | 换成 OCI 标准标签与 `image.json`（§4.6） |
-| `andromeda-taskd.service`：`DynamicUser`、`IPAddressDeny=any`、`ProtectSystem=strict` 等加固 | [`andromeda-taskd.service`](../../../os/files/usr/lib/systemd/system/andromeda-taskd.service) | VM 形态改造为 `andromedad.service`（§4.10） |
+| `andromeda-taskd.service`：`DynamicUser`、`IPAddressDeny=any`、`ProtectSystem=strict` 等加固 | [`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) | VM 形态改造为 `andromedad.service`（§4.10） |
 | `andromeda-ci-verify.service`：`ConditionKernelCommandLine=andromeda.ci=1`、`TimeoutStartSec=12min`、向串口输出 marker | `os/files/usr/lib/systemd/system/andromeda-ci-verify.service` | 模式沿用到 VM 验收（§6.3） |
-| 层预算测试：dnf 层数下限 20、单层上限 2 GiB，目的是防 Anaconda 的 `/var/tmp` 溢出 | [`test-containerfile-layer-budget.sh`](../../../os/scripts/test-containerfile-layer-budget.sh) | 约束对象不存在了；改写为体积与层数上限（§4.8） |
-| 缓存按 ISO 周轮换，防止缓存冻结安全更新 | [`payload-cache-key.sh`](../../../os/scripts/payload-cache-key.sh) | 思路沿用：apt 层缓存随 `DEBIAN_SNAPSHOT` 失效（§4.7） |
-| KVM/TCG 门、OVMF pflash 接线、子进程回收；串口日志规范化；断言库 | [`lib/qemu.sh`](../../../os/scripts/lib/qemu.sh)、[`lib/markers.sh`](../../../os/scripts/lib/markers.sh)、[`lib/assert.sh`](../../../os/scripts/lib/assert.sh) | T18 移到 `tests/lib/`；`qemu.sh` 增加 arm64 固件（§6.3） |
-| 安装验收 VM 规格 4 vCPU / 8 GiB | [`test-install.sh`](../../../os/scripts/test-install.sh) 149–150 行 | 改为 2 vCPU / 6 GiB |
+| 层预算测试：dnf 层数下限 20、单层上限 2 GiB，目的是防 Anaconda 的 `/var/tmp` 溢出 | [`test-containerfile-layer-budget.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-containerfile-layer-budget.sh) | 约束对象不存在了；改写为体积与层数上限（§4.8） |
+| 缓存按 ISO 周轮换，防止缓存冻结安全更新 | [`payload-cache-key.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/payload-cache-key.sh) | 思路沿用：apt 层缓存随 `DEBIAN_SNAPSHOT` 失效（§4.7） |
+| KVM/TCG 门、OVMF pflash 接线、子进程回收；串口日志规范化；断言库 | [`lib/qemu.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/lib/qemu.sh)、[`lib/markers.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/lib/markers.sh)、[`lib/assert.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/lib/assert.sh) | T18 移到 `tests/lib/`；`qemu.sh` 增加 arm64 固件（§6.3） |
+| 安装验收 VM 规格 4 vCPU / 8 GiB | [`test-install.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-install.sh) 149–150 行 | 改为 2 vCPU / 6 GiB |
 
 LISA 侧（只读核对了 LISA 仓库的这些文件，未运行）：
 
@@ -491,7 +491,7 @@ v0.2 不做。这与 T14 的“退路”一致：宿主每个应用版本保留�
 启动顺序：`andromeda-state-setup` → `var-lib-andromeda.mount` → `andromeda-prepare` → `workspace.mount` → `andromeda-apt-apply` →
 `andromeda-sandbox-spawner` → `andromedad`。
 
-**`andromedad.service`**（由 [`andromeda-taskd.service`](../../../os/files/usr/lib/systemd/system/andromeda-taskd.service) 改造）：
+**`andromedad.service`**（由 [`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) 改造）：
 
 ```ini
 [Unit]

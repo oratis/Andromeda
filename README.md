@@ -1,7 +1,6 @@
 # Andromeda
 
 [![CI](https://github.com/oratis/Andromeda/actions/workflows/ci.yml/badge.svg)](https://github.com/oratis/Andromeda/actions/workflows/ci.yml)
-[![Installable OS](https://github.com/oratis/Andromeda/actions/workflows/os-e2e.yml/badge.svg)](https://github.com/oratis/Andromeda/actions/workflows/os-e2e.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](./rust-toolchain.toml)
 [![Status](https://img.shields.io/badge/status-daily%20driver%20candidate-blue.svg)](#current-status)
@@ -783,7 +782,7 @@ in-repo wrapper `os/scripts/gcp-run-e2e.sh`, which creates a single labeled inst
 `--max-run-duration` and deletes it from an EXIT trap. See
 [Daily Driver Candidate E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md).
 
-Upstream contracts are listed in [`os/README.md`](./os/README.md).
+Upstream contracts are listed in [`os/README.md`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/README.md).
 
 ---
 
@@ -895,7 +894,7 @@ task-policy bypass, unsafe update/recovery behavior, firmware, or destructive ha
 | Workflow | Contents |
 |---|---|
 | [`ci.yml`](./.github/workflows/ci.yml) | `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace --locked`, the installer platform guard, and the Containerfile layer budget; plus tests and hardware probing across **ubuntu / macOS / Windows** |
-| [`os-e2e.yml`](./.github/workflows/os-e2e.yml) | shellcheck, then the full UEFI install → first boot → update → rollback run, uploading the ISO, checksum, and serial evidence |
+| [`os-e2e.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/os-e2e.yml) | shellcheck, then the full UEFI install → first boot → update → rollback run, uploading the ISO, checksum, and serial evidence |
 
 Action pinning policy: first-party `actions/*` are pinned to major tags; third-party actions are
 pinned to a full commit SHA with a trailing version comment.
