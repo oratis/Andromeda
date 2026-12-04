@@ -36,8 +36,8 @@ use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
-use crate::capability::{Capability, CapabilitySignature};
 use crate::encoding::{canonical_json, hex};
+use crate::v1::{Capability, CapabilitySignature};
 
 /// Domain separator prefixed to every capability message.
 ///
@@ -363,7 +363,7 @@ mod tests {
     use chrono::{TimeZone as _, Utc};
 
     use super::*;
-    use crate::capability::{CapabilityResource, FileAccess};
+    use crate::v1::{CapabilityResource, FileAccess};
 
     /// A fixed, non-random seed: signing must be reproducible, and no test may
     /// depend on an RNG. Any 32 bytes
