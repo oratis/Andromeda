@@ -15,11 +15,21 @@
 //!   the file backend with crash recovery, and the startup import
 //!   ([`secrets`]).
 //!
-//! The provider registry, routes, gateway tokens and the proxy itself land in
-//! later work items (T05-4 onwards).
+//! - the provider registry: built-in and generation layers, SSRF address
+//!   classes, family route whitelists and the price table ([`registry`]).
+//!
+//! - routes, the LISA-side model names and the model environment injected
+//!   into LISA ([`registry::compile_models`], [`registry::LisaModelEnv`]).
+//!
+//! - gateway tokens: issue, rotate, revoke, hash-only persistence and
+//!   constant-time verification ([`token`]).
+//!
+//! The proxy itself lands in later work items (T05-7 onwards).
 
 pub mod config;
+pub mod registry;
 pub mod secrets;
+pub mod token;
 pub mod wire;
 
 #[cfg(test)]
@@ -32,3 +42,4 @@ pub use secrets::{
     FileBackend, ImportReport, InvalidSecretValue, PutOutcome, RecoveryReport, SecretBackend,
     SecretError, SecretIndex, SecretMeta, SecretSource, SecretStore, SecretValue, import_dir,
 };
+pub use token::{IssuedToken, TokenError, TokenLabel, TokenMatch, TokenStore, TokensLoad};
