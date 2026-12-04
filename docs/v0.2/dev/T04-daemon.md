@@ -228,6 +228,18 @@ pub fn identify(
 实现上用 tokio 的 `UnixStream::peer_cred()`（安全 API，Linux 与 FreeBSD 均可用），
 通过 axum 的连接信息机制把 `PeerCred` 带进请求扩展。
 
+**现状（T04-2）**：判定在 [`peer.rs`](../../../crates/andromeda-daemon/src/peer.rs)，账户解析与组成员缓存在 [`accounts.rs`](../../../crates/andromeda-daemon/src/accounts.rs)，
+监听与中间件在 [`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs)。
+
+- 账户库直接读 `passwd(5)` 与 `group(5)` 文件，不经 NSS（NSS 需要 `unsafe` FFI）；镜像只用本地文件账户（T12）。同名取第一条，畸形行跳过。
+  操作员组成员 = 主组是该组，或列在该组成员表里；读库出错按“不是成员”处理。
+- 第 2 步：三个用户与两个组必须存在（`account_missing`）；三个用户的 UID、两个组的 GID 互不相同（新增码 `account_collision`）；
+  `kernel`、`harness`、`tool` 的 UID 都不能是 0，也不能是操作员组成员（`tool_is_operator`）；守护进程自身 UID 不是 0（`running_as_root`）且等于 `kernel` 账户（新增码 `wrong_account`）。
+  `--check` 做除“自身 UID”以外的全部检查，并检查 `kernel/` 下每一项都属 `kernel` 账户（`volume_owner`）。
+- `LegacyTcp` 取不到对端凭据，按第 3 行返回 `principal_unknown`；v0.1 兼容监听继续用 bearer 令牌（T04-5）。令牌模式（第 2a 行）是 T04-15（M4），本版不实现。
+- 中间件在任何其他层之前识别主体，识别失败直接 401 `principal_unknown`，响应体不含对端信息；识别结果作为 `Caller { principal, uid, listener }` 放进请求扩展。
+- 绑定监听口：路径上是一个没有进程监听的套接字（连接被拒）时删除重建；有进程在监听或路径不是套接字时报 `socket_in_use` 且不动它。绑定后设置模式（控制口 0666）。
+
 ### 4.5 端点表与访问控制
 
 沿用 v0.1 “匿名监听不可表示”的思路：**路由只能通过端点表注册，而端点表的每一项都必须带一个非空的主体列表。**

@@ -135,6 +135,7 @@ fn v2(args: &Args) -> std::process::ExitCode {
         &config,
         andromeda_daemon::config::TrustedOwner::ROOT,
         &layout,
+        Box::new(andromeda_daemon::accounts::FileAccountDb::system()),
     ) {
         Ok(report) => {
             println!("{report}");
