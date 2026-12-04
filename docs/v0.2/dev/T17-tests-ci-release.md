@@ -424,6 +424,11 @@ stages = [
 
 #### 4.8.1 `ci.yml`
 
+M0 的 Rust 矩阵在 Linux amd64、Linux arm64 与 macOS 上运行，runner 标签见
+[GitHub 托管 runner 文档](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。
+M0 的 supply-chain 作业核对工具链固定版本。T17-4 在 Linux 镜像提供可扫描的 pin 后恢复 registry 检查。
+验收注册表与层预算脚本分别在对应模块交付时加入 guards。以下保留完整目标工作流。
+
 ```yaml
 name: CI
 on:
@@ -451,7 +456,7 @@ jobs:
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
-      matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest] }   # arm64 runner 可用性待核实
+      matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest] }   # GitHub 标准 Linux arm64 runner
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
