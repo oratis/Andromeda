@@ -438,7 +438,7 @@ evaluate(rules, env, req, ctx):
 | `approval_denied`、`approval_expired` | Deny | 对应的待确认事项被拒绝、已过期，或已撤销（`Cancelled` 按 `approval_expired` 处理）；已用过的批准（`Consumed`）同样不再放行 |
 | `session_closed` | Deny | 会话已关闭（T03） |
 | `too_many_pending` | Deny | 待确认事项数达到上限，新的询问直接按拒绝处理（T04 §4.8） |
-| `grant_required` | Ask | 没有授权覆盖；批准即放行这一次，批准人可选择把所需授权追加到本会话 |
+| `grant_required` | Ask | 缺少覆盖该动作的授权。批准后由 harness 重试，同一调用按 §4.12 复核摘要。事项提供会话范围且批准人选择该范围时，在放行落盘后追加所需授权 |
 | `needs_confirmation` | Ask | 授权或确认规则要求确认 |
 | `mode_ask_mutating` | Ask | `ask_mutating` 模式下的变更类动作 |
 | `tainted_session` | Ask | 污点会话的敏感动作 |

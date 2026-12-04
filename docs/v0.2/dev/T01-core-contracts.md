@@ -66,8 +66,8 @@ crates/andromeda-core/src/
 
 ### 4.2 标识符
 
-格式见 [00 §5](./00-conventions.md)。实现方式与现有 `ActionId` 相同：对 `Uuid` 的透明新类型，
-实现 `Display`、`FromStr`、`Default`（生成新值）。
+新增的五种 UUID 类型通过 `Default` 生成 UUID v4，`Display` 输出小写带连字符的形式。`FromStr` 和 JSON 反序列化均校验 [00 §5](./00-conventions.md) 规定的版本与文本格式。
+v1 的 `ActionId` 使用 `Uuid::parse_str`，serde 透明包装也沿用原有 UUID 解析行为。已有 v1 计划和任务继续通过原有类型读取。
 
 ```rust
 pub struct SessionId(Uuid);
@@ -547,7 +547,7 @@ pub struct AuditRecord {
     pub v: u8,                             // 记录格式版本，当前为 1
     pub seq: u64,
     pub ts: DateTime<Utc>,
-    pub prev: String,                      // 上一条记录原始字节的 sha256；首条为 64 个 0
+    pub prev: String,                      // 上一行去掉结尾 LF 后的原始字节的 sha256；全链首条为 64 个 0
     pub kind: String,                      // 事件名，取值见 00 §7
     pub principal: Principal,
     pub session: Option<SessionId>,
@@ -558,6 +558,8 @@ pub struct AuditRecord {
     pub data: serde_json::Value,           // 各事件自己的结构，定义在所属模块
 }
 ```
+
+审计链跨分段连续。计算 `prev` 时对磁盘上上一行去掉结尾 LF 的原始字节直接取摘要，行内空白、键序和 UTF-8 编码均参与计算。见 [T03 §4.3.1](./T03-runtime-storage.md)。
 
 `kind` 用字符串而不是枚举，是为了让旧版本能读新版本写的日志；合法取值由 [00 §7](./00-conventions.md) 的注册表约束，
 并有一条测试断言代码里出现的事件名都在注册表中。
@@ -580,8 +582,8 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
     -> SignatureStatus;
 ```
 
-- v1 的 `Capability` 签名字节保持逐字节不变（不加域分隔），已有记录继续可验。
-- 信任内核的签名密钥种子由 T04 在首次启动时生成并存入 `kernel/keys/`；本 crate 仍然不调用任何随机数源。
+- v1 的 [`canonical_signing_bytes`](../../../crates/andromeda-core/src/capability_signing.rs) 已使用固定域前缀 `b"andromeda-capability-v1\n"`（末字节为 LF）。前缀后直接拼接类型化 `Capability` 移除顶层 `signature` 后的规范 JSON 字节。签发和验签都保留该字节序列，历史签名继续可验。
+- 信任内核的签名密钥种子由 T04 在首次启动时生成并存入 `kernel/keys/`。本 crate 的签名接口使用调用方传入的密钥。
 - 密钥 ID 取公钥 sha256 的前 16 个十六进制字符。
 
 这关闭了 v0.1 遗留的“capability 自签发”：签发方是信任内核，私钥在 `kernel/` 下，harness 与工具进程读不到。
