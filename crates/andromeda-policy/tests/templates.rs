@@ -497,3 +497,246 @@ budget = {requests=2}
             && g.budget.as_ref().and_then(|b| b.requests) == Some(2)
     ));
 }
+
+/// Sign an unsigned specification into the envelope that T04 would issue.
+fn issue_from_spec(
+    spec: &andromeda_policy::EnvelopeSpec,
+    origin: &SessionOrigin,
+    p: &Posture,
+) -> Envelope {
+    let key = andromeda_core::SigningKey::from_bytes(&[7; 32]);
+    let grants: Vec<_> = spec
+        .grants
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let mut grant: Grant = serde_json::from_value(json!({
+                "id": format!("7979a783-3202-4c37-81e0-{i:012x}"),
+                "resource": g.resource, "issued_to": "harness", "session": SESSION,
+                "issued_at": now() - TimeDelta::minutes(1), "expires_at": null,
+                "confirmation": g.confirmation, "budget": g.budget,
+                "source": {"from":"generation","generation":1},
+                "signature": {"key_id":"fixture","sig":"00".repeat(64)}}))
+            .unwrap();
+            grant.signature = andromeda_core::sign(&key, &grant).unwrap();
+            grant
+        })
+        .collect();
+    let mut env: Envelope = serde_json::from_value(json!({
+        "id": OTHER, "session": SESSION, "issued_to": "harness", "generation": 1,
+        "mode": spec.mode, "origin": origin, "grants": grants, "budget": spec.budget,
+        "posture_digest": p.digest().unwrap(), "issued_at": now() - TimeDelta::minutes(1),
+        "expires_at": spec.expires_at,
+        "signature": {"key_id":"fixture","sig":"00".repeat(64)}}))
+    .unwrap();
+    env.signature = andromeda_core::sign(&key, &env).unwrap();
+    env
+}
+
+fn child_of(
+    rules: &RuleSet,
+    parent: &Envelope,
+    p: &Posture,
+    routes: &[(ProviderId, Vec<String>)],
+    requested_mode: Option<PermissionMode>,
+) -> Result<andromeda_policy::EnvelopeSpec, TemplateError> {
+    let origin = SessionOrigin::Subagent {
+        parent: parent.session,
+    };
+    let usage = Usage::default();
+    let template_budget = Budget::default();
+    envelope_spec(
+        rules,
+        &EnvelopeRequest {
+            origin: &origin,
+            requested_mode,
+            posture: p,
+            parent: Some(ParentFacts {
+                envelope: parent,
+                usage: &usage,
+                template_budget: &template_budget,
+                generation: andromeda_core::GenerationId::new(1).unwrap(),
+                depth: 0,
+            }),
+            model_routes: routes,
+            now: now(),
+        },
+    )
+}
+
+/// Every factory template carries a finite session budget, so no factory-issued
+/// session can spawn a subagent until shared or allocated accounting exists (T02 §9, Q14).
+#[test]
+fn every_factory_issued_parent_refuses_subagent_delegation() {
+    let rules = rules(BUILTIN, TEMPLATES);
+    let routes = [("local".parse().unwrap(), vec!["small".into()])];
+    let channel = SessionOrigin::Channel {
+        name: "ci_room".parse().unwrap(),
+    };
+    let task = SessionOrigin::Task {
+        task: None,
+        external_ref: Some("task-1".into()),
+    };
+    let mut checked = 0;
+    for origin in [
+        &SessionOrigin::Interactive,
+        &task,
+        &channel,
+        &SessionOrigin::Heartbeat,
+    ] {
+        for kind in [PostureKind::Disposable, PostureKind::Personal] {
+            let p = posture(kind);
+            let spec = envelope_spec(&rules, &request(origin, &p, &routes)).unwrap();
+            assert_ne!(spec.budget, Budget::default());
+            let parent = issue_from_spec(&spec, origin, &p);
+            for mode in [None, Some(PermissionMode::ReadOnly)] {
+                assert_eq!(
+                    child_of(&rules, &parent, &p, &routes, mode),
+                    Err(TemplateError::DelegationAccountingRequired),
+                    "{origin:?} {kind:?}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 8);
+}
+
+#[test]
+fn a_parent_is_refused_unless_it_is_current_live_and_for_the_named_session() {
+    let p = posture(PostureKind::Disposable);
+    let rules = rules(BUILTIN, TEMPLATES);
+    let base = parent_env(&p);
+    assert!(child_of(&rules, &base, &p, &[], None).is_ok());
+
+    // A subagent request without parent facts, and parent facts on a root origin.
+    let sub = SessionOrigin::Subagent {
+        parent: base.session,
+    };
+    assert_eq!(
+        envelope_spec(&rules, &request(&sub, &p, &[])),
+        Err(TemplateError::InvalidParent)
+    );
+    let usage = Usage::default();
+    let cap = Budget::default();
+    let rooted = EnvelopeRequest {
+        parent: Some(ParentFacts {
+            envelope: &base,
+            usage: &usage,
+            template_budget: &cap,
+            generation: andromeda_core::GenerationId::new(1).unwrap(),
+            depth: 0,
+        }),
+        ..request(&SessionOrigin::Interactive, &p, &[])
+    };
+    assert_eq!(
+        envelope_spec(&rules, &rooted),
+        Err(TemplateError::InvalidParent)
+    );
+
+    let mut stale = base.clone();
+    stale.generation = andromeda_core::GenerationId::new(2).unwrap();
+    let mut expired = base.clone();
+    expired.expires_at = now();
+    let mut future = base.clone();
+    future.issued_at = now() + TimeDelta::seconds(1);
+    let mut moved = base.clone();
+    moved.posture_digest = posture(PostureKind::Personal).digest().unwrap();
+    let mut wrong_principal = base.clone();
+    wrong_principal.issued_to = andromeda_core::Principal::Tool;
+    for (name, env) in [
+        ("generation", stale),
+        ("expired", expired),
+        ("not yet valid", future),
+        ("posture", moved),
+        ("principal", wrong_principal),
+    ] {
+        assert_eq!(
+            child_of(&rules, &env, &p, &[], None),
+            Err(TemplateError::InvalidParent),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn child_grants_are_a_narrowed_subset_of_live_parent_grants() {
+    let p = posture(PostureKind::Disposable);
+    let rules = rules(BUILTIN, TEMPLATES);
+    let routes = [("local".parse().unwrap(), vec!["family-*".into()])];
+    let mut env = parent_env(&p);
+    let mut files = grant(&json!({"type":"files","root":"/workspace","access":"read_write"}));
+    files.confirmation = ConfirmationPolicy::Never;
+    let mut expired = files.clone();
+    expired.expires_at = Some(now());
+    let mut operator_only = files.clone();
+    operator_only.issued_to = andromeda_core::Principal::Operator;
+    let mut old_generation = files.clone();
+    old_generation.source = andromeda_core::GrantSource::Generation {
+        generation: andromeda_core::GenerationId::new(2).unwrap(),
+    };
+    // Dropped resources may carry finite budgets: nothing of them is delegated.
+    let mut harness = grant(
+        &json!({"type":"harness","max_ring":"ring1","kinds":["tool"],"allow_executable":true}),
+    );
+    harness.budget = Some(Budget {
+        uses: Some(1),
+        ..Budget::default()
+    });
+    let exec =
+        grant(&json!({"type":"exec","programs":"any","cwd_roots":["/workspace"],"network":"full"}));
+    env.grants.extend([
+        files.clone(),
+        expired,
+        operator_only,
+        old_generation,
+        harness,
+        exec,
+    ]);
+
+    let child = child_of(&rules, &env, &p, &routes, None).unwrap();
+    let kept: Vec<_> = child.grants.iter().map(|g| &g.resource).collect();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert!(matches!(kept[0], Resource::Model { models, .. } if models == &["family-*"]));
+    assert_eq!(kept[1], &files.resource);
+    assert!(matches!(
+        kept[2],
+        Resource::Exec {
+            network: andromeda_core::NetworkNeed::Full,
+            ..
+        }
+    ));
+    for g in &child.grants {
+        let parent = env
+            .grants
+            .iter()
+            .find(|p| {
+                std::mem::discriminant(&p.resource) == std::mem::discriminant(&g.resource)
+                    && (p.resource == g.resource || matches!(p.resource, Resource::Model { .. }))
+            })
+            .unwrap();
+        assert_eq!(
+            ConfirmationPolicy::stricter(parent.confirmation, g.confirmation),
+            g.confirmation,
+            "a child grant must not need less confirmation than its parent"
+        );
+    }
+
+    // A personal posture narrows the inherited exec network to its ceiling, and
+    // the child mode stays within both the parent and the posture.
+    let personal = posture(PostureKind::Personal);
+    let mut env = parent_env(&personal);
+    env.mode = PermissionMode::Auto;
+    env.grants.push(grant(
+        &json!({"type":"exec","programs":"any","cwd_roots":["/workspace"],"network":"full"}),
+    ));
+    let child = child_of(&rules, &env, &personal, &routes, Some(PermissionMode::Auto)).unwrap();
+    assert_eq!(child.mode, PermissionMode::AskMutating);
+    assert!(child.grants.iter().any(|g| matches!(
+        g.resource,
+        Resource::Exec {
+            network: andromeda_core::NetworkNeed::Allowlist,
+            ..
+        }
+    )));
+}
