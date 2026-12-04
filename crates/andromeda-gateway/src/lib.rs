@@ -1,0 +1,34 @@
+//! Model gateway and secret broker for the Andromeda trust kernel (T05).
+//!
+//! Real provider keys live only inside the trust kernel. LISA receives a
+//! loopback-only gateway token; every model request goes through a
+//! credential-injecting reverse proxy on `127.0.0.1:7780`, which applies
+//! admission, budgets, metering and audit on the way
+//! (`docs/v0.2/dev/T05-gateway-secrets.md`).
+//!
+//! This crate is a library linked into `andromedad`. It owns:
+//!
+//! - the `[secrets]` and `[gateway]` sections of the deployment configuration
+//!   ([`config`]); `andromedad` parses the file and embeds these types;
+//! - the control-interface wire DTOs for its endpoints ([`wire`]);
+//! - the secret store: values that cannot be printed, serialized or logged,
+//!   the file backend with crash recovery, and the startup import
+//!   ([`secrets`]).
+//!
+//! The provider registry, routes, gateway tokens and the proxy itself land in
+//! later work items (T05-4 onwards).
+
+pub mod config;
+pub mod secrets;
+pub mod wire;
+
+#[cfg(test)]
+pub(crate) mod golden;
+
+pub use config::{
+    BackendKind, ConfigError, GatewayConfig, GatewayDeploy, SecretsConfig, gateway_listen_addr,
+};
+pub use secrets::{
+    FileBackend, ImportReport, InvalidSecretValue, PutOutcome, RecoveryReport, SecretBackend,
+    SecretError, SecretIndex, SecretMeta, SecretSource, SecretStore, SecretValue, import_dir,
+};

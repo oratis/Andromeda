@@ -1,0 +1,29 @@
+[package]
+name = "andromeda-gateway"
+description = "Model gateway and secret broker for the Andromeda trust kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+andromeda-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Temporary-file names in the secret store; already the workspace's CSPRNG.
+uuid.workspace = true
+# Secret values and gateway tokens are cleared on drop (T05 §4.2.1). Already
+# in the lockfile through ed25519-dalek's `zeroize` feature.
+zeroize = "1.9.0"
+
+[dev-dependencies]
+tempfile = "3.20.0"
+# Parses the documented deploy sections in tests. Same version and features as
+# andromeda-policy, so this adds no lockfile entry; T05-4 promotes it.
+toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
+
+[lints]
+workspace = true
