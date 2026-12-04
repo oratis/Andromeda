@@ -152,7 +152,7 @@ comm -23 /tmp/tests-before.txt /tmp/tests-after.txt    # 只允许出现归档�
 | 目录 `crates/andromeda-taskd` → `crates/andromeda-daemon`；包名 `andromeda-daemon`；库名 `andromeda_daemon` | 路由 `/healthz`、`/v1/tasks…` 与全部 wire DTO |
 | 显式 `[[bin]] name = "andromedad"`、`path = "src/main.rs"`（不写的话二进制会随包名变成 `andromeda-daemon`） | 默认监听 `127.0.0.1:7777` 与 `ensure_loopback_bind` |
 | clap 的 `#[command(name = "andromedad")]`；帮助与报错文案里的进程名 | 环境变量 `ANDROMEDA_LISTEN`、`ANDROMEDA_STATE_DIR`、`ANDROMEDA_AUTH_TOKEN_FILE`、`ANDROMEDA_CAPABILITY_KEYRING`、`ANDROMEDA_ALLOW_NON_LOOPBACK` |
-| CLI 的测试依赖与 `andromeda_taskd::` 引用；提示语 `systemctl status andromedad`、`cargo run --bin andromedad` | `auth.rs` 的 `RUNTIME_DIRECTORY_NAME = "andromeda-taskd"`、`SYSTEM_TOKEN_PATH = "/run/andromeda-taskd/token"`，以及 CLI 里与之相等的常量（改它们会改变运行时路径，属于行为变化） |
+| CLI 的测试依赖与 `andromeda_taskd::` 引用；提示语 `systemctl status andromedad`、`cargo run --bin andromedad` | `auth.rs` 的 `RUNTIME_DIRECTORY_NAME = "andromeda-taskd"`、`SYSTEM_TOKEN_PATH = "/run/andromeda-taskd/token"`，、兼容已有客户端的 `/healthz` 响应中的 `service` 值，以及 CLI 里与之相等的常量（改它们会改变运行时路径，属于行为变化） |
 | 单元文件 `andromeda-taskd.service` → `andromedad.service`，`ExecStart=/usr/bin/andromedad`，`Description`；单元文件测试的路径 | 单元里的 `DynamicUser`、`RuntimeDirectory=andromeda-taskd` 等全部加固项（T12-11 重写） |
 | workspace 成员与 `[workspace.dependencies]` 的键 | CLI 的 `src/taskd.rs` 文件名（T10-1 把它移入 `client/`） |
 
@@ -359,7 +359,7 @@ T01、T02、T08 指向 `reviews/`、威胁模型、AI 专题研究的链接；04
 - [ ] PR-1 至 PR-8 全部合入，每个合入后 CI 全绿，测试清单对比附在 PR 描述里；
 - [ ] 主线不再有 `os/`、`schemas/`、`examples/`、`.github/workflows/os-e2e.yml`；
 - [ ] workspace 成员恰为 §4.4 的六个；`Cargo.lock` 没有版本升级；
-- [ ] `git grep -nE 'andromeda-taskd|andromeda_taskd'` 只出现在：运行时路径常量与单元的 `RuntimeDirectory`（PR-6 有意保留）、
+- [ ] `git grep -nE 'andromeda-taskd|andromeda_taskd'` 只出现在：运行时路径常量与单元的目录、v1 健康响应的服务标识（PR-6 有意保留）、
       tag 永久链接、`docs/reviews/**`、`docs/legacy/**`；
 - [ ] `git grep -nE 'andromeda-(hardware|migration)|os/scripts|os-e2e'` 只出现在 `docs/legacy/**`、`docs/reviews/**`、tag 永久链接、
       skill 的历史事故条目；

@@ -183,9 +183,9 @@ state 在 `/var/lib/andromeda-taskd/state`，由 systemd `DynamicUser` 以 `0700
 的情况（stdout 仍只有 JSON，`| jq` 不受影响）：
 
 ```text
-andromeda task: reading andromeda-taskd at http://127.0.0.1:7777 (token /run/andromeda-taskd/token)
+andromeda task: reading andromedad at http://127.0.0.1:7777 (token /run/andromeda-taskd/token)
 andromeda task: reading the local task store at /home/you/.andromeda/state (in process; this is
-NOT andromeda-taskd's store — pass --connect <URL> for the daemon's tasks)
+NOT andromedad's store — pass --connect <URL> for the daemon's tasks)
 ```
 
 ### 连接模式的鉴权
