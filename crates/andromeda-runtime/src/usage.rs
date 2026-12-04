@@ -1,16 +1,23 @@
 //! The usage ledger (T03 §4.5): resource usage from the gateway (T05) and
-//! the executor (T06), reserved before the side effect and settled after.
+//! the executor (T06), reserved before the side effect and settled after,
+//! or recorded afterwards when no reservation is needed.
 //!
-//! Never undercount: a reservation is synced before the request may go out
-//! and counts at its reserved (upper bound) amount until settled; after a
-//! crash every unsettled reservation is settled at that amount (`recovery`).
-//! A settlement above the reservation is recorded as is and flagged.
+//! Never undercount: a reservation counts in memory before it is written,
+//! is synced before the request may go out, and counts at its reserved
+//! (upper bound) amount until settled; after a crash every unsettled
+//! reservation is settled at that amount (`recovery`). A settlement above
+//! the reservation is recorded as is and flagged.
+//!
+//! Usage counts in the UTC hour and day of its completion (the settlement
+//! or record time, T05 §4.8.4); an open reservation counts in the hour it
+//! was made. Totals are kept in `u128`, so a huge reservation that is
+//! settled lower never wipes other spending.
 //!
 //! Records are chained JSON lines in `usage/ledger/<YYYY-MM-DD>.jsonl`, one
-//! file per UTC day, chained across days. `aggregates.json` folds days whose
-//! raw files retention removed.
+//! file per UTC day, chained across days. `aggregates.json` folds the days
+//! whose raw files compaction removed, built from those records alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -18,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use andromeda_core::audit::previous_line_hash;
 use andromeda_core::{CapabilityId, Principal, ProviderId, SessionId, Usage};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike as _, NaiveDate, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::chain::{self, ChainError, ChainStart, ChainedLog, Recovery};
@@ -26,8 +33,9 @@ use crate::writer::{Append, Durability, LogId, Txn, Writer, WriterError};
 
 /// The writer's name for the current day's ledger file.
 pub const LEDGER_LOG: &str = "ledger";
+const AGGREGATES: &str = "aggregates.json";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Model,
@@ -47,7 +55,8 @@ pub enum SettledBy {
     Dropped,
 }
 
-/// What a reservation is for.
+/// What a usage is for and how much: the body of a reservation or a
+/// record. No session means unattributed (F05's `unattributed_daily`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reservation {
@@ -75,6 +84,8 @@ pub enum LedgerRec {
         usage: Usage,
         exceeded_reservation: bool,
     },
+    /// Usage metered after the fact, without a reservation (T05 §4.8.3).
+    Record { charge: Reservation },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +117,10 @@ pub enum UsageError {
     },
     #[error("ledger is inconsistent: {0}")]
     Corrupt(String),
+    #[error("reservation {0} is not open or is already being settled")]
+    NotOpen(String),
+    #[error("invalid ledger setting: {0}")]
+    Config(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> UsageError + '_ {
@@ -115,121 +130,267 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> UsageError + '_ {
     }
 }
 
-fn add(a: &Usage, b: &Usage) -> Usage {
-    a.saturating_add(b)
+fn sync_dir(dir: &Path) -> Result<(), UsageError> {
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
 }
 
-fn sub(a: &Usage, b: &Usage) -> Usage {
-    Usage {
-        uses: a.uses.saturating_sub(b.uses),
-        requests: a.requests.saturating_sub(b.requests),
-        tokens_in: a.tokens_in.saturating_sub(b.tokens_in),
-        tokens_out: a.tokens_out.saturating_sub(b.tokens_out),
-        cost_usd_micros: a.cost_usd_micros.saturating_sub(b.cost_usd_micros),
-        wall_seconds: a.wall_seconds.saturating_sub(b.wall_seconds),
-        cpu_seconds: a.cpu_seconds.saturating_sub(b.cpu_seconds),
-        egress_bytes: a.egress_bytes.saturating_sub(b.egress_bytes),
+fn sat(v: u128) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
+macro_rules! accumulator {
+    ($($field:ident),+) => {
+        /// A running total in `u128`: adding and then removing a reservation
+        /// is exact even when the sum passes `u64::MAX`.
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Acc {
+            $($field: u128),+
+        }
+
+        impl Acc {
+            fn add(&mut self, u: &Usage) {
+                $(self.$field = self.$field.saturating_add(u128::from(u.$field));)+
+            }
+
+            fn sub(&mut self, u: &Usage) {
+                $(self.$field = self.$field.saturating_sub(u128::from(u.$field));)+
+            }
+
+            fn merge(&mut self, other: &Self) {
+                $(self.$field = self.$field.saturating_add(other.$field);)+
+            }
+
+            fn usage(&self) -> Usage {
+                Usage { $($field: sat(self.$field)),+ }
+            }
+
+            fn is_zero(&self) -> bool {
+                *self == Self::default()
+            }
+        }
+
+        fn exceeds(actual: &Usage, reserved: &Usage) -> bool {
+            false $(|| actual.$field > reserved.$field)+
+        }
+    };
+}
+
+accumulator!(
+    uses,
+    requests,
+    tokens_in,
+    tokens_out,
+    cost_usd_micros,
+    wall_seconds,
+    cpu_seconds,
+    egress_bytes
+);
+
+/// One hourly bucket of `GET /v2/usage` (T05 §4.8.4): source, provider,
+/// model and origin within a UTC hour.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketKey {
+    pub hour: u8,
+    pub source: Source,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bucket {
+    key: BucketKey,
+    usage: Acc,
+}
+
+mod buckets {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    use super::{Acc, Bucket, BucketKey};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<BucketKey, Acc>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        map.iter()
+            .map(|(key, usage)| Bucket {
+                key: key.clone(),
+                usage: *usage,
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<BucketKey, Acc>, D::Error> {
+        Ok(Vec::<Bucket>::deserialize(d)?
+            .into_iter()
+            .map(|b| (b.key, b.usage))
+            .collect())
     }
 }
 
-fn exceeds(actual: &Usage, reserved: &Usage) -> bool {
-    actual.uses > reserved.uses
-        || actual.requests > reserved.requests
-        || actual.tokens_in > reserved.tokens_in
-        || actual.tokens_out > reserved.tokens_out
-        || actual.cost_usd_micros > reserved.cost_usd_micros
-        || actual.wall_seconds > reserved.wall_seconds
-        || actual.cpu_seconds > reserved.cpu_seconds
-        || actual.egress_bytes > reserved.egress_bytes
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DayAcc {
+    all: Acc,
+    unattributed: Acc,
+    by_origin: BTreeMap<String, Acc>,
+    #[serde(with = "buckets")]
+    hours: BTreeMap<BucketKey, Acc>,
 }
 
 /// One day's totals.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DayTotals {
     pub all: Usage,
+    /// Usage without a session (F05 `unattributed_daily`).
+    pub unattributed: Usage,
     /// Key `provider/model`.
     pub by_model: BTreeMap<String, Usage>,
     pub by_origin: BTreeMap<String, Usage>,
-    pub by_source: BTreeMap<String, Usage>,
+    pub by_source: BTreeMap<Source, Usage>,
+    pub hours: BTreeMap<BucketKey, Usage>,
+}
+
+impl DayAcc {
+    fn view(&self) -> DayTotals {
+        let mut by_model: BTreeMap<String, Acc> = BTreeMap::new();
+        let mut by_source: BTreeMap<Source, Acc> = BTreeMap::new();
+        for (key, acc) in &self.hours {
+            if let (Some(p), Some(m)) = (&key.provider, &key.model) {
+                by_model.entry(format!("{p}/{m}")).or_default().merge(acc);
+            }
+            by_source.entry(key.source).or_default().merge(acc);
+        }
+        DayTotals {
+            all: self.all.usage(),
+            unattributed: self.unattributed.usage(),
+            by_model: by_model
+                .iter()
+                .map(|(k, a)| (k.clone(), a.usage()))
+                .collect(),
+            by_origin: self
+                .by_origin
+                .iter()
+                .map(|(k, a)| (k.clone(), a.usage()))
+                .collect(),
+            by_source: by_source.iter().map(|(k, a)| (*k, a.usage())).collect(),
+            hours: self
+                .hours
+                .iter()
+                .map(|(k, a)| (k.clone(), a.usage()))
+                .collect(),
+        }
+    }
+}
+
+/// A budget window (T05 §4.8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LedgerKey {
+    Day(NaiveDate),
+    Month { year: i32, month: u32 },
+    UnattributedDay(NaiveDate),
+    OriginDay(String, NaiveDate),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenEntry {
+    reservation: Reservation,
+    at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    v: u8,
     /// The last record folded and removed from the raw files.
     through_seq: u64,
     through_hash: String,
-    days: BTreeMap<NaiveDate, DayTotals>,
-}
-
-#[derive(Debug, Clone)]
-struct Open {
-    what: Reservation,
-    day: NaiveDate,
+    days: BTreeMap<NaiveDate, DayAcc>,
+    /// Reservations made in folded records and not settled in them.
+    open: BTreeMap<String, OpenEntry>,
 }
 
 #[derive(Debug, Default)]
 struct Totals {
-    open: BTreeMap<String, Open>,
-    sessions: BTreeMap<SessionId, Usage>,
-    grants: BTreeMap<CapabilityId, Usage>,
-    days: BTreeMap<NaiveDate, DayTotals>,
+    open: BTreeMap<String, OpenEntry>,
+    /// Settlements being written: a second settlement is refused.
+    settling: BTreeSet<String>,
+    sessions: BTreeMap<SessionId, Acc>,
+    grants: BTreeMap<CapabilityId, Acc>,
+    days: BTreeMap<NaiveDate, DayAcc>,
+}
+
+fn adjust(slot: &mut Acc, usage: &Usage, add: bool) {
+    if add {
+        slot.add(usage);
+    } else {
+        slot.sub(usage);
+    }
 }
 
 impl Totals {
-    fn charge(&mut self, what: &Reservation, day: NaiveDate, usage: &Usage, sign: i8) {
-        let apply = |slot: &mut Usage| {
-            *slot = if sign > 0 {
-                add(slot, usage)
-            } else {
-                sub(slot, usage)
-            };
-        };
+    fn charge_parties(&mut self, what: &Reservation, usage: &Usage, add: bool) {
         if let Some(s) = what.session {
-            apply(self.sessions.entry(s).or_default());
+            adjust(self.sessions.entry(s).or_default(), usage, add);
         }
         if let Some(g) = what.grant {
-            apply(self.grants.entry(g).or_default());
+            adjust(self.grants.entry(g).or_default(), usage, add);
         }
-        let totals = self.days.entry(day).or_default();
-        apply(&mut totals.all);
-        if let (Some(p), Some(m)) = (&what.provider, &what.model) {
-            apply(totals.by_model.entry(format!("{p}/{m}")).or_default());
+    }
+
+    fn charge_time(&mut self, what: &Reservation, at: DateTime<Utc>, usage: &Usage, add: bool) {
+        let day = self.days.entry(at.date_naive()).or_default();
+        adjust(&mut day.all, usage, add);
+        if what.session.is_none() {
+            adjust(&mut day.unattributed, usage, add);
         }
         if let Some(o) = &what.origin {
-            apply(totals.by_origin.entry(o.clone()).or_default());
+            adjust(day.by_origin.entry(o.clone()).or_default(), usage, add);
         }
-        let source = serde_json::to_value(what.source)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        apply(totals.by_source.entry(source).or_default());
+        let key = BucketKey {
+            hour: u8::try_from(at.hour()).unwrap_or(0),
+            source: what.source,
+            provider: what.provider.as_ref().map(ToString::to_string),
+            model: what.model.clone(),
+            origin: what.origin.clone(),
+        };
+        let bucket = day.hours.entry(key.clone()).or_default();
+        adjust(bucket, usage, add);
+        if bucket.is_zero() {
+            day.hours.remove(&key);
+        }
+    }
+
+    fn charge(&mut self, what: &Reservation, at: DateTime<Utc>, usage: &Usage, add: bool) {
+        self.charge_parties(what, usage, add);
+        self.charge_time(what, at, usage, add);
     }
 
     fn apply(&mut self, rec: &LedgerRec, ts: DateTime<Utc>) -> Result<(), UsageError> {
         match rec {
-            LedgerRec::Reserve {
-                id,
-                reservation: what,
-            } => {
-                let day = ts.date_naive();
-                self.charge(what, day, &what.usage, 1);
-                if self
-                    .open
-                    .insert(
-                        id.clone(),
-                        Open {
-                            what: what.clone(),
-                            day,
-                        },
-                    )
-                    .is_some()
-                {
+            LedgerRec::Reserve { id, reservation } => {
+                if self.open.contains_key(id) {
                     return Err(UsageError::Corrupt(format!(
                         "reservation {id} appears twice"
                     )));
                 }
+                self.charge(reservation, ts, &reservation.usage, true);
+                self.open.insert(
+                    id.clone(),
+                    OpenEntry {
+                        reservation: reservation.clone(),
+                        at: ts,
+                    },
+                );
             }
             LedgerRec::Settle { id, usage, .. } => {
                 let Some(open) = self.open.remove(id) else {
@@ -237,12 +398,76 @@ impl Totals {
                         "settlement of unknown reservation {id}"
                     )));
                 };
-                // Replace the provisional reserved amount by the actual one.
-                self.charge(&open.what, open.day, &open.what.usage, -1);
-                self.charge(&open.what, open.day, usage, 1);
+                // The provisional amount leaves the reservation's hour; the
+                // actual one counts at completion.
+                let what = &open.reservation;
+                self.charge(what, open.at, &what.usage, false);
+                self.charge(what, ts, usage, true);
             }
+            LedgerRec::Record { charge } => self.charge(charge, ts, &charge.usage, true),
         }
         Ok(())
+    }
+
+    /// Undo a reservation whose write failed.
+    fn withdraw(&mut self, id: &str) {
+        if let Some(open) = self.open.remove(id) {
+            let what = open.reservation;
+            self.charge(&what, open.at, &what.usage, false);
+        }
+    }
+
+    fn key_total(&self, key: &LedgerKey) -> Usage {
+        let day = |d: &NaiveDate| self.days.get(d);
+        match key {
+            LedgerKey::Day(d) => day(d).map(|t| t.all.usage()).unwrap_or_default(),
+            LedgerKey::UnattributedDay(d) => {
+                day(d).map(|t| t.unattributed.usage()).unwrap_or_default()
+            }
+            LedgerKey::OriginDay(o, d) => day(d)
+                .and_then(|t| t.by_origin.get(o))
+                .map(Acc::usage)
+                .unwrap_or_default(),
+            LedgerKey::Month { year, month } => {
+                let mut acc = Acc::default();
+                for (_, t) in self
+                    .days
+                    .iter()
+                    .filter(|(d, _)| d.year() == *year && d.month() == *month)
+                {
+                    acc.merge(&t.all);
+                }
+                acc.usage()
+            }
+        }
+    }
+}
+
+/// Read-only totals for a [`UsageStore::reserve_if`] check.
+pub struct LedgerView<'a>(&'a Totals);
+
+impl LedgerView<'_> {
+    #[must_use]
+    pub fn session(&self, session: SessionId) -> Usage {
+        self.0
+            .sessions
+            .get(&session)
+            .map(Acc::usage)
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn grant(&self, grant: CapabilityId) -> Usage {
+        self.0
+            .grants
+            .get(&grant)
+            .map(Acc::usage)
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
+        keys.iter().map(|k| self.0.key_total(k)).collect()
     }
 }
 
@@ -279,12 +504,40 @@ fn read_lines(path: &Path) -> Result<Vec<(Line, String)>, UsageError> {
         .collect()
 }
 
+fn read_snapshot(dir: &Path) -> Result<Option<Snapshot>, UsageError> {
+    let path = dir.join(AGGREGATES);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let snapshot: Snapshot = serde_json::from_slice(&bytes)
+                .map_err(|e| UsageError::Corrupt(format!("{AGGREGATES}: {e}")))?;
+            if snapshot.v != 1 {
+                return Err(UsageError::Corrupt(format!("{AGGREGATES}: version")));
+            }
+            Ok(Some(snapshot))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(UsageError::Io { path, source }),
+    }
+}
+
+/// The totals a snapshot stands for, with its open reservations.
+fn seeded(snapshot: Option<&Snapshot>) -> Totals {
+    let mut totals = Totals::default();
+    if let Some(s) = snapshot {
+        totals.days.clone_from(&s.days);
+        totals.open.clone_from(&s.open);
+    }
+    totals
+}
+
 /// The ledger as found at start, before the writer takes the current file.
 #[derive(Debug)]
 pub struct OpenedLedger {
     pub log: ChainedLog,
     pub day: NaiveDate,
     pub recovery: Recovery,
+    /// Folded files an interrupted compaction had not deleted yet.
+    pub compaction_leftovers: usize,
     totals: Totals,
     snapshot_through: (u64, String),
 }
@@ -295,6 +548,7 @@ pub struct LedgerState {
     totals: Totals,
     day: NaiveDate,
     snapshot_through: (u64, String),
+    orphans: Vec<String>,
 }
 
 impl OpenedLedger {
@@ -307,48 +561,64 @@ impl OpenedLedger {
     /// The current day's log (for the writer, under [`LEDGER_LOG`]) and the replayed state.
     #[must_use]
     pub fn into_parts(self) -> (ChainedLog, LedgerState) {
+        let orphans = self.totals.open.keys().cloned().collect();
         (
             self.log,
             LedgerState {
                 totals: self.totals,
                 day: self.day,
                 snapshot_through: self.snapshot_through,
+                orphans,
             },
         )
     }
 }
 
-/// Verify every retained day file (chained across days), repair the last
-/// file's torn tail, and replay all records into the running totals.
+/// Load `aggregates.json`, delete files an interrupted compaction already
+/// folded, verify every retained day file (chained across days), repair the
+/// last file's torn tail, and replay all records into the running totals.
 ///
 /// # Errors
 /// I/O errors, a broken chain, or records that do not add up.
 pub fn open_ledger(dir: &Path, now: DateTime<Utc>) -> Result<OpenedLedger, UsageError> {
-    fs::create_dir_all(dir).map_err(io(dir))?;
-    let snapshot: Option<Snapshot> = match fs::read(dir.join("aggregates.json")) {
-        Ok(bytes) => Some(
-            serde_json::from_slice(&bytes)
-                .map_err(|e| UsageError::Corrupt(format!("aggregates.json: {e}")))?,
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(UsageError::Io {
-                path: dir.join("aggregates.json"),
-                source: e,
-            });
-        }
-    };
-    let mut totals = Totals::default();
-    let mut start = ChainStart::genesis();
-    if let Some(s) = &snapshot {
-        totals.days = s.days.clone();
-        start = ChainStart {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(io(dir))?;
+    let snapshot = read_snapshot(dir)?;
+    let mut totals = seeded(snapshot.as_ref());
+    // Reservations carried by the snapshot count for their session and
+    // grant again, so their settlement replays exactly.
+    let carried: Vec<Reservation> = totals
+        .open
+        .values()
+        .map(|o| o.reservation.clone())
+        .collect();
+    for what in &carried {
+        totals.charge_parties(what, &what.usage, true);
+    }
+    let mut start = snapshot
+        .as_ref()
+        .map_or_else(ChainStart::genesis, |s| ChainStart {
             first_seq: s.through_seq + 1,
             prev: s.through_hash.clone(),
-        };
-    }
+        });
     let snapshot_through = (start.first_seq - 1, start.prev.clone());
-    let files = ledger_files(dir)?;
+    let mut files = ledger_files(dir)?;
+    let mut compaction_leftovers = 0;
+    if snapshot.is_some() {
+        while files.len() > 1 {
+            let last = read_lines(&files[0].1)?.last().map(|(l, _)| l.seq);
+            if last.is_none_or(|seq| seq > snapshot_through.0) {
+                break;
+            }
+            let (_, path) = files.remove(0);
+            fs::remove_file(&path).map_err(io(&path))?;
+            sync_dir(dir)?;
+            compaction_leftovers += 1;
+        }
+    }
     let today = now.date_naive();
     let Some((last_day, last_path)) = files.last().cloned() else {
         let log = ChainedLog::create(&day_file(dir, today), &start, valid_line)?;
@@ -356,6 +626,7 @@ pub fn open_ledger(dir: &Path, now: DateTime<Utc>) -> Result<OpenedLedger, Usage
             log,
             day: today,
             recovery: Recovery::Clean,
+            compaction_leftovers,
             totals,
             snapshot_through,
         });
@@ -383,6 +654,7 @@ pub fn open_ledger(dir: &Path, now: DateTime<Utc>) -> Result<OpenedLedger, Usage
         log,
         day: last_day,
         recovery,
+        compaction_leftovers,
         totals,
         snapshot_through,
     })
@@ -392,6 +664,8 @@ struct Inner {
     totals: Totals,
     day: NaiveDate,
     snapshot_through: (u64, String),
+    /// Reservations open at start; only these are settled by `recover`.
+    orphans: Vec<String>,
 }
 
 /// Handle to the ledger, cheap to clone.
@@ -400,6 +674,8 @@ pub struct UsageStore {
     writer: Writer,
     dir: PathBuf,
     inner: Arc<Mutex<Inner>>,
+    /// Serializes the change to a new day's file.
+    roll: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for UsageStore {
@@ -423,6 +699,12 @@ fn line_for(rec: LedgerRec, ts: DateTime<Utc>) -> Append {
     })
 }
 
+fn joined<T>(
+    result: Result<Result<T, UsageError>, tokio::task::JoinError>,
+) -> Result<T, UsageError> {
+    result.map_err(|e| UsageError::Corrupt(format!("ledger task failed: {e}")))?
+}
+
 impl UsageStore {
     /// The store over a writer that owns the ledger log under [`LEDGER_LOG`].
     #[must_use]
@@ -431,6 +713,7 @@ impl UsageStore {
             totals,
             day,
             snapshot_through,
+            orphans,
         } = state;
         Self {
             writer,
@@ -439,7 +722,9 @@ impl UsageStore {
                 totals,
                 day,
                 snapshot_through,
+                orphans,
             })),
+            roll: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -447,9 +732,14 @@ impl UsageStore {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Start a new day file (chained to the last one) when `now` is a later UTC day.
+    /// Start a new day file (chained to the last one) when `now` is a later
+    /// UTC day. Concurrent callers wait for one change.
     async fn roll_day(&self, now: DateTime<Utc>) -> Result<(), UsageError> {
         let today = now.date_naive();
+        if self.lock().day >= today {
+            return Ok(());
+        }
+        let _guard = self.roll.lock().await;
         if self.lock().day >= today {
             return Ok(());
         }
@@ -470,8 +760,64 @@ impl UsageStore {
         Ok(())
     }
 
-    /// Reserve an upper bound before the side effect. Synced before return:
-    /// if it cannot be written, the request must not go out.
+    /// Reserve an upper bound before the side effect, if `check` allows it.
+    /// The check runs under the ledger lock against totals that already
+    /// include every earlier reservation, and a passing reservation counts at
+    /// once, so two concurrent callers cannot both pass a limit only one of
+    /// them fits. The reservation is synced before the ticket is returned
+    /// (if it cannot be written, the request must not go out) and withdrawn
+    /// if the write fails. Returns `None` when the check refuses.
+    ///
+    /// # Errors
+    /// Writer failures.
+    pub async fn reserve_if(
+        &self,
+        what: Reservation,
+        now: DateTime<Utc>,
+        check: impl FnOnce(&LedgerView<'_>) -> bool,
+    ) -> Result<Option<UsageTicket>, UsageError> {
+        self.roll_day(now).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let rec = LedgerRec::Reserve {
+            id: id.clone(),
+            reservation: what.clone(),
+        };
+        {
+            let mut inner = self.lock();
+            if !check(&LedgerView(&inner.totals)) {
+                return Ok(None);
+            }
+            inner.totals.apply(&rec, now)?;
+        }
+        // On its own task, so a caller that goes away cannot leave the
+        // memory and the file disagreeing.
+        let store = self.clone();
+        let task_id = id.clone();
+        joined(
+            tokio::spawn(async move {
+                let written = store
+                    .writer
+                    .write(Txn {
+                        appends: vec![line_for(rec, now)],
+                        durability: Durability::Sync,
+                    })
+                    .await;
+                if written.is_err() {
+                    store.lock().totals.withdraw(&task_id);
+                }
+                written.map(|_| ()).map_err(UsageError::from)
+            })
+            .await,
+        )?;
+        Ok(Some(UsageTicket {
+            store: self.clone(),
+            id,
+            reserved: what.usage,
+            settled: false,
+        }))
+    }
+
+    /// [`UsageStore::reserve_if`] without a check.
     ///
     /// # Errors
     /// Writer failures.
@@ -480,25 +826,36 @@ impl UsageStore {
         what: Reservation,
         now: DateTime<Utc>,
     ) -> Result<UsageTicket, UsageError> {
-        self.roll_day(now).await?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let rec = LedgerRec::Reserve {
-            id: id.clone(),
-            reservation: what.clone(),
-        };
-        self.writer
-            .write(Txn {
-                appends: vec![line_for(rec.clone(), now)],
-                durability: Durability::Sync,
+        self.reserve_if(what, now, |_| true)
+            .await?
+            .ok_or_else(|| UsageError::Corrupt("an unconditional reservation was refused".into()))
+    }
+
+    /// Record usage metered after the fact (T05 §4.8.4 `record_model`). It
+    /// counts in memory at once and stays counted even if the write fails,
+    /// because the usage already happened; the write is `Batched`.
+    ///
+    /// # Errors
+    /// Writer failures (the gateway then refuses new requests, T05 §4.8.4).
+    pub async fn record(&self, charge: Reservation, at: DateTime<Utc>) -> Result<(), UsageError> {
+        self.roll_day(at).await?;
+        let rec = LedgerRec::Record { charge };
+        self.lock().totals.apply(&rec, at)?;
+        let store = self.clone();
+        joined(
+            tokio::spawn(async move {
+                store
+                    .writer
+                    .write(Txn {
+                        appends: vec![line_for(rec, at)],
+                        durability: Durability::Batched,
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(UsageError::from)
             })
-            .await?;
-        self.lock().totals.apply(&rec, now)?;
-        Ok(UsageTicket {
-            store: self.clone(),
-            id,
-            reserved: what.usage,
-            settled: false,
-        })
+            .await,
+        )
     }
 
     async fn settle_id(
@@ -509,13 +866,17 @@ impl UsageStore {
         now: DateTime<Utc>,
     ) -> Result<(), UsageError> {
         let reserved = {
-            let inner = self.lock();
-            inner
+            let mut inner = self.lock();
+            let reserved = inner
                 .totals
                 .open
                 .get(id)
-                .map(|o| o.what.usage.clone())
-                .ok_or_else(|| UsageError::Corrupt(format!("reservation {id} is not open")))?
+                .map(|o| o.reservation.usage.clone())
+                .ok_or_else(|| UsageError::NotOpen(id.to_owned()))?;
+            if !inner.totals.settling.insert(id.to_owned()) {
+                return Err(UsageError::NotOpen(id.to_owned()));
+            }
+            reserved
         };
         let rec = LedgerRec::Settle {
             id: id.to_owned(),
@@ -523,13 +884,21 @@ impl UsageStore {
             usage: actual.clone(),
             exceeded_reservation: exceeds(actual, &reserved),
         };
-        self.roll_day(now).await?;
-        self.writer
-            .write(Txn {
-                appends: vec![line_for(rec.clone(), now)],
-                durability: Durability::Batched,
-            })
-            .await?;
+        let written = match self.roll_day(now).await {
+            Ok(()) => self
+                .writer
+                .write(Txn {
+                    appends: vec![line_for(rec.clone(), now)],
+                    durability: Durability::Batched,
+                })
+                .await
+                .map(|_| ())
+                .map_err(UsageError::from),
+            Err(e) => Err(e),
+        };
+        let mut inner = self.lock();
+        inner.totals.settling.remove(id);
+        written?;
         if let LedgerRec::Settle {
             exceeded_reservation: true,
             ..
@@ -540,48 +909,49 @@ impl UsageStore {
                 "usage exceeded its reservation; the reserved bound was not an upper bound"
             );
         }
-        self.lock().totals.apply(&rec, now)
+        inner.totals.apply(&rec, now)
     }
 
-    /// Settle every reservation a crash left open, at its reserved amount.
+    /// Settle the reservations a crash left open (those open at start, not
+    /// live tickets), at their reserved amount.
     ///
     /// # Errors
-    /// Writer failures.
+    /// Writer failures; the rest stay open and count at their reserved amount.
     pub async fn recover(&self, now: DateTime<Utc>) -> Result<usize, UsageError> {
-        let open: Vec<(String, Usage)> = self
-            .lock()
-            .totals
-            .open
-            .iter()
-            .map(|(id, o)| (id.clone(), o.what.usage.clone()))
-            .collect();
-        for (id, reserved) in &open {
-            self.settle_id(id, SettledBy::Recovery, reserved, now)
-                .await?;
+        let orphans = std::mem::take(&mut self.lock().orphans);
+        let mut settled = 0;
+        for id in orphans {
+            let reserved = self
+                .lock()
+                .totals
+                .open
+                .get(&id)
+                .map(|o| o.reservation.usage.clone());
+            if let Some(reserved) = reserved {
+                self.settle_id(&id, SettledBy::Recovery, &reserved, now)
+                    .await?;
+                settled += 1;
+            }
         }
         self.writer.flush().await?;
-        Ok(open.len())
+        Ok(settled)
     }
 
     /// Resource usage of a session so far (reserved amounts count until settled).
     #[must_use]
     pub fn session(&self, session: SessionId) -> Usage {
-        self.lock()
-            .totals
-            .sessions
-            .get(&session)
-            .cloned()
-            .unwrap_or_default()
+        LedgerView(&self.lock().totals).session(session)
     }
 
     #[must_use]
     pub fn grant(&self, grant: CapabilityId) -> Usage {
-        self.lock()
-            .totals
-            .grants
-            .get(&grant)
-            .cloned()
-            .unwrap_or_default()
+        LedgerView(&self.lock().totals).grant(grant)
+    }
+
+    /// The totals of each budget window (T05 §4.8.4); memory only.
+    #[must_use]
+    pub fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
+        LedgerView(&self.lock().totals).totals(keys)
     }
 
     #[must_use]
@@ -590,71 +960,78 @@ impl UsageStore {
             .totals
             .days
             .get(&day)
-            .cloned()
+            .map(DayAcc::view)
             .unwrap_or_default()
     }
 
-    /// Sum of `all` over the days in `from..=to` (daily and monthly windows).
+    /// Sum of `all` over the days in `from..=to`.
     #[must_use]
     pub fn between(&self, from: NaiveDate, to: NaiveDate) -> Usage {
-        self.lock()
-            .totals
-            .days
-            .range(from..=to)
-            .fold(Usage::default(), |acc, (_, d)| add(&acc, &d.all))
+        let inner = self.lock();
+        let mut acc = Acc::default();
+        for (_, d) in inner.totals.days.range(from..=to) {
+            acc.merge(&d.all);
+        }
+        acc.usage()
     }
 
-    /// Fold raw files older than `raw_retain_days` into `aggregates.json`
-    /// and delete them; drop day totals older than `aggregate_retain_days`.
-    /// Files still holding an open reservation are kept.
+    /// Fold raw files of days before `now - raw_retain_days` (and before the
+    /// current file) into `aggregates.json`, then delete them; drop day
+    /// totals older than `aggregate_retain_days`. The snapshot is built from
+    /// the previous snapshot and the folded records alone, with the
+    /// reservations still open at that point, so a reservation settled in a
+    /// later file replays exactly. The snapshot is replaced atomically before
+    /// any file goes, and [`open_ledger`] deletes files an interrupted
+    /// compaction left. Blocking I/O: run it off the request path.
     ///
     /// # Errors
-    /// I/O errors.
+    /// `raw_retain_days < 2` or `aggregate_retain_days < raw_retain_days`;
+    /// I/O errors and inconsistent records.
     pub fn compact(
         &self,
         now: DateTime<Utc>,
         raw_retain_days: u32,
         aggregate_retain_days: u32,
     ) -> Result<Vec<PathBuf>, UsageError> {
+        if raw_retain_days < 2 || aggregate_retain_days < raw_retain_days {
+            return Err(UsageError::Config(format!(
+                "raw_retain_days {raw_retain_days} must be at least 2 and no more than aggregate_retain_days {aggregate_retain_days}"
+            )));
+        }
         let today = now.date_naive();
         let raw_cutoff = today - chrono::Days::new(u64::from(raw_retain_days));
         let agg_cutoff = today - chrono::Days::new(u64::from(aggregate_retain_days));
-        let current = self.lock().day;
-        let open_days: Vec<NaiveDate> = self.lock().totals.open.values().map(|o| o.day).collect();
+        let (current, mut through) = {
+            let inner = self.lock();
+            (inner.day, inner.snapshot_through.clone())
+        };
+        let mut folded = seeded(read_snapshot(&self.dir)?.as_ref());
         let mut removed = Vec::new();
-        let mut through = self.lock().snapshot_through.clone();
-        // Days before this one are folded; it and later days stay as raw files.
-        let mut first_kept = current;
         for (day, path) in ledger_files(&self.dir)? {
-            if day >= raw_cutoff || day >= current || open_days.iter().any(|d| *d <= day) {
-                first_kept = day;
+            if day >= raw_cutoff || day >= current {
                 break;
             }
-            let lines = read_lines(&path)?;
-            if let Some((last, hash)) = lines.last() {
-                through = (last.seq, hash.clone());
+            for (line, hash) in read_lines(&path)? {
+                folded.apply(&line.rec, line.ts)?;
+                through = (line.seq, hash);
             }
             removed.push(path);
         }
         if removed.is_empty() {
             return Ok(removed);
         }
-        let days: BTreeMap<NaiveDate, DayTotals> = self
-            .lock()
-            .totals
-            .days
-            .iter()
-            .filter(|(d, _)| **d >= agg_cutoff && **d < first_kept)
-            .map(|(d, t)| (*d, t.clone()))
-            .collect();
+        folded.days.retain(|d, _| *d >= agg_cutoff);
         let snapshot = Snapshot {
+            v: 1,
             through_seq: through.0,
             through_hash: through.1.clone(),
-            days,
+            days: folded.days,
+            open: folded.open,
         };
         let tmp = self.dir.join(".aggregates.json.tmp");
+        let _ = fs::remove_file(&tmp);
         let mut options = OpenOptions::new();
-        options.create(true).write(true).truncate(true);
+        options.create_new(true).write(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&tmp).map_err(io(&tmp))?;
@@ -662,14 +1039,12 @@ impl UsageStore {
             serde_json::to_vec(&snapshot).map_err(|e| UsageError::Corrupt(e.to_string()))?;
         file.write_all(&bytes).map_err(io(&tmp))?;
         file.sync_all().map_err(io(&tmp))?;
-        let path = self.dir.join("aggregates.json");
+        let path = self.dir.join(AGGREGATES);
         fs::rename(&tmp, &path).map_err(io(&path))?;
-        File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(io(&self.dir))?;
-        // The snapshot names the last folded record before any file goes.
+        sync_dir(&self.dir)?;
         for file in &removed {
             fs::remove_file(file).map_err(io(file))?;
+            sync_dir(&self.dir)?;
         }
         let mut inner = self.lock();
         inner.snapshot_through = through;
@@ -707,7 +1082,8 @@ impl UsageTicket {
         &self.reserved
     }
 
-    /// Record the actual usage.
+    /// Record the actual usage. The settlement runs on its own task, so it
+    /// completes even if this future is dropped.
     ///
     /// # Errors
     /// Writer failures; the reservation then stays open and counts at its
@@ -719,7 +1095,9 @@ impl UsageTicket {
         now: DateTime<Utc>,
     ) -> Result<(), UsageError> {
         self.settled = true;
-        self.store.settle_id(&self.id, by, &actual, now).await
+        let store = self.store.clone();
+        let id = self.id.clone();
+        joined(tokio::spawn(async move { store.settle_id(&id, by, &actual, now).await }).await)
     }
 }
 

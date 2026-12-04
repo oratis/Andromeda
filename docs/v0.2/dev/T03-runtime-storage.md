@@ -285,39 +285,51 @@ pub struct SessionState {
 两者各走一次落盘，热路径上的授权只需写会话日志与审计。账本记录：
 
 ```json
-{"v":1,"seq":9001,"ts":"…","prev":"…","rec":{"type":"reserve","id":"<UUID>","session":"<SessionId|null>","grant":"<CapabilityId|null>",
- "principal":"harness","source":"model","provider":"anthropic","model":"claude-sonnet-x","usage":{"requests":1,"tokens_in":98304,"tokens_out":8192}}}
-{"v":1,"seq":9002,"ts":"…","prev":"…","rec":{"type":"settle","id":"<同上>","by":"gateway","usage":{"requests":1,"tokens_in":24311,"tokens_out":812}}}
+{"v":1,"seq":9001,"ts":"…","prev":"…","rec":{"type":"reserve","id":"<UUID>","reservation":{"session":"<SessionId|null>","grant":"<CapabilityId|null>",
+ "principal":"harness","source":"model","origin":"interactive","provider":"anthropic","model":"claude-sonnet-x","usage":{"uses":0,"requests":1,"tokens_in":98304,"tokens_out":8192,…}}}}
+{"v":1,"seq":9002,"ts":"…","prev":"…","rec":{"type":"settle","id":"<同上>","by":"gateway","usage":{"uses":0,"requests":1,"tokens_in":24311,"tokens_out":812,…},"exceeded_reservation":false}}
+{"v":1,"seq":9003,"ts":"…","prev":"…","rec":{"type":"record","charge":{"session":null,…,"usage":{…}}}}
 ```
+
+`usage` 总是写出 T01 `Usage` 的全部八个维度。`record` 是不经预留、事后计量的用量（T05 §4.8.3 的模型请求按此记账）。用量计入**完成时刻**（结算或记录行的 `ts`）所在的 UTC 小时与日，
+与 T05 §4.8.4 一致；未结算的预留按预留时刻计入。没有会话的用量另计为“未归属”（F05 `unattributed_daily`）。
 
 **不少计的做法：先预留、后结算。** 副作用发生前写 `reserve`（同步落盘，写不进去就拒绝该请求），结束后写 `settle`（批量落盘）。
 
 | 来源 | 预留量（上界） | 结算 |
 |---|---|---|
-| 模型请求（T05） | `requests = 1`；`tokens_out` = 网关强制的单次 `max_tokens`；`tokens_in` = 请求体字节数（**待核实**：字节级 BPE 下 token 数 ≤ 字节数，各服务商是否都成立由 T05 核对，不成立的服务商需另给上界）；`cost_usd_micros` 按价格表对预留 token 计算（无价格表则为 0） | 响应结束时按实际值 |
+| 模型请求（T05，A 模式经会话服务预留；B 模式与网关的事后计量用 `record`） | `requests = 1`；`tokens_out` = 网关强制的单次 `max_tokens`；`tokens_in` = 请求体字节数（**待核实**：字节级 BPE 下 token 数 ≤ 字节数，各服务商是否都成立由 T05 核对，不成立的服务商需另给上界）；`cost_usd_micros` 按价格表对预留 token 计算（无价格表则为 0） | 响应结束时按实际值 |
 | 执行（T06） | `wall_seconds` = `ExecConstraints.limits.wall_seconds`；`cpu_seconds` = 其值或 `wall_seconds × ⌈cpu_limit_millis / 1000⌉` | `exec.finished` 时 |
 | 出网字节（T06 出网代理） | 每放行 1 MiB 先预留下一块 | 连接关闭时按实际值 |
 
 崩溃后，没有对应 `settle` 的 `reserve` 按预留量计入，并补写一条 `"by":"recovery"` 的 `settle`。因此**可能多计、不会少计**，前提是预留量确为上界。
 一次 `settle` 若大于预留量（上界失效），按实际值记并在该 `settle` 记录里置 `"exceeded_reservation": true`，由 T05 告警。
 
-`aggregates.json`（原子替换）折叠到某个 `(文件, seq, offset, hash)` 为止：按 UTC 日 × 服务商/模型、日 × 执行资源、按会话 × 授权，外加未结算预留表。
-启动时载入快照并重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
+`aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶，外加折叠点上仍未结算的预留表；
+快照只由上一份快照与被折叠的记录本身构建，与内存状态无关，所以在后面的文件里才结算的预留重放时照样找得到。会话与授权的合计不进快照（见下）。
+启动时载入快照、删掉快照已覆盖却还没删的文件（折叠在换快照与删文件之间中断），再重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
 会话存续期 ≤ 24 小时（T02 `ceiling.envelope_ttl_seconds`），远小于账本保留期，所以重建总能找到全部记录。
 
 **现状（T03-9）**：[`usage.rs`](../../../crates/andromeda-runtime/src/usage.rs) 的 `UsageStore` 与 `UsageTicket`，测试在 [`tests/usage.rs`](../../../crates/andromeda-runtime/tests/usage.rs)。
 
-- 每个 UTC 日一个 `usage/ledger/<YYYY-MM-DD>.jsonl`，用 `ChainedLog` 跨日接续（新的一天经写者的 `replace_log` 在写者线程里开新文件）。
-  行形如 `{"v":1,"seq","ts","prev","rec":{"type":"reserve","id","reservation":{session,grant,principal,source,origin,provider,model,usage}}}` 与 `{"type":"settle","id","by","usage","exceeded_reservation"}`：
-  预留的各字段放在嵌套的 `reservation` 里（serde 的 `flatten` 与 `deny_unknown_fields` 不能同用），`usage` 总是写出全部八个维度。新增 `origin` 字段，供 F05 的按来源每日预算。
-- `reserve` 同步落盘后才返回票据（写不进去就不能发出请求）；`settle` 批量落盘。内存中的会话、授权、每日（总计、按服务商/模型、按来源、按来源类型）合计在预留时先按预留量计入，结算时换成实际值；
-  实际值超过预留量照实记录并置 `exceeded_reservation`，同时记一条告警日志。
-- 启动：校验全部保留的日文件（跨文件接续，只有最后一个文件可以有撕裂尾并被修复），重放出合计；崩溃留下的未结算预留由 `recover()` 按预留量补写 `"by":"recovery"`。
-  票据未结算就被丢弃时，在有 tokio 运行时的情况下补写 `"by":"dropped"`，否则留给下次启动的 `recover()`；两种情况下它都一直按预留量计数，**不会少计**。
-- 窗口：`between(from, to)` 给出若干 UTC 日的合计（每日、每月预算）；`session`、`grant`、`day` 给出各自的合计。
-- 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 把早于原始保留期、且没有未结算预留的日文件折进 `aggregates.json`（只含被折掉的那些日子的合计，加上最后一条被折掉记录的 `seq` 与哈希），
-  先原子写快照再删文件；下次启动时最旧的剩余文件从快照记下的链尾接续。早于聚合保留期的日合计一并丢弃。
-- 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
+- 每个 UTC 日一个 `usage/ledger/<YYYY-MM-DD>.jsonl`，用 `ChainedLog` 跨日接续（新的一天经写者的 `replace_log` 在写者线程里开新文件，并发的调用方经一把异步锁只换一次）。
+  行的形状见上；预留的各字段放在嵌套的 `reservation` 里（serde 的 `flatten` 与 `deny_unknown_fields` 不能同用）。
+- `reserve_if(what, now, check)`：在账本锁内对已含全部先前预留的合计运行 `check`（`LedgerView` 给出会话、授权与 `totals(&[LedgerKey])`），通过即先计入内存再同步落盘，
+  写不进去就撤回，所以并发的调用方不会同时通过一个只够一份的上限；`reserve` 是不带检查的版本。写入在独立任务里完成，调用方中途放弃也不会让内存与文件不一致。
+  `record(charge, at)` 记事后计量的用量：立即计入内存，写入为 `Batched`；写入失败也不撤回（用量已经发生）。
+- 结算：`UsageTicket::settle(self, actual, by, now) -> Result<(), UsageError>`（比上文接口多了结算方与时间），在独立任务里完成；同一预留同时只能有一个结算在写（`settling` 集合），
+  第二个得到 `NotOpen`。实际值超过预留量照实记录并置 `exceeded_reservation`，同时记一条告警日志。票据未结算就被丢弃时，在有 tokio 运行时的情况下补写 `"by":"dropped"`。
+- 合计以 `u128` 累加，对外饱和到 `u64`：一个按 `u64::MAX` 预留、按 0 结算的请求不会抹掉同一天的其他花费。窗口：`totals(&[LedgerKey])`（`Day`、`Month`、`UnattributedDay`、`OriginDay`，T05 §4.8.4），
+  `between(from, to)`、`session`、`grant`、`day`（`DayTotals`：总计、未归属、按服务商/模型、按来源、按来源类型、按小时的桶）。
+- 启动：载入快照（其中未结算的预留重新计入会话与授权），删掉快照已覆盖的残留文件（`compaction_leftovers`），校验全部保留的日文件（只有最后一个文件可以有撕裂尾并被修复），重放出合计。
+  `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
+- 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
+  先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
+- 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并经 `reserve_if` 预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
+- 与 T05 §4.8.4 的对应：`record_model` 对应 `record`（异步，经写者；`at` 取完成时间）；`totals` 同名；`query` 的按小时桶由 `day().hours` 提供，按会话的部分取会话记录。
+  四类 token 明细与 `outcome` 不进账本，记在 `model.request` 审计事件里（T05 G16）。
+- 测试：预留与结算的替换、三种行的 golden、日/月/来源/未归属窗口与按小时桶、按完成时刻计入、跨午夜结算后折叠再重启、折叠时仍未结算的预留、折叠在删文件前中断、
+  折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改。
 
 ### 4.6 v0.1 `FileTaskStore`
 
@@ -421,7 +433,7 @@ impl SessionService {
     pub async fn maintain(&self, now: DateTime<Utc>) -> Result<MaintainReport, SessionError>;
 }
 /// 模型与执行共用。未调用 settle 就被 drop 时，按预留量写 settle（by = "dropped"），保证不少计。
-impl UsageTicket { pub async fn settle(self, actual: Usage) -> Result<(), StoreError>; }
+impl UsageTicket { pub async fn settle(self, actual: Usage, by: SettledBy, now: DateTime<Utc>) -> Result<(), UsageError>; } // 现状见 §4.5
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {

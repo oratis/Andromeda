@@ -21,8 +21,8 @@ pub use service::{
 };
 pub use store::{FileTaskStore, ListWarning, StoreError, TaskListing};
 pub use usage::{
-    DayTotals, LedgerState, OpenedLedger, Reservation, SettledBy, Source, UsageError, UsageStore,
-    UsageTicket, open_ledger,
+    BucketKey, DayTotals, LedgerKey, LedgerState, LedgerView, OpenedLedger, Reservation, SettledBy,
+    Source, UsageError, UsageStore, UsageTicket, open_ledger,
 };
 pub use writer::{
     Ack, Append, AppendCtx, Assigned, Durability, LogId, MakeLog, Txn, Writer, WriterConfig,
