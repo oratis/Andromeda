@@ -21,7 +21,7 @@ use super::spec::{
     StatusFailure, StatusLine, spec_paths,
 };
 use crate::proto::{
-    Applied, AppliedLandlock, AppliedRlimits, LandlockStatus, SpawnId, SpawnRequest,
+    Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId, SpawnRequest,
 };
 
 /// A step that failed before `execve`.
@@ -153,13 +153,18 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     let hidden_ok = request.hidden_paths.is_empty()
         || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
 
-    // Step 7: seccomp (T06-5). Same rule.
-    if request.require.seccomp {
-        return Err(Failure::new(
-            "seccomp",
-            "seccomp is required but this build cannot apply it",
-        ));
-    }
+    // Step 7: seccomp, after Landlock so that a filter refusing the
+    // landlock calls could never undo the ruleset. Required → must install.
+    let seccomp = if request.require.seccomp {
+        super::seccomp::apply(resolved.egress_tier)
+            .map_err(|message| Failure::new("seccomp", message))?;
+        Some(AppliedSeccomp {
+            policy: super::seccomp::STANDARD.to_owned(),
+            inet: resolved.egress_tier,
+        })
+    } else {
+        None
+    };
 
     // Step 8: working directory, and the target's umask: the workspace is
     // shared through its group, so group members keep access (T11 §4.6).
@@ -197,7 +202,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         no_new_privs: true,
         rlimits,
         landlock,
-        seccomp: None,
+        seccomp,
         cgroup,
         hidden_ok,
     };

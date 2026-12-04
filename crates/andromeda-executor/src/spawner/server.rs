@@ -505,7 +505,9 @@ fn report(
             scopes: abi.is_some_and(|n| n >= 6),
         },
         seccomp: SeccompReport {
-            available: false,
+            // The kernel supports filters; the selfcheck (T06-9) confirms
+            // that this environment lets the launcher add them.
+            available: status.lines().any(|l| l.starts_with("Seccomp:")),
             preexisting_filters: filters,
         },
         cgroup: CgroupReport {
