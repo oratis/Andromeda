@@ -199,13 +199,15 @@ pub fn resolve(
         }
     }
     let group_name: BTreeMap<u32, &str> = groups.iter().map(|g| (g.gid, g.name.as_str())).collect();
-    let forbidden = |gid: u32| {
-        let name = group_name.get(&gid).copied().unwrap_or("");
-        gid == 0
-            || gid == kernel.gid
-            || name == names.operators_group
-            || FORBIDDEN_GROUPS.contains(&name)
-    };
+    // A GID is forbidden if ANY group line with that GID has a forbidden
+    // name: `docker:x:998:` followed by `svc:x:998:agent` must not let
+    // `agent` hold docker's GID under another name.
+    let forbidden_gids: std::collections::BTreeSet<u32> = groups
+        .iter()
+        .filter(|g| g.name == names.operators_group || FORBIDDEN_GROUPS.contains(&g.name.as_str()))
+        .map(|g| g.gid)
+        .collect();
+    let forbidden = |gid: u32| gid == 0 || gid == kernel.gid || forbidden_gids.contains(&gid);
     for account in [&harness, &tool] {
         if let Some(gid) = std::iter::once(account.gid)
             .chain(account.groups.iter().copied())
@@ -339,6 +341,18 @@ agent:x:1000:
             resolve(&names(), &gone, GROUP),
             Err(AccountError::Missing("lisa".into()))
         );
+        // A second group line reusing docker's GID under another name does
+        // not launder the GID.
+        let aliased = format!("{GROUP}docker:x:998:\nsvc:x:998:agent\n");
+        assert!(matches!(
+            resolve(&names(), PASSWD, &aliased),
+            Err(AccountError::PrivilegedGroup { gid: 998, .. })
+        ));
+        let aliased = format!("{GROUP}svc:x:998:agent\ndocker:x:998:\n");
+        assert!(matches!(
+            resolve(&names(), PASSWD, &aliased),
+            Err(AccountError::PrivilegedGroup { gid: 998, .. })
+        ));
         let primary_root = PASSWD.replace("agent:x:1000:1000", "agent:x:1000:0");
         assert!(matches!(
             resolve(&names(), &primary_root, GROUP),

@@ -19,6 +19,13 @@ use crate::proto::{
 
 /// Interval of the control connection keepalive (T06 §4.3.2).
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Connecting plus the `hello` exchange.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the helper may take to answer a request once it is the next
+/// one to be answered (answers come in order). `ping` included.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// `capabilities {refresh: true}` reruns the selfcheck.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A failure talking to the helper.
 #[derive(Debug, Error)]
@@ -37,6 +44,8 @@ pub enum ClientError {
     Unexpected(String),
     #[error("helper connection lost")]
     Lost,
+    #[error("helper did not answer in time")]
+    Timeout,
 }
 
 /// Events pushed on the control connection.
@@ -48,12 +57,19 @@ pub enum ControlEvent {
 
 type Reply = oneshot::Sender<Result<HelperMessage, ClientError>>;
 
+/// A request on its way: the answer channel and how long the helper may
+/// take once this request is next in line.
+struct Pending {
+    reply: Reply,
+    timeout: Duration,
+}
+
 /// The control connection. Requests are answered in order.
 pub struct SpawnerClient {
     socket: PathBuf,
     client: String,
     hello: HelloOk,
-    requests: mpsc::Sender<(ClientMessage, Reply)>,
+    requests: mpsc::Sender<(ClientMessage, Pending)>,
     events: broadcast::Sender<ControlEvent>,
 }
 
@@ -77,6 +93,16 @@ async fn receive(reader: &mut OwnedReadHalf) -> Result<HelperMessage, ClientErro
 }
 
 async fn handshake(
+    socket: &Path,
+    client: &str,
+    role: Role,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf, HelloOk), ClientError> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_now(socket, client, role))
+        .await
+        .map_err(|_| ClientError::Timeout)?
+}
+
+async fn handshake_now(
     socket: &Path,
     client: &str,
     role: Role,
@@ -108,56 +134,100 @@ impl SpawnerClient {
     /// connection or speaks another protocol version.
     pub async fn connect(socket: &Path, client: &str) -> Result<Self, ClientError> {
         let (mut reader, mut writer, hello) = handshake(socket, client, Role::Control).await?;
-        let (requests, mut queue) = mpsc::channel::<(ClientMessage, Reply)>(16);
+        let (requests, mut queue) = mpsc::channel::<(ClientMessage, Pending)>(16);
         let (events, _) = broadcast::channel(16);
-        let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Reply>();
+        let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Pending>();
 
-        // Writer: forwards requests and remembers whom to answer.
+        // Writer: forwards requests, sends the keepalive, and remembers
+        // whom to answer.
         tokio::spawn(async move {
             let mut ping = tokio::time::interval(PING_INTERVAL);
             ping.tick().await;
             loop {
-                let (message, reply) = tokio::select! {
+                let (message, pending) = tokio::select! {
                     request = queue.recv() => match request {
                         Some(request) => request,
                         None => break,
                     },
                     _ = ping.tick() => {
-                        let (tx, _rx) = oneshot::channel();
-                        (ClientMessage::Ping {}, tx)
+                        let (reply, _ignored) = oneshot::channel();
+                        (ClientMessage::Ping {}, Pending { reply, timeout: REQUEST_TIMEOUT })
                     }
                 };
                 if let Err(err) = send(&mut writer, &message).await {
-                    let _ = reply.send(Err(err));
+                    let _ = pending.reply.send(Err(err));
                     break;
                 }
-                if pending_tx.send(reply).is_err() {
+                if pending_tx.send(pending).is_err() {
                     break;
                 }
             }
         });
 
-        // Reader: answers requests in order; forwards pushed events.
-        let pushed = events.clone();
+        // Frames: read whole messages on their own task, so that waiting
+        // for a deadline never abandons a half-read frame.
+        let (frames_tx, mut frames) = mpsc::channel::<Result<HelperMessage, ClientError>>(4);
         tokio::spawn(async move {
             loop {
-                match receive(&mut reader).await {
-                    Ok(HelperMessage::CapabilitiesChanged(update)) => {
-                        let _ = pushed.send(ControlEvent::CapabilitiesChanged(update.capabilities));
-                    }
-                    Ok(message) => match pending_rx.recv().await {
-                        Some(reply) => {
-                            let _ = reply.send(Ok(message));
+                let message = receive(&mut reader).await;
+                let failed = message.is_err();
+                if frames_tx.send(message).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+
+        // Dispatcher: answers requests in order and forwards pushed
+        // events. The request next in line must be answered within its
+        // timeout; otherwise the helper is considered stuck and the
+        // connection is dropped (answers could no longer be matched).
+        let pushed = events.clone();
+        tokio::spawn(async move {
+            let mut head: Option<(Reply, tokio::time::Instant)> = None;
+            let mut failure = ClientError::Lost;
+            loop {
+                if head.is_none()
+                    && let Ok(next) = pending_rx.try_recv()
+                {
+                    head = Some((next.reply, tokio::time::Instant::now() + next.timeout));
+                }
+                let deadline = head.as_ref().map(|(_, at)| *at);
+                tokio::select! {
+                    message = frames.recv() => match message {
+                        Some(Ok(HelperMessage::CapabilitiesChanged(update))) => {
+                            let _ = pushed.send(ControlEvent::CapabilitiesChanged(update.capabilities));
+                        }
+                        Some(Ok(message)) => match head.take() {
+                            Some((reply, _)) => {
+                                let _ = reply.send(Ok(message));
+                            }
+                            None => break,
+                        },
+                        Some(Err(_)) | None => break,
+                    },
+                    next = pending_rx.recv(), if head.is_none() => match next {
+                        Some(next) => {
+                            head = Some((next.reply, tokio::time::Instant::now() + next.timeout));
                         }
                         None => break,
                     },
-                    Err(_) => break,
+                    () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                        failure = ClientError::Timeout;
+                        break;
+                    }
                 }
             }
             let _ = pushed.send(ControlEvent::Disconnected);
+            let lost = |failure: &ClientError| match failure {
+                ClientError::Timeout => ClientError::Timeout,
+                _ => ClientError::Lost,
+            };
+            if let Some((reply, _)) = head {
+                let _ = reply.send(Err(lost(&failure)));
+            }
             pending_rx.close();
-            while let Some(reply) = pending_rx.recv().await {
-                let _ = reply.send(Err(ClientError::Lost));
+            while let Some(pending) = pending_rx.recv().await {
+                let _ = pending.reply.send(Err(lost(&failure)));
             }
         });
 
@@ -183,9 +253,13 @@ impl SpawnerClient {
     }
 
     async fn request(&self, message: ClientMessage) -> Result<HelperMessage, ClientError> {
-        let (tx, rx) = oneshot::channel();
+        let timeout = match &message {
+            ClientMessage::Capabilities(CapabilitiesQuery { refresh: true }) => REFRESH_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        let (reply, rx) = oneshot::channel();
         self.requests
-            .send((message, tx))
+            .send((message, Pending { reply, timeout }))
             .await
             .map_err(|_| ClientError::Lost)?;
         match rx.await.map_err(|_| ClientError::Lost)?? {
@@ -290,8 +364,8 @@ impl SpawnerClient {
         let (mut reader, mut writer, _) =
             handshake(&self.socket, &self.client, Role::Process).await?;
         send(&mut writer, &first).await?;
-        let (event_tx, events) = mpsc::channel(32);
-        let (control, mut control_rx) = mpsc::channel::<ProcessControl>(32);
+        let (event_tx, events) = mpsc::channel(8);
+        let (control, mut control_rx) = mpsc::channel::<ProcessControl>(8);
         tokio::spawn(async move {
             while let Some(control) = control_rx.recv().await {
                 let frame = match control {

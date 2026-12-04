@@ -21,9 +21,8 @@ use crate::launcher::spec::{
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
-    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, MAX_DATA_PAYLOAD, OnDisconnect,
-    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned,
-    Started, StdioMode,
+    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, Signal, SignalTarget,
+    SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned, Started, StdioMode,
 };
 use andromeda_core::NetworkNeed;
 
@@ -35,6 +34,13 @@ pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BACKSTOP_GRACE: Duration = Duration::from_secs(5 + 30);
 /// How long to drain pipes after the main process exited.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Output is read in pieces of this size: one piece may wait for the
+/// client while the process keeps being supervised (T06 §4.16 budget).
+const READ_CHUNK: usize = 16 * 1024;
+/// Standard input frames queued for a process that is slow to read them.
+/// More than this closes its standard input instead of blocking the
+/// supervision loop (signals arrive on the same connection).
+const STDIN_QUEUE: usize = 4;
 
 /// Messages from the connection to the process task.
 pub(super) enum ProcControl {
@@ -71,6 +77,15 @@ async fn emit(sink: &mut Option<Sink>, frame: Frame) {
 async fn emit_message(sink: &mut Option<Sink>, message: HelperMessage) {
     if let Ok(frame) = message.to_frame() {
         emit(sink, frame).await;
+    }
+}
+
+/// Send a message only if the connection has room right now.
+fn try_emit(sink: &mut Option<Sink>, message: &HelperMessage) {
+    if let (Some(s), Ok(frame)) = (sink.as_ref(), message.to_frame())
+        && s.out.try_send(frame).is_err()
+    {
+        *sink = None;
     }
 }
 
@@ -182,9 +197,12 @@ pub fn signal_name(number: i32) -> String {
     name.to_owned()
 }
 
-/// Members of process group `pgid`, from `/proc`.
+/// Processes in the process group or the session led by `leader`, from
+/// `/proc` (T06 §4.10.2). The launcher calls `setsid`, so both equal the
+/// main PID; a job started with `set -m` gets its own process group but
+/// stays in the session.
 #[must_use]
-pub fn group_members(pgid: u32) -> Vec<u32> {
+pub fn group_members(leader: u32) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -195,23 +213,42 @@ pub fn group_members(pgid: u32) -> Vec<u32> {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
                 .and_then(|stat| {
+                    // Fields after the command: state ppid pgrp session …
                     let rest = stat.rsplit_once(')')?.1;
-                    rest.split_whitespace().nth(2)?.parse::<u32>().ok()
+                    let mut fields = rest.split_whitespace().skip(2);
+                    let pgrp = fields.next()?.parse::<u32>().ok()?;
+                    let session = fields.next()?.parse::<u32>().ok()?;
+                    Some(pgrp == leader || session == leader)
                 })
-                == Some(pgid)
+                .unwrap_or(false)
         })
         .collect()
 }
 
+fn kill_pid(pid: u32, signal: rustix::process::Signal) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+        let _ = rustix::process::kill_process(pid, signal);
+    }
+}
+
+/// Signal the main process, or its process group and every other member
+/// of its session.
 fn deliver(pid: u32, signal: Signal, target: SignalTarget) {
-    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+    let Some(leader) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return;
     };
-    let signal = to_rustix(signal);
-    let _ = match target {
-        SignalTarget::Group => rustix::process::kill_process_group(pid, signal),
-        SignalTarget::Process => rustix::process::kill_process(pid, signal),
-    };
+    let raw = to_rustix(signal);
+    match target {
+        SignalTarget::Process => {
+            let _ = rustix::process::kill_process(leader, raw);
+        }
+        SignalTarget::Group => {
+            let _ = rustix::process::kill_process_group(leader, raw);
+            for member in group_members(pid) {
+                kill_pid(member, raw);
+            }
+        }
+    }
 }
 
 async fn read_some<R: AsyncRead + Unpin>(
@@ -335,7 +372,10 @@ async fn launch_failed(
     let status = if let Some(status) = status {
         Some(status)
     } else {
+        // Before its setsid the launcher has no process group of its own,
+        // so also kill it directly.
         deliver(pid, Signal::Kill, SignalTarget::Group);
+        let _ = child.start_kill();
         child.wait().await.ok()
     };
     let exit_code = status
@@ -486,6 +526,35 @@ async fn read_status(status: &pipe::Receiver, child: &mut Child) -> Launch {
     }
 }
 
+/// A permit to send one frame to the current client, if there is one.
+async fn reserve(out: Option<mpsc::Sender<Frame>>) -> Option<mpsc::OwnedPermit<Frame>> {
+    match out {
+        Some(out) => out.reserve_owned().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// Standard input is written by its own task: a process that does not
+/// read must not stall the loop that delivers signals and enforces the
+/// backstop.
+fn stdin_writer(stdin: Option<tokio::process::ChildStdin>) -> Option<mpsc::Sender<Vec<u8>>> {
+    let mut pipe = stdin?;
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
+    tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            if pipe.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    });
+    Some(tx)
+}
+
+/// Supervise a started process until it exits. Nothing in the loop awaits
+/// the client: output is read only when the previous piece has been handed
+/// to the connection (one piece may wait), and standard input goes through
+/// a queue. Signals, `child.wait()` and the backstop therefore always run,
+/// even when the client stops reading (T06 §4.12.7).
 #[allow(clippy::too_many_lines)]
 async fn run(
     state: Arc<HelperState>,
@@ -498,9 +567,9 @@ async fn run(
     let id = request.spawn_id;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let mut stdin = child.stdin.take();
-    let mut out_buf = vec![0_u8; MAX_DATA_PAYLOAD];
-    let mut err_buf = vec![0_u8; MAX_DATA_PAYLOAD];
+    let mut stdin = stdin_writer(child.stdin.take());
+    let mut out_buf = vec![0_u8; READ_CHUNK];
+    let mut err_buf = vec![0_u8; READ_CHUNK];
     let backstop = async {
         if request.kind == SpawnKind::Exec {
             tokio::time::sleep(
@@ -515,20 +584,29 @@ async fn run(
     let mut backstop_fired = false;
     let mut detached = false;
     let mut control_open = true;
+    // At most one frame waits for the client.
+    let mut pending: Option<Frame> = None;
     let status = loop {
+        let out = sink.as_ref().map(|s| s.out.clone());
         tokio::select! {
-            read = read_some(&mut stdout, &mut out_buf) => match read {
+            permit = reserve(out), if pending.is_some() => match (permit, pending.take()) {
+                (Some(permit), Some(frame)) => {
+                    permit.send(frame);
+                }
+                _ => sink = None,
+            },
+            read = read_some(&mut stdout, &mut out_buf), if pending.is_none() => match read {
                 Ok(n) if n > 0 => {
                     if sink.is_some() {
-                        emit(&mut sink, Frame::Stdout(out_buf[..n].to_vec())).await;
+                        pending = Some(Frame::Stdout(out_buf[..n].to_vec()));
                     }
                 }
                 _ => stdout = None,
             },
-            read = read_some(&mut stderr, &mut err_buf) => match read {
+            read = read_some(&mut stderr, &mut err_buf), if pending.is_none() => match read {
                 Ok(n) if n > 0 => {
                     if sink.is_some() {
-                        emit(&mut sink, Frame::Stderr(err_buf[..n].to_vec())).await;
+                        pending = Some(Frame::Stderr(err_buf[..n].to_vec()));
                     }
                 }
                 _ => stderr = None,
@@ -536,26 +614,27 @@ async fn run(
             message = control.recv(), if control_open => match message {
                 Some(ProcControl::Signal(signal, target)) => deliver(pid, signal, target),
                 Some(ProcControl::Stdin(bytes)) => {
-                    if let Some(pipe) = stdin.as_mut()
-                        && pipe.write_all(&bytes).await.is_err()
-                    {
+                    // A full queue closes standard input rather than
+                    // blocking: the process gets end-of-file.
+                    if stdin.as_ref().is_some_and(|tx| tx.try_send(bytes).is_err()) {
                         stdin = None;
                     }
                 }
                 Some(ProcControl::CloseStdin) => stdin = None,
                 Some(ProcControl::Attach(new)) => {
+                    pending = None;
                     sink = Some(new);
                     detached = false;
-                    emit_message(&mut sink, HelperMessage::Attached(Attached {
+                    try_emit(&mut sink, &HelperMessage::Attached(Attached {
                         spawn_id: id,
                         pid,
                         state: SpawnState::Running,
-                    }))
-                    .await;
+                    }));
                 }
                 Some(ProcControl::Disconnected) | None => {
                     control_open &= !control.is_closed();
                     sink = None;
+                    pending = None;
                     if request.on_disconnect == OnDisconnect::Kill {
                         deliver(pid, Signal::Kill, SignalTarget::Group);
                     } else {
@@ -571,13 +650,35 @@ async fn run(
             }
         }
     };
+    drop(stdin);
+    // An `attach` that raced with the exit is still in the queue: hand the
+    // exit to that connection instead of losing it.
+    control.close();
+    while let Ok(message) = control.try_recv() {
+        if let ProcControl::Attach(new) = message {
+            sink = Some(new);
+            detached = false;
+            try_emit(
+                &mut sink,
+                &HelperMessage::Attached(Attached {
+                    spawn_id: id,
+                    pid,
+                    state: SpawnState::Exited,
+                }),
+            );
+        }
+    }
 
     // The main process is gone: nothing else of its group may survive.
     let leftovers = group_members(pid);
     if !leftovers.is_empty() {
         deliver(pid, Signal::Kill, SignalTarget::Group);
     }
+    // Bounded: a client that stopped reading only loses the tail.
     let drain = async {
+        if let Some(frame) = pending.take() {
+            emit(&mut sink, frame).await;
+        }
         while stdout.is_some() || stderr.is_some() {
             tokio::select! {
                 read = read_some(&mut stdout, &mut out_buf) => match read {
@@ -612,5 +713,5 @@ async fn run(
     };
     let keep = detached && sink.is_none() && request.on_disconnect == OnDisconnect::Detach;
     state.finish(id, &exit, keep);
-    finish_sink(sink, HelperMessage::Exit(exit)).await;
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, finish_sink(sink, HelperMessage::Exit(exit))).await;
 }

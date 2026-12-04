@@ -76,8 +76,33 @@ impl HelperState {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// H2 and H4, which depend on the live table.
+    fn check_table(registry: &Registry, request: &SpawnRequest) -> Result<(), ShapeError> {
+        if registry.entries.contains_key(&request.spawn_id) {
+            return Err(ShapeError {
+                rule: "H2",
+                code: ErrorCode::SpawnIdInUse,
+                message: format!("spawn {} is in use", request.spawn_id),
+            });
+        }
+        if registry.blocked.contains(&request.account) {
+            return Err(ShapeError {
+                rule: "H4",
+                code: ErrorCode::Blocked,
+                message: format!("new {} spawns are frozen", request.account),
+            });
+        }
+        Ok(())
+    }
+
     /// Run H2–H12 and reserve the spawn id. On success the entry exists
     /// with `pid = 0` until the launcher starts.
+    ///
+    /// The order is the order of §4.3.5, first failure wins: H2 (in a short
+    /// lock), H3, H4 (same lock as H2), H5, then H6, H7, the shape of H8,
+    /// H10 and H11 (`validate_shape`), then the containment part of H8 and
+    /// H9 (`check_request`), and H12 last, when the entry is reserved under
+    /// the lock with H2 and H4 checked again.
     pub(super) fn admit(
         &self,
         request: &SpawnRequest,
@@ -88,6 +113,14 @@ impl HelperState {
             code,
             message,
         };
+        let early = {
+            let registry = self.registry();
+            Self::check_table(&registry, request)
+        };
+        match early {
+            Err(err) if err.rule == "H2" => return Err(err),
+            _ => {}
+        }
         let account = self.accounts.spawnable(request.account);
         if account.uid == 0 || account.uid == self.accounts.kernel.uid || account.gid == 0 {
             return Err(shape(
@@ -96,6 +129,7 @@ impl HelperState {
                 "account resolves to a privileged identity".into(),
             ));
         }
+        early?;
         let profile = self.profiles.get(&request.profile)?;
         if !profile.accounts.contains(&request.account) || !profile.kinds.contains(&request.kind) {
             profile.check_request(request)?;
@@ -103,20 +137,7 @@ impl HelperState {
         request.validate_shape()?;
         profile.check_request(request)?;
         let mut registry = self.registry();
-        if registry.entries.contains_key(&request.spawn_id) {
-            return Err(shape(
-                "H2",
-                ErrorCode::SpawnIdInUse,
-                format!("spawn {} is in use", request.spawn_id),
-            ));
-        }
-        if registry.blocked.contains(&request.account) {
-            return Err(shape(
-                "H4",
-                ErrorCode::Blocked,
-                format!("new {} spawns are frozen", request.account),
-            ));
-        }
+        Self::check_table(&registry, request)?;
         let now = Instant::now();
         while registry
             .recent
@@ -168,6 +189,9 @@ impl HelperState {
             if let Some(entry) = registry.entries.get_mut(&id) {
                 entry.exit = Some(exit.clone());
                 entry.control = None;
+                // An attach that lost the race with the exit set this; the
+                // next attach must find the kept exit, not `already_attached`.
+                entry.attached = false;
                 let state = Arc::clone(self);
                 tokio::spawn(async move {
                     tokio::time::sleep(DETACHED_RETENTION).await;
@@ -280,6 +304,16 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     rustix::process::set_dumpable_behavior(DumpableBehavior::NotDumpable)
         .map_err(|err| format!("PR_SET_DUMPABLE: {err}"))?;
     umask(Mode::from_raw_mode(0o077));
+    // Each live spawn holds a few descriptors; the default soft limit of
+    // 1024 would not reach the H12 limit of 256 live spawns.
+    let nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let _ = rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: Some(nofile.maximum.unwrap_or(65_536).min(65_536)),
+            maximum: nofile.maximum,
+        },
+    );
 
     // Step 4 (sweep of a previous instance's processes) arrives with T06-8.
 
@@ -290,6 +324,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         .ok_or("this layout has no spawner directory")?
         .to_owned();
     prepare_private_dir(&private_dir)?;
+    remove_leftovers(&private_dir);
     let profiles = ProfileSet::load_dir(
         &config.paths.sandbox_profiles(),
         &PathContext {
@@ -309,7 +344,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
     // Step 8: the socket, then drop CAP_CHOWN.
-    let listener = listen(&config.socket, &accounts)?;
+    let listener = listen(&config.socket, &private_dir, &accounts)?;
     let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
 
     // Step 6: the capability report (selfcheck arrives with T06-9).
@@ -352,34 +387,72 @@ fn prepare_private_dir(dir: &Path) -> Result<(), String> {
 
 use std::os::unix::fs::DirBuilderExt;
 
-fn listen(socket: &Path, accounts: &Accounts) -> Result<std::os::unix::net::UnixListener, String> {
-    let show = socket.display();
-    match rustix::fs::unlink(socket) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-        Err(err) => return Err(format!("{show}: unlink: {err}")),
+/// Spec files, status FIFOs and half-made sockets a previous instance left
+/// in the private directory. Specs carry environments.
+fn remove_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if [".spec.json", ".json.tmp", ".status", ".sock"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
+}
+
+/// Step 8. The socket is bound, chowned and checked inside the private
+/// directory, which only root can enter, and only then renamed into place:
+/// the kernel account owns the socket's directory and could otherwise swap
+/// the name between `bind` and `lchown`. `rename` replaces whatever is at
+/// the target (a symlink included) without following it, so both paths
+/// must be on one file system.
+fn listen(
+    socket: &Path,
+    private_dir: &Path,
+    accounts: &Accounts,
+) -> Result<std::os::unix::net::UnixListener, String> {
+    let show = socket.display();
+    let staging = private_dir.join(format!("spawner-{}.sock", SpawnId::new()));
+    let staged = staging.display();
     let previous = umask(Mode::from_raw_mode(0o177));
-    let bound = std::os::unix::net::UnixListener::bind(socket);
+    let bound = std::os::unix::net::UnixListener::bind(&staging);
     umask(previous);
-    let listener = bound.map_err(|err| format!("{show}: bind: {err}"))?;
-    // Never follow a symlink: the socket's directory belongs to the kernel
-    // account, which could otherwise point root at another file.
-    rustix::fs::chownat(
-        CWD,
-        socket,
-        Some(Uid::from_raw(accounts.kernel.uid)),
-        Some(Gid::from_raw(accounts.kernel.gid)),
-        AtFlags::SYMLINK_NOFOLLOW,
-    )
-    .map_err(|err| format!("{show}: lchown: {err}"))?;
-    let meta = std::fs::symlink_metadata(socket).map_err(|err| format!("{show}: {err}"))?;
-    if !meta.file_type().is_socket()
-        || meta.uid() != accounts.kernel.uid
-        || meta.permissions().mode() & 0o777 != 0o600
-    {
-        return Err(format!(
-            "{show} is not a 0600 socket owned by the kernel account"
-        ));
+    let listener = bound.map_err(|err| format!("{staged}: bind: {err}"))?;
+    let placed = (|| {
+        rustix::fs::chownat(
+            CWD,
+            &staging,
+            Some(Uid::from_raw(accounts.kernel.uid)),
+            Some(Gid::from_raw(accounts.kernel.gid)),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|err| format!("{staged}: lchown: {err}"))?;
+        let meta = std::fs::symlink_metadata(&staging).map_err(|err| format!("{staged}: {err}"))?;
+        if !meta.file_type().is_socket()
+            || meta.uid() != accounts.kernel.uid
+            || meta.permissions().mode() & 0o777 != 0o600
+        {
+            return Err(format!(
+                "{staged} is not a 0600 socket owned by the kernel account"
+            ));
+        }
+        rustix::fs::rename(&staging, socket).map_err(|err| {
+            format!("{show}: rename from {staged}: {err} (both must be on one file system)")
+        })?;
+        let placed = std::fs::symlink_metadata(socket).map_err(|err| format!("{show}: {err}"))?;
+        if (placed.dev(), placed.ino()) != (meta.dev(), meta.ino()) {
+            return Err(format!("{show} changed while it was being placed"));
+        }
+        Ok(())
+    })();
+    if let Err(err) = placed {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err);
     }
     listener
         .set_nonblocking(true)
@@ -520,7 +593,9 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         _ => return,
     }
     let (mut reader, mut writer) = stream.into_split();
-    let (out, mut out_rx) = mpsc::channel::<Frame>(32);
+    // Small on purpose: every frame is up to 64 KiB, and the helper serves
+    // up to 256 processes within the budget of T06 §4.16.
+    let (out, mut out_rx) = mpsc::channel::<Frame>(4);
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if write_frame(&mut writer, &frame, Direction::ToClient)
@@ -648,7 +723,7 @@ async fn process_loop(
     let (control, done) = loop {
         match receive(reader).await {
             Ok(Received::Message(ClientMessage::Spawn(request))) => {
-                let (control, control_rx) = mpsc::channel(32);
+                let (control, control_rx) = mpsc::channel(8);
                 let profile = match state.admit(&request, control.clone()) {
                     Ok(profile) => profile,
                     Err(err) => {
@@ -808,6 +883,8 @@ async fn attach_to(
                 .await
                 .is_err()
             {
+                // The process ended meanwhile; its exit will be kept.
+                state.update(&id, |entry| entry.attached = false);
                 reply(
                     out,
                     error(ErrorCode::NotFound, None, format!("spawn {id} has ended")),

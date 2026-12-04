@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,13 +20,18 @@ use std::time::{Duration, Instant};
 use andromeda_core::NetworkNeed;
 use andromeda_executor::profile::builtin::FACTORY;
 use andromeda_executor::proto::{
-    Account, ErrorCode, OnDisconnect, ProfileName, Requirements, Signal, SignalTarget, SpawnId,
-    SpawnKind, SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
+    Account, ClientMessage, Direction, ErrorCode, Frame, Hello, OnDisconnect, PROTOCOL_VERSION,
+    ProfileName, Requirements, Role, Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits,
+    SpawnRequest, StdioMode, StdioPlan,
 };
+use andromeda_executor::spawner::codec::{read_frame, write_frame};
 use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient};
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
+/// What the re-executed client does: `all` (the scenarios) or `refused`
+/// (connect raw and count the bytes the helper sends).
+const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
 fn accounts() -> Option<[String; 3]> {
     let spec = std::env::var("ANDROMEDA_TEST_ACCOUNTS").ok().or_else(|| {
@@ -54,9 +59,27 @@ fn ids(name: &str) -> (u32, u32) {
     (uid, gid)
 }
 
+/// A helper's files: its library and configuration under /var/tmp, its
+/// socket under /run (the helper stages the socket in its private
+/// directory and renames it into place, so both must share a file system).
+struct HelperFiles {
+    dir: PathBuf,
+    run_dir: PathBuf,
+    socket: PathBuf,
+    config: PathBuf,
+    sandbox: PathBuf,
+}
+
+impl HelperFiles {
+    fn remove(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.run_dir);
+    }
+}
+
 struct Helper {
     child: Child,
-    dir: PathBuf,
+    files: HelperFiles,
     socket: PathBuf,
 }
 
@@ -64,21 +87,34 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.files.remove();
     }
 }
 
 fn start_helper(accounts: &[String; 3]) -> Helper {
+    launch_helper(prepare_helper(accounts))
+}
+
+fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
+    let run_dir = PathBuf::from(format!(
+        "/run/andromeda-spawner-test-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&run_dir);
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let profiles = dir.join("lib/sandbox/profiles");
     std::fs::create_dir_all(&profiles).unwrap();
     for (name, text) in FACTORY {
-        std::fs::write(profiles.join(format!("{name}.toml")), text).unwrap();
+        let file = profiles.join(format!("{name}.toml"));
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    let socket = dir.join("spawner.sock");
+    let socket = run_dir.join("spawner.sock");
     let config = dir.join("andromedad.toml");
     std::fs::write(
         &config,
@@ -103,16 +139,36 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let sandbox = bin.join("andromeda-sandbox");
     std::fs::copy(env!("CARGO_BIN_EXE_andromeda-sandbox"), &sandbox).unwrap();
-    let child = Command::new(&sandbox)
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    HelperFiles {
+        dir,
+        run_dir,
+        socket,
+        config,
+        sandbox,
+    }
+}
+
+fn helper_command(files: &HelperFiles) -> Command {
+    let mut command = Command::new(&files.sandbox);
+    command
         .args(["spawner", "--config"])
-        .arg(&config)
+        .arg(&files.config)
         .env_clear()
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut helper = Helper { child, dir, socket };
+        .stdin(Stdio::null());
+    command
+}
+
+fn launch_helper(files: HelperFiles) -> Helper {
+    let child = helper_command(&files).spawn().unwrap();
+    let socket = files.socket.clone();
+    let mut helper = Helper {
+        child,
+        files,
+        socket,
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !helper.socket.exists() {
+    while !std::fs::symlink_metadata(&helper.socket).is_ok_and(|m| m.file_type().is_socket()) {
         assert!(
             helper.child.try_wait().unwrap().is_none(),
             "helper exited during startup"
@@ -123,8 +179,32 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     helper
 }
 
+/// The helper must refuse to start: returns its stderr.
+fn helper_fails(files: &HelperFiles) -> String {
+    let mut child = helper_command(files)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the helper started although it should have refused");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 /// Root is not the kernel account: the helper closes without a byte.
 fn assert_root_is_refused(socket: &Path) {
+    assert_eq!(refused_bytes(socket), 0);
+}
+
+/// Connect, say hello and count what comes back before the helper closes.
+fn refused_bytes(socket: &Path) -> usize {
     let mut stream = StdUnixStream::connect(socket).unwrap();
     let hello = br#"{"type":"hello","protocol":1,"client":"x","role":"control"}"#;
     let mut frame = u32::try_from(hello.len() + 1)
@@ -139,7 +219,63 @@ fn assert_root_is_refused(socket: &Path) {
         .unwrap();
     let mut buf = Vec::new();
     let _ = stream.read_to_end(&mut buf);
-    assert_eq!(buf, b"");
+    buf.len()
+}
+
+/// Restores the private directory's mode even when an assertion fails.
+struct ModeGuard(PathBuf, u32);
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
+/// Startup step 1 refuses a configuration others can write, step 5 a
+/// private directory with the wrong mode; step 8 replaces a symlink at the
+/// socket path without following it.
+#[test]
+fn startup_refuses_unsafe_inputs() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let files = prepare_helper(&accounts);
+    std::fs::set_permissions(&files.config, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let err = helper_fails(&files);
+    assert!(err.contains("must be owned by root"), "{err}");
+    files.remove();
+
+    let private = andromeda_core::Paths::for_layout(&andromeda_core::install_layout().unwrap())
+        .unwrap()
+        .spawner_private_dir()
+        .unwrap()
+        .to_owned();
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let restore = ModeGuard(private, 0o700);
+    let files = prepare_helper(&accounts);
+    let err = helper_fails(&files);
+    assert!(err.contains("mode 0700"), "{err}");
+    files.remove();
+    drop(restore);
+
+    let files = prepare_helper(&accounts);
+    let canary = files.dir.join("canary");
+    std::fs::write(&canary, "x").unwrap();
+    std::os::unix::fs::symlink(&canary, &files.socket).unwrap();
+    let helper = launch_helper(files);
+    let meta = std::fs::metadata(&canary).unwrap();
+    assert_eq!(
+        (
+            meta.uid(),
+            std::fs::read_to_string(&canary).unwrap().as_str()
+        ),
+        (0, "x")
+    );
+    drop(helper);
 }
 
 #[test]
@@ -165,35 +301,17 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     );
 
     assert_root_is_refused(&helper.socket);
+    // Nor is any other account, even with the socket's mode loosened.
+    std::fs::set_permissions(&helper.socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(
+        run_client(&helper, &accounts, 2, "refused"),
+        json!({"bytes": 0})
+    );
+    std::fs::set_permissions(&helper.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     // Everything else runs as the kernel account.
-    let (uid, gid) = ids(&accounts[0]);
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "client_scenarios",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env_clear()
-        .env(CLIENT_ENV, &helper.socket)
-        .env("ANDROMEDA_TEST_TOOL_UID", ids(&accounts[2]).0.to_string())
-        .uid(uid)
-        .gid(gid)
-        .current_dir("/")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "client failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let line = stdout
-        .lines()
-        .find_map(|l| l.split_once("RESULT ").map(|(_, rest)| rest))
-        .unwrap_or_else(|| panic!("no result in:\n{stdout}"));
-    let result: Value = serde_json::from_str(line).unwrap();
+    let result = run_client(&helper, &accounts, 0, "all");
+    assert_robustness(&result);
     let tool_uid = ids(&accounts[2]).0;
 
     assert_eq!(result["hello"]["accounts"]["tool"]["uid"], tool_uid);
@@ -244,6 +362,56 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         json!({"step": "resolve", "exit_code": 127})
     );
     assert_eq!(result["after"], json!([]));
+}
+
+/// Run `client_scenarios` as `accounts[who]` against `helper`.
+fn run_client(helper: &Helper, accounts: &[String; 3], who: usize, mode: &str) -> Value {
+    let (uid, gid) = ids(&accounts[who]);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "client_scenarios",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env(CLIENT_ENV, &helper.socket)
+        .env(MODE_ENV, mode)
+        .env("ANDROMEDA_TEST_TOOL_UID", ids(&accounts[2]).0.to_string())
+        .uid(uid)
+        .gid(gid)
+        .current_dir("/")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "client failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = stdout
+        .lines()
+        .find_map(|l| l.split_once("RESULT ").map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("no result in:\n{stdout}"));
+    serde_json::from_str(line).unwrap()
+}
+
+fn assert_robustness(result: &Value) {
+    // Protocol violations: H1 refusals that close the connection.
+    assert_eq!(
+        result["raw"],
+        json!([
+            ["error:protocol_mismatch", "closed"],
+            ["error:invalid_request:H1", "closed"],
+            ["hello_ok", "error:invalid_request:H1", "closed"],
+            ["hello_ok", "error:invalid_request:H1", "closed"]
+        ])
+    );
+    // A client that stops reading cannot stall signals; a process that
+    // does not read its input cannot either.
+    assert_eq!(result["flood"], json!({"signal": "KILL"}));
+    assert_eq!(result["stdin_overflow"], json!({"signal": "TERM"}));
+    assert_eq!(result["rate"]["h12"], true, "{}", result["rate"]);
 }
 
 fn request(profile: &str, program: &str, args: &[&str]) -> SpawnRequest {
@@ -359,7 +527,12 @@ fn client_scenarios() {
         .enable_all()
         .build()
         .unwrap();
-    let result = runtime.block_on(scenarios(Path::new(&socket)));
+    let socket = Path::new(&socket);
+    let result = if std::env::var(MODE_ENV).as_deref() == Ok("refused") {
+        json!({"bytes": refused_bytes(socket)})
+    } else {
+        runtime.block_on(scenarios(socket))
+    };
     println!("RESULT {result}");
 }
 
@@ -490,6 +663,8 @@ async fn scenarios(socket: &Path) -> Value {
         other => json!(format!("{other:?}")),
     };
 
+    let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
+
     let after: Vec<SpawnId> = client
         .list()
         .await
@@ -499,5 +674,151 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "after": after})
+           "detach": detach, "missing": missing, "after": after,
+           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
+}
+
+/// Send `frames` on a fresh connection and describe every control message
+/// until the helper closes it.
+async fn raw_exchange(socket: &Path, frames: Vec<Frame>) -> Vec<String> {
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    for frame in &frames {
+        write_frame(&mut writer, frame, Direction::ToHelper)
+            .await
+            .unwrap();
+    }
+    let mut seen = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_frame(&mut reader, Direction::ToClient),
+        )
+        .await
+        .expect("the helper neither answered nor closed");
+        match frame {
+            Ok(Some(Frame::Control(text))) => {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                let mut tag = v["type"].as_str().unwrap().to_owned();
+                if let Some(code) = v["code"].as_str() {
+                    tag = format!("{tag}:{code}");
+                }
+                if let Some(rule) = v["rule"].as_str() {
+                    tag = format!("{tag}:{rule}");
+                }
+                seen.push(tag);
+            }
+            Ok(Some(other)) => seen.push(format!("{:?}", other.frame_type())),
+            Ok(None) | Err(_) => {
+                seen.push("closed".into());
+                return seen;
+            }
+        }
+    }
+}
+
+fn hello_frame(protocol: u32, role: Role) -> Frame {
+    ClientMessage::Hello(Hello {
+        protocol,
+        client: "test/raw".into(),
+        role,
+    })
+    .to_frame()
+    .unwrap()
+}
+
+/// A valid spawn frame with one field changed or added.
+fn tampered_spawn(field: &str, value: Value) -> Frame {
+    let Frame::Control(text) = ClientMessage::Spawn(Box::new(request("workspace", "true", &[])))
+        .to_frame()
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    v[field] = value;
+    Frame::Control(v.to_string())
+}
+
+/// Protocol violations, a client that stops reading, a process that does
+/// not read its input, and the spawn rate limit.
+async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Value, Value) {
+    let ping = ClientMessage::Ping {}.to_frame().unwrap();
+    let raw = json!([
+        raw_exchange(
+            socket,
+            vec![hello_frame(PROTOCOL_VERSION + 1, Role::Control)]
+        )
+        .await,
+        raw_exchange(socket, vec![ping]).await,
+        raw_exchange(
+            socket,
+            vec![
+                hello_frame(PROTOCOL_VERSION, Role::Process),
+                tampered_spawn("account", json!("kernel"))
+            ]
+        )
+        .await,
+        raw_exchange(
+            socket,
+            vec![
+                hello_frame(PROTOCOL_VERSION, Role::Process),
+                tampered_spawn("uid", json!(0))
+            ]
+        )
+        .await,
+    ]);
+
+    // Output nobody reads fills the connection; the KILL still lands.
+    let mut flood = client
+        .spawn(request("workspace", "yes", &[]))
+        .await
+        .unwrap();
+    collect(&mut flood, |c| c.started_uid.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    flood
+        .control
+        .send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group))
+        .await
+        .unwrap();
+    let c = collect(&mut flood, |_| false).await;
+    let flood = json!({"signal": exit_of(&c).signal});
+
+    // Input nobody reads closes standard input instead of blocking.
+    let mut sleeper = request("workspace", "sleep", &["30"]);
+    sleeper.stdio.stdin = StdioMode::Pipe;
+    let mut conn = client.spawn(sleeper).await.unwrap();
+    collect(&mut conn, |c| c.started_uid.is_some()).await;
+    for _ in 0..12 {
+        conn.control
+            .send(ProcessControl::Stdin(vec![b'x'; 60 * 1024]))
+            .await
+            .unwrap();
+    }
+    conn.control
+        .send(ProcessControl::Signal(Signal::Term, SignalTarget::Group))
+        .await
+        .unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let stdin_overflow = json!({"signal": exit_of(&c).signal});
+
+    // H12: at most 50 spawns per second.
+    let mut conns = Vec::new();
+    for _ in 0..80 {
+        conns.push(
+            client
+                .spawn(request("workspace", "true", &[]))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut h12 = false;
+    for conn in &mut conns {
+        let c = collect(conn, |_| false).await;
+        if let Some(ProcessEvent::Rejected(e)) = &c.terminal {
+            h12 |= e.rule.as_deref() == Some("H12") && e.code == ErrorCode::TooManySpawns;
+        }
+    }
+    let rate = json!({"h12": h12});
+    (raw, flood, stdin_overflow, rate)
 }
