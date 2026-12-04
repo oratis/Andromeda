@@ -431,6 +431,10 @@ models = ["claude-*"]
 （LISA 只有两档，见 §10 对 F03 示例 4 的说明）；`provider` 已注册且启用；`model` 匹配该服务商的 `models`；`model` 能按下表映射成 LISA 可路由的名字。
 **警告**（不阻止）：服务商的密钥未录入（`secret_missing`）。
 
+现状（T05-5，[`registry/routes.rs`](../../../crates/andromeda-gateway/src/registry/routes.rs)）：写了任何路由就必须写 `chat`（它是 strong 档，没有它 LISA 会用自带的默认模型，必被白名单拒绝）；
+`[fallback]` 的条目与路由同样校验；`[[allow]]` 的服务商必须已注册且启用、`models` 非空；`embed` 路由给 `embed_not_routed` 警告；
+`secret_missing` 对路由、fallback 与 allow 涉及的每个服务商各报一次。`model_grants` 按服务商 ID 排序，组内按“路由（用途顺序）→ fallback → allow”首次出现的顺序去重。
+
 #### 4.5.3 LISA 看到的模型名
 
 LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每条路由算出 `lisa_model`：
@@ -476,7 +480,13 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 因为 LISA 会用 `$LISA_HOME/config.env` 补齐未设置的变量（§3），`unset` 只在 `config.env` 也不含这些键时才成立。
 **对 T11 的要求**：`config.env` 由 `andromeda` 拥有、对 `lisa` 只读，内容由 `andromedad` 生成且不含上述任何键；`lisa model use` 之类写它的命令因此失败而不是生效。
 
-`digest` = 对 `set` 中除令牌外的键值与 `unset` 列表做规范化 JSON 的 sha256。`reload` 后若 `digest` 变化，`ReloadOutcome.lisa_env_changed = true`，
+`digest` = 对 `set` 中除令牌外的键值与 `unset` 列表做规范化 JSON 的 sha256。
+
+现状（T05-5，[`registry/lisa_env.rs`](../../../crates/andromeda-gateway/src/registry/lisa_env.rs)）：`LisaModelEnv::build(models, gateway_addr)` 不需要令牌，
+`set` 里令牌位置是 `EnvValue::GatewayToken`，`resolve(token)` 才代入，因此环境可以先构造、比较和计算摘要。摘要的规范化 JSON 为
+`{"set":{<非令牌键>:<值>},"token":[<放令牌的键>],"unset":[…]}`。`LISA_MODEL`、`LISA_MODEL_SMALL`、`LISA_MODEL_FALLBACK` 没有设置时列入 `unset`
+（同样防止 `config.env` 补齐）。`controlled_names()` 给出 `set` 与 `unset` 的全部键名，即 T11 §4.8.4 清单 `S` 中来自本模块的部分。完整形状由
+[golden](../../../crates/andromeda-gateway/golden/lisa_model_env.json) 锁定。`reload` 后若 `digest` 变化，`ReloadOutcome.lisa_env_changed = true`，
 T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改变 `digest`**，所以录入、替换 key 不重启 LISA。
 
 ### 4.6 网关 HTTP
