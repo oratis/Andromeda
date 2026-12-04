@@ -95,7 +95,15 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     for path in [&dir, &dir.join("lib"), &dir.join("lib/sandbox"), &profiles] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let child = Command::new(env!("CARGO_BIN_EXE_andromeda-sandbox"))
+    // The helper drops CAP_DAC_OVERRIDE, so it can only start the launcher
+    // (itself) from a path root can traverse without it, as /usr/bin is in
+    // the image. A CI checkout under a 0750 home directory is not.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sandbox = bin.join("andromeda-sandbox");
+    std::fs::copy(env!("CARGO_BIN_EXE_andromeda-sandbox"), &sandbox).unwrap();
+    let child = Command::new(&sandbox)
         .args(["spawner", "--config"])
         .arg(&config)
         .env_clear()
