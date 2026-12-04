@@ -1,7 +1,7 @@
 //! `ExecService` against a scripted backend (T06 §4.12, §6).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -351,8 +351,10 @@ fn posture(mounts: &[PathBuf]) -> Posture {
 
 async fn world_with(max_concurrent: usize, backend: Option<Arc<FakeBackend>>) -> World {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "andromeda-exec-{}-{}",
+    // Not under /tmp: the factory profiles grant /tmp for writing, which
+    // must not contain the (Ring 0) state directory of the test layout.
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "exec-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     ));
