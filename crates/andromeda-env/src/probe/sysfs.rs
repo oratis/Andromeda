@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(devices[0].class.as_deref(), Some("0x020000"));
         assert_eq!(devices[0].subsystem_vendor_id.as_deref(), Some("0x1043"));
         assert_eq!(devices[0].driver.as_deref(), Some("e1000e"));
-        assert!(warnings.is_empty());
+        assert_eq!(warnings.len(), 0);
         let _ = fs::remove_dir_all(root.parent().expect("base"));
     }
 
@@ -252,7 +252,7 @@ mod tests {
             .find(|device| device.class.as_deref() == Some("01"))
             .expect("audio function");
         assert_eq!(audio.driver, None);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings.len(), 0);
         let _ = fs::remove_dir_all(root.parent().expect("base"));
     }
 
@@ -261,7 +261,7 @@ mod tests {
         let root = temp_root("usb-orphan");
         write(&root.join("9-9:1.0").join("bInterfaceClass"), "0e\n");
         let mut warnings = Vec::new();
-        assert!(collect_usb_interfaces(&root, &mut warnings).is_empty());
+        assert_eq!(collect_usb_interfaces(&root, &mut warnings).len(), 0);
         let _ = fs::remove_dir_all(root.parent().expect("base"));
     }
 }

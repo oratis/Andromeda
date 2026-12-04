@@ -7,7 +7,7 @@ fn assert_archived(command: &[&str]) {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.len(), 0);
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         format!(

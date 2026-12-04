@@ -1,0 +1,31 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin", "x86_64-unknown-freebsd", "aarch64-linux-android",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Give each exception a reason and a review date. Mirror IDs in .cargo/audit.toml.
+ignore = []
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0"]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { crate = "openssl-sys", reason = "Use a Rust TLS implementation" },
+    { crate = "native-tls", reason = "Use a Rust TLS implementation" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
