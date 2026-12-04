@@ -149,12 +149,16 @@ $ANDROMEDA_HOME/kernel/secrets/          0700 andromeda
 **启动恢复**：有值无元数据（写到一半崩溃）→ 删除值；有元数据无值 → 删除元数据并在日志里说明；`.tmp-*` 一律删除。
 权限检查沿用 00 §3.3：任一项宽于 0700/0600 拒绝启动。
 
-现状（T05-2，[`secrets/file.rs`](../../../crates/andromeda-gateway/src/secrets/file.rs)）：`kernel/` 须已存在，`secrets/`、`meta/`、`values/` 不存在时以 0700 创建；
+**替换**：若旧元数据记有 `last_probe`，先写一份清掉 `last_probe` 的旧元数据，再写值，最后写新元数据，于是两次 `rename` 之间崩溃也不会让旧 key 的探测结果挂在新 key 上。
+替换在写元数据时出错（不必崩溃，例如 I/O 错误）时，内存保持旧值，并把旧值写回磁盘（尽力而为），重启不会静默换成写失败的那个 key。
+**一个损坏的元数据或值文件会阻止 `andromedad` 启动**（§4.12）；错误文案让操作员删掉 `values/<name>` 与 `meta/<name>.json`，启动后重新录入。
+
+现状（T05-2，[`secrets/file.rs`](../../../crates/andromeda-gateway/src/secrets/file.rs)）：`kernel/` 须已存在，`secrets/`、`meta/`、`values/` 不存在时以 0700 创建（并 fsync 父目录）；
 树里出现符号链接或其他特殊文件也拒绝启动（不跟随链接）；含 setuid/setgid/sticky 位视同过宽。恢复的结果以 `RecoveryReport` 交给 T04 记日志，
 文件名不是 `SecretName` 的条目不载入、不删除，只列在报告里。替换密钥时保留 `created_at`，清空描述旧值的 `last_probe`。
 
-**内存**：启动时把全部值读入 `HashMap<SecretName, SecretValue>`，`SecretValue(Zeroizing<Vec<u8>>)`，替换或删除时旧值随 drop 清零。
-读值的唯一入口是 crate 内可见的 `expose()`，调用点只有两个：拼上游鉴权头（§4.6.5）与嵌入密钥扫描（下）。
+**内存**：启动时把全部值读入 `BTreeMap<SecretName, Arc<SecretValue>>`，`SecretValue(Zeroizing<Vec<u8>>)`；替换或删除后，旧值在最后一个持有者（如在途请求）释放时清零，
+而不是在替换的那一刻。读值的唯一入口是 crate 内可见的 `expose()`，调用点：文件后端写值文件、启动导入比较挂载文件与已存值、拼上游鉴权头（§4.6.5）、嵌入密钥扫描（下）。
 `andromedad` 启动时设置 `PR_SET_DUMPABLE=0` 与 `RLIMIT_CORE=0`（见 §10），避免核心转储与同 UID 的 ptrace 拿到内存中的值
 （用锁文件里已有的 `rustix` 的安全封装；具体函数是否为安全接口待核实，否则交给沙箱启动器在 `exec` 前设置）。
 
@@ -186,7 +190,8 @@ pub trait SecretBackend: Send + Sync {
 （兼容 Kubernetes 的 `..data` 布局）：值不同或不存在则导入，`source = "import"`，写 `secret.set`。
 现状（T05-2，[`secrets/import.rs`](../../../crates/andromeda-gateway/src/secrets/import.rs)）：挂载文件通常以换行结尾而值不能含换行，导入时去掉**一个**结尾的 `\n` 或 `\r\n`；
 其余不合规的值、目录、指向目录外的链接都跳过，`ImportReport.skipped` 只记路径与原因，不记值；导入的 `set_by` 记为 `kernel`；
-`secret.set` 由 T04 按 `ImportReport.imported` 逐条写入（本库不直接写审计）。
+`secret.set` 由 T04 按 `ImportReport.imported` 逐条写入（本库不直接写审计）。某个文件写入失败时记入 `ImportReport.failed` 并继续处理其余文件，报告总是完整的，
+已导入的密钥不会漏掉审计；大于 8194 字节的文件不读入、直接跳过。`host` 后端落地时（T05-17）须拒绝或忽略导入。
 **不支持环境变量注入**：edition 2024 下 `std::env::remove_var` 是 unsafe，`andromedad` 无法把读过的变量从自己的环境里清掉，
 而值留在 `/proc/<pid>/environ` 里违背本模块的前提。这与 [02 §7.3](../02-target-architecture.md) 的说法不同，见 §10。
 
@@ -218,6 +223,7 @@ pub trait SecretBackend: Send + Sync {
 | 替换 | 200 `{"secret":{…},"created":false}` |
 | 名称不合 `SecretName`、值越界或含非法字节、未知字段 | 400 `bad_request`，`details.field` 指明字段；**错误信息不回显值** |
 | `host` 后端且调用方不是 host | 403 `forbidden`，`details.reason = "host_managed"` |
+| 其他后端上无写权限的主体（端点表本应先拦下） | 403 `forbidden`（`SecretError::NotPermitted`，不用 `host_managed`） |
 
 写入后内存立即替换，**下一个网关请求即用新值，LISA 不需要重启**（LISA 只持有网关令牌）。
 审计 `secret.set`：`{"name":"anthropic_api_key","created":true,"source":"tty","backend":"file","set_by":"operator"}`。
@@ -775,7 +781,8 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 
 失败时 `ok = false`，`error = {"kind":"<种类>","message":"…"}`，种类：`secret_missing`、`auth_failed`（401/403）、`not_found`、`rate_limited`、
 `upstream_error`（5xx）、`network`（DNS、连接、TLS）、`timeout`、`disabled`。**探测结果是数据，HTTP 恒为 200**；未注册的服务商 → 422 `provider_unknown`；请求体错误 → 400。
-`models_sample` 至多 50 项，只在 operator、host 调用时返回。每个服务商 5 秒内的重复探测返回缓存结果。结果写入该密钥元数据的 `last_probe`。
+`models_sample` 至多 50 项，只在 operator、host 调用时返回。每个服务商 5 秒内的重复探测返回缓存结果。结果写入该密钥元数据的 `last_probe`；写入时核对元数据的 `updated_at` 与探测开始时读到的相同（`record_probe` 的 `expected_updated_at`），
+探测期间 key 被替换则丢弃结果。
 T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
 
 #### 4.11.4 `GET /v2/usage`（harness、operator、host、viewer）
@@ -804,6 +811,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 情况 | 行为 |
 |---|---|
 | `kernel/secrets/` 权限过宽 | 拒绝启动（T04 第 10 步），说明修法 |
+| 密钥库里有损坏的元数据或值文件、符号链接、子目录或特殊文件 | 拒绝启动，文案指明要删除的文件 |
 | 7780 被占用 | 拒绝启动 |
 | 覆盖层或路由编译失败（只可能因镜像升级改了内置层，因为代际在应用前已校验） | 以内置层 + 空路由运行，`/v2/models/providers` 的 `degraded` 与 `doctor` 报告；LISA 收到 `forbidden` 并提示运行 `andromeda rescue reset-routes` |
 | 读不到 CA 根 | 见 §4.6.6 |

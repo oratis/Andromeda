@@ -75,8 +75,9 @@ impl FileBackend {
     ///
     /// # Errors
     /// Returns [`SecretError::TooPermissive`] when any directory is wider than
-    /// 0700 or any file wider than 0600, [`SecretError::NotRegular`] for a
-    /// symbolic link or other special file, and [`SecretError::Io`] when the
+    /// 0700 or any file wider than 0600 (setuid, setgid and sticky bits
+    /// included), [`SecretError::UnexpectedEntry`] for a symbolic link,
+    /// subdirectory or special file, and [`SecretError::Io`] when the
     /// tree cannot be created, read or cleaned.
     pub fn open(root: &Path) -> Result<(Self, RecoveryReport), SecretError> {
         let backend = Self {
@@ -133,7 +134,10 @@ impl FileBackend {
                 } else if metadata.is_file() {
                     check_mode(&path, FILE_MODE)?;
                 } else {
-                    return Err(SecretError::NotRegular { path });
+                    return Err(SecretError::UnexpectedEntry {
+                        path,
+                        kind: kind_of(&metadata),
+                    });
                 }
             }
         }
@@ -264,6 +268,17 @@ impl SecretBackend for FileBackend {
     }
 
     fn put(&self, meta: &SecretMeta, value: &SecretValue) -> Result<(), SecretError> {
+        // Replacing a value whose metadata records a probe: drop the probe
+        // first, so a crash between the two renames below never leaves an
+        // old `last_probe.ok` describing the new key.
+        if let Ok(existing) = self.read_meta(&meta.name)
+            && existing.last_probe.is_some()
+        {
+            self.write_meta(&SecretMeta {
+                last_probe: None,
+                ..existing
+            })?;
+        }
         // Value first, metadata last: the secret exists once its metadata does.
         atomic_write(
             &self.values_dir(),
@@ -294,14 +309,34 @@ impl SecretBackend for FileBackend {
 fn ensure_dir(path: &Path) -> Result<(), SecretError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(SecretError::NotRegular {
+        Ok(metadata) => Err(SecretError::UnexpectedEntry {
             path: path.to_path_buf(),
+            kind: kind_of(&metadata),
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
-            .mode(DIR_MODE)
-            .create(path)
-            .map_err(|error| SecretError::io("create directory", path, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(DIR_MODE)
+                .create(path)
+                .map_err(|error| SecretError::io("create directory", path, error))?;
+            match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+                _ => Ok(()),
+            }
+        }
         Err(error) => Err(SecretError::io("read metadata for", path, error)),
+    }
+}
+
+fn kind_of(metadata: &fs::Metadata) -> &'static str {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        "symbolic link"
+    } else if file_type.is_dir() {
+        "directory"
+    } else if file_type.is_file() {
+        "file"
+    } else {
+        "special file (FIFO, socket or device)"
     }
 }
 
@@ -576,7 +611,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("values/planted_key")).unwrap();
         assert!(matches!(
             FileBackend::open(&root),
-            Err(SecretError::NotRegular { .. })
+            Err(SecretError::UnexpectedEntry { .. })
         ));
         fs::remove_file(root.join("values/planted_key")).unwrap();
 
@@ -585,7 +620,7 @@ mod tests {
         std::os::unix::fs::symlink(&root, &link).unwrap();
         assert!(matches!(
             FileBackend::open(&link),
-            Err(SecretError::NotRegular { .. })
+            Err(SecretError::UnexpectedEntry { .. })
         ));
     }
 
@@ -654,5 +689,85 @@ mod tests {
         ] {
             assert_eq!(backend.writable_by(principal), allowed, "{principal:?}");
         }
+    }
+
+    #[test]
+    fn special_mode_bits_are_too_permissive() {
+        let kernel = kernel_dir();
+        let root = kernel.path().join("secrets");
+        let (backend, _) = FileBackend::open(&root).unwrap();
+        backend
+            .put(&meta("openai_api_key"), &value(CANARY))
+            .unwrap();
+        for (path, special, restore) in [
+            (root.clone(), 0o1700, DIR_MODE),
+            (root.join("values"), 0o2700, DIR_MODE),
+            (root.join("values/openai_api_key"), 0o4600, FILE_MODE),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(special)).unwrap();
+            let actual = mode_of(&path);
+            if actual == special {
+                let error = FileBackend::open(&root).unwrap_err();
+                assert!(
+                    matches!(error, SecretError::TooPermissive { .. }),
+                    "{}: {error}",
+                    path.display()
+                );
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(restore)).unwrap();
+        }
+    }
+
+    #[test]
+    fn subdirectories_and_special_files_are_refused_with_the_right_words() {
+        let kernel = kernel_dir();
+        let root = kernel.path().join("secrets");
+        FileBackend::open(&root).unwrap();
+        fs::create_dir(root.join("meta/sub")).unwrap();
+        let error = FileBackend::open(&root).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SecretError::UnexpectedEntry {
+                    kind: "directory",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("is a directory"), "{error}");
+        fs::remove_dir(root.join("meta/sub")).unwrap();
+
+        let fifo = root.join("values/pipe");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let error = FileBackend::open(&root).unwrap_err();
+            assert!(
+                matches!(error, SecretError::UnexpectedEntry { kind, .. } if kind.starts_with("special file")),
+                "{error}"
+            );
+            fs::remove_file(&fifo).unwrap();
+        }
+        FileBackend::open(&root).expect("clean again");
+    }
+
+    #[test]
+    fn a_corrupt_store_tells_the_operator_to_remove_files_not_run_keys_add() {
+        let kernel = kernel_dir();
+        let root = kernel.path().join("secrets");
+        let (backend, _) = FileBackend::open(&root).unwrap();
+        backend
+            .put(&meta("openai_api_key"), &value(CANARY))
+            .unwrap();
+        fs::write(root.join("values/openai_api_key"), b"bad value\n").unwrap();
+        let message = backend.load_all().unwrap_err().to_string();
+        assert!(
+            message.contains("remove values/openai_api_key"),
+            "{message}"
+        );
+        assert!(message.contains("will not start"), "{message}");
     }
 }

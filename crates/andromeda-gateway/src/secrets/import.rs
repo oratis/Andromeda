@@ -21,10 +21,13 @@ use andromeda_core::{Principal, SecretName};
 use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
 
-use super::{SecretError, SecretSource, SecretStore, SecretValue};
+use super::{MAX_SECRET_BYTES, SecretError, SecretSource, SecretStore, SecretValue};
 
 /// What the import did. The daemon writes one `secret.set` audit record per
-/// entry of `imported` (with `source = "import"`) and logs `skipped`.
+/// entry of `imported` (with `source = "import"`) and logs `skipped` and
+/// `failed`. The report is always complete: a store error on one file is
+/// recorded in `failed` and the import continues, so no imported secret is
+/// ever left without its audit record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     /// Secrets stored by this import, and whether each was new.
@@ -33,14 +36,19 @@ pub struct ImportReport {
     pub unchanged: Vec<SecretName>,
     /// Entries not imported, with the reason (never the value).
     pub skipped: Vec<(PathBuf, String)>,
+    /// Secrets that could not be written, with the store's error.
+    pub failed: Vec<(SecretName, String)>,
 }
+
+/// Largest file read: a value plus one CRLF.
+const MAX_IMPORT_FILE_BYTES: u64 = MAX_SECRET_BYTES as u64 + 2;
 
 /// Imports every eligible file in `dir` into `store`.
 ///
 /// # Errors
-/// Returns [`SecretError::Io`] when `dir` cannot be listed, and the store's
-/// error when an import cannot be written. Unusable entries are skipped and
-/// reported instead.
+/// Returns [`SecretError::Io`] only when `dir` cannot be resolved or listed,
+/// before anything is imported. Unusable entries are skipped and write
+/// failures recorded in the report instead.
 pub fn import_dir(
     store: &SecretStore,
     dir: &Path,
@@ -88,14 +96,16 @@ pub fn import_dir(
             report.unchanged.push(name);
             continue;
         }
-        let outcome = store.put_unchecked(
+        match store.put_unchecked(
             name.clone(),
             value,
             Principal::Kernel,
             SecretSource::Import,
             now,
-        )?;
-        report.imported.push((name, outcome.created));
+        ) {
+            Ok(outcome) => report.imported.push((name, outcome.created)),
+            Err(error) => report.failed.push((name, error.to_string())),
+        }
     }
     Ok(report)
 }
@@ -113,15 +123,24 @@ fn read_eligible(dir: &Path, path: &Path) -> Result<Zeroizing<Vec<u8>>, String> 
     } else {
         path.to_path_buf()
     };
-    if !fs::metadata(&target)
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
+    let metadata = fs::metadata(&target).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
         return Err("not a regular file".to_owned());
     }
-    fs::read(&target)
-        .map(Zeroizing::new)
-        .map_err(|error| error.to_string())
+    if metadata.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(format!("larger than {MAX_SECRET_BYTES} bytes"));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    fs::File::open(&target)
+        .and_then(|file| {
+            use std::io::Read as _;
+            file.take(MAX_IMPORT_FILE_BYTES + 1).read_to_end(&mut bytes)
+        })
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_IMPORT_FILE_BYTES {
+        return Err(format!("larger than {MAX_SECRET_BYTES} bytes"));
+    }
+    Ok(bytes)
 }
 
 fn strip_one_newline(bytes: &[u8]) -> &[u8] {
@@ -235,5 +254,68 @@ mod tests {
             import_dir(&store, &temp.path().join("absent"), now()),
             Err(SecretError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn a_data_link_out_of_the_directory_is_not_followed() {
+        let (temp, store, import) = setup();
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("anthropic_api_key"), b"sk-planted").unwrap();
+        symlink(&elsewhere, import.join("..data")).unwrap();
+        symlink("..data/anthropic_api_key", import.join("anthropic_api_key")).unwrap();
+        let report = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(report.imported, Vec::new());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|(_, reason)| reason.contains("outside the import directory")),
+            "{report:?}"
+        );
+        assert_eq!(store.list(), Vec::new());
+    }
+
+    #[test]
+    fn oversized_files_are_skipped_without_reading_them_whole() {
+        let (_temp, store, import) = setup();
+        fs::write(import.join("huge_key"), vec![b'x'; MAX_SECRET_BYTES * 4]).unwrap();
+        fs::write(
+            import.join("edge_key"),
+            [vec![b'y'; MAX_SECRET_BYTES], b"\r\n".to_vec()].concat(),
+        )
+        .unwrap();
+        let report = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(report.imported, vec![(name("edge_key"), true)]);
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|(path, reason)| path.ends_with("huge_key") && reason.contains("larger than"))
+        );
+    }
+
+    #[test]
+    fn a_write_failure_is_recorded_and_the_import_continues() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (temp, store, import) = setup();
+        fs::write(import.join("a_key"), b"sk-a").unwrap();
+        fs::write(import.join("b_key"), b"sk-b").unwrap();
+        let values = temp.path().join("secrets/values");
+        fs::set_permissions(&values, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(values.join("probe"), b"").is_ok() {
+            fs::remove_file(values.join("probe")).unwrap();
+            fs::set_permissions(&values, fs::Permissions::from_mode(0o700)).unwrap();
+            return; // running as root
+        }
+        let report = import_dir(&store, &import, now()).unwrap();
+        fs::set_permissions(&values, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(report.failed.len(), 2, "{report:?}");
+        assert_eq!(report.imported, Vec::new());
+        let again = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(
+            again.imported,
+            vec![(name("a_key"), true), (name("b_key"), true)]
+        );
     }
 }

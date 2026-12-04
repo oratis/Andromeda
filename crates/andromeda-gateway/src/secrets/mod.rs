@@ -52,20 +52,30 @@ pub enum SecretError {
         expected: u32,
     },
     #[error(
-        "{} is not a regular file or directory; the secret store does not follow symbolic \
-         links. Remove it and re-enter the key with \"andromeda keys add\"",
+        "{} is a {kind} where the secret store expects only its own regular files; the store \
+         never follows links. Remove it and start andromedad again",
         .path.display()
     )]
-    NotRegular { path: PathBuf },
-    #[error("metadata file {} is unreadable ({reason}); remove it and re-enter the key", .path.display())]
+    UnexpectedEntry { path: PathBuf, kind: &'static str },
+    #[error(
+        "metadata file {} is unreadable ({reason}). andromedad will not start with a corrupt \
+         secret store: remove {} and the matching values/ file, start andromedad, then enter the \
+         key again with \"andromeda keys add\"",
+        .path.display(),
+        .path.display()
+    )]
     CorruptMeta { path: PathBuf, reason: String },
     #[error(
-        "stored value of secret {name} is invalid ({reason}); re-enter it with \"andromeda keys add\""
+        "stored value of secret {name} is invalid ({reason}). andromedad will not start with a \
+         corrupt secret store: remove values/{name} and meta/{name}.json, start andromedad, then \
+         enter the key again with \"andromeda keys add\""
     )]
     CorruptValue {
         name: String,
         reason: InvalidSecretValue,
     },
+    #[error("only an operator or the host app may change secrets, not the {principal} principal")]
+    NotPermitted { principal: &'static str },
     #[error("secrets on this platform are managed by the host app and cannot be changed here")]
     HostManaged,
 }

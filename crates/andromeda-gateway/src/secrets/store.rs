@@ -124,9 +124,11 @@ impl SecretStore {
     /// the previous value.
     ///
     /// # Errors
-    /// Returns [`SecretError::HostManaged`] when the backend does not accept
-    /// writes from `set_by`, or the backend's error when the write fails; the
-    /// in-memory value is unchanged in both cases.
+    /// Returns [`SecretError::HostManaged`] (host backend) or
+    /// [`SecretError::NotPermitted`] when the backend does not accept writes
+    /// from `set_by`, or the backend's error when the write fails. In every
+    /// error case the in-memory value is unchanged, and a failed replacement
+    /// writes the previous value back so disk and memory agree.
     pub fn put(
         &self,
         name: SecretName,
@@ -135,9 +137,7 @@ impl SecretStore {
         source: SecretSource,
         now: DateTime<Utc>,
     ) -> Result<PutOutcome, SecretError> {
-        if !self.backend.writable_by(set_by) {
-            return Err(SecretError::HostManaged);
-        }
+        self.check_writer(set_by)?;
         self.put_unchecked(name, value, set_by, source, now)
     }
 
@@ -163,7 +163,15 @@ impl SecretStore {
             },
             None => SecretMeta::new(name.clone(), set_by, source, now),
         };
-        self.backend.put(&meta, &value)?;
+        if let Err(error) = self.backend.put(&meta, &value) {
+            // The value file may already hold the new key while its metadata
+            // write failed. Put the previous value back (best effort), so a
+            // restart cannot silently switch keys without a `secret.set`.
+            if let (Some(old_meta), Some(old_value)) = (&previous, self.value(&name)) {
+                let _ = self.backend.put(old_meta, &old_value);
+            }
+            return Err(error);
+        }
         self.write().insert(
             name,
             Entry {
@@ -182,27 +190,37 @@ impl SecretStore {
     /// Requests already holding the value are not affected (T05 §4.3).
     ///
     /// # Errors
-    /// Returns [`SecretError::HostManaged`] when the backend does not accept
-    /// writes from `by`, or the backend's error when the delete fails.
+    /// Returns [`SecretError::HostManaged`] or [`SecretError::NotPermitted`]
+    /// when the backend does not accept writes from `by`, or the backend's
+    /// error when the delete fails.
     pub fn delete(&self, name: &SecretName, by: Principal) -> Result<bool, SecretError> {
-        if !self.backend.writable_by(by) {
-            return Err(SecretError::HostManaged);
-        }
+        self.check_writer(by)?;
         let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let existed = self.backend.delete(name)?;
         self.write().remove(name);
         Ok(existed)
     }
 
-    /// Records a probe result; `Ok(false)` when the secret is gone.
+    /// Records a probe result; `Ok(false)` when the secret is gone or was
+    /// replaced since the probe started (`expected_updated_at` is the
+    /// `updated_at` the prober read), so an old key's result never lands on a
+    /// new key's metadata.
     ///
     /// # Errors
     /// Returns the backend's error when the metadata cannot be written.
-    pub fn record_probe(&self, name: &SecretName, probe: ProbeRecord) -> Result<bool, SecretError> {
+    pub fn record_probe(
+        &self,
+        name: &SecretName,
+        probe: ProbeRecord,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<bool, SecretError> {
         let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mut meta) = self.meta(name) else {
             return Ok(false);
         };
+        if meta.updated_at != expected_updated_at {
+            return Ok(false);
+        }
         meta.last_probe = Some(probe);
         self.backend.update_meta(&meta)?;
         if let Some(entry) = self.write().get_mut(name) {
@@ -216,12 +234,35 @@ impl SecretStore {
         self.read().get(name).map(|entry| Arc::clone(&entry.value))
     }
 
+    fn check_writer(&self, principal: Principal) -> Result<(), SecretError> {
+        if self.backend.writable_by(principal) {
+            Ok(())
+        } else if self.backend.kind() == BackendKind::Host {
+            Err(SecretError::HostManaged)
+        } else {
+            Err(SecretError::NotPermitted {
+                principal: principal_name(principal),
+            })
+        }
+    }
+
     fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<SecretName, Entry>> {
         self.entries.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<SecretName, Entry>> {
         self.entries.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn principal_name(principal: Principal) -> &'static str {
+    match principal {
+        Principal::Operator => "operator",
+        Principal::Host => "host",
+        Principal::Harness => "harness",
+        Principal::Tool => "tool",
+        Principal::Kernel => "kernel",
+        Principal::Viewer => "viewer",
     }
 }
 
@@ -285,7 +326,11 @@ mod tests {
         };
         assert!(
             store
-                .record_probe(&name("anthropic_api_key"), probe)
+                .record_probe(
+                    &name("anthropic_api_key"),
+                    probe.clone(),
+                    at("2026-12-03T15:02:11Z")
+                )
                 .unwrap()
         );
 
@@ -309,6 +354,20 @@ mod tests {
         assert_eq!(
             store.value(&name("anthropic_api_key")).unwrap().expose(),
             b"sk-second-value"
+        );
+        // A probe of the old key that finishes after the replacement is dropped.
+        assert!(
+            !store
+                .record_probe(
+                    &name("anthropic_api_key"),
+                    probe,
+                    at("2026-12-03T15:02:11Z")
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.meta(&name("anthropic_api_key")).unwrap().last_probe,
+            None
         );
 
         let (backend, _) = FileBackend::open(&temp.path().join("secrets")).unwrap();
@@ -334,11 +393,11 @@ mod tests {
                     SecretSource::Tty,
                     at("2026-12-03T15:02:11Z"),
                 ),
-                Err(SecretError::HostManaged)
+                Err(SecretError::NotPermitted { .. })
             ));
             assert!(matches!(
                 store.delete(&name("openai_api_key"), principal),
-                Err(SecretError::HostManaged)
+                Err(SecretError::NotPermitted { .. })
             ));
         }
         assert_eq!(store.list().len(), 0);
@@ -381,7 +440,8 @@ mod tests {
                         http_status: Some(200),
                         latency_ms: Some(1),
                         error: None,
-                    }
+                    },
+                    at("2026-12-03T15:02:11Z"),
                 )
                 .unwrap()
         );
@@ -402,5 +462,158 @@ mod tests {
         let rendered = format!("{store:?}");
         assert!(rendered.contains("openai_api_key"), "{rendered}");
         assert!(!rendered.contains("canary"), "{rendered}");
+    }
+
+    /// Review of #102: a replacement whose metadata write fails must leave
+    /// the old key on disk too, not only in memory.
+    #[test]
+    fn a_failed_replacement_puts_the_old_value_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (temp, store) = store();
+        store
+            .put(
+                name("openai_api_key"),
+                value("sk-old"),
+                Principal::Operator,
+                SecretSource::Tty,
+                at("2026-12-03T15:02:11Z"),
+            )
+            .unwrap();
+        let meta_dir = temp.path().join("secrets/meta");
+        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(meta_dir.join("probe"), b"").is_ok() {
+            // Running as root: permissions do not block writes; nothing to test.
+            std::fs::remove_file(meta_dir.join("probe")).unwrap();
+            std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let error = store.put(
+            name("openai_api_key"),
+            value("sk-new"),
+            Principal::Operator,
+            SecretSource::Tty,
+            at("2026-12-04T09:00:00Z"),
+        );
+        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(error.is_err());
+        assert_eq!(
+            store.value(&name("openai_api_key")).unwrap().expose(),
+            b"sk-old"
+        );
+        let (backend, _) = FileBackend::open(&temp.path().join("secrets")).unwrap();
+        let reopened = SecretStore::open(Box::new(backend)).unwrap();
+        assert_eq!(
+            reopened.value(&name("openai_api_key")).unwrap().expose(),
+            b"sk-old",
+            "a restart must not switch to the key whose write failed"
+        );
+    }
+
+    /// Review of #102: a crash between the value and the metadata rename of
+    /// a replacement must not leave the old probe result on the new key.
+    #[test]
+    fn a_crash_mid_replacement_never_keeps_a_stale_probe() {
+        let (temp, store) = store();
+        store
+            .put(
+                name("anthropic_api_key"),
+                value("sk-old"),
+                Principal::Operator,
+                SecretSource::Tty,
+                at("2026-12-03T15:02:11Z"),
+            )
+            .unwrap();
+        let probe = ProbeRecord {
+            at: at("2026-12-03T15:02:12Z"),
+            provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
+            ok: true,
+            http_status: Some(200),
+            latency_ms: Some(5),
+            error: None,
+        };
+        store
+            .record_probe(
+                &name("anthropic_api_key"),
+                probe,
+                at("2026-12-03T15:02:11Z"),
+            )
+            .unwrap();
+        // Replay the backend's replacement steps one at a time, stopping
+        // after the value rename (the crash point).
+        let (backend, _) = FileBackend::open(&temp.path().join("secrets")).unwrap();
+        let stripped = SecretMeta {
+            last_probe: None,
+            ..store.meta(&name("anthropic_api_key")).unwrap()
+        };
+        backend.update_meta(&stripped).unwrap();
+        super::super::file::atomic_write(
+            &temp.path().join("secrets/values"),
+            &temp.path().join("secrets/values/anthropic_api_key"),
+            b"sk-new",
+        )
+        .unwrap();
+        let (backend, _) = FileBackend::open(&temp.path().join("secrets")).unwrap();
+        let reopened = SecretStore::open(Box::new(backend)).unwrap();
+        assert_eq!(
+            reopened.value(&name("anthropic_api_key")).unwrap().expose(),
+            b"sk-new"
+        );
+        assert_eq!(
+            reopened
+                .meta(&name("anthropic_api_key"))
+                .unwrap()
+                .last_probe,
+            None
+        );
+
+        // And the real put strips the probe before touching the value.
+        store
+            .record_probe(
+                &name("anthropic_api_key"),
+                ProbeRecord {
+                    at: at("2026-12-03T15:03:00Z"),
+                    provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
+                    ok: true,
+                    http_status: Some(200),
+                    latency_ms: Some(5),
+                    error: None,
+                },
+                at("2026-12-03T15:02:11Z"),
+            )
+            .unwrap();
+        store
+            .put(
+                name("anthropic_api_key"),
+                value("sk-third"),
+                Principal::Operator,
+                SecretSource::Tty,
+                at("2026-12-05T00:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.meta(&name("anthropic_api_key")).unwrap().last_probe,
+            None
+        );
+    }
+
+    #[test]
+    fn the_host_backend_error_is_reserved_for_host_backends() {
+        let (_temp, store) = store();
+        let error = store
+            .delete(&name("x_key"), Principal::Harness)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SecretError::NotPermitted {
+                    principal: "harness"
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            !error.to_string().contains("managed by the host app"),
+            "{error}"
+        );
     }
 }

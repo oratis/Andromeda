@@ -113,4 +113,40 @@ mod tests {
         let tampered = DOCUMENTED.replacen("{\"schema\"", "{\"value\":\"x\",\"schema\"", 1);
         assert!(serde_json::from_str::<SecretMeta>(&tampered).is_err());
     }
+
+    /// The persisted spellings, variant by variant. The wire format uses the
+    /// same enums (`wire.rs` locks them there too), so renaming a variant
+    /// fails both tests.
+    #[test]
+    fn persisted_enum_spellings_are_locked() {
+        let sources = [
+            (SecretSource::Tty, "tty"),
+            (SecretSource::Stdin, "stdin"),
+            (SecretSource::File, "file"),
+            (SecretSource::Import, "import"),
+            (SecretSource::Host, "host"),
+        ];
+        for (source, text) in sources {
+            let mut meta: SecretMeta = serde_json::from_str(DOCUMENTED).unwrap();
+            meta.source = source;
+            let json = serde_json::to_string(&meta).unwrap();
+            assert!(json.contains(&format!("\"source\":\"{text}\"")), "{json}");
+            assert_eq!(
+                serde_json::from_str::<SecretMeta>(&json).unwrap().source,
+                source
+            );
+        }
+        for (kind, text) in [
+            (ProbeErrorKind::SecretMissing, "secret_missing"),
+            (ProbeErrorKind::AuthFailed, "auth_failed"),
+            (ProbeErrorKind::NotFound, "not_found"),
+            (ProbeErrorKind::RateLimited, "rate_limited"),
+            (ProbeErrorKind::UpstreamError, "upstream_error"),
+            (ProbeErrorKind::Network, "network"),
+            (ProbeErrorKind::Timeout, "timeout"),
+            (ProbeErrorKind::Disabled, "disabled"),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{text}\""));
+        }
+    }
 }

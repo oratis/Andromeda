@@ -3,8 +3,10 @@
 //! A [`SecretValue`] is the one type that holds a provider key. It has no
 //! `Serialize`, no `Display`, a redacting `Debug`, and clears its bytes on
 //! drop. The only way to read the bytes is the crate-private
-//! [`SecretValue::expose`], whose callers are the upstream authentication
-//! header and the embedded-secret scan.
+//! [`SecretValue::expose`]. Its callers: the file backend writing the value
+//! file, the startup import comparing a mounted file with the stored value,
+//! the upstream authentication header (T05-8) and the embedded-secret scan
+//! (T05-3).
 
 use std::fmt;
 
