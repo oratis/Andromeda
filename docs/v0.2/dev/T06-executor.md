@@ -641,10 +641,16 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 - 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
 - `level` 的门槛只看 UID 分离、NNP、rlimit：密钥、`LISA_HOME`、`spawner.sock` 的第一道防线是 DAC，Landlock 与 seccomp 是纵深防御，它们缺失时姿态降级（T07）但不否定 `Sandbox`。
 
+实现：[`attest.rs`](../../../crates/andromeda-executor/src/attest.rs) 的 `from_applied`。启动器在第 3 步复核全部 UID 槽位与能力集、`setrlimit` 失败即失败关闭，所以存在 `applied` 本身就证明能力集为 0、rlimit 全部设置成功；`UidSeparation` 只需再核对 UID 不是 0 或内核账户。`PersonalDataHidden` 的判定：姿态里的每个个人数据挂载，除去与人授予的路径相交的那些，都有一个祖先（或自身）在 `hidden_paths` 中。逐项锁定测试：[`tests/attest.rs`](../../../crates/andromeda-executor/tests/attest.rs)。
+
 两个给 T02 的输出（回答 T02 §9 第 7 问）：
 
 - `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明恒等于预测，失败时进程不会运行。
 - `ctx.isolation.harness` = 当前 LISA 进程（以 `service-lisa` 派生）启动时的实际证明；LISA 未运行时为 `{level: None, backend: "none"}`。
+
+预测（`attest::predicted`）：`UidSeparation` 取握手的 `uid_separation`；`NoNewPrivs`、`Rlimits` 恒有；`CgroupLimits` 取 `cgroup.delegated`；`Landlock { abi }` 要求 `landlock.fs` 且有 ABI；`Seccomp` 取 `seccomp.available`；`PersonalDataHidden` 要求 Landlock 且档位 `hide_personal_mounts`（隐藏的是除人授予之外的全部个人数据挂载，所以与姿态无关）。助手未连接时为 `none_attestation`。
+
+到 T07 的转换（`attest::handshake_facts`，T06-13）：`andromeda-env` 与本 crate 互不依赖，所以本 crate 产出与 T07 `SandboxFacts` 同名同义的 `HandshakeFacts`，由 `andromedad` 逐字段搬运。`features` 是对默认档位 `workspace` 的预测；`egress_filter` 只有在过滤表装载且回读确认（`verified_at` 非空）时为真；`selftest_failed` 的条目写成 `<身份>:<检查名>`，如 `tool:landlock_write`。
 
 ### 4.12 `POST /v2/exec` 与 `POST /v2/exec/{id}/signal`
 
