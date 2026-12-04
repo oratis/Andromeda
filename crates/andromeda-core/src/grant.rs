@@ -250,12 +250,13 @@ impl ProgramSelector {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfirmationPolicy {
-    Never,
-    OncePerSession,
-    Always,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ConfirmationPolicy {
+        Never => "never",
+        OncePerSession => "once_per_session",
+        Always => "always",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +285,7 @@ pub enum Resource {
     Files {
         #[serde(deserialize_with = "absolute_root")]
         root: PathBuf,
+        #[serde(deserialize_with = "file_access")]
         access: FileAccess,
     },
     Exec {
@@ -316,6 +318,12 @@ pub enum Resource {
         service: String,
         operation: String,
     },
+}
+
+// Preserve FileAccess's v1 decoder. The v2 grant wire accepts only its
+// string representation, as for the other scalar enums inside a grant.
+fn file_access<'de, D: Deserializer<'de>>(d: D) -> Result<FileAccess, D::Error> {
+    FileAccess::deserialize(de::value::StringDeserializer::new(String::deserialize(d)?))
 }
 
 fn absolute_root<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {

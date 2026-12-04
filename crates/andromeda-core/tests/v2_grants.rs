@@ -222,3 +222,44 @@ fn harness_scope_never_covers_ring_zero_or_new_kinds() {
         Coverage::Covered
     );
 }
+
+#[test]
+fn grant_scalar_enums_require_strings_and_keep_signed_spelling() {
+    for access in ["read", "write", "read_write"] {
+        for confirm in ["never", "once_per_session", "always"] {
+            let mut value = wire(json!({"type":"files","root":"/work","access":access}));
+            value["confirmation"] = json!(confirm);
+            let parsed: Grant = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+
+            let mut invalid = value.clone();
+            invalid["confirmation"] = json!({confirm:null});
+            assert!(serde_json::from_value::<Grant>(invalid).is_err());
+            value["resource"]["access"] = json!({access:null});
+            assert!(serde_json::from_value::<Grant>(value).is_err());
+        }
+    }
+    // v1's separate access parser and its signed enum spelling are unchanged.
+    let legacy =
+        serde_json::from_value::<andromeda_core::v1::FileAccess>(json!({"read":null})).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), json!("read"));
+}
+
+#[test]
+fn execution_and_extra_write_roots_require_separate_coverage_units() {
+    let exec =
+        grant(json!({"type":"exec","programs":"any","cwd_roots":["/work"],"network":"none"}));
+    let files = grant(json!({"type":"files","root":"/extra","access":"write"}));
+    let a = action(
+        json!({"kind":"execute","program":"/bin/true","args":[],"cwd":"/work/sub",
+        "env":{"mode":"minimal"},"network":"none","write_roots":["/extra/a", "/extra2/b"],
+        "limits":{"wall_seconds":10,"output_bytes":100}}),
+    );
+    let units = a.coverage_units();
+    assert_eq!(units.len(), 3);
+    assert_eq!(exec.covers(&units[0]), Coverage::Covered);
+    assert_eq!(exec.covers(&units[1]), Coverage::NotApplicable);
+    assert_eq!(files.covers(&units[1]), Coverage::Covered);
+    assert_ne!(files.covers(&units[2]), Coverage::Covered);
+    assert_eq!(exec.covers(&units[2]), Coverage::NotApplicable);
+}
