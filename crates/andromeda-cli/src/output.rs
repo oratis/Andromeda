@@ -3,13 +3,19 @@
 //! 1. stdout carries data only; banners, notes, warnings and errors go to
 //!    stderr.
 //! 2. `--json`: a command backed by one endpoint prints that endpoint's
-//!    response body, pretty, unchanged.
+//!    response body byte for byte ([`Output::raw`]).
 //! 3. `--json` errors: stdout stays empty and the last stderr line is
-//!    `{"error":…,"message":…,"exit_code":…}`.
-//! 4. Text that came from the harness or a model is passed through
-//!    [`sanitize`] before it reaches a terminal.
+//!    `{"error":…,"message":…,"exit_code":…}`, plus `"causes":[…]` when the
+//!    error has a cause chain.
+//! 4. Everything printed on stderr for a failure, and text that came from
+//!    the daemon, the harness or a model, is passed through [`sanitize`] or
+//!    [`sanitize_line`] before it reaches a terminal.
+//!
+//! Writing to a closed stdout (`andromeda whoami | head -0`) is a runtime
+//! failure (exit 1), never a panic.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 use serde::Serialize;
 
@@ -29,17 +35,29 @@ impl Output {
         message.render(self.lang)
     }
 
-    /// Prints a JSON document on stdout, pretty.
+    /// Prints a JSON document the CLI composed itself on stdout, pretty.
     pub(crate) fn data(value: &impl Serialize) -> Result<(), CliError> {
-        let text = serde_json::to_string_pretty(value)
+        let mut text = serde_json::to_string_pretty(value)
             .map_err(|error| CliError::runtime(error.to_string()))?;
-        println!("{text}");
-        Ok(())
+        text.push('\n');
+        stdout(text.as_bytes())
+    }
+
+    /// Prints a response body on stdout exactly as the daemon sent it (rule
+    /// 2), ending it with a newline if it has none.
+    pub(crate) fn raw(body: &[u8]) -> Result<(), CliError> {
+        let mut bytes = body.to_vec();
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        stdout(&bytes)
     }
 
     /// Prints one human-readable data line on stdout.
-    pub(crate) fn line(self, message: &Msg) {
-        println!("{}", self.render(message));
+    pub(crate) fn line(self, message: &Msg) -> Result<(), CliError> {
+        let mut text = self.render(message);
+        text.push('\n');
+        stdout(text.as_bytes())
     }
 
     /// Prints a note on stderr unless `--quiet`.
@@ -50,35 +68,65 @@ impl Output {
         }
     }
 
-    /// Reports a failure on stderr in the selected format.
+    /// Reports a failure on stderr in the selected format. The message and
+    /// every cause are sanitized here, whatever produced them (the v2
+    /// commands, `task --connect` relaying taskd, `hardware`).
     pub(crate) fn fail(self, error: &CliError) {
-        if self.json {
-            let line = serde_json::json!({
+        let message = sanitize_line(&error.message);
+        let causes: Vec<String> = error
+            .causes
+            .iter()
+            .map(|cause| sanitize_line(cause))
+            .collect();
+        let text = if self.json {
+            let mut line = serde_json::json!({
                 "error": error.code.as_deref().unwrap_or("cli_error"),
-                "message": error.message,
+                "message": message,
                 "exit_code": error.exit,
             });
-            eprintln!("{line}");
-        } else {
-            eprintln!("error: {}", error.message);
-            for cause in &error.causes {
-                eprintln!("  caused by: {cause}");
+            if !causes.is_empty() {
+                line["causes"] = serde_json::json!(causes);
             }
-        }
+            format!("{line}\n")
+        } else {
+            let mut text = format!("error: {message}\n");
+            for cause in &causes {
+                let _ = writeln!(text, "  caused by: {cause}");
+            }
+            text
+        };
+        // Nothing sensible is left to do if stderr itself is gone.
+        let _ = std::io::stderr().write_all(text.as_bytes());
     }
 }
 
-/// Makes untrusted text safe to print: C0/C1 controls (except tab and
-/// newline), ESC, bidirectional overrides and isolates, and zero-width
-/// characters become visible escapes such as `\x1b` and `\u{202e}`
-/// (T10 §4.4 rule 7, F04 §6.2).
-pub(crate) fn sanitize(text: &str) -> String {
+fn stdout(bytes: &[u8]) -> Result<(), CliError> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(bytes)
+        .and_then(|()| out.flush())
+        .map_err(|error| CliError::runtime(format!("could not write to stdout: {error}")))
+}
+
+/// Characters that hide or reorder text: bidirectional controls, zero-width
+/// and invisible formatting characters, tag characters, variation
+/// selectors, Hangul fillers and line or paragraph separators.
+fn is_invisible(code: u32) -> bool {
+    matches!(code, 0x202a..=0x202e | 0x2066..=0x2069 | 0x200e | 0x200f | 0x061c)
+        || matches!(
+            code,
+            0x200b..=0x200d | 0x2060..=0x2064 | 0xfeff | 0x00ad | 0x180e | 0x034f | 0x17b4 | 0x17b5
+        )
+        || matches!(code, 0x2028 | 0x2029)
+        || matches!(code, 0xfe00..=0xfe0f | 0xe0100..=0xe01ef)
+        || matches!(code, 0xe0000..=0xe007f)
+        || matches!(code, 0x115f | 0x1160 | 0x3164 | 0xffa0)
+}
+
+fn escape(text: &str, keep: &[char]) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         let code = u32::from(character);
-        let hidden = matches!(code, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f)
-            || matches!(code, 0x202a..=0x202e | 0x2066..=0x2069 | 0x200e | 0x200f | 0x061c)
-            || matches!(code, 0x200b..=0x200d | 0x2060 | 0xfeff | 0x00ad | 0x180e);
+        let hidden = (character.is_control() && !keep.contains(&character)) || is_invisible(code);
         if !hidden {
             out.push(character);
         } else if code <= 0xff {
@@ -88,6 +136,21 @@ pub(crate) fn sanitize(text: &str) -> String {
         }
     }
     out
+}
+
+/// Makes untrusted multi-line text safe to print: every C0 and C1 control
+/// except newline and tab, and every invisible character of
+/// [`is_invisible`], become visible escapes such as `\x1b` and `\u{202e}`
+/// (T10 §4.4 rule 7, F04 §6.2).
+pub(crate) fn sanitize(text: &str) -> String {
+    escape(text, &['\n', '\t'])
+}
+
+/// [`sanitize`] for a single-line field (a principal, a listener, an error
+/// message): newline and tab are escaped too, so the text cannot forge an
+/// extra output line.
+pub(crate) fn sanitize_line(text: &str) -> String {
+    escape(text, &[])
 }
 
 #[cfg(test)]
@@ -102,6 +165,33 @@ mod tests {
         assert_eq!(sanitize("csi\u{9b}31m"), "csi\\x9b31m");
         assert_eq!(sanitize("del\x7f"), "del\\x7f");
         assert_eq!(sanitize("cr\roverwrite"), "cr\\x0doverwrite");
+    }
+
+    #[test]
+    fn single_line_fields_cannot_forge_lines() {
+        assert_eq!(
+            sanitize_line("operator\nerror: forged\tline"),
+            "operator\\x0aerror: forged\\x09line"
+        );
+        assert_eq!(sanitize("two\nlines"), "two\nlines");
+    }
+
+    #[test]
+    fn other_invisible_characters_become_visible() {
+        for (input, expected) in [
+            ("tag\u{e0041}", "tag\\u{e0041}"),
+            ("op\u{2062}", "op\\u{2062}"),
+            ("ls\u{2028}ps\u{2029}", "ls\\u{2028}ps\\u{2029}"),
+            ("vs\u{fe0f}", "vs\\u{fe0f}"),
+            ("vs\u{e0100}", "vs\\u{e0100}"),
+            (
+                "hangul\u{3164}\u{115f}\u{ffa0}",
+                "hangul\\u{3164}\\u{115f}\\u{ffa0}",
+            ),
+            ("cgj\u{34f}", "cgj\\u{34f}"),
+        ] {
+            assert_eq!(sanitize(input), expected, "{input:?}");
+        }
     }
 
     #[test]

@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use crate::client::{Client, Method};
+use crate::client::{Client, ClientError, Method};
 use crate::failure::CliError;
 use crate::messages::Msg;
-use crate::output::{Output, sanitize};
+use crate::output::{Output, sanitize_line};
 
 /// What every v2 command needs.
 #[derive(Debug, Clone)]
@@ -34,17 +34,31 @@ impl Context {
             .send(method, path, body)
             .map_err(|error| CliError::from_client(&error, client, self.output))
     }
+
+    /// `send_raw`, with failures turned into explained [`CliError`]s.
+    pub(crate) fn request_raw(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>, CliError> {
+        client
+            .send_raw(method, path, body)
+            .map_err(|error| CliError::from_client(&error, client, self.output))
+    }
 }
 
 /// `andromeda whoami` (`GET /v2/whoami`).
 pub(crate) fn whoami(context: &Context) -> Result<(), CliError> {
     let client = context.client();
-    let value = context.request(&client, Method::Get, "/v2/whoami", None)?;
     if context.output.json {
-        return Output::data(&value);
+        let body = context.request_raw(&client, Method::Get, "/v2/whoami", None)?;
+        return Output::raw(&body);
     }
+    let value = context.request(&client, Method::Get, "/v2/whoami", None)?;
     context.output.line(&Msg::WhoamiLine {
-        principal: sanitize(
+        principal: sanitize_line(
             value
                 .get("principal")
                 .and_then(Value::as_str)
@@ -54,9 +68,11 @@ pub(crate) fn whoami(context: &Context) -> Result<(), CliError> {
             .get("uid")
             .and_then(Value::as_u64)
             .and_then(|uid| u32::try_from(uid).ok()),
-        listener: value.get("listener").and_then(Value::as_str).map(sanitize),
-    });
-    Ok(())
+        listener: value
+            .get("listener")
+            .and_then(Value::as_str)
+            .map(sanitize_line),
+    })
 }
 
 /// Version facts compiled into this binary.
@@ -68,29 +84,52 @@ pub(crate) const COMMIT: &str = match option_env!("ANDROMEDA_BUILD_COMMIT") {
 pub(crate) const TARGET: &str = env!("ANDROMEDA_TARGET");
 
 /// `andromeda version`: the CLI's version, build commit and target triple,
-/// plus the daemon's version when it answers. Succeeds without a daemon.
+/// plus what the daemon says. Succeeds whatever the daemon does, and tells
+/// apart a daemon that cannot be reached, one that refuses, one that speaks
+/// another API version and one whose answer has no version.
 pub(crate) fn version(context: &Context) -> Result<(), CliError> {
-    let daemon = context
-        .client()
-        .send(Method::Get, "/v2/health", None)
-        .ok()
-        .and_then(|health| health.get("version").and_then(Value::as_str).map(sanitize));
+    let (daemon, problem) = match context.client().send(Method::Get, "/v2/health", None) {
+        Ok(health) => match health.get("version").and_then(Value::as_str) {
+            Some(version) => (Some(sanitize_line(version)), None),
+            None => (None, Some(("no_version", Msg::VersionDaemonFailed))),
+        },
+        Err(error) if error.may_be_restart() => {
+            (None, Some(("unreachable", Msg::VersionDaemonUnreachable)))
+        }
+        Err(ClientError::VersionMismatch { found, .. }) => (
+            None,
+            Some((
+                "api_version_mismatch",
+                Msg::VersionDaemonMismatch {
+                    found: found.as_deref().map(sanitize_line),
+                },
+            )),
+        ),
+        Err(error) => match error.status() {
+            Some(status @ (401 | 403)) => (
+                None,
+                Some(("refused", Msg::VersionDaemonRefused { status })),
+            ),
+            _ => (None, Some(("error", Msg::VersionDaemonFailed))),
+        },
+    };
     if context.output.json {
         return Output::data(&json!({
             "cli_version": VERSION,
             "build_commit": COMMIT,
             "target": TARGET,
             "daemon_version": daemon,
+            "daemon_error": problem.as_ref().map(|(code, _)| *code),
         }));
     }
     context.output.line(&Msg::VersionCli {
         version: VERSION,
         commit: COMMIT,
         target: TARGET,
-    });
-    context.output.line(&match daemon {
-        Some(version) => Msg::VersionDaemon { version },
-        None => Msg::VersionDaemonUnreachable,
-    });
-    Ok(())
+    })?;
+    context.output.line(&match (daemon, problem) {
+        (Some(version), _) => Msg::VersionDaemon { version },
+        (None, Some((_, message))) => message,
+        (None, None) => Msg::VersionDaemonFailed,
+    })
 }

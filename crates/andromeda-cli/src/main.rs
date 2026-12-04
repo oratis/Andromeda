@@ -237,10 +237,20 @@ struct ArchivedArgs {
     _arguments: Vec<std::ffi::OsString>,
 }
 
-fn archived(command: &str) -> ! {
-    eprintln!(
+fn archived(command: &str, output: Output) -> ! {
+    let message = format!(
         "andromeda {command} was archived with the v0.1 desktop line; see the legacy/desktop branch."
     );
+    if output.json {
+        output.fail(&CliError {
+            exit: 2,
+            code: Some("archived".to_owned()),
+            message,
+            causes: Vec::new(),
+        });
+    } else {
+        eprintln!("{message}");
+    }
     std::process::exit(2);
 }
 
@@ -439,7 +449,33 @@ fn target_banner(target: &TaskTarget) -> String {
 /// errors here exist to be read, so `main` prints `Display` and the `source()`
 /// chain, or — with `--json` — one JSON line.
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            // With `--json`, a usage error still ends with the JSON error
+            // line (T10 §4.4 rule 3); help and version output stay as clap
+            // prints them.
+            if error.use_stderr() && std::env::args_os().any(|argument| argument == "--json") {
+                let rendered = error.render().to_string();
+                let first = rendered
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("usage error");
+                Output {
+                    json: true,
+                    ..Output::default()
+                }
+                .fail(&CliError {
+                    exit: 2,
+                    code: Some("usage".to_owned()),
+                    message: first.strip_prefix("error: ").unwrap_or(first).to_owned(),
+                    causes: Vec::new(),
+                });
+                return std::process::ExitCode::from(2);
+            }
+            error.exit();
+        }
+    };
     let output = Output {
         json: cli.json,
         quiet: cli.quiet,
@@ -462,16 +498,20 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     match cli.command {
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
-        Command::Task { command } => {
-            run_task(cli.connect, cli.state_dir, cli.auth_token_file, command)
-                .map_err(|error| CliError::from_error(error.as_ref()))
-        }
+        Command::Task { command } => run_task(
+            cli.connect,
+            cli.state_dir,
+            cli.auth_token_file,
+            command,
+            output.quiet,
+        )
+        .map_err(|error| CliError::from_error(error.as_ref())),
         Command::Hardware { command } => {
-            handle_hardware(&command).map_err(|error| CliError::from_error(error.as_ref()))
+            handle_hardware(&command, output).map_err(|error| CliError::from_error(error.as_ref()))
         }
         Command::Migration {
             command: MigrationCommand::Scan(_),
-        } => archived("migration scan"),
+        } => archived("migration scan", output),
     }
 }
 
@@ -480,24 +520,30 @@ fn run_task(
     state_dir: Option<PathBuf>,
     auth_token_file: Option<PathBuf>,
     command: TaskCommand,
+    quiet: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let choice = resolve_task_target(connect, state_dir, auth_token_file)?;
     let target = TaskTarget::open(choice)?;
-    eprintln!("andromeda task: {}", target_banner(&target));
+    if !quiet {
+        eprintln!("andromeda task: {}", target_banner(&target));
+    }
     match &target {
         TaskTarget::Local { service, .. } => handle_task(service, command)?,
-        TaskTarget::Connected(client) => handle_task_connected(client, command)?,
+        TaskTarget::Connected(client) => handle_task_connected(client, command, quiet)?,
     }
     Ok(())
 }
 
-fn handle_hardware(command: &HardwareCommand) -> Result<(), Box<dyn std::error::Error>> {
+fn handle_hardware(
+    command: &HardwareCommand,
+    output: Output,
+) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         HardwareCommand::Probe => print_json(&andromeda_env::probe_host()?)?,
-        HardwareCommand::Check(_) => archived("hardware check"),
-        HardwareCommand::Diagnose(_) => archived("hardware diagnose"),
-        HardwareCommand::Keygen(_) => archived("hardware keygen"),
-        HardwareCommand::Sign(_) => archived("hardware sign"),
+        HardwareCommand::Check(_) => archived("hardware check", output),
+        HardwareCommand::Diagnose(_) => archived("hardware diagnose", output),
+        HardwareCommand::Keygen(_) => archived("hardware keygen", output),
+        HardwareCommand::Sign(_) => archived("hardware sign", output),
     }
     Ok(())
 }
@@ -585,6 +631,7 @@ fn handle_task(
 fn handle_task_connected(
     client: &taskd::Client,
     command: TaskCommand,
+    quiet: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         TaskCommand::CreateInspection { path, requested_by } => {
@@ -594,10 +641,12 @@ fn handle_task_connected(
         TaskCommand::List => {
             let listing = client.get("/v1/tasks")?;
             print_json(&listing)?;
-            eprintln!(
-                "andromeda task: taskd lists summaries only — no plan and no events. Read one \
-                 task with `task show <TASK_ID>` for its history."
-            );
+            if !quiet {
+                eprintln!(
+                    "andromeda task: taskd lists summaries only — no plan and no events. Read one \
+                     task with `task show <TASK_ID>` for its history."
+                );
+            }
         }
         TaskCommand::Show { task_id, events } => {
             let task_id = TaskId::from_str(&task_id)?;
@@ -607,7 +656,9 @@ fn handle_task_connected(
             };
             let record = client.get(&path)?;
             print_json(&record)?;
-            if let Some(note) = truncation_note(&record) {
+            if let Some(note) = truncation_note(&record)
+                && !quiet
+            {
                 eprintln!("andromeda task: {note}");
             }
         }
@@ -752,9 +803,15 @@ fn create_inspection_request(
     })
 }
 
+/// Prints JSON on stdout; a closed stdout is an error (exit 1), not a panic.
 fn print_json(value: &impl serde::Serialize) -> Result<(), serde_json::Error> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    use std::io::Write as _;
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(serde_json::Error::io)
 }
 
 #[cfg(test)]

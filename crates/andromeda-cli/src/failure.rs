@@ -13,9 +13,11 @@
 //! | 8 | a check failed (`doctor`, `audit verify`, `keys test`) |
 //! | 9 | emergency stop, or budget exhausted (429) |
 
+use serde_json::Value;
+
 use crate::client::{Client, ClientError, Method};
-use crate::messages::{Msg, Who};
-use crate::output::{Output, sanitize};
+use crate::messages::{Membership, Msg, Who};
+use crate::output::{Output, sanitize, sanitize_line};
 
 pub(crate) mod exit {
     pub(crate) const RUNTIME: u8 = 1;
@@ -102,9 +104,11 @@ impl From<ClientError> for CliError {
     }
 }
 
-/// The exit code of a control-interface failure (T10 §4.4, 00 §4.4).
+/// The exit code of a control-interface failure (T10 §4.4, 00 §4.4). A
+/// connection closed without an answer counts as unreachable: the daemon
+/// went away mid-request.
 pub(crate) fn exit_code(error: &ClientError) -> u8 {
-    if error.is_unreachable() {
+    if error.may_be_restart() {
         return exit::UNREACHABLE;
     }
     let Some(status) = error.status() else {
@@ -141,13 +145,40 @@ fn daemon_message(error: &ClientError) -> Option<String> {
     }
 }
 
-/// For 401 and 403 `forbidden`, asks `GET /v2/whoami` (401: uses the local
-/// identity instead) and says who the caller was taken for and what to do.
+/// For 401 and 403 `forbidden`, says who the caller was taken for and what
+/// to do (T10 §4.3): a 403 that states `details.reason` is explained by that
+/// reason; otherwise `GET /v2/whoami` tells who the daemon saw. A 401 is
+/// explained from the local identity and group files.
 fn explain(error: &ClientError, client: &Client, output: Output) -> Option<String> {
-    let message = match (error.status()?, error.code()) {
-        (401, _) => Msg::PrincipalUnknown { who: local_who() },
+    let ClientError::Http(failure) = error else {
+        return None;
+    };
+    let detail = |key: &str| {
+        failure
+            .details
+            .as_ref()
+            .and_then(|details| details.get(key))
+            .and_then(Value::as_str)
+            .map(sanitize_line)
+    };
+    let reason = detail("reason");
+    let message = match (failure.status, failure.code.as_deref()) {
+        (401, _) => {
+            let who = local_who();
+            let membership = who.uid.map_or(Membership::NotMember, |uid| {
+                operator_membership(uid, who.user.as_deref())
+            });
+            Msg::PrincipalUnknown { who, membership }
+        }
         (403, Some("ring0_immutable")) => Msg::Ring0Immutable,
-        (503, Some("stopped")) => Msg::Stopped,
+        (503, Some("stopped")) => Msg::Stopped {
+            since: detail("since"),
+            by: detail("by"),
+        },
+        (403, Some("forbidden") | None) if reason.is_some() => Msg::Refused {
+            reason: reason.unwrap_or_default(),
+            evidence: detail("evidence"),
+        },
         (403, Some("forbidden") | None) => {
             let whoami = client.send(Method::Get, "/v2/whoami", None).ok()?;
             let principal = whoami.get("principal")?.as_str()?.to_owned();
@@ -174,13 +205,65 @@ fn explain(error: &ClientError, client: &Client, output: Output) -> Option<Strin
     Some(output.render(&message))
 }
 
-/// The calling process's identity, for a 401 the daemon cannot explain.
+/// The calling process's identity, for a 401 the daemon cannot explain:
+/// the effective UID, which is what the daemon reads from the socket.
 pub(crate) fn local_who() -> Who {
-    let uid = rustix::process::getuid().as_raw();
+    let uid = rustix::process::geteuid().as_raw();
     Who {
         uid: Some(uid),
         user: user_name(uid),
     }
+}
+
+/// Where `uid` stands with `andromeda-operators` according to the local
+/// files and this process's groups. Only decorates a message.
+pub(crate) fn operator_membership(uid: u32, user: Option<&str>) -> Membership {
+    let Ok(groups) = std::fs::read_to_string("/etc/group") else {
+        return Membership::NotMember;
+    };
+    let mut process: Vec<u32> = rustix::process::getgroups()
+        .unwrap_or_default()
+        .into_iter()
+        .map(rustix::process::Gid::as_raw)
+        .collect();
+    process.push(rustix::process::getegid().as_raw());
+    membership_in(&groups, primary_gid(uid), user, &process)
+}
+
+/// The decision of [`operator_membership`], on given file contents.
+fn membership_in(
+    groups: &str,
+    primary: Option<u32>,
+    user: Option<&str>,
+    process: &[u32],
+) -> Membership {
+    let Some((gid, members)) = groups.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == "andromeda-operators").then_some(())?;
+        let gid = fields.nth(1)?.parse::<u32>().ok()?;
+        Some((gid, fields.next().unwrap_or_default().to_owned()))
+    }) else {
+        return Membership::NotMember;
+    };
+    if process.contains(&gid) {
+        return Membership::Active;
+    }
+    let listed = user.is_some_and(|user| members.split(',').any(|member| member.trim() == user));
+    if listed || primary == Some(gid) {
+        Membership::NeedsRelogin
+    } else {
+        Membership::NotMember
+    }
+}
+
+/// The primary group of `uid` in `/etc/passwd`.
+fn primary_gid(uid: u32) -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let entry_uid = fields.nth(2)?.parse::<u32>().ok()?;
+        (entry_uid == uid).then(|| fields.next()?.parse::<u32>().ok())?
+    })
 }
 
 /// Best-effort user name from `/etc/passwd`. Directory services are not
@@ -258,6 +341,131 @@ mod tests {
     }
 
     #[test]
+    fn group_membership_is_read_from_the_group_file_and_the_process() {
+        let groups = "root:x:0:\nandromeda-operators:x:990:alice, bob\nlisa:x:951:\n";
+        assert_eq!(
+            membership_in(groups, Some(1000), Some("carol"), &[1000]),
+            Membership::NotMember
+        );
+        assert_eq!(
+            membership_in(groups, Some(1000), Some("bob"), &[1000]),
+            Membership::NeedsRelogin
+        );
+        assert_eq!(
+            membership_in(groups, Some(990), None, &[1000]),
+            Membership::NeedsRelogin,
+            "a primary group counts"
+        );
+        assert_eq!(
+            membership_in(groups, Some(1000), Some("alice"), &[1000, 990]),
+            Membership::Active
+        );
+        assert_eq!(
+            membership_in("wheel:x:10:alice\n", None, Some("alice"), &[10]),
+            Membership::NotMember
+        );
+    }
+
+    #[test]
+    fn the_401_advice_fits_the_membership() {
+        let render = |user: Option<&str>, membership| {
+            Output::default().render(&Msg::PrincipalUnknown {
+                who: Who {
+                    uid: Some(1002),
+                    user: user.map(str::to_owned),
+                },
+                membership,
+            })
+        };
+        let text = render(Some("alice"), Membership::NotMember);
+        assert!(
+            text.contains("usermod -aG andromeda-operators alice"),
+            "{text}"
+        );
+        let text = render(None, Membership::NotMember);
+        assert!(
+            !text.contains("usermod") && text.contains("uid=1002"),
+            "usermod does not take a numeric uid: {text}"
+        );
+        let text = render(Some("alice"), Membership::NeedsRelogin);
+        assert!(
+            !text.contains("usermod") && text.contains("log in again"),
+            "{text}"
+        );
+        let text = render(Some("alice"), Membership::Active);
+        assert!(
+            !text.contains("usermod") && text.contains("60 seconds"),
+            "{text}"
+        );
+    }
+
+    /// F04 §4.2 step 4, §6.2.2: the daemon's reason replaces the generic
+    /// "belongs to the harness" explanation, and its evidence is shown.
+    #[test]
+    fn a_403_with_a_reason_is_explained_by_the_reason() {
+        let refused = |reason: &str| {
+            ClientError::Http(Box::new(HttpFailure {
+                target: "/x".into(),
+                request: "POST /v2/approvals/a/decide".into(),
+                status: 403,
+                code: Some("forbidden".into()),
+                message: Some("refused".into()),
+                details: Some(
+                    json!({"reason": reason, "evidence": "controlling tty /dev/pts/3 owned by agent\u{1b}[2J"}),
+                ),
+            }))
+        };
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let error = CliError::from_client(&refused("agent_surface"), &client, Output::default());
+        assert_eq!(error.exit, 4);
+        assert!(
+            error.message.contains("agent's own desktop"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("Evidence: controlling tty /dev/pts/3 owned by agent\\x1b[2J"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("belongs to"), "{}", error.message);
+        let error = CliError::from_client(&refused("host_only"), &client, Output::default());
+        assert!(
+            error.message.contains("reason: host_only"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn ring0_and_stop_are_explained() {
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let error = CliError::from_client(
+            &http(403, Some("ring0_immutable")),
+            &client,
+            Output::default(),
+        );
+        assert_eq!(error.exit, 5);
+        assert!(error.message.contains("trust kernel"), "{}", error.message);
+        let stopped = ClientError::Http(Box::new(HttpFailure {
+            target: "/x".into(),
+            request: "POST /v2/exec".into(),
+            status: 503,
+            code: Some("stopped".into()),
+            message: None,
+            details: Some(json!({"since": "2026-12-03T15:04:05Z", "by": "operator"})),
+        }));
+        let error = CliError::from_client(&stopped, &client, Output::default());
+        assert_eq!(error.exit, 9);
+        assert_eq!(
+            error.message,
+            "The system is in emergency stop (since 2026-12-03T15:04:05Z, triggered by operator). Resume it with: andromeda resume"
+        );
+    }
+
+    #[test]
     fn transport_failures_map_to_unreachable_or_runtime() {
         assert_eq!(
             exit_code(&ClientError::SocketMissing { path: "/x".into() }),
@@ -275,6 +483,12 @@ mod tests {
             1
         );
         assert_eq!(exit_code(&ClientError::Response("bad".into())), 1);
+        assert_eq!(
+            exit_code(&ClientError::EmptyResponse {
+                target: "/x".into()
+            }),
+            3
+        );
     }
 
     fn whoami_server(principal: &'static str, uid: u32) -> SocketServer {
@@ -299,7 +513,7 @@ mod tests {
         for (principal, needle) in [
             ("tool", "identified as tool (uid=1000"),
             ("harness", "identified as harness (uid=951"),
-            ("operator", "belongs to the harness"),
+            ("operator", "belongs to another principal"),
             ("viewer", "not available to the viewer principal"),
         ] {
             let uid = if principal == "harness" { 951 } else { 1000 };
@@ -330,7 +544,7 @@ mod tests {
             Output::default(),
         );
         assert_eq!(error.exit, 4);
-        let uid = rustix::process::getuid().as_raw();
+        let uid = rustix::process::geteuid().as_raw();
         assert!(
             error.message.contains(&format!("uid={uid}")),
             "{}",
