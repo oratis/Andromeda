@@ -15,6 +15,8 @@ pub mod envelope;
 pub mod grant;
 pub mod ids;
 pub mod isolation;
+pub mod paths;
+pub mod plan;
 pub mod posture;
 pub mod principal;
 
@@ -44,6 +46,8 @@ pub use ids::{
     SecretName, SessionId,
 };
 pub use isolation::{IsolationAttestation, MachineBoundary, SandboxFeature, isolation_satisfied};
+pub use paths::{Executable, InstallLayout, Paths, PathsConfig, PathsError, install_layout};
+pub use plan::{ActionPlan as VersionedActionPlan, ActionPlanV2, ActionSpecV2, PlanUpgradeError};
 pub use posture::{DegradedReason, EgressControl, Posture, PostureKind, PrincipalSeparation};
 pub use principal::{Principal, PrincipalInfo, UnknownPrincipal};
 pub use signing::{

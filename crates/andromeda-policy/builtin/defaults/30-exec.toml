@@ -1,0 +1,9 @@
+# harness/policy/30-exec.toml
+schema = 1
+exec_rule = [
+  { id = "git_push", effect = "ask", programs = ["git"], args_prefix = ["push"], reason = "向远端推送属于对外副作用" },
+]
+[exec]
+default_profile = "workspace"
+default = { wall_seconds = 600,  memory_bytes = 2147483648, max_processes = 512,  output_bytes = 1048576 }
+max     = { wall_seconds = 3600, memory_bytes = 4294967296, max_processes = 1024, output_bytes = 8388608 }

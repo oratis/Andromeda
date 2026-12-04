@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use andromeda_core::paths::v1::{
+    DEV_STATE_DIR, DEV_TOKEN_PATH, SYSTEM_STATE_DIR, SYSTEM_TOKEN_PATH,
+};
 use andromeda_core::{
     ActionId, ActionKind, ActionOutcome, ActionPlan, ActionSpec, Capability, CapabilityId,
     CapabilityResource, Evidence, FileAccess, Intent, IsolationLevel, OutcomeStatus,
@@ -24,7 +27,7 @@ struct Cli {
     /// API, for example `http://127.0.0.1:7777`.
     ///
     /// This is the mode that matches an installed system: the daemon owns
-    /// `/var/lib/andromeda-taskd/state` under a systemd `DynamicUser`, so its
+    /// its state directory under a systemd `DynamicUser`, so its
     /// records are not merely elsewhere, they are unreadable to anyone else.
     /// Only loopback endpoints are accepted, because the request carries the
     /// local bearer token.
@@ -44,18 +47,16 @@ struct Cli {
     /// the daemon's own state directory and this process can read it.
     #[arg(long, value_name = "PATH", env = "ANDROMEDA_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
-    /// File holding andromedad's local bearer token; only meaningful with
-    /// `--connect`.
-    ///
-    /// Defaults to the first of `/run/andromeda-taskd/token` (what the shipped
-    /// unit uses) and `.andromeda/taskd-token` (what a hand-started daemon
-    /// uses) that exists. There is deliberately no flag or variable that takes
-    /// the token *value*: `argv` is world-readable through `/proc`.
+    /// File holding andromedad's local bearer token for `--connect`.
     #[arg(
         long,
         value_name = "PATH",
         env = "ANDROMEDA_AUTH_TOKEN_FILE",
-        global = true
+        global = true,
+        long_help = format!(
+            "File holding andromedad's local bearer token for --connect. Without an explicit path, \
+             checks {SYSTEM_TOKEN_PATH} (installed service) then {DEV_TOKEN_PATH} (development)."
+        )
     )]
     auth_token_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -273,7 +274,7 @@ impl From<CliTaskState> for TaskState {
 /// There is no third option and no default. Architecture review #5 records what
 /// a default cost: the CLI opened `.andromeda/state` under the working
 /// directory while the installed daemon kept its records in
-/// `/var/lib/andromeda-taskd/state` under a `DynamicUser` at mode 0700, so
+/// its private state directory under a `DynamicUser` at mode 0700, so
 /// `andromeda task list` on a real machine printed an empty list that looked
 /// exactly like "there are no tasks". Requiring the choice makes that
 /// particular silence unreachable; naming the resolved target on every command
@@ -327,12 +328,12 @@ fn resolve_task_target(
             "choose which tasks to act on: --connect <URL> (ANDROMEDA_TASKD_URL) drives a \
              running andromedad, and --state-dir <PATH> (ANDROMEDA_STATE_DIR) opens a task \
              store in this process.\n\nThere is no default. An installed system keeps its tasks \
-             in /var/lib/andromeda-taskd/state, owned by the daemon's DynamicUser and readable \
+             in {SYSTEM_STATE_DIR}, owned by the daemon's DynamicUser and readable \
              by nobody else, so a defaulted local store answered `task list` with an empty list \
              that meant \"you are looking at the wrong store\", not \"there are no tasks\".\n\n\
              On an installed system:   andromeda --connect http://127.0.0.1:{DEFAULT_TASKD_PORT} \
              task list   (as root, for the token)\nFor local development:     andromeda \
-             --state-dir .andromeda/state task list"
+             --state-dir {DEV_STATE_DIR} task list"
         )),
     }
 }
