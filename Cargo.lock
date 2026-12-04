@@ -84,6 +84,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-gateway"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "andromeda-policy"
 version = "0.1.0"
 dependencies = [
