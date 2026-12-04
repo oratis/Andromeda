@@ -606,7 +606,7 @@ table inet andromeda {
 
 #### 4.10.1 cgroup v2（已委派时）
 
-委派判定：助手所在 cgroup（`/proc/self/cgroup` 的 `0::` 行）对应目录可写，`cgroup.controllers` 含 `cpu memory pids`，能建删子目录。容器形态里 `andromeda-init` 先把自己移到 `/sys/fs/cgroup/init`，再把助手放进 `/sys/fs/cgroup/andromeda`，避开 cgroup v2 的“非根 cgroup 不能既有进程又启用子控制器”规则（T04 需配合，§10 #8）；VM 形态由 systemd 单元的 `Delegate=yes` 给出。
+委派判定：助手所在 cgroup（`/proc/self/cgroup` 的 `0::` 行）对应目录可写，`cgroup.controllers` 含 `cpu memory pids`，能建删子目录；cgroup v2 必须挂在 `/sys/fs/cgroup`（启动器只接受其下的 `cgroup_dir`，并以它为根解释 `/proc/self/cgroup`，§4.5.2 P3），否则按未委派处理。容器形态里 `andromeda-init` 先把自己移到 `/sys/fs/cgroup/init`，再把助手放进 `/sys/fs/cgroup/andromeda`，避开 cgroup v2 的“非根 cgroup 不能既有进程又启用子控制器”规则（T04 需配合，§10 #8）；VM 形态由 systemd 单元的 `Delegate=yes` 给出。
 
 ```text
 <base>/                     cgroup.subtree_control = +cpu +memory +pids
@@ -621,6 +621,10 @@ table inet andromeda {
 
 - 执行结束时读 `memory.events` 的 `oom_kill`、`memory.peak`、`cpu.stat`，再写 `cgroup.kill`（没有此文件时先写 `cgroup.freeze` 再逐个 KILL），等 `cgroup.events` 出现 `populated 0` 后删除目录。
 - 执行池上限 = `min(4.5 GiB, 内存限额 − 1.5 GiB)`（`cli`）或 `min(4 GiB, 内存限额 − 2 GiB)`（`gui`），内存限额取 T07 的 `memory_limit_bytes`；部署配置可显式覆盖（§5）。
+
+实现（T06-7）：[`spawner/cgroup.rs`](../../../crates/andromeda-executor/src/spawner/cgroup.rs)。助手在启动第 5 步（收窄能力集之前）接管子树：`cgroup_base = "auto"` 时取自己的 cgroup（`/proc/self/cgroup` 的 `0::` 行，挂载点从 mountinfo 找 `cgroup2`），否则取配置的绝对路径（须在 cgroup2 挂载点之下，不存在则创建）；核对 `cgroup.controllers` 含 `cpu memory pids`，建 `supervisor/` 并把自己移进去，再对 `<base>` 写 `+cpu +memory +pids`（`<base>` 下若还有别的进程，内核以 `EBUSY` 拒绝，助手即判为未委派）；最后建 `lisa/`、`exec/`、`services/` 并写上表的限额。任一步失败都只让 cgroup 不可用，能力报告 `cgroup.delegated = false`，单次执行退回 rlimit。执行池的内存取 `<base>` 祖先链的 `memory.max` 与 `MemTotal` 的较小者代入 §4.10.1 的 `cli` 公式。每次派生在对应父目录下建 `<spawn_id>/` 并写 `memory.max`、`memory.swap.max 0`、`memory.oom.group 1`、`pids.max`、`cpu.max`（内核没有的文件跳过）；有 cgroup 时 `RLIMIT_NPROC` 不再设置。`signal` 的 `group` 目标改为 cgroup 内的全部进程（`KILL` 用 `cgroup.kill`），主进程退出后的残留进程按 cgroup 成员计数并清除，`exit.usage` 取 `cpu.stat` 的 `user_usec`、`system_usec` 与 `memory.peak`，`oom_kill` 取 `memory.events`；随后等到 `populated 0` 再删除目录。助手的 umask 为 0077，所以这些目录只有 root 能进入。
+
+验证：默认 Docker 容器的 `/sys/fs/cgroup` 只读，助手报告未委派并按 rlimit 运行；在特权、`--cgroupns=host` 的容器与 CI 的 ubuntu runner（以 root 运行，`cgroup_base` 指向测试自建的 `/sys/fs/cgroup/andromeda-test-<pid>`）上，测试确认：进程在自己的 cgroup 里、退出后目录被删除；`pids.max = 4` 时 fork 失败；`memory.max = 64 MiB` 时 `dd bs=256M` 被 OOM 杀死并报告 `oom_kill`；用 `setsid` 脱离进程组的后代仍随执行结束被杀并计入 `leftovers_killed`；`usage` 有值。
 
 #### 4.10.2 回退（未委派时）
 
