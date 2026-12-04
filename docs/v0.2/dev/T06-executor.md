@@ -133,7 +133,7 @@ memory_fallback = "none"            # none | rlimit_as：没有 cgroup 时是否
 set = {}
 ```
 
-路径变量：`${workspace}`（规范前缀 `/workspace`；与 T02 §4.2 的别名表一致，`/workspace` 与 `$ANDROMEDA_HOME/workspace` 两个路径都授予）、`${andromeda_home}`、`${lisa_home}`、`${agent_home}`（`/workspace/.home`，§10 #6）、`${tool_runtime_dir}`（`/run/user/<tool UID>`）。
+路径变量：`${workspace}`（规范前缀 `/workspace`；与 T02 §4.2 的别名表一致，`/workspace` 与 `$ANDROMEDA_HOME/workspace` 两个路径都授予）、`${andromeda_home}`、`${lisa_home}`、`${agent_home}`（`/workspace/.home`，§10 #6；同样按工作区的每个拼写各展开一项）、`${tool_runtime_dir}`（`/run/user/<tool UID>`）。变量只能出现在路径开头，其后的部分必须以 `/` 开始；展开结果必须是已归一化的绝对路径。取值全部来自 T01 的 `Paths`，代码不写死路径。
 
 **内置拒绝集合**（编译进二进制，与 T02 §4.3 的内置拒绝根逐条对应）。Landlock 是白名单，“拒绝”的实现方式是从授予里扣除（§4.7）：
 
@@ -155,12 +155,18 @@ set = {}
 
 | # | 规则 |
 |---|---|
-| P1 | 文件 root 拥有、组与其他不可写；`name` 等于文件名；未知键即拒绝 |
-| P2 | 所有路径展开后是可归一化的绝对路径 |
-| P3 | `accounts` 含 `tool` 时 `deny` 必须含 `@kernel_private` 与 `@tool_private`；含 `harness` 时必须含 `@kernel_private` |
-| P4 | `write`、`extra_write_under` 不与写拒绝集合相交（相等、祖先、后代都算） |
+| P1 | 档位目录与文件都 root 拥有、组与其他不可写；文件是普通文件（不是符号链接），不超过 64 KiB；`name` 等于文件名；名称不是保留的 `kernel-daemon`；未知键即拒绝。检查的是打开后的文件句柄（`lstat` 与 `fstat` 的设备号、inode 必须相同），不是再按路径读一次，避免检查与读取之间被替换；目录不合格时整个目录拒绝加载 |
+| P2 | 所有路径展开后是已归一化的绝对路径；变量只能出现在路径开头（`/x/${workspace}` 拒绝）；`devices` 每项严格位于 `/dev` 之下（`/dev` 本身拒绝），且不是 `/dev/mem`、`/dev/kmem`、`/dev/port`，也不是块设备 |
+| P3 | `accounts` 含 `tool` 时 `deny` 必须含 `@kernel_private` 与 `@tool_private`，且 `hide_personal_mounts = true`；含 `harness` 时必须含 `@kernel_private` |
+| P4 | `write`、`extra_write_under` 不与写拒绝集合、也不与本档位 `deny` 展开出的路径相交（相等、祖先、后代都算）。从磁盘加载时，对已存在的授予路径与受保护路径再按解析符号链接后的真实路径检查一遍：`/var/run/andromeda` 这样的写法在 `/var/run → /run` 的镜像里落在受保护的 `/run/andromeda` 上 |
 | P5 | `network.default` 不宽于 `network.max`（严格度按 T02 §4.7：`none < gateway_only < allowlist < full`） |
 | P6 | `syscalls.policy` 是内置策略名；`landlock_scopes` 取值合法 |
+
+另有归入 `schema` 的检查：`schema = 1`；`accounts`、`kinds` 非空且不重复；`oom_score_adj` 在 0–1000；`nofile` 在 1–2²⁰；`memory_fallback` 取值合法；`[env].set` 的变量名与值和请求的 H7 同一套规则（名称 `[A-Za-z_][A-Za-z0-9_]*`、至多 128 字节，值不含 NUL），且不含保留名（T01 §4.4）。
+
+实现：[`profile/`](../../../crates/andromeda-executor/src/profile/mod.rs)。出厂档位文件在 [`crates/andromeda-executor/profiles/`](../../../crates/andromeda-executor/profiles/workspace.toml)，由 T12 的 `stage-andromeda.sh` 装到 `/usr/lib/andromeda/sandbox/profiles/`。`kernel-daemon` 不是文件，只是保留名。内置拒绝集合与 T02 `builtin.toml` 的 `deny_path` 逐条对应，测试会解析 T02 的文件做比对。T06 在其上只多出两项：`@kernel_private` 含助手私有目录 `/run/andromeda-sandbox`（规则 id `runtime_dir`），写拒绝集合含 `harness.d`（规则 id `harness_view`）。
+
+H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `account`、`kind`（H5），`write_roots` 落在 `extra_write_under` 之内且与写拒绝集合、本档位拒绝集合都不相交（H8），网络需求不宽于 `network.max`（H9）。前缀比较只对归一化路径有意义，所以 `check_request` 自己先拒绝未归一化的 `write_roots`（`/workspace/../etc`、`/tmp/./x`），不依赖调用方先跑过 `validate_shape`（§6 A10）。
 
 **出厂档位**：
 
@@ -272,17 +278,21 @@ set = {}
 | # | 规则 | 错误码 |
 |---|---|---|
 | H1 | 帧大小、JSON 结构、未知字段 | `bad_frame` / `invalid_request` |
-| H2 | `spawn_id` 是小写 UUID v4，且不与存活进程重复 | `invalid_request` / `spawn_id_in_use` |
-| H3 | `account` ∈ {`tool`, `harness`}；解析出的 UID ∉ {0, kernel UID}，GID ≠ 0 | `account_forbidden` |
+| H2 | `spawn_id` 不与存活进程重复（小写 UUID v4 的格式在解码时检查，不合格按 H1 报 `invalid_request`） | `spawn_id_in_use` |
+| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`} 在解码时检查，其他取值按 H1 报 `invalid_request`） | `account_forbidden` |
 | H4 | 该账户正被 `kill_all{block_new:true}` 冻结 | `blocked` |
-| H5 | `profile` 名称合法、文件存在且通过 P1–P6；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
+| H5 | `profile` 文件存在且通过 P1–P6（名称格式在解码时检查，不合格按 H1 报 `invalid_request`）；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
 | H6 | `program` 非空、无 NUL；含 `/` 时必须是绝对路径；`args` 每项无 NUL；`program` 与 `args` 总长 ≤ 128 KiB（T01 §4.4） | `invalid_request` |
 | H7 | `env` ≤ 512 项；名 `^[A-Za-z_][A-Za-z0-9_]{0,127}$`；值无 NUL；总长 ≤ 256 KiB | `invalid_request` |
-| H8 | `cwd`、`write_roots`、`hidden_paths` 是可归一化的绝对路径；`write_roots` 每项落在 `profile.extra_write_under` 之下且不与写拒绝集合相交 | `invalid_request` |
+| H8 | `cwd`、`write_roots`、`hidden_paths` 是绝对路径，且拼写已是词法归一化形式（不含 `.`、`..`、重复或结尾的分隔符）；`write_roots` 每项落在 `profile.extra_write_under` 之下且不与写拒绝集合相交 | `invalid_request` |
 | H9 | `network` 不宽于 `profile.network.max` | `limit_exceeded` |
 | H10 | `limits` 每项不超过编译期硬上限（与 T02 `[ceiling].exec` 相同：14 400 s、16 GiB、4096 进程） | `limit_exceeded` |
 | H11 | `on_disconnect = "detach"` 只允许 `kind = "service"` | `invalid_request` |
 | H12 | 存活进程 < 256，派生速率 ≤ 50 次/秒 | `too_many_spawns` |
+
+另有一条按 H1 报告的形状检查：`label` 为 1–128 字节、不含空格的可打印 ASCII。H6–H8 的形状部分、H10、H11 与 `label` 检查不依赖档位与账户，实现在 [`proto/validate.rs`](../../../crates/andromeda-executor/src/proto/validate.rs) 的 `SpawnRequest::validate_shape`，助手与启动器共用。
+
+实际检查顺序（`HelperState::admit`）：H2 与 H4 在一次短锁里查（先报 H2），中间插入 H3；然后 H5；然后 `validate_shape` 依次查 H6、H7、H8 的形状、H10、H11、`label`；再由 `check_request` 查 H8 的包含关系与 H9；最后在登记条目的同一把锁里查 H12，并再查一次 H2、H4（防止两次加锁之间状态变化）。与上表唯一的差别是 H10、H11 排在 H8 的包含关系与 H9 之前。
 
 助手**不做**的事：不解析任何来自 harness 的内容（请求只来自 `andromedad`）；不接受客户端给出的 cgroup 路径、UID、组列表或文件描述符；不提供“按任意 PID 发信号”的接口。
 
@@ -290,19 +300,35 @@ set = {}
 
 | 消息 | 方向 | 内容 |
 |---|---|---|
-| `spawned` | ← | `{spawn_id, pid, cgroup, launch_digest}`：启动器已运行 |
-| `started` | ← | `{spawn_id, program_resolved, applied, launch_digest}`：状态 FIFO 收到 `applied` 后 EOF，即 `execve` 已成功；`applied` 形状见 §4.5.3 |
+| `spawned` | ← | `{spawn_id, pid, cgroup, launch_digest}`：启动器已运行；`cgroup` 无 cgroup 时为 `null` |
+| `started` | ← | `{spawn_id, program_resolved, applied, launch_digest}`：状态 FIFO 收到 `applied` 后 EOF，即 `execve` 已成功；`applied` 形状见 §4.5.3，但不含状态行的 `stage` 字段 |
 | `spawn_failed` | ← | `{spawn_id, step, errno, message, exit_code}`，`exit_code` ∈ {125, 126, 127} |
 | `exit` | ← | `{spawn_id, exit_code, signal, usage:{cpu_user_ms, cpu_sys_ms, memory_peak_bytes}, oom_kill, leftovers_killed, backstop}`；没有 cgroup 时 `usage` 各项为 `null` |
 | `signal` | → | `{signal, target}`：`signal` ∈ TERM INT HUP QUIT KILL USR1 USR2 STOP CONT WINCH；`target` ∈ `group`（默认：cgroup 内全部进程，无 cgroup 时为进程组）、`process`（只发给主进程） |
-| `attach` | → | `{spawn_id}`：领回 `detach` 的进程；已有连接附着时回 `already_attached`，不存在时回 `not_found` |
+| `attach` / `attached` | → / ← | `{spawn_id}`：领回 `detach` 的进程，成功时回 `{spawn_id, pid, state}`，进程已退出时随后补发保留的 `exit`；已有连接附着时回 `already_attached`，不存在时回 `not_found`（这两种 `error` 之后不关闭连接） |
 | `list` / `list_ok` | → / ← | `{spawns:[{spawn_id, label, kind, account, pid, state, started_at, attached}]}`，供 T04 对账 |
 | `kill_all` / `kill_all_ok` | → / ← | 见 §4.12.8 |
-| `unblock` | → | `{accounts:["tool"]}`，解除冻结，回 `ok` |
-| `capabilities_changed` | ← | 控制连接上的主动推送 |
-| `error` | ← | `{code, rule?, message}` |
+| `unblock` / `ok` | → / ← | `{accounts:["tool"]}`，解除冻结，回 `{"type":"ok"}` |
+| `capabilities` / `capabilities_ok` | → / ← | `{refresh}`（缺省 `false`）；回 `{capabilities}`，形状同 §4.3.3 |
+| `ping` / `pong` | → / ← | 无字段 |
+| `capabilities_changed` | ← | `{capabilities}`：控制连接上的主动推送 |
+| `error` | ← | `{code, rule?, message}`；`code` 取 §4.3.5 的错误码，另有 `internal` |
 
-**兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。
+`exit.exit_code` 在被信号终止时为 `null`；`exit.signal` 是去掉 `SIG` 前缀的信号名（如 `KILL`、`SEGV`），可以是上表 `signal` 取值以外的信号。`oom_kill` 为布尔值：本次执行的 cgroup `oom_kill` 计数是否增加。
+
+消息方向写死在类型里：`andromedad` 一侧只解码助手的消息，助手只解码客户端的消息。收到属于反方向的 `type` 按“方向错误”回 `bad_frame`；其余解码失败（未知 `type`、未知字段、非法取值）回 `invalid_request`，`rule = "H1"`。标量枚举只接受字符串形式。实现与 golden 测试：[`proto.rs`](../../../crates/andromeda-executor/src/proto.rs)、[`tests/proto.rs`](../../../crates/andromeda-executor/tests/proto.rs)。
+
+`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组或同一会话里残留的成员一律 KILL（§4.10.2），个数记入 `leftovers_killed`，随后最多再等 2 秒把管道里剩余的输出转发完，`exit` 本身也最多等 2 秒。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
+
+**对端不读时不能卡住监管。** 监管循环里没有任何对客户端的等待：输出以 16 KiB 为单位读取，上一块交给连接之后才读下一块，最多一块在等客户端；等的同时信号、`child.wait()` 与兜底照常运行。客户端不读时管道写满，目标进程自然阻塞在写上，直到 `andromedad` 按墙钟终止它或兜底触发。标准输入由单独的任务写入，队列 4 帧；目标不读输入导致队列写满时，助手关闭它的标准输入（目标读到 EOF），而不是阻塞，因为信号与输入走同一条连接。每条进程连接发往客户端的队列 4 帧、收自客户端的队列 8 帧，使 256 个进程的最坏占用保持在几十 MiB 以内（§4.16）。
+
+**客户端的超时。** 连接加 `hello` 交换 5 秒；控制连接上的请求按序应答，每个请求从轮到它（前面的请求都已应答）开始计时，`capabilities{refresh:true}` 180 秒（要重跑自检），其他请求与 30 秒一次的 `ping` 都是 30 秒。超时即认为助手卡住：断开控制连接、向订阅者发 `Disconnected`、所有未决请求以 `Timeout` 失败（应答已无法再与请求对应），由 T04 的监管重连。帧在单独的任务里整帧读取，等待超时不会丢弃读了一半的帧。
+
+**attach 与退出的竞争。** 监管循环退出后，助手关闭该进程的控制队列并取出其中尚未处理的 `attach`：发起方先收到 `attached{state:"exited"}` 再收到 `exit`。已关闭的队列拒绝新的 `attach` 时，条目的 `attached` 复位，发起方收到 `not_found` 后重试即可拿到保留的 `exit`；`finish` 保留 `exit` 时也复位 `attached`。
+
+**兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。助手不读部署配置的 `[executor]` 段，`kill_grace_seconds` 按缺省值 5 秒计（`BACKSTOP_GRACE` = 35 秒）；兜底只需晚于 `andromedad` 自己的终止，取缺省值即可。
+
+**PID 复用。** 主进程先被回收、再按 pgid 与 sid 扫描残留成员。只要还有成员活着，内核就不会把这个号码分给新进程（它仍被用作进程组号或会话号）；扫描结果为空时不发信号。所以按组 KILL 不会打到复用了该号码的无关进程，除非成员恰好在扫描与 KILL 之间全部退出、且号码立即被一个新的组长复用。cgroup 可用时（§4.10.1）按 cgroup 终止，没有这个窗口。
 
 ### 4.4 特权助手自身的权限边界
 
@@ -312,15 +338,17 @@ set = {}
 |---|---|---|
 | 1 | 确认 UID 0；读部署配置（root 拥有、组与其他不可写） | 退出 1 |
 | 2 | 直接读 `/etc/passwd`、`/etc/group`（不经 NSS），解析 `kernel`、`harness`、`tool` 三个账户。校验：三者 UID 两两不同且都非 0；`harness`、`tool` 的主组与附加组不含 GID 0、`andromeda-operators`、kernel 账户的主组、`sudo`、`wheel`、`adm`、`docker`、`disk`、`shadow`、`kmem`、`lxd`、`kvm` | 退出 1，说明哪个账户在哪个组 |
-| 3 | 对自身设置 `PR_SET_NO_NEW_PRIVS`、`PR_SET_DUMPABLE = 0`；`umask 0077` | 退出 1 |
+| 3 | 对自身设置 `PR_SET_NO_NEW_PRIVS`、`PR_SET_DUMPABLE = 0`；`umask 0077`；`RLIMIT_NOFILE` 软限额提到硬限额（至多 65 536），否则缺省的 1024 撑不到 256 个存活进程 | 退出 1 |
 | 4 | 清场：以 `tool`、`harness` 身份各执行一次 `killall`（§4.12.8），清除上一个实例遗留的进程 | 记录后继续 |
-| 5 | 建 `/run/andromeda-sandbox/`（0700 root；已存在则校验属主与权限）；cgroup 准备（§4.10.1）；若持有 `CAP_NET_ADMIN` 且 `[spawner] egress_filter != "off"`，装载并回读出网过滤规则（§4.9.4） | 各项失败只让对应能力不可用 |
+| 5 | 建 `/run/andromeda-sandbox/`（0700 root；已存在则校验属主与权限），删除上一个实例留下的规格文件、状态 FIFO 与临时 socket（规格里有环境变量）；cgroup 准备（§4.10.1）；若持有 `CAP_NET_ADMIN` 且 `[spawner] egress_filter != "off"`，装载并回读出网过滤规则（§4.9.4） | 各项失败只让对应能力不可用 |
 | 6 | 自检（§4.5.4），生成能力报告 | 同上 |
 | 7 | 收窄能力集（§4.4.2），之后不再改变 | 退出 1 |
-| 8 | 监听 `spawner.sock`：路径已存在先 `unlink`；在 umask 0177 下 `bind`；`lchown` 给 kernel 账户；`lstat` 复核“是 socket、属主正确、模式 0600”。全程不跟随符号链接，因为 `/run/andromeda` 属 `andromeda`，它可以在那里放符号链接诱导 root 改错文件的属主 | 退出 1 |
+| 8 | 监听 `spawner.sock`：在 umask 0177 下 `bind` 到私有目录里的临时名 `spawner-<uuid>.sock`；`lchown` 给 kernel 账户；`lstat` 复核“是 socket、属主正确、模式 0600”；再 `rename(2)` 到 `[spawner].socket`，复核目标的设备号与 inode 就是刚建的 socket。`/run/andromeda` 属 `andromeda`，它能在那里放符号链接或在 `bind` 与 `lchown` 之间换掉名字；私有目录只有 root 能进，`rename` 替换目标处的任何东西（符号链接也只替换链接本身）而不跟随。两者必须在同一文件系统（都在 `/run` 下） | 退出 1 |
 | 9 | 就绪：容器形态由 `andromeda-init` 等待 socket 出现；VM 形态向 `NOTIFY_SOCKET` 发 `READY=1` | — |
 
 第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
+
+实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的顶层 `home`、`runtime_dir` 与 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地；在此之前能力报告的 `backend` 为 `linux-uid`，`selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、Landlock、seccomp、出网过滤均报告为不可用，与启动器实际能施加的一致。
 
 #### 4.4.2 能力集
 
@@ -350,8 +378,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 #### 4.5.1 输入与状态通道
 
 - 调用形式只有一种：`andromeda-sandbox run --spawn <spawn_id>`。助手以 `env_clear()` 启动它，只继承 fd 0、1、2（Rust 标准库打开的文件默认带 `O_CLOEXEC`；启动器在 P1 断言 `/proc/self/fd` 里没有别的描述符）。
-- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容 = §4.3.4 的请求原样 + 助手补充的 `resolved`：`{uid, gid, groups, cgroup_dir, rlimits, egress_tier}`。启动器**再执行一遍 H3、H5–H10**（与助手共用同一份校验代码），防止规格文件在两者之间被替换。
-- **状态通道** `/run/andromeda-sandbox/<id>.status`：助手 `mkfifo` 0600，先以非阻塞方式打开读端；启动器以 root 用 `O_WRONLY|O_CLOEXEC` 打开写端，逐行写 JSON。成功时最后一行是 `{"stage":"applied",…}`，紧接着 `execve`，写端随 exec 关闭，助手读到 EOF 即判定“已启动”。失败时写 `{"stage":"failed","step":…,"errno":…,"message":…}`，然后以 125/126/127 退出。
+- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容是 `{"request": …, "resolved": …}`：`request` 是 §4.3.4 的请求原样（去掉 `type`），`resolved` 是助手补充的 `{uid, gid, groups, cgroup_dir, rlimits:{nofile, nproc, as}, oom_score_adj, egress_tier}`，`egress_tier` 取 §4.5.3 `seccomp.inet` 的值。两层对象而不是把 `resolved` 并进请求，是因为 serde 的展开与 `deny_unknown_fields` 不能同时使用。启动器重跑不需要档位文件和账户数据库的那部分检查（与助手共用同一份代码 `validate_shape`）：H6–H8 的形状、H10、H11 与 `label`，H3 中“`uid`、`gid`、附加组都不为 0”的一半；另外核对 `request.spawn_id` 等于命令行的 `<spawn_id>`、`cgroup_dir` 是 `/sys/fs/cgroup/` 之下的规范化绝对路径、`oom_score_adj` 在 0–1000（工具只能被调成更先被 OOM 杀）、`nofile` 在 1–2²⁰。**不重跑**：H3 的“不是 kernel 账户”、H5（档位、账户与种类）、H8 中 `write_roots` 是否落在档位允许的范围内、H9（网络不超过档位上限）。这些要读账户数据库和档位文件，启动器信任助手；规格文件在 root 专属的 0700 目录里、本身 root 所有 0600，替换它本来就需要 root。实现：[`launcher/spec.rs`](../../../crates/andromeda-executor/src/launcher/spec.rs)。
+- **状态通道** `/run/andromeda-sandbox/<id>.status`：助手 `mkfifo` 0600，先以非阻塞方式打开读端；启动器以 root 用 `O_WRONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK` 打开写端（助手没有在读时立即以 `ENXIO` 失败而不是挂起；打开后清除 `O_NONBLOCK`），`fstat` 校验是属 root、无组与其他权限位的 FIFO，然后逐行写 JSON。成功时最后一行是 `{"stage":"applied",…}`，紧接着 `execve`，写端随 exec 关闭，助手读到 EOF 即判定“已启动”。失败时写 `{"stage":"failed","step":…,"errno":…,"message":…}`，然后以 125/126/127 退出。状态 FIFO 本身打不开或校验不过（不是 FIFO、属主不是 root、有组或其他权限位、路径是符号链接、没有读端）时没有地方写 `failed`：启动器把原因写到 stderr，以 125 退出，规格文件留给助手清理（助手在每条路径上都会删除规格与 FIFO）。命令行用法错误时以 64 退出（`EX_USAGE`），这不是助手会触发的情形。
 - 规格与状态都在 root 专属目录里，`andromeda` 账户无法篡改；这比经 stdin 传规格、经 stderr 回报状态更简单，也不需要向子进程传额外的文件描述符。
 
 #### 4.5.2 施加顺序
@@ -360,10 +388,10 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 | 序 | 动作 | 理由 |
 |---|---|---|
-| P1 | 读取、校验并删除规格文件；打开状态 FIFO 写端；断言只继承了 0、1、2 | 见上 |
+| P1 | 断言只继承了 0、1、2（在启动器自己打开任何文件之前检查，结果在打开状态 FIFO 后上报）；打开状态 FIFO 写端；读取、校验并删除规格文件；断言 `/proc/self/status` 的 `Threads` 为 1（第 1–3 步的线程级系统调用因此等同进程级；不满足时 `step = "threads"`） | 见上 |
 | P2 | `setsid()` | 新会话与进程组，便于按组发信号；脱离控制终端 |
-| P3 | `resolved.cgroup_dir` 非空时把自己的 PID 写入其 `cgroup.procs` | 在 fork 任何子进程之前入组，没有竞态 |
-| P4 | 写 `/proc/self/oom_score_adj`（档位值；调高不需要特权） | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA |
+| P3 | `resolved.cgroup_dir` 非空时，以 `O_WRONLY|O_NOFOLLOW`（不带 `O_CREAT`，文件不存在就失败，绝不新建）打开其 `cgroup.procs` 写入自己的 PID；再读 `/proc/self/cgroup` 确认内核把本进程放进了这个 cgroup，并确认 `memory.max`、`pids.max` 等于请求的 `memory_bytes`、`max_processes`（未给出时为 `max`）。三者都成立 `applied.cgroup` 才为真；任一不成立时，`require.cgroup = true` 则失败关闭（`step = "cgroup"`），否则记 `false` 继续 | 在 fork 任何子进程之前入组，没有竞态；`applied.cgroup` 是姿态证据，必须属实 |
+| P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)` | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
 
 主序列（顺序固定，有安全含义）：
 
@@ -371,17 +399,19 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 |---|---|---|---|---|
 | 1 | 附加组 | `setgroups(resolved.groups)` | 继承 root 的附加组。附加组只能在仍有 `CAP_SETGID` 时设置，所以最先 | 失败关闭（125） |
 | 2 | GID | `setresgid(g, g, g)` | 保留 root 组 | 失败关闭 |
-| 3 | UID | `setresuid(u, u, u)`；随后复核 `getresuid` 三者都是 `u`、`/proc/self/status` 的 `CapEff` 为 0、`setuid(0)` 返回 `EPERM` | 以 root 或 `andromeda` 运行；残留能力 | 失败关闭。**这一步不存在降级** |
-| 4 | 资源限额 | `setrlimit`：`CORE = 0`、`NOFILE`、`CPU`（有 `cpu_seconds` 时）、`NPROC`（仅无 cgroup 时，账户级）、`AS`（仅 `memory_fallback = "rlimit_as"`） | 资源耗尽；core 文件泄露内存内容 | 只降不升，不应失败；失败关闭 |
+| 3 | UID | `setresuid(u, u, u)`；随后复核 `/proc/self/status` 的 `Uid`、`Gid` 四个槽位都是目标值、`Groups` 等于 `resolved.groups`、`CapInh`/`CapPrm`/`CapEff`/`CapAmb` 全为 0，且 `setuid(0)` 返回 `EPERM`；最后 `PR_SET_DUMPABLE = 0` | 以 root 或 `andromeda` 运行；残留能力。降权后启动器已是目标身份，却仍持有 root 所有的状态 FIFO 写端；不可转储使目标身份的其他进程无法 ptrace 它伪造 `applied`（`execve` 会为目标进程恢复该标志） | 失败关闭。**这一步不存在降级** |
+| 4 | 资源限额 | `setrlimit`：`CORE = 0`、`NOFILE`、`CPU`（有 `cpu_seconds` 时）、`NPROC`（仅无 cgroup 时，账户级）、`AS`（仅 `memory_fallback = "rlimit_as"`） | 资源耗尽；core 文件泄露内存内容 | 只降不升：请求值高于继承的硬限额时取硬限额（降权后已没有 `CAP_SYS_RESOURCE`，抬高会失败），`applied.rlimits` 记实际值；`setrlimit` 失败则失败关闭 |
 | 5 | no_new_privs | `prctl(PR_SET_NO_NEW_PRIVS, 1)` | 经 setuid 程序或带文件能力的程序重新提权；同时是第 6、7 步在没有能力时的前提 | 内核 ≥ 3.5 恒可用；失败关闭 |
 | 6 | 文件系统规则 | Landlock：按 §4.7 编译并 `restrict_self` | 读内核状态、`LISA_HOME`、个人数据；写出工作区；经符号链接逃逸 | `require.landlock = true` 时失败关闭；否则跳过，`applied.landlock.status = "not_enforced"` |
 | 7 | 系统调用过滤 | seccomp：按 §4.8 安装 BPF | ptrace 其他进程、建命名空间、io_uring 绕过、加载内核模块等 | 同上，看 `require.seccomp` |
-| 8 | 切换目录 | `chdir(cwd)` | — | `ENOENT`/`ENOTDIR` → 125，`step = "chdir"` |
-| 9 | 解析程序并 exec | §4.12.5 的 PATH 解析；写 `applied`；`Command::new(resolved).arg0(program).args(args).env_clear().envs(env).exec()` | — | 找不到 → 127；不可执行 → 126 |
+| 8 | 切换目录与 umask | `chdir(cwd)`；`umask 0007` | 目标进程不继承助手的 0077：工作区靠 `andromeda-ws` 组共享，组内成员须能读写彼此新建的文件（与 T11 给 LISA 的 umask 一致），其他用户无权限 | `ENOENT`/`ENOTDIR` → 125，`step = "chdir"` |
+| 9 | 解析程序并 exec | §4.12.5 的 PATH 解析；写 `applied`；`Command::new(resolved).arg0(program).args(args).env_clear().envs(env).exec()` | — | 找不到（解析失败，或 `execve` 返回 `ENOENT`/`ENOTDIR`）→ 127；不可执行（`EACCES`、`ENOEXEC`、`EPERM`、`EISDIR`）→ 126；`execve` 失败时在 `applied` 之后再写一行 `failed`，助手以最后一行为准 |
+
+实现：[`launcher/linux.rs`](../../../crates/andromeda-executor/src/launcher/linux.rs)。T06-3 落地时 Landlock（第 6 步，T06-4）与 seccomp（第 7 步，T06-5）尚未实现：`require.*` 为真时这两步按“失败关闭”返回 125，为假时 `applied` 记 `landlock.status = "not_enforced"`、`seccomp = null`。启动器的对抗测试在 [`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root；CI 在 Linux runner 上经 [`run-root-tests.sh`](../../../tests/ci/run-root-tests.sh) 以 sudo 运行测试二进制。
 
 两点理由：Landlock 在 seccomp 之前，是为了让 seccomp 策略将来即使拒绝 `landlock_*` 也不影响已生效的规则；规则编译放在降权之后，是为了用目标身份打开规则路径，root 能打开而目标打不开的路径不会意外被授予。
 
-`andromeda-init` 以 `kernel-daemon` 档位启动 `andromedad` 时，规格文件由 init 自己写入，只执行 P1、P2、主序列 1–5、8、9（T04 §4.11 第 5 步）。
+`andromeda-init` 以 `kernel-daemon` 档位启动 `andromedad` 时，规格文件由 init 自己写入，只执行 P1、P2、主序列 1–5、8、9（T04 §4.11 第 5 步）。现在的规格格式还表达不了这条路径：`oom_score_adj` 必填且每次都写，`Account` 只有 `tool`、`harness`。T04-7 依赖这一格式之前，要先把 `oom_score_adj` 改为可选并定下 kernel 账户的写法（T06-15 一并处理）。
 
 #### 4.5.3 `applied` 记录
 
@@ -395,7 +425,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
  "cgroup":true,"hidden_ok":true}
 ```
 
-`landlock.status` 取 crate 返回的 `fully_enforced | partially_enforced | not_enforced`；`skipped` 列出因列不出子项而整体不授予的子树（§4.7）；`seccomp.inet` ∈ `allow | deny_all | deny_dgram_raw`（§4.9.2）；`hidden_ok` 表示 `hidden_paths` 全部扣除成功。
+`seccomp` 在没有安装过滤器时为 `null`。`landlock.status` 取 crate 返回的 `fully_enforced | partially_enforced | not_enforced`；`skipped` 列出因列不出子项而整体不授予的子树（§4.7）；`seccomp.inet` ∈ `allow | deny_all | deny_dgram_raw`（§4.9.2）；`hidden_ok` 表示 `hidden_paths` 全部扣除成功。
 
 #### 4.5.4 自检 `andromeda-sandbox selfcheck`
 
@@ -574,7 +604,7 @@ table inet andromeda {
 | `memory_bytes` | 默认**不强制**。档位 `memory_fallback = "rlimit_as"` 时用 `RLIMIT_AS`；它限的是虚拟地址空间，Node、JVM、Go 会预留大量地址，容易误杀 | 无 / 粗 |
 | `max_processes` | `RLIMIT_NPROC = 2048`，按真实 UID 计，`agent` 的全部进程共享 | 账户级，不是每次执行 |
 | `cpu_seconds` | `RLIMIT_CPU`（软限额 = 值，硬限额 = 值 + 5） | 每进程 |
-| 进程树终止 | 进程组与会话：按 `/proc/*/stat` 的 pgid、sid 匹配后 KILL | 调过 `setsid` 的后代能逃掉，直到紧急停止或下一次账户清扫 |
+| 进程树终止 | 进程组与会话：按 `/proc/*/stat` 的 pgid、sid 匹配后 KILL（`set -m` 启动的后台作业有自己的进程组，但仍在会话里，同样被清理；按组发的信号也发给会话里的每个成员） | 调过 `setsid` 的后代能逃掉，直到紧急停止或下一次账户清扫 |
 
 `oom_score_adj`：工具 1000、桌面服务 500、LISA 300；`andromeda-init` 尽力把 `andromedad` 设为 −800、助手 −900（需要 `CAP_SYS_RESOURCE`，容器里常没有）。
 
@@ -599,9 +629,9 @@ uid ∉ {0, kernel_uid} 且 CapEff == 0                    → UidSeparation
 no_new_privs                                            → NoNewPrivs
 rlimits 全部设置成功                                    → Rlimits
 cgroup 入组成功且设置了 memory.max 与 pids.max          → CgroupLimits
-landlock.status == fully_enforced                       → Landlock { abi }
+landlock.status == fully_enforced 且 abi 已知           → Landlock { abi }
 seccomp 安装成功                                        → Seccomp
-Landlock 生效 且 hidden_ok 且 hidden_paths ⊇ (posture.personal_mounts − 人明确授予的路径) → PersonalDataHidden
+Landlock { abi } 且 hidden_ok 且 hidden_paths 覆盖 (posture.personal_mounts − 人整体授予的挂载) → PersonalDataHidden
 level    = {UidSeparation, NoNewPrivs, Rlimits} ⊆ features ? Sandbox : None
 boundary = 当前姿态的 boundary
 backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
@@ -611,10 +641,18 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 - 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
 - `level` 的门槛只看 UID 分离、NNP、rlimit：密钥、`LISA_HOME`、`spawner.sock` 的第一道防线是 DAC，Landlock 与 seccomp 是纵深防御，它们缺失时姿态降级（T07）但不否定 `Sandbox`。
 
+实现：[`attest.rs`](../../../crates/andromeda-executor/src/attest.rs) 的 `from_applied(started, request, …)`。它先确认记录属于这次派生：`started.spawn_id`、`applied.spawn_id` 等于 `request.spawn_id`，两处 `launch_digest` 都等于对 `request` 重算的摘要，否则返回 `None`（不给任何证明）；`hidden_paths` 取自已过 H8 的 `request.hidden_paths`，不由调用方另给。启动器在第 3 步复核全部 UID 槽位与能力集、`setrlimit` 失败即失败关闭，所以存在 `applied` 本身就证明能力集为 0、rlimit 全部设置成功；`UidSeparation` 只需再核对 UID 不是 0 或内核账户。`applied.cgroup` 只在启动器确认入组且 `memory.max`、`pids.max` 等于请求值时为真（§4.5.2 P3）。`Landlock` 与 `PersonalDataHidden` 基于同一个判断（完全生效且 ABI 已知），不会出现有 `PersonalDataHidden` 而无 `Landlock` 的组合。`PersonalDataHidden` 的判定：姿态里的每个个人数据挂载都有一个祖先（或自身）在 `hidden_paths` 中，只有人授予的路径等于该挂载或在它之上时才豁免（T01 §4.9 只豁免被授予的路径本身）；授予严格落在挂载内部时，挂载仍须被隐藏，判定失败关闭。空路径与相对路径既不算隐藏也不算授予（`Path::starts_with("")` 恒为真）。逐项锁定测试：[`tests/attest.rs`](../../../crates/andromeda-executor/tests/attest.rs)。
+
+重新 `attach` 的进程没有 `applied` 记录（`attached` 不带它），它的证明只能回落到 `none_attestation`，不得沿用缓存的记录。
+
 两个给 T02 的输出（回答 T02 §9 第 7 问）：
 
-- `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明恒等于预测，失败时进程不会运行。
+- `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明应当包含预测，失败时进程不会运行。T02 依据预测做了决定，所以 `andromedad` 在 `started` 后用 `attest::covers` 核对：实际特性必须包含预测的全部特性，级别必须满足预测的级别；不满足（例如 `hidden_ok` 为假而预测含 `PersonalDataHidden`）就杀掉进程、按启动失败处理（T06-10）。
 - `ctx.isolation.harness` = 当前 LISA 进程（以 `service-lisa` 派生）启动时的实际证明；LISA 未运行时为 `{level: None, backend: "none"}`。
+
+预测（`attest::predicted`）：`UidSeparation` 取握手的 `uid_separation`；`NoNewPrivs` 取 `no_new_privs`；`Rlimits` 恒有；`CgroupLimits` 取 `cgroup.delegated`；`Landlock { abi }` 要求 `landlock.fs` 且有 ABI；`Seccomp` 取 `seccomp.available`；`PersonalDataHidden` 要求 Landlock 且档位 `hide_personal_mounts`（隐藏的是除人授予之外的全部个人数据挂载，所以与姿态无关）。随后按档位所用身份（`profile.accounts`）的自检失败项去掉被否定的特性：`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 去掉 `UidSeparation`；`landlock_write` 去掉 `Landlock` 与 `PersonalDataHidden`；`seccomp` 去掉 `Seccomp`；`not_run`（自检尚未运行）与 `spawn`（自检无法运行或无法报告）什么都没有确认，以上全部去掉。助手未连接时为 `none_attestation`。
+
+到 T07 的转换（`attest::handshake_facts`，T06-13）：`andromeda-env` 与本 crate 互不依赖，所以本 crate 产出与 T07 `SandboxFacts` 同名同义的 `HandshakeFacts`，由 `andromedad` 逐字段搬运。`features` 是对默认档位 `workspace` 的预测；`egress_filter` 只有在过滤表装载且回读确认（`verified_at` 非空）时为真；`selftest_failed` 的条目写成 `<身份>:<检查名>`，如 `tool:landlock_write`。
 
 ### 4.12 `POST /v2/exec` 与 `POST /v2/exec/{id}/signal`
 
@@ -690,7 +728,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 由启动器在主序列第 6、7 步之后以目标身份进行，看到的就是目标进程看到的文件系统（回答 T01 §8 第 1 问）：
 
 - `program` 是绝对路径 → 直接使用；
-- 否则按最终环境的 `PATH` 从左到右查找，跳过空项与非绝对项（各记一条警告）；第一个“普通文件且有任一执行位”的 `目录/program` 胜出；
+- 否则按最终环境的 `PATH` 从左到右查找，跳过空项与非绝对项（不报告：启动器的 stderr 就是目标的 stderr，警告会混进命令输出）；第一个“普通文件且有任一执行位”的 `目录/program` 胜出；
 - 找不到 → 127；`execve` 返回 `EACCES` → 126；
 - 结果写进 `applied.program_resolved`，进入 `started` 事件与 `exec.started`。解析到 exec 之间文件可能被替换，摘要记录的是路径而不是文件内容。
 
@@ -876,7 +914,7 @@ impl ExecService {
 ### 4.16 并发、持久化与性能预算
 
 - `andromedad` 侧：每个执行一个 tokio 任务，持有它的进程连接；在途表 ≤ 256 项；执行记录在退出后保留 10 分钟供 `/signal` 查询。
-- 助手：tokio current-thread；每个进程两个读管道任务；控制连接一个任务。不持久化任何状态（重启即清场）。
+- 助手：tokio current-thread；每个进程一个监管任务（读两条管道、收控制消息）与一个写标准输入的任务；控制连接一个任务。不持久化任何状态（重启即清场）。启动器路径取 `current_exe()`：助手本身就是 `andromeda-sandbox`，`/proc/self/exe` 指向的文件 root 所有，不可被替换，与 `Paths::bin` 指向同一文件，测试里又能从复制出的位置运行。
 - 持久化只有在途表与落盘文件。
 
 | 项 | 目标值 |
@@ -987,7 +1025,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 | T06-10 | `ExecService`：授权核对、环境、事件流、截断落盘、信号端点、在途表、审计 | T06-6、T03、T04-3 | M1 | 5 人日 |
 | T06-11 | 出网代理（与 T05 共用监听口）与凭据表 | T06-10、T05 | M1 | 4 人日 |
 | T06-12 | `pf` 规则生成、装载、回读、复核 | T06-6 | M1 | 2 人日 |
-| T06-13 | 证明计算、`predicted_attestation`、`harness_attestation`；到 T07 `SandboxFacts` 的转换 | T06-9 | M1 | 1 人日 |
+| T06-13 | 证明计算、`predicted_attestation`、`covers`；到 T07 `SandboxFacts` 的转换。`harness_attestation` 的持有（`started` 时设置，退出、失败、断连时清除）随 T06-10 的 `ExecService` 落地 | T06-9 | M1 | 1 人日 |
 | T06-14 | 对抗测试 A1–A16 与两种环境的 CI 矩阵 | T06-10 至 T06-12、T17 | M1 | 4 人日 |
 | T06-15 | 与 `andromeda-init`（T04-7）和 systemd 单元（T12）联调 | T06-6 | M1 | 1.5 人日 |
 | T06-16 | FreeBSD、Android 后端桩与 trait 一致性测试 | T06-10 | M4 | 1 人日 |
@@ -1014,7 +1052,9 @@ M1 合计约 50.5 人日。
 4. **没有 `pf` 时工具可达 LISA 的 5757**。只能依赖 LISA 上游改动 L4（强制令牌或 UNIX socket 监听）；L4 落地前，默认 Docker 环境下 L-R1 没有完全关闭。
 5. **磁盘配额**。工作区与状态卷同盘时，工具可以写满磁盘，导致审计写入失败、系统不可用。是否要求工作区放在独立卷，或用 `RLIMIT_FSIZE`、项目配额，需要决定。
 6. **`/proc` 可见性**。工具能看到其他 UID 进程的命令行。是否让 `andromeda-init` 以 `hidepid=invisible` 重挂 `/proc`（需要 `CAP_SYS_ADMIN`，常不可得）。
-7. **工具清单的档位怎样进入 `ExecConstraints.profile`**。T02 第 10 步只取 `[exec].default_profile`，T08 `requires.profile` 没有传入路径（§10 #4）。
+7. **`desktop` 档位与 T13 冲突**。T13 §10 要求 `desktop` 能读 `/etc/andromeda/desktop.toml`、写 `/run/andromeda-desktop`，但 P3 要求所有 tool 档位拒绝 `@kernel_private`，而它覆盖整个 `/etc/andromeda`。需要设计决定（例如把 `desktop.toml` 挪出 `/etc/andromeda`）。M1 不需要 `desktop`，M3 之前定。
+8. **容器运行时的 socket**。`/var/run/docker.sock`、containerd 的 socket 不在任何拒绝集合里，只靠文件权限保护；挂进来且 tool 账户可写时等于宿主 root。倾向由 T07 的挂载分类或自检在发现可写的运行时 socket 时给出降级原因，而不是加进拒绝集合（路径因部署而异）。
+9. ~~**工具清单的档位怎样进入 `ExecConstraints.profile`**~~。**已解决（T02-5）**：`EvalContext.tool_profile` 传入 T08 `requires.profile`，为空或缺省时取 `[exec].default_profile`，再缺省取 `workspace`（T02 §4.7 现状）。
 
 ## 10. 对共享约定的修改建议
 
@@ -1023,7 +1063,7 @@ M1 合计约 50.5 人日。
 | 1 | T08 §4.3 | `requires.profile` 的示例与缺省值由 `workspace-default` 改为 `workspace`，与 T02 `[exec].default_profile` 一致 | 用 `workspace` |
 | 2 | T04 §4.2 | 部署配置 `[spawner]` 增加 `egress_filter`、`allow_root_package_manager`、`cgroup_base`；新增 `[executor]` 段 | 按 §5 |
 | 3 | 00 §4.2 | `127.0.0.1:7780` 一行改为“模型网关（T05）+ 受控出网代理（T06），按请求行分派”；或另行登记一个代理端口 | 共用 7780 |
-| 4 | T02 §4.7 第 10 步 | `CallRequest.tool` 是 Andromeda 工具时，`ExecConstraints.profile` 取工具清单的 `requires.profile`，缺省才用 `[exec].default_profile` | 只用 `default_profile` |
+| 4 | T02 §4.7 第 10 步 | `CallRequest.tool` 是 Andromeda 工具时，`ExecConstraints.profile` 取工具清单的 `requires.profile`，缺省才用 `[exec].default_profile` | **已采纳（T02-5）**：经 `EvalContext.tool_profile` 传入 |
 | 5 | 00 §7、§4.4 | 新增审计事件 `exec.rejected`；新增错误码 403 `exec_not_authorized`（授权不存在、已过期或与请求不符） | `exec.finished{reason:"rejected"}`；422 `approval_required` |
 | 6 | 00 §2.2 | 登记 `agent` 的 HOME 为 `/workspace/.home`（在状态卷内，随工作区保留） | 按此写 |
 | 7 | 00 §3.1–§3.3、§5 | 登记 `/usr/lib/andromeda/sandbox/profiles/`（Ring 0 档位）；`/run/andromeda-sandbox/`（0700 root，助手私有）；`kernel/exec/inflight.json`；`cache/exec/<id>/`；档位名格式 `^[a-z][a-z0-9-]{0,31}$`；执行 ID 为 UUID v4 | 按此写 |

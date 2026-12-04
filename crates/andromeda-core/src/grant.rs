@@ -393,13 +393,17 @@ fn absolute_roots<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Er
     Ok(roots)
 }
 
+/// Exact model name, or a prefix followed by one trailing wildcard.
+#[must_use]
+pub fn valid_model_pattern(model: &str) -> bool {
+    !model.is_empty()
+        && !model.contains('\0')
+        && !model.strip_suffix('*').unwrap_or(model).contains('*')
+}
+
 fn model_patterns<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let models = Vec::<String>::deserialize(d)?;
-    if models.iter().any(|model| {
-        model.is_empty()
-            || model.contains('\0')
-            || model.strip_suffix('*').unwrap_or(model).contains('*')
-    }) {
+    if models.iter().any(|model| !valid_model_pattern(model)) {
         return Err(de::Error::custom(
             "expected a model name with at most one trailing wildcard",
         ));

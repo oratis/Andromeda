@@ -548,6 +548,13 @@ pub struct ChangeClassification {
 归类由 T08 的确定性代码计算，**不采信提案方自报的归类**。`Ring` 的派生顺序没有安全含义，
 比较“更靠内”要用显式函数 `Ring::innermost(a, b)`。
 
+**现状（T01-10）**：[`change.rs`](../../../crates/andromeda-core/src/change.rs) 补齐 M2 部分。
+
+- `Ring::innermost(a, b)`；`ChangeDirection::combine(a, b)`（任一放宽即放宽，否则任一收紧即收紧）；`HarnessKind::ring()`：`HarnessParam`、`ModelProvider`、`ModelRoute`、`PolicyRule` 为 Ring 1，其余为 Ring 2（02 §3、T08 §4.2），逐项锁定测试。
+- `ChangeClassification::validate()`：`kinds` 非空；`ring` 等于各 `kinds` 的最内环（`ring0` 作为形状接受，由策略拒绝）；列出 `packages` 时必须含 `package` 类且包名合法；`adds_egress` 的每项是主机名或 `.后缀`。
+  `Action::validate()` 对 `HarnessChange` 调用它，不一致时返回新增的 `InvalidAction::Classification`，所以单独解码 `Action` 会拒绝，授权入口按 `invalid_action` 拒绝。
+  这条规则让“自报 Ring 2、实际触及 Ring 1 类”的归类连形状都过不了（T02 §6 的对抗用例），T02-10 的 `ChangeFacts` 核对仍然是内容层面的防线。
+
 ### 4.13 审计记录
 
 ```rust

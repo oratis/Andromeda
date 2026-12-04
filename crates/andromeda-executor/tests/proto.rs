@@ -1,0 +1,535 @@
+//! Golden and negative tests for the spawn protocol (T06 §4.3, §6).
+
+use std::io::Cursor;
+
+use andromeda_executor::proto::{
+    Account, ClientMessage, Direction, ErrorCode, Frame, FrameDecoder, FrameError, FrameType,
+    HelperMessage, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD, MAX_FRAME_LEN, OnDisconnect, ProfileName,
+    ReadFrameError, Role, Signal, SignalTarget, SpawnId, SpawnKind, SpawnRequest, read_frame,
+    write_frame,
+};
+use serde_json::{Value, json};
+
+fn golden(name: &str) -> Value {
+    let path = format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn assert_client_golden(name: &str) -> ClientMessage {
+    let expected = golden(name);
+    let message = ClientMessage::decode(&expected.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&message).unwrap(), expected, "{name}");
+    message
+}
+
+fn assert_helper_golden(name: &str) -> HelperMessage {
+    let expected = golden(name);
+    let message = HelperMessage::decode(&expected.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&message).unwrap(), expected, "{name}");
+    message
+}
+
+fn spawn_request() -> SpawnRequest {
+    match assert_client_golden("spawn") {
+        ClientMessage::Spawn(request) => *request,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn client_messages_match_golden() {
+    let ClientMessage::Hello(hello) = assert_client_golden("hello") else {
+        panic!("hello");
+    };
+    assert_eq!((hello.protocol, hello.role), (1, Role::Control));
+    let request = spawn_request();
+    assert_eq!(request.account, Account::Tool);
+    assert_eq!(request.profile.as_str(), "workspace");
+    request.validate_shape().unwrap();
+}
+
+#[test]
+fn helper_messages_match_golden() {
+    let HelperMessage::HelloOk(ok) = assert_helper_golden("hello_ok") else {
+        panic!("hello_ok");
+    };
+    let caps = ok.capabilities.unwrap();
+    assert_eq!(caps.accounts.tool.uid, 1000);
+    assert_eq!(caps.landlock.abi, Some(6));
+    assert_helper_golden("started");
+    assert_helper_golden("exit");
+    assert_helper_golden("kill_all_ok");
+}
+
+#[test]
+fn small_messages_round_trip() {
+    let id = "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10";
+    for client in [
+        json!({"type":"ping"}),
+        json!({"type":"list"}),
+        json!({"type":"capabilities","refresh":true}),
+        json!({"type":"kill_all","accounts":["tool","harness"],"block_new":true}),
+        json!({"type":"unblock","accounts":["tool"]}),
+        json!({"type":"attach","spawn_id":id}),
+        json!({"type":"signal","signal":"WINCH","target":"process"}),
+        json!({"type":"hello","protocol":1,"client":"andromedad/0.2.0","role":"process"}),
+    ] {
+        let decoded = ClientMessage::decode(&client.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), client);
+        assert_eq!(decoded.type_name(), client["type"]);
+    }
+    for helper in [
+        json!({"type":"pong"}),
+        json!({"type":"ok"}),
+        json!({"type":"hello_ok","protocol":1,"helper":{"version":"0.2.0","pid":7,"boot_id":"x"}}),
+        json!({"type":"spawned","spawn_id":id,"pid":4242,"cgroup":"/sys/fs/cgroup/andromeda/exec/x","launch_digest":"ab"}),
+        json!({"type":"spawn_failed","spawn_id":id,"step":"chdir","errno":2,"message":"no such directory","exit_code":125}),
+        json!({"type":"attached","spawn_id":id,"pid":9,"state":"exited"}),
+        json!({"type":"list_ok","spawns":[{"spawn_id":id,"label":"service:lisa","kind":"service",
+            "account":"harness","pid":9,"state":"running","started_at":"2026-12-03T15:00:02Z","attached":false}]}),
+        json!({"type":"error","code":"profile_unknown","rule":"H5","message":"no profile"}),
+        json!({"type":"error","code":"not_found","message":"no such spawn"}),
+    ] {
+        let decoded = HelperMessage::decode(&helper.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), helper);
+    }
+}
+
+#[test]
+fn signal_target_defaults_to_group() {
+    let ClientMessage::Signal(signal) =
+        ClientMessage::decode(r#"{"type":"signal","signal":"TERM"}"#).unwrap()
+    else {
+        panic!("signal");
+    };
+    assert_eq!(
+        (signal.signal, signal.target),
+        (Signal::Term, SignalTarget::Group)
+    );
+}
+
+#[test]
+fn unknown_fields_are_rejected_everywhere() {
+    let mut spawn = golden("spawn");
+    let paths: &[&[&str]] = &[&[], &["limits"], &["stdio"], &["require"]];
+    for path in paths {
+        let mut value = spawn.clone();
+        let mut target = &mut value;
+        for key in *path {
+            target = target.get_mut(*key).unwrap();
+        }
+        target["extra"] = json!(1);
+        let err = ClientMessage::decode(&value.to_string()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{path:?}");
+    }
+    spawn["type"] = json!("spawnx");
+    assert_eq!(
+        ClientMessage::decode(&spawn.to_string()).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    for message in [
+        json!({"type":"ping","x":1}),
+        json!({"type":"list","x":1}),
+        json!({"type":"hello","protocol":1,"client":"c","role":"control","x":1}),
+    ] {
+        assert_eq!(
+            ClientMessage::decode(&message.to_string())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let mut hello_ok = golden("hello_ok");
+    hello_ok["capabilities"]["cgroup"]["extra"] = json!(true);
+    assert!(HelperMessage::decode(&hello_ok.to_string()).is_err());
+    let mut started = golden("started");
+    started["applied"]["landlock"]["extra"] = json!(true);
+    assert!(HelperMessage::decode(&started.to_string()).is_err());
+}
+
+#[test]
+fn wrong_direction_messages_are_bad_frames() {
+    let err = ClientMessage::decode(r#"{"type":"pong"}"#).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadFrame);
+    let err = HelperMessage::decode(&golden("spawn").to_string()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadFrame);
+    assert_eq!(err.to_message().rule.as_deref(), Some("H1"));
+}
+
+#[test]
+fn scalar_enums_accept_only_strings() {
+    for bad in [
+        r#"{"type":"signal","signal":{"TERM":null}}"#,
+        r#"{"type":"signal","signal":"term"}"#,
+        r#"{"type":"signal","signal":"SEGV"}"#,
+        r#"{"type":"kill_all","accounts":["root"],"block_new":false}"#,
+        r#"{"type":"hello","protocol":1,"client":"c","role":"admin"}"#,
+    ] {
+        assert_eq!(
+            ClientMessage::decode(bad).unwrap_err().code,
+            ErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn spawn_ids_must_be_lowercase_v4() {
+    for bad in [
+        "3F0C9A1E-6B0E-4D1A-9A55-2C8F1D7B6E10",
+        "3f0c9a1e6b0e4d1a9a552c8f1d7b6e10",
+        "3f0c9a1e-6b0e-1d1a-9a55-2c8f1d7b6e10",
+        "{3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10}",
+        "",
+    ] {
+        assert!(bad.parse::<SpawnId>().is_err(), "{bad}");
+        let mut spawn = golden("spawn");
+        spawn["spawn_id"] = json!(bad);
+        assert!(ClientMessage::decode(&spawn.to_string()).is_err(), "{bad}");
+    }
+    let id = SpawnId::new();
+    assert_eq!(id.to_string().parse::<SpawnId>().unwrap(), id);
+}
+
+#[test]
+fn profile_names_follow_the_pattern() {
+    for good in [
+        "workspace",
+        "service-lisa",
+        "a",
+        "a2345678901234567890123456789012",
+    ] {
+        ProfileName::new(good).unwrap();
+    }
+    for bad in [
+        "",
+        "Workspace",
+        "1x",
+        "-x",
+        "x_y",
+        "a23456789012345678901234567890123",
+    ] {
+        assert!(ProfileName::new(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn launch_digest_is_stable_and_binds_every_field() {
+    let request = spawn_request();
+    let digest = request.launch_digest().unwrap();
+    assert_eq!(digest.len(), 64);
+    // Independent recomputation: domain, newline, canonical JSON without `type`.
+    let mut value = golden("spawn");
+    value.as_object_mut().unwrap().remove("type");
+    let canonical = andromeda_core::encoding::canonical_json::to_string(&value);
+    let expected = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"andromeda.launch.v1\n");
+        hasher.update(canonical.as_bytes());
+        andromeda_core::encoding::hex::encode(&hasher.finalize())
+    };
+    assert_eq!(digest, expected);
+    // Pinned value: any change to the request encoding changes it.
+    assert_eq!(
+        digest,
+        "f657f5445de6a247778add2a81defa5e8ed36528afee231b262f6b5c2fafddef"
+    );
+
+    let mut changed = request.clone();
+    changed.args.push("--release".into());
+    assert_ne!(changed.launch_digest().unwrap(), digest);
+    let mut changed = request.clone();
+    changed.require.cgroup = true;
+    assert_ne!(changed.launch_digest().unwrap(), digest);
+    let mut changed = request;
+    changed.env.insert("TERM".into(), "dumb".into());
+    assert_ne!(changed.launch_digest().unwrap(), digest);
+}
+
+#[test]
+fn shape_rules_h6_to_h11() {
+    let base = spawn_request();
+    let check = |edit: &dyn Fn(&mut SpawnRequest), rule: &str, code: ErrorCode| {
+        let mut request = base.clone();
+        edit(&mut request);
+        let err = request.validate_shape().unwrap_err();
+        assert_eq!((err.rule, err.code), (rule, code), "{err}");
+    };
+    let invalid = ErrorCode::InvalidRequest;
+    check(&|r| r.program.clear(), "H6", invalid);
+    check(&|r| r.program = "ca\0rgo".into(), "H6", invalid);
+    check(&|r| r.program = "bin/cargo".into(), "H6", invalid);
+    check(&|r| r.program = "/usr/../bin/cargo".into(), "H6", invalid);
+    check(&|r| r.args.push("a\0b".into()), "H6", invalid);
+    check(&|r| r.args = vec!["x".repeat(64 * 1024); 2], "H6", invalid);
+    check(
+        &|r| {
+            r.env.insert("1BAD".into(), String::new());
+        },
+        "H7",
+        invalid,
+    );
+    check(
+        &|r| {
+            r.env.insert("A-B".into(), String::new());
+        },
+        "H7",
+        invalid,
+    );
+    check(
+        &|r| {
+            r.env.insert("OK".into(), "a\0".into());
+        },
+        "H7",
+        invalid,
+    );
+    check(
+        &|r| {
+            for i in 0..=512 {
+                r.env.insert(format!("V{i}"), String::new());
+            }
+        },
+        "H7",
+        invalid,
+    );
+    check(
+        &|r| {
+            r.env.insert("BIG".into(), "x".repeat(256 * 1024));
+        },
+        "H7",
+        invalid,
+    );
+    check(&|r| r.cwd = "workspace".into(), "H8", invalid);
+    check(&|r| r.cwd = "/workspace/../etc".into(), "H8", invalid);
+    check(&|r| r.cwd = "/workspace/./app".into(), "H8", invalid);
+    check(&|r| r.write_roots.push("/tmp/".into()), "H8", invalid);
+    check(&|r| r.hidden_paths.push("rel".into()), "H8", invalid);
+    let exceeded = ErrorCode::LimitExceeded;
+    check(&|r| r.limits.wall_seconds = 14_401, "H10", exceeded);
+    check(&|r| r.limits.wall_seconds = 0, "H10", exceeded);
+    check(&|r| r.limits.cpu_seconds = Some(14_401), "H10", exceeded);
+    check(
+        &|r| r.limits.memory_bytes = Some((16 << 30) + 1),
+        "H10",
+        exceeded,
+    );
+    check(&|r| r.limits.max_processes = Some(4097), "H10", exceeded);
+    check(&|r| r.on_disconnect = OnDisconnect::Detach, "H11", invalid);
+    check(&|r| r.label = "has space".into(), "H1", invalid);
+    check(&|r| r.label.clear(), "H1", invalid);
+
+    let mut service = base.clone();
+    service.kind = SpawnKind::Service;
+    service.on_disconnect = OnDisconnect::Detach;
+    service.limits.wall_seconds = 14_400;
+    service.limits.memory_bytes = Some(16 << 30);
+    service.limits.max_processes = Some(4096);
+    service.validate_shape().unwrap();
+    let mut path_program = base;
+    path_program.program = "/usr/bin/cargo".into();
+    path_program.args = vec!["x".repeat(64 * 1024)];
+    path_program.validate_shape().unwrap();
+}
+
+#[test]
+fn frames_round_trip_in_their_direction() {
+    let frames = [
+        (Frame::Control("{}".into()), Direction::ToHelper),
+        (Frame::Control("{}".into()), Direction::ToClient),
+        (Frame::Stdout(vec![1, 2, 3]), Direction::ToClient),
+        (
+            Frame::Stderr(vec![0xff; MAX_DATA_PAYLOAD]),
+            Direction::ToClient,
+        ),
+        (Frame::Stdin(Vec::new()), Direction::ToHelper),
+        (Frame::StdinClose, Direction::ToHelper),
+    ];
+    for (frame, direction) in frames {
+        let bytes = frame.encode(direction).unwrap();
+        // Byte-by-byte delivery exercises partial headers and payloads.
+        let mut decoder = FrameDecoder::new(direction);
+        let mut output = None;
+        for byte in &bytes {
+            assert!(output.is_none());
+            decoder.push(std::slice::from_ref(byte));
+            output = decoder.next_frame().unwrap();
+        }
+        assert_eq!(output.as_ref(), Some(&frame));
+        decoder.finish().unwrap();
+        let mut reader = Cursor::new(bytes);
+        assert_eq!(read_frame(&mut reader, direction).unwrap(), Some(frame));
+        assert!(read_frame(&mut reader, direction).unwrap().is_none());
+    }
+}
+
+#[test]
+fn frame_layout_is_pinned() {
+    let bytes = Frame::Control("{}".into())
+        .encode(Direction::ToHelper)
+        .unwrap();
+    assert_eq!(bytes, [0, 0, 0, 3, 0x01, b'{', b'}']);
+    let bytes = Frame::StdinClose.encode(Direction::ToHelper).unwrap();
+    assert_eq!(bytes, [0, 0, 0, 1, 0x05]);
+    let mut out = Vec::new();
+    write_frame(
+        &mut out,
+        &Frame::Stdout(b"hi".to_vec()),
+        Direction::ToClient,
+    )
+    .unwrap();
+    assert_eq!(out, [0, 0, 0, 3, 0x02, b'h', b'i']);
+}
+
+fn decode_err(bytes: &[u8], direction: Direction) -> FrameError {
+    let mut decoder = FrameDecoder::new(direction);
+    decoder.push(bytes);
+    let err = decoder.next_frame().unwrap_err();
+    // The decoder stays poisoned.
+    decoder.push(&[0, 0, 0, 1, 1]);
+    assert_eq!(decoder.next_frame().unwrap_err(), err);
+    err
+}
+
+#[test]
+fn framing_violations_are_rejected_early() {
+    assert_eq!(
+        decode_err(&[0, 0, 0, 0], Direction::ToHelper),
+        FrameError::BadLength(0)
+    );
+    let too_long = (MAX_FRAME_LEN + 1).to_be_bytes();
+    assert_eq!(
+        decode_err(&too_long, Direction::ToHelper),
+        FrameError::BadLength(MAX_FRAME_LEN + 1)
+    );
+    assert_eq!(
+        decode_err(&[0, 0, 0, 1, 0x06], Direction::ToHelper),
+        FrameError::UnknownType(6)
+    );
+    assert_eq!(
+        decode_err(&[0, 0, 0, 1, 0x00], Direction::ToClient),
+        FrameError::UnknownType(0)
+    );
+    assert_eq!(
+        decode_err(&[0, 0, 0, 1, 0x02], Direction::ToHelper),
+        FrameError::WrongDirection(FrameType::Stdout)
+    );
+    assert_eq!(
+        decode_err(&[0, 0, 0, 1, 0x04], Direction::ToClient),
+        FrameError::WrongDirection(FrameType::Stdin)
+    );
+    assert_eq!(
+        decode_err(&[0, 0, 0, 2, 0x05, 0], Direction::ToHelper),
+        FrameError::PayloadTooLarge {
+            kind: FrameType::StdinClose,
+            len: 1
+        }
+    );
+    let data_len = u32::try_from(MAX_DATA_PAYLOAD + 2).unwrap().to_be_bytes();
+    let mut header = data_len.to_vec();
+    header.push(0x03);
+    assert_eq!(
+        decode_err(&header, Direction::ToClient),
+        FrameError::PayloadTooLarge {
+            kind: FrameType::Stderr,
+            len: MAX_DATA_PAYLOAD + 1
+        }
+    );
+    assert_eq!(
+        decode_err(&[0, 0, 0, 3, 0x01, 0xc3, 0x28], Direction::ToHelper),
+        FrameError::NotUtf8
+    );
+    // A maximal control frame is accepted; the encoder refuses oversized data.
+    let mut max = (MAX_FRAME_LEN).to_be_bytes().to_vec();
+    max.push(0x01);
+    max.extend(std::iter::repeat_n(b'x', MAX_CONTROL_PAYLOAD));
+    let mut decoder = FrameDecoder::new(Direction::ToHelper);
+    decoder.push(&max);
+    assert_eq!(
+        decoder.next_frame().unwrap(),
+        Some(Frame::Control("x".repeat(MAX_CONTROL_PAYLOAD)))
+    );
+    assert!(
+        Frame::Stdout(vec![0; MAX_DATA_PAYLOAD + 1])
+            .encode(Direction::ToClient)
+            .is_err()
+    );
+    assert!(
+        Frame::Stdin(Vec::new())
+            .encode(Direction::ToClient)
+            .is_err()
+    );
+}
+
+#[test]
+fn truncated_streams_are_reported() {
+    let mut decoder = FrameDecoder::new(Direction::ToHelper);
+    decoder.push(&[0, 0, 0, 5, 0x01, b'{']);
+    assert!(decoder.next_frame().unwrap().is_none());
+    assert_eq!(decoder.pending(), 6);
+    assert_eq!(decoder.finish().unwrap_err(), FrameError::Truncated);
+    for bytes in [&[0_u8, 0][..], &[0, 0, 0, 5, 0x01, b'{'][..]] {
+        let err = read_frame(&mut Cursor::new(bytes.to_vec()), Direction::ToHelper).unwrap_err();
+        assert!(
+            matches!(err, ReadFrameError::Frame(FrameError::Truncated)),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn control_frames_carry_messages() {
+    let frame = ClientMessage::Ping {}.to_frame().unwrap();
+    assert_eq!(frame, Frame::Control(r#"{"type":"ping"}"#.into()));
+    let frame = HelperMessage::error(ErrorCode::Blocked, Some("H4"), "frozen")
+        .to_frame()
+        .unwrap();
+    let Frame::Control(text) = frame else {
+        panic!()
+    };
+    assert_eq!(
+        text,
+        r#"{"type":"error","code":"blocked","rule":"H4","message":"frozen"}"#
+    );
+}
+
+/// Returns `ErrorKind::Interrupted` before every successful read, as a
+/// blocking socket read does when a signal arrives first.
+struct Interrupting<R> {
+    inner: R,
+    interrupt_next: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for Interrupting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.interrupt_next = !self.interrupt_next;
+        if self.interrupt_next {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        // One byte at a time so the header loop sees several interruptions.
+        let len = buf.len().min(1);
+        self.inner.read(&mut buf[..len])
+    }
+}
+
+#[test]
+fn interrupted_reads_are_retried() {
+    let bytes = ClientMessage::Ping {}
+        .to_frame()
+        .unwrap()
+        .encode(Direction::ToHelper)
+        .unwrap();
+    let mut reader = Interrupting {
+        inner: Cursor::new(bytes),
+        interrupt_next: false,
+    };
+    let frame = read_frame(&mut reader, Direction::ToHelper)
+        .unwrap()
+        .expect("one frame");
+    assert_eq!(frame, Frame::Control(r#"{"type":"ping"}"#.into()));
+    assert!(
+        read_frame(&mut reader, Direction::ToHelper)
+            .unwrap()
+            .is_none()
+    );
+}
