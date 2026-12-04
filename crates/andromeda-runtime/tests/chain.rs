@@ -1,4 +1,6 @@
 //! T03-3: the chained JSONL primitive, its tail repair and its refusals.
+// Offsets in these small test files always fit in usize.
+#![allow(clippy::cast_possible_truncation)]
 
 use std::fs;
 use std::path::Path;
@@ -24,7 +26,7 @@ fn append(log: &mut ChainedLog, payload: &str) -> ChainHead {
 
 /// A file of `n` records; returns the byte offset after each record.
 fn write_log(path: &Path, n: u64) -> Vec<u64> {
-    let mut log = ChainedLog::create(path, &ChainStart::genesis()).unwrap();
+    let mut log = ChainedLog::create(path, &ChainStart::genesis(), any_record).unwrap();
     let ends = (0..n)
         .map(|i| append(&mut log, &format!("record {i}\u{2028}\"")).offset)
         .collect();
@@ -33,7 +35,7 @@ fn write_log(path: &Path, n: u64) -> Vec<u64> {
 }
 
 fn open(path: &Path) -> Result<(ChainedLog, Recovery), ChainError> {
-    ChainedLog::open(path, &ChainStart::genesis(), &any_record)
+    ChainedLog::open(path, &ChainStart::genesis(), any_record)
 }
 
 #[test]
@@ -221,7 +223,7 @@ fn tampering_anywhere_is_reported_and_never_repaired() {
     rewrite(&path, &original);
     let reject_last = |line: &[u8]| !String::from_utf8_lossy(line).contains("record 4");
     assert!(matches!(
-        ChainedLog::open(&path, &ChainStart::genesis(), &reject_last),
+        ChainedLog::open(&path, &ChainStart::genesis(), reject_last),
         Err(ChainError::Broken { .. })
     ));
 }
@@ -236,14 +238,14 @@ fn a_chain_must_start_where_it_says() {
         prev: "a".repeat(64),
     };
     assert!(matches!(
-        ChainedLog::open(&path, &elsewhere, &any_record),
+        ChainedLog::open(&path, &elsewhere, any_record),
         Err(ChainError::Broken { offset: 0, .. })
     ));
     let later = ChainStart {
         first_seq: 7,
         prev: GENESIS_HASH.to_owned(),
     };
-    assert!(ChainedLog::open(&path, &later, &any_record).is_err());
+    assert!(ChainedLog::open(&path, &later, any_record).is_err());
 
     // A continued segment starts after the previous segment's last record.
     let first = lines(&path);
@@ -252,12 +254,12 @@ fn a_chain_must_start_where_it_says() {
         first_seq: 3,
         prev: previous_line_hash(&first[1]),
     };
-    let mut log = ChainedLog::create(&next, &start).unwrap();
+    let mut log = ChainedLog::create(&next, &start, any_record).unwrap();
     assert_eq!(log.next(), (3, start.prev.as_str()));
     append(&mut log, "three");
     drop(log);
     assert_eq!(
-        ChainedLog::open(&next, &start, &any_record)
+        ChainedLog::open(&next, &start, any_record)
             .unwrap()
             .0
             .head()
@@ -265,7 +267,7 @@ fn a_chain_must_start_where_it_says() {
         3
     );
     assert!(
-        ChainedLog::create(&next, &start).is_err(),
+        ChainedLog::create(&next, &start, any_record).is_err(),
         "never overwrites"
     );
 }
@@ -279,20 +281,20 @@ fn resuming_from_a_saved_head_checks_only_what_follows() {
     let mut log = open(&path).unwrap().0;
     append(&mut log, "five");
     drop(log);
-    let (log, recovery) = ChainedLog::open_from(&path, &head, &any_record).unwrap();
+    let (log, recovery) = ChainedLog::open_from(&path, &head, any_record).unwrap();
     assert_eq!((log.head().seq, recovery), (5, Recovery::Clean));
     let beyond = ChainHead {
         offset: 1 << 40,
         ..head
     };
-    assert!(ChainedLog::open_from(&path, &beyond, &any_record).is_err());
+    assert!(ChainedLog::open_from(&path, &beyond, any_record).is_err());
 }
 
 #[test]
 fn appends_outside_the_chain_are_refused_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log.jsonl");
-    let mut log = ChainedLog::create(&path, &ChainStart::genesis()).unwrap();
+    let mut log = ChainedLog::create(&path, &ChainStart::genesis(), any_record).unwrap();
     let (seq, prev) = (1, GENESIS_HASH);
     for line in [
         b"{\"v\":1,\"seq\":1,\"prev\":\"0000000000000000000000000000000000000000000000000000000000000000\"}\n{}".to_vec(),
@@ -346,4 +348,223 @@ fn random_tails_never_cost_a_good_record() {
         let (log, _) = open(&path).unwrap_or_else(|e| panic!("round {round}: {e}"));
         assert_eq!((log.head().seq, log.head().offset), (3, ends[2]));
     }
+}
+
+#[test]
+fn an_io_error_poisons_the_handle_until_it_is_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    write_log(&path, 2);
+    let (mut log, _) = open(&path).unwrap();
+    let before = log.head().clone();
+    log.inject_partial_write();
+    let (seq, prev) = log.next();
+    let prev = prev.to_owned();
+    let line = record(seq, &prev, "torn");
+    assert!(matches!(log.append(&line), Err(ChainError::Io { .. })));
+    assert!(log.poisoned().is_some());
+    // Every later call fails, so nothing can be chained after uncertain bytes.
+    let line = record(seq, &prev, "after");
+    assert!(matches!(
+        log.append(&line),
+        Err(ChainError::Poisoned { .. })
+    ));
+    assert!(matches!(log.sync(), Err(ChainError::Poisoned { .. })));
+    assert!(matches!(
+        log.truncate_to(&before),
+        Err(ChainError::Poisoned { .. })
+    ));
+    // The partial bytes were cut back; reopening finds the last good record.
+    let (mut log, recovery) = log.reopen().unwrap();
+    assert_eq!((log.head(), recovery), (&before, Recovery::Clean));
+    append(&mut log, "continues");
+    drop(log);
+    assert_eq!(open(&path).unwrap().0.head().seq, 3);
+}
+
+#[test]
+fn verify_reports_without_changing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let ends = write_log(&path, 3);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"{\"v\":1,\"se");
+    fs::write(&path, &bytes).unwrap();
+    let (head, recovery) =
+        andromeda_runtime::chain::verify(&path, &ChainStart::genesis(), any_record).unwrap();
+    assert_eq!(head.seq, 3);
+    assert_eq!(
+        recovery,
+        Recovery::TornTail {
+            from_offset: ends[2],
+            dropped_bytes: 10
+        }
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes, "verify never truncates");
+}
+
+#[test]
+fn the_owners_check_applies_to_appends_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let only_notes = |line: &[u8]| String::from_utf8_lossy(line).contains("\"note\"");
+    let mut log = ChainedLog::create(&path, &ChainStart::genesis(), only_notes).unwrap();
+    let (seq, prev) = log.next();
+    let other =
+        serde_json::to_vec(&json!({"v":1,"seq":seq,"prev":prev,"rec":{"type":"other"}})).unwrap();
+    assert!(matches!(
+        log.append(&other),
+        Err(ChainError::Rejected { .. })
+    ));
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    append(&mut log, "fine");
+}
+
+#[test]
+fn a_saved_head_must_describe_a_record_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    write_log(&path, 3);
+    let good = open(&path).unwrap().0.head().clone();
+    for stale in [
+        ChainHead {
+            offset: good.offset - 5,
+            ..good.clone()
+        },
+        ChainHead {
+            hash: "f".repeat(64),
+            ..good.clone()
+        },
+        ChainHead {
+            seq: 9,
+            ..good.clone()
+        },
+    ] {
+        assert!(matches!(
+            ChainedLog::open_from(&path, &stale, any_record),
+            Err(ChainError::StaleHead { .. })
+        ));
+    }
+    let (mut log, _) = ChainedLog::open_from(&path, &good, any_record).unwrap();
+    let mid = ChainHead {
+        seq: 1,
+        hash: good.hash.clone(),
+        offset: 7,
+    };
+    assert!(matches!(
+        log.truncate_to(&mid),
+        Err(ChainError::StaleHead { .. })
+    ));
+    assert_eq!(log.head(), &good, "a refused truncation changes nothing");
+}
+
+#[test]
+fn lines_a_crash_cannot_write_are_never_dropped_as_a_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    for tail in [
+        b"[1,1,\"0000000000000000000000000000000000000000000000000000000000000000\"]\n".to_vec(),
+        b"{\"v\":2,\"seq\":4,\"prev\":\"x\"}\n".to_vec(),
+        b"{\"v\":1}\n".to_vec(),
+        b"42\n".to_vec(),
+    ] {
+        let path = dir.path().join("log.jsonl");
+        let _ = fs::remove_file(&path);
+        write_log(&path, 3);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(&tail);
+        fs::write(&path, &bytes).unwrap();
+        assert!(
+            matches!(open(&path), Err(ChainError::Broken { .. })),
+            "{}",
+            String::from_utf8_lossy(&tail)
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    // Arrays are refused on append as well.
+    let path = dir.path().join("arrays.jsonl");
+    let mut log = ChainedLog::create(&path, &ChainStart::genesis(), any_record).unwrap();
+    let array = format!("[1,1,\"{GENESIS_HASH}\"]");
+    assert!(matches!(
+        log.append(array.as_bytes()),
+        Err(ChainError::Rejected { .. })
+    ));
+}
+
+/// A page of zeros before the end of the last record (dirty pages reaching
+/// the disk out of order) is a torn tail, not a broken chain.
+#[test]
+fn zeros_before_a_record_end_are_a_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let ends = write_log(&path, 3);
+    let bytes = fs::read(&path).unwrap();
+    let mut damaged = bytes[..ends[1] as usize].to_vec();
+    let last_len = (ends[2] - ends[1]) as usize;
+    damaged.extend(vec![0_u8; last_len / 2]);
+    damaged.extend_from_slice(&bytes[ends[1] as usize + last_len / 2..]);
+    fs::write(&path, &damaged).unwrap();
+    let (log, recovery) = open(&path).unwrap();
+    assert_eq!(log.head().seq, 2);
+    assert!(matches!(recovery, Recovery::TornTail { .. }));
+}
+
+/// §6 P3: any change to any byte of a record that is not the last one is found.
+#[test]
+fn flipping_any_byte_before_the_last_record_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let ends = write_log(&path, 4);
+    let bytes = fs::read(&path).unwrap();
+    let flipped = dir.path().join("flipped.jsonl");
+    for at in 0..ends[2] as usize {
+        let mut copy = bytes.clone();
+        copy[at] ^= 0x01;
+        fs::write(&flipped, &copy).unwrap();
+        let result = andromeda_runtime::chain::verify(&flipped, &ChainStart::genesis(), any_record);
+        assert!(
+            matches!(result, Err(ChainError::Broken { .. })),
+            "byte {at}: {result:?}"
+        );
+    }
+    // Removing the line feed between the last two records is found too.
+    let mut merged = bytes.clone();
+    merged.remove(ends[2] as usize - 1);
+    fs::write(&flipped, &merged).unwrap();
+    assert!(matches!(
+        andromeda_runtime::chain::verify(&flipped, &ChainStart::genesis(), any_record),
+        Err(ChainError::Broken { .. })
+    ));
+}
+
+/// §6: zero padding after every crash point is a torn tail.
+#[test]
+fn zero_padding_after_every_cut_recovers_the_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = dir.path().join("full.jsonl");
+    let ends = write_log(&full, 3);
+    let bytes = fs::read(&full).unwrap();
+    let padded = dir.path().join("padded.jsonl");
+    for cut in 0..=bytes.len() {
+        let mut copy = bytes[..cut].to_vec();
+        copy.extend(vec![0_u8; 512]);
+        fs::write(&padded, &copy).unwrap();
+        let (head, _) =
+            andromeda_runtime::chain::verify(&padded, &ChainStart::genesis(), any_record)
+                .unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        let complete = ends.iter().filter(|end| **end <= cut as u64).count();
+        assert_eq!(head.seq, complete as u64, "cut {cut}");
+    }
+}
+
+#[test]
+fn an_overlong_tail_is_not_read_into_memory_as_a_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    write_log(&path, 2);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend(vec![b'x'; andromeda_runtime::chain::MAX_RECORD_BYTES + 10]);
+    fs::write(&path, &bytes).unwrap();
+    let (log, recovery) = open(&path).unwrap();
+    assert_eq!(log.head().seq, 2);
+    assert!(matches!(recovery, Recovery::TornTail { .. }));
 }
