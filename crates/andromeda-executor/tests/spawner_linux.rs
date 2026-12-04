@@ -287,6 +287,25 @@ fn startup_refuses_unsafe_inputs() {
     drop(helper);
 }
 
+/// Leave a stray process of the tool account behind, as a previous helper
+/// might, and start the helper: the startup sweep (step 4) must kill it.
+fn start_helper_after_stray(accounts: &[String; 3]) -> Helper {
+    let (uid, gid) = ids(&accounts[2]);
+    let mut stray = Command::new("sleep")
+        .arg("30")
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let helper = start_helper(accounts);
+    let swept = stray.try_wait().unwrap().is_some();
+    let _ = stray.kill();
+    let _ = stray.wait();
+    assert!(swept, "the startup sweep left a tool process alive");
+    helper
+}
+
 #[test]
 fn helper_serves_only_the_kernel_account_and_runs_processes() {
     if std::env::var_os(CLIENT_ENV).is_some() {
@@ -300,21 +319,7 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         eprintln!("skipped: set ANDROMEDA_TEST_ACCOUNTS or run under sudo");
         return;
     };
-    // A stray process of the tool account, as a previous helper might
-    // leave behind: the startup sweep (step 4) must kill it.
-    let (tool_uid, tool_gid) = ids(&accounts[2]);
-    let mut stray = Command::new("sleep")
-        .arg("30")
-        .uid(tool_uid)
-        .gid(tool_gid)
-        .env_clear()
-        .spawn()
-        .unwrap();
-    let helper = start_helper(&accounts);
-    let swept = stray.try_wait().unwrap().is_some();
-    let _ = stray.kill();
-    let _ = stray.wait();
-    assert!(swept, "the startup sweep left a tool process alive");
+    let helper = start_helper_after_stray(&accounts);
 
     // The socket is 0600 and owned by the kernel account.
     let meta = std::fs::metadata(&helper.socket).unwrap();
