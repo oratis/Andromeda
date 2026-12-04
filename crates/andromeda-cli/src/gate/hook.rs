@@ -159,13 +159,23 @@ impl HookEnv {
     }
 }
 
-/// The policy path of the hook's working directory: the realpath of the
-/// nearest existing ancestor, the remaining components appended, then the
-/// workspace aliases folded onto `/workspace` (T11 §4.5.1, T02 `PathVars`).
+/// Longest path the gate resolves, in bytes.
+const MAX_PATH_BYTES: usize = 4096;
+
+/// The physical path `path` names, component by component: an existing
+/// component is resolved through its symbolic links (`canonicalize`), so a
+/// later `..` goes to its real parent; a component that does not exist yet
+/// is appended as written, and a `..` after it only removes it again (it
+/// cannot be a link). A dangling link is refused: a write through it would
+/// land somewhere the policy never saw. Relative paths start at the process
+/// working directory (T11 §4.5.1).
 ///
 /// # Errors
-/// Returns why the path cannot be made canonical.
-pub(crate) fn canon(path: &Path) -> Result<PathBuf, String> {
+/// Returns why the path cannot be resolved.
+pub(crate) fn physical(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().len() > MAX_PATH_BYTES {
+        return Err(format!("a path longer than {MAX_PATH_BYTES} bytes"));
+    }
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -173,22 +183,62 @@ pub(crate) fn canon(path: &Path) -> Result<PathBuf, String> {
             .map_err(|error| format!("no working directory: {error}"))?
             .join(path)
     };
-    let mut existing = path.as_path();
-    let mut rest = Vec::new();
-    let resolved = loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            break real;
+    let mut current = PathBuf::from("/");
+    let mut missing = 0usize;
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                current = PathBuf::from("/");
+                missing = 0;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                current.pop();
+                missing = missing.saturating_sub(1);
+            }
+            std::path::Component::Normal(name) => {
+                let candidate = current.join(name);
+                if missing > 0 {
+                    current = candidate;
+                    missing += 1;
+                    continue;
+                }
+                match std::fs::canonicalize(&candidate) {
+                    Ok(real) => current = real,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if std::fs::symlink_metadata(&candidate).is_ok() {
+                            return Err(format!(
+                                "{} is a dangling symbolic link",
+                                candidate.display()
+                            ));
+                        }
+                        current = candidate;
+                        missing = 1;
+                    }
+                    Err(error) => {
+                        return Err(format!("cannot resolve {}: {error}", candidate.display()));
+                    }
+                }
+            }
         }
-        let Some(name) = existing.file_name() else {
-            return Err(format!("{} has no existing ancestor", path.display()));
-        };
-        rest.push(name.to_owned());
-        existing = existing
-            .parent()
-            .ok_or_else(|| format!("{} has no existing ancestor", path.display()))?;
-    };
-    let joined = rest.iter().rev().fold(resolved, |acc, part| acc.join(part));
-    path_vars().policy_path(&joined)
+    }
+    Ok(current)
+}
+
+/// The workspace aliases folded onto `/workspace` (T02 `PathVars`).
+///
+/// # Errors
+/// Returns why the path cannot be expressed as a policy path.
+pub(crate) fn fold(path: &Path) -> Result<PathBuf, String> {
+    path_vars().policy_path(path)
+}
+
+/// The policy path of a path: [`physical`], then [`fold`] (T11 §4.5.1).
+///
+/// # Errors
+/// Returns why the path cannot be made canonical.
+pub(crate) fn canon(path: &Path) -> Result<PathBuf, String> {
+    fold(&physical(path)?)
 }
 
 fn paths() -> Paths {
@@ -464,6 +514,31 @@ mod tests {
             );
         }
         assert!(Surface::parse(None).starts_tainted());
+    }
+
+    /// Adversarial (#132 review): `..` after a link goes to the link
+    /// target's parent, not the link's; `..` after a missing component only
+    /// removes it; a dangling link is refused.
+    #[test]
+    fn dot_dot_follows_the_physical_parent() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let real = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(real.join("elsewhere/sub")).unwrap();
+        std::fs::create_dir(real.join("work")).unwrap();
+        std::os::unix::fs::symlink(real.join("elsewhere/sub"), real.join("work/link")).unwrap();
+        assert_eq!(
+            physical(&real.join("work/link/../f")).unwrap(),
+            real.join("elsewhere/f"),
+            "not work/f, which a textual fold would give"
+        );
+        assert_eq!(
+            physical(&real.join("work/new/deeper/../../link/x")).unwrap(),
+            real.join("elsewhere/sub/x")
+        );
+        std::os::unix::fs::symlink(real.join("nowhere"), real.join("work/dangling")).unwrap();
+        assert!(physical(&real.join("work/dangling")).is_err());
+        assert!(physical(&real.join("work/dangling/x")).is_err());
+        assert!(physical(Path::new(&format!("/{}", "a/".repeat(3000)))).is_err());
     }
 
     #[test]
