@@ -1,0 +1,556 @@
+# T04 · 守护进程（`andromedad` 与 `andromeda-init`）
+
+> 所属：技术模块。里程碑：M1 实现主体，M2 加确认代理，M3 加宿主通道。
+> 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)、[目标架构 §6.1](../02-target-architecture.md)。
+
+## 1. 目的与范围
+
+`andromedad` 是信任内核的宿主进程：它把 T02、T03、T05、T06、T07、T08 这些库装配起来，
+对外提供控制接口，并负责识别调用方、监督被管进程、按日程触发任务、处理待确认事项和紧急停止。
+
+本文负责：
+
+- 进程结构、部署配置、启动与关闭序列；
+- 主体识别与端点访问控制；
+- 进程监督器；
+- 调度器；
+- 确认代理的内部机制（对象定义与端点在 [F04](./F04-approvals.md)）；
+- 紧急停止；
+- 宿主通道在守护进程一侧的接入；
+- 容器形态的 PID 1：`andromeda-init`。
+
+不负责：各库自己的逻辑；特权助手的协议（[T06](./T06-executor.md)）；LISA 的启动参数（[T11](./T11-lisa-integration.md)）；
+VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
+
+## 2. 依赖关系
+
+| 方向 | 模块 | 关系 |
+|---|---|---|
+| 依赖 | T01 | 全部共享类型 |
+| 依赖 | T02、T03 | 会话、授权判定、审计、任务存储 |
+| 依赖 | T05 | 密钥与网关，网关在本进程内监听 `127.0.0.1:7780` |
+| 依赖 | T06 | 经特权助手派生一切 `lisa`、`agent` 身份的进程 |
+| 依赖 | T07 | 启动时与变化时的姿态 |
+| 依赖 | T08 | 代际加载、变更管线、激活后的重载通知 |
+| 被依赖 | T09、T10、T11、T13、T14、T16 | 都是控制接口的客户端 |
+
+## 3. 现状
+
+| 现有内容 | 位置 | v0.2 的处理 |
+|---|---|---|
+| axum 路由构造 `app(service, authenticator)`，7 条路由 | [`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-taskd/src/lib.rs) | 保留路由与处理函数，挂到新的端点表上；鉴权从 bearer 令牌换成对端凭据 |
+| `Authenticator`：没有“匿名”变体，构造可失败 | [`andromeda-taskd/src/auth.rs`](../../../crates/andromeda-taskd/src/auth.rs) | 思路沿用：没有访问控制的路由不可表示。令牌文件机制只留给显式开启的 TCP 兼容监听与 Android |
+| `ensure_loopback_bind`：启动时拒绝非回环绑定 | 同 `lib.rs` | 沿用于网关与兼容监听 |
+| wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-taskd/src/wire.rs) | 沿用为全部新端点的规范 |
+| 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
+| 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../os/files/usr/lib/systemd/system/andromeda-taskd.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
+| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-taskd/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
+
+crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。
+
+## 4. 设计
+
+### 4.1 进程内结构
+
+```text
+andromedad（UID andromeda，非 root）
+├── api            控制接口：UNIX socket 上的 axum；识别主体 → 查端点表 → 处理函数
+├── viewer api     只读接口：另一个 socket，只有 GET，响应脱敏
+├── sessions       SessionService（T03）+ PolicyEngine（T02）
+├── store          CapabilityStore（T08）
+├── gateway        模型网关（T05），监听 127.0.0.1:7780
+├── exec           执行器客户端（T06），连接 spawner.sock
+├── supervisor     被管进程的状态机
+├── scheduler      日程
+├── approvals      确认代理
+├── posture        当前姿态（T07）
+└── audit          审计写入器（T03）
+```
+
+运行时：tokio 多线程，工作线程数固定为 2（对应最低 2 核），阻塞线程池上限 8。
+所有会 fsync 或拿文件锁的调用都进阻塞池（v0.1 的做法）。
+
+### 4.2 部署配置
+
+`/etc/andromeda/andromedad.toml`，属于 Ring 0：随镜像提供或只读挂载，**不在任何代际里**，对话无法修改。
+文件属主必须是 root 且组与其他用户不可写，否则拒绝启动。
+
+```toml
+schema = 1
+profile = "cli"                      # cli | gui
+home = "/var/lib/andromeda"
+runtime_dir = "/run/andromeda"
+
+[accounts]
+kernel = "andromeda"
+harness = "lisa"
+tool = "agent"
+operators_group = "andromeda-operators"
+workspace_group = "andromeda-ws"
+
+[listen]
+control = "/run/andromeda/andromedad.sock"
+viewer = "/run/andromeda/viewer.sock"   # 留空则不开只读接口
+gateway = "127.0.0.1:7780"
+legacy_tasks_tcp = ""                   # 留空 = 不开 v0.1 的 TCP 监听
+
+[spawner]
+socket = "/run/andromeda/spawner.sock"
+# egress_filter、allow_root_package_manager（"auto" | true | false）、cgroup_base 见 T06 §5
+
+[posture]
+personal_mounts = []                    # 声明为个人数据的挂载点
+force_kind = ""                         # "" 或 "personal"；只能调严
+memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15）
+
+[host_channel]
+kind = "none"                           # none | vsock | token
+vsock_port = 7790
+
+[supervisor]
+restart_backoff_ms = [500, 1000, 2000, 5000, 15000, 60000]
+crash_loop_window_seconds = 300
+crash_loop_max_restarts = 5
+stop_grace_seconds = 10
+
+[limits]
+max_connections = 256
+max_sessions = 64
+max_concurrent_exec = 8
+max_pending_approvals = 256
+request_body_bytes = 1048576
+change_body_bytes = 8388608
+
+[approvals]
+call_ttl_seconds = 600                  # 调用类待确认事项的有效期（F04）
+change_ttl_seconds = 86400              # 变更类（F04）
+
+# 以下各段的键与默认值由所属模块定义，这里只列段名，避免两处漂移：
+# [storage] [sessions] [audit] [usage]  → T03 §5（含 audit.on_broken_chain）
+# [secrets] [gateway]                   → T05
+# [executor]                            → T06 §5
+# [paths] [executor.freebsd]            → T15（非 Linux 平台的布局与后端）
+```
+
+图形桌面的部署配置单独放在 `/etc/andromeda/desktop.toml`（T13），不在本文件里。
+
+`andromedad --check` 只做配置与状态卷检查并打印结果，不启动服务，供镜像构建和 `andromeda doctor` 使用。
+状态卷不存在时 `--check` 以 0 退出并报告“首次启动将初始化”，因为镜像构建阶段本来就没有状态卷（T12）。
+
+进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
+
+### 4.3 启动序列
+
+任一步失败都拒绝启动，并在 stderr 给出一条面向操作员的说明（哪一步、为什么、怎么修）。
+不存在“降级成不安全配置继续跑”的路径。每一步的失败码、退出码与文案以 [F07 §3.5](./F07-recovery-update.md) 为准：
+退出码 65（数据）与 78（配置）表示重试无用，`andromeda-init` 与 systemd 都不再自动重启；69、75 与崩溃按退避重启。
+步骤编号被 F07 引用，**调整顺序时不要改编号**。
+
+| 步 | 动作 | 失败时 |
+|---|---|---|
+| 1 | 读部署配置，校验属主与权限；关闭核心转储（进程设为不可转储，防止密钥与网关令牌落进转储文件，T05） | 说明哪个字段或权限不对 |
+| 2 | 把账户名解析成 UID/GID；确认自己的 UID 是 `kernel` 账户且不是 0；确认 `lisa`、`agent` 不属于操作员组 | 拒绝以 root 运行；拒绝“工具账户是操作员”的配置 |
+| 3 | 对状态卷加独占锁（`kernel/.lock`），保证单实例；检查 `kernel/` 及其子项的权限 | 已有实例在运行；或权限过宽 |
+| 4 | 读 `VERSION`，需要时执行迁移（T03） | 迁移失败则保留原状并拒绝启动 |
+| 5 | 载入内核签名密钥；首次启动时生成（T01 §4.14） | — |
+| 6 | 打开审计日志并校验尾部哈希链（T03），写 `daemon.started` | 链损坏：按 T03 的规则处理 |
+| 7 | 连接特权助手并握手，取得它实际具备的能力（T06）；再做环境探测，结合握手结果判定姿态（T07），写 `posture.determined` | 助手连不上：仍可启动，姿态记为降级，一切执行类请求返回 `sandbox_unavailable` |
+| 8 | 更新启动计数（F07 §4.1）；载入当前代际；首次启动时由出厂脚手架创建第 1 代；当前代际不可用、或同一代际连续启动失败达到阈值时，回退到最近的良好代际（T08、F07） | 没有任何可用代际 |
+| 9 | 载入策略：内置规则加当前代际的规则（T02） | 规则不可解析则按步骤 8 回退 |
+| 10 | 打开密钥库，启动模型网关监听（T05） | 端口被占用 |
+| 11 | 为 LISA 签发新的网关令牌（每次启动 `lisa` 前都轮换，T05）；检查 `kernel/safe-mode` 标记（F07 §5.1） | — |
+| 12 | 绑定控制接口与只读接口 | — |
+| 13 | 启动监督器，按依赖顺序拉起被管进程 | 单个进程失败不影响守护进程本身 |
+| 14 | 启动调度器；写 pid 文件；若有 `NOTIFY_SOCKET` 则通知就绪 | — |
+
+处于紧急停止状态（`kernel/stopped` 存在）时，步骤 13、14 跳过，进程保持可被操作员连接。
+
+**关闭**（收到 SIGTERM 或 SIGINT）：停止接受新连接 → 停调度器 → 让进行中的请求在 5 秒内结束 →
+经特权助手向被管进程发 TERM，等待 `stop_grace_seconds` 后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
+会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
+
+### 4.4 主体识别
+
+每条连接在接入时取一次对端凭据，之后该连接上的所有请求沿用。
+
+```rust
+pub struct PeerCred { pub uid: u32, pub gid: u32, pub pid: Option<i32> }
+
+pub enum ListenerKind { Control, Viewer, Host, LegacyTcp }
+
+pub fn identify(
+    listener: ListenerKind,
+    cred: Option<&PeerCred>,
+    accounts: &ResolvedAccounts,
+) -> Result<Principal, IdentifyError>
+```
+
+判定顺序（**顺序有安全含义**，要有逐行测试）：
+
+| 序 | 条件 | 结果 |
+|---|---|---|
+| 1 | 监听口是 `Viewer` | `Viewer`，不看 UID |
+| 2 | 监听口是 `Host` | `Host`（通道本身即凭据，见 §4.10） |
+| 2a | 部署为令牌模式（`host_channel.kind = "token"`，Android，T16） | 按请求携带的令牌：`harness` 令牌 → `Harness`，`host` 令牌 → `Host`，不带或不匹配 → `Tool`。**令牌模式从不产生 `Operator`**，也不再看后续各行 |
+| 3 | 取不到对端凭据 | 错误 `principal_unknown` |
+| 4 | UID 等于 `tool` 账户 | `Tool` |
+| 5 | UID 等于 `harness` 账户 | `Harness` |
+| 6 | UID 等于 `kernel` 账户 | `Kernel` |
+| 7 | UID 为 0 | `Operator` |
+| 8 | 该 UID 对应的用户属于操作员组 | `Operator` |
+| 9 | 其他 | 错误 `principal_unknown` |
+
+第 4、5 条排在第 7、8 条之前：即使有人误把 `agent` 加进操作员组，它也只会被识别成 `Tool`。
+操作员组成员关系按账户数据库查询并缓存 60 秒。
+
+实现上用 tokio 的 `UnixStream::peer_cred()`（安全 API，Linux 与 FreeBSD 均可用），
+通过 axum 的连接信息机制把 `PeerCred` 带进请求扩展。
+
+### 4.5 端点表与访问控制
+
+沿用 v0.1 “匿名监听不可表示”的思路：**路由只能通过端点表注册，而端点表的每一项都必须带一个非空的主体列表。**
+
+```rust
+pub struct Endpoint {
+    pub method: Method,
+    pub path: &'static str,                 // axum 路径模式
+    pub principals: &'static [Principal],   // 非空，由构造函数保证
+    pub when_stopped: StoppedBehaviour,     // Allow | Reject
+    pub body_limit: BodyLimit,              // Default | Change | Secret | None
+}
+
+pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppState>
+```
+
+- 表的内容与 [00 §4.3](./00-conventions.md) 一一对应；有一条测试逐项比对两者（把 00 的表抄成测试里的常量，改一边必须改另一边）。
+- 中间件顺序：识别主体 → 查表判 403 → 紧急停止判 503 → 请求体大小限制 → 处理函数。未通过前一层的请求不会触碰存储。
+- 只读接口用另一张表，只含 GET，处理函数返回脱敏后的 DTO。
+- “仅自己的会话”“仅提出者”这类资源级限制在处理函数里检查，不在表里表达。
+
+紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
+`/v2/approvals/{id}/decide`（只允许拒绝）、`/v2/approvals/{id}/cancel`、`/v2/sessions/{id}/close`、`/v2/audit/export`。
+
+`GET /v2/whoami` 的响应：
+
+```json
+{"principal":"operator","uid":0,"listener":"control"}
+```
+
+`GET /v2/health` 与 `GET /v2/services` 的响应体见 [F06](./F06-audit-observability.md)。
+
+### 4.6 进程监督器
+
+`andromedad` 不直接 fork 被管进程，而是向特权助手发派生请求（T06），自己只持有状态机。
+
+#### 服务清单
+
+来源有两处：内置的 `lisa` 服务（参数由 T11 给出），以及当前代际里的 `harness/services/*.toml`（Ring 2）。
+
+```toml
+# 示例：T13 的远程查看服务（完整的桌面服务清单见 T13 §4）
+schema = 1
+name = "desktop_vnc"
+account = "tool"                 # harness | tool；不存在其他取值
+argv = ["/usr/lib/andromeda/shell/andromeda-shell", "session", "vnc"]
+cwd = "/workspace"
+profile = "desktop"              # 沙箱档位（T06），account = "tool" 时必填
+profiles = ["gui"]               # 在哪些部署 profile 下启动
+after = ["desktop_display"]      # 依赖的服务名
+restart = "on-failure"           # always | on-failure | never
+critical = false                 # 为 true 时，崩溃循环会触发安全模式
+env = { XDG_RUNTIME_DIR = "/run/user/1000" }   # 只放非敏感值
+
+[ready]
+kind = "tcp"                     # none | http | tcp | file | delay
+target = "127.0.0.1:5900"
+timeout_seconds = 30
+
+[stop]
+signal = "TERM"
+grace_seconds = 10
+```
+
+校验：`name` 符合 `ItemName`；`after` 不成环（复用 `ActionPlan` 的 Kahn 校验思路）；
+`account = "harness"` 只允许内置的 `lisa` 服务使用，代际里的清单写它会被拒绝。
+
+#### 状态机
+
+```text
+Stopped ──start──► Starting ──ready──► Ready
+                     │  ▲                │
+                 超时/退出             退出
+                     ▼  │                ▼
+                   Backoff ◄──────────  Exited
+                     │
+          窗口内重启次数超限
+                     ▼
+                   Failed ──operator restart──► Starting
+
+任何状态 ──stop──► Stopping ──► Stopped
+```
+
+- 退避序列取自 `restart_backoff_ms`，在 `Ready` 持续 60 秒后归零。
+- 在就绪前以退出码 0 结束、且 `restart` 不是 `always` 的服务转 `Stopped`，不进入 `Backoff`
+  （表示“本形态不适用”，例如 T13 的 `desktop_vnc` 在关闭远程查看时）。
+- 崩溃循环：`crash_loop_window_seconds` 内重启次数达到 `crash_loop_max_restarts` → `Failed`。
+- `critical` 的服务进入 `Failed` 时触发安全模式（F07）：若当前代际尚未标记良好，回退到最近的良好代际后再试一次；
+  仍失败则保持 `Failed`，守护进程继续运行，等待操作员用 console 或 rescue 处理。
+- 标准输出与标准错误经特权助手回传，写入 `logs/<服务名>.log`，按 10 MB × 5 轮转。
+- 每次状态变化写审计：`service.started`、`service.exited`（带退出码或信号）、`service.restarted`。
+
+#### 代际激活后的重载
+
+T08 在激活新代际后给出一份“受影响部件”清单，监督器据此动作：
+
+| 变化 | 动作 |
+|---|---|
+| 新增服务清单 | 启动 |
+| 删除服务清单 | 停止 |
+| 服务清单内容变化 | 重启该服务 |
+| LISA 的启动参数或其受保护配置变化 | 重启 `lisa` |
+| 其他 | 不动 |
+
+`POST /v2/services/{name}/restart` 的响应：`{"service":"lisa","state":"starting"}`；服务不存在返回 404。
+
+### 4.7 调度器
+
+日程清单来自当前代际的 `harness/schedules/*.toml`（Ring 2）。
+
+```toml
+schema = 1
+name = "heartbeat"
+enabled = true
+cron = "*/30 * * * *"            # 5 段 cron，UTC。与 every 二选一
+# every = "30m"
+jitter_seconds = 60
+skip_if_running = true
+
+[action]
+kind = "lisa_heartbeat"          # lisa_heartbeat | lisa_prompt
+
+[budget]                         # 可选，叠加在会话预算之上
+requests = 20
+```
+
+| `action.kind` | 做什么 | 产生的会话来源 |
+|---|---|---|
+| `lisa_heartbeat` | 经特权助手以 `lisa` 身份运行一次 LISA 的心跳命令（命令行见 T11 §4.3） | `Heartbeat` |
+| `lisa_prompt` | 向 LISA 提交一条固定提示（`prompt` 字段；提交方式见 T11 §4.3） | `Task` 或 `Heartbeat`，由清单的 `origin` 字段指定 |
+
+**调度器本身不派生命令。** 早期草稿里的 `exec` 动作已删除：它要求信封签给 `kernel` 主体，与 T01“信封只签给 harness”的不变量冲突，
+也会多出一条绕过 LISA 会话的执行路径。需要定时运行命令时，让 LISA 在定时触发的会话里去做（照常经授权与审计），或者声明为常驻服务。
+
+规则：
+
+- 错过的触发**不补跑**，等下一个时间点。
+- 紧急停止期间全部跳过。
+- 同名日程上一轮还在跑且 `skip_if_running = true` 时跳过，并记一条日志。
+- 自驱类会话的授权模板比交互式更窄（T02 §4.5）。日程清单不含可执行内容，新增日程是不需确认的 Ring 2 变更（T08 §4.2）。
+- 上次运行时间存 `kernel/scheduler/state.json`。
+
+### 4.8 确认代理（内部机制）
+
+待确认事项的对象定义、状态机、端点请求与响应体在 [F04](./F04-approvals.md)。本节只规定守护进程内部怎么做。
+
+- **来源**：授权判定得出 `Ask`（T02、T03），或变更管线判定需确认（T08）。两者都调用同一个内部接口：
+
+```rust
+pub struct NewApproval {
+    pub kind: ApprovalKind,            // Call | Change
+    pub session: Option<SessionId>,
+    pub call: Option<CallId>,
+    pub change: Option<ChangeId>,
+    pub summary: String,
+    pub details: serde_json::Value,    // 给人看的结构化详情（命令、差异、目标主机等）
+    pub digest: String,                // 被批准内容的摘要，见 F04
+    pub risk: RiskLevel,
+    pub taint: TaintState,
+    pub ttl_seconds: u32,
+}
+impl ApprovalBroker {
+    pub fn request(&self, new: NewApproval) -> Result<ApprovalId, ApprovalError>;
+    pub async fn wait(&self, id: ApprovalId, max: Duration) -> ApprovalState;
+    pub fn view(&self, id: ApprovalId) -> Result<ApprovalView, ApprovalError>;   // T02 判定时取 ApprovalFacts
+    pub fn decide(&self, id: ApprovalId, by: DecidedBy, decision: Decide, digest: &str)
+        -> Result<ApprovalState, ApprovalError>;
+    pub fn cancel(&self, id: ApprovalId, by: Principal) -> Result<ApprovalState, ApprovalError>;
+    /// 放行落盘后调用：把已批准的事项标记为已用。一次批准只放行一次。
+    pub fn consume(&self, id: ApprovalId) -> Result<(), ApprovalError>;
+}
+// DecidedBy = Principal（operator / host）或已登记设备的签名（F04 §3.7，M5）
+```
+
+- **持久化**：每个事项一个文件 `kernel/approvals/<id>.json`，原子写；另有单调的 `rev` 计数供长轮询；重启后未过期的仍然有效。
+- **决定**：只接受 `Operator`、`Host` 与有效的设备签名；回传的摘要必须与事项里的逐字节相同，否则 409 `approval_digest_mismatch`；
+  状态必须是待定，否则 409 `revision_conflict`。**批准只是把这个摘要标记为已批准，不直接生成授权**（机制以 [T02 §4.12](./T02-policy.md) 为准）：
+  - 对一次调用：harness 用同一个 `call` 重新请求 `/authorize`，T02 按当时的请求与上下文重算摘要，相等才放行；
+    参数、代际、姿态、污点任何一项变了，得到的是 `approval_stale` 和一条新事项。放行落盘后 T03 调 `consume`。
+    批准人选择“本会话”范围时，在这次放行落盘后把 `offered_grants` 签成 `source = Approval` 的授权追加进信封；
+    选择“仅此一次”则不追加任何授权。
+  - 对一次变更：把变更状态推进到已批准（T08 §4.6），之后照常需要显式 apply。
+- **有效期**：调用类取 `[approvals] call_ttl_seconds`（默认 600 秒），变更类取 `change_ttl_seconds`。
+- **过期**：到期自动变为过期，等同拒绝，写 `approval.expired`。
+- **撤销**：harness（仅自己会话）、operator、host 可撤销尚未决定的事项，写 `approval.cancelled`；
+  `gate pre` 在等待超时或回合被取消时调用它，免得人去批一个已无人等待的请求（F04）。
+- **上限**：待定事项超过 `max_pending_approvals` 时，新的请求直接按拒绝处理，原因码 `too_many_pending`。
+- **通知**：状态变化时唤醒在 `wait` 上的调用方；同时把事件推给宿主通道（若有）。
+
+### 4.9 紧急停止
+
+`POST /v2/stop-all`（操作员、宿主）：
+
+1. 写入 `kernel/stopped`（内容为时间与主体），置内存标志；
+2. 经特权助手终止全部 `agent` 身份的进程（T06 的进程组或 cgroup 终止）；
+3. 停止 `lisa` 服务与全部代际里声明的服务；
+4. 模型网关开始对所有请求返回 `stopped`（形状见 T05）；
+5. 调度器暂停；所有非放行端点返回 503 `stopped`；
+6. 写审计 `stop_all`。
+
+`POST /v2/resume`：删除标志文件，重新执行启动序列的第 13、14 步，写审计 `resume`。
+
+`stop-all` 的响应体：`{"stopped":true,"since":"2026-12-03T15:04:05Z","by":"operator"}`；`resume` 的响应体见 F07 §3.9。
+停止状态跨重启保持，直到显式恢复。停止不关闭会话：会话与信封保留，恢复后继续可用；操作员可单独关闭会话。
+
+### 4.10 宿主通道
+
+macOS 应用与 Android 外壳需要以 `host` 主体访问控制接口，而它们不在 guest 的 UNIX socket 可达范围内。
+
+| `host_channel.kind` | 用于 | 机制 |
+|---|---|---|
+| `none` | Linux、FreeBSD | 不开 |
+| `vsock` | macOS guest | 在 `vsock_port` 上监听；只接受来自宿主的连接；该监听口上的所有请求识别为 `Host`。走同一套 HTTP 接口与端点表 |
+| `token` | Android | 单 UID 下无法用通道区分，改用按主体发放的令牌；这是降级姿态，细节见 T16 |
+
+vsock 监听所需的 crate 与“只接受宿主连接”的判定方式待核实，协议细节见 [T14](./T14-macos-app.md)。
+宿主通道上线前，`host` 主体在端点表里已经存在但没有任何入口。
+
+vsock 连接在说 HTTP 之前先完成一次握手：守护进程核对对端确实是宿主（vsock 的对端 CID）并校验配对密钥
+`kernel/host_channel.key`，通过后该连接上的请求才识别为 `Host`。握手格式与失败处理以 [T14](./T14-macos-app.md) 为准。
+所有 `lisa`、`agent` 的沙箱档位都禁止 `AF_VSOCK`（T06），guest 内的进程无法冒充宿主。
+
+### 4.11 `andromeda-init`（仅容器形态）
+
+容器里没有 systemd，由它担任 PID 1。它是 root，职责尽量少：
+
+| 步 | 动作 |
+|---|---|
+| 1 | 确认自己是 PID 1。不是 root 时（平台强制非 root）不退出，而是跳过第 4 步、以无特权模式继续，姿态记为降级（见下） |
+| 2 | 确认 `andromeda`、`lisa`、`agent` 账户与两个组存在 |
+| 3 | 创建 `/run/andromeda`、`/run/andromeda-sandbox`（0700 root）、`/run/user/<agent 的 UID>`；cgroup 可委托时按 T06 建好层级；状态卷与工作区卷里缺失的顶层目录按 [00 §3.3](./00-conventions.md) 的属主与权限创建。已存在的目录**不改权限**：`kernel/` 权限过宽时报错，而不是悄悄修掉 |
+| 4 | 启动特权助手 `andromeda-sandbox spawner`（保持 root，能力集按 T06 收窄），等它的 socket 就绪 |
+| 5 | 以 `kernel-daemon` 档位经 `andromeda-sandbox run`（不经特权助手的 socket）用 `andromeda` 账户启动 `andromedad`；由启动器完成附加组、GID、UID 的切换（T06 §4.5） |
+| 6 | 循环：回收僵尸进程；转发 TERM、INT 给 `andromedad` |
+| 7 | `andromedad` 以 65 或 78 退出时不再重启（F07 §3.5）；其余异常退出按退避重启，连续 5 次失败后停止重启。两种情况都保持容器存活，方便操作员进入排查，同时让平台的健康检查失败；特权助手退出时两者一起重启 |
+| 8 | 收到 TERM：转发，等待 30 秒，终止剩余进程，以 `andromedad` 的退出码退出 |
+
+**无特权模式**（拿不到 root 的平台，例如强制非 root 的 Kubernetes 安全策略）：没有特权助手，三个主体同 UID 运行。
+工具命令仍经执行器运行，但必须能施加 Landlock（不可用即拒绝执行，返回 `sandbox_unavailable`），seccomp 禁止 ptrace 与跨进程读内存，
+`andromedad` 设为不可转储；姿态报告 `principal_separation = degraded` 并列出原因（T06、T07）。这是有意的降级，不是推荐部署。
+
+VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子命令：`andromeda-init --prepare`（第 2、3 步）由 systemd 在启动早期调用；
+`andromeda-init --apply-apt`（按 `packages.toml` 安装 apt 包）在 root 软件包通道关闭时于启动阶段调用（T06 §4.4.3、T12）。
+
+第 5 步之所以不用标准库直接切 UID，是因为设置附加组在稳定版标准库里没有安全接口，
+统一交给启动器可以保持 `unsafe_code = "forbid"`。
+
+操作员进入容器的方式：平台的 exec 或控制台进入后是 root，即操作员，直接运行 `andromeda console`。
+
+### 4.12 失败路径
+
+| 情况 | 行为 |
+|---|---|
+| 特权助手连不上或中途断开 | 执行类请求返回 503 `sandbox_unavailable`；监督器把所有被管进程标为未知并在重连后重新对账；姿态增加一条降级原因 |
+| 控制 socket 路径已存在 | 若没有进程在监听则删除后重建；否则说明已有实例 |
+| 审计写入失败（磁盘满） | 拒绝一切会产生审计的操作，返回 503；GET 仍可用。**宁可不可用，不可无审计** |
+| 被管进程拉不起来 | 不影响守护进程；状态可查；关键服务按 §4.6 进入安全模式 |
+| 配置或代际里出现未知字段 | 拒绝，不忽略 |
+| 时钟回拨 | 审计时间戳照实记录，序号单调；信封过期判断用单调时钟加启动时的墙钟基准 |
+
+### 4.13 并发、限额与性能预算
+
+| 项 | 值 | 性质 |
+|---|---|---|
+| 工作线程 | 2 | 设计 |
+| 同时连接数 | 256，超出直接拒绝 | 设计 |
+| 单连接读超时 | 30 秒（流式执行除外） | 设计 |
+| 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20 | 设计 |
+| 空闲常驻内存 | ≤ 50 MB（含网关） | 目标值 |
+| 空闲 CPU | 无轮询；仅定时器与事件驱动 | 设计 |
+| 启动到控制接口可用 | ≤ 1 秒（不含被管进程） | 目标值 |
+
+v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为起点参考，Linux 上需重测。
+
+### 4.14 安全考量
+
+- 守护进程不是 root；系统里唯一常驻的 root 进程是特权助手，它不解析任何来自 harness 的内容。
+- 控制 socket 的权限是 0666，安全性完全来自对端凭据与端点表，所以 §4.4 的判定顺序和 §4.5 的表各有逐项测试。
+- `tool` 主体能连接但只能读健康、身份、姿态；对它单独限速，防止它用请求洪水拖慢授权判定。
+- 只读接口返回的是脱敏 DTO：不含命令全文、不含文件内容、不含任何密钥名之外的密钥信息（脱敏规则见 T03、F06）。
+- 部署配置、内置规则、可执行文件都在只读位置，守护进程启动时检查它们不可被非 root 写。
+
+### 4.15 平台差异
+
+| 平台 | 差异 |
+|---|---|
+| Linux 容器 | `andromeda-init` 做 PID 1 |
+| Linux VM | systemd 启动特权助手与 `andromedad` 两个单元（T12）；不使用 `andromeda-init` |
+| FreeBSD | rc.d 启动；路径前缀不同（T15）；对端凭据接口不同但 tokio 的封装一致 |
+| macOS guest | 即 Linux VM，另开 vsock 宿主通道 |
+| Android | 单 UID，无对端凭据区分，用令牌；由应用的前台服务启动（T16） |
+
+## 5. 配置项汇总
+
+见 §4.2。除部署配置外，守护进程不读取任何环境变量来改变安全相关行为；`ANDROMEDA_LOG` 只影响日志级别。
+
+## 6. 测试计划
+
+| 类别 | 内容 |
+|---|---|
+| 单元 | `identify` 的判定表逐行；“工具账户在操作员组里”仍识别为 `Tool`；取不到凭据即拒绝 |
+| 单元 | 端点表与 00 §4.3 逐项一致；不存在未带主体列表的路由 |
+| 单元 | 监督器状态机：用假的特权助手驱动启动、就绪超时、退出、退避、崩溃循环、安全模式 |
+| 单元 | 调度器：假时钟下的 cron 与 `every`、抖动、跳过、紧急停止 |
+| 单元 | 确认代理：摘要不符、重复决定、过期、超过上限、重启后恢复 |
+| Golden | 启动失败的每一种说明文案；`whoami`、停止与恢复的响应体 |
+| 集成（容器内，需要多 UID） | 分别以 root、`lisa`、`agent`、陌生 UID 连接，验证每个端点的 200 / 403 / 401；紧急停止后各端点的行为 |
+| 集成 | 启动序列每一步的失败注入：配置权限过宽、状态卷权限过宽、已有实例、迁移失败、特权助手缺失 |
+| 对抗 | `agent` 身份调用批准、密钥、回滚端点全部 403；用大量 GET 洪水时授权判定延迟不超预算 |
+
+对应验收门：G-S1（工具进程够不到确认接口）、G-C2（故障下可恢复）、G-A1（足迹）。
+
+## 7. 工作分解
+
+| 编号 | 内容 | 依赖 | 里程碑 | 估时 |
+|---|---|---|---|---|
+| T04-1 | crate 改名与骨架；部署配置解析与校验；`--check` | T18 | M1 | 2 人日 |
+| T04-2 | UNIX socket 监听、对端凭据、`identify` | T01-2 | M1 | 2 人日 |
+| T04-3 | 端点表、访问控制中间件、限速、请求体限制 | T04-2 | M1 | 3 人日 |
+| T04-4 | 启动与关闭序列、单实例锁、可读的失败说明 | T03、T07、T08 的最小接口 | M1 | 3 人日 |
+| T04-5 | 把 `/v1/tasks` 挂到新端点表上，保持 wire 不变 | T04-3 | M1 | 1 人日 |
+| T04-6 | 监督器：状态机、退避、日志采集、就绪探测 | T06 的派生协议 | M1 | 5 人日 |
+| T04-7 | `andromeda-init` | T06 的启动器 | M1 | 3 人日 |
+| T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
+| T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
+| T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
+| T04-11 | 代际激活后的重载对接 | T08 | M2 | 2 人日 |
+| T04-12 | 安全模式 | T04-6、T08 | M2 | 2 人日 |
+| T04-13 | 只读接口与脱敏 DTO | T04-3 | M3 | 2 人日 |
+| T04-14 | vsock 宿主通道 | T14 的协议 | M3 | 3 人日 |
+| T04-15 | 令牌式主体识别（Android） | T16 | M4 | 2 人日 |
+
+## 8. 完成定义
+
+- 在容器里以四种身份连接，端点表中每一项的允许与拒绝都与 00 §4.3 一致（集成测试覆盖）；
+- 启动序列每一步都有失败注入测试，且失败说明可读；
+- 杀掉 LISA 后它按退避被拉起；制造崩溃循环后进入安全模式；
+- 紧急停止后 `agent` 身份的进程全部消失，恢复后服务回来；
+- 空闲时无周期性唤醒之外的 CPU 占用，常驻内存在预算内（M0 校准后的值）；
+- 不含 `unsafe`，clippy 无告警。
+
+## 9. 未决问题
+
+1. 操作员组成员关系变化后的生效延迟（目前缓存 60 秒）是否可接受，还是每次连接都查。
+2. 审计写入失败时是否应当主动触发紧急停止，而不仅是拒绝新操作。
+3. vsock 监听用哪个 crate，以及在 guest 内如何可靠地区分“来自宿主”的连接。
+4. `andromeda-init` 在 `andromedad` 连续失败后“保持容器存活”与编排平台的健康检查如何配合：倾向让健康检查失败，但进程不退出。
+5. 是否需要一个只面向 `harness` 的 socket 来减轻 0666 控制 socket 的暴露面。目前判断不需要：对端凭据已经足够，多一个 socket 多一处配置出错的可能。

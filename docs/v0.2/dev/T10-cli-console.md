@@ -1,0 +1,856 @@
+# T10 · CLI 与 console（`andromeda-cli`）
+
+> 所属：技术模块。里程碑：M1（传输层、setup、keys、doctor、gate、exec、task、审计查询、紧急停止），
+> M2（approvals、console、gen、change、rescue、state、补全），M3（G-F2 清单核对）。
+> 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)、[目标架构 §8.4、§9.2](../02-target-architecture.md)。
+> 相关：[T04](./T04-daemon.md)、[T08](./T08-harness-capability-store.md)、[F04](./F04-approvals.md)、[F06](./F06-audit-observability.md)、[F07](./F07-recovery-update.md)。
+>
+> 陈述分级：带文件路径的是**现状**；标“目标值”“待核实”的按 [00 §9.3](./00-conventions.md)；其余都是**设计**。
+> 示例输出里的数字、ID、耗时都是示意，不是测量结果。
+
+## 1. 目的与范围
+
+`andromeda` 是人控面的主入口，也是 LISA 侧钩子与 MCP 服务器的可执行载体。本文规定：
+
+- 完整命令树：语法、参数、退出码、人读输出与 `--json` 输出；
+- 传输层：在 UNIX socket 上说 HTTP/1.1，由现有的手写客户端扩展而来，不引入 HTTP crate；
+- 主体错误怎样向用户解释；
+- console TUI：各屏布局、按键、刷新模型、crate 选型；
+- rescue：`andromedad` 不可用时还能做什么、怎么做；
+- shell 补全、中英文消息目录、golden 输出测试。
+
+不负责：各端点的服务端语义（见所属模块）；`gate` 的钩子协议（[T11](./T11-lisa-integration.md)）；
+MCP 工具集（[T09](./T09-mcp-server.md)）；首次配置的流程设计（[F01](./F01-onboarding-keys.md)）；图形桌面里的 Console 应用（[T13](./T13-desktop-console.md)）。
+
+## 2. 依赖关系
+
+| 方向 | 模块 | 关系 |
+|---|---|---|
+| 依赖 | T01 | 全部线上类型；`--json` 输出即这些类型的序列化结果 |
+| 依赖 | T04 | 控制接口、`whoami`、主体识别、紧急停止、`andromedad --check` |
+| 依赖 | T03、T08 | rescue 直接模式要链接它们的**离线接口**（审计追加、代际回滚，不经守护进程） |
+| 依赖 | T05、T06、T07 | 密钥与探测、执行、姿态的端点 |
+| 依赖 | T09 | `andromeda mcp serve` 调用它的入口函数 |
+| 被依赖 | T11 | LISA 插件调用 `andromeda gate …` 与 `andromeda mcp serve` |
+| 被依赖 | F01–F07 | 各功能的 CLI 形态以本文为准 |
+
+## 3. 现状
+
+| 现有内容 | 位置 | v0.2 的处理 |
+|---|---|---|
+| clap derive 的三组命令 `task`、`hardware`、`migration`；全局参数 `--connect`、`--state-dir`、`--auth-token-file` | [`main.rs`](../../../crates/andromeda-cli/src/main.rs) | `task` 保留；另两组移除（§4.6.10） |
+| `resolve_task_target`：两种模式必须二选一，**没有默认** | 同上 | 默认改为连守护进程的 socket；本地 store 模式仍需显式 `--state-dir` |
+| 每条 `task` 命令先在 stderr 打一行目标横幅，stdout 只有 JSON | 同上（`target_banner`） | 推广为全局规则 |
+| `main` 打印错误的 `Display` 并沿 `source()` 链逐层输出；退出码只有 0 / 1，`hardware check` 另用 2、3 | 同上 | 沿用打印方式；退出码扩展（§4.4） |
+| 阻塞式 HTTP/1.1 客户端，只用 `std::net::TcpStream`：`Connection: close`、读到 EOF、支持 `Content-Length` 与 chunked、响应上限 64 MiB | [`taskd.rs`](../../../crates/andromeda-cli/src/taskd.rs) | 解析代码原样复用，连接层换成可插拔（§4.2） |
+| `Endpoint::parse` 只接受回环地址；令牌只从文件读，没有接受令牌值的参数或环境变量 | 同上 | 只在 TCP 兼容模式里保留 |
+| `validate_path` 拒绝可夹带第二个请求行的路径 | 同上 | 沿用，另加查询串编码 |
+| `ClientError` 的每个变体都写成“操作员该做什么” | 同上 | 沿用这一风格，按主体模型重写文案 |
+| 测试用真实的 taskd 路由和真实回环 socket，而不是桩 | 同上（`tests::Daemon`） | 沿用：对真实的 `andromedad` 路由和真实 UNIX socket 测 |
+| 不依赖任何 HTTP 客户端 crate，理由写在清单注释里 | [`Cargo.toml`](../../../crates/andromeda-cli/Cargo.toml) | 继续（[00 §8](./00-conventions.md)） |
+| release 二进制 2.8 MB（macOS arm64 实测，见 [README 证据基线](../README.md)） | — | 加入 TUI 后需重测（§4.11） |
+
+## 4. 设计
+
+### 4.1 源码布局
+
+```text
+crates/andromeda-cli/src/
+├── main.rs            解析 → 分发 → 退出码
+├── cli.rs             clap 定义（全部子命令）
+├── client/
+│   ├── mod.rs         Client、Transport、Method
+│   ├── http.rs        由 taskd.rs 移入：状态行、响应头、Content-Length、chunked
+│   ├── stream.rs      增量读取：NDJSON 行迭代器
+│   └── error.rs       ClientError 及其文案
+├── output.rs          人读 / JSON 渲染、表格、不可信文本转义
+├── messages/          mod.rs（Msg 枚举）、zh.rs、en.rs
+├── cmd/               每组命令一个文件
+├── console/           app.rs、poll.rs、keys.rs、tabs/*.rs
+└── rescue/            mod.rs、direct.rs、online.rs
+```
+
+### 4.2 传输层
+
+```rust
+pub(crate) enum Transport {
+    /// 默认。不带任何凭据：主体由内核从对端凭据得出（T04 §4.4）。
+    Unix { path: PathBuf },
+    /// 仅用于部署配置显式开启的 v0.1 TCP 兼容监听，以及 Android 的令牌模式（T16）。
+    Tcp { endpoint: Endpoint, token: String, token_path: PathBuf },
+}
+
+pub(crate) enum Method { Get, Post, Put, Delete }
+
+impl Client {
+    pub fn send(&self, m: Method, path: &str, body: Option<&impl Serialize>) -> Result<Value, ClientError>;
+    /// 长轮询：读超时放宽到 wait + 5 秒。wait 上限 25 秒（守护进程单连接读超时为 30 秒）。
+    pub fn long_poll(&self, path: &str, wait: Duration) -> Result<Value, ClientError>;
+    /// 流式：边读边解 chunked，逐行产出 JSON。用于 /v2/exec 与审计导出。
+    pub fn stream(&self, m: Method, path: &str, body: Option<&impl Serialize>) -> Result<NdjsonStream, ClientError>;
+}
+```
+
+发出的请求（UNIX socket 上）：
+
+```text
+POST /v2/approvals/0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11/decide HTTP/1.1
+Host: localhost
+User-Agent: andromeda-cli/0.2.0
+Accept: application/json
+Content-Type: application/json
+Content-Length: 118
+Connection: close
+
+{"decision":"approve","digest":"9f2c…","scope":"once","surface":"cli"}
+```
+
+相对 `taskd.rs` 的改动：
+
+| 项 | v0.1（现状） | v0.2 |
+|---|---|---|
+| 连接 | `TcpStream::connect_timeout` | `std::os::unix::net::UnixStream::connect`；标准库没有带超时的版本，所以在工作线程里连接，主线程 `recv_timeout` 5 秒 |
+| 鉴权头 | `Authorization: Bearer` | UNIX socket 上**不发**；TCP 模式照旧 |
+| `Host` | 回环 authority | 固定 `localhost` |
+| 方法 | GET、POST | 加 PUT、DELETE |
+| 读取 | `read_to_end`，上限 64 MiB | 普通请求不变；流式用 `BufReader` 增量解析 |
+| 响应头 | 只看状态行与长度 | 另核对 `X-Andromeda-API-Version: 2`，不符时报“CLI 与守护进程版本不匹配”并列出两边版本 |
+| 查询串 | 无 | `encode_query`：对值做百分号编码后再过 `validate_path` |
+| 超时 | 连接 10 秒，读写 30 秒 | 连接 5 秒；读写 30 秒；长轮询 wait + 5 秒；流式 120 秒无数据即断开 |
+| 每次调用 | 一条连接 | 不变。不做连接复用：对端凭据按连接取，短连接让每个请求的身份都是当下的 |
+
+socket 路径的决定顺序：`--socket` → `ANDROMEDA_SOCKET` → `/run/andromeda/andromedad.sock`。
+`--viewer` 模式连同目录下的 `viewer.sock`。路径不存在时不回退到任何 TCP 地址。
+
+### 4.3 主体错误的解释
+
+CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时用本地的 UID 与组信息代替），
+把“你被识别成了谁、这条命令要谁、怎么办”拼成一条说明。文案模板：
+
+| 情况 | 退出码 | 说明（中文目录；英文目录逐条对应） |
+|---|---|---|
+| socket 不存在 | 3 | `找不到控制接口 /run/andromeda/andromedad.sock：andromedad 没有运行，或 ANDROMEDA_SOCKET 指错了位置。先运行 andromeda doctor；守护进程起不来时用 sudo andromeda rescue。` |
+| 连接被拒绝 | 3 | `socket 文件还在，但没有进程在监听：andromedad 已经退出。查看 /var/lib/andromeda/logs/andromedad.log，或运行 sudo andromeda rescue。` |
+| 401 `principal_unknown` | 4 | `andromedad 不认识当前身份：uid=1002(alice) 不是 root，也不在 andromeda-operators 组里。让管理员执行 usermod -aG andromeda-operators alice 后重新登录，或用 sudo 运行本命令。` |
+| 403，被识别为 `tool` | 4 | `这条命令需要操作员。当前进程被识别为 tool（uid=1000 agent）——这是 agent 的工作身份，按设计不能批准、录入密钥、回滚或停止系统。请在独立的终端、SSH 会话或容器 exec 里以操作员身份运行。` |
+| 403，被识别为 `harness` | 4 | `这条命令需要操作员。当前进程被识别为 harness（uid=951 lisa）。LISA 及其子进程可以提出变更、查询自己会话的记录，但不能做决定。` |
+| 403，被识别为 `operator` | 4 | `操作员不能调用这个端点（它只属于 harness）。` 只会出现在 `gate` 被人手工运行时 |
+| 403 `ring0_immutable` | 5 | `这项修改触及信任内核本身，不能通过变更管线完成；它只随版本发布更新。` |
+| 503 `stopped` | 9 | `系统处于紧急停止状态（自 15:04:05Z，由 operator 触发）。恢复：andromeda resume。` |
+
+### 4.4 全局约定
+
+**全局参数**
+
+| 参数 | 环境变量 | 默认 | 说明 |
+|---|---|---|---|
+| `--socket <PATH>` | `ANDROMEDA_SOCKET` | `/run/andromeda/andromedad.sock` | 控制接口 |
+| `--json` | — | 关 | stdout 输出 JSON |
+| `--lang <zh\|en>` | `LC_ALL` → `LC_MESSAGES` → `LANG` | `en` | 人读文本的语言；值以 `zh` 开头取中文 |
+| `--color <auto\|always\|never>` | `NO_COLOR` | `auto` | — |
+| `-q`, `--quiet` | — | 关 | 不打提示行；错误照常输出 |
+| `--yes` | — | 关 | 跳过“继续吗”一类提问。**对批准无效**（§4.6.3） |
+| `--connect`、`--state-dir`、`--auth-token-file` | v0.1 的三个变量 | — | 只对 `task` 有意义 |
+
+**输出规则**
+
+1. stdout 只有数据。横幅、进度、提示、警告、错误全部走 stderr。
+2. `--json`：只对应一个端点的命令，stdout 就是该端点的响应体（pretty 格式），CLI 不另造形状；
+   组合型命令（`doctor`、`rescue status`）的形状在本文给出。流式命令输出 NDJSON。
+3. `--json` 下出错：stdout 为空，stderr 最后一行是 `{"error":"forbidden","message":"…","exit_code":4}`。
+4. 人读表格：非 TTY 时不着色、不截断；TTY 时按终端宽度截断最后一列并以 `…` 结尾。中文按显示宽度对齐。
+5. 时间：人读用 `YYYY-MM-DD HH:MM UTC`；JSON 用 RFC 3339。
+6. ID：人读显示前 8 位，输入接受不少于 8 位的唯一前缀；**非交互地改变状态时必须给完整 ID**。
+7. 一切来自 harness 或模型的文本（摘要、命令行、差异、路径）先过 `output::sanitize`：
+   C0/C1 控制字符、ESC、双向控制符（U+202A–202E、U+2066–2069）、零宽字符显示成 `\x1b`、`\u{202e}` 这样的可见转义。
+8. 密钥值只从 TTY（关闭回显）或 stdin 读入，永远不出现在参数、环境变量与输出里。
+
+**退出码**
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 运行失败：I/O、响应无法解析、版本不匹配、500 `internal_error` |
+| 2 | 用法错误（clap 的默认值）。`gate pre` 的“阻断”也是 2：解析失败必须等同于阻断 |
+| 3 | 连不上 `andromedad` |
+| 4 | 主体无权：401、403 `forbidden` |
+| 5 | 被策略拒绝或需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期 |
+| 6 | 冲突：409 的各个码 |
+| 7 | 不存在：404 |
+| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败 |
+| 9 | 系统处于紧急停止，或预算用尽（429） |
+| — | `exec` 透传子进程退出码；自身的失败用 125（连接或内部）、126（被拒绝）、127（程序不存在）、128+n（被信号 n 终止） |
+
+### 4.5 命令树与端点对照
+
+这张表同时是验收门 G-F2 的核对清单：[00 §4.3](./00-conventions.md) 里操作员可调用的每个端点都要在这里出现。
+
+| 命令 | 端点 | 最低主体 | 里程碑 |
+|---|---|---|---|
+| `setup` | `/v2/posture`、`/v2/models/providers`、`PUT /v2/secrets/{name}`、`/v2/models/probe`、`/v2/changes` | operator | M1 |
+| `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe` | operator | M1 |
+| `doctor` | `/v2/health`、`/v2/whoami`、`/v2/posture`、`/v2/services`、`/v2/models/providers` | 任意（内容随主体缩减） | M1 |
+| `whoami` | `GET /v2/whoami` | 任意 | M1 |
+| `console` | 下列各项的只读端点 + 决定类端点 | operator（`--viewer`：任意） | M2 |
+| `approvals list\|show\|approve\|deny` | `GET /v2/approvals`、`GET /v2/approvals/{id}`、`POST …/decide` | operator | M2 |
+| `gen list\|show\|diff\|rollback\|pin\|unpin\|mark-good` | `/v2/generations…` | 读：operator、harness；写：operator | M2 |
+| `harness describe` | `GET /v2/harness` | operator、harness | M1 |
+| `change list\|show\|withdraw\|propose\|preview\|apply` | `/v2/changes…` | operator | M2 |
+| `usage` | `GET /v2/usage` | operator | M1 |
+| `audit tail\|query\|verify\|export` | `GET /v2/audit`、`POST /v2/audit/export` | operator | M1（tail、query）、M2 |
+| `services list\|restart` | `GET /v2/services`、`POST /v2/services/{name}/restart` | operator | M1 |
+| `stop`、`resume` | `POST /v2/stop-all`、`POST /v2/resume` | operator | M1 |
+| `session show\|close` | `GET /v2/sessions/{id}`、`POST /v2/sessions/{id}/close` | operator | M2 |
+| `exec` | `POST /v2/exec`、`POST /v2/exec/{id}/signal` | operator | M1 |
+| `state export\|import` | 无（离线，直接读写状态卷） | root | M2 |
+| `rescue …` | 在线模式同上各端点；直接模式无 | root | M2 |
+| `gate pre\|post\|prompt` | `/v2/sessions/{id}/authorize`、`/outcomes`、`/taint`、`POST /v2/sessions` | harness | M1 |
+| `mcp serve` | 由 T09 决定 | harness | M1 |
+| `task …` | `/v1/tasks…` | operator、harness | M1 |
+| `completions <shell>`、`version` | 无 | 任意 | M2 |
+
+`session` 与 `change propose|preview|apply` 不在目标架构 §9.2 的命令表里，是为满足 G-F2 补上的。
+
+### 4.6 命令详解
+
+#### 4.6.1 `setup` 与 `keys`
+
+```text
+andromeda setup [--non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]]
+andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe]
+andromeda keys list
+andromeda keys rm <SECRET_NAME>
+andromeda keys test [<PROVIDER>]
+```
+
+- 密钥名默认取 `<服务商 ID 中的 - 换成 _>_api_key`，例如 `openrouter_api_key`。
+- 交互式读入时关闭终端回显。实现用 `rustix::termios`（安全接口；`rustix` 已在锁文件里，是现有依赖的传递依赖）。
+- `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
+- 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
+
+```console
+$ andromeda keys add anthropic
+Anthropic API key（输入不回显）:
+已保存为 anthropic_api_key。正在探测 anthropic … 通过（HTTP 200，212 ms）
+
+$ andromeda keys add openrouter --stdin < /run/secrets/openrouter
+
+$ andromeda keys list
+名称                 服务商       录入时间               最近探测
+anthropic_api_key    anthropic    2026-12-03 15:02 UTC   通过
+openrouter_api_key   openrouter   2026-12-03 15:03 UTC   失败：HTTP 401
+共 2 个。密钥的值在任何地方都不会显示。
+
+$ andromeda keys test openrouter ; echo $?
+openrouter ✘ 鉴权失败（HTTP 401）：key 无效或已撤销。重新录入：andromeda keys add openrouter
+8
+```
+
+#### 4.6.2 `doctor` 与 `whoami`
+
+```text
+andromeda doctor [--footprint] [--probe] [--strict]
+andromeda whoami
+```
+
+`doctor` 是排查的第一入口。姿态部分的内容由 [T07](./T07-env-posture.md) 定义，足迹自检与排查手册见 [F06](./F06-audit-observability.md)。
+
+```console
+$ andromeda doctor
+Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile cli
+身份       operator（uid 1001 alice，经组 andromeda-operators）
+姿态       disposable · 边界 container · 主体分离 full · 出网控制 enforced
+沙箱       linux-landlock：landlock(abi 4)、seccomp、uid_separation、no_new_privs、rlimits
+限额       CPU 2000m · 内存 6.0 GiB
+代际       17（最近已知良好 15）
+服务       lisa ready · gateway ready · spawner ready
+模型       anthropic ✔ · openrouter ✘ HTTP 401
+待确认     2 项
+紧急停止   未启用 · 安全模式 否
+
+检查 9 项：8 通过，1 警告，0 失败
+  ! 服务商 openrouter 探测失败。运行 andromeda keys test openrouter
+```
+
+- 退出码：全部通过或只有警告为 0；有失败项为 8；`--strict` 把警告也算失败。
+- 连不上守护进程时仍然输出本地能查到的内容（socket 是否存在、当前 UID 与组、二进制版本、状态卷 `VERSION`），
+  若当前是 root 再运行 `/usr/bin/andromedad --check`（T04 §4.2）并转述结果，退出码 3。
+- `--probe` 输出 T07 的环境探测原始报告，取代 v0.1 的 `hardware probe`。
+- `--json` 的形状：`{"cli_version","health":{…},"whoami":{…},"posture":{…},"services":{…},"providers":[…],"checks":[{"name","status","message"}]}`，
+  其中各子对象就是对应端点的响应体。
+
+```console
+$ andromeda whoami
+operator（uid 1001，监听口 control）
+```
+
+#### 4.6.3 `approvals`
+
+```text
+andromeda approvals list [--state pending|approved|denied|expired|cancelled|all] [--session <ID>] [--watch]
+andromeda approvals show <ID>
+andromeda approvals approve <ID> [--scope once|session] [--digest <HEX64>]
+andromeda approvals deny <ID> [--reason <TEXT>] [--digest <HEX64>]
+```
+
+对象、状态机与请求体见 [F04](./F04-approvals.md)。CLI 侧的规则：
+
+- **交互式批准**：先打印与 `show` 相同的详情，再要求输入一个 4 位确认码（CLI 本地从 `/dev/urandom` 取，字符集去掉易混字符）。
+  确认码的作用是让“终端应答序列”或一次误触无法构成批准（F04 §6.2）。拒绝只需回车确认。
+- **非交互式批准**（stdin 不是 TTY）：必须同时给出完整 ID 和 `--digest`。`--yes` 不能替代 `--digest`。
+- 摘要由 CLI 从 `show` 得到的详情里取出后回传，用户不需要手抄；`--digest` 只在脚本里用。
+- `--watch`：对 `GET /v2/approvals?since_rev=…&wait_seconds=25` 做长轮询，有变化就重绘列表并响铃。
+- 环境里存在 `ANDROMEDA_SESSION` 时，`approve` 直接拒绝运行并说明原因（这是 harness 上下文；内核同样会返回 403）。
+
+```console
+$ andromeda approvals list
+ID        种类    风险  污点  剩余     会话      摘要
+0b6f2c1e  call    L3    是    08:41    7979a783  git push origin main
+5d21aa07  change  L3    否    23:58h   7979a783  新增工具 repo_digest（含可执行内容）
+2 项待确认。详情：andromeda approvals show <ID>
+
+$ andromeda approvals approve 0b6f2c1e --scope once
+待确认事项 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11            状态 pending · 剩余 08:41
+种类 call · 风险 L3 · 会话 7979a783（interactive）· 代际 17
+污点 是 —— web https://example.com/post（15:01:12Z）
+
+harness 自述（不可信）  git push origin main
+内核解析出的动作
+  1  execute   /usr/bin/git push origin main
+               cwd /workspace/repo · env minimal · network allowlist · 限时 120 s
+  2  network   github.com:443
+需要确认的原因  needs_confirmation：出网目标 github.com:443 不在白名单内
+可选范围        once | session（本会话内允许访问 github.com:443）
+摘要            sha256 9f2c41d7a0e35b1c…b7e1
+
+该会话读入过不可信内容。输入确认码 K7Q2 批准，直接回车取消: K7Q2
+已批准（once）。审计序号 48231。
+```
+
+#### 4.6.4 `gen`、`harness`、`change`
+
+```text
+andromeda gen list [--limit <N>]
+andromeda gen show <N>
+andromeda gen diff <A> <B>
+andromeda gen rollback (<N> | --previous | --last-good)
+andromeda gen pin <N> | unpin <N> | mark-good [<N>]
+andromeda harness describe [--component <NAME>]
+andromeda change list [--state <STATE>]
+andromeda change show <ID> [--diff]
+andromeda change withdraw <ID>
+andromeda change propose --from <DIR> --title <TEXT>
+andromeda change preview <ID>
+andromeda change apply <ID>
+```
+
+端点与语义见 [T08](./T08-harness-capability-store.md)。回滚会生成一个新代际，代际号不回退（T08 §4.10）。
+`change propose --from` 的目录结构与脚手架一致，CLI 把它与当前代际的差异编成 `operations`；
+`change apply` 把 `show` 得到的摘要作为 `expected_digest` 回传。
+
+```console
+$ andromeda gen list
+  代际  时间                   来源                         验证   标记
+* 17    2026-12-03 15:20 UTC   change 5d21aa07（harness）   通过   待复核
+  16    2026-12-03 11:02 UTC   change 91c04e2b（operator）  通过   已固定
+  15    2026-12-02 09:14 UTC   change 3e7a10fd（harness）   通过   良好
+  14    2026-12-02 09:10 UTC   rollback → 12                通过
+
+$ andromeda gen rollback --last-good
+将生成代际 18，内容等于代际 15：移除 1 个工具（repo_digest），还原 1 个策略文件；会重启 lisa。
+继续？[y/N] y
+已激活代际 18。验证：lisa.health 通过。审计序号 48240。
+
+$ andromeda harness describe --component tools
+部件    名称          环      域          自代际   来源     说明
+tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓库的结构与最近改动
+```
+
+“待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
+
+#### 4.6.5 `usage` 与 `audit`
+
+```text
+andromeda usage [--by provider|model|session|day] [--since <TIME>] [--session <ID>]
+andromeda audit tail [-n <N>] [-f]
+andromeda audit query [--since <TIME>] [--until <TIME>] [--kind <GLOB>]… [--principal <P>]
+                      [--session <ID>] [--call <ID>] [--change <ID>] [--generation <N>]
+                      [--after-seq <N>] [--limit <N>] [--reverse]
+andromeda audit verify [--from-seq <N>] [--to-seq <N>] [--file <PATH>]
+andromeda audit export <PATH|-> [--format ndjson|csv] [--since <TIME>] [--until <TIME>] [--kind <GLOB>]…
+```
+
+`usage` 的字段见 [F05](./F05-budgets-usage.md) 与 T05。审计的过滤项、校验算法、导出格式、脱敏规则见 [F06](./F06-audit-observability.md)。
+`<TIME>` 接受 RFC 3339 或相对值 `15m`、`2h`、`3d`。
+
+```console
+$ andromeda audit tail -n 4
+48236  15:21:07Z  harness   call.authorized   7979a783  execute: cargo test → allow
+48237  15:21:07Z  kernel    exec.started      7979a783  cargo test
+48238  15:21:39Z  kernel    exec.finished     7979a783  cargo test（exit 0，32.1 s）
+48239  15:21:39Z  harness   call.outcome      7979a783  bash：成功
+
+$ andromeda audit verify
+审计链：48,239 条（seq 1 → 48239），3 个分段
+  ✔ 序号连续   ✔ 哈希链完整   ✔ 链尾与守护进程一致
+通过
+```
+
+#### 4.6.6 `services`、`stop`、`resume`、`session`
+
+```text
+andromeda services list
+andromeda services restart <NAME>
+andromeda stop [--reason <TEXT>]
+andromeda resume
+andromeda session show <ID>
+andromeda session close <ID>
+```
+
+```console
+$ andromeda services list
+名称     账户      状态     PID   已运行   窗口内重启   内存
+lisa     harness   ready    412   2h13m    0            212 MiB
+共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
+
+$ andromeda stop --reason "可疑的外发请求"
+紧急停止已启用（15:04:05Z）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+待确认事项在停止期间只能拒绝。恢复：andromeda resume
+```
+
+`stop` 不提问：它必须一条命令立即生效。`resume` 要求输入确认码。语义见 [F07 §3.9](./F07-recovery-update.md)。
+
+#### 4.6.7 `exec`
+
+```text
+andromeda exec [--cwd <DIR>] [--env <K=V>]… [--network none|gateway_only|allowlist|full]
+               [--timeout <SECONDS>] [--profile <NAME>] -- <PROGRAM> [ARGS…]
+```
+
+以 `agent` 身份经执行器运行一条命令，子进程的 stdout、stderr 原样透传，退出码透传（§4.4）。
+请求体与 NDJSON 事件的定义在 [T06](./T06-executor.md)。`--json` 时把事件流原样输出。
+按下 Ctrl-C 时 CLI 发 `POST /v2/exec/{id}/signal`，第二次 Ctrl-C 发 KILL。v0.2 不转发 stdin。
+
+#### 4.6.8 `gate` 与 `mcp serve`
+
+```text
+andromeda gate pre    [--session <ID>] [--wait-seconds <N>]    # PreToolUse
+andromeda gate post   [--session <ID>]                          # PostToolUse
+andromeda gate prompt [--session <ID>]                          # 提示提交时（会话建立、污点标记）
+andromeda mcp serve                                             # stdio 上的 MCP 服务器
+```
+
+这三条 `gate` 命令是 LISA 钩子的入口。stdin 的 JSON 形状、到 `CallRequest` 的映射、stdout 的内容都在 [T11](./T11-lisa-integration.md)；
+本文只规定外壳行为：
+
+| 项 | 规定 |
+|---|---|
+| 会话 | `--session` 缺省取 `ANDROMEDA_SESSION`；两者都没有即失败 |
+| `pre` 的退出码 | 0 放行；2 阻断。**任何错误都按阻断处理**：连不上、响应不可解析、超时、用法错误 |
+| `pre` 遇到 `ask` | 按 F04 §4.1 等待批准：对 `GET /v2/approvals/{id}?wait_seconds=25` 循环，直到有结果或到达 `--wait-seconds`（缺省等到事项过期） |
+| stderr | 阻断时写一段给模型看的原因：原因码、说明、待确认事项的 ID 与“去哪里批准” |
+| `post` | 上报失败时退出 1 并写 stderr，不静默吞掉 |
+| 日志 | 不向 stdout 写任何非协议内容 |
+
+`mcp serve` 只做一件事：调用 T09 提供的阻塞式入口，把 stdin/stdout 交给它。日志走 stderr。
+
+#### 4.6.9 `state export` 与 `state import`
+
+```text
+andromeda state export <PATH|-> [--include workspace] [--include sessions] [--no-audit]
+andromeda state import <PATH|->
+```
+
+两条命令都**离线**运行：要求 root，并且能取得状态卷的单实例锁 `kernel/.lock`（即 `andromedad` 没在运行）。
+格式、包含与排除的内容、导入后的行为见 [F07 §5.3](./F07-recovery-update.md)。密钥在 v0.2 里永不导出。
+
+```console
+# andromeda state export /backup/andromeda-2026-12-03.tar
+andromedad 未运行，已取得状态卷锁。
+导出：代际 17 个（当前 17）· 审计 48,240 条 · LISA 配置、技能与记忆
+不含：密钥、内核签名密钥、会话、待确认事项、工作区、日志
+已写入 /backup/andromeda-2026-12-03.tar，sha256 4be1…9c
+```
+
+#### 4.6.10 `task` 与被移除的命令
+
+`task` 的六条子命令（`create-inspection`、`list`、`show`、`evaluate`、`record-outcome`、`transition`）原样保留，
+对应同一个 socket 上的 `/v1/tasks…`。变化只有目标的选择：
+
+| 给出的参数 | v0.1（现状） | v0.2 |
+|---|---|---|
+| 都没给 | 报错，要求二选一 | 连 `andromedad` 的 UNIX socket |
+| `--state-dir` | 进程内打开本地 store | 不变（开发用途） |
+| `--connect <URL>` | 回环 TCP + 令牌文件 | 不变，但只有部署配置开启了 `legacy_tasks_tcp` 才连得上 |
+
+v0.1 “没有默认”的规则是为了防止 CLI 悄悄打开一个不是守护进程那份的 store；v0.2 的默认就是守护进程，这个顾虑不再成立。
+stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪个主体。
+
+| v0.1 命令 | v0.2 | 原因 |
+|---|---|---|
+| `hardware probe` | 移除，由 `doctor --probe` 接替 | 探测部分演进为环境探测（[路线图 §2.2](../04-roadmap.md)、T07） |
+| `hardware diagnose` | 移除 | 驱动绑定诊断只对实体机桌面有意义 |
+| `hardware check`、`keygen`、`sign` | 移除 | HCM 分级与认证归档（[路线图 §2.1](../04-roadmap.md)） |
+| `migration scan` | 移除 | `andromeda-migration` 归档 |
+
+被移除的命令在 v0.2.x 里保留隐藏的占位：运行时打印“该命令已随桌面路线归档，见 `legacy/desktop` 分支”，退出码 2。v0.3 删除占位。
+
+#### 4.6.11 `completions` 与 `version`
+
+`andromeda completions bash|zsh|fish` 把补全脚本写到 stdout，用 `clap_complete` 生成（新依赖，MIT 或 Apache-2.0）。
+镜像构建时生成并安装到各 shell 的标准目录（T12）。只补全子命令与参数，不做 ID 的动态补全。
+`andromeda version [--json]` 输出 CLI 版本、构建提交、目标三元组；连得上时附带守护进程版本。
+
+### 4.7 console TUI
+
+#### 运行条件
+
+- 启动时调用 `GET /v2/whoami`，**不是 `operator` 就不启动**，并按 §4.3 说明原因。
+- stdin 与 stdout 必须是 TTY；`TERM=dumb` 时拒绝。
+- 环境里有 `ANDROMEDA_SESSION`，或进程祖先链里出现 `lisa`、`agent` 身份的进程（Linux 上读 `/proc/<pid>/status`），
+  拒绝启动并提示“这是 agent 的工作环境，不要在这里做批准”。内核一侧的对应检查见 F04 §6.2。
+- `andromeda console --viewer`：连 `viewer.sock`，任何身份可用，只有只读的各屏，没有任何决定类按键。
+  这是图形桌面里的终端能看到的形态。
+
+#### crate 选型（提案）
+
+`ratatui` + `crossterm`，都是 MIT。理由：纯 Rust、不需要 terminfo 数据库、Linux 与 FreeBSD 都可用。
+代价：锁文件新增一批包（现状 158 个，两者目前都不在其中），需要过 `cargo deny`；二进制体积会增加，
+目标值是整个 `andromeda` release 二进制不超过 6 MB（现状 2.8 MB 是不含 TUI 的实测）。
+TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平台可以关掉。**不使用鼠标捕获。**
+
+#### 屏幕
+
+顶栏与标签栏在所有屏上相同：
+
+```text
+ Andromeda console · operator alice · 代际 17 · disposable/full/enforced · ● 运行中       15:21:44Z
+ [1 待确认 2]  2 任务   3 审计   4 预算   5 代际   6 服务   7 紧急停止                 ? 帮助  q 退出
+```
+
+**1 待确认（列表）**
+
+```text
+   ID        种类    风险  污点  剩余     会话      摘要
+ ▸ 0b6f2c1e  call    L3    是    08:41    7979a783  git push origin main
+   5d21aa07  change  L3    否    23:58h   7979a783  新增工具 repo_digest（含可执行内容）
+
+ 最近处理
+   a41c9f03  call    L3    否    已拒绝   7979a783  curl -X POST https://hooks.example.net/…   15:02Z
+
+ Enter 详情   d 拒绝   Space 标记   D 拒绝已标记   / 过滤   h 显示已处理
+```
+
+**待确认详情（调用）**
+
+```text
+ 待确认 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11                         pending · 剩余 08:39
+ call · L3 · 会话 7979a783（interactive）· 代际 17
+ 污点  是 —— web https://example.com/post（15:01:12Z）
+ ─────────────────────────────────────────────────────────────────────────────────────────
+ harness 自述（不可信）  git push origin main
+ 内核解析出的动作
+   1  execute  /usr/bin/git push origin main
+               cwd /workspace/repo · env minimal · network allowlist · 限时 120 s
+   2  network  github.com:443
+ 原因   needs_confirmation：出网目标 github.com:443 不在白名单内
+ 范围   once | session（本会话内允许访问 github.com:443）
+ 摘要   sha256 9f2c41d7a0e35b1c6d02f4a98e7730c5521fbd09a6c4e83d17f0b2a45c9db7e1
+ ─────────────────────────────────────────────────────────────── 已到末尾 ─────────────────
+ a 批准一次   s 本会话内允许   d 拒绝   x 原始 JSON   Esc 返回
+```
+
+**待确认详情（变更，带差异）**
+
+```text
+ 待确认 5d21aa07-…                                                   pending · 剩余 23:57h
+ change 3b0e77aa · L3 · 提出者 harness（会话 7979a783）· 基于代际 17
+ 归类   ring2 · 方向 neutral · 可执行 是 · 新增出网 无 · 新增密钥引用 无 · 软件包 无
+ 影响   重启：无    自检：tool.selftest:repo_digest
+ 文件   + andromeda:tools/repo_digest/tool.toml   612 B
+        + andromeda:tools/repo_digest/repo-digest 20.0 KiB  0755  二进制 sha256 77ab…
+ ─────────────────────────────────────────────────────────────────────────────────────────
+ --- /dev/null
+ +++ b/tools/repo_digest/tool.toml
+ @@ -0,0 +1,14 @@
+ +schema = 1
+ +name = "repo_digest"
+ +[requires]
+ +network = []
+ ───────────────────────────────────────────── 第 1–9 行，共 31 行 · PgDn 继续 ──────────────
+ （读到末尾后才能批准）   d 拒绝   Tab 切换文件   Esc 返回
+```
+
+**2 任务**（`GET /v1/tasks` 的摘要）
+
+```text
+   任务      状态                修订  动作  事件  更新时间   意图
+ ▸ 4c1d9e20  running             7     3     12    15:20Z     Inspect /workspace/repo
+   b83f6a11  awaiting_approval   2     1     3     14:02Z     Publish release notes
+ Enter 详情（最近 50 条事件）   c 取消（转 cancelling）
+```
+
+**3 审计**
+
+```text
+ 跟随 ● · 过滤 kind=call.*,approval.*
+ 48236  15:21:07Z  harness   call.authorized     7979a783  execute: cargo test → allow
+ 48231  15:20:52Z  operator  approval.decided    7979a783  0b6f2c1e approve（once）
+ 48229  15:12:11Z  harness   approval.requested  7979a783  0b6f2c1e git push origin main
+ f 跟随开关   / 过滤   Enter 记录详情   g/G 首尾
+```
+
+**4 预算**（`GET /v2/usage`，字段见 F05）
+
+```text
+ 范围          请求        输入 token           输出 token          花费
+ 今日合计      212/2000    1.84M/10M ██░░░░░░   96k/1M █░░░░░░░    $3.12/$20.00
+ 会话 7979a783 41/200      402k/2M   ██░░░░░░   18k/200k █░░░░░░░  —
+ 按服务商：anthropic 198 次 · openrouter 14 次（失败 14）
+```
+
+**5 代际**
+
+```text
+   代际  时间        来源                        验证   标记
+ ▸*17    12-03 15:20 change 5d21aa07（harness）  通过   待复核
+   16    12-03 11:02 change 91c04e2b（operator） 通过   已固定
+   15    12-02 09:14 change 3e7a10fd（harness）  通过   良好
+ Enter 详情   = 与当前对比   R 回滚到此   p 固定/取消   m 标记良好（并清除待复核）
+```
+
+**6 服务**
+
+```text
+   名称    账户     状态     PID   已运行  窗口内重启  内存      最近退出
+ ▸ lisa    harness  ready    412   2h13m   0           212 MiB   13:07Z exit 1
+ 内部：gateway ready 127.0.0.1:7780 · spawner ready · scheduler ready
+ R 重启所选   l 查看日志尾部
+```
+
+**7 紧急停止**
+
+```text
+ 状态：● 运行中
+ 紧急停止会：终止全部 agent 身份的进程；停止 lisa 与常驻服务；模型网关拒绝一切请求；暂停日程。
+ 不会：删除任何数据、回滚代际、撤销已发出的外部请求。停止状态跨重启保持。
+
+ S 立即停止（再按一次 S 确认）        已停止时：U 恢复（输入确认码）
+```
+
+#### 按键
+
+| 范围 | 键 | 作用 |
+|---|---|---|
+| 全局 | `1`–`7`、`Tab`/`Shift-Tab` | 切换标签 |
+| 全局 | `j`/`k`、`↑`/`↓`、`g`/`G`、`PgUp`/`PgDn` | 移动 |
+| 全局 | `Enter`、`Esc` | 进入详情、返回 |
+| 全局 | `r`、`/`、`?`、`q` | 立即刷新、过滤、帮助、退出 |
+| 详情 | `a`、`s`、`d` | 批准一次、本会话内允许、拒绝。`a` 与 `s` 在内容读到末尾之前无效，之后要输入确认码 |
+| 列表 | `Space`、`D` | 标记、批量拒绝。**没有批量批准键**（F04 §3.4） |
+
+#### 刷新模型
+
+| 数据 | 方式 | 周期 |
+|---|---|---|
+| 待确认 | 专用线程长轮询 `GET /v2/approvals?state=pending&since_rev=<n>&wait_seconds=25` | 有变化即返回 |
+| 顶栏（健康、停止状态、待确认数） | `GET /v2/health` | 5 秒 |
+| 当前可见的标签 | 轮询对应端点 | 2 秒 |
+| 审计（标签可见且处于跟随时） | 长轮询 `GET /v2/audit?after_seq=<n>&wait_seconds=25` | 有新记录即返回 |
+| 不可见的标签 | 不请求 | — |
+
+主线程只做输入与绘制；最多三个轮询线程经 `std::sync::mpsc` 把结果送回。不引入异步运行时。
+重绘由事件驱动（数据变化、按键、窗口尺寸变化）；只有待确认屏为了倒计时每秒重绘一次。
+连接中断时顶栏显示“连接中断，重试中”，按 1、2、5、10 秒退避，不自行退出。
+
+### 4.8 rescue
+
+`andromeda rescue` 不依赖 LISA，也不依赖 `andromedad`。它按下面的顺序判断模式：
+
+```text
+1. 不是 root → 只允许 rescue status（经 socket 的只读诊断），其余拒绝，退出码 4
+2. GET /v2/health（2 秒超时）
+   ├─ 有应答 → 在线模式：每一步走端点，相当于把普通命令串成向导
+   └─ 无应答 → 非阻塞地申请 kernel/.lock（T04 启动序列第 3 步的单实例锁）
+        ├─ 拿到 → 直接模式：持锁直到退出。此时 andromedad 若被拉起会因拿不到锁而退出
+        └─ 拿不到 → andromedad 进程还在但不应答：打印 pid 文件里的 PID，提示先停掉它。不提供强行继续的开关
+```
+
+直接模式以 root 直接读写状态卷，因为 `kernel/` 是 `0700 andromeda`。它链接 T03 与 T08 的离线接口，不重新实现存储格式。
+
+```text
+# andromeda rescue
+Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁）
+状态卷 /var/lib/andromeda · schema 2（本程序支持 1–2）· 剩余空间 41.2 GiB
+当前代际 17（未标记良好）· 最近已知良好 15 · 紧急停止 否 · 安全模式 是
+最近一次故障：2026-12-03 15:40:11Z  lisa 在 300 秒内退出 5 次（exit 1）
+
+  1) 查看诊断详情（只读）
+  2) 回滚到最近已知良好代际 15
+  3) 把模型服务商与路由重置为出厂内容（保留密钥）
+  4) 检查并修复状态卷权限
+  5) 校验审计链
+  6) 清除紧急停止标志
+  7) 清除安全模式标记
+  8) 从迁移前备份还原
+  9) 出厂重置…
+  q) 退出并释放锁
+选择:
+```
+
+每一步的非交互形式与两种模式下的做法：
+
+| 命令 | 直接模式 | 在线模式 | 改动状态 |
+|---|---|---|---|
+| `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped`、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
+| `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
+| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用 | 是 |
+| `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对属主与权限，先列出将要做的修改，确认后执行 | 不适用（守护进程在跑说明权限没问题） | 是 |
+| `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
+| `rescue clear-stop` | 删除 `kernel/stopped` | `POST /v2/resume` | 是 |
+| `rescue clear-safe-mode` | 删除安全模式标记（F07 §5.1） | `POST /v2/services/lisa/restart` | 是 |
+| `rescue restore-backup [<NAME>]` | 见 F07 §4.5 | 不适用 | 是 |
+| `rescue factory-reset --level harness\|lisa\|all [--keep-workspace]` | 见 F07 §3.8 | `harness` 级可在线；其余要求先停守护进程 | 是 |
+
+规则：
+
+- 每个会改动状态的步骤开始前，先向审计追加一条 `rescue.invoked`
+  （`principal` 记 `operator`，`data` 为 `{"mode":"direct","action":"rollback","args":{…},"uid":0,"sudo_user":"alice"}`），
+  用 T03 的离线追加接口，保持哈希链连续。审计写不进去时该步骤不执行；`--without-audit` 可强制继续，
+  并把同样的内容写到 `logs/rescue.log`。
+- rescue 从不读取或显示密钥，不删除审计，不修改 `/usr/lib/andromeda` 与 `/etc/andromeda`，不以 `lisa` 或 `agent` 身份启动任何进程。
+- 直接模式不负责拉起 `andromedad`。退出时按环境打印下一步：容器里是“重启容器，或让 `andromeda-init` 重新拉起”，
+  VM 里是 `systemctl start andromedad`。
+
+### 4.9 消息目录
+
+- 人读文本全部来自 `messages::Msg` 枚举。`zh.rs` 与 `en.rs` 各有一个对 `Msg` 的穷尽 `match`，缺一条就编译不过。
+- 不引入 i18n 框架；带参数的消息是带字段的枚举变体，格式化在各语言文件里完成，语序可以不同。
+- 语言选择见 §4.4。**JSON 输出、错误码、审计事件名、命令与参数名不本地化。**
+- 守护进程返回的 `message` 字段是英文；CLI 对 [00 §4.4](./00-conventions.md) 里的每个错误码有自己的本地化说明，把服务端的 `message` 附在后面。
+
+### 4.10 失败路径
+
+| 情况 | 行为 |
+|---|---|
+| 响应不是合法的 HTTP 或 JSON | 退出 1，说明收到了什么（截断到 200 字节并转义） |
+| 响应超过 64 MiB | 退出 1；提示改用带范围的查询 |
+| 长轮询期间守护进程重启 | 当作“无变化”，重新连接 |
+| 流式响应中途断开 | `exec`：退出 125 并说明子进程状态未知，给出 `exec` 的 ID 供审计查询 |
+| 批准时返回 409 `approval_digest_mismatch` | 说明“事项内容已变或已被替换”，重新拉取详情并要求重新确认，不自动重试 |
+| 终端在 TUI 运行中关闭（SIGHUP） | 恢复终端模式后退出；没有进行到一半的写操作，每个决定是一个独立请求 |
+| 确认码输错 | 视为取消，不重试 |
+
+### 4.11 并发、持久化与性能预算
+
+- CLI 不落任何本地状态：没有配置文件、缓存、历史记录。唯一的例外是 rescue 的 `logs/rescue.log`。
+- 除 console 的轮询线程外，全部命令单线程、阻塞。
+
+| 项 | 值 | 性质 |
+|---|---|---|
+| 冷启动到发出第一个请求 | ≤ 20 ms | 目标值 |
+| `gate pre` 在 CLI 一侧增加的延迟（不含守护进程判定） | p99 ≤ 10 ms | 目标值 |
+| release 二进制体积（含 TUI） | ≤ 6 MB | 目标值 |
+| console 常驻内存 / 空闲 CPU | ≤ 20 MB / 单核 1% 以内 | 目标值 |
+
+### 4.12 安全考量
+
+- **CLI 不是安全边界。** 它以调用者身份运行，能做什么完全由内核按对端凭据决定；本文里 CLI 一侧的拒绝都只是为了给出更好的说明。
+- `gate pre` 失败即阻断，没有“连不上就放行”的开关。
+- 密钥不进参数与环境变量；`Client` 的 `Debug` 继续遮蔽令牌（现状做法）。
+- 不可信文本一律转义后显示，防止终端转义序列改写屏幕内容或触发终端应答（F04 §6.2）。
+- 批准必须先展示详情并回传摘要；没有“按 ID 盲批”的路径。
+- rescue 只接受 root，且以单实例锁证明守护进程不在运行，避免两个写者。
+- 操作员的 `PATH` 不应包含工作区目录；`doctor` 检查 `andromeda` 的解析路径是否为 `/usr/bin/andromeda` 并在不是时警告。
+
+### 4.13 平台差异
+
+| 平台 | 差异 |
+|---|---|
+| Linux | 基准 |
+| FreeBSD | 传输层相同；祖先链检查与 `/proc` 相关的部分换成该平台的等价接口（T15） |
+| macOS 宿主 | 随应用安装的 `andromeda` 经宿主通道访问 guest，主体是 `host`；通道在宿主侧的呈现方式由 [T14](./T14-macos-app.md) 决定，本文的 `Transport` 需要随之加一个变体或复用 `Unix` |
+| Android | 单 UID，没有对端凭据：`Unix` 传输加按主体发放的令牌（T16）；rescue 的 root 要求不适用，由应用内入口替代 |
+| Windows | 不支持（[平台 §6](../03-platforms-and-packaging.md)）。整个 crate 以 `cfg(unix)` 为前提 |
+
+## 5. 配置项
+
+CLI 没有配置文件。影响它的只有 §4.4 的全局参数与 [00 §6](./00-conventions.md) 的环境变量
+（`ANDROMEDA_SOCKET`、`ANDROMEDA_HOME`、`ANDROMEDA_SESSION`，以及 `task` 用的 v0.1 变量）。
+语言用标准的 locale 变量决定，不新增 Andromeda 专用变量。
+
+## 6. 测试计划
+
+| 类别 | 内容 |
+|---|---|
+| 传输 | 对真实的 `andromedad` 路由与真实 UNIX socket：四种方法、chunked、长轮询、流式、版本头不符、连接被拒、socket 不存在 |
+| 传输（保留） | `taskd.rs` 现有 16 个测试随代码迁入 `client/`，TCP 模式行为不变 |
+| 解析 | 每条命令的参数解析正反例；被移除的命令给出归档提示 |
+| Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份，存 `tests/golden/<命令>.<语言>.txt`；非 TTY、宽度固定为 100 列、时钟与 ID 固定 |
+| Golden（JSON） | `--json` 输出逐字节等于守护进程的响应体（证明 CLI 没有改写） |
+| 主体说明 | 分别以 root、操作员组成员、`lisa`、`agent`、陌生 UID 运行一条操作员命令，核对退出码与说明文案（容器内，多 UID） |
+| 退出码 | [00 §4.4](./00-conventions.md) 的每个错误码映射到 §4.4 的退出码，表驱动 |
+| 转义 | 摘要、命令行、差异里放入 ESC 序列、双向控制符、零宽字符，输出里只出现可见转义 |
+| 对抗 | 非交互批准缺 `--digest` 被拒；`--yes` 不能替代；带 `ANDROMEDA_SESSION` 时 `approve` 拒绝运行；`gate pre` 在各种故障下都以 2 退出 |
+| console | 用 ratatui 的测试后端对每一屏做快照；状态机测试：详情未读到末尾时 `a` 无效；确认码错误即取消 |
+| rescue | 在临时状态卷上：模式判定三条分支；每个步骤的前后状态；`rescue.invoked` 被追加且哈希链仍通过校验；守护进程持锁时直接模式拒绝 |
+| G-F2 | 一条测试持有 00 §4.3 中操作员可调用端点的清单，断言每一项都被某条命令使用 |
+| 消息目录 | 两种语言对 `Msg` 的覆盖由编译器保证；另有测试断言没有绕过目录的硬编码人读字符串（对 `println!`、`eprintln!` 的调用点做白名单） |
+
+Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差异。这个变量只在测试里读取。
+
+## 7. 工作分解
+
+| 编号 | 内容 | 依赖 | 里程碑 | 估时 |
+|---|---|---|---|---|
+| T10-1 | `client/`：`Transport`、UNIX socket、四种方法、版本头、查询串编码；迁入现有解析与测试 | T04-2 | M1 | 3 人日 |
+| T10-2 | 长轮询与 NDJSON 流式读取 | T10-1 | M1 | 2 人日 |
+| T10-3 | 全局参数、输出规则、退出码、主体错误说明、`whoami`、`version` | T10-1 | M1 | 2 人日 |
+| T10-4 | 消息目录（中、英）与 golden 测试框架 | T10-3 | M1 | 2 人日 |
+| T10-5 | `setup`、`keys` | T05 的密钥与探测端点、F01 | M1 | 3 人日 |
+| T10-6 | `doctor`（含离线分支、`--probe`） | T07、F06 的响应体 | M1 | 2 人日 |
+| T10-7 | `gate pre|post|prompt` 外壳 | T11 的协议、T10-2 | M1 | 2 人日 |
+| T10-8 | `exec`（流式、信号、退出码透传） | T06、T10-2 | M1 | 2 人日 |
+| T10-9 | `task` 默认目标改为 socket；移除 `hardware`、`migration` 并留占位 | T18、T04-5 | M1 | 1.5 人日 |
+| T10-10 | `mcp serve` 入口 | T09 | M1 | 0.5 人日 |
+| T10-11 | `audit tail|query`、`usage`、`services`、`stop`、`resume`、`harness describe` | T03、T05、T04-8、T08-4 | M1 | 3 人日 |
+| T10-12 | `approvals` 四条子命令：确认码、摘要回传、文本转义 | T04-10、F04 | M2 | 3 人日 |
+| T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |
+| T10-14 | `audit verify|export`、`doctor --footprint` | T03、F06 | M2 | 2.5 人日 |
+| T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情 | T10-12 | M2 | 5 人日 |
+| T10-16 | console 其余各屏与 `--viewer` 模式 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
+| T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
+| T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |
+| T10-19 | `completions` 与镜像安装钩子 | T12 | M2 | 1 人日 |
+| T10-20 | G-F2 核对测试 | 全部命令 | M3 | 1 人日 |
+| T10-21 | 已登记设备的管理命令 `approvers add|list|revoke`（取决于 F04 §11 的建议是否被接受） | F04 | M5 | 1.5 人日 |
+
+## 8. 完成定义
+
+- §4.5 的每条命令都有参数解析测试、两种语言的人读 golden、JSON golden；
+- 以五种身份运行操作员命令时，退出码与说明文案符合 §4.3；
+- `gate pre` 在故障注入下没有一条路径以 0 退出；
+- console 每一屏有快照测试；以 `lisa`、`agent` 身份或在 harness 环境里无法启动（`--viewer` 除外）；
+- 在 `andromedad` 停止的状态卷上，`rescue rollback --last-good` 之后守护进程能启动且审计链校验通过（G-C2 的一部分）；
+- G-F2 核对测试通过；
+- 没有 `unsafe`，clippy 无告警，新增依赖通过 `cargo deny`；二进制体积已实测并写回 §4.11。
+
+## 9. 未决问题
+
+1. **T09 的入口是否能做成阻塞式。** CLI 目前不带异步运行时；若 MCP 库必须用 tokio，`andromeda` 会因此多出一批依赖。倾向：T09 提供阻塞的 stdio 循环。
+2. **流式端点的保活。** `/v2/exec` 在子进程长时间无输出时，CLI 的 120 秒读超时会误断。需要 T06 约定周期性的保活行，或 CLI 对流式不设读超时。
+3. **钩子的最长运行时间。** `gate pre` 等待批准可能长达数分钟；LISA 对钩子有无超时、超时后如何处理，待在 T11 里核实。若有硬超时，见 F04 §10 的对应问题。
+4. **`setup` 里的“选姿态”落在哪里。** 姿态只能调严，而调严的入口目前是部署配置的 `[posture] force_kind`（Ring 0，只有 root 能改）。由 F01 与 T07 决定是否需要一个端点。
+5. **TUI 依赖是否可接受。** 若 `ratatui` 带来的依赖数量或体积不可接受，退路是只做 `approvals list --watch` 加逐条交互，不做全屏界面。
+6. **macOS 宿主上的 `andromeda`** 用哪种传输（T14）。
+
+## 10. 对共享约定的修改建议
+
+| # | 建议 | 原因 | 目前按什么写 |
+|---|---|---|---|
+| 1 | [00 §4.3](./00-conventions.md) 给 `GET /v2/approvals`、`GET /v2/approvals/{id}`、`GET /v2/audit` 注明支持 `wait_seconds` 长轮询 | console 与 `gate` 都靠它避免忙轮询 | 按 F04 §5.4、F06 §3.4 定义的查询参数 |
+| 2 | 00 §4.3 增加 `GET /v2/sessions`（operator、host） | 操作员可以关闭会话，但没有办法列出会话 | 只提供 `session show|close`，ID 从审计或待确认事项里取 |
+| 3 | 00 §4.3 增加状态卷在线导出的端点，或明确“导出只能离线” | 目前没有任何端点能让运行中的系统产生一致的快照 | 离线导出（§4.6.9） |
+| 4 | 00 §3.3 的 `kernel/` 清单补上 `.lock`（T04 已使用）并写明“持有它即代表守护进程在运行” | rescue 直接模式以它为依据 | 按 T04 §4.3 第 3 步 |
+| 5 | 00 §1.3 `andromeda` 一行补充：`state`、`rescue` 的直接模式需要 root | 运行身份一栏现在只写“调用者身份” | — |
+| 6 | 00 §8 允许 CLI 新增三个依赖：`ratatui`、`crossterm`、`clap_complete`（以及 `state` 用的 `tar`） | 现在的表述只约束了 HTTP 客户端，没有说 TUI | 提案，见 §4.7 |

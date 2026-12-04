@@ -1,0 +1,575 @@
+# T08 · Harness 基底与能力仓（`andromeda-harness`）
+
+> 所属：技术模块。里程碑：M1 出厂脚手架与只读视图，M2 完整的变更管线与代际，M3 界面面板。
+> 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)（§4.12 变更归类）、
+> [目标架构 §3–§5](../02-target-architecture.md)。
+
+## 1. 目的与范围
+
+这是定位 B 与 C 的落点：让“通过对话修改系统能力”成为一件受控、可回滚的事。本模块提供：
+
+- **脚手架**：harness 各部件的落盘位置与清单格式；
+- **变更管线**：提案 → 校验 → 归类 → 策略判定 → 确认 → 应用 → 验证 → 保留或回滚；
+- **代际**：每次生效的变更对应一个不可变快照，可对比、可回滚、可固定；
+- **漂移处理**：管线之外的修改被发现后收编或还原；
+- **统一视图**：按 harness 部件列出当前生效的全部能力。
+
+不负责：策略判定本身（T02）、确认的交互（F04）、被管进程的启停（T04）、
+服务商与路由清单的语义（T05）、界面清单的语义（T13）、LISA 域里各文件的格式（T11）。
+
+## 2. 依赖关系
+
+| 方向 | 模块 | 关系 |
+|---|---|---|
+| 依赖 | T01 | `ChangeId`、`GenerationId`、`Ring`、`ChangeClassification`、`HarnessKind`、`Action::HarnessChange` |
+| 依赖 | T02 | 对 `HarnessChange` 的判定；Ring 1 规则的收紧 / 放宽比较 |
+| 依赖 | T03 | 审计 |
+| 依赖 | T04 | 确认代理；激活后通知监督器与调度器 |
+| 依赖 | T05 | 服务商、路由清单的校验与重载；用已存密钥做嵌入密钥扫描 |
+| 依赖 | T06 | 软件包变更与自检命令经执行器运行 |
+| 依赖 | T11 | LISA 域的受跟踪路径清单 |
+| 被依赖 | T09、T10、T13、F03、F07 | 变更与代际接口的使用方 |
+
+## 3. 现状
+
+Andromeda 仓库里没有对应实现。可借鉴的两处：
+
+- v0.1 可靠性研究里对系统部署的 “mark-good / last-known-good” 语义
+  （[`research/reliability-update-ai-agent.md`](../../research/reliability-update-ai-agent.md) §4.2），这里把对象从操作系统部署换成能力集合。
+- LISA 的 Improve：ChangeSet 摘要、基于 `baseProfileVersion` 的比较并交换、应用与回滚（LISA 仓库 `src/improve/store.ts`，调研结论）。
+  本模块有意采用同样的语义，便于日后让 Improve 把系统级变更委托过来。
+
+## 4. 设计
+
+### 4.1 两个域与出厂层
+
+| 域 | 标识 | 根目录 | 谁是格式的权威 |
+|---|---|---|---|
+| Andromeda 域 | `andromeda` | `$ANDROMEDA_HOME/harness` | 本模块及 T02、T04、T05、T13 |
+| LISA 域 | `lisa` | `$LISA_HOME` 下的受跟踪路径 | LISA（清单见 T11） |
+
+**出厂层**：镜像里的 `/usr/lib/andromeda/defaults/harness/` 与 `/usr/lib/andromeda/defaults/lisa-plugin/` 是只读基础层。
+代际只记录相对出厂层的**覆盖**（新增、替换、删除标记）。生效内容 = 出厂层 ⊕ 当前代际的覆盖。
+
+这样做的后果要写清楚：
+
+- 镜像升级带来新的出厂层时，启动时自动生成一个来源为 `factory_update` 的新代际并走验证；覆盖与新出厂层同路径时覆盖优先，并在该代际的元数据里列出冲突项。
+- 回滚到旧代际时使用的是**当前镜像**的出厂层，旧镜像的出厂内容拿不回来。
+
+### 4.2 脚手架目录与归类表
+
+变更里每个文件的路径决定它属于哪类能力、在哪一环、是否算可执行内容。**归类只看路径与内容，不采信提案方的说法。**
+
+Andromeda 域：
+
+| 路径模式 | `HarnessKind` | 环 | 可执行 | 清单定义在 |
+|---|---|---|---|---|
+| `harness.toml` | `HarnessParam` | 1 | 否 | §4.3 |
+| `models/providers.toml` | `ModelProvider` | 1 | 否；新增上游主机记入 `adds_egress` | T05 |
+| `models/routes.toml` | `ModelRoute` | 1 | 否 | T05 |
+| `policy/*.toml` | `PolicyRule` | 1 | 否 | T02 |
+| `tools/<name>/tool.toml` | `Tool` | 2 | 入口是命令或新增 `requires` 时为是 | §4.3 |
+| `tools/<name>/**`（其余文件） | `Tool` | 2 | 是 | — |
+| `services/<name>.toml` | `Service` | 2 | 是 | T04 §4.6 |
+| `schedules/<name>.toml` | `Schedule` | 2 | 否（调度器只触发 LISA，不派生命令） | T04 §4.7 |
+| `ui/**` | `UiPanel` | 2 | 含启动命令时为是 | T13 |
+| `packages.toml` | `Package` | 2 | 是；差异记入 `packages` | §4.3 |
+| 其他任何路径 | — | — | — | 拒绝，`invalid_change` |
+
+LISA 域（完整清单与每个路径的类别由 T11 维护，这里列出归类规则）：
+
+| 路径模式 | `HarnessKind` | 环 | 可执行 | 类别 |
+|---|---|---|---|---|
+| `plugins/andromeda/**` | — | **0** | — | 不可修改，`ring0_immutable` |
+| `plugins/**`（其余） | `Hook` | 2 | 是 | 受保护 |
+| `mcp.json` | `LisaConfig` | 2 | 是；新增服务器记入 `adds_egress` 或视为可执行 | 受保护 |
+| `channels.json` | `Channel` | 2 | 否；新增通道记入 `adds_egress` | 受保护 |
+| `heartbeat.json` | `Schedule` | 2 | 否 | 受保护 |
+| `skills/<slug>/SKILL.md` | `Skill` | 2 | 否 | 自由 |
+| `skills/<slug>/**`（其余文件） | `Skill` | 2 | 是 | 受保护 |
+| `memory/**`、`soul/**`、`sessions/**`、`tasks/**` 等 | — | — | — | **不跟踪**：LISA 自己的演化状态，不进代际 |
+
+“受保护”与“自由”的含义见 §4.9。记忆与 SOUL 不进代际，是为了避免回滚一次工具变更时把这期间学到的东西一起抹掉；
+SOUL 自带 git 历史。
+
+Ring 0 的范围：`/usr/lib/andromeda/**`、`/etc/andromeda/**`、`$ANDROMEDA_HOME/kernel/**`、`plugins/andromeda/**`。
+变更里出现指向这些位置的路径（包括经 `..` 或符号链接）一律拒绝。
+
+### 4.3 本模块定义的清单
+
+#### `harness.toml`
+
+```toml
+schema = 1
+
+[session]
+default_mode = "ask_mutating"      # read_only | ask_mutating | auto
+interactive_ttl_hours = 12
+autonomous_ttl_hours = 1
+
+[loop]                             # 注入 LISA 的启动参数，映射见 T11
+max_iterations = 32
+compact = true
+
+[generations]
+keep = 50                          # 保留的代际数
+keep_days = 90
+auto_mark_good_after_minutes = 30  # 生效后无故障多久自动标记良好
+
+[drift]
+scan_interval_seconds = 30
+
+[verify]
+total_timeout_seconds = 120
+lisa_health_timeout_seconds = 30
+```
+
+预算相关的段落见 [F05](./F05-budgets-usage.md)。哪些字段的哪种改法算放宽，由 T02 的比较器规定。
+
+#### `tools/<name>/tool.toml`
+
+```toml
+schema = 1
+name = "repo_digest"
+description = "汇总一个 git 仓库的结构与最近改动"
+expose_to_harness = true            # 是否经 MCP 暴露给 LISA
+taint_output = "repository"         # 可选：其输出是否使会话带污点，取值为 TaintKind
+
+[entry]
+type = "command"                    # command | mcp_stdio | mcp_http
+argv = ["./repo-digest", "--json"]  # 相对工具目录
+# type = "mcp_http" 时：url = "https://…"
+
+[input]
+schema = "schema/input.json"        # JSON Schema，相对工具目录
+
+[requires]
+files = [{ root = "${workspace}", access = "read" }]
+network = []                        # 主机名列表；非空则记入 adds_egress
+secrets = []                        # 密钥名列表；非空则记入 adds_secret_refs
+profile = "workspace"               # 沙箱档位（T06）；T02 §4.7 的执行约束取这里的值，省略时用 [exec] default_profile
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+
+[selftest]                          # 可选：激活后的验证
+argv = ["./repo-digest", "--selftest"]
+timeout_seconds = 10
+```
+
+校验：`name` 等于目录名且符合 `ItemName`；`entry.argv[0]` 指向的文件在本变更或当前代际里存在；
+`requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
+
+工具被调用时，信任内核按 `requires` 生成授权、按 `limits` 生成约束。工具自己在运行时拿不到清单之外的东西。
+
+#### `packages.toml`
+
+```toml
+schema = 1
+
+[[apt]]
+name = "ripgrep"
+
+[[npm]]
+name = "typescript"
+version = "5.6.3"      # 可选；省略表示仓库当前版本
+global = true
+```
+
+支持的管理器取自 T01 的 `PackageManager`。每次变更只执行**差异**（新增的装、删除的卸），顺序与清单一致。
+
+### 4.4 磁盘布局
+
+```text
+$ANDROMEDA_HOME/
+├── generations/                    0700 andromeda
+│   ├── .lock                       应用与回滚的互斥锁
+│   ├── current                     当前代际号（文本，原子替换）
+│   ├── good                        最近一个标记良好的代际号
+│   ├── pinned.json                 被固定的代际号列表
+│   ├── objects/ab/cdef…            内容寻址的文件内容（sha256），跨代际去重
+│   └── 000017/
+│       ├── meta.json               元数据
+│       └── manifest.json           覆盖清单
+├── harness.d/                      0755 andromeda
+│   ├── 000016/                     已物化的 Andromeda 域目录树（只读）
+│   └── 000017/
+└── harness -> harness.d/000017     符号链接，切换代际时原子替换
+```
+
+`harness` 由真实目录改为符号链接：单次 `rename` 就能原子地切换整棵树。`harness.d/` 只保留当前与上一个代际的物化结果。
+
+`manifest.json`：
+
+```json
+{
+  "generation": 17,
+  "factory_digest": "<出厂层目录树的 sha256>",
+  "entries": [
+    {"domain":"andromeda","path":"tools/repo_digest/tool.toml","op":"put","sha256":"…","mode":"0644","size":612},
+    {"domain":"andromeda","path":"tools/repo_digest/repo-digest","op":"put","sha256":"…","mode":"0755","size":20480},
+    {"domain":"lisa","path":"skills/old/SKILL.md","op":"whiteout"}
+  ]
+}
+```
+
+`meta.json`：
+
+```json
+{
+  "generation": 17,
+  "parent": 16,
+  "created_at": "2026-12-03T15:04:05Z",
+  "source": {"type":"change","change":"<ChangeId>"},
+  "proposer": "harness",
+  "session": "<SessionId 或 null>",
+  "tainted": false,
+  "classification": { "ring":"ring2", "direction":"neutral", "kinds":["tool"], "executable":true,
+                      "adds_egress":[], "adds_secret_refs":[], "packages":[] },
+  "title": "新增 repo_digest 工具",
+  "verify": {"ok":true,"checks":[{"name":"tool.selftest:repo_digest","ok":true,"ms":412}]},
+  "factory_conflicts": [],
+  "marked_good_at": null
+}
+```
+
+`source.type` 取值：`factory`（第 1 代）、`change`、`rollback`（带 `to`）、`drift`、`factory_update`。
+
+### 4.5 变更的线上格式
+
+`POST /v2/changes`（harness、operator）：
+
+```json
+{
+  "base_generation": 17,
+  "title": "新增 repo_digest 工具",
+  "rationale": "用户要求能快速了解陌生仓库",
+  "session": "<SessionId>",
+  "operations": [
+    {"op":"put","domain":"andromeda","path":"tools/repo_digest/tool.toml","mode":"0644","content_b64":"…"},
+    {"op":"put","domain":"andromeda","path":"tools/repo_digest/repo-digest","mode":"0755","content_b64":"…"},
+    {"op":"delete","domain":"lisa","path":"skills/old/SKILL.md"}
+  ]
+}
+```
+
+另一种形态：用 `"rollback_to": 15` 取代 `operations`，由内核计算“从当前代际变到第 15 代”的操作集。
+这是 harness 请求回滚的唯一方式，回滚因此也要经过归类与策略。
+
+约束：
+
+| 项 | 限制 |
+|---|---|
+| `session` | harness 提交时必填，且必须是它自己的有效会话；operator 提交时省略 |
+| 操作数 | 1–256 |
+| 请求体总大小 | ≤ 8 MiB；单文件 ≤ 2 MiB |
+| `path` | 相对路径，按 `/` 分段，不含空段、`.`、`..`，不以 `/` 开头，长度 ≤ 512 |
+| `mode` | 只能是 `"0644"` 或 `"0755"` |
+| `title` | 1–120 字符；`rationale` ≤ 2000 字符 |
+| 同一路径 | 在一次变更里只能出现一次 |
+
+响应（201）：
+
+```json
+{
+  "change": {
+    "id": "<ChangeId>",
+    "state": "awaiting_approval",
+    "base_generation": 17,
+    "digest": "<见下>",
+    "classification": { … },
+    "validation": {"ok": true, "findings": [
+      {"severity":"warning","code":"secret_missing","path":"tools/x/tool.toml","message":"引用的密钥 github_token 尚未录入"}
+    ]},
+    "decision": {"effect":"ask","reasons":[{"code":"executable_content","message":"变更包含可执行内容"}],
+                 "approval":"<ApprovalId>"},
+    "restarts": ["lisa"],
+    "created_at": "2026-12-03T15:04:05Z"
+  }
+}
+```
+
+**摘要**：对 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。
+待确认事项绑定的就是它；人批准的是这个摘要对应的内容，之后内容变一个字节摘要就不同。
+
+### 4.6 变更状态机
+
+```text
+                 ┌────────────► rejected          校验失败，或策略拒绝
+proposed ─校验─► validated
+                 ├─ allow ────► approved ─apply─► applying ─► verifying ─► applied
+                 └─ ask ──────► awaiting_approval ─批准─► approved         │
+                                      │                                    └─失败─► rolled_back
+                                  拒绝/过期 ─► rejected
+
+approved / awaiting_approval ─当前代际已变─► superseded
+proposed … approved ─提出者撤回─► withdrawn
+```
+
+- 策略判定为放行的变更停在 `approved`，**仍需显式调用 apply**。提案和生效分两步，是为了让 LISA 先把预览讲给用户听。
+- `superseded`：别的变更先生效了。提出者需要基于新代际重新提交。
+- 终态：`applied`、`rolled_back`、`rejected`、`withdrawn`、`superseded`。终态的暂存内容保留 7 天后清理。
+
+### 4.7 校验与归类
+
+全部是确定性检查，按顺序执行，遇到 `error` 级发现即转 `rejected`：
+
+| 序 | 检查 | 失败码 |
+|---|---|---|
+| V1 | 请求格式、大小与数量限制 | `bad_request` / `invalid_change` |
+| V2 | 路径规范化与约束 | `path_invalid` |
+| V3 | 路径能映射到 §4.2 的某一行 | `path_unmapped` |
+| V4 | 触及 Ring 0 | 403 `ring0_immutable` |
+| V5 | 按类别解析清单（TOML 语法、schema、未知字段即拒绝） | `manifest_invalid` |
+| V6 | 交叉引用：工具入口文件存在；服务的 `after` 不成环；日程动作合法；清单里的名称与目录名一致 | `reference_invalid` |
+| V7 | 嵌入密钥扫描：私钥头、常见 key 前缀、**以及与密钥库里任何已存值的逐字比对** | `embedded_secret` |
+| V8 | 可执行内容检测：模式 0755、以 `#!` 开头、工具入口、服务的命令、带 `command` 动作的界面项、HTML 面板、插件与 MCP 服务器配置 | 不失败，置 `executable` |
+| V9 | 出网检测：服务商上游主机、通道、工具的 `requires.network`、HTTP 类 MCP 服务器，与当前代际比对出新增项 | 不失败，填 `adds_egress` |
+| V10 | 密钥引用检测：与当前代际比对出新增项 | 不失败，填 `adds_secret_refs` |
+| V11 | 软件包差异 | 不失败，填 `packages` |
+| V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
+
+归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
+operator 直接提交的变更按“无污点、人已在场”处理，但 Ring 0 照样拒绝。
+
+### 4.8 应用、激活与验证
+
+`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`。全程持有 `generations/.lock`。
+
+| 步 | 动作 | 失败时 |
+|---|---|---|
+| 1 | 状态必须是 `approved`；`expected_digest` 与变更的摘要一致 | 422 `approval_required` / 409 `approval_digest_mismatch` |
+| 2 | 比较并交换：`current` 必须等于 `base_generation` | 409 `generation_conflict`，变更转 `superseded` |
+| 3 | 把文件内容写入 `objects/`，生成第 N+1 代的 `manifest.json` 与 `meta.json`，fsync | 丢弃，变更保持 `approved` |
+| 4 | 若有软件包差异：经执行器用 `package-install` 档位执行安装与卸载 | 中止，丢弃第 N+1 代，变更转 `rolled_back` |
+| 5 | 物化 Andromeda 域到 `harness.d/<N+1>/`（出厂层 ⊕ 覆盖），只读权限 | 同上 |
+| 6 | 写日志 `kernel/changes/<id>/apply.journal`；按清单把 LISA 域的受跟踪文件对齐到第 N+1 代 | 按日志还原到第 N 代 |
+| 7 | 原子替换 `harness` 符号链接；原子写 `current = N+1`；审计 `generation.activated` | — |
+| 8 | 按受影响部件通知重载（下表） | 记入验证结果 |
+| 9 | 验证（下表），总时限取 `verify.total_timeout_seconds` | 回滚到第 N 代，审计 `generation.rolled_back`，变更转 `rolled_back` 并附失败项 |
+| 10 | 变更转 `applied`；启动“观察期”，到时自动标记良好 | — |
+
+**重载通知**：
+
+| 受影响的类别 | 通知谁 | 动作 |
+|---|---|---|
+| `PolicyRule`、`HarnessParam` | T02、T04 | 重新载入规则；新会话用新模板，既有信封在下次授权时按新规则判定 |
+| `ModelProvider`、`ModelRoute` | T05 | 重新载入；路由变化若影响 LISA 的启动参数则重启 `lisa` |
+| `Service` | T04 监督器 | 按差异启停 |
+| `Schedule` | T04 调度器 | 重新载入 |
+| `Tool` | T09 | MCP 服务器发出工具列表变更通知 |
+| `UiPanel` | T13 | 重新载入面板 |
+| `Hook`、`LisaConfig`、`Channel` | T04 监督器 | 重启 `lisa`（LISA 是否需要重启才能读到这些变化，以 T11 的结论为准） |
+| `Skill` | — | LISA 自己热重载 |
+
+**验证项**（只跑与本次变更有关的）：
+
+| 检查名 | 何时跑 | 通过条件 |
+|---|---|---|
+| `policy.load` | 规则或参数变了 | 规则可解析，且内置规则未被遮蔽 |
+| `tool.selftest:<name>` | 该工具变了且声明了自检 | 退出码 0，在时限内 |
+| `service.ready:<name>` | 该服务新增或变了 | 就绪探针通过 |
+| `model.route` | 路由或服务商变了，且对应密钥已录入 | 对默认路由的连通性探测成功 |
+| `lisa.health` | `lisa` 被重启了 | LISA 的健康端点在时限内返回成功 |
+| `packages.present` | 软件包变了 | 新增的包可被查询到 |
+
+软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
+
+**崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
+随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
+
+### 4.9 漂移处理
+
+漂移 = 受跟踪的内容与当前代际的清单不一致，但不是经管线造成的。
+
+**首选防线是权限**：受保护类别的路径由 `andromeda` 账户拥有、对 `lisa` 只读，LISA 进程根本写不进去，
+只能通过提案来改。具体的属主与权限由 T11 给出。
+
+**扫描是兜底**（权限安排不了的平台，如 Android；以及自由类别）：每 `drift.scan_interval_seconds` 秒，
+对受跟踪文件计算 sha256 与清单比对。
+
+| 类别 | 发现漂移后的动作 | 审计 |
+|---|---|---|
+| 自由（技能正文） | 攒 10 秒合并后收编：自动生成一个来源为 `drift` 的新代际 | `drift.adopted` |
+| 受保护 | 立即把文件还原成清单内容；把被还原的内容包成一个待定变更（提出者记为 harness，按**带污点**处理） | `drift.reverted` |
+| `harness.d/` 内的物化文件被改 | 立即重新物化 | `drift.reverted` |
+
+收编产生的代际不重启任何进程，也不跑验证。
+
+**待复核标记**：代际元数据里的 `tainted` 为真时，该代际进入 console 的复核列表，并在 `gen list` 里带标记。
+两种情况会置真：经管线生效、但提出它的会话带污点的无可执行内容变更；以及收编发生时存在任何带污点的 harness 会话
+（内核无法把一次文件写入归到具体会话，所以从严）。标记不阻止生效，只保证人能看到并一键撤销。
+`POST /v2/generations/{n}/mark-good` 同时清除该标记。
+
+### 4.10 回滚、固定与清理
+
+- `POST /v2/generations/rollback`（operator、host），请求体 `{"to": 15}`：生成第 N+1 代，其清单等于第 15 代的清单，
+  来源记为 `rollback`。**代际号永不回退**，历史完整保留。之后走 §4.8 的第 4 步起的全部流程，包括验证。
+- 启动时回退：当前代际未标记良好，且上次运行留下了关键服务崩溃循环的标记 → 激活 `good` 指向的代际（生成新代际，来源 `rollback`）。
+- `pin` / `unpin`：被固定的代际不参与清理。
+- `mark-good`：手动标记；或观察期结束且期间没有关键服务进入 `Failed` 时自动标记。
+- 清理：超过 `keep` 个或早于 `keep_days` 的代际被删除，但当前、`good`、被固定的除外；随后对 `objects/` 做一次引用扫描回收。
+  审计 `generation.pruned`。
+
+### 4.11 其余端点
+
+`POST /v2/changes/{id}/preview`：
+
+```json
+{
+  "change": "<ChangeId>",
+  "digest": "…",
+  "classification": { … },
+  "files": [
+    {"domain":"andromeda","path":"tools/repo_digest/tool.toml","op":"put","is_text":true,
+     "diff":"--- /dev/null\n+++ b/tools/repo_digest/tool.toml\n@@ …"},
+    {"domain":"andromeda","path":"tools/repo_digest/repo-digest","op":"put","is_text":false,
+     "size":20480,"sha256":"…"}
+  ],
+  "effects": {"restarts":["lisa"],"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove":[]}},
+  "requires_confirmation": true,
+  "why": [{"code":"executable_content","message":"变更包含可执行内容"}]
+}
+```
+
+文本文件给统一差异格式，单文件差异超过 64 KiB 时截断并标注；二进制只给大小与摘要。
+
+`GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
+`GET /v2/changes/{id}`：返回 §4.5 的 `change` 对象，终态时附 `result`（生成的代际号或失败项）。
+`POST /v2/changes/{id}/withdraw`：仅提出者或 operator；终态返回 409。
+
+`GET /v2/generations?limit=<n>&before=<代际号>`：
+
+```json
+{"current":17,"good":16,"pinned":[9],
+ "generations":[{"generation":17,"parent":16,"created_at":"…","source":{"type":"change","change":"…"},
+                 "title":"新增 repo_digest 工具","proposer":"harness","tainted":false,
+                 "classification":{…},"marked_good_at":null}]}
+```
+
+`GET /v2/generations/{n}`：`meta.json` 加清单条目列表。
+`GET /v2/generations/{a}/diff/{b}`：与预览相同的 `files` 结构，表示从 a 到 b 的变化。
+`POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good`：返回更新后的 `{"current":…,"good":…,"pinned":[…]}`。
+
+`GET /v2/harness`：按 harness 部件分组的当前能力。
+
+```json
+{
+  "generation": 17,
+  "components": [
+    {"component":"tools","items":[
+      {"kind":"tool","name":"repo_digest","domain":"andromeda","path":"tools/repo_digest","ring":"ring2",
+       "since_generation":17,"source":"change","summary":"汇总一个 git 仓库的结构与最近改动"}]},
+    {"component":"skills","items":[ … ]},
+    {"component":"models","items":[ … ]},
+    {"component":"policy","items":[ … ]},
+    {"component":"schedules","items":[ … ]},
+    {"component":"services","items":[ … ]},
+    {"component":"channels","items":[ … ]},
+    {"component":"ui","items":[ … ]},
+    {"component":"packages","items":[ … ]},
+    {"component":"hooks","items":[ … ]},
+    {"component":"params","items":[ … ]}
+  ]
+}
+```
+
+`component` 的取值与 [目标架构 §4.2](../02-target-architecture.md) 的映射表一致。出厂层的条目 `source` 为 `factory`。
+
+### 4.12 失败路径
+
+| 情况 | 行为 |
+|---|---|
+| 应用中途进程被杀 | 重启后按日志还原；`current` 要么是旧值要么是新值，不会是中间态 |
+| 验证超时 | 视为失败，回滚 |
+| 回滚本身的验证失败 | 保持在回滚后的代际，标记为未验证，关键服务若不可用则进入安全模式（F07） |
+| 出厂层升级后覆盖项无法解析 | 该代际不激活，停留在上一代际的覆盖 + 新出厂层的组合上重试；仍失败则只用新出厂层启动并提示操作员 |
+| `objects/` 里的内容与摘要不符 | 该代际视为损坏，不可激活；审计并提示 |
+| 待定变更过多 | 超过 64 个时新提案返回 429 |
+
+### 4.13 并发与性能预算
+
+- 同一时间只有一个应用或回滚在进行（文件锁）；提案、预览、查询可并发。
+- 目标值：提案加校验 ≤ 200 ms（典型大小）；应用到激活 ≤ 2 秒（不含软件包与验证）；
+  变更对下一轮对话可见 ≤ 5 秒（验收门 G-C1）。这些都需要实测。
+
+### 4.14 安全考量
+
+| 威胁 | 防线 |
+|---|---|
+| 提示注入让 LISA 提交恶意变更 | 归类不采信提案方；带污点会话的 Ring 1 变更与可执行内容必须确认（T02）；预览把差异给人看 |
+| 批准之后调包 | 摘要绑定；应用时再次核对摘要与基础代际 |
+| 路径穿越或经符号链接写到别处 | 路径规范化；写入只发生在内核拥有的目录；对 LISA 域里 `lisa` 可写的目录，逐段以不跟随符号链接的方式打开（建议用提供目录能力语义的安全封装 crate，具体选型待定） |
+| 把密钥写进技能或工具里再外带 | 嵌入密钥扫描，含与已存密钥值的逐字比对 |
+| 绕过管线直接改文件 | 受保护路径对 `lisa` 只读；漂移扫描兜底 |
+| 移除策略门插件 | `plugins/andromeda/**` 属于 Ring 0 |
+| 用回滚把收紧过的规则放宽 | harness 的回滚请求走归类，放宽照样要确认 |
+| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理 |
+
+### 4.15 平台差异
+
+| 平台 | 差异 |
+|---|---|
+| FreeBSD | 路径前缀不同（T15）；其余相同 |
+| Android | 单 UID，受保护路径无法靠属主隔离，只能依赖漂移扫描；扫描间隔缩短到 5 秒，并在姿态里报告 |
+| macOS guest | 同 Linux |
+
+## 5. 配置项
+
+见 §4.3 的 `harness.toml`（`[generations]`、`[drift]`、`[verify]`）。上限类常量（操作数、大小、待定数量）是编译期常量，不可配置。
+
+## 6. 测试计划
+
+| 类别 | 内容 |
+|---|---|
+| 单元 | 路径规范化与约束的正反例（含 `..`、绝对路径、空段、超长） |
+| 单元 | 归类表逐行：每种路径模式得到预期的类别、环、可执行标记 |
+| 单元 | 嵌入密钥扫描：私钥头、已存密钥值的子串、误报样例 |
+| 单元 | 摘要：任一操作的任一字段变化都改变摘要 |
+| 单元 | 状态机：每条允许与禁止的转换（逐对锁定，做法同 v0.1 任务状态机的矩阵测试） |
+| 集成 | 提案 → 预览 → 批准 → 应用 → 验证成功；验证失败自动回滚；基础代际过期得到 `generation_conflict` |
+| 集成 | 六类修改各一条（工具、技能、日程、默认模型、软件包、界面面板），对应验收门 G-B2 |
+| 故障注入 | 在 §4.8 每一步之后杀进程，重启后磁盘内容等于 `current` 的清单 |
+| 漂移 | 自由路径被改 → 收编；受保护路径被改 → 还原并生成待定变更；物化目录被改 → 重新物化 |
+| 对抗 | 带污点会话提交含可执行内容的变更必定进入待确认（G-S3）；针对 Ring 0 路径的变更被拒（G-S4）；批准后修改内容再应用被拒 |
+| 出厂层 | 更换出厂层目录后启动，生成 `factory_update` 代际；冲突项被列出 |
+| 清理 | 当前、良好、固定的代际不被清理；对象回收后仍能物化剩余代际 |
+
+## 7. 工作分解
+
+| 编号 | 内容 | 依赖 | 里程碑 | 估时 |
+|---|---|---|---|---|
+| T08-1 | 出厂脚手架内容（默认 `harness.toml`、默认策略、默认服务商与路由的占位） | T02、T05 的清单定义 | M1 | 2 人日 |
+| T08-2 | 清单类型与解析：`harness.toml`、`tool.toml`、`packages.toml` | T01 | M1 | 3 人日 |
+| T08-3 | 代际存储：对象库、清单、元数据、`current` 指针、首次启动建第 1 代 | — | M1 | 4 人日 |
+| T08-4 | 物化与符号链接切换；`GET /v2/harness` | T08-3 | M1 | 3 人日 |
+| T08-5 | 变更提交、路径约束、归类表 | T08-2、T01-10 | M2 | 4 人日 |
+| T08-6 | 校验 V5–V12，含嵌入密钥扫描与 Ring 1 方向 | T08-5、T02、T05 | M2 | 4 人日 |
+| T08-7 | 与策略、确认代理对接；变更状态机 | T02、T04-10 | M2 | 3 人日 |
+| T08-8 | 应用：比较并交换、日志、LISA 域对齐、崩溃恢复 | T08-3、T11 的路径清单 | M2 | 5 人日 |
+| T08-9 | 重载通知与验证项 | T04-11、T05、T06 | M2 | 4 人日 |
+| T08-10 | 软件包差异的执行与回滚时的尽力卸载 | T06 | M2 | 3 人日 |
+| T08-11 | 回滚、固定、标记良好、观察期、启动时回退 | T08-8 | M2 | 3 人日 |
+| T08-12 | 预览与差异 | T08-5 | M2 | 2 人日 |
+| T08-13 | 漂移扫描、收编与还原 | T08-8 | M2 | 3 人日 |
+| T08-14 | 出厂层升级处理 | T08-4 | M2 | 3 人日 |
+| T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
+| T08-16 | 界面清单接入归类与重载 | T13 | M3 | 1.5 人日 |
+
+## 8. 完成定义
+
+- 验收门 G-B2 的六类修改都能通过对话完成并回滚（界面面板一项在 M3）；
+- G-C1、G-C2、G-S3、G-S4 的测试通过；
+- 故障注入测试证明任意时刻被杀都能恢复到一致状态；
+- 每个端点有 golden 测试；
+- `GET /v2/harness` 的输出覆盖目标架构 §4.2 映射表的每一行。
+
+## 9. 未决问题
+
+1. 自由类别是否应当只有技能正文。把 `heartbeat.json` 也设为自由会让 LISA 调整心跳更顺手，但它影响自驱行为，目前归为受保护。
+2. 出厂层 ⊕ 覆盖的模型在“用户删除了某个出厂技能，新镜像又更新了它”时，是保持删除还是提示。倾向保持删除并在冲突列表里列出。
+3. 软件包变更是否要在应用前就试装（提前暴露失败），代价是装了又可能因后续步骤失败而要卸载。目前的顺序是先装再激活。
+4. 观察期内若用户又提交了新变更，前一代际是否自动视为良好。倾向：不自动，良好标记只看时间与故障。
+5. 是否提供“只对本会话生效”的试用式变更（不产生代际）。v0.2 不做。

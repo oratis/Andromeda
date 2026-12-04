@@ -1,0 +1,680 @@
+# T01 · 核心契约（`andromeda-core` schema v2）
+
+> 所属：技术模块。里程碑：M0 设计评审，M1 实现，M2 扩展变更相关类型。
+> 先读：[00 共享约定](./00-conventions.md)、[目标架构 §8](../02-target-architecture.md)。
+
+## 1. 目的与范围
+
+`andromeda-core` 是全系统共享的词汇表：不做 I/O，不依赖其他内部 crate，只定义类型、不变量和纯函数。
+v0.2 要让它能表达 v0.1 表达不了的东西：
+
+- 运行命令、调用模型、安装软件包、修改 harness 这四类动作；
+- 会话信封与逐次调用的授权请求和判定；
+- 预算与用量；
+- 主体；
+- 执行器对隔离的证明、机器的姿态；
+- 会话污点；
+- 变更的环与归类；
+- 审计记录。
+
+**不在范围内**：策略判定逻辑（T02）、持久化（T03）、任何系统调用。
+
+## 2. 依赖关系
+
+- 依赖：无内部依赖。外部依赖沿用现有的 `serde`、`serde_json`、`chrono`、`uuid`、`thiserror`、`ed25519-dalek`。
+- 被依赖：所有其他 crate。**这里的类型一旦被 T03 持久化或被 T04 放上线，改动就是破坏性变更**，
+  所以本模块要先于其他模块评审定稿。
+
+## 3. 现状
+
+| 文件 | 内容 | v0.2 的处理 |
+|---|---|---|
+| [`action.rs`](../../../crates/andromeda-core/src/action.rs) | `ActionKind`（11 种，无执行命令）、`ActionSpec`（字符串 `target` 加 `arguments` 映射）、`RiskLevel`、`RecoverySemantics`、`ActionPlan`（schema 1，Kahn 拓扑校验）、`Evidence`、`ActionOutcome` | 保留为 v1；新增带类型的 `Action` |
+| [`capability.rs`](../../../crates/andromeda-core/src/capability.rs) | `CapabilityResource`（4 种）、`Capability`（`issued_to` 是字符串，`single_use` 未被强制）、`IsolationLevel::satisfies`、`normalized_absolute` | 保留为 v1；新增 `Resource` 与 `Grant` |
+| [`capability_signing.rs`](../../../crates/andromeda-core/src/capability_signing.rs) | ed25519 分离签名、密钥环、规范化 JSON 签名字节 | 泛化为对任意契约类型签名 |
+| [`encoding.rs`](../../../crates/andromeda-core/src/encoding.rs) | 十六进制、规范化 JSON | 原样复用 |
+| [`task.rs`](../../../crates/andromeda-core/src/task.rs) | `TaskId`、`Intent`、`TaskState` 状态机 | 原样保留 |
+
+既有评审早就建议在下次 schema 升版时把字符串化的 `target` 和魔法参数键换成带类型的载荷
+（[`reviews/engagement-summary.md`](../../reviews/engagement-summary.md) P2 第 11 条），这次一并做。
+
+## 4. 设计
+
+### 4.1 源码布局
+
+```text
+crates/andromeda-core/src/
+├── lib.rs
+├── v1/                 # 现有 action.rs、capability.rs、task.rs 原样移入，crate 根继续 re-export
+├── ids.rs              # 新增的 ID 与名称类型
+├── principal.rs
+├── action.rs           # v2 的 Action
+├── grant.rs            # Resource、Grant、ConfirmationPolicy
+├── budget.rs           # Budget、Usage
+├── envelope.rs         # Envelope、PermissionMode、SessionOrigin
+├── call.rs             # CallRequest、Decision、Effect、ExecConstraints
+├── isolation.rs        # IsolationAttestation、SandboxFeature、MachineBoundary
+├── posture.rs
+├── taint.rs
+├── change.rs           # Ring、ChangeClassification、HarnessKind
+├── audit.rs            # AuditRecord
+├── signing.rs          # 由 capability_signing.rs 泛化
+└── encoding.rs
+```
+
+### 4.2 标识符
+
+格式见 [00 §5](./00-conventions.md)。实现方式与现有 `ActionId` 相同：对 `Uuid` 的透明新类型，
+实现 `Display`、`FromStr`、`Default`（生成新值）。
+
+```rust
+pub struct SessionId(Uuid);
+pub struct CallId(Uuid);
+pub struct EnvelopeId(Uuid);
+pub struct ChangeId(Uuid);
+pub struct ApprovalId(Uuid);
+
+/// 从 1 开始单调递增。0 不可表示。
+pub struct GenerationId(NonZeroU64);
+
+/// `^[a-z][a-z0-9_]{0,63}$`，构造时校验，反序列化时同样校验。
+pub struct SecretName(String);
+/// `^[a-z][a-z0-9-]{0,31}$`
+pub struct ProviderId(String);
+/// `^[a-z][a-z0-9_]{0,63}$`，用于工具、技能、服务名
+pub struct ItemName(String);
+```
+
+名称类型的构造函数是唯一入口，非法字符串无法变成这些类型的值。
+
+### 4.3 主体
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum Principal { Operator, Host, Harness, Tool, Kernel, Viewer }
+```
+
+**没有 `Unknown` 变体。** 识别失败是错误而不是一个值，调用方拿不到“未知主体”去继续走流程
+（沿用 v0.1 “匿名监听不可表示”的做法）。审计里另用 `PrincipalInfo { principal, uid: Option<u32> }` 记录细节。
+
+### 4.4 动作
+
+```rust
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Reason,
+    Inspect { path: PathBuf },
+    ReadFile { path: PathBuf },
+    WriteFile { path: PathBuf },
+    CreateDirectory { path: PathBuf },
+    MoveFile { source: PathBuf, destination: PathBuf },
+    DeleteFile { path: PathBuf },
+    ParseUntrustedContent { path: PathBuf },
+    Execute {
+        program: String,          // 绝对路径，或交给 PATH 解析的名字
+        args: Vec<String>,
+        cwd: PathBuf,
+        env: EnvPolicy,
+        network: NetworkNeed,
+        write_roots: Vec<PathBuf>,// 需要可写的目录；空表示只有工作区
+        limits: ExecLimits,
+    },
+    NetworkRequest { host: String, port: Option<u16> },
+    ModelCall { provider: ProviderId, model: String, purpose: ModelPurpose },
+    SystemChange { key: String },
+    PackageChange { manager: PackageManager, operation: PackageOp, packages: Vec<String> },
+    HarnessChange {
+        change: ChangeId,
+        content_digest: String,        // 变更摘要（T08 §4.5），确认摘要靠它绑定变更内容
+        classification: ChangeClassification,
+    },
+    ExternalCall { service: String, operation: String },
+}
+
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum EnvPolicy {
+    /// 只有 PATH、HOME、LANG、TERM 等固定白名单
+    Minimal,
+    /// 白名单之外再加这些变量
+    Explicit { vars: BTreeMap<String, String> },
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum NetworkNeed { None, GatewayOnly, Allowlist, Full }
+
+pub struct ExecLimits {
+    pub wall_seconds: u32,
+    pub cpu_seconds: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub max_processes: Option<u32>,
+    pub output_bytes: u64,        // 超出部分落盘，不进响应
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum ModelPurpose { Chat, Plan, Execute, Triage, Summarize, Embed, Other }
+#[serde(rename_all = "snake_case")]
+pub enum PackageManager { Apt, Pkg, Npm, Pip, Cargo, Other }
+#[serde(rename_all = "snake_case")]
+pub enum PackageOp { Install, Remove, Upgrade }
+```
+
+标签字段叫 `kind`，与 v1 的 `ActionSpec.kind` 同名，便于迁移。
+结构体变体而不是“新类型变体包一个结构体”，是因为现有的 `CapabilityResource` 已经证明
+`tag` 加 `deny_unknown_fields` 在结构体变体上按预期工作；每个变体都要有一条“多一个未知字段即拒绝”的测试。
+
+**不变量**（构造或校验时检查，违反即拒绝）：
+
+- 所有路径字段必须是绝对路径，并且能通过现有的 `normalized_absolute`；
+- `Execute.program` 不为空，`args` 总长度有上限（默认 128 KiB），单个参数不含 NUL；
+- `NetworkRequest.host` 不含端口、不含路径、不为空（v0.1 里 `host:port` 的字符串拆分由类型字段取代）；
+- `PackageChange.packages` 非空，每个名称匹配 `^[A-Za-z0-9@][A-Za-z0-9+._/@-]{0,127}$`；
+- `ExternalCall.service` 不含 `:`（沿用 v1）；
+- `EnvPolicy::Explicit.vars` 不得包含保留名：`ANDROMEDA_*`、`LISA_*`、`*_PROXY` 与 `*_proxy`、`LD_*`、`PATH`、`HOME`
+  （这些由执行器按档位设定，T06）。
+
+#### 风险下限
+
+下限只由动作种类决定，与姿态无关；姿态影响的是“什么隔离能满足这个等级”（§4.9）。
+
+| 动作 | 风险下限 | 说明 |
+|---|---|---|
+| `Reason` | L0 | |
+| `Inspect`、`ReadFile`、`WriteFile`、`CreateDirectory`、`MoveFile`、`DeleteFile` | L1 | 与 v1 相同 |
+| `ParseUntrustedContent` | L2 | 与 v1 相同 |
+| `Execute` | **L2** | 运行代码属于 v0.1 定义的“可执行输入” |
+| `NetworkRequest`、`SystemChange`、`ExternalCall` | L3 | 与 v1 相同 |
+| `ModelCall` | L3 | 对外副作用加花费，经网关代理 |
+| `PackageChange` | L3 | 改变系统状态 |
+| `HarnessChange` | 见下 | 由归类决定 |
+
+`HarnessChange` 的下限：`ring2` 且 `executable == false` 且不新增出网、不新增密钥引用、不含软件包 → L1；
+`ring0` → 不产生风险等级，策略直接拒绝（`ring0_immutable`）；其余 → L3。
+
+函数签名：`impl Action { pub fn minimum_risk(&self) -> Option<RiskLevel> }`，`None` 仅出现在 `ring0` 的 `HarnessChange`。
+这张表要有一条逐项锁定的测试（做法同现有的 `risk_level_declaration_order_is_locked`）。
+
+### 4.5 授权：`Resource` 与 `Grant`
+
+v0.2 里 capability 由信任内核签发，调用方不再自带。为避免和 v1 的 `Capability` 混淆，新类型叫 `Grant`。
+
+```rust
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Resource {
+    Files { root: PathBuf, access: FileAccess },
+    Exec {
+        programs: ProgramSelector,     // any | list{programs}
+        cwd_roots: Vec<PathBuf>,
+        network: NetworkNeed,          // 允许的最大网络需求
+    },
+    Network { host: HostPattern, port: Option<u16> },
+    Model { provider: ProviderId, models: Vec<String> },   // 条目可用尾部通配，如 "claude-*"
+    Secret { name: SecretName },       // 授予“经代理使用”的权利，永远拿不到值
+    SystemSetting { key: String },
+    Package { manager: PackageManager, names: Vec<String> }, // ["*"] 表示任意
+    Harness { max_ring: Ring, kinds: Vec<HarnessKind>, allow_executable: bool },
+    ExternalService { service: String, operation: String },
+}
+
+#[serde(tag = "match", rename_all = "snake_case")]
+pub enum HostPattern {
+    Exact { host: String },            // 与 v1 相同：大小写不敏感，忽略尾部的点，不含子域
+    Suffix { suffix: String },         // 必须以 "." 开头，如 ".example.com"，只匹配子域
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmationPolicy { Never, OncePerSession, Always }
+
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum GrantSource {
+    Generation { generation: GenerationId },   // 来自当前代际的策略与清单
+    Approval { approval: ApprovalId },         // 人批准后追加
+    Operator,                                  // 操作员直接授予
+}
+
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub id: CapabilityId,
+    pub resource: Resource,
+    pub issued_to: Principal,
+    pub session: Option<SessionId>,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub confirmation: ConfirmationPolicy,
+    pub budget: Option<Budget>,
+    pub source: GrantSource,
+    pub signature: CapabilitySignature,        // 必填：v2 里不存在未签名的授权
+}
+```
+
+与 v1 的差别及原因：
+
+| 差别 | 原因 |
+|---|---|
+| `signature` 必填 | v1 设为可选是因为没有签发方；现在信任内核就是签发方，未签名的授权不应可表示 |
+| `issued_to` 是 `Principal` | v1 是调用方自选的字符串，不可信 |
+| `single_use` 换成 `budget.uses` | v1 的字段从未被强制；统一进预算 |
+| `confirmation` | v0.1 的 L3 一律要求最终确认；v0.2 由授权说明是否需要，这样白名单内的出网和预算内的模型调用可以预先放行 |
+| `Network` 支持后缀匹配 | v1 只支持精确主机；后缀匹配是显式的另一种变体，不改变精确匹配的语义 |
+
+**永不可授予的资源**：没有任何 `Resource` 变体能表达“读取密钥的值”或“代替人完成购买”。
+这两类动作只能交还给人（与 LISA Warden 的不变量一致）。
+
+覆盖判定函数（纯函数，供 T02 调用）：`impl Grant { pub fn covers(&self, action: &Action) -> Coverage }`，
+其中 `Coverage` 为 `Covered`、`NotApplicable`、`Insufficient { reason }`。
+
+一个动作可能需要多条授权分别覆盖它的不同部分，所以覆盖以**单元**为粒度：
+
+```rust
+impl Action {
+    /// MoveFile → [DeleteFile{source}, WriteFile{destination}]；
+    /// Execute → [自身] + 每个 write_roots 条目一个 WriteFile；其余 → [自身]。每个单元都必须被覆盖（T02 §4.7）。
+    pub fn coverage_units(&self) -> Vec<Action>;
+}
+```
+
+`ProgramSelector` 的线上形态：`"any"`，或 `{"list": ["/usr/bin/git", "cargo"]}`（绝对路径精确匹配，裸名按 PATH 解析后的结果匹配）。
+
+严格度比较一律用显式函数，不依赖派生的 `Ord`（派生顺序没有安全含义）：
+
+```rust
+impl ConfirmationPolicy { pub fn stricter(a: Self, b: Self) -> Self; }   // Never < OncePerSession < Always
+impl PermissionMode     { pub fn stricter(a: Self, b: Self) -> Self; }   // Auto < AskMutating < ReadOnly
+impl NetworkNeed        { pub fn narrower(a: Self, b: Self) -> Self; }   // None < GatewayOnly < Allowlist < Full
+```
+
+### 4.6 预算与用量
+
+```rust
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub uses: Option<u64>,
+    pub requests: Option<u64>,
+    pub tokens_in: Option<u64>,
+    pub tokens_out: Option<u64>,
+    pub cost_usd_micros: Option<u64>,
+    pub wall_seconds: Option<u64>,
+    pub cpu_seconds: Option<u64>,
+    pub egress_bytes: Option<u64>,
+}
+
+pub struct Usage {
+    pub uses: u64, pub requests: u64, pub tokens_in: u64, pub tokens_out: u64,
+    pub cost_usd_micros: u64, pub wall_seconds: u64, pub cpu_seconds: u64, pub egress_bytes: u64,
+}
+
+impl Budget {
+    /// 返回第一个已用尽的维度；全部有余量则 `None`。`None` 字段表示该维度不限。
+    pub fn exhausted_by(&self, used: &Usage) -> Option<BudgetDimension>;
+    /// 两个预算取逐维度较小值，用于“会话预算 ∩ 授权预算”。
+    pub fn intersect(&self, other: &Budget) -> Budget;
+}
+```
+
+计数用饱和加法（`Usage::saturating_add`），溢出即视为用尽。
+
+`BudgetDimension` 的线上名与 `Budget` 的字段名一致：`uses`、`requests`、`tokens_in`、`tokens_out`、
+`cost_usd_micros`、`wall_seconds`、`cpu_seconds`、`egress_bytes`。
+
+### 4.7 会话信封
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode { ReadOnly, AskMutating, Auto }
+
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum SessionOrigin {
+    Interactive,                       // 人在终端或界面里对话
+    Channel { name: ItemName },        // 来自外部通道
+    Heartbeat,                         // 定时自驱
+    Task {                             // 持久任务；两个字段至少有一个
+        task: Option<TaskId>,          // v1 任务
+        external_ref: Option<String>,  // LISA 任务引擎里的任务 ID 等外部引用，≤ 128 字符
+    },
+    Subagent { parent: SessionId },    // 继承父会话的污点，授权不超过父会话
+}
+
+#[serde(deny_unknown_fields)]
+pub struct Envelope {
+    pub id: EnvelopeId,
+    pub session: SessionId,
+    pub issued_to: Principal,          // 恒为 Harness
+    pub generation: GenerationId,      // 签发时的当前代际
+    pub mode: PermissionMode,
+    pub origin: SessionOrigin,
+    pub grants: Vec<Grant>,
+    pub budget: Budget,
+    pub posture_digest: String,        // 签发时姿态的 sha256，姿态变化后信封须重签
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub signature: CapabilitySignature,
+}
+```
+
+信封的内容不由调用方决定：harness 只提交 `origin` 与期望的 `mode`，
+信任内核按当前代际里的模板（T02、T08）填入授权和预算。`mode` 只能被调用方调严，不能调松。
+
+### 4.8 调用请求与判定
+
+```rust
+#[serde(deny_unknown_fields)]
+pub struct CallRequest {
+    pub call: CallId,
+    pub tool: String,                  // harness 侧的工具名，如 "bash"、"write"、"web_fetch"
+    pub actions: Vec<Action>,          // 这次调用会产生的动作，1 到 16 个
+    pub summary: String,               // 给人看的一行摘要，≤ 200 字符
+    pub input_digest: String,          // 工具入参规范化 JSON 的 sha256
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum Effect { Allow, Deny, Ask }
+
+pub struct Reason { pub code: String, pub message: String }
+
+pub struct ExecConstraints {
+    pub profile: String,               // 执行器的沙箱档位名
+    pub limits: ExecLimits,            // 请求值与策略上限取较小
+    pub network: NetworkNeed,
+    pub write_roots: Vec<PathBuf>,
+}
+
+pub struct Decision {
+    pub call: CallId,
+    pub effect: Effect,
+    pub risk: RiskLevel,               // 各动作中的最高等级
+    pub reasons: Vec<Reason>,          // 拒绝或需确认时必填；放行时可空
+    pub approval: Option<ApprovalId>,  // 仅 effect = Ask
+    pub constraints: Option<ExecConstraints>, // 仅 effect = Allow 且含 Execute
+    pub audit_seq: u64,
+}
+```
+
+多动作的合成规则：任一动作 `Deny` 则整体 `Deny`；否则任一 `Ask` 则整体 `Ask`；否则 `Allow`。
+原因码是稳定的字符串，**注册表以 [T02 §4.8](./T02-policy.md) 为准**（含会话类的 `session_closed`、
+确认类的 `too_many_pending` 等由 T03、T04 提出、登记在那里的码）。
+
+`CallRequest` 的两条不变量：
+
+- 一次调用至多含一个 `Execute`（`Decision.constraints` 因此是单值）；违反时 T02 以 `unsupported_call_shape` 拒绝。
+- 动作由哪条通道执行（harness 进程内、执行器、模型网关、能力仓、确认代理）**不由请求声明**，
+  而是按动作种类推断，推断表见 [T02 §4.7](./T02-policy.md) 的 `channel_attestation`。
+
+`CallRequest` 是 harness 的**声明**，不是事实。对会经过执行器的动作，执行器在真正运行前要核对实际参数与
+已授权的 `Action` 一致（T06）；对 harness 进程内完成的动作（如 LISA 自己写文件），内核无法强制，
+只能靠文件权限兜底，这一点要在姿态报告和文档里如实写明。
+
+### 4.9 隔离证明
+
+`IsolationLevel` 及其非线性的 `satisfies` 矩阵**保持不变**。新增的是“由谁说了算”：
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum MachineBoundary { Container, Vm, Jail, AppSandbox, None, Unknown }
+
+#[serde(tag = "feature", rename_all = "snake_case")]
+pub enum SandboxFeature {
+    UidSeparation, NoNewPrivs, Rlimits, CgroupLimits,
+    Landlock { abi: u8 }, Seccomp,
+    UserNamespace, MountNamespace, NetworkNamespace,
+    Jail, Capsicum, Rctl,   // 后三项为 FreeBSD（T15）
+    PersonalDataHidden,     // 姿态里列出的个人数据挂载对该沙箱不可见；人明确授予的路径除外（T06）
+}
+
+pub struct IsolationAttestation {
+    pub level: IsolationLevel,         // 执行器实际达到的等级
+    pub features: BTreeSet<SandboxFeature>,
+    pub boundary: MachineBoundary,
+    pub backend: String,               // 如 "linux-landlock"、"freebsd-jail"、"none"
+}
+```
+
+带姿态的满足判定（纯函数，T02 使用）：
+
+```rust
+pub fn isolation_satisfied(
+    required: IsolationLevel,
+    provided: &IsolationAttestation,
+    posture: &Posture,
+) -> bool
+```
+
+规则：
+
+1. 先按现有矩阵判断 `provided.level.satisfies(required)`，成立即满足。
+2. 否则，仅当 `required == MicroVm` 且 `provided.level == Sandbox` 且 `provided.boundary` 属于
+   `Container`、`Vm`、`Jail` 时，再看姿态：
+   - `Disposable`：满足；
+   - `Personal`：仅当 `provided.features` 含 `PersonalDataHidden` 时满足。
+3. 其余情况不满足。
+
+也就是说，“机器本身是可丢弃边界”可以替代 microVM，但前提是确有外层边界，并且个人数据要么不存在、要么对该沙箱不可见。
+`AppSandbox`（Android）与 `None`、`Unknown` 一样**永远不能替代 microVM**，所以 Android 上 L2 动作默认被拒（T16）。
+`Brokered` 的语义不变：只有经代理的通道（模型网关、执行器的受控出网、确认代理）才满足 L3。
+
+这张矩阵要逐项锁定测试，做法同现有的 `the_transition_matrix_is_pinned`。
+
+### 4.10 姿态
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum PostureKind { Disposable, Personal }
+#[serde(rename_all = "snake_case")]
+pub enum EgressControl { Enforced, Cooperative, None }
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalSeparation { Full, Degraded }
+
+pub struct DegradedReason { pub code: String, pub message: String }
+
+pub struct Posture {
+    pub kind: PostureKind,
+    pub boundary: MachineBoundary,
+    pub principal_separation: PrincipalSeparation,
+    pub egress_control: EgressControl,
+    pub sandbox_backend: String,
+    pub sandbox_features: BTreeSet<SandboxFeature>,
+    pub personal_mounts: Vec<PathBuf>,
+    pub cpu_limit_millis: Option<u32>,   // 2 核为 2000
+    pub memory_limit_bytes: Option<u64>,
+    pub degraded: Vec<DegradedReason>,
+    pub determined_at: DateTime<Utc>,
+}
+
+impl Posture { pub fn digest(&self) -> String; }   // 规范化 JSON 的 sha256，不含 determined_at
+```
+
+姿态由 T07 判定，这里只定义形状。
+
+### 4.11 污点
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum TaintKind { Web, Mail, Repository, ThirdPartyMcp, Channel, Desktop, File, Unknown }
+// Desktop：来自 agent 图形桌面内的对话入口（T13 的桌面级 LISA 访问）
+
+pub struct TaintSource {
+    pub kind: TaintKind,
+    pub reference: String,             // URL、仓库地址、服务器名等，≤ 256 字符
+    pub call: Option<CallId>,
+    pub at: DateTime<Utc>,
+}
+
+pub struct TaintState {
+    pub sources: Vec<TaintSource>,     // 最多保留 64 条
+    pub dropped: u64,                  // 超出上限后只计数
+}
+
+impl TaintState { pub fn is_tainted(&self) -> bool; }
+```
+
+不变量：**污点只增不减**，没有清除接口；子代理会话创建时继承父会话的污点。
+`TaintSource.at` 由信任内核在收到标记时填写，不采信调用方给的时间。
+
+### 4.12 变更归类
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum Ring { Ring0, Ring1, Ring2 }
+
+#[serde(rename_all = "snake_case")]
+pub enum ChangeDirection { Tighten, Loosen, Neutral }
+
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Tool, Skill, Agent, Hook, Memory, Schedule, Channel, UiPanel, Service, Package,
+    ModelProvider, ModelRoute, PolicyRule, HarnessParam, LisaConfig,
+}
+
+#[serde(deny_unknown_fields)]
+pub struct ChangeClassification {
+    pub ring: Ring,                        // 所有操作里最靠内的环
+    pub direction: ChangeDirection,        // 任一操作为 Loosen 则整体 Loosen
+    pub kinds: BTreeSet<HarnessKind>,
+    pub executable: bool,                  // 是否新增或修改了可执行内容
+    pub adds_egress: Vec<String>,          // 新增的出网目标
+    pub adds_secret_refs: Vec<SecretName>, // 新增引用的密钥
+    pub packages: Vec<String>,
+}
+```
+
+归类由 T08 的确定性代码计算，**不采信提案方自报的归类**。`Ring` 的派生顺序没有安全含义，
+比较“更靠内”要用显式函数 `Ring::innermost(a, b)`。
+
+### 4.13 审计记录
+
+```rust
+pub struct AuditRecord {
+    pub v: u8,                             // 记录格式版本，当前为 1
+    pub seq: u64,
+    pub ts: DateTime<Utc>,
+    pub prev: String,                      // 上一条记录原始字节的 sha256；首条为 64 个 0
+    pub kind: String,                      // 事件名，取值见 00 §7
+    pub principal: Principal,
+    pub session: Option<SessionId>,
+    pub call: Option<CallId>,
+    pub change: Option<ChangeId>,
+    pub generation: Option<GenerationId>,
+    pub summary: String,                   // ≤ 200 字符，不含密钥与模型内容
+    pub data: serde_json::Value,           // 各事件自己的结构，定义在所属模块
+}
+```
+
+`kind` 用字符串而不是枚举，是为了让旧版本能读新版本写的日志；合法取值由 [00 §7](./00-conventions.md) 的注册表约束，
+并有一条测试断言代码里出现的事件名都在注册表中。
+
+### 4.14 签名
+
+把 `capability_signing.rs` 泛化为：
+
+```rust
+pub trait Signable: Serialize {
+    /// 签名域分隔串，防止一种类型的签名被当作另一种类型的签名。
+    const DOMAIN: &'static str;        // "andromeda.grant.v2"、"andromeda.envelope.v2" 等
+}
+
+pub fn signing_bytes<T: Signable>(value: &T) -> Result<Vec<u8>, SignatureError>;
+// = DOMAIN + "\n" + canonical_json(去掉 signature 字段后的 value)
+
+pub fn sign<T: Signable>(key: &SigningKey, value: &T) -> Result<CapabilitySignature, SignatureError>;
+pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
+    -> SignatureStatus;
+```
+
+- v1 的 `Capability` 签名字节保持逐字节不变（不加域分隔），已有记录继续可验。
+- 信任内核的签名密钥种子由 T04 在首次启动时生成并存入 `kernel/keys/`；本 crate 仍然不调用任何随机数源。
+- 密钥 ID 取公钥 sha256 的前 16 个十六进制字符。
+
+这关闭了 v0.1 遗留的“capability 自签发”：签发方是信任内核，私钥在 `kernel/` 下，harness 与工具进程读不到。
+
+### 4.15 与 v1 的兼容
+
+- `ActionPlan` 的 `schema_version` 为 1 时按现有类型解析，行为不变。
+- `schema_version` 为 2 时，动作用 `ActionSpecV2 { id, name, action: Action, depends_on, risk, recovery }`；
+  不再有 `required_capabilities`（授权由内核按信封匹配）。
+- 提供 `impl TryFrom<&ActionSpec> for Action`，把 v1 的 `target` 与 `arguments` 转成带类型的字段；
+  转不了的（例如 `host:port` 里端口不可解析）返回错误而不是猜测。
+- v1 的 `Capability` 仍可用于 `/v1/tasks`，但不能出现在信封里。
+
+### 4.16 路径布局 `Paths`
+
+[00 §3](./00-conventions.md) 的路径是 Linux 默认值，FreeBSD、Android 各有映射（T15、T16）。为了让任何模块都不写死路径，
+本 crate 提供一个纯数据的布局类型（不做 I/O，不探测平台）：
+
+```rust
+pub enum InstallLayout { LinuxFhs, FreeBsdLocal, AndroidApp { files_dir: PathBuf, native_lib_dir: PathBuf } }
+
+pub struct Paths {
+    pub bin_dir: PathBuf,            // andromeda、andromedad 等可执行文件
+    pub lib_dir: PathBuf,            // /usr/lib/andromeda 的对应位置
+    pub config_dir: PathBuf,         // /etc/andromeda
+    pub runtime_dir: PathBuf,        // /run/andromeda
+    pub spawner_private_dir: PathBuf,// /run/andromeda-sandbox
+    pub home: PathBuf,               // ANDROMEDA_HOME
+    pub lisa_home: PathBuf,
+    pub workspace: PathBuf,          // 规范路径 /workspace
+}
+impl Paths {
+    pub fn for_layout(layout: &InstallLayout) -> Self;
+    pub fn with_home(self, home: PathBuf) -> Self;   // 部署配置覆盖
+    pub fn control_socket(&self) -> PathBuf;
+    pub fn kernel_dir(&self) -> PathBuf;
+    // …其余派生路径各一个函数，名称与 00 §3 的条目一一对应
+}
+```
+
+调用方（T04、T10 等）按平台选择 `InstallLayout` 并叠加部署配置。CI 加一条检查：除本模块与测试外，代码里不得出现
+`/var/lib/andromeda`、`/run/andromeda`、`/usr/lib/andromeda`、`/etc/andromeda` 字面量（T17）。
+
+### 4.17 失败路径
+
+本 crate 的错误类型都用 `thiserror`，每种校验失败对应一个变体，文案面向操作员而不是开发者
+（沿用 v0.1 “把启动失败打印得可读”的做法）。任何解析失败都不得降级为默认值。
+
+## 5. 测试计划
+
+| 类别 | 内容 |
+|---|---|
+| Golden | 每个新类型一份手写的完整 JSON，锁定序列化结果；改 wire 格式必须同时改 golden 与文档 |
+| 拒绝未知字段 | `Action`、`Resource` 的每个变体、`Grant`、`Envelope`、`CallRequest`、`Budget` 各一条 |
+| 不变量 | 相对路径、越过根的 `..`、空程序名、含 NUL 的参数、带端口的主机名、非法名称 |
+| 锁定表 | 风险下限表；带姿态的隔离满足矩阵（`required` × `level` × `boundary` × 姿态 × 是否隐藏个人数据的全组合） |
+| 覆盖判定 | `Grant::covers` 对每种资源的正反例；后缀匹配不得匹配裸域名本身 |
+| 预算 | 逐维度用尽、交集、饱和加法 |
+| 签名 | 篡改任一字段后验签失败；域分隔串不同则验签失败；v1 签名字节与升级前一致 |
+| 兼容 | v1 → v2 动作转换的正反例；v1 的任务记录仍能解析 |
+| 属性测试 | 路径归一化、主机匹配（既有评审建议的 property test 目标） |
+| 事件名 | 代码中出现的审计事件名都在注册表里 |
+
+对应验收门：间接支撑 G-S1、G-S3、G-S4（类型层面让违规状态不可表示）。
+
+## 6. 工作分解
+
+| 编号 | 内容 | 依赖 | 里程碑 | 估时 |
+|---|---|---|---|---|
+| T01-1 | 现有文件移入 `v1/`，crate 根 re-export 不变，全部既有测试通过 | — | M1 | 0.5 人日 |
+| T01-2 | ID、名称类型、`Principal` | T01-1 | M1 | 1 人日 |
+| T01-3 | `Action` 及不变量、风险下限表 | T01-2 | M1 | 2 人日 |
+| T01-4 | `Resource`、`Grant`、`covers` | T01-3 | M1 | 3 人日 |
+| T01-5 | `Budget`、`Usage` | T01-2 | M1 | 1 人日 |
+| T01-6 | `Envelope`、`CallRequest`、`Decision` | T01-4、T01-5 | M1 | 2 人日 |
+| T01-7 | `IsolationAttestation`、`Posture`、带姿态的满足判定 | T01-2 | M1 | 2 人日 |
+| T01-8 | 签名泛化，保持 v1 字节兼容 | T01-4 | M1 | 2 人日 |
+| T01-9 | `TaintState`、`AuditRecord` | T01-2 | M1 | 1 人日 |
+| T01-10 | `Ring`、`ChangeClassification`、`HarnessKind`、`HarnessChange` 的风险下限 | T01-3 | M2 | 1.5 人日 |
+| T01-11 | v1 → v2 转换与 `ActionPlan` schema 2 | T01-3 | M1 | 1.5 人日 |
+| T01-12 | `schemas/v2/` 下的 JSON Schema 与漂移测试 | T01-6、T01-10 | M2 | 2 人日 |
+| T01-13 | `Paths` 与 `InstallLayout`；硬编码路径的 CI 检查 | T01-1 | M1 | 1.5 人日 |
+| T01-14 | `coverage_units`、严格度比较函数、`ProgramSelector`、保留环境变量名校验 | T01-3、T01-4 | M1 | 1.5 人日 |
+
+## 7. 完成定义
+
+- `cargo test -p andromeda-core` 全绿，既有 49 个测试一个不少；
+- 每个对外类型都有 golden 测试和拒绝未知字段测试；
+- 风险下限表与隔离满足矩阵有逐项锁定测试；
+- `cargo clippy -p andromeda-core --all-targets -- -D warnings` 无告警，不含 `unsafe`；
+- 本文档与代码一致，改了类型就改了文档。
+
+## 8. 未决问题
+
+1. `Execute.program` 允许非绝对路径时，由谁做 PATH 解析、解析结果是否写回审计。倾向：执行器解析，并把解析后的绝对路径写入 `exec.started`。
+2. `ModelCall` 是否需要带预估 token 数以便事前预算检查，还是只做事后计量加硬上限。倾向：事后计量，网关侧对单次请求的 `max_tokens` 做上限。
+3. `HostPattern::Suffix` 是否需要公共后缀表防止 `.com` 这类过宽的后缀。倾向：需要，至少拒绝不含第二个点的后缀。
+4. `Envelope` 的默认有效期。倾向：交互式 12 小时，自驱类 1 小时，可在 `harness.toml` 调整。

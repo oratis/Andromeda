@@ -2,6 +2,20 @@
 
 Andromeda 的目标是探索一个以 AI agent 为核心、覆盖尽可能广泛 PC 硬件，并兼容主流桌面软件生态的操作系统。
 
+## v0.2 改版（提案，待确认）
+
+新定位是“轻量 AI 原生边缘机 + 内置 LISA”，与下文 v0.1 的桌面操作系统路线不同。
+评审与改版计划集中在 [`v0.2/`](./v0.2/README.md)：
+
+- [总览、一页结论与待确认决策](./v0.2/README.md)
+- [现有设计与技术方案评审](./v0.2/01-design-and-tech-review.md)
+- [目标架构](./v0.2/02-target-architecture.md)
+- [平台版本与打包](./v0.2/03-platforms-and-packaging.md)
+- [改版路线图](./v0.2/04-roadmap.md)
+- [开发文档：模块拆分、共享约定与交接](./v0.2/dev/README.md)
+
+以下各节是 v0.1 的文档，在改版决策确认前保持原样。
+
 ## 调研
 
 - [PC 与 macOS 操作系统全景及 Andromeda 架构建议](./os-landscape-and-andromeda-architecture.md)

@@ -1,0 +1,967 @@
+# T05 · 模型网关与密钥代理（`andromeda-gateway`）
+
+> 所属：技术模块。里程碑：M1 实现（密钥库、服务商注册表、路由、网关、计量、探测），M2 会话归属与代际重载，
+> M3 宿主注入后端（macOS），M4 Android Keystore 后端。
+> 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)（§4.5 `Resource::Model`/`Resource::Secret`、§4.6 `Budget`/`Usage`）、
+> [T02 策略](./T02-policy.md)（§4.4 `@models`、§4.11 `ModelCall`）、[目标架构 §7](../02-target-architecture.md)。
+>
+> 陈述分级按 [00 §9.3](./00-conventions.md)：带路径的是**现状**；关于服务商 API 与 LISA 未核对行为的标**待核实**；
+> 数值预算标**目标值**；其余是**设计**。文中 “LISA 现状” 指 LISA v0.34.0 @ `f45c07c`（[README 基线](../README.md)）里逐行读过的代码。
+> 模型 ID 一律写成 `<model-id>` 占位，除非它出现在 LISA 代码里。
+
+## 1. 目的与范围
+
+本模块让“真实模型 key 只存在于信任内核”成为机制：LISA 只拿到一个只在本机回环有效的网关令牌，
+所有模型流量经 `127.0.0.1:7780` 上的凭据注入反向代理转发，网关在途中做准入、预算、计量与审计。范围：
+
+- 密钥库：落盘格式、`SecretBackend` 抽象、`/v2/secrets` 三个端点；
+- 服务商注册表 `providers.toml` 与路由 `routes.toml` 的语义（T08 把这两个 Ring 1 文件的语义交给本文）；
+- 路由注入 LISA 的环境变量（T11 的启动规格中与模型相关的部分以本文为准）；
+- 网关 HTTP：路径方案、令牌、请求校验、头改写、上游 TLS、流式透传、超时、SSRF 防护；
+- 会话归属、用量抽取、预算预检与事后记账、价格表；
+- 网关生成的、按服务商形状返回的错误；`model.request`、`secret.*`、`budget.exceeded` 审计；
+- `/v2/models/providers`、`/v2/models/routes`、`/v2/models/probe`、`/v2/usage`。
+
+**不做**：协议翻译、托管推理、内置任何 key（[02 §7.1](../02-target-architecture.md)）；策略判定本身（T02）；
+用量账本的存储实现（T03，本文定义接口）；预算的产品语义与配置示例（[F05](./F05-budgets-usage.md)）；向导交互（[F01](./F01-onboarding-keys.md)）。
+
+## 2. 依赖关系
+
+| 方向 | 模块 | 关系 |
+|---|---|---|
+| 依赖 | T01 | `SecretName`、`ProviderId`、`ModelPurpose`、`Budget`、`Usage`、`Resource::Model`、`Action::ModelCall`、`AuditRecord` |
+| 依赖 | T02 | 会话请求调用 `evaluate_model_call`；`envelope_spec` 需要本文提供的 `model_routes` |
+| 依赖 | T03 | 实现本文 §4.8.4 的 `UsageLedger`；提供会话信封与会话用量（`SessionLookup`）；审计写入 |
+| 依赖 | T04 | 宿主进程：启动序列第 10 步、端点注册、紧急停止、监督器在拉起 LISA 前向本模块申请令牌 |
+| 依赖 | T06 | 内核级出网规则需放行 `andromeda` 账户访问服务商；`agent` 不可达 7780 |
+| 被依赖 | T08 | 校验 `models/*.toml`（V5）、上游主机差异（V9）、嵌入密钥扫描（V7）、`model.route` 验证项 |
+| 被依赖 | T10、F01、F05 | `keys`、`setup`、`usage` 的服务端 |
+| 被依赖 | T11 | LISA 启动环境里的模型变量；上游改动 L3、L8 的接口约定 |
+| 被依赖 | T14、T16 | 宿主注入与 Keystore 后端的接入点 |
+
+## 3. 现状
+
+Andromeda 里没有网关或密钥库代码。可复用的做法与已有依赖：
+
+| 项 | 现状 | 本模块的处理 |
+|---|---|---|
+| 令牌文件与比较 | [`andromeda-taskd/src/auth.rs`](../../../crates/andromeda-taskd/src/auth.rs)：目录 0700、文件 0600 启动时断言；`create_new` + 创建时设权限 + 临时文件 `rename` 原子写；常量时间比较；令牌用 `uuid` v4 字节生成以免引入第三个 `getrandom` 版本；`Debug` 遮蔽 | 密钥库与网关令牌原样沿用这几条 |
+| HTTP 栈 | `Cargo.lock` 已有 `hyper` 1.11、`hyper-util` 0.1.20、`http`、`http-body-util`、`tower`、`bytes`、`subtle`、`zeroize`、`memchr`；没有任何 TLS crate | 服务端与客户端都用 `hyper`；新增 `rustls` 一族（§4.13） |
+| 只接受回环 | `ensure_loopback_bind`（[`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-taskd/src/lib.rs)） | 用于 7780 |
+
+LISA 侧与本文相关的事实（LISA 现状，均为逐行读过的代码）：
+
+| 事实 | 位置 |
+|---|---|
+| 按模型名前缀选 provider：`claude-` → Anthropic，`gemini-` → Gemini，`gpt-`/`o1`/`o3`/`o4`/`chatgpt-` → OpenAI，命中预设表前缀 → OpenAI 兼容预设，否则若设了 `LISA_BASE_URL` → OpenAI 兼容兜底 | `src/providers/registry.ts` `detectProvider` |
+| 设了 `LISA_BASE_URL` 时，非预设的 OpenAI 族模型（含 `gpt-*`）也走它，`OPENAI_BASE_URL` 被忽略；key 取 `LISA_API_KEY ?? TAKO_KEY ?? OPENAI_API_KEY` | `registry.ts` `exactModelRoute` |
+| 预设表 13 家的 `baseURL` 写死（xAI `https://api.x.ai/v1`、Moonshot `https://api.moonshot.cn/v1`、DeepSeek `https://api.deepseek.com/v1` 等），各自读 `XAI_API_KEY`、`MOONSHOT_API_KEY` 等 | `registry.ts` `OPENAI_COMPAT_PRESETS` |
+| Anthropic：`ANTHROPIC_AUTH_TOKEN`（发 `Authorization: Bearer`）优先于 `ANTHROPIC_API_KEY`；后者以 `X-Api-Key` 发送并显式清掉 `Authorization`；`ANTHROPIC_BASE_URL` 覆盖默认 `https://api.anthropic.com` | `registry.ts` `resolveAnthropicAuth`、`src/providers/anthropic.ts` 构造函数 |
+| OpenAI：`chat.completions.create`，`stream: true`、`stream_options: { include_usage: true }` | `src/providers/openai.ts` |
+| Gemini：`@google/genai`，`GEMINI_API_KEY ?? GOOGLE_API_KEY`，`GEMINI_BASE_URL` 经 `httpOptions.baseUrl`，`apiVersion` 固定 `v1beta`，key 走 `x-goog-api-key` 头（代码注释原话） | `src/providers/gemini.ts` |
+| 用途路由只有两档：`LISA_MODEL`（chat、plan、execute）与 `LISA_MODEL_SMALL`（triage、classify、summarize、watch）；后者未设时自动选同族小模型（如 `claude-haiku-4-5`）；`local://` 引用直连本地运行时 | `src/model/router.ts`、`src/model/local.ts` |
+| `LISA_MODEL_FALLBACK` 逗号分隔的备用模型链 | `registry.ts` `providerForModel` |
+| 默认模型 `claude-sonnet-4-6` | `src/llm.ts` |
+| 启动时从 `$LISA_HOME/config.env` 补齐**未设置或为空**的环境变量 | `src/env.ts` `loadConfigEnv`、`src/paths.ts` |
+| 托管推理：设了 `LISA_MANAGED_SESSION` 时，缺 key 的模型改走 LISA 云网关 | `registry.ts` `managedConfig` |
+| `LISA_EMBED_MODEL` 只构造直连 Ollama 的嵌入器 | `src/memory/embedding.ts` |
+| Anthropic、OpenAI SDK 会对连接错误、408/409/429/5xx 自行重试（默认两次） | LISA `docs/PROVIDERS.md`（文档陈述，SDK 行为本身待核实） |
+
+## 4. 设计
+
+### 4.1 源码布局与对外接口
+
+```text
+crates/andromeda-gateway/src/
+├── lib.rs           start()、GatewayHandle
+├── secrets/         mod.rs（SecretStore、SecretValue）、backend.rs（trait）、file.rs、host.rs、import.rs
+├── registry/        providers.rs、routes.rs、pricing.rs、direction.rs、lisa_env.rs
+├── token.rs         网关令牌
+├── proxy/           server.rs、family.rs、request.rs、upstream.rs、resolver.rs、tap.rs、errors.rs
+├── meter.rs         归属、预检、记账
+├── probe.rs
+├── api.rs           控制接口处理函数（由 T04 注册进端点表）
+└── wire.rs          线上 DTO 与 golden 测试
+```
+
+```rust
+pub async fn start(deploy: &GatewayDeploy, secrets: SecretStore, models: CompiledModels,
+                   budget: BudgetConfig, deps: GatewayDeps) -> Result<GatewayHandle, GatewayError>;
+
+pub struct GatewayDeps {
+    pub ledger: Arc<dyn UsageLedger>,          // T03 实现，§4.8.4
+    pub sessions: Arc<dyn SessionLookup>,      // T03 实现，§4.7
+    pub audit: Arc<dyn AuditSink>,             // T03
+    pub rules: Arc<RwLock<Arc<RuleSet>>>,      // T02，代际切换时由 T04 替换
+}
+
+impl GatewayHandle {
+    pub fn reload(&self, models: CompiledModels, budget: BudgetConfig) -> ReloadOutcome; // { lisa_env_changed: bool }
+    pub fn set_stopped(&self, stopped: bool);                                   // 置真即中止全部在途请求，§4.9
+    pub fn issue_token(&self, label: TokenLabel, ttl: Option<Duration>, budget: Option<Budget>)
+        -> Result<IssuedToken, GatewayError>;                                   // budget：令牌预算，§4.8.2
+    pub fn revoke_label(&self, label: TokenLabel);
+    pub fn revoke_all(&self);
+    pub fn lisa_env(&self, token: &IssuedToken) -> LisaModelEnv;                // §4.5.4
+    pub fn model_routes(&self) -> Vec<(ProviderId, Vec<String>)>;               // 给 T02 EnvelopeRequest.model_routes
+    pub async fn probe(&self, provider: &ProviderId, model: Option<&str>) -> Result<ProbeResult, GatewayError>;
+    pub async fn shutdown(self, grace: Duration);
+}
+
+// 以下是纯函数，T08 在校验变更时直接调用，不需要运行中的网关
+pub fn compile_models(builtin: &str, overlay: Option<&str>, routes: Option<&str>,
+                      secrets: &SecretIndex) -> Result<(CompiledModels, Vec<Finding>), ModelsError>;
+pub fn upstream_hosts(models: &CompiledModels) -> BTreeSet<String>;                     // 给 T08 V9
+pub fn models_direction(old: &CompiledModels, new: &CompiledModels) -> DirectionReport;  // 给 T08 V12，§4.4.4
+```
+
+`SecretValue`、`IssuedToken.value` 都不实现 `Serialize`、`Display`；`Debug` 输出 `<redacted>`。
+
+### 4.2 密钥库
+
+#### 4.2.1 落盘布局（文件后端）
+
+```text
+$ANDROMEDA_HOME/kernel/secrets/          0700 andromeda
+├── meta/                                0700
+│   └── anthropic_api_key.json           0600  元数据，不含值
+├── values/                              0700
+│   └── anthropic_api_key                0600  值的原始字节，无换行
+└── gateway_tokens.json                  0600  网关令牌的 sha256 列表（§4.6.2），不含令牌本身
+```
+
+元数据与值分两个文件，是为了让列表、探测、审计这些路径**从不打开值文件**。`meta/<name>.json`：
+
+```json
+{"schema":1,"name":"anthropic_api_key","created_at":"2026-12-03T15:02:11Z","updated_at":"2026-12-03T15:02:11Z",
+ "set_by":"operator","source":"tty",
+ "last_probe":{"at":"2026-12-03T15:02:12Z","provider":"anthropic","ok":true,"http_status":200,"latency_ms":212,"error":null}}
+```
+
+`source` 取值 `tty`、`stdin`、`file`、`import`、`host`，由调用方声明，仅作记录。不记录值的长度、前缀、摘要。
+
+**值的约束**：1–8192 字节，每个字节在 `0x21..=0x7E`（可见 ASCII，无空格、无 CR/LF）。这条同时防止头注入：
+值会被拼进上游请求头。CLI 在发送前去掉 stdin 末尾的一个换行（T10）。
+
+**写入**（`put`）：`values/.tmp-<uuid>` 以 `create_new` + 0600 创建 → 写 → `fsync` → `rename` 为 `values/<name>` → `fsync` 目录；
+再以同样方式写 `meta/<name>.json`。**元数据存在即密钥存在。** 删除先删元数据再删值。
+**启动恢复**：有值无元数据（写到一半崩溃）→ 删除值；有元数据无值 → 删除元数据并在日志里说明；`.tmp-*` 一律删除。
+权限检查沿用 00 §3.3：任一项宽于 0700/0600 拒绝启动。
+
+**内存**：启动时把全部值读入 `HashMap<SecretName, SecretValue>`，`SecretValue(Zeroizing<Vec<u8>>)`，替换或删除时旧值随 drop 清零。
+读值的唯一入口是 crate 内可见的 `expose()`，调用点只有两个：拼上游鉴权头（§4.6.5）与嵌入密钥扫描（下）。
+`andromedad` 启动时设置 `PR_SET_DUMPABLE=0` 与 `RLIMIT_CORE=0`（见 §10），避免核心转储与同 UID 的 ptrace 拿到内存中的值
+（用锁文件里已有的 `rustix` 的安全封装；具体函数是否为安全接口待核实，否则交给沙箱启动器在 `exec` 前设置）。
+
+**给 T08 的扫描接口**：`SecretStore::scan(&self, haystack: &[u8]) -> Vec<SecretName>`，对每个长度 ≥ 8 的值做逐字子串查找（`memchr::memmem`），
+另查其标准 base64 与小写十六进制编码。T08 拿到的只是命中的名称，永远拿不到值。
+
+#### 4.2.2 后端抽象
+
+```rust
+pub trait SecretBackend: Send + Sync {
+    fn kind(&self) -> BackendKind;                           // File | Host | AndroidKeystore
+    fn writable_by(&self, p: Principal) -> bool;             // Host 后端只接受 Principal::Host 写入
+    fn load_all(&self) -> Result<Vec<(SecretMeta, SecretValue)>, SecretError>;
+    fn put(&self, meta: &SecretMeta, value: &SecretValue) -> Result<(), SecretError>;
+    fn update_meta(&self, meta: &SecretMeta) -> Result<(), SecretError>;  // 记探测结果
+    fn delete(&self, name: &SecretName) -> Result<bool, SecretError>;
+}
+```
+
+| 后端 | 用于 | 行为 |
+|---|---|---|
+| `file` | Linux、FreeBSD、macOS guest 的回退 | §4.2.1 |
+| `host` | macOS guest（[T14](./T14-macos-app.md)） | 只在内存；值由宿主应用在 guest 启动、key 变更时经宿主通道以 `host` 主体 `PUT /v2/secrets/{name}` 注入，从不写 guest 磁盘。guest 内 operator 的写入返回 403 `forbidden`，`details.reason = "host_managed"` |
+| `android_keystore` | Android（[T16](./T16-android.md)） | 值以 Keystore 持有的密钥加密后存应用私有目录；解密经应用的 JNI 桥。接口在 M4 由 T16 定稿 |
+
+后端由部署配置 `[secrets] backend` 选择（Ring 0，§5），对话无法更改。
+
+**编排平台注入**：部署配置 `[secrets] import_dir`（默认空 = 不导入）。启动时对目录下每个文件名合法（`SecretName`）的普通文件或指向目录内的符号链接
+（兼容 Kubernetes 的 `..data` 布局）：值不同或不存在则导入，`source = "import"`，写 `secret.set`。
+**不支持环境变量注入**：edition 2024 下 `std::env::remove_var` 是 unsafe，`andromedad` 无法把读过的变量从自己的环境里清掉，
+而值留在 `/proc/<pid>/environ` 里违背本模块的前提。这与 [02 §7.3](../02-target-architecture.md) 的说法不同，见 §10。
+
+### 4.3 密钥端点
+
+主体按 [00 §4.3](./00-conventions.md)：operator、host。T04 为这三个端点使用 `BodyLimit::Secret`（16 KiB），且**任何层都不记录请求体**。
+
+`GET /v2/secrets` → 200
+
+```json
+{"backend":"file",
+ "secrets":[{"name":"anthropic_api_key","providers":["anthropic"],"created_at":"2026-12-03T15:02:11Z",
+             "updated_at":"2026-12-03T15:02:11Z","set_by":"operator","source":"tty",
+             "last_probe":{"at":"2026-12-03T15:02:12Z","provider":"anthropic","ok":true,"http_status":200,"latency_ms":212,"error":null}}],
+ "unreferenced":[]}
+```
+
+`providers` 是当前生效的注册表里 `secret` 等于该名称的服务商；`unreferenced` 列出没有任何服务商引用的密钥名（不报错，只提示）。
+
+`PUT /v2/secrets/{name}`，请求体（`deny_unknown_fields`）：
+
+```json
+{"value":"<密钥值>","source":"tty"}
+```
+
+| 结果 | 响应 |
+|---|---|
+| 新建 | 201 `{"secret":{…同上的单项…},"created":true}` |
+| 替换 | 200 `{"secret":{…},"created":false}` |
+| 名称不合 `SecretName`、值越界或含非法字节、未知字段 | 400 `bad_request`，`details.field` 指明字段；**错误信息不回显值** |
+| `host` 后端且调用方不是 host | 403 `forbidden`，`details.reason = "host_managed"` |
+
+写入后内存立即替换，**下一个网关请求即用新值，LISA 不需要重启**（LISA 只持有网关令牌）。
+审计 `secret.set`：`{"name":"anthropic_api_key","created":true,"source":"tty","backend":"file","set_by":"operator"}`。
+
+`DELETE /v2/secrets/{name}` → 200 `{"deleted":"anthropic_api_key","providers_affected":["anthropic"]}`；不存在 → 404 `not_found`。
+已在途的请求不受影响（鉴权头已拼好）；之后引用它的请求得到 `secret_missing`。审计 `secret.deleted`：`{"name":…,"providers_affected":[…]}`。
+
+### 4.4 服务商注册表
+
+#### 4.4.1 来源与合并
+
+| 层 | 位置 | 环 | 内容 |
+|---|---|---|---|
+| 内置 | `/usr/lib/andromeda/providers/builtin.toml` | 0 | 随版本发布的服务商定义 |
+| 覆盖 | 当前代际 `$ANDROMEDA_HOME/harness/models/providers.toml`（出厂内容在 `/usr/lib/andromeda/defaults/harness/models/providers.toml`，只有 `schema = 1`） | 1 | 新增服务商；修改内置服务商的部分字段；价格表 |
+
+合并：覆盖层 `[[provider]]` 的 `id` 与内置相同 → 逐字段覆盖，**只允许**覆盖 `display_name`、`base_url`、`secret`、`models`、`enabled`、
+`extra_headers`、`limits`、`probe`、`require_stream_usage`；改 `family`、`network`、`auth` 是编译错误。`id` 不同 → 新服务商，必填项必须齐全。
+
+#### 4.4.2 条目 schema
+
+| 键 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|---|---|
+| `id` | `ProviderId` | ✔ | — | `anthropic`、`openai`、`gemini` 三个 ID 只能由内置层定义 |
+| `display_name` | 字符串 | | `id` | ≤ 64 字符 |
+| `family` | `anthropic`/`openai`/`gemini` | ✔ | — | 协议族。非内置三家的服务商只能是 `openai`（LISA 的兜底通道只说 OpenAI 协议，§4.5.3） |
+| `base_url` | URL | ✔ | — | 上游 API 根。`openai` 族包含版本段（如 `/v1`），其余族不含 |
+| `network` | `public`/`local` | | `public` | `public` 必须 `https`，解析出的地址必须是公网单播；`local` 允许 `http`，地址必须是回环或私网（§4.6.6） |
+| `secret` | `SecretName` | `public` 时 ✔ | — | 默认命名 `<id 中 - 换成 _>_api_key`（与 T10 一致） |
+| `auth` | `{ header, value }` | 有 `secret` 时 ✔ | — | `header` 匹配 `^[a-z][a-z0-9-]{0,63}$` 且不在禁用表（`host`、`content-length`、`transfer-encoding`、`connection`、`cookie`、`te`、`upgrade`、`proxy-*`）；`value` 恰含一个 `{secret}`，其余为可见 ASCII |
+| `models` | 字符串数组 | | `["*"]` | 服务商级模型白名单，条目精确或尾部 `*` |
+| `paths` | 字符串数组 | | 族的全集 | 只能收窄 §4.6.4 的族白名单 |
+| `extra_headers` | 表 | | `{}` | 固定的非敏感头，值为可见 ASCII |
+| `require_stream_usage` | 布尔 | | `public` 为 `true`，`local` 为 `false` | 仅 `openai` 族：流式请求必须带 `stream_options.include_usage = true` |
+| `enabled` | 布尔 | | `true` | |
+| `probe` | `{ kind = "models" }` 或 `{ kind = "chat", model }` | | `models` | §4.11.3 |
+| `limits` | `{ max_concurrency, total_timeout_seconds }` | | `8`、取部署配置 | |
+| `suggested` | `{ strong, small }` | | 空 | 仅内置层；F01 选默认模型时参考。值随版本维护，本文不写具体 ID |
+
+网关路径由 `id` 推出，不可配置：`anthropic`、`openai`、`gemini` → `/<id>`；其余 → `/compat/<id>`（§4.6.1）。
+
+#### 4.4.3 内置文件（完整）
+
+上游地址与鉴权头格式中，标注“LISA 现状”的取自 LISA 代码；标“待核实”的没有在任何代码里核对过，发布前按服务商文档确认。
+
+```toml
+# /usr/lib/andromeda/providers/builtin.toml —— Ring 0
+schema = 1
+
+[[provider]]
+id = "anthropic"
+display_name = "Anthropic"
+family = "anthropic"
+base_url = "https://api.anthropic.com"          # LISA 现状：registry.ts 默认地址
+secret = "anthropic_api_key"
+auth = { header = "x-api-key", value = "{secret}" }   # LISA 现状：anthropic.ts 以 X-Api-Key 发送
+models = ["claude-*"]
+suggested = { strong = "", small = "" }
+
+[[provider]]
+id = "openai"
+display_name = "OpenAI"
+family = "openai"
+base_url = "https://api.openai.com/v1"          # LISA 现状：src/remote/fleet/codex.ts 的默认值
+secret = "openai_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }   # OpenAI SDK 的发送方式：待核实
+
+[[provider]]
+id = "gemini"
+display_name = "Google Gemini"
+family = "gemini"
+base_url = "https://generativelanguage.googleapis.com"   # LISA 现状：registry.ts 默认地址
+secret = "gemini_api_key"
+auth = { header = "x-goog-api-key", value = "{secret}" } # LISA 现状：gemini.ts 注释
+models = ["gemini-*"]
+
+[[provider]]
+id = "xai"
+display_name = "xAI"
+family = "openai"
+base_url = "https://api.x.ai/v1"                # LISA 现状：OPENAI_COMPAT_PRESETS
+secret = "xai_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }   # 服务商接受 Bearer：待核实
+
+[[provider]]
+id = "moonshot"
+display_name = "Moonshot (Kimi)"
+family = "openai"
+base_url = "https://api.moonshot.cn/v1"         # LISA 现状；国际站地址待核实
+secret = "moonshot_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }
+
+[[provider]]
+id = "openrouter"
+display_name = "OpenRouter"
+family = "openai"
+base_url = "https://openrouter.ai/api/v1"       # LISA 现状：docs/PROVIDERS.md
+secret = "openrouter_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }
+extra_headers = {}                              # 是否需要归属头（HTTP-Referer、X-Title）：待核实
+
+[[provider]]
+id = "deepseek"
+display_name = "DeepSeek"
+family = "openai"
+base_url = "https://api.deepseek.com/v1"        # LISA 现状：OPENAI_COMPAT_PRESETS
+secret = "deepseek_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }
+
+[[provider]]
+id = "local"
+display_name = "本地 OpenAI 兼容端点"
+family = "openai"
+base_url = "http://127.0.0.1:11434/v1"          # LISA 现状：local.ts 的 Ollama 默认端口
+network = "local"
+enabled = false                                 # 启用是一次 Ring 1 放宽
+require_stream_usage = false
+```
+
+`/models` 端点在 xAI、Moonshot、OpenRouter、DeepSeek、Ollama 上是否存在、返回什么：待核实；不存在的改用 `probe = { kind = "chat", model = … }`。
+
+#### 4.4.4 价格表与方向
+
+价格表（默认不启用，产品语义见 F05）放在同一个覆盖文件里，因为它与服务商一起决定花费的计算：
+
+```toml
+[pricing]
+enabled = false
+unpriced = "deny"        # 设有 cost_usd_micros 上限时，没有价格行的模型：deny | allow
+
+[[price]]                # 费率单位：每百万 token 的百万分之一美元（整数）。下列数值是示意，不是任何服务商的价格
+provider = "anthropic"
+models = ["<model-id>"]
+input_usd_micros_per_mtok = 1000000
+output_usd_micros_per_mtok = 5000000
+cache_read_usd_micros_per_mtok = 100000
+cache_write_usd_micros_per_mtok = 1250000
+```
+
+`models_direction(old, new)` 给出 Ring 1 方向（T08 V12 调用；原则同 T02 §4.10：证明不了不更宽的按放宽）：
+
+| 改动 | 方向 |
+|---|---|
+| 新增服务商；改 `base_url`；`enabled` false → true；`models`、`paths` 变宽；`require_stream_usage` true → false；`limits` 变大 | 放宽 |
+| 删除服务商；`enabled` true → false；上述各项反向 | 收紧 |
+| 降低或删除价格行；`pricing.enabled` true → false；`unpriced` deny → allow | 放宽（会让金额上限更晚触发） |
+| 提高或新增价格行；上述反向 | 收紧 |
+| `display_name`、`extra_headers`、`probe` | 中性 |
+| `routes.toml` 的任何改动，只要指向已启用的服务商 | 中性（T02 §4.10） |
+
+### 4.5 路由 `routes.toml` 与注入 LISA
+
+#### 4.5.1 schema
+
+```toml
+# harness/models/routes.toml —— Ring 1
+schema = 1
+
+[routes]                                   # 键取 T01 ModelPurpose 的 snake_case
+chat      = { provider = "anthropic", model = "<model-id>" }
+triage    = { provider = "anthropic", model = "<small-model-id>" }
+# plan、execute 缺省继承 chat；summarize 缺省继承 triage；triage 缺省继承 chat
+
+[fallback]                                 # 可选，注入 LISA_MODEL_FALLBACK
+strong = [{ provider = "openrouter", model = "<vendor/model-id>" }]
+
+[[allow]]                                  # 可选：路由之外允许 LISA 使用的模型（如用户在 LISA 里手动切换）
+provider = "anthropic"
+models = ["claude-*"]
+```
+
+出厂内容（`/usr/lib/andromeda/defaults/harness/models/routes.toml`）只有 `schema = 1` 与空的 `[routes]`：首次配置由 F01 写入。
+
+#### 4.5.2 与 LISA 两档路由的对应
+
+| T01 `ModelPurpose` | LISA 用途 | LISA 档位 | 注入 |
+|---|---|---|---|
+| `chat`、`plan`、`execute` | chat、plan、execute | strong | `LISA_MODEL` |
+| `triage`、`summarize` | triage、classify、summarize、watch | small | `LISA_MODEL_SMALL` |
+| `embed` | LISA 的嵌入器只直连 Ollama | — | 不注入（LISA 用默认 TF-IDF），给警告 |
+| `other` | — | — | 不注入；只扩充模型白名单 |
+
+**校验**（编译错误，T08 V5 报 `manifest_invalid`）：`plan`、`execute` 若写出必须与 `chat` 相同，`summarize` 若写出必须与 `triage` 相同
+（LISA 只有两档，见 §10 对 F03 示例 4 的说明）；`provider` 已注册且启用；`model` 匹配该服务商的 `models`；`model` 能按下表映射成 LISA 可路由的名字。
+**警告**（不阻止）：服务商的密钥未录入（`secret_missing`）。
+
+#### 4.5.3 LISA 看到的模型名
+
+LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每条路由算出 `lisa_model`：
+
+| 服务商 | 条件 | `lisa_model` | LISA 内部走向 |
+|---|---|---|---|
+| `anthropic` | `model` 以 `claude-` 开头（否则编译错误） | `model` | `ANTHROPIC_BASE_URL` → `/anthropic` |
+| `gemini` | `model` 以 `gemini-` 开头（否则编译错误） | `model` | `GEMINI_BASE_URL` → `/gemini` |
+| `openai` | 匹配 `^(gpt-\|o1\|o3\|o4\|chatgpt-)` | `model` | `LISA_BASE_URL` → `/compat/_auto`，无前缀按 OpenAI 分发 |
+| `openai` | 其余 | `@openai/<model>` | 同上，按前缀分发 |
+| 其他（`/compat/<id>`） | — | `@<id>/<model>` | 同上 |
+
+`@<provider>/<model>` 是网关的**模型别名**：`@` 不命中 LISA 任何内置前缀，于是落到 `LISA_BASE_URL` 兜底；网关在 `/compat/_auto`
+上按第一个 `/` 拆出服务商与上游模型名，并改写请求体的 `model` 字段（§4.6.4）。这就是 [02 §6.4](../02-target-architecture.md) L3 的退路，
+也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名在计价、能力判断等处的表现待 T11 核实
+（预期：未知模型按 LISA 的兜底费率估算，不影响功能）。L3 落地后本约定继续有效，不必迁移。
+
+#### 4.5.4 注入 LISA 的模型相关环境（T11 启动规格的一部分）
+
+`GatewayHandle::lisa_env(token)` 返回 `LisaModelEnv { set, unset, digest }`。T11 必须原样施加，且 `unset` 中的变量在 LISA 的环境里**不得出现**。
+
+| 变量 | 值 | 依据 |
+|---|---|---|
+| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（待核实，由契约测试锁定） |
+| `ANTHROPIC_API_KEY` | 网关令牌 | 以 `X-Api-Key` 发出（LISA 现状） |
+| `OPENAI_BASE_URL` | `http://127.0.0.1:7780/openai` | 供直接读它的代码路径（如 `codex.ts`）；SDK 在其后拼 `/chat/completions` |
+| `OPENAI_API_KEY` | 网关令牌 | `Authorization: Bearer` |
+| `GEMINI_BASE_URL` | `http://127.0.0.1:7780/gemini` | SDK 拼 `/v1beta/models/<model>:…` |
+| `GEMINI_API_KEY` | 网关令牌 | `x-goog-api-key` |
+| `LISA_BASE_URL` | `http://127.0.0.1:7780/compat/_auto` | 兜底通道 |
+| `LISA_API_KEY` | 网关令牌 | 优先于 `TAKO_KEY`、`OPENAI_API_KEY` |
+| `LISA_MODEL` | strong 档的 `lisa_model` | 无路由时不设 |
+| `LISA_MODEL_SMALL` | small 档的 `lisa_model`；没有 small 路由时等于 `LISA_MODEL` | **必须显式设置**，否则 LISA 自动选小模型，会被白名单拒绝 |
+| `LISA_MODEL_FALLBACK` | `[fallback].strong` 各项的 `lisa_model`，逗号分隔 | 没有时不设 |
+| `NO_PROXY` | `127.0.0.1,localhost` | |
+
+`unset`：`ANTHROPIC_AUTH_TOKEN`（会盖过 `ANTHROPIC_API_KEY`）、`GOOGLE_API_KEY`、`TAKO_KEY`、`LISA_PROVIDER`、`LISA_EMBED_MODEL`、`OLLAMA_HOST`、
+`LISA_MANAGED_SESSION`、`LISA_MANAGED_BASE`、`GOOGLE_GENAI_USE_ENTERPRISE`、`GOOGLE_GENAI_USE_VERTEXAI`、`GOOGLE_GEMINI_BASE_URL`、`GOOGLE_VERTEX_BASE_URL`、
+`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及小写形式），以及 LISA 预设表里的全部 key 变量：`DEEPSEEK_API_KEY`、`MISTRAL_API_KEY`、`PERPLEXITY_API_KEY`、
+`XAI_API_KEY`、`ARK_API_KEY`、`DASHSCOPE_API_KEY`、`MOONSHOT_API_KEY`、`ZHIPU_API_KEY`、`STEPFUN_API_KEY`、`LINGYI_API_KEY`、`BAICHUAN_API_KEY`、
+`MINIMAX_API_KEY`、`HUNYUAN_API_KEY`。**这些预设变量绝不能填令牌**：填了 LISA 就会把令牌发到写死的公网地址。
+
+因为 LISA 会用 `$LISA_HOME/config.env` 补齐未设置的变量（§3），`unset` 只在 `config.env` 也不含这些键时才成立。
+**对 T11 的要求**：`config.env` 由 `andromeda` 拥有、对 `lisa` 只读，内容由 `andromedad` 生成且不含上述任何键；`lisa model use` 之类写它的命令因此失败而不是生效。
+
+`digest` = 对 `set` 中除令牌外的键值与 `unset` 列表做规范化 JSON 的 sha256。`reload` 后若 `digest` 变化，`ReloadOutcome.lisa_env_changed = true`，
+T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改变 `digest`**，所以录入、替换 key 不重启 LISA。
+
+### 4.6 网关 HTTP
+
+#### 4.6.1 路径方案
+
+| 前缀 | 服务商 | 族 |
+|---|---|---|
+| `/anthropic/…` | `anthropic` | anthropic |
+| `/openai/…` | `openai` | openai |
+| `/gemini/…` | `gemini` | gemini |
+| `/compat/<provider-id>/…` | 该 ID | openai |
+| `/compat/_auto/…` | 按请求体 `model` 分发：`@<id>/<m>` → `<id>`，模型改写为 `<m>`；无 `@` → `openai` | openai |
+
+`_auto` 不匹配 `ProviderId` 的正则，不会与服务商 ID 冲突。路径必须是规范的 ASCII：含 `..`、`//`、`\`、`%2f`、`%2e`（不分大小写）或非 ASCII 即 400。
+其他任何路径 → 404 `not_found`（00 的通用错误形状）。只监听 `127.0.0.1:7780`（`ensure_loopback_bind`），只说 HTTP/1.1。
+
+#### 4.6.2 网关令牌
+
+- **格式**：`agw_` + 64 个小写十六进制字符（32 字节，生成方式同 `auth.rs`）。固定前缀便于金丝雀测试与日志扫描发现它。
+- **持久化**：只存 sha256。`gateway_tokens.json`：`{"schema":1,"tokens":[{"id":"<uuid>","sha256":"<hex>","label":"lisa","issued_at":"…","expires_at":null}]}`，
+  原子写。明文令牌只出现在申请方拿到的 `IssuedToken` 与 LISA 进程的环境里。
+- **签发与轮换**：
+
+| 时机 | 动作 |
+|---|---|
+| 监督器每次（重新）拉起 `lisa` 前 | `revoke_label(Lisa)` → `issue_token(Lisa, None, None)`，令牌经派生请求进入 LISA 环境（T06 的派生协议不得记录环境值） |
+| 调度器运行 `lisa heartbeat run` | `issue_token(Heartbeat, Some(运行时限), 日程清单的 [budget])`，进程退出即吊销 |
+| 紧急停止 | `revoke_all()`；恢复后 LISA 重启拿新令牌 |
+| 怀疑泄露 | 操作员 `andromeda services restart lisa` |
+
+  令牌在 LISA 进程的整个生命周期内不变（进程环境无法热更新），轮换的粒度就是 LISA 重启。
+- **校验**：取出候选值 → 长度必须 68 且以 `agw_` 开头（否则直接拒绝，泄露长度无害）→ 对 sha256 与每条未过期记录用 `subtle::ConstantTimeEq` 比较。
+
+各 SDK 把令牌放在哪里、网关从哪里取：
+
+| 族 | 网关接受的位置 | 依据 |
+|---|---|---|
+| anthropic | `x-api-key`，或 `authorization: Bearer` | LISA 现状：`X-Api-Key`；`ANTHROPIC_AUTH_TOKEN` 路径用 Bearer |
+| openai | `authorization: Bearer` | OpenAI SDK 默认（待核实） |
+| gemini | `x-goog-api-key`；查询参数 `key`（取出后从转发 URL 中删除） | LISA 现状注释为头；SDK 是否也用查询参数待核实 |
+
+同一请求里出现两个位置且值不同 → 401。失败的鉴权按来源端口无关地全局限流：每分钟超过 20 次后，每次失败延迟 1 秒再响应。
+
+#### 4.6.3 请求处理管线
+
+```text
+LISA ─► accept ─► G1..G13 ─► 上游 ─► 流式回传（G15 抽用量）─► G16 记账与审计
+```
+
+| 步 | 内容 | 失败 |
+|---|---|---|
+| G1 | 连接数 ≤ `max_connections`；请求头 10 秒内读完 | 关闭连接 |
+| G2 | 路径解析为（服务商, 族, 后缀） | 404 `not_found` / 422 `provider_unknown` |
+| G3 | 紧急停止 | 503 `stopped` |
+| G4 | 令牌（§4.6.2） | 401 `principal_unknown` |
+| G5 | 方法与后缀在族白名单与 `provider.paths` 内；查询参数在白名单内（§4.6.4） | 404 `not_found`；方法不符 400 |
+| G6 | POST 必须 `content-type: application/json`；有 `content-length` 时须 ≤ `request_body_bytes`，按长度申请正文内存配额后读入；分块上传时按上限申请配额、边读边计数 | 400 `bad_request`（`details.reason = "body_too_large"`） |
+| G7 | 解析 JSON 顶层对象（**重复键即拒绝**，防止网关与上游取到不同的 `model`）；取模型；`_auto` 分发并改写；读 `stream`；`openai` 族检查 `include_usage` | 400 `bad_request` |
+| G8 | 服务商存在且启用 | 422 `provider_unknown` |
+| G9 | 密钥已录入（`network = local` 且无 `secret` 的跳过） | 422 `secret_missing` |
+| G10 | 归属（§4.7） | 403 `forbidden` |
+| G11 | 模型准入：`provider.models` ∩（会话请求：T02 `evaluate_model_call`；未归属：路由白名单） | 403 `forbidden` / 429 / 503 |
+| G12 | 网关级预算预检（§4.8.3） | 429 `budget_exhausted` |
+| G13 | 并发许可（全局、按服务商），排队不超过 `queue_timeout_seconds` | 503 `gateway_busy` |
+| G14 | 构造并发送上游请求（§4.6.5、§4.6.6） | 502 `upstream_unavailable` / 504 `upstream_timeout` |
+| G15 | 流式回传，旁路抽取用量（§4.8.1） | 中途失败见 §4.9 |
+| G16 | 记账（§4.8.4）、审计 `model.request`、释放许可与内存配额 | — |
+
+G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA 用它的默认模型发出的第一条请求得到的是“没有配置 key”，
+这比“模型不在白名单”更能指向正确的修复动作（F01）。正文超过 256 KiB 时，G7 的解析放进阻塞线程池，不占用 2 个工作线程。
+
+#### 4.6.4 各族的校验
+
+路径相对网关前缀。`{model}` 只允许 `[A-Za-z0-9._-]`，长度 ≤ 128。
+
+| 族 | 允许的方法与路径 | 模型取自 | 流式 | 查询参数 |
+|---|---|---|---|---|
+| anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens`、`GET /v1/models`、`GET /v1/models/{model}` | 正文 `model` | 正文 `stream` | 仅 `beta=true`（beta 接口的形式待核实） |
+| openai | `POST /chat/completions`、`GET /models`、`GET /models/{model}` | 正文 `model` | 正文 `stream`；为真且 `require_stream_usage` 时 `stream_options.include_usage` 必须为 `true` | 无 |
+| gemini | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`；`GET /v1beta/models`、`GET /v1beta/models/{model}` | 路径 `{model}` | 方法名为 `streamGenerateContent` | 仅 `alt=sse`；`key` 取出后删除 |
+
+`count_tokens`、`countTokens` 与 `GET` 列表类请求是**辅助请求**：走完 G1–G11 与审计，但不计入 `requests` 与 token 预算。
+上游 API 的其余一切（文件、批处理、微调、管理接口）都不可达：key 只能被用来调模型。
+
+`_auto` 的改写：顶层解析为 `Vec<(String, Box<RawValue>)>`，只替换 `model` 的值后按原顺序重新序列化，其余值的字节原样保留。
+
+#### 4.6.5 头改写
+
+| 方向 | 规则 |
+|---|---|
+| 请求：转发 | 白名单：`content-type`、`accept`、`user-agent`、`anthropic-version`、`anthropic-beta`、`x-stainless-*`、`x-goog-api-client` |
+| 请求：删除 | 其余全部，特别是 `authorization`、`x-api-key`、`x-goog-api-key`、`cookie`、`x-andromeda-*`、`forwarded`、`x-forwarded-*`、`via`、`expect`、`openai-organization`、`openai-project` |
+| 请求：设置 | `host` = `base_url` 的主机；`accept-encoding: identity`（便于抽用量）；`content-length` 重算；按 `auth` 模板注入真实凭据；`extra_headers` |
+| 响应：删除 | 逐跳头、`set-cookie`、`alt-svc`、`strict-transport-security`、`location` |
+| 响应：设置 | `x-andromeda-request-id: <uuid>` |
+
+上游 3xx 一律转成 502 `upstream_unavailable`（`details.reason = "upstream_redirect"`），不跟随、不透传 `Location`：
+否则 LISA 的 fetch 可能带着 `x-api-key`（令牌）跟随到别处。上游 401/403 保留状态码，响应体替换为网关生成的
+`upstream_auth_failed` 错误（§4.9），防止服务商在错误信息里回显部分 key；其余非 2xx 响应体（≤ 64 KiB 部分）先用 `SecretStore::scan` 检查，命中即替换。
+
+#### 4.6.6 上游连接、TLS 与 SSRF
+
+- **客户端**：`hyper-util` 连接池，HTTP/1.1，每主机最多 4 个空闲连接，空闲 90 秒关闭。不使用 HTTP 代理（§9）。
+- **TLS**：`rustls`（协议栈纯 Rust，密码学后端 `ring`），TLS 1.2/1.3，SNI 为主机名，ALPN `http/1.1`，证书校验恒开，没有“跳过校验”的开关。
+  信任根用 `rustls-native-certs` 在启动时读系统根；部署配置 `ca_bundle` 可指定另一个 PEM 文件（测试用的模拟上游、企业根）。读不到任何根时网关照常启动，
+  对 `public` 服务商一律返回 502（`details.reason = "no_ca_roots"`），`doctor` 报失败。
+- **主机固定**：上游 URL = `base_url` + 后缀，后缀已过白名单；主机、端口、协议只来自注册表，请求里的任何内容都改不了它们。
+- **地址过滤**（自定义解析器包住 `GaiResolver`，过滤后的地址才用于连接，所以 DNS 重绑定也被拦住）：
+
+| `network` | 允许 | 拒绝 |
+|---|---|---|
+| `public` | 公网单播 | 回环、RFC 1918、链路本地（`169.254/16`、`fe80::/10`）、ULA `fc00::/7`、CGNAT `100.64/10`、`0/8`、组播、广播、文档与基准测试段、以及上述地址的 IPv4 映射 IPv6 形式 |
+| `local` | 回环、RFC 1918、ULA | `169.254.169.254` 等云元数据地址；端口 7780、5757、7777、5900（与 T02 内置 `local_control_surfaces` 一致） |
+
+- **超时**（部署配置可调）：连接含 TLS 握手 10 秒；首字节 300 秒；流式相邻两次数据间隔 120 秒；总时长 1800 秒（`limits.total_timeout_seconds` 可单独收紧）。
+- **出网放行**：内核级出网控制（T06）需允许 `andromeda` 账户访问公网 TCP 443；主机级的约束由本节在代码里施加。
+
+#### 4.6.7 流式透传
+
+响应体是对上游帧的直通流：每帧先交给 `UsageTap::observe(&[u8])`（§4.8.1），再立即写给 LISA，不聚合、不重排。
+背压沿用 hyper 的自然背压，网关在途只保留一帧。LISA 断开 → 上游连接随之丢弃，按已观察到的用量记账，`outcome = client_aborted`。
+
+### 4.7 会话归属
+
+网关需要知道一个请求属于哪个会话，才能用该会话的信封做准入、记到会话预算上。LISA 的模型 SDK 调用里没有任何会话信息（§3），
+一个 LISA 进程同时承载交互、子代理与后台调用，而进程环境里只有一个令牌。所以：
+
+| 模式 | 机制 | 条件 |
+|---|---|---|
+| A 声明式 | LISA 在每个模型请求上带 `X-Andromeda-Session: <SessionId>`（可选 `X-Andromeda-Purpose: <ModelPurpose>`）。网关经 `SessionLookup` 取该会话的信封、污点与用量，调 T02 `evaluate_model_call` | 需要 LISA 上游改动（建议编为 L8，见 §10；规格归 T11） |
+| B 未归属 | 无头的请求记为 `Unattributed { label }`：模型白名单取路由导出的允许表（与 T02 `@models` 同源：路由 ∪ `fallback` ∪ `allow`）；预算看日、月、未归属每日，心跳令牌的请求另看 `heartbeat` 来源日与令牌预算（F05） | 现在即可用 |
+
+```rust
+pub enum Attribution { Session { session: SessionId, origin: OriginKind }, Unattributed { label: TokenLabel } }
+pub trait SessionLookup: Send + Sync {
+    /// 会话不存在、已关闭或不属于 harness → Err。信封姿态摘要过期时由 T03 先重签再返回。
+    fn model_call_context(&self, session: SessionId) -> Result<ModelCallContext, LookupError>;
+}
+pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub session_usage: Usage,
+                              pub grant_usage: BTreeMap<CapabilityId, Usage>, pub posture: Posture }
+```
+
+规则：头存在但会话无效 → 403 `forbidden`（`details.reason = "session_invalid"`），**不回退到 B**，否则一个写错的头就能绕过会话预算。
+部署配置 `require_session = true`（L8 落地后打开）时无头请求 → 403 `forbidden`（`session_required`）。来自心跳令牌的请求在 B 模式下按来源 `heartbeat` 计入来源日预算。
+
+**局限，必须如实写进文档与 `doctor`**：
+
+1. A 模式的会话号是 harness 的**声明**，与 `CallRequest` 一样不是事实（T01 §4.8）：同一个 LISA 进程可以把请求挂到另一个会话上。它让会话级计量与准入在 LISA 守约时成立；
+   硬上限始终是日、月预算，它们不依赖归属。
+2. B 模式下 T02 模板里的会话级 `requests`、`tokens_in`、`tokens_out` **对模型请求不生效**，`usage --by session` 没有模型用量；`/v2/usage` 的 `attribution` 字段如实报告当前模式。
+3. 不做“最近活跃会话”之类的猜测：猜错比不归属更糟，会把后台调用记到交互会话上并提前耗尽它。
+
+### 4.8 计量与预算
+
+#### 4.8.1 用量抽取
+
+字段名是 LISA 代码读取的字段（LISA 现状）；服务商 API 本身的字段与语义**待核实**，由契约测试锁定。
+
+| 族 | 流式 | 非流式 | 归一化 |
+|---|---|---|---|
+| anthropic | `event: message_start` 的 `message.usage.{input_tokens, cache_read_input_tokens, cache_creation_input_tokens}`；`event: message_delta` 的 `usage.output_tokens`，取最后一次（按累计值处理，待核实） | `usage` 同名字段 | `input` = `input_tokens`；`cache_read`；`cache_write` = `cache_creation_input_tokens`；`output` = `output_tokens` |
+| openai | 最后一个带非空 `usage` 的 chunk：`prompt_tokens`、`completion_tokens`、`prompt_tokens_details.cached_tokens` | `usage` | `cache_read` = min(cached, prompt)；`input` = prompt − cache_read；`output` = completion（同 LISA `usage.ts`） |
+| gemini | 各 chunk 的 `usageMetadata`，取最后一个：`promptTokenCount`、`candidatesTokenCount`、`thoughtsTokenCount`、`cachedContentTokenCount` | `usageMetadata` | `cache_read` = cached；`input` = prompt − cached；`output` = candidates + thoughts（同 LISA `gemini.ts`） |
+
+`UsageTap` 是增量 SSE 解析器：按行切分，单个事件缓冲上限 1 MiB，超过即跳过该事件（照常转发）；只对可能含用量的事件做 JSON 解析
+（anthropic 看 `event:` 行；openai、gemini 先用 `memchr` 找 `"usage"` / `usageMetadata`）。非流式响应在转发的同时累积至多 16 MiB 供解析。
+
+**抽不到用量时**（上游没给、解析失败、超出缓冲、中途断开且没有用量事件）按保守估计记账，`source = "estimated"`：
+`tokens_in` = ⌈请求正文字节 / 3⌉（与 LISA 估算口径一致，LISA `docs/PROVIDERS.md`），`tokens_out` = 请求里的 `max_tokens` / `max_completion_tokens` /
+`maxOutputTokens`，都没有则取 4096。
+
+映射到 T01 `Usage`：`requests = 1`（辅助请求为 0）；`tokens_in = input + cache_read + cache_write`；`tokens_out = output`；
+`cost_usd_micros` 仅在 `pricing.enabled` 且有价格行时计算：⌈Σ 各类 token × 对应费率 / 1 000 000⌉（u128 运算）。其余维度为 0。明细（四类 token 与 `source`）另存。
+
+#### 4.8.2 预算的作用域
+
+| 作用域 | 来源 | 谁检查 |
+|---|---|---|
+| 会话 | 信封的 `budget`（T02 模板） | T02 `evaluate_model_call`（仅 A 模式） |
+| 授权 | `Grant.budget` | 同上 |
+| 每日、每月（UTC） | `harness.toml` `[budget.daily]`、`[budget.monthly]`（F05） | 网关 G12 |
+| 未归属每日 | `[budget.unattributed_daily]` | 网关 G12（B 模式） |
+| 来源每日 | `[budget.origin_daily.<origin>]` | 网关 G12（需要知道来源：A 模式取会话来源；B 模式只能从心跳令牌认出 `heartbeat`） |
+| 令牌 | `issue_token` 的 `budget`，即日程清单的 `[budget]`（T04 §4.7），作用于这一次运行 | 网关 G12；用量只在内存里随令牌存在 |
+
+#### 4.8.3 预检与事后记账
+
+预检：对本请求适用的每个作用域取 `used`（账本内存快照）+ 在途请求数（网关内存计数，只加 `requests`），
+`Budget::exhausted_by` 非空即拒绝，`details = {"scope":"day","key":"2026-12-03","dimension":"tokens_out","limit":…,"used":…,"resets_at":"2026-12-04T00:00:00Z"}`。
+设有 `cost_usd_micros` 上限、模型没有价格行且 `unpriced = "deny"` → 同样 429，`details.reason = "unpriced_model"`。
+
+token 与金额是事后计量（T02 §4.11）。代价是可能超支，界限：**并发在途请求数 × 单次请求的最大输出**，加上估算误差。
+`requests` 维度因计入在途数而是精确的。被拦截的请求、在 G14 之前失败的请求不记账；发出后失败的请求记 `requests = 1` 与已知 token。
+
+#### 4.8.4 账本接口（T03 实现）
+
+`kernel/usage/` 的存储格式归 T03；本文只规定接口与语义。
+
+```rust
+pub struct ModelUsageRecord {
+    pub at: DateTime<Utc>,                 // 完成时间，决定落入的小时、日、月
+    pub request_id: Uuid,
+    pub provider: ProviderId,
+    pub model: String,                     // 上游模型名（别名已解开）
+    pub attribution: Attribution,
+    pub charges: Vec<Charge>,              // T02 Verdict.charges（A 模式），B 模式为空
+    pub usage: Usage,                      // §4.8.1 的映射结果
+    pub detail: TokenDetail,               // { input, output, cache_read, cache_write, source: Stream|Body|Estimated }
+    pub outcome: Outcome,                  // Ok | UpstreamError | ClientAborted | Timeout | Stopped
+}
+pub enum LedgerKey { Day(NaiveDate), Month { year: i32, month: u32 }, UnattributedDay(NaiveDate), OriginDay(OriginKind, NaiveDate) }
+
+pub trait UsageLedger: Send + Sync {
+    /// 内存计数立即生效；落盘批量提交，间隔 ≤ 1 秒或每 64 条。崩溃最多丢最后一批（计量偏少，界限写进 F05）。
+    fn record_model(&self, rec: ModelUsageRecord) -> Result<(), LedgerError>;
+    /// 热路径：只读内存，不做 I/O。
+    fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
+    /// GET /v2/usage：按小时桶（provider × model × origin）聚合；会话维度取 T03 会话记录。
+    fn query(&self, q: &UsageQuery) -> Result<UsageReport, LedgerError>;
+}
+```
+
+账本写入失败时（磁盘满）网关拒绝新请求并返回 500 `internal_error`（`details.reason = "ledger_unavailable"`），与 T04 §4.12 “宁可不可用，不可无审计”同一原则。
+
+### 4.9 网关生成的错误
+
+网关自己产生的错误用**服务商的错误形状**返回，让 LISA 的 SDK 按原生错误处理；`message` 以 `[andromeda:<码>]` 开头，另附 00 形状的 `andromeda` 字段。
+
+| 族 | 响应体 |
+|---|---|
+| anthropic | `{"type":"error","error":{"type":"<A>","message":"[andromeda:<码>] <说明>"},"andromeda":{"error":"<码>","message":"…","details":{…}}}` |
+| openai | `{"error":{"message":"[andromeda:<码>] <说明>","type":"<O>","param":null,"code":"<码>"},"andromeda":{…}}` |
+| gemini | `{"error":{"code":<HTTP>,"message":"[andromeda:<码>] <说明>","status":"<G>"},"andromeda":{…}}` |
+
+| 码 | HTTP | `<A>` | `<O>` | `<G>` | `x-should-retry` |
+|---|---|---|---|---|---|
+| `budget_exhausted` | 429 | `rate_limit_error` | `insufficient_quota` | `RESOURCE_EXHAUSTED` | `false`；另带 `retry-after`（到窗口重置的秒数） |
+| `stopped` | 503 | `api_error` | `server_error` | `UNAVAILABLE` | `false` |
+| `secret_missing` | 422 | `invalid_request_error` | `invalid_request_error` | `FAILED_PRECONDITION` | `false` |
+| `principal_unknown` | 401 | `authentication_error` | `invalid_request_error` | `UNAUTHENTICATED` | `false` |
+| `forbidden` | 403 | `permission_error` | `invalid_request_error` | `PERMISSION_DENIED` | `false` |
+| `bad_request` | 400 | `invalid_request_error` | `invalid_request_error` | `INVALID_ARGUMENT` | `false` |
+| `not_found`、`provider_unknown` | 404、422 | `not_found_error` | `invalid_request_error` | `NOT_FOUND` | `false` |
+| `gateway_busy` | 503 | `overloaded_error` | `server_error` | `UNAVAILABLE` | 不设（允许 SDK 退避重试） |
+| `upstream_unavailable`、`upstream_timeout` | 502、504 | `api_error` | `server_error` | `UNAVAILABLE`、`DEADLINE_EXCEEDED` | 不设 |
+| `upstream_auth_failed` | 上游的 401 或 403 | `authentication_error` / `permission_error` | `invalid_request_error` | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `false` |
+| `internal_error` | 500 | `api_error` | `server_error` | `INTERNAL` | `false` |
+
+错误类型名与 SDK 对 `x-should-retry`、`retry-after` 的处理都是**待核实**，由契约测试锁定；即使 SDK 不认这个头，重试也只会再被拒一次，不产生花费。
+每个响应另带 `x-andromeda-error: <码>`。说明文字给出修复动作，例如 secret_missing：
+`[andromeda:secret_missing] provider "anthropic" has no API key configured. Operator: run "andromeda keys add anthropic" or "andromeda setup".`
+没有任何路由（`details.reason = "no_routes"`）：`[andromeda:forbidden] no model route is configured. Operator: run "andromeda setup" to choose a default model.`；
+模型不在白名单（`model_not_routed`）：`[andromeda:forbidden] model "<m>" is not allowed for provider "<p>" by the current routes.`
+LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[andromeda:` 前缀做专门提示。
+
+**流式中途出错**（上游断开、间隔超时、紧急停止）：状态码已发出，无法再改。anthropic 族追加一个
+`event: error` / `data: {"type":"error","error":{"type":"api_error","message":"[andromeda:<码>] …"}}` 后关闭；openai、gemini 族直接关闭连接（SDK 报流中断）。
+
+**紧急停止**（T04 §4.9 第 4 步）：`set_stopped(true)` 后 G3 对新请求返回 503 `stopped`；在途请求经各自的 `watch` 通道立即中止，按上面的中途规则结束，
+已观察到的用量照常记账（`outcome = stopped`）；同时 `revoke_all()`。`set_stopped(false)` 只清标志，令牌由 LISA 重启时重新签发。
+
+### 4.10 审计
+
+所有记录 `principal = harness`（探测为调用方主体），A 模式下 `session` 填会话号。**不记录任何请求或响应内容、提示词、工具参数、密钥或令牌。**
+
+`model.request`（每个通过 G4 的请求一条；未通过 G4 的按 60 秒聚合成一条，`outcome = "unauthenticated"`、带 `count`）：
+
+```json
+{"kind":"model.request","summary":"anthropic <model-id> 200 in=48210 out=912",
+ "data":{"request_id":"3c4e…","provider":"anthropic","model":"<model-id>","family":"anthropic","path":"/v1/messages",
+         "aux":false,"stream":true,"attribution":"session","token_label":"lisa","purpose":"chat",
+         "status":200,"outcome":"ok","error":null,"reason":null,
+         "usage":{"input":1210,"cache_read":46000,"cache_write":1000,"output":912,"source":"stream"},
+         "cost_usd_micros":null,"request_bytes":186233,"response_bytes":5120,
+         "latency_ms":{"first_byte":840,"total":9312},"upstream_request_id":"<服务商返回的请求 ID>"}}
+```
+
+`budget.exceeded`：同一（作用域, 键, 维度）在一个窗口内只记第一次拦截，之后的拦截只体现在 `model.request` 的 `error` 里：
+`{"scope":"day","key":"2026-12-03","dimension":"tokens_out","limit":1000000,"used":1000412,"provider":"anthropic","model":"<model-id>","session":null}`。
+会话与授权预算的拦截由 T02 原因码 `budget_exhausted` 表达，网关同样只在第一次时写 `budget.exceeded`（`scope` 为 `session` 或 `grant`）。
+
+`secret.set`、`secret.deleted` 见 §4.3。
+
+### 4.11 其余控制端点
+
+#### 4.11.1 `GET /v2/models/providers`（harness、operator、host、viewer）
+
+```json
+{"generation":17,"pricing_enabled":false,
+ "providers":[{"id":"anthropic","display_name":"Anthropic","family":"anthropic","source":"builtin","overridden":[],
+               "enabled":true,"gateway_path":"/anthropic","base_url":"https://api.anthropic.com","network":"public",
+               "secret":"anthropic_api_key","secret_present":true,"models":["claude-*"],
+               "suggested":{"strong":null,"small":null},"last_probe":{"at":"…","ok":true,"http_status":200,"latency_ms":212,"error":null}}],
+ "degraded":null}
+```
+
+`source` 为 `builtin` 或 `overlay`；`overridden` 列出被覆盖层改过的字段；`degraded` 在覆盖层编译失败、只用内置层运行时给出原因（§4.12）。
+
+#### 4.11.2 `GET /v2/models/routes`（同上）
+
+```json
+{"generation":17,
+ "routes":[{"purpose":"chat","provider":"anthropic","model":"<model-id>","lisa_model":"<model-id>","tier":"strong","inherited":false},
+           {"purpose":"plan","provider":"anthropic","model":"<model-id>","lisa_model":"<model-id>","tier":"strong","inherited":true}],
+ "fallback":[],"allow":[{"provider":"anthropic","models":["claude-*"]}],
+ "model_grants":[{"provider":"anthropic","models":["<model-id>","<small-model-id>","claude-*"]}],
+ "lisa_env":{"LISA_MODEL":"<model-id>","LISA_MODEL_SMALL":"<small-model-id>"},
+ "lisa_env_digest":"<sha256>","warnings":[{"code":"secret_missing","message":"provider openrouter has no key"}]}
+```
+
+`lisa_env` 只列模型名类变量，永不含令牌；`model_grants` 就是交给 T02 的 `model_routes`。
+
+#### 4.11.3 `POST /v2/models/probe`（harness、operator、host）
+
+请求：`{"provider":"anthropic","model":"<model-id>"}`（`model` 可省略）。按服务商的 `probe` 设置：`models` → 带真实凭据 `GET` 模型列表端点，不花 token；
+`chat` → 发一个 `max_tokens = 1` 的请求，作为普通请求记入未归属作用域（花费极少但不为零）。探测经过与普通请求相同的上游路径（TLS、地址过滤、超时 15 秒）。
+
+```json
+{"provider":"anthropic","ok":true,"http_status":200,"latency_ms":212,"checked_at":"2026-12-03T15:02:12Z",
+ "model":"<model-id>","model_listed":true,"models_sample":["<model-id>","<model-id>"],"error":null}
+```
+
+失败时 `ok = false`，`error = {"kind":"<种类>","message":"…"}`，种类：`secret_missing`、`auth_failed`（401/403）、`not_found`、`rate_limited`、
+`upstream_error`（5xx）、`network`（DNS、连接、TLS）、`timeout`、`disabled`。**探测结果是数据，HTTP 恒为 200**；未注册的服务商 → 422 `provider_unknown`；请求体错误 → 400。
+`models_sample` 至多 50 项，只在 operator、host 调用时返回。每个服务商 5 秒内的重复探测返回缓存结果。结果写入该密钥元数据的 `last_probe`。
+T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
+
+#### 4.11.4 `GET /v2/usage`（harness、operator、host、viewer）
+
+查询参数：`by=provider|model|session|day`（默认 `provider`）、`since`、`until`（RFC 3339；按小时向下取整，实际窗口在响应里给出）、`session=<id>`。
+harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`（403）。
+
+```json
+{"generated_at":"2026-12-03T15:21:44Z","window":{"since":"2026-12-03T00:00:00Z","until":"2026-12-03T16:00:00Z"},
+ "by":"provider","attribution":"unattributed","pricing_enabled":false,
+ "budgets":[
+   {"scope":"day","key":"2026-12-03","limit":{"requests":2000,"tokens_in":10000000,"tokens_out":1000000},
+    "used":{"requests":212,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":0},
+    "exhausted":null,"resets_at":"2026-12-04T00:00:00Z"},
+   {"scope":"session","key":"7979a783-3202-4c37-81e0-5504bb5f6049","limit":{"requests":5000,"tokens_in":100000000,"tokens_out":5000000},
+    "used":{"requests":41,"tokens_in":402000,"tokens_out":18000,"cost_usd_micros":0},"exhausted":null,"resets_at":null}],
+ "rows":[{"key":{"provider":"anthropic"},"requests":198,"failed":0,"tokens_in":1800000,"tokens_out":92000,
+          "cache_read_tokens":1500000,"cache_write_tokens":40000,"estimated_requests":0,"cost_usd_micros":null}],
+ "totals":{"requests":212,"failed":14,"tokens_in":1840000,"tokens_out":96000,"cost_usd_micros":null}}
+```
+
+`limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+
+### 4.12 失败路径
+
+| 情况 | 行为 |
+|---|---|
+| `kernel/secrets/` 权限过宽 | 拒绝启动（T04 第 10 步），说明修法 |
+| 7780 被占用 | 拒绝启动 |
+| 覆盖层或路由编译失败（只可能因镜像升级改了内置层，因为代际在应用前已校验） | 以内置层 + 空路由运行，`/v2/models/providers` 的 `degraded` 与 `doctor` 报告；LISA 收到 `forbidden` 并提示运行 `andromeda rescue reset-routes` |
+| 读不到 CA 根 | 见 §4.6.6 |
+| 上游 DNS 失败、连接失败、TLS 失败 | 502 `upstream_unavailable`，`details.reason` 为 `dns`、`connect`、`tls`、`address_filtered` |
+| 上游超时 | 头之前 504 `upstream_timeout`；流式中途见 §4.9 |
+| 上游 4xx/5xx | 原样透传状态码与响应体；401/403 换成 `upstream_auth_failed`，命中密钥扫描的换成网关错误体（§4.6.5） |
+| 账本或审计写入失败 | 500 `internal_error`，拒绝新请求；在途请求完成后再尝试写入 |
+| 令牌文件损坏 | 视为空列表并告警；LISA 下次重启拿新令牌，期间其请求 401 |
+| `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
+
+### 4.13 并发、持久化、性能预算与依赖
+
+- 网关与控制接口共用 `andromedad` 的 tokio 运行时（2 个工作线程，T04 §4.1）。CPU 重的只有大正文 JSON 解析，已移入阻塞池。
+- 设计默认值（部署配置可调）：最大连接 64；全局上游并发 16，每服务商 8；排队上限 30 秒；单请求正文 16 MiB；所有在途正文合计 48 MiB（字节信号量）。
+  2 核 6 GB 的机器上 LISA 的并行子代理通常只有几路，这些值留有余量。
+- 持久化：密钥（§4.2）、令牌哈希（§4.6.2）、用量经 T03 账本。配置只读自代际与内置文件，热替换用 `RwLock<Arc<CompiledModels>>`，在途请求持有旧快照。
+
+| 项 | 值 | 性质 |
+|---|---|---|
+| 网关增加的首字节延迟（不含上游，正文 ≤ 1 MiB） | p99 ≤ 2 ms | 目标值 |
+| `evaluate_model_call` + 预检 | p99 ≤ 200 µs | 目标值（T02 给出 100 µs） |
+| 网关空闲常驻内存 | ≤ 5 MB（计入 `andromedad` 的 ≤ 50 MB） | 目标值 |
+| 每路在途流式请求的额外内存（不含正文） | ≤ 64 KiB | 目标值 |
+
+依赖选型（提案，均需过 `cargo deny`）：
+
+| crate | 用途 | 状态 |
+|---|---|---|
+| `hyper`、`hyper-util`、`http-body-util`、`bytes` | 服务端与客户端 | 锁文件已有 |
+| `rustls` 0.23（关闭默认特性，启用 `ring`、`tls12`、`std`） | TLS | 新增。不用默认的 `aws-lc-rs`：它需要 C 工具链与 cmake |
+| `tokio-rustls`、`rustls-native-certs` | 连接器、系统根 | 新增 |
+| `subtle`、`zeroize`、`memchr`、`sha2` | 常量时间比较、清零、子串查找、摘要 | 已有 |
+| `toml` | 解析注册表与路由 | 新增（T02 同样引入） |
+
+不用 `reqwest`：默认跟随重定向、依赖更多，而网关需要的流式直通与地址过滤用 hyper 更直接。不启用 HTTP/2（省去 `h2`）。
+二进制体积增量估计 1.5–3 MB，**未实测**，T05-15 在 release 构建上测量并写回本节。
+
+### 4.14 安全考量与威胁分析
+
+**谁能连到 7780**：同一网络命名空间里的任何进程。
+
+| 调用方 | 能否连上 | 能否用 |
+|---|---|---|
+| `lisa`（LISA 及其钩子、MCP 子进程） | 能 | 能，持有令牌 |
+| `agent`（工具进程） | 出网控制为 `enforced` 时不能（T06 的网络命名空间或防火墙；T02 内置 `local_control_surfaces` 同时在策略层拒绝）；`cooperative` 时能 | 不能：没有令牌，`/proc/<lisa pid>/environ` 只有 `lisa` 与 root 可读 |
+| 操作员的登录 shell、同 Pod 的其他容器 | 能 | 不能：没有令牌 |
+| 远端 | 不能：只绑定回环 | — |
+
+| 威胁 | 防线 |
+|---|---|
+| 工具进程或注入内容读走真实 key | key 只在 `andromeda` 账户的内存与 `kernel/secrets/`（0700）；不进任何环境、参数、日志、审计、响应；上游回显被替换（§4.6.5） |
+| 令牌泄露后被滥用 | 令牌只在本机回环有效；只能调白名单里的模型端点；受预算约束；LISA 重启即轮换 |
+| LISA 自己执行的命令继承令牌（上游改动 L2 落地前，LISA 进程内的 bash 以 `lisa` 身份运行并继承环境） | **对 T11 的要求**：LISA 的内置执行路径必须清掉 `*_API_KEY`、`*_BASE_URL` 再派生子进程，或禁用内置执行改走执行器（T06 以最小环境运行）。做不到时，G-S1 中“工具拿不到网关令牌”只对经执行器运行的命令成立，姿态报告要写明 |
+| 令牌被发往公网 | 预设 key 变量一律不设（§4.5.4）；不跟随重定向；LISA 进程不设代理变量 |
+| 借网关做 SSRF | 主机来自注册表、路径白名单、地址过滤与 DNS 重绑定防护（§4.6.6）；改注册表是 Ring 1 放宽，需人确认 |
+| 用 key 调非模型接口（文件、微调、账单） | 路径白名单（§4.6.4） |
+| 解析差异绕过模型白名单 | 拒绝重复键；Gemini 只认路径里的模型；`_auto` 改写后上游看到的就是网关校验过的值 |
+| 逃避计量 | 用量取自上游响应而非 LISA；`require_stream_usage`；抽不到时按保守估计记账 |
+| 头注入、请求走私 | 密钥字节限定为可见 ASCII；鉴权模板编译期校验；上游请求由网关重建，长度重算；hyper 严格解析 |
+| 对网关的拒绝服务 | 连接、并发、正文内存上限；请求头读超时；鉴权失败限流 |
+| 本机 root 或宿主被攻破 | 不在防御范围内（[02 §11](../02-target-architecture.md)） |
+
+### 4.15 平台差异
+
+| 平台 | 差异 |
+|---|---|
+| Linux 容器、VM | 基准：`file` 后端 |
+| FreeBSD | 同 Linux；系统根的位置由 `rustls-native-certs` 处理（待核实） |
+| macOS guest | `host` 后端：值来自宿主 Keychain，经 vsock 宿主通道注入（[T14](./T14-macos-app.md)、[03 §5](../03-platforms-and-packaging.md)） |
+| Android | 单 UID：任何同 UID 进程都能读 LISA 的环境，令牌无法与工具隔离，姿态报告为降级；`android_keystore` 后端（[T16](./T16-android.md)） |
+
+## 5. 配置项
+
+部署配置 `/etc/andromeda/andromedad.toml`（Ring 0，T04 §4.2）新增两段，监听地址沿用 `[listen].gateway`：
+
+```toml
+[secrets]
+backend = "file"                    # file | host | android_keystore
+import_dir = ""                     # 留空 = 不导入
+
+[gateway]
+max_connections = 64
+max_upstream_concurrency = 16
+request_body_bytes = 16777216
+body_memory_bytes = 50331648
+queue_timeout_seconds = 30
+connect_timeout_seconds = 10
+first_byte_timeout_seconds = 300
+idle_timeout_seconds = 120
+total_timeout_seconds = 1800
+require_session = false             # L8 落地后打开
+ca_bundle = ""                      # 留空 = 系统根
+```
+
+Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.toml`（§4.5）、`harness.toml` 的 `[budget]`（F05）。
+
+## 6. 测试计划
+
+| 类别 | 内容 |
+|---|---|
+| 单元 | 路径解析与规范化逐行表；令牌格式、常量时间比较、过期；头改写的白名单与删除表；地址过滤对每个特殊网段及其 IPv4 映射形式；重复键拒绝；`_auto` 拆分与改写（含 OpenRouter 形式的 `@openrouter/vendor/model:free`）；价格计算与溢出；`lisa_model` 映射表逐行；路由继承与两档校验；覆盖层字段限制；`models_direction` 每行 |
+| 属性测试 | SSE 解析：同一响应在任意字节边界切分后抽到的用量相同；`_auto` 改写只改变 `model` 的值 |
+| 密钥库 | 原子写与每一步后崩溃的恢复；权限过宽拒绝启动；`Debug` 不含值；错误信息不含值；`scan` 命中明文、base64、十六进制 |
+| Golden | 每个端点的响应体；三族 × 每个错误码的错误体；`model.request`、`budget.exceeded`、`secret.*` 的 `data`；`LisaModelEnv` |
+| 模拟上游 | `tests/mock-upstream/`：一个 hyper + rustls 测试服务器（测试 CA 经 `ca_bundle` 注入），实现三族端点，可编排：带用量的流式与非流式响应、慢响应、中途断开、3xx、在错误体里回显收到的鉴权头、超大响应、缺用量；并记录收到的请求供断言（入站鉴权头已删、真实凭据已注入、模型已改写、未出现令牌） |
+| 契约（G-D1） | 用 LISA 固定版本的真实 SDK 代码路径，按 §4.5.4 的环境对 Anthropic、OpenAI、xAI、Gemini、Kimi、OpenRouter 各跑一次流式对话加一次工具调用：每次提交对模拟上游跑；手动或定时对真实上游跑（key 与模型 ID 来自 CI 机密，不写进仓库）。断言 LISA 拿到完整回复、用量入账、审计各一条 |
+| 金丝雀（G-D2） | 录入 `sk-andromeda-canary-<uuid>`，跑完整会话，包括模拟上游回显鉴权头的 401；随后以 `lisa`、`agent` 身份遍历全部可读文件、各自进程的 `/proc/*/environ`，并搜索 `logs/`、`LISA_HOME`、会话、审计、LISA 收到的全部响应：明文、base64、十六进制都不得出现 |
+| 新增服务商（G-D3） | 提交只改 `providers.toml` 的变更（`id = "acme"`、`family = "openai"`、`base_url` 指向模拟上游），录入 key，把 `chat` 路由到它，LISA 对话成功；断言二进制与内置文件的哈希未变 |
+| 对抗 | `agent` 身份无令牌访问 → 401；`/openai/files` → 404；上游 3xx → 502 且无 `Location`；正文超限 → 400；`base_url` 指向 `169.254.169.254` → 编译错误；`public` 服务商被解析到 `127.0.0.1`（桩解析器）→ 502 `address_filtered`；缺 `include_usage` → 400；预算用尽 → 429 且 `x-should-retry: false`；紧急停止时在途流被中止且记账；`X-Andromeda-Session` 指向已关闭会话 → 403 且不回退 |
+| 基准 | 对模拟上游测网关增加的延迟 p50/p99 与每路流的内存，在 M0 搭的 2 CPU / 6 GiB 环境里跑，结果写回 §4.13 |
+
+## 7. 工作分解
+
+| 编号 | 内容 | 依赖 | 里程碑 | 估时 |
+|---|---|---|---|---|
+| T05-1 | crate 骨架、部署配置段、wire DTO 与 golden 框架 | T01-2、T04-1 | M1 | 1.5 人日 |
+| T05-2 | `SecretValue`、`SecretBackend`、文件后端（原子写、恢复、权限检查）、`import_dir` | T05-1 | M1 | 3 人日 |
+| T05-3 | 密钥三端点、`secret.*` 审计、`scan` 接口 | T05-2、T04-3、T03 审计 | M1 | 2 人日 |
+| T05-4 | `providers.toml` schema、内置文件、合并与编译、`upstream_hosts`、价格表 | T05-1 | M1 | 3 人日 |
+| T05-5 | `routes.toml`、`lisa_model` 映射、`LisaModelEnv`、`model_routes` | T05-4 | M1 | 2.5 人日 |
+| T05-6 | 网关令牌：签发、吊销、哈希持久化、校验 | T05-2 | M1 | 1.5 人日 |
+| T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto` | T05-5、T05-6 | M1 | 4 人日 |
+| T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
+| T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
+| T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重 | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
+| T05-11 | 服务商形状的错误、紧急停止对接、上游鉴权错误体替换 | T05-8、T04-8 | M1 | 1.5 人日 |
+| T05-12 | 探测端点、`last_probe`、`model.route` 验证钩子 | T05-8 | M1 | 1.5 人日 |
+| T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |
+| T05-14 | 代际重载、`lisa_env` 摘要、`models_direction` | T05-5、T08-9 | M2 | 2 人日 |
+| T05-15 | 模拟上游、契约测试（G-D1）、金丝雀（G-D2）、新增服务商（G-D3）、对抗与基准、体积实测 | T05-1 至 T05-13、T11 启动规格 | M1 | 5 人日 |
+| T05-16 | A 模式：`X-Andromeda-Session`、`require_session` | T05-10、T11 的 L8 | M2 | 1.5 人日 |
+| T05-17 | `host` 后端 | T04-14、T14 | M3 | 2 人日 |
+| T05-18 | `android_keystore` 后端 | T16 | M4 | 2 人日 |
+
+合计约 45 人日。
+
+## 8. 完成定义
+
+- G-D1（模拟上游部分）、G-D2、G-D3 在 CI 里通过；真实上游的契约测试至少手动跑通一次并记录结果；
+- 每个端点、每个错误形状、每个审计 `data` 有 golden 测试；§4.6.4、§4.6.6、§4.9 的表逐行有测试；
+- `SecretValue` 与令牌没有任何序列化或显示路径（编译期保证）且有对应测试；
+- §4.13 的基准与二进制体积已实测并写回；不含 `unsafe`，`clippy -D warnings` 无告警，新依赖通过 `cargo deny`；
+- 本文与代码一致。
+
+## 9. 未决问题
+
+1. **会话归属依赖 LISA 上游改动（L8）。** 在它落地前接受 B 模式（会话级 token 预算对模型请求不生效），还是把 L8 列为 M1 的硬前置。倾向：接受 B 模式，L8 进 M2。
+2. **上游 HTTP 代理。** 一些部署只能经企业代理或地区代理出网。v0.2 是否支持在部署配置里指定 CONNECT 代理（需要额外代码与一条信任链的说明）。目前不支持。
+3. **单次请求的输出上限。** 是否对 `max_tokens` 设硬上限或按剩余预算拒绝，以收紧 §4.8.3 的超支界限。倾向：不做预留，只提供可选的 `max_output_tokens` 硬上限。
+4. **价格表的位置。** 放在 `providers.toml` 是为了不改 T08 的路径表；若希望单独成文件（`models/prices.toml`），需要 T08 增加一行。
+5. **M1 的路由写入路径。** F01 的 `setup` 需要在 M1 写 `routes.toml`，而 T08 的完整变更管线在 M2。需要 T08 在 M1 先提供“operator 提交并应用 `models/*.toml`”的子集。
+6. **`local` 服务商默认关闭** 是否过严：本地模型用户首次配置要多一次 Ring 1 放宽（operator 提交时自动放行，见 T02 §4.10 第 3 行）。
+7. **用量的保留期。** 小时桶保留多久（倾向 400 天，覆盖跨年的月度视图）由 T03 与 F05 共同确定。
+
+## 10. 对共享约定的修改建议
+
+| # | 涉及 | 建议 | 目前按什么写 |
+|---|---|---|---|
+| 1 | 00 §4.4 | 新增错误码：503 `gateway_busy`、502 `upstream_unavailable`、504 `upstream_timeout`、`upstream_auth_failed`（沿用上游的 401/403）。它们只出现在 7780 上，不出现在控制接口 | §4.9 |
+| 2 | 00 §4.3 末段 | 登记网关保留路径 `/compat/_auto/…` 与模型别名约定 `@<provider>/<model>` | §4.5.3、§4.6.1 |
+| 3 | 00 §3.3 | `kernel/usage/` 的模块改为“T03 实现，接口见 T05 §4.8.4”；`kernel/secrets/` 注明内部布局（`meta/`、`values/`、`gateway_tokens.json`） | §4.2.1、§4.8.4 |
+| 4 | T04 §4.2 | 部署配置增加 `[secrets]`、`[gateway]` 两段（§5）；`BodyLimit::Secret` 定为 16 KiB 且不记录请求体 | §4.3、§5 |
+| 5 | T04 §4.3 | 第 10 步展开为：检查 `kernel/secrets/` 权限 → 恢复与载入 → 导入 → 编译注册表与路由 → 载入令牌哈希 → 绑定 7780；启动早期设置 `PR_SET_DUMPABLE=0`、`RLIMIT_CORE=0` | §4.2.1、§4.12 |
+| 6 | T04 §4.6 | 监督器每次拉起 `lisa` 前向网关申请令牌并在停止时吊销；`lisa_env_changed` 触发重启 | §4.5.4、§4.6.2 |
+| 7 | 02 §6.4、T11 | 新增上游改动 **L8**：LISA 在每个模型请求上带 `X-Andromeda-Session`（可选 `X-Andromeda-Purpose`）；T11 规定 LISA 会话与 Andromeda 会话的对应。另：`$LISA_HOME/config.env` 设为受保护、对 `lisa` 只读；LISA 内置执行路径须清除模型相关变量 | §4.7、§4.5.4、§4.14 |
+| 8 | T01 §4.4、F03 示例 4 | LISA 只有 strong、small 两档：`chat` 与 `plan`、`execute` 无法分开路由；`ModelPurpose` 也没有 LISA 的 `classify`、`watch`（本文并入 small 档）。F03 示例 4 应改为“换 strong 档或 small 档的模型”，或另提 LISA 上游改动支持逐用途路由 | §4.5.2 |
+| 9 | T02 §4.10 | `ModelProvider` 的方向判定改为引用本文 `models_direction`（新增了价格行、`require_stream_usage`、`network`、`limits` 的方向） | §4.4.4 |
+| 10 | T08 §4.7、§4.8 | V7 调用 `SecretStore::scan`；V9 用 `upstream_hosts`；V12 用 `models_direction`；M1 提供 operator 提交并应用 `models/*.toml` 的子集（§9 第 5 条） | §4.1 |
+| 11 | 02 §7.3 | 编排平台注入只支持挂载文件，不支持环境变量（理由见 §4.2.2） | §4.2.2 |
