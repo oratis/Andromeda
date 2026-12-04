@@ -17,6 +17,7 @@
 
 mod guard;
 pub(crate) mod hook;
+mod taint;
 mod translate;
 
 use std::path::{Path, PathBuf};
@@ -257,10 +258,23 @@ fn pre(
         }
     }
 
+    // Step 5: import Warden's taint record (Web chat; T11 §4.10).
+    if env.surface() == hook::Surface::Web
+        && taint::warden_tainted(&hook::lisa_home(), env.session_id.as_deref())
+    {
+        record_taint(
+            client,
+            session,
+            &taint::body(andromeda_core::TaintKind::Unknown, "lisa-warden", None),
+        );
+    }
+
     let actions = translate::actions(&tool, &input, &cwd)
         .unwrap_or_else(|(code, message)| finish(2, &denied(&code, &message)));
+    let call = CallId::new();
+    let source = taint::hook_source(&tool, &input);
     let request = CallRequest {
-        call: CallId::new(),
+        call,
         summary: summary(&tool, &input),
         input_digest: input_digest(&input),
         tool,
@@ -280,7 +294,18 @@ fn pre(
         let decision = decision_for(answer, &request)
             .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
         match decision.effect {
-            Effect::Allow => std::process::exit(0),
+            Effect::Allow => {
+                // Step 8: a call that brings outside content taints the
+                // session as soon as it is allowed.
+                if let Some((kind, reference)) = &source {
+                    record_taint(
+                        client,
+                        session,
+                        &taint::body(*kind, reference, Some(&call.to_string())),
+                    );
+                }
+                std::process::exit(0)
+            }
             Effect::Deny => {
                 let (code, message) = first_reason(&decision);
                 finish(2, &denied(&code, &message));
@@ -326,6 +351,18 @@ fn decision_for(answer: Value, request: &CallRequest) -> Result<Decision, String
 
 /// How long the deadline path tries to withdraw the approval it gives up on.
 const CANCEL_AT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Records a taint source, or blocks: a session whose taint cannot be
+/// recorded must not go on looking untainted.
+fn record_taint(client: &Client, session: SessionId, body: &Value) {
+    if let Err(error) = client.send(
+        Method::Post,
+        &format!("/v2/sessions/{session}/taint"),
+        Some(body),
+    ) {
+        finish(2, &client_failure(&error));
+    }
+}
 
 /// Waits until `approval` is decided (F04 §4.1). Returns only when it was
 /// approved; every other ending exits 2. While it waits, a signal withdraws
