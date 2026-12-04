@@ -1014,7 +1014,7 @@ M1 合计约 50.5 人日。
 4. **没有 `pf` 时工具可达 LISA 的 5757**。只能依赖 LISA 上游改动 L4（强制令牌或 UNIX socket 监听）；L4 落地前，默认 Docker 环境下 L-R1 没有完全关闭。
 5. **磁盘配额**。工作区与状态卷同盘时，工具可以写满磁盘，导致审计写入失败、系统不可用。是否要求工作区放在独立卷，或用 `RLIMIT_FSIZE`、项目配额，需要决定。
 6. **`/proc` 可见性**。工具能看到其他 UID 进程的命令行。是否让 `andromeda-init` 以 `hidepid=invisible` 重挂 `/proc`（需要 `CAP_SYS_ADMIN`，常不可得）。
-7. **工具清单的档位怎样进入 `ExecConstraints.profile`**。T02 第 10 步只取 `[exec].default_profile`，T08 `requires.profile` 没有传入路径（§10 #4）。
+7. ~~**工具清单的档位怎样进入 `ExecConstraints.profile`**~~。**已解决（T02-5）**：`EvalContext.tool_profile` 传入 T08 `requires.profile`，为空或缺省时取 `[exec].default_profile`，再缺省取 `workspace`（T02 §4.7 现状）。
 
 ## 10. 对共享约定的修改建议
 
@@ -1023,7 +1023,7 @@ M1 合计约 50.5 人日。
 | 1 | T08 §4.3 | `requires.profile` 的示例与缺省值由 `workspace-default` 改为 `workspace`，与 T02 `[exec].default_profile` 一致 | 用 `workspace` |
 | 2 | T04 §4.2 | 部署配置 `[spawner]` 增加 `egress_filter`、`allow_root_package_manager`、`cgroup_base`；新增 `[executor]` 段 | 按 §5 |
 | 3 | 00 §4.2 | `127.0.0.1:7780` 一行改为“模型网关（T05）+ 受控出网代理（T06），按请求行分派”；或另行登记一个代理端口 | 共用 7780 |
-| 4 | T02 §4.7 第 10 步 | `CallRequest.tool` 是 Andromeda 工具时，`ExecConstraints.profile` 取工具清单的 `requires.profile`，缺省才用 `[exec].default_profile` | 只用 `default_profile` |
+| 4 | T02 §4.7 第 10 步 | `CallRequest.tool` 是 Andromeda 工具时，`ExecConstraints.profile` 取工具清单的 `requires.profile`，缺省才用 `[exec].default_profile` | **已采纳（T02-5）**：经 `EvalContext.tool_profile` 传入 |
 | 5 | 00 §7、§4.4 | 新增审计事件 `exec.rejected`；新增错误码 403 `exec_not_authorized`（授权不存在、已过期或与请求不符） | `exec.finished{reason:"rejected"}`；422 `approval_required` |
 | 6 | 00 §2.2 | 登记 `agent` 的 HOME 为 `/workspace/.home`（在状态卷内，随工作区保留） | 按此写 |
 | 7 | 00 §3.1–§3.3、§5 | 登记 `/usr/lib/andromeda/sandbox/profiles/`（Ring 0 档位）；`/run/andromeda-sandbox/`（0700 root，助手私有）；`kernel/exec/inflight.json`；`cache/exec/<id>/`；档位名格式 `^[a-z][a-z0-9-]{0,31}$`；执行 ID 为 UUID v4 | 按此写 |

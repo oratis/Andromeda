@@ -311,6 +311,8 @@ pub struct EvalContext<'a> {
     pub taint: &'a TaintState, pub session_usage: &'a Usage, pub grant_usage: &'a BTreeMap<CapabilityId, Usage>,
     pub confirmed_grants: &'a BTreeSet<CapabilityId>,     // 本会话已确认过的 once_per_session 授权
     pub approval: Option<&'a ApprovalFacts>, pub change: Option<&'a ChangeFacts<'a>>,
+    pub tool_profile: Option<&'a str>,                    // T08 requires.profile（T02-5）
+    pub resolve_program: Option<ProgramResolver<'a>>,     // 执行器可信的 PATH 解析（T06，T02-5）
 }
 
 pub struct Charge { pub grant: Option<CapabilityId>, pub usage: Usage }   // grant = None 表示记在会话预算上
@@ -431,8 +433,22 @@ evaluate(rules, env, req, ctx):
 - **子代理信封**没有模板，第 5 步的兜底按 `deny`（§4.5 的“同父会话”需要父会话事实，见 §9 第 8 条）。
 - **原因的合成**：最终 `Deny` 列出所有拒绝类码以及本会询问的码（按请求顺序）；`Ask` 只列询问类码；`Allow` 只列放行类码。每个动作最多 8 条。
 - `ExecConstraints.limits`：`memory_bytes`、`max_processes` 取 min(请求值或 `[exec] max`, `[exec] max`, `ceiling`)，因此总有值；`cpu_seconds` 取请求值与会话剩余量的较小者，二者都没有时为空。
+- **个人挂载的子树规则**：删除、移动或把可写根设在某个个人挂载点的**祖先**上，与落在挂载点内一样，只能由人签发的授权覆盖；按整个动作判断，动作的每个单元都受此约束。
+  `[[confirm]]` 的 `path_roots` 同样适用子树规则（移动 `.git` 也要确认 `.git/hooks` 规则）。
+- **原因上限只在一处执行**：每个动作内同一个码只记一次，拒绝类码排在最前，再截到 8 条，所以截断不会吞掉拒绝原因。
+- **`Reason` 也花会话的 `uses`**：会话预算检查对全部动作执行，覆盖检查才跳过 `Reason`。
+- **覆盖检查走别名**：单元里的路径先换成策略路径（规范前缀）再与授权比较，与拒绝根和确认规则看到的一致。
+- **裸程序名**：`EvalContext.resolve_program` 是执行器可信的 PATH 解析；覆盖时用它把裸名与授权里的绝对路径比较，提供的授权写解析后的绝对路径。
+  没有解析器时不为裸名提供授权（一个裸名的 `list` 永远匹配不上）。
+- **默认可写根**：`Execute.write_roots` 为空时按 `[${workspace}]` 做拒绝根与覆盖检查，与第 10 步给执行器的值一致。
+- **执行主体**：`Execute` 与 `ParseUntrustedContent` 都在执行器里以 `tool` 身份运行，`principals = ["tool"]` 的拒绝根对二者都生效。
+- **拒绝主机的等价写法**：IP 一律规范化（IPv4 映射的 IPv6 还原为 IPv4）；列出的是回环地址或 `localhost` 时，整个回环段与未指定地址（`0.0.0.0`、`::`）都算命中。macOS 上 `exec_rule` 的程序名不区分大小写。
+- **没有出网控制时**（`egress_control = none`），网络为 `allowlist`、`full` 的 `Execute` 判 `posture_violation`：白名单根本无法施加。
+- **变更摘要**：`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`（T08 存储里的内容），请求里的 `content_digest` 与它不一致或没有 `ctx.change` 时判 `classification_mismatch`。
+- **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
+- `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
 - 尚未实现、由后续工作项补上：`ctx.approval` 的批准复核（T02-7，目前 Ask 恒为 Ask）；`PackageChange`、`ModelCall` 的专用规则与 `evaluate_model_call`（T02-6）；
-  第 8 步的污点下限（T02-9）；`HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。
+  `HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
 
 ### 4.8 原因码注册表
 

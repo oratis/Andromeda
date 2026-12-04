@@ -6,6 +6,7 @@
 //! recorded (up to eight per action) so the audit shows all reasons.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use andromeda_core::{
@@ -89,6 +90,18 @@ pub struct EvalContext<'a> {
     pub change: Option<&'a ChangeFacts<'a>>,
     /// `requires.profile` of the tool manifest in the current generation (T08 §4.3).
     pub tool_profile: Option<&'a str>,
+    /// The executor's trusted PATH resolution for bare program names (T06).
+    pub resolve_program: Option<ProgramResolver<'a>>,
+}
+
+/// A trusted PATH lookup: a bare name to the absolute file it runs.
+#[derive(Clone, Copy)]
+pub struct ProgramResolver<'a>(pub &'a (dyn Fn(&str) -> Option<PathBuf> + Sync));
+
+impl std::fmt::Debug for ProgramResolver<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgramResolver")
+    }
 }
 
 /// Usage to record when the verdict is persisted. `grant = None` is the session budget.
@@ -273,7 +286,9 @@ fn askable(action: &Action, human_only: bool) -> bool {
 }
 
 /// The smallest resource that would cover one uncovered unit.
-fn offered(unit: &Action) -> Option<Resource> {
+/// For a bare program name the grant lists the trusted PATH resolution;
+/// without a resolver none is offered, since a bare name could never match.
+fn offered(unit: &Action, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Resource> {
     let files = |path: &PathBuf, access| Resource::Files {
         root: path.clone(),
         access,
@@ -291,7 +306,11 @@ fn offered(unit: &Action) -> Option<Resource> {
             network,
             ..
         } => Resource::Exec {
-            programs: ProgramSelector::List(vec![program.clone()]),
+            programs: ProgramSelector::List(vec![if Path::new(program).is_absolute() {
+                program.clone()
+            } else {
+                resolve(program)?.to_str()?.to_owned()
+            }]),
             cwd_roots: vec![cwd.clone()],
             network: *network,
         },
@@ -335,6 +354,8 @@ struct Outcome<'g> {
     reasons: Vec<(ReasonCode, String)>,
     chosen: Vec<&'g Grant>,
     offered: Vec<Resource>,
+    /// The confirmation requirement this action reached in steps 2–8.
+    need: Option<ConfirmationPolicy>,
 }
 
 impl Outcome<'_> {
@@ -347,9 +368,23 @@ impl Outcome<'_> {
         if code.unrated() {
             self.unrated = true;
         }
-        if self.reasons.len() < MAX_REASONS_PER_ACTION {
+        self.note(code, message);
+    }
+
+    /// Record a reason without changing the effect. Each code is kept once,
+    /// with its first (most specific) message; the cap is applied in `finish`.
+    fn note(&mut self, code: ReasonCode, message: impl Into<String>) {
+        if !self.reasons.iter().any(|(c, _)| *c == code) {
             self.reasons.push((code, message.into()));
         }
+    }
+
+    /// Denial reasons first, then the rest, at most [`MAX_REASONS_PER_ACTION`].
+    fn finish(mut self) -> Self {
+        self.reasons
+            .sort_by_key(|(code, _)| u8::from(code.effect() != Effect::Deny));
+        self.reasons.truncate(MAX_REASONS_PER_ACTION);
+        self
     }
 }
 
@@ -388,19 +423,31 @@ impl<'a> Evaluator<'a> {
     }
 
     fn deny_host_hit(&self, host: &str, port: Option<u16>) -> Option<&'a str> {
-        let host = HostPattern::exact(host).ok().and_then(|p| exact_host(&p))?;
+        let host = normalize_host(host);
+        let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
         self.rules.deny_host.iter().find_map(|rule| {
             // A request without an explicit port may reach a listed port.
             let port_hit = rule
                 .ports
                 .as_ref()
                 .is_none_or(|ports| port.is_none_or(|p| ports.contains(&p)));
-            (port_hit
-                && rule
-                    .hosts
-                    .iter()
-                    .any(|h| crate::hosts::host_is_or_is_subdomain_of(&host, h)))
-            .then_some(rule.id.as_str())
+            let host_hit = rule.hosts.iter().any(|h| {
+                let listed = normalize_host(h);
+                if crate::hosts::host_is_or_is_subdomain_of(&host, &listed) {
+                    return true;
+                }
+                let Some(ip) = ip else { return false };
+                match listed.parse::<IpAddr>().map(|l| l.to_canonical()) {
+                    // Every spelling of the same address, and the whole
+                    // loopback range plus the unspecified address for a
+                    // listed loopback address (they all reach local listeners).
+                    Ok(l) => {
+                        l == ip || (l.is_loopback() && (ip.is_loopback() || ip.is_unspecified()))
+                    }
+                    Err(_) => listed == "localhost" && (ip.is_loopback() || ip.is_unspecified()),
+                }
+            });
+            (port_hit && host_hit).then_some(rule.id.as_str())
         })
     }
 
@@ -420,7 +467,7 @@ impl<'a> Evaluator<'a> {
                         |a| a == Path::new(p),
                     )
                 } else {
-                    p == requested_name
+                    same_name(p, requested_name)
                 }
             });
             let prefixed = rule
@@ -445,9 +492,13 @@ impl<'a> Evaluator<'a> {
         }
         if let Some(roots) = &rule.path_roots {
             let paths = touched(action);
-            if !paths.iter().any(|(p, _)| {
-                self.policy_path(p)
-                    .is_some_and(|p| roots.iter().any(|r| path_starts_with(&p, r)))
+            if !paths.iter().any(|(p, touch)| {
+                self.policy_path(p).is_some_and(|p| {
+                    roots.iter().any(|r| {
+                        path_starts_with(&p, r)
+                            || (*touch == Touch::Subtree && path_starts_with(r, &p))
+                    })
+                })
             }) {
                 return false;
             }
@@ -493,17 +544,56 @@ impl<'a> Evaluator<'a> {
             })
     }
 
-    fn in_personal_mount(&self, unit: &Action) -> bool {
+    /// Whether the action reaches a personal mount: a path inside one, or a
+    /// subtree write (delete, move, write root) whose path contains one.
+    fn in_personal_mount(&self, action: &Action) -> bool {
         !self.personal.is_empty()
-            && touched(unit).iter().any(|(p, _)| {
-                self.policy_path(p)
-                    .is_none_or(|p| self.personal.iter().any(|m| path_starts_with(&p, m)))
+            && touched(action).iter().any(|(p, touch)| {
+                self.policy_path(p).is_none_or(|p| {
+                    self.personal.iter().any(|m| {
+                        path_starts_with(&p, m)
+                            || (*touch == Touch::Subtree && path_starts_with(m, &p))
+                    })
+                })
             })
     }
 
+    /// The unit with its paths in policy form, so grants (compiled to the
+    /// canonical prefix) also cover alias spellings such as `$ANDROMEDA_HOME/workspace`.
+    fn canonical_unit(&self, unit: &Action) -> Action {
+        let canon = |p: &PathBuf| self.policy_path(p).unwrap_or_else(|| p.clone());
+        let mut unit = unit.clone();
+        match &mut unit {
+            Action::Inspect { path }
+            | Action::ReadFile { path }
+            | Action::WriteFile { path }
+            | Action::CreateDirectory { path }
+            | Action::DeleteFile { path }
+            | Action::ParseUntrustedContent { path } => *path = canon(path),
+            Action::MoveFile {
+                source,
+                destination,
+            } => {
+                *source = canon(source);
+                *destination = canon(destination);
+            }
+            Action::Execute {
+                cwd, write_roots, ..
+            } => {
+                *cwd = canon(cwd);
+                for root in write_roots {
+                    *root = canon(root);
+                }
+            }
+            _ => {}
+        }
+        unit
+    }
+
     /// Grants that cover one unit, and whether one only failed on its expiry.
-    fn candidates(&self, unit: &Action) -> (Vec<&'a Grant>, bool) {
-        let personal = self.in_personal_mount(unit);
+    fn candidates(&self, unit: &Action, personal: bool) -> (Vec<&'a Grant>, bool) {
+        let unit = self.canonical_unit(unit);
+        let resolve = |name: &str| self.ctx.resolve_program.and_then(|r| (r.0)(name));
         let mut expired = false;
         let found = self
             .env
@@ -512,7 +602,8 @@ impl<'a> Evaluator<'a> {
             .filter(|g| {
                 g.issued_to == self.ctx.principal
                     && g.session.is_none_or(|s| s == self.env.session)
-                    && g.covers(unit) == andromeda_core::Coverage::Covered
+                    && g.covers_with_program_resolver(&unit, resolve)
+                        == andromeda_core::Coverage::Covered
                     && !(personal && matches!(g.source, GrantSource::Generation { .. }))
             })
             .filter(|g| {
@@ -561,12 +652,21 @@ impl<'a> Evaluator<'a> {
 
     #[allow(clippy::too_many_lines)] // one function per T02 §4.7 step block reads worse
     fn action(&self, action: &Action, planned: &mut Planned) -> Outcome<'a> {
+        self.steps(action, planned).finish()
+    }
+
+    #[allow(clippy::too_many_lines)] // one function per T02 §4.7 step block reads worse
+    fn steps(&self, request_action: &Action, planned: &mut Planned) -> Outcome<'a> {
         let mut out = Outcome::default();
-        let class = class(action);
+        let class = class(request_action);
         let mut need = ConfirmationPolicy::Never;
+        // An execution without write roots writes the workspace (§4.7 step 10):
+        // that default is checked like any requested root.
+        let defaulted = with_default_write_root(request_action, &self.rules.paths.workspace);
+        let action = defaulted.as_ref().unwrap_or(request_action);
 
         // 1. Invariants and policy paths.
-        if let Err(e) = action.validate() {
+        if let Err(e) = request_action.validate() {
             out.hit(ReasonCode::InvalidAction, e.to_string());
             return out;
         }
@@ -591,22 +691,26 @@ impl<'a> Evaluator<'a> {
             }
             PermissionMode::AskMutating if mutating => {
                 need = need.stricter(ConfirmationPolicy::OncePerSession);
-                out.reasons.push((
+                out.note(
                     ReasonCode::ModeAskMutating,
-                    "the session asks before changes".into(),
-                ));
+                    "the session asks before changes",
+                );
             }
             _ => {}
         }
 
         // 3. Risk floor.
-        out.risk = action.minimum_risk();
+        out.risk = request_action.minimum_risk();
         if out.risk.is_none() {
             out.hit(ReasonCode::Ring0Immutable, "Ring 0 cannot be changed");
         }
 
         // 4. Deny rules come before any grant.
-        let runner = if class == Class::Exec {
+        // Executions and untrusted parsing run in the executor, as the tool.
+        let runner = if matches!(
+            action,
+            Action::Execute { .. } | Action::ParseUntrustedContent { .. }
+        ) {
             Principal::Tool
         } else {
             self.ctx.principal
@@ -632,10 +736,10 @@ impl<'a> Evaluator<'a> {
                 }
                 Some((id, ExecEffect::Ask)) => {
                     need = ConfirmationPolicy::Always;
-                    out.reasons.push((
+                    out.note(
                         ReasonCode::NeedsConfirmation,
                         format!("{program} asks by {id}"),
-                    ));
+                    );
                 }
                 None => {}
             },
@@ -657,12 +761,14 @@ impl<'a> Evaluator<'a> {
 
         // 5–6. Coverage of every unit, then budgets.
         let session_charge = charge_of(action);
+        let personal = self.in_personal_mount(action);
+        let resolve = |name: &str| self.ctx.resolve_program.and_then(|r| (r.0)(name));
         if !matches!(action, Action::Reason) {
             for unit in action.coverage_units() {
-                let (cands, expired) = self.candidates(&unit);
+                let (cands, expired) = self.candidates(&unit, personal);
                 if cands.is_empty() {
                     if askable(action, human_only) && self.on_uncovered == OnUncovered::Ask {
-                        if let Some(resource) = offered(&unit) {
+                        if let Some(resource) = offered(&self.canonical_unit(&unit), &resolve) {
                             out.offered.push(resource);
                         }
                         out.hit(ReasonCode::GrantRequired, "no grant covers this action");
@@ -706,16 +812,17 @@ impl<'a> Evaluator<'a> {
             // A grant chosen for several units of one action is charged once.
             let mut seen = BTreeSet::new();
             out.chosen.retain(|g| seen.insert(g.id));
-            let used = self.ctx.session_usage.saturating_add(&planned.session);
-            if let Some(dimension) = relevant(action, &self.env.budget).exhausted_by(&used) {
-                out.hit(
-                    ReasonCode::BudgetExhausted,
-                    format!(
-                        "the session's {} budget is used up",
-                        dimension_name(dimension)
-                    ),
-                );
-            }
+        }
+        // Every action, `Reason` included, spends the session's uses.
+        let used = self.ctx.session_usage.saturating_add(&planned.session);
+        if let Some(dimension) = relevant(action, &self.env.budget).exhausted_by(&used) {
+            out.hit(
+                ReasonCode::BudgetExhausted,
+                format!(
+                    "the session's {} budget is used up",
+                    dimension_name(dimension)
+                ),
+            );
         }
         planned.session = planned.session.saturating_add(&session_charge);
         for g in &out.chosen {
@@ -740,6 +847,21 @@ impl<'a> Evaluator<'a> {
                     ..
                 }
             );
+        // Without any egress control an execution's network cannot be held to
+        // the allowlist at all: refuse rather than run it unconfined.
+        if matches!(
+            action,
+            Action::Execute {
+                network: NetworkNeed::Allowlist | NetworkNeed::Full,
+                ..
+            }
+        ) && self.ctx.posture.egress_control == EgressControl::None
+        {
+            out.hit(
+                ReasonCode::PostureViolation,
+                "this posture has no egress control for an execution's network",
+            );
+        }
         if egress
             && self.ctx.posture.egress_control != EgressControl::Enforced
             && out
@@ -748,23 +870,41 @@ impl<'a> Evaluator<'a> {
                 .any(|g| !matches!(g.source, GrantSource::Generation { .. }))
         {
             need = ConfirmationPolicy::Always;
-            out.reasons.push((
+            out.note(
                 ReasonCode::EgressNotEnforced,
-                "egress is not enforced by the kernel here".into(),
-            ));
+                "egress is not enforced by the kernel here",
+            );
         }
 
-        // 8. Specific rules. Taint (T02-9) and the three-ring table (T02-10) refine this.
-        if matches!(action, Action::HarnessChange { .. }) {
+        // 8. Taint, then the specific rules. The three-ring table (T02-10) refines changes.
+        if self.ctx.taint.is_tainted() && taint_floor(action, &out.chosen) {
+            need = ConfirmationPolicy::Always;
+            out.note(
+                ReasonCode::TaintedSession,
+                "the session has read untrusted content",
+            );
+        }
+        if let Action::HarnessChange { content_digest, .. } = action {
+            // Only the stored change content may be approved (T02 §4.10, §4.12).
+            if self
+                .ctx
+                .change
+                .is_none_or(|c| c.content_digest != content_digest.as_str())
+            {
+                out.hit(
+                    ReasonCode::ClassificationMismatch,
+                    "the change digest does not match the stored change",
+                );
+            }
             need = ConfirmationPolicy::Always;
         }
         let (confirm, rule) = self.confirm_policy(action);
         need = need.stricter(confirm);
         if let Some(rule) = rule {
-            out.reasons.push((
+            out.note(
                 ReasonCode::NeedsConfirmation,
                 format!("confirmation rule {rule}"),
-            ));
+            );
         }
 
         // 9. Confirmation.
@@ -775,10 +915,10 @@ impl<'a> Evaluator<'a> {
                 .iter()
                 .all(|g| self.ctx.confirmed_grants.contains(&g.id))
         {
-            out.reasons.push((
+            out.note(
                 ReasonCode::ConfirmedThisSession,
-                "confirmed earlier in this session".into(),
-            ));
+                "confirmed earlier in this session",
+            );
         } else if need != ConfirmationPolicy::Never {
             out.hit(
                 ReasonCode::NeedsConfirmation,
@@ -791,7 +931,44 @@ impl<'a> Evaluator<'a> {
                 "a read-only session cannot ask for this",
             );
         }
+        out.need = Some(need);
         out
+    }
+}
+
+/// T02 §4.7 `taint_floor`: what a tainted session must always confirm.
+fn taint_floor(action: &Action, chosen: &[&Grant]) -> bool {
+    match action {
+        Action::HarnessChange {
+            classification: c, ..
+        } => {
+            c.ring == andromeda_core::Ring::Ring1
+                || c.executable
+                || !c.adds_egress.is_empty()
+                || !c.adds_secret_refs.is_empty()
+                || !c.packages.is_empty()
+        }
+        Action::PackageChange { .. }
+        | Action::SystemChange { .. }
+        | Action::ExternalCall { .. } => true,
+        Action::NetworkRequest { .. } => chosen
+            .iter()
+            .any(|g| !matches!(g.source, GrantSource::Generation { .. })),
+        Action::Execute { network, .. } => *network == NetworkNeed::Full,
+        _ => false,
+    }
+}
+
+fn with_default_write_root(action: &Action, workspace: &Path) -> Option<Action> {
+    match action {
+        Action::Execute { write_roots, .. } if write_roots.is_empty() => {
+            let mut action = action.clone();
+            if let Action::Execute { write_roots, .. } = &mut action {
+                write_roots.push(workspace.to_owned());
+            }
+            Some(action)
+        }
+        _ => None,
     }
 }
 
@@ -811,12 +988,22 @@ fn dimension_name(dimension: andromeda_core::BudgetDimension) -> String {
         .unwrap_or_default()
 }
 
-fn exact_host(pattern: &HostPattern) -> Option<String> {
-    serde_json::to_value(pattern)
-        .ok()?
-        .get("host")?
-        .as_str()
-        .map(str::to_owned)
+/// ASCII lower case without one trailing dot; IP literals in canonical form.
+fn normalize_host(host: &str) -> String {
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => ip.to_canonical().to_string(),
+        Err(_) => bare.to_ascii_lowercase(),
+    }
+}
+
+/// Program names compare like the file system that holds them.
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 fn min_opt<T: Ord + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -864,6 +1051,7 @@ impl Evaluator<'_> {
             profile: self
                 .ctx
                 .tool_profile
+                .filter(|p| !p.is_empty())
                 .map(str::to_owned)
                 .or_else(|| self.rules.exec.as_ref().map(|e| e.default_profile.clone()))
                 .unwrap_or_else(|| DEFAULT_PROFILE.to_owned()),
@@ -1048,10 +1236,8 @@ fn compose(
                 input_digest: request.input_digest.clone(),
                 generation: ctx.generation,
                 posture_digest: envelope.posture_digest.clone(),
-                change_digest: request.actions.iter().find_map(|a| match a {
-                    Action::HarnessChange { content_digest, .. } => Some(content_digest.clone()),
-                    _ => None,
-                }),
+                // The stored content's digest (T08), never the request's claim.
+                change_digest: ctx.change.map(|c| c.content_digest.to_owned()),
                 offered_grants: outcomes.iter().flat_map(|o| o.offered.clone()).collect(),
                 tainted: ctx.taint.is_tainted(),
                 reason_codes: codes,

@@ -135,6 +135,8 @@ fn factory_grants() -> Vec<Grant> {
     ]
 }
 
+type Resolver = dyn Fn(&str) -> Option<std::path::PathBuf> + Sync;
+
 struct Fixture {
     rules: RuleSet,
     env: Envelope,
@@ -149,6 +151,7 @@ struct Fixture {
     principal: Principal,
     stopped: bool,
     tool_profile: Option<&'static str>,
+    resolve: Option<&'static Resolver>,
 }
 
 fn envelope(
@@ -190,6 +193,7 @@ fn fixture() -> Fixture {
         principal: Principal::Harness,
         stopped: false,
         tool_profile: None,
+        resolve: None,
     }
 }
 
@@ -226,6 +230,7 @@ impl Fixture {
             approval: None,
             change: None,
             tool_profile: self.tool_profile,
+            resolve_program: self.resolve.map(andromeda_policy::ProgramResolver),
         };
         let verdict = evaluate(&self.rules, &self.env, request, &ctx);
         assert_wire_valid(&verdict, request);
@@ -806,4 +811,257 @@ fn ask_subjects_bind_everything_that_was_decided_on() {
             .1,
         digest
     );
+}
+
+#[test]
+fn deleting_or_moving_an_ancestor_of_a_personal_mount_needs_a_person() {
+    let mut f = fixture().with_posture(posture_json("personal", "enforced", &["/workspace/docs"]));
+    f.executor
+        .features
+        .insert(andromeda_core::SandboxFeature::PersonalDataHidden);
+    // Even a write grant already confirmed this session does not cover it.
+    f.confirmed.insert(f.env.grants[0].id);
+    f.env.mode = andromeda_core::PermissionMode::AskMutating;
+    for action in [
+        json!({"kind":"delete_file","path":"/workspace"}),
+        json!({"kind":"move_file","source":"/workspace","destination":"/tmp/w"}),
+    ] {
+        let v = f.one(action.clone());
+        assert_eq!(v.effect, Effect::Ask, "{action}");
+        assert!(codes(&v).contains(&"grant_required"), "{action}: {v:?}");
+    }
+    let mut e = exec("make", &[], "/workspace/src");
+    e["write_roots"] = json!(["/workspace"]);
+    e["network"] = json!("allowlist");
+    assert!(codes(&f.one(e)).contains(&"grant_required"));
+    // Elsewhere in the workspace the confirmed grant still applies.
+    assert_eq!(f.one(write("/workspace/src/a.rs")).effect, Effect::Allow);
+}
+
+#[test]
+fn denial_reasons_survive_the_per_action_cap() {
+    let mut f = fixture().with_posture(posture_json("personal", "enforced", &[]));
+    f.env.mode = andromeda_core::PermissionMode::AskMutating;
+    let mut e = exec("make", &[], "/workspace");
+    e["write_roots"] = json!((0..9).map(|i| format!("/srv/out{i}")).collect::<Vec<_>>());
+    let v = f.one(e);
+    assert_eq!(v.effect, Effect::Deny);
+    assert_eq!(codes(&v)[0], "posture_violation", "{v:?}");
+    assert!(v.reasons.len() <= 8);
+}
+
+#[test]
+fn reasoning_still_spends_the_session_budget() {
+    let mut f = fixture();
+    f.session_usage.uses = 100;
+    let v = f.one(json!({"kind":"reason"}));
+    assert_eq!(
+        (v.effect, codes(&v)),
+        (Effect::Deny, vec!["budget_exhausted"])
+    );
+}
+
+static RESOLVE: fn(&str) -> Option<std::path::PathBuf> =
+    |name| (name == "make").then(|| std::path::PathBuf::from("/usr/bin/make"));
+
+fn resolve(name: &str) -> Option<std::path::PathBuf> {
+    RESOLVE(name)
+}
+
+#[test]
+fn bare_program_grants_are_offered_and_matched_through_the_trusted_path() {
+    let mut f = fixture();
+    f.env
+        .grants
+        .retain(|g| !matches!(g.resource, andromeda_core::Resource::Exec { .. }));
+    // Without a resolver no grant is offered for a bare name: it could never match.
+    let v = f.one(exec("make", &[], "/workspace"));
+    assert_eq!(v.approval.unwrap().0.offered_grants.len(), 0);
+    f.resolve = Some(&resolve);
+    let v = f.one(exec("make", &[], "/workspace"));
+    let offered = v.approval.unwrap().0.offered_grants;
+    assert_eq!(
+        serde_json::to_value(&offered).unwrap(),
+        json!([{"type":"exec","programs":{"list":["/usr/bin/make"]},"cwd_roots":["/workspace"],"network":"none"}])
+    );
+    // Once granted (for example for the session), the bare name is covered.
+    let mut approved = grant(
+        200,
+        json!({"type":"exec","programs":{"list":["/usr/bin/make"]},"cwd_roots":["/workspace"],"network":"none"}),
+    );
+    approved.source = serde_json::from_value(json!({"from":"approval","approval":OTHER})).unwrap();
+    f.env.grants.push(approved);
+    assert_eq!(f.one(exec("make", &[], "/workspace")).effect, Effect::Allow);
+    assert_eq!(
+        codes(&f.one(exec("cc", &[], "/workspace"))),
+        ["grant_required"]
+    );
+}
+
+#[test]
+fn coverage_sees_alias_spellings_as_their_canonical_path() {
+    let f = fixture();
+    assert_eq!(
+        f.one(write("/vol/workspace/src/a.rs")).effect,
+        Effect::Allow
+    );
+    let mut e = exec("ls", &[], "/vol/workspace");
+    e["write_roots"] = json!(["/vol/workspace/out"]);
+    assert_eq!(f.one(e).effect, Effect::Allow);
+}
+
+#[test]
+fn moving_a_parent_of_a_confirmed_root_needs_its_confirmation() {
+    let f = Fixture {
+        rules: rules_with(
+            "schema = 1\nconfirm = [{ id = \"hooks\", actions = [\"move_file\", \"delete_file\"], path_roots = [\"${workspace}/.git/hooks\"], policy = \"always\" }]",
+        ),
+        ..fixture()
+    };
+    for action in [
+        json!({"kind":"move_file","source":"/workspace/.git","destination":"/workspace/old-git"}),
+        json!({"kind":"delete_file","path":"/workspace/.git"}),
+    ] {
+        assert_eq!(f.one(action.clone()).effect, Effect::Ask, "{action}");
+    }
+    assert_eq!(
+        f.one(json!({"kind":"delete_file","path":"/workspace/.gitignore"}))
+            .effect,
+        Effect::Allow
+    );
+}
+
+#[test]
+fn a_change_digest_must_match_the_stored_change() {
+    let f = fixture();
+    let change = json!({"kind":"harness_change","change":SESSION,"content_digest":"1".repeat(64),
+      "classification":{"ring":"ring2","direction":"neutral","kinds":["memory"],"executable":false,
+      "adds_egress":[],"adds_secret_refs":[],"packages":[]}});
+    let mut f = f;
+    f.env.grants.push(grant(
+        210,
+        json!({"type":"harness","max_ring":"ring2","kinds":["memory"],"allow_executable":false}),
+    ));
+    let v = f.one(change);
+    assert_eq!(v.effect, Effect::Deny);
+    assert!(codes(&v).contains(&"classification_mismatch"), "{v:?}");
+}
+
+#[test]
+fn a_read_only_session_cannot_ask_for_anything_but_a_read() {
+    let mut f = fixture();
+    f.env.mode = andromeda_core::PermissionMode::ReadOnly;
+    let v = f.one(net("example.org", Some(443)));
+    assert_eq!((v.effect, codes(&v)[0]), (Effect::Deny, "mode_read_only"));
+    f.env
+        .grants
+        .retain(|g| !matches!(g.resource, andromeda_core::Resource::Files { ref root, .. } if root.as_os_str() == "/"));
+    let v = f.one(read("/opt/x"));
+    assert_eq!((v.effect, codes(&v)), (Effect::Ask, vec!["grant_required"]));
+}
+
+#[test]
+fn subagent_sessions_fail_closed_on_uncovered_actions() {
+    let mut f = fixture();
+    f.env.origin = serde_json::from_value(json!({"origin":"subagent","parent":OTHER})).unwrap();
+    f.env
+        .grants
+        .retain(|g| !matches!(g.resource, andromeda_core::Resource::Files { ref root, .. } if root.as_os_str() == "/"));
+    assert_eq!(codes(&f.one(read("/opt/x"))), ["no_grant"]);
+}
+
+#[test]
+fn a_tainted_session_confirms_the_sensitive_actions() {
+    let mut f = fixture();
+    f.taint
+        .record(
+            serde_json::from_value(
+                json!({"kind":"web","reference":"https://x","call":null,"at":now()}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut full = grant(
+        220,
+        json!({"type":"exec","programs":"any","cwd_roots":["/workspace"],"network":"full"}),
+    );
+    full.source = serde_json::from_value(json!({"from":"operator"})).unwrap();
+    let mut approved_net = grant(
+        221,
+        json!({"type":"network","host":{"match":"exact","host":"example.org"},"port":443}),
+    );
+    approved_net.source = serde_json::from_value(json!({"from":"operator"})).unwrap();
+    f.env.grants.extend([full, approved_net]);
+    let mut e = exec("curl", &[], "/workspace");
+    e["network"] = json!("full");
+    for action in [
+        e,
+        net("example.org", Some(443)),
+        json!({"kind":"package_change","manager":"apt","operation":"install","packages":["git"]}),
+        json!({"kind":"system_change","key":"timezone"}),
+    ] {
+        let v = f.one(action.clone());
+        assert_eq!(v.effect, Effect::Ask, "{action}");
+        assert!(codes(&v).contains(&"tainted_session"), "{action}");
+    }
+    // Reads, workspace writes and allowlisted egress are unaffected.
+    assert_eq!(f.one(read("/workspace/a")).effect, Effect::Allow);
+    assert_eq!(f.one(write("/workspace/a")).effect, Effect::Allow);
+    assert_eq!(f.one(net("github.com", Some(443))).effect, Effect::Allow);
+}
+
+#[test]
+fn every_spelling_of_a_denied_host_is_denied() {
+    let f = fixture();
+    for (host, port) in [
+        ("::ffff:169.254.169.254", Some(80)),
+        ("127.0.0.2", Some(7780)),
+        ("0.0.0.0", Some(5757)),
+        ("::", Some(7780)),
+        ("::ffff:127.0.0.1", Some(7777)),
+    ] {
+        assert_eq!(codes(&f.one(net(host, port)))[0], "deny_rule", "{host}");
+    }
+}
+
+#[test]
+fn untrusted_parsing_runs_as_the_tool() {
+    let mut f = fixture();
+    f.env.grants.push(grant(
+        230,
+        json!({"type":"files","root":"/vol/lisa","access":"read"}),
+    ));
+    let parse = json!({"kind":"parse_untrusted_content","path":"/vol/lisa/notes.md"});
+    assert_eq!(codes(&f.one(parse))[0], "deny_rule");
+}
+
+#[test]
+fn the_default_write_root_is_checked_like_a_requested_one() {
+    let mut f = fixture();
+    f.env
+        .grants
+        .retain(|g| !matches!(&g.resource, andromeda_core::Resource::Files { root, .. } if root.as_os_str() == "/workspace"));
+    let v = f.one(exec("ls", &[], "/workspace"));
+    assert_eq!(codes(&v), ["grant_required"]);
+    assert_eq!(
+        serde_json::to_value(&v.approval.unwrap().0.offered_grants).unwrap(),
+        json!([{"type":"files","root":"/workspace","access":"write"}])
+    );
+}
+
+#[test]
+fn without_egress_control_an_execution_gets_no_network() {
+    let f = fixture().with_posture(posture_json("disposable", "none", &[]));
+    let mut e = exec("cargo", &["fetch"], "/workspace");
+    e["network"] = json!("allowlist");
+    assert!(codes(&f.one(e)).contains(&"posture_violation"));
+    assert_eq!(f.one(exec("ls", &[], "/workspace")).effect, Effect::Allow);
+}
+
+#[test]
+fn an_empty_tool_profile_falls_back_to_the_default() {
+    let mut f = fixture();
+    f.tool_profile = Some("");
+    let c = f.one(exec("ls", &[], "/workspace")).constraints.unwrap();
+    assert_eq!(c.profile, "workspace");
 }
