@@ -70,6 +70,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -107,11 +108,26 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "tempfile",
  "thiserror",
  "toml",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "andromeda-lisa"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -138,6 +154,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

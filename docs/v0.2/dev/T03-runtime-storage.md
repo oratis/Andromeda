@@ -122,6 +122,27 @@ pub enum VolumeStatus { Initialized { version: u32 }, Current { version: u32 },
 会话日志与账本的行形如 `{"v":1,"seq":…,"ts":"…","prev":"…","rec":{"type":"…",…}}`：`rec` 是带 `type` 标签的枚举，
 每个变体 `deny_unknown_fields`（不用 `flatten`，因为 serde 的 `flatten` 与 `deny_unknown_fields` 不能同用）。
 
+**现状（T03-3）**：[`chain.rs`](../../../crates/andromeda-runtime/src/chain.rs) 的 `ChainedLog`。每行必须是以 `{` 开头、带 `"v": 1`、`seq`、`prev` 的 JSON 对象，单行不超过 1 MiB；
+记录其余部分由所属模块的 `accept` 函数检查，**追加时与打开时都执行**。新文件以 `create_new` 加 `mode(0o600)` 创建，从不覆盖已有文件，创建后同步所在目录。
+
+按行分类：完整（以 `\n` 结尾）且以任何 JSON 值开头的行都是“整行写下的”，因为记录的任何严格前缀都不是合法 JSON；其中恰好是一个 v1 链记录对象的是**记录**，
+其余（数组、`v ≠ 1`、缺字段、一个记录后面还跟着字节，即被删掉了换行）是**异物**。不完整的行、全是零的块、零块后面接着某条记录的结尾（脏页乱序落盘）、超长行都是**残渣**。
+
+| 第一处不合格是 | 其后还有记录或异物 | 结果 |
+|---|---|---|
+| 残渣 | 没有 | 尾部撕裂：`open` 截到它的起点并 `fsync`，报告丢弃的字节数 |
+| 残渣 | 有 | 中段断裂（`ChainError::Broken`），不改文件 |
+| 接不上链（`seq`、`prev`）或不过所属模块检查的记录，或异物 | 不论 | 中段断裂 |
+
+第三行比 §4.4.3 第 4a 步更严：崩溃留不下一条完整的 JSON 行，所以即使它是最后一行也不截断。§4.4.3 第 3 步的 `v ≤ 1` 实现为 `v = 1`（版本 0 从未定义）。
+
+- **`open` 会修复文件，调用方必须持有 `kernel/.lock`**（守护进程，或守护进程停止时的离线工具）；只读的 `chain::verify` 走同样的分类但从不改文件，供 `audit verify` 与 rescue 在守护进程运行时使用。
+- **毒化**：写入、同步或截断出任何 I/O 错误后，该句柄拒绝一切后续调用（`ChainError::Poisoned`），直到调用方丢弃它并用 `reopen`/`open_from` 从最后一条已提交记录重新打开。
+  写入失败时尽力截掉半条记录；同步失败后不再信任重试的同步结果（Linux 上重试可能“成功”而数据并未落盘）。
+- **保存的链尾**：`open_from` 与 `truncate_to` 先核对给定的 `head` 确实落在一行末尾，且该行的 `seq` 与哈希相符，否则返回 `StaleHead`，调用方退回全量遍历（§4.4.3 第 2 步）。
+- 测试：在**每个字节偏移**截断后重开；在每个截断点后补零块；翻转最后一条之前任一字节**都被发现**（§6 P3）；删掉最后两条之间的换行被发现；零块加记录结尾判为撕裂；
+  数组、`v: 2`、缺字段、裸数字等完整行不被当作残尾；超长尾不整读进内存；注入半写后句柄毒化、重开后续写；`verify` 不改文件；所属模块检查在追加时生效；过期的链尾被拒。
+
 #### 4.3.2 会话日志的记录
 
 信封没有单独的文件：完整的 T01 `Envelope` JSON 嵌在 `opened` 与 `resigned` 记录里，日志是唯一权威，检查点只是缓存。
@@ -332,8 +353,9 @@ pub enum StoreError {
     #[error("{path} is corrupt at byte {offset}: {reason}")] Corrupt { path: PathBuf, offset: u64, reason: String },
     #[error("audit chain broken at seq {first_bad_seq}")] ChainBroken { first_bad_seq: u64, segment: PathBuf },
     #[error("{path} has mode {mode:o}, wider than allowed")] Permissions { path: PathBuf, mode: u32 },
-    #[error("storage writer has failed and is refusing writes: {0}")] WriterFailed(String),
+    #[error("storage writer has failed and is refusing writes: {0}")] WriterFailed(String), // 写者的 WriterError::Failed
     #[error("writer queue full")] Backpressure,
+    #[error("the writer has stopped")] Stopped,
 }
 ```
 
@@ -418,7 +440,7 @@ pub enum SessionError {
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
 | `TooManySessions`、`TooDeep` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"` 或 `"subagent_depth"`（暂用，§10 建议专用码） |
-| `Store(WriterFailed / Io / Backpressure)` | 500 | `internal_error`（T04 §4.12 写的是 503，缺对应的码，§10） |
+| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
 
 #### 4.7.4 离线接口（T10）
 
@@ -580,8 +602,10 @@ LISA 钩子            T04 api            SessionService                    T02 
  ◄────────────── 200 Decision ◄──────────
 ```
 
-第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留；
-写入一旦失败，写者进入失败态并拒绝全部后续写入（§4.10），不存在“内存有、磁盘永远没有”还继续服务的情形。
+第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留。
+写入失败时写者进入失败态、拒绝全部后续写入（§4.10），并把失败事务连同排在它后面已应答的 `Batched` 记录一起截掉；探测成功后写者会在进程内恢复，
+所以内存里可能留着磁盘上已经没有的状态（例如 `recent[call] = Allow`，重试会直接返回缓存而不再写审计）。为此写者暴露 `Writer::epoch()`，
+每进入一次失败态加 1：第 ⑦ 步记下当时的 epoch，之后发现 epoch 变了就丢弃该会话的内存状态并从磁盘重新载入（T03-6、T03-7）。
 
 #### 4.9.3 信封重签
 
@@ -609,7 +633,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 
 | 情况 | 行为 |
 |---|---|
-| `write` 或 `fdatasync` 返回错误（含 ENOSPC） | 写者把各文件 `ftruncate` 回最后一条完整写入记录的末尾（去掉半行），进入失败态：已入队的请求以 `WriterFailed` 失败，之后一切写入被拒（HTTP 500，§4.7.3）；GET 照常。每 5 秒探测一次：可用空间 > 64 MiB 时重新校验各文件尾部并恢复。符合 T04 §4.12 “宁可不可用，不可无审计” |
+| `write` 或 `fdatasync` 返回错误（含 ENOSPC） | 写者进入失败态：尚未应答的事务（出错的那个与等待同步的 `Sync` 事务）全部以 `Failed` 失败，各日志截回其中最早一个开始之前；出错的日志还要截回它最后一次成功同步的位置，因为 `fdatasync` 失败后其后的字节即使读得回来也不可信（随之丢掉的已应答 `Batched` 记录与断电丢失同性质，`Writer::epoch()` 加 1）。截断当场用新句柄完成；健康的日志立即同步保留下来的记录。之后一切写入被拒（HTTP 503 `storage_unavailable`，§4.7.3），GET 照常；已入队的请求同样失败，第一次探测在一个完整的 `probe_every`（5 秒）之后。探测：可用空间 ≥ 64 MiB 且当场没能截断的日志都已重新打开，才恢复写入；某个日志始终打不开时保持失败态直到重启（fail closed）。符合 T04 §4.12 “宁可不可用，不可无审计” |
 | Batched 放行已应答但未 fdatasync 时断电 | 丢失最多 `group_commit_max_delay_ms`（10 ms）内的 L0–L2 放行与普通结果记录；这些调用的 `uses` 少计。这是有意的取舍（§9 未决 2） |
 | 审计行已写、会话行未写时崩溃 | 审计里多一条 `call.authorized`，会话里没有：该调用视为“判定过但未生效”，harness 重试时重新判定 |
 | 会话行写到磁盘而审计行没有（跨文件页缓存落盘顺序无保证） | 恢复时丢弃 `audit_seq` > 审计 tail 的会话尾部记录（§4.9.1） |
@@ -617,7 +641,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 会话日志中段断裂或信封验签失败 | 按 §4.3.4 以 `corrupt` 关闭并保留原日志；之后的 authorize 按已关闭处理 |
 | 检查点损坏 | 丢弃，从头重放 |
 | 审计中段断裂 | §4.4.3 |
-| 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（500）。T04 的按 UID 限速先挡住洪水 |
+| 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
 | `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 本次判定改为 `Deny`，原因码沿用 T04 给出的 `too_many_pending`（§10 请 T02 登记） |
 | 时钟回拨 | `ts` 照实记录，`seq` 单调；过期判断用 T04 提供的单调时钟换算 |
 
@@ -640,6 +664,25 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 写入顺序固定为“审计行 → 会话行 → 账本行”，与 §4.10 的恢复规则配套。
 
 **读者**：会话状态在内存里，`GET` 在会话锁内克隆一份视图（锁不跨 `await`）；审计查询读文件但不越过写者公布的偏移。
+
+**现状（T03-4）**：[`writer.rs`](../../../crates/andromeda-runtime/src/writer.rs) 的 `Writer`。
+
+- 请求是**事务**（`Txn`）：按顺序写入一组记录，每条由一个构造闭包生成，闭包拿到本条的 `seq`、`prev`，以及同一事务里此前已放下的记录（`earlier`），
+  所以会话行可以带上紧挨着写下的审计行的序号。任一条构造失败、被 `ChainedLog` 拒绝或日志不存在，整个事务撤回（各日志截回事务开始处），其他事务照常。
+- 其余命令：`add_log`（会话日志、账本日切分）、`replace_log`（分段轮转：在写者线程里先同步旧段，再用工厂按旧段链尾创建新段，中间不会插进别的写入）、`remove_log`、`flush`、`heads`；`shutdown` 发停止命令，排在它后面的请求得到 `Stopped`，线程退出前同步全部日志。
+- 组提交按本节规则：一批最多 `max_records`（64）条记录或 `max_batch_bytes`（256 KiB，按实际写入字节计）；批内有 `Sync` 事务、最早一条未落盘记录已等 `max_delay`（10 ms）、
+  或未落盘记录达 64 条或 256 KiB 时同步全部脏日志，然后应答等待中的 `Sync` 事务；`Batched` 写完即应答（`durable = false`）。一个事务最多 `max_txn_appends`（256）条记录，队列内存因此有界。
+  同步按日志在本轮第一次被写入的先后进行（事务里审计行在前，所以审计先落盘），目前在写者线程里**顺序**执行，没有用两个辅助线程并发 `fdatasync`；是否需要并发留给 T03-13 的基准决定。
+- 队列是容量 `writer_queue`（1024）的有界通道；满时提交方最多等 1 秒，仍满返回 `Backpressure`。
+- 失败态按 §4.10：写者为每个日志记着最后一次成功同步时的链尾，失败时按上表截断（毒化的日志用 `ChainedLog::recover_to` 以新句柄在该处重新打开，这也清掉毒化状态），
+  未截成的留给探测。探测每 `probe_every`（5 秒）一次，第一次在进入失败态一个完整间隔之后。`Writer::epoch()` 统计进入失败态的次数（§4.9.2）。
+- 构造闭包、日志 `accept` 检查或轮转工厂 panic：按 `Rejected` 处理并撤回该事务，写者照常；写者线程本身 panic 时由退出守卫置为失败态，`failure()` 报告它，之后的请求得到 `Failed`。
+  `Writer::start` 拒绝重复的日志名，并先同步每个日志；`shutdown` 阻塞到线程结束，以失败态结束时返回 `Failed`。
+- 故障注入点（`Faults`）走 `ChainedLog` 自己的钩子，与真实 I/O 错误一样毒化日志：第 n 次写入只写一半后失败、下一次同步失败；另有探测时报告磁盘满、暂停写者线程、让写者线程 panic。
+  它们目前总是编译进来并经 `Writer::faults()` 公开，按 §6 移到 `fault-injection` 特性之后留给 T03-12。计数器（`Stats`）：批次、同步、记录数。
+- 等待队列空位的提交方每 1 ms 重试一次，不严格按到达顺序被服务。
+- 测试覆盖事务内引用、8 路并发下每个日志的全局顺序与完整性、撤回、组提交只同步一次、按实际字节分批与触发同步、事务记录数上限、写失败与同步失败后的拒绝与恢复
+  （同一日志内的事务、跨日志的事务、同步失败后只保留已同步的记录、健康日志保留并立即同步已应答的记录、失败前已入队的请求同样失败）、各种 panic、背压、轮转与停机。
 
 **内存上限**（目标值）：
 
@@ -767,7 +810,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | # | 涉及 | 建议 | 本文暂行做法 |
 |---|---|---|---|
 | 1 | 00 §7 | 登记事件 `session.resigned`、`audit.pruned`、`audit.exported`（模块 T03） | 代码按这三个名字写，登记前注册表测试会失败，作为 M1 的阻塞项 |
-| 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）与 503 `storage_unavailable`（写者失败态，T04 §4.12 已写 503 但无码） | 分别暂用 429 `budget_exhausted`（带 `details.dimension`）与 500 `internal_error` |
+| 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）；503 `storage_unavailable` 已登记 | 暂用 429 `budget_exhausted`（带 `details.dimension`）；写者失败、背压与停止用 503 `storage_unavailable` |
 | 3 | 00 §3.3 | `usage/` 标为“T03 存储，T05 语义”；登记 `kernel/migrations/`、`sessions/open/` 与 `sessions/closed/`、`audit/anchors.jsonl`、`audit/quarantine/`；`VERSION` 标 T03 | 按本文 §4.2 |
 | 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls` | 已实现 `wait_seconds`；不提供列表端点 |
 | 5 | T02 §4.8 | 新增原因码 `session_closed`（Deny）与 `too_many_pending`（Deny，T04 §4.8 已在用） | 分别暂用 `envelope_expired`、直接透传 `too_many_pending` |

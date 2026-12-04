@@ -5,10 +5,13 @@
 //! behind separately attested isolation and broker interfaces.
 
 mod admission;
+pub mod chain;
 mod service;
 mod store;
+pub mod writer;
 
 pub use admission::{AdmissionError, CapabilityAdmission};
+pub use chain::{ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 pub use service::{
     CreateTaskRequest, EvaluationReport, EvaluationRequest, GrantCapabilitiesRequest,
     MAX_PLAN_ACTIONS, MAX_TASK_CAPABILITIES, RecordOutcomeRequest, ServiceError,
@@ -16,3 +19,7 @@ pub use service::{
     TransitionGuardError, ValidationError,
 };
 pub use store::{FileTaskStore, ListWarning, StoreError, TaskListing};
+pub use writer::{
+    Ack, Append, AppendCtx, Assigned, Durability, LogId, MakeLog, Txn, Writer, WriterConfig,
+    WriterError,
+};
