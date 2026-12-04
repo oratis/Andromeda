@@ -53,6 +53,20 @@ pub struct Ownership {
     pub file_mode: Option<u32>,
 }
 
+/// What keeps `lisa` from changing a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// Owner and mode: `lisa` cannot write, rename, remove or replace it.
+    Permissions,
+    /// `lisa` can rename, remove or replace it: its directory
+    /// (`skills/<slug>/`, 2770) is group-writable without the sticky bit, so
+    /// that LISA can write `SKILL.md` however it writes files. Only T08's
+    /// drift scan restores it (T08 §4.9).
+    DriftScan,
+    /// Not protected: free content, LISA's own state, or never accepted.
+    None,
+}
+
 /// What must be restarted after the path changes (T08 §4.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restart {
@@ -73,6 +87,8 @@ pub struct Classification {
     /// `None` for untracked and denied paths.
     pub ownership: Option<Ownership>,
     pub restart: Restart,
+    /// What protects the path from `lisa`.
+    pub guard: Guard,
     /// Why a path is denied.
     pub reason: Option<&'static str>,
 }
@@ -121,12 +137,19 @@ fn classified(
     ownership: Option<Ownership>,
     restart: Restart,
 ) -> Classification {
+    let guard = match category {
+        Category::Structural | Category::Ring0Fixed | Category::Immutable | Category::Protected => {
+            Guard::Permissions
+        }
+        Category::Free | Category::Denied | Category::Untracked => Guard::None,
+    };
     Classification {
         category,
         ring,
         kind,
         ownership,
         restart,
+        guard,
         reason: None,
     }
 }
@@ -160,7 +183,8 @@ pub fn segments(path: &Path) -> Result<Vec<&str>, PathError> {
     Ok(trimmed.split('/').collect())
 }
 
-/// Whether `slug` is acceptable as a skill directory name.
+/// Whether `slug` is acceptable as a skill or plugin directory name:
+/// lowercase, so `ANDROMEDA` cannot pose as `andromeda`, and not hidden.
 #[must_use]
 pub fn valid_skill_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();
@@ -220,6 +244,10 @@ pub fn classify(path: &Path) -> Result<Classification, PathError> {
             Some(KERNEL_ONLY_TREE),
             Restart::Lisa,
         ),
+        ["plugins", name, ..] if !valid_skill_slug(name) => Classification {
+            reason: Some("a plugin directory name must match ^[a-z0-9][a-z0-9._-]{0,63}$"),
+            ..classified(Category::Denied, None, None, None, Restart::None)
+        },
         ["plugins", _, ..] => classified(
             Category::Protected,
             ring2,
@@ -290,18 +318,21 @@ pub fn classify(path: &Path) -> Result<Classification, PathError> {
             ),
             ..classified(Category::Denied, None, None, None, Restart::None)
         },
-        ["skills", _, ..] => classified(
-            Category::Protected,
-            ring2,
-            Some(HarnessKind::Skill),
-            Some(Ownership {
-                owner: Some(Account::Kernel),
-                group: Account::Harness,
-                dir_mode: Some(0o750),
-                file_mode: Some(0o640),
-            }),
-            Restart::None,
-        ),
+        ["skills", _, ..] => Classification {
+            guard: Guard::DriftScan,
+            ..classified(
+                Category::Protected,
+                ring2,
+                Some(HarnessKind::Skill),
+                Some(Ownership {
+                    owner: Some(Account::Kernel),
+                    group: Account::Harness,
+                    dir_mode: Some(0o750),
+                    file_mode: Some(0o640),
+                }),
+                Restart::None,
+            )
+        },
         _ => classified(Category::Untracked, None, None, None, Restart::None),
     })
 }
@@ -530,6 +561,42 @@ mod tests {
         );
         assert_eq!(class("mcp.json").ownership.unwrap().group, Account::Harness);
         assert_eq!(class("skills/x/SKILL.md").ownership.unwrap().owner, None);
+    }
+
+    /// #119 review: kernel files under `skills/<slug>/` (2770, no sticky)
+    /// can be renamed or replaced by `lisa`; the table says so instead of
+    /// claiming permissions protect them.
+    #[test]
+    fn guards_follow_the_directory_modes() {
+        for (path, guard) in [
+            ("", Guard::Permissions),
+            ("config.env", Guard::Permissions),
+            (".home/.bashrc", Guard::Permissions),
+            ("mcp.json", Guard::Permissions),
+            ("plugins/other/hooks/hooks.json", Guard::Permissions),
+            ("skills/andromeda-system/SKILL.md", Guard::Permissions),
+            ("skills/weekly-report", Guard::Permissions),
+            ("skills/weekly-report/templates/a.md", Guard::DriftScan),
+            ("skills/weekly-report/SKILL.md", Guard::None),
+            ("memory/notes.md", Guard::None),
+            ("skills/x/tool.js", Guard::None),
+        ] {
+            assert_eq!(class(path).guard, guard, "{path}");
+        }
+    }
+
+    #[test]
+    fn plugin_names_are_checked_like_skill_names() {
+        for bad in [
+            "plugins/.x/hooks/hooks.json",
+            "plugins/ANDROMEDA/hooks/hooks.json",
+            "plugins/a b",
+        ] {
+            let found = class(bad);
+            assert_eq!(found.category, Category::Denied, "{bad}");
+            assert!(found.reason.unwrap().contains("plugin directory"), "{bad}");
+        }
+        assert_eq!(class("plugins/my-hooks/x").category, Category::Protected);
     }
 
     #[test]

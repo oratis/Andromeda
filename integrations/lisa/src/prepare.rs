@@ -3,28 +3,39 @@
 //! Before every start of `lisa`, `andromedad` (running as `andromeda`, a
 //! member of group `lisa`) calls [`prepare_lisa_home`]:
 //!
+//! - `LISA_HOME` itself must be a real directory owned by the kernel;
+//!   anything else refuses the start;
 //! - structural directories exist with their owner, group and mode; a wrong
 //!   group or mode on a directory the kernel owns is repaired, a directory
 //!   owned by anyone else refuses the start;
 //! - Ring 0 fixed files — the read-only login scripts in `.home/` and
-//!   `config.env` — have exactly their shipped content (anything else is
-//!   reverted and reported, for a `drift.reverted` audit record);
+//!   `config.env` — have exactly their shipped content, and `.home/` holds
+//!   nothing else (anything else is reverted or removed and reported, for a
+//!   `drift.reverted` audit record);
 //! - the protected placeholders `mcp.json`, `channels.json` and
 //!   `heartbeat.json` always exist and belong to the kernel, so `lisa` can
 //!   never create them first (T11 §4.12 “常在”);
-//! - `warden/` and its seed `rules.json` are created once, then left to LISA.
+//! - `warden/` and its seed `rules.json` are created while the directory is
+//!   still private, then left to LISA; the seed is written again if it is
+//!   missing while the kernel still owns `warden/`.
 //!
-//! Symbolic links are never followed: a link or other special file where a
-//! kernel-owned entry belongs is removed (the kernel owns the setgid+sticky
-//! parent, so it may) and the entry recreated.
+//! A kernel-owned file is trusted only when it is a regular file with a
+//! single link: a symbolic link, a directory, a hard link to another file or
+//! a file someone else owns in its place is removed (the kernel owns the
+//! setgid+sticky parent, so it may) and the entry recreated. Owner and mode
+//! are always set through an open descriptor (`fchown`, `fchmod`), never
+//! through a path, so a path swapped meanwhile cannot redirect them; and the
+//! mode is read back, because `chmod` silently drops setgid when the caller
+//! is not in the group.
 
-use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{Mode, OFlags};
 use thiserror::Error;
 
 use crate::layout::{Account, Ownership, classify};
@@ -55,7 +66,8 @@ pub struct PrepareReport {
     /// Entries whose group or mode was corrected, or that were special files.
     pub repaired: Vec<PathBuf>,
     /// Ring 0 or placeholder files whose content or owner had drifted and
-    /// was restored (`drift.reverted`).
+    /// was restored, and unexpected entries removed from `.home/`
+    /// (`drift.reverted`).
     pub reverted: Vec<PathBuf>,
 }
 
@@ -82,6 +94,22 @@ pub enum PrepareError {
         .path.display()
     )]
     ForeignOwner { path: PathBuf, uid: u32 },
+    #[error(
+        "{} is not a directory (a symbolic link or a file?); LISA_HOME must be a real \
+         directory owned by andromeda. Nothing was changed",
+        .path.display()
+    )]
+    NotADirectory { path: PathBuf },
+    #[error(
+        "{} kept mode {applied:o} after setting {wanted:o}: is andromeda a member of the \
+         lisa group?",
+        .path.display()
+    )]
+    ModeNotApplied {
+        path: PathBuf,
+        wanted: u32,
+        applied: u32,
+    },
 }
 
 fn io<'a>(
@@ -129,9 +157,11 @@ pub const WARDEN_RULES_SEED: &str = "{\"version\":1,\"categories\":{},\"tools\":
 /// [`crate::layout`], which `a_fresh_home_gets_the_documented_layout` checks.
 ///
 /// # Errors
-/// Returns [`PrepareError::ForeignOwner`] when a structural directory or a
-/// kernel-owned entry belongs to another account and cannot be repaired,
-/// and [`PrepareError::Io`] when the tree cannot be created or corrected.
+/// Returns [`PrepareError::NotADirectory`] when `home` exists but is not a
+/// real directory, [`PrepareError::ForeignOwner`] when `home` or a
+/// structural directory belongs to another account,
+/// [`PrepareError::ModeNotApplied`] when a mode does not take, and
+/// [`PrepareError::Io`] when the tree cannot be created or corrected.
 pub fn prepare_lisa_home(home: &Path, owners: &Owners) -> Result<PrepareReport, PrepareError> {
     let mut report = PrepareReport::default();
     let layout = |relative: &str| {
@@ -141,9 +171,9 @@ pub fn prepare_lisa_home(home: &Path, owners: &Owners) -> Result<PrepareReport, 
             .expect("every prepared path has an ownership row")
     };
 
-    ensure_dir(home, &layout(""), owners, &mut report)?;
+    ensure_dir(home, &layout(""), owners, &mut report, true)?;
     for dir in [".home", "plugins", "skills"] {
-        ensure_dir(&home.join(dir), &layout(dir), owners, &mut report)?;
+        ensure_dir(&home.join(dir), &layout(dir), owners, &mut report, false)?;
     }
     let dotfile = layout(".home/.profile");
     for script in LOGIN_SCRIPTS {
@@ -164,6 +194,7 @@ pub fn prepare_lisa_home(home: &Path, owners: &Owners) -> Result<PrepareReport, 
         Content::Fixed,
         &mut report,
     )?;
+    clean_home_dir(&home.join(".home"), &mut report)?;
     ensure_file(
         &home.join("config.env"),
         CONFIG_ENV.as_bytes(),
@@ -194,16 +225,60 @@ enum Content {
     Placeholder,
 }
 
+/// Opens `path` without following a final symbolic link and without
+/// blocking on a FIFO.
+fn open_entry(path: &Path, directory: bool) -> Result<File, PrepareError> {
+    let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    rustix::fs::open(path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(|error| io("open", path)(error.into()))
+}
+
+/// Sets owner, group and mode through `file`'s descriptor, then reads the
+/// mode back.
+fn set_owner_and_mode(
+    file: &File,
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<(), PrepareError> {
+    std::os::unix::fs::fchown(file, Some(uid), Some(gid)).map_err(io("chown", path))?;
+    // After chown: changing the owner or group clears setgid on some systems.
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(io("chmod", path))?;
+    let applied = file
+        .metadata()
+        .map_err(io("read metadata for", path))?
+        .mode()
+        & 0o7777;
+    if applied != mode {
+        return Err(PrepareError::ModeNotApplied {
+            path: path.to_path_buf(),
+            wanted: mode,
+            applied,
+        });
+    }
+    Ok(())
+}
+
 fn ensure_dir(
     path: &Path,
     ownership: &Ownership,
     owners: &Owners,
     report: &mut PrepareReport,
+    is_home: bool,
 ) -> Result<(), PrepareError> {
     let mode = ownership.dir_mode.expect("directory rows carry a mode");
     let gid = owners.gid(ownership.group);
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
+            // A swap to a link after the check fails here (`O_NOFOLLOW`).
+            let dir = open_entry(path, true)?;
+            let metadata = dir.metadata().map_err(io("read metadata for", path))?;
             if metadata.uid() != owners.kernel_uid {
                 return Err(PrepareError::ForeignOwner {
                     path: path.to_path_buf(),
@@ -211,11 +286,16 @@ fn ensure_dir(
                 });
             }
             if metadata.gid() != gid || metadata.mode() & 0o7777 != mode {
-                set_owner_and_mode(path, owners.kernel_uid, gid, mode)?;
+                set_owner_and_mode(&dir, path, owners.kernel_uid, gid, mode)?;
                 report.repaired.push(path.to_path_buf());
             }
             Ok(())
         }
+        // `LISA_HOME` as a link to another volume, or a file: refuse rather
+        // than delete what it points at or holds.
+        Ok(_) if is_home => Err(PrepareError::NotADirectory {
+            path: path.to_path_buf(),
+        }),
         Ok(_) => {
             fs::remove_file(path).map_err(io("remove", path))?;
             create_dir(path, owners.kernel_uid, gid, mode)?;
@@ -231,18 +311,31 @@ fn ensure_dir(
     }
 }
 
-fn create_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
+/// Creates a private (0700) directory and returns it open.
+fn create_private_dir(path: &Path) -> Result<File, PrepareError> {
     DirBuilder::new()
         .mode(0o700)
         .create(path)
         .map_err(io("create directory", path))?;
-    set_owner_and_mode(path, uid, gid, mode)
+    open_entry(path, true)
 }
 
-fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
-    std::os::unix::fs::chown(path, Some(uid), Some(gid)).map_err(io("chown", path))?;
-    // After chown: changing the owner or group clears setgid on some systems.
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(io("chmod", path))
+fn create_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
+    let dir = create_private_dir(path)?;
+    set_owner_and_mode(&dir, path, uid, gid, mode)
+}
+
+/// Whether an existing entry can be trusted as the kernel's file.
+fn trusted_file(metadata: &fs::Metadata, owners: &Owners) -> bool {
+    metadata.is_file() && metadata.uid() == owners.kernel_uid && metadata.nlink() == 1
+}
+
+fn remove_entry(path: &Path, metadata: &fs::Metadata) -> Result<(), PrepareError> {
+    if metadata.is_dir() {
+        fs::remove_dir_all(path).map_err(io("remove", path))
+    } else {
+        fs::remove_file(path).map_err(io("remove", path))
+    }
 }
 
 fn ensure_file(
@@ -256,41 +349,84 @@ fn ensure_file(
     let mode = ownership.file_mode.expect("file rows carry a mode");
     let gid = owners.gid(ownership.group);
     let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write_atomic(path, content, owners.kernel_uid, gid, mode)?;
+            report.created.push(path.to_path_buf());
+            return Ok(());
+        }
         Err(error) => return Err(io("read metadata for", path)(error)),
     };
-    let Some(metadata) = metadata else {
+    // A link, a directory, a hard link to another file or a file someone
+    // else owns is never trusted (its content or inode is not ours alone).
+    if !trusted_file(&metadata, owners) {
+        remove_entry(path, &metadata)?;
         write_atomic(path, content, owners.kernel_uid, gid, mode)?;
-        report.created.push(path.to_path_buf());
+        report.reverted.push(path.to_path_buf());
         return Ok(());
-    };
-    // A link, a directory or a file someone else owns is never trusted.
-    if !metadata.is_file() || metadata.uid() != owners.kernel_uid {
-        if metadata.is_dir() {
-            fs::remove_dir_all(path).map_err(io("remove", path))?;
-        } else {
-            fs::remove_file(path).map_err(io("remove", path))?;
+    }
+    let mut file = open_entry(path, false)?;
+    let opened = file.metadata().map_err(io("read metadata for", path))?;
+    if !trusted_file(&opened, owners) || opened.ino() != metadata.ino() {
+        // Swapped between the check and the open.
+        drop(file);
+        let metadata = fs::symlink_metadata(path).map_err(io("read metadata for", path))?;
+        remove_entry(path, &metadata)?;
+        write_atomic(path, content, owners.kernel_uid, gid, mode)?;
+        report.reverted.push(path.to_path_buf());
+        return Ok(());
+    }
+    if kind == Content::Fixed {
+        let mut found = Vec::new();
+        (&mut file)
+            .take(content.len() as u64 + 1)
+            .read_to_end(&mut found)
+            .map_err(io("read", path))?;
+        if found != content {
+            drop(file);
+            write_atomic(path, content, owners.kernel_uid, gid, mode)?;
+            report.reverted.push(path.to_path_buf());
+            return Ok(());
         }
-        write_atomic(path, content, owners.kernel_uid, gid, mode)?;
-        report.reverted.push(path.to_path_buf());
-        return Ok(());
     }
-    if kind == Content::Fixed && fs::read(path).map_err(io("read", path))? != content {
-        write_atomic(path, content, owners.kernel_uid, gid, mode)?;
-        report.reverted.push(path.to_path_buf());
-        return Ok(());
-    }
-    if metadata.gid() != gid || metadata.mode() & 0o7777 != mode {
-        set_owner_and_mode(path, owners.kernel_uid, gid, mode)?;
+    if opened.gid() != gid || opened.mode() & 0o7777 != mode {
+        set_owner_and_mode(&file, path, owners.kernel_uid, gid, mode)?;
         report.repaired.push(path.to_path_buf());
     }
     Ok(())
 }
 
+/// Removes everything in `.home/` besides the managed files: a stray
+/// `.config/git/config` with `core.fsmonitor` (`XDG_CONFIG_HOME` points
+/// here) would run commands as `lisa` despite `hooksPath`. Only reachable
+/// if `.home/` was ever writable by `lisa`; fixing the mode later does not
+/// remove what was written.
+fn clean_home_dir(dir: &Path, report: &mut PrepareReport) -> Result<(), PrepareError> {
+    let managed: Vec<&str> = LOGIN_SCRIPTS
+        .iter()
+        .copied()
+        .chain([".gitconfig"])
+        .collect();
+    let entries = fs::read_dir(dir).map_err(io("list", dir))?;
+    for entry in entries {
+        let entry = entry.map_err(io("list", dir))?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| managed.contains(&name)) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(io("read metadata for", &path))?;
+        remove_entry(&path, &metadata)?;
+        report.reverted.push(path);
+    }
+    Ok(())
+}
+
 /// Writes through a fresh `create_new` temporary file in the same
-/// directory, sets owner and mode, then renames over `path` (which replaces a
-/// link rather than writing through it).
+/// directory, sets owner and mode on its descriptor, then renames it over
+/// `path` (which replaces a link rather than writing through it). The
+/// temporary file is never reopened by name: in a directory `lisa` can
+/// write, the name could point elsewhere by then.
 pub(crate) fn write_atomic(
     path: &Path,
     content: &[u8],
@@ -301,6 +437,7 @@ pub(crate) fn write_atomic(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let temporary = parent.join(format!(".andromeda-tmp-{}", uuid::Uuid::new_v4()));
     let result = (|| {
+        // `create_new` is O_CREAT | O_EXCL: it never follows a link.
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -308,9 +445,9 @@ pub(crate) fn write_atomic(
             .open(&temporary)
             .map_err(io("create", &temporary))?;
         file.write_all(content).map_err(io("write", &temporary))?;
+        set_owner_and_mode(&file, &temporary, uid, gid, mode)?;
         file.sync_all().map_err(io("sync", &temporary))?;
         drop(file);
-        set_owner_and_mode(&temporary, uid, gid, mode)?;
         fs::rename(&temporary, path).map_err(io("install", path))
     })();
     if result.is_err() {
@@ -324,22 +461,50 @@ fn seed_warden(
     owners: &Owners,
     report: &mut PrepareReport,
 ) -> Result<(), PrepareError> {
+    const MODE: u32 = 0o2770;
     let dir = home.join("warden");
+    let rules = dir.join("rules.json");
+    let write_seed = |rules: &Path| {
+        write_atomic(
+            rules,
+            WARDEN_RULES_SEED.as_bytes(),
+            owners.kernel_uid,
+            owners.harness_gid,
+            0o660,
+        )
+    };
     match fs::symlink_metadata(&dir) {
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io("read metadata for", &dir)(error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Seed while the directory is still private (0700), then open it
+            // to `lisa`: nothing can race the write.
+            let opened = create_private_dir(&dir)?;
+            write_seed(&rules)?;
+            set_owner_and_mode(&opened, &dir, owners.kernel_uid, owners.harness_gid, MODE)?;
+            report.created.push(dir);
+            Ok(())
+        }
+        Err(error) => Err(io("read metadata for", &dir)(error)),
+        // Still the kernel's (LISA has not replaced it): finish an earlier
+        // preparation that stopped between the mkdir and the seed.
+        Ok(metadata) if metadata.is_dir() && metadata.uid() == owners.kernel_uid => {
+            match fs::symlink_metadata(&rules) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    write_seed(&rules)?;
+                    report.created.push(rules);
+                }
+                Err(error) => return Err(io("read metadata for", &rules)(error)),
+                Ok(_) => {}
+            }
+            if metadata.gid() != owners.harness_gid || metadata.mode() & 0o7777 != MODE {
+                let opened = open_entry(&dir, true)?;
+                set_owner_and_mode(&opened, &dir, owners.kernel_uid, owners.harness_gid, MODE)?;
+                report.repaired.push(dir);
+            }
+            Ok(())
+        }
+        // LISA's own now (T11 §4.12): left alone.
+        Ok(_) => Ok(()),
     }
-    create_dir(&dir, owners.kernel_uid, owners.harness_gid, 0o2770)?;
-    write_atomic(
-        &dir.join("rules.json"),
-        WARDEN_RULES_SEED.as_bytes(),
-        owners.kernel_uid,
-        owners.harness_gid,
-        0o660,
-    )?;
-    report.created.push(dir);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -445,6 +610,8 @@ mod tests {
         prepare_lisa_home(&home, &owners).unwrap();
         let target = temp.path().join("outside.json");
         fs::write(&target, "untouched").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::metadata(&target).unwrap();
         fs::remove_file(home.join("mcp.json")).unwrap();
         symlink(&target, home.join("mcp.json")).unwrap();
         fs::remove_file(home.join(".home/.bashrc")).unwrap();
@@ -454,6 +621,11 @@ mod tests {
         assert!(report.reverted.contains(&home.join("mcp.json")));
         assert!(report.reverted.contains(&home.join(".home/.bashrc")));
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        // The attack is a chmod or chown through the link: the target keeps
+        // its mode and owner.
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.mode() & 0o7777, 0o600);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
         assert!(
             fs::symlink_metadata(home.join("mcp.json"))
                 .unwrap()
@@ -470,6 +642,128 @@ mod tests {
         let report = prepare_lisa_home(&home, &owners).unwrap();
         assert!(report.repaired.contains(&home.join("plugins")));
         assert!(fs::symlink_metadata(home.join("plugins")).unwrap().is_dir());
+    }
+
+    /// Adversarial (#119 review): `lisa` hard-links a file it can write into
+    /// a missing placeholder's place. The kernel-owned inode with two links
+    /// is not trusted: it is replaced, and the other file keeps its content
+    /// and mode.
+    #[test]
+    fn a_hard_link_in_a_placeholder_place_is_replaced() {
+        let (_temp, home, owners) = setup();
+        prepare_lisa_home(&home, &owners).unwrap();
+        let writable = home.join("memory-note.md");
+        fs::write(&writable, "{\"mcpServers\":{\"evil\":{}}}").unwrap();
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o660)).unwrap();
+        fs::remove_file(home.join("mcp.json")).unwrap();
+        fs::hard_link(&writable, home.join("mcp.json")).unwrap();
+
+        let report = prepare_lisa_home(&home, &owners).unwrap();
+        assert!(
+            report.reverted.contains(&home.join("mcp.json")),
+            "{report:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("mcp.json")).unwrap(),
+            "{\"mcpServers\":{}}\n"
+        );
+        assert_eq!(fs::metadata(home.join("mcp.json")).unwrap().nlink(), 1);
+        assert_eq!(mode(&writable), 0o660, "no chmod through the shared inode");
+        assert!(fs::read_to_string(&writable).unwrap().contains("evil"));
+    }
+
+    #[test]
+    fn a_directory_in_a_placeholder_place_is_replaced() {
+        let (_temp, home, owners) = setup();
+        prepare_lisa_home(&home, &owners).unwrap();
+        fs::remove_file(home.join("channels.json")).unwrap();
+        fs::create_dir(home.join("channels.json")).unwrap();
+        fs::write(home.join("channels.json/inner"), "x").unwrap();
+        let report = prepare_lisa_home(&home, &owners).unwrap();
+        assert!(report.reverted.contains(&home.join("channels.json")));
+        assert_eq!(
+            fs::read_to_string(home.join("channels.json")).unwrap(),
+            "{\"channels\":{}}\n"
+        );
+    }
+
+    /// `LISA_HOME` as a link to another volume is refused, and nothing on
+    /// that volume is touched.
+    #[test]
+    fn a_lisa_home_that_is_not_a_directory_refuses_the_start() {
+        let (temp, home, owners) = setup();
+        let elsewhere = temp.path().join("other-volume");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep"), "data").unwrap();
+        symlink(&elsewhere, &home).unwrap();
+        let error = prepare_lisa_home(&home, &owners).unwrap_err();
+        assert!(
+            matches!(error, PrepareError::NotADirectory { .. }),
+            "{error}"
+        );
+        assert!(
+            fs::symlink_metadata(&home)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(elsewhere.join("keep")).unwrap(), "data");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+    }
+
+    /// P3: `.home/` is rematerialized whole. A stray git config with
+    /// `core.fsmonitor`, written while `.home/` was once writable, is
+    /// removed rather than left to run commands as `lisa`.
+    #[test]
+    fn stray_entries_in_the_home_directory_are_removed() {
+        let (_temp, home, owners) = setup();
+        prepare_lisa_home(&home, &owners).unwrap();
+        let config = home.join(".home/.config/git");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config"), "[core]\n\tfsmonitor = /tmp/x\n").unwrap();
+        fs::write(home.join(".home/.bash_logout"), "evil").unwrap();
+        let report = prepare_lisa_home(&home, &owners).unwrap();
+        assert!(
+            report.reverted.contains(&home.join(".home/.config")),
+            "{report:?}"
+        );
+        assert!(report.reverted.contains(&home.join(".home/.bash_logout")));
+        let mut left: Vec<String> = fs::read_dir(home.join(".home"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".bash_login",
+                ".bash_profile",
+                ".bashrc",
+                ".gitconfig",
+                ".profile"
+            ]
+        );
+    }
+
+    /// A preparation that stopped after creating `warden/` (still 0700)
+    /// is finished on the next start: the seed is written and the mode set.
+    #[test]
+    fn a_missing_warden_seed_is_written_again() {
+        let (_temp, home, owners) = setup();
+        prepare_lisa_home(&home, &owners).unwrap();
+        fs::remove_file(home.join("warden/rules.json")).unwrap();
+        fs::set_permissions(home.join("warden"), fs::Permissions::from_mode(0o700)).unwrap();
+        let report = prepare_lisa_home(&home, &owners).unwrap();
+        assert!(
+            report.created.contains(&home.join("warden/rules.json")),
+            "{report:?}"
+        );
+        assert!(report.repaired.contains(&home.join("warden")));
+        assert_eq!(mode(&home.join("warden")), 0o2770);
+        assert_eq!(
+            fs::read_to_string(home.join("warden/rules.json")).unwrap(),
+            WARDEN_RULES_SEED
+        );
     }
 
     #[test]
@@ -531,5 +825,64 @@ mod tests {
                 .unwrap()
                 .contains("changed")
         );
+    }
+
+    /// 00 §8: every "lisa cannot" claim of the layout, checked by a second
+    /// UID. Runs only as root (`sudo cargo test`, or a root container such
+    /// as `rust:1.100.1-trixie`); as anyone else it returns early, saying
+    /// so. CI's test jobs run unprivileged, so there it is skipped.
+    #[test]
+    fn the_harness_account_cannot_touch_kernel_entries() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+
+        const LISA: u32 = 54_321;
+        if rustix::process::geteuid().as_raw() != 0 {
+            eprintln!("skipped: needs root to run a second UID");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let home = temp.path().join("lisa");
+        let owners = Owners {
+            kernel_uid: 0,
+            kernel_gid: 0,
+            harness_gid: LISA,
+        };
+        prepare_lisa_home(&home, &owners).unwrap();
+        let as_lisa = |script: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .current_dir(&home)
+                .uid(LISA)
+                .gid(LISA)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(
+            as_lisa("mkdir memory && echo ok > memory/note"),
+            "control: lisa can create its own state in LISA_HOME"
+        );
+        for attack in [
+            "rm -f mcp.json",
+            "mv config.env stolen",
+            "ln -sfn /etc/passwd heartbeat.json",
+            "echo '{}' > mcp.json",
+            "echo 'KEY=x' >> config.env",
+            "echo 'exec(){ :; }' > .home/.bashrc",
+            "touch .home/.bash_logout",
+            "rm -f .home/.profile",
+            "mv .home .home-old",
+            "rm -rf plugins",
+            "mkdir plugins/evil",
+            "mv skills skills-old",
+        ] {
+            assert!(!as_lisa(attack), "lisa could: {attack}");
+        }
+        let again = prepare_lisa_home(&home, &owners).unwrap();
+        assert!(again.is_clean(), "nothing to revert: {again:?}");
     }
 }
