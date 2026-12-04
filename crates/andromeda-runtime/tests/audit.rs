@@ -1,0 +1,896 @@
+//! T03-5: audit segments, rotation, startup verification, quarantine,
+//! retention anchors, full verification and queries.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use andromeda_core::audit::{GENESIS_HASH, previous_line_hash};
+use andromeda_core::{AuditRecord, InstallLayout, Paths, Principal};
+use andromeda_runtime::audit::{
+    ANCHORS, AUDIT_LOG, Anchor, AuditEvent, AuditLog, AuditQuery, AuditSettings, ChainStatus,
+    EVENT_KINDS, HeadFile, Marker, OnBrokenChain, PrunedAnchor, QUARANTINE, list_segments,
+    mark_verified, open_audit, verify_all,
+};
+use andromeda_runtime::{AuditError, Durability, LogId, Recovery, Writer, WriterConfig};
+use chrono::{DateTime, TimeDelta, Utc};
+
+const CONVENTIONS: &str = include_str!("../../../docs/v0.2/dev/00-conventions.md");
+
+fn now() -> DateTime<Utc> {
+    "2026-12-04T00:00:00Z".parse().unwrap()
+}
+
+fn settings() -> AuditSettings {
+    AuditSettings::default()
+}
+
+fn small() -> AuditSettings {
+    AuditSettings {
+        segment_max_bytes: 1500,
+        ..settings()
+    }
+}
+
+struct Opened {
+    active_first_seq: u64,
+    status: ChainStatus,
+}
+
+fn start_at(dir: &Path, settings: &AuditSettings, at: DateTime<Utc>) -> (AuditLog, Writer, Opened) {
+    let opened = open_audit(dir, settings, at).unwrap();
+    let info = Opened {
+        active_first_seq: opened.active_first_seq,
+        status: opened.status,
+    };
+    let mut cfg = WriterConfig::new(dir.to_owned());
+    cfg.probe_min_free_bytes = 0;
+    let writer = Writer::start(cfg, vec![(LogId::new(AUDIT_LOG), opened.log)]).unwrap();
+    let audit = AuditLog::new(
+        writer.clone(),
+        dir,
+        settings.clone(),
+        info.active_first_seq,
+        opened.active_opened_at,
+    );
+    (audit, writer, info)
+}
+
+fn start(dir: &Path, settings: &AuditSettings) -> (AuditLog, Writer, Opened) {
+    start_at(dir, settings, now())
+}
+
+fn event(kind: &'static str, n: usize) -> AuditEvent {
+    let mut e = AuditEvent::new(kind, Principal::Kernel, format!("event {n}"));
+    e.data = serde_json::json!({"n": n, "pad": "x".repeat(60)});
+    e
+}
+
+async fn fill(audit: &AuditLog, n: usize) {
+    for i in 0..n {
+        audit
+            .append(event("service.started", i), Durability::Batched, now())
+            .await
+            .unwrap();
+    }
+}
+
+/// A closed audit directory with `n` records over several segments.
+async fn written(dir: &Path, settings: &AuditSettings, n: usize) {
+    let (audit, writer, _) = start(dir, settings);
+    fill(&audit, n).await;
+    audit.settle().await.unwrap();
+    writer.shutdown().unwrap();
+}
+
+fn all_records_in(path: &Path) -> Vec<AuditRecord> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<AuditRecord>(l).unwrap())
+        .collect()
+}
+
+fn all_records(dir: &Path) -> Vec<AuditRecord> {
+    list_segments(dir)
+        .unwrap()
+        .iter()
+        .flat_map(|(_, p)| all_records_in(p))
+        .collect()
+}
+
+fn anchors(dir: &Path) -> Vec<Anchor> {
+    fs::read_to_string(dir.join(ANCHORS))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Every file under `dir` with its bytes.
+fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().display().to_string();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(dir, dir, &mut out);
+    out
+}
+
+fn refused(dir: &Path, settings: &AuditSettings) -> u64 {
+    let before = snapshot(dir);
+    let first_bad = match open_audit(dir, settings, now()) {
+        Err(AuditError::ChainBroken { first_bad_seq, .. }) => first_bad_seq,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(snapshot(dir), before, "refusing changes nothing");
+    first_bad
+}
+
+fn tamper(path: &Path, line: usize) {
+    let text = fs::read_to_string(path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines[line] = lines[line].replace("event", "EVENT");
+    fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn the_event_registry_matches_the_conventions() {
+    let section = CONVENTIONS
+        .split("事件名注册表")
+        .nth(1)
+        .unwrap()
+        .split("## 8.")
+        .next()
+        .unwrap();
+    let documented: BTreeSet<String> = section
+        .lines()
+        .filter(|l| l.starts_with("| `"))
+        .flat_map(|l| {
+            l.split('|')
+                .nth(1)
+                .unwrap()
+                .split('、')
+                .map(|c| c.trim().trim_matches('`').to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let registered: BTreeSet<String> = EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
+    assert_eq!(registered, documented);
+}
+
+#[test]
+fn file_names_follow_the_shared_paths() {
+    let paths = Paths::for_layout(&InstallLayout::LinuxFhs).unwrap();
+    assert_eq!(paths.audit_anchors(), paths.audit_dir().join(ANCHORS));
+    assert_eq!(paths.audit_quarantine(), paths.audit_dir().join(QUARANTINE));
+}
+
+/// 00 §8 and T03 §6: the on-disk formats are fixed.
+#[test]
+fn head_and_anchor_formats_are_golden() {
+    let head = HeadFile {
+        seq: 5,
+        hash: "ab".repeat(32),
+        segment: 1,
+        offset: 1234,
+    };
+    assert_eq!(
+        serde_json::to_string(&head).unwrap(),
+        format!(
+            r#"{{"seq":5,"hash":"{}","segment":1,"offset":1234}}"#,
+            "ab".repeat(32)
+        )
+    );
+    let lines = [
+        (
+            Anchor::Pruned(PrunedAnchor {
+                pruned_through_seq: 10,
+                last_hash: "cd".into(),
+                ts: now(),
+            }),
+            r#"{"pruned_through_seq":10,"last_hash":"cd","ts":"2026-12-04T00:00:00Z"}"#,
+        ),
+        (
+            Anchor::Marker(Marker::Quarantined {
+                first_bad_seq: 12,
+                after_seq: 10,
+                after_hash: "cd".into(),
+                resume_seq: 31,
+                dir: "quarantine/20261204T000000.000Z".into(),
+                segments: vec!["00000000000000000011.jsonl".into()],
+                ts: now(),
+            }),
+            r#"{"type":"quarantined","first_bad_seq":12,"after_seq":10,"after_hash":"cd","resume_seq":31,"dir":"quarantine/20261204T000000.000Z","segments":["00000000000000000011.jsonl"],"ts":"2026-12-04T00:00:00Z"}"#,
+        ),
+        (
+            Anchor::Marker(Marker::Verified {
+                through_seq: 40,
+                ts: now(),
+            }),
+            r#"{"type":"verified","through_seq":40,"ts":"2026-12-04T00:00:00Z"}"#,
+        ),
+    ];
+    for (anchor, line) in lines {
+        assert_eq!(serde_json::to_string(&anchor).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Anchor>(line).unwrap(), anchor);
+    }
+    // Unknown fields are refused in every form.
+    assert!(
+        serde_json::from_str::<Anchor>(
+            r#"{"pruned_through_seq":10,"last_hash":"cd","ts":"2026-12-04T00:00:00Z","x":1}"#
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn events_chain_across_rotated_segments_and_reopen_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = small();
+    let (audit, writer, opened) = start(dir.path(), &s);
+    assert_eq!(
+        (opened.active_first_seq, opened.status),
+        (1, ChainStatus::Intact)
+    );
+    let unknown = AuditEvent::new("made.up", Principal::Kernel, "x");
+    assert!(matches!(
+        audit.append(unknown, Durability::Sync, now()).await,
+        Err(AuditError::UnknownKind(_))
+    ));
+    fill(&audit, 40).await;
+    audit.settle().await.unwrap();
+    writer.shutdown().unwrap();
+    let segments = list_segments(dir.path()).unwrap();
+    assert!(segments.len() > 3, "{segments:?}");
+    let records = all_records(dir.path());
+    assert_eq!(
+        records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        (1..=40).collect::<Vec<_>>()
+    );
+    for (first, path) in &segments {
+        if fs::metadata(path).unwrap().len() == 0 {
+            continue; // the fresh active segment after the last rotation
+        }
+        assert_eq!(
+            all_records_in(path)[0].seq,
+            *first,
+            "segments are named by their first seq"
+        );
+    }
+    let head: HeadFile =
+        serde_json::from_slice(&fs::read(dir.path().join("head.json")).unwrap()).unwrap();
+    assert_eq!(head.seq, 40);
+    let reopened = open_audit(dir.path(), &s, now()).unwrap();
+    assert_eq!(
+        (reopened.recovery, reopened.status),
+        (Recovery::Clean, ChainStatus::Intact)
+    );
+    assert!(reopened.resumed_from_head);
+    assert_eq!(reopened.log.head().seq, 40);
+    let report = verify_all(dir.path()).unwrap();
+    assert_eq!(
+        (report.first_seq, report.last_seq, report.bridges),
+        (1, 40, 0)
+    );
+    assert_eq!(report.segments, segments.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_appends_rotate_once_per_crossing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = small();
+    let (audit, writer, _) = start(dir.path(), &s);
+    let mut tasks = Vec::new();
+    for t in 0..8 {
+        let audit = audit.clone();
+        tasks.push(tokio::spawn(async move {
+            for i in 0..25 {
+                audit
+                    .append(
+                        event("service.started", t * 100 + i),
+                        Durability::Batched,
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    audit.settle().await.unwrap();
+    writer.shutdown().unwrap();
+    assert_eq!(verify_all(dir.path()).unwrap().last_seq, 200);
+    let opened = open_audit(dir.path(), &s, now()).unwrap();
+    assert_eq!(
+        (opened.status, opened.log.head().seq),
+        (ChainStatus::Intact, 200)
+    );
+}
+
+#[tokio::test]
+async fn age_rotation_counts_from_the_first_record_not_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    written(dir.path(), &settings(), 3).await;
+    let later = now() + TimeDelta::days(2);
+    let (audit, writer, opened) = start_at(dir.path(), &settings(), later);
+    assert_eq!(opened.active_first_seq, 1);
+    audit
+        .append(event("service.started", 9), Durability::Sync, later)
+        .await
+        .unwrap();
+    writer.shutdown().unwrap();
+    // The segment opened two days ago rotated although the daemon just started.
+    assert_eq!(list_segments(dir.path()).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stale_head_file_falls_back_to_a_full_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    written(dir.path(), &settings(), 5).await;
+    let head = dir.path().join("head.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&head).unwrap()).unwrap();
+    value["hash"] = serde_json::json!("f".repeat(64));
+    fs::write(&head, value.to_string()).unwrap();
+    let reopened = open_audit(dir.path(), &settings(), now()).unwrap();
+    assert!(!reopened.resumed_from_head);
+    assert_eq!(
+        (reopened.log.head().seq, reopened.status),
+        (5, ChainStatus::Intact)
+    );
+}
+
+#[tokio::test]
+async fn a_torn_tail_is_repaired_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 3).await;
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    let (_, active) = list_segments(dir.path()).unwrap().pop().unwrap();
+    let mut bytes = fs::read(&active).unwrap();
+    bytes.extend_from_slice(b"{\"v\":1,\"seq\":4,\"ts\":\"2026");
+    fs::write(&active, bytes).unwrap();
+    let reopened = open_audit(dir.path(), &settings(), now()).unwrap();
+    assert!(matches!(reopened.recovery, Recovery::TornTail { .. }));
+    assert_eq!(reopened.log.head().seq, 3);
+}
+
+#[tokio::test]
+async fn a_broken_chain_refuses_to_start_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 5).await;
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    let (_, active) = list_segments(dir.path()).unwrap().pop().unwrap();
+    tamper(&active, 1);
+    assert_eq!(refused(dir.path(), &settings()), 3);
+}
+
+/// Adversarial changes to sealed segments are refused at start, and
+/// refusing changes nothing.
+#[tokio::test]
+async fn tampered_segments_are_refused_at_start() {
+    for case in [
+        "sealed boundary",
+        "truncated middle",
+        "swapped",
+        "active deleted",
+        "non-utf8",
+        "missing middle",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        written(dir.path(), &small(), 30).await;
+        let segments = list_segments(dir.path()).unwrap();
+        match case {
+            "sealed boundary" => {
+                let last = all_records_in(&segments[1].1).len() - 1;
+                tamper(&segments[1].1, last);
+            }
+            "truncated middle" => {
+                let text = fs::read_to_string(&segments[1].1).unwrap();
+                let kept: Vec<&str> = text.lines().collect();
+                fs::write(&segments[1].1, kept[..kept.len() - 1].join("\n") + "\n").unwrap();
+            }
+            "swapped" => {
+                let tmp = dir.path().join("swap");
+                fs::rename(&segments[1].1, &tmp).unwrap();
+                fs::rename(&segments[2].1, &segments[1].1).unwrap();
+                fs::rename(&tmp, &segments[2].1).unwrap();
+            }
+            "active deleted" => {
+                fs::remove_file(&segments.last().unwrap().1).unwrap();
+            }
+            "non-utf8" => {
+                let mut bytes = b"\xff\xfe not a record\n".to_vec();
+                bytes.extend(fs::read(&segments[1].1).unwrap());
+                fs::write(&segments[1].1, bytes).unwrap();
+            }
+            _ => fs::remove_file(&segments[1].1).unwrap(),
+        }
+        let before = snapshot(dir.path());
+        assert!(
+            matches!(
+                open_audit(dir.path(), &small(), now()),
+                Err(AuditError::ChainBroken { .. })
+            ),
+            "{case}"
+        );
+        assert_eq!(snapshot(dir.path()), before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn quarantine_moves_the_broken_segments_and_resumes_without_reusing_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        on_broken_chain: OnBrokenChain::Quarantine,
+        ..small()
+    };
+    written(dir.path(), &s, 30).await;
+    let segments = list_segments(dir.path()).unwrap();
+    // Alter the last record of a sealed segment: the next segment no longer
+    // continues it, and neither side of that boundary can be trusted.
+    let (_, broken) = segments[2].clone();
+    let last = fs::read_to_string(&broken).unwrap().lines().count() - 1;
+    tamper(&broken, last);
+    let trusted_end = all_records_in(&segments[1].1).last().unwrap().seq;
+    let reopened = open_audit(dir.path(), &s, now()).unwrap();
+    let ChainStatus::Quarantined {
+        last_good_seq,
+        moved,
+        this_start: true,
+        ..
+    } = &reopened.status
+    else {
+        panic!("{:?}", reopened.status);
+    };
+    assert_eq!(*last_good_seq, trusted_end);
+    assert_eq!(moved.len(), segments.len() - 2);
+    assert!(moved.iter().all(|p| p.starts_with("quarantine/")));
+    assert!(moved.iter().all(|p| dir.path().join(p).exists()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let q = dir.path().join(moved[0].rsplit_once('/').unwrap().0);
+        assert_eq!(
+            fs::metadata(&q).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    // Past every quarantined record and segment name (the empty active
+    // segment after record 30 was named 31).
+    assert_eq!(
+        reopened.active_first_seq, 32,
+        "no sequence number is reused"
+    );
+    assert!(matches!(
+        anchors(dir.path()).last(),
+        Some(Anchor::Marker(Marker::Quarantined { resume_seq: 32, .. }))
+    ));
+    drop(reopened);
+    // The chain continues past the bridge; the status stays until a full
+    // verification is recorded.
+    let (audit, writer, opened) = start(dir.path(), &s);
+    assert!(matches!(
+        opened.status,
+        ChainStatus::Quarantined {
+            this_start: false,
+            ..
+        }
+    ));
+    fill(&audit, 2).await;
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    let report = verify_all(dir.path()).unwrap();
+    assert_eq!((report.last_seq, report.bridges), (33, 1));
+    let again = open_audit(dir.path(), &s, now()).unwrap();
+    assert!(matches!(again.status, ChainStatus::Quarantined { .. }));
+    assert_eq!(again.log.head().seq, 33);
+    drop(again);
+    mark_verified(dir.path(), &report, now()).unwrap();
+    let cleared = open_audit(dir.path(), &s, now()).unwrap();
+    assert_eq!(cleared.status, ChainStatus::Intact);
+}
+
+fn quarantined_volume(dir: &Path, s: &AuditSettings) -> (u64, String, Vec<String>) {
+    let segments = list_segments(dir).unwrap();
+    let (_, broken) = segments[2].clone();
+    let last = fs::read_to_string(&broken).unwrap().lines().count() - 1;
+    tamper(&broken, last);
+    let opened = open_audit(dir, s, now()).unwrap();
+    let ChainStatus::Quarantined { moved, .. } = opened.status else {
+        panic!("{:?}", opened.status);
+    };
+    let resume = opened.active_first_seq;
+    (resume, segment_path(resume), moved)
+}
+
+fn segment_path(first: u64) -> String {
+    format!("{first:020}.jsonl")
+}
+
+/// A quarantine writes its anchor first; a start after a crash at any later
+/// point finishes it without a second quarantine.
+#[tokio::test]
+async fn an_interrupted_quarantine_is_finished_at_start() {
+    let s = AuditSettings {
+        on_broken_chain: OnBrokenChain::Quarantine,
+        ..small()
+    };
+    for crash in ["before moving", "before the resume segment"] {
+        let dir = tempfile::tempdir().unwrap();
+        written(dir.path(), &s, 30).await;
+        let (resume, resume_name, moved) = quarantined_volume(dir.path(), &s);
+        fs::remove_file(dir.path().join(&resume_name)).unwrap();
+        if crash == "before moving" {
+            for rel in &moved {
+                let name = rel.rsplit_once('/').unwrap().1;
+                fs::rename(dir.path().join(rel), dir.path().join(name)).unwrap();
+            }
+        }
+        let count = anchors(dir.path()).len();
+        let opened = open_audit(dir.path(), &s, now()).unwrap();
+        assert_eq!(opened.active_first_seq, resume, "{crash}");
+        assert!(matches!(
+            opened.status,
+            ChainStatus::Quarantined {
+                this_start: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            anchors(dir.path()).len(),
+            count,
+            "{crash}: no second quarantine"
+        );
+        assert!(moved.iter().all(|p| dir.path().join(p).exists()), "{crash}");
+        drop(opened);
+        // An empty resume segment is accepted on the next start as well.
+        let again = open_audit(dir.path(), &s, now()).unwrap();
+        assert_eq!(again.active_first_seq, resume, "{crash}");
+        assert_eq!(anchors(dir.path()).len(), count, "{crash}");
+    }
+}
+
+#[tokio::test]
+async fn a_quarantine_that_would_overflow_sequence_numbers_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        on_broken_chain: OnBrokenChain::Quarantine,
+        ..settings()
+    };
+    written(dir.path(), &s, 4).await;
+    let (_, active) = list_segments(dir.path()).unwrap().pop().unwrap();
+    let text = fs::read_to_string(&active)
+        .unwrap()
+        .replace("\"seq\":3,", &format!("\"seq\":{},", u64::MAX));
+    fs::write(&active, text).unwrap();
+    assert!(matches!(
+        open_audit(dir.path(), &s, now()),
+        Err(AuditError::Invalid(_))
+    ));
+}
+
+/// A complete record line built by hand, chained to `prev`.
+fn record_line(seq: u64, prev: &str) -> String {
+    let record = AuditRecord {
+        v: 1,
+        seq,
+        ts: now(),
+        prev: prev.to_owned(),
+        kind: "service.started".into(),
+        principal: Principal::Kernel,
+        session: None,
+        call: None,
+        change: None,
+        generation: None,
+        summary: format!("forged {seq}"),
+        data: serde_json::json!({}),
+    };
+    serde_json::to_string(&record).unwrap()
+}
+
+/// A quarantine anchor may only bridge forward, past the next number.
+#[tokio::test]
+async fn a_bridge_cannot_go_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    written(dir.path(), &settings(), 20).await;
+    let tail = all_records(dir.path()).last().unwrap().clone();
+    let tail_line = fs::read_to_string(&list_segments(dir.path()).unwrap()[0].1)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_owned();
+    assert_eq!(tail.seq, 20);
+    let hash = previous_line_hash(tail_line.as_bytes());
+    // A segment that reuses numbers 15.. after record 20, chained correctly.
+    fs::write(
+        dir.path().join(segment_path(15)),
+        record_line(15, &hash) + "\n",
+    )
+    .unwrap();
+    let forged = Anchor::Marker(Marker::Quarantined {
+        first_bad_seq: 21,
+        after_seq: 20,
+        after_hash: hash,
+        resume_seq: 15,
+        dir: "quarantine/x".into(),
+        segments: vec![],
+        ts: now(),
+    });
+    fs::write(
+        dir.path().join(ANCHORS),
+        serde_json::to_string(&forged).unwrap() + "\n",
+    )
+    .unwrap();
+    let _ = fs::remove_file(dir.path().join("head.json"));
+    assert!(matches!(
+        open_audit(dir.path(), &settings(), now()),
+        Err(AuditError::ChainBroken { .. })
+    ));
+}
+
+#[tokio::test]
+async fn retention_records_then_anchors_then_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        retain_max_bytes: 4000,
+        ..small()
+    };
+    let (audit, writer, _) = start(dir.path(), &s);
+    fill(&audit, 40).await;
+    let before = list_segments(dir.path()).unwrap();
+    let removed = audit.prune(now()).await.unwrap();
+    assert_ne!(removed.len(), 0);
+    let after = list_segments(dir.path()).unwrap();
+    assert_eq!(after.len(), before.len() - removed.len());
+    let Some(Anchor::Pruned(anchor)) = anchors(dir.path()).last().cloned() else {
+        panic!("no pruning anchor");
+    };
+    assert_eq!(after[0].0, anchor.pruned_through_seq + 1);
+    audit.settle().await.unwrap();
+    let records = all_records(dir.path());
+    let pruned = records.iter().find(|r| r.kind == "audit.pruned").unwrap();
+    assert_eq!(pruned.data["through_seq"], anchor.pruned_through_seq);
+    assert_eq!(pruned.data["last_hash"], anchor.last_hash.as_str());
+    assert!(pruned.data["bytes"].as_u64().unwrap() > 0);
+    writer.shutdown().unwrap();
+    let reopened = open_audit(dir.path(), &s, now()).unwrap();
+    assert_eq!(reopened.status, ChainStatus::Intact);
+    assert_eq!(
+        verify_all(dir.path()).unwrap().first_seq,
+        anchor.pruned_through_seq + 1
+    );
+}
+
+/// T03 §6 crash point P1: the anchor is synced, a segment it covers is not
+/// deleted yet. The next start deletes it; a leftover that does not end at
+/// the anchored record is reported instead.
+#[tokio::test]
+async fn a_retention_interrupted_after_its_anchor_is_finished_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        retain_max_bytes: 4000,
+        ..small()
+    };
+    let (audit, writer, _) = start(dir.path(), &s);
+    fill(&audit, 40).await;
+    writer.flush().await.unwrap();
+    let saved = snapshot(dir.path());
+    let removed = audit.prune(now()).await.unwrap();
+    audit.settle().await.unwrap();
+    writer.shutdown().unwrap();
+    let last_removed = removed.last().unwrap();
+    let name = last_removed.file_name().unwrap().to_str().unwrap();
+    fs::write(last_removed, &saved[name]).unwrap();
+    let opened = open_audit(dir.path(), &s, now()).unwrap();
+    assert_eq!(
+        (opened.pruned_leftovers, opened.status.clone()),
+        (1, ChainStatus::Intact)
+    );
+    assert!(!last_removed.exists());
+    drop(opened);
+    verify_all(dir.path()).unwrap();
+    // A leftover whose last record is not the anchored one is not deleted.
+    fs::write(last_removed, &saved[name]).unwrap();
+    let lines = fs::read_to_string(last_removed).unwrap().lines().count();
+    tamper(last_removed, lines - 1);
+    assert!(refused(dir.path(), &s) > 0);
+}
+
+/// Appending a forged pruning anchor and deleting the oldest segment passes
+/// the boundary check at start, and full verification finds it.
+#[tokio::test]
+async fn a_forged_pruning_anchor_is_found_by_full_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    written(dir.path(), &small(), 30).await;
+    let segments = list_segments(dir.path()).unwrap();
+    let oldest = all_records_in(&segments[0].1);
+    let last_line = fs::read_to_string(&segments[0].1)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_owned();
+    let forged = Anchor::Pruned(PrunedAnchor {
+        pruned_through_seq: oldest.last().unwrap().seq,
+        last_hash: previous_line_hash(last_line.as_bytes()),
+        ts: now(),
+    });
+    fs::write(
+        dir.path().join(ANCHORS),
+        serde_json::to_string(&forged).unwrap() + "\n",
+    )
+    .unwrap();
+    fs::remove_file(&segments[0].1).unwrap();
+    open_audit(dir.path(), &small(), now()).unwrap();
+    assert!(matches!(
+        verify_all(dir.path()),
+        Err(AuditError::AnchorUnconfirmed { .. })
+    ));
+    // An anchor whose hash does not match the next segment fails at start.
+    let wrong = Anchor::Pruned(PrunedAnchor {
+        pruned_through_seq: oldest.last().unwrap().seq,
+        last_hash: GENESIS_HASH.into(),
+        ts: now(),
+    });
+    fs::write(
+        dir.path().join(ANCHORS),
+        serde_json::to_string(&wrong).unwrap() + "\n",
+    )
+    .unwrap();
+    assert!(refused(dir.path(), &small()) > 0);
+}
+
+#[tokio::test]
+async fn a_torn_anchor_line_is_dropped_and_a_bad_one_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    written(dir.path(), &settings(), 3).await;
+    fs::write(dir.path().join(ANCHORS), b"{\"pruned_through_seq\":1,\"la").unwrap();
+    let opened = open_audit(dir.path(), &settings(), now()).unwrap();
+    assert_eq!(opened.status, ChainStatus::Intact);
+    assert_eq!(fs::read(dir.path().join(ANCHORS)).unwrap(), b"");
+    drop(opened);
+    fs::write(dir.path().join(ANCHORS), b"{\"nonsense\":true}\n").unwrap();
+    assert!(matches!(
+        open_audit(dir.path(), &settings(), now()),
+        Err(AuditError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn retention_by_age_keeps_the_active_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        retain_days: 1,
+        ..small()
+    };
+    let (audit, writer, _) = start(dir.path(), &s);
+    fill(&audit, 20).await;
+    let later = now() + TimeDelta::days(3);
+    let removed = audit.prune(later).await.unwrap();
+    let left = list_segments(dir.path()).unwrap();
+    assert_ne!(removed.len(), 0);
+    let Some(Anchor::Pruned(anchor)) = anchors(dir.path()).last().cloned() else {
+        panic!("no pruning anchor");
+    };
+    assert_eq!(left[0].0, anchor.pruned_through_seq + 1);
+    assert!(left.len() <= 2);
+    writer.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn retention_refuses_to_delete_a_segment_that_does_not_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        retain_max_bytes: 4000,
+        ..small()
+    };
+    written(dir.path(), &s, 40).await;
+    let segments = list_segments(dir.path()).unwrap();
+    tamper(&segments[0].1, 1);
+    let (audit, writer, _) = start(dir.path(), &s);
+    let before = list_segments(dir.path()).unwrap();
+    assert!(matches!(
+        audit.prune(now()).await,
+        Err(AuditError::ChainBroken { .. })
+    ));
+    assert_eq!(list_segments(dir.path()).unwrap(), before);
+    assert_eq!(anchors(dir.path()), Vec::new());
+    writer.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn queries_filter_page_and_stop_at_the_scan_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        query_scan_max_records: 7,
+        ..small()
+    };
+    let (audit, writer, _) = start(dir.path(), &s);
+    let session = andromeda_core::SessionId::default();
+    for i in 0..20 {
+        let mut e = event(
+            if i % 2 == 0 {
+                "call.authorized"
+            } else {
+                "call.outcome"
+            },
+            i,
+        );
+        if i % 4 == 0 {
+            e.session = Some(session);
+        }
+        audit.append(e, Durability::Batched, now()).await.unwrap();
+    }
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 7);
+    assert_eq!(page.next_after_seq, Some(7));
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 14,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        page.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        (15..=20).collect::<Vec<_>>()
+    );
+    assert_eq!(page.next_after_seq, None);
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            limit: 2,
+            kinds: vec!["call.outcome".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        page.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [2, 4]
+    );
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            limit: 100,
+            session: Some(session),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(page.records.iter().all(|r| r.session == Some(session)));
+    // A hostile cursor does not overflow.
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: u64::MAX,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 0);
+    writer.shutdown().unwrap();
+}
