@@ -1,6 +1,6 @@
 # Contributing to Andromeda
 
-Andromeda is in an early architecture and prototype phase. Contributions should reduce uncertainty while preserving explicit security and hardware-support boundaries.
+Andromeda is in an early architecture and prototype phase. Contributions should reduce uncertainty while preserving explicit security and platform and isolation boundaries.
 
 ## Local checks
 
@@ -11,18 +11,18 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 git diff --check
 ```
 
-Run the platform probe as an additional smoke test:
+## Module designs and work items
 
-```bash
-cargo run --locked --bin andromeda -- hardware probe
-```
+Use the [shared conventions](./docs/v0.2/dev/00-conventions.md) and its
+work-item format in section 9. Link each PR to the relevant module section
+and include evidence for its acceptance criteria.
 
 ## Pull requests
 
 - Keep one architectural concern per PR.
 - Explain the user outcome, security boundary, failure path, and validation.
 - Add tests for every state transition, policy rule, parser, or compatibility decision.
-- Do not silently expand a hardware tier or application compatibility claim.
+- Document the evidence for any change to an isolation posture or security claim.
 - Do not add privileged execution, network listening beyond loopback, credential access, firmware writes, disk mutation, or external side effects without a threat model and explicit maintainer review.
 - Prefer public, versioned interfaces and upstream contributions over long-lived forks.
 
@@ -39,7 +39,7 @@ Material decisions should include an ADR under [`docs/adr/`](docs/adr/) — copy
 
 ## Rust
 
-- Rust 1.85 is the current minimum supported version.
+- Use the pinned toolchain and follow [the Rust conventions in section 8](./docs/v0.2/dev/00-conventions.md).
 - Unsafe Rust is forbidden across the workspace.
 - Public fallible functions document their error conditions.
 - Models may propose data, but deterministic code owns policy, state transitions, execution, verification, and persistence.
@@ -47,3 +47,5 @@ Material decisions should include an ADR under [`docs/adr/`](docs/adr/) — copy
 ## Licensing
 
 Contributions are accepted under Apache-2.0. New dependencies must have a compatible license and a clear upstream source. Firmware, fonts, codecs, model weights, proprietary SDKs, and data files require artifact-level review rather than assumptions based on the surrounding project.
+
+T17-1 introduces `cargo deny check` for dependency and license policy in CI.

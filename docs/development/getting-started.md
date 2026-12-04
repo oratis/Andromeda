@@ -6,7 +6,7 @@
 - Git；
 - Linux 或 macOS。
 
-仓库通过 `rust-toolchain.toml` 固定最低工具链，CI 在三种宿主系统运行测试和硬件探测。
+仓库通过 `rust-toolchain.toml` 固定最低工具链，CI 在Linux 和 macOS运行测试和硬件探测。
 
 ## 2. 验证工作区
 
@@ -16,24 +16,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-## 3. 运行硬件预检
-
-```bash
-cargo run --locked --bin andromeda -- hardware probe
-```
-
-输出是 JSON，包含兼容性相关的整机型号、CPU、内存、启动能力和可枚举设备。它不收集序列号，也不自动上传。
-
-示例 HCM：
-
-```bash
-cargo run --locked --bin andromeda -- hardware check \
-  examples/hcm/developer-x86_64-pc.json
-```
-
-`effective_tier` 只有在 selector 和 requirements 都满足时才等于 manifest 声明等级，否则固定降为 `blocked`。正式产品还需要 HCM 签名和 CI evidence 验证。
-
-## 4. 先选定操作哪一份任务
+## 3. 先选定操作哪一份任务
 
 `andromeda task` 必须显式二选一，**没有默认值**：
 
@@ -57,7 +40,7 @@ andromeda task: reading the local task store at /home/you/project/.andromeda/sta
 this is NOT andromeda-taskd's store — pass --connect <URL> for the daemon's tasks)
 ```
 
-## 5. 创建任务
+## 4. 创建任务
 
 ```bash
 cargo run --locked --bin andromeda -- \
@@ -75,7 +58,7 @@ cargo run --locked --bin andromeda -- \
 
 它不会遍历或修改目录。当前 runtime 不包含 tool executor。
 
-## 6. 评估与转换
+## 5. 评估与转换
 
 从创建结果取得 `plan.task_id` 后：
 
@@ -92,7 +75,7 @@ cargo run --locked --bin andromeda -- \
 
 `--isolation` 是策略输入模拟，不证明进程真的运行在 sandbox。真实执行器必须由未来的 attestation 接口提供不可伪造的隔离证明。
 
-## 7. 启动 API
+## 6. 启动 API
 
 ```bash
 RUST_LOG=info cargo run --locked --bin andromedad
@@ -122,7 +105,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/v1/tasks
 当前 API 仍无**远程**认证与用户身份，本地令牌只区分"本机同一账号/root"与"其他本地用户"，
 不得改为公网监听。
 
-## 8. 用 CLI 连接这个守护进程
+## 7. 用 CLI 连接这个守护进程
 
 同一个 `andromeda` 二进制既能开本地 store，也能当 taskd 的 HTTP 客户端：
 

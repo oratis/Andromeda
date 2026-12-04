@@ -1,20 +1,24 @@
 # Andromeda 文档
 
-Andromeda 的目标是探索一个以 AI agent 为核心、覆盖尽可能广泛 PC 硬件，并兼容主流桌面软件生态的操作系统。
+Andromeda v0.2.0 聚焦内置 LISA 的 Linux CLI 边缘机。
 
-## v0.2 改版（提案，待确认）
+## v0.2 开发
 
 新定位是“轻量 AI 原生边缘机 + 内置 LISA”，与下文 v0.1 的桌面操作系统路线不同。
 评审与改版计划集中在 [`v0.2/`](./v0.2/README.md)：
 
-- [总览、一页结论与待确认决策](./v0.2/README.md)
+- [总览与已确认的产品决策](./v0.2/README.md)
 - [现有设计与技术方案评审](./v0.2/01-design-and-tech-review.md)
 - [目标架构](./v0.2/02-target-architecture.md)
 - [平台版本与打包](./v0.2/03-platforms-and-packaging.md)
 - [改版路线图](./v0.2/04-roadmap.md)
 - [开发文档：模块拆分、共享约定与交接](./v0.2/dev/README.md)
 
-以下各节列出 v0.1 文档。[桌面路线归档索引](./legacy/desktop-v0.1/README.md)提供原路径与归档位置的对照。
+现行入口包括[开发者入门](./development/getting-started.md)、[控制面](./development/task-control-plane.md)和[架构决策](./adr/README.md)。
+
+## 已移动的桌面文档
+
+[桌面路线归档索引](./legacy/desktop-v0.1/README.md)提供原路径与归档位置的对照。
 
 ## 调研
 
