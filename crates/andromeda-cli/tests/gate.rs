@@ -387,9 +387,40 @@ fn missing_inputs_block() {
     );
 }
 
-fn spawn_waiting(socket: &Path) -> Child {
-    let mut child = gate(socket, &["pre"], &BASH).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+/// Waits up to 10 s for `condition`, so a test acts only once the gate is
+/// where the test needs it (handlers installed, request sent), however
+/// loaded the machine is.
+fn wait_until(condition: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !condition() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the gate never got there"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn seen_count(server: &Server, suffix: &str) -> usize {
+    server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.ends_with(suffix))
+        .count()
+}
+
+fn saw(server: &Server, suffix: &str) -> bool {
+    seen_count(server, suffix) > 0
+}
+
+/// Starts `gate pre` and returns once the server has seen one more request
+/// ending in `suffix`: by then the signal handlers are installed.
+fn spawn_waiting(server: &Server, suffix: &str) -> Child {
+    let before = seen_count(server, suffix);
+    let mut child = gate(&server.path, &["pre"], &BASH).spawn().unwrap();
+    wait_until(|| seen_count(server, suffix) > before);
     assert!(
         child.try_wait().unwrap().is_none(),
         "gate must still be waiting"
@@ -412,7 +443,7 @@ fn send_signal(child: &Child, signal: &str) {
 fn signals_while_waiting_block() {
     let server = serve(script(vec![json!("hang")]));
     for signal in ["TERM", "INT", "HUP"] {
-        let child = spawn_waiting(&server.path);
+        let child = spawn_waiting(&server, "/authorize");
         send_signal(&child, signal);
         let started = Instant::now();
         let output = child.wait_with_output().unwrap();
@@ -432,7 +463,7 @@ fn sigterm_while_waiting_for_approval_blocks() {
     let mut script = script(vec![ask("needs_confirmation")]);
     script.approvals = Arc::new(Mutex::new(vec![None]));
     let server = serve(script);
-    let child = spawn_waiting(&server.path);
+    let child = spawn_waiting(&server, &format!("/approvals/{APPROVAL}"));
     send_signal(&child, "TERM");
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -456,7 +487,7 @@ fn sigterm_while_waiting_for_approval_blocks() {
 fn sigkill_is_a_known_residual_risk() {
     use std::os::unix::process::ExitStatusExt as _;
     let server = serve(script(vec![json!("hang")]));
-    let child = spawn_waiting(&server.path);
+    let child = spawn_waiting(&server, "/authorize");
     send_signal(&child, "KILL");
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), None);
@@ -769,7 +800,7 @@ fn a_redacted_result_survives_a_hanging_report_and_sigterm() {
         ("LISA_API_KEY", TOKEN),
     ];
     let child = gate(&server.path, &["post"], &env).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    wait_until(|| saw(&server, "/outcomes"));
     send_signal(&child, "TERM");
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -909,12 +940,19 @@ fn stale_approvals_are_followed_at_most_twice() {
 
 /// A daemon that answers the authorization, then closes every connection
 /// without answering (what a restart looks like).
-fn restarting_server() -> (tempfile::TempDir, PathBuf) {
+fn restarting_server() -> (
+    tempfile::TempDir,
+    PathBuf,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("restarting.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&connections);
     std::thread::spawn(move || {
         for (index, stream) in listener.incoming().flatten().enumerate() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut stream = stream;
             let mut buffer = vec![0u8; 65_536];
             let read = stream.read(&mut buffer).unwrap_or(0);
@@ -932,15 +970,18 @@ fn restarting_server() -> (tempfile::TempDir, PathBuf) {
             );
         }
     });
-    (dir, path)
+    (dir, path, connections)
 }
 
 /// A signal during the back-off between long polls still exits 2 at once.
 #[test]
 fn a_signal_during_the_retry_backoff_blocks() {
-    let (_dir, path) = restarting_server();
+    let (_dir, path, connections) = restarting_server();
     let child = gate(&path, &["pre"], &BASH).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    // The authorization, then the first poll, closed unanswered: the gate
+    // now sleeps before polling again.
+    wait_until(|| connections.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    std::thread::sleep(Duration::from_millis(100));
     assert!(child_alive(&child));
     let started = Instant::now();
     send_signal(&child, "TERM");
@@ -963,7 +1004,7 @@ fn child_alive(child: &Child) -> bool {
 fn other_terminating_signals_block() {
     let server = serve(script(vec![json!("hang")]));
     for signal in ["QUIT", "USR1", "USR2", "ALRM", "XCPU", "VTALRM", "PROF"] {
-        let child = spawn_waiting(&server.path);
+        let child = spawn_waiting(&server, "/authorize");
         send_signal(&child, signal);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(2), "SIG{signal}");
