@@ -154,14 +154,14 @@ pub enum InvalidAction {
     ContentDigest,
 }
 
-fn check_path(path: &Path) -> Result<(), InvalidAction> {
+pub(crate) fn check_path(path: &Path) -> Result<(), InvalidAction> {
     if path.as_os_str().as_encoded_bytes().contains(&0) || normalized_absolute(path).is_none() {
         return Err(InvalidAction::Path);
     }
     Ok(())
 }
 
-fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
+pub(crate) fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
     if program.is_empty()
         || program.contains('\0')
         || (program.contains('/') && check_path(Path::new(program)).is_err())

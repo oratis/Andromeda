@@ -5,6 +5,7 @@
 //! evidence.
 
 pub mod action;
+pub mod budget;
 pub mod capability_signing;
 pub mod change;
 pub mod encoding;
@@ -17,12 +18,16 @@ pub use action::{
     Action, EnvPolicy, ExecLimits, InvalidAction, ModelPurpose, NetworkNeed, PackageManager,
     PackageOp,
 };
+pub use budget::Budget;
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
 pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
-pub use grant::{HostPattern, InvalidHostPattern};
+pub use grant::{
+    ConfirmationPolicy, Coverage, Grant, GrantSource, HostPattern, InvalidHostPattern,
+    ProgramSelector, Resource,
+};
 pub use ids::{
     ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
     SecretName, SessionId,
