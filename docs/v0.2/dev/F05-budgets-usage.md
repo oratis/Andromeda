@@ -53,8 +53,10 @@
 | 未归属每日 | `[budget.unattributed_daily]` | 同上 | 每日 | 网关，只对未归属请求 |
 | 会话 | `policy/40-templates.toml` 各模板的 `budget`（T02 §4.5 表 A） | 全部八个 | 不重置；会话结束即作废 | T02 判定；模型维度见下 |
 | 子代理 | 父会话剩余量的一半与父模板取小（T02 §4.5） | 全部 | 同会话 | T02 |
-| 授权 | `grant_set.<名称>.budget`；批准生成的授权 `uses = 1`（T04 §4.8） | 全部 | 随授权过期 | T02 |
+| 授权 | `grant_set.<名称>.budget` 或已签发 Grant 的 `budget` | 全部 | 随授权过期 | T02 |
 | 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros` | 每次运行 | 网关（T05 令牌预算） |
+
+一次调用的批准绑定事项摘要。harness 以同一个 `call` 重试，通过复核并将放行结果落盘后消费该事项。`once` 范围仅覆盖本次调用。当事项允许且批准人选择 `session` 范围时，才将 `offered_grants` 签入会话信封。同一已放行调用的幂等重放返回原判定，用量只记一次。[T02 §4.12](./T02-policy.md) · [T03 §4.9.2](./T03-runtime-storage.md)
 
 一次请求同时受它所属的全部作用域约束，**任一用尽即拒绝**，所以实际生效的是最紧的那个。
 
