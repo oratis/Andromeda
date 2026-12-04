@@ -375,6 +375,18 @@ fn alias_topology_preserves_protected_subtrees_at_every_boundary() {
                 "/mirror/part",
             ),
         ];
+        let multiple = [("/outer", "/middle"), ("/middle/inner", "/protected")];
+        let rules = compile(access, scope, &multiple, "/protected").unwrap();
+        let policy_paths = &rules.compiled().paths;
+        assert_eq!(
+            policy_paths
+                .policy_path(Path::new("/outer/inner/sample"))
+                .unwrap(),
+            Path::new("/protected/sample")
+        );
+        let mut overridden = multiple.to_vec();
+        overridden.push(("/outer/inner/part", "/outside"));
+        assert!(compile(access, scope, &overridden, "/protected").is_err());
         for (aliases, root) in invalid {
             assert_eq!(
                 compile(access, scope, aliases, root)

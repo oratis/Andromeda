@@ -68,13 +68,19 @@ impl PathVars {
     /// # Errors
     /// Rejects paths outside the filesystem root or invalid variable syntax.
     pub fn policy_path(&self, path: &Path) -> Result<PathBuf, String> {
-        let path = absolute(path)?;
-        for (alias, canonical) in &self.aliases {
-            if let Some(mapped) = remap(&path, alias, canonical) {
-                return Ok(mapped);
-            }
+        let mut path = absolute(path)?;
+        // checked() forbids an alias target equal to or below another source.
+        // A subsequent match must therefore consume another trailing component.
+        // The bound also makes directly constructed, unchecked PathVars fail closed.
+        for _ in 0..=path.components().count() {
+            let mapped = self
+                .aliases
+                .iter()
+                .find_map(|(source, target)| remap(&path, source, target));
+            let Some(next) = mapped else { return Ok(path) };
+            path = next;
         }
-        Ok(path)
+        Err("non-terminating path alias mapping".into())
     }
 
     fn expand_variables(&self, path: &Path) -> Result<PathBuf, String> {
@@ -125,13 +131,18 @@ impl PathVars {
             }
             // Compare each mapping boundary both directly and through enclosing
             // aliases. Within a boundary all suffixes are copied component-wise.
-            let in_scope = path_starts_with(source, &original)
-                || inside(source)
-                || self.aliases.iter().any(|(other, base)| {
-                    other.components().count() < source.components().count()
-                        && remap(source, other, base)
-                            .is_some_and(|view| inside(&view) || path_starts_with(&view, &original))
-                });
+            let mut in_scope = path_starts_with(source, &original) || inside(source);
+            for (parent, base) in &self.aliases {
+                if parent.components().count() < source.components().count()
+                    && let Some(view) = remap(source, parent, base)
+                    && (inside(&view)
+                        || path_starts_with(&view, &original)
+                        || inside(&self.policy_path(&view)?))
+                {
+                    in_scope = true;
+                    break;
+                }
+            }
             if in_scope && !inside(target) {
                 return Err(conflict());
             }
