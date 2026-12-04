@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use andromeda_core::{
-    IsolationAttestation, IsolationLevel, MachineBoundary, Posture, SandboxFeature,
+    IsolationAttestation, IsolationLevel, MachineBoundary, Posture, PostureKind, SandboxFeature,
 };
 
 use crate::launcher::selfcheck;
@@ -67,9 +67,15 @@ fn finish(features: BTreeSet<SandboxFeature>, boundary: MachineBoundary) -> Isol
 /// granted path itself). A grant strictly inside a mount does not exempt
 /// the mount, which then still needs a hidden ancestor (fail closed).
 /// Relative or empty paths count for nothing: `Path::starts_with("")` is
-/// always true. With no personal mounts the condition holds vacuously.
+/// always true. With no personal mounts the condition holds vacuously,
+/// except in a personal posture: there an empty list means the mounts
+/// could not be read or the posture was forced, and nothing is known to be
+/// hidden (fail closed).
 #[must_use]
 pub fn personal_data_hidden(posture: &Posture, hidden: &[PathBuf], granted: &[PathBuf]) -> bool {
+    if posture.kind == PostureKind::Personal && posture.personal_mounts.is_empty() {
+        return false;
+    }
     let absolute = |p: &&PathBuf| p.is_absolute();
     posture
         .personal_mounts

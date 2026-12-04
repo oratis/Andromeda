@@ -675,7 +675,7 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 ```
 
 - `partially_enforced` 不计入 `Landlock`：有访问权未被处理，不能声称文件系统受限。
-- 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
+- 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。例外是 `personal` 姿态而挂载清单为空：这表示挂载表读不出（T07 的 `mounts_unknown`）或姿态是强制的，此时没有任何东西已知被隐藏，判定为假（失败关闭）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
 - `level` 的门槛只看 UID 分离、NNP、rlimit：密钥、`LISA_HOME`、`spawner.sock` 的第一道防线是 DAC，Landlock 与 seccomp 是纵深防御，它们缺失时姿态降级（T07）但不否定 `Sandbox`。
 
 实现：[`attest.rs`](../../../crates/andromeda-executor/src/attest.rs) 的 `from_applied(started, request, …)`。它先确认记录属于这次派生：`started.spawn_id`、`applied.spawn_id` 等于 `request.spawn_id`，两处 `launch_digest` 都等于对 `request` 重算的摘要，否则返回 `None`（不给任何证明）；`hidden_paths` 取自已过 H8 的 `request.hidden_paths`，不由调用方另给。启动器在第 3 步复核全部 UID 槽位与能力集、`setrlimit` 失败即失败关闭，所以存在 `applied` 本身就证明能力集为 0、rlimit 全部设置成功；`UidSeparation` 只需再核对 UID 不是 0 或内核账户。`applied.cgroup` 只在启动器确认入组且 `memory.max`、`pids.max` 等于请求值时为真（§4.5.2 P3）。`Landlock` 与 `PersonalDataHidden` 基于同一个判断（完全生效且 ABI 已知），不会出现有 `PersonalDataHidden` 而无 `Landlock` 的组合。`PersonalDataHidden` 的判定：姿态里的每个个人数据挂载都有一个祖先（或自身）在 `hidden_paths` 中，只有人授予的路径等于该挂载或在它之上时才豁免（T01 §4.9 只豁免被授予的路径本身）；授予严格落在挂载内部时，挂载仍须被隐藏，判定失败关闭。空路径与相对路径既不算隐藏也不算授予（`Path::starts_with("")` 恒为真）。逐项锁定测试：[`tests/attest.rs`](../../../crates/andromeda-executor/tests/attest.rs)。
