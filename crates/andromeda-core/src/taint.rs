@@ -25,14 +25,14 @@ pub enum InvalidTaint {
     Sources,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaintSource {
+crate::encoding::wire_object! {
+    pub struct TaintSource {
     pub kind: TaintKind,
     #[serde(deserialize_with = "reference")]
     pub reference: String,
     pub call: Option<CallId>,
     pub at: DateTime<Utc>,
+    }
 }
 
 fn reference<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -49,8 +49,7 @@ fn validate_reference(value: &str) -> Result<(), InvalidTaint> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "StoredTaint")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TaintState {
     sources: Vec<TaintSource>,
     dropped: u64,
@@ -61,6 +60,13 @@ pub struct TaintState {
 struct StoredTaint {
     sources: Vec<TaintSource>,
     dropped: u64,
+}
+
+impl<'de> Deserialize<'de> for TaintState {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let stored: StoredTaint = crate::encoding::object(d)?;
+        Self::try_from(stored).map_err(de::Error::custom)
+    }
 }
 
 impl TryFrom<StoredTaint> for TaintState {
