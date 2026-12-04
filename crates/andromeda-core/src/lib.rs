@@ -17,6 +17,7 @@ pub mod isolation;
 pub mod posture;
 pub mod principal;
 
+pub mod signing;
 pub mod v1;
 
 pub use action::{
@@ -42,4 +43,7 @@ pub use ids::{
 pub use isolation::{IsolationAttestation, MachineBoundary, SandboxFeature, isolation_satisfied};
 pub use posture::{DegradedReason, EgressControl, Posture, PostureKind, PrincipalSeparation};
 pub use principal::{Principal, PrincipalInfo, UnknownPrincipal};
+pub use signing::{
+    Keyring, Signable, SignatureStatus, SigningKey, key_id, sign, signing_bytes, verify,
+};
 pub use v1::*;
