@@ -4,6 +4,8 @@
 //! only arrives with upstream change L9.
 
 use std::ffi::OsString;
+use std::io::{BufRead as _, Read as _};
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 
 use andromeda_core::SessionId;
@@ -60,10 +62,13 @@ impl Surface {
         }
     }
 
-    /// Only the Web chat, where Warden sees every turn, starts untainted
-    /// (T11 §4.7).
+    /// Every surface starts tainted for now. The Web chat, where Warden sees
+    /// every turn, is meant to start untainted (T11 §4.7), but only once
+    /// the gate imports Warden's taint (§4.5.2 step 5, T11-8); until then a
+    /// Web session would stay clean whatever Warden saw.
+    #[allow(clippy::unused_self)] // T11-8 restores the Web distinction.
     pub(crate) fn starts_tainted(self) -> bool {
-        self != Self::Web
+        true
     }
 
     fn origin(self) -> Value {
@@ -79,20 +84,23 @@ impl Surface {
 pub(crate) struct HookEnv {
     pub(crate) tool_name: Option<String>,
     pub(crate) tool_input: Option<String>,
-    pub(crate) tool_result: Option<String>,
+    /// Raw bytes: a result need not be UTF-8, and `post` must redact it
+    /// whatever it holds.
+    pub(crate) tool_result: Option<Vec<u8>>,
     pub(crate) tool_error: bool,
     pub(crate) session_id: Option<String>,
+    /// Kept even when empty: set-but-empty is an error, not "unset".
     pub(crate) andromeda_session: Option<String>,
-    pub(crate) lisa_home: Option<PathBuf>,
     pub(crate) project_dir: Option<PathBuf>,
     pub(crate) surface: Option<String>,
     /// Values of [`TOKEN_VARIABLES`] at least 16 bytes long.
-    pub(crate) tokens: Vec<String>,
+    pub(crate) tokens: Vec<Vec<u8>>,
 }
 
 impl HookEnv {
     /// Reads the process environment. A variable that is not valid UTF-8 is
-    /// an error: the gate does not guess at the bytes of a tool input.
+    /// an error (the gate does not guess at the bytes of a tool input),
+    /// except `TOOL_RESULT` and the token variables, which are bytes.
     ///
     /// # Errors
     /// Returns the name of the first variable that is not UTF-8.
@@ -115,18 +123,16 @@ impl HookEnv {
             match key {
                 "TOOL_NAME" => env.tool_name = Some(text()?),
                 "TOOL_INPUT" => env.tool_input = Some(text()?),
-                "TOOL_RESULT" => env.tool_result = Some(text()?),
+                "TOOL_RESULT" => env.tool_result = Some(value.into_vec()),
                 "TOOL_ERROR" => env.tool_error = text()? == "1",
                 "SESSION_ID" => env.session_id = Some(text()?).filter(|id| !id.is_empty()),
-                "ANDROMEDA_SESSION" => {
-                    env.andromeda_session = Some(text()?).filter(|id| !id.is_empty());
-                }
-                "LISA_HOME" => env.lisa_home = Some(PathBuf::from(&value)),
+                "ANDROMEDA_SESSION" => env.andromeda_session = Some(text()?),
                 "CLAUDE_PROJECT_DIR" => env.project_dir = Some(PathBuf::from(&value)),
                 "ANDROMEDA_LISA_SURFACE" => env.surface = Some(text()?),
                 name if TOKEN_VARIABLES.contains(&name) => {
-                    if let Some(token) = value.to_str().filter(|token| token.len() >= 16) {
-                        env.tokens.push(token.to_owned());
+                    let token = value.into_vec();
+                    if token.len() >= 16 {
+                        env.tokens.push(token);
                     }
                 }
                 _ => {}
@@ -185,10 +191,66 @@ pub(crate) fn canon(path: &Path) -> Result<PathBuf, String> {
     path_vars().policy_path(&joined)
 }
 
-fn path_vars() -> PathVars {
+fn paths() -> Paths {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
-    let paths =
-        Paths::for_layout(&layout).expect("the Linux and FreeBSD layouts need no configuration");
+    Paths::for_layout(&layout).expect("the Linux and FreeBSD layouts need no configuration")
+}
+
+/// `LISA_HOME` from the install layout (00 §3), never from the hook's
+/// environment, which LISA controls.
+pub(crate) fn lisa_home() -> PathBuf {
+    paths().lisa_home()
+}
+
+/// How LISA's session log says the session was created (T11 F13).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SessionLog {
+    /// No log yet, or no `danger-full-access`.
+    Sandboxed,
+    /// `sandboxMode == "danger-full-access"`: `bash` bypasses the shim.
+    FullAccess,
+}
+
+/// Reads only the first line of `<lisa_home>/sessions/<id>.jsonl`, at most
+/// 64 KiB.
+///
+/// # Errors
+/// Returns why a log that exists cannot be read as JSON; the caller fails
+/// closed.
+pub(crate) fn session_log(lisa_home: &Path, id: &str) -> Result<SessionLog, String> {
+    const MAX_LINE: u64 = 64 * 1024;
+    if id.is_empty() || id.contains('/') || id.contains("..") || id.contains('\0') {
+        return Err(format!("LISA session id {id:?} is not a file name"));
+    }
+    let path = lisa_home.join("sessions").join(format!("{id}.jsonl"));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionLog::Sandboxed);
+        }
+        Err(error) => return Err(format!("cannot read the LISA session log: {error}")),
+    };
+    let mut first = Vec::new();
+    std::io::BufReader::new(file)
+        .take(MAX_LINE)
+        .read_until(b'\n', &mut first)
+        .map_err(|error| format!("cannot read the LISA session log: {error}"))?;
+    if first.iter().all(u8::is_ascii_whitespace) {
+        return Ok(SessionLog::Sandboxed);
+    }
+    let value: Value = serde_json::from_slice(&first)
+        .map_err(|error| format!("the LISA session log does not start with JSON: {error}"))?;
+    Ok(
+        if value.get("sandboxMode").and_then(Value::as_str) == Some("danger-full-access") {
+            SessionLog::FullAccess
+        } else {
+            SessionLog::Sandboxed
+        },
+    )
+}
+
+fn path_vars() -> PathVars {
+    let paths = paths();
     let workspace = paths.workspace();
     PathVars {
         andromeda_home: paths.home().to_path_buf(),
@@ -212,10 +274,15 @@ pub(crate) enum SessionFailure {
 }
 
 /// The Andromeda session of this call: `--session`, else
-/// `ANDROMEDA_SESSION`, else the session mapped from LISA's `SESSION_ID`
-/// through `client_ref = lisa:<SESSION_ID>` (idempotent on the daemon side).
-/// A session created for a surface whose taint sources the gate cannot see
-/// is tainted before anything is authorized in it (T11 §4.7).
+/// `ANDROMEDA_SESSION` (set but empty is an error, not a fallback), else the
+/// session mapped from LISA's `SESSION_ID` through
+/// `client_ref = lisa:<SESSION_ID>` (idempotent on the daemon side).
+///
+/// A session of a surface that starts tainted is tainted before anything is
+/// authorized in it (T11 §4.7), on every resolution and not only when it
+/// was just created: an earlier hook may have created it and been
+/// interrupted before its taint request went through. The taint is skipped
+/// only when the returned session already carries the source.
 pub(crate) fn resolve_session(
     client: &Client,
     flag: Option<&str>,
@@ -227,11 +294,13 @@ pub(crate) fn resolve_session(
             .map_err(|_| SessionFailure::Invalid(format!("{text:?} is not a session id")));
     }
     let lisa_id = env.session_id.as_deref().ok_or(SessionFailure::Missing)?;
+    // No `:` in the id, so `lisa:<id>` can never equal the shim's fallback
+    // references such as `lisa:<id>:subagent`.
     let client_ref = format!("lisa:{lisa_id}");
     if client_ref.len() > 128
-        || !client_ref
+        || !lisa_id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     {
         return Err(SessionFailure::Invalid(format!(
             "LISA session id {lisa_id:?} cannot be a client_ref"
@@ -239,28 +308,25 @@ pub(crate) fn resolve_session(
     }
     let surface = env.surface();
     let body = json!({"origin": surface.origin(), "client_ref": client_ref});
-    let response = client
-        .exchange(
-            Method::Post,
-            "/v2/sessions",
-            Some(&body),
-            Some(crate::client::IO_TIMEOUT),
-        )
-        .map_err(SessionFailure::Daemon)?;
-    let created = response.status == 201;
     let value = client
-        .interpret(Method::Post, "/v2/sessions", &response)
+        .send(Method::Post, "/v2/sessions", Some(&body))
         .map_err(SessionFailure::Daemon)?;
     let id: SessionId = value
         .pointer("/session/id")
         .and_then(Value::as_str)
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| SessionFailure::Invalid("the session response has no id".into()))?;
-    if created && surface.starts_tainted() {
-        let taint = json!({"sources": [{
-            "kind": "unknown",
-            "reference": format!("taint-untracked:{}", surface.name()),
-        }]});
+    let reference = format!("taint-untracked:{}", surface.name());
+    let already = value
+        .pointer("/session/taint/sources")
+        .and_then(Value::as_array)
+        .is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|source| source.get("reference").and_then(Value::as_str) == Some(&reference))
+        });
+    if surface.starts_tainted() && !already {
+        let taint = json!({"sources": [{"kind": "unknown", "reference": reference}]});
         client
             .send(
                 Method::Post,
@@ -302,7 +368,7 @@ mod tests {
         assert_eq!(parsed.surface(), Surface::Web);
         assert_eq!(
             parsed.tokens,
-            vec!["agw_0123456789abcdef0123456789abcdef".to_owned()]
+            vec![b"agw_0123456789abcdef0123456789abcdef".to_vec()]
         );
         assert_eq!(parsed.input().unwrap(), json!({"command": "cargo test"}));
     }
@@ -318,19 +384,72 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_variables_are_refused() {
-        use std::os::unix::ffi::OsStringExt as _;
+    fn non_utf8_variables_are_refused_but_results_are_bytes() {
         let result = HookEnv::from_vars([(
             OsString::from("TOOL_INPUT"),
             OsString::from_vec(vec![0xff, 0xfe]),
         )]);
         assert!(result.is_err());
+        let env = HookEnv::from_vars([
+            (
+                OsString::from("TOOL_RESULT"),
+                OsString::from_vec(vec![0xff, b'a']),
+            ),
+            (OsString::from("ANDROMEDA_SESSION"), OsString::new()),
+        ])
+        .unwrap();
+        assert_eq!(env.tool_result, Some(vec![0xff, b'a']));
+        assert_eq!(
+            env.andromeda_session.as_deref(),
+            Some(""),
+            "kept, to be refused"
+        );
     }
 
     #[test]
-    fn only_the_web_surface_starts_untainted() {
+    fn the_session_log_is_read_by_its_first_line_only() {
+        let home = tempfile::TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("full.jsonl"),
+            "{\"sandboxMode\":\"danger-full-access\"}\n{\"role\":\"user\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("ok.jsonl"),
+            b"{\"sandboxMode\":\"workspace-write\"}\n\xff\xfe not utf-8 later\n",
+        )
+        .unwrap();
+        std::fs::write(sessions.join("bad.jsonl"), b"\xff\xfe\n").unwrap();
+        std::fs::write(sessions.join("empty.jsonl"), "").unwrap();
+        let mut huge = vec![b'{'; 70 * 1024];
+        huge.push(b'\n');
+        std::fs::write(sessions.join("huge.jsonl"), huge).unwrap();
+        assert_eq!(session_log(home.path(), "full"), Ok(SessionLog::FullAccess));
+        assert_eq!(session_log(home.path(), "ok"), Ok(SessionLog::Sandboxed));
+        assert_eq!(
+            session_log(home.path(), "missing"),
+            Ok(SessionLog::Sandboxed)
+        );
+        assert_eq!(session_log(home.path(), "empty"), Ok(SessionLog::Sandboxed));
+        assert!(
+            session_log(home.path(), "bad").is_err(),
+            "unreadable fails closed"
+        );
+        assert!(
+            session_log(home.path(), "huge").is_err(),
+            "at most 64 KiB is read"
+        );
+        assert!(session_log(home.path(), "../x").is_err());
+    }
+
+    /// Until T11-8 imports Warden's taint, the Web surface starts tainted
+    /// too (#130 review).
+    #[test]
+    fn every_surface_starts_tainted_until_warden_import() {
         for (value, tainted) in [
-            ("web", false),
+            ("web", true),
             ("cli", true),
             ("prompt", true),
             ("heartbeat", true),

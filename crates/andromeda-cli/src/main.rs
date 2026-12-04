@@ -503,7 +503,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         socket: cli.socket.clone().unwrap_or_else(client::default_socket),
     };
     match cli.command {
-        Command::Gate { command } => gate::run(command, context.socket),
+        Command::Gate { command } => gate::run(command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Task { command } => run_task(

@@ -292,7 +292,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
  3 会话 S（顺序即 T10 §4.6.8 外壳的会话解析，见 §12）：
      --session → ANDROMEDA_SESSION → 由 SESSION_ID 映射：
      POST /v2/sessions {origin, client_ref:"lisa:<SESSION_ID>"}（T03 §4.8；同一 client_ref 返回已有会话，见 §4.5.4）
-     新建且该表面要求初始污点（§4.7）→ 立即 POST /v2/sessions/S/taint，在本次授权之前完成
+     该表面要求初始污点（§4.7）且返回的会话还不带这一来源 → 立即 POST /v2/sessions/S/taint，在本次授权之前完成
+     （不只在 201 新建时：先前的钩子可能建了会话、却在污点请求生效前被中断，之后每次都得到 200）
  4 本地检查（不经内核）
    a TOOL_NAME == "bash" 且 $LISA_HOME/sessions/<SESSION_ID>.jsonl 首行的 sandboxMode == "danger-full-access" → 退出 2（F13）
    b TOOL_INPUT 不是合法 JSON → 退出 2
@@ -324,6 +325,19 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 随 T11-8；第 6 步的翻译在 T11-7 之前按 §4.6 最后一行（未知工具 → `ExternalCall{service:"lisa", operation:<工具名>}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
 
+现状（T11-6 评审后）：
+- 判定：应答反序列化为 T01 `Decision` 并调用 `validate_for(&request)`：缺字段、多字段、`audit_seq` 为 0、`call` 不是本次请求的、风险与动作的最高风险不符，都按 UNAVAILABLE 退出 2；只有通过校验的 `allow` 以 0 退出。
+- 污点：每次解析会话都确保初始污点，返回的 `session.taint.sources` 已含 `taint-untracked:<表面>` 时才跳过；在 T11-8 导入 Warden 污点之前，Web 会话同样以污点开始。
+- 会话：设置了但为空的 `ANDROMEDA_SESSION` 是错误（不再落到 `SESSION_ID`）；`SESSION_ID` 只能含字母、数字与 `._-`（不含 `:`，`lisa:<id>` 不会与垫片的 `lisa:<id>:subagent` 等兜底引用相撞）。
+- 第 4a 步只读 `$LISA_HOME/sessions/<SESSION_ID>.jsonl` 的首行、至多 64 KiB，`LISA_HOME` 取自 `Paths`（00 §3），不取钩子环境；日志存在但首行不是 JSON（含非 UTF-8）时以 `session_log_unreadable` 拒绝 `bash`。
+- 等待批准：期间登记待撤销的事项；到期放弃时（2 秒内）、以及信号路径上（300 毫秒内）调用 `POST /v2/approvals/{id}/cancel`。信号路径的时限很短，因为进程退出之前若再被 SIGKILL，仍会被 LISA 记为放行。
+  长轮询只在“像守护进程重启”的失败（连不上、连接在应答前关闭）时视为无变化并退避重试；非 JSON、版本不符、HTTP 错误都以 2 退出。`--wait-seconds` 溢出时视为没有自身期限，不会 panic。
+- `post`：先从原始环境读出 `TOOL_RESULT` 与令牌（字节，不要求 UTF-8），含令牌即先写出并 flush 脱敏结果、把信号与 panic 的退出码提到 2，然后才上报结果；上报挂住时 LISA 超时发来的 SIGTERM、panic、其余变量不是 UTF-8，都以 2 退出，LISA 用的是脱敏后的文本。
+- `prompt` 的预算按 T01 `Budget::exhausted_by` 判定，`budget`、`usage` 缺失或畸形时以 2 退出。
+- 守卫：先装 panic 钩子再起信号线程（`thread::Builder`，失败即以失败码退出）；除 SIGTERM、SIGINT、SIGHUP 外，SIGQUIT、SIGUSR1/2、SIGALRM、SIGXCPU、SIGXFSZ、SIGVTALRM、SIGPROF 同样捕获。
+- 文案：拒绝码与说明都压成一行（控制字符与 U+2028/2029 换成空格，码至多 80 字符）；批准被拒等按 §4.5.3 的表写作 `the human declined`，附上备注或取消原因。
+- 测试：只在测试构建（`debug_assertions`）里，`ANDROMEDA_GATE_TEST_PANIC` 让 gate 主动 panic，用来验证 panic 以 2 退出；发布构建不含这段代码。
+
 #### 4.5.3 退出码与文案
 
 | 结果 | 退出码 | stderr（模型可见；Web 工具卡片只显示前 200 字符，`src/agent.ts:585`、`src/web/server.ts:6530`） |
@@ -336,7 +350,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 | 收到 SIGTERM、SIGINT、SIGHUP（含 LISA 的钩子超时） | 2 | `[andromeda] TIMEOUT — policy decision did not complete. Not executed.` |
 | panic | 2 | 同 UNAVAILABLE；panic 钩子里直接 `exit(2)` |
 
-失败即拒绝的边界：LISA 只对退出码 2 阻断（`src/hooks/runner.ts:71`），被信号杀死记为 0（`:39`），其他非零退出码也放行；派生失败（`:33`、`:77`）阻断。因此 gate 的每条路径都必须显式 `exit(2)`。**SIGKILL 无法捕获**：若 gate 被 SIGKILL（OOM、外部 `kill -9`；LISA 自己在 v0.34.0 只发 SIGTERM），这次调用会不经判定地执行。这是残余风险，写入姿态说明，由 L9 关闭。
+失败即拒绝的边界：LISA 只对退出码 2 阻断（`src/hooks/runner.ts:71`），被信号杀死记为 0（`:39`），其他非零退出码也放行；派生失败（`:33`、`:77`）阻断。因此 gate 的每条路径都必须显式 `exit(2)`。
+gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 的现状）；**SIGKILL 与故障类信号（SIGSEGV、SIGBUS、SIGILL、SIGFPE）无法捕获**：若 gate 被 SIGKILL（OOM、外部 `kill -9`；LISA 自己在 v0.34.0 只发 SIGTERM），这次调用会不经判定地执行。这是残余风险，写入姿态说明，由 L9 关闭。
 
 #### 4.5.4 内核需要提供的配套（新增，见 §12）
 
