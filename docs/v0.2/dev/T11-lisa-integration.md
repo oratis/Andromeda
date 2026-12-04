@@ -490,6 +490,27 @@ argv == ["--version"]           → 打印 "bubblewrap 0.11.0 (andromeda-lisa-sh
 → `exec` 真实的 `/usr/bin/<名>`；其余 → 与 `bwrap` 垫片第 3 步的 404 分支相同（自授权，以 `agent` 身份经执行器）。
 这些调用只可能来自 gate 看不到的表面，并且已经过 Warden（exec 未沙箱 → 询问；autonomy 来源 → 拒绝，`src/warden/policy.ts:158-170,249-257`）。
 
+现状（T11-9，[`crates/andromeda-cli/src/shim/`](../../../crates/andromeda-cli/src/shim/mod.rs)）：
+
+- 垫片脚本由 `andromeda lisa-shim --install <目录> [--andromeda <路径>]` 生成（T12 在构建镜像时运行一次），内容为 `#!/bin/sh` 加
+  `exec <andromeda 绝对路径> lisa-shim <名> -- "$@"`，0755；仓库里不写死安装路径。
+- `/v2/exec` 的请求体与事件以 T06 §4.12 为准（`{session, call, action, stdin:"none", tty:false}`；`accepted`、`started`、`stdout`/`stderr`（`data` 或 `data_b64`）、
+  `keepalive`、`exit`），取代上面第 4 步的简写。内核运行的是已存的动作，请求里的 `action` 必须与之逐字节一致：认领响应若带 `action` 就原样回传，
+  否则垫片按 gate 的同一翻译函数重建（`bash` 的超时取缺省 65 秒，若当初的调用另设了超时会得到 `action_mismatch` 而失败即拒绝）。
+  **建议**（§12 第 3 条的补充）：`POST /v2/sessions/claim` 的响应带上已授权的 `action`。
+- 工作目录按 gate 的同一规则处理（T11-7 评审后）：`bwrap --chdir` 与程序垫片的 cwd 先按 `hook::physical` 物理解析（与 `LISA_HOME` 比较时也用物理路径），
+  认领请求与动作里的 `cwd` 再折叠工作区别名；`LISA_HOME` 取自 `Paths`（00 §3），不取环境变量。自授权与 gate 共用 `gate::authorize`：
+  应答按 T01 `Decision` 严格校验，等待批准与撤销的规则与 `gate pre` 相同（§4.5.2 的现状）。
+- 自授权的 `CallRequest` 工具名为 `bash`，摘要前缀为 `[unclaimed cwd] ` 或 `[unhooked] `；兜底会话按 §4.7：有 `LISA_SESSION_ID` 时先幂等打开
+  `lisa:<id>` 作父会话，再开 `lisa:<id>:subagent`（`subagent{parent}`）；没有时为 `lisa:unattributed:<LISA 进程号>`（`heartbeat`）；新建的兜底会话先写
+  `taint-untracked:subagent` 或 `taint-untracked:unattributed` 污点。
+- 程序垫片在 `LISA_HOME` 外运行时同样经执行器，`Execute` 的程序名即垫片名、参数原样、`network = allowlist`、墙钟 65 秒。
+- 直通（`grep` 的 F10 形态、`LISA_HOME` 内的程序垫片与 `--version`）在 `PATH` 上找真实程序时跳过垫片目录与任何内容含 ` lisa-shim ` 的脚本，
+  并去掉清单 `S` 的变量（按名称：`LISA_*`、`ANTHROPIC_*`、`OPENAI_*`、`GEMINI_*`、`GOOGLE_*`、`ANDROMEDA_*` 前缀，`_API_KEY`、`_AUTH_TOKEN`、`_TOKEN`、`_BASE_URL`、
+  `_PROXY` 后缀，含 `SECRET`，以及 `TAKO_KEY`、`OLLAMA_HOST`；比 T05 `LisaModelEnv` 的键集合更宽）后 `exec`（安全接口 `CommandExt::exec`）。
+- 退出码：内核拒绝、守护进程不可达、参数不认识一律 126；流在 `exit` 事件之前断开为 125（结果未知）；被信号终止的命令为 128 + 信号编号。
+  收到 SIGTERM、SIGINT、SIGHUP 时向 `/v2/exec/{id}/signal` 转发同名信号，等 2 秒后以 128 + n 退出（尚未拿到执行 ID 时立即退出，客户端断开后 T06 终止进程组）。
+
 #### 4.8.2 终态（L2、L9 落地后）
 
 PreToolUse 钩子从 stdin 收 JSON 载荷，可返回“已由宿主执行”的结果（退出码 3 + stdout `{"result": "...", "is_error": false}`），
