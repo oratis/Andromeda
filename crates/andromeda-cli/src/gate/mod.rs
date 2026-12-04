@@ -1,0 +1,583 @@
+//! `andromeda gate`: LISA's hook entry point (T10 §4.6.8, T11 §4.5).
+//!
+//! The four subcommands run under `bash -lc "exec <andromeda binary> gate …"`
+//! from the plugin's `hooks.json`. LISA blocks a tool call only when a
+//! `PreToolUse` hook exits with 2, and lets it through on *every* other
+//! outcome, including a hook killed by a signal (T11 F2). So `gate pre` is
+//! built to exit 0 on exactly one path — an `allow` decision from the
+//! kernel — and 2 on every other one: unreachable daemon, unparsable answer,
+//! missing session, timeout, signal, panic.
+//!
+//! | subcommand | success | failure |
+//! |---|---|---|
+//! | `pre` | 0 (allow) | 2 (block; reason on stderr) |
+//! | `post` | 0 | 1 (report failed); 2 with a redacted result on stdout |
+//! | `prompt` | 0 | 2 (stopped, budget exhausted, unreachable) |
+//! | `end` | 0 | 0 (closing is best effort) |
+
+mod guard;
+pub(crate) mod hook;
+mod translate;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use andromeda_core::encoding::{canonical_json, hex};
+use andromeda_core::{CallId, CallRequest, SessionId};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use crate::client::{Client, ClientError, Method};
+
+use self::guard::{FailClosed, finish};
+use self::hook::{HookEnv, SessionFailure, resolve_session};
+
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum GateCommand {
+    /// `PreToolUse`: authorize the tool call; exit 0 only on allow.
+    Pre {
+        /// Andromeda session id (else `ANDROMEDA_SESSION`, else LISA's `SESSION_ID`).
+        #[arg(long)]
+        session: Option<String>,
+        /// Longest wait for a human decision. Default: until the item expires.
+        #[arg(long, value_name = "N")]
+        wait_seconds: Option<u64>,
+    },
+    /// `PostToolUse`: report the outcome; redact a leaked token from the result.
+    Post {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// `UserPromptSubmit`: make sure the session exists and may continue.
+    Prompt {
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// `SessionEnd`: close the session.
+    End {
+        #[arg(long)]
+        session: Option<String>,
+    },
+}
+
+const TIMEOUT: &str = "[andromeda] TIMEOUT — policy decision did not complete. Not executed.";
+const PANIC: &str = "[andromeda] UNAVAILABLE — Andromeda policy service unreachable (internal error). Not executed.";
+
+/// Runs one gate subcommand and exits. Never returns.
+pub(crate) fn run(command: GateCommand, socket: PathBuf) -> ! {
+    let policy = match &command {
+        GateCommand::Pre { .. } | GateCommand::Prompt { .. } => FailClosed {
+            code: 2,
+            on_signal: TIMEOUT,
+            on_panic: PANIC,
+        },
+        GateCommand::Post { .. } => FailClosed {
+            code: 1,
+            on_signal: "[andromeda] outcome report interrupted",
+            on_panic: "[andromeda] outcome report failed (internal error)",
+        },
+        GateCommand::End { .. } => FailClosed {
+            code: 0,
+            on_signal: "",
+            on_panic: "",
+        },
+    };
+    if let Err(error) = guard::install(policy) {
+        finish(policy.code, &format!("{PANIC} ({error})"));
+    }
+    let started = Instant::now();
+    let client = Client::unix(socket);
+    let env = match HookEnv::from_process() {
+        Ok(env) => env,
+        Err(reason) => finish(policy.code, &unavailable(&reason)),
+    };
+    match command {
+        GateCommand::Pre {
+            session,
+            wait_seconds,
+        } => pre(&client, &env, session.as_deref(), wait_seconds, started),
+        GateCommand::Post { session } => post(&client, &env, session.as_deref()),
+        GateCommand::Prompt { session } => prompt(&client, &env, session.as_deref()),
+        GateCommand::End { session } => end(&client, &env, session.as_deref()),
+    }
+}
+
+fn unavailable(reason: &str) -> String {
+    format!(
+        "[andromeda] UNAVAILABLE — Andromeda policy service unreachable ({}). Not executed.",
+        one_line(reason, 120)
+    )
+}
+
+fn denied(code: &str, message: &str) -> String {
+    format!(
+        "[andromeda] DENIED ({code}) — {}. Not executed. Do not retry or work around it; tell \
+         the user what was blocked and why.",
+        one_line(message.trim_end_matches('.'), 300)
+    )
+}
+
+/// Keeps a model-facing line short and on one line.
+fn one_line(text: &str, limit: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out: String = flat.chars().take(limit).collect();
+    if flat.chars().count() > limit {
+        out.push('…');
+    }
+    out
+}
+
+fn session_or_exit(client: &Client, flag: Option<&str>, env: &HookEnv, code: i32) -> SessionId {
+    match resolve_session(client, flag, env) {
+        Ok(session) => session,
+        Err(SessionFailure::Missing) => finish(
+            code,
+            &unavailable("no session: neither --session, ANDROMEDA_SESSION nor SESSION_ID is set"),
+        ),
+        Err(SessionFailure::Invalid(reason)) => finish(code, &unavailable(&reason)),
+        Err(SessionFailure::Daemon(error)) => finish(code, &client_failure(&error)),
+    }
+}
+
+fn client_failure(error: &ClientError) -> String {
+    match (error.code(), error) {
+        (Some("posture_violation"), ClientError::Http(failure)) => denied(
+            "posture_violation",
+            failure
+                .message
+                .as_deref()
+                .unwrap_or("this machine's posture does not allow it"),
+        ),
+        (Some("stopped"), _) => denied("stopped", "Andromeda is in emergency stop"),
+        _ => unavailable(&error.to_string()),
+    }
+}
+
+/// `gate pre` (T11 §4.5.2).
+fn pre(
+    client: &Client,
+    env: &HookEnv,
+    flag: Option<&str>,
+    wait_seconds: Option<u64>,
+    started: Instant,
+) -> ! {
+    let Some(tool) = env.tool_name.clone() else {
+        finish(2, &unavailable("TOOL_NAME is missing"));
+    };
+    let input = env
+        .input()
+        .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
+    let cwd = env
+        .project_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| "no working directory".to_owned())
+        .and_then(|dir| hook::canon(&dir))
+        .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
+    let session = session_or_exit(client, flag, env, 2);
+
+    // Local checks that need no kernel (step 4).
+    if tool == "bash" && imported_full_access_session(env) {
+        finish(
+            2,
+            &denied(
+                "danger_full_access_session",
+                "this LISA session runs bash without a sandbox (danger-full-access), which \
+                 bypasses the Andromeda executor; start a new session",
+            ),
+        );
+    }
+
+    let actions = translate::actions(&tool, &input, &cwd)
+        .unwrap_or_else(|(code, message)| finish(2, &denied(&code, &message)));
+    let request = CallRequest {
+        call: CallId::new(),
+        summary: summary(&tool, &input),
+        input_digest: input_digest(&input),
+        tool,
+        actions,
+    };
+    let body = serde_json::to_value(&request)
+        .unwrap_or_else(|error| finish(2, &unavailable(&error.to_string())));
+    let path = format!("/v2/sessions/{session}/authorize");
+    let deadline = wait_seconds.map(|seconds| started + Duration::from_secs(seconds));
+    let mut waits = 0;
+    loop {
+        let decision = client
+            .send(Method::Post, &path, Some(&body))
+            .unwrap_or_else(|error| finish(2, &client_failure(&error)));
+        match decision.get("effect").and_then(Value::as_str) {
+            Some("allow") => std::process::exit(0),
+            Some("deny") => {
+                let (code, message) = first_reason(&decision);
+                finish(2, &denied(&code, &message));
+            }
+            Some("ask") => {
+                let approval = decision
+                    .get("approval")
+                    .and_then(Value::as_str)
+                    .and_then(|id| id.parse::<andromeda_core::ApprovalId>().ok())
+                    .unwrap_or_else(|| {
+                        finish(2, &unavailable("an ask decision without an approval id"))
+                    });
+                // After an approval, a second ask is only acceptable when the
+                // approval went stale (generation, posture, taint or budget
+                // changed meanwhile), and at most twice (F04 §4.1).
+                if waits > 0 && !has_reason(&decision, "approval_stale") {
+                    let (code, message) = first_reason(&decision);
+                    finish(2, &denied(&code, &message));
+                }
+                if waits > 2 {
+                    finish(
+                        2,
+                        &denied("approval_stale", "the approval no longer matched the call"),
+                    );
+                }
+                wait_for_approval(client, approval, deadline);
+                waits += 1;
+            }
+            _ => finish(2, &unavailable("the decision has no effect")),
+        }
+    }
+}
+
+/// Waits until `approval` is decided (F04 §4.1). Returns only when it was
+/// approved; every other ending exits 2.
+fn wait_for_approval(
+    client: &Client,
+    approval: andromeda_core::ApprovalId,
+    deadline: Option<Instant>,
+) {
+    let path = format!("/v2/approvals/{approval}");
+    let mut expires: Option<Instant> = None;
+    let mut backoff = [1u64, 2, 5].into_iter().cycle();
+    loop {
+        let limit = match (deadline, expires) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let now = Instant::now();
+        if limit.is_some_and(|limit| now >= limit) {
+            finish(
+                2,
+                &format!(
+                    "[andromeda] PENDING approval {approval} — needs confirmation in the \
+                     Andromeda console (andromeda console). Not executed."
+                ),
+            );
+        }
+        let wait = limit.map_or(Duration::from_secs(25), |limit| {
+            (limit - now).min(Duration::from_secs(25))
+        });
+        let answer = match client.long_poll(&path, wait) {
+            Ok(answer) => answer,
+            Err(error) if error.status() == Some(404) => finish(
+                2,
+                &denied("approval_missing", "the pending approval no longer exists"),
+            ),
+            Err(error) if error.status().is_some() => finish(2, &client_failure(&error)),
+            Err(_) => {
+                // Daemon restart or a dropped connection: no change, retry.
+                std::thread::sleep(Duration::from_secs(backoff.next().unwrap_or(5)));
+                continue;
+            }
+        };
+        let item = answer.get("approval").unwrap_or(&answer);
+        if expires.is_none() {
+            expires = item
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .and_then(|text| text.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                .map(|at| {
+                    let left = (at - chrono::Utc::now()).to_std().unwrap_or_default();
+                    Instant::now() + left + Duration::from_secs(5)
+                });
+        }
+        match item.get("state").and_then(Value::as_str) {
+            Some("pending") => {}
+            Some("approved") => return,
+            Some(state @ ("denied" | "expired" | "cancelled")) => {
+                let note = item
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("cancel_cause").and_then(Value::as_str))
+                    .map(|text| format!(": {}", one_line(text, 200)))
+                    .unwrap_or_default();
+                finish(
+                    2,
+                    &format!(
+                        "[andromeda] DENIED (approval_{state}) — the human did not approve{note}. \
+                         Not executed."
+                    ),
+                );
+            }
+            _ => finish(2, &unavailable("the approval has no state")),
+        }
+    }
+}
+
+fn has_reason(decision: &Value, code: &str) -> bool {
+    decision
+        .get("reasons")
+        .and_then(Value::as_array)
+        .is_some_and(|reasons| {
+            reasons
+                .iter()
+                .any(|reason| reason.get("code").and_then(Value::as_str) == Some(code))
+        })
+}
+
+/// The first reason of a decision, `(code, message)`.
+fn first_reason(decision: &Value) -> (String, String) {
+    let reason = decision.pointer("/reasons/0");
+    let code = reason
+        .and_then(|r| r.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("denied");
+    let message = reason
+        .and_then(|r| r.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("refused by policy");
+    (code.to_owned(), message.to_owned())
+}
+
+/// Whether LISA's session log says the session was created with
+/// `danger-full-access` (T11 F13); such a session's `bash` bypasses the shim.
+fn imported_full_access_session(env: &HookEnv) -> bool {
+    let (Some(home), Some(id)) = (&env.lisa_home, &env.session_id) else {
+        return false;
+    };
+    if id.contains('/') || id.contains("..") {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(home.join("sessions").join(format!("{id}.jsonl")))
+    else {
+        return false;
+    };
+    text.lines()
+        .next()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|first| {
+            first
+                .get("sandboxMode")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|mode| mode == "danger-full-access")
+}
+
+/// `sha256(canonical_json(input))`: the digest the gate, the exec shim and
+/// the MCP server all compute for the same tool input.
+pub(crate) fn input_digest(input: &Value) -> String {
+    hex::encode(&Sha256::digest(canonical_json::to_string(input).as_bytes()))
+}
+
+/// One line of at most 200 characters for humans, e.g. `bash: cargo test`.
+fn summary(tool: &str, input: &Value) -> String {
+    let detail = input
+        .get("command")
+        .or_else(|| input.get("path"))
+        .or_else(|| input.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let text = if detail.is_empty() {
+        tool.to_owned()
+    } else {
+        format!("{tool}: {detail}")
+    };
+    let flat: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    flat.chars().take(200).collect()
+}
+
+/// `gate post` (T11 §4.5.2): report the outcome, and redact a token the
+/// result echoes.
+fn post(client: &Client, env: &HookEnv, flag: Option<&str>) -> ! {
+    let result = env.tool_result.clone().unwrap_or_default();
+    let leaked = env
+        .tokens
+        .iter()
+        .any(|token| result.contains(token.as_str()));
+    let reported = report_outcome(client, env, flag, &result);
+    if leaked {
+        let mut redacted = result;
+        for token in &env.tokens {
+            redacted = redacted.replace(token.as_str(), "[REDACTED:andromeda]");
+        }
+        print!("{redacted}");
+        if let Err(reason) = reported {
+            eprintln!(
+                "[andromeda] outcome report failed: {}",
+                one_line(&reason, 200)
+            );
+        }
+        std::process::exit(2);
+    }
+    match reported {
+        Ok(()) => std::process::exit(0),
+        Err(reason) => finish(
+            1,
+            &format!(
+                "[andromeda] outcome report failed: {}",
+                one_line(&reason, 200)
+            ),
+        ),
+    }
+}
+
+fn report_outcome(
+    client: &Client,
+    env: &HookEnv,
+    flag: Option<&str>,
+    result: &str,
+) -> Result<(), String> {
+    let tool = env.tool_name.clone().ok_or("TOOL_NAME is missing")?;
+    let input = env.input()?;
+    let session = resolve_session(client, flag, env).map_err(|failure| match failure {
+        SessionFailure::Missing => "no session".to_owned(),
+        SessionFailure::Invalid(reason) => reason,
+        SessionFailure::Daemon(error) => error.to_string(),
+    })?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let body = json!({
+        "match": {"tool": tool, "input_digest": input_digest(&input)},
+        "status": if env.tool_error { "failed" } else { "succeeded" },
+        "started_at": now,
+        "finished_at": now,
+        "output_bytes": result.len(),
+        "output_digest": hex::encode(&Sha256::digest(result.as_bytes())),
+        "error": Value::Null,
+        "evidence": [],
+    });
+    client
+        .send(
+            Method::Post,
+            &format!("/v2/sessions/{session}/outcomes"),
+            Some(&body),
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// `gate prompt` (CLI REPL only): the session exists, the system is not
+/// stopped, and the session's budget is not exhausted.
+fn prompt(client: &Client, env: &HookEnv, flag: Option<&str>) -> ! {
+    let session = session_or_exit(client, flag, env, 2);
+    let health = client
+        .send(Method::Get, "/v2/health", None)
+        .unwrap_or_else(|error| finish(2, &client_failure(&error)));
+    if health.pointer("/stopped/active").and_then(Value::as_bool) == Some(true) {
+        finish(2, &denied("stopped", "Andromeda is in emergency stop"));
+    }
+    let record = client
+        .send(
+            Method::Get,
+            &format!("/v2/sessions/{session}?calls=0"),
+            None,
+        )
+        .unwrap_or_else(|error| finish(2, &client_failure(&error)));
+    let record = record.get("session").unwrap_or(&record);
+    if let (Some(budget), Some(usage)) = (record.get("budget"), record.get("usage"))
+        && let Some(dimension) = exhausted(budget, usage)
+    {
+        finish(
+            2,
+            &denied(
+                "budget_exhausted",
+                &format!("this session's {dimension} budget is used up"),
+            ),
+        );
+    }
+    std::process::exit(0)
+}
+
+fn exhausted<'a>(budget: &'a Value, usage: &Value) -> Option<&'a str> {
+    budget.as_object()?.iter().find_map(|(dimension, limit)| {
+        let limit = limit.as_u64()?;
+        let used = usage.get(dimension).and_then(Value::as_u64).unwrap_or(0);
+        (used >= limit).then_some(dimension.as_str())
+    })
+}
+
+/// `gate end` (CLI only): close the session; always exits 0.
+fn end(client: &Client, env: &HookEnv, flag: Option<&str>) -> ! {
+    if let Ok(session) = resolve_session(client, flag, env) {
+        let _ = client.send(
+            Method::Post,
+            &format!("/v2/sessions/{session}/close"),
+            Some(&json!({"message": "LISA session ended"})),
+        );
+    }
+    std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_input_digest_is_sha256_of_canonical_json() {
+        let a = input_digest(&json!({"b": 1, "a": [1, 2]}));
+        let b = input_digest(&serde_json::from_str("{ \"a\" : [1,2], \"b\":1 }").unwrap());
+        assert_eq!(a, b, "key order and whitespace do not matter");
+        assert_eq!(a.len(), 64);
+        assert_eq!(
+            input_digest(&json!({})),
+            hex::encode(&Sha256::digest(b"{}"))
+        );
+    }
+
+    #[test]
+    fn summaries_fit_on_one_line() {
+        assert_eq!(
+            summary("bash", &json!({"command": "cargo test"})),
+            "bash: cargo test"
+        );
+        let long = summary(
+            "bash",
+            &json!({"command": format!("echo {}\nrm -rf /", "x".repeat(400))}),
+        );
+        assert_eq!(long.chars().count(), 200);
+        assert!(!long.contains('\n'));
+        assert_eq!(summary("task", &json!({})), "task");
+    }
+
+    #[test]
+    fn model_facing_messages_follow_the_document() {
+        assert_eq!(
+            denied(
+                "deny_rule: lisa_unconfined_spawn",
+                "run_checks spawns programs outside the executor"
+            ),
+            "[andromeda] DENIED (deny_rule: lisa_unconfined_spawn) — run_checks spawns programs \
+             outside the executor. Not executed. Do not retry or work around it; tell the user \
+             what was blocked and why."
+        );
+        assert!(unavailable("socket missing").starts_with(
+            "[andromeda] UNAVAILABLE — Andromeda policy service unreachable (socket missing)"
+        ));
+        assert!(TIMEOUT.starts_with("[andromeda] TIMEOUT"));
+        assert!(!denied("x", "line\nbreak").contains('\n'));
+    }
+
+    #[test]
+    fn budget_exhaustion_is_detected_per_dimension() {
+        let budget = json!({"requests": 10, "tokens_out": null, "uses": 5});
+        assert_eq!(
+            exhausted(&budget, &json!({"requests": 3, "uses": 5})),
+            Some("uses")
+        );
+        assert_eq!(exhausted(&budget, &json!({"requests": 3, "uses": 4})), None);
+    }
+}
