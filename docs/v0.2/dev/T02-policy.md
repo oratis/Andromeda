@@ -309,7 +309,7 @@ pub struct EvalContext<'a> {
 
 pub struct Charge { pub grant: Option<CapabilityId>, pub usage: Usage }   // grant = None 表示记在会话预算上
 pub struct Verdict {
-    pub effect: Effect, pub risk: RiskLevel, pub reasons: Vec<Reason>,     // T01 的 Effect、Reason
+    pub effect: Effect, pub risk: Option<RiskLevel>, pub reasons: Vec<Reason>,     // T01 的 Effect、Reason
     pub constraints: Option<ExecConstraints>,                              // Allow 且含 Execute
     pub approval: Option<(ApprovalSubject, String)>,                       // Ask：确认对象及其摘要
     pub charges: Vec<Charge>,                                              // Allow：应记的用量
@@ -374,7 +374,7 @@ evaluate(rules, env, req, ctx):
     need == OncePerSession 且 chosen 都在 ctx.confirmed_grants 里 → 不需确认，记 confirmed_this_session
     need != Never（其余情况）                                 → Ask needs_confirmation
     env.mode == ReadOnly 且 v == Ask 且 class != read          → Deny mode_read_only
-10  合成：任一 Deny → Deny；否则任一 Ask → Ask；否则 Allow。risk = 各动作最高者
+10  合成：任一 Deny → Deny；否则任一 Ask → Ask；否则 Allow。存在 Ring 0 或评级前拒绝时 risk=null；其余为各动作最高等级
     Ask：subject = ApprovalSubject{…}（§4.12），d = approval_digest(subject)
          ctx.approval 的 digest == d：Approved → Allow + approved；Denied → Deny approval_denied；
                                       Expired → Deny approval_expired；Pending → Ask approval_pending
