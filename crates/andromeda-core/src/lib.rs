@@ -18,7 +18,7 @@ pub use action::{
     Action, EnvPolicy, ExecLimits, InvalidAction, ModelPurpose, NetworkNeed, PackageManager,
     PackageOp,
 };
-pub use budget::Budget;
+pub use budget::{Budget, BudgetDimension, Usage};
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
