@@ -8,6 +8,7 @@
 //! token, through [`Transport::Tcp`].
 
 pub(crate) mod http;
+pub(crate) mod stream;
 
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -222,7 +223,7 @@ impl Client {
         path: &str,
         body: Option<&Value>,
         read_timeout: Option<Duration>,
-    ) -> Result<impl std::io::Read + use<>, ClientError> {
+    ) -> Result<Box<dyn std::io::Read + Send>, ClientError> {
         validate_path(path).map_err(ClientError::Request)?;
         let body = body.map(serde_json::to_vec).transpose().map_err(|error| {
             ClientError::Request(format!("could not encode the request body: {error}"))
@@ -257,7 +258,7 @@ impl Client {
             })
             .and_then(|()| stream.flush())
             .map_err(|source| self.io_error("send the request to", source))?;
-        Ok(stream)
+        Ok(Box::new(stream))
     }
 
     pub(crate) fn check_version(&self, path: &str, found: Option<&str>) -> Result<(), ClientError> {
@@ -333,7 +334,7 @@ impl Client {
         }
     }
 
-    fn io_error(&self, action: &'static str, source: std::io::Error) -> ClientError {
+    pub(crate) fn io_error(&self, action: &'static str, source: std::io::Error) -> ClientError {
         if matches!(
             source.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -440,6 +441,11 @@ pub(crate) enum ClientError {
         source: std::io::Error,
     },
     Response(String),
+    /// A streamed response ended without its terminator.
+    StreamInterrupted {
+        target: String,
+        reason: String,
+    },
     VersionMismatch {
         target: String,
         found: Option<String>,
@@ -522,6 +528,11 @@ impl fmt::Display for ClientError {
                 "could not {action} andromedad at {target}: {source}"
             ),
             Self::Response(message) | Self::Request(message) => formatter.write_str(message),
+            Self::StreamInterrupted { target, reason } => write!(
+                formatter,
+                "the stream from andromedad at {target} was interrupted ({reason}); the outcome \
+                 of the operation is unknown, check the audit log"
+            ),
             Self::VersionMismatch { target, found } => write!(
                 formatter,
                 "the CLI and andromedad do not match: this CLI ({}) speaks control API v{API_VERSION}, \

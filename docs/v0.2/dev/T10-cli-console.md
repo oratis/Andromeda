@@ -124,6 +124,10 @@ Connection: close
 请求描述里不回显查询串；响应体不是 JSON 时只引用前 200 字节并转义控制字符；超过 64 MiB 的响应报错而不是截断。
 找不到 socket 与 socket 无人监听是两个不同的错误，都按“连不上”（退出码 3）处理。
 
+现状（T10-2，[`client/stream.rs`](../../../crates/andromeda-cli/src/client/stream.rs)）：`long_poll` 自己在查询串末尾加 `wait_seconds = min(wait, 25)`，读超时为该值加 5 秒；
+`stream` 逐块解 chunked、逐行产出 JSON，空行跳过，单行上限 8 MiB；120 秒无数据报超时；chunked 体在结束块之前断开报“流被中断”（不是正常结束），
+之后迭代器不再产出；非 2xx 在读任何一行之前整体读完并按普通错误报告。
+
 socket 路径的决定顺序：`--socket` → `ANDROMEDA_SOCKET` → `/run/andromeda/andromedad.sock`。
 `--viewer` 模式连同目录下的 `viewer.sock`。路径不存在时不回退到任何 TCP 地址。
 
