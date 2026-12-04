@@ -4,22 +4,54 @@
 //! may grant capabilities, transition task state, execute actions, or record
 //! evidence.
 
-mod action;
-mod capability;
+pub mod action;
+pub mod audit;
+pub mod budget;
+pub mod call;
 pub mod capability_signing;
+pub mod change;
 pub mod encoding;
-mod task;
+pub mod envelope;
+pub mod grant;
+pub mod ids;
+pub mod isolation;
+pub mod paths;
+pub mod plan;
+pub mod posture;
+pub mod principal;
+
+pub mod signing;
+pub mod taint;
+pub mod v1;
 
 pub use action::{
-    ActionId, ActionKind, ActionOutcome, ActionPlan, ActionSpec, Evidence, OutcomeStatus,
-    PlanValidationError, RecoverySemantics, RiskLevel,
+    Action, EnvPolicy, ExecLimits, InvalidAction, ModelPurpose, NetworkNeed, PackageManager,
+    PackageOp,
 };
-pub use capability::{
-    Capability, CapabilityId, CapabilityResource, CapabilitySignature, FileAccess, IsolationLevel,
-    normalized_absolute,
-};
+pub use audit::{AuditRecord, InvalidAuditRecord};
+pub use budget::{Budget, BudgetDimension, Usage};
+pub use call::{CallRequest, Decision, Effect, ExecConstraints, InvalidCall, Reason};
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
-pub use task::{Intent, TaskId, TaskState, TaskTransitionError};
+pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
+pub use envelope::{Envelope, PermissionMode, SessionOrigin};
+pub use grant::{
+    ConfirmationPolicy, Coverage, Grant, GrantSource, HostPattern, InvalidHostPattern,
+    PackageOperations, ProgramSelector, Resource,
+};
+pub use ids::{
+    ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
+    SecretName, SessionId,
+};
+pub use isolation::{IsolationAttestation, MachineBoundary, SandboxFeature, isolation_satisfied};
+pub use paths::{Executable, InstallLayout, Paths, PathsConfig, PathsError, install_layout};
+pub use plan::{ActionPlan as VersionedActionPlan, ActionPlanV2, ActionSpecV2, PlanUpgradeError};
+pub use posture::{DegradedReason, EgressControl, Posture, PostureKind, PrincipalSeparation};
+pub use principal::{Principal, PrincipalInfo, UnknownPrincipal};
+pub use signing::{
+    Keyring, Signable, SignatureStatus, SigningKey, key_id, sign, signing_bytes, verify,
+};
+pub use taint::{InvalidTaint, TaintKind, TaintSource, TaintState};
+pub use v1::*;

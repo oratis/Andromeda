@@ -1,0 +1,53 @@
+{
+  "plan": {
+    "schema_version": 1,
+    "task_id": "cf7757c0-f1ee-4755-a2e8-1ebe0b174fae",
+    "intent": {
+      "summary": "Inspect /private/tmp",
+      "requested_by": "local-user",
+      "created_at": "2026-12-04T05:41:44.264684Z"
+    },
+    "actions": [
+      {
+        "id": "8c44e0e0-0f0a-40a5-8818-859bc0eaa755",
+        "name": "Inspect directory metadata",
+        "kind": "inspect",
+        "target": "/private/tmp",
+        "arguments": {},
+        "depends_on": [],
+        "required_capabilities": [
+          "b0e8cd3f-9e0e-4cda-b2f6-0c525c83c2a2"
+        ],
+        "risk": "l1_sandboxed",
+        "recovery": "none"
+      }
+    ]
+  },
+  "state": "ready",
+  "revision": 0,
+  "capabilities": [
+    {
+      "id": "b0e8cd3f-9e0e-4cda-b2f6-0c525c83c2a2",
+      "resource": {
+        "type": "files",
+        "root": "/private/tmp",
+        "access": "read"
+      },
+      "issued_to": "cf7757c0-f1ee-4755-a2e8-1ebe0b174fae",
+      "issued_at": "2026-12-04T05:41:44.264667Z",
+      "expires_at": null,
+      "single_use": false
+    }
+  ],
+  "events": [
+    {
+      "id": "e1b143cd-918c-4c41-b627-94de1ccffc37",
+      "occurred_at": "2026-12-04T05:41:44.264854Z",
+      "actor": "local-user",
+      "kind": {
+        "type": "created"
+      }
+    }
+  ],
+  "outcomes": []
+}

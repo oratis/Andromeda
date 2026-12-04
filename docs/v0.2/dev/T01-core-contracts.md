@@ -31,11 +31,11 @@ v0.2 要让它能表达 v0.1 表达不了的东西：
 
 | 文件 | 内容 | v0.2 的处理 |
 |---|---|---|
-| [`action.rs`](../../../crates/andromeda-core/src/action.rs) | `ActionKind`（11 种，无执行命令）、`ActionSpec`（字符串 `target` 加 `arguments` 映射）、`RiskLevel`、`RecoverySemantics`、`ActionPlan`（schema 1，Kahn 拓扑校验）、`Evidence`、`ActionOutcome` | 保留为 v1；新增带类型的 `Action` |
-| [`capability.rs`](../../../crates/andromeda-core/src/capability.rs) | `CapabilityResource`（4 种）、`Capability`（`issued_to` 是字符串，`single_use` 未被强制）、`IsolationLevel::satisfies`、`normalized_absolute` | 保留为 v1；新增 `Resource` 与 `Grant` |
+| [`action.rs`](../../../crates/andromeda-core/src/v1/action.rs) | `ActionKind`（11 种，无执行命令）、`ActionSpec`（字符串 `target` 加 `arguments` 映射）、`RiskLevel`、`RecoverySemantics`、`ActionPlan`（schema 1，Kahn 拓扑校验）、`Evidence`、`ActionOutcome` | 保留为 v1；新增带类型的 `Action` |
+| [`capability.rs`](../../../crates/andromeda-core/src/v1/capability.rs) | `CapabilityResource`（4 种）、`Capability`（`issued_to` 是字符串，`single_use` 未被强制）、`IsolationLevel::satisfies`、`normalized_absolute` | 保留为 v1；新增 `Resource` 与 `Grant` |
 | [`capability_signing.rs`](../../../crates/andromeda-core/src/capability_signing.rs) | ed25519 分离签名、密钥环、规范化 JSON 签名字节 | 泛化为对任意契约类型签名 |
 | [`encoding.rs`](../../../crates/andromeda-core/src/encoding.rs) | 十六进制、规范化 JSON | 原样复用 |
-| [`task.rs`](../../../crates/andromeda-core/src/task.rs) | `TaskId`、`Intent`、`TaskState` 状态机 | 原样保留 |
+| [`task.rs`](../../../crates/andromeda-core/src/v1/task.rs) | `TaskId`、`Intent`、`TaskState` 状态机 | 原样保留 |
 
 既有评审早就建议在下次 schema 升版时把字符串化的 `target` 和魔法参数键换成带类型的载荷
 （[`reviews/engagement-summary.md`](../../reviews/engagement-summary.md) P2 第 11 条），这次一并做。
@@ -167,7 +167,7 @@ pub enum PackageOp { Install, Remove, Upgrade }
 **不变量**（构造或校验时检查，违反即拒绝）：
 
 - 所有路径字段必须是绝对路径，并且能通过现有的 `normalized_absolute`；
-- `Execute.program` 不为空，`args` 总长度有上限（默认 128 KiB），单个参数不含 NUL；
+- `Execute.program` 不为空，含目录分隔符时必须是合法绝对路径。程序名与各参数均不得含 NUL，按 UTF-8 字节计并计入每项结尾的一个 NUL，总计最多 128 KiB（与 T06 §4.3 的 H6 共用该上限）；
 - `NetworkRequest.host` 不含端口、不含路径、不为空（v0.1 里 `host:port` 的字符串拆分由类型字段取代）；
 - `PackageChange.packages` 非空，每个名称匹配 `^[A-Za-z0-9@][A-Za-z0-9+._/@-]{0,127}$`；
 - `ExternalCall.service` 不含 `:`（沿用 v1）；
@@ -212,7 +212,7 @@ pub enum Resource {
     Model { provider: ProviderId, models: Vec<String> },   // 条目可用尾部通配，如 "claude-*"
     Secret { name: SecretName },       // 授予“经代理使用”的权利，永远拿不到值
     SystemSetting { key: String },
-    Package { manager: PackageManager, names: Vec<String> }, // ["*"] 表示任意
+    Package { manager: PackageManager, names: Vec<String>, operations: PackageOperations }, // ["*"] 表示任意
     Harness { max_ring: Ring, kinds: Vec<HarnessKind>, allow_executable: bool },
     ExternalService { service: String, operation: String },
 }
@@ -247,6 +247,11 @@ pub struct Grant {
     pub signature: CapabilitySignature,        // 必填：v2 里不存在未签名的授权
 }
 ```
+
+T01-4 的网络选择器已实现于 [grant.rs](../../../crates/andromeda-core/src/grant.rs)。构造和反序列化共享校验；精确 IP 按地址值比较，后缀只匹配子域，有端口的授权要求请求显式携带相同端口。后缀的最小范围按 T02 §4.11 校验，公共后缀表仍待 §8 决定。
+
+软件包授权签入管理器、包名范围和必填的非空 `operations` 集合。每次变更须同时匹配管理器、全部包名和所请求的操作。安装授权只允许 `install`，升级、卸载分别需要 `upgrade`、`remove`。参见 [ADR 0012](../../adr/0012-package-operation-scope.md)。
+`Grant::covers` 针对一个覆盖单元做纯范围判断；签名验证、主体与会话绑定、有效期、预算和确认由调用方另行检查。列出的裸程序名要求执行器提供其受信 PATH 解析结果，缺少结果时该条目不匹配。签名字段沿用 `{key_id, sig}`，具体签发和验签接口归 T01-8。
 
 与 v1 的差别及原因：
 
@@ -382,7 +387,7 @@ pub struct ExecConstraints {
 pub struct Decision {
     pub call: CallId,
     pub effect: Effect,
-    pub risk: RiskLevel,               // 各动作中的最高等级
+    pub risk: Option<RiskLevel>,       // 已评级动作的最高等级；未评级的拒绝显式写 null
     pub reasons: Vec<Reason>,          // 拒绝或需确认时必填；放行时可空
     pub approval: Option<ApprovalId>,  // 仅 effect = Ask
     pub constraints: Option<ExecConstraints>, // 仅 effect = Allow 且含 Execute
@@ -394,11 +399,14 @@ pub struct Decision {
 原因码是稳定的字符串，**注册表以 [T02 §4.8](./T02-policy.md) 为准**（含会话类的 `session_closed`、
 确认类的 `too_many_pending` 等由 T03、T04 提出、登记在那里的码）。
 
-`CallRequest` 的两条不变量：
+`CallRequest` 的验证与不变量：
 
+- 请求解码时检查字段、类型、枚举、工具名、摘要和摘要散列。按 [T03 §4.8](./T03-runtime-storage.md)，未知字段或错误 JSON 形状返回 400。授权入口随后调用 `CallRequest::validate_actions()`，以结构化拒绝记录动作数量或动作值的不变量错误。单独解码 `Action` 时仍即时检查其全部不变量。
 - 一次调用至多含一个 `Execute`（`Decision.constraints` 因此是单值）；违反时 T02 以 `unsupported_call_shape` 拒绝。
 - 动作由哪条通道执行（harness 进程内、执行器、模型网关、能力仓、确认代理）**不由请求声明**，
   而是按动作种类推断，推断表见 [T02 §4.7](./T02-policy.md) 的 `channel_attestation`。
+
+`risk` 是必填 JSON 字段。Allow、Ask 以及已评级的 Deny 写实际等级。遇到 Ring 0 的调用（含混合动作），或在评级前拒绝的空调用等形状错误，整个 Deny 写 `"risk": null`。持久化、重放、审计及界面均保留该值。见 [ADR 0013](../../adr/0013-unrated-denials.md)。
 
 `CallRequest` 是 harness 的**声明**，不是事实。对会经过执行器的动作，执行器在真正运行前要核对实际参数与
 已授权的 `Action` 一致（T06）；对 harness 进程内完成的动作（如 LISA 自己写文件），内核无法强制，
@@ -480,10 +488,10 @@ pub struct Posture {
     pub determined_at: DateTime<Utc>,
 }
 
-impl Posture { pub fn digest(&self) -> String; }   // 规范化 JSON 的 sha256，不含 determined_at
+impl Posture { pub fn digest(&self) -> Result<String, serde_json::Error>; }   // 规范化 JSON 的 sha256，不含 determined_at
 ```
 
-姿态由 T07 判定，这里只定义形状。
+姿态由 T07 判定。摘要覆盖除 `determined_at` 外的全部线上字段，输出小写十六进制。主机挂载路径含非 UTF-8 字节时，JSON 编码和摘要计算返回错误，T07 将本次采集标记为失败。
 
 ### 4.11 污点
 
@@ -595,7 +603,9 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
   不再有 `required_capabilities`（授权由内核按信封匹配）。
 - 提供 `impl TryFrom<&ActionSpec> for Action`，把 v1 的 `target` 与 `arguments` 转成带类型的字段；
   转不了的（例如 `host:port` 里端口不可解析）返回错误而不是猜测。
-- v1 的 `Capability` 仍可用于 `/v1/tasks`，但不能出现在信封里。
+- 公共 JSON 读取入口为 `plan::ActionPlan`（crate 根别名 `VersionedActionPlan`）。它从对象的 `schema_version` 选择解析器，保留原版本，拒绝未知版本。显式调用 `ActionPlanV2::try_from(&v1_plan)` 得到独立的 v2 计划。crate 根原有 `ActionPlan` 继续表示 v1 类型，保持原有调用兼容。
+- v1 路径动作使用 `target`。移动还需要 `arguments.destination`。外部服务目标以第一个冒号拆开服务名与操作名。网络端口须为十进制 u16，IPv6 地址须有方括号才能无歧义转换。额外参数、缺失目标、无对应字段的非空推理目标均返回转换错误。v2 计划检查风险下限及依赖图。
+- v1 的 `Capability` 仍可用于 `/v1/tasks`，不能出现在信封里。转换计划只迁移动作与依赖，授权由 v2 内核通过信封单独匹配。磁盘上的 v1 任务按原协议读取。
 
 ### 4.16 路径布局 `Paths`
 
@@ -605,27 +615,21 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
 ```rust
 pub enum InstallLayout { LinuxFhs, FreeBsdLocal, AndroidApp { files_dir: PathBuf, native_lib_dir: PathBuf } }
 
-pub struct Paths {
-    pub bin_dir: PathBuf,            // andromeda、andromedad 等可执行文件
-    pub lib_dir: PathBuf,            // /usr/lib/andromeda 的对应位置
-    pub config_dir: PathBuf,         // /etc/andromeda
-    pub runtime_dir: PathBuf,        // /run/andromeda
-    pub spawner_private_dir: PathBuf,// /run/andromeda-sandbox
-    pub home: PathBuf,               // ANDROMEDA_HOME
-    pub lisa_home: PathBuf,
-    pub workspace: PathBuf,          // 规范路径 /workspace
-}
 impl Paths {
-    pub fn for_layout(layout: &InstallLayout) -> Self;
-    pub fn with_home(self, home: PathBuf) -> Self;   // 部署配置覆盖
+    pub fn for_layout(layout: &InstallLayout) -> Result<Self, PathsError>;
+    pub fn resolve(layout: &InstallLayout, cfg: &PathsConfig) -> Result<Self, PathsError>;
+    pub fn with_home(self, home: impl AsRef<Path>) -> Result<Self, PathsError>;
+    pub fn home(&self) -> &Path;
+    pub fn workspace(&self) -> PathBuf;
+    pub fn bin(&self, exe: Executable) -> Option<PathBuf>;
     pub fn control_socket(&self) -> PathBuf;
     pub fn kernel_dir(&self) -> PathBuf;
-    // …其余派生路径各一个函数，名称与 00 §3 的条目一一对应
 }
 ```
 
-调用方（T04、T10 等）按平台选择 `InstallLayout` 并叠加部署配置。CI 加一条检查：除本模块与测试外，代码里不得出现
-`/var/lib/andromeda`、`/run/andromeda`、`/usr/lib/andromeda`、`/etc/andromeda` 字面量（T17）。
+调用方用 `install_layout()` 取得 Linux 或 FreeBSD 编译目标的系统布局，Android 由应用传入 `AndroidApp`。Linux 和 FreeBSD 的 `for_layout` 可直接返回默认路径。部署配置覆盖通过 `PathsConfig` 传给 `resolve`。输入路径必须绝对，不得含 NUL 或 `..` 分量。Android 还需明确给出版本化资产目录 `lib_dir` 与应用使用的 `cache_dir`，缺项报错。各状态子目录随 `with_home` 重新派生，单独指定的工作区或缓存目录继续使用配置值。完整清单见 [paths.rs](../../../crates/andromeda-core/src/paths.rs)。
+
+[CI 检查](../../../tests/ci/check_layout_paths.py) 在源文件和配置中查找 Linux、FreeBSD 安装路径。文档、测试（含 LISA conformance）、路径定义模块，以及实际安装这些绝对路径的 Linux Containerfile 与 systemd 单元可保留字面量。v1 已安装服务和开发环境的目录由同一模块的 `paths::v1` 定义，CLI 与守护进程共用。服务单元测试核对部署值。
 
 ### 4.17 失败路径
 

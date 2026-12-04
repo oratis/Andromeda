@@ -227,7 +227,7 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 
 | viewer 白名单 | 保留的 `data` 键 |
 |---|---|
-| `call.authorized` | `effect`、`risk`、`reason_codes`、`tool` |
+| `call.authorized` | `effect`、`risk`、`reason_codes`、`tool`。未评级拒绝保留 `risk: null`，展示为“未评级” |
 | `call.outcome` | `status`、`duration_ms` |
 | `session.*` | `origin`、`mode`、`reason` |
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |

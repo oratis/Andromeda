@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "profile": "andromedad-only",
+  "commit": "f219b671327a8c2a93470468f29b9c94d509a657",
+  "target": "aarch64-unknown-linux-gnu",
+  "date": "2026-12-04T03:46:57.840926+00:00",
+  "arch": "arm64",
+  "kernel": "7.0.0-1020-azure",
+  "limits": {
+    "cpus": 2,
+    "memory_bytes": 6442450944,
+    "swap_bytes": 0
+  },
+  "binary_bytes": 5715680,
+  "binary_sha256": "8059072f39451141770923fcc751b0d3cab391c3335c7e7360530d2abc226297",
+  "ready_seconds": 0.602,
+  "idle": {
+    "samples": 25,
+    "window_seconds": 120.002,
+    "cpu_percent_of_one_core": 0.0,
+    "working_set_bytes": 1368064,
+    "group_pss_bytes": {
+      "harness": 0,
+      "kernel": 4505600
+    }
+  }
+}

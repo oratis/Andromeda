@@ -6,6 +6,69 @@
 //!
 //! Neither encoder is cryptographic on its own; they only remove ambiguity.
 
+// Serde otherwise ignores extra fields on an internally tagged unit variant.
+pub(crate) fn empty_variant<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    <Empty as serde::Deserialize>::deserialize(deserializer).map(|_| ())
+}
+
+// Named Serde structs also accept positional arrays by default. JSON wire
+// records require an object, with duplicate and unknown fields checked by T.
+pub(crate) fn object<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
+}
+
+// Keep the field list shared between the public value and its checked wire
+// decoder. Callers constructing values directly can run the same checks.
+macro_rules! contract {
+    ($(#[$meta:meta])* $name:ident { $( $(#[$field_meta:meta])* $field:ident: $ty:ty ),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+        pub struct $name { $( pub $field: $ty ),* }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Wire { $( $(#[$field_meta])* $field: $ty ),* }
+                let Wire { $( $field ),* } = $crate::encoding::object(d)?;
+                let value = Self { $( $field ),* };
+                value.validate_wire().map_err(serde::de::Error::custom)?;
+                Ok(value)
+            }
+        }
+    };
+}
+
+pub(crate) use contract;
+
+pub(crate) fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Lowercase hex, the workspace's single encoding for opaque byte strings.
 ///
 /// Keys, signatures, and digests are hex everywhere in this repository
@@ -149,6 +212,66 @@ pub mod canonical_json {
         let _ = write!(out, "{}", serde_json::Value::String(text.to_owned()));
     }
 }
+
+// v2 scalar enum fields have one JSON representation: a string. Serde's
+// externally tagged unit enums additionally accept objects like {"apt":null}.
+macro_rules! string_enum {
+    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $tag:literal),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "String")]
+        pub enum $name {
+            $(#[serde(rename = $tag)] $variant),+
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = serde::de::value::Error;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                match value.as_str() {
+                    $($tag => Ok(Self::$variant),)+
+                    other => Err(serde::de::Error::unknown_variant(other, &[$($tag),+])),
+                }
+            }
+        }
+    }
+}
+pub(crate) use string_enum;
+
+// Keep named contract fields on both sides of the wire. Serde's derived
+// struct deserializer otherwise also accepts arrays of positional values.
+macro_rules! wire_object {
+    ($(#[$doc:meta])* pub struct $name:ident {
+        $($(#[$attr:meta])* pub $field:ident: $typ:ty),* $(,)?
+    }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+        pub struct $name {
+            $(pub $field: $typ),*
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Object;
+                impl<'de> serde::de::Visitor<'de> for Object {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(concat!("a ", stringify!($name), " object"))
+                    }
+                    fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<$name, M::Error> {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Fields { $($(#[$attr])* $field: $typ),* }
+                        let fields = Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                        Ok($name { $($field: fields.$field),* })
+                    }
+                }
+                deserializer.deserialize_map(Object)
+            }
+        }
+    };
+}
+pub(crate) use wire_object;
 
 #[cfg(test)]
 mod tests {

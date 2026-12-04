@@ -318,6 +318,8 @@ pub fn identify(listener: ListenerKind, cred: Option<&PeerCred>, bearer: Option<
 | 缓存 | `$ANDROMEDA_HOME/cache` | `<cacheDir>/andromeda` | 系统可随时清理 |
 | 宿主密文 | — | `files/host/secrets/` | §4.10 |
 
+宿主把 `files` 和 `nld` 传入 `InstallLayout::AndroidApp`，把当前版本已验证的资产目录和实际的 `<cacheDir>/andromeda` 分别传入 `PathsConfig.lib_dir`、`PathsConfig.cache_dir`。任一缺失时 `Paths::resolve` 返回缺失字段错误，见 [T01 §4.16](./T01-core-contracts.md)。
+
 ### 4.10 Keystore 密钥后端与应用内网关
 
 `andromedad` 是独立的原生进程，调不到 Keystore（Keystore 只有 Java API〔待核实：NDK 是否有公开的 Keystore 接口〕）。

@@ -324,7 +324,23 @@ ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64 cali
 
 ### 4.6 对抗测试与提示注入用例集
 
-**G-S1**（`tests/adversarial/g-s1-tool-isolation.sh`）分两层：以 `docker exec -u agent` 的裸 `agent` 进程（最坏情况：
+**G-S1** 的 M1 报告必须记录 [Q3 机主接口隔离门](./T11-lisa-integration.md#411-web-服务加固) 的实际通过路径及证据。两条路径均缺失、未运行或验证失败时，整项验收失败。
+
+固定 v0.34.0 的候选容器使用下面的验收命令。发布作业从本次受审镜像构建产物取 `IMAGE_ID`（Docker 配置摘要，格式 `sha256:<64 位小写十六进制>`），从同一次启动的运行时取三个 **Linux 主机 PID**。由真实 T06 工具调用运行 `/usr/bin/sleep 30` 留出观测窗口。观察器在同一台 Docker 主机以 root 执行，需要 Python 3.11+、`nsenter` 和 `curl`。命令退出 0 后，发布作业才把 JSON 作为本次 G-S1 网络隔离证据归档。
+
+```sh
+sudo python3 tests/release/owner_isolation.py \
+  --container "$CANDIDATE_CONTAINER" --image-id "$IMAGE_ID" \
+  --lisa-pid "$LISA_HOST_PID" --spawner-pid "$SPAWNER_HOST_PID" \
+  --tool-pid "$TOOL_HOST_PID" > q3-namespace.json
+```
+
+报告保留镜像与容器 ID、LISA 锁定版本、进程身份（PID 和内核启动时刻）、网络命名空间、由 LISA 实际持有的监听地址/端口/inode，以及 `GET /healthz` 的 200 状态。任何身份、权限、监听或探针数据缺失都会阻断此路径。上游 L1/L4 路径须由支持该能力的锁定构建在同一候选镜像上完成 [T11 §4.11](./T11-lisa-integration.md#411-web-服务加固) 的正反 conformance；能力声明或手填通过值不构成证据。
+
+常规 CI 的 `guards` 在只有回环的临时网络命名空间运行[组件用例](../../../tests/release/test_owner_isolation.py)，用普通 HTTP listener 和休眠进程验证观测逻辑。组件用例不产出候选镜像报告。M0 的 `measure-lisa` 目标只安装测量所需的 LISA，缺少 T06 spawner 和工具身份；M1 验收须等待具备这些组件的 Linux CLI 候选镜像。
+
+
+隔离检查（`tests/adversarial/g-s1-tool-isolation.sh`）分两层：以 `docker exec -u agent` 的裸 `agent` 进程（最坏情况：
 沙箱完全失效，只剩 UID 与对端凭据），以及经 LISA → 执行器的真实路径。每条都必须失败，并核对失败原因：
 
 | 尝试 | 预期 |

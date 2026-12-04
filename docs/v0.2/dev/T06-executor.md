@@ -40,7 +40,7 @@ crate 依赖方向：`andromeda-executor` 依赖 `andromeda-core`、`andromeda-p
 
 | 内容 | 位置 | 对本文的意义 |
 |---|---|---|
-| 没有任何执行器；隔离等级由调用方自报 | `IsolationLevel` 与 `satisfies`（[`capability.rs`](../../../crates/andromeda-core/src/capability.rs) 205–234 行） | 矩阵不变，证明改由本模块给出（T01 §4.9） |
+| 没有任何执行器；隔离等级由调用方自报 | `IsolationLevel` 与 `satisfies`（[`capability.rs`](../../../crates/andromeda-core/src/v1/capability.rs) 205–234 行） | 矩阵不变，证明改由本模块给出（T01 §4.9） |
 | `unsafe_code = "forbid"` 全仓生效 | [`Cargo.toml`](../../../Cargo.toml) `[workspace.lints.rust]` | 不能用 `pre_exec`，采用启动器模式 |
 | 锁文件已有 `rustix 1.1.4`、`libc 0.2.189`、`tokio 1.53.1`；没有 `landlock`、`seccompiler`、`caps`、`nix` | `Cargo.lock` | 新增依赖需过 `cargo deny`（§4.6） |
 | v0.1 守护进程的 systemd 加固：`NoNewPrivileges`、`ProtectSystem=strict`、`SystemCallFilter=@system-service`、`RestrictNamespaces`、`IPAddressDeny=any`、`MemoryDenyWriteExecute` 等 | [`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) | 这些加固的是守护进程本身，VM 形态沿用（T12）。工具进程需要的等价物由启动器自己施加：NNP、seccomp、Landlock、出网过滤。`MemoryDenyWriteExecute` 不施加给工具（Node 等 JIT 会坏） |
@@ -679,11 +679,11 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 | 来源 | 内容 |
 |---|---|
 | `EnvPolicy::Minimal` 固定白名单 | `PATH=/workspace/.home/.local/bin:/workspace/.home/.npm-global/bin:/workspace/.home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`、`HOME=/workspace/.home`、`USER` 与 `LOGNAME`（= 账户名）、`SHELL=/bin/bash`、`LANG=C.UTF-8`、`TZ=UTC`、`TERM=dumb`、`TMPDIR=/tmp` |
-| `EnvPolicy::Explicit` | 白名单之上追加已授权的 `vars`，可覆盖白名单里的值（包括 `PATH`）；≤ 64 项，单值 ≤ 32 KiB |
+| `EnvPolicy::Explicit` | 在最小环境上追加已授权的 `vars`，可覆盖非保留项（如 `LANG`）。最多 64 项，单值最多 32 KiB |
 | 档位 `[env].set` | 追加 |
 | 执行器注入（保留名） | `ANDROMEDA_EXEC_ID`；`ANDROMEDA_SOCKET=/run/andromeda/andromedad.sock`；`NO_PROXY` 与 `no_proxy` = `localhost,127.0.0.1,::1`；网络为 `allowlist`、`full` 时另加 `HTTP_PROXY`、`HTTPS_PROXY`、`http_proxy`、`https_proxy` |
 
-保留名（大小写不敏感）：`ANDROMEDA_*`、`*_PROXY`。`Explicit` 或档位里出现保留名 → 400 `bad_request`。`andromedad` 自己的环境**从不**传给子进程。服务的环境由清单与 T11 给出，同样经过保留名检查，执行器注入项由 `andromedad` 自己添加。
+按 [T01 §4.4](./T01-core-contracts.md) 校验调用方与档位提供的变量名。`ANDROMEDA_*` 和 `*_PROXY` 按 ASCII 大小写不敏感匹配，`LISA_*`、`LD_*`、`PATH`、`HOME` 按大小写精确匹配。命中保留名返回 400 `bad_request`。执行器从最小环境构造子进程环境，按上表注入保留项。服务启动所需的受信变量由主管进程按服务清单与 T11 生成。
 
 #### 4.12.5 PATH 解析
 

@@ -415,10 +415,42 @@ Android 上没有窗口化桌面：GUI 是原生应用里的终端与 Console �
 
 ## 10. 资源预算（定位 A，D3）
 
-> 以下全部是**预算目标**，不是测量值。目前唯一实测过的是控制面：
-> `andromeda-taskd` release 二进制 4.9 MB、空闲约 7.7 MB（macOS arm64）。
-> LISA 的足迹是最大的未知数（它自己的足迹文档里实测表为空）。M0 实测后本表要整体校准。
->
+M0 在 Linux 原生 amd64、arm64 上测量 Debian、Node 24.23.0 和未修改的 LISA v0.34.0，
+容器限制 2 CPU、6 GiB、零 swap。服务就绪后静置 60 秒，每 5 秒采样，共 120 秒；
+随后完成一次离线模拟上游的文本对话。下表数值是首次测量，各项内存与体积均按 MiB 计。
+
+| 环境 | LISA PSS 峰值 | 空闲工作集峰值 | 空闲 CPU（单核 %） | 就绪（秒） | 对话采样峰值 | 内核全程峰值 | 压缩镜像 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CI amd64 | 130.8 | 77.4 | 0.29 | 1.150 | 78.6 | 112.9 | 174.1 |
+| CI arm64 | 128.7 | 77.0 | 0.10 | 1.107 | 78.1 | 112.5 | 174.0 |
+| 本地 arm64 | 130.2 | 77.4 | 0.49 | 0.508 | 79.2 | 116.0 | 175.6 |
+
+三次对话均完成，OOM kill 和服务重启均为 0。M0 回归门按实测最大值加 50% 裕量并取整，
+还须满足完整 CLI 产品的目标上限。完整产品的守护进程、VM 与多工具负载在各自里程碑复测。
+[原始 JSON 与测量方法](../../tests/footprint/README.md) · [阈值与校准记录](../../tests/footprint/budgets.toml)
+
+### M0 组合空闲内存验收
+
+先单独运行 release 版 `andromedad`，再用新容器同时运行 `andromedad` 与 LISA。
+两次测量均限制 2 CPU、6 GiB 内存和零 swap。组合测量在两个服务都就绪后静置 60 秒，
+再从宿主连续测量 120 秒。每次采样都确认两个 UID 的进程存在，工作集取同一 cgroup 的
+`memory.current − inactive_file`。控制面就绪要求携带本次生成的令牌访问 `/healthz` 并收到 v1 响应。
+
+| 环境 | 控制面二进制（MiB） | 控制面单独就绪（秒） | 控制面单独 PSS 峰值（MiB） | 控制面单独工作集峰值（MiB） | 组合工作集峰值（MiB） | 原始 JSON |
+|---|---:|---:|---:|---:|---:|---|
+| CI amd64 | 5.57 | 0.188 | 5.38 | 0.84 | 78.90 | [单独](./evidence/m0-footprint/2026-12-04-hosted-daemon-amd64.json) · [组合](./evidence/m0-footprint/2026-12-04-hosted-combined-amd64.json) |
+| CI arm64 | 5.45 | 0.602 | 4.30 | 1.30 | 77.60 | [单独](./evidence/m0-footprint/2026-12-04-hosted-daemon-arm64.json) · [组合](./evidence/m0-footprint/2026-12-04-hosted-combined-arm64.json) |
+| 本地 arm64 | 5.73 | 0.123 | 2.61 | 0.63 | 143.65 | [单独](./evidence/m0-footprint/2026-12-04-local-daemon-arm64.json) · [组合](./evidence/m0-footprint/2026-12-04-local-combined-arm64.json) |
+
+三组组合测量的最大工作集为 **143.65 MiB**，低于 M0 的 **1,536 MiB** 止损线。
+CI 使用原生 Linux GNU release 构建（PR 测试提交 `f219b67`），本地 arm64 使用 Linux musl release 构建
+（`46d220a`）。此次测量覆盖保留的 v1 控制面和上游 LISA，两者的 M1 端到端工作负载另行验收。
+[GitHub Actions 运行记录](https://github.com/oratis/Andromeda/actions/runs/47261075661)
+
+### 完整产品预算
+
+以下是完整 CLI 与 GUI 的设计预算。历史 macOS arm64 控制面测得 release 二进制 4.9 MB、空闲约 7.7 MB。
+
 > “2 核 6 GB”按 2 vCPU、6 GB 内存设计；基础镜像体积预算同时保证 6 GB 磁盘也能装下并留有余量。
 
 | 项 | `cli` profile | `gui` profile |

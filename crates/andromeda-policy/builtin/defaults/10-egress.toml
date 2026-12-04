@@ -1,0 +1,22 @@
+schema = 1
+
+[[egress]]
+id = "os_packages"
+hosts = ["deb.debian.org", "security.debian.org"]
+ports = [80, 443]
+confirmation = "never"
+
+[[egress]]
+id = "language_registries"
+hosts = [
+    "registry.npmjs.org", "pypi.org", "files.pythonhosted.org",
+    "crates.io", "static.crates.io", "index.crates.io",
+]
+ports = [443]
+confirmation = "never"
+
+[[egress]]
+id = "source_hosting"
+hosts = ["github.com", "api.github.com", "codeload.github.com", "raw.githubusercontent.com"]
+ports = [443]
+confirmation = "never"
