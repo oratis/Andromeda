@@ -45,8 +45,12 @@ fn start(dir: &Path, names: &[&str], cfg: WriterConfig) -> Writer {
     let logs = names
         .iter()
         .map(|n| {
-            let log = ChainedLog::create(&dir.join(format!("{n}.jsonl")), &ChainStart::genesis())
-                .unwrap();
+            let log = ChainedLog::create(
+                &dir.join(format!("{n}.jsonl")),
+                &ChainStart::genesis(),
+                any_record,
+            )
+            .unwrap();
             (LogId::new(*n), log)
         })
         .collect();
@@ -57,7 +61,7 @@ fn reopen(dir: &Path, name: &str) -> (u64, Recovery) {
     let (log, recovery) = ChainedLog::open(
         &dir.join(format!("{name}.jsonl")),
         &ChainStart::genesis(),
-        &any_record,
+        any_record,
     )
     .unwrap();
     (log.head().seq, recovery)
@@ -405,6 +409,7 @@ async fn rotation_hands_over_to_a_continued_segment() {
                     first_seq: head.seq + 1,
                     prev: head.hash.clone(),
                 },
+                any_record,
             )
         })
         .await
@@ -422,9 +427,19 @@ async fn rotation_hands_over_to_a_continued_segment() {
             .unwrap_err(),
         WriterError::UnknownLog(LogId::new("audit"))
     );
-    let again = ChainedLog::create(&dir.path().join("x.jsonl"), &ChainStart::genesis()).unwrap();
+    let again = ChainedLog::create(
+        &dir.path().join("x.jsonl"),
+        &ChainStart::genesis(),
+        any_record,
+    )
+    .unwrap();
     w.add_log(LogId::new("x"), again).await.unwrap();
-    let dup = ChainedLog::create(&dir.path().join("y.jsonl"), &ChainStart::genesis()).unwrap();
+    let dup = ChainedLog::create(
+        &dir.path().join("y.jsonl"),
+        &ChainStart::genesis(),
+        any_record,
+    )
+    .unwrap();
     assert!(matches!(
         w.add_log(LogId::new("x"), dup).await,
         Err(WriterError::Rejected(_))

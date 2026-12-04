@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use crate::chain::{ChainError, ChainHead, ChainedLog, any_record};
+use crate::chain::{ChainError, ChainHead, ChainedLog};
 
 /// When an acknowledgement may be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,7 +703,7 @@ impl State {
         let mut reopened = BTreeMap::new();
         for (id, log) in &self.logs {
             let head = log.head().clone();
-            match ChainedLog::open_from(log.path(), &head, &any_record) {
+            match ChainedLog::open_from(log.path(), &head, log.accept()) {
                 Ok((fresh, _)) if fresh.head() == &head => {
                     reopened.insert(id.clone(), fresh);
                 }
