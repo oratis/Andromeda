@@ -198,7 +198,7 @@ fn harness_scope_never_covers_ring_zero_or_new_kinds() {
         Coverage::Covered
     );
     for a in [
-        change("ring1", vec!["memory"], false),
+        change("ring1", vec!["memory", "harness_param"], false),
         change("ring0", vec!["memory"], false),
         change("ring2", vec!["tool"], false),
         change("ring2", vec!["memory"], true),
@@ -206,10 +206,10 @@ fn harness_scope_never_covers_ring_zero_or_new_kinds() {
         assert_ne!(g.covers(&a), Coverage::Covered);
     }
     let edit = grant(
-        json!({"type":"harness","max_ring":"ring1","kinds":["tool"],"allow_executable":true}),
+        json!({"type":"harness","max_ring":"ring1","kinds":["tool","policy_rule"],"allow_executable":true}),
     );
     assert_eq!(
-        edit.covers(&change("ring1", vec!["tool"], true)),
+        edit.covers(&change("ring1", vec!["tool", "policy_rule"], true)),
         Coverage::Covered
     );
     assert_eq!(
