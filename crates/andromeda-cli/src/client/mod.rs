@@ -272,9 +272,14 @@ impl Client {
             // macOS answers EINVAL once the peer has closed; the previous
             // (longer) timeout then simply stays in force.
             let _ = stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)));
-            let read = stream
-                .read(&mut buffer)
-                .map_err(|source| self.io_error("read the response from", source))?;
+            let read = match stream.read(&mut buffer) {
+                Ok(read) => read,
+                // A signal arrived (EINTR): keep waiting. A process that
+                // handles signals (the gate) decides what the signal means;
+                // the read itself has not failed.
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => return Err(self.io_error("read the response from", source)),
+            };
             if read == 0 {
                 break;
             }
