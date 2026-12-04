@@ -1,11 +1,12 @@
 //! Tool call → T01 actions (T11 §4.6), driven by
 //! `integrations/lisa/tool-map.toml`.
 //!
-//! Paths in tool inputs are resolved against the hook's canonical working
-//! directory and made canonical themselves (symbolic links resolved, the
-//! workspace aliases folded), so the policy sees the path a write would
-//! really reach. Anything the gate cannot describe precisely is refused
-//! locally rather than guessed.
+//! Paths in tool inputs are resolved against the hook's *physical* working
+//! directory, component by component (`hook::physical`: links resolved
+//! before any `..` is applied), and only then are the workspace aliases
+//! folded, so the policy sees the path a write would really reach. Anything
+//! the gate cannot describe precisely is refused locally rather than
+//! guessed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use andromeda_core::{Action, EnvPolicy, ExecLimits, NetworkNeed};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::hook::canon;
+use super::hook::{canon, fold};
 
 /// The table, compiled in.
 const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml");
@@ -111,8 +112,29 @@ fn refuse(code: &str, message: impl Into<String>) -> Refusal {
     (code.to_owned(), message.into())
 }
 
+/// The tools of the `andromeda` MCP server that only query or go through the
+/// change pipeline (T09 §4.5.1); `andromeda_exec` is translated on its own.
+const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
+    "andromeda_approval_status",
+    "andromeda_change_apply",
+    "andromeda_change_preview",
+    "andromeda_change_propose",
+    "andromeda_change_status",
+    "andromeda_change_withdraw",
+    "andromeda_exec_signal",
+    "andromeda_exec_wait",
+    "andromeda_generation_diff",
+    "andromeda_generation_list",
+    "andromeda_harness_describe",
+    "andromeda_models_list",
+    "andromeda_models_probe",
+    "andromeda_posture",
+    "andromeda_rollback_request",
+    "andromeda_usage",
+];
+
 /// The actions of one call, or `(reason code, message)` for a call the gate
-/// refuses locally.
+/// refuses locally. `cwd` is the hook's physical working directory.
 pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     if tool.parse::<andromeda_core::ItemName>().is_err() {
         return Err(refuse(
@@ -125,6 +147,13 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
     } else if let Some(rest) = tool.strip_prefix("mcp__") {
         other_mcp(rest)?
     } else if let Some(row) = row(tool) {
+        // Listing scheduled work runs nothing (§4.6: only add and remove
+        // are refused in M1).
+        if row.translate == Kind::Scheduled
+            && input.get("action").and_then(Value::as_str) == Some("list")
+        {
+            return Ok(vec![Action::Reason]);
+        }
         if row.m1 == M1::Deny {
             return Err(refuse(
                 "deny_rule: lisa_unconfined_spawn",
@@ -151,6 +180,7 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
 
 fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     let field = row.field.as_deref().unwrap_or("path");
+    let folded = || fold(cwd).map_err(|reason| refuse("invalid_tool_input", reason));
     Ok(match row.translate {
         Kind::Bash => {
             let command = string(input, "command")?;
@@ -163,7 +193,7 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                 });
             vec![execute(
                 command,
-                cwd,
+                &folded()?,
                 EnvPolicy::Minimal,
                 NetworkNeed::Allowlist,
                 wall,
@@ -191,9 +221,10 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                     port: Some(443),
                 }]
             } else {
-                vec![network_url(
-                    string(input, "url").unwrap_or("https://takoapi.com"),
-                )?]
+                match input.get("url") {
+                    None | Some(Value::Null) => vec![network_url("https://takoapi.com")?],
+                    Some(_) => vec![network_url(string(input, "url")?)?],
+                }
             }
         }
         Kind::Reason => vec![Action::Reason],
@@ -204,14 +235,7 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                 operation: if read_like(action) { "read" } else { "publish" }.to_owned(),
             }]
         }
-        Kind::ExecuteProgram => vec![execute_program(row, tool, cwd)],
-        Kind::Scheduled => {
-            if input.get("action").and_then(Value::as_str) == Some("list") {
-                vec![Action::Reason]
-            } else {
-                vec![execute_program(row, tool, cwd)]
-            }
-        }
+        Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
         Kind::McpConfig => {
             let path = lisa_home().join("mcp.json");
             if input.get("action").and_then(Value::as_str) == Some("list") {
@@ -235,37 +259,71 @@ fn execute_program(row: &Row, tool: &str, cwd: &Path) -> Action {
     }
 }
 
+/// The inputs `andromeda_exec` accepts (T09 §4.5.3).
+const EXEC_INPUTS: [&str; 8] = [
+    "argv",
+    "command",
+    "cwd",
+    "env",
+    "network",
+    "timeout_seconds",
+    "stdin",
+    "wait_seconds",
+];
+/// Longest `timeout_seconds` (T09 §4.5.3).
+const MAX_EXEC_SECONDS: u64 = 3600;
+
 /// Tools of the `andromeda` MCP server (T09 §4.5.1): `andromeda_exec` runs
-/// a command, every other one is a query or goes through the change
-/// pipeline, where the real decision is made.
+/// a command; the closed list of the others query or go through the change
+/// pipeline, where the real decision is made. Any other name under
+/// `mcp__andromeda__` (for example a user-configured server that reuses the
+/// name) is an external call like any third-party tool.
 fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
-    if tool != "andromeda_exec" {
+    if ANDROMEDA_QUERY_TOOLS.contains(&tool) {
         return Ok(vec![Action::Reason]);
     }
-    let cwd = match input.get("cwd").and_then(Value::as_str) {
-        Some(dir) => {
+    if tool != "andromeda_exec" {
+        return other_mcp(&format!("andromeda__{tool}"));
+    }
+    let invalid = |message: String| refuse("invalid_tool_input", message);
+    let fields = input
+        .as_object()
+        .ok_or_else(|| invalid("the input must be an object".to_owned()))?;
+    if let Some(unknown) = fields
+        .keys()
+        .find(|key| !EXEC_INPUTS.contains(&key.as_str()))
+    {
+        return Err(invalid(format!("unknown input {unknown:?}")));
+    }
+    if fields.contains_key("argv") == fields.contains_key("command") {
+        return Err(invalid("give exactly one of argv and command".to_owned()));
+    }
+    let cwd = match fields.get("cwd") {
+        None | Some(Value::Null) => layout_paths().workspace(),
+        Some(Value::String(dir)) => {
+            reject_tilde(dir)?;
             canon(&cwd.join(dir)).map_err(|reason| refuse("invalid_tool_input", reason))?
         }
-        None => layout_paths().workspace(),
+        Some(_) => return Err(invalid("cwd must be a string".to_owned())),
     };
-    let wall = input
-        .get("timeout_seconds")
-        .and_then(Value::as_u64)
-        .map_or(DEFAULT_EXEC_WALL_SECONDS, |seconds| {
-            u32::try_from(seconds).unwrap_or(u32::MAX)
-        });
-    let network = match input.get("network").and_then(Value::as_str) {
-        None | Some("allowlist") => NetworkNeed::Allowlist,
-        Some("none") => NetworkNeed::None,
-        Some(other) => {
-            return Err(refuse(
-                "invalid_tool_input",
-                format!("network {other:?} is not offered"),
-            ));
-        }
+    let wall = match fields.get("timeout_seconds") {
+        None | Some(Value::Null) => DEFAULT_EXEC_WALL_SECONDS,
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| (1..=MAX_EXEC_SECONDS).contains(seconds))
+            .and_then(|seconds| u32::try_from(seconds).ok())
+            .ok_or_else(|| invalid(format!("timeout_seconds must be 1..={MAX_EXEC_SECONDS}")))?,
     };
-    let env = match input.get("env").and_then(Value::as_object) {
-        Some(vars) if !vars.is_empty() => EnvPolicy::Explicit {
+    let network = match fields.get("network") {
+        None | Some(Value::Null) => NetworkNeed::Allowlist,
+        Some(Value::String(text)) if text == "allowlist" => NetworkNeed::Allowlist,
+        Some(Value::String(text)) if text == "none" => NetworkNeed::None,
+        Some(other) => return Err(invalid(format!("network {other} is not offered"))),
+    };
+    let env = match fields.get("env") {
+        None | Some(Value::Null) => EnvPolicy::Minimal,
+        Some(Value::Object(vars)) if vars.is_empty() => EnvPolicy::Minimal,
+        Some(Value::Object(vars)) => EnvPolicy::Explicit {
             vars: vars
                 .iter()
                 .map(|(key, value)| {
@@ -276,7 +334,7 @@ fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, R
                 })
                 .collect::<Result<_, _>>()?,
         },
-        _ => EnvPolicy::Minimal,
+        Some(_) => return Err(invalid("env must be an object of strings".to_owned())),
     };
     let action = if let Some(argv) = input.get("argv").and_then(Value::as_array) {
         let words: Vec<String> = argv
@@ -322,17 +380,23 @@ fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
     }])
 }
 
+/// `get`, `get_x` and `getX` (and the other read verbs) read; anything else
+/// writes. The verb is compared without case; the camelCase boundary is
+/// checked on the original name.
 fn read_like(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let lower = name.to_ascii_lowercase();
     [
         "get", "list", "read", "search", "fetch", "query", "describe", "show", "find", "view",
         "status",
     ]
     .iter()
     .any(|verb| {
-        name == *verb
-            || name.starts_with(&format!("{verb}_"))
-            || name.starts_with(verb) && name[verb.len()..].starts_with(char::is_uppercase)
+        lower == *verb
+            || lower.starts_with(&format!("{verb}_"))
+            || lower.starts_with(verb)
+                && name
+                    .get(verb.len()..)
+                    .is_some_and(|rest| rest.starts_with(char::is_uppercase))
     })
 }
 
@@ -434,7 +498,11 @@ pub(crate) fn simple_argv(command: &str) -> Option<Vec<String>> {
     let assignment = first.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     });
-    if assignment {
+    // `./gradlew`, `bin/rails`: a relative program path is resolved against
+    // the working directory by the shell; T01 accepts only bare names or
+    // absolute paths, so such a command runs through `bash -lc` instead.
+    let relative_program = first.contains('/') && !first.starts_with('/');
+    if assignment || relative_program {
         return None;
     }
     Some(argv)
@@ -453,13 +521,34 @@ fn path(input: &Value, field: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
     resolve(string(input, field)?, cwd)
 }
 
+/// A path that defaults to the working directory, as LISA's `ls` and `grep`
+/// do: the action then names exactly what the tool reads.
 fn optional_path(input: &Value, field: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
     match input.get(field) {
-        None | Some(Value::Null) => Ok(cwd.to_path_buf()),
+        None | Some(Value::Null) => {
+            fold(cwd).map_err(|reason| refuse("invalid_tool_input", reason))
+        }
         Some(_) => path(input, field, cwd),
     }
 }
 
+/// A leading `~` is the user's home only to a shell; to a file tool it is
+/// a directory named `~`. Either way the gate cannot tell which, so it
+/// refuses.
+fn reject_tilde(text: &str) -> Result<(), Refusal> {
+    if text.starts_with('~') {
+        return Err(refuse(
+            "invalid_tool_input",
+            format!("{text:?} starts with ~; give an absolute or relative path"),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a path from a tool input against the physical `cwd`
+/// (`hook::physical`: links before `..`), then folds the aliases. No
+/// textual `..` folding happens first: through a link, `a/link/..` is not
+/// `a`.
 fn resolve(text: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
     if text.is_empty() || text.contains('\0') {
         return Err(refuse(
@@ -467,29 +556,14 @@ fn resolve(text: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
             "an empty path or one with NUL",
         ));
     }
+    reject_tilde(text)?;
     let raw = Path::new(text);
     let joined = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         cwd.join(raw)
     };
-    canon(&lexical(&joined)).map_err(|reason| refuse("invalid_tool_input", reason))
-}
-
-/// Removes `.` and folds `..` lexically before resolving links, so a path
-/// through a component that does not exist yet still resolves.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
+    canon(&joined).map_err(|reason| refuse("invalid_tool_input", reason))
 }
 
 /// `*** Add File: <path>`, `*** Update File: <path>`, `*** Delete File:`
@@ -497,25 +571,54 @@ fn lexical(path: &Path) -> PathBuf {
 /// LISA accepts is to be verified against LISA's tool, T11-14).
 fn apply_patch(patch: &str, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     let mut actions = Vec::new();
+    // The file of the last `*** Update File:`, until a `*** Move to:` turns
+    // that update into a move.
+    let mut updated: Option<usize> = None;
     for line in patch.lines() {
         let line = line.trim_end();
-        let (delete, target) = if let Some(rest) = line.strip_prefix("*** Delete File: ") {
-            (true, rest)
-        } else if let Some(rest) = line
-            .strip_prefix("*** Add File: ")
-            .or_else(|| line.strip_prefix("*** Update File: "))
-            .or_else(|| line.strip_prefix("*** Move to: "))
-        {
-            (false, rest)
-        } else {
-            continue;
+        let unknown_header = || {
+            refuse(
+                "invalid_tool_input",
+                format!("the patch has a header the gate does not know: {line:?}"),
+            )
         };
-        let resolved = resolve(target.trim(), cwd)?;
-        actions.push(if delete {
-            Action::DeleteFile { path: resolved }
-        } else {
-            Action::WriteFile { path: resolved }
-        });
+        if !line.trim_start().starts_with("***") {
+            continue;
+        }
+        // An indented header may still be one to some parser: refuse it.
+        if !line.starts_with("***") {
+            return Err(unknown_header());
+        }
+        if let Some(rest) = line.strip_prefix("*** Delete File: ") {
+            actions.push(Action::DeleteFile {
+                path: resolve(rest.trim(), cwd)?,
+            });
+            updated = None;
+        } else if let Some(rest) = line.strip_prefix("*** Add File: ") {
+            actions.push(Action::WriteFile {
+                path: resolve(rest.trim(), cwd)?,
+            });
+            updated = None;
+        } else if let Some(rest) = line.strip_prefix("*** Update File: ") {
+            actions.push(Action::WriteFile {
+                path: resolve(rest.trim(), cwd)?,
+            });
+            updated = Some(actions.len() - 1);
+        } else if let Some(rest) = line.strip_prefix("*** Move to: ") {
+            let index = updated.take().ok_or_else(unknown_header)?;
+            let Action::WriteFile { path: source } = actions[index].clone() else {
+                return Err(unknown_header());
+            };
+            actions[index] = Action::MoveFile {
+                source,
+                destination: resolve(rest.trim(), cwd)?,
+            };
+        } else if !matches!(
+            line,
+            "*** Begin Patch" | "*** End Patch" | "*** End of File"
+        ) {
+            return Err(unknown_header());
+        }
     }
     if actions.is_empty() {
         return Err(refuse(
@@ -534,6 +637,14 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
             format!("{url:?} is not an http(s) URL"),
         )
     };
+    // Only RFC 3986 characters: WHATWG URL parsing (Node, LISA) treats `\`
+    // as `/` in http(s) URLs and drops tabs and newlines, so
+    // `https://b\@a/` would be checked as host `a` and fetched from `b`.
+    let rfc3986 =
+        |byte: u8| byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&byte);
+    if !url.bytes().all(rfc3986) {
+        return Err(invalid());
+    }
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -568,11 +679,10 @@ fn layout_paths() -> Paths {
     Paths::for_layout(&layout).expect("the Linux and FreeBSD layouts need no configuration")
 }
 
+/// `LISA_HOME` from the install layout (00 §3), never from the hook's
+/// environment.
 fn lisa_home() -> PathBuf {
-    std::env::var_os("LISA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| layout_paths().lisa_home())
+    layout_paths().lisa_home()
 }
 
 #[cfg(test)]
@@ -873,5 +983,183 @@ mod tests {
             json_of(&actions("mcp", &json!({"action": "add"}), &cwd).unwrap())[0]["kind"],
             "write_file"
         );
+    }
+
+    fn refused(tool: &str, input: &Value, cwd: &Path) -> String {
+        actions(tool, input, cwd).unwrap_err().0
+    }
+
+    /// Adversarial (#132 review): `..` after a link is taken against the
+    /// link target's parent, so the policy sees where the write lands.
+    #[test]
+    fn dot_dot_through_a_link_is_resolved_physically() {
+        let (_temp, root) = cwd();
+        std::fs::create_dir_all(root.join("elsewhere/sub")).unwrap();
+        std::fs::create_dir(root.join("work")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("work/link")).unwrap();
+        let written = actions("write", &json!({"path": "link/../f"}), &root.join("work")).unwrap();
+        assert_eq!(
+            json_of(&written),
+            json!([{"kind": "write_file", "path": root.join("elsewhere/f")}])
+        );
+        // The working directory itself reached through a link: `..` leaves
+        // the link's target, not the link's parent.
+        std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("alias")).unwrap();
+        let physical = crate::gate::hook::physical(&root.join("alias")).unwrap();
+        let read = actions("read", &json!({"path": "../x"}), &physical).unwrap();
+        assert_eq!(
+            json_of(&read),
+            json!([{"kind": "read_file", "path": root.join("elsewhere/x")}])
+        );
+    }
+
+    #[test]
+    fn a_relative_program_runs_through_bash() {
+        assert_eq!(simple_argv("./gradlew build"), None);
+        assert_eq!(simple_argv("bin/rails test"), None);
+        assert_eq!(
+            simple_argv("/usr/bin/env true"),
+            Some(vec!["/usr/bin/env".to_owned(), "true".to_owned()])
+        );
+        let (_temp, root) = cwd();
+        let actions = actions("bash", &json!({"command": "./gradlew build"}), &root).unwrap();
+        assert_eq!(json_of(&actions)[0]["program"], "/bin/bash");
+        assert_eq!(
+            json_of(&actions)[0]["args"],
+            json!(["-lc", "./gradlew build"])
+        );
+    }
+
+    /// Adversarial (#132 review): WHATWG parsing would fetch from `b`.
+    #[test]
+    fn urls_outside_rfc_3986_are_refused() {
+        for url in [
+            "https://b\\@a/",
+            "https://a\t.example/",
+            "https://a.example/\n",
+            "https://exämple.com/",
+        ] {
+            assert!(network_url(url).is_err(), "{url:?}");
+        }
+        assert!(network_url("https://user@a.example:8443/p?q=1#f").is_ok());
+    }
+
+    #[test]
+    fn patches_with_unknown_headers_are_refused_and_moves_are_moves() {
+        let (_temp, root) = cwd();
+        for patch in [
+            "*** Begin Patch\n  *** Add File: x\n+hi\n*** End Patch",
+            "*** Begin Patch\n*** Rename File: x\n*** End Patch",
+            "*** Begin Patch\n*** Move to: y\n*** End Patch",
+        ] {
+            assert_eq!(
+                refused("apply_patch", &json!({"patch": patch}), &root),
+                "invalid_tool_input",
+                "{patch:?}"
+            );
+        }
+        let moved = actions(
+            "apply_patch",
+            &json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n-x\n+y\n*** End of File\n*** End Patch"}),
+            &root,
+        )
+        .unwrap();
+        assert_eq!(
+            json_of(&moved),
+            json!([{"kind": "move_file", "source": root.join("a.rs"), "destination": root.join("b.rs")}])
+        );
+    }
+
+    /// #132 review: wrong or extra inputs are refused, not weakened.
+    #[test]
+    fn exec_inputs_are_checked_strictly() {
+        let (_temp, root) = cwd();
+        for input in [
+            json!({"argv": ["ls"], "command": "ls"}),
+            json!({}),
+            json!({"argv": ["ls"], "shell": true}),
+            json!({"argv": ["ls"], "timeout_seconds": 0}),
+            json!({"argv": ["ls"], "timeout_seconds": 3601}),
+            json!({"argv": ["ls"], "network": 5}),
+            json!({"argv": ["ls"], "network": "full"}),
+            json!({"argv": ["ls"], "env": ["A=1"]}),
+            json!({"argv": ["ls"], "cwd": "~/x"}),
+        ] {
+            assert_eq!(
+                refused("mcp__andromeda__andromeda_exec", &input, &root),
+                "invalid_tool_input",
+                "{input}"
+            );
+        }
+        assert!(
+            actions(
+                "mcp__andromeda__andromeda_exec",
+                &json!({"argv": ["ls"], "timeout_seconds": 3600, "wait_seconds": 5}),
+                &root
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn other_inputs_are_checked_too() {
+        let (_temp, root) = cwd();
+        assert_eq!(
+            refused("takoapi", &json!({"action": "call", "url": 7}), &root),
+            "invalid_tool_input"
+        );
+        assert_eq!(
+            refused("read", &json!({"path": "~/.ssh/id_ed25519"}), &root),
+            "invalid_tool_input"
+        );
+        // Listing scheduled work is allowed in M1; adding is not.
+        assert_eq!(
+            json_of(&actions("scheduled_dispatch", &json!({"action": "list"}), &root).unwrap()),
+            json!([{"kind": "reason"}])
+        );
+        assert_eq!(
+            refused("scheduled_dispatch", &json!({"action": "add"}), &root),
+            "deny_rule: lisa_unconfined_spawn"
+        );
+    }
+
+    /// T09 §4.5.1's closed list; any other `mcp__andromeda__` name is an
+    /// external call, not reasoning.
+    #[test]
+    fn only_the_known_andromeda_tools_are_reasoning() {
+        let (_temp, root) = cwd();
+        assert_eq!(
+            json_of(&actions("mcp__andromeda__andromeda_usage", &json!({}), &root).unwrap()),
+            json!([{"kind": "reason"}])
+        );
+        assert_eq!(
+            json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "write"}])
+        );
+    }
+
+    #[test]
+    fn camel_case_read_verbs_are_read() {
+        assert!(read_like("getUser"));
+        assert!(read_like("list_repos"));
+        assert!(read_like("SEARCH"));
+        assert!(!read_like("getaway"));
+        assert!(!read_like("delete_repo"));
+    }
+
+    /// Every row has what its translation needs.
+    #[test]
+    fn rows_carry_their_parameters() {
+        for (name, row) in TABLE.iter() {
+            if row.translate == Kind::NetworkFixed {
+                assert!(
+                    row.host.as_deref().is_some_and(|host| !host.is_empty()),
+                    "{name}: network_fixed needs a host"
+                );
+            }
+            if row.translate == Kind::NetworkUrl || row.translate == Kind::ApplyPatch {
+                assert!(row.field.is_some(), "{name}: needs a field");
+            }
+        }
     }
 }

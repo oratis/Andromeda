@@ -428,12 +428,18 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 
 现状（T11-7，[`tool-map.toml`](../../../integrations/lisa/tool-map.toml)、[`gate/translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs)）：每行给 `names`、`translate`（翻译器种类）、
 可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
-补充的实现规则：输入里的路径先相对 cwd 解析、词法折叠 `.`/`..`，再按 `canon` 解析符号链接并折叠工作区别名，策略看到的是写入真正到达的路径；
+补充的实现规则：输入里的路径相对钩子的**物理** cwd 解析，逐个分量处理：已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加，其后的 `..` 只去掉它；
+悬空的符号链接拒绝；最后才折叠工作区别名（`hook::physical` 再 `hook::fold`），不做先于链接解析的词法 `..` 折叠，策略看到的是写入真正到达的路径（T11-7 评审后修正）。路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
 路径字段不是字符串、URL 不是 http(s)、补丁里没有文件头等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时读输入的 `timeout`（毫秒，字段名**待核实**）；
 `apply_patch` 按 `*** Add File:`、`*** Update File:`、`*** Delete File:`、`*** Move to:` 文件头取路径（LISA 实际接受的补丁格式**待核实**，T11-14）；
-M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`），只用于一致性测试，`pre` 在翻译前就拒绝；
+`Update File` 后接 `Move to` 生成 `MoveFile`（源、目标）；以 `***` 开头却不是已知文件头的行、缩进的文件头都拒绝。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
+简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
+M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
+`scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
 第三方 `mcp__<server>__<t>` 的操作名按工具名的动词粗分为 `read`/`write`（与 Warden 的名称推断是否一致**待核实**，T11-14）；`mcp__andromeda__andromeda_exec`
-按 T09 §4.5.1 的公式生成 `Execute`，其余 `andromeda` 工具为 `Reason`。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
+按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
+T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
+尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
 
 ### 4.7 会话生命周期映射
 

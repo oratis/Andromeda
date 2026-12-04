@@ -75,6 +75,20 @@ fn complete(mut decision: Value, request: &Value) -> Value {
         let parsed: andromeda_core::CallRequest = serde_json::from_value(request.clone()).unwrap();
         decision["risk"] = serde_json::to_value(parsed.minimum_risk()).unwrap();
     }
+    // An allowed execution carries the executor's constraints (T01).
+    if decision["effect"] == "allow"
+        && decision["constraints"].is_null()
+        && let Some(execute) = request["actions"]
+            .as_array()
+            .and_then(|actions| actions.iter().find(|action| action["kind"] == "execute"))
+    {
+        decision["constraints"] = json!({
+            "profile": "workspace",
+            "limits": execute["limits"],
+            "network": execute["network"],
+            "write_roots": execute["write_roots"],
+        });
+    }
     decision
 }
 
@@ -611,7 +625,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
 fn an_existing_session_is_tainted_too_unless_it_already_is() {
     let env = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
@@ -860,7 +874,7 @@ fn sessions_resolve_in_the_documented_order() {
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("ANDROMEDA_SESSION", SESSION),
         ("SESSION_ID", "lisa-1"),
     ];

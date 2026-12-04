@@ -140,7 +140,7 @@ pub(crate) fn run(command: GateCommand, socket: &Path) -> ! {
 fn translate_command(tool: &str, input: &str, cwd: &std::path::Path) -> ! {
     let input: Value = serde_json::from_str(input)
         .unwrap_or_else(|error| finish(2, &format!("--input is not JSON: {error}")));
-    let cwd = hook::canon(cwd).unwrap_or_else(|reason| finish(2, &reason));
+    let cwd = hook::physical(cwd).unwrap_or_else(|reason| finish(2, &reason));
     match translate::actions(tool, &input, &cwd) {
         Ok(actions) => {
             println!(
@@ -235,7 +235,7 @@ fn pre(
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .ok_or_else(|| "no working directory".to_owned())
-        .and_then(|dir| hook::canon(&dir))
+        .and_then(|dir| hook::physical(&dir))
         .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
     let session = session_or_exit(client, flag, env, 2);
 
