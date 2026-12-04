@@ -633,7 +633,10 @@ impl<'a> Evaluator<'a> {
             backend: "broker".into(),
         };
         Some(match action {
-            Action::Reason => return None,
+            // A change is applied by the capability store; no agent process
+            // runs it, so there is no executor isolation to require. (Treating
+            // it as brokered refused every L1 change: brokered never meets L1.)
+            Action::Reason | Action::HarnessChange { .. } => return None,
             Action::Inspect { .. }
             | Action::ReadFile { .. }
             | Action::WriteFile { .. }
@@ -651,7 +654,7 @@ impl<'a> Evaluator<'a> {
             Action::PackageChange { .. } | Action::SystemChange { .. } => {
                 brokered(self.ctx.brokers.privileged_executor)
             }
-            Action::HarnessChange { .. } | Action::ExternalCall { .. } => brokered(true),
+            Action::ExternalCall { .. } => brokered(true),
         })
     }
 

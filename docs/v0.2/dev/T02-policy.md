@@ -623,7 +623,14 @@ pub struct ApprovalSubject {
 摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
 经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
 “仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束；没有执行授权可记，只记会话用量与覆盖默认可写根的文件授权。
-[`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定规范化字节与摘要（与 Python `json.dumps(sort_keys=True)` 加 `hashlib.sha256` 独立核对），并覆盖批准后改参数、改工作目录、加动作、改入参摘要、换调用 ID、加污点、换授权集的对抗用例。
+[`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定两组规范化字节与摘要（其一含中文参数、控制字符、显式环境变量、限额、非空 `change_digest` 与污点），与 Python 独立核对。
+自行重算摘要的实现（CLI、console、审批设备，F04 §3.2、§5.3）须写成 `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`：
+`serde_json` 原样输出非 ASCII 字符，Python 默认的 `ensure_ascii=True` 会把它转义成 `\uXXXX`，算出的摘要就不同（结果是批准失败，不是绕过）。
+对抗用例覆盖批准后改参数、改工作目录、加动作、改入参摘要、换调用 ID、加污点、所需授权集变化（移动文件的目标变为已覆盖）、信封重签（新 ID、新代际、新姿态摘要）、
+批准后替换变更内容（主体里的 `change_digest` 取存储值）；批准匹配的摘要后由摘要之外的因素（会话预算耗尽、新增执行拒绝规则）判为拒绝；获批的执行仍受姿态的网络上限约束。
+另：本 PR 修了 T02-5 的一个缺陷——`HarnessChange` 由能力存储应用、没有 agent 进程执行它，原先却按“经代理通道”套用隔离检查，而代理通道永远满足不了 L1，
+所以 Ring 2 的普通变更（§4.10 第 9 行，风险 L1）一律被判 `posture_violation` 拒绝；现在变更不做该检查（`a_plain_ring2_change_is_not_refused_for_isolation`）。
+§4.10 的判定表随 T02-10 实现，在那之前每个变更都按 `always` 询问。
 
 ### 4.13 LISA Warden 映射与共用测试
 
