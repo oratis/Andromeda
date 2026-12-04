@@ -25,12 +25,33 @@ pub struct ProbeContext<'a> {
     /// Deployment configuration `host_channel.kind = "vsock"`.
     pub host_channel_vsock: bool,
     pub deploy: &'a DeployPosture,
-    /// The three account UIDs resolved at startup (T04 step 2).
+    /// The three account UIDs resolved at startup (T04 step 2). The report
+    /// keeps `kernel_uid` only when `sys.euid()` confirms it.
     pub identity: IdentityFinding,
     /// `ANDROMEDA_HOME` and every spelling of the workspace (rule M5).
     pub ours: Vec<PathBuf>,
     pub arch: &'a str,
     pub now: DateTime<Utc>,
+}
+
+/// The kernel's UID counts only when this process's effective UID confirms
+/// the account resolved at startup; otherwise it is unknown, and an unknown
+/// UID never makes principal separation full (T07 §4.5).
+fn confirmed_identity(ctx: &ProbeContext<'_>, notes: &mut Vec<String>) -> IdentityFinding {
+    let mut identity = ctx.identity.clone();
+    let euid = ctx.sys.euid();
+    if euid.is_none() || euid != identity.kernel_uid {
+        notes.push(euid.map_or_else(
+            || "the effective UID could not be read; the kernel UID is unknown".to_owned(),
+            |e| {
+                format!(
+                    "the effective UID {e} does not confirm the kernel account; the kernel UID is unknown"
+                )
+            },
+        ));
+        identity.kernel_uid = None;
+    }
+    identity
 }
 
 /// A platform's collector. `determine` is the same for every platform.
@@ -58,6 +79,7 @@ impl EnvProbe for LinuxProbe {
             },
         );
         let detected = boundary::decide(&signals, ctx.arch);
+        let identity = confirmed_identity(ctx, &mut notes);
         let resources = cgroup::resources(ctx.fs, ctx.sys, &mut notes);
         let kernel = kernel::kernel(ctx.fs, ctx.sys);
         let mounts = mounts::mounts(
@@ -88,7 +110,7 @@ impl EnvProbe for LinuxProbe {
             harness_attestation: ctx.harness_attestation.cloned(),
             egress_proxy_running: ctx.egress_proxy_running,
             mounts,
-            identity: ctx.identity.clone(),
+            identity,
             notes,
         }
     }

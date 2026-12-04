@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::linux::mounts::personal_mounts;
 use crate::overrides::PostureConfig;
 use crate::registry::reason;
-use crate::report::{EnvReport, Platform, Signal, Suggests};
+use crate::report::{EnvReport, MountFinding, Platform, Signal, Suggests};
 
 /// 2 CPUs.
 pub const MIN_CPU_MILLIS: u32 = 2000;
@@ -25,7 +25,8 @@ pub const MIN_MEMORY_BYTES: u64 = 11 * (1 << 29);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Explain {
-    /// `forced_personal`, `no_provable_boundary`, `personal_mounts_present`.
+    /// `forced_personal`, `no_provable_boundary`, `personal_mounts_present`,
+    /// `mounts_unknown`.
     pub kind_reasons: Vec<String>,
     /// The signals that support the boundary verdict.
     pub boundary_signals: Vec<Signal>,
@@ -48,15 +49,13 @@ fn suggests(boundary: MachineBoundary) -> Option<Suggests> {
     }
 }
 
+/// Three known, distinct, non-zero UIDs. An unknown UID is never separated.
 fn separated(report: &EnvReport) -> bool {
     let id = &report.identity;
-    match (id.harness_uid, id.tool_uid) {
-        (Some(h), Some(t)) => {
-            let ids = [id.kernel_uid, h, t];
-            ids.iter().all(|u| *u != 0) && ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]
-        }
-        _ => false,
-    }
+    let (Some(k), Some(h), Some(t)) = (id.kernel_uid, id.harness_uid, id.tool_uid) else {
+        return false;
+    };
+    [k, h, t].iter().all(|u| *u != 0) && k != h && k != t && h != t
 }
 
 fn has_landlock(features: &BTreeSet<SandboxFeature>) -> Option<u8> {
@@ -78,8 +77,12 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
         boundary = assumed;
         overrides.push("assume_boundary".to_owned());
     }
-    let personal: Vec<PathBuf> = personal_mounts(&report.mounts, &cfg.harness.not_personal);
-    if personal != personal_mounts(&report.mounts, &[]) {
+    // `None`: the mount table could not be read, so any mount may hold
+    // personal data and none is known to be hidden.
+    let mounts_unknown = report.mounts.is_none();
+    let found: &[MountFinding] = report.mounts.as_deref().unwrap_or_default();
+    let personal: Vec<PathBuf> = personal_mounts(found, &cfg.harness.not_personal);
+    if personal != personal_mounts(found, &[]) {
         overrides.push("not_personal".to_owned());
     }
 
@@ -100,6 +103,9 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     if !personal.is_empty() {
         kind_reasons.push("personal_mounts_present".to_owned());
     }
+    if mounts_unknown {
+        kind_reasons.push("mounts_unknown".to_owned());
+    }
     let kind = if kind_reasons.is_empty() {
         PostureKind::Disposable
     } else {
@@ -119,13 +125,18 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     } else {
         EgressControl::None
     };
-    let features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
+    let mut features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
+    if mounts_unknown {
+        // Hidden means every personal mount is hidden (T06 §4.11); with the
+        // mounts unknown that cannot be shown.
+        features.remove(&SandboxFeature::PersonalDataHidden);
+    }
 
     let mut degraded = degraded(
         report,
         boundary,
         kind,
-        &personal,
+        !personal.is_empty() || mounts_unknown,
         &features,
         principal_separation,
         egress_control,
@@ -167,7 +178,7 @@ fn degraded(
     report: &EnvReport,
     boundary: MachineBoundary,
     kind: PostureKind,
-    personal: &[PathBuf],
+    personal_data: bool,
     features: &BTreeSet<SandboxFeature>,
     separation: PrincipalSeparation,
     egress: EgressControl,
@@ -201,7 +212,7 @@ fn degraded(
         }
     }
     if kind == PostureKind::Personal
-        && !personal.is_empty()
+        && personal_data
         && !features.contains(&SandboxFeature::PersonalDataHidden)
     {
         out.push(reason("personal_data_unhidden", None));
