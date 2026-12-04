@@ -99,8 +99,8 @@ offline against the original serial logs; **a full GCP re-run that goes green in
 the final scripts is still outstanding.**
 
 Per-item acceptance results and artifact identities are in the
-[Developer Preview installation guide](./docs/development/installable-preview.md#已验证构建) and
-[Daily Driver Candidate E2E](./docs/development/daily-driver-e2e.md#已验证运行).
+[Developer Preview installation guide](./docs/legacy/desktop-v0.1/development/installable-preview.md#已验证构建) and
+[Daily Driver Candidate E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md#已验证运行).
 
 ---
 
@@ -297,7 +297,7 @@ cargo run --locked --bin andromeda -- migration scan \
   --output migration.json
 ```
 
-See the [Migration Manifest v1 guide](./docs/development/migration-manifest.md) for the privacy,
+See the [Migration Manifest v1 guide](./docs/legacy/desktop-v0.1/development/migration-manifest.md) for the privacy,
 symlink, traversal-budget, import, cloud-drive, and P2V boundaries.
 
 ### Create a task with an explicitly granted scope
@@ -781,7 +781,7 @@ sudo env ANDROMEDA_SOURCE_REVISION="$(git rev-parse HEAD)" os/scripts/test-gcp-n
 GCP provisioning, evidence retrieval, and **guaranteed instance deletion** are handled by the
 in-repo wrapper `os/scripts/gcp-run-e2e.sh`, which creates a single labeled instance with
 `--max-run-duration` and deletes it from an EXIT trap. See
-[Daily Driver Candidate E2E](./docs/development/daily-driver-e2e.md).
+[Daily Driver Candidate E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md).
 
 Upstream contracts are listed in [`os/README.md`](./os/README.md).
 
@@ -825,10 +825,10 @@ report by itself grants no support tier.** Shipping products additionally requir
 signatures and CI evidence verification.
 
 Detailed rules are in
-[hardware, driver, and migration research](./docs/research/hardware-drivers-and-migration.md),
-[hardware enablement engineering](./docs/development/hardware-enablement.md),
-[HCM development notes](./docs/development/hardware-compatibility.md), and the
-[physical hardware certification test plan](./docs/development/hardware-certification-test-plan.md).
+[hardware, driver, and migration research](./docs/legacy/desktop-v0.1/research/hardware-drivers-and-migration.md),
+[hardware enablement engineering](./docs/legacy/desktop-v0.1/development/hardware-enablement.md),
+[HCM development notes](./docs/legacy/desktop-v0.1/development/hardware-compatibility.md), and the
+[physical hardware certification test plan](./docs/legacy/desktop-v0.1/development/hardware-certification-test-plan.md).
 
 ---
 
@@ -870,7 +870,7 @@ Detailed rules are in
 - `andromeda hardware check` authenticates a manifest only when `--trusted-keys` is passed;
   without it the manifest's declared tier is self-asserted. Gating `--require-tier
   supported|certified` on an unverified check is refused outright — see
-  [docs/development/hardware-compatibility.md](./docs/development/hardware-compatibility.md);
+  [docs/development/hardware-compatibility.md](./docs/legacy/desktop-v0.1/development/hardware-compatibility.md);
 - there is no real tool executor, so the API must not be exposed to untrusted networks;
 - the following are **not implemented**, and no integration may imply otherwise: model
   invocation and planner, bubblewrap/SELinux/microVM executor, credential broker, confirmation
@@ -921,7 +921,7 @@ Near-term engineering order:
 7. A separate M1/M2 Asahi Preview.
 
 Full phases, SLOs, and the first 12-week plan are in the
-[product development plan](./docs/product-development-plan.md).
+[product development plan](./docs/legacy/desktop-v0.1/product-development-plan.md).
 
 ---
 
@@ -930,27 +930,27 @@ Full phases, SLOs, and the first 12-week plan are in the
 **Overview**
 
 - [Documentation overview](./docs/README.md)
-- [PC/macOS OS landscape and Andromeda architecture](./docs/os-landscape-and-andromeda-architecture.md)
-- [Product development plan](./docs/product-development-plan.md)
+- [PC/macOS OS landscape and Andromeda architecture](./docs/legacy/desktop-v0.1/os-landscape-and-andromeda-architecture.md)
+- [Product development plan](./docs/legacy/desktop-v0.1/product-development-plan.md)
 
 **Development**
 
 - [Developer getting started](./docs/development/getting-started.md)
 - [Task control plane](./docs/development/task-control-plane.md)
-- [Developer Preview installation and acceptance](./docs/development/installable-preview.md)
-- [Daily Driver Candidate and GCP E2E](./docs/development/daily-driver-e2e.md)
-- [Hardware Compatibility Manifest](./docs/development/hardware-compatibility.md)
-- [Migration Manifest v1 and read-only scanner](./docs/development/migration-manifest.md)
-- [Hardware enablement and the automated matrix](./docs/development/hardware-enablement.md)
-- [Physical hardware certification test plan](./docs/development/hardware-certification-test-plan.md)
+- [Developer Preview installation and acceptance](./docs/legacy/desktop-v0.1/development/installable-preview.md)
+- [Daily Driver Candidate and GCP E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md)
+- [Hardware Compatibility Manifest](./docs/legacy/desktop-v0.1/development/hardware-compatibility.md)
+- [Migration Manifest v1 and read-only scanner](./docs/legacy/desktop-v0.1/development/migration-manifest.md)
+- [Hardware enablement and the automated matrix](./docs/legacy/desktop-v0.1/development/hardware-enablement.md)
+- [Physical hardware certification test plan](./docs/legacy/desktop-v0.1/development/hardware-certification-test-plan.md)
 
 **Research**
 
-- [Windows gaming, Office, and file formats](./docs/research/windows-gaming-office-formats.md)
-- [PC/Mac hardware, drivers, and migration](./docs/research/hardware-drivers-and-migration.md)
+- [Windows gaming, Office, and file formats](./docs/legacy/desktop-v0.1/research/windows-gaming-office-formats.md)
+- [PC/Mac hardware, drivers, and migration](./docs/legacy/desktop-v0.1/research/hardware-drivers-and-migration.md)
 - [Reliable updates, isolation, and AI agents](./docs/research/reliability-update-ai-agent.md)
-- [Desktop platform and distribution engineering](./docs/research/desktop-platform-and-distribution.md)
-- [Open-source component adoption matrix](./docs/research/open-source-adoption-matrix.md)
+- [Desktop platform and distribution engineering](./docs/legacy/desktop-v0.1/research/desktop-platform-and-distribution.md)
+- [Open-source component adoption matrix](./docs/legacy/desktop-v0.1/research/open-source-adoption-matrix.md)
 
 **Decisions and reviews**
 

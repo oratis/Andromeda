@@ -14,42 +14,42 @@ Andromeda 的目标是探索一个以 AI agent 为核心、覆盖尽可能广泛
 - [改版路线图](./v0.2/04-roadmap.md)
 - [开发文档：模块拆分、共享约定与交接](./v0.2/dev/README.md)
 
-以下各节是 v0.1 的文档，在改版决策确认前保持原样。
+以下各节列出 v0.1 文档。[桌面路线归档索引](./legacy/desktop-v0.1/README.md)提供原路径与归档位置的对照。
 
 ## 调研
 
-- [PC 与 macOS 操作系统全景及 Andromeda 架构建议](./os-landscape-and-andromeda-architecture.md)
-- [Windows 游戏、Office 与文件格式兼容](./research/windows-gaming-office-formats.md)
-- [PC/Mac 硬件、驱动与迁移](./research/hardware-drivers-and-migration.md)
+- [PC 与 macOS 操作系统全景及 Andromeda 架构建议](./legacy/desktop-v0.1/os-landscape-and-andromeda-architecture.md)
+- [Windows 游戏、Office 与文件格式兼容](./legacy/desktop-v0.1/research/windows-gaming-office-formats.md)
+- [PC/Mac 硬件、驱动与迁移](./legacy/desktop-v0.1/research/hardware-drivers-and-migration.md)
 - [可靠更新、隔离与 AI Agent](./research/reliability-update-ai-agent.md)
-- [桌面平台与发行工程](./research/desktop-platform-and-distribution.md)
-- [开源组件采用矩阵](./research/open-source-adoption-matrix.md)
+- [桌面平台与发行工程](./legacy/desktop-v0.1/research/desktop-platform-and-distribution.md)
+- [开源组件采用矩阵](./legacy/desktop-v0.1/research/open-source-adoption-matrix.md)
 
 ## 产品
 
-- [Andromeda 产品开发计划](./product-development-plan.md)
+- [Andromeda 产品开发计划](./legacy/desktop-v0.1/product-development-plan.md)
 - [专题研究索引与研究方法](./research/README.md)
 
 ## 规格
 
 - [Andromeda 威胁模型 v0](./andromeda-threat-model.md)
-- [Migration Manifest v1 与只读迁移扫描器](./development/migration-manifest.md)
+- [Migration Manifest v1 与只读迁移扫描器](./legacy/desktop-v0.1/development/migration-manifest.md)
 
 ## 评审
 
 - [系统评审总览](./reviews/README.md)
-- [当前实施缺口总审计（2026-08-05）](./development/implementation-gap-review-2026-08-05.md)
+- [当前实施缺口总审计（2026-08-05）](./legacy/desktop-v0.1/development/implementation-gap-review-2026-08-05.md)
 
 ## 开发
 
 - [开发者入门](./development/getting-started.md)
-- [Developer Preview 安装与验收](./development/installable-preview.md)
-- [在 Windows Hyper-V 上部署 Developer Preview](./development/hyper-v-deployment.md)
-- [日用消费版候选与 GCP 端到端验收](./development/daily-driver-e2e.md)
+- [Developer Preview 安装与验收](./legacy/desktop-v0.1/development/installable-preview.md)
+- [在 Windows Hyper-V 上部署 Developer Preview](./legacy/desktop-v0.1/development/hyper-v-deployment.md)
+- [日用消费版候选与 GCP 端到端验收](./legacy/desktop-v0.1/development/daily-driver-e2e.md)
 - [任务控制面](./development/task-control-plane.md)
-- [Hardware Compatibility Manifest](./development/hardware-compatibility.md)
-- [硬件普适性工程与自动矩阵](./development/hardware-enablement.md)
-- [实体硬件认证测试计划](./development/hardware-certification-test-plan.md)
+- [Hardware Compatibility Manifest](./legacy/desktop-v0.1/development/hardware-compatibility.md)
+- [硬件普适性工程与自动矩阵](./legacy/desktop-v0.1/development/hardware-enablement.md)
+- [实体硬件认证测试计划](./legacy/desktop-v0.1/development/hardware-certification-test-plan.md)
 
 ## 文档约定
 

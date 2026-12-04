@@ -30,7 +30,7 @@
 
 | 维度 | 现状 | 出处 |
 |---|---|---|
-| 产品定义 | “面向 PC 与 Mac 硬件的 AI 原生桌面操作系统”，要保留 Windows 的游戏、Office、文件兼容，达到 macOS 的可靠性 | [`README.md`](../../README.md)、[产品开发计划](../product-development-plan.md) §1 |
+| 产品定义 | “面向 PC 与 Mac 硬件的 AI 原生桌面操作系统”，要保留 Windows 的游戏、Office、文件兼容，达到 macOS 的可靠性 | [`README.md`](../../README.md)、[产品开发计划](../legacy/desktop-v0.1/product-development-plan.md) §1 |
 | 系统基座 | Fedora bootc 44 + KDE Plasma 6 + SDDM；镜像内含 LibreOffice、Firefox、Flatpak/Discover、打印扫描、蓝牙、全套 GPU/无线固件、游戏基础包（gamescope、mangohud、i686 图形库）、中文输入法 | [`os/Containerfile`](../../os/Containerfile) |
 | 交付形态 | 仅 x86-64 UEFI 离线安装 ISO（记录的 ISO 约 3.8 GiB）；没有容器形态，没有 arm64 | [`README.md`](../../README.md) “Verified evidence”、[`release-beta.yml`](../../.github/workflows/release-beta.yml) |
 | 验收用规格 | 安装验收 VM 为 4 vCPU / 8 GiB 内存 / 64 GiB 磁盘；示例 HCM 要求内存 ≥ 8 GiB | [`os/scripts/test-install.sh`](../../os/scripts/test-install.sh) 第 131、149–150 行；[`examples/hcm/developer-x86_64-pc.json`](../../examples/hcm/developer-x86_64-pc.json) |
@@ -69,7 +69,7 @@
 | S2 | **capability 自签发。** 验签机制有了，但没有签发方，镜像运行在 `unsigned_allowed` | README “capabilities are still self-issued” |
 | S3 | **隔离与确认都是调用方自报。** `--isolation` 是策略模拟；L3 确认只证明“有人断言确认过” | [任务控制面](../development/task-control-plane.md) “L3 确认的 v0 边界” |
 | S4 | **没有主体身份。** 单一共享令牌，无法区分调用方，不能作为策略的 `subject` | 同上，“明确未实现” |
-| S5 | **范围过宽。** 一份计划同时覆盖游戏、Office、Windows 虚拟机、双平台迁移、实体硬件认证、Mac 裸机、AI 运行时，列了 17 份待写规格，只交付了 4 份 | [实施缺口审计](../development/implementation-gap-review-2026-08-05.md) |
+| S5 | **范围过宽。** 一份计划同时覆盖游戏、Office、Windows 虚拟机、双平台迁移、实体硬件认证、Mac 裸机、AI 运行时，列了 17 份待写规格，只交付了 4 份 | [实施缺口审计](../legacy/desktop-v0.1/development/implementation-gap-review-2026-08-05.md) |
 | S6 | **停滞与供应链老化。** 3.5 个月无提交；CI 没有 `cargo audit` / `cargo deny`；`fedora-bootc:44` 是未按 digest 固定的滚动标签，Renovate 是否安装仓库自己都无法证明 | `.github/workflows/`、[`os/Containerfile`](../../os/Containerfile) 注释 |
 
 S1–S4 是既有评审反复指出、且明确留给“executor 落地前”的问题。v0.2 要引入真实执行（LISA 的 bash、

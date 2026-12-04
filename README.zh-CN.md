@@ -90,8 +90,8 @@
 **用最终版脚本一次性跑绿的完整 GCP 复跑仍在待办中。**
 
 逐项验收结果与产物标识见
-[Developer Preview 安装指南](./docs/development/installable-preview.md#已验证构建)与
-[Daily Driver Candidate E2E](./docs/development/daily-driver-e2e.md#已验证运行)。
+[Developer Preview 安装指南](./docs/legacy/desktop-v0.1/development/installable-preview.md#已验证构建)与
+[Daily Driver Candidate E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md#已验证运行)。
 
 ---
 
@@ -284,7 +284,7 @@ cargo run --locked --bin andromeda -- migration scan \
 ```
 
 隐私、符号链接、遍历预算、导入、云盘和 P2V 边界见
-[Migration Manifest v1 指南](./docs/development/migration-manifest.md)。
+[Migration Manifest v1 指南](./docs/legacy/desktop-v0.1/development/migration-manifest.md)。
 
 ### 创建一个显式授权的检查任务
 
@@ -718,7 +718,7 @@ sudo env ANDROMEDA_SOURCE_REVISION="$(git rev-parse HEAD)" os/scripts/test-gcp-n
 
 GCP 开机、证据回收和**保证删除实例**由仓库内的 `os/scripts/gcp-run-e2e.sh` 负责：它只创建一个
 带标签的实例，设置 `--max-run-duration`，并在 EXIT trap 中删除。详见
-[Daily Driver Candidate E2E](./docs/development/daily-driver-e2e.md)。
+[Daily Driver Candidate E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md)。
 
 上游契约见 [`os/README.md`](./os/README.md)。
 
@@ -759,10 +759,10 @@ HCM 是一份声明 selector、requirements、kernel channel、artifacts 与 evi
 并在 `missing` 中列出具体原因。**硬件报告本身不授予任何支持等级。**
 正式产品还需要 HCM 签名与 CI evidence 验证。
 
-详细规则见[硬件、驱动与迁移研究](./docs/research/hardware-drivers-and-migration.md)、
-[硬件普适性工程](./docs/development/hardware-enablement.md)、
-[HCM 开发说明](./docs/development/hardware-compatibility.md)和
-[实体硬件认证测试计划](./docs/development/hardware-certification-test-plan.md)。
+详细规则见[硬件、驱动与迁移研究](./docs/legacy/desktop-v0.1/research/hardware-drivers-and-migration.md)、
+[硬件普适性工程](./docs/legacy/desktop-v0.1/development/hardware-enablement.md)、
+[HCM 开发说明](./docs/legacy/desktop-v0.1/development/hardware-compatibility.md)和
+[实体硬件认证测试计划](./docs/legacy/desktop-v0.1/development/hardware-certification-test-plan.md)。
 
 ---
 
@@ -800,7 +800,7 @@ HCM 是一份声明 selector、requirements、kernel channel、artifacts 与 evi
 - 证据由执行方自己记录，**没有独立 verifier**；
 - `andromeda hardware check` 只有在传入 `--trusted-keys` 时才认证清单；不传时清单的
   `tier` 是自我声明的。用未认证的检查去门控 `--require-tier supported|certified` 会被直接拒绝，
-  见 [docs/development/hardware-compatibility.md](./docs/development/hardware-compatibility.md)；
+  见 [docs/development/hardware-compatibility.md](./docs/legacy/desktop-v0.1/development/hardware-compatibility.md)；
 - 当前没有真实 tool executor，不应把 API 暴露到不可信网络；
 - 以下均**未实现**，任何集成都不得暗示其存在：模型调用与 planner、
   bubblewrap/SELinux/microVM executor、credential broker、确认代理、
@@ -848,7 +848,7 @@ cargo fmt --all -- --check && cargo test --workspace --locked && cargo clippy --
 6. 可暂停恢复的 Windows/macOS 迁移 importer（只读 inventory v1 已实现）；
 7. M1/M2 Asahi 独立 Preview。
 
-完整阶段、SLO 和前 12 周计划见[产品开发计划](./docs/product-development-plan.md)。
+完整阶段、SLO 和前 12 周计划见[产品开发计划](./docs/legacy/desktop-v0.1/product-development-plan.md)。
 
 ---
 
@@ -857,27 +857,27 @@ cargo fmt --all -- --check && cargo test --workspace --locked && cargo clippy --
 **总览**
 
 - [文档总览](./docs/README.md)
-- [PC/macOS 操作系统全景与 Andromeda 架构建议](./docs/os-landscape-and-andromeda-architecture.md)
-- [产品开发计划](./docs/product-development-plan.md)
+- [PC/macOS 操作系统全景与 Andromeda 架构建议](./docs/legacy/desktop-v0.1/os-landscape-and-andromeda-architecture.md)
+- [产品开发计划](./docs/legacy/desktop-v0.1/product-development-plan.md)
 
 **开发**
 
 - [开发者入门](./docs/development/getting-started.md)
 - [任务控制面](./docs/development/task-control-plane.md)
-- [Developer Preview 安装与验收](./docs/development/installable-preview.md)
-- [Daily Driver Candidate 与 GCP E2E](./docs/development/daily-driver-e2e.md)
-- [Hardware Compatibility Manifest](./docs/development/hardware-compatibility.md)
-- [Migration Manifest v1 与只读迁移扫描器](./docs/development/migration-manifest.md)
-- [硬件普适性工程与自动矩阵](./docs/development/hardware-enablement.md)
-- [实体硬件认证测试计划](./docs/development/hardware-certification-test-plan.md)
+- [Developer Preview 安装与验收](./docs/legacy/desktop-v0.1/development/installable-preview.md)
+- [Daily Driver Candidate 与 GCP E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md)
+- [Hardware Compatibility Manifest](./docs/legacy/desktop-v0.1/development/hardware-compatibility.md)
+- [Migration Manifest v1 与只读迁移扫描器](./docs/legacy/desktop-v0.1/development/migration-manifest.md)
+- [硬件普适性工程与自动矩阵](./docs/legacy/desktop-v0.1/development/hardware-enablement.md)
+- [实体硬件认证测试计划](./docs/legacy/desktop-v0.1/development/hardware-certification-test-plan.md)
 
 **研究**
 
-- [Windows 游戏、Office 与文件格式兼容](./docs/research/windows-gaming-office-formats.md)
-- [PC/Mac 硬件、驱动与迁移](./docs/research/hardware-drivers-and-migration.md)
+- [Windows 游戏、Office 与文件格式兼容](./docs/legacy/desktop-v0.1/research/windows-gaming-office-formats.md)
+- [PC/Mac 硬件、驱动与迁移](./docs/legacy/desktop-v0.1/research/hardware-drivers-and-migration.md)
 - [可靠更新、隔离与 AI Agent](./docs/research/reliability-update-ai-agent.md)
-- [桌面平台与发行工程](./docs/research/desktop-platform-and-distribution.md)
-- [开源组件采用矩阵](./docs/research/open-source-adoption-matrix.md)
+- [桌面平台与发行工程](./docs/legacy/desktop-v0.1/research/desktop-platform-and-distribution.md)
+- [开源组件采用矩阵](./docs/legacy/desktop-v0.1/research/open-source-adoption-matrix.md)
 
 **决策与评审**
 

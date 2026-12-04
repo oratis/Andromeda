@@ -43,7 +43,7 @@
 
 基础系统决策依据见：
 
-- [可靠更新、隔离与 AI Agent](./reliability-update-ai-agent.md)
+- [可靠更新、隔离与 AI Agent](../../../research/reliability-update-ai-agent.md)
 - [硬件、驱动与迁移](./hardware-drivers-and-migration.md)
 
 ### 2.2 桌面硬件与媒体

@@ -44,7 +44,7 @@
 到期 / max_uses / purpose / parent_intent，broker 签发、模型不可伪造、可衰减）、
 source-sink 污点跟踪、`read(secret) + network(send)` 组合需二次数据流授权、
 "MCP 是互操作层而非信任层"、"验证不能由执行模型自证"。
-[`research/desktop-platform-and-distribution.md`](../research/desktop-platform-and-distribution.md)
+[`research/desktop-platform-and-distribution.md`](../legacy/desktop-v0.1/research/desktop-platform-and-distribution.md)
 §5.3/§5.5 关于"什么绝不能进 KWin 进程"与 libei 输入约束同样到位。
 
 §10 的"必须由 OS 提供、不能留给 agent 框架的能力"清单，是本项目真正回答
@@ -104,7 +104,7 @@ source-sink 污点跟踪、`read(secret) + network(send)` 组合需二次数据�
 
 ### 1.5 缺失的地基规格
 
-[`product-development-plan.md`](../product-development-plan.md) §13 列为第 1、2 项的
+[`product-development-plan.md`](../legacy/desktop-v0.1/product-development-plan.md) §13 列为第 1、2 项的
 `andromeda-threat-model.md` 与 `agent-runtime-spec.md` **至今不存在**。所有 AI 原生
 声称都压在这两份未写的规格上。
 
@@ -146,7 +146,7 @@ Volume Merkle 封印、系统/数据卷分离，并直言 Andromeda 缺 Apple �
 
 ### 2.4 Mac 硬件策略 —— 清醒，但完全受制于上游
 
-[`research/hardware-drivers-and-migration.md`](../research/hardware-drivers-and-migration.md)
+[`research/hardware-drivers-and-migration.md`](../legacy/desktop-v0.1/research/hardware-drivers-and-migration.md)
 §4 对三条 Mac 路线的边界划得很准：无 T2 Intel Mac（白名单 Supported）、T2（仅
 Experimental，骑 `apple-bce`，Sonoma 固件后 suspend 坏）、Apple Silicon（M1/M2
 Developer Preview，**M3/M4 = Watch/不支持**因 Asahi 安装器尚无，M5 不得从 CPU 名推断）。
@@ -198,7 +198,7 @@ suspend、电池、固件覆盖，CI 里**从无实体硬件**。
 ### 3.4 未被设为门槛的玩家可见能力
 
 **HDR、VRR、高刷、MUX 混合显卡、延迟都不是 Tier 3 Certified 门槛**，只是
-[`development/hardware-certification-test-plan.md`](../development/hardware-certification-test-plan.md)
+[`development/hardware-certification-test-plan.md`](../legacy/desktop-v0.1/development/hardware-certification-test-plan.md)
 §7.5 的"能力声明"，而产品计划 §6.2 / §10.2 根本未列。对号称"Windows 级游戏"的产品，
 这些恰是玩家一眼能看出的差异。
 
