@@ -215,7 +215,7 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 | `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限） |
 | `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、`/etc/os-release` 的 `PRETTY_NAME` | 高 |
 
-实现：[`linux/kernel.rs`](../../../crates/andromeda-env/src/linux/kernel.rs)，同一文件给出 `OsInfo`（`osrelease`、架构、`/etc/os-release` 或 `/usr/lib/os-release` 的 `PRETTY_NAME`、`/proc/1/comm`）。读不到或取值不是 0/1 的开关一律为 `null`，不折算成 `false`；`/dev/kvm` 必须是字符设备 10:232，同名的普通文件不算。
+实现：[`linux/kernel.rs`](../../../crates/andromeda-env/src/linux/kernel.rs)，同一文件给出 `OsInfo`（`osrelease`、架构、`/etc/os-release` 或 `/usr/lib/os-release` 的 `PRETTY_NAME`、`/proc/1/comm`）。读不到或取值不是 0/1 的开关一律为 `null`，不折算成 `false`；`/dev/kvm` 必须是字符设备 10:232，同名的普通文件不算；Linux 采集器总会探测，所以 `kvm_present` 总是 `true` 或 `false`，`null` 只留给不探测的平台桩。
 
 #### 4.3.4 助手事实
 

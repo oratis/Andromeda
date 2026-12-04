@@ -25,14 +25,17 @@ fn flag(fs: &dyn HostFs, path: &str) -> Option<bool> {
 }
 
 /// `/dev/kvm` as character device 10:232. Presence only: nested
-/// virtualization or group permissions may still make it unusable.
+/// virtualization or group permissions may still make it unusable. Always
+/// `Some` here: this collector probes; `None` is for platforms that do not.
 #[must_use]
-pub fn kvm_present(fs: &dyn HostFs) -> bool {
-    fs.kind(Path::new("/dev/kvm"))
-        == Some(FileKind::CharDev {
-            major: 10,
-            minor: 232,
-        })
+pub fn kvm_present(fs: &dyn HostFs) -> Option<bool> {
+    Some(
+        fs.kind(Path::new("/dev/kvm"))
+            == Some(FileKind::CharDev {
+                major: 10,
+                minor: 232,
+            }),
+    )
 }
 
 /// Kernel features (T07 §4.3.3). The seccomp and `no_new_privs` values

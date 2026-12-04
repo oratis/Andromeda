@@ -41,7 +41,7 @@ fn a_debian_container_with_a_runtime_filter() {
                 unprivileged_userns_clone: Some(false),
                 apparmor_restrict: None,
             },
-            kvm_present: true,
+            kvm_present: Some(true),
         }
     );
     assert_eq!(
@@ -62,8 +62,8 @@ fn missing_files_are_unknown_not_false() {
     assert_eq!(found.seccomp_mode, None);
     assert_eq!(found.no_new_privs, None);
     assert_eq!(found.userns.max_user_namespaces, None);
-    // A regular file named /dev/kvm is not KVM.
-    assert!(!found.kvm_present);
+    // A regular file named /dev/kvm is not KVM, and Linux always probes.
+    assert_eq!(found.kvm_present, Some(false));
     let os = os_info(&tree.fs(), "aarch64");
     assert_eq!(
         (os.kernel_release, os.distro, os.pid1_comm),
