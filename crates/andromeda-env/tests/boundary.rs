@@ -89,6 +89,38 @@ fn files_not_owned_by_root_are_not_evidence() {
     assert_eq!(signals(&fs, &ctx), Vec::new());
 }
 
+#[test]
+fn only_root_owned_markers_count() {
+    // A user could plant a marker wherever it can write; next to it, a
+    // root-owned marker still counts and the planted one does not.
+    let tree = Tree::new()
+        .file("/.dockerenv", "")
+        .file("/run/.containerenv", "engine=\"podman\"\n")
+        .dir("/var/run/secrets/kubernetes.io/serviceaccount");
+    let fs = tree
+        .fs()
+        .with_owner_at("/.dockerenv", 1000)
+        .with_owner_at("/var/run/secrets/kubernetes.io/serviceaccount", 1000);
+    let ctx = BoundaryContext {
+        arch: "x86_64",
+        host_channel_vsock: false,
+    };
+    let ids: Vec<String> = signals(&fs, &ctx).into_iter().map(|s| s.id).collect();
+    assert_eq!(ids, ["containerenv"]);
+
+    // Planted markers alone prove nothing.
+    let planted = Tree::new()
+        .file("/.dockerenv", "")
+        .dir("/var/run/secrets/kubernetes.io/serviceaccount");
+    let fs = planted
+        .fs()
+        .with_owner_at("/.dockerenv", 1000)
+        .with_owner_at("/var/run/secrets/kubernetes.io/serviceaccount", 1000);
+    let found = signals(&fs, &ctx);
+    assert_eq!(found, Vec::new());
+    assert_eq!(decide(&found, "x86_64"), MachineBoundary::Unknown);
+}
+
 fn kvm_dmi(tree: Tree) -> Tree {
     tree.file("/sys/class/dmi/id/sys_vendor", "QEMU\n")
         .file(

@@ -71,7 +71,7 @@ fn container_signals(fs: &dyn HostFs, pid1: Option<&str>, out: &mut Vec<Signal>)
             out.push(container("userns_mapped", &normalized, Medium));
         }
     }
-    if let Ok(text) = fs.read(Path::new("/proc/self/mountinfo"), MAX_READ_BYTES * 16) {
+    if let Ok(text) = fs.read(Path::new("/proc/self/mountinfo"), mountinfo::MAX_BYTES) {
         let (entries, _) = mountinfo::parse(&text);
         if let Some(root) = entries
             .iter()

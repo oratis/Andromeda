@@ -3,6 +3,12 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+/// Read limit for `/proc/self/mountinfo`, far above an ordinary probed
+/// file: overlay lines carry every layer path, and a host that runs many
+/// containers lists all their mounts. A larger table is a read error, never
+/// a silently truncated one.
+pub const MAX_BYTES: usize = 4 << 20;
+
 /// One mountinfo line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
