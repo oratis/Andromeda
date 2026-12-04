@@ -4,7 +4,7 @@
 
 基础全景：
 
-- [PC 与 macOS 操作系统全景及 Andromeda 架构建议](../os-landscape-and-andromeda-architecture.md)
+- [PC 与 macOS 操作系统全景及 Andromeda 架构建议](../legacy/desktop-v0.1/os-landscape-and-andromeda-architecture.md)
 
 研究标准：
 
@@ -19,12 +19,12 @@
 
 专题：
 
-- [Windows 游戏、Office 与文件格式兼容](./windows-gaming-office-formats.md)
-- [PC/Mac 硬件、驱动与迁移](./hardware-drivers-and-migration.md)
+- [Windows 游戏、Office 与文件格式兼容](../legacy/desktop-v0.1/research/windows-gaming-office-formats.md)
+- [PC/Mac 硬件、驱动与迁移](../legacy/desktop-v0.1/research/hardware-drivers-and-migration.md)
 - [可靠更新、隔离与 AI Agent](./reliability-update-ai-agent.md)
-- [桌面平台与发行工程](./desktop-platform-and-distribution.md)
+- [桌面平台与发行工程](../legacy/desktop-v0.1/research/desktop-platform-and-distribution.md)
 
 研究综合：
 
-- [开源组件采用矩阵](./open-source-adoption-matrix.md)
-- [Andromeda 产品开发计划](../product-development-plan.md)
+- [开源组件采用矩阵](../legacy/desktop-v0.1/research/open-source-adoption-matrix.md)
+- [Andromeda 产品开发计划](../legacy/desktop-v0.1/product-development-plan.md)

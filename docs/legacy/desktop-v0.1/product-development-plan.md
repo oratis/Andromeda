@@ -965,11 +965,11 @@ VTSR 必须绑定版本化任务集、环境、成功断言和人工裁决规则
 
 ## 13. 必须建立的后续规格
 
-1. [`andromeda-threat-model.md`](./andromeda-threat-model.md) —— v0 已交付
+1. [`andromeda-threat-model.md`](../../andromeda-threat-model.md) —— v0 已交付
 2. `agent-runtime-spec.md`
-3. [`hardware-compatibility-manifest.schema.json`](../schemas/hardware-compatibility-manifest.schema.json) —— 已交付
+3. [`hardware-compatibility-manifest.schema.json`](../../../schemas/hardware-compatibility-manifest.schema.json) —— 已交付
 4. `compatibility-database.schema.json`
-5. [`migration-manifest.schema.json`](../schemas/migration-manifest.schema.json) —— v1 已交付；
+5. [`migration-manifest.schema.json`](../../../schemas/migration-manifest.schema.json) —— v1 已交付；
    只读扫描器见 [`migration-manifest.md`](./development/migration-manifest.md)，导入/恢复仍未交付
 6. `update-and-recovery-spec.md`
 7. `windows-workspace-spec.md`

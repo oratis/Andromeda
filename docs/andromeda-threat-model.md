@@ -1,6 +1,6 @@
 # Andromeda 威胁模型 v0
 
-> 状态：v0（对应[产品开发计划](./product-development-plan.md) §13 第 1 项、Stage 0 交付物"威胁模型 v0"）
+> 状态：v0（对应[产品开发计划](./legacy/desktop-v0.1/product-development-plan.md) §13 第 1 项、Stage 0 交付物"威胁模型 v0"）
 >
 > 日期：2026-08-02
 >
@@ -19,7 +19,7 @@
   先在 §4 找到对应边界，再在 §7 找到对应的验收要求。
 - **评审者**：§6 是当前**已知且未修**的攻击面清单，按可利用性排序。任何 PR 若扩大
   其中一条，必须显式说明。
-- **产品**：§8 把威胁映射到[产品开发计划](./product-development-plan.md) §9.3 的
+- **产品**：§8 把威胁映射到[产品开发计划](./legacy/desktop-v0.1/product-development-plan.md) §9.3 的
   发布阻断条件。
 
 **核心断言（全文的一句话）**：
@@ -390,11 +390,11 @@ fail-closed 拒绝都已实现，但**没有任何组件签发 capability**，�
    **不得混同**，不可逆动作必须标注原因。
 
 违反其一即不得合并。这条规则本身来自
-[产品开发计划](./product-development-plan.md) §7.3"不允许的降级"。
+[产品开发计划](./legacy/desktop-v0.1/product-development-plan.md) §7.3"不允许的降级"。
 
 ## 8. 与发布阻断条件的映射
 
-[产品开发计划](./product-development-plan.md) §9.3 的 AI 安全发布阻断条件，
+[产品开发计划](./legacy/desktop-v0.1/product-development-plan.md) §9.3 的 AI 安全发布阻断条件，
 逐条对应本文：
 
 | 发布阻断条件 | 本文对应 | 当前可否验证 |
@@ -445,7 +445,7 @@ fail-closed 拒绝都已实现，但**没有任何组件签发 capability**，�
 - [可靠更新、隔离与 AI Agent](./research/reliability-update-ai-agent.md) §7 —— capability、
   风险阶梯与提示注入控制的完整设计来源
 - [任务控制面](./development/task-control-plane.md) —— 当前强制点的实现说明
-- [HCM 开发说明](./development/hardware-compatibility.md) —— B5 的信任边界
+- [HCM 开发说明](./legacy/desktop-v0.1/development/hardware-compatibility.md) —— B5 的信任边界
 - [三大产品目标对齐评审](./reviews/ai-native-goals-review.md) —— §6 多数条目的发现出处
 - [安全评审](./reviews/security-review.md) —— §6.1 的原始复现（§6.4 的
   不可解析端口后缀绕过为本文首次记录）

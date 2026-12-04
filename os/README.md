@@ -93,7 +93,7 @@ sudo env ANDROMEDA_SOURCE_REVISION="$(git rev-parse HEAD)" \
 GCP provisioning, evidence retrieval, and guaranteed instance deletion are
 handled by the in-repo wrapper `os/scripts/gcp-run-e2e.sh`, which creates a
 single labeled instance with `--max-run-duration` and deletes it from an EXIT
-trap. See [the daily-driver E2E guide](../docs/development/daily-driver-e2e.md).
+trap. See [the daily-driver E2E guide](../docs/legacy/desktop-v0.1/development/daily-driver-e2e.md).
 
 ## Upstream contracts
 

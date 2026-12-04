@@ -47,6 +47,8 @@ jobs:
       # no `paths:` filter, so a change to os-e2e.yml alone still gets
       # checked. Deliberately NOT duplicated into os-e2e.yml.
       - run: os/scripts/test-ci-timeout-budget.sh
+      - name: Check documentation links
+        run: python3 tests/docs/check_links.py
       # Lint the shell harnesses outside the expensive os-e2e build job so a
       # script-only change gets shellcheck feedback here in seconds. Same file
       # set as os-e2e.yml's validate step, and deliberately kept in BOTH
