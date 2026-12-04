@@ -1,0 +1,199 @@
+# LISA built-in tools → Andromeda actions (T11 §4.6, machine-readable).
+#
+# `andromeda gate` translates every hooked tool call with this table, and the
+# G-E2 conformance tests generate their cases from it. The upgrade check
+# (T11 §6) requires a row for every tool in LISA's registry.
+#
+# translate: how the call becomes T01 actions (implemented in
+#            crates/andromeda-cli/src/gate/translate.rs):
+#   bash            simple command → Execute{argv}, else Execute{/bin/bash -lc}
+#   read_file       ReadFile{path = input[field]}
+#   inspect         Inspect{path = input[field], default: cwd}
+#   write_file      WriteFile{path = input[field]}
+#   apply_patch     one WriteFile/DeleteFile per patched file
+#   network_url     NetworkRequest{host, port} from the URL in input[field]
+#   network_fixed   NetworkRequest{host, port} given here
+#   takoapi         discover → takoapi.com:443, else the URL in input.url
+#   reason          Reason (no side effect the kernel can see)
+#   external_call   ExternalCall{service, operation} given here
+#   github          ExternalCall{github, read|publish} by input.action
+#   execute_program Execute{program} (tools that spawn programs natively)
+#   scheduled       list → Reason, else Execute{program}
+#   mcp_config      list → Inspect{$LISA_HOME/mcp.json}, else WriteFile{…}
+# warden:  LISA Warden category (src/warden/classify.ts), for G-E2
+# taint:   hook-side taint kind after an allow (T11 §4.10; applied by T11-8);
+#          "bash_network" = repository for git clone/fetch/pull, web otherwise
+#          when the command matches Warden's network heuristic
+# hook:    matched by the `minimal` hook profile
+# m1:      "deny" = refused locally in M1 with deny_rule lisa_unconfined_spawn
+#          (the tool spawns programs as `lisa`, outside the executor, F11)
+schema = 1
+
+[[tool]]
+names = ["bash"]
+translate = "bash"
+warden = "exec"
+taint = "bash_network"
+hook = true
+
+[[tool]]
+names = ["read"]
+translate = "read_file"
+field = "path"
+warden = "read"
+
+[[tool]]
+names = ["ls"]
+translate = "inspect"
+field = "path"
+warden = "read"
+
+[[tool]]
+names = ["grep"]
+translate = "inspect"
+field = "path"
+warden = "read"
+
+[[tool]]
+names = ["write", "edit"]
+translate = "write_file"
+field = "path"
+warden = "write"
+
+[[tool]]
+names = ["apply_patch"]
+translate = "apply_patch"
+field = "patch"
+warden = "write"
+
+[[tool]]
+names = ["web_fetch"]
+translate = "network_url"
+field = "url"
+warden = "read"
+taint = "web"
+
+[[tool]]
+names = ["web_search"]
+translate = "network_fixed"
+host = "html.duckduckgo.com"
+port = 443
+warden = "read"
+taint = "web"
+
+[[tool]]
+names = ["kb_ingest"]
+translate = "network_url"
+field = "url"
+warden = "self"
+taint = "web"
+
+[[tool]]
+names = ["takoapi"]
+translate = "takoapi"
+warden = "read"
+taint = "unknown"
+
+[[tool]]
+names = ["task"]
+translate = "reason"
+warden = "exec"
+taint = "unknown"
+hook = true
+
+[[tool]]
+names = ["github"]
+translate = "github"
+warden = "read"
+taint = "repository"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["pr_status", "review_diff"]
+translate = "execute_program"
+program = "gh"
+warden = "read"
+taint = "repository"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["repo_digest"]
+translate = "execute_program"
+program = "git"
+warden = "read"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["github_link"]
+translate = "execute_program"
+program = "gh"
+warden = "read"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["npm_info"]
+translate = "execute_program"
+program = "npm"
+warden = "read"
+taint = "web"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["run_checks", "redeploy", "dispatch_agent", "run_on_plan", "compare_agents", "signal_agent"]
+translate = "execute_program"
+program = "lisa-native-spawn"
+warden = "exec"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["scheduled_dispatch"]
+translate = "scheduled"
+program = "lisa-native-spawn"
+warden = "exec"
+hook = true
+m1 = "deny"
+
+[[tool]]
+names = ["dispatch_status", "inspect_agent", "agent_recap"]
+translate = "reason"
+warden = "read"
+taint = "unknown"
+
+[[tool]]
+names = ["mcp"]
+translate = "mcp_config"
+warden = "write"
+hook = true
+
+[[tool]]
+names = ["memory", "skill_manage"]
+translate = "reason"
+warden = "self"
+
+[[tool]]
+names = ["soul_patch", "soul_journal", "soul_feel", "soul_object", "desire_progress_log", "desire_revise", "desire_close", "set_mood", "room_decorate", "kb_add", "kb_write", "task_cancel", "speak"]
+translate = "reason"
+warden = "self"
+
+[[tool]]
+names = ["memory_search", "soul_read", "soul_history", "soul_diff", "kb_search", "kb_read", "kb_list", "kb_links", "task_list", "list_agents", "advise_now", "provenance"]
+translate = "reason"
+warden = "read"
+
+[[tool]]
+names = ["social_compose", "task_create", "task_update", "watch_create"]
+translate = "reason"
+warden = "draft"
+
+[[tool]]
+names = ["transcribe"]
+translate = "read_file"
+field = "path"
+warden = "read"
+taint = "file"

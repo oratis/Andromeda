@@ -293,7 +293,9 @@ fn allow_is_the_only_way_to_exit_0() {
     assert_eq!(body["tool"], "bash");
     assert_eq!(body["summary"], "bash: cargo test");
     assert_eq!(body["input_digest"].as_str().unwrap().len(), 64);
-    assert_eq!(body["actions"][0]["kind"], "external_call");
+    assert_eq!(body["actions"][0]["kind"], "execute");
+    assert_eq!(body["actions"][0]["program"], "cargo");
+    assert_eq!(body["actions"][0]["args"], json!(["test"]));
 }
 
 #[test]
@@ -569,7 +571,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
@@ -593,7 +595,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
     let server = serve(script(vec![allow()]));
     let web = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "web"),
     ];
@@ -1009,4 +1011,46 @@ fn other_terminating_signals_block() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(2), "SIG{signal}");
     }
+}
+
+/// M1 refusal of tools that spawn programs as `lisa` (T11 F11).
+#[test]
+fn native_spawn_tools_are_refused_before_the_kernel_is_asked() {
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "run_checks"),
+        ("TOOL_INPUT", "{}"),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("DENIED (deny_rule: lisa_unconfined_spawn)"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(server.seen.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn translate_prints_the_actions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+        .args([
+            "gate",
+            "translate",
+            "--tool",
+            "bash",
+            "--input",
+            "{\"command\":\"cargo test\"}",
+            "--cwd",
+        ])
+        .arg(&cwd)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(actions[0]["program"], "cargo");
+    assert_eq!(actions[0]["cwd"], json!(cwd));
 }

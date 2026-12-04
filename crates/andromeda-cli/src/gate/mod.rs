@@ -19,7 +19,7 @@ mod guard;
 pub(crate) mod hook;
 mod translate;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use std::io::Write as _;
@@ -60,6 +60,16 @@ pub(crate) enum GateCommand {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Print the actions a tool call maps to (the G-E2 conformance tests).
+    Translate {
+        #[arg(long)]
+        tool: String,
+        /// The tool input as JSON.
+        #[arg(long, default_value = "{}")]
+        input: String,
+        #[arg(long)]
+        cwd: PathBuf,
+    },
 }
 
 const TIMEOUT: &str = "[andromeda] TIMEOUT — policy decision did not complete. Not executed.";
@@ -83,6 +93,7 @@ pub(crate) fn run(command: GateCommand, socket: &Path) -> ! {
             on_signal: "",
             on_panic: "",
         },
+        GateCommand::Translate { tool, input, cwd } => translate_command(tool, input, cwd),
     };
     if let Err(error) = guard::install(policy) {
         finish(policy.code, &format!("{PANIC} ({error})"));
@@ -120,6 +131,25 @@ pub(crate) fn run(command: GateCommand, socket: &Path) -> ! {
         GateCommand::Post { session } => post(&client, &env, session.as_deref(), redacted),
         GateCommand::Prompt { session } => prompt(&client, &env, session.as_deref()),
         GateCommand::End { session } => end(&client, &env, session.as_deref()),
+        GateCommand::Translate { .. } => unreachable!("handled before the guard"),
+    }
+}
+
+/// `gate translate`: prints the actions as JSON, or the local refusal on
+/// stderr with exit 2.
+fn translate_command(tool: &str, input: &str, cwd: &std::path::Path) -> ! {
+    let input: Value = serde_json::from_str(input)
+        .unwrap_or_else(|error| finish(2, &format!("--input is not JSON: {error}")));
+    let cwd = hook::canon(cwd).unwrap_or_else(|reason| finish(2, &reason));
+    match translate::actions(tool, &input, &cwd) {
+        Ok(actions) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&actions).expect("actions serialize")
+            );
+            std::process::exit(0)
+        }
+        Err((code, message)) => finish(2, &denied(&code, &message)),
     }
 }
 

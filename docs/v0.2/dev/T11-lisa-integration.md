@@ -426,6 +426,15 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12），内核以 `deny_rule` 拒绝并审计；T02 落地前 gate 本地拒绝，文案同 DENIED，代码 `deny_rule: lisa_unconfined_spawn`。
 `tool-map.toml` 是本表的机器可读版本；gate 的翻译函数与一致性测试（§8）都从它生成用例。
 
+现状（T11-7，[`tool-map.toml`](../../../integrations/lisa/tool-map.toml)、[`gate/translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs)）：每行给 `names`、`translate`（翻译器种类）、
+可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
+补充的实现规则：输入里的路径先相对 cwd 解析、词法折叠 `.`/`..`，再按 `canon` 解析符号链接并折叠工作区别名，策略看到的是写入真正到达的路径；
+路径字段不是字符串、URL 不是 http(s)、补丁里没有文件头等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时读输入的 `timeout`（毫秒，字段名**待核实**）；
+`apply_patch` 按 `*** Add File:`、`*** Update File:`、`*** Delete File:`、`*** Move to:` 文件头取路径（LISA 实际接受的补丁格式**待核实**，T11-14）；
+M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`），只用于一致性测试，`pre` 在翻译前就拒绝；
+第三方 `mcp__<server>__<t>` 的操作名按工具名的动词粗分为 `read`/`write`（与 Warden 的名称推断是否一致**待核实**，T11-14）；`mcp__andromeda__andromeda_exec`
+按 T09 §4.5.1 的公式生成 `Execute`，其余 `andromeda` 工具为 `Reason`。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
+
 ### 4.7 会话生命周期映射
 
 | LISA 表面 | 钩子 | Andromeda 会话的确定 | `SessionOrigin` | 初始污点 | 关闭 |
