@@ -25,10 +25,10 @@ name = "andromeda-cli"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-daemon",
  "andromeda-env",
  "andromeda-policy",
  "andromeda-runtime",
- "andromeda-taskd",
  "axum",
  "chrono",
  "clap",
@@ -47,6 +47,28 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "andromeda-daemon"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "andromeda-policy",
+ "andromeda-runtime",
+ "axum",
+ "chrono",
+ "clap",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -81,28 +103,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "andromeda-taskd"
-version = "0.1.0"
-dependencies = [
- "andromeda-core",
- "andromeda-policy",
- "andromeda-runtime",
- "axum",
- "chrono",
- "clap",
- "http-body-util",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

@@ -22,7 +22,7 @@
 //! This module is that place. The constants below define the protection the
 //! token directory and file must have, [`ensure_private`] asserts it at
 //! startup, and `unit_matches_token_constants` (in `crate::tests`) asserts that
-//! the shipped `andromeda-taskd.service` agrees with them. The unit declares a
+//! the shipped `andromedad.service` agrees with them. The unit declares a
 //! `RuntimeDirectory=`; it never states an owner, and nothing else in the tree
 //! creates the directory.
 //!
@@ -89,7 +89,7 @@ pub const SYSTEM_TOKEN_PATH: &str = "/run/andromeda-taskd/token";
 pub enum AuthError {
     #[error(
         "token directory {} does not exist; systemd creates it from RuntimeDirectory=, so \
-         either start taskd through andromeda-taskd.service or create the directory yourself \
+         either start taskd through andromedad.service or create the directory yourself \
          with mode {:04o}",
         .0.display(),
         TOKEN_DIR_MODE

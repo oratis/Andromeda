@@ -1,4 +1,4 @@
-//! A blocking HTTP/1.1 client for `andromeda-taskd`, so the CLI can read and
+//! A blocking HTTP/1.1 client for `andromedad`, so the CLI can read and
 //! drive the daemon's tasks instead of opening a second store of its own.
 //!
 //! # Why this exists
@@ -41,16 +41,16 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// Token path the shipped image uses, set by `andromeda-taskd.service` as
+/// Token path the shipped image uses, set by `andromedad.service` as
 /// `ANDROMEDA_AUTH_TOKEN_FILE`.
 ///
-/// Kept equal to `andromeda_taskd::auth::SYSTEM_TOKEN_PATH` by
+/// Kept equal to `andromeda_daemon::auth::SYSTEM_TOKEN_PATH` by
 /// `tests::the_token_search_path_matches_the_daemons_own`; the CLI cannot
 /// depend on the daemon crate at run time without dragging axum and tokio into
 /// a binary that needs neither.
 pub(crate) const SYSTEM_TOKEN_PATH: &str = "/run/andromeda-taskd/token";
 
-/// `andromeda-taskd`'s own default token path when it is started by hand from a
+/// `andromedad`'s own default token path when it is started by hand from a
 /// working directory, which is how the developer flow in
 /// `docs/development/getting-started.md` runs it.
 pub(crate) const DEV_TOKEN_PATH: &str = ".andromeda/taskd-token";
@@ -62,13 +62,13 @@ pub(crate) const TOKEN_SEARCH_PATH: [&str; 2] = [SYSTEM_TOKEN_PATH, DEV_TOKEN_PA
 
 /// The daemon's hard ceiling on `?events=<n>`.
 ///
-/// Kept equal to `andromeda_taskd::MAX_EVENT_LIMIT` by
+/// Kept equal to `andromeda_daemon::MAX_EVENT_LIMIT` by
 /// `tests::the_event_ceiling_matches_the_daemons_own`. It is repeated here so
 /// the CLI can tell a caller how much history is reachable at all, rather than
 /// suggesting an `--events` value the daemon will silently clamp.
 pub(crate) const MAX_EVENTS: usize = 1_000;
 
-/// Port assumed when `--connect` names no port, matching `andromeda-taskd`'s
+/// Port assumed when `--connect` names no port, matching `andromedad`'s
 /// own `--listen` default. This URL only ever addresses taskd, so inheriting
 /// HTTP's port 80 would be a worse guess than the daemon's own.
 const DEFAULT_PORT: u16 = 7777;
@@ -200,7 +200,7 @@ fn split_authority(authority: &str) -> Result<(String, u16), ClientError> {
     Ok((host.to_owned(), port))
 }
 
-/// Accepts exactly the addresses `andromeda-taskd` will serve: `localhost` and
+/// Accepts exactly the addresses `andromedad` will serve: `localhost` and
 /// literal loopback IPs, including the IPv4-mapped forms.
 fn is_loopback_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
@@ -639,7 +639,7 @@ impl fmt::Display for ClientError {
                 formatter,
                 "the taskd token file {} is empty. taskd writes the token when it starts; if the \
                  daemon is still starting, retry, and otherwise check `systemctl status \
-                 andromeda-taskd`",
+                 andromedad`",
                 path.display()
             ),
             Self::UnreadableToken { path, source } => {
@@ -661,7 +661,7 @@ impl fmt::Display for ClientError {
             Self::Connect { endpoint, source } => write!(
                 formatter,
                 "cannot reach taskd at {endpoint}: {source}. Check that the daemon is running \
-                 (`systemctl status andromeda-taskd`, or `cargo run --bin andromeda-taskd`) and \
+                 (`systemctl status andromedad`, or `cargo run --bin andromedad`) and \
                  that --connect names its --listen address"
             ),
             Self::Transport {
@@ -745,7 +745,7 @@ mod tests {
     /// A fixed literal, never a generated value: tests must not depend on an RNG.
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
-    /// A real `andromeda-taskd` router on a real loopback socket, so the tests
+    /// A real `andromedad` router on a real loopback socket, so the tests
     /// exercise the bytes this client actually puts on the wire — the
     /// `Authorization` header included — rather than a stub that could agree
     /// with a wrong client.
@@ -763,9 +763,9 @@ mod tests {
                 PolicyEngine::default(),
                 CapabilityAdmission::unsigned_for_development(),
             );
-            let router = andromeda_taskd::app(
+            let router = andromeda_daemon::app(
                 service,
-                andromeda_taskd::Authenticator::from_token(token).expect("token"),
+                andromeda_daemon::Authenticator::from_token(token).expect("token"),
             );
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             let listener = runtime.block_on(async {
@@ -973,8 +973,8 @@ mod tests {
     /// CLI would advertise a path or a ceiling that no longer exists.
     #[test]
     fn the_token_search_path_matches_the_daemons_own() {
-        assert_eq!(SYSTEM_TOKEN_PATH, andromeda_taskd::auth::SYSTEM_TOKEN_PATH);
-        assert_eq!(MAX_EVENTS, andromeda_taskd::MAX_EVENT_LIMIT);
+        assert_eq!(SYSTEM_TOKEN_PATH, andromeda_daemon::auth::SYSTEM_TOKEN_PATH);
+        assert_eq!(MAX_EVENTS, andromeda_daemon::MAX_EVENT_LIMIT);
         assert!(TOKEN_SEARCH_PATH.contains(&SYSTEM_TOKEN_PATH));
         assert!(TOKEN_SEARCH_PATH.contains(&DEV_TOKEN_PATH));
     }

@@ -559,7 +559,7 @@ WantedBy=multi-user.target
 | `NoNewPrivileges`、`MemoryDenyWriteExecute`、`ProtectSystem=strict`、`PrivateTmp`、`PrivateDevices`、`RestrictNamespaces`、`SystemCallFilter=@system-service` 等 | 保留 | 守护进程仍然不需要它们放开的能力 |
 
 macOS guest 下由生成器加一个 drop-in，把 `AF_VSOCK` 加进 `RestrictAddressFamilies` 并改用 `andromedad.macos.toml`（§4.16）。
-原有的单元文件测试（[`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-taskd/src/lib.rs) 1427 行起）改写为 `crates/andromeda-daemon/tests/unit_file.rs`：
+原有的单元文件测试（[`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-daemon/src/lib.rs) 1427 行起）改写为 `crates/andromeda-daemon/tests/unit_file.rs`：
 断言 `User=` 与部署配置的 `accounts.kernel` 一致、不存在 `DynamicUser`/`StateDirectory`/`RuntimeDirectory`、`Type=notify`、`CapabilityBoundingSet=` 为空、
 `ReadWritePaths` 恰为 `home` 与 `runtime_dir`、`RestartPreventExitStatus` 含 65 与 78。
 

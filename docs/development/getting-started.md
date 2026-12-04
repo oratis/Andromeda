@@ -95,7 +95,7 @@ cargo run --locked --bin andromeda -- \
 ## 7. 启动 API
 
 ```bash
-RUST_LOG=info cargo run --locked --bin andromeda-taskd
+RUST_LOG=info cargo run --locked --bin andromedad
 ```
 
 默认地址是 `127.0.0.1:7777`，状态目录是 `.andromeda/state`，令牌文件是
@@ -109,7 +109,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/healthz
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7777/v1/tasks
 ```
 
-不带令牌一律 401 `unauthorized`。令牌无法关闭：`andromeda_taskd::app` 必须传入
+不带令牌一律 401 `unauthorized`。令牌无法关闭：`andromeda_daemon::app` 必须传入
 `Authenticator`，而该类型没有"匿名"变体，因此**匿名监听在类型上不可表示**。
 
 令牌所在目录必须对 group/other 完全不可访问（`0700`），否则 taskd 拒绝启动并说明原因。

@@ -40,9 +40,9 @@
 |---|---|---|
 | 硬件探测的平台分派 | [`probe/mod.rs`](../../../crates/andromeda-env/src/probe/mod.rs) 第 7–16、36–43 行按 `linux`、`macos`、`windows` 分派，其余落入 [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs)：`OsFamily::Other`、内存 `None`、虚拟化 `None`，并附一条“没有详细探测后端”的警告 | FreeBSD 目前得到的就是这个空报告。T07 的 FreeBSD 探测器是新代码 |
 | 只对 Linux 生效的代码 | 全仓 `cfg(target_os = "linux")` 只出现在上面的探测分派里；`sysfs.rs` 只在 Linux 或 `all(test, unix)` 下编译 | 控制面 crate 本身不依赖 Linux |
-| `cfg(unix)` 的用法 | [`auth.rs`](../../../crates/andromeda-taskd/src/auth.rs) 第 245–258、289–295 行：令牌文件与目录的权限位检查、以 0600 创建；[`store.rs`](../../../crates/andromeda-runtime/src/store.rs) 第 258、384、390 行：rename 后对目录 fsync；[`main.rs`](../../../crates/andromeda-taskd/src/main.rs) 第 179–192 行：tokio 的 SIGTERM | 都是 POSIX 通用接口，预期在 FreeBSD 上原样可用〔待核实：在 FreeBSD 上跑 `cargo test --workspace`，重点看对只读打开的目录 fsync 与 `fs4` 文件锁〕 |
+| `cfg(unix)` 的用法 | [`auth.rs`](../../../crates/andromeda-daemon/src/auth.rs) 第 245–258、289–295 行：令牌文件与目录的权限位检查、以 0600 创建；[`store.rs`](../../../crates/andromeda-runtime/src/store.rs) 第 258、384、390 行：rename 后对目录 fsync；[`main.rs`](../../../crates/andromeda-daemon/src/main.rs) 第 179–192 行：tokio 的 SIGTERM | 都是 POSIX 通用接口，预期在 FreeBSD 上原样可用〔待核实：在 FreeBSD 上跑 `cargo test --workspace`，重点看对只读打开的目录 fsync 与 `fs4` 文件锁〕 |
 | 其余平台条件代码 | `policy/src/lib.rs` 的 macOS、Windows 大小写测试；`core/src/capability.rs` 的 Windows 测试路径；`cli/src/main.rs` 第 710 行的 `cfg!(target_os = "windows")` | 与 FreeBSD 无关 |
-| 写死的 Linux 路径 | `auth.rs` 第 82 行 `SYSTEM_TOKEN_PATH = "/run/andromeda-taskd/token"`；systemd 单元 [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromeda-taskd.service) | 这类字面量正是 §4.2 要消灭的 |
+| 写死的 Linux 路径 | `auth.rs` 第 82 行 `SYSTEM_TOKEN_PATH = "/run/andromeda-taskd/token"`；systemd 单元 [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service) | 这类字面量正是 §4.2 要消灭的 |
 | CI | [`ci.yml`](../../../.github/workflows/ci.yml) 的平台矩阵只有 ubuntu、macos、windows；`release-beta.yml` 只出 Linux、macOS、Windows 三个 CLI | 需要新增 FreeBSD 作业 |
 | 可复用的 VM 脚手架 | [`os/scripts/lib/qemu.sh`](../../../tests/lib/qemu.sh) 的 `select_qemu_acceleration`（KVM 与 TCG 的判定）、`stop_child_process`；`lib/markers.sh` 的串口标记归一化 | §6.2 的 FreeBSD VM 作业直接复用 |
 | 工具链 | `rust-toolchain.toml` 固定 1.85.0；`Cargo.toml` 全仓 `unsafe_code = "forbid"` | 系统调用只能经提供安全封装的 crate 或调用基本系统工具 |

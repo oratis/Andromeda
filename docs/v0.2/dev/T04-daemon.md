@@ -38,13 +38,13 @@ VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
 
 | 现有内容 | 位置 | v0.2 的处理 |
 |---|---|---|
-| axum 路由构造 `app(service, authenticator)`，7 条路由 | [`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-taskd/src/lib.rs) | 保留路由与处理函数，挂到新的端点表上；鉴权从 bearer 令牌换成对端凭据 |
-| `Authenticator`：没有“匿名”变体，构造可失败 | [`andromeda-taskd/src/auth.rs`](../../../crates/andromeda-taskd/src/auth.rs) | 思路沿用：没有访问控制的路由不可表示。令牌文件机制只留给显式开启的 TCP 兼容监听与 Android |
+| axum 路由构造 `app(service, authenticator)`，7 条路由 | [`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-daemon/src/lib.rs) | 保留路由与处理函数，挂到新的端点表上；鉴权从 bearer 令牌换成对端凭据 |
+| `Authenticator`：没有“匿名”变体，构造可失败 | [`andromeda-taskd/src/auth.rs`](../../../crates/andromeda-daemon/src/auth.rs) | 思路沿用：没有访问控制的路由不可表示。令牌文件机制只留给显式开启的 TCP 兼容监听与 Android |
 | `ensure_loopback_bind`：启动时拒绝非回环绑定 | 同 `lib.rs` | 沿用于网关与兼容监听 |
-| wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-taskd/src/wire.rs) | 沿用为全部新端点的规范 |
+| wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 沿用为全部新端点的规范 |
 | 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
-| 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromeda-taskd.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
-| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-taskd/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
+| 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
+| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
 
 crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。
 

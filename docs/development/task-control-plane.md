@@ -47,7 +47,7 @@ ActionKind 决定不可降低的风险下限。模型可以把动作声明得更
 
 ### wire 契约与内部类型分离
 
-handler **只**序列化 `crates/andromeda-taskd/src/wire.rs` 里的 DTO，绝不直接序列化 `TaskRecord`/`TaskEvent`/`EvaluationReport`。此前 handler 直接 `serde_json::to_value(record)`，等于把"持久化/进程内表示"当成了对外 API：重命名一个内部字段就是一次静默的破坏性 API 变更（架构评审 #3）。
+handler **只**序列化 `crates/andromeda-daemon/src/wire.rs` 里的 DTO，绝不直接序列化 `TaskRecord`/`TaskEvent`/`EvaluationReport`。此前 handler 直接 `serde_json::to_value(record)`，等于把"持久化/进程内表示"当成了对外 API：重命名一个内部字段就是一次静默的破坏性 API 变更（架构评审 #3）。
 
 DTO 层是**唯一**需要落笔改动 wire 格式的地方：映射函数逐字段显式书写，内部重命名会变成该文件里的编译错误；`wire::tests::task_json_shape_is_locked` 用手写的完整文档锁定序列化结果，`task_summary_json_shape_is_locked` 锁定列表投影。改变 wire 格式必须同时改这两个字面量与本文档。
 
@@ -72,11 +72,11 @@ Authorization: Bearer <令牌>
 
 缺失、格式错误或不匹配一律返回 401 `unauthorized`，响应带 `WWW-Authenticate: Bearer`，且**不区分失败原因**（区分只会帮助攻击者试探）。令牌比较是常数时间的。
 
-**保证点在 serve 接线，不在配置校验**：`andromeda_taskd::app(service, authenticator)` 必须接收一个 `Authenticator`；该类型没有 `Default`、没有公开字段、没有任何表示"匿名/关闭"的变体，且所有构造函数都可失败并拒绝空或短于 32 字符的秘密。因此**"匿名监听"在类型上不可表示**——不存在能关掉鉴权的命令行开关、环境变量或配置项，镜像里的 systemd 单元也没有这样的指令。鉴权中间件是**最外层**，未认证请求在 Host 校验、请求体解析和任何存储锁之前就被拒绝。
+**保证点在 serve 接线，不在配置校验**：`andromeda_daemon::app(service, authenticator)` 必须接收一个 `Authenticator`；该类型没有 `Default`、没有公开字段、没有任何表示"匿名/关闭"的变体，且所有构造函数都可失败并拒绝空或短于 32 字符的秘密。因此**"匿名监听"在类型上不可表示**——不存在能关掉鉴权的命令行开关、环境变量或配置项，镜像里的 systemd 单元也没有这样的指令。鉴权中间件是**最外层**，未认证请求在 Host 校验、请求体解析和任何存储锁之前就被拒绝。
 
 **令牌文件**：`--auth-token-file`（`ANDROMEDA_AUTH_TOKEN_FILE`，默认 `.andromeda/taskd-token`，镜像内为 `/run/andromeda-taskd/token`）。文件不存在时由 taskd 生成 32 字节 CSPRNG 随机值（十六进制 64 字符），以 `0600` 原子写入；已存在则复用（重启不会踢掉持有旧令牌的调用方）。
 
-**权限与身份模型只定义一处**：`crates/andromeda-taskd/src/auth.rs` 的常量定义令牌目录（`0700`）与文件（`0600`）必须具备的权限，`ensure_private` 在**启动时断言**，不满足即拒绝启动并说明原因。单元 `andromeda-taskd.service` 的 `RuntimeDirectory=`/`RuntimeDirectoryMode=`/`StateDirectoryMode=`/`UMask=` 与这些常量的一致性由单元测试断言，二者不会漂移。仓库中**没有任何文件写死 uid/gid**：服务身份就是 systemd 分配的 `DynamicUser`，目录由 systemd 按该身份创建，taskd 从不自己 `mkdir`。
+**权限与身份模型只定义一处**：`crates/andromeda-daemon/src/auth.rs` 的常量定义令牌目录（`0700`）与文件（`0600`）必须具备的权限，`ensure_private` 在**启动时断言**，不满足即拒绝启动并说明原因。单元 `andromedad.service` 的 `RuntimeDirectory=`/`RuntimeDirectoryMode=`/`StateDirectoryMode=`/`UMask=` 与这些常量的一致性由单元测试断言，二者不会漂移。仓库中**没有任何文件写死 uid/gid**：服务身份就是 systemd 分配的 `DynamicUser`，目录由 systemd 按该身份创建，taskd 从不自己 `mkdir`。
 
 **这条边界能保证与不能保证的**：令牌位于只有属主可访问的目录中，因此它把调用方从"本机任意进程/用户"收敛为"**服务账号与 root**"。它**不**防御已取得 root 或服务账号的攻击者，**不**提供远程认证或用户身份，也**不**区分多个调用方（是单一共享秘密，因此还不能作为策略评估的 `subject`）。运维以 root 读取令牌驱动 API：`Authorization: Bearer $(sudo cat /run/andromeda-taskd/token)`。
 
@@ -103,7 +103,7 @@ Authorization: Bearer <令牌>
 
 因为 Host 校验保护不了绑定面，`taskd` 在**启动时**校验监听地址：非回环地址直接拒绝启动并说明原因。只有显式设置 `ANDROMEDA_ALLOW_NON_LOOPBACK=1`（或 `--allow-non-loopback`）才能越过，并会打印醒目警告：此时整个 API 会以一个为同机调用设计的共享令牌暴露在该网络上。这把"禁止绑定 loopback 之外"从文档约定变成机制。镜像内的单元不设置该变量（有单元测试断言这一点）。
 
-生产部署另有内核级纵深防御：`andromeda-taskd.service` 设置 `IPAddressAllow=localhost` / `IPAddressDeny=any`。
+生产部署另有内核级纵深防御：`andromedad.service` 设置 `IPAddressAllow=localhost` / `IPAddressDeny=any`。
 
 ### 状态机的入口只有两个
 
@@ -219,7 +219,7 @@ CLI 不假装自己拿到了完整历史：
 - `--events <n>` 只属于连接模式；本地模式传它会被拒绝（本地读没有窗口可设），而不是被悄悄忽略。
 
 CLI 复述的两个常量（令牌路径、事件上限）由 `andromeda-cli` 的单元测试对
-`andromeda_taskd::auth::SYSTEM_TOKEN_PATH` 与 `andromeda_taskd::MAX_EVENT_LIMIT` 断言相等，
+`andromeda_daemon::auth::SYSTEM_TOKEN_PATH` 与 `andromeda_daemon::MAX_EVENT_LIMIT` 断言相等，
 不会漂移。
 
 ### 传输层

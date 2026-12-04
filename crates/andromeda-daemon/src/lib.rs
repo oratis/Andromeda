@@ -1427,7 +1427,7 @@ mod tests {
     #[test]
     fn the_shipped_unit_matches_the_token_permission_constants() {
         let unit_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../images/linux/vm/rootfs/usr/lib/systemd/system/andromeda-taskd.service");
+            .join("../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service");
         let unit = std::fs::read_to_string(&unit_path)
             .unwrap_or_else(|error| panic!("read {}: {error}", unit_path.display()));
         let directives: Vec<&str> = unit

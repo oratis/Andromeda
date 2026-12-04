@@ -40,8 +40,8 @@
 | 任务存储 | [`store.rs`](../../../crates/andromeda-runtime/src/store.rs) | 每个 revision 一个完整 JSON；`commit`（206–213 行）= 写 revision 文件（`sync_all` + rename + 目录 fsync）→ 写 `.latest` 指针（同样两次 fsync）→ 压实；跨进程锁 `.lock`（fs4）；打开时清理 `.tmp` 孤儿；5 个测试 | 原样保留给 `/v1/tasks`（§4.6） |
 | 任务服务 | [`service.rs`](../../../crates/andromeda-runtime/src/service.rs) | `evaluate`（434–479 行）读整条记录、追加事件、整条重写；事件内嵌在记录里只增不减。v0.1 文档记录了实测：1000 条事件时单条记录 224 390 B（[task-control-plane.md](../../development/task-control-plane.md) “读取形状与事件上界”） | 每次写入的代价随历史线性增长，不能用于逐调用授权的热路径；这就是 [02 §8.1](../02-target-architecture.md) “事件改为追加式日志” 的原因 |
 | 准入 | [`admission.rs`](../../../crates/andromeda-runtime/src/admission.rs) | `CapabilityAdmission` 无 `Default`；`admit`（98–118 行）先查长度上界再验签 | 思路沿用：载入信封时先确认授权数 ≤ 256 再逐条验签 |
-| wire 层 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-taskd/src/wire.rs) | 处理函数只序列化 DTO；`task_json_shape_is_locked`（585 行）用手写完整 JSON 锁定 | 本文全部端点照此办理（§6） |
-| 阻塞调用 | [`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-taskd/src/lib.rs) 229 行 | 存储调用都进 `spawn_blocking` | v1 路径沿用；v2 热路径改为专用写者线程（§4.11） |
+| wire 层 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 处理函数只序列化 DTO；`task_json_shape_is_locked`（585 行）用手写完整 JSON 锁定 | 本文全部端点照此办理（§6） |
+| 阻塞调用 | [`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-daemon/src/lib.rs) 229 行 | 存储调用都进 `spawn_blocking` | v1 路径沿用；v2 热路径改为专用写者线程（§4.11） |
 | 审计 | — | 仓库里没有审计日志、哈希链、导出；v0.1 文档明确写着 “正式 audit ledger 需要……哈希链……独立导出” 未实现 | 本文新增 |
 
 ## 4. 设计

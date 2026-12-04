@@ -45,9 +45,9 @@ Andromeda 里没有网关或密钥库代码。可复用的做法与已有依赖�
 
 | 项 | 现状 | 本模块的处理 |
 |---|---|---|
-| 令牌文件与比较 | [`andromeda-taskd/src/auth.rs`](../../../crates/andromeda-taskd/src/auth.rs)：目录 0700、文件 0600 启动时断言；`create_new` + 创建时设权限 + 临时文件 `rename` 原子写；常量时间比较；令牌用 `uuid` v4 字节生成以免引入第三个 `getrandom` 版本；`Debug` 遮蔽 | 密钥库与网关令牌原样沿用这几条 |
+| 令牌文件与比较 | [`andromeda-taskd/src/auth.rs`](../../../crates/andromeda-daemon/src/auth.rs)：目录 0700、文件 0600 启动时断言；`create_new` + 创建时设权限 + 临时文件 `rename` 原子写；常量时间比较；令牌用 `uuid` v4 字节生成以免引入第三个 `getrandom` 版本；`Debug` 遮蔽 | 密钥库与网关令牌原样沿用这几条 |
 | HTTP 栈 | `Cargo.lock` 已有 `hyper` 1.11、`hyper-util` 0.1.20、`http`、`http-body-util`、`tower`、`bytes`、`subtle`、`zeroize`、`memchr`；没有任何 TLS crate | 服务端与客户端都用 `hyper`；新增 `rustls` 一族（§4.13） |
-| 只接受回环 | `ensure_loopback_bind`（[`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-taskd/src/lib.rs)） | 用于 7780 |
+| 只接受回环 | `ensure_loopback_bind`（[`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-daemon/src/lib.rs)） | 用于 7780 |
 
 LISA 侧与本文相关的事实（LISA 现状，均为逐行读过的代码）：
 
