@@ -99,10 +99,11 @@ pub struct GatewayDeps {
 impl GatewayHandle {
     pub fn reload(&self, models: CompiledModels, budget: BudgetConfig) -> ReloadOutcome; // { lisa_env_changed: bool }
     pub fn set_stopped(&self, stopped: bool);                                   // 置真即中止全部在途请求，§4.9
-    pub fn issue_token(&self, label: TokenLabel, ttl: Option<Duration>, budget: Option<Budget>)
-        -> Result<IssuedToken, GatewayError>;                                   // budget：令牌预算，§4.8.2
-    pub fn revoke_label(&self, label: TokenLabel);
-    pub fn revoke_all(&self);
+    pub fn issue_token(&self, label: TokenLabel, uid: Option<u32>, ttl: Option<Duration>, budget: Option<Budget>)
+        -> Result<IssuedToken, GatewayError>;                                   // budget：令牌预算，§4.8.2；heartbeat 必须带 ttl
+    pub fn revoke(&self, id: Uuid) -> Result<(), GatewayError>;                 // 心跳运行结束
+    pub fn revoke_label(&self, label: TokenLabel) -> Result<(), GatewayError>;  // 写盘失败时内存里已吊销，调用方重试
+    pub fn revoke_all(&self) -> Result<(), GatewayError>;
     pub fn lisa_env(&self) -> LisaModelEnv;   // §4.5.4：先 build，派生时再 lisa_env().resolve(token.value())
     pub fn model_routes(&self) -> Vec<(ProviderId, Vec<String>)>;               // 给 T02 EnvelopeRequest.model_routes
     pub async fn probe(&self, provider: &ProviderId, model: Option<&str>) -> Result<ProbeResult, GatewayError>;
@@ -525,10 +526,16 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 
   令牌在 LISA 进程的整个生命周期内不变（进程环境无法热更新），轮换的粒度就是 LISA 重启。
 - **校验**：取出候选值 → 长度必须 68 且以 `agw_` 开头（否则直接拒绝，泄露长度无害）→ 对 sha256 与每条未过期记录用 `subtle::ConstantTimeEq` 比较。
-- 现状（T05-6，[`token.rs`](../../../crates/andromeda-gateway/src/token.rs)）：`TokenStore` 与密钥库共用 `kernel/secrets/` 及其权限检查和原子写。
-  与上面的 JSON 相比，每条记录多一个可选的 `budget`（令牌预算）：心跳运行期间若 `andromedad` 重启，令牌预算的上限不丢；对它的用量仍只在内存里。
-  启动时读回文件会去掉已过期记录并重写；文件不可解析时按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。
-  `IssuedToken` 没有 `Serialize`、`Display`（编译期断言），`Debug` 遮蔽，明文只经 `value()` 交给派生请求，随 drop 清零。
+- **绑定调用方 UID**：每条记录带 `uid`（签发时给定，`lisa` 与 `heartbeat` 两种标签都是 `harness` 账户的 UID）。网关在 G4（T05-7）取得这条 TCP 回环连接的对端 UID
+  （Linux 上经 `sock_diag` 按四元组查询），与记录的 `uid` 不同即 401，于是从 LISA 环境或 `/proc/<pid>/environ` 里读到令牌的其他账户（`agent`）也用不了它。
+  取不到对端 UID 的平台跳过这一项，姿态报告写明降级。
+- 现状（T05-6，[`token.rs`](../../../crates/andromeda-gateway/src/token.rs)）：`TokenStore::open(&FileBackend, now)` 只接受已打开的密钥库，于是令牌文件必然经过同一套
+  0700/0600、不跟随符号链接、拒绝特殊文件的检查；原子写也与密钥库相同。随机数来自 `uuid` v4（操作系统 CSPRNG），32 字节里有 244 位随机（版本位与变体位固定），
+  直接以十六进制写进会清零的缓冲区。与上面的 JSON 相比，每条记录多两个可选字段：`uid`（见上）与 `budget`（令牌预算：心跳运行期间若 `andromedad` 重启，上限不丢；
+  用量仍只在内存里）。`heartbeat` 令牌必须带 TTL；TTL 大到无法表示时签发返回错误而不是 panic。启动时读回文件会去掉已过期记录并重写；文件不可解析或哈希不合法时
+  按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。吊销先在内存里生效再写盘：写盘失败时返回错误、内存里仍已吊销，但重启会让旧令牌复活，
+  所以 T04 收到错误要重试，仍失败则写日志与审计，并且不得认为吊销已持久。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
+  `IssuedToken` 没有 `Serialize`、`Display`（编译期断言），`Debug` 遮蔽，明文只经 `value()` 交给派生请求，随 drop 清零；调用方复制出去的副本（如派生请求的环境）不在此列。
 
 各 SDK 把令牌放在哪里、网关从哪里取：
 

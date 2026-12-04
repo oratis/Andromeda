@@ -42,4 +42,4 @@ pub use secrets::{
     FileBackend, ImportReport, InvalidSecretValue, PutOutcome, RecoveryReport, SecretBackend,
     SecretError, SecretIndex, SecretMeta, SecretSource, SecretStore, SecretValue, import_dir,
 };
-pub use token::{IssuedToken, TokenLabel, TokenMatch, TokenStore, TokensLoad};
+pub use token::{IssuedToken, TokenError, TokenLabel, TokenMatch, TokenStore, TokensLoad};
