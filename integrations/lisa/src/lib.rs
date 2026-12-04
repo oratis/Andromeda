@@ -1,0 +1,25 @@
+//! LISA integration contracts for Andromeda (T11).
+//!
+//! This crate is the Rust side of `integrations/lisa`: pure data and file
+//! layout code shared by the daemon's LISA supervisor (T04), the capability
+//! store (T08) and the `andromeda` CLI's `gate` and `lisa-shim` (T10, T11).
+//!
+//! - [`layout`]: the authoritative list of tracked `LISA_HOME` paths with
+//!   their category, ring, kind, ownership and restart effect (T11 §4.12).
+//! - [`prepare`]: creates and repairs the structural and Ring 0 parts of
+//!   `LISA_HOME` before LISA starts (preflight P2 and the fixed part of P3).
+//! - [`plugin`]: renders the `andromeda` LISA plugin (hooks, MCP
+//!   registration) and materializes it into `plugins/andromeda/` (P3).
+
+pub mod layout;
+pub mod plugin;
+pub mod prepare;
+
+pub use layout::{
+    Account, Category, Classification, Ownership, PathError, Restart, classify, valid_skill_slug,
+};
+pub use plugin::{
+    HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile, PluginTemplates,
+    materialize, render,
+};
+pub use prepare::{Owners, PrepareError, PrepareReport, prepare_lisa_home};

@@ -5,11 +5,17 @@
 //! behind separately attested isolation and broker interfaces.
 
 mod admission;
+pub mod audit;
 pub mod chain;
 mod service;
 mod store;
+pub mod writer;
 
 pub use admission::{AdmissionError, CapabilityAdmission};
+pub use audit::{
+    AuditError, AuditEvent, AuditLog, AuditPage, AuditQuery, AuditSettings, ChainStatus,
+    OnBrokenChain, OpenedAudit, VerifyReport, mark_verified, open_audit, verify_all,
+};
 pub use chain::{ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 pub use service::{
     CreateTaskRequest, EvaluationReport, EvaluationRequest, GrantCapabilitiesRequest,
@@ -18,3 +24,7 @@ pub use service::{
     TransitionGuardError, ValidationError,
 };
 pub use store::{FileTaskStore, ListWarning, StoreError, TaskListing};
+pub use writer::{
+    Ack, Append, AppendCtx, Assigned, Durability, LogId, MakeLog, Txn, Writer, WriterConfig,
+    WriterError,
+};
