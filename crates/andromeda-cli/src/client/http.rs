@@ -165,11 +165,16 @@ pub(crate) fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(body);
         }
-        if rest.len() < size + 2 {
+        // `chunk_size` caps `size` at MAX_RESPONSE_BYTES, so this cannot overflow.
+        let framed = size + 2;
+        if rest.len() < framed {
             return Err("the daemon sent a chunked body that ends mid-chunk".to_owned());
         }
+        if &rest[size..framed] != b"\r\n" {
+            return Err("the daemon sent a chunk that is not followed by CRLF".to_owned());
+        }
         body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[framed..];
     }
 }
 
@@ -179,8 +184,17 @@ pub(crate) fn chunk_size(line: &[u8]) -> Result<usize, String> {
     let header = std::str::from_utf8(line)
         .map_err(|_| "the daemon sent a non-ASCII chunk size".to_owned())?;
     let size_text = header.split(';').next().unwrap_or_default().trim();
-    usize::from_str_radix(size_text, 16)
-        .map_err(|error| format!("the daemon sent an unusable chunk size {size_text:?}: {error}"))
+    let size = usize::from_str_radix(size_text, 16).map_err(|error| {
+        format!("the daemon sent an unusable chunk size {size_text:?}: {error}")
+    })?;
+    // A hostile peer must get an error, not an arithmetic overflow or an
+    // allocation: no single chunk may exceed the whole-response limit.
+    if u64::try_from(size).map_or(true, |size| size > MAX_RESPONSE_BYTES) {
+        return Err(format!(
+            "the daemon sent a chunk size {size_text:?} above the {MAX_RESPONSE_BYTES}-byte response limit"
+        ));
+    }
+    Ok(size)
 }
 
 /// Rejects a request target that could smuggle a second request line.
@@ -249,6 +263,23 @@ mod tests {
         let response = parse_response(raw).expect("parse");
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"{\"a\": 1}");
+    }
+
+    #[test]
+    fn hostile_chunk_sizes_are_errors_not_panics() {
+        for line in [&b"ffffffffffffffff"[..], b"10000000000000000", b"4000001"] {
+            assert!(chunk_size(line).is_err(), "{line:?}");
+        }
+        assert_eq!(chunk_size(b"4000000").unwrap(), 64 * 1024 * 1024);
+        for body in [
+            &b"ffffffffffffffff\r\nabc"[..],
+            b"fffffffffffffffe\r\nabc",
+            b"3\r\nabcXY0\r\n\r\n",
+        ] {
+            assert!(decode_chunked(body).is_err(), "{body:?}");
+        }
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc";
+        assert!(parse_response(raw).is_err());
     }
 
     #[test]
