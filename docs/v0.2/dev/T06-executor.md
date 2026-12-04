@@ -272,10 +272,10 @@ set = {}
 | # | 规则 | 错误码 |
 |---|---|---|
 | H1 | 帧大小、JSON 结构、未知字段 | `bad_frame` / `invalid_request` |
-| H2 | `spawn_id` 是小写 UUID v4，且不与存活进程重复 | `invalid_request` / `spawn_id_in_use` |
-| H3 | `account` ∈ {`tool`, `harness`}；解析出的 UID ∉ {0, kernel UID}，GID ≠ 0 | `account_forbidden` |
+| H2 | `spawn_id` 不与存活进程重复（小写 UUID v4 的格式在解码时检查，不合格按 H1 报 `invalid_request`） | `spawn_id_in_use` |
+| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`} 在解码时检查，其他取值按 H1 报 `invalid_request`） | `account_forbidden` |
 | H4 | 该账户正被 `kill_all{block_new:true}` 冻结 | `blocked` |
-| H5 | `profile` 名称合法、文件存在且通过 P1–P6；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
+| H5 | `profile` 文件存在且通过 P1–P6（名称格式在解码时检查，不合格按 H1 报 `invalid_request`）；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
 | H6 | `program` 非空、无 NUL；含 `/` 时必须是绝对路径；`args` 每项无 NUL；`program` 与 `args` 总长 ≤ 128 KiB（T01 §4.4） | `invalid_request` |
 | H7 | `env` ≤ 512 项；名 `^[A-Za-z_][A-Za-z0-9_]{0,127}$`；值无 NUL；总长 ≤ 256 KiB | `invalid_request` |
 | H8 | `cwd`、`write_roots`、`hidden_paths` 是绝对路径，且拼写已是词法归一化形式（不含 `.`、`..`、重复或结尾的分隔符）；`write_roots` 每项落在 `profile.extra_write_under` 之下且不与写拒绝集合相交 | `invalid_request` |

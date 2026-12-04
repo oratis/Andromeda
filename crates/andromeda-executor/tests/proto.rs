@@ -4,8 +4,9 @@ use std::io::Cursor;
 
 use andromeda_executor::proto::{
     Account, ClientMessage, Direction, ErrorCode, Frame, FrameDecoder, FrameError, FrameType,
-    HelperMessage, MAX_DATA_PAYLOAD, MAX_FRAME_LEN, OnDisconnect, ProfileName, ReadFrameError,
-    Role, Signal, SignalTarget, SpawnId, SpawnKind, SpawnRequest, read_frame, write_frame,
+    HelperMessage, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD, MAX_FRAME_LEN, OnDisconnect, ProfileName,
+    ReadFrameError, Role, Signal, SignalTarget, SpawnId, SpawnKind, SpawnRequest, read_frame,
+    write_frame,
 };
 use serde_json::{Value, json};
 
@@ -439,6 +440,15 @@ fn framing_violations_are_rejected_early() {
         FrameError::NotUtf8
     );
     // A maximal control frame is accepted; the encoder refuses oversized data.
+    let mut max = (MAX_FRAME_LEN).to_be_bytes().to_vec();
+    max.push(0x01);
+    max.extend(std::iter::repeat_n(b'x', MAX_CONTROL_PAYLOAD));
+    let mut decoder = FrameDecoder::new(Direction::ToHelper);
+    decoder.push(&max);
+    assert_eq!(
+        decoder.next_frame().unwrap(),
+        Some(Frame::Control("x".repeat(MAX_CONTROL_PAYLOAD)))
+    );
     assert!(
         Frame::Stdout(vec![0; MAX_DATA_PAYLOAD + 1])
             .encode(Direction::ToClient)
@@ -480,5 +490,46 @@ fn control_frames_carry_messages() {
     assert_eq!(
         text,
         r#"{"type":"error","code":"blocked","rule":"H4","message":"frozen"}"#
+    );
+}
+
+/// Returns `ErrorKind::Interrupted` before every successful read, as a
+/// blocking socket read does when a signal arrives first.
+struct Interrupting<R> {
+    inner: R,
+    interrupt_next: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for Interrupting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.interrupt_next = !self.interrupt_next;
+        if self.interrupt_next {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        // One byte at a time so the header loop sees several interruptions.
+        let len = buf.len().min(1);
+        self.inner.read(&mut buf[..len])
+    }
+}
+
+#[test]
+fn interrupted_reads_are_retried() {
+    let bytes = ClientMessage::Ping {}
+        .to_frame()
+        .unwrap()
+        .encode(Direction::ToHelper)
+        .unwrap();
+    let mut reader = Interrupting {
+        inner: Cursor::new(bytes),
+        interrupt_next: false,
+    };
+    let frame = read_frame(&mut reader, Direction::ToHelper)
+        .unwrap()
+        .expect("one frame");
+    assert_eq!(frame, Frame::Control(r#"{"type":"ping"}"#.into()));
+    assert!(
+        read_frame(&mut reader, Direction::ToHelper)
+            .unwrap()
+            .is_none()
     );
 }

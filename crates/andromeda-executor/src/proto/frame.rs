@@ -281,7 +281,13 @@ pub fn read_frame<R: Read>(
     let mut header = [0_u8; 5];
     let mut filled = 0;
     while filled < header.len() {
-        let n = reader.read(&mut header[filled..])?;
+        let n = match reader.read(&mut header[filled..]) {
+            Ok(n) => n,
+            // A signal interrupted the read before any byte arrived; retry
+            // like `read_exact` does for the payload.
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         if n == 0 {
             return if filled == 0 {
                 Ok(None)
