@@ -92,6 +92,8 @@ def collect(root_arg: str, repository: str | None, include_github: bool) -> dict
 
     data: dict[str, Any] = {
         "root": str(root),
+        "module_docs": (root / "docs/v0.2/dev/00-conventions.md").is_file(),
+        "crates": sorted(path.parent.name for path in (root / "crates").glob("*/Cargo.toml")),
         "branch": optional(["git", "branch", "--show-current"], root),
         "head": run(["git", "rev-parse", "HEAD"], root),
         "worktree_clean": not bool(porcelain),
@@ -114,6 +116,8 @@ def print_human(data: dict[str, Any]) -> None:
     print(f"ORIGIN_MAIN={data.get('origin_main') or 'UNAVAILABLE'}")
     print(f"UPSTREAM={data.get('upstream') or 'NONE'}")
     print(f"WORKTREE_CLEAN={str(data['worktree_clean']).lower()}")
+    print(f"MODULE_DOCS={str(data['module_docs']).lower()}")
+    print(f"CRATES={','.join(data['crates'])}")
     for change in data["worktree_changes"]:
         print(f"WORKTREE_CHANGE={change}")
 
