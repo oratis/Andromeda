@@ -170,6 +170,7 @@ pub struct ChainedLog {
     accept: Accept,
     poisoned: Option<String>,
     partial_write: bool,
+    sync_failure: bool,
 }
 
 impl std::fmt::Debug for ChainedLog {
@@ -209,6 +210,7 @@ impl ChainedLog {
             accept,
             poisoned: None,
             partial_write: false,
+            sync_failure: false,
         })
     }
 
@@ -254,9 +256,34 @@ impl ChainedLog {
                 accept,
                 poisoned: None,
                 partial_write: false,
+                sync_failure: false,
             },
             recovery,
         ))
+    }
+
+    /// Reopen at a head known to be on disk and discard everything after it.
+    /// After a failed write or sync the bytes past the last successful sync
+    /// cannot be trusted, even if reading them back succeeds (T03 §4.11).
+    ///
+    /// # Errors
+    /// I/O errors; [`ChainError::StaleHead`] when `head` is not a record
+    /// boundary of this file with that seq and hash.
+    pub fn recover_to(path: &Path, head: &ChainHead, accept: Accept) -> Result<Self, ChainError> {
+        let mut file = private_options().open(path).map_err(io_error(path))?;
+        check_head(&mut file, path, head)?;
+        file.set_len(head.offset).map_err(io_error(path))?;
+        file.sync_all().map_err(io_error(path))?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            head: head.clone(),
+            durable: head.offset,
+            accept,
+            poisoned: None,
+            partial_write: false,
+            sync_failure: false,
+        })
     }
 
     /// Drop this handle and open the file again from its last committed record.
@@ -288,6 +315,13 @@ impl ChainedLog {
     #[doc(hidden)]
     pub fn inject_partial_write(&mut self) {
         self.partial_write = true;
+    }
+
+    /// Test hook: the next sync that has data to sync fails, as a failed
+    /// `fdatasync` would, and poisons the handle.
+    #[doc(hidden)]
+    pub fn inject_sync_failure(&mut self) {
+        self.sync_failure = true;
     }
 
     /// The I/O error that disabled this handle, if any.
@@ -388,7 +422,12 @@ impl ChainedLog {
     pub fn sync(&mut self) -> Result<(), ChainError> {
         self.check_usable()?;
         if !self.is_durable() {
-            if let Err(source) = self.file.sync_data() {
+            let synced = if std::mem::take(&mut self.sync_failure) {
+                Err(io::Error::other("injected sync failure"))
+            } else {
+                self.file.sync_data()
+            };
+            if let Err(source) = synced {
                 return Err(self.poison(source));
             }
             self.durable = self.head.offset;

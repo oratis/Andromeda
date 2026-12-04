@@ -78,13 +78,14 @@ fn wire_discriminators_fields_and_risk_floors() {
 #[test]
 fn classification_controls_the_harness_risk_floor() {
     use RiskLevel::{L1Sandboxed, L3ExternalSideEffect};
-    for (ring, floor) in [
-        ("ring0", None),
-        ("ring1", Some(L3ExternalSideEffect)),
-        ("ring2", Some(L1Sandboxed)),
+    for (ring, kind, floor) in [
+        ("ring0", "skill", None),
+        ("ring1", "policy_rule", Some(L3ExternalSideEffect)),
+        ("ring2", "skill", Some(L1Sandboxed)),
     ] {
         let mut wire = harness();
         wire["classification"]["ring"] = json!(ring);
+        wire["classification"]["kinds"] = json!([kind]);
         let action: Action = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(action.minimum_risk(), floor);
         for (field, value) in [
@@ -95,6 +96,9 @@ fn classification_controls_the_harness_risk_floor() {
         ] {
             let mut elevated = wire.clone();
             elevated["classification"][field] = value;
+            if field == "packages" {
+                elevated["classification"]["kinds"] = json!([kind, "package"]);
+            }
             let action: Action = serde_json::from_value(elevated).unwrap();
             assert_eq!(action.minimum_risk(), floor.map(|_| L3ExternalSideEffect));
         }

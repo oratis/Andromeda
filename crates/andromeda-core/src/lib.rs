@@ -35,7 +35,7 @@ pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
-pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
+pub use change::{ChangeClassification, ChangeDirection, HarnessKind, InvalidClassification, Ring};
 pub use envelope::{Envelope, PermissionMode, SessionOrigin};
 pub use grant::{
     ConfirmationPolicy, Coverage, Grant, GrantSource, HostPattern, InvalidHostPattern,
