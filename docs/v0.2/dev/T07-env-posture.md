@@ -29,7 +29,7 @@
 | 依赖 | T08 | `harness.toml` 的 `[posture]` 段（Ring 1，§4.7） |
 | 被依赖 | T02、T03、T04、T06、T10、F06 | 姿态的使用方 |
 
-外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）；`landlock`（只用其 ABI 版本查询，与 T06 同一版本）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
+外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）。原计划引入 `landlock` 只为查询 ABI 版本，核对后不可行：`landlock` 0.4.8 有意不公开版本查询（`LandlockStatus::current()` 是私有的，只在 `restrict_self` 之后经 `RestrictionStatus.landlock` 给出），而 `andromedad` 不能为了查询去限制自己。所以本 crate 不引入它（现状见 [`hostfs.rs`](../../../crates/andromeda-env/src/hostfs.rs) 的 `landlock_abi_from_files`）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
 
 ## 3. 现状
 
@@ -76,7 +76,7 @@ pub trait HostFs: Send + Sync {
     fn owner_uid(&self, path: &Path) -> Option<u32>;
 }
 pub trait SysQuery: Send + Sync {
-    fn landlock_abi(&self) -> Option<u8>;              // 无特权的版本查询；ENOSYS/EOPNOTSUPP → None
+    fn landlock_abi(&self) -> Option<u8>;              // 见下：由文件推断，助手报告优先
     fn euid(&self) -> u32;
     fn available_parallelism(&self) -> Option<u32>;
 }
@@ -84,6 +84,8 @@ pub struct RealFs;  pub struct RealSys;
 pub struct FixtureFs { root: PathBuf }                 // 绝对路径 /x 映射到 root/x；字符设备由 fixture.toml 声明
 pub struct FixtureSys { /* 由 fixture.toml 填入 */ }
 ```
+
+`RealSys::landlock_abi` 不做系统调用：`/sys/kernel/security/lsm` 列出 `landlock` 时，按 `/proc/sys/kernel/osrelease` 的主次版本查 T06 §4.9.4 的版本表（6.12+ → 6、6.10 → 5、6.7 → 4、6.2 → 3、5.19 → 2、5.13 → 1）；没有 securityfs（多数容器）或未启用时为 `None`。发行版向旧内核回移植的 ABI 会被低估，这正是 §4.3.3 规定“助手的报告优先”的原因：助手的值来自真正施加过规则的进程。`FixtureFs` 把每个被访问的路径记下来，供 §6 的隐私测试检查；夹具文件一律报告为属 root。`read` 有字节上限（默认 64 KiB），超出即报错而不是截断。
 
 **所有探测只读**：不 fork、不联网、不写任何文件、不需要特权。信号只取自 root 拥有的路径（`owner_uid == 0`，伪文件系统除外），工具进程能写的位置（工作区、`/tmp`）从不作为信号来源。
 
