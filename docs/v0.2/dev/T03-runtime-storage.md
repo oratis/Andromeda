@@ -73,7 +73,7 @@ $ANDROMEDA_HOME/kernel/
 ├── sessions/closed/<session-id>/         关闭后整目录 rename 过来；保留期满删除
 ├── audit/<first_seq:020>.jsonl           审计分段，文件名是该段首条记录的序号（20 位补零）
 ├── audit/head.json                       最近一次落定的链尾 {seq, hash, segment, offset}，仅用于加速启动校验
-├── audit/anchors.jsonl                   清理留下的锚点 {pruned_through_seq, last_hash, ts}
+├── audit/anchors.jsonl                   清理锚点 {pruned_through_seq, last_hash, ts}；隔离与全量校验的标记行（§4.4.2）
 ├── audit/quarantine/<ts>/                链中段断裂时被隔离的分段（§4.4.3）
 ├── tasks/                                v0.1 FileTaskStore 根目录（格式不变）
 └── usage/ledger/<YYYY-MM-DD>.jsonl       用量账本（UTC 日切分）；usage/aggregates.json 为折叠快照
@@ -231,10 +231,19 @@ pub struct SessionState {
 #### 4.4.2 分段与轮转
 
 活动分段是序号最大的文件。满足任一条件即轮转：大小 ≥ 64 MiB；已打开 24 小时。轮转 = 对旧段 `sync_data` → 以下一个序号创建新段（新段首条的 `prev` 是旧段末条的哈希，链跨段连续）。
-`head.json` 每 10 000 条与正常停机时更新（原子替换），只用于缩短启动校验，丢失或过旧不影响正确性。
+`head.json` 每 10 000 条与正常停机时更新（原子替换），只用于缩短启动校验，丢失或过旧不影响正确性。它只取已同步的链尾（先取链尾再 flush），
+所以永远不会指到文件之外：启动时若它指向不存在的分段或超出活动段的链尾，说明记录被删掉了，按中段断裂处理。
 
-**保留**：已封口的分段在早于 90 天或审计总量超过 1 GiB 时，从最旧的开始删除。删除前先向 `anchors.jsonl` 追加
-`{"pruned_through_seq":N,"last_hash":H,"ts":…}` 并 fsync，再删文件，再写 `audit.pruned`。校验时最旧剩余分段首条的 `prev` 必须等于最后一个锚点的 `last_hash`。
+**保留**：已封口的分段在早于 90 天或审计总量超过 1 GiB 时，从最旧的开始删除。每个待删分段必须接续上一个锚点（或前一段）并整段验链通过，否则不删、报 `ChainBroken`。
+先写 `audit.pruned`（同步；`data = {through_seq, last_hash, segments, bytes}`），再向 `anchors.jsonl` 追加
+`{"pruned_through_seq":N,"last_hash":H,"ts":…}` 并 fsync，最后逐个删文件、每删一个 fsync 目录。先写记录是为了让每个锚点都有链上的 `audit.pruned` 作证：
+全量校验要求最新的清理锚点能找到对应记录，否则“追加伪造锚点再删最旧分段”就查不出来。记录写了而锚点没写时崩溃无害（什么都没删，下次重来）；
+锚点写了而文件没删完时崩溃，下次启动删掉被最新锚点覆盖的分段（前提是其中最后一段的末条正是锚点记的那条，且不是最后一个分段），补删数记入 `OpenedAudit.pruned_leftovers`。
+校验时最旧剩余分段首条的 `prev` 必须等于最后一个锚点的 `last_hash`。
+
+**锚点的其他两种行**（带 `type`，清理锚点保持上面的无 `type` 格式）：隔离 `{"type":"quarantined","first_bad_seq","after_seq","after_hash","resume_seq","dir","segments","ts"}`
+（`dir`、`segments` 相对 `audit/`，`resume_seq` 必须大于 `after_seq + 1` 才算跳号接续）；全量校验通过 `{"type":"verified","through_seq","ts"}`。
+`anchors.jsonl` 末尾的残行（追加时崩溃）启动时截掉；其他坏行拒绝启动。
 
 #### 4.4.3 校验（T04 启动第 6 步）
 
@@ -251,7 +260,7 @@ pub struct SessionState {
 | `on_broken_chain` | 行为 |
 |---|---|
 | `refuse`（默认） | 拒绝启动。stderr 说明首个坏记录的分段与序号，以及修复入口：离线运行 `andromeda rescue audit-verify`（只读定位），确认后用隔离选项（§10 建议 T10 增加）执行下一行的隔离 |
-| `quarantine` | 把从坏记录所在分段起的全部分段移到 `audit/quarantine/<ts>/`；新段以最后一条合格记录为 `prev` 继续，序号取已见最大序号 + 1（不复用）；`daemon.started.data.audit_chain = {"status":"broken","first_bad_seq":…,"last_good_seq":…,"quarantined":[…]}`；姿态增加降级原因 `audit_chain_broken`，直到操作员完成一次全量校验 |
+| `quarantine` | 先追加隔离锚点（意图），删 `head.json`，再把从坏记录所在分段起的全部分段移到 `audit/quarantine/<ts>/`（目录 0700），最后建新段：以最后一条合格记录为 `prev`，序号取已见最大序号与被隔离分段名的最大值 + 1（不复用，序号用尽时拒绝启动）。任何一步后崩溃，下次启动按最新的隔离锚点补完，不会再隔离一次；`daemon.started.data.audit_chain = {"status":"broken","first_bad_seq":…,"last_good_seq":…,"quarantined":[…]}`；姿态增加降级原因 `audit_chain_broken`，每次启动都报告，直到操作员完成一次全量校验（`verify_all` 通过后 `mark_verified` 追加 `verified` 锚点） |
 
 尾部修复与会话、账本的恢复统计写进 `daemon.started.data.recovered`（§4.9.1），不另设事件。全量校验（`andromeda audit verify`）从最旧锚点开始逐段走完上述第 3 步，并比对内存中的链尾。
 哈希链能发现截断与非 root 篡改，**不防拥有 root 或 `andromeda` 账户的人**（00 §7）。
@@ -285,16 +294,24 @@ pub struct SessionState {
 
 - **写入**：`AuditLog::op` 生成一条写者步骤（可与会话记录同在一个事务里），`append` 写一条并返回序号。事件名必须在 `EVENT_KINDS` 里，它与 00 §7 的注册表由测试逐项比对；
   每行都必须能解析为通过 `AuditRecord::validate` 的记录（`ChainedLog` 的 `accept`，追加与打开时都检查）。`summary` 截到 200 字符。
+  `append` 写完后才做轮转与 `head.json`，这两步失败只记日志、不让已写入的记录报错。
 - **轮转**：每次写入后检查活动段大小（≥ `segment_max_bytes`）与已开时长（≥ `segment_max_age`），满足即经写者的 `replace_log` 在写者线程里同步旧段、按其链尾创建新段，中间不会插进别的写入。
-  `head.json` 每 `head_every_records` 条与 `settle`（正常停机）时原子替换。
-- **启动校验**（§4.4.3）：按封口分段的首、末记录检查分段首序号与 `prev` 是否接续（首段对最后一个清理锚点或创世值）；活动段完整走一遍，`head.json` 指向活动段且核对通过时从它续走，否则从段首走；尾部撕裂按 T03-3 修复。
-  封口分段的内部只由全量校验（`chain::verify`，供 `audit verify`）检查，与 §4.4.3 第 2 步一致。
-- **隔离**（`on_broken_chain = "quarantine"`）：断在活动段内时从该段起隔离；断在两个分段的交界时，**交界两侧都不可信，从前一段起隔离**。被移走的分段放进 `quarantine/<时间>/`；
-  新段以最后一条可信记录的哈希为 `prev`，序号取已见最大记录序号 + 1（不复用）；`anchors.jsonl` 追加一条 `{"type":"quarantined",…}` 记录这个跳号，此后的启动校验据此接续；`head.json` 删除。默认 `refuse` 时不改任何文件，返回 `ChainBroken`。
-- **锚点格式**：`anchors.jsonl` 每行带 `type`：清理为 `{"type":"pruned","pruned_through_seq","last_hash","ts"}`，隔离为 `{"type":"quarantined","first_bad_seq","after_seq","after_hash","resume_seq","quarantined","ts"}`（比 §4.4.2 多了 `type` 字段，以区分两种锚点）。
-- **保留**：只删封口分段，从最旧的开始，条件是末条早于 `retain_days` 或总量超过 `retain_max_bytes`；每删一段前先追加清理锚点并 `fsync`，全部删完后写 `audit.pruned`（`through_seq`、`last_hash`、`segments`）。
+  轮转、清理与查询开头共用一把异步锁，并发越过阈值的写入只轮转一次，查询拿到的活动段与链尾偏移一致。时长从活动段首条记录的时间算起（`OpenedAudit.active_opened_at`），不随每次启动重置。
+- **启动校验**（§4.4.3）：先补完中断的隔离与清理（§4.4.2），再按封口分段的首、末记录检查分段首序号与 `prev` 是否接续（首段对最后一个清理锚点或创世值）；活动段完整走一遍，`head.json` 指向活动段且核对通过时从它续走，否则从段首走；尾部撕裂按 T03-3 修复。
+  首行最多读一条记录的长度，非 UTF-8 或不是记录都按断裂处理。封口分段的内部只由全量校验检查，与 §4.4.3 第 2 步一致。
+- **隔离**（`on_broken_chain = "quarantine"`）：断在活动段内时从该段起隔离；断在两个分段的交界时，**交界两侧都不可信，从前一段起隔离**；`head.json` 指向已不存在的记录时什么都不移，只跳号。顺序与恢复见 §4.4.3 的表。
+  默认 `refuse` 时不改任何文件，返回 `ChainBroken`。未被 `verified` 锚点清除的隔离每次启动都以 `ChainStatus::Quarantined` 报告（`this_start` 区分是否本次发生）。
+- **全量校验**：`verify_all(dir)` 只读，从最新清理锚点起逐段 `chain::verify`，按隔离锚点跨过跳号，封口段有残尾即断裂，并要求最新清理锚点有对应的 `audit.pruned` 记录（`AnchorUnconfirmed`）；
+  `mark_verified` 追加 `verified` 锚点。T10 的 `rescue audit-verify` 与在线 `audit verify` 由此实现。
+- **锚点格式**见 §4.4.2；文件名常量 `ANCHORS`、`QUARANTINE` 与 `Paths::audit_anchors()`、`audit_quarantine()` 由测试比对。
+- **保留**：见 §4.4.2。
 - **查询**：按分段名跳过整段，只读到写者公布的链尾偏移，按 `after_seq`、事件名、会话过滤，单次最多扫描 `query_scan_max_records` 条，未完时给出续查游标 `next_after_seq`。
   每 1000 条一个偏移点的段内稀疏索引尚未实现（按段名跳段已足够 M1 的规模，留给 T03-13 的基准决定）；按主体的范围与长轮询是 T03-11，viewer 脱敏是 T03-14。
+- **与 §4.7.1 的差异**：`append` 由调用方给出持久性（§4.7.1 默认同步），返回序号而不是 `Ack`；`prune`、`query`、`settle` 是 async（要经写者），内部做阻塞 I/O，调用方应放到阻塞池或维护任务里；
+  `verify`、`tail` 由 `verify_all` 与写者的 `heads()` 提供。
+- **测试**：跨轮转的链与重开、8 路并发写入下的轮转、时长轮转不随启动重置、`head.json` 过旧回退、尾部撕裂、默认拒绝；对抗：篡改封口段交界、截断中间段、调换段序、删除活动段、首行非 UTF-8、缺中间段（均拒绝且不改文件）、
+  伪造清理锚点（启动通过、全量校验发现）、锚点哈希不符、往回跳的隔离锚点、序号溢出；崩溃点：清理在锚点后中断（P1）、隔离在移动前或建新段前中断、隔离后新段为空时重启；`head.json` 与三种锚点的 golden；
+  清理不删验链不过的分段、清理与隔离后的全量校验。
 
 ### 4.5 用量计数
 

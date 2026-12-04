@@ -1,27 +1,39 @@
 //! The audit log (T03 §4.4): segments, rotation, startup verification and
-//! quarantine, retention anchors, and queries.
+//! quarantine, retention anchors, full verification, and queries.
 //!
 //! Segments are `kernel/audit/<first_seq:020>.jsonl`, one [`AuditRecord`]
 //! per line, chained across segments. `head.json` speeds up the startup
-//! check; `anchors.jsonl` records what retention removed and where a
-//! quarantine resumed the chain, so verification can bridge both.
+//! check; `anchors.jsonl` records what retention removed, where a quarantine
+//! resumed the chain, and when a full verification last passed.
+//!
+//! Every change that takes several steps writes its intent first, so a crash
+//! is finished on the next start. Retention writes `audit.pruned`, then its
+//! anchor, then deletes; [`open_audit`] deletes what the newest anchor
+//! covers. Quarantine writes its anchor, then moves the segments, then
+//! creates the segment the chain resumes in; [`open_audit`] completes both.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use andromeda_core::audit::{GENESIS_HASH, previous_line_hash};
 use andromeda_core::{AuditRecord, CallId, ChangeId, GenerationId, Principal, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
 use crate::chain::{self, ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 use crate::writer::{Append, Durability, LogId, Txn, Writer, WriterError};
 
 /// The writer's name for the active audit segment.
 pub const AUDIT_LOG: &str = "audit";
+/// `Paths::audit_anchors()`, relative to the audit directory.
+pub const ANCHORS: &str = "anchors.jsonl";
+/// `Paths::audit_quarantine()`, relative to the audit directory.
+pub const QUARANTINE: &str = "quarantine";
+const HEAD: &str = "head.json";
 
 /// The 00 §7 event registry. Appending any other kind is refused.
 pub const EVENT_KINDS: &[&str] = &[
@@ -113,6 +125,10 @@ pub enum AuditError {
         first_bad_seq: u64,
         segment: PathBuf,
     },
+    #[error(
+        "the newest pruning anchor (through seq {through_seq}) has no matching audit.pruned record"
+    )]
+    AnchorUnconfirmed { through_seq: u64 },
     #[error(transparent)]
     Chain(#[from] ChainError),
     #[error("I/O error on {path}: {source}")]
@@ -135,6 +151,22 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> AuditError + '_ {
     }
 }
 
+fn sync_dir(dir: &Path) -> Result<(), AuditError> {
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
+}
+
+fn create_private_dir(path: &Path) -> Result<(), AuditError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(io(path))
+}
+
+fn record_window() -> u64 {
+    u64::try_from(chain::MAX_RECORD_BYTES + 1).unwrap_or(u64::MAX)
+}
+
 /// The record check every segment line must pass.
 #[must_use]
 pub fn valid_record(line: &[u8]) -> bool {
@@ -146,6 +178,12 @@ pub fn segment_name(first_seq: u64) -> String {
     format!("{first_seq:020}.jsonl")
 }
 
+fn segment_first(name: &str) -> Option<u64> {
+    name.strip_suffix(".jsonl")
+        .filter(|stem| stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|stem| stem.parse::<u64>().ok())
+}
+
 /// Segments sorted by their first sequence number.
 ///
 /// # Errors
@@ -154,13 +192,10 @@ pub fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AuditError> {
     let mut segments = Vec::new();
     for entry in fs::read_dir(dir).map_err(io(dir))? {
         let path = entry.map_err(io(dir))?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(first) = name
-            .strip_suffix(".jsonl")
-            .filter(|stem| stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|stem| stem.parse::<u64>().ok())
+        if let Some(first) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(segment_first)
         {
             segments.push((first, path));
         }
@@ -169,46 +204,83 @@ pub fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AuditError> {
     Ok(segments)
 }
 
-/// One line of `anchors.jsonl`.
+/// One line of `anchors.jsonl`. A pruning anchor keeps the untagged format
+/// of T03 §4.4.2 and F06 §3.5; the others carry a `type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Anchor {
+    Pruned(PrunedAnchor),
+    Marker(Marker),
+}
+
+/// Retention removed every record up to and including `pruned_through_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrunedAnchor {
+    pub pruned_through_seq: u64,
+    pub last_hash: String,
+    pub ts: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Anchor {
-    /// Retention removed every record up to and including this one.
-    Pruned {
-        pruned_through_seq: u64,
-        last_hash: String,
-        ts: DateTime<Utc>,
-    },
+pub enum Marker {
     /// A broken chain was quarantined: the chain resumes at `resume_seq`
     /// (never reusing a number) after the record `after_seq`/`after_hash`.
+    /// Written before `segments` move into `dir` (both relative to the
+    /// audit directory).
     Quarantined {
         first_bad_seq: u64,
         after_seq: u64,
         after_hash: String,
         resume_seq: u64,
-        quarantined: Vec<String>,
+        dir: String,
+        segments: Vec<String>,
         ts: DateTime<Utc>,
     },
+    /// A full verification passed through `through_seq`; earlier
+    /// quarantines no longer degrade the posture.
+    Verified { through_seq: u64, ts: DateTime<Utc> },
 }
 
-fn read_anchors(dir: &Path) -> Result<Vec<Anchor>, AuditError> {
-    let path = dir.join("anchors.jsonl");
-    match fs::read_to_string(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(AuditError::Io { path, source: e }),
-        Ok(text) => text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                serde_json::from_str(l)
-                    .map_err(|e| AuditError::Invalid(format!("anchors.jsonl: {e}")))
-            })
-            .collect(),
+/// Read `anchors.jsonl`. A partial last line (a crash during an append) is
+/// ignored, and cut off when `repair` is set; any other bad line is an error.
+fn read_anchors(dir: &Path, repair: bool) -> Result<Vec<Anchor>, AuditError> {
+    let path = dir.join(ANCHORS);
+    let bytes = match fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(AuditError::Io { path, source: e }),
+        Ok(bytes) => bytes,
+    };
+    let mut anchors = Vec::new();
+    let mut complete = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let Some(body) = line.strip_suffix(b"\n") else {
+            break;
+        };
+        complete += line.len();
+        if body.is_empty() {
+            continue;
+        }
+        let anchor = serde_json::from_slice(body).map_err(|e| {
+            AuditError::Invalid(format!("{ANCHORS} line {}: {e}", anchors.len() + 1))
+        })?;
+        anchors.push(anchor);
     }
+    if repair && complete < bytes.len() {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(io(&path))?;
+        file.set_len(u64::try_from(complete).unwrap_or(u64::MAX))
+            .and_then(|()| file.sync_all())
+            .map_err(io(&path))?;
+    }
+    Ok(anchors)
 }
 
 fn append_anchor(dir: &Path, anchor: &Anchor) -> Result<(), AuditError> {
-    let path = dir.join("anchors.jsonl");
+    let path = dir.join(ANCHORS);
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -218,10 +290,38 @@ fn append_anchor(dir: &Path, anchor: &Anchor) -> Result<(), AuditError> {
     line.push(b'\n');
     file.write_all(&line).map_err(io(&path))?;
     file.sync_all().map_err(io(&path))?;
-    File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
+    sync_dir(dir)
+}
+
+fn latest_pruned(anchors: &[Anchor]) -> Option<(u64, String)> {
+    anchors.iter().rev().find_map(|a| match a {
+        Anchor::Pruned(p) => Some((p.pruned_through_seq, p.last_hash.clone())),
+        Anchor::Marker(_) => None,
+    })
+}
+
+/// A quarantine bridges the gap from `after` to `next_first`.
+fn bridged(anchors: &[Anchor], after_seq: u64, after_hash: &str, next_first: u64) -> bool {
+    anchors.iter().any(|a| {
+        matches!(a, Anchor::Marker(Marker::Quarantined { after_seq: s, after_hash: h, resume_seq: r, .. })
+            if *s == after_seq && h == after_hash && *r == next_first && *r > s.saturating_add(1))
+    })
+}
+
+/// The newest quarantine not yet followed by a full verification.
+fn unresolved(anchors: &[Anchor]) -> Option<&Marker> {
+    for anchor in anchors.iter().rev() {
+        match anchor {
+            Anchor::Marker(Marker::Verified { .. }) => return None,
+            Anchor::Marker(q @ Marker::Quarantined { .. }) => return Some(q),
+            Anchor::Pruned(_) => {}
+        }
+    }
+    None
 }
 
 /// `head.json`: the last settled record, only to shorten the startup walk.
+/// It is saved only from synced records, so it never points past the files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeadFile {
@@ -233,9 +333,10 @@ pub struct HeadFile {
 
 fn write_head(dir: &Path, head: &HeadFile) -> Result<(), AuditError> {
     let tmp = dir.join(".head.json.tmp");
-    let path = dir.join("head.json");
+    let path = dir.join(HEAD);
+    let _ = fs::remove_file(&tmp);
     let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&tmp).map_err(io(&tmp))?;
@@ -243,18 +344,28 @@ fn write_head(dir: &Path, head: &HeadFile) -> Result<(), AuditError> {
     file.write_all(&text).map_err(io(&tmp))?;
     file.sync_all().map_err(io(&tmp))?;
     fs::rename(&tmp, &path).map_err(io(&path))?;
-    File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
+    sync_dir(dir)
 }
 
 fn read_head(dir: &Path) -> Option<HeadFile> {
-    serde_json::from_slice(&fs::read(dir.join("head.json")).ok()?).ok()
+    serde_json::from_slice(&fs::read(dir.join(HEAD)).ok()?).ok()
 }
 
-/// The last complete record of a sealed segment: (seq, hash, ts).
+fn remove_head(dir: &Path) -> Result<(), AuditError> {
+    match fs::remove_file(dir.join(HEAD)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(AuditError::Io {
+            path: dir.join(HEAD),
+            source: e,
+        }),
+        _ => sync_dir(dir),
+    }
+}
+
+/// The last complete record of a segment: (seq, hash, ts).
 fn last_record(path: &Path) -> Result<Option<(u64, String, DateTime<Utc>)>, AuditError> {
     let mut file = File::open(path).map_err(io(path))?;
     let len = file.metadata().map_err(io(path))?.len();
-    let window = len.min(chain::MAX_RECORD_BYTES as u64 + 1);
+    let window = len.min(record_window());
     file.seek(SeekFrom::Start(len - window)).map_err(io(path))?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf).map_err(io(path))?;
@@ -267,27 +378,46 @@ fn last_record(path: &Path) -> Result<Option<(u64, String, DateTime<Utc>)>, Audi
         .map(|r| (r.seq, previous_line_hash(line), r.ts)))
 }
 
-/// The first record of a segment: (seq, prev).
-fn first_record(path: &Path) -> Result<Option<(u64, String)>, AuditError> {
-    let mut reader = BufReader::new(File::open(path).map_err(io(path))?);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(io(path))?;
-    Ok(
-        serde_json::from_str::<AuditRecord>(line.trim_end_matches('\n'))
-            .ok()
-            .map(|r| (r.seq, r.prev)),
-    )
+/// The first record of a segment: (seq, prev, ts). Reads at most one
+/// record's worth; a first line that is not a record is `None`.
+fn first_record(path: &Path) -> Result<Option<(u64, String, DateTime<Utc>)>, AuditError> {
+    let file = File::open(path).map_err(io(path))?;
+    let mut reader = BufReader::new(file.take(record_window()));
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).map_err(io(path))?;
+    let Some(body) = line.strip_suffix(b"\n") else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<AuditRecord>(body)
+        .ok()
+        .map(|r| (r.seq, r.prev, r.ts)))
+}
+
+/// The largest `seq` any line of a file claims.
+fn max_seq_in(path: &Path) -> Result<u64, AuditError> {
+    let bytes = fs::read(path).map_err(io(path))?;
+    Ok(bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter_map(|v| v.get("seq").and_then(serde_json::Value::as_u64))
+        .max()
+        .unwrap_or(0))
 }
 
 /// What startup verification found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainStatus {
     Intact,
-    /// Broken segments were moved aside and the chain resumed (`quarantine` policy).
+    /// A quarantine not yet followed by a full verification: the posture
+    /// keeps `audit_chain_broken` until [`verify_all`] passes and
+    /// [`mark_verified`] records it (T03 §4.4.3).
     Quarantined {
         first_bad_seq: u64,
         last_good_seq: u64,
-        moved: Vec<PathBuf>,
+        /// Segment files moved, relative to the audit directory.
+        moved: Vec<String>,
+        /// The quarantine was decided by this start.
+        this_start: bool,
     },
 }
 
@@ -296,73 +426,143 @@ pub struct OpenedAudit {
     pub log: ChainedLog,
     /// The active segment's first sequence number.
     pub active_first_seq: u64,
+    /// When the active segment got its first record (for age rotation).
+    pub active_opened_at: DateTime<Utc>,
     pub recovery: Recovery,
     pub status: ChainStatus,
     /// Whether `head.json` shortened the walk.
     pub resumed_from_head: bool,
+    /// Segments an interrupted retention had anchored but not yet deleted.
+    pub pruned_leftovers: usize,
 }
 
-/// Startup step 6 (T03 §4.4.3): check segment continuity, walk the active
-/// segment (from `head.json` when it is valid), repair a torn tail, and
-/// handle a broken chain by policy.
+fn status_of(anchors: &[Anchor], this_start: bool) -> ChainStatus {
+    match unresolved(anchors) {
+        Some(Marker::Quarantined {
+            first_bad_seq,
+            after_seq,
+            dir,
+            segments,
+            ..
+        }) => ChainStatus::Quarantined {
+            first_bad_seq: *first_bad_seq,
+            last_good_seq: *after_seq,
+            moved: segments.iter().map(|s| format!("{dir}/{s}")).collect(),
+            this_start,
+        },
+        _ => ChainStatus::Intact,
+    }
+}
+
+fn opened_at(path: &Path, now: DateTime<Utc>) -> DateTime<Utc> {
+    first_record(path)
+        .ok()
+        .flatten()
+        .map_or(now, |(_, _, ts)| ts)
+}
+
+/// Startup step 6 (T03 §4.4.3): finish an interrupted quarantine or
+/// retention, check segment continuity, walk the active segment (from
+/// `head.json` when it is valid), repair a torn tail, and handle a broken
+/// chain by policy.
 ///
 /// # Errors
-/// I/O errors; [`AuditError::ChainBroken`] under the `refuse` policy.
+/// I/O errors, an unreadable `anchors.jsonl`, and
+/// [`AuditError::ChainBroken`] under the `refuse` policy.
 #[allow(clippy::too_many_lines)] // the §4.4.3 steps in order
 pub fn open_audit(
     dir: &Path,
     settings: &AuditSettings,
     now: DateTime<Utc>,
 ) -> Result<OpenedAudit, AuditError> {
-    let anchors = read_anchors(dir)?;
-    let pruned = anchors.iter().rev().find_map(|a| match a {
-        Anchor::Pruned {
-            pruned_through_seq,
-            last_hash,
-            ..
-        } => Some((*pruned_through_seq, last_hash.clone())),
-        Anchor::Quarantined { .. } => None,
-    });
-    let bridged = |after_seq: u64, after_hash: &str, next_first: u64| {
-        anchors.iter().any(|a| {
-            matches!(a, Anchor::Quarantined { after_seq: s, after_hash: h, resume_seq: r, .. }
-                if *s == after_seq && h == after_hash && *r == next_first)
-        })
-    };
+    let mut anchors = read_anchors(dir, true)?;
+    if let Some(Anchor::Marker(q @ Marker::Quarantined { .. })) = anchors.last() {
+        move_quarantined(dir, q)?;
+    }
+    let pruned = latest_pruned(&anchors);
+    let pruned_leftovers = finish_prune(dir, pruned.as_ref())?;
     let segments = list_segments(dir)?;
-    let Some((active_first, active_path)) = segments.last().cloned() else {
-        let start = pruned.map_or_else(ChainStart::genesis, |(seq, hash)| ChainStart {
-            first_seq: seq + 1,
-            prev: hash,
-        });
-        let path = dir.join(segment_name(start.first_seq));
+    let head = read_head(dir);
+    let start = pruned.unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
+    // Numbers known to have been used, so a quarantine never reuses one.
+    let known_max = anchors
+        .iter()
+        .filter_map(|a| match a {
+            Anchor::Marker(Marker::Quarantined { resume_seq, .. }) => {
+                Some(resume_seq.saturating_sub(1))
+            }
+            _ => None,
+        })
+        .chain(head.as_ref().map(|h| h.seq))
+        .fold(start.0, u64::max);
+    let refuse = settings.on_broken_chain == OnBrokenChain::Refuse;
+
+    let Some((last_first, last_path)) = segments.last().cloned() else {
+        // Nothing on disk: a new volume, or a quarantine that moved every
+        // segment and stopped before creating the next one.
+        if let Some(h) = head.as_ref().filter(|h| h.seq > start.0) {
+            // head.json saw synced records that are gone.
+            if refuse {
+                return Err(AuditError::ChainBroken {
+                    first_bad_seq: start.0 + 1,
+                    segment: dir.join(segment_name(h.segment)),
+                });
+            }
+            return quarantine(
+                dir,
+                &mut anchors,
+                &[],
+                0,
+                start.0 + 1,
+                &start,
+                known_max,
+                now,
+            );
+        }
+        let first_seq = match anchors.last() {
+            Some(Anchor::Marker(Marker::Quarantined {
+                after_seq,
+                after_hash,
+                resume_seq,
+                ..
+            })) if *after_seq == start.0 && *after_hash == start.1 => *resume_seq,
+            _ => start.0 + 1,
+        };
+        let chain_start = ChainStart {
+            first_seq,
+            prev: start.1.clone(),
+        };
         return Ok(OpenedAudit {
-            log: ChainedLog::create(&path, &start, valid_record)?,
-            active_first_seq: start.first_seq,
+            log: ChainedLog::create(
+                &dir.join(segment_name(first_seq)),
+                &chain_start,
+                valid_record,
+            )?,
+            active_first_seq: first_seq,
+            active_opened_at: now,
             recovery: Recovery::Clean,
-            status: ChainStatus::Intact,
+            status: status_of(&anchors, false),
             resumed_from_head: false,
+            pruned_leftovers,
         });
     };
 
-    // Continuity of the sealed segments, by their boundary records.
-    let mut expected = match &pruned {
-        Some((seq, hash)) => (*seq, hash.clone()),
-        None => (0, GENESIS_HASH.to_owned()),
-    };
+    // Continuity of the segments, by their boundary records.
+    let mut expected = start.clone();
     let mut break_at: Option<(usize, u64)> = None;
     for (i, (first, path)) in segments.iter().enumerate() {
+        let continues = |seq: u64, expected: &(u64, String)| {
+            seq == expected.0.saturating_add(1) || bridged(&anchors, expected.0, &expected.1, seq)
+        };
         let start_ok = match first_record(path)? {
-            Some((seq, prev)) => {
-                seq == *first
-                    && prev == expected.1
-                    && (seq == expected.0 + 1 || bridged(expected.0, &expected.1, seq))
+            Some((seq, prev, _)) => {
+                seq == *first && prev == expected.1 && continues(seq, &expected)
             }
             // An empty active segment is fine; an empty sealed one is not.
-            None => i + 1 == segments.len() && *first == expected.0 + 1,
+            None => i + 1 == segments.len() && continues(*first, &expected),
         };
         if !start_ok {
-            break_at = Some((i, expected.0 + 1));
+            break_at = Some((i, expected.0.saturating_add(1)));
             break;
         }
         if i + 1 < segments.len() {
@@ -375,22 +575,24 @@ pub fn open_audit(
     }
 
     let active_start = ChainStart {
-        first_seq: active_first,
+        first_seq: last_first,
         prev: expected.1.clone(),
     };
     let opened = if break_at.is_none() {
-        let head = read_head(dir).filter(|h| h.segment == active_first);
-        let resumed = head.as_ref().and_then(|h| {
-            let from = ChainHead {
-                seq: h.seq,
-                hash: h.hash.clone(),
-                offset: h.offset,
-            };
-            ChainedLog::open_from(&active_path, &from, valid_record).ok()
-        });
-        match resumed {
+        let from_head = head
+            .as_ref()
+            .filter(|h| h.segment == last_first)
+            .and_then(|h| {
+                let from = ChainHead {
+                    seq: h.seq,
+                    hash: h.hash.clone(),
+                    offset: h.offset,
+                };
+                ChainedLog::open_from(&last_path, &from, valid_record).ok()
+            });
+        match from_head {
             Some((log, recovery)) => Ok((log, recovery, true)),
-            None => ChainedLog::open(&active_path, &active_start, valid_record)
+            None => ChainedLog::open(&last_path, &active_start, valid_record)
                 .map(|(log, recovery)| (log, recovery, false)),
         }
     } else {
@@ -402,13 +604,72 @@ pub fn open_audit(
         })
     };
     match opened {
-        Ok((log, recovery, resumed_from_head)) => Ok(OpenedAudit {
-            log,
-            active_first_seq: active_first,
-            recovery,
-            status: ChainStatus::Intact,
-            resumed_from_head,
-        }),
+        Ok((log, recovery, resumed_from_head)) => {
+            // head.json is saved from synced records only: a head in a later
+            // segment, or past the tail, means records were removed.
+            let lost = head.as_ref().is_some_and(|h| {
+                h.segment > last_first || (h.segment == last_first && h.seq > log.head().seq)
+            });
+            if lost {
+                if refuse {
+                    return Err(AuditError::ChainBroken {
+                        first_bad_seq: log.head().seq + 1,
+                        segment: last_path,
+                    });
+                }
+                let good = (log.head().seq, log.head().hash.clone());
+                drop(log);
+                return quarantine(
+                    dir,
+                    &mut anchors,
+                    &segments,
+                    segments.len(),
+                    good.0 + 1,
+                    &good,
+                    known_max,
+                    now,
+                );
+            }
+            // A quarantine that stopped before creating its resume segment.
+            if let Some(Anchor::Marker(Marker::Quarantined {
+                after_seq,
+                after_hash,
+                resume_seq,
+                ..
+            })) = anchors.last()
+                && log.head().seq == *after_seq
+                && log.head().hash == *after_hash
+                && last_first < *resume_seq
+            {
+                let chain_start = ChainStart {
+                    first_seq: *resume_seq,
+                    prev: after_hash.clone(),
+                };
+                let log = ChainedLog::create(
+                    &dir.join(segment_name(*resume_seq)),
+                    &chain_start,
+                    valid_record,
+                )?;
+                return Ok(OpenedAudit {
+                    log,
+                    active_first_seq: *resume_seq,
+                    active_opened_at: now,
+                    recovery,
+                    status: status_of(&anchors, false),
+                    resumed_from_head: false,
+                    pruned_leftovers,
+                });
+            }
+            Ok(OpenedAudit {
+                log,
+                active_first_seq: last_first,
+                active_opened_at: opened_at(&last_path, now),
+                recovery,
+                status: status_of(&anchors, false),
+                resumed_from_head,
+                pruned_leftovers,
+            })
+        }
         Err(ChainError::Broken {
             path, expected_seq, ..
         }) => {
@@ -421,18 +682,21 @@ pub fn open_audit(
             if break_at.is_some() && index > 0 {
                 index -= 1;
             }
-            if settings.on_broken_chain == OnBrokenChain::Refuse {
+            if refuse {
                 return Err(AuditError::ChainBroken {
                     first_bad_seq: expected_seq,
                     segment: path,
                 });
             }
+            let good = expected_before(&segments, index, &start)?;
             quarantine(
                 dir,
+                &mut anchors,
                 &segments,
                 index,
                 expected_seq,
-                &expected_before(&segments, index, pruned.as_ref())?,
+                &good,
+                known_max,
                 now,
             )
         }
@@ -440,70 +704,137 @@ pub fn open_audit(
     }
 }
 
+/// Delete segments the newest pruning anchor covers (a retention that
+/// stopped between its anchor and its deletions). Only when the last of them
+/// ends at exactly the anchored record, and never the last segment;
+/// otherwise the continuity check reports the mismatch.
+fn finish_prune(dir: &Path, pruned: Option<&(u64, String)>) -> Result<usize, AuditError> {
+    let Some((through, hash)) = pruned else {
+        return Ok(0);
+    };
+    let segments = list_segments(dir)?;
+    let covered: Vec<&PathBuf> = segments
+        .iter()
+        .filter(|(first, _)| first <= through)
+        .map(|(_, path)| path)
+        .collect();
+    let Some(last) = covered.last() else {
+        return Ok(0);
+    };
+    if covered.len() == segments.len()
+        || !matches!(last_record(last)?, Some((seq, h, _)) if seq == *through && h == *hash)
+    {
+        return Ok(0);
+    }
+    for path in &covered {
+        fs::remove_file(path).map_err(io(path))?;
+        sync_dir(dir)?;
+    }
+    Ok(covered.len())
+}
+
 /// The last record before segment `index`: the end of the previous segment,
-/// or the last pruning anchor, or the genesis.
+/// or the newest pruning anchor, or the genesis.
 fn expected_before(
     segments: &[(u64, PathBuf)],
     index: usize,
-    pruned: Option<&(u64, String)>,
+    start: &(u64, String),
 ) -> Result<(u64, String), AuditError> {
     if index > 0
         && let Some((seq, hash, _)) = last_record(&segments[index - 1].1)?
     {
         return Ok((seq, hash));
     }
-    Ok(pruned
-        .cloned()
-        .unwrap_or_else(|| (0, GENESIS_HASH.to_owned())))
+    Ok(start.clone())
 }
 
+/// A quarantine directory name from an anchor: `quarantine/<one component>`.
+fn quarantine_dir(dir: &Path, rel: &str) -> Result<PathBuf, AuditError> {
+    let name = rel
+        .strip_prefix(QUARANTINE)
+        .and_then(|r| r.strip_prefix('/'));
+    let plain = name.is_some_and(|n| {
+        let mut parts = Path::new(n).components();
+        matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+    });
+    if plain {
+        Ok(dir.join(rel))
+    } else {
+        Err(AuditError::Invalid(format!("quarantine directory {rel:?}")))
+    }
+}
+
+/// Move the segments a quarantine anchor lists; idempotent.
+fn move_quarantined(dir: &Path, marker: &Marker) -> Result<(), AuditError> {
+    let Marker::Quarantined {
+        dir: rel, segments, ..
+    } = marker
+    else {
+        return Ok(());
+    };
+    let target = quarantine_dir(dir, rel)?;
+    create_private_dir(&target)?;
+    for name in segments {
+        if segment_first(name).is_none() {
+            return Err(AuditError::Invalid(format!("quarantined segment {name:?}")));
+        }
+        let from = dir.join(name);
+        if !from.exists() {
+            continue;
+        }
+        let to = target.join(name);
+        if to.exists() {
+            return Err(AuditError::Invalid(format!(
+                "{} is already quarantined",
+                to.display()
+            )));
+        }
+        fs::rename(&from, &to).map_err(io(&from))?;
+    }
+    sync_dir(&target)?;
+    sync_dir(&dir.join(QUARANTINE))?;
+    sync_dir(dir)
+}
+
+/// Quarantine `segments[index..]`: the anchor first, then `head.json` goes,
+/// then the moves, then the segment the chain resumes in.
+#[allow(clippy::too_many_arguments)]
 fn quarantine(
     dir: &Path,
+    anchors: &mut Vec<Anchor>,
     segments: &[(u64, PathBuf)],
     index: usize,
     first_bad_seq: u64,
     good: &(u64, String),
+    known_max: u64,
     now: DateTime<Utc>,
 ) -> Result<OpenedAudit, AuditError> {
-    let target = dir
-        .join("quarantine")
-        .join(now.format("%Y%m%dT%H%M%S%.3fZ").to_string());
-    fs::create_dir_all(&target).map_err(io(&target))?;
-    // Never reuse a sequence number: resume after the largest one seen.
-    let mut max_seen = good.0;
-    let mut moved = Vec::new();
+    let mut max_seen = good.0.max(known_max);
     for (first, path) in &segments[index..] {
-        // A segment name says its first record had this number, if it exists.
-        max_seen = max_seen.max(first.saturating_sub(1));
-        if let Ok(text) = fs::read(path) {
-            for line in text.split(|b| *b == b'\n') {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(line)
-                    && let Some(seq) = v.get("seq").and_then(serde_json::Value::as_u64)
-                {
-                    max_seen = max_seen.max(seq);
-                }
-            }
-        }
-        let to = target.join(path.file_name().unwrap_or_default());
-        fs::rename(path, &to).map_err(io(path))?;
-        moved.push(to);
+        // Past every quarantined name too: an empty segment's name is a
+        // number no record used, but the resume segment must not take it.
+        max_seen = max_seen.max(*first).max(max_seq_in(path)?);
     }
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(io(dir))?;
-    let resume = max_seen + 1;
-    append_anchor(
-        dir,
-        &Anchor::Quarantined {
-            first_bad_seq,
-            after_seq: good.0,
-            after_hash: good.1.clone(),
-            resume_seq: resume,
-            quarantined: moved.iter().map(|p| p.display().to_string()).collect(),
-            ts: now,
-        },
-    )?;
-    let _ = fs::remove_file(dir.join("head.json"));
+    let resume = max_seen
+        .checked_add(1)
+        .ok_or_else(|| AuditError::Invalid("audit sequence numbers are exhausted".into()))?;
+    let marker = Marker::Quarantined {
+        first_bad_seq,
+        after_seq: good.0,
+        after_hash: good.1.clone(),
+        resume_seq: resume,
+        dir: format!("{QUARANTINE}/{}", now.format("%Y%m%dT%H%M%S%.3fZ")),
+        segments: segments[index..]
+            .iter()
+            .map(|(first, _)| segment_name(*first))
+            .collect(),
+        ts: now,
+    };
+    let anchor = Anchor::Marker(marker.clone());
+    append_anchor(dir, &anchor)?;
+    anchors.push(anchor);
+    remove_head(dir)?;
+    move_quarantined(dir, &marker)?;
     let start = ChainStart {
         first_seq: resume,
         prev: good.1.clone(),
@@ -512,14 +843,117 @@ fn quarantine(
     Ok(OpenedAudit {
         log,
         active_first_seq: resume,
+        active_opened_at: now,
         recovery: Recovery::Clean,
-        status: ChainStatus::Quarantined {
-            first_bad_seq,
-            last_good_seq: good.0,
-            moved,
-        },
+        status: status_of(anchors, true),
         resumed_from_head: false,
+        pruned_leftovers: 0,
     })
+}
+
+/// What a full verification walked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub last_hash: String,
+    pub segments: usize,
+    /// Quarantine gaps the chain was bridged across.
+    pub bridges: usize,
+}
+
+/// Full verification (T03 §4.4.3, F06 §3.5): every record of every segment,
+/// from the newest pruning anchor, across quarantine bridges. The newest
+/// pruning anchor must be confirmed by an `audit.pruned` record in the
+/// chain, so appending a forged anchor and deleting old segments is found.
+/// Read-only and safe while the daemon writes (a torn tail is allowed only
+/// in the active segment).
+///
+/// # Errors
+/// [`AuditError::ChainBroken`], [`AuditError::AnchorUnconfirmed`], I/O errors.
+pub fn verify_all(dir: &Path) -> Result<VerifyReport, AuditError> {
+    let anchors = read_anchors(dir, false)?;
+    let pruned = latest_pruned(&anchors);
+    let mut expected = pruned
+        .clone()
+        .unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
+    let mut report = VerifyReport {
+        first_seq: expected.0 + 1,
+        last_seq: expected.0,
+        last_hash: expected.1.clone(),
+        segments: 0,
+        bridges: 0,
+    };
+    let mut confirmed = pruned.is_none();
+    let segments = list_segments(dir)?;
+    for (i, (first, path)) in segments.iter().enumerate() {
+        let broken = |seq: u64| AuditError::ChainBroken {
+            first_bad_seq: seq,
+            segment: path.clone(),
+        };
+        if *first != expected.0.saturating_add(1) {
+            if !bridged(&anchors, expected.0, &expected.1, *first) {
+                return Err(broken(expected.0.saturating_add(1)));
+            }
+            report.bridges += 1;
+        }
+        let start = ChainStart {
+            first_seq: *first,
+            prev: expected.1.clone(),
+        };
+        let (head, recovery) = chain::verify(path, &start, valid_record).map_err(|e| match e {
+            ChainError::Broken { expected_seq, .. } => broken(expected_seq),
+            other => other.into(),
+        })?;
+        if recovery != Recovery::Clean && i + 1 < segments.len() {
+            return Err(broken(head.seq + 1));
+        }
+        if !confirmed && let Some(p) = &pruned {
+            confirmed = has_pruned_record(path, p)?;
+        }
+        expected = (head.seq, head.hash);
+        report.segments += 1;
+    }
+    if !confirmed {
+        return Err(AuditError::AnchorUnconfirmed {
+            through_seq: pruned.map_or(0, |p| p.0),
+        });
+    }
+    report.last_seq = expected.0;
+    report.last_hash = expected.1;
+    Ok(report)
+}
+
+fn has_pruned_record(path: &Path, (through, hash): &(u64, String)) -> Result<bool, AuditError> {
+    let bytes = fs::read(path).map_err(io(path))?;
+    Ok(bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| line.windows(12).any(|w| w == b"audit.pruned"))
+        .filter_map(|line| serde_json::from_slice::<AuditRecord>(line).ok())
+        .any(|r| {
+            r.kind == "audit.pruned"
+                && r.data["through_seq"].as_u64() == Some(*through)
+                && r.data["last_hash"].as_str() == Some(hash.as_str())
+        }))
+}
+
+/// Record a passed full verification, ending the degraded status of earlier
+/// quarantines.
+///
+/// # Errors
+/// `anchors.jsonl` cannot be written.
+pub fn mark_verified(
+    dir: &Path,
+    report: &VerifyReport,
+    now: DateTime<Utc>,
+) -> Result<(), AuditError> {
+    append_anchor(
+        dir,
+        &Anchor::Marker(Marker::Verified {
+            through_seq: report.last_seq,
+            ts: now,
+        }),
+    )
 }
 
 /// One event before the writer assigns its sequence number and hash link.
@@ -563,6 +997,8 @@ pub struct AuditLog {
     writer: Writer,
     dir: PathBuf,
     settings: AuditSettings,
+    /// Held across rotation, retention and the start of a query, so they
+    /// see one active segment.
     rotation: Arc<Mutex<Rotation>>,
 }
 
@@ -576,13 +1012,15 @@ impl std::fmt::Debug for AuditLog {
 
 impl AuditLog {
     /// Wrap a writer that owns the active segment under [`AUDIT_LOG`].
+    /// `opened_at` is [`OpenedAudit::active_opened_at`], so age rotation
+    /// does not restart with every daemon start.
     #[must_use]
     pub fn new(
         writer: Writer,
         dir: &Path,
         settings: AuditSettings,
         active_first_seq: u64,
-        now: DateTime<Utc>,
+        opened_at: DateTime<Utc>,
     ) -> Self {
         Self {
             writer,
@@ -590,7 +1028,7 @@ impl AuditLog {
             settings,
             rotation: Arc::new(Mutex::new(Rotation {
                 active_first_seq,
-                opened_at: now,
+                opened_at,
                 since_head: 0,
             })),
         }
@@ -625,10 +1063,12 @@ impl AuditLog {
         }))
     }
 
-    /// Append one event and return its sequence number.
+    /// Append one event and return its sequence number. Rotation and head
+    /// saving run afterwards; their failure is logged, not returned, because
+    /// the record is already written.
     ///
     /// # Errors
-    /// Unknown kinds, writer failures and rotation failures.
+    /// Unknown kinds and writer failures.
     pub async fn append(
         &self,
         event: AuditEvent,
@@ -642,38 +1082,36 @@ impl AuditLog {
                 durability,
             })
             .await?;
-        let seq = ack.assigned[0].seq;
-        self.after_append(now).await?;
-        Ok(seq)
+        if let Err(e) = self.after_append(now).await {
+            tracing::warn!(error = %e, "audit rotation or head.json update failed after an append");
+        }
+        Ok(ack.assigned[0].seq)
     }
 
     /// Rotate when the active segment is too large or too old, and save the
-    /// head every `head_every_records`. Call after appends made through [`AuditLog::op`].
+    /// head every `head_every_records`. Call after appends made through
+    /// [`AuditLog::op`]. Concurrent calls are serialized, so one threshold
+    /// crossing rotates once.
     ///
     /// # Errors
     /// Writer failures or I/O errors.
     pub async fn after_append(&self, now: DateTime<Utc>) -> Result<(), AuditError> {
+        let mut r = self.rotation.lock().await;
         let heads = self.writer.heads().await?;
         let Some(head) = heads.get(&LogId::new(AUDIT_LOG)).cloned() else {
             return Ok(());
         };
-        let (rotate, save_head, active) = {
-            let mut r = self.rotation.lock().unwrap_or_else(PoisonError::into_inner);
-            r.since_head += 1;
-            let age = now
-                .signed_duration_since(r.opened_at)
-                .to_std()
-                .unwrap_or_default();
-            let rotate = head.offset >= self.settings.segment_max_bytes
-                || age >= self.settings.segment_max_age;
-            let save = r.since_head >= self.settings.head_every_records;
-            if save {
-                r.since_head = 0;
-            }
-            (rotate && head.offset > 0, save, r.active_first_seq)
-        };
-        if save_head {
-            self.save_head(active, &head)?;
+        r.since_head += 1;
+        let age = now
+            .signed_duration_since(r.opened_at)
+            .to_std()
+            .unwrap_or_default();
+        let rotate = head.offset > 0
+            && (head.offset >= self.settings.segment_max_bytes
+                || age >= self.settings.segment_max_age);
+        if r.since_head >= self.settings.head_every_records {
+            r.since_head = 0;
+            self.save_head(r.active_first_seq).await?;
         }
         if rotate {
             let dir = self.dir.clone();
@@ -690,14 +1128,20 @@ impl AuditLog {
                     )
                 })
                 .await?;
-            let mut r = self.rotation.lock().unwrap_or_else(PoisonError::into_inner);
             r.active_first_seq = old.seq + 1;
             r.opened_at = now;
         }
         Ok(())
     }
 
-    fn save_head(&self, segment: u64, head: &ChainHead) -> Result<(), AuditError> {
+    /// Save `head.json` from a synced point: the head is read first, then
+    /// everything up to it is flushed.
+    async fn save_head(&self, segment: u64) -> Result<(), AuditError> {
+        let heads = self.writer.heads().await?;
+        let Some(head) = heads.get(&LogId::new(AUDIT_LOG)) else {
+            return Ok(());
+        };
+        self.writer.flush().await?;
         write_head(
             &self.dir,
             &HeadFile {
@@ -714,100 +1158,120 @@ impl AuditLog {
     /// # Errors
     /// Writer failures or I/O errors.
     pub async fn settle(&self) -> Result<(), AuditError> {
-        self.writer.flush().await?;
-        let heads = self.writer.heads().await?;
-        if let Some(head) = heads.get(&LogId::new(AUDIT_LOG)) {
-            let active = self
-                .rotation
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .active_first_seq;
-            self.save_head(active, head)?;
-        }
-        Ok(())
+        let r = self.rotation.lock().await;
+        self.save_head(r.active_first_seq).await
     }
 
     /// Retention (T03 §4.4.2): delete sealed segments older than
-    /// `retain_days` or beyond `retain_max_bytes`, oldest first. An anchor is
-    /// synced before each deletion, then `audit.pruned` is written.
+    /// `retain_days` or beyond `retain_max_bytes`, oldest first. Each one
+    /// must continue the chain and verify inside before it is chosen. Then
+    /// `audit.pruned` is written (synced), then the anchor, then the files
+    /// go, the directory synced after each; [`open_audit`] finishes a
+    /// retention that stopped part way. Blocking I/O: run it off the
+    /// request path.
     ///
     /// # Errors
-    /// I/O errors or writer failures.
+    /// [`AuditError::ChainBroken`] when a segment due for deletion does not
+    /// verify (nothing is deleted), I/O errors or writer failures.
     pub async fn prune(&self, now: DateTime<Utc>) -> Result<Vec<PathBuf>, AuditError> {
-        let active = self
-            .rotation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_first_seq;
+        let rotation = self.rotation.lock().await;
+        let active = rotation.active_first_seq;
+        let anchors = read_anchors(&self.dir, true)?;
+        let mut expected = latest_pruned(&anchors).unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
         let segments = list_segments(&self.dir)?;
-        let mut sizes: Vec<(u64, PathBuf, u64)> = segments
-            .into_iter()
-            .map(|(first, path)| {
-                let size = fs::metadata(&path).map_or(0, |m| m.len());
-                (first, path, size)
-            })
-            .collect();
-        let mut total: u64 = sizes.iter().map(|s| s.2).sum();
+        let mut total: u64 = segments
+            .iter()
+            .map(|(_, p)| fs::metadata(p).map_or(0, |m| m.len()))
+            .sum();
         let cutoff = now - chrono::Duration::days(i64::from(self.settings.retain_days));
-        let mut removed = Vec::new();
-        let mut through = None;
-        for (first, path, size) in sizes.drain(..) {
+        let mut chosen = Vec::new();
+        let mut bytes = 0_u64;
+        for (first, path) in segments {
             if first >= active {
                 break;
             }
-            let Some((seq, hash, ts)) = last_record(&path)? else {
+            let Some((_, _, ts)) = last_record(&path)? else {
                 break;
             };
             if ts >= cutoff && total <= self.settings.retain_max_bytes {
                 break;
             }
-            append_anchor(
-                &self.dir,
-                &Anchor::Pruned {
-                    pruned_through_seq: seq,
-                    last_hash: hash.clone(),
-                    ts: now,
-                },
-            )?;
-            fs::remove_file(&path).map_err(io(&path))?;
+            let broken = || AuditError::ChainBroken {
+                first_bad_seq: expected.0.saturating_add(1),
+                segment: path.clone(),
+            };
+            if first != expected.0.saturating_add(1)
+                && !bridged(&anchors, expected.0, &expected.1, first)
+            {
+                return Err(broken());
+            }
+            let start = ChainStart {
+                first_seq: first,
+                prev: expected.1.clone(),
+            };
+            let Ok((head, Recovery::Clean)) = chain::verify(&path, &start, valid_record) else {
+                return Err(broken());
+            };
+            let size = fs::metadata(&path).map_or(0, |m| m.len());
             total = total.saturating_sub(size);
-            through = Some((seq, hash));
-            removed.push(path);
+            bytes += size;
+            expected = (head.seq, head.hash);
+            chosen.push(path);
         }
-        if let Some((seq, hash)) = through {
-            File::open(&self.dir)
-                .and_then(|d| d.sync_all())
-                .map_err(io(&self.dir))?;
-            let mut event = AuditEvent::new(
-                "audit.pruned",
-                Principal::Kernel,
-                format!("pruned through seq {seq}"),
-            );
-            event.data = serde_json::json!({
-                "through_seq": seq,
-                "last_hash": hash,
-                "segments": removed.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect::<Vec<_>>(),
-            });
-            self.append(event, Durability::Sync, now).await?;
+        if chosen.is_empty() {
+            return Ok(chosen);
         }
-        Ok(removed)
+        let (through, hash) = expected;
+        let mut event = AuditEvent::new(
+            "audit.pruned",
+            Principal::Kernel,
+            format!("pruned through seq {through}"),
+        );
+        event.data = serde_json::json!({
+            "through_seq": through,
+            "last_hash": hash,
+            "segments": chosen.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "bytes": bytes,
+        });
+        self.writer
+            .write(Txn {
+                appends: vec![Self::op(event, now)?],
+                durability: Durability::Sync,
+            })
+            .await?;
+        append_anchor(
+            &self.dir,
+            &Anchor::Pruned(PrunedAnchor {
+                pruned_through_seq: through,
+                last_hash: hash,
+                ts: now,
+            }),
+        )?;
+        for path in &chosen {
+            fs::remove_file(path).map_err(io(path))?;
+            sync_dir(&self.dir)?;
+        }
+        drop(rotation);
+        Ok(chosen)
     }
 
     /// Records with `seq > after_seq`, optionally of some kinds or one
     /// session, at most `limit`, scanning at most `query_scan_max_records`.
-    /// Reads only up to the writer's published head. Blocking: run it on the
-    /// blocking pool.
+    /// Reads only up to the writer's published head, taken together with
+    /// the active segment so a rotation cannot split them. Blocking I/O:
+    /// run it on the blocking pool.
     ///
     /// # Errors
     /// I/O errors or writer failures.
     pub async fn query(&self, q: &AuditQuery) -> Result<AuditPage, AuditError> {
-        let heads = self.writer.heads().await?;
-        let limit_offset = heads.get(&LogId::new(AUDIT_LOG)).map_or(0, |h| h.offset);
-        let active = self
-            .rotation
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_first_seq;
+        let (active, limit_offset) = {
+            let r = self.rotation.lock().await;
+            let heads = self.writer.heads().await?;
+            (
+                r.active_first_seq,
+                heads.get(&LogId::new(AUDIT_LOG)).map_or(0, |h| h.offset),
+            )
+        };
         scan_segments(
             &self.dir,
             q,
@@ -845,9 +1309,12 @@ fn scan_segments(
     let mut scanned = 0_u64;
     let mut last_seq;
     for (i, (first, path)) in segments.iter().enumerate() {
+        if *first > active {
+            break;
+        }
         // Skip whole segments that end before the cursor.
         if let Some((next_first, _)) = segments.get(i + 1)
-            && *next_first <= q.after_seq + 1
+            && *next_first <= q.after_seq.saturating_add(1)
         {
             continue;
         }

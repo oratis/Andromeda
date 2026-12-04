@@ -14,7 +14,7 @@ pub mod writer;
 pub use admission::{AdmissionError, CapabilityAdmission};
 pub use audit::{
     AuditError, AuditEvent, AuditLog, AuditPage, AuditQuery, AuditSettings, ChainStatus,
-    OnBrokenChain, OpenedAudit, open_audit,
+    OnBrokenChain, OpenedAudit, VerifyReport, mark_verified, open_audit, verify_all,
 };
 pub use chain::{ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 pub use service::{
