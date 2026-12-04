@@ -1,0 +1,236 @@
+//! The posture decision (T07 §4.5): a pure function of the report, the
+//! overrides and the time. Same inputs, same posture; no I/O, no clock.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use andromeda_core::{
+    DegradedReason, EgressControl, IsolationLevel, MachineBoundary, Posture, PostureKind,
+    PrincipalSeparation, SandboxFeature,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::linux::mounts::personal_mounts;
+use crate::overrides::PostureConfig;
+use crate::registry::reason;
+use crate::report::{EnvReport, Platform, Signal, Suggests};
+
+/// 2 CPUs.
+pub const MIN_CPU_MILLIS: u32 = 2000;
+/// 5.5 GiB: room for the decimal "6 GB" and a VM kernel's reserved memory.
+pub const MIN_MEMORY_BYTES: u64 = 11 * (1 << 29);
+
+/// Why the posture came out as it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Explain {
+    /// `forced_personal`, `no_provable_boundary`, `personal_mounts_present`.
+    pub kind_reasons: Vec<String>,
+    /// The signals that support the boundary verdict.
+    pub boundary_signals: Vec<Signal>,
+    /// `assume_boundary`, `not_personal`, `force_personal`.
+    pub overrides_applied: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostureDecision {
+    pub posture: Posture,
+    pub explain: Explain,
+}
+
+fn suggests(boundary: MachineBoundary) -> Option<Suggests> {
+    match boundary {
+        MachineBoundary::Container => Some(Suggests::Container),
+        MachineBoundary::Vm => Some(Suggests::Vm),
+        MachineBoundary::None => Some(Suggests::BareMetal),
+        _ => None,
+    }
+}
+
+fn separated(report: &EnvReport) -> bool {
+    let id = &report.identity;
+    match (id.harness_uid, id.tool_uid) {
+        (Some(h), Some(t)) => {
+            let ids = [id.kernel_uid, h, t];
+            ids.iter().all(|u| *u != 0) && ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]
+        }
+        _ => false,
+    }
+}
+
+fn has_landlock(features: &BTreeSet<SandboxFeature>) -> Option<u8> {
+    features.iter().find_map(|f| match f {
+        SandboxFeature::Landlock { abi } => Some(*abi),
+        _ => None,
+    })
+}
+
+/// Decide the posture (T07 §4.5). Total: every input gives a posture.
+#[must_use]
+pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) -> PostureDecision {
+    let mut overrides = Vec::new();
+    let mut boundary = report.boundary.detected;
+    if boundary == MachineBoundary::Unknown
+        && let Some(assumed @ (MachineBoundary::Container | MachineBoundary::Vm)) =
+            cfg.harness.assume_boundary
+    {
+        boundary = assumed;
+        overrides.push("assume_boundary".to_owned());
+    }
+    let personal: Vec<PathBuf> = personal_mounts(&report.mounts, &cfg.harness.not_personal);
+    if personal != personal_mounts(&report.mounts, &[]) {
+        overrides.push("not_personal".to_owned());
+    }
+
+    let mut kind_reasons = Vec::new();
+    let forced = cfg.deploy.force_personal || cfg.harness.force_personal;
+    if forced {
+        kind_reasons.push("forced_personal".to_owned());
+        if cfg.harness.force_personal {
+            overrides.push("force_personal".to_owned());
+        }
+    }
+    if !matches!(
+        boundary,
+        MachineBoundary::Container | MachineBoundary::Vm | MachineBoundary::Jail
+    ) {
+        kind_reasons.push("no_provable_boundary".to_owned());
+    }
+    if !personal.is_empty() {
+        kind_reasons.push("personal_mounts_present".to_owned());
+    }
+    let kind = if kind_reasons.is_empty() {
+        PostureKind::Disposable
+    } else {
+        PostureKind::Personal
+    };
+
+    let sandbox = report.sandbox.as_ref();
+    let principal_separation = if sandbox.is_some_and(|s| s.uid_separation) && separated(report) {
+        PrincipalSeparation::Full
+    } else {
+        PrincipalSeparation::Degraded
+    };
+    let egress_control = if sandbox.is_some_and(|s| s.egress_filter) {
+        EgressControl::Enforced
+    } else if report.egress_proxy_running {
+        EgressControl::Cooperative
+    } else {
+        EgressControl::None
+    };
+    let features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
+
+    let mut degraded = degraded(
+        report,
+        boundary,
+        kind,
+        &personal,
+        &features,
+        principal_separation,
+        egress_control,
+    );
+    degraded.sort_by(|a, b| a.code.cmp(&b.code));
+
+    let wanted = suggests(boundary);
+    let boundary_signals = report
+        .boundary
+        .signals
+        .iter()
+        .filter(|s| Some(s.suggests) == wanted)
+        .cloned()
+        .collect();
+    PostureDecision {
+        posture: Posture {
+            kind,
+            boundary,
+            principal_separation,
+            egress_control,
+            sandbox_backend: sandbox.map_or_else(|| "none".to_owned(), |s| s.backend.clone()),
+            sandbox_features: features,
+            personal_mounts: personal,
+            cpu_limit_millis: report.resources.cpu_limit_millis,
+            memory_limit_bytes: report.resources.memory_limit_bytes,
+            degraded,
+            determined_at: now,
+        },
+        explain: Explain {
+            kind_reasons,
+            boundary_signals,
+            overrides_applied: overrides,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn degraded(
+    report: &EnvReport,
+    boundary: MachineBoundary,
+    kind: PostureKind,
+    personal: &[PathBuf],
+    features: &BTreeSet<SandboxFeature>,
+    separation: PrincipalSeparation,
+    egress: EgressControl,
+) -> Vec<DegradedReason> {
+    let mut out = Vec::new();
+    match &report.sandbox {
+        None => out.push(reason("no_privileged_helper", None)),
+        Some(s) => {
+            if separation == PrincipalSeparation::Degraded {
+                out.push(reason("uid_separation_unavailable", None));
+            }
+            if !s.selftest_failed.is_empty() {
+                out.push(reason(
+                    "sandbox_selftest_failed",
+                    Some(&s.selftest_failed.join(", ")),
+                ));
+            }
+            match has_landlock(features) {
+                None => out.push(reason("landlock_unavailable", None)),
+                Some(abi) if abi < 6 => {
+                    out.push(reason("landlock_abi_limited", Some(&format!("ABI {abi}"))));
+                }
+                Some(_) => {}
+            }
+            if !features.contains(&SandboxFeature::Seccomp) {
+                out.push(reason("seccomp_unavailable", None));
+            }
+            if !s.cgroup_delegated {
+                out.push(reason("cgroup_not_delegated", None));
+            }
+        }
+    }
+    if kind == PostureKind::Personal
+        && !personal.is_empty()
+        && !features.contains(&SandboxFeature::PersonalDataHidden)
+    {
+        out.push(reason("personal_data_unhidden", None));
+    }
+    match egress {
+        EgressControl::Cooperative => out.push(reason("egress_not_enforced", None)),
+        EgressControl::None => out.push(reason("egress_uncontrolled", None)),
+        EgressControl::Enforced => {}
+    }
+    match boundary {
+        MachineBoundary::None => out.push(reason("no_machine_boundary", None)),
+        MachineBoundary::Unknown => out.push(reason("boundary_unknown", None)),
+        _ => {}
+    }
+    if report
+        .harness_attestation
+        .as_ref()
+        .is_some_and(|a| a.level == IsolationLevel::None)
+    {
+        out.push(reason("harness_unsandboxed", None));
+    }
+    if report.platform == Platform::Android {
+        out.push(reason("single_uid_platform", None));
+    }
+    let r = &report.resources;
+    if r.cpu_limit_millis.is_some_and(|c| c < MIN_CPU_MILLIS)
+        || r.memory_limit_bytes.is_some_and(|m| m < MIN_MEMORY_BYTES)
+    {
+        out.push(reason("resources_below_minimum", None));
+    }
+    out
+}

@@ -304,12 +304,16 @@ degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`resources_below_minimum` 只在限额已知且低于门槛时产生，5.5 GiB 按 5.5 × 2³⁰ 字节计。
+
 两点说明：
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
 
 ### 4.6 `DegradedReason` 注册表
+
+实现：[`registry.rs`](../../../crates/andromeda-env/src/registry.rs) 的 `REGISTRY`，按码排序，逐项（码与级别）锁定测试在 [`tests/determine.rs`](../../../crates/andromeda-env/tests/determine.rs)。`message` 是英文的一句说明，带细节时以括号追加（如自检失败的检查名、Landlock 的 ABI）。
 
 码是稳定字符串，改名即破坏性变更；`message` 面向人、可本地化。新增码要改这张表与 `registry.rs` 的锁定测试。“级别”决定 `doctor` 的呈现（§4.10），不进 T01 的结构。
 
@@ -531,6 +535,8 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 | `AndroidProbe` | 桩，M4，T16 | 边界恒为 `AppSandbox`；`principal_separation = degraded`，附 `single_uid_platform`；出网至多 `cooperative` |
 
 `determine` 对所有平台相同；平台差异只在 `collect`。
+
+实现（T07-7）：[`collect.rs`](../../../crates/andromeda-env/src/collect.rs)。`ProbeContext` 按实现收敛为：`fs`、`sys`、`sandbox`、`harness_attestation`、`egress_proxy_running`、`host_channel_vsock`（部署配置声明的边界信号）、`deploy`（M1 声明）、`identity`（T04 启动第 2 步解析出的三个 UID，即 `IdentityFinding`）、`ours`（M5 的路径）、`arch`、`now`。`HostFacts` 随 T07-13（M3）加入。v0.2.0 只有 `LinuxProbe`，`probe_for_current_platform()` 在任何构建上都返回它，读不到的项按“未知”报告。`collect` 在助手报告的 Landlock ABI 与从文件推断的不同时记一条 `notes`，以助手为准。
 
 ### 4.12 失败路径、性能、安全与隐私
 
