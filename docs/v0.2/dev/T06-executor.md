@@ -133,7 +133,7 @@ memory_fallback = "none"            # none | rlimit_as：没有 cgroup 时是否
 set = {}
 ```
 
-路径变量：`${workspace}`（规范前缀 `/workspace`；与 T02 §4.2 的别名表一致，`/workspace` 与 `$ANDROMEDA_HOME/workspace` 两个路径都授予）、`${andromeda_home}`、`${lisa_home}`、`${agent_home}`（`/workspace/.home`，§10 #6）、`${tool_runtime_dir}`（`/run/user/<tool UID>`）。
+路径变量：`${workspace}`（规范前缀 `/workspace`；与 T02 §4.2 的别名表一致，`/workspace` 与 `$ANDROMEDA_HOME/workspace` 两个路径都授予）、`${andromeda_home}`、`${lisa_home}`、`${agent_home}`（`/workspace/.home`，§10 #6；同样按工作区的每个拼写各展开一项）、`${tool_runtime_dir}`（`/run/user/<tool UID>`）。变量只能出现在路径开头，其后的部分必须以 `/` 开始；展开结果必须是已归一化的绝对路径。取值全部来自 T01 的 `Paths`，代码不写死路径。
 
 **内置拒绝集合**（编译进二进制，与 T02 §4.3 的内置拒绝根逐条对应）。Landlock 是白名单，“拒绝”的实现方式是从授予里扣除（§4.7）：
 
@@ -155,12 +155,18 @@ set = {}
 
 | # | 规则 |
 |---|---|
-| P1 | 文件 root 拥有、组与其他不可写；`name` 等于文件名；未知键即拒绝 |
-| P2 | 所有路径展开后是可归一化的绝对路径 |
+| P1 | 文件是普通文件（不是符号链接）、root 拥有、组与其他不可写；`name` 等于文件名；名称不是保留的 `kernel-daemon`；未知键即拒绝 |
+| P2 | 所有路径展开后是已归一化的绝对路径；`devices` 每项在 `/dev` 之下 |
 | P3 | `accounts` 含 `tool` 时 `deny` 必须含 `@kernel_private` 与 `@tool_private`；含 `harness` 时必须含 `@kernel_private` |
-| P4 | `write`、`extra_write_under` 不与写拒绝集合相交（相等、祖先、后代都算） |
+| P4 | `write`、`extra_write_under` 不与写拒绝集合、也不与本档位 `deny` 展开出的路径相交（相等、祖先、后代都算） |
 | P5 | `network.default` 不宽于 `network.max`（严格度按 T02 §4.7：`none < gateway_only < allowlist < full`） |
 | P6 | `syscalls.policy` 是内置策略名；`landlock_scopes` 取值合法 |
+
+另有归入 `schema` 的检查：`schema = 1`；`accounts`、`kinds` 非空且不重复；`oom_score_adj` 在 0–1000；`nofile` 在 1–2²⁰；`memory_fallback` 取值合法；`[env].set` 不含保留名（T01 §4.4）。
+
+实现：[`profile/`](../../../crates/andromeda-executor/src/profile/mod.rs)。出厂档位文件在 [`crates/andromeda-executor/profiles/`](../../../crates/andromeda-executor/profiles/workspace.toml)，由 T12 的 `stage-andromeda.sh` 装到 `/usr/lib/andromeda/sandbox/profiles/`。`kernel-daemon` 不是文件，只是保留名。内置拒绝集合与 T02 `builtin.toml` 的 `deny_path` 逐条对应，测试会解析 T02 的文件做比对。T06 在其上只多出两项：`@kernel_private` 含助手私有目录 `/run/andromeda-sandbox`（规则 id `runtime_dir`），写拒绝集合含 `harness.d`（规则 id `harness_view`）。
+
+H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `account`、`kind`（H5），`write_roots` 落在 `extra_write_under` 之内且与写拒绝集合、本档位拒绝集合都不相交（H8），网络需求不宽于 `network.max`（H9）。
 
 **出厂档位**：
 

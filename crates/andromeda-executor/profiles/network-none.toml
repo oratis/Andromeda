@@ -1,0 +1,29 @@
+# Ring 0 sandbox profile (T06 §4.2), installed into the sandbox profile directory of Paths.
+schema = 1
+name = "network-none"
+description = "Like workspace, but never any network: builds and tests"
+accounts = ["tool"]
+kinds = ["exec"]
+
+[filesystem]
+read = ["/"]
+write = ["${workspace}", "/tmp"]
+extra_write_under = ["${workspace}", "/tmp"]
+devices = ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+           "/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm"]
+deny = ["@kernel_private", "@tool_private"]
+hide_personal_mounts = true
+
+[network]
+default = "none"
+max = "none"
+landlock_net = false
+
+[syscalls]
+policy = "standard"
+landlock_scopes = ["signal", "abstract_unix_socket"]
+
+[process]
+oom_score_adj = 1000
+nofile = 65536
+memory_fallback = "none"
