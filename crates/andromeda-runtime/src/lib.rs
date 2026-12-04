@@ -10,6 +10,7 @@ pub mod chain;
 mod service;
 mod store;
 pub mod usage;
+pub mod volume;
 pub mod writer;
 
 pub use admission::{AdmissionError, CapabilityAdmission};
