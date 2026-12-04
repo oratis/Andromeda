@@ -81,6 +81,10 @@ integrations/lisa/
 crates/andromeda-cli/src/{gate,lisa_shim}/   # `andromeda gate …`、`andromeda lisa-shim …`
 ```
 
+现状（T11-4）：`integrations/lisa/` 同时是 Rust crate `andromeda-lisa`（`Cargo.toml`、`src/`），放 T04、T08 与 CLI 共用的纯数据与布局代码：
+[`layout.rs`](../../../integrations/lisa/src/layout.rs) 是 §4.12 表的代码形式（`classify`），[`prepare.rs`](../../../integrations/lisa/src/prepare.rs) 实现预检 P2 与 P3 的固定部分。
+T08 依赖这个 crate 做 LISA 域的归类、对齐与漂移检查，不再各自抄一份表。
+
 镜像内（T12 §4.2）：Node 在 `/usr/lib/andromeda/node/`，LISA 在 `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/`（另有 `/usr/bin/lisa` 包装脚本），
 垫片目录 `/usr/lib/andromeda/lisa-shim/bin/`，全部 root 所有、只读。
 
@@ -534,7 +538,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | `skills/<slug>/`（能力仓创建） | 结构 | — | `andromeda:lisa` | 2770 | — |
 | `skills/<slug>/SKILL.md` | 自由 | 2 / `Skill` | 能力仓写：`andromeda:lisa`；LISA 写：`lisa:lisa` | 0660 | 否 |
 | `skills/<slug>/tool.js`、`approved.json` | **拒绝**（F20，可执行内容不得在 LISA 进程内运行） | — | — | — | — |
-| `skills/<slug>/**`（其余） | 受保护 | 2 / `Skill` | `andromeda:lisa` | 0640 / 0750 | 否 |
+| `skills/<slug>/**`（其余） | 受保护（**只靠漂移扫描**，见下） | 2 / `Skill` | `andromeda:lisa` | 0640 / 0750 | 否 |
 | `warden/`、`warden/rules.json`（仅首次初始化时的种子，§4.10） | 不跟踪 | — | 初始 `andromeda:lisa`，之后由 LISA 替换为 `lisa` 所有 | 2770 / 0660 | — |
 
 说明：
@@ -546,6 +550,20 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 - 不跟踪（LISA 自有状态，不进代际）：`memory/`、`soul/`、`sessions/`、`reflections/`、`kb/`、`tasks/`、`task-workspaces/`、`warden/`、`improvements/`、
   `autonomy/`、`heartbeat-state.json`、`heartbeat.lock`、`active-web-session.txt`、`.cache/`、`.local/` 以及其余一切。
 - 漂移（T08 §4.9）：受保护路径出现 `lisa` 写入 → 还原；`skills/andromeda-*` 下出现任何非出厂内容 → 删除并记 `drift.reverted`。
+- `skills/<slug>/` 是 2770、不带 sticky：`lisa` 能在其中改名、删除、替换能力仓写入的文件（改名同一目录下 0750 的子目录也不需要该子目录的写权限）。
+  决定（T11-4 评审后）：保持 2770，因为本仓库无法确认 LISA 写 `SKILL.md` 的方式——若它先写临时文件再 `rename` 覆盖，sticky 会让它对能力仓写入的 `SKILL.md` 失败。
+  这些路径在 `Classification::guard` 里标为 `Guard::DriftScan`：权限挡不住，只靠 T08 的漂移扫描（§4.9）还原。T11-1 的探测确认 LISA 原地写 `SKILL.md` 之后，改为 3770 并把它们改标 `Guard::Permissions`。
+  同理，`skills/` 是 3770，`lisa` 能自建 `skills/andromeda-x`，只能由漂移扫描删除；§8 的隔离测试据此只断言 `lisa` 不能改动出厂的 `skills/andromeda-*`。
+- 现状（T11-4）：`skills/<slug>` 与 `plugins/<名>` 的名字须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`（小写：`ANDROMEDA` 冒充不了 `andromeda`；不能以 `.` 开头），否则按“拒绝”处理；`.gitconfig` 的固定内容为 `[user] name = LISA、email = lisa@localhost`
+  加 `[core] hooksPath = /dev/null`（LISA 自有仓库里的 git 钩子不执行）；`config.env` 只有一行注释。`prepare_lisa_home` 在每次启动 `lisa` 前：
+  建出结构目录并修正属组与模式，目录属主不是 `andromeda` 即拒绝启动（`ForeignOwner`，提示 `andromeda rescue fix-perms`）；`LISA_HOME` 本身不是真实目录（例如指向别的卷的符号链接）也拒绝启动（`NotADirectory`），不删除、不重建；
+  `.home/` 与 `config.env` 的内容不符即覆盖，`.home/` 里除四个登录脚本与 `.gitconfig` 之外的条目一律删除（例如带 `core.fsmonitor` 的 `.config/git/config`）；
+  三个占位文件缺失则创建，内容属于代际不覆盖。kernel 拥有的文件条目只在“普通文件、属主是 `andromeda`、链接数为 1”时才被信任；符号链接、目录、指向别的文件的硬链接、别人拥有的文件
+  都删除后重建（不拒绝启动：父目录带 sticky 且归 kernel，kernel 可以删除）。`warden/` 在仍是 0700 时写入种子，之后才改为 2770；`warden/` 仍归 kernel 而 `rules.json` 缺失时补写。
+  属主与模式一律经已打开的描述符设置（`fchown`、`fchmod`，目录与文件以 `O_NOFOLLOW | O_NONBLOCK` 打开），从不按路径设置，路径被换掉也改不到别处；设置后读回模式，
+  不符（例如 `andromeda` 不在 `lisa` 组时 setgid 被内核悄悄去掉）即报错（`ModeNotApplied`）。临时文件以 `O_CREAT | O_EXCL` 创建，不跟随链接，写完后按名 `rename`。
+  改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。“`lisa` 不能删除、改名、替换 `mcp.json`、`config.env`、`.home/*`，不能在 `.home/` 里建文件”
+  由一条以第二个 UID 运行 `sh` 的测试验证（只在 root 下运行，`the_harness_account_cannot_touch_kernel_entries`）。
 
 ### 4.13 失败路径
 
