@@ -199,13 +199,16 @@ pub fn compile_routes(
         &raw.other,
     ]
     .iter()
-    .any(|target| target.is_some());
+    .any(|target| target.is_some())
+        || !file.fallback.strong.is_empty();
     let Some(chat) = raw.chat.clone() else {
         if any_route {
             return Err(ModelsError::new(
                 Layer::Routes,
                 "routes.chat",
-                "is required once any route is set; it is LISA's strong tier (LISA_MODEL)",
+                "is required once any route or fallback is set; it is LISA's strong tier \
+                 (LISA_MODEL), and without it LISA uses its own default model, which the \
+                 whitelist would refuse",
             ));
         }
         return finish(
@@ -228,17 +231,26 @@ pub fn compile_routes(
         (ModelPurpose::Execute, &raw.execute, "routes.execute"),
     ] {
         same_as(written.as_ref(), &chat, key, "chat")?;
-        routes.push(route(purpose, &strong, Tier::Strong, true));
+        routes.push(route(purpose, &strong, Tier::Strong, written.is_none()));
     }
     routes.push(route(ModelPurpose::Triage, &small.0, Tier::Small, small.1));
-    let triage_target = raw.triage.clone().unwrap_or(chat);
+    // Without a triage route, summarize inherits chat (through triage).
+    let (triage_target, small_base) = match raw.triage.clone() {
+        Some(target) => (target, "triage"),
+        None => (chat, "chat"),
+    };
     same_as(
         raw.summarize.as_ref(),
         &triage_target,
         "routes.summarize",
-        "triage",
+        small_base,
     )?;
-    routes.push(route(ModelPurpose::Summarize, &small.0, Tier::Small, true));
+    routes.push(route(
+        ModelPurpose::Summarize,
+        &small.0,
+        Tier::Small,
+        raw.summarize.is_none(),
+    ));
     for (purpose, written, key) in [
         (ModelPurpose::Embed, &raw.embed, "routes.embed"),
         (ModelPurpose::Other, &raw.other, "routes.other"),
@@ -275,9 +287,10 @@ fn finish(
             lisa_model: resolved.lisa_model,
         });
     }
+    let mut findings = Vec::new();
     for (index, entry) in allow.into_iter().enumerate() {
         let key = format!("allow[{index}]");
-        enabled_provider(&entry.provider, &key, providers)?;
+        let provider = enabled_provider(&entry.provider, &key, providers)?;
         if entry.models.is_empty() {
             return Err(ModelsError::new(
                 Layer::Routes,
@@ -291,13 +304,31 @@ fn finish(
             .map(|text| ModelPattern::parse(text))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|message| ModelsError::new(Layer::Routes, &key, message))?;
+        // The gateway intersects with the provider's own whitelist (G11), so
+        // a pattern outside it widens nothing; say so instead of silently
+        // ignoring it.
+        for pattern in &models {
+            if !provider
+                .models
+                .iter()
+                .any(|allowed| patterns_overlap(pattern, allowed))
+            {
+                findings.push(Finding {
+                    code: "allow_ineffective".into(),
+                    message: format!(
+                        "{key}: {:?} matches no model that provider {} allows",
+                        pattern.as_str(),
+                        provider.id
+                    ),
+                });
+            }
+        }
         compiled.allow.push(AllowEntry {
             provider: entry.provider,
             models,
         });
     }
 
-    let mut findings = Vec::new();
     let mut warned = Vec::new();
     for (provider, _) in compiled.model_grants() {
         let Some(secret) = providers.get(&provider).and_then(|p| p.secret.as_ref()) else {
@@ -322,6 +353,16 @@ fn finish(
         });
     }
     Ok((compiled, findings))
+}
+
+/// Whether some model name matches both patterns.
+fn patterns_overlap(a: &ModelPattern, b: &ModelPattern) -> bool {
+    match (a.as_str().strip_suffix('*'), b.as_str().strip_suffix('*')) {
+        (Some(x), Some(y)) => x.starts_with(y) || y.starts_with(x),
+        (Some(prefix), None) => b.as_str().starts_with(prefix),
+        (None, Some(prefix)) => a.as_str().starts_with(prefix),
+        (None, None) => a == b,
+    }
 }
 
 /// A validated target: provider, upstream model and the LISA-side name.
@@ -430,9 +471,20 @@ pub fn lisa_model(provider: &ProviderId, model: &str) -> Result<String, String> 
         "anthropic" => Err(format!(
             "LISA sends only claude-* models to ANTHROPIC_BASE_URL; {model:?} cannot be routed"
         )),
-        "gemini" if model.starts_with("gemini-") => Ok(model.to_owned()),
+        // The gateway takes a Gemini model from the URL path, where only
+        // [A-Za-z0-9._-] (≤ 128 bytes) is accepted (T05 §4.6.4).
+        "gemini"
+            if model.starts_with("gemini-")
+                && model.len() <= 128
+                && model
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) =>
+        {
+            Ok(model.to_owned())
+        }
         "gemini" => Err(format!(
-            "LISA sends only gemini-* models to GEMINI_BASE_URL; {model:?} cannot be routed"
+            "LISA sends only gemini-* models to GEMINI_BASE_URL, and the gateway accepts only \
+             [A-Za-z0-9._-] in a Gemini model path; {model:?} cannot be routed"
         )),
         "openai" if is_lisa_openai_prefix(model) => Ok(model.to_owned()),
         _ => Ok(format!("@{provider}/{model}")),
@@ -487,6 +539,9 @@ mod tests {
             ("anthropic", "sonnet", Err(())),
             ("gemini", "gemini-2.5-pro", Ok("gemini-2.5-pro")),
             ("gemini", "learnlm-1", Err(())),
+            ("gemini", "gemini-a:b", Err(())),
+            ("gemini", "gemini-a/b", Err(())),
+            ("gemini", "gemini-a@b", Err(())),
             ("openai", "gpt-5", Ok("gpt-5")),
             ("openai", "o1", Ok("o1")),
             ("openai", "o3-mini", Ok("o3-mini")),
@@ -659,5 +714,60 @@ mod tests {
         assert!(findings[0].message.contains("andromeda keys add openai"));
         assert_eq!(routes.route(ModelPurpose::Embed).unwrap().tier, Tier::None);
         assert_eq!(routes.route(ModelPurpose::Other).unwrap().tier, Tier::None);
+    }
+
+    /// Review of #106: `inherited` is false for a route written in the file.
+    #[test]
+    fn written_routes_are_not_marked_inherited() {
+        let (routes, _) = compile(
+            "[routes]\nchat = { provider = \"anthropic\", model = \"claude-a\" }\n\
+             plan = { provider = \"anthropic\", model = \"claude-a\" }\n\
+             summarize = { provider = \"anthropic\", model = \"claude-a\" }\n",
+        )
+        .unwrap();
+        let inherited: Vec<_> = routes
+            .routes
+            .iter()
+            .map(|r| (r.purpose, r.inherited))
+            .collect();
+        assert_eq!(
+            inherited,
+            [
+                (ModelPurpose::Chat, false),
+                (ModelPurpose::Plan, false),
+                (ModelPurpose::Execute, true),
+                (ModelPurpose::Triage, true),
+                (ModelPurpose::Summarize, false),
+            ]
+        );
+        let message = error(
+            "[routes]\nchat = { provider = \"anthropic\", model = \"claude-a\" }\n\
+             summarize = { provider = \"anthropic\", model = \"claude-b\" }\n",
+        );
+        assert!(message.contains("must equal routes.chat"), "{message}");
+    }
+
+    /// Review of #106: a fallback alone would leave LISA on its own default model.
+    #[test]
+    fn a_fallback_needs_a_chat_route() {
+        let message =
+            error("[fallback]\nstrong = [{ provider = \"openrouter\", model = \"v/m\" }]\n");
+        assert!(message.contains("routes.chat"), "{message}");
+    }
+
+    #[test]
+    fn allow_patterns_outside_the_provider_whitelist_are_flagged() {
+        let (_, findings) = compile(
+            "[routes]\nchat = { provider = \"anthropic\", model = \"claude-a\" }\n\
+             [[allow]]\nprovider = \"anthropic\"\nmodels = [\"gpt-*\", \"claude-x-*\", \"c*\"]\n",
+        )
+        .unwrap();
+        let ineffective: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.code == "allow_ineffective")
+            .map(|finding| finding.message.as_str())
+            .collect();
+        assert_eq!(ineffective.len(), 1, "{findings:?}");
+        assert!(ineffective[0].contains("gpt-*"));
     }
 }

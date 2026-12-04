@@ -8,13 +8,14 @@
 //! changed digest is exactly "LISA must restart to see the new routes".
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::fmt;
 
 use andromeda_core::encoding::{canonical_json, hex};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::CompiledModels;
+use crate::config::GatewayDeploy;
 
 /// Variables that must never be present in LISA's environment.
 ///
@@ -80,9 +81,14 @@ pub struct LisaModelEnv {
 }
 
 impl LisaModelEnv {
-    /// Builds the environment for `models` with the gateway at `gateway`.
+    /// Builds the environment for `models` with the gateway of `deploy`.
+    ///
+    /// Takes the validated deployment rather than a bare address: the token
+    /// travels in plain HTTP, so the base URLs must point at loopback, and
+    /// [`GatewayDeploy`] cannot hold any other address.
     #[must_use]
-    pub fn build(models: &CompiledModels, gateway: SocketAddr) -> Self {
+    pub fn build(models: &CompiledModels, deploy: &GatewayDeploy) -> Self {
+        let gateway = deploy.listen();
         let base = |path: &str| EnvValue::Text(format!("http://{gateway}{path}"));
         let mut set = vec![
             ("ANTHROPIC_BASE_URL", base("/anthropic")),
@@ -110,12 +116,14 @@ impl LisaModelEnv {
                 .collect();
             set.push(("LISA_MODEL_FALLBACK", EnvValue::Text(chain.join(","))));
         }
-        set.push(("NO_PROXY", EnvValue::Text("127.0.0.1,localhost".into())));
+        set.push(("NO_PROXY", EnvValue::Text("127.0.0.1,localhost,::1".into())));
 
+        // Only the model-name variables can be in both lists; they are unset
+        // exactly when they are not set.
         let unset: Vec<_> = ALWAYS_UNSET
             .iter()
             .copied()
-            .filter(|name| !set.iter().any(|(key, _)| key == name))
+            .filter(|name| !(MODEL_VARS.contains(name) && set.iter().any(|(key, _)| key == name)))
             .collect();
         let digest = digest(&set, &unset);
         Self { set, unset, digest }
@@ -161,20 +169,48 @@ impl LisaModelEnv {
             .chain(self.unset.iter().copied())
     }
 
-    /// The `set` list with the token substituted. The caller passes the
-    /// result straight to the spawn request and never logs it.
+    /// The `set` list with the token substituted, for the spawn request
+    /// that starts LISA. The result's `Debug` hides the token; the copies it
+    /// holds are ordinary strings (only `IssuedToken` is zeroized).
     #[must_use]
-    pub fn resolve(&self, token: &str) -> Vec<(&'static str, String)> {
-        self.set
-            .iter()
-            .map(|(key, value)| {
-                let value = match value {
-                    EnvValue::Text(text) => text.clone(),
-                    EnvValue::GatewayToken => token.to_owned(),
-                };
-                (*key, value)
-            })
-            .collect()
+    pub fn resolve(&self, token: &str) -> ResolvedEnv {
+        ResolvedEnv(
+            self.set
+                .iter()
+                .map(|(key, value)| match value {
+                    EnvValue::Text(text) => (*key, text.clone(), false),
+                    EnvValue::GatewayToken => (*key, token.to_owned(), true),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// LISA's model environment with the token in place.
+pub struct ResolvedEnv(Vec<(&'static str, String, bool)>);
+
+impl ResolvedEnv {
+    /// `(name, value)` pairs in `set` order.
+    pub fn pairs(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.0.iter().map(|(key, value, _)| (*key, value.as_str()))
+    }
+}
+
+impl fmt::Debug for ResolvedEnv {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.iter().map(|(key, value, token)| {
+                (
+                    *key,
+                    if *token {
+                        "<gateway token>"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            }))
+            .finish()
     }
 }
 
@@ -212,8 +248,17 @@ mod tests {
         .0
     }
 
-    fn gateway() -> SocketAddr {
-        "127.0.0.1:7780".parse().unwrap()
+    fn deploy(listen: &str) -> GatewayDeploy {
+        GatewayDeploy::new(
+            listen,
+            crate::config::SecretsConfig::default(),
+            crate::config::GatewayConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn gateway() -> GatewayDeploy {
+        deploy("127.0.0.1:7780")
     }
 
     const TOKEN: &str = "agw_0000000000000000000000000000000000000000000000000000000000000000";
@@ -228,9 +273,13 @@ mod tests {
                  [fallback]\nstrong = [{ provider = \"openrouter\", model = \"vendor/model\" }, \
                  { provider = \"openai\", model = \"gpt-5\" }]\n",
             ),
-            gateway(),
+            &gateway(),
         );
-        let resolved: BTreeMap<_, _> = env.resolve(TOKEN).into_iter().collect();
+        let resolved: BTreeMap<_, _> = env
+            .resolve(TOKEN)
+            .pairs()
+            .map(|(k, v)| (k, v.to_owned()))
+            .collect();
         let expected: BTreeMap<&str, &str> = [
             ("ANTHROPIC_BASE_URL", "http://127.0.0.1:7780/anthropic"),
             ("ANTHROPIC_API_KEY", TOKEN),
@@ -243,7 +292,7 @@ mod tests {
             ("LISA_MODEL", "claude-strong-1"),
             ("LISA_MODEL_SMALL", "claude-small-1"),
             ("LISA_MODEL_FALLBACK", "@openrouter/vendor/model,gpt-5"),
-            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("NO_PROXY", "127.0.0.1,localhost,::1"),
         ]
         .into_iter()
         .collect();
@@ -277,7 +326,7 @@ mod tests {
                 "[routes]\nchat = { provider = \"anthropic\", model = \"claude-strong-1\" }\n\
                  triage = { provider = \"anthropic\", model = \"claude-small-1\" }\n",
             ),
-            gateway(),
+            &gateway(),
         );
         let set: Vec<_> = env
             .set()
@@ -301,14 +350,14 @@ mod tests {
     fn small_defaults_to_strong_and_no_routes_unsets_the_model_vars() {
         let env = LisaModelEnv::build(
             &models("[routes]\nchat = { provider = \"xai\", model = \"grok-4\" }\n"),
-            gateway(),
+            &gateway(),
         );
         let vars = env.model_vars();
         assert_eq!(vars.get("LISA_MODEL"), Some(&"@xai/grok-4"));
         assert_eq!(vars.get("LISA_MODEL_SMALL"), Some(&"@xai/grok-4"));
         assert!(env.unset().contains(&"LISA_MODEL_FALLBACK"));
 
-        let empty = LisaModelEnv::build(&models(""), gateway());
+        let empty = LisaModelEnv::build(&models(""), &gateway());
         assert!(empty.model_vars().is_empty());
         for var in MODEL_VARS {
             assert!(empty.unset().contains(&var), "{var}");
@@ -318,29 +367,33 @@ mod tests {
     #[test]
     fn the_digest_ignores_the_token_and_tracks_routes() {
         let routes = "[routes]\nchat = { provider = \"anthropic\", model = \"claude-a\" }\n";
-        let first = LisaModelEnv::build(&models(routes), gateway());
-        let again = LisaModelEnv::build(&models(routes), gateway());
+        let first = LisaModelEnv::build(&models(routes), &gateway());
+        let again = LisaModelEnv::build(&models(routes), &gateway());
         assert_eq!(first.digest(), again.digest());
         assert_eq!(first.digest().len(), 64);
         assert_ne!(
-            first.resolve(TOKEN),
-            first.resolve(&TOKEN.replace('0', "1"))
+            first.resolve(TOKEN).pairs().collect::<Vec<_>>(),
+            first
+                .resolve(&TOKEN.replace('0', "1"))
+                .pairs()
+                .collect::<Vec<_>>()
         );
 
         let changed = LisaModelEnv::build(
             &models("[routes]\nchat = { provider = \"anthropic\", model = \"claude-b\" }\n"),
-            gateway(),
+            &gateway(),
         );
         assert_ne!(first.digest(), changed.digest());
-        let moved = LisaModelEnv::build(&models(routes), "127.0.0.1:7781".parse().unwrap());
+        let moved = LisaModelEnv::build(&models(routes), &deploy("127.0.0.1:7781"));
         assert_ne!(first.digest(), moved.digest());
     }
 
     #[test]
     fn the_token_is_absent_until_resolved() {
-        let env = LisaModelEnv::build(&models(""), gateway());
-        let rendered = format!("{env:?}");
+        let env = LisaModelEnv::build(&models(""), &gateway());
+        let rendered = format!("{env:?} {:?}", env.resolve(TOKEN));
         assert!(!rendered.contains("agw_"), "{rendered}");
+        assert!(rendered.contains("<gateway token>"), "{rendered}");
         assert!(
             env.model_vars()
                 .values()
@@ -355,5 +408,31 @@ mod tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
+    }
+
+    /// Review of #106: the token travels in plain HTTP, so the base URLs can
+    /// only ever name the loopback gateway; `build` takes a `GatewayDeploy`,
+    /// which cannot hold anything else.
+    #[test]
+    fn base_urls_always_point_at_the_loopback_gateway() {
+        for listen in ["127.0.0.1:7780", "[::1]:7780"] {
+            let env = LisaModelEnv::build(&models(""), &deploy(listen));
+            for (key, value) in env.resolve(TOKEN).pairs() {
+                if key.ends_with("_BASE_URL") {
+                    assert!(
+                        value.starts_with(&format!("http://{listen}/")),
+                        "{key}={value}"
+                    );
+                }
+            }
+        }
+        assert!(
+            GatewayDeploy::new(
+                "10.0.0.1:7780",
+                crate::config::SecretsConfig::default(),
+                crate::config::GatewayConfig::default()
+            )
+            .is_err()
+        );
     }
 }

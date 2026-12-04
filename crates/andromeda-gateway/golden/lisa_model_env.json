@@ -42,7 +42,7 @@
     ],
     [
       "NO_PROXY",
-      "127.0.0.1,localhost"
+      "127.0.0.1,localhost,::1"
     ]
   ],
   "unset": [
@@ -79,5 +79,5 @@
     "HUNYUAN_API_KEY",
     "LISA_MODEL_FALLBACK"
   ],
-  "digest": "22afcf99c8366d6bbac1466c180eaa9ac548a14e101942302e24f6d6b34cd354"
+  "digest": "d1e4b1120ecc8e1509efbd687652126a82fff3961a8407e9f6961cddd73b9205"
 }
