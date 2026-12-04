@@ -954,6 +954,33 @@ fn stale_approvals_are_followed_at_most_twice() {
     assert_eq!(authorizations, 4);
 }
 
+/// Reads one whole HTTP request: the header block, then `Content-Length`
+/// bytes of body. A single `read` can return the headers before the body
+/// arrives on a loaded runner, which made the restarting server parse an
+/// empty body and the signal test wait for a request that never came.
+fn read_request(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
 /// A daemon that answers the authorization, then closes every connection
 /// without answering (what a restart looks like).
 fn restarting_server() -> (
@@ -970,12 +997,10 @@ fn restarting_server() -> (
         for (index, stream) in listener.incoming().flatten().enumerate() {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut stream = stream;
-            let mut buffer = vec![0u8; 65_536];
-            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = read_request(&mut stream);
             if index > 0 {
                 continue;
             }
-            let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
             let body: Value =
                 serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
             let decision = complete(ask("needs_confirmation"), &body).to_string();
