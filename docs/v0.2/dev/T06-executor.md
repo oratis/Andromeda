@@ -43,7 +43,7 @@ crate 依赖方向：`andromeda-executor` 依赖 `andromeda-core`、`andromeda-p
 | 没有任何执行器；隔离等级由调用方自报 | `IsolationLevel` 与 `satisfies`（[`capability.rs`](../../../crates/andromeda-core/src/capability.rs) 205–234 行） | 矩阵不变，证明改由本模块给出（T01 §4.9） |
 | `unsafe_code = "forbid"` 全仓生效 | [`Cargo.toml`](../../../Cargo.toml) `[workspace.lints.rust]` | 不能用 `pre_exec`，采用启动器模式 |
 | 锁文件已有 `rustix 1.1.4`、`libc 0.2.189`、`tokio 1.53.1`；没有 `landlock`、`seccompiler`、`caps`、`nix` | `Cargo.lock` | 新增依赖需过 `cargo deny`（§4.6） |
-| v0.1 守护进程的 systemd 加固：`NoNewPrivileges`、`ProtectSystem=strict`、`SystemCallFilter=@system-service`、`RestrictNamespaces`、`IPAddressDeny=any`、`MemoryDenyWriteExecute` 等 | [`andromeda-taskd.service`](../../../os/files/usr/lib/systemd/system/andromeda-taskd.service) | 这些加固的是守护进程本身，VM 形态沿用（T12）。工具进程需要的等价物由启动器自己施加：NNP、seccomp、Landlock、出网过滤。`MemoryDenyWriteExecute` 不施加给工具（Node 等 JIT 会坏） |
+| v0.1 守护进程的 systemd 加固：`NoNewPrivileges`、`ProtectSystem=strict`、`SystemCallFilter=@system-service`、`RestrictNamespaces`、`IPAddressDeny=any`、`MemoryDenyWriteExecute` 等 | [`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) | 这些加固的是守护进程本身，VM 形态沿用（T12）。工具进程需要的等价物由启动器自己施加：NNP、seccomp、Landlock、出网过滤。`MemoryDenyWriteExecute` 不施加给工具（Node 等 JIT 会坏） |
 
 LISA 今天怎么跑命令（只读核对了本地副本，作为接口预期，不作为依据）：
 

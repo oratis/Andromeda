@@ -1,52 +1,15 @@
 #!/usr/bin/env bash
-# Shared QEMU host wiring for the os/scripts E2E harnesses.
+# Shared QEMU host wiring for image E2E tests.
 #
-# Why this exists: docs/reviews/e2e-pipeline-review.md P2 #13 names the
-# copy-paste between test-install.sh and test-hardware-matrix.sh as the
-# STRUCTURAL root cause of P0 #3 -- a fix (CR/ANSI marker stripping) that landed
-# in one poller and not the other. lib/markers.sh closed that specific hole;
-# this file closes the two remaining decisions with the same property.
+# The historical ISO and hardware matrix callers are preserved at desktop-v0.1-final.
+# T12 will reuse this library in tests/images/test-vm-boot.sh.
 #
-# WHAT BELONGS HERE, AND WHAT DELIBERATELY DOES NOT.
-#
-# The test is not "do these two blocks look alike" -- it is "would a future fix
-# have to be applied to BOTH call sites to be correct". Only three things pass
-# that test:
-#
-#   1. The KVM-vs-TCG gate. Both harnesses must agree on what counts as an
-#      available accelerator, on which env var overrides the refusal, and on the
-#      accel/cpu pair each answer implies. A harness that silently accepted TCG
-#      while its sibling refused would reintroduce exactly the confusing-timeout
-#      failure the gate was added to prevent (review evaluation 2).
-#   2. Where the OVMF firmware lives. Both boot the SAME firmware through the
-#      SAME UEFI path, and UEFI boot is the thing under test. A packaging move
-#      (review evaluation 5 notes non-Debian hosts must already override these)
-#      fixed in one harness and not the other means the matrix silently
-#      exercises different firmware than the lifecycle test.
-#   3. How that firmware is wired onto the pflash bus -- specifically that the
-#      code image is readonly=on and the variable store is a per-boot writable
-#      COPY. Drop readonly=on in one harness and a guest can scribble on the
-#      shared firmware image and poison every later boot on the host.
-#   4. Reaping the QEMU child. The matrix boots overlays whose backing file is
-#      the qcow2 test-install.sh leaves behind, so a QEMU that outlives its
-#      harness still holds that disk open -- a leak in EITHER script corrupts
-#      the OTHER one's input.
-#
-# What is NOT here, on purpose: machine type, -smp, memory, and the whole device
-# block. Those differ between the two harnesses because they are SUPPOSED to --
-# varying the emulated controller topology is the entire point of the hardware
-# matrix, and test-install.sh's virtio-only baseline is a different experiment.
-# Nor are the timeout constants: each is owned by the script that enforces it
-# and is parsed back out of that script by test-ci-timeout-budget.sh, so moving
-# them here would create the second source of truth that guard exists to
-# prevent.
-#
-# Source it from a sibling script with:
+# Source it from a script in tests/images with:
 #     ANDROMEDA_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-#     # shellcheck source=os/scripts/lib/qemu.sh
+#     # shellcheck source=tests/lib/qemu.sh
 #     # shellcheck disable=SC1091
-#     . "${ANDROMEDA_SCRIPT_DIR}/lib/qemu.sh"
-# which resolves correctly from CI, from `sudo os/scripts/...`, and from a
+#     . "${ANDROMEDA_SCRIPT_DIR}/../lib/qemu.sh"
+# which resolves correctly from CI, from `sudo tests/images/...`, and from a
 # checkout unpacked anywhere (the GCP path untars the repo into ~/andromeda).
 #
 # Requires lib/assert.sh to have been sourced first (require_file).

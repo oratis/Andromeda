@@ -1,5 +1,7 @@
 # 供应链分级与输入稳定性
 
+v0.2 的供应链见 [T17 §4.9](../v0.2/dev/T17-tests-ci-release.md)。T17-4 在新镜像具备可扫描的引用后恢复定时 pin 检查。以下记录 v0.1 的策略与实测结果。
+
 本文定义 Andromeda 构建输入的**分级策略**、每个输入的**当前状态**、
 `fedora-bootc` 的**重新 pin 运行手册**，以及 pin 新鲜度检查的用法。
 
@@ -38,9 +40,6 @@
 | 输入 | 位置 | Tier | 当前状态 | 备注 |
 |---|---|---|---|---|
 | `docker.io/library/rust` | `os/Containerfile:16` | A | ✅ digest pin | Docker Hub 永久保留历史 digest，pin 不会失效。但**内容已 501 天**，见下方新鲜度检查输出 |
-| `quay.io/fedora/fedora-bootc:44` | `os/Containerfile` payload stage | A | ⚠️ **tag 跟踪，待重新 pin** | 阻塞项：Renovate App 未安装。见下方运行手册 |
-| `ghcr.io/osbuild/image-builder-cli` | `os/scripts/build-iso.sh:7` | A | ✅ digest pin | **风险已排除**，见「ghcr.io 保留策略调查」 |
-| dnf 包（23 事务，~300 包） | `os/Containerfile` payload stage | B | ❌ 完全不固定 | **可复现性最大黑洞**。见「Tier B：dnf 快照评估」 |
 | GitHub Actions | `.github/workflows/*.yml` | A | ✅ 三方 SHA pin + 版本注释；first-party major tag | Renovate 装上后接管刷新 |
 | apt 包（ovmf/qemu/podman） | `os-e2e.yml` | C | ❌ 未记录 | OVMF/QEMU 漂移会静默改变固件行为，而 UEFI 引导正是被测对象 |
 | `ghcr.io/oratis/andromeda:edge` | 两份 kickstart | D | ❌ 可变、未签名 | security-review #4；在有真实用户跟随之前必须配签名策略 |

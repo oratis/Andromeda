@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared assertion helpers for the os/scripts E2E harnesses.
+# Shared assertion helpers for image E2E tests.
 #
 # Why this exists: a bare `test -f "${OVMF_CODE}"` or `grep -q MARKER log` under
 # `set -e` fails with an EMPTY message. CI then shows nothing but `exit code 1`
@@ -12,12 +12,12 @@
 # exits non-zero. Callers keep `set -e`; these helpers exit on their own so a
 # missed `||` cannot silently swallow a failed assertion.
 #
-# Source it from a sibling script with:
+# Source it from a script in tests/images with:
 #     ANDROMEDA_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-#     # shellcheck source=os/scripts/lib/assert.sh
+#     # shellcheck source=tests/lib/assert.sh
 #     # shellcheck disable=SC1091
-#     . "${ANDROMEDA_SCRIPT_DIR}/lib/assert.sh"
-# which resolves correctly from CI, from `sudo os/scripts/...`, and from a
+#     . "${ANDROMEDA_SCRIPT_DIR}/../lib/assert.sh"
+# which resolves correctly from CI, from `sudo tests/images/...`, and from a
 # checkout unpacked anywhere (the GCP path untars the repo into ~/andromeda).
 
 # Idempotent: sourcing twice must not clobber anything.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared serial-log normalization for the os/scripts E2E harnesses.
+# Shared serial-log normalization for image E2E tests.
 #
 # Why this exists: guest markers are emitted to a QEMU serial port that also
 # carries agetty/plasma cursor-control traffic. A marker can therefore arrive
@@ -8,17 +8,17 @@
 # match" for a marker that is physically present -- a false negative that costs a
 # full 600s/2700s timeout before anyone finds out.
 #
-# This has already bitten this repository once (docs/development/
+# This has already bitten this repository once (docs/legacy/desktop-v0.1/development/
 # daily-driver-e2e.md, historical false negative) and the fix was only applied to
 # test-install.sh; test-hardware-matrix.sh kept grepping raw serial output while
 # asserting the single longest exact-match string in the whole pipeline. See
 # docs/reviews/e2e-pipeline-review.md P0 #3. One copy, used by both harnesses.
 #
-# Source it from a sibling script with:
+# Source it from a script in tests/images with:
 #     ANDROMEDA_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-#     # shellcheck source=os/scripts/lib/markers.sh
+#     # shellcheck source=tests/lib/markers.sh
 #     # shellcheck disable=SC1091
-#     . "${ANDROMEDA_SCRIPT_DIR}/lib/markers.sh"
+#     . "${ANDROMEDA_SCRIPT_DIR}/../lib/markers.sh"
 
 # Idempotent: sourcing twice must not clobber anything.
 if [[ -n "${ANDROMEDA_MARKERS_SH_LOADED:-}" ]]; then

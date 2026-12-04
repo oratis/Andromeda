@@ -44,11 +44,11 @@ macOS、FreeBSD、Android 打包的具体步骤（T14、T15、T16，本文只给
 | `ci.yml`：`quality`（超时预算、shellcheck、fmt、clippy、test、层预算）、`supply-chain`（pin 新鲜度，夜间也跑）、`platform`（三系统跑 `hardware probe`） | [`ci.yml`](../../../.github/workflows/ci.yml) | 改写（§4.8.1）；去掉 Windows 与 `hardware probe` |
 | 第三方 action 按完整 SHA 固定并带版本注释，`actions/*` 用主版本标签 | `ci.yml` 38–40 行注释；[`renovate.json`](../../../.github/renovate.json) | **原样沿用** |
 | 夜间 `schedule` 只跑供应链 job，其余 job 带 `if: github.event_name != 'schedule'`；并发组把 `event_name` 放进键 | `ci.yml` 8–22 行 | 沿用到所有新工作流 |
-| `os-e2e.yml`：构建 ISO、QEMU 生命周期与硬件矩阵，带详细的超时嵌套推导 | [`os-e2e.yml`](../../../.github/workflows/os-e2e.yml) | 删除（T18）；推导方法沿用（§4.7） |
+| `os-e2e.yml`：构建 ISO、QEMU 生命周期与硬件矩阵，带详细的超时嵌套推导 | [`os-e2e.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/os-e2e.yml) | 删除（T18）；推导方法沿用（§4.7） |
 | `release-beta.yml`：三平台 CLI、ISO、`SHA256SUMS`、超过 2 GiB 的资产改为 workflow artifact | [`release-beta.yml`](../../../.github/workflows/release-beta.yml) | 由 `release.yml` 取代 |
-| `test-ci-timeout-budget.sh`：从文件里**解析**已强制的超时，其余写成**具名假设**，逐 job 校验嵌套与余量上限 | [`test-ci-timeout-budget.sh`](../../../os/scripts/test-ci-timeout-budget.sh) | 思路沿用，泛化为 §4.7 |
-| `markers.sh`（去 NUL/CR/ANSI、修复被内核日志截断的行）、`assert.sh`（`require_marker_sequence`：每个 marker 恰好一次且按序） | [`os/scripts/lib/`](../../../os/scripts/lib/markers.sh) | T18 移到 `tests/lib/`，VM 验收复用 |
-| `check-pin-freshness.sh`：UNRESOLVABLE / STALE / INDETERMINATE / OK 四类，默认咨询模式 | [`check-pin-freshness.sh`](../../../os/scripts/check-pin-freshness.sh) | 移到 `tests/ci/`，扫描对象改为 `images/linux/Containerfile` |
+| `test-ci-timeout-budget.sh`：从文件里**解析**已强制的超时，其余写成**具名假设**，逐 job 校验嵌套与余量上限 | [`test-ci-timeout-budget.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-ci-timeout-budget.sh) | 思路沿用，泛化为 §4.7 |
+| `markers.sh`（去 NUL/CR/ANSI、修复被内核日志截断的行）、`assert.sh`（`require_marker_sequence`：每个 marker 恰好一次且按序） | [`os/scripts/lib/`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/lib/markers.sh) | T18 移到 `tests/lib/`，VM 验收复用 |
+| `check-pin-freshness.sh`：UNRESOLVABLE / STALE / INDETERMINATE / OK 四类，默认咨询模式 | [`check-pin-freshness.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/check-pin-freshness.sh) | 移到 `tests/ci/`，扫描对象改为 `images/linux/Containerfile` |
 | Renovate 配置存在，但 App 是否已安装从未被证明 | [`supply-chain.md`](../../development/supply-chain.md) “⚠️” 一节 | 刷新不再只依赖 Renovate（§4.9） |
 | CI 没有 `cargo audit`、`cargo deny` | 01 §2.2 S6 | 新增（§4.8.1、§4.9） |
 
@@ -821,7 +821,7 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 | T17-1 | CI 卫生：`deny.toml`、`.cargo/audit.toml`、`audit` job、`run-audit.sh`、`check-advisory-ignores.sh`；Rust 工具链升级与 `check-toolchain-pins.sh` | T18 的 PR-2 之后 | M0 | 2.5 人日 |
 | T17-2 | 足迹测量脚本与 `footprint-sample`（先对 T12-1 的 `measure-lisa` 测）；`budgets.toml` 与首轮校准记录 | T12-1 | M0 | 4 人日 |
 | T17-3 | `ci.yml` 改写：`guards`、`rust` 三平台、`audit`、`supply-chain`；`check_timeout_budget.py` 与 `timeout-chains.toml` | T17-1 | M0 | 3 人日 |
-| T17-4 | `check-pin-freshness.sh` 扫描新 Containerfile；`pins.yml`、`open-pins-pr.sh`；Renovate 配置改动 | T12-8 | M1 | 2 人日 |
+| T17-4 | `check-pin-freshness.sh` 扫描新 Containerfile，恢复因 T18-3 移除的镜像 pin 检查与定时运行；`pins.yml`、`open-pins-pr.sh`；Renovate 配置改动 | T12-8 | M1 | 2 人日 |
 | T17-5 | `images.yml` 的 `container` 与 `merge` | T12-2 至 T12-6 | M1 | 2.5 人日 |
 | T17-6 | 模拟上游：`anthropic`、`openai`、`gemini` 三族，场景格式，控制接口，测试 CA，`shapes/` | T05 的注册表与鉴权头格式 | M1 | 7 人日 |
 | T17-7 | `tests/lib/container.sh`、`lisa.sh`、`report.sh`；`gates.toml`、`run.sh`、`list_gates.py`、`check_gates_registry.py` | T17-6 | M1 | 3 人日 |

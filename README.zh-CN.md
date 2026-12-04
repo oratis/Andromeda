@@ -1,7 +1,6 @@
 # Andromeda
 
 [![CI](https://github.com/oratis/Andromeda/actions/workflows/ci.yml/badge.svg)](https://github.com/oratis/Andromeda/actions/workflows/ci.yml)
-[![Installable OS](https://github.com/oratis/Andromeda/actions/workflows/os-e2e.yml/badge.svg)](https://github.com/oratis/Andromeda/actions/workflows/os-e2e.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](./rust-toolchain.toml)
 [![Status](https://img.shields.io/badge/status-daily%20driver%20candidate-blue.svg)](#当前状态)
@@ -720,7 +719,7 @@ GCP 开机、证据回收和**保证删除实例**由仓库内的 `os/scripts/gc
 带标签的实例，设置 `--max-run-duration`，并在 EXIT trap 中删除。详见
 [Daily Driver Candidate E2E](./docs/legacy/desktop-v0.1/development/daily-driver-e2e.md)。
 
-上游契约见 [`os/README.md`](./os/README.md)。
+上游契约见 [`os/README.md`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/README.md)。
 
 ---
 
@@ -823,7 +822,7 @@ HCM 是一份声明 selector、requirements、kernel channel、artifacts 与 evi
 | 工作流 | 内容 |
 |---|---|
 | [`ci.yml`](./.github/workflows/ci.yml) | `cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace --locked`、安装器平台守卫、Containerfile 层预算；并在 **ubuntu / macOS / Windows** 三平台跑测试与硬件探测 |
-| [`os-e2e.yml`](./.github/workflows/os-e2e.yml) | shellcheck，随后完整执行 UEFI 安装 → 首启 → 更新 → 回滚，并上传 ISO、校验和与串口证据 |
+| [`os-e2e.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/os-e2e.yml) | shellcheck，随后完整执行 UEFI 安装 → 首启 → 更新 → 回滚，并上传 ISO、校验和与串口证据 |
 
 Actions 的 pin 策略：第一方 `actions/*` 固定到 major tag；第三方 action 固定到完整 commit
 SHA 并带版本注释。
