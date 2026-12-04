@@ -36,7 +36,7 @@
 //! - Therefore the API is reachable by the service account and by root, and by
 //!   nobody else — including other local users, which is the exposure security
 //!   review finding #2 records. An operator drives the API as root
-//!   (`Authorization: Bearer $(sudo cat /run/andromeda-taskd/token)`).
+//!   (the bearer value comes from the configured token file).
 //!
 //! # Why a bearer token rather than `SO_PEERCRED`
 //!
@@ -75,11 +75,10 @@ pub const TOKEN_DIR_MODE: u32 = 0o700;
 /// no group or other access of any kind.
 pub const PRIVATE_MODE_MASK: u32 = 0o077;
 
-/// `RuntimeDirectory=` in the shipped unit; the token lives inside it.
-pub const RUNTIME_DIRECTORY_NAME: &str = "andromeda-taskd";
-
-/// Absolute token path the shipped unit points `ANDROMEDA_AUTH_TOKEN_FILE` at.
-pub const SYSTEM_TOKEN_PATH: &str = "/run/andromeda-taskd/token";
+/// Linux v1 service paths, also used by the CLI and the systemd unit contract test.
+pub use andromeda_core::paths::v1::{
+    SYSTEM_RUNTIME_NAME as RUNTIME_DIRECTORY_NAME, SYSTEM_TOKEN_PATH,
+};
 
 /// A token file, or the directory holding it, could not be used safely.
 ///

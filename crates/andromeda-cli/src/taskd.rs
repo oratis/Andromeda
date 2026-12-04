@@ -6,7 +6,7 @@
 //! The CLI used to open a [`FileTaskStore`](andromeda_runtime::FileTaskStore)
 //! in process, defaulting to `.andromeda/state` under the working directory,
 //! while the installed daemon keeps its records in
-//! `/var/lib/andromeda-taskd/state` under a systemd `DynamicUser` at mode
+//! its system state directory under a systemd `DynamicUser` at mode
 //! `0700`. On a real machine those are two disjoint task universes, and the
 //! only symptom is that `andromeda task list` prints an empty list — the
 //! daemon's store is not merely different, it is unreadable
@@ -41,19 +41,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// Token path the shipped image uses, set by `andromedad.service` as
-/// `ANDROMEDA_AUTH_TOKEN_FILE`.
-///
-/// Kept equal to `andromeda_daemon::auth::SYSTEM_TOKEN_PATH` by
-/// `tests::the_token_search_path_matches_the_daemons_own`; the CLI cannot
-/// depend on the daemon crate at run time without dragging axum and tokio into
-/// a binary that needs neither.
-pub(crate) const SYSTEM_TOKEN_PATH: &str = "/run/andromeda-taskd/token";
-
-/// `andromedad`'s own default token path when it is started by hand from a
-/// working directory, which is how the developer flow in
-/// `docs/development/getting-started.md` runs it.
-pub(crate) const DEV_TOKEN_PATH: &str = ".andromeda/taskd-token";
+use andromeda_core::paths::v1::{DEV_TOKEN_PATH, SYSTEM_TOKEN_PATH};
 
 /// Where the token is looked for when `--auth-token-file` is not given, in
 /// order. The installed daemon comes first: it is the deployment where reading
