@@ -58,7 +58,7 @@ pub mod hex {
     /// contains a character that is not a hex digit.
     pub fn decode(input: &str) -> Result<Vec<u8>, HexError> {
         let input = input.trim();
-        if input.len() % 2 != 0 {
+        if !input.len().is_multiple_of(2) {
             return Err(HexError::new("odd number of hex digits"));
         }
         let bytes = input.as_bytes();

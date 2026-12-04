@@ -191,15 +191,14 @@ impl PolicyEngine {
                     .push("a required capability is not active (expired or not yet issued)".into());
             }
 
-            if let Some(subject) = &context.subject {
-                if capabilities
+            if let Some(subject) = &context.subject
+                && capabilities
                     .iter()
                     .any(|capability| &capability.issued_to != subject)
-                {
-                    reasons.push(format!(
-                        "a required capability was not issued to subject {subject}"
-                    ));
-                }
+            {
+                reasons.push(format!(
+                    "a required capability was not issued to subject {subject}"
+                ));
             }
 
             if !Self::capabilities_cover_action(action, &capabilities) {

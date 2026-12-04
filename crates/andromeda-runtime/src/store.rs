@@ -266,10 +266,10 @@ impl FileTaskStore {
     /// example for a store written before pointers existed, or immediately
     /// after a crash between the revision write and the pointer write.
     fn latest_revision(&self, task_id: TaskId) -> Result<Option<u64>, StoreError> {
-        if let Some(revision) = self.read_pointer(task_id)? {
-            if self.task_path(task_id, revision).exists() {
-                return Ok(Some(revision));
-            }
+        if let Some(revision) = self.read_pointer(task_id)?
+            && self.task_path(task_id, revision).exists()
+        {
+            return Ok(Some(revision));
         }
         self.scan_latest_revision(task_id)
     }
