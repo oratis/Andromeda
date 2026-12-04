@@ -689,7 +689,7 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 ```
 
 - `partially_enforced` 不计入 `Landlock`：有访问权未被处理，不能声称文件系统受限。
-- 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
+- 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。例外是 `personal` 姿态而挂载清单为空：这表示挂载表读不出（T07 的 `mounts_unknown`）或姿态是强制的，此时没有任何东西已知被隐藏，判定为假（失败关闭）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
 - `PersonalDataHidden` 的确切含义随 ABI 而不同，`abi` 如实报告：ABI 1–2（如 Debian 12 的 6.1 内核是 ABI 2）下，被隐藏的路径**不可读、不可列目录**，也不能打开写入、不能在其中建删条目，但按路径截断的 `truncate(2)`（不需要打开文件）不受管，ABI 3 起才管；任何 ABI 都管不住 `stat`、`chmod`、`chown`、`utimes` 与扩展属性，所以元数据可见、属主和权限位仍可被（DAC 允许的）身份修改。也就是“内容不可读、不可列”，不是“不可见、不可改”。不提高 ABI 门槛；T01 中“不可见”的说法以此为准。
 - `level` 的门槛只看 UID 分离、NNP、rlimit：密钥、`LISA_HOME`、`spawner.sock` 的第一道防线是 DAC，Landlock 与 seccomp 是纵深防御，它们缺失时姿态降级（T07）但不否定 `Sandbox`。
 
