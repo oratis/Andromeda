@@ -2,9 +2,11 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 3 * * *"
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -17,46 +19,46 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  quality:
-    name: Format, lint, and test
-    runs-on: ubuntu-latest
+  guards:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      # Pinning policy: first-party actions/* are pinned to
-      # major tags; third-party actions are pinned to a full commit SHA with a
-      # trailing version comment.
       - uses: actions/checkout@v4
-      - name: Check documentation links
-        run: python3 tests/docs/check_links.py
-      - run: shellcheck tests/lib/*.sh tests/ci/*.sh
+      - run: python3 tests/docs/check_links.py
+      - run: python3 -m unittest discover -s tests/ci
+      - run: python3 tests/ci/check_timeout_budget.py
+      - run: git ls-files -z '*.sh' | xargs -0 -r shellcheck
+
+  rust:
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
         with:
           toolchain: 1.100.1
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - run: cargo fmt --all -- --check
+        if: matrix.runner == 'ubuntu-24.04'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: tests/ci/check-cli-deps.sh
+        if: runner.os == 'Linux'
 
-  platform:
-    name: Platform probe (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-    runs-on: ${{ matrix.os }}
+  supply-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
-        with:
-          toolchain: 1.100.1
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-      # The quality job already runs the full test suite on ubuntu; skip the
-      # duplicate run and keep only the platform-specific probe there.
-      - run: cargo test --workspace --locked
-        if: matrix.os != 'ubuntu-latest'
-      - run: cargo run --locked --quiet --bin andromeda -- hardware probe
+      - run: tests/ci/check-toolchain-pins.sh
+      # T17-4 restores the registry freshness scan when the Linux image has pins.
 
   audit:
     runs-on: ubuntu-24.04
@@ -69,6 +71,5 @@ jobs:
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.3
       - run: tests/ci/check-advisory-ignores.sh
-      - run: tests/ci/check-toolchain-pins.sh
       - run: cargo deny --locked check bans licenses sources
       - run: tests/ci/run-audit.sh

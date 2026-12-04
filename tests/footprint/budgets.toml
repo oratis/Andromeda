@@ -1,0 +1,27 @@
+schema = 1
+calibrated = false
+source = "docs/v0.2/02-target-architecture.md §10"
+
+[limits]
+cpus = 2
+memory_bytes = 6442450944
+swap_bytes = 0
+
+[idle.cli]
+settle_seconds = 60
+window_seconds = 120
+interval_seconds = 5
+cpu_percent_of_one_core = 1.0
+working_set_bytes = 629145600
+groups = [
+  { name = "kernel", pss_bytes = 52428800 },
+  { name = "harness", pss_bytes = 367001600 },
+  { name = "base", pss_bytes = 209715200 },
+  { name = "tool", pss_bytes = 0 },
+]
+
+[startup]
+container_cli_seconds = 5
+
+[image.cli]
+compressed_bytes = 367001600

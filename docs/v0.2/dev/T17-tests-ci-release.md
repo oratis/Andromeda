@@ -424,6 +424,11 @@ stages = [
 
 #### 4.8.1 `ci.yml`
 
+M0 的 Rust 矩阵在 Linux amd64、Linux arm64 与 macOS 上运行，runner 标签见
+[GitHub 托管 runner 文档](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)。
+M0 的 supply-chain 作业核对工具链固定版本。T17-4 在 Linux 镜像提供可扫描的 pin 后恢复 registry 检查。
+验收注册表与层预算脚本分别在对应模块交付时加入 guards。以下保留完整目标工作流。
+
 ```yaml
 name: CI
 on:
@@ -451,7 +456,7 @@ jobs:
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
-      matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest] }   # arm64 runner 可用性待核实
+      matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest] }   # GitHub 标准 Linux arm64 runner
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -686,7 +691,8 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 | Node 运行时 | `integrations/lisa/lisa.lock.toml` 的 `[node]`（版本 + 每架构 sha256，T11 §4.2.1） | A | 校验和 | `pins.yml`：取 24.x 最新补丁，用 Node 发布者的 GPG 公钥校验 `SHASUMS256.txt.sig` 后写入 |
 | LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
-| GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Renovate（已有规则） |
+| Cargo 依赖 | `Cargo.toml`、`Cargo.lock` | A | 锁文件 | Dependabot 每周检查，变更经过 T17-1 审计 |
+| GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Dependabot 每周检查 |
 | CI 工具（cargo-audit、cargo-deny、syft、cosign、oras） | workflow 里的版本字符串 | A | 精确版本 | Renovate 自定义 regex manager |
 | runner 上的 qemu、ovmf、systemd-repart | `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据（补上 supply-chain.md 记录的 Tier C 缺口） |
 | 发布物 | ghcr、GitHub Releases | D | 签名 | §4.10 |

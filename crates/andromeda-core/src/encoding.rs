@@ -1,11 +1,8 @@
 //! Deterministic encodings shared by every Andromeda signature scheme.
 //!
-//! Two signature schemes now exist in this workspace — detached HCM manifest
-//! signatures (`andromeda-hardware`) and detached capability signatures
-//! ([`crate::capability_signing`]) — and both must agree, byte for byte, on
-//! how a typed value becomes a message and how raw bytes become text. A second
-//! copy of either encoder is a place where the two can silently drift, so both
-//! live here and both schemes call these functions rather than their own.
+//! [`crate::capability_signing`] uses canonical JSON for the signed message
+//! and hexadecimal text for its wire representation. These encodings are part
+//! of the v1 signing contract.
 //!
 //! Neither encoder is cryptographic on its own; they only remove ambiguity.
 
