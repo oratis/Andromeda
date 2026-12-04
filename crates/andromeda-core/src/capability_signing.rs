@@ -34,21 +34,11 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 
-use crate::encoding::{canonical_json, hex};
+use crate::encoding::hex;
+use crate::signing::{decode_verifying_key, sign_message, signing_bytes, verify_detached};
 use crate::v1::{Capability, CapabilitySignature};
-
-/// Domain separator prefixed to every capability message.
-///
-/// A signature over a bare JSON object is a signature over *any* context that
-/// object could be lifted into. Binding the message to this scheme means a
-/// capability signature can never be replayed as a signature over some other
-/// Andromeda structure, even if a future type serializes to the same JSON.
-/// (HCM manifest signatures predate this module and are not prefixed; the two
-/// message shapes are disjoint, and changing manifest bytes would invalidate
-/// signatures already issued against them.)
-const DOMAIN: &[u8] = b"andromeda-capability-v1\n";
 
 /// Errors from loading key material or canonicalizing a capability.
 ///
@@ -144,15 +134,8 @@ impl CapabilityKeyring {
         key_id: impl Into<String>,
         verifying_key_hex: &str,
     ) -> Result<(), SignatureError> {
-        let bytes = hex::decode(verifying_key_hex)
-            .map_err(|error| SignatureError::Hex(error.to_string()))?;
-        let array: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| SignatureError::KeyLength(bytes.len()))?;
-        let key = VerifyingKey::from_bytes(&array)
-            .map_err(|error| SignatureError::VerifyingKey(error.to_string()))?;
-        self.keys.insert(key_id.into(), key);
+        let key = decode_verifying_key(verifying_key_hex)?;
+        self.insert_key(key_id.into(), key);
         Ok(())
     }
 
@@ -207,7 +190,11 @@ impl CapabilityKeyring {
         self.keys.keys().map(String::as_str)
     }
 
-    fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
+    pub(crate) fn insert_key(&mut self, id: String, key: VerifyingKey) {
+        self.keys.insert(id, key);
+    }
+
+    pub(crate) fn get(&self, key_id: &str) -> Option<&VerifyingKey> {
         self.keys.get(key_id)
     }
 }
@@ -252,12 +239,11 @@ impl CapabilitySigningKey {
         capability: &Capability,
         key_id: impl Into<String>,
     ) -> Result<CapabilitySignature, SignatureError> {
-        let message = canonical_signing_bytes(capability)?;
-        let signature = self.inner.sign(&message);
-        Ok(CapabilitySignature {
-            key_id: key_id.into(),
-            sig: hex::encode(&signature.to_bytes()),
-        })
+        Ok(sign_message(
+            &self.inner,
+            key_id.into(),
+            &canonical_signing_bytes(capability)?,
+        ))
     }
 
     /// Convenience for tests and issuing tools: signs `capability` and stores
@@ -288,53 +274,11 @@ pub fn verify_capability_signature(
     let Some(signature) = capability.signature.as_ref() else {
         return CapabilitySignatureStatus::Unsigned;
     };
-    let Some(verifying_key) = keyring.get(&signature.key_id) else {
-        return CapabilitySignatureStatus::UnknownKey {
-            key_id: signature.key_id.clone(),
-        };
-    };
-    let signature_bytes = match hex::decode(&signature.sig) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return CapabilitySignatureStatus::Malformed {
-                reason: format!("signature hex: {error}"),
-            };
-        }
-    };
-    let signature_array: [u8; 64] = match signature_bytes.as_slice().try_into() {
-        Ok(array) => array,
-        Err(_) => {
-            return CapabilitySignatureStatus::Malformed {
-                reason: format!(
-                    "ed25519 signature must be 64 bytes, got {}",
-                    signature_bytes.len()
-                ),
-            };
-        }
-    };
-    let message = match canonical_signing_bytes(capability) {
-        Ok(message) => message,
-        Err(error) => {
-            return CapabilitySignatureStatus::Malformed {
-                reason: error.to_string(),
-            };
-        }
-    };
-    // `verify_strict` rejects non-canonical signatures and small-order keys,
-    // closing signature-malleability gaps that plain `verify` would accept.
-    match verifying_key.verify_strict(&message, &Signature::from_bytes(&signature_array)) {
-        Ok(()) => CapabilitySignatureStatus::Verified {
-            key_id: signature.key_id.clone(),
-        },
-        Err(error) => CapabilitySignatureStatus::Invalid {
-            key_id: signature.key_id.clone(),
-            reason: error.to_string(),
-        },
-    }
+    verify_detached(keyring.get(&signature.key_id), capability, signature)
 }
 
 /// Serializes `capability` to the canonical byte string that is signed and
-/// verified: [`DOMAIN`] followed by canonical JSON of the typed capability with
+/// verified: the v1 domain separator followed by canonical JSON of the typed capability with
 /// the `signature` field removed (a signature cannot cover itself).
 ///
 /// Serializing the *typed* model rather than any bytes the caller supplied is
@@ -346,14 +290,7 @@ pub fn verify_capability_signature(
 /// Returns [`SignatureError::Canonicalize`] if the capability cannot be turned
 /// into a JSON value.
 pub fn canonical_signing_bytes(capability: &Capability) -> Result<Vec<u8>, SignatureError> {
-    let mut value = serde_json::to_value(capability)
-        .map_err(|error| SignatureError::Canonicalize(error.to_string()))?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("signature");
-    }
-    let mut message = DOMAIN.to_vec();
-    message.extend_from_slice(canonical_json::to_string(&value).as_bytes());
-    Ok(message)
+    signing_bytes(capability)
 }
 
 #[cfg(test)]
@@ -582,8 +519,12 @@ mod tests {
     #[test]
     fn canonical_bytes_are_domain_separated() {
         let bytes = canonical_signing_bytes(&capability()).unwrap();
-        assert!(bytes.starts_with(DOMAIN));
-        assert_eq!(bytes[DOMAIN.len()], b'{');
+        assert_eq!(bytes, concat!(
+            "andromeda-capability-v1\n",
+            r#"{"expires_at":"2026-01-02T00:00:00Z","id":"6d1f0a4e-7c3b-4b0e-9f2a-1c5d8e3b7a90","#,
+            r#""issued_at":"2026-01-01T00:00:00Z","issued_to":"task-1","#,
+            r#""resource":{"access":"read","root":"/work/project","type":"files"},"single_use":false}"#
+        ).as_bytes());
     }
 
     #[test]
