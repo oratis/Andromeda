@@ -29,4 +29,6 @@ M0 uses the upstream v0.34.0 source tag and the Node Linux archives pinned in
 `integrations/lisa/lisa.lock.toml`. This target measures LISA with a minimal Debian
 base. The M1 image adds Andromeda services and the CLI workload suite.
 Each native job of the M0 LISA footprint workflow publishes a JSON report.
-Keep `calibrated = false` until both architecture reports have been reviewed.
+The `[measure_lisa]` budgets apply 50% headroom to the largest native
+observation. The CLI product targets are also enforced. Each calibration
+entry links to the underlying architecture report and, for hosted runs, its CI run.

@@ -141,6 +141,17 @@ def measure(image, sampler, budgets, report):
             exceeded.append("compressed image bytes")
         if report["ready_seconds"] > budgets["startup"]["container_cli_seconds"]:
             exceeded.append("startup time")
+        if budgets["calibrated"]:
+            baseline = budgets["measure_lisa"]
+            current = {
+                "harness_pss_bytes": observed["group_pss_bytes"]["harness"],
+                "working_set_bytes": observed["working_set_bytes"],
+                "cpu_percent_of_one_core": observed["cpu_percent_of_one_core"],
+                "ready_seconds": report["ready_seconds"],
+                "compressed_bytes": report["layers"]["compressed_bytes"],
+            }
+            exceeded.extend("measure-lisa " + key for key, value in current.items()
+                            if value > baseline[key])
         report["exceeded_targets"] = exceeded
         if exceeded and budgets["calibrated"]:
             raise RuntimeError("calibrated budgets exceeded: " + ", ".join(exceeded))

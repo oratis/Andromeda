@@ -1,5 +1,5 @@
 schema = 1
-calibrated = false
+calibrated = true
 source = "docs/v0.2/02-target-architecture.md §10"
 
 [limits]
@@ -25,3 +25,57 @@ container_cli_seconds = 5
 
 [image.cli]
 compressed_bytes = 367001600
+
+# M0 measure-lisa only. Allow 50% above the largest of the three native readings;
+# round memory up to the next 16 MiB, CPU to 0.25% and startup to one second.
+# The production CLI targets above continue to bound these values.
+[measure_lisa]
+harness_pss_bytes = 218103808
+working_set_bytes = 134217728
+cpu_percent_of_one_core = 0.75
+ready_seconds = 2
+compressed_bytes = 285212672
+
+[[calibration]]
+date = "2026-12-04T03:35:29.052885+00:00"
+arch = "amd64"
+profile = "measure-lisa"
+source = "hosted"
+report = "calibration/2026-12-04-hosted-amd64.json"
+harness_pss_bytes = 137162752
+working_set_bytes = 81117184
+cpu_percent_of_one_core = 0.294827
+ready_seconds = 1.15
+chat_sampled_peak_bytes = 82452480
+through_chat_kernel_peak_bytes = 118358016
+compressed_bytes = 182540179
+run_url = "https://github.com/oratis/Andromeda/actions/runs/47260175804"
+
+[[calibration]]
+date = "2026-12-04T03:35:22.700188+00:00"
+arch = "arm64"
+profile = "measure-lisa"
+source = "hosted"
+report = "calibration/2026-12-04-hosted-arm64.json"
+harness_pss_bytes = 134983680
+working_set_bytes = 80760832
+cpu_percent_of_one_core = 0.098196
+ready_seconds = 1.107
+chat_sampled_peak_bytes = 81850368
+through_chat_kernel_peak_bytes = 117936128
+compressed_bytes = 182456585
+run_url = "https://github.com/oratis/Andromeda/actions/runs/47260175804"
+
+[[calibration]]
+date = "2026-12-04T03:32:39.301584+00:00"
+arch = "arm64"
+profile = "measure-lisa"
+source = "local"
+report = "calibration/2026-12-04-local-arm64.json"
+harness_pss_bytes = 136515584
+working_set_bytes = 81211392
+cpu_percent_of_one_core = 0.494932
+ready_seconds = 0.508
+chat_sampled_peak_bytes = 83054592
+through_chat_kernel_peak_bytes = 121651200
+compressed_bytes = 184077954
