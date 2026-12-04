@@ -239,6 +239,7 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：宿主 `/home` 是独立分区时 root 字段是 `/alice/code`，M3 漏判，会落到 M6（中）。最可靠的方式始终是在部署配置里声明。
 - `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项不可被覆盖。
+- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。
 
 ### 4.4 边界裁决
 
