@@ -27,6 +27,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 tests/docs/check_links.py
       - run: python3 -m unittest discover -s tests/ci
+      - name: Check Linux owner-isolation observer with disposable processes
+        run: sudo unshare --net -- sh -ec 'ip link set lo up; python3 tests/release/test_owner_isolation.py -v'
+      - run: python3 tests/ci/check_layout_paths.py
       - run: python3 tests/ci/check_timeout_budget.py
       - run: git ls-files -z '*.sh' | xargs -0 -r shellcheck
 

@@ -1,32 +1,13 @@
 //! Limits and cumulative usage carried by schema v2. Each absent limit is unlimited.
 
-use std::{fmt, marker::PhantomData};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{MapAccess, Visitor, value::MapAccessDeserializer},
-};
+use crate::encoding::object;
 
 fn tighter(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     match (left, right) {
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => left.or(right),
-    }
-}
-
-// Derived struct deserializers also accept positional arrays. Require an object,
-// then let Serde check duplicate keys, unknown keys, and individual field types.
-struct Object<T>(PhantomData<T>);
-
-impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
-    type Value = T;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an object with named budget dimensions")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-        T::deserialize(MapAccessDeserializer::new(map))
     }
 }
 
@@ -52,14 +33,14 @@ macro_rules! budget_dimensions {
 
         impl<'de> Deserialize<'de> for Budget {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let fields: Fields<Option<u64>> = deserializer.deserialize_map(Object(PhantomData))?;
+                let fields: Fields<Option<u64>> = object(deserializer)?;
                 Ok(Self { $($field: fields.$field),+ })
             }
         }
 
         impl<'de> Deserialize<'de> for Usage {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let fields: Fields<u64> = deserializer.deserialize_map(Object(PhantomData))?;
+                let fields: Fields<u64> = object(deserializer)?;
                 Ok(Self { $($field: fields.$field),+ })
             }
         }

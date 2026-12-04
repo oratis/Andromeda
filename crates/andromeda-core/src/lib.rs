@@ -5,6 +5,7 @@
 //! evidence.
 
 pub mod action;
+pub mod audit;
 pub mod budget;
 pub mod call;
 pub mod capability_signing;
@@ -14,15 +15,20 @@ pub mod envelope;
 pub mod grant;
 pub mod ids;
 pub mod isolation;
+pub mod paths;
+pub mod plan;
 pub mod posture;
 pub mod principal;
 
+pub mod signing;
+pub mod taint;
 pub mod v1;
 
 pub use action::{
     Action, EnvPolicy, ExecLimits, InvalidAction, ModelPurpose, NetworkNeed, PackageManager,
     PackageOp,
 };
+pub use audit::{AuditRecord, InvalidAuditRecord};
 pub use budget::{Budget, BudgetDimension, Usage};
 pub use call::{CallRequest, Decision, Effect, ExecConstraints, InvalidCall, Reason};
 pub use capability_signing::{
@@ -40,6 +46,12 @@ pub use ids::{
     SecretName, SessionId,
 };
 pub use isolation::{IsolationAttestation, MachineBoundary, SandboxFeature, isolation_satisfied};
+pub use paths::{Executable, InstallLayout, Paths, PathsConfig, PathsError, install_layout};
+pub use plan::{ActionPlan as VersionedActionPlan, ActionPlanV2, ActionSpecV2, PlanUpgradeError};
 pub use posture::{DegradedReason, EgressControl, Posture, PostureKind, PrincipalSeparation};
 pub use principal::{Principal, PrincipalInfo, UnknownPrincipal};
+pub use signing::{
+    Keyring, Signable, SignatureStatus, SigningKey, key_id, sign, signing_bytes, verify,
+};
+pub use taint::{InvalidTaint, TaintKind, TaintSource, TaintState};
 pub use v1::*;

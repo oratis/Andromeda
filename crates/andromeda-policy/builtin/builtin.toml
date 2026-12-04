@@ -1,0 +1,41 @@
+# Linux Ring 0 deny rules and ceilings.
+schema = 1
+
+# access："any" 读写都拒，"write" 只拒写。principals 省略 = 所有主体
+deny_path = [
+  { id = "kernel_state",        roots = ["${andromeda_home}/kernel"],      access = "any" },
+  { id = "generations",         roots = ["${andromeda_home}/generations"], access = "any" },
+  { id = "harness_view",        roots = ["${andromeda_home}/harness"],     access = "write" },   # 只能由能力仓写
+  { id = "volume_version",      roots = ["${andromeda_home}/VERSION"],     access = "write" },
+  { id = "kernel_logs",         roots = ["${andromeda_home}/logs"],        access = "any" },
+  { id = "lisa_home_for_tools", roots = ["${lisa_home}"],                  access = "any", principals = ["tool"] },
+  { id = "deploy_config",       roots = ["/etc/andromeda"],                access = "any" },
+  { id = "kernel_install",      roots = ["/usr/lib/andromeda"],            access = "write" },
+  { id = "runtime_dir",         roots = ["/run/andromeda"],                access = "any" },
+  # Linux 专属清单；v1 的跨平台拒绝根由原有 PolicySet 保留。
+  { id = "v01_any",             roots = ["/boot", "/System"], access = "any" },
+  { id = "system_write",        roots = ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev"], access = "write" },
+]
+# 匹配精确主机及其全部子域；ports 省略 = 全部端口
+deny_host = [
+  { id = "cloud_metadata",         hosts = ["169.254.169.254", "metadata.google.internal", "fd00:ec2::254"] },
+  { id = "local_control_surfaces", hosts = ["127.0.0.1", "localhost", "::1"], ports = [5757, 7780, 7777, 5900] },  # LISA Web、网关、v0.1 TCP 兼容口、RFB
+]
+exec_rule = [
+  { id = "privilege_tools", effect = "deny", programs = ["sudo", "su", "doas", "pkexec", "mount", "umount", "insmod", "modprobe",
+      "rmmod", "reboot", "shutdown", "halt", "poweroff", "andromedad", "andromeda-init", "andromeda-sandbox"] },
+]
+human_only = [{ operations = ["purchase", "credential"] }]      # ExternalCall.operation 的保留名
+confirm = [
+  { id = "external_side_effects", actions = ["external_call", "system_change"], policy = "always" },
+  { id = "package_remove",        actions = ["package_change"], package_ops = ["remove"], policy = "always" },
+]
+
+[ceiling]
+envelope_ttl_seconds = 86400
+max_grants           = 256
+harness_max_ring     = "ring1"           # ring0 永不可授予
+subagent_depth       = 4
+exec                 = { wall_seconds = 14400, memory_bytes = 17179869184, max_processes = 4096, output_bytes = 67108864 }
+loosest_mode         = { disposable = "auto", personal = "ask_mutating" }
+exec_max_network     = { disposable = "full", personal = "allowlist" }
