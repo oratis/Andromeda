@@ -224,6 +224,23 @@ impl Client {
         self.interpret(method, path, &response)
     }
 
+    /// [`Client::send`], returning the 2xx body exactly as it arrived
+    /// (checked to be JSON), for `--json` (T10 §4.4 rule 2): parsing and
+    /// re-serializing would reorder its keys.
+    ///
+    /// # Errors
+    /// As [`Client::send`].
+    pub(crate) fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let response = self.exchange(method, path, body, IO_TIMEOUT)?;
+        self.interpret(method, path, &response)?;
+        Ok(response.body)
+    }
+
     /// Sends one request and returns the raw response, checking only the
     /// transport and the API version. The whole response must arrive within
     /// `deadline`, so a peer that trickles one byte at a time cannot hold the

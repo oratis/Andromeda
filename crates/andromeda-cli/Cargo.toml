@@ -18,6 +18,9 @@ andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true
 clap.workspace = true
+# Safe wrappers for getuid (the 401 explanation, T10 §4.3) and, later,
+# terminal echo control (T10-5). Already in the lockfile through tempfile.
+rustix = { version = "1.1.6", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 
