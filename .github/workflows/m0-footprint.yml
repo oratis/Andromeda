@@ -1,0 +1,43 @@
+name: M0 LISA footprint
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/m0-footprint.yml'
+      - 'images/linux/**'
+      - 'integrations/lisa/lisa.lock.toml'
+      - 'tests/footprint/**'
+      - 'tests/tools/**'
+      - 'crates/andromeda-env/src/footprint.rs'
+permissions:
+  contents: read
+concurrency:
+  group: m0-footprint-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build -p andromeda-testtools --release --locked
+      - run: images/linux/build.sh --target measure-lisa --arch ${{ matrix.arch }}
+      - run: |
+          sudo tests/footprint/run-footprint.sh \
+            --image andromeda:measure-lisa-${{ matrix.arch }} \
+            --sampler "$PWD/target/release/andromeda-testtools" \
+            --report - > "$PWD/measure-${{ matrix.arch }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m0-lisa-${{ matrix.arch }}
+          path: measure-${{ matrix.arch }}.json
+          if-no-files-found: error
