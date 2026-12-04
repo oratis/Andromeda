@@ -62,6 +62,12 @@ macro_rules! budget_dimensions {
                     .map(|(dimension, _, _)| dimension)
             }
 
+            /// Half the unspent allowance in each dimension, rounded down.
+            #[must_use]
+            pub fn half_remaining(&self, used: &Usage) -> Self {
+                Self { $($field: self.$field.map(|cap| cap.saturating_sub(used.$field) / 2)),+ }
+            }
+
             /// Apply both budgets, retaining the tighter finite limit for each dimension.
             #[must_use]
             pub fn intersect(&self, other: &Self) -> Self {
