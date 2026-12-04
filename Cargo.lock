@@ -107,6 +107,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
