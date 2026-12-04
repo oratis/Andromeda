@@ -367,7 +367,14 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
 /// Run `client_scenarios` as `accounts[who]` against `helper`.
 fn run_client(helper: &Helper, accounts: &[String; 3], who: usize, mode: &str) -> Value {
     let (uid, gid) = ids(&accounts[who]);
-    let out = Command::new(std::env::current_exe().unwrap())
+    // Run a copy from the helper's bin directory: a CI checkout under a
+    // 0750 home directory is not reachable for the other accounts.
+    let exe = helper.files.dir.join("bin/spawner-test-client");
+    if !exe.exists() {
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new(&exe)
         .args([
             "--exact",
             "client_scenarios",
