@@ -1,0 +1,29 @@
+# Ring 0 sandbox profile (T06 §4.2), installed into the sandbox profile directory of Paths.
+schema = 1
+name = "desktop"
+description = "Graphical desktop services; no signal or abstract-socket scopes"
+accounts = ["tool"]
+kinds = ["service"]
+
+[filesystem]
+read = ["/"]
+write = ["${workspace}", "/tmp", "${tool_runtime_dir}"]
+extra_write_under = ["${workspace}", "/tmp", "${tool_runtime_dir}"]
+devices = ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+           "/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm"]
+deny = ["@kernel_private", "@tool_private"]
+hide_personal_mounts = true
+
+[network]
+default = "allowlist"
+max = "allowlist"
+landlock_net = false
+
+[syscalls]
+policy = "standard"
+landlock_scopes = []
+
+[process]
+oom_score_adj = 500
+nofile = 65536
+memory_fallback = "none"

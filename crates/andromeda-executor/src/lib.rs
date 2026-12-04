@@ -8,4 +8,5 @@
 //! every development platform.
 
 pub mod launcher;
+pub mod profile;
 pub mod proto;
