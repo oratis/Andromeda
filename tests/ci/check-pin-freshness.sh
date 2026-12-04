@@ -201,11 +201,8 @@ finding_indeterminate() {
 # Registry backend
 # --------------------------------------------------------------------------
 # skopeo is the preferred client: it already knows every registry's auth quirks
-# and is present on the os-e2e runner. When it is missing (a plain ubuntu-latest
-# CI runner, or a macOS dev box) fall back to the Docker Registry v2 HTTP API
-# over curl, which needs no privileged container tooling at all. Degrading this
-# way keeps the check runnable in the cheap CI job instead of forcing it into
-# the 48-minute one.
+# and supports authenticated pulls. If skopeo is missing, use the Docker
+# Registry v2 HTTP API over curl without a local container engine.
 
 BACKEND=""
 if command -v skopeo >/dev/null 2>&1; then

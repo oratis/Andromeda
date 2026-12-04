@@ -1,6 +1,8 @@
 # 供应链分级与输入稳定性
 
-v0.2 的供应链见 [T17 §4.9](../v0.2/dev/T17-tests-ci-release.md)。T17-4 在新镜像具备可扫描的引用后恢复定时 pin 检查。以下记录 v0.1 的策略与实测结果。
+v0.2 的供应链见 [T17 §4.9](../v0.2/dev/T17-tests-ci-release.md)。T17-4 在新镜像具备可扫描的引用后恢复定时 pin 检查。[Dependabot 配置](../../.github/dependabot.yml)每周检查根 workspace 的 Cargo 依赖与 GitHub Actions，并向默认分支提更新 PR。
+Renovate 的管理范围限定为容器镜像。下文记录 v0.1 的策略与实测结果。
+版本更新在配置进入默认分支后生效，可在仓库 Dependency graph 的 Dependabot 页查看检查记录。见 [GitHub 的配置说明](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/configure-version-updates)。
 
 本文定义 Andromeda 构建输入的**分级策略**、每个输入的**当前状态**、
 `fedora-bootc` 的**重新 pin 运行手册**，以及 pin 新鲜度检查的用法。

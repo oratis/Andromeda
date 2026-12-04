@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Supply-chain Tier A automation for Andromeda. See docs/development/supply-chain.md.",
+    "Container base image pins. Dependabot maintains Cargo and GitHub Actions.",
     "THIS FILE IS INERT UNTIL THE RENOVATE GITHUB APP IS INSTALLED ON THE REPOSITORY."
   ],
   "extends": [
@@ -14,7 +14,7 @@
   "dependencyDashboard": true,
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
-  "enabledManagers": ["dockerfile", "github-actions"],
+  "enabledManagers": ["dockerfile"],
   "packageRules": [
     {
       "description": [
@@ -35,41 +35,6 @@
       "schedule": ["at any time"],
       "prPriority": 10,
       "groupName": "container base image digests"
-    },
-    {
-      "description": [
-        "THIRD-PARTY GitHub Actions stay pinned to a full commit SHA with the",
-        "version as a trailing comment, which is the policy already documented in",
-        "ci.yml. Renovate updates the SHA and rewrites that comment",
-        "in step. Grouped into one PR because action bumps are low-risk and",
-        "reviewing five separate SHA diffs a week is how pin hygiene gets",
-        "abandoned. First-party actions/* are exempted by the NEXT rule (later",
-        "rules win per-field), keeping them on major tags per the same policy."
-      ],
-      "matchManagers": ["github-actions"],
-      "pinDigests": true,
-      "groupName": "github actions",
-      "minimumReleaseAge": "3 days"
-    },
-    {
-      "description": [
-        "First-party actions/* are pinned to major tags by repository policy",
-        "(ci.yml: 'first-party actions/* are pinned to major tags; third-party",
-        "actions are pinned to a full commit SHA'). pinDigests: false is",
-        "load-bearing: the previous rule sets pinDigests: true for ALL",
-        "github-actions deps, and without this per-field override Renovate's",
-        "first run would propose rewriting actions/checkout@v4 to a SHA --",
-        "directly against the documented policy. This is also why the",
-        "helpers:pinGitHubActionDigests preset is NOT in extends: the explicit",
-        "rule above already covers third-party pinning, and the preset would",
-        "only restate the blanket pin this rule exists to carve out.",
-        "Grouped separately so a deliberate future move to SHA pinning is one",
-        "reviewable PR rather than noise mixed into third-party bumps."
-      ],
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": ["actions/**"],
-      "pinDigests": false,
-      "groupName": "github actions (first-party)"
     }
   ],
   "vulnerabilityAlerts": {

@@ -147,7 +147,7 @@ mod tests {
 
     use super::*;
 
-    /// Fixed seed, mirroring `andromeda-hardware`: no test may depend on an RNG.
+    /// A fixed seed keeps admission tests reproducible.
     const SEED: [u8; 32] = [7u8; 32];
     const OTHER_SEED: [u8; 32] = [8u8; 32];
     const KEY_ID: &str = "issuer-2026";
