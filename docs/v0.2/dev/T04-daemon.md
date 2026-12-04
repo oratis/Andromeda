@@ -44,7 +44,7 @@ VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
 | wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 沿用为全部新端点的规范 |
 | 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
 | 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
-| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
+| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check`；T04-1 已加入这两个参数，v0.1 参数在 T04-4 切换前保留（§4.2 现状） |
 
 crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。
 
@@ -136,6 +136,22 @@ change_ttl_seconds = 86400              # 变更类（F04）
 
 `andromedad --check` 只做配置与状态卷检查并打印结果，不启动服务，供镜像构建和 `andromeda doctor` 使用。
 状态卷不存在时 `--check` 以 0 退出并报告“首次启动将初始化”，因为镜像构建阶段本来就没有状态卷（T12）。
+
+**现状（T04-1）**：解析与校验在 [`config.rs`](../../../crates/andromeda-daemon/src/config.rs)，`--check` 在 [`check.rs`](../../../crates/andromeda-daemon/src/check.rs)，
+失败文案与退出码在 [`startup.rs`](../../../crates/andromeda-daemon/src/startup.rs)（F07 §3.5 的表逐行锁定）。
+每个键都带默认值，只写 `schema = 1` 的文件也合法；默认值一览见 [`tests/fixtures/andromedad.toml`](../../../crates/andromeda-daemon/tests/fixtures/andromedad.toml)。与上面示例的差别：
+
+- `home`、`runtime_dir`、`[listen] control`、`viewer` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径；`viewer = ""` 关闭只读接口。
+- `[paths]` 承载 `Paths` 的其余覆盖项（`workspace`、`workspace_aliases`、`bin_dir`、`lib_dir`、`cache_dir`）。
+- `[storage] [sessions] [audit] [usage]` 按 T03 §5 带类型解析；`[secrets] [gateway]`（T05）与 `[executor]`（T06）先作为原始表保留，
+  由所属模块接入时用自己的 `deny_unknown_fields` 类型校验。其余未知段与未知键一律拒绝，错误带行号。
+- 语义校验：三个用户账户两两不同、两个组不同；账户名合法；套接字路径绝对且互不相同；网关与 v0.1 兼容口必须是端口非 0 的回环地址；
+  `force_kind` 只接受 `""` 与 `"personal"`；退避序列非空、为正、不递减；各上限与有效期为正。
+- 属主检查：文件**及其所在目录**都必须属 root 且组与其他用户不可写；元数据与内容取自同一个打开的句柄。符号链接按目标判断。
+- `--check` 目前做第 1 步与第 3 步的权限部分（`kernel/` 下目录宽于 0700、文件宽于 0600、出现符号链接即 `kernel_permissions`，报第一处并计数）。
+  账户解析（第 2 步与 `volume_owner`）随 T04-2 加入，`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
+- **过渡期**：v2 启动序列（T04-4）落地前，`--config` 不带 `--check` 时以 64 退出并说明原因；不带 `--config` 时仍按 v0.1 的命令行参数启动任务接口，
+  因为 VM 单元与足迹测量（T12、T17）还在用它们。T04-4 切换后删除 v0.1 参数。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
 

@@ -1,0 +1,84 @@
+# Reference deployment configuration with every key at its default
+# (T04 §4.2, T03 §5, T06 §5). Ring 0: shipped with the image or mounted
+# read-only, owned by root and not writable by group or others.
+schema = 1
+profile = "cli"                      # cli | gui
+home = "/var/lib/andromeda"
+runtime_dir = "/run/andromeda"
+
+[accounts]
+kernel = "andromeda"
+harness = "lisa"
+tool = "agent"
+operators_group = "andromeda-operators"
+workspace_group = "andromeda-ws"
+
+[listen]
+control = "/run/andromeda/andromedad.sock"
+viewer = "/run/andromeda/viewer.sock"   # "" switches the read-only listener off
+gateway = "127.0.0.1:7780"
+legacy_tasks_tcp = ""                   # "" = no v0.1 TCP listener
+
+[spawner]
+socket = "/run/andromeda/spawner.sock"
+egress_filter = "auto"                  # auto | off
+allow_root_package_manager = "auto"     # "auto" | true | false
+cgroup_base = "auto"                    # auto | absolute path
+
+[posture]
+personal_mounts = []
+force_kind = ""                         # "" or "personal"; only tightens
+memory_limit_bytes = 0                  # 0 = probe
+
+[host_channel]
+kind = "none"                           # none | vsock | token
+vsock_port = 7790
+
+[supervisor]
+restart_backoff_ms = [500, 1000, 2000, 5000, 15000, 60000]
+crash_loop_window_seconds = 300
+crash_loop_max_restarts = 5
+stop_grace_seconds = 10
+
+[limits]
+max_connections = 256
+max_sessions = 64
+max_concurrent_exec = 8
+max_pending_approvals = 256
+request_body_bytes = 1048576
+change_body_bytes = 8388608
+
+[approvals]
+call_ttl_seconds = 600
+change_ttl_seconds = 86400
+
+[storage]
+group_commit_max_delay_ms = 10
+group_commit_max_records = 64
+writer_queue = 1024
+
+[sessions]
+checkpoint_every_records = 1000
+cache_bytes = 16777216
+recent_calls_in_memory = 1024
+idle_evict_seconds = 600
+retain_closed_days = 7
+retain_closed_max_bytes = 536870912
+call_approval_ttl_seconds = 900
+
+[audit]
+segment_max_bytes = 67108864
+segment_max_age_hours = 24
+head_every_records = 10000
+retain_days = 90
+retain_max_bytes = 1073741824
+on_broken_chain = "refuse"              # refuse | quarantine (dev README Q4)
+query_scan_max_records = 50000
+
+[usage]
+raw_retain_days = 14
+aggregate_retain_days = 400
+egress_reserve_chunk_bytes = 1048576
+
+[executor]                              # validated by the executor (T06 §5)
+max_concurrent_exec_per_session = 4

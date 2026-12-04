@@ -25,6 +25,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# Deployment configuration (`src/config.rs`); same version and features as
+# `andromeda-policy`, so this adds no lockfile entry.
+toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # For `Uuid::new_v4` as the CSPRNG behind the generated API token and the
