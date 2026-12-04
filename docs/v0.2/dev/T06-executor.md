@@ -358,8 +358,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 #### 4.5.1 输入与状态通道
 
 - 调用形式只有一种：`andromeda-sandbox run --spawn <spawn_id>`。助手以 `env_clear()` 启动它，只继承 fd 0、1、2（Rust 标准库打开的文件默认带 `O_CLOEXEC`；启动器在 P1 断言 `/proc/self/fd` 里没有别的描述符）。
-- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容 = §4.3.4 的请求原样 + 助手补充的 `resolved`：`{uid, gid, groups, cgroup_dir, rlimits, egress_tier}`。启动器**再执行一遍 H3、H5–H10**（与助手共用同一份校验代码），防止规格文件在两者之间被替换。
-- **状态通道** `/run/andromeda-sandbox/<id>.status`：助手 `mkfifo` 0600，先以非阻塞方式打开读端；启动器以 root 用 `O_WRONLY|O_CLOEXEC` 打开写端，逐行写 JSON。成功时最后一行是 `{"stage":"applied",…}`，紧接着 `execve`，写端随 exec 关闭，助手读到 EOF 即判定“已启动”。失败时写 `{"stage":"failed","step":…,"errno":…,"message":…}`，然后以 125/126/127 退出。
+- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容是 `{"request": …, "resolved": …}`：`request` 是 §4.3.4 的请求原样（去掉 `type`），`resolved` 是助手补充的 `{uid, gid, groups, cgroup_dir, rlimits:{nofile, nproc, as}, oom_score_adj, egress_tier}`，`egress_tier` 取 §4.5.3 `seccomp.inet` 的值。两层对象而不是把 `resolved` 并进请求，是因为 serde 的展开与 `deny_unknown_fields` 不能同时使用。启动器**再执行一遍 H3、H5–H10**（与助手共用同一份校验代码），防止规格文件在两者之间被替换；另外核对 `request.spawn_id` 等于命令行的 `<spawn_id>`、`oom_score_adj` 在 0–1000（工具只能被调成更先被 OOM 杀）、`nofile` 在 1–2²⁰。实现：[`launcher/spec.rs`](../../../crates/andromeda-executor/src/launcher/spec.rs)。
+- **状态通道** `/run/andromeda-sandbox/<id>.status`：助手 `mkfifo` 0600，先以非阻塞方式打开读端；启动器以 root 用 `O_WRONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK` 打开写端（助手没有在读时立即以 `ENXIO` 失败而不是挂起；打开后清除 `O_NONBLOCK`），`fstat` 校验是属 root、无组与其他权限位的 FIFO，然后逐行写 JSON。成功时最后一行是 `{"stage":"applied",…}`，紧接着 `execve`，写端随 exec 关闭，助手读到 EOF 即判定“已启动”。失败时写 `{"stage":"failed","step":…,"errno":…,"message":…}`，然后以 125/126/127 退出。
 - 规格与状态都在 root 专属目录里，`andromeda` 账户无法篡改；这比经 stdin 传规格、经 stderr 回报状态更简单，也不需要向子进程传额外的文件描述符。
 
 #### 4.5.2 施加顺序
@@ -368,7 +368,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 | 序 | 动作 | 理由 |
 |---|---|---|
-| P1 | 读取、校验并删除规格文件；打开状态 FIFO 写端；断言只继承了 0、1、2 | 见上 |
+| P1 | 断言只继承了 0、1、2（在启动器自己打开任何文件之前检查，结果在打开状态 FIFO 后上报）；打开状态 FIFO 写端；读取、校验并删除规格文件；断言 `/proc/self/status` 的 `Threads` 为 1（第 1–3 步的线程级系统调用因此等同进程级） | 见上 |
 | P2 | `setsid()` | 新会话与进程组，便于按组发信号；脱离控制终端 |
 | P3 | `resolved.cgroup_dir` 非空时把自己的 PID 写入其 `cgroup.procs` | 在 fork 任何子进程之前入组，没有竞态 |
 | P4 | 写 `/proc/self/oom_score_adj`（档位值；调高不需要特权） | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA |
@@ -379,13 +379,15 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 |---|---|---|---|---|
 | 1 | 附加组 | `setgroups(resolved.groups)` | 继承 root 的附加组。附加组只能在仍有 `CAP_SETGID` 时设置，所以最先 | 失败关闭（125） |
 | 2 | GID | `setresgid(g, g, g)` | 保留 root 组 | 失败关闭 |
-| 3 | UID | `setresuid(u, u, u)`；随后复核 `getresuid` 三者都是 `u`、`/proc/self/status` 的 `CapEff` 为 0、`setuid(0)` 返回 `EPERM` | 以 root 或 `andromeda` 运行；残留能力 | 失败关闭。**这一步不存在降级** |
-| 4 | 资源限额 | `setrlimit`：`CORE = 0`、`NOFILE`、`CPU`（有 `cpu_seconds` 时）、`NPROC`（仅无 cgroup 时，账户级）、`AS`（仅 `memory_fallback = "rlimit_as"`） | 资源耗尽；core 文件泄露内存内容 | 只降不升，不应失败；失败关闭 |
+| 3 | UID | `setresuid(u, u, u)`；随后复核 `/proc/self/status` 的 `Uid`、`Gid` 四个槽位都是目标值、`Groups` 等于 `resolved.groups`、`CapInh`/`CapPrm`/`CapEff`/`CapAmb` 全为 0，且 `setuid(0)` 返回 `EPERM` | 以 root 或 `andromeda` 运行；残留能力 | 失败关闭。**这一步不存在降级** |
+| 4 | 资源限额 | `setrlimit`：`CORE = 0`、`NOFILE`、`CPU`（有 `cpu_seconds` 时）、`NPROC`（仅无 cgroup 时，账户级）、`AS`（仅 `memory_fallback = "rlimit_as"`） | 资源耗尽；core 文件泄露内存内容 | 只降不升：请求值高于继承的硬限额时取硬限额（降权后已没有 `CAP_SYS_RESOURCE`，抬高会失败），`applied.rlimits` 记实际值；`setrlimit` 失败则失败关闭 |
 | 5 | no_new_privs | `prctl(PR_SET_NO_NEW_PRIVS, 1)` | 经 setuid 程序或带文件能力的程序重新提权；同时是第 6、7 步在没有能力时的前提 | 内核 ≥ 3.5 恒可用；失败关闭 |
 | 6 | 文件系统规则 | Landlock：按 §4.7 编译并 `restrict_self` | 读内核状态、`LISA_HOME`、个人数据；写出工作区；经符号链接逃逸 | `require.landlock = true` 时失败关闭；否则跳过，`applied.landlock.status = "not_enforced"` |
 | 7 | 系统调用过滤 | seccomp：按 §4.8 安装 BPF | ptrace 其他进程、建命名空间、io_uring 绕过、加载内核模块等 | 同上，看 `require.seccomp` |
 | 8 | 切换目录 | `chdir(cwd)` | — | `ENOENT`/`ENOTDIR` → 125，`step = "chdir"` |
-| 9 | 解析程序并 exec | §4.12.5 的 PATH 解析；写 `applied`；`Command::new(resolved).arg0(program).args(args).env_clear().envs(env).exec()` | — | 找不到 → 127；不可执行 → 126 |
+| 9 | 解析程序并 exec | §4.12.5 的 PATH 解析；写 `applied`；`Command::new(resolved).arg0(program).args(args).env_clear().envs(env).exec()` | — | 找不到（解析失败，或 `execve` 返回 `ENOENT`/`ENOTDIR`）→ 127；不可执行（`EACCES`、`ENOEXEC`、`EPERM`、`EISDIR`）→ 126；`execve` 失败时在 `applied` 之后再写一行 `failed`，助手以最后一行为准 |
+
+实现：[`launcher/linux.rs`](../../../crates/andromeda-executor/src/launcher/linux.rs)。T06-3 落地时 Landlock（第 6 步，T06-4）与 seccomp（第 7 步，T06-5）尚未实现：`require.*` 为真时这两步按“失败关闭”返回 125，为假时 `applied` 记 `landlock.status = "not_enforced"`、`seccomp = null`。启动器的对抗测试在 [`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root；CI 在 Linux runner 上经 [`run-root-tests.sh`](../../../tests/ci/run-root-tests.sh) 以 sudo 运行测试二进制。
 
 两点理由：Landlock 在 seccomp 之前，是为了让 seccomp 策略将来即使拒绝 `landlock_*` 也不影响已生效的规则；规则编译放在降权之后，是为了用目标身份打开规则路径，root 能打开而目标打不开的路径不会意外被授予。
 
@@ -698,7 +700,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 由启动器在主序列第 6、7 步之后以目标身份进行，看到的就是目标进程看到的文件系统（回答 T01 §8 第 1 问）：
 
 - `program` 是绝对路径 → 直接使用；
-- 否则按最终环境的 `PATH` 从左到右查找，跳过空项与非绝对项（各记一条警告）；第一个“普通文件且有任一执行位”的 `目录/program` 胜出；
+- 否则按最终环境的 `PATH` 从左到右查找，跳过空项与非绝对项（不报告：启动器的 stderr 就是目标的 stderr，警告会混进命令输出）；第一个“普通文件且有任一执行位”的 `目录/program` 胜出；
 - 找不到 → 127；`execve` 返回 `EACCES` → 126；
 - 结果写进 `applied.program_resolved`，进入 `started` 事件与 `exec.started`。解析到 exec 之间文件可能被替换，摘要记录的是路径而不是文件内容。
 

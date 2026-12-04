@@ -1,0 +1,375 @@
+//! End-to-end launcher tests (T06 §4.5). They play the helper's part:
+//! write the spec, create the status FIFO, start `andromeda-sandbox run`.
+//! They need root and the fixed private directory, so they skip unless the
+//! test runs as root on Linux (CI runs this binary under `sudo`).
+#![cfg(target_os = "linux")]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+use andromeda_core::{NetworkNeed, Paths, install_layout};
+use andromeda_executor::launcher::spec::{
+    Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
+};
+use andromeda_executor::proto::{
+    Account, InetRule, OnDisconnect, ProfileName, Requirements, SpawnId, SpawnKind, SpawnLimits,
+    SpawnRequest, StdioMode, StdioPlan,
+};
+use rustix::fs::{CWD, Mode, OFlags};
+
+const NOBODY: u32 = 65_534;
+
+/// Tests that leak a descriptor on purpose would leak it into concurrent
+/// launches too, so every launch holds this lock.
+static LAUNCH: Mutex<()> = Mutex::new(());
+
+fn serialized() -> MutexGuard<'static, ()> {
+    LAUNCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn private_dir() -> PathBuf {
+    let paths = Paths::for_layout(&install_layout().unwrap()).unwrap();
+    paths.spawner_private_dir().unwrap().to_owned()
+}
+
+fn as_root() -> bool {
+    if rustix::process::geteuid().is_root() {
+        return true;
+    }
+    eprintln!("skipped: launcher tests need root");
+    false
+}
+
+fn request(program: &str, args: &[&str]) -> SpawnRequest {
+    SpawnRequest {
+        spawn_id: SpawnId::new(),
+        kind: SpawnKind::Exec,
+        account: Account::Tool,
+        profile: ProfileName::new("workspace").unwrap(),
+        program: program.to_owned(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        env: BTreeMap::from([
+            ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+            ("LANG".to_owned(), "C.UTF-8".to_owned()),
+        ]),
+        cwd: "/".into(),
+        write_roots: Vec::new(),
+        hidden_paths: Vec::new(),
+        network: NetworkNeed::None,
+        limits: SpawnLimits {
+            wall_seconds: 60,
+            cpu_seconds: Some(30),
+            memory_bytes: None,
+            max_processes: None,
+        },
+        stdio: StdioPlan {
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Pipe,
+            stderr: StdioMode::Pipe,
+        },
+        on_disconnect: OnDisconnect::Kill,
+        require: Requirements {
+            landlock: false,
+            seccomp: false,
+            cgroup: false,
+        },
+        label: "exec:test".to_owned(),
+    }
+}
+
+fn spec(request: SpawnRequest) -> SpawnSpec {
+    SpawnSpec {
+        request,
+        resolved: Resolved {
+            uid: NOBODY,
+            gid: NOBODY,
+            groups: vec![NOBODY],
+            cgroup_dir: None,
+            rlimits: ResolvedRlimits {
+                nofile: 4096,
+                nproc: None,
+                address_space: None,
+            },
+            oom_score_adj: 1000,
+            egress_tier: InetRule::Allow,
+        },
+    }
+}
+
+struct Launch {
+    output: Output,
+    status: Vec<StatusLine>,
+}
+
+/// Do what the helper does, run the launcher and collect everything.
+fn launch_with(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str)) -> Launch {
+    let _guard = serialized();
+    launch_locked(spec, write_spec)
+}
+
+fn launch_locked(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str)) -> Launch {
+    let dir = private_dir();
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let id = spec.request.spawn_id;
+    let (spec_path, status_path) = spec_paths(&dir, &id);
+    write_spec(&spec_path, &serde_json::to_string(spec).unwrap());
+    rustix::fs::mkfifoat(CWD, &status_path, Mode::from_raw_mode(0o600)).unwrap();
+    let reader = rustix::fs::open(
+        &status_path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_andromeda-sandbox"))
+        .args(["run", "--spawn", &id.to_string()])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let mut text = String::new();
+    let mut reader = File::from(reader);
+    loop {
+        let mut buf = [0_u8; 4096];
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => text.push_str(std::str::from_utf8(&buf[..n]).unwrap()),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    fs::remove_file(&status_path).unwrap();
+    let _ = fs::remove_file(&spec_path);
+    let status = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    Launch { output, status }
+}
+
+fn write_private(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn run_launcher(spec: &SpawnSpec) -> Launch {
+    launch_with(spec, write_private)
+}
+
+fn stdout(launch: &Launch) -> String {
+    String::from_utf8(launch.output.stdout.clone()).unwrap()
+}
+
+fn status_value<'a>(status: &'a str, name: &str) -> &'a str {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+        .unwrap()
+        .trim()
+}
+
+#[test]
+fn target_runs_unprivileged_with_the_recorded_restrictions() {
+    if !as_root() {
+        return;
+    }
+    let spec = spec(request("cat", &["/proc/self/status"]));
+    let launch = run_launcher(&spec);
+    assert!(launch.output.status.success(), "{:?}", launch.status);
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("unexpected status {:?}", launch.status);
+    };
+    assert_eq!(applied.program_resolved, "/usr/bin/cat");
+    assert_eq!(applied.launch_digest, spec.request.launch_digest().unwrap());
+    assert_eq!((applied.uid, applied.gid), (NOBODY, NOBODY));
+    assert_eq!((applied.rlimits.core, applied.rlimits.cpu), (0, Some(30)));
+    assert!(applied.no_new_privs && !applied.cgroup && applied.seccomp.is_none());
+
+    let out = stdout(&launch);
+    for (name, want) in [
+        ("Uid", "65534\t65534\t65534\t65534"),
+        ("Gid", "65534\t65534\t65534\t65534"),
+        ("Groups", "65534"),
+        ("NoNewPrivs", "1"),
+        ("CapInh", "0000000000000000"),
+        ("CapPrm", "0000000000000000"),
+        ("CapEff", "0000000000000000"),
+        ("CapAmb", "0000000000000000"),
+    ] {
+        assert_eq!(status_value(&out, name), want, "{name}");
+    }
+}
+
+#[test]
+fn target_leads_its_own_session() {
+    if !as_root() {
+        return;
+    }
+    let launch = run_launcher(&spec(request("cat", &["/proc/self/stat"])));
+    assert!(launch.output.status.success(), "{:?}", launch.status);
+    let out = stdout(&launch);
+    // Fields after the parenthesized command: state ppid pgrp session ...
+    let pid = out.split_whitespace().next().unwrap().to_owned();
+    let rest: Vec<&str> = out.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    assert_eq!((rest[2], rest[3]), (pid.as_str(), pid.as_str()));
+}
+
+#[test]
+fn environment_argv0_and_cwd_are_exactly_the_request() {
+    if !as_root() {
+        return;
+    }
+    let mut request = request("sh", &["-c", "pwd; echo \"$0\"; env | sort; ulimit -n"]);
+    request.cwd = "/usr".into();
+    let launch = run_launcher(&spec(request));
+    assert!(launch.output.status.success(), "{:?}", launch.status);
+    assert_eq!(
+        stdout(&launch),
+        "/usr\nsh\nLANG=C.UTF-8\nPATH=/usr/local/bin:/usr/bin:/bin\nPWD=/usr\n4096\n"
+    );
+}
+
+#[test]
+fn missing_programs_and_directories_fail_with_their_codes() {
+    if !as_root() {
+        return;
+    }
+    let launch = run_launcher(&spec(request("no-such-program-x", &[])));
+    assert_eq!(launch.output.status.code(), Some(127));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "resolve"));
+
+    let launch = run_launcher(&spec(request("/nonexistent/x", &[])));
+    assert_eq!(launch.output.status.code(), Some(127));
+    assert!(
+        matches!(&launch.status[..], [StatusLine::Applied(_), StatusLine::Failed(f)] if f.step == "exec")
+    );
+
+    let launch = run_launcher(&spec(request("/etc/passwd", &[])));
+    assert_eq!(launch.output.status.code(), Some(126));
+
+    let mut request = request("true", &[]);
+    request.cwd = "/nonexistent".into();
+    let launch = run_launcher(&spec(request));
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(
+        matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "chdir" && f.errno == Some(2))
+    );
+}
+
+#[test]
+fn required_mechanisms_that_cannot_be_applied_fail_closed() {
+    if !as_root() {
+        return;
+    }
+    for (landlock, seccomp, cgroup, step) in [
+        (true, false, false, "landlock"),
+        (false, true, false, "seccomp"),
+        (false, false, true, "cgroup"),
+    ] {
+        let mut request = request("true", &[]);
+        request.require = Requirements {
+            landlock,
+            seccomp,
+            cgroup,
+        };
+        let launch = run_launcher(&spec(request));
+        assert_eq!(launch.output.status.code(), Some(125));
+        assert!(
+            matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == step),
+            "{step}: {:?}",
+            launch.status
+        );
+    }
+}
+
+#[test]
+fn privileged_or_tampered_specs_are_refused() {
+    if !as_root() {
+        return;
+    }
+    let mut root = spec(request("id", &[]));
+    root.resolved.uid = 0;
+    let launch = run_launcher(&root);
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "spec"));
+    assert_eq!(launch.output.stdout, b"");
+
+    let mut group = spec(request("id", &[]));
+    group.resolved.groups.push(0);
+    assert_eq!(launch_ok_code(&group), Some(125));
+
+    // A spec written for another spawn is refused.
+    let original = spec(request("id", &[]));
+    let mut other = original.clone();
+    other.request.spawn_id = SpawnId::new();
+    let launch = launch_with(&original, |path, _| {
+        write_private(path, &serde_json::to_string(&other).unwrap());
+    });
+    assert_eq!(launch.output.status.code(), Some(125));
+
+    // Group- or other-readable specs, symlinks and non-root owners are refused.
+    let launch = launch_with(&original, |path, text| {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+    });
+    assert_eq!(launch.output.status.code(), Some(125));
+    let launch = launch_with(&original, |path, text| {
+        let real = path.with_extension("real");
+        write_private(&real, text);
+        std::os::unix::fs::symlink(&real, path).unwrap();
+    });
+    assert_eq!(launch.output.status.code(), Some(125));
+    let launch = launch_with(&original, |path, text| {
+        write_private(path, text);
+        rustix::fs::chown(path, Some(rustix::fs::Uid::from_raw(NOBODY)), None).unwrap();
+    });
+    assert_eq!(launch.output.status.code(), Some(125));
+    let mut unknown: serde_json::Value = serde_json::to_value(&original).unwrap();
+    unknown["resolved"]["extra"] = serde_json::json!(1);
+    let launch = launch_with(&original, |path, _| {
+        write_private(path, &unknown.to_string());
+    });
+    assert_eq!(launch.output.status.code(), Some(125));
+}
+
+fn launch_ok_code(spec: &SpawnSpec) -> Option<i32> {
+    run_launcher(spec).output.status.code()
+}
+
+#[test]
+fn the_spec_file_is_consumed() {
+    if !as_root() {
+        return;
+    }
+    let spec = spec(request("true", &[]));
+    let (spec_path, _) = spec_paths(&private_dir(), &spec.request.spawn_id);
+    let launch = run_launcher(&spec);
+    assert!(launch.output.status.success());
+    assert!(!spec_path.exists());
+}
+
+#[test]
+fn inherited_descriptors_beyond_stdio_are_refused() {
+    if !as_root() {
+        return;
+    }
+    let guard = serialized();
+    // Opened without O_CLOEXEC, so the launcher inherits it.
+    let leaked = rustix::fs::open("/etc/hostname", OFlags::RDONLY, Mode::empty()).unwrap();
+    let result = launch_locked(&spec(request("true", &[])), write_private);
+    drop(leaked);
+    drop(guard);
+    assert_eq!(result.output.status.code(), Some(125));
+    assert!(
+        matches!(&result.status[..], [StatusLine::Failed(f)] if f.step == "inherited_fds"),
+        "{:?}",
+        result.status
+    );
+}
