@@ -65,6 +65,7 @@ pub enum EnvPolicy {
     #[serde(deserialize_with = "empty_variant")]
     Minimal,
     Explicit {
+        #[serde(deserialize_with = "deserialize_env_vars")]
         vars: BTreeMap<String, String>,
     },
 }
@@ -77,13 +78,14 @@ fn empty_variant<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Er
     Empty::deserialize(deserializer).map(|_| ())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NetworkNeed {
-    None,
-    GatewayOnly,
-    Allowlist,
-    Full,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NetworkNeed {
+        None => "none",
+        GatewayOnly => "gateway_only",
+        Allowlist => "allowlist",
+        Full => "full",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,35 +98,38 @@ pub struct ExecLimits {
     pub output_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelPurpose {
-    Chat,
-    Plan,
-    Execute,
-    Triage,
-    Summarize,
-    Embed,
-    Other,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ModelPurpose {
+        Chat => "chat",
+        Plan => "plan",
+        Execute => "execute",
+        Triage => "triage",
+        Summarize => "summarize",
+        Embed => "embed",
+        Other => "other",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PackageManager {
-    Apt,
-    Pkg,
-    Npm,
-    Pip,
-    Cargo,
-    Other,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PackageManager {
+        Apt => "apt",
+        Pkg => "pkg",
+        Npm => "npm",
+        Pip => "pip",
+        Cargo => "cargo",
+        Other => "other",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PackageOp {
-    Install,
-    Remove,
-    Upgrade,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum PackageOp {
+        Install => "install",
+        Remove => "remove",
+        Upgrade => "upgrade",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -212,27 +217,40 @@ fn valid_package(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+._/@-".contains(b))
 }
 
+fn validate_env_vars(vars: &BTreeMap<String, String>) -> Result<(), InvalidAction> {
+    for (name, value) in vars {
+        let upper = name.to_ascii_uppercase();
+        if name.is_empty()
+            || name.contains(['=', '\0'])
+            || value.contains('\0')
+            || upper.starts_with("ANDROMEDA_")
+            || upper.ends_with("_PROXY")
+            || name.starts_with("LISA_")
+            || name.starts_with("LD_")
+            || matches!(name.as_str(), "PATH" | "HOME")
+        {
+            return Err(InvalidAction::Environment);
+        }
+    }
+    Ok(())
+}
+
+fn deserialize_env_vars<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let vars = BTreeMap::deserialize(deserializer)?;
+    validate_env_vars(&vars).map_err(de::Error::custom)?;
+    Ok(vars)
+}
+
 impl EnvPolicy {
     /// # Errors
     /// Rejects entries that cannot be passed through exec or that belong to the supervisor.
     pub fn validate(&self) -> Result<(), InvalidAction> {
-        if let Self::Explicit { vars } = self {
-            for (name, value) in vars {
-                let upper = name.to_ascii_uppercase();
-                if name.is_empty()
-                    || name.contains(['=', '\0'])
-                    || value.contains('\0')
-                    || upper.starts_with("ANDROMEDA_")
-                    || upper.ends_with("_PROXY")
-                    || name.starts_with("LISA_")
-                    || name.starts_with("LD_")
-                    || matches!(name.as_str(), "PATH" | "HOME")
-                {
-                    return Err(InvalidAction::Environment);
-                }
-            }
+        match self {
+            Self::Minimal => Ok(()),
+            Self::Explicit { vars } => validate_env_vars(vars),
         }
-        Ok(())
     }
 }
 

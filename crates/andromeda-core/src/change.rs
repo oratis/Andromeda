@@ -5,40 +5,43 @@ use crate::SecretName;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Ring {
-    Ring0,
-    Ring1,
-    Ring2,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Ring {
+        Ring0 => "ring0",
+        Ring1 => "ring1",
+        Ring2 => "ring2",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChangeDirection {
-    Tighten,
-    Loosen,
-    Neutral,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ChangeDirection {
+        Tighten => "tighten",
+        Loosen => "loosen",
+        Neutral => "neutral",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    Tool,
-    Skill,
-    Agent,
-    Hook,
-    Memory,
-    Schedule,
-    Channel,
-    UiPanel,
-    Service,
-    Package,
-    ModelProvider,
-    ModelRoute,
-    PolicyRule,
-    HarnessParam,
-    LisaConfig,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum HarnessKind {
+        Tool => "tool",
+        Skill => "skill",
+        Agent => "agent",
+        Hook => "hook",
+        Memory => "memory",
+        Schedule => "schedule",
+        Channel => "channel",
+        UiPanel => "ui_panel",
+        Service => "service",
+        Package => "package",
+        ModelProvider => "model_provider",
+        ModelRoute => "model_route",
+        PolicyRule => "policy_rule",
+        HarnessParam => "harness_param",
+        LisaConfig => "lisa_config",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
