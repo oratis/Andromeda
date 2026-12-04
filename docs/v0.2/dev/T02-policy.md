@@ -28,7 +28,7 @@
 
 ## 3. 现状
 
-现状依据 [`crates/andromeda-policy/src/lib.rs`](../../../crates/andromeda-policy/src/lib.rs)（1,119 行，26 个测试）：
+v1 引擎保留在 [`v1.rs`](../../../crates/andromeda-policy/src/v1.rs)，路径和主机比较分别位于 [`paths.rs`](../../../crates/andromeda-policy/src/paths.rs) 与 [`hosts.rs`](../../../crates/andromeda-policy/src/hosts.rs)。原有 26 个测试覆盖以下行为：
 
 | 项 | 现状 | v0.2 处理 |
 |---|---|---|
