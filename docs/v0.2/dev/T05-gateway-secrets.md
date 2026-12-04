@@ -345,6 +345,16 @@ require_stream_usage = false
 
 `/models` 端点在 xAI、Moonshot、OpenRouter、DeepSeek、Ollama 上是否存在、返回什么：待核实；不存在的改用 `probe = { kind = "chat", model = … }`。
 
+现状（T05-4）：上表即仓库里的 [`builtin/providers.toml`](../../../crates/andromeda-gateway/builtin/providers.toml)，由 T12 安装到 `Paths::builtin_providers()`；
+编译函数在 [`registry/providers.rs`](../../../crates/andromeda-gateway/src/registry/providers.rs)。实现时补充的规则：
+覆盖层不得改内置服务商的 `paths`、`suggested`（与 `family`、`network`、`auth` 一样报编译错误，`paths` 的收窄只对新增服务商开放）；
+`anthropic`、`openai`、`gemini` 三个 ID 的 `family` 必须与 ID 同名；`suggested` 的空串表示未设置；
+`require_stream_usage` 只能写在 `openai` 族上，缺省为“`openai` 族且 `public`”；`models` 不得为空（关闭服务商用 `enabled = false`），条目字符限 `[A-Za-z0-9._:/@+-]`，`*` 只能在末尾；
+`paths` 的条目写成 §4.6.4 的 `"<方法> <路径模板>"`，如 `"POST /chat/completions"`；`auth.value` 与 `extra_headers` 的值允许空格，其余为可见 ASCII；
+`extra_headers` 另不得设 `authorization`、`x-api-key`、`x-goog-api-key`、`accept-encoding`、`forwarded`、`via`、`expect`、`set-cookie`、`x-andromeda-*`、`x-forwarded-*` 与本服务商的鉴权头；
+`base_url` 不得含用户信息、查询、片段、百分号转义与空、`.`、`..` 段；`public` 服务商的主机不得是 `localhost`，IP 字面量必须是公网单播；
+`local` 服务商的 IP 字面量必须是回环、RFC 1918 或 ULA（排除 `fd00:ec2::254`），端口不得是 7780、5757、7777、5900。主机名的地址在连接时由解析器过滤（T05-8）。
+
 #### 4.4.4 价格表与方向
 
 价格表（默认不启用，产品语义见 F05）放在同一个覆盖文件里，因为它与服务商一起决定花费的计算：
@@ -362,6 +372,9 @@ output_usd_micros_per_mtok = 5000000
 cache_read_usd_micros_per_mtok = 100000
 cache_write_usd_micros_per_mtok = 1250000
 ```
+
+价格行的 `cache_read_usd_micros_per_mtok`、`cache_write_usd_micros_per_mtok` 可省略，缺省取输入费率（只会高估）；`provider` 必须已注册；
+同一模型命中多行时取文件中的第一行。内置层不得含价格表（现状，[`registry/pricing.rs`](../../../crates/andromeda-gateway/src/registry/pricing.rs)）。
 
 `models_direction(old, new)` 给出 Ring 1 方向（T08 V12 调用；原则同 T02 §4.10：证明不了不更宽的按放宽）：
 
