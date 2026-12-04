@@ -198,6 +198,17 @@ usage = { input_tokens = 180, output_tokens = 9 }
 测试选场景的方式：验收脚本用 `andromeda setup --non-interactive --provider <p> --key-file - --model mock-<场景名>`
 把默认路由指向该场景（T10 §4.6.1），或经 `tests/lib/lisa.sh` 在单轮对话里指定模型（具体方式取决于 T11）。
 
+**实现（T17-6）**：[`tests/mock-upstream/`](../../../tests/mock-upstream/src/lib.rs)。与上文的差别和补充：
+
+- 证书覆盖的名字在 `HOSTS` 里，比上表多一个 `api.deepseek.com`（T05 内置注册表里有 DeepSeek）。TLS 用 rustls 的 `ring` 后端，测试 CA 与服务器证书用 `rcgen` 在启动时生成，`--ca-out` 只把 CA 证书写出来供派生镜像信任；私钥从不落盘。`ring` 的许可为 Apache-2.0 AND ISC，均在 `deny.toml` 允许之列。
+- `expected-keys.toml`：`schema = 1`，`[keys]` 按**主机名**给出网关应注入的假 key（同一个 OpenAI 兼容端点可能被多个服务商共用路径，按主机区分才不会混淆）。鉴权头按协议族取（`x-api-key`、`authorization: Bearer`、`x-goog-api-key`）；请求里出现其他凭据头（`authorization`、`x-api-key`、`x-goog-api-key`、`api-key`、`proxy-authorization`、`cookie`）或 Gemini 的 `?key=` 查询参数，一律 401，并记入 `other_credentials`。记录里的 key 只有 sha256 前 8 个十六进制字符。
+- `GET …/models` 按主机决定协议族，返回 `mock-<场景名>` 列表。
+- 故障注入的 `status` 取 429、500 或 503；`disconnect_after_bytes` 在响应体写满 `fault_bytes` 字节后中断连接（非流式同样适用）；`stall` 在发出任何字节之前等待。请求的 `stream` 与脚本不符时以请求为准，记录里的 `mismatch` 以 `stream:` 开头说明。
+- 命令行：`andromeda-mock-upstream --expected-keys <文件> [--scenarios <目录>] [--listen 0.0.0.0:443] [--control 127.0.0.1:9099] [--ca-out <文件>] [--plain]`；`--plain` 只用于本地调试。
+- 出厂场景：`smoke`、`g_d1_stream_and_tool`（即上例）、`fault_rate_limited`、`fault_disconnect`、`fault_stall`。
+- `shapes/` 只记录协议结构：`input`、`args`、`response`、`input_schema`、`parameters` 这些装调用方数据的字段只记自身路径，不展开其子项，否则真实响应与模拟响应会因工具参数不同而“漂移”。`UPDATE_SHAPES=1 cargo test -p andromeda-mock-upstream` 重新生成。
+- `tests/images/Containerfile.test` 与 `--internal` 网络的接线属于 T17-7（`tests/lib/container.sh`）。
+
 **漂移检测**：`shapes/<族>.json` 记录每种事件类型的字段路径集合。模拟上游的单元测试断言自己渲染出的事件与之一致；
 `providers-live` 从真实响应里提取同样的集合（只取结构，不取内容）并比对，不一致时在任务摘要里报警，由人更新 `shapes/` 与渲染器。
 
