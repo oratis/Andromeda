@@ -192,6 +192,7 @@ cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 ```
 
 - 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。
+- 实现：[`linux/cgroup.rs`](../../../crates/andromeda-env/src/linux/cgroup.rs)。v1 与 hybrid 只在惯用挂载点读（`/sys/fs/cgroup/memory`、`/sys/fs/cgroup/cpu,cpuacct` 或 `/sys/fs/cgroup/cpu`）。CPU 限额的 `cpu_source` 取三者中最小者的来源（`cgroup_v2`/`cgroup_v1`、`cpuset`、`online_cpus`），内存同理（cgroup 或 `meminfo`）。内存限额来自 `MemTotal` 时一律加一条 `notes`，非法值当作无限额并各记一条。
 - 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额（待核实）；与 `ceil(cpu_limit_millis / 1000)` 不一致时写一条 `notes`，以本模块的结果为准。
 - 可靠度：v2 高；v1 中（hybrid 布局多样）；只有 `MemTotal` 时在容器里**不可信**，记 `memory_source = meminfo` 并加 `notes`。
 
