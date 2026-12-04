@@ -227,7 +227,7 @@ enum Content {
 
 /// Opens `path` without following a final symbolic link and without
 /// blocking on a FIFO.
-fn open_entry(path: &Path, directory: bool) -> Result<File, PrepareError> {
+pub(crate) fn open_entry(path: &Path, directory: bool) -> Result<File, PrepareError> {
     let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     if directory {
         flags |= OFlags::DIRECTORY;
@@ -239,7 +239,7 @@ fn open_entry(path: &Path, directory: bool) -> Result<File, PrepareError> {
 
 /// Sets owner, group and mode through `file`'s descriptor, then reads the
 /// mode back.
-fn set_owner_and_mode(
+pub(crate) fn set_owner_and_mode(
     file: &File,
     path: &Path,
     uid: u32,
@@ -320,7 +320,7 @@ fn create_private_dir(path: &Path) -> Result<File, PrepareError> {
     open_entry(path, true)
 }
 
-fn create_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
+pub(crate) fn create_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
     let dir = create_private_dir(path)?;
     set_owner_and_mode(&dir, path, uid, gid, mode)
 }

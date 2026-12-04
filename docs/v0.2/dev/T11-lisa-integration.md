@@ -243,6 +243,15 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 `<W>` ≤ `<T>`/1000 − 25，`call_ttl_seconds` 限 1 秒到 7 天。`materialize` 把渲染结果写成 `plugins/andromeda/` 下属 `andromeda` 的真实目录（目录 0755、文件 0644），
 内容不同即覆盖，多余文件、符号链接一律删除，均计入 `reverted`（T04 记 `drift.reverted`）。插件里的 `skills/` 随 T11-13 的系统技能加入。
 
+现状（T11-5 评审后）：`render` 只接受 `&Paths`，自己取 `bin(Executable::Andromeda)`，结构上保证路径来自 `Paths`；字符集另放过 `~` 与 `=`（以 `/` 开头的词里两者都不被 shell 解释，Android 的原生库目录含这两个字符，M4）。
+渲染出的 `hooks.json` 必须与 `expected_hooks`（按本节的表在代码里构造）**完全相等**：四个事件各恰好一次、各恰好一个钩子，子命令（`pre`/`post`/`prompt`/`end`）、`--wait-seconds <W>`、
+各自的 `timeout`（`<T>`、15000、10000、10000）与 matcher（minimal 等于 `MINIMAL_MATCHER` 常量，full 为 `.*`）都逐字核对；`^bash$` 这类带锚但收窄的 matcher、`^a|b$` 这类没有整体锚定的写法、
+缺事件、多事件、子命令对调都被拒绝。模板来自安装路径（`PluginTemplates::load`），对损坏或过期的安装，这是唯一的防线。
+`HookTiming` 的字段私有，只能经 `from_call_ttl` 构造；`check` 另要求 `<T>` ≤ 2³¹ − 1 ms（Node 把更大的定时器延迟当作 1 ms：LISA 会立刻杀掉钩子，等于放行），`<W> + 25` 用 `checked_add`。
+`materialize` 先确认 `plugins/` 已是 P2 准备好的样子（真实目录、属 `andromeda`、组与模式按路径表），否则 `NotPrepared`、什么也不写；
+目录与文件的属主、属组、模式取自 `classify()`，内容相同但属主或模式不对的条目经描述符修正并计入 `repaired`，链接数不为 1 的文件按篡改重写；两档的三个文件整份渲染结果由 golden 锁定
+（`integrations/lisa/tests/golden/plugin/`，`UPDATE_GOLDEN=1` 更新）。
+
 `<MATCHER>`（正则，`src/hooks/runner.ts:49-57` 不加锚，这里自己加）：
 
 | 档位 | 正则 | 用途 |
