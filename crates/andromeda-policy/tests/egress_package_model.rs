@@ -352,3 +352,135 @@ fn the_model_call_fast_path_equals_the_full_evaluation() {
     }
     assert_eq!(compared, 128);
 }
+
+#[test]
+fn taint_never_reaches_model_calls() {
+    let mut f = fixture();
+    f.taint
+        .record(
+            serde_json::from_value(
+                json!({"kind":"web","reference":"https://x","call":null,"at":now()}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(f.one(model("anthropic", "claude-x")).effect, Effect::Allow);
+}
+
+#[test]
+fn a_confirmation_rule_on_model_calls_denies_without_asking() {
+    let f = Fixture {
+        rules: rules_with(
+            "schema = 1\nconfirm = [{ id = \"models\", actions = [\"model_call\"], policy = \"always\" }]",
+        ),
+        ..fixture()
+    };
+    let v = f.one(model("anthropic", "claude-x"));
+    assert_eq!((v.effect, codes(&v)), (Effect::Deny, vec!["no_grant"]));
+}
+
+#[test]
+fn other_managers_get_no_offered_grant() {
+    let mut f = fixture();
+    let approved = sourced(
+        grant(
+            110,
+            json!({"type":"package","manager":"other","names":["x"],"operations":["install"]}),
+        ),
+        json!({"from":"approval","approval":OTHER}),
+    );
+    f.env.grants.push(approved);
+    let other =
+        json!({"kind":"package_change","manager":"other","operation":"install","packages":["x"]});
+    let v = f.one(other);
+    // Not covered by an approved grant, and no grant is offered that never could be.
+    assert_eq!(codes(&v), ["grant_required"]);
+    assert_eq!(v.approval.unwrap().0.offered_grants.len(), 0);
+}
+
+#[test]
+fn one_grant_must_cover_every_name_and_the_operation() {
+    let mut f = fixture();
+    f.env
+        .grants
+        .retain(|g| !matches!(g.resource, andromeda_core::Resource::Package { .. }));
+    let mut f = with(f, package_grant(120, &["git"], &["install"], "never"));
+    f.env
+        .grants
+        .push(package_grant(121, &["jq"], &["install"], "never"));
+    // Two grants that each cover one name do not cover both.
+    assert_eq!(
+        codes(&f.one(package("install", &["git", "jq"]))),
+        ["grant_required"]
+    );
+    assert_eq!(f.one(package("install", &["git"])).effect, Effect::Allow);
+    // An install grant does not cover an upgrade, and names are exact.
+    assert_eq!(
+        codes(&f.one(package("upgrade", &["git"]))),
+        ["grant_required"]
+    );
+    assert_eq!(
+        codes(&f.one(package("install", &["Git"]))),
+        ["grant_required"]
+    );
+}
+
+#[test]
+fn a_model_grant_budget_stops_model_calls() {
+    let mut f = without_models(fixture());
+    let mut limited = grant(
+        130,
+        json!({"type":"model","provider":"anthropic","models":["*"]}),
+    );
+    limited.budget = Some(andromeda_core::Budget {
+        requests: Some(1),
+        ..Default::default()
+    });
+    f.grant_usage.insert(
+        limited.id,
+        andromeda_core::Usage {
+            requests: 1,
+            ..Default::default()
+        },
+    );
+    f.env.grants.push(limited);
+    assert_eq!(
+        codes(&f.one(model("anthropic", "claude-x"))),
+        ["budget_exhausted"]
+    );
+}
+
+#[test]
+fn cooperative_egress_confirms_executions_that_could_reach_person_issued_hosts() {
+    let mut f = fixture().with_posture(posture_json("disposable", "cooperative", &[]));
+    let run = |f: &Fixture| {
+        let mut e = exec("curl", &[], "/workspace");
+        e["network"] = json!("allowlist");
+        f.one(e)
+    };
+    // Only generation grants: the execution's allowlist holds nothing a person issued.
+    assert_eq!(run(&f).effect, Effect::Allow);
+    f.env.grants.push(sourced(
+        grant(
+            140,
+            json!({"type":"network","host":{"match":"exact","host":"example.org"},"port":443}),
+        ),
+        json!({"from":"operator"}),
+    ));
+    let v = run(&f);
+    assert_eq!(v.effect, Effect::Ask);
+    assert!(codes(&v).contains(&"egress_not_enforced"));
+    // An operator exec grant is confirmed per use the same way.
+    let mut f = fixture().with_posture(posture_json("disposable", "cooperative", &[]));
+    f.env
+        .grants
+        .retain(|g| !matches!(g.resource, andromeda_core::Resource::Exec { .. }));
+    f.env.grants.push(sourced(
+        grant(
+            141,
+            json!({"type":"exec","programs":"any","cwd_roots":["/workspace"],"network":"allowlist"}),
+        ),
+        json!({"from":"operator"}),
+    ));
+    assert!(codes(&run(&f)).contains(&"egress_not_enforced"));
+}
