@@ -18,14 +18,24 @@ andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true
 clap.workspace = true
+# Safe wrappers for getuid (the 401 explanation, T10 §4.3) and, later,
+# terminal echo control (T10-5). Already in the lockfile through tempfile.
+rustix = { version = "1.1.6", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
+# `input_digest` of a hook's tool input (T11 §4.5.2); already a workspace dependency.
+sha2.workspace = true
+# Safe signal handling for `gate`: SIGTERM/SIGINT/SIGHUP must end the hook with
+# exit code 2, because LISA counts a signal-killed hook as "allow" (T11 F2,
+# §4.5.3). Builds on signal-hook-registry, already in the lockfile via tokio.
+signal-hook = "0.3"
 
-# Connected mode (`--connect`) speaks HTTP/1.1 to andromedad over a
-# loopback socket using `std::net` only. No HTTP client crate is pulled in on
-# purpose: hyper's `client` feature adds `want` and `try-lock` to the lockfile
-# and would make this one-shot CLI async for a single bounded request. See the
-# module docs in `src/taskd.rs`.
+# The control-interface client (`src/client/`) speaks HTTP/1.1 to andromedad
+# over its UNIX socket (and, for v0.1 `task --connect`, over loopback TCP)
+# using `std` only. No HTTP client crate is pulled in on purpose
+# (`tests/ci/check-cli-deps.sh`, 00 §8): hyper's `client` feature adds
+# `want` and `try-lock` to the lockfile and would make this blocking CLI async
+# for small, bounded requests.
 
 [dev-dependencies]
 # The connected-mode tests run taskd's real router on a real loopback socket,

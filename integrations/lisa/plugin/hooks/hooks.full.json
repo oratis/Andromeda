@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate pre --wait-seconds @WAIT_SECONDS@", "timeout": "@PRE_TIMEOUT_MS@"}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate post", "timeout": 15000}
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate prompt", "timeout": 10000}
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate end", "timeout": 10000}
+        ]
+      }
+    ]
+  }
+}

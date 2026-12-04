@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {"type": "command", "command": "exec /usr/bin/andromeda gate pre --wait-seconds 630", "timeout": 660000}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {"type": "command", "command": "exec /usr/bin/andromeda gate post", "timeout": 15000}
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {"type": "command", "command": "exec /usr/bin/andromeda gate prompt", "timeout": 10000}
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {"type": "command", "command": "exec /usr/bin/andromeda gate end", "timeout": 10000}
+        ]
+      }
+    ]
+  }
+}

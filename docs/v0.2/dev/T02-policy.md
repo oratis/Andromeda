@@ -269,10 +269,14 @@ harness 请求的模式只能把它调严（生效模式 = 两者中更严者，
 `channel_reply` 的 `never` 只表示授权本身不附加确认要求。`reply` 仍是 `ExternalCall`，与 Ring 0 的 `external_side_effects = always` 合成后须确认。出厂通道回复沿用该规则。
 
 子代理（`SessionOrigin::Subagent`）不查表：授权 = 父信封里的授权逐条复制并去掉 `Harness` 与 `Package` 两类；
-预算每个维度 = min（父会话剩余量的一半，父模板该维度）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
+预算每个维度 = min（父会话剩余量的一半，父模板该维度）（设计；有限预算的记账方式待 §9 第 8 条决定，现状是一律拒绝，见下文）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
 这保证 T01 的“授权不超过父会话”。
 
 本模块输出的是未签名的 `EnvelopeSpec`，由 T04 补上 ID、`issued_to = Harness`、`source = Generation`、时间与签名，成为 T01 的 `Envelope`。
+
+T02 的模板编译产物不带签名，模型授权只取 T05 当前路由与已授权模型范围的交集。子代理只能复制与父会话、主体、当前代际、姿态和有效期相符的授权。复制后整份子信封取所有保留授权中最早的到期时间。重新签发为 Generation 时，原来源要求的逐次出网确认继续生效。
+
+受限预算的划拨或跨会话共享计量需要 T03 的持久化事实。单个会话的剩余预算快照不能证明兄弟会话或父会话已经让渡额度。在取得这项事实之前，父信封有有限预算，或待复制的有效授权有有限预算时，模板返回 `TemplateError::DelegationAccountingRequired`。调用方收到此错误时不签发子信封。例如父授权仅剩一次使用，子授权换用新 ID 后若各自单独记账，父子可各花一次。T02 可计算上限。T03 负责持久化与并发，跨会话按授权来源共享扣费或创建时原子划拨的方式待定。
 
 ### 4.6 公开接口
 
@@ -311,6 +315,8 @@ pub struct EvalContext<'a> {
     pub taint: &'a TaintState, pub session_usage: &'a Usage, pub grant_usage: &'a BTreeMap<CapabilityId, Usage>,
     pub confirmed_grants: &'a BTreeSet<CapabilityId>,     // 本会话已确认过的 once_per_session 授权
     pub approval: Option<&'a ApprovalFacts>, pub change: Option<&'a ChangeFacts<'a>>,
+    pub tool_profile: Option<&'a str>,                    // T08 requires.profile（T02-5）
+    pub resolve_program: Option<ProgramResolver<'a>>,     // 执行器可信的 PATH 解析（T06，T02-5）
 }
 
 pub struct Charge { pub grant: Option<CapabilityId>, pub usage: Usage }   // grant = None 表示记在会话预算上
@@ -377,6 +383,7 @@ evaluate(rules, env, req, ctx):
     HarnessChange → §4.10；PackageChange、ModelCall → §4.11
     need = max(need, rules.confirm(action))
  9  确认
+    ModelCall 且 need != Never（授权或确认规则要求确认）            → Deny no_grant（模型调用永不询问，§4.11）
     need == OncePerSession 且 chosen 都在 ctx.confirmed_grants 里 → 不需确认，记 confirmed_this_session
     need != Never（其余情况）                                 → Ask needs_confirmation
     env.mode == ReadOnly 且 v == Ask 且 class != read          → Deny mode_read_only
@@ -419,9 +426,43 @@ evaluate(rules, env, req, ctx):
 
 两条性质由算法直接保证，并各有属性测试：**批准只能把 Ask 变成 Allow，不能把 Deny 变成 Allow**；**拒绝规则在授权匹配之前，任何授权都盖不过它**。
 
+**现状（T02-5）**：实现在 [`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs)，确认对象与摘要在 [`confirm.rs`](../../../crates/andromeda-policy/src/confirm.rs)，
+逐步测试在 [`tests/evaluate.rs`](../../../crates/andromeda-policy/tests/evaluate.rs)；每个测试判定都组装成 T01 `Decision` 并通过 `validate_for`。实现时定下的细节：
+
+- **`EvalContext` 增加 `tool_profile`**：工具清单的 `requires.profile`（T08 §4.3），供第 10 步的 `ExecConstraints.profile`；没有时取 `[exec] default_profile`，规则里没有 `[exec]` 时取 `workspace`、上限取 `ceiling.exec`。
+- **预算只看动作会消耗的维度**：全部动作看 `uses`；`ModelCall` 另看 `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`；`Execute` 另看 `wall_seconds`、`cpu_seconds`，网络为 `allowlist`、`full` 时再看 `egress_bytes`；`NetworkRequest` 看 `egress_bytes`。
+  否则表 A 里 `wall_seconds = 0`（不可执行）会让该会话连读文件都被判为预算用尽。本次调用中前面动作的用量计入后面动作的检查；同一动作的多个单元选中同一授权时只记一次。
+- **子树写入**：`DeleteFile`、`MoveFile` 的两端与 `Execute.write_roots` 是“子树写”，路径是某个拒绝根的**祖先**也算命中（删除或移动 `/var/lib/andromeda` 会带走 `kernel/`）。
+- **`deny_host` 的端口**：规则限定了端口而请求没带显式端口时按命中处理（证明不了不命中）。
+- **`exec_rule` 的程序名**：规则是裸名时按请求程序的文件名比较；规则是绝对路径而请求是裸名（PATH 解析在执行器）时按文件名比较，宁可多拦。
+- **子代理信封**没有模板，第 5 步的兜底按 `deny`（§4.5 的“同父会话”需要父会话事实，见 §9 第 8 条）。
+- **原因的合成**：最终 `Deny` 列出所有拒绝类码以及本会询问的码（按请求顺序）；`Ask` 只列询问类码；`Allow` 只列放行类码。每个动作最多 8 条（规则见下一条）。
+- `ExecConstraints.limits`：`memory_bytes`、`max_processes` 取 min(请求值或 `[exec] max`, `[exec] max`, `ceiling`)，因此总有值；`cpu_seconds` 取请求值与会话剩余量的较小者，二者都没有时为空。
+- **个人挂载的子树规则**：删除、移动或把可写根设在某个个人挂载点的**祖先**上，与落在挂载点内一样，只能由人签发的授权覆盖；按整个动作判断，动作的每个单元都受此约束。
+  `[[confirm]]` 的 `path_roots` 同样适用子树规则（移动 `.git` 也要确认 `.git/hooks` 规则）。
+- **原因上限只在一处执行**：每个动作内同一个码只记一次，拒绝类码排在最前，再截到 8 条，所以截断不会吞掉拒绝原因。
+- **`Reason` 也花会话的 `uses`**：会话预算检查对全部动作执行，覆盖检查才跳过 `Reason`。
+- **覆盖检查走别名**：单元里的路径先换成策略路径（规范前缀）再与授权比较，与拒绝根和确认规则看到的一致。
+- **裸程序名**：`EvalContext.resolve_program` 是执行器可信的 PATH 解析；覆盖时用它把裸名与授权里的绝对路径比较，提供的授权写解析后的绝对路径。
+  没有解析器时不为裸名提供授权（一个裸名的 `list` 永远匹配不上）。
+- **默认可写根**：`Execute.write_roots` 为空时按 `[${workspace}]` 做拒绝根与覆盖检查，与第 10 步给执行器的值一致。
+- **执行主体**：`Execute` 与 `ParseUntrustedContent` 都在执行器里以 `tool` 身份运行，`principals = ["tool"]` 的拒绝根对二者都生效。
+- **拒绝主机的等价写法**：IP 一律规范化（IPv4 映射的 IPv6 还原为 IPv4）；列出的是回环地址或 `localhost` 时，整个回环段与未指定地址（`0.0.0.0`、`::`）都算命中。macOS 上 `exec_rule` 的程序名不区分大小写。
+- **没有出网控制时**（`egress_control = none`），网络为 `allowlist`、`full` 的 `Execute` 判 `posture_violation`：白名单根本无法施加。
+- **变更摘要**：`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`（T08 存储里的内容），请求里的 `content_digest` 与它不一致或没有 `ctx.change` 时判 `classification_mismatch`。
+- **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
+- `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
+- 尚未实现、由后续工作项补上：`ctx.approval` 的批准复核（T02-7，目前 Ask 恒为 Ask）；
+  `HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
+
 ### 4.8 原因码注册表
 
 码是稳定字符串，改名即破坏性变更；`message` 面向人、可本地化、不稳定。新增码要改这张表和 `reason.rs` 的锁定测试。
+
+**现状（T02-4）**：注册表是 [`reason.rs`](../../../crates/andromeda-policy/src/reason.rs) 的 `ReasonCode`（码、效果、`from_code`、生成 T01 `Reason`）。
+[`tests/reasons.rs`](../../../crates/andromeda-policy/tests/reasons.rs) 锁定顺序、码与效果，并直接解析本表逐行比对。`ReasonCode::unrated()` 标出评级前的拒绝
+（`stopped`、`principal_mismatch`、`envelope_expired`、`envelope_stale`、`session_closed`、`unsupported_call_shape`、`invalid_action`、`ring0_immutable`），
+测试确认它与 T01 `Decision` 的线上校验（ADR 0013）一致。
 
 | 码 | 效果 | 何时 |
 |---|---|---|
@@ -435,7 +476,7 @@ evaluate(rules, env, req, ctx):
 | `ring0_immutable` | Deny | 变更触及 Ring 0 |
 | `deny_rule` | Deny | 命中拒绝路径、拒绝主机或 `exec_rule`；`message` 带规则 `id` |
 | `human_only` | Deny | 购买、凭据类操作，只能由人完成 |
-| `no_grant` | Deny | 没有授权覆盖且不可询问 |
+| `no_grant` | Deny | 没有授权覆盖且不可询问；或模型调用已被覆盖、但授权或确认规则要求确认（模型调用永不询问） |
 | `grant_expired` | Deny | 覆盖它的授权全部已过期 |
 | `budget_exhausted` | Deny | 会话预算或授权预算用尽；`message` 带维度名 |
 | `posture_violation` | Deny | 当前姿态与可用隔离不满足该风险等级 |
@@ -533,6 +574,19 @@ evaluate(rules, env, req, ctx):
 | 白名单外 | 可询问的会话 → `grant_required`，批准时可选“仅此一次”或“本会话”；不可询问的会话 → `no_grant` |
 | `Execute.network` | `none`、`gateway_only` 不需要 `Network` 授权；`allowlist` 表示沙箱只能访问本信封 `Network` 授权列出的主机（清单由 T06 从信封取）；`full` 需要 `Resource::Exec.network = full`，出厂模板不授予 |
 | 模型服务商 | 不进白名单：模型流量只经网关 |
+
+**现状（T02-6）**：`evaluate_model_call` 用固定的调用 ID 组装只含一个 `model_call` 的请求后调用 `evaluate`，因此两者恒等；
+[`tests/egress_package_model.rs`](../../../crates/andromeda-policy/tests/egress_package_model.rs) 在 128 组输入（停止、网关、主体、预算、授权确认策略、服务商与模型）上逐项比对（P7 的属性测试随 T02-8）。
+落实“永不询问”：覆盖 `ModelCall` 的授权或某条 `[[confirm]]` 规则要求确认时，判定为 `Deny`，原因只有 `no_grant`（确认规则的说明不再附上）。
+污点不作用于模型调用（有测试）。
+
+- **`manager = other` 不提供授权**：只有操作员签发的授权能覆盖它，按会话批准签出的授权永远覆盖不了，所以对它只能“仅此一次”。
+- **协作式出网下的执行**：执行的白名单由信封里**全部** `Network` 授权构成（T06），因此出网不是内核级强制、且信封里有人签发的 `Network` 授权时，网络为 `allowlist`、`full` 的 `Execute`
+  也逐次确认（`egress_not_enforced`），否则一次执行就能绕过对那些主机的逐次确认（§9 第 6 条的一种情形）。
+- 测试还覆盖：同一条授权必须覆盖全部包名（两条各覆盖一个不算）、只许安装的授权不覆盖升级、包名区分大小写（ADR 0012）；授权级的模型预算；来自批准的 `other` 授权不覆盖。
+- 请求没带端口时，提供的 `Network` 授权是 `port: null`，按会话批准即开放该主机的全部端口。批准界面必须写明“任意端口”（F04、T10）。
+软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
+`manager = other` 只有操作员签发的授权能覆盖。
 
 ### 4.12 L3 确认摘要
 
@@ -701,6 +755,16 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
    **已合并**：第 3 行加上 `principal_separation == full` 的条件；Android 令牌模式从不产生 `operator`（T16、00 §2.1），该行在 Android 上不会命中。
 6. 出网控制为协作式时，本文的做法是白名单外逐次确认而不是一律拒绝。路线图风险 R5 写的是“默认收紧 L3”，两者是否等价需确认。
 7. `ctx.isolation.harness`（LISA 进程自身所处的隔离）由谁证明、在没有沙箱启动器的平台上取什么值，需 T06、T07、T16 确认。
+8. **子代理的有限预算怎么记账（[dev README §7 Q14](./README.md#7-需要你决定的问题)）。** 两种做法：
+   (a) **共用余额**：子会话与子授权按来源（父会话、父授权 ID）共享同一个计数器，T03 在一个事务里对整条父子链扣费；
+   (b) **创建时原子划拨**：签发子信封时从父会话与父授权的剩余量中扣下子会话的额度，划出去的部分父会话不能再用，子会话关闭时把未用部分退回。
+   (a) 不需要预估子会话要多少，但每次扣费都要锁住整条链；(b) 扣费仍是单会话的，但要在签发时决定额度，§4.5 的“剩余量的一半”就是 (b) 的一种取法。
+   两种都依赖 T03 的持久化与并发保证，T02 只能给出上限。**现状**（T02-3）：在决定之前一律拒绝——父信封带有限预算，
+   或待复制的有效授权带有限预算时，`envelope_spec` 返回 `TemplateError::DelegationAccountingRequired`，调用方不签发子信封。
+   出厂模板的会话预算全部有限，所以出厂配置下任何会话都不能派生子代理。只有无限预算的父信封（例如操作员直接签发）才能派生，
+   子信封的会话预算取父模板预算。决定后由 T03 实现记账，再放开这条拒绝。
+9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
+10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
 
 ## 10. 对共享约定的修改建议
 

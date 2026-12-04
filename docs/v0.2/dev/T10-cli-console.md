@@ -119,6 +119,25 @@ Connection: close
 | 超时 | 连接 10 秒，读写 30 秒 | 连接 5 秒；读写 30 秒；长轮询 wait + 5 秒；流式 120 秒无数据即断开 |
 | 每次调用 | 一条连接 | 不变。不做连接复用：对端凭据按连接取，短连接让每个请求的身份都是当下的 |
 
+现状（T10-1，[`client/`](../../../crates/andromeda-cli/src/client/mod.rs)）：解析代码移入 `client/http.rs`，v0.1 的 `task --connect` 经同一个 `Client` 的 `Tcp` 传输发出，原有错误文案不变。
+版本头只对 `/v2/…` 路径核对（`/v1/tasks…` 与 v0.1 的 TCP 监听不带该头）。非 2xx 响应保留守护进程错误体的 `error`、`message` 与 `details`，
+请求描述里不回显查询串；响应体不是 JSON 时只引用前 200 字节并转义控制字符；超过 64 MiB 的响应报错而不是截断。
+找不到 socket 与 socket 无人监听是两个不同的错误，都按“连不上”（退出码 3）处理。
+
+现状（T10-1 评审后的修正，随 T10-2 合入）：状态行必须是 `HTTP/1.0` 或 `HTTP/1.1` 加 100–599 的三位状态码；`Content-Length` 无法解析或多个值互相冲突时报错（RFC 9112 §6.3）；
+单个 chunk 不得超过 64 MiB，chunk 数据后必须是 CRLF；`Tcp` 传输只接受回环主机，令牌只能是可见 ASCII；缺省 socket 不再有相对路径的兜底；
+`exchange` 的读超时是整个响应的截止时间（逐次 `read` 仍不超过 30 秒），一点一点吐字节的对端拖不住 CLI。路径段里的名字须经 `percent_encode`，否则 `?` 会变成查询串。
+
+现状（T10-2，[`client/stream.rs`](../../../crates/andromeda-cli/src/client/stream.rs)）：`long_poll` 自己在查询串末尾加 `wait_seconds = min(⌈wait⌉, 25)`
+（不足 1 秒向上取整，路径里已带 `wait_seconds` 时报错），整个应答须在该值加 5 秒内到达；
+`stream` 逐块解 chunked、逐行产出 JSON，空行跳过。对端能控制的每一行都有上限：响应头整体 64 KiB，chunk-size 行与 trailer 行各 4 KiB、trailer 至多 64 行，
+NDJSON 单行 8 MiB（不含行尾）；响应头与非 2xx 的错误体须在 30 秒内整体到达（错误体同样以 64 MiB 为上限，超出报错），之后只有 120 秒的空闲超时。
+以下都报“流被中断”（`StreamInterrupted`，不是正常结束，也不是普通超时）：chunked 体在结束块之前断开（包括恰好断在 chunk 边界、缺 chunk 后的 CRLF），
+`Content-Length` 不足，最后一行没有换行，头部之后 120 秒无数据（守护进程会以 `client_disconnected` 杀掉子进程，结果未知）。
+已经收到的数据先交出，再报中断；任何错误（包括某一行不是 JSON）之后迭代器不再产出。
+正常结束只说明分帧完整：`exec`（T10-8）必须等到最后的 `exit` 事件（T06 §4.12.6），没等到同样按中断处理（退出 125）。
+连接在应答任何字节之前就关闭（长轮询期间守护进程重启时的样子）是单独的 `EmptyResponse`；轮询循环用 `may_be_restart()`（连不上或 `EmptyResponse`）判断“当作无变化、重新轮询”。
+
 socket 路径的决定顺序：`--socket` → `ANDROMEDA_SOCKET` → `/run/andromeda/andromedad.sock`。
 `--viewer` 模式连同目录下的 `viewer.sock`。路径不存在时不回退到任何 TCP 地址。
 
@@ -134,11 +153,23 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 401 `principal_unknown` | 4 | `andromedad 不认识当前身份：uid=1002(alice) 不是 root，也不在 andromeda-operators 组里。让管理员执行 usermod -aG andromeda-operators alice 后重新登录，或用 sudo 运行本命令。` |
 | 403，被识别为 `tool` | 4 | `这条命令需要操作员。当前进程被识别为 tool（uid=1000 agent）——这是 agent 的工作身份，按设计不能批准、录入密钥、回滚或停止系统。请在独立的终端、SSH 会话或容器 exec 里以操作员身份运行。` |
 | 403，被识别为 `harness` | 4 | `这条命令需要操作员。当前进程被识别为 harness（uid=951 lisa）。LISA 及其子进程可以提出变更、查询自己会话的记录，但不能做决定。` |
-| 403，被识别为 `operator` | 4 | `操作员不能调用这个端点（它只属于 harness）。` 只会出现在 `gate` 被人手工运行时 |
+| 403，被识别为 `operator` | 4 | `操作员不能调用这个端点（它属于别的主体：harness 或宿主应用）。` 出现在 `gate` 被人手工运行、或调用只给 host 的端点（如 `/v2/secrets/load`）时 |
+| 403 且带 `details.reason` | 4 | 按原因解释，并附上 `details.evidence`；`agent_surface`（F04 §4.2 第 4 步、§6.2.2）：`守护进程拒绝从 agent 自己的桌面或终端发起这项操作：操作员的决定必须来自独立的终端、SSH 会话、容器 exec 或宿主应用。` 不认识的原因原样给出（转义后）。有原因时不再查 `whoami`、不用上面按主体的说明 |
 | 403 `ring0_immutable` | 5 | `这项修改触及信任内核本身，不能通过变更管线完成；它只随版本发布更新。` |
 | 503 `stopped` | 9 | `系统处于紧急停止状态（自 15:04:05Z，由 operator 触发）。恢复：andromeda resume。` |
 
 ### 4.4 全局约定
+
+现状（T10-3）：已实现 `--socket`、`--json`、`-q`；`--lang` 与中文目录随 T10-4，`--color`、`--yes` 随第一条用到它们的命令加入（输出目前不着色）。
+`--json` 下出错时 stderr 末行的 `error` 取守护进程的错误码，CLI 自身的失败（连不上、版本不符等）记为 `cli_error`。
+退出码按 [`failure.rs`](../../../crates/andromeda-cli/src/failure.rs) 的表逐码锁定：上表未列出的码中，`exec_not_authorized`、`action_mismatch`、`authorization_stale`
+与 `ring0_immutable`、`approval_required`、`posture_violation` 一样为 5；`host_managed` 与其他 403 为 4；`limit_exceeded` 与 429 同为 9；其余 4xx、5xx 为 1。
+401 的说明里用户名取自 `/etc/passwd`（只用于文案，不查目录服务）；403 的说明在 `whoami` 也被拒时退回守护进程原文，退出码不变。
+
+现状（T10-3 评审后）：401 的说明按本地文件与本进程的组分三种：不在 `andromeda-operators` 组里（`/etc/passwd` 里有用户名时给出 `usermod` 命令，没有时——目录服务账户——不给，因为 `usermod` 不接受数字 UID）；
+`/etc/group` 里已列为成员但本进程不带该组（本次登录早于加组：重新登录或 `newgrp`）；本进程已带该组（守护进程的成员关系缓存 60 秒，T04 §4.4：一分钟后重试）。
+身份取有效 UID（`geteuid`），与守护进程从 socket 读到的一致。503 `stopped` 的说明带上 `details.since` 与 `details.by`（守护进程给出时）。
+连接在应答之前就关闭（`EmptyResponse`）与连不上一样退出 3。`version` 区分连不上、被拒绝（401/403）、API 版本不符与应答里没有版本，`--json` 下另给 `daemon_error`。
 
 **全局参数**
 
@@ -155,14 +186,20 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 **输出规则**
 
 1. stdout 只有数据。横幅、进度、提示、警告、错误全部走 stderr。
-2. `--json`：只对应一个端点的命令，stdout 就是该端点的响应体（pretty 格式），CLI 不另造形状；
+2. `--json`：只对应一个端点的命令，stdout 就是该端点的响应体，CLI 不另造形状；
+   现状（T10-3 评审后）：逐字节原样输出（`Client::send_raw`，只校验是 JSON），不重新排版——重新序列化会给键排序。末尾没有换行时补一个；
    组合型命令（`doctor`、`rescue status`）的形状在本文给出。流式命令输出 NDJSON。
 3. `--json` 下出错：stdout 为空，stderr 最后一行是 `{"error":"forbidden","message":"…","exit_code":4}`。
+   现状（T10-3 评审后）：错误有原因链时另加 `"causes":[…]`；clap 的用法错误（`"error":"usage"`）与已归档命令（`"error":"archived"`）同样以这一行结束，退出码 2。
+   stdout 被关闭时（例如接到 `head -0`）写入失败按运行时失败退出 1，不会 panic（101）；`-q` 也压住 `task` 的横幅与提示行。
 4. 人读表格：非 TTY 时不着色、不截断；TTY 时按终端宽度截断最后一列并以 `…` 结尾。中文按显示宽度对齐。
 5. 时间：人读用 `YYYY-MM-DD HH:MM UTC`；JSON 用 RFC 3339。
 6. ID：人读显示前 8 位，输入接受不少于 8 位的唯一前缀；**非交互地改变状态时必须给完整 ID**。
 7. 一切来自 harness 或模型的文本（摘要、命令行、差异、路径）先过 `output::sanitize`：
    C0/C1 控制字符、ESC、双向控制符（U+202A–202E、U+2066–2069）、零宽字符显示成 `\x1b`、`\u{202e}` 这样的可见转义。
+   现状（T10-3 评审后）：`sanitize` 只放过换行与制表符，用于多行文本；单行字段（主体、监听器、错误文本、原因）用 `sanitize_line`，换行与制表符也转义，伪造不出额外的输出行。
+   另外转义的不可见字符：Unicode 标签字符 U+E0000–E007F、U+2061–2064、U+2028/2029、变体选择符 U+FE00–FE0F 与 U+E0100–E01EF、韩文填充符（U+115F、U+1160、U+3164、U+FFA0）、U+034F、U+17B4/17B5。
+   失败输出统一在 `Output::fail` 里转义，`task --connect` 转述的 taskd 消息与 `hardware` 的错误也经过这里。
 8. 密钥值只从 TTY（关闭回显）或 stdin 读入，永远不出现在参数、环境变量与输出里。
 
 **退出码**
@@ -452,6 +489,9 @@ andromeda mcp serve                                             # stdio 上的 M
 | `post` | 上报失败时退出 1 并写 stderr，不静默吞掉 |
 | 日志 | 不向 stdout 写任何非协议内容 |
 
+现状（T10-7 与 T11-6 同一个 PR）：`gate` 是隐藏的子命令组，另有 T11 §12 第 4 条的 `gate end`；会话解析按 T11 §4.5.2 第 3 步（`SESSION_ID` 映射）。
+`gate` 不读 `--json`、`--lang`：stderr 是写给模型的固定英文文案（T11 §4.5.3），不经消息目录。
+
 `mcp serve` 只做一件事：调用 T09 提供的阻塞式入口，把 stdin/stdout 交给它。日志走 stderr。
 
 #### 4.6.9 `state export` 与 `state import`
@@ -500,6 +540,9 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 `andromeda completions bash|zsh|fish` 把补全脚本写到 stdout，用 `clap_complete` 生成（新依赖，MIT 或 Apache-2.0）。
 镜像构建时生成并安装到各 shell 的标准目录（T12）。只补全子命令与参数，不做 ID 的动态补全。
 `andromeda version [--json]` 输出 CLI 版本、构建提交、目标三元组；连得上时附带守护进程版本。
+现状（T10-3）：目标三元组由 `build.rs` 记录；构建提交取构建时的环境变量 `ANDROMEDA_BUILD_COMMIT`（T17 的发布流水线设置），没有则为 `unknown`；
+守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
+`whoami` 的人读输出为 `operator (uid 1001, listener control)` 一行。
 
 ### 4.7 console TUI
 
@@ -728,6 +771,8 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - 不引入 i18n 框架；带参数的消息是带字段的枚举变体，格式化在各语言文件里完成，语序可以不同。
 - 语言选择见 §4.4。**JSON 输出、错误码、审计事件名、命令与参数名不本地化。**
 - 守护进程返回的 `message` 字段是英文；CLI 对 [00 §4.4](./00-conventions.md) 里的每个错误码有自己的本地化说明，把服务端的 `message` 附在后面。
+  现状（T10-3）：目前只有 401、403（按主体与按原因）、`ring0_immutable`、`stopped` 有自己的说明；其余错误码的本地化说明与中文目录一起由 T10-4 补齐。
+  `Who`（“uid=…(…)”）也由各语言文件渲染，不再有目录之外的英文。
 
 ### 4.10 失败路径
 
@@ -735,7 +780,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 |---|---|
 | 响应不是合法的 HTTP 或 JSON | 退出 1，说明收到了什么（截断到 200 字节并转义） |
 | 响应超过 64 MiB | 退出 1；提示改用带范围的查询 |
-| 长轮询期间守护进程重启 | 当作“无变化”，重新连接 |
+| 长轮询期间守护进程重启 | 当作“无变化”，重新连接（`ClientError::may_be_restart`：连不上，或连接在应答前关闭） |
 | 流式响应中途断开 | `exec`：退出 125 并说明子进程状态未知，给出 `exec` 的 ID 供审计查询 |
 | 批准时返回 409 `approval_digest_mismatch` | 说明“事项内容已变或已被替换”，重新拉取详情并要求重新确认，不自动重试 |
 | 终端在 TUI 运行中关闭（SIGHUP） | 恢复终端模式后退出；没有进行到一半的写操作，每个决定是一个独立请求 |
@@ -783,8 +828,8 @@ CLI 没有配置文件。影响它的只有 §4.4 的全局参数与 [00 §6](./
 
 | 类别 | 内容 |
 |---|---|
-| 传输 | 对真实的 `andromedad` 路由与真实 UNIX socket：四种方法、chunked、长轮询、流式、版本头不符、连接被拒、socket 不存在 |
-| 传输（保留） | `taskd.rs` 现有 16 个测试随代码迁入 `client/`，TCP 模式行为不变 |
+| 传输 | 对真实的 `andromedad` 路由与真实 UNIX socket：四种方法、chunked、长轮询、流式、版本头不符、连接被拒、socket 不存在。现状（T10-1、T10-2）：守护进程的 `/v2` 路由尚未在 socket 上提供，这些用例目前对真实 UNIX socket 上的脚本化服务端运行（逐字节写出、可控的停顿与断开）；`andromedad` 提供路由后（T04）改为对真实路由再跑一遍 |
+| 传输（保留） | `taskd.rs` 的 4 条解析器测试迁入 `client/http.rs`，其余 taskd 测试留在原处、改走共享客户端的 TCP 传输。TCP 模式的变化：连接超时由 10 秒改为 5 秒，传输类错误文案改为共享客户端的措辞（令牌相关的文案不变） |
 | 解析 | 每条命令的参数解析正反例；被移除的命令给出归档提示 |
 | Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份，存 `tests/golden/<命令>.<语言>.txt`；非 TTY、宽度固定为 100 列、时钟与 ID 固定 |
 | Golden（JSON） | `--json` 输出逐字节等于守护进程的响应体（证明 CLI 没有改写） |
@@ -838,7 +883,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 ## 9. 未决问题
 
 1. **T09 的入口是否能做成阻塞式。** CLI 目前不带异步运行时；若 MCP 库必须用 tokio，`andromeda` 会因此多出一批依赖。倾向：T09 提供阻塞的 stdio 循环。
-2. **流式端点的保活。** `/v2/exec` 在子进程长时间无输出时，CLI 的 120 秒读超时会误断。需要 T06 约定周期性的保活行，或 CLI 对流式不设读超时。
+2. ~~**流式端点的保活。**~~ 已由 T06 §4.12.6 回答：执行流每 15 秒发一行保活，CLI 保留 120 秒的空闲超时。
 3. **钩子的最长运行时间。** `gate pre` 等待批准可能长达数分钟；LISA 对钩子有无超时、超时后如何处理，待在 T11 里核实。若有硬超时，见 F04 §10 的对应问题。
 4. **`setup` 里的“选姿态”落在哪里。** 姿态只能调严，而调严的入口目前是部署配置的 `[posture] force_kind`（Ring 0，只有 root 能改）。由 F01 与 T07 决定是否需要一个端点。
 5. **TUI 依赖是否可接受。** 若 `ratatui` 带来的依赖数量或体积不可接受，退路是只做 `approvals list --watch` 加逐条交互，不做全屏界面。
@@ -850,6 +895,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 |---|---|---|---|
 | 1 | [00 §4.3](./00-conventions.md) 给 `GET /v2/approvals`、`GET /v2/approvals/{id}`、`GET /v2/audit` 注明支持 `wait_seconds` 长轮询 | console 与 `gate` 都靠它避免忙轮询 | 按 F04 §5.4、F06 §3.4 定义的查询参数 |
 | 2 | 00 §4.3 增加 `GET /v2/sessions`（operator、host） | 操作员可以关闭会话，但没有办法列出会话 | 只提供 `session show|close`，ID 从审计或待确认事项里取 |
+| 3 | 00 §6 登记构建期变量 `ANDROMEDA_BUILD_COMMIT`（只在构建时读，写进 `andromeda version`） | 00 §6 列出全部环境变量，构建期的这一个还没有 | 未设置时显示 `unknown`；需要架构评审后再改 00 |
 | 3 | 00 §4.3 增加状态卷在线导出的端点，或明确“导出只能离线” | 目前没有任何端点能让运行中的系统产生一致的快照 | 离线导出（§4.6.9） |
 | 4 | 00 §3.3 的 `kernel/` 清单补上 `.lock`（T04 已使用）并写明“持有它即代表守护进程在运行” | rescue 直接模式以它为依据 | 按 T04 §4.3 第 3 步 |
 | 5 | 00 §1.3 `andromeda` 一行补充：`state`、`rescue` 的直接模式需要 root | 运行身份一栏现在只写“调用者身份” | — |

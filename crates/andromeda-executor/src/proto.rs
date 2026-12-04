@@ -1,0 +1,915 @@
+//! Spawn protocol between `andromedad` and `andromeda-sandbox spawner`
+//! (T06 §4.3), shared by both ends and by the launcher.
+//!
+//! Every control message is a JSON object whose `type` field selects the
+//! variant. Unknown fields are rejected on every object. [`ClientMessage`]
+//! travels from `andromedad` to the helper and [`HelperMessage`] in the
+//! opposite direction; a message of the wrong direction fails to decode.
+
+mod frame;
+mod validate;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use andromeda_core::NetworkNeed;
+use andromeda_core::encoding::{canonical_json, hex};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub use frame::{
+    Direction, Frame, FrameDecoder, FrameError, FrameType, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD,
+    MAX_FRAME_LEN, ReadFrameError, read_frame, write_frame,
+};
+pub use validate::{
+    HARD_MAX_MEMORY_BYTES, HARD_MAX_PROCESSES, HARD_MAX_SECONDS, MAX_ENV_BYTES, MAX_ENV_ENTRIES,
+    MAX_LABEL_BYTES, ShapeError,
+};
+
+/// The only protocol version this build speaks.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Domain separator of [`SpawnRequest::launch_digest`].
+pub const LAUNCH_DIGEST_DOMAIN: &str = "andromeda.launch.v1";
+
+// Scalar enums have exactly one JSON form: a string. Serde's derived unit
+// enums also accept `{"variant": null}`, which this protocol rejects.
+macro_rules! string_enum {
+    ($(#[$attr:meta])* pub enum $name:ident {
+        $($(#[$vattr:meta])* $variant:ident => $tag:literal),+ $(,)?
+    }) => {
+        $(#[$attr])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "String")]
+        pub enum $name {
+            $($(#[$vattr])* #[serde(rename = $tag)] $variant),+
+        }
+
+        impl $name {
+            /// The wire spelling.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $tag),+
+                }
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = serde::de::value::Error;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                match value.as_str() {
+                    $($tag => Ok(Self::$variant),)+
+                    other => Err(serde::de::Error::unknown_variant(other, &[$($tag),+])),
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Role a connection declares in its `hello`.
+    pub enum Role { Control => "control", Process => "process" }
+}
+
+string_enum! {
+    /// Which configured account a process runs as. The helper resolves the
+    /// role to a UID from the deployment configuration; requests never carry
+    /// numeric identities.
+    pub enum Account { Tool => "tool", Harness => "harness" }
+}
+
+string_enum! {
+    /// What kind of process is spawned.
+    pub enum SpawnKind { Exec => "exec", Service => "service" }
+}
+
+string_enum! {
+    /// What happens to a process when its connection closes first.
+    pub enum OnDisconnect { Kill => "kill", Detach => "detach" }
+}
+
+string_enum! {
+    /// How a standard stream is connected.
+    pub enum StdioMode { Null => "null", Pipe => "pipe" }
+}
+
+string_enum! {
+    /// Signals the protocol can deliver.
+    pub enum Signal {
+        Term => "TERM", Int => "INT", Hup => "HUP", Quit => "QUIT", Kill => "KILL",
+        Usr1 => "USR1", Usr2 => "USR2", Stop => "STOP", Cont => "CONT", Winch => "WINCH",
+    }
+}
+
+string_enum! {
+    /// Who receives a signal: the whole cgroup (or process group without a
+    /// cgroup), or only the main process.
+    #[derive(Default)]
+    pub enum SignalTarget {
+        #[default]
+        Group => "group",
+        Process => "process",
+    }
+}
+
+string_enum! {
+    /// Lifecycle state reported by `list`.
+    pub enum SpawnState { Running => "running", Exited => "exited" }
+}
+
+string_enum! {
+    /// Landlock enforcement as reported by the landlock crate.
+    pub enum LandlockStatus {
+        FullyEnforced => "fully_enforced",
+        PartiallyEnforced => "partially_enforced",
+        NotEnforced => "not_enforced",
+    }
+}
+
+string_enum! {
+    /// Additional seccomp rule on IP sockets (T06 §4.9.2).
+    pub enum InetRule { Allow => "allow", DenyAll => "deny_all", DenyDgramRaw => "deny_dgram_raw" }
+}
+
+string_enum! {
+    /// Stable error codes of the `error` message (T06 §4.3.5–§4.3.6).
+    pub enum ErrorCode {
+        BadFrame => "bad_frame",
+        InvalidRequest => "invalid_request",
+        ProtocolMismatch => "protocol_mismatch",
+        SpawnIdInUse => "spawn_id_in_use",
+        AccountForbidden => "account_forbidden",
+        Blocked => "blocked",
+        ProfileUnknown => "profile_unknown",
+        ProfileMismatch => "profile_mismatch",
+        LimitExceeded => "limit_exceeded",
+        TooManySpawns => "too_many_spawns",
+        AlreadyAttached => "already_attached",
+        NotFound => "not_found",
+        Internal => "internal",
+    }
+}
+
+/// Identifier of one spawn: a lowercase hyphenated UUID v4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SpawnId(Uuid);
+
+/// A value that is not a lowercase hyphenated UUID v4.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("spawn_id must be a lowercase hyphenated UUID v4")]
+pub struct InvalidSpawnId;
+
+impl SpawnId {
+    /// A fresh random identifier.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    #[must_use]
+    pub const fn as_uuid(&self) -> &Uuid {
+        &self.0
+    }
+}
+
+impl Default for SpawnId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FromStr for SpawnId {
+    type Err = InvalidSpawnId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let uuid = Uuid::parse_str(value).map_err(|_| InvalidSpawnId)?;
+        let canonical = uuid.hyphenated().to_string();
+        if uuid.get_version_num() == 4
+            && uuid.get_variant() == uuid::Variant::RFC4122
+            && canonical == value
+        {
+            Ok(Self(uuid))
+        } else {
+            Err(InvalidSpawnId)
+        }
+    }
+}
+
+impl TryFrom<String> for SpawnId {
+    type Error = InvalidSpawnId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<SpawnId> for String {
+    fn from(id: SpawnId) -> Self {
+        id.to_string()
+    }
+}
+
+impl fmt::Display for SpawnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0.hyphenated(), f)
+    }
+}
+
+/// Sandbox profile name: `^[a-z][a-z0-9-]{0,31}$` (T06 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ProfileName(String);
+
+/// A string that is not a valid profile name.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("profile names match ^[a-z][a-z0-9-]{{0,31}}$")]
+pub struct InvalidProfileName;
+
+impl ProfileName {
+    /// # Errors
+    /// Returns [`InvalidProfileName`] unless `name` matches the profile name pattern.
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidProfileName> {
+        let name = name.into();
+        let bytes = name.as_bytes();
+        let valid = bytes.len() <= 32
+            && bytes.first().is_some_and(u8::is_ascii_lowercase)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+        if valid {
+            Ok(Self(name))
+        } else {
+            Err(InvalidProfileName)
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ProfileName {
+    type Error = InvalidProfileName;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<ProfileName> for String {
+    fn from(name: ProfileName) -> Self {
+        name.0
+    }
+}
+
+impl fmt::Display for ProfileName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client → helper
+// ---------------------------------------------------------------------------
+
+/// First frame on every connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    /// Any number is accepted here so that a mismatch can be answered with
+    /// `protocol_mismatch` instead of a decoding error.
+    pub protocol: u32,
+    /// Free-form client identification, for example `andromedad/0.2.0`.
+    pub client: String,
+    pub role: Role,
+}
+
+/// Resource limits the helper and launcher apply. `output_bytes` is not
+/// here: `andromedad` truncates output itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnLimits {
+    /// Measured by `andromedad`; the helper only derives its backstop from it.
+    pub wall_seconds: u32,
+    pub cpu_seconds: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub max_processes: Option<u32>,
+}
+
+/// How the three standard streams are connected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdioPlan {
+    pub stdin: StdioMode,
+    pub stdout: StdioMode,
+    pub stderr: StdioMode,
+}
+
+/// Mechanisms that must be enforced. `andromedad` sets every mechanism the
+/// handshake reported as available, so a mechanism that fails at launch
+/// fails closed instead of silently degrading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requirements {
+    pub landlock: bool,
+    pub seccomp: bool,
+    pub cgroup: bool,
+}
+
+/// `spawn` (T06 §4.3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnRequest {
+    pub spawn_id: SpawnId,
+    pub kind: SpawnKind,
+    pub account: Account,
+    pub profile: ProfileName,
+    /// Absolute path, or a name resolved against `env.PATH` by the launcher.
+    pub program: String,
+    pub args: Vec<String>,
+    /// The final environment. Neither the helper nor the launcher adds or
+    /// removes entries.
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub write_roots: Vec<PathBuf>,
+    pub hidden_paths: Vec<PathBuf>,
+    pub network: NetworkNeed,
+    pub limits: SpawnLimits,
+    pub stdio: StdioPlan,
+    pub on_disconnect: OnDisconnect,
+    pub require: Requirements,
+    pub label: String,
+}
+
+impl SpawnRequest {
+    /// `sha256_hex("andromeda.launch.v1\n" + canonical_json(request))`, where
+    /// the request is serialized without its `type` tag. `andromedad`, the
+    /// helper and the launcher compute it independently and must agree.
+    ///
+    /// # Errors
+    /// Fails only when a path is not valid UTF-8 and so cannot be serialized.
+    pub fn launch_digest(&self) -> Result<String, serde_json::Error> {
+        let value = serde_json::to_value(self)?;
+        let mut hasher = Sha256::new();
+        hasher.update(LAUNCH_DIGEST_DOMAIN.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(canonical_json::to_string(&value).as_bytes());
+        Ok(hex::encode(&hasher.finalize()))
+    }
+}
+
+/// `capabilities`: return the cached report, or rerun the selfcheck first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// `kill_all` (T06 §4.12.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillAll {
+    pub accounts: Vec<Account>,
+    pub block_new: bool,
+}
+
+/// `unblock`: lift a `kill_all{block_new: true}` freeze.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unblock {
+    pub accounts: Vec<Account>,
+}
+
+/// `attach`: reclaim a detached service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attach {
+    pub spawn_id: SpawnId,
+}
+
+/// `signal` on a process connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalRequest {
+    pub signal: Signal,
+    #[serde(default)]
+    pub target: SignalTarget,
+}
+
+/// Control messages from `andromedad` to the helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientMessage {
+    Hello(Hello),
+    Capabilities(CapabilitiesQuery),
+    List {},
+    KillAll(KillAll),
+    Unblock(Unblock),
+    Ping {},
+    Spawn(Box<SpawnRequest>),
+    Attach(Attach),
+    Signal(SignalRequest),
+}
+
+// ---------------------------------------------------------------------------
+// Helper → client
+// ---------------------------------------------------------------------------
+
+/// Identification of the running helper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperInfo {
+    pub version: String,
+    pub pid: u32,
+    /// Random per helper start; changes when the helper restarts.
+    pub boot_id: String,
+}
+
+/// `hello_ok`. Only control connections receive the capability report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloOk {
+    pub protocol: u32,
+    pub helper: HelperInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Box<HelperCapabilities>>,
+}
+
+/// The kernel account as resolved from the account database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KernelAccountInfo {
+    pub name: String,
+    pub uid: u32,
+}
+
+/// A spawnable account as resolved from the account database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnAccountInfo {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountsReport {
+    pub kernel: KernelAccountInfo,
+    pub harness: SpawnAccountInfo,
+    pub tool: SpawnAccountInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapsReport {
+    /// Lowercase capability names without the `CAP_` prefix.
+    pub effective: Vec<String>,
+    pub dropped_after_startup: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandlockReport {
+    /// `None` when the kernel does not support Landlock.
+    pub abi: Option<u8>,
+    pub fs: bool,
+    pub net: bool,
+    pub scopes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeccompReport {
+    pub available: bool,
+    /// Filters inherited from the environment (for example the container runtime).
+    pub preexisting_filters: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CgroupReport {
+    /// `Some(2)` for cgroup v2, `Some(1)` for v1 or hybrid, `None` when absent.
+    pub version: Option<u8>,
+    pub delegated: bool,
+    pub base: Option<PathBuf>,
+    pub controllers: Vec<String>,
+    pub kill: bool,
+    pub exec_pool_memory_max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressFilterReport {
+    pub installed: bool,
+    pub mechanism: Option<String>,
+    pub verified_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamespacesReport {
+    pub user: bool,
+    pub mount: bool,
+    pub network: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelftestResult {
+    pub ok: bool,
+    /// Names of failed checks (T06 §4.5.4).
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelftestReport {
+    pub tool: SelftestResult,
+    pub harness: SelftestResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperLimits {
+    pub max_live_spawns: u32,
+    pub spawn_rate_per_second: u32,
+}
+
+/// The handshake capability report (T06 §4.3.3). `andromedad` converts it
+/// into T07's `SandboxFacts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperCapabilities {
+    /// `linux-landlock` or `linux-uid`.
+    pub backend: String,
+    pub kernel_release: Option<String>,
+    pub accounts: AccountsReport,
+    pub uid_separation: bool,
+    pub caps: CapsReport,
+    pub no_new_privs: bool,
+    pub landlock: LandlockReport,
+    pub seccomp: SeccompReport,
+    pub cgroup: CgroupReport,
+    pub egress_filter: EgressFilterReport,
+    pub namespaces: NamespacesReport,
+    pub root_package_manager: bool,
+    pub selftest: SelftestReport,
+    pub limits: HelperLimits,
+}
+
+/// Resource limits the launcher set, in the units of `setrlimit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedRlimits {
+    pub core: u64,
+    pub nofile: u64,
+    pub cpu: Option<u64>,
+    pub nproc: Option<u64>,
+    #[serde(rename = "as")]
+    pub address_space: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedLandlock {
+    pub status: LandlockStatus,
+    pub abi: Option<u8>,
+    pub rules: u32,
+    pub net: bool,
+    pub scopes: Vec<String>,
+    /// Subtrees left ungranted because their children could not be listed.
+    pub skipped: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedSeccomp {
+    pub policy: String,
+    pub inet: InetRule,
+}
+
+/// What the launcher actually enforced before `execve` (T06 §4.5.3). This
+/// is the only input of the isolation attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Applied {
+    pub spawn_id: SpawnId,
+    pub launch_digest: String,
+    pub program_resolved: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+    pub no_new_privs: bool,
+    pub rlimits: AppliedRlimits,
+    pub landlock: AppliedLandlock,
+    /// `None` when no filter was installed.
+    pub seccomp: Option<AppliedSeccomp>,
+    pub cgroup: bool,
+    pub hidden_ok: bool,
+}
+
+/// `spawned`: the launcher process exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spawned {
+    pub spawn_id: SpawnId,
+    pub pid: u32,
+    pub cgroup: Option<PathBuf>,
+    pub launch_digest: String,
+}
+
+/// `started`: `execve` succeeded with the recorded restrictions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Started {
+    pub spawn_id: SpawnId,
+    pub program_resolved: String,
+    pub applied: Box<Applied>,
+    pub launch_digest: String,
+}
+
+/// `spawn_failed`: a launcher step failed; the target never ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnFailed {
+    pub spawn_id: SpawnId,
+    pub step: String,
+    pub errno: Option<i32>,
+    pub message: String,
+    /// 125 (launcher failure), 126 (not executable) or 127 (not found).
+    pub exit_code: u8,
+}
+
+/// Resource usage read from the cgroup. All fields are `None` without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitUsage {
+    pub cpu_user_ms: Option<u64>,
+    pub cpu_sys_ms: Option<u64>,
+    pub memory_peak_bytes: Option<u64>,
+}
+
+/// `exit`: the main process ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exit {
+    pub spawn_id: SpawnId,
+    pub exit_code: Option<i32>,
+    /// Name of the terminating signal without the `SIG` prefix, such as `KILL` or `SEGV`.
+    pub signal: Option<String>,
+    pub usage: ExitUsage,
+    pub oom_kill: bool,
+    pub leftovers_killed: u32,
+    /// The helper's own wall-clock backstop fired.
+    pub backstop: bool,
+}
+
+/// One row of `list_ok`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveSpawn {
+    pub spawn_id: SpawnId,
+    pub label: String,
+    pub kind: SpawnKind,
+    pub account: Account,
+    pub pid: u32,
+    pub state: SpawnState,
+    pub started_at: DateTime<Utc>,
+    pub attached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListOk {
+    pub spawns: Vec<LiveSpawn>,
+}
+
+/// `kill_all_ok` (T06 §4.12.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillAllOk {
+    pub accounts: Vec<Account>,
+    pub killed_spawns: u32,
+    pub swept_pids: u32,
+    pub remaining: u32,
+    pub blocked: bool,
+}
+
+/// `attached`: the connection now owns a detached service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attached {
+    pub spawn_id: SpawnId,
+    pub pid: u32,
+    pub state: SpawnState,
+}
+
+/// `capabilities_ok` and `capabilities_changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesUpdate {
+    pub capabilities: Box<HelperCapabilities>,
+}
+
+/// `error`. The helper closes the connection after sending it, except for
+/// `already_attached` and `not_found` answers to `attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorMessage {
+    pub code: ErrorCode,
+    /// Validation rule number such as `H6`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    pub message: String,
+}
+
+/// Control messages from the helper to `andromedad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HelperMessage {
+    HelloOk(HelloOk),
+    CapabilitiesOk(CapabilitiesUpdate),
+    CapabilitiesChanged(CapabilitiesUpdate),
+    Pong {},
+    Ok {},
+    ListOk(ListOk),
+    KillAllOk(KillAllOk),
+    Spawned(Spawned),
+    Started(Started),
+    SpawnFailed(SpawnFailed),
+    Exit(Exit),
+    Attached(Attached),
+    Error(ErrorMessage),
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+const CLIENT_TYPES: &[&str] = &[
+    "hello",
+    "capabilities",
+    "list",
+    "kill_all",
+    "unblock",
+    "ping",
+    "spawn",
+    "attach",
+    "signal",
+];
+const HELPER_TYPES: &[&str] = &[
+    "hello_ok",
+    "capabilities_ok",
+    "capabilities_changed",
+    "pong",
+    "ok",
+    "list_ok",
+    "kill_all_ok",
+    "spawned",
+    "started",
+    "spawn_failed",
+    "exit",
+    "attached",
+    "error",
+];
+
+/// A control payload that cannot be accepted, with the wire code to answer.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{code}: {message}")]
+pub struct DecodeError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl DecodeError {
+    /// The `error` message to send before closing.
+    #[must_use]
+    pub fn to_message(&self) -> ErrorMessage {
+        ErrorMessage {
+            code: self.code,
+            rule: Some("H1".to_owned()),
+            message: self.message.clone(),
+        }
+    }
+}
+
+fn decode<T: for<'de> Deserialize<'de>>(
+    text: &str,
+    own: &[&str],
+    other: &[&str],
+) -> Result<T, DecodeError> {
+    // A message type that belongs to the opposite direction is a framing
+    // violation; everything else that fails to decode is a bad request.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(serde_json::Value::String(kind)) = map.get("type")
+        && other.contains(&kind.as_str())
+        && !own.contains(&kind.as_str())
+    {
+        return Err(DecodeError {
+            code: ErrorCode::BadFrame,
+            message: format!("message type {kind:?} may not travel in this direction"),
+        });
+    }
+    serde_json::from_str(text).map_err(|err| DecodeError {
+        code: ErrorCode::InvalidRequest,
+        message: err.to_string(),
+    })
+}
+
+impl ClientMessage {
+    /// Decode a control payload received by the helper.
+    ///
+    /// # Errors
+    /// `bad_frame` for a helper-to-client message type; `invalid_request`
+    /// for malformed JSON, unknown types or fields, and invalid values.
+    pub fn decode(text: &str) -> Result<Self, DecodeError> {
+        decode(text, CLIENT_TYPES, HELPER_TYPES)
+    }
+
+    /// Encode as a control frame.
+    ///
+    /// # Errors
+    /// Fails when a path is not UTF-8 or the encoding exceeds the frame limit.
+    pub fn to_frame(&self) -> Result<Frame, EncodeError> {
+        to_frame(self)
+    }
+
+    /// The wire `type` of this message.
+    #[must_use]
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Hello(_) => "hello",
+            Self::Capabilities(_) => "capabilities",
+            Self::List {} => "list",
+            Self::KillAll(_) => "kill_all",
+            Self::Unblock(_) => "unblock",
+            Self::Ping {} => "ping",
+            Self::Spawn(_) => "spawn",
+            Self::Attach(_) => "attach",
+            Self::Signal(_) => "signal",
+        }
+    }
+}
+
+impl HelperMessage {
+    /// Decode a control payload received by `andromedad`.
+    ///
+    /// # Errors
+    /// `bad_frame` for a client-to-helper message type; `invalid_request`
+    /// for anything else that does not decode.
+    pub fn decode(text: &str) -> Result<Self, DecodeError> {
+        decode(text, HELPER_TYPES, CLIENT_TYPES)
+    }
+
+    /// Encode as a control frame.
+    ///
+    /// # Errors
+    /// Fails when a path is not UTF-8 or the encoding exceeds the frame limit.
+    pub fn to_frame(&self) -> Result<Frame, EncodeError> {
+        to_frame(self)
+    }
+
+    /// Build an `error` message.
+    #[must_use]
+    pub fn error(code: ErrorCode, rule: Option<&str>, message: impl Into<String>) -> Self {
+        Self::Error(ErrorMessage {
+            code,
+            rule: rule.map(str::to_owned),
+            message: message.into(),
+        })
+    }
+}
+
+/// A control message that cannot be put on the wire.
+#[derive(Debug, Error)]
+pub enum EncodeError {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("control message of {0} bytes exceeds the frame limit")]
+    TooLarge(usize),
+}
+
+fn to_frame<T: Serialize>(message: &T) -> Result<Frame, EncodeError> {
+    let text = serde_json::to_string(message)?;
+    if text.len() > MAX_CONTROL_PAYLOAD {
+        return Err(EncodeError::TooLarge(text.len()));
+    }
+    Ok(Frame::Control(text))
+}
