@@ -4,6 +4,7 @@ mod action;
 mod capability;
 mod task;
 
+pub(crate) use action::validate_dependencies;
 pub use action::{
     ActionId, ActionKind, ActionOutcome, ActionPlan, ActionSpec, Evidence, OutcomeStatus,
     PlanValidationError, RecoverySemantics, RiskLevel,

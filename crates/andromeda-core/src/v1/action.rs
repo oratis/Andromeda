@@ -212,64 +212,73 @@ impl ActionPlan {
     /// Returns the first [`PlanValidationError`] found: a duplicate id, a
     /// dangling dependency reference, or a dependency cycle.
     pub fn validate(&self) -> Result<(), PlanValidationError> {
-        let mut ids = BTreeSet::new();
-        for action in &self.actions {
-            if !ids.insert(action.id) {
-                return Err(PlanValidationError::DuplicateActionId(action.id));
-            }
-        }
-
-        for action in &self.actions {
-            for dependency in &action.depends_on {
-                if !ids.contains(dependency) {
-                    return Err(PlanValidationError::UnknownDependency {
-                        action: action.id,
-                        dependency: *dependency,
-                    });
-                }
-            }
-        }
-
-        // Kahn's algorithm: repeatedly release actions whose dependencies are
-        // all resolved. Anything left unresolved sits on a cycle.
-        let mut blocking_dependencies: BTreeMap<ActionId, usize> = self
-            .actions
-            .iter()
-            .map(|action| (action.id, action.depends_on.len()))
-            .collect();
-        let mut dependents: BTreeMap<ActionId, Vec<ActionId>> = BTreeMap::new();
-        for action in &self.actions {
-            for dependency in &action.depends_on {
-                dependents.entry(*dependency).or_default().push(action.id);
-            }
-        }
-
-        let mut ready: VecDeque<ActionId> = blocking_dependencies
-            .iter()
-            .filter(|(_, blocking)| **blocking == 0)
-            .map(|(id, _)| *id)
-            .collect();
-        while let Some(id) = ready.pop_front() {
-            for dependent in dependents.get(&id).into_iter().flatten() {
-                if let Some(blocking) = blocking_dependencies.get_mut(dependent) {
-                    *blocking -= 1;
-                    if *blocking == 0 {
-                        ready.push_back(*dependent);
-                    }
-                }
-            }
-        }
-
-        // Any action still blocked after the sort sits on a cycle.
-        if let Some(cycle_member) = blocking_dependencies
-            .iter()
-            .find_map(|(id, blocking)| (*blocking > 0).then_some(*id))
-        {
-            return Err(PlanValidationError::DependencyCycle(cycle_member));
-        }
-
-        Ok(())
+        validate_dependencies(
+            self.actions
+                .iter()
+                .map(|action| (action.id, action.depends_on.as_slice())),
+        )
     }
+}
+
+pub(crate) fn validate_dependencies<'a>(
+    nodes: impl Iterator<Item = (ActionId, &'a [ActionId])> + Clone,
+) -> Result<(), PlanValidationError> {
+    let mut ids = BTreeSet::new();
+    for (id, _) in nodes.clone() {
+        if !ids.insert(id) {
+            return Err(PlanValidationError::DuplicateActionId(id));
+        }
+    }
+
+    for (id, dependencies) in nodes.clone() {
+        for dependency in dependencies {
+            if !ids.contains(dependency) {
+                return Err(PlanValidationError::UnknownDependency {
+                    action: id,
+                    dependency: *dependency,
+                });
+            }
+        }
+    }
+
+    // Kahn's algorithm: repeatedly release actions whose dependencies are
+    // all resolved. Anything left unresolved sits on a cycle.
+    let mut blocking_dependencies: BTreeMap<ActionId, usize> = nodes
+        .clone()
+        .map(|(id, dependencies)| (id, dependencies.len()))
+        .collect();
+    let mut dependents: BTreeMap<ActionId, Vec<ActionId>> = BTreeMap::new();
+    for (id, dependencies) in nodes {
+        for dependency in dependencies {
+            dependents.entry(*dependency).or_default().push(id);
+        }
+    }
+
+    let mut ready: VecDeque<ActionId> = blocking_dependencies
+        .iter()
+        .filter(|(_, blocking)| **blocking == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    while let Some(id) = ready.pop_front() {
+        for dependent in dependents.get(&id).into_iter().flatten() {
+            if let Some(blocking) = blocking_dependencies.get_mut(dependent) {
+                *blocking -= 1;
+                if *blocking == 0 {
+                    ready.push_back(*dependent);
+                }
+            }
+        }
+    }
+
+    // Any action still blocked after the sort sits on a cycle.
+    if let Some(cycle_member) = blocking_dependencies
+        .iter()
+        .find_map(|(id, blocking)| (*blocking > 0).then_some(*id))
+    {
+        return Err(PlanValidationError::DependencyCycle(cycle_member));
+    }
+
+    Ok(())
 }
 
 /// Evidence produced by deterministic executors and verifiers.

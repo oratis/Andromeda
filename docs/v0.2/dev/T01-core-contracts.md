@@ -603,7 +603,9 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
   不再有 `required_capabilities`（授权由内核按信封匹配）。
 - 提供 `impl TryFrom<&ActionSpec> for Action`，把 v1 的 `target` 与 `arguments` 转成带类型的字段；
   转不了的（例如 `host:port` 里端口不可解析）返回错误而不是猜测。
-- v1 的 `Capability` 仍可用于 `/v1/tasks`，但不能出现在信封里。
+- 公共 JSON 读取入口为 `plan::ActionPlan`（crate 根别名 `VersionedActionPlan`）。它从对象的 `schema_version` 选择解析器，保留原版本，拒绝未知版本。显式调用 `ActionPlanV2::try_from(&v1_plan)` 得到独立的 v2 计划。crate 根原有 `ActionPlan` 继续表示 v1 类型，保持原有调用兼容。
+- v1 路径动作使用 `target`。移动还需要 `arguments.destination`。外部服务目标以第一个冒号拆开服务名与操作名。网络端口须为十进制 u16，IPv6 地址须有方括号才能无歧义转换。额外参数、缺失目标、无对应字段的非空推理目标均返回转换错误。v2 计划检查风险下限及依赖图。
+- v1 的 `Capability` 仍可用于 `/v1/tasks`，不能出现在信封里。转换计划只迁移动作与依赖，授权由 v2 内核通过信封单独匹配。磁盘上的 v1 任务按原协议读取。
 
 ### 4.16 路径布局 `Paths`
 
