@@ -305,6 +305,20 @@ pub struct SessionState {
 启动时载入快照并重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
 会话存续期 ≤ 24 小时（T02 `ceiling.envelope_ttl_seconds`），远小于账本保留期，所以重建总能找到全部记录。
 
+**现状（T03-9）**：[`usage.rs`](../../../crates/andromeda-runtime/src/usage.rs) 的 `UsageStore` 与 `UsageTicket`，测试在 [`tests/usage.rs`](../../../crates/andromeda-runtime/tests/usage.rs)。
+
+- 每个 UTC 日一个 `usage/ledger/<YYYY-MM-DD>.jsonl`，用 `ChainedLog` 跨日接续（新的一天经写者的 `replace_log` 在写者线程里开新文件）。
+  行形如 `{"v":1,"seq","ts","prev","rec":{"type":"reserve","id","reservation":{session,grant,principal,source,origin,provider,model,usage}}}` 与 `{"type":"settle","id","by","usage","exceeded_reservation"}`：
+  预留的各字段放在嵌套的 `reservation` 里（serde 的 `flatten` 与 `deny_unknown_fields` 不能同用），`usage` 总是写出全部八个维度。新增 `origin` 字段，供 F05 的按来源每日预算。
+- `reserve` 同步落盘后才返回票据（写不进去就不能发出请求）；`settle` 批量落盘。内存中的会话、授权、每日（总计、按服务商/模型、按来源、按来源类型）合计在预留时先按预留量计入，结算时换成实际值；
+  实际值超过预留量照实记录并置 `exceeded_reservation`，同时记一条告警日志。
+- 启动：校验全部保留的日文件（跨文件接续，只有最后一个文件可以有撕裂尾并被修复），重放出合计；崩溃留下的未结算预留由 `recover()` 按预留量补写 `"by":"recovery"`。
+  票据未结算就被丢弃时，在有 tokio 运行时的情况下补写 `"by":"dropped"`，否则留给下次启动的 `recover()`；两种情况下它都一直按预留量计数，**不会少计**。
+- 窗口：`between(from, to)` 给出若干 UTC 日的合计（每日、每月预算）；`session`、`grant`、`day` 给出各自的合计。
+- 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 把早于原始保留期、且没有未结算预留的日文件折进 `aggregates.json`（只含被折掉的那些日子的合计，加上最后一条被折掉记录的 `seq` 与哈希），
+  先原子写快照再删文件；下次启动时最旧的剩余文件从快照记下的链尾接续。早于聚合保留期的日合计一并丢弃。
+- 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
+
 ### 4.6 v0.1 `FileTaskStore`
 
 | 不变 | 变化 |
