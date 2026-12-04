@@ -101,7 +101,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 步 | `code` | 退出码 | 第一行的说明（`startup failed at step N (…): ` 之后） | `fix` |
 |---|---|---|---|---|
 | 1 | `config_unreadable` | 78 | `cannot read /etc/andromeda/andromedad.toml: <系统错误>` | 检查文件与 `ANDROMEDA_CONFIG` |
-| 1 | `config_permissions` | 78 | `/etc/andromeda/andromedad.toml must be owned by root and not writable by group or others (found 0664 root:andromeda)` | `chmod 0644 …` |
+| 1 | `config_permissions` | 78 | `/etc/andromeda/andromedad.toml must be owned by root and not writable by group or others (found 0664 uid 0 gid 950)`；上层目录不合格时以 `directory ` 开头。第 1 步时账户库尚未载入，所以写数值 ID | `chmod 0644 …`（属主不对时前面加 `chown`） |
 | 1 | `config_invalid` | 78 | `/etc/andromeda/andromedad.toml line 12: unknown field "foo" in [listen]` | 改正该行 |
 | 2 | `account_missing` | 78 | `account "lisa" (accounts.harness) does not exist` | 镜像缺陷（T12） |
 | 2 | `running_as_root` | 78 | `refusing to run as root; start andromedad as account "andromeda"` | 经 `andromeda-init` 或 systemd 启动 |

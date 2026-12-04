@@ -3,8 +3,11 @@
 # read-only, owned by root and not writable by group or others.
 schema = 1
 profile = "cli"                      # cli | gui
+
+[paths]                              # all optional; omitted keys take install_layout()
 home = "/var/lib/andromeda"
 runtime_dir = "/run/andromeda"
+workspace_aliases = []
 
 [accounts]
 kernel = "andromeda"

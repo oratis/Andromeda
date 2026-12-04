@@ -18,8 +18,9 @@ struct Args {
     ///
     /// Selects the v2 control plane. Until the v2 startup sequence lands
     /// (T04-4) only `--check` is supported with it; without either flag the
-    /// v0.1 task API below starts as before.
-    #[arg(long, env = "ANDROMEDA_CONFIG")]
+    /// v0.1 task API below starts as before. `ANDROMEDA_CONFIG` is honoured
+    /// from T04-4 on: until then setting it must not stop the v0.1 service.
+    #[arg(long)]
     config: Option<PathBuf>,
     /// Check the deployment configuration and the state volume, print the
     /// result and exit without starting any service.

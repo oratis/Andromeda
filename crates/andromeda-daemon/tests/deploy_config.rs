@@ -45,8 +45,8 @@ fn the_reference_file_spells_out_exactly_the_defaults() {
     let minimal = parse("schema = 1").unwrap();
     // The fixture names its paths and the executor key; the rest must equal the defaults.
     let mut without = full.clone();
-    without.home = None;
-    without.runtime_dir = None;
+    without.paths.home = None;
+    without.paths.runtime_dir = None;
     without.listen.control = None;
     without.listen.viewer = None;
     without.spawner.socket = None;
@@ -102,8 +102,9 @@ fn an_empty_viewer_switches_the_read_only_listener_off() {
 fn unknown_keys_and_sections_are_refused_with_their_line() {
     let error =
         parse("schema = 1\n\n[listen]\ngateway = \"127.0.0.1:7780\"\nfoo = 1\n").unwrap_err();
-    assert!(error.starts_with("line 5: "), "{error}");
-    assert!(error.contains("unknown field `foo`"), "{error}");
+    assert_eq!(error, "line 5: unknown field \"foo\" in [listen]");
+    let error = parse("schema = 1\n[spawner]  # comment\nsocket = \"/x\"\nbar = 1").unwrap_err();
+    assert_eq!(error, "line 4: unknown field \"bar\" in [spawner]");
 
     for text in [
         "schema = 1\n[desktop]\nx = 1",
@@ -135,11 +136,15 @@ fn unknown_keys_and_sections_are_refused_with_their_line() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one row per rule
 fn semantic_rules_name_the_offending_key() {
     for (text, key) in [
         ("schema = 2", "schema 2"),
-        ("schema = 1\nhome = \"var/lib\"", "home"),
-        ("schema = 1\nruntime_dir = \"/run/../etc\"", "runtime_dir"),
+        ("schema = 1\n[paths]\nhome = \"var/lib\"", "home"),
+        (
+            "schema = 1\n[paths]\nruntime_dir = \"/run/../etc\"",
+            "runtime_dir",
+        ),
         ("schema = 1\n[accounts]\ntool = \"lisa\"", "accounts"),
         (
             "schema = 1\n[accounts]\nkernel = \"Root\"",
@@ -198,8 +203,41 @@ fn semantic_rules_name_the_offending_key() {
             "posture.force_kind",
         ),
         (
-            "schema = 1\n[host_channel]\nkind = \"vsock\"\nvsock_port = 0",
-            "host_channel.vsock_port",
+            "schema = 1\n[host_channel]\nkind = \"vsock\"",
+            "host_channel.kind",
+        ),
+        (
+            "schema = 1\n[host_channel]\nkind = \"token\"",
+            "host_channel.kind",
+        ),
+        (
+            "schema = 1\n[listen]\nviewer = \"/run/x.sock\"\n[spawner]\nsocket = \"/run/x.sock\"",
+            "spawner.socket",
+        ),
+        (
+            "schema = 1\n[listen]\ngateway = \"[::ffff:10.0.0.1]:7780\"",
+            "listen.gateway",
+        ),
+        (
+            "schema = 1\n[listen]\ngateway = \"[::]:7780\"",
+            "listen.gateway",
+        ),
+        (
+            "schema = 1\n[listen]\nlegacy_tasks_tcp = \"[::ffff:127.0.0.1]:7780\"",
+            "listen.legacy_tasks_tcp",
+        ),
+        ("schema = 1\n[audit]\nretain_days = 0", "audit.retain_days"),
+        (
+            "schema = 1\n[sessions]\ncall_approval_ttl_seconds = 0",
+            "sessions.call_approval_ttl_seconds",
+        ),
+        (
+            "schema = 1\n[usage]\nraw_retain_days = 0",
+            "usage.raw_retain_days",
+        ),
+        (
+            "schema = 1\n[supervisor]\nstop_grace_seconds = 0",
+            "supervisor.stop_grace_seconds",
         ),
         (
             "schema = 1\n[supervisor]\nrestart_backoff_ms = []",
@@ -251,16 +289,16 @@ fn ownership_and_mode_of_the_file_and_its_directory_are_enforced() {
         assert!(failure.message.contains(expect), "{}", failure.message);
     };
     // Owned by anyone else, including the daemon's own account, is refused.
-    refuse(TrustedOwner(owner.0.wrapping_add(1)), "found file 0644");
+    refuse(TrustedOwner(owner.0.wrapping_add(1)), "found 0644");
     mode(&file, 0o664);
-    refuse(owner, "found file 0664");
+    refuse(owner, "found 0664");
     mode(&file, 0o646);
-    refuse(owner, "found file 0646");
+    refuse(owner, "found 0646");
     mode(&file, 0o600);
     config::load(&file, owner, &LINUX).unwrap();
     // A writable directory lets anyone replace the file after the check.
     mode(dir.path(), 0o775);
-    refuse(owner, "found directory 0775");
+    refuse(owner, "found 0775");
     mode(dir.path(), 0o755);
 
     let missing = config::load(&dir.path().join("absent.toml"), owner, &LINUX).unwrap_err();
@@ -275,12 +313,12 @@ fn ownership_and_mode_of_the_file_and_its_directory_are_enforced() {
         (invalid.code, invalid.exit_code),
         ("config_invalid", exit::CONFIG)
     );
-    assert!(
-        invalid
-            .message
-            .starts_with(&format!("{}: line 3: ", file.display())),
-        "{}",
-        invalid.message
+    assert_eq!(
+        invalid.message,
+        format!(
+            "{} line 3: unknown field \"foo\" in [listen]",
+            file.display()
+        )
     );
 
     fs::write(&file, "#".repeat(300 * 1024)).unwrap();
@@ -288,6 +326,81 @@ fn ownership_and_mode_of_the_file_and_its_directory_are_enforced() {
         config::load(&file, owner, &LINUX).unwrap_err().code,
         "config_invalid"
     );
+}
+
+/// The three step-1 failures, in the F07 §3.5 shape.
+#[test]
+fn step_one_failures_print_exactly() {
+    let (dir, file) = config_dir("schema = 1\nsurprise = 1\n");
+    let owner = me(dir.path());
+    let shown = |f: StartupFailure| f.to_string();
+    assert_eq!(
+        shown(config::load(&file, owner, &LINUX).unwrap_err()),
+        format!(
+            "andromedad: startup failed at step 1 (deployment config): {} line 2: unknown field \"surprise\" at the top level\n  fix: correct the deployment configuration and run `andromedad --check`",
+            file.display()
+        )
+    );
+    fs::write(&file, "schema = 1\n").unwrap();
+    mode(&file, 0o664);
+    let meta = fs::metadata(&file).unwrap();
+    let who = if owner == TrustedOwner::ROOT {
+        "root".to_owned()
+    } else {
+        format!("uid {}", owner.0)
+    };
+    assert_eq!(
+        shown(config::load(&file, owner, &LINUX).unwrap_err()),
+        format!(
+            "andromedad: startup failed at step 1 (deployment config): {0} must be owned by {who} and not writable by group or others (found 0664 uid {1} gid {2})\n  fix: chmod 0644 {0}",
+            file.display(),
+            meta.uid(),
+            meta.gid()
+        )
+    );
+    let absent = dir.path().join("absent.toml");
+    assert_eq!(
+        shown(config::load(&absent, owner, &LINUX).unwrap_err()),
+        format!(
+            "andromedad: startup failed at step 1 (deployment config): cannot read {}: No such file or directory (os error 2)\n  fix: check the file and ANDROMEDA_CONFIG",
+            absent.display()
+        )
+    );
+}
+
+#[test]
+fn a_relative_path_still_checks_its_directory() {
+    let (dir, file) = config_dir("schema = 1");
+    let owner = me(dir.path());
+    // The same file through a path relative to the working directory.
+    let cwd = std::env::current_dir().unwrap();
+    let mut relative = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        relative.push("..");
+    }
+    relative.push(file.strip_prefix("/").unwrap());
+    assert!(relative.is_relative());
+    config::load(&relative, owner, &LINUX).unwrap();
+    mode(dir.path(), 0o777);
+    assert_eq!(
+        config::load(&relative, owner, &LINUX).unwrap_err().code,
+        "config_permissions"
+    );
+}
+
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("andromedad.toml");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let failure = config::load(&fifo, me(dir.path()), &LINUX).unwrap_err();
+    assert_eq!(failure.code, "config_unreadable");
 }
 
 #[test]
@@ -302,6 +415,27 @@ fn a_symlinked_config_is_judged_by_its_target() {
         config::load(&link, owner, &LINUX).unwrap_err().code,
         "config_permissions"
     );
+    // A safe link pointing into a writable directory is refused too.
+    mode(&file, 0o644);
+    let (open_dir, target) = config_dir("schema = 1");
+    mode(open_dir.path(), 0o777);
+    let safe_link = dir.path().join("elsewhere.toml");
+    symlink(&target, &safe_link).unwrap();
+    let failure = config::load(&safe_link, owner, &LINUX).unwrap_err();
+    assert_eq!(failure.code, "config_permissions");
+    assert!(
+        failure.message.starts_with("directory "),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn ipv6_loopback_forms_are_accepted() {
+    for gateway in ["[::1]:7780", "[::ffff:127.0.0.1]:7780", "127.0.0.2:7780"] {
+        let text = format!("schema = 1\n[listen]\ngateway = \"{gateway}\"");
+        assert!(parse(&text).is_ok(), "{gateway}");
+    }
 }
 
 fn volume() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -389,11 +523,40 @@ fn any_wider_kernel_entry_or_link_refuses_with_a_count() {
         "{}",
         failure.message
     );
+    fs::remove_file(kernel.join("secrets/escape")).unwrap();
+    let fifo = kernel.join("secrets/pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    mode(&fifo, 0o600);
+    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    assert!(
+        failure
+            .message
+            .ends_with("pipe is not a regular file or directory"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn kernel_must_be_a_directory() {
+    let (_dir, home, kernel) = volume();
+    fs::create_dir(&home).unwrap();
+    fs::write(&kernel, "").unwrap();
+    mode(&kernel, 0o600);
+    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    assert_eq!(failure.code, "kernel_permissions");
+    assert!(failure.message.ends_with("is not a directory"));
 }
 
 #[test]
 fn check_runs_the_config_then_the_volume() {
-    let (dir, file) = config_dir("schema = 1\nhome = \"/nonexistent/andromeda-check\"\n");
+    let (dir, file) = config_dir("schema = 1\n[paths]\nhome = \"/nonexistent/andromeda-check\"\n");
     let owner = me(dir.path());
     let report = check::run(&file, owner, &LINUX).unwrap();
     assert_eq!(report.volume, VolumeState::Absent);
@@ -411,7 +574,7 @@ fn check_runs_the_config_then_the_volume() {
     mode(&home.join("kernel"), 0o755);
     fs::write(
         &file,
-        format!("schema = 1\nhome = \"{}\"\n", home.display()),
+        format!("schema = 1\n[paths]\nhome = \"{}\"\n", home.display()),
     )
     .unwrap();
     let failure = check::run(&file, owner, &LINUX).unwrap_err();
@@ -474,7 +637,7 @@ fn an_unregistered_code_cannot_be_reported() {
 
 #[test]
 fn the_binary_checks_and_refuses_a_v2_start_it_cannot_perform_yet() {
-    let (dir, file) = config_dir("schema = 1\nhome = \"/nonexistent/andromeda-check\"\n");
+    let (dir, file) = config_dir("schema = 1\n[paths]\nhome = \"/nonexistent/andromeda-check\"\n");
     let bin = env!("CARGO_BIN_EXE_andromedad");
     let output = Command::new(bin)
         .args(["--check", "--config"])

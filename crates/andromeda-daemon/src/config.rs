@@ -33,8 +33,6 @@ pub struct DeploymentConfig {
     pub schema: u32,
     #[serde(default = "defaults::profile")]
     pub profile: Profile,
-    pub home: Option<PathBuf>,
-    pub runtime_dir: Option<PathBuf>,
     #[serde(default)]
     pub accounts: Accounts,
     #[serde(default)]
@@ -195,8 +193,10 @@ section!(Approvals {
 });
 
 section!(
-    /// Layout overrides beyond `home` and `runtime_dir` (T01 §4.16, T15).
+    /// Layout overrides, the shape of `andromeda_core::PathsConfig` (T01 §4.16, T15 §5, T16 §5).
     PathsSection {
+        home: Option<PathBuf> = None,
+        runtime_dir: Option<PathBuf> = None,
         workspace: Option<PathBuf> = None,
         workspace_aliases: Vec<PathBuf> = Vec::new(),
         bin_dir: Option<PathBuf> = None,
@@ -276,7 +276,7 @@ fn invalid(path: &Path, message: impl std::fmt::Display) -> StartupFailure {
     StartupFailure::new(
         Step::Config,
         "config_invalid",
-        format!("{}: {message}", path.display()),
+        format!("{} {message}", path.display()),
         "correct the deployment configuration and run `andromedad --check`",
     )
 }
@@ -303,13 +303,20 @@ pub fn load(
             "check the file and ANDROMEDA_CONFIG",
         )
     };
+    // Refuse a FIFO or device before opening it: opening one could block.
+    if !std::fs::metadata(path).map_err(unreadable)?.is_file() {
+        return Err(unreadable(std::io::Error::other("not a regular file")));
+    }
     let file = File::open(path).map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(unreadable(std::io::Error::other("not a regular file")));
     }
     check_trusted(path, &meta, owner, false)?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+    // Judge a symbolic link by its target: every directory above the real
+    // file must keep anyone else from replacing it.
+    let real = std::fs::canonicalize(path).map_err(unreadable)?;
+    for dir in real.ancestors().skip(1) {
         let dir_meta = std::fs::metadata(dir).map_err(unreadable)?;
         check_trusted(dir, &dir_meta, owner, true)?;
     }
@@ -331,6 +338,9 @@ pub fn load(
     })
 }
 
+/// The file must belong to `owner`; a directory above it to `owner` or root.
+/// Neither may be writable by group or others, except a sticky directory
+/// (such as `/tmp`), where others cannot replace entries they do not own.
 fn check_trusted(
     path: &Path,
     meta: &std::fs::Metadata,
@@ -338,31 +348,33 @@ fn check_trusted(
     directory: bool,
 ) -> Result<(), StartupFailure> {
     let mode = meta.mode() & 0o7777;
-    if meta.uid() == owner.0 && mode & 0o022 == 0 {
+    let trusted_uid = meta.uid() == owner.0 || (directory && meta.uid() == 0);
+    let sticky = directory && mode & 0o1000 != 0;
+    if trusted_uid && (mode & 0o022 == 0 || sticky) {
         return Ok(());
     }
-    let (fix, what) = if directory {
-        (
-            format!("chown root {0} && chmod go-w {0}", path.display()),
-            "directory",
-        )
+    let who = if owner == TrustedOwner::ROOT {
+        "root".to_owned()
     } else {
-        (
-            format!("chown root {0} && chmod 0644 {0}", path.display()),
-            "file",
-        )
+        format!("uid {}", owner.0)
     };
+    let chown = if meta.uid() == owner.0 {
+        String::new()
+    } else {
+        format!("chown {} {} && ", owner.0, path.display())
+    };
+    let fix = if directory {
+        format!("{chown}chmod go-w {}", path.display())
+    } else {
+        format!("{chown}chmod 0644 {}", path.display())
+    };
+    let what = if directory { "directory " } else { "" };
     Err(StartupFailure::new(
         Step::Config,
         "config_permissions",
         format!(
-            "{} must be owned by {} and not writable by group or others (found {what} {mode:04o} uid {} gid {})",
+            "{what}{} must be owned by {who} and not writable by group or others (found {mode:04o} uid {} gid {})",
             path.display(),
-            if owner == TrustedOwner::ROOT {
-                "root".to_owned()
-            } else {
-                format!("uid {}", owner.0)
-            },
             meta.uid(),
             meta.gid(),
         ),
@@ -376,17 +388,36 @@ fn check_trusted(
 /// A human-readable message, with the line number for syntax and unknown-key errors.
 pub fn parse(text: &str, layout: &InstallLayout) -> Result<(DeploymentConfig, Paths), String> {
     let config: DeploymentConfig = toml::from_str(text).map_err(|e| {
-        let line = e
-            .span()
-            .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
-        let message = e.message().trim().to_owned();
-        match line {
-            Some(n) => format!("line {n}: {message}"),
-            None => message,
-        }
+        let start = e.span().map_or(0, |s| s.start.min(text.len()));
+        let line = text[..start].matches('\n').count() + 1;
+        format!(
+            "line {line}: {}",
+            describe(e.message().trim(), &text[..start])
+        )
     })?;
     let paths = config.validate(layout)?;
     Ok((config, paths))
+}
+
+/// F07 §3.5 wording for unknown keys: `unknown field "foo" in [listen]`.
+fn describe(message: &str, before: &str) -> String {
+    let Some(field) = message
+        .strip_prefix("unknown field `")
+        .and_then(|rest| rest.split('`').next())
+    else {
+        return message.to_owned();
+    };
+    let table = before
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('['))
+        .and_then(|l| l.split(']').next())
+        .map_or_else(
+            || "at the top level".to_owned(),
+            |h| format!("in {}]", h.trim_end()),
+        );
+    format!("unknown field \"{field}\" {table}")
 }
 
 fn account_name(field: &str, name: &str) -> Result<(), String> {
@@ -448,8 +479,8 @@ impl DeploymentConfig {
     #[must_use]
     pub fn paths_config(&self) -> PathsConfig {
         PathsConfig {
-            home: self.home.clone(),
-            runtime_dir: self.runtime_dir.clone(),
+            home: self.paths.home.clone(),
+            runtime_dir: self.paths.runtime_dir.clone(),
             workspace: self.paths.workspace.clone(),
             workspace_aliases: self.paths.workspace_aliases.clone(),
             bin_dir: self.paths.bin_dir.clone(),
@@ -553,24 +584,28 @@ impl DeploymentConfig {
     fn validate_listeners(&self, paths: &Paths) -> Result<(), String> {
         let control = self.control_socket(paths);
         absolute("listen.control", &control)?;
-        if let Some(viewer) = self.viewer_socket(paths) {
-            absolute("listen.viewer", &viewer)?;
-            if viewer == control {
-                return Err("listen.viewer must differ from listen.control".into());
-            }
+        let viewer = self.viewer_socket(paths);
+        if let Some(viewer) = &viewer {
+            absolute("listen.viewer", viewer)?;
         }
-        self.gateway_addr()?;
-        if let Some(legacy) = self.legacy_tasks_addr()?
-            && Some(legacy) == self.gateway_addr().ok()
-        {
-            return Err("listen.legacy_tasks_tcp must differ from listen.gateway".into());
-        }
-
         let s = &self.spawner;
         let spawner = self.spawner_socket(paths);
         absolute("spawner.socket", &spawner)?;
-        if spawner == control {
-            return Err("spawner.socket must differ from listen.control".into());
+        if viewer.as_ref() == Some(&control)
+            || spawner == control
+            || viewer.as_ref() == Some(&spawner)
+        {
+            return Err(
+                "listen.control, listen.viewer and spawner.socket must be three different paths"
+                    .into(),
+            );
+        }
+        let gateway = self.gateway_addr()?;
+        if let Some(legacy) = self.legacy_tasks_addr()?
+            && legacy.port() == gateway.port()
+            && legacy.ip().to_canonical() == gateway.ip().to_canonical()
+        {
+            return Err("listen.legacy_tasks_tcp must differ from listen.gateway".into());
         }
         if !matches!(s.egress_filter.as_str(), "auto" | "off") {
             return Err(format!(
@@ -595,8 +630,14 @@ impl DeploymentConfig {
                 self.posture.force_kind
             ));
         }
-        if self.host_channel.kind == HostChannelKind::Vsock && self.host_channel.vsock_port == 0 {
-            return Err("host_channel.vsock_port must be greater than 0".into());
+        // The vsock host channel is T04-14 (v0.3) and token mode T04-15 (v0.4).
+        // Token mode must never produce an operator (00 §2.1); until it is
+        // implemented, neither kind can be configured.
+        match self.host_channel.kind {
+            HostChannelKind::None => {}
+            HostChannelKind::Vsock | HostChannelKind::Token => {
+                return Err("host_channel.kind: only \"none\" is supported by this release".into());
+            }
         }
 
         Ok(())
@@ -657,6 +698,46 @@ impl DeploymentConfig {
             (
                 "audit.query_scan_max_records",
                 self.audit.query_scan_max_records,
+            ),
+            (
+                "audit.segment_max_age_hours",
+                u64::from(self.audit.segment_max_age_hours),
+            ),
+            ("audit.retain_days", u64::from(self.audit.retain_days)),
+            ("audit.retain_max_bytes", self.audit.retain_max_bytes),
+            ("supervisor.stop_grace_seconds", sup.stop_grace_seconds),
+            ("sessions.cache_bytes", self.sessions.cache_bytes),
+            (
+                "sessions.recent_calls_in_memory",
+                u64::from(self.sessions.recent_calls_in_memory),
+            ),
+            (
+                "sessions.idle_evict_seconds",
+                self.sessions.idle_evict_seconds,
+            ),
+            (
+                "sessions.retain_closed_days",
+                u64::from(self.sessions.retain_closed_days),
+            ),
+            (
+                "sessions.retain_closed_max_bytes",
+                self.sessions.retain_closed_max_bytes,
+            ),
+            (
+                "sessions.call_approval_ttl_seconds",
+                self.sessions.call_approval_ttl_seconds,
+            ),
+            (
+                "usage.raw_retain_days",
+                u64::from(self.usage.raw_retain_days),
+            ),
+            (
+                "usage.aggregate_retain_days",
+                u64::from(self.usage.aggregate_retain_days),
+            ),
+            (
+                "usage.egress_reserve_chunk_bytes",
+                self.usage.egress_reserve_chunk_bytes,
             ),
         ] {
             positive(field, value)?;

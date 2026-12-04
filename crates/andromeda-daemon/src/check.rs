@@ -101,6 +101,14 @@ pub fn state_volume(home: &Path, kernel: &Path) -> Result<VolumeState, StartupFa
             return Ok(VolumeState::Uninitialized);
         }
         Err(e) => return Err(io_failure(kernel, e)),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(StartupFailure::new(
+                Step::StateVolume,
+                "kernel_permissions",
+                format!("{} is not a directory", kernel.display()),
+                "sudo andromeda rescue fix-perms",
+            ));
+        }
         Ok(_) => {}
     }
     let mut problems = Vec::new();
@@ -112,6 +120,14 @@ pub fn state_volume(home: &Path, kernel: &Path) -> Result<VolumeState, StartupFa
         let file_type = meta.file_type();
         if file_type.is_symlink() {
             problems.push(format!("{} is a symbolic link", path.display()));
+            continue;
+        }
+        if !file_type.is_dir() && !file_type.is_file() {
+            // FIFOs, sockets and devices are never part of the kernel state.
+            problems.push(format!(
+                "{} is not a regular file or directory",
+                path.display()
+            ));
             continue;
         }
         let allowed = if file_type.is_dir() { 0o700 } else { 0o600 };
