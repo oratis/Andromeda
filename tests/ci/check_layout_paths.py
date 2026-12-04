@@ -16,6 +16,19 @@ EXEMPT = {
     Path("images/linux/Containerfile"),
     Path("images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service"),
 }
+# This Linux Ring 0 data records the protected install roots themselves.
+# Only these three declarations can contain literal layout paths. A Rust
+# regression checks them against Paths::for_layout(LinuxFhs).
+RING0_FILE = Path("crates/andromeda-policy/builtin/builtin.toml")
+RING0_ROOT = re.compile(
+    r'^\s*\{\s*id\s*=\s*"([^"]+)"\s*,\s*roots\s*=\s*\[\s*"([^"]+)"\s*\]\s*,'
+    r'\s*access\s*=\s*"([^"]+)"\s*\}\s*,?\s*$'
+)
+RING0_DECLARATIONS = {
+    ("deploy_config", "/etc/andromeda", "any"),
+    ("kernel_install", "/usr/lib/andromeda", "write"),
+    ("runtime_dir", "/run/andromeda", "any"),
+}
 # Skip a Rust unit-test module, including nested blocks. Strings and comments
 # are tokens so braces and #[cfg(test)] text inside them cannot start or end a module.
 RUST_TOKENS = re.compile(
@@ -56,8 +69,16 @@ def violations(path, text):
         return []
     if path.suffix == ".rs":
         text = rust_production(text)
-    return [f"{path}:{n}: {m.group()}" for n, line in enumerate(text.splitlines(), 1)
-            if (m := PREFIX.search(line))]
+    failures = []
+    for n, line in enumerate(text.splitlines(), 1):
+        match = PREFIX.search(line)
+        if not match:
+            continue
+        declaration = RING0_ROOT.fullmatch(line) if path == RING0_FILE else None
+        if declaration and declaration.groups() in RING0_DECLARATIONS:
+            continue
+        failures.append(f"{path}:{n}: {match.group()}")
+    return failures
 
 
 def main():
