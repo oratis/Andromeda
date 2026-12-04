@@ -489,6 +489,9 @@ andromeda mcp serve                                             # stdio 上的 M
 | `post` | 上报失败时退出 1 并写 stderr，不静默吞掉 |
 | 日志 | 不向 stdout 写任何非协议内容 |
 
+现状（T10-7 与 T11-6 同一个 PR）：`gate` 是隐藏的子命令组，另有 T11 §12 第 4 条的 `gate end`；会话解析按 T11 §4.5.2 第 3 步（`SESSION_ID` 映射）。
+`gate` 不读 `--json`、`--lang`：stderr 是写给模型的固定英文文案（T11 §4.5.3），不经消息目录。
+
 `mcp serve` 只做一件事：调用 T09 提供的阻塞式入口，把 stdin/stdout 交给它。日志走 stderr。
 
 #### 4.6.9 `state export` 与 `state import`

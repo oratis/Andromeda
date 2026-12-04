@@ -1,0 +1,6 @@
+{
+  "name": "andromeda",
+  "version": "@VERSION@",
+  "description": "Andromeda trust-kernel integration: policy gate hooks, system MCP server",
+  "author": "Andromeda"
+}

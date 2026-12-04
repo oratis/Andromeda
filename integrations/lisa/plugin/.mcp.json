@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "andromeda": {"command": "@ANDROMEDA@", "args": ["mcp", "serve"]}
+  }
+}

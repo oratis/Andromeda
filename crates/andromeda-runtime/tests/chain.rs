@@ -568,3 +568,34 @@ fn an_overlong_tail_is_not_read_into_memory_as_a_record() {
     assert_eq!(log.head().seq, 2);
     assert!(matches!(recovery, Recovery::TornTail { .. }));
 }
+
+#[test]
+fn recover_to_discards_everything_after_a_synced_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let mut log = ChainedLog::create(&path, &ChainStart::genesis(), any_record).unwrap();
+    append(&mut log, "kept");
+    let synced = append(&mut log, "kept too");
+    log.sync().unwrap();
+    append(&mut log, "unsynced");
+    log.inject_sync_failure();
+    assert!(matches!(log.sync(), Err(ChainError::Io { .. })));
+    assert!(log.poisoned().is_some());
+    // A head that is not a record boundary is refused without cutting.
+    let wrong = ChainHead {
+        offset: synced.offset - 1,
+        ..synced.clone()
+    };
+    assert!(matches!(
+        ChainedLog::recover_to(&path, &wrong, any_record),
+        Err(ChainError::StaleHead { .. })
+    ));
+    let mut fresh = ChainedLog::recover_to(&path, &synced, any_record).unwrap();
+    assert_eq!(fresh.head(), &synced);
+    assert!(fresh.poisoned().is_none());
+    assert_eq!(fs::metadata(&path).unwrap().len(), synced.offset);
+    assert_eq!(append(&mut fresh, "after").seq, 3);
+    fresh.sync().unwrap();
+    let (reopened, recovery) = open(&path).unwrap();
+    assert_eq!((reopened.head().seq, recovery), (3, Recovery::Clean));
+}
