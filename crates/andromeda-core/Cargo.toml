@@ -9,13 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 chrono.workspace = true
-# Declared here (not in `[workspace.dependencies]`) because only this crate and
-# `andromeda-hardware` need ed25519, for detached capability and HCM manifest
-# signature verification. Same version and same feature set as the hardware
-# crate's declaration, so the two resolve to one `Cargo.lock` entry. No default
-# `rand_core`/key-generation feature: keys are built from a caller-supplied
-# seed, so no runtime RNG is ever invoked. `zeroize` keeps signing-key material
-# from lingering in memory.
+# Capability signing uses a caller-supplied seed. Only allocation and
+# clearing key material on drop are needed from ed25519-dalek.
 ed25519-dalek = { version = "3.0.0", default-features = false, features = [
     "alloc",
     "zeroize",
