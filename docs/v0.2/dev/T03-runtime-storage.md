@@ -137,6 +137,8 @@ pub enum VolumeStatus { Initialized { version: u32 }, Current { version: u32 },
 | `closed` | 关闭 | `reason`（`harness` / `operator` / `expired` / `parent_closed` / `resign_failed`；`corrupt` 只出现在审计里，见 §4.3.4）、`by`、`message`、`cascade[]`、`audit_seq` | 同步 |
 
 `request_digest = sha256_hex("andromeda.call.v2\n" + canonical_json(CallRequest))`，用于幂等重放（§4.9.2）。
+每条 `call` 记录与对应的 `call.authorized` 审计行均保留 T01 的显式 `risk`。未评级的拒绝写 `null`，按 call ID 重放时返回同一值。
+
 `charges` 只记 `Verdict.charges` 里的调用计数（`uses`、`requests`）；资源类用量（token、墙钟、出网字节）记在用量账本（§4.5）。
 证据是 harness 的自述，只存在会话日志里（有界，§4.8）；进 `call.outcome` 审计的只有条数。
 

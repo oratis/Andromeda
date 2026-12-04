@@ -6,12 +6,15 @@
 
 pub mod action;
 pub mod budget;
+pub mod call;
 pub mod capability_signing;
 pub mod change;
 pub mod encoding;
+pub mod envelope;
 pub mod grant;
 pub mod ids;
 pub mod principal;
+
 pub mod v1;
 
 pub use action::{
@@ -19,11 +22,13 @@ pub use action::{
     PackageOp,
 };
 pub use budget::{Budget, BudgetDimension, Usage};
+pub use call::{CallRequest, Decision, Effect, ExecConstraints, InvalidCall, Reason};
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
 pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
+pub use envelope::{Envelope, PermissionMode, SessionOrigin};
 pub use grant::{
     ConfirmationPolicy, Coverage, Grant, GrantSource, HostPattern, InvalidHostPattern,
     PackageOperations, ProgramSelector, Resource,

@@ -43,3 +43,4 @@ required content of an ADR.
 | [0010](./0010-android-apk.md) | Deliver the Android edition as a standalone APK | Accepted |
 | [0011](./0011-macos-linux-guest.md) | Host the Linux edition in a macOS virtual machine | Accepted |
 | [0012](./0012-package-operation-scope.md) | Bind package grant signatures to permitted operations | Accepted |
+| [0013](./0013-unrated-denials.md) | Preserve explicitly unrated authorization denials | Accepted |

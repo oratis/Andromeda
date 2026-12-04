@@ -387,7 +387,7 @@ pub struct ExecConstraints {
 pub struct Decision {
     pub call: CallId,
     pub effect: Effect,
-    pub risk: RiskLevel,               // 各动作中的最高等级
+    pub risk: Option<RiskLevel>,       // 已评级动作的最高等级；未评级的拒绝显式写 null
     pub reasons: Vec<Reason>,          // 拒绝或需确认时必填；放行时可空
     pub approval: Option<ApprovalId>,  // 仅 effect = Ask
     pub constraints: Option<ExecConstraints>, // 仅 effect = Allow 且含 Execute
@@ -399,11 +399,14 @@ pub struct Decision {
 原因码是稳定的字符串，**注册表以 [T02 §4.8](./T02-policy.md) 为准**（含会话类的 `session_closed`、
 确认类的 `too_many_pending` 等由 T03、T04 提出、登记在那里的码）。
 
-`CallRequest` 的两条不变量：
+`CallRequest` 的验证与不变量：
 
+- 请求解码时检查字段、类型、枚举、工具名、摘要和摘要散列。按 [T03 §4.8](./T03-runtime-storage.md)，未知字段或错误 JSON 形状返回 400。授权入口随后调用 `CallRequest::validate_actions()`，以结构化拒绝记录动作数量或动作值的不变量错误。单独解码 `Action` 时仍即时检查其全部不变量。
 - 一次调用至多含一个 `Execute`（`Decision.constraints` 因此是单值）；违反时 T02 以 `unsupported_call_shape` 拒绝。
 - 动作由哪条通道执行（harness 进程内、执行器、模型网关、能力仓、确认代理）**不由请求声明**，
   而是按动作种类推断，推断表见 [T02 §4.7](./T02-policy.md) 的 `channel_attestation`。
+
+`risk` 是必填 JSON 字段。Allow、Ask 以及已评级的 Deny 写实际等级。遇到 Ring 0 的调用（含混合动作），或在评级前拒绝的空调用等形状错误，整个 Deny 写 `"risk": null`。持久化、重放、审计及界面均保留该值。见 [ADR 0013](../../adr/0013-unrated-denials.md)。
 
 `CallRequest` 是 harness 的**声明**，不是事实。对会经过执行器的动作，执行器在真正运行前要核对实际参数与
 已授权的 `Action` 一致（T06）；对 harness 进程内完成的动作（如 LISA 自己写文件），内核无法强制，

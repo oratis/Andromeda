@@ -15,7 +15,7 @@ pub const MAX_ARGV_BYTES: usize = 128 * 1024;
 // Share one set of fields between the public enum and Serde's checked decoder.
 // The empty object on input keeps Reason strict, like every data-bearing action.
 macro_rules! action_types {
-    ($( $kind:ident { $( $field:ident: $ty:ty ),* } ),+ $(,)?) => {
+    ($( $kind:ident { $( $(#[$field_meta:meta])* $field:ident: $ty:ty ),* } ),+ $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
         #[serde(tag = "kind", rename_all = "snake_case")]
         pub enum Action {
@@ -23,14 +23,15 @@ macro_rules! action_types {
             $( $kind { $( $field: $ty ),* } ),+
         }
 
+        #[derive(Deserialize)]
+        #[serde(remote = "Action", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum WireAction {
+            Reason {},
+            $( $kind { $( $(#[$field_meta])* $field: $ty ),* } ),+
+        }
+
         impl<'de> Deserialize<'de> for Action {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                #[derive(Deserialize)]
-                #[serde(remote = "Action", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-                enum WireAction {
-                    Reason {},
-                    $( $kind { $( $field: $ty ),* } ),+
-                }
                 let action = WireAction::deserialize(deserializer)?;
                 action.validate().map_err(de::Error::custom)?;
                 Ok(action)
@@ -48,8 +49,10 @@ action_types! {
     DeleteFile { path: PathBuf },
     ParseUntrustedContent { path: PathBuf },
     Execute {
-        program: String, args: Vec<String>, cwd: PathBuf, env: EnvPolicy,
-        network: NetworkNeed, write_roots: Vec<PathBuf>, limits: ExecLimits
+        program: String, args: Vec<String>, cwd: PathBuf,
+        #[serde(deserialize_with = "WireEnvPolicy::deserialize")] env: EnvPolicy,
+        network: NetworkNeed, write_roots: Vec<PathBuf>,
+        #[serde(deserialize_with = "crate::encoding::object")] limits: ExecLimits
     },
     NetworkRequest { host: String, port: Option<u16> },
     ModelCall { provider: ProviderId, model: String, purpose: ModelPurpose },
@@ -59,23 +62,42 @@ action_types! {
     ExternalCall { service: String, operation: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum EnvPolicy {
-    #[serde(deserialize_with = "empty_variant")]
-    Minimal,
-    Explicit {
-        #[serde(deserialize_with = "deserialize_env_vars")]
-        vars: BTreeMap<String, String>,
-    },
+// The HTTP authorizer needs a syntactically valid proposal even when a value
+// violates policy. The standalone Action decoder still checks every invariant.
+pub(crate) fn proposed_actions<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Action>, D::Error> {
+    #[derive(Deserialize)]
+    struct Proposal(#[serde(deserialize_with = "WireAction::deserialize")] Action);
+    Ok(Vec::<Proposal>::deserialize(d)?
+        .into_iter()
+        .map(|p| p.0)
+        .collect())
 }
 
-// Serde otherwise ignores extra fields on an internally tagged unit variant.
-fn empty_variant<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
-    Empty::deserialize(deserializer).map(|_| ())
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum EnvPolicy {
+    Minimal,
+    Explicit { vars: BTreeMap<String, String> },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "EnvPolicy",
+    tag = "mode",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum WireEnvPolicy {
+    Minimal {},
+    Explicit { vars: BTreeMap<String, String> },
+}
+
+impl<'de> Deserialize<'de> for EnvPolicy {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let policy = WireEnvPolicy::deserialize(d)?;
+        policy.validate().map_err(de::Error::custom)?;
+        Ok(policy)
+    }
 }
 
 crate::encoding::string_enum! {
@@ -235,14 +257,6 @@ fn validate_env_vars(vars: &BTreeMap<String, String>) -> Result<(), InvalidActio
     Ok(())
 }
 
-fn deserialize_env_vars<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, String>, D::Error> {
-    let vars = BTreeMap::deserialize(deserializer)?;
-    validate_env_vars(&vars).map_err(de::Error::custom)?;
-    Ok(vars)
-}
-
 impl EnvPolicy {
     /// # Errors
     /// Rejects entries that cannot be passed through exec or that belong to the supervisor.
@@ -299,10 +313,7 @@ impl Action {
                 Err(InvalidAction::Service)
             }
             Self::HarnessChange { content_digest, .. }
-                if content_digest.len() != 64
-                    || !content_digest
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                if !crate::encoding::is_sha256(content_digest) =>
             {
                 Err(InvalidAction::ContentDigest)
             }
