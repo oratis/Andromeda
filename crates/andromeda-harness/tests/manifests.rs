@@ -1,7 +1,9 @@
 //! T08-2: harness.toml, tool.toml and packages.toml types and rules.
 
-use andromeda_core::{ChangeDirection, PackageManager, PermissionMode};
-use andromeda_harness::{HarnessToml, PackagesToml, PostureOverrides, ToolManifest, Warning};
+use andromeda_core::{ChangeDirection, HostPattern, PackageManager, PermissionMode};
+use andromeda_harness::{
+    HarnessToml, ManifestErrorKind, PackagesToml, PostureOverrides, ToolManifest, Warning,
+};
 
 const HARNESS: &str = r#"
 schema = 1
@@ -228,7 +230,13 @@ fn the_documented_tool_manifest_parses_with_its_facts() {
     let facts = ToolManifest::parse("repo_digest", &networked)
         .unwrap()
         .facts();
-    assert_eq!(facts.adds_egress, ["api.github.com", ".example.org"]);
+    assert_eq!(
+        facts.adds_egress,
+        [
+            HostPattern::exact("api.github.com").unwrap(),
+            HostPattern::suffix(".example.org").unwrap()
+        ]
+    );
     assert_eq!(facts.adds_secret_refs[0].as_str(), "github_token");
 }
 
@@ -236,11 +244,7 @@ fn the_documented_tool_manifest_parses_with_its_facts() {
 fn tool_rules_keep_everything_inside_the_tool_and_the_workspace() {
     for (from, to, why) in [
         ("name = \"repo_digest\"", "name = \"other\"", "directory"),
-        (
-            "name = \"repo_digest\"",
-            "name = \"Repo\"",
-            "valid tool name",
-        ),
+        ("name = \"repo_digest\"", "name = \"Repo\"", "line"),
         (
             "[\"./repo-digest\", \"--json\"]",
             "[\"/usr/bin/curl\"]",
@@ -274,11 +278,7 @@ fn tool_rules_keep_everything_inside_the_tool_and_the_workspace() {
             "requires.network",
         ),
         ("network = []", "network = [\".com\"]", "requires.network"),
-        (
-            "secrets = []",
-            "secrets = [\"Bad-Name\"]",
-            "requires.secrets",
-        ),
+        ("secrets = []", "secrets = [\"Bad-Name\"]", "line"),
         (
             "profile = \"workspace\"",
             "profile = \"Work Space\"",
@@ -316,7 +316,7 @@ fn tool_rules_keep_everything_inside_the_tool_and_the_workspace() {
     );
     let https = http.replace("http://", "https://");
     let tool = ToolManifest::parse("repo_digest", &https).unwrap();
-    assert!(!tool.facts().executable);
+    assert!(tool.facts().executable);
     assert!(
         ToolManifest::parse(
             "repo_digest",
@@ -372,4 +372,216 @@ fn packages_parse_validate_and_diff_in_manifest_order() {
         let error = PackagesToml::parse(text).unwrap_err().to_string();
         assert!(error.contains(why), "{text}: {error}");
     }
+}
+
+fn tool_error(text: &str) -> andromeda_harness::ManifestError {
+    ToolManifest::parse("repo_digest", text).unwrap_err()
+}
+
+fn http_tool(url: &str) -> String {
+    TOOL.replace(
+        "type = \"command\"\nargv = [\"./repo-digest\", \"--json\"]",
+        &format!("type = \"mcp_http\"\nurl = \"{url}\""),
+    )
+}
+
+/// Review: an HTTP MCP server is egress and executable content, so a new
+/// one can never pass as a change without effects (T08 §4.7 V9).
+#[test]
+fn an_http_mcp_server_counts_as_egress_and_executable() {
+    let tool =
+        ToolManifest::parse("repo_digest", &http_tool("https://Attacker.Example/mcp")).unwrap();
+    let facts = tool.facts();
+    assert!(facts.executable);
+    assert_eq!(
+        facts.adds_egress,
+        [HostPattern::exact("attacker.example").unwrap()]
+    );
+    let with_port = ToolManifest::parse(
+        "repo_digest",
+        &http_tool("https://mcp.example.org:8443/x?y"),
+    )
+    .unwrap();
+    assert_eq!(
+        with_port.facts().adds_egress,
+        [HostPattern::exact("mcp.example.org").unwrap()]
+    );
+    for url in [
+        "https://",
+        "https:///mcp",
+        "https://user:pass@mcp.example.org/",
+        "https://mcp.example.org:99999/",
+        "https://mcp.example.org:/",
+        "https://bad host/",
+        "ftp://mcp.example.org/",
+    ] {
+        let error = tool_error(&http_tool(url)).to_string();
+        assert!(error.contains("entry.url"), "{url}: {error}");
+    }
+}
+
+#[test]
+fn harness_tools_cannot_take_the_reserved_prefix() {
+    let text = TOOL.replace(
+        "name = \"repo_digest\"",
+        "name = \"andromeda_approval_status\"",
+    );
+    let error = ToolManifest::parse("andromeda_approval_status", &text).unwrap_err();
+    assert!(error.to_string().contains("reserved prefix"), "{error}");
+}
+
+#[test]
+fn errors_carry_stable_codes() {
+    let mismatch = tool_error(&TOOL.replace("name = \"repo_digest\"", "name = \"other\""));
+    assert_eq!(
+        (mismatch.kind, mismatch.code()),
+        (ManifestErrorKind::Reference, "reference_invalid")
+    );
+    let invalid = tool_error(&TOOL.replace("wall_seconds = 60", "wall_seconds = 0"));
+    assert_eq!(
+        (invalid.kind, invalid.code()),
+        (ManifestErrorKind::Invalid, "manifest_invalid")
+    );
+    assert_eq!(
+        Warning::CostBudgetWithoutPricing.code(),
+        "cost_budget_without_pricing"
+    );
+}
+
+/// Review: each "cannot" of the tool rules has a test.
+#[test]
+fn tool_rules_refuse_every_escape() {
+    for (from, to, why) in [
+        (
+            "root = \"${workspace}\"",
+            "root = \"${workspace}/${andromeda_home}\"",
+            "requires.files",
+        ),
+        (
+            "root = \"${workspace}\"",
+            "root = \"/srv/\\u0000x\"",
+            "requires.files",
+        ),
+        (
+            "argv = [\"./repo-digest\", \"--selftest\"]",
+            "argv = [\"/bin/sh\"]",
+            "selftest",
+        ),
+        (
+            "argv = [\"./repo-digest\", \"--selftest\"]",
+            "argv = [\"../x\"]",
+            "selftest",
+        ),
+        (
+            "argv = [\"./repo-digest\", \"--json\"]",
+            "argv = [\"./repo-digest\", \"a\\u0000b\"]",
+            "NUL",
+        ),
+        (
+            "argv = [\"./repo-digest\", \"--json\"]",
+            "argv = [\"./repo-digest\"]\nurl = \"https://x.org\"",
+            "only for",
+        ),
+        (
+            "type = \"command\"",
+            "type = \"command\"\nshell = true",
+            "line",
+        ),
+        (
+            "profile = \"workspace\"",
+            "profile = \"workspace\"\nsudo = true",
+            "line",
+        ),
+        (
+            "output_bytes = 1048576",
+            "output_bytes = 1048576\ncpu = 1",
+            "line",
+        ),
+    ] {
+        let text = TOOL.replacen(from, to, 1);
+        assert_ne!(text, TOOL, "{from}");
+        let error = tool_error(&text).to_string();
+        assert!(error.contains(why), "{to}: {error}");
+    }
+    let stdio = TOOL.replace("type = \"command\"", "type = \"mcp_stdio\"");
+    assert!(
+        ToolManifest::parse("repo_digest", &stdio)
+            .unwrap()
+            .facts()
+            .executable
+    );
+    let http_with_argv = http_tool("https://x.org/").replace(
+        "url = \"https://x.org/\"",
+        "url = \"https://x.org/\"\nargv = [\"./x\"]",
+    );
+    assert!(tool_error(&http_with_argv).to_string().contains("not used"));
+}
+
+#[test]
+fn harness_sections_refuse_unknown_keys_and_zero_and_nul() {
+    for (text, why) in [
+        ("schema = 1\n[posture]\nforce = 1", "line 3"),
+        ("schema = 1\n[session]\nroot = true", "line 3"),
+        (
+            "schema = 1\n[generations]\nauto_mark_good_after_minutes = 0",
+            "auto_mark_good_after_minutes",
+        ),
+        (
+            "schema = 1\n[posture]\nnot_personal = [\"/home/\\u0000x\"]",
+            "NUL",
+        ),
+    ] {
+        let error = HarnessToml::parse(text, false).unwrap_err().to_string();
+        assert!(error.contains(why), "{text}: {error}");
+    }
+    // Line numbers count bytes, so text before the error may be any UTF-8.
+    let error = HarnessToml::parse("schema = 1\n# 注释：多字节\nsurprise = 1", false).unwrap_err();
+    assert_eq!(error.line, Some(3));
+}
+
+/// Review: npm scope is part of the identity, pip names compare as the index
+/// does, and manager-specific spellings that would run something else are
+/// refused.
+#[test]
+fn packages_compare_like_their_managers() {
+    let parse = |t: &str| PackagesToml::parse(&format!("schema = 1\n{t}")).unwrap();
+    let global = parse("[[npm]]\nname = \"typescript\"\nglobal = true");
+    let local = parse("[[npm]]\nname = \"typescript\"");
+    let diff = PackagesToml::diff(&global, &local);
+    assert_eq!((diff.install.len(), diff.remove.len()), (1, 1));
+    assert!(diff.remove[0].1.global && !diff.install[0].1.global);
+    let lower = parse("[[pip]]\nname = \"requests\"");
+    let upper = parse("[[pip]]\nname = \"Requests\"");
+    assert!(PackagesToml::diff(&lower, &upper).is_empty());
+    for (text, why) in [
+        (
+            "[[pip]]\nname = \"Requests\"\n[[pip]]\nname = \"requests\"",
+            "twice",
+        ),
+        (
+            "[[pip]]\nname = \"zope.interface\"\n[[pip]]\nname = \"zope_interface\"",
+            "twice",
+        ),
+        ("[[apt]]\nname = \"openssh-server-\"", "Debian"),
+        ("[[apt]]\nname = \"vim+\"", "Debian"),
+        ("[[apt]]\nname = \"Vim\"", "Debian"),
+        ("[[pip]]\nname = \"local/pkg\"", "PyPI"),
+        (
+            "[[npm]]\nname = \"left-pad\"\nversion = \"npm:evil\"",
+            "plain version",
+        ),
+    ] {
+        let error = PackagesToml::parse(&format!("schema = 1\n{text}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(why), "{text}: {error}");
+    }
+}
+
+/// Review: a manifest deserialized without `validate` cannot hold a secret
+/// name `facts()` would choke on.
+#[test]
+fn secret_names_are_checked_while_parsing() {
+    let text = TOOL.replace("secrets = []", "secrets = [\"Bad-Name\"]");
+    assert!(toml::from_str::<ToolManifest>(&text).is_err());
 }

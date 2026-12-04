@@ -5,7 +5,7 @@
 
 pub mod manifest;
 
-pub use manifest::ManifestError;
 pub use manifest::harness::{BudgetWindow, Budgets, HarnessToml, PostureOverrides, Warning};
 pub use manifest::packages::{PackageDiff, PackageEntry, PackagesToml};
-pub use manifest::tool::{ToolFacts, ToolManifest};
+pub use manifest::tool::{RESERVED_PREFIX, ToolFacts, ToolManifest};
+pub use manifest::{ManifestError, ManifestErrorKind};

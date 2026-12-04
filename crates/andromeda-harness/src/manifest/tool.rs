@@ -9,6 +9,9 @@ use super::{ManifestError, parse, relative_inside, schema_one};
 /// The only variable a tool may use in a file root.
 pub const WORKSPACE_VAR: &str = "${workspace}";
 
+/// Names T09's static MCP tools use; harness tools may not shadow them (T09 §4.6).
+pub const RESERVED_PREFIX: &str = "andromeda_";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryType {
@@ -54,7 +57,9 @@ pub struct Requires {
     pub files: Vec<FileNeed>,
     /// Host names; a leading dot means "any subdomain of".
     pub network: Vec<String>,
-    pub secrets: Vec<String>,
+    /// Checked while parsing, so a manifest that skipped `validate` still
+    /// cannot hold a bad name.
+    pub secrets: Vec<SecretName>,
     /// Sandbox profile (T06); `None` takes `[exec] default_profile` (T02 §4.7).
     pub profile: Option<String>,
 }
@@ -78,7 +83,7 @@ pub struct Selftest {
 #[serde(deny_unknown_fields)]
 pub struct ToolManifest {
     pub schema: u32,
-    pub name: String,
+    pub name: ItemName,
     pub description: String,
     #[serde(default = "yes")]
     pub expose_to_harness: bool,
@@ -104,14 +109,57 @@ fn valid_profile(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// What a tool adds, as T08's classification table needs it (T01 §4.12).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The host of an `https://` URL: no user information, an optional
+/// numeric port, a host name or IP address that [`HostPattern::exact`]
+/// accepts.
+fn https_host(url: &str) -> Option<HostPattern> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') || authority.contains('\0') {
+        return None;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port))
+            if !host.contains(':') && !port.is_empty() && port.parse::<u16>().is_ok() =>
+        {
+            host
+        }
+        Some(_) => return None,
+        None => authority,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    HostPattern::exact(host).ok()
+}
+
+fn host_pattern(host: &str) -> Option<HostPattern> {
+    if host.starts_with('.') {
+        HostPattern::suffix(host).ok()
+    } else {
+        HostPattern::exact(host).ok()
+    }
+}
+
+/// Everything about a tool T08's classification (T08 §4.7, T01 §4.12) and
+/// the change diff (T08-6) need, normalized. T08-6 compares the facts of the
+/// old and new manifest; these describe one manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolFacts {
+    /// Runs or reaches code: a local program (command, MCP stdio), a
+    /// remote MCP server, or a self-test. Every tool entry counts, so any
+    /// change to a tool is at least an executable-content change.
     pub executable: bool,
-    pub adds_egress: Vec<String>,
+    /// Every host the tool reaches, including the `mcp_http` server.
+    pub adds_egress: Vec<HostPattern>,
     pub adds_secret_refs: Vec<SecretName>,
     /// Files inside the tool directory the manifest points at.
     pub referenced_files: Vec<String>,
+    pub files: Vec<FileNeed>,
+    pub profile: Option<String>,
+    pub limits: ToolLimits,
+    pub taint_output: Option<TaintKind>,
+    pub selftest: Option<Selftest>,
 }
 
 impl ToolManifest {
@@ -133,9 +181,18 @@ impl ToolManifest {
         let file = format!("tools/{dir_name}/tool.toml");
         let err = |m: String| ManifestError::new(&file, m);
         schema_one(&file, self.schema)?;
-        if self.name.parse::<ItemName>().is_err() || self.name != dir_name {
+        if self.name.as_str() != dir_name {
+            return Err(ManifestError::reference(
+                &file,
+                format!(
+                    "name \"{}\" must equal its directory \"{dir_name}\"",
+                    self.name
+                ),
+            ));
+        }
+        if self.name.as_str().starts_with(RESERVED_PREFIX) {
             return Err(err(format!(
-                "name \"{}\" must be a valid tool name equal to its directory \"{dir_name}\"",
+                "name \"{}\" uses the reserved prefix \"{RESERVED_PREFIX}\" (T09's tools)",
                 self.name
             )));
         }
@@ -160,8 +217,10 @@ impl ToolManifest {
                 let Some(url) = &self.entry.url else {
                     return Err(err("entry.url is required for type = \"mcp_http\"".into()));
                 };
-                if !url.starts_with("https://") {
-                    return Err(err(format!("entry.url \"{url}\" must use https")));
+                if https_host(url).is_none() {
+                    return Err(err(format!(
+                        "entry.url \"{url}\" must use https with a host name and no user information"
+                    )));
                 }
                 if !self.entry.argv.is_empty() {
                     return Err(err("entry.argv is not used with type = \"mcp_http\"".into()));
@@ -186,43 +245,34 @@ impl ToolManifest {
             )));
         }
         for need in &self.requires.files {
-            let rest = need.root.strip_prefix(WORKSPACE_VAR);
-            let ok = match rest {
-                Some("") => true,
-                Some(tail) => tail.starts_with('/') && relative_inside(&tail[1..]),
-                None => {
-                    !need.root.contains("${")
-                        && std::path::Path::new(&need.root).is_absolute()
-                        && !need.root.split('/').any(|c| c == ".." || c == ".")
-                }
-            };
+            let root = &need.root;
+            let ok = !root.contains('\0')
+                && match root.strip_prefix(WORKSPACE_VAR) {
+                    Some("") => true,
+                    // `${workspace}` is the only variable, and only at the start.
+                    Some(tail) => {
+                        tail.starts_with('/') && !tail.contains("${") && relative_inside(&tail[1..])
+                    }
+                    None => {
+                        !root.contains("${")
+                            && std::path::Path::new(root).is_absolute()
+                            && !root.split('/').any(|c| c == ".." || c == ".")
+                    }
+                };
             if !ok {
                 return Err(err(format!(
-                    "requires.files root \"{}\" must be absolute or start with {WORKSPACE_VAR}, without \"..\"",
-                    need.root
+                    "requires.files root \"{root}\" must be absolute or start with {WORKSPACE_VAR}, without \"..\" or other variables"
                 )));
             }
         }
-        for host in &self.requires.network {
-            let pattern = if host.starts_with('.') {
-                HostPattern::suffix(host)
-            } else {
-                HostPattern::exact(host)
-            };
-            if pattern.is_err() {
-                return Err(err(format!(
-                    "requires.network \"{host}\" is not a host name"
-                )));
-            }
-        }
-        if let Some(secret) = self
+        if let Some(host) = self
             .requires
-            .secrets
+            .network
             .iter()
-            .find(|s| s.parse::<SecretName>().is_err())
+            .find(|h| host_pattern(h).is_none())
         {
             return Err(err(format!(
-                "requires.secrets \"{secret}\" is not a secret name"
+                "requires.network \"{host}\" is not a host name"
             )));
         }
         if let Some(profile) = &self.requires.profile
@@ -250,10 +300,9 @@ impl ToolManifest {
         Ok(())
     }
 
-    /// Classification facts of this manifest (T08 §4.7, T01 §4.12).
-    ///
-    /// # Panics
-    /// Never on a manifest that passed [`ToolManifest::validate`].
+    /// Classification facts of this manifest (T08 §4.7, T01 §4.12). Hosts
+    /// that do not parse (a manifest that skipped `validate`) are left out
+    /// of `adds_egress` but still make the tool executable.
     #[must_use]
     pub fn facts(&self) -> ToolFacts {
         let mut referenced: Vec<String> = Vec::new();
@@ -270,16 +319,25 @@ impl ToolManifest {
         }
         referenced.sort();
         referenced.dedup();
+        let mut egress: Vec<HostPattern> = self
+            .requires
+            .network
+            .iter()
+            .filter_map(|h| host_pattern(h))
+            .collect();
+        if let Some(server) = self.entry.url.as_deref().and_then(https_host) {
+            egress.push(server);
+        }
         ToolFacts {
-            executable: matches!(self.entry.kind, EntryType::Command | EntryType::McpStdio),
-            adds_egress: self.requires.network.clone(),
-            adds_secret_refs: self
-                .requires
-                .secrets
-                .iter()
-                .map(|s| s.parse().expect("validated secret name"))
-                .collect(),
+            executable: true,
+            adds_egress: egress,
+            adds_secret_refs: self.requires.secrets.clone(),
             referenced_files: referenced,
+            files: self.requires.files.clone(),
+            profile: self.requires.profile.clone(),
+            limits: self.limits.clone(),
+            taint_output: self.taint_output,
+            selftest: self.selftest.clone(),
         }
     }
 }

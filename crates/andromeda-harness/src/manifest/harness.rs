@@ -166,6 +166,16 @@ pub enum Warning {
     CostBudgetWithoutPricing,
 }
 
+impl Warning {
+    /// The stable finding code for the change preview (T08 §4.5).
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CostBudgetWithoutPricing => "cost_budget_without_pricing",
+        }
+    }
+}
+
 impl HarnessToml {
     /// Parse and validate.
     ///
@@ -194,6 +204,10 @@ impl HarnessToml {
             ("loop.max_iterations", self.loop_.max_iterations),
             ("generations.keep", self.generations.keep),
             ("generations.keep_days", self.generations.keep_days),
+            (
+                "generations.auto_mark_good_after_minutes",
+                self.generations.auto_mark_good_after_minutes,
+            ),
             (
                 "drift.scan_interval_seconds",
                 self.drift.scan_interval_seconds,
@@ -245,11 +259,12 @@ impl HarnessToml {
         }
         if let Some(p) = self.posture.not_personal.iter().find(|p| {
             !p.is_absolute()
+                || p.as_os_str().as_encoded_bytes().contains(&0)
                 || p.components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
         }) {
             return Err(err(format!(
-                "posture.not_personal: \"{}\" must be an absolute path without \"..\"",
+                "posture.not_personal: \"{}\" must be an absolute path without \"..\" or NUL",
                 p.display()
             )));
         }

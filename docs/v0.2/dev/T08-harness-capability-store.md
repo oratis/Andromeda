@@ -183,17 +183,24 @@ global = true
 #### 现状（T08-2）
 
 新 crate [`andromeda-harness`](../../../crates/andromeda-harness)，清单类型在 [`src/manifest/`](../../../crates/andromeda-harness/src/manifest)，测试在 [`tests/manifests.rs`](../../../crates/andromeda-harness/tests/manifests.rs)。
-全部表 `deny_unknown_fields`，语法与未知键的错误带行号；解析后再跑语义规则，规则错误点名键。
+全部表 `deny_unknown_fields`，语法与未知键的错误带行号；解析后再跑语义规则，规则错误点名键。`ManifestError::code()` 给出稳定的结论码：
+工具名与目录不符为 `reference_invalid`（§4.7 V6），其余为 `manifest_invalid`（V5）；警告也有码（`Warning::code()`）。
 
 - **`harness.toml`**：除上面的段外，还解析 F05 §3.2 的 `[budget]`（`daily`、`monthly`、`origin_daily.<来源>`、`unattributed_daily`，每段只允许 `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`；
   来源只能是 `interactive`、`task`、`channel`、`heartbeat`、`subagent`；0 表示该维度完全禁止）与 T07 §4.7 的 `[posture]`（`force_kind` 只能是 `""` 或 `"personal"`，`not_personal` 是绝对路径，`assume_boundary` 只能是 `""`、`"container"`、`"vm"`）。
-  每段都有出厂默认值（只写 `schema = 1` 也合法）；各计数与超时必须为正，LISA 健康检查超时不能超过验证总超时。设了 `cost_usd_micros` 而价格表未启用时返回警告 `cost_budget_without_pricing`，不拒绝。
+  每段都有出厂默认值（只写 `schema = 1` 也合法）；各计数与超时必须为正（含 `generations.auto_mark_good_after_minutes`），`not_personal` 不得含 NUL，LISA 健康检查超时不能超过验证总超时。设了 `cost_usd_micros` 而价格表未启用时返回警告 `cost_budget_without_pricing`，不拒绝。
   `PostureOverrides::direction(old, new)` 按 T07 §4.7 给出方向（`force_kind` 置为 `personal` = 收紧；增加 `not_personal`、设 `assume_boundary` = 放宽；混合改动按放宽），供 T07-8 与 T08-6 使用。
-- **`tool.toml`**：`name` 是 `ItemName` 且等于目录名；`command`、`mcp_stdio` 的 `argv[0]`、`input.schema`、`selftest.argv[0]` 必须是工具目录内的相对路径（不得为绝对路径、不得含 `..`）；
-  `mcp_http` 只接受 `https` 地址且不带 `argv`；`requires.files` 的根是绝对路径或以 `${workspace}` 开头（唯一允许的变量，后面不能有 `..`）；`requires.network` 的每项能构成精确或后缀主机模式；
-  `requires.secrets` 是 `SecretName`；`profile` 是合法档位名；限额为正。`facts()` 给出归类需要的事实：是否可执行、`adds_egress`、`adds_secret_refs`、清单引用的工具目录内文件（文件是否存在由 T08-5 对照变更内容与当前代际检查）。
-- **`packages.toml`**：表名为 `apt`、`pkg`、`npm`、`pip`、`cargo`（`other` 不能声明）；包名用 T01 的规则；`version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符；`global` 只用于 npm；同一管理器下同名包只能声明一次。
-  `PackagesToml::diff(old, new)` 给出新增或改了版本、`global` 的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行。
+- **`tool.toml`**：`name` 是 `ItemName`（解析时即检查）、等于目录名，且不得以 `andromeda_` 开头（T09 静态工具的保留前缀，T09 §4.6、§10 第 3 条）；
+  `command`、`mcp_stdio` 的 `argv[0]`、`input.schema`、`selftest.argv[0]` 必须是工具目录内的相对路径（不得为绝对路径、不得含 `..`）；参数不得含 NUL；
+  `mcp_http` 的地址必须是 `https://<主机>[:<端口>]/…`，不带用户信息，主机须通过 `HostPattern::exact`，且不带 `argv`；`requires.files` 的根是绝对路径或以 `${workspace}` 开头（唯一允许的变量，只能在开头，后面不能有 `..`、其他变量或 NUL）；
+  `requires.network` 的每项能构成精确或后缀主机模式；`requires.secrets` 是 `SecretName`（解析时即检查）；`profile` 是合法档位名；限额为正。
+  `facts()` 给出归类与变更比较需要的事实：`executable` 对每个工具都为真（本地程序、远端 MCP 服务器与自检都是可执行内容，所以改任何工具都至少是可执行内容的变更，§4.7 V9）；
+  `adds_egress` 是归一化的全部主机模式，含 `mcp_http` 的服务器；另有 `adds_secret_refs`、清单引用的工具目录内文件（是否存在由 T08-5 检查）、`files`、`profile`、`limits`、`taint_output`、`selftest`，由 T08-6 对新旧两份做比较。
+  档位名是否属于 harness 可用的档位（例如不得是 `service-lisa`、`package-install`）留给 T08-6 对照 T06 的档位表。
+- **`packages.toml`**：表名为 `apt`、`pkg`、`npm`、`pip`、`cargo`（`other` 不能声明）；包名用 T01 的规则，另加各管理器会另作解释的写法：apt 包名只能是小写字母、数字与 `+-.` 且不得以 `-`、`+` 结尾（apt 会当成删除或安装）；
+  pip 包名不得含 `/`、`@`（会被当成路径或直接引用）；npm 的 `version` 不得含 `:`（`npm:别名`、`file:..` 会装别的东西）。`version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符；`global` 只用于 npm。
+  一个安装的身份是“管理器 + 按该管理器比较的名字（pip 按 PEP 503 归一，其余不分大小写）+ npm 的 `global`”，同一身份只能声明一次。
+  `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
 
 ### 4.4 磁盘布局
 

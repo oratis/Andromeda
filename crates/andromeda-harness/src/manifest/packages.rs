@@ -1,6 +1,8 @@
 //! `harness/packages.toml` (T08 §4.3): the declared system package set.
 //! A change only runs the difference, in manifest order.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use andromeda_core::PackageManager;
 use serde::Deserialize;
 
@@ -56,6 +58,55 @@ fn valid_version(version: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+._:~-".contains(&b))
 }
 
+/// What the T01 rule lets through but a manager would read as something
+/// else, so the preview would not show what runs.
+fn manager_rule(manager: PackageManager, e: &PackageEntry) -> Option<&'static str> {
+    let name = e.name.as_str();
+    match manager {
+        // apt reads a trailing `-` as "remove" and `+` as "install"; Debian
+        // names are lowercase letters, digits, `+`, `-` and `.`.
+        PackageManager::Apt
+            if name.ends_with(['-', '+'])
+                || !name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b)
+                }) =>
+        {
+            Some("is not a Debian package name")
+        }
+        // pip reads a name with `/` as a path and `@` as a direct reference.
+        PackageManager::Pip if name.contains(['/', '@']) => Some("is not a PyPI project name"),
+        // npm versions like `npm:other` or `file:..` install something else.
+        PackageManager::Npm if e.version.as_deref().is_some_and(|v| v.contains(':')) => {
+            Some("version must be a plain version, not an alias or a location")
+        }
+        _ => None,
+    }
+}
+
+/// The identity of an installation: the manager, the name as the manager
+/// compares it (PEP 503 for pip, case-insensitive elsewhere) and, for npm,
+/// whether it is global.
+fn identity(manager: PackageManager, e: &PackageEntry) -> (u8, String, bool) {
+    let name = if manager == PackageManager::Pip {
+        let mut out = String::new();
+        for part in e
+            .name
+            .to_ascii_lowercase()
+            .split(['-', '_', '.'])
+            .filter(|p| !p.is_empty())
+        {
+            if !out.is_empty() {
+                out.push('-');
+            }
+            out.push_str(part);
+        }
+        out
+    } else {
+        e.name.to_ascii_lowercase()
+    };
+    (manager as u8, name, e.global)
+}
+
 /// One declared package with its manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared<'a> {
@@ -107,7 +158,7 @@ impl PackagesToml {
     /// The first violated rule.
     pub fn validate(&self) -> Result<(), ManifestError> {
         schema_one(FILE, self.schema)?;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for d in self.entries() {
             let manager = serde_json::to_value(d.manager)
                 .ok()
@@ -134,7 +185,13 @@ impl PackagesToml {
                     format!("[[{manager}]] {}: global is only for npm", e.name),
                 ));
             }
-            if !seen.insert((manager.clone(), e.name.clone())) {
+            if let Some(why) = manager_rule(d.manager, e) {
+                return Err(ManifestError::new(
+                    FILE,
+                    format!("[[{manager}]] \"{}\" {why}", e.name),
+                ));
+            }
+            if !seen.insert(identity(d.manager, e)) {
                 return Err(ManifestError::new(
                     FILE,
                     format!("[[{manager}]] {} is declared twice", e.name),
@@ -144,23 +201,26 @@ impl PackagesToml {
         Ok(())
     }
 
-    /// The installs and removals that turn `old` into `new`.
+    /// The installs and removals that turn `old` into `new`. An entry is
+    /// identified by manager, normalized name and (npm) scope, so moving a
+    /// package between global and local removes one installation and adds
+    /// the other, and respelling a pip name changes nothing.
     #[must_use]
     pub fn diff(old: &Self, new: &Self) -> PackageDiff {
-        let key = |d: &Declared<'_>| (d.manager as u8, d.entry.name.clone());
-        let old_entries: Vec<_> = old.entries().collect();
-        let new_entries: Vec<_> = new.entries().collect();
+        let key = |d: &Declared<'_>| identity(d.manager, d.entry);
+        let old_entries: BTreeMap<_, _> = old.entries().map(|d| (key(&d), d)).collect();
+        let new_keys: BTreeSet<_> = new.entries().map(|d| key(&d)).collect();
         let mut diff = PackageDiff::default();
-        for n in &new_entries {
+        for n in new.entries() {
             let unchanged = old_entries
-                .iter()
-                .any(|o| key(o) == key(n) && o.entry == n.entry);
+                .get(&key(&n))
+                .is_some_and(|o| o.entry.version == n.entry.version);
             if !unchanged {
                 diff.install.push((n.manager, n.entry.clone()));
             }
         }
-        for o in &old_entries {
-            if !new_entries.iter().any(|n| key(n) == key(o)) {
+        for o in old.entries() {
+            if !new_keys.contains(&key(&o)) {
                 diff.remove.push((o.manager, o.entry.clone()));
             }
         }
