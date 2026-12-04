@@ -5,8 +5,8 @@ use super::schema::{
 use super::{Compiled, PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
 use crate::paths::path_starts_with;
 use andromeda_core::{
-    ConfirmationPolicy, HostPattern, PackageManager, PermissionMode, PostureKind, Principal,
-    Resource, Ring, encoding,
+    ConfirmationPolicy, HostPattern, PackageManager, PostureKind, Principal, Resource, Ring,
+    encoding,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,14 +137,7 @@ fn cap_ring(ring: Ring, ceiling: Ring) -> Result<Ring, String> {
         ring
     })
 }
-fn clamp_mode(mode: PermissionMode, cap: PermissionMode) -> PermissionMode {
-    use PermissionMode::{AskMutating, Auto, ReadOnly};
-    match (mode, cap) {
-        (ReadOnly, _) | (_, ReadOnly) => ReadOnly,
-        (AskMutating, _) | (_, AskMutating) => AskMutating,
-        _ => Auto,
-    }
-}
+
 fn valid_generation_resource(resource: &Resource) -> Result<(), String> {
     if matches!(
         resource,
@@ -342,13 +335,10 @@ impl Compiler {
             }
             t.ttl_seconds = t.ttl_seconds.min(self.policy.ceiling.envelope_ttl_seconds);
             let max = &self.policy.ceiling.loosest_mode;
-            t.mode = clamp_mode(
-                t.mode,
-                match t.posture {
-                    PostureKind::Disposable => max.disposable,
-                    PostureKind::Personal => max.personal,
-                },
-            );
+            t.mode = t.mode.stricter(match t.posture {
+                PostureKind::Disposable => max.disposable,
+                PostureKind::Personal => max.personal,
+            });
             for key in &t.grants {
                 if DERIVED.contains(&key.as_str()) {
                     continue;
