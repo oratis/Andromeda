@@ -1,472 +1,407 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
-use std::str::FromStr;
+//! Typed actions requested by a schema v2 harness. Validation performs no I/O.
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
-use uuid::Uuid;
 
-use crate::{CapabilityId, Intent, IsolationLevel, TaskId};
+use crate::{ChangeClassification, ChangeId, ProviderId, Ring, RiskLevel, normalized_absolute};
 
-/// Stable identifier for one action inside a task plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ActionId(Uuid);
+/// Byte budget shared by the executable name and arguments (including NUL terminators).
+pub const MAX_ARGV_BYTES: usize = 128 * 1024;
 
-impl ActionId {
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-}
-
-impl Default for ActionId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for ActionId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl FromStr for ActionId {
-    type Err = uuid::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Uuid::parse_str(value).map(Self)
-    }
-}
-
-/// Deterministic operation classes understood by the host runtime.
-///
-/// The meaning of [`ActionSpec::target`] depends on the kind:
-///
-/// - File kinds (`Inspect`, `ReadFile`, `WriteFile`, `CreateDirectory`,
-///   `MoveFile`, `DeleteFile`, `ParseUntrustedContent`): an absolute path.
-/// - `MoveFile`: `target` is the **source** path; the destination path is
-///   stored in `ActionSpec::arguments` under
-///   [`ActionSpec::MOVE_DESTINATION_ARGUMENT`]. Policy checks write coverage
-///   and deny rules on both endpoints.
-/// - `NetworkRequest`: `host` or `host:port` (a bare hostname or IPv4
-///   address, optionally followed by a decimal port; bracketless IPv6
-///   literals are not supported by this textual form).
-/// - `SystemChange`: the system setting key.
-/// - `ExternalCall`: `service:operation`, split at the **first** `':'`;
-///   service names must not contain `':'`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionKind {
-    Reason,
-    Inspect,
-    ReadFile,
-    WriteFile,
-    CreateDirectory,
-    MoveFile,
-    DeleteFile,
-    ParseUntrustedContent,
-    NetworkRequest,
-    SystemChange,
-    ExternalCall,
-}
-
-/// Risk levels defined by the Andromeda product threat model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskLevel {
-    /// No tool use or external data.
-    L0Reasoning,
-    /// Normal task sandbox with scoped capabilities.
-    L1Sandboxed,
-    /// Strong isolation for unknown content or executable inputs.
-    L2StrongIsolation,
-    /// A real external side effect performed through a host broker.
-    L3ExternalSideEffect,
-}
-
-impl RiskLevel {
-    #[must_use]
-    pub const fn minimum_isolation(self) -> IsolationLevel {
-        match self {
-            Self::L0Reasoning => IsolationLevel::None,
-            Self::L1Sandboxed => IsolationLevel::Sandbox,
-            Self::L2StrongIsolation => IsolationLevel::MicroVm,
-            Self::L3ExternalSideEffect => IsolationLevel::Brokered,
+// Share one set of fields between the public enum and Serde's checked decoder.
+// The empty object on input keeps Reason strict, like every data-bearing action.
+macro_rules! action_types {
+    ($( $kind:ident { $( $(#[$field_meta:meta])* $field:ident: $ty:ty ),* } ),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        pub enum Action {
+            Reason,
+            $( $kind { $( $field: $ty ),* } ),+
         }
-    }
-}
 
-impl ActionKind {
-    /// Lowest risk level an action of this kind may declare.
-    #[must_use]
-    pub const fn minimum_risk(&self) -> RiskLevel {
-        match self {
-            Self::Reason => RiskLevel::L0Reasoning,
-            Self::Inspect
-            | Self::ReadFile
-            | Self::WriteFile
-            | Self::CreateDirectory
-            | Self::MoveFile
-            | Self::DeleteFile => RiskLevel::L1Sandboxed,
-            Self::ParseUntrustedContent => RiskLevel::L2StrongIsolation,
-            Self::NetworkRequest | Self::SystemChange | Self::ExternalCall => {
-                RiskLevel::L3ExternalSideEffect
+        #[derive(Deserialize)]
+        #[serde(remote = "Action", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum WireAction {
+            Reason {},
+            $( $kind { $( $(#[$field_meta])* $field: $ty ),* } ),+
+        }
+
+        impl<'de> Deserialize<'de> for Action {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let action = WireAction::deserialize(deserializer)?;
+                action.validate().map_err(de::Error::custom)?;
+                Ok(action)
             }
         }
-    }
+    };
 }
 
-/// How the runtime can recover after an action has completed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoverySemantics {
-    Rollback,
-    Compensate,
-    RotateSecret,
-    None,
-}
-
-/// One typed action proposed as part of a task.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ActionSpec {
-    pub id: ActionId,
-    pub name: String,
-    pub kind: ActionKind,
-    pub target: String,
-    #[serde(default)]
-    pub arguments: BTreeMap<String, String>,
-    #[serde(default)]
-    pub depends_on: Vec<ActionId>,
-    #[serde(default)]
-    pub required_capabilities: Vec<CapabilityId>,
-    pub risk: RiskLevel,
-    pub recovery: RecoverySemantics,
-}
-
-impl ActionSpec {
-    /// Key in [`ActionSpec::arguments`] holding the destination path of a
-    /// [`ActionKind::MoveFile`] action (`target` holds the source path).
-    pub const MOVE_DESTINATION_ARGUMENT: &'static str = "destination";
-
-    #[must_use]
-    pub fn has_valid_risk(&self) -> bool {
-        self.risk >= self.kind.minimum_risk()
-    }
-}
-
-/// A versioned, serializable plan. Plans contain no credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ActionPlan {
-    pub schema_version: u32,
-    pub task_id: TaskId,
-    pub intent: Intent,
-    pub actions: Vec<ActionSpec>,
-}
-
-/// Structural problems detected by [`ActionPlan::validate`].
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum PlanValidationError {
-    #[error("duplicate action id {0}")]
-    DuplicateActionId(ActionId),
-    #[error("action {action} depends on unknown action {dependency}")]
-    UnknownDependency {
-        action: ActionId,
-        dependency: ActionId,
+action_types! {
+    Inspect { path: PathBuf },
+    ReadFile { path: PathBuf },
+    WriteFile { path: PathBuf },
+    CreateDirectory { path: PathBuf },
+    MoveFile { source: PathBuf, destination: PathBuf },
+    DeleteFile { path: PathBuf },
+    ParseUntrustedContent { path: PathBuf },
+    Execute {
+        program: String, args: Vec<String>, cwd: PathBuf,
+        #[serde(deserialize_with = "WireEnvPolicy::deserialize")] env: EnvPolicy,
+        network: NetworkNeed, write_roots: Vec<PathBuf>,
+        #[serde(deserialize_with = "crate::encoding::object")] limits: ExecLimits
     },
-    #[error("dependency cycle involving action {0}")]
-    DependencyCycle(ActionId),
+    NetworkRequest { host: String, port: Option<u16> },
+    ModelCall { provider: ProviderId, model: String, purpose: ModelPurpose },
+    SystemChange { key: String },
+    PackageChange { manager: PackageManager, operation: PackageOp, packages: Vec<String> },
+    HarnessChange { change: ChangeId, content_digest: String, classification: ChangeClassification },
+    ExternalCall { service: String, operation: String },
 }
 
-impl ActionPlan {
-    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+// The HTTP authorizer needs a syntactically valid proposal even when a value
+// violates policy. The standalone Action decoder still checks every invariant.
+pub(crate) fn proposed_actions<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Action>, D::Error> {
+    #[derive(Deserialize)]
+    struct Proposal(#[serde(deserialize_with = "WireAction::deserialize")] Action);
+    Ok(Vec::<Proposal>::deserialize(d)?
+        .into_iter()
+        .map(|p| p.0)
+        .collect())
+}
 
-    #[must_use]
-    pub fn new(intent: Intent, actions: Vec<ActionSpec>) -> Self {
-        Self::for_task(TaskId::new(), intent, actions)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum EnvPolicy {
+    Minimal,
+    Explicit { vars: BTreeMap<String, String> },
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "EnvPolicy",
+    tag = "mode",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum WireEnvPolicy {
+    Minimal {},
+    Explicit { vars: BTreeMap<String, String> },
+}
+
+impl<'de> Deserialize<'de> for EnvPolicy {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let policy = WireEnvPolicy::deserialize(d)?;
+        policy.validate().map_err(de::Error::custom)?;
+        Ok(policy)
     }
+}
 
-    /// Builds a plan for an already existing task instead of minting a fresh
-    /// [`TaskId`].
-    #[must_use]
-    pub fn for_task(task_id: TaskId, intent: Intent, actions: Vec<ActionSpec>) -> Self {
-        Self {
-            schema_version: Self::CURRENT_SCHEMA_VERSION,
-            task_id,
-            intent,
-            actions,
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NetworkNeed {
+        None => "none",
+        GatewayOnly => "gateway_only",
+        Allowlist => "allowlist",
+        Full => "full",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecLimits {
+    pub wall_seconds: u32,
+    pub cpu_seconds: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub max_processes: Option<u32>,
+    pub output_bytes: u64,
+}
+
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ModelPurpose {
+        Chat => "chat",
+        Plan => "plan",
+        Execute => "execute",
+        Triage => "triage",
+        Summarize => "summarize",
+        Embed => "embed",
+        Other => "other",
+    }
+}
+
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PackageManager {
+        Apt => "apt",
+        Pkg => "pkg",
+        Npm => "npm",
+        Pip => "pip",
+        Cargo => "cargo",
+        Other => "other",
+    }
+}
+
+crate::encoding::string_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum PackageOp {
+        Install => "install",
+        Remove => "remove",
+        Upgrade => "upgrade",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum InvalidAction {
+    #[error("expected an absolute path within the filesystem root")]
+    Path,
+    #[error("expected a program name or absolute executable path")]
+    Program,
+    #[error("argument contains NUL")]
+    Argument,
+    #[error("program and arguments exceed the 128 KiB limit")]
+    ArgvTooLong,
+    #[error("invalid or reserved environment variable name or value")]
+    Environment,
+    #[error("expected a hostname or IP address without port or path")]
+    Host,
+    #[error("expected one or more valid package names")]
+    Packages,
+    #[error("service names must not contain a colon")]
+    Service,
+    #[error("expected a lowercase SHA-256 content digest")]
+    ContentDigest,
+}
+
+pub(crate) fn check_path(path: &Path) -> Result<(), InvalidAction> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) || normalized_absolute(path).is_none() {
+        return Err(InvalidAction::Path);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
+    if program.is_empty()
+        || program.contains('\0')
+        || (program.contains('/') && check_path(Path::new(program)).is_err())
+    {
+        return Err(InvalidAction::Program);
+    }
+    let mut total = 0_usize;
+    for word in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+        if word.contains('\0') {
+            return Err(InvalidAction::Argument);
+        }
+        total = total.saturating_add(word.len()).saturating_add(1);
+        if total > MAX_ARGV_BYTES {
+            return Err(InvalidAction::ArgvTooLong);
         }
     }
+    Ok(())
+}
 
-    /// Validates plan structure: action ids must be unique, every
-    /// `depends_on` reference must resolve, and the dependency graph must be
-    /// acyclic. Cycle detection uses an iterative Kahn topological sort, so
-    /// adversarially deep plans cannot overflow the stack.
+pub(crate) fn check_host(host: &str) -> Result<(), InvalidAction> {
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let labels_valid = bare.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    let last = bare.rsplit('.').next().unwrap_or_default();
+    if bare.len() > 253
+        || !labels_valid
+        || last.bytes().all(|b| b.is_ascii_digit())
+        || last.to_ascii_lowercase().starts_with("0x")
+    {
+        return Err(InvalidAction::Host);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_package(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() <= 128
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'@')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"+._/@-".contains(b))
+}
+
+/// Whether the supervisor owns this environment variable under the v2 contract.
+#[must_use]
+pub fn is_reserved_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("ANDROMEDA_")
+        || upper.ends_with("_PROXY")
+        || name.starts_with("LISA_")
+        || name.starts_with("LD_")
+        || matches!(name, "PATH" | "HOME")
+}
+
+impl NetworkNeed {
+    /// Intersect two upper bounds on the permitted network access.
+    #[must_use]
+    pub const fn narrower(self, other: Self) -> Self {
+        use NetworkNeed::{Allowlist, Full, GatewayOnly, None};
+        match (self, other) {
+            (None, _) | (_, None) => None,
+            (GatewayOnly, _) | (_, GatewayOnly) => GatewayOnly,
+            (Allowlist, _) | (_, Allowlist) => Allowlist,
+            (Full, Full) => Full,
+        }
+    }
+}
+
+fn validate_env_vars(vars: &BTreeMap<String, String>) -> Result<(), InvalidAction> {
+    for (name, value) in vars {
+        if name.is_empty()
+            || name.contains(['=', '\0'])
+            || value.contains('\0')
+            || is_reserved_env_name(name)
+        {
+            return Err(InvalidAction::Environment);
+        }
+    }
+    Ok(())
+}
+
+impl EnvPolicy {
+    /// # Errors
+    /// Rejects entries that cannot be passed through exec or that belong to the supervisor.
+    pub fn validate(&self) -> Result<(), InvalidAction> {
+        match self {
+            Self::Minimal => Ok(()),
+            Self::Explicit { vars } => validate_env_vars(vars),
+        }
+    }
+}
+
+impl Action {
+    /// Validate a directly constructed action. Wire decoding runs the same checks.
     ///
     /// # Errors
-    ///
-    /// Returns the first [`PlanValidationError`] found: a duplicate id, a
-    /// dangling dependency reference, or a dependency cycle.
-    pub fn validate(&self) -> Result<(), PlanValidationError> {
-        let mut ids = BTreeSet::new();
-        for action in &self.actions {
-            if !ids.insert(action.id) {
-                return Err(PlanValidationError::DuplicateActionId(action.id));
+    /// Returns the first structural invariant the request violates.
+    pub fn validate(&self) -> Result<(), InvalidAction> {
+        match self {
+            Self::Inspect { path }
+            | Self::ReadFile { path }
+            | Self::WriteFile { path }
+            | Self::CreateDirectory { path }
+            | Self::DeleteFile { path }
+            | Self::ParseUntrustedContent { path } => check_path(path),
+            Self::MoveFile {
+                source,
+                destination,
+            } => {
+                check_path(source)?;
+                check_path(destination)
             }
-        }
-
-        for action in &self.actions {
-            for dependency in &action.depends_on {
-                if !ids.contains(dependency) {
-                    return Err(PlanValidationError::UnknownDependency {
-                        action: action.id,
-                        dependency: *dependency,
-                    });
+            Self::Execute {
+                program,
+                args,
+                cwd,
+                env,
+                write_roots,
+                ..
+            } => {
+                check_argv(program, args)?;
+                check_path(cwd)?;
+                for root in write_roots {
+                    check_path(root)?;
                 }
+                env.validate()
             }
-        }
-
-        // Kahn's algorithm: repeatedly release actions whose dependencies are
-        // all resolved. Anything left unresolved sits on a cycle.
-        let mut blocking_dependencies: BTreeMap<ActionId, usize> = self
-            .actions
-            .iter()
-            .map(|action| (action.id, action.depends_on.len()))
-            .collect();
-        let mut dependents: BTreeMap<ActionId, Vec<ActionId>> = BTreeMap::new();
-        for action in &self.actions {
-            for dependency in &action.depends_on {
-                dependents.entry(*dependency).or_default().push(action.id);
+            Self::NetworkRequest { host, .. } => check_host(host),
+            Self::PackageChange { packages, .. }
+                if packages.is_empty() || !packages.iter().all(|p| valid_package(p)) =>
+            {
+                Err(InvalidAction::Packages)
             }
+            Self::ExternalCall { service, .. } if service.contains(':') => {
+                Err(InvalidAction::Service)
+            }
+            Self::HarnessChange { content_digest, .. }
+                if !crate::encoding::is_sha256(content_digest) =>
+            {
+                Err(InvalidAction::ContentDigest)
+            }
+            _ => Ok(()),
         }
+    }
 
-        let mut ready: VecDeque<ActionId> = blocking_dependencies
-            .iter()
-            .filter(|(_, blocking)| **blocking == 0)
-            .map(|(id, _)| *id)
-            .collect();
-        while let Some(id) = ready.pop_front() {
-            for dependent in dependents.get(&id).into_iter().flatten() {
-                if let Some(blocking) = blocking_dependencies.get_mut(dependent) {
-                    *blocking -= 1;
-                    if *blocking == 0 {
-                        ready.push_back(*dependent);
-                    }
+    /// Return the authorization checks required for this action, in request order.
+    /// Move requires separate source and destination grants. Execute requires
+    /// an execution grant as well as write access to each requested root.
+    #[must_use]
+    pub fn coverage_units(&self) -> Vec<Self> {
+        match self {
+            Self::MoveFile {
+                source,
+                destination,
+            } => vec![
+                Self::DeleteFile {
+                    path: source.clone(),
+                },
+                Self::WriteFile {
+                    path: destination.clone(),
+                },
+            ],
+            Self::Execute { write_roots, .. } => std::iter::once(self.clone())
+                .chain(
+                    write_roots
+                        .iter()
+                        .cloned()
+                        .map(|path| Self::WriteFile { path }),
+                )
+                .collect(),
+            _ => vec![self.clone()],
+        }
+    }
+
+    /// Ring 0 is immutable and has no grantable risk level.
+    #[must_use]
+    pub fn minimum_risk(&self) -> Option<RiskLevel> {
+        use RiskLevel::{L0Reasoning, L1Sandboxed, L2StrongIsolation, L3ExternalSideEffect};
+        Some(match self {
+            Self::Reason => L0Reasoning,
+            Self::Inspect { .. }
+            | Self::ReadFile { .. }
+            | Self::WriteFile { .. }
+            | Self::CreateDirectory { .. }
+            | Self::MoveFile { .. }
+            | Self::DeleteFile { .. } => L1Sandboxed,
+            Self::ParseUntrustedContent { .. } | Self::Execute { .. } => L2StrongIsolation,
+            Self::HarnessChange {
+                classification: c, ..
+            } => match c.ring {
+                Ring::Ring0 => return None,
+                Ring::Ring2
+                    if !c.executable
+                        && c.adds_egress.is_empty()
+                        && c.adds_secret_refs.is_empty()
+                        && c.packages.is_empty() =>
+                {
+                    L1Sandboxed
                 }
-            }
-        }
-
-        // Any action still blocked after the sort sits on a cycle.
-        if let Some(cycle_member) = blocking_dependencies
-            .iter()
-            .find_map(|(id, blocking)| (*blocking > 0).then_some(*id))
-        {
-            return Err(PlanValidationError::DependencyCycle(cycle_member));
-        }
-
-        Ok(())
-    }
-}
-
-/// Evidence produced by deterministic executors and verifiers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Evidence {
-    pub kind: String,
-    pub summary: String,
-    #[serde(default)]
-    pub attributes: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutcomeStatus {
-    Succeeded,
-    Failed,
-    Skipped,
-    RolledBack,
-    Compensated,
-}
-
-/// Append-only audit record for one attempted action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionOutcome {
-    pub action_id: ActionId,
-    pub status: OutcomeStatus,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
-    #[serde(default)]
-    pub evidence: Vec<Evidence>,
-    pub error: Option<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn action_kind_sets_a_risk_floor() {
-        assert_eq!(
-            ActionKind::ParseUntrustedContent.minimum_risk(),
-            RiskLevel::L2StrongIsolation
-        );
-        assert_eq!(
-            ActionKind::ExternalCall.minimum_risk(),
-            RiskLevel::L3ExternalSideEffect
-        );
-    }
-
-    /// Locks the declaration order so that inserting a variant (which would
-    /// silently change the derived `Ord` used by `has_valid_risk`) fails
-    /// loudly.
-    #[test]
-    fn risk_level_declaration_order_is_locked() {
-        assert_eq!(RiskLevel::L0Reasoning as u8, 0);
-        assert_eq!(RiskLevel::L1Sandboxed as u8, 1);
-        assert_eq!(RiskLevel::L2StrongIsolation as u8, 2);
-        assert_eq!(RiskLevel::L3ExternalSideEffect as u8, 3);
-        assert!(RiskLevel::L0Reasoning < RiskLevel::L1Sandboxed);
-        assert!(RiskLevel::L1Sandboxed < RiskLevel::L2StrongIsolation);
-        assert!(RiskLevel::L2StrongIsolation < RiskLevel::L3ExternalSideEffect);
-    }
-
-    fn reason_action(id: ActionId, depends_on: Vec<ActionId>) -> ActionSpec {
-        ActionSpec {
-            id,
-            name: "step".into(),
-            kind: ActionKind::Reason,
-            target: String::new(),
-            arguments: BTreeMap::new(),
-            depends_on,
-            required_capabilities: Vec::new(),
-            risk: RiskLevel::L0Reasoning,
-            recovery: RecoverySemantics::None,
-        }
-    }
-
-    #[test]
-    fn for_task_preserves_the_given_task_id() {
-        let task_id = crate::TaskId::new();
-        let plan = ActionPlan::for_task(task_id, Intent::new("noop", "test"), Vec::new());
-        assert_eq!(plan.task_id, task_id);
-        assert_eq!(plan.schema_version, ActionPlan::CURRENT_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn validate_accepts_a_linear_plan() {
-        let first = ActionId::new();
-        let second = ActionId::new();
-        let plan = ActionPlan::new(
-            Intent::new("ok", "test"),
-            vec![
-                reason_action(first, Vec::new()),
-                reason_action(second, vec![first]),
-            ],
-        );
-        assert_eq!(plan.validate(), Ok(()));
-    }
-
-    #[test]
-    fn validate_rejects_duplicate_action_ids() {
-        let id = ActionId::new();
-        let plan = ActionPlan::new(
-            Intent::new("dup", "test"),
-            vec![reason_action(id, Vec::new()), reason_action(id, Vec::new())],
-        );
-        assert_eq!(
-            plan.validate(),
-            Err(PlanValidationError::DuplicateActionId(id))
-        );
-    }
-
-    #[test]
-    fn validate_rejects_dangling_dependencies() {
-        let id = ActionId::new();
-        let missing = ActionId::new();
-        let plan = ActionPlan::new(
-            Intent::new("dangling", "test"),
-            vec![reason_action(id, vec![missing])],
-        );
-        assert_eq!(
-            plan.validate(),
-            Err(PlanValidationError::UnknownDependency {
-                action: id,
-                dependency: missing,
-            })
-        );
-    }
-
-    #[test]
-    fn validate_rejects_dependency_cycles() {
-        let first = ActionId::new();
-        let second = ActionId::new();
-        let plan = ActionPlan::new(
-            Intent::new("cycle", "test"),
-            vec![
-                reason_action(first, vec![second]),
-                reason_action(second, vec![first]),
-            ],
-        );
-        assert!(matches!(
-            plan.validate(),
-            Err(PlanValidationError::DependencyCycle(_))
-        ));
-    }
-
-    #[test]
-    fn validate_rejects_self_dependency() {
-        let id = ActionId::new();
-        let plan = ActionPlan::new(
-            Intent::new("self-cycle", "test"),
-            vec![reason_action(id, vec![id])],
-        );
-        assert_eq!(
-            plan.validate(),
-            Err(PlanValidationError::DependencyCycle(id))
-        );
-    }
-
-    #[test]
-    fn validate_handles_deep_chains_iteratively() {
-        let ids: Vec<ActionId> = (0..10_000).map(|_| ActionId::new()).collect();
-        let actions = ids
-            .iter()
-            .enumerate()
-            .map(|(index, id)| {
-                let depends_on = if index == 0 {
-                    Vec::new()
-                } else {
-                    vec![ids[index - 1]]
-                };
-                reason_action(*id, depends_on)
-            })
-            .collect();
-        let plan = ActionPlan::new(Intent::new("deep", "test"), actions);
-        assert_eq!(plan.validate(), Ok(()));
-    }
-
-    #[test]
-    fn plans_round_trip_as_json() {
-        let plan = ActionPlan::new(
-            Intent::new("Inspect a workspace", "local-user"),
-            vec![ActionSpec {
-                id: ActionId::new(),
-                name: "List files".into(),
-                kind: ActionKind::Inspect,
-                target: "/workspace".into(),
-                arguments: BTreeMap::new(),
-                depends_on: Vec::new(),
-                required_capabilities: Vec::new(),
-                risk: RiskLevel::L1Sandboxed,
-                recovery: RecoverySemantics::None,
-            }],
-        );
-
-        let encoded = serde_json::to_string(&plan).expect("serialize plan");
-        let decoded: ActionPlan = serde_json::from_str(&encoded).expect("deserialize plan");
-        assert_eq!(decoded, plan);
+                Ring::Ring1 | Ring::Ring2 => L3ExternalSideEffect,
+            },
+            Self::NetworkRequest { .. }
+            | Self::ModelCall { .. }
+            | Self::SystemChange { .. }
+            | Self::PackageChange { .. }
+            | Self::ExternalCall { .. } => L3ExternalSideEffect,
+        })
     }
 }

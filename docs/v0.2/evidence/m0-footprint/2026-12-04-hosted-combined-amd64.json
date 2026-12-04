@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "profile": "andromedad-and-lisa",
+  "commit": "f219b671327a8c2a93470468f29b9c94d509a657",
+  "target": "x86_64-unknown-linux-gnu",
+  "date": "2026-12-04T03:49:47.577677+00:00",
+  "arch": "amd64",
+  "kernel": "7.0.0-1018-aws",
+  "limits": {
+    "cpus": 2,
+    "memory_bytes": 6442450944,
+    "swap_bytes": 0
+  },
+  "binary_bytes": 5840744,
+  "binary_sha256": "9175ae71d90c4b24e5dfc2b2a4019996c640a744536a82860e0d0465fd3d1031",
+  "ready_seconds": 0.749,
+  "idle": {
+    "samples": 25,
+    "window_seconds": 120.003,
+    "cpu_percent_of_one_core": 0.3440049368680084,
+    "working_set_bytes": 82731008,
+    "group_pss_bytes": {
+      "harness": 136992768,
+      "kernel": 4532224
+    }
+  },
+  "quarter_memory_limit_bytes": 1610612736
+}

@@ -52,8 +52,8 @@
 ### 2.1 做得好的地方
 
 - **“模型不持有系统权限”落到了类型和状态机上。** 风险下限由 `ActionKind` 决定、模型只能往高了报
-  （[`action.rs`](../../crates/andromeda-core/src/action.rs)）；`IsolationLevel::satisfies` 用非线性矩阵而不是
-  `Ord`（[`capability.rs`](../../crates/andromeda-core/src/capability.rs)）；`Running → Succeeded` 必须经过
+  （[`action.rs`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/crates/andromeda-core/src/action.rs)）；`IsolationLevel::satisfies` 用非线性矩阵而不是
+  `Ord`（[`capability.rs`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/crates/andromeda-core/src/capability.rs)）；`Running → Succeeded` 必须经过
   带证据的 `Verifying`。
 - **把约定变成机制。** 匿名监听在类型上不可表示（`Authenticator` 没有“关闭”变体）；非回环绑定在启动时
   拒绝；CLI 没有默认 store，避免读错数据。

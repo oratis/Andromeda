@@ -11,6 +11,9 @@ rust-version.workspace = true
 andromeda-core.workspace = true
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 
 [lints]
 workspace = true

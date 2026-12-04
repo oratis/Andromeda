@@ -1,0 +1,2 @@
+# Ring 1 confirmation overrides. Ring 0 confirmation rules always apply.
+schema = 1
