@@ -296,7 +296,6 @@ fn required_mechanisms_that_cannot_be_applied_fail_closed() {
     }
     for (landlock, seccomp, cgroup, step) in [
         (true, false, false, "landlock"),
-        (false, true, false, "seccomp"),
         (false, false, true, "cgroup"),
     ] {
         let mut request = request("true", &[]);
@@ -1220,4 +1219,66 @@ fn a_required_landlock_on_a_kernel_without_it_fails_closed() {
         "{:?}",
         launch.status
     );
+}
+
+fn seccomp_probe(inet: InetRule, require: bool) -> String {
+    let script = r"grep -E '^Seccomp(_filters)?:' /proc/self/status | tr -d '\t '
+if (exec 3<>/dev/tcp/127.0.0.1/1) 2>&1 | grep -q 'not permitted'; then echo tcp:denied; else echo tcp:allowed; fi
+if (exec 3<>/dev/udp/127.0.0.1/1) 2>&1 | grep -q 'not permitted'; then echo udp:denied; else echo udp:allowed; fi
+if unshare -U true 2>&1 | grep -q 'not permitted'; then echo userns:denied; else echo userns:other; fi";
+    let mut request = request("bash", &["-c", script]);
+    request.require.seccomp = require;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = inet;
+    let launch = run_launcher(&spec);
+    assert!(
+        launch.output.status.success(),
+        "{:?} {}",
+        launch.status,
+        String::from_utf8_lossy(&launch.output.stderr)
+    );
+    if require {
+        let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+            panic!("{:?}", launch.status)
+        };
+        assert_eq!(
+            applied
+                .seccomp
+                .as_ref()
+                .map(|s| (s.policy.as_str(), s.inet)),
+            Some(("standard", inet))
+        );
+    }
+    stdout(&launch)
+}
+
+fn filter_count(out: &str) -> u32 {
+    out.lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn the_standard_seccomp_policy_and_its_inet_tiers() {
+    if !as_root() {
+        return;
+    }
+    let baseline = seccomp_probe(InetRule::Allow, false);
+    assert!(
+        baseline.contains("tcp:allowed") && baseline.contains("udp:allowed"),
+        "{baseline}"
+    );
+    let allow = seccomp_probe(InetRule::Allow, true);
+    assert!(allow.contains("Seccomp:2"), "{allow}");
+    assert_eq!(filter_count(&allow), filter_count(&baseline) + 2);
+    assert!(
+        allow.contains("tcp:allowed\nudp:allowed\nuserns:denied"),
+        "{allow}"
+    );
+    let deny_all = seccomp_probe(InetRule::DenyAll, true);
+    assert!(deny_all.contains("tcp:denied\nudp:denied"), "{deny_all}");
+    let dgram = seccomp_probe(InetRule::DenyDgramRaw, true);
+    assert!(dgram.contains("tcp:allowed\nudp:denied"), "{dgram}");
 }

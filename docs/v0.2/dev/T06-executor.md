@@ -515,6 +515,12 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | 追加：`none` 且无包过滤 | `socket(AF_INET / AF_INET6, …)`（`seccomp.inet = "deny_all"`） |
 | 追加：`gateway_only` 且无包过滤 | `socket(AF_INET*, SOCK_DGRAM / SOCK_RAW)`，类型参数按 `0xf` 掩码比较（`deny_dgram_raw`） |
 
+实现（T06-5）：[`launcher/seccomp.rs`](../../../crates/andromeda-executor/src/launcher/seccomp.rs)，用 `seccompiler` 0.5（Apache-2.0 OR BSD-3-Clause）编译 BPF，系统调用号取自 `libc` 的 `SYS_*` 常量（按编译目标架构，`iopl`、`ioperm` 只在 x86_64）。实现为两个叠加的过滤器：一个对上表命中返回 `EPERM`，另一个只对 `clone3` 返回 `ENOSYS`（seccomp 过滤器只有一个命中动作）。架构校验由 `seccompiler` 嵌入，不符即 `KILL_PROCESS`。`clone` 按 `CLONE_NEWNS`、`NEWCGROUP`、`NEWUTS`、`NEWIPC`、`NEWUSER`、`NEWPID`、`NEWNET` 各一条掩码规则检查第一个参数；`CLONE_NEWTIME`（0x80）与 `clone` 的退出信号字节重叠，只能经 `clone3` 与 `unshare` 使用，而这两者都已拒绝。`ioctl` 比较第二个参数的低 32 位。容器运行时自带的过滤器照常生效，本策略叠加在其上。
+
+残余风险：x86_64 的 x32 ABI（系统调用号带 `0x40000000` 位）不在按号匹配的规则之内。Debian 与 Ubuntu 的发行内核默认关闭 x32（`CONFIG_X86_X32_ABI` 或 `syscall.x32=n`，待核实），开启时这些调用可绕过本策略；Docker 的默认配置同样受此影响。
+
+能力报告里的 `seccomp.available` 在 T06-5 取 `/proc/self/status` 有无 `Seccomp:` 行，T06-9 的自检确认能否真正加过滤器。对抗测试（需要 root）：施加后 `Seccomp: 2`、过滤器数加 2；`unshare -U` 被拒；`deny_all` 下 TCP 与 UDP 的 `socket` 都被拒；`deny_dgram_raw` 下 TCP 可用、UDP 被拒；bash 等程序照常 fork（`clone3` 的 `ENOSYS` 回退生效）。
+
 代价：工作区里的 `gdb`、`strace` 不可用（需要时以后加 `debug` 策略，不在 v0.2）；沙箱内的 bubblewrap、rootless 容器不可用，这是有意的，user namespace 是很大的内核攻击面。
 
 ### 4.9 网络模式与出网控制
