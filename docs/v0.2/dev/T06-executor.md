@@ -272,17 +272,19 @@ set = {}
 | # | 规则 | 错误码 |
 |---|---|---|
 | H1 | 帧大小、JSON 结构、未知字段 | `bad_frame` / `invalid_request` |
-| H2 | `spawn_id` 是小写 UUID v4，且不与存活进程重复 | `invalid_request` / `spawn_id_in_use` |
-| H3 | `account` ∈ {`tool`, `harness`}；解析出的 UID ∉ {0, kernel UID}，GID ≠ 0 | `account_forbidden` |
+| H2 | `spawn_id` 不与存活进程重复（小写 UUID v4 的格式在解码时检查，不合格按 H1 报 `invalid_request`） | `spawn_id_in_use` |
+| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`} 在解码时检查，其他取值按 H1 报 `invalid_request`） | `account_forbidden` |
 | H4 | 该账户正被 `kill_all{block_new:true}` 冻结 | `blocked` |
-| H5 | `profile` 名称合法、文件存在且通过 P1–P6；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
+| H5 | `profile` 文件存在且通过 P1–P6（名称格式在解码时检查，不合格按 H1 报 `invalid_request`）；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
 | H6 | `program` 非空、无 NUL；含 `/` 时必须是绝对路径；`args` 每项无 NUL；`program` 与 `args` 总长 ≤ 128 KiB（T01 §4.4） | `invalid_request` |
 | H7 | `env` ≤ 512 项；名 `^[A-Za-z_][A-Za-z0-9_]{0,127}$`；值无 NUL；总长 ≤ 256 KiB | `invalid_request` |
-| H8 | `cwd`、`write_roots`、`hidden_paths` 是可归一化的绝对路径；`write_roots` 每项落在 `profile.extra_write_under` 之下且不与写拒绝集合相交 | `invalid_request` |
+| H8 | `cwd`、`write_roots`、`hidden_paths` 是绝对路径，且拼写已是词法归一化形式（不含 `.`、`..`、重复或结尾的分隔符）；`write_roots` 每项落在 `profile.extra_write_under` 之下且不与写拒绝集合相交 | `invalid_request` |
 | H9 | `network` 不宽于 `profile.network.max` | `limit_exceeded` |
 | H10 | `limits` 每项不超过编译期硬上限（与 T02 `[ceiling].exec` 相同：14 400 s、16 GiB、4096 进程） | `limit_exceeded` |
 | H11 | `on_disconnect = "detach"` 只允许 `kind = "service"` | `invalid_request` |
 | H12 | 存活进程 < 256，派生速率 ≤ 50 次/秒 | `too_many_spawns` |
+
+另有一条按 H1 报告的形状检查：`label` 为 1–128 字节、不含空格的可打印 ASCII。H6–H8 的形状部分、H10、H11 与 `label` 检查不依赖档位与账户，实现在 [`proto/validate.rs`](../../../crates/andromeda-executor/src/proto/validate.rs) 的 `SpawnRequest::validate_shape`，助手与启动器共用。
 
 助手**不做**的事：不解析任何来自 harness 的内容（请求只来自 `andromedad`）；不接受客户端给出的 cgroup 路径、UID、组列表或文件描述符；不提供“按任意 PID 发信号”的接口。
 
@@ -290,17 +292,23 @@ set = {}
 
 | 消息 | 方向 | 内容 |
 |---|---|---|
-| `spawned` | ← | `{spawn_id, pid, cgroup, launch_digest}`：启动器已运行 |
-| `started` | ← | `{spawn_id, program_resolved, applied, launch_digest}`：状态 FIFO 收到 `applied` 后 EOF，即 `execve` 已成功；`applied` 形状见 §4.5.3 |
+| `spawned` | ← | `{spawn_id, pid, cgroup, launch_digest}`：启动器已运行；`cgroup` 无 cgroup 时为 `null` |
+| `started` | ← | `{spawn_id, program_resolved, applied, launch_digest}`：状态 FIFO 收到 `applied` 后 EOF，即 `execve` 已成功；`applied` 形状见 §4.5.3，但不含状态行的 `stage` 字段 |
 | `spawn_failed` | ← | `{spawn_id, step, errno, message, exit_code}`，`exit_code` ∈ {125, 126, 127} |
 | `exit` | ← | `{spawn_id, exit_code, signal, usage:{cpu_user_ms, cpu_sys_ms, memory_peak_bytes}, oom_kill, leftovers_killed, backstop}`；没有 cgroup 时 `usage` 各项为 `null` |
 | `signal` | → | `{signal, target}`：`signal` ∈ TERM INT HUP QUIT KILL USR1 USR2 STOP CONT WINCH；`target` ∈ `group`（默认：cgroup 内全部进程，无 cgroup 时为进程组）、`process`（只发给主进程） |
-| `attach` | → | `{spawn_id}`：领回 `detach` 的进程；已有连接附着时回 `already_attached`，不存在时回 `not_found` |
+| `attach` / `attached` | → / ← | `{spawn_id}`：领回 `detach` 的进程，成功时回 `{spawn_id, pid, state}`，进程已退出时随后补发保留的 `exit`；已有连接附着时回 `already_attached`，不存在时回 `not_found`（这两种 `error` 之后不关闭连接） |
 | `list` / `list_ok` | → / ← | `{spawns:[{spawn_id, label, kind, account, pid, state, started_at, attached}]}`，供 T04 对账 |
 | `kill_all` / `kill_all_ok` | → / ← | 见 §4.12.8 |
-| `unblock` | → | `{accounts:["tool"]}`，解除冻结，回 `ok` |
-| `capabilities_changed` | ← | 控制连接上的主动推送 |
-| `error` | ← | `{code, rule?, message}` |
+| `unblock` / `ok` | → / ← | `{accounts:["tool"]}`，解除冻结，回 `{"type":"ok"}` |
+| `capabilities` / `capabilities_ok` | → / ← | `{refresh}`（缺省 `false`）；回 `{capabilities}`，形状同 §4.3.3 |
+| `ping` / `pong` | → / ← | 无字段 |
+| `capabilities_changed` | ← | `{capabilities}`：控制连接上的主动推送 |
+| `error` | ← | `{code, rule?, message}`；`code` 取 §4.3.5 的错误码，另有 `internal` |
+
+`exit.exit_code` 在被信号终止时为 `null`；`exit.signal` 是去掉 `SIG` 前缀的信号名（如 `KILL`、`SEGV`），可以是上表 `signal` 取值以外的信号。`oom_kill` 为布尔值：本次执行的 cgroup `oom_kill` 计数是否增加。
+
+消息方向写死在类型里：`andromedad` 一侧只解码助手的消息，助手只解码客户端的消息。收到属于反方向的 `type` 按“方向错误”回 `bad_frame`；其余解码失败（未知 `type`、未知字段、非法取值）回 `invalid_request`，`rule = "H1"`。标量枚举只接受字符串形式。实现与 golden 测试：[`proto.rs`](../../../crates/andromeda-executor/src/proto.rs)、[`tests/proto.rs`](../../../crates/andromeda-executor/tests/proto.rs)。
 
 **兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。
 
@@ -395,7 +403,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
  "cgroup":true,"hidden_ok":true}
 ```
 
-`landlock.status` 取 crate 返回的 `fully_enforced | partially_enforced | not_enforced`；`skipped` 列出因列不出子项而整体不授予的子树（§4.7）；`seccomp.inet` ∈ `allow | deny_all | deny_dgram_raw`（§4.9.2）；`hidden_ok` 表示 `hidden_paths` 全部扣除成功。
+`seccomp` 在没有安装过滤器时为 `null`。`landlock.status` 取 crate 返回的 `fully_enforced | partially_enforced | not_enforced`；`skipped` 列出因列不出子项而整体不授予的子树（§4.7）；`seccomp.inet` ∈ `allow | deny_all | deny_dgram_raw`（§4.9.2）；`hidden_ok` 表示 `hidden_paths` 全部扣除成功。
 
 #### 4.5.4 自检 `andromeda-sandbox selfcheck`
 
