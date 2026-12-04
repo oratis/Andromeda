@@ -8,6 +8,7 @@ members = [
     "crates/andromeda-runtime",
     "crates/andromeda-daemon",
     "crates/andromeda-gateway",
+    "crates/andromeda-executor",
 ]
 resolver = "2"
 

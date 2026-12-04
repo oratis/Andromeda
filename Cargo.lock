@@ -84,6 +84,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-executor"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "andromeda-gateway"
 version = "0.1.0"
 dependencies = [
