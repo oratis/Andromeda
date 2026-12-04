@@ -10,6 +10,7 @@ members = [
     "crates/andromeda-gateway",
     "crates/andromeda-executor",
     "integrations/lisa",
+    "crates/andromeda-harness",
 ]
 resolver = "2"
 

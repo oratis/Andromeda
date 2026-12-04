@@ -180,6 +180,21 @@ global = true
 
 支持的管理器取自 T01 的 `PackageManager`。每次变更只执行**差异**（新增的装、删除的卸），顺序与清单一致。
 
+#### 现状（T08-2）
+
+新 crate [`andromeda-harness`](../../../crates/andromeda-harness)，清单类型在 [`src/manifest/`](../../../crates/andromeda-harness/src/manifest)，测试在 [`tests/manifests.rs`](../../../crates/andromeda-harness/tests/manifests.rs)。
+全部表 `deny_unknown_fields`，语法与未知键的错误带行号；解析后再跑语义规则，规则错误点名键。
+
+- **`harness.toml`**：除上面的段外，还解析 F05 §3.2 的 `[budget]`（`daily`、`monthly`、`origin_daily.<来源>`、`unattributed_daily`，每段只允许 `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`；
+  来源只能是 `interactive`、`task`、`channel`、`heartbeat`、`subagent`；0 表示该维度完全禁止）与 T07 §4.7 的 `[posture]`（`force_kind` 只能是 `""` 或 `"personal"`，`not_personal` 是绝对路径，`assume_boundary` 只能是 `""`、`"container"`、`"vm"`）。
+  每段都有出厂默认值（只写 `schema = 1` 也合法）；各计数与超时必须为正，LISA 健康检查超时不能超过验证总超时。设了 `cost_usd_micros` 而价格表未启用时返回警告 `cost_budget_without_pricing`，不拒绝。
+  `PostureOverrides::direction(old, new)` 按 T07 §4.7 给出方向（`force_kind` 置为 `personal` = 收紧；增加 `not_personal`、设 `assume_boundary` = 放宽；混合改动按放宽），供 T07-8 与 T08-6 使用。
+- **`tool.toml`**：`name` 是 `ItemName` 且等于目录名；`command`、`mcp_stdio` 的 `argv[0]`、`input.schema`、`selftest.argv[0]` 必须是工具目录内的相对路径（不得为绝对路径、不得含 `..`）；
+  `mcp_http` 只接受 `https` 地址且不带 `argv`；`requires.files` 的根是绝对路径或以 `${workspace}` 开头（唯一允许的变量，后面不能有 `..`）；`requires.network` 的每项能构成精确或后缀主机模式；
+  `requires.secrets` 是 `SecretName`；`profile` 是合法档位名；限额为正。`facts()` 给出归类需要的事实：是否可执行、`adds_egress`、`adds_secret_refs`、清单引用的工具目录内文件（文件是否存在由 T08-5 对照变更内容与当前代际检查）。
+- **`packages.toml`**：表名为 `apt`、`pkg`、`npm`、`pip`、`cargo`（`other` 不能声明）；包名用 T01 的规则；`version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符；`global` 只用于 npm；同一管理器下同名包只能声明一次。
+  `PackagesToml::diff(old, new)` 给出新增或改了版本、`global` 的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行。
+
 ### 4.4 磁盘布局
 
 ```text
