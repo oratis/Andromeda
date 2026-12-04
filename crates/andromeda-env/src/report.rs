@@ -231,7 +231,9 @@ pub struct EnvReport {
     pub sandbox: Option<SandboxFacts>,
     pub harness_attestation: Option<IsolationAttestation>,
     pub egress_proxy_running: bool,
-    pub mounts: Vec<MountFinding>,
+    /// `None` when the mount table could not be read: unknown, which the
+    /// posture decision treats as possibly personal, never as no mounts.
+    pub mounts: Option<Vec<MountFinding>>,
     pub identity: IdentityFinding,
     /// Read failures and cross-check disagreements, for the operator.
     pub notes: Vec<String>,

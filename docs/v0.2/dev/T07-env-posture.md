@@ -109,7 +109,7 @@ pub struct EnvReport {
     pub sandbox: Option<SandboxFacts>,       // None = 特权助手未连接
     pub harness_attestation: Option<IsolationAttestation>,   // T06 harness_attestation()
     pub egress_proxy_running: bool,
-    pub mounts: Vec<MountFinding>,
+    pub mounts: Option<Vec<MountFinding>>,   // None = 挂载表读不到（不是“没有挂载”）
     pub identity: IdentityFinding,
     pub notes: Vec<String>,                  // 读取失败、交叉校验不一致等，面向操作员
 }
@@ -241,7 +241,7 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：宿主 `/home` 是独立分区时 root 字段是 `/alice/code`，M3 漏判，会落到 M6（中）。最可靠的方式始终是在部署配置里声明。
 - `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项不可被覆盖。
-- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。
+- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件或超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表：空表等于断言“没有个人数据”，而读不到只说明“不知道”，§4.5 按可能有个人数据处理。
 
 ### 4.4 边界裁决
 

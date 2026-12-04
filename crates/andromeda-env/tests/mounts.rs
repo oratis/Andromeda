@@ -1,10 +1,13 @@
 //! Mount classification M1–M7 and personal mounts (T07 §4.3.5).
 
+mod support;
+
 use std::path::PathBuf;
 
-use andromeda_env::linux::mountinfo::MountEntry;
-use andromeda_env::linux::mounts::{MountContext, classify, classify_one, personal_mounts};
+use andromeda_env::linux::mountinfo::{self, MountEntry};
+use andromeda_env::linux::mounts::{MountContext, classify, classify_one, mounts, personal_mounts};
 use andromeda_env::report::{MountClass, Reliability};
+use support::Tree;
 
 fn entry(point: &str, root: &str, fstype: &str) -> MountEntry {
     MountEntry {
@@ -30,14 +33,23 @@ fn ctx(declared: &[&str]) -> MountContext {
 }
 
 /// `(mount point, root, fstype, class, rule, reliability)`.
-const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
+type Case = (
+    &'static str,
+    &'static str,
+    &'static str,
+    MountClass,
+    &'static str,
+    Option<Reliability>,
+);
+
+const CASES: &[Case] = &[
     (
         "/srv/photos/2024",
         "/",
         "ext4",
         MountClass::Personal,
         "M1",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/mnt/host/Projects",
@@ -45,7 +57,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "virtiofs",
         MountClass::Personal,
         "M2",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/code",
@@ -53,7 +65,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "fuse.grpcfuse",
         MountClass::Personal,
         "M2",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/workspace",
@@ -61,7 +73,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Personal,
         "M3",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/data",
@@ -69,7 +81,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Personal,
         "M3",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/data",
@@ -77,7 +89,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "9p",
         MountClass::Personal,
         "M2",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/data",
@@ -85,7 +97,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Personal,
         "M3",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/",
@@ -93,7 +105,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "overlay",
         MountClass::System,
         "M4",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/dev/shm",
@@ -101,7 +113,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "tmpfs",
         MountClass::System,
         "M4",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/etc/hosts",
@@ -109,7 +121,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::System,
         "M4",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/run/secrets/token",
@@ -117,7 +129,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::System,
         "M4",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/workspace",
@@ -125,7 +137,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Ours,
         "M5",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/var/lib/andromeda",
@@ -133,7 +145,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Ours,
         "M5",
-        Reliability::High,
+        Some(Reliability::High),
     ),
     (
         "/data",
@@ -141,7 +153,7 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Personal,
         "M6",
-        Reliability::Medium,
+        Some(Reliability::Medium),
     ),
     (
         "/cache",
@@ -149,16 +161,9 @@ const CASES: &[(&str, &str, &str, MountClass, &str, Reliability)] = &[
         "ext4",
         MountClass::Other,
         "M7",
-        Reliability::Medium,
+        None,
     ),
-    (
-        "/pvc",
-        "/",
-        "ext4",
-        MountClass::Other,
-        "M7",
-        Reliability::Medium,
-    ),
+    ("/pvc", "/", "ext4", MountClass::Other, "M7", None),
 ];
 
 #[test]
@@ -204,4 +209,41 @@ fn personal_mounts_honour_waivers_except_for_declarations() {
         ),
         [PathBuf::from("/srv/photos")]
     );
+}
+
+const HOME_BIND: &str = "40 36 8:1 /home/alice/code /workspace rw - ext4 /dev/sda1 rw\n";
+
+/// At least `size` bytes of system mounts, then a host home bind as the
+/// last line, where a truncated read would lose it.
+fn padded_table(size: usize) -> String {
+    let line =
+        "50 36 0:40 / /run/x rw - tmpfs tmpfs rw,lowerdir=/var/lib/docker/overlay2/l/ABCDEFGHIJ\n";
+    let mut text = line.repeat(size / line.len() + 1);
+    text.push_str(HOME_BIND);
+    text
+}
+
+#[test]
+fn a_large_mount_table_is_read_to_the_end() {
+    // Well above the 1 MiB the readers used before, within the cap.
+    let tree = Tree::new().file("/proc/self/mountinfo", &padded_table(3 << 20));
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is readable");
+    assert_eq!(personal_mounts(&found, &[]), [PathBuf::from("/workspace")]);
+    assert_eq!(notes, Vec::<String>::new());
+}
+
+#[test]
+fn an_unreadable_mount_table_is_unknown_not_empty() {
+    let missing = Tree::new();
+    let oversized = Tree::new().file("/proc/self/mountinfo", &padded_table(mountinfo::MAX_BYTES));
+    let not_a_file = Tree::new().dir("/proc/self/mountinfo");
+    for tree in [missing, oversized, not_a_file] {
+        let mut notes = Vec::new();
+        assert_eq!(mounts(&tree.fs(), &ctx(&[]), &mut notes), None);
+        assert!(
+            notes.iter().any(|n| n.contains("the mounts are unknown")),
+            "{notes:?}"
+        );
+    }
 }
