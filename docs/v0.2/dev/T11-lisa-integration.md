@@ -561,6 +561,8 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 
 ## 5. 上游改动（issue 正文的要点，全文在 `integrations/lisa/upstream/`）
 
+[L1–L10 上游跟踪与 Improve 发布包验证记录](../../../integrations/lisa/upstream/README.md)。
+
 | # | 动机 | 接口 | 验收 | 没有它时的退路 |
 |---|---|---|---|---|
 | **L1** 嵌入 edition | mac 信任回环、cloud 不能 exec 且不加载插件（F15）；桌面里的进程都在回环上（T13 §4.7.4） | `LISA_EDITION=andromeda`：机主级访问一律要令牌或账户会话；无令牌的回环请求降为**桌面级**；关闭 `MAC_ONLY_CAPABILITIES`（`src/edition.ts:36-41`）；加载插件与 MCP；`danger-full-access` 不可用；对话保护不因“宿主钩子匹配”与 `host: true` 的 MCP 服务器要求批准；钩子载荷带 `client_tier`（`owner`/`desktop`/`device`）；`/api/edition` 返回 `andromeda` | 见 §5.1 | mac edition + 网络命名空间 + `minimal` 档；`lisa_view = "off"` |
