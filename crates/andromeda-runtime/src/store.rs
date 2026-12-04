@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use andromeda_core::TaskId;
-use fs4::fs_std::FileExt;
+use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -360,7 +360,7 @@ impl FileTaskStore {
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.lock_exclusive()?;
+        FileExt::lock(&lock)?;
         Ok(lock)
     }
 
