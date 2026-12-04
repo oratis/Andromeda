@@ -1,0 +1,104 @@
+//! Collecting an `EnvReport` (T07 §4.11). `collect` never fails: what
+//! cannot be read is `None` and the reason goes into `notes`.
+
+use std::path::PathBuf;
+
+use andromeda_core::IsolationAttestation;
+use chrono::{DateTime, Utc};
+
+use crate::hostfs::{HostFs, SysQuery};
+use crate::linux::boundary::{self, BoundaryContext};
+use crate::linux::{cgroup, kernel, mounts};
+use crate::overrides::DeployPosture;
+use crate::report::{
+    BoundaryFinding, ENV_REPORT_SCHEMA, EnvReport, IdentityFinding, Platform, SandboxFacts,
+};
+
+/// Everything a probe may use.
+pub struct ProbeContext<'a> {
+    pub fs: &'a dyn HostFs,
+    pub sys: &'a dyn SysQuery,
+    /// Converted from the helper's handshake; `None` without a helper.
+    pub sandbox: Option<&'a SandboxFacts>,
+    pub harness_attestation: Option<&'a IsolationAttestation>,
+    pub egress_proxy_running: bool,
+    /// Deployment configuration `host_channel.kind = "vsock"`.
+    pub host_channel_vsock: bool,
+    pub deploy: &'a DeployPosture,
+    /// The three account UIDs resolved at startup (T04 step 2).
+    pub identity: IdentityFinding,
+    /// `ANDROMEDA_HOME` and every spelling of the workspace (rule M5).
+    pub ours: Vec<PathBuf>,
+    pub arch: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+/// A platform's collector. `determine` is the same for every platform.
+pub trait EnvProbe: Send + Sync {
+    fn platform(&self) -> Platform;
+    fn collect(&self, ctx: &ProbeContext<'_>) -> EnvReport;
+}
+
+/// The Linux collector (T07 §4.3).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxProbe;
+
+impl EnvProbe for LinuxProbe {
+    fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+
+    fn collect(&self, ctx: &ProbeContext<'_>) -> EnvReport {
+        let mut notes = Vec::new();
+        let signals = boundary::signals(
+            ctx.fs,
+            &BoundaryContext {
+                arch: ctx.arch,
+                host_channel_vsock: ctx.host_channel_vsock,
+            },
+        );
+        let detected = boundary::decide(&signals, ctx.arch);
+        let resources = cgroup::resources(ctx.fs, ctx.sys, &mut notes);
+        let kernel = kernel::kernel(ctx.fs, ctx.sys);
+        let mounts = mounts::mounts(
+            ctx.fs,
+            &mounts::MountContext {
+                declared_personal: ctx.deploy.personal_mounts.clone(),
+                ours: ctx.ours.clone(),
+            },
+            &mut notes,
+        );
+        if let (Some(sandbox), Some(own)) = (ctx.sandbox, kernel.landlock_abi)
+            && sandbox.landlock_abi.is_some_and(|helper| helper != own)
+        {
+            notes.push(format!(
+                "Landlock ABI {own} inferred from files differs from the helper's {}; the helper's value applies",
+                sandbox.landlock_abi.unwrap_or_default()
+            ));
+        }
+        EnvReport {
+            schema: ENV_REPORT_SCHEMA,
+            collected_at: ctx.now,
+            platform: Platform::Linux,
+            os: kernel::os_info(ctx.fs, ctx.arch),
+            boundary: BoundaryFinding { detected, signals },
+            resources,
+            kernel,
+            sandbox: ctx.sandbox.cloned(),
+            harness_attestation: ctx.harness_attestation.cloned(),
+            egress_proxy_running: ctx.egress_proxy_running,
+            mounts,
+            identity: ctx.identity.clone(),
+            notes,
+        }
+    }
+}
+
+/// The collector for this build's platform. The FreeBSD, Android and
+/// macOS-guest collectors (T07-13) are outside v0.2.0; until they exist
+/// every build uses the Linux collector, which reports what it cannot read
+/// as unknown.
+#[must_use]
+pub fn probe_for_current_platform() -> Box<dyn EnvProbe> {
+    Box::new(LinuxProbe)
+}
