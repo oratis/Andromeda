@@ -32,6 +32,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
