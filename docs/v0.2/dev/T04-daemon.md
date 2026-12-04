@@ -266,6 +266,18 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
 `/v2/approvals/{id}/decide`（只允许拒绝）、`/v2/approvals/{id}/cancel`、`/v2/sessions/{id}/close`、`/v2/audit/export`。
 
+**现状（T04-3）**：端点表与中间件在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs)。
+
+- `ENDPOINTS` 逐项对应 00 §4.3，测试直接解析 00 的 Markdown 表逐行比对（`同上`、`全部（tool 除外）`、`提出者` 按 00 §2.3 展开为 harness 与 operator；`/v1/tasks…` 展开为六条 v0.1 路径，方法不限）。
+  `Endpoint::new` 是 `const fn`，主体列表为空时编译失败；`router` 只接受表里的条目，登记表外路由会 panic 并被测试捕获。
+- 中间件顺序（外到内）：`X-Andromeda-API-Version: 2` 响应头 → 识别主体（401）→ 按 `(主体, UID)` 限速（429 `limit_exceeded`，带 `Retry-After: 1`）→ 主体列表（403）→ 紧急停止（503）→ 请求体上限 → 处理函数。
+  限速排在主体检查之前，是为了让被拒的请求同样计数，防止 403 洪水拖慢判定。
+- 紧急停止期间**全部 GET 放行**，包括方法不限的 v0.1 路由上的 GET；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
+- 请求体上限：`Default` = `[limits] request_body_bytes`，`Change` = `change_body_bytes`，`Secret` = 16 KiB（T05 §4.3），GET 不接受请求体。
+  声明的 `Content-Length` 超限时不读正文直接拒绝；未声明长度时边读边计数。超限返回 400 `bad_request`，`details = {"reason":"body_too_large","limit_bytes":N}`（与网关 G6 的形状一致，00 §4.4 没有 413）。
+- 限速的令牌桶：默认每秒 200、突发 400；`tool` 每秒 20、突发 40（突发值为设计取值，§4.13 只给了速率）。同一主体的不同 UID 各自一桶。
+- 连接数上限与单连接读超时随启动序列（T04-4）的监听循环接入。
+
 `GET /v2/whoami` 的响应：
 
 ```json
@@ -509,7 +521,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 | 工作线程 | 2 | 设计 |
 | 同时连接数 | 256，超出直接拒绝 | 设计 |
 | 单连接读超时 | 30 秒（流式执行除外） | 设计 |
-| 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20 | 设计 |
+| 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20，突发 40 | 设计 |
 | 空闲常驻内存 | ≤ 50 MB（含网关） | 目标值 |
 | 空闲 CPU | 无轮询；仅定时器与事件驱动 | 设计 |
 | 启动到控制接口可用 | ≤ 1 秒（不含被管进程） | 目标值 |
