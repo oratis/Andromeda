@@ -6,21 +6,31 @@
 
 pub mod addr;
 pub mod family;
+pub mod lisa_env;
 pub mod pricing;
 pub mod providers;
+pub mod routes;
 pub mod url;
 
 pub use family::Family;
+pub use lisa_env::{EnvValue, LisaModelEnv};
 pub use pricing::{PriceRow, Pricing, Unpriced};
 pub use providers::{
     AuthTemplate, CompiledProviders, ModelPattern, NetworkClass, ProbeSpec, Provider,
     ProviderLimits, ProviderSource, Suggested, compile_providers,
 };
+pub use routes::{
+    AllowEntry, CompiledRoutes, FallbackTarget, Route, Tier, compile_routes, lisa_model,
+};
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use andromeda_core::ProviderId;
+use serde::Serialize;
 use thiserror::Error;
+
+use crate::secrets::SecretIndex;
 
 /// The shipped Ring 0 registry. T12 installs this file at
 /// `Paths::builtin_providers()`; the daemon reads it from there.
@@ -83,4 +93,63 @@ impl ModelsError {
             message,
         )
     }
+}
+
+/// A non-fatal observation about the configuration (shown by
+/// `GET /v2/models/routes` and `andromeda doctor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub code: String,
+    pub message: String,
+}
+
+/// The registry and routes of one generation, compiled together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledModels {
+    providers: CompiledProviders,
+    routes: CompiledRoutes,
+}
+
+impl CompiledModels {
+    #[must_use]
+    pub fn providers(&self) -> &CompiledProviders {
+        &self.providers
+    }
+
+    #[must_use]
+    pub fn routes(&self) -> &CompiledRoutes {
+        &self.routes
+    }
+
+    /// `GatewayHandle::model_routes`: T02's `EnvelopeRequest.model_routes`.
+    #[must_use]
+    pub fn model_routes(&self) -> Vec<(ProviderId, Vec<String>)> {
+        self.routes.model_grants()
+    }
+}
+
+/// Compiles a generation's model configuration (T05 §4.1). Pure: T08 calls
+/// it to validate a change without a running gateway.
+///
+/// `overlay` and `routes` are `None` when the generation has no such file.
+///
+/// # Errors
+/// Returns the first [`ModelsError`] in the registry, then in the routes.
+/// Warnings (a routed provider without a key, an embed route) are returned
+/// as [`Finding`]s instead.
+pub fn compile_models(
+    builtin: &str,
+    overlay: Option<&str>,
+    routes: Option<&str>,
+    secrets: &SecretIndex,
+) -> Result<(CompiledModels, Vec<Finding>), ModelsError> {
+    let providers = compile_providers(builtin, overlay)?;
+    let (routes, findings) = compile_routes(routes, &providers, secrets)?;
+    Ok((CompiledModels { providers, routes }, findings))
+}
+
+/// Upstream authorities of the enabled providers (T08 V9).
+#[must_use]
+pub fn upstream_hosts(models: &CompiledModels) -> BTreeSet<String> {
+    models.providers.upstream_hosts()
 }

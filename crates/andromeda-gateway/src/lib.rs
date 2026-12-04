@@ -18,8 +18,11 @@
 //! - the provider registry: built-in and generation layers, SSRF address
 //!   classes, family route whitelists and the price table ([`registry`]).
 //!
-//! Routes, gateway tokens and the proxy itself land in later work items
-//! (T05-5 onwards).
+//! - routes, the LISA-side model names and the model environment injected
+//!   into LISA ([`registry::compile_models`], [`registry::LisaModelEnv`]).
+//!
+//! Gateway tokens and the proxy itself land in later work items (T05-6
+//! onwards).
 
 pub mod config;
 pub mod registry;

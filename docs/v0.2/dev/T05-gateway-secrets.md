@@ -103,7 +103,7 @@ impl GatewayHandle {
         -> Result<IssuedToken, GatewayError>;                                   // budget：令牌预算，§4.8.2
     pub fn revoke_label(&self, label: TokenLabel);
     pub fn revoke_all(&self);
-    pub fn lisa_env(&self, token: &IssuedToken) -> LisaModelEnv;                // §4.5.4
+    pub fn lisa_env(&self) -> LisaModelEnv;   // §4.5.4：先 build，派生时再 lisa_env().resolve(token.value())
     pub fn model_routes(&self) -> Vec<(ProviderId, Vec<String>)>;               // 给 T02 EnvelopeRequest.model_routes
     pub async fn probe(&self, provider: &ProviderId, model: Option<&str>) -> Result<ProbeResult, GatewayError>;
     pub async fn shutdown(self, grace: Duration);
@@ -431,6 +431,13 @@ models = ["claude-*"]
 （LISA 只有两档，见 §10 对 F03 示例 4 的说明）；`provider` 已注册且启用；`model` 匹配该服务商的 `models`；`model` 能按下表映射成 LISA 可路由的名字。
 **警告**（不阻止）：服务商的密钥未录入（`secret_missing`）。
 
+现状（T05-5，[`registry/routes.rs`](../../../crates/andromeda-gateway/src/registry/routes.rs)）：写了任何路由或非空的 `[fallback].strong` 就必须写 `chat`（它是 strong 档，没有它 LISA 会用自带的默认模型，必被白名单拒绝）；
+`[fallback]` 的条目与路由同样校验；`[[allow]]` 的服务商必须已注册且启用、`models` 非空；`embed` 路由给 `embed_not_routed` 警告；
+`secret_missing` 对路由、fallback 与 allow 涉及的每个服务商各报一次，文案为 `provider <id> has no key; run "andromeda keys add <id>"`；
+`[[allow]]` 的模式与该服务商的 `models` 没有交集时报 `allow_ineffective`（网关 G11 本来就取交集，这样的条目不会扩大权限，只是不起作用）。
+`inherited` 只在该用途没写在文件里时为真。没有 `triage` 时 `summarize` 继承 `chat`，写了不同的模型时报错指向 `routes.chat`。
+`gemini` 的模型名还须只含 `[A-Za-z0-9._-]` 且不超过 128 字节（网关从 URL 路径取 Gemini 的模型，§4.6.4），否则编译错误。`model_grants` 按服务商 ID 排序，组内按“路由（用途顺序）→ fallback → allow”首次出现的顺序去重。
+
 #### 4.5.3 LISA 看到的模型名
 
 LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每条路由算出 `lisa_model`：
@@ -465,7 +472,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 | `LISA_MODEL` | strong 档的 `lisa_model` | 无路由时不设 |
 | `LISA_MODEL_SMALL` | small 档的 `lisa_model`；没有 small 路由时等于 `LISA_MODEL` | **必须显式设置**，否则 LISA 自动选小模型，会被白名单拒绝 |
 | `LISA_MODEL_FALLBACK` | `[fallback].strong` 各项的 `lisa_model`，逗号分隔 | 没有时不设 |
-| `NO_PROXY` | `127.0.0.1,localhost` | |
+| `NO_PROXY` | `127.0.0.1,localhost,::1` | |
 
 `unset`：`ANTHROPIC_AUTH_TOKEN`（会盖过 `ANTHROPIC_API_KEY`）、`GOOGLE_API_KEY`、`TAKO_KEY`、`LISA_PROVIDER`、`LISA_EMBED_MODEL`、`OLLAMA_HOST`、
 `LISA_MANAGED_SESSION`、`LISA_MANAGED_BASE`、`GOOGLE_GENAI_USE_ENTERPRISE`、`GOOGLE_GENAI_USE_VERTEXAI`、`GOOGLE_GEMINI_BASE_URL`、`GOOGLE_VERTEX_BASE_URL`、
@@ -476,7 +483,15 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 因为 LISA 会用 `$LISA_HOME/config.env` 补齐未设置的变量（§3），`unset` 只在 `config.env` 也不含这些键时才成立。
 **对 T11 的要求**：`config.env` 由 `andromeda` 拥有、对 `lisa` 只读，内容由 `andromedad` 生成且不含上述任何键；`lisa model use` 之类写它的命令因此失败而不是生效。
 
-`digest` = 对 `set` 中除令牌外的键值与 `unset` 列表做规范化 JSON 的 sha256。`reload` 后若 `digest` 变化，`ReloadOutcome.lisa_env_changed = true`，
+`digest` = 对 `set` 中除令牌外的键值与 `unset` 列表做规范化 JSON 的 sha256。
+
+现状（T05-5，[`registry/lisa_env.rs`](../../../crates/andromeda-gateway/src/registry/lisa_env.rs)）：`LisaModelEnv::build(models, &GatewayDeploy)` 不需要令牌，
+只接受已校验的部署（其监听地址只能是回环，令牌经明文 HTTP 发送，基址因此只能指向本机）；`resolve` 返回的 `ResolvedEnv` 的 `Debug` 不显示令牌
+（其中的副本是普通字符串，“drop 时清零”只对 `IssuedToken` 成立）；
+`set` 里令牌位置是 `EnvValue::GatewayToken`，`resolve(token)` 才代入，因此环境可以先构造、比较和计算摘要。摘要的规范化 JSON 为
+`{"set":{<非令牌键>:<值>},"token":[<放令牌的键>],"unset":[…]}`。`LISA_MODEL`、`LISA_MODEL_SMALL`、`LISA_MODEL_FALLBACK` 没有设置时列入 `unset`
+（同样防止 `config.env` 补齐）。`controlled_names()` 给出 `set` 与 `unset` 的全部键名，即 T11 §4.8.4 清单 `S` 中来自本模块的部分。完整形状由
+[golden](../../../crates/andromeda-gateway/golden/lisa_model_env.json) 锁定。`reload` 后若 `digest` 变化，`ReloadOutcome.lisa_env_changed = true`，
 T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改变 `digest`**，所以录入、替换 key 不重启 LISA。
 
 ### 4.6 网关 HTTP
@@ -785,7 +800,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
  "fallback":[],"allow":[{"provider":"anthropic","models":["claude-*"]}],
  "model_grants":[{"provider":"anthropic","models":["<model-id>","<small-model-id>","claude-*"]}],
  "lisa_env":{"LISA_MODEL":"<model-id>","LISA_MODEL_SMALL":"<small-model-id>"},
- "lisa_env_digest":"<sha256>","warnings":[{"code":"secret_missing","message":"provider openrouter has no key"}]}
+ "lisa_env_digest":"<sha256>","warnings":[{"code":"secret_missing","message":"provider openrouter has no key; run \"andromeda keys add openrouter\""}]}
 ```
 
 `lisa_env` 只列模型名类变量，永不含令牌；`model_grants` 就是交给 T02 的 `model_routes`。
