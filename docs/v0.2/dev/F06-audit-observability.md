@@ -158,12 +158,15 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 ### 3.5 `audit verify`：按哈希链校验
 
 依据（T03 §4.3.1、§4.4）：分段 `kernel/audit/<首序号,20 位补零>.jsonl` 按首序号排列，链跨分段连续；每条的 `prev` 是上一行**不含结尾换行符的原始字节**的 sha256，首条为 64 个 `0`；
-清理早期分段前先向 `audit/anchors.jsonl` 追加 `{"pruned_through_seq","last_hash","ts"}`。算法：
+清理早期分段时先写 `audit.pruned`，再向 `audit/anchors.jsonl` 追加 `{"pruned_through_seq","last_hash","ts"}`，再删文件。
+`anchors.jsonl` 里另有带 `type` 的行：`quarantined`（隔离后跳号接续，T03 §4.4.3）与 `verified`（全量校验通过），清理锚点没有 `type`。算法：
 
 ```text
-起点：有锚点 → expected_seq = 最后一个锚点的 pruned_through_seq + 1，expected_prev = 它的 last_hash
-      无锚点 → expected_seq = 1，expected_prev = "0" × 64
-相邻分段：后一段的首序号必须等于前一段末序号 + 1，否则问题 segment_gap
+起点：有清理锚点 → expected_seq = 最后一个清理锚点的 pruned_through_seq + 1，expected_prev = 它的 last_hash；
+               并且其后的链上必须有一条 audit.pruned，data.through_seq、data.last_hash 与它相同，否则问题 anchor_unconfirmed
+      无清理锚点 → expected_seq = 1，expected_prev = "0" × 64
+相邻分段：后一段的首序号必须等于前一段末序号 + 1；或者有一条 quarantined 锚点的 after_seq、after_hash 等于前一段的末条、
+      resume_seq 等于后一段首序号且大于 after_seq + 1（隔离跳号），此时 expected_seq 跳到 resume_seq；否则问题 segment_gap
 for 每一行 L（去掉结尾 \n 的字节）:
     最后一段的最后一行没有 \n          → 警告 torn_tail（崩溃中途写入的残行；守护进程启动第 6 步会截掉它，T03 §4.4.3）
     不是合法 JSON 或不符合 AuditRecord v1 → 问题 parse_error；仍以 sha256(L) 继续串链

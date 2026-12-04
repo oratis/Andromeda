@@ -174,6 +174,8 @@ pub enum InvalidAction {
     Service,
     #[error("expected a lowercase SHA-256 content digest")]
     ContentDigest,
+    #[error("inconsistent change classification")]
+    Classification,
 }
 
 pub(crate) fn check_path(path: &Path) -> Result<(), InvalidAction> {
@@ -336,6 +338,9 @@ impl Action {
                 if !crate::encoding::is_sha256(content_digest) =>
             {
                 Err(InvalidAction::ContentDigest)
+            }
+            Self::HarnessChange { classification, .. } if classification.validate().is_err() => {
+                Err(InvalidAction::Classification)
             }
             _ => Ok(()),
         }

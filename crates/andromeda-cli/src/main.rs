@@ -4,6 +4,7 @@
 mod client;
 mod cmd;
 mod failure;
+mod gate;
 mod messages;
 mod output;
 mod taskd;
@@ -91,6 +92,12 @@ enum Command {
     Whoami,
     /// Show the CLI version, build commit and target, and the daemon's version.
     Version,
+    /// LISA hook entry points (run by LISA's hooks, not by people).
+    #[command(hide = true)]
+    Gate {
+        #[command(subcommand)]
+        command: gate::GateCommand,
+    },
     /// Create, inspect, and evaluate durable tasks.
     Task {
         #[command(subcommand)]
@@ -496,6 +503,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         socket: cli.socket.clone().unwrap_or_else(client::default_socket),
     };
     match cli.command {
+        Command::Gate { command } => gate::run(command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Task { command } => run_task(
