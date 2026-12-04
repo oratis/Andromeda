@@ -155,7 +155,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   文件经符号链接解析后的**每一级上层目录**都必须属 root 或该属主，且组与其他用户不可写；带 sticky 位的目录（如 `/tmp`）例外，因为别人无法替换不属于自己的条目。
   相对路径同样按解析后的目录检查。打开前先 `stat`，FIFO、设备等非普通文件直接报 `config_unreadable`，不会卡住。
 - `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
-  账户解析（第 2 步与 `volume_owner`）随 T04-2 加入，`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
+  账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
 - **过渡期**：v2 启动序列（T04-4）落地前，`--config` 不带 `--check` 时以 64 退出并说明原因；不带 `--config` 时仍按 v0.1 的命令行参数启动任务接口，
   因为 VM 单元与足迹测量（T12、T17）还在用它们。`ANDROMEDA_CONFIG`（00 §6）也从 T04-4 起才生效，在此之前设置它不会让 v0.1 服务停掉。T04-4 切换后删除 v0.1 参数。
 
@@ -227,6 +227,20 @@ pub fn identify(
 
 实现上用 tokio 的 `UnixStream::peer_cred()`（安全 API，Linux 与 FreeBSD 均可用），
 通过 axum 的连接信息机制把 `PeerCred` 带进请求扩展。
+
+**现状（T04-2）**：判定在 [`peer.rs`](../../../crates/andromeda-daemon/src/peer.rs)，账户解析与组成员缓存在 [`accounts.rs`](../../../crates/andromeda-daemon/src/accounts.rs)，
+监听与中间件在 [`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs)。
+
+- 账户库直接读 `passwd(5)` 与 `group(5)` 文件，不经 NSS（NSS 需要 `unsafe` FFI）；镜像只用本地文件账户（T12）。同名取第一条，畸形行跳过。
+  操作员组成员 = 主组是该组，或列在该组成员表里；按 UID 查到的名字必须能再解析回同一个 UID，重复的名字借不到别人的成员身份。
+  运行时读库出错按“不是成员”处理；启动时的“不是操作员”检查读库出错则拒绝启动（`account_missing`），不放行。
+  对端凭据里的 GID 不参与判定，`setgid` 或 `newgrp` 拿不到 `operator`。
+- 第 2 步：三个用户与两个组必须存在（`account_missing`）；三个用户的 UID、两个组的 GID 互不相同（新增码 `account_collision`）；
+  `kernel`、`harness`、`tool` 的 UID 都不能是 0，也不能是操作员组成员（`tool_is_operator`）；守护进程自身 UID 不是 0（`running_as_root`）且等于 `kernel` 账户（新增码 `wrong_account`）。
+  `--check` 做除“自身 UID”以外的全部检查，并检查 `kernel/` 下每一项都属 `kernel` 账户（`volume_owner`）。
+- 中间件从请求扩展里取连接信息，取不到（TCP 监听口，或没有连接信息）就当作没有对端凭据。`LegacyTcp` 因此按第 3 行返回 `principal_unknown`；v0.1 兼容监听继续用 bearer 令牌（T04-5）。令牌模式（第 2a 行）是 T04-15（M4），本版不实现。
+- 中间件在任何其他层之前识别主体，识别失败直接 401 `principal_unknown`，响应体不含对端信息；识别结果作为 `Caller { principal, uid, listener }` 放进请求扩展。
+- 绑定监听口：路径上是一个没有进程监听的套接字（连接被拒）时删除重建；有进程在监听或路径不是套接字时报 `socket_in_use` 且不动它。绑定后设置模式（控制口 0666）。
 
 ### 4.5 端点表与访问控制
 

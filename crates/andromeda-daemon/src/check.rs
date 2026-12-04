@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use andromeda_core::InstallLayout;
 
+use crate::accounts::{self, AccountDb};
 use crate::config::{self, LoadedConfig, TrustedOwner};
 use crate::startup::{StartupFailure, Step};
 
@@ -56,7 +57,8 @@ impl std::fmt::Display for CheckReport {
     }
 }
 
-/// Run the checks that need no accounts, listeners or helper.
+/// Run the checks that need no listeners or helper. The "who am I" part of
+/// step 2 is skipped: operators run `--check` as root.
 ///
 /// # Errors
 /// The first failing step, formatted as in F07 §3.5.
@@ -64,10 +66,20 @@ pub fn run(
     config_path: &Path,
     owner: TrustedOwner,
     layout: &InstallLayout,
+    db: Box<dyn AccountDb>,
 ) -> Result<CheckReport, StartupFailure> {
-    let LoadedConfig { path, paths, .. } = config::load(config_path, owner, layout)?;
+    let LoadedConfig {
+        path,
+        paths,
+        config,
+    } = config::load(config_path, owner, layout)?;
+    let resolved = accounts::resolve(&config.accounts, db)?;
     let home = paths.home().to_owned();
-    let volume = state_volume(&home, &paths.kernel_dir())?;
+    let volume = state_volume(
+        &home,
+        &paths.kernel_dir(),
+        Some((&config.accounts.kernel, resolved.kernel)),
+    )?;
     Ok(CheckReport {
         config: path,
         home,
@@ -75,14 +87,20 @@ pub fn run(
     })
 }
 
-/// Permission check of startup step 3: directories under `kernel/` must be
-/// 0700 or stricter and files 0600 or stricter (00 §3.3). Symbolic links are
-/// refused because the kernel never creates them and they could redirect a
-/// private write elsewhere.
+/// Ownership and permission checks of startup step 3: `kernel/` is a
+/// directory, everything under it belongs to the kernel account, directories
+/// are 0700 or stricter and files 0600 or stricter (00 §3.3). Symbolic links,
+/// FIFOs, sockets and devices are refused: the kernel never creates them, and
+/// a link could redirect a private write.
 ///
 /// # Errors
-/// `kernel_permissions` naming the first offending entry and how many more there are.
-pub fn state_volume(home: &Path, kernel: &Path) -> Result<VolumeState, StartupFailure> {
+/// `volume_owner` or `kernel_permissions`, naming the first offending entry
+/// and how many more there are.
+pub fn state_volume(
+    home: &Path,
+    kernel: &Path,
+    owner: Option<(&str, u32)>,
+) -> Result<VolumeState, StartupFailure> {
     let io_failure = |path: &Path, error: std::io::Error| {
         StartupFailure::new(
             Step::StateVolume,
@@ -112,12 +130,22 @@ pub fn state_volume(home: &Path, kernel: &Path) -> Result<VolumeState, StartupFa
         Ok(_) => {}
     }
     let mut problems = Vec::new();
+    let mut foreign = Vec::new();
     let mut entries = 0usize;
     let mut stack = vec![kernel.to_owned()];
     while let Some(path) = stack.pop() {
         let meta = std::fs::symlink_metadata(&path).map_err(|e| io_failure(&path, e))?;
         let mode = meta.mode() & 0o7777;
         let file_type = meta.file_type();
+        if let Some((name, uid)) = owner
+            && meta.uid() != uid
+        {
+            foreign.push(format!(
+                "{} is owned by uid {}, expected \"{name}\" (uid {uid})",
+                path.display(),
+                meta.uid()
+            ));
+        }
         if file_type.is_symlink() {
             problems.push(format!("{} is a symbolic link", path.display()));
             continue;
@@ -150,19 +178,24 @@ pub fn state_volume(home: &Path, kernel: &Path) -> Result<VolumeState, StartupFa
             stack.extend(children.into_iter().rev());
         }
     }
-    if let Some(first) = problems.first() {
-        let more = problems.len() - 1;
-        let message = if more == 0 {
-            first.clone()
-        } else {
-            format!("{first} (and {more} more)")
-        };
-        return Err(StartupFailure::new(
-            Step::StateVolume,
-            "kernel_permissions",
-            message,
-            "sudo andromeda rescue fix-perms",
-        ));
+    for (code, list) in [
+        ("volume_owner", &foreign),
+        ("kernel_permissions", &problems),
+    ] {
+        if let Some(first) = list.first() {
+            let more = list.len() - 1;
+            let message = if more == 0 {
+                first.clone()
+            } else {
+                format!("{first} (and {more} more)")
+            };
+            return Err(StartupFailure::new(
+                Step::StateVolume,
+                code,
+                message,
+                "sudo andromeda rescue fix-perms",
+            ));
+        }
     }
     Ok(VolumeState::Private { entries })
 }

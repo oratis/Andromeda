@@ -438,6 +438,39 @@ fn ipv6_loopback_forms_are_accepted() {
     }
 }
 
+/// Account files with the default names; the kernel account is the test user.
+/// The kernel account's uid: the test user, or a stand-in when running as
+/// root because root can never be the kernel account.
+fn kernel_uid(dir: &Path) -> u32 {
+    match fs::metadata(dir).unwrap().uid() {
+        0 => 4321,
+        me => me,
+    }
+}
+
+fn accounts_db(dir: &Path) -> Box<dyn andromeda_daemon::accounts::AccountDb> {
+    let me = kernel_uid(dir);
+    let passwd = dir.join("passwd");
+    let group = dir.join("group");
+    fs::write(
+        &passwd,
+        format!(
+            "andromeda:x:{me}:{me}::/nonexistent:/usr/sbin/nologin\n\
+             lisa:x:{}:951::/nonexistent:/usr/sbin/nologin\n\
+             agent:x:{}:1000::/workspace/.home:/bin/bash\n",
+            me.wrapping_add(1),
+            me.wrapping_add(2)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &group,
+        "andromeda-operators:x:952:\nandromeda-ws:x:953:lisa,agent\n",
+    )
+    .unwrap();
+    Box::new(andromeda_daemon::accounts::FileAccountDb { passwd, group })
+}
+
 fn volume() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -449,12 +482,12 @@ fn volume() -> (tempfile::TempDir, PathBuf, PathBuf) {
 fn the_state_volume_check_accepts_absent_uninitialized_and_private_volumes() {
     let (_dir, home, kernel) = volume();
     assert_eq!(
-        check::state_volume(&home, &kernel).unwrap(),
+        check::state_volume(&home, &kernel, None).unwrap(),
         VolumeState::Absent
     );
     fs::create_dir(&home).unwrap();
     assert_eq!(
-        check::state_volume(&home, &kernel).unwrap(),
+        check::state_volume(&home, &kernel, None).unwrap(),
         VolumeState::Uninitialized
     );
     fs::create_dir_all(kernel.join("secrets")).unwrap();
@@ -471,7 +504,7 @@ fn the_state_volume_check_accepts_absent_uninitialized_and_private_volumes() {
         mode(&path, m);
     }
     assert_eq!(
-        check::state_volume(&home, &kernel).unwrap(),
+        check::state_volume(&home, &kernel, None).unwrap(),
         VolumeState::Private { entries: 4 }
     );
 }
@@ -486,7 +519,7 @@ fn any_wider_kernel_entry_or_link_refuses_with_a_count() {
     mode(&kernel.join("secrets"), 0o700);
     for wide in [0o644, 0o640, 0o604, 0o700, 0o4600, 0o610] {
         mode(&key, wide);
-        let failure = check::state_volume(&home, &kernel).unwrap_err();
+        let failure = check::state_volume(&home, &kernel, None).unwrap_err();
         assert_eq!(
             (failure.step, failure.code, failure.exit_code),
             (Step::StateVolume, "kernel_permissions", exit::DATA)
@@ -504,7 +537,7 @@ fn any_wider_kernel_entry_or_link_refuses_with_a_count() {
     mode(&kernel, 0o711);
     fs::write(kernel.join("boot.json"), "{}").unwrap();
     mode(&kernel.join("boot.json"), 0o666);
-    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    let failure = check::state_volume(&home, &kernel, None).unwrap_err();
     assert_eq!(
         failure.message,
         format!(
@@ -517,7 +550,7 @@ fn any_wider_kernel_entry_or_link_refuses_with_a_count() {
     mode(&kernel, 0o700);
     // A link could redirect a private write anywhere.
     symlink("/tmp", kernel.join("secrets/escape")).unwrap();
-    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    let failure = check::state_volume(&home, &kernel, None).unwrap_err();
     assert!(
         failure.message.ends_with("escape is a symbolic link"),
         "{}",
@@ -533,7 +566,7 @@ fn any_wider_kernel_entry_or_link_refuses_with_a_count() {
             .success()
     );
     mode(&fifo, 0o600);
-    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    let failure = check::state_volume(&home, &kernel, None).unwrap_err();
     assert!(
         failure
             .message
@@ -549,7 +582,7 @@ fn kernel_must_be_a_directory() {
     fs::create_dir(&home).unwrap();
     fs::write(&kernel, "").unwrap();
     mode(&kernel, 0o600);
-    let failure = check::state_volume(&home, &kernel).unwrap_err();
+    let failure = check::state_volume(&home, &kernel, None).unwrap_err();
     assert_eq!(failure.code, "kernel_permissions");
     assert!(failure.message.ends_with("is not a directory"));
 }
@@ -558,7 +591,7 @@ fn kernel_must_be_a_directory() {
 fn check_runs_the_config_then_the_volume() {
     let (dir, file) = config_dir("schema = 1\n[paths]\nhome = \"/nonexistent/andromeda-check\"\n");
     let owner = me(dir.path());
-    let report = check::run(&file, owner, &LINUX).unwrap();
+    let report = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap();
     assert_eq!(report.volume, VolumeState::Absent);
     assert_eq!(
         report.to_string(),
@@ -572,13 +605,50 @@ fn check_runs_the_config_then_the_volume() {
     let home = dir.path().join("vol");
     fs::create_dir_all(home.join("kernel")).unwrap();
     mode(&home.join("kernel"), 0o755);
+    if owner == TrustedOwner::ROOT {
+        std::os::unix::fs::chown(home.join("kernel"), Some(kernel_uid(dir.path())), None).unwrap();
+    }
     fs::write(
         &file,
         format!("schema = 1\n[paths]\nhome = \"{}\"\n", home.display()),
     )
     .unwrap();
-    let failure = check::run(&file, owner, &LINUX).unwrap_err();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
     assert_eq!(failure.code, "kernel_permissions");
+    mode(&home.join("kernel"), 0o700);
+    let report = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap();
+    assert_eq!(report.volume, VolumeState::Private { entries: 0 });
+
+    // Accounts are resolved too: a missing account fails at step 2.
+    fs::write(&file, "schema = 1\n[accounts]\ntool = \"nobody-here\"\n").unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(
+        (failure.step, failure.code),
+        (Step::Accounts, "account_missing")
+    );
+}
+
+#[test]
+fn every_kernel_entry_must_belong_to_the_kernel_account() {
+    let (_dir, home, kernel) = volume();
+    fs::create_dir_all(kernel.join("keys")).unwrap();
+    mode(&kernel, 0o700);
+    mode(&kernel.join("keys"), 0o700);
+    let me = fs::metadata(&kernel).unwrap().uid();
+    assert!(check::state_volume(&home, &kernel, Some(("andromeda", me))).is_ok());
+    let other = me.wrapping_add(7);
+    let failure = check::state_volume(&home, &kernel, Some(("andromeda", other))).unwrap_err();
+    assert_eq!(
+        (failure.step, failure.code, failure.exit_code),
+        (Step::StateVolume, "volume_owner", exit::DATA)
+    );
+    assert_eq!(
+        failure.message,
+        format!(
+            "{} is owned by uid {me}, expected \"andromeda\" (uid {other}) (and 1 more)",
+            kernel.display()
+        )
+    );
 }
 
 #[test]
@@ -607,6 +677,8 @@ fn the_failure_code_table_is_pinned() {
         ("account_missing", 2, 78),
         ("running_as_root", 2, 78),
         ("tool_is_operator", 2, 78),
+        ("account_collision", 2, 78),
+        ("wrong_account", 2, 78),
         ("instance_running", 3, 75),
         ("volume_owner", 3, 65),
         ("kernel_permissions", 3, 65),
@@ -647,8 +719,15 @@ fn the_binary_checks_and_refuses_a_v2_start_it_cannot_perform_yet() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if me(dir.path()) == TrustedOwner::ROOT {
-        assert!(output.status.success(), "{stderr}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("first start will initialize"));
+        // Root owns the file, so the check reaches the system account database.
+        if output.status.success() {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("first start will initialize")
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(78), "{stderr}");
+            assert!(stderr.contains("step 2 (accounts)"), "{stderr}");
+        }
     } else {
         // Not owned by root: the binary always requires a root-owned file.
         assert_eq!(output.status.code(), Some(78), "{stderr}");

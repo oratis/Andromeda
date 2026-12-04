@@ -68,6 +68,8 @@ const CODES: &[(&str, Step, u8)] = &[
     ("account_missing", Step::Accounts, exit::CONFIG),
     ("running_as_root", Step::Accounts, exit::CONFIG),
     ("tool_is_operator", Step::Accounts, exit::CONFIG),
+    ("account_collision", Step::Accounts, exit::CONFIG),
+    ("wrong_account", Step::Accounts, exit::CONFIG),
     ("instance_running", Step::StateVolume, exit::TEMPFAIL),
     ("volume_owner", Step::StateVolume, exit::DATA),
     ("kernel_permissions", Step::StateVolume, exit::DATA),

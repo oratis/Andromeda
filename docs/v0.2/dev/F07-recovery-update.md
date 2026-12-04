@@ -105,7 +105,9 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 1 | `config_invalid` | 78 | `/etc/andromeda/andromedad.toml line 12: unknown field "foo" in [listen]` | 改正该行 |
 | 2 | `account_missing` | 78 | `account "lisa" (accounts.harness) does not exist` | 镜像缺陷（T12） |
 | 2 | `running_as_root` | 78 | `refusing to run as root; start andromedad as account "andromeda"` | 经 `andromeda-init` 或 systemd 启动 |
-| 2 | `tool_is_operator` | 78 | `account "agent" is a member of "andromeda-operators"; tool and harness accounts must never be operators` | `gpasswd -d agent andromeda-operators` |
+| 2 | `tool_is_operator` | 78 | `account "agent" (accounts.tool) is a member of "andromeda-operators"; kernel, tool and harness accounts must never be operators`（UID 为 0 时写 `has uid 0`） | `gpasswd -d agent andromeda-operators` |
+| 2 | `account_collision` | 78 | `accounts "lisa" and "agent" share uid 951; kernel, harness and tool must be separate users`（两个组同 GID 时写 `groups … share gid …`） | 镜像缺陷（T12） |
+| 2 | `wrong_account` | 78 | `running as uid 1000; start andromedad as account "andromeda" (uid 950)` | 经 `andromeda-init` 或 systemd 启动 |
 | 3 | `instance_running` | 75 | `another process holds /var/lib/andromeda/kernel/.lock (pid 812)` | 停掉它；`rescue` 此时也不能进直接模式 |
 | 3 | `volume_owner` | 65 | `/var/lib/andromeda/kernel is owned by uid 1001, expected "andromeda" (uid 950)` | `sudo andromeda rescue fix-perms` |
 | 3 | `kernel_permissions` | 65 | `/var/lib/andromeda/kernel/secrets/anthropic_api_key is mode 0644, must be 0600 or stricter (and 2 more)` | 同上 |

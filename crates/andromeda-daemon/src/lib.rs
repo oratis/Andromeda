@@ -1,10 +1,16 @@
 //! Local HTTP API for the Andromeda task control plane.
 
+#[cfg(unix)]
+pub mod accounts;
 pub mod auth;
 #[cfg(unix)]
 pub mod check;
 #[cfg(unix)]
 pub mod config;
+#[cfg(unix)]
+pub mod listen;
+#[cfg(unix)]
+pub mod peer;
 pub mod startup;
 mod wire;
 
