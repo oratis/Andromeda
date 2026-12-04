@@ -58,6 +58,8 @@
 ```
 
 - `structuredContent` 只在协商到 `2025-06-18` 时附带；任何工具都不声明 `outputSchema`（§3）。
+- 现状（T09-1，[`crates/andromeda-mcp`](../../../crates/andromeda-mcp/src/lib.rs)）：`initialize` 之前除 `ping` 外的请求回 `-32002`；JSON-RPC 的 `id` 只接受字符串或整数；
+  空行忽略；未知的通知忽略。控制接口以 `ControlApi` trait 注入（CLI 提供 UNIX socket 客户端的实现，§4.2），本 crate 不含传输代码。
 
 ### 4.2 认证
 
@@ -328,6 +330,8 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 ### 4.8 并发、取消与性能
 
 - tokio 单线程运行时；每个 `tools/call` 一个任务，stdout 写入经单一通道串行化。`serve --web` 的多个会话可能并发调用。
+  现状（T09-1）：按 T10 §9 第 1 条的倾向改为阻塞式：读循环在主线程，每个 `tools/call` 一个系统线程，stdout 经互斥锁逐行写出；`andromeda` 因此不引入异步运行时。
+  被取消的请求不回应；stdin 关闭时把所有在途调用标为已取消（执行类工具据此发 TERM，T09-5）。
 - `notifications/cancelled{requestId}`：中止对应任务；执行类同时 `POST /v2/exec/{id}/signal TERM`；应用类只放弃等待，内核侧继续（T08 须保证客户端断开不打断应用，§10）。
 - stdin 关闭（LISA 退出）：对仍在运行的执行发 TERM，然后以 0 退出。
 - 目标值（M1 实测）：空闲常驻 ≤ 16 MiB；除端点本身外每次调用的额外开销 p99 ≤ 5 ms。

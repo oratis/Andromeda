@@ -1,0 +1,49 @@
+//! The `andromeda` MCP server (T09).
+//!
+//! `andromeda mcp serve` runs [`serve`] on its stdin and stdout. LISA starts
+//! one server per LISA process (as `lisa`) and talks MCP over stdio: one
+//! JSON-RPC 2.0 message per line. The server only translates: every
+//! decision is made by the trust kernel behind the control interface, which
+//! the caller provides as a [`ControlApi`] (the CLI's UNIX-socket client), so
+//! this crate has no transport and no HTTP dependency of its own.
+//!
+//! The server is a blocking loop with one thread per `tools/call` rather than
+//! an async runtime (T10 §9 Q1): the `andromeda` binary stays free of a
+//! runtime, and the server never handles more than a few calls at once.
+
+mod protocol;
+mod server;
+
+pub use protocol::{PROTOCOL_VERSIONS, negotiate};
+pub use server::{CallContext, Config, Handler, Tool, serve};
+
+use serde_json::Value;
+
+/// HTTP methods of the control interface the tools use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+/// A failed control-interface request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    /// HTTP status, or `None` when the daemon could not be reached or
+    /// answered with something that is not HTTP.
+    pub status: Option<u16>,
+    /// The daemon's error code (00 §4.4), when it gave one.
+    pub code: Option<String>,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+/// The control interface as the MCP server sees it.
+pub trait ControlApi: Send + Sync {
+    /// Sends one request and returns the JSON body of a 2xx answer.
+    ///
+    /// # Errors
+    /// Returns an [`ApiError`] for any failure; the server maps it to a tool
+    /// error (T09 §4.4.4).
+    fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError>;
+}
