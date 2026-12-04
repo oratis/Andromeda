@@ -1,9 +1,9 @@
-//! Anthropic Messages API (`POST /v1/messages`).
+//! Anthropic Messages API (`POST /v1/messages`, `/v1/messages/count_tokens`).
 
 use serde_json::{Value, json};
 
 use super::{Parsed, ToolResult, chunks, text_of};
-use crate::scenario::{Respond, Stop, to_json};
+use crate::scenario::{Fault, Respond, Stop, Usage, to_json};
 
 pub(super) fn parse(body: &Value) -> Result<Parsed, String> {
     let model = body["model"].as_str().ok_or("missing model")?.to_owned();
@@ -63,11 +63,21 @@ fn stop_reason(stop: Stop) -> &'static str {
 pub(super) fn error_type(status: u16) -> &'static str {
     match status {
         401 => "authentication_error",
+        402 => "billing_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
         429 => "rate_limit_error",
         503 | 529 => "overloaded_error",
-        400 => "invalid_request_error",
-        _ => "api_error",
+        504 => "timeout_error",
+        500..=599 => "api_error",
+        _ => "invalid_request_error",
     }
+}
+
+fn usage(u: &Usage, output_tokens: u64) -> Value {
+    json!({"input_tokens": u.input_tokens, "cache_creation_input_tokens": u.cache_write_tokens,
+           "cache_read_input_tokens": u.cache_read_tokens, "output_tokens": output_tokens})
 }
 
 pub(super) fn message(parsed: &Parsed, respond: &Respond, seq: u64) -> Value {
@@ -78,31 +88,44 @@ pub(super) fn message(parsed: &Parsed, respond: &Respond, seq: u64) -> Value {
     for call in &respond.tool_calls {
         content.push(json!({"type": "tool_use", "id": call.id, "name": call.name, "input": to_json(&call.input)}));
     }
-    json!({
+    let mut message = json!({
         "id": format!("msg_mock_{seq}"),
         "type": "message",
         "role": "assistant",
         "model": parsed.model,
         "content": content,
         "stop_reason": stop_reason(respond.stop),
-        "stop_sequence": null,
-        "usage": {"input_tokens": respond.usage.input_tokens, "output_tokens": respond.usage.output_tokens}
-    })
+        "stop_sequence": null
+    });
+    if let Some(u) = respond.usage() {
+        message["usage"] = usage(&u, u.completion());
+    }
+    message
 }
 
 fn event(kind: &str, data: &Value) -> String {
     format!("event: {kind}\ndata: {data}\n\n")
 }
 
+/// The stream: `message_start` (input usage and a first output count, as
+/// the API sends), `ping`, the content blocks, then `message_delta` with
+/// the final output count and `message_stop`, or `event: error` instead of
+/// the last two under `fault = "error_event"`.
 pub(super) fn events(parsed: &Parsed, respond: &Respond, seq: u64) -> Vec<String> {
-    let mut out = vec![event(
-        "message_start",
-        &json!({"type": "message_start", "message": {
-            "id": format!("msg_mock_{seq}"), "type": "message", "role": "assistant", "model": parsed.model,
-            "content": [], "stop_reason": null, "stop_sequence": null,
-            "usage": {"input_tokens": respond.usage.input_tokens, "output_tokens": 0}
-        }}),
-    )];
+    let mut start = json!({
+        "id": format!("msg_mock_{seq}"), "type": "message", "role": "assistant", "model": parsed.model,
+        "content": [], "stop_reason": null, "stop_sequence": null
+    });
+    if let Some(u) = respond.usage() {
+        start["usage"] = usage(&u, u.completion().min(1));
+    }
+    let mut out = vec![
+        event(
+            "message_start",
+            &json!({"type": "message_start", "message": start}),
+        ),
+        event("ping", &json!({"type": "ping"})),
+    ];
     let mut index = 0;
     if !respond.text.is_empty() {
         out.push(event(
@@ -140,11 +163,19 @@ pub(super) fn events(parsed: &Parsed, respond: &Respond, seq: u64) -> Vec<String
         ));
         index += 1;
     }
-    out.push(event(
-        "message_delta",
-        &json!({"type": "message_delta", "delta": {"stop_reason": stop_reason(respond.stop), "stop_sequence": null},
-                "usage": {"output_tokens": respond.usage.output_tokens}}),
-    ));
+    if respond.fault == Some(Fault::ErrorEvent) {
+        let kind = respond.error_type.as_deref().unwrap_or("overloaded_error");
+        out.push(event(
+            "error",
+            &json!({"type": "error", "error": {"type": kind, "message": "scripted error event"}}),
+        ));
+        return out;
+    }
+    let mut delta = json!({"type": "message_delta", "delta": {"stop_reason": stop_reason(respond.stop), "stop_sequence": null}});
+    if let Some(u) = respond.usage() {
+        delta["usage"] = json!({"output_tokens": u.completion()});
+    }
+    out.push(event("message_delta", &delta));
     out.push(event("message_stop", &json!({"type": "message_stop"})));
     out
 }

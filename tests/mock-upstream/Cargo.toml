@@ -12,7 +12,7 @@ publish = false
 axum.workspace = true
 clap.workspace = true
 futures-util = { version = "0.3.33", default-features = false, features = ["std"] }
-hyper-util = { version = "0.1.20", features = ["server", "server-auto", "service", "tokio"] }
+hyper-util = { version = "0.1.20", features = ["http1", "server", "service", "tokio"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true

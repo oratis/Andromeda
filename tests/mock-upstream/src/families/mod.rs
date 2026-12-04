@@ -6,7 +6,7 @@ mod gemini;
 mod openai;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::scenario::Respond;
 
@@ -17,6 +17,9 @@ pub enum Family {
     Openai,
     Gemini,
 }
+
+/// Every family, in a fixed order.
+pub const FAMILIES: [Family; 3] = [Family::Anthropic, Family::Openai, Family::Gemini];
 
 /// A tool result found in the request history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +90,8 @@ impl Family {
         }
     }
 
-    /// The credential header (lowercase) the provider registry injects.
+    /// The credential header (lowercase) the built-in provider registry
+    /// injects for this family.
     #[must_use]
     pub const fn auth_header(self) -> &'static str {
         match self {
@@ -103,6 +107,34 @@ impl Family {
         match self {
             Self::Openai => value.strip_prefix("Bearer ").map(str::to_owned),
             _ => Some(value.to_owned()),
+        }
+    }
+
+    /// The prefix of the model names `GET …/models` lists, chosen so that
+    /// they pass the built-in registry's `models` globs (`claude-*`,
+    /// `gemini-*`) and LISA's prefix routing (`gpt-` goes to `OpenAI`).
+    #[must_use]
+    pub const fn model_prefix(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude-",
+            Self::Openai => "gpt-",
+            Self::Gemini => "gemini-",
+        }
+    }
+
+    /// The model name this family lists for a scenario.
+    #[must_use]
+    pub fn model_name(self, scenario: &str) -> String {
+        format!("{}mock-{scenario}", self.model_prefix())
+    }
+
+    /// The response header carrying the provider's request id, if any.
+    #[must_use]
+    pub const fn request_id_header(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => Some("request-id"),
+            Self::Openai => Some("x-request-id"),
+            Self::Gemini => None,
         }
     }
 
@@ -123,7 +155,9 @@ impl Family {
         }
     }
 
-    /// Render a scripted turn. `seq` makes response ids unique.
+    /// Render a scripted turn. `seq` makes response ids unique. A
+    /// `fault = "error_event"` in `respond` ends the stream with the
+    /// family's in-stream error.
     #[must_use]
     pub fn render(self, parsed: &Parsed, respond: &Respond, stream: bool, seq: u64) -> Rendered {
         match (self, stream) {
@@ -131,24 +165,54 @@ impl Family {
             (Self::Anthropic, true) => Rendered::Events(anthropic::events(parsed, respond, seq)),
             (Self::Openai, false) => Rendered::Json(openai::completion(parsed, respond, seq)),
             (Self::Openai, true) => Rendered::Events(openai::stream_chunks(parsed, respond, seq)),
-            (Self::Gemini, false) => Rendered::Json(gemini::response(parsed, respond, None)),
+            (Self::Gemini, false) => Rendered::Json(gemini::response(parsed, respond)),
             (Self::Gemini, true) => Rendered::Events(gemini::events(parsed, respond)),
         }
     }
 
-    /// The family's error body.
+    /// The family's error type for an HTTP status: Anthropic `error.type`,
+    /// `OpenAI` `error.type`, Gemini `error.status`.
     #[must_use]
-    pub fn error(self, status: u16, kind: &str, message: &str) -> Value {
+    pub fn error_type(self, status: u16) -> &'static str {
         match self {
-            Self::Anthropic => serde_json::json!({
+            Self::Anthropic => anthropic::error_type(status),
+            Self::Openai => openai::error_type(status),
+            Self::Gemini => gemini::error_status(status),
+        }
+    }
+
+    /// The family's error body. `error_type` overrides the default for
+    /// `status`.
+    #[must_use]
+    pub fn error(self, status: u16, error_type: Option<&str>, message: &str) -> Value {
+        let kind = error_type.unwrap_or_else(|| self.error_type(status));
+        match self {
+            Self::Anthropic => json!({
                 "type": "error",
-                "error": {"type": anthropic::error_type(status), "message": format!("{kind}: {message}")}
+                "error": {"type": kind, "message": message}
             }),
-            Self::Openai => serde_json::json!({
-                "error": {"message": format!("{kind}: {message}"), "type": kind, "code": kind}
+            Self::Openai => json!({
+                "error": {"message": message, "type": kind, "param": null, "code": openai::error_code(status)}
             }),
-            Self::Gemini => serde_json::json!({
-                "error": {"code": status, "message": format!("{kind}: {message}"), "status": gemini::error_status(status)}
+            Self::Gemini => json!({
+                "error": {"code": status, "message": message, "status": kind}
+            }),
+        }
+    }
+
+    /// One model in the family's format.
+    #[must_use]
+    pub fn model(self, name: &str) -> Value {
+        match self {
+            Self::Anthropic => json!({
+                "type": "model", "id": name, "display_name": name, "created_at": "2026-01-01T00:00:00Z"
+            }),
+            Self::Openai => json!({
+                "id": name, "object": "model", "created": 0, "owned_by": "andromeda-mock"
+            }),
+            Self::Gemini => json!({
+                "name": format!("models/{name}"), "displayName": name,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]
             }),
         }
     }
@@ -156,18 +220,23 @@ impl Family {
     /// The model list in the family's format.
     #[must_use]
     pub fn models(self, names: &[String]) -> Value {
+        let items: Vec<Value> = names.iter().map(|n| self.model(n)).collect();
         match self {
-            Self::Anthropic => serde_json::json!({
-                "data": names.iter().map(|n| serde_json::json!({"type": "model", "id": n, "display_name": n, "created_at": "2026-01-01T00:00:00Z"})).collect::<Vec<_>>(),
-                "has_more": false, "first_id": names.first(), "last_id": names.last()
+            Self::Anthropic => json!({
+                "data": items, "has_more": false, "first_id": names.first(), "last_id": names.last()
             }),
-            Self::Openai => serde_json::json!({
-                "object": "list",
-                "data": names.iter().map(|n| serde_json::json!({"id": n, "object": "model", "created": 0, "owned_by": "andromeda-mock"})).collect::<Vec<_>>()
-            }),
-            Self::Gemini => serde_json::json!({
-                "models": names.iter().map(|n| serde_json::json!({"name": format!("models/{n}"), "displayName": n, "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]})).collect::<Vec<_>>()
-            }),
+            Self::Openai => json!({"object": "list", "data": items}),
+            Self::Gemini => json!({"models": items}),
+        }
+    }
+
+    /// The answer to a token count (Anthropic `count_tokens`, Gemini
+    /// `:countTokens`; `OpenAI` has no such endpoint and is never routed here).
+    #[must_use]
+    pub fn count_tokens(self, tokens: u64) -> Value {
+        match self {
+            Self::Anthropic | Self::Openai => json!({"input_tokens": tokens}),
+            Self::Gemini => json!({"totalTokens": tokens}),
         }
     }
 }

@@ -15,19 +15,22 @@ struct Args {
     /// Directory of scenario files.
     #[arg(long, default_value = "tests/mock-upstream/scenarios")]
     scenarios: PathBuf,
-    /// `expected-keys.toml`: host name → the fake key the gateway must inject.
+    /// `expected-keys.toml`: host name → the credential the gateway must
+    /// inject (a key, `{ header, value }`, or `{ none = true }`).
     #[arg(long)]
     expected_keys: PathBuf,
     /// Where the providers are served (TLS unless --plain).
     #[arg(long, default_value = "0.0.0.0:443")]
     listen: SocketAddr,
-    /// Where the control interface is served (plain HTTP).
+    /// Where the control interface is served (plain HTTP, no
+    /// authentication): an address the system under test cannot reach.
     #[arg(long, default_value = "127.0.0.1:9099")]
     control: SocketAddr,
     /// Write the test CA certificate here (PEM).
     #[arg(long)]
     ca_out: Option<PathBuf>,
-    /// Serve the providers over plain HTTP (local debugging only).
+    /// Serve the providers over plain HTTP: local debugging, or the
+    /// `http://` base URL of a `network = "local"` provider.
     #[arg(long)]
     plain: bool,
 }
@@ -56,7 +59,7 @@ async fn main() -> ExitCode {
                 std::fs::write(path, &pki.ca_pem)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             }
-            serve::tls(providers, app, TlsAcceptor::from(pki.server)).await
+            match serve::tls(providers, app, TlsAcceptor::from(pki.server)).await {}
         };
         control_task.abort();
         served.map_err(|e| e.to_string())

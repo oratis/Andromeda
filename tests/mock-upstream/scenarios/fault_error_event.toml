@@ -1,0 +1,9 @@
+schema = 1
+name = "fault_error_event"
+description = "Start answering, then end the stream with the family's in-stream error"
+
+[[turn]]
+[turn.respond]
+text = "This answer is cut short by an overload."
+fault = "error_event"
+usage = { input_tokens = 12, output_tokens = 8 }

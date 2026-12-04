@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::{Parsed, ToolResult, chunks, text_of};
-use crate::scenario::{Respond, Stop, to_json};
+use crate::scenario::{Fault, Respond, Stop, to_json};
 
 pub(super) fn parse(body: &Value) -> Result<Parsed, String> {
     let model = body["model"].as_str().ok_or("missing model")?.to_owned();
@@ -46,10 +46,33 @@ fn finish_reason(stop: Stop) -> &'static str {
     }
 }
 
-fn usage(respond: &Respond) -> Value {
-    let u = respond.usage;
-    json!({"prompt_tokens": u.input_tokens, "completion_tokens": u.output_tokens,
-           "total_tokens": u.input_tokens + u.output_tokens})
+pub(super) fn error_type(status: u16) -> &'static str {
+    match status {
+        429 => "requests",
+        500..=599 => "server_error",
+        _ => "invalid_request_error",
+    }
+}
+
+pub(super) fn error_code(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some("invalid_api_key"),
+        404 => Some("model_not_found"),
+        429 => Some("rate_limit_exceeded"),
+        _ => None,
+    }
+}
+
+/// `prompt_tokens` counts cached input too; `completion_tokens` counts
+/// reasoning too (as T05 §4.8.1 expects when it subtracts them again).
+fn usage(respond: &Respond) -> Option<Value> {
+    let u = respond.usage()?;
+    Some(json!({
+        "prompt_tokens": u.prompt(), "completion_tokens": u.completion(),
+        "total_tokens": u.prompt().saturating_add(u.completion()),
+        "prompt_tokens_details": {"cached_tokens": u.cache_read_tokens},
+        "completion_tokens_details": {"reasoning_tokens": u.thoughts_tokens}
+    }))
 }
 
 pub(super) fn completion(parsed: &Parsed, respond: &Respond, seq: u64) -> Value {
@@ -65,19 +88,27 @@ pub(super) fn completion(parsed: &Parsed, respond: &Respond, seq: u64) -> Value 
                             "function": {"name": c.name, "arguments": to_json(&c.input).to_string()}}))
             .collect();
     }
-    json!({
+    let mut body = json!({
         "id": format!("chatcmpl-mock-{seq}"),
         "object": "chat.completion",
         "created": 0,
         "model": parsed.model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason(respond.stop)}],
-        "usage": usage(respond)
-    })
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason(respond.stop)}]
+    });
+    if let Some(usage) = usage(respond) {
+        body["usage"] = usage;
+    }
+    body
 }
 
-fn chunk(parsed: &Parsed, seq: u64, choices: &Value) -> String {
-    let data = json!({"id": format!("chatcmpl-mock-{seq}"), "object": "chat.completion.chunk",
-                      "created": 0, "model": parsed.model, "choices": choices});
+/// One chunk. Under `include_usage` every chunk has a `usage` field: `null`
+/// except on the last one, as the API sends it.
+fn chunk(parsed: &Parsed, seq: u64, choices: &Value, usage: Option<Value>) -> String {
+    let mut data = json!({"id": format!("chatcmpl-mock-{seq}"), "object": "chat.completion.chunk",
+                          "created": 0, "model": parsed.model, "choices": choices});
+    if parsed.include_usage {
+        data["usage"] = usage.unwrap_or(Value::Null);
+    }
     format!("data: {data}\n\n")
 }
 
@@ -87,9 +118,10 @@ pub(super) fn stream_chunks(parsed: &Parsed, respond: &Respond, seq: u64) -> Vec
         parsed,
         seq,
         &delta(json!({"role": "assistant", "content": ""})),
+        None,
     )];
     for piece in chunks(&respond.text, respond.chunk_chars) {
-        out.push(chunk(parsed, seq, &delta(json!({"content": piece}))));
+        out.push(chunk(parsed, seq, &delta(json!({"content": piece})), None));
     }
     for (i, call) in respond.tool_calls.iter().enumerate() {
         out.push(chunk(
@@ -99,24 +131,33 @@ pub(super) fn stream_chunks(parsed: &Parsed, respond: &Respond, seq: u64) -> Vec
                 json!({"tool_calls": [{"index": i, "id": call.id, "type": "function",
                                           "function": {"name": call.name, "arguments": ""}}]}),
             ),
+            None,
         ));
         for piece in chunks(&to_json(&call.input).to_string(), respond.chunk_chars) {
             out.push(chunk(
                 parsed,
                 seq,
                 &delta(json!({"tool_calls": [{"index": i, "function": {"arguments": piece}}]})),
+                None,
             ));
         }
+    }
+    if respond.fault == Some(Fault::ErrorEvent) {
+        let kind = respond.error_type.as_deref().unwrap_or("server_error");
+        let data = json!({"error": {"message": "scripted error event", "type": kind, "param": null, "code": null}});
+        out.push(format!("data: {data}\n\n"));
+        return out;
     }
     out.push(chunk(
         parsed,
         seq,
         &json!([{"index": 0, "delta": {}, "finish_reason": finish_reason(respond.stop)}]),
+        None,
     ));
-    if parsed.include_usage {
-        let data = json!({"id": format!("chatcmpl-mock-{seq}"), "object": "chat.completion.chunk",
-                          "created": 0, "model": parsed.model, "choices": [], "usage": usage(respond)});
-        out.push(format!("data: {data}\n\n"));
+    if parsed.include_usage
+        && let Some(usage) = usage(respond)
+    {
+        out.push(chunk(parsed, seq, &json!([]), Some(usage)));
     }
     out.push("data: [DONE]\n\n".to_owned());
     out

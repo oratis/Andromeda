@@ -18,7 +18,11 @@
     "object",
     "usage",
     "usage.completion_tokens",
+    "usage.completion_tokens_details",
+    "usage.completion_tokens_details.reasoning_tokens",
     "usage.prompt_tokens",
+    "usage.prompt_tokens_details",
+    "usage.prompt_tokens_details.cached_tokens",
     "usage.total_tokens"
   ],
   "chat.completion.chunk": [
@@ -41,7 +45,18 @@
     "object",
     "usage",
     "usage.completion_tokens",
+    "usage.completion_tokens_details",
+    "usage.completion_tokens_details.reasoning_tokens",
     "usage.prompt_tokens",
+    "usage.prompt_tokens_details",
+    "usage.prompt_tokens_details.cached_tokens",
     "usage.total_tokens"
+  ],
+  "error": [
+    "error",
+    "error.code",
+    "error.message",
+    "error.param",
+    "error.type"
   ]
 }

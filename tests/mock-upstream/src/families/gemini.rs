@@ -1,13 +1,17 @@
-//! Gemini (`POST /v1beta/models/{model}:generateContent` and
-//! `:streamGenerateContent?alt=sse`).
+//! Gemini (`POST /v1beta/models/{model}:generateContent`,
+//! `:streamGenerateContent?alt=sse` and `:countTokens`).
 
 use serde_json::{Value, json};
 
 use super::{Parsed, ToolResult, chunks};
-use crate::scenario::{Respond, Stop, to_json};
+use crate::scenario::{Fault, Respond, Stop, Usage, to_json};
 
 pub(super) fn parse(body: &Value, model: &str, stream: bool) -> Result<Parsed, String> {
-    let contents = body["contents"].as_array().ok_or("missing contents")?;
+    // `:countTokens` may wrap the request in `generateContentRequest`.
+    let contents = body["contents"]
+        .as_array()
+        .or_else(|| body["generateContentRequest"]["contents"].as_array())
+        .ok_or("missing contents")?;
     let mut parsed = Parsed {
         model: model.to_owned(),
         stream,
@@ -65,50 +69,113 @@ pub(super) fn error_status(status: u16) -> &'static str {
     match status {
         400 => "INVALID_ARGUMENT",
         401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        409 => "ABORTED",
         429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        501 => "UNIMPLEMENTED",
         503 => "UNAVAILABLE",
-        _ => "INTERNAL",
+        504 => "DEADLINE_EXCEEDED",
+        500..=599 => "INTERNAL",
+        _ => "FAILED_PRECONDITION",
     }
 }
 
-fn usage(respond: &Respond) -> Value {
-    let u = respond.usage;
-    json!({"promptTokenCount": u.input_tokens, "candidatesTokenCount": u.output_tokens,
-           "totalTokenCount": u.input_tokens + u.output_tokens})
+/// `usageMetadata` with `candidates` output tokens so far. Cache and
+/// thought counts appear only when non-zero, as the API sends them.
+fn usage(u: &Usage, candidates: u64, last: bool) -> Value {
+    let thoughts = if last { u.thoughts_tokens } else { 0 };
+    let mut out = json!({
+        "promptTokenCount": u.prompt(), "candidatesTokenCount": candidates,
+        "totalTokenCount": u.prompt().saturating_add(candidates).saturating_add(thoughts)
+    });
+    if u.cache_read_tokens > 0 {
+        out["cachedContentTokenCount"] = json!(u.cache_read_tokens);
+    }
+    if thoughts > 0 {
+        out["thoughtsTokenCount"] = json!(thoughts);
+    }
+    out
 }
 
-/// One response object. `text` overrides the scripted text (for chunks);
-/// `None` renders the whole turn.
-pub(super) fn response(parsed: &Parsed, respond: &Respond, text: Option<&str>) -> Value {
+fn chunk(
+    parsed: &Parsed,
+    parts: &[Value],
+    finish: Option<&str>,
+    usage_metadata: Option<Value>,
+) -> Value {
+    let mut candidate = json!({"content": {"role": "model", "parts": parts}, "index": 0});
+    if let Some(finish) = finish {
+        candidate["finishReason"] = json!(finish);
+    }
+    let mut out = json!({"candidates": [candidate], "modelVersion": parsed.model});
+    if let Some(usage_metadata) = usage_metadata {
+        out["usageMetadata"] = usage_metadata;
+    }
+    out
+}
+
+fn final_parts(respond: &Respond, text: &str) -> Vec<Value> {
     let mut parts = Vec::new();
-    let text = text.unwrap_or(&respond.text);
     if !text.is_empty() {
         parts.push(json!({"text": text}));
     }
     for call in &respond.tool_calls {
         parts.push(json!({"functionCall": {"name": call.name, "args": to_json(&call.input)}}));
     }
-    json!({
-        "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": finish_reason(respond.stop), "index": 0}],
-        "usageMetadata": usage(respond),
-        "modelVersion": parsed.model
-    })
+    parts
 }
 
+/// The whole turn as one response object.
+pub(super) fn response(parsed: &Parsed, respond: &Respond) -> Value {
+    chunk(
+        parsed,
+        &final_parts(respond, &respond.text),
+        Some(finish_reason(respond.stop)),
+        respond.usage().map(|u| usage(&u, u.output_tokens, true)),
+    )
+}
+
+/// The stream: one chunk per text piece, each with `usageMetadata` counting
+/// the output so far, so only the last chunk's counts are the totals; the
+/// last chunk also carries the tool calls and the finish reason.
 pub(super) fn events(parsed: &Parsed, respond: &Respond) -> Vec<String> {
+    let frame = |value: &Value| format!("data: {value}\n\n");
     let pieces = chunks(&respond.text, respond.chunk_chars);
-    let mut out = Vec::new();
-    let last = pieces.len().saturating_sub(1);
-    for piece in pieces.iter().take(last) {
-        let data = json!({"candidates": [{"content": {"role": "model", "parts": [{"text": piece}]}, "index": 0}],
-                          "modelVersion": parsed.model});
-        out.push(format!("data: {data}\n\n"));
+    let u = respond.usage();
+    let n = pieces.len().max(1) as u128;
+    let so_far = |i: usize| {
+        u.map(|u| {
+            let partial = u128::from(u.output_tokens) * (i as u128 + 1) / n;
+            usage(&u, u64::try_from(partial).unwrap_or(u.output_tokens), false)
+        })
+    };
+    let error_event = respond.fault == Some(Fault::ErrorEvent);
+    let intermediate = if error_event {
+        pieces.len()
+    } else {
+        pieces.len().saturating_sub(1)
+    };
+    let mut out: Vec<String> = pieces
+        .iter()
+        .take(intermediate)
+        .enumerate()
+        .map(|(i, piece)| frame(&chunk(parsed, &[json!({"text": piece})], None, so_far(i))))
+        .collect();
+    if error_event {
+        let kind = respond.error_type.as_deref().unwrap_or("INTERNAL");
+        out.push(frame(
+            &json!({"error": {"code": 500, "message": "scripted error event", "status": kind}}),
+        ));
+        return out;
     }
-    // The final chunk carries the tool calls, the finish reason and usage.
     let tail = pieces.last().map_or("", String::as_str);
-    out.push(format!(
-        "data: {}\n\n",
-        response(parsed, respond, Some(tail))
-    ));
+    out.push(frame(&chunk(
+        parsed,
+        &final_parts(respond, tail),
+        Some(finish_reason(respond.stop)),
+        u.map(|u| usage(&u, u.output_tokens, true)),
+    )));
     out
 }

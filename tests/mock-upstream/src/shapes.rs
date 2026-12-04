@@ -50,10 +50,14 @@ pub fn paths(value: &Value) -> BTreeSet<String> {
     out
 }
 
-/// The event type a shape is filed under: `type` (`anthropic`), `object`
+/// The event type a shape is filed under: `error` for an error body or
+/// in-stream error of any family, else `type` (`anthropic`), `object`
 /// (`openai`), or `response` (`gemini` and non-streamed bodies).
 #[must_use]
 pub fn kind(value: &Value) -> String {
+    if value["error"].is_object() {
+        return "error".to_owned();
+    }
     value["type"]
         .as_str()
         .or_else(|| value["object"].as_str())

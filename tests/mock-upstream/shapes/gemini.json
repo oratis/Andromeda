@@ -1,4 +1,10 @@
 {
+  "error": [
+    "error",
+    "error.code",
+    "error.message",
+    "error.status"
+  ],
   "response": [
     "candidates",
     "candidates[].content",
@@ -12,8 +18,10 @@
     "candidates[].index",
     "modelVersion",
     "usageMetadata",
+    "usageMetadata.cachedContentTokenCount",
     "usageMetadata.candidatesTokenCount",
     "usageMetadata.promptTokenCount",
+    "usageMetadata.thoughtsTokenCount",
     "usageMetadata.totalTokenCount"
   ]
 }
