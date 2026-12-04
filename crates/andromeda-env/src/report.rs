@@ -160,8 +160,10 @@ pub struct KernelFinding {
     pub no_new_privs: Option<bool>,
     pub yama_ptrace_scope: Option<u8>,
     pub userns: UsernsFinding,
-    /// `/dev/kvm` exists as character device 10:232. Says nothing about usability.
-    pub kvm_present: bool,
+    /// `/dev/kvm` exists as character device 10:232. Says nothing about
+    /// usability. `None` when not probed (the platform stubs); the Linux
+    /// collector always probes.
+    pub kvm_present: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,13 +203,15 @@ pub struct MountFinding {
     pub class: MountClass,
     /// Classification rule `M1`–`M7` and a short reason.
     pub rule: String,
-    pub reliability: Reliability,
+    /// `None` for M7: the mount is only reported, nothing is concluded.
+    pub reliability: Option<Reliability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityFinding {
-    pub kernel_uid: u32,
+    /// `None` when unknown; an unknown UID never counts as separated.
+    pub kernel_uid: Option<u32>,
     pub harness_uid: Option<u32>,
     pub tool_uid: Option<u32>,
 }
@@ -234,14 +238,22 @@ pub struct EnvReport {
 }
 
 impl EnvReport {
-    /// Lowercase hex sha256 of the canonical JSON, recorded in
-    /// `posture.determined` instead of the report itself.
+    /// Lowercase hex sha256 of the canonical JSON without `collected_at`,
+    /// recorded in `posture.determined` instead of the report itself. Like
+    /// `Posture::digest` leaving out `determined_at`, the same facts give
+    /// the same digest whenever they were collected (T07 §4.8).
     ///
     /// # Errors
     /// Fails when a mount path is not UTF-8.
     pub fn digest(&self) -> Result<String, serde_json::Error> {
         use sha2::{Digest, Sha256};
-        let value = serde_json::to_value(self)?;
+        let serde_json::Value::Object(mut fields) = serde_json::to_value(self)? else {
+            return Err(serde::ser::Error::custom(
+                "expected the report to serialize as an object",
+            ));
+        };
+        fields.remove("collected_at");
+        let value = serde_json::Value::Object(fields);
         let canonical = andromeda_core::encoding::canonical_json::to_string(&value);
         Ok(andromeda_core::encoding::hex::encode(&Sha256::digest(
             canonical.as_bytes(),
