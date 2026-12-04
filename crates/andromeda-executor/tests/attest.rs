@@ -7,14 +7,16 @@ use andromeda_core::{
     EgressControl, InstallLayout, IsolationLevel, MachineBoundary, Paths, Posture, PostureKind,
     PrincipalSeparation, SandboxFeature,
 };
+use andromeda_core::{IsolationAttestation, NetworkNeed};
 use andromeda_executor::attest::{
-    BACKEND_LANDLOCK, BACKEND_NONE, BACKEND_UID, from_applied, handshake_facts, none_attestation,
-    personal_data_hidden, predicted,
+    BACKEND_LANDLOCK, BACKEND_NONE, BACKEND_UID, covers, from_applied, handshake_facts,
+    none_attestation, personal_data_hidden, predicted,
 };
 use andromeda_executor::profile::{PathContext, Profile, ProfileSet, builtin::FACTORY};
 use andromeda_executor::proto::{
-    Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, HelperCapabilities, HelperMessage,
-    InetRule, LandlockStatus, ProfileName,
+    Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, HelperCapabilities,
+    HelperMessage, InetRule, LandlockStatus, OnDisconnect, ProfileName, Requirements, SpawnId,
+    SpawnKind, SpawnLimits, SpawnRequest, Started, StdioMode, StdioPlan,
 };
 
 const KERNEL_UID: u32 = 950;
@@ -72,6 +74,66 @@ fn full_applied() -> Applied {
     }
 }
 
+fn request_for(id: SpawnId, hidden: &[&str]) -> SpawnRequest {
+    SpawnRequest {
+        spawn_id: id,
+        kind: SpawnKind::Exec,
+        account: Account::Tool,
+        profile: ProfileName::new("workspace").unwrap(),
+        program: "cargo".into(),
+        args: vec!["build".into()],
+        env: std::collections::BTreeMap::new(),
+        cwd: "/workspace".into(),
+        write_roots: Vec::new(),
+        hidden_paths: hidden.iter().map(PathBuf::from).collect(),
+        network: NetworkNeed::None,
+        limits: SpawnLimits {
+            wall_seconds: 60,
+            cpu_seconds: None,
+            memory_bytes: None,
+            max_processes: None,
+        },
+        stdio: StdioPlan {
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Pipe,
+            stderr: StdioMode::Pipe,
+        },
+        on_disconnect: OnDisconnect::Kill,
+        require: Requirements {
+            landlock: true,
+            seccomp: true,
+            cgroup: true,
+        },
+        label: "exec:test".into(),
+    }
+}
+
+/// `applied` as the helper would report it for a request hiding `hidden`.
+fn started(applied: &Applied, hidden: &[&str]) -> (Started, SpawnRequest) {
+    let request = request_for(applied.spawn_id, hidden);
+    let digest = request.launch_digest().unwrap();
+    let mut applied = applied.clone();
+    applied.launch_digest.clone_from(&digest);
+    let started = Started {
+        spawn_id: applied.spawn_id,
+        program_resolved: applied.program_resolved.clone(),
+        applied: Box::new(applied),
+        launch_digest: digest,
+    };
+    (started, request)
+}
+
+fn attest(
+    applied: &Applied,
+    p: &Posture,
+    hidden: &[&str],
+    granted: &[&str],
+) -> IsolationAttestation {
+    let (started, request) = started(applied, hidden);
+    let granted: Vec<PathBuf> = granted.iter().map(PathBuf::from).collect();
+    from_applied(&started, &request, KERNEL_UID, p, &granted).unwrap()
+}
+
 fn all_features() -> BTreeSet<SandboxFeature> {
     BTreeSet::from([
         SandboxFeature::UidSeparation,
@@ -94,7 +156,7 @@ fn without(features: &[SandboxFeature]) -> BTreeSet<SandboxFeature> {
 
 #[test]
 fn a_fully_applied_spawn_attests_everything() {
-    let a = from_applied(&full_applied(), KERNEL_UID, &posture(&[]), &[], &[]);
+    let a = attest(&full_applied(), &posture(&[]), &[], &[]);
     assert_eq!(a.level, IsolationLevel::Sandbox);
     assert_eq!(a.features, all_features());
     assert_eq!(a.boundary, MachineBoundary::Container);
@@ -107,7 +169,7 @@ fn each_missing_mechanism_removes_exactly_its_feature() {
         CgroupLimits, Landlock, NoNewPrivs, PersonalDataHidden, Seccomp, UidSeparation,
     };
     type Edit = fn(&mut Applied);
-    let cases: [(Edit, Vec<SandboxFeature>, IsolationLevel, &str); 7] = [
+    let cases: [(Edit, Vec<SandboxFeature>, IsolationLevel, &str); 8] = [
         (
             |a| a.uid = KERNEL_UID,
             vec![UidSeparation],
@@ -151,11 +213,18 @@ fn each_missing_mechanism_removes_exactly_its_feature() {
             IsolationLevel::Sandbox,
             BACKEND_LANDLOCK,
         ),
+        // Without a known ABI it is not Landlock either, and hides nothing.
+        (
+            |a| a.landlock.abi = None,
+            vec![Landlock { abi: 6 }, PersonalDataHidden],
+            IsolationLevel::Sandbox,
+            BACKEND_UID,
+        ),
     ];
     for (edit, missing, level, backend) in cases {
         let mut applied = full_applied();
         edit(&mut applied);
-        let a = from_applied(&applied, KERNEL_UID, &posture(&[]), &[], &[]);
+        let a = attest(&applied, &posture(&[]), &[], &[]);
         assert_eq!(a.features, without(&missing), "{missing:?}");
         assert_eq!(
             (a.level, a.backend.as_str()),
@@ -179,16 +248,34 @@ fn personal_data_is_hidden_only_when_every_ungranted_mount_is() {
         &hidden(&["/mnt/host/Projects"]),
         &[]
     ));
-    // A mount a human granted for this call need not be hidden.
+    // A mount a human granted as a whole need not be hidden.
     assert!(personal_data_hidden(
         &p,
         &hidden(&["/mnt/host/Projects"]),
         &hidden(&["/data"])
     ));
-    assert!(personal_data_hidden(
+    // A grant strictly inside a mount does not exempt the mount: it still
+    // needs a hidden ancestor (fail closed).
+    assert!(!personal_data_hidden(
         &p,
         &hidden(&["/mnt/host/Projects"]),
         &hidden(&["/data/sub"])
+    ));
+    // Empty or relative paths neither hide nor exempt anything.
+    assert!(!personal_data_hidden(
+        &p,
+        &hidden(&["", "/mnt/host/Projects"]),
+        &[]
+    ));
+    assert!(!personal_data_hidden(
+        &p,
+        &hidden(&["/mnt/host/Projects"]),
+        &hidden(&[""])
+    ));
+    assert!(!personal_data_hidden(
+        &p,
+        &hidden(&["/mnt/host/Projects"]),
+        &hidden(&["data"])
     ));
     // A hidden ancestor covers the mount.
     assert!(personal_data_hidden(
@@ -199,22 +286,53 @@ fn personal_data_is_hidden_only_when_every_ungranted_mount_is() {
     assert!(personal_data_hidden(&posture(&[]), &[], &[]));
 
     let applied = full_applied();
-    let a = from_applied(
-        &applied,
-        KERNEL_UID,
-        &p,
-        &hidden(&["/mnt/host/Projects"]),
-        &[],
-    );
+    let a = attest(&applied, &p, &["/mnt/host/Projects"], &[]);
     assert!(!a.features.contains(&SandboxFeature::PersonalDataHidden));
-    let a = from_applied(
-        &applied,
-        KERNEL_UID,
-        &p,
-        &hidden(&["/mnt/host/Projects", "/data"]),
-        &[],
-    );
+    let a = attest(&applied, &p, &["/mnt/host/Projects", "/data"], &[]);
     assert!(a.features.contains(&SandboxFeature::PersonalDataHidden));
+}
+
+/// A record only attests the spawn and launch it was produced for.
+#[test]
+fn records_of_another_spawn_or_launch_attest_nothing() {
+    let p = posture(&[]);
+    let (started, request) = started(&full_applied(), &[]);
+    assert!(from_applied(&started, &request, KERNEL_UID, &p, &[]).is_some());
+
+    let mut other = request.clone();
+    other.spawn_id = SpawnId::new();
+    assert_eq!(from_applied(&started, &other, KERNEL_UID, &p, &[]), None);
+
+    let mut changed = request.clone();
+    changed.args.push("--release".into());
+    assert_eq!(from_applied(&started, &changed, KERNEL_UID, &p, &[]), None);
+
+    let mut swapped = started.clone();
+    swapped.applied.spawn_id = SpawnId::new();
+    assert_eq!(from_applied(&swapped, &request, KERNEL_UID, &p, &[]), None);
+
+    let mut forged = started;
+    forged.applied.launch_digest = "0".repeat(64);
+    assert_eq!(from_applied(&forged, &request, KERNEL_UID, &p, &[]), None);
+}
+
+#[test]
+fn a_start_must_cover_its_prediction() {
+    let caps = capabilities();
+    let predicted = predicted(
+        Some(&caps),
+        &profile("workspace"),
+        MachineBoundary::Container,
+    );
+    let p = posture(&[]);
+    let actual = attest(&full_applied(), &p, &[], &[]);
+    assert!(covers(&actual, &predicted));
+    let mut weaker = full_applied();
+    weaker.hidden_ok = false;
+    assert!(!covers(&attest(&weaker, &p, &[], &[]), &predicted));
+    let mut root = full_applied();
+    root.uid = 0;
+    assert!(!covers(&attest(&root, &p, &[], &[]), &predicted));
 }
 
 fn capabilities() -> HelperCapabilities {
@@ -286,6 +404,12 @@ fn predictions_follow_the_handshake() {
         IsolationLevel::None
     );
 
+    let mut no_nnp = capabilities();
+    no_nnp.no_new_privs = false;
+    let a = predicted(Some(&no_nnp), &workspace, MachineBoundary::Container);
+    assert!(!a.features.contains(&SandboxFeature::NoNewPrivs));
+    assert_eq!(a.level, IsolationLevel::None);
+
     let none = predicted(None, &workspace, MachineBoundary::Container);
     assert_eq!(none, none_attestation(MachineBoundary::Container));
     assert_eq!(
@@ -293,6 +417,64 @@ fn predictions_follow_the_handshake() {
         (IsolationLevel::None, BACKEND_NONE)
     );
     assert!(none.features.is_empty());
+}
+
+/// A failed selftest of the identity a profile runs as removes what the
+/// check disproved; the other identity's failures do not matter.
+#[test]
+fn selftest_failures_remove_what_they_disproved() {
+    let workspace = profile("workspace");
+    let lisa_profile = profile("service-lisa");
+    for (tool, harness, workspace_missing, lisa_missing) in [
+        (
+            vec!["landlock_write"],
+            vec![],
+            vec![
+                SandboxFeature::Landlock { abi: 6 },
+                SandboxFeature::PersonalDataHidden,
+            ],
+            vec![],
+        ),
+        (
+            vec!["seccomp"],
+            vec![],
+            vec![SandboxFeature::Seccomp],
+            vec![],
+        ),
+        (
+            vec![],
+            vec!["uid"],
+            vec![],
+            vec![SandboxFeature::UidSeparation],
+        ),
+        (
+            vec!["not_run"],
+            vec![],
+            vec![
+                SandboxFeature::UidSeparation,
+                SandboxFeature::Landlock { abi: 6 },
+                SandboxFeature::PersonalDataHidden,
+                SandboxFeature::Seccomp,
+            ],
+            vec![],
+        ),
+    ] {
+        let mut failed = capabilities();
+        failed.selftest.tool.failed = tool.iter().map(|c| (*c).to_owned()).collect();
+        failed.selftest.harness.failed = harness.iter().map(|c| (*c).to_owned()).collect();
+        let w = predicted(Some(&failed), &workspace, MachineBoundary::Vm);
+        assert_eq!(
+            w.features,
+            without(&workspace_missing),
+            "{tool:?} {harness:?}"
+        );
+        let l = predicted(Some(&failed), &lisa_profile, MachineBoundary::Vm);
+        let mut lisa_expected = without(&[SandboxFeature::PersonalDataHidden]);
+        for f in &lisa_missing {
+            lisa_expected.remove(f);
+        }
+        assert_eq!(l.features, lisa_expected, "{tool:?} {harness:?}");
+    }
 }
 
 #[test]
@@ -306,7 +488,11 @@ fn handshake_facts_map_the_report_for_t07() {
     assert_eq!(facts.features, all_features());
     assert_eq!(facts.caps, ["kill", "setgid", "setuid"]);
     assert_eq!(facts.selftest_failed, ["harness:seccomp"]);
-    // An unverified filter is not an enforced one.
+    // An unverified filter is not an enforced one, nor an uninstalled one
+    // with a stale verification time.
+    let mut stale = caps.clone();
+    stale.egress_filter.installed = false;
+    assert!(!handshake_facts(&stale, &profile("workspace")).egress_filter);
     caps.egress_filter.verified_at = None;
     assert!(!handshake_facts(&caps, &profile("workspace")).egress_filter);
 }

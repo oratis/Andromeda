@@ -11,7 +11,9 @@ use andromeda_core::{
 };
 
 use crate::profile::Profile;
-use crate::proto::{Applied, HelperCapabilities, LandlockStatus, NamespacesReport};
+use crate::proto::{
+    Account, Applied, HelperCapabilities, LandlockStatus, NamespacesReport, SpawnRequest, Started,
+};
 
 /// Backend name with Landlock in force.
 pub const BACKEND_LANDLOCK: &str = "linux-landlock";
@@ -58,31 +60,60 @@ fn finish(features: BTreeSet<SandboxFeature>, boundary: MachineBoundary) -> Isol
     }
 }
 
-/// Personal data is hidden when every personal mount the posture lists,
-/// minus the paths a human explicitly granted, is among the hidden paths.
-/// With no personal mounts the condition holds vacuously.
+/// Personal data is hidden when every personal mount the posture lists is
+/// covered by a hidden path, except a mount that a human granted as a
+/// whole: a grant equal to the mount or above it (T01 §4.9 exempts only the
+/// granted path itself). A grant strictly inside a mount does not exempt
+/// the mount, which then still needs a hidden ancestor (fail closed).
+/// Relative or empty paths count for nothing: `Path::starts_with("")` is
+/// always true. With no personal mounts the condition holds vacuously.
 #[must_use]
 pub fn personal_data_hidden(posture: &Posture, hidden: &[PathBuf], granted: &[PathBuf]) -> bool {
+    let absolute = |p: &&PathBuf| p.is_absolute();
     posture
         .personal_mounts
         .iter()
         .filter(|mount| {
             !granted
                 .iter()
-                .any(|g| mount.starts_with(g) || g.starts_with(mount))
+                .filter(absolute)
+                .any(|g| mount.starts_with(g))
         })
-        .all(|mount| hidden.iter().any(|h| mount.starts_with(h)))
+        .all(|mount| hidden.iter().filter(absolute).any(|h| mount.starts_with(h)))
 }
 
-/// The attestation of a process that started (T06 §4.11).
+/// The attestation of a process that started (T06 §4.11), bound to the
+/// request it was started for: `None` unless `started` and its `applied`
+/// record carry this request's `spawn_id` and launch digest.
 ///
-/// `hidden` is the request's `hidden_paths`; `granted` are the personal
-/// paths a human approved for this call. The launcher refuses to `exec`
-/// unless every UID slot changed and all capability sets are empty, and
-/// fails closed on any `setrlimit` error, so a recorded `applied` implies
-/// UID separation (when the UID is not the kernel's) and rlimits.
+/// The hidden paths are the request's (`hidden_paths`, checked by H8);
+/// `granted` are the personal paths a human approved for this call. The
+/// launcher refuses to `exec` unless every UID slot changed and all
+/// capability sets are empty, and fails closed on any `setrlimit` error, so
+/// a recorded `applied` implies UID separation (when the UID is not the
+/// kernel's) and rlimits. `applied.cgroup` is true only when the launcher
+/// confirmed the membership and the limits (§4.5.2 P3).
+///
+/// A re-`attach`ed process has no `applied` record (`attached` does not
+/// carry one); callers must fall back to [`none_attestation`] for it.
 #[must_use]
 pub fn from_applied(
+    started: &Started,
+    request: &SpawnRequest,
+    kernel_uid: u32,
+    posture: &Posture,
+    granted: &[PathBuf],
+) -> Option<IsolationAttestation> {
+    let digest = request.launch_digest().ok()?;
+    let applied = &started.applied;
+    let bound = started.spawn_id == request.spawn_id
+        && applied.spawn_id == request.spawn_id
+        && started.launch_digest == digest
+        && applied.launch_digest == digest;
+    bound.then(|| attest(applied, kernel_uid, posture, &request.hidden_paths, granted))
+}
+
+fn attest(
     applied: &Applied,
     kernel_uid: u32,
     posture: &Posture,
@@ -100,18 +131,37 @@ pub fn from_applied(
     if applied.cgroup {
         features.insert(SandboxFeature::CgroupLimits);
     }
-    let landlock = applied.landlock.status == LandlockStatus::FullyEnforced;
-    if let (true, Some(abi)) = (landlock, applied.landlock.abi) {
+    // One answer to "is Landlock in force": fully enforced with a known ABI.
+    let landlock = (applied.landlock.status == LandlockStatus::FullyEnforced)
+        .then_some(applied.landlock.abi)
+        .flatten();
+    if let Some(abi) = landlock {
         features.insert(SandboxFeature::Landlock { abi });
     }
     if applied.seccomp.is_some() {
         features.insert(SandboxFeature::Seccomp);
     }
-    if landlock && applied.hidden_ok && personal_data_hidden(posture, hidden, granted) {
+    if landlock.is_some() && applied.hidden_ok && personal_data_hidden(posture, hidden, granted) {
         features.insert(SandboxFeature::PersonalDataHidden);
     }
     finish(features, posture.boundary)
 }
+
+/// Whether a started process got at least what was predicted for it
+/// (T06 §4.11): every predicted feature and a level that satisfies the
+/// predicted one. When it did not, the caller kills the process: T02
+/// decided on the prediction.
+#[must_use]
+pub fn covers(actual: &IsolationAttestation, predicted: &IsolationAttestation) -> bool {
+    actual.features.is_superset(&predicted.features) && actual.level.satisfies(predicted.level)
+}
+
+/// Selftest checks (T06 §4.5.4) and what their failure disproves.
+const UID_CHECKS: [&str; 4] = ["uid", "kernel_dir", "lisa_home", "spawner_sock"];
+const LANDLOCK_CHECK: &str = "landlock_write";
+const SECCOMP_CHECK: &str = "seccomp";
+/// Nothing was confirmed: the selftest did not run or could not report.
+const UNCONFIRMED: [&str; 2] = ["not_run", "spawn"];
 
 /// The features a spawn with `profile` gets, predicted from the handshake.
 /// Every mechanism the handshake reports is sent with `require = true`, so
@@ -144,6 +194,37 @@ pub fn predicted_features(
     // human did not grant (T06 §4.12.2 step 6).
     if landlock && profile.hide_personal_mounts {
         features.insert(SandboxFeature::PersonalDataHidden);
+    }
+    // A failed selftest of an identity this profile runs as disproves what
+    // it checked; `not_run` and `spawn` confirm nothing.
+    let failed: BTreeSet<&str> = profile
+        .accounts
+        .iter()
+        .flat_map(|account| match account {
+            Account::Tool => &caps.selftest.tool.failed,
+            Account::Harness => &caps.selftest.harness.failed,
+        })
+        .map(String::as_str)
+        .collect();
+    let any = |checks: &[&str]| {
+        checks
+            .iter()
+            .chain(UNCONFIRMED.iter())
+            .any(|c| failed.contains(c))
+    };
+    if any(&UID_CHECKS) {
+        features.remove(&SandboxFeature::UidSeparation);
+    }
+    if any(&[LANDLOCK_CHECK]) {
+        features.retain(|f| {
+            !matches!(
+                f,
+                SandboxFeature::Landlock { .. } | SandboxFeature::PersonalDataHidden
+            )
+        });
+    }
+    if any(&[SECCOMP_CHECK]) {
+        features.remove(&SandboxFeature::Seccomp);
     }
     features
 }

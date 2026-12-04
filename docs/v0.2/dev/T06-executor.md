@@ -629,9 +629,9 @@ uid ∉ {0, kernel_uid} 且 CapEff == 0                    → UidSeparation
 no_new_privs                                            → NoNewPrivs
 rlimits 全部设置成功                                    → Rlimits
 cgroup 入组成功且设置了 memory.max 与 pids.max          → CgroupLimits
-landlock.status == fully_enforced                       → Landlock { abi }
+landlock.status == fully_enforced 且 abi 已知           → Landlock { abi }
 seccomp 安装成功                                        → Seccomp
-Landlock 生效 且 hidden_ok 且 hidden_paths ⊇ (posture.personal_mounts − 人明确授予的路径) → PersonalDataHidden
+Landlock { abi } 且 hidden_ok 且 hidden_paths 覆盖 (posture.personal_mounts − 人整体授予的挂载) → PersonalDataHidden
 level    = {UidSeparation, NoNewPrivs, Rlimits} ⊆ features ? Sandbox : None
 boundary = 当前姿态的 boundary
 backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
@@ -641,14 +641,16 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 - 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
 - `level` 的门槛只看 UID 分离、NNP、rlimit：密钥、`LISA_HOME`、`spawner.sock` 的第一道防线是 DAC，Landlock 与 seccomp 是纵深防御，它们缺失时姿态降级（T07）但不否定 `Sandbox`。
 
-实现：[`attest.rs`](../../../crates/andromeda-executor/src/attest.rs) 的 `from_applied`。启动器在第 3 步复核全部 UID 槽位与能力集、`setrlimit` 失败即失败关闭，所以存在 `applied` 本身就证明能力集为 0、rlimit 全部设置成功；`UidSeparation` 只需再核对 UID 不是 0 或内核账户。`PersonalDataHidden` 的判定：姿态里的每个个人数据挂载，除去与人授予的路径相交的那些，都有一个祖先（或自身）在 `hidden_paths` 中。逐项锁定测试：[`tests/attest.rs`](../../../crates/andromeda-executor/tests/attest.rs)。
+实现：[`attest.rs`](../../../crates/andromeda-executor/src/attest.rs) 的 `from_applied(started, request, …)`。它先确认记录属于这次派生：`started.spawn_id`、`applied.spawn_id` 等于 `request.spawn_id`，两处 `launch_digest` 都等于对 `request` 重算的摘要，否则返回 `None`（不给任何证明）；`hidden_paths` 取自已过 H8 的 `request.hidden_paths`，不由调用方另给。启动器在第 3 步复核全部 UID 槽位与能力集、`setrlimit` 失败即失败关闭，所以存在 `applied` 本身就证明能力集为 0、rlimit 全部设置成功；`UidSeparation` 只需再核对 UID 不是 0 或内核账户。`applied.cgroup` 只在启动器确认入组且 `memory.max`、`pids.max` 等于请求值时为真（§4.5.2 P3）。`Landlock` 与 `PersonalDataHidden` 基于同一个判断（完全生效且 ABI 已知），不会出现有 `PersonalDataHidden` 而无 `Landlock` 的组合。`PersonalDataHidden` 的判定：姿态里的每个个人数据挂载都有一个祖先（或自身）在 `hidden_paths` 中，只有人授予的路径等于该挂载或在它之上时才豁免（T01 §4.9 只豁免被授予的路径本身）；授予严格落在挂载内部时，挂载仍须被隐藏，判定失败关闭。空路径与相对路径既不算隐藏也不算授予（`Path::starts_with("")` 恒为真）。逐项锁定测试：[`tests/attest.rs`](../../../crates/andromeda-executor/tests/attest.rs)。
+
+重新 `attach` 的进程没有 `applied` 记录（`attached` 不带它），它的证明只能回落到 `none_attestation`，不得沿用缓存的记录。
 
 两个给 T02 的输出（回答 T02 §9 第 7 问）：
 
-- `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明恒等于预测，失败时进程不会运行。
+- `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明应当包含预测，失败时进程不会运行。T02 依据预测做了决定，所以 `andromedad` 在 `started` 后用 `attest::covers` 核对：实际特性必须包含预测的全部特性，级别必须满足预测的级别；不满足（例如 `hidden_ok` 为假而预测含 `PersonalDataHidden`）就杀掉进程、按启动失败处理（T06-10）。
 - `ctx.isolation.harness` = 当前 LISA 进程（以 `service-lisa` 派生）启动时的实际证明；LISA 未运行时为 `{level: None, backend: "none"}`。
 
-预测（`attest::predicted`）：`UidSeparation` 取握手的 `uid_separation`；`NoNewPrivs`、`Rlimits` 恒有；`CgroupLimits` 取 `cgroup.delegated`；`Landlock { abi }` 要求 `landlock.fs` 且有 ABI；`Seccomp` 取 `seccomp.available`；`PersonalDataHidden` 要求 Landlock 且档位 `hide_personal_mounts`（隐藏的是除人授予之外的全部个人数据挂载，所以与姿态无关）。助手未连接时为 `none_attestation`。
+预测（`attest::predicted`）：`UidSeparation` 取握手的 `uid_separation`；`NoNewPrivs` 取 `no_new_privs`；`Rlimits` 恒有；`CgroupLimits` 取 `cgroup.delegated`；`Landlock { abi }` 要求 `landlock.fs` 且有 ABI；`Seccomp` 取 `seccomp.available`；`PersonalDataHidden` 要求 Landlock 且档位 `hide_personal_mounts`（隐藏的是除人授予之外的全部个人数据挂载，所以与姿态无关）。随后按档位所用身份（`profile.accounts`）的自检失败项去掉被否定的特性：`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 去掉 `UidSeparation`；`landlock_write` 去掉 `Landlock` 与 `PersonalDataHidden`；`seccomp` 去掉 `Seccomp`；`not_run`（自检尚未运行）与 `spawn`（自检无法运行或无法报告）什么都没有确认，以上全部去掉。助手未连接时为 `none_attestation`。
 
 到 T07 的转换（`attest::handshake_facts`，T06-13）：`andromeda-env` 与本 crate 互不依赖，所以本 crate 产出与 T07 `SandboxFacts` 同名同义的 `HandshakeFacts`，由 `andromedad` 逐字段搬运。`features` 是对默认档位 `workspace` 的预测；`egress_filter` 只有在过滤表装载且回读确认（`verified_at` 非空）时为真；`selftest_failed` 的条目写成 `<身份>:<检查名>`，如 `tool:landlock_write`。
 
@@ -1023,7 +1025,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 | T06-10 | `ExecService`：授权核对、环境、事件流、截断落盘、信号端点、在途表、审计 | T06-6、T03、T04-3 | M1 | 5 人日 |
 | T06-11 | 出网代理（与 T05 共用监听口）与凭据表 | T06-10、T05 | M1 | 4 人日 |
 | T06-12 | `pf` 规则生成、装载、回读、复核 | T06-6 | M1 | 2 人日 |
-| T06-13 | 证明计算、`predicted_attestation`、`harness_attestation`；到 T07 `SandboxFacts` 的转换 | T06-9 | M1 | 1 人日 |
+| T06-13 | 证明计算、`predicted_attestation`、`covers`；到 T07 `SandboxFacts` 的转换。`harness_attestation` 的持有（`started` 时设置，退出、失败、断连时清除）随 T06-10 的 `ExecService` 落地 | T06-9 | M1 | 1 人日 |
 | T06-14 | 对抗测试 A1–A16 与两种环境的 CI 矩阵 | T06-10 至 T06-12、T17 | M1 | 4 人日 |
 | T06-15 | 与 `andromeda-init`（T04-7）和 systemd 单元（T12）联调 | T06-6 | M1 | 1.5 人日 |
 | T06-16 | FreeBSD、Android 后端桩与 trait 一致性测试 | T06-10 | M4 | 1 人日 |
