@@ -12,34 +12,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::BackendKind;
-use crate::secrets::SecretValue;
-
-/// Who supplied a secret value, as declared by the caller (T05 §4.2.1).
-///
-/// Recorded for the operator's benefit only; it is not evidence of anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecretSource {
-    Tty,
-    Stdin,
-    File,
-    Import,
-    Host,
-}
-
-/// Failure classes of a provider probe (T05 §4.11.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProbeErrorKind {
-    SecretMissing,
-    AuthFailed,
-    NotFound,
-    RateLimited,
-    UpstreamError,
-    Network,
-    Timeout,
-    Disabled,
-}
+pub use crate::secrets::{ProbeErrorKind, SecretSource};
+use crate::secrets::{ProbeRecord, SecretMeta, SecretValue};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProbeErrorView {
@@ -69,6 +43,39 @@ pub struct SecretView {
     pub set_by: Principal,
     pub source: SecretSource,
     pub last_probe: Option<LastProbeView>,
+}
+
+impl From<&ProbeRecord> for LastProbeView {
+    fn from(record: &ProbeRecord) -> Self {
+        Self {
+            at: record.at,
+            provider: record.provider.clone(),
+            ok: record.ok,
+            http_status: record.http_status,
+            latency_ms: record.latency_ms,
+            error: record.error.as_ref().map(|error| ProbeErrorView {
+                kind: error.kind,
+                message: error.message.clone(),
+            }),
+        }
+    }
+}
+
+impl SecretView {
+    /// The wire view of stored metadata; `providers` comes from the active
+    /// registry.
+    #[must_use]
+    pub fn from_meta(meta: &SecretMeta, providers: Vec<ProviderId>) -> Self {
+        Self {
+            name: meta.name.clone(),
+            providers,
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
+            set_by: meta.set_by,
+            source: meta.source,
+            last_probe: meta.last_probe.as_ref().map(LastProbeView::from),
+        }
+    }
 }
 
 /// `GET /v2/secrets` → 200.
@@ -139,6 +146,29 @@ mod tests {
                 error: None,
             }),
         }
+    }
+
+    #[test]
+    fn the_view_of_stored_metadata_carries_every_field() {
+        let view = anthropic_secret();
+        let probe = view.last_probe.clone().unwrap();
+        let meta = SecretMeta {
+            schema: 1,
+            name: view.name.clone(),
+            created_at: view.created_at,
+            updated_at: view.updated_at,
+            set_by: view.set_by,
+            source: view.source,
+            last_probe: Some(ProbeRecord {
+                at: probe.at,
+                provider: probe.provider,
+                ok: probe.ok,
+                http_status: probe.http_status,
+                latency_ms: probe.latency_ms,
+                error: None,
+            }),
+        };
+        assert_eq!(SecretView::from_meta(&meta, view.providers.clone()), view);
     }
 
     /// T05 §4.3, the `GET /v2/secrets` example.

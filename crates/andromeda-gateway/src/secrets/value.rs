@@ -61,7 +61,6 @@ impl SecretValue {
 
     /// The raw bytes. Crate-private on purpose (T05 §4.2.1).
     #[must_use]
-    #[allow(dead_code)] // Used by the proxy and the embedded-secret scan (T05-3, T05-8).
     pub(crate) fn expose(&self) -> &[u8] {
         &self.0
     }

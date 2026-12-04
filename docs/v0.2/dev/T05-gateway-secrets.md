@@ -149,6 +149,10 @@ $ANDROMEDA_HOME/kernel/secrets/          0700 andromeda
 **启动恢复**：有值无元数据（写到一半崩溃）→ 删除值；有元数据无值 → 删除元数据并在日志里说明；`.tmp-*` 一律删除。
 权限检查沿用 00 §3.3：任一项宽于 0700/0600 拒绝启动。
 
+现状（T05-2，[`secrets/file.rs`](../../../crates/andromeda-gateway/src/secrets/file.rs)）：`kernel/` 须已存在，`secrets/`、`meta/`、`values/` 不存在时以 0700 创建；
+树里出现符号链接或其他特殊文件也拒绝启动（不跟随链接）；含 setuid/setgid/sticky 位视同过宽。恢复的结果以 `RecoveryReport` 交给 T04 记日志，
+文件名不是 `SecretName` 的条目不载入、不删除，只列在报告里。替换密钥时保留 `created_at`，清空描述旧值的 `last_probe`。
+
 **内存**：启动时把全部值读入 `HashMap<SecretName, SecretValue>`，`SecretValue(Zeroizing<Vec<u8>>)`，替换或删除时旧值随 drop 清零。
 读值的唯一入口是 crate 内可见的 `expose()`，调用点只有两个：拼上游鉴权头（§4.6.5）与嵌入密钥扫描（下）。
 `andromedad` 启动时设置 `PR_SET_DUMPABLE=0` 与 `RLIMIT_CORE=0`（见 §10），避免核心转储与同 UID 的 ptrace 拿到内存中的值
@@ -180,6 +184,9 @@ pub trait SecretBackend: Send + Sync {
 
 **编排平台注入**：部署配置 `[secrets] import_dir`（默认空 = 不导入）。启动时对目录下每个文件名合法（`SecretName`）的普通文件或指向目录内的符号链接
 （兼容 Kubernetes 的 `..data` 布局）：值不同或不存在则导入，`source = "import"`，写 `secret.set`。
+现状（T05-2，[`secrets/import.rs`](../../../crates/andromeda-gateway/src/secrets/import.rs)）：挂载文件通常以换行结尾而值不能含换行，导入时去掉**一个**结尾的 `\n` 或 `\r\n`；
+其余不合规的值、目录、指向目录外的链接都跳过，`ImportReport.skipped` 只记路径与原因，不记值；导入的 `set_by` 记为 `kernel`；
+`secret.set` 由 T04 按 `ImportReport.imported` 逐条写入（本库不直接写审计）。
 **不支持环境变量注入**：edition 2024 下 `std::env::remove_var` 是 unsafe，`andromedad` 无法把读过的变量从自己的环境里清掉，
 而值留在 `/proc/<pid>/environ` 里违背本模块的前提。这与 [02 §7.3](../02-target-architecture.md) 的说法不同，见 §10。
 

@@ -1,0 +1,239 @@
+//! Startup import of orchestrator-mounted secret files (T05 §4.2.2).
+//!
+//! `[secrets] import_dir` names a directory such as a Kubernetes secret
+//! volume. Each regular file whose name is a [`SecretName`] — or a symbolic
+//! link that resolves to a regular file inside the same directory, which is
+//! how Kubernetes lays out `..data` — is imported when the stored value is
+//! absent or different, with `source = "import"`.
+//!
+//! One trailing `\n` (or `\r\n`) is removed: mounted files usually end in a
+//! newline and a key value cannot contain one. Anything else that is not a
+//! valid value is skipped and reported by name only.
+//!
+//! Environment variables are deliberately not an import source: edition 2024
+//! makes `std::env::remove_var` unsafe, so `andromedad` could not remove the
+//! value from its own `/proc/<pid>/environ` (T05 §4.2.2).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use andromeda_core::{Principal, SecretName};
+use chrono::{DateTime, Utc};
+use zeroize::Zeroizing;
+
+use super::{SecretError, SecretSource, SecretStore, SecretValue};
+
+/// What the import did. The daemon writes one `secret.set` audit record per
+/// entry of `imported` (with `source = "import"`) and logs `skipped`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Secrets stored by this import, and whether each was new.
+    pub imported: Vec<(SecretName, bool)>,
+    /// Secrets whose stored value already matched.
+    pub unchanged: Vec<SecretName>,
+    /// Entries not imported, with the reason (never the value).
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// Imports every eligible file in `dir` into `store`.
+///
+/// # Errors
+/// Returns [`SecretError::Io`] when `dir` cannot be listed, and the store's
+/// error when an import cannot be written. Unusable entries are skipped and
+/// reported instead.
+pub fn import_dir(
+    store: &SecretStore,
+    dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<ImportReport, SecretError> {
+    let canonical_dir =
+        fs::canonicalize(dir).map_err(|error| SecretError::io("resolve", dir, error))?;
+    let mut entries: Vec<_> = fs::read_dir(&canonical_dir)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|error| SecretError::io("list", dir, error))?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+
+    let mut report = ImportReport::default();
+    for entry in entries {
+        let path = entry.path();
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .and_then(|text| SecretName::new(text).ok())
+        else {
+            report
+                .skipped
+                .push((path, "file name is not a secret name".to_owned()));
+            continue;
+        };
+        let bytes = match read_eligible(&canonical_dir, &path) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                report.skipped.push((path, reason));
+                continue;
+            }
+        };
+        let trimmed = strip_one_newline(&bytes);
+        let value = match SecretValue::new(trimmed.to_vec()) {
+            Ok(value) => value,
+            Err(reason) => {
+                report.skipped.push((path, reason.to_string()));
+                continue;
+            }
+        };
+        if store
+            .value(&name)
+            .is_some_and(|stored| stored.expose() == value.expose())
+        {
+            report.unchanged.push(name);
+            continue;
+        }
+        let outcome = store.put_unchecked(
+            name.clone(),
+            value,
+            Principal::Kernel,
+            SecretSource::Import,
+            now,
+        )?;
+        report.imported.push((name, outcome.created));
+    }
+    Ok(report)
+}
+
+/// Reads `path` if it is a regular file, or a symlink to a regular file inside
+/// `dir`. Returns the refusal reason otherwise.
+fn read_eligible(dir: &Path, path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    let target = if metadata.file_type().is_symlink() {
+        let target = fs::canonicalize(path).map_err(|error| error.to_string())?;
+        if !target.starts_with(dir) {
+            return Err("symbolic link points outside the import directory".to_owned());
+        }
+        target
+    } else {
+        path.to_path_buf()
+    };
+    if !fs::metadata(&target)
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("not a regular file".to_owned());
+    }
+    fs::read(&target)
+        .map(Zeroizing::new)
+        .map_err(|error| error.to_string())
+}
+
+fn strip_one_newline(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use tempfile::TempDir;
+
+    use super::super::FileBackend;
+    use super::*;
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-03T15:02:11Z".parse().unwrap()
+    }
+
+    fn name(text: &str) -> SecretName {
+        SecretName::new(text).unwrap()
+    }
+
+    fn setup() -> (TempDir, SecretStore, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (backend, _) = FileBackend::open(&temp.path().join("secrets")).unwrap();
+        let store = SecretStore::open(Box::new(backend)).unwrap();
+        let import = temp.path().join("import");
+        fs::create_dir(&import).unwrap();
+        (temp, store, import)
+    }
+
+    #[test]
+    fn kubernetes_style_volumes_are_imported_once() {
+        let (_temp, store, import) = setup();
+        // name -> ..data/name, ..data -> ..2026_12_03, as kubelet writes it.
+        let generation = import.join("..2026_12_03");
+        fs::create_dir(&generation).unwrap();
+        fs::write(generation.join("anthropic_api_key"), b"sk-ant-imported\n").unwrap();
+        fs::write(generation.join("openrouter_api_key"), b"sk-or-imported\r\n").unwrap();
+        symlink("..2026_12_03", import.join("..data")).unwrap();
+        symlink("..data/anthropic_api_key", import.join("anthropic_api_key")).unwrap();
+        symlink(
+            "..data/openrouter_api_key",
+            import.join("openrouter_api_key"),
+        )
+        .unwrap();
+
+        let report = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(
+            report.imported,
+            vec![
+                (name("anthropic_api_key"), true),
+                (name("openrouter_api_key"), true)
+            ]
+        );
+        assert_eq!(
+            store.value(&name("anthropic_api_key")).unwrap().expose(),
+            b"sk-ant-imported"
+        );
+        assert_eq!(
+            store.value(&name("openrouter_api_key")).unwrap().expose(),
+            b"sk-or-imported"
+        );
+        let meta = store.meta(&name("anthropic_api_key")).unwrap();
+        assert_eq!(meta.source, SecretSource::Import);
+        assert_eq!(meta.set_by, Principal::Kernel);
+        // `..data` and `..2026_12_03` are not secret names.
+        assert_eq!(report.skipped.len(), 2);
+
+        let again = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(again.imported.len(), 0);
+        assert_eq!(again.unchanged.len(), 2);
+
+        fs::write(generation.join("anthropic_api_key"), b"sk-ant-rotated").unwrap();
+        let rotated = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(rotated.imported, vec![(name("anthropic_api_key"), false)]);
+    }
+
+    #[test]
+    fn links_out_of_the_directory_and_bad_values_are_skipped() {
+        let (temp, store, import) = setup();
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"sk-from-elsewhere").unwrap();
+        symlink(&outside, import.join("escaped_key")).unwrap();
+        fs::write(import.join("spaced_key"), b"sk with space").unwrap();
+        fs::write(import.join("empty_key"), b"\n").unwrap();
+        fs::create_dir(import.join("dir_key")).unwrap();
+
+        let report = import_dir(&store, &import, now()).unwrap();
+        assert_eq!(report.imported.len(), 0);
+        assert_eq!(report.skipped.len(), 4);
+        assert_eq!(store.list().len(), 0);
+        let reasons: String = report
+            .skipped
+            .iter()
+            .map(|(_, reason)| reason.as_str())
+            .collect();
+        assert!(!reasons.contains("sk with space"), "{reasons}");
+        assert!(!reasons.contains("sk-from-elsewhere"), "{reasons}");
+    }
+
+    #[test]
+    fn a_missing_directory_is_an_error() {
+        let (temp, store, _) = setup();
+        assert!(matches!(
+            import_dir(&store, &temp.path().join("absent"), now()),
+            Err(SecretError::Io { .. })
+        ));
+    }
+}
