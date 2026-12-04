@@ -44,7 +44,7 @@ VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
 | wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 沿用为全部新端点的规范 |
 | 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
 | 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
-| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
+| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check`；T04-1 已加入这两个参数，v0.1 参数在 T04-4 切换前保留（§4.2 现状） |
 
 crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。
 
@@ -78,6 +78,8 @@ andromedad（UID andromeda，非 root）
 ```toml
 schema = 1
 profile = "cli"                      # cli | gui
+
+[paths]                              # 形状同 T01 PathsConfig；全部可省略，省略取 install_layout()（T15 §5、T16 §5）
 home = "/var/lib/andromeda"
 runtime_dir = "/run/andromeda"
 
@@ -104,7 +106,7 @@ force_kind = ""                         # "" 或 "personal"；只能调严
 memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15）
 
 [host_channel]
-kind = "none"                           # none | vsock | token
+kind = "none"                           # none | vsock | token；v0.2.0 只接受 none（vsock 为 T04-14，token 为 T04-15）
 vsock_port = 7790
 
 [supervisor]
@@ -136,6 +138,26 @@ change_ttl_seconds = 86400              # 变更类（F04）
 
 `andromedad --check` 只做配置与状态卷检查并打印结果，不启动服务，供镜像构建和 `andromeda doctor` 使用。
 状态卷不存在时 `--check` 以 0 退出并报告“首次启动将初始化”，因为镜像构建阶段本来就没有状态卷（T12）。
+
+**现状（T04-1）**：解析与校验在 [`config.rs`](../../../crates/andromeda-daemon/src/config.rs)，`--check` 在 [`check.rs`](../../../crates/andromeda-daemon/src/check.rs)，
+失败文案与退出码在 [`startup.rs`](../../../crates/andromeda-daemon/src/startup.rs)（F07 §3.5 的表逐行锁定）。
+每个键都带默认值，只写 `schema = 1` 的文件也合法；默认值一览见 [`tests/fixtures/andromedad.toml`](../../../crates/andromeda-daemon/tests/fixtures/andromedad.toml)。与上面示例的差别：
+
+- `[listen] control`、`viewer` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径；`viewer = ""` 关闭只读接口。
+- `[paths]` 的形状与 T01 `PathsConfig` 相同（`home`、`runtime_dir`、`workspace`、`workspace_aliases`、`bin_dir`、`lib_dir`、`cache_dir`），与 T15、T16 的配置一致；顶层不再有 `home`、`runtime_dir`。
+- `[storage] [sessions] [audit] [usage]` 按 T03 §5 带类型解析；`[secrets] [gateway]`（T05）与 `[executor]`（T06）先作为原始表保留，
+  由所属模块接入时用自己的 `deny_unknown_fields` 类型校验（T05 的类型在 #99）。其余未知段与未知键一律拒绝，错误按 F07 §3.5 写作 `<路径> line N: unknown field "foo" in [listen]`。
+- 语义校验：三个用户账户两两不同、两个组不同；账户名合法；控制口、只读口与特权助手的套接字路径绝对且**三者两两不同**；
+  网关与 v0.1 兼容口必须是端口非 0 的回环地址（IPv4 映射的 IPv6 地址按规范化后的地址判断与比较）；`force_kind` 只接受 `""` 与 `"personal"`；
+  `host_channel.kind` 只接受 `none`（令牌模式必须保证从不产生 `operator`，未实现前不能配置）；退避序列非空、为正、不递减；
+  除 `posture.memory_limit_bytes`（0 = 自动探测）与 `storage.group_commit_max_delay_ms`（0 = 不等待）外，各上限、有效期与保留期都必须为正（保留期为 0 等于放宽审计保留）。
+- 属主检查：文件本身必须属 root（测试可指定其他属主）且组与其他用户不可写，元数据与内容取自同一个打开的句柄。
+  文件经符号链接解析后的**每一级上层目录**都必须属 root 或该属主，且组与其他用户不可写；带 sticky 位的目录（如 `/tmp`）例外，因为别人无法替换不属于自己的条目。
+  相对路径同样按解析后的目录检查。打开前先 `stat`，FIFO、设备等非普通文件直接报 `config_unreadable`，不会卡住。
+- `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
+  账户解析（第 2 步与 `volume_owner`）随 T04-2 加入，`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
+- **过渡期**：v2 启动序列（T04-4）落地前，`--config` 不带 `--check` 时以 64 退出并说明原因；不带 `--config` 时仍按 v0.1 的命令行参数启动任务接口，
+  因为 VM 单元与足迹测量（T12、T17）还在用它们。`ANDROMEDA_CONFIG`（00 §6）也从 T04-4 起才生效，在此之前设置它不会让 v0.1 服务停掉。T04-4 切换后删除 v0.1 参数。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
 

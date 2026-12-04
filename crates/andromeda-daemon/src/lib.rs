@@ -1,6 +1,11 @@
 //! Local HTTP API for the Andromeda task control plane.
 
 pub mod auth;
+#[cfg(unix)]
+pub mod check;
+#[cfg(unix)]
+pub mod config;
+pub mod startup;
 mod wire;
 
 use std::net::SocketAddr;
