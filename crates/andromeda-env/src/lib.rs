@@ -1,5 +1,6 @@
 //! Host environment probing. Reports omit serial numbers and stable device identifiers.
 
+pub mod footprint;
 mod probe;
 mod report;
 
