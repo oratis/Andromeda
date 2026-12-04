@@ -1,3 +1,7 @@
+// The v2 commands that use the UNIX-socket transport arrive in T10-3; until
+// then only the v0.1 TCP path (`taskd`) calls into this module.
+#[allow(dead_code)]
+mod client;
 mod taskd;
 
 use std::collections::BTreeMap;
