@@ -15,10 +15,14 @@
 //!   the file backend with crash recovery, and the startup import
 //!   ([`secrets`]).
 //!
-//! The provider registry, routes, gateway tokens and the proxy itself land in
-//! later work items (T05-4 onwards).
+//! - the provider registry: built-in and generation layers, SSRF address
+//!   classes, family route whitelists and the price table ([`registry`]).
+//!
+//! Routes, gateway tokens and the proxy itself land in later work items
+//! (T05-5 onwards).
 
 pub mod config;
+pub mod registry;
 pub mod secrets;
 pub mod wire;
 
