@@ -1041,7 +1041,12 @@ fn remaining(cap: Option<u64>, used: u64) -> Option<u64> {
 }
 
 impl Evaluator<'_> {
-    fn constraints(&self, action: &Action, chosen: &[&Grant]) -> Option<ExecConstraints> {
+    fn constraints(
+        &self,
+        action: &Action,
+        chosen: &[&Grant],
+        approved: bool,
+    ) -> Option<ExecConstraints> {
         let Action::Execute {
             network,
             write_roots,
@@ -1064,7 +1069,12 @@ impl Evaluator<'_> {
                 Resource::Exec { network, .. } => Some(*network),
                 _ => None,
             })
-            .unwrap_or(NetworkNeed::None);
+            // Approved once without an exec grant: the person saw the requested network.
+            .unwrap_or(if approved {
+                *network
+            } else {
+                NetworkNeed::None
+            });
         let posture_cap = match self.ctx.posture.kind {
             PostureKind::Disposable => ceiling.exec_max_network.disposable,
             PostureKind::Personal => ceiling.exec_max_network.personal,
@@ -1265,28 +1275,85 @@ fn compose(
                 reason_codes: codes,
             };
             let digest = approval_digest(&subject);
+            // Step 10: an approval only ever turns this Ask into an Allow, and only
+            // for exactly what was approved: the same digest, recomputed now.
+            match ctx.approval {
+                Some(a) if a.digest == digest => match a.status {
+                    ApprovalStatus::Approved => {
+                        verdict.effect = Effect::Allow;
+                        verdict.reasons =
+                            vec![ReasonCode::Approved.reason(format!("approved as {}", a.id))];
+                        allow(ev, request, outcomes, true, &mut verdict);
+                        return verdict;
+                    }
+                    ApprovalStatus::Denied => {
+                        return deny_by(
+                            verdict,
+                            ReasonCode::ApprovalDenied,
+                            "a person denied this call",
+                        );
+                    }
+                    ApprovalStatus::Expired
+                    | ApprovalStatus::Cancelled
+                    | ApprovalStatus::Consumed => {
+                        return deny_by(
+                            verdict,
+                            ReasonCode::ApprovalExpired,
+                            "the approval expired, was cancelled or was already used",
+                        );
+                    }
+                    ApprovalStatus::Pending => verdict
+                        .reasons
+                        .push(ReasonCode::ApprovalPending.reason("waiting for a person to decide")),
+                },
+                Some(_) => verdict.reasons.push(
+                    ReasonCode::ApprovalStale.reason("the call changed since it was approved"),
+                ),
+                None => {}
+            }
             verdict.approval = Some((subject, digest));
         }
-        Effect::Allow => {
-            for (action, outcome) in request.actions.iter().zip(outcomes) {
-                let usage = charge_of(action);
-                verdict.charges.push(Charge {
-                    grant: None,
-                    usage: usage.clone(),
-                });
-                for g in &outcome.chosen {
-                    verdict.charges.push(Charge {
-                        grant: Some(g.id),
-                        usage: usage.clone(),
-                    });
-                }
-                if verdict.constraints.is_none() {
-                    verdict.constraints = ev.constraints(action, &outcome.chosen);
-                }
-            }
-        }
+        Effect::Allow => allow(ev, request, outcomes, false, &mut verdict),
     }
     verdict
+}
+
+fn deny_by(mut verdict: Verdict, code: ReasonCode, message: &str) -> Verdict {
+    verdict.effect = Effect::Deny;
+    verdict.reasons = vec![code.reason(message)];
+    verdict
+}
+
+/// Charges, constraints and, after an approval, the grants now confirmed for this session.
+fn allow(
+    ev: &Evaluator<'_>,
+    request: &CallRequest,
+    outcomes: &[Outcome<'_>],
+    approved: bool,
+    verdict: &mut Verdict,
+) {
+    for (action, outcome) in request.actions.iter().zip(outcomes) {
+        let usage = charge_of(action);
+        verdict.charges.push(Charge {
+            grant: None,
+            usage: usage.clone(),
+        });
+        for g in &outcome.chosen {
+            verdict.charges.push(Charge {
+                grant: Some(g.id),
+                usage: usage.clone(),
+            });
+            if approved
+                && outcome.need == Some(ConfirmationPolicy::OncePerSession)
+                && !verdict.newly_confirmed.contains(&g.id)
+            {
+                verdict.newly_confirmed.push(g.id);
+            }
+        }
+        if verdict.constraints.is_none() {
+            verdict.constraints = ev.constraints(action, &outcome.chosen, approved);
+        }
+    }
 }
 
 /// Fixed call ID of the model-call fast path. Model calls never ask, so the

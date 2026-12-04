@@ -618,6 +618,13 @@ pub struct ApprovalSubject {
   “仅此一次”不追加任何授权，批准本身就是这一次的授权；“本会话”则在这次放行落盘后把 `offered_grants` 签成 `source = Approval` 的授权追加进信封。
   范围不进摘要（它由批准人选择，不由请求方决定），资源本身在摘要里。
 
+**现状（T02-7）**：复核在 `evaluate` 第 10 步（[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `compose`）。摘要先按本次请求与上下文算出，只在本会是 `Ask` 时才看 `ctx.approval`：
+摘要相等时 `Approved` → `Allow`（原因 `approved`），`Denied` → `approval_denied`，`Expired`、`Cancelled`、`Consumed` → `approval_expired`，`Pending` → 保持 `Ask` 并加 `approval_pending`；
+摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
+经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
+“仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束，只记会话用量。
+[`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定规范化字节与摘要（与 Python `json.dumps(sort_keys=True)` 加 `hashlib.sha256` 独立核对），并覆盖批准后改参数、改工作目录、加动作、改入参摘要、换调用 ID、加污点、换授权集的对抗用例。
+
 ### 4.13 LISA Warden 映射与共用测试
 
 [02 §6.3](../02-target-architecture.md) 的表落成下面的映射。Warden 的十一个类别名来自调研（**待核实**：未在 LISA 代码里逐项核对，由 T11-对接验证确认）。
