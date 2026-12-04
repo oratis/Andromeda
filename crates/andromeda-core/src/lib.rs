@@ -4,16 +4,23 @@
 //! may grant capabilities, transition task state, execute actions, or record
 //! evidence.
 
+pub mod action;
 pub mod capability_signing;
+pub mod change;
 pub mod encoding;
 pub mod ids;
 pub mod principal;
 pub mod v1;
 
+pub use action::{
+    Action, EnvPolicy, ExecLimits, InvalidAction, ModelPurpose, NetworkNeed, PackageManager,
+    PackageOp,
+};
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
+pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
 pub use ids::{
     ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
     SecretName, SessionId,

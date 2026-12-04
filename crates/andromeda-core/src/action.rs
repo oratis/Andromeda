@@ -1,0 +1,329 @@
+//! Typed actions requested by a schema v2 harness. Validation performs no I/O.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer, Serialize, de};
+use thiserror::Error;
+
+use crate::{ChangeClassification, ChangeId, ProviderId, Ring, RiskLevel, normalized_absolute};
+
+/// Byte budget shared by the executable name and arguments (including NUL terminators).
+pub const MAX_ARGV_BYTES: usize = 128 * 1024;
+
+// Share one set of fields between the public enum and Serde's checked decoder.
+// The empty object on input keeps Reason strict, like every data-bearing action.
+macro_rules! action_types {
+    ($( $kind:ident { $( $field:ident: $ty:ty ),* } ),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        pub enum Action {
+            Reason,
+            $( $kind { $( $field: $ty ),* } ),+
+        }
+
+        impl<'de> Deserialize<'de> for Action {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(remote = "Action", tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+                enum WireAction {
+                    Reason {},
+                    $( $kind { $( $field: $ty ),* } ),+
+                }
+                let action = WireAction::deserialize(deserializer)?;
+                action.validate().map_err(de::Error::custom)?;
+                Ok(action)
+            }
+        }
+    };
+}
+
+action_types! {
+    Inspect { path: PathBuf },
+    ReadFile { path: PathBuf },
+    WriteFile { path: PathBuf },
+    CreateDirectory { path: PathBuf },
+    MoveFile { source: PathBuf, destination: PathBuf },
+    DeleteFile { path: PathBuf },
+    ParseUntrustedContent { path: PathBuf },
+    Execute {
+        program: String, args: Vec<String>, cwd: PathBuf, env: EnvPolicy,
+        network: NetworkNeed, write_roots: Vec<PathBuf>, limits: ExecLimits
+    },
+    NetworkRequest { host: String, port: Option<u16> },
+    ModelCall { provider: ProviderId, model: String, purpose: ModelPurpose },
+    SystemChange { key: String },
+    PackageChange { manager: PackageManager, operation: PackageOp, packages: Vec<String> },
+    HarnessChange { change: ChangeId, content_digest: String, classification: ChangeClassification },
+    ExternalCall { service: String, operation: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnvPolicy {
+    #[serde(deserialize_with = "empty_variant")]
+    Minimal,
+    Explicit {
+        vars: BTreeMap<String, String>,
+    },
+}
+
+// Serde otherwise ignores extra fields on an internally tagged unit variant.
+fn empty_variant<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkNeed {
+    None,
+    GatewayOnly,
+    Allowlist,
+    Full,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecLimits {
+    pub wall_seconds: u32,
+    pub cpu_seconds: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub max_processes: Option<u32>,
+    pub output_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPurpose {
+    Chat,
+    Plan,
+    Execute,
+    Triage,
+    Summarize,
+    Embed,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageManager {
+    Apt,
+    Pkg,
+    Npm,
+    Pip,
+    Cargo,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageOp {
+    Install,
+    Remove,
+    Upgrade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum InvalidAction {
+    #[error("expected an absolute path within the filesystem root")]
+    Path,
+    #[error("expected a program name or absolute executable path")]
+    Program,
+    #[error("argument contains NUL")]
+    Argument,
+    #[error("program and arguments exceed the 128 KiB limit")]
+    ArgvTooLong,
+    #[error("invalid or reserved environment variable name or value")]
+    Environment,
+    #[error("expected a hostname or IP address without port or path")]
+    Host,
+    #[error("expected one or more valid package names")]
+    Packages,
+    #[error("service names must not contain a colon")]
+    Service,
+    #[error("expected a lowercase SHA-256 content digest")]
+    ContentDigest,
+}
+
+fn check_path(path: &Path) -> Result<(), InvalidAction> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) || normalized_absolute(path).is_none() {
+        return Err(InvalidAction::Path);
+    }
+    Ok(())
+}
+
+fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
+    if program.is_empty()
+        || program.contains('\0')
+        || (program.contains('/') && check_path(Path::new(program)).is_err())
+    {
+        return Err(InvalidAction::Program);
+    }
+    let mut total = 0_usize;
+    for word in std::iter::once(program).chain(args.iter().map(String::as_str)) {
+        if word.contains('\0') {
+            return Err(InvalidAction::Argument);
+        }
+        total = total.saturating_add(word.len()).saturating_add(1);
+        if total > MAX_ARGV_BYTES {
+            return Err(InvalidAction::ArgvTooLong);
+        }
+    }
+    Ok(())
+}
+
+fn check_host(host: &str) -> Result<(), InvalidAction> {
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let labels_valid = bare.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    let last = bare.rsplit('.').next().unwrap_or_default();
+    if bare.len() > 253
+        || !labels_valid
+        || last.bytes().all(|b| b.is_ascii_digit())
+        || last.to_ascii_lowercase().starts_with("0x")
+    {
+        return Err(InvalidAction::Host);
+    }
+    Ok(())
+}
+
+fn valid_package(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() <= 128
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'@')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"+._/@-".contains(b))
+}
+
+impl EnvPolicy {
+    /// # Errors
+    /// Rejects entries that cannot be passed through exec or that belong to the supervisor.
+    pub fn validate(&self) -> Result<(), InvalidAction> {
+        if let Self::Explicit { vars } = self {
+            for (name, value) in vars {
+                let upper = name.to_ascii_uppercase();
+                if name.is_empty()
+                    || name.contains(['=', '\0'])
+                    || value.contains('\0')
+                    || upper.starts_with("ANDROMEDA_")
+                    || upper.ends_with("_PROXY")
+                    || name.starts_with("LISA_")
+                    || name.starts_with("LD_")
+                    || matches!(name.as_str(), "PATH" | "HOME")
+                {
+                    return Err(InvalidAction::Environment);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Action {
+    /// Validate a directly constructed action. Wire decoding runs the same checks.
+    ///
+    /// # Errors
+    /// Returns the first structural invariant the request violates.
+    pub fn validate(&self) -> Result<(), InvalidAction> {
+        match self {
+            Self::Inspect { path }
+            | Self::ReadFile { path }
+            | Self::WriteFile { path }
+            | Self::CreateDirectory { path }
+            | Self::DeleteFile { path }
+            | Self::ParseUntrustedContent { path } => check_path(path),
+            Self::MoveFile {
+                source,
+                destination,
+            } => {
+                check_path(source)?;
+                check_path(destination)
+            }
+            Self::Execute {
+                program,
+                args,
+                cwd,
+                env,
+                write_roots,
+                ..
+            } => {
+                check_argv(program, args)?;
+                check_path(cwd)?;
+                for root in write_roots {
+                    check_path(root)?;
+                }
+                env.validate()
+            }
+            Self::NetworkRequest { host, .. } => check_host(host),
+            Self::PackageChange { packages, .. }
+                if packages.is_empty() || !packages.iter().all(|p| valid_package(p)) =>
+            {
+                Err(InvalidAction::Packages)
+            }
+            Self::ExternalCall { service, .. } if service.contains(':') => {
+                Err(InvalidAction::Service)
+            }
+            Self::HarnessChange { content_digest, .. }
+                if content_digest.len() != 64
+                    || !content_digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Err(InvalidAction::ContentDigest)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Ring 0 is immutable and has no grantable risk level.
+    #[must_use]
+    pub fn minimum_risk(&self) -> Option<RiskLevel> {
+        use RiskLevel::{L0Reasoning, L1Sandboxed, L2StrongIsolation, L3ExternalSideEffect};
+        Some(match self {
+            Self::Reason => L0Reasoning,
+            Self::Inspect { .. }
+            | Self::ReadFile { .. }
+            | Self::WriteFile { .. }
+            | Self::CreateDirectory { .. }
+            | Self::MoveFile { .. }
+            | Self::DeleteFile { .. } => L1Sandboxed,
+            Self::ParseUntrustedContent { .. } | Self::Execute { .. } => L2StrongIsolation,
+            Self::HarnessChange {
+                classification: c, ..
+            } => match c.ring {
+                Ring::Ring0 => return None,
+                Ring::Ring2
+                    if !c.executable
+                        && c.adds_egress.is_empty()
+                        && c.adds_secret_refs.is_empty()
+                        && c.packages.is_empty() =>
+                {
+                    L1Sandboxed
+                }
+                Ring::Ring1 | Ring::Ring2 => L3ExternalSideEffect,
+            },
+            Self::NetworkRequest { .. }
+            | Self::ModelCall { .. }
+            | Self::SystemChange { .. }
+            | Self::PackageChange { .. }
+            | Self::ExternalCall { .. } => L3ExternalSideEffect,
+        })
+    }
+}
