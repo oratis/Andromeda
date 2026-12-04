@@ -300,7 +300,21 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         eprintln!("skipped: set ANDROMEDA_TEST_ACCOUNTS or run under sudo");
         return;
     };
+    // A stray process of the tool account, as a previous helper might
+    // leave behind: the startup sweep (step 4) must kill it.
+    let (tool_uid, tool_gid) = ids(&accounts[2]);
+    let mut stray = Command::new("sleep")
+        .arg("30")
+        .uid(tool_uid)
+        .gid(tool_gid)
+        .env_clear()
+        .spawn()
+        .unwrap();
     let helper = start_helper(&accounts);
+    let swept = stray.try_wait().unwrap().is_some();
+    let _ = stray.kill();
+    let _ = stray.wait();
+    assert!(swept, "the startup sweep left a tool process alive");
 
     // The socket is 0600 and owned by the kernel account.
     let meta = std::fs::metadata(&helper.socket).unwrap();
@@ -377,6 +391,11 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
 }
 
 fn assert_sandbox_results(result: &Value) {
+    assert_eq!(
+        result["kill_all"],
+        json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
+               "refused": ["blocked", "H4"], "after_unblock": 0})
+    );
     assert_eq!(
         result["landlock"],
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
@@ -554,6 +573,42 @@ fn exit_of(c: &Collected) -> &andromeda_executor::proto::Exit {
         Some(ProcessEvent::Exit(exit)) => exit,
         other => panic!("expected exit, got {other:?}"),
     }
+}
+
+/// Emergency stop (T06 §4.12.8): everything of the tool account dies, new
+/// spawns are frozen until `unblock`.
+async fn kill_all_scenario(client: &SpawnerClient) -> Value {
+    let mut conn = client
+        .spawn(request(
+            "workspace",
+            "sh",
+            &["-c", "setsid sleep 30 & sleep 30"],
+        ))
+        .await
+        .unwrap();
+    collect(&mut conn, |c| c.started_uid.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let report = client.kill_all(&[Account::Tool], true).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let blocked = match next(
+        &mut client
+            .spawn(request("workspace", "true", &[]))
+            .await
+            .unwrap(),
+    )
+    .await
+    {
+        ProcessEvent::Rejected(e) => json!([e.code, e.rule]),
+        other => json!(format!("{other:?}")),
+    };
+    client.unblock(&[Account::Tool]).await.unwrap();
+    let mut conn = client
+        .spawn(request("workspace", "true", &[]))
+        .await
+        .unwrap();
+    let after_unblock = collect(&mut conn, |_| false).await;
+    json!({"killed_spawns": report.killed_spawns, "remaining": report.remaining, "blocked": report.blocked,
+           "signal": exit_of(&c).signal, "refused": blocked, "after_unblock": exit_of(&after_unblock).exit_code})
 }
 
 /// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
@@ -790,6 +845,8 @@ async fn scenarios(socket: &Path) -> Value {
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     };
 
+    let kill_all = kill_all_scenario(&client).await;
+
     let cgroup = if caps.cgroup.delegated {
         cgroup_scenarios(&client).await
     } else {
@@ -805,7 +862,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "after": after,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
 }
 

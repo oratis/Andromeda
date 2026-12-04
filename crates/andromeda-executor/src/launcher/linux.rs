@@ -536,3 +536,46 @@ fn apply_rlimits(spec: &SpawnSpec) -> Result<AppliedRlimits, Failure> {
         address_space,
     })
 }
+
+/// `andromeda-sandbox killall <uid> <gid>` (T06 §4.12.8 step ③): become
+/// `uid`, then send `SIGKILL` to every process that identity may signal,
+/// three times 50 ms apart. That reaches processes that left their process
+/// group and cgroup, which nothing else can name.
+pub fn killall(uid: u32, gid: u32) -> ExitCode {
+    let resolved = Resolved {
+        uid,
+        gid,
+        groups: Vec::new(),
+        cgroup_dir: None,
+        rlimits: super::spec::ResolvedRlimits {
+            nofile: 64,
+            nproc: None,
+            address_space: None,
+        },
+        oom_score_adj: 1000,
+        egress_tier: crate::proto::InetRule::Allow,
+        landlock: None,
+    };
+    if uid == 0 || gid == 0 {
+        eprintln!("andromeda-sandbox killall: refusing to act as root");
+        return ExitCode::from(EXIT_LAUNCH_FAILED);
+    }
+    if let Err(failure) = require_single_thread().and_then(|()| drop_identity(&resolved)) {
+        eprintln!(
+            "andromeda-sandbox killall: {}: {}",
+            failure.step, failure.message
+        );
+        return ExitCode::from(EXIT_LAUNCH_FAILED);
+    }
+    for round in 0..3 {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // kill(-1, SIGKILL): rustix sends to `-pid`, and -1 means "every
+        // process this identity may signal, except the caller".
+        if let Some(all) = rustix::process::Pid::from_raw(1) {
+            let _ = rustix::process::kill_process_group(all, rustix::process::Signal::KILL);
+        }
+    }
+    ExitCode::SUCCESS
+}
