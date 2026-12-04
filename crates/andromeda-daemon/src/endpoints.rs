@@ -27,6 +27,7 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 
 use crate::listen::{Caller, Identifier, identify_caller};
+use crate::peer::ListenerKind;
 
 /// Response header on every control-plane response (00 §4.1).
 pub const API_VERSION_HEADER: &str = "x-andromeda-api-version";
@@ -63,10 +64,12 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Private: entries exist only in [`ENDPOINTS`].
+    ///
     /// # Panics
     /// At compile time, when `principals` is empty.
     #[must_use]
-    pub const fn new(
+    const fn new(
         method: Option<&'static str>,
         path: &'static str,
         principals: &'static [Principal],
@@ -376,6 +379,22 @@ async fn access(
             None,
         );
     };
+    // The row's method, whatever the handler would accept. A GET row also serves HEAD.
+    if let Some(method) = endpoint.method()
+        && *request.method() != method
+        && !(method == Method::GET && *request.method() == Method::HEAD)
+    {
+        return not_found();
+    }
+    // The read-only listener never reaches anything but GET and HEAD.
+    if caller.listener == ListenerKind::Viewer && !request.method().is_safe() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the read-only listener only serves GET",
+            None,
+        );
+    }
     if !endpoint.allows(caller.principal) {
         return error(
             StatusCode::FORBIDDEN,
@@ -387,9 +406,9 @@ async fn access(
             None,
         );
     }
-    // Every GET stays available during a stop, including on any-method routes.
+    // Every GET and HEAD stays available during a stop, including on any-method routes.
     if endpoint.when_stopped == Reject
-        && request.method() != Method::GET
+        && !matches!(*request.method(), Method::GET | Method::HEAD)
         && guard.stopped.load(Ordering::SeqCst)
     {
         return error(
@@ -446,9 +465,19 @@ fn principal_name(principal: Principal) -> String {
         .unwrap_or_default()
 }
 
+fn not_found() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "no endpoint for this method and path",
+        None,
+    )
+}
+
 /// Build the control router from table entries and their handlers.
 ///
-/// The caller supplies a method router with exactly the entry's method.
+/// # Panics
+/// When an entry is not one of [`ENDPOINTS`] (a programming error).
 pub fn router<S>(
     entries: Vec<(&'static Endpoint, MethodRouter<S>)>,
     identifier: Arc<Identifier>,
@@ -459,6 +488,12 @@ where
 {
     let mut router = Router::new();
     for (endpoint, method_router) in entries {
+        // Only the registry's own entries: a look-alike built elsewhere is refused.
+        assert!(
+            ENDPOINTS.iter().any(|e| std::ptr::eq(e, endpoint)),
+            "{} is not an entry of the endpoint table",
+            endpoint.path
+        );
         router = router.route(
             endpoint.path,
             method_router.layer(middleware::from_fn_with_state(
@@ -468,6 +503,10 @@ where
         );
     }
     router
+        .fallback(|| async { not_found() })
+        .method_not_allowed_fallback(|| async { not_found() })
+        // `access` enforces each row's own limit; axum's 2 MiB default must not cut in first.
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
             Arc::clone(guard),
             rate_limit,

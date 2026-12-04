@@ -269,10 +269,15 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 **现状（T04-3）**：端点表与中间件在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs)。
 
 - `ENDPOINTS` 逐项对应 00 §4.3，测试直接解析 00 的 Markdown 表逐行比对（`同上`、`全部（tool 除外）`、`提出者` 按 00 §2.3 展开为 harness 与 operator；`/v1/tasks…` 展开为六条 v0.1 路径，方法不限）。
-  `Endpoint::new` 是 `const fn`，主体列表为空时编译失败；`router` 只接受表里的条目，登记表外路由会 panic 并被测试捕获。
-- 中间件顺序（外到内）：`X-Andromeda-API-Version: 2` 响应头 → 识别主体（401）→ 按 `(主体, UID)` 限速（429 `limit_exceeded`，带 `Retry-After: 1`）→ 主体列表（403）→ 紧急停止（503）→ 请求体上限 → 处理函数。
+  `Endpoint::new` 是模块私有的 `const fn`，主体列表为空时编译失败，模块外造不出条目；`router` 还按指针核对每个条目确实属于 `ENDPOINTS`，否则 panic。
+- 每一行只服务它自己的方法：即使处理函数接受更多方法，方法与该行不符的请求一律 404（GET 行同时服务 HEAD）。未知路径与不支持的方法统一返回
+  404 `{"error":"not_found","message":"no endpoint for this method and path"}`，对所有主体相同（00 §4.4 没有 405）。axum 默认的 2 MiB 请求体上限已关闭，由下面的逐行上限决定。
+- 中间件顺序（外到内）：`X-Andromeda-API-Version: 2` 响应头 → 识别主体（401）→ 按 `(主体, UID)` 限速（429 `limit_exceeded`，`details.reason = "rate"`，带 `Retry-After: 1`）→
+  方法核对（404）→ 只读监听口只放行 GET、HEAD（403）→ 主体列表（403）→ 紧急停止（503）→ 请求体上限 → 处理函数。
   限速排在主体检查之前，是为了让被拒的请求同样计数，防止 403 洪水拖慢判定。
-- 紧急停止期间**全部 GET 放行**，包括方法不限的 v0.1 路由上的 GET；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
+- **与 §4.5 的偏离**：`viewer` 没有单独的表，而是主表里的主体之一；允许 `viewer` 的行全部是 GET（测试断言），只读监听口上的非 GET、HEAD 请求在中间件里直接 403。脱敏 DTO 随 T04-13（M3）。
+- 紧急停止期间**全部 GET、HEAD 放行**，包括方法不限的 v0.1 路由；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
+- 表里不表达“仅自己会话”“仅提出者”“脱敏”这类资源级限制，它们在处理函数里检查（见 00 §4.3 主体一栏的括注）。
 - 请求体上限：`Default` = `[limits] request_body_bytes`，`Change` = `change_body_bytes`，`Secret` = 16 KiB（T05 §4.3），GET 不接受请求体。
   声明的 `Content-Length` 超限时不读正文直接拒绝；未声明长度时边读边计数。超限返回 400 `bad_request`，`details = {"reason":"body_too_large","limit_bytes":N}`（与网关 G6 的形状一致，00 §4.4 没有 413）。
 - 限速的令牌桶：默认每秒 200、突发 400；`tool` 每秒 20、突发 40（突发值为设计取值，§4.13 只给了速率）。同一主体的不同 UID 各自一桶。

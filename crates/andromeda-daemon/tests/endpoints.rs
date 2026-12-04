@@ -245,13 +245,17 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(rate: RateLimiter) -> Fixture {
+    fixture_on(ListenerKind::Control, rate, (1024, 4096))
+}
+
+fn fixture_on(listener: ListenerKind, rate: RateLimiter, limits: (u64, u64)) -> Fixture {
     let accounts = accounts::resolve(&Accounts::default(), Box::new(Db)).unwrap();
     let identifier = Arc::new(Identifier {
-        listener: ListenerKind::Control,
+        listener,
         accounts: Arc::new(accounts),
     });
     let stopped = Arc::new(AtomicBool::new(false));
-    let mut guard = Guard::new(Arc::clone(&stopped), 1024, 4096);
+    let mut guard = Guard::new(Arc::clone(&stopped), limits.0, limits.1);
     guard.rate = rate;
     let guard = Arc::new(guard);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -602,7 +606,9 @@ async fn whoami_reports_the_identified_caller() {
 
 #[tokio::test]
 async fn the_tool_is_rate_limited_separately_and_more_tightly() {
-    let f = fixture();
+    // No refill, so the count does not depend on how fast the runner is.
+    let frozen = |burst| endpoints::Bucket { rate: 0.0, burst };
+    let f = fixture_with(RateLimiter::with_buckets(frozen(400.0), frozen(40.0)));
     let mut tool_ok = 0;
     for _ in 0..60 {
         if send(&f, Some(TOOL), Method::GET, "/v2/health", Body::empty())
@@ -613,7 +619,7 @@ async fn the_tool_is_rate_limited_separately_and_more_tightly() {
             tool_ok += 1;
         }
     }
-    assert!((40..=45).contains(&tool_ok), "{tool_ok}");
+    assert_eq!(tool_ok, 40);
     let (status, _, body) = send(&f, Some(TOOL), Method::GET, "/v2/health", Body::empty()).await;
     assert_eq!(
         (status, body["error"].as_str()),
@@ -658,4 +664,197 @@ fn buckets_refill_at_their_rate_and_cap_at_their_burst() {
     // Separate UIDs of the same principal do not share a bucket.
     let root = caller(Principal::Operator, ROOT);
     assert!(limiter.admit_at(&root, t0));
+}
+
+#[test]
+fn only_get_rows_admit_the_viewer() {
+    for e in ENDPOINTS {
+        if e.allows(Principal::Viewer) {
+            assert_eq!(e.method(), Some(Method::GET), "{}", e.path());
+        }
+    }
+}
+
+#[tokio::test]
+async fn viewer_and_host_listeners_reach_exactly_their_endpoints() {
+    let roomy = endpoints::Bucket {
+        rate: 1.0,
+        burst: 1000.0,
+    };
+    for (listener, who) in [
+        (ListenerKind::Viewer, Principal::Viewer),
+        (ListenerKind::Host, Principal::Host),
+    ] {
+        let f = fixture_on(
+            listener,
+            RateLimiter::with_buckets(roomy, roomy),
+            (1024, 4096),
+        );
+        for e in ENDPOINTS {
+            let method = e.method().unwrap_or(Method::GET);
+            let (status, _, _) = send(
+                &f,
+                Some(STRANGER),
+                method.clone(),
+                &concrete(e.path()),
+                Body::empty(),
+            )
+            .await;
+            let expected =
+                if e.allows(who) && (listener != ListenerKind::Viewer || method == Method::GET) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+            assert_eq!(status, expected, "{who:?} {method} {}", e.path());
+        }
+        // HEAD on a GET row is served; anything unsafe on the viewer listener is not.
+        assert_eq!(
+            send(&f, None, Method::HEAD, "/v2/health", Body::empty())
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    let viewer = fixture_on(ListenerKind::Viewer, RateLimiter::default(), (1024, 4096));
+    let (status, _, body) = send(&viewer, None, Method::POST, "/v1/tasks", Body::empty()).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("forbidden"))
+    );
+}
+
+#[tokio::test]
+async fn unknown_paths_and_methods_get_the_same_json_404_for_everyone() {
+    let f = fixture();
+    for (uid, method, path) in [
+        (ROOT, Method::GET, "/v2/nope"),
+        (HARNESS, Method::GET, "/v2/nope"),
+        (ROOT, Method::DELETE, "/v2/sessions"),
+        (HARNESS, Method::DELETE, "/v2/sessions"),
+        (ROOT, Method::GET, "/v2/sessions/claim"),
+        (HARNESS, Method::GET, "/v2/sessions/claim"),
+        (ROOT, Method::PATCH, "/v2/health"),
+    ] {
+        let (status, version, body) =
+            send(&f, Some(uid), method.clone(), path, Body::empty()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uid} {method} {path}");
+        assert_eq!(version.as_deref(), Some("2"));
+        assert_eq!(
+            body,
+            json!({"error": "not_found", "message": "no endpoint for this method and path"})
+        );
+    }
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_handler_cannot_widen_its_row_to_other_methods() {
+    let accounts = accounts::resolve(&Accounts::default(), Box::new(Db)).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = {
+        let calls = Arc::clone(&calls);
+        move || async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            "ok"
+        }
+    };
+    // The GET /v2/changes row, registered with a handler that also takes POST.
+    let row = endpoints::endpoint(Some(&Method::GET), "/v2/changes");
+    let guard = Arc::new(Guard::new(Arc::new(AtomicBool::new(false)), 1024, 4096));
+    let router = endpoints::router(
+        vec![(row, axum::routing::get(counted.clone()).post(counted))],
+        Arc::new(Identifier {
+            listener: ListenerKind::Control,
+            accounts: Arc::new(accounts),
+        }),
+        &guard,
+    );
+    let f = Fixture {
+        router,
+        stopped: Arc::new(AtomicBool::new(false)),
+        calls: Arc::clone(&calls),
+    };
+    assert_eq!(
+        send(&f, Some(HARNESS), Method::GET, "/v2/changes", Body::empty())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let (status, _, _) = send(
+        &f,
+        Some(HARNESS),
+        Method::POST,
+        "/v2/changes",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn factory_body_limits_apply_instead_of_the_framework_default() {
+    let f = fixture_on(
+        ListenerKind::Control,
+        RateLimiter::default(),
+        (1_048_576, 8_388_608),
+    );
+    let change = |n: usize| Body::from(vec![b'x'; n]);
+    let (status, _, body) = send(
+        &f,
+        Some(HARNESS),
+        Method::POST,
+        "/v2/changes",
+        change(3 << 20),
+    )
+    .await;
+    assert_eq!(
+        (status, body["bytes"].as_u64()),
+        (StatusCode::OK, Some(3 << 20))
+    );
+    assert_eq!(
+        send(
+            &f,
+            Some(HARNESS),
+            Method::POST,
+            "/v2/changes",
+            change(8 << 20)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, _, body) = send(
+        &f,
+        Some(HARNESS),
+        Method::POST,
+        "/v2/changes",
+        change((8 << 20) + 1),
+    )
+    .await;
+    assert_eq!(
+        (status, body["details"]["reason"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("body_too_large"))
+    );
+    let (status, _, _) = send(
+        &f,
+        Some(HARNESS),
+        Method::POST,
+        "/v2/sessions",
+        change((1 << 20) + 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn head_requests_stay_open_during_a_stop() {
+    let f = fixture();
+    f.stopped.store(true, Ordering::SeqCst);
+    for path in ["/v1/tasks", "/v2/health", "/v2/sessions"] {
+        let (status, _, _) = send(&f, Some(ROOT), Method::HEAD, path, Body::empty()).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+    }
 }
