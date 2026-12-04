@@ -9,6 +9,7 @@ pub mod audit;
 pub mod chain;
 mod service;
 mod store;
+pub mod usage;
 pub mod writer;
 
 pub use admission::{AdmissionError, CapabilityAdmission};
@@ -24,6 +25,10 @@ pub use service::{
     TransitionGuardError, ValidationError,
 };
 pub use store::{FileTaskStore, ListWarning, StoreError, TaskListing};
+pub use usage::{
+    BucketKey, DayTotals, LedgerKey, LedgerState, LedgerView, OpenedLedger, Reservation, SettledBy,
+    Source, UsageError, UsageStore, UsageTicket, open_ledger,
+};
 pub use writer::{
     Ack, Append, AppendCtx, Assigned, Durability, LogId, MakeLog, Txn, Writer, WriterConfig,
     WriterError,
