@@ -316,6 +316,8 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 消息方向写死在类型里：`andromedad` 一侧只解码助手的消息，助手只解码客户端的消息。收到属于反方向的 `type` 按“方向错误”回 `bad_frame`；其余解码失败（未知 `type`、未知字段、非法取值）回 `invalid_request`，`rule = "H1"`。标量枚举只接受字符串形式。实现与 golden 测试：[`proto.rs`](../../../crates/andromeda-executor/src/proto.rs)、[`tests/proto.rs`](../../../crates/andromeda-executor/tests/proto.rs)。
 
+`spawn_failed` 与 `exit` 一样是进程连接上的最后一条消息：发出 `spawn_failed` 之后不再补发 `exit`。助手读状态 FIFO 时，没有任何写端的 FIFO 读到的也是 EOF，所以在收到第一个字节之前，空读只表示启动器还没打开写端，除非启动器已经退出；启动器 10 秒内没有报告即按失败处理。`started` 只在 `applied.launch_digest` 与助手自己算出的摘要相等时发出，否则按组 KILL 并以 `step = "launch_digest"` 报告 `spawn_failed`。主进程退出后，同一进程组里残留的成员一律 KILL，个数记入 `leftovers_killed`，随后最多再等 2 秒把管道里剩余的输出转发完。`andromedad` 一侧的客户端是 [`spawner/client.rs`](../../../crates/andromeda-executor/src/spawner/client.rs) 的 `SpawnerClient`（控制连接，按序应答，`capabilities_changed` 经广播推送，30 秒一次 `ping`）与 `ProcessConnection`（每个进程一条连接，丢弃即断开）。
+
 **兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。
 
 ### 4.4 特权助手自身的权限边界
@@ -335,6 +337,8 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 9 | 就绪：容器形态由 `andromeda-init` 等待 socket 出现；VM 形态向 `NOTIFY_SOCKET` 发 `READY=1` | — |
 
 第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
+
+实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的顶层 `home`、`runtime_dir` 与 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地；在此之前能力报告的 `backend` 为 `linux-uid`，`selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、Landlock、seccomp、出网过滤均报告为不可用，与启动器实际能施加的一致。
 
 #### 4.4.2 能力集
 

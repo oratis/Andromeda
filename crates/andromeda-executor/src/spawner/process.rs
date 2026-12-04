@@ -1,0 +1,616 @@
+//! Supervision of one spawned process (T06 §4.3.4–§4.3.6, §4.5.1).
+
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustix::fs::{CWD, Mode};
+use rustix::process::Pid;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+
+use super::server::HelperState;
+use crate::launcher::spec::{
+    Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
+};
+use crate::profile::{MemoryFallback, Profile};
+use crate::proto::{
+    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, MAX_DATA_PAYLOAD, OnDisconnect,
+    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned,
+    Started, StdioMode,
+};
+use andromeda_core::NetworkNeed;
+
+/// `RLIMIT_NPROC` without a cgroup: account-wide (T06 §4.10.2).
+pub const FALLBACK_NPROC: u64 = 2048;
+/// How long the launcher may take to report `applied` or `failed`.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Grace added to `wall_seconds` before the backstop (T06 §4.3.6).
+pub const BACKSTOP_GRACE: Duration = Duration::from_secs(5 + 30);
+/// How long to drain pipes after the main process exited.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Messages from the connection to the process task.
+pub(super) enum ProcControl {
+    Signal(Signal, SignalTarget),
+    Stdin(Vec<u8>),
+    CloseStdin,
+    /// The connection closed.
+    Disconnected,
+    /// A new connection takes over a detached process.
+    Attach(Sink),
+}
+
+/// Where a process's messages go: the attached connection, if any.
+pub(super) struct Sink {
+    out: mpsc::Sender<Frame>,
+    done: oneshot::Sender<()>,
+}
+
+impl Sink {
+    pub(super) const fn new(out: mpsc::Sender<Frame>, done: oneshot::Sender<()>) -> Self {
+        Self { out, done }
+    }
+}
+
+/// Send to the current sink; forget the sink if its connection is gone.
+async fn emit(sink: &mut Option<Sink>, frame: Frame) {
+    if let Some(s) = sink
+        && s.out.send(frame).await.is_err()
+    {
+        *sink = None;
+    }
+}
+
+async fn emit_message(sink: &mut Option<Sink>, message: HelperMessage) {
+    if let Ok(frame) = message.to_frame() {
+        emit(sink, frame).await;
+    }
+}
+
+/// Send the final message and tell the connection to close.
+async fn finish_sink(sink: Option<Sink>, message: HelperMessage) {
+    let mut sink = sink;
+    emit_message(&mut sink, message).await;
+    if let Some(s) = sink {
+        let _ = s.done.send(());
+    }
+}
+
+/// The seccomp tier for IP sockets (T06 §4.9.2).
+#[must_use]
+pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
+    match (packet_filter, network) {
+        (true, _) | (false, NetworkNeed::Allowlist | NetworkNeed::Full) => InetRule::Allow,
+        (false, NetworkNeed::None) => InetRule::DenyAll,
+        (false, NetworkNeed::GatewayOnly) => InetRule::DenyDgramRaw,
+    }
+}
+
+fn resolve(state: &HelperState, request: &SpawnRequest, profile: &Profile) -> Resolved {
+    let account = state.accounts.spawnable(request.account);
+    Resolved {
+        uid: account.uid,
+        gid: account.gid,
+        groups: account.groups.clone(),
+        cgroup_dir: None,
+        rlimits: ResolvedRlimits {
+            nofile: profile.nofile,
+            nproc: Some(FALLBACK_NPROC),
+            address_space: (profile.memory_fallback == MemoryFallback::RlimitAs)
+                .then_some(request.limits.memory_bytes)
+                .flatten(),
+        },
+        oom_score_adj: profile.oom_score_adj,
+        egress_tier: egress_tier(request.network, state.capabilities.egress_filter.installed),
+    }
+}
+
+fn write_spec(path: &Path, spec: &SpawnSpec) -> std::io::Result<()> {
+    let text = serde_json::to_vec(spec).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(&tmp)?;
+    file.write_all(&text)?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+fn to_rustix(signal: Signal) -> rustix::process::Signal {
+    use rustix::process::Signal as S;
+    match signal {
+        Signal::Term => S::TERM,
+        Signal::Int => S::INT,
+        Signal::Hup => S::HUP,
+        Signal::Quit => S::QUIT,
+        Signal::Kill => S::KILL,
+        Signal::Usr1 => S::USR1,
+        Signal::Usr2 => S::USR2,
+        Signal::Stop => S::STOP,
+        Signal::Cont => S::CONT,
+        Signal::Winch => S::WINCH,
+    }
+}
+
+/// Signal name without the `SIG` prefix (Linux numbering).
+#[must_use]
+pub fn signal_name(number: i32) -> String {
+    let name = match number {
+        1 => "HUP",
+        2 => "INT",
+        3 => "QUIT",
+        4 => "ILL",
+        5 => "TRAP",
+        6 => "ABRT",
+        7 => "BUS",
+        8 => "FPE",
+        9 => "KILL",
+        10 => "USR1",
+        11 => "SEGV",
+        12 => "USR2",
+        13 => "PIPE",
+        14 => "ALRM",
+        15 => "TERM",
+        16 => "STKFLT",
+        17 => "CHLD",
+        18 => "CONT",
+        19 => "STOP",
+        20 => "TSTP",
+        21 => "TTIN",
+        22 => "TTOU",
+        23 => "URG",
+        24 => "XCPU",
+        25 => "XFSZ",
+        26 => "VTALRM",
+        27 => "PROF",
+        28 => "WINCH",
+        29 => "IO",
+        30 => "PWR",
+        31 => "SYS",
+        other => return format!("SIG{other}"),
+    };
+    name.to_owned()
+}
+
+/// Members of process group `pgid`, from `/proc`.
+#[must_use]
+pub fn group_members(pgid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let rest = stat.rsplit_once(')')?.1;
+                    rest.split_whitespace().nth(2)?.parse::<u32>().ok()
+                })
+                == Some(pgid)
+        })
+        .collect()
+}
+
+fn deliver(pid: u32, signal: Signal, target: SignalTarget) {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    let signal = to_rustix(signal);
+    let _ = match target {
+        SignalTarget::Group => rustix::process::kill_process_group(pid, signal),
+        SignalTarget::Process => rustix::process::kill_process(pid, signal),
+    };
+}
+
+async fn read_some<R: AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match pipe {
+        Some(pipe) => pipe.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run one spawn to completion. The connection hears `spawned`, then
+/// `started` or `spawn_failed`, then output and finally `exit`.
+pub(super) async fn supervise(
+    state: Arc<HelperState>,
+    request: SpawnRequest,
+    profile: Arc<Profile>,
+    sink: Sink,
+    control: mpsc::Receiver<ProcControl>,
+) {
+    let id = request.spawn_id;
+    let mut sink = Some(sink);
+    let (spec_path, status_path) = spec_paths(&state.private_dir, &id);
+    let failed = |step: &str, message: String| SpawnFailed {
+        spawn_id: id,
+        step: step.to_owned(),
+        errno: None,
+        message,
+        exit_code: crate::launcher::spec::EXIT_LAUNCH_FAILED,
+    };
+    let launch_digest = match request.launch_digest() {
+        Ok(digest) => digest,
+        Err(err) => {
+            state.finish(id, &dummy_exit(id), false);
+            finish_sink(
+                sink,
+                HelperMessage::SpawnFailed(failed("spec", err.to_string())),
+            )
+            .await;
+            return;
+        }
+    };
+    let spec = SpawnSpec {
+        resolved: resolve(&state, &request, &profile),
+        request,
+    };
+    let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
+        Ok(started) => started,
+        Err((step, message)) => {
+            cleanup(&spec_path, &status_path);
+            state.finish(id, &dummy_exit(id), false);
+            finish_sink(sink, HelperMessage::SpawnFailed(failed(step, message))).await;
+            return;
+        }
+    };
+    let request = spec.request;
+    let pid = child.id().unwrap_or(0);
+    state.update(&id, |entry| entry.pid = pid);
+    emit_message(
+        &mut sink,
+        HelperMessage::Spawned(Spawned {
+            spawn_id: id,
+            pid,
+            cgroup: None,
+            launch_digest: launch_digest.clone(),
+        }),
+    )
+    .await;
+
+    let outcome = read_status(&status, &mut child).await;
+    drop(status);
+    cleanup(&spec_path, &status_path);
+    let outcome = match outcome {
+        Launch::Applied(applied)
+            if applied.launch_digest == launch_digest && applied.spawn_id == id =>
+        {
+            Ok(applied)
+        }
+        Launch::Applied(_) => Err((
+            StatusFailure {
+                step: "launch_digest".into(),
+                errno: None,
+                message: "launch_digest_mismatch: the launcher ran a different request".into(),
+            },
+            None,
+        )),
+        Launch::Failed(failure, status) => Err((failure, status)),
+    };
+    match outcome {
+        Ok(applied) => {
+            let program_resolved = applied.program_resolved.clone();
+            let started = Started {
+                spawn_id: id,
+                program_resolved,
+                applied,
+                launch_digest,
+            };
+            emit_message(&mut sink, HelperMessage::Started(started)).await;
+        }
+        Err((failure, status)) => {
+            let failed = launch_failed(&mut child, id, pid, failure, status).await;
+            state.finish(id, &dummy_exit(id), false);
+            finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
+            return;
+        }
+    }
+
+    run(state, &request, child, pid, sink, control).await;
+}
+
+/// The `spawn_failed` for a launch that never reached `execve` (or ran a
+/// different request): kill whatever runs, then report the launcher's code.
+async fn launch_failed(
+    child: &mut Child,
+    id: SpawnId,
+    pid: u32,
+    failure: StatusFailure,
+    status: Option<ExitStatus>,
+) -> SpawnFailed {
+    let status = if let Some(status) = status {
+        Some(status)
+    } else {
+        deliver(pid, Signal::Kill, SignalTarget::Group);
+        child.wait().await.ok()
+    };
+    let exit_code = status
+        .and_then(|s| s.code())
+        .and_then(|c| u8::try_from(c).ok())
+        .filter(|c| (125..=127).contains(c))
+        .unwrap_or(crate::launcher::spec::EXIT_LAUNCH_FAILED);
+    SpawnFailed {
+        spawn_id: id,
+        step: failure.step,
+        errno: failure.errno,
+        message: failure.message,
+        exit_code,
+    }
+}
+
+/// Write the spec, create the status FIFO and start the launcher.
+fn start_launcher(
+    state: &HelperState,
+    spec: &SpawnSpec,
+    spec_path: &Path,
+    status_path: &Path,
+) -> Result<(Child, pipe::Receiver), (&'static str, String)> {
+    let prepare = |err: std::io::Error| ("prepare", err.to_string());
+    write_spec(spec_path, spec).map_err(prepare)?;
+    rustix::fs::mkfifoat(CWD, status_path, Mode::from_raw_mode(0o600))
+        .map_err(|err| prepare(err.into()))?;
+    let status = pipe::OpenOptions::new()
+        .open_receiver(status_path)
+        .map_err(prepare)?;
+    let stdio = |mode| match mode {
+        StdioMode::Null => Stdio::null(),
+        StdioMode::Pipe => Stdio::piped(),
+    };
+    let request = &spec.request;
+    let child = Command::new(&state.launcher)
+        .args(["run", "--spawn", &request.spawn_id.to_string()])
+        .env_clear()
+        .stdin(stdio(request.stdio.stdin))
+        .stdout(stdio(request.stdio.stdout))
+        .stderr(stdio(request.stdio.stderr))
+        .kill_on_drop(false)
+        .spawn()
+        .map_err(|err| ("launcher", err.to_string()))?;
+    Ok((child, status))
+}
+
+fn dummy_exit(id: SpawnId) -> Exit {
+    Exit {
+        spawn_id: id,
+        exit_code: None,
+        signal: None,
+        usage: ExitUsage {
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+            memory_peak_bytes: None,
+        },
+        oom_kill: false,
+        leftovers_killed: 0,
+        backstop: false,
+    }
+}
+
+fn cleanup(spec: &Path, status: &Path) {
+    let _ = std::fs::remove_file(spec);
+    let _ = std::fs::remove_file(spec.with_extension("json.tmp"));
+    let _ = std::fs::remove_file(status);
+}
+
+enum Launch {
+    Applied(Box<crate::proto::Applied>),
+    /// The failure and, if the launcher already exited, its status.
+    Failed(StatusFailure, Option<ExitStatus>),
+}
+
+/// Read the status FIFO until the launcher's write end closes. A FIFO with
+/// no writer reads as end-of-file, so until the first byte arrives an empty
+/// read means "not opened yet" unless the launcher has already exited.
+async fn read_status(status: &pipe::Receiver, child: &mut Child) -> Launch {
+    let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
+    let mut text = Vec::new();
+    let mut buf = [0_u8; 4096];
+    let mut exited = None;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Launch::Failed(
+                StatusFailure {
+                    step: "launcher".into(),
+                    errno: None,
+                    message: "the launcher did not report within 10 seconds".into(),
+                },
+                None,
+            );
+        }
+        match status.try_read(&mut buf) {
+            Ok(0) if !text.is_empty() || exited.is_some() => break,
+            Ok(0) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Drain anything written just before exiting.
+                    exited = Some(status);
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Ok(n) => text.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let _ = tokio::time::timeout_at(deadline, status.readable()).await;
+            }
+            Err(err) => {
+                return Launch::Failed(
+                    StatusFailure {
+                        step: "status".into(),
+                        errno: err.raw_os_error(),
+                        message: err.to_string(),
+                    },
+                    exited,
+                );
+            }
+        }
+    }
+    let last = String::from_utf8_lossy(&text)
+        .lines()
+        .next_back()
+        .map(serde_json::from_str::<StatusLine>);
+    match last {
+        Some(Ok(StatusLine::Applied(applied))) => {
+            // A launcher that wrote `applied` and then exited without a
+            // `failed` line ran exec; anything else is a failure.
+            Launch::Applied(applied)
+        }
+        Some(Ok(StatusLine::Failed(failure))) => Launch::Failed(failure, exited),
+        Some(Err(err)) => Launch::Failed(
+            StatusFailure {
+                step: "status".into(),
+                errno: None,
+                message: format!("malformed status line: {err}"),
+            },
+            exited,
+        ),
+        None => Launch::Failed(
+            StatusFailure {
+                step: "launcher".into(),
+                errno: None,
+                message: "the launcher exited without reporting".into(),
+            },
+            exited,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run(
+    state: Arc<HelperState>,
+    request: &SpawnRequest,
+    mut child: Child,
+    pid: u32,
+    mut sink: Option<Sink>,
+    mut control: mpsc::Receiver<ProcControl>,
+) {
+    let id = request.spawn_id;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut stdin = child.stdin.take();
+    let mut out_buf = vec![0_u8; MAX_DATA_PAYLOAD];
+    let mut err_buf = vec![0_u8; MAX_DATA_PAYLOAD];
+    let backstop = async {
+        if request.kind == SpawnKind::Exec {
+            tokio::time::sleep(
+                Duration::from_secs(u64::from(request.limits.wall_seconds)) + BACKSTOP_GRACE,
+            )
+            .await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(backstop);
+    let mut backstop_fired = false;
+    let mut detached = false;
+    let mut control_open = true;
+    let status = loop {
+        tokio::select! {
+            read = read_some(&mut stdout, &mut out_buf) => match read {
+                Ok(n) if n > 0 => {
+                    if sink.is_some() {
+                        emit(&mut sink, Frame::Stdout(out_buf[..n].to_vec())).await;
+                    }
+                }
+                _ => stdout = None,
+            },
+            read = read_some(&mut stderr, &mut err_buf) => match read {
+                Ok(n) if n > 0 => {
+                    if sink.is_some() {
+                        emit(&mut sink, Frame::Stderr(err_buf[..n].to_vec())).await;
+                    }
+                }
+                _ => stderr = None,
+            },
+            message = control.recv(), if control_open => match message {
+                Some(ProcControl::Signal(signal, target)) => deliver(pid, signal, target),
+                Some(ProcControl::Stdin(bytes)) => {
+                    if let Some(pipe) = stdin.as_mut()
+                        && pipe.write_all(&bytes).await.is_err()
+                    {
+                        stdin = None;
+                    }
+                }
+                Some(ProcControl::CloseStdin) => stdin = None,
+                Some(ProcControl::Attach(new)) => {
+                    sink = Some(new);
+                    detached = false;
+                    emit_message(&mut sink, HelperMessage::Attached(Attached {
+                        spawn_id: id,
+                        pid,
+                        state: SpawnState::Running,
+                    }))
+                    .await;
+                }
+                Some(ProcControl::Disconnected) | None => {
+                    control_open &= !control.is_closed();
+                    sink = None;
+                    if request.on_disconnect == OnDisconnect::Kill {
+                        deliver(pid, Signal::Kill, SignalTarget::Group);
+                    } else {
+                        detached = true;
+                        state.update(&id, |entry| entry.attached = false);
+                    }
+                }
+            },
+            status = child.wait() => break status,
+            () = &mut backstop, if !backstop_fired => {
+                backstop_fired = true;
+                deliver(pid, Signal::Kill, SignalTarget::Group);
+            }
+        }
+    };
+
+    // The main process is gone: nothing else of its group may survive.
+    let leftovers = group_members(pid);
+    if !leftovers.is_empty() {
+        deliver(pid, Signal::Kill, SignalTarget::Group);
+    }
+    let drain = async {
+        while stdout.is_some() || stderr.is_some() {
+            tokio::select! {
+                read = read_some(&mut stdout, &mut out_buf) => match read {
+                    Ok(n) if n > 0 => emit(&mut sink, Frame::Stdout(out_buf[..n].to_vec())).await,
+                    _ => stdout = None,
+                },
+                read = read_some(&mut stderr, &mut err_buf) => match read {
+                    Ok(n) if n > 0 => emit(&mut sink, Frame::Stderr(err_buf[..n].to_vec())).await,
+                    _ => stderr = None,
+                },
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+
+    let (exit_code, signal) = match &status {
+        Ok(status) => (status.code(), status.signal().map(signal_name)),
+        Err(_) => (None, None),
+    };
+    let exit = Exit {
+        spawn_id: id,
+        exit_code,
+        signal,
+        usage: ExitUsage {
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+            memory_peak_bytes: None,
+        },
+        oom_kill: false,
+        leftovers_killed: u32::try_from(leftovers.len()).unwrap_or(u32::MAX),
+        backstop: backstop_fired,
+    };
+    let keep = detached && sink.is_none() && request.on_disconnect == OnDisconnect::Detach;
+    state.finish(id, &exit, keep);
+    finish_sink(sink, HelperMessage::Exit(exit)).await;
+}

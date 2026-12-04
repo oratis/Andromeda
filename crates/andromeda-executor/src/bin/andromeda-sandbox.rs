@@ -1,7 +1,7 @@
 //! `andromeda-sandbox`: privileged helper and sandbox launcher (T06).
 //!
-//! Subcommands: `run --spawn <id>` (launcher) and `version`. The helper
-//! (`spawner`) and `selfcheck` arrive with T06-6 and T06-9.
+//! Subcommands: `spawner [--config <path>]` (privileged helper), `run --spawn
+//! <id>` (launcher) and `version`. `selfcheck` arrives with T06-9.
 
 use std::process::ExitCode;
 
@@ -9,7 +9,8 @@ use andromeda_core::{Paths, install_layout};
 use andromeda_executor::launcher;
 use andromeda_executor::proto::{PROTOCOL_VERSION, SpawnId};
 
-const USAGE: &str = "usage: andromeda-sandbox run --spawn <id> | version";
+const USAGE: &str =
+    "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = match std::env::args_os()
@@ -46,8 +47,27 @@ fn main() -> ExitCode {
             };
             launcher::run(&dir, &id)
         }
+        ["spawner"] => spawner(None),
+        ["spawner", "--config", path] => spawner(Some(std::path::Path::new(path))),
         _ => usage(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn spawner(config: Option<&std::path::Path>) -> ExitCode {
+    let default = install_layout()
+        .and_then(|layout| Paths::for_layout(&layout).ok())
+        .map(|paths| paths.config_file());
+    match config.map(ToOwned::to_owned).or(default) {
+        Some(path) => andromeda_executor::spawner::server::main(&path),
+        None => usage(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawner(_config: Option<&std::path::Path>) -> ExitCode {
+    eprintln!("andromeda-sandbox: the privileged helper is only available on Linux");
+    ExitCode::from(1)
 }
 
 fn usage() -> ExitCode {

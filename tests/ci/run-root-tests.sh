@@ -7,7 +7,7 @@
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
-  set -- andromeda-executor:launcher_linux
+  set -- andromeda-executor:launcher_linux andromeda-executor:spawner_linux
 fi
 
 for spec in "$@"; do
