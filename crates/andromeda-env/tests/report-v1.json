@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "collected_at": "2026-12-04T00:00:00Z",
+  "os_family": "linux",
+  "identity": {"manufacturer": "fixture", "model": null, "board": null, "firmware_version": null},
+  "cpu": {"architecture": "aarch64", "model": null, "logical_cores": 2},
+  "memory": {"bytes": 6442450944},
+  "boot": {"uefi": false, "secure_boot": null, "tpm2": null, "virtualization": true},
+  "devices": [{"bus":"pci","address":null,"vendor_id":"1234","product_id":null,"subsystem_vendor_id":null,"subsystem_product_id":null,"revision":null,"class":null,"driver":null,"name":null,"modalias":null}],
+  "warnings": ["fixture"]
+}

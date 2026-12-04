@@ -154,7 +154,7 @@ Intent
 | [`andromeda-runtime`](./crates/andromeda-runtime) | Atomic JSON persistence, cross-process locking, DAG validation, event history, optimistic concurrency |
 | [`andromeda-taskd`](./crates/andromeda-taskd) | Task HTTP control plane, loopback-only by default |
 | [`andromeda-cli`](./crates/andromeda-cli) | Task creation/inspection/policy evaluation/state transitions and hardware probing |
-| [`andromeda-hardware`](./crates/andromeda-hardware) | Privacy-conscious Linux/macOS/Windows probing and HCM evaluation |
+| [`andromeda-hardware`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-hardware) | Privacy-conscious Linux/macOS/Windows probing and HCM evaluation |
 | [`andromeda-migration`](./crates/andromeda-migration) | Read-only profile inventory, checksums, application candidates, and migration manifest v1 |
 
 ---
@@ -814,8 +814,8 @@ while `supported` and `certified` require **physical-machine certification**.
 
 An HCM is a JSON document declaring selectors, requirements, kernel channels, artifacts, and
 evidence. The current schema version is **2** (schema in
-[`schemas/hardware-compatibility-manifest.schema.json`](./schemas/hardware-compatibility-manifest.schema.json),
-example in [`examples/hcm/`](./examples/hcm/)). An unknown schema version is rejected before
+[`schemas/hardware-compatibility-manifest.schema.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/schemas/hardware-compatibility-manifest.schema.json),
+example in [`examples/hcm/`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/examples/hcm)). An unknown schema version is rejected before
 evaluation, rather than accepting whatever happens to deserialize.
 
 The matcher is conservative: if any selector or requirement is unsatisfied, `effective_tier`

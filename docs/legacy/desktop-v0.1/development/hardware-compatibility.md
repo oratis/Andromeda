@@ -137,7 +137,7 @@ Wi-Fi 无驱动，或主 GPU 正常而副 GPU 无驱动——整机降级为 `ne
 - 支持声明到期后自动降为 Blocked；
 - PCI 设备可以匹配 subsystem vendor/device 和 revision，不能只按品牌承诺。
 
-Schema 位于 [`schemas/hardware-compatibility-manifest.schema.json`](../../../../schemas/hardware-compatibility-manifest.schema.json)，示例位于 [`examples/hcm/developer-x86_64-pc.json`](../../../../examples/hcm/developer-x86_64-pc.json)。
+Schema 位于 [`schemas/hardware-compatibility-manifest.schema.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/schemas/hardware-compatibility-manifest.schema.json)，示例位于 [`examples/hcm/developer-x86_64-pc.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/examples/hcm/developer-x86_64-pc.json)。
 
 ## 证据判定词汇
 

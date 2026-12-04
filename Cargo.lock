@@ -25,7 +25,7 @@ name = "andromeda-cli"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
- "andromeda-hardware",
+ "andromeda-env",
  "andromeda-migration",
  "andromeda-policy",
  "andromeda-runtime",
@@ -52,15 +52,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "andromeda-hardware"
+name = "andromeda-env"
 version = "0.1.0"
 dependencies = [
- "andromeda-core",
  "chrono",
- "ed25519-dalek",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
 ]
 

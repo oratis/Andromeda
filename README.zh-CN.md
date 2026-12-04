@@ -143,7 +143,7 @@ Intent
 | [`andromeda-runtime`](./crates/andromeda-runtime) | 原子 JSON 持久化、跨进程锁、DAG 校验、事件历史、乐观并发 |
 | [`andromeda-taskd`](./crates/andromeda-taskd) | 默认仅监听 loopback 的任务 HTTP 控制面 |
 | [`andromeda-cli`](./crates/andromeda-cli) | 任务创建/查看/策略评估/状态转换和硬件探测 |
-| [`andromeda-hardware`](./crates/andromeda-hardware) | Linux/macOS/Windows 隐私友好探测与 HCM 评估 |
+| [`andromeda-hardware`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-hardware) | Linux/macOS/Windows 隐私友好探测与 HCM 评估 |
 | [`andromeda-migration`](./crates/andromeda-migration) | profile 只读 inventory、校验和、应用候选与 migration manifest v1 |
 
 ---
@@ -751,8 +751,8 @@ blocked  <  community  <  reference  <  supported  <  certified
 
 HCM 是一份声明 selector、requirements、kernel channel、artifacts 与 evidence 的 JSON 文档，
 当前 schema 版本为 **2**（schema 见
-[`schemas/hardware-compatibility-manifest.schema.json`](./schemas/hardware-compatibility-manifest.schema.json)，
-示例见 [`examples/hcm/`](./examples/hcm/)）。未知 schema 版本在评估前就被拒绝，而不是"能反序列化就接受"。
+[`schemas/hardware-compatibility-manifest.schema.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/schemas/hardware-compatibility-manifest.schema.json)，
+示例见 [`examples/hcm/`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/examples/hcm)）。未知 schema 版本在评估前就被拒绝，而不是"能反序列化就接受"。
 
 匹配器是保守的：selector 或 requirements 任一不满足，`effective_tier` 直接降为 `blocked`，
 并在 `missing` 中列出具体原因。**硬件报告本身不授予任何支持等级。**

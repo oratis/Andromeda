@@ -33,7 +33,7 @@
 | 产品定义 | “面向 PC 与 Mac 硬件的 AI 原生桌面操作系统”，要保留 Windows 的游戏、Office、文件兼容，达到 macOS 的可靠性 | [`README.md`](../../README.md)、[产品开发计划](../legacy/desktop-v0.1/product-development-plan.md) §1 |
 | 系统基座 | Fedora bootc 44 + KDE Plasma 6 + SDDM；镜像内含 LibreOffice、Firefox、Flatpak/Discover、打印扫描、蓝牙、全套 GPU/无线固件、游戏基础包（gamescope、mangohud、i686 图形库）、中文输入法 | [`os/Containerfile`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/Containerfile) |
 | 交付形态 | 仅 x86-64 UEFI 离线安装 ISO（记录的 ISO 约 3.8 GiB）；没有容器形态，没有 arm64 | [`README.md`](../../README.md) “Verified evidence”、[`release-beta.yml`](../../.github/workflows/release-beta.yml) |
-| 验收用规格 | 安装验收 VM 为 4 vCPU / 8 GiB 内存 / 64 GiB 磁盘；示例 HCM 要求内存 ≥ 8 GiB | [`os/scripts/test-install.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-install.sh) 第 131、149–150 行；[`examples/hcm/developer-x86_64-pc.json`](../../examples/hcm/developer-x86_64-pc.json) |
+| 验收用规格 | 安装验收 VM 为 4 vCPU / 8 GiB 内存 / 64 GiB 磁盘；示例 HCM 要求内存 ≥ 8 GiB | [`os/scripts/test-install.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-install.sh) 第 131、149–150 行；[`examples/hcm/developer-x86_64-pc.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/examples/hcm/developer-x86_64-pc.json) |
 | Rust 代码 | 7 个 crate，共 16,461 行（含测试）：core 2,047、policy 1,119、runtime 2,856、taskd 2,969、cli 2,698、hardware 3,838、migration 934 | `crates/` |
 | 控制面二进制 | release 构建（macOS arm64）：`andromeda` 2.8 MB，`andromeda-taskd` 4.9 MB；taskd 启动并响应数次请求后常驻内存约 7.7 MB；未带令牌访问 `/healthz` 返回 401，带令牌返回 200 | 本次实测，见下方注 |
 | AI 能力 | **零**。`crates/` 与 `os/` 中没有任何模型调用、provider、MCP、agent loop 代码；没有工具执行器（`Command::new` 只出现在硬件探测与一个测试里） | 全仓 grep |
@@ -181,7 +181,7 @@ purchase / delete / credential）。Andromeda 有自己的 L0–L3 策略。两�
 | T1 | **基座过重**（§1、§3-A） | 直接违反定位 A |
 | T2 | **只有 x86-64** | 边缘云大量使用 arm64；Apple Silicon 上的 Mac App 和 Android 都必须 arm64。arm64 要成为一等架构 |
 | T3 | **强依赖 systemd** | 服务加固全部写在 systemd 单元里（`DynamicUser`、`IPAddressDeny`、`ProtectSystem` 等）。容器里通常没有 systemd，BSD 和 Android 根本没有。需要一个可移植的监督层 |
-| T4 | **硬件探测面向实体机** | Linux 探测读 `/proc/meminfo`（[`probe/linux.rs`](../../crates/andromeda-hardware/src/probe/linux.rs) 第 62 行），在容器里读到的是宿主内存而不是 cgroup 限额。边缘机需要的是“环境探测”：容器还是 VM、CPU 与内存限额、是否有 KVM / user namespace / Landlock / seccomp |
+| T4 | **硬件探测面向实体机** | Linux 探测读 `/proc/meminfo`（[`probe/linux.rs`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/crates/andromeda-hardware/src/probe/linux.rs) 第 62 行），在容器里读到的是宿主内存而不是 cgroup 限额。边缘机需要的是“环境探测”：容器还是 VM、CPU 与内存限额、是否有 KVM / user namespace / Landlock / seccomp |
 | T5 | **E2E 流水线绑定桌面** | `os-e2e` 验收的是 Plasma 会话、LibreOffice 转换、Firefox 启动、bootc 更新回滚。新定位需要的是足迹门和 agent 任务验收 |
 | T6 | **发布目标不匹配** | 现在发布 Linux x86-64、macOS arm64、Windows x86-64 三个 CLI 加一个 x86-64 ISO。新定位需要多架构容器镜像、VM 镜像、DMG、FreeBSD 包、APK |
 | T7 | **HTTP 客户端与 TLS 缺位** | workspace 刻意不引入 HTTP 客户端 crate。模型网关必须对外发起 TLS 请求，这个约束要在守护进程侧解除（CLI 侧可保持） |
