@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::mountinfo::{self, MountEntry};
-use crate::hostfs::{HostFs, MAX_READ_BYTES};
+use crate::hostfs::HostFs;
 use crate::report::{MountClass, MountFinding, Reliability};
 
 /// Filesystems used for folders shared from a host (M2).
@@ -85,51 +85,60 @@ fn host_home(root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with("/Users/"))
 }
 
-/// Classify one mount (rules M1–M7).
+/// Classify one mount (rules M1–M7). M7 concludes nothing, so it has no
+/// reliability.
 #[must_use]
 pub fn classify_one(
     entry: &MountEntry,
     ctx: &MountContext,
-) -> (MountClass, &'static str, Reliability) {
+) -> (MountClass, &'static str, Option<Reliability>) {
     let point = entry.mount_point.as_path();
     if ctx.declared_personal.iter().any(|d| point.starts_with(d)) {
         return (
             MountClass::Personal,
             "M1 declared personal",
-            Reliability::High,
+            Some(Reliability::High),
         );
     }
     if SHARED_FS.contains(&entry.fstype.as_str()) {
         return (
             MountClass::Personal,
             "M2 shared folder filesystem",
-            Reliability::High,
+            Some(Reliability::High),
         );
     }
     if host_home(&entry.root) {
         return (
             MountClass::Personal,
             "M3 host home directory bind",
-            Reliability::High,
+            Some(Reliability::High),
         );
     }
     if SYSTEM_POINTS.iter().any(|p| point == Path::new(p))
         || SYSTEM_FS.contains(&entry.fstype.as_str())
         || RUNTIME_BINDS.iter().any(|p| point.starts_with(p))
     {
-        return (MountClass::System, "M4 system mount", Reliability::High);
+        return (
+            MountClass::System,
+            "M4 system mount",
+            Some(Reliability::High),
+        );
     }
     if ctx.ours.iter().any(|o| point == o) {
-        return (MountClass::Ours, "M5 Andromeda volume", Reliability::High);
+        return (
+            MountClass::Ours,
+            "M5 Andromeda volume",
+            Some(Reliability::High),
+        );
     }
     if entry.root != "/" && !VOLUME_PREFIXES.iter().any(|p| entry.root.starts_with(p)) {
         return (
             MountClass::Personal,
             "M6 bind of unknown origin",
-            Reliability::Medium,
+            Some(Reliability::Medium),
         );
     }
-    (MountClass::Other, "M7 other", Reliability::Medium)
+    (MountClass::Other, "M7 other", None)
 }
 
 /// Classify a parsed mount table.
@@ -151,9 +160,15 @@ pub fn classify(entries: &[MountEntry], ctx: &MountContext) -> Vec<MountFinding>
         .collect()
 }
 
-/// Read and classify `/proc/self/mountinfo`.
-pub fn mounts(fs: &dyn HostFs, ctx: &MountContext, notes: &mut Vec<String>) -> Vec<MountFinding> {
-    match fs.read(Path::new("/proc/self/mountinfo"), MAX_READ_BYTES * 16) {
+/// Read and classify `/proc/self/mountinfo`. `None` when the table cannot
+/// be read or exceeds [`mountinfo::MAX_BYTES`]: the mounts are unknown, and
+/// an empty list would claim there is no personal data.
+pub fn mounts(
+    fs: &dyn HostFs,
+    ctx: &MountContext,
+    notes: &mut Vec<String>,
+) -> Option<Vec<MountFinding>> {
+    match fs.read(Path::new("/proc/self/mountinfo"), mountinfo::MAX_BYTES) {
         Ok(text) => {
             let (entries, malformed) = mountinfo::parse(&text);
             if malformed > 0 {
@@ -161,11 +176,13 @@ pub fn mounts(fs: &dyn HostFs, ctx: &MountContext, notes: &mut Vec<String>) -> V
                     "{malformed} malformed mountinfo lines were skipped"
                 ));
             }
-            classify(&entries, ctx)
+            Some(classify(&entries, ctx))
         }
         Err(err) => {
-            notes.push(format!("/proc/self/mountinfo: {err}"));
-            Vec::new()
+            notes.push(format!(
+                "/proc/self/mountinfo: {err}; the mounts are unknown"
+            ));
+            None
         }
     }
 }

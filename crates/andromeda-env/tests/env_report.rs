@@ -70,9 +70,19 @@ fn unknown_values_are_null_not_a_guess() {
     let report: EnvReport = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(report.identity.kernel_uid, None);
     assert_eq!(report.kernel.kvm_present, None);
-    assert_eq!(report.mounts[1].reliability, None);
-    assert_eq!(report.mounts[0].reliability, Some(Reliability::High));
+    let mounts = report.mounts.as_deref().unwrap();
+    assert_eq!(mounts[1].reliability, None);
+    assert_eq!(mounts[0].reliability, Some(Reliability::High));
     assert_eq!(serde_json::to_value(&report).unwrap(), value);
+
+    // An unreadable mount table is null, which is not an empty one.
+    value["mounts"] = Value::Null;
+    let report: EnvReport = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(report.mounts, None);
+    assert_eq!(serde_json::to_value(&report).unwrap(), value);
+    let mut empty = value;
+    empty["mounts"] = json!([]);
+    assert_ne!(digest(empty), report.digest().unwrap());
 }
 
 #[test]
