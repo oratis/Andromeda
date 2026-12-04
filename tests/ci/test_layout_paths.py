@@ -26,6 +26,17 @@ fn cli() { let file = "/etc/andromeda/andromedad.toml"; }
 """
         self.assertEqual(violations(Path("app.rs"), text), ["app.rs:4: /etc/andromeda"])
 
+    def test_ring0_deploy_data_exceptions_match_only_the_three_named_declarations(self):
+        protected = Path("crates/andromeda-policy/builtin/builtin.toml")
+        for name, root, access in [("deploy_config", "/etc/andromeda", "any"),
+                                   ("kernel_install", "/usr/lib/andromeda", "write"),
+                                   ("runtime_dir", "/run/andromeda", "any")]:
+            line = f'{{ id = "{name}", roots = ["{root}"], access = "{access}" }},'
+            self.assertFalse(violations(protected, line))
+            self.assertTrue(violations(protected, line.replace(name, "another")))
+            self.assertTrue(violations(protected.with_name("extra.toml"), line))
+            self.assertTrue(violations(protected, line + ' # see /run/andromeda'))
+
     def test_platform_paths_in_new_sources_and_config_are_detected(self):
         for file, literal in [("src/probe.ts", "/usr/local/lib/andromeda"),
                               ("images/linux/build.sh", "/usr/bin/andromedad"),

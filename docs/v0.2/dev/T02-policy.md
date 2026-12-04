@@ -104,6 +104,8 @@ crates/andromeda-policy/src/
 工作区同时出现在 `/workspace` 与 `$ANDROMEDA_HOME/workspace`（[00 §3.3](./00-conventions.md)），因此 `PathVars` 带一张别名表，
 策略路径 = 词法归一化（`normalized_absolute`）后把别名前缀改写成规范前缀（默认规范前缀 `/workspace`）。
 
+同一拒绝根的访问方式与主体限定同时保护所有等价路径。编译器接受工作区别名和保留保护范围的子树映射；若普通或嵌套别名将受保护子树映射到界外，编译整套策略失败。
+
 ### 4.3 内置规则文件（完整示例）
 
 下面用“内联表数组”写法（与 `[[deny_path]]` 写法等价），顶层数组必须出现在第一个表头之前。
@@ -220,6 +222,8 @@ confirm = [
 当前模型路由里每个服务商一条 `Resource::Model`（路由由 T05 经 `EnvelopeRequest` 传入）、每个 `package` 条目一条 `Resource::Package`，
 确认策略取条目自己的 `confirmation`。
 
+Linux 的 [Ring 0 文件](../../../crates/andromeda-policy/builtin/builtin.toml) 与[出厂代际文件](../../../crates/andromeda-policy/builtin/defaults)按上述规则编译。源码托管项只包含列出的四个精确主机的 443 端口。主机授权无法区分 HTTP 读取与写入。出厂 `git_push` 对声明的推送要求确认；映射为 `ExternalCall` 的发布和发送操作受 Ring 0 的 `external_side_effects` 确认规则约束。`50-confirm.toml` 出厂仅声明 schema，前面的 `git_hooks` 是可选配置。
+
 ### 4.5 信封模板的默认表
 
 模板的键是 `SessionOrigin` 的种类 × 姿态种类。`PermissionMode` 不是键：模板给出**最宽可用模式**，
@@ -261,6 +265,8 @@ harness 请求的模式只能把它调严（生效模式 = 两者中更严者，
 | `channel` × personal | `workspace_ro`、`@models`、`channel_reply` |
 | `heartbeat` × disposable | `workspace_rw`、`system_read`、`exec_gateway_only`、`@egress`、`@models`、`harness_memory` |
 | `heartbeat` × personal | `workspace_ro`、`@models`、`harness_memory` |
+
+`channel_reply` 的 `never` 只表示授权本身不附加确认要求。`reply` 仍是 `ExternalCall`，与 Ring 0 的 `external_side_effects = always` 合成后须确认。出厂通道回复沿用该规则。
 
 子代理（`SessionOrigin::Subagent`）不查表：授权 = 父信封里的授权逐条复制并去掉 `Harness` 与 `Package` 两类；
 预算每个维度 = min（父会话剩余量的一半，父模板该维度）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
@@ -687,9 +693,9 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
 
 ## 9. 未决问题
 
-1. v0.1 对 `/etc`、`/usr` 读写都拒，本文降为只拒写。若要保持全拒，agent 读系统头文件与 `/etc/os-release` 都要走询问。倾向：只拒写。
-2. 出厂白名单是否包含源码托管站点。包含则克隆仓库不用问，但也多了一条向外推送数据的通道（`git push` 另有 `ask` 规则）。倾向：包含。
-3. 通道会话在自己的通道上回复是否算 Warden 的 `send`。本文用 `channel_reply` 授权预先放行；若 LISA 把它归为 `send`，映射表要加一条特例。待 T11 核实。
+1. **按推荐值实施。** Linux v2 对 `/etc`、`/usr` 默认只拒写，其中更具体的 `any` 规则仍读写全拒。v1 保留原有规则。
+2. **按推荐值实施。** Linux 出厂源码托管白名单使用 §4.4 四个精确主机的 HTTPS 端口；推送另有 `ask` 规则。
+3. 通道会话在自己的通道上回复是否算 Warden 的 `send`。`channel_reply` 授权按 §4.5 提供覆盖，Ring 0 继续要求每次确认；LISA 对回复动作的具体归类待 T11 核实。
 4. Ring 1 的中性变更（如把默认模型换成另一家已注册的服务商）在无污点时自动生效，是否可接受。它不新增出网目标，但会改变花费去向。
 5. 操作员提出的变更跳过确认（判定表第 3 行）。前提是操作员主体的识别可靠（对端凭据）；在只能用令牌区分主体的 Android 上是否仍然成立，需 T16 确认。
    **已合并**：第 3 行加上 `principal_separation == full` 的条件；Android 令牌模式从不产生 `operator`（T16、00 §2.1），该行在 Android 上不会命中。
