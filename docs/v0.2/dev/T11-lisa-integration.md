@@ -81,6 +81,10 @@ integrations/lisa/
 crates/andromeda-cli/src/{gate,lisa_shim}/   # `andromeda gate …`、`andromeda lisa-shim …`
 ```
 
+现状（T11-4）：`integrations/lisa/` 同时是 Rust crate `andromeda-lisa`（`Cargo.toml`、`src/`），放 T04、T08 与 CLI 共用的纯数据与布局代码：
+[`layout.rs`](../../../integrations/lisa/src/layout.rs) 是 §4.12 表的代码形式（`classify`），[`prepare.rs`](../../../integrations/lisa/src/prepare.rs) 实现预检 P2 与 P3 的固定部分。
+T08 依赖这个 crate 做 LISA 域的归类、对齐与漂移检查，不再各自抄一份表。
+
 镜像内（T12 §4.2）：Node 在 `/usr/lib/andromeda/node/`，LISA 在 `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/`（另有 `/usr/bin/lisa` 包装脚本），
 垫片目录 `/usr/lib/andromeda/lisa-shim/bin/`，全部 root 所有、只读。
 
@@ -546,6 +550,11 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 - 不跟踪（LISA 自有状态，不进代际）：`memory/`、`soul/`、`sessions/`、`reflections/`、`kb/`、`tasks/`、`task-workspaces/`、`warden/`、`improvements/`、
   `autonomy/`、`heartbeat-state.json`、`heartbeat.lock`、`active-web-session.txt`、`.cache/`、`.local/` 以及其余一切。
 - 漂移（T08 §4.9）：受保护路径出现 `lisa` 写入 → 还原；`skills/andromeda-*` 下出现任何非出厂内容 → 删除并记 `drift.reverted`。
+- 现状（T11-4）：`skills/<slug>` 的 slug 须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`，否则按“拒绝”处理；`.gitconfig` 的固定内容为 `[user] name = LISA、email = lisa@localhost`
+  加 `[core] hooksPath = /dev/null`（LISA 自有仓库里的 git 钩子不执行）；`config.env` 只有一行注释。`prepare_lisa_home` 在每次启动 `lisa` 前：
+  建出结构目录并修正属组与模式，目录属主不是 `andromeda` 即拒绝启动（`ForeignOwner`，提示 `andromeda rescue fix-perms`）；`.home/` 与 `config.env`
+  的内容不符即覆盖；三个占位文件缺失则创建，内容属于代际不覆盖，但若属主不是 `andromeda`、或是符号链接、目录等特殊文件，就删除后重建为占位内容；
+  `warden/` 只在缺失时连同种子创建一次。任何符号链接都不跟随（写入一律经临时文件加 `rename`）。改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。
 
 ### 4.13 失败路径
 

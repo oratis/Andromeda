@@ -115,6 +115,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-lisa"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "andromeda-policy"
 version = "0.1.0"
 dependencies = [
