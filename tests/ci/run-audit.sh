@@ -19,6 +19,9 @@ count=$(jq -er '.vulnerabilities.list | arrays | length' "$report")
 {
     printf 'RustSec audit found %s vulnerabilities (%s).\n' "$count" "$mode"
     jq -r '.vulnerabilities.list[] | "- \(.advisory.id) in \(.package.name) \(.package.version)"' "$report"
+    jq -r '(.warnings // {}) | to_entries[] | .key as $kind | .value[]
+        | "- " + $kind + ": " + .package.name + " " + .package.version
+        + (if .advisory.id then " (" + .advisory.id + ")" else "" end)' "$report"
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 if (( status != 0 && count == 0 )); then exit "$status"; fi
