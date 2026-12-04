@@ -615,27 +615,21 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
 ```rust
 pub enum InstallLayout { LinuxFhs, FreeBsdLocal, AndroidApp { files_dir: PathBuf, native_lib_dir: PathBuf } }
 
-pub struct Paths {
-    pub bin_dir: PathBuf,            // andromeda、andromedad 等可执行文件
-    pub lib_dir: PathBuf,            // /usr/lib/andromeda 的对应位置
-    pub config_dir: PathBuf,         // /etc/andromeda
-    pub runtime_dir: PathBuf,        // /run/andromeda
-    pub spawner_private_dir: PathBuf,// /run/andromeda-sandbox
-    pub home: PathBuf,               // ANDROMEDA_HOME
-    pub lisa_home: PathBuf,
-    pub workspace: PathBuf,          // 规范路径 /workspace
-}
 impl Paths {
-    pub fn for_layout(layout: &InstallLayout) -> Self;
-    pub fn with_home(self, home: PathBuf) -> Self;   // 部署配置覆盖
+    pub fn for_layout(layout: &InstallLayout) -> Result<Self, PathsError>;
+    pub fn resolve(layout: &InstallLayout, cfg: &PathsConfig) -> Result<Self, PathsError>;
+    pub fn with_home(self, home: impl AsRef<Path>) -> Result<Self, PathsError>;
+    pub fn home(&self) -> &Path;
+    pub fn workspace(&self) -> PathBuf;
+    pub fn bin(&self, exe: Executable) -> Option<PathBuf>;
     pub fn control_socket(&self) -> PathBuf;
     pub fn kernel_dir(&self) -> PathBuf;
-    // …其余派生路径各一个函数，名称与 00 §3 的条目一一对应
 }
 ```
 
-调用方（T04、T10 等）按平台选择 `InstallLayout` 并叠加部署配置。CI 加一条检查：除本模块与测试外，代码里不得出现
-`/var/lib/andromeda`、`/run/andromeda`、`/usr/lib/andromeda`、`/etc/andromeda` 字面量（T17）。
+调用方用 `install_layout()` 取得 Linux 或 FreeBSD 编译目标的系统布局，Android 由应用传入 `AndroidApp`。Linux 和 FreeBSD 的 `for_layout` 可直接返回默认路径。部署配置覆盖通过 `PathsConfig` 传给 `resolve`。输入路径必须绝对，不得含 NUL 或 `..` 分量。Android 还需明确给出版本化资产目录 `lib_dir` 与应用使用的 `cache_dir`，缺项报错。各状态子目录随 `with_home` 重新派生，单独指定的工作区或缓存目录继续使用配置值。完整清单见 [paths.rs](../../../crates/andromeda-core/src/paths.rs)。
+
+[CI 检查](../../../tests/ci/check_layout_paths.py) 在源文件和配置中查找 Linux、FreeBSD 安装路径。文档、测试（含 LISA conformance）、路径定义模块，以及实际安装这些绝对路径的 Linux Containerfile 与 systemd 单元可保留字面量。v1 已安装服务和开发环境的目录由同一模块的 `paths::v1` 定义，CLI 与守护进程共用。服务单元测试核对部署值。
 
 ### 4.17 失败路径
 
