@@ -1,0 +1,104 @@
+//! `/proc/self/mountinfo` parsing (proc(5)).
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// One mountinfo line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    /// Where it is mounted, with octal escapes decoded.
+    pub mount_point: PathBuf,
+    /// The source path inside its filesystem (`/` for a whole filesystem).
+    pub root: String,
+    pub fstype: String,
+    pub source: String,
+}
+
+/// Decode the `\040`-style octal escapes the kernel writes for space, tab,
+/// newline and backslash.
+fn unescape(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..=i + 3]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let value = bytes[i + 1..=i + 3]
+                .iter()
+                .fold(0_u32, |acc, b| acc * 8 + u32::from(b - b'0'));
+            if let Ok(byte) = u8::try_from(value) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(unix)]
+fn path_from(bytes: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parse mountinfo text. Malformed lines are skipped and counted.
+#[must_use]
+pub fn parse(text: &str) -> (Vec<MountEntry>, usize) {
+    let mut entries = Vec::new();
+    let mut malformed = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        // id parent major:minor root mount_point options [optional...] - fstype source super
+        let fields: Vec<&str> = line.split(' ').collect();
+        let Some(dash) = fields.iter().position(|f| *f == "-") else {
+            malformed += 1;
+            continue;
+        };
+        if dash < 6 || fields.len() < dash + 3 {
+            malformed += 1;
+            continue;
+        }
+        entries.push(MountEntry {
+            mount_point: path_from(unescape(fields[4])),
+            root: String::from_utf8_lossy(&unescape(fields[3])).into_owned(),
+            fstype: fields[dash + 1].to_owned(),
+            source: String::from_utf8_lossy(&unescape(fields[dash + 2])).into_owned(),
+        });
+    }
+    (entries, malformed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_and_escapes_are_decoded() {
+        let text = "\
+36 35 0:30 / / rw,relatime master:1 - overlay overlay rw,lowerdir=/l
+37 36 0:31 / /proc rw,nosuid shared:2 - proc proc rw
+40 36 8:1 /home/alice/my\\040code /workspace rw - ext4 /dev/sda1 rw
+41 36 8:1 / /mnt rw - ext4
+garbage line
+";
+        let (entries, malformed) = parse(text);
+        assert_eq!(malformed, 2);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].fstype, "overlay");
+        assert_eq!(entries[0].mount_point, PathBuf::from("/"));
+        assert_eq!(entries[2].root, "/home/alice/my code");
+        assert_eq!(entries[2].mount_point, PathBuf::from("/workspace"));
+        assert_eq!(entries[2].source, "/dev/sda1");
+    }
+}

@@ -8,6 +8,7 @@
 pub mod footprint;
 mod hardware;
 pub mod hostfs;
+pub mod linux;
 mod probe;
 pub mod report;
 

@@ -171,6 +171,8 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 
 每个信号把 `observed` 记成原始值（截断到 128 字符），便于操作员判断。
 
+实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（解码 `\040` 等八进制转义，跳过并计数格式错误的行）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root，`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 在已有任一容器信号时不产生；`dmi_physical` 只在 x86 上、DMI 有值、不在 VM 名单、没有 `hypervisor` 标志也没有 virtio 设备时产生。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
+
 #### 4.3.2 CPU 与内存限额（v0.1 `/proc/meminfo` 问题的修正）
 
 ```text
