@@ -16,8 +16,8 @@ chrono.workspace = true
 # `rand_core`/key-generation feature: keys are built from a caller-supplied
 # seed, so no runtime RNG is ever invoked. `zeroize` keeps signing-key material
 # from lingering in memory.
-ed25519-dalek = { version = "2.2.0", default-features = false, features = [
-    "std",
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+    "alloc",
     "zeroize",
 ] }
 serde.workspace = true

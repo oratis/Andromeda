@@ -1435,7 +1435,7 @@ mod tests {
             .map(str::trim)
             .filter(|line| !line.starts_with('#') && !line.is_empty())
             .collect();
-        let has = |directive: &str| directives.iter().any(|line| *line == directive);
+        let has = |directive: &str| directives.contains(&directive);
 
         // The directory holding the token, and its mode, come from the code.
         assert!(

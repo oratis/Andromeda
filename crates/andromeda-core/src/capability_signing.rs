@@ -594,6 +594,14 @@ mod tests {
         let first = signing_key().sign(&capability(), "issuer-2026").unwrap();
         let second = signing_key().sign(&capability(), "issuer-2026").unwrap();
         assert_eq!(first, second);
+        // Captured from this fixture with ed25519-dalek 2.2.0 before the upgrade.
+        assert_eq!(
+            first.sig,
+            concat!(
+                "55a4e2c012325c2ed1d481a91cb492a7a74d3f3bb9687c6084a1c02839766abc",
+                "bc9637d9d5170eae938528e79eefccb66a060b373531e6766c3771ca3145560e"
+            )
+        );
     }
 
     #[test]

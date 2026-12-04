@@ -17,11 +17,11 @@ repository = "https://github.com/oratis/Andromeda"
 rust-version = "1.85"
 
 [workspace.dependencies]
-andromeda-core = { path = "crates/andromeda-core" }
-andromeda-env = { path = "crates/andromeda-env" }
-andromeda-policy = { path = "crates/andromeda-policy" }
-andromeda-runtime = { path = "crates/andromeda-runtime" }
-andromeda-daemon = { path = "crates/andromeda-daemon" }
+andromeda-core = { version = "0.1.0", path = "crates/andromeda-core" }
+andromeda-env = { version = "0.1.0", path = "crates/andromeda-env" }
+andromeda-policy = { version = "0.1.0", path = "crates/andromeda-policy" }
+andromeda-runtime = { version = "0.1.0", path = "crates/andromeda-runtime" }
+andromeda-daemon = { version = "0.1.0", path = "crates/andromeda-daemon" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
 clap = { version = "4.5.38", features = ["derive", "env"] }

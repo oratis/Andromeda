@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+python3 - <<'PY'
+from pathlib import Path
+import re
+import tomllib
+
+rust = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+if not re.fullmatch(r"\d+\.\d+\.\d+", rust):
+    raise SystemExit("Pin rust-toolchain.toml to a patch version")
+uses = 0
+for path in Path(".github/workflows").glob("*.y*ml"):
+    lines = path.read_text().splitlines()
+    for index, line in enumerate(lines):
+        if not re.search(r"uses:\s*dtolnay/rust-toolchain@", line):
+            continue
+        uses += 1
+        if not re.search(r"@[0-9a-f]{40}\s+# " + re.escape(rust) + "$", line):
+            raise SystemExit(f"{path}:{index+1}: expected full action SHA and Rust {rust} comment")
+        inputs = []
+        for following in lines[index+1:]:
+            if following.strip() and len(following)-len(following.lstrip()) <= len(line)-len(line.lstrip()):
+                break
+            inputs.append(following.strip())
+        if f"toolchain: {rust}" not in inputs:
+            raise SystemExit(f"{path}:{index+1}: expected explicit toolchain {rust}")
+if not uses:
+    raise SystemExit("No pinned Rust toolchain action found")
+image = Path("images/linux/Containerfile")
+if image.exists():
+    tags = re.findall(r"^FROM\s+(?:--platform=\S+\s+)?(?:docker.io/library/)?rust:([^\s@]+)", image.read_text(), re.I | re.M)
+    if not tags or any(tag.split("-")[0] != rust for tag in tags):
+        raise SystemExit(f"{image}: expected Rust builder tag {rust}, found {tags}")
+PY

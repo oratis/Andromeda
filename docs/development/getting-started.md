@@ -2,7 +2,7 @@
 
 ## 1. 环境
 
-- Rust 1.85 或更新版本；
+- 安装 Rustup，按仓库的 `rust-toolchain.toml` 使用 Rust 1.100.1；
 - Git；
 - Linux 或 macOS。
 

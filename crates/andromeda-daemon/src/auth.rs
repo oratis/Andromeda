@@ -458,7 +458,7 @@ mod tests {
         assert!(authenticator.matches(token.as_bytes()));
         assert!(!authenticator.matches(b""));
         assert!(!authenticator.matches(format!("{token}x").as_bytes()));
-        assert!(!authenticator.matches(token[..token.len() - 1].as_bytes()));
+        assert!(!authenticator.matches(&token.as_bytes()[..token.len() - 1]));
         let mut wrong = token.clone().into_bytes();
         wrong[MIN_TOKEN_CHARS - 1] = b'b';
         assert!(!authenticator.matches(&wrong));

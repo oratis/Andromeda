@@ -673,6 +673,10 @@ jobs:
 
 ### 4.9 供应链
 
+T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
+2026-12-04 使用 RustSec 数据库 `7a3b44c` 核查后，将签名库更新为 ed25519-dalek 3.0.0，
+锁定 curve25519-dalek 5.1.0 以修复 [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)。
+
 | 输入 | 位置 | 分级 | 固定方式 | 刷新 |
 |---|---|---|---|---|
 | `debian:trixie-slim`、`rust:<版本>-trixie` | `images/linux/Containerfile` | A | digest | Renovate（dockerfile manager，已有配置）；`RENOVATE_ACTIVE` 未置真时由 `pins.yml --digests` 代劳 |
@@ -689,7 +693,7 @@ jobs:
 `.github/renovate.json` 的改动：删除指向 `os/scripts/build-iso.sh` 的自定义 manager（T18）；`enabledManagers` 加 `cargo`；
 为工具版本字符串加 regex manager。`lisa.lock.toml` 不交给 Renovate（它不认这种格式，且 Node 校验和需要 GPG 校验后才能写入）。
 
-`deny.toml`（仓库根；字段名以 cargo-deny 当时版本的文档为准，**待核实**）：
+`deny.toml`（仓库根；配置已用 cargo-deny 0.22.3 的 bans、licenses、sources 检查验证）：
 
 ```toml
 [graph]

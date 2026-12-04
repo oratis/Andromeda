@@ -33,7 +33,7 @@
 //! throwaway CI VM with no interactive users. This is a command users run, so
 //! the token is read from a file and from nowhere else.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -298,7 +298,8 @@ impl Client {
         );
         if let Some(body) = body {
             head.push_str("Content-Type: application/json\r\n");
-            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            write!(head, "Content-Length: {}\r\n", body.len())
+                .expect("writing to a String succeeds");
         }
         head.push_str("\r\n");
 

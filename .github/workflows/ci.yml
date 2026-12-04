@@ -28,8 +28,9 @@ jobs:
       - name: Check documentation links
         run: python3 tests/docs/check_links.py
       - run: shellcheck tests/lib/*.sh tests/ci/*.sh
-      - uses: dtolnay/rust-toolchain@8641a17e25bf5b40c118d48fe0f81e8655731839 # 1.85.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
         with:
+          toolchain: 1.100.1
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       - run: cargo fmt --all -- --check
@@ -47,10 +48,27 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@8641a17e25bf5b40c118d48fe0f81e8655731839 # 1.85.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       # The quality job already runs the full test suite on ubuntu; skip the
       # duplicate run and keep only the platform-specific probe there.
       - run: cargo test --workspace --locked
         if: matrix.os != 'ubuntu-latest'
       - run: cargo run --locked --quiet --bin andromeda -- hardware probe
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+      - run: tests/ci/check-advisory-ignores.sh
+      - run: tests/ci/check-toolchain-pins.sh
+      - run: cargo deny --locked check bans licenses sources
+      - run: tests/ci/run-audit.sh
