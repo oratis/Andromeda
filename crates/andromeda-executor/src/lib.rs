@@ -7,4 +7,5 @@
 //! mechanisms are behind `cfg(target_os = "linux")` so the crate builds on
 //! every development platform.
 
+pub mod launcher;
 pub mod proto;

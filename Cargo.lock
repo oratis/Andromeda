@@ -94,6 +94,7 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "chrono",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

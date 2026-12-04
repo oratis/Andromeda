@@ -54,6 +54,9 @@ jobs:
       - run: cargo test --workspace --locked
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
+      - name: Run root-only executor tests
+        if: runner.os == 'Linux'
+        run: tests/ci/run-root-tests.sh
 
   supply-chain:
     runs-on: ubuntu-24.04
