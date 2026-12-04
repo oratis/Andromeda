@@ -1,0 +1,55 @@
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS debian-base
+ARG DEBIAN_SNAPSHOT=20261201T000000Z
+ENV LANG=C.UTF-8
+RUN rm /etc/apt/sources.list.d/debian.sources \
+ && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s/ trixie main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list
+
+FROM debian-base AS node
+ARG TARGETARCH
+ARG NODE_VERSION
+ARG NODE_SHA256_AMD64
+ARG NODE_SHA256_ARM64
+RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates curl git xz-utils \
+ && case "$TARGETARCH" in amd64) arch=x64; digest="$NODE_SHA256_AMD64";; arm64) arch=arm64; digest="$NODE_SHA256_ARM64";; *) exit 2;; esac \
+ && curl --fail --location --retry 3 --output /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.xz" \
+ && printf '%s  /tmp/node.tar.xz\n' "$digest" | sha256sum --check --strict \
+ && mkdir /opt/node && tar xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node \
+ && test "$(/opt/node/bin/node --version)" = "v${NODE_VERSION}" && rm /tmp/node.tar.xz
+ENV PATH=/opt/node/bin:$PATH
+
+FROM node AS lisa-build
+ARG LISA_REPO
+ARG LISA_TAG
+ARG LISA_COMMIT
+WORKDIR /src/lisa
+RUN git clone --depth 1 --branch "$LISA_TAG" "$LISA_REPO" . \
+ && test "$(git rev-parse HEAD)" = "$LISA_COMMIT" \
+ && npm ci --no-audit --no-fund && npm run build \
+ && git diff --exit-code HEAD
+
+FROM node AS lisa
+WORKDIR /opt/lisa
+COPY --from=lisa-build /src/lisa/package.json /src/lisa/package-lock.json ./
+RUN npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
+COPY --from=lisa-build /src/lisa/dist ./dist
+COPY --from=lisa-build /src/lisa/contracts ./contracts
+COPY --from=lisa-build /src/lisa/src/web/assets ./src/web/assets
+
+FROM debian-base AS os-cli
+ARG LISA_VERSION
+RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 951 lisa \
+ && useradd --system --uid 951 --gid lisa --home-dir /var/lib/lisa --create-home lisa \
+ && install -d -o lisa -g lisa /workspace
+COPY --from=node /opt/node /usr/lib/andromeda/node
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
+ && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current
+
+FROM os-cli AS measure-lisa
+USER lisa
+WORKDIR /workspace
+ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production PATH=/usr/lib/andromeda/node/bin:$PATH
+ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
+CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]

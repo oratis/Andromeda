@@ -9,6 +9,8 @@
 > 陈述分级按 [00 §9.3](./00-conventions.md)：带路径的是**现状**；标“待核实”“目标值”的照字面理解；其余是**设计**。
 > 本文没有任何镜像体积或启动时间的实测值，所有这类数字都是目标值。
 
+T12-1 使用 `images/linux/build.sh --target measure-lisa --arch arm64`（或 `amd64`）。构建从上游正式标签源码安装，并校验 [LISA 与 Node 锁文件](../../../integrations/lisa/lisa.lock.toml)。此镜像仅供 M0 测量。
+
 ## 1. 目的与范围
 
 本模块产出 Linux 版的全部镜像，它们共用同一份 rootfs 内容（[03 §2.1](../03-platforms-and-packaging.md)）：
