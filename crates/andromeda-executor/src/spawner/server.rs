@@ -68,6 +68,8 @@ pub(super) struct Entry {
     pub(super) pid: u32,
     started_at: DateTime<Utc>,
     pub(super) attached: bool,
+    /// `kill_all` reached this spawn, possibly before its launcher started.
+    pub(super) killed: bool,
     pub(super) control: Option<mpsc::Sender<ProcControl>>,
     pub(super) exit: Option<Exit>,
 }
@@ -169,6 +171,7 @@ impl HelperState {
                 pid: 0,
                 started_at: Utc::now(),
                 attached: true,
+                killed: false,
                 control: Some(control),
                 exit: None,
             },
@@ -214,11 +217,17 @@ impl HelperState {
             if block_new {
                 registry.blocked.extend(accounts.iter().copied());
             }
+            // Entries still starting (pid 0) are marked too: their launcher
+            // is not started any more, and one already started gets the
+            // KILL queued below as soon as its supervision begins.
             registry
                 .entries
-                .values()
+                .values_mut()
                 .filter(|e| accounts.contains(&e.account) && e.exit.is_none())
-                .filter_map(|e| e.control.clone())
+                .filter_map(|e| {
+                    e.killed = true;
+                    e.control.clone()
+                })
                 .collect()
         };
         let killed_spawns = u32::try_from(controls.len()).unwrap_or(u32::MAX);
@@ -266,6 +275,11 @@ impl HelperState {
             remaining: u32::try_from(remaining).unwrap_or(u32::MAX),
             blocked: block_new,
         }
+    }
+
+    /// Whether `kill_all` reached this spawn.
+    pub(super) fn killed(&self, id: &SpawnId) -> bool {
+        self.registry().entries.get(id).is_some_and(|e| e.killed)
     }
 
     pub(super) fn unblock(&self, accounts: &[Account]) {
