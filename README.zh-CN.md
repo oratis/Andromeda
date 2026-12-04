@@ -144,7 +144,7 @@ Intent
 | [`andromeda-taskd`](./crates/andromeda-taskd) | 默认仅监听 loopback 的任务 HTTP 控制面 |
 | [`andromeda-cli`](./crates/andromeda-cli) | 任务创建/查看/策略评估/状态转换和硬件探测 |
 | [`andromeda-hardware`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-hardware) | Linux/macOS/Windows 隐私友好探测与 HCM 评估 |
-| [`andromeda-migration`](./crates/andromeda-migration) | profile 只读 inventory、校验和、应用候选与 migration manifest v1 |
+| [`andromeda-migration`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-migration) | profile 只读 inventory、校验和、应用候选与 migration manifest v1 |
 
 ---
 

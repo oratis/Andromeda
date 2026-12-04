@@ -10,7 +10,7 @@ profile root 中扫描 `Desktop`、`Documents`、`Downloads`、`Pictures`、`Mus
 - Windows `AppData/Local/Programs` 的一级候选；
 - Linux `~/.local/share/applications/*.desktop` 的文件名候选。
 
-它生成 [`migration-manifest.schema.json`](../../../../schemas/migration-manifest.schema.json)
+它生成 [`migration-manifest.schema.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/schemas/migration-manifest.schema.json)
 定义的 v1 JSON。该清单是“发现了什么、什么没能读取”的证据，**不是**“已经迁移成功”的
 证据。
 

@@ -3,7 +3,6 @@ members = [
     "crates/andromeda-cli",
     "crates/andromeda-core",
     "crates/andromeda-env",
-    "crates/andromeda-migration",
     "crates/andromeda-policy",
     "crates/andromeda-runtime",
     "crates/andromeda-taskd",
@@ -20,7 +19,6 @@ rust-version = "1.85"
 [workspace.dependencies]
 andromeda-core = { path = "crates/andromeda-core" }
 andromeda-env = { path = "crates/andromeda-env" }
-andromeda-migration = { path = "crates/andromeda-migration" }
 andromeda-policy = { path = "crates/andromeda-policy" }
 andromeda-runtime = { path = "crates/andromeda-runtime" }
 andromeda-taskd = { path = "crates/andromeda-taskd" }
