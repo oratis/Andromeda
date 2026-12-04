@@ -31,11 +31,11 @@ v0.2 要让它能表达 v0.1 表达不了的东西：
 
 | 文件 | 内容 | v0.2 的处理 |
 |---|---|---|
-| [`action.rs`](../../../crates/andromeda-core/src/action.rs) | `ActionKind`（11 种，无执行命令）、`ActionSpec`（字符串 `target` 加 `arguments` 映射）、`RiskLevel`、`RecoverySemantics`、`ActionPlan`（schema 1，Kahn 拓扑校验）、`Evidence`、`ActionOutcome` | 保留为 v1；新增带类型的 `Action` |
-| [`capability.rs`](../../../crates/andromeda-core/src/capability.rs) | `CapabilityResource`（4 种）、`Capability`（`issued_to` 是字符串，`single_use` 未被强制）、`IsolationLevel::satisfies`、`normalized_absolute` | 保留为 v1；新增 `Resource` 与 `Grant` |
+| [`action.rs`](../../../crates/andromeda-core/src/v1/action.rs) | `ActionKind`（11 种，无执行命令）、`ActionSpec`（字符串 `target` 加 `arguments` 映射）、`RiskLevel`、`RecoverySemantics`、`ActionPlan`（schema 1，Kahn 拓扑校验）、`Evidence`、`ActionOutcome` | 保留为 v1；新增带类型的 `Action` |
+| [`capability.rs`](../../../crates/andromeda-core/src/v1/capability.rs) | `CapabilityResource`（4 种）、`Capability`（`issued_to` 是字符串，`single_use` 未被强制）、`IsolationLevel::satisfies`、`normalized_absolute` | 保留为 v1；新增 `Resource` 与 `Grant` |
 | [`capability_signing.rs`](../../../crates/andromeda-core/src/capability_signing.rs) | ed25519 分离签名、密钥环、规范化 JSON 签名字节 | 泛化为对任意契约类型签名 |
 | [`encoding.rs`](../../../crates/andromeda-core/src/encoding.rs) | 十六进制、规范化 JSON | 原样复用 |
-| [`task.rs`](../../../crates/andromeda-core/src/task.rs) | `TaskId`、`Intent`、`TaskState` 状态机 | 原样保留 |
+| [`task.rs`](../../../crates/andromeda-core/src/v1/task.rs) | `TaskId`、`Intent`、`TaskState` 状态机 | 原样保留 |
 
 既有评审早就建议在下次 schema 升版时把字符串化的 `target` 和魔法参数键换成带类型的载荷
 （[`reviews/engagement-summary.md`](../../reviews/engagement-summary.md) P2 第 11 条），这次一并做。

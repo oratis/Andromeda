@@ -4,22 +4,12 @@
 //! may grant capabilities, transition task state, execute actions, or record
 //! evidence.
 
-mod action;
-mod capability;
 pub mod capability_signing;
 pub mod encoding;
-mod task;
+pub mod v1;
 
-pub use action::{
-    ActionId, ActionKind, ActionOutcome, ActionPlan, ActionSpec, Evidence, OutcomeStatus,
-    PlanValidationError, RecoverySemantics, RiskLevel,
-};
-pub use capability::{
-    Capability, CapabilityId, CapabilityResource, CapabilitySignature, FileAccess, IsolationLevel,
-    normalized_absolute,
-};
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
-pub use task::{Intent, TaskId, TaskState, TaskTransitionError};
+pub use v1::*;
