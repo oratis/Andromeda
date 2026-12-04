@@ -622,7 +622,7 @@ pub struct ApprovalSubject {
 摘要相等时 `Approved` → `Allow`（原因 `approved`），`Denied` → `approval_denied`，`Expired`、`Cancelled`、`Consumed` → `approval_expired`，`Pending` → 保持 `Ask` 并加 `approval_pending`；
 摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
 经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
-“仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束，只记会话用量。
+“仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束；没有执行授权可记，只记会话用量与覆盖默认可写根的文件授权。
 [`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定规范化字节与摘要（与 Python `json.dumps(sort_keys=True)` 加 `hashlib.sha256` 独立核对），并覆盖批准后改参数、改工作目录、加动作、改入参摘要、换调用 ID、加污点、换授权集的对抗用例。
 
 ### 4.13 LISA Warden 映射与共用测试

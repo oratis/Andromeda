@@ -265,13 +265,13 @@ fn an_approved_uncovered_execution_runs_with_the_network_that_was_shown() {
     f.env
         .grants
         .retain(|g| !matches!(g.resource, andromeda_core::Resource::Exec { .. }));
-    let mut e = exec("make", &[], "/workspace");
+    let mut e = exec("/usr/bin/make", &[], "/workspace");
     e["network"] = json!("allowlist");
     let v = f.one(e.clone());
     let (subject, digest) = v.approval.clone().unwrap();
     assert_eq!(
         serde_json::to_value(&subject.offered_grants).unwrap(),
-        json!([{"type":"exec","programs":{"list":["make"]},"cwd_roots":["/workspace"],"network":"allowlist"}])
+        json!([{"type":"exec","programs":{"list":["/usr/bin/make"]},"cwd_roots":["/workspace"],"network":"allowlist"}])
     );
     let f = decided(f, &digest, ApprovalStatus::Approved);
     let v = f.one(e);
@@ -280,9 +280,11 @@ fn an_approved_uncovered_execution_runs_with_the_network_that_was_shown() {
         v.constraints.unwrap().network,
         andromeda_core::NetworkNeed::Allowlist
     );
+    // The session and the workspace grant covering the default write root
+    // are charged; no exec grant was chosen for the approved-once execution.
     assert_eq!(
-        v.charges.len(),
+        v.charges.iter().filter(|c| c.grant.is_some()).count(),
         1,
-        "only the session is charged; no grant was chosen"
+        "only the workspace grant is charged besides the session"
     );
 }
