@@ -35,6 +35,10 @@ required content of an ADR.
 | [0002](./0002-minimal-debian.md) | Build the Linux edition on minimal Debian | Accepted |
 | [0003](./0003-lisa-harness.md) | Use upstream LISA as the agent harness | Accepted |
 | [0004](./0004-runtime-capability-changes.md) | Apply capability changes in reversible generations | Accepted |
+| [0005](./0005-local-principals.md) | Identify principals at local control interfaces | Proposed |
+| [0006](./0006-model-key-custody.md) | Keep provider credentials in the model gateway | Proposed |
+| [0007](./0007-posture-evidence.md) | Base isolation decisions on observed posture | Proposed |
+| [0008](./0008-display-stack.md) | Select the graphical display stack from measurements | Proposed |
 | [0009](./0009-posix-userland.md) | Deliver the Unix edition as a portable userland | Accepted |
 | [0010](./0010-android-apk.md) | Deliver the Android edition as a standalone APK | Accepted |
 | [0011](./0011-macos-linux-guest.md) | Host the Linux edition in a macOS virtual machine | Accepted |
