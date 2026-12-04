@@ -14,14 +14,12 @@
 //! the single source of truth; the local store stays available, but is now a
 //! deliberate, labelled choice rather than an unmarked default.
 //!
-//! # Why no HTTP crate
+//! # Transport
 //!
-//! `hyper`'s client feature would add `want` and `try-lock` to the lockfile and
-//! would make this one-shot CLI async for the sake of a single request against
-//! a loopback socket. The daemon's wire contract is small and bounded by
-//! construction (summaries in the listing, at most
-//! [`MAX_EVENTS`](crate::taskd::MAX_EVENTS) events in a task read), so a
-//! blocking client built on `std::net` costs no dependency at all.
+//! The exchange itself runs on the shared control-interface client
+//! ([`crate::client`], TCP transport); this module keeps the v0.1 endpoint
+//! parsing, the token-file lookup and the token-specific error messages.
+//! The connect timeout is the client's 5 s (v0.1 used 10 s).
 //!
 //! # What is deliberately not offered
 //!
@@ -221,7 +219,10 @@ impl Client {
             endpoint.port,
             endpoint.authority.clone(),
             token,
-        );
+        )
+        .map_err(|error| ClientError::Request {
+            message: error.to_string(),
+        })?;
         Ok(Self {
             endpoint,
             token_path,
@@ -272,7 +273,7 @@ impl Client {
     ) -> Result<Value, ClientError> {
         let response = self
             .inner
-            .exchange(method, path, body, Some(client::IO_TIMEOUT))
+            .exchange(method, path, body, client::IO_TIMEOUT)
             .map_err(|error| self.translate(error))?;
         if response.status == 401 {
             return Err(ClientError::Unauthorized {

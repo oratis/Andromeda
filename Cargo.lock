@@ -32,6 +32,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -112,6 +113,19 @@ dependencies = [
  "toml",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "andromeda-lisa"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]

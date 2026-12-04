@@ -1,0 +1,978 @@
+//! The `andromeda` LISA plugin (T11 §4.4) and its materialization (P3).
+//!
+//! The shipped templates (`integrations/lisa/plugin/`, installed by T12 at
+//! `Paths::defaults_lisa_plugin()`) carry placeholders:
+//!
+//! | placeholder | value |
+//! |---|---|
+//! | `@ANDROMEDA@` | the absolute path of the `andromeda` binary (`Paths::bin`) |
+//! | `@WAIT_SECONDS@` | `<W>` = `call_ttl_seconds + 30` |
+//! | `"@PRE_TIMEOUT_MS@"` | `<T>` = `(call_ttl_seconds + 60) × 1000`, a JSON number |
+//! | `@VERSION@` | the Andromeda version |
+//!
+//! Rendering enforces the hook mitigations of T11 §4.4.2 that do not depend
+//! on LISA: every hook command is `exec` + an absolute, shell-inert path, so
+//! the outer `bash -lc` is replaced by the gate (which then receives LISA's
+//! SIGTERM itself) and no `PATH` lookup, alias or function can intervene; and
+//! the gate's own deadline `<W>` always expires before LISA's timeout `<T>`.
+//! The rendered `hooks.json` must equal the documented structure exactly
+//! ([`expected_hooks`]): templates come from the install path, and for a
+//! damaged or stale installation this check is the only line of defense.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use andromeda_core::paths::{Executable, Paths};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::layout::{ANDROMEDA_PLUGIN, Account, classify};
+use crate::prepare::{
+    Owners, PrepareError, create_dir, open_entry, set_owner_and_mode, write_atomic,
+};
+
+/// `[lisa] hook_profile` (T11 §4.4.2, §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookProfile {
+    /// Hooks only on tools LISA's Web chat already asks about (M1 default).
+    #[default]
+    Minimal,
+    /// Hooks on every tool (after L1, or CLI-only deployments).
+    Full,
+}
+
+/// The `PreToolUse` and `PostToolUse` matcher of the minimal profile
+/// (T11 §4.4.2): the tools LISA's Web chat already asks about.
+pub const MINIMAL_MATCHER: &str = "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$";
+/// LISA's timeouts for the other hooks, in milliseconds (T11 §4.4.2).
+const POST_TIMEOUT_MS: u64 = 15_000;
+const PROMPT_TIMEOUT_MS: u64 = 10_000;
+const END_TIMEOUT_MS: u64 = 10_000;
+/// Node, LISA's runtime, treats a timer delay above 2³¹ − 1 ms as 1 ms: a
+/// larger `<T>` would make LISA kill the hook at once, which counts as
+/// allow.
+const MAX_TIMER_MS: u64 = 2_147_483_647;
+
+/// The two hook time limits derived from `[approvals] call_ttl_seconds`.
+/// Built only by [`HookTiming::from_call_ttl`], so the invariant always
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookTiming {
+    pre_timeout_ms: u64,
+    wait_seconds: u64,
+}
+
+/// Longest supported confirmation lifetime (one week).
+const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
+
+impl HookTiming {
+    /// `<T> = (ttl + 60) × 1000`, `<W> = ttl + 30` (T11 §4.4.2).
+    ///
+    /// # Errors
+    /// Returns [`PluginError::Timing`] for a zero or over-long TTL, or if the
+    /// invariant `<W> ≤ <T>/1000 − 25` does not hold (the gate's deadline
+    /// must come first, or LISA's SIGTERM would decide the outcome).
+    pub fn from_call_ttl(call_ttl_seconds: u64) -> Result<Self, PluginError> {
+        if call_ttl_seconds == 0 || call_ttl_seconds > MAX_CALL_TTL_SECONDS {
+            return Err(PluginError::Timing(format!(
+                "[approvals] call_ttl_seconds = {call_ttl_seconds} must be 1..={MAX_CALL_TTL_SECONDS}"
+            )));
+        }
+        let timing = Self {
+            pre_timeout_ms: (call_ttl_seconds + 60) * 1000,
+            wait_seconds: call_ttl_seconds + 30,
+        };
+        timing.check()?;
+        Ok(timing)
+    }
+
+    /// `<T>`: LISA's timeout for the `PreToolUse` hook, in milliseconds.
+    #[must_use]
+    pub fn pre_timeout_ms(&self) -> u64 {
+        self.pre_timeout_ms
+    }
+
+    /// `<W>`: the gate's own deadline, in seconds.
+    #[must_use]
+    pub fn wait_seconds(&self) -> u64 {
+        self.wait_seconds
+    }
+
+    /// Checks `<W> ≤ <T>/1000 − 25` and `<T> ≤ 2³¹ − 1` (`andromedad --check`
+    /// calls this too).
+    ///
+    /// # Errors
+    /// Returns [`PluginError::Timing`] when either does not hold.
+    pub fn check(&self) -> Result<(), PluginError> {
+        if self.pre_timeout_ms > MAX_TIMER_MS {
+            return Err(PluginError::Timing(format!(
+                "LISA's hook timeout {} ms exceeds {MAX_TIMER_MS} ms, which Node treats as 1 ms",
+                self.pre_timeout_ms
+            )));
+        }
+        if self
+            .wait_seconds
+            .checked_add(25)
+            .is_none_or(|needed| needed > self.pre_timeout_ms / 1000)
+        {
+            return Err(PluginError::Timing(format!(
+                "the gate waits {} s but LISA kills the hook after {} ms; the gate's deadline \
+                 must end at least 25 s before",
+                self.wait_seconds, self.pre_timeout_ms
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The raw templates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginTemplates {
+    pub plugin_json: String,
+    pub hooks_minimal: String,
+    pub hooks_full: String,
+    pub mcp_json: String,
+}
+
+impl PluginTemplates {
+    /// The templates compiled into this build.
+    #[must_use]
+    pub fn shipped() -> Self {
+        Self {
+            plugin_json: include_str!("../plugin/.lisa-plugin/plugin.json").to_owned(),
+            hooks_minimal: include_str!("../plugin/hooks/hooks.minimal.json").to_owned(),
+            hooks_full: include_str!("../plugin/hooks/hooks.full.json").to_owned(),
+            mcp_json: include_str!("../plugin/.mcp.json").to_owned(),
+        }
+    }
+
+    /// The templates as installed (`Paths::defaults_lisa_plugin()`).
+    ///
+    /// # Errors
+    /// Returns [`PluginError::Io`] when a template cannot be read.
+    pub fn load(dir: &Path) -> Result<Self, PluginError> {
+        let read = |relative: &str| {
+            let path = dir.join(relative);
+            fs::read_to_string(&path).map_err(|source| PluginError::Io {
+                action: "read",
+                path,
+                source,
+            })
+        };
+        Ok(Self {
+            plugin_json: read(".lisa-plugin/plugin.json")?,
+            hooks_minimal: read("hooks/hooks.minimal.json")?,
+            hooks_full: read("hooks/hooks.full.json")?,
+            mcp_json: read(".mcp.json")?,
+        })
+    }
+}
+
+/// One rendered file, relative to `plugins/andromeda/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginFile {
+    pub path: &'static str,
+    pub content: Vec<u8>,
+}
+
+#[derive(Debug, Error)]
+pub enum PluginError {
+    #[error("{0}")]
+    Timing(String),
+    #[error(
+        "the andromeda binary path {0:?} must be absolute and contain only letters, digits and \
+         / . _ - ~ = (it is spliced into a shell command)"
+    )]
+    BinaryPath(String),
+    #[error("the version {0:?} may contain only letters, digits and . + -")]
+    Version(String),
+    #[error("plugin template {name} is invalid after rendering: {reason}")]
+    Template { name: &'static str, reason: String },
+    #[error(
+        "{} is not prepared ({reason}); run the LISA_HOME preparation (P2) first",
+        .path.display()
+    )]
+    NotPrepared { path: PathBuf, reason: String },
+    #[error("could not {action} {}: {source}", .path.display())]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Prepare(#[from] PrepareError),
+}
+
+fn io_error(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> PluginError {
+    let path = path.to_path_buf();
+    move |source| PluginError::Io {
+        action,
+        path,
+        source,
+    }
+}
+
+/// The documented `hooks.json` (T11 §4.4.2) for one deployment: four events,
+/// each exactly once, each with exactly one hook running the right gate
+/// subcommand with its timeout.
+#[must_use]
+pub fn expected_hooks(profile: HookProfile, timing: HookTiming, binary: &str) -> Value {
+    let matcher = match profile {
+        HookProfile::Minimal => MINIMAL_MATCHER,
+        HookProfile::Full => ".*",
+    };
+    let hook = |subcommand: &str, timeout: u64| json!({"type": "command", "command": format!("exec {binary} gate {subcommand}"), "timeout": timeout});
+    json!({"hooks": {
+        "PreToolUse": [{"matcher": matcher, "hooks": [hook(
+            &format!("pre --wait-seconds {}", timing.wait_seconds),
+            timing.pre_timeout_ms,
+        )]}],
+        "PostToolUse": [{"matcher": matcher, "hooks": [hook("post", POST_TIMEOUT_MS)]}],
+        "UserPromptSubmit": [{"hooks": [hook("prompt", PROMPT_TIMEOUT_MS)]}],
+        "SessionEnd": [{"hooks": [hook("end", END_TIMEOUT_MS)]}],
+    }})
+}
+
+/// Renders the plugin for one deployment, with the `andromeda` binary from
+/// `paths`.
+///
+/// # Errors
+/// Returns a [`PluginError`] for a binary path that is not absolute and
+/// shell-inert, an unusual version string, inconsistent timing, or a template
+/// that does not yield valid JSON, leaves a placeholder, or (for
+/// `hooks.json`) differs in any way from [`expected_hooks`].
+pub fn render(
+    templates: &PluginTemplates,
+    profile: HookProfile,
+    timing: HookTiming,
+    paths: &Paths,
+    version: &str,
+) -> Result<Vec<PluginFile>, PluginError> {
+    let andromeda_bin = paths
+        .bin(Executable::Andromeda)
+        .ok_or_else(|| PluginError::BinaryPath("(none for this platform)".to_owned()))?;
+    render_with_binary(templates, profile, timing, &andromeda_bin, version)
+}
+
+fn render_with_binary(
+    templates: &PluginTemplates,
+    profile: HookProfile,
+    timing: HookTiming,
+    andromeda_bin: &Path,
+    version: &str,
+) -> Result<Vec<PluginFile>, PluginError> {
+    timing.check()?;
+    // `~` and `=` stay inert inside a word that starts with `/` (Android's
+    // native library directories contain both, M4).
+    let binary = andromeda_bin
+        .to_str()
+        .filter(|text| {
+            text.starts_with('/')
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"/._-~=".contains(&byte))
+                && !text.split('/').any(|segment| segment == "..")
+        })
+        .ok_or_else(|| PluginError::BinaryPath(andromeda_bin.display().to_string()))?;
+    if version.is_empty()
+        || !version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+    {
+        return Err(PluginError::Version(version.to_owned()));
+    }
+    let substitute = |template: &str| {
+        template
+            .replace("\"@PRE_TIMEOUT_MS@\"", &timing.pre_timeout_ms.to_string())
+            .replace("@WAIT_SECONDS@", &timing.wait_seconds.to_string())
+            .replace("@ANDROMEDA@", binary)
+            .replace("@VERSION@", version)
+    };
+    let hooks = match profile {
+        HookProfile::Minimal => &templates.hooks_minimal,
+        HookProfile::Full => &templates.hooks_full,
+    };
+    let files = vec![
+        PluginFile {
+            path: ".lisa-plugin/plugin.json",
+            content: substitute(&templates.plugin_json).into_bytes(),
+        },
+        PluginFile {
+            path: "hooks/hooks.json",
+            content: substitute(hooks).into_bytes(),
+        },
+        PluginFile {
+            path: ".mcp.json",
+            content: substitute(&templates.mcp_json).into_bytes(),
+        },
+    ];
+    for file in &files {
+        let value: Value =
+            serde_json::from_slice(&file.content).map_err(|error| PluginError::Template {
+                name: file.path,
+                reason: error.to_string(),
+            })?;
+        if file.path == "hooks/hooks.json" {
+            check_hooks(&value, &expected_hooks(profile, timing, binary)).map_err(|reason| {
+                PluginError::Template {
+                    name: file.path,
+                    reason,
+                }
+            })?;
+        } else if String::from_utf8_lossy(&file.content).contains('@') {
+            return Err(PluginError::Template {
+                name: file.path,
+                reason: "an @PLACEHOLDER@ was left unrendered".into(),
+            });
+        }
+    }
+    Ok(files)
+}
+
+/// `found` must equal `expected`; the error names the first event that
+/// differs.
+fn check_hooks(found: &Value, expected: &Value) -> Result<(), String> {
+    if found == expected {
+        return Ok(());
+    }
+    let events = found
+        .get("hooks")
+        .and_then(Value::as_object)
+        .ok_or("missing \"hooks\" object")?;
+    if found.as_object().is_some_and(|object| object.len() != 1) {
+        return Err("only a \"hooks\" object may appear at the top level".to_owned());
+    }
+    let wanted = expected["hooks"].as_object().expect("built as an object");
+    for (event, hooks) in wanted {
+        match events.get(event) {
+            None => return Err(format!("{event} is missing")),
+            Some(present) if present != hooks => {
+                return Err(format!(
+                    "{event} differs from the documented hook: found {present}, expected {hooks}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let extra: Vec<&String> = events
+        .keys()
+        .filter(|event| !wanted.contains_key(*event))
+        .collect();
+    Err(format!("unexpected events {extra:?}"))
+}
+
+/// What materialization changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaterializeReport {
+    pub created: Vec<PathBuf>,
+    /// Entries whose content or type differed, or extra entries removed
+    /// (`drift.reverted`).
+    pub reverted: Vec<PathBuf>,
+    /// Entries with the right content but the wrong owner, group or mode
+    /// (P2, T11 §4.2.4).
+    pub repaired: Vec<PathBuf>,
+}
+
+/// Owner, group and modes of the plugin tree, from the path table.
+struct TreeModes {
+    uid: u32,
+    gid: u32,
+    dir: u32,
+    file: u32,
+}
+
+fn tree_modes(owners: &Owners) -> TreeModes {
+    let ownership = classify(Path::new(ANDROMEDA_PLUGIN))
+        .ok()
+        .and_then(|class| class.ownership)
+        .expect("plugins/andromeda has an ownership row");
+    TreeModes {
+        uid: owners.kernel_uid,
+        gid: match ownership.group {
+            Account::Kernel => owners.kernel_gid,
+            Account::Harness => owners.harness_gid,
+        },
+        dir: ownership.dir_mode.expect("a tree row has a directory mode"),
+        file: ownership.file_mode.expect("a tree row has a file mode"),
+    }
+}
+
+/// `plugins/` must already be what P2 makes it: a real directory, owned by
+/// the kernel, with its documented group and mode. Otherwise `lisa` could
+/// have created it (the root is 3770) and every path below would lead into
+/// a directory `lisa` controls.
+fn check_plugins_dir(lisa_home: &Path, owners: &Owners) -> Result<(), PluginError> {
+    let path = lisa_home.join("plugins");
+    let ownership = classify(Path::new("plugins"))
+        .ok()
+        .and_then(|class| class.ownership)
+        .expect("plugins/ has an ownership row");
+    let gid = match ownership.group {
+        Account::Kernel => owners.kernel_gid,
+        Account::Harness => owners.harness_gid,
+    };
+    let mode = ownership.dir_mode.expect("plugins/ has a directory mode");
+    let not_prepared = |reason: String| PluginError::NotPrepared {
+        path: path.clone(),
+        reason,
+    };
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| not_prepared(format!("cannot read it: {error}")))?;
+    if !metadata.is_dir() {
+        return Err(not_prepared("not a real directory".to_owned()));
+    }
+    if metadata.uid() != owners.kernel_uid || metadata.gid() != gid {
+        return Err(not_prepared(format!(
+            "owned by {}:{}",
+            metadata.uid(),
+            metadata.gid()
+        )));
+    }
+    if metadata.mode() & 0o7777 != mode {
+        return Err(not_prepared(format!(
+            "mode {:o}, expected {mode:o}",
+            metadata.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// Writes the rendered plugin into `LISA_HOME/plugins/andromeda/` (a real
+/// directory, never a link: LISA skips linked plugins, T11 F5), with the
+/// owner, group and modes of the path table, and removes anything else
+/// found there. Right content with a wrong owner or mode is repaired.
+///
+/// # Errors
+/// Returns [`PluginError::NotPrepared`] when `LISA_HOME/plugins` is not as
+/// P2 leaves it, and [`PluginError::Prepare`] or [`PluginError::Io`] when
+/// the tree cannot be written or cleaned.
+pub fn materialize(
+    lisa_home: &Path,
+    files: &[PluginFile],
+    owners: &Owners,
+) -> Result<MaterializeReport, PluginError> {
+    check_plugins_dir(lisa_home, owners)?;
+    let modes = tree_modes(owners);
+    let mut report = MaterializeReport::default();
+    let root = lisa_home.join(ANDROMEDA_PLUGIN);
+    let mut wanted_dirs = BTreeSet::from([root.clone()]);
+    for file in files {
+        let mut parent = root.join(file.path);
+        while let Some(next) = parent.parent() {
+            if !next.starts_with(&root) {
+                break;
+            }
+            wanted_dirs.insert(next.to_path_buf());
+            parent = next.to_path_buf();
+        }
+    }
+    for dir in &wanted_dirs {
+        ensure_plain_dir(dir, &modes, &mut report)?;
+    }
+    let wanted_files: BTreeSet<PathBuf> = files.iter().map(|file| root.join(file.path)).collect();
+    remove_extras(&root, &wanted_dirs, &wanted_files, &mut report)?;
+    for file in files {
+        ensure_plugin_file(&root.join(file.path), &file.content, &modes, &mut report)?;
+    }
+    Ok(report)
+}
+
+fn ensure_plugin_file(
+    path: &Path,
+    content: &[u8],
+    modes: &TreeModes,
+    report: &mut MaterializeReport,
+) -> Result<(), PluginError> {
+    let write = |path: &Path| write_atomic(path, content, modes.uid, modes.gid, modes.file);
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            write(path)?;
+            report.created.push(path.to_path_buf());
+            return Ok(());
+        }
+        Err(error) => return Err(io_error("read metadata for", path)(error)),
+    };
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        remove_any(path)?;
+        write(path)?;
+        report.reverted.push(path.to_path_buf());
+        return Ok(());
+    }
+    let mut file = open_entry(path, false)?;
+    let mut current = Vec::new();
+    (&mut file)
+        .take(content.len() as u64 + 1)
+        .read_to_end(&mut current)
+        .map_err(io_error("read", path))?;
+    if current != content {
+        drop(file);
+        write(path)?;
+        report.reverted.push(path.to_path_buf());
+        return Ok(());
+    }
+    if metadata.uid() != modes.uid
+        || metadata.gid() != modes.gid
+        || metadata.mode() & 0o7777 != modes.file
+    {
+        set_owner_and_mode(&file, path, modes.uid, modes.gid, modes.file)?;
+        report.repaired.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn ensure_plain_dir(
+    dir: &Path,
+    modes: &TreeModes,
+    report: &mut MaterializeReport,
+) -> Result<(), PluginError> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {
+            if metadata.uid() != modes.uid
+                || metadata.gid() != modes.gid
+                || metadata.mode() & 0o7777 != modes.dir
+            {
+                let opened = open_entry(dir, true)?;
+                set_owner_and_mode(&opened, dir, modes.uid, modes.gid, modes.dir)?;
+                report.repaired.push(dir.to_path_buf());
+            }
+        }
+        Ok(_) => {
+            remove_any(dir)?;
+            create_dir(dir, modes.uid, modes.gid, modes.dir)?;
+            report.reverted.push(dir.to_path_buf());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_dir(dir, modes.uid, modes.gid, modes.dir)?;
+            report.created.push(dir.to_path_buf());
+        }
+        Err(error) => return Err(io_error("read metadata for", dir)(error)),
+    }
+    Ok(())
+}
+
+fn remove_any(path: &Path) -> Result<(), PluginError> {
+    let metadata = fs::symlink_metadata(path).map_err(io_error("read metadata for", path))?;
+    let result = if metadata.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    result.map_err(io_error("remove", path))
+}
+
+fn remove_extras(
+    dir: &Path,
+    wanted_dirs: &BTreeSet<PathBuf>,
+    wanted_files: &BTreeSet<PathBuf>,
+    report: &mut MaterializeReport,
+) -> Result<(), PluginError> {
+    let entries = fs::read_dir(dir).map_err(io_error("list", dir))?;
+    for entry in entries {
+        let path = entry.map_err(io_error("list", dir))?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(io_error("read metadata for", &path))?;
+        if metadata.is_dir() && wanted_dirs.contains(&path) {
+            remove_extras(&path, wanted_dirs, wanted_files, report)?;
+        } else if !(metadata.is_file() && wanted_files.contains(&path)) {
+            remove_any(&path)?;
+            report.reverted.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use andromeda_core::paths::{InstallLayout, PathsConfig};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const BIN: &str = "/usr/bin/andromeda";
+
+    fn linux() -> Paths {
+        Paths::for_layout(&InstallLayout::LinuxFhs).unwrap()
+    }
+
+    fn rendered(profile: HookProfile) -> Vec<PluginFile> {
+        render(
+            &PluginTemplates::shipped(),
+            profile,
+            HookTiming::from_call_ttl(600).unwrap(),
+            &linux(),
+            "0.2.0",
+        )
+        .unwrap()
+    }
+
+    fn render_templates(
+        templates: &PluginTemplates,
+        profile: HookProfile,
+    ) -> Result<Vec<PluginFile>, PluginError> {
+        render(
+            templates,
+            profile,
+            HookTiming::from_call_ttl(600).unwrap(),
+            &linux(),
+            "0.2.0",
+        )
+    }
+
+    fn json(files: &[PluginFile], path: &str) -> Value {
+        let file = files.iter().find(|file| file.path == path).unwrap();
+        serde_json::from_slice(&file.content).unwrap()
+    }
+
+    #[test]
+    fn default_timing_matches_the_document() {
+        let timing = HookTiming::from_call_ttl(600).unwrap();
+        assert_eq!(timing.pre_timeout_ms(), 660_000);
+        assert_eq!(timing.wait_seconds(), 630);
+        assert!(HookTiming::from_call_ttl(0).is_err());
+        assert!(HookTiming::from_call_ttl(MAX_CALL_TTL_SECONDS + 1).is_err());
+        let longest = HookTiming::from_call_ttl(MAX_CALL_TTL_SECONDS).unwrap();
+        assert!(longest.pre_timeout_ms() <= MAX_TIMER_MS);
+        let broken = HookTiming {
+            pre_timeout_ms: 60_000,
+            wait_seconds: 40,
+        };
+        assert!(
+            broken.check().is_err(),
+            "the gate must give up before LISA's SIGTERM"
+        );
+    }
+
+    /// #120 review: a `<T>` Node would treat as 1 ms, or a `<W>` whose
+    /// margin overflows, is refused rather than wrapped.
+    #[test]
+    fn timing_bounds_hold_without_overflow() {
+        let too_long = HookTiming {
+            pre_timeout_ms: MAX_TIMER_MS + 1_000,
+            wait_seconds: 30,
+        };
+        assert!(too_long.check().unwrap_err().to_string().contains("1 ms"));
+        let overflow = HookTiming {
+            pre_timeout_ms: 660_000,
+            wait_seconds: u64::MAX,
+        };
+        assert!(overflow.check().is_err());
+    }
+
+    /// 00 §8: the whole rendered output of both profiles, byte for byte.
+    /// `UPDATE_GOLDEN=1 cargo test -p andromeda-lisa` rewrites the files.
+    #[test]
+    fn the_rendered_plugin_matches_the_golden_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/plugin");
+        for (profile, name) in [
+            (HookProfile::Minimal, "minimal"),
+            (HookProfile::Full, "full"),
+        ] {
+            for file in rendered(profile) {
+                let golden = dir.join(name).join(file.path.replace('/', "__"));
+                if std::env::var_os("UPDATE_GOLDEN").is_some() {
+                    fs::create_dir_all(golden.parent().unwrap()).unwrap();
+                    fs::write(&golden, &file.content).unwrap();
+                }
+                let expected = fs::read(&golden)
+                    .unwrap_or_else(|error| panic!("{}: {error}", golden.display()));
+                assert_eq!(
+                    String::from_utf8_lossy(&file.content),
+                    String::from_utf8_lossy(&expected),
+                    "{}",
+                    golden.display()
+                );
+            }
+        }
+    }
+
+    /// T11 §4.4.2: the minimal and full hook files equal the documented
+    /// structure.
+    #[test]
+    fn the_rendered_hooks_match_the_document() {
+        let timing = HookTiming::from_call_ttl(600).unwrap();
+        let files = rendered(HookProfile::Minimal);
+        let hooks = json(&files, "hooks/hooks.json");
+        assert_eq!(hooks, expected_hooks(HookProfile::Minimal, timing, BIN));
+        assert_eq!(hooks["hooks"]["PreToolUse"][0]["matcher"], MINIMAL_MATCHER);
+        assert_eq!(
+            hooks["hooks"]["PreToolUse"][0]["hooks"][0],
+            json!({"type":"command","command":"exec /usr/bin/andromeda gate pre --wait-seconds 630","timeout":660_000})
+        );
+        let full = json(&rendered(HookProfile::Full), "hooks/hooks.json");
+        assert_eq!(full, expected_hooks(HookProfile::Full, timing, BIN));
+        assert_eq!(full["hooks"]["PreToolUse"][0]["matcher"], ".*");
+        assert_eq!(json(&files, ".lisa-plugin/plugin.json")["version"], "0.2.0");
+        assert_eq!(
+            json(&files, ".mcp.json"),
+            json!({"mcpServers":{"andromeda":{"command":"/usr/bin/andromeda","args":["mcp","serve"]}}})
+        );
+    }
+
+    /// Mitigation of LISA's fail-open hooks (T11 §4.4.2): every hook command
+    /// is `exec` + an absolute path, so `bash -lc` is replaced by the gate and
+    /// no PATH lookup, alias or shell function can stand in for it.
+    #[test]
+    fn every_hook_command_execs_an_absolute_path() {
+        for profile in [HookProfile::Minimal, HookProfile::Full] {
+            let hooks = json(&rendered(profile), "hooks/hooks.json");
+            let mut count = 0;
+            for groups in hooks["hooks"].as_object().unwrap().values() {
+                for group in groups.as_array().unwrap() {
+                    for hook in group["hooks"].as_array().unwrap() {
+                        let command = hook["command"].as_str().unwrap();
+                        assert!(
+                            command.starts_with("exec /usr/bin/andromeda gate "),
+                            "{command}"
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, 4);
+        }
+    }
+
+    #[test]
+    fn unsafe_binary_paths_are_refused() {
+        for bad in [
+            "andromeda",
+            "./andromeda",
+            "/usr/bin/andromeda gate; rm -rf /",
+            "/opt/$HOME/andromeda",
+            "/usr/../tmp/andromeda",
+            "/usr/bin/andro meda",
+            "/usr/bin/`id`",
+        ] {
+            let error = render_with_binary(
+                &PluginTemplates::shipped(),
+                HookProfile::Minimal,
+                HookTiming::from_call_ttl(600).unwrap(),
+                Path::new(bad),
+                "0.2.0",
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, PluginError::BinaryPath(_)),
+                "{bad}: {error}"
+            );
+        }
+        // An Android native library directory (M4) carries `~` and `=`,
+        // both inert inside a word that starts with `/`.
+        let android = Paths::resolve(
+            &InstallLayout::AndroidApp {
+                files_dir: "/data/user/0/dev.andromeda/files".into(),
+                native_lib_dir: "/data/app/~~AbC123==/dev.andromeda-1/lib/arm64".into(),
+            },
+            &PathsConfig {
+                lib_dir: Some("/data/user/0/dev.andromeda/files/lib".into()),
+                cache_dir: Some("/data/user/0/dev.andromeda/cache".into()),
+                ..PathsConfig::default()
+            },
+        )
+        .unwrap();
+        let files = render(
+            &PluginTemplates::shipped(),
+            HookProfile::Minimal,
+            HookTiming::from_call_ttl(600).unwrap(),
+            &android,
+            "0.2.0",
+        )
+        .unwrap();
+        assert!(
+            json(&files, "hooks/hooks.json")["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("exec /data/app/~~AbC123==/dev.andromeda-1/lib/arm64/")
+        );
+    }
+
+    /// Adversarial (#120 review): a damaged or stale installed template
+    /// that still looks plausible is refused.
+    #[test]
+    fn tampered_templates_are_refused() {
+        let hooks: Value = serde_json::from_str(&PluginTemplates::shipped().hooks_minimal).unwrap();
+        let tamper = |change: &dyn Fn(&mut Value)| {
+            let mut value = hooks.clone();
+            change(&mut value);
+            let mut templates = PluginTemplates::shipped();
+            templates.hooks_minimal = value.to_string();
+            render_templates(&templates, HookProfile::Minimal)
+                .unwrap_err()
+                .to_string()
+        };
+        let missing_pre = tamper(&|value| {
+            value["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+        });
+        assert!(
+            missing_pre.contains("PreToolUse is missing"),
+            "{missing_pre}"
+        );
+        let swapped = tamper(&|value| {
+            value["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+                json!("exec @ANDROMEDA@ gate post");
+        });
+        assert!(swapped.contains("PreToolUse differs"), "{swapped}");
+        let narrowed = tamper(&|value| {
+            value["hooks"]["PreToolUse"][0]["matcher"] = json!("^bash$");
+        });
+        assert!(narrowed.contains("PreToolUse differs"), "{narrowed}");
+        let unanchored = tamper(&|value| {
+            value["hooks"]["PostToolUse"][0]["matcher"] = json!("^a|b$");
+        });
+        assert!(unanchored.contains("PostToolUse differs"), "{unanchored}");
+        let short_timeout = tamper(&|value| {
+            value["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"] = json!(1);
+        });
+        assert!(
+            short_timeout.contains("SessionEnd differs"),
+            "{short_timeout}"
+        );
+        let empty = tamper(&|value| *value = json!({"hooks": {}}));
+        assert!(empty.contains("is missing"), "{empty}");
+        let extra = tamper(&|value| {
+            value["hooks"]["Stop"] = json!([]);
+        });
+        assert!(extra.contains("unexpected events"), "{extra}");
+
+        let mut templates = PluginTemplates::shipped();
+        templates.hooks_minimal = templates
+            .hooks_minimal
+            .replace("exec @ANDROMEDA@ gate pre", "@ANDROMEDA@ gate pre");
+        assert!(render_templates(&templates, HookProfile::Minimal).is_err());
+        let mut templates = PluginTemplates::shipped();
+        templates.hooks_minimal = templates
+            .hooks_minimal
+            .replace("gate post\"", "gate post || true\"");
+        assert!(render_templates(&templates, HookProfile::Minimal).is_err());
+        let mut templates = PluginTemplates::shipped();
+        templates.hooks_full = templates.hooks_full.replace("\".*\"", "\"bash\"");
+        assert!(render_templates(&templates, HookProfile::Full).is_err());
+    }
+
+    #[test]
+    fn the_installed_templates_load_and_equal_the_shipped_ones() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin");
+        assert_eq!(
+            PluginTemplates::load(&dir).unwrap(),
+            PluginTemplates::shipped()
+        );
+        let error = PluginTemplates::load(Path::new("/nonexistent")).unwrap_err();
+        assert!(error.to_string().starts_with("could not read "), "{error}");
+    }
+
+    fn owners(temp: &TempDir) -> Owners {
+        let metadata = fs::metadata(temp.path()).unwrap();
+        Owners {
+            kernel_uid: metadata.uid(),
+            kernel_gid: metadata.gid(),
+            harness_gid: metadata.gid(),
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn materialization_writes_a_real_kernel_owned_tree_and_reverts_drift() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let files = rendered(HookProfile::Minimal);
+
+        let report = materialize(&home, &files, &owners).unwrap();
+        assert_eq!(report.reverted, Vec::<PathBuf>::new());
+        let root = home.join("plugins/andromeda");
+        assert!(fs::symlink_metadata(&root).unwrap().is_dir());
+        let hooks = root.join("hooks/hooks.json");
+        assert_eq!(fs::read(&hooks).unwrap(), files[1].content);
+        assert_eq!(mode(&hooks), 0o644);
+        assert_eq!(mode(&root.join("hooks")), 0o755);
+
+        assert_eq!(
+            materialize(&home, &files, &owners).unwrap(),
+            MaterializeReport::default()
+        );
+
+        // A tampered hook, an extra file and a planted link are all reverted.
+        fs::write(&hooks, "{\"hooks\":{}}").unwrap();
+        fs::write(root.join("hooks/extra.json"), "{}").unwrap();
+        symlink("/etc", root.join("skills")).unwrap();
+        let report = materialize(&home, &files, &owners).unwrap();
+        assert!(report.reverted.contains(&hooks), "{report:?}");
+        assert!(report.reverted.contains(&root.join("hooks/extra.json")));
+        assert!(report.reverted.contains(&root.join("skills")));
+        assert_eq!(fs::read(&hooks).unwrap(), files[1].content);
+        assert!(!root.join("skills").exists());
+
+        // The plugin directory itself replaced by a link: rebuilt as a real directory.
+        fs::remove_dir_all(&root).unwrap();
+        symlink(temp.path(), &root).unwrap();
+        materialize(&home, &files, &owners).unwrap();
+        assert!(fs::symlink_metadata(&root).unwrap().is_dir());
+    }
+
+    /// P2 (#120 review): right content with a loosened mode is repaired and
+    /// reported, for files and directories alike.
+    #[test]
+    fn right_content_with_a_wrong_mode_is_repaired() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let files = rendered(HookProfile::Full);
+        materialize(&home, &files, &owners).unwrap();
+        let root = home.join("plugins/andromeda");
+        let hooks = root.join("hooks/hooks.json");
+        fs::set_permissions(&hooks, fs::Permissions::from_mode(0o666)).unwrap();
+        fs::set_permissions(root.join("hooks"), fs::Permissions::from_mode(0o777)).unwrap();
+        let report = materialize(&home, &files, &owners).unwrap();
+        assert_eq!(report.repaired, vec![root.join("hooks"), hooks.clone()]);
+        assert!(report.reverted.is_empty() && report.created.is_empty());
+        assert_eq!(mode(&hooks), 0o644);
+        assert_eq!(mode(&root.join("hooks")), 0o755);
+
+        // A hard link to the hook file is not trusted either.
+        fs::hard_link(&hooks, temp.path().join("outside")).unwrap();
+        let report = materialize(&home, &files, &owners).unwrap();
+        assert_eq!(report.reverted, vec![hooks.clone()]);
+        assert_eq!(fs::metadata(&hooks).unwrap().nlink(), 1);
+    }
+
+    /// #120 review: without P2, `plugins/` could be `lisa`'s own directory;
+    /// materialization refuses to write below it.
+    #[test]
+    fn an_unprepared_plugins_directory_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let home = temp.path().join("lisa");
+        let files = rendered(HookProfile::Minimal);
+        fs::create_dir(&home).unwrap();
+        let error = materialize(&home, &files, &owners).unwrap_err();
+        assert!(matches!(error, PluginError::NotPrepared { .. }), "{error}");
+
+        fs::create_dir(home.join("plugins")).unwrap();
+        fs::set_permissions(home.join("plugins"), fs::Permissions::from_mode(0o777)).unwrap();
+        let error = materialize(&home, &files, &owners).unwrap_err();
+        assert!(error.to_string().contains("mode 777"), "{error}");
+
+        fs::remove_dir(home.join("plugins")).unwrap();
+        symlink(temp.path(), home.join("plugins")).unwrap();
+        let error = materialize(&home, &files, &owners).unwrap_err();
+        assert!(
+            error.to_string().contains("not a real directory"),
+            "{error}"
+        );
+        assert!(
+            !temp.path().join("andromeda").exists(),
+            "nothing written through the link"
+        );
+    }
+}

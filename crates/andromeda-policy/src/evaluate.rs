@@ -13,9 +13,9 @@ use andromeda_core::{
     Action, ApprovalId, Budget, CallRequest, CapabilityId, ChangeClassification, ChangeId,
     ConfirmationPolicy, Effect, EgressControl, Envelope, ExecConstraints, ExecLimits, FileAccess,
     GenerationId, Grant, GrantSource, HostPattern, IsolationAttestation, IsolationLevel,
-    NetworkNeed, PackageOperations, PermissionMode, Posture, PostureKind, Principal,
-    ProgramSelector, Reason, Resource, RiskLevel, SessionOrigin, TaintState, Usage,
-    isolation_satisfied,
+    ModelPurpose, NetworkNeed, PackageManager, PackageOperations, PermissionMode, Posture,
+    PostureKind, Principal, ProgramSelector, ProviderId, Reason, Resource, RiskLevel,
+    SessionOrigin, TaintState, Usage, isolation_satisfied,
 };
 use chrono::{DateTime, Utc};
 
@@ -319,6 +319,11 @@ fn offered(unit: &Action, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Option<R
             port: *port,
         },
         Action::SystemChange { key } => Resource::SystemSetting { key: key.clone() },
+        // Only an operator grant covers `other`: an approved one never would.
+        Action::PackageChange {
+            manager: PackageManager::Other,
+            ..
+        } => return None,
         Action::PackageChange {
             manager,
             operation,
@@ -862,12 +867,22 @@ impl<'a> Evaluator<'a> {
                 "this posture has no egress control for an execution's network",
             );
         }
+        // Under cooperative egress an execution's allowlist is built from every
+        // network grant in the envelope (T06), so a person-issued one would be
+        // reachable without its per-use confirmation through an execution.
+        let person_network = || {
+            self.env.grants.iter().any(|g| {
+                matches!(g.resource, Resource::Network { .. })
+                    && !matches!(g.source, GrantSource::Generation { .. })
+            })
+        };
         if egress
             && self.ctx.posture.egress_control != EgressControl::Enforced
-            && out
+            && (out
                 .chosen
                 .iter()
                 .any(|g| !matches!(g.source, GrantSource::Generation { .. }))
+                || (matches!(action, Action::Execute { .. }) && person_network()))
         {
             need = ConfirmationPolicy::Always;
             out.note(
@@ -900,15 +915,22 @@ impl<'a> Evaluator<'a> {
         }
         let (confirm, rule) = self.confirm_policy(action);
         need = need.stricter(confirm);
-        if let Some(rule) = rule {
+        if let Some(rule) = rule
+            && !matches!(action, Action::ModelCall { .. })
+        {
             out.note(
                 ReasonCode::NeedsConfirmation,
                 format!("confirmation rule {rule}"),
             );
         }
 
-        // 9. Confirmation.
-        if need == ConfirmationPolicy::OncePerSession
+        // 9. Confirmation. A model call never asks: every turn would stop (§4.11).
+        if matches!(action, Action::ModelCall { .. }) && need != ConfirmationPolicy::Never {
+            out.hit(
+                ReasonCode::NoGrant,
+                "a model call cannot ask, and its grant or a rule requires confirmation",
+            );
+        } else if need == ConfirmationPolicy::OncePerSession
             && !out.chosen.is_empty()
             && out
                 .chosen
@@ -1265,4 +1287,37 @@ fn compose(
         }
     }
     verdict
+}
+
+/// Fixed call ID of the model-call fast path. Model calls never ask, so the
+/// verdict does not depend on the call ID, tool or input digest.
+const MODEL_CALL_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+/// The gateway's hot path for one model request (T02 §4.11, T05).
+///
+/// Identical to [`evaluate`] on a call with this single `model_call` action;
+/// a test compares the two over a grid of inputs.
+///
+/// # Panics
+/// Never: the fixed call ID is a valid UUID v4, which a test checks.
+#[must_use]
+pub fn evaluate_model_call(
+    rules: &RuleSet,
+    envelope: &Envelope,
+    provider: &ProviderId,
+    model: &str,
+    ctx: &EvalContext<'_>,
+) -> Verdict {
+    let request = CallRequest {
+        call: MODEL_CALL_ID.parse().expect("a valid fixed call ID"),
+        tool: "model".to_owned(),
+        actions: vec![Action::ModelCall {
+            provider: provider.clone(),
+            model: model.to_owned(),
+            purpose: ModelPurpose::Other,
+        }],
+        summary: String::new(),
+        input_digest: "0".repeat(64),
+    };
+    evaluate(rules, envelope, &request, ctx)
 }
