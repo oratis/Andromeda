@@ -341,6 +341,15 @@ pub(super) async fn supervise(
             return;
         }
     };
+    if state.killed(&id) {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "kill_all reached the spawn before its launcher started".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
+        return;
+    }
     let spec = SpawnSpec {
         resolved: resolve(&state, &request, &profile, cgroup.clone()),
         request,
