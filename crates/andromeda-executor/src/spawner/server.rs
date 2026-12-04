@@ -29,9 +29,9 @@ use crate::proto::Direction;
 use crate::proto::{
     Account, Attached, CapabilitiesUpdate, CapsReport, CgroupReport, ClientMessage,
     EgressFilterReport, ErrorCode, ErrorMessage, Exit, Frame, HelloOk, HelperCapabilities,
-    HelperInfo, HelperLimits, HelperMessage, LandlockReport, ListOk, LiveSpawn, NamespacesReport,
-    PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult, ShapeError, SpawnId,
-    SpawnKind, SpawnRequest, SpawnState,
+    HelperInfo, HelperLimits, HelperMessage, KillAllOk, LandlockReport, ListOk, LiveSpawn,
+    NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
+    ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
 
 /// H12: live processes.
@@ -204,6 +204,74 @@ impl HelperState {
         }
     }
 
+    /// `kill_all` (T06 §4.12.8): freeze new spawns if asked, kill every
+    /// live spawn of `accounts` through its cgroup or process group, then
+    /// sweep each account with `killall` until nothing of it is left or two
+    /// seconds have passed.
+    pub(super) async fn kill_all(&self, accounts: &[Account], block_new: bool) -> KillAllOk {
+        let controls: Vec<mpsc::Sender<ProcControl>> = {
+            let mut registry = self.registry();
+            if block_new {
+                registry.blocked.extend(accounts.iter().copied());
+            }
+            registry
+                .entries
+                .values()
+                .filter(|e| accounts.contains(&e.account) && e.exit.is_none())
+                .filter_map(|e| e.control.clone())
+                .collect()
+        };
+        let killed_spawns = u32::try_from(controls.len()).unwrap_or(u32::MAX);
+        for control in controls {
+            let _ = control
+                .send(ProcControl::Signal(
+                    crate::proto::Signal::Kill,
+                    crate::proto::SignalTarget::Group,
+                ))
+                .await;
+        }
+        let (mut swept, mut remaining) = (0_usize, 0_usize);
+        for account in accounts {
+            let target = self.accounts.spawnable(*account);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut first = true;
+            loop {
+                let alive = processes_of(target.uid).len();
+                if first {
+                    swept += alive;
+                    first = false;
+                }
+                if alive == 0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    remaining += alive;
+                    break;
+                }
+                let _ = tokio::process::Command::new(&self.launcher)
+                    .arg("killall")
+                    .arg(target.uid.to_string())
+                    .arg(target.gid.to_string())
+                    .env_clear()
+                    .stdin(std::process::Stdio::null())
+                    .status()
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        KillAllOk {
+            accounts: accounts.to_vec(),
+            killed_spawns,
+            swept_pids: u32::try_from(swept).unwrap_or(u32::MAX),
+            remaining: u32::try_from(remaining).unwrap_or(u32::MAX),
+            blocked: block_new,
+        }
+    }
+
+    pub(super) fn unblock(&self, accounts: &[Account]) {
+        self.registry().blocked.retain(|a| !accounts.contains(a));
+    }
+
     fn list(&self) -> Vec<LiveSpawn> {
         let registry = self.registry();
         let mut spawns: Vec<LiveSpawn> = registry
@@ -273,6 +341,59 @@ pub fn main(config_path: &Path) -> ExitCode {
     })
 }
 
+/// Live (non-zombie) processes whose real UID is `uid`.
+#[must_use]
+pub fn processes_of(uid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                return false;
+            };
+            let field = |name: &str| {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(str::trim)
+            };
+            let zombie = field("State:").is_some_and(|s| s.starts_with('Z'));
+            let real =
+                field("Uid:").and_then(|ids| ids.split_whitespace().next()?.parse::<u32>().ok());
+            !zombie && real == Some(uid)
+        })
+        .collect()
+}
+
+/// Startup step 4: clear processes a previous helper left behind.
+fn sweep_at_startup(launcher: &Path, accounts: &Accounts) {
+    for account in [&accounts.tool, &accounts.harness] {
+        for _ in 0..3 {
+            if processes_of(account.uid).is_empty() {
+                break;
+            }
+            let _ = std::process::Command::new(launcher)
+                .arg("killall")
+                .arg(account.uid.to_string())
+                .arg(account.gid.to_string())
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .status();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = processes_of(account.uid).len();
+        if left > 0 {
+            eprintln!(
+                "andromeda-sandbox spawner: {left} processes of {} survived the startup sweep",
+                account.name
+            );
+        }
+    }
+}
+
 fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixListener), String> {
     // Step 1: root, and a root-owned configuration nobody else can write.
     if !rustix::process::geteuid().is_root() {
@@ -316,7 +437,9 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         },
     );
 
-    // Step 4 (sweep of a previous instance's processes) arrives with T06-8.
+    // Step 4: clear what a previous instance left.
+    let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    sweep_at_startup(&launcher, &accounts);
 
     // Step 5: the private directory.
     let private_dir = config
@@ -338,8 +461,6 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     for (name, err) in profiles.failures() {
         eprintln!("andromeda-sandbox spawner: profile {name} unavailable: {err}");
     }
-    let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
-
     // Step 5 (cgroups), while every capability is still held.
     let cgroups = match super::cgroup::Cgroups::prepare(&config.cgroup_base) {
         Ok(cgroups) => Some(cgroups),
@@ -695,11 +816,13 @@ async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mps
                         capabilities: Box::new(state.capabilities.clone()),
                     })
                 }
-                ClientMessage::KillAll(_) | ClientMessage::Unblock(_) => error(
-                    ErrorCode::Internal,
-                    None,
-                    "kill_all and unblock are not available in this helper build",
+                ClientMessage::KillAll(request) => HelperMessage::KillAllOk(
+                    state.kill_all(&request.accounts, request.block_new).await,
                 ),
+                ClientMessage::Unblock(request) => {
+                    state.unblock(&request.accounts);
+                    HelperMessage::Ok {}
+                }
                 other => {
                     reply(
                         out,

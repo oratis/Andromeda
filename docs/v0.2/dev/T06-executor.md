@@ -829,6 +829,8 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 
 助手依次：① 冻结该账户的新派生；② 对每个存活进程 `cgroup.kill` 或按组 KILL；③ 派生一个 `kind = "killall"` 的启动器，降权到该账户后执行 `kill(-1, SIGKILL)`（杀掉该 UID 能发信号的全部进程，覆盖调过 `setsid` 的逃逸者），重复 3 次、间隔 50 ms；④ 扫描 `/proc`，把同 UID 的剩余进程数作为 `remaining`，2 秒内不为 0 则再来一轮。`andromedad` 给正在流式输出的执行写 `exit.reason = "stopped"`；`POST /v2/resume` 时发 `unblock`。T04 停掉 LISA 之后对 `harness` 做同样的 `kill_all`，清掉 LISA 的钩子与 MCP 子进程。
 
+实现（T06-8）：第 ③ 步的“降权后执行 `kill(-1, SIGKILL)`”是一个独立的子命令 `andromeda-sandbox killall <uid> <gid>`：它与启动器共用身份切换与复核代码（拒绝 UID 或 GID 为 0），之后三次、间隔 50 ms 发出 `kill(-1, SIGKILL)`（经 rustix 的 `kill_process_group(1)`，即 `kill(-1)`：该身份能发信号的全部进程，调用者自己除外）。第 ④ 步按 `/proc/*/status` 的真实 UID 计数，僵尸进程不计。助手启动第 4 步的清场用同一个子命令，对 `tool` 与 `harness` 各执行至多三轮。`kill_all_ok.swept_pids` 是清扫开始时该账户的存活进程数（含被管进程）。测试（需要 root）：助手启动前以 `tool` 身份起的进程被启动清场杀死；`kill_all{block_new: true}` 之后被管进程以 `KILL` 结束（含 `setsid` 的后代）、`remaining = 0`，新的派生被 H4 以 `blocked` 拒绝，`unblock` 之后恢复。CI 为这些测试建专用的系统账户 `andromeda-test-harness`、`andromeda-test-tool`，因为清场会杀死这两个账户的全部进程。
+
 #### 4.12.9 `POST /v2/exec/{id}/signal`
 
 ```json

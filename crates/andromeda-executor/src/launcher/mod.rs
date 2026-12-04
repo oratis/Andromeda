@@ -22,6 +22,21 @@ use std::process::ExitCode;
 
 use crate::proto::SpawnId;
 
+/// `andromeda-sandbox killall <uid> <gid>`: as `uid`, kill every process
+/// that identity may signal. Linux only.
+pub fn killall(uid: u32, gid: u32) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        linux::killall(uid, gid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (uid, gid);
+        eprintln!("andromeda-sandbox: killall is only available on Linux");
+        ExitCode::from(spec::EXIT_LAUNCH_FAILED)
+    }
+}
+
 /// Run the launcher for `id` with the spec and status files in `dir`.
 /// Returns only when launching failed; the exit code is 125, 126 or 127.
 pub fn run(dir: &Path, id: &SpawnId) -> ExitCode {
