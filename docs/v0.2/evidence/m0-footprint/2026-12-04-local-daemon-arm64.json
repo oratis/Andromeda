@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "profile": "andromedad-only",
+  "commit": "46d220aeeda04994a155b317e4c2081e698482f9",
+  "target": "aarch64-unknown-linux-musl",
+  "date": "2026-12-04T03:38:27.081399+00:00",
+  "arch": "arm64",
+  "kernel": "6.8.0-100-generic",
+  "limits": {
+    "cpus": 2,
+    "memory_bytes": 6442450944,
+    "swap_bytes": 0
+  },
+  "binary_bytes": 6008736,
+  "binary_sha256": "91f8041ab0962ff854681d48a9e611ce41096e5c2ff3217d5c12d83e47c2b7f6",
+  "ready_seconds": 0.123,
+  "idle": {
+    "samples": 25,
+    "window_seconds": 120.007,
+    "kernel_pss_bytes": 2740224,
+    "working_set_bytes": 663552,
+    "cpu_percent_of_one_core": 0.0
+  }
+}

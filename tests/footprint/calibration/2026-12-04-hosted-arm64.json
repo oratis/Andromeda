@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "profile": "measure-lisa",
+  "date": "2026-12-04T03:35:22.700188+00:00",
+  "calibrated": false,
+  "arch": "arm64",
+  "kernel": "7.0.0-1020-azure",
+  "image": "andromeda:measure-lisa-arm64",
+  "image_id": "sha256:5ee95634fbf312cc512fb8f7962c200852a6603a00139d05ded8d6fa28b1b57d",
+  "docker_image_size_bytes": 486064447,
+  "limits": {
+    "cpus": 2,
+    "memory_bytes": 6442450944,
+    "swap_bytes": 0
+  },
+  "layers": {
+    "compressed_bytes": 182456585,
+    "uncompressed_bytes": 507004928,
+    "layers": 7,
+    "compression": "gzip-6 for plain layers"
+  },
+  "ready_seconds": 1.107,
+  "idle": {
+    "samples": 25,
+    "window_seconds": 120.004,
+    "cpu_percent_of_one_core": 0.09819621343273194,
+    "working_set_bytes": 80760832,
+    "group_pss_bytes": {
+      "base": 0,
+      "harness": 134983680
+    }
+  },
+  "chat": {
+    "samples": 11,
+    "observed_peak_bytes": 81850368
+  },
+  "through_chat": {
+    "peak_bytes": 117936128,
+    "oom_kills": 0,
+    "restarts": 0
+  },
+  "exceeded_targets": []
+}
