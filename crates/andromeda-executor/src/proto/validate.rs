@@ -52,7 +52,7 @@ fn exceeded(message: impl Into<String>) -> ShapeError {
 
 /// A path is accepted only in its lexically normalized absolute form, so
 /// that every later comparison sees one spelling of it.
-fn check_path(field: &str, path: &Path) -> Result<(), ShapeError> {
+pub(crate) fn check_path(field: &str, path: &Path) -> Result<(), ShapeError> {
     // Compare spellings, not `Path` values: `Path` equality ignores `.`
     // components and trailing separators.
     let normalized = normalized_absolute(path);
@@ -67,7 +67,7 @@ fn check_path(field: &str, path: &Path) -> Result<(), ShapeError> {
     Ok(())
 }
 
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() <= 128
         && bytes

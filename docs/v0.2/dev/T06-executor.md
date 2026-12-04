@@ -155,18 +155,18 @@ set = {}
 
 | # | 规则 |
 |---|---|
-| P1 | 文件是普通文件（不是符号链接）、root 拥有、组与其他不可写；`name` 等于文件名；名称不是保留的 `kernel-daemon`；未知键即拒绝 |
-| P2 | 所有路径展开后是已归一化的绝对路径；`devices` 每项在 `/dev` 之下 |
-| P3 | `accounts` 含 `tool` 时 `deny` 必须含 `@kernel_private` 与 `@tool_private`；含 `harness` 时必须含 `@kernel_private` |
-| P4 | `write`、`extra_write_under` 不与写拒绝集合、也不与本档位 `deny` 展开出的路径相交（相等、祖先、后代都算） |
+| P1 | 档位目录与文件都 root 拥有、组与其他不可写；文件是普通文件（不是符号链接），不超过 64 KiB；`name` 等于文件名；名称不是保留的 `kernel-daemon`；未知键即拒绝。检查的是打开后的文件句柄（`lstat` 与 `fstat` 的设备号、inode 必须相同），不是再按路径读一次，避免检查与读取之间被替换；目录不合格时整个目录拒绝加载 |
+| P2 | 所有路径展开后是已归一化的绝对路径；变量只能出现在路径开头（`/x/${workspace}` 拒绝）；`devices` 每项严格位于 `/dev` 之下（`/dev` 本身拒绝），且不是 `/dev/mem`、`/dev/kmem`、`/dev/port`，也不是块设备 |
+| P3 | `accounts` 含 `tool` 时 `deny` 必须含 `@kernel_private` 与 `@tool_private`，且 `hide_personal_mounts = true`；含 `harness` 时必须含 `@kernel_private` |
+| P4 | `write`、`extra_write_under` 不与写拒绝集合、也不与本档位 `deny` 展开出的路径相交（相等、祖先、后代都算）。从磁盘加载时，对已存在的授予路径与受保护路径再按解析符号链接后的真实路径检查一遍：`/var/run/andromeda` 这样的写法在 `/var/run → /run` 的镜像里落在受保护的 `/run/andromeda` 上 |
 | P5 | `network.default` 不宽于 `network.max`（严格度按 T02 §4.7：`none < gateway_only < allowlist < full`） |
 | P6 | `syscalls.policy` 是内置策略名；`landlock_scopes` 取值合法 |
 
-另有归入 `schema` 的检查：`schema = 1`；`accounts`、`kinds` 非空且不重复；`oom_score_adj` 在 0–1000；`nofile` 在 1–2²⁰；`memory_fallback` 取值合法；`[env].set` 不含保留名（T01 §4.4）。
+另有归入 `schema` 的检查：`schema = 1`；`accounts`、`kinds` 非空且不重复；`oom_score_adj` 在 0–1000；`nofile` 在 1–2²⁰；`memory_fallback` 取值合法；`[env].set` 的变量名与值和请求的 H7 同一套规则（名称 `[A-Za-z_][A-Za-z0-9_]*`、至多 128 字节，值不含 NUL），且不含保留名（T01 §4.4）。
 
 实现：[`profile/`](../../../crates/andromeda-executor/src/profile/mod.rs)。出厂档位文件在 [`crates/andromeda-executor/profiles/`](../../../crates/andromeda-executor/profiles/workspace.toml)，由 T12 的 `stage-andromeda.sh` 装到 `/usr/lib/andromeda/sandbox/profiles/`。`kernel-daemon` 不是文件，只是保留名。内置拒绝集合与 T02 `builtin.toml` 的 `deny_path` 逐条对应，测试会解析 T02 的文件做比对。T06 在其上只多出两项：`@kernel_private` 含助手私有目录 `/run/andromeda-sandbox`（规则 id `runtime_dir`），写拒绝集合含 `harness.d`（规则 id `harness_view`）。
 
-H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `account`、`kind`（H5），`write_roots` 落在 `extra_write_under` 之内且与写拒绝集合、本档位拒绝集合都不相交（H8），网络需求不宽于 `network.max`（H9）。
+H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `account`、`kind`（H5），`write_roots` 落在 `extra_write_under` 之内且与写拒绝集合、本档位拒绝集合都不相交（H8），网络需求不宽于 `network.max`（H9）。前缀比较只对归一化路径有意义，所以 `check_request` 自己先拒绝未归一化的 `write_roots`（`/workspace/../etc`、`/tmp/./x`），不依赖调用方先跑过 `validate_shape`（§6 A10）。
 
 **出厂档位**：
 
@@ -1030,7 +1030,9 @@ M1 合计约 50.5 人日。
 4. **没有 `pf` 时工具可达 LISA 的 5757**。只能依赖 LISA 上游改动 L4（强制令牌或 UNIX socket 监听）；L4 落地前，默认 Docker 环境下 L-R1 没有完全关闭。
 5. **磁盘配额**。工作区与状态卷同盘时，工具可以写满磁盘，导致审计写入失败、系统不可用。是否要求工作区放在独立卷，或用 `RLIMIT_FSIZE`、项目配额，需要决定。
 6. **`/proc` 可见性**。工具能看到其他 UID 进程的命令行。是否让 `andromeda-init` 以 `hidepid=invisible` 重挂 `/proc`（需要 `CAP_SYS_ADMIN`，常不可得）。
-7. ~~**工具清单的档位怎样进入 `ExecConstraints.profile`**~~。**已解决（T02-5）**：`EvalContext.tool_profile` 传入 T08 `requires.profile`，为空或缺省时取 `[exec].default_profile`，再缺省取 `workspace`（T02 §4.7 现状）。
+7. **`desktop` 档位与 T13 冲突**。T13 §10 要求 `desktop` 能读 `/etc/andromeda/desktop.toml`、写 `/run/andromeda-desktop`，但 P3 要求所有 tool 档位拒绝 `@kernel_private`，而它覆盖整个 `/etc/andromeda`。需要设计决定（例如把 `desktop.toml` 挪出 `/etc/andromeda`）。M1 不需要 `desktop`，M3 之前定。
+8. **容器运行时的 socket**。`/var/run/docker.sock`、containerd 的 socket 不在任何拒绝集合里，只靠文件权限保护；挂进来且 tool 账户可写时等于宿主 root。倾向由 T07 的挂载分类或自检在发现可写的运行时 socket 时给出降级原因，而不是加进拒绝集合（路径因部署而异）。
+9. ~~**工具清单的档位怎样进入 `ExecConstraints.profile`**~~。**已解决（T02-5）**：`EvalContext.tool_profile` 传入 T08 `requires.profile`，为空或缺省时取 `[exec].default_profile`，再缺省取 `workspace`（T02 §4.7 现状）。
 
 ## 10. 对共享约定的修改建议
 

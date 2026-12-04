@@ -215,6 +215,16 @@ const REJECTED: &[(&str, &str, &str)] = &[
     ("read = [\"/\"]", "read = [\"${workspace\"]", "P2"),
     ("read = [\"/\"]", "read = [\"${workspace}x\"]", "P2"),
     ("\"/dev/null\"", "\"/tmp/null\"", "P2"),
+    ("\"/dev/null\"", "\"/dev\"", "P2"),
+    ("\"/dev/null\"", "\"/dev/mem\"", "P2"),
+    ("\"/dev/null\"", "\"/dev/kmem\"", "P2"),
+    ("\"/dev/null\"", "\"/dev/port\"", "P2"),
+    ("read = [\"/\"]", "read = [\"/x/${workspace}\"]", "P2"),
+    (
+        "hide_personal_mounts = true",
+        "hide_personal_mounts = false",
+        "P3",
+    ),
     (
         "deny = [\"@kernel_private\", \"@tool_private\"]",
         "deny = [\"@kernel_private\"]",
@@ -324,6 +334,32 @@ fn rules_p2_to_p6_reject_bad_profiles() {
     )
     .unwrap_err();
     assert_eq!(err.rule, "P3");
+    // env.set follows H7: valid names, no NUL in values, nothing reserved.
+    for set in [
+        "{ \"A=B\" = \"x\" }",
+        "{ \"FOO BAR\" = \"x\" }",
+        "{ \"1X\" = \"x\" }",
+        "{ X = \"a\\u0000b\" }",
+        "{ LD_PRELOAD = \"x\" }",
+    ] {
+        let err = parse_edited(
+            "memory_fallback = \"none\"",
+            &format!("memory_fallback = \"none\"\n[env]\nset = {set}"),
+        )
+        .unwrap_err();
+        assert_eq!(err.rule, "schema", "{set}: {err}");
+    }
+    // A block device is never granted (any one present on this machine).
+    #[cfg(unix)]
+    if let Some(block) = std::fs::read_dir("/dev").ok().and_then(|dir| {
+        use std::os::unix::fs::FileTypeExt;
+        dir.flatten()
+            .find(|e| e.file_type().is_ok_and(|t| t.is_block_device()))
+            .map(|e| e.path())
+    }) {
+        let err = parse_edited("\"/dev/null\"", &format!("\"{}\"", block.display())).unwrap_err();
+        assert_eq!(err.rule, "P2", "{}: {err}", block.display());
+    }
     // Allowed env additions are kept.
     let ok = parse_edited(
         "memory_fallback = \"none\"",
@@ -416,6 +452,23 @@ fn requests_are_checked_against_their_profile() {
         "H8",
         ErrorCode::InvalidRequest,
     );
+    // T06 §6 A10: unnormalized roots are refused by check_request itself,
+    // without relying on validate_shape, and prefixes match whole
+    // components.
+    for root in [
+        "/workspace/../etc",
+        "/tmp/../var/lib/andromeda/kernel",
+        "/tmp/./x",
+        "/workspace2",
+        "workspace",
+    ] {
+        check(
+            &ws,
+            &|r| r.write_roots = paths(&[root]),
+            "H8",
+            ErrorCode::InvalidRequest,
+        );
+    }
     let ro = profile("readonly");
     check(
         &ro,
@@ -459,6 +512,14 @@ fn loading_a_directory_enforces_ownership_and_names() {
     #[cfg(unix)]
     let owner = {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Independent of the umask the tests run under.
+        let mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&dir, 0o755);
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            mode(&entry.path(), 0o644);
+        }
         std::fs::set_permissions(
             dir.join("desktop.toml"),
             std::fs::Permissions::from_mode(0o666),
@@ -479,8 +540,45 @@ fn loading_a_directory_enforces_ownership_and_names() {
     assert!(set.get(&ProfileName::new("workspace").unwrap()).is_ok());
     let err = set.get(&ProfileName::new("renamed").unwrap()).unwrap_err();
     assert_eq!(err.code, ErrorCode::ProfileUnknown);
-    // Files owned by anyone else are refused.
-    let strict = ProfileSet::load_dir(&dir, &ctx(), owner.wrapping_add(1)).unwrap();
-    assert_eq!(strict.available().count(), 0);
+    // A directory owned by anyone else is refused as a whole, and so is
+    // a group-writable one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(ProfileSet::load_dir(&dir, &ctx(), owner.wrapping_add(1)).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(ProfileSet::load_dir(&dir, &ctx(), owner).is_err());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// P4 on disk resolves symlinks: a write grant that leads into a
+/// protected root through a symlink is refused, although its spelling is
+/// harmless.
+#[cfg(unix)]
+#[test]
+fn write_grants_are_checked_after_resolving_symlinks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("andromeda-p4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink("/etc", &link).unwrap();
+    let text = workspace_text().replacen(
+        "write = [\"${workspace}\", \"/tmp\"]",
+        &format!("write = [\"${{workspace}}\", \"{}\"]", link.display()),
+        1,
+    );
+    // Spelled out, the grant does not touch /etc.
+    assert!(Profile::parse(&text, "workspace", &ctx()).is_ok());
+    let file = profiles.join("workspace.toml");
+    std::fs::write(&file, &text).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let owner = std::fs::metadata(&profiles).unwrap().uid();
+    let set = ProfileSet::load_dir(&profiles, &ctx(), owner).unwrap();
+    let failed: Vec<(&str, &str)> = set.failures().map(|(n, e)| (n, e.rule)).collect();
+    assert_eq!(failed, [("workspace", "P4")]);
     std::fs::remove_dir_all(dir).unwrap();
 }

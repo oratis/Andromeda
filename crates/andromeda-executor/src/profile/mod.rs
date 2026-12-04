@@ -158,6 +158,14 @@ fn normalized(path: PathBuf) -> Result<PathBuf, ProfileError> {
 }
 
 fn expand(raw: &str, ctx: &PathContext) -> Result<Vec<PathBuf>, ProfileError> {
+    // §4.2: a variable may only start a path; anywhere else `${` would be
+    // taken literally and grant a path nobody meant.
+    if raw.match_indices("${").any(|(at, _)| at != 0) {
+        return Err(fail(
+            "P2",
+            format!("a variable may only start a path: {raw:?}"),
+        ));
+    }
     let Some(rest) = raw.strip_prefix("${") else {
         return Ok(vec![normalized(PathBuf::from(raw))?]);
     };
@@ -280,16 +288,19 @@ impl Profile {
         let write = expand_all(&fs.write, ctx)?;
         let extra_write_under = expand_all(&fs.extra_write_under, ctx)?;
         let devices = expand_all(&fs.devices, ctx)?;
-        if let Some(device) = devices.iter().find(|d| !d.starts_with("/dev")) {
-            return Err(fail(
-                "P2",
-                format!("device {} is not under /dev", device.display()),
-            ));
+        for device in &devices {
+            check_device(device)?;
         }
         let deny_sets = set_of(&fs.deny, "deny set", DenySet::parse)?;
 
-        let (deny, write_deny) =
-            check_denials(&accounts, &deny_sets, &write, &extra_write_under, ctx)?;
+        let (deny, write_deny) = check_denials(
+            &accounts,
+            fs.hide_personal_mounts,
+            &deny_sets,
+            &write,
+            &extra_write_under,
+            ctx,
+        )?;
 
         // P5: the default never exceeds the maximum.
         let network_default = network(&raw.network.default)?;
@@ -359,6 +370,9 @@ impl Profile {
             });
         }
         for root in &request.write_roots {
+            // Prefix tests are only meaningful on normalized paths; do not
+            // rely on the caller having run `validate_shape`.
+            crate::proto::validate::check_path("write_roots", root)?;
             let contained = self
                 .extra_write_under
                 .iter()
@@ -395,8 +409,32 @@ impl Profile {
     }
 }
 
+/// Device nodes no profile may list, whatever the file system says.
+pub const FORBIDDEN_DEVICES: &[&str] = &["/dev/mem", "/dev/kmem", "/dev/port"];
+
+/// A device entry lies strictly below `/dev` (`/dev` itself would open
+/// every node), is not a memory or port device, and is not a block device.
+fn check_device(device: &Path) -> Result<(), ProfileError> {
+    let shown = device.display();
+    if !device.starts_with("/dev") || device == Path::new("/dev") {
+        return Err(fail("P2", format!("device {shown} is not below /dev")));
+    }
+    if FORBIDDEN_DEVICES.iter().any(|d| device == Path::new(d)) {
+        return Err(fail("P2", format!("device {shown} is never granted")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata(device).is_ok_and(|m| m.file_type().is_block_device()) {
+            return Err(fail("P2", format!("block device {shown} is never granted")));
+        }
+    }
+    Ok(())
+}
+
 fn check_denials(
     accounts: &BTreeSet<Account>,
+    hide_personal_mounts: bool,
     deny_sets: &BTreeSet<DenySet>,
     write: &[PathBuf],
     extra_write_under: &[PathBuf],
@@ -415,6 +453,12 @@ fn check_denials(
     }
     if accounts.contains(&Account::Harness) && !deny_sets.contains(&DenySet::KernelPrivate) {
         return Err(fail("P3", "harness profiles must deny @kernel_private"));
+    }
+    if accounts.contains(&Account::Tool) && !hide_personal_mounts {
+        return Err(fail(
+            "P3",
+            "tool profiles must set hide_personal_mounts = true",
+        ));
     }
 
     // P4: no writable root may touch the write-deny set.
@@ -462,12 +506,17 @@ fn check_process(
         "rlimit_as" => MemoryFallback::RlimitAs,
         other => return Err(fail("schema", format!("unknown memory_fallback {other:?}"))),
     };
-    if let Some(name) = env
-        .set
-        .keys()
-        .find(|n| is_reserved_env_name(n) || n.is_empty())
-    {
-        return Err(fail("schema", format!("env.set may not contain {name:?}")));
+    // The same rules as H7 for requests, plus the reserved names.
+    for (name, value) in &env.set {
+        if !crate::proto::validate::valid_env_name(name) || is_reserved_env_name(name) {
+            return Err(fail("schema", format!("env.set may not contain {name:?}")));
+        }
+        if value.contains('\0') {
+            return Err(fail(
+                "schema",
+                format!("env.set value of {name} contains NUL"),
+            ));
+        }
     }
 
     Ok(memory_fallback)
@@ -482,13 +531,29 @@ pub struct ProfileSet {
 }
 
 impl ProfileSet {
-    /// Load `<dir>/*.toml`. Each file must be a regular file owned by
+    /// Load `<dir>/*.toml`. The directory and each file must be owned by
     /// `owner_uid` (root in production) without group or other write
-    /// permission (P1).
+    /// permission, and each file must be a regular file (P1). Write grants
+    /// are checked against the protected roots again after resolving
+    /// symlinks on disk (P4).
     ///
     /// # Errors
-    /// Fails only when the directory itself cannot be read.
+    /// The directory cannot be read, or its owner or mode is wrong.
     pub fn load_dir(dir: &Path, ctx: &PathContext, owner_uid: u32) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(dir)?;
+            if !meta.is_dir() || meta.uid() != owner_uid || meta.mode() & 0o022 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} must be a directory owned by UID {owner_uid} and not group- or world-writable",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
         let mut profiles = BTreeMap::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -570,11 +635,18 @@ fn load_file(
     ctx: &PathContext,
     owner_uid: u32,
 ) -> Result<Profile, ProfileError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|err| fail("P1", err.to_string()))?;
+    use std::io::Read;
+    let p1 = |err: std::io::Error| fail("P1", err.to_string());
+    let linked = std::fs::symlink_metadata(path).map_err(p1)?;
+    let file = std::fs::File::open(path).map_err(p1)?;
+    // Check what was opened, not the path again: the file it names could be
+    // swapped between the two.
+    let meta = file.metadata().map_err(p1)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !meta.is_file() || meta.uid() != owner_uid || meta.mode() & 0o022 != 0 {
+        let same = linked.is_file() && (linked.dev(), linked.ino()) == (meta.dev(), meta.ino());
+        if !same || !meta.is_file() || meta.uid() != owner_uid || meta.mode() & 0o022 != 0 {
             return Err(fail(
                 "P1",
                 format!(
@@ -585,7 +657,59 @@ fn load_file(
         }
     }
     #[cfg(not(unix))]
-    let _ = (meta, owner_uid);
-    let text = std::fs::read_to_string(path).map_err(|err| fail("P1", err.to_string()))?;
-    Profile::parse(&text, stem, ctx)
+    let _ = (linked, owner_uid);
+    let mut text = String::new();
+    file.take(MAX_PROFILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(p1)?;
+    if text.len() as u64 > MAX_PROFILE_BYTES {
+        return Err(fail("P1", format!("{} exceeds 64 KiB", path.display())));
+    }
+    let profile = Profile::parse(&text, stem, ctx)?;
+    profile.check_resolved_writes()?;
+    Ok(profile)
+}
+
+/// Largest profile file.
+pub const MAX_PROFILE_BYTES: u64 = 64 * 1024;
+
+/// A path and, when it exists, where its symlinks lead.
+fn with_real(path: &Path) -> Vec<PathBuf> {
+    let mut forms = vec![path.to_owned()];
+    if let Ok(real) = std::fs::canonicalize(path)
+        && real != path
+    {
+        forms.push(real);
+    }
+    forms
+}
+
+impl Profile {
+    /// P4 on disk: a write grant spelled through a symlink (for example
+    /// `/var/run/andromeda`, where `/var/run` leads to `/run`) must not
+    /// reach a protected root either.
+    fn check_resolved_writes(&self) -> Result<(), ProfileError> {
+        let protected: Vec<(PathBuf, &'static str)> = self
+            .write_deny
+            .iter()
+            .chain(&self.deny)
+            .flat_map(|r| with_real(&r.path).into_iter().map(move |p| (p, r.rule)))
+            .collect();
+        for grant in self.write.iter().chain(&self.extra_write_under) {
+            for form in with_real(grant) {
+                if let Some((hit, rule)) = protected.iter().find(|(p, _)| related(&form, p)) {
+                    return Err(fail(
+                        "P4",
+                        format!(
+                            "{} resolves to {}, which overlaps protected root {} ({rule})",
+                            grant.display(),
+                            form.display(),
+                            hit.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
