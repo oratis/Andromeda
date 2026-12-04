@@ -144,7 +144,9 @@ pub struct MountFinding { pub mount_point: PathBuf, pub fstype: String, pub root
 pub struct IdentityFinding { pub kernel_uid: u32, pub harness_uid: Option<u32>, pub tool_uid: Option<u32> }
 ```
 
-`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。
+`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。`andromedad` 把 T06 的 `HandshakeFacts`（`andromeda-executor` 的 `attest.rs`，T06-13）逐字段搬进 `SandboxFacts`，两者字段同名同义。
+
+实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。`EnvReport::digest()` 是规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
 
 ### 4.3 Linux 探测矩阵
 

@@ -6,14 +6,15 @@
 //! posture modules below do not use them.
 
 pub mod footprint;
+mod hardware;
 pub mod hostfs;
 mod probe;
-mod report;
+pub mod report;
 
-pub use probe::{ProbeError, probe_host};
-pub use report::{
+pub use hardware::{
     BootInfo, CpuInfo, DeviceInfo, HardwareIdentity, HardwareReport, MemoryInfo, OsFamily,
 };
+pub use probe::{ProbeError, probe_host};
 
 #[cfg(test)]
 mod report_compatibility {
