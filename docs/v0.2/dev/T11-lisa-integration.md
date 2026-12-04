@@ -81,6 +81,10 @@ integrations/lisa/
 crates/andromeda-cli/src/{gate,lisa_shim}/   # `andromeda gate …`、`andromeda lisa-shim …`
 ```
 
+现状（T11-4）：`integrations/lisa/` 同时是 Rust crate `andromeda-lisa`（`Cargo.toml`、`src/`），放 T04、T08 与 CLI 共用的纯数据与布局代码：
+[`layout.rs`](../../../integrations/lisa/src/layout.rs) 是 §4.12 表的代码形式（`classify`），[`prepare.rs`](../../../integrations/lisa/src/prepare.rs) 实现预检 P2 与 P3 的固定部分。
+T08 依赖这个 crate 做 LISA 域的归类、对齐与漂移检查，不再各自抄一份表。
+
 镜像内（T12 §4.2）：Node 在 `/usr/lib/andromeda/node/`，LISA 在 `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/`（另有 `/usr/bin/lisa` 包装脚本），
 垫片目录 `/usr/lib/andromeda/lisa-shim/bin/`，全部 root 所有、只读。
 
@@ -152,13 +156,13 @@ grace_seconds = 10
 | `LISA_APPROVAL` | `warden` | Warden 作为内层；任务引擎只有 Warden 打开时才允许非只读调用（LISA `docs/DESIGN_WARDEN.md`“Integration points”） |
 | `LISA_CHAT_WORKSPACE` | `/workspace` | |
 | `LISA_PORT` | `5757` | `src/sandbox/protect.ts:63` 用它屏蔽端口 |
-| **模型相关变量** | **原样施加 T05 `GatewayHandle::lisa_env(token)` 返回的 `LisaModelEnv`（T05 §4.5.4），本文不另定义** | 摘录如下，以 T05 为准 |
+| **模型相关变量** | **原样施加 T05 的 `LisaModelEnv`（T05 §4.5.4）：`set` 经 `resolve(token.value())` 代入本次签发的令牌，`unset` 中的变量一律不出现；本文不另定义** | 摘录如下，以 T05 为准 |
 | ↳ `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` | `http://127.0.0.1:7780/anthropic` / 网关令牌 | |
 | ↳ `OPENAI_BASE_URL` / `OPENAI_API_KEY` | `http://127.0.0.1:7780/openai` / 网关令牌 | |
 | ↳ `GEMINI_BASE_URL` / `GEMINI_API_KEY` | `http://127.0.0.1:7780/gemini` / 网关令牌 | |
 | ↳ `LISA_BASE_URL` / `LISA_API_KEY` | `http://127.0.0.1:7780/compat/_auto` / 网关令牌 | L3 之前的兜底通道 |
 | ↳ `LISA_MODEL`、`LISA_MODEL_SMALL`、`LISA_MODEL_FALLBACK` | strong 档、small 档（必须显式设置）、备选链的 `lisa_model` | 两档对应见下 |
-| ↳ `NO_PROXY` | `127.0.0.1,localhost` | |
+| ↳ `NO_PROXY` | `127.0.0.1,localhost,::1` | |
 | `LISA_WEB_TOKEN` | 内核密钥 `lisa_web_token`（首次启动生成 32 字节十六进制） | 敏感 |
 | `ANDROMEDA_SOCKET` | `/run/andromeda/andromedad.sock` | gate、MCP 服务器、垫片使用 |
 | `ANDROMEDA_LISA_SURFACE` | `web` | 新增变量，见 §12 |
@@ -231,6 +235,22 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 - `<T>`、`<W>` 由 andromedad 在 P3 物化时按部署配置算出（`timeout` 字段经 `src/plugins/loader.ts:143` 映射为 `timeout_ms`）：
   `<T>` = (F04 `[approvals] call_ttl_seconds` + 60) × 1000，缺省 660000；`<W>` = `call_ttl_seconds` + 30，缺省 630。
   不变量：`<W>` ≤ `<T>`/1000 − 25，即 gate 的期限一定先于 LISA 的超时到达；`andromedad --check` 校验。
+
+现状（T11-5，[`plugin/`](../../../integrations/lisa/plugin/) 与 [`src/plugin.rs`](../../../integrations/lisa/src/plugin.rs)）：出厂模板里二进制路径写作 `@ANDROMEDA@`（由 `Paths::bin(Executable::Andromeda)` 代入，
+仓库里不写死安装路径）、`<W>` 写作 `@WAIT_SECONDS@`、`<T>` 写作字符串 `"@PRE_TIMEOUT_MS@"`（代入为 JSON 数字）、版本写作 `@VERSION@`。
+`render` 拒绝相对路径或含空格、`$`、`;`、`..` 等的二进制路径，并在代入后校验：JSON 合法，每个钩子都是 `type = "command"`、以 `exec <二进制> gate ` 开头、
+不含 `` ` ``、`$`、`;`、`|`、`&`、换行，且有数字 `timeout`；`matcher` 必须带 `^…$` 锚或恰为 `.*`。`HookTiming::from_call_ttl` 按上式算 `<T>`、`<W>` 并检查
+`<W>` ≤ `<T>`/1000 − 25，`call_ttl_seconds` 限 1 秒到 7 天。`materialize` 把渲染结果写成 `plugins/andromeda/` 下属 `andromeda` 的真实目录（目录 0755、文件 0644），
+内容不同即覆盖，多余文件、符号链接一律删除，均计入 `reverted`（T04 记 `drift.reverted`）。插件里的 `skills/` 随 T11-13 的系统技能加入。
+
+现状（T11-5 评审后）：`render` 只接受 `&Paths`，自己取 `bin(Executable::Andromeda)`，结构上保证路径来自 `Paths`；字符集另放过 `~` 与 `=`（以 `/` 开头的词里两者都不被 shell 解释，Android 的原生库目录含这两个字符，M4）。
+渲染出的 `hooks.json` 必须与 `expected_hooks`（按本节的表在代码里构造）**完全相等**：四个事件各恰好一次、各恰好一个钩子，子命令（`pre`/`post`/`prompt`/`end`）、`--wait-seconds <W>`、
+各自的 `timeout`（`<T>`、15000、10000、10000）与 matcher（minimal 等于 `MINIMAL_MATCHER` 常量，full 为 `.*`）都逐字核对；`^bash$` 这类带锚但收窄的 matcher、`^a|b$` 这类没有整体锚定的写法、
+缺事件、多事件、子命令对调都被拒绝。模板来自安装路径（`PluginTemplates::load`），对损坏或过期的安装，这是唯一的防线。
+`HookTiming` 的字段私有，只能经 `from_call_ttl` 构造；`check` 另要求 `<T>` ≤ 2³¹ − 1 ms（Node 把更大的定时器延迟当作 1 ms：LISA 会立刻杀掉钩子，等于放行），`<W> + 25` 用 `checked_add`。
+`materialize` 先确认 `plugins/` 已是 P2 准备好的样子（真实目录、属 `andromeda`、组与模式按路径表），否则 `NotPrepared`、什么也不写；
+目录与文件的属主、属组、模式取自 `classify()`，内容相同但属主或模式不对的条目经描述符修正并计入 `repaired`，链接数不为 1 的文件按篡改重写；两档的三个文件整份渲染结果由 golden 锁定
+（`integrations/lisa/tests/golden/plugin/`，`UPDATE_GOLDEN=1` 更新）。
 
 `<MATCHER>`（正则，`src/hooks/runner.ts:49-57` 不加锚，这里自己加）：
 
@@ -534,7 +554,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | `skills/<slug>/`（能力仓创建） | 结构 | — | `andromeda:lisa` | 2770 | — |
 | `skills/<slug>/SKILL.md` | 自由 | 2 / `Skill` | 能力仓写：`andromeda:lisa`；LISA 写：`lisa:lisa` | 0660 | 否 |
 | `skills/<slug>/tool.js`、`approved.json` | **拒绝**（F20，可执行内容不得在 LISA 进程内运行） | — | — | — | — |
-| `skills/<slug>/**`（其余） | 受保护 | 2 / `Skill` | `andromeda:lisa` | 0640 / 0750 | 否 |
+| `skills/<slug>/**`（其余） | 受保护（**只靠漂移扫描**，见下） | 2 / `Skill` | `andromeda:lisa` | 0640 / 0750 | 否 |
 | `warden/`、`warden/rules.json`（仅首次初始化时的种子，§4.10） | 不跟踪 | — | 初始 `andromeda:lisa`，之后由 LISA 替换为 `lisa` 所有 | 2770 / 0660 | — |
 
 说明：
@@ -546,6 +566,20 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 - 不跟踪（LISA 自有状态，不进代际）：`memory/`、`soul/`、`sessions/`、`reflections/`、`kb/`、`tasks/`、`task-workspaces/`、`warden/`、`improvements/`、
   `autonomy/`、`heartbeat-state.json`、`heartbeat.lock`、`active-web-session.txt`、`.cache/`、`.local/` 以及其余一切。
 - 漂移（T08 §4.9）：受保护路径出现 `lisa` 写入 → 还原；`skills/andromeda-*` 下出现任何非出厂内容 → 删除并记 `drift.reverted`。
+- `skills/<slug>/` 是 2770、不带 sticky：`lisa` 能在其中改名、删除、替换能力仓写入的文件（改名同一目录下 0750 的子目录也不需要该子目录的写权限）。
+  决定（T11-4 评审后）：保持 2770，因为本仓库无法确认 LISA 写 `SKILL.md` 的方式——若它先写临时文件再 `rename` 覆盖，sticky 会让它对能力仓写入的 `SKILL.md` 失败。
+  这些路径在 `Classification::guard` 里标为 `Guard::DriftScan`：权限挡不住，只靠 T08 的漂移扫描（§4.9）还原。T11-1 的探测确认 LISA 原地写 `SKILL.md` 之后，改为 3770 并把它们改标 `Guard::Permissions`。
+  同理，`skills/` 是 3770，`lisa` 能自建 `skills/andromeda-x`，只能由漂移扫描删除；§8 的隔离测试据此只断言 `lisa` 不能改动出厂的 `skills/andromeda-*`。
+- 现状（T11-4）：`skills/<slug>` 与 `plugins/<名>` 的名字须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`（小写：`ANDROMEDA` 冒充不了 `andromeda`；不能以 `.` 开头），否则按“拒绝”处理；`.gitconfig` 的固定内容为 `[user] name = LISA、email = lisa@localhost`
+  加 `[core] hooksPath = /dev/null`（LISA 自有仓库里的 git 钩子不执行）；`config.env` 只有一行注释。`prepare_lisa_home` 在每次启动 `lisa` 前：
+  建出结构目录并修正属组与模式，目录属主不是 `andromeda` 即拒绝启动（`ForeignOwner`，提示 `andromeda rescue fix-perms`）；`LISA_HOME` 本身不是真实目录（例如指向别的卷的符号链接）也拒绝启动（`NotADirectory`），不删除、不重建；
+  `.home/` 与 `config.env` 的内容不符即覆盖，`.home/` 里除四个登录脚本与 `.gitconfig` 之外的条目一律删除（例如带 `core.fsmonitor` 的 `.config/git/config`）；
+  三个占位文件缺失则创建，内容属于代际不覆盖。kernel 拥有的文件条目只在“普通文件、属主是 `andromeda`、链接数为 1”时才被信任；符号链接、目录、指向别的文件的硬链接、别人拥有的文件
+  都删除后重建（不拒绝启动：父目录带 sticky 且归 kernel，kernel 可以删除）。`warden/` 在仍是 0700 时写入种子，之后才改为 2770；`warden/` 仍归 kernel 而 `rules.json` 缺失时补写。
+  属主与模式一律经已打开的描述符设置（`fchown`、`fchmod`，目录与文件以 `O_NOFOLLOW | O_NONBLOCK` 打开），从不按路径设置，路径被换掉也改不到别处；设置后读回模式，
+  不符（例如 `andromeda` 不在 `lisa` 组时 setgid 被内核悄悄去掉）即报错（`ModeNotApplied`）。临时文件以 `O_CREAT | O_EXCL` 创建，不跟随链接，写完后按名 `rename`。
+  改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。“`lisa` 不能删除、改名、替换 `mcp.json`、`config.env`、`.home/*`，不能在 `.home/` 里建文件”
+  由一条以第二个 UID 运行 `sh` 的测试验证（只在 root 下运行，`the_harness_account_cannot_touch_kernel_entries`）。
 
 ### 4.13 失败路径
 

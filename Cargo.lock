@@ -32,6 +32,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -67,6 +68,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -81,6 +83,49 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "andromeda-executor"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "andromeda-gateway"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "andromeda-lisa"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
