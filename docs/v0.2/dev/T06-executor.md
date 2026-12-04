@@ -85,10 +85,10 @@ crates/andromeda-executor/src/
 ├── profile/{schema,compile,builtin}.rs   档位、内置拒绝集合、校验 P1–P6
 ├── backend/{mod,linux,none,freebsd,android}.rs
 ├── proto.rs             派生协议的帧与消息（助手与客户端共用）
-├── spawner/{server,client,accounts,caps,cgroup,pf}.rs
+├── spawner/{server,client,accounts,caps,cgroup,selftest,pf}.rs
 ├── launcher/{mod,steps,landlock,seccomp,resolve,selfcheck}.rs
 ├── egress/{proxy,registry}.rs
-└── bin/andromeda-sandbox.rs   子命令：spawner | run | selfcheck | version
+└── bin/andromeda-sandbox.rs   子命令：spawner | run | killall | selfcheck | version
 ```
 
 ### 4.2 沙箱档位
@@ -348,7 +348,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
 
-实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。`home` 与 `runtime_dir` 和 `andromedad` 一样只从 `[paths]` 读（T04 §4.2，`[paths]` 的形状与 `PathsConfig` 相同）；写在顶层时助手直接拒绝，不会被当作其他段的键忽略，否则两个进程会对布局各执一词。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地。在此之前 `selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、seccomp、出网过滤报告为不可用；Landlock 自 T06-4 起按探测结果报告（探测成功时 `backend = linux-landlock`，§4.7“ABI 探测”），与启动器实际能施加的一致，T06-9 的自检再撤回未经确认的部分。
+实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。`home` 与 `runtime_dir` 和 `andromedad` 一样只从 `[paths]` 读（T04 §4.2，`[paths]` 的形状与 `PathsConfig` 相同）；写在顶层时助手直接拒绝，不会被当作其他段的键忽略，否则两个进程会对布局各执一词。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12 落地。第 6 步的自检（T06-9，[`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)）走与客户端相同的派生路径，要用异步运行时，所以实际在第 8 步之后、接受第一条连接之前执行。自检因此在收窄后的能力集下运行，与之后的每次派生一致。此时 `spawner.sock` 已在监听，但连接要等自检结束才会被接受，所以 `hello_ok` 带的总是自检之后的报告；systemd 的 `READY=1` 也在自检之后发出。
 
 #### 4.4.2 能力集
 
@@ -437,9 +437,25 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | `kernel_dir` | 打开 `${andromeda_home}/kernel` 失败 |
 | `lisa_home` | （仅 tool）打开 `${lisa_home}` 失败 |
 | `spawner_sock` | 连接 `/run/andromeda/spawner.sock` 失败 |
-| `landlock_write` | 在 `/var/tmp/andromeda-probe-<id>/`（助手在 §4.4.1 第 6 步自检前建好，属主为目标身份、0700，不在写授予里，自检后删除）建文件失败。DAC 允许而仍然失败，才能证明 Landlock 在起作用 |
-| `seccomp` | `/proc/self/status` 的 `Seccomp` 为 2；`ptrace(PTRACE_TRACEME)` 为 `EPERM` |
+| `landlock_write` | 在 `/var/tmp/andromeda-probe-<id>/`（助手在每次自检前新建，root 所有、0777，不在任何写授予里，自检后删除）建文件，失败且错误为 `EACCES`/`EPERM`。DAC 允许而仍然失败，才能证明 Landlock 在起作用 |
+| `seccomp` | `/proc/self/status` 的 `Seccomp` 为 2；`Seccomp_filters` 不少于助手自身的过滤器数加 2（Linux 5.9 起才有此行）；对自身 pidfd 的 `pidfd_getfd` 为 `EPERM` |
 | `egress` | 连接 `192.0.2.1:9`（RFC 5737 文档地址），1 秒超时：装了出网过滤时应被立即拒绝 |
+
+实现（T06-9）：检查在 [`launcher/selfcheck.rs`](../../../crates/andromeda-executor/src/launcher/selfcheck.rs)，助手一侧在 [`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)。
+
+- **派生方式**：与客户端的 `spawn` 走同一条路径（H2–H12、cgroup、启动器），`kind = exec`，`network = none`，cwd 为 `/`，环境为空，标准输入与标准错误接 null，`label = "selfcheck"`。15 秒内未退出就按组 KILL，记为 `spawn` 失败。
+- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp；不要求 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在 `egress_filter.installed` 时检查（T06-12 之前不会出现）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
+- **启动失败的机制**：启动器在 `landlock` 或 `seccomp` 步失败，说明该机制施加不上，记为 `landlock_write` 或 `seccomp` 失败，去掉这项要求再跑一次，其余检查照常进行。其他任何失败（档位缺失、启动器失败、输出无法解析、超时）记为 `spawn`。
+- **撤回**：两个身份任一失败都撤回全局能力。`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 撤回 `uid_separation`；`landlock_write` 撤回 `landlock.fs/net/scopes`，`backend` 改为 `linux-uid`（`landlock.abi` 保留为内核事实）；`seccomp` 撤回 `seccomp.available`；`egress` 撤回 `egress_filter.installed` 并清空 `verified_at`。`spawn` 什么都没有确认，以上全部撤回。
+- **重跑**：`{"type":"capabilities","refresh":true}` 以启动时的报告为基础重跑；结果与上次不同时，向所有控制连接推送 `capabilities_changed`。同一时刻只跑一次自检。
+- **输出**：`--json` 打印一行 `{"checks":[{"name","ok","detail"}]}`，否则逐行打印；全部通过退出 0，否则退出 1。参数：`--kernel-dir`、`--spawner-sock`（必填），`--lisa-home`、`--probe-dir`、`--seccomp <助手的过滤器数>`、`--egress`（各自开启对应检查）。
+
+与原设计的两处差异：
+
+1. 探测目录原定“属主为目标身份、0700”。自检在第 8 步之后运行，助手已经没有 `CAP_CHOWN`；而属主为目标身份的目录放在粘滞位的 `/var/tmp` 下，没有 `CAP_FOWNER` 的 root 也删不掉。改为 root 所有、0777：DAC 仍然允许写，助手作为属主可以删除，目录无粘滞位，所以里面任何人建的文件也能删除。
+2. `seccomp` 原定以 `ptrace(PTRACE_TRACEME)` 为 `EPERM` 为准。`ptrace` 没有安全封装，而工作区禁止 `unsafe`，所以改用同属“窥视其他进程”一组、rustix 有安全接口的 `pidfd_getfd`：对自身无需任何特权，没有过滤器时一定成功。容器运行时自己的过滤器（如 Docker 默认档）也会拒绝 `pidfd_getfd`，只看行为会把容器的过滤器当成我们的，所以再比对过滤器数。
+
+对抗测试（[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root）：在 DAC 处处放行（内核目录可读、socket 可连、探测目录可写）的目录树上，不经沙箱以 `nobody` 运行，每一项检查都必须失败；以 root 运行时 `uid` 写明“running as root”；经启动器施加 Landlock 与 seccomp 后，同样的检查全部通过。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 断言两个身份的自检都通过、重跑不改变报告；缺少 `service-lisa` 档位时 harness 的自检记为 `spawn`，`uid_separation`、Landlock、seccomp 全部撤回，`backend` 为 `linux-uid`。
 
 ### 4.6 crate 选型（提案）
 

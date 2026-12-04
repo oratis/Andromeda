@@ -10,6 +10,7 @@ use andromeda_core::{
     IsolationAttestation, IsolationLevel, MachineBoundary, Posture, SandboxFeature,
 };
 
+use crate::launcher::selfcheck;
 use crate::profile::Profile;
 use crate::proto::{
     Account, Applied, HelperCapabilities, LandlockStatus, NamespacesReport, SpawnRequest, Started,
@@ -157,11 +158,16 @@ pub fn covers(actual: &IsolationAttestation, predicted: &IsolationAttestation) -
 }
 
 /// Selftest checks (T06 §4.5.4) and what their failure disproves.
-const UID_CHECKS: [&str; 4] = ["uid", "kernel_dir", "lisa_home", "spawner_sock"];
-const LANDLOCK_CHECK: &str = "landlock_write";
-const SECCOMP_CHECK: &str = "seccomp";
+const UID_CHECKS: [&str; 4] = [
+    selfcheck::UID,
+    selfcheck::KERNEL_DIR,
+    selfcheck::LISA_HOME,
+    selfcheck::SPAWNER_SOCK,
+];
+const LANDLOCK_CHECK: &str = selfcheck::LANDLOCK_WRITE;
+const SECCOMP_CHECK: &str = selfcheck::SECCOMP;
 /// Nothing was confirmed: the selftest did not run or could not report.
-const UNCONFIRMED: [&str; 2] = ["not_run", "spawn"];
+const UNCONFIRMED: [&str; 2] = [selfcheck::NOT_RUN, selfcheck::SPAWN];
 
 /// The features a spawn with `profile` gets, predicted from the handshake.
 /// Every mechanism the handshake reports is sent with `require = true`, so

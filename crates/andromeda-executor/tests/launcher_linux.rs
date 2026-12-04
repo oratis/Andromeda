@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use andromeda_core::{NetworkNeed, Paths, install_layout};
+use andromeda_executor::launcher::selfcheck::{SelfcheckArgs, SelfcheckReport};
 use andromeda_executor::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
 };
@@ -1469,4 +1471,142 @@ fn a_required_seccomp_that_cannot_be_installed_fails_closed() {
         "{:?}",
         launch.status
     );
+}
+
+/// What `andromeda-sandbox selfcheck` probes, under /var/tmp (outside the
+/// /tmp grant). `open` makes every target reachable by DAC: a world-
+/// readable kernel directory and a world-connectable socket.
+struct SelfcheckTree {
+    base: PathBuf,
+    bin: PathBuf,
+    args: SelfcheckArgs,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl Drop for SelfcheckTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
+    let base = PathBuf::from(format!(
+        "/var/tmp/andromeda-sc-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let mode = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for dir in ["bin", "kernel", "lisa", "probe"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    mode(&base, 0o755);
+    mode(&base.join("bin"), 0o755);
+    mode(&base.join("probe"), 0o777);
+    let private = if open { 0o755 } else { 0o700 };
+    mode(&base.join("kernel"), private);
+    mode(&base.join("lisa"), private);
+    // A CI checkout may sit under a 0750 home directory.
+    let bin = base.join("bin/andromeda-sandbox");
+    fs::copy(env!("CARGO_BIN_EXE_andromeda-sandbox"), &bin).unwrap();
+    let sock = base.join("spawner.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    mode(&sock, if open { 0o777 } else { 0o600 });
+    let args = SelfcheckArgs {
+        kernel_dir: base.join("kernel"),
+        spawner_sock: sock,
+        lisa_home: Some(base.join("lisa")),
+        probe_dir: landlock.then(|| base.join("probe")),
+        seccomp: Some(andromeda_executor::launcher::selfcheck::filter_count().unwrap_or(0)),
+        egress: false,
+    };
+    SelfcheckTree {
+        base,
+        bin,
+        args,
+        _listener: listener,
+    }
+}
+
+fn selfcheck_report(stdout: &[u8]) -> SelfcheckReport {
+    serde_json::from_slice(stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(stdout)))
+}
+
+/// Adversarial: run unconfined where every boundary can be crossed, and
+/// every check must say so.
+#[test]
+fn the_selfcheck_fails_every_check_it_can_cross() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("open", true, true);
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(tree.args.to_args())
+        .env_clear()
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report = selfcheck_report(&output.stdout);
+    let failed: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(failed, tree.args.checks(), "{report:?}");
+    // Run as root, the uid check names the cause.
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(tree.args.to_args())
+        .env_clear()
+        .output()
+        .unwrap();
+    let report = selfcheck_report(&output.stdout);
+    assert!(
+        report.checks[0].detail.contains("running as root"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn the_selfcheck_passes_inside_the_sandbox() {
+    if !as_root() {
+        return;
+    }
+    let landlock = andromeda_executor::launcher::landlock::probe_abi().is_some();
+    let tree = selfcheck_tree("closed", false, landlock);
+    let mut words = vec!["selfcheck".to_owned()];
+    words.extend(tree.args.to_args());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut request = request(tree.bin.to_str().unwrap(), &words);
+    request.require.seccomp = true;
+    request.require.landlock = landlock;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = InetRule::DenyAll;
+    spec.resolved.landlock = Some(LandlockPlan {
+        read: vec!["/".into()],
+        write: vec!["/tmp".into()],
+        devices: vec!["/dev/null".into()],
+        exclude: Vec::new(),
+        scopes: vec!["signal".into(), "abstract_unix_socket".into()],
+        connect_ports: None,
+    });
+    let launch = run_launcher(&spec);
+    let report = selfcheck_report(&launch.output.stdout);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        tree.args.checks()
+    );
+    assert_eq!(launch.output.status.code(), Some(0));
 }

@@ -120,7 +120,7 @@ fn resolve(
     let account = state.accounts.spawnable(request.account);
     // The same predicate as `andromedad`'s claim: an installed filter that
     // was not read back does not stand in for the seccomp tier or ports.
-    let packet_filter = state.capabilities.egress_filter.in_effect();
+    let packet_filter = state.capabilities().egress_filter.in_effect();
     Resolved {
         uid: account.uid,
         gid: account.gid,

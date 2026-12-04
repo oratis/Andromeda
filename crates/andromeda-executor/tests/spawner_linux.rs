@@ -31,8 +31,9 @@ use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEven
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
-/// What the re-executed client does: `all` (the scenarios) or `refused`
-/// (connect raw and count the bytes the helper sends).
+/// What the re-executed client does: `all` (the scenarios), `refused`
+/// (connect raw and count the bytes the helper sends) or `caps` (report
+/// the handshake's capability report).
 const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
 fn accounts() -> Option<[String; 3]> {
@@ -104,7 +105,16 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     launch_helper(prepare_helper(accounts))
 }
 
+/// Start a helper whose profile directory lacks `missing`.
+fn start_helper_without(accounts: &[String; 3], missing: &[&str]) -> Helper {
+    launch_helper(prepare_helper_without(accounts, missing))
+}
+
 fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
+    prepare_helper_without(accounts, &[])
+}
+
+fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
@@ -118,7 +128,7 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let profiles = dir.join("lib/sandbox/profiles");
     std::fs::create_dir_all(&profiles).unwrap();
-    for (name, text) in FACTORY {
+    for (name, text) in FACTORY.iter().filter(|(n, _)| !missing.contains(n)) {
         let file = profiles.join(format!("{name}.toml"));
         std::fs::write(&file, text).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -400,7 +410,44 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     assert_eq!(result["after"], json!([]));
 }
 
+/// A selftest that cannot run confirms nothing: without the harness
+/// profile the harness selfcheck is refused, and the helper stops claiming
+/// UID separation, Landlock and seccomp (T06 §4.5.4).
+#[test]
+fn an_unconfirmed_selftest_withdraws_every_claim() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper_without(&accounts, &["service-lisa"]);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": false, "failed": ["spawn"]}})
+    );
+    assert_eq!(
+        json!([
+            caps["backend"],
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        json!(["linux-uid", false, false, false])
+    );
+}
+
 fn assert_sandbox_results(result: &Value) {
+    // Both identities confirm every claim, Landlock is claimed exactly
+    // when the kernel has it, and a refresh changes nothing.
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(
+        result["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": true, "failed": []},
+               "landlock": abi.is_some(), "seccomp": true, "uid_separation": true,
+               "refreshed_unchanged": true})
+    );
     assert_eq!(
         result["kill_all"],
         json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
@@ -771,10 +818,13 @@ fn client_scenarios() {
         .build()
         .unwrap();
     let socket = Path::new(&socket);
-    let result = if std::env::var(MODE_ENV).as_deref() == Ok("refused") {
-        json!({"bytes": refused_bytes(socket)})
-    } else {
-        runtime.block_on(scenarios(socket))
+    let result = match std::env::var(MODE_ENV).as_deref() {
+        Ok("refused") => json!({"bytes": refused_bytes(socket)}),
+        Ok("caps") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.hello().capabilities.clone().unwrap())
+        }),
+        _ => runtime.block_on(scenarios(socket)),
     };
     println!("RESULT {result}");
 }
@@ -787,6 +837,10 @@ async fn scenarios(socket: &Path) -> Value {
     assert_eq!(client.capabilities(false).await.unwrap(), *caps);
     let hello =
         json!({"accounts": caps.accounts, "caps": caps.caps, "landlock_abi": caps.landlock.abi});
+    let selftest = json!({"tool": caps.selftest.tool, "harness": caps.selftest.harness,
+                          "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+                          "uid_separation": caps.uid_separation,
+                          "refreshed_unchanged": client.capabilities(true).await.unwrap() == *caps});
 
     // Output, order, identity and exit code.
     let mut conn = client
@@ -956,7 +1010,8 @@ async fn scenarios(socket: &Path) -> Value {
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
            "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
            "kill_all_starting": kill_all_starting, "after": after,
-           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
+           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate,
+           "selftest": selftest})
 }
 
 /// Send `frames` on a fresh connection and describe every control message
