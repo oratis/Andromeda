@@ -477,6 +477,16 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 
 例：读 `/`，排除 `/var/lib/andromeda/{kernel,generations,logs,lisa}`、`/etc/andromeda`、`/run/andromeda`、`/run/andromeda-sandbox`、`/boot` 与个人数据挂载，展开结果是 `/` 的其余子项、`/var` 中除 `lib` 外的子项……直到被排除路径的兄弟节点。写授予按同样方式扣除。展开在启动器里、降权之后执行。
 
+实现（T06-4）：展开算法在 [`launcher/expand.rs`](../../../crates/andromeda-executor/src/launcher/expand.rs)，施加在 [`launcher/landlock.rs`](../../../crates/andromeda-executor/src/launcher/landlock.rs)。实现中的取舍：
+
+- **符号链接子项不授予。** 展开时遇到符号链接（如 `/bin → usr/bin`、`/var/run → /run`）一律跳过：`PathFd` 打开路径会跟随链接，授予链接等于授予其目标（`/var/run` 会把整个 `/run` 连同被排除的 `/run/andromeda` 一起授予）。Landlock 按解析后的真实对象判定，经链接的访问落到目标所在的授予上，所以跳过不会误拒。
+- 普通文件只授予文件类访问权（`AccessFs::from_file`），目录才授予 `READ_DIR` 等目录权。不存在、或以目标身份打不开的授予路径不授予，也不报错。
+- **处理的 ABI 上限为 6。** `landlock` 0.4.8 已认识 ABI 7（6.15）、8（7.0）、9（7.1，新增 `RESOLVE_UNIX`：连接命名 UNIX socket 也受文件规则约束）与 10（7.2）。在 ABI 9 及以上处理全部访问权会把 `andromedad.sock` 也挡在外面，而工具按 00 §2.3 需要连它读健康与姿态，所以本实现只处理到 ABI 6 的访问权；“连接命名 UNIX socket 不受 Landlock 文件规则约束”在 ABI ≤ 8 上成立（来源：`landlock` 0.4.8 `src/fs.rs`）。
+- **ABI 探测**：以 `HardRequirement` 依次创建要求 ABI 6、5……1 全部特性（文件权、ABI 4 起的 TCP、ABI 6 的作用域）的规则集，第一个创建成功的即内核 ABI；只创建不施加，不限制调用进程。助手的能力报告同样用它（`linux-landlock` 当且仅当探测成功，T06-9 的自检再加确认）。
+- **规则来源**：档位的授予由助手展开后放进规格文件的 `resolved.landlock`（`{read, write, devices, exclude, scopes, connect_ports}`），启动器在降权后自己完成展开（排除集合再加上请求的 `hidden_paths`，写授予再加上 `write_roots`）。启动器不再重读档位文件：规格文件与请求同在 root 专属目录，信任级别相同；这与 §4.5.1“启动器再执行一遍 H5”不同，H5 的检查留在助手。
+- `require.landlock` 为真时只接受 `fully_enforced`，其余（含 `partially_enforced`）以 125 失败；为假时不施加，`applied.landlock.status = "not_enforced"`。`connect_ports` 只在档位 `landlock_net = true`、网络需求为 `gateway_only` 且没有包过滤时设为 `[7780]`。
+- 对抗测试（需要 root）：属目标身份、DAC 允许写的目录在授予之外写入失败；排除子树经直接路径与经符号链接都读不到；`hidden_paths` 从所有授予中扣除；系统读取与 `/dev/null` 写入不受影响；`workspace` 档位下 `/tmp` 可写、`/var/tmp`（DAC 1777）不可写。在内核 6.8（ABI 4）的容器与 CI 的 ubuntu runner 上验证。
+
 已知后果：
 
 - `/etc` 下百余个子项各占一条规则（目标值：编译加施加 ≤ 10 ms）。展开之后才新建在被展开目录下的顶层项（例如新装软件包在 `/etc` 下建的目录）对已经运行的沙箱不可见，对新启动的可见。
@@ -571,7 +581,7 @@ table inet andromeda {
 
 | 事实 | 取值 |
 |---|---|
-| Landlock ABI 与内核版本 | 1：5.13；2：5.19（REFER）；3：6.2（TRUNCATE）；4：6.7（TCP bind/connect）；5：6.10（IOCTL_DEV）；6：6.12（信号与抽象 UNIX socket 作用域） |
+| Landlock ABI 与内核版本（现状：`landlock` 0.4.8 `src/compat.rs`） | 1：5.13；2：5.19（REFER）；3：6.2（TRUNCATE）；4：6.7（TCP bind/connect）；5：6.10（IOCTL_DEV）；6：6.12（信号与抽象 UNIX socket 作用域）；7：6.15；8：7.0；9：7.1（RESOLVE_UNIX）；10：7.2 |
 | Debian 12 / 13 默认内核 | 6.1（ABI 2）/ 6.12（ABI 6）。容器形态用的是宿主内核 |
 | Docker 默认 seccomp 配置是否放行 `landlock_*` | 新版本放行，旧版本返回 `EPERM` |
 | `cgroup.kill` / `memory.peak` | 5.14+ / 5.19+ |

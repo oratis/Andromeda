@@ -146,21 +146,10 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     rustix::thread::set_no_new_privs(true)
         .map_err(|e| Failure::errno("no_new_privs", "PR_SET_NO_NEW_PRIVS", e))?;
 
-    // Step 6: Landlock (T06-4). Until it exists, a requirement fails closed.
-    if request.require.landlock {
-        return Err(Failure::new(
-            "landlock",
-            "Landlock is required but this build cannot apply it",
-        ));
-    }
-    let landlock = AppliedLandlock {
-        status: LandlockStatus::NotEnforced,
-        abi: None,
-        rules: 0,
-        net: false,
-        scopes: Vec::new(),
-        skipped: Vec::new(),
-    };
+    // Step 6: Landlock.
+    let landlock = apply_landlock(&spec)?;
+    let hidden_ok =
+        request.hidden_paths.is_empty() || landlock.status == LandlockStatus::FullyEnforced;
 
     // Step 7: seccomp (T06-5). Same rule.
     if request.require.seccomp {
@@ -208,8 +197,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         landlock,
         seccomp: None,
         cgroup,
-        // Nothing can be hidden without Landlock.
-        hidden_ok: request.hidden_paths.is_empty(),
+        hidden_ok,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -278,6 +266,41 @@ fn raise_oom_score(requested: i32) -> Result<(), Failure> {
         .unwrap_or(i32::MIN);
     std::fs::write(PATH, requested.max(current).to_string())
         .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
+}
+
+/// Step 6: applied only when required, and then it must be fully
+/// enforced: a partial ruleset is not a filesystem boundary.
+fn apply_landlock(spec: &SpawnSpec) -> Result<AppliedLandlock, Failure> {
+    let request = &spec.request;
+    if !request.require.landlock {
+        return Ok(AppliedLandlock {
+            status: LandlockStatus::NotEnforced,
+            abi: None,
+            rules: 0,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+    let plan =
+        spec.resolved.landlock.as_ref().ok_or_else(|| {
+            Failure::new("landlock", "Landlock is required but the spec has no plan")
+        })?;
+    match super::landlock::apply(plan, &request.hidden_paths, &request.write_roots) {
+        super::landlock::Outcome::Applied(applied)
+            if applied.status == LandlockStatus::FullyEnforced =>
+        {
+            Ok(applied)
+        }
+        super::landlock::Outcome::Applied(applied) => Err(Failure::new(
+            "landlock",
+            format!(
+                "Landlock is required but the ruleset is {:?}",
+                applied.status
+            ),
+        )),
+        super::landlock::Outcome::Failed(message) => Err(Failure::new("landlock", message)),
+    }
 }
 
 fn drop_identity(resolved: &Resolved) -> Result<(), Failure> {
