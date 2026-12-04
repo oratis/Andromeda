@@ -33,13 +33,13 @@
 //! throwaway CI VM with no interactive users. This is a command users run, so
 //! the token is read from a file and from nowhere else.
 
-use std::fmt::{self, Write as _};
-use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::Value;
+
+use crate::client::{self, Method};
 
 use andromeda_core::paths::v1::{DEV_TOKEN_PATH, SYSTEM_TOKEN_PATH};
 
@@ -60,14 +60,6 @@ pub(crate) const MAX_EVENTS: usize = 1_000;
 /// own `--listen` default. This URL only ever addresses taskd, so inheriting
 /// HTTP's port 80 would be a worse guess than the daemon's own.
 const DEFAULT_PORT: u16 = 7777;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Ceiling on a single response, so a wedged or hostile peer cannot exhaust
-/// memory. Far above anything the contract can produce: taskd's own test
-/// measures a 1000-event record at 224 KiB.
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A validated `--connect` target: a loopback origin and nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,22 +191,15 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// A connected-mode client: one endpoint, one token, one request at a time.
+///
+/// The exchange itself is [`client::Client`] over its TCP transport; this
+/// type keeps the v0.1 error messages that name the token file. `Debug` is
+/// derived: the inner transport redacts the token.
+#[derive(Debug)]
 pub(crate) struct Client {
     endpoint: Endpoint,
-    token: String,
     token_path: PathBuf,
-}
-
-// The token must never reach a log line, an error message, or a panic message.
-impl fmt::Debug for Client {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Client")
-            .field("endpoint", &self.endpoint)
-            .field("token_path", &self.token_path)
-            .field("token", &"<redacted>")
-            .finish()
-    }
+    inner: client::Client,
 }
 
 impl Client {
@@ -231,10 +216,16 @@ impl Client {
         token_file: Option<&Path>,
     ) -> Result<Self, ClientError> {
         let (token, token_path) = load_token(token_file)?;
+        let inner = client::Client::tcp(
+            endpoint.host.clone(),
+            endpoint.port,
+            endpoint.authority.clone(),
+            token,
+        );
         Ok(Self {
             endpoint,
-            token,
             token_path,
+            inner,
         })
     }
 
@@ -253,7 +244,7 @@ impl Client {
     /// Returns [`ClientError`] on a transport failure, an unusable response, or
     /// any non-2xx status.
     pub(crate) fn get(&self, path: &str) -> Result<Value, ClientError> {
-        self.request("GET", path, None)
+        self.request(Method::Get, path, None)
     }
 
     /// Performs `POST path` with a JSON body.
@@ -267,137 +258,66 @@ impl Client {
         path: &str,
         body: &impl serde::Serialize,
     ) -> Result<Value, ClientError> {
-        let body = serde_json::to_vec(body).map_err(|error| ClientError::Request {
+        let body = serde_json::to_value(body).map_err(|error| ClientError::Request {
             message: format!("could not encode the request body: {error}"),
         })?;
-        self.request("POST", path, Some(&body))
+        self.request(Method::Post, path, Some(&body))
     }
 
-    fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Value, ClientError> {
-        validate_path(path)?;
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\n\
-             Host: {authority}\r\n\
-             Accept: application/json\r\n\
-             Authorization: Bearer {token}\r\n\
-             Connection: close\r\n",
-            authority = self.endpoint.authority,
-            token = self.token,
-        );
-        if let Some(body) = body {
-            head.push_str("Content-Type: application/json\r\n");
-            write!(head, "Content-Length: {}\r\n", body.len())
-                .expect("writing to a String succeeds");
-        }
-        head.push_str("\r\n");
-
-        let mut stream = self.open()?;
-        let write = stream
-            .write_all(head.as_bytes())
-            .and_then(|()| match body {
-                Some(body) => stream.write_all(body),
-                None => Ok(()),
-            })
-            .and_then(|()| stream.flush());
-        write.map_err(|source| ClientError::Transport {
-            endpoint: self.endpoint.url(),
-            action: "send the request to",
-            source,
-        })?;
-
-        let mut raw = Vec::new();
-        stream
-            .take(MAX_RESPONSE_BYTES)
-            .read_to_end(&mut raw)
-            .map_err(|source| ClientError::Transport {
-                endpoint: self.endpoint.url(),
-                action: "read the response from",
-                source,
-            })?;
-
-        let response = parse_response(&raw).map_err(ClientError::Response)?;
-        self.interpret(method, path, &response)
-    }
-
-    fn open(&self) -> Result<TcpStream, ClientError> {
-        let addresses = (self.endpoint.host.as_str(), self.endpoint.port)
-            .to_socket_addrs()
-            .map_err(|source| ClientError::Transport {
-                endpoint: self.endpoint.url(),
-                action: "resolve",
-                source,
-            })?;
-        let mut last = None;
-        for address in addresses {
-            match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                Ok(stream) => {
-                    stream
-                        .set_read_timeout(Some(IO_TIMEOUT))
-                        .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
-                        .map_err(|source| ClientError::Transport {
-                            endpoint: self.endpoint.url(),
-                            action: "configure the socket to",
-                            source,
-                        })?;
-                    return Ok(stream);
-                }
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(match last {
-            Some(source) => ClientError::Connect {
-                endpoint: self.endpoint.url(),
-                source,
-            },
-            None => ClientError::Transport {
-                endpoint: self.endpoint.url(),
-                action: "resolve any address for",
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "the host resolved to no addresses",
-                ),
-            },
-        })
-    }
-
-    /// Turns one HTTP response into either a JSON document or an error that
-    /// states what to do about it.
-    fn interpret(
+    fn request(
         &self,
-        method: &str,
+        method: Method,
         path: &str,
-        response: &HttpResponse,
+        body: Option<&Value>,
     ) -> Result<Value, ClientError> {
+        let response = self
+            .inner
+            .exchange(method, path, body, Some(client::IO_TIMEOUT))
+            .map_err(|error| self.translate(error))?;
         if response.status == 401 {
             return Err(ClientError::Unauthorized {
                 endpoint: self.endpoint.url(),
                 token_path: self.token_path.clone(),
             });
         }
-        let (code, message) = wire_error(&response.body);
-        if response.status == 403 && code.as_deref() == Some("forbidden_host") {
+        let refused = self.inner.interpret(method, path, &response);
+        if response.status == 403
+            && refused.as_ref().err().and_then(client::ClientError::code) == Some("forbidden_host")
+        {
             return Err(ClientError::ForbiddenHost {
                 endpoint: self.endpoint.url(),
             });
         }
-        if !(200..300).contains(&response.status) {
-            return Err(ClientError::Http {
-                endpoint: self.endpoint.url(),
-                request: format!("{method} {path}"),
-                status: response.status,
-                code,
-                message,
-            });
+        refused.map_err(|error| self.translate(error))
+    }
+
+    /// Maps a shared-client failure onto the v0.1 messages.
+    fn translate(&self, error: client::ClientError) -> ClientError {
+        let endpoint = self.endpoint.url();
+        match error {
+            client::ClientError::Connect { source, .. } => {
+                ClientError::Connect { endpoint, source }
+            }
+            client::ClientError::Transport { action, source, .. } => ClientError::Transport {
+                endpoint,
+                action,
+                source,
+            },
+            client::ClientError::Timeout { action, .. } => ClientError::Transport {
+                endpoint,
+                action,
+                source: std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"),
+            },
+            client::ClientError::Http(failure) => ClientError::Http {
+                endpoint,
+                request: failure.request,
+                status: failure.status,
+                code: failure.code,
+                message: failure.message,
+            },
+            client::ClientError::Request(message) => ClientError::Request { message },
+            other => ClientError::Response(other.to_string()),
         }
-        if response.body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&response.body).map_err(|error| {
-            ClientError::Response(format!(
-                "taskd answered {} with a body that is not JSON: {error}",
-                response.status
-            ))
-        })
     }
 }
 
@@ -435,130 +355,6 @@ fn load_token(explicit: Option<&Path>) -> Result<(String, PathBuf), ClientError>
     Err(ClientError::NoToken {
         searched: candidates,
     })
-}
-
-/// Rejects a request target that could smuggle a second request line.
-///
-/// Every path this CLI builds comes from a parsed `TaskId` or a `usize`, so
-/// this cannot fire today; it exists so that a future command taking a
-/// free-form segment cannot make it fire either.
-fn validate_path(path: &str) -> Result<(), ClientError> {
-    if path.starts_with('/') && path.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
-        return Ok(());
-    }
-    Err(ClientError::Request {
-        message: format!("refusing to request {path:?}: not a plain absolute request target"),
-    })
-}
-
-/// The `{"error": ..., "message": ...}` envelope every taskd failure carries.
-fn wire_error(body: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return (None, None);
-    };
-    let text = |key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .filter(|found| !found.is_empty())
-    };
-    (text("error"), text("message"))
-}
-
-/// One parsed HTTP response: the status and the decoded body.
-#[derive(Debug, PartialEq, Eq)]
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
-}
-
-/// Parses an HTTP/1.1 response from the bytes read until EOF.
-///
-/// `Connection: close` is sent on every request, so the peer ends the body by
-/// closing; `Content-Length` and `Transfer-Encoding: chunked` are still honored
-/// because the daemon, not this client, decides which to use.
-fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
-    let separator = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| {
-            if raw.is_empty() {
-                "taskd closed the connection without answering".to_owned()
-            } else {
-                "taskd sent no complete HTTP header block".to_owned()
-            }
-        })?;
-    let head = std::str::from_utf8(&raw[..separator])
-        .map_err(|error| format!("taskd sent a non-UTF-8 response header: {error}"))?;
-    let rest = &raw[separator + 4..];
-
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("taskd sent an unparsable status line {status_line:?}"))?;
-
-    let mut content_length = None;
-    let mut chunked = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if name == "content-length" {
-            content_length = value.parse::<usize>().ok();
-        } else if name == "transfer-encoding" {
-            chunked = value
-                .to_ascii_lowercase()
-                .split(',')
-                .any(|encoding| encoding.trim() == "chunked");
-        }
-    }
-
-    let body = if chunked {
-        decode_chunked(rest)?
-    } else if let Some(length) = content_length {
-        if rest.len() < length {
-            return Err(format!(
-                "taskd announced {length} body bytes but the connection ended after {}",
-                rest.len()
-            ));
-        }
-        rest[..length].to_vec()
-    } else {
-        rest.to_vec()
-    };
-    Ok(HttpResponse { status, body })
-}
-
-/// Decodes a `Transfer-Encoding: chunked` body.
-fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    loop {
-        let end = rest
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| "taskd sent a chunked body with an unterminated size line".to_owned())?;
-        let header = std::str::from_utf8(&rest[..end])
-            .map_err(|_| "taskd sent a non-ASCII chunk size".to_owned())?;
-        // Chunk extensions (`1a;name=value`) are legal and carry nothing we use.
-        let size_text = header.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|error| format!("taskd sent an unusable chunk size {size_text:?}: {error}"))?;
-        rest = &rest[end + 2..];
-        if size == 0 {
-            return Ok(body);
-        }
-        if rest.len() < size + 2 {
-            return Err("taskd sent a chunked body that ends mid-chunk".to_owned());
-        }
-        body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
-    }
 }
 
 /// Every way a connected-mode command can fail, each rendered as the action the
@@ -1043,40 +839,5 @@ mod tests {
         std::fs::write(&path, "   \n").expect("write");
         let error = load_token(Some(&path)).expect_err("empty token must be refused");
         assert!(error.to_string().contains("is empty"), "{error}");
-    }
-
-    #[test]
-    fn responses_are_parsed_with_a_content_length() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"a\": 1}\n";
-        let response = parse_response(raw).expect("parse");
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, b"{\"a\": 1}\n");
-    }
-
-    #[test]
-    fn responses_are_parsed_when_chunked() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n4;x=y\r\n: 1}\r\n0\r\n\r\n";
-        let response = parse_response(raw).expect("parse");
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, b"{\"a\": 1}");
-    }
-
-    #[test]
-    fn a_truncated_response_is_an_error_rather_than_a_short_read() {
-        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"a\": 1}";
-        let error = parse_response(raw).expect_err("truncation must be detected");
-        assert!(error.contains("40 body bytes"), "{error}");
-
-        let error = parse_response(b"").expect_err("empty must be detected");
-        assert!(error.contains("without answering"), "{error}");
-    }
-
-    #[test]
-    fn a_request_target_may_not_smuggle_a_second_request() {
-        assert!(validate_path("/v1/tasks").is_ok());
-        assert!(validate_path("/v1/tasks?events=50").is_ok());
-        for bad in ["v1/tasks", "/v1/tasks HTTP/1.1\r\nX: y", "/v1/ tasks"] {
-            assert!(validate_path(bad).is_err(), "{bad} must be refused");
-        }
     }
 }

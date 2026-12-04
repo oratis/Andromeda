@@ -1,0 +1,858 @@
+//! The control-interface client (T10 §4.2).
+//!
+//! HTTP/1.1 over the daemon's UNIX socket, blocking, one connection per
+//! request. No credentials are sent on the socket: `andromedad` identifies
+//! the caller from the peer's credentials, and a fresh connection per request
+//! makes every request's identity the caller's identity *now*. The v0.1 TCP
+//! compatibility listener (and Android's token mode) still uses a bearer
+//! token, through [`Transport::Tcp`].
+
+pub(crate) mod http;
+
+use std::fmt;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use andromeda_core::paths::{InstallLayout, Paths, install_layout};
+use serde_json::Value;
+
+use self::http::{HttpResponse, MAX_RESPONSE_BYTES, parse_response, request_head, validate_path};
+
+/// `connect(2)` on a UNIX socket has no timeout in `std`; the connect runs on
+/// a helper thread and the caller waits this long (T10 §4.2).
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read and write timeout of an ordinary request.
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// The API version every `/v2` response must declare.
+pub(crate) const API_VERSION: &str = "2";
+const API_VERSION_HEADER: &str = "x-andromeda-api-version";
+
+/// The control socket: `--socket`, else `ANDROMEDA_SOCKET` (both handled by
+/// clap), else the platform layout's default. There is never a fallback to
+/// TCP.
+pub(crate) fn default_socket() -> PathBuf {
+    let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
+    Paths::for_layout(&layout).map_or_else(
+        |_| PathBuf::from("andromedad.sock"),
+        |paths| paths.control_socket(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+impl Method {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// How requests reach the daemon.
+pub(crate) enum Transport {
+    /// The default. No credentials: the kernel identifies the peer (T04 §4.4).
+    Unix { path: PathBuf },
+    /// v0.1 TCP compatibility listener, enabled only by deployment config.
+    Tcp {
+        host: String,
+        port: u16,
+        /// `host:port` as it goes into the `Host` header.
+        authority: String,
+        token: String,
+    },
+}
+
+// The token must never reach a log line, an error message or a panic message.
+impl fmt::Debug for Transport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unix { path } => formatter.debug_struct("Unix").field("path", path).finish(),
+            Self::Tcp { authority, .. } => formatter
+                .debug_struct("Tcp")
+                .field("authority", authority)
+                .field("token", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// A blocking control-interface client.
+#[derive(Debug)]
+pub(crate) struct Client {
+    transport: Transport,
+}
+
+enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Stream {
+    fn set_timeouts(&self, read: Option<Duration>, write: Duration) -> std::io::Result<()> {
+        match self {
+            Self::Unix(stream) => {
+                stream.set_read_timeout(read)?;
+                stream.set_write_timeout(Some(write))
+            }
+            Self::Tcp(stream) => {
+                stream.set_read_timeout(read)?;
+                stream.set_write_timeout(Some(write))
+            }
+        }
+    }
+}
+
+impl std::io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(stream) => stream.read(buf),
+            Self::Tcp(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(stream) => stream.write(buf),
+            Self::Tcp(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Unix(stream) => stream.flush(),
+            Self::Tcp(stream) => stream.flush(),
+        }
+    }
+}
+
+impl Client {
+    pub(crate) fn unix(path: impl Into<PathBuf>) -> Self {
+        Self {
+            transport: Transport::Unix { path: path.into() },
+        }
+    }
+
+    pub(crate) fn tcp(host: String, port: u16, authority: String, token: String) -> Self {
+        Self {
+            transport: Transport::Tcp {
+                host,
+                port,
+                authority,
+                token,
+            },
+        }
+    }
+
+    /// What the client talks to, for banners and messages: the socket path or
+    /// the `http://` origin.
+    pub(crate) fn target(&self) -> String {
+        match &self.transport {
+            Transport::Unix { path } => path.display().to_string(),
+            Transport::Tcp { authority, .. } => format!("http://{authority}"),
+        }
+    }
+
+    /// Sends one request and returns the JSON body of a 2xx response.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] when the socket is missing or refuses, the
+    /// exchange fails or times out, the response is not HTTP or not JSON, a
+    /// `/v2` response lacks `X-Andromeda-API-Version: 2`, or the status is
+    /// not 2xx (with the daemon's error code and message).
+    pub(crate) fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        let response = self.exchange(method, path, body, Some(IO_TIMEOUT))?;
+        self.interpret(method, path, &response)
+    }
+
+    /// Sends one request and returns the raw response, checking only the
+    /// transport and the API version. `read_timeout = None` waits forever.
+    ///
+    /// # Errors
+    /// As [`Client::send`], except that a non-2xx status is not an error.
+    pub(crate) fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        read_timeout: Option<Duration>,
+    ) -> Result<HttpResponse, ClientError> {
+        let mut stream = self.open_request(method, path, body, read_timeout)?;
+        let mut raw = Vec::new();
+        (&mut stream)
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|source| self.io_error("read the response from", source))?;
+        if raw.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(ClientError::Response(format!(
+                "the response from {} exceeds {} MiB; narrow the query",
+                self.target(),
+                MAX_RESPONSE_BYTES / (1024 * 1024)
+            )));
+        }
+        let response = parse_response(&raw).map_err(ClientError::Response)?;
+        self.check_version(path, response.header(API_VERSION_HEADER))?;
+        Ok(response)
+    }
+
+    /// Connects, writes the request and returns the stream positioned at the
+    /// response, for callers that read the response incrementally.
+    pub(crate) fn open_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        read_timeout: Option<Duration>,
+    ) -> Result<impl std::io::Read + use<>, ClientError> {
+        validate_path(path).map_err(ClientError::Request)?;
+        let body = body.map(serde_json::to_vec).transpose().map_err(|error| {
+            ClientError::Request(format!("could not encode the request body: {error}"))
+        })?;
+        let head = match &self.transport {
+            Transport::Unix { .. } => request_head(
+                method.as_str(),
+                path,
+                "localhost",
+                None,
+                body.as_ref().map(Vec::len),
+            ),
+            Transport::Tcp {
+                authority, token, ..
+            } => request_head(
+                method.as_str(),
+                path,
+                authority,
+                Some(token),
+                body.as_ref().map(Vec::len),
+            ),
+        };
+        let mut stream = self.connect()?;
+        stream
+            .set_timeouts(read_timeout, IO_TIMEOUT)
+            .map_err(|source| self.io_error("configure the connection to", source))?;
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| match &body {
+                Some(body) => stream.write_all(body),
+                None => Ok(()),
+            })
+            .and_then(|()| stream.flush())
+            .map_err(|source| self.io_error("send the request to", source))?;
+        Ok(stream)
+    }
+
+    pub(crate) fn check_version(&self, path: &str, found: Option<&str>) -> Result<(), ClientError> {
+        if path.starts_with("/v2/") && found != Some(API_VERSION) {
+            return Err(ClientError::VersionMismatch {
+                target: self.target(),
+                found: found.map(str::to_owned),
+            });
+        }
+        Ok(())
+    }
+
+    /// Turns a response into its JSON body or a [`ClientError::Http`].
+    pub(crate) fn interpret(
+        &self,
+        method: Method,
+        path: &str,
+        response: &HttpResponse,
+    ) -> Result<Value, ClientError> {
+        if !(200..300).contains(&response.status) {
+            let (code, message, details) = wire_error(&response.body);
+            return Err(ClientError::Http(Box::new(HttpFailure {
+                target: self.target(),
+                request: format!("{} {}", method.as_str(), strip_query(path)),
+                status: response.status,
+                code,
+                message,
+                details,
+            })));
+        }
+        if response.body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&response.body).map_err(|error| {
+            ClientError::Response(format!(
+                "{} answered {} with a body that is not JSON ({error}): {}",
+                self.target(),
+                response.status,
+                printable_prefix(&response.body)
+            ))
+        })
+    }
+
+    fn connect(&self) -> Result<Stream, ClientError> {
+        match &self.transport {
+            Transport::Unix { path } => connect_unix(path).map(Stream::Unix),
+            Transport::Tcp { host, port, .. } => {
+                let target = self.target();
+                let addresses = (host.as_str(), *port).to_socket_addrs().map_err(|source| {
+                    ClientError::Transport {
+                        target: target.clone(),
+                        action: "resolve",
+                        source,
+                    }
+                })?;
+                let mut last = None;
+                for address in addresses {
+                    match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                        Ok(stream) => return Ok(Stream::Tcp(stream)),
+                        Err(error) => last = Some(error),
+                    }
+                }
+                Err(ClientError::Connect {
+                    target,
+                    source: last.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "the host resolved to no addresses",
+                        )
+                    }),
+                })
+            }
+        }
+    }
+
+    fn io_error(&self, action: &'static str, source: std::io::Error) -> ClientError {
+        if matches!(
+            source.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            ClientError::Timeout {
+                target: self.target(),
+                action,
+            }
+        } else {
+            ClientError::Transport {
+                target: self.target(),
+                action,
+                source,
+            }
+        }
+    }
+}
+
+fn connect_unix(path: &Path) -> Result<UnixStream, ClientError> {
+    let (sender, receiver) = mpsc::channel();
+    let owned = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = sender.send(UnixStream::connect(owned));
+    });
+    match receiver.recv_timeout(CONNECT_TIMEOUT) {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(source)) => Err(match source.kind() {
+            std::io::ErrorKind::NotFound => ClientError::SocketMissing {
+                path: path.to_path_buf(),
+            },
+            std::io::ErrorKind::ConnectionRefused => ClientError::NotListening {
+                path: path.to_path_buf(),
+            },
+            _ => ClientError::Connect {
+                target: path.display().to_string(),
+                source,
+            },
+        }),
+        Err(_) => Err(ClientError::Timeout {
+            target: path.display().to_string(),
+            action: "connect to",
+        }),
+    }
+}
+
+fn strip_query(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(path, _)| path)
+}
+
+/// The `{"error", "message", "details"}` envelope of every daemon failure
+/// (00 §4.4).
+fn wire_error(body: &[u8]) -> (Option<String>, Option<String>, Option<Value>) {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return (None, None, None);
+    };
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|found| !found.is_empty())
+    };
+    (
+        text("error"),
+        text("message"),
+        value
+            .get("details")
+            .filter(|details| !details.is_null())
+            .cloned(),
+    )
+}
+
+/// At most 200 bytes of `body`, with control characters escaped
+/// (T10 §4.10).
+pub(crate) fn printable_prefix(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&body[..body.len().min(200)]);
+    text.chars()
+        .flat_map(char::escape_debug)
+        .collect::<String>()
+}
+
+/// Every way a request can fail.
+#[derive(Debug)]
+pub(crate) enum ClientError {
+    /// The socket path does not exist (exit 3).
+    SocketMissing {
+        path: PathBuf,
+    },
+    /// The socket exists but nothing listens (exit 3).
+    NotListening {
+        path: PathBuf,
+    },
+    Connect {
+        target: String,
+        source: std::io::Error,
+    },
+    Timeout {
+        target: String,
+        action: &'static str,
+    },
+    Transport {
+        target: String,
+        action: &'static str,
+        source: std::io::Error,
+    },
+    Response(String),
+    VersionMismatch {
+        target: String,
+        found: Option<String>,
+    },
+    Request(String),
+    /// A non-2xx response. Boxed: it is the largest variant by far.
+    Http(Box<HttpFailure>),
+}
+
+/// A non-2xx response, with the daemon's error envelope (00 §4.4).
+#[derive(Debug)]
+pub(crate) struct HttpFailure {
+    pub(crate) target: String,
+    /// `METHOD /path`, without the query string.
+    pub(crate) request: String,
+    pub(crate) status: u16,
+    pub(crate) code: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) details: Option<Value>,
+}
+
+impl ClientError {
+    /// The daemon's error code, for an HTTP failure.
+    pub(crate) fn code(&self) -> Option<&str> {
+        match self {
+            Self::Http(failure) => failure.code.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<u16> {
+        match self {
+            Self::Http(failure) => Some(failure.status),
+            _ => None,
+        }
+    }
+
+    /// Whether the daemon could not be reached at all.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        matches!(
+            self,
+            Self::SocketMissing { .. } | Self::NotListening { .. } | Self::Connect { .. }
+        ) || matches!(self, Self::Timeout { action, .. } if *action == "connect to")
+    }
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SocketMissing { path } => write!(
+                formatter,
+                "cannot find the control interface {}: andromedad is not running, or \
+                 ANDROMEDA_SOCKET points at the wrong place. Run `andromeda doctor` first; if \
+                 the daemon will not start, use `sudo andromeda rescue`",
+                path.display()
+            ),
+            Self::NotListening { path } => write!(
+                formatter,
+                "the socket file {} exists but nothing is listening: andromedad has exited. \
+                 Check the andromedad log, or run `sudo andromeda rescue`",
+                path.display()
+            ),
+            Self::Connect { target, source } => {
+                write!(
+                    formatter,
+                    "cannot connect to andromedad at {target}: {source}"
+                )
+            }
+            Self::Timeout { target, action } => write!(
+                formatter,
+                "timed out trying to {action} andromedad at {target}; the daemon may be \
+                 overloaded or stuck. Run `andromeda doctor`"
+            ),
+            Self::Transport {
+                target,
+                action,
+                source,
+            } => write!(
+                formatter,
+                "could not {action} andromedad at {target}: {source}"
+            ),
+            Self::Response(message) | Self::Request(message) => formatter.write_str(message),
+            Self::VersionMismatch { target, found } => write!(
+                formatter,
+                "the CLI and andromedad do not match: this CLI ({}) speaks control API v{API_VERSION}, \
+                 but {target} answered with API version {}. Install matching versions of \
+                 andromeda and andromedad",
+                env!("CARGO_PKG_VERSION"),
+                found.as_deref().unwrap_or("(none)")
+            ),
+            Self::Http(failure) => {
+                write!(
+                    formatter,
+                    "andromedad at {} refused {}: HTTP {}",
+                    failure.target, failure.request, failure.status
+                )?;
+                if let Some(code) = &failure.code {
+                    write!(formatter, " {code}")?;
+                }
+                if let Some(message) = &failure.message {
+                    write!(formatter, " — {message}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect { source, .. } | Self::Transport { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! A real HTTP server on a real UNIX socket, so tests exercise the bytes
+    //! this client puts on the wire rather than a stub that could agree with a
+    //! wrong client. Until `andromedad` serves `/v2` on its socket (T04-2/T04-3)
+    //! the routes are local test handlers that answer with the documented
+    //! shapes and headers.
+
+    use std::path::PathBuf;
+
+    use axum::Router;
+    use tempfile::TempDir;
+
+    pub(crate) struct SocketServer {
+        pub(crate) path: PathBuf,
+        _dir: TempDir,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl SocketServer {
+        pub(crate) fn spawn(router: Router) -> Self {
+            let dir = TempDir::new().expect("socket dir");
+            let path = dir.path().join("andromedad.sock");
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let listener = runtime
+                .block_on(async { tokio::net::UnixListener::bind(&path).expect("bind socket") });
+            runtime.spawn(async move {
+                axum::serve(listener, router).await.expect("serve");
+            });
+            Self {
+                path,
+                _dir: dir,
+                _runtime: runtime,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::{delete, get, post, put};
+    use serde_json::json;
+
+    use super::testing::SocketServer;
+    use super::*;
+
+    fn v2(status: StatusCode, body: Value) -> impl IntoResponse {
+        (
+            status,
+            [(
+                header::HeaderName::from_static("x-andromeda-api-version"),
+                "2",
+            )],
+            axum::Json(body),
+        )
+    }
+
+    /// Echoes what arrived, so tests can assert on the request bytes.
+    async fn echo(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
+        let seen: serde_json::Map<String, Value> = headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    Value::String(value.to_str().unwrap_or("").to_owned()),
+                )
+            })
+            .collect();
+        v2(
+            StatusCode::OK,
+            json!({"headers": seen, "body": String::from_utf8_lossy(&body)}),
+        )
+    }
+
+    fn router() -> Router {
+        Router::new()
+            .route(
+                "/v2/whoami",
+                get(|| async { v2(StatusCode::OK, json!({"principal":"operator","uid":0,"listener":"control"})) }),
+            )
+            .route("/v2/echo", post(echo))
+            .route("/v2/secrets/{name}", put(echo).delete(echo))
+            .route(
+                "/v2/forbidden",
+                get(|| async {
+                    v2(
+                        StatusCode::FORBIDDEN,
+                        json!({"error":"forbidden","message":"needs operator","details":{"required":["operator"]}}),
+                    )
+                }),
+            )
+            .route("/v2/old", get(|| async { axum::Json(json!({"ok": true})) }))
+            .route(
+                "/v2/not-json",
+                get(|| async {
+                    (
+                        [(header::HeaderName::from_static("x-andromeda-api-version"), "2")],
+                        "<html>\x1b[2J oops</html>",
+                    )
+                }),
+            )
+            .route(
+                "/v2/gone",
+                delete(|| async {
+                    (
+                        StatusCode::NO_CONTENT,
+                        [(header::HeaderName::from_static("x-andromeda-api-version"), "2")],
+                    )
+                }),
+            )
+    }
+
+    #[test]
+    fn requests_travel_over_the_socket_without_credentials() {
+        let server = SocketServer::spawn(router());
+        let client = Client::unix(&server.path);
+        let whoami = client
+            .send(Method::Get, "/v2/whoami", None)
+            .expect("whoami");
+        assert_eq!(whoami["principal"], "operator");
+
+        let echoed = client
+            .send(
+                Method::Post,
+                "/v2/echo",
+                Some(&json!({"decision": "approve"})),
+            )
+            .expect("post");
+        let headers = &echoed["headers"];
+        assert_eq!(headers["host"], "localhost");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["connection"], "close");
+        assert!(
+            headers["user-agent"]
+                .as_str()
+                .unwrap()
+                .starts_with("andromeda-cli/")
+        );
+        assert!(
+            headers.get("authorization").is_none(),
+            "no token on the socket: {headers}"
+        );
+        assert_eq!(echoed["body"], "{\"decision\":\"approve\"}");
+    }
+
+    #[test]
+    fn put_and_delete_are_supported() {
+        let server = SocketServer::spawn(router());
+        let client = Client::unix(&server.path);
+        let put = client
+            .send(
+                Method::Put,
+                "/v2/secrets/openai_api_key",
+                Some(&json!({"source": "tty"})),
+            )
+            .expect("put");
+        assert_eq!(put["body"], "{\"source\":\"tty\"}");
+        let deleted = client
+            .send(Method::Delete, "/v2/secrets/openai_api_key", None)
+            .expect("delete");
+        assert!(deleted["headers"].get("content-length").is_none());
+        assert_eq!(
+            client.send(Method::Delete, "/v2/gone", None).expect("204"),
+            Value::Null
+        );
+    }
+
+    /// Serves one canned response on a fresh socket and returns its path.
+    pub(super) fn canned(response: &'static [u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("canned.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(response);
+            }
+        });
+        (dir, path)
+    }
+
+    #[test]
+    fn chunked_responses_are_decoded() {
+        let (_dir, path) = canned(
+            b"HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n",
+        );
+        let client = Client::unix(&path);
+        assert_eq!(
+            client.send(Method::Get, "/v2/stream", None).unwrap(),
+            json!({"a": 1})
+        );
+    }
+
+    #[test]
+    fn errors_carry_the_wire_code_message_and_details() {
+        let server = SocketServer::spawn(router());
+        let client = Client::unix(&server.path);
+        let error = client
+            .send(Method::Get, "/v2/forbidden?x=1", None)
+            .unwrap_err();
+        assert_eq!(error.status(), Some(403));
+        assert_eq!(error.code(), Some("forbidden"));
+        let ClientError::Http(failure) = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            failure.details.as_ref().unwrap()["required"],
+            json!(["operator"])
+        );
+        assert_eq!(
+            failure.request, "GET /v2/forbidden",
+            "the query is not echoed"
+        );
+        assert!(error.to_string().contains("needs operator"));
+    }
+
+    #[test]
+    fn a_v2_response_without_the_version_header_is_a_mismatch() {
+        let server = SocketServer::spawn(router());
+        let client = Client::unix(&server.path);
+        let error = client.send(Method::Get, "/v2/old", None).unwrap_err();
+        assert!(
+            matches!(error, ClientError::VersionMismatch { found: None, .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("do not match"));
+    }
+
+    #[test]
+    fn a_non_json_body_is_reported_escaped_and_truncated() {
+        let server = SocketServer::spawn(router());
+        let client = Client::unix(&server.path);
+        let error = client.send(Method::Get, "/v2/not-json", None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("not JSON"), "{message}");
+        assert!(
+            !message.contains('\x1b'),
+            "terminal escapes are escaped: {message:?}"
+        );
+        assert!(message.contains("\\u{1b}"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_socket_and_a_dead_socket_are_told_apart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = Client::unix(dir.path().join("absent.sock"));
+        let error = missing.send(Method::Get, "/v2/health", None).unwrap_err();
+        assert!(
+            matches!(error, ClientError::SocketMissing { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_unreachable());
+        assert!(error.to_string().contains("andromeda doctor"));
+
+        // A socket file with no listener: bind, then drop the listener.
+        let stale = dir.path().join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let error = Client::unix(&stale)
+            .send(Method::Get, "/v2/health", None)
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::NotListening { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_unreachable());
+    }
+
+    #[test]
+    fn hostile_paths_are_refused_before_connecting() {
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let error = client
+            .send(Method::Get, "/v2/x HTTP/1.1\r\nHost: evil", None)
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Request(_)), "{error:?}");
+    }
+
+    #[test]
+    fn the_token_never_appears_in_debug_output() {
+        let client = Client::tcp(
+            "127.0.0.1".into(),
+            7777,
+            "127.0.0.1:7777".into(),
+            "secret-token-value".into(),
+        );
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("secret-token-value"), "{rendered}");
+        assert_eq!(client.target(), "http://127.0.0.1:7777");
+    }
+
+    #[test]
+    fn the_default_socket_is_the_layout_default() {
+        assert!(default_socket().ends_with("andromedad.sock"));
+    }
+}
