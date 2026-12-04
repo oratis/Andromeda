@@ -2,8 +2,7 @@
 
 This directory holds Andromeda's Architecture Decision Records. An ADR captures a
 single material design decision, the context that forced it, and the
-consequences the project accepts as a result. The practice is being established;
-this directory currently contains only the template.
+consequences the project accepts as a result.
 
 ## When to write one
 
@@ -32,3 +31,4 @@ required content of an ADR.
 | ADR | Title | Status |
 |---|---|---|
 | [0000](./0000-template.md) | Template (not a decision) | — |
+| [0001](./0001-archive-v0.1-desktop.md) | Archive the v0.1 desktop line | Accepted |
