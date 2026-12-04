@@ -37,18 +37,18 @@
 
 | 现有内容 | 位置 | v0.2 处理 |
 |---|---|---|
-| 隐私规则：不采集序列号与稳定设备标识 | [`lib.rs`](../../../crates/andromeda-hardware/src/lib.rs) 3–5 行 | **保留**，扩展为 §4.12 的隐私规则 |
-| 按 `cfg(target_os)` 分派的 `probe_host` | [`probe/mod.rs`](../../../crates/andromeda-hardware/src/probe/mod.rs) 35–44 行 | **演进**为 `EnvProbe` trait（§4.11） |
+| 隐私规则：不采集序列号与稳定设备标识 | [`lib.rs`](../../../crates/andromeda-env/src/lib.rs) 3–5 行 | **保留**，扩展为 §4.12 的隐私规则 |
+| 按 `cfg(target_os)` 分派的 `probe_host` | [`probe/mod.rs`](../../../crates/andromeda-env/src/probe/mod.rs) 35–44 行 | **演进**为 `EnvProbe` trait（§4.11） |
 | `logical_cores` 用 `available_parallelism` | `probe/mod.rs` 46–48 行 | **保留**为交叉校验项 |
-| 读 DMI 的 `sys_vendor`、`product_name`、`board_name`、`bios_version` | [`probe/linux.rs`](../../../crates/andromeda-hardware/src/probe/linux.rs) 28–31 行 | **搬**：`sys_vendor`、`product_name`、`bios_vendor`（新增）用于判断 VM；`board_name`、`bios_version` 弃用 |
+| 读 DMI 的 `sys_vendor`、`product_name`、`board_name`、`bios_version` | [`probe/linux.rs`](../../../crates/andromeda-env/src/probe/linux.rs) 28–31 行 | **搬**：`sys_vendor`、`product_name`、`bios_vendor`（新增）用于判断 VM；`board_name`、`bios_version` 弃用 |
 | 内存取 `/proc/meminfo` 的 `MemTotal` | `probe/linux.rs` 61–66 行 | **修正**：容器里读到的是宿主内存而不是 cgroup 限额（[01 §5](../01-design-and-tech-review.md) T4）。改为 cgroup 链上限与 `MemTotal` 取小（§4.3.2） |
 | `/dev/kvm` 是否存在 | `probe/linux.rs` 45 行 | **保留**，只表示“存在”，不表示“可用” |
 | UEFI、Secure Boot、TPM 2.0 | `probe/linux.rs` 42–44、68–88 行 | **弃用**：HCM 认证专用，与姿态无关 |
-| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-hardware/src/probe/sysfs.rs) 35–118 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
+| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-env/src/probe/sysfs.rs) 35–118 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
 | 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–21 行 | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
 | 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 125–266 行 | **复用**为本模块的夹具测试（§6） |
-| macOS 主机探测（`sysctl`） | [`probe/macos.rs`](../../../crates/andromeda-hardware/src/probe/macos.rs) 50–60 行 | **弃用**：v0.2 不在 macOS 主机上直接运行 userland（[03 §3.3](../03-platforms-and-packaging.md)）；macOS guest 是 Linux |
-| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-hardware/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`model.rs`](../../../crates/andromeda-hardware/src/model.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
+| macOS 主机探测（`sysctl`） | [`probe/macos.rs`](../../../crates/andromeda-env/src/probe/macos.rs) 50–60 行 | **弃用**：v0.2 不在 macOS 主机上直接运行 userland（[03 §3.3](../03-platforms-and-packaging.md)）；macOS guest 是 Linux |
+| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`model.rs`](../../../crates/andromeda-env/src/report.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
 | `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `model.rs` 69–104 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
 
 ## 4. 设计
