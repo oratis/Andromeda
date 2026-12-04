@@ -8,12 +8,10 @@ use crate::HardwareReport;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod other;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod sysfs;
-#[cfg(target_os = "windows")]
-mod windows;
 
 #[derive(Debug, Error)]
 pub enum ProbeError {
@@ -37,9 +35,7 @@ pub fn probe_host() -> Result<HardwareReport, ProbeError> {
     return linux::probe();
     #[cfg(target_os = "macos")]
     return macos::probe();
-    #[cfg(target_os = "windows")]
-    return windows::probe();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return other::probe();
 }
 

@@ -34,9 +34,9 @@ The tag push triggers the workflow, which:
 
 1. **preflight** — validates the tag format and version match, runs the full
    test suite.
-2. **cli** — builds `andromeda` for `x86_64-unknown-linux-gnu`,
-   `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc`; packages
-   `andromeda-<tag>-<target>.tar.gz` (`.zip` on Windows) with `.sha256`.
+2. **cli** — builds `andromeda` for `x86_64-unknown-linux-gnu` and
+   `aarch64-apple-darwin`. Each target produces
+   `andromeda-<tag>-<target>.tar.gz` with its `.sha256`.
 3. **publish** — verifies all checksums, writes `SHA256SUMS`, and creates the
    pre-release with `gh release create --prerelease --verify-tag`.
 ## Verify a published beta

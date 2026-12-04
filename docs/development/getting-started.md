@@ -4,7 +4,7 @@
 
 - Rust 1.85 或更新版本；
 - Git；
-- Linux、macOS 或 Windows。
+- Linux 或 macOS。
 
 仓库通过 `rust-toolchain.toml` 固定最低工具链，CI 在三种宿主系统运行测试和硬件探测。
 
