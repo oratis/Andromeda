@@ -86,14 +86,11 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<(ResponseHead, usize), String> {
 
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
+    let status = parse_status_line(status_line)
         .ok_or_else(|| format!("the daemon sent an unparsable status line {status_line:?}"))?;
 
     let mut headers = Vec::new();
-    let mut content_length = None;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -102,7 +99,20 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<(ResponseHead, usize), String> {
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim().to_owned();
         if name == "content-length" {
-            content_length = value.parse::<usize>().ok();
+            // RFC 9112 §6.3: an invalid or conflicting length is an error.
+            for part in value.split(',') {
+                let part = part.trim();
+                let length = Some(part)
+                    .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        format!("the daemon sent an invalid Content-Length {value:?}")
+                    })?;
+                if content_length.is_some_and(|known| known != length) {
+                    return Err("the daemon sent conflicting Content-Length values".to_owned());
+                }
+                content_length = Some(length);
+            }
         } else if name == "transfer-encoding" {
             chunked = value
                 .to_ascii_lowercase()
@@ -120,6 +130,22 @@ pub(crate) fn parse_head(raw: &[u8]) -> Result<(ResponseHead, usize), String> {
         },
         separator + 4,
     ))
+}
+
+/// `HTTP/1.x NNN reason`, with a three-digit status in 100..=599.
+fn parse_status_line(line: &str) -> Option<u16> {
+    let rest = line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| line.strip_prefix("HTTP/1.0 "))?;
+    let code = rest.get(..3)?;
+    if !code.bytes().all(|byte| byte.is_ascii_digit())
+        || rest.len() > 3 && !rest[3..].starts_with(' ')
+    {
+        return None;
+    }
+    code.parse::<u16>()
+        .ok()
+        .filter(|status| (100..=599).contains(status))
 }
 
 /// Parses a complete HTTP/1.1 response read until EOF.
@@ -295,6 +321,40 @@ mod tests {
             parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nabc")
                 .expect_err("mid-chunk");
         assert!(error.contains("mid-chunk"), "{error}");
+    }
+
+    /// Review of #111: only real HTTP/1.x status lines and lengths pass.
+    #[test]
+    fn status_lines_and_lengths_are_parsed_strictly() {
+        for bad in [
+            &b"SSH-2.0 200 hi\r\n\r\n"[..],
+            b"HTTP/1.1 0 Zero\r\n\r\n",
+            b"HTTP/1.1 20 Short\r\n\r\n",
+            b"HTTP/1.1 2000 Long\r\n\r\n",
+            b"HTTP/1.1 600 Out\r\n\r\n",
+            b"HTTP/2 200 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2, 3\r\n\r\nabc",
+        ] {
+            assert!(
+                parse_response(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        for good in [
+            &b"HTTP/1.1 204 No Content\r\n\r\n"[..],
+            b"HTTP/1.0 200\r\nContent-Length: 2, 2\r\n\r\nok",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(
+                parse_response(good).is_ok(),
+                "{}",
+                String::from_utf8_lossy(good)
+            );
+        }
     }
 
     #[test]

@@ -124,6 +124,10 @@ Connection: close
 请求描述里不回显查询串；响应体不是 JSON 时只引用前 200 字节并转义控制字符；超过 64 MiB 的响应报错而不是截断。
 找不到 socket 与 socket 无人监听是两个不同的错误，都按“连不上”（退出码 3）处理。
 
+现状（T10-1 评审后的修正，随 T10-2 合入）：状态行必须是 `HTTP/1.0` 或 `HTTP/1.1` 加 100–599 的三位状态码；`Content-Length` 无法解析或多个值互相冲突时报错（RFC 9112 §6.3）；
+单个 chunk 不得超过 64 MiB，chunk 数据后必须是 CRLF；`Tcp` 传输只接受回环主机，令牌只能是可见 ASCII；缺省 socket 不再有相对路径的兜底；
+`exchange` 的读超时是整个响应的截止时间（逐次 `read` 仍不超过 30 秒），一点一点吐字节的对端拖不住 CLI。路径段里的名字须经 `percent_encode`，否则 `?` 会变成查询串。
+
 现状（T10-2，[`client/stream.rs`](../../../crates/andromeda-cli/src/client/stream.rs)）：`long_poll` 自己在查询串末尾加 `wait_seconds = min(wait, 25)`，读超时为该值加 5 秒；
 `stream` 逐块解 chunked、逐行产出 JSON，空行跳过，单行上限 8 MiB；120 秒无数据报超时；chunked 体在结束块之前断开报“流被中断”（不是正常结束），
 之后迭代器不再产出；非 2xx 在读任何一行之前整体读完并按普通错误报告。
@@ -793,7 +797,7 @@ CLI 没有配置文件。影响它的只有 §4.4 的全局参数与 [00 §6](./
 | 类别 | 内容 |
 |---|---|
 | 传输 | 对真实的 `andromedad` 路由与真实 UNIX socket：四种方法、chunked、长轮询、流式、版本头不符、连接被拒、socket 不存在 |
-| 传输（保留） | `taskd.rs` 现有 16 个测试随代码迁入 `client/`，TCP 模式行为不变 |
+| 传输（保留） | `taskd.rs` 的 4 条解析器测试迁入 `client/http.rs`，其余 taskd 测试留在原处、改走共享客户端的 TCP 传输。TCP 模式的变化：连接超时由 10 秒改为 5 秒，传输类错误文案改为共享客户端的措辞（令牌相关的文案不变） |
 | 解析 | 每条命令的参数解析正反例；被移除的命令给出归档提示 |
 | Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份，存 `tests/golden/<命令>.<语言>.txt`；非 TTY、宽度固定为 100 列、时钟与 ID 固定 |
 | Golden（JSON） | `--json` 输出逐字节等于守护进程的响应体（证明 CLI 没有改写） |

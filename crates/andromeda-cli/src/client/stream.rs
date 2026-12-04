@@ -226,7 +226,7 @@ impl<R: Read> Read for BodyReader<R> {
 
 /// One JSON value per NDJSON line, as the lines arrive.
 pub(crate) struct NdjsonStream {
-    lines: BufReader<BodyReader<Box<dyn Read + Send>>>,
+    lines: BufReader<BodyReader<super::Stream>>,
     target: String,
     finished: bool,
 }

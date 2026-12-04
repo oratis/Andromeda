@@ -16,7 +16,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use andromeda_core::paths::{InstallLayout, Paths, install_layout};
 use serde_json::Value;
@@ -34,13 +34,17 @@ const API_VERSION_HEADER: &str = "x-andromeda-api-version";
 
 /// The control socket: `--socket`, else `ANDROMEDA_SOCKET` (both handled by
 /// clap), else the platform layout's default. There is never a fallback to
-/// TCP.
+/// TCP, nor to a relative path (which could name a socket an agent planted in
+/// the working directory).
+///
+/// # Panics
+/// Never in practice: the Linux and FreeBSD layouts need no configuration
+/// (`the_default_socket_is_the_layout_default`).
 pub(crate) fn default_socket() -> PathBuf {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
-    Paths::for_layout(&layout).map_or_else(
-        |_| PathBuf::from("andromedad.sock"),
-        |paths| paths.control_socket(),
-    )
+    Paths::for_layout(&layout)
+        .expect("the Linux and FreeBSD layouts need no configuration")
+        .control_socket()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,12 +100,20 @@ pub(crate) struct Client {
     transport: Transport,
 }
 
-enum Stream {
+/// An open connection.
+pub(crate) enum Stream {
     Unix(UnixStream),
     Tcp(TcpStream),
 }
 
 impl Stream {
+    pub(crate) fn set_read_timeout(&self, read: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(stream) => stream.set_read_timeout(read),
+            Self::Tcp(stream) => stream.set_read_timeout(read),
+        }
+    }
+
     fn set_timeouts(&self, read: Option<Duration>, write: Duration) -> std::io::Result<()> {
         match self {
             Self::Unix(stream) => {
@@ -148,15 +160,42 @@ impl Client {
         }
     }
 
-    pub(crate) fn tcp(host: String, port: u16, authority: String, token: String) -> Self {
-        Self {
+    /// The v0.1 TCP transport. The bearer token may only travel to a
+    /// loopback host and may not contain bytes that could add a header.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Request`] for a host that is not `localhost`
+    /// or a loopback IP, or a token with bytes outside visible ASCII.
+    pub(crate) fn tcp(
+        host: String,
+        port: u16,
+        authority: String,
+        token: String,
+    ) -> Result<Self, ClientError> {
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback());
+        if !loopback {
+            return Err(ClientError::Request(format!(
+                "refusing to send the bearer token to {host}: it is not a loopback address"
+            )));
+        }
+        if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            return Err(ClientError::Request(
+                "the token file holds bytes that cannot go into an HTTP header".to_owned(),
+            ));
+        }
+        Ok(Self {
             transport: Transport::Tcp {
                 host,
                 port,
                 authority,
                 token,
             },
-        }
+        })
     }
 
     /// What the client talks to, for banners and messages: the socket path or
@@ -186,7 +225,9 @@ impl Client {
     }
 
     /// Sends one request and returns the raw response, checking only the
-    /// transport and the API version. `read_timeout = None` waits forever.
+    /// transport and the API version. The whole response must arrive within
+    /// `deadline` (a peer that trickles one byte at a time cannot hold the
+    /// CLI longer); `None` waits as long as data keeps coming.
     ///
     /// # Errors
     /// As [`Client::send`], except that a non-2xx status is not an error.
@@ -195,20 +236,40 @@ impl Client {
         method: Method,
         path: &str,
         body: Option<&Value>,
-        read_timeout: Option<Duration>,
+        deadline: Option<Duration>,
     ) -> Result<HttpResponse, ClientError> {
-        let mut stream = self.open_request(method, path, body, read_timeout)?;
+        let started = Instant::now();
+        let mut stream =
+            self.open_request(method, path, body, deadline.map(|d| d.min(IO_TIMEOUT)))?;
         let mut raw = Vec::new();
-        (&mut stream)
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|source| self.io_error("read the response from", source))?;
-        if raw.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(ClientError::Response(format!(
-                "the response from {} exceeds {} MiB; narrow the query",
-                self.target(),
-                MAX_RESPONSE_BYTES / (1024 * 1024)
-            )));
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(ClientError::Timeout {
+                        target: self.target(),
+                        action: "receive the whole response from",
+                    });
+                }
+                // macOS answers EINVAL once the peer has closed; the
+                // previous (longer) timeout then simply stays in force.
+                let _ = stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)));
+            }
+            let read = stream
+                .read(&mut buffer)
+                .map_err(|source| self.io_error("read the response from", source))?;
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buffer[..read]);
+            if raw.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err(ClientError::Response(format!(
+                    "the response from {} exceeds {} MiB; narrow the query",
+                    self.target(),
+                    MAX_RESPONSE_BYTES / (1024 * 1024)
+                )));
+            }
         }
         let response = parse_response(&raw).map_err(ClientError::Response)?;
         self.check_version(path, response.header(API_VERSION_HEADER))?;
@@ -223,7 +284,7 @@ impl Client {
         path: &str,
         body: Option<&Value>,
         read_timeout: Option<Duration>,
-    ) -> Result<Box<dyn std::io::Read + Send>, ClientError> {
+    ) -> Result<Stream, ClientError> {
         validate_path(path).map_err(ClientError::Request)?;
         let body = body.map(serde_json::to_vec).transpose().map_err(|error| {
             ClientError::Request(format!("could not encode the request body: {error}"))
@@ -258,7 +319,7 @@ impl Client {
             })
             .and_then(|()| stream.flush())
             .map_err(|source| self.io_error("send the request to", source))?;
-        Ok(Box::new(stream))
+        Ok(stream)
     }
 
     pub(crate) fn check_version(&self, path: &str, found: Option<&str>) -> Result<(), ClientError> {
@@ -856,7 +917,8 @@ mod tests {
             7777,
             "127.0.0.1:7777".into(),
             "secret-token-value".into(),
-        );
+        )
+        .unwrap();
         let rendered = format!("{client:?}");
         assert!(!rendered.contains("secret-token-value"), "{rendered}");
         assert_eq!(client.target(), "http://127.0.0.1:7777");
@@ -865,5 +927,105 @@ mod tests {
     #[test]
     fn the_default_socket_is_the_layout_default() {
         assert!(default_socket().ends_with("andromedad.sock"));
+    }
+
+    /// Review of #111: oversized responses are an error, not a truncation.
+    #[test]
+    fn a_response_over_64_mib_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("big.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\n\r\n");
+                let chunk = vec![b' '; 1024 * 1024];
+                for _ in 0..=64 {
+                    if stream.write_all(&chunk).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let error = Client::unix(&path)
+            .send(Method::Get, "/v2/audit", None)
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds 64 MiB"), "{error}");
+    }
+
+    /// Review of #111: a peer that trickles bytes cannot hold the CLI past
+    /// the overall deadline, even though every single read succeeds.
+    #[test]
+    fn a_trickling_peer_hits_the_overall_deadline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("slow.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                for byte in b"HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\n" {
+                    if stream.write_all(&[*byte]).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let started = Instant::now();
+        let error = Client::unix(&path)
+            .exchange(Method::Get, "/v2/x", None, Some(Duration::from_millis(400)))
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Timeout { .. }), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn error_excerpts_are_capped_at_200_bytes() {
+        let long = "x".repeat(500);
+        assert_eq!(printable_prefix(long.as_bytes()).len(), 200);
+        assert_eq!(printable_prefix(b"\x1b[0m"), "\\u{1b}[0m");
+    }
+
+    #[test]
+    fn the_tcp_transport_only_carries_a_token_to_loopback() {
+        for host in ["example.com", "10.0.0.1", "[::2]"] {
+            assert!(
+                Client::tcp(
+                    host.into(),
+                    7777,
+                    format!("{host}:7777"),
+                    "t0ken-value".into()
+                )
+                .is_err(),
+                "{host}"
+            );
+        }
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(
+                Client::tcp(
+                    host.into(),
+                    7777,
+                    format!("{host}:7777"),
+                    "t0ken-value".into()
+                )
+                .is_ok(),
+                "{host}"
+            );
+        }
+        assert!(
+            Client::tcp(
+                "127.0.0.1".into(),
+                7777,
+                "127.0.0.1:7777".into(),
+                "t\r\nX-Evil: 1".into()
+            )
+            .is_err()
+        );
     }
 }
