@@ -30,6 +30,7 @@ if not uses:
 image = Path("images/linux/Containerfile")
 if image.exists():
     tags = re.findall(r"^FROM\s+(?:--platform=\S+\s+)?(?:docker.io/library/)?rust:([^\s@]+)", image.read_text(), re.I | re.M)
-    if not tags or any(tag.split("-")[0] != rust for tag in tags):
+    # The M0 measurement image builds Node and LISA only. Validate every Rust stage when present.
+    if any(tag.split("-")[0] != rust for tag in tags):
         raise SystemExit(f"{image}: expected Rust builder tag {rust}, found {tags}")
 PY
