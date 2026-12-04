@@ -60,7 +60,6 @@ fn checked_grant_and_resource_wire() {
         json!({"type":"exec","programs":"any","cwd_roots":["/../"],"network":"none"}),
         json!({"type":"model","provider":"local","models":["abc*x"]}),
         json!({"type":"package","manager":"apt","names":["git"]}),
-        json!({"type":"package","manager":"apt","names":["git"],"operations":["install"]}),
     ] {
         assert!(
             serde_json::from_value::<Resource>(bad.clone()).is_err(),
@@ -262,4 +261,95 @@ fn execution_and_extra_write_roots_require_separate_coverage_units() {
     assert_eq!(files.covers(&units[1]), Coverage::Covered);
     assert_ne!(files.covers(&units[2]), Coverage::Covered);
     assert_eq!(exec.covers(&units[2]), Coverage::NotApplicable);
+}
+
+#[test]
+fn package_coverage_requires_manager_every_name_and_operation() {
+    let g = grant(
+        json!({"type":"package","manager":"apt","names":["git","make"],"operations":["install","upgrade"]}),
+    );
+    let request = |manager, operation, packages: Vec<&str>| {
+        action(
+            json!({"kind":"package_change","manager":manager,"operation":operation,"packages":packages}),
+        )
+    };
+    let install = request("apt", "install", vec!["git", "make"]);
+    assert_eq!(g.covers(&install), Coverage::Covered);
+    assert_eq!(
+        g.covers(&request("apt", "upgrade", vec!["make"])),
+        Coverage::Covered
+    );
+    for denied in [
+        request("apt", "remove", vec!["git"]),
+        request("apt", "install", vec!["git", "other"]),
+        request("apt", "install", vec!["Git"]),
+        request("npm", "install", vec!["git"]),
+    ] {
+        assert_ne!(g.covers(&denied), Coverage::Covered);
+    }
+
+    let wildcard =
+        grant(json!({"type":"package","manager":"apt","names":["*"],"operations":["install"]}));
+    assert_eq!(wildcard.covers(&install), Coverage::Covered);
+    assert_ne!(
+        wildcard.covers(&request("apt", "remove", vec!["git"])),
+        Coverage::Covered
+    );
+
+    let resource =
+        json!({"type":"package","manager":"other","names":["*"],"operations":["remove"]});
+    let req = request("other", "remove", vec!["git"]);
+    for (source, allowed) in [
+        (json!({"from":"operator"}), true),
+        (json!({"from":"generation","generation":7}), false),
+        (json!({"from":"approval","approval":UUID}), false),
+    ] {
+        let mut value = wire(resource.clone());
+        value["source"] = source;
+        let g: Grant = serde_json::from_value(value).unwrap();
+        assert_eq!(g.covers(&req) == Coverage::Covered, allowed);
+    }
+}
+
+#[test]
+fn package_scope_rejects_ambiguous_inputs_and_canonicalizes_operation_order() {
+    let resource =
+        |ops: Value| json!({"type":"package","manager":"apt","names":["git"],"operations":ops});
+    let a: Grant =
+        serde_json::from_value(wire(resource(json!(["upgrade", "install", "remove"])))).unwrap();
+    let b: Grant =
+        serde_json::from_value(wire(resource(json!(["remove", "upgrade", "install"])))).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(
+        serde_json::to_vec(&a).unwrap(),
+        serde_json::to_vec(&b).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&a.resource).unwrap()["operations"],
+        json!(["install", "remove", "upgrade"])
+    );
+    for bad in [
+        Value::Null,
+        json!("install"),
+        json!([]),
+        json!(["install", "install"]),
+        json!(["uninstall"]),
+        json!(["Install"]),
+        json!([{"install":null}]),
+    ] {
+        assert!(
+            serde_json::from_value::<Resource>(resource(bad.clone())).is_err(),
+            "{bad}"
+        );
+    }
+    for names in [
+        json!([]),
+        json!(["git", "*"]),
+        json!(["git*"]),
+        json!(["bad/name???"]),
+    ] {
+        let mut value = resource(json!(["install"]));
+        value["names"] = names;
+        assert!(serde_json::from_value::<Resource>(value).is_err());
+    }
 }

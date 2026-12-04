@@ -206,7 +206,7 @@ pub(crate) fn check_host(host: &str) -> Result<(), InvalidAction> {
     Ok(())
 }
 
-fn valid_package(name: &str) -> bool {
+pub(crate) fn valid_package(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() <= 128
         && bytes

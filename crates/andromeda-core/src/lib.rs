@@ -26,7 +26,7 @@ pub use capability_signing::{
 pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
 pub use grant::{
     ConfirmationPolicy, Coverage, Grant, GrantSource, HostPattern, InvalidHostPattern,
-    ProgramSelector, Resource,
+    PackageOperations, ProgramSelector, Resource,
 };
 pub use ids::{
     ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,

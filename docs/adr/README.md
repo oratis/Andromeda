@@ -42,3 +42,4 @@ required content of an ADR.
 | [0009](./0009-posix-userland.md) | Deliver the Unix edition as a portable userland | Accepted |
 | [0010](./0010-android-apk.md) | Deliver the Android edition as a standalone APK | Accepted |
 | [0011](./0011-macos-linux-guest.md) | Host the Linux edition in a macOS virtual machine | Accepted |
+| [0012](./0012-package-operation-scope.md) | Bind package grant signatures to permitted operations | Accepted |

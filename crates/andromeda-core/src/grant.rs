@@ -1,6 +1,7 @@
 //! Network selectors for v2 grants.
 
 use std::{
+    collections::BTreeSet,
     net::IpAddr,
     path::{Path, PathBuf},
 };
@@ -10,11 +11,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
-use crate::action::{check_argv, check_host, check_path};
+use crate::action::{check_argv, check_host, check_path, valid_package};
 use crate::{
     Action, ApprovalId, Budget, CapabilityId, CapabilitySignature, FileAccess, GenerationId,
-    HarnessKind, NetworkNeed, Principal, ProviderId, Ring, SecretName, SessionId,
-    normalized_absolute,
+    HarnessKind, NetworkNeed, PackageManager, PackageOp, Principal, ProviderId, Ring, SecretName,
+    SessionId, normalized_absolute,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +280,52 @@ fn empty_source<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
     Empty::deserialize(d).map(|_| ())
 }
 
+/// A nonempty set in stable wire order (install, remove, upgrade).
+/// Reject duplicates on input so a malformed grant cannot silently change shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<PackageOp>")]
+pub struct PackageOperations(BTreeSet<PackageOp>);
+
+impl TryFrom<Vec<PackageOp>> for PackageOperations {
+    type Error = &'static str;
+
+    fn try_from(operations: Vec<PackageOp>) -> Result<Self, Self::Error> {
+        if operations.is_empty() {
+            return Err("package operations must be nonempty");
+        }
+        let mut set = BTreeSet::new();
+        for operation in operations {
+            if !set.insert(operation) {
+                return Err("duplicate package operation");
+            }
+        }
+        Ok(Self(set))
+    }
+}
+
+impl PackageOperations {
+    #[must_use]
+    pub fn contains(&self, operation: PackageOp) -> bool {
+        self.0.contains(&operation)
+    }
+}
+
+fn valid_package_names(names: &[String]) -> bool {
+    matches!(names, [name] if name == "*")
+        || (!names.is_empty() && names.iter().all(|name| valid_package(name)))
+}
+
+fn package_names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(d)?;
+    if valid_package_names(&names) {
+        Ok(names)
+    } else {
+        Err(de::Error::custom(
+            "expected package names or a single wildcard",
+        ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Resource {
@@ -308,6 +355,12 @@ pub enum Resource {
     },
     SystemSetting {
         key: String,
+    },
+    Package {
+        manager: PackageManager,
+        #[serde(deserialize_with = "package_names")]
+        names: Vec<String>,
+        operations: PackageOperations,
     },
     Harness {
         max_ring: Ring,
@@ -386,6 +439,37 @@ pub enum Coverage {
     Insufficient { reason: &'static str },
 }
 
+impl Coverage {
+    fn from_scope(covered: bool) -> Self {
+        if covered {
+            Self::Covered
+        } else {
+            Self::Insufficient {
+                reason: "outside_resource_scope",
+            }
+        }
+    }
+}
+
+fn file_coverage(root: &Path, access: FileAccess, action: &Action) -> Coverage {
+    let covered = match action {
+        Action::Inspect { path }
+        | Action::ReadFile { path }
+        | Action::ParseUntrustedContent { path } => {
+            access.permits(FileAccess::Read) && under(root, path)
+        }
+        Action::WriteFile { path }
+        | Action::CreateDirectory { path }
+        | Action::DeleteFile { path } => access.permits(FileAccess::Write) && under(root, path),
+        Action::MoveFile {
+            source,
+            destination,
+        } => access.permits(FileAccess::Write) && under(root, source) && under(root, destination),
+        _ => return Coverage::NotApplicable,
+    };
+    Coverage::from_scope(covered)
+}
+
 fn under(root: &Path, candidate: &Path) -> bool {
     check_path(root).is_ok()
         && normalized_absolute(root).is_some_and(|root| {
@@ -433,27 +517,7 @@ impl Grant {
             };
         }
         let covered = match (&self.resource, action) {
-            (
-                Resource::Files { root, access },
-                Action::Inspect { path }
-                | Action::ReadFile { path }
-                | Action::ParseUntrustedContent { path },
-            ) => access.permits(FileAccess::Read) && under(root, path),
-            (
-                Resource::Files { root, access },
-                Action::WriteFile { path }
-                | Action::CreateDirectory { path }
-                | Action::DeleteFile { path },
-            ) => access.permits(FileAccess::Write) && under(root, path),
-            (
-                Resource::Files { root, access },
-                Action::MoveFile {
-                    source,
-                    destination,
-                },
-            ) => {
-                access.permits(FileAccess::Write) && under(root, source) && under(root, destination)
-            }
+            (Resource::Files { root, access }, _) => return file_coverage(root, *access, action),
             (
                 Resource::Exec {
                     programs,
@@ -490,6 +554,25 @@ impl Grant {
                 key == target
             }
             (
+                Resource::Package {
+                    manager,
+                    names,
+                    operations,
+                },
+                Action::PackageChange {
+                    manager: requested,
+                    packages,
+                    operation,
+                },
+            ) => {
+                manager == requested
+                    && (*manager != PackageManager::Other || self.source == GrantSource::Operator)
+                    && operations.contains(*operation)
+                    && valid_package_names(names)
+                    && (matches!(names.as_slice(), [name] if name == "*")
+                        || packages.iter().all(|package| names.contains(package)))
+            }
+            (
                 Resource::Harness {
                     max_ring,
                     kinds,
@@ -519,12 +602,6 @@ impl Grant {
             }
             _ => return Coverage::NotApplicable,
         };
-        if covered {
-            Coverage::Covered
-        } else {
-            Coverage::Insufficient {
-                reason: "outside_resource_scope",
-            }
-        }
+        Coverage::from_scope(covered)
     }
 }

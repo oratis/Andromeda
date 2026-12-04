@@ -502,7 +502,7 @@ evaluate(rules, env, req, ctx):
 
 **`PackageChange`**：表示经执行器特权通道做的系统级软件包变更。项目内的依赖安装（如工作区里的 `npm install`）是带 `network = allowlist` 的 `Execute`，不是 `PackageChange`。
 
-- 需要 `Resource::Package` 覆盖**全部**包名（精确匹配，区分大小写；`["*"]` 表示任意），且操作在该条目的 `operations` 内；
+- 需要 `Resource::Package` 覆盖**全部**包名（精确匹配，区分大小写；`["*"]` 表示任意），且操作在同一授权签入的非空 `operations` 集合内。生成或批准授权时保留该操作范围（[ADR 0012](../../adr/0012-package-operation-scope.md)）；
 - 确认策略取条目的 `confirmation`，出厂为 `always`；`remove` 恒为 `always`（内置 `confirm`）；污点会话恒为 `always`；
 - `manager = other` 不被任何模板授予，只能由操作员直接授予；
 - 每次放行在授权上记 `uses + 1`。
