@@ -5,10 +5,12 @@
 //! behind separately attested isolation and broker interfaces.
 
 mod admission;
+pub mod chain;
 mod service;
 mod store;
 
 pub use admission::{AdmissionError, CapabilityAdmission};
+pub use chain::{ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 pub use service::{
     CreateTaskRequest, EvaluationReport, EvaluationRequest, GrantCapabilitiesRequest,
     MAX_PLAN_ACTIONS, MAX_TASK_CAPABILITIES, RecordOutcomeRequest, ServiceError,

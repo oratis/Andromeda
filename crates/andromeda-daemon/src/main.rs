@@ -14,6 +14,18 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "andromedad", about = "Andromeda durable task control plane")]
 struct Args {
+    /// v2 deployment configuration (T04 §4.2). Defaults to the platform path.
+    ///
+    /// Selects the v2 control plane. Until the v2 startup sequence lands
+    /// (T04-4) only `--check` is supported with it; without either flag the
+    /// v0.1 task API below starts as before. `ANDROMEDA_CONFIG` is honoured
+    /// from T04-4 on: until then setting it must not stop the v0.1 service.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Check the deployment configuration and the state volume, print the
+    /// result and exit without starting any service.
+    #[arg(long)]
+    check: bool,
     #[arg(long, env = "ANDROMEDA_LISTEN", default_value = "127.0.0.1:7777")]
     listen: SocketAddr,
     #[arg(long, env = "ANDROMEDA_STATE_DIR", default_value = DEV_STATE_DIR)]
@@ -71,12 +83,16 @@ struct Args {
 /// prints `Display` and walks the `source()` chain instead.
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    let args = Args::parse();
+    if args.check || args.config.is_some() {
+        return v2(&args);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    match run().await {
+    match run(args).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{error}");
@@ -90,8 +106,49 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+/// The v2 entry point. Startup failures go to stderr in the F07 §3.5 shape.
+fn v2(args: &Args) -> std::process::ExitCode {
+    use andromeda_daemon::startup::exit;
+    let layout = andromeda_core::install_layout()
+        // Development hosts without a system layout check against the Linux defaults.
+        .unwrap_or(andromeda_core::InstallLayout::LinuxFhs);
+    let config = match &args.config {
+        Some(path) => path.clone(),
+        None => match andromeda_core::Paths::for_layout(&layout) {
+            Ok(paths) => paths.config_file(),
+            Err(error) => {
+                eprintln!("andromedad: {error}");
+                return std::process::ExitCode::from(exit::CONFIG);
+            }
+        },
+    };
+    if !args.check {
+        eprintln!(
+            "andromedad: --config without --check is not supported by this build; the v2 \
+             startup sequence is not implemented yet (T04-4). Run `andromedad --check --config {}`, \
+             or start without --config for the v0.1 task API.",
+            config.display()
+        );
+        return std::process::ExitCode::from(exit::USAGE);
+    }
+    match andromeda_daemon::check::run(
+        &config,
+        andromeda_daemon::config::TrustedOwner::ROOT,
+        &layout,
+        Box::new(andromeda_daemon::accounts::FileAccountDb::system()),
+    ) {
+        Ok(report) => {
+            println!("{report}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("{failure}");
+            std::process::ExitCode::from(failure.exit_code)
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     andromeda_daemon::ensure_loopback_bind(args.listen, args.allow_non_loopback)?;
     if !args.listen.ip().to_canonical().is_loopback() {
         warn!(

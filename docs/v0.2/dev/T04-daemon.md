@@ -44,7 +44,7 @@ VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
 | wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 沿用为全部新端点的规范 |
 | 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
 | 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
-| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check` |
+| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check`；T04-1 已加入这两个参数，v0.1 参数在 T04-4 切换前保留（§4.2 现状） |
 
 crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。
 
@@ -78,6 +78,8 @@ andromedad（UID andromeda，非 root）
 ```toml
 schema = 1
 profile = "cli"                      # cli | gui
+
+[paths]                              # 形状同 T01 PathsConfig；全部可省略，省略取 install_layout()（T15 §5、T16 §5）
 home = "/var/lib/andromeda"
 runtime_dir = "/run/andromeda"
 
@@ -104,7 +106,7 @@ force_kind = ""                         # "" 或 "personal"；只能调严
 memory_limit_bytes = 0                  # 0 = 自动探测；探测不到限额的平台（如 FreeBSD 宿主）在此声明（T07、T15）
 
 [host_channel]
-kind = "none"                           # none | vsock | token
+kind = "none"                           # none | vsock | token；v0.2.0 只接受 none（vsock 为 T04-14，token 为 T04-15）
 vsock_port = 7790
 
 [supervisor]
@@ -136,6 +138,26 @@ change_ttl_seconds = 86400              # 变更类（F04）
 
 `andromedad --check` 只做配置与状态卷检查并打印结果，不启动服务，供镜像构建和 `andromeda doctor` 使用。
 状态卷不存在时 `--check` 以 0 退出并报告“首次启动将初始化”，因为镜像构建阶段本来就没有状态卷（T12）。
+
+**现状（T04-1）**：解析与校验在 [`config.rs`](../../../crates/andromeda-daemon/src/config.rs)，`--check` 在 [`check.rs`](../../../crates/andromeda-daemon/src/check.rs)，
+失败文案与退出码在 [`startup.rs`](../../../crates/andromeda-daemon/src/startup.rs)（F07 §3.5 的表逐行锁定）。
+每个键都带默认值，只写 `schema = 1` 的文件也合法；默认值一览见 [`tests/fixtures/andromedad.toml`](../../../crates/andromeda-daemon/tests/fixtures/andromedad.toml)。与上面示例的差别：
+
+- `[listen] control`、`viewer` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径；`viewer = ""` 关闭只读接口。
+- `[paths]` 的形状与 T01 `PathsConfig` 相同（`home`、`runtime_dir`、`workspace`、`workspace_aliases`、`bin_dir`、`lib_dir`、`cache_dir`），与 T15、T16 的配置一致；顶层不再有 `home`、`runtime_dir`。
+- `[storage] [sessions] [audit] [usage]` 按 T03 §5 带类型解析；`[secrets] [gateway]`（T05）与 `[executor]`（T06）先作为原始表保留，
+  由所属模块接入时用自己的 `deny_unknown_fields` 类型校验（T05 的类型在 #99）。其余未知段与未知键一律拒绝，错误按 F07 §3.5 写作 `<路径> line N: unknown field "foo" in [listen]`。
+- 语义校验：三个用户账户两两不同、两个组不同；账户名合法；控制口、只读口与特权助手的套接字路径绝对且**三者两两不同**；
+  网关与 v0.1 兼容口必须是端口非 0 的回环地址（IPv4 映射的 IPv6 地址按规范化后的地址判断与比较）；`force_kind` 只接受 `""` 与 `"personal"`；
+  `host_channel.kind` 只接受 `none`（令牌模式必须保证从不产生 `operator`，未实现前不能配置）；退避序列非空、为正、不递减；
+  除 `posture.memory_limit_bytes`（0 = 自动探测）与 `storage.group_commit_max_delay_ms`（0 = 不等待）外，各上限、有效期与保留期都必须为正（保留期为 0 等于放宽审计保留）。
+- 属主检查：文件本身必须属 root（测试可指定其他属主）且组与其他用户不可写，元数据与内容取自同一个打开的句柄。
+  文件经符号链接解析后的**每一级上层目录**都必须属 root 或该属主，且组与其他用户不可写；带 sticky 位的目录（如 `/tmp`）例外，因为别人无法替换不属于自己的条目。
+  相对路径同样按解析后的目录检查。打开前先 `stat`，FIFO、设备等非普通文件直接报 `config_unreadable`，不会卡住。
+- `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
+  账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
+- **过渡期**：v2 启动序列（T04-4）落地前，`--config` 不带 `--check` 时以 64 退出并说明原因；不带 `--config` 时仍按 v0.1 的命令行参数启动任务接口，
+  因为 VM 单元与足迹测量（T12、T17）还在用它们。`ANDROMEDA_CONFIG`（00 §6）也从 T04-4 起才生效，在此之前设置它不会让 v0.1 服务停掉。T04-4 切换后删除 v0.1 参数。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
 
@@ -206,6 +228,20 @@ pub fn identify(
 实现上用 tokio 的 `UnixStream::peer_cred()`（安全 API，Linux 与 FreeBSD 均可用），
 通过 axum 的连接信息机制把 `PeerCred` 带进请求扩展。
 
+**现状（T04-2）**：判定在 [`peer.rs`](../../../crates/andromeda-daemon/src/peer.rs)，账户解析与组成员缓存在 [`accounts.rs`](../../../crates/andromeda-daemon/src/accounts.rs)，
+监听与中间件在 [`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs)。
+
+- 账户库直接读 `passwd(5)` 与 `group(5)` 文件，不经 NSS（NSS 需要 `unsafe` FFI）；镜像只用本地文件账户（T12）。同名取第一条，畸形行跳过。
+  操作员组成员 = 主组是该组，或列在该组成员表里；按 UID 查到的名字必须能再解析回同一个 UID，重复的名字借不到别人的成员身份。
+  运行时读库出错按“不是成员”处理；启动时的“不是操作员”检查读库出错则拒绝启动（`account_missing`），不放行。
+  对端凭据里的 GID 不参与判定，`setgid` 或 `newgrp` 拿不到 `operator`。
+- 第 2 步：三个用户与两个组必须存在（`account_missing`）；三个用户的 UID、两个组的 GID 互不相同（新增码 `account_collision`）；
+  `kernel`、`harness`、`tool` 的 UID 都不能是 0，也不能是操作员组成员（`tool_is_operator`）；守护进程自身 UID 不是 0（`running_as_root`）且等于 `kernel` 账户（新增码 `wrong_account`）。
+  `--check` 做除“自身 UID”以外的全部检查，并检查 `kernel/` 下每一项都属 `kernel` 账户（`volume_owner`）。
+- 中间件从请求扩展里取连接信息，取不到（TCP 监听口，或没有连接信息）就当作没有对端凭据。`LegacyTcp` 因此按第 3 行返回 `principal_unknown`；v0.1 兼容监听继续用 bearer 令牌（T04-5）。令牌模式（第 2a 行）是 T04-15（M4），本版不实现。
+- 中间件在任何其他层之前识别主体，识别失败直接 401 `principal_unknown`，响应体不含对端信息；识别结果作为 `Caller { principal, uid, listener }` 放进请求扩展。
+- 绑定监听口：路径上是一个没有进程监听的套接字（连接被拒）时删除重建；有进程在监听或路径不是套接字时报 `socket_in_use` 且不动它。绑定后设置模式（控制口 0666）。
+
 ### 4.5 端点表与访问控制
 
 沿用 v0.1 “匿名监听不可表示”的思路：**路由只能通过端点表注册，而端点表的每一项都必须带一个非空的主体列表。**
@@ -229,6 +265,23 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 
 紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
 `/v2/approvals/{id}/decide`（只允许拒绝）、`/v2/approvals/{id}/cancel`、`/v2/sessions/{id}/close`、`/v2/audit/export`。
+
+**现状（T04-3）**：端点表与中间件在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs)。
+
+- `ENDPOINTS` 逐项对应 00 §4.3，测试直接解析 00 的 Markdown 表逐行比对（`同上`、`全部（tool 除外）`、`提出者` 按 00 §2.3 展开为 harness 与 operator；`/v1/tasks…` 展开为六条 v0.1 路径，方法不限）。
+  `Endpoint::new` 是模块私有的 `const fn`，主体列表为空时编译失败，模块外造不出条目；`router` 还按指针核对每个条目确实属于 `ENDPOINTS`，否则 panic。
+- 每一行只服务它自己的方法：即使处理函数接受更多方法，方法与该行不符的请求一律 404（GET 行同时服务 HEAD）。未知路径与不支持的方法统一返回
+  404 `{"error":"not_found","message":"no endpoint for this method and path"}`，对所有主体相同（00 §4.4 没有 405）。axum 默认的 2 MiB 请求体上限已关闭，由下面的逐行上限决定。
+- 中间件顺序（外到内）：`X-Andromeda-API-Version: 2` 响应头 → 识别主体（401）→ 按 `(主体, UID)` 限速（429 `limit_exceeded`，`details.reason = "rate"`，带 `Retry-After: 1`）→
+  方法核对（404）→ 只读监听口只放行 GET、HEAD（403）→ 主体列表（403）→ 紧急停止（503）→ 请求体上限 → 处理函数。
+  限速排在主体检查之前，是为了让被拒的请求同样计数，防止 403 洪水拖慢判定。
+- **与 §4.5 的偏离**：`viewer` 没有单独的表，而是主表里的主体之一；允许 `viewer` 的行全部是 GET（测试断言），只读监听口上的非 GET、HEAD 请求在中间件里直接 403。脱敏 DTO 随 T04-13（M3）。
+- 紧急停止期间**全部 GET、HEAD 放行**，包括方法不限的 v0.1 路由；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
+- 表里不表达“仅自己会话”“仅提出者”“脱敏”这类资源级限制，它们在处理函数里检查（见 00 §4.3 主体一栏的括注）。
+- 请求体上限：`Default` = `[limits] request_body_bytes`，`Change` = `change_body_bytes`，`Secret` = 16 KiB（T05 §4.3），GET 不接受请求体。
+  声明的 `Content-Length` 超限时不读正文直接拒绝；未声明长度时边读边计数。超限返回 400 `bad_request`，`details = {"reason":"body_too_large","limit_bytes":N}`（与网关 G6 的形状一致，00 §4.4 没有 413）。
+- 限速的令牌桶：默认每秒 200、突发 400；`tool` 每秒 20、突发 40（突发值为设计取值，§4.13 只给了速率）。同一主体的不同 UID 各自一桶。
+- 连接数上限与单连接读超时随启动序列（T04-4）的监听循环接入。
 
 `GET /v2/whoami` 的响应：
 
@@ -473,7 +526,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 | 工作线程 | 2 | 设计 |
 | 同时连接数 | 256，超出直接拒绝 | 设计 |
 | 单连接读超时 | 30 秒（流式执行除外） | 设计 |
-| 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20 | 设计 |
+| 每个 UID 的请求速率 | 令牌桶，默认每秒 200，突发 400；`tool` 主体每秒 20，突发 40 | 设计 |
 | 空闲常驻内存 | ≤ 50 MB（含网关） | 目标值 |
 | 空闲 CPU | 无轮询；仅定时器与事件驱动 | 设计 |
 | 启动到控制接口可用 | ≤ 1 秒（不含被管进程） | 目标值 |

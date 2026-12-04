@@ -18,6 +18,7 @@ mod store;
 mod value;
 
 pub use backend::SecretBackend;
+pub(crate) use file::atomic_write;
 pub use file::{FileBackend, RecoveryReport};
 pub use import::{ImportReport, import_dir};
 pub use meta::{ProbeErrorKind, ProbeErrorRecord, ProbeRecord, SecretMeta, SecretSource};

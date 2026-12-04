@@ -152,13 +152,13 @@ grace_seconds = 10
 | `LISA_APPROVAL` | `warden` | Warden 作为内层；任务引擎只有 Warden 打开时才允许非只读调用（LISA `docs/DESIGN_WARDEN.md`“Integration points”） |
 | `LISA_CHAT_WORKSPACE` | `/workspace` | |
 | `LISA_PORT` | `5757` | `src/sandbox/protect.ts:63` 用它屏蔽端口 |
-| **模型相关变量** | **原样施加 T05 `GatewayHandle::lisa_env(token)` 返回的 `LisaModelEnv`（T05 §4.5.4），本文不另定义** | 摘录如下，以 T05 为准 |
+| **模型相关变量** | **原样施加 T05 的 `LisaModelEnv`（T05 §4.5.4）：`set` 经 `resolve(token.value())` 代入本次签发的令牌，`unset` 中的变量一律不出现；本文不另定义** | 摘录如下，以 T05 为准 |
 | ↳ `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` | `http://127.0.0.1:7780/anthropic` / 网关令牌 | |
 | ↳ `OPENAI_BASE_URL` / `OPENAI_API_KEY` | `http://127.0.0.1:7780/openai` / 网关令牌 | |
 | ↳ `GEMINI_BASE_URL` / `GEMINI_API_KEY` | `http://127.0.0.1:7780/gemini` / 网关令牌 | |
 | ↳ `LISA_BASE_URL` / `LISA_API_KEY` | `http://127.0.0.1:7780/compat/_auto` / 网关令牌 | L3 之前的兜底通道 |
 | ↳ `LISA_MODEL`、`LISA_MODEL_SMALL`、`LISA_MODEL_FALLBACK` | strong 档、small 档（必须显式设置）、备选链的 `lisa_model` | 两档对应见下 |
-| ↳ `NO_PROXY` | `127.0.0.1,localhost` | |
+| ↳ `NO_PROXY` | `127.0.0.1,localhost,::1` | |
 | `LISA_WEB_TOKEN` | 内核密钥 `lisa_web_token`（首次启动生成 32 字节十六进制） | 敏感 |
 | `ANDROMEDA_SOCKET` | `/run/andromeda/andromedad.sock` | gate、MCP 服务器、垫片使用 |
 | `ANDROMEDA_LISA_SURFACE` | `web` | 新增变量，见 §12 |
