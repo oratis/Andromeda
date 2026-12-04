@@ -1,0 +1,80 @@
+# Built-in model provider registry — Ring 0 (T05 §4.4.3).
+#
+# Installed by the image (T12) at Paths::builtin_providers(). A generation's
+# models/providers.toml may override the fields listed in T05 §4.4.1 and add
+# OpenAI-compatible providers; it can never change family, network or auth.
+#
+# Upstream addresses and auth header formats marked "LISA" were read from
+# LISA v0.34.0 source; those marked "to verify" have not been checked against
+# a provider's code or documentation and must be confirmed before release
+# (T05-15 records the results).
+schema = 1
+
+[[provider]]
+id = "anthropic"
+display_name = "Anthropic"
+family = "anthropic"
+base_url = "https://api.anthropic.com"                         # LISA: registry.ts default
+secret = "anthropic_api_key"
+auth = { header = "x-api-key", value = "{secret}" }            # LISA: anthropic.ts sends X-Api-Key
+models = ["claude-*"]
+suggested = { strong = "", small = "" }
+
+[[provider]]
+id = "openai"
+display_name = "OpenAI"
+family = "openai"
+base_url = "https://api.openai.com/v1"                         # LISA: src/remote/fleet/codex.ts default
+secret = "openai_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" } # OpenAI SDK: to verify
+
+[[provider]]
+id = "gemini"
+display_name = "Google Gemini"
+family = "gemini"
+base_url = "https://generativelanguage.googleapis.com"         # LISA: registry.ts default
+secret = "gemini_api_key"
+auth = { header = "x-goog-api-key", value = "{secret}" }       # LISA: gemini.ts comment
+models = ["gemini-*"]
+
+[[provider]]
+id = "xai"
+display_name = "xAI"
+family = "openai"
+base_url = "https://api.x.ai/v1"                               # LISA: OPENAI_COMPAT_PRESETS
+secret = "xai_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" } # Bearer accepted: to verify
+
+[[provider]]
+id = "moonshot"
+display_name = "Moonshot (Kimi)"
+family = "openai"
+base_url = "https://api.moonshot.cn/v1"                        # LISA; international endpoint: to verify
+secret = "moonshot_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }
+
+[[provider]]
+id = "openrouter"
+display_name = "OpenRouter"
+family = "openai"
+base_url = "https://openrouter.ai/api/v1"                      # LISA: docs/PROVIDERS.md
+secret = "openrouter_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }
+extra_headers = {}                                             # attribution headers (HTTP-Referer, X-Title): to verify
+
+[[provider]]
+id = "deepseek"
+display_name = "DeepSeek"
+family = "openai"
+base_url = "https://api.deepseek.com/v1"                       # LISA: OPENAI_COMPAT_PRESETS
+secret = "deepseek_api_key"
+auth = { header = "authorization", value = "Bearer {secret}" }
+
+[[provider]]
+id = "local"
+display_name = "Local OpenAI-compatible endpoint"
+family = "openai"
+base_url = "http://127.0.0.1:11434/v1"                         # LISA: local.ts Ollama default port
+network = "local"
+enabled = false                                                # enabling is a Ring 1 loosening
+require_stream_usage = false
