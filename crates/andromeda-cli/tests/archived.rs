@@ -23,3 +23,8 @@ fn hardware_commands_explain_the_archive() {
         assert_archived(&["hardware", command]);
     }
 }
+
+#[test]
+fn migration_scan_explains_the_archive() {
+    assert_archived(&["migration", "scan"]);
+}

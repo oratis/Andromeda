@@ -26,7 +26,6 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "andromeda-env",
- "andromeda-migration",
  "andromeda-policy",
  "andromeda-runtime",
  "andromeda-taskd",
@@ -59,19 +58,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
-]
-
-[[package]]
-name = "andromeda-migration"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "uuid",
 ]
 
 [[package]]

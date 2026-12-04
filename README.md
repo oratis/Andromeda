@@ -155,7 +155,7 @@ Intent
 | [`andromeda-taskd`](./crates/andromeda-taskd) | Task HTTP control plane, loopback-only by default |
 | [`andromeda-cli`](./crates/andromeda-cli) | Task creation/inspection/policy evaluation/state transitions and hardware probing |
 | [`andromeda-hardware`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-hardware) | Privacy-conscious Linux/macOS/Windows probing and HCM evaluation |
-| [`andromeda-migration`](./crates/andromeda-migration) | Read-only profile inventory, checksums, application candidates, and migration manifest v1 |
+| [`andromeda-migration`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-migration) | Read-only profile inventory, checksums, application candidates, and migration manifest v1 |
 
 ---
 

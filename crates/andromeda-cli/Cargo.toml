@@ -14,7 +14,6 @@ path = "src/main.rs"
 [dependencies]
 andromeda-core.workspace = true
 andromeda-env.workspace = true
-andromeda-migration.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true
