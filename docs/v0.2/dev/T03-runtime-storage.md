@@ -279,6 +279,23 @@ pub struct SessionState {
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
 
+#### 4.4.5 现状（T03-5）
+
+实现在 [`audit.rs`](../../../crates/andromeda-runtime/src/audit.rs)，测试在 [`tests/audit.rs`](../../../crates/andromeda-runtime/tests/audit.rs)。
+
+- **写入**：`AuditLog::op` 生成一条写者步骤（可与会话记录同在一个事务里），`append` 写一条并返回序号。事件名必须在 `EVENT_KINDS` 里，它与 00 §7 的注册表由测试逐项比对；
+  每行都必须能解析为通过 `AuditRecord::validate` 的记录（`ChainedLog` 的 `accept`，追加与打开时都检查）。`summary` 截到 200 字符。
+- **轮转**：每次写入后检查活动段大小（≥ `segment_max_bytes`）与已开时长（≥ `segment_max_age`），满足即经写者的 `replace_log` 在写者线程里同步旧段、按其链尾创建新段，中间不会插进别的写入。
+  `head.json` 每 `head_every_records` 条与 `settle`（正常停机）时原子替换。
+- **启动校验**（§4.4.3）：按封口分段的首、末记录检查分段首序号与 `prev` 是否接续（首段对最后一个清理锚点或创世值）；活动段完整走一遍，`head.json` 指向活动段且核对通过时从它续走，否则从段首走；尾部撕裂按 T03-3 修复。
+  封口分段的内部只由全量校验（`chain::verify`，供 `audit verify`）检查，与 §4.4.3 第 2 步一致。
+- **隔离**（`on_broken_chain = "quarantine"`）：断在活动段内时从该段起隔离；断在两个分段的交界时，**交界两侧都不可信，从前一段起隔离**。被移走的分段放进 `quarantine/<时间>/`；
+  新段以最后一条可信记录的哈希为 `prev`，序号取已见最大记录序号 + 1（不复用）；`anchors.jsonl` 追加一条 `{"type":"quarantined",…}` 记录这个跳号，此后的启动校验据此接续；`head.json` 删除。默认 `refuse` 时不改任何文件，返回 `ChainBroken`。
+- **锚点格式**：`anchors.jsonl` 每行带 `type`：清理为 `{"type":"pruned","pruned_through_seq","last_hash","ts"}`，隔离为 `{"type":"quarantined","first_bad_seq","after_seq","after_hash","resume_seq","quarantined","ts"}`（比 §4.4.2 多了 `type` 字段，以区分两种锚点）。
+- **保留**：只删封口分段，从最旧的开始，条件是末条早于 `retain_days` 或总量超过 `retain_max_bytes`；每删一段前先追加清理锚点并 `fsync`，全部删完后写 `audit.pruned`（`through_seq`、`last_hash`、`segments`）。
+- **查询**：按分段名跳过整段，只读到写者公布的链尾偏移，按 `after_seq`、事件名、会话过滤，单次最多扫描 `query_scan_max_records` 条，未完时给出续查游标 `next_after_seq`。
+  每 1000 条一个偏移点的段内稀疏索引尚未实现（按段名跳段已足够 M1 的规模，留给 T03-13 的基准决定）；按主体的范围与长轮询是 T03-11，viewer 脱敏是 T03-14。
+
 ### 4.5 用量计数
 
 调用计数（`uses`、`requests`）随 `call` 记录原子落盘；**资源用量**（token、金额、墙钟、CPU、出网字节）由 T05、T06 产生，写入 `kernel/usage/ledger/`。
