@@ -1,6 +1,5 @@
 //! Wire format shared by v2 audit writers, readers and integrity checks.
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -28,20 +27,21 @@ pub enum InvalidAuditRecord {
     Summary,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AuditRecord {
-    pub v: u8,
-    pub seq: u64,
-    pub ts: DateTime<Utc>,
-    pub prev: String,
-    pub kind: String,
-    pub principal: Principal,
-    pub session: Option<SessionId>,
-    pub call: Option<CallId>,
-    pub change: Option<ChangeId>,
-    pub generation: Option<GenerationId>,
-    pub summary: String,
-    pub data: serde_json::Value,
+crate::encoding::contract! {
+    AuditRecord {
+        v: u8,
+        seq: u64,
+        ts: DateTime<Utc>,
+        prev: String,
+        kind: String,
+        principal: Principal,
+        session: Option<SessionId>,
+        call: Option<CallId>,
+        change: Option<ChangeId>,
+        generation: Option<GenerationId>,
+        summary: String,
+        data: serde_json::Value,
+    }
 }
 
 impl AuditRecord {
@@ -73,26 +73,8 @@ impl AuditRecord {
     }
 }
 
-impl<'de> Deserialize<'de> for AuditRecord {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(remote = "AuditRecord", deny_unknown_fields)]
-        struct Stored {
-            v: u8,
-            seq: u64,
-            ts: DateTime<Utc>,
-            prev: String,
-            kind: String,
-            principal: Principal,
-            session: Option<SessionId>,
-            call: Option<CallId>,
-            change: Option<ChangeId>,
-            generation: Option<GenerationId>,
-            summary: String,
-            data: serde_json::Value,
-        }
-        let record = Stored::deserialize(d)?;
-        record.validate().map_err(de::Error::custom)?;
-        Ok(record)
+impl AuditRecord {
+    fn validate_wire(&self) -> Result<(), InvalidAuditRecord> {
+        self.validate()
     }
 }

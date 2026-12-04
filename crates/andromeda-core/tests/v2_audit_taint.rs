@@ -106,3 +106,31 @@ fn predecessor_uses_exact_bytes_with_only_the_terminating_lf_removed() {
         expected
     );
 }
+
+#[test]
+fn audit_and_taint_wire_records_require_named_fields() {
+    let row = record();
+    let positional: Vec<_> = [
+        "v",
+        "seq",
+        "ts",
+        "prev",
+        "kind",
+        "principal",
+        "session",
+        "call",
+        "change",
+        "generation",
+        "summary",
+        "data",
+    ]
+    .iter()
+    .map(|k| row[*k].clone())
+    .collect();
+    assert!(serde_json::from_value::<AuditRecord>(Value::Array(positional)).is_err());
+    assert!(serde_json::from_value::<TaintState>(json!([[], 0])).is_err());
+    assert!(
+        serde_json::from_value::<TaintSource>(json!(["web", "url", null, "2026-12-04T02:03:04Z"]))
+            .is_err()
+    );
+}
