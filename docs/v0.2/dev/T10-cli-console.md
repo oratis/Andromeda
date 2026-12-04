@@ -119,6 +119,11 @@ Connection: close
 | 超时 | 连接 10 秒，读写 30 秒 | 连接 5 秒；读写 30 秒；长轮询 wait + 5 秒；流式 120 秒无数据即断开 |
 | 每次调用 | 一条连接 | 不变。不做连接复用：对端凭据按连接取，短连接让每个请求的身份都是当下的 |
 
+现状（T10-1，[`client/`](../../../crates/andromeda-cli/src/client/mod.rs)）：解析代码移入 `client/http.rs`，v0.1 的 `task --connect` 经同一个 `Client` 的 `Tcp` 传输发出，原有错误文案不变。
+版本头只对 `/v2/…` 路径核对（`/v1/tasks…` 与 v0.1 的 TCP 监听不带该头）。非 2xx 响应保留守护进程错误体的 `error`、`message` 与 `details`，
+请求描述里不回显查询串；响应体不是 JSON 时只引用前 200 字节并转义控制字符；超过 64 MiB 的响应报错而不是截断。
+找不到 socket 与 socket 无人监听是两个不同的错误，都按“连不上”（退出码 3）处理。
+
 socket 路径的决定顺序：`--socket` → `ANDROMEDA_SOCKET` → `/run/andromeda/andromedad.sock`。
 `--viewer` 模式连同目录下的 `viewer.sock`。路径不存在时不回退到任何 TCP 地址。
 
