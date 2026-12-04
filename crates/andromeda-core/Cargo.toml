@@ -20,6 +20,7 @@ serde.workspace = true
 # how a signed capability becomes a message, so it is part of the shipped code
 # path now, not only of tests. Already in `Cargo.lock` either way.
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 

@@ -238,6 +238,41 @@ macro_rules! string_enum {
 }
 pub(crate) use string_enum;
 
+// Keep named contract fields on both sides of the wire. Serde's derived
+// struct deserializer otherwise also accepts arrays of positional values.
+macro_rules! wire_object {
+    ($(#[$doc:meta])* pub struct $name:ident {
+        $($(#[$attr:meta])* pub $field:ident: $typ:ty),* $(,)?
+    }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+        pub struct $name {
+            $(pub $field: $typ),*
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Object;
+                impl<'de> serde::de::Visitor<'de> for Object {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(concat!("a ", stringify!($name), " object"))
+                    }
+                    fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<$name, M::Error> {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Fields { $($(#[$attr])* $field: $typ),* }
+                        let fields = Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                        Ok($name { $($field: fields.$field),* })
+                    }
+                }
+                deserializer.deserialize_map(Object)
+            }
+        }
+    };
+}
+pub(crate) use wire_object;
+
 #[cfg(test)]
 mod tests {
     use super::{canonical_json, hex};
