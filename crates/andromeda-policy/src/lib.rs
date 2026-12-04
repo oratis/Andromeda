@@ -12,7 +12,7 @@ pub mod v1;
 pub use confirm::{APPROVAL_DOMAIN, ApprovalSubject, approval_digest};
 pub use evaluate::{
     ApprovalFacts, ApprovalStatus, BrokerFacts, ChangeFacts, Charge, EvalContext, IsolationFacts,
-    ProgramResolver, Verdict, evaluate,
+    ProgramResolver, Verdict, evaluate, evaluate_model_call,
 };
 pub use reason::ReasonCode;
 pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
