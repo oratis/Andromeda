@@ -687,7 +687,7 @@ operator 的执行同样以 `agent` 身份运行，受档位、T02 `[exec].max` 
 |---|---|---|
 | 1 | 端点表已保证主体 ∈ {harness, operator}；处于紧急停止 | 503 `stopped` |
 | 2 | 助手未连接，或所需档位不可用 | 503 `sandbox_unavailable`，`details.profile` |
-| 3 | harness：§4.12.3 的授权核对 | 422 `approval_required` / 409 `already_exists` |
+| 3 | harness：§4.12.3 的授权核对 | 403 `exec_not_authorized` / 422 `action_mismatch` / 422 `authorization_stale` / 409 `already_exists` |
 | 4 | 并发：全局 `max_concurrent_exec`、每会话 `max_concurrent_exec_per_session` | 429 `budget_exhausted`，`details.dimension = "concurrent_exec"` |
 | 5 | 约束：harness 取 `ExecConstraints`；operator 取 `action` 与 `[exec].max`、`[ceiling]` 逐项取小 | — |
 | 6 | 路径：`cwd` 在 `andromedad` 侧规范化（解析符号链接）后必须落在档位读授予内、不在任何拒绝集合内；`write_roots` 规范化后落在 `extra_write_under` 内；`hidden_paths` = 姿态的 `personal_mounts`，减去本次调用中被来源为 `Approval` 或 `Operator` 的授权覆盖的路径（人明确放行的个人数据不隐藏，T02 §4.9 第 3 条；仅当档位要求隐藏时） | 400 `bad_request`；姿态为 `personal` 而档位 `hide_personal_mounts = false` → 422 `posture_violation` |
@@ -701,14 +701,15 @@ stored = T03.authorized_execute(session, call)
        → { action, constraints, decided_at, envelope, generation, posture_digest, consumed_by }
 action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 
-422 approval_required，details.why：
-  调用不存在、判定不是 Allow、调用里没有 Execute                   "call_not_authorized"
-  action_digest(request.action) ≠ action_digest(stored.action)        "action_mismatch"
-  now − decided_at > authorization_ttl_seconds（300 s）               "authorization_stale"
-  信封已关闭或过期；stored.generation、posture_digest 不是当前值      "envelope_stale"
+403 exec_not_authorized，details.why：调用不存在 "call_not_found"、判定不是 Allow "call_not_allowed"、调用里没有 Execute "no_execute"
+422 action_mismatch：action_digest(request.action) ≠ action_digest(stored.action)
+422 authorization_stale，details.why：now − decided_at > authorization_ttl_seconds（300 s）"authorization_stale"；
+    信封已关闭或过期，或 stored.generation、posture_digest 不是当前值 "envelope_stale"
 409 already_exists：consumed_by 非空（同一调用已执行过）
 最后 T03.consume_execute(session, call, exec_id) 原子标记；竞争失败同样 409
 ```
+
+错误码以 00 §4.4 为准（`exec_not_authorized`、`action_mismatch`、`authorization_stale` 均已在那里登记），以上每种拒绝都写一条 `exec.rejected`（已在 00 §7 登记），`data` 为 `{session, call, error, why}`。`consume_execute` 只在全部其他检查（档位、并发、路径、环境）通过之后调用，所以被拒绝的请求不会消耗授权。
 
 运行的是 `stored.action`，不是请求里的副本；请求里的副本只用来发现 harness 侧的漂移。之后的链条：`launch_digest` 在 `andromedad`、助手、启动器三处各算一次并回显，任一不等即终止，`exit.reason = "spawn_failed"`、`error.code = "launch_digest_mismatch"`。`exec.started` 同时记录 `action_digest` 与 `launch_digest`，审计里可以从授权一路对到实际运行的参数。
 
@@ -806,6 +807,18 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 #### 4.12.10 PTY（后续）
 
 v0.2 对 `tty: true` 返回 400。预留设计：助手分配一对 pty，从端作为目标的 0、1、2，启动器在 P2 之后 `ioctl(TIOCSCTTY)`；协议增加 `resize{rows, cols}` 控制消息与一种 `pty` 数据帧；seccomp 已拒绝 `TIOCSTI`。
+
+#### 4.12.11 实现（T06-10）
+
+[`service.rs`](../../../crates/andromeda-executor/src/service.rs) 的 `ExecService`，线上 DTO 在 [`api.rs`](../../../crates/andromeda-executor/src/api.rs)，环境在 [`envbuild.rs`](../../../crates/andromeda-executor/src/envbuild.rs)，输出在 [`output.rs`](../../../crates/andromeda-executor/src/output.rs)。本 crate 不依赖 T02、T03、T04 的 crate，它需要的东西以 trait 给出，由 `andromedad` 实现（[`store.rs`](../../../crates/andromeda-executor/src/store.rs)）：
+
+| trait | 方法 | 由谁实现 |
+|---|---|---|
+| `CallStore` | `authorized_execute(session, call) -> CallLookup`、`consume_execute(session, call, exec) -> bool` | T03（§10 #11 的提案即此签名）；`AuthorizedExecute` 另带 `granted_personal`：本次调用中来源为 `Approval` 或 `Operator` 的个人数据路径 |
+| `AuditSink` | `append(AuditEvent) -> seq` | T03 审计日志 |
+| `ExecContext` | `stopped`、`posture`、`posture_digest`、`generation`、`rules`（T02 `[exec]` 的 `default_profile` 与 `max`、`[ceiling].exec`、当前姿态的 `exec_max_network`） | T04 |
+
+与上文的差异：没有实现 32 KiB / 50 ms 的合并窗口，助手的每个数据帧（≤ 64 KiB）直接成为一行事件；`/signal` 在进程连接建立之前到达时排队，连接建立后转发；出网代理凭据随 T06-11 加入，在那之前不注入代理变量。在途表的格式为 `{"schema":1,"execs":[{exec, principal, session, call, started_at, pid}]}`，原子重写；`ExecService::open` 对残留项补写 `exec.finished`（`reason = "orphaned"`）并清空。测试：[`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs)，用脚本化的假后端覆盖 A14、A15 与 §4.12 的各条失败路径。
 
 ### 4.13 `SandboxBackend` trait
 
@@ -908,7 +921,7 @@ impl ExecService {
 ```
 
 - 环境变量只记名字，不记值；参数只记前 1 KiB 的预览与摘要，完整动作在 T03 的会话事件日志里。
-- 被 §4.12.3 拒绝的请求：在 `exec.rejected` 进入注册表之前（§10 #5），记一条 `exec.finished`，`reason = "rejected"`、`exit_code = null`、`error.code` 为 `details.why` 的值。
+- 被 §4.12.3 拒绝的请求记 `exec.rejected`（§10 #5 已在 00 采纳）。
 - 在途表 `$ANDROMEDA_HOME/kernel/exec/inflight.json`（§10 #7）：`exec.started` 之后加入、`exec.finished` 之后移除，原子重写。守护进程启动时对表里残留的每一项补写 `exec.finished`，`reason = "orphaned"`。
 
 ### 4.16 并发、持久化与性能预算
