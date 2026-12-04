@@ -8,6 +8,7 @@ pub mod action;
 pub mod capability_signing;
 pub mod change;
 pub mod encoding;
+pub mod grant;
 pub mod ids;
 pub mod principal;
 pub mod v1;
@@ -21,6 +22,7 @@ pub use capability_signing::{
     verify_capability_signature,
 };
 pub use change::{ChangeClassification, ChangeDirection, HarnessKind, Ring};
+pub use grant::{HostPattern, InvalidHostPattern};
 pub use ids::{
     ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
     SecretName, SessionId,
