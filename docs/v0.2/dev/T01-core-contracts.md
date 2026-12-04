@@ -167,7 +167,7 @@ pub enum PackageOp { Install, Remove, Upgrade }
 **不变量**（构造或校验时检查，违反即拒绝）：
 
 - 所有路径字段必须是绝对路径，并且能通过现有的 `normalized_absolute`；
-- `Execute.program` 不为空，`args` 总长度有上限（默认 128 KiB），单个参数不含 NUL；
+- `Execute.program` 不为空，含目录分隔符时必须是合法绝对路径。程序名与各参数均不得含 NUL，按 UTF-8 字节计并计入每项结尾的一个 NUL，总计最多 128 KiB（与 T06 §4.3 的 H6 共用该上限）；
 - `NetworkRequest.host` 不含端口、不含路径、不为空（v0.1 里 `host:port` 的字符串拆分由类型字段取代）；
 - `PackageChange.packages` 非空，每个名称匹配 `^[A-Za-z0-9@][A-Za-z0-9+._/@-]{0,127}$`；
 - `ExternalCall.service` 不含 `:`（沿用 v1）；

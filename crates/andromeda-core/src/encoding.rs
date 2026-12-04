@@ -150,6 +150,31 @@ pub mod canonical_json {
     }
 }
 
+// v2 scalar enum fields have one JSON representation: a string. Serde's
+// externally tagged unit enums additionally accept objects like {"apt":null}.
+macro_rules! string_enum {
+    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $tag:literal),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = "String")]
+        pub enum $name {
+            $(#[serde(rename = $tag)] $variant),+
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = serde::de::value::Error;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                match value.as_str() {
+                    $($tag => Ok(Self::$variant),)+
+                    other => Err(serde::de::Error::unknown_variant(other, &[$($tag),+])),
+                }
+            }
+        }
+    }
+}
+pub(crate) use string_enum;
+
 #[cfg(test)]
 mod tests {
     use super::{canonical_json, hex};
