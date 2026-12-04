@@ -11,10 +11,12 @@
 //! - the `[secrets]` and `[gateway]` sections of the deployment configuration
 //!   ([`config`]); `andromedad` parses the file and embeds these types;
 //! - the control-interface wire DTOs for its endpoints ([`wire`]);
-//! - secret values that cannot be printed, serialized or logged ([`secrets`]).
+//! - the secret store: values that cannot be printed, serialized or logged,
+//!   the file backend with crash recovery, and the startup import
+//!   ([`secrets`]).
 //!
-//! The secret store, provider registry, routes, gateway tokens and the proxy
-//! itself land in later work items (T05-2 onwards).
+//! The provider registry, routes, gateway tokens and the proxy itself land in
+//! later work items (T05-4 onwards).
 
 pub mod config;
 pub mod secrets;
@@ -26,4 +28,7 @@ pub(crate) mod golden;
 pub use config::{
     BackendKind, ConfigError, GatewayConfig, GatewayDeploy, SecretsConfig, gateway_listen_addr,
 };
-pub use secrets::{InvalidSecretValue, SecretValue};
+pub use secrets::{
+    FileBackend, ImportReport, InvalidSecretValue, PutOutcome, RecoveryReport, SecretBackend,
+    SecretError, SecretIndex, SecretMeta, SecretSource, SecretStore, SecretValue, import_dir,
+};
