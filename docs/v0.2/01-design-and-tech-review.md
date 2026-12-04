@@ -38,7 +38,7 @@
 | 控制面二进制 | release 构建（macOS arm64）：`andromeda` 2.8 MB，`andromeda-taskd` 4.9 MB；taskd 启动并响应数次请求后常驻内存约 7.7 MB；未带令牌访问 `/healthz` 返回 401，带令牌返回 200 | 本次实测，见下方注 |
 | AI 能力 | **零**。`crates/` 与 `os/` 中没有任何模型调用、provider、MCP、agent loop 代码；没有工具执行器（`Command::new` 只出现在硬件探测与一个测试里） | 全仓 grep |
 | 界面 | GUI 是原样的 KDE Plasma，没有任何 Andromeda 自有界面；CLI 是开发者 CLI（task / hardware / migration 三组子命令） | [`crates/andromeda-cli/src/main.rs`](../../crates/andromeda-cli/src/main.rs) |
-| 控制面服务 | `andromeda-taskd`：回环 HTTP `127.0.0.1:7777`，单一共享 bearer 令牌，systemd `DynamicUser` 单元 | [`crates/andromeda-taskd`](../../crates/andromeda-taskd)、[`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) |
+| 控制面服务 | `andromeda-taskd`：回环 HTTP `127.0.0.1:7777`，单一共享 bearer 令牌，systemd `DynamicUser` 单元 | [`crates/andromeda-taskd`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-taskd)、[`andromeda-taskd.service`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/files/usr/lib/systemd/system/andromeda-taskd.service) |
 | 活跃度 | 212 次提交，集中在 2026-07-26 至 2026-08-14；此后约 3.5 个月无提交 | `git log` |
 
 > 注：二进制体积与内存是在 macOS arm64 上测的，只说明量级；Linux 上的数字要在 M0 重测。

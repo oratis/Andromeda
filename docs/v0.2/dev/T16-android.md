@@ -42,7 +42,7 @@
 |---|---|---|
 | 平台分派 | Rust 对 Android 的 `target_os` 取值是 `"android"`，不是 `"linux"`〔待核实：Rust Reference 的条件编译一节〕。[`probe/mod.rs`](../../../crates/andromeda-env/src/probe/mod.rs) 第 11–12、42–43 行因此把 Android 落入 [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 的空报告 | T06、T07 里凡是“Linux 内核”含义的 `cfg(target_os = "linux")` 都要写成 `any(target_os = "linux", target_os = "android")`，否则 Android 上悄悄缺功能 |
 | `cfg(unix)` 代码 | `auth.rs`、`store.rs`、`taskd/main.rs` 的 POSIX 代码在 Android 上同样编译〔待核实：Android 目标的 `target_family = "unix"`〕 | 预期可用，A1 实测 |
-| 令牌机制 | [`auth.rs`](../../../crates/andromeda-taskd/src/auth.rs)：`Authenticator` 没有匿名变体（第 134–143 行）；32 字节令牌（第 59、312–319 行）；常数时间比较（第 209–227 行）；`Debug` 遮蔽（第 146–153 行）；以 0600 原子创建（第 269–299 行） | 令牌方案（§4.7）直接复用这些部件 |
+| 令牌机制 | [`auth.rs`](../../../crates/andromeda-daemon/src/auth.rs)：`Authenticator` 没有匿名变体（第 134–143 行）；32 字节令牌（第 59、312–319 行）；常数时间比较（第 209–227 行）；`Debug` 遮蔽（第 146–153 行）；以 0600 原子创建（第 269–299 行） | 令牌方案（§4.7）直接复用这些部件 |
 | CLI 传输 | [T10 §4.2](./T10-cli-console.md) 的 `Transport` 有 `Unix` 与带令牌的 `Tcp` | Android 用 `Unix` 加令牌头 |
 
 LISA 侧（v0.34.0，只读核对，未运行）：

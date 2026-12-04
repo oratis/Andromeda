@@ -3,15 +3,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use andromeda_core::CapabilityKeyring;
+use andromeda_daemon::Authenticator;
 use andromeda_policy::PolicyEngine;
 use andromeda_runtime::{CapabilityAdmission, FileTaskStore, TaskService};
-use andromeda_taskd::Authenticator;
 use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(about = "Andromeda durable task control plane")]
+#[command(name = "andromedad", about = "Andromeda durable task control plane")]
 struct Args {
     #[arg(long, env = "ANDROMEDA_LISTEN", default_value = "127.0.0.1:7777")]
     listen: SocketAddr,
@@ -92,7 +92,7 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    andromeda_taskd::ensure_loopback_bind(args.listen, args.allow_non_loopback)?;
+    andromeda_daemon::ensure_loopback_bind(args.listen, args.allow_non_loopback)?;
     if !args.listen.ip().to_canonical().is_loopback() {
         warn!(
             listen = %args.listen,
@@ -115,7 +115,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "task service ready; every request requires Authorization: Bearer <token from \
          auth_token_file>"
     );
-    axum::serve(listener, andromeda_taskd::app(service, authenticator))
+    axum::serve(listener, andromeda_daemon::app(service, authenticator))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
@@ -218,14 +218,14 @@ mod tests {
     fn allow_non_loopback_env_accepts_boolish_values() {
         if std::env::var_os(CHILD_SENTINEL).is_some() {
             // Child: ANDROMEDA_ALLOW_NON_LOOPBACK=1 is present.
-            let args = Args::try_parse_from(["andromeda-taskd"])
+            let args = Args::try_parse_from(["andromedad"])
                 .expect("ANDROMEDA_ALLOW_NON_LOOPBACK=1 must parse, not abort startup");
             assert!(args.allow_non_loopback, "env value 1 must mean true");
             return;
         }
 
         // Parent: the variable is absent, so the flag must default to false.
-        let args = Args::try_parse_from(["andromeda-taskd"]).expect("defaults must parse");
+        let args = Args::try_parse_from(["andromedad"]).expect("defaults must parse");
         assert!(!args.allow_non_loopback, "flag must default to false");
 
         let status = std::process::Command::new(std::env::current_exe().expect("test binary path"))

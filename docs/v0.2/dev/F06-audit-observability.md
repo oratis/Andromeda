@@ -266,7 +266,7 @@ $ANDROMEDA_HOME/logs/                 0750 andromeda:andromeda-operators
 | 权限 | 文件 0640，属主 `andromeda`，组 `andromeda-operators`；`lisa`、`agent` 读不到 |
 | 轮转 | 写入者自己做，不依赖 logrotate：超过 10 MiB 时 `.4 → .5`、…、当前 → `.1`，重新打开；`rescue.log` 为 1 MiB × 3 |
 | 上限 | 每个日志最多 60 MiB；`cli` profile（守护进程 + `lisa`）约 120 MiB，`gui` profile 每多一个服务加 60 MiB |
-| 格式 | `andromedad.log` 沿用 [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-taskd/src/main.rs) 的 `tracing` 文本格式：`2026-12-03T15:04:05.123Z INFO andromeda_daemon::supervisor: service lisa ready pid=412`，级别由 `ANDROMEDA_LOG` 控制。服务日志每行前加时间与流标记：`2026-12-03T15:04:05.123Z E <原文>`；超过 16 KiB 的行切开 |
+| 格式 | `andromedad.log` 沿用 [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) 的 `tracing` 文本格式：`2026-12-03T15:04:05.123Z INFO andromeda_daemon::supervisor: service lisa ready pid=412`，级别由 `ANDROMEDA_LOG` 控制。服务日志每行前加时间与流标记：`2026-12-03T15:04:05.123Z E <原文>`；超过 16 KiB 的行切开 |
 | 内容禁区 | 守护进程不记录密钥值、网关令牌、模型请求与响应的正文；验收门 G-D2 的标记搜索覆盖整个 `logs/` |
 
 日志不是审计：没有哈希链，轮转会丢弃旧内容。回答“发生了什么”用审计，“为什么出错”看日志。

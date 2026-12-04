@@ -1,11 +1,15 @@
 [package]
-name = "andromeda-taskd"
+name = "andromeda-daemon"
 description = "Local HTTP control plane for durable Andromeda tasks"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[[bin]]
+name = "andromedad"
+path = "src/main.rs"
 
 [dependencies]
 andromeda-core.workspace = true

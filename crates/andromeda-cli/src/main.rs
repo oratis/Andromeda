@@ -20,7 +20,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(name = "andromeda", about = "Andromeda developer control plane")]
 struct Cli {
-    /// Read and drive the tasks of a running andromeda-taskd over its HTTP
+    /// Read and drive the tasks of a running andromedad over its HTTP
     /// API, for example `http://127.0.0.1:7777`.
     ///
     /// This is the mode that matches an installed system: the daemon owns
@@ -44,7 +44,7 @@ struct Cli {
     /// the daemon's own state directory and this process can read it.
     #[arg(long, value_name = "PATH", env = "ANDROMEDA_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
-    /// File holding andromeda-taskd's local bearer token; only meaningful with
+    /// File holding andromedad's local bearer token; only meaningful with
     /// `--connect`.
     ///
     /// Defaults to the first of `/run/andromeda-taskd/token` (what the shipped
@@ -325,7 +325,7 @@ fn resolve_task_target(
         }
         (None, None) => Err(format!(
             "choose which tasks to act on: --connect <URL> (ANDROMEDA_TASKD_URL) drives a \
-             running andromeda-taskd, and --state-dir <PATH> (ANDROMEDA_STATE_DIR) opens a task \
+             running andromedad, and --state-dir <PATH> (ANDROMEDA_STATE_DIR) opens a task \
              store in this process.\n\nThere is no default. An installed system keeps its tasks \
              in /var/lib/andromeda-taskd/state, owned by the daemon's DynamicUser and readable \
              by nobody else, so a defaulted local store answered `task list` with an empty list \
@@ -337,7 +337,7 @@ fn resolve_task_target(
     }
 }
 
-/// Port used in the guidance above; `andromeda-taskd`'s own `--listen` default.
+/// Port used in the guidance above; `andromedad`'s own `--listen` default.
 const DEFAULT_TASKD_PORT: u16 = 7777;
 
 /// What the CLI acts on once the choice has been carried out.
@@ -392,12 +392,12 @@ impl TaskTarget {
 fn target_banner(target: &TaskTarget) -> String {
     match target {
         TaskTarget::Local { state_dir, .. } => format!(
-            "reading the local task store at {} (in process; this is NOT andromeda-taskd's \
+            "reading the local task store at {} (in process; this is NOT andromedad's \
              store — pass --connect <URL> for the daemon's tasks)",
             state_dir.display()
         ),
         TaskTarget::Connected(client) => format!(
-            "reading andromeda-taskd at {} (token {})",
+            "reading andromedad at {} (token {})",
             client.endpoint().url(),
             client.token_path().display()
         ),
@@ -410,7 +410,7 @@ fn target_banner(target: &TaskTarget) -> String {
 /// from a `String` arrives wrapped in quotes with its newlines escaped. The
 /// errors here — above all the one that explains the two task stores — exist to
 /// be read, so `main` prints `Display` and walks the `source()` chain, the same
-/// way `andromeda-taskd`'s entry point does.
+/// way `andromedad`'s entry point does.
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -890,7 +890,7 @@ mod tests {
         assert!(banner.contains("local task store"), "{banner}");
         assert!(banner.contains("andromeda-cli-banner"), "{banner}");
         assert!(
-            banner.contains("NOT andromeda-taskd's store"),
+            banner.contains("NOT andromedad's store"),
             "the local banner must deny being the daemon's store: {banner}"
         );
         if let TaskTarget::Local { state_dir, .. } = &local {

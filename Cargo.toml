@@ -5,7 +5,7 @@ members = [
     "crates/andromeda-env",
     "crates/andromeda-policy",
     "crates/andromeda-runtime",
-    "crates/andromeda-taskd",
+    "crates/andromeda-daemon",
 ]
 resolver = "2"
 
@@ -21,7 +21,7 @@ andromeda-core = { path = "crates/andromeda-core" }
 andromeda-env = { path = "crates/andromeda-env" }
 andromeda-policy = { path = "crates/andromeda-policy" }
 andromeda-runtime = { path = "crates/andromeda-runtime" }
-andromeda-taskd = { path = "crates/andromeda-taskd" }
+andromeda-daemon = { path = "crates/andromeda-daemon" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
 clap = { version = "4.5.38", features = ["derive", "env"] }

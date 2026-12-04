@@ -152,7 +152,7 @@ Intent
 | [`andromeda-core`](./crates/andromeda-core) | Intent, ActionPlan, L0–L3 risk, Capability, Evidence, recovery semantics, task state machine |
 | [`andromeda-policy`](./crates/andromeda-policy) | Deny-first deterministic authorization, capability scope, expiry, isolation levels, external side-effect confirmation |
 | [`andromeda-runtime`](./crates/andromeda-runtime) | Atomic JSON persistence, cross-process locking, DAG validation, event history, optimistic concurrency |
-| [`andromeda-taskd`](./crates/andromeda-taskd) | Task HTTP control plane, loopback-only by default |
+| [`andromeda-taskd`](./crates/andromeda-daemon) | Task HTTP control plane, loopback-only by default |
 | [`andromeda-cli`](./crates/andromeda-cli) | Task creation/inspection/policy evaluation/state transitions and hardware probing |
 | [`andromeda-hardware`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-hardware) | Privacy-conscious Linux/macOS/Windows probing and HCM evaluation |
 | [`andromeda-migration`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-migration) | Read-only profile inventory, checksums, application candidates, and migration manifest v1 |
@@ -375,7 +375,7 @@ cargo run --locked --bin andromeda -- \
 ### Start the local task service
 
 ```bash
-RUST_LOG=info cargo run --locked --bin andromeda-taskd
+RUST_LOG=info cargo run --locked --bin andromedad
 ```
 
 ```bash
@@ -606,7 +606,7 @@ Every request must carry `Authorization: Bearer <token>`, `/healthz` included. A
 malformed, or wrong token gets 401 `unauthorized` with `WWW-Authenticate: Bearer` and no
 explanation of which of the three it was. The comparison is constant-time.
 
-**The guarantee lives in the serve wiring, not in a config check.** `andromeda_taskd::app`
+**The guarantee lives in the serve wiring, not in a config check.** `andromeda_daemon::app`
 takes an `Authenticator` by value; that type has no `Default`, no public fields, and no variant
 meaning "no authentication", and every constructor is fallible and rejects an empty or
 under-32-character secret. An unauthenticated listener is therefore **not representable** —
@@ -617,8 +617,8 @@ body parsing, and before any store lock is taken.
 The token file (`--auth-token-file`) is generated on first start as 32 CSPRNG bytes in hex,
 written atomically at mode `0600`, and reused across restarts. `taskd` refuses to start if the
 containing directory grants anything to group or other. That protection model — directory
-`0700`, file `0600` — is defined once in `crates/andromeda-taskd/src/auth.rs`, asserted at
-startup, and a unit test asserts the shipped `andromeda-taskd.service` agrees with it. No file
+`0700`, file `0600` — is defined once in `crates/andromeda-daemon/src/auth.rs`, asserted at
+startup, and a unit test asserts the shipped `andromedad.service` agrees with it. No file
 in the repository hardcodes a uid or gid: the service identity is systemd's `DynamicUser`, and
 systemd is the only creator of the directory.
 

@@ -141,7 +141,7 @@ Intent
 | [`andromeda-core`](./crates/andromeda-core) | Intent、ActionPlan、L0–L3 风险、Capability、Evidence、恢复语义、任务状态机 |
 | [`andromeda-policy`](./crates/andromeda-policy) | deny-first 确定性授权、能力范围、过期、隔离等级与外部副作用确认 |
 | [`andromeda-runtime`](./crates/andromeda-runtime) | 原子 JSON 持久化、跨进程锁、DAG 校验、事件历史、乐观并发 |
-| [`andromeda-taskd`](./crates/andromeda-taskd) | 默认仅监听 loopback 的任务 HTTP 控制面 |
+| [`andromeda-taskd`](./crates/andromeda-daemon) | 默认仅监听 loopback 的任务 HTTP 控制面 |
 | [`andromeda-cli`](./crates/andromeda-cli) | 任务创建/查看/策略评估/状态转换和硬件探测 |
 | [`andromeda-hardware`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-hardware) | Linux/macOS/Windows 隐私友好探测与 HCM 评估 |
 | [`andromeda-migration`](https://github.com/oratis/Andromeda/tree/desktop-v0.1-final/crates/andromeda-migration) | profile 只读 inventory、校验和、应用候选与 migration manifest v1 |
@@ -360,7 +360,7 @@ cargo run --locked --bin andromeda -- \
 ### 启动本地任务服务
 
 ```bash
-RUST_LOG=info cargo run --locked --bin andromeda-taskd
+RUST_LOG=info cargo run --locked --bin andromedad
 ```
 
 ```bash
@@ -572,7 +572,7 @@ this is NOT andromeda-taskd's store — pass --connect <URL> for the daemon's ta
 不匹配一律 401 `unauthorized`，响应带 `WWW-Authenticate: Bearer`，且**不区分**是三者中的哪一种
 （区分只会帮助攻击者试探）。令牌比较是常数时间的。
 
-**保证点在 serve 接线，而不是配置校验**：`andromeda_taskd::app` 按值接收 `Authenticator`；
+**保证点在 serve 接线，而不是配置校验**：`andromeda_daemon::app` 按值接收 `Authenticator`；
 该类型没有 `Default`、没有公开字段、没有任何表示"无鉴权"的变体，所有构造函数都可失败并拒绝
 空或短于 32 字符的秘密。因此**匿名监听在类型上不可表示**——不存在能产生它的命令行开关、
 环境变量或单元指令。鉴权是**最外层**中间件，未认证请求在 Host 校验、请求体解析和任何
@@ -580,8 +580,8 @@ this is NOT andromeda-taskd's store — pass --connect <URL> for the daemon's ta
 
 令牌文件（`--auth-token-file`）在首次启动时生成 32 字节 CSPRNG 随机值（十六进制），
 以 `0600` 原子写入，重启复用。若其所在目录对 group/other 有任何权限，taskd 拒绝启动。
-该保护模型——目录 `0700`、文件 `0600`——**只在 `crates/andromeda-taskd/src/auth.rs` 定义一处**，
-启动时断言，并由单元测试断言镜像内的 `andromeda-taskd.service` 与之一致。
+该保护模型——目录 `0700`、文件 `0600`——**只在 `crates/andromeda-daemon/src/auth.rs` 定义一处**，
+启动时断言，并由单元测试断言镜像内的 `andromedad.service` 与之一致。
 仓库中**没有任何文件写死 uid/gid**：服务身份就是 systemd 的 `DynamicUser`，目录只由 systemd 创建。
 
 实际效果是把调用方从"本机任意进程/用户"收敛到"**服务账号与 root**"：
