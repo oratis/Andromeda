@@ -37,7 +37,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ```text
 andromeda task: reading the local task store at /home/you/project/.andromeda/state (in process;
-this is NOT andromeda-taskd's store — pass --connect <URL> for the daemon's tasks)
+this is NOT andromedad's store — pass --connect <URL> for the daemon's tasks)
 ```
 
 ## 4. 创建任务
@@ -126,13 +126,13 @@ cargo run --locked --bin andromeda -- \
 
 ```console
 $ andromeda --connect http://127.0.0.1:7777 task list
-andromeda task: reading andromeda-taskd at http://127.0.0.1:7777 (token .andromeda/taskd-token)
+andromeda task: reading andromedad at http://127.0.0.1:7777 (token .andromeda/taskd-token)
 { "tasks": [ ... ], "warnings": [] }
 andromeda task: taskd lists summaries only — no plan and no events. Read one task with
 `task show <TASK_ID>` for its history.
 
 $ andromeda --connect http://127.0.0.1:7777 task show TASK_ID
-andromeda task: reading andromeda-taskd at http://127.0.0.1:7777 (token .andromeda/taskd-token)
+andromeda task: reading andromedad at http://127.0.0.1:7777 (token .andromeda/taskd-token)
 { ... }
 andromeda task: showing 50 of 137 events; pass --events 137 for the rest (taskd's ceiling is 1000)
 ```
