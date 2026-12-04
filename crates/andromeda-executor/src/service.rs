@@ -29,7 +29,7 @@ use crate::output::{Chunk, OutputBudget, Stream, Utf8Splitter};
 use crate::profile::{MemoryFallback, Profile, ProfileSet, related, within};
 use crate::proto::{
     Account, Applied, HelperCapabilities, KillAllOk, OnDisconnect, ProfileName, Requirements,
-    Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
+    Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest, Started, StdioMode, StdioPlan,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::{
@@ -232,7 +232,8 @@ struct Inner {
     config: ExecConfig,
     running: Mutex<HashMap<ExecId, Running>>,
     inflight: Mutex<Vec<InflightEntry>>,
-    harness_applied: Mutex<Option<Applied>>,
+    /// The running LISA's `started` and the request it answered.
+    harness_started: Mutex<Option<(Started, SpawnRequest)>>,
 }
 
 /// The executor service `andromedad` holds (T06 §4.13).
@@ -320,7 +321,7 @@ impl ExecService {
                 config,
                 running: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(Vec::new()),
-                harness_applied: Mutex::new(None),
+                harness_started: Mutex::new(None),
             }),
         };
         for entry in leftover.execs {
@@ -356,21 +357,32 @@ impl ExecService {
         }
     }
 
-    /// Record the `applied` of the running LISA (from the supervisor).
-    pub fn set_harness_applied(&self, applied: Option<Applied>) {
-        *lock(&self.inner.harness_applied) = applied;
+    /// Record the running LISA (from the supervisor): its `started` and
+    /// the request it answered when it starts, `None` when it exits, fails
+    /// or its connection drops. A re-attached LISA has no `started`
+    /// record; pass `None` for it.
+    pub fn set_harness_started(&self, started: Option<(Started, SpawnRequest)>) {
+        *lock(&self.inner.harness_started) = started;
     }
 
-    /// T02's `ctx.isolation.harness`.
+    /// T02's `ctx.isolation.harness`: the running LISA's actual
+    /// attestation, or none when LISA is not running or its record does
+    /// not belong to its request.
     #[must_use]
     pub fn harness_attestation(&self) -> IsolationAttestation {
         let posture = self.inner.ctx.posture();
-        lock(&self.inner.harness_applied).as_ref().map_or_else(
-            || attest::none_attestation(posture.boundary),
-            |applied| {
-                attest::from_applied(applied, self.inner.config.kernel_uid, &posture, &[], &[])
-            },
-        )
+        lock(&self.inner.harness_started)
+            .as_ref()
+            .and_then(|(started, request)| {
+                attest::from_applied(
+                    started,
+                    request,
+                    self.inner.config.kernel_uid,
+                    &posture,
+                    &[],
+                )
+            })
+            .unwrap_or_else(|| attest::none_attestation(posture.boundary))
     }
 
     /// T02's `BrokerFacts.privileged_executor`.
@@ -978,7 +990,18 @@ async fn drive(
                             ProcessEvent::Spawned(s) => pid = s.pid,
                             ProcessEvent::Attached(_) => {}
                             ProcessEvent::Started(s) => {
-                                let attestation = attest::from_applied(&s.applied, inner.config.kernel_uid, &job.posture, &job.request.hidden_paths, &job.granted);
+                                // T02 decided on the prediction: a start that gives less
+                                // (or a record of another launch) is killed.
+                                let predicted = attest::predicted(Some(&job.caps), &job.profile, job.posture.boundary);
+                                let attestation = attest::from_applied(&s, &job.request, inner.config.kernel_uid, &job.posture, &job.granted)
+                                    .filter(|actual| attest::covers(actual, &predicted));
+                                let Some(attestation) = attestation else {
+                                    let _ = conn.control.send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group)).await;
+                                    break Outcome::failed(
+                                        ExitReason::SpawnFailed, None, "attestation_mismatch", Some("attestation".into()),
+                                        "the started process has less isolation than predicted".into(),
+                                    );
+                                };
                                 let enforcement = network_enforcement(job.request.network, &job.caps, &job.profile);
                                 let limits_applied = LimitsApplied {
                                     memory: if s.applied.cgroup { LimitMechanism::Cgroup } else if job.profile.memory_fallback == MemoryFallback::RlimitAs { LimitMechanism::Rlimit } else { LimitMechanism::None },

@@ -16,9 +16,9 @@ use andromeda_executor::backend::{BackendError, BoxFut, NoneBackend, SandboxBack
 use andromeda_executor::profile::builtin::FACTORY;
 use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
-    Account, Applied, AppliedLandlock, AppliedRlimits, Exit, ExitUsage, HelperCapabilities,
-    HelperMessage, KillAllOk, LandlockStatus, LiveSpawn, ProfileName, Signal, SignalTarget,
-    SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
+    Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, Exit, ExitUsage,
+    HelperCapabilities, HelperMessage, InetRule, KillAllOk, LandlockStatus, LiveSpawn, ProfileName,
+    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
 };
 use andromeda_executor::service::action_digest;
 use andromeda_executor::spawner::{ControlEvent, ProcessConnection, ProcessControl, ProcessEvent};
@@ -77,7 +77,10 @@ fn applied(request: &SpawnRequest) -> Applied {
             scopes: vec![],
             skipped: vec![],
         },
-        seccomp: None,
+        seccomp: Some(AppliedSeccomp {
+            policy: "standard".into(),
+            inet: InetRule::DenyAll,
+        }),
         cgroup: true,
         hidden_ok: true,
     }
@@ -126,7 +129,11 @@ async fn script(
             launch_digest: digest.clone(),
         }))
         .await;
-    let applied = applied(&request);
+    let mut applied = applied(&request);
+    // "weaker" starts without seccomp although the helper reported it.
+    if request.program == "weaker" {
+        applied.seccomp = None;
+    }
     let _ = events
         .send(ProcessEvent::Started(Started {
             spawn_id: id,
@@ -973,6 +980,34 @@ async fn a_vanished_client_kills_the_execution() {
         .cloned()
         .unwrap();
     assert_eq!(finished.data["reason"], "client_disconnected");
+}
+
+/// T02 decided on the predicted attestation: a start that gives less is
+/// killed before it is reported as started.
+#[tokio::test]
+async fn a_start_weaker_than_predicted_is_killed() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "weaker", &[]), None),
+        )
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Started { .. }))
+    );
+    let exit = last_exit(&events);
+    assert_eq!(exit.reason, ExitReason::SpawnFailed);
+    let error = exit.error.as_ref().unwrap();
+    assert_eq!(
+        (error.code.as_str(), error.step.as_deref()),
+        ("attestation_mismatch", Some("attestation"))
+    );
 }
 
 #[tokio::test]

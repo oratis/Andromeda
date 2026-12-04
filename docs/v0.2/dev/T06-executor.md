@@ -770,7 +770,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 | `stopped` | 紧急停止 | `signal` |
 | `posture_changed` | 出现新的个人数据挂载，重建沙箱（§4.14） | `signal` |
 | `client_disconnected` | HTTP 客户端断开，进程被终止 | `signal` |
-| `spawn_failed` | 启动器某步失败，或摘要不符 | 125 / 126 / 127；`error = {code, step, message}` |
+| `spawn_failed` | 启动器某步失败，或摘要不符，或实际证明不包含预测（`error.code = "attestation_mismatch"`、`step = "attestation"`，进程已被 KILL，不发 `started`） | 125 / 126 / 127；`error = {code, step, message}` |
 | `helper_lost` | 助手连接中断 | `null` |
 
 #### 4.12.7 截断与落盘
@@ -864,6 +864,7 @@ impl ExecService {
     pub async fn unblock(&self, accounts: &[Account]) -> Result<(), ExecError>;
     pub fn predicted_attestation(&self, profile: &ProfileName) -> IsolationAttestation;  // T02 ctx.isolation.executor
     pub fn harness_attestation(&self) -> IsolationAttestation;                            // T02 ctx.isolation.harness
+    pub fn set_harness_started(&self, started: Option<(Started, SpawnRequest)>);          // T04-6：LISA 启动时设置；退出、失败、断连或重新 attach 时置 None
     pub fn privileged_executor(&self) -> bool;                                           // T02 BrokerFacts.privileged_executor
 }
 ```
