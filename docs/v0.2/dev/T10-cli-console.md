@@ -153,11 +153,23 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 401 `principal_unknown` | 4 | `andromedad 不认识当前身份：uid=1002(alice) 不是 root，也不在 andromeda-operators 组里。让管理员执行 usermod -aG andromeda-operators alice 后重新登录，或用 sudo 运行本命令。` |
 | 403，被识别为 `tool` | 4 | `这条命令需要操作员。当前进程被识别为 tool（uid=1000 agent）——这是 agent 的工作身份，按设计不能批准、录入密钥、回滚或停止系统。请在独立的终端、SSH 会话或容器 exec 里以操作员身份运行。` |
 | 403，被识别为 `harness` | 4 | `这条命令需要操作员。当前进程被识别为 harness（uid=951 lisa）。LISA 及其子进程可以提出变更、查询自己会话的记录，但不能做决定。` |
-| 403，被识别为 `operator` | 4 | `操作员不能调用这个端点（它只属于 harness）。` 只会出现在 `gate` 被人手工运行时 |
+| 403，被识别为 `operator` | 4 | `操作员不能调用这个端点（它属于别的主体：harness 或宿主应用）。` 出现在 `gate` 被人手工运行、或调用只给 host 的端点（如 `/v2/secrets/load`）时 |
+| 403 且带 `details.reason` | 4 | 按原因解释，并附上 `details.evidence`；`agent_surface`（F04 §4.2 第 4 步、§6.2.2）：`守护进程拒绝从 agent 自己的桌面或终端发起这项操作：操作员的决定必须来自独立的终端、SSH 会话、容器 exec 或宿主应用。` 不认识的原因原样给出（转义后）。有原因时不再查 `whoami`、不用上面按主体的说明 |
 | 403 `ring0_immutable` | 5 | `这项修改触及信任内核本身，不能通过变更管线完成；它只随版本发布更新。` |
 | 503 `stopped` | 9 | `系统处于紧急停止状态（自 15:04:05Z，由 operator 触发）。恢复：andromeda resume。` |
 
 ### 4.4 全局约定
+
+现状（T10-3）：已实现 `--socket`、`--json`、`-q`；`--lang` 与中文目录随 T10-4，`--color`、`--yes` 随第一条用到它们的命令加入（输出目前不着色）。
+`--json` 下出错时 stderr 末行的 `error` 取守护进程的错误码，CLI 自身的失败（连不上、版本不符等）记为 `cli_error`。
+退出码按 [`failure.rs`](../../../crates/andromeda-cli/src/failure.rs) 的表逐码锁定：上表未列出的码中，`exec_not_authorized`、`action_mismatch`、`authorization_stale`
+与 `ring0_immutable`、`approval_required`、`posture_violation` 一样为 5；`host_managed` 与其他 403 为 4；`limit_exceeded` 与 429 同为 9；其余 4xx、5xx 为 1。
+401 的说明里用户名取自 `/etc/passwd`（只用于文案，不查目录服务）；403 的说明在 `whoami` 也被拒时退回守护进程原文，退出码不变。
+
+现状（T10-3 评审后）：401 的说明按本地文件与本进程的组分三种：不在 `andromeda-operators` 组里（`/etc/passwd` 里有用户名时给出 `usermod` 命令，没有时——目录服务账户——不给，因为 `usermod` 不接受数字 UID）；
+`/etc/group` 里已列为成员但本进程不带该组（本次登录早于加组：重新登录或 `newgrp`）；本进程已带该组（守护进程的成员关系缓存 60 秒，T04 §4.4：一分钟后重试）。
+身份取有效 UID（`geteuid`），与守护进程从 socket 读到的一致。503 `stopped` 的说明带上 `details.since` 与 `details.by`（守护进程给出时）。
+连接在应答之前就关闭（`EmptyResponse`）与连不上一样退出 3。`version` 区分连不上、被拒绝（401/403）、API 版本不符与应答里没有版本，`--json` 下另给 `daemon_error`。
 
 **全局参数**
 
@@ -174,14 +186,20 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 **输出规则**
 
 1. stdout 只有数据。横幅、进度、提示、警告、错误全部走 stderr。
-2. `--json`：只对应一个端点的命令，stdout 就是该端点的响应体（pretty 格式），CLI 不另造形状；
+2. `--json`：只对应一个端点的命令，stdout 就是该端点的响应体，CLI 不另造形状；
+   现状（T10-3 评审后）：逐字节原样输出（`Client::send_raw`，只校验是 JSON），不重新排版——重新序列化会给键排序。末尾没有换行时补一个；
    组合型命令（`doctor`、`rescue status`）的形状在本文给出。流式命令输出 NDJSON。
 3. `--json` 下出错：stdout 为空，stderr 最后一行是 `{"error":"forbidden","message":"…","exit_code":4}`。
+   现状（T10-3 评审后）：错误有原因链时另加 `"causes":[…]`；clap 的用法错误（`"error":"usage"`）与已归档命令（`"error":"archived"`）同样以这一行结束，退出码 2。
+   stdout 被关闭时（例如接到 `head -0`）写入失败按运行时失败退出 1，不会 panic（101）；`-q` 也压住 `task` 的横幅与提示行。
 4. 人读表格：非 TTY 时不着色、不截断；TTY 时按终端宽度截断最后一列并以 `…` 结尾。中文按显示宽度对齐。
 5. 时间：人读用 `YYYY-MM-DD HH:MM UTC`；JSON 用 RFC 3339。
 6. ID：人读显示前 8 位，输入接受不少于 8 位的唯一前缀；**非交互地改变状态时必须给完整 ID**。
 7. 一切来自 harness 或模型的文本（摘要、命令行、差异、路径）先过 `output::sanitize`：
    C0/C1 控制字符、ESC、双向控制符（U+202A–202E、U+2066–2069）、零宽字符显示成 `\x1b`、`\u{202e}` 这样的可见转义。
+   现状（T10-3 评审后）：`sanitize` 只放过换行与制表符，用于多行文本；单行字段（主体、监听器、错误文本、原因）用 `sanitize_line`，换行与制表符也转义，伪造不出额外的输出行。
+   另外转义的不可见字符：Unicode 标签字符 U+E0000–E007F、U+2061–2064、U+2028/2029、变体选择符 U+FE00–FE0F 与 U+E0100–E01EF、韩文填充符（U+115F、U+1160、U+3164、U+FFA0）、U+034F、U+17B4/17B5。
+   失败输出统一在 `Output::fail` 里转义，`task --connect` 转述的 taskd 消息与 `hardware` 的错误也经过这里。
 8. 密钥值只从 TTY（关闭回显）或 stdin 读入，永远不出现在参数、环境变量与输出里。
 
 **退出码**
@@ -519,6 +537,9 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 `andromeda completions bash|zsh|fish` 把补全脚本写到 stdout，用 `clap_complete` 生成（新依赖，MIT 或 Apache-2.0）。
 镜像构建时生成并安装到各 shell 的标准目录（T12）。只补全子命令与参数，不做 ID 的动态补全。
 `andromeda version [--json]` 输出 CLI 版本、构建提交、目标三元组；连得上时附带守护进程版本。
+现状（T10-3）：目标三元组由 `build.rs` 记录；构建提交取构建时的环境变量 `ANDROMEDA_BUILD_COMMIT`（T17 的发布流水线设置），没有则为 `unknown`；
+守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
+`whoami` 的人读输出为 `operator (uid 1001, listener control)` 一行。
 
 ### 4.7 console TUI
 
@@ -747,6 +768,8 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - 不引入 i18n 框架；带参数的消息是带字段的枚举变体，格式化在各语言文件里完成，语序可以不同。
 - 语言选择见 §4.4。**JSON 输出、错误码、审计事件名、命令与参数名不本地化。**
 - 守护进程返回的 `message` 字段是英文；CLI 对 [00 §4.4](./00-conventions.md) 里的每个错误码有自己的本地化说明，把服务端的 `message` 附在后面。
+  现状（T10-3）：目前只有 401、403（按主体与按原因）、`ring0_immutable`、`stopped` 有自己的说明；其余错误码的本地化说明与中文目录一起由 T10-4 补齐。
+  `Who`（“uid=…(…)”）也由各语言文件渲染，不再有目录之外的英文。
 
 ### 4.10 失败路径
 
@@ -869,6 +892,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 |---|---|---|---|
 | 1 | [00 §4.3](./00-conventions.md) 给 `GET /v2/approvals`、`GET /v2/approvals/{id}`、`GET /v2/audit` 注明支持 `wait_seconds` 长轮询 | console 与 `gate` 都靠它避免忙轮询 | 按 F04 §5.4、F06 §3.4 定义的查询参数 |
 | 2 | 00 §4.3 增加 `GET /v2/sessions`（operator、host） | 操作员可以关闭会话，但没有办法列出会话 | 只提供 `session show|close`，ID 从审计或待确认事项里取 |
+| 3 | 00 §6 登记构建期变量 `ANDROMEDA_BUILD_COMMIT`（只在构建时读，写进 `andromeda version`） | 00 §6 列出全部环境变量，构建期的这一个还没有 | 未设置时显示 `unknown`；需要架构评审后再改 00 |
 | 3 | 00 §4.3 增加状态卷在线导出的端点，或明确“导出只能离线” | 目前没有任何端点能让运行中的系统产生一致的快照 | 离线导出（§4.6.9） |
 | 4 | 00 §3.3 的 `kernel/` 清单补上 `.lock`（T04 已使用）并写明“持有它即代表守护进程在运行” | rescue 直接模式以它为依据 | 按 T04 §4.3 第 3 步 |
 | 5 | 00 §1.3 `andromeda` 一行补充：`state`、`rescue` 的直接模式需要 root | 运行身份一栏现在只写“调用者身份” | — |
