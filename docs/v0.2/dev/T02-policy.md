@@ -423,6 +423,11 @@ evaluate(rules, env, req, ctx):
 
 码是稳定字符串，改名即破坏性变更；`message` 面向人、可本地化、不稳定。新增码要改这张表和 `reason.rs` 的锁定测试。
 
+**现状（T02-4）**：注册表是 [`reason.rs`](../../../crates/andromeda-policy/src/reason.rs) 的 `ReasonCode`（码、效果、`from_code`、生成 T01 `Reason`）。
+[`tests/reasons.rs`](../../../crates/andromeda-policy/tests/reasons.rs) 锁定顺序、码与效果，并直接解析本表逐行比对。`ReasonCode::unrated()` 标出评级前的拒绝
+（`stopped`、`principal_mismatch`、`envelope_expired`、`envelope_stale`、`session_closed`、`unsupported_call_shape`、`invalid_action`、`ring0_immutable`），
+测试确认它与 T01 `Decision` 的线上校验（ADR 0013）一致。
+
 | 码 | 效果 | 何时 |
 |---|---|---|
 | `stopped` | Deny | 紧急停止中 |
