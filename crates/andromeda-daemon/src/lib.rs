@@ -8,6 +8,8 @@ pub mod check;
 #[cfg(unix)]
 pub mod config;
 #[cfg(unix)]
+pub mod endpoints;
+#[cfg(unix)]
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;

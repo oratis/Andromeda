@@ -21,6 +21,9 @@ axum.workspace = true
 # no new crate to the lockfile.
 chrono.workspace = true
 clap.workspace = true
+# Buffers request bodies under the per-endpoint limit (`src/endpoints.rs`).
+# Already locked through axum, so this adds no lockfile entry.
+http-body-util = "0.1.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -39,7 +42,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
-http-body-util = "0.1.3"
 tempfile = "3.20.0"
 tower = { version = "0.5.2", features = ["util"] }
 
