@@ -13,8 +13,8 @@ use andromeda_core::{
     Action, ApprovalId, Budget, CallRequest, CapabilityId, ChangeClassification, ChangeId,
     ConfirmationPolicy, Effect, EgressControl, Envelope, ExecConstraints, ExecLimits, FileAccess,
     GenerationId, Grant, GrantSource, HostPattern, IsolationAttestation, IsolationLevel,
-    NetworkNeed, PackageOperations, PermissionMode, Posture, PostureKind, Principal,
-    ProgramSelector, Reason, Resource, RiskLevel, SessionOrigin, TaintState, Usage,
+    ModelPurpose, NetworkNeed, PackageOperations, PermissionMode, Posture, PostureKind, Principal,
+    ProgramSelector, ProviderId, Reason, Resource, RiskLevel, SessionOrigin, TaintState, Usage,
     isolation_satisfied,
 };
 use chrono::{DateTime, Utc};
@@ -907,8 +907,13 @@ impl<'a> Evaluator<'a> {
             );
         }
 
-        // 9. Confirmation.
-        if need == ConfirmationPolicy::OncePerSession
+        // 9. Confirmation. A model call never asks: every turn would stop (§4.11).
+        if matches!(action, Action::ModelCall { .. }) && need != ConfirmationPolicy::Never {
+            out.hit(
+                ReasonCode::NoGrant,
+                "a model call cannot ask, and its grant or a rule requires confirmation",
+            );
+        } else if need == ConfirmationPolicy::OncePerSession
             && !out.chosen.is_empty()
             && out
                 .chosen
@@ -1265,4 +1270,37 @@ fn compose(
         }
     }
     verdict
+}
+
+/// Fixed call ID of the model-call fast path. Model calls never ask, so the
+/// verdict does not depend on the call ID, tool or input digest.
+const MODEL_CALL_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+/// The gateway's hot path for one model request (T02 §4.11, T05).
+///
+/// Identical to [`evaluate`] on a call with this single `model_call` action;
+/// a test compares the two over a grid of inputs.
+///
+/// # Panics
+/// Never: the fixed call ID is a valid UUID v4, which a test checks.
+#[must_use]
+pub fn evaluate_model_call(
+    rules: &RuleSet,
+    envelope: &Envelope,
+    provider: &ProviderId,
+    model: &str,
+    ctx: &EvalContext<'_>,
+) -> Verdict {
+    let request = CallRequest {
+        call: MODEL_CALL_ID.parse().expect("a valid fixed call ID"),
+        tool: "model".to_owned(),
+        actions: vec![Action::ModelCall {
+            provider: provider.clone(),
+            model: model.to_owned(),
+            purpose: ModelPurpose::Other,
+        }],
+        summary: String::new(),
+        input_digest: String::new(),
+    };
+    evaluate(rules, envelope, &request, ctx)
 }

@@ -435,7 +435,7 @@ evaluate(rules, env, req, ctx):
 - **`deny_host` 的端口**：规则限定了端口而请求没带显式端口时按命中处理（证明不了不命中）。
 - **`exec_rule` 的程序名**：规则是裸名时按请求程序的文件名比较；规则是绝对路径而请求是裸名（PATH 解析在执行器）时按文件名比较，宁可多拦。
 - **子代理信封**没有模板，第 5 步的兜底按 `deny`（§4.5 的“同父会话”需要父会话事实，见 §9 第 8 条）。
-- **原因的合成**：最终 `Deny` 列出所有拒绝类码以及本会询问的码（按请求顺序）；`Ask` 只列询问类码；`Allow` 只列放行类码。每个动作最多 8 条。
+- **原因的合成**：最终 `Deny` 列出所有拒绝类码以及本会询问的码（按请求顺序）；`Ask` 只列询问类码；`Allow` 只列放行类码。每个动作最多 8 条，同一动作里同一个码只记一次，保留最先、最具体的说明（T02-6）。
 - `ExecConstraints.limits`：`memory_bytes`、`max_processes` 取 min(请求值或 `[exec] max`, `[exec] max`, `ceiling`)，因此总有值；`cpu_seconds` 取请求值与会话剩余量的较小者，二者都没有时为空。
 - **个人挂载的子树规则**：删除、移动或把可写根设在某个个人挂载点的**祖先**上，与落在挂载点内一样，只能由人签发的授权覆盖；按整个动作判断，动作的每个单元都受此约束。
   `[[confirm]]` 的 `path_roots` 同样适用子树规则（移动 `.git` 也要确认 `.git/hooks` 规则）。
@@ -451,7 +451,7 @@ evaluate(rules, env, req, ctx):
 - **变更摘要**：`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`（T08 存储里的内容），请求里的 `content_digest` 与它不一致或没有 `ctx.change` 时判 `classification_mismatch`。
 - **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
 - `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
-- 尚未实现、由后续工作项补上：`ctx.approval` 的批准复核（T02-7，目前 Ask 恒为 Ask）；`PackageChange`、`ModelCall` 的专用规则与 `evaluate_model_call`（T02-6）；
+- 尚未实现、由后续工作项补上：`ctx.approval` 的批准复核（T02-7，目前 Ask 恒为 Ask）；
   `HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
 
 ### 4.8 原因码注册表
@@ -573,6 +573,12 @@ evaluate(rules, env, req, ctx):
 | 白名单外 | 可询问的会话 → `grant_required`，批准时可选“仅此一次”或“本会话”；不可询问的会话 → `no_grant` |
 | `Execute.network` | `none`、`gateway_only` 不需要 `Network` 授权；`allowlist` 表示沙箱只能访问本信封 `Network` 授权列出的主机（清单由 T06 从信封取）；`full` 需要 `Resource::Exec.network = full`，出厂模板不授予 |
 | 模型服务商 | 不进白名单：模型流量只经网关 |
+
+**现状（T02-6）**：`evaluate_model_call` 用固定的调用 ID 组装只含一个 `model_call` 的请求后调用 `evaluate`，因此两者恒等；
+[`tests/egress_package_model.rs`](../../../crates/andromeda-policy/tests/egress_package_model.rs) 在 128 组输入（停止、网关、主体、预算、授权确认策略、服务商与模型）上逐项比对（P7 的属性测试随 T02-8）。
+落实“永不询问”：覆盖 `ModelCall` 的授权或某条 `[[confirm]]` 规则要求确认时，判定为 `Deny no_grant`，而不是 `Ask`。
+软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
+`manager = other` 只有操作员签发的授权能覆盖。
 
 ### 4.12 L3 确认摘要
 
