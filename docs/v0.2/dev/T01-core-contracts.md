@@ -3,6 +3,8 @@
 > 所属：技术模块。里程碑：M0 设计评审，M1 实现，M2 扩展变更相关类型。
 > 先读：[00 共享约定](./00-conventions.md)、[目标架构 §8](../02-target-architecture.md)。
 
+[M0 契约评审与待决项](../../reviews/m0-schema-v2.md)
+
 ## 1. 目的与范围
 
 `andromeda-core` 是全系统共享的词汇表：不做 I/O，不依赖其他内部 crate，只定义类型、不变量和纯函数。
