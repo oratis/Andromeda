@@ -170,6 +170,9 @@ pub struct Stats {
 
 type AckSender = oneshot::Sender<Result<Ack, WriterError>>;
 
+/// Makes the next segment from the head of the current one.
+pub type MakeLog = Box<dyn FnOnce(&ChainHead) -> Result<ChainedLog, ChainError> + Send>;
+
 enum Command {
     Write(Txn, AckSender),
     Add(
@@ -177,10 +180,11 @@ enum Command {
         Box<ChainedLog>,
         oneshot::Sender<Result<(), WriterError>>,
     ),
-    /// Sync the old log, then use the new one under the same id.
+    /// Sync the old log, then continue under the same id with the log the
+    /// factory makes from the old log's head (segment rotation).
     Replace(
         LogId,
-        Box<ChainedLog>,
+        MakeLog,
         oneshot::Sender<Result<ChainHead, WriterError>>,
     ),
     /// Sync and drop a log, returning its head.
@@ -312,12 +316,19 @@ impl Writer {
             .map_err(|_| WriterError::Stopped)?
     }
 
-    /// Sync the current log under `id` and continue with `log` (segment rotation).
+    /// Rotate: sync the current log under `id`, then continue with the log
+    /// `make` creates from its head. Both happen on the writer thread, so no
+    /// append can slip in between. Returns the old head.
     ///
     /// # Errors
-    /// The writer stopped or failed, or the id is unknown.
-    pub async fn replace_log(&self, id: LogId, log: ChainedLog) -> Result<ChainHead, WriterError> {
-        self.send(|r| Command::Replace(id, Box::new(log), r))
+    /// The writer stopped or failed, the id is unknown, or `make` failed
+    /// (the old log then stays in use).
+    pub async fn replace_log(
+        &self,
+        id: LogId,
+        make: impl FnOnce(&ChainHead) -> Result<ChainedLog, ChainError> + Send + 'static,
+    ) -> Result<ChainHead, WriterError> {
+        self.send(|r| Command::Replace(id, Box::new(make), r))
             .await?
             .await
             .map_err(|_| WriterError::Stopped)?
@@ -475,11 +486,14 @@ impl State {
                 };
                 let _ = reply.send(result);
             }
-            Command::Replace(id, log, reply) => {
-                let result = self.sync_one(&id);
-                if result.is_ok() {
-                    self.logs.insert(id, *log);
-                }
+            Command::Replace(id, make, reply) => {
+                let result = self.sync_one(&id).and_then(|head| match make(&head) {
+                    Ok(log) => {
+                        self.logs.insert(id, log);
+                        Ok(head)
+                    }
+                    Err(e) => Err(WriterError::Rejected(e.to_string())),
+                });
                 let _ = reply.send(result);
             }
             Command::Remove(id, reply) => {

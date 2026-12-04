@@ -383,15 +383,32 @@ async fn rotation_hands_over_to_a_continued_segment() {
         .write(txn(vec![note("audit", "one")], Durability::Batched))
         .await
         .unwrap();
-    let next = ChainedLog::create(
-        &dir.path().join("audit-2.jsonl"),
-        &ChainStart {
-            first_seq: 2,
-            prev: last.assigned[0].hash.clone(),
-        },
-    )
-    .unwrap();
-    let old = w.replace_log(LogId::new("audit"), next).await.unwrap();
+    // A factory that fails keeps the old segment in use.
+    let refused = w
+        .replace_log(LogId::new("audit"), |_| {
+            Err(andromeda_runtime::ChainError::Rejected {
+                path: "x".into(),
+                reason: "no".into(),
+            })
+        })
+        .await;
+    assert!(matches!(refused, Err(WriterError::Rejected(_))));
+    let path = dir.path().join("audit-2.jsonl");
+    let hash = last.assigned[0].hash.clone();
+    let old = w
+        .replace_log(LogId::new("audit"), move |head| {
+            // The factory sees the head at the moment of rotation.
+            assert_eq!((head.seq, &head.hash), (1, &hash));
+            ChainedLog::create(
+                &path,
+                &ChainStart {
+                    first_seq: head.seq + 1,
+                    prev: head.hash.clone(),
+                },
+            )
+        })
+        .await
+        .unwrap();
     assert_eq!(old.seq, 1);
     let ack = w
         .write(txn(vec![note("audit", "two")], Durability::Sync))

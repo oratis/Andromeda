@@ -20,5 +20,6 @@ pub use service::{
 };
 pub use store::{FileTaskStore, ListWarning, StoreError, TaskListing};
 pub use writer::{
-    Ack, Append, AppendCtx, Assigned, Durability, LogId, Txn, Writer, WriterConfig, WriterError,
+    Ack, Append, AppendCtx, Assigned, Durability, LogId, MakeLog, Txn, Writer, WriterConfig,
+    WriterError,
 };
