@@ -2,12 +2,12 @@
 
 2026-12-04。范围是 Linux CLI 的 T01，以及其在 F01–F07、T02 和 T03 中的读写方。核对基线为 v0.1 `937f3d8` 的 Rust 代码与开发交接文档。本文给出实现前的勘误与待决 wire 形态，供架构评审。M1 可先执行 T01-1 的模块迁移，并用原有测试验证兼容性；发行前仍需按 T01 §5 运行序列化、签名、策略和存储测试。
 
-## 签名前需确定的两处 wire 语义
+## 签名与持久化的架构评审
 
 | 项目 | 冲突与影响 | 提请确认的实现和验收 |
 |---|---|---|
 | Ring 0 拒绝的风险字段 | T01 §4.4 将 Ring 0 的风险下限定义为 None。§4.8 和 T02 §4.6 的 Decision/Verdict 又要求实值 RiskLevel。T02 §4.7 的纯 Ring 0 调用应以 ring0_immutable 拒绝，T03 §4.3.2 要原样保存 Decision，F06 §3.4 要能读取审计。现有四个风险等级都无法表示“策略禁止评级”。 | 建议在未进入评级的拒绝中采用显式 JSON null，成功与询问始终带正常级别。多动作调用如果包含不可评级的 Ring 0 变更，整体拒绝且 risk=null。将提早拒绝的空动作等形状错误一并定义。由 T01、T02、T03、F06 共用 golden，以免 UI 或重放层补成 L0。 |
-| 软件包授权包含哪些操作 | T01 §4.5 签名的 Resource::Package 只有 manager、names。T02 §4.3 和 §4.11 按 operations 区分 install、upgrade、remove，基础模板只允许前两种；§4.10 明确增加 operations 属于放宽。单凭现有资源无法表达“允许安装和升级”。 | 建议签名资源增加必填、非空且去重的 operations 集合；Grant::covers 同时匹配管理器、全部包名和操作。固定 install 可覆盖、remove 不覆盖的同名包用例。显式校验未知及缺失操作，确认摘要、Grant 签名与策略表使用同一规范顺序。 |
+| 软件包授权包含哪些操作 | T01 §4.5 签名的 Resource::Package 只有 manager、names。T02 §4.3 和 §4.11 按 operations 区分 install、upgrade、remove，基础模板只允许前两种；§4.10 明确增加 operations 属于放宽。单凭现有资源无法表达“允许安装和升级”。 | 已于 2026-12-04 确认（[ADR 0012](../adr/0012-package-operation-scope.md)）。签名资源包含必填、非空且唯一的 operations 集合；Grant::covers 同时匹配管理器、全部包名和操作。固定 install 可覆盖、remove 不覆盖的同名包用例。显式校验未知及缺失操作，确认摘要、Grant 签名与策略表使用同一规范顺序。 |
 
 以上变更涉及公共契约，应与 T01 和对应消费方一同评审。签发 Grant 或把 Decision 写入 T03 之前须选定持久化表示。
 

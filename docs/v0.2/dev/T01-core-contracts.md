@@ -212,7 +212,7 @@ pub enum Resource {
     Model { provider: ProviderId, models: Vec<String> },   // 条目可用尾部通配，如 "claude-*"
     Secret { name: SecretName },       // 授予“经代理使用”的权利，永远拿不到值
     SystemSetting { key: String },
-    Package { manager: PackageManager, names: Vec<String> }, // ["*"] 表示任意
+    Package { manager: PackageManager, names: Vec<String>, operations: PackageOperations }, // ["*"] 表示任意
     Harness { max_ring: Ring, kinds: Vec<HarnessKind>, allow_executable: bool },
     ExternalService { service: String, operation: String },
 }
@@ -247,6 +247,11 @@ pub struct Grant {
     pub signature: CapabilitySignature,        // 必填：v2 里不存在未签名的授权
 }
 ```
+
+T01-4 的网络选择器已实现于 [grant.rs](../../../crates/andromeda-core/src/grant.rs)。构造和反序列化共享校验；精确 IP 按地址值比较，后缀只匹配子域，有端口的授权要求请求显式携带相同端口。后缀的最小范围按 T02 §4.11 校验，公共后缀表仍待 §8 决定。
+
+软件包授权签入管理器、包名范围和必填的非空 `operations` 集合。每次变更须同时匹配管理器、全部包名和所请求的操作。安装授权只允许 `install`，升级、卸载分别需要 `upgrade`、`remove`。参见 [ADR 0012](../../adr/0012-package-operation-scope.md)。
+`Grant::covers` 针对一个覆盖单元做纯范围判断；签名验证、主体与会话绑定、有效期、预算和确认由调用方另行检查。列出的裸程序名要求执行器提供其受信 PATH 解析结果，缺少结果时该条目不匹配。签名字段沿用 `{key_id, sig}`，具体签发和验签接口归 T01-8。
 
 与 v1 的差别及原因：
 

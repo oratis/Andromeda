@@ -17,7 +17,7 @@ pub enum InvalidId {
     Name(&'static str),
 }
 
-fn parse_uuid(value: &str) -> Result<Uuid, InvalidId> {
+pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, InvalidId> {
     let id = Uuid::parse_str(value).map_err(|_| InvalidId::Uuid)?;
     if id.get_version_num() != 4
         || id.get_variant() != Variant::RFC4122

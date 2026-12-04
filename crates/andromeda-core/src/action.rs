@@ -154,14 +154,14 @@ pub enum InvalidAction {
     ContentDigest,
 }
 
-fn check_path(path: &Path) -> Result<(), InvalidAction> {
+pub(crate) fn check_path(path: &Path) -> Result<(), InvalidAction> {
     if path.as_os_str().as_encoded_bytes().contains(&0) || normalized_absolute(path).is_none() {
         return Err(InvalidAction::Path);
     }
     Ok(())
 }
 
-fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
+pub(crate) fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
     if program.is_empty()
         || program.contains('\0')
         || (program.contains('/') && check_path(Path::new(program)).is_err())
@@ -181,7 +181,7 @@ fn check_argv(program: &str, args: &[String]) -> Result<(), InvalidAction> {
     Ok(())
 }
 
-fn check_host(host: &str) -> Result<(), InvalidAction> {
+pub(crate) fn check_host(host: &str) -> Result<(), InvalidAction> {
     let bare = host.strip_suffix('.').unwrap_or(host);
     if bare.parse::<IpAddr>().is_ok() {
         return Ok(());
@@ -206,7 +206,7 @@ fn check_host(host: &str) -> Result<(), InvalidAction> {
     Ok(())
 }
 
-fn valid_package(name: &str) -> bool {
+pub(crate) fn valid_package(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() <= 128
         && bytes
@@ -307,6 +307,35 @@ impl Action {
                 Err(InvalidAction::ContentDigest)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Return the authorization checks required for this action, in request order.
+    /// Move requires separate source and destination grants. Execute requires
+    /// an execution grant as well as write access to each requested root.
+    #[must_use]
+    pub fn coverage_units(&self) -> Vec<Self> {
+        match self {
+            Self::MoveFile {
+                source,
+                destination,
+            } => vec![
+                Self::DeleteFile {
+                    path: source.clone(),
+                },
+                Self::WriteFile {
+                    path: destination.clone(),
+                },
+            ],
+            Self::Execute { write_roots, .. } => std::iter::once(self.clone())
+                .chain(
+                    write_roots
+                        .iter()
+                        .cloned()
+                        .map(|path| Self::WriteFile { path }),
+                )
+                .collect(),
+            _ => vec![self.clone()],
         }
     }
 
