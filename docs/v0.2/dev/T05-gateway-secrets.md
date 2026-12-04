@@ -525,6 +525,10 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 
   令牌在 LISA 进程的整个生命周期内不变（进程环境无法热更新），轮换的粒度就是 LISA 重启。
 - **校验**：取出候选值 → 长度必须 68 且以 `agw_` 开头（否则直接拒绝，泄露长度无害）→ 对 sha256 与每条未过期记录用 `subtle::ConstantTimeEq` 比较。
+- 现状（T05-6，[`token.rs`](../../../crates/andromeda-gateway/src/token.rs)）：`TokenStore` 与密钥库共用 `kernel/secrets/` 及其权限检查和原子写。
+  与上面的 JSON 相比，每条记录多一个可选的 `budget`（令牌预算）：心跳运行期间若 `andromedad` 重启，令牌预算的上限不丢；对它的用量仍只在内存里。
+  启动时读回文件会去掉已过期记录并重写；文件不可解析时按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。
+  `IssuedToken` 没有 `Serialize`、`Display`（编译期断言），`Debug` 遮蔽，明文只经 `value()` 交给派生请求，随 drop 清零。
 
 各 SDK 把令牌放在哪里、网关从哪里取：
 
