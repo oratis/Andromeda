@@ -239,17 +239,37 @@ pub(crate) fn valid_package(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+._/@-".contains(b))
 }
 
+/// Whether the supervisor owns this environment variable under the v2 contract.
+#[must_use]
+pub fn is_reserved_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("ANDROMEDA_")
+        || upper.ends_with("_PROXY")
+        || name.starts_with("LISA_")
+        || name.starts_with("LD_")
+        || matches!(name, "PATH" | "HOME")
+}
+
+impl NetworkNeed {
+    /// Intersect two upper bounds on the permitted network access.
+    #[must_use]
+    pub const fn narrower(self, other: Self) -> Self {
+        use NetworkNeed::{Allowlist, Full, GatewayOnly, None};
+        match (self, other) {
+            (None, _) | (_, None) => None,
+            (GatewayOnly, _) | (_, GatewayOnly) => GatewayOnly,
+            (Allowlist, _) | (_, Allowlist) => Allowlist,
+            (Full, Full) => Full,
+        }
+    }
+}
+
 fn validate_env_vars(vars: &BTreeMap<String, String>) -> Result<(), InvalidAction> {
     for (name, value) in vars {
-        let upper = name.to_ascii_uppercase();
         if name.is_empty()
             || name.contains(['=', '\0'])
             || value.contains('\0')
-            || upper.starts_with("ANDROMEDA_")
-            || upper.ends_with("_PROXY")
-            || name.starts_with("LISA_")
-            || name.starts_with("LD_")
-            || matches!(name.as_str(), "PATH" | "HOME")
+            || is_reserved_env_name(name)
         {
             return Err(InvalidAction::Environment);
         }

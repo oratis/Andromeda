@@ -477,12 +477,16 @@ fn under(root: &Path, candidate: &Path) -> bool {
         })
 }
 
-fn network_rank(network: NetworkNeed) -> u8 {
-    match network {
-        NetworkNeed::None => 0,
-        NetworkNeed::GatewayOnly => 1,
-        NetworkNeed::Allowlist => 2,
-        NetworkNeed::Full => 3,
+impl ConfirmationPolicy {
+    /// Combine confirmation requirements from the action, grant and session.
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        use ConfirmationPolicy::{Always, Never, OncePerSession};
+        match (self, other) {
+            (Always, _) | (_, Always) => Always,
+            (OncePerSession, _) | (_, OncePerSession) => OncePerSession,
+            (Never, Never) => Never,
+        }
     }
 }
 
@@ -533,7 +537,7 @@ impl Grant {
             ) => {
                 programs.permits(program, &resolve)
                     && cwd_roots.iter().any(|r| under(r, cwd))
-                    && network_rank(*requested) <= network_rank(*network)
+                    && requested.narrower(*network) == *requested
             }
             (
                 Resource::Network { host, port },
