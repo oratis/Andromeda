@@ -131,7 +131,7 @@ impl PriceRow {
         cache_read: u64,
         cache_write: u64,
     ) -> u64 {
-        let total: u128 = [
+        let total = [
             (input, self.input_usd_micros_per_mtok),
             (output, self.output_usd_micros_per_mtok),
             (cache_read, self.cache_read_usd_micros_per_mtok),
@@ -139,7 +139,7 @@ impl PriceRow {
         ]
         .iter()
         .map(|(tokens, rate)| u128::from(*tokens) * u128::from(*rate))
-        .sum();
+        .fold(0u128, u128::saturating_add);
         u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
     }
 }
@@ -210,6 +210,18 @@ cache_write_usd_micros_per_mtok = 1250000
         assert_eq!(row.cost_usd_micros(0, 0, 0, 0), 0);
         assert_eq!(
             row.cost_usd_micros(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            u64::MAX
+        );
+        // Review of #105: four maximal products overflow u128 when added.
+        let maximal = PriceRow {
+            input_usd_micros_per_mtok: u64::MAX,
+            output_usd_micros_per_mtok: u64::MAX,
+            cache_read_usd_micros_per_mtok: u64::MAX,
+            cache_write_usd_micros_per_mtok: u64::MAX,
+            ..row.clone()
+        };
+        assert_eq!(
+            maximal.cost_usd_micros(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
             u64::MAX
         );
     }

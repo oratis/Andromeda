@@ -68,6 +68,13 @@ impl BaseUrl {
             None => (rest, ""),
         };
         let path = path.strip_suffix('/').unwrap_or(path);
+        // RFC 3986 pchar without pct-encoded and "@" (refused above).
+        if !path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:".contains(&byte))
+        {
+            return Err("path may contain only RFC 3986 path characters".into());
+        }
         if path
             .split('/')
             .skip(1)
@@ -107,13 +114,21 @@ impl BaseUrl {
     }
 }
 
-impl fmt::Display for BaseUrl {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BaseUrl {
+    /// `scheme://host[:port]`, without the path.
+    #[must_use]
+    pub fn origin(&self) -> String {
         let scheme = match self.scheme {
             Scheme::Https => "https",
             Scheme::Http => "http",
         };
-        write!(formatter, "{scheme}://{}{}", self.authority(), self.path)
+        format!("{scheme}://{}", self.authority())
+    }
+}
+
+impl fmt::Display for BaseUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}{}", self.origin(), self.path)
     }
 }
 
@@ -168,6 +183,17 @@ fn parse_host(host: &str) -> Result<Host, String> {
     }
     let lower = host.to_ascii_lowercase();
     let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
+    // WHATWG "ends in a number": resolvers read 0x7f000001, 0x7f.0.0.1 or
+    // 2130706433 as IPv4, so such names would dodge the IP-literal checks.
+    let last = trimmed.rsplit('.').next().unwrap_or_default();
+    if !last.is_empty()
+        && (last.bytes().all(|byte| byte.is_ascii_digit())
+            || (last.starts_with("0x") && last[2..].bytes().all(|byte| byte.is_ascii_hexdigit())))
+    {
+        return Err(format!(
+            "{host:?} ends in a number; write an IP address in dotted decimal or use a name"
+        ));
+    }
     let valid = trimmed.len() <= 253
         && trimmed.split('.').all(|label| {
             !label.is_empty()
@@ -234,6 +260,16 @@ mod tests {
             "https://",
             "https://example.com\\v1",
             "https://999.1.1.1",
+            "https://0x7f000001/v1",
+            "https://0x7f.0.0.1/v1",
+            "https://0xa9fea9fe/v1",
+            "https://2130706433/v1",
+            "https://127.1/v1",
+            "https://api.example.123/v1",
+            "https://api.example.0x1/v1",
+            "https://example.com/v1/\"q\"",
+            "https://example.com/v1/{x}",
+            "https://example.com/v1|x",
         ] {
             assert!(BaseUrl::parse(bad).is_err(), "{bad}");
         }

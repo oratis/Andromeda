@@ -335,7 +335,7 @@ auth = { header = "authorization", value = "Bearer {secret}" }
 
 [[provider]]
 id = "local"
-display_name = "本地 OpenAI 兼容端点"
+display_name = "Local OpenAI-compatible endpoint"
 family = "openai"
 base_url = "http://127.0.0.1:11434/v1"          # LISA 现状：local.ts 的 Ollama 默认端口
 network = "local"
@@ -351,9 +351,16 @@ require_stream_usage = false
 `anthropic`、`openai`、`gemini` 三个 ID 的 `family` 必须与 ID 同名；`suggested` 的空串表示未设置；
 `require_stream_usage` 只能写在 `openai` 族上，缺省为“`openai` 族且 `public`”；`models` 不得为空（关闭服务商用 `enabled = false`），条目字符限 `[A-Za-z0-9._:/@+-]`，`*` 只能在末尾；
 `paths` 的条目写成 §4.6.4 的 `"<方法> <路径模板>"`，如 `"POST /chat/completions"`；`auth.value` 与 `extra_headers` 的值允许空格，其余为可见 ASCII；
-`extra_headers` 另不得设 `authorization`、`x-api-key`、`x-goog-api-key`、`accept-encoding`、`forwarded`、`via`、`expect`、`set-cookie`、`x-andromeda-*`、`x-forwarded-*` 与本服务商的鉴权头；
-`base_url` 不得含用户信息、查询、片段、百分号转义与空、`.`、`..` 段；`public` 服务商的主机不得是 `localhost`，IP 字面量必须是公网单播；
-`local` 服务商的 IP 字面量必须是回环、RFC 1918 或 ULA（排除 `fd00:ec2::254`），端口不得是 7780、5757、7777、5900。主机名的地址在连接时由解析器过滤（T05-8）。
+`extra_headers` 另不得设 `authorization`、`x-api-key`、`x-goog-api-key`、`accept-encoding`、`forwarded`、`via`、`expect`、`set-cookie`、
+`openai-organization`、`openai-project`（决定费用记到哪个组织或项目，入站时也被剥掉）、`x-http-method-override`、`x-http-method`、`x-method-override`（会绕过路由白名单的方法限制）、
+`x-andromeda-*`、`x-forwarded-*` 与本服务商的鉴权头；
+`base_url` 不得含用户信息、查询、片段、百分号转义与空、`.`、`..` 段，路径只能用 RFC 3986 的路径字符；主机名按 WHATWG 的“以数字结尾”规则拒绝
+（最后一个标签全是数字或为 `0x` 十六进制，例如 `0x7f000001`、`0x7f.0.0.1`、`2130706433`，解析器会把它们当 IPv4）；
+`public` 服务商的主机不得是 `localhost`，IP 字面量必须是公网单播；`local` 服务商的 IP 字面量必须是回环、RFC 1918 或 ULA，且不是云元数据地址
+（[`addr.rs`](../../../crates/andromeda-gateway/src/registry/addr.rs) 的 `METADATA_ADDRESSES`：AWS、Azure、GCP 的 `169.254.169.254`，AWS ECS `169.254.170.2`，阿里云 `100.100.100.200`，
+AWS IPv6 `fd00:ec2::254`，GCP IPv6 `fd20:ce::254`），端口不得是 7780、5757、7777、5900；`local` 服务商配了 `secret` 而主机不是回环地址时必须用 `https`，
+key 不在网络上明文传输。主机名的地址在连接时由解析器过滤（T05-8）。非公网的 IPv6 范围另含 `64:ff9b:1::/48`、`::ffff:0:0/96`、`100::/64`、`3fff::/20`。
+`upstream_hosts` 返回 `scheme://host[:port]`，从 https 改成 http 也算出网差异。`probe = { kind = "models" }` 拒绝未知字段。
 
 #### 4.4.4 价格表与方向
 
@@ -366,7 +373,7 @@ unpriced = "deny"        # 设有 cost_usd_micros 上限时，没有价格行的
 
 [[price]]                # 费率单位：每百万 token 的百万分之一美元（整数）。下列数值是示意，不是任何服务商的价格
 provider = "anthropic"
-models = ["<model-id>"]
+models = ["claude-example-*"]           # 示意，不是任何真实模型 ID
 input_usd_micros_per_mtok = 1000000
 output_usd_micros_per_mtok = 5000000
 cache_read_usd_micros_per_mtok = 100000
@@ -374,13 +381,14 @@ cache_write_usd_micros_per_mtok = 1250000
 ```
 
 价格行的 `cache_read_usd_micros_per_mtok`、`cache_write_usd_micros_per_mtok` 可省略，缺省取输入费率（只会高估）；`provider` 必须已注册；
-同一模型命中多行时取文件中的第一行。内置层不得含价格表（现状，[`registry/pricing.rs`](../../../crates/andromeda-gateway/src/registry/pricing.rs)）。
+同一模型命中多行时取文件中的第一行；四类费用的乘积相加时饱和，不会回绕成少计。内置层不得含价格表（现状，[`registry/pricing.rs`](../../../crates/andromeda-gateway/src/registry/pricing.rs)）。
 
 `models_direction(old, new)` 给出 Ring 1 方向（T08 V12 调用；原则同 T02 §4.10：证明不了不更宽的按放宽）：
 
 | 改动 | 方向 |
 |---|---|
 | 新增服务商；改 `base_url`；`enabled` false → true；`models`、`paths` 变宽；`require_stream_usage` true → false；`limits` 变大 | 放宽 |
+| 改 `secret`（包括改成另一个服务商也在用的密钥名，例如让 `xai` 用 `anthropic_api_key`：不新增主机，V9 拦不住，key 却会发往别的服务商） | 放宽 |
 | 删除服务商；`enabled` true → false；上述各项反向 | 收紧 |
 | 降低或删除价格行；`pricing.enabled` true → false；`unpriced` deny → allow | 放宽（会让金额上限更晚触发） |
 | 提高或新增价格行；上述反向 | 收紧 |

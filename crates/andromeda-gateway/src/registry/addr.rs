@@ -23,17 +23,36 @@ pub fn is_public_unicast(ip: IpAddr) -> bool {
     }
 }
 
+/// Cloud instance-metadata endpoints. Never reachable, whatever the
+/// provider class: they hand out instance credentials.
+pub const METADATA_ADDRESSES: [&str; 6] = [
+    "169.254.169.254", // AWS, Azure, GCP, OpenStack (IPv4)
+    "169.254.170.2",   // AWS ECS task metadata
+    "169.254.169.123", // AWS time sync (link-local, listed for completeness)
+    "100.100.100.200", // Alibaba Cloud
+    "fd00:ec2::254",   // AWS IPv6
+    "fd20:ce::254",    // Google Cloud IPv6
+];
+
+/// Whether `ip` is one of [`METADATA_ADDRESSES`] (or its IPv4-mapped form).
+#[must_use]
+pub fn is_metadata(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    METADATA_ADDRESSES
+        .iter()
+        .any(|text| text.parse::<IpAddr>().is_ok_and(|listed| listed == ip))
+}
+
 /// Whether `ip` may be reached by a `local` provider: loopback, RFC 1918 or
-/// ULA, minus known cloud metadata addresses.
+/// ULA, minus the cloud metadata addresses.
 #[must_use]
 pub fn is_local_allowed(ip: IpAddr) -> bool {
+    if is_metadata(ip) {
+        return false;
+    }
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => {
-            // AWS's IPv6 instance metadata endpoint sits inside fc00::/7.
-            let metadata = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-            v6 != metadata && (v6.is_loopback() || v6.is_unique_local())
-        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     }
 }
 
@@ -70,6 +89,12 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
         return is_public_v4(embedded(segments[6], segments[7])); // NAT64
     }
+    if segments[..3] == [0x0064, 0xff9b, 0x0001] {
+        return false; // 64:ff9b:1::/48 local-use NAT64 (RFC 8215)
+    }
+    if segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return false; // ::ffff:0:0/96 IPv4-translated (SIIT)
+    }
     if segments[0] == 0x2002 {
         return is_public_v4(embedded(segments[1], segments[2])); // 6to4
     }
@@ -81,7 +106,9 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || (segments[0] & 0xffc0) == 0xfec0   // fec0::/10 site-local (deprecated)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8) // documentation
         || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0) // benchmarking
-        || (segments[0] == 0x2001 && segments[1] == 0)) // Teredo
+        || (segments[0] == 0x2001 && segments[1] == 0) // Teredo
+        || segments[..4] == [0x0100, 0, 0, 0] // 100::/64 discard-only
+        || (segments[0] & 0xfff0) == 0x3ff0) // 3fff::/20 documentation (RFC 9637)
 }
 
 #[cfg(test)]
@@ -132,6 +159,13 @@ mod tests {
             "64:ff9b::a9fe:a9fe",
             "2002:a9fe:a9fe::1",
             "2002:7f00:1::1",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::808:808",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:808:808",
+            "100::1",
+            "3fff::1",
+            "3fff:fff::1",
         ] {
             assert!(!is_public_unicast(ip(text)), "{text} must not be public");
         }
@@ -186,7 +220,10 @@ mod tests {
         }
         for text in [
             "169.254.169.254",
+            "169.254.170.2",
             "fd00:ec2::254",
+            "fd20:ce::254",
+            "::ffff:169.254.169.254",
             "100.100.100.200",
             "8.8.8.8",
             "0.0.0.0",

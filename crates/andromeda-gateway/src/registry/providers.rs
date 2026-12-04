@@ -40,7 +40,7 @@ const FORBIDDEN_HEADERS: [&str; 7] = [
 
 /// Headers that carry credentials or are set by the gateway itself; an
 /// `extra_headers` entry may not set them either (T05 §4.6.5).
-const RESERVED_EXTRA_HEADERS: [&str; 8] = [
+const RESERVED_EXTRA_HEADERS: [&str; 13] = [
     "authorization",
     "x-api-key",
     "x-goog-api-key",
@@ -49,6 +49,14 @@ const RESERVED_EXTRA_HEADERS: [&str; 8] = [
     "via",
     "expect",
     "set-cookie",
+    // Decide which organization or project is billed; stripped from inbound
+    // requests (T05 §4.6.5), so a Ring 1 change must not re-add them.
+    "openai-organization",
+    "openai-project",
+    // Could turn an allowed POST into a method the route whitelist forbids.
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -73,8 +81,9 @@ pub enum ProviderSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProbeSpec {
-    /// `GET` the model list with the real key; costs nothing.
-    Models,
+    /// `GET` the model list with the real key; costs nothing. A struct
+    /// variant so that unknown fields are rejected (00 §8).
+    Models {},
     /// A `max_tokens = 1` request to `model`; costs a little.
     Chat { model: String },
 }
@@ -218,13 +227,14 @@ impl CompiledProviders {
         &self.pricing
     }
 
-    /// Upstream authorities (`host` or `host:port`) of the enabled providers,
-    /// for T08's new-egress check (V9).
+    /// Upstream origins (`scheme://host[:port]`) of the enabled providers,
+    /// for T08's new-egress check (V9). The scheme is included so that a
+    /// switch from https to http shows up as a difference.
     #[must_use]
     pub fn upstream_hosts(&self) -> BTreeSet<String> {
         self.iter()
             .filter(|provider| provider.enabled)
-            .map(|provider| provider.base_url.authority())
+            .map(|provider| provider.base_url.origin())
             .collect()
     }
 }
@@ -532,6 +542,19 @@ fn compile_one(
     if network == NetworkClass::Public && secret.is_none() {
         return Err(error("secret", "is required for a public provider".into()));
     }
+    // A key must not cross the network in clear text: a local provider
+    // that is given a key and is not on the loopback interface needs https.
+    if network == NetworkClass::Local
+        && secret.is_some()
+        && base_url.scheme == Scheme::Http
+        && !matches!(&base_url.host, Host::Ip(ip) if ip.to_canonical().is_loopback())
+    {
+        return Err(error(
+            "base_url",
+            "a local provider that uses a key must use https unless it is on 127.0.0.1 or [::1]"
+                .into(),
+        ));
+    }
     let auth = match (&secret, raw.auth) {
         (Some(_), Some(auth)) => {
             Some(compile_auth(&auth).map_err(|message| error("auth", message))?)
@@ -617,7 +640,7 @@ fn compile_one(
         .require_stream_usage
         .unwrap_or(family == Family::Openai && network == NetworkClass::Public);
 
-    let probe = raw.probe.unwrap_or(ProbeSpec::Models);
+    let probe = raw.probe.unwrap_or(ProbeSpec::Models {});
     if let ProbeSpec::Chat { model } = &probe
         && (!valid_model_name(model) || !models.iter().any(|pattern| pattern.matches(model)))
     {
@@ -788,11 +811,14 @@ mod tests {
     #[test]
     fn upstream_hosts_lists_enabled_providers_only() {
         let hosts = builtin().upstream_hosts();
-        assert!(hosts.contains("api.anthropic.com"));
-        assert!(hosts.contains("openrouter.ai"));
-        assert!(!hosts.contains("127.0.0.1:11434"), "local is disabled");
+        assert!(hosts.contains("https://api.anthropic.com"));
+        assert!(hosts.contains("https://openrouter.ai"));
+        assert!(
+            !hosts.contains("http://127.0.0.1:11434"),
+            "local is disabled"
+        );
         let enabled = with_overlay("[[provider]]\nid = \"local\"\nenabled = true\n").unwrap();
-        assert!(enabled.upstream_hosts().contains("127.0.0.1:11434"));
+        assert!(enabled.upstream_hosts().contains("http://127.0.0.1:11434"));
     }
 
     #[test]
@@ -838,7 +864,11 @@ mod tests {
         assert_eq!(acme.source, ProviderSource::Overlay);
         assert_eq!(acme.gateway_path(), "/compat/acme");
         assert!(acme.require_stream_usage);
-        assert!(registry.upstream_hosts().contains("llm.acme.example"));
+        assert!(
+            registry
+                .upstream_hosts()
+                .contains("https://llm.acme.example")
+        );
 
         assert!(overlay_error(
             "[[provider]]\nid = \"acme\"\nfamily = \"anthropic\"\nbase_url = \"https://a.example\"\nsecret = \"k\"\nauth = { header = \"x-api-key\", value = \"{secret}\" }\n"
@@ -973,6 +1003,20 @@ mod tests {
                 false,
             ),
             ("extra_headers = { \"x-title\" = \"line\\nbreak\" }", false),
+            (
+                "extra_headers = { \"openai-organization\" = \"org-x\" }",
+                false,
+            ),
+            ("extra_headers = { \"openai-project\" = \"proj-x\" }", false),
+            (
+                "extra_headers = { \"x-http-method-override\" = \"DELETE\" }",
+                false,
+            ),
+            ("extra_headers = { \"x-http-method\" = \"DELETE\" }", false),
+            (
+                "extra_headers = { \"x-method-override\" = \"DELETE\" }",
+                false,
+            ),
         ] {
             let result = with_overlay(&format!("{base}{auth}{extra}\n"));
             assert_eq!(result.is_ok(), ok, "{extra}: {result:?}");
@@ -1052,5 +1096,31 @@ mod tests {
         let swapped = BUILTIN_PROVIDERS.replacen("family = \"openai\"", "family = \"gemini\"", 1);
         let error = compile_providers(&swapped, None).unwrap_err();
         assert!(error.to_string().contains("must be openai"), "{error}");
+    }
+
+    /// Review of #105: a unit variant would accept `{ kind = "models", junk = 1 }`.
+    #[test]
+    fn probe_specs_reject_unknown_fields() {
+        let message = overlay_error(
+            "[[provider]]\nid = \"openai\"\nprobe = { kind = \"models\", junk = 1 }\n",
+        );
+        assert!(message.contains("junk"), "{message}");
+        with_overlay("[[provider]]\nid = \"openai\"\nprobe = { kind = \"models\" }\n")
+            .expect("plain models probe");
+    }
+
+    #[test]
+    fn a_keyed_local_provider_off_loopback_needs_https() {
+        let base = "[[provider]]\nid = \"lan\"\nfamily = \"openai\"\nnetwork = \"local\"\nsecret = \"lan_api_key\"\nauth = { header = \"authorization\", value = \"Bearer {secret}\" }\n";
+        let message = overlay_error(&format!(
+            "{base}base_url = \"http://192.168.1.20:8000/v1\"\n"
+        ));
+        assert!(message.contains("must use https"), "{message}");
+        with_overlay(&format!(
+            "{base}base_url = \"https://192.168.1.20:8000/v1\"\n"
+        ))
+        .expect("https on a LAN");
+        with_overlay(&format!("{base}base_url = \"http://127.0.0.1:8000/v1\"\n"))
+            .expect("loopback may stay http");
     }
 }
