@@ -685,9 +685,9 @@ fn with_real(path: &Path) -> Vec<PathBuf> {
 }
 
 impl Profile {
-    /// P4 on disk: a write grant spelled through a symlink (for example
-    /// `/var/run/andromeda`, where `/var/run` leads to `/run`) must not
-    /// reach a protected root either.
+    /// P4 on disk: a write grant spelled through a symlink (for example a
+    /// runtime directory under `/var/run`, where `/var/run` leads to
+    /// `/run`) must not reach a protected root either.
     fn check_resolved_writes(&self) -> Result<(), ProfileError> {
         let protected: Vec<(PathBuf, &'static str)> = self
             .write_deny
