@@ -6,10 +6,17 @@
 
 pub mod capability_signing;
 pub mod encoding;
+pub mod ids;
+pub mod principal;
 pub mod v1;
 
 pub use capability_signing::{
     CapabilityKeyring, CapabilitySignatureStatus, CapabilitySigningKey, SignatureError,
     verify_capability_signature,
 };
+pub use ids::{
+    ApprovalId, CallId, ChangeId, EnvelopeId, GenerationId, InvalidId, ItemName, ProviderId,
+    SecretName, SessionId,
+};
+pub use principal::{Principal, PrincipalInfo, UnknownPrincipal};
 pub use v1::*;

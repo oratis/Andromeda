@@ -334,7 +334,7 @@ pub fn verify_capability_signature(
 }
 
 /// Serializes `capability` to the canonical byte string that is signed and
-/// verified: [`DOMAIN`] followed by canonical JSON of the typed capability with
+/// verified: the v1 domain separator followed by canonical JSON of the typed capability with
 /// the `signature` field removed (a signature cannot cover itself).
 ///
 /// Serializing the *typed* model rather than any bytes the caller supplied is
