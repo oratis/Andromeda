@@ -23,7 +23,7 @@ on:
         type: string
 
 concurrency:
-  group: release-beta-${{ github.event.inputs.tag || github.ref }}
+  group: release-beta-${{ github.event_name }}-${{ github.event.inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -34,6 +34,7 @@ env:
 
 jobs:
   preflight:
+    timeout-minutes: 40
     name: Validate tag and run tests
     runs-on: ubuntu-latest
     outputs:
@@ -87,6 +88,7 @@ jobs:
       - run: cargo test --workspace --locked
 
   cli:
+    timeout-minutes: 45
     name: CLI (${{ matrix.target }})
     needs: preflight
     strategy:
@@ -138,6 +140,7 @@ jobs:
           retention-days: 14
 
   publish:
+    timeout-minutes: 15
     name: Publish pre-release
     needs: [preflight, cli]
     runs-on: ubuntu-latest
