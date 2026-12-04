@@ -3,7 +3,7 @@
 > 状态：评审与改版计划（D1–D9 已于 2026-12-04 确认）
 > 日期：2026-12-03
 > Andromeda 基线：`main` @ `937f3d8`（2026-08-14），workspace 版本 0.1.0，tag `v0.1.0-beta.1`
-> LISA 基线：[`oratis/LISA`](https://github.com/oratis/LISA) v0.34.0 @ `f45c07c`
+> LISA 基线：[`oratis/LISA`](https://github.com/oratis/LISA) v0.34.0 发布提交 `016c44c`（原评审另核对过 `f45c07c`）
 > Harness 参考：Maarten Grootendorst，[A Visual Guide to Agent Harnesses](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-agent-harnesses)（2026-11-30）
 
 目录名取 `v0.2`，是因为 workspace 当前版本为 0.1.0，这次改版对应下一个版本 0.2.0。
@@ -54,6 +54,7 @@
 | [02 · 目标架构](./02-target-architecture.md) | 分层、三环可变性、脚手架、能力仓与代际、LISA 融合、模型网关、执行与隔离、界面、资源预算、威胁模型要点 |
 | [03 · 平台版本与打包](./03-platforms-and-packaging.md) | Linux、Unix、Android 三个版本，macOS 应用与 DMG，发布物与 CI 矩阵 |
 | [04 · 改版路线图](./04-roadmap.md) | 仓库改造、里程碑、验收门、ADR 清单、旧规格处置、风险、前置条件 |
+| [威胁模型 v1 草案](../andromeda-threat-model-v1.md) | Linux CLI 的信任边界、残余风险和发布验收证据 |
 | [dev/ · 开发文档](./dev/README.md) | 18 个技术模块与 8 个功能模块的开发设计、共享约定、工作分解与交接说明 |
 
 ## 需要你确认的决策
