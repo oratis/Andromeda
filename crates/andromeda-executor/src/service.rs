@@ -453,14 +453,14 @@ impl ExecService {
     /// T02's `ctx.isolation.executor` for `profile`.
     #[must_use]
     pub fn predicted_attestation(&self, profile: &ProfileName) -> IsolationAttestation {
-        let boundary = self.inner.ctx.posture().boundary;
+        let posture = self.inner.ctx.posture();
         match self.inner.profiles.get(profile) {
-            Ok(profile) => attest::predicted(
+            Ok(profile) => attest::predicted_for(
                 self.inner.backend().capabilities().as_ref(),
                 &profile,
-                boundary,
+                &posture,
             ),
-            Err(_) => attest::none_attestation(boundary),
+            Err(_) => attest::none_attestation(posture.boundary),
         }
     }
 
@@ -1245,7 +1245,7 @@ async fn on_started(
     }
     // T02 decided on the prediction: a start that gives less is
     // killed (dropping the connection kills the process group).
-    let predicted = attest::predicted(Some(&job.caps), &job.profile, job.posture.boundary);
+    let predicted = attest::predicted_for(Some(&job.caps), &job.profile, &job.posture);
     let attestation = attest::from_applied(
         s,
         &job.request,

@@ -254,6 +254,30 @@ pub fn predicted(
     }
 }
 
+/// The prediction T02 decides on, bounded by the posture (T07 §4.5): a
+/// spawn is predicted `PersonalDataHidden` only when the posture carries
+/// that feature and, if personal, lists the mounts to hide. T07 withholds
+/// the feature when the mounts are unknown or one can only be named lossily
+/// (rule M0), and [`personal_data_hidden`] fails a personal posture with no
+/// mounts; predicting it there would let T02 allow an `Execute` that
+/// [`covers`] then kills at start.
+#[must_use]
+pub fn predicted_for(
+    caps: Option<&HelperCapabilities>,
+    profile: &Profile,
+    posture: &Posture,
+) -> IsolationAttestation {
+    let mut out = predicted(caps, profile, posture.boundary);
+    let unprovable = !posture
+        .sandbox_features
+        .contains(&SandboxFeature::PersonalDataHidden)
+        || (posture.kind == PostureKind::Personal && posture.personal_mounts.is_empty());
+    if unprovable {
+        out.features.remove(&SandboxFeature::PersonalDataHidden);
+    }
+    out
+}
+
 /// What the handshake says, in the shape of T07's `SandboxFacts`.
 /// `andromeda-env` does not depend on this crate, so `andromedad` moves
 /// these fields one to one into `SandboxFacts`.
