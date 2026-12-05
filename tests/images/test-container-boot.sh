@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# Container boot test (T12 §6.2): start the image the way the install guide
+# does (T12 §4.6) and check the items of the §6.2 table that need a running
+# container, each printing ANDROMEDA_TEST_<ITEM>_OK:
+#
+#   1 STARTUP       `andromeda --quiet whoami` within 60 s; ANDROMEDA_STARTUP_OBSERVED
+#                   against budgets.toml [startup] container_cli_seconds (G-A3)
+#   2 PROCESSES     PID 1 is andromeda-init; andromedad runs as andromeda; the only other
+#                   resident root process is the privileged helper
+#   3 ACCOUNTS      accounts, groups, IDs, homes and shells of 00 §2.2; no sudo, no bwrap
+#   4 STATE_LAYOUT  the state volume (00 §3.3) and the runtime directories (00 §3.2)
+#   5 WORKSPACE     two volumes: $ANDROMEDA_HOME/workspace links to /workspace;
+#                   one volume: /workspace links to $ANDROMEDA_HOME/workspace
+#   7 STATELESS     a second container on fresh volumes initializes; `docker diff`
+#                   changes only /run, /tmp and the two volumes
+#   8 LISA_VERSION  the installed LISA is the version of integrations/lisa/lisa.lock.toml
+#   9 RESTART       `docker restart` keeps the current generation; `andromeda audit verify`
+#  10 STOP          `docker stop` ends within 45 s with status 0; the audit log has
+#                   a daemon.stopping record
+#
+# Item 6 (G-F1) and the setuid and secret scans of item 8 need no running
+# container. They are test-display-packages.sh, test-setuid.sh and
+# test-secrets.sh, which images.yml runs on every build. Item 11 is M2 (T12-8).
+# A check that needs a CLI command of a later milestone (`gen list`, `audit
+# verify`, `audit query`) prints ANDROMEDA_TEST_<ITEM>_PENDING when the image's
+# CLI does not have it yet; the other checks still count.
+#
+#   sudo tests/images/test-container-boot.sh <image>
+#
+# Exit status: 0 passed; 1 an item failed (the docker logs tail and
+# `andromeda --json doctor` follow); 2 usage; 77 pending: the image has no
+# /usr/bin/andromeda-init (T04-7), so nothing can boot yet. images.yml reports
+# 77 as a notice, not as a failure.
+#
+# Containers and volumes are named ${ANDROMEDA_TEST_PREFIX}-boot-<pid>-* and
+# removed on exit. BOOT_DEADLINE_SECONDS bounds the whole run;
+# tests/ci/check_timeout_budget.py reads it for images.yml#container.
+set -euo pipefail
+
+readonly BOOT_DEADLINE_SECONDS=600
+readonly READY_SECONDS=60
+readonly STOP_SECONDS=45
+readonly PENDING_STATUS=77
+
+# Bound the whole run. TERM from timeout runs the EXIT trap, which removes
+# every container and volume.
+if [[ -z "${ANDROMEDA_BOOT_DEADLINE_ARMED:-}" ]] && command -v timeout >/dev/null 2>&1; then
+    export ANDROMEDA_BOOT_DEADLINE_ARMED=1
+    exec timeout --kill-after=30 "${BOOT_DEADLINE_SECONDS}" "${BASH}" "$0" "$@"
+fi
+
+ANDROMEDA_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tests/lib/assert.sh
+# shellcheck disable=SC1091
+. "${ANDROMEDA_SCRIPT_DIR}/../lib/assert.sh"
+# shellcheck source=tests/lib/image.sh
+# shellcheck disable=SC1091
+. "${ANDROMEDA_SCRIPT_DIR}/../lib/image.sh"
+root="$(cd "${ANDROMEDA_SCRIPT_DIR}/../.." && pwd)"
+
+if [[ $# -ne 1 || $1 == -* ]]; then
+    echo "usage: $0 <image>" >&2
+    exit 2
+fi
+image="$1"
+prefix="${ANDROMEDA_TEST_PREFIX}-boot-$$"
+trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SECONDS}s deadline)" >&2; exit 124' TERM INT
+
+# Paths and names of 00 §2.2, §3.2 and §3.3 (Linux defaults).
+home=/var/lib/andromeda
+run=/run/andromeda
+current=''
+pending=()
+
+ok() { printf 'ANDROMEDA_TEST_%s_OK%s\n' "$1" "${2:+ $2}"; }
+pending_item() {
+    printf 'ANDROMEDA_TEST_%s_PENDING reason=%s\n' "$1" "$2"
+    pending+=("$1")
+}
+
+# fail <description> [detail...]: the failure banner, then the evidence §6.2 asks for.
+fail() {
+    assert_banner "$1"
+    shift
+    if (($# > 0)); then
+        printf '  %s\n' "$@" >&2
+    fi
+    if [[ -n "${current}" ]]; then
+        printf '\n  docker logs --tail 60 %s:\n' "${current}" >&2
+        docker logs --tail 60 "${current}" 2>&1 | sed 's/^/    /' >&2 || true
+        printf '\n  andromeda --json doctor in %s:\n' "${current}" >&2
+        docker exec "${current}" andromeda --json doctor 2>&1 | sed 's/^/    /' >&2 || true
+    fi
+    printf '\n' >&2
+    exit 1
+}
+
+now() { printf '%s' "${EPOCHREALTIME:-$(date +%s)}" | tr , .; }
+since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }'; }
+at_most() { awk -v value="$1" -v limit="$2" 'BEGIN { exit !(value <= limit) }'; }
+
+in_container() { docker exec "${current}" "$@"; }
+has_cli() { docker exec "${current}" andromeda "$@" --help >/dev/null 2>&1; }
+
+# start <container> <docker run options...>: the §4.6 run parameters, detached.
+start() {
+    local name="$1"
+    shift
+    image_track_container "${name}"
+    current="${name}"
+    require "start container ${name}" docker run --detach --name "${name}" \
+        --cpus 2 --memory 6g --memory-swap 6g --stop-timeout "${STOP_SECONDS}" \
+        --tmpfs /run:rw,nosuid,nodev,mode=0755,size=16m "$@" "${image}" >/dev/null
+}
+
+# wait_ready <container> <start time>: sets ready_seconds once whoami answers.
+ready_seconds=''
+wait_ready() {
+    local name="$1" started="$2"
+    current="${name}"
+    until docker exec "${name}" andromeda --quiet whoami >/dev/null 2>&1; do
+        if [[ "$(docker inspect --format '{{.State.Running}}' "${name}" 2>/dev/null)" != true ]]; then
+            fail "container ${name} stopped before andromeda whoami answered" \
+                "state: $(docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}' "${name}" 2>&1)"
+        fi
+        at_most "$(since "${started}")" "${READY_SECONDS}" \
+            || fail "andromeda --quiet whoami did not answer within ${READY_SECONDS}s in ${name}"
+        sleep 0.5
+    done
+    ready_seconds="$(since "${started}")"
+}
+
+volume() {
+    image_track_volume "$1"
+    require "create volume $1" docker volume create "$1" >/dev/null
+}
+
+toml_value() { # <file> <table> <key>
+    "${PYTHON}" -c 'import sys, tomllib
+print(tomllib.load(open(sys.argv[1], "rb"))[sys.argv[2]][sys.argv[3]])' "$@"
+}
+
+# expect_paths <container>, then lines "<path> <type> <mode|-> <owner|-> <group|->" on stdin.
+expect_paths() {
+    local name="$1" path type mode owner group actual
+    local -a paths=() expected=()
+    while read -r path type mode owner group; do
+        [[ -n "${path}" && "${path}" != \#* ]] || continue
+        paths+=("${path}")
+        expected+=("${type} ${mode} ${owner} ${group}")
+    done
+    actual="$(docker exec "${name}" stat --format '%n|%F|%a|%U|%G' "${paths[@]}" 2>&1 || true)"
+    local i got e_type e_mode e_owner e_group
+    for i in "${!paths[@]}"; do
+        got="$(awk -F '|' -v path="${paths[i]}" '$1 == path' <<<"${actual}")"
+        [[ -n "${got}" ]] || fail "${paths[i]} is missing in ${name}" "${actual}"
+        IFS='|' read -r path type mode owner group <<<"${got}"
+        type="${type/regular empty file/regular file}"
+        read -r e_type e_mode e_owner e_group <<<"${expected[i]}"
+        [[ "${type// /_}" == "${e_type}" ]] || fail "${path}: ${type}, expected ${e_type//_/ }"
+        [[ "${e_mode}" == - ]] || (( 8#${mode} == 8#${e_mode} )) \
+            || fail "${path}: mode ${mode}, expected ${e_mode}"
+        [[ "${e_owner}" == - || "${owner}" == "${e_owner}" ]] || fail "${path}: owner ${owner}, expected ${e_owner}"
+        [[ "${e_group}" == - || "${group}" == "${e_group}" ]] || fail "${path}: group ${group}, expected ${e_group}"
+    done
+}
+
+# --- pending: nothing to boot without andromeda-init (T04-7) -----------------------------
+image_require "${image}"
+probe="${prefix}-probe"
+image_track_container "${probe}"
+status=0
+docker run --rm --name "${probe}" --network none --entrypoint test "${image}" -x /usr/bin/andromeda-init \
+    || status=$?
+case "${status}" in
+    0) ;;
+    1)
+        echo "ANDROMEDA_TEST_CONTAINER_BOOT_PENDING reason=no-andromeda-init image=${image}"
+        echo "test-container-boot: pending: ${image} has no /usr/bin/andromeda-init (T04-7), the entry point; nothing to boot yet" >&2
+        exit "${PENDING_STATUS}"
+        ;;
+    *) fail "could not look for /usr/bin/andromeda-init in ${image} (docker run exited ${status})" ;;
+esac
+
+# --- 1. startup (G-A3) ------------------------------------------------------------------
+a="${prefix}-a"
+volume "${prefix}-a-state"
+volume "${prefix}-a-ws"
+t0="$(now)"
+start "${a}" -v "${prefix}-a-state:${home}" -v "${prefix}-a-ws:/workspace"
+wait_ready "${a}" "${t0}"
+budget="$(toml_value "${root}/tests/footprint/budgets.toml" startup container_cli_seconds)"
+echo "ANDROMEDA_STARTUP_OBSERVED form=container seconds=${ready_seconds} budget_seconds=${budget}"
+at_most "${ready_seconds}" "${budget}" \
+    || fail "startup took ${ready_seconds}s; budgets.toml [startup] container_cli_seconds is ${budget}"
+ok STARTUP "seconds=${ready_seconds}"
+
+# --- 2. processes ------------------------------------------------------------------------
+andromeda_uid="$(in_container id -u andromeda)"
+init=0
+daemons=0
+helpers=0
+strays=()
+while read -r pid ppid uid program args; do
+    case "${pid}" in '' | *[!0-9]*) continue ;; esac
+    if [[ "${pid}" == 1 ]]; then
+        [[ "${program##*/}" == andromeda-init ]] && init=1
+        continue
+    fi
+    [[ "${ppid}" != 0 ]] || continue          # docker exec sessions, this ps among them
+    if [[ "${program##*/}" == andromedad ]]; then
+        [[ "${uid}" == "${andromeda_uid}" ]] || fail "andromedad (pid ${pid}) runs as uid ${uid}, not andromeda (${andromeda_uid})"
+        daemons=$((daemons + 1))
+    fi
+    if [[ "${uid}" == 0 ]]; then
+        if [[ "${program##*/}" == andromeda-sandbox && "${args}" == spawner* ]]; then
+            helpers=$((helpers + 1))
+        else
+            strays+=("pid ${pid}: ${program} ${args}")
+        fi
+    fi
+done <<<"$(in_container ps -eo pid=,ppid=,uid=,args=)"
+((init == 1)) || fail "PID 1 is not andromeda-init" "$(in_container ps -o args= -p 1 2>&1)"
+((daemons == 1)) || fail "expected one andromedad, found ${daemons}"
+((helpers == 1)) || fail "expected one privileged helper (andromeda-sandbox spawner) running as root, found ${helpers}"
+((${#strays[@]} == 0)) || fail "root processes besides andromeda-init and the privileged helper:" "${strays[@]}"
+ok PROCESSES "andromedad_uid=${andromeda_uid}"
+
+# --- 3. accounts (00 §2.2, T06 §10 item 6) -----------------------------------------------
+while read -r user uid home_dir shell groups; do
+    IFS=: read -r name _ actual_uid _ _ actual_home actual_shell <<<"$(in_container getent passwd "${user}" || true)"
+    [[ "${name}" == "${user}" ]] || fail "account ${user} is missing"
+    [[ "${actual_uid}:${actual_home}:${actual_shell}" == "${uid}:${home_dir}:${shell}" ]] \
+        || fail "account ${user}: uid ${actual_uid}, home ${actual_home}, shell ${actual_shell}" \
+            "expected uid ${uid}, home ${home_dir}, shell ${shell}"
+    actual_groups="$(in_container id -nG "${user}" | tr ' ' '\n' | sort | tr '\n' ' ')"
+    expected_groups="$(tr ',' '\n' <<<"${groups}" | sort | tr '\n' ' ')"
+    [[ "${actual_groups}" == "${expected_groups}" ]] \
+        || fail "account ${user} is in groups ${actual_groups}" "expected ${expected_groups}"
+done <<EOF
+andromeda 950 /nonexistent /usr/sbin/nologin andromeda,lisa,andromeda-ws
+lisa 951 ${home}/lisa/.home /usr/sbin/nologin lisa,andromeda-ws
+agent 1000 /workspace/.home /bin/bash agent,andromeda-ws
+EOF
+for group in andromeda:950 lisa:951 andromeda-operators:952 andromeda-ws:953 agent:1000; do
+    IFS=: read -r name _ gid _ <<<"$(in_container getent group "${group%%:*}" || true)"
+    [[ "${name}:${gid}" == "${group}" ]] || fail "group ${group%%:*}: expected gid ${group#*:}, found '${gid}'"
+done
+found="$(in_container sh -c 'command -v sudo || :; command -v bwrap || :')"
+[[ -z "${found}" ]] || fail "sudo and bwrap must not be on root's PATH" "${found}"
+ok ACCOUNTS
+
+# --- 4. state volume and runtime directories (00 §3.2, §3.3) -------------------------------
+expect_paths "${a}" <<EOF
+# path                      type           mode owner      group
+${home}                     directory      755  andromeda  andromeda
+${home}/VERSION             regular_file   -    -          -
+${home}/kernel              directory      700  andromeda  -
+${home}/generations         directory      700  andromeda  -
+${home}/harness.d           directory      755  andromeda  -
+${home}/harness             symbolic_link  -    -          -
+${home}/lisa                directory      3770 andromeda  lisa
+${home}/logs                directory      750  andromeda  andromeda-operators
+${home}/cache               directory      755  andromeda  -
+${run}                      directory      755  andromeda  andromeda
+${run}/andromedad.sock      socket         666  -          -
+${run}/spawner.sock         socket         600  andromeda  -
+/run/andromeda-sandbox      directory      700  root       -
+/run/user/1000              directory      700  agent      -
+EOF
+ok STATE_LAYOUT
+
+# --- 5. workspace, two volumes and one (T12 §4.5) ------------------------------------------
+link="$(in_container readlink "${home}/workspace" || true)"
+[[ "${link}" == /workspace ]] || fail "${home}/workspace should link to /workspace, found '${link}'"
+expect_paths "${a}" <<<"/workspace directory 2775 agent andromeda-ws"
+single="${prefix}-single"
+volume "${single}-state"
+start "${single}" -v "${single}-state:${home}"
+wait_ready "${single}" "$(now)"
+link="$(in_container readlink /workspace || true)"
+[[ "${link}" == "${home}/workspace" ]] || fail "one volume: /workspace should link to ${home}/workspace, found '${link}'"
+expect_paths "${single}" <<<"${home}/workspace directory 2775 agent andromeda-ws"
+docker rm --force --volumes "${single}" >/dev/null
+ok WORKSPACE "volumes=2,1"
+
+# --- 7. stateless image -------------------------------------------------------------------
+fresh="${prefix}-fresh"
+volume "${fresh}-state"
+volume "${fresh}-ws"
+start "${fresh}" -v "${fresh}-state:${home}" -v "${fresh}-ws:/workspace"
+wait_ready "${fresh}" "$(now)"
+changes=()
+while read -r kind path; do
+    case "${path}" in
+        '' | /run | /run/* | /tmp | /tmp/* | "${home}" | "${home}"/* | /workspace | /workspace/*) ;;
+        /var | /var/lib) [[ "${kind}" == C ]] || changes+=("${kind} ${path}") ;;
+        *) changes+=("${kind} ${path}") ;;
+    esac
+done <<<"$(docker diff "${fresh}")"
+((${#changes[@]} == 0)) || fail "the container changed files outside /run, /tmp and the two volumes:" "${changes[@]}"
+docker rm --force --volumes "${fresh}" >/dev/null
+current="${a}"
+ok STATELESS
+
+# --- 8. LISA version (the setuid and secret scans are their own scripts) ---------------------
+lock="$(toml_value "${root}/integrations/lisa/lisa.lock.toml" lisa version)"
+package="$(in_container cat /usr/lib/andromeda/lisa/current/package.json)" \
+    || fail "cannot read /usr/lib/andromeda/lisa/current/package.json"
+installed="$("${PYTHON}" -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "${package}")"
+[[ "${installed}" == "${lock}" ]] || fail "LISA ${installed} is installed; lisa.lock.toml pins ${lock}"
+ok LISA_VERSION "version=${installed}"
+
+# --- 9. restart keeps the generation; the audit chain verifies ------------------------------
+generation() {
+    local out
+    out="$(in_container andromeda --json gen list)" || fail "andromeda --json gen list failed"
+    "${PYTHON}" -c 'import json, sys; print(json.loads(sys.argv[1])["current"])' "${out}" \
+        || fail "andromeda --json gen list gave no current generation" "${out}"
+}
+before=''
+if has_cli gen list; then
+    before="$(generation)"
+fi
+require "restart ${a}" docker restart "${a}" >/dev/null
+wait_ready "${a}" "$(now)"
+if [[ -n "${before}" ]]; then
+    after="$(generation)"
+    [[ "${after}" == "${before}" ]] || fail "the current generation was ${before} before the restart and is ${after} after it"
+else
+    pending_item RESTART_GENERATION "no-gen-list-command"
+fi
+if has_cli audit verify; then
+    in_container andromeda audit verify >/dev/null || fail "andromeda audit verify failed after the restart"
+else
+    pending_item AUDIT_VERIFY "no-audit-verify-command"
+fi
+ok RESTART "generation=${before:-pending}"
+
+# --- 10. stop ---------------------------------------------------------------------------
+stops() { # how often daemon.stopping occurs in the audit query's answer
+    local out
+    out="$(in_container andromeda --json audit query --kind daemon.stopping)" \
+        || fail "andromeda --json audit query --kind daemon.stopping failed"
+    "${PYTHON}" -c 'import sys; print(sys.argv[1].count("daemon.stopping"))' "${out}"
+}
+before=''
+if has_cli audit query; then
+    before="$(stops)"
+fi
+t0="$(now)"
+require "stop ${a}" docker stop "${a}" >/dev/null
+seconds="$(since "${t0}")"
+code="$(docker inspect --format '{{.State.ExitCode}}' "${a}")"
+at_most "${seconds}" "${STOP_SECONDS}" || fail "docker stop took ${seconds}s (limit ${STOP_SECONDS}s)"
+[[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+if [[ -n "${before}" ]]; then
+    require "start ${a} again" docker start "${a}" >/dev/null
+    wait_ready "${a}" "$(now)"
+    after="$(stops)"
+    ((after > before)) || fail "no new daemon.stopping record in the audit log (${before} before the stop, ${after} after)"
+else
+    pending_item STOP_AUDIT "no-audit-query-command"
+fi
+ok STOP "seconds=${seconds}"
+
+summary="none"
+if ((${#pending[@]} > 0)); then
+    summary="$(IFS=,; echo "${pending[*]}")"
+fi
+echo "ANDROMEDA_TEST_CONTAINER_BOOT_OK image=${image} pending=${summary}"
