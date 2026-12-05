@@ -39,5 +39,7 @@ pub enum DeployProfile {
 pub struct PostureConfig {
     pub deploy: DeployPosture,
     pub harness: HarnessPosture,
+    /// Reserved: in v0.2.0 the posture rules are the same for both
+    /// profiles, so `determine` does not read it (T07 §4.5).
     pub profile: DeployProfile,
 }

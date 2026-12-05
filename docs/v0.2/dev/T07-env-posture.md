@@ -284,10 +284,10 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
 pub struct PostureConfig {
     pub deploy: DeployPosture,     // personal_mounts: Vec<PathBuf>, force_personal: bool   （Ring 0，T04 §4.2）
     pub harness: HarnessPosture,   // force_personal: bool, not_personal: Vec<PathBuf>, assume_boundary: Option<MachineBoundary>（Ring 1）
-    pub profile: DeployProfile,    // cli | gui
+    pub profile: DeployProfile,    // cli | gui；预留，v0.2.0 的 determine 不读
 }
 pub struct PostureDecision { pub posture: Posture, pub explain: Explain }
-pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
+pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
 ```
 
 算法：
@@ -321,7 +321,7 @@ degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
-实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
 
 四点说明：
 

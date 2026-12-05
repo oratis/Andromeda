@@ -187,7 +187,6 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn degraded(
     report: &EnvReport,
     boundary: MachineBoundary,
