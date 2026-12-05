@@ -19,7 +19,8 @@ pub struct DeployPosture {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HarnessPosture {
     pub force_personal: bool,
-    /// Detected (M2, M3, M6) mounts declared not personal. Loosening.
+    /// Detected mounts declared not personal: only the rules
+    /// `linux::mounts::waivable` allows (M2, M3, M3b, M6). Loosening.
     pub not_personal: Vec<PathBuf>,
     /// Used only when detection says `unknown`. Loosening.
     pub assume_boundary: Option<MachineBoundary>,
