@@ -1,0 +1,10 @@
+schema = 1
+name = "fault_stall"
+description = "Answer after a 300 ms stall"
+
+[[turn]]
+[turn.respond]
+stream = false
+text = "late"
+fault = "stall"
+stall_ms = 300

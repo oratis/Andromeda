@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "tests/tools",
+    "tests/mock-upstream",
     "crates/andromeda-cli",
     "crates/andromeda-core",
     "crates/andromeda-env",
