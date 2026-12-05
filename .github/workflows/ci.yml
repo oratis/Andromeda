@@ -58,6 +58,17 @@ jobs:
         if: runner.os == 'Linux'
         run: tests/ci/run-root-tests.sh
 
+  executor-docker:
+    # T06 §6: the root-only executor tests also run in a default Docker
+    # container (no NET_ADMIN, read-only cgroups, the runtime's seccomp).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run root-only executor tests in a default Docker container
+        run: tests/ci/run-root-tests-docker.sh
+
   supply-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

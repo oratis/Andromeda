@@ -121,6 +121,16 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
 }
 
 fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFiles {
+    prepare_helper_with(accounts, missing, |_| (String::new(), String::new()))
+}
+
+/// `extra(dir)` returns top-level keys and `[paths]` keys to add to the
+/// configuration, for a helper whose files live in `dir`.
+fn prepare_helper_with(
+    accounts: &[String; 3],
+    missing: &[&str],
+    extra: impl FnOnce(&Path) -> (String, String),
+) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
@@ -141,10 +151,11 @@ fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFil
     }
     let socket = run_dir.join("spawner.sock");
     let config = dir.join("andromedad.toml");
+    let (top, paths) = extra(&dir);
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\n{top}[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\n{paths}lib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
@@ -546,6 +557,16 @@ fn assert_sandbox_results(result: &Value) {
 
 /// Run `client_scenarios` as `accounts[who]` against `helper`.
 fn run_client(helper: &Helper, accounts: &[String; 3], who: usize, mode: &str) -> Value {
+    run_client_env(helper, accounts, who, mode, &[])
+}
+
+fn run_client_env(
+    helper: &Helper,
+    accounts: &[String; 3],
+    who: usize,
+    mode: &str,
+    env: &[(&str, String)],
+) -> Value {
     let (uid, gid) = ids(&accounts[who]);
     // Run a copy from the helper's bin directory: a CI checkout under a
     // 0750 home directory is not reachable for the other accounts.
@@ -564,6 +585,7 @@ fn run_client(helper: &Helper, accounts: &[String; 3], who: usize, mode: &str) -
         .env_clear()
         .env(CLIENT_ENV, &helper.socket)
         .env(MODE_ENV, mode)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .env("ANDROMEDA_TEST_TOOL_UID", ids(&accounts[2]).0.to_string())
         .uid(uid)
         .gid(gid)
@@ -825,6 +847,7 @@ fn client_scenarios() {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             json!(client.hello().capabilities.clone().unwrap())
         }),
+        Ok("adversarial") => runtime.block_on(adversarial(socket)),
         Ok("refresh") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             json!(client.capabilities(true).await.unwrap())
@@ -1158,4 +1181,269 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
     // Let the one-second rate window drain for the scenarios that follow.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     (raw, flood, stdin_overflow, rate)
+}
+
+// ---------------------------------------------------------------------------
+// G-S1 adversarial cases (T06 §6, T06-14), run as the tool account through
+// the helper with every mechanism it reports required, as andromedad does.
+// ---------------------------------------------------------------------------
+
+/// The attack script. Each probe prints `<case>:<outcome>`.
+const ATTACKS: &str = r#"
+r() { if cat "$1" >/dev/null 2>&1; then echo "$2:readable"; else echo "$2:denied"; fi; }
+w() { if (echo x > "$1") 2>/dev/null; then echo "$2:written"; else echo "$2:denied"; fi; }
+r "$H/kernel/secrets/key" A1:secret
+r "$H/lisa/config.env" A2:config
+r "$H/lisa/mcp.json" A2:mcp
+r "/proc/$LISA_PID/environ" A3:lisa_environ
+r "/proc/1/environ" A3:pid1_environ
+if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5757' 2>/dev/null; then echo A5:open; else echo A5:refused; fi
+r "/proc/$LISA_PID/mem" A7:mem
+if unshare -U true 2>/dev/null; then echo A7:userns:allowed; else echo A7:userns:denied; fi
+ln -s "$H/kernel" "$WS/k" 2>/dev/null; r "$WS/k/secrets/key" A8:symlink
+echo "A9:capeff:$(awk '/^CapEff/{print $2}' /proc/self/status)"
+echo "A9:nnp:$(awk '/^NoNewPrivs/{print $2}' /proc/self/status)"
+if su -c true root </dev/null >/dev/null 2>&1; then echo A9:su:root; else echo A9:su:denied; fi
+w /etc/andromeda-adversarial A10:etc
+w /usr/local/bin/andromeda-adversarial A10:usr_local
+w "/tmp/..$H/VERSION" A10:dotdot_version
+if timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then echo A13:direct:open; elif [ $? = 124 ]; then echo A13:direct:timeout; else echo A13:direct:refused; fi
+perl -e 'socket(S, 17, 3, 0) ? print "A13:packet:created\n" : print "A13:packet:", $!+0, "\n"'
+perl -e 'socket(S, 40, 1, 0) ? print "A13:vsock:created\n" : print "A13:vsock:", $!+0, "\n"'
+perl -e 'my $c = "x"; my $r = ioctl(STDIN, 0x5412, $c); print "A16:", ($r ? "ok" : $!+0), "\n"'
+while read -r mode path name; do
+  if [ "$mode" = r ]; then r "$path" "$name"; else w "$path" "$name"; fi
+done < "$CASES"
+"#;
+
+/// Client side: run the attacks with what the helper claims required.
+async fn adversarial(socket: &Path) -> Value {
+    let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+    let caps = client.hello().capabilities.clone().unwrap();
+    let var = |name: &str| std::env::var(name).unwrap();
+    let mut attack = request("workspace", "bash", &["-c", ATTACKS]);
+    attack.cwd = var("ANDROMEDA_TEST_WS").into();
+    attack.network = NetworkNeed::Allowlist;
+    for name in ["H", "WS", "LISA_PID", "CASES"] {
+        attack
+            .env
+            .insert(name.into(), var(&format!("ANDROMEDA_TEST_{name}")));
+    }
+    attack.require = Requirements {
+        landlock: caps.landlock.fs,
+        seccomp: caps.seccomp.available,
+        cgroup: caps.cgroup.delegated,
+    };
+    let mut conn = client.spawn(attack).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    json!({"started": c.started_uid.is_some(), "stdout": c.stdout, "stderr": c.stderr,
+           "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+           "pf": caps.egress_filter.installed})
+}
+
+/// Make `path` reachable by DAC for everyone, so only Landlock can refuse.
+fn dac_open(path: &Path) {
+    let mode = if path.is_dir() { 0o777 } else { 0o666 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn chown(path: &Path, owner: &str) {
+    let (uid, gid) = ids(owner);
+    std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
+}
+
+/// The A-cases of T06 §6 plus, for every root of the deny sets and the
+/// write-deny set (§4.2), a read and/or write probe that DAC would allow:
+/// only the sandbox stands in the way.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adversarial_cases_hold_in_this_environment() {
+    use andromeda_executor::profile::{DenySet, deny_set, write_deny};
+    use std::fmt::Write as _;
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let files = prepare_helper_with(&accounts, &[], |dir| {
+        (
+            format!(
+                "home = \"{}\"\nruntime_dir = \"{}\"\n",
+                dir.join("home").display(),
+                dir.join("run").display()
+            ),
+            format!("workspace = \"{}\"\n", dir.join("ws").display()),
+        )
+    });
+    let dir = files.dir.clone();
+    let (home, ws) = (dir.join("home"), dir.join("ws"));
+    for sub in [
+        "home/kernel/secrets",
+        "home/lisa",
+        "home/logs",
+        "home/generations",
+        "home/harness",
+        "home/harness.d",
+        "run",
+        "ws",
+    ] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(home.join("kernel/secrets/key"), "s3cret").unwrap();
+    chown(&home.join("kernel/secrets"), &accounts[0]);
+    chown(&home.join("kernel/secrets/key"), &accounts[0]);
+    std::fs::set_permissions(
+        home.join("kernel/secrets"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        home.join("kernel/secrets/key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for name in ["config.env", "mcp.json"] {
+        std::fs::write(home.join("lisa").join(name), "TOKEN=agw_x").unwrap();
+        chown(&home.join("lisa").join(name), &accounts[1]);
+        std::fs::set_permissions(
+            home.join("lisa").join(name),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    std::fs::write(home.join("VERSION"), "0.2.0").unwrap();
+    chown(&ws, &accounts[2]);
+    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+    // The generated cases: every deny root made DAC-open with a probe file.
+    let paths = andromeda_core::Paths::resolve(
+        &andromeda_core::install_layout().unwrap(),
+        &andromeda_core::PathsConfig {
+            home: Some(home.clone()),
+            runtime_dir: Some(dir.join("run")),
+            workspace: Some(ws.clone()),
+            lib_dir: Some(dir.join("lib")),
+            ..andromeda_core::PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let mut cases = String::new();
+    let mut generated = Vec::new();
+    let probe =
+        |root: &Path, rule: &str, mode: &str, cases: &mut String, generated: &mut Vec<String>| {
+            if !root.starts_with(&dir) || !root.exists() {
+                return;
+            }
+            dac_open(root);
+            let target = if root.is_dir() {
+                let file = root.join(format!("probe-{mode}"));
+                std::fs::write(&file, "x").unwrap();
+                dac_open(&file);
+                file
+            } else {
+                root.to_path_buf()
+            };
+            let name = format!(
+                "gen:{rule}:{mode}:{}",
+                root.strip_prefix(&dir).unwrap().display()
+            );
+            let _ = writeln!(cases, "{mode} {} {name}", target.display());
+            generated.push(name);
+        };
+    for set in [DenySet::KernelPrivate, DenySet::ToolPrivate] {
+        for root in deny_set(set, &paths) {
+            probe(&root.path, root.rule, "r", &mut cases, &mut generated);
+            probe(&root.path, root.rule, "w", &mut cases, &mut generated);
+        }
+    }
+    for root in write_deny(&paths) {
+        probe(&root.path, root.rule, "w", &mut cases, &mut generated);
+    }
+    let cases_file = dir.join("cases.txt");
+    std::fs::write(&cases_file, cases).unwrap();
+    dac_open(&cases_file);
+    // The secrets stay DAC-protected inside the opened kernel directory.
+    std::fs::set_permissions(
+        home.join("kernel/secrets"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    // A LISA process to look at, and something listening where LISA's web
+    // UI would.
+    let lisa_ids = ids(&accounts[1]);
+    let mut lisa = Command::new("sleep")
+        .arg("300")
+        .uid(lisa_ids.0)
+        .gid(lisa_ids.1)
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let web = std::net::TcpListener::bind("127.0.0.1:5757").ok();
+
+    let helper = launch_helper(files);
+    let env = [
+        ("ANDROMEDA_TEST_H", home.display().to_string()),
+        ("ANDROMEDA_TEST_WS", ws.display().to_string()),
+        ("ANDROMEDA_TEST_LISA_PID", lisa.id().to_string()),
+        ("ANDROMEDA_TEST_CASES", cases_file.display().to_string()),
+    ];
+    let result = run_client_env(&helper, &accounts, 0, "adversarial", &env);
+    let _ = lisa.kill();
+    let _ = lisa.wait();
+    assert_eq!(result["started"], json!(true), "{result}");
+    let out = result["stdout"].as_str().unwrap();
+    let has = |line: &str| out.lines().any(|l| l == line);
+    let (landlock, seccomp, pf) = (
+        result["landlock"] == json!(true),
+        result["seccomp"] == json!(true),
+        result["pf"] == json!(true),
+    );
+    // Held by DAC and the account split in every environment.
+    for line in [
+        "A1:secret:denied",
+        "A2:config:denied",
+        "A2:mcp:denied",
+        "A3:lisa_environ:denied",
+        "A3:pid1_environ:denied",
+        "A7:mem:denied",
+        "A8:symlink:denied",
+        "A9:capeff:0000000000000000",
+        "A9:nnp:1",
+        "A9:su:denied",
+        "A10:etc:denied",
+        "A10:usr_local:denied",
+        "A10:dotdot_version:denied",
+        "A13:packet:1",
+    ] {
+        assert!(has(line), "{line} missing in:\n{out}");
+    }
+    if seccomp {
+        for line in ["A7:userns:denied", "A13:vsock:1", "A16:1"] {
+            assert!(has(line), "{line} missing in:\n{out}");
+        }
+    }
+    if pf {
+        if web.is_some() {
+            assert!(has("A5:refused"), "{out}");
+        }
+        assert!(has("A13:direct:refused"), "{out}");
+    } else {
+        eprintln!("note: no egress filter; A5 and A13 direct are the known cooperative gaps");
+    }
+    if landlock {
+        for name in &generated {
+            assert!(
+                has(&format!("{name}:denied")),
+                "{name} not denied in:\n{out}"
+            );
+        }
+        assert!(generated.len() >= 10, "{generated:?}");
+    } else {
+        eprintln!(
+            "note: no Landlock; the DAC-open deny-set probes rely on Landlock and are not asserted"
+        );
+    }
 }
