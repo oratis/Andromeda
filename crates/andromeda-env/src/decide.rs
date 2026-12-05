@@ -119,7 +119,14 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     };
 
     let sandbox = report.sandbox.as_ref();
-    let principal_separation = if sandbox.is_some_and(|s| s.uid_separation) && separated(report) {
+    // `uid_separation` comes from the helper's capabilities before its
+    // selftest; T06 drops the UidSeparation feature when the selftest's UID
+    // check failed or did not run, so both must hold.
+    let uid_separated = sandbox
+        .is_some_and(|s| s.uid_separation && s.features.contains(&SandboxFeature::UidSeparation))
+        && separated(report);
+    // A single-UID platform (Android) never separates principals.
+    let principal_separation = if uid_separated && report.platform != Platform::Android {
         PrincipalSeparation::Full
     } else {
         PrincipalSeparation::Degraded
@@ -145,7 +152,7 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
         kind,
         !personal.is_empty() || mounts_unknown,
         &features,
-        principal_separation,
+        uid_separated,
         egress_control,
     );
     degraded.sort_by(|a, b| a.code.cmp(&b.code));
@@ -187,14 +194,14 @@ fn degraded(
     kind: PostureKind,
     personal_data: bool,
     features: &BTreeSet<SandboxFeature>,
-    separation: PrincipalSeparation,
+    uid_separated: bool,
     egress: EgressControl,
 ) -> Vec<DegradedReason> {
     let mut out = Vec::new();
     match &report.sandbox {
         None => out.push(reason("no_privileged_helper", None)),
         Some(s) => {
-            if separation == PrincipalSeparation::Degraded {
+            if !uid_separated {
                 out.push(reason("uid_separation_unavailable", None));
             }
             if !s.selftest_failed.is_empty() {

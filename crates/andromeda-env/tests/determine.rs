@@ -232,7 +232,21 @@ const CASES: &[(
             "uid_separation_unavailable",
         ],
     ),
-    // An unsandboxed LISA, small resources, a single-UID platform.
+    // The selftest's UID check did not run, so T06 dropped UidSeparation
+    // although the handshake's uid_separation is still true.
+    (
+        |r| {
+            let s = r.sandbox.as_mut().unwrap();
+            s.selftest_failed = vec!["tool:not_run".into()];
+            s.features.remove(&SandboxFeature::UidSeparation);
+        },
+        PostureKind::Disposable,
+        PrincipalSeparation::Degraded,
+        EgressControl::Enforced,
+        &["sandbox_selftest_failed", "uid_separation_unavailable"],
+    ),
+    // An unsandboxed LISA, small resources, a single-UID platform: never
+    // separated, even with three distinct UIDs.
     (
         |r| {
             r.harness_attestation.as_mut().unwrap().level = IsolationLevel::None;
@@ -240,7 +254,7 @@ const CASES: &[(
             r.platform = Platform::Android;
         },
         PostureKind::Disposable,
-        PrincipalSeparation::Full,
+        PrincipalSeparation::Degraded,
         EgressControl::Enforced,
         &[
             "harness_unsandboxed",
@@ -267,6 +281,49 @@ fn degradations_follow_the_registry_table() {
             "case {i}"
         );
     }
+}
+
+#[test]
+fn full_separation_needs_the_uid_feature_and_more_than_one_uid() {
+    let separation = |report: &EnvReport| {
+        let p = determine(report, &PostureConfig::default(), now()).posture;
+        let codes: Vec<String> = p.degraded.into_iter().map(|r| r.code).collect();
+        (p.principal_separation, codes)
+    };
+    assert_eq!(separation(&capable()).0, PrincipalSeparation::Full);
+
+    // The helper still says uid_separation, but its selftest's UID check
+    // failed or did not run and T06 removed the feature.
+    for failed in [
+        vec![],
+        vec!["tool:uid".to_owned()],
+        vec!["tool:not_run".to_owned()],
+        vec!["tool:spawn".to_owned()],
+    ] {
+        let mut report = capable();
+        let s = report.sandbox.as_mut().unwrap();
+        assert!(s.uid_separation);
+        s.features.remove(&SandboxFeature::UidSeparation);
+        s.selftest_failed.clone_from(&failed);
+        let (got, codes) = separation(&report);
+        assert_eq!(got, PrincipalSeparation::Degraded, "{failed:?}");
+        assert!(
+            codes.contains(&"uid_separation_unavailable".to_owned()),
+            "{codes:?}"
+        );
+    }
+
+    // A single-UID platform is degraded with its own reason, not the UID
+    // one: the helper and the three UIDs are fine.
+    let mut report = capable();
+    report.platform = Platform::Android;
+    assert_eq!(
+        separation(&report),
+        (
+            PrincipalSeparation::Degraded,
+            vec!["single_uid_platform".to_owned()]
+        )
+    );
 }
 
 #[test]
