@@ -9,18 +9,19 @@
 //! kernel: a call the gate already authorized is *claimed*, anything else is
 //! authorized by the shim itself, and the command then runs as `agent`
 //! through the executor (`POST /v2/exec`). Every failure exits 126; there is
-//! no "run it directly" fallback, except two narrow pass-throughs that never
-//! reach the executor's tasks: `grep` with LISA's fixed argv, and the
-//! program shims inside `LISA_HOME` (LISA's own git repositories).
+//! no "run it directly" fallback, except three narrow pass-throughs: `grep`
+//! with LISA's fixed argv, `git` inside `$LISA_HOME/soul` and
+//! `$LISA_HOME/kb` (LISA's own repositories), and `--version` probes (run
+//! in `/`, so no project configuration is read).
 
 mod run;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::client::{Client, Method};
+use crate::client::Client;
 use crate::gate::{self, hook};
 
 /// Exit code of a refused or failed shim invocation (bash: "cannot execute").
@@ -46,6 +47,11 @@ pub(crate) struct ShimArgs {
 }
 
 pub(crate) fn main(args: ShimArgs, socket: PathBuf) -> ! {
+    // A panic anywhere (Paths, a bug) refuses: Rust's own exit status 101
+    // would only mean "the program failed", never that it was not run.
+    std::panic::set_hook(Box::new(|_| {
+        gate::fail(REFUSED, "[andromeda] lisa-shim refused: internal error");
+    }));
     if let Some(dir) = args.install {
         match install(&dir, args.andromeda) {
             Ok(()) => std::process::exit(0),
@@ -136,9 +142,12 @@ fn bwrap(client: &Client, argv: &[String]) -> ! {
             let cwd = chdir.unwrap_or_else(|| refuse("bwrap was called without --chdir"));
             let cwd = hook::physical(Path::new(&cwd)).unwrap_or_else(|reason| refuse(&reason));
             refuse_lisa_home(&cwd);
-            run::through_executor(client, &run::Command::Shell(command.clone()), &cwd)
+            run::through_executor(client, &run::Command::Shell(command.clone()), &cwd, true)
         }
-        [grep, rest @ ..] if grep == "grep" && lisa_grep(rest) => run::exec_real("grep", rest),
+        // A relative target is resolved where bwrap would have run it.
+        [grep, rest @ ..] if grep == "grep" && lisa_grep(rest) => {
+            run::exec_real("grep", rest, chdir.as_deref().map(Path::new))
+        }
         _ => refuse("bwrap may only run /bin/bash -lc <command> or LISA's grep"),
     }
 }
@@ -184,102 +193,96 @@ fn lisa_home() -> PathBuf {
 }
 
 /// `git`, `gh`, `npm`, `npx`, `pnpm`, `yarn` (T11 §4.8.1 program shims).
+///
+/// These only run on surfaces no hook sees, so they never claim a call (a
+/// claimed call would belong to someone else's hooked call) and always
+/// authorize themselves. Inside `LISA_HOME` only `git` in LISA's own
+/// repositories (`soul/`, `kb/`: `src/soul/git.ts`, `src/kb/git.ts`) runs
+/// directly; anything else there, the task engine's `task-workspaces/`
+/// included, is refused like the `bwrap` path. `--version` probes run in
+/// `/`, so no project file (`.yarnrc`, `.npmrc`) is read.
 fn program_shim(client: &Client, program: &str, args: &[String]) -> ! {
     let cwd = std::env::current_dir()
         .map_err(|error| error.to_string())
         .and_then(|dir| hook::physical(&dir))
         .unwrap_or_else(|reason| refuse(&reason));
-    if args == ["--version"] || cwd.starts_with(lisa_home()) {
-        // LISA's own repositories (SOUL, knowledge base) and version probes.
-        run::exec_real(program, args);
+    let home = lisa_home();
+    if cwd.starts_with(&home) {
+        let own_repository = cwd.starts_with(home.join("soul")) || cwd.starts_with(home.join("kb"));
+        if program == "git" && own_repository {
+            run::exec_real(program, args, None);
+        }
+        refuse(&format!(
+            "{program} inside LISA_HOME: only git in LISA's own repositories (soul/, kb/) runs \
+             there; the task engine's directories need LISA's configurable task root (upstream L9)"
+        ));
+    }
+    if args == ["--version"] {
+        run::exec_real(program, args, Some(Path::new("/")));
     }
     let mut command = vec![program.to_owned()];
     command.extend(args.iter().cloned());
-    run::through_executor(client, &run::Command::Argv(command), &cwd)
+    run::through_executor(client, &run::Command::Argv(command), &cwd, false)
+}
+
+/// `ANDROMEDA_SESSION`, when set and not empty.
+pub(super) fn andromeda_session() -> Option<String> {
+    std::env::var("ANDROMEDA_SESSION")
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
+/// `LISA_SESSION_ID`, when set and not empty.
+pub(super) fn lisa_session_id() -> Option<String> {
+    std::env::var("LISA_SESSION_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
 }
 
 /// The session for a command no hook saw: `ANDROMEDA_SESSION`, else a
 /// sub-agent session under the LISA conversation, else an unattributed one.
-/// Sessions created here are tainted: the shim cannot see where the
-/// conversation's content came from (T11 §4.7).
+/// The conversation's own session is opened exactly as the gate opens it
+/// (surface, origin, initial taint); the fallback session itself is tainted
+/// on every call, since the shim cannot see where the conversation's
+/// content came from (T11 §4.7).
 fn fallback_session(client: &Client) -> Result<andromeda_core::SessionId, String> {
-    if let Some(id) = std::env::var("ANDROMEDA_SESSION")
-        .ok()
-        .filter(|id| !id.is_empty())
-    {
+    if let Some(id) = andromeda_session() {
         return id
             .parse()
             .map_err(|_| format!("ANDROMEDA_SESSION {id:?} is not a session id"));
     }
-    let lisa_id = std::env::var("LISA_SESSION_ID")
-        .ok()
-        .filter(|id| !id.is_empty());
-    let (origin, client_ref, label) = match &lisa_id {
+    let failure = |failure: hook::SessionFailure| match failure {
+        hook::SessionFailure::Missing => "no session".to_owned(),
+        hook::SessionFailure::Invalid(reason) => reason,
+        hook::SessionFailure::Daemon(error) => gate::client_failure(&error),
+    };
+    match lisa_session_id() {
         Some(lisa_id) => {
-            let (parent, _) = open_session(
+            let env = hook::HookEnv {
+                session_id: Some(lisa_id.clone()),
+                surface: std::env::var("ANDROMEDA_LISA_SURFACE").ok(),
+                ..hook::HookEnv::default()
+            };
+            let parent = hook::resolve_session(client, None, &env).map_err(failure)?;
+            hook::open_session(
                 client,
-                &json!({"origin": "interactive"}),
-                &format!("lisa:{lisa_id}"),
-            )?;
-            (
-                json!({"origin": "subagent", "parent": parent}),
-                format!("lisa:{lisa_id}:subagent"),
-                "subagent",
+                &json!({"origin": "subagent", "parent": parent}),
+                &format!("lisa:{lisa_id}:subagent"),
+                Some("taint-untracked:subagent"),
             )
+            .map_err(failure)
         }
-        None => (
-            json!({"origin": "heartbeat"}),
-            format!(
+        None => hook::open_session(
+            client,
+            &json!({"origin": "heartbeat"}),
+            &format!(
                 "lisa:unattributed:{}",
                 rustix::process::getppid().map_or(0, |pid| pid.as_raw_nonzero().get())
             ),
-            "unattributed",
-        ),
-    };
-    let (session, created) = open_session(client, &origin, &client_ref)?;
-    if created {
-        client
-            .send(
-                Method::Post,
-                &format!("/v2/sessions/{session}/taint"),
-                Some(&json!({"sources": [{"kind": "unknown", "reference": format!("taint-untracked:{label}")}]})),
-            )
-            .map_err(|error| gate::client_failure(&error))?;
-    }
-    Ok(session)
-}
-
-fn open_session(
-    client: &Client,
-    origin: &Value,
-    client_ref: &str,
-) -> Result<(andromeda_core::SessionId, bool), String> {
-    if client_ref.len() > 128
-        || !client_ref
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-    {
-        return Err(format!("{client_ref:?} cannot be a client_ref"));
-    }
-    let body = json!({"origin": origin, "client_ref": client_ref});
-    let response = client
-        .exchange(
-            Method::Post,
-            "/v2/sessions",
-            Some(&body),
-            crate::client::IO_TIMEOUT,
+            Some("taint-untracked:unattributed"),
         )
-        .map_err(|error| gate::client_failure(&error))?;
-    let created = response.status == 201;
-    let value = client
-        .interpret(Method::Post, "/v2/sessions", &response)
-        .map_err(|error| gate::client_failure(&error))?;
-    value
-        .pointer("/session/id")
-        .and_then(Value::as_str)
-        .and_then(|id| id.parse().ok())
-        .map(|id| (id, created))
-        .ok_or_else(|| "the session response has no id".to_owned())
+        .map_err(failure),
+    }
 }
 
 #[cfg(test)]

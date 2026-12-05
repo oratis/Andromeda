@@ -69,7 +69,7 @@ impl Surface {
         self != Self::Web
     }
 
-    fn origin(self) -> Value {
+    pub(crate) fn origin(self) -> Value {
         match self {
             Self::Prompt | Self::Heartbeat => json!({"origin": "heartbeat"}),
             _ => json!({"origin": "interactive"}),
@@ -361,7 +361,38 @@ pub(crate) fn resolve_session(
         )));
     }
     let surface = env.surface();
-    let body = json!({"origin": surface.origin(), "client_ref": client_ref});
+    let reference = surface
+        .starts_tainted()
+        .then(|| format!("taint-untracked:{}", surface.name()));
+    open_session(client, &surface.origin(), &client_ref, reference.as_deref())
+}
+
+/// `POST /v2/sessions` for `client_ref` (idempotent on the daemon side),
+/// then the `unknown` taint `taint` unless the returned session already
+/// carries that reference. The taint is written on every call, not only
+/// when the session was just created: an earlier caller may have been
+/// interrupted between the two requests, and every later call then gets a
+/// 200 (T11 §4.7). Shared by the gate and the exec shim's fallback sessions.
+///
+/// # Errors
+/// [`SessionFailure::Invalid`] for an unusable `client_ref` or response,
+/// [`SessionFailure::Daemon`] when a request fails.
+pub(crate) fn open_session(
+    client: &Client,
+    origin: &Value,
+    client_ref: &str,
+    taint: Option<&str>,
+) -> Result<SessionId, SessionFailure> {
+    if client_ref.len() > 128
+        || !client_ref
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+    {
+        return Err(SessionFailure::Invalid(format!(
+            "{client_ref:?} cannot be a client_ref"
+        )));
+    }
+    let body = json!({"origin": origin, "client_ref": client_ref});
     let value = client
         .send(Method::Post, "/v2/sessions", Some(&body))
         .map_err(SessionFailure::Daemon)?;
@@ -370,24 +401,25 @@ pub(crate) fn resolve_session(
         .and_then(Value::as_str)
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| SessionFailure::Invalid("the session response has no id".into()))?;
-    let reference = format!("taint-untracked:{}", surface.name());
-    let already = value
-        .pointer("/session/taint/sources")
-        .and_then(Value::as_array)
-        .is_some_and(|sources| {
-            sources
-                .iter()
-                .any(|source| source.get("reference").and_then(Value::as_str) == Some(&reference))
-        });
-    if surface.starts_tainted() && !already {
-        let taint = json!({"sources": [{"kind": "unknown", "reference": reference}]});
-        client
-            .send(
-                Method::Post,
-                &format!("/v2/sessions/{id}/taint"),
-                Some(&taint),
-            )
-            .map_err(SessionFailure::Daemon)?;
+    if let Some(reference) = taint {
+        let already = value
+            .pointer("/session/taint/sources")
+            .and_then(Value::as_array)
+            .is_some_and(|sources| {
+                sources.iter().any(|source| {
+                    source.get("reference").and_then(Value::as_str) == Some(reference)
+                })
+            });
+        if !already {
+            let taint = json!({"sources": [{"kind": "unknown", "reference": reference}]});
+            client
+                .send(
+                    Method::Post,
+                    &format!("/v2/sessions/{id}/taint"),
+                    Some(&taint),
+                )
+                .map_err(SessionFailure::Daemon)?;
+        }
     }
     Ok(id)
 }
