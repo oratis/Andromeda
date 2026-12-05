@@ -444,7 +444,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 实现（T06-9）：检查在 [`launcher/selfcheck.rs`](../../../crates/andromeda-executor/src/launcher/selfcheck.rs)，助手一侧在 [`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)。
 
 - **派生方式**：与客户端的 `spawn` 走同一条路径（H2–H12、cgroup、启动器），`kind = exec`，`network = none`，cwd 为 `/`，环境为空，标准输入与标准错误接 null，`label = "selfcheck"`。15 秒内未退出就按组 KILL，记为 `spawn` 失败。派生按**启动时的报告**解析（seccomp 档位、Landlock 端口、是否建 cgroup），而客户端的派生按当前报告：自检检验的正是启动时的声称；若按一次刷新后已经撤回了包过滤的当前报告解析，`egress` 检查会在 `deny_all` 下运行，`socket()` 被拒也算通过，下一次刷新又把过滤器声称回来（#146 review）。
-- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp，已委派时还有 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在包过滤生效（`installed` 且 `verified_at` 非空）时检查（T06-12 之前不会出现）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
+- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp，已委派时还有 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在包过滤生效（`installed` 且 `verified_at` 非空）时检查（T06-12 起；声称生效时每 60 秒重跑一次自检，§4.9.4）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
 - **只有拒绝才算通过**：`kernel_dir`、`lisa_home`、`spawner_sock` 要求 `EACCES` 或 `EPERM`；路径不存在（`ENOENT`）、socket 没人监听（`ECONNREFUSED`）不证明任何边界，记为失败。`egress` 只看 `connect()`：包过滤以 TCP reset 拒绝，所以只有 1 秒内的 `ECONNREFUSED` 通过；`socket()` 被拒、网络不可达、超时都是失败。
 - **启动失败的机制**：启动器在 `landlock`、`seccomp` 或 `cgroup` 步失败，说明该机制施加不上，记为 `landlock_write`、`seccomp` 或 `cgroup` 失败，去掉这项要求再跑一次，其余检查照常进行。`cgroup` 这一项证明入组真的可行（启动器没有 `CAP_DAC_OVERRIDE`，§4.10.1）。其他任何失败（档位缺失、启动器失败、超时、报告不可信）记为 `spawn`。
 - **不让 Landlock 掩盖 DAC**：生产档位带 `@kernel_private`、`@tool_private` 拒绝集合，施加 Landlock 时 `kernel_dir`、`lisa_home` 打不开可能只是 Landlock 挡住的。UID 分离是第一道防线（§4.11），所以施加过 Landlock 的那一轮之后，再不施加 Landlock 跑一次 `uid`、`kernel_dir`、`lisa_home`、`spawner_sock`，失败一并计入。
@@ -611,6 +611,17 @@ table inet andromeda {
 ```
 
 装载后用 `nft -j list table inet andromeda` 回读并逐条比对；之后每 60 秒复核表是否还在。助手已丢掉 `CAP_NET_ADMIN`，表被删除时无法自行恢复，只推送 `capabilities_changed`，由 `andromedad` 让 T07 重判姿态。
+
+实现（T06-12，[`spawner/pf.rs`](../../../crates/andromeda-executor/src/spawner/pf.rs)）：
+
+- **装载**：第 5 步 `[spawner] egress_filter = "auto"` 且有效能力集含 `CAP_NET_ADMIN` 时，以固定路径 `/usr/sbin/nft`（不查 `PATH`，清空环境）执行 `nft -f -`。脚本以 `table inet andromeda; delete table inet andromeda; table inet andromeda {…}` 在一个事务里整表替换。
+- **回读**：去掉 `metainfo` 与内核分配的 `handle` 后，逐项比对表、两条链（类型、钩子、优先级、策略）与七条规则的表达式（libnftables-json，按 nftables 1.1.3 的输出锁定）。项数不同或任一项不同都算未装载。版本差异导致的不同同样按未装载处理，失败关闭。
+- **报告**：成功时 `egress_filter = {installed: true, mechanism: "nftables", verified_at}`；`nft` 缺失、装载失败或比对不符时只记一行日志，报告为未装载，不影响启动。
+- **复核方式与上文的差异**：第 7 步之后没有 `CAP_NET_ADMIN`，nftables 的查询也要这项能力，所以“每 60 秒复核表”改为每 60 秒重跑自检。只在声称已装载时这样做；其中 `egress` 检查以 tool 与 harness 身份连接 `192.0.2.1:9`，表还在时立即被拒，表被删或被改时超时失败。随后按 §4.5.4 撤回 `egress_filter` 并推送 `capabilities_changed`。
+- **镜像**：需要 T12 把 `nftables` 装进镜像（§4.6）。
+- **测试**：`pf.rs` 的单元测试锁定脚本与回读比对，覆盖缺规则、改端口、多规则、换 UID、空表、非 JSON。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 需要 root、`nft` 与 `CAP_NET_ADMIN`，否则跳过并注明；它覆盖两件事：
+  - tool 身份连接 `192.0.2.1:80` 立即被拒，连接本机回环上的监听可以成功；
+  - 删除表后 `capabilities{refresh:true}` 报告未装载，`selftest.tool.failed` 含 `egress`。
 
 **与姿态的关系**（T07 按握手结果计算）：`egress_filter.installed` 且已回读确认 → `EgressControl::Enforced`；否则出网代理在运行 → `Cooperative`；代理也不在 → `None`。
 
