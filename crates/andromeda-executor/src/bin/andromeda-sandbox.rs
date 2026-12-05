@@ -9,8 +9,7 @@ use andromeda_core::{Paths, install_layout};
 use andromeda_executor::launcher;
 use andromeda_executor::proto::{PROTOCOL_VERSION, SpawnId};
 
-const USAGE: &str =
-    "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | version";
+const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | killall <uid> <gid> | version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = match std::env::args_os()
@@ -47,6 +46,10 @@ fn main() -> ExitCode {
             };
             launcher::run(&dir, &id)
         }
+        ["killall", uid, gid] => match (uid.parse(), gid.parse()) {
+            (Ok(uid), Ok(gid)) => launcher::killall(uid, gid),
+            _ => usage(),
+        },
         ["spawner"] => spawner(None),
         ["spawner", "--config", path] => spawner(Some(std::path::Path::new(path))),
         _ => usage(),
