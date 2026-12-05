@@ -162,15 +162,15 @@ pub fn classify(entries: &[MountEntry], ctx: &MountContext) -> Vec<MountFinding>
 
 /// Read and classify `/proc/self/mountinfo`. `None` when the table cannot
 /// be read or exceeds [`mountinfo::MAX_BYTES`]: the mounts are unknown, and
-/// an empty list would claim there is no personal data.
+/// an empty list would claim there is no personal data. The table is read
+/// as bytes, so a mount point that is not UTF-8 does not make it unknown.
 pub fn mounts(
     fs: &dyn HostFs,
     ctx: &MountContext,
     notes: &mut Vec<String>,
 ) -> Option<Vec<MountFinding>> {
-    match fs.read(Path::new("/proc/self/mountinfo"), mountinfo::MAX_BYTES) {
-        Ok(text) => {
-            let (entries, malformed) = mountinfo::parse(&text);
+    match mountinfo::read(fs) {
+        Ok((entries, malformed)) => {
             if malformed > 0 {
                 notes.push(format!(
                     "{malformed} malformed mountinfo lines were skipped"

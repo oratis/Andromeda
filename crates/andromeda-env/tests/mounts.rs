@@ -248,3 +248,40 @@ fn an_unreadable_mount_table_is_unknown_not_empty() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_mount_point_that_is_not_utf8_keeps_the_table_known() {
+    use std::os::unix::ffi::OsStrExt;
+
+    use andromeda_env::linux::boundary::{BoundaryContext, signals};
+    // A removable disk labelled in Latin-1: the kernel does not escape it.
+    let tree = Tree::new().bytes(
+        "/proc/self/mountinfo",
+        b"36 35 0:30 / / rw - overlay overlay rw\n\
+          60 36 0:50 / /media/alice/caf\xe9 rw,nosuid - fuse.udisks2 /dev/sdb1 rw\n\
+          40 36 8:1 /home/alice/code /workspace rw - ext4 /dev/sda1 rw\n",
+    );
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+    assert_eq!(notes, Vec::<String>::new());
+    assert_eq!(found.len(), 3);
+    // The exact bytes, never a replacement character.
+    assert_eq!(
+        found[1].mount_point.as_os_str().as_bytes(),
+        b"/media/alice/caf\xe9"
+    );
+    // The host home bind next to it is still personal data.
+    assert_eq!(personal_mounts(&found, &[]), [PathBuf::from("/workspace")]);
+    // The overlay root still counts as boundary evidence.
+    let ctx = BoundaryContext {
+        arch: "x86_64",
+        host_channel_vsock: false,
+    };
+    let ids: Vec<String> = signals(&tree.fs(), &ctx, &mut notes)
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids, ["overlay_root"]);
+    assert_eq!(notes, Vec::<String>::new());
+}
