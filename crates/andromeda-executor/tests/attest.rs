@@ -284,6 +284,16 @@ fn personal_data_is_hidden_only_when_every_ungranted_mount_is() {
         &[]
     ));
     assert!(personal_data_hidden(&posture(&[]), &[], &[]));
+    // A personal posture without a mount list (unreadable mount table, or
+    // forced) hides nothing that is known.
+    let mut unknown = posture(&[]);
+    unknown.kind = PostureKind::Personal;
+    assert!(!personal_data_hidden(&unknown, &[], &[]));
+    assert!(
+        !attest(&full_applied(), &unknown, &[], &[])
+            .features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
 
     let applied = full_applied();
     let a = attest(&applied, &p, &["/mnt/host/Projects"], &[]);
