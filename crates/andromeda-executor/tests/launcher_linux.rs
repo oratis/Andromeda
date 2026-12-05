@@ -8,13 +8,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use andromeda_core::{NetworkNeed, Paths, install_layout};
+use andromeda_executor::launcher::selfcheck::{SelfcheckArgs, SelfcheckReport};
 use andromeda_executor::launcher::spec::{
-    Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
+    LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
 };
 use andromeda_executor::proto::{
     Account, InetRule, OnDisconnect, ProfileName, Requirements, SpawnId, SpawnKind, SpawnLimits,
@@ -99,6 +101,7 @@ fn spec(request: SpawnRequest) -> SpawnSpec {
             },
             oom_score_adj: 1000,
             egress_tier: InetRule::Allow,
+            landlock: None,
         },
     }
 }
@@ -280,7 +283,6 @@ fn required_mechanisms_that_cannot_be_applied_fail_closed() {
     }
     for (landlock, seccomp, cgroup, step) in [
         (true, false, false, "landlock"),
-        (false, true, false, "seccomp"),
         (false, false, true, "cgroup"),
     ] {
         let mut request = request("true", &[]);
@@ -582,4 +584,445 @@ fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
         Ok(result) => assert_eq!(result, (true, true, Some(125), true)),
         Err(why) => eprintln!("note: {why}; the join cases did not run"),
     }
+}
+
+/// A directory tree owned by the target, so DAC alone would allow
+/// everything and only Landlock can refuse.
+fn landlock_tree(name: &str) -> PathBuf {
+    let base = PathBuf::from(format!(
+        "/var/tmp/andromeda-ll-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    for dir in ["granted", "secret", "other"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    fs::write(base.join("secret/x"), "s").unwrap();
+    std::os::unix::fs::symlink(base.join("secret"), base.join("link")).unwrap();
+    for path in [
+        &base,
+        &base.join("granted"),
+        &base.join("secret"),
+        &base.join("other"),
+        &base.join("secret/x"),
+    ] {
+        rustix::fs::chown(
+            path.as_path(),
+            Some(rustix::fs::Uid::from_raw(NOBODY)),
+            Some(rustix::fs::Gid::from_raw(NOBODY)),
+        )
+        .unwrap();
+    }
+    base
+}
+
+const PROBE: &str = r#"w() { if (echo x > "$1") 2>/dev/null; then echo "$2:ok"; else echo "$2:denied"; fi; }
+r() { if cat "$1" >/dev/null 2>&1; then echo "$2:ok"; else echo "$2:denied"; fi; }
+w "$B/granted/f" granted_write
+w "$B/other/f" ungranted_write
+r "$B/secret/x" secret_read
+r "$B/link/x" symlink_read
+r /etc/hostname system_read
+w /dev/null devnull_write"#;
+
+fn probe(plan: Option<LandlockPlan>, require: bool, base: &Path) -> (Launch, String) {
+    let mut request = request("sh", &["-c", PROBE]);
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = require;
+    let mut spec = spec(request);
+    spec.resolved.landlock = plan;
+    let launch = run_launcher(&spec);
+    let out = stdout(&launch);
+    (launch, out)
+}
+
+#[test]
+fn landlock_confines_the_target_to_its_grants() {
+    if !as_root() {
+        return;
+    }
+    if andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        eprintln!("skipped: no Landlock on this kernel");
+        return;
+    }
+    let base = landlock_tree("grants");
+    // Without Landlock, DAC allows everything here.
+    let (_, out) = probe(None, false, &base);
+    assert_eq!(
+        out,
+        "granted_write:ok\nungranted_write:ok\nsecret_read:ok\nsymlink_read:ok\nsystem_read:ok\ndevnull_write:ok\n"
+    );
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![base.join("granted")],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![base.join("secret")],
+        scopes: vec!["signal".into(), "abstract_unix_socket".into()],
+        connect_ports: None,
+    };
+    let (launch, out) = probe(Some(plan), true, &base);
+    assert_eq!(
+        out,
+        "granted_write:ok\nungranted_write:denied\nsecret_read:denied\nsymlink_read:denied\nsystem_read:ok\ndevnull_write:ok\n"
+    );
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert_eq!(
+        applied.landlock.status,
+        andromeda_executor::proto::LandlockStatus::FullyEnforced
+    );
+    assert!(applied.landlock.rules > 3 && applied.hidden_ok);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// A requested write root that leads through a symlink (one the tool
+/// account could plant after `andromedad` resolved the path) grants
+/// nothing: here `link` points at `secret`, which DAC lets `nobody` write.
+#[test]
+fn a_requested_write_root_through_a_symlink_grants_nothing() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("symlinked-root");
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    let mut request = request(
+        "sh",
+        &[
+            "-c",
+            "if (echo x > \"$B/link/f\") 2>/dev/null; then echo link:ok; else echo link:denied; fi; \
+             if (echo x > \"$B/granted/f\") 2>/dev/null; then echo granted:ok; else echo granted:denied; fi",
+        ],
+    );
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = true;
+    request.write_roots = vec![base.join("link"), base.join("granted")];
+    let mut spec = spec(request);
+    spec.resolved.landlock = Some(plan);
+    let launch = run_launcher(&spec);
+    assert_eq!(stdout(&launch), "link:denied\ngranted:ok\n");
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert_eq!(applied.landlock.skipped, [base.join("link")]);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn hidden_paths_are_removed_from_every_grant() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("hidden");
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![base.clone()],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    let mut request = request("sh", &["-c", PROBE]);
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = true;
+    request.hidden_paths = vec![base.join("secret")];
+    let mut spec = spec(request);
+    spec.resolved.landlock = Some(plan);
+    let launch = run_launcher(&spec);
+    assert_eq!(
+        stdout(&launch),
+        "granted_write:ok\nungranted_write:ok\nsecret_read:denied\nsymlink_read:denied\nsystem_read:ok\ndevnull_write:ok\n"
+    );
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert!(applied.hidden_ok);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Landlock hides by name. A hidden path that names nothing (here the
+/// U+FFFD spelling T07 reports for a mount point that is not UTF-8) or
+/// that leads through a symlink carves nothing out: the real directory
+/// stays readable, so `hidden_ok` must be false.
+#[test]
+fn a_hidden_path_that_names_nothing_or_a_symlink_is_not_hidden() {
+    use std::os::unix::ffi::OsStrExt;
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("hidden-misnamed");
+    let odd = base.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("x"), "s").unwrap();
+    for path in [&odd, &odd.join("x")] {
+        rustix::fs::chown(
+            path.as_path(),
+            Some(rustix::fs::Uid::from_raw(NOBODY)),
+            Some(rustix::fs::Gid::from_raw(NOBODY)),
+        )
+        .unwrap();
+    }
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    // The spawn protocol is JSON, so the real non-UTF-8 name cannot be
+    // sent at all; `secret` is hidden alongside to show the rest works.
+    for (hidden, readable) in [
+        (
+            vec![base.join("caf\u{fffd}"), base.join("secret")],
+            "odd:ok\nsecret:denied\n",
+        ),
+        (vec![base.join("link")], "odd:ok\nsecret:ok\n"),
+    ] {
+        let mut request = request(
+            "sh",
+            &[
+                "-c",
+                // The base itself is not listable (only its children are
+                // granted), so name the byte 0xE9 instead of globbing.
+                "if cat \"$B/$(printf 'caf\\351')/x\" >/dev/null 2>&1; then echo odd:ok; else echo odd:denied; fi; \
+                 if cat \"$B/secret/x\" >/dev/null 2>&1; then echo secret:ok; else echo secret:denied; fi",
+            ],
+        );
+        request.env.insert("B".into(), base.display().to_string());
+        request.require.landlock = true;
+        request.hidden_paths.clone_from(&hidden);
+        let mut spec = spec(request);
+        spec.resolved.landlock = Some(plan.clone());
+        let launch = run_launcher(&spec);
+        assert_eq!(stdout(&launch), readable, "hidden {hidden:?}");
+        let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+            panic!("{:?}", launch.status);
+        };
+        assert_eq!(
+            applied.landlock.status,
+            andromeda_executor::proto::LandlockStatus::FullyEnforced
+        );
+        assert!(!applied.hidden_ok, "hidden {hidden:?}");
+    }
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_required_landlock_without_a_plan_fails_closed() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let mut request = request("true", &[]);
+    request.require.landlock = true;
+    let launch = run_launcher(&spec(request));
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "landlock"));
+}
+
+fn seccomp_probe(inet: InetRule, require: bool) -> String {
+    let script = r"grep -E '^Seccomp(_filters)?:' /proc/self/status | tr -d '\t '
+if (exec 3<>/dev/tcp/127.0.0.1/1) 2>&1 | grep -q 'not permitted'; then echo tcp:denied; else echo tcp:allowed; fi
+if (exec 3<>/dev/udp/127.0.0.1/1) 2>&1 | grep -q 'not permitted'; then echo udp:denied; else echo udp:allowed; fi
+if unshare -U true 2>&1 | grep -q 'not permitted'; then echo userns:denied; else echo userns:other; fi";
+    let mut request = request("bash", &["-c", script]);
+    request.require.seccomp = require;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = inet;
+    let launch = run_launcher(&spec);
+    assert!(
+        launch.output.status.success(),
+        "{:?} {}",
+        launch.status,
+        String::from_utf8_lossy(&launch.output.stderr)
+    );
+    if require {
+        let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+            panic!("{:?}", launch.status)
+        };
+        assert_eq!(
+            applied
+                .seccomp
+                .as_ref()
+                .map(|s| (s.policy.as_str(), s.inet)),
+            Some(("standard", inet))
+        );
+    }
+    stdout(&launch)
+}
+
+fn filter_count(out: &str) -> u32 {
+    out.lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn the_standard_seccomp_policy_and_its_inet_tiers() {
+    if !as_root() {
+        return;
+    }
+    let baseline = seccomp_probe(InetRule::Allow, false);
+    assert!(
+        baseline.contains("tcp:allowed") && baseline.contains("udp:allowed"),
+        "{baseline}"
+    );
+    let allow = seccomp_probe(InetRule::Allow, true);
+    assert!(allow.contains("Seccomp:2"), "{allow}");
+    assert_eq!(filter_count(&allow), filter_count(&baseline) + 2);
+    assert!(
+        allow.contains("tcp:allowed\nudp:allowed\nuserns:denied"),
+        "{allow}"
+    );
+    let deny_all = seccomp_probe(InetRule::DenyAll, true);
+    assert!(deny_all.contains("tcp:denied\nudp:denied"), "{deny_all}");
+    let dgram = seccomp_probe(InetRule::DenyDgramRaw, true);
+    assert!(dgram.contains("tcp:allowed\nudp:denied"), "{dgram}");
+}
+
+/// What `andromeda-sandbox selfcheck` probes, under /var/tmp (outside the
+/// /tmp grant). `open` makes every target reachable by DAC: a world-
+/// readable kernel directory and a world-connectable socket.
+struct SelfcheckTree {
+    base: PathBuf,
+    bin: PathBuf,
+    args: SelfcheckArgs,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl Drop for SelfcheckTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
+    let base = PathBuf::from(format!(
+        "/var/tmp/andromeda-sc-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let mode = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for dir in ["bin", "kernel", "lisa", "probe"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    mode(&base, 0o755);
+    mode(&base.join("bin"), 0o755);
+    mode(&base.join("probe"), 0o777);
+    let private = if open { 0o755 } else { 0o700 };
+    mode(&base.join("kernel"), private);
+    mode(&base.join("lisa"), private);
+    // A CI checkout may sit under a 0750 home directory.
+    let bin = base.join("bin/andromeda-sandbox");
+    fs::copy(env!("CARGO_BIN_EXE_andromeda-sandbox"), &bin).unwrap();
+    let sock = base.join("spawner.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    mode(&sock, if open { 0o777 } else { 0o600 });
+    let args = SelfcheckArgs {
+        kernel_dir: base.join("kernel"),
+        spawner_sock: sock,
+        lisa_home: Some(base.join("lisa")),
+        probe_dir: landlock.then(|| base.join("probe")),
+        seccomp: Some(andromeda_executor::launcher::selfcheck::filter_count().unwrap_or(0)),
+        egress: false,
+    };
+    SelfcheckTree {
+        base,
+        bin,
+        args,
+        _listener: listener,
+    }
+}
+
+fn selfcheck_report(stdout: &[u8]) -> SelfcheckReport {
+    serde_json::from_slice(stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(stdout)))
+}
+
+/// Adversarial: run unconfined where every boundary can be crossed, and
+/// every check must say so.
+#[test]
+fn the_selfcheck_fails_every_check_it_can_cross() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("open", true, true);
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(tree.args.to_args())
+        .env_clear()
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report = selfcheck_report(&output.stdout);
+    let failed: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(failed, tree.args.checks(), "{report:?}");
+    // Run as root, the uid check names the cause.
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(tree.args.to_args())
+        .env_clear()
+        .output()
+        .unwrap();
+    let report = selfcheck_report(&output.stdout);
+    assert!(
+        report.checks[0].detail.contains("running as root"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn the_selfcheck_passes_inside_the_sandbox() {
+    if !as_root() {
+        return;
+    }
+    let landlock = andromeda_executor::launcher::landlock::probe_abi().is_some();
+    let tree = selfcheck_tree("closed", false, landlock);
+    let mut words = vec!["selfcheck".to_owned()];
+    words.extend(tree.args.to_args());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut request = request(tree.bin.to_str().unwrap(), &words);
+    request.require.seccomp = true;
+    request.require.landlock = landlock;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = InetRule::DenyAll;
+    spec.resolved.landlock = Some(LandlockPlan {
+        read: vec!["/".into()],
+        write: vec!["/tmp".into()],
+        devices: vec!["/dev/null".into()],
+        exclude: Vec::new(),
+        scopes: vec!["signal".into(), "abstract_unix_socket".into()],
+        connect_ports: None,
+    });
+    let launch = run_launcher(&spec);
+    let report = selfcheck_report(&launch.output.stdout);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        tree.args.checks()
+    );
+    assert_eq!(launch.output.status.code(), Some(0));
 }

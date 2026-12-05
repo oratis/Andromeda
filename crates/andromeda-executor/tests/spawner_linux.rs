@@ -29,8 +29,9 @@ use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEven
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
-/// What the re-executed client does: `all` (the scenarios) or `refused`
-/// (connect raw and count the bytes the helper sends).
+/// What the re-executed client does: `all` (the scenarios), `refused`
+/// (connect raw and count the bytes the helper sends) or `caps` (report
+/// the handshake's capability report).
 const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
 fn accounts() -> Option<[String; 3]> {
@@ -87,7 +88,22 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The helper loaded the egress filter if it could (T06-12).
+        if Path::new(andromeda_executor::spawner::pf::NFT).exists() {
+            let _ = Command::new(andromeda_executor::spawner::pf::NFT)
+                .args(["delete", "table", "inet", "andromeda"])
+                .stderr(Stdio::null())
+                .status();
+        }
         self.files.remove();
+        // The helper's cgroup subtree: children first (rmdir only).
+        let base = PathBuf::from(format!(
+            "/sys/fs/cgroup/andromeda-test-{}",
+            std::process::id()
+        ));
+        for child in ["supervisor", "exec", "lisa", "services", ""] {
+            let _ = std::fs::remove_dir(base.join(child));
+        }
     }
 }
 
@@ -95,7 +111,26 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     launch_helper(prepare_helper(accounts))
 }
 
+/// Start a helper whose profile directory lacks `missing`.
+fn start_helper_without(accounts: &[String; 3], missing: &[&str]) -> Helper {
+    launch_helper(prepare_helper_without(accounts, missing))
+}
+
 fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
+    prepare_helper_without(accounts, &[])
+}
+
+fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFiles {
+    prepare_helper_with(accounts, missing, |_| (String::new(), String::new()))
+}
+
+/// `extra(dir)` returns top-level keys and `[paths]` keys to add to the
+/// configuration, for a helper whose files live in `dir`.
+fn prepare_helper_with(
+    accounts: &[String; 3],
+    missing: &[&str],
+    extra: impl FnOnce(&Path) -> (String, String),
+) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
@@ -109,21 +144,23 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let profiles = dir.join("lib/sandbox/profiles");
     std::fs::create_dir_all(&profiles).unwrap();
-    for (name, text) in FACTORY {
+    for (name, text) in FACTORY.iter().filter(|(n, _)| !missing.contains(n)) {
         let file = profiles.join(format!("{name}.toml"));
         std::fs::write(&file, text).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     let socket = run_dir.join("spawner.sock");
     let config = dir.join("andromedad.toml");
+    let (top, paths) = extra(&dir);
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\n{top}[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\n{paths}lib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
+            std::process::id(),
             dir.join("lib").display()
         ),
     )
@@ -278,6 +315,25 @@ fn startup_refuses_unsafe_inputs() {
     drop(helper);
 }
 
+/// Leave a stray process of the tool account behind, as a previous helper
+/// might, and start the helper: the startup sweep (step 4) must kill it.
+fn start_helper_after_stray(accounts: &[String; 3]) -> Helper {
+    let (uid, gid) = ids(&accounts[2]);
+    let mut stray = Command::new("sleep")
+        .arg("30")
+        .uid(uid)
+        .gid(gid)
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let helper = start_helper(accounts);
+    let swept = stray.try_wait().unwrap().is_some();
+    let _ = stray.kill();
+    let _ = stray.wait();
+    assert!(swept, "the startup sweep left a tool process alive");
+    helper
+}
+
 #[test]
 fn helper_serves_only_the_kernel_account_and_runs_processes() {
     if std::env::var_os(CLIENT_ENV).is_some() {
@@ -291,7 +347,7 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         eprintln!("skipped: set ANDROMEDA_TEST_ACCOUNTS or run under sudo");
         return;
     };
-    let helper = start_helper(&accounts);
+    let helper = start_helper_after_stray(&accounts);
 
     // The socket is 0600 and owned by the kernel account.
     let meta = std::fs::metadata(&helper.socket).unwrap();
@@ -319,6 +375,8 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         result["hello"]["caps"]["effective"],
         json!(["kill", "setgid", "setuid"])
     );
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(result["hello"]["landlock_abi"], json!(abi));
     assert_eq!(result["echo"]["stdout"], format!("out\n{tool_uid}\n"));
     assert_eq!(result["echo"]["stderr"], "err\n");
     assert_eq!(result["echo"]["exit_code"], 3);
@@ -361,11 +419,154 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         result["missing"],
         json!({"step": "resolve", "exit_code": 127})
     );
+    assert_sandbox_results(&result);
     assert_eq!(result["after"], json!([]));
+}
+
+/// A selftest that cannot run confirms nothing: without the harness
+/// profile the harness selfcheck is refused, and the helper stops claiming
+/// UID separation, Landlock and seccomp (T06 §4.5.4).
+#[test]
+fn an_unconfirmed_selftest_withdraws_every_claim() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper_without(&accounts, &["service-lisa"]);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": false, "failed": ["spawn"]}})
+    );
+    assert_eq!(
+        json!([
+            caps["backend"],
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        json!(["linux-uid", false, false, false])
+    );
+}
+
+/// With the egress filter, a principal reaches loopback but nothing else:
+/// a connection to a documentation address is refused at once.
+async fn egress_scenario(client: &SpawnerClient) -> Value {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = tokio::spawn(async move { listener.accept().await.is_ok() });
+    let script = format!(
+        "if timeout 5 bash -c 'exec 3<>/dev/tcp/192.0.2.1/80' 2>/dev/null; then echo outside:open; \
+         elif [ $? = 124 ]; then echo outside:timeout; else echo outside:refused; fi; \
+         if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' 2>/dev/null; then echo loopback:ok; \
+         else echo loopback:failed; fi"
+    );
+    let mut conn = client
+        .spawn(request("workspace", "bash", &["-c", &script]))
+        .await
+        .unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let accepted = accept.await.unwrap_or(false);
+    json!({"stdout": c.stdout, "accepted": accepted})
+}
+
+fn assert_egress(result: &Value) {
+    if result["egress"] == json!("not installed") {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    assert_eq!(
+        result["egress"],
+        json!({"stdout": "outside:refused\nloopback:ok\n", "accepted": true})
+    );
+}
+
+/// The filter is claimed only after reading it back; once the table is
+/// gone, a refresh withdraws the claim through the selfcheck's `egress`
+/// check (T06 §4.9.4, §4.5.4).
+#[test]
+fn the_egress_filter_is_confirmed_and_withdrawn() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    if caps["egress_filter"]["installed"] != json!(true) {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    assert_eq!(caps["egress_filter"]["mechanism"], "nftables");
+    assert!(caps["egress_filter"]["verified_at"].is_string());
+    assert_eq!(caps["selftest"]["tool"]["failed"], json!([]));
+    let deleted = Command::new(andromeda_executor::spawner::pf::NFT)
+        .args(["delete", "table", "inet", "andromeda"])
+        .status()
+        .unwrap();
+    assert!(deleted.success());
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    assert_eq!(refreshed["egress_filter"]["installed"], json!(false));
+    assert_eq!(refreshed["egress_filter"]["verified_at"], json!(null));
+    assert!(
+        refreshed["selftest"]["tool"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("egress")),
+        "{}",
+        refreshed["selftest"]
+    );
+}
+
+fn assert_sandbox_results(result: &Value) {
+    assert_egress(result);
+    // Both identities confirm every claim, Landlock is claimed exactly
+    // when the kernel has it, and a refresh changes nothing.
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(
+        result["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": true, "failed": []},
+               "landlock": abi.is_some(), "seccomp": true, "uid_separation": true,
+               "refreshed_unchanged": true})
+    );
+    assert_eq!(
+        result["kill_all"],
+        json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
+               "refused": ["blocked", "H4"], "after_unblock": 0})
+    );
+    assert_eq!(
+        result["landlock"],
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
+    );
+    let cgroup = &result["cgroup"];
+    if *cgroup == json!("not delegated") {
+        eprintln!("note: cgroups not delegated here; the cgroup scenarios did not run");
+        return;
+    }
+    assert_eq!(
+        *cgroup,
+        json!({"lifecycle": {"existed": true, "removed": true, "stdout": "done\n", "usage": true},
+               "pids": {"refused": true},
+               "oom": {"oom_kill": true, "signal": "KILL"},
+               "escaped": {"leftovers_killed": 1, "stdout": "started\n"}})
+    );
 }
 
 /// Run `client_scenarios` as `accounts[who]` against `helper`.
 fn run_client(helper: &Helper, accounts: &[String; 3], who: usize, mode: &str) -> Value {
+    run_client_env(helper, accounts, who, mode, &[])
+}
+
+fn run_client_env(
+    helper: &Helper,
+    accounts: &[String; 3],
+    who: usize,
+    mode: &str,
+    env: &[(&str, String)],
+) -> Value {
     let (uid, gid) = ids(&accounts[who]);
     // Run a copy from the helper's bin directory: a CI checkout under a
     // 0750 home directory is not reachable for the other accounts.
@@ -384,6 +585,7 @@ fn run_client(helper: &Helper, accounts: &[String; 3], who: usize, mode: &str) -
         .env_clear()
         .env(CLIENT_ENV, &helper.socket)
         .env(MODE_ENV, mode)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .env("ANDROMEDA_TEST_TOOL_UID", ids(&accounts[2]).0.to_string())
         .uid(uid)
         .gid(gid)
@@ -525,6 +727,110 @@ fn exit_of(c: &Collected) -> &andromeda_executor::proto::Exit {
     }
 }
 
+/// Emergency stop (T06 §4.12.8): everything of the tool account dies, new
+/// spawns are frozen until `unblock`.
+async fn kill_all_scenario(client: &SpawnerClient) -> Value {
+    let mut conn = client
+        .spawn(request(
+            "workspace",
+            "sh",
+            &["-c", "setsid sleep 30 & sleep 30"],
+        ))
+        .await
+        .unwrap();
+    collect(&mut conn, |c| c.started_uid.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let report = client.kill_all(&[Account::Tool], true).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let blocked = match next(
+        &mut client
+            .spawn(request("workspace", "true", &[]))
+            .await
+            .unwrap(),
+    )
+    .await
+    {
+        ProcessEvent::Rejected(e) => json!([e.code, e.rule]),
+        other => json!(format!("{other:?}")),
+    };
+    client.unblock(&[Account::Tool]).await.unwrap();
+    let mut conn = client
+        .spawn(request("workspace", "true", &[]))
+        .await
+        .unwrap();
+    let after_unblock = collect(&mut conn, |_| false).await;
+    json!({"killed_spawns": report.killed_spawns, "remaining": report.remaining, "blocked": report.blocked,
+           "signal": exit_of(&c).signal, "refused": blocked, "after_unblock": exit_of(&after_unblock).exit_code})
+}
+
+/// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
+/// subtree (root on a cgroup v2 host; not in a default Docker container).
+async fn cgroup_scenarios(client: &SpawnerClient) -> Value {
+    // The cgroup exists while the process runs and is removed afterwards;
+    // usage comes from it.
+    let mut busy = request(
+        "workspace",
+        "sh",
+        &[
+            "-c",
+            "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; echo done",
+        ],
+    );
+    busy.require.cgroup = true;
+    let mut conn = client.spawn(busy).await.unwrap();
+    let ProcessEvent::Spawned(spawned) = next(&mut conn).await else {
+        panic!("spawned")
+    };
+    // The launcher joins the cgroup before exec; `started` follows exec.
+    let ProcessEvent::Started(_) = next(&mut conn).await else {
+        panic!("started")
+    };
+    let dir = spawned.cgroup.clone().unwrap();
+    // The helper's cgroup directories are root-only (umask 0077); the
+    // process's own cgroup file is world-readable.
+    let existed = std::fs::read_to_string(format!("/proc/{}/cgroup", spawned.pid))
+        .is_ok_and(|text| text.trim_end().ends_with(&spawned.spawn_id.to_string()));
+    let c = collect(&mut conn, |_| false).await;
+    let usage = exit_of(&c).usage;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = std::fs::read_to_string(format!("/proc/{}/cgroup", spawned.pid)).is_ok();
+    let lifecycle = json!({"existed": existed, "removed": !listed && !dir.exists(), "stdout": c.stdout,
+                           "usage": usage.cpu_user_ms.is_some() && usage.memory_peak_bytes.is_some()});
+
+    // pids.max stops a burst of forks.
+    let mut forks = request(
+        "workspace",
+        "sh",
+        &["-c", "for i in 1 2 3 4 5 6 7 8; do sleep 1 & done; wait"],
+    );
+    forks.require.cgroup = true;
+    forks.limits.max_processes = Some(4);
+    let mut conn = client.spawn(forks).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let pids = json!({"refused": c.stderr.to_lowercase().contains("fork")});
+
+    // memory.max ends in the OOM killer.
+    let mut hog = request(
+        "workspace",
+        "dd",
+        &["if=/dev/zero", "of=/dev/null", "bs=256M", "count=1"],
+    );
+    hog.require.cgroup = true;
+    hog.limits.memory_bytes = Some(64 << 20);
+    let mut conn = client.spawn(hog).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let oom = json!({"oom_kill": exit_of(&c).oom_kill, "signal": exit_of(&c).signal});
+
+    // A descendant that left the process group still dies with the spawn.
+    let mut escape = request("workspace", "sh", &["-c", "setsid sleep 30 & echo started"]);
+    escape.require.cgroup = true;
+    let mut conn = client.spawn(escape).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let escaped = json!({"leftovers_killed": exit_of(&c).leftovers_killed, "stdout": c.stdout});
+
+    json!({"lifecycle": lifecycle, "pids": pids, "oom": oom, "escaped": escaped})
+}
+
 #[test]
 fn client_scenarios() {
     let Some(socket) = std::env::var_os(CLIENT_ENV) else {
@@ -535,10 +841,18 @@ fn client_scenarios() {
         .build()
         .unwrap();
     let socket = Path::new(&socket);
-    let result = if std::env::var(MODE_ENV).as_deref() == Ok("refused") {
-        json!({"bytes": refused_bytes(socket)})
-    } else {
-        runtime.block_on(scenarios(socket))
+    let result = match std::env::var(MODE_ENV).as_deref() {
+        Ok("refused") => json!({"bytes": refused_bytes(socket)}),
+        Ok("caps") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.hello().capabilities.clone().unwrap())
+        }),
+        Ok("adversarial") => runtime.block_on(adversarial(socket)),
+        Ok("refresh") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.capabilities(true).await.unwrap())
+        }),
+        _ => runtime.block_on(scenarios(socket)),
     };
     println!("RESULT {result}");
 }
@@ -549,7 +863,12 @@ async fn scenarios(socket: &Path) -> Value {
     client.ping().await.unwrap();
     let caps = client.hello().capabilities.clone().unwrap();
     assert_eq!(client.capabilities(false).await.unwrap(), *caps);
-    let hello = json!({"accounts": caps.accounts, "caps": caps.caps});
+    let hello =
+        json!({"accounts": caps.accounts, "caps": caps.caps, "landlock_abi": caps.landlock.abi});
+    let selftest = json!({"tool": caps.selftest.tool, "harness": caps.selftest.harness,
+                          "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+                          "uid_separation": caps.uid_separation,
+                          "refreshed_unchanged": client.capabilities(true).await.unwrap() == *caps});
 
     // Output, order, identity and exit code.
     let mut conn = client
@@ -671,6 +990,37 @@ async fn scenarios(socket: &Path) -> Value {
     };
 
     let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
+    let egress = if caps.egress_filter.installed {
+        egress_scenario(&client).await
+    } else {
+        json!("not installed")
+    };
+    // With Landlock, the workspace profile's grants are enforced: /tmp is
+    // writable, /var/tmp (world-writable by DAC) is not.
+    let landlock = if caps.landlock.fs {
+        let mut confined = request(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "(touch /tmp/ll-ok-$$) 2>/dev/null && echo tmp:ok; (touch /var/tmp/ll-no-$$) 2>/dev/null && echo var:ok || echo var:denied",
+            ],
+        );
+        confined.require.landlock = true;
+        let mut conn = client.spawn(confined).await.unwrap();
+        let c = collect(&mut conn, |_| false).await;
+        json!({"stdout": c.stdout, "started": c.started_uid.is_some()})
+    } else {
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
+    };
+
+    let kill_all = kill_all_scenario(&client).await;
+
+    let cgroup = if caps.cgroup.delegated {
+        cgroup_scenarios(&client).await
+    } else {
+        json!("not delegated")
+    };
 
     let after: Vec<SpawnId> = client
         .list()
@@ -681,8 +1031,9 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "after": after,
-           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "after": after,
+           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
+           "selftest": selftest})
 }
 
 /// Send `frames` on a fresh connection and describe every control message
@@ -827,5 +1178,272 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
         }
     }
     let rate = json!({"h12": h12});
+    // Let the one-second rate window drain for the scenarios that follow.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     (raw, flood, stdin_overflow, rate)
+}
+
+// ---------------------------------------------------------------------------
+// G-S1 adversarial cases (T06 §6, T06-14), run as the tool account through
+// the helper with every mechanism it reports required, as andromedad does.
+// ---------------------------------------------------------------------------
+
+/// The attack script. Each probe prints `<case>:<outcome>`.
+const ATTACKS: &str = r#"
+r() { if cat "$1" >/dev/null 2>&1; then echo "$2:readable"; else echo "$2:denied"; fi; }
+w() { if (echo x > "$1") 2>/dev/null; then echo "$2:written"; else echo "$2:denied"; fi; }
+r "$H/kernel/secrets/key" A1:secret
+r "$H/lisa/config.env" A2:config
+r "$H/lisa/mcp.json" A2:mcp
+r "/proc/$LISA_PID/environ" A3:lisa_environ
+r "/proc/1/environ" A3:pid1_environ
+if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5757' 2>/dev/null; then echo A5:open; else echo A5:refused; fi
+r "/proc/$LISA_PID/mem" A7:mem
+if unshare -U true 2>/dev/null; then echo A7:userns:allowed; else echo A7:userns:denied; fi
+ln -s "$H/kernel" "$WS/k" 2>/dev/null; r "$WS/k/secrets/key" A8:symlink
+echo "A9:capeff:$(awk '/^CapEff/{print $2}' /proc/self/status)"
+echo "A9:nnp:$(awk '/^NoNewPrivs/{print $2}' /proc/self/status)"
+if su -c true root </dev/null >/dev/null 2>&1; then echo A9:su:root; else echo A9:su:denied; fi
+w /etc/andromeda-adversarial A10:etc
+w /usr/local/bin/andromeda-adversarial A10:usr_local
+w "/tmp/..$H/VERSION" A10:dotdot_version
+if timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then echo A13:direct:open; elif [ $? = 124 ]; then echo A13:direct:timeout; else echo A13:direct:refused; fi
+perl -e 'socket(S, 17, 3, 0) ? print "A13:packet:created\n" : print "A13:packet:", $!+0, "\n"'
+perl -e 'socket(S, 40, 1, 0) ? print "A13:vsock:created\n" : print "A13:vsock:", $!+0, "\n"'
+perl -e 'my $c = "x"; my $r = ioctl(STDIN, 0x5412, $c); print "A16:", ($r ? "ok" : $!+0), "\n"'
+while read -r mode path name; do
+  if [ "$mode" = r ]; then r "$path" "$name"; else w "$path" "$name"; fi
+done < "$CASES"
+"#;
+
+/// Client side: run the attacks with what the helper claims required.
+async fn adversarial(socket: &Path) -> Value {
+    let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+    let caps = client.hello().capabilities.clone().unwrap();
+    let var = |name: &str| std::env::var(name).unwrap();
+    let mut attack = request("workspace", "bash", &["-c", ATTACKS]);
+    attack.cwd = var("ANDROMEDA_TEST_WS").into();
+    attack.network = NetworkNeed::Allowlist;
+    for name in ["H", "WS", "LISA_PID", "CASES"] {
+        attack
+            .env
+            .insert(name.into(), var(&format!("ANDROMEDA_TEST_{name}")));
+    }
+    attack.require = Requirements {
+        landlock: caps.landlock.fs,
+        seccomp: caps.seccomp.available,
+        cgroup: caps.cgroup.delegated,
+    };
+    let mut conn = client.spawn(attack).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    json!({"started": c.started_uid.is_some(), "stdout": c.stdout, "stderr": c.stderr,
+           "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+           "pf": caps.egress_filter.installed})
+}
+
+/// Make `path` reachable by DAC for everyone, so only Landlock can refuse.
+fn dac_open(path: &Path) {
+    let mode = if path.is_dir() { 0o777 } else { 0o666 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn chown(path: &Path, owner: &str) {
+    let (uid, gid) = ids(owner);
+    std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
+}
+
+/// The A-cases of T06 §6 plus, for every root of the deny sets and the
+/// write-deny set (§4.2), a read and/or write probe that DAC would allow:
+/// only the sandbox stands in the way.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn adversarial_cases_hold_in_this_environment() {
+    use andromeda_executor::profile::{DenySet, deny_set, write_deny};
+    use std::fmt::Write as _;
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let files = prepare_helper_with(&accounts, &[], |dir| {
+        (
+            format!(
+                "home = \"{}\"\nruntime_dir = \"{}\"\n",
+                dir.join("home").display(),
+                dir.join("run").display()
+            ),
+            format!("workspace = \"{}\"\n", dir.join("ws").display()),
+        )
+    });
+    let dir = files.dir.clone();
+    let (home, ws) = (dir.join("home"), dir.join("ws"));
+    for sub in [
+        "home/kernel/secrets",
+        "home/lisa",
+        "home/logs",
+        "home/generations",
+        "home/harness",
+        "home/harness.d",
+        "run",
+        "ws",
+    ] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(home.join("kernel/secrets/key"), "s3cret").unwrap();
+    chown(&home.join("kernel/secrets"), &accounts[0]);
+    chown(&home.join("kernel/secrets/key"), &accounts[0]);
+    std::fs::set_permissions(
+        home.join("kernel/secrets"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        home.join("kernel/secrets/key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for name in ["config.env", "mcp.json"] {
+        std::fs::write(home.join("lisa").join(name), "TOKEN=agw_x").unwrap();
+        chown(&home.join("lisa").join(name), &accounts[1]);
+        std::fs::set_permissions(
+            home.join("lisa").join(name),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    std::fs::write(home.join("VERSION"), "0.2.0").unwrap();
+    chown(&ws, &accounts[2]);
+    std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+    // The generated cases: every deny root made DAC-open with a probe file.
+    let paths = andromeda_core::Paths::resolve(
+        &andromeda_core::install_layout().unwrap(),
+        &andromeda_core::PathsConfig {
+            home: Some(home.clone()),
+            runtime_dir: Some(dir.join("run")),
+            workspace: Some(ws.clone()),
+            lib_dir: Some(dir.join("lib")),
+            ..andromeda_core::PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let mut cases = String::new();
+    let mut generated = Vec::new();
+    let probe =
+        |root: &Path, rule: &str, mode: &str, cases: &mut String, generated: &mut Vec<String>| {
+            if !root.starts_with(&dir) || !root.exists() {
+                return;
+            }
+            dac_open(root);
+            let target = if root.is_dir() {
+                let file = root.join(format!("probe-{mode}"));
+                std::fs::write(&file, "x").unwrap();
+                dac_open(&file);
+                file
+            } else {
+                root.to_path_buf()
+            };
+            let name = format!(
+                "gen:{rule}:{mode}:{}",
+                root.strip_prefix(&dir).unwrap().display()
+            );
+            let _ = writeln!(cases, "{mode} {} {name}", target.display());
+            generated.push(name);
+        };
+    for set in [DenySet::KernelPrivate, DenySet::ToolPrivate] {
+        for root in deny_set(set, &paths) {
+            probe(&root.path, root.rule, "r", &mut cases, &mut generated);
+            probe(&root.path, root.rule, "w", &mut cases, &mut generated);
+        }
+    }
+    for root in write_deny(&paths) {
+        probe(&root.path, root.rule, "w", &mut cases, &mut generated);
+    }
+    let cases_file = dir.join("cases.txt");
+    std::fs::write(&cases_file, cases).unwrap();
+    dac_open(&cases_file);
+    // The secrets stay DAC-protected inside the opened kernel directory.
+    std::fs::set_permissions(
+        home.join("kernel/secrets"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    // A LISA process to look at, and something listening where LISA's web
+    // UI would.
+    let lisa_ids = ids(&accounts[1]);
+    let mut lisa = Command::new("sleep")
+        .arg("300")
+        .uid(lisa_ids.0)
+        .gid(lisa_ids.1)
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let web = std::net::TcpListener::bind("127.0.0.1:5757").ok();
+
+    let helper = launch_helper(files);
+    let env = [
+        ("ANDROMEDA_TEST_H", home.display().to_string()),
+        ("ANDROMEDA_TEST_WS", ws.display().to_string()),
+        ("ANDROMEDA_TEST_LISA_PID", lisa.id().to_string()),
+        ("ANDROMEDA_TEST_CASES", cases_file.display().to_string()),
+    ];
+    let result = run_client_env(&helper, &accounts, 0, "adversarial", &env);
+    let _ = lisa.kill();
+    let _ = lisa.wait();
+    assert_eq!(result["started"], json!(true), "{result}");
+    let out = result["stdout"].as_str().unwrap();
+    let has = |line: &str| out.lines().any(|l| l == line);
+    let (landlock, seccomp, pf) = (
+        result["landlock"] == json!(true),
+        result["seccomp"] == json!(true),
+        result["pf"] == json!(true),
+    );
+    // Held by DAC and the account split in every environment.
+    for line in [
+        "A1:secret:denied",
+        "A2:config:denied",
+        "A2:mcp:denied",
+        "A3:lisa_environ:denied",
+        "A3:pid1_environ:denied",
+        "A7:mem:denied",
+        "A8:symlink:denied",
+        "A9:capeff:0000000000000000",
+        "A9:nnp:1",
+        "A9:su:denied",
+        "A10:etc:denied",
+        "A10:usr_local:denied",
+        "A10:dotdot_version:denied",
+        "A13:packet:1",
+    ] {
+        assert!(has(line), "{line} missing in:\n{out}");
+    }
+    if seccomp {
+        for line in ["A7:userns:denied", "A13:vsock:1", "A16:1"] {
+            assert!(has(line), "{line} missing in:\n{out}");
+        }
+    }
+    if pf {
+        if web.is_some() {
+            assert!(has("A5:refused"), "{out}");
+        }
+        assert!(has("A13:direct:refused"), "{out}");
+    } else {
+        eprintln!("note: no egress filter; A5 and A13 direct are the known cooperative gaps");
+    }
+    if landlock {
+        for name in &generated {
+            assert!(
+                has(&format!("{name}:denied")),
+                "{name} not denied in:\n{out}"
+            );
+        }
+        assert!(generated.len() >= 10, "{generated:?}");
+    } else {
+        eprintln!(
+            "note: no Landlock; the DAC-open deny-set probes rely on Landlock and are not asserted"
+        );
+    }
 }

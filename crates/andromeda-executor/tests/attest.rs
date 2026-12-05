@@ -10,7 +10,7 @@ use andromeda_core::{
 use andromeda_core::{IsolationAttestation, NetworkNeed};
 use andromeda_executor::attest::{
     BACKEND_LANDLOCK, BACKEND_NONE, BACKEND_UID, covers, from_applied, handshake_facts,
-    none_attestation, personal_data_hidden, predicted,
+    none_attestation, personal_data_hidden, predicted, predicted_for,
 };
 use andromeda_executor::profile::{PathContext, Profile, ProfileSet, builtin::FACTORY};
 use andromeda_executor::proto::{
@@ -284,6 +284,16 @@ fn personal_data_is_hidden_only_when_every_ungranted_mount_is() {
         &[]
     ));
     assert!(personal_data_hidden(&posture(&[]), &[], &[]));
+    // A personal posture without a mount list (unreadable mount table, or
+    // forced) hides nothing that is known.
+    let mut unknown = posture(&[]);
+    unknown.kind = PostureKind::Personal;
+    assert!(!personal_data_hidden(&unknown, &[], &[]));
+    assert!(
+        !attest(&full_applied(), &unknown, &[], &[])
+            .features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
 
     let applied = full_applied();
     let a = attest(&applied, &p, &["/mnt/host/Projects"], &[]);
@@ -495,4 +505,67 @@ fn handshake_facts_map_the_report_for_t07() {
     assert!(!handshake_facts(&stale, &profile("workspace")).egress_filter);
     caps.egress_filter.verified_at = None;
     assert!(!handshake_facts(&caps, &profile("workspace")).egress_filter);
+}
+
+/// T02 decides on the prediction, so it must not promise more than the
+/// posture lets a start be attested: T07 withholds `PersonalDataHidden`
+/// when the mounts are unknown or one is named only lossily (M0), and a
+/// personal posture without mounts hides nothing.
+#[test]
+fn the_prediction_follows_what_the_posture_allows() {
+    let caps = capabilities();
+    let workspace = profile("workspace");
+    let hidden = SandboxFeature::PersonalDataHidden;
+    let mut allowed = posture(&["/home/alice"]);
+    allowed.sandbox_features.insert(hidden);
+    assert!(
+        predicted_for(Some(&caps), &workspace, &allowed)
+            .features
+            .contains(&hidden)
+    );
+    assert_eq!(
+        predicted_for(Some(&caps), &workspace, &allowed),
+        predicted(Some(&caps), &workspace, allowed.boundary)
+    );
+
+    // T07 withheld it: unknown mounts, or a mount point that is not UTF-8.
+    let mut withheld = allowed.clone();
+    withheld.sandbox_features.remove(&hidden);
+    let p = predicted_for(Some(&caps), &workspace, &withheld);
+    assert!(!p.features.contains(&hidden));
+    assert_eq!(
+        p.level,
+        predicted(Some(&caps), &workspace, withheld.boundary).level
+    );
+
+    // A personal posture with no mounts to hide.
+    let mut empty = allowed.clone();
+    empty.personal_mounts.clear();
+    assert!(
+        !predicted_for(Some(&caps), &workspace, &empty)
+            .features
+            .contains(&hidden)
+    );
+    // A disposable one with none is fine.
+    let mut disposable = posture(&[]);
+    disposable.sandbox_features.insert(hidden);
+    assert!(
+        predicted_for(Some(&caps), &workspace, &disposable)
+            .features
+            .contains(&hidden)
+    );
+
+    // Whatever the posture, a start that is attested without hiding still
+    // covers the bounded prediction, and T02 never saw the feature.
+    let mut unhidden = full_applied();
+    unhidden.hidden_ok = false;
+    let actual = attest(&unhidden, &withheld, &[], &[]);
+    assert!(covers(
+        &actual,
+        &predicted_for(Some(&caps), &workspace, &withheld)
+    ));
+    assert!(!covers(
+        &actual,
+        &predicted(Some(&caps), &workspace, withheld.boundary)
+    ));
 }

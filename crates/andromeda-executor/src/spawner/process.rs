@@ -3,7 +3,7 @@
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::server::HelperState;
 use crate::launcher::spec::{
-    Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
+    LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
@@ -108,22 +108,47 @@ pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
     }
 }
 
-fn resolve(state: &HelperState, request: &SpawnRequest, profile: &Profile) -> Resolved {
+/// The model gateway and egress proxy port (00 §4.2).
+pub const GATEWAY_PORT: u16 = 7780;
+
+fn resolve(
+    state: &HelperState,
+    request: &SpawnRequest,
+    profile: &Profile,
+    cgroup_dir: Option<PathBuf>,
+) -> Resolved {
     let account = state.accounts.spawnable(request.account);
+    let packet_filter = state.capabilities().egress_filter.installed;
     Resolved {
         uid: account.uid,
         gid: account.gid,
         groups: account.groups.clone(),
-        cgroup_dir: None,
         rlimits: ResolvedRlimits {
             nofile: profile.nofile,
-            nproc: Some(FALLBACK_NPROC),
+            // A cgroup limits processes per spawn; without one, per account.
+            nproc: cgroup_dir.is_none().then_some(FALLBACK_NPROC),
             address_space: (profile.memory_fallback == MemoryFallback::RlimitAs)
                 .then_some(request.limits.memory_bytes)
                 .flatten(),
         },
+        cgroup_dir,
         oom_score_adj: profile.oom_score_adj,
-        egress_tier: egress_tier(request.network, state.capabilities.egress_filter.installed),
+        egress_tier: egress_tier(request.network, packet_filter),
+        landlock: Some(LandlockPlan {
+            read: profile.read.clone(),
+            write: profile.write.clone(),
+            devices: profile.devices.clone(),
+            exclude: profile.deny.iter().map(|d| d.path.clone()).collect(),
+            scopes: profile
+                .landlock_scopes
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+            connect_ports: (profile.landlock_net
+                && request.network == NetworkNeed::GatewayOnly
+                && !packet_filter)
+                .then(|| vec![GATEWAY_PORT]),
+        }),
     }
 }
 
@@ -225,26 +250,36 @@ pub fn group_members(leader: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Where a spawn lives: its process group and, when delegated, its cgroup.
+pub(super) struct Placement {
+    pid: u32,
+    cgroup: Option<PathBuf>,
+}
+
 fn kill_pid(pid: u32, signal: rustix::process::Signal) {
     if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
         let _ = rustix::process::kill_process(pid, signal);
     }
 }
 
-/// Signal the main process, or its process group and every other member
-/// of its session.
-fn deliver(pid: u32, signal: Signal, target: SignalTarget) {
-    let Some(leader) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
+/// Signal the whole spawn: every process of its cgroup (descendants that
+/// called `setsid` included), or, without a cgroup, its process group and
+/// every other member of its session.
+fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     let raw = to_rustix(signal);
-    match target {
-        SignalTarget::Process => {
-            let _ = rustix::process::kill_process(leader, raw);
+    match (target, &at.cgroup) {
+        (SignalTarget::Process, _) => kill_pid(at.pid, raw),
+        (SignalTarget::Group, Some(dir)) if signal == Signal::Kill => super::cgroup::kill(dir),
+        (SignalTarget::Group, Some(dir)) => {
+            for pid in super::cgroup::members(dir) {
+                kill_pid(pid, raw);
+            }
         }
-        SignalTarget::Group => {
-            let _ = rustix::process::kill_process_group(leader, raw);
-            for member in group_members(pid) {
+        (SignalTarget::Group, None) => {
+            if let Some(pid) = i32::try_from(at.pid).ok().and_then(Pid::from_raw) {
+                let _ = rustix::process::kill_process_group(pid, raw);
+            }
+            for member in group_members(at.pid) {
                 kill_pid(member, raw);
             }
         }
@@ -259,6 +294,24 @@ async fn read_some<R: AsyncRead + Unpin>(
         Some(pipe) => pipe.read(buf).await,
         None => std::future::pending().await,
     }
+}
+
+/// The launch digest and, when cgroups are delegated, the spawn's cgroup.
+fn digest_and_cgroup(
+    state: &HelperState,
+    request: &SpawnRequest,
+) -> Result<(String, Option<PathBuf>), (&'static str, String)> {
+    let digest = request
+        .launch_digest()
+        .map_err(|e| ("spec", e.to_string()))?;
+    let cgroup = state.cgroups.as_ref().and_then(|c| c.create(request).ok());
+    if request.require.cgroup && cgroup.is_none() {
+        return Err((
+            "cgroup",
+            "a cgroup is required but could not be created".into(),
+        ));
+    }
+    Ok((digest, cgroup))
 }
 
 /// Run one spawn to completion. The connection hears `spawned`, then
@@ -280,26 +333,34 @@ pub(super) async fn supervise(
         message,
         exit_code: crate::launcher::spec::EXIT_LAUNCH_FAILED,
     };
-    let launch_digest = match request.launch_digest() {
-        Ok(digest) => digest,
-        Err(err) => {
+    let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request) {
+        Ok(prepared) => prepared,
+        Err((step, message)) => {
             state.finish(id, &dummy_exit(id), false);
-            finish_sink(
-                sink,
-                HelperMessage::SpawnFailed(failed("spec", err.to_string())),
-            )
-            .await;
+            finish_sink(sink, HelperMessage::SpawnFailed(failed(step, message))).await;
             return;
         }
     };
+    if state.killed(&id) {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "kill_all reached the spawn before its launcher started".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
+        return;
+    }
     let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile),
+        resolved: resolve(&state, &request, &profile, cgroup.clone()),
         request,
     };
     let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
         Ok(started) => started,
         Err((step, message)) => {
             cleanup(&spec_path, &status_path);
+            if let Some(dir) = &cgroup {
+                super::cgroup::remove(dir).await;
+            }
             state.finish(id, &dummy_exit(id), false);
             finish_sink(sink, HelperMessage::SpawnFailed(failed(step, message))).await;
             return;
@@ -307,13 +368,14 @@ pub(super) async fn supervise(
     };
     let request = spec.request;
     let pid = child.id().unwrap_or(0);
+    let at = Placement { pid, cgroup };
     state.update(&id, |entry| entry.pid = pid);
     emit_message(
         &mut sink,
         HelperMessage::Spawned(Spawned {
             spawn_id: id,
             pid,
-            cgroup: None,
+            cgroup: at.cgroup.clone(),
             launch_digest: launch_digest.clone(),
         }),
     )
@@ -350,14 +412,17 @@ pub(super) async fn supervise(
             emit_message(&mut sink, HelperMessage::Started(started)).await;
         }
         Err((failure, status)) => {
-            let failed = launch_failed(&mut child, id, pid, failure, status).await;
+            let failed = launch_failed(&mut child, id, &at, failure, status).await;
+            if let Some(dir) = &at.cgroup {
+                super::cgroup::remove(dir).await;
+            }
             state.finish(id, &dummy_exit(id), false);
             finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
             return;
         }
     }
 
-    run(state, &request, child, pid, sink, control).await;
+    run(state, &request, child, at, sink, control).await;
 }
 
 /// The `spawn_failed` for a launch that never reached `execve` (or ran a
@@ -365,7 +430,7 @@ pub(super) async fn supervise(
 async fn launch_failed(
     child: &mut Child,
     id: SpawnId,
-    pid: u32,
+    at: &Placement,
     failure: StatusFailure,
     status: Option<ExitStatus>,
 ) -> SpawnFailed {
@@ -374,7 +439,7 @@ async fn launch_failed(
     } else {
         // Before its setsid the launcher has no process group of its own,
         // so also kill it directly.
-        deliver(pid, Signal::Kill, SignalTarget::Group);
+        deliver(at, Signal::Kill, SignalTarget::Group);
         let _ = child.start_kill();
         child.wait().await.ok()
     };
@@ -560,11 +625,12 @@ async fn run(
     state: Arc<HelperState>,
     request: &SpawnRequest,
     mut child: Child,
-    pid: u32,
+    at: Placement,
     mut sink: Option<Sink>,
     mut control: mpsc::Receiver<ProcControl>,
 ) {
     let id = request.spawn_id;
+    let pid = at.pid;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut stdin = stdin_writer(child.stdin.take());
@@ -612,7 +678,7 @@ async fn run(
                 _ => stderr = None,
             },
             message = control.recv(), if control_open => match message {
-                Some(ProcControl::Signal(signal, target)) => deliver(pid, signal, target),
+                Some(ProcControl::Signal(signal, target)) => deliver(&at, signal, target),
                 Some(ProcControl::Stdin(bytes)) => {
                     // A full queue closes standard input rather than
                     // blocking: the process gets end-of-file.
@@ -636,7 +702,7 @@ async fn run(
                     sink = None;
                     pending = None;
                     if request.on_disconnect == OnDisconnect::Kill {
-                        deliver(pid, Signal::Kill, SignalTarget::Group);
+                        deliver(&at, Signal::Kill, SignalTarget::Group);
                     } else {
                         detached = true;
                         state.update(&id, |entry| entry.attached = false);
@@ -646,7 +712,7 @@ async fn run(
             status = child.wait() => break status,
             () = &mut backstop, if !backstop_fired => {
                 backstop_fired = true;
-                deliver(pid, Signal::Kill, SignalTarget::Group);
+                deliver(&at, Signal::Kill, SignalTarget::Group);
             }
         }
     };
@@ -670,9 +736,12 @@ async fn run(
     }
 
     // The main process is gone: nothing else of its group may survive.
-    let leftovers = group_members(pid);
+    let leftovers = match &at.cgroup {
+        Some(dir) => super::cgroup::members(dir),
+        None => group_members(pid),
+    };
     if !leftovers.is_empty() {
-        deliver(pid, Signal::Kill, SignalTarget::Group);
+        deliver(&at, Signal::Kill, SignalTarget::Group);
     }
     // Bounded: a client that stopped reading only loses the tail.
     let drain = async {
@@ -698,16 +767,27 @@ async fn run(
         Ok(status) => (status.code(), status.signal().map(signal_name)),
         Err(_) => (None, None),
     };
+    let (usage, oom_kill) = match &at.cgroup {
+        Some(dir) => {
+            let measured = super::cgroup::usage(dir);
+            super::cgroup::remove(dir).await;
+            measured
+        }
+        None => (
+            ExitUsage {
+                cpu_user_ms: None,
+                cpu_sys_ms: None,
+                memory_peak_bytes: None,
+            },
+            false,
+        ),
+    };
     let exit = Exit {
         spawn_id: id,
         exit_code,
         signal,
-        usage: ExitUsage {
-            cpu_user_ms: None,
-            cpu_sys_ms: None,
-            memory_peak_bytes: None,
-        },
-        oom_kill: false,
+        usage,
+        oom_kill,
         leftovers_killed: u32::try_from(leftovers.len()).unwrap_or(u32::MAX),
         backstop: backstop_fired,
     };
