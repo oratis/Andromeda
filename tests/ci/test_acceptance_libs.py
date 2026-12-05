@@ -51,6 +51,13 @@ class ReportTests(unittest.TestCase):
             bad = bash(". tests/lib/report.sh; report_ok G-D2 notapair", ANDROMEDA_REPORT_JSON=str(report))
             self.assertEqual(bad.returncode, 2)
             self.assertNotIn("ANDROMEDA_TEST", bad.stdout)
+            # A record that cannot be written fails the gate instead of
+            # leaving only the marker line.
+            lost = bash(
+                ". tests/lib/report.sh; report_ok G-D2 canaries=6",
+                ANDROMEDA_REPORT_JSON=str(Path(tmp) / "missing" / "report.json"),
+            )
+            self.assertEqual(lost.returncode, 2)
 
 
 class ContainerTests(unittest.TestCase):
