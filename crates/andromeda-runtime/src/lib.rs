@@ -8,6 +8,7 @@ mod admission;
 pub mod audit;
 pub mod chain;
 mod service;
+pub mod sessions;
 mod store;
 pub mod usage;
 pub mod writer;

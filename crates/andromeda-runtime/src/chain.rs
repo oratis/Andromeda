@@ -55,7 +55,9 @@ impl ChainStart {
         }
     }
 
-    fn head(&self) -> ChainHead {
+    /// The head before the first record: what a cut to the very start keeps.
+    #[must_use]
+    pub fn head(&self) -> ChainHead {
         ChainHead {
             seq: self.first_seq.saturating_sub(1),
             hash: self.prev.clone(),

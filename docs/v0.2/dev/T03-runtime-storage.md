@@ -209,6 +209,20 @@ pub struct SessionState {
 验签失败或日志中段断裂 → 不再向坏日志追加：原日志改名为 `events.corrupt.jsonl` 保留作证据，目录移到 `closed/`，写 `session.closed{reason:"corrupt"}`。
 目录里只有 `events.corrupt.jsonl` 即表示“因损坏而关闭”：`GET` 返回 `state = "closed"`、`closed.reason = "corrupt"` 的最小视图，authorize 按已关闭处理（§4.8）。
 
+**现状（T03-6）**：[`sessions/`](../../../crates/andromeda-runtime/src/sessions/mod.rs)，测试在 [`tests/sessions.rs`](../../../crates/andromeda-runtime/tests/sessions.rs)。
+
+- **记录**（`record.rs`）：六种记录各是一个 `deny_unknown_fields` 的结构，`rec` 以 `type` 区分；`SessionRec::audit_seq()` 给出同一事务里审计记录的序号（`call` 取 `decision.audit_seq`）。
+  日志的 `accept` 解析整行，追加与打开时都检查。`op(id, rec, ts)` 生成写者步骤，供 T03-7 与审计记录放进同一事务；写者里的日志名是 `session/<id>`。
+- **状态**（`state.rs`）：`SessionState` 由 `opened` 起逐条折叠：`call` 记调用次数（`grant = null` 记会话，否则记授权）、`newly_confirmed`、最近调用；`outcome` 挂到对应调用上；
+  `tainted` 并入污点；`resigned` 换信封并按 `usage_carry` 把授权用量与确认搬到新授权；`closed` 之后再有记录、第二条 `opened`、属于别的会话的信封都视为日志不一致。
+  最近调用最多 1024 条，同一调用再次判定（先 `Ask` 后放行）移到最新。`children` 不在日志里，由索引（`children_of`）填。资源用量在账本里，由 T03-7 合并。
+- **存储**（`store.rs`）：`SessionDirs` 取 `Paths::open_sessions()`、`closed_sessions()`；新会话目录 0700、日志 0600。`load` 在检查点仍指向日志里的同一条记录时从它续放，否则整条重放；
+  `write_checkpoint` 原子替换（0600），不经写者线程。`move_to_closed`、`mark_corrupt`（日志改名 `events.corrupt.jsonl`、删检查点、移到 `closed/`）、`is_corrupt`、`load_closed`（只读、先验链）。
+- **启动恢复**（`recover(audit_tail)`，§4.9.1）：逐个打开 `open/` 下的会话，修尾部撕裂；第一条 `audit_seq > 审计 tail` 的记录及其后的全部截掉（会话行落盘而审计行没有），检查点随之作废；
+  连 `opened` 都没进审计的会话目录整个删掉；有 `closed` 的移到 `closed/`；链断裂或记录接不上的按损坏处理。返回仍打开会话的索引（ID、创建者、父会话、到期时间）与 `RecoveryReport`（`daemon.started.data.recovered` 用）。
+- **缓存**：`SessionCache` 记每个会话最后一次使用的时刻，`to_evict` 先选闲置满 `idle` 的，再按最久未用选到不超过上限；逐出时写检查点、释放写者日志由 T03-7 做。
+  内存上限暂按会话个数计，按字节估算留给 T03-13 的基准。验信封签名（§4.3.4）在 T03-7 载入会话时做。
+
 ### 4.4 审计日志
 
 #### 4.4.1 记录与写入
