@@ -64,7 +64,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: tests/ci/check-toolchain-pins.sh
-      # T17-4 restores the registry freshness scan when the Linux image has pins.
+      # Advisory (no --fail-on): a registry's answer about a pin can change
+      # without any commit, so it must not turn unrelated PRs red. The
+      # nightly run (this job has no schedule filter) and release.yml's
+      # preflight are where it gates (T17 §4.8.1, §4.8.5).
+      - run: tests/ci/check-pin-freshness.sh
 
   audit:
     runs-on: ubuntu-24.04
