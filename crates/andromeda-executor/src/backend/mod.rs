@@ -103,6 +103,10 @@ impl SandboxBackend for NoneBackend {
 pub struct HelperBackend {
     client: Arc<SpawnerClient>,
     capabilities: Arc<Mutex<HelperCapabilities>>,
+    /// Cleared when the control connection is lost: from then on there is
+    /// no sandbox (`sandbox_unavailable`) until T04 connects a new client
+    /// and hands it over with `ExecService::replace_backend`.
+    connected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HelperBackend {
@@ -117,18 +121,30 @@ impl HelperBackend {
             .clone()
             .ok_or(BackendError::Unavailable)?;
         let capabilities = Arc::new(Mutex::new(*report));
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut events = client.subscribe();
         let cache = Arc::clone(&capabilities);
+        let alive = Arc::clone(&connected);
         tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
-                if let ControlEvent::CapabilitiesChanged(report) = event {
-                    *cache.lock().unwrap_or_else(PoisonError::into_inner) = *report;
+            loop {
+                match events.recv().await {
+                    Ok(ControlEvent::CapabilitiesChanged(report)) => {
+                        *cache.lock().unwrap_or_else(PoisonError::into_inner) = *report;
+                    }
+                    Ok(ControlEvent::Disconnected) | Err(broadcast::error::RecvError::Closed) => {
+                        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    // Missed pushes: the newest report arrives with the next
+                    // change; keep listening.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
         });
         Ok(Self {
             client: Arc::new(client),
             capabilities,
+            connected,
         })
     }
 }
@@ -142,12 +158,14 @@ impl SandboxBackend for HelperBackend {
             .clone()
     }
     fn capabilities(&self) -> Option<HelperCapabilities> {
-        Some(
-            self.capabilities
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        )
+        self.connected
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| {
+                self.capabilities
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            })
     }
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
         Box::pin(async move { Ok(self.client.spawn(request).await?) })

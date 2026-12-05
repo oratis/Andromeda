@@ -51,6 +51,15 @@ fn capabilities() -> HelperCapabilities {
 struct FakeBackend {
     spawned: Mutex<Vec<SpawnRequest>>,
     killed_all: AtomicBool,
+    /// What the fake helper saw: signals in order, and whether a process
+    /// connection was closed by the service.
+    log: Arc<FakeLog>,
+}
+
+#[derive(Default)]
+struct FakeLog {
+    signals: Mutex<Vec<Signal>>,
+    closed: AtomicBool,
 }
 
 fn applied(request: &SpawnRequest) -> Applied {
@@ -106,9 +115,14 @@ async fn script(
     request: SpawnRequest,
     events: mpsc::Sender<ProcessEvent>,
     mut control: mpsc::Receiver<ProcessControl>,
+    log: Arc<FakeLog>,
 ) {
     let id = request.spawn_id;
-    let digest = request.launch_digest().unwrap();
+    let digest = if request.program == "forged" {
+        "f".repeat(64)
+    } else {
+        request.launch_digest().unwrap()
+    };
     if request.program == "missing" {
         let _ = events
             .send(ProcessEvent::SpawnFailed(SpawnFailed {
@@ -161,21 +175,61 @@ async fn script(
         "oom" => {
             let _ = events.send(exit(id, None, Some("KILL"), true)).await;
         }
-        _ => loop {
-            match control.recv().await {
-                Some(ProcessControl::Signal(signal, _))
-                    if matches!(signal, Signal::Term | Signal::Kill) =>
-                {
+        // More output than any channel holds, then wait for a signal.
+        "flood" => {
+            let writer = events.clone();
+            tokio::spawn(async move {
+                for _ in 0..500 {
+                    if writer
+                        .send(ProcessEvent::Stdout(vec![b'f'; 1024]))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            wait_for_signal(id, &events, &mut control, &log, false).await;
+        }
+        // Keeps printing past the response budget for a while.
+        "chatty" => {
+            for _ in 0..20 {
+                let _ = events.send(ProcessEvent::Stdout(vec![b'c'; 256])).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let _ = events.send(exit(id, Some(0), None, false)).await;
+        }
+        "stubborn" => wait_for_signal(id, &events, &mut control, &log, true).await,
+        _ => wait_for_signal(id, &events, &mut control, &log, false).await,
+    }
+}
+
+/// Wait for TERM or KILL (only KILL when `stubborn`) and exit by it.
+async fn wait_for_signal(
+    id: SpawnId,
+    events: &mpsc::Sender<ProcessEvent>,
+    control: &mut mpsc::Receiver<ProcessControl>,
+    log: &FakeLog,
+    stubborn: bool,
+) {
+    loop {
+        match control.recv().await {
+            Some(ProcessControl::Signal(signal, _)) => {
+                log.signals.lock().unwrap().push(signal);
+                if signal == Signal::Kill || (signal == Signal::Term && !stubborn) {
                     let _ = events
                         .send(exit(id, None, Some(signal.as_str()), false))
                         .await;
                     return;
                 }
-                Some(_) => {}
-                // The connection closed: the helper kills the process.
-                None => return,
             }
-        },
+            Some(_) => {}
+            // The connection closed: the helper kills the process.
+            None => {
+                log.closed.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
     }
 }
 
@@ -191,7 +245,7 @@ impl SandboxBackend for FakeBackend {
         Box::pin(async move {
             let (event_tx, events) = mpsc::channel(32);
             let (control, control_rx) = mpsc::channel(32);
-            tokio::spawn(script(request, event_tx, control_rx));
+            tokio::spawn(script(request, event_tx, control_rx, Arc::clone(&self.log)));
             Ok(ProcessConnection { events, control })
         })
     }
@@ -227,7 +281,11 @@ impl SandboxBackend for FakeBackend {
 
 #[derive(Default)]
 struct Calls {
-    calls: Mutex<HashMap<(SessionId, CallId), AuthorizedExecute>>,
+    stored: Mutex<HashMap<(SessionId, CallId), AuthorizedExecute>>,
+    /// Answer every lookup with this instead (`NotAllowed`, `NoExecute`).
+    lookup: Mutex<Option<CallLookup>>,
+    /// Another execution consumes the call first.
+    steal: AtomicBool,
 }
 
 impl CallStore for Calls {
@@ -236,9 +294,12 @@ impl CallStore for Calls {
         session: SessionId,
         call: CallId,
     ) -> BoxFut<'_, Result<CallLookup, StoreError>> {
-        let found = self.calls.lock().unwrap().get(&(session, call)).cloned();
+        let found = self.stored.lock().unwrap().get(&(session, call)).cloned();
+        let forced = self.lookup.lock().unwrap().clone();
         Box::pin(async move {
-            Ok(found.map_or(CallLookup::NotFound, |c| CallLookup::Found(Box::new(c))))
+            Ok(forced.unwrap_or_else(|| {
+                found.map_or(CallLookup::NotFound, |c| CallLookup::Found(Box::new(c)))
+            }))
         })
     }
     fn consume_execute(
@@ -247,15 +308,22 @@ impl CallStore for Calls {
         call: CallId,
         exec: SpawnId,
     ) -> BoxFut<'_, Result<bool, StoreError>> {
-        let mut calls = self.calls.lock().unwrap();
-        let won = calls.get_mut(&(session, call)).is_some_and(|c| {
-            let free = c.consumed_by.is_none();
-            if free {
-                c.consumed_by = Some(exec);
-            }
-            free
-        });
-        Box::pin(async move { Ok(won) })
+        let mut calls = self.stored.lock().unwrap();
+        let stolen = self.steal.load(Ordering::SeqCst);
+        let won = !stolen
+            && calls.get_mut(&(session, call)).is_some_and(|c| {
+                let free = c.consumed_by.is_none();
+                if free {
+                    c.consumed_by = Some(exec);
+                }
+                free
+            });
+        // Yield, as a real store's transaction would, so that concurrent
+        // requests interleave here.
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            Ok(won)
+        })
     }
 }
 
@@ -263,10 +331,15 @@ impl CallStore for Calls {
 struct Audit {
     events: Mutex<Vec<AuditEvent>>,
     seq: AtomicU64,
+    /// Refuse records of this kind.
+    fail: Mutex<Option<&'static str>>,
 }
 
 impl AuditSink for Audit {
     fn append(&self, event: AuditEvent) -> BoxFut<'_, Result<u64, StoreError>> {
+        if *self.fail.lock().unwrap() == Some(event.kind) {
+            return Box::pin(async { Err(StoreError::Unavailable("disk full".into())) });
+        }
         self.events.lock().unwrap().push(event);
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Box::pin(async move { Ok(seq) })
@@ -357,6 +430,14 @@ fn posture(mounts: &[PathBuf]) -> Posture {
 }
 
 async fn world_with(max_concurrent: usize, backend: Option<Arc<FakeBackend>>) -> World {
+    world_custom(max_concurrent, backend, |_| {}).await
+}
+
+async fn world_custom(
+    max_concurrent: usize,
+    backend: Option<Arc<FakeBackend>>,
+    edit: impl FnOnce(&mut ExecConfig),
+) -> World {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     // Not under /tmp: the factory profiles grant /tmp for writing, which
     // must not contain the (Ring 0) state directory of the test layout.
@@ -400,6 +481,10 @@ async fn world_with(max_concurrent: usize, backend: Option<Arc<FakeBackend>>) ->
         keepalive: Duration::from_secs(15),
         authorization_ttl: chrono::Duration::seconds(300),
         spill_max_bytes: 1 << 20,
+        spill_retention: Duration::from_secs(24 * 3600),
+        spill_gid: None,
+        client_stall: Duration::from_secs(120),
+        spawn_timeout: Duration::from_secs(30),
         retention: Duration::from_secs(600),
         spill_dir: root.join("home/cache/exec"),
         inflight_path: root.join("home/kernel/exec/inflight.json"),
@@ -408,6 +493,8 @@ async fn world_with(max_concurrent: usize, backend: Option<Arc<FakeBackend>>) ->
         tool_home: root.join("ws/.home"),
         kernel_uid: 950,
     };
+    let mut config = config;
+    edit(&mut config);
     let service = ExecService::open(
         backend.clone(),
         profiles,
@@ -472,7 +559,7 @@ fn authorize(w: &World, action: &Action, decided_at: DateTime<Utc>) -> (SessionI
     else {
         panic!()
     };
-    w.calls.calls.lock().unwrap().insert(
+    w.calls.stored.lock().unwrap().insert(
         ids,
         AuthorizedExecute {
             action: action.clone(),
@@ -604,7 +691,7 @@ async fn harness_executions_run_the_stored_action_once() {
     let events = collect(&mut stream).await;
     assert_eq!(last_exit(&events).reason, ExitReason::Exited);
     assert_eq!(
-        w.calls.calls.lock().unwrap()[&ids].consumed_by,
+        w.calls.stored.lock().unwrap()[&ids].consumed_by,
         Some(stream.id)
     );
     // Single use.
@@ -700,11 +787,13 @@ async fn authorization_failures_use_the_registered_codes() {
         "bad_request",
         None,
     );
-    assert_eq!(w.audit.kinds(), ["exec.rejected"; 4]);
+    // Every refusal of a harness execution is audited, the bad request
+    // included.
+    assert_eq!(w.audit.kinds(), ["exec.rejected"; 5]);
     // Nothing was consumed or spawned.
     assert!(
         w.calls
-            .calls
+            .stored
             .lock()
             .unwrap()
             .values()
@@ -822,6 +911,10 @@ fn config_like(w: &World) -> ExecConfig {
         keepalive: Duration::from_secs(15),
         authorization_ttl: chrono::Duration::seconds(300),
         spill_max_bytes: 1 << 20,
+        spill_retention: Duration::from_secs(24 * 3600),
+        spill_gid: None,
+        client_stall: Duration::from_secs(120),
+        spawn_timeout: Duration::from_secs(30),
         retention: Duration::from_secs(600),
         spill_dir: w.root.join("spill"),
         inflight_path: w.root.join("inflight.json"),
@@ -1052,7 +1145,7 @@ async fn personal_data_is_hidden_unless_granted() {
     let action = execute(&w, "echo", &[]);
     let ids = authorize(&w, &action, Utc::now());
     w.calls
-        .calls
+        .stored
         .lock()
         .unwrap()
         .get_mut(&ids)
@@ -1195,5 +1288,639 @@ fn wire_format_is_pinned() {
     stdin["stdin"] = serde_json::json!("pipe");
     assert!(serde_json::from_value::<ExecRequest>(stdin).is_err());
     // The action digest is pinned.
-    assert_eq!(action_digest(&parsed.action).unwrap().len(), 64);
+    assert_eq!(
+        action_digest(&parsed.action).unwrap(),
+        "633cacadd201ac1d96b02551429d94acaf248629438020a862cc0af1906b0b83"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review round: a client that stops reading, keepalives, refusals, storage
+// ---------------------------------------------------------------------------
+
+fn with_limits(mut action: Action, wall: u32, output: u64) -> Action {
+    if let Action::Execute { limits, .. } = &mut action {
+        limits.wall_seconds = wall;
+        limits.output_bytes = output;
+    }
+    action
+}
+
+/// Wait until `check` holds, at most 5 s.
+async fn eventually(check: impl Fn() -> bool) -> bool {
+    for _ in 0..250 {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Blocker of the #135 review: a client that keeps the stream open but
+/// stops reading must not stall the wall clock (or anything else).
+#[tokio::test]
+async fn a_client_that_stops_reading_cannot_stall_the_wall_clock() {
+    let w = world().await;
+    let action = with_limits(execute(&w, "flood", &[]), 1, 1 << 20);
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, request(action, None))
+        .await
+        .unwrap();
+    // Read nothing: the TERM of the wall clock must still reach the helper.
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| log.signals.lock().unwrap().contains(&Signal::Term)).await);
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(exit.reason, ExitReason::Timeout);
+}
+
+#[tokio::test]
+async fn a_client_stuck_for_client_stall_is_disconnected() {
+    let w = world_custom(8, None, |c| c.client_stall = Duration::from_millis(300)).await;
+    let _stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "flood", &[]), None),
+        )
+        .await
+        .unwrap();
+    let log = Arc::clone(&w.backend.log);
+    // The service drops the process connection (the helper kills the
+    // process) and records why.
+    assert!(eventually(|| log.closed.load(Ordering::SeqCst)).await);
+    let audit = Arc::clone(&w.audit);
+    assert!(eventually(|| audit.kinds().contains(&"exec.finished")).await);
+    let finished = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == "exec.finished")
+        .cloned()
+        .unwrap();
+    assert_eq!(finished.data["reason"], "client_disconnected");
+}
+
+/// Keepalives follow what the client received, not what the process
+/// printed: after truncation the process still prints, nothing is sent.
+#[tokio::test]
+async fn keepalives_continue_after_truncation() {
+    let w = world_custom(8, None, |c| c.keepalive = Duration::from_millis(100)).await;
+    let action = with_limits(execute(&w, "chatty", &[]), 60, 64);
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, request(action, None))
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    let truncated_at = events
+        .iter()
+        .position(|e| matches!(e, ExecEvent::Truncated { .. }))
+        .unwrap();
+    assert!(
+        events[truncated_at..]
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Keepalive { .. })),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn kill_follows_term_after_the_grace_period() {
+    let w = world().await;
+    let action = with_limits(execute(&w, "stubborn", &[]), 1, 1 << 20);
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, request(action, None))
+        .await
+        .unwrap();
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(exit.reason, ExitReason::Timeout);
+    assert_eq!(
+        *w.backend.log.signals.lock().unwrap(),
+        [Signal::Term, Signal::Kill]
+    );
+}
+
+#[tokio::test]
+async fn closing_the_stream_closes_the_process_connection() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "sleep", &[]), None),
+        )
+        .await
+        .unwrap();
+    while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+    drop(stream);
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| log.closed.load(Ordering::SeqCst)).await);
+}
+
+async fn refusal(
+    w: &World,
+    ids: (SessionId, CallId),
+    action: Action,
+) -> (u16, String, Option<String>) {
+    let err = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await
+        .err()
+        .expect("refused");
+    let body = err.body();
+    let why = body
+        .details
+        .get("why")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    (err.status(), body.error, why)
+}
+
+#[tokio::test]
+async fn every_authorization_refusal_has_its_code_and_is_audited() {
+    let w = world().await;
+    let action = execute(&w, "echo", &["hi"]);
+    let ids = authorize(&w, &action, Utc::now());
+
+    *w.calls.lookup.lock().unwrap() = Some(CallLookup::NotAllowed);
+    assert_eq!(
+        refusal(&w, ids, action.clone()).await,
+        (
+            403,
+            "exec_not_authorized".into(),
+            Some("call_not_allowed".into())
+        )
+    );
+    *w.calls.lookup.lock().unwrap() = Some(CallLookup::NoExecute);
+    assert_eq!(
+        refusal(&w, ids, action.clone()).await,
+        (403, "exec_not_authorized".into(), Some("no_execute".into()))
+    );
+    *w.calls.lookup.lock().unwrap() = None;
+
+    // A call id from another session is not this session's call.
+    let other = (SessionId::default(), ids.1);
+    assert_eq!(
+        refusal(&w, other, action.clone()).await,
+        (
+            403,
+            "exec_not_authorized".into(),
+            Some("call_not_found".into())
+        )
+    );
+
+    // An envelope that no longer holds, and a posture that changed.
+    w.calls
+        .stored
+        .lock()
+        .unwrap()
+        .get_mut(&ids)
+        .unwrap()
+        .envelope_valid = false;
+    assert_eq!(
+        refusal(&w, ids, action.clone()).await,
+        (
+            422,
+            "authorization_stale".into(),
+            Some("envelope_stale".into())
+        )
+    );
+    w.calls
+        .stored
+        .lock()
+        .unwrap()
+        .get_mut(&ids)
+        .unwrap()
+        .envelope_valid = true;
+    *w.ctx.posture.lock().unwrap() = posture(&[w.root.join("ws/app/mnt")]);
+    assert_eq!(
+        refusal(&w, ids, action.clone()).await,
+        (
+            422,
+            "authorization_stale".into(),
+            Some("envelope_stale".into())
+        )
+    );
+    *w.ctx.posture.lock().unwrap() = posture(&[]);
+
+    // Another execution consumed the call between the check and the use.
+    w.calls.steal.store(true, Ordering::SeqCst);
+    assert_eq!(refusal(&w, ids, action.clone()).await.1, "already_exists");
+    w.calls.steal.store(false, Ordering::SeqCst);
+
+    // Refusals after the authorization check are audited too.
+    let mut outside = action.clone();
+    if let Action::Execute { cwd, .. } = &mut outside {
+        *cwd = w.root.join("home/kernel");
+    }
+    let ids2 = authorize(&w, &outside, Utc::now());
+    assert_eq!(refusal(&w, ids2, outside).await.0, 400);
+    let rejected = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "exec.rejected")
+        .count();
+    assert_eq!(rejected, 7);
+}
+
+#[tokio::test]
+async fn session_and_call_must_match_the_origin() {
+    let w = world().await;
+    let ids = (SessionId::default(), CallId::default());
+    let err = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &[]), Some(ids)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.status(), 400);
+}
+
+/// Requests arriving together cannot both take the last slot.
+#[tokio::test]
+async fn concurrency_slots_are_reserved_when_checked() {
+    let w = world_with(1, None).await;
+    let a = execute(&w, "sleep", &[]);
+    let b = execute(&w, "sleep", &["2"]);
+    let ia = authorize(&w, &a, Utc::now());
+    let ib = authorize(&w, &b, Utc::now());
+    let start = |ids: (SessionId, CallId), action: Action| {
+        w.service.start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+    };
+    let (ra, rb) = tokio::join!(start(ia, a), start(ib, b));
+    let refused: Vec<u16> = [&ra, &rb]
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(ExecError::status))
+        .collect();
+    assert_eq!(refused, [429]);
+}
+
+#[tokio::test]
+async fn no_process_runs_without_its_started_record() {
+    let w = world().await;
+    *w.audit.fail.lock().unwrap() = Some("exec.started");
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "sleep", &[]), None),
+        )
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Started { .. }))
+    );
+    let exit = last_exit(&events);
+    assert_eq!(
+        (exit.reason, exit.error.as_ref().map(|e| e.code.as_str())),
+        (ExitReason::SpawnFailed, Some("storage_unavailable"))
+    );
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| log.closed.load(Ordering::SeqCst)).await);
+
+    // A refusal whose record cannot be written is storage_unavailable.
+    *w.audit.fail.lock().unwrap() = Some("exec.rejected");
+    let action = execute(&w, "echo", &[]);
+    *w.calls.lookup.lock().unwrap() = Some(CallLookup::NoExecute);
+    let ids = authorize(&w, &action, Utc::now());
+    assert_eq!(refusal(&w, ids, action).await.0, 503);
+}
+
+#[tokio::test]
+async fn an_unfinished_record_keeps_the_execution_in_flight() {
+    let w = world().await;
+    *w.audit.fail.lock().unwrap() = Some("exec.finished");
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .unwrap();
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(
+        exit.error.map(|e| e.code),
+        Some("storage_unavailable".into())
+    );
+    let table: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(w.root.join("home/kernel/exec/inflight.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(table["execs"][0]["exec"], serde_json::json!(exit.exec));
+}
+
+#[tokio::test]
+async fn an_unreadable_inflight_table_is_kept_and_reported() {
+    let w = world().await;
+    let path = w.root.join("garbled.json");
+    std::fs::write(&path, b"{not json").unwrap();
+    let audit = Arc::new(Audit::default());
+    ExecService::open(
+        w.backend.clone(),
+        ProfileSet::default(),
+        w.ctx.clone(),
+        w.calls.clone(),
+        audit.clone(),
+        ExecConfig {
+            inflight_path: path.clone(),
+            ..config_like(&w)
+        },
+    )
+    .await
+    .unwrap();
+    let events = audit.events.lock().unwrap().clone();
+    assert_eq!(events[0].data["error"]["code"], "inflight_unreadable");
+    let kept = std::fs::read_dir(&w.root).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("garbled.json.unreadable-")
+    });
+    assert!(kept);
+}
+
+#[tokio::test]
+async fn a_forged_launch_digest_ends_the_execution() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "forged", &[]), None),
+        )
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    let exit = last_exit(&events);
+    assert_eq!(
+        (exit.reason, exit.error.as_ref().map(|e| e.code.as_str())),
+        (ExitReason::SpawnFailed, Some("launch_digest_mismatch"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spills_get_the_harness_group_and_expire() {
+    use std::os::unix::fs::MetadataExt;
+    let gid = std::fs::metadata(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .gid();
+    let w = world_custom(8, None, |c| {
+        c.spill_gid = Some(gid);
+        c.spill_retention = Duration::from_secs(3600);
+    })
+    .await;
+    let action = with_limits(execute(&w, "big", &[]), 60, 10);
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, request(action, None))
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    let spill = events
+        .iter()
+        .find_map(|e| match e {
+            ExecEvent::Truncated { spill, .. } => spill.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let meta = std::fs::metadata(&spill.stdout).unwrap();
+    assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o640));
+    // An old spill directory goes when the service opens.
+    let spill_dir = w.root.join("home/cache/exec");
+    let old = spill_dir.join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    ExecService::open(
+        w.backend.clone(),
+        ProfileSet::default(),
+        w.ctx.clone(),
+        w.calls.clone(),
+        Arc::new(Audit::default()),
+        ExecConfig {
+            spill_dir: spill_dir.clone(),
+            spill_retention: Duration::from_secs(3600),
+            ..config_like(&w)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!old.exists());
+    assert!(spill.stdout.exists());
+}
+
+/// Every wire shape of `/v2/exec` and `/signal`, byte for byte (00 §8).
+fn every_wire_line() -> Vec<String> {
+    use andromeda_executor::api::{
+        ExecState, ExitError, ExitEvent, LimitMechanism, LimitsApplied, NetworkEnforcement,
+        OutputEvent, SignalBody, SignalResponse, SpillPaths,
+    };
+    let id: SpawnId = "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10".parse().unwrap();
+    let at: DateTime<Utc> = "2026-12-03T15:00:00Z".parse().unwrap();
+    let attestation = andromeda_core::IsolationAttestation {
+        level: andromeda_core::IsolationLevel::Sandbox,
+        features: [
+            andromeda_core::SandboxFeature::UidSeparation,
+            andromeda_core::SandboxFeature::NoNewPrivs,
+            andromeda_core::SandboxFeature::Rlimits,
+        ]
+        .into_iter()
+        .collect(),
+        boundary: MachineBoundary::Container,
+        backend: "linux-uid".into(),
+    };
+    let events = [
+        ExecEvent::Accepted {
+            exec: id,
+            profile: ProfileName::new("workspace").unwrap(),
+            account: Account::Tool,
+            network: NetworkNeed::None,
+        },
+        ExecEvent::Started {
+            exec: id,
+            pid: 4242,
+            program: "/usr/bin/cargo".into(),
+            started_at: at,
+            attestation,
+            network_enforcement: NetworkEnforcement::Kernel,
+            limits_applied: LimitsApplied {
+                memory: LimitMechanism::Cgroup,
+                processes: LimitMechanism::Cgroup,
+                cpu_seconds: Some(60),
+            },
+            audit_seq: Some(7),
+        },
+        ExecEvent::Stdout(OutputEvent {
+            exec: id,
+            seq: 1,
+            data: Some("ok\n".into()),
+            data_b64: None,
+        }),
+        ExecEvent::Truncated {
+            exec: id,
+            streamed_bytes: 1_048_576,
+            spill: Some(SpillPaths {
+                stdout: "/var/lib/andromeda/cache/exec/x/stdout".into(),
+                stderr: "/var/lib/andromeda/cache/exec/x/stderr".into(),
+            }),
+        },
+        ExecEvent::Exit(Box::new(ExitEvent {
+            exec: id,
+            reason: ExitReason::SpawnFailed,
+            exit_code: Some(125),
+            signal: None,
+            wall_ms: 12,
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+            memory_peak_bytes: None,
+            oom_killed: false,
+            leftovers_killed: 0,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+            spill_bytes: 0,
+            spill_dropped_bytes: 0,
+            error: Some(ExitError {
+                code: "spawn_failed".into(),
+                step: Some("chdir".into()),
+                message: "no such directory".into(),
+            }),
+            audit_seq: Some(8),
+        })),
+    ];
+    let mut lines: Vec<String> = events.iter().map(|e| e.to_line().unwrap()).collect();
+    let body: SignalBody = serde_json::from_str(r#"{"signal":"TERM"}"#).unwrap();
+    lines.push(serde_json::to_string(&body).unwrap());
+    lines.push(
+        serde_json::to_string(&SignalResponse {
+            exec: id,
+            delivered: true,
+            state: ExecState::Running,
+        })
+        .unwrap(),
+    );
+    lines.push(
+        serde_json::to_string(
+            &ExecError::AuthorizationStale {
+                why: "envelope_stale",
+            }
+            .body(),
+        )
+        .unwrap(),
+    );
+    lines
+}
+
+#[test]
+fn every_wire_shape_matches_the_golden_file() {
+    let golden = include_str!("golden/exec_wire.ndjson");
+    let lines: Vec<String> = every_wire_line()
+        .iter()
+        .map(|l| l.trim_end().to_owned())
+        .collect();
+    assert_eq!(lines, golden.lines().collect::<Vec<_>>());
+}
+
+/// The audit records of one execution carry these fields (T06 §4.14).
+#[tokio::test]
+async fn audit_records_have_a_fixed_shape() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &["x"]), None),
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    let keys = |kind: &str| -> Vec<String> {
+        let events = w.audit.events.lock().unwrap();
+        let data = &events.iter().find(|e| e.kind == kind).unwrap().data;
+        let mut keys: Vec<String> = data.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys("exec.started"),
+        [
+            "account",
+            "action_digest",
+            "argc",
+            "args_digest",
+            "argv_preview",
+            "attestation",
+            "call",
+            "cwd",
+            "env_names",
+            "env_policy",
+            "exec",
+            "launch_digest",
+            "limits",
+            "limits_applied",
+            "network",
+            "origin",
+            "pid",
+            "profile",
+            "program",
+            "program_resolved",
+            "session",
+            "spawn_ms",
+            "write_roots"
+        ]
+    );
+    assert_eq!(
+        keys("exec.finished"),
+        [
+            "call",
+            "cpu_sys_ms",
+            "cpu_user_ms",
+            "egress",
+            "error",
+            "exec",
+            "exit_code",
+            "leftovers_killed",
+            "memory_peak_bytes",
+            "oom_killed",
+            "reason",
+            "session",
+            "signal",
+            "spill_bytes",
+            "spill_dropped_bytes",
+            "stderr_bytes",
+            "stdout_bytes",
+            "truncated",
+            "wall_ms"
+        ]
+    );
 }

@@ -690,7 +690,7 @@ operator 的执行同样以 `agent` 身份运行，受档位、T02 `[exec].max` 
 | 3 | harness：§4.12.3 的授权核对 | 403 `exec_not_authorized` / 422 `action_mismatch` / 422 `authorization_stale` / 409 `already_exists` |
 | 4 | 并发：全局 `max_concurrent_exec`、每会话 `max_concurrent_exec_per_session` | 429 `budget_exhausted`，`details.dimension = "concurrent_exec"` |
 | 5 | 约束：harness 取 `ExecConstraints`；operator 取 `action` 与 `[exec].max`、`[ceiling]` 逐项取小 | — |
-| 6 | 路径：`cwd` 在 `andromedad` 侧规范化（解析符号链接）后必须落在档位读授予内、不在任何拒绝集合内；`write_roots` 规范化后落在 `extra_write_under` 内；`hidden_paths` = 姿态的 `personal_mounts`，减去本次调用中被来源为 `Approval` 或 `Operator` 的授权覆盖的路径（人明确放行的个人数据不隐藏，T02 §4.9 第 3 条；仅当档位要求隐藏时） | 400 `bad_request`；姿态为 `personal` 而档位 `hide_personal_mounts = false` → 422 `posture_violation` |
+| 6 | 路径：`cwd` 在 `andromedad` 侧规范化（解析符号链接）后必须落在档位读授予内、不在任何拒绝集合内；`write_roots` 规范化后落在 `extra_write_under` 内；`hidden_paths` = 姿态的 `personal_mounts`，减去本次调用中被来源为 `Approval` 或 `Operator` 的授权整体覆盖的挂载（授予等于挂载点或在它之上；人明确放行的个人数据不隐藏，T02 §4.9 第 3 条；授予严格落在挂载内部时挂载仍被隐藏，与 §4.11 一致；仅当档位要求隐藏时） | 400 `bad_request`；姿态为 `personal` 而档位 `hide_personal_mounts = false` → 422 `posture_violation` |
 | 7 | 构造环境（§4.12.4）并生成代理凭据 | 400 `bad_request`（出现保留名） |
 | 8 | 回 `200`、`Content-Type: application/x-ndjson`、`X-Andromeda-Exec-Id`，首行 `accepted`；随后打开进程连接发 `spawn` | 此后的任何失败都以 `exit` 行报告，HTTP 状态不变 |
 
@@ -777,7 +777,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 
 - `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。
 - 单次执行落盘上限 `spill_max_bytes`（256 MiB），超出部分丢弃并计入 `spill_dropped_bytes`；目录在 `spill_retention_hours`（24 小时）后清理；磁盘写满时停止落盘，不影响进程。
-- 背压：响应写不出去时 `andromedad` 停止读该进程连接，进程最终阻塞在写管道上；每个执行在内存里的输出缓冲 ≤ 1 MiB。
+- 背压：响应写不出去时 `andromedad` 停止读该进程连接，进程最终阻塞在写管道上；每个执行在内存里的输出缓冲 ≤ 1 MiB。实现上，每个执行的循环从不等待客户端：事件先进一个小的待发队列，响应通道有空位时才交出一条；队列里有事件等待时不读进程连接。墙钟、宽限后的 KILL、`/signal` 转发与保活照常运行（发往助手的信号也经队列，在连接有空位时发出）。保活按“上一次交给客户端的时间”计，截断之后进程仍在打印、却没有行发出时照样发保活。客户端保持连接却 `client_stall`（120 秒，与 T10-2 的空闲超时一致）不取走任何事件时，按 `client_disconnected` 结束：断开进程连接，助手杀进程组。响应通道容量 8。
 
 #### 4.12.8 终止、超时、僵尸、紧急停止
 
@@ -818,7 +818,25 @@ v0.2 对 `tty: true` 返回 400。预留设计：助手分配一对 pty，从端
 | `AuditSink` | `append(AuditEvent) -> seq` | T03 审计日志 |
 | `ExecContext` | `stopped`、`posture`、`posture_digest`、`generation`、`rules`（T02 `[exec]` 的 `default_profile` 与 `max`、`[ceiling].exec`、当前姿态的 `exec_max_network`） | T04 |
 
-与上文的差异：没有实现 32 KiB / 50 ms 的合并窗口，助手的每个数据帧（≤ 64 KiB）直接成为一行事件；`/signal` 在进程连接建立之前到达时排队，连接建立后转发；出网代理凭据随 T06-11 加入，在那之前不注入代理变量。在途表的格式为 `{"schema":1,"execs":[{exec, principal, session, call, started_at, pid}]}`，原子重写；`ExecService::open` 对残留项补写 `exec.finished`（`reason = "orphaned"`）并清空。测试：[`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs)，用脚本化的假后端覆盖 A14、A15 与 §4.12 的各条失败路径。
+与上文的差异：没有实现 32 KiB / 50 ms 的合并窗口，助手的每个数据帧（≤ 64 KiB）直接成为一行事件；`/signal` 在进程连接建立之前到达时排队，连接建立后转发；出网代理凭据随 T06-11 加入，在那之前不注入代理变量。
+
+实现要点（T06-10 review 之后）：
+
+- **一次快照**：姿态只读一次，`posture_digest` 由这份快照计算。请求里的 `session`、`call` 必须与来源一致（operator 与 kernel 的请求不得携带）。
+- **并发名额**在检查的同一把锁下预留，执行未能启动时释放；同时到达的请求不会一起占用最后一个名额。
+- **审计**：harness 执行的每一次拒绝都写 `exec.rejected`，授权核对之后的拒绝（姿态、429、cwd、保留的环境变量名等）也不例外；这条记录写不进去时，拒绝变为 503 `storage_unavailable`。`exec.started` 写不进去时进程不得运行：断开连接（助手杀掉进程），以 `spawn_failed` / `storage_unavailable` 结束，不发 `started`。`exec.finished` 写不进去时在途项保留，下次启动以 `orphaned` 补记，`exit.error` 为 `storage_unavailable`。
+- **digest 与证明**：`andromedad` 把自己算的 `launch_digest` 与 `spawned`、`started` 及其 `applied` 中的值逐一比对，不符即以 `launch_digest_mismatch` 结束；随后核对实际证明包含预测（§4.11）。
+- **在途表**：格式为 `{"schema":1,"execs":[{exec, principal, session, call, started_at, pid}]}`。写入串行进行，快照在写锁内取，写临时文件、`fsync`、`rename`、再 `fsync` 目录。`ExecService::open` 对残留项补写 `exec.finished`（`reason = "orphaned"`）；表存在但读不了或解析不了时不覆盖，挪到 `inflight.json.unreadable-<时间戳>`，并写一条 `exec.finished`（`exec = null`，`error.code = "inflight_unreadable"`），说明其中的执行未知。
+- **落盘**：目录 0750、文件 0640，组为 `spill_gid`（部署时取 `lisa` 的 GID；`andromeda` 是该组成员，改组不需要特权）。`open` 时删除超过 `spill_retention`（24 小时）的落盘目录。
+- **后端**：`HelperBackend` 在控制连接断开后不再报告能力，新请求得到 503 `sandbox_unavailable`；能力推送丢失（lagged）时继续监听。T04 重连后用 `ExecService::replace_backend` 换上新的后端，进行中的执行保留原连接。`spawn` 最多等待 `spawn_timeout`（30 秒）。
+- **路径**：`cwd` 与 `write_roots` 在 `andromedad` 里解析符号链接，但路径可以尚不存在，工具进程可能在启动器打开它之前放一个符号链接进去；启动器打开写授予时不跟随符号链接（§4.7，T06-4），挡住这一点。
+
+测试：[`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs)，用脚本化的假后端覆盖 A14、A15 与 §4.12 的各条失败路径。另有：
+- 客户端不读时墙钟仍然生效，卡住超过 `client_stall` 后被断开；
+- 截断后仍发保活，宽限期后发 KILL，关闭响应即关闭进程连接；
+- `NotAllowed`、`NoExecute`、信封无效、姿态变化、`consume_execute` 竞争失败、另一会话的 call id；
+- 并发名额预留、审计写入失败、读不了的在途表、伪造的 `launch_digest`、落盘的组与过期清理；
+- 全部线上形状的 golden（[`golden/exec_wire.ndjson`](../../../crates/andromeda-executor/tests/golden/exec_wire.ndjson)）、`exec.started` 与 `exec.finished` 的字段集、锁定的动作 digest。
 
 ### 4.13 `SandboxBackend` trait
 

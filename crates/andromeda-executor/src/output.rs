@@ -77,6 +77,8 @@ pub struct OutputBudget {
     files: Option<(File, File)>,
     spill_failed: bool,
     truncated: bool,
+    /// The group of the spill directory and files (`lisa`).
+    group: Option<u32>,
 }
 
 impl OutputBudget {
@@ -94,7 +96,16 @@ impl OutputBudget {
             files: None,
             spill_failed: false,
             truncated: false,
+            group: None,
         }
+    }
+
+    /// Give the spill directory and files this group, so the harness can
+    /// read them (T06 §4.12.7). The owner must be a member of it.
+    #[must_use]
+    pub const fn with_group(mut self, group: Option<u32>) -> Self {
+        self.group = group;
+        self
     }
 
     /// Whether output went over the response budget.
@@ -119,7 +130,7 @@ impl OutputBudget {
 
     fn open(&mut self) -> Option<&mut (File, File)> {
         if self.files.is_none() && !self.spill_failed {
-            match open_spill(&self.dir) {
+            match open_spill(&self.dir, self.group) {
                 Ok(files) => self.files = Some(files),
                 // A full disk stops spilling; the process is unaffected.
                 Err(_) => self.spill_failed = true,
@@ -166,25 +177,36 @@ impl OutputBudget {
     }
 }
 
-fn open_spill(dir: &Path) -> std::io::Result<(File, File)> {
+fn open_spill(dir: &Path, group: Option<u32>) -> std::io::Result<(File, File)> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o750)
             .create(dir)?;
-        let open = |name: &str| {
-            std::fs::OpenOptions::new()
+        // The umask may have narrowed the mode.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+        if group.is_some() {
+            std::os::unix::fs::chown(dir, None, group)?;
+        }
+        let open = |name: &str| -> std::io::Result<File> {
+            let file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o640)
-                .open(dir.join(name))
+                .open(dir.join(name))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+            if group.is_some() {
+                std::os::unix::fs::fchown(&file, None, group)?;
+            }
+            Ok(file)
         };
         Ok((open("stdout")?, open("stderr")?))
     }
     #[cfg(not(unix))]
     {
+        let _ = group;
         std::fs::create_dir_all(dir)?;
         Ok((
             File::create(dir.join("stdout"))?,

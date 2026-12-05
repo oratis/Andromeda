@@ -1,7 +1,7 @@
 //! `ExecService` (T06 §4.12, §4.13): turns an authorized `Execute` into a
 //! sandboxed process and streams it back as NDJSON events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -49,6 +49,15 @@ pub struct ExecConfig {
     pub keepalive: Duration,
     pub authorization_ttl: chrono::Duration,
     pub spill_max_bytes: u64,
+    /// Spill directories older than this are removed (24 hours).
+    pub spill_retention: Duration,
+    /// The group spill files get (`lisa`), so the harness can read them.
+    pub spill_gid: Option<u32>,
+    /// How long the client may leave an event unread before the execution
+    /// is ended as `client_disconnected` (T10-2 gives up after 120 s).
+    pub client_stall: Duration,
+    /// How long the helper may take to answer a spawn.
+    pub spawn_timeout: Duration,
     /// How long a finished execution answers `/signal`.
     pub retention: Duration,
     /// `<cache>/exec`.
@@ -224,7 +233,10 @@ struct Running {
 }
 
 struct Inner {
-    backend: Arc<dyn SandboxBackend>,
+    /// Replaced when T04 reconnects to the helper.
+    backend: std::sync::RwLock<Arc<dyn SandboxBackend>>,
+    /// One writer of the in-flight file at a time.
+    inflight_write: Mutex<()>,
     profiles: ProfileSet,
     ctx: Arc<dyn ExecContext>,
     calls: Arc<dyn CallStore>,
@@ -257,6 +269,28 @@ struct Job {
     posture: Posture,
     granted: Vec<PathBuf>,
     caps: HelperCapabilities,
+}
+
+/// A concurrency slot taken by `prepare`; released unless the execution
+/// starts.
+struct Reservation<'a> {
+    inner: &'a Inner,
+    id: ExecId,
+    kept: bool,
+}
+
+impl Reservation<'_> {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            lock(&self.inner.running).remove(&self.id);
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -307,13 +341,31 @@ impl ExecService {
         audit: Arc<dyn AuditSink>,
         config: ExecConfig,
     ) -> Result<Self, StoreError> {
-        let leftover: InflightFile = std::fs::read(&config.inflight_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        // A table that exists but cannot be read is kept aside and reported,
+        // never silently replaced: the executions it listed are unknown.
+        let (leftover, unreadable): (InflightFile, Option<String>) =
+            match std::fs::read(&config.inflight_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    (InflightFile::default(), None)
+                }
+                Err(err) => (InflightFile::default(), Some(err.to_string())),
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(file) => (file, None),
+                    Err(err) => (InflightFile::default(), Some(err.to_string())),
+                },
+            };
+        let kept = unreadable.as_ref().map(|_| {
+            let aside = config
+                .inflight_path
+                .with_extension(format!("json.unreadable-{}", Utc::now().timestamp()));
+            let _ = std::fs::rename(&config.inflight_path, &aside);
+            aside
+        });
+        sweep_spills(&config.spill_dir, config.spill_retention);
         let service = Self {
             inner: Arc::new(Inner {
-                backend,
+                backend: std::sync::RwLock::new(backend),
+                inflight_write: Mutex::new(()),
                 profiles,
                 ctx,
                 calls,
@@ -324,6 +376,23 @@ impl ExecService {
                 harness_started: Mutex::new(None),
             }),
         };
+        if let (Some(why), Some(aside)) = (unreadable, kept) {
+            service
+                .inner
+                .audit
+                .append(AuditEvent {
+                    kind: "exec.finished",
+                    principal: Principal::Kernel,
+                    session: None,
+                    call: None,
+                    summary: "in-flight table unreadable; its executions are unknown".into(),
+                    data: serde_json::json!({"exec": null, "session": null, "call": null, "reason": "orphaned",
+                                             "exit_code": null, "signal": null,
+                                             "error": {"code": "inflight_unreadable", "message": why,
+                                                       "kept_at": aside}}),
+                })
+                .await?;
+        }
         for entry in leftover.execs {
             service
                 .inner
@@ -349,7 +418,7 @@ impl ExecService {
         let boundary = self.inner.ctx.posture().boundary;
         match self.inner.profiles.get(profile) {
             Ok(profile) => attest::predicted(
-                self.inner.backend.capabilities().as_ref(),
+                self.inner.backend().capabilities().as_ref(),
                 &profile,
                 boundary,
             ),
@@ -389,7 +458,7 @@ impl ExecService {
     #[must_use]
     pub fn privileged_executor(&self) -> bool {
         self.inner
-            .backend
+            .backend()
             .capabilities()
             .is_some_and(|c| c.root_package_manager)
     }
@@ -404,24 +473,19 @@ impl ExecService {
         request: ExecRequest,
     ) -> Result<ExecStream, ExecError> {
         let job = self.prepare(&origin, request).await?;
-        let (tx, rx) = mpsc::channel(64);
+        // Small: events wait in the execution's outbox, not here.
+        let (tx, rx) = mpsc::channel(8);
         let (signal_tx, signal_rx) = mpsc::channel(8);
         let id = job.id;
-        lock(&self.inner.running).insert(
-            id,
-            Running {
-                principal: job.principal,
-                session: job.session,
-                control: Some(signal_tx),
-                exited: false,
-                killed: false,
-                stopped: false,
-            },
-        );
+        if let Some(entry) = lock(&self.inner.running).get_mut(&id) {
+            entry.control = Some(signal_tx);
+        }
         tokio::spawn(drive(Arc::clone(&self.inner), job, tx, signal_rx));
         Ok(ExecStream { id, events: rx })
     }
 
+    /// Record a refused harness execution (`exec.rejected`). When the audit
+    /// log refuses the record, the refusal becomes `storage_unavailable`.
     async fn reject(
         &self,
         principal: Principal,
@@ -435,7 +499,7 @@ impl ExecService {
             .get("why")
             .cloned()
             .unwrap_or_else(|| err.body().error.into());
-        let _ = self
+        let recorded = self
             .inner
             .audit
             .append(AuditEvent {
@@ -447,11 +511,29 @@ impl ExecService {
                 data: serde_json::json!({"session": session, "call": call, "error": err.body().error, "why": why}),
             })
             .await;
-        err
+        match recorded {
+            Ok(_) => err,
+            Err(storage) => ExecError::Storage(storage),
+        }
+    }
+
+    /// Every refusal of a harness execution is audited, before and after
+    /// the authorization check alike.
+    async fn prepare(&self, origin: &ExecOrigin, request: ExecRequest) -> Result<Job, ExecError> {
+        match (self.prepare_checked(origin, request).await, origin) {
+            (Err(err), ExecOrigin::Authorized { session, call }) => {
+                Err(self.reject(Principal::Harness, *session, *call, err).await)
+            }
+            (result, _) => result,
+        }
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn prepare(&self, origin: &ExecOrigin, request: ExecRequest) -> Result<Job, ExecError> {
+    async fn prepare_checked(
+        &self,
+        origin: &ExecOrigin,
+        request: ExecRequest,
+    ) -> Result<Job, ExecError> {
         let inner = &self.inner;
         if request.tty {
             return Err(ExecError::BadRequest("tty is not supported".into()));
@@ -459,8 +541,25 @@ impl ExecService {
         if inner.ctx.stopped() {
             return Err(ExecError::Stopped);
         }
+        // The request's own session and call must match where it came from.
+        let named = (request.session, request.call);
+        let consistent = match origin {
+            ExecOrigin::Authorized { session, call } => {
+                named.0.is_none_or(|s| s == *session) && named.1.is_none_or(|c| c == *call)
+            }
+            ExecOrigin::Operator | ExecOrigin::Kernel => named == (None, None),
+        };
+        if !consistent {
+            return Err(ExecError::BadRequest(
+                "session and call do not match the request's origin".into(),
+            ));
+        }
         let rules = inner.ctx.rules();
+        // One posture snapshot, and its digest computed from it.
         let posture = inner.ctx.posture();
+        let posture_digest = posture
+            .digest()
+            .map_err(|e| ExecError::BadRequest(e.to_string()))?;
         let (principal, session, call) = match origin {
             ExecOrigin::Authorized { session, call } => {
                 (Principal::Harness, Some(*session), Some(*call))
@@ -483,78 +582,39 @@ impl ExecService {
                 let stored = match inner.calls.authorized_execute(*session, *call).await? {
                     CallLookup::Found(stored) => stored,
                     CallLookup::NotFound => {
-                        return Err(self
-                            .reject(
-                                principal,
-                                *session,
-                                *call,
-                                ExecError::NotAuthorized {
-                                    why: "call_not_found",
-                                },
-                            )
-                            .await);
+                        return Err(ExecError::NotAuthorized {
+                            why: "call_not_found",
+                        });
                     }
                     CallLookup::NotAllowed => {
-                        return Err(self
-                            .reject(
-                                principal,
-                                *session,
-                                *call,
-                                ExecError::NotAuthorized {
-                                    why: "call_not_allowed",
-                                },
-                            )
-                            .await);
+                        return Err(ExecError::NotAuthorized {
+                            why: "call_not_allowed",
+                        });
                     }
                     CallLookup::NoExecute => {
-                        return Err(self
-                            .reject(
-                                principal,
-                                *session,
-                                *call,
-                                ExecError::NotAuthorized { why: "no_execute" },
-                            )
-                            .await);
+                        return Err(ExecError::NotAuthorized { why: "no_execute" });
                     }
                 };
                 let digest =
                     |a: &Action| action_digest(a).map_err(|e| ExecError::BadRequest(e.to_string()));
                 if digest(&request.action)? != digest(&stored.action)? {
-                    return Err(self
-                        .reject(principal, *session, *call, ExecError::ActionMismatch)
-                        .await);
+                    return Err(ExecError::ActionMismatch);
                 }
                 if inner.ctx.now() - stored.decided_at > inner.config.authorization_ttl {
-                    return Err(self
-                        .reject(
-                            principal,
-                            *session,
-                            *call,
-                            ExecError::AuthorizationStale {
-                                why: "authorization_stale",
-                            },
-                        )
-                        .await);
+                    return Err(ExecError::AuthorizationStale {
+                        why: "authorization_stale",
+                    });
                 }
                 if !stored.envelope_valid
                     || stored.generation != inner.ctx.generation()
-                    || stored.posture_digest != inner.ctx.posture_digest()
+                    || stored.posture_digest != posture_digest
                 {
-                    return Err(self
-                        .reject(
-                            principal,
-                            *session,
-                            *call,
-                            ExecError::AuthorizationStale {
-                                why: "envelope_stale",
-                            },
-                        )
-                        .await);
+                    return Err(ExecError::AuthorizationStale {
+                        why: "envelope_stale",
+                    });
                 }
                 if stored.consumed_by.is_some() {
-                    return Err(self
-                        .reject(principal, *session, *call, ExecError::AlreadyExecuted)
-                        .await);
+                    return Err(ExecError::AlreadyExecuted);
                 }
                 let c = &stored.constraints;
                 let profile = ProfileName::new(c.profile.clone()).map_err(|_| {
@@ -626,7 +686,7 @@ impl ExecService {
         let unavailable = || ExecError::SandboxUnavailable {
             profile: profile_name.to_string(),
         };
-        let caps = inner.backend.capabilities().ok_or_else(unavailable)?;
+        let caps = inner.backend().capabilities().ok_or_else(unavailable)?;
         let profile = inner
             .profiles
             .get(&profile_name)
@@ -642,9 +702,11 @@ impl ExecService {
             )));
         }
 
-        // Concurrency (§4.12.2 step 4).
-        {
-            let running = lock(&inner.running);
+        // Concurrency (§4.12.2 step 4): checked and reserved under one
+        // lock, so requests arriving together cannot both take the last slot.
+        let id = ExecId::new();
+        let reservation = {
+            let mut running = lock(&inner.running);
             let live: Vec<&Running> = running.values().filter(|r| !r.exited).collect();
             let per_session = live
                 .iter()
@@ -656,15 +718,33 @@ impl ExecService {
             {
                 return Err(ExecError::Concurrency);
             }
-        }
+            running.insert(
+                id,
+                Running {
+                    principal,
+                    session,
+                    control: None,
+                    exited: false,
+                    killed: false,
+                    stopped: false,
+                },
+            );
+            Reservation {
+                inner,
+                id,
+                kept: false,
+            }
+        };
 
         // Paths (§4.12.2 step 6): symlinks resolved here, before the helper.
         let cwd = canonical(cwd).map_err(|e| ExecError::BadRequest(format!("cwd: {e}")))?;
+        // Only a grant that covers a whole mount unhides it (§4.11): a grant
+        // strictly inside a mount leaves the mount hidden (fail closed).
         let hidden: Vec<PathBuf> = if profile.hide_personal_mounts {
             posture
                 .personal_mounts
                 .iter()
-                .filter(|m| !granted.iter().any(|g| m.starts_with(g) || g.starts_with(m)))
+                .filter(|m| !granted.iter().any(|g| g.is_absolute() && m.starts_with(g)))
                 .cloned()
                 .collect()
         } else {
@@ -698,7 +778,6 @@ impl ExecService {
         }
 
         // Environment (§4.12.2 step 7).
-        let id = ExecId::new();
         let exec_text = id.to_string();
         let env_vars = envbuild::build(
             env,
@@ -756,10 +835,9 @@ impl ExecService {
         if let (Some(s), Some(c)) = (session, call)
             && !inner.calls.consume_execute(s, c, id).await?
         {
-            return Err(self
-                .reject(principal, s, c, ExecError::AlreadyExecuted)
-                .await);
+            return Err(ExecError::AlreadyExecuted);
         }
+        reservation.keep();
         Ok(Job {
             id,
             principal,
@@ -838,9 +916,19 @@ impl ExecService {
             }
         }
         self.inner
-            .backend
+            .backend()
             .kill_all(accounts.to_vec(), block_new)
             .await
+    }
+
+    /// Use another backend from now on: T04 calls this after reconnecting
+    /// to a restarted helper. Running executions keep their connections.
+    pub fn replace_backend(&self, backend: Arc<dyn SandboxBackend>) {
+        *self
+            .inner
+            .backend
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = backend;
     }
 
     /// Lift a freeze (`POST /v2/resume`).
@@ -848,24 +936,59 @@ impl ExecService {
     /// # Errors
     /// The helper is unavailable or refused.
     pub async fn unblock(&self, accounts: &[Account]) -> Result<(), BackendError> {
-        self.inner.backend.unblock(accounts.to_vec()).await
+        self.inner.backend().unblock(accounts.to_vec()).await
     }
 }
 
 impl Inner {
+    fn backend(&self) -> Arc<dyn SandboxBackend> {
+        Arc::clone(&self.backend.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Rewrite the in-flight table crash-safely: one writer at a time, the
+    /// snapshot taken under that writer's lock (so the newest state is
+    /// written last), written to a temporary file, synced, renamed, and the
+    /// directory synced.
     fn write_inflight(&self) {
+        let _one = lock(&self.inflight_write);
         let file = InflightFile {
             schema: 1,
             execs: lock(&self.inflight).clone(),
         };
-        if let Ok(bytes) = serde_json::to_vec(&file) {
-            let tmp = self.config.inflight_path.with_extension("json.tmp");
-            if let Some(parent) = tmp.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.config.inflight_path);
-            }
+        let path = &self.config.inflight_path;
+        let write = || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
+            let tmp = path.with_extension("json.tmp");
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(&bytes)?;
+            out.sync_all()?;
+            drop(out);
+            std::fs::rename(&tmp, path)?;
+            std::fs::File::open(parent)?.sync_all()
+        };
+        // A failure leaves the previous table, which at worst settles an
+        // execution as orphaned twice.
+        let _ = write();
+    }
+}
+
+/// Remove spill directories older than `retention` (T06 §4.12.7).
+fn sweep_spills(dir: &Path, retention: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > retention);
+        if old && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -922,192 +1045,454 @@ fn network_enforcement(
     }
 }
 
-async fn send(tx: &mpsc::Sender<ExecEvent>, event: ExecEvent) -> bool {
-    tx.send(event).await.is_ok()
+/// Events on their way to the client. Nothing in an execution's loop
+/// awaits the client (T06 §4.12.7): an event is handed over only when the
+/// response channel has room, and while any event waits, the process
+/// connection is not read, so output backs up into the helper and finally
+/// the process. Signals, the wall clock, the grace timer and keepalives keep
+/// running meanwhile.
+struct Outbox {
+    queue: VecDeque<ExecEvent>,
+    /// When the client last took an event: keepalives are due after
+    /// `keepalive` without one, whatever the process printed meanwhile.
+    last_sent: Instant,
+    /// Since when the oldest queued event has waited.
+    waiting_since: Option<Instant>,
 }
 
-#[allow(clippy::too_many_lines)]
-async fn drive(
-    inner: Arc<Inner>,
-    job: Job,
-    tx: mpsc::Sender<ExecEvent>,
-    mut signals: mpsc::Receiver<(Signal, SignalTarget)>,
-) {
-    let id = job.id;
-    let started = Instant::now();
-    let _ = send(
-        &tx,
-        ExecEvent::Accepted {
-            exec: id,
-            profile: job.request.profile.clone(),
-            account: Account::Tool,
-            network: job.request.network,
-        },
-    )
-    .await;
-    let mut budget = OutputBudget::new(
-        job.limits.output_bytes,
-        inner.config.spill_max_bytes,
-        inner.config.spill_dir.join(id.to_string()),
-    );
-    let mut splitters = [Utf8Splitter::default(), Utf8Splitter::default()];
-    let mut seq = 0_u64;
-    let mut timed_out = false;
-    let mut client_gone = false;
-    let mut pid = 0_u32;
-
-    let outcome = match inner.backend.spawn(job.request.clone()).await {
-        Err(err) => Outcome::failed(
-            if matches!(err, BackendError::Lost | BackendError::Unavailable) {
-                ExitReason::HelperLost
-            } else {
-                ExitReason::SpawnFailed
-            },
-            None,
-            match &err {
-                BackendError::Rejected(m) => m.code.as_str(),
-                BackendError::Blocked => "blocked",
-                _ => "helper_unavailable",
-            },
-            None,
-            err.to_string(),
-        ),
-        Ok(mut conn) => {
-            let wall = tokio::time::sleep(Duration::from_secs(u64::from(job.limits.wall_seconds)));
-            tokio::pin!(wall);
-            let grace = tokio::time::sleep(Duration::MAX / 4);
-            tokio::pin!(grace);
-            let mut last_output = Instant::now();
-            let mut keepalive = tokio::time::interval(inner.config.keepalive);
-            keepalive.tick().await;
-            loop {
-                tokio::select! {
-                    event = conn.events.recv() => {
-                        let Some(event) = event else {
-                            break Outcome::failed(ExitReason::HelperLost, None, "helper_lost", None, "connection closed".into());
-                        };
-                        match event {
-                            ProcessEvent::Spawned(s) => pid = s.pid,
-                            ProcessEvent::Attached(_) => {}
-                            ProcessEvent::Started(s) => {
-                                // T02 decided on the prediction: a start that gives less
-                                // (or a record of another launch) is killed.
-                                let predicted = attest::predicted(Some(&job.caps), &job.profile, job.posture.boundary);
-                                let attestation = attest::from_applied(&s, &job.request, inner.config.kernel_uid, &job.posture, &job.granted)
-                                    .filter(|actual| attest::covers(actual, &predicted));
-                                let Some(attestation) = attestation else {
-                                    let _ = conn.control.send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group)).await;
-                                    break Outcome::failed(
-                                        ExitReason::SpawnFailed, None, "attestation_mismatch", Some("attestation".into()),
-                                        "the started process has less isolation than predicted".into(),
-                                    );
-                                };
-                                let enforcement = network_enforcement(job.request.network, &job.caps, &job.profile);
-                                let limits_applied = LimitsApplied {
-                                    memory: if s.applied.cgroup { LimitMechanism::Cgroup } else if job.profile.memory_fallback == MemoryFallback::RlimitAs { LimitMechanism::Rlimit } else { LimitMechanism::None },
-                                    processes: if s.applied.cgroup { LimitMechanism::Cgroup } else { LimitMechanism::Rlimit },
-                                    cpu_seconds: job.limits.cpu_seconds,
-                                };
-                                let data = started_data(&job, pid, &s.applied, &attestation, enforcement, &limits_applied, started.elapsed());
-                                let start_seq = inner.audit.append(AuditEvent {
-                                    kind: "exec.started",
-                                    principal: job.principal,
-                                    session: job.session,
-                                    call: job.call,
-                                    summary: sanitize(&job.request.program, &job.request.args, 200),
-                                    data,
-                                }).await.ok();
-                                lock(&inner.inflight).push(InflightEntry { exec: id, principal: job.principal, session: job.session, call: job.call, started_at: Utc::now(), pid });
-                                inner.write_inflight();
-                                client_gone |= !send(&tx, ExecEvent::Started {
-                                    exec: id, pid, program: s.program_resolved.clone(),
-                                    started_at: Utc::now(), attestation, network_enforcement: enforcement, limits_applied, audit_seq: start_seq,
-                                }).await;
-                            }
-                            ProcessEvent::Stdout(bytes) | ProcessEvent::Stderr(bytes) if client_gone => { let _ = bytes; }
-                            ProcessEvent::Stdout(bytes) => {
-                                last_output = Instant::now();
-                                client_gone |= !emit(&tx, &mut budget, &mut splitters[0], Stream::Stdout, &bytes, id, &mut seq).await;
-                            }
-                            ProcessEvent::Stderr(bytes) => {
-                                last_output = Instant::now();
-                                client_gone |= !emit(&tx, &mut budget, &mut splitters[1], Stream::Stderr, &bytes, id, &mut seq).await;
-                            }
-                            ProcessEvent::Exit(exit) => {
-                                let flags = lock(&inner.running).get(&id).map(|r| (r.killed, r.stopped)).unwrap_or_default();
-                                let reason = if flags.1 { ExitReason::Stopped }
-                                    else if timed_out || exit.backstop { ExitReason::Timeout }
-                                    else if exit.oom_kill { ExitReason::Oom }
-                                    else if flags.0 { ExitReason::Killed }
-                                    else if exit.signal.as_deref() == Some("XCPU") { ExitReason::CpuLimit }
-                                    else if exit.signal.is_some() { ExitReason::Signaled }
-                                    else { ExitReason::Exited };
-                                break Outcome {
-                                    reason, exit_code: exit.exit_code, signal: exit.signal.clone(),
-                                    usage: (exit.usage.cpu_user_ms, exit.usage.cpu_sys_ms, exit.usage.memory_peak_bytes),
-                                    oom: exit.oom_kill, leftovers: exit.leftovers_killed, error: None,
-                                };
-                            }
-                            ProcessEvent::SpawnFailed(f) => {
-                                break Outcome::failed(ExitReason::SpawnFailed, Some(i32::from(f.exit_code)), "spawn_failed", Some(f.step), f.message);
-                            }
-                            ProcessEvent::Rejected(e) => {
-                                break Outcome::failed(ExitReason::SpawnFailed, None, e.code.as_str(), e.rule, e.message);
-                            }
-                            ProcessEvent::Lost(message) => {
-                                break Outcome::failed(ExitReason::HelperLost, None, "helper_lost", None, message);
-                            }
-                        }
-                    }
-                    Some((signal, target)) = signals.recv() => {
-                        let _ = conn.control.send(ProcessControl::Signal(signal, target)).await;
-                    }
-                    () = &mut wall, if !timed_out => {
-                        timed_out = true;
-                        let _ = conn.control.send(ProcessControl::Signal(Signal::Term, SignalTarget::Group)).await;
-                        grace.as_mut().reset(Instant::now() + inner.config.kill_grace);
-                    }
-                    () = &mut grace => {
-                        let _ = conn.control.send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group)).await;
-                        grace.as_mut().reset(Instant::now() + Duration::from_secs(3600));
-                    }
-                    _ = keepalive.tick() => {
-                        if last_output.elapsed() >= inner.config.keepalive {
-                            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            client_gone |= !send(&tx, ExecEvent::Keepalive { exec: id, elapsed_ms }).await;
-                        }
-                    }
-                    () = tx.closed(), if !client_gone => client_gone = true,
-                }
-                if client_gone {
-                    // Closing the process connection kills the process group.
-                    drop(conn);
-                    break Outcome::failed(
-                        ExitReason::ClientDisconnected,
-                        None,
-                        "client_disconnected",
-                        None,
-                        "the HTTP client went away".into(),
-                    );
-                }
-            }
-        }
-    };
-    for (i, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
-        if let Some(chunk) = splitters[i].finish() {
-            seq += 1;
-            let event = output_event(id, seq, chunk);
-            let _ = send(
-                &tx,
-                if stream == Stream::Stdout {
-                    ExecEvent::Stdout(event)
-                } else {
-                    ExecEvent::Stderr(event)
-                },
-            )
-            .await;
+impl Outbox {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            last_sent: Instant::now(),
+            waiting_since: None,
         }
     }
+
+    fn push(&mut self, event: ExecEvent) {
+        if self.queue.is_empty() {
+            self.waiting_since = Some(Instant::now());
+        }
+        self.queue.push_back(event);
+    }
+
+    fn sent(&mut self, permit: mpsc::Permit<'_, ExecEvent>) {
+        if let Some(event) = self.queue.pop_front() {
+            permit.send(event);
+        }
+        self.last_sent = Instant::now();
+        self.waiting_since = (!self.queue.is_empty()).then(Instant::now);
+    }
+}
+
+/// The exit reason of a process that exited on its own terms.
+fn exit_reason(
+    inner: &Inner,
+    id: ExecId,
+    timed_out: bool,
+    exit: &crate::proto::Exit,
+) -> ExitReason {
+    let (killed, stopped) = lock(&inner.running)
+        .get(&id)
+        .map(|r| (r.killed, r.stopped))
+        .unwrap_or_default();
+    if stopped {
+        ExitReason::Stopped
+    } else if timed_out || exit.backstop {
+        ExitReason::Timeout
+    } else if exit.oom_kill {
+        ExitReason::Oom
+    } else if killed {
+        ExitReason::Killed
+    } else if exit.signal.as_deref() == Some("XCPU") {
+        ExitReason::CpuLimit
+    } else if exit.signal.is_some() {
+        ExitReason::Signaled
+    } else {
+        ExitReason::Exited
+    }
+}
+
+/// Mutable state of one execution's loop.
+struct Flow {
+    outbox: Outbox,
+    budget: OutputBudget,
+    splitters: [Utf8Splitter; 2],
+    seq: u64,
+    pid: u32,
+    timed_out: bool,
+}
+
+impl Flow {
+    /// Route output through the budget and the splitter into the outbox.
+    fn output(&mut self, stream: Stream, bytes: &[u8], exec: ExecId) {
+        let routed = self.budget.route(stream, bytes);
+        let splitter = &mut self.splitters[usize::from(stream == Stream::Stderr)];
+        if !routed.stream.is_empty()
+            && let Some(chunk) = splitter.push(&routed.stream)
+        {
+            self.seq += 1;
+            self.outbox
+                .push(output_line(stream, output_event(exec, self.seq, chunk)));
+        }
+        if routed.truncated_now {
+            let spill = self
+                .budget
+                .spill_paths()
+                .map(|(stdout, stderr)| SpillPaths { stdout, stderr });
+            self.outbox.push(ExecEvent::Truncated {
+                exec,
+                streamed_bytes: self.budget.streamed(),
+                spill,
+            });
+        }
+    }
+}
+
+fn output_line(stream: Stream, event: OutputEvent) -> ExecEvent {
+    if stream == Stream::Stdout {
+        ExecEvent::Stdout(event)
+    } else {
+        ExecEvent::Stderr(event)
+    }
+}
+
+/// `started`: check the digests and the attestation against the
+/// prediction, record `exec.started`, then queue the event. `Some` ends
+/// the execution.
+async fn on_started(
+    inner: &Inner,
+    job: &Job,
+    flow: &mut Flow,
+    s: &Started,
+    launch_digest: &str,
+    spawn_started: Instant,
+) -> Option<Outcome> {
+    let id = job.id;
+    let mismatch = Some(Outcome::failed(
+        ExitReason::SpawnFailed,
+        None,
+        "launch_digest_mismatch",
+        Some("launch_digest".into()),
+        "the helper or launcher ran a different request".into(),
+    ));
+    if s.launch_digest != launch_digest || s.applied.launch_digest != launch_digest {
+        return mismatch;
+    }
+    // T02 decided on the prediction: a start that gives less is
+    // killed (dropping the connection kills the process group).
+    let predicted = attest::predicted(Some(&job.caps), &job.profile, job.posture.boundary);
+    let attestation = attest::from_applied(
+        s,
+        &job.request,
+        inner.config.kernel_uid,
+        &job.posture,
+        &job.granted,
+    )
+    .filter(|actual| attest::covers(actual, &predicted));
+    let Some(attestation) = attestation else {
+        return Some(Outcome::failed(
+            ExitReason::SpawnFailed,
+            None,
+            "attestation_mismatch",
+            Some("attestation".into()),
+            "the started process has less isolation than predicted".into(),
+        ));
+    };
+    let enforcement = network_enforcement(job.request.network, &job.caps, &job.profile);
+    let limits_applied = LimitsApplied {
+        memory: if s.applied.cgroup {
+            LimitMechanism::Cgroup
+        } else if job.profile.memory_fallback == MemoryFallback::RlimitAs {
+            LimitMechanism::Rlimit
+        } else {
+            LimitMechanism::None
+        },
+        processes: if s.applied.cgroup {
+            LimitMechanism::Cgroup
+        } else {
+            LimitMechanism::Rlimit
+        },
+        cpu_seconds: job.limits.cpu_seconds,
+    };
+    let data = started_data(
+        job,
+        flow.pid,
+        &s.applied,
+        &attestation,
+        enforcement,
+        &limits_applied,
+        spawn_started.elapsed(),
+    );
+    // No process runs without its `exec.started` record.
+    let start_seq = match inner
+        .audit
+        .append(AuditEvent {
+            kind: "exec.started",
+            principal: job.principal,
+            session: job.session,
+            call: job.call,
+            summary: sanitize(&job.request.program, &job.request.args, 200),
+            data,
+        })
+        .await
+    {
+        Ok(seq) => seq,
+        Err(err) => {
+            return Some(Outcome::failed(
+                ExitReason::SpawnFailed,
+                None,
+                "storage_unavailable",
+                Some("audit".into()),
+                err.to_string(),
+            ));
+        }
+    };
+    lock(&inner.inflight).push(InflightEntry {
+        exec: id,
+        principal: job.principal,
+        session: job.session,
+        call: job.call,
+        started_at: Utc::now(),
+        pid: flow.pid,
+    });
+    inner.write_inflight();
+    flow.outbox.push(ExecEvent::Started {
+        exec: id,
+        pid: flow.pid,
+        program: s.program_resolved.clone(),
+        started_at: Utc::now(),
+        attestation,
+        network_enforcement: enforcement,
+        limits_applied,
+        audit_seq: Some(start_seq),
+    });
+    None
+}
+
+/// Handle one event of the process connection. `Some` ends the execution.
+async fn on_process_event(
+    inner: &Inner,
+    job: &Job,
+    flow: &mut Flow,
+    event: ProcessEvent,
+    launch_digest: &str,
+    spawn_started: Instant,
+) -> Option<Outcome> {
+    let id = job.id;
+    let mismatch = || {
+        Some(Outcome::failed(
+            ExitReason::SpawnFailed,
+            None,
+            "launch_digest_mismatch",
+            Some("launch_digest".into()),
+            "the helper or launcher ran a different request".into(),
+        ))
+    };
+    match event {
+        ProcessEvent::Spawned(s) => {
+            if s.launch_digest != launch_digest {
+                return mismatch();
+            }
+            flow.pid = s.pid;
+        }
+        ProcessEvent::Attached(_) => {}
+        ProcessEvent::Started(s) => {
+            return on_started(inner, job, flow, &s, launch_digest, spawn_started).await;
+        }
+        ProcessEvent::Stdout(bytes) => flow.output(Stream::Stdout, &bytes, id),
+        ProcessEvent::Stderr(bytes) => flow.output(Stream::Stderr, &bytes, id),
+        ProcessEvent::Exit(exit) => {
+            return Some(Outcome {
+                reason: exit_reason(inner, id, flow.timed_out, &exit),
+                exit_code: exit.exit_code,
+                signal: exit.signal.clone(),
+                usage: (
+                    exit.usage.cpu_user_ms,
+                    exit.usage.cpu_sys_ms,
+                    exit.usage.memory_peak_bytes,
+                ),
+                oom: exit.oom_kill,
+                leftovers: exit.leftovers_killed,
+                error: None,
+            });
+        }
+        ProcessEvent::SpawnFailed(f) => {
+            return Some(Outcome::failed(
+                ExitReason::SpawnFailed,
+                Some(i32::from(f.exit_code)),
+                "spawn_failed",
+                Some(f.step),
+                f.message,
+            ));
+        }
+        ProcessEvent::Rejected(e) => {
+            return Some(Outcome::failed(
+                ExitReason::SpawnFailed,
+                None,
+                e.code.as_str(),
+                e.rule,
+                e.message,
+            ));
+        }
+        ProcessEvent::Lost(message) => {
+            return Some(Outcome::failed(
+                ExitReason::HelperLost,
+                None,
+                "helper_lost",
+                None,
+                message,
+            ));
+        }
+    }
+    None
+}
+
+/// Spawn and supervise until the process ends, the client goes away or
+/// stops reading for `client_stall`.
+#[allow(clippy::too_many_lines)]
+async fn supervise(
+    inner: &Inner,
+    job: &Job,
+    flow: &mut Flow,
+    tx: &mpsc::Sender<ExecEvent>,
+    signals: &mut mpsc::Receiver<(Signal, SignalTarget)>,
+) -> Outcome {
+    let spawn_started = Instant::now();
+    let launch_digest = match job.request.launch_digest() {
+        Ok(digest) => digest,
+        Err(err) => {
+            return Outcome::failed(
+                ExitReason::SpawnFailed,
+                None,
+                "spawn_failed",
+                None,
+                err.to_string(),
+            );
+        }
+    };
+    let backend = inner.backend();
+    let spawned = tokio::time::timeout(
+        inner.config.spawn_timeout,
+        backend.spawn(job.request.clone()),
+    )
+    .await;
+    let mut conn = match spawned {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            return Outcome::failed(
+                if matches!(err, BackendError::Lost | BackendError::Unavailable) {
+                    ExitReason::HelperLost
+                } else {
+                    ExitReason::SpawnFailed
+                },
+                None,
+                match &err {
+                    BackendError::Rejected(m) => m.code.as_str(),
+                    BackendError::Blocked => "blocked",
+                    _ => "helper_unavailable",
+                },
+                None,
+                err.to_string(),
+            );
+        }
+        Err(_) => {
+            return Outcome::failed(
+                ExitReason::HelperLost,
+                None,
+                "helper_unavailable",
+                None,
+                "the helper did not answer the spawn".into(),
+            );
+        }
+    };
+    let wall = tokio::time::sleep(Duration::from_secs(u64::from(job.limits.wall_seconds)));
+    tokio::pin!(wall);
+    let far = Duration::from_secs(365 * 24 * 3600);
+    let grace = tokio::time::sleep(far);
+    tokio::pin!(grace);
+    let mut keepalive = tokio::time::interval(inner.config.keepalive);
+    keepalive.tick().await;
+    // Signals for the helper, sent when its connection has room.
+    let mut control: VecDeque<ProcessControl> = VecDeque::new();
+    loop {
+        let stall_at = flow.outbox.waiting_since.map_or_else(
+            || Instant::now() + far,
+            |since| since + inner.config.client_stall,
+        );
+        tokio::select! {
+            permit = tx.reserve(), if !flow.outbox.queue.is_empty() => match permit {
+                Ok(permit) => flow.outbox.sent(permit),
+                Err(_) => break client_gone(),
+            },
+            event = conn.events.recv(), if flow.outbox.queue.is_empty() => {
+                let Some(event) = event else {
+                    break Outcome::failed(ExitReason::HelperLost, None, "helper_lost", None, "connection closed".into());
+                };
+                if let Some(outcome) = on_process_event(inner, job, flow, event, &launch_digest, spawn_started).await {
+                    break outcome;
+                }
+            }
+            permit = conn.control.reserve(), if !control.is_empty() => match permit {
+                Ok(permit) => {
+                    if let Some(message) = control.pop_front() {
+                        permit.send(message);
+                    }
+                }
+                Err(_) => control.clear(),
+            },
+            Some((signal, target)) = signals.recv() => {
+                control.push_back(ProcessControl::Signal(signal, target));
+            }
+            () = &mut wall, if !flow.timed_out => {
+                flow.timed_out = true;
+                control.push_back(ProcessControl::Signal(Signal::Term, SignalTarget::Group));
+                grace.as_mut().reset(Instant::now() + inner.config.kill_grace);
+            }
+            () = &mut grace => {
+                control.push_back(ProcessControl::Signal(Signal::Kill, SignalTarget::Group));
+                grace.as_mut().reset(Instant::now() + far);
+            }
+            _ = keepalive.tick() => {
+                if flow.outbox.queue.is_empty() && flow.outbox.last_sent.elapsed() >= inner.config.keepalive {
+                    let elapsed_ms = u64::try_from(spawn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    flow.outbox.push(ExecEvent::Keepalive { exec: job.id, elapsed_ms });
+                }
+            }
+            // A client that keeps the connection but stops reading is gone
+            // for good after `client_stall` (T10-2 gives up after 120 s).
+            () = tokio::time::sleep_until(stall_at), if flow.outbox.waiting_since.is_some() => break client_gone(),
+            () = tx.closed() => break client_gone(),
+        }
+    }
+    // Dropping `conn` closes the process connection: the helper kills the
+    // process group (on_disconnect = kill) if it still runs.
+}
+
+fn client_gone() -> Outcome {
+    Outcome::failed(
+        ExitReason::ClientDisconnected,
+        None,
+        "client_disconnected",
+        None,
+        "the HTTP client went away or stopped reading".into(),
+    )
+}
+
+/// Send one event, waiting at most `client_stall`.
+async fn deliver(inner: &Inner, tx: &mpsc::Sender<ExecEvent>, event: ExecEvent) {
+    let _ = tokio::time::timeout(inner.config.client_stall, tx.send(event)).await;
+}
+
+/// The exit event, after `exec.finished` was recorded.
+async fn record_exit(
+    inner: &Inner,
+    job: &Job,
+    flow: &Flow,
+    outcome: Outcome,
+    started: Instant,
+) -> ExitEvent {
+    let id = job.id;
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut exit = ExitEvent {
         exec: id,
@@ -1120,11 +1505,11 @@ async fn drive(
         memory_peak_bytes: outcome.usage.2,
         oom_killed: outcome.oom,
         leftovers_killed: outcome.leftovers,
-        stdout_bytes: budget.stdout_bytes,
-        stderr_bytes: budget.stderr_bytes,
-        truncated: budget.truncated(),
-        spill_bytes: budget.spill_bytes,
-        spill_dropped_bytes: budget.spill_dropped_bytes,
+        stdout_bytes: flow.budget.stdout_bytes,
+        stderr_bytes: flow.budget.stderr_bytes,
+        truncated: flow.budget.truncated(),
+        spill_bytes: flow.budget.spill_bytes,
+        spill_dropped_bytes: flow.budget.spill_dropped_bytes,
         error: outcome.error,
         audit_seq: None,
     };
@@ -1138,7 +1523,7 @@ async fn drive(
             serde_json::json!({"connections": 0, "bytes": 0, "denied": 0}),
         );
     }
-    exit.audit_seq = inner
+    let finished = inner
         .audit
         .append(AuditEvent {
             kind: "exec.finished",
@@ -1152,11 +1537,70 @@ async fn drive(
             ),
             data,
         })
-        .await
-        .ok();
-    lock(&inner.inflight).retain(|e| e.exec != id);
-    inner.write_inflight();
-    let _ = send(&tx, ExecEvent::Exit(Box::new(exit))).await;
+        .await;
+    match finished {
+        Ok(seq) => {
+            exit.audit_seq = Some(seq);
+            lock(&inner.inflight).retain(|e| e.exec != id);
+            inner.write_inflight();
+        }
+        // The in-flight entry stays, so the next start settles it with an
+        // `orphaned` record instead of losing the execution.
+        Err(err) if exit.error.is_none() => {
+            exit.error = Some(ExitError {
+                code: "storage_unavailable".into(),
+                step: Some("audit".into()),
+                message: err.to_string(),
+            });
+        }
+        Err(_) => {}
+    }
+    exit
+}
+
+async fn drive(
+    inner: Arc<Inner>,
+    job: Job,
+    tx: mpsc::Sender<ExecEvent>,
+    mut signals: mpsc::Receiver<(Signal, SignalTarget)>,
+) {
+    let id = job.id;
+    let started = Instant::now();
+    let mut flow = Flow {
+        outbox: Outbox::new(),
+        budget: OutputBudget::new(
+            job.limits.output_bytes,
+            inner.config.spill_max_bytes,
+            inner.config.spill_dir.join(id.to_string()),
+        )
+        .with_group(inner.config.spill_gid),
+        splitters: [Utf8Splitter::default(), Utf8Splitter::default()],
+        seq: 0,
+        pid: 0,
+        timed_out: false,
+    };
+    flow.outbox.push(ExecEvent::Accepted {
+        exec: id,
+        profile: job.request.profile.clone(),
+        account: Account::Tool,
+        network: job.request.network,
+    });
+    let outcome = supervise(&inner, &job, &mut flow, &tx, &mut signals).await;
+    let gone = outcome.reason == ExitReason::ClientDisconnected;
+    for stream in [Stream::Stdout, Stream::Stderr] {
+        if let Some(chunk) = flow.splitters[usize::from(stream == Stream::Stderr)].finish() {
+            flow.seq += 1;
+            flow.outbox
+                .push(output_line(stream, output_event(id, flow.seq, chunk)));
+        }
+    }
+    let exit = record_exit(&inner, &job, &flow, outcome, started).await;
+    if !gone {
+        flow.outbox.push(ExecEvent::Exit(Box::new(exit)));
+        while let Some(event) = flow.outbox.queue.pop_front() {
+            deliver(&inner, &tx, event).await;
+        }
+    }
     if let Some(entry) = lock(&inner.running).get_mut(&id) {
         entry.exited = true;
         entry.control = None;
@@ -1183,48 +1627,6 @@ fn output_event(exec: ExecId, seq: u64, chunk: Chunk) -> OutputEvent {
             data_b64: Some(data_b64),
         },
     }
-}
-
-/// Route output through the budget and splitter; `false` once the client is gone.
-async fn emit(
-    tx: &mpsc::Sender<ExecEvent>,
-    budget: &mut OutputBudget,
-    splitter: &mut Utf8Splitter,
-    stream: Stream,
-    bytes: &[u8],
-    exec: ExecId,
-    seq: &mut u64,
-) -> bool {
-    let routed = budget.route(stream, bytes);
-    if !routed.stream.is_empty()
-        && let Some(chunk) = splitter.push(&routed.stream)
-    {
-        *seq += 1;
-        let event = output_event(exec, *seq, chunk);
-        let event = if stream == Stream::Stdout {
-            ExecEvent::Stdout(event)
-        } else {
-            ExecEvent::Stderr(event)
-        };
-        if !send(tx, event).await {
-            return false;
-        }
-    }
-    if routed.truncated_now {
-        let spill = budget
-            .spill_paths()
-            .map(|(stdout, stderr)| SpillPaths { stdout, stderr });
-        return send(
-            tx,
-            ExecEvent::Truncated {
-                exec,
-                streamed_bytes: budget.streamed(),
-                spill,
-            },
-        )
-        .await;
-    }
-    true
 }
 
 fn started_data(
