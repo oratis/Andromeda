@@ -228,6 +228,7 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 
 | # | 条件 | 归类 | 可靠度 |
 |---|---|---|---|
+| M0 | 挂载点含非 UTF-8 字节 | `Personal`（无法隐藏） | 中 |
 | M1 | 挂载点等于或位于部署配置 `[posture] personal_mounts` 中某项之下 | `Personal`（声明） | 高 |
 | M2 | 文件系统类型属于共享目录类：`virtiofs`、`9p`、`vboxsf`、`vmhgfs`、`fuse.vmhgfs-fuse`、`prl_fs`、`fakeowner`、`fuse.grpcfuse`、`fuse.sshfs`、`nfs`、`nfs4`、`cifs`、`smb3` | `Personal`（共享目录） | 高 |
 | M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL） | `Personal`（宿主家目录绑定） | 高 |
@@ -239,8 +240,9 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 - M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：宿主 `/home` 是独立分区时 root 字段是 `/alice/code`，M3 漏判，会落到 M6（中）。最可靠的方式始终是在部署配置里声明。
-- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项不可被覆盖。
-- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件或超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表：空表等于断言“没有个人数据”，而读不到只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知；挂载点原样保留字节、不做替换，`root` 等其余字段只用于匹配与展示，非 UTF-8 处显示为替换字符。这样的挂载点进入报告后按 §4.8 处理（不以替换过字符的路径发布姿态）。
+- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项与 M0 不可被覆盖。
+- M0 是失败关闭：报告里的路径用 U+FFFD 替换了非法字节，与真实路径对不上，按这个路径既证明不了无害，也隐藏不了它。所以不论文件系统类型，一律按个人数据处理、不可用 `not_personal` 放宽，并让姿态拿不到 `PersonalDataHidden`（§4.5）。
+- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件或超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表：空表等于断言“没有个人数据”，而读不到只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知，也不会让采集失败：解析时挂载点保留原字节，归类为 M0；`MountFinding.mount_point` 把非法字节显示为 U+FFFD（`root` 等其余字段同样），报告因此总能序列化；每个这样的挂载点记一条 `notes`，写明它不是 UTF-8、按无法隐藏的个人数据处理。
 
 ### 4.4 边界裁决
 
@@ -357,7 +359,7 @@ assume_boundary = ""       # "" | "container" | "vm"
 | 宿主通道推送共享目录变化 | T14 | `host_shares_changed` |
 | LISA 重启（`harness_attestation` 可能变化） | T04 | `harness_restarted` |
 
-流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。若本机挂载路径含非 UTF-8 字节，T01 返回 JSON 编码错误；T07 报告本次采集失败，调用方不得以替换过字符的路径发布姿态或签发信封。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
+流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。挂载点含非 UTF-8 字节时采集照常完成：报告与姿态里该路径的非法字节显示为 U+FFFD，它按 M0 归为个人数据（§4.3.5），姿态不含 `PersonalDataHidden`（§4.5），于是 `personal_data_unhidden` 成立、L2 不满足。替换过字符的路径只是给人看的标签，不能当作要隐藏的路径：T06 若照它设 `hidden_paths`，隐藏的是一个不存在的路径，真实挂载仍可见（待与 T06 对齐：不存在的隐藏路径不能算隐藏成功）。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
 
 1. 原子替换 `Arc<Posture>`，写 `posture.determined`；
 2. T03：既有信封的 `posture_digest` 不再等于当前值，T02 第 0 步对它们给出 `envelope_stale`；T03 在下次载入会话时按新姿态与新模板重签（`kind` 变化时模板也会变，授权可能变窄）；
@@ -624,7 +626,7 @@ memory_limit_bytes = 6442450944
 
 | 类别 | 内容 |
 |---|---|
-| 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M1–M7 逐行；覆盖的方向判定 |
+| 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M0–M7 逐行；覆盖的方向判定 |
 | 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载 |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
@@ -641,7 +643,7 @@ memory_limit_bytes = 6442450944
 | T07-3 | 边界信号与裁决 | T07-1 | M1 | 2 人日 |
 | T07-4 | cgroup v2 / v1 限额 | T07-1 | M1 | 2 人日 |
 | T07-5 | 内核特性（Landlock ABI、seccomp 状态、userns、kvm、yama） | T07-1 | M1 | 1 人日 |
-| T07-6 | 挂载归类 M1–M7 | T07-1 | M1 | 1.5 人日 |
+| T07-6 | 挂载归类 M0–M7 | T07-1 | M1 | 1.5 人日 |
 | T07-7 | `determine`、`DegradedReason` 注册表与锁定测试 | T07-3 至 T07-6、T06-13 | M1 | 2 人日 |
 | T07-8 | 覆盖：部署配置与 `harness.toml` `[posture]`；方向判定交给 T08 | T07-7、T08-2 | M1（Ring 0）、M2（Ring 1） | 1 人日 |
 | T07-9 | 重新评估循环、挂载表监听、`posture.determined`、通知 T03 与 T06 | T07-7、T04-4 | M1 | 2 人日 |
