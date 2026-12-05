@@ -448,6 +448,8 @@ Kubernetes 的要点：`terminationGracePeriodSeconds: 45`；`runAsUser: 0`（`a
 | Rust 交叉编译（`FROM --platform=$BUILDPLATFORM`）+ 模拟器只跑 apt 与 npm | 退路：arm64 托管 runner 不可用时启用 |
 
 GitHub 托管的 `ubuntu-24.04-arm` runner 对本仓库是否可用、是否计费，**待核实**（T17 §9）。
+可用性已有一次证据：`m0-footprint.yml` 在该 runner 上跑过 arm64 测量（`budgets.toml` 里 `source = "hosted"` 的 arm64 校准记录）；费用仍待核实。
+`images.yml`（T17-5）因此按原生 runner 构建两个架构，没有启用交叉编译退路。
 
 ```text
 images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|arm64
@@ -460,7 +462,7 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
 时打印推送后的 digest。合并：`docker buildx imagetools create -t ghcr.io/oratis/andromeda:<tag>-cli <amd64 digest> <arm64 digest>`。
 
 **现状（T12-2）**：[`build.sh`](../../../images/linux/build.sh) 支持 `--target cli|measure-lisa`、`--arch`、`--tag`（默认 `andromeda:<target>-<arch>`）、
-`--output load|oci:<file>|tar:<file>`、`--dry-run`（逐行打印将要执行的命令，供测试用）与 `-- <buildx 参数>`；`push-digest` 与 `--cache` 归 T12-4。
+`--output load|oci:<file>|tar:<file>`、`--dry-run`（逐行打印将要执行的命令，供测试用）与 `-- <buildx 参数>`；`push-digest` 与 `--cache` 见下文 T12-4。
 与上文的出入：`ANDROMEDA_VERSION` 用 `python3` 的 `tomllib` 读根 `Cargo.toml` 的 `[workspace.package] version`（每个 crate 都继承它，
 即 `cargo metadata` 会报告的值），构建机因此不需要 Rust 工具链；工作树有未提交的改动时 `GIT_SHA` 带 `-dirty` 后缀，
 `git diff HEAD` 的哈希也计入 `BUILD_ID`，避免同一提交、不同内容得到相同的 id。`BUILD_ID` 的输入是：提交、上述差异哈希、profile（即目标名）、架构、
@@ -469,6 +471,21 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
 
 **缓存与安全更新**：沿用 `payload-cache-key.sh` 的教训（永不失效的缓存会冻结安全更新）。apt 层位于 `DEBIAN_SNAPSHOT` 之后，
 快照日期每周推进，缓存随之整体失效，不需要另做周戳。Node 与 LISA 层只随 `lisa.lock.toml` 变化。
+
+**现状（T12-4）**：
+
+- `--output push-digest:<仓库>` 按 digest 推送、不打标签，用的是 `type=image,name=<仓库>,push-by-digest=true,name-canonical=true,push=true`。
+  它与 `--tag` 互斥，并且必须同时给 `--digest-file <文件>`。buildx 的构建元数据写到 `<文件>.buildx.json`；`build.sh` 从中取出
+  `containerimage.digest`，确认是 `sha256:` 加 64 位十六进制后写入 `<文件>`，并打印 `ANDROMEDA_IMAGE_DIGEST target=… arch=… ref=<仓库>@sha256:…`。
+  合并步骤（T17 §4.8.2 的 `merge`）读取两个架构的 digest 文件。仓库名只接受小写、不带标签或 digest 的形式。
+- `--cache registry` 从 `ghcr.io/oratis/andromeda-cache:<arch>-<target>` 导入层缓存，默认只读。加上 `--cache-write` 才写回，
+  参数是 `mode=max,ignore-error=true`：导出失败不会让已经成功的构建失败。`--cache local:<目录>` 的用法相同，供本地使用。
+  默认是 `none`；`--cache-write` 不能与 `none` 同用。
+- 选 `mode=max`，是为了缓存不进入最终镜像的阶段，即 `cargo-auditable` 的安装与 LISA 的构建。`--mount=type=cache` 挂载的
+  cargo registry 与 target 不随 registry 缓存导出，所以 CI 上任何 crate 改动都会让 workspace 从头编译。
+- CI 用 `docker-container` 驱动的 builder（`docker buildx create --use`）做缓存导入导出与 `push-digest`。默认的 `docker` 驱动只有在启用 containerd 镜像存储时才支持 registry 与 local 缓存。
+- 请求的架构与 Docker 引擎的架构不同时（例如在 arm64 的 Mac 上构建 amd64），`build.sh` 照常构建，但会在 stderr 提示这是模拟构建，CI 在各自的原生 runner 上构建。
+- 新选项都由 [`test_linux_image.py`](../../../tests/ci/test_linux_image.py) 经 `--dry-run` 检查。digest 的读取与写入用一个替身 `docker` 检查，不需要 Docker。
 
 ### 4.8 体积与层预算
 
