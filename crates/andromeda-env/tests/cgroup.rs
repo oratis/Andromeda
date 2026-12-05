@@ -320,6 +320,83 @@ fn cgroup_v1_quotas_apply_from_any_level_and_hybrid() {
 }
 
 #[test]
+fn hybrid_reads_each_controller_where_it_is_listed() {
+    // A v2 container on a host that also mounts a v1 hierarchy for a VPN
+    // (net_cls) or for old containers (name=systemd): the v1 line makes
+    // the layout hybrid, but memory and CPU are limited in v2.
+    for line in ["5:net_cls,net_prio:/", "1:name=systemd:/"] {
+        let tree = host()
+            .file("/proc/self/cgroup", &format!("{line}\n0::/\n"))
+            .file("/proc/self/mountinfo", CGROUP2_MOUNT)
+            .file("/sys/fs/cgroup/memory.max", "2147483648\n")
+            .file("/sys/fs/cgroup/cpu.max", "150000 100000\n")
+            .file("/sys/fs/cgroup/cpuset.cpus.effective", "0-3\n");
+        let (r, notes) = probe(&tree, 1);
+        assert_eq!(r.cgroup.version, CgroupVersion::Hybrid, "{line}");
+        assert_eq!(
+            (r.memory_limit_bytes, r.memory_source),
+            (Some(2 * GIB), LimitSource::CgroupV2),
+            "{line}"
+        );
+        assert_eq!(
+            (r.cpu_limit_millis, r.cpu_source),
+            (Some(1500), LimitSource::CgroupV2),
+            "{line}"
+        );
+        assert_eq!(r.cgroup.path.as_deref(), Some("/"), "{line}");
+        assert_eq!(notes, Vec::<String>::new(), "{line}");
+    }
+
+    // Memory in v1, CPU in v2: each from its own hierarchy.
+    let mixed = host()
+        .file("/proc/self/cgroup", "4:memory:/docker/abc\n0::/\n")
+        .file(
+            "/proc/self/mountinfo",
+            "\
+            44 43 0:36 /docker/abc /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
+            45 43 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n",
+        )
+        .file(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "1073741824\n",
+        )
+        .file("/sys/fs/cgroup/unified/cpu.max", "100000 100000\n");
+    let (r, _) = probe(&mixed, 1);
+    assert_eq!(
+        (r.memory_limit_bytes, r.memory_source),
+        (Some(GIB), LimitSource::CgroupV1)
+    );
+    assert_eq!(
+        (r.cpu_limit_millis, r.cpu_source),
+        (Some(1000), LimitSource::CgroupV2)
+    );
+
+    // systemd's hybrid mode lists every controller in v1; the unified
+    // hierarchy is not read, even where it holds a value.
+    let systemd = host()
+        .file(
+            "/proc/self/cgroup",
+            "12:cpuset:/\n11:memory:/\n10:cpu,cpuacct:/\n1:name=systemd:/\n0::/\n",
+        )
+        .file(
+            "/proc/self/mountinfo",
+            "\
+            40 25 0:30 / /sys/fs/cgroup/cpuset rw - cgroup cgroup rw,cpuset\n\
+            41 25 0:31 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
+            42 25 0:32 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n\
+            43 25 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n",
+        )
+        .dir("/sys/fs/cgroup/memory")
+        .dir("/sys/fs/cgroup/cpu,cpuacct")
+        .file("/sys/fs/cgroup/unified/memory.max", "1073741824\n")
+        .file("/sys/fs/cgroup/unified/cpu.max", "100000 100000\n");
+    let (r, _) = probe(&systemd, 8);
+    assert_eq!(r.memory_source, LimitSource::Meminfo);
+    assert_eq!(r.cpu_source, LimitSource::OnlineCpus);
+    assert!(r.cgroup.chain.iter().all(|l| !l.path.contains("unified")));
+}
+
+#[test]
 fn invalid_cfs_values_are_unknown_with_a_note() {
     for (quota, period) in [
         ("150000", Some("0")),

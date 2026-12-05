@@ -273,27 +273,30 @@ fn level_value<T>(
 
 struct CgroupLimits {
     finding: CgroupFinding,
-    source: LimitSource,
     memory: Bound<u64>,
+    memory_source: LimitSource,
     cpu_millis: Bound<u32>,
+    cpu_source: LimitSource,
     cpus: Bound<u32>,
 }
 
 impl CgroupLimits {
     fn new(version: CgroupVersion, path: Option<String>) -> Self {
+        let source = match version {
+            CgroupVersion::V2 => LimitSource::CgroupV2,
+            CgroupVersion::V1 | CgroupVersion::Hybrid => LimitSource::CgroupV1,
+            CgroupVersion::None => LimitSource::Unknown,
+        };
         Self {
             finding: CgroupFinding {
                 version,
                 path,
                 chain: Vec::new(),
             },
-            source: match version {
-                CgroupVersion::V2 => LimitSource::CgroupV2,
-                CgroupVersion::V1 | CgroupVersion::Hybrid => LimitSource::CgroupV1,
-                CgroupVersion::None => LimitSource::Unknown,
-            },
             memory: Bound::Unlimited,
+            memory_source: source,
             cpu_millis: Bound::Unlimited,
+            cpu_source: source,
             cpus: Bound::Unlimited,
         }
     }
@@ -343,11 +346,13 @@ fn cpuset_level(
 
 /// cgroup v2: walk from this process's cgroup up to the mount, taking the
 /// smallest `memory.max` and `cpu.max`, and the nearest
-/// `cpuset.cpus.effective`.
+/// `cpuset.cpus.effective`. `unknown` names what a failure to locate the
+/// cgroup leaves unknown, for the note.
 fn read_v2(
     fs: &dyn HostFs,
     path: &str,
     table: &[MountEntry],
+    unknown: &str,
     notes: &mut Vec<String>,
 ) -> CgroupLimits {
     let mut limits = CgroupLimits::new(CgroupVersion::V2, Some(path.to_owned()));
@@ -355,9 +360,7 @@ fn read_v2(
     let levels = match locate(fs, &mounts, path) {
         Ok(levels) => levels,
         Err(why) => {
-            notes.push(format!(
-                "cgroup v2: {why}; the CPU and memory limits are unknown"
-            ));
+            notes.push(format!("cgroup v2: {why}; {unknown}"));
             return limits.unknown();
         }
     };
@@ -563,9 +566,64 @@ fn cgroup_limits(fs: &dyn HostFs, notes: &mut Vec<String>) -> CgroupLimits {
         }
     };
     match (version, unified) {
-        (CgroupVersion::V2, Some(path)) => read_v2(fs, &path, &table, notes),
+        (CgroupVersion::V2, Some(path)) => read_v2(
+            fs,
+            &path,
+            &table,
+            "the CPU and memory limits are unknown",
+            notes,
+        ),
+        (CgroupVersion::Hybrid, Some(path)) => read_hybrid(fs, &path, &legacy, &table, notes),
         _ => read_v1(fs, version, &legacy, &table, notes),
     }
+}
+
+/// A hybrid layout: each controller is read from the v1 hierarchy that
+/// lists it, and from the v2 path otherwise. `/proc/self/cgroup` lists every
+/// v1 hierarchy mounted on the host, so a v2 container on a host that also
+/// mounts `name=systemd` (for old containers) or `net_cls` (for a VPN) has
+/// v1 lines, none of them for memory or CPU; its limits are in v2. Under
+/// systemd's own hybrid mode every controller is listed in v1, and v2 is
+/// not read.
+fn read_hybrid(
+    fs: &dyn HostFs,
+    unified: &str,
+    legacy: &[(String, String)],
+    table: &[MountEntry],
+    notes: &mut Vec<String>,
+) -> CgroupLimits {
+    let listed = |controller: &str| {
+        legacy
+            .iter()
+            .any(|(c, _)| c.split(',').any(|x| x == controller))
+    };
+    let mut limits = read_v1(fs, CgroupVersion::Hybrid, legacy, table, notes);
+    if listed("memory") && listed("cpu") && listed("cpuset") {
+        return limits;
+    }
+    let v2 = read_v2(
+        fs,
+        unified,
+        table,
+        "the limits of the controllers no v1 hierarchy lists are unknown",
+        notes,
+    );
+    if !listed("memory") {
+        limits.memory = v2.memory;
+        limits.memory_source = v2.memory_source;
+    }
+    if !listed("cpu") {
+        limits.cpu_millis = v2.cpu_millis;
+        limits.cpu_source = v2.cpu_source;
+    }
+    if !listed("cpuset") {
+        limits.cpus = v2.cpus;
+    }
+    if limits.finding.path.is_none() {
+        limits.finding.path = v2.finding.path;
+    }
+    limits.finding.chain.extend(v2.finding.chain);
+    limits
 }
 
 /// `MemTotal` of `/proc/meminfo` in bytes; a failure is noted.
@@ -622,7 +680,7 @@ pub fn resources(fs: &dyn HostFs, sys: &dyn SysQuery, notes: &mut Vec<String>) -
     let cgroup = cgroup_limits(fs, notes);
     let total = mem_total(fs, notes);
     let (memory_limit, memory_source) = tightest(&[
-        (cgroup.memory, cgroup.source),
+        (cgroup.memory, cgroup.memory_source),
         (Bound::from_option(total), LimitSource::Meminfo),
     ]);
     if memory_source == LimitSource::Meminfo {
@@ -633,7 +691,7 @@ pub fn resources(fs: &dyn HostFs, sys: &dyn SysQuery, notes: &mut Vec<String>) -
     }
     let online = online_cpus(fs, notes);
     let (cpu_limit, cpu_source) = tightest(&[
-        (cgroup.cpu_millis, cgroup.source),
+        (cgroup.cpu_millis, cgroup.cpu_source),
         (
             cgroup.cpus.map(|n| n.saturating_mul(1000)),
             LimitSource::Cpuset,
