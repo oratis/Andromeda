@@ -428,7 +428,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 另读取（只用来脱敏，T09-2 评审后补记）：四个网关令牌变量（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`LISA_API_KEY`）与 `LISA_WEB_TOKEN`（T11 §4.2.3）。
 由 `andromeda mcp serve`（T10-10）读进 `Config.tokens`；列表为空时 Web 令牌不会被脱敏，所以 T10-10 负责并有测试锁定。
 同样由 T10-10 负责的 `ControlApi` 适配器（复用 T10 的 UDS 客户端）只能把 `ClientError::is_unreachable()`（什么都没发出去）映射成 `andromedad_unreachable`；
-`EmptyResponse`（请求可能已经发出）不能映射成它，否则执行类请求会被重试。
+`EmptyResponse`（请求可能已经发出）不能映射成它，否则执行类请求会被重试。现状（T10-10）：两项均已在 `crates/andromeda-cli/src/mcp.rs` 实现，测试 `only_failures_before_sending_are_unreachable`、`the_token_list_comes_from_the_five_variables` 锁定。
 
 ## 6. 测试计划
 

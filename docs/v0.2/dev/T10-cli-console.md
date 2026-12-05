@@ -494,6 +494,12 @@ andromeda mcp serve                                             # stdio 上的 M
 
 `mcp serve` 只做一件事：调用 T09 提供的阻塞式入口，把 stdin/stdout 交给它。日志走 stderr。
 
+现状（T10-10，[`mcp.rs`](../../../crates/andromeda-cli/src/mcp.rs)）：`andromeda mcp serve` 调用 `andromeda_mcp::serve(stdin, stdout, Config, api)`，进程在 stdin 关闭后以 0 退出，stdout 只有协议消息。
+`api` 是 T10 UNIX socket 客户端的适配器（`--socket` → `ANDROMEDA_SOCKET` → 缺省路径）。错误映射：`ClientError::is_unreachable()`（socket 不存在、没人监听、连接超时）→ `andromedad_unreachable`，
+这是服务器唯一会重试的码；`EmptyResponse`、传输中断、响应不可解析都不带码（请求可能已经送到，不能重试）；版本不符 → `api_version_mismatch`；读超时 → `timeout_local`；
+非 2xx 保留守护进程的状态码、错误码、说明与 `details`。`Config.tokens` 取本进程的四个网关令牌变量与 `LISA_WEB_TOKEN`（≥ 16 字节），`Config.session` 取非空的 `ANDROMEDA_SESSION`。
+工具列表目前为空，随 T09-3 至 T09-5 加入。
+
 #### 4.6.9 `state export` 与 `state import`
 
 ```text

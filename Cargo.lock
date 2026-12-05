@@ -27,6 +27,7 @@ dependencies = [
  "andromeda-core",
  "andromeda-daemon",
  "andromeda-env",
+ "andromeda-mcp",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
