@@ -213,6 +213,8 @@ pub fn classify(entries: &[MountEntry], ctx: &MountContext) -> Vec<MountFinding>
 /// an empty list would claim there is no personal data. The table is read
 /// as bytes, so a mount point that is not UTF-8 does not make it unknown:
 /// it is noted and classified as personal data that cannot be hidden (M0).
+/// A declared personal path with no mount at or under it is noted too; it
+/// stays personal data (see [`personal_mounts`]).
 pub fn mounts(
     fs: &dyn HostFs,
     ctx: &MountContext,
@@ -231,6 +233,14 @@ pub fn mounts(
                     entry.mount_point.to_string_lossy()
                 ));
             }
+            for declared in &ctx.declared_personal {
+                if !entries.iter().any(|e| e.mount_point.starts_with(declared)) {
+                    notes.push(format!(
+                        "declared personal path {} has no mount at or under it; it counts as personal data as declared",
+                        declared.display()
+                    ));
+                }
+            }
             Some(classify(&entries, ctx))
         }
         Err(err) => {
@@ -244,9 +254,16 @@ pub fn mounts(
 
 /// The posture's `personal_mounts`: every mount classified as personal,
 /// minus the waivable ones (see [`waivable`]) under a Ring 1
-/// `not_personal` entry. Sorted and deduplicated.
+/// `not_personal` entry, plus every declared path. Declared paths count
+/// whatever the mount layout, the waivers or whether the mount table is
+/// known (`findings` empty); M0 mounts cannot be waived. Sorted and
+/// deduplicated.
 #[must_use]
-pub fn personal_mounts(findings: &[MountFinding], not_personal: &[PathBuf]) -> Vec<PathBuf> {
+pub fn personal_mounts(
+    findings: &[MountFinding],
+    declared: &[PathBuf],
+    not_personal: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = findings
         .iter()
         .filter(|f| f.class == MountClass::Personal)
@@ -254,6 +271,7 @@ pub fn personal_mounts(findings: &[MountFinding], not_personal: &[PathBuf]) -> V
             !waivable(&f.rule) || !not_personal.iter().any(|w| f.mount_point.starts_with(w))
         })
         .map(|f| f.mount_point.clone())
+        .chain(declared.iter().cloned())
         .collect();
     out.sort();
     out.dedup();

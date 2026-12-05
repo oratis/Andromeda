@@ -153,7 +153,7 @@ fn only_detected_rules_can_be_waived() {
         finding("/mnt/host/Music", SHARED_FS_RULE),
     ];
     assert_eq!(
-        personal_mounts(&findings, &paths(&["/mnt/host"])),
+        personal_mounts(&findings, &[], &paths(&["/mnt/host"])),
         [PathBuf::from("/mnt/host/Projects")]
     );
 }
@@ -206,21 +206,75 @@ fn personal_mounts_honour_waivers_except_for_declarations() {
         ],
         &c,
     );
+    let declared = paths(&["/srv/photos"]);
     assert_eq!(
-        personal_mounts(&findings, &[]),
-        [
-            PathBuf::from("/data"),
-            "/mnt/host/Projects".into(),
-            "/srv/photos".into()
-        ]
+        personal_mounts(&findings, &declared, &[]),
+        paths(&["/data", "/mnt/host/Projects", "/srv/photos"])
     );
     // not_personal removes detected mounts but never a declared one.
     assert_eq!(
         personal_mounts(
             &findings,
-            &["/data".into(), "/srv".into(), "/mnt/host".into()]
+            &declared,
+            &paths(&["/data", "/srv", "/mnt/host"])
         ),
-        [PathBuf::from("/srv/photos")]
+        paths(&["/srv/photos"])
+    );
+}
+
+#[test]
+fn declared_paths_are_personal_whatever_the_mounts() {
+    let declared = paths(&["/data/personal"]);
+    // Inside a bind of unknown origin that a Ring 1 waiver covers: the
+    // mount goes, the declared path stays.
+    let findings = classify(
+        &[
+            entry("/", "/", "overlay"),
+            entry("/data", "/srv/data", "ext4"),
+        ],
+        &ctx(&["/data/personal"]),
+    );
+    assert_eq!(findings[1].rule, UNKNOWN_BIND_RULE);
+    assert_eq!(
+        personal_mounts(&findings, &declared, &paths(&["/data"])),
+        declared
+    );
+    assert_eq!(
+        personal_mounts(&findings, &declared, &paths(&["/"])),
+        declared
+    );
+    // Inside the container's root filesystem, no waiver.
+    let root_only = classify(&[entry("/", "/", "overlay")], &ctx(&["/data/personal"]));
+    assert_eq!(personal_mounts(&root_only, &declared, &[]), declared);
+    // The mount table unknown: no findings, the declaration still counts.
+    assert_eq!(personal_mounts(&[], &declared, &paths(&["/"])), declared);
+    // Sorted and deduplicated with the mounts.
+    let both = classify(
+        &[entry("/data/personal", "/srv/p", "ext4")],
+        &ctx(&["/data/personal"]),
+    );
+    assert_eq!(
+        personal_mounts(&both, &paths(&["/data/personal", "/a"]), &[]),
+        paths(&["/a", "/data/personal"])
+    );
+}
+
+#[test]
+fn a_declared_path_without_a_mount_is_noted() {
+    let tree = Tree::new().file(
+        "/proc/self/mountinfo",
+        "36 35 0:30 / / rw - overlay overlay rw\n\
+         40 36 8:1 /srv/data /data rw - ext4 /dev/sda1 rw\n\
+         41 36 8:1 / /srv/photos/2024 rw - ext4 /dev/sdb1 rw\n",
+    );
+    let c = ctx(&["/data/personal", "/srv/photos"]);
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &c, &mut notes).expect("the table is known");
+    assert_eq!(found[2].rule, DECLARED_RULE);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("declared personal path /data/personal has no mount"),
+        "{notes:?}"
     );
 }
 
@@ -242,7 +296,10 @@ fn a_large_mount_table_is_read_to_the_end() {
     let tree = Tree::new().file("/proc/self/mountinfo", &padded_table(3 << 20));
     let mut notes = Vec::new();
     let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is readable");
-    assert_eq!(personal_mounts(&found, &[]), [PathBuf::from("/workspace")]);
+    assert_eq!(
+        personal_mounts(&found, &[], &[]),
+        [PathBuf::from("/workspace")]
+    );
     assert_eq!(notes, Vec::<String>::new());
 }
 
@@ -295,14 +352,11 @@ fn a_mount_point_that_is_not_utf8_is_known_personal_and_noted() {
     assert!(unhideable(odd));
     assert!(!unhideable(&found[2]));
     // It cannot be waived; the host home bind next to it is still personal.
-    let waived = personal_mounts(&found, &[PathBuf::from("/media"), "/workspace".into()]);
+    let waived = personal_mounts(&found, &[], &paths(&["/media", "/workspace"]));
     assert_eq!(waived, [PathBuf::from("/media/alice/caf\u{fffd}")]);
     assert_eq!(
-        personal_mounts(&found, &[]),
-        [
-            PathBuf::from("/media/alice/caf\u{fffd}"),
-            PathBuf::from("/workspace")
-        ]
+        personal_mounts(&found, &[], &[]),
+        paths(&["/media/alice/caf\u{fffd}", "/workspace"])
     );
     // The report stays serializable.
     assert!(serde_json::to_string(&found).is_ok());
