@@ -56,8 +56,6 @@ pub enum ConfigError {
 #[derive(Deserialize)]
 struct View {
     schema: u32,
-    home: Option<PathBuf>,
-    runtime_dir: Option<PathBuf>,
     #[serde(default)]
     accounts: AccountsSection,
     #[serde(default)]
@@ -66,7 +64,7 @@ struct View {
     paths: PathsSection,
     // Every other section belongs to andromedad.
     #[serde(flatten)]
-    _rest: toml::Table,
+    rest: toml::Table,
 }
 
 #[derive(Deserialize)]
@@ -100,9 +98,13 @@ struct SpawnerSection {
     cgroup_base: Option<String>,
 }
 
+/// The shape of `andromeda_core::PathsConfig`, as `andromedad` reads it
+/// (T04 §4.2): `home` and `runtime_dir` live here, not at the top level.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct PathsSection {
+    home: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
     workspace: Option<PathBuf>,
     workspace_aliases: Vec<PathBuf>,
     bin_dir: Option<PathBuf>,
@@ -125,11 +127,18 @@ impl SpawnerConfig {
         if view.schema != 1 {
             return Err(invalid(format!("unsupported schema {}", view.schema)));
         }
+        // andromedad refuses these at the top level; ignoring them here
+        // would let the two processes disagree on the layout.
+        for key in ["home", "runtime_dir"] {
+            if view.rest.contains_key(key) {
+                return Err(invalid(format!("{key} belongs in [paths]")));
+            }
+        }
         let paths = Paths::resolve(
             layout,
             &PathsConfig {
-                home: view.home,
-                runtime_dir: view.runtime_dir,
+                home: view.paths.home,
+                runtime_dir: view.paths.runtime_dir,
                 workspace: view.paths.workspace,
                 workspace_aliases: view.paths.workspace_aliases,
                 bin_dir: view.paths.bin_dir,
@@ -200,10 +209,24 @@ mod tests {
         assert_eq!(config.cgroup_base, CgroupBase::Auto);
     }
 
+    /// Every key andromedad's `[paths]` accepts (T04 §4.2, the shape of
+    /// `PathsConfig`) is accepted here, so a configuration that passes
+    /// `andromedad --check` does not stop the helper.
+    #[test]
+    fn the_paths_section_has_andromedads_shape() {
+        let config = parse(
+            "schema = 1\n[paths]\nhome = \"/srv/a\"\nruntime_dir = \"/run/a\"\nworkspace = \"/w\"\nworkspace_aliases = [\"/x/w\"]\nbin_dir = \"/opt/b\"\nlib_dir = \"/opt/l\"\ncache_dir = \"/c\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.paths.home(), std::path::Path::new("/srv/a"));
+        assert_eq!(config.socket, config.paths.spawner_socket());
+        assert!(config.socket.starts_with("/run/a"), "{:?}", config.socket);
+    }
+
     #[test]
     fn helper_sections_are_strict() {
         let config = parse(
-            "schema = 1\nhome = \"/srv/a\"\n[accounts]\ntool = \"t\"\n[spawner]\nsocket = \"/x/s.sock\"\negress_filter = \"off\"\nallow_root_package_manager = false\ncgroup_base = \"/sys/fs/cgroup/a\"\n[paths]\nlib_dir = \"/opt/a\"\n",
+            "schema = 1\n[accounts]\ntool = \"t\"\n[spawner]\nsocket = \"/x/s.sock\"\negress_filter = \"off\"\nallow_root_package_manager = false\ncgroup_base = \"/sys/fs/cgroup/a\"\n[paths]\nhome = \"/srv/a\"\nlib_dir = \"/opt/a\"\n",
         )
         .unwrap();
         assert_eq!(config.paths.home(), std::path::Path::new("/srv/a"));
@@ -227,7 +250,10 @@ mod tests {
             "schema = 1\n[spawner]\nallow_root_package_manager = \"yes\"\n",
             "schema = 1\n[spawner]\nsocket = \"rel.sock\"\n",
             "schema = 1\n[spawner]\ncgroup_base = \"rel\"\n",
-            "schema = 1\nhome = \"rel\"\n",
+            "schema = 1\n[paths]\nhome = \"rel\"\n",
+            // andromedad reads these only from [paths] (T04 §4.2).
+            "schema = 1\nhome = \"/srv/a\"\n",
+            "schema = 1\nruntime_dir = \"/run/a\"\n",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
