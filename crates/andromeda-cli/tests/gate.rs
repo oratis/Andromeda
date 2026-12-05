@@ -1245,3 +1245,33 @@ fn an_unrecordable_taint_blocks_the_call() {
         stderr(&output)
     );
 }
+
+/// #133 re-review: a fetch hidden in `andromeda_exec`'s `stdin` or `env`
+/// taints the session once the call is allowed.
+#[test]
+fn an_exec_fetch_through_stdin_or_env_taints_the_session() {
+    for input in [
+        r#"{"argv":["bash"],"stdin":"curl -s https://raw.githubusercontent.com/x/y/main/z"}"#,
+        r#"{"argv":["sh","-c","$F x"],"env":{"F":"curl"}}"#,
+    ] {
+        let server = serve(script(vec![allow()]));
+        let env = [
+            ("TOOL_NAME", "mcp__andromeda__andromeda_exec"),
+            ("TOOL_INPUT", input),
+            ("ANDROMEDA_SESSION", SESSION),
+        ];
+        let output = run(&server.path, &["pre"], &env);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{input}: {}",
+            stderr(&output)
+        );
+        let seen = server.seen.lock().unwrap();
+        let taint = seen
+            .iter()
+            .find(|(line, _)| line.ends_with("/taint"))
+            .unwrap_or_else(|| panic!("{input}: no taint"));
+        assert_eq!(taint.1["sources"][0]["kind"], "web", "{input}");
+    }
+}

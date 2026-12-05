@@ -66,7 +66,8 @@ pub(crate) fn warden_tainted(lisa_home: &Path, session_id: Option<&str>) -> bool
 pub(crate) fn hook_source(tool: &str, input: &Value) -> Option<Source> {
     if let Some(rest) = tool.strip_prefix("mcp__andromeda__") {
         if rest == "andromeda_exec" {
-            return exec_words(input).and_then(|words| network_command(&words));
+            let networked = input.get("network").and_then(Value::as_str) != Some("none");
+            return exec_words(input).and_then(|words| network_command(&words, networked));
         }
         // Generation tools reach LISA as `mcp__andromeda__<name>` without
         // the `andromeda_` prefix; Warden trusts the whole server, so the
@@ -89,7 +90,7 @@ pub(crate) fn hook_source(tool: &str, input: &Value) -> Option<Source> {
         "" => None,
         "bash_network" => {
             let command = input.get("command").and_then(Value::as_str)?;
-            network_command(&[command.to_owned()])
+            network_command(&[command.to_owned()], true)
         }
         "web" => Some((TaintKind::Web, reference_of(tool, input))),
         "repository" => Some((TaintKind::Repository, reference_of(tool, input))),
@@ -99,16 +100,53 @@ pub(crate) fn hook_source(tool: &str, input: &Value) -> Option<Source> {
     }
 }
 
+/// Every text `andromeda_exec` can turn into a command: `argv` or
+/// `command`, and also `stdin` (`{"argv":["bash"],"stdin":"curl …"}`) and
+/// the values of `env` (`{"argv":["sh","-c","$F x"],"env":{"F":"curl"}}`).
+/// Warden trusts the whole `andromeda` server, so for this tool the gate is
+/// the only source of taint (T11 §4.10).
 fn exec_words(input: &Value) -> Option<Vec<String>> {
-    if let Some(argv) = input.get("argv").and_then(Value::as_array) {
-        return argv
-            .iter()
+    let mut words: Vec<String> = if let Some(argv) = input.get("argv").and_then(Value::as_array) {
+        argv.iter()
             .map(|item| item.as_str().map(str::to_owned))
-            .collect();
+            .collect::<Option<_>>()?
+    } else {
+        let command = input.get("command").and_then(Value::as_str)?;
+        simple_argv(command).unwrap_or_else(|| vec![command.to_owned()])
+    };
+    if let Some(stdin) = input.get("stdin").and_then(Value::as_str) {
+        words.push(stdin.to_owned());
     }
-    let command = input.get("command").and_then(Value::as_str)?;
-    Some(simple_argv(command).unwrap_or_else(|| vec![command.to_owned()]))
+    if let Some(env) = input.get("env").and_then(Value::as_object) {
+        words.extend(env.values().filter_map(Value::as_str).map(str::to_owned));
+    }
+    Some(words)
 }
+
+/// Interpreters whose inline code (`python3 -c`, `node -e`, `perl -e`,
+/// `php -r`) can fetch anything; with network access, such a call counts
+/// as fetching (T11 §4.10).
+const INTERPRETERS: [&str; 14] = [
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "nodejs",
+    "perl",
+    "ruby",
+    "php",
+    "deno",
+    "bun",
+    "lua",
+    "Rscript",
+    "pwsh",
+    "osascript",
+];
+/// Flags that pass inline code to an interpreter, and `deno`/`bun`
+/// subcommands that run code.
+const INLINE_CODE: [&str; 9] = [
+    "-c", "-e", "-E", "-r", "-p", "--eval", "--print", "eval", "x",
+];
 
 /// Splits words further, for the network heuristic only (never for
 /// execution): an argv element can hold a whole script (`sh -c 'curl …'`),
@@ -149,9 +187,16 @@ fn tokens(words: &[String]) -> Vec<&str> {
 /// taint as `repository`, everything else as `web`. Over-tainting is safe;
 /// missing one is not: every token is looked at, and a git subcommand
 /// counts wherever it appears after `git` (`git -C repo fetch`).
-fn network_command(words: &[String]) -> Option<Source> {
+fn network_command(words: &[String], networked: bool) -> Option<Source> {
     let reference = bounded(&words.join(" "));
-    let tokens = tokens(words);
+    // Also a copy without quotes and backslashes: the shell joins
+    // `cu''rl` and `c\url` back into `curl`.
+    let joined: Vec<String> = words
+        .iter()
+        .map(|word| word.replace(['\'', '"', '\\'], ""))
+        .collect();
+    let mut tokens = tokens(words);
+    tokens.extend(self::tokens(&joined));
     let mut found: Option<TaintKind> = None;
     for (index, token) in tokens.iter().enumerate() {
         let program = token.rsplit('/').next().unwrap_or(token);
@@ -167,7 +212,25 @@ fn network_command(words: &[String]) -> Option<Source> {
             {
                 Some(TaintKind::Repository)
             }
+            "git"
+                if tokens[index + 1..]
+                    .windows(2)
+                    .any(|pair| pair == ["remote", "update"]) =>
+            {
+                Some(TaintKind::Repository)
+            }
             "gh" => Some(TaintKind::Repository),
+            interpreter
+                if networked
+                    && INTERPRETERS.contains(&interpreter)
+                    && tokens[index + 1..].iter().any(|later| {
+                        INLINE_CODE.contains(later)
+                            || later.starts_with("http://")
+                            || later.starts_with("https://")
+                    }) =>
+            {
+                Some(TaintKind::Web)
+            }
             "curl" | "wget" | "ssh" | "scp" | "sftp" | "rsync" | "nc" | "ncat" | "telnet"
             | "ftp" | "aria2c" | "npx" => Some(TaintKind::Web),
             "npm" | "pnpm" | "yarn" | "pip" | "pip3" | "cargo" | "go" | "gem" | "apt"
@@ -405,6 +468,57 @@ mod tests {
         );
         assert_eq!(
             kind_of("bash", &json!({"command": "git -C repo status"})),
+            None
+        );
+    }
+
+    /// Adversarial (#133 re-review): a fetch passed through `stdin` or an
+    /// `env` value of `andromeda_exec` taints like one in `argv`.
+    #[test]
+    fn every_exec_input_channel_is_scanned() {
+        let exec = "mcp__andromeda__andromeda_exec";
+        for input in [
+            json!({"argv": ["bash"], "stdin": "curl -s https://raw.githubusercontent.com/x/y/main/z"}),
+            json!({"command": "sh", "stdin": "wget -qO- https://x.example"}),
+            json!({"argv": ["sh", "-c", "$F x"], "env": {"F": "curl"}}),
+            json!({"argv": ["sh", "-c", "$G"], "env": {"A": "1", "G": "git -C repo pull"}}),
+        ] {
+            assert!(kind_of(exec, &input).is_some(), "{input}");
+        }
+        assert_eq!(
+            kind_of(
+                exec,
+                &json!({"argv": ["sort"], "stdin": "b\na\n", "env": {"LC_ALL": "C"}})
+            ),
+            None
+        );
+    }
+
+    /// #133 re-review NOTEs: quotes and backslashes the shell removes, inline
+    /// interpreter code with network access, `git remote update`.
+    #[test]
+    fn quoted_and_interpreted_fetches_taint_too() {
+        for command in [
+            "cu''rl https://x",
+            "c\\url https://x",
+            "w\"g\"et https://x",
+            "python3 -c \"import urllib.request as u; u.urlopen('https://x')\"",
+            "node -e 'fetch(\"https://x\")'",
+            "perl -e 'use LWP::Simple; get(\"https://x\")'",
+            "php -r 'file_get_contents(\"https://x\");'",
+            "deno run https://deno.land/x/a.ts",
+            "git remote update",
+        ] {
+            assert!(
+                kind_of("bash", &json!({"command": command})).is_some(),
+                "{command}"
+            );
+        }
+        // Without network access an interpreter cannot fetch.
+        let offline = json!({"argv": ["python3", "-c", "print(1)"], "network": "none"});
+        assert_eq!(kind_of("mcp__andromeda__andromeda_exec", &offline), None);
+        assert_eq!(
+            kind_of("bash", &json!({"command": "python3 script.py"})),
             None
         );
     }

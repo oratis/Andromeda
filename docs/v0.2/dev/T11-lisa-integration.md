@@ -562,6 +562,10 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
   `clone`/`fetch`/`pull`/`submodule`/`ls-remote` 都算联网（`git -C repo fetch`、`git -c k=v pull`）。
 - `mcp__andromeda__<名>` 中不以 `andromeda_` 开头的（代际工具，T09 §4.6）一律记 `unknown`：Warden 信任整个 `andromeda` 服务器，在按清单读取 `taint_output` 之前由 gate 兜底。
 - 污点种类用 T01 的 `TaintKind`（改名会直接编译失败）。
+- `andromeda_exec` 的每个输入通道都扫描（T11-8 复审后）：`argv` 或 `command`，以及 `stdin` 与 `env` 的值（`{"argv":["bash"],"stdin":"curl …"}`、`{"argv":["sh","-c","$F x"],"env":{"F":"curl"}}`）。
+  另扫一份去掉 `'`、`"`、`\` 的副本（shell 会把 `cu''rl`、`c\url` 拼回 `curl`）；有网络时（`network` 不是 `none`）带内联代码的解释器调用
+  （`python3 -c`、`node -e`、`perl -e`、`php -r`、`deno run https://…` 等）一律算联网；`git remote update` 算 `repository`。
+  残余风险（交给 T11-14）：解释器执行脚本文件里的请求（`python3 fetch.py`）查不出来；启发式只是兜底，执行器的出网白名单才是边界。
 - 残余风险（写入 T11-14 的一致性测试）：`tainted.json` 与 `rules.json` 归 `lisa` 所有且不跟踪，gate 不读也不核验 `rules.json`；`web_fetch`、`web_search` 与附件的污点在 M1 完全来自 Warden，
   `rules.json` 的 `targets`、`tools` 能否让 Warden 不打污点**待核实**；导入按 LISA 的 `SESSION_ID` 匹配 Warden 的 `ids`，F8 说 Warden 每轮新建会话，若两者对不上导入会静默返回“干净”，**待核实**；
   Warden 若非原子写入，可能读到写了一半的文件，按有污点处理（安全方向，但会持续误判）。第 5 步目前每次调用都导入（多一次往返，计入 §4.5.5），返回的会话已带 `lisa-warden` 时可省去，留待 T03 会话体稳定后再做。
