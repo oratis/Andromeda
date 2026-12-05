@@ -1,0 +1,9 @@
+schema = 1
+name = "oversize_response"
+description = "A 17 MiB answer: over the gateway's 16 MiB body buffer and, streamed, a usage event over its 1 MiB event buffer (T05 §4.8.1)"
+
+[[turn]]
+[turn.respond]
+text = "A very long answer."
+usage = { input_tokens = 9, output_tokens = 5 }
+body_bytes = 17825792
