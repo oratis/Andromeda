@@ -307,8 +307,9 @@ kind:
   否则                                                      → Disposable
 
 s = report.sandbox
-principal_separation = Full  当且仅当  s 存在 且 s.uid_separation
+principal_separation = Full  当且仅当  s 存在 且 s.uid_separation 且 s.features 含 UidSeparation
                                        且 identity 中三个 UID 都已知（非 null）、两两不同且都非 0
+                                       且平台不是单 UID 平台（Android）
                        否则 Degraded
 egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
@@ -322,11 +323,12 @@ determined_at = now
 
 实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
 
-三点说明：
+四点说明：
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
 - 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 只含部署配置声明的路径（检测项无从得知），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
+- `Full` 同时要求 `uid_separation` 与特征 `UidSeparation`：`uid_separation` 取自助手自检之前的能力，而自检的 `uid` 等检查失败、`not_run` 或 `spawn` 时，T06 的预测只从特征集合里去掉 `UidSeparation`（T06 §4.11），握手里的 `uid_separation` 不变。没有确认过的事实不能得出更宽松的 `Full`。单 UID 平台（Android）一律 `Degraded` 并附 `single_uid_platform`；只有 UID 条件本身不满足时才附 `uid_separation_unavailable`。
 
 ### 4.6 `DegradedReason` 注册表
 
@@ -337,7 +339,7 @@ determined_at = now
 | 码 | 级别 | 条件 | 影响 |
 |---|---|---|---|
 | `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
-| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
+| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
