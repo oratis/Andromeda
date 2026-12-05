@@ -475,8 +475,14 @@ fn report(
         ok: false,
         failed: vec!["not_run".to_owned()],
     };
+    let abi = crate::launcher::landlock::probe_abi();
     HelperCapabilities {
-        backend: "linux-uid".to_owned(),
+        backend: if abi.is_some() {
+            "linux-landlock"
+        } else {
+            "linux-uid"
+        }
+        .to_owned(),
         kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()
             .map(|s| s.trim().to_owned()),
@@ -493,13 +499,15 @@ fn report(
         },
         no_new_privs: true,
         landlock: LandlockReport {
-            abi: None,
-            fs: false,
-            net: false,
-            scopes: false,
+            abi,
+            fs: abi.is_some(),
+            net: abi.is_some_and(|n| n >= 4),
+            scopes: abi.is_some_and(|n| n >= 6),
         },
         seccomp: SeccompReport {
-            available: false,
+            // The kernel supports filters; the selfcheck (T06-9) confirms
+            // that this environment lets the launcher add them.
+            available: status.lines().any(|l| l.starts_with("Seccomp:")),
             preexisting_filters: filters,
         },
         cgroup: CgroupReport {
