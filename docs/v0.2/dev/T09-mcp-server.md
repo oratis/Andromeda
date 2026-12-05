@@ -84,6 +84,13 @@
    （T03 §4.8：同一 `call`、相同请求体不报冲突）。
 3. 以上都没有 → `session_unresolved`。典型情形是子代理（钩子不触发，T11 F3）。
 
+现状（T09-3，[`session.rs`](../../../crates/andromeda-mcp/src/session.rs)）：`CallContext::resolve_session(工具名, 参数)` 按上面三步返回 `Resolution::Claimed{session, call}`、
+`Resolution::Configured{session}` 或 `session_unresolved`。`input_digest` 与 gate 是同一算法（`sha256(canonical_json)`，`{}` 的摘要由测试锁定）。
+设置了 `ANDROMEDA_SESSION` 时认领请求带 `"session"`（T11 §12 第 17 条的提议），应答若是别的会话就不接受、改用本会话自授权；应答里 `call` 为 null 视为没有认领；格式不对为 `internal_error`。
+复用表：`CallContext::call_for(会话, 参数)` 在 15 分钟内对同一会话、同一输入返回同一个 `call`，`forget_call` 在执行完成后忘掉它；至多记 256 条，满了先丢最旧的。
+已知局限：未设 `ANDROMEDA_SESSION` 的多会话进程（`serve --web`）里，两个会话在 120 秒内以完全相同的参数调用同一工具时，认领可能拿到另一个会话的那次授权
+（两者都已被放行，影响的是审计归属，不是放行与否）；等钩子载荷带 `tool_use_id`（L9）后按它认领。
+
 ### 4.4 通用约定
 
 #### 4.4.1 结果格式
