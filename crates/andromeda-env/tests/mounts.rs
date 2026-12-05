@@ -251,33 +251,55 @@ fn an_unreadable_mount_table_is_unknown_not_empty() {
 
 #[cfg(unix)]
 #[test]
-fn a_mount_point_that_is_not_utf8_keeps_the_table_known() {
-    use std::os::unix::ffi::OsStrExt;
-
+fn a_mount_point_that_is_not_utf8_is_known_personal_and_noted() {
     use andromeda_env::linux::boundary::{BoundaryContext, signals};
+    use andromeda_env::linux::mounts::{NOT_UTF8_RULE, unhideable};
     // A removable disk labelled in Latin-1: the kernel does not escape it.
     let tree = Tree::new().bytes(
         "/proc/self/mountinfo",
         b"36 35 0:30 / / rw - overlay overlay rw\n\
-          60 36 0:50 / /media/alice/caf\xe9 rw,nosuid - fuse.udisks2 /dev/sdb1 rw\n\
+          60 36 0:50 / /media/alice/caf\xe9 rw,nosuid - tmpfs tmpfs rw\n\
           40 36 8:1 /home/alice/code /workspace rw - ext4 /dev/sda1 rw\n",
     );
     let mut notes = Vec::new();
     let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
-    assert_eq!(notes, Vec::<String>::new());
     assert_eq!(found.len(), 3);
-    // The exact bytes, never a replacement character.
-    assert_eq!(
-        found[1].mount_point.as_os_str().as_bytes(),
-        b"/media/alice/caf\xe9"
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("/media/alice/caf\u{fffd} is not UTF-8"),
+        "{notes:?}"
     );
-    // The host home bind next to it is still personal data.
-    assert_eq!(personal_mounts(&found, &[]), [PathBuf::from("/workspace")]);
+    // Rendered with U+FFFD, and personal even though tmpfs would be M4.
+    let odd = &found[1];
+    assert_eq!(odd.mount_point, PathBuf::from("/media/alice/caf\u{fffd}"));
+    assert_eq!(
+        (odd.class, odd.rule.as_str(), odd.reliability),
+        (
+            MountClass::Personal,
+            NOT_UTF8_RULE,
+            Some(Reliability::Medium)
+        )
+    );
+    assert!(unhideable(odd));
+    assert!(!unhideable(&found[2]));
+    // It cannot be waived; the host home bind next to it is still personal.
+    let waived = personal_mounts(&found, &[PathBuf::from("/media"), "/workspace".into()]);
+    assert_eq!(waived, [PathBuf::from("/media/alice/caf\u{fffd}")]);
+    assert_eq!(
+        personal_mounts(&found, &[]),
+        [
+            PathBuf::from("/media/alice/caf\u{fffd}"),
+            PathBuf::from("/workspace")
+        ]
+    );
+    // The report stays serializable.
+    assert!(serde_json::to_string(&found).is_ok());
     // The overlay root still counts as boundary evidence.
     let ctx = BoundaryContext {
         arch: "x86_64",
         host_channel_vsock: false,
     };
+    let mut notes = Vec::new();
     let ids: Vec<String> = signals(&tree.fs(), &ctx, &mut notes)
         .into_iter()
         .map(|s| s.id)
