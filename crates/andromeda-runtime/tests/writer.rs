@@ -88,15 +88,23 @@ async fn sync_waits_for_the_disk_and_batched_does_not() {
         (ack.assigned[0].seq, ack.assigned[0].log.0.as_str()),
         (1, "audit")
     );
+    // Counted before the write: the group commit may sync the lone batched
+    // record (after max_delay) before this task runs again.
+    let before = w.stats().syncs.load(Ordering::SeqCst);
     let ack = w
         .write(txn(vec![note("audit", "two")], Durability::Batched))
         .await
         .unwrap();
     assert!(!ack.durable);
     assert_eq!(ack.assigned[0].seq, 2);
-    // The group commit syncs a lone batched record within max_delay.
-    let before = w.stats().syncs.load(Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // The group commit syncs it without another write, exactly once.
+    for _ in 0..200 {
+        if w.stats().syncs.load(Ordering::SeqCst) > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(w.stats().syncs.load(Ordering::SeqCst), before + 1);
     w.shutdown().unwrap();
     assert_eq!(reopen(dir.path(), "audit"), (2, Recovery::Clean));
