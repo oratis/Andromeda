@@ -10,7 +10,9 @@ use andromeda_core::{
     PrincipalSeparation, SandboxFeature, isolation_satisfied,
 };
 use andromeda_env::hostfs::FixtureSys;
-use andromeda_env::linux::mounts::NOT_UTF8_RULE;
+use andromeda_env::linux::mounts::{
+    DECLARED_RULE, NOT_UTF8_RULE, SHARED_FS_RULE, UNKNOWN_BIND_RULE,
+};
 use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
@@ -176,7 +178,7 @@ const CASES: &[(
     // A personal mount that Landlock hides.
     (
         |r| {
-            mounts(r).push(personal("/data", "M6 bind of unknown origin"));
+            mounts(r).push(personal("/data", UNKNOWN_BIND_RULE));
         },
         PostureKind::Personal,
         PrincipalSeparation::Full,
@@ -186,10 +188,7 @@ const CASES: &[(
     // A personal mount without hiding.
     (
         |r| {
-            mounts(r).push(personal(
-                "/mnt/host/Projects",
-                "M2 shared folder filesystem",
-            ));
+            mounts(r).push(personal("/mnt/host/Projects", SHARED_FS_RULE));
             r.sandbox
                 .as_mut()
                 .unwrap()
@@ -303,7 +302,7 @@ fn overrides_change_inputs_not_the_verdict() {
     );
 
     let mut report = capable();
-    mounts(&mut report).push(personal("/data", "M6 bind of unknown origin"));
+    mounts(&mut report).push(personal("/data", UNKNOWN_BIND_RULE));
     let waive = PostureConfig {
         harness: HarnessPosture {
             not_personal: vec!["/data".into()],
@@ -338,8 +337,8 @@ fn nothing_widens_the_kind() {
     // boundaries: adding a personal mount or forcing never makes the
     // posture disposable, and a declared mount is never waived.
     let candidates = [
-        personal("/srv/photos", "M1 declared personal"),
-        personal("/data", "M6 bind of unknown origin"),
+        personal("/srv/photos", DECLARED_RULE),
+        personal("/data", UNKNOWN_BIND_RULE),
     ];
     let boundaries = [
         MachineBoundary::Container,
