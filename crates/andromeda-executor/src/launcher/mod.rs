@@ -5,8 +5,12 @@
 //! order and then replaces itself with the target program. There is no
 //! `pre_exec` hook anywhere: the workspace forbids `unsafe`.
 
+pub mod expand;
 pub mod resolve;
 pub mod spec;
+
+#[cfg(target_os = "linux")]
+pub mod landlock;
 
 #[cfg(target_os = "linux")]
 mod linux;

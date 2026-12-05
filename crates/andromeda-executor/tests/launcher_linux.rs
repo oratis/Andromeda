@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use andromeda_core::{NetworkNeed, Paths, install_layout};
 use andromeda_executor::launcher::spec::{
-    Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
+    LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
 };
 use andromeda_executor::proto::{
     Account, InetRule, OnDisconnect, ProfileName, Requirements, SpawnId, SpawnKind, SpawnLimits,
@@ -99,6 +99,7 @@ fn spec(request: SpawnRequest) -> SpawnSpec {
             },
             oom_score_adj: 1000,
             egress_tier: InetRule::Allow,
+            landlock: None,
         },
     }
 }
@@ -582,4 +583,245 @@ fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
         Ok(result) => assert_eq!(result, (true, true, Some(125), true)),
         Err(why) => eprintln!("note: {why}; the join cases did not run"),
     }
+}
+
+/// A directory tree owned by the target, so DAC alone would allow
+/// everything and only Landlock can refuse.
+fn landlock_tree(name: &str) -> PathBuf {
+    let base = PathBuf::from(format!(
+        "/var/tmp/andromeda-ll-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    for dir in ["granted", "secret", "other"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    fs::write(base.join("secret/x"), "s").unwrap();
+    std::os::unix::fs::symlink(base.join("secret"), base.join("link")).unwrap();
+    for path in [
+        &base,
+        &base.join("granted"),
+        &base.join("secret"),
+        &base.join("other"),
+        &base.join("secret/x"),
+    ] {
+        rustix::fs::chown(
+            path.as_path(),
+            Some(rustix::fs::Uid::from_raw(NOBODY)),
+            Some(rustix::fs::Gid::from_raw(NOBODY)),
+        )
+        .unwrap();
+    }
+    base
+}
+
+const PROBE: &str = r#"w() { if (echo x > "$1") 2>/dev/null; then echo "$2:ok"; else echo "$2:denied"; fi; }
+r() { if cat "$1" >/dev/null 2>&1; then echo "$2:ok"; else echo "$2:denied"; fi; }
+w "$B/granted/f" granted_write
+w "$B/other/f" ungranted_write
+r "$B/secret/x" secret_read
+r "$B/link/x" symlink_read
+r /etc/hostname system_read
+w /dev/null devnull_write"#;
+
+fn probe(plan: Option<LandlockPlan>, require: bool, base: &Path) -> (Launch, String) {
+    let mut request = request("sh", &["-c", PROBE]);
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = require;
+    let mut spec = spec(request);
+    spec.resolved.landlock = plan;
+    let launch = run_launcher(&spec);
+    let out = stdout(&launch);
+    (launch, out)
+}
+
+#[test]
+fn landlock_confines_the_target_to_its_grants() {
+    if !as_root() {
+        return;
+    }
+    if andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        eprintln!("skipped: no Landlock on this kernel");
+        return;
+    }
+    let base = landlock_tree("grants");
+    // Without Landlock, DAC allows everything here.
+    let (_, out) = probe(None, false, &base);
+    assert_eq!(
+        out,
+        "granted_write:ok\nungranted_write:ok\nsecret_read:ok\nsymlink_read:ok\nsystem_read:ok\ndevnull_write:ok\n"
+    );
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![base.join("granted")],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![base.join("secret")],
+        scopes: vec!["signal".into(), "abstract_unix_socket".into()],
+        connect_ports: None,
+    };
+    let (launch, out) = probe(Some(plan), true, &base);
+    assert_eq!(
+        out,
+        "granted_write:ok\nungranted_write:denied\nsecret_read:denied\nsymlink_read:denied\nsystem_read:ok\ndevnull_write:ok\n"
+    );
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert_eq!(
+        applied.landlock.status,
+        andromeda_executor::proto::LandlockStatus::FullyEnforced
+    );
+    assert!(applied.landlock.rules > 3 && applied.hidden_ok);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// A requested write root that leads through a symlink (one the tool
+/// account could plant after `andromedad` resolved the path) grants
+/// nothing: here `link` points at `secret`, which DAC lets `nobody` write.
+#[test]
+fn a_requested_write_root_through_a_symlink_grants_nothing() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("symlinked-root");
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    let mut request = request(
+        "sh",
+        &[
+            "-c",
+            "if (echo x > \"$B/link/f\") 2>/dev/null; then echo link:ok; else echo link:denied; fi; \
+             if (echo x > \"$B/granted/f\") 2>/dev/null; then echo granted:ok; else echo granted:denied; fi",
+        ],
+    );
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = true;
+    request.write_roots = vec![base.join("link"), base.join("granted")];
+    let mut spec = spec(request);
+    spec.resolved.landlock = Some(plan);
+    let launch = run_launcher(&spec);
+    assert_eq!(stdout(&launch), "link:denied\ngranted:ok\n");
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert_eq!(applied.landlock.skipped, [base.join("link")]);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn hidden_paths_are_removed_from_every_grant() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("hidden");
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![base.clone()],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    let mut request = request("sh", &["-c", PROBE]);
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = true;
+    request.hidden_paths = vec![base.join("secret")];
+    let mut spec = spec(request);
+    spec.resolved.landlock = Some(plan);
+    let launch = run_launcher(&spec);
+    assert_eq!(
+        stdout(&launch),
+        "granted_write:ok\nungranted_write:ok\nsecret_read:denied\nsymlink_read:denied\nsystem_read:ok\ndevnull_write:ok\n"
+    );
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert!(applied.hidden_ok);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Landlock hides by name. A hidden path that names nothing (here the
+/// U+FFFD spelling T07 reports for a mount point that is not UTF-8) or
+/// that leads through a symlink carves nothing out: the real directory
+/// stays readable, so `hidden_ok` must be false.
+#[test]
+fn a_hidden_path_that_names_nothing_or_a_symlink_is_not_hidden() {
+    use std::os::unix::ffi::OsStrExt;
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("hidden-misnamed");
+    let odd = base.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("x"), "s").unwrap();
+    for path in [&odd, &odd.join("x")] {
+        rustix::fs::chown(
+            path.as_path(),
+            Some(rustix::fs::Uid::from_raw(NOBODY)),
+            Some(rustix::fs::Gid::from_raw(NOBODY)),
+        )
+        .unwrap();
+    }
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    // The spawn protocol is JSON, so the real non-UTF-8 name cannot be
+    // sent at all; `secret` is hidden alongside to show the rest works.
+    for (hidden, readable) in [
+        (
+            vec![base.join("caf\u{fffd}"), base.join("secret")],
+            "odd:ok\nsecret:denied\n",
+        ),
+        (vec![base.join("link")], "odd:ok\nsecret:ok\n"),
+    ] {
+        let mut request = request(
+            "sh",
+            &[
+                "-c",
+                // The base itself is not listable (only its children are
+                // granted), so name the byte 0xE9 instead of globbing.
+                "if cat \"$B/$(printf 'caf\\351')/x\" >/dev/null 2>&1; then echo odd:ok; else echo odd:denied; fi; \
+                 if cat \"$B/secret/x\" >/dev/null 2>&1; then echo secret:ok; else echo secret:denied; fi",
+            ],
+        );
+        request.env.insert("B".into(), base.display().to_string());
+        request.require.landlock = true;
+        request.hidden_paths.clone_from(&hidden);
+        let mut spec = spec(request);
+        spec.resolved.landlock = Some(plan.clone());
+        let launch = run_launcher(&spec);
+        assert_eq!(stdout(&launch), readable, "hidden {hidden:?}");
+        let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+            panic!("{:?}", launch.status);
+        };
+        assert_eq!(
+            applied.landlock.status,
+            andromeda_executor::proto::LandlockStatus::FullyEnforced
+        );
+        assert!(!applied.hidden_ok, "hidden {hidden:?}");
+    }
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_required_landlock_without_a_plan_fails_closed() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let mut request = request("true", &[]);
+    request.require.landlock = true;
+    let launch = run_launcher(&spec(request));
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "landlock"));
 }
