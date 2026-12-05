@@ -55,8 +55,8 @@ case "$profile" in
 esac
 case "$arch" in amd64 | arm64) ;; *) die "unknown architecture '$arch'" ;; esac
 case "$form" in container | vm) ;; *) die "unknown form '$form'" ;; esac
-[ -n "$stage" ] && [ -d "$stage" ] || die "--stage must name a directory"
-[ -n "$src" ] && [ -d "$src" ] || die "--src must name a directory"
+if [ -z "$stage" ] || [ ! -d "$stage" ]; then die "--stage must name a directory"; fi
+if [ -z "$src" ] || [ ! -d "$src" ]; then die "--src must name a directory"; fi
 [ -n "$dest" ] || die "--dest is required"
 
 # Install layout: the Linux prefixes of andromeda_core::Paths (00 §3.1). Every
