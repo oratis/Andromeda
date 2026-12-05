@@ -48,8 +48,8 @@
 | 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–19 行（`read_trimmed` 已改为调用 `hostfs.rs` 的有上限版本） | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
 | 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 123–264 行 | **复用**为本模块的夹具测试（§6） |
 | macOS 主机探测（`sysctl`） | [`probe/macos.rs`](../../../crates/andromeda-env/src/probe/macos.rs) 50–60 行 | **弃用**：v0.2 不在 macOS 主机上直接运行 userland（[03 §3.3](../03-platforms-and-packaging.md)）；macOS guest 是 Linux |
-| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`model.rs`](../../../crates/andromeda-env/src/report.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
-| `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `model.rs` 69–104 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
+| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`hardware.rs`](../../../crates/andromeda-env/src/hardware.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
+| `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `hardware.rs` 69–86 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
 
 ## 4. 设计
 
@@ -131,7 +131,7 @@ pub struct KernelFinding {
     pub landlock_abi: Option<u8>, pub seccomp_mode: Option<u8>, pub seccomp_filters: Option<u32>,
     pub no_new_privs: Option<bool>, pub yama_ptrace_scope: Option<u8>,
     pub userns: UsernsFinding,               // max_user_namespaces、unprivileged_userns_clone、apparmor_restrict
-    pub kvm_present: bool,
+    pub kvm_present: Option<bool>,           // None = 没有探测（平台桩）；Linux 采集器总会探测
 }
 pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCapabilities 转换
     pub backend: String, pub uid_separation: bool, pub features: BTreeSet<SandboxFeature>,
@@ -140,11 +140,13 @@ pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCap
 }
 pub enum MountClass { Personal, Ours, System, Other }
 pub struct MountFinding { pub mount_point: PathBuf, pub fstype: String, pub root: String,
-                          pub class: MountClass, pub rule: String, pub reliability: Reliability }
-pub struct IdentityFinding { pub kernel_uid: u32, pub harness_uid: Option<u32>, pub tool_uid: Option<u32> }
+                          pub class: MountClass, pub rule: String, pub reliability: Option<Reliability> /* M7 为 None */ }
+pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Option<u32>, pub tool_uid: Option<u32> }   // None = 未知
 ```
 
-`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。
+`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。`andromedad` 把 T06 的 `HandshakeFacts`（`andromeda-executor` 的 `attest.rs`，T06-13）逐字段搬进 `SandboxFacts`，两者字段同名同义。
+
+实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
 
 ### 4.3 Linux 探测矩阵
 
@@ -359,7 +361,7 @@ assume_boundary = ""       # "" | "container" | "vm"
  "report_digest":"e1d2…"}
 ```
 
-审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。
+审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。`report_digest` 不含 `collected_at`（§4.2），所以姿态摘要不变时周期性重新采集只更新内存里的报告，只要事实没变，`GET /v2/posture` 返回的报告与审计里的 `report_digest` 仍对得上。姿态摘要不变而报告里别的事实变了（例如多了一个 `Other` 类挂载、`notes` 多了一条）时，不写审计，内存里的报告就不再对应审计里的 `report_digest`：审计只证明“判定当时依据的是哪份报告”。
 
 ### 4.9 `GET /v2/posture`
 
