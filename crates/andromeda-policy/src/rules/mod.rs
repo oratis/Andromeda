@@ -84,4 +84,39 @@ impl RuleSet {
     pub fn compiled(&self) -> &Compiled {
         &self.compiled
     }
+
+    /// The v1 policy for `/v1/tasks` (T02 §4.6): the v1 defaults plus every
+    /// deny root and deny host of these rules. v1 knows no access modes,
+    /// principals or ports, so each entry denies at least as much there:
+    /// a write-only deny root also denies reads, a host denied on some ports
+    /// is denied on all, and a `.suffix` denies the domain itself as well.
+    /// An IPv6 literal is listed bare and in brackets, the form a v1 target
+    /// with a port uses.
+    #[must_use]
+    pub fn to_v1_policy_set(&self) -> crate::v1::PolicySet {
+        let mut set = crate::v1::PolicySet::default();
+        let add = |list: &mut Vec<String>, value: String| {
+            if !list.contains(&value) {
+                list.push(value);
+            }
+        };
+        for rule in &self.compiled.deny_path {
+            for root in &rule.roots {
+                add(
+                    &mut set.denied_path_roots,
+                    root.to_string_lossy().into_owned(),
+                );
+            }
+        }
+        for rule in &self.compiled.deny_host {
+            for host in &rule.hosts {
+                let host = host.trim_start_matches('.').to_ascii_lowercase();
+                if host.contains(':') && !host.starts_with('[') {
+                    add(&mut set.denied_network_hosts, format!("[{host}]"));
+                }
+                add(&mut set.denied_network_hosts, host);
+            }
+        }
+        set
+    }
 }
