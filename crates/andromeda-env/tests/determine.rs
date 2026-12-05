@@ -333,9 +333,10 @@ fn overrides_change_inputs_not_the_verdict() {
 
 #[test]
 fn nothing_widens_the_kind() {
-    // Every combination of personal mounts, forcing, waivers and assumed
-    // boundaries: adding a personal mount or forcing never makes the
-    // posture disposable, and a declared mount is never waived.
+    // Every combination of personal mounts, declarations, forcing, waivers
+    // and assumed boundaries: adding a personal mount, a declaration or
+    // forcing never makes the posture disposable, and a declared mount or
+    // path is never waived.
     let candidates = [
         personal("/srv/photos", DECLARED_RULE),
         personal("/data", UNKNOWN_BIND_RULE),
@@ -346,7 +347,7 @@ fn nothing_widens_the_kind() {
         MachineBoundary::Unknown,
         MachineBoundary::None,
     ];
-    for mask in 0..4_u8 {
+    for mask in 0..8_u8 {
         for forced in 0..4_u8 {
             for waive in [
                 vec![],
@@ -357,10 +358,14 @@ fn nothing_widens_the_kind() {
                     for assume in [None, Some(MachineBoundary::Vm)] {
                         let mut report = capable();
                         report.boundary.detected = boundary;
-                        let cfg = |force: u8| PostureConfig {
+                        let cfg = |force: u8, declare: bool| PostureConfig {
                             deploy: DeployPosture {
                                 force_personal: force & 1 != 0,
-                                ..DeployPosture::default()
+                                personal_mounts: if declare {
+                                    vec!["/data/personal".into()]
+                                } else {
+                                    Vec::new()
+                                },
                             },
                             harness: HarnessPosture {
                                 force_personal: force & 2 != 0,
@@ -369,7 +374,7 @@ fn nothing_widens_the_kind() {
                             },
                             ..PostureConfig::default()
                         };
-                        let base = determine(&report, &cfg(0), now()).posture.kind;
+                        let base = determine(&report, &cfg(0, false), now()).posture.kind;
                         let added: Vec<MountFinding> = candidates
                             .iter()
                             .enumerate()
@@ -377,9 +382,13 @@ fn nothing_widens_the_kind() {
                             .map(|(_, m)| m.clone())
                             .collect();
                         mounts(&mut report).extend(added);
-                        let p = determine(&report, &cfg(forced), now()).posture;
-                        if base == PostureKind::Personal || forced != 0 {
+                        let declare = mask & 4 != 0;
+                        let p = determine(&report, &cfg(forced, declare), now()).posture;
+                        if base == PostureKind::Personal || forced != 0 || declare {
                             assert_eq!(p.kind, PostureKind::Personal);
+                        }
+                        if declare {
+                            assert!(p.personal_mounts.contains(&PathBuf::from("/data/personal")));
                         }
                         if mask & 1 != 0 {
                             assert!(p.personal_mounts.contains(&PathBuf::from("/srv/photos")));
@@ -392,6 +401,88 @@ fn nothing_widens_the_kind() {
             }
         }
     }
+}
+
+fn declaring(paths: &[&str], not_personal: &[&str]) -> PostureConfig {
+    PostureConfig {
+        deploy: DeployPosture {
+            personal_mounts: paths.iter().map(PathBuf::from).collect(),
+            ..DeployPosture::default()
+        },
+        harness: HarnessPosture {
+            not_personal: not_personal.iter().map(PathBuf::from).collect(),
+            ..HarnessPosture::default()
+        },
+        ..PostureConfig::default()
+    }
+}
+
+#[test]
+fn a_declared_path_inside_a_waived_mount_stays_personal() {
+    // The deployment declares /data/personal; /data is a bind of unknown
+    // origin that Ring 1 waives. The mount goes, the declaration stays.
+    let mut report = capable();
+    mounts(&mut report).push(personal("/data", UNKNOWN_BIND_RULE));
+    let d = determine(&report, &declaring(&["/data/personal"], &["/data"]), now());
+    assert_eq!(d.posture.kind, PostureKind::Personal);
+    assert_eq!(d.posture.personal_mounts, [PathBuf::from("/data/personal")]);
+    assert_eq!(d.explain.kind_reasons, ["personal_mounts_present"]);
+    assert_eq!(d.explain.overrides_applied, ["not_personal"]);
+    // Waiving everything changes nothing for the declaration.
+    let d = determine(&report, &declaring(&["/data/personal"], &["/"]), now());
+    assert_eq!(d.posture.personal_mounts, [PathBuf::from("/data/personal")]);
+    assert_eq!(d.posture.kind, PostureKind::Personal);
+
+    // Collected: mounts() notes that the declared path is no mount point.
+    let tree = container(Some(
+        "36 35 0:30 / / rw - overlay overlay rw\n\
+         30 36 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
+         40 36 8:1 /srv/data /data rw - ext4 /dev/sda1 rw\n",
+    ));
+    let deploy = DeployPosture {
+        personal_mounts: vec!["/data/personal".into()],
+        ..DeployPosture::default()
+    };
+    let report = collect_declared(&tree, Some(950), &deploy);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("declared personal path /data/personal has no mount")),
+        "{:?}",
+        report.notes
+    );
+    let d = determine(&report, &declaring(&["/data/personal"], &["/data"]), now());
+    assert_eq!(d.posture.kind, PostureKind::Personal);
+    assert_eq!(d.posture.personal_mounts, [PathBuf::from("/data/personal")]);
+}
+
+#[test]
+fn a_declared_path_counts_without_a_mount_or_a_mount_table() {
+    // Inside the container's root filesystem, no waiver: the golden report
+    // has only the overlay root and the state volume.
+    let d = determine(&capable(), &declaring(&["/data/personal"], &[]), now());
+    assert_eq!(d.posture.kind, PostureKind::Personal);
+    assert_eq!(d.posture.personal_mounts, [PathBuf::from("/data/personal")]);
+    assert_eq!(d.explain.kind_reasons, ["personal_mounts_present"]);
+    // Hidden by the helper: no degradation.
+    assert_eq!(d.posture.degraded, Vec::new());
+
+    // The mount table unknown: the declaration is still known.
+    let mut report = capable();
+    report.mounts = None;
+    let d = determine(&report, &declaring(&["/data/personal"], &["/"]), now());
+    assert_eq!(d.posture.kind, PostureKind::Personal);
+    assert_eq!(d.posture.personal_mounts, [PathBuf::from("/data/personal")]);
+    assert_eq!(
+        d.explain.kind_reasons,
+        ["personal_mounts_present", "mounts_unknown"]
+    );
+    assert!(
+        !d.posture
+            .sandbox_features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
 }
 
 const CONTAINER_MOUNTS: &str = "36 35 0:30 / / rw - overlay overlay rw\n\
@@ -417,6 +508,10 @@ fn container(mountinfo: Option<&str>) -> Tree {
 /// Collect with the kernel account resolved as 950 and the given
 /// effective UID.
 fn collect_on(tree: &Tree, euid: Option<u32>) -> EnvReport {
+    collect_declared(tree, euid, &DeployPosture::default())
+}
+
+fn collect_declared(tree: &Tree, euid: Option<u32>, deploy: &DeployPosture) -> EnvReport {
     let fs = tree.fs();
     let sys = FixtureSys {
         landlock_abi: Some(6),
@@ -431,7 +526,7 @@ fn collect_on(tree: &Tree, euid: Option<u32>) -> EnvReport {
         harness_attestation: None,
         egress_proxy_running: true,
         host_channel_vsock: false,
-        deploy: &DeployPosture::default(),
+        deploy,
         identity: IdentityFinding {
             kernel_uid: Some(950),
             harness_uid: Some(951),

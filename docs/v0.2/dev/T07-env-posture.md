@@ -282,7 +282,8 @@ pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals
 boundary = report.boundary.detected
 if boundary == Unknown and cfg.harness.assume_boundary ∈ {Container, Vm}:
     boundary = assume_boundary；overrides_applied += "assume_boundary"
-personal = §4.3.5 得出的 personal_mounts（report.mounts 为 null 时为空）
+personal = §4.3.5 的 personal_mounts：可豁免的检测项去掉 not_personal 覆盖的，
+           再并上 cfg.deploy.personal_mounts（总是计入；report.mounts 为 null 时就是这些声明）
 
 kind:
   cfg.deploy.force_personal or cfg.harness.force_personal   → Personal（kind_reasons: forced_personal）
@@ -311,7 +312,7 @@ determined_at = now
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
-- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 为空（不知道该隐藏什么），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
+- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 只含部署配置声明的路径（检测项无从得知），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
 
 ### 4.6 `DegradedReason` 注册表
 
@@ -640,7 +641,7 @@ memory_limit_bytes = 6442450944
 | 类别 | 内容 |
 |---|---|
 | 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M0–M7 逐行；覆盖的方向判定 |
-| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载 |
+| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载或路径（包括位于被豁免挂载之内的声明路径） |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
 | 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径（对 `HostFs` 的调用记录做检查） |

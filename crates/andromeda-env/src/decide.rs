@@ -84,8 +84,11 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     // A mount point that is not UTF-8 is reported with U+FFFD, a path that
     // cannot match the real one, so it can never be hidden (rule M0).
     let unhideable_mounts = found.iter().any(unhideable);
-    let personal: Vec<PathBuf> = personal_mounts(found, &[], &cfg.harness.not_personal);
-    if personal != personal_mounts(found, &[], &[]) {
+    // Declared paths count whatever the mounts, the waivers or whether the
+    // table is known (T07 §4.3.5).
+    let declared = &cfg.deploy.personal_mounts;
+    let personal: Vec<PathBuf> = personal_mounts(found, declared, &cfg.harness.not_personal);
+    if personal != personal_mounts(found, declared, &[]) {
         overrides.push("not_personal".to_owned());
     }
 
