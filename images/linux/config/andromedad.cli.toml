@@ -1,0 +1,30 @@
+# Deployment configuration of the cli container image (T04 §4.2, T12 §4.4),
+# installed as the platform's andromedad.toml. Ring 0: owned by root, not
+# writable by group or others; the image build runs `andromedad --check` on it.
+#
+# Every path (state volume, runtime directory, sockets, install tree) is left
+# out on purpose and comes from the platform layout (andromeda_core::Paths).
+# Keys not listed take the defaults in
+# crates/andromeda-daemon/tests/fixtures/andromedad.toml. The gui and VM
+# variants differ from this file only in `profile` and `[host_channel]` (T12 §5).
+schema = 1
+profile = "cli"
+
+[accounts]                              # 00 §2.2; resolved by name, never by number
+kernel = "andromeda"
+harness = "lisa"
+tool = "agent"
+operators_group = "andromeda-operators"
+workspace_group = "andromeda-ws"
+
+[listen]
+gateway = "127.0.0.1:7780"
+legacy_tasks_tcp = ""                   # no v0.1 TCP listener in the image
+
+[spawner]
+egress_filter = "auto"                  # nftables filter when the container has CAP_NET_ADMIN (T06 §4.9.4)
+allow_root_package_manager = "auto"
+cgroup_base = "auto"
+
+[host_channel]
+kind = "none"
