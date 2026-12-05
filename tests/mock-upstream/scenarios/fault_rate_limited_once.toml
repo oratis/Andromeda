@@ -1,0 +1,11 @@
+schema = 1
+name = "fault_rate_limited_once"
+description = "Rate limit the first request, then answer; the count resets with /_mock/reset"
+
+[[turn]]
+[turn.respond]
+status = 429
+retry_after_seconds = 1
+fail_times = 1
+text = "Answered after one retry."
+usage = { input_tokens = 7, output_tokens = 4 }
