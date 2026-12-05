@@ -88,6 +88,13 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The helper loaded the egress filter if it could (T06-12).
+        if Path::new(andromeda_executor::spawner::pf::NFT).exists() {
+            let _ = Command::new(andromeda_executor::spawner::pf::NFT)
+                .args(["delete", "table", "inet", "andromeda"])
+                .stderr(Stdio::null())
+                .status();
+        }
         self.files.remove();
         // The helper's cgroup subtree: children first (rmdir only).
         let base = PathBuf::from(format!(
@@ -433,7 +440,78 @@ fn an_unconfirmed_selftest_withdraws_every_claim() {
     );
 }
 
+/// With the egress filter, a principal reaches loopback but nothing else:
+/// a connection to a documentation address is refused at once.
+async fn egress_scenario(client: &SpawnerClient) -> Value {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = tokio::spawn(async move { listener.accept().await.is_ok() });
+    let script = format!(
+        "if timeout 5 bash -c 'exec 3<>/dev/tcp/192.0.2.1/80' 2>/dev/null; then echo outside:open; \
+         elif [ $? = 124 ]; then echo outside:timeout; else echo outside:refused; fi; \
+         if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' 2>/dev/null; then echo loopback:ok; \
+         else echo loopback:failed; fi"
+    );
+    let mut conn = client
+        .spawn(request("workspace", "bash", &["-c", &script]))
+        .await
+        .unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let accepted = accept.await.unwrap_or(false);
+    json!({"stdout": c.stdout, "accepted": accepted})
+}
+
+fn assert_egress(result: &Value) {
+    if result["egress"] == json!("not installed") {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    assert_eq!(
+        result["egress"],
+        json!({"stdout": "outside:refused\nloopback:ok\n", "accepted": true})
+    );
+}
+
+/// The filter is claimed only after reading it back; once the table is
+/// gone, a refresh withdraws the claim through the selfcheck's `egress`
+/// check (T06 §4.9.4, §4.5.4).
+#[test]
+fn the_egress_filter_is_confirmed_and_withdrawn() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    if caps["egress_filter"]["installed"] != json!(true) {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    assert_eq!(caps["egress_filter"]["mechanism"], "nftables");
+    assert!(caps["egress_filter"]["verified_at"].is_string());
+    assert_eq!(caps["selftest"]["tool"]["failed"], json!([]));
+    let deleted = Command::new(andromeda_executor::spawner::pf::NFT)
+        .args(["delete", "table", "inet", "andromeda"])
+        .status()
+        .unwrap();
+    assert!(deleted.success());
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    assert_eq!(refreshed["egress_filter"]["installed"], json!(false));
+    assert_eq!(refreshed["egress_filter"]["verified_at"], json!(null));
+    assert!(
+        refreshed["selftest"]["tool"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("egress")),
+        "{}",
+        refreshed["selftest"]
+    );
+}
+
 fn assert_sandbox_results(result: &Value) {
+    assert_egress(result);
     // Both identities confirm every claim, Landlock is claimed exactly
     // when the kernel has it, and a refresh changes nothing.
     let abi = andromeda_executor::launcher::landlock::probe_abi();
@@ -747,6 +825,10 @@ fn client_scenarios() {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             json!(client.hello().capabilities.clone().unwrap())
         }),
+        Ok("refresh") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.capabilities(true).await.unwrap())
+        }),
         _ => runtime.block_on(scenarios(socket)),
     };
     println!("RESULT {result}");
@@ -885,6 +967,11 @@ async fn scenarios(socket: &Path) -> Value {
     };
 
     let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
+    let egress = if caps.egress_filter.installed {
+        egress_scenario(&client).await
+    } else {
+        json!("not installed")
+    };
     // With Landlock, the workspace profile's grants are enforced: /tmp is
     // writable, /var/tmp (world-writable by DAC) is not.
     let landlock = if caps.landlock.fs {
@@ -922,7 +1009,7 @@ async fn scenarios(socket: &Path) -> Value {
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
            "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "after": after,
-           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate,
+           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
 }
 
