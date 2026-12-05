@@ -550,6 +550,12 @@ fn packages_compare_like_their_managers() {
     let diff = PackagesToml::diff(&global, &local);
     assert_eq!((diff.install.len(), diff.remove.len()), (1, 1));
     assert!(diff.remove[0].1.global && !diff.install[0].1.global);
+    // Scoped and legacy mixed-case npm names are accepted; npm compares
+    // names with case, so a respelling is a different package.
+    let legacy = parse("[[npm]]\nname = \"JSONStream\"\n[[npm]]\nname = \"@types/node\"");
+    let lowered = parse("[[npm]]\nname = \"jsonstream\"\n[[npm]]\nname = \"@types/node\"");
+    let diff = PackagesToml::diff(&legacy, &lowered);
+    assert_eq!((diff.install.len(), diff.remove.len()), (1, 1));
     let lower = parse("[[pip]]\nname = \"requests\"");
     let upper = parse("[[pip]]\nname = \"Requests\"");
     assert!(PackagesToml::diff(&lower, &upper).is_empty());
@@ -570,6 +576,25 @@ fn packages_compare_like_their_managers() {
             "[[npm]]\nname = \"left-pad\"\nversion = \"npm:evil\"",
             "plain version",
         ),
+        (
+            "[[npm]]\nname = \"left-pad\"\nversion = \"..\"",
+            "plain version",
+        ),
+        (
+            "[[npm]]\nname = \"left-pad\"\nversion = \".\"",
+            "plain version",
+        ),
+        (
+            "[[npm]]\nname = \"left-pad\"\nversion = \"x.tgz\"",
+            "plain version",
+        ),
+        ("[[npm]]\nname = \"user/repo\"", "npm package name"),
+        ("[[npm]]\nname = \"x@..\"", "npm package name"),
+        ("[[npm]]\nname = \"foo.tgz\"", "npm package name"),
+        ("[[npm]]\nname = \"@scope\"", "npm package name"),
+        ("[[pip]]\nname = \"foo.whl\"", "PyPI"),
+        ("[[pip]]\nname = \"foo.tar.gz\"", "PyPI"),
+        ("[[pip]]\nname = \"foo-\"", "PyPI"),
     ] {
         let error = PackagesToml::parse(&format!("schema = 1\n{text}"))
             .unwrap_err()

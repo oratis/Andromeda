@@ -110,8 +110,9 @@ fn valid_profile(name: &str) -> bool {
 }
 
 /// The host of an `https://` URL: no user information, an optional
-/// numeric port, a host name or IP address that [`HostPattern::exact`]
-/// accepts.
+/// numeric port, and a host name or IPv4 address that
+/// [`HostPattern::exact`] accepts. A bracketed IPv6 literal is refused
+/// (fail closed).
 fn https_host(url: &str) -> Option<HostPattern> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;

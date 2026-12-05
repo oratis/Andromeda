@@ -62,6 +62,13 @@ fn valid_version(version: &str) -> bool {
 /// else, so the preview would not show what runs.
 fn manager_rule(manager: PackageManager, e: &PackageEntry) -> Option<&'static str> {
     let name = e.name.as_str();
+    let version = e.version.as_deref();
+    let archive = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        [".tgz", ".tar", ".tar.gz", ".tar.bz2", ".zip", ".whl"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+    };
     match manager {
         // apt reads a trailing `-` as "remove" and `+` as "install"; Debian
         // names are lowercase letters, digits, `+`, `-` and `.`.
@@ -73,36 +80,81 @@ fn manager_rule(manager: PackageManager, e: &PackageEntry) -> Option<&'static st
         {
             Some("is not a Debian package name")
         }
-        // pip reads a name with `/` as a path and `@` as a direct reference.
-        PackageManager::Pip if name.contains(['/', '@']) => Some("is not a PyPI project name"),
-        // npm versions like `npm:other` or `file:..` install something else.
-        PackageManager::Npm if e.version.as_deref().is_some_and(|v| v.contains(':')) => {
+        // pip: PEP 508 names only. `/` is a path, `@` a direct reference,
+        // and an archive name may install a local file.
+        PackageManager::Pip if !pep508_name(name) || archive(name) => {
+            Some("is not a PyPI project name")
+        }
+        // npm: `name` or `@scope/name`. Any other `/` is a GitHub shorthand,
+        // an `@` after the start smuggles in a spec, an archive name is a file.
+        PackageManager::Npm if !npm_name(name) || archive(name) => {
+            Some("is not an npm package name")
+        }
+        // npm versions like `npm:other`, `file:..`, `..` or `x.tgz` install
+        // something else than the named package.
+        PackageManager::Npm
+            if version.is_some_and(|v| v.contains(':') || v.starts_with('.') || archive(v)) =>
+        {
             Some("version must be a plain version, not an alias or a location")
         }
         _ => None,
     }
 }
 
+/// A PEP 508 project name: ASCII letters and digits, with `.`, `_` and `-`
+/// only between them.
+fn pep508_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let edge = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    edge(bytes.first())
+        && edge(bytes.last())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+}
+
+/// `name` or `@scope/name`, each part from npm's allowed characters (legacy
+/// mixed-case names included).
+fn npm_name(name: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with('.')
+            && !p.starts_with('_')
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    };
+    match name.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, rest)| part(scope) && part(rest)),
+        None => part(name),
+    }
+}
+
 /// The identity of an installation: the manager, the name as the manager
-/// compares it (PEP 503 for pip, case-insensitive elsewhere) and, for npm,
-/// whether it is global.
+/// compares it (PEP 503 for pip; npm is case-sensitive, because legacy
+/// mixed-case names like `JSONStream` are distinct packages; apt, pkg and
+/// cargo names are compared without case) and, for npm, whether it is
+/// global.
 fn identity(manager: PackageManager, e: &PackageEntry) -> (u8, String, bool) {
-    let name = if manager == PackageManager::Pip {
-        let mut out = String::new();
-        for part in e
-            .name
-            .to_ascii_lowercase()
-            .split(['-', '_', '.'])
-            .filter(|p| !p.is_empty())
-        {
-            if !out.is_empty() {
-                out.push('-');
+    let name = match manager {
+        PackageManager::Pip => {
+            let mut out = String::new();
+            for part in e
+                .name
+                .to_ascii_lowercase()
+                .split(['-', '_', '.'])
+                .filter(|p| !p.is_empty())
+            {
+                if !out.is_empty() {
+                    out.push('-');
+                }
+                out.push_str(part);
             }
-            out.push_str(part);
+            out
         }
-        out
-    } else {
-        e.name.to_ascii_lowercase()
+        PackageManager::Npm => e.name.clone(),
+        _ => e.name.to_ascii_lowercase(),
     };
     (manager as u8, name, e.global)
 }
