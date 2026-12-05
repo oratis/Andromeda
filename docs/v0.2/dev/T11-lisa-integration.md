@@ -81,6 +81,10 @@ integrations/lisa/
 crates/andromeda-cli/src/{gate,lisa_shim}/   # `andromeda gate …`、`andromeda lisa-shim …`
 ```
 
+现状（T11-4）：`integrations/lisa/` 同时是 Rust crate `andromeda-lisa`（`Cargo.toml`、`src/`），放 T04、T08 与 CLI 共用的纯数据与布局代码：
+[`layout.rs`](../../../integrations/lisa/src/layout.rs) 是 §4.12 表的代码形式（`classify`），[`prepare.rs`](../../../integrations/lisa/src/prepare.rs) 实现预检 P2 与 P3 的固定部分。
+T08 依赖这个 crate 做 LISA 域的归类、对齐与漂移检查，不再各自抄一份表。
+
 镜像内（T12 §4.2）：Node 在 `/usr/lib/andromeda/node/`，LISA 在 `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/`（另有 `/usr/bin/lisa` 包装脚本），
 垫片目录 `/usr/lib/andromeda/lisa-shim/bin/`，全部 root 所有、只读。
 
@@ -232,6 +236,22 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
   `<T>` = (F04 `[approvals] call_ttl_seconds` + 60) × 1000，缺省 660000；`<W>` = `call_ttl_seconds` + 30，缺省 630。
   不变量：`<W>` ≤ `<T>`/1000 − 25，即 gate 的期限一定先于 LISA 的超时到达；`andromedad --check` 校验。
 
+现状（T11-5，[`plugin/`](../../../integrations/lisa/plugin/) 与 [`src/plugin.rs`](../../../integrations/lisa/src/plugin.rs)）：出厂模板里二进制路径写作 `@ANDROMEDA@`（由 `Paths::bin(Executable::Andromeda)` 代入，
+仓库里不写死安装路径）、`<W>` 写作 `@WAIT_SECONDS@`、`<T>` 写作字符串 `"@PRE_TIMEOUT_MS@"`（代入为 JSON 数字）、版本写作 `@VERSION@`。
+`render` 拒绝相对路径或含空格、`$`、`;`、`..` 等的二进制路径，并在代入后校验：JSON 合法，每个钩子都是 `type = "command"`、以 `exec <二进制> gate ` 开头、
+不含 `` ` ``、`$`、`;`、`|`、`&`、换行，且有数字 `timeout`；`matcher` 必须带 `^…$` 锚或恰为 `.*`。`HookTiming::from_call_ttl` 按上式算 `<T>`、`<W>` 并检查
+`<W>` ≤ `<T>`/1000 − 25，`call_ttl_seconds` 限 1 秒到 7 天。`materialize` 把渲染结果写成 `plugins/andromeda/` 下属 `andromeda` 的真实目录（目录 0755、文件 0644），
+内容不同即覆盖，多余文件、符号链接一律删除，均计入 `reverted`（T04 记 `drift.reverted`）。插件里的 `skills/` 随 T11-13 的系统技能加入。
+
+现状（T11-5 评审后）：`render` 只接受 `&Paths`，自己取 `bin(Executable::Andromeda)`，结构上保证路径来自 `Paths`；字符集另放过 `~` 与 `=`（以 `/` 开头的词里两者都不被 shell 解释，Android 的原生库目录含这两个字符，M4）。
+渲染出的 `hooks.json` 必须与 `expected_hooks`（按本节的表在代码里构造）**完全相等**：四个事件各恰好一次、各恰好一个钩子，子命令（`pre`/`post`/`prompt`/`end`）、`--wait-seconds <W>`、
+各自的 `timeout`（`<T>`、15000、10000、10000）与 matcher（minimal 等于 `MINIMAL_MATCHER` 常量，full 为 `.*`）都逐字核对；`^bash$` 这类带锚但收窄的 matcher、`^a|b$` 这类没有整体锚定的写法、
+缺事件、多事件、子命令对调都被拒绝。模板来自安装路径（`PluginTemplates::load`），对损坏或过期的安装，这是唯一的防线。
+`HookTiming` 的字段私有，只能经 `from_call_ttl` 构造；`check` 另要求 `<T>` ≤ 2³¹ − 1 ms（Node 把更大的定时器延迟当作 1 ms：LISA 会立刻杀掉钩子，等于放行），`<W> + 25` 用 `checked_add`。
+`materialize` 先确认 `plugins/` 已是 P2 准备好的样子（真实目录、属 `andromeda`、组与模式按路径表），否则 `NotPrepared`、什么也不写；
+目录与文件的属主、属组、模式取自 `classify()`，内容相同但属主或模式不对的条目经描述符修正并计入 `repaired`，链接数不为 1 的文件按篡改重写；两档的三个文件整份渲染结果由 golden 锁定
+（`integrations/lisa/tests/golden/plugin/`，`UPDATE_GOLDEN=1` 更新）。
+
 `<MATCHER>`（正则，`src/hooks/runner.ts:49-57` 不加锚，这里自己加）：
 
 | 档位 | 正则 | 用途 |
@@ -292,7 +312,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
  3 会话 S（顺序即 T10 §4.6.8 外壳的会话解析，见 §12）：
      --session → ANDROMEDA_SESSION → 由 SESSION_ID 映射：
      POST /v2/sessions {origin, client_ref:"lisa:<SESSION_ID>"}（T03 §4.8；同一 client_ref 返回已有会话，见 §4.5.4）
-     新建且该表面要求初始污点（§4.7）→ 立即 POST /v2/sessions/S/taint，在本次授权之前完成
+     该表面要求初始污点（§4.7）且返回的会话还不带这一来源 → 立即 POST /v2/sessions/S/taint，在本次授权之前完成
+     （不只在 201 新建时：先前的钩子可能建了会话、却在污点请求生效前被中断，之后每次都得到 200）
  4 本地检查（不经内核）
    a TOOL_NAME == "bash" 且 $LISA_HOME/sessions/<SESSION_ID>.jsonl 首行的 sandboxMode == "danger-full-access" → 退出 2（F13）
    b TOOL_INPUT 不是合法 JSON → 退出 2
@@ -314,6 +335,29 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 `prompt`（仅 CLI）：确保会话存在；`GET /v2/health` 显示紧急停止，或会话预算任一维度用尽 → 退出 2；否则 0。
 `end`（仅 CLI）：`POST /v2/sessions/S/close`，总是退出 0。
 
+现状（T11-6，含 T10-7 的外壳，[`crates/andromeda-cli/src/gate/`](../../../crates/andromeda-cli/src/gate/mod.rs)）：`gate pre` 只在内核判定 `allow` 时以 0 退出。
+信号与 panic：`signal-hook` 的迭代器线程在收到 SIGTERM、SIGINT、SIGHUP 时写 TIMEOUT 文案并以 2 退出，panic 钩子同样以 2 退出；`post` 被中断时退出 1，`end` 退出 0。
+会话：`--session` → `ANDROMEDA_SESSION` → `SESSION_ID`（`POST /v2/sessions`，`client_ref = lisa:<SESSION_ID>`；Web 以外的表面在返回 201 新建时，先写
+`unknown: taint-untracked:<表面>` 的污点再做任何授权；`ANDROMEDA_LISA_SURFACE` 缺失或不认识时按看不全污点来源处理）。第 4a 步按 LISA 会话日志首行的
+`sandboxMode` 拒绝 `bash`，文案码 `danger_full_access_session`。等待批准按 F04 §4.1：期限取 `--wait-seconds` 与事项 `expires_at + 5 s` 中较早者；
+长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次。
+`prompt` 检查 `GET /v2/health` 的 `stopped.active` 与 `GET /v2/sessions/{id}` 的 `budget`、`usage`。第 5 步（Warden 污点导入）与第 8 步（放行后的钩子侧污点）
+随 T11-8；第 6 步的翻译在 T11-7 之前按 §4.6 最后一行（未知工具 → `ExternalCall{service:"lisa", operation:<工具名>}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
+工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
+
+现状（T11-6 评审后）：
+- 判定：应答反序列化为 T01 `Decision` 并调用 `validate_for(&request)`：缺字段、多字段、`audit_seq` 为 0、`call` 不是本次请求的、风险与动作的最高风险不符，都按 UNAVAILABLE 退出 2；只有通过校验的 `allow` 以 0 退出。
+- 污点：每次解析会话都确保初始污点，返回的 `session.taint.sources` 已含 `taint-untracked:<表面>` 时才跳过；在 T11-8 导入 Warden 污点之前，Web 会话同样以污点开始。
+- 会话：设置了但为空的 `ANDROMEDA_SESSION` 是错误（不再落到 `SESSION_ID`）；`SESSION_ID` 只能含字母、数字与 `._-`（不含 `:`，`lisa:<id>` 不会与垫片的 `lisa:<id>:subagent` 等兜底引用相撞）。
+- 第 4a 步只读 `$LISA_HOME/sessions/<SESSION_ID>.jsonl` 的首行、至多 64 KiB，`LISA_HOME` 取自 `Paths`（00 §3），不取钩子环境；日志存在但首行不是 JSON（含非 UTF-8）时以 `session_log_unreadable` 拒绝 `bash`。
+- 等待批准：期间登记待撤销的事项；到期放弃时（2 秒内）、以及信号路径上（300 毫秒内）调用 `POST /v2/approvals/{id}/cancel`。信号路径的时限很短，因为进程退出之前若再被 SIGKILL，仍会被 LISA 记为放行。
+  长轮询只在“像守护进程重启”的失败（连不上、连接在应答前关闭）时视为无变化并退避重试；非 JSON、版本不符、HTTP 错误都以 2 退出。`--wait-seconds` 溢出时视为没有自身期限，不会 panic。
+- `post`：先从原始环境读出 `TOOL_RESULT` 与令牌（字节，不要求 UTF-8），含令牌即先写出并 flush 脱敏结果、把信号与 panic 的退出码提到 2，然后才上报结果；上报挂住时 LISA 超时发来的 SIGTERM、panic、其余变量不是 UTF-8，都以 2 退出，LISA 用的是脱敏后的文本。
+- `prompt` 的预算按 T01 `Budget::exhausted_by` 判定，`budget`、`usage` 缺失或畸形时以 2 退出。
+- 守卫：先装 panic 钩子再起信号线程（`thread::Builder`，失败即以失败码退出）；除 SIGTERM、SIGINT、SIGHUP 外，SIGQUIT、SIGUSR1/2、SIGALRM、SIGXCPU、SIGXFSZ、SIGVTALRM、SIGPROF 同样捕获。
+- 文案：拒绝码与说明都压成一行（控制字符与 U+2028/2029 换成空格，码至多 80 字符）；批准被拒等按 §4.5.3 的表写作 `the human declined`，附上备注或取消原因。
+- 测试：只在测试构建（`debug_assertions`）里，`ANDROMEDA_GATE_TEST_PANIC` 让 gate 主动 panic，用来验证 panic 以 2 退出；发布构建不含这段代码。
+
 #### 4.5.3 退出码与文案
 
 | 结果 | 退出码 | stderr（模型可见；Web 工具卡片只显示前 200 字符，`src/agent.ts:585`、`src/web/server.ts:6530`） |
@@ -326,7 +370,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 | 收到 SIGTERM、SIGINT、SIGHUP（含 LISA 的钩子超时） | 2 | `[andromeda] TIMEOUT — policy decision did not complete. Not executed.` |
 | panic | 2 | 同 UNAVAILABLE；panic 钩子里直接 `exit(2)` |
 
-失败即拒绝的边界：LISA 只对退出码 2 阻断（`src/hooks/runner.ts:71`），被信号杀死记为 0（`:39`），其他非零退出码也放行；派生失败（`:33`、`:77`）阻断。因此 gate 的每条路径都必须显式 `exit(2)`。**SIGKILL 无法捕获**：若 gate 被 SIGKILL（OOM、外部 `kill -9`；LISA 自己在 v0.34.0 只发 SIGTERM），这次调用会不经判定地执行。这是残余风险，写入姿态说明，由 L9 关闭。
+失败即拒绝的边界：LISA 只对退出码 2 阻断（`src/hooks/runner.ts:71`），被信号杀死记为 0（`:39`），其他非零退出码也放行；派生失败（`:33`、`:77`）阻断。因此 gate 的每条路径都必须显式 `exit(2)`。
+gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 的现状）；**SIGKILL 与故障类信号（SIGSEGV、SIGBUS、SIGILL、SIGFPE）无法捕获**：若 gate 被 SIGKILL（OOM、外部 `kill -9`；LISA 自己在 v0.34.0 只发 SIGTERM），这次调用会不经判定地执行。这是残余风险，写入姿态说明，由 L9 关闭。
 
 #### 4.5.4 内核需要提供的配套（新增，见 §12）
 
@@ -380,6 +425,21 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 
 M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12），内核以 `deny_rule` 拒绝并审计；T02 落地前 gate 本地拒绝，文案同 DENIED，代码 `deny_rule: lisa_unconfined_spawn`。
 `tool-map.toml` 是本表的机器可读版本；gate 的翻译函数与一致性测试（§8）都从它生成用例。
+
+现状（T11-7，[`tool-map.toml`](../../../integrations/lisa/tool-map.toml)、[`gate/translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs)）：每行给 `names`、`translate`（翻译器种类）、
+可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
+补充的实现规则：输入里的路径相对钩子的**物理** cwd 解析，逐个分量处理：已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加，其后的 `..` 只去掉它；
+悬空的符号链接拒绝；最后才折叠工作区别名（`hook::physical` 再 `hook::fold`），不做先于链接解析的词法 `..` 折叠，策略看到的是写入真正到达的路径（T11-7 评审后修正）。路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
+路径字段不是字符串、URL 不是 http(s)、补丁里没有文件头等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时读输入的 `timeout`（毫秒，字段名**待核实**）；
+`apply_patch` 按 `*** Add File:`、`*** Update File:`、`*** Delete File:`、`*** Move to:` 文件头取路径（LISA 实际接受的补丁格式**待核实**，T11-14）；
+`Update File` 后接 `Move to` 生成 `MoveFile`（源、目标）；以 `***` 开头却不是已知文件头的行、缩进的文件头都拒绝。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
+简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
+M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
+`scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
+第三方 `mcp__<server>__<t>` 的操作名按工具名的动词粗分为 `read`/`write`（与 Warden 的名称推断是否一致**待核实**，T11-14）；`mcp__andromeda__andromeda_exec`
+按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
+T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
+尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
 
 ### 4.7 会话生命周期映射
 
@@ -534,7 +594,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | `skills/<slug>/`（能力仓创建） | 结构 | — | `andromeda:lisa` | 2770 | — |
 | `skills/<slug>/SKILL.md` | 自由 | 2 / `Skill` | 能力仓写：`andromeda:lisa`；LISA 写：`lisa:lisa` | 0660 | 否 |
 | `skills/<slug>/tool.js`、`approved.json` | **拒绝**（F20，可执行内容不得在 LISA 进程内运行） | — | — | — | — |
-| `skills/<slug>/**`（其余） | 受保护 | 2 / `Skill` | `andromeda:lisa` | 0640 / 0750 | 否 |
+| `skills/<slug>/**`（其余） | 受保护（**只靠漂移扫描**，见下） | 2 / `Skill` | `andromeda:lisa` | 0640 / 0750 | 否 |
 | `warden/`、`warden/rules.json`（仅首次初始化时的种子，§4.10） | 不跟踪 | — | 初始 `andromeda:lisa`，之后由 LISA 替换为 `lisa` 所有 | 2770 / 0660 | — |
 
 说明：
@@ -546,6 +606,20 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 - 不跟踪（LISA 自有状态，不进代际）：`memory/`、`soul/`、`sessions/`、`reflections/`、`kb/`、`tasks/`、`task-workspaces/`、`warden/`、`improvements/`、
   `autonomy/`、`heartbeat-state.json`、`heartbeat.lock`、`active-web-session.txt`、`.cache/`、`.local/` 以及其余一切。
 - 漂移（T08 §4.9）：受保护路径出现 `lisa` 写入 → 还原；`skills/andromeda-*` 下出现任何非出厂内容 → 删除并记 `drift.reverted`。
+- `skills/<slug>/` 是 2770、不带 sticky：`lisa` 能在其中改名、删除、替换能力仓写入的文件（改名同一目录下 0750 的子目录也不需要该子目录的写权限）。
+  决定（T11-4 评审后）：保持 2770，因为本仓库无法确认 LISA 写 `SKILL.md` 的方式——若它先写临时文件再 `rename` 覆盖，sticky 会让它对能力仓写入的 `SKILL.md` 失败。
+  这些路径在 `Classification::guard` 里标为 `Guard::DriftScan`：权限挡不住，只靠 T08 的漂移扫描（§4.9）还原。T11-1 的探测确认 LISA 原地写 `SKILL.md` 之后，改为 3770 并把它们改标 `Guard::Permissions`。
+  同理，`skills/` 是 3770，`lisa` 能自建 `skills/andromeda-x`，只能由漂移扫描删除；§8 的隔离测试据此只断言 `lisa` 不能改动出厂的 `skills/andromeda-*`。
+- 现状（T11-4）：`skills/<slug>` 与 `plugins/<名>` 的名字须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`（小写：`ANDROMEDA` 冒充不了 `andromeda`；不能以 `.` 开头），否则按“拒绝”处理；`.gitconfig` 的固定内容为 `[user] name = LISA、email = lisa@localhost`
+  加 `[core] hooksPath = /dev/null`（LISA 自有仓库里的 git 钩子不执行）；`config.env` 只有一行注释。`prepare_lisa_home` 在每次启动 `lisa` 前：
+  建出结构目录并修正属组与模式，目录属主不是 `andromeda` 即拒绝启动（`ForeignOwner`，提示 `andromeda rescue fix-perms`）；`LISA_HOME` 本身不是真实目录（例如指向别的卷的符号链接）也拒绝启动（`NotADirectory`），不删除、不重建；
+  `.home/` 与 `config.env` 的内容不符即覆盖，`.home/` 里除四个登录脚本与 `.gitconfig` 之外的条目一律删除（例如带 `core.fsmonitor` 的 `.config/git/config`）；
+  三个占位文件缺失则创建，内容属于代际不覆盖。kernel 拥有的文件条目只在“普通文件、属主是 `andromeda`、链接数为 1”时才被信任；符号链接、目录、指向别的文件的硬链接、别人拥有的文件
+  都删除后重建（不拒绝启动：父目录带 sticky 且归 kernel，kernel 可以删除）。`warden/` 在仍是 0700 时写入种子，之后才改为 2770；`warden/` 仍归 kernel 而 `rules.json` 缺失时补写。
+  属主与模式一律经已打开的描述符设置（`fchown`、`fchmod`，目录与文件以 `O_NOFOLLOW | O_NONBLOCK` 打开），从不按路径设置，路径被换掉也改不到别处；设置后读回模式，
+  不符（例如 `andromeda` 不在 `lisa` 组时 setgid 被内核悄悄去掉）即报错（`ModeNotApplied`）。临时文件以 `O_CREAT | O_EXCL` 创建，不跟随链接，写完后按名 `rename`。
+  改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。“`lisa` 不能删除、改名、替换 `mcp.json`、`config.env`、`.home/*`，不能在 `.home/` 里建文件”
+  由一条以第二个 UID 运行 `sh` 的测试验证（只在 root 下运行，`the_harness_account_cannot_touch_kernel_entries`）。
 
 ### 4.13 失败路径
 

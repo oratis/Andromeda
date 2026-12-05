@@ -1,0 +1,466 @@
+//! The `andromedad` side of the spawn protocol: one long-lived control
+//! connection plus one connection per process (T06 §4.3.2).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use thiserror::Error;
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use super::codec::{read_frame, write_frame};
+use crate::proto::{
+    Account, Applied, Attach, Attached, CapabilitiesQuery, ClientMessage, DecodeError, Direction,
+    ErrorMessage, Exit, Frame, Hello, HelloOk, HelperCapabilities, HelperMessage, KillAll,
+    KillAllOk, LiveSpawn, PROTOCOL_VERSION, ReadFrameError, Role, Signal, SignalRequest,
+    SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started, Unblock,
+};
+
+/// Interval of the control connection keepalive (T06 §4.3.2).
+pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Connecting plus the `hello` exchange.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the helper may take to answer a request once it is the next
+/// one to be answered (answers come in order). `ping` included.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// `capabilities {refresh: true}` reruns the selfcheck.
+pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A failure talking to the helper.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("helper connection: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("helper connection: {0}")]
+    Frame(#[from] ReadFrameError),
+    #[error("helper sent an undecodable message: {0}")]
+    Decode(#[from] DecodeError),
+    #[error("helper rejected the request: {} {}", .0.code, .0.message)]
+    Rejected(ErrorMessage),
+    #[error("helper speaks protocol {0}, this build speaks {PROTOCOL_VERSION}")]
+    ProtocolMismatch(u32),
+    #[error("unexpected helper message {0}")]
+    Unexpected(String),
+    #[error("helper connection lost")]
+    Lost,
+    #[error("helper did not answer in time")]
+    Timeout,
+}
+
+/// Events pushed on the control connection.
+#[derive(Debug, Clone)]
+pub enum ControlEvent {
+    CapabilitiesChanged(Box<HelperCapabilities>),
+    Disconnected,
+}
+
+type Reply = oneshot::Sender<Result<HelperMessage, ClientError>>;
+
+/// A request on its way: the answer channel and how long the helper may
+/// take once this request is next in line.
+struct Pending {
+    reply: Reply,
+    timeout: Duration,
+}
+
+/// The control connection. Requests are answered in order.
+pub struct SpawnerClient {
+    socket: PathBuf,
+    client: String,
+    hello: HelloOk,
+    requests: mpsc::Sender<(ClientMessage, Pending)>,
+    events: broadcast::Sender<ControlEvent>,
+}
+
+async fn send(writer: &mut OwnedWriteHalf, message: &ClientMessage) -> Result<(), ClientError> {
+    let frame = message
+        .to_frame()
+        .map_err(|err| ClientError::Unexpected(err.to_string()))?;
+    write_frame(writer, &frame, Direction::ToHelper).await?;
+    Ok(())
+}
+
+async fn receive(reader: &mut OwnedReadHalf) -> Result<HelperMessage, ClientError> {
+    match read_frame(reader, Direction::ToClient).await? {
+        Some(Frame::Control(text)) => Ok(HelperMessage::decode(&text)?),
+        Some(other) => Err(ClientError::Unexpected(format!(
+            "{:?} frame",
+            other.frame_type()
+        ))),
+        None => Err(ClientError::Lost),
+    }
+}
+
+async fn handshake(
+    socket: &Path,
+    client: &str,
+    role: Role,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf, HelloOk), ClientError> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_now(socket, client, role))
+        .await
+        .map_err(|_| ClientError::Timeout)?
+}
+
+async fn handshake_now(
+    socket: &Path,
+    client: &str,
+    role: Role,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf, HelloOk), ClientError> {
+    let stream = UnixStream::connect(socket).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    send(
+        &mut writer,
+        &ClientMessage::Hello(Hello {
+            protocol: PROTOCOL_VERSION,
+            client: client.to_owned(),
+            role,
+        }),
+    )
+    .await?;
+    match receive(&mut reader).await? {
+        HelperMessage::HelloOk(ok) if ok.protocol == PROTOCOL_VERSION => Ok((reader, writer, ok)),
+        HelperMessage::HelloOk(ok) => Err(ClientError::ProtocolMismatch(ok.protocol)),
+        HelperMessage::Error(err) => Err(ClientError::Rejected(err)),
+        other => Err(ClientError::Unexpected(format!("{other:?}"))),
+    }
+}
+
+impl SpawnerClient {
+    /// Open the control connection and complete the handshake.
+    ///
+    /// # Errors
+    /// Fails when the socket cannot be reached, the helper rejects the
+    /// connection or speaks another protocol version.
+    pub async fn connect(socket: &Path, client: &str) -> Result<Self, ClientError> {
+        let (mut reader, mut writer, hello) = handshake(socket, client, Role::Control).await?;
+        let (requests, mut queue) = mpsc::channel::<(ClientMessage, Pending)>(16);
+        let (events, _) = broadcast::channel(16);
+        let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Pending>();
+
+        // Writer: forwards requests, sends the keepalive, and remembers
+        // whom to answer.
+        tokio::spawn(async move {
+            let mut ping = tokio::time::interval(PING_INTERVAL);
+            ping.tick().await;
+            loop {
+                let (message, pending) = tokio::select! {
+                    request = queue.recv() => match request {
+                        Some(request) => request,
+                        None => break,
+                    },
+                    _ = ping.tick() => {
+                        let (reply, _ignored) = oneshot::channel();
+                        (ClientMessage::Ping {}, Pending { reply, timeout: REQUEST_TIMEOUT })
+                    }
+                };
+                if let Err(err) = send(&mut writer, &message).await {
+                    let _ = pending.reply.send(Err(err));
+                    break;
+                }
+                if pending_tx.send(pending).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Frames: read whole messages on their own task, so that waiting
+        // for a deadline never abandons a half-read frame.
+        let (frames_tx, mut frames) = mpsc::channel::<Result<HelperMessage, ClientError>>(4);
+        tokio::spawn(async move {
+            loop {
+                let message = receive(&mut reader).await;
+                let failed = message.is_err();
+                if frames_tx.send(message).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+
+        // Dispatcher: answers requests in order and forwards pushed
+        // events. The request next in line must be answered within its
+        // timeout; otherwise the helper is considered stuck and the
+        // connection is dropped (answers could no longer be matched).
+        let pushed = events.clone();
+        tokio::spawn(async move {
+            let mut head: Option<(Reply, tokio::time::Instant)> = None;
+            let mut failure = ClientError::Lost;
+            loop {
+                if head.is_none()
+                    && let Ok(next) = pending_rx.try_recv()
+                {
+                    head = Some((next.reply, tokio::time::Instant::now() + next.timeout));
+                }
+                let deadline = head.as_ref().map(|(_, at)| *at);
+                tokio::select! {
+                    message = frames.recv() => match message {
+                        Some(Ok(HelperMessage::CapabilitiesChanged(update))) => {
+                            let _ = pushed.send(ControlEvent::CapabilitiesChanged(update.capabilities));
+                        }
+                        Some(Ok(message)) => match head.take() {
+                            Some((reply, _)) => {
+                                let _ = reply.send(Ok(message));
+                            }
+                            None => break,
+                        },
+                        Some(Err(_)) | None => break,
+                    },
+                    next = pending_rx.recv(), if head.is_none() => match next {
+                        Some(next) => {
+                            head = Some((next.reply, tokio::time::Instant::now() + next.timeout));
+                        }
+                        None => break,
+                    },
+                    () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                        failure = ClientError::Timeout;
+                        break;
+                    }
+                }
+            }
+            let _ = pushed.send(ControlEvent::Disconnected);
+            let lost = |failure: &ClientError| match failure {
+                ClientError::Timeout => ClientError::Timeout,
+                _ => ClientError::Lost,
+            };
+            if let Some((reply, _)) = head {
+                let _ = reply.send(Err(lost(&failure)));
+            }
+            pending_rx.close();
+            while let Some(pending) = pending_rx.recv().await {
+                let _ = pending.reply.send(Err(lost(&failure)));
+            }
+        });
+
+        Ok(Self {
+            socket: socket.to_owned(),
+            client: client.to_owned(),
+            hello,
+            requests,
+            events,
+        })
+    }
+
+    /// The handshake answer, including the capability report.
+    #[must_use]
+    pub const fn hello(&self) -> &HelloOk {
+        &self.hello
+    }
+
+    /// Pushed capability changes and connection loss.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+        self.events.subscribe()
+    }
+
+    async fn request(&self, message: ClientMessage) -> Result<HelperMessage, ClientError> {
+        let timeout = match &message {
+            ClientMessage::Capabilities(CapabilitiesQuery { refresh: true }) => REFRESH_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        let (reply, rx) = oneshot::channel();
+        self.requests
+            .send((message, Pending { reply, timeout }))
+            .await
+            .map_err(|_| ClientError::Lost)?;
+        match rx.await.map_err(|_| ClientError::Lost)?? {
+            HelperMessage::Error(err) => Err(ClientError::Rejected(err)),
+            other => Ok(other),
+        }
+    }
+
+    /// The capability report, optionally rerunning the selfcheck.
+    ///
+    /// # Errors
+    /// Connection loss or an unexpected answer.
+    pub async fn capabilities(&self, refresh: bool) -> Result<HelperCapabilities, ClientError> {
+        match self
+            .request(ClientMessage::Capabilities(CapabilitiesQuery { refresh }))
+            .await?
+        {
+            HelperMessage::CapabilitiesOk(update) => Ok(*update.capabilities),
+            other => Err(ClientError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    /// Round-trip a `ping`.
+    ///
+    /// # Errors
+    /// Connection loss or an unexpected answer.
+    pub async fn ping(&self) -> Result<(), ClientError> {
+        match self.request(ClientMessage::Ping {}).await? {
+            HelperMessage::Pong {} => Ok(()),
+            other => Err(ClientError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    /// Every process the helper knows, for reconciliation (T04 §4.12).
+    ///
+    /// # Errors
+    /// Connection loss or an unexpected answer.
+    pub async fn list(&self) -> Result<Vec<LiveSpawn>, ClientError> {
+        match self.request(ClientMessage::List {}).await? {
+            HelperMessage::ListOk(list) => Ok(list.spawns),
+            other => Err(ClientError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    /// Kill every process of `accounts`, optionally freezing new spawns.
+    ///
+    /// # Errors
+    /// Connection loss, rejection or an unexpected answer.
+    pub async fn kill_all(
+        &self,
+        accounts: &[Account],
+        block_new: bool,
+    ) -> Result<KillAllOk, ClientError> {
+        match self
+            .request(ClientMessage::KillAll(KillAll {
+                accounts: accounts.to_vec(),
+                block_new,
+            }))
+            .await?
+        {
+            HelperMessage::KillAllOk(ok) => Ok(ok),
+            other => Err(ClientError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    /// Lift a freeze set by `kill_all`.
+    ///
+    /// # Errors
+    /// Connection loss, rejection or an unexpected answer.
+    pub async fn unblock(&self, accounts: &[Account]) -> Result<(), ClientError> {
+        match self
+            .request(ClientMessage::Unblock(Unblock {
+                accounts: accounts.to_vec(),
+            }))
+            .await?
+        {
+            HelperMessage::Ok {} => Ok(()),
+            other => Err(ClientError::Unexpected(format!("{other:?}"))),
+        }
+    }
+
+    /// Spawn a process on its own connection.
+    ///
+    /// # Errors
+    /// Connection failures. Validation failures arrive as
+    /// [`ProcessEvent::Rejected`].
+    pub async fn spawn(&self, request: SpawnRequest) -> Result<ProcessConnection, ClientError> {
+        self.process(ClientMessage::Spawn(Box::new(request))).await
+    }
+
+    /// Reclaim a detached service.
+    ///
+    /// # Errors
+    /// Connection failures. `not_found` and `already_attached` arrive as
+    /// [`ProcessEvent::Rejected`].
+    pub async fn attach(&self, spawn_id: SpawnId) -> Result<ProcessConnection, ClientError> {
+        self.process(ClientMessage::Attach(Attach { spawn_id }))
+            .await
+    }
+
+    async fn process(&self, first: ClientMessage) -> Result<ProcessConnection, ClientError> {
+        let (mut reader, mut writer, _) =
+            handshake(&self.socket, &self.client, Role::Process).await?;
+        send(&mut writer, &first).await?;
+        let (event_tx, events) = mpsc::channel(8);
+        let (control, mut control_rx) = mpsc::channel::<ProcessControl>(8);
+        tokio::spawn(async move {
+            while let Some(control) = control_rx.recv().await {
+                let frame = match control {
+                    ProcessControl::Signal(signal, target) => {
+                        match ClientMessage::Signal(SignalRequest { signal, target }).to_frame() {
+                            Ok(frame) => frame,
+                            Err(_) => break,
+                        }
+                    }
+                    ProcessControl::Stdin(bytes) => Frame::Stdin(bytes),
+                    ProcessControl::CloseStdin => Frame::StdinClose,
+                };
+                if write_frame(&mut writer, &frame, Direction::ToHelper)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            // Dropping the write half tells the helper the client is gone.
+        });
+        tokio::spawn(async move {
+            loop {
+                let event = match read_frame(&mut reader, Direction::ToClient).await {
+                    Ok(Some(Frame::Stdout(bytes))) => ProcessEvent::Stdout(bytes),
+                    Ok(Some(Frame::Stderr(bytes))) => ProcessEvent::Stderr(bytes),
+                    Ok(Some(Frame::Control(text))) => match HelperMessage::decode(&text) {
+                        Ok(HelperMessage::Spawned(m)) => ProcessEvent::Spawned(m),
+                        Ok(HelperMessage::Started(m)) => ProcessEvent::Started(m),
+                        Ok(HelperMessage::SpawnFailed(m)) => ProcessEvent::SpawnFailed(m),
+                        Ok(HelperMessage::Exit(m)) => ProcessEvent::Exit(m),
+                        Ok(HelperMessage::Attached(m)) => ProcessEvent::Attached(m),
+                        Ok(HelperMessage::Error(m)) => ProcessEvent::Rejected(m),
+                        Ok(other) => ProcessEvent::Lost(format!("unexpected {other:?}")),
+                        Err(err) => ProcessEvent::Lost(err.to_string()),
+                    },
+                    Ok(Some(other)) => {
+                        ProcessEvent::Lost(format!("{:?} frame", other.frame_type()))
+                    }
+                    Ok(None) => ProcessEvent::Lost("connection closed".into()),
+                    Err(err) => ProcessEvent::Lost(err.to_string()),
+                };
+                let terminal = matches!(
+                    event,
+                    ProcessEvent::Exit(_) | ProcessEvent::SpawnFailed(_) | ProcessEvent::Lost(_)
+                );
+                let rejected = matches!(&event, ProcessEvent::Rejected(m)
+                    if !matches!(m.code, crate::proto::ErrorCode::AlreadyAttached | crate::proto::ErrorCode::NotFound));
+                if event_tx.send(event).await.is_err() || terminal || rejected {
+                    break;
+                }
+            }
+        });
+        Ok(ProcessConnection { events, control })
+    }
+}
+
+/// What happens on a process connection.
+#[derive(Debug, Clone)]
+pub enum ProcessEvent {
+    Spawned(Spawned),
+    Started(Started),
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+    SpawnFailed(SpawnFailed),
+    Exit(Exit),
+    Attached(Attached),
+    /// The helper refused the request (`error`).
+    Rejected(ErrorMessage),
+    /// The connection broke before a terminal event.
+    Lost(String),
+}
+
+impl ProcessEvent {
+    /// The `applied` record of a `started` event.
+    #[must_use]
+    pub fn applied(&self) -> Option<&Applied> {
+        match self {
+            Self::Started(started) => Some(&started.applied),
+            _ => None,
+        }
+    }
+}
+
+/// Input to a running process.
+#[derive(Debug, Clone)]
+pub enum ProcessControl {
+    Signal(Signal, SignalTarget),
+    Stdin(Vec<u8>),
+    CloseStdin,
+}
+
+/// One process connection. Dropping it closes the connection, which kills
+/// the process unless it was spawned with `on_disconnect = detach`.
+pub struct ProcessConnection {
+    pub events: mpsc::Receiver<ProcessEvent>,
+    pub control: mpsc::Sender<ProcessControl>,
+}

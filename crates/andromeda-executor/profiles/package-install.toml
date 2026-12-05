@@ -1,0 +1,29 @@
+# Ring 0 sandbox profile (T06 §4.2), installed into the sandbox profile directory of Paths.
+schema = 1
+name = "package-install"
+description = "User-level npm, pip and cargo installs into the agent home"
+accounts = ["tool"]
+kinds = ["exec"]
+
+[filesystem]
+read = ["/"]
+write = ["${agent_home}", "/tmp"]
+extra_write_under = ["${agent_home}", "/tmp"]
+devices = ["/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+           "/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm"]
+deny = ["@kernel_private", "@tool_private"]
+hide_personal_mounts = true
+
+[network]
+default = "allowlist"
+max = "allowlist"
+landlock_net = false
+
+[syscalls]
+policy = "standard"
+landlock_scopes = ["signal", "abstract_unix_socket"]
+
+[process]
+oom_score_adj = 1000
+nofile = 65536
+memory_fallback = "none"

@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$",
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate pre --wait-seconds @WAIT_SECONDS@", "timeout": "@PRE_TIMEOUT_MS@"}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(bash|task|mcp|run_checks|redeploy|dispatch_agent|run_on_plan|compare_agents|signal_agent|scheduled_dispatch|github|github_link|pr_status|repo_digest|review_diff|npm_info|mcp__.+)$",
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate post", "timeout": 15000}
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate prompt", "timeout": 10000}
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {"type": "command", "command": "exec @ANDROMEDA@ gate end", "timeout": 10000}
+        ]
+      }
+    ]
+  }
+}

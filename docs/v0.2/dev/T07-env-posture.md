@@ -204,7 +204,7 @@ cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 
 #### 4.3.4 助手事实
 
-来自 T06 握手（§4.3.3），由 `andromedad` 转成 `SandboxFacts`：`uid_separation`、`features`、`landlock.abi`、`cgroup.delegated`、`egress_filter.installed`、`caps.effective`、`selftest.*.failed`、`namespaces`。这是“实际能施加什么”的唯一权威来源：本模块自己读到的内核特性只用于助手缺席时的展示与 `notes`。
+来自 T06 握手（§4.3.3），由 `andromedad` 转成 `SandboxFacts`：`uid_separation`、`features`、`landlock.abi`、`cgroup.delegated`、`egress_filter`（`installed` 且 `verified_at` 非空，即装载并回读确认）、`caps.effective`、`selftest.*.failed`、`namespaces`。这是“实际能施加什么”的唯一权威来源：本模块自己读到的内核特性只用于助手缺席时的展示与 `notes`。
 
 #### 4.3.5 挂载与个人数据
 

@@ -73,7 +73,7 @@ $ANDROMEDA_HOME/kernel/
 ├── sessions/closed/<session-id>/         关闭后整目录 rename 过来；保留期满删除
 ├── audit/<first_seq:020>.jsonl           审计分段，文件名是该段首条记录的序号（20 位补零）
 ├── audit/head.json                       最近一次落定的链尾 {seq, hash, segment, offset}，仅用于加速启动校验
-├── audit/anchors.jsonl                   清理留下的锚点 {pruned_through_seq, last_hash, ts}
+├── audit/anchors.jsonl                   清理锚点 {pruned_through_seq, last_hash, ts}；隔离与全量校验的标记行（§4.4.2）
 ├── audit/quarantine/<ts>/                链中段断裂时被隔离的分段（§4.4.3）
 ├── tasks/                                v0.1 FileTaskStore 根目录（格式不变）
 └── usage/ledger/<YYYY-MM-DD>.jsonl       用量账本（UTC 日切分）；usage/aggregates.json 为折叠快照
@@ -231,10 +231,19 @@ pub struct SessionState {
 #### 4.4.2 分段与轮转
 
 活动分段是序号最大的文件。满足任一条件即轮转：大小 ≥ 64 MiB；已打开 24 小时。轮转 = 对旧段 `sync_data` → 以下一个序号创建新段（新段首条的 `prev` 是旧段末条的哈希，链跨段连续）。
-`head.json` 每 10 000 条与正常停机时更新（原子替换），只用于缩短启动校验，丢失或过旧不影响正确性。
+`head.json` 每 10 000 条与正常停机时更新（原子替换），只用于缩短启动校验，丢失或过旧不影响正确性。它只取已同步的链尾（先取链尾再 flush），
+所以永远不会指到文件之外：启动时若它指向不存在的分段或超出活动段的链尾，说明记录被删掉了，按中段断裂处理。
 
-**保留**：已封口的分段在早于 90 天或审计总量超过 1 GiB 时，从最旧的开始删除。删除前先向 `anchors.jsonl` 追加
-`{"pruned_through_seq":N,"last_hash":H,"ts":…}` 并 fsync，再删文件，再写 `audit.pruned`。校验时最旧剩余分段首条的 `prev` 必须等于最后一个锚点的 `last_hash`。
+**保留**：已封口的分段在早于 90 天或审计总量超过 1 GiB 时，从最旧的开始删除。每个待删分段必须接续上一个锚点（或前一段）并整段验链通过，否则不删、报 `ChainBroken`。
+先写 `audit.pruned`（同步；`data = {through_seq, last_hash, segments, bytes}`），再向 `anchors.jsonl` 追加
+`{"pruned_through_seq":N,"last_hash":H,"ts":…}` 并 fsync，最后逐个删文件、每删一个 fsync 目录。先写记录是为了让每个锚点都有链上的 `audit.pruned` 作证：
+全量校验要求最新的清理锚点能找到对应记录，否则“追加伪造锚点再删最旧分段”就查不出来。记录写了而锚点没写时崩溃无害（什么都没删，下次重来）；
+锚点写了而文件没删完时崩溃，下次启动删掉被最新锚点覆盖的分段（前提是其中最后一段的末条正是锚点记的那条，且不是最后一个分段），补删数记入 `OpenedAudit.pruned_leftovers`。
+校验时最旧剩余分段首条的 `prev` 必须等于最后一个锚点的 `last_hash`。
+
+**锚点的其他两种行**（带 `type`，清理锚点保持上面的无 `type` 格式）：隔离 `{"type":"quarantined","first_bad_seq","after_seq","after_hash","resume_seq","dir","segments","ts"}`
+（`dir`、`segments` 相对 `audit/`，`resume_seq` 必须大于 `after_seq + 1` 才算跳号接续）；全量校验通过 `{"type":"verified","through_seq","ts"}`。
+`anchors.jsonl` 末尾的残行（追加时崩溃）启动时截掉；其他坏行拒绝启动。
 
 #### 4.4.3 校验（T04 启动第 6 步）
 
@@ -251,7 +260,7 @@ pub struct SessionState {
 | `on_broken_chain` | 行为 |
 |---|---|
 | `refuse`（默认） | 拒绝启动。stderr 说明首个坏记录的分段与序号，以及修复入口：离线运行 `andromeda rescue audit-verify`（只读定位），确认后用隔离选项（§10 建议 T10 增加）执行下一行的隔离 |
-| `quarantine` | 把从坏记录所在分段起的全部分段移到 `audit/quarantine/<ts>/`；新段以最后一条合格记录为 `prev` 继续，序号取已见最大序号 + 1（不复用）；`daemon.started.data.audit_chain = {"status":"broken","first_bad_seq":…,"last_good_seq":…,"quarantined":[…]}`；姿态增加降级原因 `audit_chain_broken`，直到操作员完成一次全量校验 |
+| `quarantine` | 先追加隔离锚点（意图），删 `head.json`，再把从坏记录所在分段起的全部分段移到 `audit/quarantine/<ts>/`（目录 0700），最后建新段：以最后一条合格记录为 `prev`，序号取已见最大序号与被隔离分段名的最大值 + 1（不复用，序号用尽时拒绝启动）。任何一步后崩溃，下次启动按最新的隔离锚点补完，不会再隔离一次；`daemon.started.data.audit_chain = {"status":"broken","first_bad_seq":…,"last_good_seq":…,"quarantined":[…]}`；姿态增加降级原因 `audit_chain_broken`，每次启动都报告，直到操作员完成一次全量校验（`verify_all` 通过后 `mark_verified` 追加 `verified` 锚点） |
 
 尾部修复与会话、账本的恢复统计写进 `daemon.started.data.recovered`（§4.9.1），不另设事件。全量校验（`andromeda audit verify`）从最旧锚点开始逐段走完上述第 3 步，并比对内存中的链尾。
 哈希链能发现截断与非 root 篡改，**不防拥有 root 或 `andromeda` 账户的人**（00 §7）。
@@ -279,31 +288,82 @@ pub struct SessionState {
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
 
+#### 4.4.5 现状（T03-5）
+
+实现在 [`audit.rs`](../../../crates/andromeda-runtime/src/audit.rs)，测试在 [`tests/audit.rs`](../../../crates/andromeda-runtime/tests/audit.rs)。
+
+- **写入**：`AuditLog::op` 生成一条写者步骤（可与会话记录同在一个事务里），`append` 写一条并返回序号。事件名必须在 `EVENT_KINDS` 里，它与 00 §7 的注册表由测试逐项比对；
+  每行都必须能解析为通过 `AuditRecord::validate` 的记录（`ChainedLog` 的 `accept`，追加与打开时都检查）。`summary` 截到 200 字符。
+  `append` 写完后才做轮转与 `head.json`，这两步失败只记日志、不让已写入的记录报错。
+- **轮转**：每次写入后检查活动段大小（≥ `segment_max_bytes`）与已开时长（≥ `segment_max_age`），满足即经写者的 `replace_log` 在写者线程里同步旧段、按其链尾创建新段，中间不会插进别的写入。
+  轮转、清理与查询开头共用一把异步锁，并发越过阈值的写入只轮转一次，查询拿到的活动段与链尾偏移一致。时长从活动段首条记录的时间算起（`OpenedAudit.active_opened_at`），不随每次启动重置。
+- **启动校验**（§4.4.3）：先补完中断的隔离与清理（§4.4.2），再按封口分段的首、末记录检查分段首序号与 `prev` 是否接续（首段对最后一个清理锚点或创世值）；活动段完整走一遍，`head.json` 指向活动段且核对通过时从它续走，否则从段首走；尾部撕裂按 T03-3 修复。
+  首行最多读一条记录的长度，非 UTF-8 或不是记录都按断裂处理。封口分段的内部只由全量校验检查，与 §4.4.3 第 2 步一致。
+- **隔离**（`on_broken_chain = "quarantine"`）：断在活动段内时从该段起隔离；断在两个分段的交界时，**交界两侧都不可信，从前一段起隔离**；`head.json` 指向已不存在的记录时什么都不移，只跳号。顺序与恢复见 §4.4.3 的表。
+  默认 `refuse` 时不改任何文件，返回 `ChainBroken`。未被 `verified` 锚点清除的隔离每次启动都以 `ChainStatus::Quarantined` 报告（`this_start` 区分是否本次发生）。
+- **全量校验**：`verify_all(dir)` 只读，从最新清理锚点起逐段 `chain::verify`，按隔离锚点跨过跳号，封口段有残尾即断裂，并要求最新清理锚点有对应的 `audit.pruned` 记录（`AnchorUnconfirmed`）；
+  `mark_verified` 追加 `verified` 锚点。T10 的 `rescue audit-verify` 与在线 `audit verify` 由此实现。
+- **锚点格式**见 §4.4.2；文件名常量 `ANCHORS`、`QUARANTINE` 与 `Paths::audit_anchors()`、`audit_quarantine()` 由测试比对。
+- **保留**：见 §4.4.2。
+- **查询**：按分段名跳过整段，只读到写者公布的链尾偏移，按 `after_seq`、事件名、会话过滤，单次最多扫描 `query_scan_max_records` 条，未完时给出续查游标 `next_after_seq`。
+  每 1000 条一个偏移点的段内稀疏索引尚未实现（按段名跳段已足够 M1 的规模，留给 T03-13 的基准决定）；按主体的范围与长轮询是 T03-11，viewer 脱敏是 T03-14。
+- **与 §4.7.1 的差异**：`append` 由调用方给出持久性（§4.7.1 默认同步），返回序号而不是 `Ack`；`prune`、`query`、`settle` 是 async（要经写者），内部做阻塞 I/O，调用方应放到阻塞池或维护任务里；
+  `verify`、`tail` 由 `verify_all` 与写者的 `heads()` 提供。
+- **测试**：跨轮转的链与重开、8 路并发写入下的轮转、时长轮转不随启动重置、`head.json` 过旧回退、尾部撕裂、默认拒绝；对抗：篡改封口段交界、截断中间段、调换段序、删除活动段、首行非 UTF-8、缺中间段（均拒绝且不改文件）、
+  伪造清理锚点（启动通过、全量校验发现）、锚点哈希不符、往回跳的隔离锚点、序号溢出；崩溃点：清理在锚点后中断（P1）、隔离在移动前或建新段前中断、隔离后新段为空时重启；`head.json` 与三种锚点的 golden；
+  清理不删验链不过的分段、清理与隔离后的全量校验。
+
 ### 4.5 用量计数
 
 调用计数（`uses`、`requests`）随 `call` 记录原子落盘；**资源用量**（token、金额、墙钟、CPU、出网字节）由 T05、T06 产生，写入 `kernel/usage/ledger/`。
 两者各走一次落盘，热路径上的授权只需写会话日志与审计。账本记录：
 
 ```json
-{"v":1,"seq":9001,"ts":"…","prev":"…","rec":{"type":"reserve","id":"<UUID>","session":"<SessionId|null>","grant":"<CapabilityId|null>",
- "principal":"harness","source":"model","provider":"anthropic","model":"claude-sonnet-x","usage":{"requests":1,"tokens_in":98304,"tokens_out":8192}}}
-{"v":1,"seq":9002,"ts":"…","prev":"…","rec":{"type":"settle","id":"<同上>","by":"gateway","usage":{"requests":1,"tokens_in":24311,"tokens_out":812}}}
+{"v":1,"seq":9001,"ts":"…","prev":"…","rec":{"type":"reserve","id":"<UUID>","reservation":{"session":"<SessionId|null>","grant":"<CapabilityId|null>",
+ "principal":"harness","source":"model","origin":"interactive","provider":"anthropic","model":"claude-sonnet-x","usage":{"uses":0,"requests":1,"tokens_in":98304,"tokens_out":8192,…}}}}
+{"v":1,"seq":9002,"ts":"…","prev":"…","rec":{"type":"settle","id":"<同上>","by":"gateway","usage":{"uses":0,"requests":1,"tokens_in":24311,"tokens_out":812,…},"exceeded_reservation":false}}
+{"v":1,"seq":9003,"ts":"…","prev":"…","rec":{"type":"record","charge":{"session":null,…,"usage":{…}}}}
 ```
+
+`usage` 总是写出 T01 `Usage` 的全部八个维度。`record` 是不经预留、事后计量的用量（T05 §4.8.3 的模型请求按此记账）。用量计入**完成时刻**（结算或记录行的 `ts`）所在的 UTC 小时与日，
+与 T05 §4.8.4 一致；未结算的预留按预留时刻计入。没有会话的用量另计为“未归属”（F05 `unattributed_daily`）。
 
 **不少计的做法：先预留、后结算。** 副作用发生前写 `reserve`（同步落盘，写不进去就拒绝该请求），结束后写 `settle`（批量落盘）。
 
 | 来源 | 预留量（上界） | 结算 |
 |---|---|---|
-| 模型请求（T05） | `requests = 1`；`tokens_out` = 网关强制的单次 `max_tokens`；`tokens_in` = 请求体字节数（**待核实**：字节级 BPE 下 token 数 ≤ 字节数，各服务商是否都成立由 T05 核对，不成立的服务商需另给上界）；`cost_usd_micros` 按价格表对预留 token 计算（无价格表则为 0） | 响应结束时按实际值 |
+| 模型请求（T05，A 模式经会话服务预留；B 模式与网关的事后计量用 `record`） | `requests = 1`；`tokens_out` = 网关强制的单次 `max_tokens`；`tokens_in` = 请求体字节数（**待核实**：字节级 BPE 下 token 数 ≤ 字节数，各服务商是否都成立由 T05 核对，不成立的服务商需另给上界）；`cost_usd_micros` 按价格表对预留 token 计算（无价格表则为 0） | 响应结束时按实际值 |
 | 执行（T06） | `wall_seconds` = `ExecConstraints.limits.wall_seconds`；`cpu_seconds` = 其值或 `wall_seconds × ⌈cpu_limit_millis / 1000⌉` | `exec.finished` 时 |
 | 出网字节（T06 出网代理） | 每放行 1 MiB 先预留下一块 | 连接关闭时按实际值 |
 
 崩溃后，没有对应 `settle` 的 `reserve` 按预留量计入，并补写一条 `"by":"recovery"` 的 `settle`。因此**可能多计、不会少计**，前提是预留量确为上界。
 一次 `settle` 若大于预留量（上界失效），按实际值记并在该 `settle` 记录里置 `"exceeded_reservation": true`，由 T05 告警。
 
-`aggregates.json`（原子替换）折叠到某个 `(文件, seq, offset, hash)` 为止：按 UTC 日 × 服务商/模型、日 × 执行资源、按会话 × 授权，外加未结算预留表。
-启动时载入快照并重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
+`aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶，外加折叠点上仍未结算的预留表；
+快照只由上一份快照与被折叠的记录本身构建，与内存状态无关，所以在后面的文件里才结算的预留重放时照样找得到。会话与授权的合计不进快照（见下）。
+启动时载入快照、删掉快照已覆盖却还没删的文件（折叠在换快照与删文件之间中断），再重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
 会话存续期 ≤ 24 小时（T02 `ceiling.envelope_ttl_seconds`），远小于账本保留期，所以重建总能找到全部记录。
+
+**现状（T03-9）**：[`usage.rs`](../../../crates/andromeda-runtime/src/usage.rs) 的 `UsageStore` 与 `UsageTicket`，测试在 [`tests/usage.rs`](../../../crates/andromeda-runtime/tests/usage.rs)。
+
+- 每个 UTC 日一个 `usage/ledger/<YYYY-MM-DD>.jsonl`，用 `ChainedLog` 跨日接续（新的一天经写者的 `replace_log` 在写者线程里开新文件，并发的调用方经一把异步锁只换一次）。
+  行的形状见上；预留的各字段放在嵌套的 `reservation` 里（serde 的 `flatten` 与 `deny_unknown_fields` 不能同用）。
+- `reserve_if(what, now, check)`：在账本锁内对已含全部先前预留的合计运行 `check`（`LedgerView` 给出会话、授权与 `totals(&[LedgerKey])`），通过即先计入内存再同步落盘，
+  写不进去就撤回，所以并发的调用方不会同时通过一个只够一份的上限；`reserve` 是不带检查的版本。写入在独立任务里完成，调用方中途放弃也不会让内存与文件不一致。
+  `record(charge, at)` 记事后计量的用量：立即计入内存，写入为 `Batched`；写入失败也不撤回（用量已经发生）。
+- 结算：`UsageTicket::settle(self, actual, by, now) -> Result<(), UsageError>`（比上文接口多了结算方与时间），在独立任务里完成；同一预留同时只能有一个结算在写（`settling` 集合），
+  第二个得到 `NotOpen`。实际值超过预留量照实记录并置 `exceeded_reservation`，同时记一条告警日志。票据未结算就被丢弃时，在有 tokio 运行时的情况下补写 `"by":"dropped"`。
+- 合计以 `u128` 累加，对外饱和到 `u64`：一个按 `u64::MAX` 预留、按 0 结算的请求不会抹掉同一天的其他花费。窗口：`totals(&[LedgerKey])`（`Day`、`Month`、`UnattributedDay`、`OriginDay`，T05 §4.8.4），
+  `between(from, to)`、`session`、`grant`、`day`（`DayTotals`：总计、未归属、按服务商/模型、按来源、按来源类型、按小时的桶）。
+- 启动：载入快照（其中未结算的预留重新计入会话与授权），删掉快照已覆盖的残留文件（`compaction_leftovers`），校验全部保留的日文件（只有最后一个文件可以有撕裂尾并被修复），重放出合计。
+  `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
+- 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
+  先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
+- 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并经 `reserve_if` 预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
+- 与 T05 §4.8.4 的对应：`record_model` 对应 `record`（异步，经写者；`at` 取完成时间）；`totals` 同名；`query` 的按小时桶由 `day().hours` 提供，按会话的部分取会话记录。
+  四类 token 明细与 `outcome` 不进账本，记在 `model.request` 审计事件里（T05 G16）。
+- 测试：预留与结算的替换、三种行的 golden、日/月/来源/未归属窗口与按小时桶、按完成时刻计入、跨午夜结算后折叠再重启、折叠时仍未结算的预留、折叠在删文件前中断、
+  折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改。
 
 ### 4.6 v0.1 `FileTaskStore`
 
@@ -353,8 +413,9 @@ pub enum StoreError {
     #[error("{path} is corrupt at byte {offset}: {reason}")] Corrupt { path: PathBuf, offset: u64, reason: String },
     #[error("audit chain broken at seq {first_bad_seq}")] ChainBroken { first_bad_seq: u64, segment: PathBuf },
     #[error("{path} has mode {mode:o}, wider than allowed")] Permissions { path: PathBuf, mode: u32 },
-    #[error("storage writer has failed and is refusing writes: {0}")] WriterFailed(String),
+    #[error("storage writer has failed and is refusing writes: {0}")] WriterFailed(String), // 写者的 WriterError::Failed
     #[error("writer queue full")] Backpressure,
+    #[error("the writer has stopped")] Stopped,
 }
 ```
 
@@ -406,7 +467,7 @@ impl SessionService {
     pub async fn maintain(&self, now: DateTime<Utc>) -> Result<MaintainReport, SessionError>;
 }
 /// 模型与执行共用。未调用 settle 就被 drop 时，按预留量写 settle（by = "dropped"），保证不少计。
-impl UsageTicket { pub async fn settle(self, actual: Usage) -> Result<(), StoreError>; }
+impl UsageTicket { pub async fn settle(self, actual: Usage, by: SettledBy, now: DateTime<Utc>) -> Result<(), UsageError>; } // 现状见 §4.5
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -439,7 +500,7 @@ pub enum SessionError {
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
 | `TooManySessions`、`TooDeep` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"` 或 `"subagent_depth"`（暂用，§10 建议专用码） |
-| `Store(WriterFailed / Io / Backpressure)` | 500 | `internal_error`（T04 §4.12 写的是 503，缺对应的码，§10） |
+| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
 
 #### 4.7.4 离线接口（T10）
 
@@ -601,8 +662,10 @@ LISA 钩子            T04 api            SessionService                    T02 
  ◄────────────── 200 Decision ◄──────────
 ```
 
-第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留；
-写入一旦失败，写者进入失败态并拒绝全部后续写入（§4.10），不存在“内存有、磁盘永远没有”还继续服务的情形。
+第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留。
+写入失败时写者进入失败态、拒绝全部后续写入（§4.10），并把失败事务连同排在它后面已应答的 `Batched` 记录一起截掉；探测成功后写者会在进程内恢复，
+所以内存里可能留着磁盘上已经没有的状态（例如 `recent[call] = Allow`，重试会直接返回缓存而不再写审计）。为此写者暴露 `Writer::epoch()`，
+每进入一次失败态加 1：第 ⑦ 步记下当时的 epoch，之后发现 epoch 变了就丢弃该会话的内存状态并从磁盘重新载入（T03-6、T03-7）。
 
 #### 4.9.3 信封重签
 
@@ -630,7 +693,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 
 | 情况 | 行为 |
 |---|---|
-| `write` 或 `fdatasync` 返回错误（含 ENOSPC） | 写者把各文件 `ftruncate` 回最后一条完整写入记录的末尾（去掉半行），进入失败态：已入队的请求以 `WriterFailed` 失败，之后一切写入被拒（HTTP 500，§4.7.3）；GET 照常。每 5 秒探测一次：可用空间 > 64 MiB 时重新校验各文件尾部并恢复。符合 T04 §4.12 “宁可不可用，不可无审计” |
+| `write` 或 `fdatasync` 返回错误（含 ENOSPC） | 写者进入失败态：尚未应答的事务（出错的那个与等待同步的 `Sync` 事务）全部以 `Failed` 失败，各日志截回其中最早一个开始之前；出错的日志还要截回它最后一次成功同步的位置，因为 `fdatasync` 失败后其后的字节即使读得回来也不可信（随之丢掉的已应答 `Batched` 记录与断电丢失同性质，`Writer::epoch()` 加 1）。截断当场用新句柄完成；健康的日志立即同步保留下来的记录。之后一切写入被拒（HTTP 503 `storage_unavailable`，§4.7.3），GET 照常；已入队的请求同样失败，第一次探测在一个完整的 `probe_every`（5 秒）之后。探测：可用空间 ≥ 64 MiB 且当场没能截断的日志都已重新打开，才恢复写入；某个日志始终打不开时保持失败态直到重启（fail closed）。符合 T04 §4.12 “宁可不可用，不可无审计” |
 | Batched 放行已应答但未 fdatasync 时断电 | 丢失最多 `group_commit_max_delay_ms`（10 ms）内的 L0–L2 放行与普通结果记录；这些调用的 `uses` 少计。这是有意的取舍（§9 未决 2） |
 | 审计行已写、会话行未写时崩溃 | 审计里多一条 `call.authorized`，会话里没有：该调用视为“判定过但未生效”，harness 重试时重新判定 |
 | 会话行写到磁盘而审计行没有（跨文件页缓存落盘顺序无保证） | 恢复时丢弃 `audit_seq` > 审计 tail 的会话尾部记录（§4.9.1） |
@@ -638,7 +701,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 会话日志中段断裂或信封验签失败 | 按 §4.3.4 以 `corrupt` 关闭并保留原日志；之后的 authorize 按已关闭处理 |
 | 检查点损坏 | 丢弃，从头重放 |
 | 审计中段断裂 | §4.4.3 |
-| 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（500）。T04 的按 UID 限速先挡住洪水 |
+| 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
 | `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 本次判定改为 `Deny`，原因码沿用 T04 给出的 `too_many_pending`（§10 请 T02 登记） |
 | 时钟回拨 | `ts` 照实记录，`seq` 单调；过期判断用 T04 提供的单调时钟换算 |
 
@@ -661,6 +724,25 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 写入顺序固定为“审计行 → 会话行 → 账本行”，与 §4.10 的恢复规则配套。
 
 **读者**：会话状态在内存里，`GET` 在会话锁内克隆一份视图（锁不跨 `await`）；审计查询读文件但不越过写者公布的偏移。
+
+**现状（T03-4）**：[`writer.rs`](../../../crates/andromeda-runtime/src/writer.rs) 的 `Writer`。
+
+- 请求是**事务**（`Txn`）：按顺序写入一组记录，每条由一个构造闭包生成，闭包拿到本条的 `seq`、`prev`，以及同一事务里此前已放下的记录（`earlier`），
+  所以会话行可以带上紧挨着写下的审计行的序号。任一条构造失败、被 `ChainedLog` 拒绝或日志不存在，整个事务撤回（各日志截回事务开始处），其他事务照常。
+- 其余命令：`add_log`（会话日志、账本日切分）、`replace_log`（分段轮转：在写者线程里先同步旧段，再用工厂按旧段链尾创建新段，中间不会插进别的写入）、`remove_log`、`flush`、`heads`；`shutdown` 发停止命令，排在它后面的请求得到 `Stopped`，线程退出前同步全部日志。
+- 组提交按本节规则：一批最多 `max_records`（64）条记录或 `max_batch_bytes`（256 KiB，按实际写入字节计）；批内有 `Sync` 事务、最早一条未落盘记录已等 `max_delay`（10 ms）、
+  或未落盘记录达 64 条或 256 KiB 时同步全部脏日志，然后应答等待中的 `Sync` 事务；`Batched` 写完即应答（`durable = false`）。一个事务最多 `max_txn_appends`（256）条记录，队列内存因此有界。
+  同步按日志在本轮第一次被写入的先后进行（事务里审计行在前，所以审计先落盘），目前在写者线程里**顺序**执行，没有用两个辅助线程并发 `fdatasync`；是否需要并发留给 T03-13 的基准决定。
+- 队列是容量 `writer_queue`（1024）的有界通道；满时提交方最多等 1 秒，仍满返回 `Backpressure`。
+- 失败态按 §4.10：写者为每个日志记着最后一次成功同步时的链尾，失败时按上表截断（毒化的日志用 `ChainedLog::recover_to` 以新句柄在该处重新打开，这也清掉毒化状态），
+  未截成的留给探测。探测每 `probe_every`（5 秒）一次，第一次在进入失败态一个完整间隔之后。`Writer::epoch()` 统计进入失败态的次数（§4.9.2）。
+- 构造闭包、日志 `accept` 检查或轮转工厂 panic：按 `Rejected` 处理并撤回该事务，写者照常；写者线程本身 panic 时由退出守卫置为失败态，`failure()` 报告它，之后的请求得到 `Failed`。
+  `Writer::start` 拒绝重复的日志名，并先同步每个日志；`shutdown` 阻塞到线程结束，以失败态结束时返回 `Failed`。
+- 故障注入点（`Faults`）走 `ChainedLog` 自己的钩子，与真实 I/O 错误一样毒化日志：第 n 次写入只写一半后失败、下一次同步失败；另有探测时报告磁盘满、暂停写者线程、让写者线程 panic。
+  它们目前总是编译进来并经 `Writer::faults()` 公开，按 §6 移到 `fault-injection` 特性之后留给 T03-12。计数器（`Stats`）：批次、同步、记录数。
+- 等待队列空位的提交方每 1 ms 重试一次，不严格按到达顺序被服务。
+- 测试覆盖事务内引用、8 路并发下每个日志的全局顺序与完整性、撤回、组提交只同步一次、按实际字节分批与触发同步、事务记录数上限、写失败与同步失败后的拒绝与恢复
+  （同一日志内的事务、跨日志的事务、同步失败后只保留已同步的记录、健康日志保留并立即同步已应答的记录、失败前已入队的请求同样失败）、各种 panic、背压、轮转与停机。
 
 **内存上限**（目标值）：
 
@@ -788,7 +870,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | # | 涉及 | 建议 | 本文暂行做法 |
 |---|---|---|---|
 | 1 | 00 §7 | 登记事件 `session.resigned`、`audit.pruned`、`audit.exported`（模块 T03） | 代码按这三个名字写，登记前注册表测试会失败，作为 M1 的阻塞项 |
-| 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）与 503 `storage_unavailable`（写者失败态，T04 §4.12 已写 503 但无码） | 分别暂用 429 `budget_exhausted`（带 `details.dimension`）与 500 `internal_error` |
+| 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）；503 `storage_unavailable` 已登记 | 暂用 429 `budget_exhausted`（带 `details.dimension`）；写者失败、背压与停止用 503 `storage_unavailable` |
 | 3 | 00 §3.3 | `usage/` 标为“T03 存储，T05 语义”；登记 `kernel/migrations/`、`sessions/open/` 与 `sessions/closed/`、`audit/anchors.jsonl`、`audit/quarantine/`；`VERSION` 标 T03 | 按本文 §4.2 |
 | 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls` | 已实现 `wait_seconds`；不提供列表端点 |
 | 5 | T02 §4.8 | 新增原因码 `session_closed`（Deny）与 `too_many_pending`（Deny，T04 §4.8 已在用） | 分别暂用 `envelope_expired`、直接透传 `too_many_pending` |
