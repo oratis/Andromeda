@@ -305,7 +305,7 @@ degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
-实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`resources_below_minimum` 只在限额已知且低于门槛时产生，5.5 GiB 按 5.5 × 2³⁰ 字节计。
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
 
 三点说明：
 
@@ -334,7 +334,7 @@ determined_at = now
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
 | `single_uid_platform` | 安全 | 平台只能单 UID（Android，T16） | `principal_separation = degraded` |
 | `cgroup_not_delegated` | 资源 | 助手在线而 `cgroup_delegated = false` | 单次执行的内存与进程数退化为 rlimit（T06 §4.10.2） |
-| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB` | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
+| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB`，或其中任一为 `null`（未知，`message` 写明哪一项） | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
 | `landlock_abi_limited` | 提示 | Landlock 可用但 ABI < 6（没有信号与抽象 socket 作用域；< 4 时也没有网络规则） | 只提示 |
 
 ### 4.7 操作员覆盖
@@ -449,7 +449,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.sandbox` | 有 `Landlock` 与 `Seccomp` | 只有 UID 分离、NNP、rlimit | `sandbox_backend = none` |
 | `posture.egress` | `enforced` | `cooperative` | `none` |
 | `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退） | — |
-| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于 | — |
+| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有个人数据挂载，或已隐藏 | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 
@@ -545,7 +545,7 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 | 情况 | 行为 |
 |---|---|
 | 某个文件读不到、格式不认识 | 对应字段为 `None`，`notes` 记一条；不 panic，不中止采集 |
-| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数 |
+| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数；§4.6 对未知的限额给出 `resources_below_minimum` |
 | 助手未连接 | `sandbox = None` → `no_privileged_helper`；其余照常判定 |
 | `determine` | 全函数，任何输入都有结果 |
 

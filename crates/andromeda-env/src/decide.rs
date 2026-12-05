@@ -237,11 +237,22 @@ fn degraded(
     if report.platform == Platform::Android {
         out.push(reason("single_uid_platform", None));
     }
-    let r = &report.resources;
-    if r.cpu_limit_millis.is_some_and(|c| c < MIN_CPU_MILLIS)
-        || r.memory_limit_bytes.is_some_and(|m| m < MIN_MEMORY_BYTES)
-    {
-        out.push(reason("resources_below_minimum", None));
-    }
+    out.extend(resources_below_minimum(report));
     out
+}
+
+/// `Some` when a limit is below the minimum or unknown; an unknown limit
+/// (a cgroup whose limits could not be read, T07 §4.3.2) may be anything,
+/// so it is flagged and named in the detail.
+fn resources_below_minimum(report: &EnvReport) -> Option<DegradedReason> {
+    let r = &report.resources;
+    let below = r.cpu_limit_millis.is_some_and(|c| c < MIN_CPU_MILLIS)
+        || r.memory_limit_bytes.is_some_and(|m| m < MIN_MEMORY_BYTES);
+    let unknown = match (r.cpu_limit_millis, r.memory_limit_bytes) {
+        (None, None) => Some("the CPU and memory limits are unknown"),
+        (None, Some(_)) => Some("the CPU limit is unknown"),
+        (Some(_), None) => Some("the memory limit is unknown"),
+        (Some(_), Some(_)) => None,
+    };
+    (below || unknown.is_some()).then(|| reason("resources_below_minimum", unknown))
 }
