@@ -318,6 +318,28 @@ fn an_unreadable_mount_table_is_unknown_not_empty() {
     }
 }
 
+#[test]
+fn a_malformed_or_empty_mount_table_is_unknown_not_partial() {
+    // The home bind parses; the line after it does not. A partial table
+    // would claim the unparsed line is no personal data.
+    let partial = format!("36 35 0:30 / / rw - overlay overlay rw\n{HOME_BIND}41 36 8:1 /srv/x\n");
+    for (table, says) in [
+        (partial.as_str(), "1 lines could not be parsed"),
+        ("garbage\n", "1 lines could not be parsed"),
+        ("", "lists no mounts"),
+        ("\n  \n", "lists no mounts"),
+    ] {
+        let tree = Tree::new().file("/proc/self/mountinfo", table);
+        let mut notes = Vec::new();
+        assert_eq!(mounts(&tree.fs(), &ctx(&[]), &mut notes), None, "{table:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains(says) && notes[0].ends_with("the mounts are unknown"),
+            "{notes:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_mount_point_that_is_not_utf8_is_known_personal_and_noted() {

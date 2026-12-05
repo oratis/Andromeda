@@ -209,47 +209,57 @@ pub fn classify(entries: &[MountEntry], ctx: &MountContext) -> Vec<MountFinding>
 }
 
 /// Read and classify `/proc/self/mountinfo`. `None` when the table cannot
-/// be read or exceeds [`mountinfo::MAX_BYTES`]: the mounts are unknown, and
-/// an empty list would claim there is no personal data. The table is read
-/// as bytes, so a mount point that is not UTF-8 does not make it unknown:
-/// it is noted and classified as personal data that cannot be hidden (M0).
-/// A declared personal path with no mount at or under it is noted too; it
-/// stays personal data (see [`personal_mounts`]).
+/// be read, exceeds [`mountinfo::MAX_BYTES`], has a line it cannot parse
+/// or lists no mount: the mounts are unknown, and an empty or partial list
+/// would claim there is no other personal data. The table is read as bytes,
+/// so a mount point that is not UTF-8 does not make it unknown: it is noted
+/// and classified as personal data that cannot be hidden (M0). A declared
+/// personal path with no mount at or under it is noted too; it stays
+/// personal data (see [`personal_mounts`]).
 pub fn mounts(
     fs: &dyn HostFs,
     ctx: &MountContext,
     notes: &mut Vec<String>,
 ) -> Option<Vec<MountFinding>> {
-    match mountinfo::read(fs) {
-        Ok((entries, malformed)) => {
-            if malformed > 0 {
-                notes.push(format!(
-                    "{malformed} malformed mountinfo lines were skipped"
-                ));
-            }
-            for entry in entries.iter().filter(|e| e.mount_point.to_str().is_none()) {
-                notes.push(format!(
-                    "mount point {} is not UTF-8 (shown with U+FFFD); it counts as personal data that cannot be hidden",
-                    entry.mount_point.to_string_lossy()
-                ));
-            }
-            for declared in &ctx.declared_personal {
-                if !entries.iter().any(|e| e.mount_point.starts_with(declared)) {
-                    notes.push(format!(
-                        "declared personal path {} has no mount at or under it; it counts as personal data as declared",
-                        declared.display()
-                    ));
-                }
-            }
-            Some(classify(&entries, ctx))
-        }
+    let (entries, malformed) = match mountinfo::read(fs) {
+        Ok(parsed) => parsed,
         Err(err) => {
             notes.push(format!(
-                "/proc/self/mountinfo: {err}; the mounts are unknown"
+                "{}: {err}; the mounts are unknown",
+                mountinfo::PATH
             ));
-            None
+            return None;
+        }
+    };
+    if malformed > 0 {
+        notes.push(format!(
+            "{}: {malformed} lines could not be parsed; the mounts are unknown",
+            mountinfo::PATH
+        ));
+        return None;
+    }
+    if entries.is_empty() {
+        notes.push(format!(
+            "{} lists no mounts; the mounts are unknown",
+            mountinfo::PATH
+        ));
+        return None;
+    }
+    for entry in entries.iter().filter(|e| e.mount_point.to_str().is_none()) {
+        notes.push(format!(
+            "mount point {} is not UTF-8 (shown with U+FFFD); it counts as personal data that cannot be hidden",
+            entry.mount_point.to_string_lossy()
+        ));
+    }
+    for declared in &ctx.declared_personal {
+        if !entries.iter().any(|e| e.mount_point.starts_with(declared)) {
+            notes.push(format!(
+                "declared personal path {} has no mount at or under it; it counts as personal data as declared",
+                declared.display()
+            ));
         }
     }
+    Some(classify(&entries, ctx))
 }
 
 /// The posture's `personal_mounts`: every mount classified as personal,
