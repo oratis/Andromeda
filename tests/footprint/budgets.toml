@@ -23,8 +23,13 @@ groups = [
 [startup]
 container_cli_seconds = 5
 
+# G-A3 image budgets (T12 §4.8, T17 §4.5), checked by tests/images/test-layer-budget.sh.
+# Single architecture; the Andromeda layer is the image's last COPY.
 [image.cli]
 compressed_bytes = 367001600
+uncompressed_bytes = 1288490188
+max_layers = 20
+andromeda_layer_bytes = 31457280
 
 # M0 measure-lisa only. Allow 50% above the largest of the three native readings;
 # round memory up to the next 16 MiB, CPU to 0.25% and startup to one second.
