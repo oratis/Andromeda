@@ -146,10 +146,12 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     rustix::thread::set_no_new_privs(true)
         .map_err(|e| Failure::errno("no_new_privs", "PR_SET_NO_NEW_PRIVS", e))?;
 
-    // Step 6: Landlock.
+    // Step 6: Landlock. Hidden paths are carved out by name, so each must
+    // name a real object, reached without symlinks, as the target.
+    let hidden_found = super::landlock::hidden_paths_resolve(&request.hidden_paths);
     let landlock = apply_landlock(&spec)?;
-    let hidden_ok =
-        request.hidden_paths.is_empty() || landlock.status == LandlockStatus::FullyEnforced;
+    let hidden_ok = request.hidden_paths.is_empty()
+        || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
 
     // Step 7: seccomp (T06-5). Same rule.
     if request.require.seccomp {

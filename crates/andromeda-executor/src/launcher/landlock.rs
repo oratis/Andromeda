@@ -144,6 +144,30 @@ fn grant_requested_write(
     ruleset.add_rule(PathBeneath::new(fd, rights))
 }
 
+/// Whether every hidden path names an object under exactly that name,
+/// opened `O_PATH` with `RESOLVE_NO_SYMLINKS` as the target before the
+/// ruleset is enforced. Landlock carves hidden paths out of the grants by
+/// name (§4.7), so a hidden path that names nothing (a mount point the
+/// posture can only spell with U+FFFD, T07 rule M0; a mount that moved) or
+/// that leads through a symlink hides nothing: the real object stays
+/// readable under its own name. Any error, `EACCES` on a component
+/// included, counts as unverified, and the spawn is not attested
+/// `PersonalDataHidden` (`hidden_ok` is false).
+#[must_use]
+pub fn hidden_paths_resolve(hidden: &[PathBuf]) -> bool {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags};
+    hidden.iter().all(|path| {
+        rustix::fs::openat2(
+            CWD,
+            path,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .is_ok()
+    })
+}
+
 /// What [`apply`] did, or why it could not.
 pub enum Outcome {
     Applied(AppliedLandlock),
