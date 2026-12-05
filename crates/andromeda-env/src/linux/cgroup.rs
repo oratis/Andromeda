@@ -10,23 +10,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
 
 use super::mountinfo::{self, MountEntry};
-use super::{read_optional, unreadable};
+use super::{decimal, read_optional, unreadable};
 use crate::hostfs::{FileKind, HostFs, MAX_READ_BYTES, SysQuery};
 use crate::report::{CgroupFinding, CgroupLevel, CgroupVersion, LimitSource, ResourceFinding};
 
 /// cgroup v1 writes "no limit" as a value near `i64::MAX` rounded to pages.
 const V1_UNLIMITED: u64 = 1 << 62;
-
-/// A non-empty run of ASCII digits: no sign, no spaces.
-fn decimal<T: FromStr>(text: &str) -> Option<T> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
 
 /// Count the CPUs in a list such as `0-3,6,8-9`.
 #[must_use]
