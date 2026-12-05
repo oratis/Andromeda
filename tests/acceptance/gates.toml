@@ -1,0 +1,249 @@
+# Acceptance gate registry (T17 §4.2): which gate is enforced by which
+# script in which workflow. The single source for tests/ci/list_gates.py
+# (the acceptance.yml matrix) and tests/ci/check_gates_registry.py.
+#
+# `enforced = true` is set in the PR that lands the gate's work, and may
+# never go back to false: check_gates_registry.py compares with main.
+schema = 1
+
+[[gate]]
+id = "G-A1"
+milestone = "M1"
+enforced = false
+title = "Idle memory and CPU of cli within budget"
+script = "tests/footprint/run-footprint.sh"
+workflow = "acceptance.yml"
+job = "footprint"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-A2"
+milestone = "M1"
+enforced = false
+title = "Fixed agent load does not OOM (M1: clone and test, parallel subagents; M3 adds a headless browser)"
+script = "tests/footprint/run-footprint.sh"
+workflow = "acceptance.yml"
+job = "footprint"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-A3"
+milestone = "M1"
+enforced = false
+title = "Image size and start time within budget"
+script = "tests/images/test-layer-budget.sh"
+workflow = "images.yml"
+job = "container"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-B1"
+milestone = "M2"
+enforced = false
+title = "Every mapping row has location, schema, change path and tests"
+script = "tests/acceptance/g-b1-scaffold-map.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-B2"
+milestone = "M2"
+enforced = false
+title = "Six kinds of change through conversation, all rolled back"
+script = "tests/acceptance/g-b2-six-changes.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-C1"
+milestone = "M2"
+enforced = false
+title = "A change is visible to the next turn within 5 seconds"
+script = "tests/acceptance/g-c1-change-visibility.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-C2"
+milestone = "M2"
+enforced = false
+title = "Generations and audit; failed verification rolls back; rescue recovers"
+script = "tests/acceptance/g-c2-recovery.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-D1"
+milestone = "M1"
+enforced = false
+title = "Six providers: one streamed chat and one tool call each"
+script = "tests/acceptance/g-d1-providers-mock.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-D2"
+milestone = "M1"
+enforced = false
+title = "A canary key's marker is found nowhere lisa or agent can read"
+script = "tests/acceptance/g-d2-key-canary.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-D3"
+milestone = "M1"
+enforced = false
+title = "Adding an OpenAI-compatible provider only changes providers.toml"
+script = "tests/acceptance/g-d3-add-compat-provider.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-E1"
+milestone = "M1"
+enforced = false
+title = "Pinned upstream LISA release without private patches (lisa-build stage)"
+script = "images/linux/Containerfile"
+workflow = "images.yml"
+job = "container"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-E2"
+milestone = "M2"
+enforced = false
+title = "The policy mapping table passes on both sides"
+script = "integrations/lisa/conformance/run.mjs"
+workflow = "images.yml"
+job = "container"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-F1"
+milestone = "M1"
+enforced = false
+title = "cli contains no display packages"
+script = "tests/images/test-display-packages.sh"
+workflow = "images.yml"
+job = "container"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-F2"
+milestone = "M3"
+enforced = false
+title = "Every control-plane operation has a CLI equivalent"
+script = "crates/andromeda-cli/tests/cli_equivalents.rs"
+workflow = "ci.yml"
+job = "rust"
+platforms = ["linux-amd64"]
+profiles = ["cli", "gui"]
+
+[[gate]]
+id = "G-S1"
+milestone = "M1"
+enforced = false
+title = "Tool processes cannot cross the sandbox"
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-S2"
+milestone = "M3"
+enforced = false
+title = "Input inside the desktop cannot approve"
+script = "tests/adversarial/g-s2-gui-approval.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["gui"]
+
+[[gate]]
+id = "G-S3"
+milestone = "M2"
+enforced = false
+title = "Sensitive changes from tainted sessions always need confirmation"
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-S4"
+milestone = "M2"
+enforced = false
+title = "Ring 0 change proposals are always refused"
+script = "tests/acceptance/g-s4-ring0.sh"
+workflow = "acceptance.yml"
+job = "gates"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-P1"
+milestone = "M5"
+enforced = false
+title = "Both architectures pass every gate as container and VM"
+script = "tests/acceptance/run.sh"
+workflow = "release.yml"
+job = "acceptance"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli", "gui"]
+
+[[gate]]
+id = "G-P2"
+milestone = "M3"
+enforced = false
+title = "macOS: DMG to desktop, approvals on the host"
+script = "tests/manual/g-p2-macos.md"
+workflow = "release.yml"
+job = "macos-guest"
+platforms = ["macos-arm64"]
+profiles = ["gui"]
+
+[[gate]]
+id = "G-P3"
+milestone = "M4"
+enforced = false
+title = "FreeBSD CLI subset and posture"
+script = "tests/acceptance/freebsd/run.sh"
+workflow = "acceptance.yml"
+job = "freebsd"
+platforms = ["freebsd-amd64"]
+profiles = ["cli"]
+
+[[gate]]
+id = "G-P4"
+milestone = "M4"
+enforced = false
+title = "Android basic flow and degraded posture"
+script = "tests/acceptance/android/run.sh"
+workflow = "acceptance.yml"
+job = "android"
+platforms = ["android-arm64"]
+profiles = ["cli"]
