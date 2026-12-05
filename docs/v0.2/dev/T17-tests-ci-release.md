@@ -721,6 +721,18 @@ jobs:
 用 App 令牌而不是 `GITHUB_TOKEN` 开 PR，是因为后者创建的 PR 不会触发其他工作流（GitHub 的行为，**待核实**当前文档），
 刷新 PR 就得不到 CI 验证。
 
+实现说明（T17-4）：
+
+- `pins.yml` 只在 `oratis/Andromeda` 上运行，`persist-credentials: false`。
+- App 是否配置由一步单独判断（`if:` 里不能引用机密）：没配时跳过取令牌这一步，`open-pins-pr.sh` 拿到空的 `GH_TOKEN`。
+- [`open-pins-pr.sh`](../../../tests/ci/open-pins-pr.sh) 的三种结果：
+  - 两个文件都没变化：写“every pin is current”，成功结束；
+  - 有变化、有令牌：提交到 `pins/refresh` 分支并强推，所以始终只有一个刷新 PR。已有打开的 PR 时更新其正文，否则新开；
+  - 有变化、无令牌：把摘要与 diff 写进任务摘要，以 1 结束。
+- `update-pins.sh` 的说明见 T12 §5。
+- `actions/create-github-app-token` 按一方动作的惯例写主版本 `@v2`，版本由 Dependabot 维护。
+
+
 ### 4.9 供应链
 
 T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
@@ -744,6 +756,20 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 
 `.github/renovate.json` 的改动：删除指向 `os/scripts/build-iso.sh` 的自定义 manager（T18）；`enabledManagers` 加 `cargo`；
 为工具版本字符串加 regex manager。`lisa.lock.toml` 不交给 Renovate（它不认这种格式，且 Node 校验和需要 GPG 校验后才能写入）。
+
+实现说明（T17-4）：
+
+- **Renovate 配置**：
+  - 指向 `build-iso.sh` 的 manager 已由 T18 删除。
+  - `enabledManagers` 为 `dockerfile`、`cargo`、`custom.regex`。cargo 每周一组，不自动合并。
+  - 两个 regex manager：
+    - 一个找 workflow 里 `cargo-audit@x.y.z` 这类写法（`taiki-e/install-action` 的 `tool:` 列表，数据源 crate）；
+    - 一个找紧跟在 `# renovate: datasource=… depName=…` 注释下一行的版本，给 syft、cosign、oras 用，这三个工具引入时照此写注释。
+  - 文件模式用 Renovate 现行的 `managerFilePatterns`。
+  - App 安装前这个文件不生效，所以这些配置要到安装后的第一次运行才算真正验证。`tests/ci/test_pins_workflow.py` 只用仓库里的真实行核对两个正则。
+- **与 Dependabot 不重复**：表里“Rust crate”一行由 Renovate 接管，“Cargo 依赖”一行由 Dependabot 检查，两者同时生效会对 `Cargo.lock` 开两份 PR。所以安装 Renovate 的同一个改动里，要把仓库变量 `RENOVATE_ACTIVE` 设为 `true`（`pins.yml` 随之不再刷新 digest），并删除 `.github/dependabot.yml` 的 cargo 一项。
+- **`ci.yml` 的 `supply-chain` 作业**恢复 `check-pin-freshness.sh`，用咨询模式：每次提交与夜间都跑，只报告不阻断。`release.yml` 的预检用 `--fail-on unresolvable`（§4.8.5）。
+
 
 `deny.toml`（仓库根；配置已用 cargo-deny 0.22.3 的 bans、licenses、sources 检查验证）：
 
