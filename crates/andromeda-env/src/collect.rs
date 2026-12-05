@@ -77,11 +77,12 @@ impl EnvProbe for LinuxProbe {
                 arch: ctx.arch,
                 host_channel_vsock: ctx.host_channel_vsock,
             },
+            &mut notes,
         );
         let detected = boundary::decide(&signals, ctx.arch);
         let identity = confirmed_identity(ctx, &mut notes);
         let resources = cgroup::resources(ctx.fs, ctx.sys, &mut notes);
-        let kernel = kernel::kernel(ctx.fs, ctx.sys);
+        let kernel = kernel::kernel(ctx.fs, ctx.sys, &mut notes);
         let mounts = mounts::mounts(
             ctx.fs,
             &mounts::MountContext {
@@ -98,11 +99,12 @@ impl EnvProbe for LinuxProbe {
                 sandbox.landlock_abi.unwrap_or_default()
             ));
         }
+        let os = kernel::os_info(ctx.fs, ctx.arch, &mut notes);
         EnvReport {
             schema: ENV_REPORT_SCHEMA,
             collected_at: ctx.now,
             platform: Platform::Linux,
-            os: kernel::os_info(ctx.fs, ctx.arch),
+            os,
             boundary: BoundaryFinding { detected, signals },
             resources,
             kernel,
