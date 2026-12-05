@@ -299,7 +299,7 @@ egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
                = None        其他
 sandbox_backend  = s 存在 ? s.backend : "none"
-sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null 时去掉 PersonalDataHidden
+sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null 或含 M0 挂载时去掉 PersonalDataHidden
 cpu_limit_millis、memory_limit_bytes = report.resources 的对应值
 degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
@@ -311,7 +311,7 @@ determined_at = now
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
-- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 为空（不知道该隐藏什么），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
+- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 为空（不知道该隐藏什么），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
 
 ### 4.6 `DegradedReason` 注册表
 

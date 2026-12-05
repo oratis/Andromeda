@@ -10,6 +10,7 @@ use andromeda_core::{
     PrincipalSeparation, SandboxFeature, isolation_satisfied,
 };
 use andromeda_env::hostfs::FixtureSys;
+use andromeda_env::linux::mounts::NOT_UTF8_RULE;
 use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
@@ -757,4 +758,76 @@ fn collect_never_opens_serials_or_machine_ids() {
             path.display()
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mount_point_that_is_not_utf8_is_never_hidden() {
+    let attested = |p: &Posture| {
+        let provided = IsolationAttestation {
+            level: IsolationLevel::Sandbox,
+            features: p.sandbox_features.clone(),
+            boundary: p.boundary,
+            backend: p.sandbox_backend.clone(),
+        };
+        isolation_satisfied(IsolationLevel::MicroVm, &provided, p)
+    };
+    // Collected: the table is known, the mount is noted and personal, and
+    // the helper's PersonalDataHidden does not reach the posture.
+    let tree = container(None).bytes(
+        "/proc/self/mountinfo",
+        b"36 35 0:30 / / rw - overlay overlay rw\n\
+          30 36 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
+          60 36 0:50 / /media/caf\xe9 rw - tmpfs tmpfs rw\n",
+    );
+    let report = collect_on(&tree, Some(950));
+    let found = report.mounts.as_deref().expect("the table is known");
+    let odd = found.iter().find(|m| m.rule == NOT_UTF8_RULE).unwrap();
+    assert_eq!(
+        (odd.mount_point.clone(), odd.class),
+        (PathBuf::from("/media/caf\u{fffd}"), MountClass::Personal)
+    );
+    assert!(report.notes.iter().any(|n| n.contains("is not UTF-8")));
+    assert!(
+        report
+            .sandbox
+            .as_ref()
+            .unwrap()
+            .features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
+    // Collection does not fail: the report and the posture serialize.
+    assert!(report.digest().is_ok());
+    let d = determine(&report, &PostureConfig::default(), now());
+    let p = &d.posture;
+    assert!(p.digest().is_ok());
+    assert_eq!(p.kind, PostureKind::Personal);
+    assert_eq!(p.personal_mounts, [PathBuf::from("/media/caf\u{fffd}")]);
+    assert!(
+        !p.sandbox_features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
+    assert_eq!(
+        codes(&report, &PostureConfig::default()),
+        ["personal_data_unhidden"]
+    );
+    assert!(!attested(p));
+
+    // No waiver removes it, and nothing brings PersonalDataHidden back.
+    let waive = PostureConfig {
+        harness: HarnessPosture {
+            not_personal: vec!["/".into()],
+            assume_boundary: Some(MachineBoundary::Vm),
+            ..HarnessPosture::default()
+        },
+        ..PostureConfig::default()
+    };
+    let p = determine(&report, &waive, now()).posture;
+    assert_eq!(p.kind, PostureKind::Personal);
+    assert_eq!(p.personal_mounts, [PathBuf::from("/media/caf\u{fffd}")]);
+    assert!(
+        !p.sandbox_features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
+    assert!(!attested(&p));
 }
