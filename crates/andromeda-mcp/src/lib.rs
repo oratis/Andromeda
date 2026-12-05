@@ -12,9 +12,14 @@
 //! runtime, and the server never handles more than a few calls at once.
 
 mod protocol;
+mod result;
 mod server;
 
 pub use protocol::{PROTOCOL_VERSIONS, negotiate};
+pub use result::{
+    DIFF_BYTES, LIST_ITEMS, MAX_TEXT_BYTES, Output, STDERR_BYTES, STDOUT_BYTES, ToolError,
+    cap_diffs, failure, redact,
+};
 pub use server::{CallContext, Config, Handler, Tool, serve};
 
 use serde_json::Value;
@@ -32,7 +37,12 @@ pub struct ApiError {
     /// HTTP status, or `None` when the daemon could not be reached or
     /// answered with something that is not HTTP.
     pub status: Option<u16>,
-    /// The daemon's error code (00 §4.4), when it gave one.
+    /// The daemon's error code (00 §4.4), when it gave one. Without a
+    /// status, the implementation sets a local code from T09 §4.4.4:
+    /// `andromedad_unreachable` only when nothing was sent (no socket, or
+    /// nothing listening), which the server then retries once;
+    /// `api_version_mismatch`, `timeout_local`, or none for a broken
+    /// exchange, which are not retried.
     pub code: Option<String>,
     pub message: String,
     pub details: Option<Value>,
