@@ -201,7 +201,8 @@ pub struct MountFinding {
     /// The `root` field of mountinfo: the source path inside its filesystem.
     pub root: String,
     pub class: MountClass,
-    /// Classification rule `M1`–`M7` and a short reason.
+    /// Classification rule `M0`–`M7` and a short reason, one of
+    /// `linux::mounts::RULES`.
     pub rule: String,
     /// `None` for M7: the mount is only reported, nothing is concluded.
     pub reliability: Option<Reliability>,
@@ -246,7 +247,8 @@ impl EnvReport {
     /// the same digest whenever they were collected (T07 §4.8).
     ///
     /// # Errors
-    /// Fails when a mount path is not UTF-8.
+    /// Fails only for a report built by hand with a mount path that is not
+    /// UTF-8: the collector shows invalid bytes as U+FFFD (rule M0).
     pub fn digest(&self) -> Result<String, serde_json::Error> {
         use sha2::{Digest, Sha256};
         let serde_json::Value::Object(mut fields) = serde_json::to_value(self)? else {
