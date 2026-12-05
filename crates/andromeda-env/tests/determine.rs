@@ -612,6 +612,33 @@ fn collect_then_determine_on_a_fixture() {
     assert!(d.posture.digest().is_ok());
 }
 
+/// Rootless Podman: named volumes in the user's home, runtime files bound
+/// from a tmpfs under `$XDG_RUNTIME_DIR`, `/dev/null` masks over `/proc`.
+const PODMAN_ROOTLESS_MOUNTS: &str = "\
+1000 900 0:80 / / rw,relatime - overlay overlay rw,lowerdir=/home/alice/.local/share/containers/storage/overlay/l/A,userxattr
+1001 1000 0:82 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+1002 1000 0:83 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755,uid=1000,gid=1000
+1003 1000 0:84 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs rw
+1004 1003 0:30 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw
+1005 1000 0:39 /containers/overlay-containers/abc/userdata/.containerenv /run/.containerenv rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=700,uid=1000
+1006 1000 0:39 /containers/overlay-containers/abc/userdata/hosts /etc/hosts rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=700,uid=1000
+1007 1000 8:2 /home/alice/.local/share/containers/storage/volumes/andromeda-state/_data /var/lib/andromeda rw,relatime - ext4 /dev/sda2 rw
+1008 1000 8:2 /home/alice/.local/share/containers/storage/volumes/andromeda-work/_data /workspace rw,relatime - ext4 /dev/sda2 rw
+1009 1001 0:5 /null /proc/kcore ro,nosuid,noexec,relatime - devtmpfs devtmpfs rw
+";
+
+#[test]
+fn a_rootless_podman_container_is_disposable_without_a_waiver() {
+    // Its named volumes are volumes, not a bind of the user's home (the
+    // podman-rootless row of T07 §6).
+    let report = collect_on(&container(Some(PODMAN_ROOTLESS_MOUNTS)), Some(950));
+    assert!(report.mounts.is_some(), "{:?}", report.notes);
+    let d = determine(&report, &PostureConfig::default(), now());
+    assert_eq!(d.posture.kind, PostureKind::Disposable);
+    assert_eq!(d.posture.personal_mounts, Vec::<PathBuf>::new());
+    assert_eq!(d.posture.degraded, Vec::new());
+}
+
 #[test]
 fn an_unknown_uid_is_never_separated() {
     let clear: [fn(&mut IdentityFinding); 3] = [
