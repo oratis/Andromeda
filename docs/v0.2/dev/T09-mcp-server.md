@@ -41,7 +41,7 @@
 
 ### 4.1 进程、传输与协议版本
 
-- **进程**：`andromeda mcp serve`（T10）调用 `andromeda_mcp::serve_stdio(stdin, stdout, Config)`。每个 LISA 进程一个（`serve --web`、`heartbeat run`、一次性提示、CLI REPL），
+- **进程**：`andromeda mcp serve`（T10）调用 `andromeda_mcp::serve(stdin, stdout, Config, &Arc<dyn ControlApi>)`（现状，T09-1：控制接口以 trait 注入）。每个 LISA 进程一个（`serve --web`、`heartbeat run`、一次性提示、CLI REPL），
   由 LISA 以 `lisa` 身份、T11 §4.2.3 的环境派生。
 - **传输**：stdio，一行一条 JSON-RPC 2.0 消息（UTF-8，消息内不含换行）。stdout 只写协议，日志写 stderr（只记 warn 以上，进入 `lisa` 服务日志）。
 - **启动**：收到 `initialize` 之前不连 andromedad，避免拖慢 LISA 的 30 s 连接时限；第一次 `tools/call` 时再连。
@@ -58,6 +58,8 @@
 ```
 
 - `structuredContent` 只在协商到 `2025-06-18` 时附带；任何工具都不声明 `outputSchema`（§3）。
+- 现状（T09-1，[`crates/andromeda-mcp`](../../../crates/andromeda-mcp/src/lib.rs)）：`initialize` 之前除 `ping` 外的请求回 `-32002`；JSON-RPC 的 `id` 只接受字符串或整数；
+  空行忽略；未知的通知忽略。控制接口以 `ControlApi` trait 注入（CLI 提供 UNIX socket 客户端的实现，§4.2），本 crate 不含传输代码。
 
 ### 4.2 认证
 
@@ -106,6 +108,8 @@
 | 执行 stdout / stderr | 48 KiB / 16 KiB | 保留开头 4 KiB 与结尾其余部分，中间插 `[… N bytes omitted …]` |
 | 差异 | 合计 64 KiB（T08 已对单文件截到 64 KiB） | 后续文件只给 `op`、`path`、`sha256` |
 | 列表 | 200 项 | 截断并给出 `next` 提示 |
+| 一条 JSON-RPC 消息（现状，T09-1 评审后） | 4 MiB（一行） | 跳过该行，回 `-32600`，进程继续 |
+| 同时在途的 `tools/call`（同上） | 16 | 多出的回 `-32603` |
 
 #### 4.4.4 错误映射
 
@@ -328,6 +332,17 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 ### 4.8 并发、取消与性能
 
 - tokio 单线程运行时；每个 `tools/call` 一个任务，stdout 写入经单一通道串行化。`serve --web` 的多个会话可能并发调用。
+  现状（T09-1）：按 T10 §9 第 1 条的倾向改为阻塞式：读循环在主线程，每个 `tools/call` 一个系统线程，stdout 经互斥锁逐行写出；`andromeda` 因此不引入异步运行时。
+  被取消的请求不回应；stdin 关闭时把所有在途调用标为已取消（执行类工具据此发 TERM，T09-5）。
+  现状（T09-1 评审后）：
+  - `serve` 保留每个调用线程的句柄。输入结束或读取出错时，经 drop guard 把所有在途调用标为已取消，再至多等 5 秒让线程结束，然后才返回（`andromeda mcp serve` 随后退出）。
+  - 读取按行、每行至多 4 MiB（`take(…).read_until`）；超长的行跳过并回 `-32600`；非 UTF-8 或非 JSON 回 `-32700`，进程继续。
+  - 处理函数在 `catch_unwind` 里运行，panic 回 `-32603`；线程起不来（例如容器的 pids 上限）回 `-32603`；在途调用至多 16 个；同一 `id` 仍在运行时再次调用回 `-32600`。
+    在途表的条目由 guard 在线程结束时删除，且只删本调用自己的条目。
+  - 只有 `result` 或 `error`、没有 `method` 的消息（JSON-RPC 响应）一律忽略、不回复（JSON-RPC 2.0 §5）。
+  - 消息按宽松的 `Value` 读取，不像 00 §8 那样 `deny_unknown_fields`：MCP 允许客户端加 `_meta` 之类的字段；参数是否符合 `inputSchema` 由各工具检查。
+  - 已知局限：参数里含孤立代理项的转义（如 `"\ud83d"`，JS 拆开 emoji 时可能产生）会让 serde_json 解析失败，回复的是 `id` 为 null 的 `-32700`，该调用会一直挂到 SDK 超时。
+  - `Config` 的 `Debug` 只打印令牌个数。`ControlApi` 目前只有“请求 → 应答体”，T09-5 需要扩展：`/v2/exec` 的 NDJSON 流与 §4.4.4 的 50 秒期限。
 - `notifications/cancelled{requestId}`：中止对应任务；执行类同时 `POST /v2/exec/{id}/signal TERM`；应用类只放弃等待，内核侧继续（T08 须保证客户端断开不打断应用，§10）。
 - stdin 关闭（LISA 退出）：对仍在运行的执行发 TERM，然后以 0 退出。
 - 目标值（M1 实测）：空闲常驻 ≤ 16 MiB；除端点本身外每次调用的额外开销 p99 ≤ 5 ms。

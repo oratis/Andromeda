@@ -9,6 +9,7 @@ members = [
     "crates/andromeda-runtime",
     "crates/andromeda-daemon",
     "crates/andromeda-gateway",
+    "crates/andromeda-mcp",
     "crates/andromeda-executor",
     "integrations/lisa",
 ]
