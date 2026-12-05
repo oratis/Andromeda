@@ -480,6 +480,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 实现（T06-4）：展开算法在 [`launcher/expand.rs`](../../../crates/andromeda-executor/src/launcher/expand.rs)，施加在 [`launcher/landlock.rs`](../../../crates/andromeda-executor/src/launcher/landlock.rs)。实现中的取舍：
 
 - **符号链接子项不授予。** 展开时遇到符号链接（如 `/bin → usr/bin`、`/var/run → /run`）一律跳过：`PathFd` 打开路径会跟随链接，授予链接等于授予其目标（`/var/run` 会把整个 `/run` 连同被排除的 `/run/andromeda` 一起授予）。Landlock 按解析后的真实对象判定，经链接的访问落到目标所在的授予上，所以跳过不会误拒。
+- **请求的写根不跟随符号链接。** 档位自己的授予是 Ring 0 数据，从磁盘加载时已按真实路径复核（P4）。请求里的 `write_roots` 由 `andromedad` 解析过符号链接，但它们可以尚不存在；工具账户有机会在启动器打开之前，把这个位置换成一个符号链接。所以启动器以 `openat2(RESOLVE_NO_SYMLINKS)` 打开每个请求的写根，任何一级是符号链接就不授予，并列入 `skipped`。对抗测试：写根 `link` 指向 DAC 允许写的 `secret` 时，写入被拒，`skipped` 只含 `link`。
 - 普通文件只授予文件类访问权（`AccessFs::from_file`），目录才授予 `READ_DIR` 等目录权。不存在、或以目标身份打不开的授予路径不授予，也不报错。
 - **处理的 ABI 上限为 6。** `landlock` 0.4.8 已认识 ABI 7（6.15）、8（7.0）、9（7.1，新增 `RESOLVE_UNIX`：连接命名 UNIX socket 也受文件规则约束）与 10（7.2）。在 ABI 9 及以上处理全部访问权会把 `andromedad.sock` 也挡在外面，而工具按 00 §2.3 需要连它读健康与姿态，所以本实现只处理到 ABI 6 的访问权；“连接命名 UNIX socket 不受 Landlock 文件规则约束”在 ABI ≤ 8 上成立（来源：`landlock` 0.4.8 `src/fs.rs`）。
 - **ABI 探测**：以 `HardRequirement` 依次创建要求 ABI 6、5……1 全部特性（文件权、ABI 4 起的 TCP、ABI 6 的作用域）的规则集，第一个创建成功的即内核 ABI；只创建不施加，不限制调用进程。助手的能力报告同样用它（`linux-landlock` 当且仅当探测成功，T06-9 的自检再加确认）。

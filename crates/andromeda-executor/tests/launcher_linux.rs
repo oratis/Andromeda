@@ -675,6 +675,45 @@ fn landlock_confines_the_target_to_its_grants() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// A requested write root that leads through a symlink (one the tool
+/// account could plant after `andromedad` resolved the path) grants
+/// nothing: here `link` points at `secret`, which DAC lets `nobody` write.
+#[test]
+fn a_requested_write_root_through_a_symlink_grants_nothing() {
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("symlinked-root");
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    let mut request = request(
+        "sh",
+        &[
+            "-c",
+            "if (echo x > \"$B/link/f\") 2>/dev/null; then echo link:ok; else echo link:denied; fi; \
+             if (echo x > \"$B/granted/f\") 2>/dev/null; then echo granted:ok; else echo granted:denied; fi",
+        ],
+    );
+    request.env.insert("B".into(), base.display().to_string());
+    request.require.landlock = true;
+    request.write_roots = vec![base.join("link"), base.join("granted")];
+    let mut spec = spec(request);
+    spec.resolved.landlock = Some(plan);
+    let launch = run_launcher(&spec);
+    assert_eq!(stdout(&launch), "link:denied\ngranted:ok\n");
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert_eq!(applied.landlock.skipped, [base.join("link")]);
+    let _ = fs::remove_dir_all(base);
+}
+
 #[test]
 fn hidden_paths_are_removed_from_every_grant() {
     if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
