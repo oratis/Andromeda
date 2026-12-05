@@ -179,20 +179,27 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 读 /proc/self/cgroup：
   只有一行 "0::<p>"              → v2
   有 "0::<p>" 也有其他层级行      → hybrid（memory、cpu 按 v1 读）
-  没有 "0::"                      → v1；文件不存在 → None
-v2：mount = mountinfo 里 fstype 为 cgroup2 的挂载点（通常 /sys/fs/cgroup）；dir = mount + p
-    从 dir 逐级向上到 mount：
+  没有 "0::"                      → v1；文件不存在 → None（记 notes）
+定位：p 的每一段都必须是普通名字（"/../../x" 说明进程在 cgroup namespace 的根之外）→ 否则未知
+      mount = mountinfo 里对应的 cgroup 挂载（v2：fstype cgroup2；v1：fstype cgroup 且超级块选项含该控制器），
+              取 root 字段是 p 的前缀者中 root 最深的一个（同深度取后出现的）
+      dir   = mount 挂载点 + (p 去掉 mount.root 前缀)；p 等于 root 时就是挂载点本身
+      找不到挂载、p 在 root 之外、root 含 ".."、dir 不是目录、mountinfo 读不了 → 该层级的限额未知（记 notes）
+v2：从 dir 逐级向上到挂载点：
       memory.max   "max" = 无限；数值取最小
-      cpu.max      "<quota> <period>"；"max" = 无限；quota × 1000 / period 取最小
-    cpuset.cpus.effective（只读 dir 这一级）→ CPU 个数
-v1：memory/memory.limit_in_bytes（≥ 2^62 视为无限）；cpu/cpu.cfs_quota_us（-1 无限）与 cpu.cfs_period_us
-memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项
-cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
+      cpu.max      "<quota> [period]"；"max" = 无限；quota × 1000 / period 取最小
+    cpuset.cpus.effective：从 dir 向上取最近一个有该文件的层级 → CPU 个数
+v1：memory：dir 的 memory.limit_in_bytes 与 memory.stat 的 hierarchical_memory_limit 取小（≥ 2^62 视为无限）
+    cpu：从 dir 逐级向上到挂载点，cpu.cfs_quota_us 与 cpu.cfs_period_us 取最小；只有 -1 表示无限
+memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项；任一项未知 → null
+cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 在线 CPU：/sys/devices/system/cpu/online 的区间（如 "0-1" → 2）
 ```
 
-- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。
-- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额（待核实）；与 `ceil(cpu_limit_millis / 1000)` 不一致时写一条 `notes`，以本模块的结果为准。
+- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。没有 cgroup namespace 时，容器看到的 cgroup 挂载往往只是自己的子树：cgroup v1 宿主上的 Docker、Kubernetes 默认如此（`/proc/self/cgroup` 写 `N:memory:/docker/<id>`，而 `/sys/fs/cgroup/memory` 的 mountinfo root 就是 `/docker/<id>`），runc 在用户命名空间里没有 cgroup namespace 时对 cgroup2 也是绑定子树。所以 `dir` 必须去掉挂载的 root，不能直接拼 `挂载点 + p`。
+- 实现：[`linux/cgroup.rs`](../../../crates/andromeda-env/src/linux/cgroup.rs)。v1 与 hybrid 同样经 mountinfo 定位（超级块选项列出控制器，如 `rw,cpu,cpuacct`），不再假定惯用挂载点。v1 的内存只读叶子与 `hierarchical_memory_limit`：后者已是整条链上最紧的上限（含容器看不到的层级），而 v1 的父级内存上限只在 `use_hierarchy` 下才约束子级，逐级取小反而会错；CPU 的 CFS 配额总是分层生效，所以逐级向上取最小，挂载之上的层级看不到。CPU 限额的 `cpu_source` 取三者中最小者的来源（`cgroup_v2`/`cgroup_v1`、`cpuset`、`online_cpus`），内存同理（cgroup 或 `meminfo`）；相等时 cgroup 优先。数值只接受十进制数字（不接受 `+`、多余的字段）；`quota × 1000 / period` 用 128 位计算，结果超出 `u32` 时取 `u32::MAX`。
+- 读取规则：只有“文件不存在”表示这一层没有上限；文件读不了（权限、超限、非 UTF-8、不是普通文件）或给出非法值（v2 的 period 为 0、v1 的 quota 为 0 或小于 -1、有 quota 没有 period 文件、超出 `u64` 的数）时，该项限额为**未知**：`memory_limit_bytes` 或 `cpu_limit_millis` 为 `null`、来源为 `unknown`，并记一条 `notes`，绝不回落成宿主的 `MemTotal` 或在线 CPU 数（那正是 v0.1 的问题）。`/proc/self/cgroup`、`/proc/meminfo`、`/sys/devices/system/cpu/online` 缺失或解析不了也各记一条；内存限额来自 `MemTotal`、CPU 限额来自在线 CPU 数时各记一条。
+- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额与 CPU 亲和性，并把小数配额向下取整、至少为 1（据 Rust 标准库源码，待核实）；与 `max(1, floor(cpu_limit_millis / 1000))` 不一致时写一条 `notes`，以本模块的结果为准。
 - 可靠度：v2 高；v1 中（hybrid 布局多样）；只有 `MemTotal` 时在容器里**不可信**，记 `memory_source = meminfo` 并加 `notes`。
 
 #### 4.3.3 内核特性
@@ -517,7 +524,7 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 | 情况 | 行为 |
 |---|---|
 | 某个文件读不到、格式不认识 | 对应字段为 `None`，`notes` 记一条；不 panic，不中止采集 |
-| cgroup 文件给出非法值 | 当作“无限额”处理并记 `notes`，`memory_source` 回落到 `meminfo`，同时触发 `resources_below_minimum` 的检查 |
+| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数 |
 | 助手未连接 | `sandbox = None` → `no_privileged_helper`；其余照常判定 |
 | `determine` | 全函数，任何输入都有结果 |
 
