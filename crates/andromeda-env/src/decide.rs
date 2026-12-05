@@ -1,0 +1,271 @@
+//! The posture decision (T07 §4.5): a pure function of the report, the
+//! overrides and the time. Same inputs, same posture; no I/O, no clock.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use andromeda_core::{
+    DegradedReason, EgressControl, IsolationLevel, MachineBoundary, Posture, PostureKind,
+    PrincipalSeparation, SandboxFeature,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::linux::mounts::{personal_mounts, unhideable};
+use crate::overrides::PostureConfig;
+use crate::registry::reason;
+use crate::report::{EnvReport, MountFinding, Platform, Signal, Suggests};
+
+/// 2 CPUs.
+pub const MIN_CPU_MILLIS: u32 = 2000;
+/// 5.5 GiB: room for the decimal "6 GB" and a VM kernel's reserved memory.
+pub const MIN_MEMORY_BYTES: u64 = 11 * (1 << 29);
+
+/// Why the posture came out as it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Explain {
+    /// `forced_personal`, `no_provable_boundary`, `personal_mounts_present`,
+    /// `mounts_unknown`.
+    pub kind_reasons: Vec<String>,
+    /// The signals that support the boundary verdict.
+    pub boundary_signals: Vec<Signal>,
+    /// `assume_boundary`, `not_personal`, `force_personal`.
+    pub overrides_applied: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostureDecision {
+    pub posture: Posture,
+    pub explain: Explain,
+}
+
+fn suggests(boundary: MachineBoundary) -> Option<Suggests> {
+    match boundary {
+        MachineBoundary::Container => Some(Suggests::Container),
+        MachineBoundary::Vm => Some(Suggests::Vm),
+        MachineBoundary::None => Some(Suggests::BareMetal),
+        _ => None,
+    }
+}
+
+/// Three known, distinct, non-zero UIDs. An unknown UID is never separated.
+fn separated(report: &EnvReport) -> bool {
+    let id = &report.identity;
+    let (Some(k), Some(h), Some(t)) = (id.kernel_uid, id.harness_uid, id.tool_uid) else {
+        return false;
+    };
+    [k, h, t].iter().all(|u| *u != 0) && k != h && k != t && h != t
+}
+
+fn has_landlock(features: &BTreeSet<SandboxFeature>) -> Option<u8> {
+    features.iter().find_map(|f| match f {
+        SandboxFeature::Landlock { abi } => Some(*abi),
+        _ => None,
+    })
+}
+
+/// Decide the posture (T07 §4.5). Total: every input gives a posture.
+#[must_use]
+pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) -> PostureDecision {
+    let mut overrides = Vec::new();
+    let mut boundary = report.boundary.detected;
+    if boundary == MachineBoundary::Unknown
+        && let Some(assumed @ (MachineBoundary::Container | MachineBoundary::Vm)) =
+            cfg.harness.assume_boundary
+    {
+        boundary = assumed;
+        overrides.push("assume_boundary".to_owned());
+    }
+    // `None`: the mount table could not be read, so any mount may hold
+    // personal data and none is known to be hidden.
+    let mounts_unknown = report.mounts.is_none();
+    let found: &[MountFinding] = report.mounts.as_deref().unwrap_or_default();
+    // A mount point that is not UTF-8 is reported with U+FFFD, a path that
+    // cannot match the real one, so it can never be hidden (rule M0).
+    let unhideable_mounts = found.iter().any(unhideable);
+    // Declared paths count whatever the mounts, the waivers or whether the
+    // table is known (T07 §4.3.5).
+    let declared = &cfg.deploy.personal_mounts;
+    let personal: Vec<PathBuf> = personal_mounts(found, declared, &cfg.harness.not_personal);
+    if personal != personal_mounts(found, declared, &[]) {
+        overrides.push("not_personal".to_owned());
+    }
+
+    let mut kind_reasons = Vec::new();
+    let forced = cfg.deploy.force_personal || cfg.harness.force_personal;
+    if forced {
+        kind_reasons.push("forced_personal".to_owned());
+        if cfg.harness.force_personal {
+            overrides.push("force_personal".to_owned());
+        }
+    }
+    if !matches!(
+        boundary,
+        MachineBoundary::Container | MachineBoundary::Vm | MachineBoundary::Jail
+    ) {
+        kind_reasons.push("no_provable_boundary".to_owned());
+    }
+    if !personal.is_empty() {
+        kind_reasons.push("personal_mounts_present".to_owned());
+    }
+    if mounts_unknown {
+        kind_reasons.push("mounts_unknown".to_owned());
+    }
+    let kind = if kind_reasons.is_empty() {
+        PostureKind::Disposable
+    } else {
+        PostureKind::Personal
+    };
+
+    let sandbox = report.sandbox.as_ref();
+    // `uid_separation` comes from the helper's capabilities before its
+    // selftest; T06 drops the UidSeparation feature when the selftest's UID
+    // check failed or did not run, so both must hold.
+    let uid_separated = sandbox
+        .is_some_and(|s| s.uid_separation && s.features.contains(&SandboxFeature::UidSeparation))
+        && separated(report);
+    // A single-UID platform (Android) never separates principals.
+    let principal_separation = if uid_separated && report.platform != Platform::Android {
+        PrincipalSeparation::Full
+    } else {
+        PrincipalSeparation::Degraded
+    };
+    let egress_control = if sandbox.is_some_and(|s| s.egress_filter) {
+        EgressControl::Enforced
+    } else if report.egress_proxy_running {
+        EgressControl::Cooperative
+    } else {
+        EgressControl::None
+    };
+    let mut features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
+    if mounts_unknown || unhideable_mounts {
+        // Hidden means every personal mount is hidden (T06 §4.11); with the
+        // mounts unknown, or a mount known only by a replaced path, that
+        // cannot be shown.
+        features.remove(&SandboxFeature::PersonalDataHidden);
+    }
+
+    let mut degraded = degraded(
+        report,
+        boundary,
+        kind,
+        !personal.is_empty() || mounts_unknown,
+        &features,
+        uid_separated,
+        egress_control,
+    );
+    degraded.sort_by(|a, b| a.code.cmp(&b.code));
+
+    let wanted = suggests(boundary);
+    let boundary_signals = report
+        .boundary
+        .signals
+        .iter()
+        .filter(|s| Some(s.suggests) == wanted)
+        .cloned()
+        .collect();
+    PostureDecision {
+        posture: Posture {
+            kind,
+            boundary,
+            principal_separation,
+            egress_control,
+            sandbox_backend: sandbox.map_or_else(|| "none".to_owned(), |s| s.backend.clone()),
+            sandbox_features: features,
+            personal_mounts: personal,
+            cpu_limit_millis: report.resources.cpu_limit_millis,
+            memory_limit_bytes: report.resources.memory_limit_bytes,
+            degraded,
+            determined_at: now,
+        },
+        explain: Explain {
+            kind_reasons,
+            boundary_signals,
+            overrides_applied: overrides,
+        },
+    }
+}
+
+fn degraded(
+    report: &EnvReport,
+    boundary: MachineBoundary,
+    kind: PostureKind,
+    personal_data: bool,
+    features: &BTreeSet<SandboxFeature>,
+    uid_separated: bool,
+    egress: EgressControl,
+) -> Vec<DegradedReason> {
+    let mut out = Vec::new();
+    match &report.sandbox {
+        None => out.push(reason("no_privileged_helper", None)),
+        Some(s) => {
+            if !uid_separated {
+                out.push(reason("uid_separation_unavailable", None));
+            }
+            if !s.selftest_failed.is_empty() {
+                out.push(reason(
+                    "sandbox_selftest_failed",
+                    Some(&s.selftest_failed.join(", ")),
+                ));
+            }
+            match has_landlock(features) {
+                None => out.push(reason("landlock_unavailable", None)),
+                Some(abi) if abi < 6 => {
+                    out.push(reason("landlock_abi_limited", Some(&format!("ABI {abi}"))));
+                }
+                Some(_) => {}
+            }
+            if !features.contains(&SandboxFeature::Seccomp) {
+                out.push(reason("seccomp_unavailable", None));
+            }
+            if !s.cgroup_delegated {
+                out.push(reason("cgroup_not_delegated", None));
+            }
+        }
+    }
+    if kind == PostureKind::Personal
+        && personal_data
+        && !features.contains(&SandboxFeature::PersonalDataHidden)
+    {
+        out.push(reason("personal_data_unhidden", None));
+    }
+    match egress {
+        EgressControl::Cooperative => out.push(reason("egress_not_enforced", None)),
+        EgressControl::None => out.push(reason("egress_uncontrolled", None)),
+        EgressControl::Enforced => {}
+    }
+    match boundary {
+        MachineBoundary::None => out.push(reason("no_machine_boundary", None)),
+        MachineBoundary::Unknown => out.push(reason("boundary_unknown", None)),
+        _ => {}
+    }
+    if report
+        .harness_attestation
+        .as_ref()
+        .is_some_and(|a| a.level == IsolationLevel::None)
+    {
+        out.push(reason("harness_unsandboxed", None));
+    }
+    if report.platform == Platform::Android {
+        out.push(reason("single_uid_platform", None));
+    }
+    out.extend(resources_below_minimum(report));
+    out
+}
+
+/// `Some` when a limit is below the minimum or unknown; an unknown limit
+/// (a cgroup whose limits could not be read, T07 §4.3.2) may be anything,
+/// so it is flagged and named in the detail.
+fn resources_below_minimum(report: &EnvReport) -> Option<DegradedReason> {
+    let r = &report.resources;
+    let below = r.cpu_limit_millis.is_some_and(|c| c < MIN_CPU_MILLIS)
+        || r.memory_limit_bytes.is_some_and(|m| m < MIN_MEMORY_BYTES);
+    let unknown = match (r.cpu_limit_millis, r.memory_limit_bytes) {
+        (None, None) => Some("the CPU and memory limits are unknown"),
+        (None, Some(_)) => Some("the CPU limit is unknown"),
+        (Some(_), None) => Some("the memory limit is unknown"),
+        (Some(_), Some(_)) => None,
+    };
+    (below || unknown.is_some()).then(|| reason("resources_below_minimum", unknown))
+}

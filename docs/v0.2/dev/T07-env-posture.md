@@ -69,7 +69,8 @@ crates/andromeda-env/src/
 
 ```rust
 pub trait HostFs: Send + Sync {
-    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String>;   // 有上限，防异常大文件
+    fn read_bytes(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>>;   // 有上限，防异常大文件
+    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String>;          // read_bytes + UTF-8 校验（默认实现）
     fn exists(&self, path: &Path) -> bool;
     fn list(&self, path: &Path) -> io::Result<Vec<String>>;
     fn kind(&self, path: &Path) -> Option<FileKind>;   // Regular | Dir | Symlink | CharDev{major, minor} | Other
@@ -109,7 +110,7 @@ pub struct EnvReport {
     pub sandbox: Option<SandboxFacts>,       // None = 特权助手未连接
     pub harness_attestation: Option<IsolationAttestation>,   // T06 harness_attestation()
     pub egress_proxy_running: bool,
-    pub mounts: Vec<MountFinding>,
+    pub mounts: Option<Vec<MountFinding>>,   // None = 挂载表读不到（不是“没有挂载”）
     pub identity: IdentityFinding,
     pub notes: Vec<String>,                  // 读取失败、交叉校验不一致等，面向操作员
 }
@@ -171,7 +172,7 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 
 每个信号把 `observed` 记成原始值（截断到 128 字符），便于操作员判断。
 
-实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（解码 `\040` 等八进制转义，跳过并计数格式错误的行；读取上限 4 MiB，远大于一般探测文件的 64 KiB：overlay 行带着每一层的路径，跑着很多容器的主机会列出它们全部的挂载）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root（测试用按路径的属主证明：用户放下的标记不算，同时存在的 root 标记照算；物理 x86 上用户放下的 `/.dockerenv` 不改变裸机的结论），`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 只在 x86 与 x86_64 上读，在已有任一容器信号时不产生；`dmi_physical` 的条件见上表。`signals(fs, ctx, notes)`：文件不存在不是证据；存在却读不了（权限、超限、非 UTF-8、不是普通文件）同样不是证据，并在 `notes` 记一条，不当作“不存在”（§4.12）。隐私测试在 `tests/boundary.rs`：对 `FixtureFs` 的访问记录断言从不打开 `*_serial`、`product_uuid`、`machine-id`、主机名（§6）。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
+实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（按字节读取：内核只转义空格、制表符、换行与反斜杠，FUSE 或可移动介质的挂载点名可以含任意字节，一个非 UTF-8 字节不能让整张表读不了；解码 `\040` 等八进制转义，跳过并计数格式错误的行；读取上限 4 MiB，远大于一般探测文件的 64 KiB：overlay 行带着每一层的路径，跑着很多容器的主机会列出它们全部的挂载）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root（测试用按路径的属主证明：用户放下的标记不算，同时存在的 root 标记照算；物理 x86 上用户放下的 `/.dockerenv` 不改变裸机的结论），`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 只在 x86 与 x86_64 上读，在已有任一容器信号时不产生；`dmi_physical` 的条件见上表。`signals(fs, ctx, notes)`：文件不存在不是证据；存在却读不了（权限、超限、非 UTF-8、不是普通文件）同样不是证据，并在 `notes` 记一条，不当作“不存在”（§4.12）。隐私测试在 `tests/boundary.rs`：对 `FixtureFs` 的访问记录断言从不打开 `*_serial`、`product_uuid`、`machine-id`、主机名（§6）。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
 
 #### 4.3.2 CPU 与内存限额（v0.1 `/proc/meminfo` 问题的修正）
 
@@ -179,32 +180,43 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 读 /proc/self/cgroup：
   只有一行 "0::<p>"              → v2
   有 "0::<p>" 也有其他层级行      → hybrid（memory、cpu 按 v1 读）
-  没有 "0::"                      → v1；文件不存在 → None
-v2：mount = mountinfo 里 fstype 为 cgroup2 的挂载点（通常 /sys/fs/cgroup）；dir = mount + p
-    从 dir 逐级向上到 mount：
+  没有 "0::"                      → v1；文件不存在 → None（记 notes）
+定位：p 的每一段都必须是普通名字（"/../../x" 说明进程在 cgroup namespace 的根之外）→ 否则未知
+      mount = mountinfo 里对应的 cgroup 挂载（v2：fstype cgroup2；v1：fstype cgroup 且超级块选项含该控制器），
+              取 root 字段是 p 的前缀者中 root 最深的一个（同深度取后出现的）
+      dir   = mount 挂载点 + (p 去掉 mount.root 前缀)；p 等于 root 时就是挂载点本身
+      找不到挂载、p 在 root 之外、root 含 ".."、dir 不是目录、mountinfo 读不了 → 该层级的限额未知（记 notes）
+v2：从 dir 逐级向上到挂载点：
       memory.max   "max" = 无限；数值取最小
-      cpu.max      "<quota> <period>"；"max" = 无限；quota × 1000 / period 取最小
-    cpuset.cpus.effective（只读 dir 这一级）→ CPU 个数
-v1：memory/memory.limit_in_bytes（≥ 2^62 视为无限）；cpu/cpu.cfs_quota_us（-1 无限）与 cpu.cfs_period_us
-memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项
-cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
+      cpu.max      "<quota> [period]"；"max" = 无限；quota × 1000 / period 取最小
+    cpuset.cpus.effective：从 dir 向上取最近一个有该文件的层级 → CPU 个数
+v1：memory：dir 的 memory.limit_in_bytes 与 memory.stat 的 hierarchical_memory_limit 取小（≥ 2^62 视为无限）
+    cpu：从 dir 逐级向上到挂载点，cpu.cfs_quota_us 与 cpu.cfs_period_us 取最小；只有 -1 表示无限
+memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项；任一项未知 → null
+cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 在线 CPU：/sys/devices/system/cpu/online 的区间（如 "0-1" → 2）
 ```
 
-- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。
-- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额（待核实）；与 `ceil(cpu_limit_millis / 1000)` 不一致时写一条 `notes`，以本模块的结果为准。
+- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。没有 cgroup namespace 时，容器看到的 cgroup 挂载往往只是自己的子树：cgroup v1 宿主上的 Docker、Kubernetes 默认如此（`/proc/self/cgroup` 写 `N:memory:/docker/<id>`，而 `/sys/fs/cgroup/memory` 的 mountinfo root 就是 `/docker/<id>`），runc 在用户命名空间里没有 cgroup namespace 时对 cgroup2 也是绑定子树。所以 `dir` 必须去掉挂载的 root，不能直接拼 `挂载点 + p`。
+- 实现：[`linux/cgroup.rs`](../../../crates/andromeda-env/src/linux/cgroup.rs)。v1 与 hybrid 同样经 mountinfo 定位（超级块选项列出控制器，如 `rw,cpu,cpuacct`），不再假定惯用挂载点。v1 的内存只读叶子与 `hierarchical_memory_limit`：后者已是整条链上最紧的上限（含容器看不到的层级），而 v1 的父级内存上限只在 `use_hierarchy` 下才约束子级，逐级取小反而会错；CPU 的 CFS 配额总是分层生效，所以逐级向上取最小，挂载之上的层级看不到。CPU 限额的 `cpu_source` 取三者中最小者的来源（`cgroup_v2`/`cgroup_v1`、`cpuset`、`online_cpus`），内存同理（cgroup 或 `meminfo`）；相等时 cgroup 优先。数值只接受十进制数字（不接受 `+`、多余的字段）；`quota × 1000 / period` 用 128 位计算，结果超出 `u32` 时取 `u32::MAX`。
+- 读取规则：只有“文件不存在”表示这一层没有上限；文件读不了（权限、超限、非 UTF-8、不是普通文件）或给出非法值（v2 的 period 为 0、v1 的 quota 为 0 或小于 -1、有 quota 没有 period 文件、超出 `u64` 的数）时，该项限额为**未知**：`memory_limit_bytes` 或 `cpu_limit_millis` 为 `null`、来源为 `unknown`，并记一条 `notes`，绝不回落成宿主的 `MemTotal` 或在线 CPU 数（那正是 v0.1 的问题）。`/proc/self/cgroup`、`/proc/meminfo`、`/sys/devices/system/cpu/online` 缺失或解析不了也各记一条；内存限额来自 `MemTotal`、CPU 限额来自在线 CPU 数时各记一条。
+- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额与 CPU 亲和性，并把小数配额向下取整、至少为 1（据 Rust 标准库源码，待核实）；与 `max(1, floor(cpu_limit_millis / 1000))` 不一致时写一条 `notes`，以本模块的结果为准。
 - 可靠度：v2 高；v1 中（hybrid 布局多样）；只有 `MemTotal` 时在容器里**不可信**，记 `memory_source = meminfo` 并加 `notes`。
 
 #### 4.3.3 内核特性
 
 | 字段 | 读什么 | 可靠度 |
 |---|---|---|
-| `landlock_abi` | `SysQuery::landlock_abi()`（`andromedad` 自己查询，不需特权）。助手的报告优先：那是在实际派生的进程里施加并自检过的结果（容器的 seccomp 配置可能让查询成功而施加失败） | 高 |
-| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`、`Seccomp_filters`、`NoNewPrivs` | 高（只说明当前状态；能否再装过滤器以助手自检为准） |
-| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope` | 高 |
+| `landlock_abi` | `SysQuery::landlock_abi()`：**推测**，不是查询。`andromedad` 不调用 `landlock_create_ruleset`（`landlock` crate 不公开版本查询，§2；`unsafe_code = forbid` 排除直接发系统调用），而是在 `/sys/kernel/security/lsm` 列出 `landlock` 时按内核版本查表（§4.1）。可能少报（发行版回移植），也可能多报：securityfs 可见，而 `andromedad` 自身的 seccomp 过滤（systemd 的 `SystemCallFilter=`、较老的容器配置，待核实）挡住 `landlock_*` 时，文件显示 ABI 为 N，实际调用以 `EPERM` 失败。助手的报告优先：那是在实际派生的进程里施加并自检过的结果 | 中 |
+| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`（0–2）、`Seccomp_filters`、`NoNewPrivs`（0/1） | 高（只说明本进程的当前状态：`seccomp_mode = 0` 只说明本进程没有过滤器，不说明 seccomp 不可用；`Seccomp_filters` 这一行存在只说明内核编译了过滤器支持；能否再装过滤器以助手自检为准） |
+| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope`（0–3） | 高 |
 | `userns` | `/proc/sys/user/max_user_namespaces`（0 = 禁用）、`/proc/sys/kernel/unprivileged_userns_clone`（Debian 补丁）、`/proc/sys/kernel/apparmor_restrict_unprivileged_userns`（Ubuntu） | 中：容器的 seccomp 配置还可能拦 `unshare`；以助手的 `namespaces.user` 为准 |
-| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限） |
-| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、`/etc/os-release` 的 `PRETTY_NAME` | 高 |
+| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限）；`false` 表示“未观测到”（不存在、是别的文件或 lstat 失败），不是“确认没有” |
+| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、os-release(5) 的 `PRETTY_NAME` | 高；只作展示 |
+
+实现：[`linux/kernel.rs`](../../../crates/andromeda-env/src/linux/kernel.rs)，同一文件给出 `OsInfo`（`osrelease`、架构、`PRETTY_NAME`、`/proc/1/comm`）。`kernel(fs, sys, notes)`、`os_info(fs, arch, notes)`：读不到或取值不认识的项一律为 `null`，不折算成 `false`。数值只接受十进制数字，并检查范围（开关 0/1、`seccomp_mode` 0–2、`yama_ptrace_scope` 0–3），超出范围与解析不了都记一条 `notes`，让操作员分清“不存在”与“垃圾值”；`/proc/self/status` 读不了也记一条；只在部分内核或发行版上存在的 sysctl（Yama、Debian 的 `unprivileged_userns_clone`、Ubuntu 的 `apparmor_restrict_unprivileged_userns`、没有 user namespace 时的 `max_user_namespaces`）缺失时不记。`/proc/self/status` 的字段按“名字 + 冒号”匹配，`Seccomp_filters` 不会被当成 `Seccomp`。`/dev/kvm` 必须是字符设备 10:232，同名的普通文件或别的设备号都不算；Linux 采集器总会探测，所以 `kvm_present` 总是 `true` 或 `false`，`null` 只留给不探测的平台桩。`PRETTY_NAME` 按 os-release(5)：先读 `/etc/os-release`，只有它不存在时才读 `/usr/lib/os-release`（读不了记 `notes`，不换另一个文件）；按 shell 语义取最后一次赋值；只去掉一对匹配的引号，双引号与不加引号时解码 `\"`、`\\`、`\$`、`` \` ``，单引号内不解码；引号不成对或闭引号后还有内容按格式错误处理（`null` 并记 `notes`）；去掉控制字符并截到 128 字符（`MAX_OBSERVED_CHARS`），因为它会进入 `EnvReport` 与 `doctor`。
+
+本节的内核特性只用于展示与 `notes`，§4.5 的判定从不读 `KernelFinding`：沙箱特征（`Landlock`、`Seccomp` 等）只来自助手（§4.3.4）。尤其不能由推测的 `landlock_abi` 得出 `SandboxFeature::Landlock`，也不能由 `seccomp_mode = 0` 得出或否定 `Seccomp`；T07-7 用锁定测试证明改动 `KernelFinding` 永远不改变 `Posture`。
 
 #### 4.3.4 助手事实
 
@@ -212,22 +224,30 @@ cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 
 #### 4.3.5 挂载与个人数据
 
-逐行解析 `/proc/self/mountinfo`（挂载点、文件系统类型、root 字段），按下表**自上而下取第一条命中**：
+逐行解析 `/proc/self/mountinfo`（挂载点、文件系统类型、root 字段），按下表**自上而下取第一条命中**。“整盘”指 root 字段为 `/`，即挂载的是整个文件系统，而不是从中绑定出来的子目录。路径与前缀一律按路径分量匹配：`/home` 匹配 `/home/alice`，不匹配 `/homework`。
 
 | # | 条件 | 归类 | 可靠度 |
 |---|---|---|---|
+| M0 | 挂载点含非 UTF-8 字节 | `Personal`（无法隐藏） | 中 |
 | M1 | 挂载点等于或位于部署配置 `[posture] personal_mounts` 中某项之下 | `Personal`（声明） | 高 |
-| M2 | 文件系统类型属于共享目录类：`virtiofs`、`9p`、`vboxsf`、`vmhgfs`、`fuse.vmhgfs-fuse`、`prl_fs`、`fakeowner`、`fuse.grpcfuse`、`fuse.sshfs`、`nfs`、`nfs4`、`cifs`、`smb3` | `Personal`（共享目录） | 高 |
-| M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL） | `Personal`（宿主家目录绑定） | 高 |
-| M4 | 挂载点为 `/`、`/proc`、`/sys`、`/dev`、`/run`、`/tmp` 及其下的伪文件系统，或类型属于 `proc sysfs tmpfs devtmpfs devpts mqueue cgroup cgroup2 overlay securityfs debugfs tracefs bpf hugetlbfs autofs`；或挂载点是 `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/run/secrets`、`/var/run/secrets/kubernetes.io/serviceaccount` | `System` | 高 |
-| M5 | 挂载点是 `ANDROMEDA_HOME` 或 `/workspace` | `Ours` | 高 |
-| M6 | 绑定挂载（root ≠ `/`），且 root 不以已知的容器卷目录开头（`/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/`） | `Personal`（未知来源的绑定） | 中 |
-| M7 | 其他（整盘、PVC 等，root 为 `/`） | `Other`，只报告 | — |
+| M2 | 文件系统类型属于共享目录、网络或可移动介质类：`virtiofs`、`9p`、`vboxsf`、`vmhgfs`、`fuse.vmhgfs-fuse`、`prl_fs`、`fakeowner`、`fuse.grpcfuse`、`fuse.sshfs`、`nfs`、`nfs4`、`cifs`、`smb3`、`smbfs`、`ceph`、`glusterfs`、`afs`、`lustre`、`beegfs`、`gpfs`、`fuseblk`、`vfat`、`exfat`、`ntfs`、`ntfs3`；或其他任何 FUSE 类型（`fuse`、`fuse.*`，如 rclone、s3fs、gcsfuse、`fuse.osxfs`）。例外：系统 FUSE（`fuse.lxcfs`、`fusectl`、`fuse.fuse-overlayfs`）与挂在 `/proc`、`/sys` 之下的 FUSE；挂在 `/boot`、`/efi` 之下的 `vfat`（EFI 系统分区） | `Personal`（共享、网络或可移动） | 高 |
+| M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL）；rootless 命名卷除外（见下） | `Personal`（宿主家目录绑定） | 高 |
+| M3b | 整盘，且挂载点等于或位于 `/home`、`/Users`、`/root`、`/host`、`/run/host`、`/media`、`/run/media`、`/mnt` 之下 | `Personal`（宿主数据目录） | 中 |
+| M4 | 以下任一：挂载点为 `/`（root 不限：btrfs 子卷、ostree 部署）；挂载点等于或位于 `/proc`、`/sys` 之下；伪文件系统 `proc sysfs devtmpfs devpts mqueue cgroup cgroup2 securityfs debugfs tracefs bpf hugetlbfs nsfs fusectl fuse.lxcfs`（root 不限）；整盘且挂载点为 `/dev`、`/run`、`/tmp`；整盘且类型为能装数据的 `tmpfs overlay fuse.fuse-overlayfs autofs`；挂载点等于或位于运行时绑定 `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/run/.containerenv`、`/run/secrets`、`/var/run/secrets/kubernetes.io/serviceaccount` 之下 | `System` | 高 |
+| M5 | 挂载点是 `ANDROMEDA_HOME` 或工作区，且不满足 M6（整盘或容器卷） | `Ours` | 高 |
+| M6 | 绑定挂载（root ≠ `/`），且 root 不是容器卷：不以 `/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/` 开头，也不是 rootless 命名卷；root 含 `..` 时不算容器卷 | `Personal`（未知来源的绑定） | 中 |
+| M7 | 其他（如挂在别处的整盘、PVC、容器卷） | `Other`，只报告 | — |
 
 - M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
+- M5 不替来源担保：挂载点是我们的路径，说明不了挂进来的是什么。所以只有整盘（如 PVC）或容器卷才是 `Ours`，其他绑定先按 M6 判成个人数据。M3 认不出的家目录绑定因此仍是 `Personal`（M6，中）：宿主 `/home` 是独立分区（root 为 `/alice/code`）、Ubuntu btrfs 的 `@home` 子卷（`/@home/alice/code`）、root 用户的 `-v ~:/workspace`（root 为 `/root`）、`-v /home:/workspace`（root 为 `/home`）。同一个 `/workspace`，root 是命名卷时才是 `Ours`。残余：整个文件系统挂在工作区路径上时仍算 `Ours`，因为专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主独立 `/home` 分区在 mountinfo 里无法区分，两者的 root 都是 `/`；后者由部署者负责，必要时用 Ring 0 的 `personal_mounts` 声明。
+- M4 对能装数据的文件系统只认整盘。从 tmpfs 的 `$XDG_RUNTIME_DIR` 或 `/tmp` 绑定出来的东西（`-v $SSH_AUTH_SOCK:/ssh-agent`、`-v /run/user/1000/gnupg:…`、tmpfs `/tmp` 上的 `-v /tmp/data:/data`）与 ext4 上同样的绑定一样落到 M6。固定挂载点 `/dev`、`/run`、`/tmp` 同样只认整盘，绑到 `/tmp` 的宿主目录也落到 M6。运行时自己注入的东西另有覆盖：podman 从 `/run` 的 tmpfs 绑进来的 `/run/.containerenv`、`/etc/hosts` 等属于运行时绑定；运行时用 `/dev/null` 或空 tmpfs 遮住的 `/proc/kcore`、`/sys/firmware` 等位于 `/proc`、`/sys` 之下（runc 不允许把别的目录绑进 `/proc`）。
+- M2 与 M3b 同样是失败关闭。FUSE（rclone、s3fs、gcsfuse 等）可以挂任何东西，U 盘类与网络文件系统装的多是用户数据，都按个人数据处理。整盘挂在宿主存放用户数据的位置也是：`-v /home:/home` 且宿主 `/home` 是独立分区，`-v /:/host`，toolbox 与 distrobox 的 `/run/host`，可移动磁盘。代价是噪声，例如 Azure VM 挂在 `/mnt` 的临时盘、Kubernetes 的 CephFS 卷也算个人数据，操作员用 Ring 1 的 `not_personal` 放宽（§4.7）。
+- rootless podman 与 rootless Docker 的命名卷在用户家目录下。root 恰为 `/home/<用户>/.local/share/containers/storage/volumes/<卷名>/_data` 或 `/home/<用户>/.local/share/docker/volumes/<卷名>/_data`（`/root/…` 同理，其后可以再跟卷内路径）时按容器卷处理，既不是 M3 也不是 M6；家目录下的其他路径，包括形状不符或含 `..` 的，仍是 M3。
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
-- 局限：宿主 `/home` 是独立分区时 root 字段是 `/alice/code`，M3 漏判，会落到 M6（中）。最可靠的方式始终是在部署配置里声明。
-- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项不可被覆盖。
+- 局限：M3 只认 root 的写法，宿主 `/home` 是独立分区或 btrfs 子卷时认不出，落到 M6（中，仍是个人数据）。最可靠的方式始终是在部署配置里声明。
+- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的可豁免项，再并上部署配置声明的全部路径，按路径排序去重。可豁免的只有检测项 M2、M3、M3b、M6（`mounts::WAIVABLE_RULES`，是白名单）；M0、M1 与以后新增的规则（如 §4.11 macOS guest 的 `host_declared`）都不可豁免。声明的路径总是计入，不论它是不是挂载点、是否位于某个被豁免的挂载之内、挂载表是否读得到：声明 `/data/personal` 而挂载的是 `/data`（M6）时，即使 `not_personal = ["/data"]`，`personal_mounts` 仍含 `/data/personal`。没有任何挂载点等于或位于其下的声明路径各记一条 `notes`。
+- M0 是失败关闭：报告里的路径用 U+FFFD 替换了非法字节，与真实路径对不上，按这个路径既证明不了无害，也隐藏不了它。所以不论文件系统类型，一律按个人数据处理、不可用 `not_personal` 放宽，并让姿态拿不到 `PersonalDataHidden`（§4.5）。
+- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。规则码与理由是该文件的常量，`RULES` 列出全部，`MountFinding.rule` 取其一；golden 里出现的每个 `rule` 都由测试核对在 `RULES` 之内。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算，`/run/secretsX`、`/etc/hostsx` 不算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件、超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）、有解析不了的行或一条挂载都没有时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表或部分表：空表等于断言“没有个人数据”，跳过的行里可能正是个人数据，而这些情况只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知，也不会让采集失败：解析时挂载点保留原字节，归类为 M0；`MountFinding.mount_point` 把非法字节显示为 U+FFFD（`root` 等其余字段同样），报告因此总能序列化；每个这样的挂载点记一条 `notes`，写明它不是 UTF-8、按无法隐藏的个人数据处理。
 
 ### 4.4 边界裁决
 
@@ -250,10 +270,10 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
 pub struct PostureConfig {
     pub deploy: DeployPosture,     // personal_mounts: Vec<PathBuf>, force_personal: bool   （Ring 0，T04 §4.2）
     pub harness: HarnessPosture,   // force_personal: bool, not_personal: Vec<PathBuf>, assume_boundary: Option<MachineBoundary>（Ring 1）
-    pub profile: DeployProfile,    // cli | gui
+    pub profile: DeployProfile,    // cli | gui；预留，v0.2.0 的 determine 不读
 }
 pub struct PostureDecision { pub posture: Posture, pub explain: Explain }
-pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
+pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
 ```
 
 算法：
@@ -262,45 +282,54 @@ pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals
 boundary = report.boundary.detected
 if boundary == Unknown and cfg.harness.assume_boundary ∈ {Container, Vm}:
     boundary = assume_boundary；overrides_applied += "assume_boundary"
-personal = §4.3.5 得出的 personal_mounts
+personal = §4.3.5 的 personal_mounts：可豁免的检测项去掉 not_personal 覆盖的，
+           再并上 cfg.deploy.personal_mounts（总是计入；report.mounts 为 null 时就是这些声明）
 
 kind:
   cfg.deploy.force_personal or cfg.harness.force_personal   → Personal（kind_reasons: forced_personal）
   boundary ∉ {Container, Vm, Jail}                          → Personal（kind_reasons: no_provable_boundary）
   personal 非空                                             → Personal（kind_reasons: personal_mounts_present）
+  report.mounts 为 null（挂载表读不到）                     → Personal（kind_reasons: mounts_unknown）
   否则                                                      → Disposable
 
 s = report.sandbox
-principal_separation = Full  当且仅当  s 存在 且 s.uid_separation
-                                       且 identity 中三个 UID 两两不同且都非 0
+principal_separation = Full  当且仅当  s 存在 且 s.uid_separation 且 s.features 含 UidSeparation
+                                       且 identity 中三个 UID 都已知（非 null）、两两不同且都非 0
+                                       且平台不是单 UID 平台（Android）
                        否则 Degraded
 egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
                = None        其他
 sandbox_backend  = s 存在 ? s.backend : "none"
-sandbox_features = s 存在 ? s.features : {}
+sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null 或含 M0 挂载时去掉 PersonalDataHidden
 cpu_limit_millis、memory_limit_bytes = report.resources 的对应值
 degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
-两点说明：
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
+
+四点说明：
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
+- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 只含部署配置声明的路径（检测项无从得知），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
+- `Full` 同时要求 `uid_separation` 与特征 `UidSeparation`：`uid_separation` 取自助手自检之前的能力，而自检的 `uid` 等检查失败、`not_run` 或 `spawn` 时，T06 的预测只从特征集合里去掉 `UidSeparation`（T06 §4.11），握手里的 `uid_separation` 不变。没有确认过的事实不能得出更宽松的 `Full`。单 UID 平台（Android）一律 `Degraded` 并附 `single_uid_platform`；只有 UID 条件本身不满足时才附 `uid_separation_unavailable`。
 
 ### 4.6 `DegradedReason` 注册表
+
+实现：[`registry.rs`](../../../crates/andromeda-env/src/registry.rs) 的 `REGISTRY`，按码排序，逐项（码与级别）锁定测试在 [`tests/determine.rs`](../../../crates/andromeda-env/tests/determine.rs)。`message` 是英文的一句说明，带细节时以括号追加（如自检失败的检查名、Landlock 的 ABI）。
 
 码是稳定字符串，改名即破坏性变更；`message` 面向人、可本地化。新增码要改这张表与 `registry.rs` 的锁定测试。“级别”决定 `doctor` 的呈现（§4.10），不进 T01 的结构。
 
 | 码 | 级别 | 条件 | 影响 |
 |---|---|---|---|
 | `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
-| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false`，或三个 UID 不满足两两不同且非 0 | `principal_separation = degraded` |
+| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
-| `personal_data_unhidden` | 安全 | `kind = personal`、`personal_mounts` 非空，且特征集合里没有 `PersonalDataHidden` | 个人数据对工具可见；T01 规则下 L2 不满足 |
+| `personal_data_unhidden` | 安全 | `kind = personal`、`personal_mounts` 非空或挂载表读不到，且特征集合里没有 `PersonalDataHidden` | 个人数据对工具可见；T01 规则下 L2 不满足 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
 | `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
@@ -308,7 +337,7 @@ determined_at = now
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
 | `single_uid_platform` | 安全 | 平台只能单 UID（Android，T16） | `principal_separation = degraded` |
 | `cgroup_not_delegated` | 资源 | 助手在线而 `cgroup_delegated = false` | 单次执行的内存与进程数退化为 rlimit（T06 §4.10.2） |
-| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB` | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
+| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB`，或其中任一为 `null`（未知，`message` 写明哪一项） | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
 | `landlock_abi_limited` | 提示 | Landlock 可用但 ABI < 6（没有信号与抽象 socket 作用域；< 4 时也没有网络规则） | 只提示 |
 
 ### 4.7 操作员覆盖
@@ -317,7 +346,7 @@ determined_at = now
 |---|---|---|---|---|
 | Ring 0 | `/etc/andromeda/andromedad.toml` `[posture]`（T04 §4.2） | `personal_mounts`（追加声明）、`force_kind = "personal"` | 只能调严 | root 修改后重启 `andromedad` |
 | Ring 1 | `harness.toml` `[posture]`（§10 #2） | `force_kind = "personal"` | 调严 | 变更管线自动放行（T02 §4.10 第 6 行） |
-| Ring 1 | 同上 | `not_personal`（把检测到的 M2/M3/M6 挂载声明为非个人数据） | 放宽 | Ring 1 `loosen`：经人控面带外确认（T02 §4.10 第 4、5 行） |
+| Ring 1 | 同上 | `not_personal`（把检测到的 M2/M3/M3b/M6 挂载声明为非个人数据） | 放宽 | Ring 1 `loosen`：经人控面带外确认（T02 §4.10 第 4、5 行） |
 | Ring 1 | 同上 | `assume_boundary = "container" \| "vm"`（仅当检测为 `unknown` 时生效） | 放宽 | 同上 |
 
 ```toml
@@ -344,7 +373,7 @@ assume_boundary = ""       # "" | "container" | "vm"
 | 宿主通道推送共享目录变化 | T14 | `host_shares_changed` |
 | LISA 重启（`harness_attestation` 可能变化） | T04 | `harness_restarted` |
 
-流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。若本机挂载路径含非 UTF-8 字节，T01 返回 JSON 编码错误；T07 报告本次采集失败，调用方不得以替换过字符的路径发布姿态或签发信封。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
+流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。挂载点含非 UTF-8 字节时采集照常完成：报告与姿态里该路径的非法字节显示为 U+FFFD，它按 M0 归为个人数据（§4.3.5），姿态不含 `PersonalDataHidden`（§4.5），于是 `personal_data_unhidden` 成立、L2 不满足。替换过字符的路径只是给人看的标签，不能当作要隐藏的路径：T06 若照它设 `hidden_paths`，隐藏的是一个不存在的路径，真实挂载仍可见（待与 T06 对齐：不存在的隐藏路径不能算隐藏成功）。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
 
 1. 原子替换 `Arc<Posture>`，写 `posture.determined`；
 2. T03：既有信封的 `posture_digest` 不再等于当前值，T02 第 0 步对它们给出 `envelope_stale`；T03 在下次载入会话时按新姿态与新模板重签（`kind` 变化时模板也会变，授权可能变窄）；
@@ -423,7 +452,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.sandbox` | 有 `Landlock` 与 `Seccomp` | 只有 UID 分离、NNP、rlimit | `sandbox_backend = none` |
 | `posture.egress` | `enforced` | `cooperative` | `none` |
 | `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退） | — |
-| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于 | — |
+| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有个人数据挂载，或已隐藏 | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 
@@ -512,12 +541,14 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 
 `determine` 对所有平台相同；平台差异只在 `collect`。
 
+实现（T07-7）：[`collect.rs`](../../../crates/andromeda-env/src/collect.rs)。`ProbeContext` 按实现收敛为：`fs`、`sys`、`sandbox`、`harness_attestation`、`egress_proxy_running`、`host_channel_vsock`（部署配置声明的边界信号）、`deploy`（M1 声明）、`identity`（T04 启动第 2 步解析出的三个 UID，即 `IdentityFinding`；报告里的 `kernel_uid` 只在 `SysQuery::euid()` 读到且等于它时保留，否则为 `null` 并记一条 `notes`）、`ours`（M5 的路径）、`arch`、`now`。`HostFacts` 随 T07-13（M3）加入。v0.2.0 只有 `LinuxProbe`，`probe_for_current_platform()` 在任何构建上都返回它，读不到的项按“未知”报告。`collect` 在助手报告的 Landlock ABI 与从文件推断的不同时记一条 `notes`，以助手为准。
+
 ### 4.12 失败路径、性能、安全与隐私
 
 | 情况 | 行为 |
 |---|---|
 | 某个文件读不到、格式不认识 | 对应字段为 `None`，`notes` 记一条；不 panic，不中止采集 |
-| cgroup 文件给出非法值 | 当作“无限额”处理并记 `notes`，`memory_source` 回落到 `meminfo`，同时触发 `resources_below_minimum` 的检查 |
+| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数；§4.6 对未知的限额给出 `resources_below_minimum` |
 | 助手未连接 | `sandbox = None` → `no_privileged_helper`；其余照常判定 |
 | `determine` | 全函数，任何输入都有结果 |
 
@@ -611,8 +642,8 @@ memory_limit_bytes = 6442450944
 
 | 类别 | 内容 |
 |---|---|
-| 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M1–M7 逐行；覆盖的方向判定 |
-| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载 |
+| 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M0–M7 逐行；覆盖的方向判定 |
+| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载或路径（包括位于被豁免挂载之内的声明路径） |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
 | 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径（对 `HostFs` 的调用记录做检查） |
@@ -628,7 +659,7 @@ memory_limit_bytes = 6442450944
 | T07-3 | 边界信号与裁决 | T07-1 | M1 | 2 人日 |
 | T07-4 | cgroup v2 / v1 限额 | T07-1 | M1 | 2 人日 |
 | T07-5 | 内核特性（Landlock ABI、seccomp 状态、userns、kvm、yama） | T07-1 | M1 | 1 人日 |
-| T07-6 | 挂载归类 M1–M7 | T07-1 | M1 | 1.5 人日 |
+| T07-6 | 挂载归类 M0–M7 | T07-1 | M1 | 1.5 人日 |
 | T07-7 | `determine`、`DegradedReason` 注册表与锁定测试 | T07-3 至 T07-6、T06-13 | M1 | 2 人日 |
 | T07-8 | 覆盖：部署配置与 `harness.toml` `[posture]`；方向判定交给 T08 | T07-7、T08-2 | M1（Ring 0）、M2（Ring 1） | 1 人日 |
 | T07-9 | 重新评估循环、挂载表监听、`posture.determined`、通知 T03 与 T06 | T07-7、T04-4 | M1 | 2 人日 |

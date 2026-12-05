@@ -1,4 +1,7 @@
-//! `/proc/self/mountinfo` parsing (proc(5)).
+//! `/proc/self/mountinfo` parsing (proc(5)). The table is read as bytes:
+//! the kernel escapes only space, tab, newline and backslash, so a FUSE or
+//! removable-media mount point can hold any byte, and one such byte must
+//! not make the whole table unreadable.
 
 use std::ffi::OsString;
 use std::io;
@@ -24,12 +27,13 @@ pub struct MountEntry {
     pub root: String,
     pub fstype: String,
     pub source: String,
+    /// Per-superblock options; for cgroup v1 they name the controllers.
+    pub super_options: String,
 }
 
 /// Decode the `\040`-style octal escapes the kernel writes for space, tab,
 /// newline and backslash.
-fn unescape(field: &str) -> Vec<u8> {
-    let bytes = field.as_bytes();
+fn unescape(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -68,21 +72,28 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 /// Read and parse this process's mount table: `(entries, malformed lines)`.
 ///
 /// # Errors
-/// The table is missing, unreadable, not a regular file, larger than
-/// [`MAX_BYTES`] or not UTF-8.
+/// The table is missing, unreadable, not a regular file or larger than
+/// [`MAX_BYTES`]. Bytes that are not UTF-8 are no error.
 pub fn read(fs: &dyn HostFs) -> io::Result<(Vec<MountEntry>, usize)> {
-    Ok(parse(&fs.read(Path::new(PATH), MAX_BYTES)?))
+    Ok(parse(&fs.read_bytes(Path::new(PATH), MAX_BYTES)?))
 }
 
-/// Parse mountinfo text. Malformed lines are skipped and counted.
+/// Parse a mount table. Malformed lines are skipped and counted. Mount
+/// points keep their bytes exactly; the other fields are shown with
+/// replacement characters where they are not UTF-8.
 #[must_use]
-pub fn parse(text: &str) -> (Vec<MountEntry>, usize) {
+pub fn parse<T: AsRef<[u8]> + ?Sized>(table: &T) -> (Vec<MountEntry>, usize) {
+    let text = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
     let mut entries = Vec::new();
     let mut malformed = 0;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for line in table
+        .as_ref()
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+    {
         // id parent major:minor root mount_point options [optional...] - fstype source super
-        let fields: Vec<&str> = line.split(' ').collect();
-        let Some(dash) = fields.iter().position(|f| *f == "-") else {
+        let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+        let Some(dash) = fields.iter().position(|f| *f == b"-") else {
             malformed += 1;
             continue;
         };
@@ -92,9 +103,10 @@ pub fn parse(text: &str) -> (Vec<MountEntry>, usize) {
         }
         entries.push(MountEntry {
             mount_point: path_from(unescape(fields[4])),
-            root: String::from_utf8_lossy(&unescape(fields[3])).into_owned(),
-            fstype: fields[dash + 1].to_owned(),
-            source: String::from_utf8_lossy(&unescape(fields[dash + 2])).into_owned(),
+            root: text(&unescape(fields[3])),
+            fstype: text(fields[dash + 1]),
+            source: text(&unescape(fields[dash + 2])),
+            super_options: fields.get(dash + 3).map(|f| text(f)).unwrap_or_default(),
         });
     }
     (entries, malformed)
@@ -121,5 +133,22 @@ garbage line
         assert_eq!(entries[2].root, "/home/alice/my code");
         assert_eq!(entries[2].mount_point, PathBuf::from("/workspace"));
         assert_eq!(entries[2].source, "/dev/sda1");
+        assert_eq!(entries[2].super_options, "rw");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_byte_that_is_not_utf8_keeps_the_table() {
+        use std::os::unix::ffi::OsStrExt;
+        let table = b"36 35 0:30 / / rw - overlay overlay rw\n\
+            60 36 0:50 / /media/caf\xe9 rw - fuse.udisks2 /dev/sdb1 rw\n\
+            40 36 8:1 /home/alice /workspace rw - ext4 /dev/sda1 rw\n";
+        let (entries, malformed) = parse(table);
+        assert_eq!((entries.len(), malformed), (3, 0));
+        assert_eq!(
+            entries[1].mount_point.as_os_str().as_bytes(),
+            b"/media/caf\xe9"
+        );
+        assert_eq!(entries[2].root, "/home/alice");
     }
 }
