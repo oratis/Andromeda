@@ -739,6 +739,78 @@ fn hidden_paths_are_removed_from_every_grant() {
         stdout(&launch),
         "granted_write:ok\nungranted_write:ok\nsecret_read:denied\nsymlink_read:denied\nsystem_read:ok\ndevnull_write:ok\n"
     );
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("{:?}", launch.status);
+    };
+    assert!(applied.hidden_ok);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Landlock hides by name. A hidden path that names nothing (here the
+/// U+FFFD spelling T07 reports for a mount point that is not UTF-8) or
+/// that leads through a symlink carves nothing out: the real directory
+/// stays readable, so `hidden_ok` must be false.
+#[test]
+fn a_hidden_path_that_names_nothing_or_a_symlink_is_not_hidden() {
+    use std::os::unix::ffi::OsStrExt;
+    if !as_root() || andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        return;
+    }
+    let base = landlock_tree("hidden-misnamed");
+    let odd = base.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("x"), "s").unwrap();
+    for path in [&odd, &odd.join("x")] {
+        rustix::fs::chown(
+            path.as_path(),
+            Some(rustix::fs::Uid::from_raw(NOBODY)),
+            Some(rustix::fs::Gid::from_raw(NOBODY)),
+        )
+        .unwrap();
+    }
+    let plan = LandlockPlan {
+        read: vec!["/".into()],
+        write: vec![],
+        devices: vec!["/dev/null".into()],
+        exclude: vec![],
+        scopes: vec![],
+        connect_ports: None,
+    };
+    // The spawn protocol is JSON, so the real non-UTF-8 name cannot be
+    // sent at all; `secret` is hidden alongside to show the rest works.
+    for (hidden, readable) in [
+        (
+            vec![base.join("caf\u{fffd}"), base.join("secret")],
+            "odd:ok\nsecret:denied\n",
+        ),
+        (vec![base.join("link")], "odd:ok\nsecret:ok\n"),
+    ] {
+        let mut request = request(
+            "sh",
+            &[
+                "-c",
+                // The base itself is not listable (only its children are
+                // granted), so name the byte 0xE9 instead of globbing.
+                "if cat \"$B/$(printf 'caf\\351')/x\" >/dev/null 2>&1; then echo odd:ok; else echo odd:denied; fi; \
+                 if cat \"$B/secret/x\" >/dev/null 2>&1; then echo secret:ok; else echo secret:denied; fi",
+            ],
+        );
+        request.env.insert("B".into(), base.display().to_string());
+        request.require.landlock = true;
+        request.hidden_paths.clone_from(&hidden);
+        let mut spec = spec(request);
+        spec.resolved.landlock = Some(plan.clone());
+        let launch = run_launcher(&spec);
+        assert_eq!(stdout(&launch), readable, "hidden {hidden:?}");
+        let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+            panic!("{:?}", launch.status);
+        };
+        assert_eq!(
+            applied.landlock.status,
+            andromeda_executor::proto::LandlockStatus::FullyEnforced
+        );
+        assert!(!applied.hidden_ok, "hidden {hidden:?}");
+    }
     let _ = fs::remove_dir_all(base);
 }
 
