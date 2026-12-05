@@ -75,7 +75,7 @@ tests/
 │                                # 新增：container.sh、lisa.sh、report.sh（§4.4）
 ├── mock-upstream/               # Rust crate andromeda-mock-upstream（publish = false），§4.3
 │   ├── src/                     # lib.rs（路由、鉴权、请求记录、控制接口）、main.rs、scenario.rs、serve.rs、shapes.rs、tls.rs、
-│   │                            # families/{anthropic,openai,gemini}.rs
+│   │                            # families/{anthropic,openai,gemini}.rs、bin/andromeda-provider-shapes.rs（§4.8.4）
 │   ├── scenarios/*.toml
 │   └── shapes/*.json            # 各协议族事件的字段路径集合，用于漂移检测
 ├── tools/                       # Rust crate andromeda-testtools（publish = false）：footprint-sample、canary-scan
@@ -126,6 +126,15 @@ profiles = ["cli"]
 3. 对比 `origin/main` 的版本，`enforced` 不允许从 `true` 变回 `false`（要放宽必须改本脚本，PR 里一眼可见）。
 
 `acceptance.yml` 的矩阵由 `python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml` 生成，不在 YAML 里手写门列表。
+
+实现说明（T17-7）：
+
+- 字段解析在 `tests/ci/gates.py`，未知键、缺字段、`schema` 不是 1、`enforced` 不是布尔值都直接失败；每个门另有 `title` 字段（04 §4 的标题，只给人看）。
+- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/Containerfile`（由镜像构建本身强制），G-E2 指 LISA 侧的 `conformance/run.mjs`，G-F1 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
+- 第 3 条的基线由 `guards` job 先 `git fetch --depth=1 origin main` 再运行；本地运行时 `--base` 可换成别的引用。基线引用本身不存在时直接失败（提示先 fetch），不会悄悄跳过；引用存在但还没有 `gates.toml`（本文件首次加入时）只跳过第 3 条。
+- `list_gates.py` 默认输出 `gates=[…]`（JSON，直接写进 `$GITHUB_OUTPUT`），`--plain` 每行一个编号。
+- `tests/acceptance/run.sh --gate <门> --image <镜像> [--arch amd64|arm64]` 从注册表查出脚本，导出 `ANDROMEDA_IMAGE`、`ANDROMEDA_ARCH`、`ANDROMEDA_REPORT_JSON` 后执行它；脚本不存在或不可执行时以 2 退出。
+- 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
 
 ### 4.3 模拟的模型上游
 
@@ -236,13 +245,22 @@ usage = { input_tokens = 180, output_tokens = 9 }
 |---|---|---|
 | `tests/lib/container.sh` | `andromeda_start <名> <镜像> [--single-volume] [--network <网络>]` | 以 `budgets.toml` 的 `[limits]` 启动（`--cpus 2 --memory 6g --memory-swap 6g`），两个新卷，等到 `andromeda --quiet whoami` 成功 |
 | | `andromeda_exec <名> [--user root\|lisa\|agent] -- <命令…>` | `docker exec`，失败时打印命令与退出码（`assert.sh` 的风格） |
-| | `andromeda_mock_keys <名>` | 为每家服务商生成 `sk-test-ANDROMEDA-CANARY-<随机>` 形式的假 key，经 `keys add <p> --stdin --no-probe` 录入，并写 `expected-keys.toml` |
-| | `andromeda_collect <名> <目录>` | `docker logs`、`doctor --json`、`audit export`、`logs/`、`/_mock/requests`，无论成败都收集 |
+| | `andromeda_mock_keys <名> <文件>` | 为每家服务商生成 `sk-test-ANDROMEDA-CANARY-<随机>` 形式的假 key，经 `keys add <p> --stdin --no-probe` 录入，并写 `expected-keys.toml` |
+| | `andromeda_collect <名> <目录> [模拟上游控制地址]` | `docker logs`、`doctor --json`、`audit export`、`logs/`、`/_mock/requests`，无论成败都收集 |
 | `tests/lib/lisa.sh` | `lisa_turn <名> <提示> [--model <m>]` | 向 LISA 提交一轮对话并等它结束，返回会话 ID（机制见 T11） |
 | `tests/lib/report.sh` | `report_ok <门> [键=值…]`、`report_fail …` | 输出 `ANDROMEDA_TEST_<门>_OK …` 一行，并追加到 `report.json` |
 
 规则：验收脚本**只经 CLI 与 LISA 的公开接口**操作系统，不直接读写状态卷（读取审计用 `andromeda audit`）；
 例外是对抗测试，它们故意以 `agent` 身份直接尝试越界。每个脚本自带超时（`readonly DEADLINE_SECONDS=`），由 §4.7 的检查解析。
+
+实现说明（T17-7）：
+
+- `andromeda_mock_keys <名> <expected-keys 文件>` 多一个参数：文件路径由调用方决定（通常放在收集目录里）。服务商与主机名从网关的出厂目录 `crates/andromeda-gateway/builtin/providers.toml` 读取，取全部 `https` 服务商（不含没有 `secret` 的 `local`）；`ANDROMEDA_MOCK_PROVIDERS` 可指定子集，写了目录里没有的编号直接失败。写出的文件就是 §4.3 的格式（`schema = 1`，`[keys]` 按主机名）。
+- `andromeda_collect` 的第三个参数是模拟上游控制接口的地址，给了才取 `/_mock/requests`。
+- `andromeda_start` 等待 `whoami` 的上限是 `ANDROMEDA_START_SECONDS`（默认 120 秒）；容器在启动中退出时立即失败并打印 `docker logs`。
+- `lisa_turn` 的机制要等 T11 定下（§10 第 6 条），在那之前调用它以 2 退出并说明原因，用到它的门（G-B1、G-B2、G-C1、G-C2）不能置为强制。
+- `report.sh` 只接受 `键=值` 形式的附加字段；写 `report.json` 失败时 `report_ok`/`report_fail` 以 2 退出，不会只打印 marker 而丢掉记录。
+- 这些库与 `run.sh` 由 `tests/ci/test_acceptance_libs.py` 覆盖（用假的 `docker` 命令），`check_gates_registry.py` 由 `tests/ci/test_gates_registry.py` 覆盖，都在 `guards` job 的 `unittest discover` 里运行。
 
 ### 4.5 足迹门（G-A1、G-A2）
 
@@ -665,6 +683,36 @@ jobs:
 模型取 `providers-live.toml` 里人工维护的低价模型；预算设为单次运行的硬上限（F05 的会话预算）；
 断言一次流式回答与一次工具调用都完成、`model.request` 审计事件状态为成功；提取响应结构与 `shapes/` 比对；结束即删容器与卷。
 永不在 `pull_request` 或 `pull_request_target` 上运行。
+
+实现说明（T17-9）：
+
+- **没有 key 时（Q13）**：每个服务商在第一步就判断。`providers` 输入没选中的写“not selected”，没有机密的写“未配置”，两种情况都跳过后续步骤，不 checkout、不构建。所以目前每周运行只会产生六行摘要。
+- **脚本分两段**：
+  1. **直连探测**：用 curl 直接向服务商发两个请求：一个流式请求，`tool_choice` 强制调用 `bash` 工具；一个非流式请求。
+     - 请求体、URL、鉴权头名与值模板由 `andromeda-provider-shapes plan` 生成：它读内置 `providers.toml` 与 `providers-live.toml`，key 不经过它。
+     - key 只经 `curl --config -` 的标准输入传给 curl，不进命令行参数，也不留在环境里（读出后立即 `unset PROVIDER_KEY`）。
+     - key 含双引号、反斜杠、空白、`&` 等字符时直接拒绝：它要放进 curl 配置的引号内，`&` 在 bash 5.2 的替换里有特殊含义。
+     - 非 2xx 只记状态码，从不打印响应体。上游可能回显鉴权头，例如模拟上游的 `upstream_auth_echo`。
+     - 流式响应里必须出现对 `bash` 的调用。
+     - 两份原始响应放在 `umask 077` 的临时目录里，`andromeda-provider-shapes compare` 只从中取字段路径，与 `shapes/<族>.json` 比对，退出时整个目录删除。
+  2. **经 Andromeda**（给了 `--image` 才跑）：`andromeda_start`，然后 `keys add <p> --stdin` 录入 key，随后清掉变量，再用 `lisa_turn` 跑一轮。T11 定义 `lisa_turn` 之前这一段报告 `andromeda=pending`。审计 `model.request` 的断言等 `lisa_turn` 可用后在 T17-8 补上。这一段不调用 `andromeda_collect`：日志与审计里有对话内容，而报告目录会被上传。
+- **漂移判定**：
+  - 真实响应里有、记录里没有的路径（`extra`），或者记录里没有的事件类型（`unknown_kinds`），算漂移：写一条 `::warning`，摘要里标 `shapes drift`，任务本身不失败，由人更新 `shapes/` 与渲染器。
+  - 记录里有、这次没看到的路径（`missing`）只作参考：记录是所有场景渲染结果的并集，一次运行覆盖不全。
+  - 请求失败、非 2xx、没有工具调用、配置了 key 却没配模型，则任务失败。
+- **`providers-live.toml`**：除 `anthropic` 外的模型都留空，配置该服务商 key 的同一个改动里填上。OpenAI 兼容服务商可用 `max_tokens_field` 改上限字段名，OpenAI 本身是 `max_completion_tokens`，待有 key 时核实。
+- **用模拟上游自测**：`tests/mock-upstream/tests/providers_live.rs` 随 `cargo test` 运行，用的是真脚本、真 curl 与真 TLS。
+  - 用 `--connect-to` 把三个协议族的主机指到进程内的模拟上游，并信任其测试 CA。
+  - 场景用 `g_d1_stream_and_tool` 与 `smoke`。
+  - 断言：
+    - 零漂移；
+    - 每个请求都按协议族自己的鉴权头带上 key，没有别的凭据；
+    - key 不出现在输出与任何留下的文件里；
+    - 错误 key 得到 401 时失败，且不回显；
+    - 异常字符的 key 在发请求前被拒；
+    - 没有 key 时报“未配置”；
+    - 有 key 没模型时失败。
+  - 缺 bash、curl 或 python3 时跳过。macOS 自带的 bash 3.2 也能跑这个脚本。
 
 #### 4.8.5 `release.yml`
 

@@ -1,0 +1,33 @@
+# Cheap models for the weekly live provider check (T17 §4.8.4), maintained
+# by hand. A provider is checked only when its test key is configured in
+# the `providers-live` environment (Q13); set its model in the same change.
+# An empty model with a configured key fails the run rather than guess.
+#
+# max_tokens caps every request; max_tokens_field names the body field for
+# OpenAI-compatible providers (default "max_tokens").
+schema = 1
+
+[provider.anthropic]
+model = "claude-haiku-5-5"
+max_tokens = 64
+
+[provider.openai]
+model = ""
+max_tokens = 64
+max_tokens_field = "max_completion_tokens" # to verify with the key
+
+[provider.xai]
+model = ""
+max_tokens = 64
+
+[provider.gemini]
+model = ""
+max_tokens = 64
+
+[provider.moonshot]
+model = ""
+max_tokens = 64
+
+[provider.openrouter]
+model = ""
+max_tokens = 64

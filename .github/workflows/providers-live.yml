@@ -1,0 +1,88 @@
+name: Providers (live)
+
+# Weekly check of each model provider with a real test key (T17 §4.8.4).
+# Keys live only in the `providers-live` environment, which is limited to
+# main. A provider without a key is reported "未配置" and skipped (Q13: no
+# keys are configured yet). Never runs on pull requests.
+
+on:
+  workflow_dispatch:
+    inputs:
+      providers:
+        description: Comma-separated providers to check
+        type: string
+        default: "anthropic,openai,xai,gemini,moonshot,openrouter"
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: providers-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    if: github.repository == 'oratis/Andromeda'
+    environment: providers-live
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - { provider: anthropic, secret: ANTHROPIC_TEST_KEY }
+          - { provider: openai, secret: OPENAI_TEST_KEY }
+          - { provider: xai, secret: XAI_TEST_KEY }
+          - { provider: gemini, secret: GEMINI_TEST_KEY }
+          - { provider: moonshot, secret: MOONSHOT_TEST_KEY }
+          - { provider: openrouter, secret: OPENROUTER_TEST_KEY }
+    steps:
+      - name: Decide whether this provider runs
+        id: key
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          SECRET_NAME: ${{ matrix.secret }}
+          PROVIDER_KEY: ${{ secrets[matrix.secret] }}
+          SELECTED: ${{ github.event.inputs.providers || 'anthropic,openai,xai,gemini,moonshot,openrouter' }}
+        run: |
+          if [[ ",${SELECTED// /}," != *",${PROVIDER},"* ]]; then
+            echo "providers-live ${PROVIDER}: not selected" >>"$GITHUB_STEP_SUMMARY"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          elif [[ -z "$PROVIDER_KEY" ]]; then
+            echo "providers-live ${PROVIDER}: 未配置 (no ${SECRET_NAME} in the providers-live environment)" >>"$GITHUB_STEP_SUMMARY"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        if: steps.key.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
+        if: steps.key.outputs.run == 'true'
+        with:
+          toolchain: 1.100.1
+      - name: Build the shape tool
+        if: steps.key.outputs.run == 'true'
+        run: cargo build --locked -p andromeda-mock-upstream --bin andromeda-provider-shapes
+      - name: Build the cli image
+        if: steps.key.outputs.run == 'true'
+        run: images/linux/build.sh --target cli --arch amd64 --tag andromeda:providers-live --output load
+      - name: Check the provider
+        if: steps.key.outputs.run == 'true'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          PROVIDER_KEY: ${{ secrets[matrix.secret] }}
+        run: tests/acceptance/providers-live.sh --provider "$PROVIDER" --image andromeda:providers-live --out providers-live-report
+      # Only the structured report and the shape comparison (field paths):
+      # the script keeps no request or response content.
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.key.outputs.run == 'true'
+        with:
+          name: providers-live-${{ matrix.provider }}
+          path: providers-live-report/
+          retention-days: 30
+          if-no-files-found: ignore
