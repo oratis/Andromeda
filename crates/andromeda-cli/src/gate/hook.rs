@@ -62,13 +62,11 @@ impl Surface {
         }
     }
 
-    /// Every surface starts tainted for now. The Web chat, where Warden sees
-    /// every turn, is meant to start untainted (T11 §4.7), but only once
-    /// the gate imports Warden's taint (§4.5.2 step 5, T11-8); until then a
-    /// Web session would stay clean whatever Warden saw.
-    #[allow(clippy::unused_self)] // T11-8 restores the Web distinction.
+    /// Only the Web chat, where Warden sees every turn and the gate imports
+    /// its record before every authorization (§4.5.2 step 5), starts
+    /// untainted (T11 §4.7).
     pub(crate) fn starts_tainted(self) -> bool {
-        true
+        self != Self::Web
     }
 
     fn origin(self) -> Value {
@@ -249,6 +247,12 @@ fn paths() -> Paths {
 /// `LISA_HOME` from the install layout (00 §3), never from the hook's
 /// environment, which LISA controls.
 pub(crate) fn lisa_home() -> PathBuf {
+    // Test builds only: black-box tests point the gate at a temporary
+    // home. Release builds do not contain this.
+    #[cfg(debug_assertions)]
+    if let Some(home) = std::env::var_os("ANDROMEDA_TEST_LISA_HOME") {
+        return PathBuf::from(home);
+    }
     paths().lisa_home()
 }
 
@@ -494,12 +498,11 @@ mod tests {
         assert!(session_log(home.path(), "../x").is_err());
     }
 
-    /// Until T11-8 imports Warden's taint, the Web surface starts tainted
-    /// too (#130 review).
+    /// With the Warden import in place (T11-8), only Web starts untainted.
     #[test]
-    fn every_surface_starts_tainted_until_warden_import() {
+    fn only_the_web_surface_starts_untainted() {
         for (value, tainted) in [
-            ("web", true),
+            ("web", false),
             ("cli", true),
             ("prompt", true),
             ("heartbeat", true),
