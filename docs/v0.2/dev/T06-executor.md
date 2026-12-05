@@ -590,6 +590,23 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 - **检查顺序**：主机按 T02 `hosts.rs` 归一化 → `deny_host`（Ring 0 + Ring 1）→ 授权匹配（精确 / 后缀；代理请求的端口总是显式的：`CONNECT` 自带，绝对 URI 缺省 80）→ 在 `andromedad` 内解析 DNS → 任一解析结果命中 `deny_host`（T02 `denied_address`）即拒绝 → 任一解析结果落在回环、链路本地、`169.254.169.254`、`fd00:ec2::254`、RFC 1918、ULA、组播、`0.0.0.0/8` 即拒绝（授权条目本身就是该 IP 字面量时除外）→ 只连接已检查过的地址（防 DNS 重绑定）。拒绝时返回 `403`，响应体 `{"error":"forbidden","message":"…","details":{"host":"…","rule":"…"}}`。
 - **限额**：每个凭据并发隧道 ≤ 64；字节数按会话计入 `Budget.egress_bytes`（T03、T05）；拒绝次数写进 `exec.finished.egress`。
 
+实现（T06-11，[`egress/`](../../../crates/andromeda-executor/src/egress/mod.rs)）：
+
+- **共用监听口**：本 crate 不开监听。T05 的监听器读到请求行后调用 `egress::route(line)`：`CONNECT` 或带 `http://`、`https://` 的绝对 URI 归出网代理，其余归模型网关。归代理的连接连同已读到的字节交给 `EgressProxy::handle(stream, read)`。
+- **凭据**：`CredentialTable` 只在内存里，口令为 32 字节随机数的十六进制，比较与时间无关，`Debug` 输出不含口令。`ExecService` 为 `allowlist` 与 `full` 的执行签发 `exec-<id>`：授权的 `allowlist` 取 `AuthorizedExecute.egress_hosts`（T03 存下的信封 `Network` 授权快照）；operator 的 `allowlist` 每次请求按当前代际判定（`EgressGrant::Live`）；`full` 放行任意主机。凭据在启动失败与执行结束时作废，计数写进 `exec.finished.egress`。`svc-*` 与 `harness-*` 由 T04 在派生服务与 LISA 时以同一个表签发。
+- **判定**：主机归一化、`deny_host` 与授权匹配由 `andromedad` 实现的 `EgressPolicy` 完成（用 T02 的 `hosts.rs`），本 crate 不依赖 T02。授权条目本身是 IP 字面量时，`Decision::Allow { literal }` 带上它，只有这个地址可以落在禁止的网段里。
+- **地址与 DNS**：解析在 `andromedad` 内完成，任一结果落在禁止网段即拒绝（`rule = "forbidden_address"`），只连接检查过的地址。禁止网段是回环、RFC 1918、链路本地（含 `169.254.169.254`）、`100.64.0.0/10`、ULA（含 `fd00:ec2::254`）、组播、广播、`0.0.0.0/8`；IPv4 映射与兼容的 IPv6 地址按其中的 IPv4 判断。
+- **转发**：`CONNECT` 回 `200 Connection Established` 后双向转发。绝对 URI 改写为 origin-form 转发，去掉 `Proxy-*` 与逐跳头，并加 `Connection: close`，每个连接只处理一个请求。`https://` 的绝对 URI 回 400：HTTPS 走 `CONNECT`。
+- **状态码**：凭据缺失或不符回 407；策略拒绝或地址禁止回 403（响应体如上）；超过 64 条隧道回 429；解析或连接失败回 502；请求头畸形或超过 16 KiB 回 400。
+- **测试**：[`tests/egress.rs`](../../../crates/andromeda-executor/tests/egress.rs) 在回环上跑真实的 TCP，覆盖：
+  - 407：没有凭据、凭据不符、凭据已作废；
+  - 隧道到达源站并计数；
+  - 绝对 URI 的转发不带代理头；
+  - 403：策略拒绝、解析到私网、解析结果里混入私网地址（防重绑定）、未授予的私网 IP 字面量；
+  - 400：畸形请求。
+
+  [`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs) 覆盖凭据的签发、注入与作废。
+
 #### 4.9.4 包过滤规则（`pf`）
 
 助手启动时生成并装载（UID 是运行时解析出的数值；示例中 `lisa` 为 951、`agent` 为 1000）：
@@ -911,11 +928,11 @@ v0.2 对 `tty: true` 返回 400。预留设计：助手分配一对 pty，从端
 
 | trait | 方法 | 由谁实现 |
 |---|---|---|
-| `CallStore` | `authorized_execute(session, call) -> CallLookup`、`consume_execute(session, call, exec) -> bool` | T03（§10 #11 的提案即此签名）；`AuthorizedExecute` 另带 `granted_personal`：本次调用中来源为 `Approval` 或 `Operator` 的个人数据路径 |
+| `CallStore` | `authorized_execute(session, call) -> CallLookup`、`consume_execute(session, call, exec) -> bool` | T03（§10 #11 的提案即此签名）；`AuthorizedExecute` 另带 `granted_personal`：本次调用中来源为 `Approval` 或 `Operator` 的个人数据路径；`egress_hosts`：决定时信封里 `Network` 授权的主机快照（§4.9.3） |
 | `AuditSink` | `append(AuditEvent) -> seq` | T03 审计日志 |
 | `ExecContext` | `stopped`、`posture`、`posture_digest`、`generation`、`rules`（T02 `[exec]` 的 `default_profile` 与 `max`、`[ceiling].exec`、当前姿态的 `exec_max_network`） | T04 |
 
-与上文的差异：没有实现 32 KiB / 50 ms 的合并窗口，助手的每个数据帧（≤ 64 KiB）直接成为一行事件；`/signal` 在进程连接建立之前到达时排队，连接建立后转发；出网代理凭据随 T06-11 加入，在那之前不注入代理变量。
+与上文的差异：没有实现 32 KiB / 50 ms 的合并窗口，助手的每个数据帧（≤ 64 KiB）直接成为一行事件；`/signal` 在进程连接建立之前到达时排队，连接建立后转发；出网代理凭据见 §4.9.3：配置了 `ExecConfig.egress` 时，`allowlist` 与 `full` 的执行得到 `HTTP(S)_PROXY`（四个变量），否则不注入。
 
 实现要点（T06-10 review 之后）：
 

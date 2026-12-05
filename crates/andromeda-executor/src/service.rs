@@ -24,6 +24,7 @@ use crate::api::{
 };
 use crate::attest;
 use crate::backend::{BackendError, SandboxBackend};
+use crate::egress::{CredentialKind, CredentialTable, EgressGrant, EgressStats};
 use crate::envbuild::{self, EnvContext};
 use crate::output::{Chunk, OutputBudget, Stream, Utf8Splitter};
 use crate::profile::{MemoryFallback, Profile, ProfileSet, related, within};
@@ -70,6 +71,17 @@ pub struct ExecConfig {
     pub tool_account: String,
     pub tool_home: PathBuf,
     pub kernel_uid: u32,
+    /// The egress proxy's credentials and where it listens; `None` while
+    /// no proxy runs (no proxy variables are injected then).
+    pub egress: Option<EgressConfig>,
+}
+
+/// Where executions with `allowlist` or `full` get their proxy credential.
+#[derive(Debug, Clone)]
+pub struct EgressConfig {
+    pub credentials: Arc<CredentialTable>,
+    /// `127.0.0.1:7780`, shared with the model gateway.
+    pub listen: std::net::SocketAddr,
 }
 
 /// Who an execution is for.
@@ -270,6 +282,32 @@ struct Job {
     posture: Posture,
     granted: Vec<PathBuf>,
     caps: HelperCapabilities,
+    /// A proxy credential was issued; revoked when the execution ends.
+    proxied: bool,
+}
+
+/// A proxy credential issued by `prepare`; revoked unless the execution
+/// starts.
+struct Credential {
+    table: Arc<CredentialTable>,
+    id: ExecId,
+    url: crate::envbuild::ProxyUrl,
+    kept: bool,
+}
+
+impl Credential {
+    fn keep(mut self) -> bool {
+        self.kept = true;
+        true
+    }
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.table.revoke(CredentialKind::Exec, self.id);
+        }
+    }
 }
 
 /// A concurrency slot taken by `prepare`; released unless the execution
@@ -573,7 +611,7 @@ impl ExecService {
         };
 
         // Authorization (§4.12.3) or operator limits (§4.12.2 step 5).
-        let (action, profile_name, limits, network, write_roots, granted) = match origin {
+        let (action, profile_name, limits, network, write_roots, granted, hosts) = match origin {
             ExecOrigin::Authorized { session, call } => {
                 if request.profile.is_some() {
                     return Err(ExecError::BadRequest(
@@ -630,6 +668,7 @@ impl ExecService {
                     c.network,
                     c.write_roots.clone(),
                     stored.granted_personal.clone(),
+                    Some(stored.egress_hosts.clone()),
                 )
             }
             ExecOrigin::Operator | ExecOrigin::Kernel => {
@@ -667,6 +706,7 @@ impl ExecService {
                     network.narrower(rules.max_network),
                     write_roots.clone(),
                     Vec::new(),
+                    None,
                 )
             }
         };
@@ -778,6 +818,28 @@ impl ExecService {
             ));
         }
 
+        // Proxy credential (§4.9.3) for `allowlist` and `full`: an
+        // authorized `allowlist` gets the envelope's hosts at decision time,
+        // an operator's is decided live from the current generation.
+        let proxy = match (&inner.config.egress, network) {
+            (Some(egress), NetworkNeed::Allowlist | NetworkNeed::Full) => {
+                let grant = match (network, hosts) {
+                    (NetworkNeed::Full, _) => EgressGrant::Any,
+                    (_, Some(hosts)) => EgressGrant::Hosts(hosts),
+                    (_, None) => EgressGrant::Live,
+                };
+                Some(Credential {
+                    table: Arc::clone(&egress.credentials),
+                    id,
+                    url: egress
+                        .credentials
+                        .issue(CredentialKind::Exec, id, grant, egress.listen),
+                    kept: false,
+                })
+            }
+            _ => None,
+        };
+
         // Environment (§4.12.2 step 7).
         let exec_text = id.to_string();
         let env_vars = envbuild::build(
@@ -789,7 +851,7 @@ impl ExecService {
                 exec_id: &exec_text,
                 control_socket: &inner.config.control_socket,
                 profile_env: &profile.env_set,
-                proxy: None,
+                proxy: proxy.as_ref().map(|c| &c.url),
             },
         )
         .map_err(|e| ExecError::BadRequest(e.to_string()))?;
@@ -839,7 +901,9 @@ impl ExecService {
             return Err(ExecError::AlreadyExecuted);
         }
         reservation.keep();
+        let proxied = proxy.is_some_and(Credential::keep);
         Ok(Job {
+            proxied,
             id,
             principal,
             session,
@@ -1529,10 +1593,12 @@ async fn record_exit(
         map.remove("audit_seq");
         map.insert("session".into(), serde_json::json!(job.session));
         map.insert("call".into(), serde_json::json!(job.call));
-        map.insert(
-            "egress".into(),
-            serde_json::json!({"connections": 0, "bytes": 0, "denied": 0}),
-        );
+        // The credential dies with the process (§4.9.3).
+        let stats = match (&inner.config.egress, job.proxied) {
+            (Some(egress), true) => egress.credentials.revoke(CredentialKind::Exec, id),
+            _ => EgressStats::default(),
+        };
+        map.insert("egress".into(), serde_json::json!(stats));
     }
     let finished = inner
         .audit
