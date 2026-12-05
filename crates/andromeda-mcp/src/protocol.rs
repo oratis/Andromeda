@@ -19,6 +19,7 @@ pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_REQUEST: i64 = -32600;
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
+pub(crate) const INTERNAL_ERROR: i64 = -32603;
 /// Server-defined: a request other than `initialize` or `ping` came first.
 pub(crate) const NOT_INITIALIZED: i64 = -32002;
 
@@ -40,11 +41,18 @@ pub(crate) enum Incoming {
         code: i64,
         message: String,
     },
+    /// A JSON-RPC response (`result` or `error`, no `method`): never
+    /// answered (JSON-RPC 2.0 §5), so it is ignored.
+    Response,
 }
 
-/// Parses one line.
-pub(crate) fn parse(line: &str) -> Incoming {
-    let value: Value = match serde_json::from_str(line) {
+/// Parses one line (bytes: invalid UTF-8 is a parse error, -32700).
+///
+/// Messages are read leniently as JSON values, not as types that refuse
+/// unknown fields: MCP lets clients add fields such as `_meta`. Each tool
+/// checks its own arguments against its input schema.
+pub(crate) fn parse(line: &[u8]) -> Incoming {
+    let value: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(error) => {
             return Incoming::Invalid {
@@ -68,6 +76,11 @@ pub(crate) fn parse(line: &str) -> Incoming {
             message: "a message must be a JSON object".to_owned(),
         };
     };
+    if !object.contains_key("method")
+        && (object.contains_key("result") || object.contains_key("error"))
+    {
+        return Incoming::Response;
+    }
     let id = object.get("id").cloned();
     let valid_id = id
         .as_ref()
@@ -121,13 +134,32 @@ mod tests {
     }
 
     #[test]
+    fn responses_are_ignored_and_bad_utf8_is_a_parse_error() {
+        assert_eq!(
+            parse(br#"{"jsonrpc":"2.0","id":3,"result":{}}"#),
+            Incoming::Response
+        );
+        assert_eq!(
+            parse(br#"{"jsonrpc":"2.0","id":3,"error":{"code":1,"message":"x"}}"#),
+            Incoming::Response
+        );
+        assert!(matches!(
+            parse(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"p\xffing\"}"),
+            Incoming::Invalid {
+                code: PARSE_ERROR,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn lines_are_classified() {
         assert!(matches!(
-            parse(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            parse(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
             Incoming::Request { method, .. } if method == "ping"
         ));
         assert!(matches!(
-            parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+            parse(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
             Incoming::Notification { .. }
         ));
         for (line, code) in [
@@ -148,7 +180,7 @@ mod tests {
             ),
         ] {
             assert!(
-                matches!(parse(line), Incoming::Invalid { code: found, .. } if found == code),
+                matches!(parse(line.as_bytes()), Incoming::Invalid { code: found, .. } if found == code),
                 "{line}"
             );
         }
