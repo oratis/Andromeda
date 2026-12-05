@@ -902,17 +902,33 @@ impl<'a> Evaluator<'a> {
                 "the session has read untrusted content",
             );
         }
-        if let Action::HarnessChange { content_digest, .. } = action {
-            // Only the stored change content may be approved (T02 §4.10, §4.12).
-            if self
-                .ctx
-                .change
-                .is_none_or(|c| c.content_digest != content_digest.as_str())
-            {
-                out.hit(
+        if let Action::HarnessChange {
+            change,
+            content_digest,
+            classification,
+        } = action
+        {
+            // The change is the one T08 stored, with T08's classification:
+            // never what the request claims (T02 §4.10, §4.12). The risk,
+            // grant coverage and taint floor above read the request's
+            // classification, so a mismatch must deny.
+            match self.ctx.change {
+                Some(c)
+                    if c.id == *change
+                        && c.content_digest == content_digest.as_str()
+                        && c.classification == classification =>
+                {
+                    if c.base_generation != self.ctx.generation {
+                        out.hit(
+                            ReasonCode::GenerationConflict,
+                            "the change was proposed on another generation",
+                        );
+                    }
+                }
+                _ => out.hit(
                     ReasonCode::ClassificationMismatch,
-                    "the change digest does not match the stored change",
-                );
+                    "the change does not match the stored change and its classification",
+                ),
             }
             need = ConfirmationPolicy::Always;
         }

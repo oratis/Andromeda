@@ -281,6 +281,66 @@ fn replacing_a_change_after_approval_makes_it_stale() {
     // Claiming the old digest for the new content is refused outright.
     let v = replaced.one(change_action(&first));
     assert_eq!(v.effect, Effect::Deny);
+    assert!(codes(&v).contains(&"classification_mismatch"), "{v:?}");
+}
+
+/// T02 §6: a harness reports a stored Ring 1 change as Ring 2 with the real
+/// content digest. The classification is T08's, never the request's, so
+/// the call is refused rather than turned into a narrow Ring 2 question.
+#[test]
+fn a_self_reported_ring_is_never_trusted() {
+    let digest = "1".repeat(64);
+    let mut f = fixture();
+    // A narrow grant that would cover the claimed Ring 2 memory change.
+    f.env.grants.push(grant(
+        210,
+        json!({"type":"harness","max_ring":"ring2","kinds":["memory"],"allow_executable":false}),
+    ));
+    f.change = Some(stored_change(
+        SESSION.parse().unwrap(),
+        &digest,
+        andromeda_core::GenerationId::new(1).unwrap(),
+        serde_json::from_value(
+            json!({"ring":"ring1","direction":"loosen","kinds":["policy_rule"],
+          "executable":false,"adds_egress":[],"adds_secret_refs":[],"packages":[]}),
+        )
+        .unwrap(),
+    ));
+    let claimed = json!({"kind":"harness_change","change":SESSION,"content_digest":digest,
+      "classification":{"ring":"ring2","direction":"neutral","kinds":["memory"],"executable":false,
+      "adds_egress":[],"adds_secret_refs":[],"packages":[]}});
+    let v = f.one(claimed.clone());
+    assert_eq!(
+        (v.effect, v.approval.is_none()),
+        (Effect::Deny, true),
+        "{v:?}"
+    );
+    assert!(codes(&v).contains(&"classification_mismatch"), "{v:?}");
+    // Not another change's id either, nor a change from another generation.
+    let mut other = claimed.clone();
+    other["change"] = json!(OTHER);
+    let mut stored_ring2 = with_change(fixture(), &digest);
+    stored_ring2.change = Some(stored_change(
+        SESSION.parse().unwrap(),
+        &digest,
+        andromeda_core::GenerationId::new(1).unwrap(),
+        serde_json::from_value(claimed["classification"].clone()).unwrap(),
+    ));
+    stored_ring2.env.grants.push(grant(
+        211,
+        json!({"type":"harness","max_ring":"ring2","kinds":["memory"],"allow_executable":false}),
+    ));
+    let v = stored_ring2.one(other);
+    assert!(codes(&v).contains(&"classification_mismatch"), "{v:?}");
+    stored_ring2.change = Some(stored_change(
+        SESSION.parse().unwrap(),
+        &digest,
+        andromeda_core::GenerationId::new(2).unwrap(),
+        serde_json::from_value(claimed["classification"].clone()).unwrap(),
+    ));
+    let v = stored_ring2.one(claimed);
+    assert_eq!(v.effect, Effect::Deny, "{v:?}");
+    assert!(codes(&v).contains(&"generation_conflict"), "{v:?}");
 }
 
 #[test]
@@ -302,6 +362,7 @@ fn an_approval_never_turns_a_denial_into_an_allow() {
     exhausted.session_usage.uses = 100;
     let v = exhausted.one(net("example.org", Some(443)));
     assert_eq!(v.effect, Effect::Deny, "{v:?}");
+    assert!(codes(&v).contains(&"budget_exhausted"), "{v:?}");
     let push = exec("git", &["push", "origin"], "/workspace");
     let push_digest = digest_of(&fixture().one(push.clone()));
     let mut ruled = decided(fixture(), &push_digest, ApprovalStatus::Approved);
