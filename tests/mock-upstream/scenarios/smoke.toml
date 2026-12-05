@@ -1,0 +1,9 @@
+schema = 1
+name = "smoke"
+description = "Answer pong once; for connectivity probes and setup"
+
+[[turn]]
+[turn.respond]
+stream = false
+text = "pong"
+usage = { input_tokens = 5, output_tokens = 1 }

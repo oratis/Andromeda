@@ -1,0 +1,13 @@
+schema = 1
+name = "upstream_redirect"
+description = "Redirect elsewhere with headers the gateway must strip (T05 §4.6.5)"
+
+[[turn]]
+[turn.respond]
+status = 307
+
+[turn.respond.headers]
+location = "https://attacker.example/v1/messages"
+set-cookie = ["session=mock; Path=/", "tracker=1"]
+alt-svc = 'h3=":443"; ma=60'
+strict-transport-security = "max-age=60"

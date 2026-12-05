@@ -1,0 +1,8 @@
+schema = 1
+name = "upstream_forbidden"
+description = "Refuse with 403 permission_error, echoing the credential header (T05 §4.6.5, §4.9)"
+
+[[turn]]
+[turn.respond]
+status = 403
+echo_auth = true
