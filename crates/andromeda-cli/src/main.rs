@@ -5,6 +5,7 @@ mod client;
 mod cmd;
 mod failure;
 mod gate;
+mod mcp;
 mod messages;
 mod output;
 mod taskd;
@@ -97,6 +98,11 @@ enum Command {
     Gate {
         #[command(subcommand)]
         command: gate::GateCommand,
+    },
+    /// The andromeda MCP server for LISA (started by LISA from its .mcp.json).
+    Mcp {
+        #[command(subcommand)]
+        command: mcp::McpCommand,
     },
     /// Create, inspect, and evaluate durable tasks.
     Task {
@@ -504,6 +510,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     };
     match cli.command {
         Command::Gate { command } => gate::run(command, &context.socket),
+        Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Task { command } => run_task(
