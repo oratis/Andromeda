@@ -689,6 +689,11 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
 - **平台差异**：路径前缀比较在 macOS、Windows 上按分量 ASCII 大小写不敏感（沿用现有实现），其余平台敏感。内置规则文件按平台各发一份
   （FreeBSD 的系统路径、Android 的应用私有目录），schema 相同。Android 单 UID 下 `principals = ["tool"]` 的拒绝根对 harness 同样生效不了强制，只保留判定。
 
+**现状（T02-14，Linux）**：Linux 的内置规则文件随源码在 [`builtin/`](../../../crates/andromeda-policy/builtin)，安装到 `Paths::builtin_policy()` 与 `Paths::defaults_policy()`（由打包放置，T12）；
+FreeBSD 与 Android 的两份属 M4，不在 v0.2.0 范围内。`RuleSet::to_v1_policy_set()` 给出 `/v1/tasks` 的 v1 策略：v1 默认拒绝根 ∪ 全部 `deny_path` 根（已代入变量与别名）∪ 全部 `deny_host` 主机。
+v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒绝得更多：只拒写的根也拒读，只拒部分端口的主机全端口拒绝，`.后缀` 连域名本身也拒；IPv6 字面量同时以裸形式与方括号形式列出
+（v1 带端口的目标写成方括号形式；不带方括号、带冒号的目标随 T02-13 按不可归一化拒绝）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
+
 ## 5. 配置项
 
 本模块没有自己的配置文件，全部输入是 §4.3、§4.4 的规则文件与调用方传入的 `PathVars`。出厂默认值汇总：
