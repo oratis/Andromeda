@@ -315,7 +315,8 @@ egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
                = None        其他
 sandbox_backend  = s 存在 ? s.backend : "none"
-sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null 或含 M0 挂载时去掉 PersonalDataHidden
+sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null、含 M0 挂载，
+                   或 kind = Personal 而 personal 为空时，去掉 PersonalDataHidden
 cpu_limit_millis、memory_limit_bytes = report.resources 的对应值
 degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
@@ -327,7 +328,7 @@ determined_at = now
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
-- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 只含部署配置声明的路径（检测项无从得知），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。T06 §4.11 对空的 `personal_mounts` 按空集判定 `PersonalDataHidden` 成立，挂载未知时它也应不给出该特征（待与 T06 对齐）。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
+- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 只含部署配置声明的路径（检测项无从得知），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。`personal` 姿态而 `personal_mounts` 为空时同理（强制为 `personal` 而没有声明，或证明不了边界）：个人数据在没列出的地方，没有任何东西已知被隐藏，所以去掉 `PersonalDataHidden`，`personal_data_unhidden` 成立。T06 §4.11 判定与预测 `PersonalDataHidden` 时用同一条规则。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的证明按 `hidden_paths` 是否在字面上覆盖 `personal_mounts` 判定，而 `hidden_paths` 取自 `personal_mounts`，替换过字符的路径会被自身“覆盖”；它现在失败关闭只是因为启动器在 `hidden_paths` 非空时 `hidden_ok` 为假，T06 实现隐藏后须把不存在的隐藏路径算作失败（待与 T06 对齐）。任一 UID 未知时 `principal_separation = Degraded`。
 - `Full` 同时要求 `uid_separation` 与特征 `UidSeparation`：`uid_separation` 取自助手自检之前的能力，而自检的 `uid` 等检查失败、`not_run` 或 `spawn` 时，T06 的预测只从特征集合里去掉 `UidSeparation`（T06 §4.11），握手里的 `uid_separation` 不变。没有确认过的事实不能得出更宽松的 `Full`。单 UID 平台（Android）一律 `Degraded` 并附 `single_uid_platform`；只有 UID 条件本身不满足时才附 `uid_separation_unavailable`。
 
 ### 4.6 `DegradedReason` 注册表
@@ -343,7 +344,7 @@ determined_at = now
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
-| `personal_data_unhidden` | 安全 | `kind = personal`、`personal_mounts` 非空或挂载表读不到，且特征集合里没有 `PersonalDataHidden` | 个人数据对工具可见；T01 规则下 L2 不满足 |
+| `personal_data_unhidden` | 安全 | `kind = personal`，且特征集合里没有 `PersonalDataHidden`（挂载表读不到、有 M0 挂载或 `personal_mounts` 为空时 §4.5 已去掉它） | 个人数据对工具可见；T01 规则下 L2 不满足 |
 | `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
@@ -468,7 +469,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.egress` | `enforced` | `cooperative` | `none` |
 | `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退） | — |
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
-| `posture.personal_data` | 没有个人数据挂载，或已隐藏 | — | `personal_data_unhidden` |
+| `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：

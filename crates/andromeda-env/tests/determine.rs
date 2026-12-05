@@ -200,20 +200,21 @@ const CASES: &[(
         EgressControl::Enforced,
         &["personal_data_unhidden"],
     ),
-    // Bare metal and unknown boundaries.
+    // Bare metal and unknown boundaries: personal, and with no mount listed
+    // nothing is known to be hidden.
     (
         |r| r.boundary.detected = MachineBoundary::None,
         PostureKind::Personal,
         PrincipalSeparation::Full,
         EgressControl::Enforced,
-        &["no_machine_boundary"],
+        &["no_machine_boundary", "personal_data_unhidden"],
     ),
     (
         |r| r.boundary.detected = MachineBoundary::Unknown,
         PostureKind::Personal,
         PrincipalSeparation::Full,
         EgressControl::Enforced,
-        &["boundary_unknown"],
+        &["boundary_unknown", "personal_data_unhidden"],
     ),
     // Shared UIDs, selftest failures, missing seccomp.
     (
@@ -385,7 +386,66 @@ fn overrides_change_inputs_not_the_verdict() {
         (d.posture.kind, d.explain.kind_reasons.clone()),
         (PostureKind::Personal, vec!["forced_personal".to_owned()])
     );
-    assert_eq!(d.posture.degraded, Vec::new());
+    let codes: Vec<&str> = d.posture.degraded.iter().map(|r| r.code.as_str()).collect();
+    assert_eq!(codes, ["personal_data_unhidden"]);
+}
+
+#[test]
+fn a_personal_posture_that_lists_no_mount_hides_nothing() {
+    let attested = |p: &Posture| {
+        let provided = IsolationAttestation {
+            level: IsolationLevel::Sandbox,
+            features: p.sandbox_features.clone(),
+            boundary: p.boundary,
+            backend: p.sandbox_backend.clone(),
+        };
+        isolation_satisfied(IsolationLevel::MicroVm, &provided, p)
+    };
+    let hidden = |p: &Posture| {
+        p.sandbox_features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    };
+    let unhidden = |p: &Posture| {
+        p.degraded
+            .iter()
+            .any(|r| r.code == "personal_data_unhidden")
+    };
+    // Forced personal by either ring, nothing declared: the personal data
+    // is somewhere unlisted, so nothing is known to be hidden, as T06's
+    // prediction says too.
+    for (deploy, harness) in [(true, false), (false, true)] {
+        let cfg = PostureConfig {
+            deploy: DeployPosture {
+                force_personal: deploy,
+                ..DeployPosture::default()
+            },
+            harness: HarnessPosture {
+                force_personal: harness,
+                ..HarnessPosture::default()
+            },
+            ..PostureConfig::default()
+        };
+        let p = determine(&capable(), &cfg, now()).posture;
+        assert_eq!(p.kind, PostureKind::Personal);
+        assert_eq!(p.personal_mounts, Vec::<PathBuf>::new());
+        assert!(!hidden(&p) && unhidden(&p));
+        assert!(!attested(&p));
+        // A declared path gives the posture something to hide.
+        let mut declared = cfg.clone();
+        declared.deploy.personal_mounts = vec!["/data/personal".into()];
+        let p = determine(&capable(), &declared, now()).posture;
+        assert!(hidden(&p) && !unhidden(&p));
+        assert!(attested(&p));
+    }
+    // No provable boundary, no personal mount: the same.
+    let mut report = capable();
+    report.boundary.detected = MachineBoundary::None;
+    let p = determine(&report, &PostureConfig::default(), now()).posture;
+    assert!(!hidden(&p) && unhidden(&p));
+    // A disposable posture keeps the helper's feature.
+    let p = determine(&capable(), &PostureConfig::default(), now()).posture;
+    assert_eq!(p.kind, PostureKind::Disposable);
+    assert!(hidden(&p) && !unhidden(&p));
 }
 
 #[test]
@@ -451,8 +511,14 @@ fn nothing_widens_the_kind() {
                             assert!(p.personal_mounts.contains(&PathBuf::from("/srv/photos")));
                             assert_eq!(p.kind, PostureKind::Personal);
                         }
+                        // The helper's features, less PersonalDataHidden for a
+                        // personal posture that lists no mount.
+                        let mut expected = report.sandbox.as_ref().unwrap().features.clone();
+                        if p.kind == PostureKind::Personal && p.personal_mounts.is_empty() {
+                            expected.remove(&SandboxFeature::PersonalDataHidden);
+                        }
                         let features: BTreeSet<_> = p.sandbox_features.clone();
-                        assert_eq!(features, report.sandbox.as_ref().unwrap().features);
+                        assert_eq!(features, expected);
                     }
                 }
             }

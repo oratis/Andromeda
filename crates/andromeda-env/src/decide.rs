@@ -139,10 +139,13 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
         EgressControl::None
     };
     let mut features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
-    if mounts_unknown || unhideable_mounts {
-        // Hidden means every personal mount is hidden (T06 §4.11); with the
-        // mounts unknown, or a mount known only by a replaced path, that
-        // cannot be shown.
+    // Hidden means every personal mount is hidden (T06 §4.11). That cannot
+    // be shown with the mounts unknown, with a mount known only by a
+    // replaced path, or for a personal posture that lists no mount (forced,
+    // or no provable boundary): its personal data is somewhere unlisted,
+    // so nothing is known to be hidden. T06 applies the same rule.
+    if mounts_unknown || unhideable_mounts || (kind == PostureKind::Personal && personal.is_empty())
+    {
         features.remove(&SandboxFeature::PersonalDataHidden);
     }
 
@@ -150,7 +153,6 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
         report,
         boundary,
         kind,
-        !personal.is_empty() || mounts_unknown,
         &features,
         uid_separated,
         egress_control,
@@ -191,7 +193,6 @@ fn degraded(
     report: &EnvReport,
     boundary: MachineBoundary,
     kind: PostureKind,
-    personal_data: bool,
     features: &BTreeSet<SandboxFeature>,
     uid_separated: bool,
     egress: EgressControl,
@@ -224,10 +225,7 @@ fn degraded(
             }
         }
     }
-    if kind == PostureKind::Personal
-        && personal_data
-        && !features.contains(&SandboxFeature::PersonalDataHidden)
-    {
+    if kind == PostureKind::Personal && !features.contains(&SandboxFeature::PersonalDataHidden) {
         out.push(reason("personal_data_unhidden", None));
     }
     match egress {

@@ -62,7 +62,7 @@ pub const REGISTRY: &[(&str, Severity, &str)] = &[
     (
         "personal_data_unhidden",
         Severity::Security,
-        "Personal data is mounted and visible to tools",
+        "Personal data may be visible to tools: it is not known to be hidden",
     ),
     (
         "resources_below_minimum",
