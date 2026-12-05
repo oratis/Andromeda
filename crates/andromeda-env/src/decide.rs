@@ -11,7 +11,7 @@ use andromeda_core::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::linux::mounts::personal_mounts;
+use crate::linux::mounts::{personal_mounts, unhideable};
 use crate::overrides::PostureConfig;
 use crate::registry::reason;
 use crate::report::{EnvReport, MountFinding, Platform, Signal, Suggests};
@@ -81,6 +81,9 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     // personal data and none is known to be hidden.
     let mounts_unknown = report.mounts.is_none();
     let found: &[MountFinding] = report.mounts.as_deref().unwrap_or_default();
+    // A mount point that is not UTF-8 is reported with U+FFFD, a path that
+    // cannot match the real one, so it can never be hidden (rule M0).
+    let unhideable_mounts = found.iter().any(unhideable);
     let personal: Vec<PathBuf> = personal_mounts(found, &cfg.harness.not_personal);
     if personal != personal_mounts(found, &[]) {
         overrides.push("not_personal".to_owned());
@@ -126,9 +129,10 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
         EgressControl::None
     };
     let mut features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
-    if mounts_unknown {
+    if mounts_unknown || unhideable_mounts {
         // Hidden means every personal mount is hidden (T06 §4.11); with the
-        // mounts unknown that cannot be shown.
+        // mounts unknown, or a mount known only by a replaced path, that
+        // cannot be shown.
         features.remove(&SandboxFeature::PersonalDataHidden);
     }
 
