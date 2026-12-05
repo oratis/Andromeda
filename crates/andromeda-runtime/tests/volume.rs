@@ -12,13 +12,15 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use andromeda_core::encoding::hex;
+use andromeda_core::{InstallLayout, Paths, PathsConfig};
 use andromeda_runtime::volume::{
-    CURRENT_VOLUME_VERSION, Faults, MIGRATIONS, Migration, MigrationCtx, MigrationError,
-    OWNED_DIRS, Options, Phase, Prepare, Prepared, VolumeStatus, clear_pending_audit,
-    ensure_volume, ensure_volume_with, list_backups, note_successful_start, pending_audit,
-    read_version, restore_backup, restore_backup_with,
+    CURRENT_VOLUME_VERSION, Faults, Journal, MIGRATIONS, Manifest, Migration, MigrationCtx,
+    MigrationError, Options, Phase, Prepare, Prepared, StepReport, VolumeStatus,
+    clear_pending_audit, ensure_volume, ensure_volume_with, list_backups, note_successful_start,
+    pending_audit, read_version, restore_backup, restore_backup_with,
 };
 use chrono::{DateTime, Duration, TimeZone as _, Utc};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 fn now() -> DateTime<Utc> {
@@ -45,6 +47,35 @@ fn with_faults(migrations: &[Migration], current: u32, faults: Faults) -> Option
     }
 }
 
+/// A volume rooted in a temporary directory.
+struct Volume {
+    dir: tempfile::TempDir,
+    paths: Paths,
+}
+
+impl Volume {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PathsConfig {
+            home: Some(dir.path().join("home")),
+            ..PathsConfig::default()
+        };
+        let paths = Paths::resolve(&InstallLayout::LinuxFhs, &cfg).unwrap();
+        Self { dir, paths }
+    }
+
+    fn home(&self) -> &Path {
+        self.paths.home()
+    }
+
+    /// A directory beside the volume, for links that point out of it.
+    fn outside(&self) -> PathBuf {
+        let path = self.dir.path().join("outside");
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+
 fn write(path: &Path, bytes: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, bytes).unwrap();
@@ -62,12 +93,13 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(&Sha256::digest(bytes))
 }
 
-/// 1 → 2: rewrites the aggregates, adds an index and retires a task file.
+/// 1 → 2: rewrites the aggregates, adds an index in a new directory and
+/// retires a task file.
 fn usage_v2(ctx: &MigrationCtx<'_>) -> Result<Prepared, String> {
     let mut new = b"v2:".to_vec();
     new.extend(read(&ctx.home.join("kernel/usage/aggregates.json"))?);
     write(&ctx.work.join("kernel/usage/aggregates.json"), &new);
-    write(&ctx.work.join("kernel/usage/index.json"), b"{}");
+    write(&ctx.work.join("kernel/usage/v2/index.json"), b"{}");
     Ok(Prepared {
         remove: vec![PathBuf::from("kernel/tasks/old.json")],
     })
@@ -101,15 +133,15 @@ static CHAIN: [Migration; 2] = [
 const AUDIT: &str = "kernel/audit/00000000000000000001.jsonl";
 
 /// An initialized schema 1 volume with some data.
-fn seeded() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    ensure_volume_with(home, now(), &opts(&[], 1)).unwrap();
+fn seeded() -> Volume {
+    let v = Volume::new();
+    ensure_volume_with(&v.paths, now(), &opts(&[], 1)).unwrap();
+    let home = v.home();
     write(&home.join("kernel/usage/aggregates.json"), br#"{"days":1}"#);
     write(&home.join("kernel/tasks/old.json"), b"task");
     write(&home.join("kernel/sessions/open/s1/checkpoint.json"), b"cp");
     write(&home.join(AUDIT), b"{\"v\":1,\"seq\":1}\n");
-    dir
+    v
 }
 
 type Snapshot = BTreeMap<String, (Option<Vec<u8>>, u32)>;
@@ -168,61 +200,78 @@ fn journal_phase(home: &Path) -> Option<String> {
 
 #[test]
 fn first_start_initializes_the_volume() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
+    let v = Volume::new();
     // The daemon already holds kernel/.lock.
-    write(&home.join("kernel/.lock"), b"");
-    let status = ensure_volume(home, now()).unwrap();
+    write(&v.paths.kernel_lock(), b"");
+    let status = ensure_volume(&v.paths, now()).unwrap();
     assert_eq!(
         status,
         VolumeStatus::Initialized {
             version: CURRENT_VOLUME_VERSION
         }
     );
-    assert_eq!(version(home), "1\n");
-    assert_eq!(mode(&home.join("VERSION")), 0o644);
-    for owned in OWNED_DIRS {
-        assert_eq!(mode(&home.join("kernel").join(owned)), 0o700, "{owned}");
+    assert_eq!(version(v.home()), "1\n");
+    assert_eq!(mode(&v.home().join("VERSION")), 0o644);
+    for owned in [
+        v.paths.migrations_dir(),
+        v.paths.open_sessions(),
+        v.paths.closed_sessions(),
+        v.paths.audit_dir(),
+        v.paths.tasks_dir(),
+        v.paths.usage_dir().join("ledger"),
+    ] {
+        assert_eq!(mode(&owned), 0o700, "{}", owned.display());
     }
     assert_eq!(
-        ensure_volume(home, now()).unwrap(),
+        ensure_volume(&v.paths, now()).unwrap(),
         VolumeStatus::Current { version: 1 }
     );
-    assert!(pending_audit(home).unwrap().is_none());
+    assert!(pending_audit(&v.paths).unwrap().is_none());
+    // A missing owned directory is put back on a later start.
+    fs::remove_dir(v.paths.tasks_dir()).unwrap();
+    ensure_volume(&v.paths, now()).unwrap();
+    assert!(v.paths.tasks_dir().is_dir());
+}
+
+#[test]
+fn a_new_volume_root_is_world_readable() {
+    let v = Volume::new();
+    ensure_volume(&v.paths, now()).unwrap();
+    assert_eq!(mode(v.home()), 0o755);
+    assert_eq!(mode(&v.paths.kernel_dir()), 0o700);
 }
 
 #[test]
 fn interrupted_first_start_resumes() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
+    let v = Volume::new();
     // A crash after some directories, before VERSION.
-    fs::create_dir_all(home.join("kernel/sessions/open")).unwrap();
-    fs::create_dir_all(home.join("kernel/audit")).unwrap();
+    fs::create_dir_all(v.paths.open_sessions()).unwrap();
+    fs::create_dir_all(v.paths.audit_dir()).unwrap();
     assert_eq!(
-        ensure_volume(home, now()).unwrap(),
+        ensure_volume(&v.paths, now()).unwrap(),
         VolumeStatus::Initialized { version: 1 }
     );
 }
 
 #[test]
 fn unversioned_volume_with_content_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
-    write(&home.join("kernel/tasks/t.json"), b"{}");
-    let error = ensure_volume(home, now()).unwrap_err();
+    let v = Volume::new();
+    write(&v.paths.tasks_dir().join("t.json"), b"{}");
+    let error = ensure_volume(&v.paths, now()).unwrap_err();
     assert_eq!(error.code(), "volume_unversioned");
     assert!(
         error
             .to_string()
             .ends_with("VERSION is missing but kernel/ is not empty; refusing to guess the schema")
     );
-    assert!(!home.join("VERSION").exists());
+    assert!(!v.home().join("VERSION").exists());
 }
 
 #[test]
 fn invalid_version_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
+    let v = Volume::new();
+    fs::create_dir_all(v.home()).unwrap();
+    let path = v.home().join("VERSION");
     for text in [
         &b""[..],
         b"\n",
@@ -237,8 +286,8 @@ fn invalid_version_is_refused() {
         b"4294967296\n",
         b"\xff\n",
     ] {
-        fs::write(home.join("VERSION"), text).unwrap();
-        let error = ensure_volume(home, now()).unwrap_err();
+        fs::write(&path, text).unwrap();
+        let error = ensure_volume(&v.paths, now()).unwrap_err();
         assert_eq!(error.code(), "volume_version_invalid", "{text:?}");
         assert!(
             error
@@ -247,19 +296,34 @@ fn invalid_version_is_refused() {
         );
     }
     for text in ["1", "1\n"] {
-        fs::write(home.join("VERSION"), text).unwrap();
-        assert_eq!(read_version(home).unwrap(), Some(1));
+        fs::write(&path, text).unwrap();
+        assert_eq!(read_version(&v.paths).unwrap(), Some(1));
     }
+    // Not a regular file: a directory, or a link (never followed).
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        ensure_volume(&v.paths, now()).unwrap_err().code(),
+        "volume_version_invalid"
+    );
+    fs::remove_dir(&path).unwrap();
+    let target = v.outside().join("version");
+    fs::write(&target, "1\n").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert_eq!(
+        ensure_volume(&v.paths, now()).unwrap_err().code(),
+        "volume_version_invalid"
+    );
 }
 
 /// F07-A9: a volume newer than the program is refused and left untouched.
 #[test]
 fn newer_volume_is_refused_and_untouched() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     fs::write(home.join("VERSION"), "2\n").unwrap();
     let (before, times) = (snapshot(home, "\0"), mtimes(home));
-    let error = ensure_volume(home, now()).unwrap_err();
+    let error = ensure_volume(&v.paths, now()).unwrap_err();
     assert_eq!(error.code(), "volume_too_new");
     assert_eq!(
         error.to_string(),
@@ -276,25 +340,25 @@ fn release_migrations_form_a_chain() {
     }
     assert_eq!(MIGRATIONS.len() + 1, CURRENT_VOLUME_VERSION as usize);
 
-    let dir = seeded();
+    let v = seeded();
     for (list, current) in [(&CHAIN[1..], 3), (&CHAIN[..1], 3), (&CHAIN[..], 2)] {
-        let error = ensure_volume_with(dir.path(), now(), &opts(list, current)).unwrap_err();
+        let error = ensure_volume_with(&v.paths, now(), &opts(list, current)).unwrap_err();
         assert!(matches!(error, MigrationError::Chain { .. }), "{error}");
         assert_eq!(error.code(), "migration_failed");
     }
-    assert_eq!(version(dir.path()), "1\n");
+    assert_eq!(version(v.home()), "1\n");
 }
 
 #[test]
 fn migrates_step_by_step_and_keeps_backups() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     let audit = fs::read(home.join(AUDIT)).unwrap();
     let VolumeStatus::Migrated {
         from: 1,
         to: 3,
         steps,
-    } = ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap()
+    } = ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap()
     else {
         panic!("not migrated");
     };
@@ -310,7 +374,7 @@ fn migrates_step_by_step_and_keeps_backups() {
         br#"v2:{"days":1}"#
     );
     assert_eq!(
-        fs::read(home.join("kernel/usage/index.json")).unwrap(),
+        fs::read(home.join("kernel/usage/v2/index.json")).unwrap(),
         b"{}"
     );
     assert!(!home.join("kernel/tasks/old.json").exists());
@@ -337,10 +401,10 @@ fn migrates_step_by_step_and_keeps_backups() {
         fs::read(backup.join("2/kernel/sessions/open/s1/checkpoint.json")).unwrap(),
         b"cp"
     );
-    assert!(!home.join("kernel/migrations/work").join("2").exists());
-    assert!(!home.join("kernel/migrations/work").join("3").exists());
+    assert!(!home.join("kernel/migrations/work/2").exists());
+    assert!(!home.join("kernel/migrations/work/3").exists());
 
-    let manifests = list_backups(home).unwrap();
+    let manifests = list_backups(&v.paths).unwrap();
     assert_eq!(manifests.len(), 2);
     let first = &manifests[0];
     assert_eq!((first.format_version, first.from, first.to), (1, 1, 2));
@@ -366,39 +430,89 @@ fn migrates_step_by_step_and_keeps_backups() {
         ]
     );
     assert!(first.moved.iter().all(|m| m.mode == "0644"));
-    assert_eq!(first.created, ["kernel/usage/index.json"]);
+    assert_eq!(first.created, ["kernel/usage/v2/index.json"]);
+    assert_eq!(first.created_dirs, ["kernel/usage/v2"]);
     assert_eq!(mode(&backup.join("1/manifest.json")), 0o600);
     assert_eq!(mode(&home.join("kernel/migrations/journal.json")), 0o600);
 
-    let journal = pending_audit(home).unwrap().unwrap();
+    let journal = pending_audit(&v.paths).unwrap().unwrap();
     assert_eq!(
         (journal.phase, journal.started_from, journal.to),
         (Phase::DonePendingAudit, 1, 3)
     );
-    let data = journal.audit_data();
+    clear_pending_audit(&v.paths).unwrap();
+    assert!(pending_audit(&v.paths).unwrap().is_none());
     assert_eq!(
-        (data["from"].as_u64(), data["to"].as_u64()),
-        (Some(1), Some(3))
-    );
-    assert_eq!(data["backup"], "kernel/migrations/backup/1");
-    assert_eq!(data["steps"][1]["name"], "checkpoint-v3");
-    assert_eq!(data["steps"][0]["files"], 3);
-    clear_pending_audit(home).unwrap();
-    assert!(pending_audit(home).unwrap().is_none());
-    assert_eq!(
-        ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap(),
+        ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap(),
         VolumeStatus::Current { version: 3 }
+    );
+}
+
+/// 00 §8 and F07 §5.2: the journal, the manifest and the audit data keep
+/// their formats across releases.
+#[test]
+fn journal_manifest_and_audit_formats_are_golden() {
+    let journal = Journal {
+        from: 2,
+        to: 3,
+        phase: Phase::DonePendingAudit,
+        started_from: 1,
+        steps: vec![StepReport {
+            name: "usage-v2".into(),
+            from: 1,
+            to: 2,
+            ms: 120,
+            files: 3,
+        }],
+        error: None,
+        undone: None,
+        started_at: now(),
+    };
+    assert_eq!(
+        serde_json::to_value(&journal).unwrap(),
+        json!({"from":2,"to":3,"phase":"done_pending_audit","started_from":1,
+               "steps":[{"name":"usage-v2","from":1,"to":2,"ms":120,"files":3}],
+               "error":null,"undone":null,"started_at":"2026-12-10T09:01:10Z"})
+    );
+    assert_eq!(
+        journal.audit_data(),
+        json!({"from":1,"to":3,"steps":[{"name":"usage-v2","ms":120,"files":3}],
+               "backup":"kernel/migrations/backup/1"})
+    );
+    // A newer release's journal: unknown fields are ignored, an unknown
+    // phase is recognised as such.
+    let newer: Journal = serde_json::from_value(json!({"from":1,"to":2,"phase":"verify",
+        "started_from":1,"started_at":"2026-12-10T09:01:10Z","extra":true}))
+    .unwrap();
+    assert_eq!(newer.phase, Phase::Unknown);
+
+    let manifest = json!({"format_version":1,"from":1,"to":2,"migration":"usage-v2",
+        "prepared_at":"2026-12-10T09:01:10Z","committed_at":"2026-12-10T09:01:12Z",
+        "first_started_at":null,"created_by":"andromedad 0.2.0",
+        "moved":[{"path":"kernel/tasks/old.json","sha256":"ab","mode":"0600"}],
+        "created":["kernel/usage/v2/index.json"],"created_dirs":["kernel/usage/v2"]});
+    let parsed: Manifest = serde_json::from_value(manifest.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), manifest);
+    // F07 §5.2's example without `created_dirs`, plus a field from the future.
+    let mut older = manifest;
+    older.as_object_mut().unwrap().remove("created_dirs");
+    older["undo_hint"] = json!("x");
+    assert_eq!(
+        serde_json::from_value::<Manifest>(older)
+            .unwrap()
+            .created_dirs
+            .len(),
+        0
     );
 }
 
 #[test]
 fn unaudited_steps_carry_into_the_next_release() {
-    let dir = seeded();
-    let home = dir.path();
-    ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    let v = seeded();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
     // The daemon stopped before step 6; the next release adds 2 → 3.
-    ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap();
-    let journal = pending_audit(home).unwrap().unwrap();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap();
+    let journal = pending_audit(&v.paths).unwrap().unwrap();
     assert_eq!(
         (
             journal.started_from,
@@ -420,8 +534,8 @@ fn broken(ctx: &MigrationCtx<'_>) -> Result<Prepared, String> {
 /// it from an empty `work/`.
 #[test]
 fn failed_prepare_leaves_the_volume_unchanged() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     let before = snapshot(home, "kernel/migrations");
     let failing = [Migration {
         from: 1,
@@ -429,7 +543,7 @@ fn failed_prepare_leaves_the_volume_unchanged() {
         touches: &[],
         prepare: broken,
     }];
-    let error = ensure_volume_with(home, now(), &opts(&failing, 2)).unwrap_err();
+    let error = ensure_volume_with(&v.paths, now(), &opts(&failing, 2)).unwrap_err();
     assert_eq!(error.code(), "migration_failed");
     assert_eq!(
         error.to_string(),
@@ -438,11 +552,44 @@ fn failed_prepare_leaves_the_volume_unchanged() {
     assert_eq!(snapshot(home, "kernel/migrations"), before);
     assert_eq!(version(home), "1\n");
     assert_eq!(journal_phase(home).as_deref(), Some("prepare"));
-    assert_eq!(list_backups(home).unwrap(), Vec::new());
+    assert_eq!(list_backups(&v.paths).unwrap(), Vec::new());
 
-    ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
     assert!(!home.join("kernel/usage/stale.json").exists());
     assert_eq!(version(home), "2\n");
+}
+
+/// Crashes inside the prepare phase: after staging, and while the first
+/// manifest is half written. The next start finishes the migration.
+#[test]
+fn a_crash_while_preparing_is_redone() {
+    for faults in [
+        Faults {
+            crash_in_prepare: true,
+            ..Faults::default()
+        },
+        Faults {
+            crash_writing_manifest: true,
+            ..Faults::default()
+        },
+    ] {
+        let v = seeded();
+        let home = v.home();
+        let before = snapshot(home, "kernel/migrations");
+        let error =
+            ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+        assert!(
+            error.to_string().contains("injected crash"),
+            "{faults:?}: {error}"
+        );
+        assert_eq!(snapshot(home, "kernel/migrations"), before, "{faults:?}");
+        assert_eq!(journal_phase(home).as_deref(), Some("prepare"));
+        let status = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
+        assert!(
+            matches!(status, VolumeStatus::Migrated { from: 1, to: 2, .. }),
+            "{faults:?}"
+        );
+    }
 }
 
 /// The commit of step 1 → 2 renames four times; a crash before each one
@@ -450,21 +597,21 @@ fn failed_prepare_leaves_the_volume_unchanged() {
 #[test]
 fn commit_resumes_after_a_crash_at_every_rename() {
     let reference = seeded();
-    ensure_volume_with(reference.path(), now(), &opts(&CHAIN[..1], 2)).unwrap();
-    let expected = snapshot(reference.path(), "kernel/migrations/journal.json");
+    ensure_volume_with(&reference.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    let expected = snapshot(reference.home(), "kernel/migrations/journal.json");
     for n in 0..4 {
-        let dir = seeded();
-        let home = dir.path();
+        let v = seeded();
+        let home = v.home();
         let faults = Faults {
             crash_after_renames: Some(n),
             ..Faults::default()
         };
         let error =
-            ensure_volume_with(home, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+            ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
         assert!(error.to_string().contains("injected crash"), "{n}: {error}");
         assert_eq!(version(home), "1\n", "{n}");
         assert_eq!(journal_phase(home).as_deref(), Some("commit"), "{n}");
-        let status = ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap();
+        let status = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
         assert!(
             matches!(status, VolumeStatus::Migrated { from: 1, to: 2, .. }),
             "{n}"
@@ -477,23 +624,111 @@ fn commit_resumes_after_a_crash_at_every_rename() {
     }
 }
 
+/// Review blocker: the release before the migration (this one, for the
+/// next) refuses a volume whose commit it cannot finish, and
+/// `restore-backup` undoes the partial commit to exactly the volume before.
+#[test]
+fn an_older_release_refuses_a_half_committed_volume() {
+    for n in 0..4 {
+        let v = seeded();
+        let home = v.home();
+        let before = snapshot(home, "kernel/migrations");
+        let faults = Faults {
+            crash_after_renames: Some(n),
+            ..Faults::default()
+        };
+        ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+        // The operator goes back to the old image.
+        let error = ensure_volume_with(&v.paths, now(), &opts(&[], 1)).unwrap_err();
+        assert!(
+            matches!(error, MigrationError::CommitUnfinished { from: 1, to: 2 }),
+            "{n}: {error}"
+        );
+        assert_eq!(error.code(), "migration_failed");
+        let restored = restore_backup(&v.paths, 1, now()).unwrap();
+        assert_eq!((restored.from, restored.to), (1, 1), "{n}");
+        assert_eq!(snapshot(home, "kernel/migrations"), before, "{n}");
+        assert_eq!(journal_phase(home), None);
+        assert_eq!(
+            ensure_volume_with(&v.paths, now(), &opts(&[], 1)).unwrap(),
+            VolumeStatus::Current { version: 1 }
+        );
+        // The newer release can still migrate later.
+        ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
+        assert_eq!(version(home), "2\n");
+    }
+    // An unfinished prepare changed nothing: the older release may start.
+    let v = seeded();
+    let faults = Faults {
+        crash_in_prepare: true,
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    assert_eq!(
+        ensure_volume_with(&v.paths, now(), &opts(&[], 1)).unwrap(),
+        VolumeStatus::Current { version: 1 }
+    );
+}
+
+/// A live file that changed between prepare and commit is not replaced.
+#[test]
+fn a_commit_refuses_a_file_changed_since_prepare() {
+    let v = seeded();
+    let home = v.home();
+    let faults = Faults {
+        crash_after_renames: Some(0),
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    fs::write(home.join("kernel/usage/aggregates.json"), b"written later").unwrap();
+    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed after the migration was prepared"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(home.join("kernel/usage/aggregates.json")).unwrap(),
+        b"written later"
+    );
+    assert_eq!(version(home), "1\n");
+}
+
 #[test]
 fn crash_after_version_is_recorded_on_the_next_start() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     let faults = Faults {
         crash_after_version: true,
         ..Faults::default()
     };
-    ensure_volume_with(home, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
     assert_eq!(version(home), "2\n");
     assert_eq!(journal_phase(home).as_deref(), Some("commit"));
     assert_eq!(
-        ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap(),
+        ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap(),
         VolumeStatus::Current { version: 2 }
     );
-    let journal = pending_audit(home).unwrap().unwrap();
+    let journal = pending_audit(&v.paths).unwrap().unwrap();
     assert_eq!((journal.from, journal.to, journal.steps.len()), (1, 2, 1));
+}
+
+#[test]
+fn a_missing_manifest_at_start_is_a_migration_failure() {
+    let v = seeded();
+    let faults = Faults {
+        crash_after_version: true,
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    fs::remove_file(v.home().join("kernel/migrations/backup/1/manifest.json")).unwrap();
+    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    assert!(
+        matches!(error, MigrationError::ManifestMissing { from: 1 }),
+        "{error}"
+    );
+    assert_eq!(error.code(), "migration_failed");
 }
 
 fn stage_audit(ctx: &MigrationCtx<'_>) -> Result<Prepared, String> {
@@ -511,6 +746,11 @@ fn stage_version(ctx: &MigrationCtx<'_>) -> Result<Prepared, String> {
 
 fn stage_journal(ctx: &MigrationCtx<'_>) -> Result<Prepared, String> {
     write(&ctx.work.join("kernel/migrations/journal.json"), b"{}");
+    Ok(Prepared::default())
+}
+
+fn stage_lisa(ctx: &MigrationCtx<'_>) -> Result<Prepared, String> {
+    write(&ctx.work.join("lisa/settings.json"), b"{}");
     Ok(Prepared::default())
 }
 
@@ -538,14 +778,15 @@ fn remove_absolute(_: &MigrationCtx<'_>) -> Result<Prepared, String> {
     })
 }
 
-/// Migrations never rewrite or remove audit records (F07 §3.6), the
-/// framework's files, or anything outside the volume.
+/// Migrations change only `kernel/`, never audit records (F07 §3.6) or the
+/// framework's files, and never anything outside the volume.
 #[test]
-fn migrations_cannot_touch_audit_or_escape_the_volume() {
-    let cases: [(&'static str, Prepare, &str); 7] = [
+fn migrations_cannot_touch_audit_or_escape_the_kernel() {
+    let cases: [(&'static str, Prepare, &str); 8] = [
         ("stage-audit", stage_audit, "is protected"),
-        ("stage-version", stage_version, "is protected"),
+        ("stage-version", stage_version, "outside kernel/"),
         ("stage-journal", stage_journal, "is protected"),
+        ("stage-lisa", stage_lisa, "outside kernel/"),
         (
             "stage-symlink",
             stage_symlink,
@@ -560,8 +801,8 @@ fn migrations_cannot_touch_audit_or_escape_the_volume() {
         ),
     ];
     for (name, prepare, reason) in cases {
-        let dir = seeded();
-        let home = dir.path();
+        let v = seeded();
+        let home = v.home();
         let before = snapshot(home, "kernel/migrations");
         let list = [Migration {
             from: 1,
@@ -569,7 +810,7 @@ fn migrations_cannot_touch_audit_or_escape_the_volume() {
             touches: &[],
             prepare,
         }];
-        let error = ensure_volume_with(home, now(), &opts(&list, 2)).unwrap_err();
+        let error = ensure_volume_with(&v.paths, now(), &opts(&list, 2)).unwrap_err();
         assert_eq!(error.code(), "migration_failed", "{name}");
         assert!(error.to_string().contains(reason), "{name}: {error}");
         assert_eq!(snapshot(home, "kernel/migrations"), before, "{name}");
@@ -577,33 +818,83 @@ fn migrations_cannot_touch_audit_or_escape_the_volume() {
     }
 }
 
+/// Moves `dir` out of the volume and leaves a symbolic link to it.
+fn link_out(v: &Volume, dir: &str) -> PathBuf {
+    let target = v.outside().join(dir.replace('/', "_"));
+    fs::rename(v.home().join(dir), &target).unwrap();
+    std::os::unix::fs::symlink(&target, v.home().join(dir)).unwrap();
+    target
+}
+
+/// Review blocker: a symbolic link in a parent directory is never followed,
+/// when planning, committing or undoing.
+#[test]
+fn parent_directory_links_are_refused_at_every_phase() {
+    // Plan: the live file's directory is a link.
+    let v = seeded();
+    let outside = link_out(&v, "kernel/usage");
+    let before = snapshot(&outside, "\0");
+    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    assert!(
+        error.to_string().contains("not a real directory"),
+        "{error}"
+    );
+    assert_eq!(snapshot(&outside, "\0"), before);
+
+    // Commit: a directory becomes a link after the prepare.
+    let v = seeded();
+    let faults = Faults {
+        crash_after_renames: Some(0),
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    let outside = link_out(&v, "kernel/tasks");
+    let before = snapshot(&outside, "\0");
+    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    assert!(
+        error.to_string().contains("not a real directory"),
+        "{error}"
+    );
+    assert_eq!(snapshot(&outside, "\0"), before);
+
+    // Undo: a directory becomes a link after the migration.
+    let v = seeded();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    let outside = link_out(&v, "kernel/usage");
+    let before = snapshot(&outside, "\0");
+    let error = restore_backup(&v.paths, 1, now()).unwrap_err();
+    assert_eq!(error.code(), "restore_refused", "{error}");
+    assert_eq!(snapshot(&outside, "\0"), before);
+    assert_eq!(version(v.home()), "2\n");
+}
+
 #[test]
 fn live_symlink_is_not_replaced() {
-    let dir = seeded();
-    let home = dir.path();
-    let outside = tempfile::NamedTempFile::new().unwrap();
-    fs::write(outside.path(), br#"{"days":9}"#).unwrap();
+    let v = seeded();
+    let home = v.home();
+    let outside = v.outside().join("aggregates.json");
+    fs::write(&outside, br#"{"days":9}"#).unwrap();
     fs::remove_file(home.join("kernel/usage/aggregates.json")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), home.join("kernel/usage/aggregates.json")).unwrap();
-    let error = ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    std::os::unix::fs::symlink(&outside, home.join("kernel/usage/aggregates.json")).unwrap();
+    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
     assert!(
         error.to_string().contains("is not a regular file"),
         "{error}"
     );
-    assert_eq!(fs::read(outside.path()).unwrap(), br#"{"days":9}"#);
+    assert_eq!(fs::read(&outside).unwrap(), br#"{"days":9}"#);
     assert_eq!(version(home), "1\n");
 }
 
 #[test]
 fn insufficient_space_is_refused_before_preparing() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     let tiny = |_: &Path| Ok(20);
     let options = Options {
         available: &tiny,
         ..opts(&CHAIN[..1], 2)
     };
-    let error = ensure_volume_with(home, now(), &options).unwrap_err();
+    let error = ensure_volume_with(&v.paths, now(), &options).unwrap_err();
     assert_eq!(error.code(), "insufficient_space");
     // kernel/usage (10 bytes) + kernel/tasks (4 bytes).
     assert_eq!(
@@ -620,7 +911,7 @@ fn insufficient_space_is_refused_before_preparing() {
         ..opts(&CHAIN[..1], 2)
     };
     assert_eq!(
-        ensure_volume_with(home, now(), &options)
+        ensure_volume_with(&v.paths, now(), &options)
             .unwrap_err()
             .code(),
         "migration_failed"
@@ -629,13 +920,13 @@ fn insufficient_space_is_refused_before_preparing() {
 
 #[test]
 fn restore_backup_undoes_every_step() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     let before = snapshot(home, "kernel/migrations");
-    ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap();
-    clear_pending_audit(home).unwrap();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap();
+    clear_pending_audit(&v.paths).unwrap();
     let later = now() + Duration::days(1);
-    let restored = restore_backup(home, 1, later).unwrap();
+    let restored = restore_backup(&v.paths, 1, later).unwrap();
     assert_eq!((restored.from, restored.to), (3, 1));
     assert_eq!(
         restored.undone,
@@ -645,6 +936,7 @@ fn restore_backup_undoes_every_step() {
         ]
     );
     assert_eq!(version(home), "1\n");
+    // Byte for byte, including the directory the migration created.
     assert_eq!(snapshot(home, "kernel/migrations"), before);
     let undone = home.join("kernel/migrations/undone");
     assert_eq!(
@@ -658,45 +950,45 @@ fn restore_backup_undoes_every_step() {
     );
     assert!(
         undone
-            .join("2-20261211T090110Z/kernel/usage/index.json")
+            .join("2-20261211T090110Z/kernel/usage/v2/index.json")
             .exists()
     );
-    assert_eq!(list_backups(home).unwrap(), Vec::new());
+    assert_eq!(list_backups(&v.paths).unwrap(), Vec::new());
     assert_eq!(journal_phase(home), None);
 
     // The newer release migrates again on its next start.
-    let status = ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap();
+    let status = ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap();
     assert!(matches!(
         status,
         VolumeStatus::Migrated { from: 1, to: 3, .. }
     ));
 }
 
-fn refused(home: &Path, target: u32, code: &str) {
-    let before = snapshot(home, "\0");
-    let error = restore_backup(home, target, now()).unwrap_err();
+fn refused(v: &Volume, target: u32, code: &str) {
+    let before = snapshot(v.home(), "\0");
+    let error = restore_backup(&v.paths, target, now()).unwrap_err();
     assert_eq!(error.code(), code, "{error}");
-    assert_eq!(snapshot(home, "\0"), before, "{error}");
+    assert_eq!(snapshot(v.home(), "\0"), before, "{error}");
 }
 
 #[test]
 fn restore_refuses_without_changing_anything() {
-    let dir = seeded();
-    let home = dir.path();
+    let v = seeded();
+    let home = v.home();
     // Never migrated.
     fs::write(home.join("VERSION"), "2\n").unwrap();
-    refused(home, 1, "restore_refused");
+    refused(&v, 1, "restore_refused");
     fs::write(home.join("VERSION"), "1\n").unwrap();
 
-    ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap();
-    refused(home, 3, "restore_refused");
-    refused(home, 0, "restore_refused");
-    refused(home, 4, "restore_refused");
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap();
+    refused(&v, 3, "restore_refused");
+    refused(&v, 0, "restore_refused");
+    refused(&v, 4, "restore_refused");
 
     // A tampered original fails the hash check before anything moves.
     let saved = home.join("kernel/migrations/backup/1/kernel/tasks/old.json");
     fs::write(&saved, b"tampered").unwrap();
-    refused(home, 1, "restore_refused");
+    refused(&v, 1, "restore_refused");
     fs::write(&saved, b"task").unwrap();
 
     // A manifest entry that leaves the volume.
@@ -707,36 +999,36 @@ fn restore_refuses_without_changing_anything() {
         "kernel/../../outside",
     );
     fs::write(&manifest, escaped).unwrap();
-    refused(home, 2, "restore_refused");
+    refused(&v, 2, "restore_refused");
     fs::write(&manifest, &original).unwrap();
 
     // A missing intermediate backup.
     let first = home.join("kernel/migrations/backup/1");
     let aside = home.join("kernel/migrations/aside");
     fs::rename(&first, &aside).unwrap();
-    refused(home, 1, "restore_refused");
+    refused(&v, 1, "restore_refused");
     fs::rename(&aside, &first).unwrap();
 
-    assert_eq!(restore_backup(home, 1, now()).unwrap().to, 1);
+    assert_eq!(restore_backup(&v.paths, 1, now()).unwrap().to, 1);
 }
 
 #[test]
-fn restore_waits_for_an_unfinished_migration() {
-    let dir = seeded();
-    let home = dir.path();
+fn restore_refuses_a_journal_that_points_outside() {
+    let v = seeded();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
     let faults = Faults {
-        crash_after_renames: Some(1),
+        crash_after_renames: Some(0),
         ..Faults::default()
     };
-    ensure_volume_with(home, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
-    let error = restore_backup(home, 1, now()).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            MigrationError::MigrationInProgress { from: 1, to: 2 }
-        ),
-        "{error}"
-    );
+    restore_backup_with(&v.paths, 1, now(), faults).unwrap_err();
+    let path = v.home().join("kernel/migrations/journal.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["undone"] = "kernel/migrations/undone/../../../outside".into();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let before = snapshot(v.home(), "kernel/migrations/journal.json");
+    let error = restore_backup(&v.paths, 1, now()).unwrap_err();
+    assert_eq!(error.code(), "restore_refused", "{error}");
+    assert_eq!(snapshot(v.home(), "kernel/migrations/journal.json"), before);
 }
 
 /// Undoing 3 → 1 renames six times; a crash before each one blocks startup
@@ -744,96 +1036,96 @@ fn restore_waits_for_an_unfinished_migration() {
 #[test]
 fn restore_resumes_after_a_crash_at_every_rename() {
     let reference = seeded();
-    ensure_volume_with(reference.path(), now(), &opts(&CHAIN, 3)).unwrap();
-    restore_backup(reference.path(), 1, now()).unwrap();
-    let expected = snapshot(reference.path(), "\0");
+    ensure_volume_with(&reference.paths, now(), &opts(&CHAIN, 3)).unwrap();
+    restore_backup(&reference.paths, 1, now()).unwrap();
+    let expected = snapshot(reference.home(), "\0");
     for n in 0..6 {
-        let dir = seeded();
-        let home = dir.path();
-        ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap();
+        let v = seeded();
+        ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap();
         let faults = Faults {
             crash_after_renames: Some(n),
             ..Faults::default()
         };
-        restore_backup_with(home, 1, now(), faults).unwrap_err();
-        assert_eq!(journal_phase(home).as_deref(), Some("undo"), "{n}");
-        let error = ensure_volume_with(home, now(), &opts(&CHAIN, 3)).unwrap_err();
+        restore_backup_with(&v.paths, 1, now(), faults).unwrap_err();
+        assert_eq!(journal_phase(v.home()).as_deref(), Some("undo"), "{n}");
+        let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN, 3)).unwrap_err();
         assert!(
             matches!(error, MigrationError::UndoInProgress { .. }),
             "{n}: {error}"
         );
-        let restored = restore_backup(home, 1, now()).unwrap();
+        let restored = restore_backup(&v.paths, 1, now()).unwrap();
         assert_eq!((restored.from, restored.to), (3, 1), "{n}");
-        assert_eq!(snapshot(home, "\0"), expected, "{n}");
+        assert_eq!(snapshot(v.home(), "\0"), expected, "{n}");
     }
 }
 
 #[test]
-fn restore_refuses_a_journal_that_points_outside() {
-    let dir = seeded();
-    let home = dir.path();
-    ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap();
-    let faults = Faults {
-        crash_after_renames: Some(0),
-        ..Faults::default()
-    };
-    restore_backup_with(home, 1, now(), faults).unwrap_err();
-    let path = home.join("kernel/migrations/journal.json");
-    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    journal["undone"] = "kernel/migrations/undone/../../../outside".into();
-    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
-    let before = snapshot(home, "kernel/migrations/journal.json");
-    let error = restore_backup(home, 1, now()).unwrap_err();
-    assert_eq!(error.code(), "restore_refused", "{error}");
-    assert_eq!(snapshot(home, "kernel/migrations/journal.json"), before);
-}
-
-#[test]
 fn restore_finishes_after_a_crash_after_version() {
-    let dir = seeded();
-    let home = dir.path();
-    ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    let v = seeded();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
     let faults = Faults {
         crash_after_version: true,
         ..Faults::default()
     };
-    restore_backup_with(home, 1, now(), faults).unwrap_err();
-    assert_eq!(version(home), "1\n");
-    assert!(home.join("kernel/migrations/backup/1").exists());
+    restore_backup_with(&v.paths, 1, now(), faults).unwrap_err();
+    assert_eq!(version(v.home()), "1\n");
+    assert!(v.home().join("kernel/migrations/backup/1").exists());
     assert!(matches!(
-        ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap_err(),
+        ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err(),
         MigrationError::UndoInProgress { .. }
     ));
-    let restored = restore_backup(home, 1, now()).unwrap();
+    let restored = restore_backup(&v.paths, 1, now()).unwrap();
     assert_eq!((restored.from, restored.to), (2, 1));
-    assert!(!home.join("kernel/migrations/backup/1").exists());
-    assert_eq!(journal_phase(home), None);
+    assert!(!v.home().join("kernel/migrations/backup/1").exists());
+    assert_eq!(journal_phase(v.home()), None);
 }
 
 #[test]
 fn backups_expire_seven_days_after_the_first_successful_start() {
-    let dir = seeded();
-    let home = dir.path();
-    ensure_volume_with(home, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    let v = seeded();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
     let started = now() + Duration::hours(1);
     assert_eq!(
-        note_successful_start(home, started).unwrap(),
+        note_successful_start(&v.paths, started).unwrap(),
         Vec::<u32>::new()
     );
     assert_eq!(
-        list_backups(home).unwrap()[0].first_started_at,
+        list_backups(&v.paths).unwrap()[0].first_started_at,
         Some(started)
     );
     let almost = started + Duration::days(7) - Duration::seconds(1);
     assert_eq!(
-        note_successful_start(home, almost).unwrap(),
+        note_successful_start(&v.paths, almost).unwrap(),
         Vec::<u32>::new()
     );
     assert_eq!(
-        note_successful_start(home, started + Duration::days(7)).unwrap(),
+        note_successful_start(&v.paths, started + Duration::days(7)).unwrap(),
         [1]
     );
-    assert!(!home.join("kernel/migrations/backup/1").exists());
-    let error = restore_backup(home, 1, now()).unwrap_err();
+    assert!(!v.home().join("kernel/migrations/backup/1").exists());
+    let error = restore_backup(&v.paths, 1, now()).unwrap_err();
     assert!(matches!(error, MigrationError::NothingToUndo), "{error}");
+}
+
+/// What interrupted runs left and no journal refers to goes at the first
+/// successful start: an uncommitted backup, staging, old undone copies.
+#[test]
+fn leftovers_are_removed_after_a_successful_start() {
+    let v = seeded();
+    let migrations = v.home().join("kernel/migrations");
+    write(&migrations.join("backup/7/manifest.json.tmp"), b"{");
+    write(&migrations.join("work/9/kernel/x"), b"x");
+    write(
+        &migrations.join("undone/2-20261101T000000Z/kernel/secret"),
+        b"s",
+    );
+    write(
+        &migrations.join("undone/2-20261209T000000Z/kernel/secret"),
+        b"s",
+    );
+    note_successful_start(&v.paths, now()).unwrap();
+    assert!(!migrations.join("backup/7").exists());
+    assert!(!migrations.join("work/9").exists());
+    assert!(!migrations.join("undone/2-20261101T000000Z").exists());
+    assert!(migrations.join("undone/2-20261209T000000Z").exists());
 }

@@ -93,52 +93,60 @@ pub struct Migration {
 }
 pub struct Prepared { pub remove: Vec<PathBuf> }     // 提交时只移走、不替换的原文件
 pub static MIGRATIONS: &[Migration] = &[];           // v0.2.0 不带任何迁移；第一条将是 1 → 2
-/// T04 启动第 4 步。调用方已持有 kernel/.lock。
-pub fn ensure_volume(home: &Path, now: DateTime<Utc>) -> Result<VolumeStatus, MigrationError>;
+/// T04 启动第 4 步。调用方已持有 kernel/.lock。路径全部取自 `Paths`（00 §3）。
+pub fn ensure_volume(paths: &Paths, now: DateTime<Utc>) -> Result<VolumeStatus, MigrationError>;
 pub enum VolumeStatus { Initialized { version: u32 }, Current { version: u32 },
                         Migrated { from: u32, to: u32, steps: Vec<StepReport> } }
-pub fn pending_audit(home: &Path) -> Result<Option<Journal>, MigrationError>;      // 第 6 步：补写 volume.migrated
-pub fn clear_pending_audit(home: &Path) -> Result<(), MigrationError>;
-pub fn note_successful_start(home: &Path, now: DateTime<Utc>) -> Result<Vec<u32>, MigrationError>; // 第 14 步
-pub fn list_backups(home: &Path) -> Result<Vec<Manifest>, MigrationError>;         // rescue restore-backup 第 1 步
-pub fn restore_backup(home: &Path, target: u32, now: DateTime<Utc>) -> Result<Restored, MigrationError>;
+pub fn pending_audit(paths: &Paths) -> Result<Option<Journal>, MigrationError>;      // 第 6 步：补写 volume.migrated
+pub fn clear_pending_audit(paths: &Paths) -> Result<(), MigrationError>;
+pub fn note_successful_start(paths: &Paths, now: DateTime<Utc>) -> Result<Vec<u32>, MigrationError>; // 第 14 步
+pub fn list_backups(paths: &Paths) -> Result<Vec<Manifest>, MigrationError>;         // rescue restore-backup 第 1 步
+pub fn restore_backup(paths: &Paths, target: u32, now: DateTime<Utc>) -> Result<Restored, MigrationError>;
 ```
 
 `prepare` 把每个新文件写到 `work/<to>/<相对路径>`，即它提交后的位置。提交由框架完成，不由迁移自己写：框架先按 `work/<to>/` 里的文件与 `Prepared.remove`
-生成 `backup/<from>/manifest.json`（F07 §5.2），再逐个 `rename`：原文件 → `backup/<from>/<相对路径>`（仅当备份里还没有它），暂存文件 → 原位。
-每个 `rename` 在源不存在时跳过，所以提交天然幂等，清单也不会漏记被替换的文件。迁移不得暂存或移走 `VERSION`、`kernel/.lock`、`kernel/audit/`、`kernel/migrations/`，
-也不得用 `..`、绝对路径、符号链接或非普通文件；违反时该级以 `migration_failed` 失败、卷不变。
+生成 `backup/<from>/manifest.json`（F07 §5.2，含被移走文件的 sha256 与提交要新建的目录），再逐个 `rename`：原文件 → `backup/<from>/<相对路径>`（仅当备份里还没有它，且它的 sha256 仍与清单相同，
+否则说明准备之后有人改过它，该级以 `migration_failed` 停下），暂存文件 → 原位。每个 `rename` 在源不存在时跳过，所以提交天然幂等，清单也不会漏记被替换的文件。
+迁移**只能改 `kernel/`**（`lisa/`、`workspace/` 等对别的主体可写，F07 §4.5 也规定迁移不碰 LISA 域），且不得暂存或移走 `VERSION`、`kernel/.lock`、`kernel/audit/`、`kernel/migrations/`，
+不得用 `..`、绝对路径、符号链接或非普通文件；在准备、提交与撤销时，从 `$ANDROMEDA_HOME` 到每个文件的每一级目录都必须是真实目录而不是符号链接。违反时该级以 `migration_failed` 失败、卷不变。
+新建的目录与写下的文件都显式设 mode（不受 umask 影响：`VERSION` 0644，其余文件 0600、目录 0700，卷根 0755），新建目录后同步其父目录。
 
 | 情形 | 行为 |
 |---|---|
 | `VERSION` 不存在且 `kernel/` 下本模块的目录里没有任何文件 | 首次初始化：建 §4.2 的目录，最后写 `VERSION = CURRENT`。只有空目录说明上次初始化中途崩溃，照常继续 |
 | `VERSION` 不存在但目录已有内容 | 拒绝启动（`MigrationError::Unversioned`），不猜版本 |
 | `VERSION` 不是一个十进制正整数（可带一个换行） | 拒绝启动（`volume_version_invalid`） |
-| `VERSION == CURRENT` | 检查 `journal.json`：若有“已完成待补审计”的记录，交给第 6 步补写 `volume.migrated` |
+| `VERSION == CURRENT` | 检查 `journal.json`：若有“已完成待补审计”的记录，交给第 6 步补写 `volume.migrated`；缺失的自有目录补建 |
+| journal 为 `commit`、`from == VERSION` 而 `to > CURRENT` | 拒绝启动（`CommitUnfinished`，`migration_failed`）：卷的一部分可能已是新格式，本版本不认识那一级迁移。只有开始它的版本能完成它，或用 `rescue restore-backup` 撤销。v0.2.0 是以后每个版本的“旧镜像”，所以从现在起就必须这样 |
 | `VERSION < CURRENT` | 按 `MIGRATIONS` 逐级执行。每级：写 journal `{from,to,phase:"prepare"}` → 清空 `work/<to>/` → `prepare` → 写清单 → journal 改 `commit` → 提交 → 清单记 `committed_at` → 原子写 `VERSION = to` → journal 改 `done_pending_audit`。上一次未补审计的级数并入本次的 journal，审计一次写全 |
 | `VERSION > CURRENT` | 拒绝启动（`VersionTooNew`），卷内不改任何文件：不支持降级镜像。7 天内可用 `rescue restore-backup` 撤销迁移，之后用升级前的 `state export`（F07 §3.6） |
 | 崩溃恢复 | journal 为 `prepare`：清空 `work/<to>/` 重做；为 `commit`：重跑提交（幂等）；为 `commit` 而 `VERSION` 已是 `to`：提交已完成，只补 journal。`VERSION` 只在提交成功后才改，所以它永远是“旧值或新值” |
 | 撤销进行中 | journal 为 `undo`：拒绝启动（`migration_failed`），提示重跑 `rescue restore-backup` |
+| journal 的阶段本版本不认识 | 拒绝启动（`JournalUnknown`，`migration_failed`）。journal 与清单都宽松读取（忽略未知字段），格式由 golden 测试冻结，供旧版本的 `rescue` 读新版本写下的记录 |
 | 失败 | 保留 `VERSION` 与 journal（含错误），拒绝启动（T04 第 4 步）。预检：可用空间 < 2 × `touches` 的数据量时直接失败（`insufficient_space`），不写 journal |
 
 迁移链必须连续（测试断言 `MIGRATIONS[i].from == i + 1` 且最后一级到 `CURRENT`；启动时同样检查）。`backup/<from>/` 保存被移走的原文件，
-在新版本第一次成功启动（第 14 步调 `note_successful_start`，清单记 `first_started_at`）满 7 天后删除。
+在新版本第一次成功启动（第 14 步调 `note_successful_start`，清单记 `first_started_at`）满 7 天后删除。同一调用还删掉中断留下、没有 journal 指向的东西：
+没有已提交清单的 `backup/<from>/`、`work/<to>/`，以及超过 7 天的 `undone/` 条目（其中可能有密钥的旧副本）。
 迁移永不改写已有审计记录（见上），所以撤销迁移不会破坏哈希链；`volume.migrated` 仍不在第 4 步写，而在第 6 步审计打开后、`daemon.started` 之前补写：
 `data = {"from":1,"to":2,"steps":[{"name":"…","ms":120,"files":3}],"backup":"kernel/migrations/backup/1"}`（多级时 `backup` 指第一级，每级各有 `backup/<from>/`）。
 v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不做自动迁移；`FileTaskStore` 格式未变，需要时可手工拷入 `kernel/tasks/`。
 
-**撤销**（F07 §4.5 的 `rescue restore-backup`，调用方持有锁并已审计 `rescue.invoked`）：先校验从当前 `VERSION` 到目标的每一级都有已提交的清单、
-清单路径合法、被移走的每个文件在备份里且 sha256 相符，任何一项不符都不改任何东西（`restore_refused`）；再从高到低逐级：journal 记 `undo` →
-迁移新建的文件与被替换后的新文件移到 `kernel/migrations/undone/<to>-<UTC 时间>/` → 原文件从备份 `rename` 回原位 → 原子写 `VERSION = from` → 删除 `backup/<from>/`。
+**撤销**（F07 §4.5 的 `rescue restore-backup`，调用方持有锁并已审计 `rescue.invoked`）：先处理未完成的迁移——停在 `prepare` 的直接丢弃（可见内容没变）；
+停在 `commit` 的按清单撤销已做的部分，`VERSION` 不变（目标等于当前 `VERSION` 时到此为止）。再校验从当前 `VERSION` 到目标的每一级都有已提交的清单、
+清单路径合法、被移走的每个文件在备份里是普通文件且 sha256 相符，任何一项不符都不改任何东西（`restore_refused`）；然后从高到低逐级：journal 记 `undo` →
+迁移新建的文件与被替换后的新文件移到 `kernel/migrations/undone/<to>-<UTC 时间>/` → 原文件从备份 `rename` 回原位 → 删除提交新建且已空的目录 → 原子写 `VERSION = from` → 删除 `backup/<from>/`。
 中断后重跑同一命令即可完成：journal 记着进度与 `undone` 目录，每个 `rename` 在源不存在时跳过。
 
 **现状（T03-2）**：[`volume.rs`](../../../crates/andromeda-runtime/src/volume.rs) 按上文实现，[`tests/volume.rs`](../../../crates/andromeda-runtime/tests/volume.rs) 覆盖：
 首次初始化与中途崩溃后继续、`VERSION` 的各种非法写法、F07-A9（卷较新时拒绝且所有文件的内容、权限与 mtime 不变）、F07-A10（`prepare` 失败后
 `kernel/migrations/` 以外逐字节不变，下次从空的 `work/` 重做）、两级迁移的结果、备份与清单、提交中每一个 `rename` 之前崩溃后重启结果都与不中断相同、
-`VERSION` 写后崩溃、迁移试图暂存或移走审计记录、`VERSION`、journal、`..`、绝对路径与符号链接均被拒绝、原位是符号链接时不跟随、空间预检、
-撤销的完整往返（撤销后卷与迁移前逐字节相同，再启动会重新迁移）、撤销的各种拒绝（篡改的备份、越界的清单或 journal 路径、缺一级备份、迁移未完成）、
-撤销中每一个 `rename` 之前崩溃后重跑、7 天保留期。崩溃点由 `Faults`（`crash_after_renames`、`crash_after_version`）注入，§7 的 M1–M4 由此覆盖；
-`fault-injection` 特性下的子进程 `abort()` 版本随 T03-12。与设计稿的差异：设计稿让每级迁移自己提供幂等的 `commit`，现改为框架统一提交，
+`VERSION` 写后崩溃、准备中崩溃（暂存之后、写第一份清单的临时文件时）、迁移试图暂存或移走审计记录、`VERSION`、journal、`kernel/` 以外的路径、`..`、绝对路径与符号链接均被拒绝、
+准备、提交、撤销三个阶段父目录是符号链接时都拒绝且链接指向的目录不变、原位是符号链接时不跟随、准备之后被改过的文件不被替换、空间预检、
+旧版本在提交到一半的卷上拒绝启动且 `restore-backup` 把半个提交撤销到逐字节相同、撤销的完整往返（撤销后卷与迁移前逐字节相同，含提交新建的目录，再启动会重新迁移）、
+撤销的各种拒绝（篡改的备份、越界的清单或 journal 路径、缺一级备份）、撤销中每一个 `rename` 之前崩溃后重跑、7 天保留期与残留清理，以及 journal、清单与 `volume.migrated` 数据的 golden。
+崩溃点由 `Faults`（`crash_after_renames`、`crash_after_version`、`crash_in_prepare`、`crash_writing_manifest`）注入，§7 的 M1–M4 由此覆盖；它们与 `ensure_volume_with` 目前在生产 API 里，
+移到 `fault-injection` 特性之后、以及子进程 `abort()` 版本随 T03-12。与设计稿的差异：设计稿让每级迁移自己提供幂等的 `commit`，现改为框架统一提交，
 理由是清单（F07 §5.2）必须与实际移动的文件一致、受保护路径只能在一处强制，而且由各迁移手写的 `commit` 很难对每个崩溃点都幂等；`MigrationStats` 因此不再需要。
 接入 T04 启动第 4、6、14 步随 T04-4，`rescue restore-backup` 的命令行随 T10。
 
