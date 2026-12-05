@@ -66,6 +66,44 @@ pub const VOLUME_PREFIXES: &[&str] = &[
 /// that cannot be waived, and it keeps the posture from claiming
 /// `PersonalDataHidden` (T07 §4.3.5, §4.5).
 pub const NOT_UTF8_RULE: &str = "M0 mount point is not UTF-8";
+/// At or under a path the deployment configuration declares personal (M1).
+pub const DECLARED_RULE: &str = "M1 declared personal";
+/// A folder shared from a host (M2).
+pub const SHARED_FS_RULE: &str = "M2 shared folder filesystem";
+/// A bind out of a host user's home directory (M3).
+pub const HOME_BIND_RULE: &str = "M3 host home directory bind";
+/// System plumbing (M4).
+pub const SYSTEM_RULE: &str = "M4 system mount";
+/// `ANDROMEDA_HOME` or the workspace (M5).
+pub const OURS_RULE: &str = "M5 Andromeda volume";
+/// A bind whose source is not a container volume (M6).
+pub const UNKNOWN_BIND_RULE: &str = "M6 bind of unknown origin";
+/// Anything else: reported, nothing concluded (M7).
+pub const OTHER_RULE: &str = "M7 other";
+
+/// Every rule [`classify_one`] can return, in evaluation order.
+pub const RULES: &[&str] = &[
+    NOT_UTF8_RULE,
+    DECLARED_RULE,
+    SHARED_FS_RULE,
+    HOME_BIND_RULE,
+    SYSTEM_RULE,
+    OURS_RULE,
+    UNKNOWN_BIND_RULE,
+    OTHER_RULE,
+];
+
+/// The personal-data rules a Ring 1 `not_personal` entry may waive: the
+/// detected ones. An allow list, so any other rule, M0, M1 and the macOS
+/// guest's future `host_declared` (T07 §4.11) included, cannot be waived.
+pub const WAIVABLE_RULES: &[&str] = &[SHARED_FS_RULE, HOME_BIND_RULE, UNKNOWN_BIND_RULE];
+
+/// Whether a Ring 1 `not_personal` entry may waive a personal mount found
+/// by `rule`.
+#[must_use]
+pub fn waivable(rule: &str) -> bool {
+    WAIVABLE_RULES.contains(&rule)
+}
 
 /// Whether `finding` is a mount that cannot be hidden by its reported path.
 #[must_use]
@@ -115,23 +153,19 @@ pub fn classify_one(
         );
     }
     if ctx.declared_personal.iter().any(|d| point.starts_with(d)) {
-        return (
-            MountClass::Personal,
-            "M1 declared personal",
-            Some(Reliability::High),
-        );
+        return (MountClass::Personal, DECLARED_RULE, Some(Reliability::High));
     }
     if SHARED_FS.contains(&entry.fstype.as_str()) {
         return (
             MountClass::Personal,
-            "M2 shared folder filesystem",
+            SHARED_FS_RULE,
             Some(Reliability::High),
         );
     }
     if host_home(&entry.root) {
         return (
             MountClass::Personal,
-            "M3 host home directory bind",
+            HOME_BIND_RULE,
             Some(Reliability::High),
         );
     }
@@ -139,27 +173,19 @@ pub fn classify_one(
         || SYSTEM_FS.contains(&entry.fstype.as_str())
         || RUNTIME_BINDS.iter().any(|p| point.starts_with(p))
     {
-        return (
-            MountClass::System,
-            "M4 system mount",
-            Some(Reliability::High),
-        );
+        return (MountClass::System, SYSTEM_RULE, Some(Reliability::High));
     }
     if ctx.ours.iter().any(|o| point == o) {
-        return (
-            MountClass::Ours,
-            "M5 Andromeda volume",
-            Some(Reliability::High),
-        );
+        return (MountClass::Ours, OURS_RULE, Some(Reliability::High));
     }
     if entry.root != "/" && !VOLUME_PREFIXES.iter().any(|p| entry.root.starts_with(p)) {
         return (
             MountClass::Personal,
-            "M6 bind of unknown origin",
+            UNKNOWN_BIND_RULE,
             Some(Reliability::Medium),
         );
     }
-    (MountClass::Other, "M7 other", None)
+    (MountClass::Other, OTHER_RULE, None)
 }
 
 /// Classify a parsed mount table. A mount point that is not UTF-8 is
@@ -217,18 +243,15 @@ pub fn mounts(
 }
 
 /// The posture's `personal_mounts`: every mount classified as personal,
-/// minus detected ones (M2, M3, M6) under a Ring 1 `not_personal` entry.
-/// Declared mounts (M1) and mount points that are not UTF-8 (M0) cannot be
-/// waived. Sorted and deduplicated.
+/// minus the waivable ones (see [`waivable`]) under a Ring 1
+/// `not_personal` entry. Sorted and deduplicated.
 #[must_use]
 pub fn personal_mounts(findings: &[MountFinding], not_personal: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = findings
         .iter()
         .filter(|f| f.class == MountClass::Personal)
         .filter(|f| {
-            f.rule.starts_with("M1")
-                || unhideable(f)
-                || !not_personal.iter().any(|w| f.mount_point.starts_with(w))
+            !waivable(&f.rule) || !not_personal.iter().any(|w| f.mount_point.starts_with(w))
         })
         .map(|f| f.mount_point.clone())
         .collect();

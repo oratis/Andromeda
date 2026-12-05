@@ -1,12 +1,17 @@
-//! Mount classification M1–M7 and personal mounts (T07 §4.3.5).
+//! Mount classification M0–M7 and personal mounts (T07 §4.3.5).
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use andromeda_env::linux::mountinfo::{self, MountEntry};
-use andromeda_env::linux::mounts::{MountContext, classify, classify_one, mounts, personal_mounts};
-use andromeda_env::report::{MountClass, Reliability};
+use andromeda_env::linux::mounts::{
+    DECLARED_RULE, HOME_BIND_RULE, MountContext, NOT_UTF8_RULE, OTHER_RULE, OURS_RULE, RULES,
+    SHARED_FS_RULE, SYSTEM_RULE, UNKNOWN_BIND_RULE, WAIVABLE_RULES, classify, classify_one, mounts,
+    personal_mounts, waivable,
+};
+use andromeda_env::report::{MountClass, MountFinding, Reliability};
 use support::Tree;
 
 fn entry(point: &str, root: &str, fstype: &str) -> MountEntry {
@@ -33,152 +38,159 @@ fn ctx(declared: &[&str]) -> MountContext {
     }
 }
 
-/// `(mount point, root, fstype, class, rule, reliability)`.
-type Case = (
-    &'static str,
-    &'static str,
-    &'static str,
-    MountClass,
-    &'static str,
-    Option<Reliability>,
-);
+fn paths(list: &[&str]) -> Vec<PathBuf> {
+    list.iter().map(PathBuf::from).collect()
+}
+
+/// `(mount point, root, fstype, rule)`; the class and reliability follow
+/// from the rule.
+type Case = (&'static str, &'static str, &'static str, &'static str);
 
 const CASES: &[Case] = &[
-    (
-        "/srv/photos/2024",
-        "/",
-        "ext4",
-        MountClass::Personal,
-        "M1",
-        Some(Reliability::High),
-    ),
-    (
-        "/mnt/host/Projects",
-        "/",
-        "virtiofs",
-        MountClass::Personal,
-        "M2",
-        Some(Reliability::High),
-    ),
-    (
-        "/code",
-        "/",
-        "fuse.grpcfuse",
-        MountClass::Personal,
-        "M2",
-        Some(Reliability::High),
-    ),
-    (
-        "/workspace",
-        "/home/alice/code",
-        "ext4",
-        MountClass::Personal,
-        "M3",
-        Some(Reliability::High),
-    ),
-    (
-        "/data",
-        "/Users/bob/data",
-        "ext4",
-        MountClass::Personal,
-        "M3",
-        Some(Reliability::High),
-    ),
-    (
-        "/data",
-        "/mnt/c/Users/bob",
-        "9p",
-        MountClass::Personal,
-        "M2",
-        Some(Reliability::High),
-    ),
-    (
-        "/data",
-        "/mnt/c/Users/bob",
-        "ext4",
-        MountClass::Personal,
-        "M3",
-        Some(Reliability::High),
-    ),
-    (
-        "/",
-        "/",
-        "overlay",
-        MountClass::System,
-        "M4",
-        Some(Reliability::High),
-    ),
-    (
-        "/dev/shm",
-        "/",
-        "tmpfs",
-        MountClass::System,
-        "M4",
-        Some(Reliability::High),
-    ),
+    ("/srv/photos/2024", "/", "ext4", DECLARED_RULE),
+    ("/mnt/host/Projects", "/", "virtiofs", SHARED_FS_RULE),
+    ("/code", "/", "fuse.grpcfuse", SHARED_FS_RULE),
+    ("/workspace", "/home/alice/code", "ext4", HOME_BIND_RULE),
+    ("/data", "/Users/bob/data", "ext4", HOME_BIND_RULE),
+    ("/data", "/mnt/c/Users/bob", "9p", SHARED_FS_RULE),
+    ("/data", "/mnt/c/Users/bob", "ext4", HOME_BIND_RULE),
+    ("/", "/", "overlay", SYSTEM_RULE),
+    ("/dev/shm", "/", "tmpfs", SYSTEM_RULE),
     (
         "/etc/hosts",
         "/var/lib/docker/containers/abc/hosts",
         "ext4",
-        MountClass::System,
-        "M4",
-        Some(Reliability::High),
+        SYSTEM_RULE,
     ),
-    (
-        "/run/secrets/token",
-        "/x",
-        "ext4",
-        MountClass::System,
-        "M4",
-        Some(Reliability::High),
-    ),
+    ("/run/secrets/token", "/x", "ext4", SYSTEM_RULE),
     (
         "/workspace",
         "/var/lib/docker/volumes/ws/_data",
         "ext4",
-        MountClass::Ours,
-        "M5",
-        Some(Reliability::High),
+        OURS_RULE,
     ),
-    (
-        "/var/lib/andromeda",
-        "/",
-        "ext4",
-        MountClass::Ours,
-        "M5",
-        Some(Reliability::High),
-    ),
-    (
-        "/data",
-        "/srv/data",
-        "ext4",
-        MountClass::Personal,
-        "M6",
-        Some(Reliability::Medium),
-    ),
+    ("/var/lib/andromeda", "/", "ext4", OURS_RULE),
+    ("/data", "/srv/data", "ext4", UNKNOWN_BIND_RULE),
     (
         "/cache",
         "/var/lib/docker/volumes/cache/_data",
         "ext4",
-        MountClass::Other,
-        "M7",
-        None,
+        OTHER_RULE,
     ),
-    ("/pvc", "/", "ext4", MountClass::Other, "M7", None),
+    ("/pvc", "/", "ext4", OTHER_RULE),
 ];
+
+fn expected(rule: &str) -> (MountClass, Option<Reliability>) {
+    match rule {
+        DECLARED_RULE | SHARED_FS_RULE | HOME_BIND_RULE => {
+            (MountClass::Personal, Some(Reliability::High))
+        }
+        NOT_UTF8_RULE | UNKNOWN_BIND_RULE => (MountClass::Personal, Some(Reliability::Medium)),
+        SYSTEM_RULE => (MountClass::System, Some(Reliability::High)),
+        OURS_RULE => (MountClass::Ours, Some(Reliability::High)),
+        OTHER_RULE => (MountClass::Other, None),
+        other => panic!("unknown rule {other}"),
+    }
+}
 
 #[test]
 fn each_rule_matches_its_case() {
     let c = ctx(&["/srv/photos"]);
-    for &(point, root, fstype, class, rule, reliability) in CASES {
+    for &(point, root, fstype, rule) in CASES {
         let e = entry(point, root, fstype);
-        let (got_class, got_rule, got_rel) = classify_one(&e, &c);
-        assert_eq!(
-            (got_class, &got_rule[..2], got_rel),
-            (class, rule, reliability),
-            "{e:?}"
-        );
+        let (class, reliability) = expected(rule);
+        assert_eq!(classify_one(&e, &c), (class, rule, reliability), "{e:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_rule_is_listed_and_reachable() {
+    use std::os::unix::ffi::OsStringExt;
+    let c = ctx(&["/srv/photos"]);
+    let mut reached: BTreeSet<&str> = CASES
+        .iter()
+        .map(|&(point, root, fstype, _)| classify_one(&entry(point, root, fstype), &c).1)
+        .collect();
+    let mut odd = entry("/", "/", "tmpfs");
+    odd.mount_point = std::ffi::OsString::from_vec(b"/media/caf\xe9".to_vec()).into();
+    reached.insert(classify_one(&odd, &c).1);
+    assert_eq!(reached, RULES.iter().copied().collect::<BTreeSet<_>>());
+    assert_eq!(RULES.len(), reached.len(), "RULES has a duplicate");
+}
+
+#[test]
+fn only_detected_rules_can_be_waived() {
+    assert_eq!(
+        WAIVABLE_RULES,
+        [SHARED_FS_RULE, HOME_BIND_RULE, UNKNOWN_BIND_RULE]
+    );
+    for rule in RULES {
+        assert_eq!(waivable(rule), WAIVABLE_RULES.contains(rule), "{rule}");
+    }
+    // An allow list: the macOS guest's host_declared (T07 §4.11) and any
+    // rule not listed stay, even though they do not start with "M1".
+    for rule in [
+        NOT_UTF8_RULE,
+        DECLARED_RULE,
+        "host_declared",
+        "M1",
+        "M6",
+        "",
+    ] {
+        assert!(!waivable(rule), "{rule}");
+    }
+    let finding = |point: &str, rule: &str| MountFinding {
+        mount_point: point.into(),
+        fstype: "virtiofs".into(),
+        root: "/".into(),
+        class: MountClass::Personal,
+        rule: rule.into(),
+        reliability: Some(Reliability::High),
+    };
+    let findings = [
+        finding("/mnt/host/Projects", "host_declared"),
+        finding("/mnt/host/Music", SHARED_FS_RULE),
+    ];
+    assert_eq!(
+        personal_mounts(&findings, &paths(&["/mnt/host"])),
+        [PathBuf::from("/mnt/host/Projects")]
+    );
+}
+
+#[test]
+fn golden_rules_are_ones_the_classifier_returns() {
+    fn rules<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, v) in map {
+                    match (key.as_str(), v) {
+                        ("rule", serde_json::Value::String(s)) => out.push(s),
+                        _ => rules(v, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| rules(v, out)),
+            _ => {}
+        }
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let mut seen = 0;
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut found = Vec::new();
+        rules(&value, &mut found);
+        for rule in found {
+            assert!(RULES.contains(&rule), "{}: {rule}", path.display());
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "no rule in {}", dir.display());
 }
 
 #[test]
@@ -253,7 +265,7 @@ fn an_unreadable_mount_table_is_unknown_not_empty() {
 #[test]
 fn a_mount_point_that_is_not_utf8_is_known_personal_and_noted() {
     use andromeda_env::linux::boundary::{BoundaryContext, signals};
-    use andromeda_env::linux::mounts::{NOT_UTF8_RULE, unhideable};
+    use andromeda_env::linux::mounts::unhideable;
     // A removable disk labelled in Latin-1: the kernel does not escape it.
     let tree = Tree::new().bytes(
         "/proc/self/mountinfo",

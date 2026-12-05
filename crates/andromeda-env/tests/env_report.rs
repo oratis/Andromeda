@@ -23,7 +23,7 @@ fn the_report_round_trips_the_golden() {
 /// `report_digest` goes into the audit log, so its value is locked.
 #[test]
 fn the_digest_covers_every_fact_but_the_collection_time() {
-    let expected = "07d97351186257b1625ba7a0bb9ac336ef07ee28d7d15bc187ed51b01a1699f2";
+    let expected = "a8f19dec353d6e624f635d561f7729cde4e07daa7737b6a3f95fcb31cd76110a";
     assert_eq!(digest(golden()), expected);
 
     // Sets are canonical: the order features arrive in does not matter.
