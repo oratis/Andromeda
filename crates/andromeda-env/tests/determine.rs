@@ -13,7 +13,8 @@ use andromeda_env::hostfs::FixtureSys;
 use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
-    EnvReport, IdentityFinding, MountClass, MountFinding, Platform, Reliability,
+    EnvReport, IdentityFinding, KernelFinding, LimitSource, MountClass, MountFinding, OsInfo,
+    Platform, Reliability, UsernsFinding,
 };
 use andromeda_env::{EnvProbe, LinuxProbe, ProbeContext, determine};
 use chrono::{DateTime, Utc};
@@ -560,14 +561,17 @@ fn an_unknown_mount_table_is_personal_and_not_hidden() {
         }
     }
 
-    // Collected: an unreadable mountinfo gives exactly this.
+    // Collected: an unreadable mountinfo gives exactly this. Without it
+    // the cgroup cannot be located either, so the limits are unknown too.
     let report = collect_on(&container(None), Some(950));
     assert_eq!(report.mounts, None);
     let d = determine(&report, &PostureConfig::default(), now());
     assert_eq!(d.posture.kind, PostureKind::Personal);
     assert_eq!(d.explain.kind_reasons, ["mounts_unknown"]);
-    assert_eq!(d.posture.degraded.len(), 1);
-    assert_eq!(d.posture.degraded[0].code, "personal_data_unhidden");
+    assert_eq!(
+        codes(&report, &PostureConfig::default()),
+        ["personal_data_unhidden", "resources_below_minimum"]
+    );
 
     // An empty table, by contrast, is the claim "no personal data".
     let mut empty = capable();
@@ -578,4 +582,179 @@ fn an_unknown_mount_table_is_personal_and_not_hidden() {
             .kind,
         PostureKind::Disposable
     );
+}
+
+#[test]
+fn unknown_limits_are_flagged() {
+    let message = |report: &EnvReport| {
+        determine(report, &PostureConfig::default(), now())
+            .posture
+            .degraded
+            .into_iter()
+            .find(|r| r.code == "resources_below_minimum")
+            .map(|r| r.message)
+    };
+    assert_eq!(message(&capable()), None);
+    let mut report = capable();
+    report.resources.memory_limit_bytes = None;
+    report.resources.memory_source = LimitSource::Unknown;
+    assert!(
+        message(&report)
+            .unwrap()
+            .ends_with("(the memory limit is unknown)")
+    );
+    report.resources.cpu_limit_millis = None;
+    assert!(
+        message(&report)
+            .unwrap()
+            .ends_with("(the CPU and memory limits are unknown)")
+    );
+    // Known and below: no detail.
+    let mut small = capable();
+    small.resources.cpu_limit_millis = Some(1500);
+    assert_eq!(
+        message(&small).unwrap(),
+        "Fewer than 2 CPUs or less than 5.5 GiB of memory, or a limit is unknown"
+    );
+
+    // Collected: a cgroup v1 container whose memory controller has no mount
+    // has an unknown memory limit, not the host's 16 GiB.
+    let tree =
+        container(Some(CONTAINER_MOUNTS)).file("/proc/self/cgroup", "4:memory:/docker/abc\n");
+    let report = collect_on(&tree, Some(950));
+    assert_eq!(report.resources.memory_limit_bytes, None);
+    assert_eq!(report.resources.memory_total_bytes, Some(16 << 30));
+    assert!(
+        message(&report)
+            .unwrap()
+            .ends_with("(the memory limit is unknown)")
+    );
+}
+
+/// Kernel facts at every extreme, for the lock test.
+fn kernel_variants() -> Vec<KernelFinding> {
+    let none = KernelFinding {
+        landlock_abi: None,
+        seccomp_mode: None,
+        seccomp_filters: None,
+        no_new_privs: None,
+        yama_ptrace_scope: None,
+        userns: UsernsFinding {
+            max_user_namespaces: None,
+            unprivileged_userns_clone: None,
+            apparmor_restrict: None,
+        },
+        kvm_present: None,
+    };
+    let mut out = vec![none.clone()];
+    for abi in 0..=7 {
+        for seccomp in [0, 1, 2] {
+            for flag in [false, true] {
+                out.push(KernelFinding {
+                    landlock_abi: Some(abi),
+                    seccomp_mode: Some(seccomp),
+                    seccomp_filters: Some(u32::from(seccomp)),
+                    no_new_privs: Some(flag),
+                    yama_ptrace_scope: Some(abi % 4),
+                    userns: UsernsFinding {
+                        max_user_namespaces: Some(if flag { 0 } else { 63359 }),
+                        unprivileged_userns_clone: Some(flag),
+                        apparmor_restrict: Some(!flag),
+                    },
+                    kvm_present: Some(flag),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn kernel_facts_never_change_the_posture() {
+    // T07 §4.3.3: sandbox features come only from the helper. An inferred
+    // Landlock ABI never yields Landlock, and seccomp_mode = 0 neither
+    // yields nor denies Seccomp: no kernel fact changes the posture.
+    let bases: [fn(&mut EnvReport); 4] = [
+        |_| {},
+        |r| r.sandbox = None,
+        |r| {
+            r.sandbox.as_mut().unwrap().features.retain(|f| {
+                !matches!(f, SandboxFeature::Landlock { .. } | SandboxFeature::Seccomp)
+            });
+        },
+        |r| r.boundary.detected = MachineBoundary::Unknown,
+    ];
+    for (i, base) in bases.iter().enumerate() {
+        let mut report = capable();
+        base(&mut report);
+        let expected = determine(&report, &PostureConfig::default(), now());
+        for kernel in kernel_variants() {
+            report.kernel = kernel;
+            report.os = OsInfo {
+                kernel_release: Some("7.0.0".into()),
+                arch: "aarch64".into(),
+                distro: None,
+                pid1_comm: Some("systemd".into()),
+            };
+            let d = determine(&report, &PostureConfig::default(), now());
+            assert_eq!(d, expected, "base {i}: {:?}", report.kernel);
+            assert_eq!(
+                d.posture.digest().unwrap(),
+                expected.posture.digest().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn collect_never_opens_serials_or_machine_ids() {
+    // T07 §4.12, §6: the whole collector, not only the boundary probe.
+    let mut tree = container(Some(CONTAINER_MOUNTS))
+        .file("/etc/os-release", "PRETTY_NAME=\"Debian\"\n")
+        .file("/proc/self/status", "Uid:\t950\t950\t950\t950\n");
+    for path in [
+        "/sys/class/dmi/id/product_serial",
+        "/sys/class/dmi/id/product_uuid",
+        "/sys/class/dmi/id/board_serial",
+        "/sys/class/dmi/id/chassis_serial",
+        "/etc/machine-id",
+        "/var/lib/dbus/machine-id",
+        "/etc/hostname",
+        "/proc/sys/kernel/hostname",
+    ] {
+        tree = tree.file(path, "secret\n");
+    }
+    let fs = tree.fs();
+    let sys = FixtureSys::default();
+    let ctx = ProbeContext {
+        fs: &fs,
+        sys: &sys,
+        sandbox: None,
+        harness_attestation: None,
+        egress_proxy_running: false,
+        host_channel_vsock: true,
+        deploy: &DeployPosture::default(),
+        identity: IdentityFinding {
+            kernel_uid: None,
+            harness_uid: None,
+            tool_uid: None,
+        },
+        ours: Vec::new(),
+        arch: "x86_64",
+        now: now(),
+    };
+    let _ = LinuxProbe.collect(&ctx);
+    let touched = fs.touched();
+    assert!(touched.iter().any(|p| p.ends_with("os-release")));
+    for path in &touched {
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            !name.ends_with("_serial")
+                && !name.ends_with("_uuid")
+                && !name.contains("machine-id")
+                && name != "hostname",
+            "{}",
+            path.display()
+        );
+    }
 }

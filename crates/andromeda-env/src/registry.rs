@@ -67,7 +67,7 @@ pub const REGISTRY: &[(&str, Severity, &str)] = &[
     (
         "resources_below_minimum",
         Severity::Resource,
-        "Fewer than 2 CPUs or less than 5.5 GiB of memory",
+        "Fewer than 2 CPUs or less than 5.5 GiB of memory, or a limit is unknown",
     ),
     (
         "sandbox_selftest_failed",
