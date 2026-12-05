@@ -31,7 +31,7 @@ sha2.workspace = true
 # Safe signal handling for `gate`: SIGTERM/SIGINT/SIGHUP must end the hook with
 # exit code 2, because LISA counts a signal-killed hook as "allow" (T11 F2,
 # §4.5.3). Builds on signal-hook-registry, already in the lockfile via tokio.
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 # The control-interface client (`src/client/`) speaks HTTP/1.1 to andromedad
 # over its UNIX socket (and, for v0.1 `task --connect`, over loopback TCP)
