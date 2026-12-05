@@ -377,6 +377,7 @@ gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 
 
 - `POST /v2/sessions` 按 `client_ref`（T03 §4.8 已有字段）幂等：已存在且仍打开 → 200 返回该会话；信封过期时为同一 `SessionId` 重签（污点保留）。
 - `POST /v2/sessions/claim`（harness）：`{"match":{"tool":"<名>","input_digest":"<hex>"}}` 或 `{"match":{"exec":{"argv":[…],"cwd":"…"}},"lisa_session_hint":"…"}`
+  （T11-9 评审后补充：可选 `"session":"<SessionId>"`，给出时只在该会话内认领；响应另带已授权的 `action`，见 §12 第 17 条）
   → `{"session":"…","call":"…"|null,"client_ref":"…"}`；只认领 120 s 内放行、未认领、未执行的调用，单次有效；argv 相同而 cwd 不同时返回 `call: null`；没有则 404。
 - outcomes 支持以 `{"match":{"tool":…,"input_digest":…}}` 代替 `call`，匹配最近一次放行且未上报的调用（Post 钩子拿不到 Pre 生成的 `call`）。taint 的去重 T03 已有。
 
@@ -451,7 +452,7 @@ T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列�
 | 一次性提示（`lisa_prompt`） | Pre/Post | `ANDROMEDA_SESSION`（调度器预建） | `heartbeat` | `taint-untracked:prompt` | 调度器在进程退出后关闭 |
 | 心跳（`lisa_heartbeat`） | 无（F3） | `ANDROMEDA_SESSION` | `heartbeat` | `taint-untracked:heartbeat` | 同上 |
 | 子代理（`task` 工具） | 无 | 垫片兜底：`client_ref = lisa:<LISA_SESSION_ID>:subagent`，父会话 = `client_ref = lisa:<LISA_SESSION_ID>` 的会话 | `subagent{parent}` | `taint-untracked:subagent` | 随父会话 |
-| 任务引擎（`serve --web` 内） | 无 | 同子代理兜底（归属近似） | `subagent{parent}`；找不到父会话时 `heartbeat`（`client_ref = lisa:unattributed:<lisa 服务启动号>`） | 同上 | — |
+| 任务引擎（`serve --web` 内） | 无 | 同子代理兜底（归属近似） | `subagent{parent}`；找不到父会话时 `heartbeat`（`client_ref = lisa:unattributed:<调用垫片的 LISA 进程号（PPID）>`） | 同上 | — |
 | 通道（M2，`serve --channels <name>`） | 无 | 每个通道服务一个，`ANDROMEDA_SESSION` | `channel{name}` | `channel` | 服务停止时 |
 
 规则：**只在能看到全部污点来源的表面（Web 对话，Warden 每轮都在，F8）才信任“无污点”**；其余表面一律创建时即带污点。
@@ -486,8 +487,9 @@ argv == ["--version"]           → 打印 "bubblewrap 0.11.0 (andromeda-lisa-sh
      （LISA 超时后 2 s 发 SIGKILL，src/capabilities/local.ts:99-104；T06 须在客户端断开时终止进程组）
 ```
 
-**程序垫片** `git`、`gh`、`npm`、`npx`、`pnpm`、`yarn`（承接 F11，纵深防御）：cwd 在 LISA_HOME 内（`src/soul/git.ts`、`src/kb/git.ts` 的自有仓库）或 argv 为 `["--version"]`
-→ `exec` 真实的 `/usr/bin/<名>`；其余 → 与 `bwrap` 垫片第 3 步的 404 分支相同（自授权，以 `agent` 身份经执行器）。
+**程序垫片** `git`、`gh`、`npm`、`npx`、`pnpm`、`yarn`（承接 F11，纵深防御）：`git` 且 cwd 在 `$LISA_HOME/soul` 或 `$LISA_HOME/kb` 内（`src/soul/git.ts`、`src/kb/git.ts` 的自有仓库）
+→ `exec` 真实的 `/usr/bin/git`；argv 为 `["--version"]` → 在 `/` 下 `exec` 真实程序（不读任何项目配置）；cwd 在 `LISA_HOME` 内的其余情况（含任务引擎的 `task-workspaces/`）→ 退出 126；
+其余 → 与 `bwrap` 垫片第 3 步的 404 分支相同（自授权，以 `agent` 身份经执行器）。程序垫片**从不认领**：它们只在没有钩子的表面运行，能认领到的调用必定属于别人。
 这些调用只可能来自 gate 看不到的表面，并且已经过 Warden（exec 未沙箱 → 询问；autonomy 来源 → 拒绝，`src/warden/policy.ts:158-170,249-257`）。
 
 现状（T11-9，[`crates/andromeda-cli/src/shim/`](../../../crates/andromeda-cli/src/shim/mod.rs)）：
@@ -508,7 +510,17 @@ argv == ["--version"]           → 打印 "bubblewrap 0.11.0 (andromeda-lisa-sh
 - 直通（`grep` 的 F10 形态、`LISA_HOME` 内的程序垫片与 `--version`）在 `PATH` 上找真实程序时跳过垫片目录与任何内容含 ` lisa-shim ` 的脚本，
   并去掉清单 `S` 的变量（按名称：`LISA_*`、`ANTHROPIC_*`、`OPENAI_*`、`GEMINI_*`、`GOOGLE_*`、`ANDROMEDA_*` 前缀，`_API_KEY`、`_AUTH_TOKEN`、`_TOKEN`、`_BASE_URL`、
   `_PROXY` 后缀，含 `SECRET`，以及 `TAKO_KEY`、`OLLAMA_HOST`；比 T05 `LisaModelEnv` 的键集合更宽）后 `exec`（安全接口 `CommandExt::exec`）。
+- 认领（T11-9 评审后）：只有 `bwrap` 路径认领。设置了 `ANDROMEDA_SESSION` 时请求带 `"session"`，响应必须是该会话；否则响应的 `client_ref` 必须等于
+  `lisa:<LISA_SESSION_ID>`；两者都无从核对时按 404 处理。不属于本会话的认领一律当作没有，别的会话的授权与它干净的污点状态都借不到。
+- 兜底会话：父会话按 gate 的同一逻辑打开（`hook::resolve_session`：表面、来源与初始污点）；兜底会话本身每次打开都写 `taint-untracked:subagent` 或
+  `taint-untracked:unattributed`（`hook::open_session`，返回的会话已带该来源时才跳过），不只在 201 时——写污点失败或在两次请求之间被杀，下一次运行照样补上。
+- 自授权的描述：`bwrap` 路径工具名为 `bash`、摘要 `<前缀>bash: <命令>`、摘要对象 `{"command"}`；程序垫片工具名为真实程序名、摘要 `<前缀><程序>: <按 shell 规则加引号的 argv>`、
+  摘要对象 `{"argv"}`，不同的 argv 不会得到同一摘要。`stdin` 恒为 `"none"`：读标准输入的命令只会读到 EOF。
+- 直通找真实程序时跳过内容含 ` lisa-shim ` 的脚本（先看大小，小于 4 KiB 才读），不再按 `andromeda` 二进制所在目录排除；`grep` 在 `--chdir` 指定的目录下运行；
+  清单 `S` 另含以 `AUTHTOKEN` 结尾的名字（如 `NGROK_AUTHTOKEN`，对应 §4.8.4 的 `auth_?token$`）。
 - 退出码：内核拒绝、守护进程不可达、参数不认识一律 126；流在 `exit` 事件之前断开为 125（结果未知）；被信号终止的命令为 128 + 信号编号。
+  评审后补充：`exit_code` 不在 0–255 内记 125；信号按本机编号映射（含 SIGSYS、SIGBUS、SIGILL、SIGFPE、SIGUSR1/2）；`spawn_failed` 把 `error` 的码、步骤与说明写到 stderr；
+  收到 `truncated` 事件或 `exit.truncated` 为真时在 stderr 说明输出被截断；`/v2/exec` 被拒（例如 422 `action_mismatch`）时写出执行器的码与说明后以 126 退出。
   收到 SIGTERM、SIGINT、SIGHUP 时向 `/v2/exec/{id}/signal` 转发同名信号，等 2 秒后以 128 + n 退出（尚未拿到执行 ID 时立即退出，客户端断开后 T06 终止进程组）。
 
 #### 4.8.2 终态（L2、L9 落地后）
@@ -525,7 +537,7 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
 | 实际参数与已授权动作一致 | 是（认领按 argv+cwd 精确匹配，T06 复核） | 是 |
 | 每条命令有内核判定与审计 | 是；无钩子表面经自授权 | 是 |
 | 会话归属准确 | 有钩子表面准确；子代理、任务引擎近似（全局指针） | 准确 |
-| 原生 spawn 工具不以 `lisa` 运行 | 钩子表面拒绝；无钩子表面靠 Warden + 程序垫片，未垫片的程序（未安装）失败 | 是（禁用） |
+| 原生 spawn 工具不以 `lisa` 运行 | 钩子表面拒绝；无钩子表面靠 Warden + 程序垫片，未垫片的程序（未安装）失败。**残余风险**：垫片只经 `PATH` 起作用，以绝对路径派生（`/usr/bin/git`）就绕过；直通需要真实的 `git`、`grep` 已安装，所以“未安装即失败”对它们不成立。建议 T11-3 的预检与 `doctor` 确认垫片目录在 `lisa` 的 `PATH` 最前面 | 是（禁用） |
 | 文件工具 | 不经执行器（§4.9） | 不变；可在 L2 第二阶段委托 |
 | 钩子失败即拒绝 | SIGTERM、panic、不可达：是；SIGKILL/OOM：否 | 是 |
 | 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截 | L1 edition 下不可用 |
@@ -832,4 +844,5 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 14 | T05 | 网关令牌按 `sock_diag` 取得的对端 UID 绑定主体（LISA 的 `read /proc/self/environ` 可把令牌读进模型上下文，§4.9）；保留密钥名 `lisa_web_token`；§4.5.3 的待核实项已核：`@` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（F25） |
 | 15 | T01 §4.7 | `SessionOrigin::Task` 允许外部引用（如 `{task: Option<TaskId>, external: Option<String>}`），用于 LISA 任务与日程提示 |
 | 16 | 02 §6.4 | 上游改动编号定为：L8 模型请求带会话归属（T05 提出）、L9 钩子覆盖与失败即拒绝（含不用登录 shell）、L10 插件技能与 MCP 热更新；L1、L4 的验收条件并入 T13 的 LD1–LD3 |
+| 17 | T03 §4.8、T04（认领端点） | `POST /v2/sessions/claim` 接受可选 `"session"`（只在该会话内认领），响应带已授权的 `action`（垫片原样回传，不必重建；带自定义超时的 `bash` 调用因此不会 `action_mismatch`），并始终带 `client_ref` |
 | 17 | F04 §10 第 2 条 | 本文按“等到事项过期”实现 `gate pre`，不依赖 `cancel` 端点；若加 `cancel`，gate 在收到信号退出前尽力调用一次 |

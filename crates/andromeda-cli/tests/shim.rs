@@ -26,6 +26,12 @@ struct Daemon {
     /// NDJSON lines of the exec response; `"HANG"` keeps the stream open.
     exec: Vec<String>,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Status of a claim that is found (`claim` is `Some`).
+    claim_status: u16,
+    /// A non-200 status refuses `/v2/exec` with this status.
+    exec_status: u16,
+    /// How many `/taint` requests fail (503) before they succeed.
+    taint_failures: Arc<Mutex<u32>>,
 }
 
 struct Server {
@@ -80,7 +86,7 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
         .push((request.clone(), body.clone()));
     match request.as_str() {
         "POST /v2/sessions/claim" => match &daemon.claim {
-            Some(claim) => respond(&mut stream, 200, claim),
+            Some(claim) => respond(&mut stream, daemon.claim_status, claim),
             None => respond(
                 &mut stream,
                 404,
@@ -88,6 +94,11 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
             ),
         },
         "POST /v2/sessions" => respond(&mut stream, 201, &json!({"session": {"id": SESSION}})),
+        "POST /v2/exec" if daemon.exec_status != 200 => respond(
+            &mut stream,
+            daemon.exec_status,
+            &json!({"error": "action_mismatch", "message": "the action differs from the authorized one"}),
+        ),
         "POST /v2/exec" => {
             let _ = write!(
                 stream,
@@ -111,7 +122,19 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
         path if path.ends_with("/authorize") => {
             respond(&mut stream, 200, &complete(daemon.decision.clone(), &body));
         }
-        path if path.ends_with("/taint") => respond(&mut stream, 200, &json!({"tainted": true})),
+        path if path.ends_with("/taint") => {
+            let mut failures = daemon.taint_failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                respond(
+                    &mut stream,
+                    503,
+                    &json!({"error": "storage_unavailable", "message": "try again"}),
+                );
+            } else {
+                respond(&mut stream, 200, &json!({"tainted": true}));
+            }
+        }
         path if path.ends_with("/signal") => respond(&mut stream, 200, &json!({"delivered": true})),
         _ => respond(
             &mut stream,
@@ -183,6 +206,9 @@ fn daemon(claim: Option<Value>, exec: Vec<String>) -> Daemon {
         decision: json!({"effect": "allow", "risk": "auto", "reasons": [], "approval": null, "constraints": null, "audit_seq": 1}),
         exec,
         seen: Arc::default(),
+        claim_status: 200,
+        exec_status: 200,
+        taint_failures: Arc::default(),
     }
 }
 
@@ -329,13 +355,19 @@ fn a_subagent_command_gets_a_tainted_fallback_session() {
     assert_eq!(sessions[0].1["client_ref"], "lisa:s1");
     assert_eq!(sessions[1].1["client_ref"], "lisa:s1:subagent");
     assert_eq!(sessions[1].1["origin"]["origin"], "subagent");
-    let taint = seen
+    let taints: Vec<&Value> = seen
         .iter()
-        .find(|(line, _)| line.ends_with("/taint"))
-        .unwrap();
+        .filter(|(line, _)| line.ends_with("/taint"))
+        .map(|(_, body)| &body["sources"][0]["reference"])
+        .collect();
+    // The conversation's own session is opened as the gate opens it (no
+    // surface known: tainted), then the sub-agent session.
     assert_eq!(
-        taint.1["sources"][0]["reference"],
-        "taint-untracked:subagent"
+        taints,
+        [
+            &json!("taint-untracked:unknown"),
+            &json!("taint-untracked:subagent")
+        ]
     );
 }
 
@@ -439,61 +471,90 @@ fn a_stream_without_an_exit_event_is_an_unknown_outcome() {
         events,
     ));
     let (_dir, cwd) = workdir();
-    let output = bash(&server.path, &cwd, "ls", &[]);
+    let output = bash(&server.path, &cwd, "ls", &[("ANDROMEDA_SESSION", SESSION)]);
     assert_eq!(output.status.code(), Some(125), "{}", stderr(&output));
 }
 
 #[test]
-fn sigterm_is_forwarded_to_the_running_command() {
-    let mut events = finished(0);
-    events.truncate(2);
-    events.push("HANG".into());
-    let server = serve(daemon(
-        Some(json!({"session": SESSION, "call": CALL})),
-        events,
-    ));
-    let (_dir, cwd) = workdir();
-    let cwd_text = cwd.to_str().unwrap();
-    let child = shim(
-        &server.path,
-        "bwrap",
-        &["--chdir", cwd_text, "/bin/bash", "-lc", "sleep 100"],
-        &[],
-        &cwd,
-    )
-    .spawn()
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
+fn signals_are_forwarded_to_the_running_command() {
+    for (signal, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+        let mut events = finished(0);
+        events.truncate(2);
+        events.push("HANG".into());
+        let server = serve(daemon(
+            Some(json!({"session": SESSION, "call": CALL})),
+            events,
+        ));
+        let (_dir, cwd) = workdir();
+        let cwd_text = cwd.to_str().unwrap();
+        let child = shim(
+            &server.path,
+            "bwrap",
+            &["--chdir", cwd_text, "/bin/bash", "-lc", "sleep 100"],
+            &[("ANDROMEDA_SESSION", SESSION)],
+            &cwd,
+        )
+        .spawn()
         .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(143));
-    let seen = server.seen.lock().unwrap();
-    let signal = seen
-        .iter()
-        .find(|(line, _)| line.ends_with("/signal"))
-        .expect("signal forwarded");
-    assert_eq!(signal.0, format!("POST /v2/exec/{EXEC}/signal"));
-    assert_eq!(signal.1["signal"], "TERM");
+        // Wait until the stream is open: the exec ID is known by then.
+        let started = std::time::Instant::now();
+        while !server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _)| line == "POST /v2/exec")
+        {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        Command::new("kill")
+            .args([&format!("-{signal}"), &child.id().to_string()])
+            .status()
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "SIG{signal}");
+        let seen = server.seen.lock().unwrap();
+        let forwarded = seen
+            .iter()
+            .find(|(line, _)| line.ends_with("/signal"))
+            .expect("signal forwarded");
+        assert_eq!(forwarded.0, format!("POST /v2/exec/{EXEC}/signal"));
+        assert_eq!(forwarded.1["signal"], signal);
+    }
 }
 
 /// Writes a fake program that prints its environment.
 fn fake(dir: &Path, name: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     let path = dir.join(name);
-    std::fs::write(&path, "#!/bin/sh\necho ARGS:\"$*\"\nenv\n").unwrap();
+    std::fs::write(
+        &path,
+        "#!/bin/sh\necho ARGS:\"$*\"\necho CWD:\"$(pwd -P)\"\nenv\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// T11 §4.8.4: pass-throughs never carry model credentials.
 #[test]
+#[allow(clippy::too_many_lines)] // Every pass-through shares one PATH and fake programs.
 fn passthroughs_run_the_real_program_without_credentials() {
     let (_bin_dir, bin) = workdir();
     fake(&bin, "grep");
     fake(&bin, "git");
-    let path = format!("{}:/usr/bin:/bin", bin.display());
+    fake(&bin, "yarn");
+    // The shim scripts come first on PATH, as in the image: the real
+    // program is the first one that is not a shim script.
+    let (_shim_dir, shims) = workdir();
+    let installed = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+        .args(["lisa-shim", "--install"])
+        .arg(&shims)
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    let path = format!("{}:{}:/usr/bin:/bin", shims.display(), bin.display());
     let (_dir, cwd) = workdir();
     let env = [
         ("PATH", path.as_str()),
@@ -505,12 +566,14 @@ fn passthroughs_run_the_real_program_without_credentials() {
         ("HOME", "/home/lisa"),
     ];
     let socket = PathBuf::from("/nonexistent.sock");
+    let (_grep_dir, grep_dir) = workdir();
+    let grep_dir_text = grep_dir.to_str().unwrap().to_owned();
     let output = shim(
         &socket,
         "bwrap",
         &[
             "--chdir",
-            "/tmp",
+            &grep_dir_text,
             "grep",
             "-RnE",
             "--exclude-dir=node_modules",
@@ -530,22 +593,65 @@ fn passthroughs_run_the_real_program_without_credentials() {
         text.starts_with("ARGS:-RnE --exclude-dir=node_modules --exclude-dir=.git -e fn ."),
         "{text}"
     );
+    assert!(
+        text.contains(&format!("CWD:{grep_dir_text}\n")),
+        "grep runs where bwrap would have: {text}"
+    );
     for leaked in [TOKEN, "LISA_WEB_TOKEN", "OPENAI_BASE_URL", "HTTPS_PROXY"] {
         assert!(!text.contains(leaked), "{leaked} leaked: {text}");
     }
     assert!(text.contains("HOME=/home/lisa"));
 
-    // git inside LISA_HOME (LISA's own repositories) passes through scrubbed.
+    // git inside LISA's own repositories passes through scrubbed.
     let lisa_home = cwd.to_str().unwrap();
     let mut env_home = env.to_vec();
     env_home.push(("ANDROMEDA_TEST_LISA_HOME", lisa_home));
-    let output = shim(&socket, "git", &["commit", "-m", "soul"], &env_home, &cwd)
+    for repository in ["soul", "kb/notes"] {
+        let dir = cwd.join(repository);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = shim(&socket, "git", &["commit", "-m", "soul"], &env_home, &dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with("ARGS:commit -m soul"));
+        assert!(!text.contains(TOKEN));
+    }
+
+    // Adversarial (#134 review): anywhere else in LISA_HOME, and any other
+    // program even in soul/, is refused: the task engine could otherwise
+    // plant a package.json or a .git/config and run it unchecked.
+    let tasks = cwd.join("task-workspaces/1");
+    std::fs::create_dir_all(&tasks).unwrap();
+    for (program, dir) in [
+        ("git", tasks.as_path()),
+        ("git", cwd.as_path()),
+        ("npm", cwd.join("soul").as_path()),
+        ("yarn", tasks.as_path()),
+    ] {
+        let output = shim(&socket, program, &["install"], &env_home, dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(126),
+            "{program} in {}",
+            dir.display()
+        );
+        assert!(
+            stderr(&output).contains("inside LISA_HOME"),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    // Version probes run in `/`, where no project file is read.
+    let output = shim(&socket, "yarn", &["--version"], &env, &cwd)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("ARGS:commit -m soul"));
-    assert!(!text.contains(TOKEN));
+    assert!(text.starts_with("ARGS:--version\nCWD:/\n"), "{text}");
 }
 
 /// Outside `LISA_HOME` a program shim goes through the kernel and executor.
@@ -574,4 +680,240 @@ fn program_shims_elsewhere_go_through_the_executor() {
         json!(["clone", "https://example.com/x"])
     );
     assert_eq!(authorize.1["actions"][0]["cwd"], json!(cwd));
+    // The real program and the quoted argv, not `bash: <joined argv>`.
+    assert_eq!(authorize.1["tool"], "git");
+    assert_eq!(
+        authorize.1["summary"],
+        "[unhooked] git: git clone https://example.com/x"
+    );
+    assert!(
+        !seen.iter().any(|(line, _)| line.ends_with("/claim")),
+        "a program shim never claims"
+    );
+}
+
+/// Adversarial (#134 review): even when the daemon offers a claim, a
+/// program shim (an unhooked surface) does not take it.
+#[test]
+fn program_shims_never_take_a_claim() {
+    let claim = json!({"session": SESSION, "call": CALL, "client_ref": "lisa:s1"});
+    let server = serve(daemon(Some(claim), finished(0)));
+    let (_dir, cwd) = workdir();
+    let output = shim(
+        &server.path,
+        "npm",
+        &["install", "left pad"],
+        &[("LISA_SESSION_ID", "s1"), ("ANDROMEDA_SESSION", SESSION)],
+        &cwd,
+    )
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let seen = server.seen.lock().unwrap();
+    assert!(!seen.iter().any(|(line, _)| line.ends_with("/claim")));
+    let authorize = seen
+        .iter()
+        .find(|(line, _)| line.ends_with("/authorize"))
+        .unwrap();
+    assert_eq!(
+        authorize.1["summary"],
+        "[unhooked] npm: npm install 'left pad'"
+    );
+}
+
+/// Adversarial (#134 review): a claim answer that belongs to another
+/// session or conversation is treated as no claim. Its call is not run,
+/// and the command is authorized in this conversation's own session.
+#[test]
+fn a_claim_from_another_session_is_not_taken() {
+    const OTHER: &str = "1f1f1f1f-2222-4333-8444-555555555555";
+    for (claim, env) in [
+        (
+            json!({"session": OTHER, "call": CALL, "client_ref": "lisa:web-1"}),
+            vec![("ANDROMEDA_SESSION", SESSION)],
+        ),
+        (
+            json!({"session": OTHER, "call": CALL, "client_ref": "lisa:web-1"}),
+            vec![("LISA_SESSION_ID", "s1")],
+        ),
+        (
+            json!({"session": OTHER, "call": CALL, "client_ref": "lisa:web-1"}),
+            vec![],
+        ),
+    ] {
+        let server = serve(daemon(Some(claim.clone()), finished(0)));
+        let (_dir, cwd) = workdir();
+        let output = bash(&server.path, &cwd, "ls", &env);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{env:?}: {}",
+            stderr(&output)
+        );
+        let seen = server.seen.lock().unwrap();
+        let exec = seen
+            .iter()
+            .find(|(line, _)| line == "POST /v2/exec")
+            .unwrap();
+        assert_ne!(exec.1["call"], CALL, "{env:?}: another session's call ran");
+        assert_ne!(exec.1["session"], OTHER, "{env:?}");
+        let authorize = seen
+            .iter()
+            .find(|(line, _)| line.ends_with("/authorize"))
+            .unwrap();
+        assert!(
+            authorize.1["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("[unhooked] "),
+            "{env:?}"
+        );
+        if env.iter().any(|(key, _)| *key == "ANDROMEDA_SESSION") {
+            assert_eq!(
+                seen[0].1["session"], SESSION,
+                "the claim is scoped to the session"
+            );
+        }
+    }
+}
+
+/// The gate authorized the same argv in another directory: the claim names
+/// this conversation and no call, so the shim authorizes in that session.
+#[test]
+fn an_unclaimed_cwd_is_authorized_in_the_claims_session() {
+    let claim = json!({"session": SESSION, "call": null, "client_ref": "lisa:s1"});
+    let server = serve(daemon(Some(claim), finished(0)));
+    let (_dir, cwd) = workdir();
+    let output = bash(
+        &server.path,
+        &cwd,
+        "make test",
+        &[("LISA_SESSION_ID", "s1")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let seen = server.seen.lock().unwrap();
+    let authorize = seen
+        .iter()
+        .find(|(line, _)| line.ends_with("/authorize"))
+        .unwrap();
+    assert_eq!(
+        authorize.0,
+        format!("POST /v2/sessions/{SESSION}/authorize")
+    );
+    assert!(
+        authorize.1["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("[unclaimed cwd] bash: make test")
+    );
+    assert!(!seen.iter().any(|(line, _)| line == "POST /v2/sessions"));
+}
+
+/// Adversarial (#134 review): a fallback session whose taint did not go
+/// through is tainted on the next run, which gets a 200 for the session.
+#[test]
+fn a_failed_fallback_taint_is_written_on_the_next_run() {
+    let flaky = daemon(None, finished(0));
+    *flaky.taint_failures.lock().unwrap() = 1;
+    let server = serve(flaky);
+    let (_dir, cwd) = workdir();
+    let first = bash(&server.path, &cwd, "ls", &[]);
+    assert_eq!(first.status.code(), Some(126), "{}", stderr(&first));
+    assert!(
+        !server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _)| line == "POST /v2/exec")
+    );
+    let second = bash(&server.path, &cwd, "ls", &[]);
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let taints = server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, body)| {
+            line.ends_with("/taint")
+                && body["sources"][0]["reference"] == "taint-untracked:unattributed"
+        })
+        .count();
+    assert_eq!(
+        taints, 2,
+        "written again, not only when the session was created"
+    );
+}
+
+#[test]
+fn daemon_refusals_never_run_the_command() {
+    let mut mismatch = daemon(None, finished(0));
+    mismatch.exec_status = 422;
+    let server = serve(mismatch);
+    let (_dir, cwd) = workdir();
+    let output = bash(&server.path, &cwd, "ls", &[("ANDROMEDA_SESSION", SESSION)]);
+    assert_eq!(output.status.code(), Some(126), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("action_mismatch"),
+        "{}",
+        stderr(&output)
+    );
+
+    let mut broken = daemon(
+        Some(json!({"error": "internal_error", "message": "boom"})),
+        finished(0),
+    );
+    broken.claim_status = 500;
+    let server = serve(broken);
+    let output = bash(&server.path, &cwd, "ls", &[("ANDROMEDA_SESSION", SESSION)]);
+    assert_eq!(output.status.code(), Some(126), "{}", stderr(&output));
+    assert!(
+        !server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _)| line == "POST /v2/exec")
+    );
+}
+
+/// #134 review: a launch failure says why; truncation is reported.
+#[test]
+fn spawn_failures_and_truncation_are_reported() {
+    let failed = lines(&[
+        json!({"event": "accepted", "exec": EXEC}),
+        json!({"event": "exit", "exec": EXEC, "reason": "spawn_failed", "exit_code": 127, "signal": null,
+               "error": {"code": "program_not_found", "step": "exec", "message": "no such program: cargoo"}}),
+    ]);
+    let server = serve(daemon(None, failed));
+    let (_dir, cwd) = workdir();
+    let output = bash(
+        &server.path,
+        &cwd,
+        "cargoo test",
+        &[("ANDROMEDA_SESSION", SESSION)],
+    );
+    assert_eq!(output.status.code(), Some(127));
+    assert!(
+        stderr(&output)
+            .contains("could not be started (program_not_found at exec): no such program: cargoo"),
+        "{}",
+        stderr(&output)
+    );
+
+    let truncated = lines(&[
+        json!({"event": "accepted", "exec": EXEC}),
+        json!({"event": "stdout", "exec": EXEC, "seq": 1, "data": "x"}),
+        json!({"event": "truncated", "exec": EXEC, "streamed_bytes": 1_048_576}),
+        json!({"event": "exit", "exec": EXEC, "reason": "exited", "exit_code": 0, "signal": null, "truncated": true}),
+    ]);
+    let server = serve(daemon(None, truncated));
+    let output = bash(&server.path, &cwd, "ls", &[("ANDROMEDA_SESSION", SESSION)]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stderr(&output).matches("output truncated").count(),
+        1,
+        "{}",
+        stderr(&output)
+    );
 }
