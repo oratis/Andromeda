@@ -29,7 +29,7 @@
 | 依赖 | T08 | `harness.toml` 的 `[posture]` 段（Ring 1，§4.7） |
 | 被依赖 | T02、T03、T04、T06、T10、F06 | 姿态的使用方 |
 
-外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）；`landlock`（只用其 ABI 版本查询，与 T06 同一版本）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
+外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）。原计划引入 `landlock` 只为查询 ABI 版本，核对后不可行：`landlock` 0.4.8 有意不公开版本查询（`LandlockStatus::current()` 是私有的，只在 `restrict_self` 之后经 `RestrictionStatus.landlock` 给出），而 `andromedad` 不能为了查询去限制自己。所以本 crate 不引入它（现状见 [`hostfs.rs`](../../../crates/andromeda-env/src/hostfs.rs) 的 `landlock_abi_from_files`）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
 
 ## 3. 现状
 
@@ -44,9 +44,9 @@
 | 内存取 `/proc/meminfo` 的 `MemTotal` | `probe/linux.rs` 61–66 行 | **修正**：容器里读到的是宿主内存而不是 cgroup 限额（[01 §5](../01-design-and-tech-review.md) T4）。改为 cgroup 链上限与 `MemTotal` 取小（§4.3.2） |
 | `/dev/kvm` 是否存在 | `probe/linux.rs` 45 行 | **保留**，只表示“存在”，不表示“可用” |
 | UEFI、Secure Boot、TPM 2.0 | `probe/linux.rs` 42–44、68–88 行 | **弃用**：HCM 认证专用，与姿态无关 |
-| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-env/src/probe/sysfs.rs) 35–118 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
-| 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–21 行 | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
-| 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 125–266 行 | **复用**为本模块的夹具测试（§6） |
+| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-env/src/probe/sysfs.rs) 33–116 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
+| 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–19 行（`read_trimmed` 已改为调用 `hostfs.rs` 的有上限版本） | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
+| 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 123–264 行 | **复用**为本模块的夹具测试（§6） |
 | macOS 主机探测（`sysctl`） | [`probe/macos.rs`](../../../crates/andromeda-env/src/probe/macos.rs) 50–60 行 | **弃用**：v0.2 不在 macOS 主机上直接运行 userland（[03 §3.3](../03-platforms-and-packaging.md)）；macOS guest 是 Linux |
 | 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`model.rs`](../../../crates/andromeda-env/src/report.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
 | `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `model.rs` 69–104 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
@@ -76,14 +76,22 @@ pub trait HostFs: Send + Sync {
     fn owner_uid(&self, path: &Path) -> Option<u32>;
 }
 pub trait SysQuery: Send + Sync {
-    fn landlock_abi(&self) -> Option<u8>;              // 无特权的版本查询；ENOSYS/EOPNOTSUPP → None
-    fn euid(&self) -> u32;
+    fn landlock_abi(&self) -> Option<u8>;              // 见下：由文件推断，助手报告优先
+    fn euid(&self) -> Option<u32>;                     // 读不到为 None，不用哨兵值
     fn available_parallelism(&self) -> Option<u32>;
 }
 pub struct RealFs;  pub struct RealSys;
-pub struct FixtureFs { root: PathBuf }                 // 绝对路径 /x 映射到 root/x；字符设备由 fixture.toml 声明
+pub struct FixtureFs { root: PathBuf }                 // 绝对路径 /x 映射到 root/x，不出 root；字符设备由 fixture.toml 声明
 pub struct FixtureSys { /* 由 fixture.toml 填入 */ }
 ```
+
+`RealSys::landlock_abi` 不做系统调用：`/sys/kernel/security/lsm` 列出 `landlock` 时，按 `/proc/sys/kernel/osrelease` 的主次版本查 T06 §4.9.4 的版本表（6.12+ → 6、6.10 → 5、6.7 → 4、6.2 → 3、5.19 → 2、5.13 → 1；待核实）；没有 securityfs（多数容器）或未启用时为 `None`。发行版向旧内核回移植的 ABI 会被低估，这正是 §4.3.3 规定“助手的报告优先”的原因：助手的值来自真正施加过规则的进程。
+
+`RealSys::euid` 取 `/proc/self/status` 中 `Uid:` 的第二个字段，读不到或解析不了为 `None`。不用 `u32::MAX` 之类的哨兵值：哨兵恰好能通过 §4.5 “三个 UID 两两不同且非 0”的检查，把“未知”变成“安全”（[ADR 0007](../../adr/0007-posture-evidence.md)：缺失的观测必须显式表示）。
+
+`read` 有字节上限（默认 64 KiB），超出即报错而不是截断；上限为 `usize::MAX` 时不溢出。`read` 先 stat，只打开普通文件（procfs、sysfs 的属性都是普通文件），FIFO、设备、目录一律报错：打开 FIFO 会一直阻塞，打开某些设备节点有副作用；打开后对句柄再检查一次类型。`kind` 按 glibc 的掩码拆 Linux 的 `dev_t`（主设备号 ≥ 4096 时次设备号不混入高位），macOS 按其 8 + 24 位编码，其他平台的字符设备报告为 `Other`。
+
+`FixtureFs` 不会读到夹具根目录之外：路径必须是绝对路径且不含 `.`、`..`，解析符号链接后（`exists`、`kind`、`owner_uid` 不跟随最后一段）结果必须仍在根目录之下，所以从真实主机 `cp -a` 进来的绝对符号链接读不到主机文件。它把每个被访问的路径记下来，声明的字符设备也记，供 §6 的隐私测试检查。夹具文件默认报告为属 root，`with_owner_at` 可按路径指定属主，供“非 root 属主的文件不算信号”这类对抗测试使用。
 
 **所有探测只读**：不 fork、不联网、不写任何文件、不需要特权。信号只取自 root 拥有的路径（`owner_uid == 0`，伪文件系统除外），工具进程能写的位置（工作区、`/tmp`）从不作为信号来源。
 
