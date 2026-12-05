@@ -75,7 +75,7 @@ tests/
 │                                # 新增：container.sh、lisa.sh、report.sh（§4.4）
 ├── mock-upstream/               # Rust crate andromeda-mock-upstream（publish = false），§4.3
 │   ├── src/                     # lib.rs（路由、鉴权、请求记录、控制接口）、main.rs、scenario.rs、serve.rs、shapes.rs、tls.rs、
-│   │                            # families/{anthropic,openai,gemini}.rs
+│   │                            # families/{anthropic,openai,gemini}.rs、bin/andromeda-provider-shapes.rs（§4.8.4）
 │   ├── scenarios/*.toml
 │   └── shapes/*.json            # 各协议族事件的字段路径集合，用于漂移检测
 ├── tools/                       # Rust crate andromeda-testtools（publish = false）：footprint-sample、canary-scan
@@ -714,6 +714,36 @@ jobs:
 模型取 `providers-live.toml` 里人工维护的低价模型；预算设为单次运行的硬上限（F05 的会话预算）；
 断言一次流式回答与一次工具调用都完成、`model.request` 审计事件状态为成功；提取响应结构与 `shapes/` 比对；结束即删容器与卷。
 永不在 `pull_request` 或 `pull_request_target` 上运行。
+
+实现说明（T17-9）：
+
+- **没有 key 时（Q13）**：每个服务商在第一步就判断。`providers` 输入没选中的写“not selected”，没有机密的写“未配置”，两种情况都跳过后续步骤，不 checkout、不构建。所以目前每周运行只会产生六行摘要。
+- **脚本分两段**：
+  1. **直连探测**：用 curl 直接向服务商发两个请求：一个流式请求，`tool_choice` 强制调用 `bash` 工具；一个非流式请求。
+     - 请求体、URL、鉴权头名与值模板由 `andromeda-provider-shapes plan` 生成：它读内置 `providers.toml` 与 `providers-live.toml`，key 不经过它。
+     - key 只经 `curl --config -` 的标准输入传给 curl，不进命令行参数，也不留在环境里（读出后立即 `unset PROVIDER_KEY`）。
+     - key 含双引号、反斜杠、空白、`&` 等字符时直接拒绝：它要放进 curl 配置的引号内，`&` 在 bash 5.2 的替换里有特殊含义。
+     - 非 2xx 只记状态码，从不打印响应体。上游可能回显鉴权头，例如模拟上游的 `upstream_auth_echo`。
+     - 流式响应里必须出现对 `bash` 的调用。
+     - 两份原始响应放在 `umask 077` 的临时目录里，`andromeda-provider-shapes compare` 只从中取字段路径，与 `shapes/<族>.json` 比对，退出时整个目录删除。
+  2. **经 Andromeda**（给了 `--image` 才跑）：`andromeda_start`，然后 `keys add <p> --stdin` 录入 key，随后清掉变量，再用 `lisa_turn` 跑一轮。T11 定义 `lisa_turn` 之前这一段报告 `andromeda=pending`。审计 `model.request` 的断言等 `lisa_turn` 可用后在 T17-8 补上。这一段不调用 `andromeda_collect`：日志与审计里有对话内容，而报告目录会被上传。
+- **漂移判定**：
+  - 真实响应里有、记录里没有的路径（`extra`），或者记录里没有的事件类型（`unknown_kinds`），算漂移：写一条 `::warning`，摘要里标 `shapes drift`，任务本身不失败，由人更新 `shapes/` 与渲染器。
+  - 记录里有、这次没看到的路径（`missing`）只作参考：记录是所有场景渲染结果的并集，一次运行覆盖不全。
+  - 请求失败、非 2xx、没有工具调用、配置了 key 却没配模型，则任务失败。
+- **`providers-live.toml`**：除 `anthropic` 外的模型都留空，配置该服务商 key 的同一个改动里填上。OpenAI 兼容服务商可用 `max_tokens_field` 改上限字段名，OpenAI 本身是 `max_completion_tokens`，待有 key 时核实。
+- **用模拟上游自测**：`tests/mock-upstream/tests/providers_live.rs` 随 `cargo test` 运行，用的是真脚本、真 curl 与真 TLS。
+  - 用 `--connect-to` 把三个协议族的主机指到进程内的模拟上游，并信任其测试 CA。
+  - 场景用 `g_d1_stream_and_tool` 与 `smoke`。
+  - 断言：
+    - 零漂移；
+    - 每个请求都按协议族自己的鉴权头带上 key，没有别的凭据；
+    - key 不出现在输出与任何留下的文件里；
+    - 错误 key 得到 401 时失败，且不回显；
+    - 异常字符的 key 在发请求前被拒；
+    - 没有 key 时报“未配置”；
+    - 有 key 没模型时失败。
+  - 缺 bash、curl 或 python3 时跳过。macOS 自带的 bash 3.2 也能跑这个脚本。
 
 #### 4.8.5 `release.yml`
 
