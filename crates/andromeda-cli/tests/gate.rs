@@ -75,6 +75,20 @@ fn complete(mut decision: Value, request: &Value) -> Value {
         let parsed: andromeda_core::CallRequest = serde_json::from_value(request.clone()).unwrap();
         decision["risk"] = serde_json::to_value(parsed.minimum_risk()).unwrap();
     }
+    // An allowed execution carries the executor's constraints (T01).
+    if decision["effect"] == "allow"
+        && decision["constraints"].is_null()
+        && let Some(execute) = request["actions"]
+            .as_array()
+            .and_then(|actions| actions.iter().find(|action| action["kind"] == "execute"))
+    {
+        decision["constraints"] = json!({
+            "profile": "workspace",
+            "limits": execute["limits"],
+            "network": execute["network"],
+            "write_roots": execute["write_roots"],
+        });
+    }
     decision
 }
 
@@ -293,7 +307,9 @@ fn allow_is_the_only_way_to_exit_0() {
     assert_eq!(body["tool"], "bash");
     assert_eq!(body["summary"], "bash: cargo test");
     assert_eq!(body["input_digest"].as_str().unwrap().len(), 64);
-    assert_eq!(body["actions"][0]["kind"], "external_call");
+    assert_eq!(body["actions"][0]["kind"], "execute");
+    assert_eq!(body["actions"][0]["program"], "cargo");
+    assert_eq!(body["actions"][0]["args"], json!(["test"]));
 }
 
 #[test]
@@ -387,9 +403,40 @@ fn missing_inputs_block() {
     );
 }
 
-fn spawn_waiting(socket: &Path) -> Child {
-    let mut child = gate(socket, &["pre"], &BASH).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+/// Waits up to 10 s for `condition`, so a test acts only once the gate is
+/// where the test needs it (handlers installed, request sent), however
+/// loaded the machine is.
+fn wait_until(condition: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !condition() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the gate never got there"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn seen_count(server: &Server, suffix: &str) -> usize {
+    server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.ends_with(suffix))
+        .count()
+}
+
+fn saw(server: &Server, suffix: &str) -> bool {
+    seen_count(server, suffix) > 0
+}
+
+/// Starts `gate pre` and returns once the server has seen one more request
+/// ending in `suffix`: by then the signal handlers are installed.
+fn spawn_waiting(server: &Server, suffix: &str) -> Child {
+    let before = seen_count(server, suffix);
+    let mut child = gate(&server.path, &["pre"], &BASH).spawn().unwrap();
+    wait_until(|| seen_count(server, suffix) > before);
     assert!(
         child.try_wait().unwrap().is_none(),
         "gate must still be waiting"
@@ -412,7 +459,7 @@ fn send_signal(child: &Child, signal: &str) {
 fn signals_while_waiting_block() {
     let server = serve(script(vec![json!("hang")]));
     for signal in ["TERM", "INT", "HUP"] {
-        let child = spawn_waiting(&server.path);
+        let child = spawn_waiting(&server, "/authorize");
         send_signal(&child, signal);
         let started = Instant::now();
         let output = child.wait_with_output().unwrap();
@@ -432,7 +479,7 @@ fn sigterm_while_waiting_for_approval_blocks() {
     let mut script = script(vec![ask("needs_confirmation")]);
     script.approvals = Arc::new(Mutex::new(vec![None]));
     let server = serve(script);
-    let child = spawn_waiting(&server.path);
+    let child = spawn_waiting(&server, &format!("/approvals/{APPROVAL}"));
     send_signal(&child, "TERM");
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -456,7 +503,7 @@ fn sigterm_while_waiting_for_approval_blocks() {
 fn sigkill_is_a_known_residual_risk() {
     use std::os::unix::process::ExitStatusExt as _;
     let server = serve(script(vec![json!("hang")]));
-    let child = spawn_waiting(&server.path);
+    let child = spawn_waiting(&server, "/authorize");
     send_signal(&child, "KILL");
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), None);
@@ -538,7 +585,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
@@ -562,7 +609,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
     let server = serve(script(vec![allow()]));
     let web = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "web"),
     ];
@@ -578,7 +625,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
 fn an_existing_session_is_tainted_too_unless_it_already_is() {
     let env = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
@@ -769,7 +816,7 @@ fn a_redacted_result_survives_a_hanging_report_and_sigterm() {
         ("LISA_API_KEY", TOKEN),
     ];
     let child = gate(&server.path, &["post"], &env).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(400));
+    wait_until(|| saw(&server, "/outcomes"));
     send_signal(&child, "TERM");
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -827,7 +874,7 @@ fn sessions_resolve_in_the_documented_order() {
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
-        ("TOOL_INPUT", "{}"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("ANDROMEDA_SESSION", SESSION),
         ("SESSION_ID", "lisa-1"),
     ];
@@ -907,21 +954,53 @@ fn stale_approvals_are_followed_at_most_twice() {
     assert_eq!(authorizations, 4);
 }
 
+/// Reads one whole HTTP request: the header block, then `Content-Length`
+/// bytes of body. A single `read` can return the headers before the body
+/// arrives on a loaded runner, which made the restarting server parse an
+/// empty body and the signal test wait for a request that never came.
+fn read_request(stream: &mut std::os::unix::net::UnixStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
 /// A daemon that answers the authorization, then closes every connection
 /// without answering (what a restart looks like).
-fn restarting_server() -> (tempfile::TempDir, PathBuf) {
+fn restarting_server() -> (
+    tempfile::TempDir,
+    PathBuf,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("restarting.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&connections);
     std::thread::spawn(move || {
         for (index, stream) in listener.incoming().flatten().enumerate() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut stream = stream;
-            let mut buffer = vec![0u8; 65_536];
-            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = read_request(&mut stream);
             if index > 0 {
                 continue;
             }
-            let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
             let body: Value =
                 serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
             let decision = complete(ask("needs_confirmation"), &body).to_string();
@@ -932,15 +1011,18 @@ fn restarting_server() -> (tempfile::TempDir, PathBuf) {
             );
         }
     });
-    (dir, path)
+    (dir, path, connections)
 }
 
 /// A signal during the back-off between long polls still exits 2 at once.
 #[test]
 fn a_signal_during_the_retry_backoff_blocks() {
-    let (_dir, path) = restarting_server();
+    let (_dir, path, connections) = restarting_server();
     let child = gate(&path, &["pre"], &BASH).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    // The authorization, then the first poll, closed unanswered: the gate
+    // now sleeps before polling again.
+    wait_until(|| connections.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    std::thread::sleep(Duration::from_millis(100));
     assert!(child_alive(&child));
     let started = Instant::now();
     send_signal(&child, "TERM");
@@ -963,9 +1045,51 @@ fn child_alive(child: &Child) -> bool {
 fn other_terminating_signals_block() {
     let server = serve(script(vec![json!("hang")]));
     for signal in ["QUIT", "USR1", "USR2", "ALRM", "XCPU", "VTALRM", "PROF"] {
-        let child = spawn_waiting(&server.path);
+        let child = spawn_waiting(&server, "/authorize");
         send_signal(&child, signal);
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(2), "SIG{signal}");
     }
+}
+
+/// M1 refusal of tools that spawn programs as `lisa` (T11 F11).
+#[test]
+fn native_spawn_tools_are_refused_before_the_kernel_is_asked() {
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "run_checks"),
+        ("TOOL_INPUT", "{}"),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("DENIED (deny_rule: lisa_unconfined_spawn)"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(server.seen.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn translate_prints_the_actions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+        .args([
+            "gate",
+            "translate",
+            "--tool",
+            "bash",
+            "--input",
+            "{\"command\":\"cargo test\"}",
+            "--cwd",
+        ])
+        .arg(&cwd)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(actions[0]["program"], "cargo");
+    assert_eq!(actions[0]["cwd"], json!(cwd));
 }

@@ -7,5 +7,5 @@ outer = { workflow = ".github/workflows/ci.yml", job = "rust" }
 stages = [
   { name = "checkout, toolchain and cache", assume_minutes = 5, observed = "Initial allowance for a cold hosted runner; calibrate from matrix runs." },
   { name = "compile and lint", assume_minutes = 20, observed = "Initial cold-cache allowance across the three target runners." },
-  { name = "workspace tests and CLI dependency check", assume_minutes = 5, observed = "Initial allowance for the existing control-plane suite." },
+  { name = "workspace tests, CLI dependency check and root-only tests", assume_minutes = 5, observed = "Initial allowance for the existing control-plane suite; the root-only executor tests reuse the test build." },
 ]
