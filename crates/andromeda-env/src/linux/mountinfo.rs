@@ -1,7 +1,13 @@
 //! `/proc/self/mountinfo` parsing (proc(5)).
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::hostfs::HostFs;
+
+/// This process's mount table.
+pub const PATH: &str = "/proc/self/mountinfo";
 
 /// Read limit for `/proc/self/mountinfo`, far above an ordinary probed
 /// file: overlay lines carry every layer path, and a host that runs many
@@ -57,6 +63,15 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 #[cfg(not(unix))]
 fn path_from(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read and parse this process's mount table: `(entries, malformed lines)`.
+///
+/// # Errors
+/// The table is missing, unreadable, not a regular file, larger than
+/// [`MAX_BYTES`] or not UTF-8.
+pub fn read(fs: &dyn HostFs) -> io::Result<(Vec<MountEntry>, usize)> {
+    Ok(parse(&fs.read(Path::new(PATH), MAX_BYTES)?))
 }
 
 /// Parse mountinfo text. Malformed lines are skipped and counted.
