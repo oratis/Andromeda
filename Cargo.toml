@@ -9,6 +9,7 @@ members = [
     "crates/andromeda-daemon",
     "crates/andromeda-gateway",
     "crates/andromeda-executor",
+    "integrations/lisa",
 ]
 resolver = "2"
 
@@ -29,6 +30,7 @@ axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
 clap = { version = "4.5.38", features = ["derive", "env"] }
 fs4 = { version = "1.1.0", features = ["sync"] }
+rustix = { version = "1.1.6", features = ["std"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = { version = "0.11.3", default-features = false }

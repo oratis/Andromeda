@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "andromeda": {"command": "/usr/bin/andromeda", "args": ["mcp", "serve"]}
+  }
+}

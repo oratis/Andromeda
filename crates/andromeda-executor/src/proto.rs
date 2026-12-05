@@ -7,7 +7,7 @@
 //! opposite direction; a message of the wrong direction fails to decode.
 
 mod frame;
-mod validate;
+pub(crate) mod validate;
 
 use std::collections::BTreeMap;
 use std::fmt;
