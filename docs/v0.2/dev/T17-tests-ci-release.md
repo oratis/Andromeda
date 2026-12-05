@@ -127,6 +127,15 @@ profiles = ["cli"]
 
 `acceptance.yml` 的矩阵由 `python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml` 生成，不在 YAML 里手写门列表。
 
+实现说明（T17-7）：
+
+- 字段解析在 `tests/ci/gates.py`，未知键、缺字段、`schema` 不是 1、`enforced` 不是布尔值都直接失败；每个门另有 `title` 字段（04 §4 的标题，只给人看）。
+- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/Containerfile`（由镜像构建本身强制），G-E2 指 LISA 侧的 `conformance/run.mjs`，G-F1 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
+- 第 3 条的基线由 `guards` job 先 `git fetch --depth=1 origin main` 再运行；本地运行时 `--base` 可换成别的引用。基线引用本身不存在时直接失败（提示先 fetch），不会悄悄跳过；引用存在但还没有 `gates.toml`（本文件首次加入时）只跳过第 3 条。
+- `list_gates.py` 默认输出 `gates=[…]`（JSON，直接写进 `$GITHUB_OUTPUT`），`--plain` 每行一个编号。
+- `tests/acceptance/run.sh --gate <门> --image <镜像> [--arch amd64|arm64]` 从注册表查出脚本，导出 `ANDROMEDA_IMAGE`、`ANDROMEDA_ARCH`、`ANDROMEDA_REPORT_JSON` 后执行它；脚本不存在或不可执行时以 2 退出。
+- 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
+
 ### 4.3 模拟的模型上游
 
 **形态**：`andromeda-mock-upstream`，Rust，基于 workspace 已有的 axum 与 tokio，TLS 用 rustls（与 00 §8 一致），
@@ -236,13 +245,22 @@ usage = { input_tokens = 180, output_tokens = 9 }
 |---|---|---|
 | `tests/lib/container.sh` | `andromeda_start <名> <镜像> [--single-volume] [--network <网络>]` | 以 `budgets.toml` 的 `[limits]` 启动（`--cpus 2 --memory 6g --memory-swap 6g`），两个新卷，等到 `andromeda --quiet whoami` 成功 |
 | | `andromeda_exec <名> [--user root\|lisa\|agent] -- <命令…>` | `docker exec`，失败时打印命令与退出码（`assert.sh` 的风格） |
-| | `andromeda_mock_keys <名>` | 为每家服务商生成 `sk-test-ANDROMEDA-CANARY-<随机>` 形式的假 key，经 `keys add <p> --stdin --no-probe` 录入，并写 `expected-keys.toml` |
-| | `andromeda_collect <名> <目录>` | `docker logs`、`doctor --json`、`audit export`、`logs/`、`/_mock/requests`，无论成败都收集 |
+| | `andromeda_mock_keys <名> <文件>` | 为每家服务商生成 `sk-test-ANDROMEDA-CANARY-<随机>` 形式的假 key，经 `keys add <p> --stdin --no-probe` 录入，并写 `expected-keys.toml` |
+| | `andromeda_collect <名> <目录> [模拟上游控制地址]` | `docker logs`、`doctor --json`、`audit export`、`logs/`、`/_mock/requests`，无论成败都收集 |
 | `tests/lib/lisa.sh` | `lisa_turn <名> <提示> [--model <m>]` | 向 LISA 提交一轮对话并等它结束，返回会话 ID（机制见 T11） |
 | `tests/lib/report.sh` | `report_ok <门> [键=值…]`、`report_fail …` | 输出 `ANDROMEDA_TEST_<门>_OK …` 一行，并追加到 `report.json` |
 
 规则：验收脚本**只经 CLI 与 LISA 的公开接口**操作系统，不直接读写状态卷（读取审计用 `andromeda audit`）；
 例外是对抗测试，它们故意以 `agent` 身份直接尝试越界。每个脚本自带超时（`readonly DEADLINE_SECONDS=`），由 §4.7 的检查解析。
+
+实现说明（T17-7）：
+
+- `andromeda_mock_keys <名> <expected-keys 文件>` 多一个参数：文件路径由调用方决定（通常放在收集目录里）。服务商与主机名从网关的出厂目录 `crates/andromeda-gateway/builtin/providers.toml` 读取，取全部 `https` 服务商（不含没有 `secret` 的 `local`）；`ANDROMEDA_MOCK_PROVIDERS` 可指定子集，写了目录里没有的编号直接失败。写出的文件就是 §4.3 的格式（`schema = 1`，`[keys]` 按主机名）。
+- `andromeda_collect` 的第三个参数是模拟上游控制接口的地址，给了才取 `/_mock/requests`。
+- `andromeda_start` 等待 `whoami` 的上限是 `ANDROMEDA_START_SECONDS`（默认 120 秒）；容器在启动中退出时立即失败并打印 `docker logs`。
+- `lisa_turn` 的机制要等 T11 定下（§10 第 6 条），在那之前调用它以 2 退出并说明原因，用到它的门（G-B1、G-B2、G-C1、G-C2）不能置为强制。
+- `report.sh` 只接受 `键=值` 形式的附加字段；写 `report.json` 失败时 `report_ok`/`report_fail` 以 2 退出，不会只打印 marker 而丢掉记录。
+- 这些库与 `run.sh` 由 `tests/ci/test_acceptance_libs.py` 覆盖（用假的 `docker` 命令），`check_gates_registry.py` 由 `tests/ci/test_gates_registry.py` 覆盖，都在 `guards` job 的 `unittest discover` 里运行。
 
 ### 4.5 足迹门（G-A1、G-A2）
 
