@@ -15,6 +15,7 @@ fn entry(point: &str, root: &str, fstype: &str) -> MountEntry {
         root: root.into(),
         fstype: fstype.into(),
         source: "x".into(),
+        super_options: "rw".into(),
     }
 }
 
