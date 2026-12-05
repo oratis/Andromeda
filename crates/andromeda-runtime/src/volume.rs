@@ -6,11 +6,16 @@
 //! writes the new files under `kernel/migrations/work/<to>/` at their final
 //! paths. The framework then writes `backup/<from>/manifest.json`, commits
 //! with renames (a replaced or removed live file moves to `backup/<from>/`
-//! first) and only then replaces `VERSION`. `VERSION` is therefore always the
-//! old or the new value, and a crash at any point resumes on the next start.
-//! Audit records are never staged or removed, so undoing a migration cannot
-//! break the hash chain. `volume.migrated` is written at startup step 6 from
-//! the journal ([`pending_audit`]).
+//! first, after its hash is checked against the manifest) and only then
+//! replaces `VERSION`. `VERSION` is therefore always the old or the new
+//! value, and a crash at any point resumes on the next start of the same or
+//! a newer release. An older release refuses a volume whose commit it cannot
+//! finish; `rescue restore-backup` undoes it instead.
+//!
+//! Migrations only touch `kernel/`, never audit records, `VERSION` or the
+//! framework's own files, and every directory on the way to a file must be a
+//! real directory, not a symbolic link. `volume.migrated` is written at
+//! startup step 6 from the journal ([`pending_audit`]).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -19,8 +24,9 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use andromeda_core::Paths;
 use andromeda_core::encoding::hex;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -30,40 +36,22 @@ pub const CURRENT_VOLUME_VERSION: u32 = 1;
 /// `manifest.json` format; stable across releases so an older `rescue` can
 /// undo a newer release's migration (F07 §5.2).
 pub const MANIFEST_FORMAT: u32 = 1;
-/// `backup/<from>/` is kept this long after the first successful start.
+/// `backup/<from>/` and `undone/` entries are kept this long after the
+/// first successful start.
 pub const BACKUP_RETENTION_DAYS: i64 = 7;
-
-/// Directories under `kernel/` this module owns (T03 §4.2), created 0700.
-pub const OWNED_DIRS: &[&str] = &[
-    "migrations",
-    "sessions/open",
-    "sessions/closed",
-    "audit",
-    "tasks",
-    "usage/ledger",
-];
-
-/// Paths (relative to `$ANDROMEDA_HOME`) a migration may never stage or
-/// remove: audit records are never rewritten (F07 §3.6), and the framework's
-/// own files.
-const PROTECTED: &[&str] = &[
-    "VERSION",
-    "kernel/.lock",
-    "kernel/audit",
-    "kernel/migrations",
-];
 
 pub struct MigrationCtx<'a> {
     pub home: &'a Path,
     /// `kernel/migrations/work/<to>/`, empty on entry. A file staged at
-    /// `work/<rel>` creates or replaces `$ANDROMEDA_HOME/<rel>` on commit.
+    /// `work/<rel>` creates or replaces `$ANDROMEDA_HOME/<rel>` on commit;
+    /// `<rel>` must lie in `kernel/`.
     pub work: &'a Path,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prepared {
-    /// Live files (relative to `$ANDROMEDA_HOME`) the commit moves into
-    /// `backup/<from>/` without a replacement.
+    /// Live files (relative to `$ANDROMEDA_HOME`, in `kernel/`) the commit
+    /// moves into `backup/<from>/` without a replacement.
     pub remove: Vec<PathBuf>,
 }
 
@@ -83,13 +71,19 @@ pub struct Migration {
 /// v0.2.0 ships no migration; the first will be 1 → 2.
 pub static MIGRATIONS: &[Migration] = &[];
 
-/// Crash points for tests: each stops as if the process died there.
+/// Crash points for tests: each stops as if the process died there. They
+/// are compiled in; moving them behind the `fault-injection` feature is
+/// T03-12.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Faults {
     /// After this many renames of a commit or an undo.
     pub crash_after_renames: Option<usize>,
     /// After `VERSION` is written, before the journal records the step.
     pub crash_after_version: bool,
+    /// After `prepare` staged its files, before the manifest is written.
+    pub crash_in_prepare: bool,
+    /// While the first manifest is written: its temporary file exists.
+    pub crash_writing_manifest: bool,
 }
 
 pub type Available<'a> = &'a dyn Fn(&Path) -> io::Result<u64>;
@@ -103,7 +97,6 @@ pub struct Options<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StepReport {
     pub name: String,
     pub from: u32,
@@ -127,6 +120,8 @@ pub enum VolumeStatus {
     },
 }
 
+/// A journal phase. `Unknown` is a phase a newer release wrote; this
+/// release then refuses to guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -134,6 +129,8 @@ pub enum Phase {
     Commit,
     DonePendingAudit,
     Undo,
+    #[serde(other)]
+    Unknown,
 }
 
 impl fmt::Display for Phase {
@@ -143,13 +140,15 @@ impl fmt::Display for Phase {
             Self::Commit => "commit",
             Self::DonePendingAudit => "done_pending_audit",
             Self::Undo => "undo",
+            Self::Unknown => "unknown",
         })
     }
 }
 
-/// `kernel/migrations/journal.json`.
+/// `kernel/migrations/journal.json`. Read leniently (unknown fields are
+/// ignored) so an older `rescue` can read a newer release's journal; the
+/// format is frozen by a golden test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Journal {
     /// The step in progress, or the last one done.
     pub from: u32,
@@ -158,9 +157,12 @@ pub struct Journal {
     /// `VERSION` when this run of migrations (or undo) began.
     pub started_from: u32,
     /// Steps done and not yet audited.
+    #[serde(default)]
     pub steps: Vec<StepReport>,
+    #[serde(default)]
     pub error: Option<String>,
     /// For [`Phase::Undo`]: where the migration's new files go.
+    #[serde(default)]
     pub undone: Option<String>,
     pub started_at: DateTime<Utc>,
 }
@@ -196,10 +198,14 @@ pub struct Manifest {
     /// The first successful start after the commit; retention counts from it.
     pub first_started_at: Option<DateTime<Utc>>,
     pub created_by: String,
-    /// Live files the commit moved into `backup/<from>/`.
+    /// Live files the commit moves into `backup/<from>/`.
     pub moved: Vec<MovedFile>,
-    /// Paths the migration created that did not exist before.
+    /// Paths the migration creates that did not exist before.
     pub created: Vec<String>,
+    /// Directories the commit creates for them, parents first; undo removes
+    /// them again when empty.
+    #[serde(default)]
+    pub created_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,15 +253,23 @@ pub enum MigrationError {
         error: String,
     },
     #[error(
+        "migration {from}→{to} stopped in the middle of its commit; start the release that began it to finish it, or run `rescue restore-backup` to undo it"
+    )]
+    CommitUnfinished { from: u32, to: u32 },
+    #[error(
         "an interrupted `rescue restore-backup` ({to}→{from}) is in progress; run it again before starting"
     )]
     UndoInProgress { from: u32, to: u32 },
+    #[error("kernel/migrations/journal.json is in a phase this release does not know")]
+    JournalUnknown,
     #[error("kernel/migrations/journal.json describes {from}→{to} but VERSION is {version}")]
     JournalMismatch { from: u32, to: u32, version: u32 },
+    #[error(
+        "kernel/migrations/backup/{from}/manifest.json is missing for the migration in progress"
+    )]
+    ManifestMissing { from: u32 },
     #[error("the migration list does not lead contiguously to schema {current} (entry {index})")]
     Chain { index: usize, current: u32 },
-    #[error("migration {from}→{to} is not finished; start the daemon to complete it first")]
-    MigrationInProgress { from: u32, to: u32 },
     #[error(
         "no migration can be undone (more than {BACKUP_RETENTION_DAYS} days passed or none happened); use the `state export` made before the upgrade"
     )]
@@ -271,7 +285,8 @@ pub enum MigrationError {
 }
 
 impl MigrationError {
-    /// The F07 §3.5 code for startup step 4 (`restore_refused` for undo).
+    /// The F07 §3.5 code for startup step 4, or `restore_refused` for a
+    /// refused `rescue restore-backup` (F07 §4.5).
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -280,12 +295,14 @@ impl MigrationError {
             Self::VersionTooNew { .. } => "volume_too_new",
             Self::InsufficientSpace { .. } => "insufficient_space",
             Self::Failed { .. }
+            | Self::CommitUnfinished { .. }
             | Self::UndoInProgress { .. }
+            | Self::JournalUnknown
             | Self::JournalMismatch { .. }
+            | Self::ManifestMissing { .. }
             | Self::Chain { .. }
             | Self::Io { .. } => "migration_failed",
-            Self::MigrationInProgress { .. }
-            | Self::NothingToUndo
+            Self::NothingToUndo
             | Self::BadTarget { .. }
             | Self::BackupMissing { .. }
             | Self::BackupMismatch { .. } => "restore_refused",
@@ -304,7 +321,9 @@ fn size(bytes: u64) -> String {
 
 fn outcome(phase: Phase, from: u32) -> String {
     if phase == Phase::Commit {
-        format!("VERSION is still {from} and the next start resumes the commit")
+        format!(
+            "VERSION is still {from}; start this release again to finish the commit, or undo it with `rescue restore-backup`"
+        )
     } else {
         format!("the volume is unchanged (VERSION {from})")
     }
@@ -330,9 +349,9 @@ fn io(path: &Path) -> impl FnOnce(io::Error) -> MigrationError + '_ {
     }
 }
 
-fn crash(home: &Path) -> MigrationError {
+fn crash(path: &Path) -> MigrationError {
     MigrationError::Io {
-        path: home.to_owned(),
+        path: path.to_owned(),
         source: io::Error::other("injected crash"),
     }
 }
@@ -341,24 +360,139 @@ fn describe(path: &Path, error: &io::Error) -> String {
     format!("{}: {error}", path.display())
 }
 
-fn kernel(home: &Path) -> PathBuf {
-    home.join("kernel")
+fn rel_string(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
-fn migrations_dir(home: &Path) -> PathBuf {
-    kernel(home).join("migrations")
+/// The part of the layout (00 §3, [`Paths`]) this module touches.
+struct Layout {
+    home: PathBuf,
+    version: PathBuf,
+    kernel: PathBuf,
+    migrations: PathBuf,
+    /// Directories created at first start (T03 §4.2).
+    owned: Vec<PathBuf>,
+    /// Whatever lies under these means the volume was in use.
+    tops: Vec<PathBuf>,
+    /// Relative to `$ANDROMEDA_HOME`: the only tree a migration may change…
+    kernel_rel: String,
+    /// …except these.
+    protected: Vec<String>,
 }
 
-fn journal_path(home: &Path) -> PathBuf {
-    migrations_dir(home).join("journal.json")
-}
+impl Layout {
+    fn new(paths: &Paths) -> Self {
+        let home = paths.home().to_owned();
+        let rel = |p: PathBuf| rel_string(p.strip_prefix(&home).unwrap_or(&p));
+        Self {
+            version: paths.version_file(),
+            kernel: paths.kernel_dir(),
+            migrations: paths.migrations_dir(),
+            owned: vec![
+                paths.migrations_dir(),
+                paths.open_sessions(),
+                paths.closed_sessions(),
+                paths.audit_dir(),
+                paths.tasks_dir(),
+                paths.usage_dir().join("ledger"),
+            ],
+            tops: vec![
+                paths.migrations_dir(),
+                paths.sessions_dir(),
+                paths.audit_dir(),
+                paths.tasks_dir(),
+                paths.usage_dir(),
+            ],
+            kernel_rel: rel(paths.kernel_dir()),
+            protected: vec![
+                rel(paths.version_file()),
+                rel(paths.kernel_lock()),
+                rel(paths.audit_dir()),
+                rel(paths.migrations_dir()),
+            ],
+            home,
+        }
+    }
 
-fn work_dir(home: &Path, to: u32) -> PathBuf {
-    migrations_dir(home).join("work").join(to.to_string())
-}
+    fn journal(&self) -> PathBuf {
+        self.migrations.join("journal.json")
+    }
 
-fn backup_dir(home: &Path, from: u32) -> PathBuf {
-    migrations_dir(home).join("backup").join(from.to_string())
+    fn work(&self, to: u32) -> PathBuf {
+        self.migrations.join("work").join(to.to_string())
+    }
+
+    fn backup(&self, from: u32) -> PathBuf {
+        self.migrations.join("backup").join(from.to_string())
+    }
+
+    fn undone_root(&self) -> PathBuf {
+        self.migrations.join("undone")
+    }
+
+    /// `base/rel` after checking that every directory from `$ANDROMEDA_HOME`
+    /// down to its parent is a real directory (or does not exist yet).
+    fn real(&self, base: &Path, rel: &Path) -> Result<PathBuf, String> {
+        let full = base.join(rel);
+        let inside = full
+            .strip_prefix(&self.home)
+            .map_err(|_| format!("{} is outside the volume", full.display()))?;
+        let mut at = self.home.clone();
+        for component in inside.parent().into_iter().flat_map(Path::components) {
+            at.push(component);
+            match fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => return Err(format!("{} is not a real directory", at.display())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(describe(&at, &e)),
+            }
+        }
+        Ok(full)
+    }
+
+    /// A path relative to `$ANDROMEDA_HOME` in its canonical `/`-joined
+    /// form, or why a migration may not touch it.
+    fn allowed(&self, rel: &Path) -> Result<String, String> {
+        let mut parts = Vec::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(part) => parts.push(
+                    part.to_str()
+                        .ok_or_else(|| format!("{} is not UTF-8", rel.display()))?,
+                ),
+                _ => return Err(format!("{} is not a plain relative path", rel.display())),
+            }
+        }
+        let path = parts.join("/");
+        let under = |root: &str| {
+            path.strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !under(&self.kernel_rel) {
+            return Err(format!(
+                "{path} is outside {}/; migrations change only {}/",
+                self.kernel_rel, self.kernel_rel
+            ));
+        }
+        if self.protected.iter().any(|p| path == *p || under(p)) {
+            return Err(format!(
+                "{path} is protected; migrations never stage or remove it"
+            ));
+        }
+        Ok(path)
+    }
+
+    /// A manifest path read back from disk.
+    fn checked(&self, path: &str) -> Result<PathBuf, String> {
+        match self.allowed(Path::new(path)) {
+            Ok(canonical) if canonical == path => Ok(PathBuf::from(path)),
+            Ok(_) => Err(format!("{path} is not in canonical form")),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn exists(path: &Path) -> bool {
@@ -369,18 +503,54 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Create `path` and any missing parents with `mode` (not reduced by the
+/// umask), syncing each parent that gained an entry. An existing component
+/// must be a real directory.
+fn create_dirs(path: &Path, mode: u32) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is not a real directory", path.display()),
+            ));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    create_dirs(parent, mode)?;
+    match fs::create_dir(path) {
+        Ok(()) => {
+            set_mode(path, mode)?;
+            sync_dir(parent)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => create_dirs(path, mode),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MigrationError> {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(".tmp");
-    let tmp = path.with_file_name(name);
+    let tmp = tmp_of(path);
     let _ = fs::remove_file(&tmp);
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut file = options.open(&tmp).map_err(io(&tmp))?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(io(&tmp))?;
+    // Explicitly: the daemon runs with umask 0077 (T04 §4.2).
+    set_mode(&tmp, mode).map_err(io(&tmp))?;
     file.write_all(bytes).map_err(io(&tmp))?;
     file.sync_all().map_err(io(&tmp))?;
     fs::rename(&tmp, path).map_err(io(path))?;
@@ -388,27 +558,26 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MigrationErr
     sync_dir(dir).map_err(io(dir))
 }
 
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
-fn create_parent(path: &Path) -> io::Result<()> {
-    path.parent().map_or(Ok(()), create_private_dir)
+fn tmp_of(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".tmp");
+    path.with_file_name(name)
 }
 
 /// Read `VERSION`: `None` when it does not exist.
 ///
 /// # Errors
-/// Unreadable, or not a single positive decimal integer with an optional
-/// trailing newline.
-pub fn read_version(home: &Path) -> Result<Option<u32>, MigrationError> {
-    let path = home.join("VERSION");
-    let text = match fs::read_to_string(&path) {
+/// Unreadable, not a regular file, or not a single positive decimal integer
+/// with an optional trailing newline.
+pub fn read_version(paths: &Paths) -> Result<Option<u32>, MigrationError> {
+    let path = paths.version_file();
+    match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(MigrationError::Io { path, source }),
+        Ok(meta) if !meta.is_file() => return Err(MigrationError::VersionInvalid(path)),
+        Ok(_) => {}
+    }
+    let text = match fs::read_to_string(&path) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             return Err(MigrationError::VersionInvalid(path));
         }
@@ -425,12 +594,8 @@ pub fn read_version(home: &Path) -> Result<Option<u32>, MigrationError> {
     }
 }
 
-fn write_version(home: &Path, version: u32) -> Result<(), MigrationError> {
-    write_atomic(
-        &home.join("VERSION"),
-        format!("{version}\n").as_bytes(),
-        0o644,
-    )
+fn write_version(layout: &Layout, version: u32) -> Result<(), MigrationError> {
+    write_atomic(&layout.version, format!("{version}\n").as_bytes(), 0o644)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, MigrationError> {
@@ -458,26 +623,22 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), MigrationError
     write_atomic(path, &bytes, 0o600)
 }
 
-fn read_journal(home: &Path) -> Result<Option<Journal>, MigrationError> {
-    read_json(&journal_path(home))
+fn read_journal(layout: &Layout) -> Result<Option<Journal>, MigrationError> {
+    read_json(&layout.journal())
 }
 
-fn write_journal(home: &Path, journal: &Journal) -> Result<(), MigrationError> {
-    let dir = migrations_dir(home);
-    create_private_dir(&dir).map_err(io(&dir))?;
-    write_json(&journal_path(home), journal)
+fn write_journal(layout: &Layout, journal: &Journal) -> Result<(), MigrationError> {
+    create_dirs(&layout.migrations, 0o700).map_err(io(&layout.migrations))?;
+    write_json(&layout.journal(), journal)
 }
 
-fn clear_journal(home: &Path) -> Result<(), MigrationError> {
-    let path = journal_path(home);
+fn clear_journal(layout: &Layout) -> Result<(), MigrationError> {
+    let path = layout.journal();
     match fs::remove_file(&path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             Err(MigrationError::Io { path, source: e })
         }
-        _ => {
-            let dir = migrations_dir(home);
-            sync_dir(&dir).map_err(io(&dir))
-        }
+        _ => sync_dir(&layout.migrations).map_err(io(&layout.migrations)),
     }
 }
 
@@ -489,42 +650,16 @@ fn read_manifest(backup: &Path) -> Result<Option<Manifest>, MigrationError> {
     read_json(&manifest_path(backup))
 }
 
-/// A path relative to `$ANDROMEDA_HOME` in its canonical `/`-joined form, or
-/// why a migration may not touch it.
-fn allowed(rel: &Path) -> Result<String, String> {
-    let mut parts = Vec::new();
-    for component in rel.components() {
-        match component {
-            Component::Normal(part) => parts.push(
-                part.to_str()
-                    .ok_or_else(|| format!("{} is not UTF-8", rel.display()))?,
-            ),
-            _ => return Err(format!("{} is not a plain relative path", rel.display())),
-        }
-    }
-    let path = parts.join("/");
-    if path.is_empty() {
-        return Err("an empty path".to_owned());
-    }
-    if PROTECTED.iter().any(|p| {
-        path == *p
-            || path
-                .strip_prefix(p)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }) {
-        return Err(format!(
-            "{path} is protected; migrations never stage or remove it"
-        ));
-    }
-    Ok(path)
-}
-
-/// A manifest path read back from disk.
-fn checked(path: &str) -> Result<PathBuf, String> {
-    match allowed(Path::new(path)) {
-        Ok(canonical) if canonical == path => Ok(PathBuf::from(path)),
-        Ok(_) => Err(format!("{path} is not in canonical form")),
-        Err(e) => Err(e),
+fn remove_tree(path: &Path) -> Result<(), MigrationError> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(MigrationError::Io {
+            path: path.to_owned(),
+            source: e,
+        }),
+        _ => match path.parent() {
+            Some(parent) if exists(parent) => sync_dir(parent).map_err(io(parent)),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -537,12 +672,16 @@ fn live_file(path: &Path) -> Result<Option<Metadata>, String> {
     }
 }
 
-fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+/// The sha256 of a regular file (never through a symbolic link).
+fn sha256_file(path: &Path) -> Result<String, String> {
+    if live_file(path)?.is_none() {
+        return Err(format!("{} does not exist", path.display()));
+    }
+    let mut file = File::open(path).map_err(|e| describe(path, &e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(&mut buf).map_err(|e| describe(path, &e))?;
         if n == 0 {
             break;
         }
@@ -597,22 +736,33 @@ fn tree_size(path: &Path) -> u64 {
 }
 
 /// Anything but directories under this module's part of `kernel/`.
-fn has_owned_content(home: &Path) -> Result<bool, MigrationError> {
-    for top in ["migrations", "sessions", "audit", "tasks", "usage"] {
-        let dir = kernel(home).join(top);
-        match fs::symlink_metadata(&dir) {
+fn has_owned_content(layout: &Layout) -> Result<bool, MigrationError> {
+    for dir in &layout.tops {
+        match fs::symlink_metadata(dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(MigrationError::Io { path: dir, source }),
+            Err(source) => {
+                return Err(MigrationError::Io {
+                    path: dir.clone(),
+                    source,
+                });
+            }
             Ok(meta) if !meta.is_dir() => return Ok(true),
             Ok(_) => {
                 let mut files = Vec::new();
-                if walk(&dir, Path::new(""), &mut files).is_err() || !files.is_empty() {
+                if walk(dir, Path::new(""), &mut files).is_err() || !files.is_empty() {
                     return Ok(true);
                 }
             }
         }
     }
     Ok(false)
+}
+
+fn ensure_owned_dirs(layout: &Layout) -> Result<(), MigrationError> {
+    for dir in &layout.owned {
+        create_dirs(dir, 0o700).map_err(io(dir))?;
+    }
+    Ok(())
 }
 
 fn check_chain(migrations: &[Migration], current: u32) -> Result<(), MigrationError> {
@@ -663,7 +813,9 @@ impl Renamer {
         if self.crash_after == Some(self.done) {
             return Err(Interrupt::Crash);
         }
-        create_parent(to).map_err(|e| describe(to, &e))?;
+        if let Some(parent) = to.parent() {
+            create_dirs(parent, 0o700).map_err(|e| describe(parent, &e))?;
+        }
         fs::rename(from, to).map_err(|e| describe(from, &e))?;
         self.done += 1;
         for path in [from, to] {
@@ -676,7 +828,9 @@ impl Renamer {
 
     fn sync(&mut self) -> Result<(), Interrupt> {
         for dir in std::mem::take(&mut self.dirs) {
-            sync_dir(&dir).map_err(|e| describe(&dir, &e))?;
+            if exists(&dir) {
+                sync_dir(&dir).map_err(|e| describe(&dir, &e))?;
+            }
         }
         Ok(())
     }
@@ -686,10 +840,10 @@ impl Renamer {
 ///
 /// # Errors
 /// See [`MigrationError::code`]. `VERSION` keeps its old value on any error.
-pub fn ensure_volume(home: &Path, now: DateTime<Utc>) -> Result<VolumeStatus, MigrationError> {
+pub fn ensure_volume(paths: &Paths, now: DateTime<Utc>) -> Result<VolumeStatus, MigrationError> {
     let available = |path: &Path| fs4::available_space(path);
     ensure_volume_with(
-        home,
+        paths,
         now,
         &Options {
             migrations: MIGRATIONS,
@@ -706,13 +860,14 @@ pub fn ensure_volume(home: &Path, now: DateTime<Utc>) -> Result<VolumeStatus, Mi
 /// # Errors
 /// See [`MigrationError::code`].
 pub fn ensure_volume_with(
-    home: &Path,
+    paths: &Paths,
     now: DateTime<Utc>,
     options: &Options<'_>,
 ) -> Result<VolumeStatus, MigrationError> {
     check_chain(options.migrations, options.current)?;
-    let Some(found) = read_version(home)? else {
-        return initialize(home, options.current);
+    let layout = Layout::new(paths);
+    let Some(found) = read_version(paths)? else {
+        return initialize(&layout, options.current);
     };
     if found > options.current {
         return Err(MigrationError::VersionTooNew {
@@ -720,31 +875,42 @@ pub fn ensure_volume_with(
             supported: options.current,
         });
     }
-    let mut journal = read_journal(home)?;
-    if let Some(j) = &journal
-        && j.phase == Phase::Undo
-    {
-        return Err(MigrationError::UndoInProgress {
-            from: j.from,
-            to: j.to,
-        });
+    let mut journal = read_journal(&layout)?;
+    match &journal {
+        Some(j) if j.phase == Phase::Unknown => return Err(MigrationError::JournalUnknown),
+        Some(j) if j.phase == Phase::Undo => {
+            return Err(MigrationError::UndoInProgress {
+                from: j.from,
+                to: j.to,
+            });
+        }
+        // Part of the volume may already be in the newer format: a release
+        // that does not know that migration must not run on it.
+        Some(j) if j.phase == Phase::Commit && j.from == found && j.to > options.current => {
+            return Err(MigrationError::CommitUnfinished {
+                from: j.from,
+                to: j.to,
+            });
+        }
+        _ => {}
     }
+    ensure_owned_dirs(&layout)?;
     if let Some(j) = journal
         .as_mut()
         .filter(|j| j.phase == Phase::Commit && j.to == found)
     {
         // The crash came after `VERSION` was written and before the journal
         // recorded the step.
-        let manifest = read_manifest(&backup_dir(home, j.from))?
-            .ok_or(MigrationError::BackupMissing { from: j.from })?;
-        finish_step(home, j, &manifest, 0)?;
+        let manifest = read_manifest(&layout.backup(j.from))?
+            .ok_or(MigrationError::ManifestMissing { from: j.from })?;
+        finish_step(&layout, j, &manifest, 0)?;
     }
     if found == options.current {
         return Ok(VolumeStatus::Current { version: found });
     }
     let mut steps = Vec::new();
     for migration in &options.migrations[usize::try_from(found - 1).unwrap_or(usize::MAX)..] {
-        let done = run_step(home, now, migration, journal.take(), options)?;
+        let done = run_step(&layout, now, migration, journal.take(), options)?;
         steps.extend(done.steps.last().cloned());
         journal = Some(done);
     }
@@ -755,24 +921,22 @@ pub fn ensure_volume_with(
     })
 }
 
-fn initialize(home: &Path, current: u32) -> Result<VolumeStatus, MigrationError> {
-    if has_owned_content(home)? {
-        return Err(MigrationError::Unversioned(home.join("VERSION")));
+fn initialize(layout: &Layout, current: u32) -> Result<VolumeStatus, MigrationError> {
+    if has_owned_content(layout)? {
+        return Err(MigrationError::Unversioned(layout.version.clone()));
     }
-    // A crash before `VERSION` leaves only empty directories, which the next
-    // start accepts as an unfinished first initialization.
-    for dir in OWNED_DIRS {
-        let path = kernel(home).join(dir);
-        create_private_dir(&path).map_err(io(&path))?;
-    }
-    let dir = kernel(home);
-    sync_dir(&dir).map_err(io(&dir))?;
-    write_version(home, current)?;
+    // 00 §3.3: the volume root is 0755, kernel/ and below 0700. A crash
+    // before `VERSION` leaves only empty directories, which the next start
+    // accepts as an unfinished first initialization.
+    create_dirs(&layout.home, 0o755).map_err(io(&layout.home))?;
+    create_dirs(&layout.kernel, 0o700).map_err(io(&layout.kernel))?;
+    ensure_owned_dirs(layout)?;
+    write_version(layout, current)?;
     Ok(VolumeStatus::Initialized { version: current })
 }
 
 fn run_step(
-    home: &Path,
+    layout: &Layout,
     now: DateTime<Utc>,
     migration: &Migration,
     journal: Option<Journal>,
@@ -808,54 +972,62 @@ fn run_step(
             started_at: now,
         },
     };
-    let work = work_dir(home, to);
-    let backup = backup_dir(home, from);
+    let work = layout.work(to);
+    let backup = layout.backup(from);
     let started = Instant::now();
     if j.phase == Phase::Prepare {
-        precheck(home, migration, options)?;
+        precheck(layout, migration, options)?;
         j.error = None;
-        write_journal(home, &j)?;
-        let manifest = prepare_step(home, &work, &backup, migration, now)
-            .map_err(|e| fail(home, &mut j, migration, e))?;
+        write_journal(layout, &j)?;
+        let manifest = prepare_step(layout, &work, &backup, migration, now)
+            .map_err(|e| fail(layout, &mut j, migration, e))?;
+        if options.faults.crash_in_prepare {
+            return Err(crash(&work));
+        }
+        if options.faults.crash_writing_manifest {
+            let path = tmp_of(&manifest_path(&backup));
+            fs::write(&path, b"{\"format_version\":1,").map_err(io(&path))?;
+            return Err(crash(&path));
+        }
         write_json(&manifest_path(&backup), &manifest)?;
         j.phase = Phase::Commit;
-        write_journal(home, &j)?;
+        write_journal(layout, &j)?;
     }
-    let mut manifest = read_manifest(&backup)?.ok_or(MigrationError::BackupMissing { from })?;
+    let mut manifest = read_manifest(&backup)?.ok_or(MigrationError::ManifestMissing { from })?;
     match commit(
-        home,
+        layout,
         &work,
         &backup,
         &manifest,
         options.faults.crash_after_renames,
     ) {
         Ok(()) => {}
-        Err(Interrupt::Crash) => return Err(crash(home)),
-        Err(Interrupt::Error(e)) => return Err(fail(home, &mut j, migration, e)),
+        Err(Interrupt::Crash) => return Err(crash(&work)),
+        Err(Interrupt::Error(e)) => return Err(fail(layout, &mut j, migration, e)),
     }
     if manifest.committed_at.is_none() {
         manifest.committed_at = Some(now);
         write_json(&manifest_path(&backup), &manifest)?;
     }
-    write_version(home, to)?;
+    write_version(layout, to)?;
     if options.faults.crash_after_version {
-        return Err(crash(home));
+        return Err(crash(&layout.version));
     }
-    finish_step(home, &mut j, &manifest, elapsed_ms(started))?;
+    finish_step(layout, &mut j, &manifest, elapsed_ms(started))?;
     Ok(j)
 }
 
 fn precheck(
-    home: &Path,
+    layout: &Layout,
     migration: &Migration,
     options: &Options<'_>,
 ) -> Result<(), MigrationError> {
     let needed: u64 = migration
         .touches
         .iter()
-        .map(|t| tree_size(&home.join(t)))
+        .map(|t| tree_size(&layout.home.join(t)))
         .sum();
-    let available = (options.available)(home).map_err(io(home))?;
+    let available = (options.available)(&layout.home).map_err(io(&layout.home))?;
     if available < needed.saturating_mul(2) {
         return Err(MigrationError::InsufficientSpace {
             from: migration.from,
@@ -868,10 +1040,10 @@ fn precheck(
 }
 
 /// Record a failed phase in the journal and keep `VERSION`.
-fn fail(home: &Path, j: &mut Journal, migration: &Migration, error: String) -> MigrationError {
+fn fail(layout: &Layout, j: &mut Journal, migration: &Migration, error: String) -> MigrationError {
     j.error = Some(error.clone());
     // The step's own error matters more than a failure to record it.
-    let _ = write_journal(home, j);
+    let _ = write_journal(layout, j);
     MigrationError::Failed {
         from: j.from,
         to: j.to,
@@ -882,7 +1054,7 @@ fn fail(home: &Path, j: &mut Journal, migration: &Migration, error: String) -> M
 }
 
 fn finish_step(
-    home: &Path,
+    layout: &Layout,
     j: &mut Journal,
     manifest: &Manifest,
     ms: u64,
@@ -896,13 +1068,12 @@ fn finish_step(
     });
     j.phase = Phase::DonePendingAudit;
     j.error = None;
-    write_journal(home, j)?;
-    let _ = fs::remove_dir_all(work_dir(home, j.to));
-    Ok(())
+    write_journal(layout, j)?;
+    remove_tree(&layout.work(j.to))
 }
 
 fn prepare_step(
-    home: &Path,
+    layout: &Layout,
     work: &Path,
     backup: &Path,
     migration: &Migration,
@@ -911,26 +1082,30 @@ fn prepare_step(
     if exists(work) {
         fs::remove_dir_all(work).map_err(|e| describe(work, &e))?;
     }
-    create_private_dir(work).map_err(|e| describe(work, &e))?;
+    create_dirs(work, 0o700).map_err(|e| describe(work, &e))?;
     if exists(backup) {
-        // Only a manifest from an earlier, uncommitted prepare may be here.
+        // Only the manifest of an earlier prepare that did not reach the
+        // commit may be here, possibly as its temporary file.
         let stray = fs::read_dir(backup)
             .map_err(|e| describe(backup, &e))?
             .filter_map(Result::ok)
-            .any(|e| e.file_name() != "manifest.json");
+            .any(|e| e.file_name() != "manifest.json" && e.file_name() != "manifest.json.tmp");
         if stray {
             return Err(format!("{} already holds files", backup.display()));
         }
         fs::remove_dir_all(backup).map_err(|e| describe(backup, &e))?;
     }
-    create_private_dir(backup).map_err(|e| describe(backup, &e))?;
-    let prepared = (migration.prepare)(&MigrationCtx { home, work })?;
-    plan(home, work, &prepared, migration, now)
+    create_dirs(backup, 0o700).map_err(|e| describe(backup, &e))?;
+    let prepared = (migration.prepare)(&MigrationCtx {
+        home: &layout.home,
+        work,
+    })?;
+    plan(layout, work, &prepared, migration, now)
 }
 
 /// The manifest of a prepared step: what the commit will move and create.
 fn plan(
-    home: &Path,
+    layout: &Layout,
     work: &Path,
     prepared: &Prepared,
     migration: &Migration,
@@ -942,30 +1117,39 @@ fn plan(
     let mut seen = BTreeSet::new();
     let mut moved = Vec::new();
     let mut created = Vec::new();
-    let moved_file = |rel: &Path, path: String, meta: &Metadata| -> Result<MovedFile, String> {
-        let live = home.join(rel);
-        let sha256 = sha256_file(&live).map_err(|e| describe(&live, &e))?;
+    let mut created_dirs = BTreeSet::new();
+    let moved_file = |live: &Path, path: String, meta: &Metadata| -> Result<MovedFile, String> {
         Ok(MovedFile {
             path,
-            sha256,
+            sha256: sha256_file(live)?,
             mode: mode_string(meta),
         })
     };
     for rel in &staged {
-        let path = allowed(rel)?;
+        let path = layout.allowed(rel)?;
+        let live = layout.real(&layout.home, rel)?;
         seen.insert(path.clone());
-        match live_file(&home.join(rel))? {
-            Some(meta) => moved.push(moved_file(rel, path, &meta)?),
-            None => created.push(path),
+        if let Some(meta) = live_file(&live)? {
+            moved.push(moved_file(&live, path, &meta)?);
+        } else {
+            let mut dir = rel.parent();
+            while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+                if !exists(&layout.home.join(d)) {
+                    created_dirs.insert(rel_string(d));
+                }
+                dir = d.parent();
+            }
+            created.push(path);
         }
     }
     for rel in &prepared.remove {
-        let path = allowed(rel)?;
+        let path = layout.allowed(rel)?;
         if !seen.insert(path.clone()) {
             return Err(format!("{path} is both staged and removed"));
         }
-        let meta = live_file(&home.join(rel))?.ok_or_else(|| format!("{path} does not exist"))?;
-        moved.push(moved_file(rel, path, &meta)?);
+        let live = layout.real(&layout.home, rel)?;
+        let meta = live_file(&live)?.ok_or_else(|| format!("{path} does not exist"))?;
+        moved.push(moved_file(&live, path, &meta)?);
     }
     Ok(Manifest {
         format_version: MANIFEST_FORMAT,
@@ -978,13 +1162,16 @@ fn plan(
         created_by: format!("andromedad {}", env!("CARGO_PKG_VERSION")),
         moved,
         created,
+        // Parents sort before their children.
+        created_dirs: created_dirs.into_iter().collect(),
     })
 }
 
 /// Idempotent: every rename is skipped once its source is gone, and a live
-/// file is moved to the backup only while the backup has no copy.
+/// file is moved to the backup only while the backup has no copy and only
+/// if it is still the file the manifest recorded.
 fn commit(
-    home: &Path,
+    layout: &Layout,
     work: &Path,
     backup: &Path,
     manifest: &Manifest,
@@ -992,9 +1179,17 @@ fn commit(
 ) -> Result<(), Interrupt> {
     let mut renamer = Renamer::new(crash_after);
     for moved in &manifest.moved {
-        let rel = checked(&moved.path)?;
-        let (live, saved, staged) = (home.join(&rel), backup.join(&rel), work.join(&rel));
+        let rel = layout.checked(&moved.path)?;
+        let live = layout.real(&layout.home, &rel)?;
+        let saved = layout.real(backup, &rel)?;
+        let staged = layout.real(work, &rel)?;
         if !exists(&saved) && exists(&live) {
+            if sha256_file(&live)? != moved.sha256 {
+                return Err(Interrupt::Error(format!(
+                    "{} changed after the migration was prepared",
+                    moved.path
+                )));
+            }
             renamer.mv(&live, &saved)?;
         }
         if exists(&staged) {
@@ -1002,10 +1197,11 @@ fn commit(
         }
     }
     for path in &manifest.created {
-        let rel = checked(path)?;
-        let staged = work.join(&rel);
+        let rel = layout.checked(path)?;
+        let staged = layout.real(work, &rel)?;
+        let live = layout.real(&layout.home, &rel)?;
         if exists(&staged) {
-            renamer.mv(&staged, &home.join(&rel))?;
+            renamer.mv(&staged, &live)?;
         }
     }
     renamer.sync()
@@ -1017,17 +1213,17 @@ fn commit(
 ///
 /// # Errors
 /// The journal cannot be read.
-pub fn pending_audit(home: &Path) -> Result<Option<Journal>, MigrationError> {
-    Ok(read_journal(home)?.filter(|j| j.phase == Phase::DonePendingAudit))
+pub fn pending_audit(paths: &Paths) -> Result<Option<Journal>, MigrationError> {
+    Ok(read_journal(&Layout::new(paths))?.filter(|j| j.phase == Phase::DonePendingAudit))
 }
 
 /// Remove the journal once its migration is audited.
 ///
 /// # Errors
 /// The journal cannot be removed.
-pub fn clear_pending_audit(home: &Path) -> Result<(), MigrationError> {
-    if pending_audit(home)?.is_some() {
-        clear_journal(home)?;
+pub fn clear_pending_audit(paths: &Paths) -> Result<(), MigrationError> {
+    if pending_audit(paths)?.is_some() {
+        clear_journal(&Layout::new(paths))?;
     }
     Ok(())
 }
@@ -1036,117 +1232,192 @@ pub fn clear_pending_audit(home: &Path) -> Result<(), MigrationError> {
 ///
 /// # Errors
 /// A manifest cannot be read.
-pub fn list_backups(home: &Path) -> Result<Vec<Manifest>, MigrationError> {
-    let dir = migrations_dir(home).join("backup");
+pub fn list_backups(paths: &Paths) -> Result<Vec<Manifest>, MigrationError> {
+    Ok(backup_dirs(&Layout::new(paths))?
+        .into_iter()
+        .filter_map(|(_, m)| m.filter(|m| m.committed_at.is_some()))
+        .collect())
+}
+
+/// Every `backup/<from>/` with its manifest, if it has one.
+fn backup_dirs(layout: &Layout) -> Result<Vec<(u32, Option<Manifest>)>, MigrationError> {
+    let dir = layout.migrations.join("backup");
     let entries = match fs::read_dir(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(MigrationError::Io { path: dir, source }),
         Ok(entries) => entries,
     };
-    let mut manifests = Vec::new();
+    let mut found = Vec::new();
     for entry in entries {
         let entry = entry.map_err(io(&dir))?;
-        let Some(from) = entry
+        if let Some(from) = entry
             .file_name()
             .to_str()
             .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if let Some(manifest) = read_manifest(&backup_dir(home, from))?
-            && manifest.committed_at.is_some()
         {
-            manifests.push(manifest);
+            found.push((from, read_manifest(&layout.backup(from))?));
         }
     }
-    manifests.sort_by_key(|m| m.from);
-    Ok(manifests)
+    found.sort_by_key(|(from, _)| *from);
+    Ok(found)
 }
 
 /// After the first successful start (startup step 14): start the retention
-/// clock of new backups and delete those older than
-/// [`BACKUP_RETENTION_DAYS`]. Returns the `from` of each deleted backup.
+/// clock of new backups, delete backups older than
+/// [`BACKUP_RETENTION_DAYS`], and remove what interrupted runs left that no
+/// journal refers to (backups without a committed manifest, staging
+/// directories, old `undone/` entries, which may hold old copies of
+/// secrets). Returns the `from` of each deleted committed backup.
 ///
 /// # Errors
-/// A manifest cannot be read or written, or a backup cannot be deleted.
-pub fn note_successful_start(home: &Path, now: DateTime<Utc>) -> Result<Vec<u32>, MigrationError> {
+/// A manifest cannot be read or written, or a directory cannot be deleted.
+pub fn note_successful_start(
+    paths: &Paths,
+    now: DateTime<Utc>,
+) -> Result<Vec<u32>, MigrationError> {
+    let layout = Layout::new(paths);
+    let journal = read_journal(&layout)?;
+    let busy = journal.as_ref().filter(|j| {
+        matches!(
+            j.phase,
+            Phase::Prepare | Phase::Commit | Phase::Undo | Phase::Unknown
+        )
+    });
+    let keep = Duration::days(BACKUP_RETENTION_DAYS);
     let mut pruned = Vec::new();
-    for mut manifest in list_backups(home)? {
-        let backup = backup_dir(home, manifest.from);
-        match manifest.first_started_at {
-            None => {
-                manifest.first_started_at = Some(now);
-                write_json(&manifest_path(&backup), &manifest)?;
+    for (from, manifest) in backup_dirs(&layout)? {
+        let backup = layout.backup(from);
+        match manifest {
+            Some(mut m) if m.committed_at.is_some() => match m.first_started_at {
+                None => {
+                    m.first_started_at = Some(now);
+                    write_json(&manifest_path(&backup), &m)?;
+                }
+                Some(at) if now - at >= keep => {
+                    remove_tree(&backup)?;
+                    pruned.push(from);
+                }
+                Some(_) => {}
+            },
+            _ if busy.is_some_and(|j| j.from == from) => {}
+            _ => remove_tree(&backup)?,
+        }
+    }
+    if let Ok(entries) = fs::read_dir(layout.migrations.join("work")) {
+        for entry in entries.filter_map(Result::ok) {
+            let to = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok());
+            if busy.is_none_or(|j| Some(j.to) != to) {
+                remove_tree(&entry.path())?;
             }
-            Some(at) if now - at >= Duration::days(BACKUP_RETENTION_DAYS) => {
-                fs::remove_dir_all(&backup).map_err(io(&backup))?;
-                pruned.push(manifest.from);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(layout.undone_root()) {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let at = name
+                .split_once('-')
+                .and_then(|(_, ts)| NaiveDateTime::parse_from_str(ts, "%Y%m%dT%H%M%SZ").ok())
+                .map(|t| t.and_utc());
+            let in_use =
+                busy.is_some_and(|j| j.undone.as_deref().is_some_and(|u| u.ends_with(&name)));
+            if !in_use && at.is_none_or(|at| now - at >= keep) {
+                remove_tree(&entry.path())?;
             }
-            Some(_) => {}
         }
     }
     Ok(pruned)
 }
 
 /// `rescue restore-backup`: undo committed migrations down to schema
-/// `target` (F07 §4.5). The caller holds `kernel/.lock` and has audited
+/// `target` (F07 §4.5), after undoing a migration that stopped before its
+/// commit finished. The caller holds `kernel/.lock` and has audited
 /// `rescue.invoked`. Rerunning after an interruption finishes the undo.
 ///
 /// # Errors
 /// See [`MigrationError::code`]; validation failures change nothing.
 pub fn restore_backup(
-    home: &Path,
+    paths: &Paths,
     target: u32,
     now: DateTime<Utc>,
 ) -> Result<Restored, MigrationError> {
-    restore_backup_with(home, target, now, Faults::default())
+    restore_backup_with(paths, target, now, Faults::default())
 }
 
 /// [`restore_backup`] with crash points.
 ///
 /// # Errors
 /// See [`restore_backup`].
+#[allow(clippy::too_many_lines)] // the F07 §4.5 steps in order
 pub fn restore_backup_with(
-    home: &Path,
+    paths: &Paths,
     target: u32,
     now: DateTime<Utc>,
     faults: Faults,
 ) -> Result<Restored, MigrationError> {
-    let mut version =
-        read_version(home)?.ok_or_else(|| MigrationError::Unversioned(home.join("VERSION")))?;
-    let mut journal = read_journal(home)?;
-    let start = match &journal {
-        Some(j) if matches!(j.phase, Phase::Prepare | Phase::Commit) => {
-            return Err(MigrationError::MigrationInProgress {
-                from: j.from,
-                to: j.to,
-            });
+    let layout = Layout::new(paths);
+    let version =
+        read_version(paths)?.ok_or_else(|| MigrationError::Unversioned(layout.version.clone()))?;
+    let mut journal = read_journal(&layout)?;
+    if journal.as_ref().is_some_and(|j| j.phase == Phase::Unknown) {
+        return Err(MigrationError::JournalUnknown);
+    }
+    let start = journal
+        .as_ref()
+        .filter(|j| j.phase == Phase::Undo)
+        .map_or(version, |j| j.started_from);
+    let mut renamer = Renamer::new(faults.crash_after_renames);
+    let mut undone = Vec::new();
+    let mut settled = false;
+
+    // A prepare changed nothing visible: drop it.
+    if let Some(j) = journal.take_if(|j| j.phase == Phase::Prepare && j.from == version) {
+        remove_tree(&layout.work(j.to))?;
+        let backup = layout.backup(j.from);
+        if read_manifest(&backup)?.is_none_or(|m| m.committed_at.is_none()) {
+            remove_tree(&backup)?;
         }
-        Some(j) if j.phase == Phase::Undo => j.started_from,
-        _ => version,
-    };
-    if let Some(j) = journal.take_if(|j| j.phase == Phase::Undo && j.from == version) {
-        // The crash came after `VERSION` was lowered: only cleanup is left.
-        let backup = backup_dir(home, j.from);
-        if exists(&backup) {
-            fs::remove_dir_all(&backup).map_err(io(&backup))?;
+        clear_journal(&layout)?;
+        settled = true;
+    }
+    // A commit that did not finish, or an undo that did not: put the
+    // original files back by the manifest, keeping `VERSION`.
+    if let Some(j) =
+        journal.take_if(|j| j.from == version && matches!(j.phase, Phase::Commit | Phase::Undo))
+    {
+        let backup = layout.backup(j.from);
+        if let Some(manifest) = read_manifest(&backup)? {
+            validate_step(&layout, &manifest, true)?;
+            let undone_rel = undo_dir_name(&layout, &j, &manifest, now)?;
+            write_journal(
+                &layout,
+                &Journal {
+                    phase: Phase::Undo,
+                    undone: Some(undone_rel.clone()),
+                    ..j.clone()
+                },
+            )?;
+            run_undo(&layout, &undone_rel, &manifest, &mut renamer)?;
+            undone.push(undone_rel);
         }
-        clear_journal(home)?;
-        version = j.from;
-        if target == version {
-            return Ok(Restored {
-                from: start,
-                to: version,
-                undone: j.undone.into_iter().collect(),
-            });
-        }
+        remove_tree(&layout.work(j.to))?;
+        remove_tree(&backup)?;
+        clear_journal(&layout)?;
+        settled = true;
+    }
+    if target == version && settled {
+        return Ok(Restored {
+            from: start,
+            to: version,
+            undone,
+        });
     }
     if target == 0 || target >= version {
         return Err(MigrationError::BadTarget { target, version });
     }
-    let plans = validate_restore(home, target, version, journal.as_ref())?;
-    let mut renamer = Renamer::new(faults.crash_after_renames);
-    let mut undone = Vec::new();
+    let plans = validate_restore(&layout, target, version, journal.as_ref())?;
     for manifest in plans {
         let j = match journal.take() {
             Some(j) if j.phase == Phase::Undo && j.to == manifest.to => j,
@@ -1157,36 +1428,27 @@ pub fn restore_backup_with(
                 started_from: start,
                 steps: Vec::new(),
                 error: None,
-                undone: Some(format!(
-                    "kernel/migrations/undone/{}-{}",
-                    manifest.to,
-                    now.format("%Y%m%dT%H%M%SZ")
-                )),
+                undone: None,
                 started_at: now,
             },
         };
-        write_journal(home, &j)?;
-        let undone_rel = j.undone.clone().unwrap_or_default();
-        let undone_dir = undone_path(home, &undone_rel)?;
-        match undo_step(home, &undone_dir, &manifest, &mut renamer) {
-            Ok(()) => {}
-            Err(Interrupt::Crash) => return Err(crash(home)),
-            Err(Interrupt::Error(error)) => {
-                return Err(MigrationError::Io {
-                    path: undone_dir,
-                    source: io::Error::other(error),
-                });
-            }
-        }
-        write_version(home, manifest.from)?;
+        let undone_rel = undo_dir_name(&layout, &j, &manifest, now)?;
+        write_journal(
+            &layout,
+            &Journal {
+                undone: Some(undone_rel.clone()),
+                ..j
+            },
+        )?;
+        run_undo(&layout, &undone_rel, &manifest, &mut renamer)?;
+        write_version(&layout, manifest.from)?;
         if faults.crash_after_version {
-            return Err(crash(home));
+            return Err(crash(&layout.version));
         }
-        let backup = backup_dir(home, manifest.from);
-        fs::remove_dir_all(&backup).map_err(io(&backup))?;
+        remove_tree(&layout.backup(manifest.from))?;
         undone.push(undone_rel);
     }
-    clear_journal(home)?;
+    clear_journal(&layout)?;
     Ok(Restored {
         from: start,
         to: target,
@@ -1194,29 +1456,107 @@ pub fn restore_backup_with(
     })
 }
 
-/// `kernel/migrations/undone/<name>`, as read back from the journal.
-fn undone_path(home: &Path, rel: &str) -> Result<PathBuf, MigrationError> {
-    let name = rel
-        .strip_prefix("kernel/migrations/undone/")
-        .unwrap_or_default();
-    let plain = Path::new(name).components().count() == 1
-        && matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        );
-    if plain && !name.contains('/') {
-        Ok(home.join(rel))
+/// The journal's `undone` directory, or a new one; it must lie in
+/// `kernel/migrations/undone/`.
+fn undo_dir_name(
+    layout: &Layout,
+    j: &Journal,
+    manifest: &Manifest,
+    now: DateTime<Utc>,
+) -> Result<String, MigrationError> {
+    let root = rel_string(
+        layout
+            .undone_root()
+            .strip_prefix(&layout.home)
+            .unwrap_or(&layout.undone_root()),
+    );
+    let rel = j
+        .undone
+        .clone()
+        .unwrap_or_else(|| format!("{root}/{}-{}", manifest.to, now.format("%Y%m%dT%H%M%SZ")));
+    let name = rel.strip_prefix(&format!("{root}/")).unwrap_or_default();
+    let mut parts = Path::new(name).components();
+    if matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none() {
+        Ok(rel)
     } else {
         Err(MigrationError::BackupMismatch {
             path: "kernel/migrations/journal.json".to_owned(),
-            reason: format!("undone directory {rel:?} is not under kernel/migrations/undone/"),
+            reason: format!("undone directory {rel:?} is not under {root}/"),
         })
     }
 }
 
+fn run_undo(
+    layout: &Layout,
+    undone_rel: &str,
+    manifest: &Manifest,
+    renamer: &mut Renamer,
+) -> Result<(), MigrationError> {
+    let undone = layout.home.join(undone_rel);
+    match undo_step(layout, &undone, manifest, renamer) {
+        Ok(()) => Ok(()),
+        Err(Interrupt::Crash) => Err(crash(&undone)),
+        Err(Interrupt::Error(error)) => Err(MigrationError::Io {
+            path: undone,
+            source: io::Error::other(error),
+        }),
+    }
+}
+
+/// Check one manifest before anything moves. `in_progress` allows a step
+/// that was never committed, whose originals may still be live.
+fn validate_step(
+    layout: &Layout,
+    manifest: &Manifest,
+    in_progress: bool,
+) -> Result<(), MigrationError> {
+    let mismatch = |path: &str, reason: &str| MigrationError::BackupMismatch {
+        path: path.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let from = manifest.from;
+    let name = format!("kernel/migrations/backup/{from}/manifest.json");
+    if manifest.format_version != MANIFEST_FORMAT {
+        return Err(mismatch(&name, "unsupported format_version"));
+    }
+    if manifest.to != from + 1 || (!in_progress && manifest.committed_at.is_none()) {
+        return Err(mismatch(&name, "not a committed migration for this schema"));
+    }
+    let backup = layout.backup(from);
+    for moved in &manifest.moved {
+        let rel = layout
+            .checked(&moved.path)
+            .map_err(|e| mismatch(&moved.path, &e))?;
+        let saved = layout
+            .real(&backup, &rel)
+            .map_err(|e| mismatch(&moved.path, &e))?;
+        let live = layout
+            .real(&layout.home, &rel)
+            .map_err(|e| mismatch(&moved.path, &e))?;
+        let candidate = if exists(&saved) {
+            saved
+        } else if in_progress {
+            live
+        } else {
+            return Err(mismatch(&moved.path, "missing from the backup"));
+        };
+        let sha256 = sha256_file(&candidate).map_err(|e| mismatch(&moved.path, &e))?;
+        if sha256 != moved.sha256 {
+            return Err(mismatch(&moved.path, "sha256 differs from the manifest"));
+        }
+    }
+    for path in manifest.created.iter().chain(&manifest.created_dirs) {
+        let rel = layout.checked(path).map_err(|e| mismatch(path, &e))?;
+        layout
+            .real(&layout.home, &rel)
+            .map_err(|e| mismatch(path, &e))?;
+    }
+    Ok(())
+}
+
 /// Check every step from `version` down to `target` before changing anything.
 fn validate_restore(
-    home: &Path,
+    layout: &Layout,
     target: u32,
     version: u32,
     journal: Option<&Journal>,
@@ -1224,75 +1564,67 @@ fn validate_restore(
     let mut plans = Vec::new();
     for to in ((target + 1)..=version).rev() {
         let from = to - 1;
-        let backup = backup_dir(home, from);
-        let Some(manifest) = read_manifest(&backup)? else {
-            return Err(if list_backups(home)?.is_empty() {
+        let Some(manifest) = read_manifest(&layout.backup(from))? else {
+            return Err(if backup_dirs(layout)?.iter().all(|(_, m)| m.is_none()) {
                 MigrationError::NothingToUndo
             } else {
                 MigrationError::BackupMissing { from }
             });
         };
-        let mismatch = |path: &str, reason: &str| MigrationError::BackupMismatch {
-            path: path.to_owned(),
-            reason: reason.to_owned(),
-        };
-        let manifest_name = format!("kernel/migrations/backup/{from}/manifest.json");
-        if manifest.format_version != MANIFEST_FORMAT {
-            return Err(mismatch(&manifest_name, "unsupported format_version"));
-        }
-        if manifest.from != from || manifest.to != to || manifest.committed_at.is_none() {
-            return Err(mismatch(
-                &manifest_name,
-                "not a committed migration for this schema",
-            ));
+        if manifest.from != from {
+            return Err(MigrationError::BackupMismatch {
+                path: format!("kernel/migrations/backup/{from}/manifest.json"),
+                reason: "not a committed migration for this schema".into(),
+            });
         }
         let resuming = journal.is_some_and(|j| j.phase == Phase::Undo && j.to == to);
-        for moved in &manifest.moved {
-            let rel = checked(&moved.path).map_err(|e| mismatch(&moved.path, &e))?;
-            let saved = backup.join(&rel);
-            let candidate = if exists(&saved) {
-                saved
-            } else if resuming {
-                home.join(&rel)
-            } else {
-                return Err(mismatch(&moved.path, "missing from the backup"));
-            };
-            let sha256 = sha256_file(&candidate).map_err(io(&candidate))?;
-            if sha256 != moved.sha256 {
-                return Err(mismatch(&moved.path, "sha256 differs from the manifest"));
-            }
-        }
-        for path in &manifest.created {
-            checked(path).map_err(|e| mismatch(path, &e))?;
-        }
+        validate_step(layout, &manifest, resuming)?;
         plans.push(manifest);
     }
     Ok(plans)
 }
 
 fn undo_step(
-    home: &Path,
+    layout: &Layout,
     undone: &Path,
     manifest: &Manifest,
     renamer: &mut Renamer,
 ) -> Result<(), Interrupt> {
-    let backup = backup_dir(home, manifest.from);
+    let backup = layout.backup(manifest.from);
     for path in &manifest.created {
-        let rel = checked(path)?;
-        let live = home.join(&rel);
+        let rel = layout.checked(path)?;
+        let live = layout.real(&layout.home, &rel)?;
         if exists(&live) {
-            renamer.mv(&live, &undone.join(&rel))?;
+            renamer.mv(&live, &layout.real(undone, &rel)?)?;
         }
     }
     for moved in &manifest.moved {
-        let rel = checked(&moved.path)?;
-        let (live, saved) = (home.join(&rel), backup.join(&rel));
+        let rel = layout.checked(&moved.path)?;
+        let saved = layout.real(&backup, &rel)?;
         if exists(&saved) {
+            if live_file(&saved)?.is_none() {
+                return Err(Interrupt::Error(format!(
+                    "{} is not a regular file",
+                    saved.display()
+                )));
+            }
+            let live = layout.real(&layout.home, &rel)?;
             if exists(&live) {
-                renamer.mv(&live, &undone.join(&rel))?;
+                renamer.mv(&live, &layout.real(undone, &rel)?)?;
             }
             renamer.mv(&saved, &live)?;
         }
     }
-    renamer.sync()
+    renamer.sync()?;
+    // Directories the commit created go too, children first, when empty.
+    for dir in manifest.created_dirs.iter().rev() {
+        let rel = layout.checked(dir)?;
+        let path = layout.real(&layout.home, &rel)?;
+        if fs::remove_dir(&path).is_ok()
+            && let Some(parent) = path.parent()
+        {
+            sync_dir(parent).map_err(|e| describe(parent, &e))?;
+        }
+    }
+    Ok(())
 }
