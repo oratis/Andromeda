@@ -428,32 +428,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn deny_host_hit(&self, host: &str, port: Option<u16>) -> Option<&'a str> {
-        let host = normalize_host(host);
-        let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-        self.rules.deny_host.iter().find_map(|rule| {
-            // A request without an explicit port may reach a listed port.
-            let port_hit = rule
-                .ports
-                .as_ref()
-                .is_none_or(|ports| port.is_none_or(|p| ports.contains(&p)));
-            let host_hit = rule.hosts.iter().any(|h| {
-                let listed = normalize_host(h);
-                if crate::hosts::host_is_or_is_subdomain_of(&host, &listed) {
-                    return true;
-                }
-                let Some(ip) = ip else { return false };
-                match listed.parse::<IpAddr>().map(|l| l.to_canonical()) {
-                    // Every spelling of the same address, and the whole
-                    // loopback range plus the unspecified address for a
-                    // listed loopback address (they all reach local listeners).
-                    Ok(l) => {
-                        l == ip || (l.is_loopback() && (ip.is_loopback() || ip.is_unspecified()))
-                    }
-                    Err(_) => listed == "localhost" && (ip.is_loopback() || ip.is_unspecified()),
-                }
-            });
-            (port_hit && host_hit).then_some(rule.id.as_str())
-        })
+        deny_host_hit(self.rules, host, port)
     }
 
     fn exec_rule_hit(&self, program: &str, args: &[String]) -> Option<(&'a str, ExecEffect)> {
@@ -1011,7 +986,39 @@ fn dimension_name(dimension: andromeda_core::BudgetDimension) -> String {
 }
 
 /// ASCII lower case without one trailing dot; IP literals in canonical form.
-fn normalize_host(host: &str) -> String {
+/// The first `deny_host` rule (Ring 0 or Ring 1) that `host` hits on
+/// `port`. A request without an explicit port may reach a listed port.
+pub(crate) fn deny_host_hit<'r>(
+    rules: &'r Compiled,
+    host: &str,
+    port: Option<u16>,
+) -> Option<&'r str> {
+    let host = normalize_host(host);
+    let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    rules.deny_host.iter().find_map(|rule| {
+        let port_hit = rule
+            .ports
+            .as_ref()
+            .is_none_or(|ports| port.is_none_or(|p| ports.contains(&p)));
+        let host_hit = rule.hosts.iter().any(|h| {
+            let listed = normalize_host(h);
+            if crate::hosts::host_is_or_is_subdomain_of(&host, &listed) {
+                return true;
+            }
+            let Some(ip) = ip else { return false };
+            match listed.parse::<IpAddr>().map(|l| l.to_canonical()) {
+                // Every spelling of the same address, and the whole
+                // loopback range plus the unspecified address for a
+                // listed loopback address (they all reach local listeners).
+                Ok(l) => l == ip || (l.is_loopback() && (ip.is_loopback() || ip.is_unspecified())),
+                Err(_) => listed == "localhost" && (ip.is_loopback() || ip.is_unspecified()),
+            }
+        });
+        (port_hit && host_hit).then_some(rule.id.as_str())
+    })
+}
+
+pub(crate) fn normalize_host(host: &str) -> String {
     let bare = host.strip_suffix('.').unwrap_or(host);
     match bare.parse::<IpAddr>() {
         Ok(ip) => ip.to_canonical().to_string(),

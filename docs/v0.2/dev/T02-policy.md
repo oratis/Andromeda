@@ -588,6 +588,13 @@ evaluate(rules, env, req, ctx):
 软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
 `manager = other` 只有操作员签发的授权能覆盖。
 
+**现状（出网代理的判定，T06 §4.9.3）**：[`egress.rs`](../../../crates/andromeda-policy/src/egress.rs) 供 `andromedad` 实现执行器的 `EgressPolicy`（执行器因此不依赖本 crate）。
+允许列表统一写成字符串：`host` 或 `.后缀`，只允许某端口时带 `:端口`，带端口的 IPv6 字面量写在方括号里。`egress_hosts(envelope, now)` 给出信封里当时有效的 `Network` 授权快照，
+T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定；`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+（代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*`、`harness-*` 与 operator 的执行逐次判定。`decide_egress(rules, allowed, host, port)` 依次检查：
+主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
+都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`，只有这种情况代理才放行禁止网段里的地址。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)。
+
 ### 4.12 L3 确认摘要
 
 确认对象是下面这个结构，摘要 = `sha256_hex("andromeda.approval.v2\n" + canonical_json(subject))`：
