@@ -104,6 +104,46 @@ fn grant(
     ruleset.add_rule(PathBeneath::new(fd, rights))
 }
 
+/// Add a write rule for a requested write root, opened without following
+/// any symlink in any component (`RESOLVE_NO_SYMLINKS`). `andromedad`
+/// resolved the root before sending it, but the root may not have existed
+/// then: a symlink the tool account planted since must not redirect the
+/// grant. A root that leads through a symlink grants nothing and is listed
+/// in `skipped`.
+fn grant_requested_write(
+    ruleset: RulesetCreated,
+    path: &Path,
+    abi: ABI,
+    count: &mut u32,
+    skipped: &mut Vec<PathBuf>,
+) -> Result<RulesetCreated, RulesetError> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags};
+    let opened = rustix::fs::openat2(
+        CWD,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    );
+    let fd = match opened {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            skipped.push(path.to_owned());
+            return Ok(ruleset);
+        }
+        Err(_) => return Ok(ruleset),
+    };
+    let is_dir = rustix::fs::fstat(&fd)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory);
+    let rights = if is_dir {
+        write_rights(abi)
+    } else {
+        write_rights(abi) & AccessFs::from_file(abi)
+    };
+    *count += 1;
+    ruleset.add_rule(PathBeneath::new(fd, rights))
+}
+
 /// What [`apply`] did, or why it could not.
 pub enum Outcome {
     Applied(AppliedLandlock),
@@ -145,11 +185,17 @@ fn build(
     let mut exclude: Vec<PathBuf> = plan.exclude.clone();
     exclude.extend(hidden.iter().cloned());
     let (mut reads, mut writes, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    let mut requested = Vec::new();
     for root in &plan.read {
         expand(root, &exclude, &list_dir, &mut reads, &mut skipped);
     }
-    for root in plan.write.iter().chain(write_roots) {
+    // The profile's own grants are Ring 0 and checked on disk (P4); the
+    // request's write roots are opened without following symlinks.
+    for root in &plan.write {
         expand(root, &exclude, &list_dir, &mut writes, &mut skipped);
+    }
+    for root in write_roots {
+        expand(root, &exclude, &list_dir, &mut requested, &mut skipped);
     }
 
     let mut ruleset = Ruleset::default()
@@ -181,6 +227,9 @@ fn build(
     }
     for path in &writes {
         created = grant(created, path, write_rights(abi), abi, &mut count)?;
+    }
+    for path in &requested {
+        created = grant_requested_write(created, path, abi, &mut count, &mut skipped)?;
     }
     for path in &plan.devices {
         created = grant(created, path, device_rights(abi, path), abi, &mut count)?;
