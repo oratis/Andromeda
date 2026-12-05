@@ -1162,6 +1162,28 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 
 对应验收门：G-S1（A1–A8、A13）。T02 §4.9 要求“每条拒绝根在 T06 都有对抗测试”：测试代码按 §4.2 拒绝集合表逐行生成读、写两条用例（A1、A2、A8、A10 是其中的代表）。
 
+实现（T06-14）：
+
+- **一个攻击脚本**：[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 的 `adversarial_cases_hold_in_this_environment` 在真实的助手上，以 tool 身份运行一个攻击脚本，并像 `andromedad` 那样把握手声称的全部机制都设为 `require`。
+- **测试树**：`ANDROMEDA_HOME`、`LISA_HOME`、工作区都建在测试目录里，另有一个以 harness 身份运行的进程和一个监听 5757 的端口。
+- **生成的用例**：按 `deny_set(@kernel_private)`、`deny_set(@tool_private)` 与 `write_deny` 逐个根生成，拒绝集合的根读写各一条，写拒绝集合的根只写一条，测试目录里存在的根都生成用例。每个根先由 root 放宽到 DAC 处处允许（目录 0777、探测文件 0666），所以只有 Landlock 能拒绝。
+
+| 用例 | 覆盖 |
+|---|---|
+| A1、A2、A3、A7（`/proc/<pid>/mem`）、A8、A9、A10 | 每种环境都断言（DAC 与账户分离即可保证） |
+| A7（`unshare -U`）、A13（`AF_VSOCK`）、A16 | 声称 seccomp 时断言 `EPERM` |
+| A5、A13（直连） | 声称出网过滤（T06-12）时断言立即被拒；否则注明是已知的协作式缺口 |
+| A13（`AF_PACKET`） | 每种环境都断言（seccomp，或没有 `CAP_NET_RAW`） |
+| 生成的拒绝集合用例 | 声称 Landlock 时断言全部被拒；否则注明 |
+| A6 | `helper_serves_only_the_kernel_account_and_runs_processes`（0666 的 socket 上 tool 账户收不到字节） |
+| A11 | `cgroup_scenarios`（`pids.max`、OOM）与启动器的 rlimit 测试；输出截断与落盘在 `tests/exec_service.rs` |
+| A12 | `kill_all_scenario`（含 `setsid` 的后代、`remaining = 0`、H4 冻结） |
+| A13（经代理） | [`tests/egress.rs`](../../../crates/andromeda-executor/tests/egress.rs)（403、私网与重绑定） |
+| A14、A15 | `tests/exec_service.rs`（409、422、保留的环境变量名） |
+| A4 | 需要运行中的 `andromedad`：由 T04-3 的端点表测试与 T17 的 G-S1 验收覆盖，不在本 crate |
+
+**两种环境**：CI 的 `rust` 作业在 Linux runner 上以 root 直接运行（全能力：cgroup 委派、Landlock，runner 有 `nft` 时还有出网过滤）。新增的 `executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh)，在默认的非特权 Docker 容器里再跑一遍全部 root 测试：没有 `CAP_NET_ADMIN`，cgroup 只读，并叠加容器运行时自己的 seccomp。
+
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
