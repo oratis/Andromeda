@@ -21,7 +21,7 @@ use super::spec::{
     StatusFailure, StatusLine, spec_paths,
 };
 use crate::proto::{
-    Applied, AppliedLandlock, AppliedRlimits, LandlockStatus, SpawnId, SpawnRequest,
+    Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId, SpawnRequest,
 };
 
 /// A step that failed before `execve`.
@@ -146,29 +146,25 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     rustix::thread::set_no_new_privs(true)
         .map_err(|e| Failure::errno("no_new_privs", "PR_SET_NO_NEW_PRIVS", e))?;
 
-    // Step 6: Landlock (T06-4). Until it exists, a requirement fails closed.
-    if request.require.landlock {
-        return Err(Failure::new(
-            "landlock",
-            "Landlock is required but this build cannot apply it",
-        ));
-    }
-    let landlock = AppliedLandlock {
-        status: LandlockStatus::NotEnforced,
-        abi: None,
-        rules: 0,
-        net: false,
-        scopes: Vec::new(),
-        skipped: Vec::new(),
-    };
+    // Step 6: Landlock. Hidden paths are carved out by name, so each must
+    // name a real object, reached without symlinks, as the target.
+    let hidden_found = super::landlock::hidden_paths_resolve(&request.hidden_paths);
+    let landlock = apply_landlock(&spec)?;
+    let hidden_ok = request.hidden_paths.is_empty()
+        || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
 
-    // Step 7: seccomp (T06-5). Same rule.
-    if request.require.seccomp {
-        return Err(Failure::new(
-            "seccomp",
-            "seccomp is required but this build cannot apply it",
-        ));
-    }
+    // Step 7: seccomp, after Landlock so that a filter refusing the
+    // landlock calls could never undo the ruleset. Required → must install.
+    let seccomp = if request.require.seccomp {
+        super::seccomp::apply(resolved.egress_tier)
+            .map_err(|message| Failure::new("seccomp", message))?;
+        Some(AppliedSeccomp {
+            policy: super::seccomp::STANDARD.to_owned(),
+            inet: resolved.egress_tier,
+        })
+    } else {
+        None
+    };
 
     // Step 8: working directory, and the target's umask: the workspace is
     // shared through its group, so group members keep access (T11 §4.6).
@@ -206,10 +202,9 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         no_new_privs: true,
         rlimits,
         landlock,
-        seccomp: None,
+        seccomp,
         cgroup,
-        // Nothing can be hidden without Landlock.
-        hidden_ok: request.hidden_paths.is_empty(),
+        hidden_ok,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -278,6 +273,41 @@ fn raise_oom_score(requested: i32) -> Result<(), Failure> {
         .unwrap_or(i32::MIN);
     std::fs::write(PATH, requested.max(current).to_string())
         .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
+}
+
+/// Step 6: applied only when required, and then it must be fully
+/// enforced: a partial ruleset is not a filesystem boundary.
+fn apply_landlock(spec: &SpawnSpec) -> Result<AppliedLandlock, Failure> {
+    let request = &spec.request;
+    if !request.require.landlock {
+        return Ok(AppliedLandlock {
+            status: LandlockStatus::NotEnforced,
+            abi: None,
+            rules: 0,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+    let plan =
+        spec.resolved.landlock.as_ref().ok_or_else(|| {
+            Failure::new("landlock", "Landlock is required but the spec has no plan")
+        })?;
+    match super::landlock::apply(plan, &request.hidden_paths, &request.write_roots) {
+        super::landlock::Outcome::Applied(applied)
+            if applied.status == LandlockStatus::FullyEnforced =>
+        {
+            Ok(applied)
+        }
+        super::landlock::Outcome::Applied(applied) => Err(Failure::new(
+            "landlock",
+            format!(
+                "Landlock is required but the ruleset is {:?}",
+                applied.status
+            ),
+        )),
+        super::landlock::Outcome::Failed(message) => Err(Failure::new("landlock", message)),
+    }
 }
 
 fn drop_identity(resolved: &Resolved) -> Result<(), Failure> {
@@ -505,4 +535,47 @@ fn apply_rlimits(spec: &SpawnSpec) -> Result<AppliedRlimits, Failure> {
         nproc,
         address_space,
     })
+}
+
+/// `andromeda-sandbox killall <uid> <gid>` (T06 §4.12.8 step ③): become
+/// `uid`, then send `SIGKILL` to every process that identity may signal,
+/// three times 50 ms apart. That reaches processes that left their process
+/// group and cgroup, which nothing else can name.
+pub fn killall(uid: u32, gid: u32) -> ExitCode {
+    let resolved = Resolved {
+        uid,
+        gid,
+        groups: Vec::new(),
+        cgroup_dir: None,
+        rlimits: super::spec::ResolvedRlimits {
+            nofile: 64,
+            nproc: None,
+            address_space: None,
+        },
+        oom_score_adj: 1000,
+        egress_tier: crate::proto::InetRule::Allow,
+        landlock: None,
+    };
+    if uid == 0 || gid == 0 {
+        eprintln!("andromeda-sandbox killall: refusing to act as root");
+        return ExitCode::from(EXIT_LAUNCH_FAILED);
+    }
+    if let Err(failure) = require_single_thread().and_then(|()| drop_identity(&resolved)) {
+        eprintln!(
+            "andromeda-sandbox killall: {}: {}",
+            failure.step, failure.message
+        );
+        return ExitCode::from(EXIT_LAUNCH_FAILED);
+    }
+    for round in 0..3 {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // kill(-1, SIGKILL): rustix sends to `-pid`, and -1 means "every
+        // process this identity may signal, except the caller".
+        if let Some(all) = rustix::process::Pid::from_raw(1) {
+            let _ = rustix::process::kill_process_group(all, rustix::process::Signal::KILL);
+        }
+    }
+    ExitCode::SUCCESS
 }

@@ -10,6 +10,7 @@
 pub mod api;
 pub mod attest;
 pub mod backend;
+pub mod egress;
 pub mod envbuild;
 pub mod launcher;
 pub mod output;
