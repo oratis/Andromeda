@@ -699,7 +699,7 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 
 两个给 T02 的输出（回答 T02 §9 第 7 问）：
 
-- `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明应当包含预测，失败时进程不会运行。T02 依据预测做了决定，所以 `andromedad` 在 `started` 后用 `attest::covers` 核对：实际特性必须包含预测的全部特性，级别必须满足预测的级别；不满足（例如 `hidden_ok` 为假而预测含 `PersonalDataHidden`）就杀掉进程、按启动失败处理（T06-10）。
+- `ctx.isolation.executor` = 按握手能力与 `ExecConstraints.profile` 预测的证明，再受姿态约束（`attest::predicted_for`）：姿态不含 `PersonalDataHidden`（T07 在挂载未知或有 M0 挂载时去掉它），或者姿态为 `personal` 却没有列出任何挂载时，预测里也不给 `PersonalDataHidden`。否则 T02 会按预测放行 L2，而启动后的实际证明给不出这个特性，进程在 `covers` 核对时被杀。握手可用的机制都以 `require = true` 下发，因此执行成功时实际证明应当包含预测，失败时进程不会运行。T02 依据预测做了决定，所以 `andromedad` 在 `started` 后用 `attest::covers` 核对：实际特性必须包含预测的全部特性，级别必须满足预测的级别；不满足（例如 `hidden_ok` 为假而预测含 `PersonalDataHidden`）就杀掉进程、按启动失败处理（T06-10）。
 - `ctx.isolation.harness` = 当前 LISA 进程（以 `service-lisa` 派生）启动时的实际证明；LISA 未运行时为 `{level: None, backend: "none"}`。
 
 预测（`attest::predicted`）：`UidSeparation` 取握手的 `uid_separation`；`NoNewPrivs` 取 `no_new_privs`；`Rlimits` 恒有；`CgroupLimits` 取 `cgroup.delegated`；`Landlock { abi }` 要求 `landlock.fs` 且有 ABI；`Seccomp` 取 `seccomp.available`；`PersonalDataHidden` 要求 Landlock 且档位 `hide_personal_mounts`（隐藏的是除人授予之外的全部个人数据挂载，所以与姿态无关）。随后按档位所用身份（`profile.accounts`）的自检失败项去掉被否定的特性：`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 去掉 `UidSeparation`；`landlock_write` 去掉 `Landlock` 与 `PersonalDataHidden`；`seccomp` 去掉 `Seccomp`；`not_run`（自检尚未运行）与 `spawn`（自检无法运行或无法报告）什么都没有确认，以上全部去掉。助手未连接时为 `none_attestation`。
