@@ -69,7 +69,8 @@ crates/andromeda-env/src/
 
 ```rust
 pub trait HostFs: Send + Sync {
-    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String>;   // 有上限，防异常大文件
+    fn read_bytes(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>>;   // 有上限，防异常大文件
+    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String>;          // read_bytes + UTF-8 校验（默认实现）
     fn exists(&self, path: &Path) -> bool;
     fn list(&self, path: &Path) -> io::Result<Vec<String>>;
     fn kind(&self, path: &Path) -> Option<FileKind>;   // Regular | Dir | Symlink | CharDev{major, minor} | Other
@@ -171,7 +172,7 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 
 每个信号把 `observed` 记成原始值（截断到 128 字符），便于操作员判断。
 
-实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（解码 `\040` 等八进制转义，跳过并计数格式错误的行；读取上限 4 MiB，远大于一般探测文件的 64 KiB：overlay 行带着每一层的路径，跑着很多容器的主机会列出它们全部的挂载）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root（测试用按路径的属主证明：用户放下的标记不算，同时存在的 root 标记照算；物理 x86 上用户放下的 `/.dockerenv` 不改变裸机的结论），`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 只在 x86 与 x86_64 上读，在已有任一容器信号时不产生；`dmi_physical` 的条件见上表。`signals(fs, ctx, notes)`：文件不存在不是证据；存在却读不了（权限、超限、非 UTF-8、不是普通文件）同样不是证据，并在 `notes` 记一条，不当作“不存在”（§4.12）。隐私测试在 `tests/boundary.rs`：对 `FixtureFs` 的访问记录断言从不打开 `*_serial`、`product_uuid`、`machine-id`、主机名（§6）。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
+实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（按字节读取：内核只转义空格、制表符、换行与反斜杠，FUSE 或可移动介质的挂载点名可以含任意字节，一个非 UTF-8 字节不能让整张表读不了；解码 `\040` 等八进制转义，跳过并计数格式错误的行；读取上限 4 MiB，远大于一般探测文件的 64 KiB：overlay 行带着每一层的路径，跑着很多容器的主机会列出它们全部的挂载）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root（测试用按路径的属主证明：用户放下的标记不算，同时存在的 root 标记照算；物理 x86 上用户放下的 `/.dockerenv` 不改变裸机的结论），`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 只在 x86 与 x86_64 上读，在已有任一容器信号时不产生；`dmi_physical` 的条件见上表。`signals(fs, ctx, notes)`：文件不存在不是证据；存在却读不了（权限、超限、非 UTF-8、不是普通文件）同样不是证据，并在 `notes` 记一条，不当作“不存在”（§4.12）。隐私测试在 `tests/boundary.rs`：对 `FixtureFs` 的访问记录断言从不打开 `*_serial`、`product_uuid`、`machine-id`、主机名（§6）。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
 
 #### 4.3.2 CPU 与内存限额（v0.1 `/proc/meminfo` 问题的修正）
 
@@ -239,7 +240,7 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：宿主 `/home` 是独立分区时 root 字段是 `/alice/code`，M3 漏判，会落到 M6（中）。最可靠的方式始终是在部署配置里声明。
 - `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的检测项（M2、M3、M6），按路径排序去重；M1 的声明项不可被覆盖。
-- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件或超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表：空表等于断言“没有个人数据”，而读不到只说明“不知道”，§4.5 按可能有个人数据处理。
+- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；M4 的固定挂载点（`/`、`/proc` 等）按相等匹配，`/etc/hosts` 等运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件或超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表：空表等于断言“没有个人数据”，而读不到只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知；挂载点原样保留字节、不做替换，`root` 等其余字段只用于匹配与展示，非 UTF-8 处显示为替换字符。这样的挂载点进入报告后按 §4.8 处理（不以替换过字符的路径发布姿态）。
 
 ### 4.4 边界裁决
 
