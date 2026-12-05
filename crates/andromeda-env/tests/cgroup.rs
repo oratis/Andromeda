@@ -397,6 +397,34 @@ fn hybrid_reads_each_controller_where_it_is_listed() {
 }
 
 #[test]
+fn a_covered_mount_is_never_used() {
+    // Two mounts on /sys/fs/cgroup: the earlier one, with the deeper root,
+    // is covered by the later one, so a lookup cannot reach it.
+    let tree = host()
+        .file("/proc/self/cgroup", "0::/docker/abc\n")
+        .file(
+            "/proc/self/mountinfo",
+            "\
+            30 25 0:26 /docker /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
+            31 25 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        )
+        .file("/sys/fs/cgroup/docker/abc/memory.max", "2147483648\n")
+        // Where the covered mount would lead.
+        .file("/sys/fs/cgroup/abc/memory.max", "1073741824\n");
+    let (r, _) = probe(&tree, 8);
+    assert_eq!(r.memory_limit_bytes, Some(2 * GIB));
+    let paths: Vec<&str> = r.cgroup.chain.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/sys/fs/cgroup/docker/abc",
+            "/sys/fs/cgroup/docker",
+            "/sys/fs/cgroup"
+        ]
+    );
+}
+
+#[test]
 fn invalid_cfs_values_are_unknown_with_a_note() {
     for (quota, period) in [
         ("150000", Some("0")),

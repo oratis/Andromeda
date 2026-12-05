@@ -8,6 +8,7 @@
 //! located, or a limit cannot be read, the limit is unknown and noted,
 //! never silently the host's.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
@@ -200,6 +201,22 @@ fn plain_components(path: &str) -> Option<Vec<&str>> {
         .then_some(parts)
 }
 
+/// The mounts a path lookup can reach: of several mounts on one mount
+/// point only the last is visible, the earlier ones are covered by it.
+fn visible(table: &[MountEntry]) -> Vec<&MountEntry> {
+    let last: BTreeMap<&Path, usize> = table
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.mount_point.as_path(), i))
+        .collect();
+    table
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| last.get(m.mount_point.as_path()) == Some(i))
+        .map(|(_, m)| m)
+        .collect()
+}
+
 /// The cgroup directory of `path` and its ancestors up to the mount point,
 /// deepest first. The directory is the mount point plus `path` relative to
 /// the mount's root (mountinfo's `root` field). Of the mounts whose root
@@ -356,7 +373,10 @@ fn read_v2(
     notes: &mut Vec<String>,
 ) -> CgroupLimits {
     let mut limits = CgroupLimits::new(CgroupVersion::V2, Some(path.to_owned()));
-    let mounts: Vec<&MountEntry> = table.iter().filter(|e| e.fstype == "cgroup2").collect();
+    let mounts: Vec<&MountEntry> = visible(table)
+        .into_iter()
+        .filter(|e| e.fstype == "cgroup2")
+        .collect();
     let levels = match locate(fs, &mounts, path) {
         Ok(levels) => levels,
         Err(why) => {
@@ -468,8 +488,8 @@ fn read_v1(
             .map(|(_, p)| p.clone())
     };
     let mounts_for = |controller: &str| -> Vec<&MountEntry> {
-        table
-            .iter()
+        visible(table)
+            .into_iter()
             .filter(|e| e.fstype == "cgroup" && e.super_options.split(',').any(|o| o == controller))
             .collect()
     };
