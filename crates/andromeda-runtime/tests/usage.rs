@@ -509,21 +509,37 @@ async fn a_crash_before_settling_is_charged_at_the_reserved_amount() {
 
 #[tokio::test]
 async fn a_dropped_ticket_settles_at_the_reserved_amount() {
+    // A dropped ticket settles at the wall clock (`Drop` has no `now` to take),
+    // so this test runs at the wall clock too instead of at `day(0)`.
     let dir = tempfile::tempdir().unwrap();
-    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let Started { store, writer, .. } = start(dir.path(), Utc::now());
     let session = SessionId::default();
     drop(
         store
-            .reserve(model_reservation(session, 50), day(0))
+            .reserve(model_reservation(session, 50), Utc::now())
             .await
             .unwrap(),
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
     writer.flush().await.unwrap();
     writer.shutdown().unwrap();
-    let text = fs::read_to_string(dir.path().join("2026-12-04.jsonl")).unwrap();
+    // The settlement is the newest record: the last line of the newest day
+    // file, even if midnight passed between the reservation and the drop.
+    let newest = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_some_and(|x| x == "jsonl")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.parse::<chrono::NaiveDate>().is_ok())
+        })
+        .max()
+        .unwrap();
+    let text = fs::read_to_string(newest).unwrap();
     assert!(text.lines().last().unwrap().contains("\"by\":\"dropped\""));
-    let s = start(dir.path(), day(0));
+    let s = start(dir.path(), Utc::now());
     assert_eq!((s.open, s.store.session(session)), (0, usage(1, 1000, 50)));
     s.writer.shutdown().unwrap();
 }
