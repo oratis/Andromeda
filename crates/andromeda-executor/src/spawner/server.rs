@@ -49,6 +49,7 @@ pub struct HelperState {
     pub(super) private_dir: PathBuf,
     pub(super) launcher: PathBuf,
     pub(super) capabilities: HelperCapabilities,
+    pub(super) cgroups: Option<super::cgroup::Cgroups>,
     info: HelperInfo,
     registry: Mutex<Registry>,
 }
@@ -339,6 +340,15 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     }
     let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
 
+    // Step 5 (cgroups), while every capability is still held.
+    let cgroups = match super::cgroup::Cgroups::prepare(&config.cgroup_base) {
+        Ok(cgroups) => Some(cgroups),
+        Err(reason) => {
+            eprintln!("andromeda-sandbox spawner: cgroups are not delegated: {reason}");
+            None
+        }
+    };
+
     // Step 7: narrow the capability sets.
     let initial = caps::current().map_err(|err| format!("capget: {err}"))?;
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
@@ -348,7 +358,10 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
 
     // Step 6: the capability report (selfcheck arrives with T06-9).
-    let capabilities = report(&accounts, initial.permitted, resident);
+    let mut capabilities = report(&accounts, initial.permitted, resident);
+    if let Some(cgroups) = &cgroups {
+        capabilities.cgroup = cgroups.report();
+    }
     let info = HelperInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pid: std::process::id(),
@@ -362,6 +375,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
             private_dir,
             launcher,
             capabilities,
+            cgroups,
             info,
             registry: Mutex::new(Registry::default()),
         },
@@ -475,8 +489,14 @@ fn report(
         ok: false,
         failed: vec!["not_run".to_owned()],
     };
+    let abi = crate::launcher::landlock::probe_abi();
     HelperCapabilities {
-        backend: "linux-uid".to_owned(),
+        backend: if abi.is_some() {
+            "linux-landlock"
+        } else {
+            "linux-uid"
+        }
+        .to_owned(),
         kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()
             .map(|s| s.trim().to_owned()),
@@ -493,13 +513,15 @@ fn report(
         },
         no_new_privs: true,
         landlock: LandlockReport {
-            abi: None,
-            fs: false,
-            net: false,
-            scopes: false,
+            abi,
+            fs: abi.is_some(),
+            net: abi.is_some_and(|n| n >= 4),
+            scopes: abi.is_some_and(|n| n >= 6),
         },
         seccomp: SeccompReport {
-            available: false,
+            // The kernel supports filters; the selfcheck (T06-9) confirms
+            // that this environment lets the launcher add them.
+            available: status.lines().any(|l| l.starts_with("Seccomp:")),
             preexisting_filters: filters,
         },
         cgroup: CgroupReport {

@@ -88,6 +88,14 @@ impl Drop for Helper {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.files.remove();
+        // The helper's cgroup subtree: children first (rmdir only).
+        let base = PathBuf::from(format!(
+            "/sys/fs/cgroup/andromeda-test-{}",
+            std::process::id()
+        ));
+        for child in ["supervisor", "exec", "lisa", "services", ""] {
+            let _ = std::fs::remove_dir(base.join(child));
+        }
     }
 }
 
@@ -119,11 +127,12 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
+            std::process::id(),
             dir.join("lib").display()
         ),
     )
@@ -319,6 +328,8 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         result["hello"]["caps"]["effective"],
         json!(["kill", "setgid", "setuid"])
     );
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(result["hello"]["landlock_abi"], json!(abi));
     assert_eq!(result["echo"]["stdout"], format!("out\n{tool_uid}\n"));
     assert_eq!(result["echo"]["stderr"], "err\n");
     assert_eq!(result["echo"]["exit_code"], 3);
@@ -361,7 +372,27 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         result["missing"],
         json!({"step": "resolve", "exit_code": 127})
     );
+    assert_sandbox_results(&result);
     assert_eq!(result["after"], json!([]));
+}
+
+fn assert_sandbox_results(result: &Value) {
+    assert_eq!(
+        result["landlock"],
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
+    );
+    let cgroup = &result["cgroup"];
+    if *cgroup == json!("not delegated") {
+        eprintln!("note: cgroups not delegated here; the cgroup scenarios did not run");
+        return;
+    }
+    assert_eq!(
+        *cgroup,
+        json!({"lifecycle": {"existed": true, "removed": true, "stdout": "done\n", "usage": true},
+               "pids": {"refused": true},
+               "oom": {"oom_kill": true, "signal": "KILL"},
+               "escaped": {"leftovers_killed": 1, "stdout": "started\n"}})
+    );
 }
 
 /// Run `client_scenarios` as `accounts[who]` against `helper`.
@@ -525,6 +556,74 @@ fn exit_of(c: &Collected) -> &andromeda_executor::proto::Exit {
     }
 }
 
+/// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
+/// subtree (root on a cgroup v2 host; not in a default Docker container).
+async fn cgroup_scenarios(client: &SpawnerClient) -> Value {
+    // The cgroup exists while the process runs and is removed afterwards;
+    // usage comes from it.
+    let mut busy = request(
+        "workspace",
+        "sh",
+        &[
+            "-c",
+            "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; echo done",
+        ],
+    );
+    busy.require.cgroup = true;
+    let mut conn = client.spawn(busy).await.unwrap();
+    let ProcessEvent::Spawned(spawned) = next(&mut conn).await else {
+        panic!("spawned")
+    };
+    // The launcher joins the cgroup before exec; `started` follows exec.
+    let ProcessEvent::Started(_) = next(&mut conn).await else {
+        panic!("started")
+    };
+    let dir = spawned.cgroup.clone().unwrap();
+    // The helper's cgroup directories are root-only (umask 0077); the
+    // process's own cgroup file is world-readable.
+    let existed = std::fs::read_to_string(format!("/proc/{}/cgroup", spawned.pid))
+        .is_ok_and(|text| text.trim_end().ends_with(&spawned.spawn_id.to_string()));
+    let c = collect(&mut conn, |_| false).await;
+    let usage = exit_of(&c).usage;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = std::fs::read_to_string(format!("/proc/{}/cgroup", spawned.pid)).is_ok();
+    let lifecycle = json!({"existed": existed, "removed": !listed && !dir.exists(), "stdout": c.stdout,
+                           "usage": usage.cpu_user_ms.is_some() && usage.memory_peak_bytes.is_some()});
+
+    // pids.max stops a burst of forks.
+    let mut forks = request(
+        "workspace",
+        "sh",
+        &["-c", "for i in 1 2 3 4 5 6 7 8; do sleep 1 & done; wait"],
+    );
+    forks.require.cgroup = true;
+    forks.limits.max_processes = Some(4);
+    let mut conn = client.spawn(forks).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let pids = json!({"refused": c.stderr.to_lowercase().contains("fork")});
+
+    // memory.max ends in the OOM killer.
+    let mut hog = request(
+        "workspace",
+        "dd",
+        &["if=/dev/zero", "of=/dev/null", "bs=256M", "count=1"],
+    );
+    hog.require.cgroup = true;
+    hog.limits.memory_bytes = Some(64 << 20);
+    let mut conn = client.spawn(hog).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let oom = json!({"oom_kill": exit_of(&c).oom_kill, "signal": exit_of(&c).signal});
+
+    // A descendant that left the process group still dies with the spawn.
+    let mut escape = request("workspace", "sh", &["-c", "setsid sleep 30 & echo started"]);
+    escape.require.cgroup = true;
+    let mut conn = client.spawn(escape).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let escaped = json!({"leftovers_killed": exit_of(&c).leftovers_killed, "stdout": c.stdout});
+
+    json!({"lifecycle": lifecycle, "pids": pids, "oom": oom, "escaped": escaped})
+}
+
 #[test]
 fn client_scenarios() {
     let Some(socket) = std::env::var_os(CLIENT_ENV) else {
@@ -549,7 +648,8 @@ async fn scenarios(socket: &Path) -> Value {
     client.ping().await.unwrap();
     let caps = client.hello().capabilities.clone().unwrap();
     assert_eq!(client.capabilities(false).await.unwrap(), *caps);
-    let hello = json!({"accounts": caps.accounts, "caps": caps.caps});
+    let hello =
+        json!({"accounts": caps.accounts, "caps": caps.caps, "landlock_abi": caps.landlock.abi});
 
     // Output, order, identity and exit code.
     let mut conn = client
@@ -671,6 +771,30 @@ async fn scenarios(socket: &Path) -> Value {
     };
 
     let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
+    // With Landlock, the workspace profile's grants are enforced: /tmp is
+    // writable, /var/tmp (world-writable by DAC) is not.
+    let landlock = if caps.landlock.fs {
+        let mut confined = request(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "(touch /tmp/ll-ok-$$) 2>/dev/null && echo tmp:ok; (touch /var/tmp/ll-no-$$) 2>/dev/null && echo var:ok || echo var:denied",
+            ],
+        );
+        confined.require.landlock = true;
+        let mut conn = client.spawn(confined).await.unwrap();
+        let c = collect(&mut conn, |_| false).await;
+        json!({"stdout": c.stdout, "started": c.started_uid.is_some()})
+    } else {
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
+    };
+
+    let cgroup = if caps.cgroup.delegated {
+        cgroup_scenarios(&client).await
+    } else {
+        json!("not delegated")
+    };
 
     let after: Vec<SpawnId> = client
         .list()
@@ -681,7 +805,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "after": after,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
 }
 
@@ -827,5 +951,7 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
         }
     }
     let rate = json!({"h12": h12});
+    // Let the one-second rate window drain for the scenarios that follow.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     (raw, flood, stdin_overflow, rate)
 }
