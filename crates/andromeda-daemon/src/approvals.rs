@@ -381,8 +381,14 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| io_err(dir, &e))
 }
 
-/// Temporary file (0600), fsync, rename, directory fsync.
-pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+/// A file written in place, but its directory not synced: after a crash
+/// it may be the old one again.
+struct Unsynced(String);
+
+/// Temporary file (0600), fsync, rename, directory fsync. `Err`: nothing
+/// was placed, the old content stands. `Ok(Err(Unsynced))`: the new
+/// content is in place, only the directory fsync failed.
+fn place(dir: &Path, name: &str, bytes: &[u8]) -> Result<Result<(), Unsynced>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let written = fs::OpenOptions::new()
@@ -399,8 +405,16 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), S
         return Err(io_err(&tmp, &e));
     }
     let path = dir.join(name);
-    fs::rename(&tmp, &path).map_err(|e| io_err(&path, &e))?;
-    sync_dir(dir)
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(&path, &e));
+    }
+    Ok(sync_dir(dir).map_err(Unsynced))
+}
+
+/// [`place`], with an unsynced directory as an error.
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    place(dir, name, bytes)?.map_err(|Unsynced(e)| e)
 }
 
 impl ApprovalBroker {
@@ -515,12 +529,19 @@ impl ApprovalBroker {
         let rev = self.book().rev + 1;
         item.rev = rev;
         let bytes = serde_json::to_vec(&item).map_err(|e| e.to_string())?;
-        write_atomic(dir, &format!("{}.json", item.id), &bytes)?;
-        write_atomic(dir, "rev", rev.to_string().as_bytes())?;
-        let mut book = self.book();
-        book.rev = rev;
-        book.items.insert(item.id, item.clone());
-        drop(book);
+        // The counter first, in memory too: a revision is never used twice,
+        // even when the item then cannot be written (#238 review). A gap is
+        // harmless; `open` takes the larger of the counter and the items.
+        if let Err(Unsynced(e)) = place(dir, "rev", rev.to_string().as_bytes())? {
+            tracing::warn!(error = %e, "the approval revision counter is not synced");
+        }
+        self.book().rev = rev;
+        // Placed is stored: the file is the item (audited) whether or not
+        // the directory sync after it succeeded, so memory follows it.
+        if let Err(Unsynced(e)) = place(dir, &format!("{}.json", item.id), &bytes)? {
+            tracing::warn!(error = %e, approval = %item.id, "an approval item is in place but not synced");
+        }
+        self.book().items.insert(item.id, item.clone());
         self.inner.rev.send_replace(rev);
         Ok(item)
     }

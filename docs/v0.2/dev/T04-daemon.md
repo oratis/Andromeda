@@ -157,7 +157,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
   账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
 - **过渡期**：自 T04-4 起，`--config`（或 `ANDROMEDA_CONFIG`，00 §6）不带 `--check` 即执行 v2 启动序列（§4.3 现状）；两者都没有时仍按 v0.1 的命令行参数启动任务接口，
-  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。v0.1 参数随 T04-5 把任务接口挂到新端点表后删除。
+  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
+  v0.1 参数要等 VM 单元、`tests/footprint/measure-daemon.py` 与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
   开发主机（`install_layout()` 不认识的平台，如 macOS）按 Linux 布局解析，再由 `[paths]` 覆盖。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
@@ -324,6 +325,13 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 限速的令牌桶：默认每秒 200、突发 400；`tool` 每秒 20、突发 40（突发值为设计取值，§4.13 只给了速率）。同一主体的不同 UID 各自一桶。
 - 连接数上限与单连接读超时随启动序列（T04-4）的监听循环接入。
 
+**现状（T04-5）**：`/v1/tasks…` 的六条路径挂在端点表上（主体 operator、harness，紧急停止时只放行 GET），处理函数与 v0.1 监听口共用
+（`andromeda_daemon::task_routes`），wire 一字节不变；v0.1 监听口仍自带令牌与 Host 检查，控制 socket 上则由端点表先识别主体。
+`TaskService` 在启动第 6 步打开 `kernel/tasks/`（失败为 `storage_unreadable`），第 9 步按编译出的规则取 `to_v1_policy_set()`（T03 §4.6）；准入仍是 `unsigned_for_development`。
+经端点表的请求，`actor` 改写为 `"<主体>/<原值>"`（例如 `operator/runner`），存下的历史因此带真实主体；v0.1 监听口没有主体，`actor` 原样。
+测试：`the_v1_task_api_answers_on_the_endpoint_table`（operator 建、harness 读、`actor` 带主体；tool、kernel、陌生 UID 被拒；v1 没有的方法 404）与启动测试里 kernel 访问 `/v1/tasks` 的 403。
+会话服务里的密钥脱敏与拒绝见 T03 §4.13；`andromedad` 把 T05 的扫描器接给会话服务之前（T04-4 第二部分）生产中用的是 `NoSecrets`，所以 §7 里 T04-5 的“落盘前替换”一项要到那时才算完成。
+
 `GET /v2/whoami` 的响应：
 
 ```json
@@ -395,6 +403,7 @@ Stopped ──start──► Starting ──ready──► Ready
 **现状（T04-6 第一部分）**：清单类型在 [`andromeda-harness` 的 `manifest/service.rs`](../../../crates/andromeda-harness/src/manifest/service.rs)（T08 §4.2 的 `services/<name>.toml`），
 监督器在 [`supervisor.rs`](../../../crates/andromeda-daemon/src/supervisor.rs)，测试在 [`tests/supervisor.rs`](../../../crates/andromeda-daemon/tests/supervisor.rs) 与
 [`andromeda-harness/tests/service_manifest.rs`](../../../crates/andromeda-harness/tests/service_manifest.rs)。
+终端事件（`Pty`、`PtyWritten`，T06-18）在服务的连接上是协议错误：先经助手 KILL 该服务的进程组，再以 `Failed` 结束这次运行（按重启策略处理）；事件逐个命名，新增的变体不处理就编译不过。
 
 - **清单**：上面的示例按原样解析；未知键拒绝。代际里的清单名必须等于文件名（`reference_invalid`），不能用 `account = "harness"`；
   `argv[0]` 与 `cwd` 必须是规范化的绝对路径；`account = "tool"` 必须写 `profile`（T06 档位名）；`env` 不能写 `andromedad` 自己设置的变量
@@ -528,7 +537,8 @@ impl ApprovalBroker {
 
 - **存储**：`kernel/approvals/`（0700，已存在而对他人可读时拒绝启动，同 `auth.rs`），每项一个 `<id>.json`（0600，临时文件、fsync、改名、目录 fsync），全局修订号在 `rev`。
   **每次变化先写审计，再写事项与计数，最后才可见**（放进内存、唤醒等待者；评审 #238 阻塞 1，F04 §6.1）：审计写不进去什么都没变，返回 503；
-  审计写成而事项写不成时事项保持原样（审计里可能多一条没生效的记录，反过来的情况不会有），也返回 503。启动时修订号取计数与各事项的最大值；
+  审计写成而事项文件没能放到位（改名之前失败）时事项保持原样（审计里可能多一条没生效的记录，反过来的情况不会有），也返回 503；
+  文件已改名到位、只是之后的目录 fsync 失败时，它就是新的事项，内存随之更新（只记警告）。计数器先于事项写，内存里的修订号也随之前进，所以事项写不成也不会有两个事项共用一个修订号（#238 复审次要 2）。启动时修订号取计数与各事项的最大值；
   没有 `requested_seq` 的事项丢弃，已决定却没有 `decided_seq` 的退回待定并写回磁盘（旧版本或两步之间崩溃留下的）；停机期间过期的转 `expired`（`data.late = true`）。
 - **有效期**：`[approvals] call_ttl_seconds`（`BrokerConfig::with_call_ttl_seconds`，60–3600，部署配置同样校验，`change_ttl_seconds` 600–604 800），不看请求里的 `ttl_seconds`；
   用检查过溢出的加法。T03 §5 暂放的 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条要求删除）随第二部分的接线去掉。

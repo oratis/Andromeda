@@ -789,6 +789,42 @@ async fn finished_items_of_one_instant_leave_in_request_order() {
     }
 }
 
+/// Re-review minor 2 (#238): an item that cannot be placed leaves the
+/// item as it was (503), and its revision is never used again: the
+/// counter goes first, in memory too.
+#[tokio::test]
+async fn a_revision_is_never_reused_after_a_failed_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let s = SessionId::new();
+    let id = asked(
+        b.request(request(s, CallId::new(), &["push"], false), now())
+            .await
+            .unwrap(),
+    );
+    let before = b.get(id).unwrap();
+    // The item's file is blocked by a directory: the rename cannot place it.
+    let file = tmp.path().join("approvals").join(format!("{id}.json"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("x"), b"").unwrap();
+    let err = b
+        .decide(id, decide(Decision::Deny, &before.digest, None), now())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApprovalError::Unavailable(_)), "{err:?}");
+    assert_eq!(b.get(id).unwrap(), before, "the item changed in memory");
+    std::fs::remove_dir_all(&file).unwrap();
+    let other = asked(
+        b.request(request(s, CallId::new(), &["fetch"], false), now())
+            .await
+            .unwrap(),
+    );
+    // `before.rev + 1` went to the store that failed.
+    assert_eq!(b.get(other).unwrap().rev, before.rev + 2);
+}
+
 /// Review minor 4 (#238): a call's item waits `[approvals]
 /// call_ttl_seconds` (60–3600), whatever the request says; an out-of-range
 /// value is refused, never a panic.
