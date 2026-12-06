@@ -61,6 +61,8 @@ pub(super) enum ProcControl {
     Pty(pty::Input),
     /// A new terminal size.
     Resize(PtySize),
+    /// Hang the terminal up but stay connected (`hangup`).
+    Hangup,
     /// The connection closed.
     Disconnected,
     /// A new connection takes over a detached process.
@@ -905,6 +907,14 @@ async fn run(
                 Some(ProcControl::Resize(size)) => {
                     if let Some(master) = &master {
                         master.resize(size);
+                    }
+                }
+                // As when the client leaves (below), but the connection
+                // stays and gets the `exit`.
+                Some(ProcControl::Hangup) => {
+                    if let Some(master) = master.take() {
+                        master.hang_up();
+                        hangup = Some(tokio::time::Instant::now() + HANGUP_GRACE);
                     }
                 }
                 Some(ProcControl::Attach(new)) => {
