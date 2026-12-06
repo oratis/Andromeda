@@ -7,7 +7,7 @@
 > [T14](./T14-macos-app.md)（macOS guest）、[F06](./F06-audit-observability.md)、[F07](./F07-recovery-update.md)、[T17](./T17-tests-ci-release.md)（流水线与预算文件）。
 >
 > 陈述分级按 [00 §9.3](./00-conventions.md)：带路径的是**现状**；标“待核实”“目标值”的照字面理解；其余是**设计**。
-> 本文没有任何镜像体积或启动时间的实测值，所有这类数字都是目标值。
+> 除 §4.8 记录的一次本地构建实测外，本文没有镜像体积或启动时间的实测值，其余这类数字都是目标值。
 
 T12-1 使用 `images/linux/build.sh --target measure-lisa --arch arm64`（或 `amd64`）。构建从上游正式标签源码安装，并校验 [LISA 与 Node 锁文件](../../../integrations/lisa/lisa.lock.toml)。此镜像仅供 M0 测量。
 
@@ -99,6 +99,11 @@ images/linux/
 
 仓库根加 `.dockerignore`，排除 `target/`、`output/`、`images/out/`、`.git/`、`docs/`。
 
+**现状（T12-2）**：[`.dockerignore`](../../../.dockerignore) 写成白名单，只放进 Containerfile 读取的路径（工作区清单与 `rust-toolchain.toml`、`crates/`、
+`integrations/lisa/`、`tests/mock-upstream/`、`tests/tools/`、`tests/footprint/budgets.toml`、`images/linux/`、`LICENSE`），再排除任何层级的 `target/`、`node_modules/`。
+上面列出的目录因此都不进上下文，本地的 `.claude/` 工作树也不会。BuildKit 优先读 Containerfile 旁边的 `Containerfile.dockerignore`，
+T12-1 留下的那份（内容为 `**`，当时 `measure-lisa` 不读上下文）会让根目录的文件失效，已删除。
+
 ### 4.2 Containerfile（注释草图）
 
 分层按变化频率排列：`os-cli`、`os-gui`（apt 包、账户、Node、LISA，每周随快照变化）不含任何 Andromeda 文件；
@@ -133,33 +138,43 @@ FROM docker.io/library/debian:trixie-slim@sha256:<64hex> AS debian-base
 ARG DEBIAN_SNAPSHOT
 SHELL ["/bin/bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c"]
 ENV LANG=C.UTF-8
-COPY images/linux/scripts/apt-sources.sh /usr/local/sbin/andromeda-apt-sources
+COPY --chmod=0755 images/linux/scripts/apt-sources.sh /usr/local/sbin/andromeda-apt-sources
 # 构建期 apt 指向 snapshot.debian.org（http 即可，完整性由 Release 签名保证；快照的 Release
 # 已过 Valid-Until，所以关闭该检查）。最终阶段换回滚动源。
 RUN andromeda-apt-sources snapshot "${DEBIAN_SNAPSHOT}"
 
-FROM docker.io/library/rust:<RUST_VERSION>-trixie@sha256:<64hex> AS rust-builder
+FROM docker.io/library/rust:1.100.1-trixie@sha256:<64hex> AS rust-builder
+ARG TARGETARCH
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    cargo install --locked cargo-auditable@0.7.8      # 在拷源码之前，代码改动不使它重装
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
+COPY integrations/lisa ./integrations/lisa          # workspace 成员（andromeda-lisa），且 CLI include_str! 其中的文件
 COPY tests/mock-upstream ./tests/mock-upstream   # workspace 成员必须存在才能解析（T17）
 COPY tests/tools ./tests/tools
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,sharing=locked \
-    cargo install --locked cargo-auditable@<固定版本> \
- && cargo auditable build --release --locked \
-      --bin andromeda --bin andromedad --bin andromeda-init --bin andromeda-sandbox \
- && install -D -m 0755 -t /out/usr/bin target/release/andromeda target/release/andromedad \
-      target/release/andromeda-init target/release/andromeda-sandbox
+# 基础镜像只带 rust-toolchain.toml 指定的那个工具链；先断言二者一致，再用 RUSTUP_TOOLCHAIN 固定它，
+# 免得 rustup 为文件里列的 clippy、rustfmt 组件联网下载。andromeda-init 在 workspace 里有这个二进制时才构建（T04-7）。
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=andromeda-target-${TARGETARCH},target=/src/target,sharing=locked \
+    channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) \
+ && test "$channel" = "$RUST_VERSION" && export RUSTUP_TOOLCHAIN="$channel" \
+ && bins=(andromeda andromedad andromeda-sandbox) \
+ && metadata=$(cargo metadata --no-deps --format-version 1 --locked) \
+ && if grep -q '"kind":\["bin"\],"crate_types":\["bin"\],"name":"andromeda-init"' <<<"$metadata"; then \
+      bins+=(andromeda-init); fi \
+ && cargo auditable build --release --locked "${bins[@]/#/--bin=}" \
+ && install -d -m 0755 /out \
+ && for bin in "${bins[@]}"; do install -m 0755 "target/release/$bin" /out/; done   # 平铺，即 stage-andromeda.sh 的 --stage
 
 FROM debian-base AS node
 ARG NODE_VERSION NODE_SHA256_AMD64 NODE_SHA256_ARM64 TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils git
-COPY images/linux/scripts/fetch-node.sh /tmp/
-# 只信任 lock 里固定的校验和；不在构建时信任在线的 SHASUMS256.txt
-RUN /tmp/fetch-node.sh "${NODE_VERSION}" "${TARGETARCH}" \
-      "${NODE_SHA256_AMD64}" "${NODE_SHA256_ARM64}" /opt/node \
- && test "$(/opt/node/bin/node --version)" = "v${NODE_VERSION}"
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils git \
+ && rm -rf /var/lib/apt/lists/*
+# 只信任 lock 里固定的校验和；不在构建时信任在线的 SHASUMS256.txt。只在构建时用的脚本经绑定挂载读入，不留层
+RUN --mount=type=bind,source=images/linux/scripts/fetch-node.sh,target=/tmp/fetch-node.sh \
+    sh /tmp/fetch-node.sh "${NODE_VERSION}" "${TARGETARCH}" \
+      "${NODE_SHA256_AMD64}" "${NODE_SHA256_ARM64}" /opt/node   # 内含 node --version 校验
 
 FROM node AS lisa-build                     # T11 §4.2.1 的构建阶段；G-E1 检查的内容由 T11-2 提供
 ARG LISA_REPO LISA_TAG LISA_COMMIT
@@ -178,35 +193,38 @@ COPY --from=lisa-build /src/lisa/contracts /opt/lisa/contracts
 COPY --from=lisa-build /src/lisa/src/web/assets /opt/lisa/src/web/assets   # dist/web/assets 是指向这里的符号链接
 
 FROM debian-base AS os-cli
-ARG LISA_VERSION
-COPY images/linux/packages/cli.txt /tmp/pkgs
-RUN apt-get update \
- && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/pkgs | xargs apt-get install -y --no-install-recommends \
- && apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/pkgs
-# 账户：00 §2.2。数值可经构建参数改，代码只按名称查。三个账户都没有口令。
+RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
+    apt-get update \
+ && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/cli.txt | xargs apt-get install -y --no-install-recommends \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+# 账户：00 §2.2。数值可经构建参数改，代码只按名称查。三个账户都没有口令（useradd 建成锁定状态）。
+# HOME：andromeda 为 /nonexistent，lisa 为 $LISA_HOME/.home，agent 为 ${agent_home}（T06 §10 #6）
 ARG UID_ANDROMEDA=950 UID_LISA=951 GID_OPERATORS=952 GID_WS=953 UID_AGENT=1000
 RUN groupadd --system --gid "${UID_ANDROMEDA}" andromeda \
  && groupadd --system --gid "${UID_LISA}" lisa \
  && groupadd --system --gid "${GID_OPERATORS}" andromeda-operators \
  && groupadd --system --gid "${GID_WS}" andromeda-ws \
  && groupadd --gid "${UID_AGENT}" agent \
- && useradd --system --uid "${UID_ANDROMEDA}" --gid andromeda --groups lisa,andromeda-ws \
-      --home-dir /var/lib/andromeda --no-create-home --shell /usr/sbin/nologin andromeda \
- && useradd --system --uid "${UID_LISA}" --gid lisa --groups andromeda-ws \
-      --home-dir /var/lib/andromeda/lisa --no-create-home --shell /usr/sbin/nologin lisa \
- && useradd --uid "${UID_AGENT}" --gid agent --groups andromeda-ws \
-      --home-dir /workspace/.home --no-create-home --shell /bin/bash agent    # ${agent_home}，T06 §10 #6
-COPY --from=node /opt/node /usr/lib/andromeda/node
-COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
-COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
-RUN ln -s "${LISA_VERSION}" /usr/lib/andromeda/lisa/current \
- && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
- && ln -s /usr/lib/andromeda/node/bin/npm  /usr/bin/npm \
- && ln -s /usr/lib/andromeda/node/bin/npx  /usr/bin/npx \
- && install -d -m 0755 -o root -g root /etc/andromeda /usr/lib/andromeda \
+ && useradd --system --no-log-init --uid "${UID_ANDROMEDA}" --gid andromeda --groups lisa,andromeda-ws \
+      --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin andromeda \
+ && useradd --system --no-log-init --uid "${UID_LISA}" --gid lisa --groups andromeda-ws \
+      --home-dir /var/lib/andromeda/lisa/.home --no-create-home --shell /usr/sbin/nologin lisa \
+ && useradd --no-log-init --uid "${UID_AGENT}" --gid agent --groups andromeda-ws \
+      --home-dir /workspace/.home --no-create-home --shell /bin/bash agent \
+ && install -d -m 0755 -o root -g root /usr/lib/andromeda \
+ && install -d -m 0750 -o root -g andromeda /etc/andromeda \
  && install -d -m 0755 -o andromeda -g andromeda /var/lib/andromeda \
  && install -d -m 2775 -o agent -g andromeda-ws /workspace
 # 两个挂载点在镜像里是空目录：镜像不向状态卷写任何东西（00 §3.3）
+ARG LISA_VERSION                            # 在 apt 层之后声明，LISA 升级不连带 apt 层失效
+COPY --from=node /opt/node /usr/lib/andromeda/node
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
+RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
+ && ln -s "${LISA_VERSION}" /usr/lib/andromeda/lisa/current \
+ && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
+ && ln -s /usr/lib/andromeda/node/bin/npm  /usr/bin/npm \
+ && ln -s /usr/lib/andromeda/node/bin/npx  /usr/bin/npx
 
 FROM os-cli AS os-gui
 COPY images/linux/packages/gui.txt /tmp/pkgs
@@ -217,24 +235,23 @@ RUN apt-get update \
 FROM debian-base AS payload-cli
 ARG ANDROMEDA_VERSION GIT_SHA BUILD_ID SOURCE_DATE_EPOCH DEBIAN_SNAPSHOT NODE_VERSION LISA_TAG TARGETARCH
 COPY --from=rust-builder /out/ /stage/
-COPY crates/andromeda-policy/builtin/   /src/policy/          # 数据文件的源路径以所属模块为准，见 §10
-COPY crates/andromeda-gateway/builtin/  /src/providers/
-COPY crates/andromeda-harness/defaults/ /src/defaults-harness/
-COPY integrations/lisa/                 /src/lisa-integration/   # plugin/、lisa.lock.toml、垫片名单
-COPY tests/footprint/budgets.toml       /src/budgets.toml
-COPY images/linux/config/               /src/config/
-COPY LICENSE                            /src/LICENSE
-COPY images/linux/scripts/stage-andromeda.sh /tmp/
-RUN /tmp/stage-andromeda.sh --profile cli --arch "${TARGETARCH}" --stage /stage --src /src --dest /out
+# 经 .dockerignore 过滤的上下文整体只读挂到 /src，即 --src 是仓库根，数据文件按仓库内的相对路径读取（源位置见 §4.4 的表与 §10 第 2 条）。
+# 还不存在的来源（例如 crates/andromeda-harness/defaults/）不会让 COPY 失败，由脚本按名报告
+RUN --mount=type=bind,target=/src \
+    sh /src/images/linux/scripts/stage-andromeda.sh --profile cli --arch "${TARGETARCH}" \
+      --stage /stage --src /src --dest /out
 
 FROM payload-cli AS payload-gui
-COPY shell/ /src/shell/
-RUN /tmp/stage-andromeda.sh --profile gui --arch "${TARGETARCH}" --stage /stage --src /src --dest /out
+RUN --mount=type=bind,target=/src \
+    sh /src/images/linux/scripts/stage-andromeda.sh --profile gui --arch "${TARGETARCH}" \
+      --stage /stage --src /src --dest /out
 
 FROM os-cli AS cli
 ARG ANDROMEDA_VERSION GIT_SHA BUILD_ID DEBIAN_SNAPSHOT NODE_VERSION LISA_TAG
 COPY --from=payload-cli /out/ /
-RUN /usr/bin/andromedad --check --config /etc/andromeda/andromedad.toml \
+# payload 阶段没有账户，配置目录的属组在这里补上（00 §3.1：0750 root:andromeda）
+RUN chown root:andromeda /etc/andromeda && chmod 0750 /etc/andromeda \
+ && /usr/bin/andromedad --check --config /etc/andromeda/andromedad.toml \
  && andromeda-apt-sources rolling && rm /usr/local/sbin/andromeda-apt-sources
 LABEL org.opencontainers.image.title="Andromeda (cli)" \
       org.opencontainers.image.version="${ANDROMEDA_VERSION}" \
@@ -268,12 +285,28 @@ RUN systemctl enable andromeda-state-setup.service andromeda-prepare.service wor
 FROM os-gui AS vm-gui
 # 与 vm-cli 相同，只是 COPY --from=payload-gui；另外 usermod -aG video,input agent（T13 §4.4，DRM 后端）
 
-FROM os-cli AS measure-lisa
+# M0 测量用的最小基座（T12-1）：只有 ca-certificates、lisa 账户、Node 与 LISA。不基于 os-cli，
+# 让 budgets.toml 里的 M0 校准值在 os-cli 加包之后仍可比
+FROM debian-base AS measure-base
+FROM measure-base AS measure-lisa
 USER lisa
-ENV LISA_HOME=/tmp/lisa-home
-ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
+ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production
+ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   # 与 T11 §4.2.2 的参数一致
 ```
+
+**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa-build`、`lisa`、
+`measure-base`、`measure-lisa`、`os-cli`、`payload-cli`、`cli`。与上面草图的出入：
+
+- 不写 `# syntax=` 指令：它会让 BuildKit 拉取一个未按 digest 固定的前端镜像；所用的 `RUN --mount`、`COPY --chmod` 内置前端都支持。
+- [`apt-sources.sh`](../../../images/linux/scripts/apt-sources.sh) 两种模式都写基础镜像自带的 deb822 文件 `debian.sources`，套件同为
+  `trixie`、`trixie-updates`、`trixie-security`：快照模式对应 `snapshot.debian.org/archive/debian/<时间>` 与 `archive/debian-security/<时间>`，
+  并写 `Acquire::Retries "3"`（§4.14）；滚动模式还原为 `deb.debian.org/debian` 与 `deb.debian.org/debian-security`（Debian 默认值，即 security 源的 CDN 名）。
+- `rust-builder`：`cargo-auditable` 在拷源码之前安装（0.7.8），代码改动不会使它重装；按上面草图拷入 `integrations/lisa`；
+  二进制平铺在 `/out/`，由 `payload-cli` 交给 `stage-andromeda.sh --stage`。
+- [`fetch-node.sh`](../../../images/linux/scripts/fetch-node.sh) 解包时用 `--no-same-owner` 并去掉组与其他用户的写权限：官方 tarball 记录的是构建机的 UID，
+  在本镜像里 UID 1000 是 `agent`，原样保留会让 `agent` 能改写 root 与 `lisa` 运行的 Node。
+- `measure-lisa` 基于 `measure-base`（即 T12-1 的最小 `os-cli`，内容未变），不基于完整的 `os-cli`，理由见草图注释。
 
 `/usr/bin/lisa`（`config/lisa.sh`）供操作员使用 LISA 自己的终端（02 §9.2），不依赖 `PATH`；以谁的身份、用哪个 `LISA_HOME` 运行由 T11 规定：
 
@@ -298,7 +331,10 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `less` | 操作员在容器里翻看日志 |
 | `python3`、`python3-venv` | node-gyp 需要 Python；agent 常用；venv 让 agent 不需要 root 就能装 Python 包 |
 | `gcc`、`g++`、`make`、`libc6-dev` | npm 原生模块与 Python sdist 的编译。体积影响最大的一组，M0 实测后决定是否保留（§9 问题 1） |
-| `pkg-config`（待核实：trixie 中可能由 `pkgconf` 提供） | 原生模块查找系统库 |
+| `pkgconf`（trixie 的 `pkg-config` 1.8.1-4 只是依赖它的过渡包；它提供 `/usr/bin/pkg-config`） | 原生模块查找系统库 |
+
+**现状（T12-3）**：表中各包名已按快照 `20261201T000000Z` 的 trixie 索引核对存在，[`packages/cli.txt`](../../../images/linux/packages/cli.txt) 即此表；
+`tests/ci/test_linux_image.py` 检查每个包都带理由注释、没有重复、不含下段明确不装的包。
 
 明确不装：`sudo`（`agent` 没有 sudo，00 §2.2；测试断言 `command -v sudo` 失败）；`bubblewrap`（T11：以免与 `bwrap` 垫片混淆）；
 `openssh-server` 与 `systemd`（只在 VM 层）；任何显示相关的包（G-F1）。
@@ -329,8 +365,27 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
-内置 Node 的 npm 不改全局前缀（落在只读的 `/usr/lib/andromeda/node` 下，`agent` 写不进去）；agent 的用户级 npm、pip、cargo
-安装落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+内置 Node 的全局配置 `/usr/lib/andromeda/node/etc/npmrc`（来自 `config/npmrc`）把全局前缀设为 `${HOME}/.npm-global`，
+所以 `agent` 的 `npm i -g` 落在 `${agent_home}/.npm-global`，不再去写只读的 `/usr/lib/andromeda/node`（#167 review：此前没有任何地方设置前缀，
+`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复合命令以 `bash -lc` 运行（T11 §4.8.1）；
+`/etc/profile.d/andromeda-user-bin.sh`（来自 `config/andromeda-user-bin.sh`）把 `~/.local/bin`、`~/.npm-global/bin`、`~/.cargo/bin`
+按 T06 最小环境的顺序放回 `PATH` 前面。两者由 `test_linux_image.py` 检查：安装位置、前缀，以及以非 root 身份执行片段后的 `PATH` 与执行器的一致。
+
+**现状（T12-3）**：[`stage-andromeda.sh`](../../../images/linux/scripts/stage-andromeda.sh) 的参数为
+`--profile cli --arch amd64|arm64 --stage <二进制目录> --src <仓库根> --dest <DESTDIR> [--form container|vm] [--strict]`：
+`--stage` 是平铺的二进制目录（T15 可直接传 `target/release`），`--src` 是仓库根（或保留相对路径的副本），数据文件按仓库内路径读取，
+不再像 §4.2 早先的草图那样逐个 `COPY` 到 `/src/<名>`。`image.json` 的字段取自环境变量 `ANDROMEDA_VERSION`、`GIT_SHA`、`BUILD_ID`、`SOURCE_DATE_EPOCH`
+（必需）与 `DEBIAN_SNAPSHOT`、`NODE_VERSION`、`LISA_TAG`（没有则写 `null`），值都先按格式校验。所有路径由脚本开头的前缀块（`/usr`、`/etc`）拼出，
+与 `andromeda_core::Paths` 的 Linux 布局一致，T15 只需改这一处。与上表的出入：
+
+- 另装 `/usr/lib/andromeda/sandbox/profiles/*.toml`（0644，来自 `crates/andromeda-executor/profiles/`，T06 §4.2；00 §3.1 已登记该目录）。
+- `/etc/andromeda` 为 `0750 root:andromeda`（00 §3.1、T06 §10 第 9 条），不是 §4.2 早先草图的 `0755 root:root`；payload 阶段没有账户，属组由 `cli` 的最后一个 `RUN` 设置。
+- 账户的 HOME 按 00 §2.2：`andromeda` 为 `/nonexistent`，`lisa` 为 `$LISA_HOME/.home`（早先草图分别写成状态卷根与 `LISA_HOME`）；三个账户都以 `--no-log-init` 建、口令锁定。
+- 垫片由脚本按 T11 §4.8.1 生成，名单（`bwrap git gh npm npx pnpm yarn`）写在脚本里：`integrations/lisa/` 还没有单独的名单文件。
+- 还不存在的来源按名报告、跳过，不让构建失败（`--strict` 时失败）；脚本也运行暂存的 `andromeda` 探测它是否已有 `lisa-shim` 与 `completions` 子命令。待办清单见 §7 后的说明。
+- `/usr/bin/lisa` 的源文件 [`config/lisa.sh`](../../../images/linux/config/lisa.sh) 按 §4.2 写死 Linux 路径，因此与 Containerfile 一样列入 `tests/ci/check_layout_paths.py` 的豁免。
+- 部署配置 [`config/andromedad.cli.toml`](../../../images/linux/config/andromedad.cli.toml) 不写任何路径键，路径全部取平台布局；构建中的 `andromedad --check` 对它报告“配置有效、状态卷没有 `kernel/`，首次启动时初始化”并以 0 退出。
 
 运行时目录不由镜像创建：容器里 `/run/andromeda` 由 `andromeda-init` 建（T04 §4.11 第 3 步），`/run/andromeda-sandbox` 由特权助手建（T06 §4.4.1），
 `/run/andromeda-desktop` 由 `andromeda-init` 建（T13 §10 第 1 条）；VM 里前一个与第三个由 `andromeda-prepare.service` 建（§4.10）。
@@ -359,7 +414,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 - **停止**：`andromeda-init` 收到 TERM 后最多等 30 秒，所以要求 `docker run --stop-timeout 45`、Kubernetes `terminationGracePeriodSeconds: 45`（F07 的运行手册同此）。
 - **健康检查**：`andromeda --quiet whoami`，只证明控制接口在服务。不用 `doctor`：它会探测服务商，产生出网与花费；也不把紧急停止当成不健康，
   否则编排平台会反复重启一个被操作员有意停下的系统（停止状态跨重启保持，T04 §4.9）。OCI 格式的镜像配置是否保留 `HEALTHCHECK`
-  取决于构建工具与媒体类型（**待核实**）；Kubernetes 本来就不读它，用下文的探针。
+  取决于构建工具与媒体类型（**待核实**；T12-3 实测 `buildx --load` 产出的 Docker 媒体类型镜像保留了它，OCI 媒体类型仍未核实）；Kubernetes 本来就不读它，用下文的探针。
 - **不 `EXPOSE` 任何端口**：00 §4.2 的 TCP 监听全部在回环上，远程查看与 LISA Web 经端口转发或隧道（T13）。
 - **`image.json`**（F06 的 `image` 字段与 F07 §4.4 的镜像变化判定读它；姿态由 T07 探测，不读它）。`build_id` = sha256（`GIT_SHA`、
   全部固定值、profile、arch）的前 16 位十六进制，输入相同即相同：
@@ -397,6 +452,8 @@ Kubernetes 的要点：`terminationGracePeriodSeconds: 45`；`runAsUser: 0`（`a
 | Rust 交叉编译（`FROM --platform=$BUILDPLATFORM`）+ 模拟器只跑 apt 与 npm | 退路：arm64 托管 runner 不可用时启用 |
 
 GitHub 托管的 `ubuntu-24.04-arm` runner 对本仓库是否可用、是否计费，**待核实**（T17 §9）。
+可用性已有一次证据：`m0-footprint.yml` 在该 runner 上跑过 arm64 测量（`budgets.toml` 里 `source = "hosted"` 的 arm64 校准记录）；费用仍待核实。
+`images.yml`（T17-5）因此按原生 runner 构建两个架构，没有启用交叉编译退路。
 
 ```text
 images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|arm64
@@ -408,12 +465,42 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
 取得 Node 与 LISA 的七个参数；计算 `BUILD_ID`；调用 `docker buildx build --platform linux/<arch> --build-arg …`；`push-digest`
 时打印推送后的 digest。合并：`docker buildx imagetools create -t ghcr.io/oratis/andromeda:<tag>-cli <amd64 digest> <arm64 digest>`。
 
+**现状（T12-2）**：[`build.sh`](../../../images/linux/build.sh) 支持 `--target cli|measure-lisa`、`--arch`、`--tag`（默认 `andromeda:<target>-<arch>`）、
+`--output load|oci:<file>|tar:<file>`、`--dry-run`（逐行打印将要执行的命令，供测试用）与 `-- <buildx 参数>`；`push-digest` 与 `--cache` 见下文 T12-4。
+与上文的出入：`ANDROMEDA_VERSION` 用 `python3` 的 `tomllib` 读根 `Cargo.toml` 的 `[workspace.package] version`（每个 crate 都继承它，
+即 `cargo metadata` 会报告的值），构建机因此不需要 Rust 工具链；工作树有未提交的改动时 `GIT_SHA` 带 `-dirty` 后缀，
+`git diff HEAD` 的哈希也计入 `BUILD_ID`，避免同一提交、不同内容得到相同的 id。`BUILD_ID` 的输入是：提交、上述差异哈希、profile（即目标名）、架构、
+`read-lock.py` 输出的七个参数、Containerfile 里带 digest 的 `FROM` 行与 `ARG DEBIAN_SNAPSHOT=` 行。`read-lock.py` 需要 Python ≥ 3.11，
+`python3` 更旧时用 `PYTHON` 环境变量指定解释器。
+
 **缓存与安全更新**：沿用 `payload-cache-key.sh` 的教训（永不失效的缓存会冻结安全更新）。apt 层位于 `DEBIAN_SNAPSHOT` 之后，
 快照日期每周推进，缓存随之整体失效，不需要另做周戳。Node 与 LISA 层只随 `lisa.lock.toml` 变化。
+
+**现状（T12-4）**：
+
+- `--output push-digest:<仓库>` 按 digest 推送、不打标签，用的是 `type=image,name=<仓库>,push-by-digest=true,name-canonical=true,push=true`。
+  它与 `--tag` 互斥，并且必须同时给 `--digest-file <文件>`。buildx 的构建元数据写到 `<文件>.buildx.json`；`build.sh` 从中取出
+  `containerimage.digest`，确认是 `sha256:` 加 64 位十六进制后写入 `<文件>`，并打印 `ANDROMEDA_IMAGE_DIGEST target=… arch=… ref=<仓库>@sha256:…`。
+  合并步骤（T17 §4.8.2 的 `merge`）读取两个架构的 digest 文件。仓库名只接受小写、不带标签或 digest 的形式。
+- `--cache registry` 从 `ghcr.io/oratis/andromeda-cache:<arch>-<target>` 导入层缓存，默认只读。加上 `--cache-write` 才写回，
+  参数是 `mode=max,ignore-error=true`：导出失败不会让已经成功的构建失败。`--cache local:<目录>` 的用法相同，供本地使用。
+  默认是 `none`；`--cache-write` 不能与 `none` 同用。
+- 选 `mode=max`，是为了缓存不进入最终镜像的阶段，即 `cargo-auditable` 的安装与 LISA 的构建。`--mount=type=cache` 挂载的
+  cargo registry 与 target 不随 registry 缓存导出，所以 CI 上任何 crate 改动都会让 workspace 从头编译。
+- 每次构建都显式传 `--provenance=false --sbom=false`（#175 review）。交给 buildx 的默认值时，`docker-container` builder 会附加 provenance，推上去的是一个 image index 加一个 attestation manifest：`containerimage.digest` 成了 index 的 digest，形状随 buildx 版本变化，还会碰到 §4.6 里 OCI media type 是否保留 `HEALTHCHECK` 的未决问题。SBOM 由 syft 另行生成（T17-12），签名的 attestation 等发布流程（T17 §4.10）。
+- `--` 之后的参数原样交给 buildx，仍可加 `--tag`、`--push` 或 `--cache-to`，绕过按 digest 推送与只读缓存的规则。这些参数只由调用方控制。
+- CI 用 `docker-container` 驱动的 builder（`docker buildx create --use`）做缓存导入导出与 `push-digest`。默认的 `docker` 驱动只有在启用 containerd 镜像存储时才支持 registry 与 local 缓存。
+- 请求的架构与 Docker 引擎的架构不同时（例如在 arm64 的 Mac 上构建 amd64），`build.sh` 照常构建，但会在 stderr 提示这是模拟构建，CI 在各自的原生 runner 上构建。
+- 新选项都由 [`test_linux_image.py`](../../../tests/ci/test_linux_image.py) 经 `--dry-run` 检查。digest 的读取与写入用一个替身 `docker` 检查，不需要 Docker。
 
 ### 4.8 体积与层预算
 
 全部是**目标值**，来自 02 §10；M0 实测后在 T17 的 `tests/footprint/budgets.toml` 校准，本表不单独维护数字。
+
+**一次实测（T12-3，仅供参考）**：2026-12-05 在 macOS arm64 主机的 colima（Linux arm64）里由 `build.sh --target cli --arch arm64 --output load` 构建，
+按 `tests/footprint/image_size.py` 的口径（`docker image save` 后对未压缩的层做 gzip-6）：压缩后 328,378,772 字节（约 313 MiB，`budgets.toml` 的
+`[image.cli]` 为 350 MiB），解压后 918,142,464 字节，11 层，Andromeda 层（`COPY --from=payload-cli`）压缩后 4.8 MB。最大的三层是 apt 层
+（压缩 140.7 MB）、LISA（92.5 MB）与 Node（60.1 MB）；§9 问题 1 的编译工具在 apt 层里。amd64 与 CI 上的值由 T12-5 的 `image` 模式记录。
 
 | 项 | `cli` | `gui` | 依据 |
 |---|---|---|---|
@@ -433,6 +520,21 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
 
 输出：`ANDROMEDA_IMAGE_SIZE_OBSERVED profile=cli arch=amd64 compressed_bytes=… uncompressed_bytes=… layers=… andromeda_layer_bytes=…`，
 超预算时另列最大的五层及其来源指令。
+
+**现状（T12-5）**：[`test-layer-budget.sh`](../../../tests/images/test-layer-budget.sh) 按上表实现两种模式，与上文有两处出入：
+
+- `static` 不另写一份检查，而是运行 T12-2 的 `ContainerfileTests` 与 `PackageListTests`（[`test_linux_image.py`](../../../tests/ci/test_linux_image.py)），
+  它们检查的正是上表的四条。`ci.yml` 的 guards 已经经 `unittest discover` 运行这些测试，所以没有再加一步。
+- `image <镜像> [--profile] [--arch] [--report <文件>]` 不读 `imagetools inspect --raw`，只用 `docker image save`，
+  每层按 `tests/footprint/image_size.py` 的口径计量（该文件因此拆出逐层的 `layer_sizes`）：有 gzip blob 就取 blob 大小，否则对未压缩的层做 gzip-6。
+  这样 PR（`--load`）、main（推送后 `docker pull`）与足迹门的数字口径相同，也不需要访问镜像仓库。
+  层与镜像配置 `history` 里产生层的条目逐一对应（数目不符时报错）；Andromeda 层取最后一个 `COPY`。
+- 四个上限读自 `budgets.toml` 的 `[image.<profile>]`：`compressed_bytes`、`uncompressed_bytes`、`max_layers`、`andromeda_layer_bytes`。
+  T12-5 按 T17 §4.5 补上了后三项。缺任何一项都报错，不当作通过。
+
+T12-5 在本地的一次实测（2026-12-05，colima arm64）：用 `docker-container` builder 构建，`--output push-digest` 推到本地仓库后 `docker pull`。
+结果是压缩后 328,382,434 字节（313.2 MiB，上限 350 MiB），解压后 918,142,464 字节（875.6 MiB，上限 1.2 GiB），11 层（上限 20），
+Andromeda 层压缩后 4,774,160 字节（4.6 MiB，上限 30 MiB）。四项都通过。与 T12-3 的数字相差不到 4 KB，这次计入的是 containerd 镜像存储里的 gzip blob。
 
 ### 4.9 VM 镜像
 
@@ -667,6 +769,36 @@ cloud_final_modules: []
 Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二进制里的 Rust crate（二进制用 `cargo auditable` 构建并嵌入依赖清单，syft 能否读出**待核实**；
 读不出时由 `Cargo.lock` 另行生成并合并）。VM 产物对暂存目录做同样的扫描。
 
+**现状（T12-6）**：许可说明随镜像构建生成，内容断言由 [`test-sbom.sh`](../../../tests/images/test-sbom.sh) 完成。SBOM 本身由 T17-12 在 `images.yml` 里生成。
+
+- **Rust**：[`rust-licenses.py`](../../../images/linux/scripts/rust-licenses.py) 在 `rust-builder` 阶段紧接构建、单独一步运行，改说明不会触发重新编译。
+  它按 `cargo metadata` 找到每个二进制所属的 package，对每个 package 跑一次 `cargo about generate --format json --fail`（cargo-about 0.9.3，`--target` 取主机三元组），
+  合并后写出 `/usr/share/doc/andromeda/third-party/rust.html`。本仓库自己的 crate 由 `LICENSE` 覆盖，不列入。
+  配置 [`about.toml`](../../../images/linux/scripts/about.toml) 只列 workspace 实际用到的许可：Apache-2.0、MIT、BSD-3-Clause、ISC、Unicode-3.0，
+  都在 `deny.toml` 允许范围内；构建依赖与开发依赖不列入。
+- **核实结果，cargo auditable 多报**：syft 能读出 cargo auditable 的数据，arm64 的 SBOM 里有三个二进制的全部 crate。但 cargo auditable 0.7.8（目前最新）照抄 `cargo metadata` 的 resolve，
+  其中包括没有任何 package 启用的特性所带的可选依赖：toml 的 display 与 preserve_order、ed25519 的 pkcs8、regex-automata 的 perf-literal。
+  因此 SBOM 多列了 10 个没有编进二进制的 crate：`aho-corasick`、`base64ct`、`const-oid`、`der`、`equivalent`、`hashbrown` 0.17、`indexmap`、`pkcs8`、`spki`、`toml_writer`。
+  二进制里找不到它们的源码路径字符串；cargo-about 按特性解析后也不列它们。
+  `rust-licenses.py` 读取二进制里嵌入的清单（[`auditable.py`](../../../images/linux/scripts/auditable.py)，镜像构建与测试共用），把这些 crate 列在说明末尾的“列入 SBOM、未编入”一节，
+  使 SBOM 里的每个 crate 在说明里都有着落。反过来，cargo-about 列出、但二进制完全没记录的 crate 会让构建失败。cargo-about 额外列出的过程宏（二进制把它们记为构建期依赖）保留在说明里。
+  **“未编入”只限审过的 crate**（#183 review）：此前二进制记录了、cargo-about 没列的任何 crate 都会被放进这一节，没有证据表明它真的没编进去；
+  一次依赖更新让 cargo-about 漏掉一个确实链接进来的 crate，许可就会被省略，构建与检查照样通过。现在审过的集合提交在
+  [`rust-unlinked.txt`](../../../images/linux/scripts/rust-unlinked.txt)：每行一个 crate、一个版本系列（主版本号，1.0 以下为 `0.<次版本>`）和理由。
+  集合之外的 crate 让 `rust-licenses.py` 构建失败，`test-sbom.sh` 的“Rust notice”也只承认集合内的“未编入”。加入新条目前先用
+  `cargo tree -e normal --target <主机> -i <crate>` 确认没有启用的特性引入它。
+- **Node 与 npm**：在装 Node 与 LISA 的那一层（`os-cli`）里，`third-party/node/LICENSE` 复制自 Node 官方包；该文件也涵盖随 Node 附带的 npm、OpenSSL、ICU、V8 等。
+  [`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 写出 `third-party/npm.txt`，以 tab 分隔，每行是 LISA 及其每个已装 npm 包的名称、版本、许可与相对路径。
+  未声明许可的写 `UNKNOWN`；LISA 0.34.0 目前没有这种包。`test-sbom.sh` 把 `UNKNOWN` 当作没有许可（#183 review），LISA 新加一个不声明许可的依赖会让检查失败。
+- **`test-sbom.sh <镜像> <sbom.spdx.json>`** 读取 `docker export`（容器只创建、不启动）与 SBOM。它检查 SBOM 含有：
+  每个已安装 dpkg 包及其版本；lock 版本的 Node（`pkg:generic/node`）；lock 版本的 LISA；LISA 下的每个 npm 包；每个二进制嵌入的全部运行期 crate。
+  `andromeda`、`andromedad`、`andromeda-sandbox` 三个二进制都必须在（`andromeda-init` 在 T04-7 之前可缺），少一个，它的 crate 就无从检查。
+  它还检查镜像里有：`LICENSE`；`rust.html` 为上述每个第三方 crate 给出许可或列入“未编入”一节；`node/LICENSE` 与 Node 自带的 `LICENSE` 相同；
+  `npm.txt` 为每个 npm 包写了许可；每个已安装 dpkg 包都有 `/usr/share/doc/<包>/copyright`（跟随符号链接）。`debian:trixie-slim` 保留了这些 copyright 文件，上述“待核实”已有答案：190 个包全部有。
+- **实测**（2026-12-05，colima arm64）：SBOM 共 758 项，其中 190 个 deb、332 个 npm（含 Node 自带 npm 的包）、234 个按二进制计的 cargo 条目（112 个不同 crate）、1 个 Node。
+  `test-sbom.sh` 十项检查全部通过。`rust.html` 217 KB，列 106 个 crate、41 段许可文本，另有 10 个“未编入”。`npm.txt` 178 个包。
+  镜像压缩后 328,419,446 字节（增加 37 KB），Andromeda 层 4,785,802 字节。
+
 **许可义务**：
 
 | 组件 | 许可（概括） | 镜像内的做法 |
@@ -698,9 +830,34 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 
 ### 4.15 安全考量
 
-- `tests/images` 列出全部 setuid/setgid 文件并与白名单（Debian 默认）比对，新增即失败。
+- `tests/images` 列出全部 setuid/setgid 文件并与白名单比对，新增即失败。白名单是空的：镜像里不留任何 setuid/setgid 程序（§9 问题 7，2026-12-06 决定）。
+  现状（T12-3，arm64 实测）：基础镜像自带的 `su`、`mount`、`umount`、`passwd`、`chfn`、`chsh`、`gpasswd`、`newgrp`（setuid root）与
+  `chage`、`expiry`、`unix_chkpwd`（setgid `shadow`），加上 `openssh-client` 的 `/usr/lib/openssh/ssh-keysign`（setuid root）与 `ssh-agent`（setgid `_ssh`）。
+  没有 Andromeda 的文件。这 13 个文件在 `cli` 的 `os-cli` 阶段、装包的同一层里去掉 setuid/setgid 位（`find / -xdev -type f -perm /6000 -exec chmod u-s,g-s`），随后再查一遍，有残留即构建失败；不新增层，文件本身都保留。
+  **现状（T12-5）**：[`test-setuid.sh`](../../../tests/images/test-setuid.sh) 把镜像里的 setuid/setgid 文件与白名单 [`setuid.allow`](../../../tests/images/setuid.allow) 比对；
+  白名单为空，所以任何 setuid/setgid 文件都算失败。以后要加一行，需要同样经过决定，并写明模式、属主、属组与来源包。
+  setgid 目录（`/workspace`、`/var/mail`）不是程序，不在范围内。
+  **文件能力同样算数**（#176 review）：`cap_setuid+ep` 之类的文件能力在 Docker 默认的边界集下能让 UID 1000 变成 root，作用与 setuid 相同。
+  `docker export` 把它写成 PAX 记录 `SCHILY.xattr.security.capability`（已用真实的 `docker export` 确认），扫描对每个这样的文件解码出能力名，
+  与 [`capabilities.allow`](../../../tests/images/capabilities.allow) 比对。白名单是空的：镜像里不应有任何文件能力。
 - 不装 `sudo`；`agent` 没有口令、没有 sudo；VM 的 sshd 拒绝 `andromeda`、`lisa`、`agent` 登录。
 - 镜像内没有任何密钥、令牌、SSH host key；`machine-id` 为空。测试对镜像文件系统做一次密钥特征扫描（私钥头、常见 key 前缀）。
+  **现状（T12-5）**：[`test-secrets.sh`](../../../tests/images/test-secrets.sh) 读取 `docker image save` 的结果，逐层扫描（#176 review）。
+  合并后的文件系统不够：某一层写入、后面的层删掉的凭据仍随镜像发布（Containerfile 里就有这种模式：最后一个 `RUN` 删掉的
+  `/usr/local/sbin/andromeda-apt-sources` 仍在下面的层里）。所以扫描每个层 tar 里的每个文件，被后面的层删掉的也在内；
+  whiteout 标记本身不是文件。镜像配置也用同一组内容规则扫描：`Env`、`Labels` 和带着 build-arg 值的 `history[].created_by`。
+  配置里的命中没有路径，不能写进例外。
+  规则完整列在 [`image_checks.py`](../../../tests/images/image_checks.py) 的 `CONTENT_RULES` 与 `path_findings`：
+  - 按内容，对每个普通文件：
+    - PEM、OpenSSH、PGP 私钥，要求头部之后确有密钥数据，所以只写出头部字符串的解析代码不算；
+    - 按公开前缀识别的令牌：GitHub、AWS access key ID、Anthropic、OpenAI、Google API key、Slack、GitLab、npm；
+    - 验收测试的假 key 标记 `ANDROMEDA-CANARY-…`（T17 §4.4）；
+    - 名为 `.npmrc` 或 `npmrc` 的文件里的 `_authToken`、`_auth`、`_password`。
+  - 按路径：`.git`、`/etc/ssh/ssh_host_*`、`id_rsa` 等私钥文件名、`.git-credentials`、`.netrc`、`.pypirc`、`.docker/config.json`、`.aws/credentials`、
+    `gh` 的 `hosts.yml`、`.kube/config`、非空的 shell 历史，以及非空的 `/etc/machine-id` 与 `/var/lib/dbus/machine-id`。
+  - 报告里只写命中内容的 sha256 前缀，不打印命中内容本身。例外写在 [`secrets.allow`](../../../tests/images/secrets.allow)，每条要写理由；
+    没有用到的例外会被报告。目前只有一条：`libgnutls` 内置的算法自检密钥（1 个 RSA、1 个 DSA、5 个 EC、5 个 PKCS#8），每份该库都相同。
+  - **下限**：两种扫描都要求输入里有 `/etc/passwd`，且普通文件不少于 1000 个（`--min-files`）。否则一个空的或被截断的 tar 也会以 `files=0` 通过。
 - `/etc/andromeda`、`/usr/lib/andromeda`、`/etc/profile*` 属 root 且其他用户不可写（T11 依赖后者防止登录脚本遮蔽钩子）；`andromedad` 启动时也检查前两者（T04 §4.14）。
 - 构建输入全部固定：两个基础镜像 digest、apt 快照、Node 校验和、LISA 的 tag 与 commit 及其锁文件、`Cargo.lock`。
 - CI 专用的验证单元随镜像发布但默认不触发（§6.3）；触发条件来自内核命令行或固件配置，二者都由宿主控制，宿主本来就可信。
@@ -726,8 +883,22 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | `UID_ANDROMEDA`、`UID_LISA`、`GID_OPERATORS`、`GID_WS`、`UID_AGENT` | 默认 950、951、952、953、1000 | 00 §2.2 |
 | `ANDROMEDA_VERSION`、`GIT_SHA`、`BUILD_ID`、`SOURCE_DATE_EPOCH` | `build.sh` 计算 | — |
 
+实现说明（T12-7）：`update-pins.sh` 是 [`update_pins.py`](../../../images/linux/scripts/update_pins.py) 的包装，需要 Python 3.11 及以上（`tomllib`），用 `PYTHON` 指定解释器。它有三个开关，可以组合使用：
+
+- `--node`：
+  - 从 `nodejs.org/dist/index.json` 取锁文件当前大版本（24）的最新补丁版本。
+  - 下载 `SHASUMS256.txt.asc`（明文签名），用 gpg 在临时目录里校验。公钥按 [`node-release-keys.txt`](../../../images/linux/scripts/node-release-keys.txt) 里的完整指纹从 keys.openpgp.org 取，取不到时退到 keyserver.ubuntu.com。指纹抄自 Node README 的“Release keys”一节，只收当前的发布者。
+  - 签名有效还不够：`VALIDSIG` 的主钥指纹必须是表里的一个。
+  - 两个架构的 sha256 只从校验通过的正文里读，然后只改写 `[node]` 表。
+- `--snapshot`：把 `ARG DEBIAN_SNAPSHOT` 推进到当天 00:00 UTC。写入前确认该快照能提供 trixie 的 `InRelease`，并且只前进不后退。
+- `--digests`：对每条 `FROM docker.io/…:标签@sha256:…` 向 Docker Hub 查询该标签当前的 digest（多架构索引）并改写。阶段别名不受影响。
+
+任何一步失败都不写文件并以 1 退出。`--dry-run` 只报告不改写，`--summary <文件>` 写出一份 Markdown 列表，供刷新 PR 的正文使用。测试在 `tests/ci/test_update_pins.py`，不联网：其中 gpg 部分用临时生成的密钥覆盖三种情况，即表内签名者通过、表外签名者与篡改过的正文都失败。
+
 运行期的配置是 `/etc/andromeda/andromedad.toml`（T04 §4.2）与 `gui` 的 `/etc/andromeda/desktop.toml`（T13），按 profile 与平台各一份；
-`andromedad.toml` 各份之间只有 `profile` 与 `[host_channel]` 不同。
+`andromedad.toml` 各份之间只有 `profile`、`[host_channel]` 与 `listen.viewer` 不同：`cli` 设 `viewer = ""`，不开只读 viewer socket。
+它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到在控制 socket 上作为 `tool` 被拒绝的审计、待确认事项、变更与用量（00 §2.3）；
+它唯一的使用者是 Console 面板，`cli` 镜像里没有。`gui` 保留它（T13），在 T04-13 的脱敏响应落地之前 viewer 读到的内容与操作员相同（T12-3 评审后）。
 
 ## 6. 测试计划
 
@@ -763,6 +934,38 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | 11 | （M2）`packages.toml` 含一个 `[[apt]]` 包：重启容器后已安装；换成 `BUILD_ID` 不同的镜像、挂同一组卷再启动后仍已安装 |
 
 足迹（G-A1、G-A2）由 T17 的足迹门负责，本脚本不测。
+
+**现状（T12-5）**：`tests/images/` 已有以下脚本。每个脚本都接受一个镜像引用，并用 [`tests/lib/assert.sh`](../../../tests/lib/assert.sh)
+与新增的 [`tests/lib/image.sh`](../../../tests/lib/image.sh)：后者负责检查镜像是否存在（缺少就失败，不跳过）、创建只创建不启动的容器，以及退出时清理。
+容器与卷按 `${ANDROMEDA_TEST_PREFIX}-<用途>-<pid>` 命名。各脚本与上表的对应关系如下：
+
+| 脚本 | 对应 | 说明 |
+|---|---|---|
+| [`test-layer-budget.sh`](../../../tests/images/test-layer-budget.sh) | §4.8、G-A3 | 见 §4.8 的现状 |
+| [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
+| [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
+| [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败 |
+| [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
+
+与上表的出入：
+
+- 第 6 项与第 8 项的两种扫描不需要运行中的容器，所以作为独立脚本，`images.yml` 每次构建都运行它们。启动测试不重复这几项。
+  这样在 `andromeda-init` 落地之前，G-F1、setuid 与密钥扫描就已经生效。三个静态脚本都不在镜像里运行任何程序，因此能检查任一架构的镜像。
+- 启动测试需要三个之后里程碑的 CLI 命令：第 9 项的 `gen list`、`audit verify`，第 10 项的 `audit query --kind daemon.stopping`。
+  镜像里的 CLI 还没有某个命令时（`andromeda <命令> --help` 以 clap 的 "unrecognized subcommand" 用法错误、状态 2 退出），对应的检查输出
+  `ANDROMEDA_TEST_<项>_PENDING`，其余检查照常判定。CLI 的其他失败（崩溃之类）是失败，不是 pending（#176 review）。
+- **健康检查**：启动测试断言镜像配置里有 `HEALTHCHECK`，并且 Docker 在 60 秒启动期内（留 5 秒余量）把容器报告为 `healthy`；
+  报告为 `unhealthy` 立即失败。这一项也覆盖 §4.6 里 OCI media type 是否保留 `HEALTHCHECK` 的问题。
+- `docker diff` 的输出先存进变量，它失败时 STATELESS 失败，而不是读到空输出照样通过。
+  第 10 项判定的是 `daemon.stopping` 记录数比停止前多。
+- 整个运行由 `BOOT_DEADLINE_SECONDS=600` 限时，`check_timeout_budget.py` 从 `images.yml#container` 的超时链读取它。
+- 启动测试至今没有在真实镜像上跑通过，因为还没有 `andromeda-init`。它的判定逻辑由 [`test_images.py`](../../../tests/ci/test_images.py) 用一个替身 `docker` 演练。
+  那个替身按 00 §2.2、§3.2、§3.3 应答，并演练了 77、通过、各种失败（含没有执行位的 `andromeda-init`、CLI 崩溃、`docker diff` 失败、
+  没有 `HEALTHCHECK`、`unhealthy`）与清理。各列表与 `image_checks.py` 也在同一文件里用合成的归档测试，包括“第 1 层加入、第 2 层删除”的密钥和带文件能力的文件。
+- 镜像的权限性质另由 [`test_linux_image.py`](../../../tests/ci/test_linux_image.py) 静态检查（#167 review 转来的后续项）：三个账户的 ID、HOME、shell、组，
+  四个 `install -d` 的模式与属主，`cli` 及其基础阶段没有 `VOLUME`、`EXPOSE`、`CMD`、`USER`，`ENTRYPOINT` 是 `andromeda-init`；
+  `stage-andromeda.sh` 对一个替身二进制目录运行，检查 shim 的内容、没有组或其他人可写的文件、复制目录树时拒绝符号链接、`image.json` 的校验。
 
 ### 6.3 VM 启动（`tests/images/test-vm-boot.sh <system.qcow2> <arch>`）
 
@@ -818,6 +1021,21 @@ ANDROMEDA_VM_E2E_OK
 
 合计约 41 人日。
 
+**现状（T12-2、T12-3 之后仍缺的部分）**：`build.sh --target cli` 能构建，构建中的 `andromedad --check` 通过，但**容器还不能启动**：
+入口 `/usr/bin/andromeda-init`（T04-7）还不存在，`docker run` 直接报 `stat /usr/bin/andromeda-init: no such file or directory`；
+即使有了它，`andromedad --config` 在 v2 启动序列（T04-4）落地前也只支持 `--check`。`rust-builder` 一旦在 workspace 里看到名为 `andromeda-init` 的二进制就会构建并装入，不需要改 Containerfile。
+`stage-andromeda.sh` 在构建日志里逐项报告以下缺口（`--strict` 时构建失败）：
+
+| 缺口 | 所属 | 现在镜像里是什么 |
+|---|---|---|
+| `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
+| `/usr/lib/andromeda/defaults/harness/**`（`crates/andromeda-harness/defaults/`） | T08-1 | 只有 T02 的五个出厂策略文件（`defaults/harness/policy/`） |
+| `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
+| `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
+
+不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
+T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。
+
 ## 8. 完成定义
 
 - `cli`、`gui` 两个镜像在 amd64、arm64 上都能由 `build.sh` 一条命令构建，并以多架构清单发布；
@@ -835,6 +1053,10 @@ ANDROMEDA_VM_E2E_OK
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
 5. **GPL 源码提供方式**：发布资产、OCI 制品，还是书面提供。需要项目所有者确认。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
+7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A）。T06 §10 第 9 条与本文 §4.15 由此一致。
+   `cli` 的 `os-cli` 阶段在装包的同一层里对这 13 个文件 `chmod u-s,g-s`（不删文件、不新增层），构建时再查一遍；[`setuid.allow`](../../../tests/images/setuid.allow) 清空，`test-setuid.sh` 对任何 setuid/setgid 文件都失败。
+   代价：`su`、`passwd`、`chsh`、用户挂载等在容器里不能再由非 root 使用；`ssh-keysign` 的基于主机的认证不再可用；`ssh-agent` 不再以 setgid 防 ptrace。
+   `agent` 本来没有口令，也不需要 `su`；沙箱启动器对工具进程设置了 `no_new_privs`（T06 §4.5.2 第 5 步），对它们来说 setuid 位本来就不生效。去掉这些位，让沙箱之外的进程也没有这条提权路径。
 
 ## 10. 对共享约定的修改建议
 

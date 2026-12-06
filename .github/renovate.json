@@ -1,20 +1,20 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Container base image pins. Dependabot maintains Cargo and GitHub Actions.",
-    "THIS FILE IS INERT UNTIL THE RENOVATE GITHUB APP IS INSTALLED ON THE REPOSITORY."
+    "Container base image pins, Rust crates and CI tool versions (T17 §4.9).",
+    "THIS FILE IS INERT UNTIL THE RENOVATE GITHUB APP IS INSTALLED ON THE REPOSITORY.",
+    "When it is installed, set the repository variable RENOVATE_ACTIVE=true (pins.yml then stops",
+    "refreshing digests) and remove the cargo entry from .github/dependabot.yml in the same change,",
+    "so one bot owns Cargo.lock."
   ],
-  "extends": [
-    "config:recommended",
-    "docker:pinDigests"
-  ],
+  "extends": ["config:recommended", "docker:pinDigests"],
   "timezone": "Etc/UTC",
   "schedule": ["before 6am on monday"],
   "labels": ["dependencies", "supply-chain"],
   "dependencyDashboard": true,
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
-  "enabledManagers": ["dockerfile"],
+  "enabledManagers": ["dockerfile", "cargo", "custom.regex"],
   "packageRules": [
     {
       "description": [
@@ -35,6 +35,13 @@
       "schedule": ["at any time"],
       "prPriority": 10,
       "groupName": "container base image digests"
+    },
+    {
+      "description": "Rust crates: one weekly group, never merged automatically (T17 §4.9, roadmap risk R11).",
+      "matchManagers": ["cargo"],
+      "groupName": "rust crates",
+      "schedule": ["before 6am on monday"],
+      "automerge": false
     }
   ],
   "vulnerabilityAlerts": {
@@ -43,5 +50,27 @@
     "minimumReleaseAge": null,
     "labels": ["dependencies", "supply-chain", "security"]
   },
-  "osvVulnerabilityAlerts": true
+  "osvVulnerabilityAlerts": true,
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Cargo-installed tools written as name@x.y.z (taiki-e/install-action `tool:` lists, `cargo install` in the Containerfile).",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/", "/^images/linux/Containerfile$/"],
+      "matchStrings": [
+        "(?<depName>cargo-audit|cargo-deny|cargo-about|cargo-auditable)@(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "crate",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "Tools pinned on the line after a `# renovate: datasource=… depName=…` comment (syft, cosign, oras).",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/", "/^images/linux/.+\\.sh$/", "/^tests/.+\\.sh$/"],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\s*\\n[^\\n]*?[:=]\\s*\"?v?(?<currentValue>\\d+\\.\\d+\\.\\d+)\"?"
+      ],
+      "extractVersionTemplate": "^v?(?<version>.+)$",
+      "versioningTemplate": "semver"
+    }
+  ]
 }

@@ -86,6 +86,7 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 
 T04 §4.3 规定任一步失败都拒绝启动并给出说明。本文定说明的形状：stderr 两行（守护进程文案为英文，T10 §4.9），同时尽力写 `logs/startup-failure.json`，
 退出码按 sysexits 分三类，供 `andromeda-init`、systemd 与 `rescue status` 区分“重试无用”与“可以重试”。
+`startup-failure.json` 只由取得 `kernel/.lock` 的启动写（T04 §4.3 现状）：第 1、2 步与锁被占用的失败只有 stderr。
 
 ```text
 andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/secrets/anthropic_api_key is mode 0644, must be 0600 or stricter (and 2 more)
@@ -103,6 +104,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 1 | `config_unreadable` | 78 | `cannot read /etc/andromeda/andromedad.toml: <系统错误>` | 检查文件与 `ANDROMEDA_CONFIG` |
 | 1 | `config_permissions` | 78 | `/etc/andromeda/andromedad.toml must be owned by root and not writable by group or others (found 0664 uid 0 gid 950)`；上层目录不合格时以 `directory ` 开头。第 1 步时账户库尚未载入，所以写数值 ID | `chmod 0644 …`（属主不对时前面加 `chown`） |
 | 1 | `config_invalid` | 78 | `/etc/andromeda/andromedad.toml line 12: unknown field "foo" in [listen]` | 改正该行 |
+| 1 | `core_dumps_on` | 78 | `cannot mark the process non-dumpable: <系统错误>`（或 `cannot set the core size limit to 0: …`） | 去掉对 `prctl`、`setrlimit` 的 seccomp 或 rlimit 限制后再启动 |
 | 2 | `account_missing` | 78 | `account "lisa" (accounts.harness) does not exist` | 镜像缺陷（T12） |
 | 2 | `running_as_root` | 78 | `refusing to run as root; start andromedad as account "andromeda"` | 经 `andromeda-init` 或 systemd 启动 |
 | 2 | `tool_is_operator` | 78 | `account "agent" (accounts.tool) is a member of "andromeda-operators"; kernel, tool and harness accounts must never be operators`（UID 为 0 时写 `has uid 0`） | `gpasswd -d agent andromeda-operators` |
@@ -116,8 +118,13 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 4 | `volume_too_new` | 65 | `state volume schema 2 is newer than this andromedad supports (up to 1); refusing to start so the volume is not damaged` | 换回较新的镜像，或运行手册 D |
 | 4 | `insufficient_space` | 65 | `migration 1→2 needs 2 × 412 MiB free; 310 MiB available` | 腾出空间（T03 的预检） |
 | 4 | `migration_failed` | 65 | `migration 1→2 ("<名称>") failed in phase prepare: <错误>; the volume is unchanged (VERSION 1); details in kernel/migrations/journal.json` | 报告缺陷；换回旧镜像 |
+| 4 | `migration_failed` | 65 | ``migration 1→2 ("<名称>") failed in phase commit: <错误>; VERSION is still 1; start this release again to finish the commit, or undo it with `rescue restore-backup`; details in …`` | 修好原因（如磁盘）后再启动同一镜像；或在一次性容器里 `rescue restore-backup` 撤销后换回旧镜像。**不要直接换回旧镜像**：卷可能已有一半是新格式 |
+| 4 | `migration_failed` | 65 | ``migration 1→2 stopped in the middle of its commit; start the release that began it to finish it, or run `rescue restore-backup` to undo it``（旧镜像遇到提交到一半的卷） | 同上 |
+| 4 | `migration_failed` | 65 | ``an interrupted `rescue restore-backup` (2→1) is in progress; run it again before starting``（journal 处于 `undo`） | 在一次性容器里重跑 `rescue restore-backup` |
+| 5 | `signing_key_invalid` | 65 | `/var/lib/andromeda/kernel/keys/signing.key is not a 32-byte seed in lowercase hex`（读不了时 `cannot use …: <系统错误>`；已在用的卷上 `keys/` 还在而文件不见了时 `… is missing on a volume that is already in use; …`）；文件不会被覆盖或重新生成 | 从备份恢复 `kernel/keys/`，或 `rescue factory-reset --level all` 重新开始 |
 | 6 | `audit_unwritable` | 65 | `cannot append to the audit log: No space left on device` | 腾出空间 |
 | 6 | `audit_chain_broken` | 65 | `audit chain broken at seq 31877 (segment kernel/audit/00000000000000000001.jsonl)` | `sudo andromeda rescue audit-verify` 定位；隔离按 T03 §4.4.3（`[audit] on_broken_chain = "quarantine"` 时不会失败，而是隔离后以降级姿态继续） |
+| 6 | `storage_unreadable` | 65 | `cannot open the session logs: <错误>`（或 `the usage ledger`、`the migration journal`、`the storage writer`） | `andromeda rescue status`；腾出空间或修好权限后再启动 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup` |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |
@@ -133,7 +140,8 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 - **只向前**：守护进程只把卷从低版本迁到自己的 `CURRENT`，从不降级；卷比程序新时拒绝启动（`volume_too_new`）。
 - **迁移不会把卷弄成半截**：每一级先 `prepare`（只写 `kernel/migrations/work/<to>/`），再 `commit`（一组幂等的 `rename`，被替换的原文件移进
   `kernel/migrations/backup/<from>/`），最后原子写 `VERSION`。`prepare` 失败时可见内容与 `VERSION` 都没变，守护进程带着 `journal.json` 里的错误拒绝启动；
-  `commit` 中途崩溃则下次启动重跑 `commit`。所以没有“迁移失败后自动还原”这一步，也不需要。
+  `commit` 中途崩溃则同一镜像下次启动重跑 `commit`，而不认识这一级迁移的旧镜像拒绝启动，只能用 `rescue restore-backup` 撤销半个提交。所以没有“迁移失败后自动还原”这一步，也不需要。
+- **迁移只改 `kernel/`**：不碰 LISA 域、工作区与审计记录，路径上不跟随符号链接（T03 §4.2）。
 - **空间预检**：可用空间小于待迁移数据量的 2 倍时直接失败（`insufficient_space`）。
 - **可撤销的窗口**：`backup/<from>/` 在新版本第一次成功启动后保留 7 天（T03），这段时间内 `rescue restore-backup` 可以撤销迁移（§4.5）；之后只能用升级前做的 `state export`。
   因此**每次换镜像之前先做一次 `state export`**（运行手册 F 的前半段）。
@@ -209,7 +217,8 @@ T03 §4.2 的 `ensure_volume`，从操作员角度展开：
 
 ```text
 v = VERSION
-v 不存在：kernel/ 下没有内容 → 首次初始化；有内容 → volume_unversioned
+v 不存在：kernel/ 下 T03 的目录里没有文件 → 首次初始化；有 → volume_unversioned
+journal 处于 commit、from == v 且 to > CURRENT → migration_failed（旧镜像不在提交到一半的卷上运行）
 v == CURRENT → 若 journal 有 done_pending_audit，交第 6 步补写 volume.migrated
 v >  CURRENT → volume_too_new
 v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insufficient_space
@@ -257,8 +266,8 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 
 | 步 | 动作 | 失败时 |
 |---|---|---|
-| 1 | 列出 `migrations/backup/*/manifest.json`：`from → to`、提交时间、创建它的版本、文件数；`journal.json` 若处于 `prepare` 或 `commit`，说明“有一次未完成的迁移”，不提供撤销 | 没有可撤销的迁移：说明“已超过 7 天或从未迁移，只能用升级前的 `state export`”，退出 4 |
-| 2 | 校验：从当前 `VERSION` 到 `NAME` 的每一级都有清单；清单里每个被移走的文件都在 `backup/<from>/` 中且 sha256 相符；`NAME` 不低于本程序能读的最低版本 | 拒绝，不改任何东西 |
+| 1 | 列出 `migrations/backup/*/manifest.json`：`from → to`、提交时间、创建它的版本、文件数；`journal.json` 若处于 `prepare` 或 `commit`，说明“有一次未完成的迁移”，并说明撤销会先把它还原（停在 `prepare` 的直接丢弃，停在 `commit` 的按清单撤销已做的部分，`VERSION` 不变） | 没有可撤销的迁移也没有未完成的迁移：说明“已超过 7 天或从未迁移，只能用升级前的 `state export`”，退出 4 |
+| 2 | 校验：从当前 `VERSION` 到 `NAME` 的每一级都有清单；清单里每个被移走的文件都在 `backup/<from>/` 中、是普通文件且 sha256 相符；路径都在 `kernel/` 内且父目录不是符号链接；`NAME` 不低于本程序能读的最低版本 | 拒绝，不改任何东西（T03 的码为 `restore_refused`，T10 据此给出退出码） |
 | 3 | 要求输入 `restore` 确认；追加审计 `rescue.invoked`（`action = "restore_backup"`，带当前 `VERSION` 与 `NAME`） | 审计写不进去：不执行（`--without-audit` 见 T10） |
 | 4 | 从高到低逐级撤销：journal 记 `{from,to,phase:"undo"}` → 清单里迁移新建的文件移到 `migrations/undone/<to>-<UTC 时间>/` → 被替换的原文件从 `backup/<from>/` `rename` 回原位 → 原子写 `VERSION = from` | 中断后重跑同一命令：journal 记着进度，每个 `rename` 都幂等 |
 | 5 | 打印下一步：应当用支持该 schema 的镜像启动；“用更新的镜像启动会再次迁移” | — |
@@ -400,13 +409,14 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 
 ```json
 {"format_version":1,"from":1,"to":2,"migration":"<名称>","prepared_at":"2026-12-10T09:01:10Z","committed_at":"2026-12-10T09:01:12Z",
- "created_by":"andromedad 0.3.0",
+ "first_started_at":"2026-12-10T09:01:15Z","created_by":"andromedad 0.3.0",
  "moved":[{"path":"kernel/sessions/open/7c3e…/checkpoint.json","sha256":"…","mode":"0600"}],
- "created":["kernel/usage/aggregates.v2.json"]}
+ "created":["kernel/usage/v2/aggregates.json"],"created_dirs":["kernel/usage/v2"]}
 ```
 
-`moved` 是 `commit` 移进 `backup/<from>/` 的原文件（相对 `$ANDROMEDA_HOME`），`created` 是迁移新建、原先不存在的路径。清单在 `prepare` 阶段写好，格式跨版本稳定，
-这样旧版本的 `rescue` 才能撤销新版本做的迁移。`backup/<from>/` 里可能有密钥文件的旧版本，所以它只在 `kernel/` 之下，**永不进入导出包**。
+`moved` 是 `commit` 移进 `backup/<from>/` 的原文件（相对 `$ANDROMEDA_HOME`，只会在 `kernel/` 内），`created` 是迁移新建、原先不存在的路径，`created_dirs` 是提交为它们新建的目录（撤销时删掉已空的）。清单在 `prepare` 阶段写好，格式跨版本稳定，
+这样旧版本的 `rescue` 才能撤销新版本做的迁移：读取时忽略不认识的字段，不兼容的改动必须升 `format_version`。`committed_at` 在提交后、`first_started_at`
+在新版本第一次成功启动时填上（此前为 `null`），7 天保留期从后者算起。`backup/<from>/` 里可能有密钥文件的旧版本，所以它只在 `kernel/` 之下，**永不进入导出包**。
 
 导出包（§5.3）的树摘要 = 对包内每个普通文件按路径排序后逐行 `"<sha256>  <mode>  <size>  <相对路径>\n"` 取 sha256（不含 `EXPORT.json` 自身）。
 
@@ -525,4 +535,4 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | 5 | T04 §4.9 | `POST /v2/resume` 的响应体为 `{"stopped":false,"since":null,"by":null}`；重复的 `stop` 幂等且不写审计 | §3.9 |
 | 6 | T08 §4.10 | 第 1 代（出厂）与当前、`good`、固定代际一样不参与清理；按 T12 §4.12 增加镜像变化后的软件包重放，失败不触发回滚；导入的当前代际置 `tainted` | §3.2、§4.4、§5.3 |
 | 7 | T11 | 给出 LISA 域敏感文件清单（如 LISA 的 Warden 摘要密钥、网关令牌文件），供导出排除；并列出 `lisa` 级重置清除的目录 | §5.3 |
-| 8 | T03 §4.2 | 每级迁移在 `prepare` 时写 `backup/<from>/manifest.json`（§5.2，格式跨版本稳定），并提供撤销（journal 的 `undo` 阶段，供 `rescue restore-backup`）；迁移永不改写已有审计记录（T03 现在写“审计在迁移时可能也在被迁移”）；`audit/imported/` 与 `quarantine/` 一样不参与链校验；T03 §4.2 “回退要用 state export 的备份”改为“7 天内撤销迁移，之后用 state export” | §3.6、§4.2、§4.5 |
+| 8 | T03 §4.2（清单、撤销与“迁移不改写审计”已在 T03-2 采纳；`audit/imported/` 随 T03-15） | 每级迁移在 `prepare` 时写 `backup/<from>/manifest.json`（§5.2，格式跨版本稳定），并提供撤销（journal 的 `undo` 阶段，供 `rescue restore-backup`）；迁移永不改写已有审计记录（T03 现在写“审计在迁移时可能也在被迁移”）；`audit/imported/` 与 `quarantine/` 一样不参与链校验；T03 §4.2 “回退要用 state export 的备份”改为“7 天内撤销迁移，之后用 state export” | §3.6、§4.2、§4.5 |

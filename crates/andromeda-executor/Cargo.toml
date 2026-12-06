@@ -19,7 +19,10 @@ toml = { version = "1.1.2", default-features = false, features = ["parse", "serd
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["fs", "process", "thread"] }
+landlock = "0.4.8"
+libc = "0.2.189"
+seccompiler = "0.5.0"
+rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "thread"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
