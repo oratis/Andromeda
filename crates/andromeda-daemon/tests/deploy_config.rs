@@ -89,6 +89,20 @@ fn the_reference_file_spells_out_exactly_the_defaults() {
     );
 }
 
+/// T12-3 review: the cli image's configuration opens no viewer socket. It is
+/// unauthenticated and 0666, so the tool account would read there, as
+/// viewer, what the control socket refuses it as tool.
+#[test]
+fn the_cli_image_opens_no_viewer_socket() {
+    let paths = Paths::for_layout(&LINUX).unwrap();
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/linux/config/andromedad.cli.toml");
+    let c = parse(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(c.viewer_socket(&paths), None);
+    assert_eq!(c.control_socket(&paths), paths.control_socket());
+    assert_eq!(c.legacy_tasks_addr().unwrap(), None);
+}
+
 #[test]
 fn an_empty_viewer_switches_the_read_only_listener_off() {
     let paths = Paths::for_layout(&LINUX).unwrap();

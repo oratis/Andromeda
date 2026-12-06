@@ -56,8 +56,10 @@ impl From<ApiError> for ToolError {
     fn from(error: ApiError) -> Self {
         let code = error.code.unwrap_or_else(|| {
             match error.status {
-                None => "andromedad_unreachable",
-                Some(500..) => "internal_error",
+                // Without a status or a code nothing says the request was
+                // never sent: never tell the model "unreachable" for a
+                // request that may have run (#154 review).
+                None | Some(500..) => "internal_error",
                 Some(_) => "bad_request",
             }
             .to_owned()
@@ -902,7 +904,7 @@ mod tests {
             })
             .code
         };
-        assert_eq!(error(None, None), "andromedad_unreachable");
+        assert_eq!(error(None, None), "internal_error");
         assert_eq!(
             error(None, Some("api_version_mismatch")),
             "api_version_mismatch"

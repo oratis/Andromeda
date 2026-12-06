@@ -10,6 +10,18 @@ if [[ $# -eq 0 ]]; then
   set -- andromeda-executor:launcher_linux andromeda-executor:spawner_linux
 fi
 
+# The helper tests sweep and kill every process of the harness and tool
+# accounts, so they get throwaway system accounts of their own; the kernel
+# account is the invoking user, who can read the test binaries.
+if [[ -z ${ANDROMEDA_TEST_ACCOUNTS:-} ]]; then
+  for account in andromeda-test-harness andromeda-test-tool; do
+    if ! id "$account" >/dev/null 2>&1; then
+      sudo -n useradd --system --no-create-home --shell /usr/sbin/nologin "$account"
+    fi
+  done
+  ANDROMEDA_TEST_ACCOUNTS="$(id -un),andromeda-test-harness,andromeda-test-tool"
+fi
+
 for spec in "$@"; do
   package=${spec%%:*}
   test_name=${spec#*:}
@@ -27,5 +39,8 @@ print(paths[0])
 ' "$test_name"
   )
   echo "running $package/$test_name as root: $binary"
-  sudo -n "$binary" --test-threads=1
+  # A runner without Landlock or cgroup delegation fails those tests
+  # instead of skipping them (T06 §6): the runner is root on cgroup v2.
+  sudo -n env ANDROMEDA_REQUIRE_LANDLOCK=1 ANDROMEDA_REQUIRE_CGROUP=1 \
+    ANDROMEDA_TEST_ACCOUNTS="$ANDROMEDA_TEST_ACCOUNTS" "$binary" --test-threads=1
 done

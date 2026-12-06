@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use andromeda_core::{
-    IsolationAttestation, IsolationLevel, MachineBoundary, Posture, SandboxFeature,
+    IsolationAttestation, IsolationLevel, MachineBoundary, Posture, PostureKind, SandboxFeature,
 };
 
+use crate::launcher::selfcheck;
 use crate::profile::Profile;
 use crate::proto::{
     Account, Applied, HelperCapabilities, LandlockStatus, NamespacesReport, SpawnRequest, Started,
@@ -66,9 +67,15 @@ fn finish(features: BTreeSet<SandboxFeature>, boundary: MachineBoundary) -> Isol
 /// granted path itself). A grant strictly inside a mount does not exempt
 /// the mount, which then still needs a hidden ancestor (fail closed).
 /// Relative or empty paths count for nothing: `Path::starts_with("")` is
-/// always true. With no personal mounts the condition holds vacuously.
+/// always true. With no personal mounts the condition holds vacuously,
+/// except in a personal posture: there an empty list means the mounts
+/// could not be read or the posture was forced, and nothing is known to be
+/// hidden (fail closed).
 #[must_use]
 pub fn personal_data_hidden(posture: &Posture, hidden: &[PathBuf], granted: &[PathBuf]) -> bool {
+    if posture.kind == PostureKind::Personal && posture.personal_mounts.is_empty() {
+        return false;
+    }
     let absolute = |p: &&PathBuf| p.is_absolute();
     posture
         .personal_mounts
@@ -157,11 +164,17 @@ pub fn covers(actual: &IsolationAttestation, predicted: &IsolationAttestation) -
 }
 
 /// Selftest checks (T06 §4.5.4) and what their failure disproves.
-const UID_CHECKS: [&str; 4] = ["uid", "kernel_dir", "lisa_home", "spawner_sock"];
-const LANDLOCK_CHECK: &str = "landlock_write";
-const SECCOMP_CHECK: &str = "seccomp";
+const UID_CHECKS: [&str; 4] = [
+    selfcheck::UID,
+    selfcheck::KERNEL_DIR,
+    selfcheck::LISA_HOME,
+    selfcheck::SPAWNER_SOCK,
+];
+const LANDLOCK_CHECK: &str = selfcheck::LANDLOCK_WRITE;
+const SECCOMP_CHECK: &str = selfcheck::SECCOMP;
+const CGROUP_CHECK: &str = selfcheck::CGROUP;
 /// Nothing was confirmed: the selftest did not run or could not report.
-const UNCONFIRMED: [&str; 2] = ["not_run", "spawn"];
+const UNCONFIRMED: [&str; 2] = [selfcheck::NOT_RUN, selfcheck::SPAWN];
 
 /// The features a spawn with `profile` gets, predicted from the handshake.
 /// Every mechanism the handshake reports is sent with `require = true`, so
@@ -226,6 +239,9 @@ pub fn predicted_features(
     if any(&[SECCOMP_CHECK]) {
         features.remove(&SandboxFeature::Seccomp);
     }
+    if any(&[CGROUP_CHECK]) {
+        features.remove(&SandboxFeature::CgroupLimits);
+    }
     features
 }
 
@@ -240,6 +256,30 @@ pub fn predicted(
         Some(caps) => finish(predicted_features(caps, profile), boundary),
         None => none_attestation(boundary),
     }
+}
+
+/// The prediction T02 decides on, bounded by the posture (T07 §4.5): a
+/// spawn is predicted `PersonalDataHidden` only when the posture carries
+/// that feature and, if personal, lists the mounts to hide. T07 withholds
+/// the feature when the mounts are unknown or one can only be named lossily
+/// (rule M0), and [`personal_data_hidden`] fails a personal posture with no
+/// mounts; predicting it there would let T02 allow an `Execute` that
+/// [`covers`] then kills at start.
+#[must_use]
+pub fn predicted_for(
+    caps: Option<&HelperCapabilities>,
+    profile: &Profile,
+    posture: &Posture,
+) -> IsolationAttestation {
+    let mut out = predicted(caps, profile, posture.boundary);
+    let unprovable = !posture
+        .sandbox_features
+        .contains(&SandboxFeature::PersonalDataHidden)
+        || (posture.kind == PostureKind::Personal && posture.personal_mounts.is_empty());
+    if unprovable {
+        out.features.remove(&SandboxFeature::PersonalDataHidden);
+    }
+    out
 }
 
 /// What the handshake says, in the shape of T07's `SandboxFacts`.
@@ -292,7 +332,7 @@ pub fn handshake_facts(caps: &HelperCapabilities, default_profile: &Profile) -> 
         features,
         landlock_abi: caps.landlock.abi,
         cgroup_delegated: caps.cgroup.delegated,
-        egress_filter: caps.egress_filter.installed && caps.egress_filter.verified_at.is_some(),
+        egress_filter: caps.egress_filter.in_effect(),
         caps: caps.caps.effective.clone(),
         selftest_failed,
         namespaces: caps.namespaces,
