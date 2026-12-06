@@ -794,7 +794,9 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | `ANDROMEDA_VERSION`、`GIT_SHA`、`BUILD_ID`、`SOURCE_DATE_EPOCH` | `build.sh` 计算 | — |
 
 运行期的配置是 `/etc/andromeda/andromedad.toml`（T04 §4.2）与 `gui` 的 `/etc/andromeda/desktop.toml`（T13），按 profile 与平台各一份；
-`andromedad.toml` 各份之间只有 `profile` 与 `[host_channel]` 不同。
+`andromedad.toml` 各份之间只有 `profile`、`[host_channel]` 与 `listen.viewer` 不同：`cli` 设 `viewer = ""`，不开只读 viewer socket。
+它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到在控制 socket 上作为 `tool` 被拒绝的审计、待确认事项、变更与用量（00 §2.3）；
+它唯一的使用者是 Console 面板，`cli` 镜像里没有。`gui` 保留它（T13），在 T04-13 的脱敏响应落地之前 viewer 读到的内容与操作员相同（T12-3 评审后）。
 
 ## 6. 测试计划
 

@@ -127,6 +127,14 @@ class BuildScriptTests(unittest.TestCase):
         self.assertNotEqual(first["BUILD_ID"], other_arch["BUILD_ID"])
         self.assertNotEqual(first["BUILD_ID"], other_profile["BUILD_ID"])
 
+    def test_the_cli_config_opens_no_viewer_socket(self):
+        # T12-3 review: the viewer socket is unauthenticated (00 §4.2); the
+        # tool account must not reach it. The daemon side is
+        # crates/andromeda-daemon/tests/deploy_config.rs.
+        config = tomllib.loads((IMAGE / "config/andromedad.cli.toml").read_text())
+        self.assertEqual(config["listen"]["viewer"], "")
+        self.assertEqual(config["listen"]["legacy_tasks_tcp"], "")
+
     def test_unknown_target_or_arch_is_refused(self):
         for extra in [["--target", "gui", "--arch", "amd64"],
                       ["--target", "cli", "--arch", "riscv64"]]:

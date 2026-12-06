@@ -6,7 +6,8 @@
 # out on purpose and comes from the platform layout (andromeda_core::Paths).
 # Keys not listed take the defaults in
 # crates/andromeda-daemon/tests/fixtures/andromedad.toml. The gui and VM
-# variants differ from this file only in `profile` and `[host_channel]` (T12 §5).
+# variants differ from this file in `profile`, `[host_channel]` and
+# `listen.viewer` (T12 §5).
 schema = 1
 profile = "cli"
 
@@ -20,6 +21,11 @@ workspace_group = "andromeda-ws"
 [listen]
 gateway = "127.0.0.1:7780"
 legacy_tasks_tcp = ""                   # no v0.1 TCP listener in the image
+# No read-only viewer socket: it is 0666 and unauthenticated (00 §4.2), so the
+# tool account would read there, as viewer, the audit log, approvals, changes
+# and usage it is refused on the control socket (00 §2.3). Its only user is the
+# Console pane, which the cli image does not have.
+viewer = ""
 
 [spawner]
 egress_filter = "auto"                  # nftables filter when the container has CAP_NET_ADMIN (T06 §4.9.4)
