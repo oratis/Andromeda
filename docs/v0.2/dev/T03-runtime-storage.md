@@ -659,8 +659,9 @@ pub enum SessionError {
   预留在账本锁内检查会话预算（调用计数 + 账本，含其他未结的预留）与所计授权的预算仍能容下整个上界，容不下返回 `OverBudget`（429 `budget_exhausted`，`dimension = "session"`），什么都不占。
   **`exec_started`**：调用必须是放行的执行，按给出的上界（墙钟、CPU）为会话预留，同样检查预算。
 - **请求跑完为止**：`authorize`、`record_outcome`、`model_call`、`exec_started`、`consume_execute` 也在自己的任务里运行（同 `create`、`close`、`taint`）。
-- **测试的推迟**：§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试随 T03-12（§7）；`call` 记录非空 `execute` 字段的字面 golden 随 T03-10 的 DTO golden。
-  已有：批准请求被拒（503、不写判定）、跨会话的执行器查找、`authorized = false` 的 outcome 的审计记录、`executed` 记录的 golden。
+- **测试的推迟**：§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试随 T03-12（§7）。
+  已有：批准请求被拒（503、不写判定）、跨会话的执行器查找、`authorized = false` 的 outcome 的审计记录、`executed` 记录的 golden，
+  以及 `call` 记录非空 `execute` 字段的字面 golden（随 T03-10 交付：[`session_endpoints.ndjson`](../../../crates/andromeda-runtime/tests/golden/session_endpoints.ndjson) 的 `session log: call record` 行，§4.7.3）。
 - **执行器的查找**：`authorized_execute(session, call, now) -> ExecLookup::{NotFound, NotAllowed, NoExecute, Found(AuthorizedCall)}`，`AuthorizedCall` 带放行的动作、`constraints`、
   判定时刻、判定时信封的代际与姿态摘要、`consumed_by`、`granted_personal`、`egress_hosts`，`envelope_valid` 要求会话打开且信封此刻有效（已关闭的会话照样能查到，但 `envelope_valid = false`）。
   `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
@@ -683,8 +684,8 @@ pub enum SessionError {
 - **`close_idle(now)`**：按 §4.5 关闭闲置的子代理会话，返回各自的 `CloseAck`。`SessionState.active_at` 是最后一条记录的时刻（检查点里也有），
   `IndexEntry.active_at` 由启动恢复填入、之后每次追加记录时更新，所以选候选不必载入会话；真正关闭前在会话锁内复查（新记录、进行中的工作、打开的子会话）。
   进行中的工作取自内存里的最近调用（`executed` 而无结果）与账本里该会话未结的预留（`UsageStore::has_open_reservation`）。
-  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用，在 T04-4 第二部分把会话服务接进 `andromedad` 之前没有调用方，
-  所以 Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
+  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用。T04-4 第二部分已把会话服务接进 `andromedad`，但没有接定时调用（随 T04-10 第二部分，T04 §4.8），
+  所以 `maintain` 至今仍没有调用方，Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
   部署配置 `[sessions] subagent_idle_close_seconds`（0 关闭）已加进 `andromedad` 的配置解析。
 
 **现状（T03-8 第一部分：`maintain`）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs)、
@@ -712,14 +713,32 @@ pub enum SessionError {
 |---|---|---|
 | `BadRequest`、反序列化失败、未知字段、非法 ID | 400 | `bad_request` |
 | `Forbidden`（主体对、但资源不属于它） | 403 | `forbidden` |
-| `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`（`details.reason` 区分） |
-| `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
+| `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`，`details.reason` 为 `session`、`call`、`parent_unavailable` |
+| `CallConflict`、`OutcomeConflict` | 409 | `already_exists`，`details.reason` 为 `call_conflict`、`outcome_conflict` |
 | `ClientRefInUse`（同一 `client_ref` 的打开会话 `origin` 或模式不同） | 409 | `already_exists`（`details.reason = "client_ref_in_use"`） |
-| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`（确认事项写不进去时调用不能放行，按存储不可用处理） |
+| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`，`details.reason = "approval_broker"`（确认事项写不进去时调用不能放行，按存储不可用处理） |
 | `OverBudget`（预留容不下上界） | 429 | `budget_exhausted`，`details.dimension = "session"`（放不下的也可能是所计授权的预算；`model_call` 在策略已看到预算用完时返回 `Denied`，T05 两种都按预算用完处理） |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
-| `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
-| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
+| `TooManySessions`、`TooDeep` | 429 | `limit_exceeded`（00 §4.4 已为数量上限登记），`details = {"dimension":"sessions","limit":64}` 或 `{"dimension":"subagent_depth"}` |
+| `ParentBudget` | 429 | `budget_exhausted`，`details.dimension = "parent_budget"` |
+| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12），`details.reason` 为 `writer`、`session_log`、`ledger`、`audit` |
+| `Issue`（签发器内部错误） | 500 | `internal_error`，文案固定，不带签发器的原文 |
+
+**现状（T03-10 第一部分）**：[`sessions/wire.rs`](../../../crates/andromeda-runtime/src/sessions/wire.rs) 给出六个会话端点的请求类型（`CreateBody`、`SessionQuery`、`OutcomeBody`、`TaintBody`、
+`CloseBody`，每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
+`parse`（请求体解析不了——JSON 不合法、缺字段、任何一层的未知字段、非法 ID——一律 400 `bad_request`）、
+响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化。
+与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，见 §10 第 2 条）；父会话不可用只有一个原因
+`parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。
+**golden** 与检入的文件逐字节比对，每行 `{"shape":…,"body":…}`，`body` 是类型本身的 `serde_json::to_string`（不经 `Value`，所以字段顺序也锁定）；
+只有运行时随机产生的 ID、链哈希与 T01 信封换成 `"<名字>"`（信封的形状归 T01 的测试；它在响应体里的字节必须与它自己的序列化完全相同才会被替换）：
+[`session_endpoints.ndjson`](../../../crates/andromeda-runtime/tests/golden/session_endpoints.ndjson) 是真实运行下的每个响应——创建（201，同一 `client_ref` 的 200 与之逐字节相同）、子代理、
+放行与需确认的 `Decision`、结果、经子代理向上传播的污点、带完整 `recent_calls` 的 GET、两次关闭、已关闭与按损坏关闭的 GET——以及放行的 `Execute` 在会话日志里的 `call` 记录原文；
+驱动它的请求体是手写的完整 JSON，经 `parse` 解析并与期望值整体比较。[`session_errors.ndjson`](../../../crates/andromeda-runtime/tests/golden/session_errors.ndjson) 是上表每种错误的状态码与完整响应体（含 `message`）。
+有意改动时以 `UPDATE_GOLDEN=1` 重新生成、审阅差异并同步本节与 §4.8。测试（`tests/session_service.rs`）：`the_session_endpoints_answer_in_their_golden_shapes`、
+`session_errors_map_to_their_wire_codes`、`the_session_requests_parse_strictly`（每种请求在顶层与嵌套层多一个字段都是 400）。
+两个审计端点（`GET /v2/audit` 的全部过滤参数、长轮询，`POST /v2/audit/export`）的 DTO 随 T03-10 第二部分与 T03-11。
 
 #### 4.7.4 离线接口（T10）
 
@@ -752,10 +771,11 @@ pub enum SessionError {
   临时文件 + fsync + rename + 目录 fsync。所以引用空出之前链接一定已落盘；写不成则关闭失败（503），会话仍占着引用，下次重试。链接不随 `closed/` 的保留期删除。
 - **接续**：在该引用的链接锁内创建。有链接 → 新会话（继任）的 `opened` 带 `predecessor` 与链接里的全部污点（`inherited_taint`、`inherited_dropped`），
   `session.created.data` 带 `predecessor` 与继承的来源数；链接的 `successor` 在 `opened` 之前已写成它（见上）。
-  **链接读不出**（I/O 错误、内容不合法）→ 503，不建会话，绝不建干净的。没有链接 → 新的对话，干净开始（同以前）。
+  **链接读不出**（I/O 错误、内容不合法）→ 503，不建会话，绝不建干净的。没有链接（该引用下从没建过会话，或操作员删除了链接，见“增长与恢复”）→ 新的对话，干净开始。
 - **不继承**：确认与授权（重新询问）、会话预算（按模板重新签发，日、月上限照旧约束）、子会话（到期关闭时先级联关闭子代理，继任者没有子会话）。
 - **迟到的污点**：已关闭前任的日志照收 `tainted`；若链接存在，同时在链接锁内并入链接，再追加给此刻占用该引用的会话（`via_predecessor` 为前任，计入 `propagated_to`）。
-  没有链接（该引用下从没有会话关闭过）时不传递。继任者在链接锁内读链接并登记，所以迟到的污点要么被它读到，要么在它登记之后追加给它。
+  每个 Web 引用自它的第一个会话创建起就有链接（占用标记），每次关闭也写链接，所以已关闭的 Web 会话的引用总有链接；
+  只有操作员删除了链接（等于让这段对话干净重来）时才不传递，也不重建链接。继任者在链接锁内读链接并登记，所以迟到的污点要么被它读到，要么在它登记之后追加给它。
 - **harness 关闭再建不洗污点**（评审）：harness 或 operator 关闭也写链接，链接从不删除；所以“关闭后以同一引用新建”得到的是继任会话。
 - **日志损坏**：Web 会话的日志或信封未通过检查而按损坏关闭时，先在链接里并入一条 `unknown` 来源（`andromeda:session/<id>: log unusable`），下一个会话带着它开始，不会是干净的。
 - **审计**：前任的 `session.closed.data` 带关闭原因（到期为 `expired`）与 `client_ref`；继任者的 `session.created.data.predecessor` 指向前任；`GET` 前任时，链接仍指向它就显示 `successor`，
@@ -767,7 +787,7 @@ pub enum SessionError {
   说明它丢了；创建下一个会话前先为它并入 `unknown`，新会话以它为前任。
   并入 `unknown` 时，**打开着的**会话是该引用下最新的，链接改为以它为 `predecessor`、`successor` 置空；**已关闭的**比链接里的 `predecessor` 旧（或就是它），
   链接保留原来的 `predecessor` 与 `successor`，只并入污点，谱系不被改写。来源按会话 ID 去重，重启不会重复添加。
-- **增长与恢复**：链接从不删除，也不计入 `closed/` 的保留上限，每个曾关闭过会话的 Web 引用一个（几百字节到几十 KiB，取决于来源数），随引用数无界增长；
+- **增长与恢复**：链接从不删除，也不计入 `closed/` 的保留上限，每个建过会话的 Web 引用一个（自它的第一个会话创建时的占用标记起；几百字节到几十 KiB，取决于来源数），随引用数无界增长；
   崩溃留下的 `.link.*.tmp` 在启动恢复时删除。**读不出的链接**挡住该引用下的创建（503）与关闭（关闭也要先写链接），`maintain` 每轮报错：
   操作员检查 `kernel/sessions/links/<sha256(client_ref)>.json`，能修就修；删除它等于让这段对话干净重来，只应在确认对话可以丢弃污点时做；
   改写为只含一条 `unknown` 来源的链接是不丢污点的做法。
@@ -784,14 +804,16 @@ pub enum SessionError {
  "calls_total":0,"recent_calls":[]}}
 ```
 
-错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_closed" | "parent_unknown"`）；422 `posture_violation`（无模板）；
-409 `already_exists`（`client_ref` 被另一种会话占用）；429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，子代理深度超过 `ceiling.subagent_depth`，或父会话剩下的预算不够划拨，`dimension = "parent_budget"`，§4.5）。
+错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_unavailable"`，已关闭与不存在不区分，§4.7.3）；422 `posture_violation`（无模板）；
+409 `already_exists`（`client_ref` 被另一种会话占用）；429 `limit_exceeded`（打开的会话达到 T04 `limits.max_sessions = 64`，`details = {"dimension":"sessions","limit":64}`；
+子代理深度超过 `ceiling.subagent_depth`，`details = {"dimension":"subagent_depth"}`）；429 `budget_exhausted`（父会话剩下的预算不够划拨，`details.dimension = "parent_budget"`，§4.5）；映射见 §4.7.3。
 
 #### `GET /v2/sessions/{id}?calls=<n>`（harness 仅自己创建的；operator、host 全部）
 
 响应 200，形状同上；`calls` 默认 20、上限 200（与 v0.1 `?events=` 同一思路：超出钳制，`calls_total` 给出真实总数）。`recent_calls` 的元素：
 `{"call":"…","at":"…","tool":"bash","effect":"allow","risk":"l2_strong_isolation","approval":null,"audit_seq":48236,"outcome":"succeeded"}`。
-`closed` 非空时为 `{"at":"…","by":"harness","reason":"harness","message":"…"}`。错误：400（`calls` 不是整数、未知参数）；404。
+`closed` 非空时为 `{"reason":"harness","by":"harness","at":"…","message":"…","cascade":[…]}`。按损坏关闭的会话为 `{"session":{"id":"…","state":"corrupt"}}`。
+错误：400（`calls` 不是整数、未知参数）；404。
 
 #### `POST /v2/sessions/{id}/authorize`（harness）
 
@@ -807,8 +829,8 @@ pub enum SessionError {
 响应 200，即 T01 `Decision`。放行（含 `constraints`）见 §4.3.2 示例中的 `decision`；需确认：
 
 ```json
-{"call":"…","effect":"ask","risk":"l3_external_side_effect","approval":"a1f0…","constraints":null,"audit_seq":48250,
- "reasons":[{"code":"grant_required","message":"api.example.com:443 不在出网白名单内"}]}
+{"call":"…","effect":"ask","risk":"l3_external_side_effect","reasons":[{"code":"grant_required","message":"no grant covers this action"}],
+ "approval":"a1f0…","constraints":null,"audit_seq":48250}
 ```
 
 拒绝同样是 200（00 §4.4）。错误：400（JSON 不合法、未知字段、`summary` 超过 200 字符、`input_digest` 不是 64 位十六进制；动作个数与动作不变量由 T02 判为 `Deny`，不返回 400）；
@@ -843,7 +865,7 @@ pub enum SessionError {
 请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
 每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
-`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`。错误：404。
+`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。错误：404。
 
 #### `GET /v2/audit`（operator、host、harness 仅自己的会话、viewer 脱敏）
 
@@ -864,8 +886,28 @@ pub enum SessionError {
  "next":{"after_seq":48236},"scanned_limit_hit":false,"tail_seq":48260}
 ```
 
-`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0、游标互斥、`wait_seconds` 越界）；
+`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0 或超过 1000、`kind` 超过 32 个、游标互斥、`wait_seconds` 越界）；
 403 `forbidden`（harness 未带或带了不属于它的 `session`）。
+
+**现状（T03-11 与 T03-10 第二部分）**：[`audit_wire.rs`](../../../crates/andromeda-runtime/src/audit_wire.rs) 的 `query(by, raw_query, &AuditLog, &SessionService)` 给出整个响应体；
+T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串（`kind` 可重复，其余键至多一次，百分号解码），上表的每个 400 都带 `details.reason`
+（`unknown_parameter`、`repeated_parameter`、`invalid_value`、`invalid_encoding`、`since_after_until`、`invalid_limit`、`cursors_exclusive`、`invalid_wait`）；
+`kind` 只收小写的事件名或 `前缀.*`，前缀只匹配以 `前缀.` 开头的名字（`call.*` 不含 `callback.sent`）。
+`AuditQuery` 增加 `before_seq`、`principal`、`call`、`change`、`generation`、`since`、`until`；`AuditPage` 另带 `next_before_seq` 与 `tail_seq`（写者已确认的链尾）。
+扫描在阻塞线程池里执行，不占异步线程（#226 评审）。
+- **新→旧的页**：从最新的分段往回读。序号是连续的，所以每段只考虑 `before` 以下、扫描上限还允许的那些最新记录，更旧的行只读序号就跳过；扫描上限在段内同样生效。
+  因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
+- **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
+- **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
+  别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
+- viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
+- **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
+  等待方被它唤醒后再看链尾。别的事务里写的审计记录（`AuditLog::op`，与会话记录同一事务）也会唤醒。有新记录就从上次的游标 `after_seq` 继续查，最长 `wait_seconds`：游标之前的整段跳过，活动段仍从头读，但游标之前的行只读出 `seq` 就跳过、不完整解析（#226 复审次要 2）。
+  扫描上限截断的页立即返回游标，不等待。同时等待的长轮询至多 16 个，超出时按 `wait_seconds = 0` 立即作答。
+测试：`queries_filter_by_every_field_and_page_newest_first`（`tests/audit.rs`）与 `tests/session_service.rs` 的 `the_audit_answers_each_principal_in_its_scope`、
+`the_audit_follows_with_after_seq_and_a_long_poll`、`the_audit_query_string_is_strict`。
 
 #### `POST /v2/audit/export`（operator、host；紧急停止期间仍可用）
 
@@ -876,7 +918,28 @@ pub enum SessionError {
 `format` 为 `ndjson` 或 `csv`。先同步写一条 `audit.exported`，再流式返回（`application/x-ndjson` 或 `text/csv`）。NDJSON：首行
 `{"export":{"v":1,"generated_at":"…","filters":{…},"first_seq":…,"anchor_prev":"<首条记录的 prev>","chain_verifiable":true}}`，
 中间是**原始记录行逐字节照抄**（未按 `kinds` 过滤时可离线验链），末行 `{"export_end":{"records":N,"last_seq":…,"last_hash":…,"sha256":"<前面所有行的 sha256>"}}`。
-按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`。错误：400。
+按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`，
+末行是 `kind = export_end` 的结束行（`seq` 为空，`data_json` 与 NDJSON 的 `export_end` 相同；#272 评审次要 2）。两种格式都是没有结束行即不完整。错误：400。
+
+**现状（T03-14）**：[`audit_export.rs`](../../../crates/andromeda-runtime/src/audit_export.rs) 的 `export(by, body, &AuditLog, now)` 返回内容类型与按块的流（`mpsc` 接收端）；T04 只把它接成响应体（随 `/v2/audit` 的接线）。
+- **请求与范围**：只有 operator、host（其余 403）。请求体逐层拒绝未知字段；`kinds` 与 `GET` 同一规则、至多 32 个；`since > until`、`from_seq > to_seq` 为 400。
+- **先审计**：`audit.exported`（`data` 为 `format`、`filters`、`by`）同步写成之后才开始读；写不成返回 503，不导出（不会有未记录的导出）。导出包含这条记录本身。
+- **读取**：读写者已发布的部分，在阻塞线程池里逐行读，按 64 KiB 一块经通道送出，接收端走掉就停。中途读错时先送出已读的部分，再送出错误，不写结束行：没有 `export_end` 的导出是不完整的（CSV 同样，见下）。
+- **读不出的行不跳过**（#272 评审次要 1）：范围内的每一行要么导出，要么让导出失败。不是合法记录（解析不出 `seq`，或解析、校验不过 `AuditRecord`）、没有 LF、或超过 `MAX_RECORD_BYTES` 的行
+  （只读到这个长度为止）都按 `ChainBroken`（序号、分段）结束导出，`kinds`、`since` 也遮不住它。`Published::each_record` 不验链：能读出的记录逐字节照抄，断链留给 `audit verify`（F06 §3.5）去报。
+  代价：一行损坏后，它之后的记录不能经在线导出取得，只能离线读（`rescue audit-verify` 或直接复制段文件）。
+- **时间范围是连续的一段**：从第一条 `ts >= since` 的记录起，到第一条 `ts >= until` 的记录为止（不含），中间时钟回拨的记录也在内，所以只按时间筛选仍可验链；`from_seq`、`to_seq` 同样截出连续的一段。
+  反过来，一条时钟被调快的记录会让 `until` 在它那里提前结束。
+- **NDJSON**：记录行逐字节照抄存储的行；`last_hash` 是最后一行的哈希（下一条记录的 `prev` 应有的值）；`sha256` 覆盖末行之前的全部字节。没有选中任何记录时只有首末两行，`first_seq`、`anchor_prev` 为 `null`。
+  范围可能跨过隔离（§4.4.3，在首条记录之后、`to_seq` 之内有隔离的 `resume_seq`）时 `chain_verifiable = false`：那里序号跳过，在线 `audit verify` 会把它当成断链。带 `until` 时不预先知道会不会停在它之前，按跨过算。
+- **CSV**：RFC 4180 引号规则，CRLF 换行。以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前加 `'`，防止电子表格把单元格当公式执行：`summary` 虽由内核渲染，
+  内容却来自动作，命令与路径都是 harness 选的（§4.4.1）。最后一行是结束行：`seq` 为空，`ts` 为导出时间，`kind` 为 `export_end`，`data_json` 为与 NDJSON 末行相同的
+  `{"records","last_seq","last_hash","sha256"}`（`sha256` 覆盖结束行之前的全部字节）。截断的 CSV 没有这一行（#272 评审次要 2：此前 CSV 没有末行，截断后看起来是完整的）。
+- 测试（`tests/audit.rs`）：`an_ndjson_export_copies_the_chain_and_verifies_offline`（逐字节与段文件一致、离线验链、`sha256`）、`export_filters_select_runs_and_kinds`、
+  `a_csv_export_quotes_and_defuses_formulas`（含结束行及其 `sha256`）、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）、
+  `an_unreadable_line_ends_the_export_without_its_end_line`（已封存段末行换成非 JSON、只有 `seq`、校验不过、缺 LF、超长五种情形，NDJSON、CSV、带 `kinds` 都以错误结束、没有结束行）、
+  `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
+  并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
 
 ### 4.9 关键流程
 
@@ -1054,8 +1117,10 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
   替换会改掉记录里“请求的是什么”或弄坏查找键；拒绝之后由 LISA 改用按引用传密钥。测试 `stored_secrets_in_actions_and_identifiers_are_refused`
   逐项试过并走遍卷上的文件。
   **局限**：整段替换只认得 T05 扫描器认得的写法，密钥被拆进两个字段或做了 URL 编码时发现不了（T05 扫描器的局限）。v1 `/v1/tasks` 已存的任务记录（计划里的动作与 `env`）
-  不在本项范围内，既不脱敏也不迁移。**生产中尚未生效**：`andromedad` 接入会话服务时才把 `SecretStore::scan` 的适配器交给它（随 T04-4 第二部分，依赖 #200 的密钥库）；
-  在此之前会话服务用的是 `NoSecrets`。
+  不在本项范围内，既不脱敏也不迁移。**生产中已生效**（T04-4 第二部分）：`andromedad` 把 `SecretStore::scan` 的适配器 `StoredSecrets`
+  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库；`NoSecrets` 只用于测试。
+  andromeda-daemon 的测试 `the_session_service_scans_with_the_stored_secrets` 锁定这一点（评审 #273）：经端点存下的密钥出现在 `client_ref` 里时创建以 400 拒绝、什么都不写，
+  下次启动照旧；生产退回 `NoSecrets` 时它失败。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
 - 哈希链不防 root 与 `andromeda` 账户；导出带 `anchor_prev` 与末行 sha256，可在机外存档比对（v0.2 不做远程锚定）。
 - 其余已在正文：输入上界（§4.8）、验签前查条数（§4.3.4）、文件权限（§4.2）、默认拒绝的脱敏（§4.4.4）、重签不放宽（§4.9.3）、未放行调用的结果照样留证（§4.8）。
@@ -1143,7 +1208,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | # | 涉及 | 建议 | 本文暂行做法 |
 |---|---|---|---|
 | 1 | 00 §7 | 登记事件 `session.resigned`、`audit.pruned`、`audit.exported`（模块 T03） | 代码按这三个名字写，登记前注册表测试会失败，作为 M1 的阻塞项 |
-| 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）；503 `storage_unavailable` 已登记 | 暂用 429 `budget_exhausted`（带 `details.dimension`）；写者失败、背压与停止用 503 `storage_unavailable` |
+| 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）；503 `storage_unavailable` 已登记 | **已登记（00 §4.4）**：打开会话数与子代理深度为 429 `limit_exceeded`（`details.dimension` 为 `sessions`（带 `limit`）或 `subagent_depth`，§4.7.3）；写者失败、背压与停止用 503 `storage_unavailable` |
 | 3 | 00 §3.3 | `usage/` 标为“T03 存储，T05 语义”；登记 `kernel/migrations/`、`sessions/open/` 与 `sessions/closed/`、`audit/anchors.jsonl`、`audit/quarantine/`；`VERSION` 标 T03 | 按本文 §4.2 |
 | 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls` | 已实现 `wait_seconds`；不提供列表端点 |
 | 5 | T02 §4.8 | 新增原因码 `session_closed`（Deny）与 `too_many_pending`（Deny，T04 §4.8 已在用） | 分别暂用 `envelope_expired`、直接透传 `too_many_pending` |

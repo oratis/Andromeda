@@ -6,3 +6,5 @@
 .DS_Store
 /.claude/
 /reports/
+# tests/ci/test_images.py run_waiting(): a copy left by a killed test run
+/tests/images/.test-container-boot-waiting-*.sh

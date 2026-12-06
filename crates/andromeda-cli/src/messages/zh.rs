@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, Membership, Msg, Step, Who};
+use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -233,5 +233,628 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
+        Msg::Keys(message) => keys(message),
+        Msg::Ops(message) => ops(message),
+        Msg::Exec(message) => exec(message),
+        Msg::Doctor(message) => doctor(message),
+    }
+}
+
+fn http(status: Option<u16>) -> String {
+    status
+        .map(|status| format!("（HTTP {status}）"))
+        .unwrap_or_default()
+}
+
+fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) -> String {
+    let http = http(status);
+    match kind {
+        "auth_failed" => format!(
+            "{provider} ✘ 鉴权失败{http}：key 无效或已撤销。重新录入：`andromeda keys add {provider}`"
+        ),
+        "network" => {
+            format!("{provider} ✘ 网络错误：{message}。检查本机 DNS 与出网；key 本身未被验证。")
+        }
+        "timeout" => format!("{provider} ✘ 未在时限内应答：{message}。key 本身未被验证。"),
+        "rate_limited" => {
+            format!("{provider} ✘ 被限流{http}：服务商接受了 key，但目前在限制它的请求。")
+        }
+        "not_found" => format!("{provider} ✘ 服务商找不到探测请求的对象{http}：{message}"),
+        "secret_missing" => format!("{provider} ✘ 还没有为它录入 key。"),
+        "disabled" => format!("{provider} ✘ 该服务商未启用；运行 `andromeda setup` 选择它。"),
+        _ => format!("{provider} ✘ 服务商返回错误{http}：{message}"),
+    }
+}
+
+fn exec(message: &ExecMsg) -> String {
+    let look_up = |exec: &Option<String>| match exec {
+        Some(id) => format!("可在审计日志里按 exec {id} 查找。"),
+        None => String::new(),
+    };
+    match message {
+        ExecMsg::NotRun => "命令没有运行。".to_owned(),
+        ExecMsg::Invalid { detail } => format!("命令无法交给执行器：{detail}"),
+        ExecMsg::Forwarded { signal } => {
+            format!("已向命令发送 SIG{signal}；再按一次 Ctrl-C 将其杀掉")
+        }
+        ExecMsg::KillSent => {
+            "已向命令发送 SIGKILL；再按一次 Ctrl-C 断开连接（执行器随即杀掉剩下的进程）".to_owned()
+        }
+        ExecMsg::SignalFailed { signal, detail } => {
+            format!("无法向命令发送 SIG{signal}：{detail}")
+        }
+        ExecMsg::Truncated {
+            streamed_bytes,
+            stdout,
+            stderr,
+        } => {
+            let mut text = "输出已截断".to_owned();
+            if let Some(bytes) = streamed_bytes {
+                let _ = write!(text, "（已输出 {bytes} 字节）");
+            }
+            match (stdout, stderr) {
+                (Some(stdout), Some(stderr)) => {
+                    let _ = write!(text, "；其余部分由执行器保存在 {stdout} 与 {stderr}");
+                }
+                _ => text.push_str("；其余部分由执行器保存"),
+            }
+            text
+        }
+        ExecMsg::SpillDropped { bytes } => {
+            format!("超出执行器落盘上限的 {bytes} 字节输出已丢弃")
+        }
+        ExecMsg::SpawnFailed {
+            code,
+            step,
+            message,
+        } => format!("命令未能启动（{code}，步骤 {step}）：{message}"),
+        ExecMsg::Ended { end, signal } => {
+            let what = match end {
+                ExecEnd::Signaled => "命令被信号终止".to_owned(),
+                ExecEnd::Timeout => "命令到达时间上限，已被终止".to_owned(),
+                ExecEnd::CpuLimit => "命令到达 CPU 时间上限".to_owned(),
+                ExecEnd::Oom => "命令内存耗尽，已被杀掉".to_owned(),
+                ExecEnd::Killed => "命令已按请求杀掉".to_owned(),
+                ExecEnd::Stopped => "命令因紧急停止而结束".to_owned(),
+                ExecEnd::PostureChanged => {
+                    "出现了新的个人数据挂载，沙箱随之重建，命令已被终止".to_owned()
+                }
+                ExecEnd::ClientDisconnected => {
+                    "本客户端长时间没有读取，执行器已终止命令".to_owned()
+                }
+                ExecEnd::HelperLost => "执行器与沙箱助手失去连接，命令的结果未知".to_owned(),
+                ExecEnd::Other(reason) => format!("命令已结束：{reason}"),
+            };
+            match signal {
+                Some(signal) => format!("{what}（SIG{signal}）"),
+                None => what,
+            }
+        }
+        ExecMsg::Interrupted { exec, detail } => format!(
+            "exec 的输出流中断（{detail}），命令的结果未知。{}",
+            look_up(exec)
+        ),
+        ExecMsg::NoExit { exec } => format!(
+            "exec 的输出流结束时没有 exit 事件，命令的结果未知。{}",
+            look_up(exec)
+        ),
+        ExecMsg::Undecodable { exec } => format!(
+            "执行器发来的输出无法解码，CLI 已停止读取，命令的结果未知。{}",
+            look_up(exec)
+        ),
+    }
+}
+
+fn list(items: &[String]) -> String {
+    items.join("、")
+}
+
+// 每条消息一个分支。
+#[allow(clippy::too_many_lines)]
+fn keys(message: &KeysMsg) -> String {
+    match message {
+        KeysMsg::OnCommandLine => "不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。\
+                                   去掉这个参数后按提示输入，或使用 --stdin / --from-file。\
+                                   建议清理这条 shell 历史。"
+            .to_owned(),
+        KeysMsg::NeedsInput => {
+            "没有可以输入 key 的终端：请用 --stdin 或 --from-file <PATH> 提供。".to_owned()
+        }
+        KeysMsg::Prompt {
+            provider: Some(provider),
+        } => format!("{provider} API key（输入不回显）: "),
+        KeysMsg::Prompt { provider: None } => "API key（输入不回显）: ".to_owned(),
+        KeysMsg::Empty => "key 为空。".to_owned(),
+        KeysMsg::TooLong => "key 超过 8192 字节。".to_owned(),
+        KeysMsg::BadByte { position } => {
+            format!("key 含空格或不可见字符（第 {position} 个字节）。请重新复制后再输入。")
+        }
+        KeysMsg::FileExposed => {
+            "key 文件的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。".to_owned()
+        }
+        KeysMsg::FileUnreadable { error } => format!("无法读取 key 文件：{error}"),
+        KeysMsg::DeleteFile => "key 已保存；key 文件不再需要，请现在删除。".to_owned(),
+        KeysMsg::BadProvider => "服务商参数不是服务商 ID（小写字母、数字与 -，以字母开头，至多 32 个字符）。\
+                                 如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。"
+            .to_owned(),
+        KeysMsg::BadName => "名称不是 key 名称（小写字母、数字与 _，以字母开头，至多 64 个字符）。\
+                             如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。"
+            .to_owned(),
+        KeysMsg::ProviderUnverified => "andromedad 还不能列出服务商，而这不是 Andromeda 出厂的服务商：\
+                                        要照样存储，请用 --name 给出 key 的名称。"
+            .to_owned(),
+        KeysMsg::StdinIsTerminal => "--stdin 读取经管道或重定向给出的 key；在终端上会显示你输入的内容。\
+                                     去掉 --stdin，按提示无回显输入。"
+            .to_owned(),
+        KeysMsg::ProviderNotRegistered { registered } => {
+            if registered.is_empty() {
+                "这个服务商未注册。目前没有已注册的服务商。".to_owned()
+            } else {
+                format!("这个服务商未注册。已注册：{}。", registered.join("、"))
+            }
+        }
+        KeysMsg::ProvidersUnchecked {
+            provider: Some(provider),
+        } => format!("andromedad 还不能列出服务商，因此没有核对 {provider} 是否已注册。"),
+        KeysMsg::ProvidersUnchecked { provider: None } => {
+            "andromedad 还不能列出服务商，因此没有核对这个服务商是否已注册。".to_owned()
+        }
+        KeysMsg::ProviderDisabled { provider } => {
+            format!("服务商 {provider} 未启用。运行 `andromeda setup` 选择它即可一并启用。")
+        }
+        KeysMsg::NameNotReferenced {
+            provider,
+            referenced,
+        } => format!(
+            "{provider} 当前引用 {referenced}；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。"
+        ),
+        KeysMsg::ProbeSkipped {
+            provider: Some(provider),
+        } => format!("未探测：探测 {provider} 检验的是它引用的 key，不是刚存入的这个。"),
+        KeysMsg::ProbeSkipped { provider: None } => {
+            "未探测：探测服务商检验的是它引用的 key，不是刚存入的这个。".to_owned()
+        }
+        KeysMsg::ReplacePrompt { name, set_at } => match set_at {
+            Some(at) => format!("{name} 已存在（录入于 {at}），替换？[y/N] "),
+            None => format!("{name} 已存在，替换？[y/N] "),
+        },
+        KeysMsg::ExistsNeedsYes { name } => {
+            format!("{name} 已存在。没有可以确认的终端时，替换需要带 --yes。")
+        }
+        KeysMsg::Cancelled => "已取消，没有任何改动。".to_owned(),
+        KeysMsg::Stored {
+            name: Some(name),
+            created: true,
+        } => format!("已保存为 {name}。"),
+        KeysMsg::Stored {
+            name: Some(name),
+            created: false,
+        } => format!("已替换 {name}。"),
+        KeysMsg::Stored {
+            name: None,
+            created: true,
+        } => "已按 --name 给出的名称保存。".to_owned(),
+        KeysMsg::Stored {
+            name: None,
+            created: false,
+        } => "已替换 --name 给出的名称下的 key。".to_owned(),
+        KeysMsg::ProbePassed {
+            provider,
+            status,
+            latency_ms,
+        } => {
+            let mut details = Vec::new();
+            if let Some(status) = status {
+                details.push(format!("HTTP {status}"));
+            }
+            if let Some(latency) = latency_ms {
+                details.push(format!("{latency} ms"));
+            }
+            if details.is_empty() {
+                format!("正在探测 {provider} … 通过")
+            } else {
+                format!("正在探测 {provider} … 通过（{}）", details.join("，"))
+            }
+        }
+        KeysMsg::ProbeFailed {
+            provider,
+            kind,
+            status,
+            message,
+        } => probe_failed(provider, kind, *status, message),
+        KeysMsg::ProbeUnavailable { provider } => {
+            format!("andromedad 还不能探测服务商：{provider} 的 key 已保存，但没有验证。")
+        }
+        KeysMsg::Header => "名称\t服务商\t录入时间\t最近探测".to_owned(),
+        KeysMsg::CellPassed => "通过".to_owned(),
+        KeysMsg::CellFailed { status, kind } => match status {
+            Some(status) => format!("失败：HTTP {status}"),
+            None => format!("失败：{kind}"),
+        },
+        KeysMsg::CellNotProbed => "未探测".to_owned(),
+        KeysMsg::CellUnreferenced => "—（未引用）".to_owned(),
+        KeysMsg::Footer { count } => format!("共 {count} 个。密钥的值在任何地方都不会显示。"),
+        KeysMsg::NotFound { stored } => {
+            if stored.is_empty() {
+                "没有这个名称的 key；目前没有存储任何 key。".to_owned()
+            } else {
+                format!("没有这个名称的 key。已存储：{}。", stored.join("、"))
+            }
+        }
+        KeysMsg::RemoveImpact { name, providers } => {
+            if providers.is_empty() {
+                format!("将删除 {name}。没有服务商引用它。")
+            } else {
+                format!(
+                    "将删除 {name}。影响：服务商 {} 将没有 key，对它们的请求会得到 secret_missing。",
+                    providers.join("、")
+                )
+            }
+        }
+        KeysMsg::RemovePrompt => "删除不可撤销（代际回滚也不会恢复 key）。继续？[y/N] ".to_owned(),
+        KeysMsg::RemoveNeedsYes { name } => {
+            format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
+        }
+        KeysMsg::Removed { name } => format!("已删除 {name}。"),
+    }
+}
+
+fn ops(message: &OpsMsg) -> String {
+    match message {
+        OpsMsg::ServicesHeader => "名称\t账户\t状态\tPID\t已运行\t窗口内重启\t内存".to_owned(),
+        OpsMsg::ServicesFooter { count, components } => {
+            format!("共 {count} 个被管进程。内部组件：{components}")
+        }
+        OpsMsg::Restarting { service, state } => format!("正在重启 {service}（{state}）"),
+        OpsMsg::StopOn { since, by } => {
+            let mut text = "紧急停止已启用".to_owned();
+            match (since, by) {
+                (Some(since), Some(by)) => {
+                    let _ = write!(text, "（自 {since}，由 {by} 触发）");
+                }
+                (Some(since), None) => {
+                    let _ = write!(text, "（自 {since}）");
+                }
+                (None, Some(by)) => {
+                    let _ = write!(text, "（由 {by} 触发）");
+                }
+                (None, None) => {}
+            }
+            text.push_str(
+                "。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。",
+            );
+            text
+        }
+        OpsMsg::StopEffects => "待确认事项在停止期间只能拒绝。恢复：`andromeda resume`".to_owned(),
+        OpsMsg::ReasonDropped { too_long: true } => {
+            "理由超过 256 个字符，没有记录；停止已照常生效".to_owned()
+        }
+        OpsMsg::ReasonDropped { too_long: false } => {
+            "andromedad 没有接受理由；停止已照常生效，理由未记录".to_owned()
+        }
+        OpsMsg::NotStopped => "系统不在紧急停止状态，无需恢复。".to_owned(),
+        OpsMsg::ResumePrompt { code } => format!("输入确认码 {code} 解除紧急停止，直接回车取消: "),
+        OpsMsg::ResumeCancelled => "未恢复，紧急停止仍然有效。".to_owned(),
+        OpsMsg::ResumeNeedsYes => {
+            "恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`".to_owned()
+        }
+        OpsMsg::Resumed => "紧急停止已解除：lisa 与常驻服务重新启动。".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "紧急停止已生效{}，但有步骤没有完成",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, "：{detail}");
+                }
+            } else {
+                let _ = write!(text, "：{}", failures.join("；"));
+            }
+            text.push_str("。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("紧急停止没有生效：{detail}"),
+            None => "andromedad 已应答，但说紧急停止没有生效。".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!("仍处于紧急停止{}", stop_since(since.as_ref(), by.as_ref()));
+            if let Some(detail) = detail {
+                let _ = write!(text, "：{detail}");
+            }
+            text.push('。');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => {
+            format!(
+                "紧急停止已解除，但有步骤没有完成：{detail}。用 `andromeda services list` 检查。"
+            )
+        }
+        OpsMsg::BadService => "这不是服务名；参见 `andromeda services list`。".to_owned(),
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!("（自 {since} 起，由 {by} 发起）"),
+        (Some(since), None) => format!("（自 {since} 起）"),
+        (None, Some(by)) => format!("（由 {by} 发起）"),
+        (None, None) => String::new(),
+    }
+}
+
+// 每条消息一个分支。
+#[allow(clippy::too_many_lines)]
+fn doctor(message: &DoctorMsg) -> String {
+    match message {
+        DoctorMsg::Header {
+            cli,
+            daemon,
+            schema,
+            profile,
+        } => {
+            let mut line = format!("Andromeda {cli}");
+            match daemon {
+                Some(daemon) => {
+                    let _ = write!(line, " · andromedad {daemon}");
+                }
+                None => line.push_str(" · andromedad（未报告版本）"),
+            }
+            let _ = write!(line, " · API v{}", crate::client::API_VERSION);
+            if let Some(schema) = schema {
+                let _ = write!(line, " · 状态卷 schema {schema}");
+            }
+            if let Some(profile) = profile {
+                let _ = write!(line, " · profile {profile}");
+            }
+            line
+        }
+        DoctorMsg::HeaderOffline { cli } => format!("Andromeda {cli} · 连不上 andromedad"),
+        DoctorMsg::DaemonAnswers {
+            version,
+            uptime_seconds,
+        } => match (version, uptime_seconds) {
+            (Some(version), Some(up)) => {
+                format!(
+                    "andromedad {version} 有应答（已运行 {}）",
+                    super::duration(*up)
+                )
+            }
+            (Some(version), None) => format!("andromedad {version} 有应答"),
+            _ => "andromedad 有应答".to_owned(),
+        },
+        DoctorMsg::DaemonFailed { detail } => {
+            format!("andromedad 有应答，但没有给出健康状态：{detail}")
+        }
+        DoctorMsg::DaemonUnreachable { detail } => format!("连不上 andromedad：{detail}"),
+        DoctorMsg::ApiVersion { version } => format!("控制接口 v{version}"),
+        DoctorMsg::ApiVersionMismatch { found } => format!(
+            "andromedad 使用控制接口版本 {}，本 CLI 使用 v{}：请安装相互匹配的版本",
+            found.as_deref().unwrap_or("（无）"),
+            crate::client::API_VERSION
+        ),
+        DoctorMsg::NotServed => "这个 andromedad 还不报告这一项".to_owned(),
+        DoctorMsg::NotVisible { principal } => format!("不向 {principal} 主体显示"),
+        DoctorMsg::RequestFailed { detail } => format!("无法读取：{detail}"),
+        DoctorMsg::NotReported => "andromedad 没有报告这一项".to_owned(),
+        DoctorMsg::Identity { principal, uid } => {
+            let uid = uid.map(|uid| format!("（uid {uid}）")).unwrap_or_default();
+            if principal == "operator" {
+                format!("主体 operator{uid}")
+            } else {
+                format!("主体 {principal}{uid}：operator 能看到本报告的更多内容")
+            }
+        }
+        DoctorMsg::PostureMissing => "andromedad 的应答里没有姿态：无法为隔离作任何担保".to_owned(),
+        DoctorMsg::Boundary { boundary, kind } => {
+            if matches!(boundary.as_str(), "container" | "vm" | "jail") {
+                format!("{kind} · 边界 {boundary}")
+            } else {
+                format!("{kind} · 边界 {boundary}：没有机器边界，命令执行会被拒绝")
+            }
+        }
+        DoctorMsg::Separation { value } => {
+            if value == "full" {
+                "主体分离（full）".to_owned()
+            } else {
+                format!("主体分离 {value}：agent 的进程没有被隔开")
+            }
+        }
+        DoctorMsg::NoSandbox => "没有沙箱后端：命令无法被约束".to_owned(),
+        DoctorMsg::Sandbox { backend, features } => {
+            if features.is_empty() {
+                format!("{backend}（无特性）")
+            } else {
+                format!("{backend}，特性：{}", list(features))
+            }
+        }
+        DoctorMsg::Egress { value } => match value.as_str() {
+            "enforced" => "出网控制 enforced".to_owned(),
+            "cooperative" => "出网控制 cooperative：允许清单不由内核强制".to_owned(),
+            other => format!("出网控制 {other}：出站流量不受控制"),
+        },
+        DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
+        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：限额退回 rlimit".to_owned(),
+        DoctorMsg::Resources {
+            cpu_millis,
+            memory_bytes,
+        } => {
+            let cpu = cpu_millis.map_or_else(|| "CPU 未知".to_owned(), |cpu| format!("CPU {cpu}m"));
+            let memory = memory_bytes.map_or_else(
+                || "内存未知".to_owned(),
+                |memory| format!("内存 {}", super::bytes(memory)),
+            );
+            format!("{cpu} · {memory}（建议 2000m 与 5.5 GiB）")
+        }
+        DoctorMsg::PersonalDataHidden => "没有对工具可见的个人数据".to_owned(),
+        DoctorMsg::PersonalDataUnhidden => "个人数据对 agent 的工具可见".to_owned(),
+        DoctorMsg::HarnessSandboxed => "LISA 在沙箱中运行".to_owned(),
+        DoctorMsg::HarnessUnsandboxed => "LISA 没有在沙箱中运行".to_owned(),
+        DoctorMsg::LisaWebReachable => {
+            "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）"
+                .to_owned()
+        }
+        DoctorMsg::LisaWebNotReported => {
+            "尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务".to_owned()
+        }
+        DoctorMsg::DegradedMissing => "姿态里没有降级列表，无法确认这一项".to_owned(),
+        DoctorMsg::HarnessUnknown => {
+            "没有报告 LISA 的隔离（未运行，或不向当前主体显示）".to_owned()
+        }
+        DoctorMsg::ChannelWithdrawn {
+            integrity_unknown,
+            path,
+        } => format!(
+            "包管理通道已撤回（{}）：系统文件可能被改动。检查之后删除 {path} 并重启特权助手",
+            if *integrity_unknown {
+                "integrity unknown"
+            } else {
+                "integrity"
+            }
+        ),
+        DoctorMsg::ChannelDetectionOnly => {
+            "root 包管理通道已开启，受保护文件只检测与恢复，不阻止".to_owned()
+        }
+        DoctorMsg::ChannelReported => "包管理通道报告正常".to_owned(),
+        DoctorMsg::ChannelUnknown => "没有包管理通道的报告（未知）".to_owned(),
+        DoctorMsg::ServicesUnlisted => "andromedad 没有列出任何服务，连 LISA 也没有".to_owned(),
+        DoctorMsg::NotRecognized { explanation } => format!("身份未被识别：{explanation}"),
+        DoctorMsg::OfflineIdentity {
+            uid,
+            user,
+            operator_group,
+        } => {
+            let user = user
+                .as_deref()
+                .map(|user| format!("（{user}）"))
+                .unwrap_or_default();
+            let group = match *operator_group {
+                "member" => "在 andromeda-operators 组里",
+                "needs_relogin" => "已加入 andromeda-operators，需重新登录才生效",
+                _ => "不在 andromeda-operators 组里",
+            };
+            format!("调用者   uid {uid}{user}，{group}")
+        }
+        DoctorMsg::SandboxReady { backend } => match backend {
+            Some(backend) => format!("{backend} 就绪"),
+            None => "就绪".to_owned(),
+        },
+        DoctorMsg::SandboxUnavailable { state } => {
+            format!("沙箱未就绪（{state}）：执行类请求会得到 sandbox_unavailable")
+        }
+        DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
+        DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
+        DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
+        DoctorMsg::SafeMode { service } => match service {
+            Some(service) => format!("处于安全模式（因 {service}）"),
+            None => "处于安全模式".to_owned(),
+        },
+        DoctorMsg::ProvidersOk { providers } => format!("最近一次探测通过：{}", list(providers)),
+        DoctorMsg::ProvidersFailed { failed } => {
+            format!(
+                "最近一次探测失败：{}；见 `andromeda keys list`",
+                list(failed)
+            )
+        }
+        DoctorMsg::ProvidersNotProbed { providers } => {
+            format!("尚未探测：{}", list(providers))
+        }
+        DoctorMsg::ProvidersNoKey => {
+            "没有任何已启用的服务商录入了 key：用 `andromeda keys add <provider>` 添加".to_owned()
+        }
+        DoctorMsg::Generation {
+            current,
+            good,
+            tainted,
+        } => {
+            let mut line = match good {
+                Some(good) if good == current => format!("{current}（已标记良好）"),
+                Some(good) => format!("{current}（最近已知良好 {good}）"),
+                None => format!("{current}（还没有标记良好的代际）"),
+            };
+            if *tainted {
+                line.push_str("，待复核");
+            }
+            line
+        }
+        DoctorMsg::Approvals {
+            pending,
+            oldest_seconds,
+        } => match (pending, oldest_seconds) {
+            (0, _) => "没有待确认事项".to_owned(),
+            (pending, Some(age)) => {
+                format!("{pending} 项待确认，最早的已等 {}", super::duration(*age))
+            }
+            (pending, None) => format!("{pending} 项待确认"),
+        },
+        DoctorMsg::NotStopped => "未处于紧急停止".to_owned(),
+        DoctorMsg::Stopped { since, by } => stopped(since.as_deref(), by.as_deref()),
+        DoctorMsg::AuditWritable => "审计日志可写".to_owned(),
+        DoctorMsg::AuditUnwritable => "审计日志不可写：需要审计的操作都无法进行".to_owned(),
+        DoctorMsg::Disk { free_bytes } => format!("剩余 {}", super::bytes(*free_bytes)),
+        DoctorMsg::CliPath { path } => format!("{path}（已安装的位置）"),
+        DoctorMsg::CliPathOther { path, expected } => {
+            format!("{path}，不是 {expected}：请确认它是已安装的版本")
+        }
+        DoctorMsg::CliPathMissing => "PATH 里没有 andromeda".to_owned(),
+        DoctorMsg::ProcReadable => "/proc 能看到其他进程".to_owned(),
+        DoctorMsg::ProcHidden => "/proc 以 hidepid 挂载，无法核对批准来自哪里".to_owned(),
+        DoctorMsg::NoProc => "这里没有 /proc".to_owned(),
+        DoctorMsg::TerminalPrivate => "当前终端的属组不可写".to_owned(),
+        DoctorMsg::TerminalGroupWritable => "其他用户可以写入当前终端：运行 `mesg n`".to_owned(),
+        DoctorMsg::NoTerminal => "不是在终端里运行".to_owned(),
+        DoctorMsg::Summary {
+            total,
+            passed,
+            warned,
+            failed,
+            skipped,
+        } => {
+            format!("检查 {total} 项：{passed} 通过，{warned} 警告，{failed} 失败，{skipped} 跳过")
+        }
+        DoctorMsg::Unreachable => "连不上 andromedad；报告列出了本地能检查的内容".to_owned(),
+        DoctorMsg::ChecksFailed => "有检查未通过，见报告".to_owned(),
+        DoctorMsg::OfflineSocket { path, exists } => {
+            if *exists {
+                format!("socket   {path} 存在，但没有进程应答")
+            } else {
+                format!("socket   {path} 不存在")
+            }
+        }
+        DoctorMsg::OfflineVolume { version, error } => match (version, error) {
+            (Some(version), _) => format!("状态卷   VERSION {version}"),
+            (None, Some(error)) => format!("状态卷   VERSION 无法读取：{error}"),
+            (None, None) => "状态卷   VERSION 无法读取".to_owned(),
+        },
+        DoctorMsg::OfflineStartupFailure {
+            step,
+            code,
+            message,
+            fix,
+        } => {
+            let step = step
+                .map(|step| format!("（第 {step} 步）"))
+                .unwrap_or_default();
+            let fix = fix
+                .as_deref()
+                .map(|fix| format!(" 处置：{fix}"))
+                .unwrap_or_default();
+            format!("启动     最近一次启动失败{step}：{code}：{message}。{fix}")
+        }
+        DoctorMsg::OfflineCheck { exit_code, output } => {
+            let status =
+                exit_code.map_or_else(|| "未结束".to_owned(), |code| format!("以 {code} 退出"));
+            if output.is_empty() {
+                format!("自检     andromedad --check {status}")
+            } else {
+                format!("自检     andromedad --check {status}：{output}")
+            }
+        }
     }
 }

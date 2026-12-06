@@ -189,6 +189,19 @@ grace_seconds = 10
 | P5 | 就绪后：`GET /healthz` 为 200；使用令牌访问 `/api/client-capabilities`，响应头 `X-Lisa-API-Version` 等于锁文件值（v0.34.0 实测为 1） | 不等即停止服务并标 `Failed` |
 | P6 | `/etc/andromeda/desktop.toml` 的 `lisa_view = "on"` 时复核 LD1–LD3（§6.1）：无令牌回环请求 `GET /api/client-capabilities` 得 `canApprove: false`，无令牌请求机主级端点得 401 | 写降级原因 `lisa_view_mismatch`；T13 据 `canApprove` 自行拒绝显示 LISA 视图 |
 
+现状（T11-3 的库部分，[`launch.rs`](../../../integrations/lisa/src/launch.rs)；`andromedad` 一侧的接入随 T04-6 第二部分的服务请求构造器）：
+
+- §4.2.2 的事实由 `andromeda-lisa` 给出：`argv`、`cwd`（工作区）、就绪目标 `http://127.0.0.1:5757/healthz`（30 秒）、停止信号 `TERM` 与 10 秒宽限、`NODE_HEAP_MIB`。
+  Node 与 LISA 的安装位置取自 `Paths::lib_dir()`，代码里没有字面安装路径。`andromeda-harness` 的测试用这些事实拼出内置清单，按 `ServiceSource::Builtin` 解析通过，
+  同一份文本当作代际清单解析则被拒（名字与账户只给内置服务）。
+- §4.2.3 由 `environment(paths, model_set, model_unset, web_token)` 生成：不继承任何变量；固定的 18 项加上网关解析好的 `LisaModelEnv`（原样施加）。
+  模型变量想覆盖固定项（`PATH`、`LISA_HOME`、`LISA_APPROVAL`、`LISA_WEB_TOKEN`……）、出现本节“不得出现”的 6 个变量、同时在 `set` 与 `unset` 里、
+  或 `unset` 列表点名了固定项，一律拒绝启动；`lisa_web_token` 必须是 64 个小写十六进制字符。网关的测试把真实的 `LisaModelEnv`（有路由与无路由两种）交给它，
+  确认两边的变量表互不冲突。umask、附加组、`RLIMIT_NOFILE` 与令牌的签发、吊销由 `andromedad` 的构造器负责。
+- P1 与 P5 是纯判定：`check_installed(lock, package.json, node --version 的输出)`、`check_ready(lock, healthz 的状态与正文, X-Lisa-API-Version)`，
+  对照 `lisa.lock.toml`（`Lock::shipped()` 解析随仓库的锁文件）；不符时返回 `PreflightError{check, expected, found}`，供 `service.exited` 记原因，
+  `found` 截到 80 个字符且控制字符换成 `?`。读文件、跑 `node --version`、发 HTTP 请求都是 `andromedad` 的事。P2、P3 见 `prepare.rs`，P4 是 T08 §4.9 的漂移检查，P6 随 T11-10。
+
 ### 4.3 调度器动作（T04 §4.7）的命令行
 
 两者都以 `harness` 账户、`cwd = /workspace`、§4.2.3 的环境派生，并追加 `ANDROMEDA_SESSION` 与 `ANDROMEDA_LISA_SURFACE`。
@@ -364,7 +377,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 - `post`：先从原始环境读出 `TOOL_RESULT` 与令牌（字节，不要求 UTF-8），含令牌即先写出并 flush 脱敏结果、把信号与 panic 的退出码提到 2，然后才上报结果；上报挂住时 LISA 超时发来的 SIGTERM、panic、其余变量不是 UTF-8，都以 2 退出，LISA 用的是脱敏后的文本。
 - `prompt` 的预算按 T01 `Budget::exhausted_by` 判定，`budget`、`usage` 缺失或畸形时以 2 退出。
 - 守卫：先装 panic 钩子再起信号线程（`thread::Builder`，失败即以失败码退出）；除 SIGTERM、SIGINT、SIGHUP 外，SIGQUIT、SIGUSR1/2、SIGALRM、SIGXCPU、SIGXFSZ、SIGVTALRM、SIGPROF 同样捕获。
-- 文案：拒绝码与说明都压成一行（控制字符与 U+2028/2029 换成空格，码至多 80 字符）；批准被拒等按 §4.5.3 的表写作 `the human declined`，附上备注或取消原因。
+- 文案：拒绝码与说明都压成一行（控制字符、U+2028/2029 与隐藏或重排文字的字符——双向覆盖 U+202A–202E、U+2066–2069、零宽字符等，即 `output::flatten`——换成空格，码至多 80 字符）；
+  审批的 `summary`（`gate pre` 与执行垫片）同样经过 `flatten`，一条审批读起来就是它的调用，`U+202E` 翻转不了命令（#227 评审的后续）；批准被拒等按 §4.5.3 的表写作 `the human declined`，附上备注或取消原因。
 - 测试：只在测试构建（`debug_assertions`）里，`ANDROMEDA_GATE_TEST_PANIC` 让 gate 主动 panic，用来验证 panic 以 2 退出；发布构建不含这段代码。
 
 #### 4.5.3 退出码与文案
@@ -616,7 +630,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 读不出、不是 JSON、没有 `ids` 数组都按有污点处理。钩子侧污点按 `tool-map.toml` 的 `taint` 列，放行后立即上报并带上本次 `call`；`bash` 与 `andromeda_exec`
 的联网判定扫描命令里每个位置的词（复合命令 `cd repo && git fetch` 也算），`git clone/fetch/pull/submodule` 与 `gh` 记 `repository`，`curl`、`wget`、`ssh`、`npx`
 及包管理器的 `install`/`add`/`ci`/`fetch` 等记 `web`（与 Warden 启发式的逐项对照**待核实**，T11-14；多算是安全方向）；未知工具记 `unknown`，第三方 MCP 记
-`third_party_mcp`（`reference` 为服务器名）。`reference` 去掉控制字符并截到 256 字符。**污点上报失败时 `pre` 以 2 退出**：记不下污点的会话不能继续显得干净。
+`third_party_mcp`（`reference` 为服务器名）。`reference` 去掉控制字符与隐藏或重排文字的字符并截到 256 字符。**污点上报失败时 `pre` 以 2 退出**：记不下污点的会话不能继续显得干净。
 
 现状（T11-8 评审后）：
 - Warden 导入一律失败即视为有污点：没有 `SESSION_ID`；`LISA_HOME`（取自 `Paths`，00 §3，不取钩子环境）下没有 `warden/`（andromedad 在 LISA 启动前建好它，缺了说明 home 不对，而不是会话干净）；
@@ -648,6 +662,11 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 操作员访问 | SSH 端口转发到 127.0.0.1:5757；`Host` 为回环名即被信任（`src/web/server.ts:716-723`） | 同上，加令牌 |
 | 姿态 | 没有网络命名空间时，T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红 | 无此项 |
 | 桌面内的 LISA 视图（T13 §4.7.4） | `lisa_view = "off"`：Console 不显示 LISA 界面，档位 `desktop` 连不到 5757 | 满足 LD1–LD3 的版本由 §6.1 判定后为 `"on"`：无令牌的回环请求是桌面级，会话带污点、不能批准 |
+
+现状（T11-10 的姿态部分，[`andromeda-env` 的 `decide.rs`](../../../crates/andromeda-env/src/decide.rs)）：`egress_control` 不是 `enforced` 时（协作式或没有，F02：没有 `NET_ADMIN`），
+T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA_TRUSTS_LOOPBACK` 为真。这个常量对应固定的 LISA：v0.34.0 信任回环（F15）。测试读 `lisa.lock.toml`，
+固定版本一变就失败，要求重新判断；`desktop_view = true`（满足 LD1–LD3）时常量必须为假。`andromeda doctor` 据此标红随 T10-6 的姿态检查（#245）。
+`lisa_web_token` 的首次生成在 `andromedad` 的启动序列里，随 Track A 的边界说明之后接入。
 
 **M1 出口要求（Q3，2026-12-04 已确认）。** 验收目标是本次发布的 Linux CLI 镜像。G-S1 必须提供下列至少一条实测证据。
 

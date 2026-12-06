@@ -12,10 +12,14 @@ pub mod check;
 pub mod config;
 #[cfg(unix)]
 pub mod endpoints;
+pub mod exec;
+pub mod init;
+pub mod kernel;
 #[cfg(unix)]
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;
+pub mod reload;
 pub mod secrets;
 pub mod startup;
 pub mod supervisor;
