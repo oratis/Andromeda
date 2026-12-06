@@ -1,0 +1,125 @@
+{
+  "components": [
+    {
+      "component": "tools",
+      "items": [
+        {
+          "domain": "andromeda",
+          "kind": "tool",
+          "name": "repo_digest",
+          "path": "tools/repo_digest",
+          "ring": "ring2",
+          "since_generation": 1,
+          "source": "factory",
+          "summary": "summarise a repository"
+        }
+      ]
+    },
+    {
+      "component": "skills",
+      "items": [
+        {
+          "domain": "lisa",
+          "kind": "skill",
+          "name": "demo",
+          "path": "skills/demo",
+          "ring": "ring2",
+          "since_generation": 2,
+          "source": "drift",
+          "summary": ""
+        }
+      ]
+    },
+    {
+      "component": "models",
+      "items": []
+    },
+    {
+      "component": "policy",
+      "items": [
+        {
+          "domain": "andromeda",
+          "kind": "policy_rule",
+          "name": "base",
+          "path": "policy/base.toml",
+          "ring": "ring1",
+          "since_generation": 1,
+          "source": "factory",
+          "summary": ""
+        },
+        {
+          "domain": "andromeda",
+          "kind": "policy_rule",
+          "name": "extra",
+          "path": "policy/extra.toml",
+          "ring": "ring1",
+          "since_generation": 2,
+          "source": "drift",
+          "summary": ""
+        }
+      ]
+    },
+    {
+      "component": "schedules",
+      "items": []
+    },
+    {
+      "component": "services",
+      "items": []
+    },
+    {
+      "component": "channels",
+      "items": []
+    },
+    {
+      "component": "ui",
+      "items": [
+        {
+          "domain": "andromeda",
+          "kind": "ui_panel",
+          "name": "old",
+          "path": "ui/old",
+          "ring": "ring2",
+          "since_generation": 2,
+          "source": "drift",
+          "summary": ""
+        }
+      ]
+    },
+    {
+      "component": "packages",
+      "items": []
+    },
+    {
+      "component": "hooks",
+      "items": [
+        {
+          "domain": "lisa",
+          "kind": "hook",
+          "name": "andromeda",
+          "path": "plugins/andromeda",
+          "ring": "ring0",
+          "since_generation": 1,
+          "source": "factory",
+          "summary": "the policy gate (Ring 0)"
+        }
+      ]
+    },
+    {
+      "component": "params",
+      "items": [
+        {
+          "domain": "andromeda",
+          "kind": "harness_param",
+          "name": "harness",
+          "path": "harness.toml",
+          "ring": "ring1",
+          "since_generation": 1,
+          "source": "factory",
+          "summary": ""
+        }
+      ]
+    }
+  ],
+  "generation": 2
+}
