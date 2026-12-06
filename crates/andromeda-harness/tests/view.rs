@@ -891,7 +891,8 @@ fn an_overlay_that_fails_on_the_new_layer_is_dropped_and_reported() {
 
 /// #219 re-review: an I/O error while the new layer's view is built (a full
 /// disk, here a `harness.d` it cannot write) fails the start and drops
-/// nothing; the next start, once it can write, keeps the overlay.
+/// nothing; the next start, once it can write, keeps the overlay. Starts
+/// that fail again and again reuse the one generation the first wrote.
 #[test]
 fn an_io_error_on_the_new_layer_fails_the_start_and_keeps_the_overlay() {
     if rustix::process::geteuid().is_root() {
@@ -915,15 +916,21 @@ fn an_io_error_on_the_new_layer_fails_the_start_and_keeps_the_overlay() {
     )
     .unwrap();
     fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o555)).unwrap();
-    assert!(matches!(
-        ensure_active(&store, &layout, now()),
-        Err(ViewError::Io { .. })
-    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            ensure_active(&store, &layout, now()),
+            Err(ViewError::Io { .. })
+        ));
+    }
     fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o755)).unwrap();
     let started = ensure_active(&store, &layout, now()).unwrap();
     let update = started.factory_update.expect("a factory update");
     assert_eq!(update.overlay_dropped, None);
     assert!(layout.link.join("policy/extra.toml").exists());
+    // Exactly one new generation, the one the first failed start wrote.
+    assert_eq!(update.generation, g(3));
+    assert_eq!(store.list().unwrap(), [g(1), g(2), g(3)]);
+    assert_eq!(store.pointers().unwrap().current, Some(g(3)));
 }
 
 /// A store from before listings were kept has no listing of the old layer:
