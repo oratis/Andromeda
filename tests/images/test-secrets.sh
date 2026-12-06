@@ -4,9 +4,11 @@
 #
 #   tests/images/test-secrets.sh <image>
 #
-# Scans every file of `docker export` of a container that is created but never
-# started: the image's layers merged, plus the empty /.dockerenv, /etc/hosts,
-# /etc/hostname and /etc/resolv.conf that `docker create` adds. What counts as
+# Scans every file of every layer of `docker image save`, so a file one layer
+# adds and a later layer deletes is still found (it ships with the image), and
+# the image configuration: Env, Labels and the build commands in the history,
+# which carry build-arg values (#176 review). A configuration finding cannot be
+# allowlisted. What counts as
 # a finding is defined in image_checks.py (CONTENT_RULES, PATH_RULES): private
 # keys (PEM, OpenSSH, PGP) with key material, provider and forge tokens by their
 # published prefixes, the acceptance tests' canary keys, npm registry
@@ -38,7 +40,4 @@ if [[ -f "${ANDROMEDA_SCRIPT_DIR}/secrets.allow" ]]; then
 fi
 
 image_require "${image}"
-container="${ANDROMEDA_TEST_PREFIX}-secrets-$$"
-image_create "${image}" "${container}"
-docker export "${container}" \
-    | "${PYTHON}" "${ANDROMEDA_SCRIPT_DIR}/image_checks.py" secrets ${allow[@]+"${allow[@]}"}
+"${PYTHON}" "${ANDROMEDA_SCRIPT_DIR}/image_checks.py" secrets --image "${image}" ${allow[@]+"${allow[@]}"}

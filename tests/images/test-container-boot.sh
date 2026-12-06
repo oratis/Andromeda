@@ -5,6 +5,8 @@
 #
 #   1 STARTUP       `andromeda --quiet whoami` within 60 s; ANDROMEDA_STARTUP_OBSERVED
 #                   against budgets.toml [startup] container_cli_seconds (G-A3)
+#     HEALTH        the image has a HEALTHCHECK, and Docker reports the container
+#                   healthy within its 60 s start period (T12 §4.6)
 #   2 PROCESSES     PID 1 is andromeda-init; andromedad runs as andromeda; the only other
 #                   resident root process is the privileged helper
 #   3 ACCOUNTS      accounts, groups, IDs, homes and shells of 00 §2.2; no sudo, no bwrap
@@ -23,7 +25,8 @@
 # test-secrets.sh, which images.yml runs on every build. Item 11 is M2 (T12-8).
 # A check that needs a CLI command of a later milestone (`gen list`, `audit
 # verify`, `audit query`) prints ANDROMEDA_TEST_<ITEM>_PENDING when the image's
-# CLI does not have it yet; the other checks still count.
+# CLI does not have it yet (the CLI answers `--help` with clap's "unrecognized
+# subcommand" usage error); any other failure of the CLI fails the item.
 #
 #   sudo tests/images/test-container-boot.sh <image>
 #
@@ -39,6 +42,8 @@ set -euo pipefail
 
 readonly BOOT_DEADLINE_SECONDS=600
 readonly READY_SECONDS=60
+# The HEALTHCHECK's start period, plus slack for the probe that runs at its end.
+readonly HEALTHY_SECONDS=65
 readonly STOP_SECONDS=45
 readonly PENDING_STATUS=77
 
@@ -100,7 +105,17 @@ since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }'; }
 at_most() { awk -v value="$1" -v limit="$2" 'BEGIN { exit !(value <= limit) }'; }
 
 in_container() { docker exec "${current}" "$@"; }
-has_cli() { docker exec "${current}" andromeda "$@" --help >/dev/null 2>&1; }
+# has_cli <subcommand...>: 0 when the CLI has it; 1 when the CLI says it does not
+# (pending). Anything else, a crash included, fails: it is not "not yet" (#176 review).
+has_cli() {
+    local err status=0
+    err="$(docker exec "${current}" andromeda "$@" --help 2>&1 >/dev/null)" || status=$?
+    ((status == 0)) && return 0
+    if ((status == 2)) && grep -q "unrecognized subcommand" <<<"${err}"; then
+        return 1
+    fi
+    fail "andromeda $* --help failed with status ${status}" "${err}"
+}
 
 # start <container> <docker run options...>: the §4.6 run parameters, detached.
 start() {
@@ -169,8 +184,10 @@ expect_paths() {
 image_require "${image}"
 probe="${prefix}-probe"
 image_track_container "${probe}"
+# Only a missing andromeda-init is pending; one that is there but not
+# executable is a broken image (#176 review).
 status=0
-docker run --rm --name "${probe}" --network none --entrypoint test "${image}" -x /usr/bin/andromeda-init \
+docker run --rm --name "${probe}" --network none --entrypoint test "${image}" -e /usr/bin/andromeda-init \
     || status=$?
 case "${status}" in
     0) ;;
@@ -181,6 +198,8 @@ case "${status}" in
         ;;
     *) fail "could not look for /usr/bin/andromeda-init in ${image} (docker run exited ${status})" ;;
 esac
+docker run --rm --name "${probe}" --network none --entrypoint test "${image}" -x /usr/bin/andromeda-init \
+    || fail "/usr/bin/andromeda-init is in ${image} but not executable"
 
 # --- 1. startup (G-A3) ------------------------------------------------------------------
 a="${prefix}-a"
@@ -194,6 +213,19 @@ echo "ANDROMEDA_STARTUP_OBSERVED form=container seconds=${ready_seconds} budget_
 at_most "${ready_seconds}" "${budget}" \
     || fail "startup took ${ready_seconds}s; budgets.toml [startup] container_cli_seconds is ${budget}"
 ok STARTUP "seconds=${ready_seconds}"
+
+# --- health check (T12 §4.6) ------------------------------------------------------------------
+healthcheck="$(docker inspect --format '{{json .Config.Healthcheck}}' "${a}")" \
+    || fail "cannot inspect the health check of ${a}"
+[[ "${healthcheck}" == *'"Test"'* ]] || fail "the image has no HEALTHCHECK" "${healthcheck}"
+until [[ "$(docker inspect --format '{{.State.Health.Status}}' "${a}")" == healthy ]]; do
+    health="$(docker inspect --format '{{.State.Health.Status}}' "${a}")"
+    [[ "${health}" != unhealthy ]] || fail "Docker reports ${a} unhealthy"
+    at_most "$(since "${t0}")" "${HEALTHY_SECONDS}" \
+        || fail "${a} was not healthy within ${HEALTHY_SECONDS}s (status ${health})"
+    sleep 1
+done
+ok HEALTH "seconds=$(since "${t0}")"
 
 # --- 2. processes ------------------------------------------------------------------------
 andromeda_uid="$(in_container id -u andromeda)"
@@ -291,13 +323,16 @@ volume "${fresh}-ws"
 start "${fresh}" -v "${fresh}-state:${home}" -v "${fresh}-ws:/workspace"
 wait_ready "${fresh}" "$(now)"
 changes=()
+# Into a variable first: a failing `docker diff` inside the here-string below
+# would leave the loop nothing to read, and STATELESS would pass (#176 review).
+diff_out="$(docker diff "${fresh}")" || fail "docker diff ${fresh} failed"
 while read -r kind path; do
     case "${path}" in
         '' | /run | /run/* | /tmp | /tmp/* | "${home}" | "${home}"/* | /workspace | /workspace/*) ;;
         /var | /var/lib) [[ "${kind}" == C ]] || changes+=("${kind} ${path}") ;;
         *) changes+=("${kind} ${path}") ;;
     esac
-done <<<"$(docker diff "${fresh}")"
+done <<<"${diff_out}"
 ((${#changes[@]} == 0)) || fail "the container changed files outside /run, /tmp and the two volumes:" "${changes[@]}"
 docker rm --force --volumes "${fresh}" >/dev/null
 current="${a}"

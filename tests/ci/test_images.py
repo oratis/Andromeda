@@ -33,13 +33,15 @@ def load_checks():
 checks = load_checks()
 
 
-def tar_of(*entries):
-    """A tar archive of (name, data or None for a directory, mode, uid, gid[, link target])."""
+def tar_of(*entries, pax=None):
+    """A tar archive of (name, data or None for a directory, mode, uid, gid[, link target]);
+    pax maps a name to its PAX records (as `docker export` writes xattrs)."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as tar:
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, data, mode, uid, gid, *link in entries:
             info = tarfile.TarInfo(name)
             info.mode, info.uid, info.gid = mode, uid, gid
+            info.pax_headers = dict((pax or {}).get(name, {}))
             if link:
                 info.type, info.linkname = tarfile.LNKTYPE, link[0]
                 tar.addfile(info)
@@ -122,6 +124,14 @@ Status: install ok installed
         self.assertEqual(found, [("labwc", "labwc"), ("libgtk-3-0t64", "libgtk-3-0*")])
 
 
+def capability(*bits, effective=True):
+    """vfs_cap_data revision 2 granting the given capability bits as a PAX record value."""
+    permitted = sum(1 << bit for bit in bits)
+    words = [0x0200_0000 | int(effective), permitted & 0xFFFF_FFFF, 0, permitted >> 32, 0]
+    raw = b"".join(word.to_bytes(4, "little") for word in words)
+    return {"SCHILY.xattr.security.capability": raw.decode("utf-8", "surrogateescape")}
+
+
 class SetuidTests(unittest.TestCase):
     PASSWD = b"root:x:0:0:root:/root:/bin/bash\n"
     GROUP = b"root:x:0:\nshadow:x:42:\n_ssh:x:101:\n"
@@ -151,6 +161,60 @@ class SetuidTests(unittest.TestCase):
                          ["/usr/bin/chage", "/usr/bin/su2", "/usr/local/bin/helper"])
         self.assertIn(("/usr/local/bin/helper", "4750", "root", "999"), unexpected)
         self.assertEqual(absent, ["/usr/bin/gone"])
+
+    def test_file_capabilities_are_found(self):
+        # #176 review: cap_setuid+ep without any setuid bit used to pass.
+        archive = tar_of(("etc/passwd", self.PASSWD, 0o644, 0, 0),
+                         ("usr/bin/ping", b"x", 0o755, 0, 0), ("usr/local/bin/up", b"x", 0o755, 0, 0),
+                         ("usr/bin/ls", b"x", 0o755, 0, 0),
+                         pax={"usr/bin/ping": capability(13), "usr/local/bin/up": capability(7, 6)})
+        scan = checks.privilege_scan(stream(archive))
+        self.assertEqual(scan["setuid"], [])
+        self.assertEqual(scan["capabilities"], [("/usr/bin/ping", "cap_net_raw+pe"),
+                                                ("/usr/local/bin/up", "cap_setgid,cap_setuid+pe")])
+        self.assertEqual((scan["files"], scan["passwd"]), (4, True))
+        self.assertEqual(checks.describe_capability(b"\x00"), "malformed:00")
+        self.assertEqual(checks.describe_capability(
+            capability(40, effective=False)["SCHILY.xattr.security.capability"].encode(
+                "utf-8", "surrogateescape")), "cap_checkpoint_restore+p")
+
+    def run_setuid(self, archive, caps_allow="", *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            allow, caps = Path(tmp) / "setuid.allow", Path(tmp) / "capabilities.allow"
+            allow.write_text("4755 root:root /usr/bin/su  # fixture\n")
+            caps.write_text(caps_allow)
+            return subprocess.run([sys.executable, str(IMAGES / "image_checks.py"), "setuid", "--allow",
+                                   str(allow), *extra], input=archive, capture_output=True, timeout=60)
+
+    def test_cli_fails_on_a_capability_unless_allowlisted(self):
+        archive = tar_of(("etc/passwd", self.PASSWD, 0o644, 0, 0), ("etc/group", self.GROUP, 0o644, 0, 0),
+                         ("usr/bin/su", b"x", 0o4755, 0, 0), ("usr/bin/ping", b"x", 0o755, 0, 0),
+                         pax={"usr/bin/ping": capability(13)})
+        result = self.run_setuid(archive, "", "--min-files", "1")
+        out = result.stdout.decode()
+        self.assertEqual(result.returncode, 1, out + result.stderr.decode())
+        self.assertIn("capability cap_net_raw+pe /usr/bin/ping  NOT ALLOWED", out)
+        self.assertIn("ANDROMEDA_TEST_SETUID_FAILED", out)
+        result = self.run_setuid(archive, "/usr/bin/ping cap_net_raw+pe  # fixture\n", "--min-files", "1")
+        self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
+        self.assertIn("capabilities=1 unexpected=0", result.stdout.decode())
+
+    def test_an_empty_or_truncated_filesystem_is_refused(self):
+        # #176 review: an empty tar passed with files=0.
+        for archive, extra, message in [
+            (tar_of(), [], "no /etc/passwd"),
+            (tar_of(("etc/passwd", self.PASSWD, 0o644, 0, 0)), [], "fewer than 1000"),
+        ]:
+            with self.subTest(message=message):
+                result = self.run_setuid(archive, "", *extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr.decode())
+
+    def test_the_repository_capability_allowlist_is_empty(self):
+        text = (IMAGES / "capabilities.allow").read_text()
+        self.assertEqual(checks.capability_allowlist(text), {})
+        with self.assertRaisesRegex(ValueError, "not cap_x"):
+            checks.capability_allowlist("/usr/bin/x setuid  # no\n")
 
 
 KEY_BODY = b"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" * 2
@@ -211,20 +275,56 @@ class SecretTests(unittest.TestCase):
 
     def test_cli_reports_hash_prefixes_and_applies_the_allowlist(self):
         token = b"ghp_" + b"Z9" * 18
-        archive = tar_of(("usr/lib/x/libfoo.so.1", token, 0o644, 0, 0), ("opt/app/leak", token, 0o644, 0, 0))
+        archive = tar_of(("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", 0o644, 0, 0),
+                         ("usr/lib/x/libfoo.so.1", token, 0o644, 0, 0), ("opt/app/leak", token, 0o644, 0, 0))
         with tempfile.TemporaryDirectory() as tmp:
             allow = Path(tmp) / "secrets.allow"
             allow.write_text("github-token /usr/lib/*/libfoo.so.*  # fixture\n"
                              "private-key /nowhere  # unused\n")
             result = subprocess.run([sys.executable, str(IMAGES / "image_checks.py"), "secrets", "--allow",
-                                     str(allow)], input=archive, capture_output=True, timeout=60)
+                                     str(allow), "--min-files", "3"], input=archive, capture_output=True,
+                                    timeout=60)
         out = result.stdout.decode()
         self.assertEqual(result.returncode, 1, out + result.stderr.decode())
         self.assertIn("github-token: /opt/app/leak (sha256 ", out)
         self.assertNotIn("libfoo", out)
         self.assertNotIn(token.decode(), out)
         self.assertIn("allowance private-key /nowhere matched nothing", out)
-        self.assertIn("ANDROMEDA_TEST_SECRET_SCAN_FAILED files=2 findings=1 allowed=1", out)
+        self.assertIn("ANDROMEDA_TEST_SECRET_SCAN_FAILED files=3 findings=1 allowed=1", out)
+
+    def test_every_layer_and_the_configuration_are_scanned(self):
+        # #176 review: a key one layer adds and the next deletes still ships
+        # with the image, and build arguments end up in the history.
+        token = b"ghp_" + b"Q7" * 18
+        layers = [tar_of(("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", 0o644, 0, 0),
+                         ("opt/app/leak", token, 0o644, 0, 0)),
+                  tar_of(("opt/app/.wh.leak", b"", 0o644, 0, 0))]
+        config = {"config": {"Env": ["TOKEN=" + token.decode()]},
+                  "history": [{"created_by": "RUN x"}, {"created_by": "RUN rm /opt/app/leak"}]}
+        with tarfile.open(fileobj=stream(saved_image(layers, config))) as saved:
+            findings, files, passwd = checks.secret_scan_image(saved)
+        self.assertEqual([(rule, path, where) for rule, path, _, where in findings],
+                         [("github-token", "/opt/app/leak", "layer 0"),
+                          ("github-token", "<image configuration>", "config")])
+        self.assertEqual((files, passwd), (2, True))
+        # The merged filesystem, as `docker export` gives it, has no such file.
+        merged, _ = checks.secret_scan(stream(tar_of(("etc/passwd", b"x", 0o644, 0, 0))))
+        self.assertEqual(merged, [])
+
+    def test_an_empty_filesystem_is_refused(self):
+        result = subprocess.run([sys.executable, str(IMAGES / "image_checks.py"), "secrets"],
+                                input=tar_of(), capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no /etc/passwd", result.stderr.decode())
+
+
+def saved_image(layers, config):
+    """A `docker image save` archive of the given layer tars and configuration."""
+    names = [f"blobs/layer{n}" for n in range(len(layers))]
+    files = dict(zip(names, layers))
+    files["blobs/config"] = json.dumps(config).encode()
+    files["manifest.json"] = json.dumps([{"Config": "blobs/config", "Layers": names}]).encode()
+    return tar_of(*[(name, data, 0o644, 0, 0) for name, data in files.items()])
 
 
 def layer_tar(files):
@@ -345,6 +445,9 @@ if args[:2] == ["volume", "create"]:
 if command in ("restart", "stop"):
     open(counter, "w").write(str(stops + 1))
     say()
+if args[:2] == ["image", "save"]:
+    sys.stdout.buffer.write(open(env("FAKE_SAVE"), "rb").read())
+    sys.exit(0)
 if command == "cp":
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
@@ -357,11 +460,19 @@ if command == "cp":
 if command == "run":
     if "--detach" in args:
         say("0123abcd\n")
-    say("", 0 if env("FAKE_INIT") == "present" else 1)
+    init = env("FAKE_INIT")
+    say("", 0 if init == "present" or (init == "noexec" and "-e" in args) else 1)
 if command == "inspect":
     fmt = args[args.index("--format") + 1]
+    if "Healthcheck" in fmt:
+        say(env("FAKE_HEALTHCHECK", '{"Test":["CMD","/usr/bin/andromeda","--quiet","whoami"]}') + "\n")
+    if "Health.Status" in fmt:
+        say(env("FAKE_HEALTH", "healthy") + "\n")
     say("true\n" if "Running" in fmt else "0\n")
 if command == "diff":
+    if env("FAKE_DIFF_FAIL"):
+        sys.stderr.write("Error response from daemon: diff failed\n")
+        sys.exit(1)
     say("C /run\nA /run/andromeda\nC /tmp\nA /tmp/x\nC /var\nC /var/lib\n" + env("FAKE_DIFF_EXTRA", ""))
 if command == "exec":
     name, cmd = args[1], args[2:]
@@ -369,6 +480,11 @@ if command == "exec":
     if cmd[:3] == ["andromeda", "--quiet", "whoami"]:
         say()
     if cmd[0] == "andromeda" and cmd[-1] == "--help":
+        if env("FAKE_CLI_CRASH"):
+            sys.stderr.write("thread 'main' panicked at src/main.rs:1:1\n")
+            sys.exit(101)
+        if not m2:
+            sys.stderr.write(f"error: unrecognized subcommand '{cmd[1]}'\n")
         say("", 0 if m2 else 2)
     if cmd == ["andromeda", "--json", "gen", "list"]:
         say('{"current":1,"good":1,"pinned":[]}\n')
@@ -437,7 +553,7 @@ class ScriptTests(unittest.TestCase):
     def test_boot_passes_and_cleans_up(self):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for item in ["STARTUP", "PROCESSES", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE", "STATELESS",
+        for item in ["STARTUP", "HEALTH", "PROCESSES", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE", "STATELESS",
                      "LISA_VERSION", "RESTART", "STOP"]:
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
@@ -465,12 +581,20 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_PS_EXTRA": "   50     1     0 /usr/sbin/cron -f\n"}, "root processes besides"),
             ({"FAKE_DIFF_EXTRA": "C /etc\nA /etc/new.conf\n"}, "changed files outside"),
             ({"FAKE_LISA_VERSION": "0.0.1"}, "lisa.lock.toml pins"),
+            # #176 review: each of these used to pass or show as pending.
+            ({"FAKE_INIT": "noexec"}, "but not executable"),
+            ({"FAKE_CLI_CRASH": "1"}, "--help failed with status 101"),
+            ({"FAKE_DIFF_FAIL": "1"}, "docker diff"),
+            ({"FAKE_HEALTHCHECK": "null"}, "no HEALTHCHECK"),
+            ({"FAKE_HEALTH": "unhealthy"}, "unhealthy"),
         ]:
             with self.subTest(message=message):
                 result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(message, result.stderr)
-                self.assertIn("docker logs --tail 60", result.stderr)
+                # The evidence follows once a container runs; the probe runs none.
+                if "FAKE_INIT" not in env:
+                    self.assertIn("docker logs --tail 60", result.stderr)
 
     def test_missing_image_fails_instead_of_skipping(self):
         for script, args in [("test-container-boot.sh", []), ("test-display-packages.sh", []),
@@ -486,6 +610,20 @@ class ScriptTests(unittest.TestCase):
                              ("test-layer-budget.sh", ["image"]), ("test-layer-budget.sh", ["size", "x"])]:
             with self.subTest(script=script, args=args):
                 self.assertEqual(self.run_script(script, *args).returncode, 2)
+
+    def test_secrets_scans_the_saved_layers(self):
+        filler = [(f"usr/share/f{n}", b"x", 0o644, 0, 0) for n in range(1000)]
+        token = b"ghp_" + b"K3" * 18
+        layers = [tar_of(("etc/passwd", b"root:x:0:0::/root:/bin/sh\n", 0o644, 0, 0),
+                         ("opt/app/key", token, 0o644, 0, 0), *filler),
+                  tar_of(("opt/app/.wh.key", b"", 0o644, 0, 0))]
+        archive = self.state / "saved.tar"
+        archive.write_bytes(saved_image(layers, {"config": {}, "history": []}))
+        result = self.run_script("test-secrets.sh", "andromeda:cli-amd64", FAKE_SAVE=str(archive))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("github-token: /opt/app/key (layer 0)", result.stdout)
+        self.assertNotIn(token.decode(), result.stdout)
+        self.assertIn("image save andromeda:cli-amd64", self.calls())
 
     def test_display_packages(self):
         status = self.state / "status"

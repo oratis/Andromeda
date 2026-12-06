@@ -2,6 +2,9 @@
 # setuid and setgid files (T12 §4.15, §6.2 item 8): every non-directory with
 # either bit set must be listed in tests/images/setuid.allow with the same mode,
 # owner and group. A new one fails; an allowlisted one that is gone is reported.
+# File capabilities count as well (cap_setuid+ep is as good as setuid): every
+# file with a security.capability attribute must be in
+# tests/images/capabilities.allow, which is empty (#176 review).
 #
 #   tests/images/test-setuid.sh <image>
 #

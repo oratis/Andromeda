@@ -155,13 +155,18 @@ ARG LISA_VERSION
 COPY --from=node /opt/node /usr/lib/andromeda/node
 COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
 COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
-# T11's npm shims exec /usr/bin/npm; the bundled npm keeps its global prefix
-# under the read-only /usr/lib/andromeda/node.
-RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
+# T11's npm shims exec /usr/bin/npm. The bundled npm's global configuration
+# sends a user's global installs to that user's home, and login shells get the
+# user-level bin directories back on PATH (T12 §4.4); both files come from
+# images/linux/config.
+RUN --mount=type=bind,source=images/linux/config,target=/tmp/config \
+    test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
  && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current \
  && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
  && ln -s /usr/lib/andromeda/node/bin/npm /usr/bin/npm \
- && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx
+ && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx \
+ && install -D -m 0644 /tmp/config/npmrc /usr/lib/andromeda/node/etc/npmrc \
+ && install -m 0644 /tmp/config/andromeda-user-bin.sh /etc/profile.d/andromeda-user-bin.sh
 
 # Every Andromeda file, staged in the 00 §3.1 layout so the final image adds
 # them with one COPY: a code change rebuilds one layer. The filtered context is

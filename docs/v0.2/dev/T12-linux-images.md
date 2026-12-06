@@ -365,8 +365,12 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
-内置 Node 的 npm 不改全局前缀（落在只读的 `/usr/lib/andromeda/node` 下，`agent` 写不进去）；agent 的用户级 npm、pip、cargo
-安装落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+内置 Node 的全局配置 `/usr/lib/andromeda/node/etc/npmrc`（来自 `config/npmrc`）把全局前缀设为 `${HOME}/.npm-global`，
+所以 `agent` 的 `npm i -g` 落在 `${agent_home}/.npm-global`，不再去写只读的 `/usr/lib/andromeda/node`（#167 review：此前没有任何地方设置前缀，
+`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复合命令以 `bash -lc` 运行（T11 §4.8.1）；
+`/etc/profile.d/andromeda-user-bin.sh`（来自 `config/andromeda-user-bin.sh`）把 `~/.local/bin`、`~/.npm-global/bin`、`~/.cargo/bin`
+按 T06 最小环境的顺序放回 `PATH` 前面。两者由 `test_linux_image.py` 检查：安装位置、前缀，以及以非 root 身份执行片段后的 `PATH` 与执行器的一致。
 
 **现状（T12-3）**：[`stage-andromeda.sh`](../../../images/linux/scripts/stage-andromeda.sh) 的参数为
 `--profile cli --arch amd64|arm64 --stage <二进制目录> --src <仓库根> --dest <DESTDIR> [--form container|vm] [--strict]`：
@@ -804,10 +808,16 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
   就是上面这 13 个文件，逐个写明模式、属主、属组与来源包。任何其他 setuid/setgid 文件，以及模式或属主变了的，都算失败；白名单里有而镜像里没有的只提示。
   setgid 目录（`/workspace`、`/var/mail`）不是程序，不在范围内。
   这里没有删掉任何文件。两种做法之间的选择列为 §9 问题 7，仍待决定。
+  **文件能力同样算数**（#176 review）：`cap_setuid+ep` 之类的文件能力在 Docker 默认的边界集下能让 UID 1000 变成 root，作用与 setuid 相同。
+  `docker export` 把它写成 PAX 记录 `SCHILY.xattr.security.capability`（已用真实的 `docker export` 确认），扫描对每个这样的文件解码出能力名，
+  与 [`capabilities.allow`](../../../tests/images/capabilities.allow) 比对。白名单是空的：镜像里不应有任何文件能力。
 - 不装 `sudo`；`agent` 没有口令、没有 sudo；VM 的 sshd 拒绝 `andromeda`、`lisa`、`agent` 登录。
 - 镜像内没有任何密钥、令牌、SSH host key；`machine-id` 为空。测试对镜像文件系统做一次密钥特征扫描（私钥头、常见 key 前缀）。
-  **现状（T12-5）**：[`test-secrets.sh`](../../../tests/images/test-secrets.sh) 读取 `docker export` 的结果，容器只创建、不启动。
-  扫描范围是镜像各层合并后的全部文件，加上 `docker create` 添加的空文件 `/.dockerenv`、`/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`。
+  **现状（T12-5）**：[`test-secrets.sh`](../../../tests/images/test-secrets.sh) 读取 `docker image save` 的结果，逐层扫描（#176 review）。
+  合并后的文件系统不够：某一层写入、后面的层删掉的凭据仍随镜像发布（Containerfile 里就有这种模式：最后一个 `RUN` 删掉的
+  `/usr/local/sbin/andromeda-apt-sources` 仍在下面的层里）。所以扫描每个层 tar 里的每个文件，被后面的层删掉的也在内；
+  whiteout 标记本身不是文件。镜像配置也用同一组内容规则扫描：`Env`、`Labels` 和带着 build-arg 值的 `history[].created_by`。
+  配置里的命中没有路径，不能写进例外。
   规则完整列在 [`image_checks.py`](../../../tests/images/image_checks.py) 的 `CONTENT_RULES` 与 `path_findings`：
   - 按内容，对每个普通文件：
     - PEM、OpenSSH、PGP 私钥，要求头部之后确有密钥数据，所以只写出头部字符串的解析代码不算；
@@ -818,6 +828,7 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
     `gh` 的 `hosts.yml`、`.kube/config`、非空的 shell 历史，以及非空的 `/etc/machine-id` 与 `/var/lib/dbus/machine-id`。
   - 报告里只写命中内容的 sha256 前缀，不打印命中内容本身。例外写在 [`secrets.allow`](../../../tests/images/secrets.allow)，每条要写理由；
     没有用到的例外会被报告。目前只有一条：`libgnutls` 内置的算法自检密钥（1 个 RSA、1 个 DSA、5 个 EC、5 个 PKCS#8），每份该库都相同。
+  - **下限**：两种扫描都要求输入里有 `/etc/passwd`，且普通文件不少于 1000 个（`--min-files`）。否则一个空的或被截断的 tar 也会以 `files=0` 通过。
 - `/etc/andromeda`、`/usr/lib/andromeda`、`/etc/profile*` 属 root 且其他用户不可写（T11 依赖后者防止登录脚本遮蔽钩子）；`andromedad` 启动时也检查前两者（T04 §4.14）。
 - 构建输入全部固定：两个基础镜像 digest、apt 快照、Node 校验和、LISA 的 tag 与 commit 及其锁文件、`Cargo.lock`。
 - CI 专用的验证单元随镜像发布但默认不触发（§6.3）；触发条件来自内核命令行或固件配置，二者都由宿主控制，宿主本来就可信。
@@ -905,18 +916,26 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
-| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本 | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出 |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败 |
 
 与上表的出入：
 
 - 第 6 项与第 8 项的两种扫描不需要运行中的容器，所以作为独立脚本，`images.yml` 每次构建都运行它们。启动测试不重复这几项。
   这样在 `andromeda-init` 落地之前，G-F1、setuid 与密钥扫描就已经生效。三个静态脚本都不在镜像里运行任何程序，因此能检查任一架构的镜像。
 - 启动测试需要三个之后里程碑的 CLI 命令：第 9 项的 `gen list`、`audit verify`，第 10 项的 `audit query --kind daemon.stopping`。
-  镜像里的 CLI 还没有某个命令时（`andromeda <命令> --help` 失败），对应的检查输出 `ANDROMEDA_TEST_<项>_PENDING`，其余检查照常判定。
+  镜像里的 CLI 还没有某个命令时（`andromeda <命令> --help` 以 clap 的 "unrecognized subcommand" 用法错误、状态 2 退出），对应的检查输出
+  `ANDROMEDA_TEST_<项>_PENDING`，其余检查照常判定。CLI 的其他失败（崩溃之类）是失败，不是 pending（#176 review）。
+- **健康检查**：启动测试断言镜像配置里有 `HEALTHCHECK`，并且 Docker 在 60 秒启动期内（留 5 秒余量）把容器报告为 `healthy`；
+  报告为 `unhealthy` 立即失败。这一项也覆盖 §4.6 里 OCI media type 是否保留 `HEALTHCHECK` 的问题。
+- `docker diff` 的输出先存进变量，它失败时 STATELESS 失败，而不是读到空输出照样通过。
   第 10 项判定的是 `daemon.stopping` 记录数比停止前多。
 - 整个运行由 `BOOT_DEADLINE_SECONDS=600` 限时，`check_timeout_budget.py` 从 `images.yml#container` 的超时链读取它。
 - 启动测试至今没有在真实镜像上跑通过，因为还没有 `andromeda-init`。它的判定逻辑由 [`test_images.py`](../../../tests/ci/test_images.py) 用一个替身 `docker` 演练。
-  那个替身按 00 §2.2、§3.2、§3.3 应答，并演练了 77、通过、三种失败与清理。各列表与 `image_checks.py` 也在同一文件里用合成的归档测试。
+  那个替身按 00 §2.2、§3.2、§3.3 应答，并演练了 77、通过、各种失败（含没有执行位的 `andromeda-init`、CLI 崩溃、`docker diff` 失败、
+  没有 `HEALTHCHECK`、`unhealthy`）与清理。各列表与 `image_checks.py` 也在同一文件里用合成的归档测试，包括“第 1 层加入、第 2 层删除”的密钥和带文件能力的文件。
+- 镜像的权限性质另由 [`test_linux_image.py`](../../../tests/ci/test_linux_image.py) 静态检查（#167 review 转来的后续项）：三个账户的 ID、HOME、shell、组，
+  四个 `install -d` 的模式与属主，`cli` 及其基础阶段没有 `VOLUME`、`EXPOSE`、`CMD`、`USER`，`ENTRYPOINT` 是 `andromeda-init`；
+  `stage-andromeda.sh` 对一个替身二进制目录运行，检查 shim 的内容、没有组或其他人可写的文件、复制目录树时拒绝符号链接、`image.json` 的校验。
 
 ### 6.3 VM 启动（`tests/images/test-vm-boot.sh <system.qcow2> <arch>`）
 

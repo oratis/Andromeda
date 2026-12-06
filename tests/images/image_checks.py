@@ -10,13 +10,20 @@ image: the shell scripts hand over what `docker` exports.
   packages --deny F
       The dpkg database as the tar `docker cp <c>:/var/lib/dpkg/status -` writes,
       against the display-package patterns (G-F1).
-  setuid --allow F
+  setuid --allow F [--capabilities-allow F] [--min-files N]
       A filesystem tar (`docker export`): every setuid or setgid file against
-      the allowlist (T12 §4.15).
-  secrets [--allow F]
-      A filesystem tar (`docker export`): key material and credentials, found
-      by content and by path (T12 §4.15). CONTENT_RULES and PATH_RULES below
-      are the complete definition of what is looked for.
+      the allowlist, and every file capability (`security.capability`, which
+      `docker export` writes as a SCHILY.xattr PAX record) against its own
+      allowlist (T12 §4.15).
+  secrets [--allow F] [--image IMAGE] [--min-files N]
+      Key material and credentials, found by content and by path (T12 §4.15).
+      CONTENT_RULES and PATH_RULES below are the complete definition of what is
+      looked for. With --image: every layer of `docker image save`, files a
+      later layer deletes included, and the image configuration (Env, Labels,
+      the history's build commands). Without: a filesystem tar on stdin.
+
+Both scans refuse an input without /etc/passwd or with fewer than --min-files
+files: an empty or truncated tar would otherwise pass.
 
 Exit status: 0 passed, 1 a check failed, 2 unusable input.
 """
@@ -24,6 +31,7 @@ Exit status: 0 passed, 1 a check failed, 2 unusable input.
 import argparse
 import fnmatch
 import hashlib
+import io
 import json
 import re
 import subprocess
@@ -37,6 +45,8 @@ sys.path.insert(0, str(ROOT / "tests/footprint"))
 import image_size  # noqa: E402  (one measurement for the footprint and the layer budget)
 
 MiB = 1024 * 1024
+# The cli image has tens of thousands of files; far fewer means the input is not the image.
+MIN_FILES = 1000
 
 
 def read_list(text, fields, name):
@@ -220,20 +230,68 @@ def id_names(text):
     return names
 
 
-def setuid_scan(stream):
-    """Every non-directory with the setuid or setgid bit: (path, mode, owner, group)."""
-    found, users, groups = [], {}, {}
+CAPABILITY_XATTR = "SCHILY.xattr.security.capability"
+CAPABILITY_NAMES = [
+    "chown", "dac_override", "dac_read_search", "fowner", "fsetid", "kill", "setgid", "setuid",
+    "setpcap", "linux_immutable", "net_bind_service", "net_broadcast", "net_admin", "net_raw",
+    "ipc_lock", "ipc_owner", "sys_module", "sys_rawio", "sys_chroot", "sys_ptrace", "sys_pacct",
+    "sys_admin", "sys_boot", "sys_nice", "sys_resource", "sys_time", "sys_tty_config", "mknod",
+    "lease", "audit_write", "audit_control", "setfcap", "mac_override", "mac_admin", "syslog",
+    "wake_alarm", "block_suspend", "audit_read", "perfmon", "bpf", "checkpoint_restore",
+]
+
+
+def describe_capability(raw):
+    """vfs_cap_data (linux/capability.h) as `cap_a,cap_b+ep`, or the hex when unreadable."""
+    if len(raw) < 12:
+        return "malformed:" + raw.hex()
+    magic, permitted, inheritable = (int.from_bytes(raw[i:i + 4], "little") for i in (0, 4, 8))
+    if len(raw) >= 20:
+        permitted |= int.from_bytes(raw[12:16], "little") << 32
+        inheritable |= int.from_bytes(raw[16:20], "little") << 32
+    names = [f"cap_{name}" for bit, name in enumerate(CAPABILITY_NAMES) if permitted >> bit & 1]
+    names += [f"cap_{bit}" for bit in range(len(CAPABILITY_NAMES), 64) if permitted >> bit & 1]
+    flags = "p" + ("e" if magic & 1 else "") + ("i" if inheritable else "")
+    return (",".join(names) or "none") + "+" + flags
+
+
+def privilege_scan(stream):
+    """Setuid and setgid files (path, mode, owner, group), file capabilities (path,
+    description), the number of regular files and whether /etc/passwd is there."""
+    found, capabilities, users, groups, files = [], [], {}, {}, 0
     with tarfile.open(fileobj=stream, mode="r|") as tar:
         for member in tar:
             path = member_path(member)
+            if member.isreg():
+                files += 1
             if member.isreg() and path in ("/etc/passwd", "/etc/group"):
                 names = id_names(tar.extractfile(member).read().decode("utf-8", "replace"))
                 (users if path == "/etc/passwd" else groups).update(names)
             # Directories with setgid (/workspace, /var/mail) only pass on their group.
             if (member.isreg() or member.islnk()) and member.mode & 0o6000:
                 found.append((path, member.mode & 0o7777, member.uid, member.gid))
-    return sorted((path, f"{mode:04o}", users.get(uid, str(uid)), groups.get(gid, str(gid)))
-                  for path, mode, uid, gid in found)
+            # A capability is as good as setuid: cap_setuid+ep makes UID 1000 root
+            # within Docker's default bounding set (#176 review).
+            if CAPABILITY_XATTR in member.pax_headers:
+                raw = member.pax_headers[CAPABILITY_XATTR].encode("utf-8", "surrogateescape")
+                capabilities.append((path, describe_capability(raw)))
+    setuid = sorted((path, f"{mode:04o}", users.get(uid, str(uid)), groups.get(gid, str(gid)))
+                    for path, mode, uid, gid in found)
+    return {"setuid": setuid, "capabilities": sorted(capabilities), "files": files,
+            "passwd": bool(users)}
+
+
+def setuid_scan(stream):
+    """Every non-directory with the setuid or setgid bit: (path, mode, owner, group)."""
+    return privilege_scan(stream)["setuid"]
+
+
+def require_image(files, passwd, minimum):
+    """Refuse an input that cannot be the image's filesystem (#176 review)."""
+    if not passwd:
+        raise ValueError("no /etc/passwd in the input: not an image filesystem")
+    if files < minimum:
+        raise ValueError(f"only {files} files in the input, fewer than {minimum}: not the whole image")
 
 
 def setuid_allowlist(text, name="setuid.allow"):
@@ -249,6 +307,17 @@ def setuid_allowlist(text, name="setuid.allow"):
     return {path: (mode, owner) for (mode, owner, path), _, _ in entries}
 
 
+def capability_allowlist(text, name="capabilities.allow"):
+    entries = read_list(text, 2, name)
+    for (path, caps), _, number in entries:
+        if not path.startswith("/") or "//" in path:
+            raise ValueError(f"{name}:{number}: {path} is not an absolute path")
+        if not re.fullmatch(r"cap_[a-z0-9_]+(?:,cap_[a-z0-9_]+)*\+p[ei]*", caps):
+            raise ValueError(f"{name}:{number}: {caps} is not cap_x[,cap_y]+flags")
+    unique(entries, lambda parts: parts[0], name)
+    return {path: caps for (path, caps), _, _ in entries}
+
+
 def compare_setuid(found, allowed):
     """(files not allowed as found, allowlisted paths that are absent)."""
     unexpected = [entry for entry in found if allowed.get(entry[0]) != (entry[1], f"{entry[2]}:{entry[3]}")]
@@ -258,8 +327,16 @@ def compare_setuid(found, allowed):
 
 def cmd_setuid(args):
     allowed = setuid_allowlist(Path(args.allow).read_text(), Path(args.allow).name)
-    found = setuid_scan(sys.stdin.buffer)
+    caps_file = Path(args.capabilities_allow or Path(args.allow).with_name("capabilities.allow"))
+    allowed_caps = capability_allowlist(caps_file.read_text(), caps_file.name)
+    scan = privilege_scan(sys.stdin.buffer)
+    require_image(scan["files"], scan["passwd"], args.min_files)
+    found = scan["setuid"]
     unexpected, absent = compare_setuid(found, allowed)
+    caps_unexpected = [(path, caps) for path, caps in scan["capabilities"] if allowed_caps.get(path) != caps]
+    for path, caps in scan["capabilities"]:
+        mark = "  NOT ALLOWED" if (path, caps) in caps_unexpected else ""
+        print(f"  capability {caps} {path}{mark}")
     for path, mode, owner, group in found:
         mark = "  NOT ALLOWED" if (path, mode, owner, group) in unexpected else ""
         print(f"  {mode} {owner}:{group} {path}{mark}")
@@ -267,10 +344,13 @@ def cmd_setuid(args):
             print(f"       allowlisted as {allowed[path][0]} {allowed[path][1]}")
     for path in absent:
         print(f"  note: {path} is allowlisted but not in the image; drop it from {Path(args.allow).name}")
-    status = "FAILED" if unexpected else "OK"
+    for path in sorted(set(allowed_caps) - {path for path, _ in scan["capabilities"]}):
+        print(f"  note: {path} is allowlisted with a capability but has none; drop it from {caps_file.name}")
+    bad = len(unexpected) + len(caps_unexpected)
+    status = "FAILED" if bad else "OK"
     print(f"ANDROMEDA_TEST_SETUID_{status} files={len(found)} allowed={len(allowed)}"
-          f" unexpected={len(unexpected)}")
-    return int(bool(unexpected))
+          f" capabilities={len(scan['capabilities'])} unexpected={bad} scanned={scan['files']}")
+    return int(bool(bad))
 
 
 # --- secrets (T12 §4.15) --------------------------------------------------------------
@@ -344,19 +424,50 @@ def content_findings(stream, npmrc):
     return hits
 
 
+def scan_members(tar, findings, where=""):
+    """Scan one filesystem tar (an export or one layer) into findings; returns
+    (regular files, whether /etc/passwd is there). Whiteouts only mark deletions."""
+    files, passwd = 0, False
+    for member in tar:
+        path = member_path(member)
+        if PurePosixPath(path).name.startswith(".wh."):
+            continue
+        findings.extend((rule, path, "", where) for rule in path_findings(path, member))
+        if member.isreg():
+            files += 1
+            passwd = passwd or path == "/etc/passwd"
+            npmrc = PurePosixPath(path).name in (".npmrc", "npmrc")
+            for rule, match in content_findings(tar.extractfile(member), npmrc).items():
+                findings.append((rule, path, hashlib.sha256(match).hexdigest()[:12], where))
+    return files, passwd
+
+
 def secret_scan(stream):
     """[(rule, path, sha256 prefix of the match or "")] over a filesystem tar, and the file count."""
-    findings, files = [], 0
+    findings = []
     with tarfile.open(fileobj=stream, mode="r|") as tar:
-        for member in tar:
-            path = member_path(member)
-            findings.extend((rule, path, "") for rule in path_findings(path, member))
-            if member.isreg():
-                files += 1
-                npmrc = PurePosixPath(path).name in (".npmrc", "npmrc")
-                for rule, match in content_findings(tar.extractfile(member), npmrc).items():
-                    findings.append((rule, path, hashlib.sha256(match).hexdigest()[:12]))
-    return sorted(findings), files
+        files, _ = scan_members(tar, findings)
+    return sorted((rule, path, digest) for rule, path, digest, _ in findings), files
+
+
+def secret_scan_image(saved):
+    """The same rules over every layer of a `docker image save` archive, so a file
+    one layer adds and a later one deletes is still found, and over the image
+    configuration: Env, Labels and the build commands in the history (#176 review).
+
+    Returns ([(rule, path, digest, where)], files, whether /etc/passwd is in a layer).
+    """
+    manifest, _ = image_size.layer_sizes(saved)
+    findings, files, passwd = [], 0, False
+    for index, name in enumerate(manifest["Layers"]):
+        with saved.extractfile(name) as blob, tarfile.open(fileobj=blob, mode="r|*") as layer:
+            count, has_passwd = scan_members(layer, findings, f"layer {index}")
+        files += count
+        passwd = passwd or has_passwd
+    config = saved.extractfile(manifest["Config"]).read()
+    for rule, match in content_findings(io.BytesIO(config), False).items():
+        findings.append((rule, "<image configuration>", hashlib.sha256(match).hexdigest()[:12], "config"))
+    return sorted(findings), files, passwd
 
 
 def secret_allowlist(text, name="secrets.allow"):
@@ -373,16 +484,26 @@ def secret_allowlist(text, name="secrets.allow"):
 
 def cmd_secrets(args):
     allowed = secret_allowlist(Path(args.allow).read_text(), Path(args.allow).name) if args.allow else []
-    findings, files = secret_scan(sys.stdin.buffer)
+    if args.image:
+        with image_size.saved(args.image) as saved:
+            findings, files, passwd = secret_scan_image(saved)
+    else:
+        findings = []
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
+            files, passwd = scan_members(tar, findings)
+        findings.sort()
+    require_image(files, passwd, args.min_files)
     used, reported = set(), []
-    for rule, path, digest in findings:
+    for rule, path, digest, where in findings:
+        # The image configuration has no path to allow: anything found there fails.
         allow = next(((r, g) for r, g in allowed if r == rule and fnmatch.fnmatchcase(path, g)), None)
-        if allow:
+        if allow and where != "config":
             used.add(allow)
             continue
         reported.append((rule, path, digest))
         # Only a hash prefix of what matched: a real secret must not reach the CI log either.
-        print(f"  {rule}: {path}" + (f" (sha256 {digest}…)" if digest else ""))
+        print(f"  {rule}: {path}" + (f" ({where})" if where else "")
+              + (f" (sha256 {digest}…)" if digest else ""))
     for rule, glob in allowed:
         if (rule, glob) not in used:
             print(f"  note: allowance {rule} {glob} matched nothing; drop it")
@@ -407,9 +528,13 @@ def main(argv=None):
     packages.set_defaults(run=cmd_packages)
     setuid = sub.add_parser("setuid", help="filesystem tar on stdin")
     setuid.add_argument("--allow", required=True)
+    setuid.add_argument("--capabilities-allow", help="default: capabilities.allow beside --allow")
+    setuid.add_argument("--min-files", type=int, default=MIN_FILES)
     setuid.set_defaults(run=cmd_setuid)
-    secrets = sub.add_parser("secrets", help="filesystem tar on stdin")
+    secrets = sub.add_parser("secrets", help="every layer of --image, or a filesystem tar on stdin")
     secrets.add_argument("--allow")
+    secrets.add_argument("--image", help="scan `docker image save` of this image")
+    secrets.add_argument("--min-files", type=int, default=MIN_FILES)
     secrets.set_defaults(run=cmd_secrets)
     args = parser.parse_args(argv)
     try:
