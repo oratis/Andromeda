@@ -19,6 +19,7 @@
 //! the paths of an unfinished journal to `current`, whichever side of the
 //! switch the crash fell on.
 
+mod history;
 mod journal;
 mod lisa;
 
@@ -28,6 +29,9 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
+pub use history::{
+    Fallback, Observation, Rollback, fallback_at_start, mark_good, observation, rollback, set_pin,
+};
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
 
@@ -170,6 +174,9 @@ pub struct Affected {
 /// journal stays, and [`recover`] reports an activation not acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
+    /// Names the journal: pass it to [`acknowledge`] once the activation is
+    /// recorded. A rollback makes its own.
+    pub change: ChangeId,
     pub generation: GenerationId,
     pub previous: GenerationId,
     /// The `harness.d/` directory the link names.
@@ -204,6 +211,10 @@ pub enum ApplyError {
     RecoveryPending(String),
     #[error("packages: {0}")]
     Packages(String),
+    #[error("generation {0} does not exist")]
+    UnknownGeneration(GenerationId),
+    #[error("generation {0} is current already")]
+    NothingToRollBack(GenerationId),
     #[error(transparent)]
     Lisa(#[from] LisaError),
     /// Undoing a failed step failed too. The journal stays, and
@@ -234,6 +245,8 @@ impl ApplyError {
             Self::Drift { .. } | Self::Lisa(LisaError::Drift { .. }) => "drift_pending",
             Self::RecoveryPending(_) => "recovery_pending",
             Self::Packages(_) => "package_failed",
+            Self::UnknownGeneration(_) => "generation_unknown",
+            Self::NothingToRollBack(_) => "nothing_to_roll_back",
             Self::Lisa(LisaError::Unsafe { .. } | LisaError::NotTracked { .. }) => {
                 "lisa_tree_unsafe"
             }
@@ -422,6 +435,7 @@ pub(crate) fn activate_new(
         warnings.push(format!("old views: {err}"));
     }
     Ok(Applied {
+        change: *change,
         generation,
         previous,
         view: name,

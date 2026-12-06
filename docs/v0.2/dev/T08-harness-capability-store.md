@@ -597,6 +597,14 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - 清理：超过 `keep` 个或早于 `keep_days` 的代际被删除，但当前、`good`、被固定的除外；随后对 `objects/` 做一次引用扫描回收。
   审计 `generation.pruned`。
 
+**实现（T08-11）**：[`apply/history.rs`](../../../crates/andromeda-harness/src/apply/history.rs)，测试在 [`tests/apply.rs`](../../../crates/andromeda-harness/tests/apply.rs)。
+
+- **`rollback`** 写出第 N+1 代：覆盖项取目标代际的，出厂层摘要取当前的，来源记为 `rollback`，再走与变更相同的第 3–7 步。LISA 域的预检照样适用，未收编的改动不会被覆盖。目标是当前代际时报 `nothing_to_roll_back`，不存在时报 `generation_unknown`，对象与摘要不符时不激活。
+- **`mark_good`** 记下 `marked_good_at`，清除待复核标记；只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
+- **`set_pin`** 用于 `pin` 与 `unpin`。
+- **`observation(store, now, auto_mark_good_after_minutes)`** 给出当前代际处于观察期的哪个阶段：已标记良好、观察到某时、已到期。到期后由守护进程在没有关键服务进入 `Failed` 时调用 `mark_good`。
+- **`fallback_at_start(store, layout, crash_loop, …)`** 在上次运行留下关键服务崩溃循环、且当前代际未标记良好时，回滚到 `good`，提出者记为 `system`。当前代际本身就是回滚到 `good` 的结果时不再回退（`AlreadyFellBack`）：按 F07 只重试一次，之后交给操作员，避免每次启动都堆出一个新代际。出厂的第 1 代从一开始就是 `good`。
+
 ### 4.11 其余端点
 
 `POST /v2/changes/{id}/preview`：
