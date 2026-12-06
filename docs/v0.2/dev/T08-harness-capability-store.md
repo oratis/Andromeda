@@ -482,7 +482,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 不在 `PackageDiff.replaced` 里（旧清单已声明、只改了版本）；
   - 它的安装步骤成功了。
 
-  按安装的逆序，每个包一次运行；apt 也是一个名称一次，其 `AptDiff` 只含这一个卸载，沿用同一变更与代际。失败不停，逐个记下原因与输出末尾。`cargo uninstall` 一个已不在的 crate 会以 101 退出（apt、npm、pip 都退出 0），撤销把这种情况算作已卸，再跑一次撤销不会报失败：cargo 1.100 对没有记录的 crate 说 “did not match any packages”（Docker 里实测，#225 re-review），对二进制已不在的说 “is not installed”，两种都认。报告里的计划来自内核自己的日志（0600），撤销信任它；调用方可以核对 `报告.plan` 的 `Approval` 与日志的变更、代际一致。撤销按报告里的查询结果（`found`）与实际执行过的安装步骤判断，`new` 本身不会让一个包变得可卸。报告另列三类：原样保留的（此前已存在或已声明，可能已升级）；本次卸掉、撤销不重装的；失败那一步或崩溃时正在执行那一步涉及的包（可能装了一半，交给操作员，例如 `integrity` 之后的 `remove`）。依赖不在其内：apt 与 pip 带进来的依赖都不卸。反过来，apt 的 `remove` 会连带卸掉依赖被卸包的包：这是通道固定模板的行为，本模块管不了。
+  按安装的逆序，每个包一次运行；apt 也是一个名称一次，带原样的已批准变更（同一变更、代际与安装、卸载名单），`purpose` 标为 `undo`。失败不停，逐个记下原因与输出末尾。`cargo uninstall` 一个已不在的 crate 会以 101 退出（apt、npm、pip 都退出 0），撤销把这种情况算作已卸，再跑一次撤销不会报失败：cargo 1.100 对没有记录的 crate 说 “did not match any packages”（Docker 里实测，#225 re-review），对二进制已不在的说 “is not installed”，两种都认。报告里的计划来自内核自己的日志（0600），撤销信任它；调用方可以核对 `报告.plan` 的 `Approval` 与日志的变更、代际一致。撤销按报告里的查询结果（`found`）与实际执行过的安装步骤判断，`new` 本身不会让一个包变得可卸。报告另列三类：原样保留的（此前已存在或已声明，可能已升级）；本次卸掉、撤销不重装的；失败那一步或崩溃时正在执行那一步涉及的包（可能装了一半，交给操作员，例如 `integrity` 之后的 `remove`）。依赖不在其内：apt 与 pip 带进来的依赖都不卸。反过来，apt 的 `remove` 会连带卸掉依赖被卸包的包：这是通道固定模板的行为，本模块管不了。
 - **各管理器的 argv**：从不经 shell。包名是 `--` 之后唯一的参数：npm（nopt）、pip（optparse）、cargo（clap）、dpkg-query 都把 `--` 当作选项结束（cargo 与 dpkg-query 在 Docker 里实测过）。版本能单独传就单独传，只有 npm 的 `名@版本` 与 pip 的 `名==版本` 不得不拼，两部分都已按上面的规则查过。
   - npm：`npm install [--global] --prefix <前缀> --no-audit --no-fund --no-update-notifier -- <名>[@<版本>]`。全局前缀是 `${agent_home}/.npm-global`（与镜像的 npmrc、执行器的 `PATH` 一致），本地为家目录本身（`~/node_modules`）。前缀显式传入，安装、查询、卸载都作用在同一棵树上，不受 `~/.npmrc` 影响。卸载用 `npm uninstall …`；查询用 `npm ls … --depth=0 --json`，只看 JSON（树有问题时 npm 也退出 1）。
   - pip：`python3 -m pip install --user --break-system-packages --no-input --disable-pip-version-check -- <名>[==<版本>]`。Debian 的 PEP 668 标记连 `--user` 的安装与卸载也拒绝，`--break-system-packages` 只解除这一点；以工具账户运行，它只写得了家目录里的用户站点。卸载用 `pip uninstall --yes`，查询用 `pip show`。**cli 镜像目前没有 `python3-pip`**（只有 `python3-venv`）：T12 补上之前，pip 条目都会失败。
@@ -493,7 +493,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
 - **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
 - **启动时回退（§4.10）**：自动回退不经人批准，所以它不跑任何包步骤，也不卸包（T02：卸载一律要确认）。T12 §4.12 的 `andromeda-init --apply-apt` 可能已在回退之前为坏代际装上了新的 `[[apt]]` 包：回退后这些包留在系统上（多出来的包不影响 `packages.present`），它们记在坏代际的“已归 Andromeda 的 apt 包”里，回退保留这份集合，之后经批准的变更可以卸掉它们。
-- **审计**：撤销复用正向变更的 `AptDiff`，审计里看起来像一次已批准的卸载；执行器的 `AptDiff` 还没有“撤销”标记，这一点记为后续（T06）。
+- **审计**：撤销带正向变更的 `AptDiff`，`purpose: undo`（#225 NOTE；正向为 `apply`）。执行器只允许撤销卸掉该变更装过的包（名称各一次、至少一个，操作必须是 `remove`），两条审计记录的 `approval` 写成 `{change, generation, purpose: "undo"}`，不会再看起来像一次已批准的卸载（T06 §4.4.3）。
 
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。

@@ -516,7 +516,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - 账户文件任一违规时，四个文件一起恢复。
 - **出网**：凭据 `apt-<id>`，授权 `EgressGrant::HostsOnPorts`。代理自己先查端口与主机（不符即 403 `port_not_granted` 或 `host_not_granted`，计入 `denied`；#187 review：主机此前只交给 `andromedad`），再由 `andromedad` 的 `EgressPolicy` 判定（`deny_host` 等）。代理 URL 只接受 `127.0.0.1`（H14；此前也接受 `[::1]`）。`AptRequest` 的 `Debug` 不打印代理凭据。
 - **`ExecService::apt(&AptRun) -> AptStream`**（[`service/apt.rs`](../../../crates/andromeda-executor/src/service/apt.rs)）：
-  - 参数：`AptRun { operation, packages, approved: AptDiff { install, remove, change, generation }, egress: PackageEgress { hosts, ports }, wall_seconds }`。`change` 是人批准的 T08 变更、`generation` 是它所属的代际；`install`、`remove` 不带 `change` 是 400，两条审计记录都带 `approval: {change, generation}`，每次 root 安装都能追溯到批准（#187 review）。
+  - 参数：`AptRun { operation, packages, approved: AptDiff { install, remove, change, generation, purpose }, egress: PackageEgress { hosts, ports }, wall_seconds }`。`change` 是人批准的 T08 变更、`generation` 是它所属的代际；`install`、`remove` 不带 `change` 是 400，两条审计记录都带 `approval: {change, generation, purpose}`，每次 root 安装都能追溯到批准（#187 review）。
+    `purpose` 为 `apply`（缺省）时名称必须恰好是变更的安装或卸载名单；为 `undo` 时是 T08 撤销一次应用（#225 NOTE：之前审计里看起来像一次已批准的卸载）：只能是 `remove`，名称至少一个、各一次，且都在变更的安装名单里，否则 400。
   - 门控按 `privileged_executor` 的规则：`auto` 在个人姿态下是 422 `posture_violation`，通道不可用（或需要网络而没有代理）是 503 `package_manager_unavailable`；名称不恰好等于批准的同一操作的名称是 400。同一时刻只有一个 apt 运行。
   - 隐藏路径取姿态的个人数据挂载。
   - 每个阶段的 `applied` 都要核对：请求的摘要、UID 0、五个能力、`no_new_privs`、Landlock 完全施加且带网络规则、`package-manager` 策略；不符即结束运行（`attestation_mismatch`）。

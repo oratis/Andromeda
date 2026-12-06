@@ -2836,7 +2836,7 @@ mod apt {
         AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest,
         PackageManagerMode, PackageManagerReport,
     };
-    use andromeda_executor::service::{AptDiff, AptRun, EgressConfig, PackageEgress};
+    use andromeda_executor::service::{AptDiff, AptPurpose, AptRun, EgressConfig, PackageEgress};
 
     /// Plays the helper for apt runs: every phase of the operation runs as
     /// promised (or, for `weak`, without its capability record).
@@ -3059,6 +3059,14 @@ mod apt {
             remove: remove.iter().map(|p| (*p).to_owned()).collect(),
             change: "chg-0007".into(),
             generation: 7,
+            purpose: AptPurpose::Apply,
+        }
+    }
+
+    fn undo(install: &[&str]) -> AptDiff {
+        AptDiff {
+            purpose: AptPurpose::Undo,
+            ..diff(install, &["vim"])
         }
     }
 
@@ -3211,7 +3219,7 @@ mod apt {
             // The approval the run carries out (#187 review).
             assert_eq!(
                 record.data["approval"],
-                serde_json::json!({"change": "chg-0007", "generation": 7})
+                serde_json::json!({"change": "chg-0007", "generation": 7, "purpose": "apply"})
             );
         }
         assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
@@ -3225,6 +3233,53 @@ mod apt {
             a.w.service
                 .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])));
         assert!(again.is_ok(), "the first run has ended");
+    }
+
+    /// An undo removes only what its approved change installed, and its
+    /// audit records say it is an undo (#225 NOTE: it was audited as an
+    /// approved removal).
+    #[tokio::test]
+    async fn an_undo_removes_only_what_its_change_installed_and_says_so() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        for bad in [
+            // Not one of the change's installs: one of its removals, or none.
+            run(AptOperation::Remove, &["vim"], undo(&["jq"])),
+            run(AptOperation::Remove, &["curl"], undo(&["jq"])),
+            run(AptOperation::Remove, &["jq", "curl"], undo(&["jq"])),
+            // Nothing, a name twice, or not a removal.
+            run(AptOperation::Remove, &[], undo(&["jq"])),
+            run(AptOperation::Remove, &["jq", "jq"], undo(&["jq"])),
+            run(AptOperation::Install, &["jq"], undo(&["jq"])),
+            run(AptOperation::Update, &[], undo(&["jq"])),
+        ] {
+            let err = a.w.service.apt(&bad).unwrap_err();
+            assert!(matches!(err, ExecError::BadRequest(_)), "{bad:?}: {err}");
+        }
+        let mut approved = undo(&["jq"]);
+        approved.change.clear();
+        let err =
+            a.w.service
+                .apt(&run(AptOperation::Remove, &["jq"], approved))
+                .unwrap_err();
+        assert!(matches!(err, ExecError::BadRequest(_)), "{err}");
+        assert!(a.backend.requests.lock().unwrap().is_empty());
+
+        // Some of the installs, in any order.
+        let mut stream =
+            a.w.service
+                .apt(&run(AptOperation::Remove, &["curl"], undo(&["jq", "curl"])))
+                .unwrap();
+        events(&mut stream).await;
+        let audit = a.w.audit.events.lock().unwrap().clone();
+        for kind in ["exec.started", "exec.finished"] {
+            let record = audit.iter().find(|e| e.kind == kind).unwrap();
+            assert_eq!(
+                record.data["approval"],
+                serde_json::json!({"change": "chg-0007", "generation": 7, "purpose": "undo"}),
+                "{kind}"
+            );
+            assert_eq!(record.data["operation"], "remove");
+        }
     }
 
     /// The #187 review, minor 8: an install or remove that names no
