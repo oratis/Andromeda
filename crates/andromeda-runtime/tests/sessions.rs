@@ -742,6 +742,7 @@ async fn sessions_that_never_existed_are_deleted_not_corrupt() {
     let torn: SessionId = "7979a783-3202-4c37-81e0-5504bb5f6092".parse().unwrap();
     let bare: SessionId = "7979a783-3202-4c37-81e0-5504bb5f6093".parse().unwrap();
     let aside: SessionId = "7979a783-3202-4c37-81e0-5504bb5f6094".parse().unwrap();
+    let lost: SessionId = "7979a783-3202-4c37-81e0-5504bb5f6095".parse().unwrap();
     drop(v.dirs.create(empty).unwrap());
     drop(v.dirs.create(torn).unwrap());
     let full = serde_json::to_string(&line(1, opened(&torn.to_string(), None, 1))).unwrap();
@@ -754,15 +755,20 @@ async fn sessions_that_never_existed_are_deleted_not_corrupt() {
     fs::write(v.dirs.open_dir(bare).join(".checkpoint.x.tmp"), b"{").unwrap();
     fs::create_dir(v.dirs.open_dir(aside)).unwrap();
     fs::write(v.dirs.open_dir(aside).join("events.corrupt.jsonl"), b"x\n").unwrap();
+    // A checkpoint is only written after records: without its log this
+    // session existed and lost its log, so it is corrupt, not a ghost.
+    fs::create_dir(v.dirs.open_dir(lost)).unwrap();
+    fs::write(v.dirs.open_dir(lost).join("checkpoint.json"), b"{}").unwrap();
 
     let (index, report) = v.dirs.recover(100).unwrap();
     assert_eq!(index, vec![]);
     assert_eq!(report.ghosts, [empty, torn, bare]);
-    assert_eq!(report.sessions_corrupt, [aside]);
-    for id in [empty, torn, bare, aside] {
+    assert_eq!(report.sessions_corrupt, [aside, lost]);
+    for id in [empty, torn, bare, aside, lost] {
         assert!(!v.dirs.open_dir(id).exists(), "{id}");
     }
     assert!(v.dirs.is_corrupt(aside));
+    assert!(v.dirs.is_corrupt(lost));
 }
 
 /// Minor 3: a log that cannot be read now stops the start; it is never
@@ -828,6 +834,67 @@ async fn late_records_of_a_closed_session_are_kept() {
     assert!(state.closed.is_some());
     assert!(state.taint.is_tainted());
     assert_eq!(state.seq, 5);
+}
+
+/// Review blocker (#165, re-review): a closed session's log takes late
+/// records, so startup checks it like an open one. A late record whose
+/// audit record is past the audit tail is cut; a record that cannot follow
+/// `closed` sets the log aside as corrupt.
+#[tokio::test]
+async fn closed_logs_are_checked_at_start() {
+    let v = volume();
+    let w = writer(&v);
+    let id: SessionId = SESSION.parse().unwrap();
+    written(
+        &v,
+        &w,
+        SESSION,
+        vec![opened(SESSION, None, 1), call(1, "allow", 2), closed(3)],
+    )
+    .await;
+    w.remove_log(log_id(id)).await.unwrap();
+    let (_, report) = v.dirs.recover(100).unwrap();
+    assert_eq!(report.moved_to_closed, [id]);
+    // A late taint whose audit record (seq 5) never reached the disk.
+    w.add_log(log_id(id), v.dirs.reopen_closed(id).unwrap())
+        .await
+        .unwrap();
+    w.write(Txn {
+        appends: vec![op(id, tainted(5), now())],
+        durability: Durability::Sync,
+    })
+    .await
+    .unwrap();
+    w.remove_log(log_id(id)).await.unwrap();
+    let (index, report) = v.dirs.recover(4).unwrap();
+    assert_eq!(index, vec![]);
+    assert_eq!(report.session_records_dropped, 1);
+    assert_eq!(report.closed_trimmed.len(), 1);
+    assert_eq!(report.closed_trimmed[0].0, id);
+    let state = v.dirs.load_closed(id).unwrap();
+    assert_eq!(state.seq, 3);
+    assert!(!state.taint.is_tainted());
+    // Nothing more to cut on the next start.
+    let (_, report) = v.dirs.recover(100).unwrap();
+    assert_eq!(report.closed_trimmed, vec![]);
+    assert_eq!(report.sessions_corrupt, vec![]);
+
+    // A record that may not follow `closed` sets the log aside.
+    w.add_log(log_id(id), v.dirs.reopen_closed(id).unwrap())
+        .await
+        .unwrap();
+    w.write(Txn {
+        appends: vec![op(id, call(2, "allow", 6), now())],
+        durability: Durability::Sync,
+    })
+    .await
+    .unwrap();
+    w.remove_log(log_id(id)).await.unwrap();
+    w.shutdown().unwrap();
+    let (_, report) = v.dirs.recover(100).unwrap();
+    assert_eq!(report.sessions_corrupt, [id]);
+    assert!(v.dirs.is_corrupt(id));
+    assert!(v.dirs.closed_dir(id).exists());
 }
 
 /// The fold only ever adds taint, whatever follows.
