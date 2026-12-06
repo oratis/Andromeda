@@ -25,15 +25,15 @@ use crate::proto::{
 };
 
 /// A step that failed before `execve`.
-struct Failure {
-    step: &'static str,
-    errno: Option<i32>,
-    message: String,
-    exit: u8,
+pub(super) struct Failure {
+    pub(super) step: &'static str,
+    pub(super) errno: Option<i32>,
+    pub(super) message: String,
+    pub(super) exit: u8,
 }
 
 impl Failure {
-    fn new(step: &'static str, message: impl Into<String>) -> Self {
+    pub(super) fn new(step: &'static str, message: impl Into<String>) -> Self {
         Self {
             step,
             errno: None,
@@ -42,7 +42,7 @@ impl Failure {
         }
     }
 
-    fn io(step: &'static str, context: &str, err: &io::Error) -> Self {
+    pub(super) fn io(step: &'static str, context: &str, err: &io::Error) -> Self {
         Self {
             step,
             errno: err.raw_os_error(),
@@ -51,7 +51,7 @@ impl Failure {
         }
     }
 
-    fn errno(step: &'static str, context: &str, err: Errno) -> Self {
+    pub(super) fn errno(step: &'static str, context: &str, err: Errno) -> Self {
         Self {
             step,
             errno: Some(err.raw_os_error()),
@@ -91,11 +91,11 @@ pub fn run(dir: &Path, id: &SpawnId) -> ExitCode {
     ExitCode::from(failure.exit)
 }
 
-enum Never {}
+pub(super) enum Never {}
 
 fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Failure> {
     // P1: read, validate and remove the spec.
-    let spec = read_spec(spec_path)?;
+    let spec: SpawnSpec = read_spec(spec_path)?;
     spec.validate(id)
         .map_err(|err| Failure::new("spec", err.to_string()))?;
     let request = &spec.request;
@@ -108,6 +108,12 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // P2: own session and process group; no controlling terminal.
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
 
+    // P2a (T06-18): a spawn with a terminal makes the slave the helper put
+    // on 0, 1 and 2 its controlling terminal.
+    if request.stdio.terminal().is_some() {
+        take_terminal()?;
+    }
+
     // P3: join the cgroup before any child can be forked. A spawn the
     // helper placed in a cgroup is limited, measured and killed through it
     // and has no RLIMIT_NPROC, so a failed join is fatal whether or not the
@@ -116,7 +122,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // posture (`CgroupLimits`), so it is true only when the kernel confirms
     // the membership and both limits are numbers.
     let cgroup = match &resolved.cgroup_dir {
-        Some(dir) => join_cgroup(dir, request)?,
+        Some(dir) => join_cgroup(dir, &request.limits)?,
         None if request.require.cgroup => {
             return Err(Failure::new(
                 "cgroup",
@@ -205,6 +211,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         seccomp,
         cgroup,
         hidden_ok,
+        caps: Vec::new(),
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -217,6 +224,29 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
 /// The umask the target starts with.
 pub const TARGET_UMASK: u32 = 0o007;
+
+/// P2a: `ioctl(0, TIOCSCTTY, 0)`, then check that fd 0 is now the
+/// controlling terminal of this session. Argument 0 never steals a
+/// terminal that is another session's (stealing needs `CAP_SYS_ADMIN`
+/// besides). Anything else than our own new session behind fd 0 fails
+/// closed with 125: no target runs on a terminal that is not its own.
+pub(super) fn take_terminal() -> Result<(), Failure> {
+    let stdin = io::stdin();
+    rustix::process::ioctl_tiocsctty(&stdin)
+        .map_err(|e| Failure::errno("controlling_tty", "TIOCSCTTY", e))?;
+    let session = rustix::termios::tcgetsid(&stdin)
+        .map_err(|e| Failure::errno("controlling_tty", "tcgetsid", e))?;
+    if session != rustix::process::getpid() {
+        return Err(Failure::new(
+            "controlling_tty",
+            format!(
+                "the terminal on fd 0 belongs to session {}, not this one",
+                session.as_raw_nonzero()
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// The kernel's view of this process's cgroup, as a path under the
 /// cgroup2 mount.
@@ -231,7 +261,7 @@ fn own_cgroup() -> Option<std::path::PathBuf> {
 /// and `pids.max` hold what the helper writes for the request (memory
 /// rounded down to pages as the kernel stores it, `max` when none; the
 /// default `pids.max` when none). Returns whether both are limits.
-fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<bool, Failure> {
+pub(super) fn join_cgroup(dir: &Path, limits: &crate::proto::SpawnLimits) -> Result<bool, Failure> {
     let procs = dir.join("cgroup.procs");
     let shown = procs.display().to_string();
     let fd = rustix::fs::open(
@@ -249,7 +279,7 @@ fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<bool, Failure> {
             format!("/proc/self/cgroup does not show {}", dir.display()),
         ));
     }
-    let (memory, pids) = crate::spawner::cgroup::leaf_limits(request);
+    let (memory, pids) = crate::spawner::cgroup::leaf_limits_for(limits);
     let limited = memory != "max" && pids != "max";
     for (knob, want) in [("memory.max", memory), ("pids.max", pids)] {
         let have = std::fs::read_to_string(dir.join(knob)).unwrap_or_default();
@@ -264,7 +294,7 @@ fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<bool, Failure> {
 }
 
 /// P4: write `max(requested, current)` to `/proc/self/oom_score_adj`.
-fn raise_oom_score(requested: i32) -> Result<(), Failure> {
+pub(super) fn raise_oom_score(requested: i32) -> Result<(), Failure> {
     const PATH: &str = "/proc/self/oom_score_adj";
     let current = std::fs::read_to_string(PATH)
         .ok()
@@ -302,7 +332,9 @@ fn apply_landlock(spec: &SpawnSpec) -> Result<AppliedLandlock, Failure> {
 /// A required Landlock counts only when fully enforced. `apply` reports
 /// `not_enforced` when the kernel has no Landlock (`probe_abi() == None`);
 /// that, a partial ruleset and a ruleset error all fail closed with 125.
-fn required_landlock(outcome: super::landlock::Outcome) -> Result<AppliedLandlock, Failure> {
+pub(super) fn required_landlock(
+    outcome: super::landlock::Outcome,
+) -> Result<AppliedLandlock, Failure> {
     match outcome {
         super::landlock::Outcome::Applied(applied)
             if applied.status == LandlockStatus::FullyEnforced =>
@@ -353,7 +385,7 @@ fn exec(request: &SpawnRequest, program: &Path) -> Failure {
     }
 }
 
-fn check_inherited_fds() -> Result<(), Failure> {
+pub(super) fn check_inherited_fds() -> Result<(), Failure> {
     let own = format!("/proc/{}/fd", std::process::id());
     let entries = std::fs::read_dir("/proc/self/fd")
         .map_err(|err| Failure::io("inherited_fds", "/proc/self/fd", &err))?;
@@ -387,7 +419,7 @@ fn check_inherited_fds() -> Result<(), Failure> {
     }
 }
 
-fn open_status(path: &Path) -> Result<File, Failure> {
+pub(super) fn open_status(path: &Path) -> Result<File, Failure> {
     // Non-blocking open fails with ENXIO when the helper is not reading,
     // instead of hanging.
     let fd = rustix::fs::open(
@@ -411,7 +443,7 @@ fn open_status(path: &Path) -> Result<File, Failure> {
     Ok(file)
 }
 
-fn read_spec(path: &Path) -> Result<SpawnSpec, Failure> {
+pub(super) fn read_spec<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -440,14 +472,14 @@ fn read_spec(path: &Path) -> Result<SpawnSpec, Failure> {
     serde_json::from_str(&text).map_err(|err| Failure::new("spec", err.to_string()))
 }
 
-fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
     status
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
         .map(str::trim)
 }
 
-fn require_single_thread() -> Result<(), Failure> {
+pub(super) fn require_single_thread() -> Result<(), Failure> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|err| Failure::io("spec", "/proc/self/status", &err))?;
     if status_field(&status, "Threads") == Some("1") {
@@ -504,7 +536,12 @@ fn verify_identity(uid: u32, gid: u32, groups: &[u32]) -> Result<(), Failure> {
     }
 }
 
-fn lower(resource: Resource, step: &'static str, soft: u64, hard: u64) -> Result<u64, Failure> {
+pub(super) fn lower(
+    resource: Resource,
+    step: &'static str,
+    soft: u64,
+    hard: u64,
+) -> Result<u64, Failure> {
     let current = rustix::process::getrlimit(resource);
     let clamp = |value: u64| current.maximum.map_or(value, |max| value.min(max));
     let hard = clamp(hard);

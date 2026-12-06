@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use andromeda_executor::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
 };
 use andromeda_executor::proto::{
-    Account, InetRule, OnDisconnect, ProfileName, Requirements, SpawnId, SpawnKind, SpawnLimits,
-    SpawnRequest, StdioMode, StdioPlan,
+    Account, InetRule, OnDisconnect, ProfileName, PtySize, Requirements, SpawnId, SpawnKind,
+    SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
 };
 use rustix::fs::{CWD, Mode, OFlags};
 
@@ -41,10 +42,26 @@ fn private_dir() -> PathBuf {
     paths.spawner_private_dir().unwrap().to_owned()
 }
 
+/// What a CI environment promises (#159 review): `full` on the runner,
+/// `docker` in a default container, whose runtime installs a seccomp filter
+/// of its own. Unset (a developer's machine), tests skip what is missing.
+fn expected() -> Option<String> {
+    let value = std::env::var("ANDROMEDA_TEST_EXPECT").ok()?;
+    assert!(
+        matches!(value.as_str(), "full" | "docker"),
+        "ANDROMEDA_TEST_EXPECT={value}: expected full or docker"
+    );
+    Some(value)
+}
+
 fn as_root() -> bool {
     if rustix::process::geteuid().is_root() {
         return true;
     }
+    assert!(
+        expected().is_none(),
+        "ANDROMEDA_TEST_EXPECT is set, but the test does not run as root"
+    );
     eprintln!("skipped: launcher tests need root");
     false
 }
@@ -134,6 +151,17 @@ fn launch_with(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str)) -> Launch
 
 /// `wrap` runs before the launcher, which it must `exec "$@"`.
 fn launch_locked(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str), wrap: &[&str]) -> Launch {
+    launch_prepared(spec, write_spec, wrap, None)
+}
+
+/// [`launch_locked`], with `terminal` (a pty slave) as fds 0, 1 and 2
+/// when given, as the helper does for `stdio` = `pty`.
+fn launch_prepared(
+    spec: &SpawnSpec,
+    write_spec: impl FnOnce(&Path, &str),
+    wrap: &[&str],
+    terminal: Option<OwnedFd>,
+) -> Launch {
     let dir = private_dir();
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -156,12 +184,20 @@ fn launch_locked(spec: &SpawnSpec, write_spec: impl FnOnce(&Path, &str), wrap: &
             c
         }
     };
-    let output = command
+    command
         .args(["run", "--spawn", &id.to_string()])
         .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        .stdin(Stdio::null());
+    if let Some(slave) = terminal {
+        // The command, and the test's copies of the slave with it, are
+        // gone when `output` returns: the master then reads EIO.
+        command
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+    }
+    let output = command.output().unwrap();
+    drop(command);
     let mut text = String::new();
     let mut reader = File::from(reader);
     loop {
@@ -247,6 +283,216 @@ fn target_leads_its_own_session() {
     let pid = out.split_whitespace().next().unwrap().to_owned();
     let rest: Vec<&str> = out.rsplit_once(')').unwrap().1.split_whitespace().collect();
     assert_eq!((rest[2], rest[3]), (pid.as_str(), pid.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// Terminals (T06-18): P2a and the terminal requests of the seccomp policy
+// ---------------------------------------------------------------------------
+
+/// A new terminal pair, as the helper makes it (here as root: the slave's
+/// ownership is the helper's part, tested in `spawner_linux`).
+fn terminal(rows: u16, cols: u16) -> (OwnedFd, OwnedFd) {
+    use rustix::pty::OpenptFlags;
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let master = rustix::pty::openpt(flags).unwrap();
+    rustix::pty::unlockpt(&master).unwrap();
+    let slave = rustix::pty::ioctl_tiocgptpeer(&master, flags).unwrap();
+    let size = rustix::termios::Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&master, size).unwrap();
+    (master, slave)
+}
+
+/// Everything the terminal shows until its last slave is closed (`EIO`).
+fn read_until_hangup(master: &OwnedFd) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        match rustix::io::read(master, &mut buf) {
+            Ok(0) | Err(rustix::io::Errno::IO) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => panic!("reading the master: {err}"),
+        }
+    }
+    String::from_utf8_lossy(&out).replace("\r\n", "\n")
+}
+
+/// Run the launcher on a new terminal of 24×80 and collect what it shows.
+fn launch_on_terminal(spec: &SpawnSpec) -> (Launch, String) {
+    let _guard = serialized();
+    let (master, slave) = terminal(24, 80);
+    let reader = std::thread::spawn(move || read_until_hangup(&master));
+    let launch = launch_prepared(spec, write_private, &[], Some(slave));
+    (launch, reader.join().unwrap())
+}
+
+fn pty_spec(program: &str, args: &[&str]) -> SpawnSpec {
+    let mut request = request(program, args);
+    request.stdio = StdioPlan::pty(PtySize::new(24, 80).unwrap());
+    spec(request)
+}
+
+/// What a target sees of its terminal. The terminal is put in raw mode
+/// first, so nothing a probe injects is echoed into the output.
+const PTY_PROBE: &str = r#"
+import ctypes, errno, fcntl, os, struct, sys, termios, tty
+tty.setraw(0)
+libc = ctypes.CDLL(None, use_errno=True)
+def res(r):
+    return "ok" if r >= 0 else errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
+def target(fd):
+    try:
+        return os.readlink("/proc/self/fd/" + fd)
+    except OSError:
+        return None
+out = []
+out.append("isatty:" + ",".join(str(int(os.isatty(fd))) for fd in (0, 1, 2)))
+out.append("tty:" + os.ttyname(0))
+out.append("same:" + str(int(all(os.ttyname(fd) == os.ttyname(0) for fd in (1, 2)))))
+out.append("sid_is_pid:" + str(int(libc.tcgetsid(0) == os.getpid())))
+out.append("foreground:" + str(int(os.tcgetpgrp(0) == os.getpgrp())))
+with open("/proc/self/stat") as f:
+    out.append("tty_nr:" + str(int(f.read().rsplit(")", 1)[1].split()[4] != "0")))
+fds = []
+for fd in os.listdir("/proc/self/fd"):
+    t = target(fd)
+    if t is not None and not t.startswith("/proc/"):
+        fds.append(int(fd))
+out.append("fds:" + ",".join(str(fd) for fd in sorted(fds)))
+rows, cols = struct.unpack("hh", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 4))
+out.append("size:%dx%d" % (rows, cols))
+ctypes.set_errno(0)
+out.append("tiocsti:" + res(libc.ioctl(0, 0x5412, ctypes.c_char_p(b"\0"))))
+sub = ctypes.c_char(b"\x0b")
+ctypes.set_errno(0)
+out.append("tioclinux:" + res(libc.ioctl(0, 0x541C, ctypes.byref(sub))))
+n_tty = ctypes.c_int(0)
+ctypes.set_errno(0)
+out.append("tiocsetd:" + res(libc.ioctl(0, 0x5423, ctypes.byref(n_tty))))
+os.write(1, ("\n".join(out) + "\nend\n").encode())
+"#;
+
+/// T06-18, P2a: with `stdio` = `pty` the target's 0, 1 and 2 are one
+/// `/dev/pts` terminal, it is the controlling terminal of the target's
+/// own session (in the foreground), no other descriptor came along, and
+/// the size is the requested one. Without seccomp the target may set its
+/// own line discipline (the baseline); the policy refuses `TIOCSETD`,
+/// `TIOCSTI` and `TIOCLINUX` on it.
+#[test]
+fn a_terminal_becomes_the_targets_controlling_terminal() {
+    if !as_root() {
+        return;
+    }
+    let probe = |seccomp: bool| {
+        let mut spec = pty_spec("python3", &["-c", PTY_PROBE]);
+        spec.request.require.seccomp = seccomp;
+        let (launch, shown) = launch_on_terminal(&spec);
+        assert!(
+            launch.output.status.success(),
+            "{:?}\n{shown}",
+            launch.status
+        );
+        assert!(shown.ends_with("end\n"), "{shown}");
+        Probe(shown)
+    };
+    let baseline = probe(false);
+    for (name, want) in [
+        ("isatty", "1,1,1"),
+        ("same", "1"),
+        ("sid_is_pid", "1"),
+        ("foreground", "1"),
+        ("tty_nr", "1"),
+        ("fds", "0,1,2"),
+        ("size", "24x80"),
+    ] {
+        assert_eq!(baseline.get(name), want, "{name}: {}", baseline.0);
+    }
+    assert!(
+        baseline.get("tty").starts_with("/dev/pts/"),
+        "{}",
+        baseline.0
+    );
+    // Without the filter the kernel lets the target set N_TTY on its own
+    // terminal, and neither TIOCSTI (legacy on or off) nor TIOCLINUX (not
+    // a virtual console) answers EPERM: an EPERM below is the policy's.
+    assert_eq!(baseline.get("tiocsetd"), "ok", "{}", baseline.0);
+    assert_ne!(baseline.get("tiocsti"), "EPERM", "{}", baseline.0);
+    assert_ne!(baseline.get("tioclinux"), "EPERM", "{}", baseline.0);
+    let filtered = probe(true);
+    for name in ["tiocsetd", "tiocsti", "tioclinux"] {
+        assert_eq!(filtered.get(name), "EPERM", "{name}: {}", filtered.0);
+    }
+    assert_eq!(filtered.get("sid_is_pid"), "1");
+}
+
+/// P2a fails closed with 125 at step `controlling_tty` when fd 0 is not a
+/// terminal, and when it is a terminal that is already another session's:
+/// `TIOCSCTTY` with argument 0 never steals one, even for root with
+/// `CAP_SYS_ADMIN` (as here). The target never runs.
+#[test]
+fn a_terminal_that_is_not_the_spawns_own_fails_closed() {
+    if !as_root() {
+        return;
+    }
+    let refused = |launch: &Launch| {
+        assert_eq!(
+            launch.output.status.code(),
+            Some(125),
+            "{:?}",
+            launch.status
+        );
+        assert!(
+            matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "controlling_tty"),
+            "{:?}",
+            launch.status
+        );
+    };
+    // Not a terminal: the test harness's /dev/null.
+    let launch = run_launcher(&pty_spec("sh", &["-c", "echo ran"]));
+    refused(&launch);
+    assert_eq!(stdout(&launch), "");
+
+    // Another session's controlling terminal.
+    let _guard = serialized();
+    let (master, slave) = terminal(24, 80);
+    let mut holder = Command::new("setsid")
+        .args(["--ctty", "sleep", "30"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait until a process holds the terminal as its controlling one. The
+    // session is asked through the master: on the slave, `TIOCGSID` only
+    // answers the terminal's own session.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rustix::termios::tcgetsid(&master).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "setsid --ctty did not take the terminal"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let owner = rustix::termios::tcgetsid(&master).unwrap();
+    let spec = pty_spec("sh", &["-c", "echo ran"]);
+    let launch = launch_prepared(&spec, write_private, &[], Some(slave));
+    refused(&launch);
+    assert!(
+        matches!(&launch.status[..], [StatusLine::Failed(f)] if f.errno == Some(libc::EPERM)),
+        "{:?}",
+        launch.status
+    );
+    // The holder still has it.
+    assert_eq!(rustix::termios::tcgetsid(&master).unwrap(), owner);
+    let _ = rustix::process::kill_process_group(owner, rustix::process::Signal::KILL);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    drop(master);
 }
 
 #[test]
@@ -1369,11 +1615,28 @@ fn the_standard_seccomp_policy_and_its_inet_tiers() {
         return;
     }
     let baseline = seccomp_probe(InetRule::Allow, false, false);
-    // Without the filter, user namespaces work for the target: otherwise
-    // the refusals below would prove nothing.
-    assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
-    assert_eq!(baseline.get("clone_newuser"), "ok");
-    assert_eq!(baseline.get("clone3"), "EINVAL");
+    // A container runtime's own filter (Docker's default profile) is
+    // already there before ours: it refuses user namespaces and answers
+    // clone3 with ENOSYS itself. The environment must say which it is, so
+    // neither case passes for the other (#159 review).
+    let outer = baseline.get("Seccomp") == "2";
+    match expected().as_deref() {
+        Some("docker") => assert!(outer, "no runtime filter in docker: {}", baseline.0),
+        Some(_) => assert!(!outer, "a filter before ours on the runner: {}", baseline.0),
+        None => {}
+    }
+    if outer {
+        // The refusals below prove nothing about our filter here; the
+        // runner's job, without an outer filter, covers them.
+        eprintln!("note: an outer seccomp filter refuses user namespaces already");
+        assert_eq!(baseline.get("unshare_newuser"), "EPERM", "{}", baseline.0);
+    } else {
+        // Without the filter, user namespaces work for the target:
+        // otherwise the refusals below would prove nothing.
+        assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
+        assert_eq!(baseline.get("clone_newuser"), "ok");
+        assert_eq!(baseline.get("clone3"), "EINVAL");
+    }
     assert_eq!(baseline.get("socket:2:1"), "ok");
     assert_eq!(baseline.get("socket:2:2"), "ok");
     for inet in [InetRule::Allow, InetRule::DenyAll, InetRule::DenyDgramRaw] {
@@ -1521,6 +1784,7 @@ fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
         seccomp: Some(andromeda_executor::launcher::selfcheck::filter_count().unwrap_or(0)),
         egress: false,
         dns: false,
+        package_manager: None,
     };
     SelfcheckTree {
         base,
@@ -1632,6 +1896,7 @@ fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
         seccomp: None,
         egress: false,
         dns: false,
+        package_manager: None,
     };
     let output = Command::new(&tree.bin)
         .arg("selfcheck")

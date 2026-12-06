@@ -55,12 +55,32 @@ jobs:
       - run: cargo fmt --all -- --check
         if: matrix.runner == 'ubuntu-24.04'
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The cargo-fuzz crate (T06-19) has its own workspace and lockfile:
+      # checking it with --locked keeps that lockfile in step with the
+      # executor's dependencies (#199 review). Stable, no instrumentation.
+      - run: cargo check --locked --manifest-path crates/andromeda-executor/fuzz/Cargo.toml --bins
+        if: matrix.runner == 'ubuntu-24.04'
       - run: cargo test --workspace --locked
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
       - name: Run root-only executor tests
         if: runner.os == 'Linux'
         run: tests/ci/run-root-tests.sh
+
+  executor-docker:
+    # T06 §6: the root-only executor tests also run in a default Docker
+    # container (no NET_ADMIN, read-only cgroups, the runtime's seccomp).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The checkout is mounted into a container that runs as root:
+          # no token in its .git/config (#159 review).
+          persist-credentials: false
+      - name: Run root-only executor tests in a default Docker container
+        run: tests/ci/run-root-tests-docker.sh
 
   supply-chain:
     runs-on: ubuntu-24.04

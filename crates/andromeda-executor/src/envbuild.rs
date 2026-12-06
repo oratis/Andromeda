@@ -25,8 +25,22 @@ pub enum EnvError {
 }
 
 /// Proxy credentials for one execution (T06 §4.9.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyUrl(pub String);
+
+impl std::fmt::Debug for ProxyUrl {
+    /// The password is never printed (#158 review).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = match self.0.split_once('@') {
+            Some((auth, host)) => match auth.rsplit_once(':') {
+                Some((user, _)) => format!("{user}:***@{host}"),
+                None => format!("***@{host}"),
+            },
+            None => self.0.clone(),
+        };
+        f.debug_tuple("ProxyUrl").field(&shown).finish()
+    }
+}
 
 /// The inputs that do not come from the request.
 pub struct EnvContext<'a> {
