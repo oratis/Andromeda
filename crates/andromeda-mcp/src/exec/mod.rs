@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use andromeda_core::{Action, CallId, CallRequest, Decision, Effect, SessionId};
 use serde_json::{Map, Value, json};
 
-use crate::result::{Output, STDERR_BYTES, STDOUT_BYTES, ToolError, failure};
+use crate::result::{Output, STDERR_BYTES, STDOUT_BYTES, ToolError, cut_at, failure};
 use crate::server::{CallContext, Tool};
 use crate::session::Resolution;
 use crate::{ApiError, ControlApi, Frames, Method};
@@ -396,8 +396,10 @@ fn isolation(attestation: &Value) -> Option<Value> {
 }
 
 /// The tools' answer about `id`: the output since the last read, and the
-/// exit status once there is one.
-fn view(id: &str, entry: &Entry, output: &mut Output) -> Value {
+/// exit status once there is one. `truncated` is also true when the text
+/// keeps only the head and tail of a stream (`tokens` as the result
+/// redacts them).
+fn view(id: &str, entry: &Entry, output: &mut Output, tokens: &[String]) -> Value {
     let mut run = entry.run();
     let (stdout, stdout_lost) = run.stdout.take();
     let (stderr, stderr_lost) = run.stderr.take();
@@ -411,10 +413,14 @@ fn view(id: &str, entry: &Entry, output: &mut Output) -> Value {
         let end = run.finished_at.unwrap_or_else(Instant::now);
         u64::try_from(end.duration_since(run.started_at).as_millis()).unwrap_or(u64::MAX)
     });
-    let truncated =
-        run.truncated || stdout_lost || stderr_lost || exit["truncated"].as_bool() == Some(true);
     let stdout = String::from_utf8_lossy(&stdout);
     let stderr = String::from_utf8_lossy(&stderr);
+    let truncated = run.truncated
+        || stdout_lost
+        || stderr_lost
+        || exit["truncated"].as_bool() == Some(true)
+        || cut_at(&stdout, STDOUT_BYTES, tokens)
+        || cut_at(&stderr, STDERR_BYTES, tokens);
     let mut view = json!({
         "exec_id": id,
         "state": state,
@@ -946,7 +952,7 @@ fn answer(
         let _ = context.request(Method::Post, &signal_path(id), Some(&signal_body("TERM")));
     }
     let mut output = Output::new(tool);
-    let view = view(id, entry, &mut output);
+    let view = view(id, entry, &mut output, &context.config.tokens);
     let summary = summary_of(&view);
     output.success(context, &summary, &view)
 }

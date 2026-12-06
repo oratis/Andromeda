@@ -236,15 +236,11 @@ fn config(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Config {
         .and_then(|(_, value)| value.to_str())
         .filter(|id| !id.is_empty() && !web_surface(&vars))
         .map(str::to_owned);
-    // Execution (T09-5) and the query tools (T09-4), in T09 §4.5.1's
-    // order; changes and generations arrive with T09-6 and T09-7.
-    let mut tools = andromeda_mcp::exec::tools();
-    tools.extend(andromeda_mcp::query::tools());
     Config {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         session,
         tokens: tokens(vars),
-        tools,
+        tools: andromeda_mcp::tools(),
         exec: Some(ExecSupport::new(exec_action, exec_taint)),
     }
 }

@@ -205,14 +205,51 @@ impl Tool {
     /// The `tools/list` entry. No `outputSchema`: LISA validates
     /// `structuredContent` against it and fails the call on any mismatch
     /// (T09 §3).
-    fn listing(&self) -> Value {
+    fn listing(&self, offered: &[&str]) -> Value {
         json!({
             "name": self.name,
-            "description": self.description,
+            "description": refer(self.description, offered),
             "inputSchema": self.input_schema,
             "annotations": {"readOnlyHint": self.read_only},
         })
     }
+}
+
+/// A text with its references to other tools rendered for the tools this
+/// server offers: `{andromeda_x|text}` is `text` when `andromeda_x` is
+/// offered and nothing otherwise; `{andromeda_x|text|other}` is `other`
+/// otherwise. A description names another tool only this way, so the
+/// model is never pointed at a tool it cannot call (T09 §4.5.1). Braces
+/// that do not start with a tool name stay as written.
+#[must_use]
+pub fn refer(text: &str, offered: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let Some(length) = rest[open..].find('}') else {
+            break;
+        };
+        let inner = &rest[open + 1..open + length];
+        let mut parts = inner.splitn(3, '|');
+        let name = parts.next().unwrap_or_default();
+        let after = &rest[open + length + 1..];
+        if !name.starts_with("andromeda_") || !inner.contains('|') {
+            out.push_str(&rest[..=open + length]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..open]);
+        let with = parts.next().unwrap_or_default();
+        let without = parts.next().unwrap_or_default();
+        out.push_str(if offered.contains(&name) {
+            with
+        } else {
+            without
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Server configuration.
@@ -487,7 +524,13 @@ fn dispatch(shared: &mut Shared, protocol: &mut Option<&'static str>, incoming: 
                 &error(&id, NOT_INITIALIZED, "the server has not been initialized"),
             ),
             "tools/list" => {
-                let tools: Vec<Value> = shared.config.tools.iter().map(Tool::listing).collect();
+                let offered: Vec<&str> = shared.config.tools.iter().map(|tool| tool.name).collect();
+                let tools: Vec<Value> = shared
+                    .config
+                    .tools
+                    .iter()
+                    .map(|tool| tool.listing(&offered))
+                    .collect();
                 send(writer, &result(&id, &json!({"tools": tools})));
             }
             "tools/call" => call(
