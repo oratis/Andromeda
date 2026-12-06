@@ -117,29 +117,104 @@ ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production PATH=/usr/lib
 ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]
 
-# The cli operating-system layers: no Andromeda file, so a code change never
-# invalidates them. T12-3 adds the package list, accounts and directories.
+# The cli operating-system layers (packages, accounts, Node, LISA). They hold
+# no Andromeda file, so a code change never invalidates them (T12 §4.2).
 FROM debian-base AS os-cli
-ARG LISA_VERSION
-RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates \
+RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
+    apt-get update \
+ && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/cli.txt | xargs apt-get install --no-install-recommends -y \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
+# Accounts (00 §2.2, T12 §4.4). The numbers are defaults a build may move; the
+# code looks accounts up by name only. Every account is created locked (no
+# password); only agent has a shell, the one the executor runs commands with.
+ARG UID_ANDROMEDA=950
+ARG UID_LISA=951
+ARG GID_OPERATORS=952
+ARG GID_WS=953
+ARG UID_AGENT=1000
+RUN groupadd --system --gid "$UID_ANDROMEDA" andromeda \
+ && groupadd --system --gid "$UID_LISA" lisa \
+ && groupadd --system --gid "$GID_OPERATORS" andromeda-operators \
+ && groupadd --system --gid "$GID_WS" andromeda-ws \
+ && groupadd --gid "$UID_AGENT" agent \
+ && useradd --system --no-log-init --uid "$UID_ANDROMEDA" --gid andromeda --groups lisa,andromeda-ws \
+      --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin andromeda \
+ && useradd --system --no-log-init --uid "$UID_LISA" --gid lisa --groups andromeda-ws \
+      --home-dir /var/lib/andromeda/lisa/.home --no-create-home --shell /usr/sbin/nologin lisa \
+ && useradd --no-log-init --uid "$UID_AGENT" --gid agent --groups andromeda-ws \
+      --home-dir /workspace/.home --no-create-home --shell /bin/bash agent \
+ && install -d -m 0755 -o root -g root /usr/lib/andromeda \
+ && install -d -m 0750 -o root -g andromeda /etc/andromeda \
+ && install -d -m 0755 -o andromeda -g andromeda /var/lib/andromeda \
+ && install -d -m 2775 -o agent -g andromeda-ws /workspace
+# The state volume and the workspace stay empty mount points: the image never
+# writes into either (00 §3.3); andromeda-init and andromedad initialize them.
+# No VOLUME: orchestrators ignore it and Docker would create anonymous volumes.
+# LISA_VERSION is declared only here, so a LISA bump keeps the apt layer cached.
+ARG LISA_VERSION
 COPY --from=node /opt/node /usr/lib/andromeda/node
 COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
+# T11's npm shims exec /usr/bin/npm; the bundled npm keeps its global prefix
+# under the read-only /usr/lib/andromeda/node.
 RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
- && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current
+ && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current \
+ && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
+ && ln -s /usr/lib/andromeda/node/bin/npm /usr/bin/npm \
+ && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx
 
 # Every Andromeda file, staged in the 00 §3.1 layout so the final image adds
-# them with one COPY (one layer per code change).
+# them with one COPY: a code change rebuilds one layer. The filtered context is
+# mounted as the repository root; stage-andromeda.sh reports by name every
+# source that does not exist yet instead of failing.
 FROM debian-base AS payload-cli
-COPY --from=rust-builder /out/ /out/usr/bin/
+ARG ANDROMEDA_VERSION
+ARG GIT_SHA
+ARG BUILD_ID
+ARG SOURCE_DATE_EPOCH
+ARG DEBIAN_SNAPSHOT
+ARG NODE_VERSION
+ARG LISA_TAG
+ARG TARGETARCH
+COPY --from=rust-builder /out/ /stage/
+RUN --mount=type=bind,target=/src \
+    sh /src/images/linux/scripts/stage-andromeda.sh --profile cli --arch "$TARGETARCH" \
+      --stage /stage --src /src --dest /out
 
 FROM os-cli AS cli
 ARG ANDROMEDA_VERSION
 ARG GIT_SHA
+ARG BUILD_ID
+ARG DEBIAN_SNAPSHOT
+ARG NODE_VERSION
+ARG LISA_TAG
 COPY --from=payload-cli /out/ /
-RUN andromeda-apt-sources rolling && rm /usr/local/sbin/andromeda-apt-sources
+# The payload stage has no accounts, so the configuration directory gets its
+# group here (00 §3.1: 0750 root:andromeda). `andromedad --check` then
+# validates the deployment file, the accounts and the empty state volume, and
+# a broken configuration fails the build (T04 §4.2, T12 §4.14). Last, apt goes
+# back to the rolling mirrors for boot-time [[apt]] installs (T12 §4.12).
+RUN chown root:andromeda /etc/andromeda && chmod 0750 /etc/andromeda \
+ && /usr/bin/andromedad --check --config /etc/andromeda/andromedad.toml \
+ && andromeda-apt-sources rolling && rm /usr/local/sbin/andromeda-apt-sources
 LABEL org.opencontainers.image.title="Andromeda (cli)" \
       org.opencontainers.image.version="${ANDROMEDA_VERSION}" \
       org.opencontainers.image.revision="${GIT_SHA}" \
       org.opencontainers.image.source="https://github.com/oratis/Andromeda" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.base.name="docker.io/library/debian:trixie-slim" \
+      io.andromeda.profile="cli" \
+      io.andromeda.build-id="${BUILD_ID}" \
+      io.andromeda.debian-snapshot="${DEBIAN_SNAPSHOT}" \
+      io.andromeda.node-version="${NODE_VERSION}" \
+      io.andromeda.lisa-version="${LISA_TAG}" \
+      io.andromeda.state-volume="/var/lib/andromeda" \
+      io.andromeda.workspace-volume="/workspace"
+# Proves only that the control interface answers. Not `doctor` (it probes
+# providers: egress and cost), and an emergency stop is not unhealthy (T12 §4.6).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["/usr/bin/andromeda", "--quiet", "whoami"]
+STOPSIGNAL SIGTERM
+# PID 1 runs as root and drops to the andromeda account for andromedad (T04
+# §4.11). No CMD, no EXPOSE: every listener is on loopback (00 §4.2).
+ENTRYPOINT ["/usr/bin/andromeda-init"]
