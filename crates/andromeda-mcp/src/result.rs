@@ -549,7 +549,10 @@ mod tests {
             tools: Vec::new(),
         };
         let cancelled = AtomicBool::new(false);
-        run(&CallContext::new(&NoApi, &config, protocol, &cancelled))
+        let calls = crate::session::CallTable::default();
+        run(&CallContext::new(
+            &NoApi, &config, protocol, &cancelled, &calls,
+        ))
     }
 
     fn text(result: &Value) -> &str {
