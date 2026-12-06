@@ -10,6 +10,7 @@
 //!   use, loaded once at startup and updated on every write.
 //! - [`import_dir`]: the startup import of orchestrator-mounted files.
 
+pub mod api;
 mod backend;
 mod file;
 mod import;
@@ -22,7 +23,7 @@ pub(crate) use file::atomic_write;
 pub use file::{FileBackend, RecoveryReport};
 pub use import::{ImportReport, import_dir};
 pub use meta::{ProbeErrorKind, ProbeErrorRecord, ProbeRecord, SecretMeta, SecretSource};
-pub use store::{PutOutcome, SecretIndex, SecretStore};
+pub use store::{Audited, PutOutcome, SecretIndex, SecretStore};
 pub use value::{InvalidSecretValue, MAX_SECRET_BYTES, SecretValue};
 
 use std::path::{Path, PathBuf};

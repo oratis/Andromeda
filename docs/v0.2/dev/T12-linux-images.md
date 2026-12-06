@@ -365,8 +365,12 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
-内置 Node 的 npm 不改全局前缀（落在只读的 `/usr/lib/andromeda/node` 下，`agent` 写不进去）；agent 的用户级 npm、pip、cargo
-安装落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+内置 Node 的全局配置 `/usr/lib/andromeda/node/etc/npmrc`（来自 `config/npmrc`）把全局前缀设为 `${HOME}/.npm-global`，
+所以 `agent` 的 `npm i -g` 落在 `${agent_home}/.npm-global`，不再去写只读的 `/usr/lib/andromeda/node`（#167 review：此前没有任何地方设置前缀，
+`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复合命令以 `bash -lc` 运行（T11 §4.8.1）；
+`/etc/profile.d/andromeda-user-bin.sh`（来自 `config/andromeda-user-bin.sh`）把 `~/.local/bin`、`~/.npm-global/bin`、`~/.cargo/bin`
+按 T06 最小环境的顺序放回 `PATH` 前面。两者由 `test_linux_image.py` 检查：安装位置、前缀，以及以非 root 身份执行片段后的 `PATH` 与执行器的一致。
 
 **现状（T12-3）**：[`stage-andromeda.sh`](../../../images/linux/scripts/stage-andromeda.sh) 的参数为
 `--profile cli --arch amd64|arm64 --stage <二进制目录> --src <仓库根> --dest <DESTDIR> [--form container|vm] [--strict]`：
@@ -517,6 +521,21 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
 输出：`ANDROMEDA_IMAGE_SIZE_OBSERVED profile=cli arch=amd64 compressed_bytes=… uncompressed_bytes=… layers=… andromeda_layer_bytes=…`，
 超预算时另列最大的五层及其来源指令。
 
+**现状（T12-5）**：[`test-layer-budget.sh`](../../../tests/images/test-layer-budget.sh) 按上表实现两种模式，与上文有两处出入：
+
+- `static` 不另写一份检查，而是运行 T12-2 的 `ContainerfileTests` 与 `PackageListTests`（[`test_linux_image.py`](../../../tests/ci/test_linux_image.py)），
+  它们检查的正是上表的四条。`ci.yml` 的 guards 已经经 `unittest discover` 运行这些测试，所以没有再加一步。
+- `image <镜像> [--profile] [--arch] [--report <文件>]` 不读 `imagetools inspect --raw`，只用 `docker image save`，
+  每层按 `tests/footprint/image_size.py` 的口径计量（该文件因此拆出逐层的 `layer_sizes`）：有 gzip blob 就取 blob 大小，否则对未压缩的层做 gzip-6。
+  这样 PR（`--load`）、main（推送后 `docker pull`）与足迹门的数字口径相同，也不需要访问镜像仓库。
+  层与镜像配置 `history` 里产生层的条目逐一对应（数目不符时报错）；Andromeda 层取最后一个 `COPY`。
+- 四个上限读自 `budgets.toml` 的 `[image.<profile>]`：`compressed_bytes`、`uncompressed_bytes`、`max_layers`、`andromeda_layer_bytes`。
+  T12-5 按 T17 §4.5 补上了后三项。缺任何一项都报错，不当作通过。
+
+T12-5 在本地的一次实测（2026-12-05，colima arm64）：用 `docker-container` builder 构建，`--output push-digest` 推到本地仓库后 `docker pull`。
+结果是压缩后 328,382,434 字节（313.2 MiB，上限 350 MiB），解压后 918,142,464 字节（875.6 MiB，上限 1.2 GiB），11 层（上限 20），
+Andromeda 层压缩后 4,774,160 字节（4.6 MiB，上限 30 MiB）。四项都通过。与 T12-3 的数字相差不到 4 KB，这次计入的是 containerd 镜像存储里的 gzip blob。
+
 ### 4.9 VM 镜像
 
 **构建工具对比**（各工具能力的陈述均为**待核实**）：
@@ -661,7 +680,7 @@ Before=andromedad.service
 Type=notify                                  # T06 §4.4.1 第 9 步：VM 形态向 NOTIFY_SOCKET 发 READY=1
 ExecStart=/usr/bin/andromeda-sandbox spawner
 User=root
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETPCAP
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETPCAP CAP_FOWNER CAP_FSETID CAP_SETFCAP
 Delegate=yes                                 # cgroup 子树，用于逐进程限额与整组终止（T06 §4.10.1）
 KillMode=control-group                       # 助手停止时它派生的全部进程一并终止
 Restart=on-failure
@@ -671,7 +690,8 @@ RestartSec=1s
 WantedBy=multi-user.target
 ```
 
-能力集取 T06 列出的“常驻”与“仅启动期”两组的并集，助手启动后自行丢掉后者；`CAP_SETPCAP` 用于收窄自身的能力集。
+能力集取 T06 §4.4.2 列出的“常驻”“仅启动期”与“apt 工作进程”三组的并集，助手启动后自行丢掉后两组；`CAP_SETPCAP` 用于收窄自身的能力集。
+`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP` 只给 apt 工作进程（T06 §4.4.3）：它在助手丢掉能力之前派生，缺了这三个就起不来，apt 通道随之不可用。主助手在第 7 步之后不再持有它们（`/proc/<pid>/status` 的检查见 T06 §4.4.2）。
 它的子进程就是 LISA 与全部 agent 负载，systemd 的文件系统隔离会被子进程继承，所以这里**刻意不加** `ProtectSystem`、`PrivateTmp`、
 `PrivateDevices` 一类指令：子进程的限制由沙箱启动器逐个施加，不能在单元层面一刀切（否则 `/workspace` 不可写、桌面打不开 `/dev/dri`）。
 
@@ -750,6 +770,36 @@ cloud_final_modules: []
 Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二进制里的 Rust crate（二进制用 `cargo auditable` 构建并嵌入依赖清单，syft 能否读出**待核实**；
 读不出时由 `Cargo.lock` 另行生成并合并）。VM 产物对暂存目录做同样的扫描。
 
+**现状（T12-6）**：许可说明随镜像构建生成，内容断言由 [`test-sbom.sh`](../../../tests/images/test-sbom.sh) 完成。SBOM 本身由 T17-12 在 `images.yml` 里生成。
+
+- **Rust**：[`rust-licenses.py`](../../../images/linux/scripts/rust-licenses.py) 在 `rust-builder` 阶段紧接构建、单独一步运行，改说明不会触发重新编译。
+  它按 `cargo metadata` 找到每个二进制所属的 package，对每个 package 跑一次 `cargo about generate --format json --fail`（cargo-about 0.9.3，`--target` 取主机三元组），
+  合并后写出 `/usr/share/doc/andromeda/third-party/rust.html`。本仓库自己的 crate 由 `LICENSE` 覆盖，不列入。
+  配置 [`about.toml`](../../../images/linux/scripts/about.toml) 只列 workspace 实际用到的许可：Apache-2.0、MIT、BSD-3-Clause、ISC、Unicode-3.0，
+  都在 `deny.toml` 允许范围内；构建依赖与开发依赖不列入。
+- **核实结果，cargo auditable 多报**：syft 能读出 cargo auditable 的数据，arm64 的 SBOM 里有三个二进制的全部 crate。但 cargo auditable 0.7.8（目前最新）照抄 `cargo metadata` 的 resolve，
+  其中包括没有任何 package 启用的特性所带的可选依赖：toml 的 display 与 preserve_order、ed25519 的 pkcs8、regex-automata 的 perf-literal。
+  因此 SBOM 多列了 10 个没有编进二进制的 crate：`aho-corasick`、`base64ct`、`const-oid`、`der`、`equivalent`、`hashbrown` 0.17、`indexmap`、`pkcs8`、`spki`、`toml_writer`。
+  二进制里找不到它们的源码路径字符串；cargo-about 按特性解析后也不列它们。
+  `rust-licenses.py` 读取二进制里嵌入的清单（[`auditable.py`](../../../images/linux/scripts/auditable.py)，镜像构建与测试共用），把这些 crate 列在说明末尾的“列入 SBOM、未编入”一节，
+  使 SBOM 里的每个 crate 在说明里都有着落。反过来，cargo-about 列出、但二进制完全没记录的 crate 会让构建失败。cargo-about 额外列出的过程宏（二进制把它们记为构建期依赖）保留在说明里。
+  **“未编入”只限审过的 crate**（#183 review）：此前二进制记录了、cargo-about 没列的任何 crate 都会被放进这一节，没有证据表明它真的没编进去；
+  一次依赖更新让 cargo-about 漏掉一个确实链接进来的 crate，许可就会被省略，构建与检查照样通过。现在审过的集合提交在
+  [`rust-unlinked.txt`](../../../images/linux/scripts/rust-unlinked.txt)：每行一个 crate、一个版本系列（主版本号，1.0 以下为 `0.<次版本>`）和理由。
+  集合之外的 crate 让 `rust-licenses.py` 构建失败，`test-sbom.sh` 的“Rust notice”也只承认集合内的“未编入”。加入新条目前先用
+  `cargo tree -e normal --target <主机> -i <crate>` 确认没有启用的特性引入它。
+- **Node 与 npm**：在装 Node 与 LISA 的那一层（`os-cli`）里，`third-party/node/LICENSE` 复制自 Node 官方包；该文件也涵盖随 Node 附带的 npm、OpenSSL、ICU、V8 等。
+  [`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 写出 `third-party/npm.txt`，以 tab 分隔，每行是 LISA 及其每个已装 npm 包的名称、版本、许可与相对路径。
+  未声明许可的写 `UNKNOWN`；LISA 0.34.0 目前没有这种包。`test-sbom.sh` 把 `UNKNOWN` 当作没有许可（#183 review），LISA 新加一个不声明许可的依赖会让检查失败。
+- **`test-sbom.sh <镜像> <sbom.spdx.json>`** 读取 `docker export`（容器只创建、不启动）与 SBOM。它检查 SBOM 含有：
+  每个已安装 dpkg 包及其版本；lock 版本的 Node（`pkg:generic/node`）；lock 版本的 LISA；LISA 下的每个 npm 包；每个二进制嵌入的全部运行期 crate。
+  `andromeda`、`andromedad`、`andromeda-sandbox` 三个二进制都必须在（`andromeda-init` 在 T04-7 之前可缺），少一个，它的 crate 就无从检查。
+  它还检查镜像里有：`LICENSE`；`rust.html` 为上述每个第三方 crate 给出许可或列入“未编入”一节；`node/LICENSE` 与 Node 自带的 `LICENSE` 相同；
+  `npm.txt` 为每个 npm 包写了许可；每个已安装 dpkg 包都有 `/usr/share/doc/<包>/copyright`（跟随符号链接）。`debian:trixie-slim` 保留了这些 copyright 文件，上述“待核实”已有答案：190 个包全部有。
+- **实测**（2026-12-05，colima arm64）：SBOM 共 758 项，其中 190 个 deb、332 个 npm（含 Node 自带 npm 的包）、234 个按二进制计的 cargo 条目（112 个不同 crate）、1 个 Node。
+  `test-sbom.sh` 十项检查全部通过。`rust.html` 217 KB，列 106 个 crate、41 段许可文本，另有 10 个“未编入”。`npm.txt` 178 个包。
+  镜像压缩后 328,419,446 字节（增加 37 KB），Andromeda 层 4,785,802 字节。
+
 **许可义务**：
 
 | 组件 | 许可（概括） | 镜像内的做法 |
@@ -781,12 +831,34 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 
 ### 4.15 安全考量
 
-- `tests/images` 列出全部 setuid/setgid 文件并与白名单（Debian 默认）比对，新增即失败。
+- `tests/images` 列出全部 setuid/setgid 文件并与白名单比对，新增即失败。白名单是空的：镜像里不留任何 setuid/setgid 程序（§9 问题 7，2026-12-06 决定）。
   现状（T12-3，arm64 实测）：基础镜像自带的 `su`、`mount`、`umount`、`passwd`、`chfn`、`chsh`、`gpasswd`、`newgrp`（setuid root）与
   `chage`、`expiry`、`unix_chkpwd`（setgid `shadow`），加上 `openssh-client` 的 `/usr/lib/openssh/ssh-keysign`（setuid root）与 `ssh-agent`（setgid `_ssh`）。
-  没有 Andromeda 的文件。T06 §10 第 9 条提议“镜像内不留 setuid 程序”，与本条“对照 Debian 默认白名单”不一致，待 T12-5 落白名单时定。
+  没有 Andromeda 的文件。这 13 个文件在 `cli` 的 `os-cli` 阶段、装包的同一层里去掉 setuid/setgid 位（`find / -xdev -type f -perm /6000 -exec chmod u-s,g-s`），随后再查一遍，有残留即构建失败；不新增层，文件本身都保留。
+  **现状（T12-5）**：[`test-setuid.sh`](../../../tests/images/test-setuid.sh) 把镜像里的 setuid/setgid 文件与白名单 [`setuid.allow`](../../../tests/images/setuid.allow) 比对；
+  白名单为空，所以任何 setuid/setgid 文件都算失败。以后要加一行，需要同样经过决定，并写明模式、属主、属组与来源包。
+  setgid 目录（`/workspace`、`/var/mail`）不是程序，不在范围内。
+  **文件能力同样算数**（#176 review）：`cap_setuid+ep` 之类的文件能力在 Docker 默认的边界集下能让 UID 1000 变成 root，作用与 setuid 相同。
+  `docker export` 把它写成 PAX 记录 `SCHILY.xattr.security.capability`（已用真实的 `docker export` 确认），扫描对每个这样的文件解码出能力名，
+  与 [`capabilities.allow`](../../../tests/images/capabilities.allow) 比对。白名单是空的：镜像里不应有任何文件能力。
 - 不装 `sudo`；`agent` 没有口令、没有 sudo；VM 的 sshd 拒绝 `andromeda`、`lisa`、`agent` 登录。
 - 镜像内没有任何密钥、令牌、SSH host key；`machine-id` 为空。测试对镜像文件系统做一次密钥特征扫描（私钥头、常见 key 前缀）。
+  **现状（T12-5）**：[`test-secrets.sh`](../../../tests/images/test-secrets.sh) 读取 `docker image save` 的结果，逐层扫描（#176 review）。
+  合并后的文件系统不够：某一层写入、后面的层删掉的凭据仍随镜像发布（Containerfile 里就有这种模式：最后一个 `RUN` 删掉的
+  `/usr/local/sbin/andromeda-apt-sources` 仍在下面的层里）。所以扫描每个层 tar 里的每个文件，被后面的层删掉的也在内；
+  whiteout 标记本身不是文件。镜像配置也用同一组内容规则扫描：`Env`、`Labels` 和带着 build-arg 值的 `history[].created_by`。
+  配置里的命中没有路径，不能写进例外。
+  规则完整列在 [`image_checks.py`](../../../tests/images/image_checks.py) 的 `CONTENT_RULES` 与 `path_findings`：
+  - 按内容，对每个普通文件：
+    - PEM、OpenSSH、PGP 私钥，要求头部之后确有密钥数据，所以只写出头部字符串的解析代码不算；
+    - 按公开前缀识别的令牌：GitHub、AWS access key ID、Anthropic、OpenAI、Google API key、Slack、GitLab、npm；
+    - 验收测试的假 key 标记 `ANDROMEDA-CANARY-…`（T17 §4.4）；
+    - 名为 `.npmrc` 或 `npmrc` 的文件里的 `_authToken`、`_auth`、`_password`。
+  - 按路径：`.git`、`/etc/ssh/ssh_host_*`、`id_rsa` 等私钥文件名、`.git-credentials`、`.netrc`、`.pypirc`、`.docker/config.json`、`.aws/credentials`、
+    `gh` 的 `hosts.yml`、`.kube/config`、非空的 shell 历史，以及非空的 `/etc/machine-id` 与 `/var/lib/dbus/machine-id`。
+  - 报告里只写命中内容的 sha256 前缀，不打印命中内容本身。例外写在 [`secrets.allow`](../../../tests/images/secrets.allow)，每条要写理由；
+    没有用到的例外会被报告。目前只有一条：`libgnutls` 内置的算法自检密钥（1 个 RSA、1 个 DSA、5 个 EC、5 个 PKCS#8），每份该库都相同。
+  - **下限**：两种扫描都要求输入里有 `/etc/passwd`，且普通文件不少于 1000 个（`--min-files`）。否则一个空的或被截断的 tar 也会以 `files=0` 通过。
 - `/etc/andromeda`、`/usr/lib/andromeda`、`/etc/profile*` 属 root 且其他用户不可写（T11 依赖后者防止登录脚本遮蔽钩子）；`andromedad` 启动时也检查前两者（T04 §4.14）。
 - 构建输入全部固定：两个基础镜像 digest、apt 快照、Node 校验和、LISA 的 tag 与 commit 及其锁文件、`Cargo.lock`。
 - CI 专用的验证单元随镜像发布但默认不触发（§6.3）；触发条件来自内核命令行或固件配置，二者都由宿主控制，宿主本来就可信。
@@ -864,6 +936,38 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 
 足迹（G-A1、G-A2）由 T17 的足迹门负责，本脚本不测。
 
+**现状（T12-5）**：`tests/images/` 已有以下脚本。每个脚本都接受一个镜像引用，并用 [`tests/lib/assert.sh`](../../../tests/lib/assert.sh)
+与新增的 [`tests/lib/image.sh`](../../../tests/lib/image.sh)：后者负责检查镜像是否存在（缺少就失败，不跳过）、创建只创建不启动的容器，以及退出时清理。
+容器与卷按 `${ANDROMEDA_TEST_PREFIX}-<用途>-<pid>` 命名。各脚本与上表的对应关系如下：
+
+| 脚本 | 对应 | 说明 |
+|---|---|---|
+| [`test-layer-budget.sh`](../../../tests/images/test-layer-budget.sh) | §4.8、G-A3 | 见 §4.8 的现状 |
+| [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
+| [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
+| [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败 |
+| [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
+
+与上表的出入：
+
+- 第 6 项与第 8 项的两种扫描不需要运行中的容器，所以作为独立脚本，`images.yml` 每次构建都运行它们。启动测试不重复这几项。
+  这样在 `andromeda-init` 落地之前，G-F1、setuid 与密钥扫描就已经生效。三个静态脚本都不在镜像里运行任何程序，因此能检查任一架构的镜像。
+- 启动测试需要三个之后里程碑的 CLI 命令：第 9 项的 `gen list`、`audit verify`，第 10 项的 `audit query --kind daemon.stopping`。
+  镜像里的 CLI 还没有某个命令时（`andromeda <命令> --help` 以 clap 的 "unrecognized subcommand" 用法错误、状态 2 退出），对应的检查输出
+  `ANDROMEDA_TEST_<项>_PENDING`，其余检查照常判定。CLI 的其他失败（崩溃之类）是失败，不是 pending（#176 review）。
+- **健康检查**：启动测试断言镜像配置里有 `HEALTHCHECK`，并且 Docker 在 60 秒启动期内（留 5 秒余量）把容器报告为 `healthy`；
+  报告为 `unhealthy` 立即失败。这一项也覆盖 §4.6 里 OCI media type 是否保留 `HEALTHCHECK` 的问题。
+- `docker diff` 的输出先存进变量，它失败时 STATELESS 失败，而不是读到空输出照样通过。
+  第 10 项判定的是 `daemon.stopping` 记录数比停止前多。
+- 整个运行由 `BOOT_DEADLINE_SECONDS=600` 限时，`check_timeout_budget.py` 从 `images.yml#container` 的超时链读取它。
+- 启动测试至今没有在真实镜像上跑通过，因为还没有 `andromeda-init`。它的判定逻辑由 [`test_images.py`](../../../tests/ci/test_images.py) 用一个替身 `docker` 演练。
+  那个替身按 00 §2.2、§3.2、§3.3 应答，并演练了 77、通过、各种失败（含没有执行位的 `andromeda-init`、CLI 崩溃、`docker diff` 失败、
+  没有 `HEALTHCHECK`、`unhealthy`）与清理。各列表与 `image_checks.py` 也在同一文件里用合成的归档测试，包括“第 1 层加入、第 2 层删除”的密钥和带文件能力的文件。
+- 镜像的权限性质另由 [`test_linux_image.py`](../../../tests/ci/test_linux_image.py) 静态检查（#167 review 转来的后续项）：三个账户的 ID、HOME、shell、组，
+  四个 `install -d` 的模式与属主，`cli` 及其基础阶段没有 `VOLUME`、`EXPOSE`、`CMD`、`USER`，`ENTRYPOINT` 是 `andromeda-init`；
+  `stage-andromeda.sh` 对一个替身二进制目录运行，检查 shim 的内容、没有组或其他人可写的文件、复制目录树时拒绝符号链接、`image.json` 的校验。
+
 ### 6.3 VM 启动（`tests/images/test-vm-boot.sh <system.qcow2> <arch>`）
 
 - QEMU：`-smp 2 -m 6144`；系统盘用一次性 overlay，另附一块全新的 8 GiB 空白 qcow2 作状态盘；`-netdev user`；`-serial file:serial.log`；
@@ -930,7 +1034,8 @@ ANDROMEDA_VM_E2E_OK
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
 | `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 
-不在本批范围、也未装入的：`/usr/share/doc/andromeda/third-party/**` 与 SBOM（T12-6）、启动测试与 setuid 白名单（T12-5）、`gui` 与 VM 目标（T12-9 起）。
+不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
+T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。
 
 ## 8. 完成定义
 
@@ -949,6 +1054,10 @@ ANDROMEDA_VM_E2E_OK
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
 5. **GPL 源码提供方式**：发布资产、OCI 制品，还是书面提供。需要项目所有者确认。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
+7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A）。T06 §10 第 9 条与本文 §4.15 由此一致。
+   `cli` 的 `os-cli` 阶段在装包的同一层里对这 13 个文件 `chmod u-s,g-s`（不删文件、不新增层），构建时再查一遍；[`setuid.allow`](../../../tests/images/setuid.allow) 清空，`test-setuid.sh` 对任何 setuid/setgid 文件都失败。
+   代价：`su`、`passwd`、`chsh`、用户挂载等在容器里不能再由非 root 使用；`ssh-keysign` 的基于主机的认证不再可用；`ssh-agent` 不再以 setgid 防 ptrace。
+   `agent` 本来没有口令，也不需要 `su`；沙箱启动器对工具进程设置了 `no_new_privs`（T06 §4.5.2 第 5 步），对它们来说 setuid 位本来就不生效。去掉这些位，让沙箱之外的进程也没有这条提权路径。
 
 ## 10. 对共享约定的修改建议
 

@@ -24,14 +24,22 @@ pub enum FileKind {
 
 /// Read-only host filesystem.
 pub trait HostFs: Send + Sync {
-    /// Read a UTF-8 regular file of at most `max_bytes`. Anything else (a
-    /// FIFO, a device, a directory) is refused before it is opened: opening
-    /// a FIFO blocks and opening a device can have side effects.
+    /// Read a regular file of at most `max_bytes`. Anything else (a FIFO, a
+    /// device, a directory) is refused before it is opened: opening a FIFO
+    /// blocks and opening a device can have side effects.
     ///
     /// # Errors
-    /// The file is missing or unreadable, not a regular file, larger than
-    /// `max_bytes`, or not UTF-8.
-    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String>;
+    /// The file is missing or unreadable, not a regular file, or larger
+    /// than `max_bytes`.
+    fn read_bytes(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>>;
+    /// [`HostFs::read_bytes`] of a UTF-8 file.
+    ///
+    /// # Errors
+    /// As [`HostFs::read_bytes`], or the file is not UTF-8.
+    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String> {
+        String::from_utf8(self.read_bytes(path, max_bytes)?)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
     fn exists(&self, path: &Path) -> bool;
     /// Entry names of a directory, sorted.
     ///
@@ -61,7 +69,7 @@ pub fn read_trimmed(fs: &dyn HostFs, path: &Path) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn bounded(mut reader: impl Read, max_bytes: usize) -> io::Result<String> {
+fn bounded(mut reader: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
         .by_ref()
@@ -73,14 +81,14 @@ fn bounded(mut reader: impl Read, max_bytes: usize) -> io::Result<String> {
             format!("larger than {max_bytes} bytes"),
         ));
     }
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    Ok(bytes)
 }
 
 /// Read `path` only if it is a regular file. The type is checked before the
 /// open, so a FIFO or a device is never opened, and again on the open
 /// handle. Swapping in a FIFO between the two needs write access to the
 /// probed location, which for posture probes is root's.
-fn read_regular(path: &Path, max_bytes: usize) -> io::Result<String> {
+fn read_regular(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let not_regular = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -172,7 +180,7 @@ fn owner_of(_meta: &std::fs::Metadata) -> u32 {
 pub struct RealFs;
 
 impl HostFs for RealFs {
-    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String> {
+    fn read_bytes(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
         read_regular(path, max_bytes)
     }
 
@@ -387,7 +395,7 @@ impl FixtureFs {
 }
 
 impl HostFs for FixtureFs {
-    fn read(&self, path: &Path, max_bytes: usize) -> io::Result<String> {
+    fn read_bytes(&self, path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
         self.record(path);
         read_regular(&self.resolve(path, true)?, max_bytes)
     }
@@ -493,6 +501,15 @@ mod tests {
         assert_eq!(fs.list(Path::new("/sys/kernel")).unwrap(), ["security"]);
         assert!(fs.read(Path::new("/big"), 99).is_err());
         assert_eq!(fs.read(Path::new("/big"), 100).unwrap().len(), 100);
+        std::fs::write(root.join("latin1"), b"caf\xe9\n").unwrap();
+        assert_eq!(
+            fs.read_bytes(Path::new("/latin1"), 100).unwrap(),
+            b"caf\xe9\n"
+        );
+        assert_eq!(
+            fs.read(Path::new("/latin1"), 100).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         // The largest limit must not overflow the one-byte look-ahead.
         assert_eq!(fs.read(Path::new("/big"), usize::MAX).unwrap().len(), 100);
         assert_eq!(landlock_abi_from_files(&fs), Some(2));

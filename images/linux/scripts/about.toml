@@ -1,0 +1,7 @@
+# cargo-about configuration for the Rust licence notice of the Linux images
+# (T12 §4.13), read by rust-licenses.py. `accepted` lists the licences the
+# workspace's crates use today, in the order a dual-licensed crate's notice
+# prefers; deny.toml remains the policy of what may be added.
+accepted = ["Apache-2.0", "MIT", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

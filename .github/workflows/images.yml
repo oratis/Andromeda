@@ -1,0 +1,205 @@
+name: Images
+
+# The Linux container images (T17 §4.8.2, T12 §4.7): each architecture is
+# built and tested on a native runner; on main the images are pushed by digest
+# and joined into one multi-architecture tag. The vm job is M3 (T17-11).
+on:
+  pull_request:
+    paths:
+      - images/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .dockerignore
+      - integrations/lisa/**
+      - shell/**
+      - tests/mock-upstream/**
+      - tests/tools/**
+      - tests/footprint/budgets.toml
+      - tests/footprint/image_size.py
+      - tests/images/**
+      - tests/lib/**
+      - .github/workflows/images.yml
+  push:
+    branches: [main]
+    paths:
+      - images/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .dockerignore
+      - integrations/lisa/**
+      - shell/**
+      - tests/mock-upstream/**
+      - tests/tools/**
+      - tests/footprint/budgets.toml
+      - tests/footprint/image_size.py
+      - tests/images/**
+      - tests/lib/**
+      - .github/workflows/images.yml
+  schedule:
+    - cron: "0 4 * * *"          # upstream drift: the Debian snapshot, base images, the npm registry
+  workflow_dispatch:
+
+concurrency:
+  group: images-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Every main commit keeps its image; a newer push only cancels a pull request's run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash                  # -e -o pipefail
+
+jobs:
+  container:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        profile: [cli, gui]
+        exclude:
+          - profile: gui         # until T12-9 (M3)
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: write            # used only by push and schedule: images and the layer cache
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+      PROFILE: ${{ matrix.profile }}
+      # Only the upstream repository logs in to ghcr.io and writes there:
+      # push writes the image and the cache, schedule only the cache.
+      PUBLISH: ${{ github.repository == 'oratis/Andromeda' && (github.event_name == 'push' || github.event_name == 'schedule') }}
+      PUSH_IMAGE: ${{ github.repository == 'oratis/Andromeda' && github.event_name == 'push' }}
+      ANDROMEDA_TEST_PREFIX: ci-${{ matrix.profile }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the job holds packages: write; the token stays out of .git/config
+      - name: Create the buildx builder
+        run: |
+          mkdir -p out/reports out/digest
+          docker buildx create --use --name andromeda --driver docker-container
+          docker buildx inspect --bootstrap        # records the BuildKit version in the log
+      - name: Log in to ghcr.io (push and schedule)
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and load (pull request, schedule, dispatch)
+        if: env.PUSH_IMAGE != 'true'
+        run: |
+          options=(--cache registry)
+          if [[ $PUBLISH == true ]]; then
+            # Nightly: rebuild every layer so snapshot, base image and npm drift
+            # shows up, then refresh the cache from the result.
+            options+=(--cache-write -- --no-cache)
+          fi
+          images/linux/build.sh --target "$PROFILE" --arch "$ARCH" --output load \
+            --tag "andromeda:$PROFILE-$ARCH" "${options[@]}"
+          echo "IMAGE=andromeda:$PROFILE-$ARCH" >> "$GITHUB_ENV"
+      - name: Build and push by digest (push to main)
+        if: env.PUSH_IMAGE == 'true'
+        run: |
+          images/linux/build.sh --target "$PROFILE" --arch "$ARCH" --cache registry --cache-write \
+            --output push-digest:ghcr.io/oratis/andromeda --digest-file "out/digest/$PROFILE-$ARCH"
+          image="ghcr.io/oratis/andromeda@$(cat "out/digest/$PROFILE-$ARCH")"
+          docker pull "$image"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Size and layer budget (G-A3)
+        run: |
+          tests/images/test-layer-budget.sh image "$IMAGE" --profile "$PROFILE" --arch "$ARCH" \
+            --report out/reports/layer-budget.json | tee out/reports/layer-budget.txt
+      - name: No display packages (G-F1)
+        if: matrix.profile == 'cli'
+        run: tests/images/test-display-packages.sh "$IMAGE" | tee out/reports/display-packages.txt
+      - name: setuid and setgid allowlist
+        run: tests/images/test-setuid.sh "$IMAGE" | tee out/reports/setuid.txt
+      - name: Secret scan
+        run: tests/images/test-secrets.sh "$IMAGE" | tee out/reports/secrets.txt
+      # Not yet here (T17 §4.8.2 lists them): the G-E2 LISA-side conformance
+      # run needs integrations/lisa/conformance/run.mjs and tests/policy-mapping.toml
+      # (T17-10); test-sbom.sh comes with T12-6 and T17-12.
+      - name: Container boot (pending until the image has andromeda-init, T04-7)
+        run: |
+          status=0
+          sudo --preserve-env=ANDROMEDA_TEST_PREFIX tests/images/test-container-boot.sh "$IMAGE" 2>&1 \
+            | tee out/reports/container-boot.txt || status=$?
+          if [[ $status == 77 ]]; then
+            echo "::notice title=Container boot test pending::The $PROFILE/$ARCH image has no andromeda-init yet (T04-7); test-container-boot.sh runs once it does."
+          elif [[ $status != 0 ]]; then
+            exit "$status"
+          fi
+      - name: Save the image for the acceptance workflow (pull request)
+        if: github.event_name == 'pull_request'
+        run: docker save "$IMAGE" -o "out/image-$PROFILE-$ARCH.tar"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: image-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/image-${{ matrix.profile }}-${{ matrix.arch }}.tar
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: env.PUSH_IMAGE == 'true'
+        with:
+          name: digest-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/digest/${{ matrix.profile }}-${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: evidence-${{ matrix.profile }}-${{ matrix.arch }}
+          path: |
+            out/reports/
+            out/digest/*.buildx.json
+          if-no-files-found: warn
+
+  merge:
+    # Push to main only: one multi-architecture tag over the per-arch digests.
+    if: github.event_name == 'push' && github.repository == 'oratis/Andromeda'
+    needs: container
+    strategy:
+      matrix:
+        profile: [cli]           # gui joins with T12-9 (M3)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 15
+    env:
+      PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digest-${{ matrix.profile }}-*
+          path: digests
+          merge-multiple: true
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Tag the digests as sha-<short>-<profile>
+        run: |
+          refs=()
+          for arch in amd64 arm64; do
+            digest=$(cat "digests/$PROFILE-$arch")
+            if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::no image digest for $PROFILE/$arch"
+              exit 1
+            fi
+            refs+=("ghcr.io/oratis/andromeda@$digest")
+          done
+          tag="ghcr.io/oratis/andromeda:sha-${GITHUB_SHA::7}-$PROFILE"
+          docker buildx imagetools create --tag "$tag" "${refs[@]}"
+          docker buildx imagetools inspect "$tag"
+      # Signing is pending open question Q9 (docs/v0.2/dev/README.md): whether
+      # cosign keyless signing, with its public transparency log, is acceptable
+      # (T17 §4.10). Until it is decided the tag is published unsigned and this
+      # job requests no id-token.

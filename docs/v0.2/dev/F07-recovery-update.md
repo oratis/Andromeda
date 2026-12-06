@@ -86,6 +86,7 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 
 T04 §4.3 规定任一步失败都拒绝启动并给出说明。本文定说明的形状：stderr 两行（守护进程文案为英文，T10 §4.9），同时尽力写 `logs/startup-failure.json`，
 退出码按 sysexits 分三类，供 `andromeda-init`、systemd 与 `rescue status` 区分“重试无用”与“可以重试”。
+`startup-failure.json` 只由取得 `kernel/.lock` 的启动写（T04 §4.3 现状）：第 1、2 步与锁被占用的失败只有 stderr。
 
 ```text
 andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/secrets/anthropic_api_key is mode 0644, must be 0600 or stricter (and 2 more)
@@ -103,6 +104,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 1 | `config_unreadable` | 78 | `cannot read /etc/andromeda/andromedad.toml: <系统错误>` | 检查文件与 `ANDROMEDA_CONFIG` |
 | 1 | `config_permissions` | 78 | `/etc/andromeda/andromedad.toml must be owned by root and not writable by group or others (found 0664 uid 0 gid 950)`；上层目录不合格时以 `directory ` 开头。第 1 步时账户库尚未载入，所以写数值 ID | `chmod 0644 …`（属主不对时前面加 `chown`） |
 | 1 | `config_invalid` | 78 | `/etc/andromeda/andromedad.toml line 12: unknown field "foo" in [listen]` | 改正该行 |
+| 1 | `core_dumps_on` | 78 | `cannot mark the process non-dumpable: <系统错误>`（或 `cannot set the core size limit to 0: …`） | 去掉对 `prctl`、`setrlimit` 的 seccomp 或 rlimit 限制后再启动 |
 | 2 | `account_missing` | 78 | `account "lisa" (accounts.harness) does not exist` | 镜像缺陷（T12） |
 | 2 | `running_as_root` | 78 | `refusing to run as root; start andromedad as account "andromeda"` | 经 `andromeda-init` 或 systemd 启动 |
 | 2 | `tool_is_operator` | 78 | `account "agent" (accounts.tool) is a member of "andromeda-operators"; kernel, tool and harness accounts must never be operators`（UID 为 0 时写 `has uid 0`） | `gpasswd -d agent andromeda-operators` |
@@ -119,8 +121,10 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 4 | `migration_failed` | 65 | ``migration 1→2 ("<名称>") failed in phase commit: <错误>; VERSION is still 1; start this release again to finish the commit, or undo it with `rescue restore-backup`; details in …`` | 修好原因（如磁盘）后再启动同一镜像；或在一次性容器里 `rescue restore-backup` 撤销后换回旧镜像。**不要直接换回旧镜像**：卷可能已有一半是新格式 |
 | 4 | `migration_failed` | 65 | ``migration 1→2 stopped in the middle of its commit; start the release that began it to finish it, or run `rescue restore-backup` to undo it``（旧镜像遇到提交到一半的卷） | 同上 |
 | 4 | `migration_failed` | 65 | ``an interrupted `rescue restore-backup` (2→1) is in progress; run it again before starting``（journal 处于 `undo`） | 在一次性容器里重跑 `rescue restore-backup` |
+| 5 | `signing_key_invalid` | 65 | `/var/lib/andromeda/kernel/keys/signing.key is not a 32-byte seed in lowercase hex`（读不了时 `cannot use …: <系统错误>`；已在用的卷上 `keys/` 还在而文件不见了时 `… is missing on a volume that is already in use; …`）；文件不会被覆盖或重新生成 | 从备份恢复 `kernel/keys/`，或 `rescue factory-reset --level all` 重新开始 |
 | 6 | `audit_unwritable` | 65 | `cannot append to the audit log: No space left on device` | 腾出空间 |
 | 6 | `audit_chain_broken` | 65 | `audit chain broken at seq 31877 (segment kernel/audit/00000000000000000001.jsonl)` | `sudo andromeda rescue audit-verify` 定位；隔离按 T03 §4.4.3（`[audit] on_broken_chain = "quarantine"` 时不会失败，而是隔离后以降级姿态继续） |
+| 6 | `storage_unreadable` | 65 | `cannot open the session logs: <错误>`（或 `the usage ledger`、`the migration journal`、`the storage writer`） | `andromeda rescue status`；腾出空间或修好权限后再启动 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup` |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |

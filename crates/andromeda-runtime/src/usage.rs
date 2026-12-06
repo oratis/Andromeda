@@ -13,6 +13,14 @@
 //! was made. Totals are kept in `u128`, so a huge reservation that is
 //! settled lower never wipes other spending.
 //!
+//! A child session's share of its parent's budget (Q14 (b), T02 §4.5) is an
+//! `allocate` record: it is held against the parent session or a parent
+//! grant while the child is open and is not usage, so it never counts in the
+//! day, origin or hourly totals. When the child closes it is settled at the
+//! child's actual usage, so the unused part goes back to the parent. A crash
+//! leaves it held; the session service releases the allocations of children
+//! that are no longer open at start (`allocations`, `release`).
+//!
 //! Records are chained JSON lines in `usage/ledger/<YYYY-MM-DD>.jsonl`, one
 //! file per UTC day, chained across days. `aggregates.json` folds the days
 //! whose raw files compaction removed, built from those records alone.
@@ -53,6 +61,34 @@ pub enum SettledBy {
     Recovery,
     /// The ticket was dropped without a settlement; charged at the reserved amount.
     Dropped,
+    /// An allocation whose child session closed, settled at the child's actual usage.
+    Released,
+    /// An allocation found at start for a child that is no longer open.
+    Reconciled,
+}
+
+/// What an [`Allocation`] is taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum AllocatedFrom {
+    /// The parent session's budget.
+    Session(SessionId),
+    /// A parent grant's budget, held for the child's copy of that grant.
+    Grant {
+        parent: CapabilityId,
+        child: CapabilityId,
+    },
+}
+
+/// Part of a parent's budget held for a child session while the child is
+/// open (Q14 (b)). It counts for the parent session or grant it is taken
+/// from and nowhere else; the child's own usage counts for the child.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allocation {
+    pub child: SessionId,
+    pub from: AllocatedFrom,
+    pub usage: Usage,
 }
 
 /// What a usage is for and how much: the body of a reservation or a
@@ -86,6 +122,8 @@ pub enum LedgerRec {
     },
     /// Usage metered after the fact, without a reservation (T05 §4.8.3).
     Record { charge: Reservation },
+    /// A child's share of its parent's budget, settled by a `settle` record.
+    Allocate { id: String, allocation: Allocation },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +210,13 @@ macro_rules! accumulator {
 
         fn exceeds(actual: &Usage, reserved: &Usage) -> bool {
             false $(|| actual.$field > reserved.$field)+
+        }
+
+        /// Over an allocation only in the dimensions it holds: a child's
+        /// usage in a dimension its parent does not limit is not held, and
+        /// spending there is not an overrun.
+        fn exceeds_held(actual: &Usage, held: &Usage) -> bool {
+            false $(|| (held.$field > 0 && actual.$field > held.$field))+
         }
     };
 }
@@ -317,11 +362,16 @@ struct Snapshot {
     days: BTreeMap<NaiveDate, DayAcc>,
     /// Reservations made in folded records and not settled in them.
     open: BTreeMap<String, OpenEntry>,
+    /// Allocations made in folded records and not settled in them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held: BTreeMap<String, Allocation>,
 }
 
 #[derive(Debug, Default)]
 struct Totals {
     open: BTreeMap<String, OpenEntry>,
+    /// Allocations held for children that have not closed yet.
+    held: BTreeMap<String, Allocation>,
     /// Settlements being written: a second settlement is refused.
     settling: BTreeSet<String>,
     sessions: BTreeMap<SessionId, Acc>,
@@ -345,6 +395,18 @@ impl Totals {
         if let Some(g) = what.grant {
             adjust(self.grants.entry(g).or_default(), usage, add);
         }
+    }
+
+    fn charge_holder(&mut self, a: &Allocation, usage: &Usage, add: bool) {
+        let slot = match a.from {
+            AllocatedFrom::Session(s) => self.sessions.entry(s).or_default(),
+            AllocatedFrom::Grant { parent, .. } => self.grants.entry(parent).or_default(),
+        };
+        adjust(slot, usage, add);
+    }
+
+    fn is_known(&self, id: &str) -> bool {
+        self.open.contains_key(id) || self.held.contains_key(id)
     }
 
     fn charge_time(&mut self, what: &Reservation, at: DateTime<Utc>, usage: &Usage, add: bool) {
@@ -378,7 +440,7 @@ impl Totals {
     fn apply(&mut self, rec: &LedgerRec, ts: DateTime<Utc>) -> Result<(), UsageError> {
         match rec {
             LedgerRec::Reserve { id, reservation } => {
-                if self.open.contains_key(id) {
+                if self.is_known(id) {
                     return Err(UsageError::Corrupt(format!(
                         "reservation {id} appears twice"
                     )));
@@ -393,27 +455,43 @@ impl Totals {
                 );
             }
             LedgerRec::Settle { id, usage, .. } => {
-                let Some(open) = self.open.remove(id) else {
+                if let Some(open) = self.open.remove(id) {
+                    // The provisional amount leaves the reservation's hour;
+                    // the actual one counts at completion.
+                    let what = &open.reservation;
+                    self.charge(what, open.at, &what.usage, false);
+                    self.charge(what, ts, usage, true);
+                } else if let Some(held) = self.held.remove(id) {
+                    // The parent keeps paying for what the child used.
+                    self.charge_holder(&held, &held.usage, false);
+                    self.charge_holder(&held, usage, true);
+                } else {
                     return Err(UsageError::Corrupt(format!(
                         "settlement of unknown reservation {id}"
                     )));
-                };
-                // The provisional amount leaves the reservation's hour; the
-                // actual one counts at completion.
-                let what = &open.reservation;
-                self.charge(what, open.at, &what.usage, false);
-                self.charge(what, ts, usage, true);
+                }
             }
             LedgerRec::Record { charge } => self.charge(charge, ts, &charge.usage, true),
+            LedgerRec::Allocate { id, allocation } => {
+                if self.is_known(id) {
+                    return Err(UsageError::Corrupt(format!(
+                        "allocation {id} appears twice"
+                    )));
+                }
+                self.charge_holder(allocation, &allocation.usage, true);
+                self.held.insert(id.clone(), allocation.clone());
+            }
         }
         Ok(())
     }
 
-    /// Undo a reservation whose write failed.
+    /// Undo a reservation or allocation whose write failed.
     fn withdraw(&mut self, id: &str) {
         if let Some(open) = self.open.remove(id) {
             let what = open.reservation;
             self.charge(&what, open.at, &what.usage, false);
+        } else if let Some(held) = self.held.remove(id) {
+            self.charge_holder(&held, &held.usage, false);
         }
     }
 
@@ -526,6 +604,7 @@ fn seeded(snapshot: Option<&Snapshot>) -> Totals {
     if let Some(s) = snapshot {
         totals.days.clone_from(&s.days);
         totals.open.clone_from(&s.open);
+        totals.held.clone_from(&s.held);
     }
     totals
 }
@@ -597,6 +676,10 @@ pub fn open_ledger(dir: &Path, now: DateTime<Utc>) -> Result<OpenedLedger, Usage
         .collect();
     for what in &carried {
         totals.charge_parties(what, &what.usage, true);
+    }
+    let lent: Vec<Allocation> = totals.held.values().cloned().collect();
+    for a in &lent {
+        totals.charge_holder(a, &a.usage, true);
     }
     let mut start = snapshot
         .as_ref()
@@ -864,15 +947,17 @@ impl UsageStore {
         by: SettledBy,
         actual: &Usage,
         now: DateTime<Utc>,
+        allocation: bool,
     ) -> Result<(), UsageError> {
         let reserved = {
             let mut inner = self.lock();
-            let reserved = inner
-                .totals
-                .open
-                .get(id)
-                .map(|o| o.reservation.usage.clone())
-                .ok_or_else(|| UsageError::NotOpen(id.to_owned()))?;
+            let totals = &inner.totals;
+            let reserved = if allocation {
+                totals.held.get(id).map(|a| a.usage.clone())
+            } else {
+                totals.open.get(id).map(|o| o.reservation.usage.clone())
+            }
+            .ok_or_else(|| UsageError::NotOpen(id.to_owned()))?;
             if !inner.totals.settling.insert(id.to_owned()) {
                 return Err(UsageError::NotOpen(id.to_owned()));
             }
@@ -882,7 +967,11 @@ impl UsageStore {
             id: id.to_owned(),
             by,
             usage: actual.clone(),
-            exceeded_reservation: exceeds(actual, &reserved),
+            exceeded_reservation: if allocation {
+                exceeds_held(actual, &reserved)
+            } else {
+                exceeds(actual, &reserved)
+            },
         };
         let written = match self.roll_day(now).await {
             Ok(()) => self
@@ -906,7 +995,7 @@ impl UsageStore {
         {
             tracing::warn!(
                 reservation = id,
-                "usage exceeded its reservation; the reserved bound was not an upper bound"
+                "usage exceeded its reservation or allocation; the bound was not an upper bound"
             );
         }
         inner.totals.apply(&rec, now)
@@ -928,7 +1017,7 @@ impl UsageStore {
                 .get(&id)
                 .map(|o| o.reservation.usage.clone());
             if let Some(reserved) = reserved {
-                self.settle_id(&id, SettledBy::Recovery, &reserved, now)
+                self.settle_id(&id, SettledBy::Recovery, &reserved, now, false)
                     .await?;
                 settled += 1;
             }
@@ -937,7 +1026,115 @@ impl UsageStore {
         Ok(settled)
     }
 
-    /// Resource usage of a session so far (reserved amounts count until settled).
+    /// Hold the parts of a parent's budget a new child takes (Q14 (b)), if
+    /// `check` allows it. As with [`UsageStore::reserve_if`], the check runs
+    /// under the ledger lock against totals that include every earlier
+    /// reservation and allocation, and passing parts count at once, so two
+    /// children cannot both take a share only one of them fits. All parts are
+    /// written in one synced transaction and all withdrawn if it fails.
+    /// Create the child only after this returns: a crash in between leaves
+    /// allocations for a child that never existed, which the start
+    /// reconciliation releases. Returns the ids in the order of
+    /// `parts`, or `None` when the check refuses.
+    ///
+    /// # Errors
+    /// Writer failures, including more parts than one transaction may hold.
+    pub async fn allocate_if(
+        &self,
+        parts: Vec<Allocation>,
+        now: DateTime<Utc>,
+        check: impl FnOnce(&LedgerView<'_>) -> bool,
+    ) -> Result<Option<Vec<String>>, UsageError> {
+        self.roll_day(now).await?;
+        let ids: Vec<String> = parts
+            .iter()
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        let recs: Vec<LedgerRec> = ids
+            .iter()
+            .cloned()
+            .zip(parts)
+            .map(|(id, allocation)| LedgerRec::Allocate { id, allocation })
+            .collect();
+        {
+            let mut inner = self.lock();
+            if !check(&LedgerView(&inner.totals)) {
+                return Ok(None);
+            }
+            for rec in &recs {
+                inner.totals.apply(rec, now)?;
+            }
+        }
+        if recs.is_empty() {
+            return Ok(Some(ids));
+        }
+        let store = self.clone();
+        let task_ids = ids.clone();
+        joined(
+            tokio::spawn(async move {
+                let written = store
+                    .writer
+                    .write(Txn {
+                        appends: recs.into_iter().map(|rec| line_for(rec, now)).collect(),
+                        durability: Durability::Sync,
+                    })
+                    .await;
+                if written.is_err() {
+                    let mut inner = store.lock();
+                    for id in &task_ids {
+                        inner.totals.withdraw(id);
+                    }
+                }
+                written.map(|_| ()).map_err(UsageError::from)
+            })
+            .await,
+        )?;
+        Ok(Some(ids))
+    }
+
+    /// Settle an allocation at the child's actual usage of it, when the
+    /// child closes (`Released`) or is found no longer open at start
+    /// (`Reconciled`, after [`UsageStore::recover`]): the unused part goes
+    /// back to the parent session or grant and the used part stays charged
+    /// there. Above the allocation it is recorded as is and flagged.
+    ///
+    /// # Errors
+    /// `NotOpen` for an id that is not a held allocation or is being settled;
+    /// writer failures, after which the allocation stays held.
+    pub async fn release(
+        &self,
+        id: &str,
+        actual: &Usage,
+        by: SettledBy,
+        now: DateTime<Utc>,
+    ) -> Result<(), UsageError> {
+        self.settle_id(id, by, actual, now, true).await
+    }
+
+    /// Whether a reservation for this session is still open: a model
+    /// request or an execution in flight.
+    #[must_use]
+    pub fn has_open_reservation(&self, session: SessionId) -> bool {
+        self.lock()
+            .totals
+            .open
+            .values()
+            .any(|o| o.reservation.session == Some(session))
+    }
+
+    /// The allocations still held, by id.
+    #[must_use]
+    pub fn allocations(&self) -> Vec<(String, Allocation)> {
+        self.lock()
+            .totals
+            .held
+            .iter()
+            .map(|(id, a)| (id.clone(), a.clone()))
+            .collect()
+    }
+
+    /// Resource usage of a session so far (reserved amounts count until
+    /// settled), with what its open children hold and what closed ones used.
     #[must_use]
     pub fn session(&self, session: SessionId) -> Usage {
         LedgerView(&self.lock().totals).session(session)
@@ -1027,6 +1224,7 @@ impl UsageStore {
             through_hash: through.1.clone(),
             days: folded.days,
             open: folded.open,
+            held: folded.held,
         };
         let tmp = self.dir.join(".aggregates.json.tmp");
         let _ = fs::remove_file(&tmp);
@@ -1097,7 +1295,9 @@ impl UsageTicket {
         self.settled = true;
         let store = self.store.clone();
         let id = self.id.clone();
-        joined(tokio::spawn(async move { store.settle_id(&id, by, &actual, now).await }).await)
+        joined(
+            tokio::spawn(async move { store.settle_id(&id, by, &actual, now, false).await }).await,
+        )
     }
 }
 
@@ -1112,7 +1312,7 @@ impl Drop for UsageTicket {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = store
-                    .settle_id(&id, SettledBy::Dropped, &reserved, Utc::now())
+                    .settle_id(&id, SettledBy::Dropped, &reserved, Utc::now(), false)
                     .await;
             });
         }

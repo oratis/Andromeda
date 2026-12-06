@@ -111,16 +111,40 @@ pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
 /// The model gateway and egress proxy port (00 §4.2).
 pub const GATEWAY_PORT: u16 = 7780;
 
+/// The claims a spawn is resolved against. Clients get the current report
+/// (after the selftest); the selfcheck gets the startup report, because it
+/// tests those claims: resolved against a report a previous refresh
+/// already withdrew from, the `egress` check would run under `deny_all`
+/// and pass vacuously (#146 review).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Basis {
+    /// The packet filter counts (the seccomp tier and Landlock ports).
+    pub(super) packet_filter: bool,
+    /// Spawns get a cgroup.
+    pub(super) cgroups: bool,
+}
+
+impl Basis {
+    pub(super) const fn of(caps: &crate::proto::HelperCapabilities) -> Self {
+        Self {
+            packet_filter: caps.egress_filter.in_effect(),
+            cgroups: caps.cgroup.delegated,
+        }
+    }
+}
+
 fn resolve(
     state: &HelperState,
     request: &SpawnRequest,
     profile: &Profile,
     cgroup_dir: Option<PathBuf>,
+    basis: Basis,
 ) -> Resolved {
     let account = state.accounts.spawnable(request.account);
-    // The same predicate as `andromedad`'s claim: an installed filter that
-    // was not read back does not stand in for the seccomp tier or ports.
-    let packet_filter = state.capabilities.egress_filter.in_effect();
+    // The same predicate as `andromedad`'s claim (`in_effect`): an
+    // installed filter that was not read back does not stand in for the
+    // seccomp tier or ports.
+    let packet_filter = basis.packet_filter;
     Resolved {
         uid: account.uid,
         gid: account.gid,
@@ -156,7 +180,7 @@ fn resolve(
     }
 }
 
-fn write_spec(path: &Path, spec: &SpawnSpec) -> std::io::Result<()> {
+pub(super) fn write_spec<T: serde::Serialize>(path: &Path, spec: &T) -> std::io::Result<()> {
     let text = serde_json::to_vec(spec).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new()
@@ -256,8 +280,8 @@ pub fn group_members(leader: u32) -> Vec<u32> {
 
 /// Where a spawn lives: its process group and, when delegated, its cgroup.
 pub(super) struct Placement {
-    pid: u32,
-    cgroup: Option<PathBuf>,
+    pub(super) pid: u32,
+    pub(super) cgroup: Option<PathBuf>,
 }
 
 fn kill_pid(pid: u32, signal: rustix::process::Signal) {
@@ -269,7 +293,7 @@ fn kill_pid(pid: u32, signal: rustix::process::Signal) {
 /// Signal the whole spawn: every process of its cgroup (descendants that
 /// called `setsid` included), or, without a cgroup, its process group and
 /// every other member of its session.
-fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
+pub(super) fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     let raw = to_rustix(signal);
     match (target, &at.cgroup) {
         (SignalTarget::Process, _) => kill_pid(at.pid, raw),
@@ -290,7 +314,7 @@ fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     }
 }
 
-async fn read_some<R: AsyncRead + Unpin>(
+pub(super) async fn read_some<R: AsyncRead + Unpin>(
     pipe: &mut Option<R>,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
@@ -304,13 +328,16 @@ async fn read_some<R: AsyncRead + Unpin>(
 fn digest_and_cgroup(
     state: &HelperState,
     request: &SpawnRequest,
+    basis: Basis,
 ) -> Result<(String, Option<PathBuf>), (&'static str, String)> {
     let digest = request
         .launch_digest()
         .map_err(|e| ("spec", e.to_string()))?;
+    // A delegation the selftest withdrew is not used: the join would fail.
     let cgroup = state
         .cgroups
         .as_ref()
+        .filter(|_| basis.cgroups)
         .and_then(|c| match c.create(request) {
             Ok(dir) => Some(dir),
             Err(err) => {
@@ -339,6 +366,7 @@ pub(super) async fn supervise(
     profile: Arc<Profile>,
     sink: Sink,
     control: mpsc::Receiver<ProcControl>,
+    basis: Basis,
 ) {
     let id = request.spawn_id;
     let mut sink = Some(sink);
@@ -351,7 +379,7 @@ pub(super) async fn supervise(
         exit_code: crate::launcher::spec::EXIT_LAUNCH_FAILED,
     };
     let mut killed = state.kill_watch(&id);
-    let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request) {
+    let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request, basis) {
         Ok(prepared) => prepared,
         Err((step, message)) => {
             state.finish(id, &dummy_exit(id), false);
@@ -369,7 +397,7 @@ pub(super) async fn supervise(
         return;
     }
     let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile, cgroup.clone()),
+        resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
         request,
     };
     let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
@@ -522,13 +550,13 @@ fn dummy_exit(id: SpawnId) -> Exit {
     }
 }
 
-fn cleanup(spec: &Path, status: &Path) {
+pub(super) fn cleanup(spec: &Path, status: &Path) {
     let _ = std::fs::remove_file(spec);
     let _ = std::fs::remove_file(spec.with_extension("json.tmp"));
     let _ = std::fs::remove_file(status);
 }
 
-enum Launch {
+pub(super) enum Launch {
     Applied(Box<crate::proto::Applied>),
     /// The failure and, if the launcher already exited, its status.
     Failed(StatusFailure, Option<ExitStatus>),
@@ -550,7 +578,7 @@ async fn until_killed(killed: &mut watch::Receiver<bool>) {
 /// it (#145 review): every wait also watches the kill flag, and a marked
 /// spawn fails at step `killed`, so the caller kills the launcher (not yet
 /// reaped: its PID cannot have been reused) before it can exec.
-async fn read_status(
+pub(super) async fn read_status(
     status: &pipe::Receiver,
     child: &mut Child,
     killed: &mut watch::Receiver<bool>,

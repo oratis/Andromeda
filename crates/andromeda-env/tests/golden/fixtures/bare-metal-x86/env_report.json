@@ -1,0 +1,322 @@
+{
+  "schema": 1,
+  "collected_at": "2026-12-03T15:00:02Z",
+  "platform": "linux",
+  "os": {
+    "kernel_release": "6.12.48-amd64",
+    "arch": "x86_64",
+    "distro": "Debian GNU/Linux 13 (trixie)",
+    "pid1_comm": "systemd"
+  },
+  "boundary": {
+    "detected": "none",
+    "signals": [
+      {
+        "id": "dmi_physical",
+        "observed": "sys_vendor=Dell Inc.; product_name=PowerEdge R650",
+        "suggests": "bare_metal",
+        "reliability": "medium"
+      }
+    ]
+  },
+  "resources": {
+    "cpu_online": 32,
+    "cpu_limit_millis": 32000,
+    "cpu_source": "cpuset",
+    "memory_total_bytes": 68719476736,
+    "memory_limit_bytes": 68719476736,
+    "memory_source": "meminfo",
+    "cgroup": {
+      "version": "v2",
+      "path": "/system.slice/andromedad.service",
+      "chain": [
+        {
+          "path": "/sys/fs/cgroup/system.slice/andromedad.service",
+          "memory_max": "max",
+          "cpu_max": "max 100000",
+          "cpuset_cpus": null
+        },
+        {
+          "path": "/sys/fs/cgroup/system.slice",
+          "memory_max": "max",
+          "cpu_max": null,
+          "cpuset_cpus": null
+        },
+        {
+          "path": "/sys/fs/cgroup",
+          "memory_max": null,
+          "cpu_max": null,
+          "cpuset_cpus": "0-31"
+        }
+      ]
+    }
+  },
+  "kernel": {
+    "landlock_abi": 6,
+    "seccomp_mode": 2,
+    "seccomp_filters": 1,
+    "no_new_privs": true,
+    "yama_ptrace_scope": 1,
+    "userns": {
+      "max_user_namespaces": 63359,
+      "unprivileged_userns_clone": null,
+      "apparmor_restrict": null
+    },
+    "kvm_present": true
+  },
+  "sandbox": {
+    "backend": "linux-landlock",
+    "uid_separation": true,
+    "features": [
+      {
+        "feature": "uid_separation"
+      },
+      {
+        "feature": "no_new_privs"
+      },
+      {
+        "feature": "rlimits"
+      },
+      {
+        "feature": "cgroup_limits"
+      },
+      {
+        "feature": "landlock",
+        "abi": 6
+      },
+      {
+        "feature": "seccomp"
+      },
+      {
+        "feature": "personal_data_hidden"
+      }
+    ],
+    "landlock_abi": 6,
+    "cgroup_delegated": true,
+    "egress_filter": true,
+    "caps": [
+      "kill",
+      "setgid",
+      "setuid"
+    ],
+    "selftest_failed": [],
+    "namespaces": {
+      "user": false,
+      "mount": false,
+      "network": false
+    }
+  },
+  "harness_attestation": {
+    "level": "sandbox",
+    "features": [
+      {
+        "feature": "uid_separation"
+      },
+      {
+        "feature": "no_new_privs"
+      },
+      {
+        "feature": "rlimits"
+      },
+      {
+        "feature": "cgroup_limits"
+      },
+      {
+        "feature": "landlock",
+        "abi": 6
+      },
+      {
+        "feature": "seccomp"
+      }
+    ],
+    "boundary": "none",
+    "backend": "linux-landlock"
+  },
+  "egress_proxy_running": true,
+  "mounts": [
+    {
+      "mount_point": "/",
+      "fstype": "ext4",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys",
+      "fstype": "sysfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc",
+      "fstype": "proc",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev",
+      "fstype": "devtmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/pts",
+      "fstype": "devpts",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/run",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/kernel/security",
+      "fstype": "securityfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/shm",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/run/lock",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/fs/cgroup",
+      "fstype": "cgroup2",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/fs/pstore",
+      "fstype": "pstore",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/fs/bpf",
+      "fstype": "bpf",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/sys/fs/binfmt_misc",
+      "fstype": "autofs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/mqueue",
+      "fstype": "mqueue",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/hugepages",
+      "fstype": "hugetlbfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/kernel/debug",
+      "fstype": "debugfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/kernel/tracing",
+      "fstype": "tracefs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/fs/fuse/connections",
+      "fstype": "fusectl",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/kernel/config",
+      "fstype": "configfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/tmp",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/firmware/efi/efivars",
+      "fstype": "efivarfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/boot/efi",
+      "fstype": "vfat",
+      "root": "/",
+      "class": "other",
+      "rule": "M7 other",
+      "reliability": null
+    }
+  ],
+  "identity": {
+    "kernel_uid": 950,
+    "harness_uid": 951,
+    "tool_uid": 1000
+  },
+  "notes": [
+    "the memory limit comes from MemTotal; inside a container that is the host's memory"
+  ]
+}

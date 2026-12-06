@@ -118,6 +118,8 @@ section!(
         egress_filter: String = "auto".into(),
         allow_root_package_manager: RootPackageManager = RootPackageManager::Auto,
         cgroup_base: String = "auto".into(),
+        // The helper's apt journal (T06 §4.4.3); only the helper reads it.
+        state_dir: Option<PathBuf> = None,
     }
 );
 
@@ -224,6 +226,8 @@ section!(
         retain_closed_days: u32 = 7,
         retain_closed_max_bytes: u64 = 536_870_912,
         call_approval_ttl_seconds: u64 = 900,
+        /// 0 turns the idle close of subagent sessions off (T03 §4.5).
+        subagent_idle_close_seconds: u64 = 900,
     }
 );
 
@@ -554,7 +558,22 @@ impl DeploymentConfig {
         self.validate_listeners(&paths)?;
         self.validate_posture()?;
         self.validate_numbers()?;
+        self.validate_retention()?;
         Ok(paths)
+    }
+
+    /// `UsageStore::compact` refuses these, and `maintain` would then fail
+    /// every minute (T03 §4.5).
+    fn validate_retention(&self) -> Result<(), String> {
+        if self.usage.raw_retain_days < 2 {
+            return Err("usage.raw_retain_days must be at least 2".into());
+        }
+        if self.usage.aggregate_retain_days < self.usage.raw_retain_days {
+            return Err(
+                "usage.aggregate_retain_days must not be less than usage.raw_retain_days".into(),
+            );
+        }
+        Ok(())
     }
 
     fn validate_accounts(&self) -> Result<(), String> {

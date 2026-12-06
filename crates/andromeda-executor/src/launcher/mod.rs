@@ -7,8 +7,11 @@
 
 pub mod expand;
 pub mod resolve;
+pub mod selfcheck;
 pub mod spec;
 
+#[cfg(target_os = "linux")]
+mod apt;
 #[cfg(target_os = "linux")]
 pub mod landlock;
 #[cfg(target_os = "linux")]
@@ -33,6 +36,21 @@ pub fn killall(uid: u32, gid: u32) -> ExitCode {
     {
         let _ = (uid, gid);
         eprintln!("andromeda-sandbox: killall is only available on Linux");
+        ExitCode::from(spec::EXIT_LAUNCH_FAILED)
+    }
+}
+
+/// Run the launcher's root mode for the apt channel (T06 §4.4.3): the
+/// spec `<id>.apt.json` in `dir`. Returns only when launching failed.
+pub fn run_apt(dir: &Path, id: &SpawnId) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        apt::run(dir, id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, id);
+        eprintln!("andromeda-sandbox: the launcher is only available on Linux");
         ExitCode::from(spec::EXIT_LAUNCH_FAILED)
     }
 }
