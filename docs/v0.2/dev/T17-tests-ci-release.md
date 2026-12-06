@@ -75,7 +75,7 @@ tests/
 │                                # 新增：container.sh、lisa.sh、report.sh（§4.4）；image.sh（T12-5，tests/images 的镜像引用与只创建不启动的容器）
 ├── mock-upstream/               # Rust crate andromeda-mock-upstream（publish = false），§4.3
 │   ├── src/                     # lib.rs（路由、鉴权、请求记录、控制接口）、main.rs、scenario.rs、serve.rs、shapes.rs、tls.rs、
-│   │                            # families/{anthropic,openai,gemini}.rs
+│   │                            # families/{anthropic,openai,gemini}.rs、bin/andromeda-provider-shapes.rs（§4.8.4）
 │   ├── scenarios/*.toml
 │   └── shapes/*.json            # 各协议族事件的字段路径集合，用于漂移检测
 ├── tools/                       # Rust crate andromeda-testtools（publish = false）：footprint-sample、canary-scan
@@ -751,6 +751,63 @@ jobs:
 模型取 `providers-live.toml` 里人工维护的低价模型；预算设为单次运行的硬上限（F05 的会话预算）；
 断言一次流式回答与一次工具调用都完成、`model.request` 审计事件状态为成功；提取响应结构与 `shapes/` 比对；结束即删容器与卷。
 永不在 `pull_request` 或 `pull_request_target` 上运行。
+
+实现说明（T17-9）：
+
+- **环境必须先由 owner 建好（T17-9 评审后）**：`environment` 任务（不进 `providers-live` 环境）先用 `GITHUB_TOKEN` 查这个环境。
+  不存在 → 写一条 `::notice`，`live` 任务整个跳过：引用一个不存在的环境会让 GitHub 自动建出一个没有分支规则的环境，而 `workflow_dispatch` 跑的是所选分支自己的脚本，
+  任何分支都可能借此打印 key。存在但部署分支规则不是“只允许 `main`”（自定义规则恰好一条 `main`）→ `::error`，任务失败，等 owner 改好。
+  环境、分支规则与测试 key 只能由 owner 在仓库设置里添加。查询环境时只有 404 算“不存在”；其他错误（权限、API 故障）一律 `::error` 失败，免得检查坏了却永远显示为“还没建”。
+- **没有 key 时（Q13）**：每个服务商在第一步就判断。`providers` 输入没选中的写“not selected”，没有机密的写“未配置”并加一条 `::notice`，两种情况都跳过后续步骤，不 checkout、不构建。
+  判断只用 `secrets[…] != ''` 这个布尔值，key 只进使用它的那一步。脚本自己也在最开始读出 key 并 `unset PROVIDER_KEY`。
+- **脚本分两段**：
+  1. **直连探测**：用 curl 直接向服务商发两个请求：一个流式请求，`tool_choice` 强制调用 `bash` 工具；一个非流式请求。
+     - 请求体、URL、鉴权头名与值模板由 `andromeda-provider-shapes plan` 生成：它读内置 `providers.toml` 与 `providers-live.toml`，key 不经过它。
+     - key 只经 `curl --config -` 的标准输入传给 curl，不进命令行参数，也不留在环境里（读出后立即 `unset PROVIDER_KEY`）。
+     - key 含双引号、反斜杠、空白、`&` 等字符时直接拒绝：它要放进 curl 配置的引号内，`&` 在 bash 5.2 的替换里有特殊含义。
+     - 非 2xx 只记状态码，从不打印响应体。上游可能回显鉴权头，例如模拟上游的 `upstream_auth_echo`。
+     - 流式响应里必须出现对 `bash` 的调用，并且以该族完整结束的标记收尾：Anthropic 的 `message_stop`、OpenAI 的 `data: [DONE]`、Gemini 的 `finishReason`。
+     - 2xx 的应答里只要出现 `error` 类事件（OpenRouter 式的 `{"error":…}` 正文、流内错误事件）就失败：`error` 是已登记的事件类型，不算漂移，所以单独检查。
+     - 两份原始响应放在 `umask 077` 的临时目录里，`andromeda-provider-shapes compare` 只从中取字段路径，与 `shapes/<族>.json` 比对，退出时整个目录删除。
+  2. **经 Andromeda**（给了 `--image` 才跑）：`andromeda_start`，然后 `keys add <p> --stdin` 录入 key，随后清掉变量，再用 `lisa_turn` 跑一轮。审计 `model.request` 的断言等 `lisa_turn` 可用后在 T17-8 补上。这一段不调用 `andromeda_collect`：日志与审计里有对话内容，而报告目录会被上传。
+     现状（T17-9 评审后）：先检查三个前提，任何一项不满足就跳过，不启动容器、不录入 key：
+     - 镜像里的 CLI 有 `keys add`：`docker run --rm --network none --entrypoint /usr/bin/andromeda <镜像> keys add --help`，只跑参数解析（T10-5）。只有 clap 的退出 2
+       且输出含 `unrecognized subcommand` 算“还没有”；其他非零退出（拉取失败 125、二进制坏了 126/127/139、`keys` 的别的用法错误）都算失败（`reason = keys-probe-<码>`）；
+     - `tests/lib/lisa.sh` 定义了 `lisa_turn_ready` 且返回 0（T11 与真正的 `lisa_turn` 一起定义它）；
+     - 下面的出网例外 `andromeda_live_egress` 已经实现。
+     跳过用 #164 的 `report_skip`（`reason = pending`，`missing` 列出缺的项），另写一条 `::warning`，脚本退出 0。不再用 `lisa_turn` 的退出码 2 表示“未实现”：
+     它与 clap 的用法错误相同。前提满足后 `lisa_turn` 失败一律算失败。没有 key 时同样是 `report_skip`（`reason = not_configured`）加一条 `::notice`；
+     workflow 在没有 key 时根本不跑脚本，一条记录也不写。记录里的 gate 是注册表里的 `G-D1/live`（可用 `ANDROMEDA_GATE` 覆盖）。
+     **现在跳过不会让任务失败**（T17-9 复审后订正）：`live` 任务直接跑脚本，不经 `run.sh`，脚本在跳过时退出 0，所以即使把 `G-D1/live` 设为 `enforced = true`，
+     全是 pending 的每周运行仍是绿的。把这一部分改为强制执行的那个改动必须同时让跳过使任务失败：要么脚本在 `enforced` 时像 `run.sh` 那样以 3 退出，
+     要么 `live` 任务改经 `run.sh` 运行。
+     **隔离网络的唯一例外**（用户授权的决定，2026-12-06）：验收容器只接在 `--internal` 网络上（上文 §4.3）；providers-live 的第二段是唯一的、有文档的例外，
+     只在 `providers-live.yml` 的 `live` 任务里，永远不进验收 gate（`acceptance.yml`）。被测容器仍接在 `--internal` 的测试网络上；另起一个中继，同时接在该网络与一个有出口的网络上，
+     只把 TCP 443 转发到这次运行的服务商 API 主机（在 runner 上按注册表解析，`providers.toml` 的 `base_url` 主机），并在被测容器里把该主机名指向中继；
+     其他主机既解析不到、也到不了。TLS 仍是被测网关与服务商之间端到端的，中继看不到内容。中继（`andromeda_live_egress <容器> <镜像> <服务商>`）随第一次能真正跑通的第二段实现；
+     在那之前第二段因上面的前提而跳过。实现中继的那个改动必须同时带上（00 §8：每条“永不”都要有防护与对抗测试）：
+     - `andromeda_live_egress` 只在 `GITHUB_WORKFLOW_REF` 指向 `providers-live.yml` 且 `GITHUB_JOB` 是 `live` 时运行，否则拒绝并失败；
+     - `check_gates_registry.py` 拒绝任何调用中继、却挂在别的 workflow 或任务上的 gate 部分；
+     - 中继核对 TLS ClientHello 的 SNI 等于服务商的主机名（服务商在共享 CDN 前端时，固定 IP 不足以限定租户）；
+     - 两条防护各有一条对抗测试。
+     前提检查之前先 source `container.sh`（中继最可能放在那里），探测加 `--pull never`，永远不联系镜像仓库。
+- **漂移判定**：
+  - 真实响应里有、记录里没有的路径（`extra`），或者记录里没有的事件类型（`unknown_kinds`），算漂移：写一条 `::warning`，摘要里标 `shapes drift`，任务本身不失败，由人更新 `shapes/` 与渲染器。
+  - 记录里有、这次没看到的路径（`missing`）只作参考：记录是所有场景渲染结果的并集，一次运行覆盖不全。
+  - 请求失败、非 2xx、没有工具调用、流没有正常结束、应答里有 `error`（对象，或 OpenAI 兼容服务商有时给的字符串）、配置了 key 却没配模型，则任务失败。
+- **`providers-live.toml`**：除 `anthropic` 外的模型都留空，配置该服务商 key 的同一个改动里填上。OpenAI 兼容服务商可用 `max_tokens_field` 改上限字段名，OpenAI 本身是 `max_completion_tokens`，待有 key 时核实。
+- **用模拟上游自测**：`tests/mock-upstream/tests/providers_live.rs` 随 `cargo test` 运行，用的是真脚本、真 curl 与真 TLS。
+  - 用 `--connect-to` 把三个协议族的主机指到进程内的模拟上游，并信任其测试 CA。
+  - 场景用 `g_d1_stream_and_tool` 与 `smoke`。
+  - 断言：
+    - 零漂移；
+    - 每个请求都按协议族自己的鉴权头带上 key，没有别的凭据；
+    - key 不出现在输出与任何留下的文件里；
+    - 错误 key 得到 401 时失败，且不回显；
+    - 异常字符的 key 在发请求前被拒；
+    - 没有 key 时报“未配置”；
+    - 有 key 没模型时失败。
+  - 缺 bash、curl 或 python3 时跳过。macOS 自带的 bash 3.2 也能跑这个脚本。
 
 #### 4.8.5 `release.yml`
 

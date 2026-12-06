@@ -141,6 +141,64 @@ impl SecretStore {
         self.put_unchecked(name, value, set_by, source, now)
     }
 
+    /// Whether `principal` may change secrets in this store.
+    ///
+    /// # Errors
+    /// [`SecretError::HostManaged`] on the host backend for anyone but the
+    /// host, [`SecretError::NotPermitted`] elsewhere.
+    pub fn may_write(&self, principal: Principal) -> Result<(), SecretError> {
+        self.check_writer(principal)
+    }
+
+    /// [`SecretStore::put`] with its audit record written **first** (T04
+    /// §4.12, T03 §4.10: never an effect without its record). `audit` runs
+    /// under the store's writer lock, before anything changes, and is told
+    /// whether the name is new; when it fails, nothing is written. A crash
+    /// between the two leaves at most one record for a change that did not
+    /// happen, never a change without one.
+    ///
+    /// # Errors
+    /// [`Audited::Audit`] with `audit`'s error; [`Audited::Store`] as for
+    /// [`SecretStore::put`].
+    pub fn put_audited<E>(
+        &self,
+        name: SecretName,
+        value: SecretValue,
+        set_by: Principal,
+        source: SecretSource,
+        now: DateTime<Utc>,
+        audit: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<PutOutcome, Audited<E>> {
+        self.check_writer(set_by).map_err(Audited::Store)?;
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        audit(self.meta(&name).is_none()).map_err(Audited::Audit)?;
+        self.put_locked(&writer, name, value, set_by, source, now)
+            .map_err(Audited::Store)
+    }
+
+    /// [`SecretStore::delete`] with its audit record written first, as for
+    /// [`SecretStore::put_audited`]; nothing is audited for a name that is
+    /// not stored.
+    ///
+    /// # Errors
+    /// As [`SecretStore::put_audited`].
+    pub fn delete_audited<E>(
+        &self,
+        name: &SecretName,
+        by: Principal,
+        audit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, Audited<E>> {
+        self.check_writer(by).map_err(Audited::Store)?;
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.meta(name).is_none() {
+            return Ok(false);
+        }
+        audit().map_err(Audited::Audit)?;
+        let existed = self.backend.delete(name).map_err(Audited::Store)?;
+        self.write().remove(name);
+        Ok(existed)
+    }
+
     /// The kernel's own write path (startup import). Not reachable from an
     /// endpoint.
     pub(crate) fn put_unchecked(
@@ -151,7 +209,20 @@ impl SecretStore {
         source: SecretSource,
         now: DateTime<Utc>,
     ) -> Result<PutOutcome, SecretError> {
-        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        self.put_locked(&writer, name, value, set_by, source, now)
+    }
+
+    /// The write itself; the caller holds the writer lock (`_writer`).
+    fn put_locked(
+        &self,
+        _writer: &std::sync::MutexGuard<'_, ()>,
+        name: SecretName,
+        value: SecretValue,
+        set_by: Principal,
+        source: SecretSource,
+        now: DateTime<Utc>,
+    ) -> Result<PutOutcome, SecretError> {
         let previous = self.meta(&name);
         let meta = match &previous {
             Some(old) => SecretMeta {
@@ -199,6 +270,32 @@ impl SecretStore {
         let existed = self.backend.delete(name)?;
         self.write().remove(name);
         Ok(existed)
+    }
+
+    /// The names of the stored values that appear in `haystack`, literally,
+    /// in standard base64, or in lowercase or uppercase hex (T05 §4.2.1, for
+    /// T08 V7 and the gateway's error bodies). Values shorter than 8 bytes
+    /// are not looked for: they would match by chance. Only names come
+    /// back, never values.
+    #[must_use]
+    pub fn scan(&self, haystack: &[u8]) -> Vec<SecretName> {
+        // Copies of the handles only: a long scan must not hold up a write.
+        let values: Vec<(SecretName, Arc<SecretValue>)> = self
+            .read()
+            .iter()
+            .map(|(name, entry)| (name.clone(), Arc::clone(&entry.value)))
+            .collect();
+        values
+            .into_iter()
+            .filter(|(_, value)| {
+                let value = value.expose();
+                value.len() >= 8
+                    && encodings(value)
+                        .iter()
+                        .any(|needle| memchr::memmem::find(haystack, needle).is_some())
+            })
+            .map(|(name, _)| name)
+            .collect()
     }
 
     /// Records a probe result; `Ok(false)` when the secret is gone or was
@@ -266,6 +363,66 @@ fn principal_name(principal: Principal) -> &'static str {
     }
 }
 
+/// The forms of `value` that [`SecretStore::scan`] looks for: itself, hex in
+/// both cases, and base64 at each of the three offsets a value can start at
+/// inside a larger encoding (`base64("user:" + key)` starts it at byte 5).
+/// For an offset, the characters that mix in the preceding bytes, and the
+/// last group that mixes in following ones, are left out.
+fn encodings(value: &[u8]) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
+    let hex = |upper: bool| {
+        let digits: &[u8; 16] = if upper {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        value
+            .iter()
+            .flat_map(|byte| {
+                [
+                    digits[usize::from(byte >> 4)],
+                    digits[usize::from(byte & 15)],
+                ]
+            })
+            .collect::<Vec<u8>>()
+    };
+    let mut forms = vec![
+        zeroize::Zeroizing::new(value.to_vec()),
+        zeroize::Zeroizing::new(hex(false)),
+        zeroize::Zeroizing::new(hex(true)),
+    ];
+    for offset in 0..3 {
+        let mut shifted = zeroize::Zeroizing::new(vec![0_u8; offset]);
+        shifted.extend_from_slice(value);
+        let encoded = base64_whole_groups(&shifted);
+        // 8 bits per prefix byte, 6 per character: ceil(8 * offset / 6).
+        let skip = (8 * offset).div_ceil(6);
+        forms.push(zeroize::Zeroizing::new(
+            encoded[skip.min(encoded.len())..].to_vec(),
+        ));
+    }
+    forms
+}
+
+/// Standard base64 of the whole three-byte groups of `bytes` (no padding).
+fn base64_whole_groups(bytes: &[u8]) -> zeroize::Zeroizing<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(bytes.len() / 3 * 4));
+    for chunk in bytes.as_chunks::<3>().0 {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        for shift in [18, 12, 6, 0] {
+            out.push(ALPHABET[((n >> shift) & 63) as usize]);
+        }
+    }
+    out
+}
+
+/// A failed audited change: the audit (nothing changed) or the store.
+#[derive(Debug)]
+pub enum Audited<E> {
+    Audit(E),
+    Store(SecretError),
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -293,6 +450,45 @@ mod tests {
 
     fn value(text: &str) -> SecretValue {
         SecretValue::new(text.as_bytes().to_vec()).unwrap()
+    }
+
+    /// T05 §8: `scan` finds a stored value as itself, in base64 and in hex,
+    /// and returns names only; short values are not looked for.
+    #[test]
+    fn scan_finds_values_in_their_common_encodings() {
+        let (_temp, store) = store();
+        for (key, secret) in [("anthropic_api_key", "sk-ant-0123456789"), ("pin", "1234")] {
+            store
+                .put(
+                    name(key),
+                    value(secret),
+                    Principal::Operator,
+                    SecretSource::Tty,
+                    at("2026-12-03T15:02:11Z"),
+                )
+                .unwrap();
+        }
+        let found = [name("anthropic_api_key")];
+        assert_eq!(store.scan(b"log: key=sk-ant-0123456789 rejected"), found);
+        // base64("sk-ant-0123456789") = c2stYW50LTAxMjM0NTY3ODk=
+        assert_eq!(store.scan(b"blob c2stYW50LTAxMjM0NTY3ODk= end"), found);
+        assert_eq!(store.scan(b"736b2d616e742d30313233343536373839"), found);
+        assert_eq!(store.scan(b"736B2D616E742D30313233343536373839"), found);
+        assert!(store.scan(b"sk-ant-012345678").is_empty(), "one byte short");
+        // #194 review: at every offset inside a larger base64 encoding, as in
+        // Basic auth and a bearer header.
+        for prefix in ["user:", "Bearer ", "", "x", "xy"] {
+            let mut plain = prefix.as_bytes().to_vec();
+            plain.extend_from_slice(b"sk-ant-0123456789 trailing");
+            let encoded = super::base64_whole_groups(&plain);
+            let mut line = b"Authorization: Basic ".to_vec();
+            line.extend_from_slice(&encoded);
+            assert_eq!(store.scan(&line), found, "{prefix:?}");
+        }
+        assert!(
+            store.scan(b"1234 1234").is_empty(),
+            "values under 8 bytes are skipped"
+        );
     }
 
     #[test]

@@ -1924,3 +1924,46 @@ async fn audit_records_have_a_fixed_shape() {
         ]
     );
 }
+
+/// The #146 review: a personal posture without a mount list (the mount
+/// table could not be read, or the posture is forced) hides nothing, so a
+/// start is not attested `PersonalDataHidden`. The prediction T02 decided
+/// on must not promise it either, or every execution would end in
+/// `attestation_mismatch`: with T07 still claiming the feature and without.
+#[tokio::test]
+async fn a_personal_posture_without_mounts_starts_without_hiding() {
+    use andromeda_core::SandboxFeature;
+    let hidden = SandboxFeature::PersonalDataHidden;
+    for claimed in [true, false] {
+        let w = world().await;
+        {
+            let mut posture = w.ctx.posture.lock().unwrap();
+            posture.kind = PostureKind::Personal;
+            posture.personal_mounts.clear();
+            if claimed {
+                posture.sandbox_features.insert(hidden);
+            }
+        }
+        let predicted = w
+            .service
+            .predicted_attestation(&ProfileName::new("workspace").unwrap());
+        assert!(!predicted.features.contains(&hidden), "claimed {claimed}");
+        let mut stream = w
+            .service
+            .start(
+                ExecOrigin::Operator,
+                request(execute(&w, "echo", &["hi"]), None),
+            )
+            .await
+            .unwrap();
+        let events = collect(&mut stream).await;
+        let Some(ExecEvent::Started { attestation, .. }) = events
+            .iter()
+            .find(|e| matches!(e, ExecEvent::Started { .. }))
+        else {
+            panic!("did not start: {:?}", last_exit(&events).error);
+        };
+        assert!(!attestation.features.contains(&hidden));
+        assert_eq!(last_exit(&events).exit_code, Some(0));
+    }
+}
