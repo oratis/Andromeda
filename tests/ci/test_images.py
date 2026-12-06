@@ -684,8 +684,6 @@ class SbomTests(unittest.TestCase):
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
 #   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
 #       goes wrong (it answers its T10-6 report otherwise)
-#   FAKE_AUDIT_ROUTE=absent  andromedad does not serve /v2/audit yet: the audit
-#       commands exit 7 (404)
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
@@ -879,9 +877,6 @@ if command == "exec":
         say('{"current":1,"good":1,"pinned":[]}\n')
     if cmd == ["andromeda", "audit", "verify"]:
         say()
-    if cmd[:3] == ["andromeda", "--json", "audit"] and env("FAKE_AUDIT_ROUTE") == "absent":
-        sys.stderr.write("error: andromedad does not serve this yet (404 not_found)\n")
-        sys.exit(7)
     if cmd[:4] == ["andromeda", "--json", "audit", "query"]:
         say(json.dumps([{"kind": "daemon.stopping", "seq": n} for n in range(stops)]) + "\n")
     if cmd == ["andromeda", "--json", "doctor"]:
@@ -1157,20 +1152,6 @@ class ScriptTests(unittest.TestCase):
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_PENDING reason=T07-10:posture-not-served$")
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
-
-    def test_audit_checks_wait_for_the_audit_route(self):
-        """The CLI has the audit commands (#261, #281) before andromedad serves
-        GET /v2/audit (#268): both audit checks are pending, never failed, and
-        neither command is run against the missing route but the probe."""
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1",
-                                 FAKE_AUDIT_ROUTE="absent", **self.complete)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_AUDIT_VERIFY_PENDING reason=T03:no-audit-route$")
-        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_STOP_AUDIT_PENDING reason=T03:no-audit-route$")
-        self.assertIn("pending=AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT", result.stdout)
-        calls = self.calls()
-        self.assertFalse([c for c in calls if c.endswith("andromeda audit verify")], calls)
-        self.assertFalse([c for c in calls if "audit query --kind" in c], calls)
 
     def test_boot_failures_name_the_item(self):
         both = [
