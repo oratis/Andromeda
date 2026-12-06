@@ -21,7 +21,7 @@ use super::spec::{
     StatusFailure, StatusLine, spec_paths,
 };
 use crate::proto::{
-    Applied, AppliedLandlock, AppliedRlimits, LandlockStatus, SpawnId, SpawnRequest,
+    Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId, SpawnRequest,
 };
 
 /// A step that failed before `execve`.
@@ -108,15 +108,15 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // P2: own session and process group; no controlling terminal.
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
 
-    // P3: join the cgroup before any child can be forked. `applied.cgroup`
-    // is evidence for the posture, so it is true only when the kernel
-    // confirms the membership and the limits are the requested ones.
+    // P3: join the cgroup before any child can be forked. A spawn the
+    // helper placed in a cgroup is limited, measured and killed through it
+    // and has no RLIMIT_NPROC, so a failed join is fatal whether or not the
+    // request requires a cgroup: outside its leaf it would run unlimited
+    // and unkillable (#142 review). `applied.cgroup` is evidence for the
+    // posture (`CgroupLimits`), so it is true only when the kernel confirms
+    // the membership and both limits are numbers.
     let cgroup = match &resolved.cgroup_dir {
-        Some(dir) => match join_cgroup(dir, request) {
-            Ok(()) => true,
-            Err(failure) if request.require.cgroup => return Err(failure),
-            Err(_) => false,
-        },
+        Some(dir) => join_cgroup(dir, request)?,
         None if request.require.cgroup => {
             return Err(Failure::new(
                 "cgroup",
@@ -146,29 +146,25 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     rustix::thread::set_no_new_privs(true)
         .map_err(|e| Failure::errno("no_new_privs", "PR_SET_NO_NEW_PRIVS", e))?;
 
-    // Step 6: Landlock (T06-4). Until it exists, a requirement fails closed.
-    if request.require.landlock {
-        return Err(Failure::new(
-            "landlock",
-            "Landlock is required but this build cannot apply it",
-        ));
-    }
-    let landlock = AppliedLandlock {
-        status: LandlockStatus::NotEnforced,
-        abi: None,
-        rules: 0,
-        net: false,
-        scopes: Vec::new(),
-        skipped: Vec::new(),
-    };
+    // Step 6: Landlock. Hidden paths are carved out by name, so each must
+    // name a real object, reached without symlinks, as the target.
+    let hidden_found = super::landlock::hidden_paths_resolve(&request.hidden_paths);
+    let landlock = apply_landlock(&spec)?;
+    let hidden_ok = request.hidden_paths.is_empty()
+        || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
 
-    // Step 7: seccomp (T06-5). Same rule.
-    if request.require.seccomp {
-        return Err(Failure::new(
-            "seccomp",
-            "seccomp is required but this build cannot apply it",
-        ));
-    }
+    // Step 7: seccomp, after Landlock so that a filter refusing the
+    // landlock calls could never undo the ruleset. Required → must install.
+    let seccomp = if request.require.seccomp {
+        super::seccomp::apply(resolved.egress_tier)
+            .map_err(|message| Failure::new("seccomp", message))?;
+        Some(AppliedSeccomp {
+            policy: super::seccomp::STANDARD.to_owned(),
+            inet: resolved.egress_tier,
+        })
+    } else {
+        None
+    };
 
     // Step 8: working directory, and the target's umask: the workspace is
     // shared through its group, so group members keep access (T11 §4.6).
@@ -206,10 +202,9 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         no_new_privs: true,
         rlimits,
         landlock,
-        seccomp: None,
+        seccomp,
         cgroup,
-        // Nothing can be hidden without Landlock.
-        hidden_ok: request.hidden_paths.is_empty(),
+        hidden_ok,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -233,8 +228,10 @@ fn own_cgroup() -> Option<std::path::PathBuf> {
 
 /// P3: write this PID into `dir/cgroup.procs` without ever creating the
 /// file, confirm through `/proc/self/cgroup`, and check that `memory.max`
-/// and `pids.max` hold the requested limits (`max` when none).
-fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
+/// and `pids.max` hold what the helper writes for the request (memory
+/// rounded down to pages as the kernel stores it, `max` when none; the
+/// default `pids.max` when none). Returns whether both are limits.
+fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<bool, Failure> {
     let procs = dir.join("cgroup.procs");
     let shown = procs.display().to_string();
     let fd = rustix::fs::open(
@@ -252,12 +249,9 @@ fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
             format!("/proc/self/cgroup does not show {}", dir.display()),
         ));
     }
-    let limits = &request.limits;
-    for (knob, want) in [
-        ("memory.max", limits.memory_bytes.map(|m| m.to_string())),
-        ("pids.max", limits.max_processes.map(|p| p.to_string())),
-    ] {
-        let want = want.unwrap_or_else(|| "max".to_owned());
+    let (memory, pids) = crate::spawner::cgroup::leaf_limits(request);
+    let limited = memory != "max" && pids != "max";
+    for (knob, want) in [("memory.max", memory), ("pids.max", pids)] {
         let have = std::fs::read_to_string(dir.join(knob)).unwrap_or_default();
         if have.trim() != want {
             return Err(Failure::new(
@@ -266,7 +260,7 @@ fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
             ));
         }
     }
-    Ok(())
+    Ok(limited)
 }
 
 /// P4: write `max(requested, current)` to `/proc/self/oom_score_adj`.
@@ -278,6 +272,52 @@ fn raise_oom_score(requested: i32) -> Result<(), Failure> {
         .unwrap_or(i32::MIN);
     std::fs::write(PATH, requested.max(current).to_string())
         .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
+}
+
+/// Step 6: applied only when required, and then it must be fully
+/// enforced: a partial ruleset is not a filesystem boundary.
+fn apply_landlock(spec: &SpawnSpec) -> Result<AppliedLandlock, Failure> {
+    let request = &spec.request;
+    if !request.require.landlock {
+        return Ok(AppliedLandlock {
+            status: LandlockStatus::NotEnforced,
+            abi: None,
+            rules: 0,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+    let plan =
+        spec.resolved.landlock.as_ref().ok_or_else(|| {
+            Failure::new("landlock", "Landlock is required but the spec has no plan")
+        })?;
+    required_landlock(super::landlock::apply(
+        plan,
+        &request.hidden_paths,
+        &request.write_roots,
+    ))
+}
+
+/// A required Landlock counts only when fully enforced. `apply` reports
+/// `not_enforced` when the kernel has no Landlock (`probe_abi() == None`);
+/// that, a partial ruleset and a ruleset error all fail closed with 125.
+fn required_landlock(outcome: super::landlock::Outcome) -> Result<AppliedLandlock, Failure> {
+    match outcome {
+        super::landlock::Outcome::Applied(applied)
+            if applied.status == LandlockStatus::FullyEnforced =>
+        {
+            Ok(applied)
+        }
+        super::landlock::Outcome::Applied(applied) => Err(Failure::new(
+            "landlock",
+            format!(
+                "Landlock is required but the ruleset is {:?}",
+                applied.status
+            ),
+        )),
+        super::landlock::Outcome::Failed(message) => Err(Failure::new("landlock", message)),
+    }
 }
 
 fn drop_identity(resolved: &Resolved) -> Result<(), Failure> {
@@ -505,4 +545,91 @@ fn apply_rlimits(spec: &SpawnSpec) -> Result<AppliedRlimits, Failure> {
         nproc,
         address_space,
     })
+}
+
+/// `andromeda-sandbox killall <uid> <gid>` (T06 §4.12.8 step ③): become
+/// `uid`, then send `SIGKILL` to every process that identity may signal,
+/// three times 50 ms apart. That reaches processes that left their process
+/// group and cgroup, which nothing else can name.
+pub fn killall(uid: u32, gid: u32) -> ExitCode {
+    let resolved = Resolved {
+        uid,
+        gid,
+        groups: Vec::new(),
+        cgroup_dir: None,
+        rlimits: super::spec::ResolvedRlimits {
+            nofile: 64,
+            nproc: None,
+            address_space: None,
+        },
+        oom_score_adj: 1000,
+        egress_tier: crate::proto::InetRule::Allow,
+        landlock: None,
+    };
+    if uid == 0 || gid == 0 {
+        eprintln!("andromeda-sandbox killall: refusing to act as root");
+        return ExitCode::from(EXIT_LAUNCH_FAILED);
+    }
+    if let Err(failure) = require_single_thread().and_then(|()| drop_identity(&resolved)) {
+        eprintln!(
+            "andromeda-sandbox killall: {}: {}",
+            failure.step, failure.message
+        );
+        return ExitCode::from(EXIT_LAUNCH_FAILED);
+    }
+    for round in 0..3 {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // kill(-1, SIGKILL): rustix sends to `-pid`, and -1 means "every
+        // process this identity may signal, except the caller".
+        if let Some(all) = rustix::process::Pid::from_raw(1) {
+            let _ = rustix::process::kill_process_group(all, rustix::process::Signal::KILL);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::landlock::Outcome;
+
+    fn landlock(status: LandlockStatus) -> AppliedLandlock {
+        AppliedLandlock {
+            status,
+            abi: Some(4),
+            rules: 3,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    /// The ruleset of `build` cannot come out partial on its own (rights
+    /// follow the probed ABI and the object type), so the mapping is
+    /// checked here; `not_enforced` is what `apply` returns without
+    /// Landlock (the end-to-end case is
+    /// `a_required_landlock_on_a_kernel_without_it_fails_closed`).
+    #[test]
+    fn a_required_landlock_that_is_not_fully_enforced_exits_125() {
+        for status in [
+            LandlockStatus::PartiallyEnforced,
+            LandlockStatus::NotEnforced,
+        ] {
+            let Err(failure) = required_landlock(Outcome::Applied(landlock(status))) else {
+                panic!("{status:?} accepted");
+            };
+            assert_eq!(failure.step, "landlock");
+            assert_eq!(failure.exit, EXIT_LAUNCH_FAILED);
+            assert_eq!(EXIT_LAUNCH_FAILED, 125);
+        }
+        let Err(failure) = required_landlock(Outcome::Failed("ruleset".into())) else {
+            panic!("a ruleset error accepted");
+        };
+        assert_eq!((failure.step, failure.exit), ("landlock", 125));
+        assert!(
+            required_landlock(Outcome::Applied(landlock(LandlockStatus::FullyEnforced))).is_ok()
+        );
+    }
 }

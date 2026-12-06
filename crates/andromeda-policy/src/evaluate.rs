@@ -428,32 +428,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn deny_host_hit(&self, host: &str, port: Option<u16>) -> Option<&'a str> {
-        let host = normalize_host(host);
-        let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
-        self.rules.deny_host.iter().find_map(|rule| {
-            // A request without an explicit port may reach a listed port.
-            let port_hit = rule
-                .ports
-                .as_ref()
-                .is_none_or(|ports| port.is_none_or(|p| ports.contains(&p)));
-            let host_hit = rule.hosts.iter().any(|h| {
-                let listed = normalize_host(h);
-                if crate::hosts::host_is_or_is_subdomain_of(&host, &listed) {
-                    return true;
-                }
-                let Some(ip) = ip else { return false };
-                match listed.parse::<IpAddr>().map(|l| l.to_canonical()) {
-                    // Every spelling of the same address, and the whole
-                    // loopback range plus the unspecified address for a
-                    // listed loopback address (they all reach local listeners).
-                    Ok(l) => {
-                        l == ip || (l.is_loopback() && (ip.is_loopback() || ip.is_unspecified()))
-                    }
-                    Err(_) => listed == "localhost" && (ip.is_loopback() || ip.is_unspecified()),
-                }
-            });
-            (port_hit && host_hit).then_some(rule.id.as_str())
-        })
+        deny_host_hit(self.rules, host, port)
     }
 
     fn exec_rule_hit(&self, program: &str, args: &[String]) -> Option<(&'a str, ExecEffect)> {
@@ -633,7 +608,10 @@ impl<'a> Evaluator<'a> {
             backend: "broker".into(),
         };
         Some(match action {
-            Action::Reason => return None,
+            // A change is applied by the capability store; no agent process
+            // runs it, so there is no executor isolation to require. (Treating
+            // it as brokered refused every L1 change: brokered never meets L1.)
+            Action::Reason | Action::HarnessChange { .. } => return None,
             Action::Inspect { .. }
             | Action::ReadFile { .. }
             | Action::WriteFile { .. }
@@ -651,7 +629,7 @@ impl<'a> Evaluator<'a> {
             Action::PackageChange { .. } | Action::SystemChange { .. } => {
                 brokered(self.ctx.brokers.privileged_executor)
             }
-            Action::HarnessChange { .. } | Action::ExternalCall { .. } => brokered(true),
+            Action::ExternalCall { .. } => brokered(true),
         })
     }
 
@@ -899,17 +877,33 @@ impl<'a> Evaluator<'a> {
                 "the session has read untrusted content",
             );
         }
-        if let Action::HarnessChange { content_digest, .. } = action {
-            // Only the stored change content may be approved (T02 §4.10, §4.12).
-            if self
-                .ctx
-                .change
-                .is_none_or(|c| c.content_digest != content_digest.as_str())
-            {
-                out.hit(
+        if let Action::HarnessChange {
+            change,
+            content_digest,
+            classification,
+        } = action
+        {
+            // The change is the one T08 stored, with T08's classification:
+            // never what the request claims (T02 §4.10, §4.12). The risk,
+            // grant coverage and taint floor above read the request's
+            // classification, so a mismatch must deny.
+            match self.ctx.change {
+                Some(c)
+                    if c.id == *change
+                        && c.content_digest == content_digest.as_str()
+                        && c.classification == classification =>
+                {
+                    if c.base_generation != self.ctx.generation {
+                        out.hit(
+                            ReasonCode::GenerationConflict,
+                            "the change was proposed on another generation",
+                        );
+                    }
+                }
+                _ => out.hit(
                     ReasonCode::ClassificationMismatch,
-                    "the change digest does not match the stored change",
-                );
+                    "the change does not match the stored change and its classification",
+                ),
             }
             need = ConfirmationPolicy::Always;
         }
@@ -1011,7 +1005,39 @@ fn dimension_name(dimension: andromeda_core::BudgetDimension) -> String {
 }
 
 /// ASCII lower case without one trailing dot; IP literals in canonical form.
-fn normalize_host(host: &str) -> String {
+/// The first `deny_host` rule (Ring 0 or Ring 1) that `host` hits on
+/// `port`. A request without an explicit port may reach a listed port.
+pub(crate) fn deny_host_hit<'r>(
+    rules: &'r Compiled,
+    host: &str,
+    port: Option<u16>,
+) -> Option<&'r str> {
+    let host = normalize_host(host);
+    let ip = host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    rules.deny_host.iter().find_map(|rule| {
+        let port_hit = rule
+            .ports
+            .as_ref()
+            .is_none_or(|ports| port.is_none_or(|p| ports.contains(&p)));
+        let host_hit = rule.hosts.iter().any(|h| {
+            let listed = normalize_host(h);
+            if crate::hosts::host_is_or_is_subdomain_of(&host, &listed) {
+                return true;
+            }
+            let Some(ip) = ip else { return false };
+            match listed.parse::<IpAddr>().map(|l| l.to_canonical()) {
+                // Every spelling of the same address, and the whole
+                // loopback range plus the unspecified address for a
+                // listed loopback address (they all reach local listeners).
+                Ok(l) => l == ip || (l.is_loopback() && (ip.is_loopback() || ip.is_unspecified())),
+                Err(_) => listed == "localhost" && (ip.is_loopback() || ip.is_unspecified()),
+            }
+        });
+        (port_hit && host_hit).then_some(rule.id.as_str())
+    })
+}
+
+pub(crate) fn normalize_host(host: &str) -> String {
     let bare = host.strip_suffix('.').unwrap_or(host);
     match bare.parse::<IpAddr>() {
         Ok(ip) => ip.to_canonical().to_string(),
@@ -1041,7 +1067,12 @@ fn remaining(cap: Option<u64>, used: u64) -> Option<u64> {
 }
 
 impl Evaluator<'_> {
-    fn constraints(&self, action: &Action, chosen: &[&Grant]) -> Option<ExecConstraints> {
+    fn constraints(
+        &self,
+        action: &Action,
+        chosen: &[&Grant],
+        approved: bool,
+    ) -> Option<ExecConstraints> {
         let Action::Execute {
             network,
             write_roots,
@@ -1064,7 +1095,12 @@ impl Evaluator<'_> {
                 Resource::Exec { network, .. } => Some(*network),
                 _ => None,
             })
-            .unwrap_or(NetworkNeed::None);
+            // Approved once without an exec grant: the person saw the requested network.
+            .unwrap_or(if approved {
+                *network
+            } else {
+                NetworkNeed::None
+            });
         let posture_cap = match self.ctx.posture.kind {
             PostureKind::Disposable => ceiling.exec_max_network.disposable,
             PostureKind::Personal => ceiling.exec_max_network.personal,
@@ -1265,28 +1301,85 @@ fn compose(
                 reason_codes: codes,
             };
             let digest = approval_digest(&subject);
+            // Step 10: an approval only ever turns this Ask into an Allow, and only
+            // for exactly what was approved: the same digest, recomputed now.
+            match ctx.approval {
+                Some(a) if a.digest == digest => match a.status {
+                    ApprovalStatus::Approved => {
+                        verdict.effect = Effect::Allow;
+                        verdict.reasons =
+                            vec![ReasonCode::Approved.reason(format!("approved as {}", a.id))];
+                        allow(ev, request, outcomes, true, &mut verdict);
+                        return verdict;
+                    }
+                    ApprovalStatus::Denied => {
+                        return deny_by(
+                            verdict,
+                            ReasonCode::ApprovalDenied,
+                            "a person denied this call",
+                        );
+                    }
+                    ApprovalStatus::Expired
+                    | ApprovalStatus::Cancelled
+                    | ApprovalStatus::Consumed => {
+                        return deny_by(
+                            verdict,
+                            ReasonCode::ApprovalExpired,
+                            "the approval expired, was cancelled or was already used",
+                        );
+                    }
+                    ApprovalStatus::Pending => verdict
+                        .reasons
+                        .push(ReasonCode::ApprovalPending.reason("waiting for a person to decide")),
+                },
+                Some(_) => verdict.reasons.push(
+                    ReasonCode::ApprovalStale.reason("the call changed since it was approved"),
+                ),
+                None => {}
+            }
             verdict.approval = Some((subject, digest));
         }
-        Effect::Allow => {
-            for (action, outcome) in request.actions.iter().zip(outcomes) {
-                let usage = charge_of(action);
-                verdict.charges.push(Charge {
-                    grant: None,
-                    usage: usage.clone(),
-                });
-                for g in &outcome.chosen {
-                    verdict.charges.push(Charge {
-                        grant: Some(g.id),
-                        usage: usage.clone(),
-                    });
-                }
-                if verdict.constraints.is_none() {
-                    verdict.constraints = ev.constraints(action, &outcome.chosen);
-                }
-            }
-        }
+        Effect::Allow => allow(ev, request, outcomes, false, &mut verdict),
     }
     verdict
+}
+
+fn deny_by(mut verdict: Verdict, code: ReasonCode, message: &str) -> Verdict {
+    verdict.effect = Effect::Deny;
+    verdict.reasons = vec![code.reason(message)];
+    verdict
+}
+
+/// Charges, constraints and, after an approval, the grants now confirmed for this session.
+fn allow(
+    ev: &Evaluator<'_>,
+    request: &CallRequest,
+    outcomes: &[Outcome<'_>],
+    approved: bool,
+    verdict: &mut Verdict,
+) {
+    for (action, outcome) in request.actions.iter().zip(outcomes) {
+        let usage = charge_of(action);
+        verdict.charges.push(Charge {
+            grant: None,
+            usage: usage.clone(),
+        });
+        for g in &outcome.chosen {
+            verdict.charges.push(Charge {
+                grant: Some(g.id),
+                usage: usage.clone(),
+            });
+            if approved
+                && outcome.need == Some(ConfirmationPolicy::OncePerSession)
+                && !verdict.newly_confirmed.contains(&g.id)
+            {
+                verdict.newly_confirmed.push(g.id);
+            }
+        }
+        if verdict.constraints.is_none() {
+            verdict.constraints = ev.constraints(action, &outcome.chosen, approved);
+        }
+    }
 }
 
 /// Fixed call ID of the model-call fast path. Model calls never ask, so the

@@ -68,6 +68,7 @@ idle_evict_seconds = 600
 retain_closed_days = 7
 retain_closed_max_bytes = 536870912
 call_approval_ttl_seconds = 900
+subagent_idle_close_seconds = 900
 
 [audit]
 segment_max_bytes = 67108864

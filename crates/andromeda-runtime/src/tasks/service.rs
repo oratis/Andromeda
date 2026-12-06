@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::admission::{AdmissionError, CapabilityAdmission};
-use crate::store::TaskListing;
+use super::admission::{AdmissionError, CapabilityAdmission};
+use super::store::TaskListing;
 use crate::{FileTaskStore, StoreError};
 
 /// Upper bound on the number of actions accepted in a single plan.
@@ -338,6 +338,18 @@ impl TaskService {
             store,
             policy,
             admission,
+        }
+    }
+
+    /// The same service with the v1 policy derived from compiled rules
+    /// (T03 §4.6, T02 §4.6 `to_v1_policy_set`). T04 calls this at start and
+    /// again on every generation activation; the clone is cheap and shares
+    /// the store.
+    #[must_use]
+    pub fn with_rules(&self, rules: &andromeda_policy::RuleSet) -> Self {
+        Self {
+            policy: PolicyEngine::new(rules.to_v1_policy_set()),
+            ..self.clone()
         }
     }
 
