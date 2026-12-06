@@ -355,6 +355,11 @@ pub struct SessionState {
 签发顺序：T04 签好子信封（子授权 ID 由此确定）→ `allocate_if` 在账本锁内检查父方此刻仍够、把全部划拨一起计入，并在一个同步事务里落盘，写不进去就全部撤回 → 写子会话日志。
 崩溃落在后两步之间时，划拨对应的子会话不存在。启动时（`recover()` 之后）对 `allocations()` 里子会话已不打开的每条划拨补写 `settle`（`by` = `reconciled`）：
 子会话已关闭的按其实际用量，从未建成的按 0，日志损坏的按划拨量（不退回，宁可多计）。`recover()` 不碰划拨。
+对账从最深的子会话开始：先结算其子会话本身不是任何剩余划拨之出借方的划拨，再处理它们的父会话，所以孙会话的退款先回到子会话，子会话的实际用量里不再含孙会话的整笔划拨。
+同一规则也用于级联关闭（§4.8）。
+
+结算一笔划拨时，`exceeded_reservation` 只比较划拨里不为 0 的维度：父会话不限额的维度不被划拨（为 0），子会话在那里的花费不是超支。
+重签沿用原划拨、不写新的 `allocate`（T02 §4.5），换了 ID 的授权在结算时按 `usage_carry` 映射（T03-8）。
 
 `aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶，外加折叠点上仍未结算的预留表；
 快照只由上一份快照与被折叠的记录本身构建，与内存状态无关，所以在后面的文件里才结算的预留重放时照样找得到。会话与授权的合计不进快照（见下）。
@@ -554,7 +559,7 @@ pub enum SessionError {
 ```
 
 错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_closed" | "parent_unknown"`）；422 `posture_violation`（无模板）；
-429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，或子代理深度超过 `ceiling.subagent_depth`）。
+429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，子代理深度超过 `ceiling.subagent_depth`，或父会话剩下的预算不够划拨，`dimension = "parent_budget"`，§4.5）。
 
 #### `GET /v2/sessions/{id}?calls=<n>`（harness 仅自己创建的；operator、host 全部）
 
@@ -703,6 +708,8 @@ LISA 钩子            T04 api            SessionService                    T02 
    记入 `usage_carry`。否则一次自动生效的 Ring 2 变更就能触发重签、清零按授权计的预算。
 3. 追加 `resigned`（同步），写 `session.resigned`。
 4. `issue` 返回 `NoTemplate`（如姿态变为 `personal` 而该来源没有模板）→ 以 `resign_failed` 关闭会话，本次判定为 `Deny envelope_stale`。
+5. **子代理的预算与划拨**（Q14 (b)，T02 §4.5）：子代理重签时新信封的会话预算与各复制授权的预算取原信封的值，不取 `envelope_spec` 重新算出的划拨量；
+   不写新的 `allocate`，也不结算原划拨。子会话或父会话的授权换了新 ID 时，划拨结算按 `usage_carry` 把原 ID 映射到新 ID（子侧取用量、父侧记退款）。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 
@@ -859,8 +866,8 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-4 | 写者线程：通道、组提交、持久性等级、失败态与探测、故障注入点 | T03-3 | M1 | 4 人日 |
 | T03-5 | 审计：分段、轮转、`head.json`、校验与隔离、锚点与清理、查询索引 | T03-4 | M1 | 4 人日 |
 | T03-6 | 会话存储：六种记录、折叠、检查点、`open/`↔`closed/`、恢复、缓存与逐出 | T03-4、T01-6 | M1 | 5 人日 |
-| T03-7 | `SessionService`：create/get/authorize/outcome/taint/close、幂等重放、三个 trait、污点向上传播 | T03-6、T02-5、T02-7 | M1 | 5 人日 |
-| T03-8 | 信封重签、用量迁移、过期与清理（`maintain`） | T03-7、T02-3 | M1 | 2 人日 |
+| T03-7 | `SessionService`：create/get/authorize/outcome/taint/close、幂等重放、三个 trait、污点向上传播；Track C 回退会话的要求 (a) 按 `client_ref` 只建一个子会话只划拨一次、(c) 闲置关闭并退款、(e) 父会话剩余不够划拨时 429 `parent_budget` | T03-6、T02-5、T02-7 | M1 | 5 人日 |
+| T03-8 | 信封重签、用量迁移（含子代理沿用原划拨、按 `usage_carry` 映射划拨的授权 ID，§4.9.3 第 5 步）、过期与清理（`maintain`，含 Track C 回退会话的闲置关闭） | T03-7、T02-3 | M1 | 2 人日 |
 | T03-9 | 用量账本：预留与结算、恢复、聚合、`model_call`、`exec_started`、`UsageTicket` | T03-4、T01-5 | M1 | 3 人日 |
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |
