@@ -2999,6 +2999,11 @@ fn apt_channel_installs_from_debian_through_the_proxy() {
         eprintln!("skipped: jq is already installed here");
         return;
     }
+    // Removes the helper's library and state under /opt again.
+    let _fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
     let helper = start_apt_helper(&accounts);
     let (proxy, table, id) = debian_proxy();
     let first = run_apt_plan(
