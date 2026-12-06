@@ -2792,3 +2792,367 @@ async fn a_web_session_lost_at_startup_or_at_load_leaves_its_reference_tainted()
     assert!(shown.get("predecessor").is_some() && shown.get("successor").is_some());
     k.stop().await;
 }
+
+// --- T03-10: the wire of the six session endpoints -----------------------
+
+fn keys(v: &serde_json::Value) -> BTreeSet<String> {
+    v.as_object().unwrap().keys().cloned().collect()
+}
+
+fn key_set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// T03 §4.8: every response body of the six session endpoints, from a
+/// real run: the exact field set and every value that does not come from
+/// the policy (the envelope and budget are compared with the view's own).
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one golden per endpoint reads better in one place
+async fn the_session_endpoints_answer_in_their_golden_shapes() {
+    use andromeda_runtime::sessions::wire::{CloseResponse, SessionResponse};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // POST /v2/sessions
+    let created = k
+        .svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: Some("lisa:sess_g".into()),
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    let body = serde_json::to_value(SessionResponse::from(&created.view)).unwrap();
+    assert_eq!(keys(&body), key_set(&["session"]));
+    let shown = &body["session"];
+    let view = full(&created.view);
+    let id = view.id;
+    assert_eq!(
+        keys(shown),
+        key_set(&[
+            "id",
+            "state",
+            "created_by",
+            "origin",
+            "parent",
+            "children",
+            "client_ref",
+            "predecessor",
+            "successor",
+            "mode",
+            "created_at",
+            "expires_at",
+            "closed",
+            "envelope_current",
+            "envelope",
+            "taint",
+            "usage",
+            "budget",
+            "calls_total",
+            "recent_calls",
+        ])
+    );
+    let zero = json!({"uses":0,"requests":0,"tokens_in":0,"tokens_out":0,"cost_usd_micros":0,
+                      "wall_seconds":0,"cpu_seconds":0,"egress_bytes":0});
+    for (key, want) in [
+        ("id", json!(id)),
+        ("state", json!("open")),
+        ("created_by", json!("harness")),
+        ("origin", json!({"origin":"interactive"})),
+        ("parent", json!(null)),
+        ("children", json!([])),
+        ("client_ref", json!("lisa:sess_g")),
+        ("predecessor", json!(null)),
+        ("successor", json!(null)),
+        ("created_at", json!("2026-12-03T01:00:00Z")),
+        ("closed", json!(null)),
+        ("envelope_current", json!(true)),
+        ("taint", json!({"sources":[],"dropped":0})),
+        ("usage", zero),
+        ("calls_total", json!(0)),
+        ("recent_calls", json!([])),
+        ("envelope", serde_json::to_value(&view.envelope).unwrap()),
+        ("budget", serde_json::to_value(&view.budget).unwrap()),
+        ("expires_at", serde_json::to_value(view.expires_at).unwrap()),
+        ("mode", serde_json::to_value(view.mode).unwrap()),
+    ] {
+        assert_eq!(shown[key], want, "{key}");
+    }
+    // POST /v2/sessions/{id}/taint
+    let ack = k
+        .svc
+        .taint(
+            Principal::Harness,
+            id,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let tainted = serde_json::to_value(&ack).unwrap();
+    assert_eq!(
+        tainted,
+        json!({"session":id,"tainted":true,"sources":1,"dropped":0,"propagated_to":[],
+               "audit_seq":ack.audit_seq})
+    );
+    // POST /v2/sessions/{id}/authorize: the T01 `Decision`.
+    let call = CallId::new();
+    let decision = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let dec = serde_json::to_value(&decision).unwrap();
+    assert_eq!(
+        keys(&dec),
+        key_set(&[
+            "call",
+            "effect",
+            "risk",
+            "reasons",
+            "approval",
+            "constraints",
+            "audit_seq"
+        ])
+    );
+    assert_eq!(dec["call"], json!(call));
+    // POST /v2/sessions/{id}/outcomes
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&ack).unwrap(),
+        json!({"call":call,"recorded":true,"authorized":decision.effect == Effect::Allow,
+               "audit_seq":ack.audit_seq})
+    );
+    // GET /v2/sessions/{id}?calls=1: one recent call.
+    let got = k.svc.get(Principal::Harness, id, 1).await.unwrap();
+    let got_body = serde_json::to_value(SessionResponse::from(&got)).unwrap();
+    let recent = &got_body["session"]["recent_calls"];
+    assert_eq!(recent.as_array().unwrap().len(), 1);
+    assert_eq!(
+        keys(&recent[0]),
+        key_set(&[
+            "call",
+            "at",
+            "tool",
+            "effect",
+            "risk",
+            "approval",
+            "audit_seq",
+            "outcome"
+        ])
+    );
+    assert_eq!(recent[0]["call"], json!(call));
+    assert_eq!(recent[0]["at"], json!("2026-12-03T01:00:00Z"));
+    assert_eq!(recent[0]["tool"], json!("bash"));
+    assert_eq!(recent[0]["outcome"], json!("succeeded"));
+    assert_eq!(got_body["session"]["calls_total"], json!(1));
+    // POST /v2/sessions/{id}/close, twice (idempotent: no audit_seq).
+    for again in [false, true] {
+        let ack = k
+            .svc
+            .close(Principal::Harness, id, Some("done".into()), now())
+            .await
+            .unwrap();
+        let closing = serde_json::to_value(CloseResponse::from(ack.clone())).unwrap();
+        assert_eq!(
+            closing,
+            json!({"session":id,"state":"closed","closed_at":"2026-12-03T01:00:00Z",
+                   "closed_by":"harness","reason":"harness","cascade":[],
+                   "audit_seq":if again { json!(null) } else { json!(ack.audit_seq.unwrap()) }})
+        );
+    }
+    let closed = k.svc.get(Principal::Operator, id, 20).await.unwrap();
+    let closed_body = serde_json::to_value(SessionResponse::from(&closed)).unwrap();
+    assert_eq!(closed_body["session"]["state"], json!("closed"));
+    assert_eq!(
+        closed_body["session"]["closed"],
+        json!({"reason":"harness","by":"harness","at":"2026-12-03T01:00:00Z","message":"done",
+               "cascade":[]})
+    );
+    k.stop().await;
+}
+
+/// T03 §4.8: request bodies reject unknown fields (and the kernel's own
+/// fields, such as a taint source's `at`); `calls` is clamped.
+#[test]
+fn the_session_requests_parse_strictly() {
+    use andromeda_runtime::sessions::wire::{
+        CloseBody, CreateBody, OutcomeBody, SessionQuery, TaintBody,
+    };
+    let c: CreateBody = serde_json::from_value(json!({"origin":{"origin":"interactive"},
+        "requested_mode":"auto","client_ref":"lisa:sess_8f2a"}))
+    .unwrap();
+    assert_eq!(c.client_ref.as_deref(), Some("lisa:sess_8f2a"));
+    let c: CreateBody = serde_json::from_value(json!({"origin":{"origin":"interactive"}})).unwrap();
+    assert_eq!((c.requested_mode, c.client_ref), (None, None));
+    assert!(
+        serde_json::from_value::<CreateBody>(json!({"origin":{"origin":"interactive"},
+        "budget":{}}))
+        .is_err()
+    );
+    let t = json!({"sources":[{"kind":"web","reference":"https://example.com/post/1"}]});
+    assert_eq!(
+        serde_json::from_value::<TaintBody>(t)
+            .unwrap()
+            .sources
+            .len(),
+        1
+    );
+    assert!(
+        serde_json::from_value::<TaintBody>(json!({"sources":[{"kind":"web",
+        "reference":"x","at":"2026-12-03T01:00:00Z"}]}))
+        .is_err()
+    );
+    let o = json!({"call":CallId::new(),"status":"succeeded","started_at":"2026-12-03T15:21:07Z",
+        "finished_at":"2026-12-03T15:21:39Z","exec":"5be1","exit_code":0,"output_bytes":5120,
+        "output_digest":"9f86","error":null,
+        "evidence":[{"kind":"test_report","summary":"212 passed","attributes":{"runner":"cargo"}}]});
+    let parsed: OutcomeBody = serde_json::from_value(o.clone()).unwrap();
+    assert_eq!(parsed.evidence.len(), 1);
+    let mut extra = o;
+    extra["authorized"] = json!(true);
+    assert!(serde_json::from_value::<OutcomeBody>(extra).is_err());
+    assert_eq!(
+        serde_json::from_value::<CloseBody>(json!({})).unwrap(),
+        CloseBody::default()
+    );
+    assert!(serde_json::from_value::<CloseBody>(json!({"reason":"x"})).is_err());
+    for (calls, want) in [(None, 20), (Some(0), 0), (Some(5), 5), (Some(10_000), 200)] {
+        assert_eq!(SessionQuery { calls }.calls(), want);
+    }
+    assert!(serde_json::from_value::<SessionQuery>(json!({"events":3})).is_err());
+}
+
+/// T03 §4.7.3: every service error's status, code and details.
+#[test]
+#[allow(clippy::too_many_lines)] // the §4.7.3 table, one row per error
+fn session_errors_map_to_their_wire_codes() {
+    use andromeda_runtime::sessions::wire::WireError;
+    let sid = SessionId::new();
+    let call = CallId::new();
+    let cases: Vec<(SessionError, u16, &str, serde_json::Value)> = vec![
+        (
+            SessionError::BadRequest("x".into()),
+            400,
+            "bad_request",
+            json!(null),
+        ),
+        (SessionError::Forbidden, 403, "forbidden", json!(null)),
+        (
+            SessionError::NotFound(sid),
+            404,
+            "not_found",
+            json!({"reason":"session"}),
+        ),
+        (
+            SessionError::CallNotFound(call),
+            404,
+            "not_found",
+            json!({"reason":"call"}),
+        ),
+        (
+            SessionError::ParentUnavailable(sid),
+            404,
+            "not_found",
+            json!({"reason":"parent_unavailable"}),
+        ),
+        (
+            SessionError::CallConflict(call),
+            409,
+            "already_exists",
+            json!({"reason":"call_conflict"}),
+        ),
+        (
+            SessionError::OutcomeConflict(call),
+            409,
+            "already_exists",
+            json!({"reason":"outcome_conflict"}),
+        ),
+        (
+            SessionError::ClientRefInUse("r".into()),
+            409,
+            "already_exists",
+            json!({"reason":"client_ref_in_use"}),
+        ),
+        (
+            SessionError::NoTemplate,
+            422,
+            "posture_violation",
+            json!(null),
+        ),
+        (
+            SessionError::OverBudget(sid),
+            429,
+            "budget_exhausted",
+            json!({"dimension":"session"}),
+        ),
+        (
+            SessionError::ParentBudget(sid),
+            429,
+            "budget_exhausted",
+            json!({"dimension":"parent_budget"}),
+        ),
+        (
+            SessionError::TooManySessions(64),
+            429,
+            "limit_exceeded",
+            json!({"dimension":"sessions","limit":64}),
+        ),
+        (
+            SessionError::TooDeep,
+            429,
+            "limit_exceeded",
+            json!({"dimension":"subagent_depth"}),
+        ),
+        (
+            SessionError::Approval("down".into()),
+            503,
+            "storage_unavailable",
+            json!({"reason":"approval_broker"}),
+        ),
+        (
+            SessionError::Store(andromeda_runtime::sessions::StoreError::Writer(
+                andromeda_runtime::WriterError::Stopped,
+            )),
+            503,
+            "storage_unavailable",
+            json!({"reason":"writer"}),
+        ),
+        (
+            SessionError::Issue("secret detail".into()),
+            500,
+            "internal_error",
+            json!(null),
+        ),
+    ];
+    for (error, status, code, details) in cases {
+        let w = WireError::from(&error);
+        assert_eq!((w.status, w.code), (status, code), "{error}");
+        let body = w.body();
+        assert_eq!(body["error"], json!(code));
+        assert_eq!(
+            body.get("details").cloned().unwrap_or(json!(null)),
+            details,
+            "{error}"
+        );
+        assert!(!body["message"].as_str().unwrap().contains("secret detail"));
+    }
+}

@@ -705,14 +705,24 @@ pub enum SessionError {
 |---|---|---|
 | `BadRequest`、反序列化失败、未知字段、非法 ID | 400 | `bad_request` |
 | `Forbidden`（主体对、但资源不属于它） | 403 | `forbidden` |
-| `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`（`details.reason` 区分） |
-| `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
+| `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`，`details.reason` 为 `session`、`call`、`parent_unavailable` |
+| `CallConflict`、`OutcomeConflict` | 409 | `already_exists`，`details.reason` 为 `call_conflict`、`outcome_conflict` |
 | `ClientRefInUse`（同一 `client_ref` 的打开会话 `origin` 或模式不同） | 409 | `already_exists`（`details.reason = "client_ref_in_use"`） |
-| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`（确认事项写不进去时调用不能放行，按存储不可用处理） |
+| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`，`details.reason = "approval_broker"`（确认事项写不进去时调用不能放行，按存储不可用处理） |
 | `OverBudget`（预留容不下上界） | 429 | `budget_exhausted`，`details.dimension = "session"`（放不下的也可能是所计授权的预算；`model_call` 在策略已看到预算用完时返回 `Denied`，T05 两种都按预算用完处理） |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
-| `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
-| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
+| `TooManySessions`、`TooDeep` | 429 | `limit_exceeded`（00 §4.4 已为数量上限登记），`details = {"dimension":"sessions","limit":64}` 或 `{"dimension":"subagent_depth"}` |
+| `ParentBudget` | 429 | `budget_exhausted`，`details.dimension = "parent_budget"` |
+| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12），`details.reason` 为 `writer`、`session_log`、`ledger`、`audit` |
+| `Issue`（签发器内部错误） | 500 | `internal_error`，文案固定，不带签发器的原文 |
+
+**现状（T03-10 第一部分）**：[`sessions/wire.rs`](../../../crates/andromeda-runtime/src/sessions/wire.rs) 给出六个会话端点的请求类型（`CreateBody`、`SessionQuery`、`OutcomeBody`、`TaintBody`、
+`CloseBody`，全部拒绝未知字段；污点来源没有 `at` 字段，送来即未知字段）、响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化。
+与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，§10 的专用码已有）；父会话不可用只有一个原因
+`parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。golden 在 `tests/session_service.rs`：
+`the_session_endpoints_answer_in_their_golden_shapes`（真实运行下六个端点响应体的字段集合与值）、`the_session_requests_parse_strictly`、`session_errors_map_to_their_wire_codes`。
+两个审计端点（`GET /v2/audit` 的全部过滤参数、长轮询，`POST /v2/audit/export`）的 DTO 随 T03-10 第二部分与 T03-11。
 
 #### 4.7.4 离线接口（T10）
 
@@ -771,14 +781,15 @@ pub enum SessionError {
  "calls_total":0,"recent_calls":[]}}
 ```
 
-错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_closed" | "parent_unknown"`）；422 `posture_violation`（无模板）；
+错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_unavailable"`，已关闭与不存在不区分，§4.7.3）；422 `posture_violation`（无模板）；
 409 `already_exists`（`client_ref` 被另一种会话占用）；429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，子代理深度超过 `ceiling.subagent_depth`，或父会话剩下的预算不够划拨，`dimension = "parent_budget"`，§4.5）。
 
 #### `GET /v2/sessions/{id}?calls=<n>`（harness 仅自己创建的；operator、host 全部）
 
 响应 200，形状同上；`calls` 默认 20、上限 200（与 v0.1 `?events=` 同一思路：超出钳制，`calls_total` 给出真实总数）。`recent_calls` 的元素：
 `{"call":"…","at":"…","tool":"bash","effect":"allow","risk":"l2_strong_isolation","approval":null,"audit_seq":48236,"outcome":"succeeded"}`。
-`closed` 非空时为 `{"at":"…","by":"harness","reason":"harness","message":"…"}`。错误：400（`calls` 不是整数、未知参数）；404。
+`closed` 非空时为 `{"at":"…","by":"harness","reason":"harness","message":"…","cascade":[…]}`。按损坏关闭的会话为 `{"session":{"id":"…","state":"corrupt"}}`。
+错误：400（`calls` 不是整数、未知参数）；404。
 
 #### `POST /v2/sessions/{id}/authorize`（harness）
 
@@ -830,7 +841,7 @@ pub enum SessionError {
 请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
 每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
-`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`。错误：404。
+`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。错误：404。
 
 #### `GET /v2/audit`（operator、host、harness 仅自己的会话、viewer 脱敏）
 
