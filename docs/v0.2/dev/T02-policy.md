@@ -421,7 +421,7 @@ evaluate(rules, env, req, ctx):
 | `ModelCall` | 模型网关 | `ctx.brokers.gateway` 为真时合成 `level = Brokered`，否则 `None` |
 | `NetworkRequest` | 受控出网 | `egress_control` 为 `Enforced` 或 `Cooperative` 时合成 `Brokered`；`None` 时不满足 |
 | `PackageChange`、`SystemChange` | 执行器的特权通道 | `ctx.brokers.privileged_executor` 为真时合成 `Brokered` |
-| `HarnessChange` | 能力仓 | 恒为 `Brokered` |
+| `HarnessChange` | 能力仓（由内核应用，没有 agent 进程执行它） | 不检查；变更本身由下面的“变更核对”约束 |
 | `ExternalCall` | 确认代理（第 9 步必然询问） | 恒为 `Brokered` |
 
 两条性质由算法直接保证，并各有属性测试：**批准只能把 Ask 变成 Allow，不能把 Deny 变成 Allow**；**拒绝规则在授权匹配之前，任何授权都盖不过它**。
@@ -449,11 +449,12 @@ evaluate(rules, env, req, ctx):
 - **执行主体**：`Execute` 与 `ParseUntrustedContent` 都在执行器里以 `tool` 身份运行，`principals = ["tool"]` 的拒绝根对二者都生效。
 - **拒绝主机的等价写法**：IP 一律规范化（IPv4 映射的 IPv6 还原为 IPv4）；列出的是回环地址或 `localhost` 时，整个回环段与未指定地址（`0.0.0.0`、`::`）都算命中。macOS 上 `exec_rule` 的程序名不区分大小写。
 - **没有出网控制时**（`egress_control = none`），网络为 `allowlist`、`full` 的 `Execute` 判 `posture_violation`：白名单根本无法施加。
-- **变更摘要**：`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`（T08 存储里的内容），请求里的 `content_digest` 与它不一致或没有 `ctx.change` 时判 `classification_mismatch`。
+- **变更核对**：请求里的 `change`、`content_digest` 与 `classification` 必须与 `ctx.change`（T08 存储里的变更与 T08 算出的分类）逐项相同，否则（或没有 `ctx.change`）判 `classification_mismatch`；
+  `ctx.change.base_generation` 不是当前代际时判 `generation_conflict`。风险、授权覆盖与污点下限都读请求里的分类，所以这里不一致就必须拒绝：harness 不能把存着的 Ring 1 变更报成 Ring 2
+  换来一个范围很窄的确认（`a_self_reported_ring_is_never_trusted`）。`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`。
 - **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
 - `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
-- 尚未实现、由后续工作项补上：`ctx.approval` 的批准复核（T02-7，目前 Ask 恒为 Ask）；
-  `HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
+- 尚未实现、由后续工作项补上：`HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
 
 ### 4.8 原因码注册表
 
@@ -631,6 +632,20 @@ pub struct ApprovalSubject {
   “仅此一次”不追加任何授权，批准本身就是这一次的授权；“本会话”则在这次放行落盘后把 `offered_grants` 签成 `source = Approval` 的授权追加进信封。
   范围不进摘要（它由批准人选择，不由请求方决定），资源本身在摘要里。
 
+**现状（T02-7）**：复核在 `evaluate` 第 10 步（[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `compose`）。摘要先按本次请求与上下文算出，只在本会是 `Ask` 时才看 `ctx.approval`：
+摘要相等时 `Approved` → `Allow`（原因 `approved`），`Denied` → `approval_denied`，`Expired`、`Cancelled`、`Consumed` → `approval_expired`，`Pending` → 保持 `Ask` 并加 `approval_pending`；
+摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
+经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
+“仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束；没有执行授权可记，只记会话用量与覆盖默认可写根的文件授权。
+[`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定两组规范化字节与摘要（其一含中文参数、控制字符、显式环境变量、限额、非空 `change_digest` 与污点），与 Python 独立核对。
+自行重算摘要的实现（CLI、console、审批设备，F04 §3.2、§5.3）须写成 `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`：
+`serde_json` 原样输出非 ASCII 字符，Python 默认的 `ensure_ascii=True` 会把它转义成 `\uXXXX`，算出的摘要就不同（结果是批准失败，不是绕过）。
+对抗用例覆盖批准后改参数、改工作目录、加动作、改入参摘要、换调用 ID、加污点、所需授权集变化（移动文件的目标变为已覆盖）、信封重签（新 ID、新代际、新姿态摘要）、
+批准后替换变更内容（主体里的 `change_digest` 取存储值）；批准匹配的摘要后由摘要之外的因素（会话预算耗尽、新增执行拒绝规则）判为拒绝；获批的执行仍受姿态的网络上限约束。
+另：本 PR 修了 T02-5 的一个缺陷——`HarnessChange` 由能力存储应用、没有 agent 进程执行它，原先却按“经代理通道”套用隔离检查，而代理通道永远满足不了 L1，
+所以 Ring 2 的普通变更（§4.10 第 9 行，风险 L1）一律被判 `posture_violation` 拒绝；现在变更不做该检查（`a_plain_ring2_change_is_not_refused_for_isolation`）。
+§4.10 的判定表随 T02-10 实现，在那之前每个变更都按 `always` 询问。
+
 ### 4.13 LISA Warden 映射与共用测试
 
 [02 §6.3](../02-target-architecture.md) 的表落成下面的映射。Warden 的十一个类别名来自调研（**待核实**：未在 LISA 代码里逐项核对，由 T11-对接验证确认）。
@@ -701,6 +716,11 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
   本模块的结论都是“声明层面”的：harness 进程内完成的动作内核无法强制（T01 §4.8），强制点在 T05、T06 与文件权限。
 - **平台差异**：路径前缀比较在 macOS、Windows 上按分量 ASCII 大小写不敏感（沿用现有实现），其余平台敏感。内置规则文件按平台各发一份
   （FreeBSD 的系统路径、Android 的应用私有目录），schema 相同。Android 单 UID 下 `principals = ["tool"]` 的拒绝根对 harness 同样生效不了强制，只保留判定。
+
+**现状（T02-14，Linux）**：Linux 的内置规则文件随源码在 [`builtin/`](../../../crates/andromeda-policy/builtin)，安装到 `Paths::builtin_policy()` 与 `Paths::defaults_policy()`（由打包放置，T12）；
+FreeBSD 与 Android 的两份属 M4，不在 v0.2.0 范围内。`RuleSet::to_v1_policy_set()` 给出 `/v1/tasks` 的 v1 策略：v1 默认拒绝根 ∪ 全部 `deny_path` 根（已代入变量与别名）∪ 全部 `deny_host` 主机。
+v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒绝得更多：只拒写的根也拒读，只拒部分端口的主机全端口拒绝，`.后缀` 连域名本身也拒；IPv6 字面量同时以裸形式与方括号形式列出
+（v1 带端口的目标写成方括号形式；不带方括号、带冒号的目标随 T02-13 按不可归一化拒绝）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
 
 ## 5. 配置项
 
@@ -778,7 +798,10 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
    子信封的会话预算取父模板预算。决定后由 T03 实现记账，再放开这条拒绝。
 9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
-11. **harness 自己的出网跳过个人姿态的逐会话确认。** `generation_egress_hosts` 不看模板的 `egress_confirmation`：个人会话的信封对 `@egress` 要求 `once_per_session`，
+11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
+12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
+13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
+14. **harness 自己的出网跳过个人姿态的逐会话确认。** `generation_egress_hosts` 不看模板的 `egress_confirmation`：个人会话的信封对 `@egress` 要求 `once_per_session`，
    但 LISA 经代理的流量（`harness-*` 凭据）按当前代际 `[[egress]]` 逐次判定，不经这次确认。这与 T06 §4.9.3 的表格一致，属于 T02/T06 层面的设计问题，待定：
    个人姿态下 `harness-*` 列表是否只取 `confirmation = never` 且模板未要求确认的条目。
 

@@ -348,7 +348,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
 
-实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的顶层 `home`、`runtime_dir` 与 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地；在此之前能力报告的 `backend` 为 `linux-uid`，`selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、Landlock、seccomp、出网过滤均报告为不可用，与启动器实际能施加的一致。
+实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。`home` 与 `runtime_dir` 和 `andromedad` 一样只从 `[paths]` 读（T04 §4.2，`[paths]` 的形状与 `PathsConfig` 相同）；写在顶层时助手直接拒绝，不会被当作其他段的键忽略，否则两个进程会对布局各执一词。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地；在此之前能力报告的 `backend` 为 `linux-uid`，`selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、Landlock、seccomp、出网过滤均报告为不可用，与启动器实际能施加的一致。
 
 #### 4.4.2 能力集
 

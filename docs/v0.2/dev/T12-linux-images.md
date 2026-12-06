@@ -99,6 +99,11 @@ images/linux/
 
 仓库根加 `.dockerignore`，排除 `target/`、`output/`、`images/out/`、`.git/`、`docs/`。
 
+**现状（T12-2）**：[`.dockerignore`](../../../.dockerignore) 写成白名单，只放进 Containerfile 读取的路径（工作区清单与 `rust-toolchain.toml`、`crates/`、
+`integrations/lisa/`、`tests/mock-upstream/`、`tests/tools/`、`tests/footprint/budgets.toml`、`images/linux/`、`LICENSE`），再排除任何层级的 `target/`、`node_modules/`。
+上面列出的目录因此都不进上下文，本地的 `.claude/` 工作树也不会。BuildKit 优先读 Containerfile 旁边的 `Containerfile.dockerignore`，
+T12-1 留下的那份（内容为 `**`，当时 `measure-lisa` 不读上下文）会让根目录的文件失效，已删除。
+
 ### 4.2 Containerfile（注释草图）
 
 分层按变化频率排列：`os-cli`、`os-gui`（apt 包、账户、Node、LISA，每周随快照变化）不含任何 Andromeda 文件；
@@ -133,33 +138,43 @@ FROM docker.io/library/debian:trixie-slim@sha256:<64hex> AS debian-base
 ARG DEBIAN_SNAPSHOT
 SHELL ["/bin/bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c"]
 ENV LANG=C.UTF-8
-COPY images/linux/scripts/apt-sources.sh /usr/local/sbin/andromeda-apt-sources
+COPY --chmod=0755 images/linux/scripts/apt-sources.sh /usr/local/sbin/andromeda-apt-sources
 # 构建期 apt 指向 snapshot.debian.org（http 即可，完整性由 Release 签名保证；快照的 Release
 # 已过 Valid-Until，所以关闭该检查）。最终阶段换回滚动源。
 RUN andromeda-apt-sources snapshot "${DEBIAN_SNAPSHOT}"
 
-FROM docker.io/library/rust:<RUST_VERSION>-trixie@sha256:<64hex> AS rust-builder
+FROM docker.io/library/rust:1.100.1-trixie@sha256:<64hex> AS rust-builder
+ARG TARGETARCH
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    cargo install --locked cargo-auditable@0.7.8      # 在拷源码之前，代码改动不使它重装
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
+COPY integrations/lisa ./integrations/lisa          # workspace 成员（andromeda-lisa），且 CLI include_str! 其中的文件
 COPY tests/mock-upstream ./tests/mock-upstream   # workspace 成员必须存在才能解析（T17）
 COPY tests/tools ./tests/tools
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,sharing=locked \
-    cargo install --locked cargo-auditable@<固定版本> \
- && cargo auditable build --release --locked \
-      --bin andromeda --bin andromedad --bin andromeda-init --bin andromeda-sandbox \
- && install -D -m 0755 -t /out/usr/bin target/release/andromeda target/release/andromedad \
-      target/release/andromeda-init target/release/andromeda-sandbox
+# 基础镜像只带 rust-toolchain.toml 指定的那个工具链；先断言二者一致，再用 RUSTUP_TOOLCHAIN 固定它，
+# 免得 rustup 为文件里列的 clippy、rustfmt 组件联网下载。andromeda-init 在 workspace 里有这个二进制时才构建（T04-7）。
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=andromeda-target-${TARGETARCH},target=/src/target,sharing=locked \
+    channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) \
+ && test "$channel" = "$RUST_VERSION" && export RUSTUP_TOOLCHAIN="$channel" \
+ && bins=(andromeda andromedad andromeda-sandbox) \
+ && metadata=$(cargo metadata --no-deps --format-version 1 --locked) \
+ && if grep -q '"kind":\["bin"\],"crate_types":\["bin"\],"name":"andromeda-init"' <<<"$metadata"; then \
+      bins+=(andromeda-init); fi \
+ && cargo auditable build --release --locked "${bins[@]/#/--bin=}" \
+ && install -d -m 0755 /out \
+ && for bin in "${bins[@]}"; do install -m 0755 "target/release/$bin" /out/; done   # 平铺，即 stage-andromeda.sh 的 --stage
 
 FROM debian-base AS node
 ARG NODE_VERSION NODE_SHA256_AMD64 NODE_SHA256_ARM64 TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils git
-COPY images/linux/scripts/fetch-node.sh /tmp/
-# 只信任 lock 里固定的校验和；不在构建时信任在线的 SHASUMS256.txt
-RUN /tmp/fetch-node.sh "${NODE_VERSION}" "${TARGETARCH}" \
-      "${NODE_SHA256_AMD64}" "${NODE_SHA256_ARM64}" /opt/node \
- && test "$(/opt/node/bin/node --version)" = "v${NODE_VERSION}"
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils git \
+ && rm -rf /var/lib/apt/lists/*
+# 只信任 lock 里固定的校验和；不在构建时信任在线的 SHASUMS256.txt。只在构建时用的脚本经绑定挂载读入，不留层
+RUN --mount=type=bind,source=images/linux/scripts/fetch-node.sh,target=/tmp/fetch-node.sh \
+    sh /tmp/fetch-node.sh "${NODE_VERSION}" "${TARGETARCH}" \
+      "${NODE_SHA256_AMD64}" "${NODE_SHA256_ARM64}" /opt/node   # 内含 node --version 校验
 
 FROM node AS lisa-build                     # T11 §4.2.1 的构建阶段；G-E1 检查的内容由 T11-2 提供
 ARG LISA_REPO LISA_TAG LISA_COMMIT
@@ -268,12 +283,28 @@ RUN systemctl enable andromeda-state-setup.service andromeda-prepare.service wor
 FROM os-gui AS vm-gui
 # 与 vm-cli 相同，只是 COPY --from=payload-gui；另外 usermod -aG video,input agent（T13 §4.4，DRM 后端）
 
-FROM os-cli AS measure-lisa
+# M0 测量用的最小基座（T12-1）：只有 ca-certificates、lisa 账户、Node 与 LISA。不基于 os-cli，
+# 让 budgets.toml 里的 M0 校准值在 os-cli 加包之后仍可比
+FROM debian-base AS measure-base
+FROM measure-base AS measure-lisa
 USER lisa
-ENV LISA_HOME=/tmp/lisa-home
-ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
+ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production
+ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   # 与 T11 §4.2.2 的参数一致
 ```
+
+**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa-build`、`lisa`、
+`measure-base`、`measure-lisa`、`os-cli`、`payload-cli`、`cli`。与上面草图的出入：
+
+- 不写 `# syntax=` 指令：它会让 BuildKit 拉取一个未按 digest 固定的前端镜像；所用的 `RUN --mount`、`COPY --chmod` 内置前端都支持。
+- [`apt-sources.sh`](../../../images/linux/scripts/apt-sources.sh) 两种模式都写基础镜像自带的 deb822 文件 `debian.sources`，套件同为
+  `trixie`、`trixie-updates`、`trixie-security`：快照模式对应 `snapshot.debian.org/archive/debian/<时间>` 与 `archive/debian-security/<时间>`，
+  并写 `Acquire::Retries "3"`（§4.14）；滚动模式还原为 `deb.debian.org/debian` 与 `deb.debian.org/debian-security`（Debian 默认值，即 security 源的 CDN 名）。
+- `rust-builder`：`cargo-auditable` 在拷源码之前安装（0.7.8），代码改动不会使它重装；按上面草图拷入 `integrations/lisa`；
+  二进制平铺在 `/out/`，由 `payload-cli` 交给 `stage-andromeda.sh --stage`。
+- [`fetch-node.sh`](../../../images/linux/scripts/fetch-node.sh) 解包时用 `--no-same-owner` 并去掉组与其他用户的写权限：官方 tarball 记录的是构建机的 UID，
+  在本镜像里 UID 1000 是 `agent`，原样保留会让 `agent` 能改写 root 与 `lisa` 运行的 Node。
+- `measure-lisa` 基于 `measure-base`（即 T12-1 的最小 `os-cli`，内容未变），不基于完整的 `os-cli`，理由见草图注释。
 
 `/usr/bin/lisa`（`config/lisa.sh`）供操作员使用 LISA 自己的终端（02 §9.2），不依赖 `PATH`；以谁的身份、用哪个 `LISA_HOME` 运行由 T11 规定：
 
@@ -407,6 +438,14 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
 `build.sh` 负责：从 `cargo metadata` 取 `ANDROMEDA_VERSION`；`GIT_SHA`；`SOURCE_DATE_EPOCH` 取最后一次提交时间；运行 `read-lock.py`
 取得 Node 与 LISA 的七个参数；计算 `BUILD_ID`；调用 `docker buildx build --platform linux/<arch> --build-arg …`；`push-digest`
 时打印推送后的 digest。合并：`docker buildx imagetools create -t ghcr.io/oratis/andromeda:<tag>-cli <amd64 digest> <arm64 digest>`。
+
+**现状（T12-2）**：[`build.sh`](../../../images/linux/build.sh) 支持 `--target cli|measure-lisa`、`--arch`、`--tag`（默认 `andromeda:<target>-<arch>`）、
+`--output load|oci:<file>|tar:<file>`、`--dry-run`（逐行打印将要执行的命令，供测试用）与 `-- <buildx 参数>`；`push-digest` 与 `--cache` 归 T12-4。
+与上文的出入：`ANDROMEDA_VERSION` 用 `python3` 的 `tomllib` 读根 `Cargo.toml` 的 `[workspace.package] version`（每个 crate 都继承它，
+即 `cargo metadata` 会报告的值），构建机因此不需要 Rust 工具链；工作树有未提交的改动时 `GIT_SHA` 带 `-dirty` 后缀，
+`git diff HEAD` 的哈希也计入 `BUILD_ID`，避免同一提交、不同内容得到相同的 id。`BUILD_ID` 的输入是：提交、上述差异哈希、profile（即目标名）、架构、
+`read-lock.py` 输出的七个参数、Containerfile 里带 digest 的 `FROM` 行与 `ARG DEBIAN_SNAPSHOT=` 行。`read-lock.py` 需要 Python ≥ 3.11，
+`python3` 更旧时用 `PYTHON` 环境变量指定解释器。
 
 **缓存与安全更新**：沿用 `payload-cache-key.sh` 的教训（永不失效的缓存会冻结安全更新）。apt 层位于 `DEBIAN_SNAPSHOT` 之后，
 快照日期每周推进，缓存随之整体失效，不需要另做周戳。Node 与 LISA 层只随 `lisa.lock.toml` 变化。
@@ -725,6 +764,18 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | `LISA_REPO`、`LISA_TAG`、`LISA_COMMIT`、`LISA_VERSION` | `lisa.lock.toml` `[lisa]`（`LISA_VERSION` 由 tag 去掉 `v` 得到） | T11 §4.2.1 |
 | `UID_ANDROMEDA`、`UID_LISA`、`GID_OPERATORS`、`GID_WS`、`UID_AGENT` | 默认 950、951、952、953、1000 | 00 §2.2 |
 | `ANDROMEDA_VERSION`、`GIT_SHA`、`BUILD_ID`、`SOURCE_DATE_EPOCH` | `build.sh` 计算 | — |
+
+实现说明（T12-7）：`update-pins.sh` 是 [`update_pins.py`](../../../images/linux/scripts/update_pins.py) 的包装，需要 Python 3.11 及以上（`tomllib`），用 `PYTHON` 指定解释器。它有三个开关，可以组合使用：
+
+- `--node`：
+  - 从 `nodejs.org/dist/index.json` 取锁文件当前大版本（24）的最新补丁版本。
+  - 下载 `SHASUMS256.txt.asc`（明文签名），用 gpg 在临时目录里校验。公钥按 [`node-release-keys.txt`](../../../images/linux/scripts/node-release-keys.txt) 里的完整指纹从 keys.openpgp.org 取，取不到时退到 keyserver.ubuntu.com。指纹抄自 Node README 的“Release keys”一节，只收当前的发布者。
+  - 签名有效还不够：`VALIDSIG` 的主钥指纹必须是表里的一个。
+  - 两个架构的 sha256 只从校验通过的正文里读，然后只改写 `[node]` 表。
+- `--snapshot`：把 `ARG DEBIAN_SNAPSHOT` 推进到当天 00:00 UTC。写入前确认该快照能提供 trixie 的 `InRelease`，并且只前进不后退。
+- `--digests`：对每条 `FROM docker.io/…:标签@sha256:…` 向 Docker Hub 查询该标签当前的 digest（多架构索引）并改写。阶段别名不受影响。
+
+任何一步失败都不写文件并以 1 退出。`--dry-run` 只报告不改写，`--summary <文件>` 写出一份 Markdown 列表，供刷新 PR 的正文使用。测试在 `tests/ci/test_update_pins.py`，不联网：其中 gpg 部分用临时生成的密钥覆盖三种情况，即表内签名者通过、表外签名者与篡改过的正文都失败。
 
 运行期的配置是 `/etc/andromeda/andromedad.toml`（T04 §4.2）与 `gui` 的 `/etc/andromeda/desktop.toml`（T13），按 profile 与平台各一份；
 `andromedad.toml` 各份之间只有 `profile` 与 `[host_channel]` 不同。

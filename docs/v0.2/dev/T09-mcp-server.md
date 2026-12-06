@@ -67,6 +67,10 @@
 - 第一次连接时 `GET /v2/whoami`：主体不是 `harness` → 此后每个工具都返回 `principal_mismatch`。这防止操作员手工运行 `mcp serve` 时，
   某个 MCP 客户端借它拿到操作员权限。
 - 响应缺 `X-Andromeda-API-Version: 2` → `api_version_mismatch`。
+- 现状（T09-2，[`server.rs`](../../../crates/andromeda-mcp/src/server.rs)）：自检在第一个 `tools/call` 运行之前做（不在 `initialize` 时），在调用线程里、处理函数之前，
+  所以任何工具都绕不过去；主体不是 `harness` 的结论记住，此后所有工具不再发任何请求、直接回 `principal_mismatch`（测试 `an_operator_connection_runs_no_tool`）。
+  问不到（不可达、版本不符）不记住，下一次调用再问。工具只能经 `CallContext::request` 访问控制接口（`api` 字段不对外）。
+  API 版本头由 T10 的客户端检查，`ControlApi` 的实现把它报成 `api_version_mismatch`（T10-10）。
 
 ### 4.3 会话确定
 
@@ -80,12 +84,31 @@
    （T03 §4.8：同一 `call`、相同请求体不报冲突）。
 3. 以上都没有 → `session_unresolved`。典型情形是子代理（钩子不触发，T11 F3）。
 
+现状（T09-3，[`session.rs`](../../../crates/andromeda-mcp/src/session.rs)）：`CallContext::resolve_session(工具名, 参数)` 按上面三步返回 `Resolution::Claimed{session, call}`、
+`Resolution::Configured{session}` 或 `session_unresolved`。`input_digest` 与 gate 是同一算法（`sha256(canonical_json)`，`{}` 的摘要由测试锁定）。
+设置了 `ANDROMEDA_SESSION` 时认领请求带 `"session"`（T11 §12 第 18 条的提议，随 #134 加入 T11），应答若是别的会话就不接受、改用本会话自授权；应答里 `call` 为 null 视为没有认领
+（没有 `ANDROMEDA_SESSION` 时即 `session_unresolved`，测试 `an_unscoped_answer_without_a_call_is_unresolved`）；格式不对为 `internal_error`。
+**依赖**：内核的认领端点必须接受 `"session"`；若照 §4.5.4 现有的请求体实现并按 00 §8 `deny_unknown_fields`，心跳、提示、通道进程的每次认领都会得到 400，
+这些表面上的 `andromeda_exec` 都不可用（失败即拒绝）。T03 的认领处理落地之前须先登记这个字段。在那之前未知路由也回 `not_found`，每次调用多一次往返与 200 ms 等待（同样失败即拒绝）。
+复用表（T09-3 评审后）：只有得到 `ask` 的调用才记住——工具先用 `CallContext::call_for(会话, 参数)` 取 `call`（15 分钟内记住的同一会话、同一输入的 `call`，否则新的），
+得到 `ask` 时调用 `remember_call`，执行完成后 `forget_call`；至多记 256 条，满了先丢最旧的。被放行的调用从不记住：内核对已知 `call` 直接返回存着的决定、不重新评估
+（T03 §4.9.2 第 ① 步），记住它会在下一次相同输入时重放过时的 Allow（测试 `an_allowed_call_is_never_reused`）。
+已知局限（T09-3 评审后改写）：未设 `ANDROMEDA_SESSION` 的多会话进程（`serve --web`）里，认领不带作用域，应答里的会话原样采纳。钩子已放行、尚未被认领的调用
+（钩子与工具之间的毫秒级竞态，或 LISA 在 Pre 之后放弃了这次调用），可能在 120 秒内被另一个会话以逐字节相同的参数认领走——包括钩子看不到的调用方：
+子代理、任务引擎（T11 F3）。后果是那份已授权的输入以父会话的授权执行至多一次，父会话那次调用随后 404、以 `session_unresolved` 失败。
+所以“子代理的调用得到 `session_unresolved`”（§6）只对没有可认领的同参数调用时成立。根因与 T11-9 执行垫片的 hint 认领相同（T11 §4.8.1）：
+在 L9 让钩子载荷带 `tool_use_id`/`parent_session_id` 之前，没有按调用区分的身份；服务端把认领限定在调用方会话（T11 §12 第 18 条）也只能用于设了会话的进程。
+另：心跳、提示、通道这类单会话进程里的子代理继承 `ANDROMEDA_SESSION`，归到 `Configured`、可以用该会话的授权；这些会话从创建起就带污点（T11 §4.7），可以接受。
+
 ### 4.4 通用约定
 
 #### 4.4.1 结果格式
 
 成功：`{"content":[{"type":"text","text":TEXT}],"structuredContent":OBJ,"isError":false}`。
 `TEXT` = 一行 `andromeda: <摘要>` + 换行 + `OBJ` 的 JSON（两格缩进）+ 外置的围栏块。`OBJ` 即下文各工具的输出。
+
+现状（T09-2，[`result.rs`](../../../crates/andromeda-mcp/src/result.rs)）：工具用 `Output::untrusted(字段, 正文)` 登记不可信字段、拿到占位符，再 `Output::success(摘要, OBJ)`；
+摘要里的换行换成空格；`structuredContent` 与 `TEXT` 中的 `OBJ` 都先做令牌扫描。
 
 #### 4.4.2 围栏外置
 
@@ -100,6 +123,10 @@
 需外置的字段：执行的 stdout、stderr；预览与代际差异的 `files[].diff`；`harness` 各条目的 `summary`；变更与代际的 `title`、`rationale`；
 待确认事项的 `summary`、`note`；探测的 `error.message`；代际工具的输出。内核生成的字段（原因码与说明、校验结论、状态）不外置。
 
+现状（T09-2）：比设计更严：`<<<EXTERNAL-CONTENT`、`<<<END-EXTERNAL-CONTENT` 出现在任何位置（不只片段开头）都换成 `‹‹‹`，
+并且不只围栏正文，摘要、JSON 部分、错误文本、`source` 里的字段名也一样处理，所以全文只有服务器自己写的围栏标记（测试 `content_cannot_break_out_of_its_fence`）。
+围栏 id 取自随机密钥的 SipHash（`std` 的 `RandomState`，每个围栏一个新密钥），不引入随机数依赖；每个围栏的 id 各不相同。
+
 #### 4.4.3 大小上限（设计）
 
 | 项 | 上限 | 超出时 |
@@ -110,6 +137,18 @@
 | 列表 | 200 项 | 截断并给出 `next` 提示 |
 | 一条 JSON-RPC 消息（现状，T09-1 评审后） | 4 MiB（一行） | 跳过该行，回 `-32600`，进程继续 |
 | 同时在途的 `tools/call`（同上） | 16 | 多出的回 `-32603` |
+
+现状（T09-2）：常量与工具函数在 [`result.rs`](../../../crates/andromeda-mcp/src/result.rs)：`head_tail`（开头 4 KiB + 结尾，切点落在 UTF-8 边界）、`cap_diffs`、`STDOUT_BYTES` 等；
+列表的截短与 `next` 由各查询工具做（T09-4）。`Output::success` 保证 `TEXT` ≤ 96 KiB：先扫描令牌、替换围栏标记（`‹‹‹` 比 `<<<` 长，先算进长度），
+再把 JSON 之后剩下的空间分给各围栏——短的整段保留，长的平分余量并各自按开头 + 结尾截断；JSON 本身超限时围栏合计仍保留 16 KiB，
+最后一次截断落在 JSON 中间，围栏完整（测试 `results_stay_under_96_kib_with_fences_intact`）。
+
+现状（T09-2 评审后）：
+- `head_tail` 不再对外导出（`pub(crate)`）。stdout/stderr 的上限用 `Output::untrusted_limited(字段, 正文, 上限)` 设置，先脱敏、替换标记，再按字段上限截断，工具不在 `Output` 之外截断原文。
+- 围栏很多时（例如 `harness_describe` 的上千条摘要），标记本身放不下的围栏整段丢弃，末尾注明 `[… N more untrusted fields omitted …]`，
+  从不截进围栏区：围栏合计不超过最终截断保留的尾部（96 KiB 减去开头 4 KiB），开闭标记始终成对（测试 `many_fences_are_dropped_whole_not_cut`，1000 个围栏）。
+- `OBJ` 序列化后超过 96 KiB 时不再附 `structuredContent`（`TEXT` 已截断；工具应先把列表截短并给 `truncated: true`）。
+- `bad_request`、`invalid_arguments`、`invalid_change` 的提示里已引用 `details`，不再在末尾重复一遍。
 
 #### 4.4.4 错误映射
 
@@ -132,6 +171,10 @@ LISA 把它当作抛出的错误交给模型（§3）。
 | `stopped` | `Andromeda is in emergency stop. Nothing can run until an operator resumes it.` |
 | `session_unresolved` | `This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.` |
 | `andromedad_unreachable`、`api_version_mismatch`、`internal_error`、`timeout_local` | `Andromeda is unavailable (<reason>). Do not retry in a loop; tell the user.` |
+
+现状（T09-2）：`failure()` 按上表逐码生成文本（测试 `every_error_code_gets_its_hint` 逐行锁定）；不认识的码按最后一行处理。
+`details` 在提示和附加 JSON 里都去掉 `digest`、`subject`、`challenge`、`decided_by`（任意层级，§4.7）。`ApiError` 无状态码且无错误码时记为 `andromedad_unreachable`，
+5xx 无错误码记为 `internal_error`，其余无错误码记为 `bad_request`。
 
 JSON-RPC 层错误只用于协议问题：解析失败 `-32700`；未知工具名或参数不是对象 `-32602`。
 每次 `tools/call` 至多 50 s：可续的操作（执行、应用）在 45 s 时返回中间状态；不可续的到 50 s 返回 `timeout_local`。
@@ -329,6 +372,18 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | 操作员身份 | 去掉 `decided_by`；`models_sample` 由 T05 对 harness 省略 |
 | 审计查询 | v0.2 不提供 |
 
+现状（T09-2）：令牌扫描在截断之前做，截断不会把令牌切成扫描认不出的两半（测试 `cutting_never_exposes_part_of_a_token`）；
+除了配置给服务器的令牌原文，任何 `agw_` 加 16 位以上十六进制的串也替换，未登记的网关令牌和较长的前缀因此也出不去（测试 `tokens_never_leave_the_server`）。
+已知局限：扫描只认原文。模型若让命令把令牌分段、编码后输出（例如 `base64`），扫描拦不住；
+真正的边界是令牌本身的限制（只在回环地址可用、带预算与有效期，T05 §4.6），扫描只是兜底。
+
+现状（T09-2 评审后）：
+- 扫描在 `call()` 里对**每个**结果统一做一次（`redact_value`），不依赖工具记得用 `Output` 或 `failure`。
+- 除整段令牌外，文本里任何与某个已配置令牌共有的 16 字节片段所覆盖的范围都替换掉：去掉前缀的 64 位十六进制（`${KEY#agw_}`）、较长的前缀或后缀都出不去
+  （测试 `token_fragments_never_survive`）。令牌按长度从长到短替换，一个令牌包含另一个时不会露出剩余部分。
+- `Config` 与 `Output` 的 `Debug` 不打印令牌与围栏正文。
+- 标记替换只认原文：大小写变化、零宽字符、全角 `＜` 能通过，但伪造的标记不带随机 id，仍闭合不了真实的围栏。
+
 ### 4.8 并发、取消与性能
 
 - tokio 单线程运行时；每个 `tools/call` 一个任务，stdout 写入经单一通道串行化。`serve --web` 的多个会话可能并发调用。
@@ -358,6 +413,10 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | 结果超过 96 KiB | 按 §4.4.3 截断 |
 | 收到非法 JSON-RPC | `-32700`，进程不退出 |
 
+现状（T09-2）：只有“什么都没发出去”的失败（socket 不存在、没有监听者）才重试：`ControlApi` 的实现只在这种情况下报 `andromedad_unreachable`；
+交换中途断开、超时、版本不符都不重试，避免同一个请求（例如执行）被内核收到两次（测试 `other_failures_are_not_retried`）。
+等待重试期间调用被取消则立即返回、不再重试。
+
 ### 4.10 平台差异
 
 各平台相同。Android 单 UID 下对端凭据不能区分主体，改用 T16 的按主体令牌，本服务器从 T16 规定的位置读取。
@@ -365,6 +424,11 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 ## 5. 配置项
 
 无配置文件。读取的环境变量：`ANDROMEDA_SOCKET`、`ANDROMEDA_SESSION`、`ANDROMEDA_LOG`（00 §6）。上限类数值是编译期常量。
+
+另读取（只用来脱敏，T09-2 评审后补记）：四个网关令牌变量（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`LISA_API_KEY`）与 `LISA_WEB_TOKEN`（T11 §4.2.3）。
+由 `andromeda mcp serve`（T10-10）读进 `Config.tokens`；列表为空时 Web 令牌不会被脱敏，所以 T10-10 负责并有测试锁定。
+同样由 T10-10 负责的 `ControlApi` 适配器（复用 T10 的 UDS 客户端）只能把 `ClientError::is_unreachable()`（什么都没发出去）映射成 `andromedad_unreachable`；
+`EmptyResponse`（请求可能已经发出）不能映射成它，否则执行类请求会被重试。
 
 ## 6. 测试计划
 
@@ -375,7 +439,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | 协议 | 未知版本回应 `2025-06-18`；批量请求被拒；`ping`；取消正在等待的执行与应用 |
 | 集成（桩 andromedad） | 认领三条路径（钩子已授权、`ANDROMEDA_SESSION`、无法确定）；执行的流式、`exec_wait` 游标、`exec_signal`、超过 45 s；应用超过 45 s 后用 `change_status` 取得结果；`whoami` 为 operator 时拒绝 |
 | 一致性（真实 LISA 客户端） | 用固定版本 LISA 的 `node_modules` 里的 SDK 写一个 Node 脚本：连接、列工具、逐个调用；断言 LISA 看到的名字是 `mcp__andromeda__*`、没有输出 schema 校验失败、协议版本协商成功、错误以抛出的 `Error` 文本出现 |
-| 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；子代理里的调用得到 `session_unresolved` |
+| 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；`serve --web` 里子代理的调用（没有可认领的同参数调用时）得到 `session_unresolved`（§4.3 的已知局限） |
 
 ## 7. 工作分解
 

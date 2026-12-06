@@ -9,21 +9,159 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::ControlApi;
 use crate::protocol::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Incoming, METHOD_NOT_FOUND, NOT_INITIALIZED,
-    error, negotiate, parse, result,
+    UNREACHABLE, error, negotiate, parse, result,
 };
+use crate::result::{ToolError, failure, redact_value};
+use crate::session::CallTable;
+use crate::{ControlApi, Method};
 
 /// What one tool call can see.
 pub struct CallContext<'a> {
-    pub api: &'a dyn ControlApi,
+    /// Private to this module: tools reach the daemon only through
+    /// [`CallContext::request`].
+    api: &'a dyn ControlApi,
     pub config: &'a Config,
     /// The negotiated protocol version (`structuredContent` only with
     /// `2025-06-18`).
     pub protocol: &'static str,
     /// Set when the client cancelled the call; long-running tools poll it.
     pub cancelled: &'a AtomicBool,
+    /// Calls remembered per input, shared by every call of this server.
+    calls: &'a CallTable,
+}
+
+/// Wait before the one retry of a daemon that could not be reached (T09
+/// §4.9).
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+impl<'a> CallContext<'a> {
+    pub(crate) fn new(
+        api: &'a dyn ControlApi,
+        config: &'a Config,
+        protocol: &'static str,
+        cancelled: &'a AtomicBool,
+        calls: &'a CallTable,
+    ) -> Self {
+        Self {
+            api,
+            config,
+            protocol,
+            cancelled,
+            calls,
+        }
+    }
+
+    /// The call a self-authorizing tool uses for `arguments` in `session`:
+    /// the remembered one if the same input got `ask` within
+    /// [`crate::CALL_REUSE`], so a retry finds its approval (T09 §4.3);
+    /// otherwise a new one.
+    #[must_use]
+    pub fn call_for(
+        &self,
+        session: andromeda_core::SessionId,
+        arguments: &Value,
+    ) -> andromeda_core::CallId {
+        self.calls
+            .call_for(session, &crate::input_digest(arguments), Instant::now())
+    }
+
+    /// Remembers `call` for `arguments` in `session`: the kernel answered
+    /// `ask`, so the model's retry of the same input must send it again.
+    /// Never for an allowed call, whose stored Allow would be replayed.
+    pub fn remember_call(
+        &self,
+        session: andromeda_core::SessionId,
+        arguments: &Value,
+        call: andromeda_core::CallId,
+    ) {
+        self.calls.remember(
+            session,
+            &crate::input_digest(arguments),
+            call,
+            Instant::now(),
+        );
+    }
+
+    /// Forgets the call for `arguments` in `session` once it has run: the
+    /// next identical input is a new call.
+    pub fn forget_call(&self, session: andromeda_core::SessionId, arguments: &Value) {
+        self.calls.forget(session, &crate::input_digest(arguments));
+    }
+
+    /// Sends one control request for a tool. A daemon that could not be
+    /// reached (nothing was sent) is tried once more after 1 s; any other
+    /// failure is returned at once, so a request is never sent twice.
+    ///
+    /// # Errors
+    /// The [`ToolError`] for the failure (T09 §4.4.4).
+    pub fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ToolError> {
+        match self.api.request(method, path, body) {
+            Err(error) if error.code.as_deref() == Some(UNREACHABLE) => {
+                let deadline = Instant::now() + RETRY_DELAY;
+                while Instant::now() < deadline {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        return Err(error.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                self.api
+                    .request(method, path, body)
+                    .map_err(ToolError::from)
+            }
+            outcome => outcome.map_err(ToolError::from),
+        }
+    }
+}
+
+/// The `whoami` self-check (T09 §4.2): before its first tool runs, the
+/// server asks the daemon who it is. Anything but `harness` (a missing or
+/// non-string principal included) is final: every tool from then on
+/// answers `principal_mismatch`, so an operator who runs `mcp serve` by
+/// hand does not lend operator rights to an MCP client. Failures to ask
+/// (daemon down, wrong API version) are not remembered.
+#[derive(Debug, Default)]
+pub(crate) struct HarnessCheck(Mutex<Option<Result<(), ToolError>>>);
+
+impl HarnessCheck {
+    fn verify(&self, context: &CallContext<'_>) -> Result<(), ToolError> {
+        // Wait for a check in progress without losing cancellation: a
+        // cancelled call stops waiting.
+        let mut known = loop {
+            match self.0.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if context.cancelled.load(Ordering::SeqCst) {
+                        return Err(ToolError::new("timeout_local", "cancelled"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        if let Some(outcome) = known.as_ref() {
+            return outcome.clone();
+        }
+        let whoami = context.request(Method::Get, "/v2/whoami", None)?;
+        let outcome = match whoami.get("principal").and_then(Value::as_str) {
+            Some("harness") => Ok(()),
+            found => Err(ToolError::new(
+                "principal_mismatch",
+                format!(
+                    "this MCP server is connected as {}, not as the harness",
+                    found.unwrap_or("an unknown principal")
+                ),
+            )),
+        };
+        *known = Some(outcome.clone());
+        outcome
+    }
 }
 
 /// A tool's handler: arguments (always a JSON object) to an MCP
@@ -117,6 +255,8 @@ struct Shared {
     writer: Writer,
     config: Arc<Config>,
     api: Arc<dyn ControlApi>,
+    harness: Arc<HarnessCheck>,
+    calls: Arc<CallTable>,
     in_flight: InFlight,
     handles: Vec<JoinHandle<()>>,
 }
@@ -165,6 +305,8 @@ pub fn serve(
         writer: Arc::new(Mutex::new(Box::new(output))),
         config: Arc::new(config),
         api: Arc::clone(api),
+        harness: Arc::default(),
+        calls: Arc::default(),
         in_flight: Arc::default(),
         handles: Vec::new(),
     };
@@ -360,26 +502,29 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
     let thread_writer = Arc::clone(writer);
     let config = Arc::clone(&shared.config);
     let api = Arc::clone(&shared.api);
+    let harness = Arc::clone(&shared.harness);
+    let calls = Arc::clone(&shared.calls);
     let thread_id = id.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("mcp-call-{}", tool.name))
         .spawn(move || {
             let _entry = entry;
-            let context = CallContext {
-                api: api.as_ref(),
-                config: &config,
-                protocol,
-                cancelled: &flag,
-            };
+            let context = CallContext::new(api.as_ref(), &config, protocol, &flag, &calls);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (tool.handler)(&context, &arguments)
+                // Every tool, whatever it does, runs only as the harness.
+                match harness.verify(&context) {
+                    Ok(()) => (tool.handler)(&context, &arguments),
+                    Err(error) => failure(&context, &error),
+                }
             }));
             // A cancelled request gets no response (MCP cancellation rules).
             if flag.load(Ordering::SeqCst) {
                 return;
             }
             let message = match outcome {
-                Ok(outcome) => result(&thread_id, &outcome),
+                // The token scan is enforced here, for every result, whatever
+                // the tool built it with (T09 §4.7).
+                Ok(outcome) => result(&thread_id, &redact_value(&outcome, &config.tokens)),
                 Err(_) => error(
                     &thread_id,
                     INTERNAL_ERROR,
@@ -403,19 +548,84 @@ mod tests {
     use std::io::Cursor;
     use std::time::Duration;
 
+    use std::collections::VecDeque;
+
     use super::*;
-    use crate::{ApiError, Method};
+    use crate::ApiError;
 
-    struct NoApi;
+    /// A daemon that knows the caller as `principal` (a JSON value, so that
+    /// a missing or non-string principal can be tested), logs every request
+    /// and fails the next requests with `failures` first.
+    struct FakeApi {
+        principal: Value,
+        failures: Mutex<VecDeque<ApiError>>,
+        log: Mutex<Vec<String>>,
+    }
 
-    impl ControlApi for NoApi {
-        fn request(&self, _: Method, _: &str, _: Option<&Value>) -> Result<Value, ApiError> {
-            Err(ApiError {
-                status: None,
-                code: None,
-                message: "no daemon in this test".into(),
-                details: None,
+    impl FakeApi {
+        fn new(principal: Value, failures: Vec<ApiError>) -> Arc<Self> {
+            Arc::new(Self {
+                principal,
+                failures: Mutex::new(failures.into()),
+                log: Mutex::default(),
             })
+        }
+
+        fn harness() -> Arc<dyn ControlApi> {
+            Self::new(json!("harness"), Vec::new())
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl ControlApi for FakeApi {
+        fn request(
+            &self,
+            method: Method,
+            path: &str,
+            _: Option<&Value>,
+        ) -> Result<Value, ApiError> {
+            self.log.lock().unwrap().push(format!("{method:?} {path}"));
+            if let Some(failure) = self.failures.lock().unwrap().pop_front() {
+                return Err(failure);
+            }
+            Ok(match path {
+                "/v2/whoami" => {
+                    let mut body = json!({"uid": 1000, "listener": "control"});
+                    if !self.principal.is_null() {
+                        body["principal"] = self.principal.clone();
+                    }
+                    body
+                }
+                "/v2/leak" => {
+                    json!({"echo": "agw_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"})
+                }
+                _ => json!({"path": path}),
+            })
+        }
+    }
+
+    fn api_failure(code: &str) -> ApiError {
+        ApiError {
+            status: None,
+            code: Some(code.into()),
+            message: format!("{code} in this test"),
+            details: None,
+        }
+    }
+
+    fn fetch(context: &CallContext<'_>, arguments: &Value) -> Value {
+        let path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("/v2/thing");
+        match context.request(Method::Get, path, None) {
+            Ok(body) => {
+                json!({"content": [{"type": "text", "text": body.to_string()}], "isError": false})
+            }
+            Err(error) => failure(context, &error),
         }
     }
 
@@ -490,15 +700,16 @@ mod tests {
     /// stdin open while calls run.
     struct DelayedEof {
         inner: Cursor<Vec<u8>>,
-        paused: bool,
+        pause: Option<Duration>,
     }
 
     impl std::io::Read for DelayedEof {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let read = self.inner.read(buf)?;
-            if read == 0 && !self.paused {
-                self.paused = true;
-                std::thread::sleep(Duration::from_millis(200));
+            if read == 0
+                && let Some(pause) = self.pause.take()
+            {
+                std::thread::sleep(pause);
             }
             Ok(read)
         }
@@ -515,14 +726,51 @@ mod tests {
     /// `serve` returns only after the call threads ended (or the grace
     /// period passed), so the output is complete when this returns.
     fn run_bytes(bytes: Vec<u8>, tools: Vec<Tool>) -> Sink {
+        run_with(
+            bytes,
+            tools,
+            &FakeApi::harness(),
+            Duration::from_millis(200),
+        )
+    }
+
+    fn run_with(
+        bytes: Vec<u8>,
+        tools: Vec<Tool>,
+        api: &Arc<dyn ControlApi>,
+        pause: Duration,
+    ) -> Sink {
         let sink = Sink::default();
         let input = std::io::BufReader::new(DelayedEof {
             inner: Cursor::new(bytes),
-            paused: false,
+            pause: Some(pause),
         });
-        let api: Arc<dyn ControlApi> = Arc::new(NoApi);
-        serve(input, sink.clone(), config(tools), &api).unwrap();
+        let mut config = config(tools);
+        config.tokens =
+            vec!["agw_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_owned()];
+        serve(input, sink.clone(), config, api).unwrap();
         sink
+    }
+
+    fn input(lines: &[&str]) -> Vec<u8> {
+        format!("{}\n", lines.join("\n")).into_bytes()
+    }
+
+    fn call_line(id: u32, name: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#
+        )
+    }
+
+    fn text_of(messages: &[Value], id: u32) -> String {
+        let answer = messages
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("no answer to {id}: {messages:?}"));
+        answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lisa","version":"0.1.0"}}}"#;
@@ -751,5 +999,161 @@ mod tests {
             r#"{"error":{"code":-32602,"message":"unknown tool \"nope\""},"id":5,"jsonrpc":"2.0"}"#,
         ];
         assert_eq!(sink.text(), format!("{}\n", expected.join("\n")));
+    }
+
+    /// Adversarial (T09 §4.2): connected as the operator, or with no usable
+    /// principal, the server runs no tool. `whoami` is asked once, and no
+    /// tool's request reaches the daemon.
+    #[test]
+    fn a_connection_that_is_not_the_harness_runs_no_tool() {
+        for (principal, shown) in [
+            (json!("operator"), "operator"),
+            (Value::Null, "an unknown principal"),
+            (json!(7), "an unknown principal"),
+        ] {
+            let api = FakeApi::new(principal, Vec::new());
+            let dynamic: Arc<dyn ControlApi> = api.clone();
+            let (one, two, three) = (
+                call_line(2, "echo"),
+                call_line(3, "fetch"),
+                call_line(4, "fetch"),
+            );
+            let sink = run_with(
+                input(&[INIT, &one, &two, &three]),
+                vec![tool("echo", echo), tool("fetch", fetch)],
+                &dynamic,
+                Duration::from_millis(200),
+            );
+            let messages = sink.messages();
+            for id in [2, 3, 4] {
+                let text = text_of(&messages, id);
+                assert!(
+                    text.starts_with(&format!(
+                        "[andromeda:principal_mismatch] this MCP server is connected as {shown}, \
+                         not as the harness\nAndromeda refused this tool for the harness."
+                    )),
+                    "{text}"
+                );
+            }
+            assert_eq!(api.log(), ["Get /v2/whoami"]);
+        }
+    }
+
+    #[test]
+    fn a_harness_connection_asks_whoami_once() {
+        let api = FakeApi::new(json!("harness"), Vec::new());
+        let dynamic: Arc<dyn ControlApi> = api.clone();
+        let (one, two) = (call_line(2, "fetch"), call_line(3, "fetch"));
+        let messages = run_with(
+            input(&[INIT, &one, &two]),
+            vec![tool("fetch", fetch)],
+            &dynamic,
+            Duration::from_millis(200),
+        )
+        .messages();
+        assert_eq!(text_of(&messages, 2), r#"{"path":"/v2/thing"}"#);
+        assert_eq!(text_of(&messages, 3), r#"{"path":"/v2/thing"}"#);
+        assert_eq!(
+            api.log(),
+            ["Get /v2/whoami", "Get /v2/thing", "Get /v2/thing"]
+        );
+    }
+
+    /// T09 §4.9 and #143 review: an unreachable daemon is tried once more
+    /// after 1 s; a failed check is not remembered, so the next call on the
+    /// *same server* asks again and succeeds.
+    #[test]
+    fn an_unreachable_daemon_is_retried_once_and_not_remembered() {
+        let api = FakeApi::new(
+            json!("harness"),
+            vec![
+                api_failure("andromedad_unreachable"),
+                api_failure("andromedad_unreachable"),
+                api_failure("andromedad_unreachable"),
+            ],
+        );
+        let dynamic: Arc<dyn ControlApi> = api.clone();
+        let started = Instant::now();
+        let (one, two) = (call_line(2, "fetch"), call_line(3, "fetch"));
+        let messages = run_with(
+            input(&[INIT, &one, &two]),
+            vec![tool("fetch", fetch)],
+            &dynamic,
+            Duration::from_secs(4),
+        )
+        .messages();
+        assert!(started.elapsed() >= RETRY_DELAY * 2);
+        let texts = [text_of(&messages, 2), text_of(&messages, 3)];
+        let failed = texts
+            .iter()
+            .filter(|text| text.starts_with("[andromeda:andromedad_unreachable]"))
+            .count();
+        let passed = texts
+            .iter()
+            .filter(|text| *text == r#"{"path":"/v2/thing"}"#)
+            .count();
+        assert_eq!((failed, passed), (1, 1), "{texts:?}");
+        assert_eq!(
+            api.log(),
+            [
+                "Get /v2/whoami",
+                "Get /v2/whoami",
+                "Get /v2/whoami",
+                "Get /v2/whoami",
+                "Get /v2/thing"
+            ]
+        );
+    }
+
+    /// A failure after the request may have been sent is never retried:
+    /// the daemon must not see a request twice.
+    #[test]
+    fn other_failures_are_not_retried() {
+        for code in ["api_version_mismatch", "timeout_local"] {
+            let api = FakeApi::new(json!("harness"), vec![api_failure(code)]);
+            let dynamic: Arc<dyn ControlApi> = api.clone();
+            let line = call_line(2, "fetch");
+            let messages = run_with(
+                input(&[INIT, &line]),
+                vec![tool("fetch", fetch)],
+                &dynamic,
+                Duration::from_millis(200),
+            )
+            .messages();
+            assert!(text_of(&messages, 2).starts_with(&format!("[andromeda:{code}]")));
+            assert_eq!(api.log(), ["Get /v2/whoami"]);
+        }
+        let api = FakeApi::new(
+            json!("harness"),
+            vec![api_failure("andromedad_unreachable")],
+        );
+        let config = config(Vec::new());
+        let cancelled = AtomicBool::new(true);
+        let calls = CallTable::default();
+        let context = CallContext::new(api.as_ref(), &config, "2025-06-18", &cancelled, &calls);
+        let started = Instant::now();
+        let error = context.request(Method::Post, "/v2/exec", None).unwrap_err();
+        assert_eq!(error.code, "andromedad_unreachable");
+        assert!(
+            started.elapsed() < RETRY_DELAY,
+            "a cancelled call does not wait to retry"
+        );
+        assert_eq!(api.log(), ["Post /v2/exec"]);
+    }
+
+    /// #143 review: the token scan is enforced for every result, even one a
+    /// tool built without `Output`.
+    #[test]
+    fn every_result_is_scanned_for_tokens() {
+        let line = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fetch","arguments":{"path":"/v2/leak"}}}"#;
+        let sink = run_with(
+            input(&[INIT, line]),
+            vec![tool("fetch", fetch)],
+            &FakeApi::harness(),
+            Duration::from_millis(200),
+        );
+        let text = sink.text();
+        assert!(!text.contains("agw_0011"), "{text}");
+        assert!(text.contains("[REDACTED:andromeda]"), "{text}");
     }
 }

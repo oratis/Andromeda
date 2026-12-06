@@ -7,6 +7,7 @@ mod failure;
 mod gate;
 mod messages;
 mod output;
+mod shim;
 mod taskd;
 
 use std::collections::BTreeMap;
@@ -98,6 +99,9 @@ enum Command {
         #[command(subcommand)]
         command: gate::GateCommand,
     },
+    /// LISA execution shim (run through the shim directory on LISA's PATH).
+    #[command(hide = true, name = "lisa-shim")]
+    LisaShim(shim::ShimArgs),
     /// Create, inspect, and evaluate durable tasks.
     Task {
         #[command(subcommand)]
@@ -504,6 +508,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     };
     match cli.command {
         Command::Gate { command } => gate::run(command, &context.socket),
+        Command::LisaShim(args) => shim::main(args, context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Task { command } => run_task(

@@ -23,6 +23,10 @@ pub(crate) const INTERNAL_ERROR: i64 = -32603;
 /// Server-defined: a request other than `initialize` or `ping` came first.
 pub(crate) const NOT_INITIALIZED: i64 = -32002;
 
+/// The [`crate::ApiError::code`] for a daemon that could not be reached at
+/// all, the one failure that is safe to retry.
+pub(crate) const UNREACHABLE: &str = "andromedad_unreachable";
+
 /// One incoming message.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Incoming {

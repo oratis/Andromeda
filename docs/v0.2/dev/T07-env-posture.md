@@ -161,48 +161,63 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 | `userns_mapped` | `/proc/self/uid_map` 不是 `0 0 4294967295` | 容器 | 中 | 也可能是裸机上的 user namespace 沙箱 |
 | `overlay_root` | `/proc/self/mountinfo` 中 `/` 的文件系统类型为 `overlay` 或 `fuse-overlayfs` | 容器 | 中 | Live 系统也用 overlay 根 |
 | `cgroupns_root` | `/proc/self/cgroup` 为 `0::/` 且 PID 1 不是 `systemd`/`init` | 容器 | 低 | 只作佐证 |
-| `host_channel_vsock` | 部署配置 `host_channel.kind = "vsock"` | VM | 高 | 封装声明：macOS guest（T04 §4.10） |
+| `host_channel_vsock` | 部署配置 `host_channel.kind = "vsock"`，且 `/sys/bus/virtio/devices` 非空 | VM | 高 | 封装声明：macOS guest（T04 §4.10）。配置只是声明，必须有 virtio 设备佐证（vsock 本身就是 virtio 设备），否则不计并记 `notes`：Ring 0 配置只能收紧，不能凭空放宽边界 |
 | `dmi_vm_vendor` | `/sys/class/dmi/id/{sys_vendor,product_name,bios_vendor}` 匹配 VM 名单：`QEMU`、`KVM`、`VMware`、`VirtualBox`/`innotek`、`Xen`、`Microsoft Corporation`+`Virtual Machine`、`Amazon EC2`、`Google Compute Engine`、`SeaBIOS`、`EFI Development Kit II / OVMF`、`Apple Virtualization`（待核实） | VM | 高 | arm64 上常没有 DMI |
-| `xen_hypervisor` | `/sys/hypervisor/type` 存在 | VM | 高 | |
+| `xen_hypervisor` | `/sys/hypervisor/type` 存在，且不是 Xen dom0 | VM | 高 | dom0 是跑在硬件上的控制域（XCP-ng、Qubes），也有这个文件。类型为 `xen` 时按 `systemd-detect-virt` 的做法排除 dom0：`/sys/hypervisor/properties/features` 的 `XENFEAT_dom0` 位（第 11 位，待核实）或 `/proc/xen/capabilities` 含 `control_d`，任一成立即为 dom0；两者都读不到时分不清，不计并记 `notes`；只有特征位读到了，capabilities 不存在才算 domU |
 | `virtio_bus` | `/sys/bus/virtio/devices` 非空 | VM | 中 | microVM 也有 |
-| `dt_virt` | `/proc/device-tree/compatible` 含 `linux,dummy-virt`，或存在 `/proc/device-tree/hypervisor` | VM | 中 | arm64 |
+| `dt_virt` | `/proc/device-tree/compatible` 含 `linux,dummy-virt` 一项，或存在 `/proc/device-tree/hypervisor`（Xen dom0 除外） | VM | 中 | arm64。经 `hypervisor` 节点命中时 `observed` 为该节点的 `compatible` |
 | `cpuinfo_hypervisor` | x86 上 `/proc/cpuinfo` 的 `flags` 含 `hypervisor` | VM | 中 | 跑在 VM 上的容器同样为真，所以只在没有容器信号时采用 |
-| `dmi_physical` | x86 上 DMI 存在、不在 VM 名单、没有 `hypervisor` 标志与 virtio | 裸机 | 中 | |
+| `dmi_physical` | x86_64 上 DMI 存在、不在 VM 名单、没有 `hypervisor` 标志与 virtio，且没有任何容器信号 | 裸机 | 中 | 每项输入都必须真正读到：三个 DMI 字段都读到或不存在、`/proc/cpuinfo` 读到、virtio 目录列出成功或不存在；任一读取失败都保持 `unknown`（`assume_boundary` 只能覆盖 `unknown`）。容器看到的是宿主的 DMI，所以有任一容器信号（包括只有 `userns_mapped` 的非特权 LXC）时不产生 |
 
 每个信号把 `observed` 记成原始值（截断到 128 字符），便于操作员判断。
+
+实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（解码 `\040` 等八进制转义，跳过并计数格式错误的行；读取上限 4 MiB，远大于一般探测文件的 64 KiB：overlay 行带着每一层的路径，跑着很多容器的主机会列出它们全部的挂载）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root（测试用按路径的属主证明：用户放下的标记不算，同时存在的 root 标记照算；物理 x86 上用户放下的 `/.dockerenv` 不改变裸机的结论），`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 只在 x86 与 x86_64 上读，在已有任一容器信号时不产生；`dmi_physical` 的条件见上表。`signals(fs, ctx, notes)`：文件不存在不是证据；存在却读不了（权限、超限、非 UTF-8、不是普通文件）同样不是证据，并在 `notes` 记一条，不当作“不存在”（§4.12）。隐私测试在 `tests/boundary.rs`：对 `FixtureFs` 的访问记录断言从不打开 `*_serial`、`product_uuid`、`machine-id`、主机名（§6）。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
 
 #### 4.3.2 CPU 与内存限额（v0.1 `/proc/meminfo` 问题的修正）
 
 ```text
 读 /proc/self/cgroup：
   只有一行 "0::<p>"              → v2
-  有 "0::<p>" 也有其他层级行      → hybrid（memory、cpu 按 v1 读）
-  没有 "0::"                      → v1；文件不存在 → None
-v2：mount = mountinfo 里 fstype 为 cgroup2 的挂载点（通常 /sys/fs/cgroup）；dir = mount + p
-    从 dir 逐级向上到 mount：
+  有 "0::<p>" 也有其他层级行      → hybrid：memory、cpu、cpuset 各自看，有一行 v1 列出该控制器就按 v1 读，否则按 v2 的 <p> 读
+  没有 "0::"                      → v1；文件不存在 → None（记 notes）
+定位：p 的每一段都必须是普通名字（"/../../x" 说明进程在 cgroup namespace 的根之外）→ 否则未知
+      mount = mountinfo 里对应的 cgroup 挂载（v2：fstype cgroup2；v1：fstype cgroup 且超级块选项含该控制器），
+              同一挂载点有多条时只看最后一条（之前的被它盖住），再取 root 字段是 p 的前缀者中 root 最深的一个（同深度取后出现的）
+      dir   = mount 挂载点 + (p 去掉 mount.root 前缀)；p 等于 root 时就是挂载点本身
+      找不到挂载、p 在 root 之外、root 含 ".."、dir 不是目录、mountinfo 读不了 → 该层级的限额未知（记 notes）
+v2：从 dir 逐级向上到挂载点：
       memory.max   "max" = 无限；数值取最小
-      cpu.max      "<quota> <period>"；"max" = 无限；quota × 1000 / period 取最小
-    cpuset.cpus.effective（只读 dir 这一级）→ CPU 个数
-v1：memory/memory.limit_in_bytes（≥ 2^62 视为无限）；cpu/cpu.cfs_quota_us（-1 无限）与 cpu.cfs_period_us
-memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项
-cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
+      cpu.max      "<quota> [period]"；"max" = 无限；quota × 1000 / period 取最小
+    cpuset.cpus.effective：从 dir 向上取最近一个有该文件的层级 → CPU 个数
+v1：memory：dir 的 memory.limit_in_bytes 与 memory.stat 的 hierarchical_memory_limit 取小（≥ 2^62 视为无限）
+    cpu：从 dir 逐级向上到挂载点，cpu.cfs_quota_us 与 cpu.cfs_period_us 取最小；只有 -1 表示无限
+memory_limit_bytes = min(cgroup 链上限, MemTotal)          来源记为取到最小值的那一项；任一项未知 → null
+cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 在线 CPU：/sys/devices/system/cpu/online 的区间（如 "0-1" → 2）
 ```
 
-- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。
-- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额（待核实）；与 `ceil(cpu_limit_millis / 1000)` 不一致时写一条 `notes`，以本模块的结果为准。
+- 在 cgroup namespace 里 `p` 通常是 `/`，`dir` 就是容器自己的 cgroup，限额正好在这一级。没有 cgroup namespace 时，容器看到的 cgroup 挂载往往只是自己的子树：cgroup v1 宿主上的 Docker、Kubernetes 默认如此（`/proc/self/cgroup` 写 `N:memory:/docker/<id>`，而 `/sys/fs/cgroup/memory` 的 mountinfo root 就是 `/docker/<id>`），runc 在用户命名空间里没有 cgroup namespace 时对 cgroup2 也是绑定子树。所以 `dir` 必须去掉挂载的 root，不能直接拼 `挂载点 + p`。
+- hybrid 按控制器分开读：`/proc/self/cgroup` 列出宿主上挂载的全部 v1 层级，容器里也一样。v2 宿主只要为旧容器挂了 `name=systemd`、或为 VPN 分流挂了 `net_cls`，v2 容器就会有 v1 行，但这些行都不涉及 memory 与 cpu，真正的上限在 v2。所以只有某行 v1 列出了该控制器才按 v1 读；systemd 自己的 hybrid 模式下三者都在 v1，不读 v2，行为不变。
+- 挂载的选择：被同一挂载点上后来的挂载盖住的挂载看不到，先去掉。剩下的里 root 最深者要拼接的子路径最短，最少依赖挂载点以下的目录；root 较浅的挂载定位到的是同一个叶子，叶子的上限相同，只是能多看到几级祖先（祖先的上限同样生效）。同一 cgroup 层级在一个挂载命名空间里挂两次很少见，此时可能漏掉更高层级的上限，按已知局限处理。
+- 实现：[`linux/cgroup.rs`](../../../crates/andromeda-env/src/linux/cgroup.rs)。v1 与 hybrid 同样经 mountinfo 定位（超级块选项列出控制器，如 `rw,cpu,cpuacct`），不再假定惯用挂载点。v1 的内存只读叶子与 `hierarchical_memory_limit`：后者已是整条链上最紧的上限（含容器看不到的层级），而 v1 的父级内存上限只在 `use_hierarchy` 下才约束子级，逐级取小反而会错；CPU 的 CFS 配额总是分层生效，所以逐级向上取最小，挂载之上的层级看不到。CPU 限额的 `cpu_source` 取三者中最小者的来源（`cgroup_v2`/`cgroup_v1`、`cpuset`、`online_cpus`），内存同理（cgroup 或 `meminfo`）；相等时 cgroup 优先。数值只接受十进制数字（不接受 `+`、多余的字段）；`quota × 1000 / period` 用 128 位计算，结果超出 `u32` 时取 `u32::MAX`。
+- 读取规则：只有“文件不存在”表示这一层没有上限；文件读不了（权限、超限、非 UTF-8、不是普通文件）或给出非法值（v2 的 period 为 0、v1 的 quota 为 0 或小于 -1、有 quota 没有 period 文件、超出 `u64` 的数）时，该项限额为**未知**：`memory_limit_bytes` 或 `cpu_limit_millis` 为 `null`、来源为 `unknown`，并记一条 `notes`，绝不回落成宿主的 `MemTotal` 或在线 CPU 数（那正是 v0.1 的问题）。`/proc/self/cgroup`、`/proc/meminfo`、`/sys/devices/system/cpu/online` 缺失或解析不了也各记一条；内存限额来自 `MemTotal`、CPU 限额来自在线 CPU 数时各记一条。
+- 交叉校验：`std::thread::available_parallelism()` 也考虑了 cgroup 配额与 CPU 亲和性，并把小数配额向下取整、至少为 1（据 Rust 标准库源码，待核实）；与 `max(1, floor(cpu_limit_millis / 1000))` 不一致时写一条 `notes`，以本模块的结果为准。
 - 可靠度：v2 高；v1 中（hybrid 布局多样）；只有 `MemTotal` 时在容器里**不可信**，记 `memory_source = meminfo` 并加 `notes`。
 
 #### 4.3.3 内核特性
 
 | 字段 | 读什么 | 可靠度 |
 |---|---|---|
-| `landlock_abi` | `SysQuery::landlock_abi()`（`andromedad` 自己查询，不需特权）。助手的报告优先：那是在实际派生的进程里施加并自检过的结果（容器的 seccomp 配置可能让查询成功而施加失败） | 高 |
-| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`、`Seccomp_filters`、`NoNewPrivs` | 高（只说明当前状态；能否再装过滤器以助手自检为准） |
-| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope` | 高 |
+| `landlock_abi` | `SysQuery::landlock_abi()`：**推测**，不是查询。`andromedad` 不调用 `landlock_create_ruleset`（`landlock` crate 不公开版本查询，§2；`unsafe_code = forbid` 排除直接发系统调用），而是在 `/sys/kernel/security/lsm` 列出 `landlock` 时按内核版本查表（§4.1）。可能少报（发行版回移植），也可能多报：securityfs 可见，而 `andromedad` 自身的 seccomp 过滤（systemd 的 `SystemCallFilter=`、较老的容器配置，待核实）挡住 `landlock_*` 时，文件显示 ABI 为 N，实际调用以 `EPERM` 失败。助手的报告优先：那是在实际派生的进程里施加并自检过的结果 | 中 |
+| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`（0–2）、`Seccomp_filters`、`NoNewPrivs`（0/1） | 高（只说明本进程的当前状态：`seccomp_mode = 0` 只说明本进程没有过滤器，不说明 seccomp 不可用；`Seccomp_filters` 这一行存在只说明内核编译了过滤器支持；能否再装过滤器以助手自检为准） |
+| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope`（0–3） | 高 |
 | `userns` | `/proc/sys/user/max_user_namespaces`（0 = 禁用）、`/proc/sys/kernel/unprivileged_userns_clone`（Debian 补丁）、`/proc/sys/kernel/apparmor_restrict_unprivileged_userns`（Ubuntu） | 中：容器的 seccomp 配置还可能拦 `unshare`；以助手的 `namespaces.user` 为准 |
-| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限） |
-| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、`/etc/os-release` 的 `PRETTY_NAME` | 高 |
+| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限）；`false` 表示“未观测到”（不存在、是别的文件或 lstat 失败），不是“确认没有” |
+| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、os-release(5) 的 `PRETTY_NAME` | 高；只作展示 |
+
+实现：[`linux/kernel.rs`](../../../crates/andromeda-env/src/linux/kernel.rs)，同一文件给出 `OsInfo`（`osrelease`、架构、`PRETTY_NAME`、`/proc/1/comm`）。`kernel(fs, sys, notes)`、`os_info(fs, arch, notes)`：读不到或取值不认识的项一律为 `null`，不折算成 `false`。数值只接受十进制数字，并检查范围（开关 0/1、`seccomp_mode` 0–2、`yama_ptrace_scope` 0–3），超出范围与解析不了都记一条 `notes`，让操作员分清“不存在”与“垃圾值”；`/proc/self/status` 读不了也记一条；只在部分内核或发行版上存在的 sysctl（Yama、Debian 的 `unprivileged_userns_clone`、Ubuntu 的 `apparmor_restrict_unprivileged_userns`、没有 user namespace 时的 `max_user_namespaces`）缺失时不记。`/proc/self/status` 的字段按“名字 + 冒号”匹配，`Seccomp_filters` 不会被当成 `Seccomp`。`/dev/kvm` 必须是字符设备 10:232，同名的普通文件或别的设备号都不算；Linux 采集器总会探测，所以 `kvm_present` 总是 `true` 或 `false`，`null` 只留给不探测的平台桩。`PRETTY_NAME` 按 os-release(5)：先读 `/etc/os-release`，只有它不存在时才读 `/usr/lib/os-release`（读不了记 `notes`，不换另一个文件）；按 shell 语义取最后一次赋值；只去掉一对匹配的引号，双引号与不加引号时解码 `\"`、`\\`、`\$`、`` \` ``，单引号内不解码；引号不成对或闭引号后还有内容按格式错误处理（`null` 并记 `notes`）；去掉控制字符并截到 128 字符（`MAX_OBSERVED_CHARS`），因为它会进入 `EnvReport` 与 `doctor`。
+
+本节的内核特性只用于展示与 `notes`，§4.5 的判定从不读 `KernelFinding`：沙箱特征（`Landlock`、`Seccomp` 等）只来自助手（§4.3.4）。尤其不能由推测的 `landlock_abi` 得出 `SandboxFeature::Landlock`，也不能由 `seccomp_mode = 0` 得出或否定 `Seccomp`；T07-7 用锁定测试证明改动 `KernelFinding` 永远不改变 `Posture`。
 
 #### 4.3.4 助手事实
 
@@ -233,7 +248,7 @@ cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 C_high = 容器类高可靠信号个数；C_med = 容器类中可靠信号个数；V_high、V_med 同理
 if C_high ≥ 1 or C_med ≥ 2           → Container        # 容器信号优先：VM 上的容器，边界是容器
 elif V_high ≥ 1 or V_med ≥ 2         → Vm
-elif 有 dmi_physical 且 arch ∈ {x86_64}  → None           # 裸机：没有外层边界
+elif 有 dmi_physical 且 arch == x86_64    → None           # 裸机：没有外层边界（该信号也只在 x86_64 上产生）
 else                                  → Unknown
 ```
 
@@ -306,7 +321,7 @@ determined_at = now
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
 | `single_uid_platform` | 安全 | 平台只能单 UID（Android，T16） | `principal_separation = degraded` |
 | `cgroup_not_delegated` | 资源 | 助手在线而 `cgroup_delegated = false` | 单次执行的内存与进程数退化为 rlimit（T06 §4.10.2） |
-| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB` | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
+| `resources_below_minimum` | 资源 | `cpu_limit_millis < 2000` 或 `memory_limit_bytes < 5.5 GiB`，或其中任一为 `null`（未知，`message` 写明哪一项） | 只提示；5.5 GiB 是为了容纳“6 GB”的十进制写法与 VM 内核保留内存 |
 | `landlock_abi_limited` | 提示 | Landlock 可用但 ABI < 6（没有信号与抽象 socket 作用域；< 4 时也没有网络规则） | 只提示 |
 
 ### 4.7 操作员覆盖
@@ -515,7 +530,7 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 | 情况 | 行为 |
 |---|---|
 | 某个文件读不到、格式不认识 | 对应字段为 `None`，`notes` 记一条；不 panic，不中止采集 |
-| cgroup 文件给出非法值 | 当作“无限额”处理并记 `notes`，`memory_source` 回落到 `meminfo`，同时触发 `resources_below_minimum` 的检查 |
+| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数 |
 | 助手未连接 | `sandbox = None` → `no_privileged_helper`；其余照常判定 |
 | `determine` | 全函数，任何输入都有结果 |
 
