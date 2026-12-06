@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open or refresh the weekly pins pull request (T17 §4.8.6).
+# Open or refresh the pins pull request (T17 §4.8.6).
 #
 #     tests/ci/open-pins-pr.sh <summary.md>
 #
@@ -32,7 +32,7 @@ fi
 if [[ -z "${GH_TOKEN:-}" ]]; then
     {
         echo
-        echo "No bot App token (secrets ANDROMEDA_BOT_APP_ID and ANDROMEDA_BOT_PRIVATE_KEY), so no PR was opened. The change:"
+        echo "No bot App token (secrets ANDROMEDA_BOT_APP_ID and ANDROMEDA_BOT_PRIVATE_KEY in the \`pins\` environment), so no PR was opened. The change:"
         echo
         echo '```diff'
         git diff -- "${FILES[@]}"
@@ -45,7 +45,7 @@ fi
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
 {
-    echo "Weekly refresh by \`.github/workflows/pins.yml\` (T17 §4.8.6):"
+    echo "Refresh by \`.github/workflows/pins.yml\` (T17 §4.8.6):"
     echo
     cat "$summary_file"
     echo
@@ -54,7 +54,7 @@ trap 'rm -f "$body"' EXIT
 
 git switch --quiet -C "$BRANCH"
 git -c user.name="andromeda-pins[bot]" -c user.email="andromeda-pins[bot]@users.noreply.github.com" \
-    commit --quiet --message "Pins: weekly refresh" --message "$(cat "$summary_file")" -- "${FILES[@]}"
+    commit --quiet --message "Pins: refresh" --message "$(cat "$summary_file")" -- "${FILES[@]}"
 gh auth setup-git
 git push --quiet --force origin "HEAD:refs/heads/$BRANCH"
 number="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
@@ -62,5 +62,5 @@ if [[ -n "$number" ]]; then
     gh pr edit "$number" --body-file "$body"
     echo "open-pins-pr: updated #$number"
 else
-    gh pr create --base main --head "$BRANCH" --title "Pins: weekly refresh" --body-file "$body"
+    gh pr create --base main --head "$BRANCH" --title "Pins: refresh" --body-file "$body"
 fi

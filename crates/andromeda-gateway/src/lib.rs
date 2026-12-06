@@ -33,12 +33,15 @@
 //!   connections, header rewriting and the streamed response
 //!   ([`upstream`], T05-8).
 
+pub mod audit;
 pub mod config;
+pub mod meter;
 pub mod proxy;
 pub mod registry;
 pub mod secrets;
 pub mod token;
 pub mod upstream;
+pub mod usage;
 pub mod wire;
 
 #[cfg(test)]
