@@ -3,10 +3,10 @@
 use std::io::Cursor;
 
 use andromeda_executor::proto::{
-    Account, ClientMessage, Direction, ErrorCode, Frame, FrameDecoder, FrameError, FrameType,
-    HelperMessage, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD, MAX_FRAME_LEN, OnDisconnect, ProfileName,
-    ReadFrameError, Role, Signal, SignalTarget, SpawnId, SpawnKind, SpawnRequest, read_frame,
-    write_frame,
+    Account, AptOperation, AptOutcome, AptPhase, ClientMessage, Direction, ErrorCode, Frame,
+    FrameDecoder, FrameError, FrameType, HelperMessage, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD,
+    MAX_FRAME_LEN, OnDisconnect, ProfileName, ReadFrameError, Role, Signal, SignalTarget, SpawnId,
+    SpawnKind, SpawnRequest, read_frame, write_frame,
 };
 use serde_json::{Value, json};
 
@@ -532,4 +532,72 @@ fn interrupted_reads_are_retried() {
             .unwrap()
             .is_none()
     );
+}
+
+/// The root apt channel's messages (T06 §4.4.3): goldens, the shape
+/// checks shared with the launcher, and the digest every phase echoes.
+#[test]
+fn apt_messages_match_golden_and_validate() {
+    let ClientMessage::Apt(request) = assert_client_golden("apt") else {
+        panic!("apt");
+    };
+    assert_eq!(request.operation, AptOperation::Install);
+    assert_eq!(request.proxy_port(), Some(7780));
+    request.validate_shape().unwrap();
+    assert_eq!(ClientMessage::Apt(request.clone()).type_name(), "apt");
+    let digest = request.launch_digest().unwrap();
+    assert_eq!(digest.len(), 64);
+    let mut other = (*request).clone();
+    other.packages = vec!["curl".into()];
+    assert_ne!(other.launch_digest().unwrap(), digest);
+
+    let HelperMessage::AptPhase(phase) = assert_helper_golden("apt_phase") else {
+        panic!("apt_phase");
+    };
+    assert_eq!(phase.phase, AptPhase::Download);
+    assert_eq!(phase.applied.caps.len(), 5);
+    let HelperMessage::AptDone(done) = assert_helper_golden("apt_done") else {
+        panic!("apt_done");
+    };
+    assert_eq!(done.outcome, AptOutcome::Integrity);
+
+    // A spawn's `applied` stays as it was: `caps` is omitted when empty.
+    assert!(golden("started")["applied"].get("caps").is_none());
+    assert_helper_golden("started");
+
+    // Unknown fields (a program, for one), unknown operations and wrong
+    // directions are refused.
+    let mut apt = golden("apt");
+    apt["program"] = json!("/bin/sh");
+    assert_eq!(
+        ClientMessage::decode(&apt.to_string()).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+    let mut apt = golden("apt");
+    apt["operation"] = json!("upgrade");
+    assert!(ClientMessage::decode(&apt.to_string()).is_err());
+    assert_eq!(
+        HelperMessage::decode(&golden("apt").to_string())
+            .unwrap_err()
+            .code,
+        ErrorCode::BadFrame
+    );
+    assert_eq!(
+        ClientMessage::decode(&golden("apt_done").to_string())
+            .unwrap_err()
+            .code,
+        ErrorCode::BadFrame
+    );
+    // The report carries the mode, never a bare bool.
+    let mut caps = golden("hello_ok");
+    caps["capabilities"]["root_package_manager"] = json!(false);
+    assert!(HelperMessage::decode(&caps.to_string()).is_err());
+    for mode in ["off", "auto", "on"] {
+        caps["capabilities"]["root_package_manager"] = json!({"mode": mode, "available": true});
+        HelperMessage::decode(&caps.to_string()).unwrap();
+    }
+    let error =
+        json!({"type":"error","code":"package_manager_unavailable","rule":"H13","message":"off"});
+    let decoded = HelperMessage::decode(&error.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), error);
 }

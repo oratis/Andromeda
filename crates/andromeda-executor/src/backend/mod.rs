@@ -9,7 +9,8 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use crate::proto::{
-    Account, ErrorMessage, HelperCapabilities, KillAllOk, LiveSpawn, SpawnId, SpawnRequest,
+    Account, AptRequest, ErrorMessage, HelperCapabilities, KillAllOk, LiveSpawn, SpawnId,
+    SpawnRequest,
 };
 use crate::spawner::{ClientError, ControlEvent, ProcessConnection, SpawnerClient};
 
@@ -47,6 +48,11 @@ pub trait SandboxBackend: Send + Sync + 'static {
     /// The latest handshake report; `None` without a helper.
     fn capabilities(&self) -> Option<HelperCapabilities>;
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>>;
+    /// The root apt channel (T06 §4.4.3). Backends without one refuse.
+    fn apt(&self, request: AptRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        let _ = request;
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
     fn attach(&self, id: SpawnId) -> BoxFut<'_, Result<ProcessConnection, BackendError>>;
     fn list(&self) -> BoxFut<'_, Result<Vec<LiveSpawn>, BackendError>>;
     fn kill_all(
@@ -172,6 +178,9 @@ impl SandboxBackend for HelperBackend {
     }
     fn attach(&self, id: SpawnId) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
         Box::pin(async move { Ok(self.client.attach(id).await?) })
+    }
+    fn apt(&self, request: AptRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async move { Ok(self.client.apt(request).await?) })
     }
     fn list(&self) -> BoxFut<'_, Result<Vec<LiveSpawn>, BackendError>> {
         Box::pin(async move { Ok(self.client.list().await?) })
