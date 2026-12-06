@@ -28,8 +28,9 @@ use crate::envbuild::{self, EnvContext};
 use crate::output::{Chunk, OutputBudget, Stream, Utf8Splitter};
 use crate::profile::{MemoryFallback, Profile, ProfileSet, related, within};
 use crate::proto::{
-    Account, Applied, HelperCapabilities, KillAllOk, OnDisconnect, ProfileName, Requirements,
-    Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest, Started, StdioMode, StdioPlan,
+    Account, Applied, HelperCapabilities, InetRule, KillAllOk, LandlockStatus, OnDisconnect,
+    ProfileName, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest, Started,
+    StdioMode, StdioPlan,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::{
@@ -415,14 +416,14 @@ impl ExecService {
     /// T02's `ctx.isolation.executor` for `profile`.
     #[must_use]
     pub fn predicted_attestation(&self, profile: &ProfileName) -> IsolationAttestation {
-        let boundary = self.inner.ctx.posture().boundary;
+        let posture = self.inner.ctx.posture();
         match self.inner.profiles.get(profile) {
-            Ok(profile) => attest::predicted(
+            Ok(profile) => attest::predicted_for(
                 self.inner.backend().capabilities().as_ref(),
                 &profile,
-                boundary,
+                &posture,
             ),
-            Err(_) => attest::none_attestation(boundary),
+            Err(_) => attest::none_attestation(posture.boundary),
         }
     }
 
@@ -1027,19 +1028,29 @@ impl Outcome {
     }
 }
 
+/// The network enforcement of a started process (T06 §4.9.2), from what
+/// the launcher applied rather than from what the handshake promised: the
+/// seccomp tier it installed (`applied.seccomp.inet`) and whether Landlock
+/// restricts TCP `connect` (`applied.landlock.net`). The packet filter is
+/// host-wide; it counts under the predicate the helper also used to pick
+/// the tier ([`EgressFilterReport::in_effect`]), and only if the tier shows
+/// the helper saw it too: with the filter in effect the helper installs
+/// `allow`, without it never `allow` for `none` or `gateway_only`.
+///
+/// [`EgressFilterReport::in_effect`]: crate::proto::EgressFilterReport::in_effect
 fn network_enforcement(
     need: NetworkNeed,
+    applied: &Applied,
     caps: &HelperCapabilities,
-    profile: &Profile,
 ) -> NetworkEnforcement {
-    let pf = caps.egress_filter.installed && caps.egress_filter.verified_at.is_some();
-    let seccomp = caps.seccomp.available;
+    let inet = applied.seccomp.as_ref().map(|s| s.inet);
+    let pf = caps.egress_filter.in_effect() && inet.is_none_or(|i| i == InetRule::Allow);
+    let landlock_net =
+        applied.landlock.net && applied.landlock.status == LandlockStatus::FullyEnforced;
     match need {
         _ if pf => NetworkEnforcement::Kernel,
-        NetworkNeed::None if seccomp => NetworkEnforcement::Kernel,
-        NetworkNeed::GatewayOnly if profile.landlock_net && caps.landlock.net => {
-            NetworkEnforcement::Partial
-        }
+        NetworkNeed::None if inet == Some(InetRule::DenyAll) => NetworkEnforcement::Kernel,
+        NetworkNeed::GatewayOnly if landlock_net => NetworkEnforcement::Partial,
         NetworkNeed::GatewayOnly | NetworkNeed::Allowlist => NetworkEnforcement::Cooperative,
         NetworkNeed::None | NetworkNeed::Full => NetworkEnforcement::None,
     }
@@ -1181,7 +1192,7 @@ async fn on_started(
     }
     // T02 decided on the prediction: a start that gives less is
     // killed (dropping the connection kills the process group).
-    let predicted = attest::predicted(Some(&job.caps), &job.profile, job.posture.boundary);
+    let predicted = attest::predicted_for(Some(&job.caps), &job.profile, &job.posture);
     let attestation = attest::from_applied(
         s,
         &job.request,
@@ -1199,7 +1210,7 @@ async fn on_started(
             "the started process has less isolation than predicted".into(),
         ));
     };
-    let enforcement = network_enforcement(job.request.network, &job.caps, &job.profile);
+    let enforcement = network_enforcement(job.request.network, &s.applied, &job.caps);
     let limits_applied = LimitsApplied {
         memory: if s.applied.cgroup {
             LimitMechanism::Cgroup
@@ -1657,4 +1668,133 @@ fn started_data(
         "attestation": attestation, "action_digest": job.action_digest, "launch_digest": applied.launch_digest,
         "pid": pid, "spawn_ms": u64::try_from(spawn.as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::proto::{AppliedLandlock, AppliedRlimits, AppliedSeccomp, HelperMessage, SpawnId};
+
+    fn caps(installed: bool, verified: bool) -> HelperCapabilities {
+        let text = include_str!("../tests/golden/hello_ok.json");
+        let HelperMessage::HelloOk(ok) = HelperMessage::decode(text).unwrap() else {
+            panic!("golden is not hello_ok");
+        };
+        let mut caps = *ok.capabilities.unwrap();
+        caps.egress_filter.installed = installed;
+        caps.egress_filter.verified_at = verified.then(Utc::now);
+        caps
+    }
+
+    fn applied(inet: Option<InetRule>, landlock_net: bool) -> Applied {
+        Applied {
+            spawn_id: SpawnId::new(),
+            launch_digest: String::new(),
+            program_resolved: "/usr/bin/true".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![],
+            no_new_privs: true,
+            rlimits: AppliedRlimits {
+                core: 0,
+                nofile: 1024,
+                cpu: None,
+                nproc: None,
+                address_space: None,
+            },
+            landlock: AppliedLandlock {
+                status: LandlockStatus::FullyEnforced,
+                abi: Some(4),
+                rules: 1,
+                net: landlock_net,
+                scopes: vec![],
+                skipped: vec![],
+            },
+            seccomp: inet.map(|inet| AppliedSeccomp {
+                policy: "standard".into(),
+                inet,
+            }),
+            cgroup: false,
+            hidden_ok: true,
+        }
+    }
+
+    /// The #138/#139 reviews: the claim follows what was applied, and an
+    /// installed but unverified filter counts for neither side.
+    #[test]
+    fn network_enforcement_follows_what_was_applied() {
+        use NetworkEnforcement as E;
+        use NetworkNeed as N;
+        let unverified = caps(true, false);
+        let verified = caps(true, true);
+        let none = caps(false, false);
+        // Handshake promises (seccomp, Landlock TCP) are not enough.
+        assert_eq!(
+            network_enforcement(N::None, &applied(None, false), &none),
+            E::None
+        );
+        assert_eq!(
+            network_enforcement(N::GatewayOnly, &applied(None, false), &none),
+            E::Cooperative
+        );
+        // An unverified filter is no filter.
+        assert_eq!(
+            network_enforcement(
+                N::GatewayOnly,
+                &applied(Some(InetRule::DenyDgramRaw), false),
+                &unverified
+            ),
+            E::Cooperative
+        );
+        assert_eq!(
+            network_enforcement(N::Full, &applied(Some(InetRule::Allow), false), &unverified),
+            E::None
+        );
+        // What the launcher installed.
+        assert_eq!(
+            network_enforcement(N::None, &applied(Some(InetRule::DenyAll), false), &none),
+            E::Kernel
+        );
+        assert_eq!(
+            network_enforcement(
+                N::GatewayOnly,
+                &applied(Some(InetRule::DenyDgramRaw), true),
+                &none
+            ),
+            E::Partial
+        );
+        // A verified filter, seen by the helper too (it installed `allow`).
+        assert_eq!(
+            network_enforcement(
+                N::GatewayOnly,
+                &applied(Some(InetRule::Allow), false),
+                &verified
+            ),
+            E::Kernel
+        );
+        // A tier that shows the helper did not see the filter.
+        assert_eq!(
+            network_enforcement(
+                N::GatewayOnly,
+                &applied(Some(InetRule::DenyDgramRaw), true),
+                &verified
+            ),
+            E::Partial
+        );
+        let mut partial = applied(Some(InetRule::DenyDgramRaw), true);
+        partial.landlock.status = LandlockStatus::PartiallyEnforced;
+        assert_eq!(
+            network_enforcement(N::GatewayOnly, &partial, &none),
+            E::Cooperative
+        );
+    }
+
+    #[test]
+    fn the_filter_is_in_effect_only_when_read_back() {
+        assert!(!caps(true, false).egress_filter.in_effect());
+        assert!(!caps(false, true).egress_filter.in_effect());
+        assert!(caps(true, true).egress_filter.in_effect());
+    }
 }

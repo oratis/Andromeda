@@ -161,6 +161,8 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 ### 4.4 全局约定
 
 现状（T10-3）：已实现 `--socket`、`--json`、`-q`；`--lang` 与中文目录随 T10-4，`--color`、`--yes` 随第一条用到它们的命令加入（输出目前不着色）。
+现状（T10-4）：`--lang` 只接受 `zh`、`en`（其他值是用法错误，退出 2）；没有 `--lang` 时取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中第一个已设置且非空的（POSIX 的顺序），
+以 `zh` 开头（不分大小写）取中文，否则英文。`--json` 时一律英文，包括 stderr 末行 JSON 里的 `message`：脚本读到的文字不随语言环境变化。
 `--json` 下出错时 stderr 末行的 `error` 取守护进程的错误码，CLI 自身的失败（连不上、版本不符等）记为 `cli_error`。
 退出码按 [`failure.rs`](../../../crates/andromeda-cli/src/failure.rs) 的表逐码锁定：上表未列出的码中，`exec_not_authorized`、`action_mismatch`、`authorization_stale`
 与 `ring0_immutable`、`approval_required`、`posture_violation` 一样为 5；`host_managed` 与其他 403 为 4；`limit_exceeded` 与 429 同为 9；其余 4xx、5xx 为 1。
@@ -492,7 +494,22 @@ andromeda mcp serve                                             # stdio 上的 M
 现状（T10-7 与 T11-6 同一个 PR）：`gate` 是隐藏的子命令组，另有 T11 §12 第 4 条的 `gate end`；会话解析按 T11 §4.5.2 第 3 步（`SESSION_ID` 映射）。
 `gate` 不读 `--json`、`--lang`：stderr 是写给模型的固定英文文案（T11 §4.5.3），不经消息目录。
 
-`mcp serve` 只做一件事：调用 T09 提供的阻塞式入口，把 stdin/stdout 交给它。日志走 stderr。
+`mcp serve` 把 stdin/stdout 交给 T09 提供的阻塞式入口（`andromeda_mcp::serve_with`），并负责它周围的整个进程（T10-10 评审后定案，与 T09 §5 一致）：
+`ControlApi` 在 T10 UNIX socket 客户端上的适配器与错误映射、`Config`（令牌列表含 `LISA_WEB_TOKEN`、会话、版本）、panic hook、信号处理。
+协议、结果格式与各工具在 `andromeda-mcp` 里，T09-3 至 T09-7 只改那个 crate。日志走 stderr。
+
+现状（T10-10，[`mcp.rs`](../../../crates/andromeda-cli/src/mcp.rs)）：进程在 stdin 关闭后以 0 退出，stdout 只有协议消息。
+
+- `api` 是 T10 UNIX socket 客户端的适配器（`--socket` → `ANDROMEDA_SOCKET` → 缺省路径）。错误映射：`ClientError::is_unreachable()`（socket 不存在、没人监听、
+  连接失败——包括权限被拒——或连接超时，都是什么都还没发出去）→ `andromedad_unreachable`，这是服务器唯一会重试的码；`EmptyResponse`、传输中断、流中断、
+  响应不可解析 → `internal_error`（请求可能已经送到，不能重试）；读写超时 → `timeout_local`；本地拼不出请求 → `internal_error`；版本不符 → `api_version_mismatch`；
+  非 2xx 保留守护进程的状态码、错误码、说明与 `details`。本地失败的说明是写给模型的固定短句（“结果未知，先查状态再决定是否重来”之类），
+  不用客户端给操作员的那段文字（其中有 `sudo andromeda rescue`、“Retry”）。
+- `Config.tokens` 取本进程的四个网关令牌变量与 `LISA_WEB_TOKEN`（≥ 16 字节）；缺 `LISA_WEB_TOKEN`（或列表为空）时在 stderr 写一条告警，服务照常运行。
+  `Config.session` 取非空的 `ANDROMEDA_SESSION`；`ANDROMEDA_LISA_SURFACE=web` 时忽略它并告警（`serve --web` 是多会话进程，不应有它，T11 §4.2.3；#162 评审后）。
+- panic hook 只打印 `andromeda mcp serve: internal error at <文件>:<行>; details withheld`，不打印消息：消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志。
+- SIGTERM、SIGINT、SIGHUP：信号线程调用 `Shutdown::cancel_all`（取消在途调用、拒绝新调用，至多等 5 秒），然后以 128 + 信号编号退出；处理器装不上时以 1 退出。
+- 工具列表目前为空，随 T09-3 至 T09-5 加入。
 
 #### 4.6.9 `state export` 与 `state import`
 
@@ -773,6 +790,18 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - 守护进程返回的 `message` 字段是英文；CLI 对 [00 §4.4](./00-conventions.md) 里的每个错误码有自己的本地化说明，把服务端的 `message` 附在后面。
   现状（T10-3）：目前只有 401、403（按主体与按原因）、`ring0_immutable`、`stopped` 有自己的说明；其余错误码的本地化说明与中文目录一起由 T10-4 补齐。
   `Who`（“uid=…(…)”）也由各语言文件渲染，不再有目录之外的英文。
+- 现状（T10-4，[`messages/`](../../../crates/andromeda-cli/src/messages/mod.rs)）：
+  - `zh.rs` 与 `en.rs` 各对 `Msg` 穷尽匹配。00 §4.4 的其余 21 个错误码是 `Code` 枚举，各有一句说明，后附守护进程的 `message`（“andromedad 原文：…”）；
+    不认识的码或没有码时给出请求、状态码与码。测试从 00 §4.4 的表里读出全部错误码，逐个确认目录有说明，所以那张表加了码而目录没跟上会失败。
+  - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
+    `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
+  - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`doctor` T10-6、`keys` T10-5、`rescue` T10-17、`resume` 与 `usage` T10-11），
+    命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
+  - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
+    （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。
+  - §6 的白名单测试：非测试代码里的 `print!`、`println!`、`eprint!`、`eprintln!` 只允许出现在 `output.rs`（打印渲染好的 `Msg`）、`gate/mod.rs`（`gate translate`）、
+    `main.rs`（v0.1 的 `task` 命令，T10-9 迁入目录）与 `shim/mod.rs`（`bwrap --version` 给 LISA 的固定行），各有次数上限；新加的调用点在登记或改走 `Output` 之前测试不过。
 
 ### 4.10 失败路径
 
@@ -831,7 +860,7 @@ CLI 没有配置文件。影响它的只有 §4.4 的全局参数与 [00 §6](./
 | 传输 | 对真实的 `andromedad` 路由与真实 UNIX socket：四种方法、chunked、长轮询、流式、版本头不符、连接被拒、socket 不存在。现状（T10-1、T10-2）：守护进程的 `/v2` 路由尚未在 socket 上提供，这些用例目前对真实 UNIX socket 上的脚本化服务端运行（逐字节写出、可控的停顿与断开）；`andromedad` 提供路由后（T04）改为对真实路由再跑一遍 |
 | 传输（保留） | `taskd.rs` 的 4 条解析器测试迁入 `client/http.rs`，其余 taskd 测试留在原处、改走共享客户端的 TCP 传输。TCP 模式的变化：连接超时由 10 秒改为 5 秒，传输类错误文案改为共享客户端的措辞（令牌相关的文案不变） |
 | 解析 | 每条命令的参数解析正反例；被移除的命令给出归档提示 |
-| Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份，存 `tests/golden/<命令>.<语言>.txt`；非 TTY、宽度固定为 100 列、时钟与 ID 固定 |
+| Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份；非 TTY、宽度固定为 100 列、时钟与 ID 固定。现状（T10-4）：文件在 `crates/andromeda-cli/golden/<名>.txt`，比对函数是二进制 crate 里的 `src/golden.rs`（`cfg(test)`），只给单元测试用；第一条在 `tests/` 下做按命令 golden 的工作项把它移到共享的测试辅助模块。`UPDATE_GOLDEN=1`（必须正好是 `1`）时重写 |
 | Golden（JSON） | `--json` 输出逐字节等于守护进程的响应体（证明 CLI 没有改写） |
 | 主体说明 | 分别以 root、操作员组成员、`lisa`、`agent`、陌生 UID 运行一条操作员命令，核对退出码与说明文案（容器内，多 UID） |
 | 退出码 | [00 §4.4](./00-conventions.md) 的每个错误码映射到 §4.4 的退出码，表驱动 |
@@ -857,7 +886,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-7 | `gate pre|post|prompt` 外壳 | T11 的协议、T10-2 | M1 | 2 人日 |
 | T10-8 | `exec`（流式、信号、退出码透传） | T06、T10-2 | M1 | 2 人日 |
 | T10-9 | `task` 默认目标改为 socket；移除 `hardware`、`migration` 并留占位 | T18、T04-5 | M1 | 1.5 人日 |
-| T10-10 | `mcp serve` 入口 | T09 | M1 | 0.5 人日 |
+| T10-10 | `mcp serve` 进程：入口、`ControlApi` 的 UDS 适配器与错误映射、`Config`（令牌列表含 `LISA_WEB_TOKEN`、会话）、panic hook、信号取消（T09 §5 的分工） | T09-1、T09-2、T10-2 | M1 | 1.5 人日 |
 | T10-11 | `audit tail|query`、`usage`、`services`、`stop`、`resume`、`harness describe` | T03、T05、T04-8、T08-4 | M1 | 3 人日 |
 | T10-12 | `approvals` 四条子命令：确认码、摘要回传、文本转义 | T04-10、F04 | M2 | 3 人日 |
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |

@@ -2,7 +2,7 @@
 //! T06 §5) the helper reads. `andromedad --check` validates the whole file;
 //! the helper parses only the sections it uses, strictly within each.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use andromeda_core::{InstallLayout, Paths, PathsConfig};
 use serde::Deserialize;
@@ -170,7 +170,15 @@ impl SpawnerConfig {
         };
         let cgroup_base = match s.cgroup_base.as_deref().unwrap_or("auto") {
             "auto" => CgroupBase::Auto,
-            path if path.starts_with('/') => CgroupBase::Path(path.into()),
+            // `..` would pass a component-wise `starts_with` against the
+            // cgroup2 mount and fail every spawn in the launcher later.
+            path if path.starts_with('/')
+                && !Path::new(path)
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir) =>
+            {
+                CgroupBase::Path(path.into())
+            }
             other => return Err(invalid(format!("spawner.cgroup_base {other:?}"))),
         };
         let a = view.accounts;
@@ -254,6 +262,7 @@ mod tests {
             // andromedad reads these only from [paths] (T04 §4.2).
             "schema = 1\nhome = \"/srv/a\"\n",
             "schema = 1\nruntime_dir = \"/run/a\"\n",
+            "schema = 1\n[spawner]\ncgroup_base = \"/sys/fs/cgroup/../etc\"\n",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
