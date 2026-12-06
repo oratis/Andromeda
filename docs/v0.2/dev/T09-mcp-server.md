@@ -343,6 +343,16 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - **期限**：等待时间从调用开始算，至多 45 秒（`CALL_BUDGET`，§4.4.4）；`wait_seconds` 缺省 30。
 - **执行表**：同时 8 个在运行时第 9 个回新码 `too_many_execs`（§4.4.4），不发任何请求；结束的保留 10 分钟。`exec_wait`、`exec_signal` 的 `exec_id` 必须是小写 UUID，
   不在本进程表里的回 `not_found`，也不向内核发信号。`exec_signal` 的 `sent` 在内核回 `delivered: false`（已退出）时为 `null`，`state` 取内核的应答。
+  #227 评审后：
+  - 名额在表锁内先预留再发请求，16 个并发调用也至多启动 8 个（`concurrent_calls_start_at_most_eight`）。
+  - 输出读过即丢，内存一并释放；结束的进程至多保留 8 个（`MAX_FINISHED`，最早的先走），查找时也清理，超过 10 分钟的查不到。
+  - 认领或自授权期间调用被取消（用户取消，或服务器停止）时不发 `/v2/exec`，回 `timeout_local`，调用保持未用（`a_call_cancelled_while_authorizing_starts_nothing`）。
+  - 服务器按 §4.5.1 把 schema 的长度与取值上限再查一遍（`argv` 1–256 项、每项至多 32768 字符，`command` 1–65536，`cwd`、`env` 值至多 4096，`timeout_seconds` 1–3600，`network` 两个取值），
+    超大的输入不会进入授权、审计与审批；`env` 另拒绝 `*_PROXY`（执行器本来也拒绝，T06 §4.12.4）。
+  - 审批摘要去掉控制字符、行分隔符与双向覆盖字符（U+202A–202E、U+2066–2069 等）。
+  - `stdout_bytes_total`、`stderr_bytes_total` 优先取 `exit` 事件的计数，执行器截断流之后流式字节会偏少。
+- **`serve --web` 下执行表跨会话共享**（已接受的残余风险，见 dev README §8）：表是进程级的，条目不记会话，所以同一个 `serve --web` 进程里的各会话共用 8 个名额，
+  知道 `exec_id`（v4 UUID）的另一个会话也能读它的输出或发信号，输出到达那个会话时不带原会话的污点。
 - **停止**：`andromeda_exec` 或 `andromeda_exec_wait` 被取消时向该进程发一次 TERM；输入结束（`serve` 返回前）与 `mcp serve` 收到信号时，向仍在运行、尚未发过 TERM 的进程各发一次（§4.8）。
   本服务器退出时流也随之断开，T06 会按 `client_disconnected` 结束进程，TERM 是在此之前的正常停止。
 - **已知局限**：首行 `accepted` 在调用线程上读取，期间察觉不到取消（客户端的 30 秒应答期限兜底；T06 在接受后立即写出该行）。输出中的终端控制字符原样进入围栏。

@@ -39,6 +39,10 @@ struct Daemon {
     fail: Option<ApiError>,
     /// `/v2/exec` alone is refused with this.
     refuse_exec: Option<ApiError>,
+    /// Claims wait here until this many have arrived.
+    claim_barrier: Option<Arc<std::sync::Barrier>>,
+    /// Set while the authorization is asked: the call is cancelled then.
+    cancel_on_authorize: Option<Arc<AtomicBool>>,
     claim: Value,
     decisions: Mutex<VecDeque<Value>>,
     taint: Result<Value, ApiError>,
@@ -52,6 +56,8 @@ impl Default for Daemon {
         Self {
             fail: None,
             refuse_exec: None,
+            claim_barrier: None,
+            cancel_on_authorize: None,
             claim: json!({"session": SESSION, "call": CLAIMED}),
             decisions: Mutex::default(),
             taint: Ok(json!({})),
@@ -146,8 +152,16 @@ impl ControlApi for Daemon {
                 message: "no matching claim".into(),
                 details: None,
             }),
-            "/v2/sessions/claim" => Ok(self.claim.clone()),
+            "/v2/sessions/claim" => {
+                if let Some(barrier) = &self.claim_barrier {
+                    barrier.wait();
+                }
+                Ok(self.claim.clone())
+            }
             _ if path.ends_with("/authorize") => {
+                if let Some(cancelled) = &self.cancel_on_authorize {
+                    cancelled.store(true, Ordering::SeqCst);
+                }
                 let decision = self.decisions.lock().unwrap().pop_front().unwrap();
                 Ok(complete(decision, body.unwrap()))
             }
@@ -390,6 +404,21 @@ fn local_checks_refuse_before_anything_is_sent() {
         json!({"argv": ["ls"], "wait_seconds": -1}),
         json!({"argv": ["ls"], "shell": true}),
         json!(["ls"]),
+        // The schema's limits (#227 review).
+        json!({"argv": []}),
+        json!({"argv": vec!["x"; 257]}),
+        json!({"argv": ["x".repeat(32_769)]}),
+        json!({"argv": [1]}),
+        json!({"command": ""}),
+        json!({"command": "x".repeat(65_537)}),
+        json!({"argv": ["ls"], "cwd": format!("/{}", "x".repeat(4096))}),
+        json!({"argv": ["ls"], "env": {"OK": "x".repeat(4097)}}),
+        json!({"argv": ["ls"], "timeout_seconds": 0}),
+        json!({"argv": ["ls"], "timeout_seconds": 3601}),
+        json!({"argv": ["ls"], "timeout_seconds": "60"}),
+        json!({"argv": ["ls"], "network": "open"}),
+        json!({"argv": ["ls"], "env": {"HTTPS_PROXY": "http://x"}}),
+        json!({"argv": ["ls"], "env": {"NO_PROXY": "*"}}),
     ] {
         let result = server.call("andromeda_exec", &input);
         assert_eq!(result["isError"], true, "{input}");
@@ -1349,4 +1378,162 @@ fn exec_results_are_locked() {
         "exec-truncated.txt",
         &crate::golden::compact_section("andromeda_exec: output over the limit", &truncated),
     );
+}
+
+/// #227 review: a call cancelled while it is authorized (the user, or the
+/// server stopping) starts nothing; the call stays unused.
+#[test]
+fn a_call_cancelled_while_authorizing_starts_nothing() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let daemon = Daemon {
+        claim: json!({"session": SESSION, "call": null}),
+        cancel_on_authorize: Some(Arc::clone(&cancelled)),
+        ..Daemon::default()
+    };
+    daemon.decisions.lock().unwrap().push_back(allow());
+    let server = Server::new(daemon, Some(SESSION));
+    let result = server.call_with(
+        "andromeda_exec",
+        &json!({"argv": ["rm", "-rf", "build"]}),
+        &cancelled,
+    );
+    assert!(
+        text(&result).starts_with("[andromeda:timeout_local] cancelled"),
+        "{}",
+        text(&result)
+    );
+    let asked: Vec<String> = server
+        .daemon
+        .asked()
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        asked.iter().any(|path| path.ends_with("/authorize")),
+        "{asked:?}"
+    );
+    assert!(!asked.iter().any(|path| path == "/v2/exec"), "{asked:?}");
+    assert!(server.table().running().is_empty());
+}
+
+/// #227 review: sixteen calls at once (the server takes 16) still start
+/// at most eight: each place is reserved under the table's lock before
+/// anything is sent. The claims wait for eight arrivals, so without the
+/// reservation all sixteen would get through.
+#[test]
+fn concurrent_calls_start_at_most_eight() {
+    let daemon = Daemon {
+        claim_barrier: Some(Arc::new(std::sync::Barrier::new(MAX_RUNNING))),
+        ..Daemon::default()
+    };
+    let mut held = Vec::new();
+    for index in 0..2 * MAX_RUNNING {
+        let process = daemon.process();
+        process
+            .send(accepted(&format!(
+                "3f0c9a1e-6b0e-4d1a-9a55-0000000000{index:02}"
+            )))
+            .unwrap();
+        held.push(process);
+    }
+    let server = Server::new(daemon, None);
+    let results: Vec<Value> = std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..2 * MAX_RUNNING)
+            .map(|_| {
+                scope.spawn(|| {
+                    server.call(
+                        "andromeda_exec",
+                        &json!({"argv": ["sleep", "60"], "wait_seconds": 0}),
+                    )
+                })
+            })
+            .collect();
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    let running = results
+        .iter()
+        .filter(|result| result["structuredContent"]["state"] == "running")
+        .count();
+    let refused = results
+        .iter()
+        .filter(|result| text(result).starts_with("[andromeda:too_many_execs]"))
+        .count();
+    assert_eq!((running, refused), (MAX_RUNNING, MAX_RUNNING));
+    assert_eq!(server.table().running().len(), MAX_RUNNING);
+    drop(held);
+}
+
+/// #227 review: output is dropped once read, and at most `MAX_FINISHED`
+/// finished processes are kept, the oldest going first; a lookup prunes.
+#[test]
+fn read_output_and_old_processes_are_let_go() {
+    let mut ring = Ring::new(STDOUT_RING);
+    ring.push(&vec![b'x'; 4096]);
+    let (bytes, lost) = ring.take();
+    assert_eq!((bytes.len(), lost), (4096, false));
+    assert_eq!(
+        ring.data.capacity(),
+        0,
+        "the read bytes' memory is given back"
+    );
+    ring.push(b"more");
+    assert_eq!(ring.take().0, b"more");
+
+    let table = ExecTable::default();
+    let ids: Vec<String> = (0..MAX_FINISHED + 4)
+        .map(|index| format!("3f0c9a1e-6b0e-4d1a-9a55-0000000000{index:02}"))
+        .collect();
+    for id in &ids {
+        let entry = Arc::new(Entry::default());
+        entry.interrupted("done".to_owned());
+        table.entries().insert(id.clone(), entry);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(table.get(&ids[0]).is_none(), "the oldest is gone");
+    assert_eq!(table.entries().len(), MAX_FINISHED);
+    assert!(table.get(ids.last().unwrap()).is_some());
+}
+
+/// The 45 s of a call count from its start: what claiming and authorizing
+/// took is not waited again.
+#[test]
+fn the_wait_is_cut_to_the_call_budget() {
+    assert_eq!(
+        budgeted(Duration::from_secs(30), Duration::from_secs(20)),
+        Duration::from_secs(25)
+    );
+    assert_eq!(
+        budgeted(Duration::from_secs(10), Duration::from_secs(1)),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        budgeted(Duration::from_secs(30), Duration::from_secs(50)),
+        Duration::ZERO
+    );
+}
+
+/// #227 review: the approval summary cannot be turned around by
+/// bidirectional overrides; the exit event's byte counts win over the
+/// streamed ones.
+#[test]
+fn summaries_lose_bidi_controls_and_counts_come_from_the_exit() {
+    let shown = summary(&json!({"argv": ["mv", "a", "\u{202e}gpj.exe", "\u{2066}x\u{2069}"]}));
+    assert!(
+        !shown.contains(['\u{202e}', '\u{2066}', '\u{2069}']),
+        "{shown:?}"
+    );
+    let daemon = Daemon::default();
+    let process = daemon.process();
+    for line in [
+        accepted(EXEC),
+        started(),
+        out("stdout", "tail\n"),
+        json!({"event": "exit", "exec": EXEC, "reason": "exited", "exit_code": 0, "signal": null,
+               "wall_ms": 5, "truncated": true, "error": null, "stdout_bytes": 1_203_311, "stderr_bytes": 0}),
+    ] {
+        process.send(line).unwrap();
+    }
+    let server = Server::new(daemon, None);
+    let result = server.call("andromeda_exec", &json!({"argv": ["make"]}));
+    assert_eq!(result["structuredContent"]["stdout_bytes_total"], 1_203_311);
 }
