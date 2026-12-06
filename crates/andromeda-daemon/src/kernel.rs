@@ -12,8 +12,6 @@
 //!   what needs isolation;
 //! - **brokers**: neither the gateway nor the privileged executor counts as
 //!   running;
-//! - **generation** (step 8, T08): generation 1, which is what the rules
-//!   startup compiles are (the built-in rules and the factory defaults).
 //!
 //! T04 replaces the snapshot ([`BootContext::replace`]) as those steps land.
 
@@ -73,13 +71,14 @@ impl std::fmt::Debug for BootContext {
 }
 
 impl BootContext {
-    /// What startup knows: `rules` (generation 1), the stop flag, the
-    /// gateway's model routes; the rest as the module says.
+    /// What startup knows: `rules` of the active `generation`, the stop
+    /// flag, the gateway's model routes; the rest as the module says.
     ///
     /// # Errors
     /// The pending posture cannot be digested.
     pub fn new(
         rules: Arc<RuleSet>,
+        generation: GenerationId,
         stopped: Arc<AtomicBool>,
         model_routes: Vec<(ProviderId, Vec<String>)>,
         now: DateTime<Utc>,
@@ -88,7 +87,7 @@ impl BootContext {
         let none = andromeda_executor::attest::none_attestation(posture.boundary);
         let snapshot = ContextSnapshot {
             rules,
-            generation: GenerationId::new(1).map_err(|e| e.to_string())?,
+            generation,
             posture_digest: posture.digest().map_err(|e| e.to_string())?,
             posture: Arc::new(posture),
             executor: Arc::new(none.clone()),

@@ -739,6 +739,7 @@ fn the_failure_code_table_is_pinned() {
         ("storage_unreadable", 6, 65),
         ("no_usable_generation", 8, 65),
         ("builtin_policy_invalid", 9, 65),
+        ("generation_policy_invalid", 9, 65),
         ("gateway_bind", 10, 69),
         ("secrets_config_invalid", 10, 78),
         ("secrets_unavailable", 10, 65),
