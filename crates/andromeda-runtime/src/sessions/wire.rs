@@ -2,17 +2,24 @@
 //! bodies and queries as they arrive, the responses as they leave, and the
 //! error mapping of §4.7.3. `andromedad` (T04) mounts handlers that parse
 //! with these types, call [`SessionService`](super::SessionService) and
-//! answer with these shapes; the goldens in `tests/session_service.rs`
-//! lock every one of them.
+//! answer with these shapes. The goldens lock every one of them byte for
+//! byte: `tests/golden/session_endpoints.ndjson` (each response from a real
+//! run, driven by handwritten requests) and `tests/golden/session_errors.ndjson`
+//! (each error's status and body), checked in `tests/session_service.rs`.
 //!
-//! Every request type rejects unknown fields (00 §4.1). Times the caller
-//! cannot set (a taint source's `at`) are not fields at all, so sending
-//! them is an unknown field.
+//! Every request type rejects unknown fields (00 §4.1), at every level:
+//! a nested object whose core type is lenient (v1 `Evidence`) has a strict
+//! type of its own here. Times the caller cannot set (a taint source's
+//! `at`) are not fields at all, so sending them is an unknown field.
+//! [`parse`] answers a body that does not parse with 400 `bad_request`.
+
+use std::collections::BTreeMap;
 
 use andromeda_core::{
     CallId, Evidence, OutcomeStatus, PermissionMode, SessionId, SessionOrigin, TaintKind,
 };
 use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,6 +29,17 @@ use super::service::{
     TaintInput,
 };
 use andromeda_core::Principal;
+
+/// A request body as the handlers read it: anything that does not parse
+/// (invalid JSON, a missing or unknown field at any level, an invalid ID)
+/// is 400 `bad_request` (T03 §4.7.3).
+///
+/// # Errors
+/// The 400 of a body that does not parse into `T`.
+pub fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, WireError> {
+    serde_json::from_slice(body)
+        .map_err(|e| WireError::from(&SessionError::BadRequest(e.to_string())))
+}
 
 /// `GET /v2/sessions/{id}?calls=<n>`: 20 by default, at most 200.
 pub const DEFAULT_CALLS: usize = 20;
@@ -85,7 +103,28 @@ pub struct OutcomeBody {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    pub evidence: Vec<Evidence>,
+    pub evidence: Vec<EvidenceBody>,
+}
+
+/// One item of an outcome's `evidence`: the fields of v1 `Evidence`, but
+/// strict. The core type takes unknown fields and is T01's to change.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceBody {
+    pub kind: String,
+    pub summary: String,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, String>,
+}
+
+impl From<EvidenceBody> for Evidence {
+    fn from(b: EvidenceBody) -> Self {
+        Self {
+            kind: b.kind,
+            summary: b.summary,
+            attributes: b.attributes,
+        }
+    }
 }
 
 impl From<OutcomeBody> for OutcomeReport {
@@ -99,7 +138,7 @@ impl From<OutcomeBody> for OutcomeReport {
             exit_code: b.exit_code,
             output_bytes: b.output_bytes,
             output_digest: b.output_digest,
-            evidence: b.evidence,
+            evidence: b.evidence.into_iter().map(Evidence::from).collect(),
             error: b.error,
         }
     }
