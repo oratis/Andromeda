@@ -23,6 +23,7 @@ pub mod posture;
 pub mod reload;
 pub mod secrets;
 pub mod startup;
+pub mod stop;
 pub mod supervisor;
 mod wire;
 

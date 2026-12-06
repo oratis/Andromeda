@@ -633,100 +633,41 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    /// T02 §4.10 rows 3–9 for a change (rows 1 and 2, Ring 0 and grant
-    /// coverage, are the risk floor and the coverage check above): the
-    /// confirmation it needs, or `None` for row 3, which overrides the
-    /// taint floor too. Every Ask is `always`; `once_per_session` never
-    /// applies to a change.
+    /// T02 §4.10 rows 1 and 3–9 for a change ([`change_rows`]), into
+    /// `out`: the confirmation it needs, or `None` for row 3, which
+    /// overrides the taint floor and the mode too. Row 1 denies here as
+    /// well as at the risk floor (step 3).
     fn ring_table(
         &self,
         c: &andromeda_core::ChangeClassification,
         out: &mut Outcome<'_>,
     ) -> Option<ConfirmationPolicy> {
-        use andromeda_core::{ChangeDirection, PrincipalSeparation, Ring};
-        let tainted = self.ctx.taint.is_tainted();
-        // Row 3: the operator's own proposal, when principals are separate.
-        if self.ctx.principal == Principal::Operator
-            && self.ctx.posture.principal_separation == PrincipalSeparation::Full
-        {
-            // What it overrides no longer explains the decision.
-            out.reasons.retain(|(c, _)| {
-                !matches!(c, ReasonCode::ModeAskMutating | ReasonCode::TaintedSession)
-            });
-            out.note(ReasonCode::OperatorProposed, "proposed by the operator");
-            return None;
-        }
-        Some(match c.ring {
-            Ring::Ring0 => ConfirmationPolicy::Always,
-            // Row 4: a tainted session's Ring 1 change, whatever its direction.
-            Ring::Ring1 if tainted => {
-                out.note(
-                    ReasonCode::TaintedSession,
-                    "the session has read untrusted content",
-                );
-                ConfirmationPolicy::Always
+        let rows = change_rows(
+            c,
+            self.ctx.principal,
+            self.ctx.posture.principal_separation,
+            self.ctx.taint.is_tainted(),
+        );
+        let need = match rows.rule {
+            ChangeRule::Deny => {
+                for (code, message) in rows.reasons {
+                    out.hit(code, message);
+                }
+                return Some(ConfirmationPolicy::Always);
             }
-            // Row 5.
-            Ring::Ring1 if c.direction == ChangeDirection::Loosen => {
-                out.note(ReasonCode::Ring1Loosen, "the change loosens Ring 1 rules");
-                ConfirmationPolicy::Always
+            ChangeRule::Allow => {
+                // What row 3 overrides no longer explains the decision.
+                out.reasons.retain(|(c, _)| {
+                    !matches!(c, ReasonCode::ModeAskMutating | ReasonCode::TaintedSession)
+                });
+                None
             }
-            // Row 6 (tighten or neutral) only for a change that carries
-            // none of rows 7–8's content: a "tightening" Ring 1 change with
-            // executable content, new egress, secret references or packages
-            // asks as Ring 2 would (G-S3).
-            Ring::Ring1 | Ring::Ring2 => Self::content_policy(c, tainted, out),
-        })
-    }
-
-    /// Rows 7–9 (and row 6's guard): `always` for executable content
-    /// (with `tainted_session` beside it when tainted), else for added
-    /// egress, secret references or packages; otherwise `never`.
-    fn content_policy(
-        c: &andromeda_core::ChangeClassification,
-        tainted: bool,
-        out: &mut Outcome<'_>,
-    ) -> ConfirmationPolicy {
-        // Row 7.
-        if c.executable {
-            out.note(
-                ReasonCode::ExecutableContent,
-                "the change adds executable content",
-            );
-            if tainted {
-                out.note(
-                    ReasonCode::TaintedSession,
-                    "the session has read untrusted content",
-                );
-            }
-            return ConfirmationPolicy::Always;
+            ChangeRule::Confirm(policy) => Some(policy),
+        };
+        for (code, message) in rows.reasons {
+            out.note(code, message);
         }
-        // Row 8.
-        let mut ask = false;
-        for (on, code, what) in [
-            (
-                !c.adds_egress.is_empty(),
-                ReasonCode::AddsEgress,
-                "egress hosts",
-            ),
-            (
-                !c.adds_secret_refs.is_empty(),
-                ReasonCode::AddsSecretRef,
-                "secret references",
-            ),
-            (!c.packages.is_empty(), ReasonCode::AddsPackage, "packages"),
-        ] {
-            if on {
-                ask = true;
-                out.note(code, format!("the change adds {what}"));
-            }
-        }
-        // Rows 6 and 9: everything else is allowed.
-        if ask {
-            ConfirmationPolicy::Always
-        } else {
-            ConfirmationPolicy::Never
-        }
+        need
     }
 
     #[allow(clippy::too_many_lines)] // one function per T02 §4.7 step block reads worse
@@ -1520,4 +1461,128 @@ pub fn evaluate_model_call(
         input_digest: "0".repeat(64),
     };
     evaluate(rules, envelope, &request, ctx)
+}
+
+/// What T02 §4.10 rows 1 and 3–9 say about one change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRows {
+    pub rule: ChangeRule,
+    /// Why, in row order.
+    pub reasons: Vec<(ReasonCode, String)>,
+}
+
+/// [`ChangeRows::rule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeRule {
+    /// Row 1: a Ring 0 change, whoever proposes it (`ring0_immutable`).
+    Deny,
+    /// Row 3: the operator's own proposal under full principal separation,
+    /// which overrides the taint floor and the mode as well.
+    Allow,
+    /// Rows 4–9: the confirmation the change needs. Every ask is `always`:
+    /// a change is never confirmed once for a session.
+    Confirm(ConfirmationPolicy),
+}
+
+/// T02 §4.10 rows 1 and 3–9 for a change proposed by `principal` (row 2,
+/// grant coverage, belongs to `evaluate`'s coverage check). Row 1 comes
+/// first, so nothing this returns allows a Ring 0 change (#277 review:
+/// row 3 used to come first, and only `evaluate`'s risk floor denied the
+/// operator's Ring 0 change). `evaluate` uses it for every
+/// `HarnessChange`; T08 uses it for a change no session proposes (the
+/// operator's, or the kernel's own drift revert, judged as tainted).
+#[must_use]
+pub fn change_rows(
+    c: &andromeda_core::ChangeClassification,
+    principal: Principal,
+    separation: andromeda_core::PrincipalSeparation,
+    tainted: bool,
+) -> ChangeRows {
+    use andromeda_core::{ChangeDirection, PrincipalSeparation, Ring};
+    let mut reasons = Vec::new();
+    let mut note = |code: ReasonCode, message: &str| {
+        if !reasons
+            .iter()
+            .any(|(c, _): &(ReasonCode, String)| *c == code)
+        {
+            reasons.push((code, message.to_owned()));
+        }
+    };
+    let ring1 = match c.ring {
+        // Row 1, before row 3: not even the operator.
+        Ring::Ring0 => {
+            note(ReasonCode::Ring0Immutable, "Ring 0 cannot be changed");
+            return ChangeRows {
+                rule: ChangeRule::Deny,
+                reasons,
+            };
+        }
+        Ring::Ring1 => true,
+        Ring::Ring2 => false,
+    };
+    // Row 3: the operator's own proposal, when principals are separate.
+    if principal == Principal::Operator && separation == PrincipalSeparation::Full {
+        note(ReasonCode::OperatorProposed, "proposed by the operator");
+        return ChangeRows {
+            rule: ChangeRule::Allow,
+            reasons,
+        };
+    }
+    let tainted_note = "the session has read untrusted content";
+    let confirmation = if ring1 && tainted {
+        // Row 4: a tainted session's Ring 1 change, whatever its direction.
+        note(ReasonCode::TaintedSession, tainted_note);
+        ConfirmationPolicy::Always
+    } else if ring1 && c.direction == ChangeDirection::Loosen {
+        // Row 5.
+        note(ReasonCode::Ring1Loosen, "the change loosens Ring 1 rules");
+        ConfirmationPolicy::Always
+    } else if c.executable {
+        // Row 7. Row 6 (tighten or neutral) only for a change that carries
+        // none of rows 7–8's content: a "tightening" Ring 1 change with
+        // executable content, new egress, secret references or packages
+        // asks as Ring 2 would (G-S3).
+        note(
+            ReasonCode::ExecutableContent,
+            "the change adds executable content",
+        );
+        if tainted {
+            note(ReasonCode::TaintedSession, tainted_note);
+        }
+        ConfirmationPolicy::Always
+    } else {
+        // Row 8; rows 6 and 9: everything else is allowed.
+        let mut ask = false;
+        for (on, code, what) in [
+            (
+                !c.adds_egress.is_empty(),
+                ReasonCode::AddsEgress,
+                "the change adds egress hosts",
+            ),
+            (
+                !c.adds_secret_refs.is_empty(),
+                ReasonCode::AddsSecretRef,
+                "the change adds secret references",
+            ),
+            (
+                !c.packages.is_empty(),
+                ReasonCode::AddsPackage,
+                "the change adds packages",
+            ),
+        ] {
+            if on {
+                ask = true;
+                note(code, what);
+            }
+        }
+        if ask {
+            ConfirmationPolicy::Always
+        } else {
+            ConfirmationPolicy::Never
+        }
+    };
+    ChangeRows {
+        rule: ChangeRule::Confirm(confirmation),
+        reasons,
+    }
 }
