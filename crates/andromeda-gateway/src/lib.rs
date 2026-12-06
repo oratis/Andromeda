@@ -39,6 +39,7 @@ pub mod meter;
 pub mod probe;
 pub mod proxy;
 pub mod registry;
+pub mod reload;
 pub mod secrets;
 pub mod token;
 pub mod upstream;
