@@ -11,13 +11,19 @@
 //!   when every new entry lies within some old entry;
 //! - **limits** (`[exec]`): no wider when no value rises.
 //!
-//! `ceiling` and the path variables are Ring 0: equal, or loosened. Equal
-//! kinds are neutral; the whole is `neutral` when every kind is, `tighten`
-//! when none loosened, `loosen` otherwise.
+//! `ceiling` and the path variables are Ring 0: equal, or loosened. A kind
+//! whose entries imply each other both ways (a renamed rule) is neutral;
+//! the whole is `neutral` when every kind is, `tighten` when none loosened,
+//! `loosen` otherwise.
+//!
+//! One check crosses kinds: the hosts LISA itself reaches unasked
+//! (`harness_egress_hosts`) depend on the templates and the egress entries
+//! together, and may grow when a template is removed; they must not grow
+//! (`harness_egress`).
 
 use std::path::Path;
 
-use andromeda_core::{ChangeDirection, ConfirmationPolicy, PermissionMode, Resource};
+use andromeda_core::{ChangeDirection, ConfirmationPolicy, PermissionMode, PostureKind, Resource};
 use serde::Serialize;
 
 use crate::paths::path_starts_with;
@@ -42,38 +48,81 @@ enum Kind {
     Loosen,
 }
 
+/// The same entries in any order. An entry that does not serialize is
+/// never the same as anything (so it cannot look neutral).
 fn same<T: Serialize>(a: &[T], b: &[T]) -> bool {
-    let key = |v: &[T]| {
-        let mut s: Vec<String> = v
+    let key = |v: &[T]| -> Option<Vec<String>> {
+        let mut s = v
             .iter()
-            .map(|x| serde_json::to_string(x).unwrap_or_default())
-            .collect();
+            .map(|x| serde_json::to_string(x).ok())
+            .collect::<Option<Vec<String>>>()?;
         s.sort();
-        s
+        Some(s)
     };
-    key(a) == key(b)
+    matches!((key(a), key(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// Restrictions: every old entry implied by a new one.
+/// Restrictions: every old entry implied by a new one. Both ways (a
+/// renamed rule): neutral.
 fn restrictions<T: Serialize>(old: &[T], new: &[T], implies: impl Fn(&T, &T) -> bool) -> Kind {
-    if same(old, new) {
+    let narrower = old.iter().all(|o| new.iter().any(|n| implies(n, o)));
+    if same(old, new) || narrower && new.iter().all(|n| old.iter().any(|o| implies(o, n))) {
         Kind::Neutral
-    } else if old.iter().all(|o| new.iter().any(|n| implies(n, o))) {
+    } else if narrower {
         Kind::Tighten
     } else {
         Kind::Loosen
     }
 }
 
-/// Allowances: every new entry within an old one.
+/// Allowances: every new entry within an old one. Both ways: neutral.
 fn allowances<T: Serialize>(old: &[T], new: &[T], within: impl Fn(&T, &T) -> bool) -> Kind {
-    if same(old, new) {
+    let narrower = new.iter().all(|n| old.iter().any(|o| within(n, o)));
+    if same(old, new) || narrower && old.iter().all(|o| new.iter().any(|n| within(o, n))) {
         Kind::Neutral
-    } else if new.iter().all(|n| old.iter().any(|o| within(n, o))) {
+    } else if narrower {
         Kind::Tighten
     } else {
         Kind::Loosen
     }
+}
+
+/// Every item of `new` matched to a different item of `old` it lies
+/// within (a bipartite matching): no part of the old allowance is granted
+/// twice, as a budget would be.
+fn injective_within<T>(new: &[T], old: &[T], within: impl Fn(&T, &T) -> bool) -> bool {
+    fn augment<T>(
+        n: usize,
+        new: &[T],
+        old: &[T],
+        within: &impl Fn(&T, &T) -> bool,
+        owner: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for o in 0..old.len() {
+            if seen[o] || !within(&new[n], &old[o]) {
+                continue;
+            }
+            seen[o] = true;
+            let free = match owner[o] {
+                None => true,
+                Some(m) => augment(m, new, old, within, owner, seen),
+            };
+            if free {
+                owner[o] = Some(n);
+                return true;
+            }
+        }
+        false
+    }
+    if new.len() > old.len() {
+        return false;
+    }
+    let mut owner = vec![None; old.len()];
+    (0..new.len()).all(|n| {
+        let mut seen = vec![false; old.len()];
+        augment(n, new, old, &within, &mut owner, &mut seen)
+    })
 }
 
 /// `a` is at least as strict as `b`.
@@ -200,7 +249,9 @@ fn resource_within(n: &Resource, o: &Resource) -> bool {
                 root: or,
                 access: oa,
             },
-        ) => path_starts_with(nr, or) && (na == oa || *na == andromeda_core::FileAccess::Read),
+            // Access only narrows from `read_write`: `write` does not include
+            // `read` (T01 `FileAccess::permits`), so `write` → `read` widens.
+        ) => path_starts_with(nr, or) && (na == oa || *oa == andromeda_core::FileAccess::ReadWrite),
         _ => false,
     }
 }
@@ -224,9 +275,17 @@ fn budget_within(n: &andromeda_core::Budget, o: &andromeda_core::Budget) -> bool
 }
 
 fn grant_set(n: &GrantSet, o: &GrantSet) -> bool {
-    n.resources
-        .iter()
-        .all(|r| o.resources.iter().any(|x| resource_within(r, x)))
+    // Each resource becomes a grant with the set's budget: with a budget,
+    // no old resource may stand for two new ones (a duplicate, or a root
+    // split in two), or its budget is granted twice.
+    let resources_ok = if n.budget.is_some() {
+        injective_within(&n.resources, &o.resources, resource_within)
+    } else {
+        n.resources
+            .iter()
+            .all(|r| o.resources.iter().any(|x| resource_within(r, x)))
+    };
+    resources_ok
         && policy_ge(n.confirmation, o.confirmation)
         && match (&n.budget, &o.budget) {
             (_, None) => true,
@@ -241,7 +300,11 @@ fn template(n: &Template, o: &Template) -> bool {
         && mode_ge(n.mode, o.mode)
         && (n.on_uncovered == o.on_uncovered || n.on_uncovered == OnUncovered::Deny)
         && n.ttl_seconds <= o.ttl_seconds
-        && n.grants.iter().all(|g| o.grants.contains(g))
+        // Counted: a set named twice is granted twice (with its budget).
+        && n.grants.iter().all(|g| {
+            n.grants.iter().filter(|x| *x == g).count()
+                <= o.grants.iter().filter(|x| *x == g).count()
+        })
         && budget_within(&n.budget, &o.budget)
         && match (n.egress_confirmation, o.egress_confirmation) {
             (_, None) => true,
@@ -291,43 +354,97 @@ fn equal_or_loosen<T: PartialEq>(a: &T, b: &T) -> Kind {
     if a == b { Kind::Neutral } else { Kind::Loosen }
 }
 
+/// An entry of the `harness-*` list (`host`, `host:port`, `.suffix:port`,
+/// `[v6]:port`): its host and its port, if any.
+fn split_entry(text: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').unwrap_or((rest, ""));
+        return (host, tail.strip_prefix(':').and_then(|p| p.parse().ok()));
+    }
+    if text.matches(':').count() >= 2 {
+        return (text, None);
+    }
+    match text.rsplit_once(':') {
+        Some((host, port)) => match port.parse() {
+            Ok(p) => (host, Some(p)),
+            Err(_) => (text, None),
+        },
+        None => (text, None),
+    }
+}
+
+/// LISA's own unasked egress (T02 §4.11) must not grow, in any posture:
+/// every new entry within an old one (host or suffix, and port).
+fn harness_egress(old: &RuleSet, new: &RuleSet) -> Kind {
+    let within = |n: &String, o: &String| {
+        let ((nh, np), (oh, op)) = (split_entry(n), split_entry(o));
+        host_within(nh, oh) && (op.is_none() || np == op)
+    };
+    let mut kind = Kind::Neutral;
+    for posture in [PostureKind::Disposable, PostureKind::Personal] {
+        let (o, n) = (
+            crate::egress::harness_egress_hosts(old, posture, &[]),
+            crate::egress::harness_egress_hosts(new, posture, &[]),
+        );
+        match allowances(&o, &n, within) {
+            Kind::Loosen => return Kind::Loosen,
+            Kind::Tighten => kind = Kind::Tighten,
+            Kind::Neutral => {}
+        }
+    }
+    kind
+}
+
 /// T02 §4.10: the direction from `old` to `new`.
 #[must_use]
 pub fn rules_direction(old: &RuleSet, new: &RuleSet) -> DirectionReport {
+    // Every field by name, so a new kind of rule fails to compile here
+    // until it has a direction.
+    let Compiled {
+        ceiling,
+        deny_path: o_deny_path,
+        deny_host: o_deny_host,
+        exec_rule: o_exec_rule,
+        human_only,
+        confirm: o_confirm,
+        egress: o_egress,
+        package: o_package,
+        exec: _,
+        grant_set: _,
+        template: o_template,
+        paths,
+    } = old.compiled();
     let (o, n) = (old.compiled(), new.compiled());
-    let ops = |c: &Compiled| -> Vec<String> {
-        let mut v: Vec<String> = c
-            .human_only
-            .iter()
-            .flat_map(|h| h.operations.clone())
-            .collect();
+    let ops = |h: &[crate::rules::schema::HumanOnly]| -> Vec<String> {
+        let mut v: Vec<String> = h.iter().flat_map(|h| h.operations.clone()).collect();
         v.sort();
         v.dedup();
         v
     };
-    let (oh, nh) = (ops(o), ops(n));
-    let kinds: [(&'static str, Kind); 12] = [
-        ("ceiling", equal_or_loosen(&o.ceiling, &n.ceiling)),
-        ("paths", equal_or_loosen(&o.paths, &n.paths)),
+    let (oh, nh) = (ops(human_only), ops(&n.human_only));
+    let kinds: [(&'static str, Kind); 13] = [
+        ("ceiling", equal_or_loosen(ceiling, &n.ceiling)),
+        ("paths", equal_or_loosen(paths, &n.paths)),
         (
             "deny_path",
-            restrictions(&o.deny_path, &n.deny_path, deny_path),
+            restrictions(o_deny_path, &n.deny_path, deny_path),
         ),
         (
             "deny_host",
-            restrictions(&o.deny_host, &n.deny_host, deny_host),
+            restrictions(o_deny_host, &n.deny_host, deny_host),
         ),
         (
             "exec_rule",
-            restrictions(&o.exec_rule, &n.exec_rule, exec_rule),
+            restrictions(o_exec_rule, &n.exec_rule, exec_rule),
         ),
         ("human_only", restrictions(&oh, &nh, |a, b| a == b)),
-        ("confirm", restrictions(&o.confirm, &n.confirm, confirm)),
-        ("egress", allowances(&o.egress, &n.egress, egress)),
-        ("package", allowances(&o.package, &n.package, package)),
+        ("confirm", restrictions(o_confirm, &n.confirm, confirm)),
+        ("egress", allowances(o_egress, &n.egress, egress)),
+        ("package", allowances(o_package, &n.package, package)),
         ("exec", exec(o, n)),
         ("grant_set", grant_sets(o, n)),
-        ("template", allowances(&o.template, &n.template, template)),
+        ("template", allowances(o_template, &n.template, template)),
+        ("harness_egress", harness_egress(old, new)),
     ];
     let loosened: Vec<&'static str> = kinds
         .iter()

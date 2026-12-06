@@ -568,13 +568,24 @@ evaluate(rules, env, req, ctx):
 | `confirm` | 新增；策略升级；匹配范围变大 | 删除；策略降级；匹配范围变小 |
 
 **现状（T02-11）**：[`direction.rs`](../../../crates/andromeda-policy/src/direction.rs) 的 `rules_direction(old, new) -> DirectionReport { direction, loosened, tightened }`，
-逐类给出“不变 / 收紧 / 放宽”，列出各自的种类名。三种形状：**限制**（`deny_path`、`deny_host`、`exec_rule`、`confirm`、`human_only`）在每条旧条目都被某条新条目蕴含时不放宽
-（根相同或上移、`any` 覆盖 `write`、`principals`/`ports` 去掉限定或变多；`deny` 覆盖 `ask`、`args_prefix` 变短；确认的匹配范围不变小、策略不降级）；
-**许可**（`egress`、`package`、`grant_set`、`template`）在每条新条目都落在某条旧条目之内时不放宽（主机 ⊆，后缀条目只覆盖子域、不覆盖裸域名；端口 ⊆；确认策略不降级；
-包名不出现新的 `*`、操作 ⊆；授权集合的资源与旧资源相同或文件根下移且访问不增，预算各维不升，同名集合才比较，新增集合即放宽；模板按 `(origin, posture)` 对应，
-模式不放宽、授权集合 ⊆、预算不升、有效期不延长、`ask` → `deny` 算收紧，新增模板即放宽）；**数值**（`[exec]`）任一值上升或 `default_profile` 改变即放宽。
-`ceiling` 与路径变量属 Ring 0：不等即放宽。证明不了的一律放宽。测试 [`tests/direction.rs`](../../../crates/andromeda-policy/tests/direction.rs)：
-P9 前半（同一规则恒为 `neutral`）、各种类两个方向的改动、混合时放宽优先，以及 P9 后半：每一组判为 `tighten` 的规则对上，一组覆盖工作区内外读写、出网、执行的请求在新规则下的判定都不比旧规则宽。
+逐类给出“不变 / 收紧 / 放宽”，列出各自的种类名。`Compiled` 按字段逐个解构（不带 `..`），新增一类规则不给出方向就编译不过。三种形状：
+- **限制**（`deny_path`、`deny_host`、`exec_rule`、`confirm`、`human_only`）：每条旧条目都被某条新条目蕴含时不放宽（根相同或上移、`any` 覆盖 `write`、`principals`/`ports`
+  去掉限定或变多；`deny` 覆盖 `ask`、`args_prefix` 变短；确认的匹配范围不变小、策略不降级）。
+- **许可**（`egress`、`package`、`grant_set`、`template`）：每条新条目都落在某条旧条目之内时不放宽。主机 ⊆，后缀条目只覆盖子域、不覆盖裸域名；端口 ⊆；确认策略不降级；
+  包名不出现新的 `*`、操作 ⊆。授权集合按名对应，新增集合即放宽：资源与旧资源相同，或文件根下移且访问只从 `read_write` 收窄（`write` 不含 `read`，`write` → `read` 是放宽）；
+  带预算的集合里每条新资源须对应**不同的**旧资源（二分匹配），重复资源或把一个根拆成两个都算放宽，否则预算被授予两次；预算各维不升。
+  模板按 `(origin, posture)` 对应，集合名按次数计（同一集合列两次即授予两次），模式不放宽、预算不升、有效期不延长、`ask` → `deny` 算收紧，新增模板即放宽。
+- **数值**（`[exec]`）：任一值上升或 `default_profile` 改变即放宽。
+
+`ceiling` 与路径变量属 Ring 0：不等即放宽。两边互相蕴含（例如只改了规则 id）算不变。一项跨类的检查 `harness_egress`：
+LISA 自己的出网不经确认可达的主机（`harness_egress_hosts`，两种姿态）取决于模板与出网条目的组合，去掉询问 `@egress` 的模板会让它变多；新列表的每一项都须落在旧列表某项之内（主机或后缀、端口）。
+证明不了的一律放宽；序列化失败不会被当成相同。
+
+测试 [`tests/direction.rs`](../../../crates/andromeda-policy/tests/direction.rs)：P9 前半（同一规则恒为 `neutral`）；各类两个方向的改动，含评审补的
+`grant_set` 的访问与预算、模板的重复与 `@egress`、`package`、`confirm`、`deny_host` 端口、`deny_path` 主体、后缀与裸域名、只改名；混合时放宽优先；
+P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 种编辑与 7 份附加规则），凡判为收紧或不变的，两边各自用 `envelope_spec` 为 8 种来源与姿态签发信封，
+约 30 个请求在新规则下的判定不比旧规则宽：效果，询问的种类（批准后同一调用再来一次是否放行），以及执行约束。
+编译期另拒绝两种会让模型调用全部被拒的配置（§9 第 9 条）：作用于 `model_call` 的确认规则、`confirmation` 不是 `never` 的含模型资源的授权集合。
 
 其余 Ring 1 种类的方向由 T08 按同一原则计算，约定如下：`HarnessParam` 里的默认权限模式、预算、有效期按上表 `template` 行；
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
@@ -837,7 +848,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    `envelope_spec` 不再拒绝有限预算：子会话预算取父剩余量的一半与父模板取小，复制过去的有限预算授权取该父授权剩余量的一半，
    `EnvelopeSpec.allocation`（父会话）与各 `GrantSpec.allocated_from`（父授权）给出要划走的量（§4.5），由 T03 在签发时以账本预留、子会话关闭时按实际用量结算（退回未用部分），
    崩溃恢复时退回已不存在的子会话的划拨（T03 §4.5）。孙会话从其父会话（即子会话）的预算里再划拨；子会话用完后，父会话可以再派生，没有共享计数。
-9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
+9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。已做（T02-11，#241）：两者编译时拒绝。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
 11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
 12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
