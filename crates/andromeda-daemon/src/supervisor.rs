@@ -73,6 +73,10 @@ pub struct SupervisorConfig {
     pub kill_wait: Duration,
     pub log_max_bytes: u64,
     pub log_keep: usize,
+    /// File probes under these directories are refused (the kernel's own
+    /// state: a probe there would leak, through the status, whether a path
+    /// exists). Boot passes the volume's `kernel/`.
+    pub probe_forbidden: Vec<PathBuf>,
 }
 
 impl SupervisorConfig {
@@ -90,6 +94,7 @@ impl SupervisorConfig {
             kill_wait: KILL_WAIT,
             log_max_bytes: LOG_MAX_BYTES,
             log_keep: LOG_KEEP,
+            probe_forbidden: Vec::new(),
         }
     }
 
@@ -123,7 +128,13 @@ pub enum ServiceEvent {
         bytes: Vec<u8>,
     },
     Exited(ExitInfo),
-    /// The spawn failed, was refused, or its connection broke.
+    /// The helper refused the spawn, with its error code (`blocked` after
+    /// an emergency stop, `too_many_spawns`, `profile_unknown`, …).
+    Refused {
+        code: String,
+        message: String,
+    },
+    /// A launcher step failed, or the process connection broke.
     Failed(String),
 }
 
@@ -133,7 +144,8 @@ pub struct ServiceProcess {
     pub signals: mpsc::Sender<Signal>,
 }
 
-/// Spawns service processes (the privileged helper in production).
+/// Spawns service processes (the privileged helper in production). An
+/// `Err` means the helper could not be reached at all.
 pub trait Launch: Send + Sync + 'static {
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ServiceProcess, String>>;
 }
@@ -170,14 +182,18 @@ impl Launch for SpawnerClient {
                                 Some(ProcessEvent::SpawnFailed(f)) => {
                                     ServiceEvent::Failed(format!("{}: {}", f.step, f.message))
                                 }
-                                Some(ProcessEvent::Rejected(m)) => {
-                                    ServiceEvent::Failed(format!("refused: {}", m.message))
-                                }
+                                Some(ProcessEvent::Rejected(m)) => ServiceEvent::Refused {
+                                    code: m.code.as_str().to_owned(),
+                                    message: m.message,
+                                },
                                 Some(ProcessEvent::Lost(m)) => ServiceEvent::Failed(format!("lost: {m}")),
                                 Some(ProcessEvent::Attached(_)) => continue,
                                 None => ServiceEvent::Failed("the helper connection closed".into()),
                             };
-                            let terminal = matches!(out, ServiceEvent::Exited(_) | ServiceEvent::Failed(_));
+                            let terminal = matches!(
+                                out,
+                                ServiceEvent::Exited(_) | ServiceEvent::Failed(_) | ServiceEvent::Refused { .. }
+                            );
                             if tx.send(out).await.is_err() || terminal {
                                 break;
                             }
@@ -200,19 +216,32 @@ impl Launch for SpawnerClient {
 }
 
 /// Where `service.*` audit records go (the T03 audit log in production).
+/// A record that cannot be written stops the service: rather unavailable
+/// than unaudited (T04 §4.12).
 pub trait ServiceAudit: Send + Sync + 'static {
-    fn record(&self, kind: &'static str, service: &str, data: Value) -> BoxFut<'_, ()>;
+    fn record(
+        &self,
+        kind: &'static str,
+        service: &str,
+        data: Value,
+    ) -> BoxFut<'_, Result<(), String>>;
 }
 
 impl ServiceAudit for AuditLog {
-    fn record(&self, kind: &'static str, service: &str, data: Value) -> BoxFut<'_, ()> {
+    fn record(
+        &self,
+        kind: &'static str,
+        service: &str,
+        data: Value,
+    ) -> BoxFut<'_, Result<(), String>> {
         let summary = format!("{kind} {service}");
         Box::pin(async move {
             let mut event = AuditEvent::new(kind, Principal::Kernel, summary);
             event.data = data;
-            if let Err(error) = self.append(event, Durability::Batched, Utc::now()).await {
-                tracing::error!(%error, kind, "could not audit a service event");
-            }
+            self.append(event, Durability::Batched, Utc::now())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         })
     }
 }
@@ -357,38 +386,70 @@ struct Service {
     cfg: SupervisorConfig,
     log: LogFile,
     state: watch::Sender<ServiceState>,
-    deps: Vec<watch::Receiver<ServiceState>>,
+    /// The services it comes after, by name.
+    deps: Vec<(String, watch::Receiver<ServiceState>)>,
     commands: mpsc::Receiver<Command>,
     shared: Arc<Shared>,
+    /// Why this service is never started (a probe that would read a
+    /// kernel directory).
+    refused: Option<String>,
 }
 
-/// How one run of a process ended.
+/// A run in which the program started.
+struct Ran {
+    exit: Option<ExitInfo>,
+    ready_for: Option<Duration>,
+}
+
+/// How one attempt ended.
 enum End {
-    Exited {
-        exit: ExitInfo,
-        ready_for: Option<Duration>,
+    /// The program ran and exited by itself.
+    Exited(Ran),
+    /// It ran but was not ready in time, and was stopped.
+    NotReady(Ran),
+    /// A launcher step failed or the connection broke.
+    Failed {
+        ran: Option<Ran>,
+        error: String,
     },
-    /// The spawn failed or the connection broke.
-    Failed(String),
-    /// Not ready within its timeout; stopped.
-    NotReady,
-    Stopped(oneshot::Sender<()>),
-    Restart,
+    /// The helper refused the spawn.
+    Refused {
+        code: String,
+        message: String,
+    },
+    /// The helper could not be reached.
+    Unavailable(String),
+    Stopped {
+        ran: Option<Ran>,
+        ack: oneshot::Sender<()>,
+    },
+    Restart(Option<Ran>),
+    /// An audit record could not be written; the program was stopped.
+    AuditFailed(Option<Ran>),
 }
 
-/// What to do after a run.
+/// What to do after an attempt.
 enum Next {
     Start,
     Park,
 }
 
+/// The waits of a service before it starts.
+enum DepWait {
+    Ready,
+    Stop(oneshot::Sender<()>),
+}
+
 impl Supervisor {
     /// Start supervising `services`: those whose `profiles` include the
     /// deployment profile (or name none), each once the services it comes
-    /// after are ready.
+    /// after are ready. A service that comes after one of another profile
+    /// does not wait for it. A service whose file probe lies under one of
+    /// `cfg.probe_forbidden` is never started and shows `Failed`.
     ///
     /// # Errors
-    /// An `after` that names no service in this profile, or a cycle.
+    /// The whole set fails `start_order` (a duplicate, an unknown name in
+    /// `after`, a cycle); T08 refuses such a generation before it is active.
     pub fn start(
         services: Vec<ServiceManifest>,
         deployment_profile: &str,
@@ -398,11 +459,14 @@ impl Supervisor {
         cfg: &SupervisorConfig,
         logs_dir: &Path,
     ) -> Result<Self, ManifestError> {
+        // Validated as a whole, then filtered, so a dependency that only
+        // exists under another profile is not an error here.
+        start_order(&services)?;
         let services: Vec<ServiceManifest> = services
             .into_iter()
             .filter(|s| s.profiles.is_empty() || s.profiles.iter().any(|p| p == deployment_profile))
             .collect();
-        let order: Vec<String> = start_order(&services)?
+        let order: Vec<String> = start_order(&services_without_absent_deps(&services))?
             .iter()
             .map(|n| n.as_str().to_owned())
             .collect();
@@ -414,7 +478,6 @@ impl Supervisor {
         let mut commands = BTreeMap::new();
         let mut receivers = BTreeMap::new();
         let mut states = BTreeMap::new();
-        // A receiver per service, for the services that come after it.
         let mut watchers: BTreeMap<String, watch::Receiver<ServiceState>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
         for name in &order {
@@ -424,32 +487,7 @@ impl Supervisor {
             let (state, watcher) = watch::channel(ServiceState::Stopped);
             states.insert(name.clone(), state);
             watchers.insert(name.clone(), watcher);
-            let spec = &by_name[name];
-            rows.insert(
-                name.clone(),
-                ServiceStatus {
-                    name: name.clone(),
-                    account: match spec.account {
-                        ServiceAccount::Harness => "harness",
-                        ServiceAccount::Tool => "tool",
-                    },
-                    source: match spec.source {
-                        andromeda_harness::ServiceSource::Builtin => "builtin",
-                        andromeda_harness::ServiceSource::Generation => "generation",
-                    },
-                    critical: spec.critical,
-                    state: ServiceState::Stopped,
-                    pid: None,
-                    started_at: None,
-                    ready_at: None,
-                    restarts_in_window: 0,
-                    window_seconds: cfg.crash_window.as_secs(),
-                    next_restart_in_ms: None,
-                    last_exit: None,
-                    detail: None,
-                    log: format!("logs/{name}.log"),
-                },
-            );
+            rows.insert(name.clone(), initial_status(&by_name[name], cfg));
         }
         let shared = Arc::new(Shared {
             status: StdMutex::new(rows),
@@ -462,8 +500,13 @@ impl Supervisor {
             let deps = spec
                 .after
                 .iter()
-                .filter_map(|d| watchers.get(d.as_str()).cloned())
+                .filter_map(|d| {
+                    watchers
+                        .get(d.as_str())
+                        .map(|w| (d.as_str().to_owned(), w.clone()))
+                })
                 .collect();
+            let refused = forbidden_probe(&spec, &cfg.probe_forbidden);
             let service = Service {
                 log: LogFile::new(logs_dir.join(format!("{name}.log")), cfg),
                 name: name.clone(),
@@ -476,6 +519,7 @@ impl Supervisor {
                 deps,
                 commands: receivers.remove(name).unwrap_or_else(|| unreachable!()),
                 shared: Arc::clone(&shared),
+                refused,
             };
             tokio::spawn(service.run());
         }
@@ -494,7 +538,8 @@ impl Supervisor {
     }
 
     /// `POST /v2/services/{name}/restart`: start it again now (a `Failed`
-    /// service with a fresh crash window). `None` for an unknown service.
+    /// or blocked service with a fresh crash window). `None` for an unknown
+    /// service.
     pub async fn restart(&self, name: &str) -> Option<ServiceState> {
         let tx = self.shared.commands.get(name)?;
         tx.send(Command::Restart).await.ok()?;
@@ -521,6 +566,57 @@ impl Supervisor {
     }
 }
 
+/// The services with `after` entries limited to services in the set.
+fn services_without_absent_deps(services: &[ServiceManifest]) -> Vec<ServiceManifest> {
+    let names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
+    services
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s.after.retain(|d| names.contains(&d.as_str()));
+            s
+        })
+        .collect()
+}
+
+/// Why a service's file probe may not run: it would tell, through the
+/// status the viewer can read, whether a path under a kernel directory
+/// exists.
+fn forbidden_probe(spec: &ServiceManifest, forbidden: &[PathBuf]) -> Option<String> {
+    let target = spec.ready.target.as_deref()?;
+    (spec.ready.kind == ReadyKind::File
+        && forbidden
+            .iter()
+            .any(|root| Path::new(target).starts_with(root)))
+    .then(|| format!("refused: the file probe {target} lies under a kernel directory"))
+}
+
+fn initial_status(spec: &ServiceManifest, cfg: &SupervisorConfig) -> ServiceStatus {
+    let name = spec.name.as_str().to_owned();
+    ServiceStatus {
+        account: match spec.account {
+            ServiceAccount::Harness => "harness",
+            ServiceAccount::Tool => "tool",
+        },
+        source: match spec.source {
+            andromeda_harness::ServiceSource::Builtin => "builtin",
+            andromeda_harness::ServiceSource::Generation => "generation",
+        },
+        critical: spec.critical,
+        state: ServiceState::Stopped,
+        pid: None,
+        started_at: None,
+        ready_at: None,
+        restarts_in_window: 0,
+        window_seconds: cfg.crash_window.as_secs(),
+        next_restart_in_ms: None,
+        last_exit: None,
+        detail: None,
+        log: format!("logs/{name}.log"),
+        name,
+    }
+}
+
 const fn signal_of(s: StopSignal) -> Signal {
     match s {
         StopSignal::Term => Signal::Term,
@@ -532,6 +628,9 @@ const fn signal_of(s: StopSignal) -> Signal {
     }
 }
 
+/// The audit could not be written: what the status says.
+const AUDIT_DOWN: &str = "the audit log is unavailable; not running unaudited";
+
 impl Service {
     fn set(&self, state: ServiceState, f: impl FnOnce(&mut ServiceStatus)) {
         if let Some(s) = self.shared.status().get_mut(&self.name) {
@@ -541,13 +640,23 @@ impl Service {
         self.state.send_replace(state);
     }
 
-    async fn audit(&self, kind: &'static str, data: Value) {
+    async fn audit(&self, kind: &'static str, data: Value) -> Result<(), String> {
         let mut data = data;
         data["service"] = json!(self.name);
-        self.audit.record(kind, &self.name, data).await;
+        self.audit.record(kind, &self.name, data).await
     }
 
     async fn run(mut self) {
+        if let Some(reason) = self.refused.take() {
+            self.set(ServiceState::Failed, |s| s.detail = Some(reason));
+            // Never started; a stop is answered, a restart changes nothing.
+            while let Some(cmd) = self.commands.recv().await {
+                if let Command::Stop(ack) = cmd {
+                    let _ = ack.send(());
+                }
+            }
+            return;
+        }
         let mut window: VecDeque<Instant> = VecDeque::new();
         let mut step = 0usize;
         let mut next = Next::Start;
@@ -557,6 +666,9 @@ impl Service {
                     Some(Command::Restart) => {
                         window.clear();
                         step = 0;
+                        // Read first: the borrow must end before `set` writes.
+                        let current = *self.state.borrow();
+                        self.set(current, |s| s.restarts_in_window = 0);
                     }
                     Some(Command::Stop(ack)) => {
                         let _ = ack.send(());
@@ -565,30 +677,50 @@ impl Service {
                     None => return,
                 }
             }
-            if let Some(ack) = self.wait_for_deps().await {
-                self.set(ServiceState::Stopped, |s| s.pid = None);
-                let _ = ack.send(());
-                next = Next::Park;
-                continue;
+            match self.wait_for_deps().await {
+                DepWait::Ready => {}
+                DepWait::Stop(ack) => {
+                    self.set(ServiceState::Stopped, |s| s.pid = None);
+                    let _ = ack.send(());
+                    next = Next::Park;
+                    continue;
+                }
             }
             let end = self.run_once().await;
             next = self.after(end, &mut window, &mut step).await;
         }
     }
 
-    /// Wait until every service this one comes after is ready. A stop
-    /// meanwhile is answered.
-    async fn wait_for_deps(&mut self) -> Option<oneshot::Sender<()>> {
+    /// Wait until every service this one comes after is ready, woken by
+    /// their state changes (never polling). A stop meanwhile is answered.
+    async fn wait_for_deps(&mut self) -> DepWait {
         loop {
-            if self.deps.iter().all(|d| *d.borrow() == ServiceState::Ready) {
-                return None;
-            }
+            let Some(i) = self
+                .deps
+                .iter()
+                .position(|(_, d)| *d.borrow() != ServiceState::Ready)
+            else {
+                return DepWait::Ready;
+            };
+            let waiting = format!("waiting for {}", self.deps[i].0);
+            self.set(ServiceState::Stopped, |s| {
+                s.detail = Some(waiting);
+                s.next_restart_in_ms = None;
+            });
+            let dep = &mut self.deps[i].1;
+            let commands = &mut self.commands;
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(50)) => {}
-                cmd = self.commands.recv() => match cmd {
-                    Some(Command::Stop(ack)) => return Some(ack),
-                    Some(Command::Restart) => {}
-                    None => return None,
+                changed = dep.changed() => {
+                    if changed.is_err() {
+                        // That service's task is gone: wait for a command.
+                        if let Some(Command::Stop(ack)) = commands.recv().await {
+                            return DepWait::Stop(ack);
+                        }
+                    }
+                }
+                cmd = commands.recv() => match cmd {
+                    Some(Command::Stop(ack)) => return DepWait::Stop(ack),
+                    Some(Command::Restart) | None => {}
                 }
             }
         }
@@ -605,7 +737,7 @@ impl Service {
         let request = self.requests.request(&self.spec, SpawnId::new());
         let mut process = match self.launch.spawn(request).await {
             Ok(p) => p,
-            Err(e) => return End::Failed(e),
+            Err(e) => return End::Unavailable(e),
         };
         let timeout = Duration::from_secs(u64::from(self.spec.ready.timeout_seconds));
         let start_deadline = Instant::now() + timeout;
@@ -613,47 +745,61 @@ impl Service {
         let mut ready_since: Option<Instant> = None;
         let probe = probe(self.spec.ready.clone(), timeout);
         tokio::pin!(probe);
+        let ran = |exit: Option<ExitInfo>, ready_since: Option<Instant>| Ran {
+            exit,
+            ready_for: ready_since.map(|t| t.elapsed()),
+        };
         loop {
             tokio::select! {
                 event = process.events.recv() => match event {
                     Some(ServiceEvent::Started { pid }) => {
                         started = true;
                         self.set(ServiceState::Starting, |s| s.pid = pid);
+                        if self.audit("service.started", json!({"pid": pid})).await.is_err() {
+                            let exit = self.stop_process(&mut process).await;
+                            return End::AuditFailed(Some(ran(exit, None)));
+                        }
                     }
                     Some(ServiceEvent::Output { bytes, .. }) => self.log.write(&bytes),
                     Some(ServiceEvent::Exited(exit)) => {
-                        return End::Exited { exit, ready_for: ready_since.map(|t| t.elapsed()) };
+                        return End::Exited(ran(Some(exit), ready_since));
                     }
-                    Some(ServiceEvent::Failed(e)) => return End::Failed(e),
-                    None => return End::Failed("the process connection closed".into()),
+                    Some(ServiceEvent::Refused { code, message }) => {
+                        return End::Refused { code, message };
+                    }
+                    Some(ServiceEvent::Failed(error)) => {
+                        return End::Failed { ran: started.then(|| ran(None, ready_since)), error };
+                    }
+                    None => {
+                        return End::Failed {
+                            ran: started.then(|| ran(None, ready_since)),
+                            error: "the process connection closed".into(),
+                        };
+                    }
                 },
                 ok = &mut probe, if started && ready_since.is_none() => {
                     if ok {
                         ready_since = Some(Instant::now());
-                        let pid = self.shared.status().get(&self.name).and_then(|s| s.pid);
                         self.set(ServiceState::Ready, |s| s.ready_at = Some(Utc::now()));
-                        self.audit("service.started", json!({"pid": pid})).await;
                     } else {
-                        self.stop_process(&mut process).await;
-                        return End::NotReady;
+                        let exit = self.stop_process(&mut process).await;
+                        return End::NotReady(ran(exit, None));
                     }
                 }
                 () = tokio::time::sleep_until(start_deadline), if !started => {
                     self.stop_process(&mut process).await;
-                    return End::NotReady;
+                    return End::Failed { ran: None, error: "did not start within its timeout".into() };
                 }
                 cmd = self.commands.recv() => match cmd {
                     Some(Command::Stop(ack)) => {
                         self.set(ServiceState::Stopping, |_| {});
                         let exit = self.stop_process(&mut process).await;
-                        self.exited(exit.as_ref(), "stopped").await;
-                        return End::Stopped(ack);
+                        return End::Stopped { ran: started.then(|| ran(exit, ready_since)), ack };
                     }
                     Some(Command::Restart) => {
                         self.set(ServiceState::Stopping, |_| {});
                         let exit = self.stop_process(&mut process).await;
-                        self.exited(exit.as_ref(), "restart").await;
-                        return End::Restart;
+                        return End::Restart(started.then(|| ran(exit, ready_since)));
                     }
                     None => {}
                 }
@@ -687,14 +833,16 @@ impl Service {
                 Some(ServiceEvent::Exited(exit)) => return Some(exit),
                 Some(ServiceEvent::Output { bytes, .. }) => self.log.write(&bytes),
                 Some(ServiceEvent::Started { .. }) => {}
-                Some(ServiceEvent::Failed(_)) | None => return None,
+                Some(ServiceEvent::Failed(_) | ServiceEvent::Refused { .. }) | None => return None,
             }
         }
     }
 
-    async fn exited(&self, exit: Option<&ExitInfo>, next: &str) {
+    /// The one `service.exited` record of a run that started.
+    async fn exited(&self, ran: &Ran, next: &str) -> Result<(), String> {
         let at = Utc::now();
         let current = *self.state.borrow();
+        let exit = ran.exit.as_ref();
         self.set(current, |s| {
             s.pid = None;
             s.last_exit = exit.map(|e| LastExit {
@@ -702,6 +850,9 @@ impl Service {
                 code: e.code,
                 signal: e.signal.clone(),
             });
+            if exit.is_none() {
+                s.detail = Some("the helper did not report the exit".into());
+            }
         });
         self.audit(
             "service.exited",
@@ -709,61 +860,129 @@ impl Service {
                 "code": exit.and_then(|e| e.code),
                 "signal": exit.and_then(|e| e.signal.clone()),
                 "oom_kill": exit.is_some_and(|e| e.oom_kill),
+                "ready": ran.ready_for.is_some(),
                 "next": next,
             }),
         )
-        .await;
+        .await
     }
 
-    /// Decide what follows a run (T04 §4.6).
+    /// Park after an audit failure: never run unaudited.
+    fn audit_down(&self) -> Next {
+        self.set(ServiceState::Failed, |s| {
+            s.pid = None;
+            s.detail = Some(AUDIT_DOWN.into());
+        });
+        Next::Park
+    }
+
+    /// Decide what follows an attempt (T04 §4.6), writing exactly one
+    /// `service.exited` for a run that started.
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
-        let detail = match end {
-            End::Stopped(ack) => {
+        let (ran, reason) = match end {
+            End::Stopped { ran, ack } => {
+                let audited = match &ran {
+                    Some(r) => self.exited(r, "stopped").await,
+                    None => Ok(()),
+                };
                 self.set(ServiceState::Stopped, |s| s.pid = None);
                 let _ = ack.send(());
+                return if audited.is_ok() {
+                    Next::Park
+                } else {
+                    self.audit_down()
+                };
+            }
+            End::Restart(ran) => {
+                if let Some(r) = &ran
+                    && self.exited(r, "restart").await.is_err()
+                {
+                    return self.audit_down();
+                }
+                let restarted = self
+                    .audit(
+                        "service.restarted",
+                        json!({"reason": "operator", "backoff_ms": 0}),
+                    )
+                    .await;
+                return if restarted.is_ok() {
+                    Next::Start
+                } else {
+                    self.audit_down()
+                };
+            }
+            End::AuditFailed(ran) => {
+                if let Some(r) = &ran {
+                    let _ = self.exited(r, "stopped").await;
+                }
+                return self.audit_down();
+            }
+            End::Refused { code, message } if code == "blocked" => {
+                // An emergency stop froze the account: not a crash. Resume
+                // (T04-8) or an operator restart starts it again.
+                self.set(ServiceState::Stopped, |s| {
+                    s.detail = Some(format!("blocked by an emergency stop: {message}"));
+                });
                 return Next::Park;
             }
-            End::Restart => {
-                self.audit(
-                    "service.restarted",
-                    json!({"reason": "operator", "backoff_ms": 0}),
-                )
-                .await;
-                return Next::Start;
+            End::Refused { code, message } if code == "too_many_spawns" => {
+                return self
+                    .retry_uncounted(format!("the helper is busy: {message}"))
+                    .await;
             }
-            End::Exited { exit, ready_for } => {
-                if ready_for.is_some_and(|d| d >= self.cfg.ready_reset) {
+            End::Unavailable(error) => {
+                return self
+                    .retry_uncounted(format!("the helper is unavailable: {error}"))
+                    .await;
+            }
+            End::Refused { code, message } => (None, format!("refused ({code}): {message}")),
+            End::Failed { ran, error } => (ran, error),
+            End::NotReady(ran) => (Some(ran), "not ready within its timeout".to_owned()),
+            End::Exited(ran) => {
+                if ran.ready_for.is_some_and(|d| d >= self.cfg.ready_reset) {
                     *step = 0;
                 }
                 let policy = self.spec.restart;
-                let clean = exit.code == Some(0);
+                let code = ran.exit.as_ref().and_then(|e| e.code);
+                let clean = code == Some(0);
                 // Not applicable here (exit 0 before ready), or done.
-                let done = (clean && ready_for.is_none() && policy != RestartPolicy::Always)
+                let done = (clean && ran.ready_for.is_none() && policy != RestartPolicy::Always)
                     || policy == RestartPolicy::Never
                     || (clean && policy == RestartPolicy::OnFailure);
-                self.set(ServiceState::Exited, |_| {});
-                let next = if done { "stopped" } else { "restart" };
-                self.exited(Some(&exit), next).await;
                 if done {
+                    self.set(ServiceState::Exited, |_| {});
+                    if self.exited(&ran, "stopped").await.is_err() {
+                        return self.audit_down();
+                    }
                     self.set(ServiceState::Stopped, |s| {
                         s.detail = clean.then(|| "exited 0".to_owned());
                     });
                     return Next::Park;
                 }
-                format!(
-                    "exited with {}",
-                    exit.code.map_or_else(
-                        || format!("signal {}", exit.signal.as_deref().unwrap_or("?")),
-                        |c| format!("code {c}")
-                    )
-                )
+                let how = ran.exit.as_ref().map_or_else(
+                    || "the helper did not report the exit".to_owned(),
+                    |e| {
+                        e.code.map_or_else(
+                            || format!("exited with signal {}", e.signal.as_deref().unwrap_or("?")),
+                            |c| format!("exited with code {c}"),
+                        )
+                    },
+                );
+                (Some(ran), how)
             }
-            End::Failed(e) => {
-                self.exited(None, "restart").await;
-                e
-            }
-            End::NotReady => "not ready within its timeout".to_owned(),
         };
+        self.counted_failure(ran, reason, window, step).await
+    }
+
+    /// A failure that counts toward the crash loop: back off and retry, or
+    /// `Failed` once the restart limit is reached in the window.
+    async fn counted_failure(
+        &mut self,
+        ran: Option<Ran>,
+        reason: String,
+        window: &mut VecDeque<Instant>,
+        step: &mut usize,
+    ) -> Next {
         let now = Instant::now();
         while window
             .front()
@@ -772,34 +991,73 @@ impl Service {
             window.pop_front();
         }
         if window.len() >= self.cfg.crash_max as usize {
+            self.set(ServiceState::Exited, |_| {});
+            let audited = match &ran {
+                Some(r) => self.exited(r, "failed").await,
+                // Never started: the transition itself is the record.
+                None => {
+                    self.audit(
+                        "service.exited",
+                        json!({"started": false, "next": "failed", "detail": reason}),
+                    )
+                    .await
+                }
+            };
+            let restarts = window.len();
             self.set(ServiceState::Failed, |s| {
-                s.restarts_in_window = window.len();
-                s.detail = Some(format!("crash loop: {detail}"));
+                s.restarts_in_window = restarts;
+                s.detail = Some(format!("crash loop: {reason}"));
             });
-            self.audit(
-                "service.exited",
-                json!({"next": "failed", "restarts_in_window": window.len(), "detail": detail}),
-            )
-            .await;
             if self.spec.critical {
                 let _ = self.shared.critical.send(self.name.clone());
             }
-            return Next::Park;
+            return if audited.is_ok() {
+                Next::Park
+            } else {
+                self.audit_down()
+            };
+        }
+        if let Some(r) = &ran {
+            self.set(ServiceState::Exited, |_| {});
+            if self.exited(r, "restart").await.is_err() {
+                return self.audit_down();
+            }
         }
         window.push_back(now);
         let delay = self.cfg.backoff(*step);
         *step += 1;
+        self.backoff(delay, reason, window.len()).await
+    }
+
+    /// The helper is unreachable or busy: retry at the longest backoff,
+    /// without counting toward the crash loop.
+    async fn retry_uncounted(&mut self, reason: String) -> Next {
+        let delay = self.cfg.backoff(usize::MAX);
+        let restarts = self
+            .shared
+            .status()
+            .get(&self.name)
+            .map_or(0, |s| s.restarts_in_window);
+        self.backoff(delay, reason, restarts).await
+    }
+
+    async fn backoff(&mut self, delay: Duration, reason: String, restarts: usize) -> Next {
         let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.set(ServiceState::Backoff, |s| {
-            s.restarts_in_window = window.len();
+            s.restarts_in_window = restarts;
             s.next_restart_in_ms = Some(ms);
-            s.detail = Some(detail.clone());
+            s.detail = Some(reason.clone());
         });
-        self.audit(
-            "service.restarted",
-            json!({"reason": detail, "backoff_ms": ms, "restarts_in_window": window.len()}),
-        )
-        .await;
+        if self
+            .audit(
+                "service.restarted",
+                json!({"reason": reason, "backoff_ms": ms, "restarts_in_window": restarts}),
+            )
+            .await
+            .is_err()
+        {
+            return self.audit_down();
+        }
         tokio::select! {
             () = tokio::time::sleep(delay) => Next::Start,
             cmd = self.commands.recv() => match cmd {
@@ -815,6 +1073,7 @@ impl Service {
 }
 
 /// Whether the service became ready within `timeout` (T04 §4.6 `[ready]`).
+/// Targets are loopback addresses only (checked with the manifest).
 async fn probe(ready: ReadySpec, timeout: Duration) -> bool {
     let target = ready.target.unwrap_or_default();
     let kind = ready.kind;
@@ -829,7 +1088,10 @@ async fn probe(ready: ReadySpec, timeout: Duration) -> bool {
                 ReadyKind::None | ReadyKind::Delay => true,
                 ReadyKind::Tcp => tokio::net::TcpStream::connect(&target).await.is_ok(),
                 ReadyKind::File => Path::new(&target).exists(),
-                ReadyKind::Http => http_ok(&target).await,
+                // One attempt never takes the whole readiness timeout.
+                ReadyKind::Http => tokio::time::timeout(PROBE_ATTEMPT, http_ok(&target))
+                    .await
+                    .unwrap_or(false),
             };
             if ok {
                 return;
@@ -841,15 +1103,16 @@ async fn probe(ready: ReadySpec, timeout: Duration) -> bool {
     .is_ok()
 }
 
+/// The longest one HTTP probe attempt may take.
+const PROBE_ATTEMPT: Duration = Duration::from_secs(2);
+
 /// `GET` the URL over HTTP/1.0; 2xx and 3xx count as ready.
 async fn http_ok(url: &str) -> bool {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
-    let (authority, path) = rest
-        .split_once('/')
-        .map_or((rest, "/".to_owned()), |(a, p)| (a, format!("/{p}")));
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
     let Ok(mut stream) = tokio::net::TcpStream::connect(authority).await else {
         return false;
     };

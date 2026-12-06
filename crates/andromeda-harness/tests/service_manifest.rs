@@ -98,6 +98,16 @@ fn a_generation_cannot_reach_what_is_reserved() {
     }
     let err = generation("other", &minimal("m", "")).unwrap_err();
     assert_eq!(err.code(), "reference_invalid");
+    // Reserved names: the built-in service and the daemon's own logs.
+    for name in ["lisa", "andromedad", "rescue"] {
+        assert!(generation(name, &minimal(name, "")).is_err(), "{name}");
+    }
+    // NUL in an argument or a value, and a relative directory.
+    let nul = minimal("n", "").replace("\"/usr/bin/true\"", "\"/usr/bin/true\", \"a\\u0000b\"");
+    assert!(generation("n", &nul).is_err());
+    assert!(generation("n", &minimal("n", "env = { A = \"x\\u0000\" }\n")).is_err());
+    let relative = minimal("c", "").replace("cwd = \"/workspace\"", "cwd = \"workspace\"");
+    assert!(generation("c", &relative).is_err());
     // A tool service names its sandbox profile.
     let text = minimal("p", "").replace("profile = \"desktop\"\n", "");
     assert!(generation("p", &text).is_err());
@@ -124,6 +134,25 @@ fn readiness_and_stop_are_checked() {
         ("kind = \"none\"\ntarget = \"x\"", false),
         ("kind = \"tcp\"", false),
         ("kind = \"none\"\ntimeout_seconds = 0", false),
+        ("kind = \"tcp\"\ntarget = \"[::1]:5900\"", true),
+        ("kind = \"http\"\ntarget = \"http://127.0.0.1:8080\"", true),
+        // Review blocker (#197): the kernel never resolves a name or probes
+        // a remote address, and a path cannot smuggle a second request.
+        ("kind = \"tcp\"\ntarget = \"x.attacker.example:80\"", false),
+        ("kind = \"tcp\"\ntarget = \"localhost:80\"", false),
+        ("kind = \"tcp\"\ntarget = \"10.0.0.1:80\"", false),
+        (
+            "kind = \"http\"\ntarget = \"http://evil.example:80/\"",
+            false,
+        ),
+        (
+            "kind = \"http\"\ntarget = \"http://127.0.0.1:5757/x HTTP/1.0\\r\\n\\r\\nPOST /a\"",
+            false,
+        ),
+        (
+            "kind = \"http\"\ntarget = \"http://127.0.0.1:5757/a b\"",
+            false,
+        ),
     ] {
         let text = minimal("r", &format!("[ready]\n{ready}\n"));
         assert_eq!(generation("r", &text).is_ok(), ok, "{ready}");

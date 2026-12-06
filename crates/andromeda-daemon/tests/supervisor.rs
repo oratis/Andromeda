@@ -26,8 +26,12 @@ enum Script {
     Exit { code: i32, after: Duration },
     /// Starts and runs until signalled; a stubborn one ignores all but KILL.
     Run { stubborn: bool },
-    /// The helper refuses the spawn.
+    /// The launcher fails (an exec step).
     SpawnFails,
+    /// The helper refuses the spawn with this error code.
+    Refused(&'static str),
+    /// The helper cannot be reached.
+    Unavailable,
 }
 
 struct Fake {
@@ -83,11 +87,32 @@ impl Launch for Fake {
             .unwrap_or_else(|| self.default.lock().unwrap().clone());
         let seen = Arc::clone(&self.signals);
         Box::pin(async move {
-            if matches!(script, Script::SpawnFails) {
-                return Err("program not found".into());
+            if matches!(script, Script::Unavailable) {
+                return Err("connection refused".into());
             }
             let (tx, rx) = mpsc::channel(16);
             let (signals, mut signal_rx) = mpsc::channel::<Signal>(4);
+            if let Script::Refused(code) = script {
+                let _ = tx
+                    .send(ServiceEvent::Refused {
+                        code: code.into(),
+                        message: "refused".into(),
+                    })
+                    .await;
+                return Ok(ServiceProcess {
+                    events: rx,
+                    signals,
+                });
+            }
+            if matches!(script, Script::SpawnFails) {
+                let _ = tx
+                    .send(ServiceEvent::Failed("exec: program not found".into()))
+                    .await;
+                return Ok(ServiceProcess {
+                    events: rx,
+                    signals,
+                });
+            }
             tokio::spawn(async move {
                 let _ = tx.send(ServiceEvent::Started { pid: Some(42) }).await;
                 let _ = tx
@@ -99,7 +124,7 @@ impl Launch for Fake {
                 let (stubborn, deadline) = match script {
                     Script::Exit { code, after } => (false, Some((code, after))),
                     Script::Run { stubborn } => (stubborn, None),
-                    Script::SpawnFails => unreachable!(),
+                    _ => unreachable!(),
                 };
                 let sleep = tokio::time::sleep(deadline.map_or(Duration::from_secs(3600), |d| d.1));
                 tokio::pin!(sleep);
@@ -131,12 +156,26 @@ impl Launch for Fake {
 }
 
 #[derive(Default)]
-struct Audit(Mutex<Vec<(String, Value)>>);
+struct Audit(Mutex<Vec<(String, Value)>>, std::sync::atomic::AtomicBool);
 
 impl ServiceAudit for Audit {
-    fn record(&self, kind: &'static str, _service: &str, data: Value) -> BoxFut<'_, ()> {
-        self.0.lock().unwrap().push((kind.to_owned(), data));
-        Box::pin(async {})
+    fn record(
+        &self,
+        kind: &'static str,
+        _service: &str,
+        data: Value,
+    ) -> BoxFut<'_, Result<(), String>> {
+        let failing = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        if !failing {
+            self.0.lock().unwrap().push((kind.to_owned(), data));
+        }
+        Box::pin(async move {
+            if failing {
+                Err("disk full".into())
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -177,6 +216,7 @@ fn cfg() -> SupervisorConfig {
         kill_wait: Duration::from_secs(5),
         log_max_bytes: 1024,
         log_keep: 2,
+        probe_forbidden: vec![],
     }
 }
 
@@ -292,6 +332,19 @@ async fn a_crash_loop_fails_and_an_operator_restart_recovers() {
     // The first run and three restarts.
     assert_eq!(fake.spawned().len(), 4);
     assert_eq!(r.audit.count("service.restarted"), 3);
+    // One start and one exit per run; the last exit says `failed`, once.
+    assert_eq!(r.audit.count("service.started"), 4);
+    assert_eq!(r.audit.count("service.exited"), 4);
+    let nexts: Vec<String> = r
+        .audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k == "service.exited")
+        .map(|(_, d)| d["next"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(nexts, ["restart", "restart", "restart", "failed"]);
     let s = state(&r, "svc");
     assert_eq!(s.restarts_in_window, 3);
     assert!(s.detail.unwrap().contains("crash loop"));
@@ -307,6 +360,8 @@ async fn a_crash_loop_fails_and_an_operator_restart_recovers() {
         state(&r, "svc").state == ServiceState::Ready
     })
     .await;
+    // The operator restart cleared the window.
+    assert_eq!(state(&r, "svc").restarts_in_window, 0);
     assert_eq!(r.sup.restart("ghost").await, None);
     r.sup.stop_all().await;
 }
@@ -445,4 +500,183 @@ async fn a_tcp_probe_waits_for_the_port() {
     wait_for("ready", || state(&r, "web").state == ServiceState::Ready).await;
     drop(listener);
     r.sup.stop_all().await;
+}
+
+/// Review minor 1 (#197): a helper refusal keeps its code. `blocked` (an
+/// emergency stop froze the account) parks the service without counting a
+/// crash or reporting a critical failure; an unreachable helper is retried
+/// without ever reaching `Failed`.
+#[tokio::test]
+async fn helper_refusals_are_not_crashes() {
+    let fake = Fake::new(Script::Refused("blocked"));
+    let r = start(
+        vec![service("lisa_like", "critical = true\n")],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    let mut critical = r.sup.critical_failures();
+    wait_for("blocked", || {
+        state(&r, "lisa_like")
+            .detail
+            .is_some_and(|d| d.contains("emergency stop"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(state(&r, "lisa_like").state, ServiceState::Stopped);
+    assert_eq!(fake.spawned().len(), 1, "no retries while blocked");
+    assert!(critical.try_recv().is_err());
+    // Resumed by a restart once unblocked.
+    *fake.default.lock().unwrap() = Script::Run { stubborn: false };
+    r.sup.restart("lisa_like").await;
+    wait_for("ready", || {
+        state(&r, "lisa_like").state == ServiceState::Ready
+    })
+    .await;
+    r.sup.stop_all().await;
+
+    let fake = Fake::new(Script::Unavailable);
+    let r = start(vec![service("svc", "")], Arc::clone(&fake), &cfg());
+    wait_for("many attempts", || fake.spawned().len() >= 8).await;
+    let s = state(&r, "svc");
+    assert_ne!(s.state, ServiceState::Failed);
+    assert!(s.detail.unwrap().contains("unavailable"));
+    assert_eq!(r.audit.count("service.exited"), 0);
+    r.sup.stop_all().await;
+    assert_eq!(state(&r, "svc").state, ServiceState::Stopped);
+}
+
+/// Review minor 4 (#197): a service whose start cannot be audited is
+/// stopped and not restarted (rather unavailable than unaudited).
+#[tokio::test]
+async fn a_start_that_cannot_be_audited_is_stopped() {
+    let fake = Fake::new(Script::Run { stubborn: false });
+    let logs = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    audit.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sup = Supervisor::start(
+        vec![service("svc", "")],
+        "cli",
+        &(Arc::clone(&fake) as Arc<dyn Launch>),
+        &(requests() as Arc<dyn andromeda_daemon::supervisor::ServiceRequests>),
+        &(Arc::clone(&audit) as Arc<dyn ServiceAudit>),
+        &cfg(),
+        logs.path(),
+    )
+    .unwrap();
+    let status = || sup.status().into_iter().next().unwrap();
+    wait_for("failed", || status().state == ServiceState::Failed).await;
+    assert!(status().detail.unwrap().contains("audit"));
+    assert_eq!(fake.signals(), [Signal::Term]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.spawned().len(), 1);
+}
+
+/// Review minors 2 and blocker (#197): a dependency that exists only under
+/// another deployment profile is not waited for; a file probe under a
+/// kernel directory is refused and never spawned.
+#[tokio::test]
+async fn foreign_dependencies_and_kernel_probes() {
+    let display = service("desktop_display", "profiles = [\"gui\"]\n");
+    let panel = service("panel", "after = [\"desktop_display\"]\n");
+    let kernel_dir = tempfile::tempdir().unwrap();
+    let snoop = service(
+        "snoop",
+        &format!(
+            "[ready]\nkind = \"file\"\ntarget = \"{}\"\ntimeout_seconds = 5\n",
+            kernel_dir.path().join("keys/signing.key").display()
+        ),
+    );
+    let mut c = cfg();
+    c.probe_forbidden = vec![kernel_dir.path().to_owned()];
+    let r = start(
+        vec![display, panel, snoop],
+        Fake::new(Script::Run { stubborn: false }),
+        &c,
+    );
+    wait_for("panel ready", || {
+        state(&r, "panel").state == ServiceState::Ready
+    })
+    .await;
+    let s = state(&r, "snoop");
+    assert_eq!(s.state, ServiceState::Failed);
+    assert!(s.detail.unwrap().contains("kernel directory"));
+    assert!(r.fake.spawned().iter().all(|q| q.label != "service:snoop"));
+    assert_eq!(r.sup.status().len(), 2, "desktop_display is gui-only");
+    r.sup.stop_all().await;
+}
+
+/// The HTTP and delay probes; a stop during backoff and a restart while
+/// running (review: untested paths).
+#[tokio::test]
+async fn http_and_delay_probes_stop_in_backoff_and_restart_while_running() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+        }
+    });
+    let http = service(
+        "web",
+        &format!(
+            "[ready]\nkind = \"http\"\ntarget = \"http://127.0.0.1:{port}/healthz\"\ntimeout_seconds = 5\n"
+        ),
+    );
+    let delay = service("slow", "[ready]\nkind = \"delay\"\ntarget = \"1\"\n");
+    let r = start(
+        vec![http, delay],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("web ready", || {
+        state(&r, "web").state == ServiceState::Ready
+    })
+    .await;
+    wait_for("slow ready", || {
+        state(&r, "slow").state == ServiceState::Ready
+    })
+    .await;
+    // Restart while running: stopped, started again, audited as operator.
+    r.sup.restart("web").await;
+    wait_for("two spawns of web", || {
+        r.fake
+            .spawned()
+            .iter()
+            .filter(|q| q.label == "service:web")
+            .count()
+            == 2
+    })
+    .await;
+    let operator = r
+        .audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(k, d)| k == "service.restarted" && d["reason"] == "operator");
+    assert!(operator);
+    r.sup.stop_all().await;
+
+    // A stop while backing off.
+    let mut c = cfg();
+    c.backoff = vec![Duration::from_secs(30)];
+    let r = start(
+        vec![service("crashy", "")],
+        Fake::new(Script::Exit {
+            code: 1,
+            after: Duration::ZERO,
+        }),
+        &c,
+    );
+    wait_for("backoff", || {
+        state(&r, "crashy").state == ServiceState::Backoff
+    })
+    .await;
+    r.sup.stop_all().await;
+    assert_eq!(state(&r, "crashy").state, ServiceState::Stopped);
+    assert_eq!(r.fake.spawned().len(), 1);
 }

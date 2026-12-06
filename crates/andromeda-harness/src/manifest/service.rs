@@ -213,13 +213,31 @@ fn env_name(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
-/// `host:port` with a port in 1..=65535 and a non-empty host.
-fn host_port(text: &str) -> bool {
-    let Some((host, port)) = text.rsplit_once(':') else {
-        return false;
-    };
-    !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
+/// A loopback IP literal with a port: `127.x.x.x:port` or `[::1]:port`.
+/// The probe runs as the kernel account, which the packet filter does not
+/// restrict, so a host name (resolved by the kernel: a DNS channel) or a
+/// remote address is never probed.
+fn loopback_port(text: &str) -> bool {
+    text.parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback() && a.port() > 0)
 }
+
+/// An HTTP probe path: `/` then visible ASCII only (no space or control
+/// character that could end the request line and smuggle another).
+fn probe_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 256 && path.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Names that are not services: the built-in `lisa` and the names of the
+/// daemon's own logs (F06), which a service log must never replace.
+pub const RESERVED_SERVICE_NAMES: &[&str] = &[
+    "lisa",
+    "andromedad",
+    "andromeda",
+    "rescue",
+    "init",
+    "startup",
+];
 
 fn check_ready(file: &str, ready: &ReadySpec) -> Result<(), ManifestError> {
     let bad = |message: &str| Err(ManifestError::new(file, format!("[ready] {message}")));
@@ -231,15 +249,21 @@ fn check_ready(file: &str, ready: &ReadySpec) -> Result<(), ManifestError> {
         (ReadyKind::None, None) => Ok(()),
         (ReadyKind::None, Some(_)) => bad("kind = \"none\" takes no target"),
         (_, None) => bad("this kind needs a target"),
-        (ReadyKind::Tcp, Some(t)) if host_port(t) => Ok(()),
-        (ReadyKind::Tcp, Some(_)) => bad("a tcp target is host:port"),
+        (ReadyKind::Tcp, Some(t)) if loopback_port(t) => Ok(()),
+        (ReadyKind::Tcp, Some(_)) => {
+            bad("a tcp target is a loopback address and port (127.0.0.1:5900, [::1]:5900)")
+        }
         (ReadyKind::Http, Some(t))
-            if t.strip_prefix("http://")
-                .is_some_and(|rest| host_port(rest.split('/').next().unwrap_or_default())) =>
+            if t.strip_prefix("http://").is_some_and(|rest| {
+                let (authority, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
+                loopback_port(authority) && probe_path(path)
+            }) =>
         {
             Ok(())
         }
-        (ReadyKind::Http, Some(_)) => bad("an http target is http://host:port/path"),
+        (ReadyKind::Http, Some(_)) => bad(
+            "an http target is http://<loopback address>:port/path, the path visible ASCII only",
+        ),
         (ReadyKind::File, Some(t)) if normal_absolute(Path::new(t)) => Ok(()),
         (ReadyKind::File, Some(_)) => bad("a file target is an absolute, normalized path"),
         (ReadyKind::Delay, Some(t))
@@ -265,6 +289,9 @@ impl ServiceManifest {
         schema_one(file, raw.schema)?;
         let bad = |message: String| Err(ManifestError::new(file, message));
         if source == ServiceSource::Generation {
+            if RESERVED_SERVICE_NAMES.contains(&raw.name.as_str()) {
+                return bad(format!("the name {} is reserved", raw.name));
+            }
             let stem = Path::new(file).file_stem().and_then(|s| s.to_str());
             if stem != Some(raw.name.as_str()) {
                 return Err(ManifestError::reference(
