@@ -1281,3 +1281,103 @@ async fn approvals_are_served_and_decisions_check_their_origin() {
     assert_eq!(status, 404);
     kernel.stop("test").await;
 }
+
+/// A call item as the session service would ask it, under the kernel's
+/// current generation and posture.
+fn approval_request(
+    kernel: &Booted,
+    session: andromeda_core::SessionId,
+) -> andromeda_runtime::sessions::ApprovalRequest {
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    let call = andromeda_core::CallId::new();
+    let subject = andromeda_policy::ApprovalSubject {
+        session,
+        envelope: serde_json::from_value(serde_json::json!("e2a9c3f0-1b2c-4d5e-8f60-718293a4b5c6"))
+            .unwrap(),
+        call,
+        tool: "bash".into(),
+        actions: vec![
+            serde_json::from_value(
+                serde_json::json!({"kind": "network_request", "host": "github.com", "port": 443}),
+            )
+            .unwrap(),
+        ],
+        input_digest: "5".repeat(64),
+        generation: snap.generation,
+        posture_digest: snap.posture_digest.clone(),
+        change_digest: None,
+        offered_grants: vec![],
+        tainted: false,
+        reason_codes: vec!["needs_confirmation".into()],
+    };
+    andromeda_runtime::sessions::ApprovalRequest {
+        session,
+        call,
+        summary: "fetch".into(),
+        digest: andromeda_policy::approval_digest(&subject),
+        subject,
+        risk: None,
+        tainted: false,
+        ttl_seconds: 600,
+        details: andromeda_runtime::sessions::CallDetails {
+            reasons: vec![],
+            taint_sources: vec![],
+            session_origin: andromeda_core::SessionOrigin::Interactive,
+            envelope_mode: andromeda_core::PermissionMode::Auto,
+            confirms_session_grants: false,
+        },
+    }
+}
+
+/// T04-10 part 2b: what can no longer be decided is caught up with. A
+/// pending item past its time is expired by the minute's maintenance
+/// (`Booted::maintain`); one whose session is not open when the kernel
+/// starts again (it closed while the kernel was down) is cancelled as
+/// `session_closed`.
+#[tokio::test]
+async fn approvals_are_caught_up_by_maintenance_and_at_start() {
+    use andromeda_runtime::sessions::Requested;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let asked = |r: Requested| match r {
+        Requested::Asked(id) => id,
+        other @ Requested::Refused { .. } => panic!("{other:?}"),
+    };
+    let overdue = asked(
+        kernel
+            .approvals
+            .request(
+                approval_request(&kernel, andromeda_core::SessionId::new()),
+                Utc::now() - chrono::TimeDelta::hours(1),
+            )
+            .await
+            .unwrap(),
+    );
+    let orphan = asked(
+        kernel
+            .approvals
+            .request(
+                approval_request(&kernel, andromeda_core::SessionId::new()),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+    );
+    kernel.maintain(Utc::now()).await;
+    let state = |k: &Booted, id| k.approvals.get(id).unwrap();
+    assert_eq!(
+        state(&kernel, overdue).state,
+        andromeda_daemon::approvals::State::Expired
+    );
+    assert_eq!(
+        state(&kernel, orphan).state,
+        andromeda_daemon::approvals::State::Pending
+    );
+    kernel.stop("test").await;
+
+    let kernel = f.boot().await.unwrap();
+    let item = state(&kernel, orphan);
+    assert_eq!(item.state, andromeda_daemon::approvals::State::Cancelled);
+    assert_eq!(item.cancel_cause.as_deref(), Some("session_closed"));
+    kernel.stop("test").await;
+}

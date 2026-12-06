@@ -951,6 +951,55 @@ impl ApprovalBroker {
         Ok(out)
     }
 
+    /// At start (T04-10 part 2b): the live items of sessions that closed
+    /// while the kernel was down are cancelled as `session_closed`, and
+    /// call items asked under another generation or posture than the one
+    /// now in force as `generation_changed` or `posture_changed`: their
+    /// digests can never match again (F04 §5.1). Also the reload's, once a
+    /// generation or the posture changes while running (T04-11).
+    ///
+    /// # Errors
+    /// One could not be stored or audited.
+    pub async fn cancel_stale(
+        &self,
+        is_open: impl Fn(SessionId) -> bool,
+        generation: GenerationId,
+        posture_digest: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalId>, String> {
+        let _w = self.inner.writes.lock().await;
+        let live: Vec<(Approval, &'static str)> = self
+            .book()
+            .items
+            .values()
+            .filter(|a| a.live())
+            .filter_map(|a| {
+                let subject = a.subject.as_ref();
+                let cause = if a.session.is_some_and(|s| !is_open(s)) {
+                    "session_closed"
+                } else if a.kind == "call" && a.generation != Some(generation) {
+                    "generation_changed"
+                } else if a.kind == "call"
+                    && subject.and_then(|s| s["posture_digest"].as_str()) != Some(posture_digest)
+                {
+                    "posture_changed"
+                } else {
+                    return None;
+                };
+                Some((a.clone(), cause))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (a, cause) in live {
+            out.push(
+                self.cancel_inner(a, cause, None, Principal::Kernel, now)
+                    .await?
+                    .id,
+            );
+        }
+        Ok(out)
+    }
+
     /// Pending items past their time become `expired`, which is a refusal
     /// (F04 §3.5). `late` marks those found at start.
     ///
@@ -1056,6 +1105,14 @@ impl ApprovalPort for ApprovalBroker {
     /// its own: `call.authorized` names the approval. Under `writes`, like
     /// every change: each revision is used once, and a cancellation and a
     /// consumption never overwrite each other.
+    fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            ApprovalBroker::cancel_session(self, session, Utc::now())
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let _w = self.inner.writes.lock().await;

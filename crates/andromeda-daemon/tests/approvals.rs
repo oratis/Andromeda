@@ -1161,3 +1161,60 @@ async fn an_item_carries_the_kernels_account() {
     );
     assert_eq!(record.data["taint_kinds"], json!(["web", "file"]));
 }
+
+/// T04-10 part 2b (F04 §5.1): at start, what can never be decided or used
+/// again is cancelled with its cause: the live items of sessions closed
+/// while the kernel was down (`session_closed`, an approved and unused one
+/// included), and calls asked under another generation
+/// (`generation_changed`) or posture (`posture_changed`). Items of open
+/// sessions under the current ones stay; finished items are left alone.
+#[tokio::test]
+async fn stale_items_are_cancelled_with_their_cause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let (open, closed) = (SessionId::new(), SessionId::new());
+    let ask = |req: ApprovalRequest| async { asked(b.request(req, now()).await.unwrap()) };
+    let current = ask(request(open, CallId::new(), &["a"], false)).await;
+    let of_closed = ask(request(closed, CallId::new(), &["b"], false)).await;
+    let approved = ask(request(closed, CallId::new(), &["c"], false)).await;
+    let digest = b.get(approved).unwrap().digest;
+    b.decide(approved, decide(Decision::Approve, &digest, None), now())
+        .await
+        .unwrap();
+    let denied = ask(request(closed, CallId::new(), &["d"], false)).await;
+    let digest = b.get(denied).unwrap().digest;
+    b.decide(denied, decide(Decision::Deny, &digest, None), now())
+        .await
+        .unwrap();
+    let mut old_generation = request(open, CallId::new(), &["e"], false);
+    old_generation.subject.generation = serde_json::from_value(json!(16)).unwrap();
+    old_generation.digest = approval_digest(&old_generation.subject);
+    let old_generation = ask(old_generation).await;
+    let mut old_posture = request(open, CallId::new(), &["f"], false);
+    old_posture.subject.posture_digest = "b".repeat(64);
+    old_posture.digest = approval_digest(&old_posture.subject);
+    let old_posture = ask(old_posture).await;
+
+    let cancelled = b
+        .cancel_stale(
+            |s| s == open,
+            serde_json::from_value(json!(17)).unwrap(),
+            &"a".repeat(64),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.len(), 4, "{cancelled:?}");
+    let cause = |id| b.get(id).unwrap().cancel_cause;
+    assert_eq!(b.get(current).unwrap().state, State::Pending);
+    assert_eq!(cause(of_closed).as_deref(), Some("session_closed"));
+    assert_eq!(cause(approved).as_deref(), Some("session_closed"));
+    assert_eq!(
+        b.get(denied).unwrap().state,
+        State::Denied,
+        "finished: left alone"
+    );
+    assert_eq!(cause(old_generation).as_deref(), Some("generation_changed"));
+    assert_eq!(cause(old_posture).as_deref(), Some("posture_changed"));
+}

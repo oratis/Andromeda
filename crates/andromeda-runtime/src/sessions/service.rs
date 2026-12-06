@@ -1638,6 +1638,12 @@ impl SessionService {
         }))
     }
 
+    /// Whether `id` is open (loaded or not).
+    #[must_use]
+    pub fn is_open(&self, id: SessionId) -> bool {
+        self.open().sessions.contains_key(&id)
+    }
+
     /// Whether the harness may read `id`'s audit (T03 §4.4.4): a session
     /// it created, open, or closed and readable. Anything else is `false`
     /// (someone else's, none, corrupt, unreadable), one answer for all, so
@@ -1980,6 +1986,10 @@ impl SessionService {
         *guard = None;
         drop(guard);
         self.open().remove(id);
+        // Its approvals end with it (F04 §5.2); the close stands either way.
+        if let Err(e) = i.ports.approvals.session_closed(id).await {
+            tracing::warn!(session = %id, error = %e, "the closed session's approvals were not cancelled");
+        }
         Ok(Some(CloseAck {
             session: id,
             closed_at: closed.at,

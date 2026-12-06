@@ -161,6 +161,17 @@ pub trait ApprovalPort: Send + Sync + 'static {
     /// # Errors
     /// The broker cannot record it now.
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>>;
+
+    /// `session` is closed: its items still waiting or approved and unused
+    /// are cancelled (F04 §5.2 `session_closed`). Called after the close is
+    /// on record; a failure is logged, and the next start catches up.
+    ///
+    /// # Errors
+    /// The broker cannot record it now.
+    fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>> {
+        let _ = session;
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The stored secret values (T05 `SecretStore::scan`): the harness's text

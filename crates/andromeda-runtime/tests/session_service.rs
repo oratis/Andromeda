@@ -210,6 +210,8 @@ struct Approvals {
     refuse: std::sync::atomic::AtomicBool,
     /// The broker refuses to ask (F04 §3.4 cooldown): a Deny.
     cooldown: std::sync::atomic::AtomicBool,
+    /// Sessions the service reported closed, in order.
+    closed: Mutex<Vec<SessionId>>,
 }
 
 impl Approvals {
@@ -223,6 +225,14 @@ impl Approvals {
 }
 
 impl ApprovalPort for Approvals {
+    fn session_closed(
+        &self,
+        session: SessionId,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<(), String>> {
+        self.closed.lock().unwrap().push(session);
+        Box::pin(async { Ok(()) })
+    }
+
     fn request(
         &self,
         req: ApprovalRequest,
@@ -4148,5 +4158,23 @@ async fn an_asked_call_carries_the_kernels_account() {
         details.envelope_mode,
         andromeda_core::PermissionMode::AskMutating
     );
+    k.stop().await;
+}
+
+/// T04-10 part 2b (F04 §5.2): a session's approvals end with it. Every
+/// close tells the broker once it is on record: the session closed, each
+/// descendant its cascade closed, and one the kernel expired.
+#[tokio::test]
+async fn closing_a_session_ends_its_approvals() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    k.svc
+        .close(Principal::Harness, root, None, now())
+        .await
+        .unwrap();
+    let closed = k.approvals.closed.lock().unwrap().clone();
+    assert_eq!(closed, [child, root], "the cascade first, then the session");
     k.stop().await;
 }
