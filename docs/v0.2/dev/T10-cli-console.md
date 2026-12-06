@@ -318,6 +318,21 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 - `--json` 的形状：`{"cli_version","health":{…},"whoami":{…},"posture":{…},"services":{…},"providers":[…],"checks":[{"name","status","message"}]}`，
   其中各子对象就是对应端点的响应体。
 
+现状（T10-6，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs)）：`doctor [--strict]` 已实现，检查项与判定按 F06 §3.1 的表（`daemon`、`api_version`、`identity`、`posture`、`sandbox`、
+`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`cli_path`、`approval_provenance`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处：
+- **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明），最后一行是各状态的计数，
+  不是上面示例里的分节排版；名称不翻译，说明随 `--lang`。
+- **`skip`**：`andromedad` 不提供的端点（404，目前 `posture`、`services`、`models/providers` 都还没接入）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`generation`、`approvals`、`disk` 等）
+  都记 `skip` 并说明原因，不算失败；所以今天的 `andromedad` 上 `doctor` 以 0 退出（`--strict` 时 `cli_path` 等警告使它以 8 退出）。其他读取失败记 `warn`。
+- **`--json`**：形状同上，另有 `build_commit`；`providers` 是服务商数组；读不到的端点为 `null`。报告就是回答：退出码为 8 或 3 时照样输出到 stdout，stderr 的最后一行仍是规则 3 的错误行。
+- **离线分支**（退出码 3，F06-A13）：人读输出与 JSON 的 `offline` 给出 socket 路径与是否存在、状态卷 `VERSION`（读不到时给原因）、`logs/startup-failure.json`（有就原样给出）；以 root 运行时再跑
+  `andromedad --check`（至多 10 秒、输出至多 4 KiB）并转述。`cli_path`、`approval_provenance`、`operator_tty` 在两个分支都做。
+- **判定细节**：`approvals` 在最早的待定事项等了 300 秒（默认 10 分钟有效期的一半）以上时警告；`providers` 只看已启用且已录入 key 的服务商：没有 → `fail`，全部最近一次探测通过 → `pass`，
+  全部失败 → `fail`，部分失败或尚未探测 → `warn`；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
+  `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）。
+- **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
+- 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、其他主体、净化、离线），单元测试覆盖每项的判定。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。
+
 ```console
 $ andromeda whoami
 operator（uid 1001，监听口 control）

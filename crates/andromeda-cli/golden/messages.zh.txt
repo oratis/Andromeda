@@ -72,3 +72,64 @@
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
+[Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
+[Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
+[Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
+[Doctor::DaemonAnswers] andromedad 9.9.9 有应答（已运行 2h 13m）
+[Doctor::DaemonAnswers] andromedad 有应答
+[Doctor::DaemonFailed] andromedad 有应答，但没有给出健康状态：andromedad refused GET /v2/health: HTTP 500.
+[Doctor::DaemonUnreachable] 连不上 andromedad：cannot find the control interface /tmp/t/andromedad.sock
+[Doctor::ApiVersion] 控制接口 v2
+[Doctor::ApiVersionMismatch] andromedad 使用控制接口版本 1，本 CLI 使用 v2：请安装相互匹配的版本
+[Doctor::ApiVersionMismatch] andromedad 使用控制接口版本 （无），本 CLI 使用 v2：请安装相互匹配的版本
+[Doctor::NotServed] 这个 andromedad 还不报告这一项
+[Doctor::NotVisible] 不向 harness 主体显示
+[Doctor::RequestFailed] 无法读取：andromedad refused GET /v2/services: HTTP 500.
+[Doctor::NotReported] andromedad 没有报告这一项
+[Doctor::Identity] 主体 operator（uid 1001）
+[Doctor::Identity] 主体 harness：operator 能看到本报告的更多内容
+[Doctor::Posture] disposable · 边界 container
+[Doctor::Posture] personal · 边界 none · 降级：no_landlock、egress_unenforced
+[Doctor::SandboxReady] linux-landlock 就绪
+[Doctor::SandboxReady] 就绪
+[Doctor::SandboxUnavailable] 沙箱未就绪（unknown）：执行类请求会得到 sandbox_unavailable
+[Doctor::ServicesReady] 3 个服务就绪
+[Doctor::ServicesNotReady] 未就绪：notes backoff
+[Doctor::ServicesFailed] 关键服务失败：lisa
+[Doctor::SafeMode] 处于安全模式（因 lisa）
+[Doctor::SafeMode] 处于安全模式
+[Doctor::ProvidersOk] 最近一次探测通过：anthropic
+[Doctor::ProvidersFailed] 最近一次探测失败：openrouter；见 `andromeda keys list`
+[Doctor::ProvidersNotProbed] 尚未探测：anthropic、openai
+[Doctor::ProvidersNoKey] 没有任何已启用的服务商录入了 key：用 `andromeda keys add <provider>` 添加
+[Doctor::Generation] 17（已标记良好）
+[Doctor::Generation] 17（最近已知良好 15），待复核
+[Doctor::Generation] 1（还没有标记良好的代际）
+[Doctor::Approvals] 没有待确认事项
+[Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::NotStopped] 未处于紧急停止
+[Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
+[Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
+[Doctor::AuditWritable] 审计日志可写
+[Doctor::AuditUnwritable] 审计日志不可写：需要审计的操作都无法进行
+[Doctor::Disk] 剩余 41.2 GiB
+[Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
+[Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本
+[Doctor::CliPathMissing] PATH 里没有 andromeda
+[Doctor::ProcReadable] /proc 能看到其他进程
+[Doctor::ProcHidden] /proc 以 hidepid 挂载，无法核对批准来自哪里
+[Doctor::NoProc] 这里没有 /proc
+[Doctor::TerminalPrivate] 当前终端的属组不可写
+[Doctor::TerminalGroupWritable] 其他用户可以写入当前终端：运行 `mesg n`
+[Doctor::NoTerminal] 不是在终端里运行
+[Doctor::Summary] 检查 15 项：11 通过，1 警告，1 失败，2 跳过
+[Doctor::Unreachable] 连不上 andromedad；报告列出了本地能检查的内容
+[Doctor::ChecksFailed] 有检查未通过，见报告
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock 不存在
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock 存在，但没有进程应答
+[Doctor::OfflineVolume] 状态卷   VERSION 1
+[Doctor::OfflineVolume] 状态卷   VERSION 无法读取：No such file or directory (os error 2)
+[Doctor::OfflineStartupFailure] 启动     最近一次启动失败（第 7 步）：secrets_unavailable：cannot open the secret store。 处置：sudo andromeda rescue fix-perms
+[Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
+[Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
+[Doctor::OfflineCheck] 自检     andromedad --check 未结束

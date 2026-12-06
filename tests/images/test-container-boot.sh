@@ -26,7 +26,10 @@
 #   9 RESTART       `docker restart` keeps the current generation; `andromeda audit verify`
 #  10 STOP          `docker stop` ends within 45 s with status 0; the audit log has
 #                   a daemon.stopping record
-#     DOCTOR        `andromeda --json doctor` succeeds and answers JSON
+#     DOCTOR        `andromeda --json doctor` answers its report (T10-6): while andromedad
+#                   waits, the offline branch (exit 3, `daemon` failed); once it runs,
+#                   exit 0 or 8 with `daemon`, `api_version` and `identity` passed and no
+#                   failure but `providers` (a fresh container has no key yet)
 #
 # WAITING_* below lists the boot steps the image cannot do yet, each with the
 # task that lands it. Every check that needs such a step prints
@@ -38,8 +41,6 @@
 #           name the task (#214: StartFailed("andromedad", "… needs T06-15 …"));
 #           and neither an andromedad process nor andromedad.sock may show up,
 #           checked after the first boot and again just before the stop.
-#   DOCTOR  `andromeda doctor --help` must still be clap's "unrecognized
-#           subcommand".
 # Any of these failing fails the test, whatever the reason: a step that
 # runs, or that fails some other way, is no longer what the entry says.
 #
@@ -106,16 +107,14 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 # Boot steps the image cannot do yet (see the header).
 #   DAEMON  T04 §4.11 step 5: andromedad started as andromeda through the
 #           launcher's kernel-daemon spec (T06-15, then T04-7)
-#   DOCTOR  `andromeda doctor` (T10)
 # While DAEMON waits, nothing measures the start time, so G-A3/container-start
 # in tests/acceptance/gates.toml must stay unenforced (tests/ci/test_images.py).
 WAITING_DAEMON=T06-15
-WAITING_DOCTOR=T10
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' WAITING_DOCTOR='' ;;
+    none) WAITING_DAEMON='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -154,12 +153,8 @@ fail() {
     if [[ -n "${current}" ]]; then
         printf '\n  docker logs --tail 60 %s:\n' "${current}" >&2
         docker logs --tail 60 "${current}" 2>&1 | sed 's/^/    /' >&2 || true
-        if waiting DOCTOR; then
-            printf '\n  andromeda doctor: pending (%s)\n' "${WAITING_DOCTOR}" >&2
-        else
-            printf '\n  andromeda --json doctor in %s:\n' "${current}" >&2
-            docker exec "${current}" andromeda --json doctor 2>&1 | sed 's/^/    /' >&2 || true
-        fi
+        printf '\n  andromeda --json doctor in %s:\n' "${current}" >&2
+        docker exec "${current}" andromeda --json doctor 2>&1 | sed 's/^/    /' >&2 || true
     fi
     printf '\n' >&2
     exit 1
@@ -661,20 +656,42 @@ else
 fi
 ok RESTART "generation=${before:-pending}"
 
-# --- andromeda doctor (T10) -------------------------------------------------------------
-if waiting DOCTOR; then
-    # has_cli fails on anything but "unrecognized subcommand" (#242 review).
-    if has_cli doctor; then
-        fail "andromeda doctor exists, yet WAITING_DOCTOR is set (${WAITING_DOCTOR})" \
-            "the step has landed: clear WAITING_DOCTOR in tests/images/test-container-boot.sh"
-    fi
-    pending_item DOCTOR "$(why DOCTOR no-doctor-command)"
+# --- andromeda doctor (T10-6) -----------------------------------------------------------
+# A hard check in both states: the report is JSON whatever the outcome, and
+# the exit status says which branch it took (F06 §3.1, F06-A13).
+doctor_status=0
+report="$(in_container andromeda --json doctor)" || doctor_status=$?
+if waiting DAEMON; then
+    doctor_mode=offline
 else
-    report="$(in_container andromeda --json doctor)" || fail "andromeda --json doctor failed"
-    "${PYTHON}" -c 'import json, sys; json.loads(sys.argv[1])' "${report}" 2>/dev/null \
-        || fail "andromeda --json doctor did not answer JSON" "${report}"
-    ok DOCTOR
+    doctor_mode=online
 fi
+problem="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
+import json, sys
+try:
+    report = json.loads(sys.argv[1])
+    checks = {check["name"]: check["status"] for check in report["checks"]}
+except (ValueError, KeyError, TypeError):
+    print("the answer is not doctor's JSON report")
+    sys.exit()
+status, mode = int(sys.argv[2]), sys.argv[3]
+if mode == "offline":
+    # No andromedad yet: the offline branch, with what it found locally.
+    if status != 3 or checks.get("daemon") != "fail" or "offline" not in report:
+        print(f"without andromedad, expected exit 3 and the offline report; got exit {status}")
+else:
+    passed = [name for name in ("daemon", "api_version", "identity") if checks.get(name) != "pass"]
+    failed = sorted(name for name, state in checks.items() if state == "fail")
+    if status not in (0, 8):
+        print(f"exit {status}, not 0 or 8")
+    elif passed:
+        print("not passed: " + ", ".join(passed))
+    elif failed not in ([], ["providers"]):
+        print("failed: " + ", ".join(failed))
+PY
+)"
+[[ -z "${problem}" ]] || fail "andromeda --json doctor: ${problem}" "exit ${doctor_status}" "${report}"
+ok DOCTOR "status=${doctor_status}"
 
 # --- 10. stop ---------------------------------------------------------------------------
 stops() { # how often daemon.stopping occurs in the audit query's answer
