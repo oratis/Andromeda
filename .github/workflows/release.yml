@@ -23,8 +23,11 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/actions/image-checks/**
       - tests/ci/release_tag.py
+      - tests/ci/release_notes.py
       - tests/ci/oci_archive.py
+      - tests/ci/install-release-tools.sh
   workflow_dispatch:
 
 concurrency:
@@ -74,6 +77,17 @@ jobs:
         run: |
           echo "::error::$GITHUB_REF_NAME is a final release, which must carry the GPL sources artifact of its image; this workflow builds it only once T12-14 lands. Tag a pre-release (vX.Y.Z-rc.N) instead."
           exit 1
+      # Anyone who may push a v* tag could otherwise publish, with the
+      # release identity, a release.yml of any commit, its checks removed
+      # (#260 review). A tag ruleset limits who may push v* tags (T17 §5);
+      # this stops a tag on a commit that is not on main.
+      - name: The tag is a commit on main
+        if: github.event_name == 'push'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main: tag a commit of main"
+            exit 1
+          fi
       - name: Every image pin still resolves (blocking on UNRESOLVABLE)
         run: tests/ci/check-pin-freshness.sh --fail-on unresolvable
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
@@ -261,6 +275,8 @@ jobs:
       MINOR: ${{ needs.precheck.outputs.minor }}
       REPOSITORY: ghcr.io/oratis/andromeda
       PROFILES: cli                    # gui joins with T12-9 (M3)
+      # The cli job's matrix: the release takes exactly its files.
+      TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin
     steps:
       - name: Only a pushed v* tag publishes
         run: |
@@ -286,8 +302,15 @@ jobs:
           pattern: image-*
           path: images
           merge-multiple: true
+      # The build jobs run code this job does not trust: only the files they
+      # are to hand over, by name, before any of them is read (#260 review).
       - name: Check what the build jobs handed over
         run: |
+          labels=()
+          for profile in $PROFILES; do
+            for arch in amd64 arm64; do labels+=("$profile/$arch"); done
+          done
+          python3 tests/ci/release_notes.py assets assets --tag "$TAG" --targets "$TARGETS" --images "${labels[*]}"
           (cd assets && sha256sum --check --strict -- *.sha256 && rm -- *.sha256)
           for profile in $PROFILES; do
             for arch in amd64 arm64; do
@@ -304,6 +327,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      # GPL sources (coordinator, 2026-12-06): a final release needs them
+      # published before anything of it is: checked ahead of the first push,
+      # so a final tag without sources leaves nothing pullable, signed or in
+      # the transparency log (#260 review). The record is the job's own
+      # ($RUNNER_TEMP), never a file a commit could carry. Nothing writes it
+      # before T12-14, and precheck refuses final tags until then.
+      - name: A final release carries its published GPL sources
+        if: env.PRERELEASE != 'true'
+        run: |
+          if [[ ! -s $RUNNER_TEMP/sources.json ]]; then
+            echo "::error::no GPL sources artifact was published for this final release (T12-14)"
+            exit 1
+          fi
+          oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" > /dev/null
       # Pushed by digest and left untagged until the signatures exist and the
       # notes' verification commands pass.
       - name: Push the images and their multi-architecture index by digest
@@ -357,18 +394,10 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: assets/SHA256SUMS
-      - name: A final release carries its published GPL sources
-        if: env.PRERELEASE != 'true'
-        run: |
-          if [[ ! -s out/sources.json ]]; then
-            echo "::error::no GPL sources artifact was published next to the images of this final release (T12-14)"
-            exit 1
-          fi
-          oras manifest fetch "$(jq -r '.ref + "@" + .digest' out/sources.json)" > /dev/null
       - name: Release notes
         run: |
           sources=()
-          if [[ -s out/sources.json ]]; then sources=(--sources out/sources.json); fi
+          if [[ -s $RUNNER_TEMP/sources.json ]]; then sources=(--sources "$RUNNER_TEMP/sources.json"); fi
           python3 tests/ci/release_notes.py render --tag "$TAG" --prerelease "$PRERELEASE" \
             --sums assets/SHA256SUMS --images out/images.json "${sources[@]}" > out/notes.md
           cat out/notes.md >> "$GITHUB_STEP_SUMMARY"

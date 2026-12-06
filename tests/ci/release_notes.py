@@ -5,6 +5,8 @@
         --sums assets/SHA256SUMS --images out/images.json \\
         [--sources out/sources.json] [--snapshot 20261201T000000Z] > notes.md
     release_notes.py script notes.md --sums assets/SHA256SUMS > verify.sh
+    release_notes.py assets assets --tag v0.2.0 --targets "x86_64-unknown-linux-musl …" \
+        --images "cli/amd64 cli/arm64"
 
 `render` writes the notes. `images.json` maps each profile to its index
 digest, its tags and its per-architecture digests:
@@ -24,6 +26,14 @@ printed there, followed by a provenance check of every file in SHA256SUMS.
 The release job runs it before it tags the images or creates the release, so
 the commands the notes give users are known to pass.
 
+`assets` checks that a directory holds exactly the files the build jobs are
+to hand over for this tag (each with its `.sha256`), and nothing else: the
+build jobs run code the release job does not trust (a dependency's
+`build.rs`, say), and a file name of theirs would otherwise reach the
+signing job's shell through SHA256SUMS and the verification script (#260
+review). Names are also held to [`ASSET`] wherever they are read, and every
+name is quoted where it becomes a command.
+
 Decision Q9 (dev README §7): keyless signatures only; the certificate identity
 is release.yml on a v* tag of this repository, the issuer GitHub's OIDC
 provider. The two constants below are the only place they are written in code.
@@ -32,12 +42,18 @@ provider. The two constants below are the only place they are written in code.
 import argparse
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTAINERFILE = ROOT / "images/linux/Containerfile"
 SNAPSHOT = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+
+# A release file name: no shell, Markdown or path metacharacter.
+ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+TARGET = re.compile(r"[a-z0-9_]+(-[a-z0-9_]+)+")
+IMAGE_LABEL = re.compile(r"[a-z0-9]+/[a-z0-9]+")
 
 REPOSITORY = "oratis/Andromeda"
 IMAGE_REPOSITORY = "ghcr.io/oratis/andromeda"
@@ -62,7 +78,7 @@ def cosign_identity_flags():
 
 
 def gh_attestation_command(path):
-    return (f"gh attestation verify {path} --repo {REPOSITORY} \\\n"
+    return (f"gh attestation verify {shlex.quote(path)} --repo {REPOSITORY} \\\n"
             f"  --cert-identity-regex '{CERTIFICATE_IDENTITY_REGEXP}' \\\n"
             f"  --cert-oidc-issuer {CERTIFICATE_OIDC_ISSUER}")
 
@@ -71,13 +87,52 @@ def read_sums(path):
     entries = []
     with open(path) as handle:
         for line in handle:
-            match = re.fullmatch(r"([0-9a-f]{64}) [ *]([^/\s][^\s]*)", line.rstrip("\n"))
+            match = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line.rstrip("\n"))
             if not match:
                 raise ValueError(f"{path}: not a sha256sum line: {line!r}")
+            if not ASSET.fullmatch(match[2]):
+                raise ValueError(f"{path}: {match[2]!r} is not a release file name")
             entries.append((match[2], match[1]))
     if not entries:
         raise ValueError(f"{path}: empty")
     return entries
+
+
+def expected_assets(tag, targets, images):
+    """The files the build jobs hand the release job for `tag`: each CLI
+    target's archive and SBOM, each image's SBOM (`profile/arch`)."""
+    names = set()
+    for target in targets:
+        if not TARGET.fullmatch(target):
+            raise ValueError(f"{target!r} is not a target triple")
+        names |= {f"andromeda-{tag}-{target}.tar.gz", f"andromeda-{tag}-{target}.spdx.json"}
+    for label in images:
+        if not IMAGE_LABEL.fullmatch(label):
+            raise ValueError(f"{label!r} is not <profile>/<arch>")
+        profile, arch = label.split("/")
+        names.add(f"andromeda-{tag}-image-{profile}-{arch}.spdx.json")
+    for name in names:
+        if not ASSET.fullmatch(name):
+            raise ValueError(f"{name!r} is not a release file name")
+    return names
+
+
+def check_assets(directory, tag, targets, images):
+    """`directory` holds exactly the expected files and their `.sha256`
+    files: regular files, nothing else."""
+    want = expected_assets(tag, targets, images)
+    want |= {f"{name}.sha256" for name in want}
+    entries = list(Path(directory).iterdir())
+    have = {entry.name for entry in entries}
+    problems = []
+    if have - want:
+        problems.append(f"unexpected {sorted(have - want)!r}")
+    if want - have:
+        problems.append(f"missing {sorted(want - have)}")
+    problems += [f"{entry.name!r} is not a regular file" for entry in entries
+                 if entry.name in want and (entry.is_symlink() or not entry.is_file())]
+    if problems:
+        raise ValueError(f"{directory}: " + "; ".join(problems))
 
 
 def debian_snapshot(containerfile=CONTAINERFILE):
@@ -106,10 +161,12 @@ def sources_section(prerelease, sources, snapshot):
     if not SNAPSHOT.fullmatch(snapshot or ""):
         raise ValueError(f"the Debian snapshot {snapshot!r} is not YYYYMMDDTHHMMSSZ")
     return ["", "## Sources", "",
-            f"The Debian packages in the images were installed from the Debian archive as of"
-            f" snapshot `{snapshot}`. Their source packages (GPL and the rest) are on"
-            f" snapshot.debian.org at that date: https://snapshot.debian.org/archive/debian/{snapshot}/"
-            f" (`apt-get source <package>` with that archive as a `deb-src` line).",
+            f"The Debian packages in the images were installed from the Debian archives as of"
+            f" snapshot `{snapshot}`: https://snapshot.debian.org/archive/debian/{snapshot}/ and"
+            f" https://snapshot.debian.org/archive/debian-security/{snapshot}/. Their source packages"
+            " (GPL and the rest) are on snapshot.debian.org. The base image's own packages may be older"
+            " than the snapshot, so look each one up at its exact version, from the image's SBOM:"
+            " https://snapshot.debian.org/mr/package/<source>/<version>/srcfiles",
             "This pre-release has no sources artifact of its own; a final release does (T12-14)."]
 
 
@@ -118,6 +175,9 @@ def render(tag, prerelease, sums, images, snapshot=None, sources=None):
     if prerelease:
         out.append("\nThis is a pre-release.")
     out += ["", "## Downloads", "", "| File | SHA-256 |", "|---|---|"]
+    for name, _ in sums:
+        if not ASSET.fullmatch(name):
+            raise ValueError(f"{name!r} is not a release file name")
     out += [f"| `{name}` | `{digest}` |" for name, digest in sums]
     out += ["", "`SHA256SUMS` lists every file above; `SHA256SUMS.sigstore.json` is its signature bundle."]
     for profile, image in sorted(images.items()):
@@ -170,6 +230,8 @@ def verification_script(notes, sums):
     for block in blocks:
         lines.append(block.rstrip("\n"))
     for name, _ in sums:
+        if not ASSET.fullmatch(name):
+            raise ValueError(f"{name!r} is not a release file name")
         lines.append(gh_attestation_command(name) + " > /dev/null")
     return "\n".join(lines) + "\n"
 
@@ -187,6 +249,11 @@ def main(argv=None):
     s = commands.add_parser("script")
     s.add_argument("notes")
     s.add_argument("--sums", required=True)
+    a = commands.add_parser("assets")
+    a.add_argument("directory")
+    a.add_argument("--tag", required=True)
+    a.add_argument("--targets", required=True, help="space-separated target triples")
+    a.add_argument("--images", required=True, help="space-separated <profile>/<arch>")
     args = parser.parse_args(argv)
     try:
         if args.command == "render":
@@ -199,6 +266,8 @@ def main(argv=None):
             snapshot = args.snapshot or debian_snapshot()
             sys.stdout.write(render(args.tag, args.prerelease == "true", read_sums(args.sums), images,
                                     snapshot=snapshot, sources=sources))
+        elif args.command == "assets":
+            check_assets(args.directory, args.tag, args.targets.split(), args.images.split())
         else:
             with open(args.notes) as handle:
                 notes = handle.read()

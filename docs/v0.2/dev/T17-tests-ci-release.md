@@ -902,6 +902,8 @@ jobs:
 与大纲的出入：
 
 - **没有单独的 `images-merge`、`sbom`、`publish` job**：Q9 要求写权限与签名只在一个 job 里，所以推送、合并、签名都在 `release`；SBOM 在产出产物的 job 里生成。预检 job 叫 `precheck`。
+- **构建 job 交来的文件按名字收**（#260 review）：构建 job 运行着 `release` 不信任的代码（例如某个依赖的 `build.rs`），它放进 `dist/` 的文件名会经 `SHA256SUMS` 与验证脚本进到持有签名身份的 shell。`release` 在读任何文件之前，按标签、`cli` 的目标（job 的 `TARGETS`，测试核对它与 `cli` 的矩阵一致）、profile 与架构算出应有的文件名，多一个或少一个都失败（`release_notes.py assets`）；文件名在任何读取处都只接受 `[A-Za-z0-9._+-]`，写进命令处一律 `shlex.quote`。
+- **标签必须打在 main 的提交上**：`precheck` 对 push 事件运行 `git merge-base --is-ancestor "$GITHUB_SHA" origin/main`。改过的 `release.yml` 可以删掉这一步，所以前提仍是 §5 的 `v*` 标签规则集。
 - **镜像以 OCI 归档交接**：构建 job 只读，推送在 `release`。`build.sh` 的 `oci:` 输出用 OCI 媒体类型，所以发布的镜像是 OCI 媒体类型，`images.yml` 的 `sha-` 标签仍是 Docker 媒体类型。
   T12 §4.6 里 OCI 媒体类型是否保留 `HEALTHCHECK` 的问题，由 `oci_archive.py check` 比较归档与加载后镜像的 `Healthcheck` 回答，不同就失败。
 - **不读 registry 缓存**（`--cache none`）：发布不建立在 main 与夜间运行写的可变缓存上，代价是一次冷构建（`tests/ci/timeout-chains.toml` 的 `release.yml#images` 链）。
@@ -923,9 +925,9 @@ jobs:
 
 **正式发布要等 T12-14，预发布不等（协调方，2026-12-06）**，由工作流强制，不靠约定：
 - `precheck` 遇到正式版标签（没有预发布部分，例如 `v0.2.0`）直接失败：T12-14 接入之前本工作流不构建源码制品。接入后去掉这一步。
-- `release` 在生成说明、打标签、建发布之前再查一次：正式版必须有 `out/sources.json`（已推送的源码制品的引用与摘要），并且 `oras manifest fetch` 取得到它，否则失败。这一步在 T12-14 之后仍是正式的门。
-- 预发布（`-rc`、`-beta`）可以在 T12-14 之前发出。说明里写明镜像安装软件包所用的 Debian 快照（`images/linux/Containerfile` 的 `ARG DEBIAN_SNAPSHOT`），以及对应源码在 snapshot.debian.org 上该日期的位置（`release_notes.py` 生成，没有快照或格式不对就不生成）。
-- 测试：`test_a_final_tag_is_refused_without_its_gpl_sources`、`test_a_final_release_carries_its_gpl_sources`、`test_a_prerelease_names_the_debian_snapshot`；去掉任一处，对应测试失败。
+- `release` 在第一次推送之前再查一次（#260 review：原先在推送、签名之后才查，正式版没有源码时镜像已可按 digest 拉取、签名已进透明日志）：正式版必须有 `$RUNNER_TEMP/sources.json`（本 job 自己写的已推送源码制品的引用与摘要，不是提交能带进来的 `out/` 下的文件），并且 `oras manifest fetch` 取得到它，否则失败。这一步在 T12-14 之后仍是正式发布的门。
+- 预发布（`-rc`、`-beta`）可以在 T12-14 之前发出。说明里写明镜像安装软件包所用的 Debian 快照（`images/linux/Containerfile` 的 `ARG DEBIAN_SNAPSHOT`），给出该日期的两个归档（`debian` 与 `debian-security`），并指出基础镜像自带的包可能早于快照，要按 SBOM 里的确切版本查 `snapshot.debian.org/mr/package/<源码包>/<版本>/srcfiles`（`release_notes.py` 生成，没有快照或格式不对就不生成；#260 review）。
+- 测试：`test_a_final_tag_is_refused_without_its_gpl_sources`、`test_a_final_release_carries_its_gpl_sources`、`test_a_prerelease_names_the_debian_snapshot`、`test_the_release_takes_only_the_files_it_expects`、`test_a_hostile_file_name_never_reaches_a_command`、`test_the_tag_must_be_on_main`；去掉任一处，对应测试失败。
 
 测试：[`tests/ci/test_release_workflow.py`](../../../tests/ci/test_release_workflow.py) 用标准库读工作流（[`workflow_yaml.py`](../../../tests/ci/workflow_yaml.py)，只认仓库里用到的 YAML 子集，其余一律报错），检查：
 只有 `release` 有写权限，且恰好是上面四项；任何其他工作流都不申请 `id-token: write`、`attestations: write`；`release` 只在 push `v*` 标签时运行，推送、签名与发布命令只出现在它里面，且先签名后打标签；
@@ -1154,7 +1156,8 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | `RENOVATE_ACTIVE` | 仓库变量 | Renovate App 证明可用后置 `true`，`pins.yml` 不再刷新 digest |
 | `ANDROMEDA_ALLOW_TCG` | 环境变量（只在本地调试或 arm64 夜间） | `tests/lib/qemu.sh` |
 | `UPDATE_GOLDEN` | 环境变量（只在测试里读） | T10 的 golden 更新 |
-| `release` | Environment：`release.yml` 的 `release` job 声明了 `environment: release`。签名是无密钥的，现在这个 Environment 里没有机密 | §4.8.5、§4.10。仓库所有者在推第一个 `v*` 标签之前建好它，部署分支与标签只允许标签 `v*`（不建的话，第一次运行会自动建一个不带保护规则的）；可以再加必需审批人，发布前人工放行。上面 T14、T16 的机密存入之前，这条限制必须已经在 |
+| `release` | Environment：`release.yml` 的 `release` job 声明了 `environment: release`。签名是无密钥的，现在这个 Environment 里没有机密 | §4.8.5、§4.10。仓库所有者在推第一个 `v*` 标签之前建好它，部署分支与标签只允许标签 `v*`（不建的话，第一次运行会自动建一个不带保护规则的）；建议再加必需审批人，发布前人工放行。上面 T14、T16 的机密存入之前，这条限制必须已经在 |
+| `v*` 标签的规则集 | 仓库 Rules → Rulesets：目标为标签 `v*`，限制创建、更新与删除，只允许发布负责人（或绕过列表里的人）推 | §4.8.5（#260 review）。Environment 的“只允许 `v*` 标签”不限制标签打在哪个提交上：能推 `v*` 的人就能让任意提交里的 `release.yml`（可能删掉了检查）以发布身份签名。`precheck` 还会拒绝不在 main 上的提交（`git merge-base --is-ancestor`），但改过的 `release.yml` 可以连这一步一起删掉，所以规则集是前提。仓库所有者的操作，推第一个 `v*` 标签之前 |
 | `ghcr.io/oratis/andromeda`（及 `andromeda-cache`）的包设置 | GitHub 包设置：公开，并关联本仓库、给本仓库的 Actions 写权限 | §4.8.2、§4.10。`release` 推镜像、签名与证明要写权限；用户匿名 `docker pull`、`cosign verify` 要公开。仓库所有者的操作（2026-12-06 决定），第一次推送建出包之后做一次 |
 
 工作流令牌的写权限（§4.8：工作流级只读或为空，按 job 放宽）：

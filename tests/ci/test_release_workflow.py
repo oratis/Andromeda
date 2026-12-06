@@ -98,6 +98,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(on["push"], {"tags": ["v*"]})
         self.assertIn("workflow_dispatch", on)
         self.assertLessEqual(set(on), {"push", "workflow_dispatch", "pull_request"})
+        # A pull request that changes the pipeline or a helper it runs gets a dry run.
+        for path in [".github/workflows/release.yml", ".github/actions/image-checks/**", "tests/ci/release_tag.py",
+                     "tests/ci/release_notes.py", "tests/ci/oci_archive.py", "tests/ci/install-release-tools.sh"]:
+            self.assertIn(path, on["pull_request"]["paths"])
 
     def test_workflow_level_permissions_grant_nothing(self):
         self.assertIn(self.doc.get("permissions"), ({}, {"contents": "read"}))
@@ -185,12 +189,42 @@ class ReleaseWorkflowTests(unittest.TestCase):
         release = steps(self.jobs["release"])
         gate = [i for i, s in enumerate(release) if s.get("if") == "env.PRERELEASE != 'true'"]
         self.assertEqual(len(gate), 1)
-        self.assertIn("out/sources.json", release[gate[0]]["run"])
+        # The job's own record, never a file a commit could carry (#260 review).
+        self.assertIn("$RUNNER_TEMP/sources.json", release[gate[0]]["run"])
+        self.assertNotIn("out/sources.json", runs(self.jobs["release"]))
         self.assertIn("exit 1", release[gate[0]]["run"])
         self.assertIn("oras manifest fetch", release[gate[0]]["run"])
-        later = [i for i, s in enumerate(release) if re.search(r"\boras tag\b|gh release create|release_notes\.py render",
-                                                              s.get("run", ""))]
+        # Before anything of the release is pushed, signed or published.
+        later = [i for i, s in enumerate(release)
+                 if re.search(r"\boras (cp|tag|push)\b|\bcosign\b|gh release create|release_notes\.py render|"
+                              r"attest-build-provenance", s.get("run", "") + s.get("uses", ""))]
         self.assertTrue(later and all(gate[0] < i for i in later))
+
+    def test_the_tag_must_be_on_main(self):
+        """#260 review: a v* tag on any commit would publish that commit's release.yml."""
+        precheck = steps(self.jobs["precheck"])
+        on_main = [s for s in precheck if "merge-base --is-ancestor" in s.get("run", "")]
+        self.assertEqual(len(on_main), 1)
+        self.assertEqual(on_main[0]["if"], "github.event_name == 'push'")
+        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', on_main[0]["run"])
+        self.assertIn("exit 1", on_main[0]["run"])
+        checkout = [s for s in precheck if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(checkout[0]["with"]["fetch-depth"], 0)
+        doc = (ROOT / "docs/v0.2/dev/T17-tests-ci-release.md").read_text()
+        self.assertIn("| `v*` 标签的规则集 |", doc)
+
+    def test_the_release_takes_only_the_files_it_expects(self):
+        """#260 review (blocker): the build jobs' file names are checked by name
+        before anything reads them, against the cli matrix and the profiles."""
+        release = self.jobs["release"]
+        matrix = [entry["target"] for entry in self.jobs["cli"]["strategy"]["matrix"]["include"]]
+        self.assertEqual(release["env"]["TARGETS"].split(), matrix)
+        check = [s for s in steps(release) if s.get("name") == "Check what the build jobs handed over"][0]["run"]
+        assets = check.index('release_notes.py assets assets --tag "$TAG" --targets "$TARGETS" --images "${labels[*]}"')
+        self.assertLess(assets, check.index("sha256sum --check"))
+        names = [s.get("name", "") for s in steps(release)]
+        reads = [i for i, s in enumerate(steps(release)) if re.search(r"\bassets\b", s.get("run", ""))]
+        self.assertEqual(reads[0], names.index("Check what the build jobs handed over"))
 
     def test_every_action_is_pinned_to_a_commit(self):
         for path in [RELEASE, ACTION]:
@@ -465,6 +499,67 @@ IMAGES = {"cli": {"index": "sha256:" + "1" * 64, "tags": ["0.2.0-cli", "0.2-cli"
                   "platforms": {"amd64": "sha256:" + "2" * 64, "arm64": "sha256:" + "3" * 64}}}
 
 
+class AssetNameTests(unittest.TestCase):
+    """#260 review (blocker): a file name a build job chose must not become a
+    command in the release job's shell."""
+
+    TARGETS = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"]
+    IMAGES = ["cli/amd64", "cli/arm64"]
+    HOSTILE = ["x;eval${IFS}\"$(printf${IFS}'\\x69\\x64')\"", "$(id)", "a`id`", "x&&id", "-rf", "a/b", "..", ".hidden",
+               "a b", "a\tb", "a'b", "a|b", "a\\b"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def fill(self, tag="v0.2.0-rc.1"):
+        for name in release_notes.expected_assets(tag, self.TARGETS, self.IMAGES):
+            (self.dir / name).write_text("x")
+            (self.dir / f"{name}.sha256").write_text("y")
+
+    def test_the_release_takes_only_the_files_it_expects(self):
+        self.fill()
+        release_notes.check_assets(self.dir, "v0.2.0-rc.1", self.TARGETS, self.IMAGES)
+        self.assertEqual(len(list(self.dir.iterdir())), 2 * (2 * len(self.TARGETS) + len(self.IMAGES)))
+        for extra in ["andromeda-v0.2.0-rc.1-extra.tar.gz", "x;id", "README"]:
+            with self.subTest(extra=extra):
+                (self.dir / extra).write_text("x")
+                with self.assertRaisesRegex(ValueError, "unexpected"):
+                    release_notes.check_assets(self.dir, "v0.2.0-rc.1", self.TARGETS, self.IMAGES)
+                (self.dir / extra).unlink()
+        (self.dir / "andromeda-v0.2.0-rc.1-aarch64-apple-darwin.spdx.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            release_notes.check_assets(self.dir, "v0.2.0-rc.1", self.TARGETS, self.IMAGES)
+        # A symbolic link or a directory under an expected name is refused too.
+        (self.dir / "andromeda-v0.2.0-rc.1-aarch64-apple-darwin.spdx.json").symlink_to("/etc/passwd")
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            release_notes.check_assets(self.dir, "v0.2.0-rc.1", self.TARGETS, self.IMAGES)
+        result = subprocess.run([sys.executable, str(ROOT / "tests/ci/release_notes.py"), "assets", str(self.dir),
+                                 "--tag", "v0.2.0-rc.1", "--targets", " ".join(self.TARGETS),
+                                 "--images", " ".join(self.IMAGES)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        for bad in [(["x86_64;id"], self.IMAGES), (self.TARGETS, ["cli/amd64;id"])]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release_notes.expected_assets("v0.2.0", *bad)
+
+    def test_a_hostile_file_name_never_reaches_a_command(self):
+        for name in self.HOSTILE:
+            with self.subTest(name=name):
+                sums = self.dir / "SHA256SUMS"
+                sums.write_text("a" * 64 + "  " + name + "\n")
+                with self.assertRaises(ValueError):
+                    release_notes.read_sums(sums)
+                with self.assertRaises(ValueError):
+                    release_notes.render("v0.2.0", False, [(name, "a" * 64)], IMAGES, sources=SOURCES)
+                with self.assertRaises(ValueError):
+                    release_notes.verification_script("\n## Verify\n\n```sh\ntrue\n```\n", [(name, "a" * 64)])
+        # And a name is quoted wherever it becomes a command.
+        self.assertIn("gh attestation verify 'a b' --repo", release_notes.gh_attestation_command("a b"))
+        good = "andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz"
+        self.assertIn(f"gh attestation verify {good} --repo", release_notes.gh_attestation_command(good))
+
+
 class ReleaseNotesTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -562,6 +657,10 @@ class ReleaseNotesTests(unittest.TestCase):
                                      snapshot=pinned)
         self.assertIn(f"snapshot `{pinned}`", notes)
         self.assertIn(f"https://snapshot.debian.org/archive/debian/{pinned}/", notes)
+        # Both archives the image installs from, and the base image's older
+        # packages by their exact version (#260 review).
+        self.assertIn(f"https://snapshot.debian.org/archive/debian-security/{pinned}/", notes)
+        self.assertIn("https://snapshot.debian.org/mr/package/<source>/<version>/srcfiles", notes)
         with self.assertRaises(ValueError):
             release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
                                  snapshot="2026-12-01")
