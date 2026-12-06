@@ -121,6 +121,12 @@ impl TreeIndex {
             .collect()
     }
 
+    /// `(label, path)` of every file and symlink in the listing.
+    #[must_use]
+    pub fn paths(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.keyed().into_keys().collect()
+    }
+
     /// Whether `(label, path)` is a file or symlink in the listing.
     #[must_use]
     pub fn contains(&self, label: &str, path: &str) -> bool {

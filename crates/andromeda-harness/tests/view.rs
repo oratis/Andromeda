@@ -899,3 +899,177 @@ fn without_the_old_listing_every_overlaid_factory_path_is_a_conflict() {
         .unwrap();
     assert_eq!(update.conflicts, ["andromeda:harness.toml"]);
 }
+
+/// Write generation `n` on top of `current` with `entries`, `tainted` as
+/// given, and make it current.
+fn generation_tainted(store: &GenerationStore, n: u64, mut entries: Vec<Entry>, tainted: bool) {
+    generation(store, n, std::mem::take(&mut entries));
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(g(n)).unwrap();
+    meta.tainted = tainted;
+    store.update_meta(&lock, &meta).unwrap();
+}
+
+/// #219 review, blocker 1: the new image turns directory `ui/old` into a
+/// file while the overlay whites out `ui/old/panel.toml`. The start goes
+/// on (nothing to white out there), once.
+#[test]
+fn a_whiteout_below_a_path_that_became_a_file_does_not_stop_the_start() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(&store, 2, vec![whiteout("ui/old/panel.toml")]);
+    ensure_active(&store, &layout, now()).unwrap();
+    let factory = &layout.factory_harness;
+    fs::remove_dir_all(factory.join("ui/old")).unwrap();
+    fs::write(factory.join("ui/old"), "now a file").unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!((update.generation, update.overlay_dropped), (g(3), None));
+    assert_eq!(update.conflicts, ["andromeda:ui/old/panel.toml"]);
+    assert_eq!(
+        fs::read_to_string(layout.link.join("ui/old")).unwrap(),
+        "now a file"
+    );
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(3));
+    assert_eq!(store.list().unwrap().last(), Some(&g(3)));
+}
+
+/// #219 review, blocker 1: an overlay that cannot be carried over (here a
+/// corrupt object) is dropped like one that fails the check, instead of
+/// failing every start.
+#[test]
+fn an_overlay_that_cannot_be_built_is_dropped_once() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation(&store, 2, vec![entry.clone()]);
+    ensure_active(&store, &layout, now()).unwrap();
+    let EntryOp::Put { sha256, .. } = &entry.op else {
+        unreachable!()
+    };
+    let object = store.objects().path(sha256);
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&object, "tampered").unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert!(
+        update
+            .overlay_dropped
+            .as_deref()
+            .is_some_and(|r| r.contains("corrupt")),
+        "{update:?}"
+    );
+    // The overlay with the corrupt object cannot be written again: the
+    // factory layer alone follows generation 2 directly.
+    assert_eq!(started.current, g(3));
+    assert_eq!(store.meta(g(3)).unwrap().parent, Some(g(2)));
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(3));
+    assert_eq!(store.list().unwrap().last(), Some(&g(3)));
+}
+
+/// #219 review, blocker 2: the overlay keeps its review flag across a
+/// factory update (§4.9).
+#[test]
+fn a_factory_update_keeps_the_review_flag() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation_tainted(&store, 2, vec![entry], true);
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!(started.current, g(3));
+    assert!(store.meta(g(3)).unwrap().tainted);
+}
+
+/// #219 review, minors 3 and 4: a whiteout of a whole directory conflicts
+/// with an image change below it; a damaged listing of the old layer
+/// counts as missing instead of stopping the start.
+#[test]
+fn directory_whiteouts_conflict_and_a_damaged_listing_is_ignored() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(&store, 2, vec![whiteout("ui/old")]);
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(layout.factory_harness.join("ui/old/panel.toml"), "v2").unwrap();
+    let update = ensure_active(&store, &layout, now())
+        .unwrap()
+        .factory_update
+        .unwrap();
+    assert_eq!(update.conflicts, ["andromeda:ui/old"]);
+    assert!(!layout.link.join("ui/old").exists());
+    // Damage every listing, then change the image again.
+    for entry in fs::read_dir(dir.0.join("home/generations/factory")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, "not a listing").unwrap();
+    }
+    fs::write(layout.factory_harness.join("ui/old/panel.toml"), "v3").unwrap();
+    let update = ensure_active(&store, &layout, now())
+        .unwrap()
+        .factory_update
+        .unwrap();
+    assert_eq!(update.conflicts, ["andromeda:ui/old"]);
+}
+
+/// #219 review, minor 5: a factory update without a verification result is
+/// reported at every start until one is recorded, so a crash before
+/// verifying cannot leave it unverified for good.
+#[test]
+fn an_unverified_factory_update_is_reported_until_verified() {
+    let (_dir, layout, store) = home();
+    assert!(
+        !ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    assert!(
+        ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+    assert!(
+        ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(g(2)).unwrap();
+    meta.verify = Some(andromeda_harness::store::VerifyResult {
+        ok: true,
+        checks: Vec::new(),
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    assert!(
+        !ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+}

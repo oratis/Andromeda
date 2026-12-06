@@ -226,9 +226,13 @@ pub struct FactoryUpdate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     pub current: GenerationId,
-    /// A new factory layer came with the image. The daemon runs the
-    /// generation's verification (§4.8, T08-9), as for any activation.
+    /// A new factory layer came with the image, at this start.
     pub factory_update: Option<FactoryUpdate>,
+    /// `current` is a `factory_update` generation without a verification
+    /// result: made at this start, or at one that ended before verifying.
+    /// The daemon runs the verification (§4.8, T08-9) whenever this is set,
+    /// so a crash cannot leave it unverified for good.
+    pub unverified_update: bool,
 }
 
 /// At start (T08-3, T08-4, T08-14), with the default check
@@ -290,10 +294,14 @@ pub fn ensure_active_with(
             switch_to(store, &lock, layout, current)?;
         }
     }
+    let meta = store.meta(current)?;
+    let unverified_update =
+        matches!(meta.source, Source::FactoryUpdate {}) && meta.verify.is_none();
     drop(lock);
     Ok(Started {
         current,
         factory_update,
+        unverified_update,
     })
 }
 
@@ -321,35 +329,68 @@ fn update_factory(
     now: DateTime<Utc>,
     check: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(FactoryUpdate, Option<String>), ViewError> {
-    // Without the old listing (a store from before listings were kept),
-    // every path of the new layer counts as changed.
-    let old = store.factory_index(&manifest.factory_digest)?;
-    let changed = |e: &Entry| match &old {
-        Some(old) => old
-            .changed(index)
-            .contains(&(label(e.domain).to_owned(), e.path.clone())),
-        None => index.contains(label(e.domain), &e.path),
+    // Without a usable old listing (a store from before listings were
+    // kept, or one damaged since: it only feeds this advisory list), every
+    // path of the new layer counts as changed.
+    let changed = match store.factory_index(&manifest.factory_digest) {
+        Ok(Some(old)) => old.changed(index),
+        Ok(None) | Err(_) => index.paths(),
     };
+    // An entry conflicts with a changed factory path at it, below it (a
+    // whiteout or put over a directory the image changed), or above it (a
+    // directory of the overlay the image turned into a file, §9 #2).
     let conflicts: Vec<String> = manifest
         .entries
         .iter()
-        .filter(|e| changed(e))
+        .filter(|e| {
+            let domain = label(e.domain);
+            changed.iter().any(|(l, path)| {
+                l == domain
+                    && (*path == e.path
+                        || path.starts_with(&format!("{}/", e.path))
+                        || e.path.starts_with(&format!("{path}/")))
+            })
+        })
         .map(|e| format!("{}:{}", label(e.domain), e.path))
         .collect();
     let digest = index.digest();
-    let first = write_update(
+    // The overlay is carried over unchanged, and so is its review flag
+    // (§4.9): content from a tainted session stays on the review list.
+    let tainted = store.meta(manifest.generation)?.tainted;
+    // An overlay whose objects are corrupt cannot be written again (§4.12),
+    // and one that cannot be built on the new layer or does not pass the
+    // check is no better: in each case the overlay is dropped and the start
+    // goes on, instead of failing (and leaving a generation) every time.
+    let first = match write_update(
         store,
         lock,
         manifest.generation,
         manifest.entries.clone(),
-        &digest,
-        &conflicts,
-        "factory layer update".into(),
-        now,
-    )?;
-    let name = materialize(store, lock, layout, first)?;
-    match check(&layout.views.join(&name)) {
-        Ok(()) => {
+        &Update {
+            digest: &digest,
+            conflicts: &conflicts,
+            title: "factory layer update".into(),
+            tainted,
+            now,
+        },
+    ) {
+        Ok(first) => Ok(first),
+        Err(ViewError::Store(err @ StoreError::Corrupt { .. })) => Err(err.to_string()),
+        Err(err) => return Err(err),
+    };
+    let built = first.clone().and_then(|first| {
+        materialize(store, lock, layout, first)
+            .map_err(|err| err.to_string())
+            .and_then(|name| match check(&layout.views.join(&name)) {
+                Ok(()) => Ok((first, name)),
+                Err(reason) => {
+                    let _ = remove_tree(&layout.views.join(&name));
+                    Err(reason)
+                }
+            })
+    });
+    match built {
+        Ok((first, name)) => {
             store.set_current(lock, first)?;
             Ok((
                 FactoryUpdate {
@@ -361,7 +402,6 @@ fn update_factory(
             ))
         }
         Err(reason) => {
-            remove_tree(&layout.views.join(&name))?;
             let dropped: Vec<String> = manifest
                 .entries
                 .iter()
@@ -371,12 +411,16 @@ fn update_factory(
             let second = write_update(
                 store,
                 lock,
-                first,
+                first.unwrap_or(manifest.generation),
                 Vec::new(),
-                &digest,
-                &dropped,
-                title,
-                now,
+                &Update {
+                    digest: &digest,
+                    conflicts: &dropped,
+                    title,
+                    // The factory layer alone: nothing from a session.
+                    tainted: false,
+                    now,
+                },
             )?;
             store.set_current(lock, second)?;
             Ok((
@@ -391,37 +435,42 @@ fn update_factory(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a `factory_update` generation records besides its overlay.
+struct Update<'a> {
+    digest: &'a crate::store::Digest,
+    conflicts: &'a [String],
+    title: String,
+    tainted: bool,
+    now: DateTime<Utc>,
+}
+
 fn write_update(
     store: &GenerationStore,
     lock: &StoreLock,
     parent: GenerationId,
     entries: Vec<Entry>,
-    digest: &crate::store::Digest,
-    conflicts: &[String],
-    title: String,
-    now: DateTime<Utc>,
+    update: &Update<'_>,
 ) -> Result<GenerationId, ViewError> {
     let generation = store.next_id()?;
     store.write(
         lock,
         &Manifest {
             generation,
-            factory_digest: digest.clone(),
+            factory_digest: update.digest.clone(),
             entries,
         },
         &Meta {
             generation,
             parent: Some(parent),
-            created_at: now,
+            created_at: update.now,
             source: Source::FactoryUpdate {},
             proposer: "system".into(),
             session: None,
-            tainted: false,
+            tainted: update.tainted,
             classification: None,
-            title,
+            title: update.title.clone(),
             verify: None,
-            factory_conflicts: conflicts.to_vec(),
+            factory_conflicts: update.conflicts.to_vec(),
             marked_good_at: None,
         },
     )?;
@@ -630,7 +679,16 @@ fn seal(path: &Path) -> Result<(), ViewError> {
 /// Remove a file or a (possibly sealed) tree; absent is fine.
 fn remove_tree(path: &Path) -> Result<(), ViewError> {
     let meta = match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // Nothing there; or a file where a directory on the way was (a
+        // whiteout below a path the new factory layer turned into a file).
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        }
         other => other.map_err(io_at(path))?,
     };
     if meta.is_dir() {
