@@ -5,9 +5,11 @@
 //! requests in flight finish on the generation they started with (each
 //! `Admitted` holds its own snapshot, §4.13). The outcome says whether
 //! LISA's model environment changed, by its digest (§4.5.4): T04 restarts
-//! `lisa` only then. Probe results cached for the old generation
-//! (`Prober::forget`) and per-provider permits under an old limit (they
-//! drain on their own) are the caller's and `Metering`'s concern.
+//! `lisa` only then. The probe cache needs nothing: its key is the
+//! registry a result was made with (held while cached), so the new
+//! generation never sees the old one's results, even from a probe still
+//! running across the reload (#213 review). Per-provider permits under an
+//! old limit drain on their own (`Metering`).
 
 use std::sync::Arc;
 

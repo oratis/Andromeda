@@ -405,24 +405,31 @@ cache_write_usd_micros_per_mtok = 1250000
 | 新增服务商；改 `base_url`；`enabled` false → true；`models`、`paths` 变宽；`require_stream_usage` true → false；`limits` 变大 | 放宽 |
 | 改 `secret`（包括改成另一个服务商也在用的密钥名，例如让 `xai` 用 `anthropic_api_key`：不新增主机，V9 拦不住，key 却会发往别的服务商） | 放宽 |
 | 删除服务商；`enabled` true → false；上述各项反向 | 收紧 |
-| 降低或删除价格行；`pricing.enabled` true → false；`unpriced` deny → allow | 放宽（会让金额上限更晚触发） |
-| 提高或新增价格行；上述反向 | 收紧 |
+| 降低、删除、新增或调换价格行；`pricing.enabled` true → false；`unpriced` deny → allow | 放宽（金额上限更晚触发；新增的行可能给 `deny` 拒绝的模型定价，或插在更宽的行前面降低费率） |
+| `pricing.enabled` false → true | `unpriced = "allow"` 时收紧（开始计费）；`deny` 时放宽（关着时有金额上限就拒绝一切，开了有价格的模型就放行） |
+| 提高保留下来的价格行的费率；`unpriced` allow → deny | 收紧 |
 | `display_name`、`extra_headers`、`probe` | 中性 |
 | `routes.toml` 的任何改动，只要指向已启用的服务商 | 中性（T02 §4.10） |
 
 **现状（T05-14，[`registry/direction.rs`](../../../crates/andromeda-gateway/src/registry/direction.rs)）**：`models_direction(old, new)` 返回 `DirectionReport { direction, reasons }`。
 `reasons` 列出每一处有方向的改动（服务商、字段、方向），中性的不列；整体方向是 `ChangeDirection::combine` 的合成，有放宽即为放宽。上表之外补充的判定：
 
-- **一律放宽的改动**：`auth`、`family` 的任何改动，因为 key 可能换一种方式或发往别处。`network` 改成 `local` 放宽，改成 `public` 收紧。
+- **一律放宽的改动**：`auth`、`family`、`network` 的任何改动，因为 key 可能换一种方式或发往别处。`network` 的两类允许的地址集合互不相交（`upstream/resolve.rs::allowed`），
+  改成 `public` 后同一个主机名可以解析到任何公网地址，V9 却看不到新的 origin，所以两个方向都放宽（#213 评审后改；原先“改成 public 收紧”是错的）。
+- **字段穷尽**：`provider_changes` 解构 `Provider` 与 `ProviderLimits` 的每个字段，新增字段时编译不过，必须先定方向，不会默认成中性（#213 评审后）。中性的有 `display_name`、`extra_headers`、`probe`、`suggested`、`source`、`overridden`。
 - **`models` 收紧**，只当新的每个模式都被旧的某个模式覆盖：模式只有精确名与尾部 `*` 前缀两种，覆盖关系可以精确判定。
 - **`paths`**：省略即全族白名单，所以省略 → 列出为收紧，列出 → 省略为放宽。
 - **`limits.total_timeout_seconds`**：只有两个显式值之间变小才算收紧，涉及缺省值的改动证明不了更短，按放宽。
-- **价格行**：降低或删除费率放宽，新增或提高费率收紧；两行按 provider 与 models 认作同一行，改了这两项的行视作删一行加一行。行的顺序变了也算放宽，因为同一模型取第一条命中的行。
+- **价格行**：降低、删除或新增放宽，只有保留下来的行提高费率才收紧（#213 评审后：新增原先算收紧，但它可能给 `deny` 拒绝的模型定价，或插在更宽的行前面，例如 `[claude-* @3]` → `[claude-opus-x @1, claude-* @3]`
+  让 claude-opus-x 几乎免费）；两行按 provider 与 models 认作同一行，改了这两项的行视作删一行加一行。行的顺序变了也算放宽，因为同一模型取第一条命中的行。
+  `pricing.enabled` 打开只在 `unpriced = "allow"` 时收紧。
 
 **现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
 - 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
 - `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
-- 探测缓存由 `andromedad` 在重载后调 `Prober::forget()` 清掉；旧上限下的服务商许可自然耗尽（§4.8.4 现状）。
+- 探测缓存不用清：缓存键里有结果所用的那一代注册表（条目持有它的 `Arc`），新代际查不到旧代际的结果，跨重载仍在运行的探测写入的也只是旧代际的键（#213 评审后，去掉了 `Prober::forget()`）；
+  旧上限下的服务商许可自然耗尽（§4.8.4 现状）。新预算对下一个请求立即生效，在途请求照样计入（`new_budgets_apply_at_once_and_in_flight_requests_still_count`）；
+  重载测试等到上游真正收到流式请求再重载，不再靠固定的等待。`reload()` 先换注册表再换预算，两把锁之间到达的请求可能用新注册表配旧预算，至多一个请求，接受。
 
 ### 4.5 路由 `routes.toml` 与注入 LISA
 

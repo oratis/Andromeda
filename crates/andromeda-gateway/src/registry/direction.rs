@@ -8,7 +8,7 @@ use andromeda_core::{ChangeDirection, ProviderId};
 
 use super::CompiledModels;
 use super::pricing::{PriceRow, Unpriced};
-use super::providers::{ModelPattern, Provider};
+use super::providers::{ModelPattern, Provider, ProviderLimits};
 
 /// One change and its direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,11 +59,17 @@ pub fn models_direction(old: &CompiledModels, new: &CompiledModels) -> Direction
         }
     }
     let (before, after) = (old.providers().pricing(), new.providers().pricing());
-    // A price table on, and unpriced models denied, are the narrow sides.
+    // Switching the table off loosens (no cost is counted). Switching it on
+    // tightens only while unpriced models are allowed: with `deny`, the
+    // table off refuses every model under a cost limit, and on it lets the
+    // priced ones through (#213 review).
     note(
         None,
         "pricing.enabled",
-        flag(before.enabled, after.enabled, true),
+        match (before.enabled, after.enabled) {
+            (false, true) if after.unpriced == Unpriced::Allow => ChangeDirection::Tighten,
+            (was, now) => changed(was != now),
+        },
     );
     note(
         None,
@@ -114,7 +120,36 @@ fn changed(changed: bool) -> ChangeDirection {
     }
 }
 
+/// Every field of `Provider` has a line here or is named neutral below:
+/// the destructuring does not compile when a field is added, so a new one
+/// cannot pass for neutral unseen (#213 review).
 fn provider_changes(before: &Provider, after: &Provider) -> Vec<(&'static str, ChangeDirection)> {
+    let Provider {
+        id: _,
+        // Neutral: names, headers that cannot carry credentials (checked at
+        // compile), how the probe asks, the setup wizard's hints, and
+        // bookkeeping.
+        display_name: _,
+        extra_headers: _,
+        probe: _,
+        suggested: _,
+        source: _,
+        overridden: _,
+        family: _,
+        base_url: _,
+        network: _,
+        secret: _,
+        auth: _,
+        models: _,
+        paths: _,
+        require_stream_usage: _,
+        enabled: _,
+        limits:
+            ProviderLimits {
+                max_concurrency: _,
+                total_timeout_seconds: _,
+            },
+    } = after;
     let models = set(
         before.models == after.models,
         after
@@ -148,13 +183,10 @@ fn provider_changes(before: &Provider, after: &Provider) -> Vec<(&'static str, C
         ("secret", changed(before.secret != after.secret)),
         ("auth", changed(before.auth != after.auth)),
         ("family", changed(before.family != after.family)),
-        (
-            "network",
-            set(
-                before.network == after.network,
-                after.network == super::NetworkClass::Public,
-            ),
-        ),
+        // Either way: the two classes admit disjoint address sets, so a
+        // host name can resolve somewhere it could not reach before
+        // (#213 review).
+        ("network", changed(before.network != after.network)),
         ("enabled", flag(before.enabled, after.enabled, false)),
         ("models", models),
         ("paths", paths),
@@ -175,7 +207,6 @@ fn provider_changes(before: &Provider, after: &Provider) -> Vec<(&'static str, C
             },
         ),
         ("limits.total_timeout_seconds", timeout),
-        // `display_name`, `extra_headers`, `probe`, `suggested`: neutral.
     ]
 }
 
@@ -192,10 +223,12 @@ fn covers(wide: &ModelPattern, narrow: &ModelPattern) -> bool {
     }
 }
 
-/// Price rows (§4.4.4): a row removed, a rate lowered or the rows put in
-/// another order (the first match wins) loosens; a row added or a rate
-/// raised tightens. A row whose provider or models changed is one removed
-/// and one added.
+/// Price rows (§4.4.4): a row removed, a rate lowered, the rows put in
+/// another order (the first match wins) or a row added loosens; only a
+/// rate raised on a row that stays tightens. A row added can price a model
+/// that `unpriced = "deny"` refused, or, put before a wider row, lower a
+/// model's rate (#213 review). A row whose provider or models changed is
+/// one removed and one added.
 fn prices(before: &[PriceRow], after: &[PriceRow]) -> ChangeDirection {
     if before == after {
         return ChangeDirection::Neutral;
@@ -234,7 +267,7 @@ fn prices(before: &[PriceRow], after: &[PriceRow]) -> ChangeDirection {
         direction = ChangeDirection::combine(direction, ChangeDirection::Loosen);
     }
     if after.len() > kept.len() {
-        direction = ChangeDirection::combine(direction, ChangeDirection::Tighten);
+        direction = ChangeDirection::combine(direction, ChangeDirection::Loosen);
     }
     direction
 }
@@ -366,9 +399,11 @@ mod tests {
         assert_eq!(removed.direction, ChangeDirection::Tighten);
     }
 
-    /// Prices: lowering, removing or reordering rows loosens (the money
-    /// limit triggers later); adding or raising tightens; switching the
-    /// table off or allowing unpriced models loosens.
+    /// Prices: lowering, removing, reordering or adding rows loosens (the
+    /// money limit triggers later, or a model `deny` refused is priced);
+    /// only raising a rate tightens. Switching the table off loosens;
+    /// switching it on tightens only while unpriced models are allowed
+    /// (#213 review).
     #[test]
     fn price_changes_have_their_direction() {
         let row = |models: &str, input: u64| {
@@ -394,10 +429,33 @@ mod tests {
                 table(""),
                 ChangeDirection::Loosen,
             ),
+            // A new row prices a model `unpriced = "deny"` refused.
             (
                 table(""),
                 table(&row("claude-*", 3)),
-                ChangeDirection::Tighten,
+                ChangeDirection::Loosen,
+            ),
+            // Put before the wider row, a new one lowers claude-opus-x's
+            // rate from 3 to 1: the first match wins.
+            (
+                table(&row("claude-*", 3)),
+                table(&format!(
+                    "{}{}",
+                    row("claude-opus-x", 1),
+                    row("claude-*", 3)
+                )),
+                ChangeDirection::Loosen,
+            ),
+            // Even a dearer row added counts as loosening: what cannot be
+            // shown not to widen.
+            (
+                table(&row("claude-*", 3)),
+                table(&format!(
+                    "{}{}",
+                    row("claude-*", 3),
+                    row("claude-opus-x", 9)
+                )),
+                ChangeDirection::Loosen,
             ),
             (
                 table(&format!("{}{}", row("claude-a", 1), row("claude-*", 3))),
@@ -414,6 +472,27 @@ mod tests {
                 overlay("[pricing]\nenabled = true\nunpriced = \"allow\"\n"),
                 ChangeDirection::Loosen,
             ),
+            // On, with unpriced models denied: the priced ones get through.
+            (
+                overlay(&format!(
+                    "[pricing]\nenabled = false\n{}",
+                    row("claude-*", 3)
+                )),
+                table(&row("claude-*", 3)),
+                ChangeDirection::Loosen,
+            ),
+            // On, with unpriced models allowed: costs start to count.
+            (
+                overlay(&format!(
+                    "[pricing]\nenabled = false\nunpriced = \"allow\"\n{}",
+                    row("claude-*", 3)
+                )),
+                overlay(&format!(
+                    "[pricing]\nenabled = true\nunpriced = \"allow\"\n{}",
+                    row("claude-*", 3)
+                )),
+                ChangeDirection::Tighten,
+            ),
         ] {
             assert_eq!(
                 direction(Some(&old), Some(&new)).direction,
@@ -421,6 +500,109 @@ mod tests {
                 "{old} → {new}"
             );
         }
+    }
+
+    /// The fields an overlay cannot reach for a built-in provider, changed
+    /// on a compiled one: any change of address, credentials, family or
+    /// network class loosens; paths and the stream-usage rule have their
+    /// sides; the bookkeeping fields are neutral (#213 review).
+    #[test]
+    fn every_provider_field_has_its_direction() {
+        type Case<'a> = (
+            &'a Provider,
+            Box<dyn Fn(&mut Provider)>,
+            &'a str,
+            ChangeDirection,
+        );
+        use crate::registry::{Family, NetworkClass, url::BaseUrl};
+        use ChangeDirection::{Loosen, Neutral, Tighten};
+        let compiled = models(None);
+        let local = compiled
+            .providers()
+            .get(&ProviderId::new("local").unwrap())
+            .unwrap()
+            .clone();
+        let openrouter = compiled
+            .providers()
+            .get(&ProviderId::new("openrouter").unwrap())
+            .unwrap()
+            .clone();
+        let direction_of = |before: &Provider, change: &dyn Fn(&mut Provider), field: &str| {
+            let mut after = before.clone();
+            change(&mut after);
+            provider_changes(before, &after)
+                .into_iter()
+                .filter(|(name, direction)| *name == field || *direction != Neutral)
+                .map(|(_, direction)| direction)
+                .fold(Neutral, ChangeDirection::combine)
+        };
+        let routes: Vec<&'static str> = Family::Openai.routes().to_vec();
+        let cases: Vec<Case<'_>> = vec![
+            (
+                &openrouter,
+                Box::new(|p| p.base_url = BaseUrl::parse("https://elsewhere.example/v1").unwrap()),
+                "base_url",
+                Loosen,
+            ),
+            (&openrouter, Box::new(|p| p.auth = None), "auth", Loosen),
+            (
+                &openrouter,
+                Box::new(|p| p.family = Family::Anthropic),
+                "family",
+                Loosen,
+            ),
+            (
+                &local,
+                Box::new(|p| p.network = NetworkClass::Public),
+                "network",
+                Loosen,
+            ),
+            (
+                &openrouter,
+                Box::new(|p| p.network = NetworkClass::Local),
+                "network",
+                Loosen,
+            ),
+            (
+                &openrouter,
+                Box::new(move |p| p.paths = Some(routes[..1].iter().copied().collect())),
+                "paths",
+                Tighten,
+            ),
+            (
+                &local,
+                Box::new(|p| p.require_stream_usage = true),
+                "require_stream_usage",
+                Tighten,
+            ),
+            (
+                &openrouter,
+                Box::new(|p| p.require_stream_usage = !p.require_stream_usage),
+                "require_stream_usage",
+                if openrouter.require_stream_usage {
+                    Loosen
+                } else {
+                    Tighten
+                },
+            ),
+            (
+                &openrouter,
+                Box::new(|p| {
+                    p.display_name = "Other".into();
+                    p.extra_headers.insert("x-title".into(), "Andromeda".into());
+                    p.overridden = vec!["display_name"];
+                }),
+                "display_name",
+                Neutral,
+            ),
+        ];
+        for (before, change, field, expected) in cases {
+            assert_eq!(direction_of(before, &*change, field), expected, "{field}");
+        }
+        // Paths from a subset back to the family's whole list loosen.
+        let mut narrow = openrouter.clone();
+        narrow.paths = Some(Family::Openai.routes()[..1].iter().copied().collect());
+        assert!(provider_changes(&narrow, &openrouter).contains(&("paths", Loosen)));
     }
 
     #[test]
