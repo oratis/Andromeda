@@ -16,7 +16,7 @@ use chrono::Utc;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{ExecError, InflightEntry, Inner, Running, lock};
+use super::{Control, ExecError, InflightEntry, Inner, Running, lock};
 use crate::api::{AptEvent, AptExit, ExecId, ExitError, OutputEvent};
 use crate::backend::BackendError;
 use crate::egress::{CredentialKind, EgressGrant, EgressStats};
@@ -193,6 +193,8 @@ impl super::ExecService {
                     killed: false,
                     stopped: false,
                     apt: true,
+                    input_turn: Arc::default(),
+                    tty: false,
                 },
             );
         }
@@ -291,6 +293,7 @@ fn failed(request: &AptRequest, code: &str, message: &str) -> AptDone {
         audited: Vec::new(),
         new_privileged: Vec::new(),
         inventory_truncated: false,
+        read_only_anchor: Vec::new(),
         error: Some(format!("{code}: {message}")),
     }
 }
@@ -302,7 +305,7 @@ async fn drive(
     request: AptRequest,
     approval: serde_json::Value,
     tx: mpsc::Sender<AptEvent>,
-    mut signals: mpsc::Receiver<(Signal, SignalTarget)>,
+    mut signals: mpsc::Receiver<Control>,
 ) {
     let id = request.spawn_id;
     let started = Instant::now();
@@ -432,7 +435,8 @@ async fn drive(
                         Some(_) => break failed(&request, "launch_digest_mismatch", "the helper answered apt with a spawn message"),
                         None => break failed(&request, "helper_lost", "connection closed"),
                     },
-                    Some((signal, target)) = signals.recv() => {
+                    // An apt run has no terminal: only signals reach it.
+                    Some(Control::Signal(signal, target)) = signals.recv() => {
                         let _ = conn.control.send(ProcessControl::Signal(signal, target)).await;
                     }
                     () = &mut wall, if !timed_out => {
@@ -491,6 +495,7 @@ async fn drive(
         integrity: done.integrity.clone(),
         audited: done.audited.clone(),
         new_privileged: done.new_privileged.clone(),
+        read_only_anchor: done.read_only_anchor.clone(),
         error,
         audit_seq: None,
     };
@@ -567,6 +572,7 @@ mod tests {
         caps.root_package_manager = crate::proto::PackageManagerReport {
             mode,
             available,
+            anchors: crate::proto::AnchorMode::Detection,
             withdrawn: None,
         };
         caps

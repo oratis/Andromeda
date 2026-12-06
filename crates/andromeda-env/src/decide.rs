@@ -15,8 +15,8 @@ use crate::linux::mounts::{WORKSPACE_HOME_RULE, normalized_declared, personal_mo
 use crate::overrides::PostureConfig;
 use crate::registry::reason;
 use crate::report::{
-    EnvReport, MountFinding, PackageChannelMode, PackageChannelWithdrawn, Platform, Signal,
-    Suggests,
+    EnvReport, MountFinding, PackageChannelAnchors, PackageChannelMode, PackageChannelWithdrawn,
+    Platform, Signal, Suggests,
 };
 
 /// 2 CPUs.
@@ -192,6 +192,12 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     }
 }
 
+/// Whether the pinned LISA treats any loopback client as its owner (T11
+/// §4.11; F15 for v0.34.0). A release with L1 or L4 does not: the pin's
+/// `lisa.lock.toml` then says `desktop_view = true` (T11 §6.1), and a
+/// test requires this to be revisited whenever the pinned version changes.
+pub const LISA_TRUSTS_LOOPBACK: bool = true;
+
 fn egress_control(report: &EnvReport) -> EgressControl {
     if report.sandbox.as_ref().is_some_and(|s| s.egress_filter) {
         EgressControl::Enforced
@@ -233,11 +239,17 @@ fn degraded(
                 out.push(reason("uid_separation_unavailable", None));
             }
             // `true` forces the root package channel on even in a personal
-            // posture; until T06-18's mount namespace, anchors such as
-            // /etc/passwd are only detected and restored (T06 §4.4.3).
+            // posture; without T06-18's mount namespace (the helper reports
+            // `anchors = detection`), the anchors are only detected and
+            // restored (T06 §4.4.3). Under the namespace, what stays
+            // detection only (the account files, new names) is put back
+            // before the run returns, and is no policy anchor.
             if kind == PostureKind::Personal
-                && s.package_channel
-                    .is_some_and(|c| c.mode == PackageChannelMode::On && c.available)
+                && s.package_channel.is_some_and(|c| {
+                    c.mode == PackageChannelMode::On
+                        && c.available
+                        && c.anchors == PackageChannelAnchors::Detection
+                })
             {
                 out.push(reason("package_channel_detection_only", None));
             }
@@ -280,6 +292,12 @@ fn degraded(
         EgressControl::Cooperative => out.push(reason("egress_not_enforced", None)),
         EgressControl::None => out.push(reason("egress_uncontrolled", None)),
         EgressControl::Enforced => {}
+    }
+    // T11 §4.11, F02: without enforced egress a tool process can reach
+    // LISA's web server on the loopback, which the pinned LISA treats as
+    // its owner (it could approve its own Warden questions).
+    if LISA_TRUSTS_LOOPBACK && egress != EgressControl::Enforced {
+        out.push(reason("lisa_web_loopback_trusted", None));
     }
     match boundary {
         MachineBoundary::None => out.push(reason("no_machine_boundary", None)),
