@@ -269,6 +269,23 @@ impl UsageLedger for FakeLedger {
         })
     }
 
+    fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+        let mut rows: std::collections::BTreeMap<String, UsageRow> =
+            std::collections::BTreeMap::new();
+        for record in self.records.lock().unwrap().iter() {
+            if record.at < query.since || record.at >= query.until {
+                continue;
+            }
+            let row = rows.entry(record.provider.to_string()).or_default();
+            row.key
+                .insert("provider".to_owned(), record.provider.to_string());
+            row.requests += record.usage.requests;
+            row.tokens_in += record.usage.tokens_in;
+            row.tokens_out += record.usage.tokens_out;
+        }
+        Ok(rows.into_values().collect())
+    }
+
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
         let seeded = self.seeded.lock().unwrap();
         let records = self.records.lock().unwrap();
@@ -1442,4 +1459,40 @@ async fn drain_waits_for_records_on_their_way() {
     assert_eq!(rig.ledger.records().len(), 1);
     assert!(rig.metering.audit.drain(Duration::from_secs(1)).await);
     assert_eq!(rig.audit.of("model.request").len(), 1);
+}
+
+/// T05-14 (#213 review): a reload's budgets apply to the next request at
+/// once, and the requests in flight still count against them; the counts
+/// are not reset with the limits.
+#[tokio::test]
+async fn new_budgets_apply_at_once_and_in_flight_requests_still_count() {
+    let rig = Arc::new(rig(
+        Budgets {
+            daily: requests(1),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    ));
+    let models = models(ROUTES, None);
+    let hold = Arc::new(Notify::new());
+    let first = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let refused = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(refused.status, 429, "one in flight uses up a budget of one");
+    rig.metering.set_budgets(Budgets {
+        daily: requests(2),
+        ..Budgets::default()
+    });
+    let second = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let third = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(
+        third.status, 429,
+        "both in flight count against the new two"
+    );
+    assert_eq!(third.body["details"]["used"], 2);
+    rig.metering.set_budgets(Budgets::default());
+    let free = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(free.status, 200, "no limit any more");
+    hold.notify_waiters();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(second.await.unwrap(), 200);
 }

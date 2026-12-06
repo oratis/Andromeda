@@ -43,6 +43,13 @@ pub struct Entry {
     pub op: EntryOp,
 }
 
+impl Entry {
+    #[must_use]
+    pub fn is_put(&self) -> bool {
+        matches!(self.op, EntryOp::Put { .. })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEntry {
