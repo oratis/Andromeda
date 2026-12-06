@@ -363,7 +363,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 常驻 | `CAP_KILL` | 向 `lisa`、`agent` 的进程发信号 |
 | 仅启动期 | `CAP_CHOWN`（socket 与自检目录的属主）、`CAP_NET_ADMIN`（装载出网规则）、`CAP_DAC_OVERRIDE`（cgroupfs 属主不是 0 时建子树） | 第 7、8 步之后从全部集合中移除 |
 | apt 工作进程（§4.4.3，仅 `allow_root_package_manager` 不为 `false` 时存在） | `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`、`CAP_SETPCAP`：在工作进程的 permitted 与 bounding 集里，effective 只在快照、复核与恢复时提升 | 助手在第 7 步之前派生的独立进程，主助手自己不持有；它启动的 apt 子进程只剩前五个，`SETPCAP` 在设置 securebits 之后、exec 之前丢掉 |
-| 永不 | 其余全部：`CAP_SYS_ADMIN`、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_SETFCAP`、`CAP_DAC_READ_SEARCH`、`CAP_FOWNER`、`CAP_MKNOD`、`CAP_BPF` 等；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
+| 永不 | 其余全部：`CAP_SYS_ADMIN`、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_DAC_READ_SEARCH`、`CAP_MKNOD`、`CAP_BPF` 等，以及主助手的 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`（只有 apt 工作进程持有）；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
 
 bounding 集收窄后，助手 exec 启动器时 root 获得的 permitted 也只剩常驻集。启动器切到非 0 UID 时内核清空其 permitted、effective、ambient，目标程序没有任何能力（启动器第 3 步复核）。助手本身是否再加 seccomp 在 M5 评估。
 
