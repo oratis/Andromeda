@@ -166,6 +166,9 @@ impl ChangeError {
             Self::PathInvalid(_) => "path_invalid",
             Self::Path(e) => e.code(),
             Self::Conflict { .. } => "generation_conflict",
+            // A generation the request names that does not exist (#222
+            // review): 404, not 500.
+            Self::Store(StoreError::NotFound(_)) => "not_found",
             Self::Store(_) | Self::Io { .. } => "internal",
         }
     }
