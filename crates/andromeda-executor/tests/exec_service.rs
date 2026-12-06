@@ -2735,6 +2735,57 @@ async fn terminal_input_is_answered_once_written() {
     assert_eq!(*w.backend.log.input.lock().unwrap(), b"first\r");
 }
 
+/// #204 re-review: a `/stdin` call dropped while it waits (the HTTP
+/// client went away, its request timed out) keeps its turn until the
+/// helper answers its frame. The next call still waits, and no second frame
+/// reaches the helper, which would refuse a fifth unanswered one and end
+/// the session.
+#[tokio::test]
+async fn a_dropped_input_call_keeps_its_turn_until_answered() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "deaf", None))
+        .await
+        .unwrap();
+    let id = stream.id;
+    while !matches!(next_event(&mut stream).await, ExecEvent::Pty(_)) {}
+    let service = Arc::new(w.service.clone());
+    let typed = |bytes: &'static [u8]| {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .input(id, Principal::Operator, bytes.to_vec())
+                .await
+                .unwrap()
+        })
+    };
+    let log = Arc::clone(&w.backend.log);
+    let first = typed(b"first\r");
+    assert!(eventually(|| *log.input.lock().unwrap() == b"first\r").await);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second = typed(b"second\r");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    assert_eq!(*log.input.lock().unwrap(), b"first\r");
+    assert!(
+        w.service
+            .signal(id, Principal::Operator, Signal::Term, SignalTarget::Group)
+            .await
+            .unwrap()
+            .delivered
+    );
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(exit.signal.as_deref(), Some("TERM"));
+    let answer = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!answer.delivered);
+    assert_eq!(*log.input.lock().unwrap(), b"first\r");
+}
+
 /// `tty_size` decodes only with rows and cols in 1..=4096.
 #[test]
 fn a_terminal_size_outside_its_range_does_not_decode() {

@@ -248,6 +248,18 @@ struct InflightFile {
     execs: Vec<InflightEntry>,
 }
 
+/// The answer a `/stdin` call waits for, and its turn: the driver holds
+/// the turn until the helper answered the frame (or the execution ended),
+/// not until the caller stops waiting. A call dropped while it waits
+/// (the HTTP client went away, its request timed out) therefore does not
+/// let the next frame go to the helper early: at most one frame is ever
+/// unanswered there (T06 §4.3.6).
+#[derive(Debug)]
+struct Answer {
+    caller: oneshot::Sender<()>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// What `/signal`, `/stdin` and `/resize` hand to an execution's driver.
 #[derive(Debug)]
 enum Control {
@@ -256,7 +268,7 @@ enum Control {
     /// wrote it to the terminal in full (`pty_written`). Dropped
     /// unanswered when the execution ends first or its terminal was hung
     /// up.
-    Input(Vec<u8>, oneshot::Sender<()>),
+    Input(Vec<u8>, Answer),
     /// A new terminal size.
     Resize(PtySize),
 }
@@ -278,8 +290,10 @@ struct Running {
     apt: bool,
     /// The execution has a terminal (operator, `tty: true`).
     tty: bool,
-    /// Held by the one `/stdin` call in flight (T06-18): the next waits,
-    /// so input reaches the helper in order and one frame at a time.
+    /// The turn of the one `/stdin` call in flight (T06-18): held by the
+    /// call until its frame is handed to the driver, then by the driver
+    /// until the helper answered it ([`Answer`]). The next call waits, so
+    /// input reaches the helper in order and one frame at a time.
     input_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1050,11 +1064,18 @@ impl ExecService {
             Ok(found) => found,
             Err(exited) => return Ok(exited),
         };
-        let _turn = turn.lock().await;
-        let (written, answer) = oneshot::channel();
+        let turn = turn.lock_owned().await;
+        let (caller, answer) = oneshot::channel();
         let delivered = match control {
             Some(control) => {
-                control.send(Control::Input(bytes, written)).await.is_ok() && answer.await.is_ok()
+                let input = Control::Input(
+                    bytes,
+                    Answer {
+                        caller,
+                        _turn: turn,
+                    },
+                );
+                control.send(input).await.is_ok() && answer.await.is_ok()
             }
             None => false,
         };
@@ -1371,8 +1392,9 @@ struct Flow {
     pid: u32,
     timed_out: bool,
     /// The callers of `/stdin` whose input went to the helper, oldest
-    /// first: each `pty_written` answers the oldest.
-    written: VecDeque<oneshot::Sender<()>>,
+    /// first, with their turns: each `pty_written` answers the oldest and
+    /// lets the next call go on.
+    written: VecDeque<Answer>,
     hangup: Hangup,
 }
 
@@ -1563,8 +1585,8 @@ async fn on_process_event(
         ProcessEvent::Pty(bytes) => flow.output(Stream::Pty, &bytes, id),
         // The oldest input sent was written in full: its caller hears so.
         ProcessEvent::PtyWritten(_) => {
-            if let Some(caller) = flow.written.pop_front() {
-                let _ = caller.send(());
+            if let Some(answer) = flow.written.pop_front() {
+                let _ = answer.caller.send(());
             }
         }
         ProcessEvent::Exit(exit) => {
@@ -1728,12 +1750,13 @@ async fn supervise(
                 Control::Signal(signal, target) => {
                     control.push_back(ProcessControl::Signal(signal, target));
                 }
-                // One `/stdin` at a time (`Running::input_turn`), so at
-                // most one frame is unanswered, well within the helper's
-                // window. After the hangup it is answered `false` here.
-                Control::Input(bytes, caller) => {
+                // One `/stdin` at a time (`Running::input_turn`, held
+                // here until the answer), so at most one frame is
+                // unanswered, well within the helper's window. After the
+                // hangup it is answered `false` here.
+                Control::Input(bytes, answer) => {
                     if flow.hangup == Hangup::No {
-                        flow.written.push_back(caller);
+                        flow.written.push_back(answer);
                         control.push_back(ProcessControl::Pty(bytes));
                     }
                 }

@@ -750,9 +750,13 @@ master, slave = os.openpty()
 result = {"own": attempt(os.ttyname(slave), os.O_RDWR)}
 for arg in sys.argv[1:]:
     label, path = arg.split("=", 1)
-    st = os.stat(path)
+    try:
+        st = os.stat(path)
+        owner = [st.st_uid, oct(st.st_mode & 0o7777)]
+    except OSError as e:
+        owner = errno.errorcode.get(e.errno, str(e.errno))
     result[label] = {"r": attempt(path, os.O_RDONLY), "w": attempt(path, os.O_WRONLY),
-                     "rw": attempt(path, os.O_RDWR), "owner": [st.st_uid, oct(st.st_mode & 0o7777)]}
+                     "rw": attempt(path, os.O_RDWR), "owner": owner}
 print("PROBE " + json.dumps(result), flush=True)
 "#;
 
@@ -1016,6 +1020,14 @@ fn an_operator_terminal_is_closed_to_concurrent_agent_runs() {
         json!({"r": "EACCES", "w": "EACCES", "rw": "EACCES", "owner": [0, "0o600"]}),
         "{result}"
     );
+    // Nor through the operator process's descriptor: no mode opens it.
+    let by_fd = &result["probe"]["operator_fd"];
+    for mode in ["r", "w", "rw"] {
+        assert!(
+            matches!(by_fd[mode].as_str(), Some("EACCES" | "EPERM" | "ENOENT")),
+            "{mode}: {result}"
+        );
+    }
     assert_eq!(result["probe_exit"], json!(["exited", 0]), "{result}");
     assert_eq!(
         result["input"],
@@ -1029,8 +1041,9 @@ fn an_operator_terminal_is_closed_to_concurrent_agent_runs() {
     ));
 }
 
-/// The operator's program: its terminal's name, then one line of input.
-const E2E_TARGET: &str = "import os, sys\nprint('TTY ' + os.ttyname(0), flush=True)\nprint('GOT ' + sys.stdin.readline().strip(), flush=True)";
+/// The operator's program: its PID and its terminal's name, then one line
+/// of input.
+const E2E_TARGET: &str = "import os, sys\nprint('PID ' + str(os.getpid()), flush=True)\nprint('TTY ' + os.ttyname(0), flush=True)\nprint('GOT ' + sys.stdin.readline().strip(), flush=True)";
 
 #[derive(Default)]
 struct E2eCalls {
@@ -1256,21 +1269,30 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         .await
         .unwrap();
     let mut shown = String::new();
-    let tty = loop {
+    let (tty, pid) = loop {
         match exec_event(&mut operator).await {
             ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
             ExecEvent::Exit(exit) => panic!("the operator's program ended: {exit:?} {shown:?}"),
             _ => {}
         }
         let complete = shown.rsplit_once("\r\n").map_or("", |(lines, _)| lines);
-        if let Some(line) = complete.split("\r\n").find_map(|l| l.strip_prefix("TTY ")) {
-            break line.to_owned();
+        let line = |prefix| complete.split("\r\n").find_map(|l| l.strip_prefix(prefix));
+        if let (Some(tty), Some(pid)) = (line("TTY "), line("PID ")) {
+            break (tty.to_owned(), pid.to_owned());
         }
     };
 
     // A concurrent agent tool execution, authorized as the harness's
     // calls are, tries it.
-    let action = e2e_action(&["-c", PTY_PROBE, &format!("operator={tty}")]);
+    // Its terminal by name, and through the operator process's own
+    // descriptor (`/proc/<pid>/fd/0`, which the kernel checks as
+    // ptrace access: refused to another account).
+    let action = e2e_action(&[
+        "-c",
+        PTY_PROBE,
+        &format!("operator={tty}"),
+        &format!("operator_fd=/proc/{pid}/fd/0"),
+    ]);
     let ids = (SessionId::default(), CallId::default());
     calls.stored.lock().unwrap().insert(
         ids,
