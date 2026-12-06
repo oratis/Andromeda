@@ -3,7 +3,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg,
+    OpsMsg, SessionMsg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -234,6 +237,9 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Gen(message) => generation(message),
+        Msg::Change(message) => change(message),
+        Msg::Session(message) => session(message),
         Msg::Ops(message) => ops(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
@@ -856,5 +862,521 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("自检     andromedad --check {status}：{output}")
             }
         }
+    }
+}
+
+/// `andromeda gen`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn generation(message: &GenMsg) -> String {
+    match message {
+        GenMsg::ListColumns => "\t代际\t时间\t来源\t验证\t标记".to_owned(),
+        GenMsg::Source(source) => gen_source(source),
+        GenMsg::Verified { ok: Some(true) } => "通过".to_owned(),
+        GenMsg::Verified { ok: Some(false) } => "失败".to_owned(),
+        GenMsg::Verified { ok: None } => "未验证".to_owned(),
+        GenMsg::Marks {
+            tainted,
+            pinned,
+            good,
+        } => {
+            let mut marks = Vec::new();
+            match tainted {
+                Some(true) => marks.push("待复核"),
+                Some(false) => {}
+                None => marks.push("待复核：?"),
+            }
+            if *pinned {
+                marks.push("已固定");
+            }
+            if *good {
+                marks.push("良好");
+            }
+            marks.join("、")
+        }
+        GenMsg::NoGenerations => "andromedad 没有列出任何代际".to_owned(),
+        GenMsg::Unreadable { key } => format!("无法读取 andromedad 的应答：其中没有 `{key}` 列表"),
+        GenMsg::ShowTitle { generation, title } => match title {
+            Some(title) if !title.is_empty() => format!("代际 {generation}：{title}"),
+            _ => format!("代际 {generation}"),
+        },
+        GenMsg::ShowFacts {
+            parent,
+            created,
+            source,
+            tainted,
+            good_since,
+        } => {
+            let parent = parent.map_or_else(|| "无".to_owned(), |parent| parent.to_string());
+            let mut line = format!("上一代 {parent} · 创建于 {created} · 来源 {source}");
+            match tainted {
+                Some(true) => line.push_str(" · 待复核"),
+                Some(false) => {}
+                None => line.push_str(" · 待复核：?"),
+            }
+            if let Some(since) = good_since {
+                let _ = write!(line, " · 自 {since} 起良好");
+            }
+            line
+        }
+        GenMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "含可执行内容"
+            } else {
+                "不含可执行内容"
+            };
+            let kinds = if kinds.is_empty() { "无" } else { kinds };
+            let egress = if egress.is_empty() { "无" } else { egress };
+            format!("{ring} · {kinds} · {executable} · 新增出网：{egress}")
+        }
+        GenMsg::FactoryConflicts { paths } => {
+            format!("出厂层在这一覆盖层之下有变化的文件：{paths}")
+        }
+        GenMsg::Check { name, ok, ms } => {
+            let mark = if *ok { '✔' } else { '✘' };
+            match ms {
+                Some(ms) => format!("  {mark} {name}（{ms} 毫秒）"),
+                None => format!("  {mark} {name}"),
+            }
+        }
+        GenMsg::EntryColumns => "域\t路径\t操作\t权限\tSHA256".to_owned(),
+        GenMsg::File { domain, path, op } => format!("=== {domain}/{path}（{op}）"),
+        GenMsg::DiffCut => "……（差异在 64 KiB 处截断）".to_owned(),
+        GenMsg::Binary { size, sha256 } => {
+            let size = size.map_or_else(|| "大小未知".to_owned(), |size| format!("{size} 字节"));
+            match sha256 {
+                Some(sha) => format!("二进制，{size}，sha256 {sha}…"),
+                None => format!("二进制，{size}"),
+            }
+        }
+        GenMsg::BinaryDeleted => "二进制，已删除".to_owned(),
+        GenMsg::NoDifference { from, to } => format!("代际 {from} 与 {to} 的内容相同"),
+        GenMsg::NoCurrent => "andromedad 没有给出当前代际".to_owned(),
+        GenMsg::NoPrevious => "当前代际没有上一代可以回到".to_owned(),
+        GenMsg::NoGood => "没有标记为良好的代际".to_owned(),
+        GenMsg::AlreadyCurrent { generation } => {
+            format!("代际 {generation} 就是当前代际，无需回滚")
+        }
+        GenMsg::RollbackPlan { from, to, files } => {
+            let files = if *files == 0 {
+                "没有文件内容变化。".to_owned()
+            } else {
+                format!("{files} 个文件有变化：")
+            };
+            format!(
+                "将生成一个新代际，内容等于代际 {to}；代际号不回退，历史保留。相对当前代际 {from}，{files}"
+            )
+        }
+        GenMsg::PlanFile { domain, path, op } => format!("  {domain}/{path}（{op}）"),
+        GenMsg::RollbackPackages => "packages.toml 有变化：回滚会安装或卸载软件包。".to_owned(),
+        GenMsg::RollbackTarget {
+            generation,
+            tainted,
+            verified,
+        } => {
+            let review = match tainted {
+                Some(true) => format!("代际 {generation} 待复核，新代际也会待复核。"),
+                Some(false) => format!("代际 {generation} 不在待复核状态。"),
+                None => {
+                    format!("andromedad 没有说明代际 {generation} 是否待复核；新代际沿用它的标记。")
+                }
+            };
+            let verified = match verified {
+                Some(true) => "它当时的验证通过。",
+                Some(false) => "它当时的验证失败。",
+                None => "它没有验证过。",
+            };
+            format!("{review}{verified}")
+        }
+        GenMsg::RollbackUnassessed { from, to } => {
+            format!("这里不评估策略是否变宽松：确认之前请看 `andromeda gen diff {from} {to}`。")
+        }
+        GenMsg::CurrentMoved { was, now } => {
+            format!("显示计划之后当前代际从 {was} 变成了 {now}，没有发送回滚：请重新运行")
+        }
+        GenMsg::Prompt => "继续？[y/N] ".to_owned(),
+        GenMsg::RollbackNeedsYes => "回滚需要确认：没有终端可确认时请加 --yes".to_owned(),
+        GenMsg::Cancelled => "已取消，没有任何改动".to_owned(),
+        GenMsg::RolledBack {
+            generation,
+            to,
+            verified,
+        } => {
+            let made = generation.map_or_else(
+                || "新代际".to_owned(),
+                |generation| format!("代际 {generation}"),
+            );
+            let verified = match verified {
+                Some(true) => "验证通过。",
+                Some(false) => "验证失败：见 `andromeda gen show`。",
+                None => "",
+            };
+            format!("已激活{made}，内容等于代际 {to}。{verified}")
+        }
+        GenMsg::Pinned { generation } => format!("已固定代际 {generation}。"),
+        GenMsg::Unpinned { generation } => format!("已取消固定代际 {generation}。"),
+        GenMsg::MarkGoodTarget {
+            generation,
+            tainted,
+        } => match tainted {
+            Some(true) => format!(
+                "这会把当前代际 {generation} 标记为良好，并清除它的“待复核”标记：请先看 `andromeda gen show {generation}`。"
+            ),
+            Some(false) => format!("这会把当前代际 {generation} 标记为良好。"),
+            None => format!(
+                "这会把当前代际 {generation} 标记为良好，并清除可能存在的“待复核”标记（andromedad 没有说明它是否待复核）。"
+            ),
+        },
+        GenMsg::MarkGoodNeedsYes => {
+            "把可能待复核的代际标记为良好需要确认：没有终端可确认时请加 --yes".to_owned()
+        }
+        GenMsg::MarkedGood { generation, good } => {
+            let mut line = format!("已把代际 {generation} 标记为良好，它不再待复核。");
+            if let Some(good) = good {
+                let _ = write!(
+                    line,
+                    "良好指针仍指向代际 {good}，`rollback --last-good` 会回到那里。"
+                );
+            }
+            line
+        }
+    }
+}
+
+fn gen_source(source: &GenSource) -> String {
+    match source {
+        GenSource::Change {
+            change,
+            proposer: Some(proposer),
+        } => format!("变更 {change}（{proposer}）"),
+        GenSource::Change { change, .. } => format!("变更 {change}"),
+        GenSource::Rollback { to: Some(to) } => format!("回滚 → {to}"),
+        GenSource::Rollback { to: None } => "回滚".to_owned(),
+        GenSource::Factory => "出厂".to_owned(),
+        GenSource::Drift => "采纳漂移".to_owned(),
+        GenSource::FactoryUpdate => "出厂层更新".to_owned(),
+        GenSource::Other { kind: Some(kind) } => kind.clone(),
+        GenSource::Other { kind: None } => "未知".to_owned(),
+    }
+}
+
+/// `andromeda change`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn change(message: &ChangeMsg) -> String {
+    // 应答没有给出的列表是未知，不是“无”。
+    let or_none = |text: &Option<String>| match text.as_deref() {
+        None => "?".to_owned(),
+        Some("") => "无".to_owned(),
+        Some(text) => text.to_owned(),
+    };
+    match message {
+        ChangeMsg::ListColumns => "ID\t状态\t基于代际\t提出者\t标题".to_owned(),
+        ChangeMsg::NoChanges => "没有匹配的变更".to_owned(),
+        ChangeMsg::Head { id, state, title } => match title {
+            Some(title) => format!("变更 {id} · {state} · {title}"),
+            None => format!("变更 {id} · {state}"),
+        },
+        ChangeMsg::Facts {
+            base,
+            proposer,
+            tainted,
+            session,
+        } => {
+            let base = base.map_or_else(|| "?".to_owned(), |base| base.to_string());
+            let proposer = proposer.as_deref().unwrap_or("?");
+            let session = session
+                .as_deref()
+                .map(|session| format!("（会话 {session}）"))
+                .unwrap_or_default();
+            let taint = match tainted {
+                Some(true) => " · 来自有污点的会话",
+                Some(false) => "",
+                None => " · 污点：?",
+            };
+            format!("基于代际 {base} · 提出者 {proposer}{session}{taint}")
+        }
+        ChangeMsg::Rationale { text } => format!("理由：{text}"),
+        ChangeMsg::Classification {
+            ring,
+            direction,
+            kinds,
+            executable,
+            egress,
+            secrets,
+            packages,
+        } => {
+            let direction = match direction.as_str() {
+                "loosen" => "放宽",
+                "tighten" => "收紧",
+                "neutral" => "既不放宽也不收紧",
+                other => other,
+            };
+            let executable = match executable {
+                Some(true) => "含可执行内容",
+                Some(false) => "不含可执行内容",
+                None => "是否含可执行内容：?",
+            };
+            format!(
+                "{ring} · {direction} · {} · {executable} · 新增出网：{} · 新引用的密钥：{} · 软件包：{}",
+                or_none(kinds),
+                or_none(egress),
+                or_none(secrets),
+                or_none(packages)
+            )
+        }
+        ChangeMsg::NoClassification => "归类：andromedad 的应答里没有".to_owned(),
+        ChangeMsg::Finding {
+            severity,
+            code,
+            path,
+            message,
+        } => {
+            let path = path
+                .as_deref()
+                .map(|path| format!(" {path}"))
+                .unwrap_or_default();
+            let message = message
+                .as_deref()
+                .map(|message| format!("：{message}"))
+                .unwrap_or_default();
+            format!("  校验 {severity} {code}{path}{message}")
+        }
+        ChangeMsg::Decision { effect, reasons } => {
+            if reasons.is_empty() {
+                format!("策略判定：{effect}")
+            } else {
+                format!("策略判定：{effect}（{reasons}）")
+            }
+        }
+        ChangeMsg::Operation {
+            op,
+            domain,
+            path,
+            mode,
+        } => match mode.as_deref() {
+            Some("0755") => format!("  {op} {domain}/{path} 0755（可执行）"),
+            Some(mode) => format!("  {op} {domain}/{path} {mode}"),
+            None => format!("  {op} {domain}/{path}"),
+        },
+        ChangeMsg::Digest { digest } => format!("摘要 {digest}"),
+        ChangeMsg::Outcome {
+            generation,
+            failure,
+        } => match (generation, failure) {
+            (Some(generation), _) => format!("结果：代际 {generation}"),
+            (None, Some(failure)) => format!("结果：失败：{failure}"),
+            (None, None) => "结果：无法读取".to_owned(),
+        },
+        ChangeMsg::Effects {
+            restarts,
+            egress,
+            secrets,
+            install,
+            remove,
+        } => format!(
+            "影响：重启 {} · 新增出网 {} · 新引用的密钥 {} · 安装 {} · 移除 {}",
+            or_none(restarts),
+            or_none(egress),
+            or_none(secrets),
+            or_none(install),
+            or_none(remove)
+        ),
+        ChangeMsg::Confirmation {
+            needed: Some(true),
+            why,
+        } => {
+            if why.is_empty() {
+                "需要人批准后才能应用。".to_owned()
+            } else {
+                format!("需要人批准后才能应用：{why}")
+            }
+        }
+        ChangeMsg::Confirmation {
+            needed: Some(false),
+            ..
+        } => "无需批准；用 `andromeda change apply` 应用。".to_owned(),
+        ChangeMsg::Confirmation { needed: None, .. } => {
+            "andromedad 没有说明是否需要人批准。".to_owned()
+        }
+        ChangeMsg::ApplyTitle => "这会应用下面的变更；发回的摘要就是这里显示的那个。".to_owned(),
+        ChangeMsg::ApplyNeedsYes => "应用变更需要确认：没有终端可确认时请加 --yes".to_owned(),
+        ChangeMsg::ProposePlan { generation, count } => {
+            format!("这会基于代际 {generation} 提出 {count} 个操作：")
+        }
+        ChangeMsg::ProposeNeedsYes => "提出变更需要确认：没有终端可确认时请加 --yes".to_owned(),
+        ChangeMsg::BadEntry => {
+            "无法读取 andromedad 的应答：有清单条目缺少路径、操作、摘要或权限".to_owned()
+        }
+        ChangeMsg::BadRationale => "理由最多 2000 个字符".to_owned(),
+        ChangeMsg::Withdrawn { id } => format!("已撤回变更 {id}。"),
+        ChangeMsg::Applied {
+            id,
+            state,
+            generation,
+        } => match (state, generation) {
+            (_, Some(generation)) => format!("变更 {id} 已应用为代际 {generation}。"),
+            (Some(state), None) => format!("变更 {id}：{state}。"),
+            (None, None) => format!("变更 {id} 已提交应用。"),
+        },
+        ChangeMsg::NoDigest => "andromedad 没有给出这个变更的摘要，无法安全应用".to_owned(),
+        ChangeMsg::NoCurrent => "andromedad 没有给出当前代际".to_owned(),
+        ChangeMsg::NoDomain => "目录里既没有 andromeda/ 也没有 lisa/（脚手架的两个域）".to_owned(),
+        ChangeMsg::NothingChanged => "目录内容与当前代际相同，没有可提出的变更".to_owned(),
+        ChangeMsg::TooManyOperations { count } => {
+            format!("共 {count} 个操作；一个变更最多 256 个")
+        }
+        ChangeMsg::TooLarge { bytes } => {
+            format!(
+                "请求体将有 {}；一个变更请求最多 8 MiB",
+                super::bytes(*bytes)
+            )
+        }
+        ChangeMsg::FileTooLarge { path } => format!("{path} 超过单个文件 2 MiB 的上限"),
+        ChangeMsg::NotAFile { path } => format!("{path} 不是普通文件（不跟随符号链接）"),
+        ChangeMsg::BadPath { path } => format!("{path}：路径不是 UTF-8，或长于 512 字节"),
+        ChangeMsg::BadTitle => "标题须为 1–120 个字符".to_owned(),
+        ChangeMsg::Unreadable { path, error } => format!("无法读取 {path}：{error}"),
+    }
+}
+
+/// `andromeda session`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn session(message: &SessionMsg) -> String {
+    match message {
+        SessionMsg::Head {
+            id,
+            state,
+            created_by,
+            origin,
+            mode,
+        } => {
+            let mut line = format!("会话 {id} · {state}");
+            for (label, value) in [("创建者", created_by), ("来源", origin), ("模式", mode)]
+            {
+                if let Some(value) = value {
+                    let _ = write!(line, " · {label} {value}");
+                }
+            }
+            line
+        }
+        SessionMsg::Times {
+            created,
+            expires,
+            client_ref,
+        } => {
+            let mut line = format!("创建于 {created}");
+            if let Some(expires) = expires {
+                let _ = write!(line, " · 到期 {expires}");
+            }
+            if let Some(client_ref) = client_ref {
+                let _ = write!(line, " · 客户端引用 {client_ref}");
+            }
+            line
+        }
+        SessionMsg::Lineage {
+            parent,
+            children,
+            predecessor,
+            successor,
+        } => {
+            let shown = |value: &Option<String>| match value.as_deref() {
+                None => "?".to_owned(),
+                Some("") => "无".to_owned(),
+                Some(value) => value.to_owned(),
+            };
+            format!(
+                "父会话 {} · 子会话 {} · 接续自 {} · 被接续为 {}",
+                shown(parent),
+                shown(children),
+                shown(predecessor),
+                shown(successor)
+            )
+        }
+        SessionMsg::Envelope {
+            current: Some(true),
+        } => "信封：最新".to_owned(),
+        SessionMsg::Envelope {
+            current: Some(false),
+        } => "信封：已过时（生成之后代际或态势有变）".to_owned(),
+        SessionMsg::Envelope { current: None } => "信封：是否最新未知".to_owned(),
+        SessionMsg::Taint { sources, dropped } => {
+            let mut line = match sources.as_deref() {
+                None => "污点：?".to_owned(),
+                Some("") => "污点：无".to_owned(),
+                Some(sources) => format!("污点：{sources}"),
+            };
+            match dropped {
+                Some(0) => {}
+                Some(dropped) => {
+                    let _ = write!(line, "（另有 {dropped} 个来源未保留）");
+                }
+                None => line.push_str("（丢弃数：?）"),
+            }
+            line
+        }
+        SessionMsg::Usage { line } => format!("用量/预算：{line}"),
+        SessionMsg::Closed {
+            at,
+            by,
+            reason,
+            message,
+        } => match message {
+            Some(message) => format!("已于 {at} 由 {by} 关闭（{reason}）：{message}"),
+            None => format!("已于 {at} 由 {by} 关闭（{reason}）"),
+        },
+        SessionMsg::Calls {
+            shown,
+            total: Some(total),
+        } => format!("最近 {shown} 次调用（共 {total} 次）："),
+        SessionMsg::Calls { shown, total: None } => format!("最近 {shown} 次调用："),
+        SessionMsg::Call {
+            at,
+            tool,
+            effect,
+            outcome,
+            call,
+            risk,
+            approval,
+        } => {
+            let mut line = match outcome {
+                Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
+                None => format!("  {at}  {call}  {tool}  {effect}"),
+            };
+            if let Some(risk) = risk {
+                let _ = write!(line, " · 风险 {risk}");
+            }
+            if let Some(approval) = approval {
+                let _ = write!(line, " · 批准 {approval}");
+            }
+            line
+        }
+        SessionMsg::ClosedNow {
+            id,
+            again: Some(true),
+            at,
+            by,
+            reason,
+            ..
+        } => format!(
+            "会话 {id} 之前已关闭：{} 由 {} 关闭（{}）。",
+            at.as_deref().unwrap_or("?"),
+            by.as_deref().unwrap_or("?"),
+            reason.as_deref().unwrap_or("?")
+        ),
+        SessionMsg::ClosedNow {
+            id, again: None, ..
+        } => {
+            format!("会话 {id} 已关闭；andromedad 没有说明是否由这次请求关闭。")
+        }
+        SessionMsg::ClosedNow { id, cascade: 0, .. } => format!("已关闭会话 {id}。"),
+        SessionMsg::ClosedNow { id, cascade, .. } => {
+            format!("已关闭会话 {id}，连同 {cascade} 个子代理会话。")
+        }
+        SessionMsg::MessageTooLong => "说明最多 200 个字符".to_owned(),
+        SessionMsg::NoSession => "无法读取 andromedad 的应答：其中没有 `session` 对象".to_owned(),
     }
 }

@@ -107,6 +107,21 @@ enum Command {
         #[command(subcommand)]
         command: cmd::keys::KeysCommand,
     },
+    /// The harness's generations: list, compare, roll back, pin, mark good.
+    Gen {
+        #[command(subcommand)]
+        command: cmd::generation::GenCommand,
+    },
+    /// Changes to the harness: list, inspect, propose, preview, apply.
+    Change {
+        #[command(subcommand)]
+        command: cmd::change::ChangeCommand,
+    },
+    /// One session: show it, or close it with its subagents (operator).
+    Session {
+        #[command(subcommand)]
+        command: cmd::session::SessionCommand,
+    },
     /// The supervised processes: list them, restart one (operator).
     Services {
         #[command(subcommand)]
@@ -594,6 +609,9 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Gen { command } => cmd::generation::run(&context, &command),
+        Command::Change { command } => cmd::change::run(&context, &command),
+        Command::Session { command } => cmd::session::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Resume => cmd::control::resume(&context),

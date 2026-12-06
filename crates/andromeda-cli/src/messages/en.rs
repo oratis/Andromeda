@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg,
+    OpsMsg, SessionMsg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -269,6 +272,9 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Gen(message) => generation(message),
+        Msg::Change(message) => change(message),
+        Msg::Session(message) => session(message),
         Msg::Ops(message) => ops(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
@@ -987,6 +993,577 @@ fn doctor(message: &DoctorMsg) -> String {
             } else {
                 format!("check    andromedad --check {status}: {output}")
             }
+        }
+    }
+}
+
+/// `andromeda gen` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn generation(message: &GenMsg) -> String {
+    match message {
+        GenMsg::ListColumns => "\tGEN\tCREATED\tSOURCE\tVERIFIED\tMARKS".to_owned(),
+        GenMsg::Source(source) => gen_source(source),
+        GenMsg::Verified { ok: Some(true) } => "passed".to_owned(),
+        GenMsg::Verified { ok: Some(false) } => "failed".to_owned(),
+        GenMsg::Verified { ok: None } => "not verified".to_owned(),
+        GenMsg::Marks {
+            tainted,
+            pinned,
+            good,
+        } => {
+            let mut marks = Vec::new();
+            match tainted {
+                Some(true) => marks.push("pending review"),
+                Some(false) => {}
+                None => marks.push("pending review: ?"),
+            }
+            if *pinned {
+                marks.push("pinned");
+            }
+            if *good {
+                marks.push("good");
+            }
+            marks.join(", ")
+        }
+        GenMsg::NoGenerations => "andromedad lists no generations".to_owned(),
+        GenMsg::Unreadable { key } => {
+            format!("cannot read andromedad's answer: it has no `{key}` list")
+        }
+        GenMsg::ShowTitle { generation, title } => match title {
+            Some(title) if !title.is_empty() => format!("Generation {generation}: {title}"),
+            _ => format!("Generation {generation}"),
+        },
+        GenMsg::ShowFacts {
+            parent,
+            created,
+            source,
+            tainted,
+            good_since,
+        } => {
+            let parent = parent.map_or_else(|| "none".to_owned(), |parent| parent.to_string());
+            let mut line = format!("parent {parent} · created {created} · source {source}");
+            match tainted {
+                Some(true) => line.push_str(" · pending review"),
+                Some(false) => {}
+                None => line.push_str(" · pending review: ?"),
+            }
+            if let Some(since) = good_since {
+                let _ = write!(line, " · good since {since}");
+            }
+            line
+        }
+        GenMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "executable content"
+            } else {
+                "no executable content"
+            };
+            let kinds = if kinds.is_empty() { "none" } else { kinds };
+            let egress = if egress.is_empty() { "none" } else { egress };
+            format!("{ring} · {kinds} · {executable} · new egress: {egress}")
+        }
+        GenMsg::FactoryConflicts { paths } => {
+            format!("factory files changed under this overlay: {paths}")
+        }
+        GenMsg::Check { name, ok, ms } => {
+            let mark = if *ok { '✔' } else { '✘' };
+            match ms {
+                Some(ms) => format!("  {mark} {name} ({ms} ms)"),
+                None => format!("  {mark} {name}"),
+            }
+        }
+        GenMsg::EntryColumns => "DOMAIN\tPATH\tOP\tMODE\tSHA256".to_owned(),
+        GenMsg::File { domain, path, op } => format!("=== {domain}/{path} ({op})"),
+        GenMsg::DiffCut => "… (the diff is cut at 64 KiB)".to_owned(),
+        GenMsg::Binary { size, sha256 } => {
+            let size =
+                size.map_or_else(|| "size unknown".to_owned(), |size| format!("{size} bytes"));
+            match sha256 {
+                Some(sha) => format!("binary, {size}, sha256 {sha}…"),
+                None => format!("binary, {size}"),
+            }
+        }
+        GenMsg::BinaryDeleted => "binary, deleted".to_owned(),
+        GenMsg::NoDifference { from, to } => {
+            format!("generations {from} and {to} have the same content")
+        }
+        GenMsg::NoCurrent => "andromedad reports no current generation".to_owned(),
+        GenMsg::NoPrevious => "the current generation has no parent to go back to".to_owned(),
+        GenMsg::NoGood => "no generation is marked good".to_owned(),
+        GenMsg::AlreadyCurrent { generation } => {
+            format!("generation {generation} is the current one; nothing to roll back")
+        }
+        GenMsg::RollbackPlan { from, to, files } => {
+            let files = match files {
+                0 => "no file's content changes.".to_owned(),
+                1 => "1 file changes:".to_owned(),
+                files => format!("{files} files change:"),
+            };
+            format!(
+                "This makes a new generation with the content of generation {to}; numbers \
+                 never go back and the history stays. From the current generation {from}, {files}"
+            )
+        }
+        GenMsg::PlanFile { domain, path, op } => format!("  {domain}/{path} ({op})"),
+        GenMsg::RollbackPackages => {
+            "packages.toml changes: the rollback installs or removes packages.".to_owned()
+        }
+        GenMsg::RollbackTarget {
+            generation,
+            tainted,
+            verified,
+        } => {
+            let review = match tainted {
+                Some(true) => format!(
+                    "Generation {generation} is pending review, and the new generation will be too."
+                ),
+                Some(false) => format!("Generation {generation} is not pending review."),
+                None => format!(
+                    "andromedad does not say whether generation {generation} is pending review; \
+                     the new generation takes its mark."
+                ),
+            };
+            let verified = match verified {
+                Some(true) => "Its verification passed.",
+                Some(false) => "Its verification failed.",
+                None => "It was not verified.",
+            };
+            format!("{review} {verified}")
+        }
+        GenMsg::RollbackUnassessed { from, to } => format!(
+            "Whether this loosens the policy is not assessed here: read \
+             `andromeda gen diff {from} {to}` first."
+        ),
+        GenMsg::CurrentMoved { was, now } => format!(
+            "the current generation moved from {was} to {now} after the plan was shown; \
+             nothing was sent: run the rollback again"
+        ),
+        GenMsg::Prompt => "Continue? [y/N] ".to_owned(),
+        GenMsg::RollbackNeedsYes => {
+            "a rollback needs a confirmation: pass --yes when there is no terminal to confirm on"
+                .to_owned()
+        }
+        GenMsg::Cancelled => "cancelled; nothing changed".to_owned(),
+        GenMsg::RolledBack {
+            generation,
+            to,
+            verified,
+        } => {
+            let made = generation.map_or_else(
+                || "A new generation".to_owned(),
+                |generation| format!("Generation {generation}"),
+            );
+            let verified = match verified {
+                Some(true) => " Verification passed.",
+                Some(false) => " Verification failed: see `andromeda gen show`.",
+                None => "",
+            };
+            format!("{made} is active, with the content of generation {to}.{verified}")
+        }
+        GenMsg::Pinned { generation } => format!("Generation {generation} is pinned."),
+        GenMsg::Unpinned { generation } => format!("Generation {generation} is no longer pinned."),
+        GenMsg::MarkGoodTarget {
+            generation,
+            tainted,
+        } => match tainted {
+            Some(true) => format!(
+                "This marks the current generation {generation} good and clears its \
+                 \"pending review\" mark: read `andromeda gen show {generation}` first."
+            ),
+            Some(false) => format!("This marks the current generation {generation} good."),
+            None => format!(
+                "This marks the current generation {generation} good and clears its \
+                 \"pending review\" mark if it has one: andromedad does not say."
+            ),
+        },
+        GenMsg::MarkGoodNeedsYes => "marking good a generation that may be pending review needs \
+                                     a confirmation: pass --yes when there is no terminal to \
+                                     confirm on"
+            .to_owned(),
+        GenMsg::MarkedGood { generation, good } => {
+            let mut line =
+                format!("Generation {generation} is marked good and is no longer pending review.");
+            if let Some(good) = good {
+                let _ = write!(
+                    line,
+                    " The good pointer stays at generation {good}, which `rollback --last-good` \
+                     goes to."
+                );
+            }
+            line
+        }
+    }
+}
+
+fn gen_source(source: &GenSource) -> String {
+    match source {
+        GenSource::Change {
+            change,
+            proposer: Some(proposer),
+        } => format!("change {change} ({proposer})"),
+        GenSource::Change { change, .. } => format!("change {change}"),
+        GenSource::Rollback { to: Some(to) } => format!("rollback → {to}"),
+        GenSource::Rollback { to: None } => "rollback".to_owned(),
+        GenSource::Factory => "factory".to_owned(),
+        GenSource::Drift => "drift adopted".to_owned(),
+        GenSource::FactoryUpdate => "factory update".to_owned(),
+        GenSource::Other { kind: Some(kind) } => kind.clone(),
+        GenSource::Other { kind: None } => "unknown".to_owned(),
+    }
+}
+
+/// `andromeda change` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn change(message: &ChangeMsg) -> String {
+    // A list the answer does not give is unknown, never "none".
+    let or_none = |text: &Option<String>| match text.as_deref() {
+        None => "?".to_owned(),
+        Some("") => "none".to_owned(),
+        Some(text) => text.to_owned(),
+    };
+    match message {
+        ChangeMsg::ListColumns => "ID\tSTATE\tBASE\tPROPOSER\tTITLE".to_owned(),
+        ChangeMsg::NoChanges => "no changes match".to_owned(),
+        ChangeMsg::Head { id, state, title } => match title {
+            Some(title) => format!("Change {id} · {state} · {title}"),
+            None => format!("Change {id} · {state}"),
+        },
+        ChangeMsg::Facts {
+            base,
+            proposer,
+            tainted,
+            session,
+        } => {
+            let base = base.map_or_else(|| "?".to_owned(), |base| base.to_string());
+            let proposer = proposer.as_deref().unwrap_or("?");
+            let session = session
+                .as_deref()
+                .map(|session| format!(" in session {session}"))
+                .unwrap_or_default();
+            let taint = match tainted {
+                Some(true) => " · from a tainted session",
+                Some(false) => "",
+                None => " · tainted: ?",
+            };
+            format!("on generation {base} · proposed by {proposer}{session}{taint}")
+        }
+        ChangeMsg::Rationale { text } => format!("rationale: {text}"),
+        ChangeMsg::Classification {
+            ring,
+            direction,
+            kinds,
+            executable,
+            egress,
+            secrets,
+            packages,
+        } => {
+            let direction = match direction.as_str() {
+                "loosen" => "loosens",
+                "tighten" => "tightens",
+                "neutral" => "neither loosens nor tightens",
+                other => other,
+            };
+            let executable = match executable {
+                Some(true) => "executable content",
+                Some(false) => "no executable content",
+                None => "executable content: ?",
+            };
+            format!(
+                "{ring} · {direction} · {} · {executable} · new egress: {} · new secret \
+                 references: {} · packages: {}",
+                or_none(kinds),
+                or_none(egress),
+                or_none(secrets),
+                or_none(packages)
+            )
+        }
+        ChangeMsg::NoClassification => "classification: not in andromedad's answer".to_owned(),
+        ChangeMsg::Finding {
+            severity,
+            code,
+            path,
+            message,
+        } => {
+            let path = path
+                .as_deref()
+                .map(|path| format!(" {path}"))
+                .unwrap_or_default();
+            let message = message
+                .as_deref()
+                .map(|message| format!(": {message}"))
+                .unwrap_or_default();
+            format!("  {severity} {code}{path}{message}")
+        }
+        ChangeMsg::Decision { effect, reasons } => {
+            if reasons.is_empty() {
+                format!("policy: {effect}")
+            } else {
+                format!("policy: {effect} ({reasons})")
+            }
+        }
+        ChangeMsg::Operation {
+            op,
+            domain,
+            path,
+            mode,
+        } => match mode.as_deref() {
+            Some("0755") => format!("  {op} {domain}/{path} 0755 (executable)"),
+            Some(mode) => format!("  {op} {domain}/{path} {mode}"),
+            None => format!("  {op} {domain}/{path}"),
+        },
+        ChangeMsg::Digest { digest } => format!("digest {digest}"),
+        ChangeMsg::Outcome {
+            generation,
+            failure,
+        } => match (generation, failure) {
+            (Some(generation), _) => format!("result: generation {generation}"),
+            (None, Some(failure)) => format!("result: failed: {failure}"),
+            (None, None) => "result: not readable".to_owned(),
+        },
+        ChangeMsg::Effects {
+            restarts,
+            egress,
+            secrets,
+            install,
+            remove,
+        } => format!(
+            "Effects: restarts {} · new egress {} · new secret references {} · installs {} · removes {}",
+            or_none(restarts),
+            or_none(egress),
+            or_none(secrets),
+            or_none(install),
+            or_none(remove)
+        ),
+        ChangeMsg::Confirmation {
+            needed: Some(true),
+            why,
+        } => {
+            if why.is_empty() {
+                "A person must approve it before it can be applied.".to_owned()
+            } else {
+                format!("A person must approve it before it can be applied: {why}")
+            }
+        }
+        ChangeMsg::Confirmation {
+            needed: Some(false),
+            ..
+        } => "No approval needed; `andromeda change apply` applies it.".to_owned(),
+        ChangeMsg::Confirmation { needed: None, .. } => {
+            "andromedad does not say whether a person must approve it.".to_owned()
+        }
+        ChangeMsg::ApplyTitle => {
+            "This applies the change below; the digest sent back is the one shown.".to_owned()
+        }
+        ChangeMsg::ApplyNeedsYes => "applying a change needs a confirmation: pass --yes when \
+                                     there is no terminal to confirm on"
+            .to_owned(),
+        ChangeMsg::ProposePlan { generation, count } => {
+            let count = if *count == 1 {
+                "1 operation".to_owned()
+            } else {
+                format!("{count} operations")
+            };
+            format!("This proposes {count} on generation {generation}:")
+        }
+        ChangeMsg::ProposeNeedsYes => "proposing a change needs a confirmation: pass --yes when \
+                                       there is no terminal to confirm on"
+            .to_owned(),
+        ChangeMsg::BadEntry => "cannot read andromedad's answer: a manifest entry has no path, \
+                                op, digest or mode"
+            .to_owned(),
+        ChangeMsg::BadRationale => "the rationale must be at most 2000 characters".to_owned(),
+        ChangeMsg::Withdrawn { id } => format!("Change {id} is withdrawn."),
+        ChangeMsg::Applied {
+            id,
+            state,
+            generation,
+        } => match (state, generation) {
+            (_, Some(generation)) => format!("Change {id} is applied as generation {generation}."),
+            (Some(state), None) => format!("Change {id}: {state}."),
+            (None, None) => format!("Change {id} was sent for applying."),
+        },
+        ChangeMsg::NoDigest => {
+            "andromedad gave no digest for this change, so it cannot be applied safely".to_owned()
+        }
+        ChangeMsg::NoCurrent => "andromedad reports no current generation".to_owned(),
+        ChangeMsg::NoDomain => {
+            "the directory has neither andromeda/ nor lisa/ (the scaffold's two domains)".to_owned()
+        }
+        ChangeMsg::NothingChanged => {
+            "the directory has the content of the current generation: nothing to propose".to_owned()
+        }
+        ChangeMsg::TooManyOperations { count } => {
+            format!("{count} operations; a change has at most 256")
+        }
+        ChangeMsg::TooLarge { bytes } => {
+            format!(
+                "the request would be {}; a change request has at most 8 MiB",
+                bytes_text(*bytes)
+            )
+        }
+        ChangeMsg::FileTooLarge { path } => format!("{path} is over 2 MiB, the limit for one file"),
+        ChangeMsg::NotAFile { path } => {
+            format!("{path} is not a regular file (symlinks are not followed)")
+        }
+        ChangeMsg::BadPath { path } => {
+            format!("{path}: the path is not UTF-8 or is longer than 512 bytes")
+        }
+        ChangeMsg::BadTitle => "the title must be 1-120 characters".to_owned(),
+        ChangeMsg::Unreadable { path, error } => format!("cannot read {path}: {error}"),
+    }
+}
+
+fn bytes_text(value: u64) -> String {
+    super::bytes(value)
+}
+
+/// `andromeda session` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn session(message: &SessionMsg) -> String {
+    match message {
+        SessionMsg::Head {
+            id,
+            state,
+            created_by,
+            origin,
+            mode,
+        } => {
+            let mut line = format!("Session {id} · {state}");
+            for (label, value) in [
+                ("created by", created_by),
+                ("origin", origin),
+                ("mode", mode),
+            ] {
+                if let Some(value) = value {
+                    let _ = write!(line, " · {label} {value}");
+                }
+            }
+            line
+        }
+        SessionMsg::Times {
+            created,
+            expires,
+            client_ref,
+        } => {
+            let mut line = format!("created {created}");
+            if let Some(expires) = expires {
+                let _ = write!(line, " · expires {expires}");
+            }
+            if let Some(client_ref) = client_ref {
+                let _ = write!(line, " · client reference {client_ref}");
+            }
+            line
+        }
+        SessionMsg::Lineage {
+            parent,
+            children,
+            predecessor,
+            successor,
+        } => {
+            let shown = |value: &Option<String>| match value.as_deref() {
+                None => "?".to_owned(),
+                Some("") => "none".to_owned(),
+                Some(value) => value.to_owned(),
+            };
+            format!(
+                "parent {} · children {} · continues {} · continued by {}",
+                shown(parent),
+                shown(children),
+                shown(predecessor),
+                shown(successor)
+            )
+        }
+        SessionMsg::Envelope {
+            current: Some(true),
+        } => "envelope: current".to_owned(),
+        SessionMsg::Envelope {
+            current: Some(false),
+        } => "envelope: stale (the generation or the posture changed since it was made)".to_owned(),
+        SessionMsg::Envelope { current: None } => "envelope: current?".to_owned(),
+        SessionMsg::Taint { sources, dropped } => {
+            let mut line = match sources.as_deref() {
+                None => "taint: ?".to_owned(),
+                Some("") => "taint: none".to_owned(),
+                Some(sources) => format!("taint: {sources}"),
+            };
+            match dropped {
+                Some(0) => {}
+                Some(dropped) => {
+                    let _ = write!(line, " (and {dropped} more, not kept)");
+                }
+                None => line.push_str(" (dropped: ?)"),
+            }
+            line
+        }
+        SessionMsg::Usage { line } => format!("use/budget: {line}"),
+        SessionMsg::Closed {
+            at,
+            by,
+            reason,
+            message,
+        } => match message {
+            Some(message) => format!("closed {at} by {by} ({reason}): {message}"),
+            None => format!("closed {at} by {by} ({reason})"),
+        },
+        SessionMsg::Calls {
+            shown,
+            total: Some(total),
+        } => format!("last {shown} of {total} calls:"),
+        SessionMsg::Calls { shown, total: None } => format!("last {shown} calls:"),
+        SessionMsg::Call {
+            at,
+            tool,
+            effect,
+            outcome,
+            call,
+            risk,
+            approval,
+        } => {
+            let mut line = match outcome {
+                Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
+                None => format!("  {at}  {call}  {tool}  {effect}"),
+            };
+            if let Some(risk) = risk {
+                let _ = write!(line, " · risk {risk}");
+            }
+            if let Some(approval) = approval {
+                let _ = write!(line, " · approval {approval}");
+            }
+            line
+        }
+        SessionMsg::ClosedNow {
+            id,
+            again: Some(true),
+            at,
+            by,
+            reason,
+            ..
+        } => format!(
+            "Session {id} was closed already, at {} by {} ({}).",
+            at.as_deref().unwrap_or("?"),
+            by.as_deref().unwrap_or("?"),
+            reason.as_deref().unwrap_or("?")
+        ),
+        SessionMsg::ClosedNow {
+            id, again: None, ..
+        } => format!(
+            "Session {id} is closed; andromedad does not say whether this request closed it."
+        ),
+        SessionMsg::ClosedNow { id, cascade: 0, .. } => format!("Session {id} is closed."),
+        SessionMsg::ClosedNow { id, cascade: 1, .. } => {
+            format!("Session {id} is closed, with 1 subagent session.")
+        }
+        SessionMsg::ClosedNow { id, cascade, .. } => {
+            format!("Session {id} is closed, with {cascade} subagent sessions.")
+        }
+        SessionMsg::MessageTooLong => "the message must be at most 200 characters".to_owned(),
+        SessionMsg::NoSession => {
+            "cannot read andromedad's answer: it has no `session` object".to_owned()
         }
     }
 }
