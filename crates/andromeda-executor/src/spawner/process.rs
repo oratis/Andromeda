@@ -15,14 +15,16 @@ use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::pty::{self, Master, Terminal, Written};
 use super::server::HelperState;
 use crate::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
-    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, Signal, SignalTarget,
-    SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned, Started, StdioMode,
+    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, PtySize, PtyWritten,
+    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned,
+    Started, StdioMode,
 };
 use andromeda_core::NetworkNeed;
 
@@ -42,11 +44,20 @@ const READ_CHUNK: usize = 16 * 1024;
 /// supervision loop (signals arrive on the same connection).
 const STDIN_QUEUE: usize = 4;
 
+/// After a terminal's client left, how long the hangup's `SIGHUP` has
+/// before the spawn is killed like any other (T06-18).
+pub const HANGUP_GRACE: Duration = Duration::from_millis(250);
+
 /// Messages from the connection to the process task.
 pub(super) enum ProcControl {
     Signal(Signal, SignalTarget),
     Stdin(Vec<u8>),
     CloseStdin,
+    /// Keyboard input for the terminal, with its slot in the client's
+    /// window (`pty::Input`).
+    Pty(pty::Input),
+    /// A new terminal size.
+    Resize(PtySize),
     /// The connection closed.
     Disconnected,
     /// A new connection takes over a detached process.
@@ -400,7 +411,25 @@ pub(super) async fn supervise(
         resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
         request,
     };
-    let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
+    // A terminal (T06-18), root's and 0600, before anything else of the
+    // launch exists: a failure leaves nothing to clean up but the cgroup.
+    let terminal = match spec.request.stdio.terminal() {
+        Some(size) => match pty::allocate(size) {
+            Ok(terminal) => Some(terminal),
+            Err(err) => {
+                if let Some(dir) = &cgroup {
+                    super::cgroup::remove(dir).await;
+                }
+                state.finish(id, &dummy_exit(id), false);
+                let failed = failed("pty", err.to_string());
+                finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
+                return;
+            }
+        },
+        None => None,
+    };
+    let launched = start_launcher(&state, &spec, &spec_path, &status_path, terminal);
+    let (mut child, status, master) = match launched {
         Ok(started) => started,
         Err((step, message)) => {
             cleanup(&spec_path, &status_path);
@@ -468,7 +497,19 @@ pub(super) async fn supervise(
         }
     }
 
-    run(state, &request, child, at, sink, control, killed).await;
+    let (master, written) = match master.map(Master::new).transpose() {
+        Ok(Some((master, written))) => (Some(master), Some(written)),
+        Ok(None) => (None, None),
+        Err(err) => {
+            // Without its master the terminal cannot be relayed: end the
+            // spawn as if its client had left.
+            eprintln!("andromeda-sandbox spawner: terminal of {id}: {err}");
+            deliver(&at, Signal::Kill, SignalTarget::Group);
+            (None, None)
+        }
+    };
+    let terminal = (master, written);
+    run(state, &request, child, at, sink, control, killed, terminal).await;
 }
 
 /// The `spawn_failed` for a launch that never reached `execve` (or ran a
@@ -503,35 +544,58 @@ async fn launch_failed(
     }
 }
 
-/// Write the spec, create the status FIFO and start the launcher.
+/// Write the spec, create the status FIFO and start the launcher. With a
+/// terminal, its slave becomes the launcher's fds 0, 1 and 2 and the
+/// helper keeps only the master, which is returned.
 fn start_launcher(
     state: &HelperState,
     spec: &SpawnSpec,
     spec_path: &Path,
     status_path: &Path,
-) -> Result<(Child, pipe::Receiver), (&'static str, String)> {
+    terminal: Option<Terminal>,
+) -> Result<(Child, pipe::Receiver, Option<std::os::fd::OwnedFd>), (&'static str, String)> {
     let prepare = |err: std::io::Error| ("prepare", err.to_string());
+    let (stdin, stdout, stderr, master) = if let Some(Terminal { master, slave }) = terminal {
+        let copy = |fd: &std::os::fd::OwnedFd| fd.try_clone().map(Stdio::from);
+        let (stdin, stdout) = (
+            copy(&slave).map_err(prepare)?,
+            copy(&slave).map_err(prepare)?,
+        );
+        (stdin, stdout, Stdio::from(slave), Some(master))
+    } else {
+        let stdio = |mode| match mode {
+            StdioMode::Pipe => Stdio::piped(),
+            // A terminal is the whole plan or nothing (H1).
+            StdioMode::Null | StdioMode::Pty { .. } => Stdio::null(),
+        };
+        let plan = &spec.request.stdio;
+        (
+            stdio(plan.stdin),
+            stdio(plan.stdout),
+            stdio(plan.stderr),
+            None,
+        )
+    };
     write_spec(spec_path, spec).map_err(prepare)?;
     rustix::fs::mkfifoat(CWD, status_path, Mode::from_raw_mode(0o600))
         .map_err(|err| prepare(err.into()))?;
     let status = pipe::OpenOptions::new()
         .open_receiver(status_path)
         .map_err(prepare)?;
-    let stdio = |mode| match mode {
-        StdioMode::Null => Stdio::null(),
-        StdioMode::Pipe => Stdio::piped(),
-    };
     let request = &spec.request;
+    // The command, and with it the helper's copies of the slave, is gone
+    // at the end of this statement: only the launcher holds the slave, so
+    // the master reads `EIO` once the spawn's last process closed it.
     let child = Command::new(&state.launcher)
         .args(["run", "--spawn", &request.spawn_id.to_string()])
         .env_clear()
-        .stdin(stdio(request.stdio.stdin))
-        .stdout(stdio(request.stdio.stdout))
-        .stderr(stdio(request.stdio.stderr))
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr)
         .kill_on_drop(false)
         .spawn()
         .map_err(|err| ("launcher", err.to_string()))?;
-    Ok((child, status))
+    Ok((child, status, master))
 }
 
 fn dummy_exit(id: SpawnId) -> Exit {
@@ -697,12 +761,21 @@ fn stdin_writer(stdin: Option<tokio::process::ChildStdin>) -> Option<mpsc::Sende
     Some(tx)
 }
 
+/// Resolves at `deadline`; never without one.
+async fn until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Supervise a started process until it exits. Nothing in the loop awaits
 /// the client: output is read only when the previous piece has been handed
 /// to the connection (one piece may wait), and standard input goes through
 /// a queue. Signals, `child.wait()` and the backstop therefore always run,
-/// even when the client stops reading (T06 §4.12.7).
-#[allow(clippy::too_many_lines)]
+/// even when the client stops reading (T06 §4.12.7). A terminal's output
+/// is read like a pipe's; its input and size go to `master`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run(
     state: Arc<HelperState>,
     request: &SpawnRequest,
@@ -711,6 +784,7 @@ async fn run(
     mut sink: Option<Sink>,
     mut control: mpsc::Receiver<ProcControl>,
     mut killed: watch::Receiver<bool>,
+    (mut master, mut written): (Option<Master>, Option<Written>),
 ) {
     let id = request.spawn_id;
     let pid = at.pid;
@@ -719,6 +793,10 @@ async fn run(
     let mut stdin = stdin_writer(child.stdin.take());
     let mut out_buf = vec![0_u8; READ_CHUNK];
     let mut err_buf = vec![0_u8; READ_CHUNK];
+    let mut pty_buf = vec![0_u8; READ_CHUNK];
+    // Set when a terminal's client left: the terminal was hung up, and the
+    // spawn is killed at this instant.
+    let mut hangup: Option<tokio::time::Instant> = None;
     let backstop = async {
         if request.kind == SpawnKind::Exec {
             tokio::time::sleep(
@@ -761,6 +839,22 @@ async fn run(
                 }
                 _ => stderr = None,
             },
+            // The terminal stops being read by itself at `EIO`.
+            read = pty::read_some(&mut master, &mut pty_buf), if pending.is_none() => {
+                if let Ok(n) = read
+                    && n > 0
+                    && sink.is_some()
+                {
+                    pending = Some(Frame::Pty(pty_buf[..n].to_vec()));
+                }
+            }
+            // Each input frame written in full is answered, so the client
+            // may send the next (T06 §4.3.6 `pty_written`).
+            bytes = pty::written(&mut written), if pending.is_none() => {
+                if sink.is_some() {
+                    pending = HelperMessage::PtyWritten(PtyWritten { bytes }).to_frame().ok();
+                }
+            }
             message = control.recv(), if control_open => match message {
                 Some(ProcControl::Signal(signal, target)) => deliver(&at, signal, target),
                 Some(ProcControl::Stdin(bytes)) => {
@@ -771,6 +865,21 @@ async fn run(
                     }
                 }
                 Some(ProcControl::CloseStdin) => stdin = None,
+                // The connection admitted the frame into the client's
+                // window, for which the queue has room: it waits there
+                // until the target reads (`Master::input`). Without a
+                // terminal (hung up) or a writer (no slave open any more)
+                // it is never answered with `pty_written`.
+                Some(ProcControl::Pty(input)) => {
+                    if let Some(master) = &master {
+                        master.input(input);
+                    }
+                }
+                Some(ProcControl::Resize(size)) => {
+                    if let Some(master) = &master {
+                        master.resize(size);
+                    }
+                }
                 Some(ProcControl::Attach(new)) => {
                     pending = None;
                     sink = Some(new);
@@ -786,13 +895,27 @@ async fn run(
                     sink = None;
                     pending = None;
                     if request.on_disconnect == OnDisconnect::Kill {
-                        deliver(&at, Signal::Kill, SignalTarget::Group);
+                        match master.take() {
+                            // A terminal is hung up first, as when a real
+                            // one goes away: the kernel sends SIGHUP to the
+                            // session leader. Whatever is left is killed
+                            // after a short grace, like any spawn.
+                            Some(master) => {
+                                master.hang_up();
+                                hangup = Some(tokio::time::Instant::now() + HANGUP_GRACE);
+                            }
+                            None => deliver(&at, Signal::Kill, SignalTarget::Group),
+                        }
                     } else {
                         detached = true;
                         state.update(&id, |entry| entry.attached = false);
                     }
                 }
             },
+            () = until(hangup) => {
+                hangup = None;
+                deliver(&at, Signal::Kill, SignalTarget::Group);
+            }
             status = child.wait() => break status,
             () = &mut backstop, if !backstop_fired => {
                 backstop_fired = true;
@@ -838,7 +961,10 @@ async fn run(
         if let Some(frame) = pending.take() {
             emit(&mut sink, frame).await;
         }
-        while stdout.is_some() || stderr.is_some() {
+        // A terminal ends with `EIO` once the last process holding its
+        // slave is gone.
+        while stdout.is_some() || stderr.is_some() || master.as_ref().is_some_and(Master::readable)
+        {
             tokio::select! {
                 read = read_some(&mut stdout, &mut out_buf) => match read {
                     Ok(n) if n > 0 => emit(&mut sink, Frame::Stdout(out_buf[..n].to_vec())).await,
@@ -848,10 +974,16 @@ async fn run(
                     Ok(n) if n > 0 => emit(&mut sink, Frame::Stderr(err_buf[..n].to_vec())).await,
                     _ => stderr = None,
                 },
+                read = pty::read_some(&mut master, &mut pty_buf) => {
+                    if let Ok(n) = read && n > 0 {
+                        emit(&mut sink, Frame::Pty(pty_buf[..n].to_vec())).await;
+                    }
+                }
             }
         }
     };
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+    drop(master);
 
     let (exit_code, signal) = match &status {
         Ok(status) => (status.code(), status.signal().map(signal_name)),
