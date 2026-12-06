@@ -858,3 +858,109 @@ async fn head_requests_stay_open_during_a_stop() {
         assert_eq!(status, StatusCode::OK, "{path}");
     }
 }
+
+/// T04-5: the v0.1 task API on the endpoint table. Operator and harness
+/// reach it with the v1 wire unchanged and the stored `actor` names the
+/// real principal (`"<principal>/<actor>"`, T03 §4.6); the tool, the
+/// kernel and strangers are refused before any handler; methods v1 never
+/// had get the table's 404.
+#[tokio::test]
+async fn the_v1_task_api_answers_on_the_endpoint_table() {
+    use andromeda_core::{ActionPlan, Intent, TaskId};
+    use andromeda_runtime::{CapabilityAdmission, FileTaskStore, TaskService};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let service = TaskService::new(
+        FileTaskStore::open(tmp.path().join("tasks")).unwrap(),
+        andromeda_policy::PolicyEngine::default(),
+        CapabilityAdmission::unsigned_for_development(),
+    );
+    let routes = andromeda_daemon::task_routes(Arc::new(service));
+    let entries = ENDPOINTS
+        .iter()
+        .filter_map(|e| {
+            let (_, r) = routes.iter().find(|(p, _)| *p == e.path())?;
+            Some((e, r.clone()))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 6);
+    let accounts = accounts::resolve(&Accounts::default(), Box::new(Db)).unwrap();
+    let identifier = Arc::new(Identifier {
+        listener: ListenerKind::Control,
+        accounts: Arc::new(accounts),
+    });
+    let guard = Arc::new(Guard::new(
+        Arc::new(AtomicBool::new(false)),
+        1 << 20,
+        1 << 20,
+    ));
+    let f = Fixture {
+        router: endpoints::router(entries, identifier, &guard),
+        stopped: Arc::new(AtomicBool::new(false)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let task_id = TaskId::new();
+    let plan = ActionPlan {
+        schema_version: ActionPlan::CURRENT_SCHEMA_VERSION,
+        task_id,
+        intent: Intent::new("Inspect", "test"),
+        actions: vec![],
+    };
+    let body = json!({"plan": plan, "capabilities": [], "actor": "runner"}).to_string();
+    let (status, _, created) = send_json(&f, ALICE, "/v1/tasks", &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["plan"]["task_id"], json!(task_id));
+    let (status, _, task) = send(
+        &f,
+        Some(HARNESS),
+        Method::GET,
+        &format!("/v1/tasks/{task_id}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    assert_eq!(task["events"][0]["actor"], "operator/runner");
+    let (status, _, list) = send(&f, Some(HARNESS), Method::GET, "/v1/tasks", Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["tasks"].as_array().map(Vec::len), Some(1), "{list}");
+    for uid in [TOOL, KERNEL, STRANGER] {
+        let (status, _, err) = send_json(&f, uid, "/v1/tasks", &body).await;
+        assert!(
+            matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+            "{uid}: {status} {err}"
+        );
+    }
+    let (status, _, err) = send(&f, Some(ALICE), Method::DELETE, "/v1/tasks", Body::empty()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err["error"], "not_found");
+}
+
+async fn send_json(
+    f: &Fixture,
+    uid: u32,
+    path: &str,
+    body: &str,
+) -> (StatusCode, Option<String>, Value) {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(UdsPeer(Some(PeerCred {
+            uid,
+            gid: uid,
+            pid: None,
+        }))));
+    let response = f.router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        None,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}

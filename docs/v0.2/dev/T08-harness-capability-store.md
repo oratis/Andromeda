@@ -215,6 +215,7 @@ $ANDROMEDA_HOME/
 │   ├── current                     当前代际号（文本，原子替换）
 │   ├── good                        最近一个标记良好的代际号
 │   ├── pinned.json                 被固定的代际号列表
+│   ├── allocated                   发出过的最大代际号（写代际目录之前先写，代际号永不复用）
 │   ├── objects/ab/cdef…            内容寻址的文件内容（sha256），跨代际去重
 │   └── 000017/
 │       ├── meta.json               元数据
@@ -261,7 +262,66 @@ $ANDROMEDA_HOME/
 }
 ```
 
-`source.type` 取值：`factory`（第 1 代）、`change`、`rollback`（带 `to`）、`drift`、`factory_update`。
+`source.type` 取值：`factory`（出厂代际，通常是第 1 代）、`change`、`rollback`（带 `to`）、`drift`、`factory_update`。
+
+**实现（T08-3）**：[`store/`](../../../crates/andromeda-harness/src/store/mod.rs)，测试在 [`tests/generations.rs`](../../../crates/andromeda-harness/tests/generations.rs)。
+
+- **对象库**：对象文件 0400，读出时按摘要复核，不符即视为损坏（§4.12）；同名对象完好时不重写，损坏时重写。
+- **代际目录**：先写在临时名 `.<代际号>.tmp` 下，fsync 后改名到位，所以磁盘上不会有写了一半的代际；指针文件用"写临时文件、fsync、改名、fsync 目录"的方式替换。
+- **代际号**：取 `allocated` 与所有代际目录（完整与否）中的最大值加 1。`write` 只接受这个号，并在代际目录出现之前先写 `allocated`。所以最大的代际被丢弃或清理之后，它的号也不会再发出去；崩溃只会跳过一个号，不会重复。
+- **指针**：只能指向存在且对象完好的代际；格式不对的指针视为损坏，不当作"没有"。
+- **清单条目**：解析 JSON 时与 `write` 时检查同一套规则（`Manifest::check`）：权限位不得含 setuid、setgid、sticky；路径必须是相对路径，逐段不得为空、`.` 或 `..`，不含 NUL 与反斜杠，最长 4096 字节。哪些路径允许出现在变更里由 T08-5 的归类表决定。条目按 `(domain, path)` 排序且唯一；同一个路径不能既是文件又是目录。
+- **临时文件**：每个写入用 `.<名>.<pid>.<序号>.tmp`，同一时刻没有两个写入者共用一个名字；写之前先删掉同名文件（只可能是崩溃留下的），否则容器里每次拿到同一个 PID 的 daemon 会在每次启动时卡在同一个名字上（#211 re-review）。
+- **元数据**：写入之后只有 `verify`、`tainted`、`marked_good_at` 可以改。`proposer` 取 `harness`、`operator`、`host`、`system` 之一；除出厂代际外都必须有 `parent`，且 `parent` 比本代旧。
+- **出厂代际**：首次启动时若没有 `current`，写入出厂代际（编号取 `next_id()`，通常是第 1 代；在记下 `allocated` 之后、改名之前崩溃时是第 2 代，那个 `.000001.tmp` 成为孤儿，没有代码依赖编号为 1；来源 `factory`，覆盖为空，`factory_digest` 为出厂层目录树的摘要），记 `marked_good_at`，先把 `good`、再把 `current` 指向它。这样启动时的回退（§4.10）总有去处。
+  - 中途崩溃时：已有出厂代际而没有指针，下次启动复用它，不另写一代；`current` 有而 `good` 没有（旧顺序留下的），补写 `good`。
+  - 没有 `current` 却有别的代际：按损坏失败关闭，留给操作员。
+- **`source`**：没有字段的取值（`factory`、`drift`、`factory_update`）同样拒绝多余的键。
+- **目录树摘要**：对每个普通文件记录其相对路径、权限位与内容摘要，对每个符号链接记录其目标，按路径排序后再求摘要；不存在的根目录按空目录计。
+- **锁**：`generations/.lock` 是排他的 `flock`，写代际或指针时必须持有。对象写入不需要锁：临时文件名对每个写入者唯一，同一对象的并发写入各自改名到位、内容相同。
+- **根目录**：必须是调用者自己的目录，且组与其他用户没有任何权限位（0700）。
+
+**实现（T08-4）**：[`view/`](../../../crates/andromeda-harness/src/view/mod.rs)，测试在 [`tests/view.rs`](../../../crates/andromeda-harness/tests/view.rs)。
+
+- **物化**：`materialize` 先复制出厂层，再叠加该代际 Andromeda 域的覆盖：`put` 替换同路径的文件或目录，挡路的文件让位给目录，`whiteout` 删除。
+  - 完成后文件去掉写位，目录为 0555。
+  - 先写在临时名下，再改名为 `harness.d/<代际号>`。同一代际已有目录（可能正在使用）时取名 `<代际号>.1`、`.2`……，从不就地改写正在使用的目录。
+  - 出厂层里只能有文件与目录：符号链接可能把视图引到树外，直接拒绝。
+  - LISA 域不在这里物化，由应用（T08-8）对齐到 `$LISA_HOME`。
+- **锁**：`materialize`、`activate`、`switch_to` 与 T08-3 的写操作一样要传入 `&StoreLock`。否则两个写视图的操作（应用与漂移修复）会互相清掉对方的视图。
+- **目录**：写入与切换之前，`harness.d/` 和 `harness` 链接所在的目录都必须是真正的目录（不是符号链接），属于本进程的有效 uid，组与其他用户没有写位；否则失败关闭。之后的操作都按路径进行，这一步保证路径不会被别人换掉。
+- **切换**：`activate` 先建一个新的符号链接，再改名覆盖 `harness`，读者看到的不是旧树就是新树。
+  - 链接目标是相对的 `harness.d/<名字>`。
+  - `linked_generation` 只承认这一种写法。指向别处的链接即使最后一段像视图名（`/x/000017`、`../../y/000017`），也当作不是本存储的视图，启动时替换掉。以 root 读树的一方（`andromeda-init`，#214）先用它校验链接。
+  - `harness` 还是普通目录时（代际之前的布局），先把它移到 `harness.d/pre-generations` 留给操作员。
+- **`switch_to`**：物化、切换，然后只保留新的与切换前的两个视图（另保留 `pre-generations`）。
+- **`ensure_active`**：启动时调用。
+  - 持锁计算出厂层两个域的摘要，必要时写第 1 代（T08-3）。
+  - 链接已指向 `current`、目录在、且 `current` 的 `factory_digest` 等于本镜像出厂层的摘要，就保持不动；否则物化并切换。所以换了镜像、状态卷不变时，视图按新出厂层重建，不会沿用旧出厂层的文件（§4.1）。T08-14 把这种情况记成一个代际。
+- **`harness_view`**：`GET /v2/harness` 的内容。11 个部件按 §4.11 的顺序给出。
+  - **Andromeda 域**：从生效的树里读，工具的 `summary` 取自 `tool.toml` 的 `description`。
+  - **LISA 域**：从当前代际的覆盖里读，另把出厂插件列为 Ring 0 的 `plugins/andromeda`。`mcp.json` 归在 tools 部件，`heartbeat.json` 归在 schedules 部件。
+  - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。祖先代际已被清理（T08-15）时，历史从仍在的最老一代算起。
+  - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
+- **接线（Track A，T04）**：
+  - 启动第 8 步打开存储后调用 `ensure_active(&store, &Layout::of(&paths), now)`，错误映射到启动失败码。
+  - `GET /v2/harness` 已在 andromedad 的端点表里，处理函数返回 `harness_view(&store, &layout)`（不依赖 axum）。
+  - 线上格式见 [`tests/golden/harness_view.json`](../../../crates/andromeda-harness/tests/golden/harness_view.json)。
+
+**实现（T08-15）**：`GenerationStore::prune`（[`store/prune.rs`](../../../crates/andromeda-harness/src/store/prune.rs)），测试在 [`tests/prune.rs`](../../../crates/andromeda-harness/tests/prune.rs)。
+
+- **删哪些代际**：按 `[generations]` 的 `keep`（至少 1，0 直接拒绝）与 `keep_days`，排在最新 `keep` 个之外，或早于 `keep_days` 天的代际删除。
+  - 不删：`current`、`good`、被固定的，以及出厂代际（第 1 代）。F07 的 `factory-reset --level harness` 就是回滚到它。
+  - 读不了元数据的也留给操作员。
+- **怎样删**：先改名为 `.<代际号>.pruned` 再删，所以代际是整体消失的。代际号不复用：T08-3 的 `allocated` 记着发出过的最大号，删掉最大的代际也不会让它再被发出去。
+- **残留目录**：持锁时删掉中断的写入留下的 `.<n>.tmp` 与 `.<n>.pruned`。后者是上次清理改名后没删完的代际，在返回值里补报，保证 `generation.pruned` 不丢。
+- **对象回收**：只回收既不被任何剩余代际引用、也不在调用方给出的 `live` 集合里、且修改时间早于 1 小时宽限期的对象（按传入的 `now` 计）。
+  - `live` 是仍有效的变更暂存的内容，由 T08-7 给出：待批准、已批准，以及结束后保留 7 天的变更（§4.6）。
+  - 宽限期只覆盖"刚暂存、变更记录还没落盘"的窗口。
+  - `put` 遇到已有的对象会刷新它的修改时间，所以重新暂存一个旧的、无人引用的对象也能得到宽限。
+- **返回值**：删掉的代际、对象数与字节数，以及 `failures`。删除失败不中断清理，已删掉的照样返回；读不了的清单会让对象回收整体跳过，并在 `failures` 里写明原因。
+- **谁调用**：andromedad（T04）在每次激活新代际之后、以及每天一次，持锁调用 `prune`。之后按返回值审计 `generation.pruned`：列出代际号、对象数、字节数，有 `failures` 时一并写入。
+- **回溯在缺口处停下**：`harness_view` 沿 `parent` 链回溯时，遇到已删除的代际就停在最早还在的那一代。
 
 ### 4.5 变更的线上格式
 
