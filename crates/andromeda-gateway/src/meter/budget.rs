@@ -319,25 +319,26 @@ fn exhausted(scope: &Scope, which: BudgetDimension, used: &Usage, now: DateTime<
     details.insert("dimension".to_owned(), json!(name));
     details.insert("limit".to_owned(), json!(limit));
     details.insert("used".to_owned(), json!(used));
+    // F05 §3.5's wording.
     let whose = match scope.name {
-        "day" => "today's budget".to_owned(),
-        "month" => "this month's budget".to_owned(),
-        "unattributed_day" => "today's budget for requests without a session".to_owned(),
-        "origin_day" => format!(
-            "today's budget for {} requests",
-            scope.origin.unwrap_or("these")
-        ),
-        _ => "this run's budget".to_owned(),
+        "day" => "daily".to_owned(),
+        "month" => "monthly".to_owned(),
+        "unattributed_day" => "daily unattributed".to_owned(),
+        "origin_day" => format!("daily {}", scope.origin.unwrap_or("origin")),
+        _ => "this run's".to_owned(),
     };
-    let mut message = format!("{whose} for {name} is used up ({used} of {limit})");
+    let mut message = format!("{whose} {name} budget exhausted ({used} / {limit})");
     let mut refusal = Refusal::new(429, "budget_exhausted", String::new());
     if let Some(resets_at) = scope.resets_at {
         let at = resets_at.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let _ = write!(message, "; it resets at {at}");
+        let _ = write!(message, "; resets at {at}");
         details.insert("resets_at".to_owned(), json!(at));
         let seconds = (resets_at - now).num_seconds().max(1);
         refusal = refusal.with_retry_after(u64::try_from(seconds).unwrap_or(1));
     }
+    message.push_str(
+        ".\nOperator: \"andromeda usage\" shows details; raising the budget needs confirmation in the console.",
+    );
     refusal.message = message;
     refusal.with_details(details)
 }

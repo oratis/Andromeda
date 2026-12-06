@@ -20,7 +20,7 @@ use andromeda_gateway::meter::{
 use andromeda_gateway::proxy::{Forward, Gateway, GatewayParts, PeerUid};
 use andromeda_gateway::registry::compile_models;
 use andromeda_gateway::upstream::{
-    Client, Outcome, Resolve, Roots, Tap, TapFactory, TappedForward, Upstream,
+    Client, Outcome, Resolve, Roots, StopSwitch, Tap, TapFactory, TappedForward, Upstream,
 };
 use andromeda_gateway::usage::{Metered, Source, UsageTap};
 use andromeda_gateway::{
@@ -37,7 +37,19 @@ const ANTHROPIC_KEY: &str = "sk-ant-ANDROMEDA-CANARY-0123456789abcdef";
 const OPENAI_KEY: &str = "sk-oai-ANDROMEDA-CANARY-0123456789abcdef";
 const GEMINI_KEY: &str = "AIza-ANDROMEDA-CANARY-0123456789abcdef";
 /// Test-only scenarios: an error that echoes the key, and an oversized one.
-const EXTRA_SCENARIOS: [(&str, &str); 2] = [
+const EXTRA_SCENARIOS: [(&str, &str); 4] = [
+    (
+        "late_break.toml",
+        "schema = 1\nname = \"late_break\"\ndescription = \"the stream breaks after its first events\"\n\
+         [[turn]]\n[turn.respond]\ntext = \"one two three four five six seven eight nine ten\"\n\
+         chunk_chars = 4\nchunk_delay_ms = 20\nfault = \"disconnect_after_bytes\"\nfault_bytes = 600\n",
+    ),
+    (
+        "slow_stream.toml",
+        "schema = 1\nname = \"slow_stream\"\ndescription = \"a chunk every 100 ms\"\n\
+         [[turn]]\n[turn.respond]\ntext = \"one two three four five six seven eight nine ten\"\n\
+         chunk_chars = 4\nchunk_delay_ms = 100\n",
+    ),
     (
         "live_error_echo.toml",
         "schema = 1\nname = \"live_error_echo\"\ndescription = \"500 echoing the key\"\n\
@@ -153,6 +165,8 @@ struct Harness {
     resolver: Arc<Loopback>,
     upstream: Arc<Upstream>,
     models: Arc<andromeda_gateway::registry::CompiledModels>,
+    /// The emergency stop the listener and the forwarder share.
+    stop: StopSwitch,
     _dir: tempfile::TempDir,
 }
 
@@ -262,7 +276,9 @@ async fn start_inner(
         Arc::clone(&resolver) as Arc<dyn Resolve>,
         Duration::from_secs(config.connect_timeout_seconds),
     );
-    let mut forward = Upstream::new(client, Arc::clone(&secrets), config.clone());
+    let stop = StopSwitch::default();
+    let mut forward =
+        Upstream::new(client, Arc::clone(&secrets), config.clone()).with_stop(stop.clone());
     if let Some(taps) = taps {
         forward = forward.with_taps(taps);
     }
@@ -291,6 +307,7 @@ async fn start_inner(
         peer: Some(Arc::new(FixedPeer)),
         forward: outer,
         handoff: None,
+        stop: stop.clone(),
         audit: pipe,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -302,6 +319,7 @@ async fn start_inner(
         mock,
         resolver,
         upstream: forward,
+        stop,
         models,
         _dir: dir,
     }
@@ -425,8 +443,11 @@ fn anthropic_body(model: &str, stream: bool) -> String {
     )
 }
 
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` (T05 §4.9).
 fn json(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"))
+    let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"));
+    value.get("andromeda").cloned().unwrap_or(value)
 }
 
 /// What reached the provider: the stored key through the provider's own
@@ -1193,4 +1214,102 @@ async fn the_metered_gateway_records_what_the_provider_reported() {
     assert_eq!(refused("upstream_auth_failed")["status"], 401);
     let all = format!("{entries:?}");
     assert!(!all.contains(ANTHROPIC_KEY) && !all.contains(&harness.token));
+}
+
+/// T05 §4.9: the emergency stop ends exchanges in flight. An Anthropic
+/// stream ends with an `event: error` the SDK reports; one still waiting
+/// for its head gets 503 `stopped` in the provider's shape; both are
+/// metered as stopped.
+#[tokio::test]
+async fn the_emergency_stop_ends_exchanges_in_flight() {
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let token = harness.token.clone();
+    let address = harness.address;
+    let streaming = tokio::spawn(async move {
+        let headers = [
+            ("x-api-key", token.as_str()),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        send(
+            address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-slow_stream", true),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    harness.stop.set(true);
+    let reply = streaming.await.unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.contains("event: message_start"),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply.body.ends_with(
+            "event: error\ndata: {\"error\":{\"message\":\"[andromeda:stopped] Andromeda is in emergency stop\",\"type\":\"api_error\"},\"type\":\"error\"}\n\n"
+        ),
+        "{}",
+        reply.body
+    );
+    assert!(!reply.body.contains("message_stop"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(take(&seen).outcomes, vec![Outcome::Stopped]);
+    // Waiting for the head: the stop answers at once, in Anthropic's shape.
+    harness.stop.set(false);
+    let token = harness.token.clone();
+    let waiting = tokio::spawn(async move {
+        let headers = [
+            ("x-api-key", token.as_str()),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        send(
+            address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-fault_stall", false),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    harness.stop.set(true);
+    let reply = waiting.await.unwrap();
+    assert_eq!(reply.status, 503);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "api_error");
+    assert_eq!(body["andromeda"]["error"], "stopped");
+    assert!(reply.head.contains("x-should-retry: false"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(take(&seen).outcomes, vec![Outcome::Stopped]);
+}
+
+/// T05 §4.9: a provider whose Anthropic stream breaks midway: the client
+/// gets an `event: error` instead of a cut connection.
+#[tokio::test]
+async fn a_broken_anthropic_stream_ends_with_an_error_event() {
+    let harness = start("local", None, GatewayConfig::default()).await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let reply = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-late_break", true),
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.contains("event: error\ndata: {\"error\":{\"message\":\"[andromeda:upstream_unavailable] the provider's stream broke"),
+        "{}",
+        reply.body
+    );
 }
