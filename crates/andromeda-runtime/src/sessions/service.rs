@@ -1637,6 +1637,23 @@ impl SessionService {
         }))
     }
 
+    /// Whether the harness may read `id`'s audit (T03 §4.4.4): a session
+    /// it created, open, or closed and readable. Anything else is `false`
+    /// (someone else's, none, corrupt, unreadable), one answer for all, so
+    /// the caller never learns that a session exists.
+    #[must_use]
+    pub fn harness_owns(&self, id: SessionId) -> bool {
+        if let Some((_, index)) = self.slot(id) {
+            return index.created_by == Principal::Harness;
+        }
+        !self.inner.dirs.is_corrupt(id)
+            && self
+                .inner
+                .dirs
+                .load_closed(id)
+                .is_ok_and(|state| state.created_by == Principal::Harness)
+    }
+
     /// `GET /v2/sessions/{id}?calls=<n>`: the harness sees the sessions it
     /// created; operator and host see all.
     ///

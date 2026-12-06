@@ -632,8 +632,21 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 - **PID 1**（第 1、4–8 步）：不是 PID 1 以 64 退出（VM 用两个子命令）。root 时先跑第 2–3 步与 `--apply-apt`（在助手及其 apt 通道之前），再启动 `andromeda-sandbox spawner`、等它的 socket 出现（30 秒），
   然后启动 `andromedad`。以 `wait(-1)` 回收所有子进程（含孤儿），只对两个已知进程动作；TERM、INT 转发给 `andromedad`。`andromedad` 以 65、78 退出不再重启；其余按 1、2、4、8 秒退避重启，
   连续 5 次失败（运行满 60 秒清零）后停止重启；两种情况都保持运行。助手退出时先 TERM `andromedad`，按同一计数一起重启。收到 TERM：转发，等 30 秒，再 TERM 助手、KILL 剩余进程，以 `andromedad` 的退出码退出。
-- **第 5 步以 root 运行时尚不可用**：要经启动器的 `kernel-daemon` 档位启动 `andromedad`（T06 §4.5.2），而规格格式要等 T06-15（`oom_score_adj` 可选、内核账户的写法）。
-  在那之前真实启动器拒绝这条路径，init 记录原因并保持容器存活（不会退回到不经启动器的切换身份）；不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+- **第 5 步以 root 运行**（T04-7 后续，T06-15 合并之后）：经启动器以 `kernel-daemon` 规格启动 `andromedad`（[`init/launch.rs`](../../../crates/andromeda-daemon/src/init/launch.rs)），从不在 init 里直接切换身份。
+  内核账户及其附加组从账户数据库取（组文件里成员列有它的组，`initgroups` 的口径：`lisa`、`andromeda-ws`），root 或缺失即不启动。
+  按 T06 §4.5.1 的协议：先在 `/run/andromeda-sandbox` 建 0600 的状态 FIFO 并以非阻塞方式打开读端，再写 0600 的规格（临时文件改名），
+  然后以清空的环境运行 `andromeda-sandbox run --spawn <id>`（启动器进程 `execve` 成为 `andromedad`，PID 即守护进程的）。init 自己的描述符一律 close-on-exec，不会传下去；init 继承来、没有 close-on-exec 的描述符会照传（容器里 PID 1 只有 0–2，CI 的测试进程则另有管道），启动器见到 0–2 以外的就拒绝（T06 的 `inherited_fds`），失败即关闭。工作区禁止 unsafe，init 不在进程内关闭继承来的描述符。
+  读到 `applied` 并随后 EOF 才算启动，而且 `applied` 必须是这次启动、内核账户的 UID/GID/附加组、`no_new_privs`、没有任何能力，否则视为“启动器做了别的事”，杀掉它。
+  账户几项是启动器从规格抄来的，主要证明它读的是这份规格；所以还要比对它自己做的事：解析出的程序就是 `andromedad` 的路径、core 为 0、nofile 为 65536 与 init 自己的硬上限中较小者（#278 评审）。
+  `andromedad` 的路径或参数（配置文件路径）不是 UTF-8 时不启动：规格是 JSON，有损的副本会指向别的文件。
+  `failed`、提前退出、30 秒内没有报告同样杀掉并按启动失败处理：任何启动错误都按以 125（启动器的失败码）退出计数，照常按 1、2、4、8 秒退避重试，连续 5 次后停止重启（#278 评审：负载高时一次超时不会让 `andromedad` 永远不再运行）。FIFO 一律删除，启动器没取走的规格也删除。
+  `nofile` 65536，`oom_score_adj` −800（T06 §4.10）。启动期间 PID 1 同步等待启动器（最长 30 秒），这时收到的 TERM 要等这次启动结束才处理；启动器卡住时，docker 默认 10 秒的停止时限会先到（以 137 结束、没有 `daemon.stopping`）。留作后续（#278 评审 NOTE）。规格与 FIFO 放在助手的私有目录，助手启动时会清掉那里残留的规格、FIFO 与 socket；
+  这依赖于只有 init 自己（重）启动助手：init 先等助手的 socket 就绪（在它清场之后）再同步地启动 `andromedad`，两者不会重叠。
+  若有带外启动助手删掉了进行中的规格或 FIFO，启动器以 125 退出、没有 `applied`，init 按失败重试（失败即关闭）。不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+  测试：`the_daemon_starts_as_the_kernel_account_through_the_launcher_spec`（账户、附加组、规格通过启动器自己的校验），
+  `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、附加组、程序、core 或 nofile、failed、提前退出、超时；每种结果之后都不留 FIFO、规格或临时规格；启动器拿到的环境为空、没有 init 自己的描述符，由替身从 `/proc` 记下），`a_failed_start_is_retried_then_held`（两次失败后启动；一直失败时恰在第 5 次后保持）。
+  容器启动测试另从 `/proc/<pid>/status` 与 `limits` 断言运行中的 `andromedad` 没有任何能力、`no_new_privs`、附加组、core 0、nofile 65536（T12 §6.2）。
+  容器启动测试随之清掉 `WAITING_DAEMON`，`G-A3/container-start` 改为强制（T17 §4.11）。
 - **评审 #214 之后**：
   - **apt 通道未定时不装**：助手的 `[spawner] state_dir`（默认 `<home>-sandbox`，`DeploymentConfig::spawner_state_dir` 与助手同一算法）里有 `journal.json`、`held.json` 或 `withdrawn.json`（悬空链接也算）时，
     `--apply-apt` 不运行 apt，每个包记失败“package channel integrity unknown”，等操作员清除（#187 的决定，T06 §4.4.3）。
@@ -656,7 +669,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
     卷根、`kernel/`、`$ANDROMEDA_HOME/workspace` 是链接时都拒绝（有测试）。
   - **其余**：第 2 步另查 harness 与 tool 账户不在操作员组里；卷根属主不对时给的修复命令不再递归；`/workspace` 只要求属主（T12 §4.5，`-v $PWD:/workspace` 的组可以不同）；
     只有 `lost+found` 的卷根算空（新格式化的盘）；非 root 模式也建目录（全部属于当前 UID）。
-  - **仍待 T06-15（#236）**：第 5 步以 root 运行。#236 合并后 `BinStarter::daemon` 接 `kernel-daemon` 启动器；在那之前容器启动测试按 #242 把这一步报为 pending。
+  - **第 5 步**：#236 合并后已经接上（见上）。
 
 操作员进入容器的方式：平台的 exec 或控制台进入后是 root，即操作员，直接运行 `andromeda console`。
 

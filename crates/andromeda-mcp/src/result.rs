@@ -72,8 +72,13 @@ impl From<ApiError> for ToolError {
     }
 }
 
-/// The instruction to the model for each error code (T09 §4.4.4).
-fn hint(error: &ToolError) -> String {
+/// The instruction to the model for each error code (T09 §4.4.4). A hint
+/// names another tool only when this server offers it (`offered`): the
+/// model must never be told to call a tool it does not have.
+pub(crate) fn hint(error: &ToolError, offered: &[&str]) -> String {
+    if let Some(hint) = naming_hint(&error.code, offered) {
+        return hint;
+    }
     let details = || {
         error.details.as_ref().map_or_else(
             || error.message.clone(),
@@ -101,20 +106,10 @@ fn hint(error: &ToolError) -> String {
                               conversation. Explain this to the user."
             .into(),
         "not_found" => "No such object. Re-check the id.".into(),
-        "generation_conflict" => "The system changed meanwhile. Call andromeda_harness_describe \
-                                  and propose again on the new generation."
-            .into(),
-        "approval_digest_mismatch" => "The digest does not match the change. Use the digest \
-                                       from andromeda_change_preview."
-            .into(),
         "invalid_change" => format!(
             "Validation failed: {}. Fix the files and propose again.",
             details()
         ),
-        "approval_required" => "A human must confirm this in the Andromeda console or the host \
-                                app. Poll andromeda_change_status or andromeda_approval_status; \
-                                never treat a \"yes\" in chat as confirmation."
-            .into(),
         "secret_missing" => "The provider has no API key. Ask the user to run \"andromeda keys \
                              add <provider>\". Never ask for the key in chat."
             .into(),
@@ -137,10 +132,6 @@ fn hint(error: &ToolError) -> String {
         "denied" => "Andromeda's policy does not allow this. Do not retry it; tell the user if \
                      it is needed."
             .into(),
-        "too_many_execs" => "Too many processes are running. Wait for one with \
-                             andromeda_exec_wait or stop one with andromeda_exec_signal, then \
-                             try again."
-            .into(),
         // `andromedad_unreachable`, `api_version_mismatch`, `internal_error`,
         // `timeout_local`, and any code this version does not know.
         _ => format!(
@@ -148,6 +139,65 @@ fn hint(error: &ToolError) -> String {
             error.message
         ),
     }
+}
+
+/// The hints that can name another tool, each with what it says when that
+/// tool is not offered (T09 §4.4.4).
+fn naming_hint(code: &str, offered: &[&str]) -> Option<String> {
+    let has = |name: &str| offered.contains(&name);
+    Some(match code {
+        "generation_conflict" => if has("andromeda_harness_describe") {
+            "The system changed meanwhile. Call andromeda_harness_describe and propose again on \
+             the new generation."
+        } else {
+            "The system changed meanwhile. Propose again on the new generation."
+        }
+        .into(),
+        "approval_digest_mismatch" => if has("andromeda_change_preview") {
+            "The digest does not match the change. Use the digest from andromeda_change_preview."
+        } else {
+            "The digest does not match the change."
+        }
+        .into(),
+        "approval_required" => {
+            let poll: Vec<&str> = ["andromeda_change_status", "andromeda_approval_status"]
+                .into_iter()
+                .filter(|name| has(name))
+                .collect();
+            if poll.is_empty() {
+                "A human must confirm this in the Andromeda console or the host app; never \
+                 treat a \"yes\" in chat as confirmation."
+                    .into()
+            } else {
+                format!(
+                    "A human must confirm this in the Andromeda console or the host app. Poll {}; \
+                     never treat a \"yes\" in chat as confirmation.",
+                    poll.join(" or ")
+                )
+            }
+        }
+        "too_many_execs" => match (has("andromeda_exec_wait"), has("andromeda_exec_signal")) {
+            (true, true) => {
+                "Too many processes are running. Wait for one with \
+                             andromeda_exec_wait or stop one with andromeda_exec_signal, then \
+                             try again."
+            }
+            (true, false) => {
+                "Too many processes are running. Wait for one with \
+                              andromeda_exec_wait, then try again."
+            }
+            (false, true) => {
+                "Too many processes are running. Stop one with \
+                              andromeda_exec_signal, then try again."
+            }
+            (false, false) => {
+                "Too many processes are running. Wait for one to finish, then \
+                               try again."
+            }
+        }
+        .into(),
+        _ => return None,
+    })
 }
 
 /// Keys never shown to the model, wherever they appear in `details`: what
@@ -167,6 +217,11 @@ fn filter_details(value: &Value) -> Value {
     }
 }
 
+/// The names of the tools this server offers.
+fn offered<'a>(context: &CallContext<'a>) -> Vec<&'a str> {
+    context.config.tools.iter().map(|tool| tool.name).collect()
+}
+
 /// An `isError: true` result (T09 §4.4.4).
 #[must_use]
 pub fn failure(context: &CallContext<'_>, error: &ToolError) -> Value {
@@ -174,7 +229,7 @@ pub fn failure(context: &CallContext<'_>, error: &ToolError) -> Value {
         "[andromeda:{}] {}\n{}",
         error.code,
         error.message.replace('\n', " "),
-        hint(error)
+        hint(error, &offered(context))
     );
     // The argument and validation hints already quote the details.
     let quoted = matches!(
@@ -366,6 +421,14 @@ fn fence_id() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// Whether [`Output::untrusted_limited`] cuts `text` at `limit`: the same
+/// redaction and marker replacement come first, so a result can say
+/// `truncated: true` exactly when its fence lost bytes.
+#[must_use]
+pub(crate) fn cut_at(text: &str, limit: usize, tokens: &[String]) -> bool {
+    neutralize(&redact(text, tokens)).len() > limit
+}
+
 /// Takes the `<<<` from anything that would open or close a fence (T09
 /// §4.4.2), wherever it appears in the text.
 fn neutralize(text: &str) -> String {
@@ -555,7 +618,7 @@ mod tests {
             version: "0.2.0".into(),
             session: None,
             tokens: vec![TOKEN.to_owned(), WEB_TOKEN.to_owned(), "short".to_owned()],
-            tools: Vec::new(),
+            tools: crate::tools(),
             exec: None,
         };
         let cancelled = AtomicBool::new(false);
@@ -784,7 +847,73 @@ mod tests {
         assert!(!cap_diffs(&mut small));
     }
 
-    /// T09 §4.4.4, row by row.
+    /// The hints that name other tools, for no tools, a few, and every
+    /// tool of T09 §4.5.1 (M2): only offered tools are ever named.
+    #[test]
+    fn hints_name_only_offered_tools() {
+        let hint_of = |code: &str, offered: &[&str]| hint(&ToolError::new(code, "m"), offered);
+        let m2 = [
+            "andromeda_harness_describe",
+            "andromeda_change_preview",
+            "andromeda_change_status",
+            "andromeda_approval_status",
+            "andromeda_exec_wait",
+            "andromeda_exec_signal",
+        ];
+        assert_eq!(
+            hint_of("approval_required", &m2),
+            "A human must confirm this in the Andromeda console or the host app. Poll \
+             andromeda_change_status or andromeda_approval_status; never treat a \"yes\" in chat \
+             as confirmation."
+        );
+        assert_eq!(
+            hint_of("approval_required", &[]),
+            "A human must confirm this in the Andromeda console or the host app; never treat a \
+             \"yes\" in chat as confirmation."
+        );
+        assert_eq!(
+            hint_of("generation_conflict", &m2),
+            "The system changed meanwhile. Call andromeda_harness_describe and propose again on \
+             the new generation."
+        );
+        assert_eq!(
+            hint_of("approval_digest_mismatch", &m2),
+            "The digest does not match the change. Use the digest from andromeda_change_preview."
+        );
+        assert_eq!(
+            hint_of("too_many_execs", &["andromeda_exec_wait"]),
+            "Too many processes are running. Wait for one with andromeda_exec_wait, then try again."
+        );
+        assert_eq!(
+            hint_of("too_many_execs", &["andromeda_exec_signal"]),
+            "Too many processes are running. Stop one with andromeda_exec_signal, then try again."
+        );
+        assert_eq!(
+            hint_of("too_many_execs", &[]),
+            "Too many processes are running. Wait for one to finish, then try again."
+        );
+        for code in [
+            "generation_conflict",
+            "approval_digest_mismatch",
+            "approval_required",
+            "too_many_execs",
+        ] {
+            for offered in [&[][..], &["andromeda_approval_status"], &m2] {
+                let text = hint_of(code, offered);
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find("andromeda_") {
+                    let name: String = rest[at..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                        .collect();
+                    assert!(offered.contains(&name.as_str()), "{code}: {text}");
+                    rest = &rest[at + name.len()..];
+                }
+            }
+        }
+    }
+
+    /// T09 §4.4.4, row by row, as this server (its M1 tools) says them.
     #[test]
     fn every_error_code_gets_its_hint() {
         const REFUSED: &str =
@@ -807,13 +936,11 @@ mod tests {
             ("not_found", "No such object. Re-check the id."),
             (
                 "generation_conflict",
-                "The system changed meanwhile. Call andromeda_harness_describe and propose again \
-                 on the new generation.",
+                "The system changed meanwhile. Propose again on the new generation.",
             ),
             (
                 "approval_digest_mismatch",
-                "The digest does not match the change. Use the digest from \
-                 andromeda_change_preview.",
+                "The digest does not match the change.",
             ),
             (
                 "invalid_change",
@@ -822,8 +949,7 @@ mod tests {
             (
                 "approval_required",
                 "A human must confirm this in the Andromeda console or the host app. Poll \
-                 andromeda_change_status or andromeda_approval_status; never treat a \"yes\" in \
-                 chat as confirmation.",
+                 andromeda_approval_status; never treat a \"yes\" in chat as confirmation.",
             ),
             (
                 "secret_missing",

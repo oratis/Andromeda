@@ -501,3 +501,30 @@ fn a_total_is_null_when_any_row_is() {
     assert_eq!(super::total([None].into_iter()), None);
     assert_eq!(super::total(std::iter::empty()), Some(0));
 }
+
+/// §4.7 limitation 2 (#216 review): `attribution` says which mode is in
+/// force, `session` once the gateway can attribute requests to sessions.
+#[test]
+fn the_usage_view_reports_the_attribution_mode() {
+    struct NoSessions;
+    impl crate::meter::SessionLookup for NoSessions {
+        fn model_call(
+            &self,
+            _: andromeda_core::SessionId,
+            _: crate::meter::NamedBy,
+            _: &andromeda_core::ProviderId,
+            _: Option<&str>,
+            _: Option<andromeda_core::ModelPurpose>,
+            _: chrono::DateTime<chrono::Utc>,
+        ) -> Result<crate::meter::SessionVerdict, crate::meter::LookupError> {
+            Err(crate::meter::LookupError::Refused("none".to_owned()))
+        }
+    }
+    let models = models(ROUTES, None);
+    let plain = metering(Arc::new(Rows::default()));
+    let view = usage(&plain, &models, None, Principal::Operator, now()).unwrap();
+    assert_eq!(view["attribution"], "unattributed");
+    let sessions = metering(Arc::new(Rows::default())).with_sessions(Arc::new(NoSessions));
+    let view = usage(&sessions, &models, None, Principal::Operator, now()).unwrap();
+    assert_eq!(view["attribution"], "session");
+}
