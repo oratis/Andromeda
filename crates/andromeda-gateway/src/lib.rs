@@ -34,6 +34,7 @@
 //!   ([`upstream`], T05-8).
 
 pub mod config;
+pub mod meter;
 pub mod proxy;
 pub mod registry;
 pub mod secrets;

@@ -1,0 +1,766 @@
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+
+use andromeda_core::Budget;
+use bytes::Bytes;
+use chrono::TimeZone as _;
+use http_body_util::{BodyExt as _, Empty};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use super::*;
+use crate::proxy::body::prepare;
+use crate::proxy::route::parse_target;
+use crate::registry::{BUILTIN_PROVIDERS, CompiledModels, compile_models};
+use crate::secrets::SecretIndex;
+use crate::token::TokenMatch;
+use crate::upstream::TapRequest;
+use crate::usage::RequestFacts;
+
+/// 30 seconds before a new day and a new month.
+fn new_years_eve() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 30).unwrap()
+}
+
+fn models(routes: &str, overlay: Option<&str>) -> Arc<CompiledModels> {
+    let routes = format!("schema = 1\n{routes}");
+    Arc::new(
+        compile_models(
+            BUILTIN_PROVIDERS,
+            overlay,
+            Some(&routes),
+            &SecretIndex::default(),
+        )
+        .unwrap()
+        .0,
+    )
+}
+
+const ROUTES: &str = "[routes]\nchat = { provider = \"anthropic\", model = \"claude-a\" }\n";
+
+fn lisa() -> TokenMatch {
+    TokenMatch {
+        id: Uuid::new_v4(),
+        label: TokenLabel::Lisa,
+        uid: None,
+        budget: None,
+    }
+}
+
+fn heartbeat(budget: Option<Budget>) -> TokenMatch {
+    TokenMatch {
+        id: Uuid::new_v4(),
+        label: TokenLabel::Heartbeat,
+        uid: None,
+        budget,
+    }
+}
+
+struct Ask<'a> {
+    path: &'a str,
+    model: &'a str,
+    token: TokenMatch,
+    headers: &'a [(&'a str, &'a str)],
+}
+
+fn chat(model: &str) -> Ask<'_> {
+    Ask {
+        path: "/anthropic/v1/messages",
+        model,
+        token: lisa(),
+        headers: &[],
+    }
+}
+
+fn admitted(models: &Arc<CompiledModels>, ask: &Ask<'_>) -> Admitted {
+    let providers = models.providers();
+    let target = parse_target("POST", ask.path, providers).unwrap();
+    let body = json!({"model": ask.model, "max_tokens": 100, "messages": []}).to_string();
+    let prepared = prepare(&target, body.into_bytes(), providers).unwrap();
+    let provider = providers.get(&prepared.provider).unwrap().clone();
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in ask.headers {
+        headers.insert(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    Admitted {
+        target,
+        provider,
+        models: Arc::clone(models),
+        prepared,
+        token: ask.token.clone(),
+        headers,
+        remote: "127.0.0.1:50000".parse().unwrap(),
+        quota: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+    }
+}
+
+/// What the fake provider does with the next request.
+#[derive(Clone)]
+struct Script {
+    status: u16,
+    body: &'static str,
+    outcome: Outcome,
+    /// Waits for this before it answers.
+    hold: Option<Arc<Notify>>,
+}
+
+const ANSWER: &str = r#"{"content":[],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+
+fn answer() -> Script {
+    Script {
+        status: 200,
+        body: ANSWER,
+        outcome: Outcome::Complete,
+        hold: None,
+    }
+}
+
+/// Plays [`Script`]s through the tap the way `Upstream` would.
+struct FakeUpstream {
+    script: Mutex<Script>,
+    calls: AtomicUsize,
+}
+
+impl FakeUpstream {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            script: Mutex::new(answer()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn play(&self, script: Script) {
+        *self.script.lock().unwrap() = script;
+    }
+}
+
+impl TappedForward for FakeUpstream {
+    fn forward_tapped(
+        &self,
+        admitted: Admitted,
+        request_id: String,
+        make_tap: MakeTap,
+    ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let script = self.script.lock().unwrap().clone();
+        Box::pin(async move {
+            let mut tap = make_tap(&TapRequest {
+                provider: &admitted.provider,
+                target: &admitted.target,
+                model: admitted.prepared.model.as_deref(),
+                stream: admitted.prepared.stream,
+                token: &admitted.token,
+                facts: RequestFacts::of(
+                    &admitted.prepared,
+                    admitted.target.kind == RouteKind::Auxiliary,
+                ),
+            });
+            if let Some(hold) = &script.hold {
+                hold.notified().await;
+            }
+            if script.outcome != Outcome::NotSent {
+                tap.status(script.status);
+                tap.observe(script.body.as_bytes());
+            }
+            tap.finish(script.outcome);
+            let mut response = Response::new(
+                Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            );
+            response
+                .headers_mut()
+                .insert("x-andromeda-request-id", request_id.parse().unwrap());
+            response
+        })
+    }
+}
+
+/// Keeps records in memory; totals are seeded use plus the records.
+#[derive(Default)]
+struct FakeLedger {
+    records: Mutex<Vec<ModelUsageRecord>>,
+    seeded: Mutex<HashMap<LedgerKey, Usage>>,
+    fail: AtomicBool,
+    /// When set, a record waits for it before it counts.
+    gate: Mutex<Option<Arc<Notify>>>,
+}
+
+impl FakeLedger {
+    fn seed(&self, key: LedgerKey, usage: Usage) {
+        self.seeded.lock().unwrap().insert(key, usage);
+    }
+
+    fn records(&self) -> Vec<ModelUsageRecord> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+fn keys_of(record: &ModelUsageRecord) -> Vec<LedgerKey> {
+    let day = record.at.date_naive();
+    let mut keys = vec![
+        LedgerKey::Day(day),
+        LedgerKey::Month {
+            year: chrono::Datelike::year(&day),
+            month: chrono::Datelike::month(&day),
+        },
+        LedgerKey::UnattributedDay(day),
+    ];
+    if let Some(origin) = record.origin {
+        keys.push(LedgerKey::OriginDay(origin.to_owned(), day));
+    }
+    keys
+}
+
+impl UsageLedger for FakeLedger {
+    fn record_model(&self, record: ModelUsageRecord) -> LedgerFuture<'_> {
+        Box::pin(async move {
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(LedgerError("disk full".to_owned()));
+            }
+            self.records.lock().unwrap().push(record);
+            Ok(())
+        })
+    }
+
+    fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
+        let seeded = self.seeded.lock().unwrap();
+        let records = self.records.lock().unwrap();
+        keys.iter()
+            .map(|key| {
+                let mut total = seeded.get(key).cloned().unwrap_or_default();
+                for record in records
+                    .iter()
+                    .filter(|record| keys_of(record).contains(key))
+                {
+                    total = total.saturating_add(&record.usage);
+                }
+                total
+            })
+            .collect()
+    }
+}
+
+struct Rig {
+    metering: Arc<Metering>,
+    upstream: Arc<FakeUpstream>,
+    ledger: Arc<FakeLedger>,
+}
+
+fn rig(budgets: Budgets, config: &GatewayConfig) -> Rig {
+    let upstream = FakeUpstream::new();
+    let ledger = Arc::new(FakeLedger::default());
+    let metering = Metering::new(
+        Arc::clone(&upstream) as Arc<dyn TappedForward>,
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        budgets,
+        config,
+    )
+    .with_clock(Arc::new(new_years_eve));
+    Rig {
+        metering: Arc::new(metering),
+        upstream,
+        ledger,
+    }
+}
+
+struct Answer {
+    status: u16,
+    id: String,
+    retry_after: Option<String>,
+    body: Value,
+}
+
+async fn ask(metering: &Metering, admitted: Admitted) -> Answer {
+    let response = metering.forward(admitted).await;
+    let status = response.status().as_u16();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+    let id = header("x-andromeda-request-id").unwrap();
+    let retry_after = header("retry-after");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    // The ledger's task runs on this runtime.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    Answer {
+        status,
+        id,
+        retry_after,
+        body,
+    }
+}
+
+fn requests(limit: u64) -> Budget {
+    Budget {
+        requests: Some(limit),
+        ..Budget::default()
+    }
+}
+
+#[tokio::test]
+async fn requests_are_recorded_with_their_usage_and_attribution() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 200);
+    let records = rig.ledger.records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.request_id.to_string(), answer.id);
+    assert_eq!(record.provider.as_str(), "anthropic");
+    assert_eq!(record.model.as_deref(), Some("claude-a"));
+    assert_eq!(
+        record.attribution,
+        Attribution::Unattributed {
+            label: TokenLabel::Lisa
+        }
+    );
+    assert_eq!(record.origin, None);
+    assert_eq!(record.at, new_years_eve());
+    assert_eq!(
+        (
+            record.usage.requests,
+            record.usage.tokens_in,
+            record.usage.tokens_out
+        ),
+        (1, 10, 5)
+    );
+    assert_eq!(
+        (record.source, record.outcome),
+        (Source::Body, Outcome::Complete)
+    );
+}
+
+/// T05 §4.8.3: each scope that applies refuses once its budget is used up,
+/// saying which, by how much, and when it resets.
+#[tokio::test]
+async fn a_used_up_budget_is_refused_with_its_scope() {
+    let day = new_years_eve().date_naive();
+    let used = Usage {
+        requests: 3,
+        tokens_out: 900,
+        ..Usage::default()
+    };
+    let cases = [
+        (
+            Budgets {
+                daily: requests(3),
+                ..Budgets::default()
+            },
+            LedgerKey::Day(day),
+            "day",
+            "2026-12-31",
+            "requests",
+            "2027-01-01T00:00:00Z",
+        ),
+        (
+            Budgets {
+                monthly: Budget {
+                    tokens_out: Some(900),
+                    ..Budget::default()
+                },
+                ..Budgets::default()
+            },
+            LedgerKey::Month {
+                year: 2026,
+                month: 12,
+            },
+            "month",
+            "2026-12",
+            "tokens_out",
+            "2027-01-01T00:00:00Z",
+        ),
+        (
+            Budgets {
+                unattributed_daily: requests(3),
+                ..Budgets::default()
+            },
+            LedgerKey::UnattributedDay(day),
+            "unattributed_day",
+            "2026-12-31",
+            "requests",
+            "2027-01-01T00:00:00Z",
+        ),
+    ];
+    let models = models(ROUTES, None);
+    for (budgets, key, scope, key_text, dimension, resets_at) in cases {
+        let rig = rig(budgets, &GatewayConfig::default());
+        rig.ledger.seed(key, used.clone());
+        let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+        assert_eq!(answer.status, 429, "{scope}");
+        assert_eq!(answer.body["error"], "budget_exhausted");
+        let details = &answer.body["details"];
+        assert_eq!(details["scope"], scope);
+        assert_eq!(details["key"], key_text);
+        assert_eq!(details["dimension"], dimension);
+        assert_eq!(details["resets_at"], resets_at);
+        assert_eq!(answer.retry_after.as_deref(), Some("30"), "{scope}");
+        assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
+    }
+    // Heartbeat requests also count in their origin's day.
+    let rig = rig(
+        Budgets {
+            origin_daily: [("heartbeat".to_owned(), requests(3))].into(),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    rig.ledger
+        .seed(LedgerKey::OriginDay("heartbeat".to_owned(), day), used);
+    let lisa_answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(
+        lisa_answer.status, 200,
+        "LISA's own requests are not heartbeat's"
+    );
+    let mut beat = chat("claude-a");
+    beat.token = heartbeat(None);
+    let answer = ask(&rig.metering, admitted(&models, &beat)).await;
+    assert_eq!(answer.status, 429);
+    assert_eq!(answer.body["details"]["scope"], "origin_day");
+    assert_eq!(answer.body["details"]["origin"], "heartbeat");
+    assert_eq!(answer.body["details"]["limit"], 3);
+    assert_eq!(answer.body["details"]["used"], 3);
+}
+
+/// A heartbeat run's own budget lives with its token: counted in memory,
+/// no reset, forgotten with the token.
+#[tokio::test]
+async fn a_token_budget_counts_its_own_requests() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let token = heartbeat(Some(requests(1)));
+    let mut beat = chat("claude-a");
+    beat.token = token.clone();
+    let first = ask(&rig.metering, admitted(&models, &beat)).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(rig.ledger.records()[0].origin, Some("heartbeat"));
+    let second = ask(&rig.metering, admitted(&models, &beat)).await;
+    assert_eq!(second.status, 429);
+    assert_eq!(second.body["details"]["scope"], "token");
+    assert_eq!(second.body["details"]["key"], token.id.to_string());
+    assert_eq!(second.body["details"].get("resets_at"), None);
+    assert_eq!(second.retry_after, None);
+    // Another token is not affected.
+    let mut other = chat("claude-a");
+    other.token = heartbeat(Some(requests(1)));
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &other)).await.status,
+        200
+    );
+    rig.metering.forget_token(token.id);
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &beat)).await.status,
+        200
+    );
+}
+
+/// Adversarial (T05 §4.8.3): concurrent requests cannot exceed a request
+/// budget, and a finished request counts until the ledger has it, so no
+/// window lets one more through.
+#[tokio::test]
+async fn requests_in_flight_count_until_the_ledger_has_them() {
+    let rig = Arc::new(rig(
+        Budgets {
+            daily: requests(2),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    ));
+    let models = models(ROUTES, None);
+    let hold = Arc::new(Notify::new());
+    rig.upstream.play(Script {
+        hold: Some(Arc::clone(&hold)),
+        ..answer()
+    });
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let rig = Arc::clone(&rig);
+        let admitted = admitted(&models, &chat("claude-a"));
+        waiting.push(tokio::spawn(async move {
+            ask(&rig.metering, admitted).await.status
+        }));
+    }
+    while rig.upstream.calls.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    rig.upstream.play(answer());
+    let third = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(third.status, 429, "two in flight use up a budget of two");
+    assert_eq!(third.body["details"]["used"], 2);
+    // The two finish, but the ledger is slow: they still count.
+    let gate = Arc::new(Notify::new());
+    *rig.ledger.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    hold.notify_waiters();
+    for task in waiting {
+        assert_eq!(task.await.unwrap(), 200);
+    }
+    assert_eq!(rig.ledger.records().len(), 0);
+    let fourth = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(fourth.status, 429, "settled but not yet in the ledger");
+    gate.notify_waiters();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.ledger.records().len(), 2);
+    let fifth = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(fifth.status, 429, "now counted by the ledger");
+    assert_eq!(fifth.body["details"]["used"], 2);
+}
+
+/// What was never sent is never charged, and gives its place back.
+#[tokio::test]
+async fn an_unsent_request_charges_nothing() {
+    let rig = rig(
+        Budgets {
+            daily: requests(1),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    let models = models(ROUTES, None);
+    rig.upstream.play(Script {
+        outcome: Outcome::NotSent,
+        ..answer()
+    });
+    ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(rig.ledger.records().len(), 0);
+    rig.upstream.play(answer());
+    let next = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(next.status, 200);
+    assert_eq!(rig.ledger.records().len(), 1);
+}
+
+#[tokio::test]
+async fn an_error_status_charges_the_request_only() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    rig.upstream.play(Script {
+        status: 429,
+        body: r#"{"error":{}}"#,
+        ..answer()
+    });
+    ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    let record = rig.ledger.records().pop().unwrap();
+    assert_eq!(
+        (
+            record.usage.requests,
+            record.usage.tokens_in,
+            record.usage.tokens_out,
+            record.source
+        ),
+        (1, 0, 0, Source::ErrorStatus)
+    );
+}
+
+/// T05 §4.6.4: auxiliary requests go through G11 but no budget counts
+/// them, so a used-up budget does not stop them and they charge nothing.
+#[tokio::test]
+async fn auxiliary_requests_are_not_budgeted() {
+    let rig = rig(
+        Budgets {
+            daily: requests(0),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    let models = models(ROUTES, None);
+    let count = Ask {
+        path: "/anthropic/v1/messages/count_tokens",
+        ..chat("claude-a")
+    };
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &count)).await.status,
+        200
+    );
+    assert_eq!(rig.ledger.records().len(), 0);
+    let off_route = Ask {
+        path: "/anthropic/v1/messages/count_tokens",
+        ..chat("claude-other")
+    };
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &off_route))
+            .await
+            .status,
+        403
+    );
+}
+
+/// T05 §4.8.3: under a cost budget, a model without a price would spend
+/// it uncounted, so it is refused unless the registry allows that.
+#[tokio::test]
+async fn unpriced_models_are_refused_under_a_cost_budget() {
+    let budgets = Budgets {
+        monthly: Budget {
+            cost_usd_micros: Some(1_000_000),
+            ..Budget::default()
+        },
+        ..Budgets::default()
+    };
+    let rig = rig(budgets, &GatewayConfig::default());
+    let unpriced = models(ROUTES, None);
+    let answer = ask(&rig.metering, admitted(&unpriced, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 429);
+    assert_eq!(answer.body["details"]["reason"], "unpriced_model");
+    assert_eq!(answer.body["details"]["scope"], "month");
+    let price = "[[price]]\nprovider = \"anthropic\"\nmodels = [\"claude-*\"]\n\
+                 input_usd_micros_per_mtok = 3000000\noutput_usd_micros_per_mtok = 15000000\n";
+    let priced = models(
+        ROUTES,
+        Some(&format!("schema = 1\n[pricing]\nenabled = true\n{price}")),
+    );
+    assert_eq!(
+        ask(&rig.metering, admitted(&priced, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+    // 10 × 3 + 5 × 15 = 105 µ$.
+    assert_eq!(rig.ledger.records()[0].usage.cost_usd_micros, 105);
+    // A price table that is switched off prices nothing.
+    let disabled = models(ROUTES, Some(&format!("schema = 1\n{price}")));
+    assert_eq!(
+        ask(&rig.metering, admitted(&disabled, &chat("claude-a")))
+            .await
+            .status,
+        429
+    );
+    let allowed = models(
+        ROUTES,
+        Some("schema = 1\n[pricing]\nunpriced = \"allow\"\n"),
+    );
+    assert_eq!(
+        ask(&rig.metering, admitted(&allowed, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+}
+
+/// G11 without a session: the routes' whitelist (routes ∪ fallback ∪
+/// allow) and the provider's own.
+#[tokio::test]
+async fn models_outside_the_routes_are_refused() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let none = models("", None);
+    let answer = ask(&rig.metering, admitted(&none, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 403);
+    assert_eq!(answer.body["details"]["reason"], "no_routes");
+    let routed = models(ROUTES, None);
+    let answer = ask(&rig.metering, admitted(&routed, &chat("claude-b"))).await;
+    assert_eq!(answer.status, 403);
+    assert_eq!(answer.body["details"]["reason"], "model_not_routed");
+    let allowed = models(
+        &format!("{ROUTES}[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-b*\"]\n"),
+        None,
+    );
+    assert_eq!(
+        ask(&rig.metering, admitted(&allowed, &chat("claude-b-1")))
+            .await
+            .status,
+        200
+    );
+    let fallback = models(
+        &format!(
+            "{ROUTES}[fallback]\nstrong = [{{ provider = \"anthropic\", model = \"claude-c\" }}]\n"
+        ),
+        None,
+    );
+    assert_eq!(
+        ask(&rig.metering, admitted(&fallback, &chat("claude-c")))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+/// Adversarial (T05 §4.7): a session header is refused, never treated as
+/// "no session", until T05-16 can check it.
+#[tokio::test]
+async fn a_session_header_is_refused_not_ignored() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let ask_with = Ask {
+        headers: &[("x-andromeda-session", "ses_00000000000000000000000000")],
+        ..chat("claude-a")
+    };
+    let answer = ask(&rig.metering, admitted(&models, &ask_with)).await;
+    assert_eq!(answer.status, 403);
+    assert_eq!(answer.body["details"]["reason"], "session_invalid");
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+/// G13: past the upstream concurrency a request waits for the queue time,
+/// then is told the gateway is busy; a finished request frees its permit.
+#[tokio::test]
+async fn upstream_permits_queue_then_refuse() {
+    let config = GatewayConfig {
+        max_upstream_concurrency: 1,
+        queue_timeout_seconds: 1,
+        ..GatewayConfig::default()
+    };
+    let rig = Arc::new(rig(Budgets::default(), &config));
+    let models = models(ROUTES, None);
+    let hold = Arc::new(Notify::new());
+    rig.upstream.play(Script {
+        hold: Some(Arc::clone(&hold)),
+        ..answer()
+    });
+    let first = {
+        let rig = Arc::clone(&rig);
+        let admitted = admitted(&models, &chat("claude-a"));
+        tokio::spawn(async move { ask(&rig.metering, admitted).await.status })
+    };
+    while rig.upstream.calls.load(Ordering::SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    rig.upstream.play(answer());
+    let busy = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(busy.status, 503);
+    assert_eq!(busy.body["error"], "gateway_busy");
+    hold.notify_waiters();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+}
+
+/// T05 §4.8.4: a ledger that fails closes the gateway; it does not go on
+/// serving unrecorded requests.
+#[tokio::test]
+async fn a_failed_ledger_closes_the_gateway() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    rig.ledger.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+    assert!(rig.metering.ledger_failed());
+    let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 500);
+    assert_eq!(answer.body["details"]["reason"], "ledger_unavailable");
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 1);
+}

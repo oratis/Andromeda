@@ -691,7 +691,9 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
 响应体是对上游帧的直通流：每帧先交给 `UsageTap::observe(&[u8])`（§4.8.1），再立即写给 LISA，不聚合、不重排。
 背压沿用 hyper 的自然背压，网关在途只保留一帧。LISA 断开 → 上游连接随之丢弃，按已观察到的用量记账，`outcome = client_aborted`。
 
-现状（T05-8，[`upstream/`](../../../crates/andromeda-gateway/src/upstream/mod.rs)）：`Upstream` 是 T05-7 监听器的 `Forward`（G14、G15）；G10–G13 由 T05-10 包在它外面。
+现状（T05-8，[`upstream/`](../../../crates/andromeda-gateway/src/upstream/mod.rs)）：`Upstream` 实现 G14、G15。
+T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G10–G13、G16，§4.8.4 现状），经 `TappedForward::forward_tapped` 交给它一个自己的用量旁路；
+不经计量直接把 `Upstream` 当 `Forward` 用的只有测试。
 - **信任根**：部署配置给了 `ca_bundle` 就只读它；否则按顺序读平台 PEM 文件 `/etc/ssl/certs/ca-certificates.crt`（Debian/Ubuntu）、`/etc/pki/tls/certs/ca-bundle.crt`、
   `/etc/ssl/cert.pem`、`/usr/local/share/certs/ca-root-nss.crt`，取第一个能读出证书的。`rustls-native-certs` 在 Linux 与 FreeBSD 上读的就是这些文件，所以不引入它与它的平台依赖。
   读不到时网关照常启动，`https` 服务商回 502（`reason = "no_ca_roots"`），`Roots.problem` 给 `doctor`。TLS 1.2/1.3、`ring`、ALPN `http/1.1`、SNI 为注册表里的主机名；
@@ -871,6 +873,33 @@ pub trait UsageLedger: Send + Sync {
 **T03 的实现（T03-9，见 T03 §4.5 现状）**：`record_model` 对应 `UsageStore::record(charge, at)`，是 async（经存储写者，`Batched` 落盘，内存立即生效且写失败不撤回）；
 `totals(&[LedgerKey])` 同名同义；`query` 的按小时桶（来源类型 × 服务商 × 模型 × 来源）由 `UsageStore::day(d).hours` 提供，折叠后仍保留在 `aggregates.json` 里。
 `TokenDetail` 与 `Outcome` 不进账本，写进 `model.request` 审计事件。A 模式下 T03 另有“先预留、后结算”的路径（`reserve_if` 与 `UsageTicket`），会话预算据此不少计。
+
+**现状（T05-10，[`meter/`](../../../crates/andromeda-gateway/src/meter/mod.rs)）**：`Metering` 是监听器的 `Forward`，负责 G10–G13 与 G16；G14、G15 交给它包着的 `TappedForward`（即 `Upstream`）。
+它给每个请求一个自己的 `UsageTap`（T05-9），响应结束时依次：放回上游许可，把 token 用量记到令牌自己的预算上，写账本，等账本收下后才把这个请求移出在途计数。
+这样一个请求在任何时刻都至少在一处被计入，不会出现两处都不算的窗口（对抗测试 `requests_in_flight_count_until_the_ledger_has_them`）。
+与上文的出入：
+
+- **接口**：
+  - `UsageLedger::record_model` 返回 future，因为 T03 的 `UsageStore::record` 是 async。约定是 future 完成时这条记录已经计入 `totals`。
+  - `LedgerKey` 在网关这边另有一份同形的定义，`andromedad` 的适配器一对一映射到 T03 的 `LedgerKey`：网关不依赖 `andromeda-runtime`。
+  - `query` 归 T05-13。
+  - `ModelUsageRecord` 的字段：
+    - 没有 `charges`，那是 A 模式的；
+    - `model` 是 `Option`（列模型之类的请求没有模型）；
+    - 多一个 `origin`：心跳令牌的请求是 `"heartbeat"`，供 T03 的 `OriginDay`；
+    - 明细直接用 T05-9 的 `tokens` 与 `source`；
+    - `outcome` 用 T05-8 的 `Outcome`。`Stopped` 随紧急停止对接一起加（T05-11）。
+- **账本失败**：写账本失败后，`Metering` 一直拒绝新请求（500 `internal_error`，`details.reason = "ledger_unavailable"`），直到 `andromedad` 重启；不会自己恢复。
+- **不记账的请求**：辅助请求、没发出的请求（`Outcome::NotSent`）不写账本。辅助请求也不进预检：用完的预算不拦它们（§4.6.4）。
+- **令牌预算**：用量只在 `Metering` 的内存里，令牌吊销时由 `andromedad` 调 `forget_token` 清掉；超出时的 `details.key` 是令牌记录的 ID（不是令牌本身）。
+- **G12 的细节**：
+  - 一个请求适用的所有作用域都计入在途数，包括当时不限额的作用域，这样代际重载加上限额后，在途请求照样被算上。
+  - 检查与计入在同一把锁下完成，所以并发请求不会一起越过 `requests` 上限（对抗测试同上）。
+  - 拒绝时带 `details.{scope, key, dimension, limit, used}`。按时间窗的作用域另带 `resets_at` 与 `retry-after`；令牌预算两者都不带。
+  - 设有 `cost_usd_micros` 上限，而价格表关闭（`[pricing] enabled = false`）或没有这个模型的价格行时，`unpriced = "deny"` 照样拒绝，因为金额无从计算。
+- **G13**：先取服务商的许可，再取全局许可，合计等待不超过 `queue_timeout_seconds`，超时回 503 `gateway_busy`。服务商在上限时，等待中的请求不占全局许可。
+- **A 模式（会话归属）与 `evaluate_model_call` 移到 T05-16**：只有读 `X-Andromeda-Session` 才会有带会话的请求。在那之前，带这个头的请求一律 403 `forbidden`（`session_invalid`），不当作未归属处理（对抗测试 `a_session_header_is_refused_not_ignored`）。
+- **审计在 T05-10 的第二个 PR**：`model.request`、未认证请求的 60 秒聚合、`budget.exceeded` 去重、G6–G9 被拒的已认证请求都在那里。这个 PR 不写审计。
 
 ### 4.9 网关生成的错误
 
@@ -1133,13 +1162,13 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto`；按请求行把 `CONNECT`/绝对 URI 交给 T06 出网代理的分派钩子（§4.6.1） | T05-5、T05-6、T06-11 | M1 | 4 人日 |
 | T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
 | T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
-| T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重；监听器的审计接收端（未认证请求的 60 秒聚合记录、G6–G9 被拒的已认证请求的 `model.request`，§4.6.3 现状） | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
+| T05-10 | 归属（B 模式）、预检与在途计数、上游并发许可、`UsageLedger` 接入；`model.request` 审计、`budget.exceeded` 去重、监听器的审计接收端（未认证请求的 60 秒聚合记录、G6–G9 被拒的已认证请求的 `model.request`，§4.6.3 现状）。分两个 PR，计量在前、审计在后（§4.8.4 现状）；`evaluate_model_call` 接入移到 T05-16 | T05-9、T03 账本 | M1 | 3 人日 |
 | T05-11 | 服务商形状的错误、紧急停止对接、上游鉴权错误体替换 | T05-8、T04-8 | M1 | 1.5 人日 |
 | T05-12 | 探测端点、`last_probe`、`model.route` 验证钩子 | T05-8 | M1 | 1.5 人日 |
 | T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |
 | T05-14 | 代际重载、`lisa_env` 摘要、`models_direction` | T05-5、T08-9 | M2 | 2 人日 |
 | T05-15 | 模拟上游、契约测试（G-D1）、金丝雀（G-D2）、新增服务商（G-D3）、对抗与基准、体积实测 | T05-1 至 T05-13、T11 启动规格 | M1 | 5 人日 |
-| T05-16 | A 模式：`X-Andromeda-Session`、`require_session` | T05-10、T11 的 L8 | M2 | 1.5 人日 |
+| T05-16 | A 模式：`X-Andromeda-Session`、`SessionLookup`、`evaluate_model_call` 接入（从 T05-10 移来）、`require_session` | T05-10、T02-6、T11 的 L8 | M2 | 1.5 人日 |
 | T05-17 | `host` 后端 | T04-14、T14 | M3 | 2 人日 |
 | T05-18 | `android_keystore` 后端 | T16 | M4 | 2 人日 |
 

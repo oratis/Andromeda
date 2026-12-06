@@ -13,9 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use andromeda_core::{Principal, SecretName};
+use andromeda_gateway::meter::{
+    Budgets, LedgerFuture, LedgerKey, Metering, ModelUsageRecord, UsageLedger,
+};
 use andromeda_gateway::proxy::{Forward, Gateway, GatewayParts, PeerUid};
 use andromeda_gateway::registry::compile_models;
-use andromeda_gateway::upstream::{Client, Outcome, Resolve, Roots, Tap, TapFactory, Upstream};
+use andromeda_gateway::upstream::{
+    Client, Outcome, Resolve, Roots, Tap, TapFactory, TappedForward, Upstream,
+};
 use andromeda_gateway::usage::{Metered, Source, UsageTap};
 use andromeda_gateway::{
     FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
@@ -163,6 +168,28 @@ async fn start_with(
     config: GatewayConfig,
     taps: Option<Arc<TapFactory>>,
 ) -> Harness {
+    start_inner(network, roots, config, taps, None).await
+}
+
+/// Routes for the metered gateway: the smoke model, and the other mock
+/// models by an allow entry.
+const METERED_ROUTES: &str = "schema = 1
+[routes]
+chat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }
+";
+
+/// The gateway with `Metering` around `Upstream` and `ledger`.
+async fn start_metered(ledger: Arc<dyn UsageLedger>) -> Harness {
+    start_inner("local", None, GatewayConfig::default(), None, Some(ledger)).await
+}
+
+async fn start_inner(
+    network: &str,
+    roots: Option<Roots>,
+    config: GatewayConfig,
+    taps: Option<Arc<TapFactory>>,
+    ledger: Option<Arc<dyn UsageLedger>>,
+) -> Harness {
     let dir = tempfile::TempDir::new().unwrap();
     let pki = tls::generate(HOSTS).unwrap();
     let ca = dir.path().join("ca.pem");
@@ -213,7 +240,7 @@ async fn start_with(
     let models = compile_models(
         &registry(mock_port, network, fakes),
         None,
-        None,
+        ledger.is_some().then_some(METERED_ROUTES),
         &SecretIndex::default(),
     )
     .unwrap()
@@ -231,13 +258,22 @@ async fn start_with(
     }
     let forward = Arc::new(forward);
     let models = Arc::new(models);
+    let outer: Arc<dyn Forward> = match ledger {
+        Some(ledger) => Arc::new(Metering::new(
+            Arc::clone(&forward) as Arc<dyn TappedForward>,
+            ledger,
+            Budgets::default(),
+            &config,
+        )),
+        None => Arc::clone(&forward) as Arc<dyn Forward>,
+    };
     let gateway = Gateway::new(GatewayParts {
         config,
         models: Arc::clone(&models),
         tokens: Arc::new(tokens),
         secrets,
         peer: Some(Arc::new(FixedPeer)),
-        forward: Arc::clone(&forward) as Arc<dyn Forward>,
+        forward: outer,
         handoff: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -875,6 +911,7 @@ async fn the_forwarder_refuses_a_disabled_provider() {
     let admitted = andromeda_gateway::proxy::Admitted {
         target,
         provider,
+        models: Arc::clone(&harness.models),
         prepared: Prepared {
             provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
             family: andromeda_gateway::registry::Family::Anthropic,
@@ -1000,4 +1037,81 @@ async fn usage_is_read_from_every_family_streamed_and_whole() {
             "{path} {source:?}"
         );
     }
+}
+
+/// The ledger of the metered gateway: keeps its records.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<ModelUsageRecord>>);
+
+impl UsageLedger for Kept {
+    fn record_model(&self, record: ModelUsageRecord) -> LedgerFuture<'_> {
+        self.0.lock().unwrap().push(record);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn totals(&self, keys: &[LedgerKey]) -> Vec<andromeda_core::Usage> {
+        vec![andromeda_core::Usage::default(); keys.len()]
+    }
+}
+
+/// T05-10 end to end: the metering layer around the real forwarder records
+/// what the provider reported under the id the client saw, and refuses a
+/// model outside the routes before anything is sent.
+#[tokio::test]
+async fn the_metered_gateway_records_what_the_provider_reported() {
+    let ledger = Arc::new(Kept::default());
+    let harness = start_metered(Arc::clone(&ledger) as Arc<dyn UsageLedger>).await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    for stream in [false, true] {
+        let reply = send(
+            harness.address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-smoke", stream),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let id = reply
+            .head
+            .lines()
+            .find_map(|line| line.strip_prefix("x-andromeda-request-id: "))
+            .unwrap()
+            .to_owned();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let record = ledger.0.lock().unwrap().pop().expect("a record");
+        assert_eq!(record.request_id.to_string(), id);
+        assert_eq!(record.model.as_deref(), Some("claude-mock-smoke"));
+        assert_eq!(
+            (
+                record.usage.requests,
+                record.usage.tokens_in,
+                record.usage.tokens_out
+            ),
+            (1, 5, 1)
+        );
+        assert_eq!(
+            record.source,
+            if stream { Source::Stream } else { Source::Body }
+        );
+    }
+    let before = harness.mock.requests().len();
+    let reply = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-other", false),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    assert_eq!(json(&reply.body)["details"]["reason"], "model_not_routed");
+    assert_eq!(
+        harness.mock.requests().len(),
+        before,
+        "nothing reached the provider"
+    );
+    assert_eq!(ledger.0.lock().unwrap().len(), 0);
 }

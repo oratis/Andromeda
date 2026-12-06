@@ -12,6 +12,11 @@ pub struct Refusal {
     pub message: String,
     /// `details.reason`, when the code alone does not say what to fix.
     pub reason: Option<&'static str>,
+    /// More `details` members (a budget's scope, limit and use, §4.8.3).
+    pub details: Option<serde_json::Map<String, Value>>,
+    /// Seconds until a retry can succeed (`retry-after`), for a budget
+    /// that resets.
+    pub retry_after: Option<u64>,
 }
 
 impl Refusal {
@@ -22,6 +27,8 @@ impl Refusal {
             code,
             message: message.into(),
             reason: None,
+            details: None,
+            retry_after: None,
         }
     }
 
@@ -43,12 +50,28 @@ impl Refusal {
         Self::new(401, "principal_unknown", message)
     }
 
-    /// `{"error":…,"message":…[,"details":{"reason":…}]}`.
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Map<String, Value>) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    #[must_use]
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
+    }
+
+    /// `{"error":…,"message":…[,"details":{"reason":…,…}]}`.
     #[must_use]
     pub fn body(&self) -> Value {
         let mut body = json!({"error": self.code, "message": self.message});
+        let mut details = self.details.clone().unwrap_or_default();
         if let Some(reason) = self.reason {
-            body["details"] = json!({"reason": reason});
+            details.insert("reason".to_owned(), json!(reason));
+        }
+        if !details.is_empty() {
+            body["details"] = Value::Object(details);
         }
         body
     }

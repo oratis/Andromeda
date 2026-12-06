@@ -1,0 +1,421 @@
+//! G10–G13 and G16 (T05 §4.6.3, §4.7, §4.8; T05-10): attribution, model
+//! admission, the budget precheck with in-flight counts, upstream permits,
+//! and the ledger.
+//!
+//! [`Metering`] is the listener's [`Forward`]. It runs G10–G13, hands the
+//! request to the [`TappedForward`] it wraps (G14, G15, [`Upstream`] outside
+//! tests) with a [`UsageTap`] of its own, and when the response ends gives
+//! back the upstream permits, records the usage in the [`UsageLedger`]
+//! (G16) and, once the ledger has it, the request's in-flight count.
+//!
+//! Only requests without a session (mode B, §4.7) exist until T05-16
+//! reads `X-Andromeda-Session`: a request that carries one is refused
+//! rather than counted as unattributed, which a wrong header must never
+//! achieve (§4.7).
+//!
+//! [`Upstream`]: crate::upstream::Upstream
+
+mod budget;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use andromeda_core::{ProviderId, Usage};
+use chrono::{DateTime, Utc};
+use http::{HeaderValue, Response};
+use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+use crate::config::GatewayConfig;
+use crate::proxy::route::RouteKind;
+use crate::proxy::{Admitted, Forward, GatewayBody, Refusal, refusal_response};
+use crate::registry::{Provider, Unpriced};
+use crate::token::TokenLabel;
+use crate::upstream::{MakeTap, Outcome, Tap, TappedForward};
+use crate::usage::{Metered, Source, Tokens, UsageTap};
+
+pub use budget::{Budgets, LedgerKey};
+use budget::{Counts, InFlight};
+
+/// Mode A's header (§4.7); T05-16 reads it.
+pub const SESSION_HEADER: &str = "x-andromeda-session";
+
+/// Whom a request is counted for (§4.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Attribution {
+    /// Mode B: no session; the token's label tells which process sent it.
+    Unattributed { label: TokenLabel },
+}
+
+/// One model request for the ledger (§4.8.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelUsageRecord {
+    /// When the response ended: the hour, day and month it counts in.
+    pub at: DateTime<Utc>,
+    /// The `x-andromeda-request-id` the client saw.
+    pub request_id: Uuid,
+    pub provider: ProviderId,
+    /// The model the upstream saw; `None` for a request without one.
+    pub model: Option<String>,
+    pub attribution: Attribution,
+    /// F05's origin where the gateway knows it: `heartbeat` for a heartbeat
+    /// token's requests.
+    pub origin: Option<&'static str>,
+    pub usage: Usage,
+    /// The four token classes and where they came from, for the audit.
+    pub tokens: Tokens,
+    pub source: Source,
+    pub outcome: Outcome,
+}
+
+/// The ledger could not take a record.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct LedgerError(pub String);
+
+/// What [`UsageLedger::record_model`] returns.
+pub type LedgerFuture<'a> = Pin<Box<dyn Future<Output = Result<(), LedgerError>> + Send + 'a>>;
+
+/// The ledger (§4.8.4), implemented by `andromedad` over T03's
+/// `UsageStore`.
+pub trait UsageLedger: Send + Sync + 'static {
+    /// Records one request. The record must count in [`Self::totals`] by
+    /// the time the future resolves (T03 counts it in memory before it
+    /// writes it); an error means it may not be written.
+    fn record_model(&self, record: ModelUsageRecord) -> LedgerFuture<'_>;
+
+    /// The use so far under each key, from memory: G12's hot path.
+    fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
+}
+
+/// The current time; tests replace it to cross a day or a month.
+pub type Clock = dyn Fn() -> DateTime<Utc> + Send + Sync;
+
+/// G10–G13 and G16 around the upstream side.
+pub struct Metering {
+    inner: Arc<dyn TappedForward>,
+    ledger: Arc<dyn UsageLedger>,
+    budgets: RwLock<Arc<Budgets>>,
+    counts: Arc<Mutex<Counts>>,
+    /// Set when the ledger fails a record: from then on new requests are
+    /// refused (§4.8.4, "rather unavailable than unaudited").
+    ledger_failed: Arc<AtomicBool>,
+    queue: Duration,
+    global: Arc<Semaphore>,
+    providers: Mutex<HashMap<ProviderId, (u32, Arc<Semaphore>)>>,
+    clock: Arc<Clock>,
+}
+
+/// What G10–G13 hand to G16.
+struct Charge {
+    attribution: Attribution,
+    origin: Option<&'static str>,
+    /// `None` for an auxiliary request, which no budget counts (§4.6.4).
+    in_flight: Option<InFlight>,
+    /// The provider's and the global upstream permit (G13).
+    permits: [OwnedSemaphorePermit; 2],
+}
+
+impl Metering {
+    #[must_use]
+    pub fn new(
+        inner: Arc<dyn TappedForward>,
+        ledger: Arc<dyn UsageLedger>,
+        budgets: Budgets,
+        config: &GatewayConfig,
+    ) -> Self {
+        Self {
+            inner,
+            ledger,
+            budgets: RwLock::new(Arc::new(budgets)),
+            counts: Arc::default(),
+            ledger_failed: Arc::default(),
+            queue: Duration::from_secs(config.queue_timeout_seconds),
+            global: Arc::new(Semaphore::new(config.max_upstream_concurrency as usize)),
+            providers: Mutex::default(),
+            clock: Arc::new(Utc::now),
+        }
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Installs the budgets of a new generation; requests already admitted
+    /// keep their in-flight counts.
+    pub fn set_budgets(&self, budgets: Budgets) {
+        *self.budgets.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(budgets);
+    }
+
+    /// Drops what a revoked token used of its own budget (`andromedad`
+    /// calls it when a heartbeat run's token is revoked).
+    pub fn forget_token(&self, id: Uuid) {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forget_token(id);
+    }
+
+    /// Whether a ledger failure has closed the gateway.
+    #[must_use]
+    pub fn ledger_failed(&self) -> bool {
+        self.ledger_failed.load(Ordering::SeqCst)
+    }
+
+    async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
+        let request_id = Uuid::new_v4();
+        match self.admit(&admitted).await {
+            Ok(charge) => self.send(admitted, request_id, charge).await,
+            Err(refusal) => {
+                let mut response = refusal_response(&refusal);
+                if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
+                    response
+                        .headers_mut()
+                        .insert("x-andromeda-request-id", value);
+                }
+                response
+            }
+        }
+    }
+
+    /// G10–G13.
+    async fn admit(&self, admitted: &Admitted) -> Result<Charge, Refusal> {
+        if self.ledger_failed() {
+            return Err(Refusal::new(
+                500,
+                "internal_error",
+                "the usage ledger failed; the gateway takes no requests until andromedad restarts",
+            )
+            .with_reason("ledger_unavailable"));
+        }
+        let attribution = attribute(admitted)?;
+        admit_model(admitted)?;
+        let origin = budget::origin_of(&admitted.token);
+        let in_flight = if admitted.target.kind == RouteKind::Auxiliary {
+            None
+        } else {
+            Some(self.precheck(admitted, attribution)?)
+        };
+        let permits = self.permits(&admitted.provider).await?;
+        Ok(Charge {
+            attribution,
+            origin,
+            in_flight,
+            permits,
+        })
+    }
+
+    /// G12.
+    fn precheck(&self, admitted: &Admitted, attribution: Attribution) -> Result<InFlight, Refusal> {
+        let now = (self.clock)();
+        let budgets = Arc::clone(&self.budgets.read().unwrap_or_else(PoisonError::into_inner));
+        let scopes = budget::scopes(&budgets, attribution, &admitted.token, now);
+        let pricing = admitted.models.providers().pricing();
+        let model = admitted.prepared.model.as_deref();
+        let priced = pricing.enabled
+            && model.is_some_and(|model| pricing.price_for(&admitted.provider.id, model).is_some());
+        if !priced
+            && pricing.unpriced == Unpriced::Deny
+            && let Some(scope) = budget::cost_limited(&scopes)
+        {
+            return Err(budget::unpriced(
+                scope,
+                admitted.provider.id.as_str(),
+                model,
+            ));
+        }
+        budget::precheck(&self.counts, self.ledger.as_ref(), &scopes, now)
+    }
+
+    /// G13: the provider's permit, then the global one, within the queue
+    /// time. In that order, a provider at its limit holds no global permit
+    /// while it waits.
+    async fn permits(&self, provider: &Provider) -> Result<[OwnedSemaphorePermit; 2], Refusal> {
+        let own = self.provider_permits(provider);
+        let global = Arc::clone(&self.global);
+        let wait = async move {
+            let own = own.acquire_owned().await.ok()?;
+            let global = global.acquire_owned().await.ok()?;
+            Some([own, global])
+        };
+        match tokio::time::timeout(self.queue, wait).await {
+            Ok(Some(permits)) => Ok(permits),
+            _ => Err(Refusal::new(
+                503,
+                "gateway_busy",
+                format!(
+                    "too many requests to {} are in flight; try again",
+                    provider.id
+                ),
+            )),
+        }
+    }
+
+    /// The provider's semaphore; a new limit (a new generation) gets a new
+    /// one, and requests holding the old one finish on it.
+    fn provider_permits(&self, provider: &Provider) -> Arc<Semaphore> {
+        let limit = provider.limits.max_concurrency;
+        let mut providers = self
+            .providers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match providers.get(&provider.id) {
+            Some((current, semaphore)) if *current == limit => Arc::clone(semaphore),
+            _ => {
+                let semaphore = Arc::new(Semaphore::new(limit as usize));
+                providers.insert(provider.id.clone(), (limit, Arc::clone(&semaphore)));
+                semaphore
+            }
+        }
+    }
+
+    /// G14–G16.
+    async fn send(
+        &self,
+        admitted: Admitted,
+        request_id: Uuid,
+        charge: Charge,
+    ) -> Response<GatewayBody> {
+        let models = Arc::clone(&admitted.models);
+        let settle = Settle {
+            request_id,
+            provider: admitted.provider.id.clone(),
+            model: admitted.prepared.model.clone(),
+            charge,
+            ledger: Arc::clone(&self.ledger),
+            ledger_failed: Arc::clone(&self.ledger_failed),
+            clock: Arc::clone(&self.clock),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let make_tap: MakeTap = Box::new(move |request| {
+            Box::new(UsageTap::for_request(
+                request,
+                models.providers().pricing(),
+                Box::new(move |metered| settle.run(metered)),
+            )) as Box<dyn Tap>
+        });
+        self.inner
+            .forward_tapped(admitted, request_id.to_string(), make_tap)
+            .await
+    }
+}
+
+impl Forward for Metering {
+    fn forward(
+        &self,
+        request: Admitted,
+    ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>> {
+        Box::pin(self.meter(request))
+    }
+}
+
+/// G16 for one request, run by its usage tap when the response ends.
+struct Settle {
+    request_id: Uuid,
+    provider: ProviderId,
+    model: Option<String>,
+    charge: Charge,
+    ledger: Arc<dyn UsageLedger>,
+    ledger_failed: Arc<AtomicBool>,
+    clock: Arc<Clock>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Settle {
+    fn run(self, metered: Metered) {
+        let Charge {
+            attribution,
+            origin,
+            in_flight,
+            permits,
+        } = self.charge;
+        // The upstream is done with: its permits go back at once.
+        drop(permits);
+        // Nothing sent, or auxiliary: nothing to charge (§4.8.3, §4.6.4).
+        let Some(in_flight) = in_flight else { return };
+        if !metered.chargeable() {
+            return;
+        }
+        in_flight.settle_token(&metered.usage);
+        let record = ModelUsageRecord {
+            at: (self.clock)(),
+            request_id: self.request_id,
+            provider: self.provider,
+            model: self.model,
+            attribution,
+            origin,
+            usage: metered.usage,
+            tokens: metered.tokens,
+            source: metered.source,
+            outcome: metered.outcome,
+        };
+        let ledger = self.ledger;
+        let ledger_failed = self.ledger_failed;
+        self.runtime.spawn(async move {
+            if ledger.record_model(record).await.is_err() {
+                ledger_failed.store(true, Ordering::SeqCst);
+            }
+            // Only now does the request leave the in-flight counts: until
+            // the ledger counts it, they do.
+            drop(in_flight);
+        });
+    }
+}
+
+/// G10 (§4.7): mode B. A session header is refused until T05-16 can check
+/// it: falling back to "unattributed" would let a wrong header slip past
+/// the session's budget once there is one.
+fn attribute(admitted: &Admitted) -> Result<Attribution, Refusal> {
+    if admitted.headers.contains_key(SESSION_HEADER) {
+        return Err(Refusal::new(
+            403,
+            "forbidden",
+            "this gateway does not attribute requests to sessions yet; send the request without X-Andromeda-Session",
+        )
+        .with_reason("session_invalid"));
+    }
+    Ok(Attribution::Unattributed {
+        label: admitted.token.label,
+    })
+}
+
+/// G11 without a session (§4.7 mode B): the provider's own whitelist and
+/// the routes' (routes ∪ fallback ∪ allow). A request without a model
+/// (a model list) has nothing to admit.
+fn admit_model(admitted: &Admitted) -> Result<(), Refusal> {
+    let Some(model) = admitted.prepared.model.as_deref() else {
+        return Ok(());
+    };
+    let routes = admitted.models.routes();
+    if routes.is_empty() {
+        return Err(Refusal::new(
+            403,
+            "forbidden",
+            "no model route is configured. Operator: run \"andromeda setup\" to choose a default model.",
+        )
+        .with_reason("no_routes"));
+    }
+    let provider = &admitted.provider;
+    if !provider.allows_model(model) || !routes.admits(&provider.id, model) {
+        return Err(Refusal::new(
+            403,
+            "forbidden",
+            format!(
+                "model \"{model}\" is not allowed for provider \"{}\" by the current routes.",
+                provider.id
+            ),
+        )
+        .with_reason("model_not_routed"));
+    }
+    Ok(())
+}

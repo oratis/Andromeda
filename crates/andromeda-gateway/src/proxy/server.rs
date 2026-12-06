@@ -60,6 +60,9 @@ pub struct Admitted {
     pub target: Target,
     /// The provider as the request's registry generation has it.
     pub provider: Provider,
+    /// That generation (T05-14 may install another while this request is
+    /// in flight): routes and prices for G11 and G16.
+    pub models: Arc<CompiledModels>,
     pub prepared: Prepared,
     pub token: TokenMatch,
     /// The client's headers without the token headers. The upstream request
@@ -380,6 +383,7 @@ impl Gateway {
         }
         Ok(Admitted {
             provider: registered.clone(),
+            models,
             target,
             prepared,
             token,
@@ -481,6 +485,11 @@ pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    if let Some(seconds) = refusal.retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+    }
     response
 }
 
