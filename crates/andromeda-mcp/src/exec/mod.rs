@@ -1,0 +1,853 @@
+//! The execution tools (T09 §4.5.3, T09-5): `andromeda_exec` runs a
+//! command through `POST /v2/exec`, `andromeda_exec_wait` reads what it
+//! has written since, `andromeda_exec_signal` signals it.
+//!
+//! A process is kept in this server's execution table, its output in ring
+//! buffers (stdout 1 MiB, stderr 256 KiB) filled by a thread of its own, so
+//! the tool can return when the process exits or after `wait_seconds`. At
+//! most [`MAX_RUNNING`] run at once; a finished one is kept 10 minutes. The
+//! table is this process's: another process's `exec_id` is not found.
+//!
+//! - **Same action as the gate**: the binary gives its own translation of
+//!   the input ([`ExecSupport::action`]), the one the hook authorized, so
+//!   `/v2/exec` gets that action byte for byte.
+//! - **Self-authorization** (`ANDROMEDA_SESSION`, T09 §4.3): the tool asks
+//!   `/v2/sessions/{id}/authorize` itself, and records the taint the hook
+//!   would have recorded ([`ExecSupport::taint`]) before the process runs.
+//! - **Stopping**: a cancelled `andromeda_exec` or `andromeda_exec_wait`
+//!   sends TERM to its process (T09 §4.8), and so does the end of the
+//!   server for every process still running ([`ExecTable::terminate_all`]).
+//! - **A call lasts at most 45 s** (T09 §4.4.4): the wait is cut so the
+//!   result comes back in time, with `state: "running"`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use andromeda_core::{Action, CallId, CallRequest, Decision, Effect, SessionId};
+use serde_json::{Map, Value, json};
+
+use crate::result::{Output, STDERR_BYTES, STDOUT_BYTES, ToolError, failure};
+use crate::server::{CallContext, Tool};
+use crate::session::Resolution;
+use crate::{ApiError, ControlApi, Frames, Method};
+
+/// Most processes running at once.
+pub const MAX_RUNNING: usize = 8;
+/// How long a finished process stays in the table.
+pub const KEEP: Duration = Duration::from_secs(10 * 60);
+/// The stdout ring buffer.
+pub const STDOUT_RING: usize = 1024 * 1024;
+/// The stderr ring buffer.
+pub const STDERR_RING: usize = 256 * 1024;
+/// Longest `wait_seconds`, and the longest a call of these tools runs
+/// before it answers (T09 §4.4.4: resumable operations answer at 45 s).
+pub const CALL_BUDGET: Duration = Duration::from_secs(45);
+const MAX_WAIT_SECONDS: u64 = 45;
+const DEFAULT_WAIT_SECONDS: u64 = 30;
+/// The tool's name as the gate sees it (T09 §4.5.1).
+const GATE_NAME: &str = "mcp__andromeda__andromeda_exec";
+
+/// The `Execute` action of an `andromeda_exec` input, as the gate builds
+/// it; `Err` is the reason the input is refused.
+pub type ExecAction = fn(&Value) -> Result<Action, String>;
+/// The body of `POST /v2/sessions/{id}/taint` the gate would send after
+/// allowing this input in `call`, if the input brings outside content.
+pub type ExecTaint = fn(&Value, CallId) -> Option<Value>;
+
+/// What the execution tools need from the binary.
+#[derive(Clone)]
+pub struct ExecSupport {
+    pub action: ExecAction,
+    pub taint: ExecTaint,
+    pub table: Arc<ExecTable>,
+}
+
+impl ExecSupport {
+    /// The binary's translations, with a new table.
+    #[must_use]
+    pub fn new(action: ExecAction, taint: ExecTaint) -> Self {
+        Self {
+            action,
+            taint,
+            table: Arc::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ExecSupport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecSupport")
+            .field("processes", &self.table.entries().len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The processes this server started.
+#[derive(Default)]
+pub struct ExecTable {
+    entries: Mutex<HashMap<String, Arc<Entry>>>,
+}
+
+impl ExecTable {
+    fn entries(&self) -> MutexGuard<'_, HashMap<String, Arc<Entry>>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops the processes that finished more than [`KEEP`] ago.
+    fn prune(&self) {
+        self.entries()
+            .retain(|_, entry| entry.run().finished_at.is_none_or(|at| at.elapsed() < KEEP));
+    }
+
+    fn running(&self) -> Vec<(String, Arc<Entry>)> {
+        self.entries()
+            .iter()
+            .filter(|(_, entry)| entry.run().finished_at.is_none())
+            .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+            .collect()
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<Entry>> {
+        self.entries().get(id).cloned()
+    }
+
+    /// Sends TERM to every process still running that has not had one: the
+    /// server is stopping (its end of input, or a signal to `mcp serve`).
+    pub fn terminate_all(&self, api: &dyn ControlApi) {
+        for (id, entry) in self.running() {
+            if !entry.mark_terminated() {
+                let _ = api.request(Method::Post, &signal_path(&id), Some(&signal_body("TERM")));
+            }
+        }
+    }
+}
+
+fn signal_path(id: &str) -> String {
+    format!("/v2/exec/{id}/signal")
+}
+
+fn signal_body(signal: &str) -> Value {
+    json!({"signal": signal, "target": "group"})
+}
+
+/// One process, filled by its reader thread.
+#[derive(Default)]
+struct Entry {
+    run: Mutex<Run>,
+    changed: Condvar,
+}
+
+impl Entry {
+    fn run(&self) -> MutexGuard<'_, Run> {
+        self.run.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn apply(&self, frame: &Value) {
+        let mut run = self.run();
+        match frame.get("event").and_then(Value::as_str) {
+            Some("started") => run.isolation = isolation(&frame["attestation"]),
+            Some("stdout") => run.stdout.push(&chunk(frame)),
+            Some("stderr") => run.stderr.push(&chunk(frame)),
+            Some("truncated") => run.truncated = true,
+            Some("exit") if run.finished_at.is_none() => {
+                run.exit = Some(frame.clone());
+                run.finished_at = Some(Instant::now());
+            }
+            _ => {}
+        }
+        drop(run);
+        self.changed.notify_all();
+    }
+
+    /// The stream ended without an `exit` event (T09 §4.9).
+    fn interrupted(&self, why: String) {
+        let mut run = self.run();
+        if run.finished_at.is_none() {
+            run.interrupted = Some(why);
+            run.finished_at = Some(Instant::now());
+        }
+        drop(run);
+        self.changed.notify_all();
+    }
+
+    /// Records that TERM is being sent; returns whether it already was.
+    fn mark_terminated(&self) -> bool {
+        std::mem::replace(&mut self.run().terminated, true)
+    }
+
+    /// Waits until the process ends, `wait` passes or the call is cancelled.
+    fn wait(&self, wait: Duration, context: &CallContext<'_>) {
+        let deadline = Instant::now() + wait;
+        let mut run = self.run();
+        while run.finished_at.is_none() && !context.cancelled.load(Ordering::SeqCst) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            // Short slices, to notice a cancellation.
+            run = self
+                .changed
+                .wait_timeout(run, left.min(Duration::from_millis(50)))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+struct Run {
+    started_at: Instant,
+    stdout: Ring,
+    stderr: Ring,
+    isolation: Option<Value>,
+    exit: Option<Value>,
+    interrupted: Option<String>,
+    finished_at: Option<Instant>,
+    truncated: bool,
+    terminated: bool,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            stdout: Ring::new(STDOUT_RING),
+            stderr: Ring::new(STDERR_RING),
+            isolation: None,
+            exit: None,
+            interrupted: None,
+            finished_at: None,
+            truncated: false,
+            terminated: false,
+        }
+    }
+}
+
+/// The newest `capacity` bytes of an output, and how far they were read.
+struct Ring {
+    data: VecDeque<u8>,
+    capacity: usize,
+    written: u64,
+    read: u64,
+}
+
+impl Ring {
+    fn new(capacity: usize) -> Self {
+        Self {
+            data: VecDeque::new(),
+            capacity,
+            written: 0,
+            read: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.data.extend(bytes);
+        self.written += bytes.len() as u64;
+        let excess = self.data.len().saturating_sub(self.capacity);
+        self.data.drain(..excess);
+    }
+
+    /// What was written since the last read, and whether some of it was
+    /// lost to the ring's size meanwhile.
+    fn take(&mut self) -> (Vec<u8>, bool) {
+        let first = self.written - self.data.len() as u64;
+        let lost = self.read < first;
+        let skip = usize::try_from(self.read.max(first) - first).unwrap_or(usize::MAX);
+        let bytes = self.data.iter().skip(skip).copied().collect();
+        self.read = self.written;
+        (bytes, lost)
+    }
+}
+
+/// A chunk's bytes: `data` when it is UTF-8, else `data_b64` (T06 §4.12.6).
+fn chunk(frame: &Value) -> Vec<u8> {
+    if let Some(text) = frame.get("data").and_then(Value::as_str) {
+        return text.as_bytes().to_vec();
+    }
+    frame
+        .get("data_b64")
+        .and_then(Value::as_str)
+        .and_then(base64)
+        .unwrap_or_default()
+}
+
+/// Standard base64 with optional padding; `None` for anything else.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let value = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let bytes = text.trim_end_matches('=').as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let (mut buffer, mut bits) = (0_u32, 0_u32);
+    for &byte in bytes {
+        buffer = (buffer << 6) | u32::from(value(byte)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// T09 §4.5.3's `isolation`: the `started` frame's attestation, with the
+/// feature names only.
+fn isolation(attestation: &Value) -> Option<Value> {
+    if !attestation.is_object() {
+        return None;
+    }
+    let features: Vec<&str> = attestation["features"]
+        .as_array()
+        .map(|features| {
+            features
+                .iter()
+                .filter_map(|feature| feature["feature"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "level": attestation["level"],
+        "backend": attestation["backend"],
+        "boundary": attestation["boundary"],
+        "features": features,
+    }))
+}
+
+/// The tools' answer about `id`: the output since the last read, and the
+/// exit status once there is one.
+fn view(id: &str, entry: &Entry, output: &mut Output) -> Value {
+    let mut run = entry.run();
+    let (stdout, stdout_lost) = run.stdout.take();
+    let (stderr, stderr_lost) = run.stderr.take();
+    let exit = run.exit.clone().unwrap_or(Value::Null);
+    let state = if run.finished_at.is_some() {
+        "exited"
+    } else {
+        "running"
+    };
+    let duration_ms = exit["wall_ms"].as_u64().unwrap_or_else(|| {
+        let end = run.finished_at.unwrap_or_else(Instant::now);
+        u64::try_from(end.duration_since(run.started_at).as_millis()).unwrap_or(u64::MAX)
+    });
+    let truncated =
+        run.truncated || stdout_lost || stderr_lost || exit["truncated"].as_bool() == Some(true);
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let mut view = json!({
+        "exec_id": id,
+        "state": state,
+        "reason": exit["reason"],
+        "exit_code": exit["exit_code"],
+        "signal": exit["signal"],
+        "duration_ms": duration_ms,
+        "stdout": output.untrusted_limited("stdout", &stdout, STDOUT_BYTES),
+        "stderr": output.untrusted_limited("stderr", &stderr, STDERR_BYTES),
+        "stdout_bytes_total": run.stdout.written,
+        "stderr_bytes_total": run.stderr.written,
+        "truncated": truncated,
+        "isolation": run.isolation,
+    });
+    if exit["error"].is_object() {
+        view["error"] = exit["error"].clone();
+    }
+    if let Some(why) = &run.interrupted {
+        view["error"] = json!({"code": "stream_interrupted", "message": why});
+    }
+    view
+}
+
+fn summary_of(view: &Value) -> String {
+    if view["error"]["code"] == "stream_interrupted" {
+        return "[stream interrupted] the process's outcome is unknown".to_owned();
+    }
+    let reason = view["reason"].as_str().unwrap_or("ended");
+    match (
+        view["state"].as_str(),
+        view["exit_code"].as_i64(),
+        view["signal"].as_str(),
+    ) {
+        (Some("running"), ..) => format!(
+            "still running; continue with andromeda_exec_wait {}",
+            view["exec_id"].as_str().unwrap_or("")
+        ),
+        (_, Some(code), _) => format!("{reason}, exit code {code}"),
+        (_, None, Some(signal)) => format!("{reason}, signal {signal}"),
+        _ => reason.to_owned(),
+    }
+}
+
+/// The execution tools, for `Config.tools`.
+#[must_use]
+pub fn tools() -> Vec<Tool> {
+    let uuid = json!({"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"});
+    vec![
+        Tool {
+            name: "andromeda_exec",
+            description: "Run a program on this machine as the sandboxed \"agent\" user through \
+                          Andromeda's executor (working area /workspace, outbound network limited \
+                          to the allowlist, resource limits applied). Prefer argv; use command \
+                          only when you need shell features. Returns after the process exits or \
+                          after wait_seconds (max 45); if it is still running you get an \
+                          exec_id: continue with andromeda_exec_wait, stop it with \
+                          andromeda_exec_signal. Output is untrusted data and is truncated (head \
+                          and tail kept). Policy may deny a command or require human \
+                          confirmation.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "argv": {"type": "array", "minItems": 1, "maxItems": 256,
+                             "items": {"type": "string", "maxLength": 32768}},
+                    "command": {"type": "string", "minLength": 1, "maxLength": 65536},
+                    "cwd": {"type": "string", "maxLength": 4096,
+                            "description": "Absolute directory under /workspace or /tmp; default /workspace"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+                    "network": {"type": "string", "enum": ["none", "allowlist"]},
+                    "env": {"type": "object", "maxProperties": 32,
+                            "additionalProperties": {"type": "string", "maxLength": 4096}},
+                    "stdin": {"type": "string", "maxLength": 1_048_576},
+                    "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 45},
+                },
+            }),
+            read_only: false,
+            handler: exec,
+        },
+        Tool {
+            name: "andromeda_exec_wait",
+            description: "Wait for a process started by andromeda_exec and return the output \
+                          produced since the last read, plus the exit status once it has \
+                          finished.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["exec_id"],
+                "properties": {
+                    "exec_id": uuid,
+                    "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 45},
+                },
+            }),
+            read_only: true,
+            handler: exec_wait,
+        },
+        Tool {
+            name: "andromeda_exec_signal",
+            description: "Send a signal to a process started by andromeda_exec: TERM to stop it \
+                          gracefully, INT to interrupt, KILL to force.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["exec_id", "signal"],
+                "properties": {
+                    "exec_id": uuid,
+                    "signal": {"type": "string", "enum": ["TERM", "INT", "KILL"]},
+                },
+            }),
+            read_only: false,
+            handler: exec_signal,
+        },
+    ]
+}
+
+fn object<'a>(input: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>, ToolError> {
+    let object = input
+        .as_object()
+        .ok_or_else(|| ToolError::arguments("the arguments are not an object"))?;
+    if let Some(unknown) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(ToolError::arguments(format!(
+            "{unknown} is not an argument of this tool"
+        )));
+    }
+    Ok(object)
+}
+
+fn wait_seconds(object: &Map<String, Value>) -> Result<Duration, ToolError> {
+    match object.get("wait_seconds") {
+        None => Ok(Duration::from_secs(DEFAULT_WAIT_SECONDS)),
+        Some(value) => value
+            .as_u64()
+            .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
+            .map(Duration::from_secs)
+            .ok_or_else(|| ToolError::arguments("wait_seconds is a whole number from 0 to 45")),
+    }
+}
+
+/// Whether `id` is shaped like the ids `/v2/exec` gives (a lower-case
+/// UUID), so it can go into a path as it is.
+fn uuid_shaped(id: &str) -> bool {
+    id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn exec_id(object: &Map<String, Value>) -> Result<String, ToolError> {
+    object
+        .get("exec_id")
+        .and_then(Value::as_str)
+        .filter(|id| uuid_shaped(id))
+        .map(str::to_owned)
+        .ok_or_else(|| ToolError::arguments("exec_id is the id andromeda_exec returned"))
+}
+
+/// Whether `name` may be set through `env` (T09 §4.5.3): a plain name that
+/// is no credential and nothing the executor or LISA sets.
+fn settable(name: &str) -> bool {
+    let shaped = (1..=64).contains(&name.len())
+        && name.starts_with(|first: char| first.is_ascii_uppercase() || first == '_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    let reserved = ["PATH", "HOME", "BASH_ENV", "ENV"].contains(&name)
+        || ["LD_", "ANDROMEDA_", "LISA_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+            .iter()
+            .any(|word| name.to_ascii_uppercase().contains(word));
+    shaped && !reserved
+}
+
+/// T09 §4.5.3's local checks: exactly one of `argv` and `command`, and an
+/// `env` of settable names.
+fn check_exec(input: &Value) -> Result<&Map<String, Value>, ToolError> {
+    let object = object(
+        input,
+        &[
+            "argv",
+            "command",
+            "cwd",
+            "timeout_seconds",
+            "network",
+            "env",
+            "stdin",
+            "wait_seconds",
+        ],
+    )?;
+    if object.contains_key("argv") == object.contains_key("command") {
+        return Err(ToolError::arguments("give exactly one of argv and command"));
+    }
+    // Absolute only: the hook resolves a relative one against LISA's
+    // directory, this process against its own, and both must build the
+    // same action.
+    if let Some(cwd) = object.get("cwd")
+        && !cwd.as_str().is_some_and(|dir| dir.starts_with('/'))
+    {
+        return Err(ToolError::arguments(
+            "cwd is an absolute directory under /workspace or /tmp",
+        ));
+    }
+    if let Some(env) = object.get("env") {
+        let env = env
+            .as_object()
+            .ok_or_else(|| ToolError::arguments("env is an object of strings"))?;
+        if env.len() > 32 {
+            return Err(ToolError::arguments("env names at most 32 variables"));
+        }
+        if let Some(name) = env.keys().find(|name| !settable(name)) {
+            return Err(ToolError::arguments(format!(
+                "env may not set {name}: only plain upper-case names that are not credentials \
+                 and not set by Andromeda or LISA"
+            )));
+        }
+        if !env.values().all(Value::is_string) {
+            return Err(ToolError::arguments("env values are strings"));
+        }
+    }
+    if object.contains_key("stdin") {
+        // `/v2/exec` takes no input yet (T06 §4.12: `stdin: "none"`).
+        return Err(ToolError::arguments(
+            "stdin is not supported yet; write the input to a file and pass its path",
+        ));
+    }
+    Ok(object)
+}
+
+/// The approval's one-line summary: `andromeda_exec: <command>`.
+fn summary(input: &Value) -> String {
+    let command = match input.get("argv").and_then(Value::as_array) {
+        Some(argv) => argv
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    };
+    format!("andromeda_exec: {command}")
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(200)
+        .collect()
+}
+
+/// `ANDROMEDA_SESSION` (T09 §4.3): the tool authorizes the call itself.
+/// `ask` answers at once with the approval to wait for, and the call is
+/// remembered so the model's retry of the same input finds it. An allowed
+/// call that brings outside content taints the session first, as the gate
+/// does; a taint that cannot be recorded stops the call.
+fn authorize(
+    context: &CallContext<'_>,
+    support: &ExecSupport,
+    session: SessionId,
+    call: CallId,
+    action: &Action,
+    input: &Value,
+) -> Result<(), ToolError> {
+    let request = CallRequest {
+        call,
+        tool: GATE_NAME.to_owned(),
+        actions: vec![action.clone()],
+        summary: summary(input),
+        input_digest: crate::input_digest(input),
+    };
+    let body = serde_json::to_value(&request)
+        .map_err(|error| ToolError::new("internal_error", error.to_string()))?;
+    let answer = context.request(
+        Method::Post,
+        &format!("/v2/sessions/{session}/authorize"),
+        Some(&body),
+    )?;
+    let decision: Decision = serde_json::from_value(answer)
+        .ok()
+        .filter(|decision: &Decision| decision.validate_for(&request).is_ok())
+        .ok_or_else(|| {
+            ToolError::new(
+                "internal_error",
+                "andromedad's decision does not fit the call",
+            )
+        })?;
+    match decision.effect {
+        Effect::Allow => {
+            if let Some(taint) = (support.taint)(input, call) {
+                context.request(
+                    Method::Post,
+                    &format!("/v2/sessions/{session}/taint"),
+                    Some(&taint),
+                )?;
+            }
+            Ok(())
+        }
+        Effect::Ask => {
+            context.remember_call(session, input, call);
+            let approval = decision
+                .approval
+                .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+            let mut error = ToolError::new(
+                "approval_required",
+                format!(
+                    "this command needs a human's confirmation: approval {approval}. Once it is \
+                     approved, call andromeda_exec again with the same input"
+                ),
+            );
+            error.details = Some(json!({"approval": approval}));
+            Err(error)
+        }
+        Effect::Deny => {
+            let (code, message) = decision.reasons.first().map_or_else(
+                || {
+                    (
+                        "denied".to_owned(),
+                        "the policy denied this command".to_owned(),
+                    )
+                },
+                |reason| (reason.code.clone(), reason.message.clone()),
+            );
+            let mut error = ToolError::new("denied", message);
+            error.details = Some(json!({"reason": code}));
+            Err(error)
+        }
+    }
+}
+
+fn support<'a>(context: &'a CallContext<'_>) -> Result<&'a ExecSupport, ToolError> {
+    context
+        .config
+        .exec
+        .as_ref()
+        .ok_or_else(|| ToolError::new("internal_error", "this server cannot run commands"))
+}
+
+fn exec(context: &CallContext<'_>, input: &Value) -> Value {
+    start(context, input).unwrap_or_else(|error| failure(context, &error))
+}
+
+fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
+    let began = Instant::now();
+    let object = check_exec(input)?;
+    let wait = wait_seconds(object)?;
+    let support = support(context)?;
+    support.table.prune();
+    if support.table.running().len() >= MAX_RUNNING {
+        return Err(ToolError::new(
+            "too_many_execs",
+            format!("{MAX_RUNNING} processes started by this server are still running"),
+        ));
+    }
+    let action = (support.action)(input).map_err(ToolError::arguments)?;
+    let (session, call, own) = match context.resolve_session("andromeda_exec", input)? {
+        Resolution::Claimed { session, call } => (session, call, false),
+        Resolution::Configured { session } => {
+            let call = context.call_for(session, input);
+            authorize(context, support, session, call, &action, input)?;
+            (session, call, true)
+        }
+    };
+    let body = json!({
+        "session": session,
+        "call": call,
+        "action": action,
+        "stdin": "none",
+        "tty": false,
+    });
+    let opened = context.stream(Method::Post, "/v2/exec", &body);
+    // Unless nothing was sent, the call is used up: the next identical
+    // input is a new call, never the replay of an allowed one.
+    let unsent = matches!(&opened, Err(error) if error.code == crate::protocol::UNREACHABLE);
+    if own && !unsent {
+        context.forget_call(session, input);
+    }
+    let mut frames = opened?;
+    let first = frames
+        .next()
+        .ok_or_else(|| ToolError::new("internal_error", "the executor answered nothing"))?
+        .map_err(ToolError::from)?;
+    let id = first
+        .get("exec")
+        .and_then(Value::as_str)
+        .filter(|id| uuid_shaped(id))
+        .map(str::to_owned)
+        .ok_or_else(|| ToolError::new("internal_error", "the executor named no execution"))?;
+    let entry = Arc::new(Entry::default());
+    entry.apply(&first);
+    support
+        .table
+        .entries()
+        .insert(id.clone(), Arc::clone(&entry));
+    read_on(frames, &entry);
+    let wait = wait.min(CALL_BUDGET.saturating_sub(began.elapsed()));
+    Ok(answer(context, "andromeda_exec", &id, &entry, wait))
+}
+
+/// Reads the rest of the stream into `entry`, on a thread of its own.
+fn read_on(frames: Frames, entry: &Arc<Entry>) {
+    let reader = Arc::clone(entry);
+    let spawned = std::thread::Builder::new()
+        .name("mcp-exec-reader".to_owned())
+        .spawn(move || {
+            for frame in frames {
+                match frame {
+                    Ok(frame) => {
+                        reader.apply(&frame);
+                        if reader.run().exit.is_some() {
+                            return;
+                        }
+                    }
+                    Err(ApiError { message, .. }) => {
+                        reader.interrupted(message);
+                        return;
+                    }
+                }
+            }
+            reader.interrupted("the stream ended without an exit event".to_owned());
+        });
+    // No thread (the pids limit): the stream is dropped, which ends the
+    // process (T06 `client_disconnected`).
+    if spawned.is_err() {
+        entry.interrupted("no thread to read the stream".to_owned());
+    }
+}
+
+/// Waits up to `wait`, then answers about `id`. A cancelled call sends TERM
+/// to the process first (T09 §4.8); nobody reads that answer.
+fn answer(
+    context: &CallContext<'_>,
+    tool: &'static str,
+    id: &str,
+    entry: &Entry,
+    wait: Duration,
+) -> Value {
+    entry.wait(wait, context);
+    if context.cancelled.load(Ordering::SeqCst)
+        && entry.run().finished_at.is_none()
+        && !entry.mark_terminated()
+    {
+        let _ = context.request(Method::Post, &signal_path(id), Some(&signal_body("TERM")));
+    }
+    let mut output = Output::new(tool);
+    let view = view(id, entry, &mut output);
+    let summary = summary_of(&view);
+    output.success(context, &summary, &view)
+}
+
+fn find(context: &CallContext<'_>, id: &str) -> Result<Arc<Entry>, ToolError> {
+    support(context)?
+        .table
+        .get(id)
+        .ok_or_else(|| ToolError::new("not_found", format!("this server started no process {id}")))
+}
+
+fn exec_wait(context: &CallContext<'_>, input: &Value) -> Value {
+    let run = || {
+        let object = object(input, &["exec_id", "wait_seconds"])?;
+        let id = exec_id(object)?;
+        let wait = wait_seconds(object)?;
+        let entry = find(context, &id)?;
+        Ok(answer(context, "andromeda_exec_wait", &id, &entry, wait))
+    };
+    run().unwrap_or_else(|error| failure(context, &error))
+}
+
+fn exec_signal(context: &CallContext<'_>, input: &Value) -> Value {
+    let run = || {
+        let object = object(input, &["exec_id", "signal"])?;
+        let id = exec_id(object)?;
+        let Some(signal @ ("TERM" | "INT" | "KILL")) = object.get("signal").and_then(Value::as_str)
+        else {
+            return Err(ToolError::arguments("signal is TERM, INT or KILL"));
+        };
+        let entry = find(context, &id)?;
+        let answer =
+            context.request(Method::Post, &signal_path(&id), Some(&signal_body(signal)))?;
+        let delivered = answer["delivered"].as_bool() == Some(true);
+        let state = match answer["state"].as_str() {
+            Some(state @ ("running" | "exited")) => state,
+            _ if entry.run().finished_at.is_some() => "exited",
+            _ => "running",
+        };
+        let view = json!({
+            "exec_id": id,
+            "sent": if delivered { json!(signal) } else { Value::Null },
+            "state": state,
+        });
+        let summary = if delivered {
+            format!("sent {signal}")
+        } else {
+            "the process had already exited; nothing was sent".to_owned()
+        };
+        Ok(Output::new("andromeda_exec_signal").success(context, &summary, &view))
+    };
+    run().unwrap_or_else(|error: ToolError| failure(context, &error))
+}
+
+#[cfg(test)]
+mod tests;

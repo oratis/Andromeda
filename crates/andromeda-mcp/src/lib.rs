@@ -11,6 +11,7 @@
 //! an async runtime (T10 §9 Q1): the `andromeda` binary stays free of a
 //! runtime, and the server never handles more than a few calls at once.
 
+pub mod exec;
 mod protocol;
 pub mod query;
 mod result;
@@ -62,4 +63,29 @@ pub trait ControlApi: Send + Sync {
     /// Returns an [`ApiError`] for any failure; the server maps it to a tool
     /// error (T09 §4.4.4).
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError>;
+
+    /// Sends one request whose 2xx answer is NDJSON (`POST /v2/exec`, T06
+    /// §4.12.6) and returns its lines as they arrive. A stream that breaks
+    /// off, or ends inside a line, yields an error as its last item; a
+    /// clean end is just the end (the caller knows its final event). The
+    /// failures before the answer are those of [`ControlApi::request`].
+    ///
+    /// The default refuses: an interface without streams offers no
+    /// execution tools.
+    ///
+    /// # Errors
+    /// Returns an [`ApiError`] when the request fails or is answered with
+    /// an error.
+    fn stream(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Frames, ApiError> {
+        let _ = (method, path, body);
+        Err(ApiError {
+            status: None,
+            code: Some("internal_error".to_owned()),
+            message: "this control interface cannot stream".to_owned(),
+            details: None,
+        })
+    }
 }
+
+/// The lines of an NDJSON answer ([`ControlApi::stream`]).
+pub type Frames = Box<dyn Iterator<Item = Result<Value, ApiError>> + Send>;
