@@ -791,3 +791,144 @@ fn a_log_given_twice_is_refused_at_start() {
     ];
     assert!(Writer::start(config(dir.path()), logs).is_err());
 }
+
+/// T03-12: a record that follows an audit record in its transaction never
+/// outlives it. The audit log's sync fails, so it goes back to its last
+/// sync; the session record acknowledged after the lost audit record goes
+/// with it (kept, it would name a sequence number the next audit record
+/// reuses). A ledger record of a transaction without an audit record stays.
+#[tokio::test]
+async fn a_record_never_outlives_the_audit_record_it_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.max_delay = Duration::from_secs(3600);
+    cfg.probe_min_free_bytes = u64::MAX;
+    let w = start(dir.path(), &["audit", "ledger", "session"], cfg);
+    w.write(txn(
+        vec![note("audit", "kept"), note("session", "kept")],
+        Durability::Sync,
+    ))
+    .await
+    .unwrap();
+    w.faults().fail_sync.store(true, Ordering::SeqCst);
+    let ack = w
+        .write(txn(
+            vec![note("audit", "lost"), note("session", "follows it")],
+            Durability::Batched,
+        ))
+        .await
+        .unwrap();
+    assert!(!ack.durable);
+    w.write(txn(vec![note("ledger", "alone")], Durability::Batched))
+        .await
+        .unwrap();
+    assert!(w.flush().await.is_err(), "the audit sync fails");
+    assert_eq!(texts(dir.path(), "audit"), ["kept"]);
+    assert_eq!(texts(dir.path(), "session"), ["kept"]);
+    assert_eq!(texts(dir.path(), "ledger"), ["alone"]);
+}
+
+/// Review of #310: the other way an audit record is lost. A `Sync`
+/// transaction still waiting for its sync fails with the batch (here
+/// another write fails), so the healthy audit log is cut back to where it
+/// began, and with it the audit record of a `Batched` transaction written
+/// after it, already acknowledged: that transaction's session record goes
+/// too (on another log, healthy and untouched by the failure).
+#[tokio::test]
+// The guard pauses the writer's own OS thread, not a task of this runtime.
+#[allow(clippy::await_holding_lock)]
+async fn a_waiting_transaction_cut_back_takes_a_batched_record_that_followed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.max_delay = Duration::from_secs(3600);
+    cfg.probe_min_free_bytes = u64::MAX;
+    let w = start(dir.path(), &["audit", "ledger", "one", "two"], cfg);
+    w.write(txn(
+        vec![note("audit", "kept"), note("one", "kept")],
+        Durability::Sync,
+    ))
+    .await
+    .unwrap();
+    // One batch: the waiting transaction (two writes), the batched one
+    // (two writes), then the fifth write fails.
+    w.faults().fail_write_in.store(5, Ordering::SeqCst);
+    let paused = w.faults().pause.lock().unwrap();
+    let mut pending = Vec::new();
+    for (appends, durability) in [
+        (
+            vec![note("audit", "waits"), note("one", "waits")],
+            Durability::Sync,
+        ),
+        (
+            vec![note("audit", "batched"), note("two", "follows it")],
+            Durability::Batched,
+        ),
+        (vec![note("ledger", "fails")], Durability::Batched),
+    ] {
+        let w = w.clone();
+        pending.push(tokio::spawn(async move {
+            w.write(txn(appends, durability)).await
+        }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(paused);
+    let mut results = Vec::new();
+    for p in pending {
+        results.push(p.await.unwrap());
+    }
+    assert!(matches!(results[0], Err(WriterError::Failed(_))));
+    assert!(!results[1].as_ref().unwrap().durable, "acknowledged");
+    assert!(matches!(results[2], Err(WriterError::Failed(_))));
+    assert_eq!(texts(dir.path(), "audit"), ["kept"]);
+    assert_eq!(texts(dir.path(), "one"), ["kept"]);
+    assert_eq!(
+        texts(dir.path(), "two"),
+        Vec::<String>::new(),
+        "it followed a lost audit record"
+    );
+    assert_eq!(texts(dir.path(), "ledger"), Vec::<String>::new());
+}
+
+/// Review of #310: a second fault in the failure itself. Another log's
+/// write fails; while the writer fails, the audit log's sync fails too,
+/// so it goes back to its last sync and loses the audit record of an
+/// acknowledged `Batched` transaction. Where the audit log really stops
+/// decides what else goes: that transaction's session record goes too.
+#[tokio::test]
+async fn an_audit_record_lost_to_a_second_fault_takes_what_followed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.max_delay = Duration::from_secs(3600);
+    cfg.probe_min_free_bytes = u64::MAX;
+    let w = start(dir.path(), &["audit", "ledger", "session"], cfg);
+    w.write(txn(
+        vec![note("audit", "kept"), note("session", "kept")],
+        Durability::Sync,
+    ))
+    .await
+    .unwrap();
+    let ack = w
+        .write(txn(
+            vec![note("audit", "lost"), note("session", "follows it")],
+            Durability::Batched,
+        ))
+        .await
+        .unwrap();
+    assert!(!ack.durable);
+    // The ledger's write fails; in the failure, the audit log's sync too.
+    w.faults().fail_write_in.store(1, Ordering::SeqCst);
+    w.faults().fail_sync.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        w.write(txn(vec![note("ledger", "fails")], Durability::Batched))
+            .await,
+        Err(WriterError::Failed(_))
+    ));
+    assert!(!w.faults().fail_sync.load(Ordering::SeqCst), "it fired");
+    assert_eq!(texts(dir.path(), "audit"), ["kept"]);
+    assert_eq!(
+        texts(dir.path(), "session"),
+        ["kept"],
+        "it followed a lost audit record"
+    );
+    assert_eq!(texts(dir.path(), "ledger"), Vec::<String>::new());
+}
