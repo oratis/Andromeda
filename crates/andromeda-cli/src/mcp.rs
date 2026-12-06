@@ -1,28 +1,42 @@
 //! `andromeda mcp serve` (T10 §4.6.8, T10-10): the MCP server of T09 on
 //! stdin and stdout, speaking to `andromedad` over the control socket.
 //!
-//! This module only wires things up: the server itself is
-//! `andromeda_mcp::serve`, a blocking loop (T10 §9 item 1). Two properties
-//! of T09 depend on the wiring and are tested here:
+//! The server itself is `andromeda_mcp::serve_with`, a blocking loop (T10
+//! §9 item 1); this module owns the process around it (T09 §5, T10 §4.6.8).
+//! The properties that depend on it are tested here:
 //!
 //! - **Safe retries** (T09 §4.9): only a failure in which nothing was sent
 //!   ([`ClientError::is_unreachable`]: no socket, nothing listening, the
-//!   connect timed out) becomes `andromedad_unreachable`, the one code the
-//!   server retries. A connection closed without an answer
-//!   (`EmptyResponse`) may have delivered the request, so it is never
-//!   mapped to it: an execution must not run twice.
+//!   connect failed or timed out) becomes `andromedad_unreachable`, the one
+//!   code the server retries. A failure after sending may have delivered
+//!   the request, so it is `internal_error` and reads "outcome unknown": an
+//!   execution must not run twice.
+//! - **Model-facing messages**: the client's own texts advise an operator
+//!   (`sudo andromeda rescue`, "Retry"); the model gets a reason only.
 //! - **Token redaction** (T09 §4.7, §5): the gateway token variables and
 //!   `LISA_WEB_TOKEN` of the LISA process become `Config.tokens`, so their
-//!   values never appear in a result.
+//!   values never appear in a result. A missing `LISA_WEB_TOKEN` is warned
+//!   about on stderr.
+//! - **Quiet panics**: the panic hook prints the location only, since a
+//!   panic message can quote output, and stderr reaches the `lisa` service
+//!   log unredacted.
+//! - **Signals**: SIGTERM, SIGINT and SIGHUP cancel the running calls and
+//!   give them [`SIGNAL_GRACE`] before the process exits with 128 + n, as
+//!   the end of input does.
 //!
 //! stdout carries protocol messages only; nothing else in this process
 //! writes to it.
 
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
-use andromeda_mcp::{ApiError, Config, ControlApi};
+use andromeda_mcp::{ApiError, Config, ControlApi, Shutdown};
 use serde_json::Value;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 use crate::client::{Client, ClientError, Method};
 use crate::failure::CliError;
@@ -57,29 +71,50 @@ impl ControlApi for SocketApi {
     }
 }
 
-/// A client failure as the MCP server sees it (T09 §4.4.4).
+/// How long a signal waits for the running calls to end: the grace of the
+/// end of input (T09 §4.8).
+const SIGNAL_GRACE: Duration = Duration::from_secs(5);
+
+/// Model-facing reasons for local failures (T09 §4.4.4).
+const UNREACHABLE: &str = "andromedad is not reachable; nothing was sent";
+const OUTCOME_UNKNOWN: &str = "the request may have reached andromedad, but no complete answer \
+                               came back, so its outcome is unknown; check the status before \
+                               trying again";
+const NO_ANSWER_IN_TIME: &str = "andromedad did not answer in time, so the outcome is unknown; \
+                                 check the status before trying again";
+const VERSION_MISMATCH: &str = "this andromeda and andromedad are different versions";
+const NOT_BUILT: &str = "the request could not be built; nothing was sent";
+
+/// A client failure as the MCP server sees it (T09 §4.4.4). The message is
+/// written for the model: never the client's own text, which advises an
+/// operator (#154 review).
 fn api_error(error: &ClientError) -> ApiError {
-    let local = |code: Option<&str>| ApiError {
+    let local = |code: &str, message: &str| ApiError {
         status: None,
-        code: code.map(str::to_owned),
-        message: error.to_string(),
+        code: Some(code.to_owned()),
+        message: message.to_owned(),
         details: None,
     };
     if error.is_unreachable() {
-        return local(Some("andromedad_unreachable"));
+        return local("andromedad_unreachable", UNREACHABLE);
     }
     match error {
         ClientError::Http(failure) => ApiError {
             status: Some(failure.status),
             code: failure.code.clone(),
-            message: failure.message.clone().unwrap_or_else(|| error.to_string()),
+            message: failure
+                .message
+                .clone()
+                .unwrap_or_else(|| format!("andromedad answered HTTP {}", failure.status)),
             details: failure.details.clone(),
         },
-        ClientError::VersionMismatch { .. } => local(Some("api_version_mismatch")),
-        ClientError::Timeout { .. } => local(Some("timeout_local")),
-        // The request may have reached the daemon: no code, so the server
-        // reports "unavailable" without retrying.
-        _ => local(None),
+        ClientError::VersionMismatch { .. } => local("api_version_mismatch", VERSION_MISMATCH),
+        // Local validation of the request path: nothing left the process.
+        ClientError::Request(_) => local("internal_error", NOT_BUILT),
+        ClientError::Timeout { .. } => local("timeout_local", NO_ANSWER_IN_TIME),
+        // The request may have reached the daemon and run: not retried, and
+        // not called "unreachable".
+        _ => local("internal_error", OUTCOME_UNKNOWN),
     }
 }
 
@@ -94,6 +129,30 @@ fn tokens(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<String> {
         .filter_map(|(_, value)| value.into_string().ok())
         .filter(|token| token.len() >= 16)
         .collect()
+}
+
+/// The stderr warning when `LISA_WEB_TOKEN` cannot be redacted (T09 §4.1
+/// allows warnings): after LISA's L2 change drops it from `childEnv()`, the
+/// server would otherwise run with only the `agw_` pattern, silently.
+fn token_warning(config: &Config, vars: &[(OsString, OsString)]) -> Option<&'static str> {
+    let web = tokens(
+        vars.iter()
+            .filter(|(key, _)| key == "LISA_WEB_TOKEN")
+            .cloned(),
+    );
+    if config.tokens.is_empty() {
+        Some(
+            "andromeda mcp serve: warning: no gateway token variable and no LISA_WEB_TOKEN of \
+             16 bytes or more is set; only tokens shaped like agw_… are redacted from results",
+        )
+    } else if web.is_empty() {
+        Some(
+            "andromeda mcp serve: warning: LISA_WEB_TOKEN is not set or is shorter than 16 \
+             bytes; the web token cannot be redacted from results",
+        )
+    } else {
+        None
+    }
 }
 
 /// The server configuration for this LISA process.
@@ -114,21 +173,68 @@ fn config(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Config {
     }
 }
 
-/// Runs `command` until stdin ends.
+/// Reports a panic by its location only: the message can quote command
+/// output or a token, and stderr reaches the `lisa` service log without
+/// redaction (#154 review). The call's thread still unwinds, and the server
+/// answers the call with -32603.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map_or_else(
+            || "an unknown place".to_owned(),
+            |location| format!("{}:{}", location.file(), location.line()),
+        );
+        let _ = writeln!(
+            std::io::stderr(),
+            "andromeda mcp serve: internal error at {place}; details withheld"
+        );
+    }));
+}
+
+/// On SIGTERM, SIGINT or SIGHUP, cancels the running calls, gives them
+/// [`SIGNAL_GRACE`], and exits with 128 + n. Without this the process
+/// dies at once (LISA's SDK and `systemctl stop` signal it), and an
+/// execution tool never sends TERM to its process (#154 review).
+fn watch_signals(shutdown: Shutdown) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    std::thread::Builder::new()
+        .name("mcp-signals".to_owned())
+        .spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                let _ = shutdown.cancel_all(SIGNAL_GRACE);
+                let _ = std::io::stdout().flush();
+                std::process::exit(128 + signal);
+            }
+        })?;
+    Ok(())
+}
+
+/// Runs `command` until stdin ends or a signal arrives.
 ///
 /// # Errors
-/// A [`CliError`] (exit 1) when stdin cannot be read.
+/// A [`CliError`] (exit 1) when stdin cannot be read or the signal handlers
+/// cannot be set up.
 pub(crate) fn run(command: &McpCommand, socket: &Path) -> Result<(), CliError> {
     match command {
         McpCommand::Serve => {
-            let api: std::sync::Arc<dyn ControlApi> = std::sync::Arc::new(SocketApi {
+            install_panic_hook();
+            let shutdown = Shutdown::new();
+            watch_signals(shutdown.clone()).map_err(|error| {
+                CliError::runtime(format!("mcp serve: cannot handle signals: {error}"))
+            })?;
+            let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+            let config = config(vars.iter().cloned());
+            if let Some(warning) = token_warning(&config, &vars) {
+                let _ = writeln!(std::io::stderr(), "{warning}");
+            }
+            let api: Arc<dyn ControlApi> = Arc::new(SocketApi {
                 client: Client::unix(socket),
             });
-            andromeda_mcp::serve(
+            andromeda_mcp::serve_with(
                 std::io::stdin().lock(),
                 std::io::stdout(),
-                config(std::env::vars_os()),
+                config,
                 &api,
+                &shutdown,
             )
             .map_err(|error| CliError::runtime(format!("mcp serve: cannot read stdin: {error}")))
         }
@@ -146,6 +252,10 @@ mod tests {
         let unreachable = [
             ClientError::SocketMissing { path: "/x".into() },
             ClientError::NotListening { path: "/x".into() },
+            ClientError::Connect {
+                target: "/x".into(),
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            },
             ClientError::Timeout {
                 target: "/x".into(),
                 action: "connect to",
@@ -158,7 +268,8 @@ mod tests {
                 "{error:?}"
             );
         }
-        // Adversarial (#143 review): the request may have been delivered.
+        // Adversarial (#143, #154 reviews): the request may have been
+        // delivered, so it is neither retried nor called unreachable.
         for error in [
             ClientError::EmptyResponse {
                 target: "/x".into(),
@@ -169,10 +280,26 @@ mod tests {
                 action: "read the response from",
                 source: std::io::Error::other("reset"),
             },
+            ClientError::StreamInterrupted {
+                target: "/x".into(),
+                reason: "cut".into(),
+            },
         ] {
             let mapped = api_error(&error);
-            assert_eq!((mapped.status, mapped.code), (None, None), "{error:?}");
+            assert_eq!(
+                (mapped.status, mapped.code.as_deref()),
+                (None, Some("internal_error")),
+                "{error:?}"
+            );
+            assert_eq!(mapped.message, OUTCOME_UNKNOWN);
         }
+        assert_eq!(
+            api_error(&ClientError::Request("bad path".into()))
+                .code
+                .as_deref(),
+            Some("internal_error"),
+            "a request that was never built is not \"unreachable\" either"
+        );
         assert_eq!(
             api_error(&ClientError::VersionMismatch {
                 target: "/x".into(),
@@ -191,6 +318,107 @@ mod tests {
             .as_deref(),
             Some("timeout_local")
         );
+    }
+
+    /// #154 review: what the model reads never tells it to retry a request
+    /// that may have run, and never carries advice for an operator.
+    #[test]
+    fn the_model_reads_reasons_not_operator_advice() {
+        let errors = [
+            ClientError::SocketMissing { path: "/x".into() },
+            ClientError::NotListening { path: "/x".into() },
+            ClientError::EmptyResponse {
+                target: "/x".into(),
+            },
+            ClientError::Timeout {
+                target: "/x".into(),
+                action: "read the response from",
+            },
+            ClientError::Timeout {
+                target: "/x".into(),
+                action: "connect to",
+            },
+            ClientError::VersionMismatch {
+                target: "/x".into(),
+                found: Some("0.1.0".into()),
+            },
+            ClientError::Request("bad path".into()),
+            ClientError::Response("garbage".into()),
+        ];
+        for error in &errors {
+            let message = api_error(error).message;
+            for advice in ["Retry", "retry", "sudo", "rescue", "doctor", "/x"] {
+                assert!(!message.contains(advice), "{advice:?} in {message:?}");
+            }
+            // As the model sees it, after the server's mapping.
+            let shown = andromeda_mcp::ToolError::from(api_error(error));
+            assert!(!shown.message.contains("Retry"), "{shown:?}");
+        }
+        let empty = andromeda_mcp::ToolError::from(api_error(&ClientError::EmptyResponse {
+            target: "/x".into(),
+        }));
+        assert_ne!(empty.code, "andromedad_unreachable");
+        assert!(empty.message.contains("outcome is unknown"));
+    }
+
+    /// #154 review: an empty or web-token-less list is warned about.
+    #[test]
+    fn a_missing_web_token_is_warned_about() {
+        let vars = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs
+                .iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+                .collect()
+        };
+        let warn = |vars: &[(OsString, OsString)]| token_warning(&config(vars.to_vec()), vars);
+        let none = warn(&vars(&[]));
+        assert!(none.unwrap().contains("only tokens shaped like agw_"));
+        let gateway_only = warn(&vars(&[("LISA_API_KEY", "agw_dddddddddddddddddddddddd")]));
+        assert!(gateway_only.unwrap().contains("LISA_WEB_TOKEN is not set"));
+        let short = warn(&vars(&[
+            ("LISA_API_KEY", "agw_dddddddddddddddddddddddd"),
+            ("LISA_WEB_TOKEN", "short"),
+        ]));
+        assert!(short.unwrap().contains("shorter than 16 bytes"));
+        let both = warn(&vars(&[
+            ("LISA_API_KEY", "agw_dddddddddddddddddddddddd"),
+            ("LISA_WEB_TOKEN", "web-token-0123456789abcdef"),
+        ]));
+        assert_eq!(both, None);
+    }
+
+    /// #154 review: a panic's message (here a token a handler might have
+    /// sliced) never reaches stderr; its location does. Runs in a child
+    /// process, since the hook is process-wide.
+    #[test]
+    fn a_panic_reports_only_its_location() {
+        const CHILD: &str = "ANDROMEDA_TEST_MCP_PANIC_CHILD";
+        let secret = format!("agw_{}", "5".repeat(64));
+        if std::env::var_os(CHILD).is_some() {
+            install_panic_hook();
+            let caught = std::panic::catch_unwind(|| panic!("sliced output: {secret}"));
+            assert!(caught.is_err());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::tests::a_panic_reports_only_its_location",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("andromeda mcp serve: internal error at ")
+                && stderr.contains("mcp.rs:"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(&secret[..12]), "{stderr}");
+        assert!(!stderr.contains("sliced output"), "{stderr}");
     }
 
     #[test]

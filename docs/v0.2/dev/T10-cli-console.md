@@ -492,13 +492,22 @@ andromeda mcp serve                                             # stdio 上的 M
 现状（T10-7 与 T11-6 同一个 PR）：`gate` 是隐藏的子命令组，另有 T11 §12 第 4 条的 `gate end`；会话解析按 T11 §4.5.2 第 3 步（`SESSION_ID` 映射）。
 `gate` 不读 `--json`、`--lang`：stderr 是写给模型的固定英文文案（T11 §4.5.3），不经消息目录。
 
-`mcp serve` 只做一件事：调用 T09 提供的阻塞式入口，把 stdin/stdout 交给它。日志走 stderr。
+`mcp serve` 把 stdin/stdout 交给 T09 提供的阻塞式入口（`andromeda_mcp::serve_with`），并负责它周围的整个进程（T10-10 评审后定案，与 T09 §5 一致）：
+`ControlApi` 在 T10 UNIX socket 客户端上的适配器与错误映射、`Config`（令牌列表含 `LISA_WEB_TOKEN`、会话、版本）、panic hook、信号处理。
+协议、结果格式与各工具在 `andromeda-mcp` 里，T09-3 至 T09-7 只改那个 crate。日志走 stderr。
 
-现状（T10-10，[`mcp.rs`](../../../crates/andromeda-cli/src/mcp.rs)）：`andromeda mcp serve` 调用 `andromeda_mcp::serve(stdin, stdout, Config, api)`，进程在 stdin 关闭后以 0 退出，stdout 只有协议消息。
-`api` 是 T10 UNIX socket 客户端的适配器（`--socket` → `ANDROMEDA_SOCKET` → 缺省路径）。错误映射：`ClientError::is_unreachable()`（socket 不存在、没人监听、连接超时）→ `andromedad_unreachable`，
-这是服务器唯一会重试的码；`EmptyResponse`、传输中断、响应不可解析都不带码（请求可能已经送到，不能重试）；版本不符 → `api_version_mismatch`；读超时 → `timeout_local`；
-非 2xx 保留守护进程的状态码、错误码、说明与 `details`。`Config.tokens` 取本进程的四个网关令牌变量与 `LISA_WEB_TOKEN`（≥ 16 字节），`Config.session` 取非空的 `ANDROMEDA_SESSION`。
-工具列表目前为空，随 T09-3 至 T09-5 加入。
+现状（T10-10，[`mcp.rs`](../../../crates/andromeda-cli/src/mcp.rs)）：进程在 stdin 关闭后以 0 退出，stdout 只有协议消息。
+
+- `api` 是 T10 UNIX socket 客户端的适配器（`--socket` → `ANDROMEDA_SOCKET` → 缺省路径）。错误映射：`ClientError::is_unreachable()`（socket 不存在、没人监听、
+  连接失败——包括权限被拒——或连接超时，都是什么都还没发出去）→ `andromedad_unreachable`，这是服务器唯一会重试的码；`EmptyResponse`、传输中断、流中断、
+  响应不可解析 → `internal_error`（请求可能已经送到，不能重试）；读写超时 → `timeout_local`；本地拼不出请求 → `internal_error`；版本不符 → `api_version_mismatch`；
+  非 2xx 保留守护进程的状态码、错误码、说明与 `details`。本地失败的说明是写给模型的固定短句（“结果未知，先查状态再决定是否重来”之类），
+  不用客户端给操作员的那段文字（其中有 `sudo andromeda rescue`、“Retry”）。
+- `Config.tokens` 取本进程的四个网关令牌变量与 `LISA_WEB_TOKEN`（≥ 16 字节）；缺 `LISA_WEB_TOKEN`（或列表为空）时在 stderr 写一条告警，服务照常运行。
+  `Config.session` 取非空的 `ANDROMEDA_SESSION`。
+- panic hook 只打印 `andromeda mcp serve: internal error at <文件>:<行>; details withheld`，不打印消息：消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志。
+- SIGTERM、SIGINT、SIGHUP：信号线程调用 `Shutdown::cancel_all`（取消在途调用、拒绝新调用，至多等 5 秒），然后以 128 + 信号编号退出；处理器装不上时以 1 退出。
+- 工具列表目前为空，随 T09-3 至 T09-5 加入。
 
 #### 4.6.9 `state export` 与 `state import`
 
@@ -863,7 +872,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-7 | `gate pre|post|prompt` 外壳 | T11 的协议、T10-2 | M1 | 2 人日 |
 | T10-8 | `exec`（流式、信号、退出码透传） | T06、T10-2 | M1 | 2 人日 |
 | T10-9 | `task` 默认目标改为 socket；移除 `hardware`、`migration` 并留占位 | T18、T04-5 | M1 | 1.5 人日 |
-| T10-10 | `mcp serve` 入口 | T09 | M1 | 0.5 人日 |
+| T10-10 | `mcp serve` 进程：入口、`ControlApi` 的 UDS 适配器与错误映射、`Config`（令牌列表含 `LISA_WEB_TOKEN`、会话）、panic hook、信号取消（T09 §5 的分工） | T09-1、T09-2、T10-2 | M1 | 1.5 人日 |
 | T10-11 | `audit tail|query`、`usage`、`services`、`stop`、`resume`、`harness describe` | T03、T05、T04-8、T08-4 | M1 | 3 人日 |
 | T10-12 | `approvals` 四条子命令：确认码、摘要回传、文本转义 | T04-10、F04 | M2 | 3 人日 |
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |

@@ -7,14 +7,20 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lisa","version":"0.34.0"}}}"#;
+
 fn serve(lines: &[&str]) -> std::process::Output {
+    serve_with_env(lines, &[("LISA_WEB_TOKEN", "web-token-0123456789abcdef")])
+}
+
+fn serve_with_env(lines: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let dir = tempfile::TempDir::new().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_andromeda"))
         .arg("--socket")
         .arg(dir.path().join("absent.sock"))
         .args(["mcp", "serve"])
         .env_clear()
-        .env("LISA_WEB_TOKEN", "web-token-0123456789abcdef")
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -31,7 +37,7 @@ fn serve(lines: &[&str]) -> std::process::Output {
 #[test]
 fn mcp_serve_speaks_json_rpc_on_stdout_and_ends_with_stdin() {
     let output = serve(&[
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lisa","version":"0.34.0"}}}"#,
+        INITIALIZE,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
@@ -66,4 +72,67 @@ fn mcp_serve_with_no_input_exits_0() {
     let output = serve(&[]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stdout, b"");
+}
+
+/// #154 review: without `LISA_WEB_TOKEN` the server still runs, and says
+/// on stderr that the web token cannot be redacted.
+#[test]
+fn mcp_serve_warns_when_the_web_token_is_missing() {
+    let output = serve_with_env(
+        &[INITIALIZE],
+        &[("LISA_API_KEY", "agw_dddddddddddddddddddddddd")],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LISA_WEB_TOKEN is not set"), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "stdout stays protocol only");
+    let answer: Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(answer["id"], 1);
+}
+
+/// #154 review: SIGTERM, SIGINT and SIGHUP end the server through its
+/// cancellation path (exit 128 + n), not the default handler.
+#[test]
+fn mcp_serve_ends_on_a_signal_after_cancelling() {
+    for (name, number) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+            .arg("--socket")
+            .arg(dir.path().join("absent.sock"))
+            .args(["mcp", "serve"])
+            .env_clear()
+            .env("LISA_WEB_TOKEN", "web-token-0123456789abcdef")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{INITIALIZE}").unwrap();
+        // The handlers are in place before the first answer is written.
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        assert!(line.contains("\"serverInfo\""), "{line}");
+        let killed = Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "SIG{name} did not end the server"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(stdin);
+        assert_eq!(status.code(), Some(128 + number), "SIG{name}: {status:?}");
+    }
 }
