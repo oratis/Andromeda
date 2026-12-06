@@ -13,8 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 andromeda-core.workspace = true
-# The executor's call store over the session service (`src/calls.rs`).
+# The executor's call store over the session service (`src/calls.rs`) and
+# the supervisor, which spawns services through the privileged helper (T04-6).
 andromeda-executor.workspace = true
+# Service manifests (T04 §4.6).
+andromeda-harness.workspace = true
 # The secret store and its endpoints at startup step 10 (T05-3).
 andromeda-gateway.workspace = true
 andromeda-policy.workspace = true
@@ -27,6 +30,9 @@ chrono.workspace = true
 clap.workspace = true
 # The single-instance lock on `kernel/.lock` (startup step 3). Already locked.
 fs4.workspace = true
+# The `/v2/exec` NDJSON body (`src/exec.rs`); already locked through axum
+# and the gateway, so this adds no lockfile entry.
+http-body = "1.0.1"
 # Buffers request bodies under the per-endpoint limit (`src/endpoints.rs`).
 # Already locked through axum, so this adds no lockfile entry.
 http-body-util = "0.1.3"
@@ -39,8 +45,9 @@ serde_json.workspace = true
 # Condenses the kernel signing key's seed (startup step 5). Already locked.
 sha2.workspace = true
 thiserror.workspace = true
-# `sync` and `time`: the listener's connection cap and idle timeout.
-tokio = { workspace = true, features = ["sync", "time"] }
+# `sync` and `time`: the listener's connection cap and idle timeout, and
+# the supervisor's timers and channels; `io-util`: its readiness probes.
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 # Deployment configuration (`src/config.rs`); same version and features as
 # `andromeda-policy`, so this adds no lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }

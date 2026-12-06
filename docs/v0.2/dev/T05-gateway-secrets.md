@@ -864,6 +864,7 @@ pub trait UsageLedger: Send + Sync {
     /// 热路径：只读内存，不做 I/O。
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
     /// GET /v2/usage：按小时桶（provider × model × origin）聚合；会话维度取 T03 会话记录。
+    /// 现状（T05-13）：`fn query(&self, q: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>`，见 §4.11.4 现状。
     fn query(&self, q: &UsageQuery) -> Result<UsageReport, LedgerError>;
 }
 ```
@@ -1082,6 +1083,29 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 探测期间 key 被替换则丢弃结果。
 T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
 
+**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点；`andromedad` 还没有路由它（按角色 harness、operator、host 的路由随网关接入，Track A），`handle` 本身不检查角色。
+`Prober::probe(models, provider, model, caller, now)` 供进程内调用（T08 的 `model.route` 验证项以 `Principal::Kernel` 调用），判定用 `ProbeResult::route_ok()`。与上文的出入与补充（#210 评审后）：
+
+- **经 `Metering` 走普通请求的路径**：探测是一个由网关自己构造的请求，经 `Metering::probe` 发出，走同样的 TLS、地址过滤与上游许可，并照常写 `model.request` 审计（`token_label: "probe"`）。
+  - `models` 探测是辅助请求，不进预算也不记账；`chat` 探测按未归属请求计入日、月与未归属日预算并写账本，与上文一致。
+  - **审计主体是调用方**：`model.request` 的主体取探测的调用方（operator、host、harness 或进程内的 kernel），不再一律写 harness。
+  - **G11（路由准入）只对 operator、host 与 kernel 跳过**：`keys add`（operator）与 T08 的验证项探测的正是还没有路由的模型；harness 发起的探测与它的请求一样经过路由准入（不在路由与 `allow` 里的模型回 403 `model_not_routed`，什么都不发）。
+    #210 复审后写成白名单（`meter::probe_admits_as_route`）：tool、viewer 等其他调用者同样要过路由准入；5 秒缓存的键用同一个判断，跳过准入的结果不会给要过准入的调用者。
+  - 它的标签是新增的 `TokenLabel::Probe`。`TokenStore::issue` 拒绝签发这个标签的令牌（对抗测试 `no_token_is_issued_as_a_probe`），所以没有客户端能把自己的请求冒充成探测。
+- **时限 15 秒**涵盖整个探测，包括在 G13 排队。
+- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`。
+  过期条目在插入时清掉，至多 64 条，满了淘汰最旧的；模型名至多 256 字节（否则 400）。没有 single-flight：同时到达的两个相同探测各发一次。
+- **列表不全时不下结论**：Anthropic 与 OpenAI 族的 `has_more: true`、Gemini 的非空 `nextPageToken`、读不全的正文（超过 4 MiB 或中途断开）、不是列表的正文，`model_listed` 都为 `null`，`models_sample` 为 `null`；
+  `ok` 仍按服务商的状态。所以模型不在第一页时不会被判成“未列出”，T08 的路由检查不会因此误判。
+- **错误种类**：先看网关自己的码，再看服务商的状态。
+  - `secret_missing` → `secret_missing`；`provider_unknown`（被禁用）→ `disabled`；`upstream_auth_failed` → `auth_failed`；`upstream_unavailable` → `network`；`upstream_timeout` → `timeout`；`budget_exhausted`、`gateway_busy` → `rate_limited`；
+  - 服务商的 401/403 → `auth_failed`，404 → `not_found`，429 → `rate_limited`，其余 → `upstream_error`；
+  - 被禁用与没有 key 的服务商不发任何请求。
+- **`last_probe`**：只在 key 没被替换时写入（测试：探测中途替换 key，结果不写入；对照组不替换时写入）。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。
+  #210 复审后：只有真正问过服务商的探测才写入。网关自己拒绝的（应答带不是 `upstream_*` 的错误码，例如 G11 的 403）或请求根本没构造出来的不写入，否则 harness 能让一个好 key 在 `keys list` 里显示为失败；超时仍写入（请求已发出）。
+  缓存条目持有它那一代注册表的 `Arc`，所以缓存键里的注册表地址在条目存在期间不会被新的代际复用。
+- **线上格式**：`ProbeResult` 有 golden（`golden/probe_results.json`）。探测的内存许可是本地临时造的，每次至多 4 MiB 的列表缓冲不计入网关 48 MiB 的正文预算（已知局限）。
+
 #### 4.11.4 `GET /v2/usage`（harness、operator、host、viewer）
 
 查询参数：`by=provider|model|session|day`（默认 `provider`）、`since`、`until`（RFC 3339；按小时向下取整，实际窗口在响应里给出）、`session=<id>`。
@@ -1102,6 +1126,22 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 ```
 
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+
+**现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
+**`andromedad` 还没有路由它们**（按角色路由并给出代际号随网关接入，Track A）；`/v2/usage` 需要 `Metering`，#203 合入之后才可以接（#201 的约定）。与上文的出入与补充（#212 评审后）：
+
+- **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
+- **`/v2/models/routes`**：
+  - `warnings` 用代际编译时的 `Finding`；其中的 `secret_missing` 按此刻存着的 key 重新算，因为编译之后录入或删除了 key，旧结论就不对了。
+  - `lisa_env` 是 `LisaModelEnv::model_vars()`，只有模型名类变量。
+- **`/v2/usage`**：
+  - 行由 `Metering::usage_rows`（即 `UsageLedger::query`，§4.8.4，T03 的按小时桶，`andromedad` 的适配器负责）给出；`Metering` 只暴露读这一面。`UsageRow` 的 `failed`、`estimated_requests` 与缓存 token 是 `Option`：账本不记的为 `null`，不写成 0（T03 的小时桶只存 `Usage`）。合计（`totals.failed`）只要有一行为 `null` 就为 `null`（ADR 0007，#212 复审后）：只加有值的行，读起来会像是全部请求里的失败数；没有行时为 0。
+  - `budgets` 来自 `Metering::budget_report`：日、月、未归属日，以及部署配置里每个来源的日预算，只列有上限的作用域；`used` 含在途请求，列出 `Usage` 的全部维度（`exhausted` 指的维度一定在其中）。来源日预算的在途数只算网关认得出的 `heartbeat`。
+    先锁在途计数再读账本总数（与 `precheck` 相同），刚结算的请求不会两边都漏掉；账本给的总数少于所问时 500 `internal_error`，`details.reason = "ledger_totals"`（#201 的失败即关闭，不说成“没用过”）。
+  - 窗口：`until` 缺省为现在，向上取整到小时；`since` 缺省为 `until` 当天的 00:00Z（所以只给一个更早的 `until` 也有意义），向下取整到小时；`since` 不早于 `until` 时 400。查询参数按 `%XX` 解码，字面的 `+` 原样保留：偏移写 `+01:00` 或 `%2B01:00` 都可以。
+  - 未知、重复或读不了的参数一律 400；账本读不了时 503 `storage_unavailable`。
+  - **会话类查询只给 operator 与 host**（白名单，#212 评审后；tool、kernel、viewer、harness 问 `by=session` 或 `session=` 都是 403）。harness 查看自己会话的部分随 T05-16 到来；在那之前 harness 拿到的是全局行（mode B 下用量都未归属），
+    T09-4 的 `this_session_only` 会在 `session=` 上得到 403，并如实说明没有按会话过滤（#220）。
 
 ### 4.12 失败路径
 

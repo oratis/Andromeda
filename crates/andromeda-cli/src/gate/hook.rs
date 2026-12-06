@@ -327,6 +327,14 @@ pub(crate) enum SessionFailure {
     Daemon(crate::client::ClientError),
 }
 
+/// Whether [`resolve_session`] maps this call's session from LISA's
+/// `SESSION_ID` through its `client_ref`: only such a session may be
+/// replaced by its successor when it expires (T03-8). A session named by
+/// `--session` or `ANDROMEDA_SESSION` never is.
+pub(crate) fn mapped(flag: Option<&str>, env: &HookEnv) -> bool {
+    flag.is_none() && env.andromeda_session.is_none()
+}
+
 /// The Andromeda session of this call: `--session`, else
 /// `ANDROMEDA_SESSION` (set but empty is an error, not a fallback), else the
 /// session mapped from LISA's `SESSION_ID` through

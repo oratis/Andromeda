@@ -50,6 +50,11 @@ pub const REGISTRY: &[(&str, Severity, &str)] = &[
         "Landlock is not available: no filesystem defence in depth and no hidden personal data",
     ),
     (
+        "lisa_web_loopback_trusted",
+        Severity::Security,
+        "Tool processes can reach LISA's web server on the loopback, which it trusts as its owner: a tool could approve its own requests; give the container CAP_NET_ADMIN for enforced egress",
+    ),
+    (
         "no_machine_boundary",
         Severity::Security,
         "The machine has no outer boundary (bare metal); commands will be refused",

@@ -8,10 +8,12 @@ pub mod record;
 mod service;
 pub mod state;
 pub mod store;
+pub mod wire;
 
 pub use ports::{
     ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,
-    IssueRequest, Issued, KernelContext, ParentUsage, Ports,
+    IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports, Requested,
+    SecretScan,
 };
 pub use record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -23,8 +25,10 @@ pub use service::{
     RecentCallView, SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck,
     TaintInput, TaintView, request_digest,
 };
-pub use state::{CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState};
+pub use state::{
+    CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
+};
 pub use store::{
-    ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, SessionCache, SessionDirs,
+    ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,
     SessionStoreError, children_of, log_id, op, op_after_audit,
 };
