@@ -3,7 +3,7 @@
 
     release_notes.py render --tag v0.2.0 --prerelease false \\
         --sums assets/SHA256SUMS --images out/images.json \\
-        [--sources out/sources.json] [--snapshot 20261201T000000Z] > notes.md
+        --sources "$RUNNER_TEMP/sources.json" > notes.md
     release_notes.py script notes.md --sums assets/SHA256SUMS > verify.sh
     release_notes.py assets assets --tag v0.2.0 --targets "x86_64-unknown-linux-musl …" \
         --images "cli/amd64 cli/arm64"
@@ -13,13 +13,13 @@ digest, its tags and its per-architecture digests:
     {"cli": {"index": "sha256:…", "tags": ["0.2.0-cli", "0.2-cli"],
              "platforms": {"amd64": "sha256:…", "arm64": "sha256:…"}}}
 
-GPL sources (coordinator, 2026-12-06; T12 §9 #5): a final release carries the
-sources artifact of the image's Debian packages (T12-14), given as
-`sources.json` (`{"ref": "ghcr.io/…:<version>-sources", "digest": "sha256:…"}`);
-`render` refuses a final release without it. A pre-release may ship before
-T12-14: its notes name the Debian snapshot the image was installed from
-(`ARG DEBIAN_SNAPSHOT` in images/linux/Containerfile unless given) and where
-the matching sources are, on snapshot.debian.org at that date.
+GPL sources (coordinator, 2026-12-06; T12 §9 #5, §4.13): every release, a
+pre-release too, carries the sources artifact of the image's Debian packages
+(T12-14), given as `sources.json` (`{"ref":
+"ghcr.io/oratis/andromeda:<version>-sources", "digest": "sha256:…"}`);
+`render` refuses one without it, and the notes give the pull command and,
+under Verify, its signature check. (Before T12-14 a pre-release named the
+Debian snapshot instead; that path went with it.)
 
 `script` prints the shell commands of the notes' "Verify" section, exactly as
 printed there, followed by a provenance check of every file in SHA256SUMS.
@@ -46,9 +46,6 @@ import shlex
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-CONTAINERFILE = ROOT / "images/linux/Containerfile"
-SNAPSHOT = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 
 # A release file name: no shell, Markdown or path metacharacter.
 ASSET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
@@ -63,7 +60,6 @@ CERTIFICATE_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
 PENDING = [
     ("the `gui` image", "T12-9"),
-    ("the GPL source artifact for the image's Debian packages (`:<version>-sources`)", "T12-14"),
     ("VM disk images and the microVM artifacts", "T12-10 to T12-13, T17-11"),
     ("the macOS app (DMG)", "T14"),
     ("FreeBSD packages", "T15"),
@@ -135,42 +131,30 @@ def check_assets(directory, tag, targets, images):
         raise ValueError(f"{directory}: " + "; ".join(problems))
 
 
-def debian_snapshot(containerfile=CONTAINERFILE):
-    """The snapshot.debian.org timestamp every apt install of the image reads."""
-    for line in Path(containerfile).read_text().splitlines():
-        match = re.fullmatch(r"ARG DEBIAN_SNAPSHOT=(\S+)", line.strip())
-        if match:
-            if not SNAPSHOT.fullmatch(match[1]):
-                raise ValueError(f"{containerfile}: DEBIAN_SNAPSHOT {match[1]!r} is not YYYYMMDDTHHMMSSZ")
-            return match[1]
-    raise ValueError(f"{containerfile}: no ARG DEBIAN_SNAPSHOT=")
+def check_sources(sources):
+    ref, digest = sources.get("ref", ""), sources.get("digest", "")
+    if (not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+            or not re.fullmatch(re.escape(IMAGE_REPOSITORY) + r":[0-9A-Za-z._-]+-sources", ref)):
+        raise ValueError(f"sources.json needs a ref {IMAGE_REPOSITORY}:<version>-sources and a sha256 digest,"
+                         f" not {sources!r}")
 
 
-def sources_section(prerelease, sources, snapshot):
-    """Where the source of the image's Debian packages is (GPL)."""
-    if sources is not None:
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", sources.get("digest", "")) or not sources.get("ref"):
-            raise ValueError(f"sources.json needs a ref and a sha256 digest, not {sources!r}")
-        return ["", "## Sources", "",
-                "The source packages of every Debian package in the images (GPL and the rest),"
-                " as an OCI artifact signed like the images:", "",
-                "```sh", f"oras pull {sources['ref']}@{sources['digest']}", "```"]
-    if not prerelease:
-        raise ValueError("a final release needs its GPL sources artifact (T12-14); "
-                         "only a pre-release may ship without it (coordinator, 2026-12-06)")
-    if not SNAPSHOT.fullmatch(snapshot or ""):
-        raise ValueError(f"the Debian snapshot {snapshot!r} is not YYYYMMDDTHHMMSSZ")
+def sources_section(sources):
+    """Where the source of the image's Debian packages is (GPL): every tag
+    carries its sources artifact (T12-14)."""
+    if sources is None:
+        raise ValueError("every release needs its GPL sources artifact (T12-14; coordinator, 2026-12-06)")
+    check_sources(sources)
     return ["", "## Sources", "",
-            f"The Debian packages in the images were installed from the Debian archives as of"
-            f" snapshot `{snapshot}`: https://snapshot.debian.org/archive/debian/{snapshot}/ and"
-            f" https://snapshot.debian.org/archive/debian-security/{snapshot}/. Their source packages"
-            " (GPL and the rest) are on snapshot.debian.org. The base image's own packages may be older"
-            " than the snapshot, so look each one up at its exact version, from the image's SBOM:"
-            " https://snapshot.debian.org/mr/package/<source>/<version>/srcfiles",
-            "This pre-release has no sources artifact of its own; a final release does (T12-14)."]
+            "The source packages of every Debian package in the images (GPL and the rest), at the exact"
+            f" versions the images carry, as an OCI artifact signed like the images: `{sources['ref']}`."
+            " Its `sources.tar` holds one directory per source package (`dpkg-source -x <package>.dsc`"
+            " unpacks it); its `manifest.json` lists every package with the images that carry it and the"
+            " image digests above.", "",
+            "```sh", f"oras pull {IMAGE_REPOSITORY}@{sources['digest']}", "```"]
 
 
-def render(tag, prerelease, sums, images, snapshot=None, sources=None):
+def render(tag, prerelease, sums, images, sources=None):
     out = [f"Andromeda {tag}."]
     if prerelease:
         out.append("\nThis is a pre-release.")
@@ -186,7 +170,7 @@ def render(tag, prerelease, sums, images, snapshot=None, sources=None):
                 "| Manifest | Digest |", "|---|---|", f"| index (all platforms) | `{image['index']}` |"]
         out += [f"| linux/{arch} | `{digest}` |" for arch, digest in sorted(image["platforms"].items())]
         out += ["", "```sh", f"docker pull {IMAGE_REPOSITORY}@{image['index']}", "```"]
-    out += sources_section(prerelease, sources, snapshot)
+    out += sources_section(sources)
     first_file = sums[0][0]
     out += [
         "", "## Verify", "",
@@ -204,6 +188,10 @@ def render(tag, prerelease, sums, images, snapshot=None, sources=None):
             out += [f"cosign verify-attestation --type spdxjson {IMAGE_REPOSITORY}@{digest} \\",
                     cosign_identity_flags() + " > /dev/null"]
         out += ["```"]
+    if sources is not None:
+        out += ["", "The sources artifact:", "",
+                "```sh", f"cosign verify {IMAGE_REPOSITORY}@{sources['digest']} \\", cosign_identity_flags(),
+                "```"]
     out += [
         "", "The downloads, from the directory that holds them and `SHA256SUMS`"
         " (on macOS, `shasum -a 256 --check --ignore-missing SHA256SUMS`):", "",
@@ -244,8 +232,7 @@ def main(argv=None):
     r.add_argument("--prerelease", required=True, choices=["true", "false"])
     r.add_argument("--sums", required=True)
     r.add_argument("--images", required=True)
-    r.add_argument("--sources", help="sources.json of the published GPL sources artifact")
-    r.add_argument("--snapshot", help="the Debian snapshot (default: the Containerfile's)")
+    r.add_argument("--sources", required=True, help="sources.json of the published GPL sources artifact")
     s = commands.add_parser("script")
     s.add_argument("notes")
     s.add_argument("--sums", required=True)
@@ -259,13 +246,10 @@ def main(argv=None):
         if args.command == "render":
             with open(args.images) as handle:
                 images = json.load(handle)
-            sources = None
-            if args.sources:
-                with open(args.sources) as handle:
-                    sources = json.load(handle)
-            snapshot = args.snapshot or debian_snapshot()
+            with open(args.sources) as handle:
+                sources = json.load(handle)
             sys.stdout.write(render(args.tag, args.prerelease == "true", read_sums(args.sums), images,
-                                    snapshot=snapshot, sources=sources))
+                                    sources=sources))
         elif args.command == "assets":
             check_assets(args.directory, args.tag, args.targets.split(), args.images.split())
         else:

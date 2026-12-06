@@ -1,8 +1,10 @@
 name: Images
 
 # The Linux container images (T17 §4.8.2, T12 §4.7): each architecture is
-# built and tested on a native runner; on main the images are pushed by digest
-# and joined into one multi-architecture tag. The vm job is M3 (T17-11).
+# built and tested on a native runner; on main the images are pushed by digest,
+# the source packages of their Debian packages are pushed as
+# :sha-<short>-sources (T12 §4.13, T12-14), and only then are the images
+# joined into one multi-architecture tag. The vm job is M3 (T17-11).
 on:
   pull_request:
     paths:
@@ -124,6 +126,20 @@ jobs:
           profile: ${{ matrix.profile }}
           arch: ${{ matrix.arch }}
           test-prefix: ${{ env.ANDROMEDA_TEST_PREFIX }}
+      # The Debian package database, from a container that is created but never
+      # started: the sources job fetches the source of every package in it.
+      # The digest is the pushed one on main, the local image ID otherwise.
+      - name: The image's Debian package list
+        run: |
+          mkdir -p out/dpkg
+          container=$(docker create "$IMAGE")
+          docker cp "$container:/var/lib/dpkg/status" - | tar -xO > "out/dpkg/$PROFILE-$ARCH.status"
+          docker rm "$container" > /dev/null
+          if [[ $PUSH_IMAGE == true ]]; then
+            cp "out/digest/$PROFILE-$ARCH" "out/dpkg/$PROFILE-$ARCH.digest"
+          else
+            docker image inspect --format '{{.Id}}' "$IMAGE" > "out/dpkg/$PROFILE-$ARCH.digest"
+          fi
       - name: Save the image for the acceptance workflow (pull request)
         if: github.event_name == 'pull_request'
         run: docker save "$IMAGE" -o "out/image-$PROFILE-$ARCH.tar"
@@ -142,6 +158,12 @@ jobs:
           retention-days: 1
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
+        with:
+          name: dpkg-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/dpkg/
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: evidence-${{ matrix.profile }}-${{ matrix.arch }}
@@ -151,10 +173,90 @@ jobs:
             out/digest/*.buildx.json
           if-no-files-found: warn
 
-  merge:
-    # Push to main only: one multi-architecture tag over the per-arch digests.
-    if: github.event_name == 'push' && github.repository == 'oratis/Andromeda'
+  sources:
+    # The source packages of every Debian package in this commit's images, at
+    # their exact versions as snapshot.debian.org lists them (T12 §4.13).
+    # Every run fetches them, so a package whose source cannot be had fails
+    # the pull request, not main; a push to main also pushes them as one OCI
+    # artifact next to the images ("sources first": merge tags the images
+    # only after this job, so no tagged image lacks its sources).
     needs: container
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write            # used only by push: the sources artifact
+    timeout-minutes: 60
+    env:
+      REPOSITORY: ghcr.io/oratis/andromeda
+      PUSH_SOURCES: ${{ github.repository == 'oratis/Andromeda' && github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dpkg-*
+          path: out/dpkg
+          merge-multiple: true
+      # Only spares snapshot.debian.org the downloads: sources.py checks every
+      # cached file against the snapshot's SHA-1 and its .dsc's SHA-256.
+      # The digests merge tags, to check the manifest against (push only).
+      - uses: actions/download-artifact@v8
+        if: env.PUSH_SOURCES == 'true'
+        with:
+          pattern: digest-*
+          path: out/merge-digests
+          merge-multiple: true
+      - uses: actions/cache@v5
+        with:
+          path: out/sources/files
+          key: debian-sources-${{ hashFiles('out/dpkg/*.status') }}
+          restore-keys: debian-sources-
+      - name: Fetch the source packages
+        run: |
+          args=()
+          for status in out/dpkg/*.status; do
+            name=$(basename "$status" .status)
+            label="${name%-*}/${name##*-}"
+            args+=(--status "$label=$status" --image "$label=$(cat "out/dpkg/$name.digest")")
+          done
+          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" --out out/sources
+      - name: Install oras (pinned version, checksum verified; push to main)
+        if: env.PUSH_SOURCES == 'true'
+        run: |
+          tests/ci/install-release-tools.sh "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Log in to ghcr.io (push to main)
+        if: env.PUSH_SOURCES == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Push sha-<short>-sources, then move edge-sources (push to main)
+        if: env.PUSH_SOURCES == 'true'
+        working-directory: out/sources
+        run: |
+          # The manifest names exactly the digests merge tags (#267 review).
+          expect=()
+          for file in ../merge-digests/*; do
+            name=$(basename "$file")
+            expect+=(--image "${name%-*}/${name##*-}=$(cat "$file")")
+          done
+          python3 ../../images/linux/scripts/sources.py annotations manifest.json "${expect[@]}" --revision "$GITHUB_SHA" \
+            --epoch "$(git log -1 --format=%ct HEAD)" > "$RUNNER_TEMP/annotations.json"
+          tag="sha-${GITHUB_SHA::7}-sources"
+          digest=$(oras push "$REPOSITORY:$tag" --artifact-type application/vnd.oratis.andromeda.sources.v1+tar \
+            --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
+            sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
+            manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
+          oras manifest fetch --descriptor "$REPOSITORY@$digest"
+          oras tag "$REPOSITORY@$digest" edge-sources
+          echo "$REPOSITORY:$tag@$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    # Push to main only: one multi-architecture tag over the per-arch digests,
+    # after their sources are pushed (T12 §4.13).
+    if: github.event_name == 'push' && github.repository == 'oratis/Andromeda'
+    needs: [container, sources]
     strategy:
       matrix:
         profile: [cli]           # gui joins with T12-9 (M3)
