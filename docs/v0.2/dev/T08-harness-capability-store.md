@@ -263,6 +263,19 @@ $ANDROMEDA_HOME/
 
 `source.type` 取值：`factory`（第 1 代）、`change`、`rollback`（带 `to`）、`drift`、`factory_update`。
 
+**实现（T08-3）**：[`store/`](../../../crates/andromeda-harness/src/store/mod.rs)，测试在 [`tests/generations.rs`](../../../crates/andromeda-harness/tests/generations.rs)。
+
+- **对象库**：对象文件 0400，读出时按摘要复核，不符即视为损坏（§4.12）；同名对象完好时不重写，损坏时重写。
+- **代际目录**：先写在临时名 `.<代际号>.tmp` 下，fsync 后改名到位，所以磁盘上不会有写了一半的代际；指针文件用"写临时文件、fsync、改名、fsync 目录"的方式替换。
+- **代际号**：取所有代际目录（完整与否）的最大值加 1，永不复用。
+- **指针**：只能指向存在且对象完好的代际；格式不对的指针视为损坏，不当作"没有"。
+- **清单条目**：权限位不得含 setuid、setgid、sticky；路径必须是相对路径，逐段不得为空、`.` 或 `..`，不含 NUL 与反斜杠，最长 4096 字节。哪些路径允许出现在变更里由 T08-5 的归类表决定。条目按 `(domain, path)` 排序且唯一；同一个路径不能既是文件又是目录。
+- **元数据**：写入之后只有 `verify`、`tainted`、`marked_good_at` 可以改。`proposer` 取 `harness`、`operator`、`host`、`system` 之一；除第 1 代外都必须有 `parent`，且 `parent` 比本代旧。
+- **第 1 代**：首次启动时若没有 `current`，写入第 1 代（来源 `factory`，覆盖为空，`factory_digest` 为出厂层目录树的摘要），把 `current` 与 `good` 都指向它，并记 `marked_good_at`。这样启动时的回退（§4.10）总有去处。
+- **目录树摘要**：对每个普通文件记录其相对路径、权限位与内容摘要，对每个符号链接记录其目标，按路径排序后再求摘要；不存在的根目录按空目录计。
+- **锁**：`generations/.lock` 是排他的 `flock`，写代际或指针时必须持有。
+- **根目录**：必须是调用者自己的目录，且组与其他用户没有任何权限位（0700）。
+
 ### 4.5 变更的线上格式
 
 `POST /v2/changes`（harness、operator）：
