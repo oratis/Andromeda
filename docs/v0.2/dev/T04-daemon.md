@@ -556,7 +556,9 @@ impl ApprovalBroker {
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
   评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
-  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
+  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、文件同步移出异步运行时、按会话隔离可见性的测试。
+  `details.confirms_for_session`（F04 §3.3）已随 #254 做好：取自 `ApprovalRequest.confirms`，即 T02 §9 第 12 条的确认键经 `ConfirmKey::describe` 写成的文字，
+  没有时为空数组（`the_item_names_what_it_confirms_for_the_session`）。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
 
 ### 4.9 紧急停止

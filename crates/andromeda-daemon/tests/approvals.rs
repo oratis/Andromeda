@@ -84,6 +84,7 @@ fn request(session: SessionId, call: CallId, args: &[&str], tainted: bool) -> Ap
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted,
         ttl_seconds: 600,
+        confirms: vec![],
     }
 }
 
@@ -823,6 +824,39 @@ async fn a_revision_is_never_reused_after_a_failed_store() {
     );
     // `before.rev + 1` went to the store that failed.
     assert_eq!(b.get(other).unwrap().rev, before.rev + 2);
+}
+
+/// F04 §3.3 (#254 with #238): what an approval also confirms for the rest
+/// of the session reaches the person, in words, as
+/// `details.confirms_for_session`.
+#[tokio::test]
+async fn the_item_names_what_it_confirms_for_the_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let mut req = request(SessionId::new(), CallId::new(), &["push"], false);
+    req.confirms = vec![
+        "program /usr/bin/git (rule mode_ask_mutating)".into(),
+        "host github.com:443 (grant 7979a783)".into(),
+    ];
+    let want = req.confirms.clone();
+    let id = asked(b.request(req, now()).await.unwrap());
+    assert_eq!(
+        b.get(id).unwrap().details["confirms_for_session"],
+        serde_json::json!(want)
+    );
+    let plain = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["fetch"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        b.get(plain).unwrap().details["confirms_for_session"],
+        serde_json::json!([])
+    );
 }
 
 /// Review minor 4 (#238): a call's item waits `[approvals]

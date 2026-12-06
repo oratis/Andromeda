@@ -604,6 +604,9 @@ impl ApprovalBroker {
         now: DateTime<Utc>,
     ) -> Result<Requested, String> {
         let _w = self.inner.writes.lock().await;
+        // What the person also confirms for the rest of the session (F04
+        // §3.3; T02 §9 item 12's keys, as `ConfirmKey::describe` words them).
+        let confirms = req.confirms.clone();
         let mut item = Self::new_item(req, self.inner.cfg.call_ttl, now)?;
         let fingerprint = item.fingerprint();
         let (earlier, cooled, pending_here, pending_all, asked_hour, denied_hour) = {
@@ -670,7 +673,7 @@ impl ApprovalBroker {
         }
         item.details = json!({
             "reason_codes": item.reason_codes,
-            "confirms_session_grants": false,
+            "confirms_for_session": confirms,
             "ask_stats": {"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour},
         });
         let entry = AuditEntry {
