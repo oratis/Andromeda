@@ -20,6 +20,16 @@ This crate is its own workspace with its own `Cargo.lock`, so
 `libfuzzer-sys` never enters the root lockfile. Its `target/`, `corpus/`
 and `artifacts/` are not tracked.
 
+The lockfile is kept in step by CI and Dependabot:
+- CI's `rust` job runs `cargo check --locked` on this crate. When the
+  executor's dependencies change, refresh it with `cargo update
+  --workspace` here and commit it with the change.
+- Dependabot has an entry for this directory.
+
+`cargo deny` covers the root workspace only. This crate is a development
+tool that is never shipped, and libFuzzer's NCSA licence is outside the
+root allowlist.
+
 ## Seed the corpus
 
 From the repository root:

@@ -558,7 +558,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 #### 4.4.4 助手自身的 seccomp（T06-19 评估）
 
-**结论：v0.2 不给助手（也不给 apt 工作进程）加 seccomp 过滤器。** 如果部署层面想要一层下限，放在容器运行时或 systemd 单元里（见下文“建议”），不进代码。依据是读代码，没有用 `strace` 实测。
+**结论：v0.2 不给助手（也不给 apt 工作进程）加 seccomp 过滤器。** 已决定（仓库所有者授权的协调会话，2026-12-06）：采纳这个结论，T06-18 落地后重新评估；VM 单元里加下文“建议”中的下限（T12 §4.10，#206）。 如果部署层面想要一层下限，放在容器运行时或 systemd 单元里（见下文“建议”），不进代码。依据是读代码，没有用 `strace` 实测。
 
 **第 7 步之后用到的系统调用。**
 
@@ -573,7 +573,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 **过滤器能挡住什么。** 拿 `standard` 的拒绝列表（§4.8）逐组看，对一个已被攻破、以 UID 0 运行、只剩 `SETUID`/`SETGID`/`KILL` 且已设 `no_new_privs` 的助手：
 
-- 能力集已经挡住的：`init_module`、`kexec_*`、`reboot`、`swapon`、`mount` 系列、`pivot_root`、`chroot`、`settimeofday` 等（需要 `SYS_MODULE`、`SYS_BOOT`、`SYS_ADMIN`、`SYS_TIME`、`SYS_CHROOT`）；`open_by_handle_at`（`DAC_READ_SEARCH`）；`AF_PACKET`（`NET_RAW`）、`AF_KEY`（`NET_ADMIN`）；`ptrace`、`process_vm_*`、`kcmp`、`pidfd_getfd`：目标是工具账户（UID 不同）或 permitted 不是助手子集的 root 进程（apt 工作进程与阶段、init）时都要 `CAP_SYS_PTRACE`；`bpf` 在 `kernel.unprivileged_bpf_disabled` 默认非 0 时要 `CAP_BPF`。
+- 能力集已经挡住的：`init_module`、`kexec_*`、`reboot`、`swapon`、`mount` 系列、`pivot_root`、`chroot`、`settimeofday` 等（需要 `SYS_MODULE`、`SYS_BOOT`、`SYS_ADMIN`、`SYS_TIME`、`SYS_CHROOT`）；`open_by_handle_at`（`DAC_READ_SEARCH`）；`AF_PACKET`（`NET_RAW`）、`AF_KEY`（`NET_ADMIN`）；`ptrace`、`process_vm_*`、`kcmp`、`pidfd_getfd` 对 permitted 不是助手子集的 root 进程（apt 工作进程与阶段、init）要 `CAP_SYS_PTRACE`。对工具账户或内核账户的进程，这**不是**能力上的保证：助手保留 `CAP_SETUID`，可以先把自己切换成那个 UID，再在没有 `CAP_SYS_PTRACE` 的情况下 trace 它们（受 Yama 与 dumpable 约束）。结论不变，因为同一个 `CAP_SETUID` 本来就拿得到那个账户的全部文件；`bpf` 在 `kernel.unprivileged_bpf_disabled` 默认非 0 时要 `CAP_BPF`。
 - 只有过滤器能挡的：`unshare`/`clone(CLONE_NEWUSER)`（在新 user namespace 里拿全部能力，够得着 nf_tables、挂载等内核面）、`io_uring_*`、`keyctl` 系列、`userfaultfd`、`perf_event_open`（看 `perf_event_paranoid`）、`AF_VSOCK`、`AF_BLUETOOTH`、x86_64 上的 x32 调用号。也就是说，过滤器缩小的只是**已经拿到 UID 0 的攻击者**能碰到的内核攻击面。
 
 **为什么收益小。**
@@ -584,7 +584,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 **代价。**
 
-- **继承且撤不掉。** 过滤器跨 `fork`/`execve` 继承，每个启动器、工具与 apt 阶段都会带着它。T06-18（M5）的命名空间层正好需要 `standard` 拒绝列表的核心：每次执行一个网络命名空间（`unshare(CLONE_NEWNET)`/`setns`，或非特权 user namespace，§4.9.1 的 `netns` 行），apt 通道的只读绑定挂载（`unshare(CLONE_NEWNS)`、`mount`/`open_tree`/`move_mount`/`mount_setattr`，§4.4.3）。§4.8 设想的 `debug` 策略（`gdb`、`strace`）又需要 `ptrace`、`process_vm_readv`、`perf_event_open`。所以助手过滤器最多只能是 `keyctl` 系列、`io_uring_*`、`userfaultfd`、`bpf`、`AF_VSOCK`/`AF_BLUETOOTH` 与 x32，这些对第 1 条的路径毫无作用。
+- **继承且撤不掉。** 过滤器跨 `fork`/`execve` 继承，每个启动器、工具与 apt 阶段都会带着它。T06-18（M5）的命名空间层正好需要 `standard` 拒绝列表的核心：每次执行一个网络命名空间（`unshare(CLONE_NEWNET)`/`setns`，或非特权 user namespace，§4.9.1 的 `netns` 行），apt 通道的只读绑定挂载（`unshare(CLONE_NEWNS)`、`mount`/`open_tree`/`move_mount`/`mount_setattr`，§4.4.3；等待仓库所有者对 T06-18 的决定）。§4.8 设想的 `debug` 策略（`gdb`、`strace`）又需要 `ptrace`、`process_vm_readv`、`perf_event_open`。所以助手过滤器最多只能是 `keyctl` 系列、`io_uring_*`、`userfaultfd`、`bpf`、`AF_VSOCK`/`AF_BLUETOOTH` 与 x32，这些对第 1 条的路径毫无作用。
 - **证明的语义。** `require.seccomp = false` 的派生会在一个过滤器下运行而 `applied.seccomp` 为空；证明要另报“继承的过滤器”（自检已经拿 `--seccomp <base>` 记基数，§4.5.4）。
 - **时机。** 要覆盖 apt 工作进程，必须在第 3 步（`no_new_privs` 之后、派生工作进程之前）装；之后的第 4 步清场、第 5 步的 `nft`（netlink）与 cgroup 准备都在它之下运行，它们用不到上面任何一项。工作进程的 `capset` 与恢复用的调用也不在其中。`clone3` 若列入只能回 `ENOSYS`（与 §4.8 相同），tokio 的线程与 `posix_spawn` 由 glibc 回退到 `clone`，这条路每次工具派生都已走过。
 - **开销。** 每个后代的每次系统调用多过一个经典 BPF 程序，几十纳秒，可以忽略；维护上多一张要与 `standard` 保持一致的表和一组 root 测试。
@@ -593,7 +593,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 - v0.2 不在助手进程里装过滤器。
 - 生产容器保持运行时的默认 seccomp 配置，不用 `--privileged`、`seccomp=unconfined`（root 集成测试用 `--privileged` 只为了 cgroup 与 nftables）。
-- VM 形态的助手单元（T06-15 与 T12）如需下限，用 systemd 声明与上面兼容的那一组：`SystemCallArchitectures=native`（x32）、`SystemCallFilter=~keyctl add_key request_key io_uring_setup io_uring_enter io_uring_register userfaultfd bpf`、`RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY`；不用 `RestrictNamespaces=`、`~@mount`、`~@debug`，理由同 T06-18 与 `debug` 策略。它们写在操作员看得见的文件里，零代码。
+- VM 形态的助手单元（T06-15 与 T12）如需下限，用 systemd 声明与上面兼容的那一组：`SystemCallArchitectures=native`（x32）、`SystemCallFilter=~keyctl add_key request_key io_uring_setup io_uring_enter io_uring_register userfaultfd bpf`、`SystemCallErrorNumber=EPERM`（被拒的调用返回 `EPERM` 而不是 `SIGSYS`：Node 的 libuv 先试 `io_uring_setup`，失败后退回）、`RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY`；不用 `RestrictNamespaces=`、`~@mount`、`~@debug`，理由同 T06-18 与 `debug` 策略。它们写在操作员看得见的文件里，零代码。
 - 被攻破的助手真正的风险在文件系统，不在系统调用。能约束它的是 Landlock 或 LSM，同样会被继承（要覆盖所有档位写授予的并集，apt 工作进程须在施加前派生），另行评估，不在 T06-19。
 - 出现以下任一情况时重新评估：T06-18 落地（按它实际用到的调用重定下限）；助手的输入路径引入 `unsafe` 或 C 依赖；助手的输入不再只来自 kernel 账户。
 

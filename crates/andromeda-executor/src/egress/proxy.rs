@@ -693,10 +693,20 @@ pub(crate) fn fuzz_head(bytes: &[u8]) {
         return;
     };
     let _ = credentials(&head);
-    let Some((host, port, Some(path))) = destination(&head) else {
+    let Some((host, port, path)) = destination(&head) else {
         return;
     };
     let host = canonical_host(&host);
+    // What the egress policy and the resolver get, `CONNECT` included
+    // (#199 review: the early return skipped HTTPS, the main path).
+    assert!(!host.is_empty(), "an empty host reaches the policy");
+    assert!(
+        host.bytes().all(|b| b.is_ascii_graphic()),
+        "a host the policy cannot match exactly: {host:?}"
+    );
+    let Some(path) = path else {
+        return;
+    };
     let forwarded = forwarded_head(&head, &path, &host, port);
     assert_eq!(
         forwarded.find("\r\n\r\n"),
@@ -724,6 +734,18 @@ pub(crate) fn fuzz_head(bytes: &[u8]) {
             )))
             .collect();
     assert_eq!(again.headers, expected, "the forwarded headers");
+    // The upstream sees the host the policy decided on.
+    let named = again
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str())
+        .expect("a Host header");
+    let named_host = named.strip_prefix('[').map_or_else(
+        || named.rsplit_once(':').map_or(named, |(h, _)| h),
+        |rest| rest.split_once(']').map_or(rest, |(h, _)| h),
+    );
+    assert_eq!(named_host, host, "the Host header names another host");
 }
 
 #[cfg(test)]

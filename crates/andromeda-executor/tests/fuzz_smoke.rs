@@ -5,8 +5,10 @@
 //! every entry point of `andromeda_executor::fuzzing`; none may panic.
 //!
 //! `ANDROMEDA_FUZZ_ITERATIONS` and `ANDROMEDA_FUZZ_SEED` run it longer or
-//! elsewhere; a failure prints the seed and iteration that reproduce it.
-//! The coverage-guided targets are in `fuzz/` (T06 §8).
+//! elsewhere. Without a seed, each run takes a new one from the clock and
+//! prints it, so CI explores new inputs (#199 review); a failure prints the
+//! seed and iteration that reproduce it.
+//! The coverage-guided targets are in `fuzz/` (T06 §6).
 
 use andromeda_executor::fuzzing;
 use andromeda_executor::proto::{Direction, Frame, MAX_FRAME_LEN};
@@ -274,10 +276,20 @@ fn every_seed_passes_every_entry_point() {
     }
 }
 
+/// A new seed each run, from the clock.
+fn clock_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x00a1_d70e_da19, |d| {
+            d.as_secs() ^ u64::from(d.subsec_nanos()) << 32
+        })
+}
+
 #[test]
 fn mutated_inputs_never_panic() {
     let iterations = env_u64("ANDROMEDA_FUZZ_ITERATIONS", DEFAULT_ITERATIONS);
-    let start = env_u64("ANDROMEDA_FUZZ_SEED", 0x00a1_d70e_da19);
+    let start = env_u64("ANDROMEDA_FUZZ_SEED", clock_seed());
+    eprintln!("ANDROMEDA_FUZZ_SEED={start}");
     let seeds = fuzzing::seeds();
     for i in 0..iterations {
         // One generator per iteration: any failure replays alone.

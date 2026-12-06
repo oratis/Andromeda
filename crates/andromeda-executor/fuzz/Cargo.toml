@@ -1,4 +1,4 @@
-# cargo-fuzz targets for the executor's parsers (T06-19, T06 §8). Not a
+# cargo-fuzz targets for the executor's parsers (T06-19, T06 §6). Not a
 # member of the root workspace: it has its own workspace and lockfile, so
 # libfuzzer-sys never enters the root Cargo.lock. Each target calls one
 # entry point of `andromeda_executor::fuzzing`, which the stable smoke
