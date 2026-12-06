@@ -21,23 +21,27 @@ use super::headers::{request_headers, response_headers};
 use super::resolve::NoAddress;
 use crate::config::GatewayConfig;
 use crate::proxy::refusal::Refusal;
-use crate::proxy::route::{Method, Target};
+use crate::proxy::route::{Method, RouteKind, Target};
 use crate::proxy::{Admitted, Forward, GatewayBody, refusal_response};
 use crate::registry::Provider;
 use crate::registry::url::Scheme;
 use crate::secrets::SecretStore;
 use crate::token::TokenMatch;
+use crate::usage::RequestFacts;
 
 /// How much of an error body is kept (and scanned for keys).
 const ERROR_BODY_BYTES: usize = 64 * 1024;
 
-/// What a tap is told about its request: no headers and no body.
+/// What a tap is told about its request: no headers and no body, only what
+/// metering needs (T05-9).
 pub struct TapRequest<'a> {
     pub provider: &'a Provider,
     pub target: &'a Target,
     pub model: Option<&'a str>,
     pub stream: bool,
     pub token: &'a TokenMatch,
+    /// The body's size and output limit, for the estimate (T05 §4.8.1).
+    pub facts: RequestFacts,
 }
 
 /// Makes the tap of a response (T05-9 supplies the usage extractor).
@@ -104,6 +108,10 @@ impl Upstream {
                 model: admitted.prepared.model.as_deref(),
                 stream: admitted.prepared.stream,
                 token: &admitted.token,
+                facts: RequestFacts::of(
+                    &admitted.prepared,
+                    admitted.target.kind == RouteKind::Auxiliary,
+                ),
             })),
             on_drop: Outcome::NotSent,
         };
