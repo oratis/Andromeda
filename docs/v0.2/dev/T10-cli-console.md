@@ -235,7 +235,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | `gen list\|show\|diff\|rollback\|pin\|unpin\|mark-good` | `/v2/generations…` | 读：operator、harness；写：operator | M2 |
 | `harness describe` | `GET /v2/harness` | operator、harness | M1 |
 | `change list\|show\|withdraw\|propose\|preview\|apply` | `/v2/changes…` | operator | M2 |
-| `usage` | `GET /v2/usage` | operator | M1 |
+| `usage` | `GET /v2/usage` | operator、host、viewer、harness（按 T05 §4.11.4：harness 只看全局预算与自己的会话，viewer 不能 `--by session`） | M1 |
 | `audit tail\|query\|verify\|export` | `GET /v2/audit`、`POST /v2/audit/export` | operator | M1（tail、query）、M2 |
 | `services list\|restart` | `GET /v2/services`、`POST /v2/services/{name}/restart` | operator | M1 |
 | `stop`、`resume` | `POST /v2/stop-all`、`POST /v2/resume` | operator | M1 |
@@ -484,6 +484,8 @@ $ andromeda audit verify
   `origin_day`（取 `origin`）、`session`（ID 前 8 位）各一行，请求、输入与输出 token、花费写成“已用/上限”，token 有上限时加 8 格的条，用尽的维度另起一列；
   然后是按 `by` 分组的行与合计（列：请求、失败、输入、其中缓存、输出、估算、花费，账本没记的值写 `—`）；末行是各预算的重置时间。数字：请求用千分位，token 取三位有效数字（`1.84M`、`96k`）。
 - 与 F05 的示例不同的地方：按会话分组时没有调用、执行墙钟与出网三列（T05 §4.11.4 的行里没有这些维度，它们在会话预算的 `used` 里）；各种分组共用一套列。
+- #263 评审后：价格表关闭时预算表的花费一栏写 `—`（与行、合计一致；没人记录过的值不写成 `$0.00`，ADR 0007）；进度条在 `u128` 里算，上限接近 `u64::MAX` 也不溢出；
+  `harness describe --component` 在 `--json` 时同样生效（只输出该组件的条目，未知组件退出 7）。谁能调用以守护进程为准（见上表）。
 - 尚未：`andromedad` 还没有接上 `/v2/usage`，对真守护进程今天得到 404（退出 7）。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`

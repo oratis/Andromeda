@@ -77,6 +77,9 @@ pub(crate) fn usage(
         pricing: answer["pricing_enabled"] == Value::Bool(true),
     })];
     let budgets = answer["budgets"].as_array().cloned().unwrap_or_default();
+    // With pricing off no cost is recorded: `—`, never `$0.00` (ADR 0007,
+    // #263 review), as the rows and totals show it.
+    let priced = answer["pricing_enabled"] == Value::Bool(true);
     if !budgets.is_empty() {
         let mut rows = vec![columns(&render(ViewMsg::BudgetsHeader))];
         for budget in &budgets {
@@ -87,7 +90,11 @@ pub(crate) fn usage(
                 pair(&used["requests"], &limit["requests"], thousands),
                 with_bar(&used["tokens_in"], &limit["tokens_in"]),
                 with_bar(&used["tokens_out"], &limit["tokens_out"]),
-                pair(&used["cost_usd_micros"], &limit["cost_usd_micros"], dollars),
+                if priced {
+                    pair(&used["cost_usd_micros"], &limit["cost_usd_micros"], dollars)
+                } else {
+                    "—".to_owned()
+                },
             ];
             if let Some(dimension) = budget["exhausted"].as_str() {
                 row.push(render(ViewMsg::Exhausted {
@@ -216,7 +223,9 @@ fn with_bar(used: &Value, limit: &Value) -> String {
     let cells = pair(used, limit, compact);
     match (used.as_u64(), limit.as_u64()) {
         (Some(used), Some(limit)) if limit > 0 => {
-            let filled = usize::try_from((used.min(limit) * 8).div_ceil(limit).min(8)).unwrap_or(8);
+            // In u128: `* 8` must not overflow a limit near u64::MAX.
+            let filled = (u128::from(used.min(limit)) * 8).div_ceil(u128::from(limit));
+            let filled = usize::try_from(filled.min(8)).unwrap_or(8);
             format!("{cells} {}{}", "█".repeat(filled), "░".repeat(8 - filled))
         }
         _ => cells,
@@ -272,7 +281,9 @@ fn dollars(micros: u64) -> String {
 pub(crate) fn describe(context: &Context, component: Option<&str>) -> Result<(), CliError> {
     let output = context.output;
     let client = context.client();
-    if output.json {
+    // `--component` applies with `--json` too (#263 review): the answer
+    // as is without it, that component's entry with it.
+    if output.json && component.is_none() {
         let body = context.request_raw(&client, Method::Get, "/v2/harness", None)?;
         return Output::raw(&body);
     }
@@ -296,6 +307,12 @@ pub(crate) fn describe(context: &Context, component: Option<&str>) -> Result<(),
             })),
             causes: Vec::new(),
         });
+    }
+    if output.json {
+        let entry = components
+            .iter()
+            .find(|entry| entry["component"].as_str() == component);
+        return Output::data(&entry.cloned().unwrap_or(Value::Null));
     }
     let mut rows = vec![columns(&output.render(&Msg::View(ViewMsg::HarnessHeader)))];
     for entry in components
@@ -353,5 +370,14 @@ mod tests {
         assert_eq!(bar(0, 4_000_000), "0/4M ░░░░░░░░");
         assert_eq!(bar(5, 4), "5/4 ████████");
         assert_eq!(with_bar(&Value::from(7), &Value::Null), "7");
+    }
+
+    /// A limit near `u64::MAX` neither overflows nor wraps (#263 review).
+    #[test]
+    fn bars_take_any_limit() {
+        let max = Value::from(u64::MAX);
+        assert!(with_bar(&max, &max).ends_with("████████"));
+        assert!(with_bar(&Value::from(1), &max).ends_with("█░░░░░░░"));
+        assert!(with_bar(&Value::from(0), &max).ends_with("░░░░░░░░"));
     }
 }

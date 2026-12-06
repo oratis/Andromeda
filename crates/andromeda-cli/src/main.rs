@@ -141,7 +141,8 @@ enum Command {
         #[command(subcommand)]
         command: cmd::audit::AuditCommand,
     },
-    /// Model usage and budgets (operator).
+    /// Model usage and budgets (operator, host and viewer; the harness sees
+    /// its own sessions).
     Usage {
         /// Group the rows by provider, model, session or day.
         #[arg(long, value_enum, default_value = "provider")]

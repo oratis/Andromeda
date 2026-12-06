@@ -170,12 +170,14 @@ fn usage_shows_budgets_rows_and_resets() {
             "██░░░░░░",
             "96k/1M",
             "█░░░░░░░",
-            "$0.00"
+            "—"
         ]
     );
+    // Pricing off: no cost was recorded, so `—` as in the rows, never
+    // `$0.00` (ADR 0007, #263 review).
     assert_eq!(
         words(lines[3]),
-        ["this", "month", "3,410", "31.2M", "1.52M", "$0.00"]
+        ["this", "month", "3,410", "31.2M", "1.52M", "—"]
     );
     assert_eq!(
         words(lines[4]),
@@ -186,7 +188,7 @@ fn usage_shows_budgets_rows_and_resets() {
             "402k",
             "18k/18k",
             "████████",
-            "$0.00",
+            "—",
             "exhausted:",
             "tokens_out"
         ]
@@ -336,4 +338,18 @@ fn harness_describe_lists_items_by_component() {
     );
     let output = andromeda(&server.path, &["--json", "harness", "describe"]);
     assert_eq!(text(&output.stdout), format!("{}\n", harness()));
+    // `--component` holds with `--json` too (#263 review): that entry, and
+    // an unknown one is 7.
+    let output = andromeda(
+        &server.path,
+        &["--json", "harness", "describe", "--component", "skills"],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let entry: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(entry["component"], "skills");
+    let output = andromeda(
+        &server.path,
+        &["--json", "harness", "describe", "--component", "tool"],
+    );
+    assert_eq!(output.status.code(), Some(7));
 }
