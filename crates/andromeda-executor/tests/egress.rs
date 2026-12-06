@@ -4,7 +4,10 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use andromeda_executor::backend::BoxFut;
 use andromeda_executor::egress::{
@@ -13,7 +16,7 @@ use andromeda_executor::egress::{
 };
 use andromeda_executor::envbuild::ProxyUrl;
 use andromeda_executor::proto::SpawnId;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 /// A public address a `deny_host` rule names.
@@ -135,7 +138,7 @@ async fn setup_with(timeouts: Timeouts) -> Setup {
             };
             let server = Arc::clone(&server);
             tokio::spawn(async move {
-                let _ = server.handle(socket, Vec::new()).await;
+                let _ = server.handle(socket, Vec::new(), ()).await;
             });
         }
     });
@@ -527,4 +530,155 @@ async fn a_stalled_write_ends_with_the_credential() {
         "the tunnel stayed open: {end:?}"
     );
     writer.abort();
+}
+
+/// The listener's place (#180's `ConnectionSlot`): sets its flag when
+/// dropped.
+struct Slot(Arc<AtomicBool>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The proxy's side of one connection; notes, when the proxy writes its
+/// first answer byte, whether the listener's place had gone back yet.
+struct Watched {
+    inner: TcpStream,
+    freed: Arc<AtomicBool>,
+    at_answer: Arc<Mutex<Option<bool>>>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let freed = self.freed.load(Ordering::SeqCst);
+        self.at_answer.lock().unwrap().get_or_insert(freed);
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// One connection, handed to `proxy` with a [`Slot`].
+struct Handed {
+    at: SocketAddr,
+    freed: Arc<AtomicBool>,
+    at_answer: Arc<Mutex<Option<bool>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn hand_one(proxy: EgressProxy) -> Handed {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let freed = Arc::new(AtomicBool::new(false));
+    let at_answer = Arc::new(Mutex::new(None));
+    let (flag, seen) = (Arc::clone(&freed), Arc::clone(&at_answer));
+    let task = tokio::spawn(async move {
+        let (inner, _) = listener.accept().await.unwrap();
+        let slot = Slot(Arc::clone(&flag));
+        let stream = Watched {
+            inner,
+            freed: flag,
+            at_answer: seen,
+        };
+        let _ = proxy.handle(stream, Vec::new(), slot).await;
+    });
+    Handed {
+        at,
+        freed,
+        at_answer,
+        task,
+    }
+}
+
+fn proxy_for(s: &Setup, timeouts: Timeouts) -> EgressProxy {
+    EgressProxy::new(Arc::clone(&s.table), Arc::new(Policy), Arc::new(Fake)).with_timeouts(timeouts)
+}
+
+/// #180's hand-off: the shared listener's place is kept while the head is
+/// still coming, and given back once the proxy counts the connection
+/// (credential checked, tunnel lease taken), with the tunnel still open.
+#[tokio::test]
+async fn the_listeners_place_goes_back_once_the_tunnel_is_counted() {
+    let s = setup().await;
+    let origin = silent_origin().await;
+    let h = hand_one(proxy_for(&s, Timeouts::default())).await;
+    let mut client = TcpStream::connect(h.at).await.unwrap();
+    // A bare request line, then nothing: still the listener's.
+    client
+        .write_all(format!("CONNECT {origin} HTTP/1.1\r\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !h.freed.load(Ordering::SeqCst),
+        "freed before the head ended"
+    );
+    client
+        .write_all(format!("{}\r\n", auth(&s.user, &s.password)).as_bytes())
+        .await
+        .unwrap();
+    let mut answer = vec![0_u8; 64];
+    let n = client.read(&mut answer).await.unwrap();
+    assert!(
+        answer[..n].starts_with(b"HTTP/1.1 200"),
+        "{:?}",
+        &answer[..n]
+    );
+    assert_eq!(*h.at_answer.lock().unwrap(), Some(true));
+    assert!(!h.task.is_finished(), "the tunnel is still open");
+    h.task.abort();
+}
+
+/// #180's hand-off: a connection the proxy refuses, or whose head never
+/// ends, keeps the listener's place until it is over.
+#[tokio::test]
+async fn refused_and_stalled_connections_keep_the_listeners_place() {
+    let s = setup().await;
+    let cases = [
+        // No credential.
+        (
+            "CONNECT allowed.test:443 HTTP/1.1\r\n\r\n".to_owned(),
+            "407",
+        ),
+        // A destination the policy does not grant.
+        (
+            format!(
+                "CONNECT nowhere.test:443 HTTP/1.1\r\n{}\r\n",
+                auth(&s.user, &s.password)
+            ),
+            "403",
+        ),
+        // A head that never ends.
+        ("CONNECT allowed.test:443 HTTP/1.1\r\n".to_owned(), "408"),
+    ];
+    for (head, status) in cases {
+        let h = hand_one(proxy_for(&s, short())).await;
+        let out = ask(h.at, head.as_bytes()).await;
+        assert!(out.starts_with(&format!("HTTP/1.1 {status}")), "{out}");
+        h.task.await.unwrap();
+        assert_eq!(*h.at_answer.lock().unwrap(), Some(false), "{status}");
+        assert!(h.freed.load(Ordering::SeqCst), "{status}: never given back");
+    }
 }

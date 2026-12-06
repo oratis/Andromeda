@@ -446,12 +446,21 @@ impl EgressProxy {
     /// Serve one connection the listener routed here; `read` holds the
     /// bytes it already read. Returns when the connection ends.
     ///
+    /// `slot` is the connection's place under the shared listener's
+    /// `max_connections` (T05's `ConnectionSlot`, #180; anything whose drop
+    /// frees the place). It is dropped once the connection is counted by
+    /// the proxy's own limits: the head read, the credential checked and
+    /// a tunnel lease taken. A connection that never gets that far (a bare
+    /// `CONNECT` line, a stalled head, a refusal) keeps it until it ends,
+    /// so no local process can hold connections outside both limits.
+    ///
     /// # Errors
     /// I/O errors on the client side.
-    pub async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
+    pub async fn handle<S: AsyncRead + AsyncWrite + Unpin, Slot: Send>(
         &self,
         mut stream: S,
         read: Vec<u8>,
+        slot: Slot,
     ) -> io::Result<()> {
         let head = tokio::time::timeout(self.timeouts.head, read_head(&mut stream, read)).await;
         let Ok(head) = head else {
@@ -496,6 +505,9 @@ impl EgressProxy {
         let Some(mut lease) = self.credentials.lease(&holder.user) else {
             return respond(&mut stream, "429 Too Many Requests", &[], None).await;
         };
+        // Counted by the proxy from here on (64 per credential, 256 for
+        // executions): the listener's place goes back.
+        drop(slot);
         let addresses = match self.checked_addresses(&host, port, literal).await {
             Ok(addresses) => addresses,
             Err(Refused::Status(status)) => return respond(&mut stream, status, &[], None).await,
