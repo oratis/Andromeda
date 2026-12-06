@@ -70,7 +70,8 @@ impl PeerUid for FixedPeer {
 /// A registry whose providers live on the mock: `local` class (the mock is
 /// on loopback), the real host names (the mock's certificate covers them)
 /// and the real auth templates.
-fn registry(mock_port: u16, network: &str, stall_port: u16, trickle_port: u16) -> String {
+fn registry(mock_port: u16, network: &str, fakes: [u16; 4]) -> String {
+    let [stall_port, trickle_port, reset_port, empty_port] = fakes;
     format!(
         r#"schema = 1
 
@@ -116,6 +117,22 @@ id = "trickle"
 display_name = "Trickle"
 family = "openai"
 base_url = "http://127.0.0.1:{trickle_port}/v1"
+network = "local"
+require_stream_usage = false
+
+[[provider]]
+id = "reset"
+display_name = "Reset"
+family = "openai"
+base_url = "http://127.0.0.1:{reset_port}/v1"
+network = "local"
+require_stream_usage = false
+
+[[provider]]
+id = "empty"
+display_name = "Empty"
+family = "openai"
+base_url = "http://127.0.0.1:{empty_port}/v1"
 network = "local"
 require_stream_usage = false
 "#
@@ -167,7 +184,7 @@ async fn start_with(
     let app = upstream(Arc::clone(&mock));
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&pki.server));
     tokio::spawn(async move { match serve::tls(listener, app, acceptor).await {} });
-    let (stall_port, trickle_port) = fake_providers().await;
+    let fakes = fake_providers().await;
     let (backend, _) = FileBackend::open(&dir.path().join("secrets")).unwrap();
     let (tokens, _) = TokenStore::open(&backend, Utc::now()).unwrap();
     let token = tokens
@@ -193,7 +210,7 @@ async fn start_with(
             .unwrap();
     }
     let models = compile_models(
-        &registry(mock_port, network, stall_port, trickle_port),
+        &registry(mock_port, network, fakes),
         None,
         None,
         &SecretIndex::default(),
@@ -239,7 +256,7 @@ async fn start_with(
 /// Two plain-HTTP providers on loopback: one accepts and never answers, the
 /// other sends a streamed head and one chunk, then stops. Returns their
 /// ports.
-async fn fake_providers() -> (u16, u16) {
+async fn fake_providers() -> [u16; 4] {
     // A provider that accepts connections and never answers.
     let stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stall_port = stall.local_addr().unwrap().port();
@@ -266,8 +283,30 @@ async fn fake_providers() -> (u16, u16) {
             held.push(stream);
         }
     });
+    // A provider that reads the request and hangs up without answering.
+    let reset = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reset_port = reset.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = reset.accept().await {
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            drop(stream);
+        }
+    });
+    // A provider that answers 200 with an empty body.
+    let empty = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let empty_port = empty.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = empty.accept().await {
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await;
+        }
+    });
 
-    (stall_port, trickle_port)
+    [stall_port, trickle_port, reset_port, empty_port]
 }
 
 struct Reply {
@@ -855,4 +894,38 @@ async fn the_forwarder_refuses_a_disabled_provider() {
     let response = harness.upstream.forward(admitted).await;
     assert_eq!(response.status(), 422);
     assert!(harness.mock.requests().is_empty(), "nothing was sent");
+}
+
+/// #192 re-review: a request that may have been written and got no answer is
+/// `UpstreamError` (it may have been billed), never `NotSent`; an empty 200
+/// is `Complete`, not an abort.
+#[tokio::test]
+async fn sent_but_unanswered_and_empty_answers_are_metered_right() {
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let bearer = format!("Bearer {}", harness.token);
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let reply = send(
+        harness.address,
+        "/compat/reset/chat/completions",
+        &headers,
+        r#"{"model":"m","messages":[]}"#,
+    )
+    .await;
+    assert_eq!(reply.status, 502, "{}", reply.body);
+    assert_eq!(json(&reply.body)["details"]["reason"], "upstream_reset");
+    assert_eq!(take(&seen).outcomes, [Outcome::UpstreamError]);
+    let reply = send(
+        harness.address,
+        "/compat/empty/chat/completions",
+        &headers,
+        r#"{"model":"m","messages":[]}"#,
+    )
+    .await;
+    assert_eq!((reply.status, reply.body.as_str()), (200, ""));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(take(&seen).outcomes, [Outcome::Complete]);
 }

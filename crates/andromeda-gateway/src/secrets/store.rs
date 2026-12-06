@@ -337,6 +337,16 @@ impl SecretStore {
         })
     }
 
+    /// The length of the longest stored value (0 with none), so a reader can
+    /// keep enough to find a key that straddles its cut.
+    pub(crate) fn longest_value(&self) -> usize {
+        self.read()
+            .values()
+            .map(|entry| entry.value.expose().len())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The value, for the upstream authentication header and the scan.
     pub(crate) fn value(&self, name: &SecretName) -> Option<Arc<SecretValue>> {
         self.read().get(name).map(|entry| Arc::clone(&entry.value))

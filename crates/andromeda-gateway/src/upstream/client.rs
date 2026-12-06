@@ -33,8 +33,11 @@ pub enum ConnectError {
     NoRoots,
     NoAddress(NoAddress),
     /// Connecting, the TLS handshake or the HTTP handshake failed or timed
-    /// out on every address.
+    /// out on every address: nothing was sent.
     Unreachable(String),
+    /// The exchange broke after the request may have been written (no
+    /// response head came): the provider may have received, and billed, it.
+    Broken(String),
 }
 
 type Origin = (Scheme, Host, u16, NetworkClass);
@@ -89,7 +92,7 @@ impl Client {
                 Err(mut error) => match error.take_message() {
                     // Not written: the pooled connection had died.
                     Some(unsent) => request = unsent,
-                    None => return Err(ConnectError::Unreachable(error.into_error().to_string())),
+                    None => return Err(ConnectError::Broken(error.into_error().to_string())),
                 },
             }
         }
@@ -97,7 +100,7 @@ impl Client {
         let response = sender
             .send_request(request)
             .await
-            .map_err(|error| ConnectError::Unreachable(error.to_string()))?;
+            .map_err(|error| ConnectError::Broken(error.to_string()))?;
         self.reuse_later(origin, sender);
         Ok(response)
     }

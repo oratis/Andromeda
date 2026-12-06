@@ -80,7 +80,14 @@ impl Streamed {
 
 impl Drop for Streamed {
     fn drop(&mut self) {
-        self.finish(Outcome::ClientAborted);
+        // An empty answer (204, `content-length: 0`) is over before hyper
+        // polls it: that is a complete one, not an abort.
+        let outcome = if self.inner.is_end_stream() {
+            Outcome::Complete
+        } else {
+            Outcome::ClientAborted
+        };
+        self.finish(outcome);
     }
 }
 

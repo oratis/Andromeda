@@ -128,7 +128,13 @@ impl Upstream {
                 ));
             }
             Ok(Err(error)) => {
-                pending.finish(Outcome::NotSent);
+                // Only a failure before sending is `NotSent`: a request that
+                // may have been written may also have been billed.
+                pending.finish(if matches!(error, ConnectError::Broken(_)) {
+                    Outcome::UpstreamError
+                } else {
+                    Outcome::NotSent
+                });
                 return Err(connect_refusal(&error, provider.id.as_str()));
             }
             Ok(Ok(response)) => response,
@@ -165,16 +171,17 @@ impl Upstream {
         }
         let idle = Duration::from_secs(self.config.idle_timeout_seconds);
         if !status.is_success() {
-            let Some(bytes) = read_error_body(body, idle, deadline).await else {
-                pending.finish(Outcome::TimedOut);
+            let longest = self.secrets.longest_value();
+            let (bytes, outcome) = read_error_body(body, idle, deadline, longest).await;
+            pending.finish(outcome);
+            if outcome == Outcome::TimedOut {
                 return Err(Refusal::new(
                     504,
                     "upstream_timeout",
                     format!("{} stopped sending its error", provider.id),
                 ));
-            };
-            pending.finish(Outcome::Complete);
-            return Ok(self.error_reply(&provider, status, headers, bytes));
+            }
+            return Ok(self.error_reply(&provider, status, headers, &bytes));
         }
         let mut reply =
             Response::new(Streamed::new(body, pending.into_tap(), idle, deadline).boxed());
@@ -241,13 +248,18 @@ impl Upstream {
         provider: &Provider,
         status: StatusCode,
         mut headers: HeaderMap,
-        bytes: Bytes,
+        bytes: &Bytes,
     ) -> Response<GatewayBody> {
         let compressed = headers
             .get_all(header::CONTENT_ENCODING)
             .iter()
             .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"));
-        if compressed || self.secrets.appears_in(&bytes) {
+        let kept = if compressed {
+            None
+        } else {
+            scanned_and_cut(bytes, &self.secrets)
+        };
+        let Some(bytes) = kept else {
             let mut reply = refusal_response(&Refusal::new(
                 status.as_u16(),
                 "upstream_error",
@@ -255,7 +267,7 @@ impl Upstream {
             ));
             *reply.status_mut() = status;
             return reply;
-        }
+        };
         headers.remove(header::CONTENT_LENGTH);
         let mut reply = Response::new(Full::new(bytes).map_err(|never| match never {}).boxed());
         *reply.status_mut() = status;
@@ -264,21 +276,42 @@ impl Upstream {
     }
 }
 
-/// Reads at most [`ERROR_BODY_BYTES`] of an error body, cutting the rest;
-/// `None` when the provider stops sending (idle gap or total deadline).
-async fn read_error_body(mut body: Incoming, idle: Duration, deadline: Instant) -> Option<Bytes> {
+/// An error body as it may be passed on: scanned whole (the kept part plus
+/// the longest key less a byte, as [`read_error_body`] reads it), then cut
+/// to [`ERROR_BODY_BYTES`]. `None` when it holds a stored key anywhere,
+/// across the cut included, so no part of a key is passed on.
+fn scanned_and_cut(bytes: &Bytes, secrets: &SecretStore) -> Option<Bytes> {
+    if secrets.appears_in(bytes) {
+        return None;
+    }
+    Some(bytes.slice(..bytes.len().min(ERROR_BODY_BYTES)))
+}
+
+/// Reads an error body: [`ERROR_BODY_BYTES`] plus `longest - 1` bytes, so
+/// that a key straddling the cut is still whole for the scan (the reply
+/// keeps only the first [`ERROR_BODY_BYTES`]). The outcome is `TimedOut`
+/// when the provider stops sending, `UpstreamError` when its body breaks,
+/// else `Complete`.
+async fn read_error_body(
+    mut body: Incoming,
+    idle: Duration,
+    deadline: Instant,
+    longest: usize,
+) -> (Bytes, Outcome) {
+    let limit = ERROR_BODY_BYTES + longest.saturating_sub(1);
     let mut kept = BytesMut::new();
     loop {
         let next = tokio::time::timeout_at(deadline.min(Instant::now() + idle), body.frame()).await;
         match next {
-            Err(_) => return None,
-            Ok(None | Some(Err(_))) => return Some(kept.freeze()),
+            Err(_) => return (kept.freeze(), Outcome::TimedOut),
+            Ok(None) => return (kept.freeze(), Outcome::Complete),
+            Ok(Some(Err(_))) => return (kept.freeze(), Outcome::UpstreamError),
             Ok(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    let room = ERROR_BODY_BYTES - kept.len();
+                    let room = limit - kept.len();
                     kept.extend_from_slice(&data[..data.len().min(room)]);
-                    if kept.len() == ERROR_BODY_BYTES {
-                        return Some(kept.freeze());
+                    if kept.len() == limit {
+                        return (kept.freeze(), Outcome::Complete);
                     }
                 }
             }
@@ -360,6 +393,10 @@ fn connect_refusal(error: &ConnectError, provider: &str) -> Refusal {
         ConnectError::Unreachable(why) => {
             unavailable("connect_failed", format!("cannot reach {provider}: {why}"))
         }
+        ConnectError::Broken(why) => unavailable(
+            "upstream_reset",
+            format!("{provider} closed the connection before answering: {why}"),
+        ),
     }
 }
 
@@ -367,4 +404,58 @@ fn connect_refusal(error: &ConnectError, provider: &str) -> Refusal {
 #[must_use]
 pub fn needs_tls(scheme: Scheme) -> bool {
     scheme == Scheme::Https
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use andromeda_core::{Principal, SecretName};
+
+    use super::*;
+    use crate::secrets::{FileBackend, SecretSource, SecretValue};
+
+    const KEY: &str = "sk-ant-ANDROMEDA-CANARY-0123456789";
+
+    fn store() -> (tempfile::TempDir, SecretStore) {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (backend, _) = FileBackend::open(&temp.path().join("secrets")).unwrap();
+        let store = SecretStore::open(Box::new(backend)).unwrap();
+        store
+            .put(
+                SecretName::new("anthropic_api_key").unwrap(),
+                SecretValue::new(KEY.as_bytes().to_vec()).unwrap(),
+                Principal::Operator,
+                SecretSource::Stdin,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        (temp, store)
+    }
+
+    /// Adversarial (#192 re-review): a key that straddles the 64 KiB cut is
+    /// found, so not even its first bytes are passed on; a long body without
+    /// one is cut, not emptied.
+    #[test]
+    fn a_key_across_the_cut_is_never_passed_on() {
+        let (_temp, store) = store();
+        assert_eq!(store.longest_value(), KEY.len());
+        for before in [ERROR_BODY_BYTES - KEY.len() + 1, ERROR_BODY_BYTES - 1, 0] {
+            let mut body = vec![b' '; before];
+            body.extend_from_slice(KEY.as_bytes());
+            // As much as `read_error_body` keeps.
+            body.truncate(ERROR_BODY_BYTES + KEY.len() - 1);
+            assert_eq!(
+                scanned_and_cut(&Bytes::from(body), &store),
+                None,
+                "{before}"
+            );
+        }
+        let long = Bytes::from(vec![b'x'; ERROR_BODY_BYTES + 100]);
+        assert_eq!(
+            scanned_and_cut(&long, &store).map(|kept| kept.len()),
+            Some(ERROR_BODY_BYTES)
+        );
+    }
 }
