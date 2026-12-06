@@ -533,7 +533,8 @@ andromeda mcp serve                                             # stdio 上的 M
   `Config.session` 取非空的 `ANDROMEDA_SESSION`；`ANDROMEDA_LISA_SURFACE=web` 时忽略它并告警（`serve --web` 是多会话进程，不应有它，T11 §4.2.3；#162 评审后）。
 - panic hook 只打印 `andromeda mcp serve: internal error at <文件>:<行>; details withheld`，不打印消息：消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志。
 - SIGTERM、SIGINT、SIGHUP：信号线程调用 `Shutdown::cancel_all`（取消在途调用、拒绝新调用，至多等 5 秒），然后以 128 + 信号编号退出；处理器装不上时以 1 退出。
-- 工具列表目前为空，随 T09-3 至 T09-5 加入。
+  现状（T09-5）：退出前再调用 `ExecTable::terminate_all`，向执行工具仍在运行、尚未发过 TERM 的进程各发一次 TERM（T09 §4.8）。
+- 工具列表即 `andromeda_mcp::tools()`：执行（T09-5）与查询（T09-4）工具；变更与代际工具随 T09-6、T09-7 加入。
 
 #### 4.6.9 `state export` 与 `state import`
 

@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::exec::ExecSupport;
 use crate::protocol::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Incoming, METHOD_NOT_FOUND, NOT_INITIALIZED,
     UNREACHABLE, error, negotiate, parse, result,
 };
 use crate::result::{ToolError, failure, redact_value};
 use crate::session::CallTable;
-use crate::{ControlApi, Method};
+use crate::{ApiError, ControlApi, Frames, Method};
 
 /// What one tool call can see.
 pub struct CallContext<'a> {
@@ -102,7 +103,22 @@ impl<'a> CallContext<'a> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ToolError> {
-        match self.api.request(method, path, body) {
+        self.retrying(|| self.api.request(method, path, body))
+    }
+
+    /// [`CallContext::request`] for an NDJSON answer ([`ControlApi::stream`]),
+    /// with the same single retry when nothing was sent.
+    ///
+    /// # Errors
+    /// The [`ToolError`] for the failure (T09 §4.4.4).
+    pub fn stream(&self, method: Method, path: &str, body: &Value) -> Result<Frames, ToolError> {
+        self.retrying(|| self.api.stream(method, path, Some(body)))
+    }
+
+    /// Sends once, and once more after [`RETRY_DELAY`] only when nothing
+    /// was sent the first time; a cancellation meanwhile ends the wait.
+    fn retrying<T>(&self, send: impl Fn() -> Result<T, ApiError>) -> Result<T, ToolError> {
+        match send() {
             Err(error) if error.code.as_deref() == Some(UNREACHABLE) => {
                 let deadline = Instant::now() + RETRY_DELAY;
                 while Instant::now() < deadline {
@@ -111,9 +127,7 @@ impl<'a> CallContext<'a> {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                self.api
-                    .request(method, path, body)
-                    .map_err(ToolError::from)
+                send().map_err(ToolError::from)
             }
             outcome => outcome.map_err(ToolError::from),
         }
@@ -213,6 +227,9 @@ pub struct Config {
     pub tokens: Vec<String>,
     /// The tools offered.
     pub tools: Vec<Tool>,
+    /// What the execution tools need from the binary; `None` in a server
+    /// that offers none (T09-5).
+    pub exec: Option<ExecSupport>,
 }
 
 /// Never prints the token values, only how many there are.
@@ -224,6 +241,7 @@ impl std::fmt::Debug for Config {
             .field("session", &self.session)
             .field("tokens", &format_args!("<{} redacted>", self.tokens.len()))
             .field("tools", &self.tools)
+            .field("exec", &self.exec)
             .finish()
     }
 }
@@ -322,6 +340,8 @@ struct Shared {
 /// Runs when `serve` returns for any reason (end of input, a read error):
 /// every running call is cancelled, then given [`SHUTDOWN_GRACE`] to finish
 /// (execution tools send TERM to their process on cancellation, T09-5).
+/// Then every process still running gets TERM, waited on by a call or not
+/// (T09 §4.8).
 impl Drop for Shared {
     fn drop(&mut self) {
         self.shutdown.close();
@@ -333,6 +353,9 @@ impl Drop for Shared {
             if handle.is_finished() {
                 let _ = handle.join();
             }
+        }
+        if let Some(exec) = &self.config.exec {
+            exec.table.terminate_all(&*self.api);
         }
     }
 }
@@ -760,6 +783,7 @@ mod tests {
             session: None,
             tokens: Vec::new(),
             tools,
+            exec: None,
         }
     }
 

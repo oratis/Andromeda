@@ -21,8 +21,13 @@
 //!   panic message can quote output, and stderr reaches the `lisa` service
 //!   log unredacted.
 //! - **Signals**: SIGTERM, SIGINT and SIGHUP cancel the running calls and
-//!   give them [`SIGNAL_GRACE`] before the process exits with 128 + n, as
+//!   give them [`SIGNAL_GRACE`], then send TERM to every process the
+//!   execution tools still run, before the process exits with 128 + n, as
 //!   the end of input does.
+//! - **Execution** (T09-5): `andromeda_exec` sends the action the gate's own
+//!   translation builds ([`exec_action`]), so `/v2/exec` gets exactly what
+//!   the hook authorized, and a self-authorized call records the hook's
+//!   taint ([`exec_taint`]).
 //!
 //! stdout carries protocol messages only; nothing else in this process
 //! writes to it.
@@ -33,7 +38,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use andromeda_mcp::{ApiError, Config, ControlApi, Shutdown};
+use andromeda_core::{Action, CallId};
+use andromeda_mcp::exec::{ExecSupport, ExecTable};
+use andromeda_mcp::{ApiError, Config, ControlApi, Frames, Shutdown};
 use serde_json::Value;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -41,6 +48,7 @@ use signal_hook::iterator::Signals;
 use crate::client::{Client, ClientError, Method};
 use crate::failure::CliError;
 use crate::gate::hook::TOKEN_VARIABLES;
+use crate::gate::{taint, translate};
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum McpCommand {
@@ -54,6 +62,13 @@ struct SocketApi {
     client: Client,
 }
 
+fn method(method: andromeda_mcp::Method) -> Method {
+    match method {
+        andromeda_mcp::Method::Get => Method::Get,
+        andromeda_mcp::Method::Post => Method::Post,
+    }
+}
+
 impl ControlApi for SocketApi {
     fn request(
         &self,
@@ -61,14 +76,49 @@ impl ControlApi for SocketApi {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        let method = match method {
-            andromeda_mcp::Method::Get => Method::Get,
-            andromeda_mcp::Method::Post => Method::Post,
-        };
         self.client
-            .send(method, path, body)
+            .send(self::method(method), path, body)
             .map_err(|error| api_error(&error))
     }
+
+    /// The client's NDJSON reader (T10-2): a stream silent for 120 s, cut
+    /// off, or ending inside a line yields an error as its last item.
+    fn stream(
+        &self,
+        method: andromeda_mcp::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Frames, ApiError> {
+        let lines = self
+            .client
+            .stream(self::method(method), path, body)
+            .map_err(|error| api_error(&error))?;
+        Ok(Box::new(
+            lines.map(|line| line.map_err(|error| api_error(&error))),
+        ))
+    }
+}
+
+/// The tool's name as the hook sees it.
+const EXEC_TOOL: &str = "mcp__andromeda__andromeda_exec";
+
+/// The action of an `andromeda_exec` input: the gate's own translation
+/// (T09 §4.5.1), from this process's directory as the hook's is LISA's.
+/// The tool takes absolute directories only, so the two cannot differ.
+fn exec_action(input: &Value) -> Result<Action, String> {
+    let cwd = std::env::current_dir().map_err(|error| format!("no current directory: {error}"))?;
+    let mut actions = translate::actions(EXEC_TOOL, input, &cwd).map_err(|(_, message)| message)?;
+    match (actions.pop(), actions.is_empty()) {
+        (Some(action @ Action::Execute { .. }), true) => Ok(action),
+        _ => Err("the input does not describe one program to run".to_owned()),
+    }
+}
+
+/// The taint the hook records after allowing `input` (T11 §4.10): a
+/// networked command brings outside content.
+fn exec_taint(input: &Value, call: CallId) -> Option<Value> {
+    let (kind, reference) = taint::hook_source(EXEC_TOOL, input)?;
+    Some(taint::body(kind, &reference, Some(&call.to_string())))
 }
 
 /// How long a signal waits for the running calls to end: the grace of the
@@ -186,13 +236,16 @@ fn config(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Config {
         .and_then(|(_, value)| value.to_str())
         .filter(|id| !id.is_empty() && !web_surface(&vars))
         .map(str::to_owned);
+    // Execution (T09-5) and the query tools (T09-4), in T09 §4.5.1's
+    // order; changes and generations arrive with T09-6 and T09-7.
+    let mut tools = andromeda_mcp::exec::tools();
+    tools.extend(andromeda_mcp::query::tools());
     Config {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         session,
         tokens: tokens(vars),
-        // The query tools (T09-4); execution, changes and generations
-        // arrive with T09-5 to T09-7.
-        tools: andromeda_mcp::query::tools(),
+        tools,
+        exec: Some(ExecSupport::new(exec_action, exec_taint)),
     }
 }
 
@@ -214,16 +267,23 @@ fn install_panic_hook() {
 }
 
 /// On SIGTERM, SIGINT or SIGHUP, cancels the running calls, gives them
-/// [`SIGNAL_GRACE`], and exits with 128 + n. Without this the process
-/// dies at once (LISA's SDK and `systemctl stop` signal it), and an
-/// execution tool never sends TERM to its process (#154 review).
-fn watch_signals(shutdown: Shutdown) -> std::io::Result<()> {
+/// [`SIGNAL_GRACE`], sends TERM to the processes still running, and exits
+/// with 128 + n. Without this the process dies at once (LISA's SDK and
+/// `systemctl stop` signal it), and no process gets its TERM (#154 review).
+fn watch_signals(
+    shutdown: Shutdown,
+    exec: Option<Arc<ExecTable>>,
+    api: Arc<dyn ControlApi>,
+) -> std::io::Result<()> {
     let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])?;
     std::thread::Builder::new()
         .name("mcp-signals".to_owned())
         .spawn(move || {
             if let Some(signal) = signals.forever().next() {
                 let _ = shutdown.cancel_all(SIGNAL_GRACE);
+                if let Some(exec) = &exec {
+                    exec.terminate_all(&*api);
+                }
                 let _ = std::io::stdout().flush();
                 std::process::exit(128 + signal);
             }
@@ -240,21 +300,22 @@ pub(crate) fn run(command: &McpCommand, socket: &Path) -> Result<(), CliError> {
     match command {
         McpCommand::Serve => {
             install_panic_hook();
-            let shutdown = Shutdown::new();
-            watch_signals(shutdown.clone()).map_err(|error| {
-                CliError::runtime(format!("mcp serve: cannot handle signals: {error}"))
-            })?;
             let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
             let config = config(vars.iter().cloned());
+            let api: Arc<dyn ControlApi> = Arc::new(SocketApi {
+                client: Client::unix(socket),
+            });
+            let shutdown = Shutdown::new();
+            let table = config.exec.as_ref().map(|exec| Arc::clone(&exec.table));
+            watch_signals(shutdown.clone(), table, Arc::clone(&api)).map_err(|error| {
+                CliError::runtime(format!("mcp serve: cannot handle signals: {error}"))
+            })?;
             for warning in [token_warning(&config, &vars), session_warning(&vars)]
                 .into_iter()
                 .flatten()
             {
                 let _ = writeln!(std::io::stderr(), "{warning}");
             }
-            let api: Arc<dyn ControlApi> = Arc::new(SocketApi {
-                client: Client::unix(socket),
-            });
             andromeda_mcp::serve_with(
                 std::io::stdin().lock(),
                 std::io::stdout(),
@@ -466,6 +527,42 @@ mod tests {
         );
         assert!(!stderr.contains(&secret[..12]), "{stderr}");
         assert!(!stderr.contains("sliced output"), "{stderr}");
+    }
+
+    /// T09-5: `/v2/exec` gets exactly the action the hook authorized (the
+    /// gate's own translation), and a self-authorized call records the
+    /// hook's taint.
+    #[test]
+    fn exec_support_is_the_gates_own_translation() {
+        let input =
+            serde_json::json!({"argv": ["cargo", "build"], "cwd": "/tmp", "network": "none"});
+        // The tool takes absolute directories only, so the hook's working
+        // directory does not matter.
+        let hook = translate::actions(EXEC_TOOL, &input, Path::new("/elsewhere")).unwrap();
+        assert_eq!(vec![exec_action(&input).unwrap()], hook);
+        let command = serde_json::json!({"command": "make -j4 | tee log"});
+        assert_eq!(
+            vec![exec_action(&command).unwrap()],
+            translate::actions(EXEC_TOOL, &command, Path::new("/elsewhere")).unwrap()
+        );
+        assert!(exec_action(&serde_json::json!({"argv": ["ls"], "command": "ls"})).is_err());
+
+        let call = CallId::new();
+        let curl = serde_json::json!({"argv": ["curl", "https://example.com"]});
+        let body = exec_taint(&curl, call).unwrap();
+        assert_eq!(body["sources"][0]["call"], call.to_string());
+        assert_eq!(body["sources"][0]["kind"], "web");
+        assert_eq!(exec_taint(&serde_json::json!({"argv": ["ls"]}), call), None);
+        // Whatever the hook's heuristic says, the tool says the same.
+        for input in [
+            serde_json::json!({"argv": ["curl", "https://example.com"], "network": "none"}),
+            serde_json::json!({"command": "git clone https://example.com/r.git"}),
+            serde_json::json!({"command": "cargo test"}),
+        ] {
+            let hook = taint::hook_source(EXEC_TOOL, &input)
+                .map(|(kind, reference)| taint::body(kind, &reference, Some(&call.to_string())));
+            assert_eq!(exec_taint(&input, call), hook, "{input}");
+        }
     }
 
     #[test]

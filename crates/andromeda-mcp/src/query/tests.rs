@@ -47,6 +47,7 @@ fn call(daemon: &Daemon, session: Option<&str>, tool: &str, input: &Value) -> Va
         session: session.map(str::to_owned),
         tokens: vec!["agw_secret_token_value_000000".to_owned()],
         tools: Vec::new(),
+        exec: None,
     };
     let cancelled = AtomicBool::new(false);
     let calls = CallTable::default();
