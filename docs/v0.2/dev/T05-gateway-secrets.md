@@ -939,7 +939,8 @@ pub trait UsageLedger: Send + Sync {
 | `gateway_busy` | 503 | `overloaded_error` | `server_error` | `UNAVAILABLE` | 不设（允许 SDK 退避重试） |
 | `upstream_unavailable`、`upstream_timeout` | 502、504 | `api_error` | `server_error` | `UNAVAILABLE`、`DEADLINE_EXCEEDED` | 不设 |
 | `upstream_auth_failed` | 上游的 401 或 403 | `authentication_error` / `permission_error` | `invalid_request_error` | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `false` |
-| `internal_error` | 500（审计或账本不可用时 503，§4.12） | `api_error` | `server_error` | `INTERNAL` | `false` |
+| `internal_error` | 500 | `api_error` | `server_error` | `INTERNAL` | `false` |
+| `storage_unavailable`（审计或账本写不了、卡住，§4.12，00 §4.4） | 503 | `api_error` | `server_error` | `UNAVAILABLE` | `false`（重启 `andromedad` 之前重试无用） |
 | `upstream_error`（服务商自己的错误状态，错误体因命中密钥扫描或被压缩而扣下，§4.6.5） | 服务商的状态 | 按状态：429 `rate_limit_error`，503/529 `overloaded_error`，其余 4xx `invalid_request_error`，5xx `api_error` | 429 `rate_limit_exceeded`，其余同左按类 | 429 `RESOURCE_EXHAUSTED`，503/529 `UNAVAILABLE`，4xx `INVALID_ARGUMENT`，5xx `INTERNAL` | 不设；服务商的 `retry-after` 照传 |
 
 错误类型名与 SDK 对 `x-should-retry`、`retry-after` 的处理都是**待核实**，由契约测试锁定；即使 SDK 不认这个头，重试也只会再被拒一次，不产生花费。

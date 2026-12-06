@@ -9,7 +9,7 @@ use crate::registry::Family;
 
 /// Every code the gateway answers with (T05 §4.9); a test checks that each
 /// has its row in the table and that the crate uses no other.
-pub const CODES: [&str; 14] = [
+pub const CODES: [&str; 15] = [
     "bad_request",
     "budget_exhausted",
     "forbidden",
@@ -20,6 +20,7 @@ pub const CODES: [&str; 14] = [
     "provider_unknown",
     "secret_missing",
     "stopped",
+    "storage_unavailable",
     "upstream_auth_failed",
     "upstream_error",
     "upstream_timeout",
@@ -167,7 +168,9 @@ impl Refusal {
             ("not_found" | "provider_unknown", _) => {
                 ("not_found_error", "invalid_request_error", "NOT_FOUND")
             }
-            ("stopped" | "upstream_unavailable", _) => ("api_error", "server_error", "UNAVAILABLE"),
+            ("stopped" | "storage_unavailable" | "upstream_unavailable", _) => {
+                ("api_error", "server_error", "UNAVAILABLE")
+            }
             ("upstream_timeout", _) => ("api_error", "server_error", "DEADLINE_EXCEEDED"),
             // A provider's own error, its body withheld: by its status.
             ("upstream_error", 429) => (
@@ -229,7 +232,7 @@ mod tests {
             "provider_unknown" | "secret_missing" => 422,
             "budget_exhausted" => 429,
             "upstream_unavailable" => 502,
-            "gateway_busy" | "stopped" => 503,
+            "gateway_busy" | "stopped" | "storage_unavailable" => 503,
             "upstream_timeout" => 504,
             _ => 500,
         };

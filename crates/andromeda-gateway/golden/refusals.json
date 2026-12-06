@@ -605,6 +605,67 @@
       }
     }
   },
+  "storage_unavailable 503": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "storage_unavailable"
+        },
+        "error": {
+          "message": "[andromeda:storage_unavailable] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "storage_unavailable"
+        },
+        "error": {
+          "code": 503,
+          "message": "[andromeda:storage_unavailable] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "storage_unavailable",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "storage_unavailable"
+        },
+        "error": {
+          "code": "storage_unavailable",
+          "message": "[andromeda:storage_unavailable] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    }
+  },
   "upstream_auth_failed 401": {
     "anthropic": {
       "body": {
