@@ -94,6 +94,26 @@ class ListFileTests(unittest.TestCase):
         self.assertLess(step.index("exit 1"), step.index("chmod u-s,g-s"))
         self.assertTrue(step.rstrip().endswith('test -z "$(find / -xdev -type f -perm /6000 -print -quit)"'))
 
+    def test_secret_allowlist_is_valid(self):
+        allowed = checks.secret_allowlist((IMAGES / "secrets.allow").read_text())
+        self.assertTrue(all(path.startswith("/usr/lib/") for _, path in allowed))
+
+    def test_malformed_lists_are_refused(self):
+        cases = [
+            (checks.deny_patterns, "labwc\n"),                          # no reason
+            (checks.deny_patterns, "Labwc  # upper case\n"),
+            (checks.deny_patterns, "labwc  # a\nlabwc  # b\n"),           # duplicate
+            (checks.deny_patterns, "labwc wayvnc  # two fields\n"),
+            (checks.setuid_allowlist, "0755 root:root /usr/bin/su  # no setuid bit\n"),
+            (checks.setuid_allowlist, "4755 root /usr/bin/su  # no group\n"),
+            (checks.setuid_allowlist, "4755 root:root usr/bin/su  # relative\n"),
+            (checks.secret_allowlist, "token /usr/lib/x  # unknown rule\n"),
+            (checks.secret_allowlist, "private-key lib/x  # relative\n"),
+        ]
+        for parse, text in cases:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse(text)
+
 
 def os_cli_stage():
     text = (ROOT / "images/linux/Containerfile").read_text()
