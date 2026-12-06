@@ -32,11 +32,13 @@ use super::codec::{read_frame, write_frame};
 use super::config::SpawnerConfig;
 use super::process::{self, Launch, Placement};
 use crate::launcher::selfcheck::{self, SelfcheckArgs, SelfcheckReport};
+use crate::package::blocked::BlockedScan;
 use crate::package::integrity::{self, Anchors};
 use crate::package::journal::{self, Journal, Pending, PolicyOriginal, Withdrawal};
 use crate::package::preflight::{self, Protected};
 use crate::package::{
-    self, APT_CAPS, APT_GET, ARCHIVES, AptResolved, AptSpec, DPKG_DEB, POLICY_RC_D, inventory,
+    self, APT_CAPS, APT_GET, ARCHIVES, AptResolved, AptSpec, DPKG_DEB, POLICY_RC_D,
+    READ_ONLY_ANCHORS, inventory,
 };
 use crate::profile::{DenySet, deny_set};
 use crate::proto::{
@@ -442,6 +444,7 @@ fn failed_before_start(request: &AptRequest, error: String) -> AptDone {
         audited: Vec::new(),
         new_privileged: Vec::new(),
         inventory_truncated: false,
+        read_only_anchor: Vec::new(),
         error: Some(error),
     }
 }
@@ -727,6 +730,34 @@ struct RunState {
     leftovers: u32,
     refused: Vec<PreflightFinding>,
     error: Option<String>,
+    /// What the phases' forwarded output says about the read-only anchors
+    /// (D4); only under `read_only`.
+    blocked: Option<BlockedScan>,
+}
+
+impl RunState {
+    fn new(blocked: Option<BlockedScan>) -> Self {
+        Self {
+            unsettled: false,
+            killed: false,
+            backstop: false,
+            failed: false,
+            phase: None,
+            exit_code: None,
+            signal: None,
+            leftovers: 0,
+            refused: Vec::new(),
+            error: None,
+            blocked,
+        }
+    }
+
+    /// Forwarded output of stream 0 (standard output) or 1 (standard error).
+    fn saw(&mut self, stream: usize, bytes: &[u8]) {
+        if let Some(scan) = &mut self.blocked {
+            scan.push(stream, bytes);
+        }
+    }
 }
 
 /// One apt run, from the snapshot to the check.
@@ -779,18 +810,15 @@ async fn run(
     let roots = inventory::roots();
     let before = raised(|| inventory::take(&roots, &ctx.inventory_skip));
     let mut journaled = false;
-    let mut st = RunState {
-        unsettled: false,
-        killed: false,
-        backstop: false,
-        failed: false,
-        phase: None,
-        exit_code: None,
-        signal: None,
-        leftovers: 0,
-        refused: Vec::new(),
-        error: None,
-    };
+    // Every anchor the launcher binds: the system's and the deployment's.
+    let mut st = RunState::new((anchors == AnchorMode::ReadOnly).then(|| {
+        BlockedScan::new(
+            READ_ONLY_ANCHORS
+                .iter()
+                .map(PathBuf::from)
+                .chain(ctx.read_only.iter().cloned()),
+        )
+    }));
     let mut policy = None;
     let phases: &[AptPhase] = match request.operation {
         AptOperation::Update => &[AptPhase::Update],
@@ -919,6 +947,7 @@ async fn run(
         audited: report.audited,
         new_privileged: after.new_since(&before),
         inventory_truncated: before.truncated || after.truncated,
+        read_only_anchor: st.blocked.map(BlockedScan::finish).unwrap_or_default(),
         error: st.error,
     }
 }
@@ -1332,12 +1361,18 @@ impl Launcher<'_> {
                     Ok(n) if n > 0 => match capture.as_deref_mut() {
                         Some(buf) if buf.len() < MAX_LISTING => buf.extend_from_slice(&out_buf[..n]),
                         Some(_) => {}
-                        None => { let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await; }
+                        None => {
+                            st.saw(0, &out_buf[..n]);
+                            let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await;
+                        }
                     },
                     _ => stdout = None,
                 },
                 read = process::read_some(&mut stderr, &mut err_buf) => match read {
-                    Ok(n) if n > 0 => { let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await; }
+                    Ok(n) if n > 0 => {
+                        st.saw(1, &err_buf[..n]);
+                        let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await;
+                    }
                     _ => stderr = None,
                 },
                 message = inbox.recv() => match message {
@@ -1367,12 +1402,18 @@ impl Launcher<'_> {
                         Ok(n) if n > 0 => match capture.as_deref_mut() {
                             Some(buf) if buf.len() < MAX_LISTING => buf.extend_from_slice(&out_buf[..n]),
                             Some(_) => {}
-                            None => { let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await; }
+                            None => {
+                                st.saw(0, &out_buf[..n]);
+                                let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await;
+                            }
                         },
                         _ => stdout = None,
                     },
                     read = process::read_some(&mut stderr, &mut err_buf) => match read {
-                        Ok(n) if n > 0 => { let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await; }
+                        Ok(n) if n > 0 => {
+                            st.saw(1, &err_buf[..n]);
+                            let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await;
+                        }
                         _ => stderr = None,
                     },
                 }
@@ -1646,18 +1687,7 @@ async fn run_selfcheck(
     };
     let spec = launcher.spec(AptPhase::Selfcheck, None, args.to_args());
     let mut stdout = Vec::new();
-    let mut st = RunState {
-        unsettled: false,
-        killed: false,
-        backstop: false,
-        failed: false,
-        phase: None,
-        exit_code: None,
-        signal: None,
-        leftovers: 0,
-        refused: Vec::new(),
-        error: None,
-    };
+    let mut st = RunState::new(None);
     // The selfcheck exits 1 when a check fails; the report says which.
     let _ = launcher
         .launch(spec, Some(&mut stdout), &mut st, inbox, out)

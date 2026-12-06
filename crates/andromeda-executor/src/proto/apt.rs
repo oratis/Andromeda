@@ -411,6 +411,12 @@ pub struct AptDone {
     /// The inventory hit its limit: `new_privileged` may be incomplete
     /// (#187 review: the limit was silent).
     pub inventory_truncated: bool,
+    /// The read-only anchors the run's output shows were in the way
+    /// (T06-18, D4; only under `anchors = "read_only"`): best effort, from
+    /// `EROFS` and `EBUSY` lines ([`crate::package::blocked`]). A hint for
+    /// the person, not evidence: the output is the package's.
+    #[serde(default)]
+    pub read_only_anchor: Vec<String>,
     pub error: Option<String>,
 }
 

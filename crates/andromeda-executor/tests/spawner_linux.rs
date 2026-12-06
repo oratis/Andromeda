@@ -3807,6 +3807,13 @@ r caps "$(grep -E '^Cap(Eff|Bnd|Amb)' /proc/self/status | tr -s '\t ' ':' | tr '
 if grep -qa spawner /proc/{helper_pid}/cmdline 2>/dev/null; then r ns_proc visible; else r ns_proc hidden; fi
 if [ -e {sock} ]; then r ns_sock visible; else r ns_sock hidden; fi
 if awk '$5 == "/etc/apt" {{ split($6, o, ","); for (i in o) if (o[i] == "ro") f = 1 }} END {{ exit !f }}' /proc/self/mountinfo; then r ns_anchor read_only; else r ns_anchor plain; fi
+# D4: under the namespace, writes the shell reports as they are (EROFS) and
+# the removal of a mount point (EBUSY), for read_only_anchor.
+if awk '$5 == "/etc/apt" {{ split($6, o, ","); for (i in o) if (o[i] == "ro") f = 1 }} END {{ exit !f }}' /proc/self/mountinfo; then
+  : > /etc/apt/sources.list.d/pm-visible.list
+  : > {lib}/pm-visible
+  rmdir /etc/apt
+fi
 if umount /etc/apt 2>/dev/null || umount -l /run 2>/dev/null; then r ns_umount allowed; else r ns_umount blocked; fi
 exit 0
 "#,
@@ -4301,6 +4308,30 @@ fn apt_channel_detects_restores_and_withdraws() {
             findings.contains_key(blocked),
             !read_only,
             "{blocked}: {}",
+            show(0)
+        );
+    }
+    // D4: the anchors in the way, from the run's EROFS and EBUSY lines;
+    // nothing without the namespace.
+    let lib = format!("/opt/andromeda-pm-test-{}/lib", std::process::id());
+    let in_the_way = if read_only {
+        json!(["/etc/apt", lib])
+    } else {
+        json!([])
+    };
+    assert_eq!(
+        runs[0]["end"]["read_only_anchor"],
+        in_the_way,
+        "{}",
+        show(0)
+    );
+    if read_only {
+        assert!(
+            runs[0]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("Device or resource busy"),
+            "{}",
             show(0)
         );
     }

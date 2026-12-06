@@ -8,6 +8,7 @@
 //! request.
 
 pub mod accounts;
+pub mod blocked;
 pub mod preflight;
 
 #[cfg(unix)]

@@ -399,7 +399,12 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   与 §9 第 1 条的设想不同的一处：pid 1 不转发信号。apt-get 不是 pid 1，工作进程的 TERM 按进程组或 cgroup 发出，直接到达 apt-get；pid 1 没有处理函数的信号被内核丢弃，它照常等待。设想里“KILL 其余进程并等待清空”由 pid 1 的退出完成（内核的做法，见上）。整个实现不用 `unsafe`（工作区禁止）：进程经 `Command` 启动，挂载经 `rustix`。
 - **仍只检测加恢复的**：账户文件（`adduser` 写 `passwd+` 再改名进来，绑定会让它 `EBUSY`，每个建系统用户的包都会坏）；`/etc/ld.so.cache`（`ldconfig` 改名进来，必须可写）与 `/etc/ld.so.conf*`（只审计）；不存在的锚点（绑定需要已存在的挂载点，而在命名空间里新建文件会建到宿主上）：其中 `/etc/ld.so.preload` 的使用者 ld.so 总在，T12 应该随镜像带一个空的、root 所有 0644 的 `/etc/ld.so.preload`，检查随之从“不存在”变成“不变且为空”（T12 的后续）；可写目录里的新名字（例如 `/usr/bin/andromeda-x`）；状态卷的属主与权限。
 - **新前提：硬链接**。绑定保护的是路径，不是 inode：锚点里的普通文件若另有名字（链接数大于 1），那个名字就是绑定管不到的可写别名。`read_only` 下工作进程每次运行前检查（`hard_linked_anchor`），有则拒绝运行（`integrity`，在任何写入之前）。
-- **会坏的包**：正是今天完整性检查会抓到的那一类，现在更早失败：写锚点的维护脚本，例如安装或升级 `libpam-systemd` 一类 PAM 模块时的 `pam-auth-update`、添加 apt 源或密钥的厂商包、改 sudoers 的脚本。它们在 dpkg 里遇到 `EROFS`，运行以 `failed` 结束，dpkg 留在半配置状态，由人用 `remove` 收尾，与现在一样。什么都没改，所以不撤回通道；运行后的完整性检查照跑（它仍是账户文件与新名字的检测层，也是命名空间的自检）。D4 设想的结果字段 `read_only_anchor: [路径]`（从 dpkg 的输出里尽力找出被拦的锚点）尚未实现，现在只能从运行的输出里看到 `Read-only file system`。
+- **会坏的包**：正是今天完整性检查会抓到的那一类，现在更早失败：写锚点的维护脚本，例如安装或升级 `libpam-systemd` 一类 PAM 模块时的 `pam-auth-update`、添加 apt 源或密钥的厂商包、改 sudoers 的脚本。它们在 dpkg 里遇到 `EROFS`，运行以 `failed` 结束，dpkg 留在半配置状态，由人用 `remove` 收尾，与现在一样。什么都没改，所以不撤回通道；运行后的完整性检查照跑（它仍是账户文件与新名字的检测层，也是命名空间的自检）。结果里的 `read_only_anchor: [路径]`（D4）列出被拦的锚点：工作进程把转发的每一行输出交给 [`package/blocked.rs`](../../../crates/andromeda-executor/src/package/blocked.rs)，
+  带 `Read-only file system`、`Device or resource busy`（改名到锚点上或删除挂载点）或 Python 的 `[Errno 30]`、`[Errno 16]` 的行里，凡是落在某个只读锚点（系统的六个与部署自己的）之内的绝对路径，记下那个锚点；
+  含 `..` 的路径不算，前缀相同的兄弟路径（`/etc/apt-old`）也不算，单行在 8 KiB 处截断。只在 `read_only` 下扫描。
+  这只是给人的提示，不是证据：输出由包自己写，包可以编造，也可以不打印；运行的结果与完整性检查都不依赖它。apt 以空环境运行，所以是 C locale 的英文消息。
+  `apt_done` 与 API 的 `exit` 行都带这个字段（`apt_done` 里缺省为空，旧的助手也能读），也随 `exec.finished` 进审计。
+  测试：`blocked.rs` 的单元测试（dpkg、shell、`mv`、`rmdir`、Python 的消息，跨块与跨流的行，截断）；`tests/spawner_linux.rs` 的维护脚本在命名空间下对 `/etc/apt` 与部署的库目录各写一次、`rmdir /etc/apt` 一次，断言结果为这两个锚点，`detection` 下为空。
 - **报告**：助手的 `root_package_manager` 多 `anchors: "read_only" | "detection"`（自检决定之前为 `detection`），经 `attest::HandshakeFacts.root_package_manager` 交给 T07：`package_channel_detection_only` 只在 `anchors = "detection"` 时报（D3 (a)）。
 - **容器**：Docker 默认不授予 `CAP_SYS_ADMIN`，默认的 AppArmor 配置也拒绝 `mount`，所以容器里是 `detection`；不推荐为此 `--cap-add SYS_ADMIN`（它同时放开 Docker seccomp 的一大片，并且通常要 `apparmor=unconfined`）。CI 另有 `executor-docker-namespace` 作业用 `--cap-add SYS_ADMIN --security-opt apparmor=unconfined` 跑同一套测试，断言为 `read_only`。
 

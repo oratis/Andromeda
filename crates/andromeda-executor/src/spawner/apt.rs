@@ -360,6 +360,7 @@ fn done(request: &AptRequest, outcome: AptOutcome, error: &str) -> AptDone {
         audited: Vec::new(),
         new_privileged: Vec::new(),
         inventory_truncated: false,
+        read_only_anchor: Vec::new(),
         error: Some(error.to_owned()),
     }
 }
