@@ -637,7 +637,7 @@ jobs:
 fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需要另做周戳。arm64 的 VM 测试需要 KVM，
 `ubuntu-24.04-arm` 上是否可用**待核实**；不可用时 arm64 VM 只在夜间以 TCG 跑并不判启动时间。
 
-**现状（T17-5）**：[`images.yml`](../../../.github/workflows/images.yml) 有 `container` 与 `merge` 两个 job，`vm` 留给 T17-11（M3）。
+**现状（T17-5）**：[`images.yml`](../../../.github/workflows/images.yml) 有 `container` 与 `merge` 两个 job，T12-14 加了 `sources`，`vm` 留给 T17-11（M3）。
 
 `container` 的矩阵是 amd64、arm64 两个架构，各在原生 runner 上运行；`profile` 写成 `[cli, gui]`，并用 `exclude` 去掉 `gui`，直到 T12-9。
 每一步在三种触发下的行为：
@@ -652,13 +652,18 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 | `sudo test-container-boot.sh` | 是 | 是 | 是 |
 | `docker save` 并上传 `image-<profile>-<arch>`，保留 3 天，供 acceptance 复用 | 是 | 否 | 否 |
 | 上传 digest 文件 `digest-<profile>-<arch>` | 否 | 是 | 否 |
+| 从只创建、不启动的容器取出 `/var/lib/dpkg/status`，连同镜像 digest（main 上是推送的 digest，其余是本地镜像 ID）上传 `dpkg-<profile>-<arch>`（T12-14） | 是 | 是 | 是 |
 | 上传证据（各脚本输出、`layer-budget.json`、SBOM、buildx 元数据），`if: always()` | 是 | 是 | 是 |
 
 表中第 4 至 6 行的检查（层预算到启动测试）自 T17-14 起在复合 action [`.github/actions/image-checks`](../../../.github/actions/image-checks/action.yml) 里，
 `release.yml` 的 `images` job 跑同一个 action，发布的镜像与每次提交的镜像过的是同一组检查（§4.8.5）。
 
+`sources`（T12-14，T12 §4.13）：每次运行都用 [`sources.py`](../../../images/linux/scripts/sources.py) 按 snapshot.debian.org 的清单取镜像里每个 Debian 包的源码包（文件先从 deb.debian.org 取），
+所以取不到源码的包在 PR 上就失败，不会等到 main。`actions/cache` 缓存下载的文件，只为少给 snapshot.debian.org 添负担，缓存里的文件与新下载的一样核对。
+只有本仓库的 push main 推送：`oras push` 出 `:sha-<7 位提交号>-sources`（注解里有提交号与各镜像 digest），再把 `:edge-sources` 移过去；推送、登录、装 oras 的步骤都只在这时运行。
+
 `merge`（只在 push main 时运行）：下载两个架构的 digest，确认两者都在，用 `docker buildx imagetools create` 打出 `ghcr.io/oratis/andromeda:sha-<7 位提交号>-<profile>`；
-只要有一个架构的 `container` 失败，`merge` 就不运行。
+只要有一个架构的 `container` 失败，`merge` 就不运行。`merge` 还要等 `sources`（先源码，后镜像）：源码推不出去，镜像就不打标签。
 
 与上文大纲的出入：
 
@@ -916,7 +921,6 @@ jobs:
 | 产物或 job | 工作项 |
 |---|---|
 | `gui` 镜像（`images` 与 `release` 的 `profile` 只有 `cli`） | T12-9 |
-| `sources`：GPL 源码 OCI 制品 `:<版本>-sources`，发布资产为后备 | T12-14 的收集脚本；接入后 `release` 先推源码、后打镜像标签（T12 §4.13），并用同一无密钥身份签名（§4.10） |
 | `vm`：VM 磁盘与 microVM 产物 | T12-10 至 T12-13、T17-11 |
 | `acceptance`：两个架构的验收门（G-P1） | T17-8（`acceptance.yml`）、T17-15 |
 | `macos`：DMG | T14 |
@@ -1070,7 +1074,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 | FreeBSD 软件包等 | `freebsd`（未实现：T15） | 有 | `SHA256SUMS` |
 | `andromeda-<版本>-arm64.apk` | `android`（未实现：T16） | 有 | APK 签名（密钥由谁持有等 T16）+ `SHA256SUMS` |
 | CLI：`andromeda-<标签>-<目标>.tar.gz`（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`aarch64-apple-darwin`） | `cli` | syft 读 `cargo auditable` 嵌入的依赖清单，`andromeda-<标签>-<目标>.spdx.json` | `SHA256SUMS` 的签名；另有构建来源证明 |
-| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`，推不出去时为发布资产；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources`（未实现：T12-14 的收集脚本） | — | 发布资产由 `SHA256SUMS` 覆盖。OCI 制品由 `release` 用同一个无密钥身份 `cosign sign`：Q9 只点名镜像与 `SHA256SUMS`，这一条是 T17-14 定的，同一个 job、同一个信任根，不多出东西；不要时去掉那一步签名与说明里对应的验证命令即可 |
+| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`（发布资产后备未做，见 §4.8.5）；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources` 收集，`release` 推送 | — | 发布资产由 `SHA256SUMS` 覆盖。OCI 制品由 `release` 用同一个无密钥身份 `cosign sign`：Q9 只点名镜像与 `SHA256SUMS`，这一条是 T17-14 定的，同一个 job、同一个信任根，不多出东西；不要时去掉那一步签名与说明里对应的验证命令即可 |
 | `SHA256SUMS`、`SHA256SUMS.sigstore.json` | `release` | — | `cosign sign-blob`，Sigstore bundle |
 
 **签名（Q9，T17-14 实现）**：仓库所有者 2026-12-06 决定（“全部按照推荐进行”），见 [README](./README.md#7-需要你决定的问题) 的 Q9 与本文 §9 问题 3。
@@ -1166,7 +1170,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 |---|---|---|---|
 | `release.yml` | `release` | `contents`、`packages`、`id-token`、`attestations` | 创建 release；推镜像、签名与证明；无密钥签名；构建来源证明（§4.10） |
 | `release.yml` | `precheck`、`cli`、`images` | 无，只有 `contents: read` | 构建与检查，产物以工件交给 `release` |
-| `images.yml` | `container`、`merge` | `packages` | 推 `sha-` 镜像与层缓存，只在本仓库的 push main 与夜间运行（§4.8.2）；不签名 |
+| `images.yml` | `container`、`sources`、`merge` | `packages` | 推 `sha-` 镜像与层缓存，只在本仓库的 push main 与夜间运行；`sources` 只在 push main 推 `:sha-<短号>-sources` 与 `:edge-sources`（§4.8.2）；不签名 |
 | `ci.yml`、`m0-footprint.yml`、`pins.yml`、`providers-live.yml` | 全部 | 无 | `pins.yml` 用 App 令牌开 PR，不用 `GITHUB_TOKEN` 的写权限 |
 
 `id-token: write` 与 `attestations: write` 只出现在第一行；`tests/ci/test_release_workflow.py` 检查所有工作流。

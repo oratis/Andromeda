@@ -894,10 +894,34 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 **不采用书面提供**（GPLv2 §3b）：那样项目要在三年内按请求提供源码，构建也得足够可复现才能兑现。
 
 **分工。**
-- T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
+- T12-14：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
 - T17-14（Q9 发布签名已决定，仓库所有者 2026-12-06：“全部按照推荐进行”）：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
 
-  现状：`release.yml` 已有（T17 §4.8.5），`sources` job 还没有，因为它要用的收集还没有实现；T12-14 的收集脚本就绪后，按上面“先源码，后镜像”的顺序接进 `release` job。
+**现状（T12-14）。** 收集、清单、注解、`images.yml` 与 `release.yml` 的接入、npm 检查都已实现；VM 的源码随 VM 产物（T12-10 至 T12-13），发布资产后备没有做（见下）。
+- [`sources.py`](../../../images/linux/scripts/sources.py)（只用标准库）直接读镜像的 `/var/lib/dpkg/status`（容器只创建、不启动），
+  取每个已安装包的 `Source:`（带版本的用其版本，否则用包的版本）。对 `rust:1.100.1-trixie` 实测，结果与 `dpkg-query -W -f '${source:Package} ${source:Version}'` 逐行相同：
+  195 个源码包，其中 72 个的 `Source:` 带版本。
+- **文件名以 `.dsc` 为准**：snapshot.debian.org 的 `srcfiles?fileinfo=1` 会把同一个文件列在多个名字下。
+  例如 `less` 668-1 的上游 tarball 也叫 `less_710+really668.orig.tar.gz`，因为后来的版本复用了它。所以先按 `<源码包>_<去掉 epoch 的版本>.dsc` 找到唯一的 `.dsc`，
+  按 SHA-1 下载并核对；再按 `.dsc` 的 `Checksums-Sha256` 列出的名字逐个下载，同时核对 snapshot 的 SHA-1 与 `.dsc` 给的 SHA-256 和大小。
+  任何一项不符、文件名不安全（`/`、`..`）、或所有来源都取不到，整次运行失败。已在目录里且核对通过的文件不再下载，所以 CI 缓存只省流量、不改结果。
+- **文件先从归档本身取**：snapshot.debian.org 前面的 CDN 没缓存的文件来得很慢（实测一个 1.8 MB 的 tarball 用了约 90 秒，缓存过的 94 MB 文件 40 MB/s）。
+  所以每个文件先按 snapshot 给的池路径从 deb.debian.org（`debian`、`debian-security`）取，那里 404 或连续失败两次再按 SHA-1 从 snapshot 取。
+  核对与来源无关：镜像给的字节不符就失败，不再去 snapshot 重试。池路径只接受 `/pool/…` 且不含 `..`。
+- 产出：`files/<源码包>_<版本>/`（目录名不含 epoch，与 `dpkg-source` 一致）、`manifest.json`（提交号；按 `<profile>/<架构>` 的镜像 digest；
+  每个源码包的名称、版本、`.dsc` 的 SHA-256、各文件的名称、SHA-1、SHA-256、大小，以及带着它的镜像）、`sources.tar`
+  （按名称排序，属主 0:0，权限 0644/0755，mtime 为提交时间；相同输入得到相同字节）。
+  实测：两次运行的 `sources.tar` 字节相同，`dpkg-source -x` 能在 trixie 里解开每个包。
+- `sources.py annotations` 写出 `oras push --annotation-file`：`org.opencontainers.image.revision`、`org.opencontainers.image.created`（提交时间，
+  所以同样的输入推出同样的 manifest digest）、`io.andromeda.images`（镜像 digest 的 JSON）、源码包个数。清单的提交号不符、或给了 `--image` 而 digest 不完全相同，都失败。
+  artifactType 为 `application/vnd.oratis.andromeda.sources.v1+tar`，两层分别是 `sources.tar` 与 `manifest.json`。用固定版本的 oras 1.4.0 对本地 registry 实测：
+  本地 OCI 布局与直接推送得到同一个 digest，`oras cp` 按 digest 推送不带标签，`oras pull` 取回的文件逐字节相同。
+- `images.yml`：每次运行都收集（PR 上就能发现取不到源码的包），只有 push main 推送，`merge` 等 `sources` 完成才打镜像标签（T17 §4.8.2）。
+- `release.yml`：只读的 `sources` job 收集；`release` 按 digest 推送、签名，说明的验证命令里有它，打标签时先源码后镜像（T17 §4.8.5）。
+- **发布资产后备没有做**：协调方的决定要求正式版带“与镜像并列发布的源码制品”，`release` 推不出去就失败，可以重跑失败的 job；为推送失败另备一条发布路径，反而会让门变松。
+- npm：[`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 在写 `npm.txt` 的同时检查：只能按 GPL 或 LGPL 使用的包（`MIT OR GPL-2.0` 这样有非 GPL 选项的不算）
+  在自己的目录里（不含嵌套的 `node_modules`）有 `.node` 文件，就让镜像构建失败。
+- 测试：[`test_sources.py`](../../../tests/ci/test_sources.py) 用假的 snapshot.debian.org 覆盖上面每一条，工作流的顺序与权限在 `test_release_workflow.py`；25 个变异全部被测试抓到。
 
 ### 4.14 失败路径
 
@@ -1142,6 +1166,7 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
 5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06；仓库所有者同日确认：“全部按照推荐进行”，ghcr 的包随之公开，见 T17 §4.8.2）。不采用书面提供。
    **正式发布要等 T12-14，预发布不等（协调方，2026-12-06）**：`release.yml` 拒绝没有已发布源码制品的正式版标签；`-rc`、`-beta` 预发布可以先发，说明里写明 Debian 快照日期与 snapshot.debian.org 上对应源码的位置（T17 §4.8.5）。T12-14 因此提前。
+   T12-14 已实现（§4.13 的现状）：此后每个标签都带 `:<版本>-sources`，预发布也一样。
    理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 T17-14；Q9 已于 2026-12-06 决定（T17 §4.10）。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
 7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A；仓库所有者同日确认：“全部按照推荐进行”）。已在 T12-5（#176）实现。T06 §10 第 9 条与本文 §4.15 由此一致。

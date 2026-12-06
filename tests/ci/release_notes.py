@@ -13,13 +13,15 @@ digest, its tags and its per-architecture digests:
     {"cli": {"index": "sha256:…", "tags": ["0.2.0-cli", "0.2-cli"],
              "platforms": {"amd64": "sha256:…", "arm64": "sha256:…"}}}
 
-GPL sources (coordinator, 2026-12-06; T12 §9 #5): a final release carries the
-sources artifact of the image's Debian packages (T12-14), given as
-`sources.json` (`{"ref": "ghcr.io/…:<version>-sources", "digest": "sha256:…"}`);
-`render` refuses a final release without it. A pre-release may ship before
-T12-14: its notes name the Debian snapshot the image was installed from
-(`ARG DEBIAN_SNAPSHOT` in images/linux/Containerfile unless given) and where
-the matching sources are, on snapshot.debian.org at that date.
+GPL sources (coordinator, 2026-12-06; T12 §9 #5, §4.13): a final release
+carries the sources artifact of the image's Debian packages (T12-14), given as
+`sources.json` (`{"ref": "ghcr.io/oratis/andromeda:<version>-sources",
+"digest": "sha256:…"}`); `render` refuses a final release without it, and the
+notes give the pull command and, under Verify, its signature check. A
+pre-release without one (none since T12-14: release.yml builds the sources for
+every tag) names the Debian snapshot the image was installed from (`ARG
+DEBIAN_SNAPSHOT` in images/linux/Containerfile unless given) and where the
+matching sources are, on snapshot.debian.org at that date.
 
 `script` prints the shell commands of the notes' "Verify" section, exactly as
 printed there, followed by a provenance check of every file in SHA256SUMS.
@@ -63,7 +65,6 @@ CERTIFICATE_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 # What release.yml cannot build yet, with the task that brings it (T17 §4.8.5).
 PENDING = [
     ("the `gui` image", "T12-9"),
-    ("the GPL source artifact for the image's Debian packages (`:<version>-sources`)", "T12-14"),
     ("VM disk images and the microVM artifacts", "T12-10 to T12-13, T17-11"),
     ("the macOS app (DMG)", "T14"),
     ("FreeBSD packages", "T15"),
@@ -146,15 +147,25 @@ def debian_snapshot(containerfile=CONTAINERFILE):
     raise ValueError(f"{containerfile}: no ARG DEBIAN_SNAPSHOT=")
 
 
+def check_sources(sources):
+    ref, digest = sources.get("ref", ""), sources.get("digest", "")
+    if (not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+            or not re.fullmatch(re.escape(IMAGE_REPOSITORY) + r":[0-9A-Za-z._-]+-sources", ref)):
+        raise ValueError(f"sources.json needs a ref {IMAGE_REPOSITORY}:<version>-sources and a sha256 digest,"
+                         f" not {sources!r}")
+
+
 def sources_section(prerelease, sources, snapshot):
     """Where the source of the image's Debian packages is (GPL)."""
     if sources is not None:
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", sources.get("digest", "")) or not sources.get("ref"):
-            raise ValueError(f"sources.json needs a ref and a sha256 digest, not {sources!r}")
+        check_sources(sources)
         return ["", "## Sources", "",
-                "The source packages of every Debian package in the images (GPL and the rest),"
-                " as an OCI artifact signed like the images:", "",
-                "```sh", f"oras pull {sources['ref']}@{sources['digest']}", "```"]
+                "The source packages of every Debian package in the images (GPL and the rest), at the exact"
+                f" versions the images carry, as an OCI artifact signed like the images: `{sources['ref']}`."
+                " `sources.tar` holds one directory per source package (`dpkg-source -x <package>.dsc`"
+                " unpacks it) and `manifest.json`, which lists every package with the images that carry it"
+                " and the image digests above.", "",
+                "```sh", f"oras pull {IMAGE_REPOSITORY}@{sources['digest']}", "```"]
     if not prerelease:
         raise ValueError("a final release needs its GPL sources artifact (T12-14); "
                          "only a pre-release may ship without it (coordinator, 2026-12-06)")
@@ -204,6 +215,10 @@ def render(tag, prerelease, sums, images, snapshot=None, sources=None):
             out += [f"cosign verify-attestation --type spdxjson {IMAGE_REPOSITORY}@{digest} \\",
                     cosign_identity_flags() + " > /dev/null"]
         out += ["```"]
+    if sources is not None:
+        out += ["", "The sources artifact:", "",
+                "```sh", f"cosign verify {IMAGE_REPOSITORY}@{sources['digest']} \\", cosign_identity_flags(),
+                "```"]
     out += [
         "", "The downloads, from the directory that holds them and `SHA256SUMS`"
         " (on macOS, `shasum -a 256 --check --ignore-missing SHA256SUMS`):", "",
