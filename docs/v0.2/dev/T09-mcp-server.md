@@ -516,7 +516,7 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 - `tools/list` 的全文锁定在 `crates/andromeda-mcp/golden/tools-list.json`（两个协议版本的应答逐字节相同）；改描述或 schema 要以 `UPDATE_GOLDEN=1` 重写并经评审。
   `initialize` 两个版本的应答已由 T09-2 的 `exact_output_lines_are_locked` 逐行锁定。
 - 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，26 种情形）与 `golden/exec-results.txt`（3 个执行工具，20 种情形）。
-  围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中进程的 `duration_ms` 记作 `<elapsed>`。
+  围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中与流中断的进程（没有 `exit` 事件，时长按时钟算）的 `duration_ms` 记作 `<elapsed>`（后者 #258 复审后）。
   守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字和一次命令的 stdout 里各有一次关闭围栏的企图，标记被中和。
   T09-8 评审后补上的情形：
   - 每个查询工具连不上 andromedad；`timeout_local`、`api_version_mismatch`、`principal_mismatch`、`secret_missing`、`provider_unknown`、带 `details` 的 `budget_exhausted`、

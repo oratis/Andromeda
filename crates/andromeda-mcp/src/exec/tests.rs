@@ -1091,6 +1091,17 @@ fn the_end_of_input_terminates_every_running_process() {
     drop(process);
 }
 
+/// `result` with its `duration_ms` shown as `<elapsed>`: without an exit
+/// event (still running, or the stream broke off) the duration is measured
+/// on the clock, and a golden must not depend on it.
+fn elapsed(mut result: Value) -> Value {
+    let shown = text(&result).to_owned();
+    let start = shown.find("\"duration_ms\": ").unwrap() + "\"duration_ms\": ".len();
+    let end = start + shown[start..].find(',').unwrap();
+    result["content"][0]["text"] = json!(format!("{}<elapsed>{}", &shown[..start], &shown[end..]));
+    result
+}
+
 /// T09 §6, T09-8: what the model reads from each execution tool, success
 /// and error, locked in `golden/exec-results.txt`. The command's output
 /// carries a token the server was given: it never appears.
@@ -1136,16 +1147,11 @@ fn exec_results_are_locked() {
     let process = daemon.process();
     process.send(accepted(EXEC)).unwrap();
     let server = Server::new(daemon, None);
-    let mut running = server.call(
+    let running = server.call(
         "andromeda_exec",
         &json!({"argv": ["sleep", "60"], "wait_seconds": 0}),
     );
-    // A running process's duration is the time since it started.
-    let shown = text(&running).to_owned();
-    let start = shown.find("\"duration_ms\": ").unwrap() + "\"duration_ms\": ".len();
-    let end = start + shown[start..].find(',').unwrap();
-    running["content"][0]["text"] = json!(format!("{}<elapsed>{}", &shown[..start], &shown[end..]));
-    section("andromeda_exec: ok, still running", &running);
+    section("andromeda_exec: ok, still running", &elapsed(running));
     section(
         "andromeda_exec_signal: ok",
         &server.call(
@@ -1254,13 +1260,14 @@ fn exec_results_are_locked() {
     broken.send(out("stdout", "partial\n")).unwrap();
     broken.break_off(failed("internal_error"));
     let server = Server::new(daemon, None);
+    // No exit event: the duration is clock time too (#258 re-review).
     section(
         "andromeda_exec: stream interrupted",
-        &server.call("andromeda_exec", &json!({"argv": ["make"]})),
+        &elapsed(server.call("andromeda_exec", &json!({"argv": ["make"]}))),
     );
     section(
         "andromeda_exec_wait: stream interrupted",
-        &server.call("andromeda_exec_wait", &json!({"exec_id": EXEC})),
+        &elapsed(server.call("andromeda_exec_wait", &json!({"exec_id": EXEC}))),
     );
 
     // Eight running: the ninth is refused before anything is sent.

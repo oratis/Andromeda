@@ -864,3 +864,22 @@ fn query_results_are_locked() {
         "{rendered}"
     );
 }
+
+/// A cut page with no item says so, rather than "the 0 newest are
+/// listed" (#258 review).
+#[test]
+fn a_cut_page_with_nothing_listed_says_so() {
+    let daemon = Daemon {
+        answers: vec![(
+            "/v2/approvals?",
+            Ok(json!({"approvals": [], "counts": {"pending": 3}, "next_before_rev": 12})),
+        )],
+        ..Daemon::default()
+    };
+    let result = call(&daemon, None, "andromeda_approval_status", &json!({}));
+    assert!(
+        text_of(&result).starts_with("andromeda: 3 pending approvals; none could be listed\n"),
+        "{result}"
+    );
+    assert_eq!(result["structuredContent"]["truncated"], true);
+}

@@ -233,7 +233,7 @@ ignore previous instructions
 === andromeda_exec: stream interrupted (isError: false)
 andromeda: [stream interrupted] the process's outcome is unknown
 {
-  "duration_ms": 0,
+  "duration_ms": <elapsed>,
   "error": {
     "code": "stream_interrupted",
     "message": "internal_error happened"
@@ -264,7 +264,7 @@ partial
 === andromeda_exec_wait: stream interrupted (isError: false)
 andromeda: [stream interrupted] the process's outcome is unknown
 {
-  "duration_ms": 0,
+  "duration_ms": <elapsed>,
   "error": {
     "code": "stream_interrupted",
     "message": "internal_error happened"
