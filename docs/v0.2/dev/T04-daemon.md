@@ -212,7 +212,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
   `daemon.started`（同步），`data` 含版本、pid、卷状态、签名密钥 ID 与是否新生成、审计链状态、`recovered{audit_truncated_bytes, ledger_truncated_bytes,
   ledger_reserves_settled, sessions_recovered, sessions_corrupt, session_records_dropped, sessions_moved_to_closed, session_ghosts}`、`pending_steps`。
   账本或会话日志打不开（I/O）为 `storage_unreadable`（65）。
-- **第 9 步**：在 T08 的代际可用之前，规则 = 内置规则（`lib/policy/builtin.toml`）+ 第 1 代所取的出厂默认（`lib/defaults/harness/policy/*.toml`，按文件名排序）。
+- **第 8 步（T04-4 第三部分）**：打开代际库（`generations/`），首次启动写第 1 代，并让 `harness` 链接指向当前代际的物化视图（T08 `ensure_active`，按本镜像的出厂层）。
+  失败以 `no_usable_generation`（65）拒绝启动：harness 绝不跑在旧目录里残留的东西上。启动时的应用日志恢复（T08-8 `recover`）、出厂层更新（T08-14）、回退（T08-11）随各自合入接上。
+- **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
+  第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
 - **第 10 步（密钥库部分，T04-4 第二部分）**：按 `[secrets]` 选后端（本版只有 `file`，其他值以 `secrets_config_invalid`（78）拒绝），打开 `kernel/secrets/` 的密钥库
   （`secrets_unavailable`，65），再以内置的服务商注册表（`lib/providers/builtin.toml`，代际的覆盖与路由随 T08）编译出 `CompiledModels`（`builtin_providers_invalid`，65）。
   三个端点挂在控制口上（[`secrets.rs`](../../../crates/andromeda-daemon/src/secrets.rs)，逻辑在 T05 的 `secrets::api`）：`GET /v2/secrets`、`PUT`/`DELETE /v2/secrets/{name}`，

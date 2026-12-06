@@ -208,11 +208,14 @@ async fn boot_locked(
         storage: &storage,
     };
     write_started(&started, now).await?;
-    // Step 9, then step 10's secret store.
-    let loaded = load_rules(paths).and_then(|rules| {
-        crate::secrets::open(paths, &config).map(|(store, models)| (rules, store, models))
+    // Step 8 (the active generation), step 9 (its rules), then step 10's
+    // secret store.
+    let loaded = activate_generation(paths, now).and_then(|generation| {
+        let rules = load_rules(paths, &paths.harness_view().join("policy"))?;
+        crate::secrets::open(paths, &config)
+            .map(|(store, models)| (generation, rules, store, models))
     });
-    let (rules, secrets, models) = match loaded {
+    let (generation, rules, secrets, models) = match loaded {
         Ok(loaded) => loaded,
         Err(failure) => {
             stop(
@@ -238,6 +241,7 @@ async fn boot_locked(
         secrets: &secrets,
         models: &models,
         stopped: &stopped,
+        generation,
     };
     let (approvals, context, session_service) = match sessions.start(now).await {
         Ok(started) => started,
@@ -296,6 +300,7 @@ struct SessionsStart<'a> {
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
     stopped: &'a Arc<AtomicBool>,
+    generation: andromeda_core::GenerationId,
 }
 
 impl SessionsStart<'_> {
@@ -336,6 +341,7 @@ impl SessionsStart<'_> {
         let context = Arc::new(
             BootContext::new(
                 Arc::clone(self.rules),
+                self.generation,
                 Arc::clone(self.stopped),
                 self.models.model_routes(),
                 now,
@@ -872,7 +878,33 @@ async fn write_started(s: &Started<'_>, now: DateTime<Utc>) -> Result<(), Startu
 
 /// Step 9 until generations exist (T08): the built-in rules and the
 /// factory defaults that generation 1 is made from.
-fn load_rules(paths: &Paths) -> Result<RuleSet, StartupFailure> {
+/// Step 8 (T08 §4.4, T08-3/T08-4): the generation store, written with
+/// generation 1 on the first start, and the `harness` link pointing at the
+/// materialized current generation of this image's factory layer. A
+/// failure refuses the start: the harness never runs on whatever the old
+/// directory holds.
+fn activate_generation(
+    paths: &Paths,
+    now: DateTime<Utc>,
+) -> Result<andromeda_core::GenerationId, StartupFailure> {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let fail = |message: String| {
+        StartupFailure::new(
+            Step::Generation,
+            "no_usable_generation",
+            message,
+            "check generations/ and harness.d/ on the state volume (T08 §4.4)",
+        )
+    };
+    let store = GenerationStore::open(&paths.generations_dir())
+        .map_err(|e| fail(format!("{}: {e}", paths.generations_dir().display())))?;
+    ensure_active(&store, &Layout::of(paths), now).map_err(|e| fail(e.to_string()))
+}
+
+/// Step 9: the built-in rules and the active generation's `policy/*.toml`
+/// (read through the `harness` link step 8 set; none is fine).
+fn load_rules(paths: &Paths, policy_dir: &Path) -> Result<RuleSet, StartupFailure> {
     let builtin_path = paths.builtin_policy();
     let invalid = |message: String| {
         StartupFailure::new(
@@ -884,12 +916,19 @@ fn load_rules(paths: &Paths) -> Result<RuleSet, StartupFailure> {
     };
     let builtin = fs::read_to_string(&builtin_path)
         .map_err(|e| invalid(format!("cannot read {}: {e}", builtin_path.display())))?;
-    let defaults_dir = paths.defaults_policy();
-    let mut files: Vec<PathBuf> = fs::read_dir(&defaults_dir)
-        .map_err(|e| invalid(format!("cannot read {}: {e}", defaults_dir.display())))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-        .collect();
+    let mut files: Vec<PathBuf> = match fs::read_dir(policy_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(invalid(format!(
+                "cannot read {}: {e}",
+                policy_dir.display()
+            )));
+        }
+    };
     files.sort();
     let texts = files
         .iter()

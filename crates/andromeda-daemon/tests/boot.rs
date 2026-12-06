@@ -882,3 +882,35 @@ async fn a_session_service_that_cannot_start_refuses_the_start() {
     fs::write(&approvals, b"").unwrap();
     assert_failure(f.boot().await, 6, "storage_unreadable", 65);
 }
+
+/// Step 8 (T08 §4.4): the first start writes generation 1 and links
+/// `harness` to its materialized view; the rules and the session
+/// service's context are that generation's. A store that cannot be opened
+/// refuses the start (`no_usable_generation`): the harness never runs on
+/// whatever an old directory holds.
+#[tokio::test]
+async fn step_8_activates_a_generation_and_refuses_without_one() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let home = f.home();
+    let link = fs::read_link(home.join("harness")).unwrap();
+    assert!(
+        link.to_string_lossy().contains("harness.d"),
+        "{}",
+        link.display()
+    );
+    assert!(home.join("harness").join("policy").is_dir());
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 1);
+    kernel.stop("test").await;
+    // Again: the same generation, nothing new written.
+    let kernel = f.boot().await.unwrap();
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 1);
+    kernel.stop("test").await;
+
+    let generations = home.join("generations");
+    fs::remove_dir_all(&generations).unwrap();
+    fs::write(&generations, b"").unwrap();
+    assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+}
