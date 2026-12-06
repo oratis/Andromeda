@@ -319,7 +319,19 @@ impl Metering {
             .clone()
     }
 
+    /// A provider probe (T05 §4.11.3, T05-12), metered as an unattributed
+    /// request: budgets (G12), permits (G13), the ledger and the audit as
+    /// for any request, but no route admission (G11), since `keys add`
+    /// and T08's route check probe models no route names yet.
+    pub async fn probe(&self, admitted: Admitted) -> Response<GatewayBody> {
+        self.meter_as(admitted, true).await
+    }
+
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
+        self.meter_as(admitted, false).await
+    }
+
+    async fn meter_as(&self, admitted: Admitted, probe: bool) -> Response<GatewayBody> {
         self.start_settling();
         self.audit.start();
         let request_id = Uuid::new_v4();
@@ -329,7 +341,7 @@ impl Metering {
             audit: Arc::clone(&self.audit),
             request: Some(audit_of(&admitted, request_id)),
         };
-        let admitted_now = self.admit(&admitted).await;
+        let admitted_now = self.admit(&admitted, probe).await;
         abandoned.request = None;
         match admitted_now {
             Ok(charge) => self.send(admitted, request_id, charge).await,
@@ -399,8 +411,8 @@ impl Metering {
         });
     }
 
-    /// G10–G13.
-    async fn admit(&self, admitted: &Admitted) -> Result<Charge, Refusal> {
+    /// G10–G13 (a probe skips G10 and G11).
+    async fn admit(&self, admitted: &Admitted, probe: bool) -> Result<Charge, Refusal> {
         if self.audit.failed() {
             // 503 as for every audited operation (T04 §4.12).
             return Err(Refusal::new(
@@ -418,8 +430,15 @@ impl Metering {
             )
             .with_reason("ledger_unavailable"));
         }
-        let attribution = attribute(admitted)?;
-        admit_model(admitted)?;
+        let attribution = if probe {
+            Attribution::Unattributed {
+                label: admitted.token.label,
+            }
+        } else {
+            let attribution = attribute(admitted)?;
+            admit_model(admitted)?;
+            attribution
+        };
         let origin = budget::origin_of(&admitted.token);
         let in_flight = if admitted.target.kind == RouteKind::Auxiliary {
             None

@@ -1082,6 +1082,21 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 探测期间 key 被替换则丢弃结果。
 T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
 
+**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点，由 `andromedad` 按角色（harness、operator、host）路由；
+`Prober::probe(models, provider, model, now)` 供 `keys add` 与 T08 的 `model.route` 验证项直接调用，后者判定用 `ProbeResult::route_ok()`。与上文的出入与补充：
+
+- **经 `Metering` 走普通请求的路径**：探测是一个由网关自己构造的请求，经 `Metering::probe` 发出，走同样的 TLS、地址过滤与上游许可，并照常写 `model.request` 审计（`token_label: "probe"`）。
+  - `models` 探测是辅助请求，不进预算也不记账；`chat` 探测按未归属请求计入日、月与未归属日预算并写账本，与上文一致。
+  - 探测跳过 G11（路由准入）：`keys add` 与 T08 的验证项探测的，正是还没有路由的模型。
+  - 它的标签是新增的 `TokenLabel::Probe`。`TokenStore::issue` 拒绝签发这个标签的令牌（对抗测试 `no_token_is_issued_as_a_probe`），所以没有客户端能把自己的请求冒充成探测。
+- **时限 15 秒**涵盖整个探测，包括在 G13 排队。
+- **缓存键是（服务商, 模型）**：同一服务商的不同模型各有各的答案。
+- **错误种类**：先看网关自己的码，再看服务商的状态。
+  - `secret_missing` → `secret_missing`；`provider_unknown`（被禁用）→ `disabled`；`upstream_auth_failed` → `auth_failed`；`upstream_unavailable` → `network`；`upstream_timeout` → `timeout`；`budget_exhausted`、`gateway_busy` → `rate_limited`；
+  - 服务商的 401/403 → `auth_failed`，404 → `not_found`，429 → `rate_limited`，其余 → `upstream_error`；
+  - 被禁用与没有 key 的服务商不发任何请求。
+- **`last_probe`**：只在 key 没被替换时写入。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。
+
 #### 4.11.4 `GET /v2/usage`（harness、operator、host、viewer）
 
 查询参数：`by=provider|model|session|day`（默认 `provider`）、`since`、`until`（RFC 3339；按小时向下取整，实际窗口在响应里给出）、`session=<id>`。

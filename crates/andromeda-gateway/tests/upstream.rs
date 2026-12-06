@@ -112,6 +112,8 @@ base_url = "https://api.openai.com:{mock_port}/v1"
 network = "{network}"
 secret = "openai_api_key"
 auth = {{ header = "authorization", value = "Bearer {{secret}}" }}
+models = ["gpt-*"]
+probe = {{ kind = "chat", model = "gpt-mock-smoke" }}
 
 [[provider]]
 id = "gemini"
@@ -167,6 +169,9 @@ struct Harness {
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     /// The emergency stop the listener and the forwarder share.
     stop: StopSwitch,
+    /// The metering layer, when the harness was started metered.
+    metering: Option<Arc<Metering>>,
+    secrets: Arc<SecretStore>,
     _dir: tempfile::TempDir,
 }
 
@@ -288,21 +293,24 @@ async fn start_inner(
         Some((_, audit)) => AuditPipe::new(Arc::clone(audit)),
         None => AuditPipe::new(Arc::new(Audited::default())),
     };
-    let outer: Arc<dyn Forward> = match metered {
-        Some((ledger, _)) => Arc::new(Metering::new(
+    let metering = metered.map(|(ledger, _)| {
+        Arc::new(Metering::new(
             Arc::clone(&forward) as Arc<dyn TappedForward>,
             ledger,
             Arc::clone(&pipe),
             Budgets::default(),
             &config,
-        )),
+        ))
+    });
+    let outer: Arc<dyn Forward> = match &metering {
+        Some(metering) => Arc::clone(metering) as Arc<dyn Forward>,
         None => Arc::clone(&forward) as Arc<dyn Forward>,
     };
     let gateway = Gateway::new(GatewayParts {
         config,
         models: Arc::clone(&models),
         tokens: Arc::new(tokens),
-        secrets,
+        secrets: Arc::clone(&secrets),
         peer: Some(Arc::new(FixedPeer)),
         forward: outer,
         handoff: None,
@@ -320,6 +328,8 @@ async fn start_inner(
         upstream: forward,
         stop,
         models,
+        metering,
+        secrets,
         _dir: dir,
     }
 }
@@ -1376,4 +1386,193 @@ async fn a_request_stopped_before_it_is_sent_is_not_charged() {
     assert_eq!(response.status(), 503);
     assert_eq!(take(&seen).outcomes, vec![Outcome::NotSent]);
     assert!(harness.mock.requests().is_empty(), "nothing was sent");
+}
+
+/// T05-12 (T05 §4.11.3): probes through the metered gateway against the
+/// mock: a model list (listed or not, Gemini's `models/` names), a chat
+/// probe charged as an unattributed request, the 5 s cache, `last_probe`,
+/// a key that is wrong or missing, a silent provider, and the endpoint's
+/// refusals.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one walk through every probe outcome against one mock"
+)]
+async fn probes_report_what_the_provider_said() {
+    use andromeda_core::ProviderId;
+    use andromeda_gateway::meter::Attribution;
+    use andromeda_gateway::probe::Prober;
+    use andromeda_gateway::secrets::ProbeErrorKind;
+
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+    let id = |name: &str| ProviderId::new(name).unwrap();
+    let now = Utc::now();
+
+    let listed = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-mock-smoke"),
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(listed.ok && listed.route_ok(), "{listed:?}");
+    assert_eq!(
+        (listed.http_status, listed.model_listed),
+        (Some(200), Some(true))
+    );
+    let sample = listed.models_sample.clone().unwrap();
+    assert!(sample.contains(&"claude-mock-smoke".to_owned()));
+    assert!(sample.len() <= 50);
+    let key = SecretName::new("anthropic_api_key").unwrap();
+    let last = harness.secrets.meta(&key).unwrap().last_probe.unwrap();
+    assert!(last.ok && last.http_status == Some(200));
+
+    let unlisted = prober
+        .probe(&harness.models, &id("anthropic"), Some("claude-nope"), now)
+        .await
+        .unwrap();
+    assert!(unlisted.ok && !unlisted.route_ok());
+    assert_eq!(unlisted.model_listed, Some(false));
+
+    let gemini = prober
+        .probe(
+            &harness.models,
+            &id("gemini"),
+            Some("gemini-mock-smoke"),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gemini.model_listed, Some(true), "{gemini:?}");
+
+    // A chat probe: one output token, charged as an unattributed request.
+    let chat = prober
+        .probe(&harness.models, &id("openai"), None, now)
+        .await
+        .unwrap();
+    assert!(chat.ok && chat.model_listed.is_none(), "{chat:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let records = ledger.0.lock().unwrap().clone();
+    assert_eq!(
+        records.len(),
+        1,
+        "the chat probe only; a list costs nothing"
+    );
+    assert_eq!(
+        records[0].attribution,
+        Attribution::Unattributed {
+            label: TokenLabel::Probe
+        }
+    );
+    assert_eq!(records[0].usage.requests, 1);
+
+    // The cache: the same probe within 5 s does not ask again.
+    let asked = harness.mock.requests().len();
+    let again = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-mock-smoke"),
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, listed);
+    assert_eq!(harness.mock.requests().len(), asked);
+
+    // Each exchange is audited as the probe's.
+    let audited = audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.data["token_label"] == "probe")
+        .count();
+    assert_eq!(audited, 4);
+
+    // A wrong key: the provider refuses it, and `last_probe` says so.
+    harness
+        .secrets
+        .put(
+            key.clone(),
+            SecretValue::new(b"sk-ant-wrong-0123456789".to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let refused = prober
+        .probe(&harness.models, &id("anthropic"), None, now)
+        .await
+        .unwrap();
+    assert!(!refused.ok);
+    assert_eq!(refused.http_status, Some(401));
+    assert_eq!(refused.error.unwrap().kind, ProbeErrorKind::AuthFailed);
+    let last = harness.secrets.meta(&key).unwrap().last_probe.unwrap();
+    assert!(!last.ok);
+
+    // No key: nothing is sent.
+    harness.secrets.delete(&key, Principal::Operator).unwrap();
+    let asked = harness.mock.requests().len();
+    let missing = prober
+        .probe(&harness.models, &id("anthropic"), Some("claude-x"), now)
+        .await
+        .unwrap();
+    assert_eq!(missing.error.unwrap().kind, ProbeErrorKind::SecretMissing);
+    assert_eq!(harness.mock.requests().len(), asked);
+
+    // A provider that never answers: the probe's own time limit.
+    let quick = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets))
+        .with_timeout(Duration::from_millis(300));
+    let silent = quick
+        .probe(&harness.models, &id("stall"), None, now)
+        .await
+        .unwrap();
+    assert_eq!(silent.error.unwrap().kind, ProbeErrorKind::Timeout);
+
+    // The endpoint: a bad body, an unknown provider, and the sample only
+    // for the operator and the host.
+    let bad = prober
+        .handle(
+            &harness.models,
+            br#"{"provider":"gemini","x":1}"#,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((bad.status, bad.code), (400, "bad_request"));
+    let unknown = prober
+        .handle(
+            &harness.models,
+            br#"{"provider":"nobody"}"#,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((unknown.status, unknown.code), (422, "provider_unknown"));
+    for (caller, sample) in [(Principal::Harness, false), (Principal::Operator, true)] {
+        let reply = prober
+            .handle(
+                &harness.models,
+                br#"{"provider":"gemini","model":"gemini-mock-smoke"}"#,
+                caller,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.models_sample.is_some(), sample, "{caller:?}");
+    }
 }
