@@ -12,6 +12,8 @@ pub mod preflight;
 
 #[cfg(unix)]
 pub mod integrity;
+#[cfg(unix)]
+pub mod inventory;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
