@@ -156,6 +156,7 @@ fn applied(request: &SpawnRequest) -> Applied {
         cgroup: true,
         hidden_ok: true,
         caps: Vec::new(),
+        mount_ns: None,
     }
 }
 
@@ -2887,6 +2888,7 @@ mod apt {
                     .map(str::to_owned)
                     .to_vec()
             },
+            mount_ns: None,
         })
     }
 
@@ -2968,6 +2970,8 @@ mod apt {
                         audited: vec![],
                         new_privileged: vec![],
                         inventory_truncated: false,
+                        // Passed through as the worker found it (D4).
+                        read_only_anchor: vec!["/etc/apt".into()],
                         error: None,
                     })))
                     .await;
@@ -3025,6 +3029,7 @@ mod apt {
             report: PackageManagerReport {
                 mode,
                 available,
+                anchors: andromeda_executor::proto::AnchorMode::Detection,
                 withdrawn: None,
             },
             weak,
@@ -3191,6 +3196,7 @@ mod apt {
         };
         assert_eq!(exit.outcome, AptOutcome::Succeeded);
         assert!(exit.audit_seq.is_some());
+        assert_eq!(exit.read_only_anchor, ["/etc/apt"]);
         let request = a.backend.requests.lock().unwrap()[0].clone();
         assert_eq!(request.spawn_id, id);
         let proxy = request.proxy.clone().unwrap();
@@ -3216,6 +3222,10 @@ mod apt {
         }
         assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
         assert_eq!(finished.data["outcome"], "succeeded");
+        assert_eq!(
+            finished.data["read_only_anchor"],
+            serde_json::json!(["/etc/apt"])
+        );
         assert_eq!(
             serde_json::from_value::<EgressStats>(finished.data["egress"].clone()).unwrap(),
             EgressStats::default()

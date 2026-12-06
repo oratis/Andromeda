@@ -450,6 +450,7 @@ mod tests {
             }],
             audited: Vec::new(),
             new_privileged: Vec::new(),
+            read_only_anchor: Vec::new(),
             error: None,
             audit_seq: Some(9),
         })))

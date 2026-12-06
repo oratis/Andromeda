@@ -304,6 +304,7 @@ fn failed(request: &AptRequest, code: &str, message: &str) -> AptDone {
         audited: Vec::new(),
         new_privileged: Vec::new(),
         inventory_truncated: false,
+        read_only_anchor: Vec::new(),
         error: Some(format!("{code}: {message}")),
     }
 }
@@ -505,6 +506,7 @@ async fn drive(
         integrity: done.integrity.clone(),
         audited: done.audited.clone(),
         new_privileged: done.new_privileged.clone(),
+        read_only_anchor: done.read_only_anchor.clone(),
         error,
         audit_seq: None,
     };
@@ -581,6 +583,7 @@ mod tests {
         caps.root_package_manager = crate::proto::PackageManagerReport {
             mode,
             available,
+            anchors: crate::proto::AnchorMode::Detection,
             withdrawn: None,
         };
         caps

@@ -158,6 +158,23 @@ pub(crate) fn sanitize(text: &str) -> String {
     escape(text, &['\n', '\t'])
 }
 
+/// `text` on one line with nothing hidden or reordered, for a line that is
+/// stored and shown elsewhere (an approval's summary, a line for the
+/// model): controls and [`is_invisible`] characters, bidirectional
+/// overrides included, become spaces (#227 review: U+202E could make an
+/// approval read as another command).
+pub(crate) fn flatten(text: &str) -> String {
+    text.chars()
+        .map(|c| if shown_plainly(c) { c } else { ' ' })
+        .collect()
+}
+
+/// Whether `c` is neither a control nor an invisible or reordering
+/// character.
+pub(crate) fn shown_plainly(c: char) -> bool {
+    !c.is_control() && !is_invisible(u32::from(c))
+}
+
 /// [`sanitize`] for a single-line field (a principal, a listener, an error
 /// message): newline and tab are escaped too, so the text cannot forge an
 /// extra output line.
@@ -168,6 +185,14 @@ pub(crate) fn sanitize_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines stored and shown elsewhere lose what hides or reorders text.
+    #[test]
+    fn flattened_lines_hide_nothing() {
+        assert_eq!(flatten("a\u{202e}b\u{2028}c\x1bd\u{feff}e"), "a b c d e");
+        assert_eq!(flatten("plain: ünïcødé 中文"), "plain: ünïcødé 中文");
+        assert!(shown_plainly('é') && !shown_plainly('\u{2067}') && !shown_plainly('\t'));
+    }
 
     #[test]
     fn terminal_controls_become_visible() {

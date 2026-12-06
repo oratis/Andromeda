@@ -2033,6 +2033,7 @@ mod tests {
             cgroup: false,
             hidden_ok: true,
             caps: Vec::new(),
+            mount_ns: None,
         }
     }
 
