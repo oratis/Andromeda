@@ -267,11 +267,15 @@
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
 [Rescue::NeedsRoot] rescue needs root for everything but `andromeda rescue status` (read through andromedad): run it with sudo
-[Rescue::Hung] andromedad holds the state volume (pid 4242) but does not answer. Stop it first (restart the container, or `systemctl stop andromedad`), then run rescue again; rescue never works past a running andromedad.
+[Rescue::Hung] andromedad (or another rescue) holds the state volume (pid 4242) but andromedad does not answer. Stop it first (restart the container, or `systemctl stop andromedad`), then run rescue again; rescue never works past a running andromedad.
 [Rescue::LockUnreadable] cannot take /srv/andromeda/kernel/.lock: Permission denied (os error 13)
 [Rescue::Config] cannot tell where the state volume is from /srv/andromedad.toml: unknown field `hom`
 [Rescue::Header] Andromeda rescue · direct mode (andromedad is not running; the state volume is locked) · /srv/andromeda
+[Rescue::Header] Andromeda rescue · direct mode (andromedad has never started here: no lock) · /srv/andromeda
 [Rescue::Header] Andromeda rescue · online mode (andromedad answers on /tmp/t/andromedad.sock)
+[Rescue::CannotSwitch] rescue works on the state volume as the kernel account andromeda, never as root, and cannot become it: Operation not permitted (os error 1)
+[Rescue::UnknownAccount] the kernel account andromeda ([accounts] kernel) is not in /etc/passwd: rescue works on the state volume as that account, never as root
+[Rescue::SafeModeNoService] Safe mode is on, but andromedad does not say which service it holds (its marker cannot be read): stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
 [Rescue::Volume] State volume schema 2 · 41.2 GiB free
 [Rescue::Volume] State volume schema unknown · unknown free
 [Rescue::Generations] Current generation 17 · last known good 15

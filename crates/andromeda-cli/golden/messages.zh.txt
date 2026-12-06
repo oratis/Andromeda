@@ -267,11 +267,15 @@
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
 [Rescue::NeedsRoot] 除 `andromeda rescue status`（经 andromedad 读取）外，rescue 都需要 root：请用 sudo 运行
-[Rescue::Hung] andromedad 持有状态卷（pid 4242）却不应答。请先停掉它（重启容器，或 `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。
+[Rescue::Hung] andromedad（或另一个 rescue）持有状态卷（pid 4242），而 andromedad 不应答。请先停掉它（重启容器，或 `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。
 [Rescue::LockUnreadable] 无法取得 /srv/andromeda/kernel/.lock：Permission denied (os error 13)
 [Rescue::Config] 无法从 /srv/andromedad.toml 得知状态卷的位置：unknown field `hom`
 [Rescue::Header] Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁）· /srv/andromeda
+[Rescue::Header] Andromeda rescue · 直接模式（andromedad 从没在这里启动过：没有锁）· /srv/andromeda
 [Rescue::Header] Andromeda rescue · 在线模式（andromedad 在 /tmp/t/andromedad.sock 应答）
+[Rescue::CannotSwitch] rescue 以内核账户 andromeda 而不是 root 操作状态卷，但切换不到这个账户：Operation not permitted (os error 1)
+[Rescue::UnknownAccount] 内核账户 andromeda（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷
+[Rescue::SafeModeNoService] 安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
 [Rescue::Volume] 状态卷 schema 2 · 剩余空间 41.2 GiB
 [Rescue::Volume] 状态卷 schema 未知 · 剩余空间 未知
 [Rescue::Generations] 当前代际 17 · 最近已知良好 15

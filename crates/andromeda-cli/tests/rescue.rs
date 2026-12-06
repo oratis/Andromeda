@@ -364,14 +364,151 @@ fn links_in_the_volume_are_not_followed() {
     assert!(text(&status.stdout).contains("State volume schema unknown"));
 
     let segments = list_segments(&v.paths.audit_dir()).unwrap();
-    fs::set_permissions(
-        &segments.last().unwrap().1,
-        fs::Permissions::from_mode(0o400),
-    )
-    .unwrap();
+    let active = &segments.last().unwrap().1;
+    fs::set_permissions(active, fs::Permissions::from_mode(0o400)).unwrap();
+    if fs::OpenOptions::new().append(true).open(active).is_ok() {
+        eprintln!("skipped: this user can write a read-only file (root)");
+        return;
+    }
     std::os::unix::fs::symlink(&outside, v.paths.logs_dir().join("rescue.log")).unwrap();
     let output = v.rescue(&["clear-stop", "--without-audit"], true);
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched\n");
     assert!(v.paths.stopped_file().exists(), "not taken");
+}
+
+/// A safe-mode marker that is there but cannot be read is safe mode all
+/// the same (andromedad takes it so, #311); a segment linked to a device
+/// does not hang `status`, it is reported unreadable.
+#[test]
+fn what_cannot_be_read_is_not_taken_as_absent() {
+    let v = volume();
+    std::os::unix::fs::symlink("/dev/null", v.paths.safe_mode_file()).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", v.paths.audit_dir().join("zzzz.jsonl")).unwrap();
+    let started = std::time::Instant::now();
+    let output = v.rescue(&["status"], true);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("Safe mode: yes"), "{stdout}");
+    assert!(stdout.contains("The audit log cannot be read"), "{stdout}");
+}
+
+/// Online, `clear-safe-mode` restarts the service the marker holds (#311
+/// ends safe mode only on that restart); not in safe mode, nothing.
+#[test]
+fn online_clear_safe_mode_restarts_the_held_service() {
+    let v = volume();
+    let socket = v.dir.path().join("andromedad.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            log.lock().unwrap().push(first.trim().to_owned());
+            let body = if first.starts_with("POST") {
+                r#"{"service":"web","state":"starting"}"#
+            } else {
+                r#"{"status":"safe_mode","stopped":{"active":false},"safe_mode":{"active":true,"service":"web"}}"#
+            };
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let output = rescue_on(&socket, &v.config, &["clear-safe-mode"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.starts_with("POST /v2/services/web/restart")),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|r| r.contains("/lisa/")),
+        "{requests:?}"
+    );
+}
+
+/// As root, rescue works on the volume as the kernel account, never as
+/// root: links the kernel account planted (a `logs/` pointing at a
+/// root-owned directory, a segment linked to a root-owned file) lead
+/// nowhere a root write would go. Runs only as root (the container job).
+#[test]
+fn as_root_rescue_works_as_the_kernel_account() {
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let v = volume();
+    let nobody = (65534, 65534);
+    fs::set_permissions(v.dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let chown = |path: &Path| {
+        std::os::unix::fs::lchown(path, Some(nobody.0), Some(nobody.1)).unwrap();
+    };
+    for entry in walk(v.paths.home()) {
+        chown(&entry);
+    }
+    let config = fs::read_to_string(&v.config).unwrap();
+    fs::write(
+        &v.config,
+        format!("{config}[accounts]\nkernel = \"nobody\"\n"),
+    )
+    .unwrap();
+    let root_dir = v.dir.path().join("root-only");
+    fs::create_dir(&root_dir).unwrap();
+    fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let root_file = root_dir.join("precious");
+    fs::write(&root_file, "no trailing newline").unwrap();
+    // logs/ swapped for a link to a root-owned directory.
+    fs::remove_dir(v.paths.logs_dir()).unwrap();
+    std::os::unix::fs::symlink(&root_dir, v.paths.logs_dir()).unwrap();
+    v.stop();
+    chown(&v.paths.stopped_file());
+    chown(&resuming(&v.paths));
+    let segments = list_segments(&v.paths.audit_dir()).unwrap();
+    fs::set_permissions(
+        &segments.last().unwrap().1,
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    let output = v.rescue(&["clear-stop", "--without-audit"], false);
+    assert_ne!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !root_dir.join("rescue.log").exists(),
+        "nothing written as root"
+    );
+    assert_eq!(
+        fs::read_to_string(&root_file).unwrap(),
+        "no trailing newline"
+    );
+    assert!(v.paths.stopped_file().exists());
+    // What it can do, it does as nobody: status reads, as that account.
+    let status = v.rescue(&["status"], false);
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![dir.to_owned()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
 }

@@ -305,8 +305,17 @@ pub(crate) enum RescueMsg {
     },
     Header {
         direct: bool,
+        locked: bool,
         home: String,
     },
+    CannotSwitch {
+        account: String,
+        error: String,
+    },
+    UnknownAccount {
+        account: String,
+    },
+    SafeModeNoService,
     Volume {
         version: Option<String>,
         free: Option<u64>,
@@ -1863,6 +1872,9 @@ mod tests {
             RescueMsg::LockUnreadable { .. } => "LockUnreadable",
             RescueMsg::Config { .. } => "Config",
             RescueMsg::Header { .. } => "Header",
+            RescueMsg::CannotSwitch { .. } => "CannotSwitch",
+            RescueMsg::UnknownAccount { .. } => "UnknownAccount",
+            RescueMsg::SafeModeNoService => "SafeModeNoService",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
             RescueMsg::Stopped { .. } => "Stopped",
@@ -1885,7 +1897,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 24;
+    const RESCUE_VARIANTS: usize = 27;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -1903,12 +1915,27 @@ mod tests {
             },
             RescueMsg::Header {
                 direct: true,
+                locked: true,
+                home: text("/srv/andromeda"),
+            },
+            RescueMsg::Header {
+                direct: true,
+                locked: false,
                 home: text("/srv/andromeda"),
             },
             RescueMsg::Header {
                 direct: false,
+                locked: false,
                 home: text("/tmp/t/andromedad.sock"),
             },
+            RescueMsg::CannotSwitch {
+                account: text("andromeda"),
+                error: text("Operation not permitted (os error 1)"),
+            },
+            RescueMsg::UnknownAccount {
+                account: text("andromeda"),
+            },
+            RescueMsg::SafeModeNoService,
             RescueMsg::Volume {
                 version: Some(text("2")),
                 free: Some(44_236_340_838),

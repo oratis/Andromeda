@@ -879,17 +879,39 @@ fn rescue(message: &RescueMsg) -> String {
                 .to_owned()
         }
         RescueMsg::Hung { pid } => format!(
-            "andromedad 持有状态卷（pid {pid}）却不应答。请先停掉它（重启容器，或 \
-             `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。"
+            "andromedad（或另一个 rescue）持有状态卷{}，而 andromedad 不应答。请先停掉它（重启容器，或 \
+             `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。",
+            if pid.is_empty() {
+                String::new()
+            } else {
+                format!("（pid {pid}）")
+            }
         ),
+        RescueMsg::CannotSwitch { account, error } => format!(
+            "rescue 以内核账户 {account} 而不是 root 操作状态卷，但切换不到这个账户：{error}"
+        ),
+        RescueMsg::UnknownAccount { account } => format!(
+            "内核账户 {account}（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷"
+        ),
+        RescueMsg::SafeModeNoService => "安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：\
+                                         请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。"
+            .to_owned(),
         RescueMsg::LockUnreadable { path, error } => format!("无法取得 {path}：{error}"),
         RescueMsg::Config { path, error } => format!("无法从 {path} 得知状态卷的位置：{error}"),
-        RescueMsg::Header { direct: true, home } => {
-            format!("Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁）· {home}")
-        }
+        RescueMsg::Header {
+            direct: true,
+            locked: true,
+            home,
+        } => format!("Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁）· {home}"),
+        RescueMsg::Header {
+            direct: true,
+            locked: false,
+            home,
+        } => format!("Andromeda rescue · 直接模式（andromedad 从没在这里启动过：没有锁）· {home}"),
         RescueMsg::Header {
             direct: false,
             home,
+            ..
         } => {
             format!("Andromeda rescue · 在线模式（andromedad 在 {home} 应答）")
         }

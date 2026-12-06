@@ -11,6 +11,12 @@
 //!    andromedad never started on this volume; rescue does not create the
 //!    lock file (as root it would keep andromedad from opening it).
 //!
+//! Before it opens anything on the volume, rescue becomes the kernel
+//! account (`[accounts] kernel`): the volume's directories are that
+//! account's, and root working there by path could be led anywhere by a
+//! link (#319 review). `andromedad --check` (status) runs as root first.
+//! The lock is held until exit.
+//!
 //! Part 1 has `status`, `audit-verify`, `clear-stop` and
 //! `clear-safe-mode`; `rollback`, `reset-routes`, `fix-perms`,
 //! `restore-backup`, `factory-reset` and the menu come later (T10-17).
@@ -57,12 +63,6 @@ pub(crate) struct Audited {
     without_audit: bool,
 }
 
-/// Where rescue works.
-enum Mode {
-    Online,
-    Direct(Box<Paths>),
-}
-
 pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<(), CliError> {
     let output = context.output;
     let command = command.unwrap_or(&RescueCommand::Status);
@@ -77,36 +77,92 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             _ => Err(failed(output, exit::PRINCIPAL, RescueMsg::NeedsRoot)),
         };
     }
-    let mode = if answers {
-        Mode::Online
-    } else {
-        let paths = volume(output)?;
-        direct::probe(output, &paths)?;
-        Mode::Direct(Box::new(paths))
-    };
-    match (mode, command) {
-        (Mode::Online, RescueCommand::Status) => online::status(context),
-        (Mode::Online, RescueCommand::ClearStop(_)) => super::control::resume(context),
-        (Mode::Online, RescueCommand::ClearSafeMode(_)) => super::control::services(
-            context,
-            &super::control::ServicesCommand::Restart {
-                name: "lisa".to_owned(),
-            },
-        ),
-        (Mode::Online, RescueCommand::AuditVerify) => {
-            direct::audit_verify(output, &volume(output)?)
+    if answers {
+        return match command {
+            RescueCommand::Status => online::status(context),
+            RescueCommand::ClearStop(_) => super::control::resume(context),
+            RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
+            RescueCommand::AuditVerify => {
+                let volume = volume(output)?;
+                become_kernel(output, &volume.account)?;
+                direct::audit_verify(output, &volume.paths)
+            }
+        };
+    }
+    let volume = volume(output)?;
+    // As root, before rescue becomes the kernel account.
+    let check = matches!(command, RescueCommand::Status)
+        .then(|| crate::cmd::doctor::andromedad_check(&volume.paths))
+        .flatten();
+    become_kernel(output, &volume.account)?;
+    let paths = &volume.paths;
+    // Held until exit; a step that changes the volume hands it to its
+    // audited lock (T03-15's `OfflineAudit`), which holds it until exit.
+    let lock = direct::probe(output, paths)?;
+    match command {
+        RescueCommand::Status => direct::status(output, paths, lock.is_some(), check),
+        RescueCommand::AuditVerify => direct::audit_verify(output, paths),
+        RescueCommand::ClearStop(audited) => {
+            drop(lock);
+            direct::clear(output, paths, direct::Target::Stop, audited.without_audit)
         }
-        (Mode::Direct(paths), RescueCommand::Status) => direct::status(output, &paths),
-        (Mode::Direct(paths), RescueCommand::AuditVerify) => direct::audit_verify(output, &paths),
-        (Mode::Direct(paths), RescueCommand::ClearStop(audited)) => {
-            direct::clear(output, &paths, direct::Target::Stop, audited.without_audit)
+        RescueCommand::ClearSafeMode(audited) => {
+            drop(lock);
+            direct::clear(
+                output,
+                paths,
+                direct::Target::SafeMode,
+                audited.without_audit,
+            )
         }
-        (Mode::Direct(paths), RescueCommand::ClearSafeMode(audited)) => direct::clear(
+    }
+}
+
+/// The account rescue works on the volume as.
+struct Account {
+    name: String,
+    uid: u32,
+    gid: u32,
+}
+
+/// Rescue works on the state volume as the kernel account, never as root
+/// (#319 review): the volume's directories are the kernel account's, and
+/// root acting there by path could be led anywhere by a link. Done before
+/// anything on the volume is opened; the process is single-threaded here,
+/// so the switch (per thread on Linux) holds for all of it.
+fn become_kernel(output: Output, account: &Account) -> Result<(), CliError> {
+    if rustix::process::geteuid().as_raw() == account.uid {
+        return Ok(());
+    }
+    let refused = |error: String| {
+        failed(
             output,
-            &paths,
-            direct::Target::SafeMode,
-            audited.without_audit,
-        ),
+            exit::RUNTIME,
+            RescueMsg::CannotSwitch {
+                account: sanitize_line(&account.name),
+                error: sanitize_line(&error),
+            },
+        )
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Gid, Uid};
+        let (uid, gid) = (Uid::from_raw(account.uid), Gid::from_raw(account.gid));
+        rustix::thread::set_thread_groups(&[gid])
+            .and_then(|()| rustix::thread::set_thread_res_gid(gid, gid, gid))
+            .and_then(|()| rustix::thread::set_thread_res_uid(uid, uid, uid))
+            .map_err(|e| refused(e.to_string()))?;
+        if rustix::process::geteuid().as_raw() != account.uid {
+            return Err(refused("the switch did not hold".to_owned()));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(refused(format!(
+            "direct mode needs Linux to become uid {} gid {}",
+            account.uid, account.gid
+        )))
     }
 }
 
@@ -120,21 +176,26 @@ fn as_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
-/// The state volume's paths: the deployment configuration's `[paths]`
-/// (`ANDROMEDA_CONFIG`, else the layout's `andromedad.toml`), else the
-/// layout's defaults. Only `[paths]` is read.
-fn volume(output: Output) -> Result<Paths, CliError> {
+/// The state volume and the kernel account.
+struct Volume {
+    paths: Paths,
+    account: Account,
+}
+
+/// The state volume's paths and the kernel account: the deployment
+/// configuration's `[paths]` and `[accounts] kernel` (`ANDROMEDA_CONFIG`,
+/// else the layout's `andromedad.toml`), else the layout's defaults and
+/// `andromeda`. Only those are read. The account comes from `/etc/passwd`.
+fn volume(output: Output) -> Result<Volume, CliError> {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     let defaults = Paths::for_layout(&layout).map_err(|e| CliError::runtime(e.to_string()))?;
     let file =
         std::env::var_os("ANDROMEDA_CONFIG").map_or_else(|| defaults.config_file(), PathBuf::from);
-    let text = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(defaults),
+    let table: toml::Table = match std::fs::read_to_string(&file) {
+        Ok(text) => toml::from_str(&text).map_err(|e| config_failed(output, &file, e.message()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
         Err(error) => return Err(config_failed(output, &file, &error.to_string())),
     };
-    let table: toml::Table =
-        toml::from_str(&text).map_err(|e| config_failed(output, &file, e.message()))?;
     let config: PathsConfig = match table.get("paths") {
         Some(paths) => paths
             .clone()
@@ -142,7 +203,47 @@ fn volume(output: Output) -> Result<Paths, CliError> {
             .map_err(|e: toml::de::Error| config_failed(output, &file, e.message()))?,
         None => PathsConfig::default(),
     };
-    Paths::resolve(&layout, &config).map_err(|e| config_failed(output, &file, &e.to_string()))
+    let paths = Paths::resolve(&layout, &config)
+        .map_err(|e| config_failed(output, &file, &e.to_string()))?;
+    let name = table
+        .get("accounts")
+        .and_then(|a| a.get("kernel"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("andromeda")
+        .to_owned();
+    let account = account(&name).ok_or_else(|| {
+        failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::UnknownAccount {
+                account: sanitize_line(&name),
+            },
+        )
+    })?;
+    Ok(Volume { paths, account })
+}
+
+/// `name`'s uid and primary gid from `/etc/passwd`. Debug builds standing
+/// in for root (`ANDROMEDA_TEST_RESCUE_AS_ROOT`) are the account themselves.
+fn account(name: &str) -> Option<Account> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ANDROMEDA_TEST_RESCUE_AS_ROOT").is_some_and(|v| v == "1") {
+        return Some(Account {
+            name: name.to_owned(),
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        });
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.first() == Some(&name)).then_some(())?;
+        Some(Account {
+            name: name.to_owned(),
+            uid: fields.get(2)?.parse().ok()?,
+            gid: fields.get(3)?.parse().ok()?,
+        })
+    })
 }
 
 fn config_failed(output: Output, file: &Path, error: &str) -> CliError {

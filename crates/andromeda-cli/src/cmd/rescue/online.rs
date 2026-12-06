@@ -23,6 +23,7 @@ pub(super) fn status(context: &Context) -> Result<(), CliError> {
     let text = |value: &Value| value.as_str().map(sanitize_line);
     output.line(&Msg::Rescue(RescueMsg::Header {
         direct: false,
+        locked: false,
         home: sanitize_line(&context.socket.display().to_string()),
     }))?;
     output.line(&Msg::Rescue(RescueMsg::Online {
@@ -34,4 +35,33 @@ pub(super) fn status(context: &Context) -> Result<(), CliError> {
         safe_mode: health["safe_mode"]["active"].as_bool(),
         tail_seq: health["audit"]["tail_seq"].as_u64(),
     }))
+}
+
+/// `rescue clear-safe-mode` online: restart the service the marker holds
+/// (#311 ends safe mode only on a restart of that service), as andromedad
+/// reports it in `/v2/health`; not in safe mode, nothing to clear.
+pub(super) fn clear_safe_mode(context: &Context) -> Result<(), CliError> {
+    use crate::messages::RescueTarget;
+    let output = context.output;
+    let client = context.client();
+    let health = context.request(&client, Method::Get, "/v2/health", None)?;
+    let safe_mode = &health["safe_mode"];
+    if safe_mode["active"] != Value::Bool(true) {
+        return output.line(&Msg::Rescue(RescueMsg::NothingToClear {
+            target: RescueTarget::SafeMode,
+        }));
+    }
+    let Some(service) = safe_mode["service"].as_str() else {
+        return Err(super::failed(
+            output,
+            crate::failure::exit::RUNTIME,
+            RescueMsg::SafeModeNoService,
+        ));
+    };
+    crate::cmd::control::services(
+        context,
+        &crate::cmd::control::ServicesCommand::Restart {
+            name: service.to_owned(),
+        },
+    )
 }

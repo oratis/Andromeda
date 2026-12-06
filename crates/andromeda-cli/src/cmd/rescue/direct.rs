@@ -61,12 +61,14 @@ fn take_lock(paths: &Paths) -> Result<Lock, std::io::Error> {
     }
 }
 
-/// Step 3 of the mode decision: the lock is free (direct mode) or held by
-/// an andromedad that does not answer. A missing lock file is direct mode
-/// too: nothing runs on this volume; steps that change it say so.
-pub(super) fn probe(output: Output, paths: &Paths) -> Result<(), CliError> {
+/// Step 3 of the mode decision: the lock is free (direct mode; it is
+/// returned, to hold until exit) or held by an andromedad that does not
+/// answer. A missing lock file is direct mode too (`None`): nothing runs
+/// on this volume; steps that change it say so.
+pub(super) fn probe(output: Output, paths: &Paths) -> Result<Option<File>, CliError> {
     match take_lock(paths) {
-        Ok(Lock::Taken(_) | Lock::Missing(_)) => Ok(()),
+        Ok(Lock::Taken(file)) => Ok(Some(file)),
+        Ok(Lock::Missing(_)) => Ok(None),
         Ok(Lock::Held(pid)) => Err(hung(output, &pid)),
         Err(error) => Err(failed(
             output,
@@ -125,6 +127,36 @@ fn number(path: &Path) -> Option<u64> {
         .ok()
 }
 
+/// How much of a segment's end `status` reads.
+const TAIL_BYTES: u64 = 1024 * 1024;
+
+/// The last `max` bytes of the regular file `path`, never through a link
+/// and never from anything else (a FIFO or a device would hang or flood
+/// `status`); a first line cut short is dropped by the JSON parse.
+fn read_end(path: &Path, max: u64) -> Result<String, String> {
+    use std::io::{Seek as _, SeekFrom};
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(max)))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(max)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The last `TAIL` audit records as `(seq, ts, kind)`, from the newest
 /// segments, or why they could not be read.
 fn audit_tail(dir: &Path) -> Result<Vec<(u64, String, String)>, String> {
@@ -139,7 +171,7 @@ fn audit_tail(dir: &Path) -> Result<Vec<(u64, String, String)>, String> {
     segments.sort();
     let mut records = Vec::new();
     for segment in segments.iter().rev().take(2).rev() {
-        let text = std::fs::read_to_string(segment).map_err(|e| e.to_string())?;
+        let text = read_end(segment, TAIL_BYTES)?;
         for line in text.lines() {
             let Ok(record) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -157,7 +189,12 @@ fn audit_tail(dir: &Path) -> Result<Vec<(u64, String, String)>, String> {
 }
 
 /// `rescue status` in direct mode (T10 §4.8's table): read only.
-pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
+pub(super) fn status(
+    output: Output,
+    paths: &Paths,
+    locked: bool,
+    check: Option<Value>,
+) -> Result<(), CliError> {
     let home = sanitize_line(&paths.home().display().to_string());
     let version = read_small(&paths.version_file())
         .map(|bytes| sanitize_line(String::from_utf8_lossy(&bytes).trim()));
@@ -172,9 +209,11 @@ pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
     let stopped = stopped_files(paths)
         .iter()
         .any(|path| std::fs::symlink_metadata(path).is_ok());
-    let marker = read_small(&paths.safe_mode_file());
-    let held = marker.as_ref().map(|bytes| {
-        serde_json::from_slice::<Value>(bytes)
+    // A marker that is there but cannot be read is safe mode all the same
+    // (fail closed, as andromedad takes it: #311).
+    let in_safe_mode = std::fs::symlink_metadata(paths.safe_mode_file()).is_ok();
+    let held = read_small(&paths.safe_mode_file()).and_then(|bytes| {
+        serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v["service"].as_str().map(sanitize_line))
     });
@@ -187,16 +226,16 @@ pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object);
     let tail = audit_tail(&paths.audit_dir());
-    let check = crate::cmd::doctor::andromedad_check(paths);
     if output.json {
         return crate::output::Output::data(&json!({
             "mode": "direct",
+            "locked": locked,
             "home": home,
             "volume_version": version,
             "free_bytes": free,
             "generations": {"current": current, "good": good},
             "stopped": stopped,
-            "safe_mode": {"active": marker.is_some(), "service": held.clone().flatten()},
+            "safe_mode": {"active": in_safe_mode, "service": held.clone()},
             "kernel": {"owner": owner, "mode": mode.map(|m| format!("{m:04o}"))},
             "startup_failure": failure,
             "audit_tail": tail.as_ref().ok().map(|records| records
@@ -208,13 +247,17 @@ pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
         }));
     }
     let mut lines = vec![
-        RescueMsg::Header { direct: true, home },
+        RescueMsg::Header {
+            direct: true,
+            locked,
+            home,
+        },
         RescueMsg::Volume { version, free },
         RescueMsg::Generations { current, good },
         RescueMsg::Stopped { active: stopped },
         RescueMsg::SafeMode {
-            active: marker.is_some(),
-            service: held.flatten(),
+            active: in_safe_mode,
+            service: held,
         },
         RescueMsg::KernelDir { owner, mode },
     ];
@@ -348,6 +391,58 @@ fn write_log(paths: &Paths, log: &Path, line: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// `--without-audit`: the step goes on under the lock alone, its record
+/// (with why the audit log refused it) in `logs/rescue.log`.
+fn unaudited(
+    output: Output,
+    paths: &Paths,
+    data: &Value,
+    error: &AuditError,
+) -> Result<Held, CliError> {
+    let lock_path = paths.kernel_lock();
+    let now = Utc::now();
+    let lock = match take_lock(paths) {
+        Ok(Lock::Taken(file)) => file,
+        Ok(Lock::Held(pid)) => return Err(hung(output, &pid)),
+        Ok(Lock::Missing(path)) => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::NoLockFile {
+                    path: sanitize_line(&path.display().to_string()),
+                },
+            ));
+        }
+        Err(error) => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::LockUnreadable {
+                    path: sanitize_line(&lock_path.display().to_string()),
+                    error: sanitize_line(&error.to_string()),
+                },
+            ));
+        }
+    };
+    let log = paths.logs_dir().join("rescue.log");
+    let line = json!({"ts": now, "kind": "rescue.invoked", "principal": "operator",
+                      "data": data, "audit_error": error.to_string()});
+    write_log(paths, &log, &format!("{line}\n")).map_err(|e| {
+        failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::FileFailed {
+                path: sanitize_line(&log.display().to_string()),
+                error: sanitize_line(&e.to_string()),
+            },
+        )
+    })?;
+    output.note(&Msg::Rescue(RescueMsg::WithoutAudit {
+        log: sanitize_line(&log.display().to_string()),
+    }));
+    Ok(Held::Lock { _lock: lock })
+}
+
 /// What holds the volume while a step runs: the offline audit log (the
 /// lock is its), or the lock alone (`--without-audit`).
 enum Held {
@@ -404,7 +499,10 @@ fn audited(
             Err(error) => error,
         },
         Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {
-            return Err(hung(output, &source.to_string()));
+            let pid = read_small(&lock_path)
+                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+                .unwrap_or_default();
+            return Err(hung(output, &pid));
         }
         // Gone since the check above: never created (T03-15).
         Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -427,44 +525,5 @@ fn audited(
             },
         ));
     }
-    let lock = match take_lock(paths) {
-        Ok(Lock::Taken(file)) => file,
-        Ok(Lock::Held(pid)) => return Err(hung(output, &pid)),
-        Ok(Lock::Missing(path)) => {
-            return Err(failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::NoLockFile {
-                    path: sanitize_line(&path.display().to_string()),
-                },
-            ));
-        }
-        Err(error) => {
-            return Err(failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::LockUnreadable {
-                    path: sanitize_line(&lock_path.display().to_string()),
-                    error: sanitize_line(&error.to_string()),
-                },
-            ));
-        }
-    };
-    let log = paths.logs_dir().join("rescue.log");
-    let line = json!({"ts": now, "kind": "rescue.invoked", "principal": "operator",
-                      "data": data, "audit_error": error.to_string()});
-    write_log(paths, &log, &format!("{line}\n")).map_err(|e| {
-        failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::FileFailed {
-                path: sanitize_line(&log.display().to_string()),
-                error: sanitize_line(&e.to_string()),
-            },
-        )
-    })?;
-    output.note(&Msg::Rescue(RescueMsg::WithoutAudit {
-        log: sanitize_line(&log.display().to_string()),
-    }));
-    Ok(Held::Lock { _lock: lock })
+    unaudited(output, paths, &data, &error)
 }

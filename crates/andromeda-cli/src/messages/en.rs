@@ -1009,21 +1009,51 @@ fn rescue(message: &RescueMsg) -> String {
                                  (read through andromedad): run it with sudo"
             .to_owned(),
         RescueMsg::Hung { pid } => format!(
-            "andromedad holds the state volume (pid {pid}) but does not answer. Stop it first \
-             (restart the container, or `systemctl stop andromedad`), then run rescue again; \
-             rescue never works past a running andromedad."
+            "andromedad (or another rescue) holds the state volume{} but andromedad does not \
+             answer. Stop it first (restart the container, or `systemctl stop andromedad`), \
+             then run rescue again; rescue never works past a running andromedad.",
+            if pid.is_empty() {
+                String::new()
+            } else {
+                format!(" (pid {pid})")
+            }
         ),
+        RescueMsg::CannotSwitch { account, error } => format!(
+            "rescue works on the state volume as the kernel account {account}, never as root, \
+             and cannot become it: {error}"
+        ),
+        RescueMsg::UnknownAccount { account } => format!(
+            "the kernel account {account} ([accounts] kernel) is not in /etc/passwd: rescue \
+             works on the state volume as that account, never as root"
+        ),
+        RescueMsg::SafeModeNoService => "Safe mode is on, but andromedad does not say which \
+                                         service it holds (its marker cannot be read): stop \
+                                         andromedad and run `andromeda rescue clear-safe-mode` \
+                                         in direct mode."
+            .to_owned(),
         RescueMsg::LockUnreadable { path, error } => format!("cannot take {path}: {error}"),
         RescueMsg::Config { path, error } => {
             format!("cannot tell where the state volume is from {path}: {error}")
         }
-        RescueMsg::Header { direct: true, home } => format!(
+        RescueMsg::Header {
+            direct: true,
+            locked: true,
+            home,
+        } => format!(
             "Andromeda rescue · direct mode (andromedad is not running; the state volume is \
              locked) · {home}"
         ),
         RescueMsg::Header {
+            direct: true,
+            locked: false,
+            home,
+        } => format!(
+            "Andromeda rescue · direct mode (andromedad has never started here: no lock) · {home}"
+        ),
+        RescueMsg::Header {
             direct: false,
             home,
+            ..
         } => {
             format!("Andromeda rescue · online mode (andromedad answers on {home})")
         }
