@@ -602,15 +602,22 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 └── .dockerenv | run/.containerenv | var/run/secrets/kubernetes.io/serviceaccount/   （按需）
 ```
 
+夹具里还放了探测绝不能打开的文件（DMI 的 `*_serial` 与 `product_uuid`、`/etc/machine-id`、`/etc/hostname`），隐私检查因此能区分“没打开”与“不存在”。`base` 指向另一个夹具时，先放入它（及它的 `base`）的文件，再用本夹具的文件覆盖；`fixture.toml` 本身不继承，每个夹具的事实与期望都写全。
+
 ```toml
-# fixture.toml
-landlock_abi = 2
-euid = 950
+# fixture.toml（docker-default）
+base = "docker-capable"                 # 可选：在哪个夹具的文件之上
+arch = "x86_64"                         # 默认 x86_64
+landlock_abi = 2                        # 内核提供的 ABI（SysQuery）；省略 = 无
+euid = 950                              # 省略 = 读不到
+available_parallelism = 2               # 可选
+identity = { kernel = 950, harness = 951, tool = 1000 }   # 默认即此值
+ours = ["/var/lib/andromeda", "/workspace"]               # 默认即此值（M5）
 char_devices = []                       # 例如 [{ path = "/dev/kvm", major = 10, minor = 232 }]
 egress_proxy_running = true
-harness_attestation_level = "sandbox"   # 省略 = LISA 未运行
-host_channel = "none"
-[helper]                                # 省略 = 助手未连接
+harness_attestation_level = "sandbox"   # 省略 = LISA 未运行；证明里的边界取 [expect] boundary
+host_channel = "none"                   # "none" | "vsock"
+[helper]                                # 省略 = 助手未连接；Landlock 写作 "landlock:<abi>"
 backend = "linux-landlock"
 uid_separation = true
 features = ["uid_separation", "no_new_privs", "rlimits", "landlock:2", "seccomp", "personal_data_hidden"]
@@ -631,11 +638,14 @@ principal_separation = "full"
 egress_control = "cooperative"
 sandbox_backend = "linux-landlock"
 degraded = ["cgroup_not_delegated", "egress_not_enforced", "landlock_abi_limited"]
-cpu_limit_millis = 2000
+cpu_limit_millis = 2000                 # 省略 = 期望未知（null）
 memory_limit_bytes = 6442450944
+personal_mounts = []                    # 默认 []
+memory_source = "cgroup_v2"             # 可选
+notes = []                              # 可选：某条 notes 须包含的文字
 ```
 
-测试对每个夹具运行 `LinuxProbe::collect` + `determine`，断言 `[expect]` 的每一项，并把 `EnvReport` 与 `Posture` 的序列化和 golden 比对。期望结果表：
+测试（[`tests/fixtures.rs`](../../../crates/andromeda-env/tests/fixtures.rs)）对每个夹具运行 `LinuxProbe::collect` + `determine`，断言 `[expect]` 的每一项，断言探测没有打开下面隐私一行列出的文件，并把 `EnvReport` 与 `Posture` 的序列化（字段按类型的声明顺序）和 `tests/golden/fixtures/<名称>/{env_report,posture}.json` 逐字节比对；有意的变化用 `UPDATE_GOLDEN=1` 重新生成后审阅差异。它还解析下表，断言每一行的边界、姿态、主体分离、出网与降级码都与夹具的 `[expect]` 相同，目录里的夹具与表中的行一一对应。期望结果表：
 
 | 夹具 | 关键输入 | 边界 | 姿态 | 主体分离 | 出网 | 降级（码） |
 |---|---|---|---|---|---|---|
@@ -643,20 +653,20 @@ memory_limit_bytes = 6442450944
 | `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited` |
 | `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable` |
 | `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`no_privileged_helper` |
-| `podman-rootless` | `.containerenv`、`uid_map` 映射；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
+| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-bind-unknown` | `/data` 的 root 为 `/srv/data` | container | personal | full | enforced | — |
 | `docker-bind-unknown-waived` | 同上 + `not_personal = ["/data"]` | container | disposable | full | enforced | — |
-| `kvm-vm` | DMI `QEMU`、virtio、PID 1 systemd；助手全能力 | vm | disposable | full | enforced | — |
+| `kvm-vm` | DMI `QEMU`、virtio、PID 1 systemd、`/boot/efi`（vfat）与状态盘；助手全能力 | vm | disposable | full | enforced | — |
 | `macos-guest-share` | `host_channel = vsock`、virtio、`/mnt/host/Projects` 为 virtiofs | vm | personal | full | enforced | — |
 | `macos-guest-share-no-landlock` | 同上，助手特征无 `landlock`、无 `personal_data_hidden` | vm | personal | full | enforced | `landlock_unavailable`、`personal_data_unhidden` |
 | `container-on-vm` | `.dockerenv` + `hypervisor` 标志 + DMI `KVM` | container | disposable | full | enforced | — |
-| `bare-metal-x86` | DMI 物理厂商、无 `hypervisor`、无容器信号 | none | personal | full | enforced | `no_machine_boundary`、`personal_data_unhidden` |
-| `unknown-arm64` | 无 DMI、无设备树提示、无容器信号 | unknown | personal | full | enforced | `boundary_unknown`、`personal_data_unhidden` |
+| `bare-metal-x86` | DMI 物理厂商、无 `hypervisor`、无容器信号、没有个人数据挂载 | none | personal | full | enforced | `no_machine_boundary`、`personal_data_unhidden` |
+| `unknown-arm64` | 无 DMI、无设备树提示（树莓派）、无容器信号、没有个人数据挂载 | unknown | personal | full | enforced | `boundary_unknown`、`personal_data_unhidden` |
 | `unknown-arm64-assumed` | 同上 + `assume_boundary = "vm"` | vm | disposable | full | enforced | — |
-| `forced-personal` | `docker-capable` + 部署配置 `force_kind = "personal"` | container | personal | full | enforced | `personal_data_unhidden` |
+| `forced-personal` | `docker-capable` + 部署配置 `force_kind = "personal"`，没有声明路径 | container | personal | full | enforced | `personal_data_unhidden` |
 | `cgroup-v1` | v1 层级，`memory.limit_in_bytes` 4 GiB；助手未委派（T06 只在 v2 上委派） | container | disposable | full | enforced | `cgroup_not_delegated`、`resources_below_minimum` |
-| `meminfo-only` | 无 cgroup 文件，`MemTotal` 64 GiB；助手未委派 | container | disposable | full | enforced | `cgroup_not_delegated`（`memory_source = meminfo`，有 `notes`） |
+| `meminfo-only` | 不设上限的容器：cgroup v2 的 `memory.max`、`cpu.max` 为 `max`，`MemTotal`（宿主的）64 GiB；助手未委派 | container | disposable | full | enforced | `cgroup_not_delegated`（`memory_source = meminfo`，有 `notes`） |
 | `harness-unsandboxed` | `docker-capable` + `harness_attestation_level = "none"` | container | disposable | full | enforced | `harness_unsandboxed` |
 
 另有：
@@ -667,7 +677,11 @@ memory_limit_bytes = 6442450944
 | 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载或路径（包括位于被豁免挂载之内的声明路径） |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
-| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径（对 `HostFs` 的调用记录做检查） |
+| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径与主机名（对 `HostFs` 的调用记录做检查）：`tests/boundary.rs` 只查边界探测，`tests/determine.rs` 查一次完整采集，`tests/fixtures.rs` 对全部 19 个夹具查完整采集 |
+
+与最初的表相比：`bare-metal-x86`、`unknown-arm64` 与 `forced-personal` 多了 `personal_data_unhidden`，因为 `personal` 姿态而 `personal_mounts` 为空时不给 `PersonalDataHidden`（§4.5，与 T06 §4.11 同一条规则）；`podman-rootless` 的 `disposable` 要靠 rootless 命名卷不算 M3（§4.3.5）才成立；`meminfo-only` 的输入写成了实际情形（容器不设上限，内存只剩 `MemTotal` 可用），期望不变：它与 T07-4 一致，内存来源为 `meminfo` 并记 `notes`，`resources_below_minimum` 不触发，因为宿主的 64 GiB 高于门槛（容器里把宿主总量当上限的问题见 §4.3.2 的可靠度一条）。
+
+“真实环境”一行尚未实现：它需要可启动的 cli 镜像（T12、T04-7）与 `andromeda doctor --json`（T10-6、T07-11），再由 T17 的 CI 在默认 Docker、加了 `NET_ADMIN` 的 Docker 与 QEMU VM 里运行。“Golden”一行分属 T07-10（`GET /v2/posture`）、T07-9（`posture.determined`）与 T07-11（`doctor` 姿态块）。
 
 对应验收门：G-P3、G-P4（平台的姿态报告正确）的 Linux 部分，以及 G-S1 的前提（姿态如实反映隔离）。
 
@@ -686,7 +700,7 @@ memory_limit_bytes = 6442450944
 | T07-9 | 重新评估循环、挂载表监听、`posture.determined`、通知 T03 与 T06 | T07-7、T04-4 | M1 | 2 人日 |
 | T07-10 | `GET /v2/posture` 与主体视图 | T07-7、T04-3 | M1 | 1 人日 |
 | T07-11 | `doctor` 姿态块与 `posture.*` 检查（与 T10-6 联调） | T07-10 | M1 | 1 人日 |
-| T07-12 | 19 个夹具、期望表测试、真实环境 CI 检查 | T07-7、T17 | M1 | 3 人日 |
+| T07-12 | 19 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
 | T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4 | 1 人日 |
 
 合计约 20 人日。

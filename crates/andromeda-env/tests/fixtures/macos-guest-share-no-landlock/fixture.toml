@@ -1,0 +1,35 @@
+# macos-guest-share on a kernel without Landlock: the share is visible to tools.
+base = "macos-guest-share"
+arch = "aarch64"
+euid = 950
+egress_proxy_running = true
+harness_attestation_level = "sandbox"
+host_channel = "vsock"
+
+[helper]
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "cgroup_limits", "seccomp"]
+cgroup_delegated = true
+egress_filter = true
+selftest_failed = []
+
+[deploy]
+personal_mounts = []
+force_kind = ""
+
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+
+[expect]
+boundary = "vm"
+kind = "personal"
+principal_separation = "full"
+egress_control = "enforced"
+sandbox_backend = "linux-landlock"
+degraded = ["landlock_unavailable", "personal_data_unhidden"]
+cpu_limit_millis = 2000
+memory_limit_bytes = 6227701760
+personal_mounts = ["/mnt/host/Projects"]

@@ -1,0 +1,325 @@
+{
+  "schema": 1,
+  "collected_at": "2026-12-03T15:00:02Z",
+  "platform": "linux",
+  "os": {
+    "kernel_release": "5.10.0-33-amd64",
+    "arch": "x86_64",
+    "distro": "Debian GNU/Linux 13 (trixie)",
+    "pid1_comm": "andromeda-init"
+  },
+  "boundary": {
+    "detected": "container",
+    "signals": [
+      {
+        "id": "pid1_andromeda_init",
+        "observed": "andromeda-init",
+        "suggests": "container",
+        "reliability": "high"
+      },
+      {
+        "id": "dockerenv",
+        "observed": "/.dockerenv",
+        "suggests": "container",
+        "reliability": "high"
+      },
+      {
+        "id": "overlay_root",
+        "observed": "overlay",
+        "suggests": "container",
+        "reliability": "medium"
+      },
+      {
+        "id": "cgroupns_root",
+        "observed": "0::/",
+        "suggests": "container",
+        "reliability": "low"
+      }
+    ]
+  },
+  "resources": {
+    "cpu_online": 8,
+    "cpu_limit_millis": 2000,
+    "cpu_source": "cgroup_v2",
+    "memory_total_bytes": 33554432000,
+    "memory_limit_bytes": 6442450944,
+    "memory_source": "cgroup_v2",
+    "cgroup": {
+      "version": "v2",
+      "path": "/",
+      "chain": [
+        {
+          "path": "/sys/fs/cgroup",
+          "memory_max": "6442450944",
+          "cpu_max": "200000 100000",
+          "cpuset_cpus": "0-7"
+        }
+      ]
+    }
+  },
+  "kernel": {
+    "landlock_abi": null,
+    "seccomp_mode": 2,
+    "seccomp_filters": 1,
+    "no_new_privs": false,
+    "yama_ptrace_scope": 1,
+    "userns": {
+      "max_user_namespaces": 63359,
+      "unprivileged_userns_clone": null,
+      "apparmor_restrict": null
+    },
+    "kvm_present": false
+  },
+  "sandbox": {
+    "backend": "linux-landlock",
+    "uid_separation": true,
+    "features": [
+      {
+        "feature": "uid_separation"
+      },
+      {
+        "feature": "no_new_privs"
+      },
+      {
+        "feature": "rlimits"
+      },
+      {
+        "feature": "seccomp"
+      }
+    ],
+    "landlock_abi": null,
+    "cgroup_delegated": false,
+    "egress_filter": false,
+    "caps": [
+      "kill",
+      "setgid",
+      "setuid"
+    ],
+    "selftest_failed": [],
+    "namespaces": {
+      "user": false,
+      "mount": false,
+      "network": false
+    }
+  },
+  "harness_attestation": {
+    "level": "sandbox",
+    "features": [
+      {
+        "feature": "uid_separation"
+      },
+      {
+        "feature": "no_new_privs"
+      },
+      {
+        "feature": "rlimits"
+      },
+      {
+        "feature": "seccomp"
+      }
+    ],
+    "boundary": "container",
+    "backend": "linux-landlock"
+  },
+  "egress_proxy_running": true,
+  "mounts": [
+    {
+      "mount_point": "/",
+      "fstype": "overlay",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc",
+      "fstype": "proc",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/pts",
+      "fstype": "devpts",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys",
+      "fstype": "sysfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/fs/cgroup",
+      "fstype": "cgroup2",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/mqueue",
+      "fstype": "mqueue",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/dev/shm",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/etc/resolv.conf",
+      "fstype": "ext4",
+      "root": "/var/lib/docker/containers/abc/resolv.conf",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/etc/hostname",
+      "fstype": "ext4",
+      "root": "/var/lib/docker/containers/abc/hostname",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/etc/hosts",
+      "fstype": "ext4",
+      "root": "/var/lib/docker/containers/abc/hosts",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/var/lib/andromeda",
+      "fstype": "ext4",
+      "root": "/var/lib/docker/volumes/andromeda-state/_data",
+      "class": "ours",
+      "rule": "M5 Andromeda volume",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/workspace",
+      "fstype": "ext4",
+      "root": "/var/lib/docker/volumes/andromeda-work/_data",
+      "class": "ours",
+      "rule": "M5 Andromeda volume",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/bus",
+      "fstype": "proc",
+      "root": "/bus",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/fs",
+      "fstype": "proc",
+      "root": "/fs",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/irq",
+      "fstype": "proc",
+      "root": "/irq",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/sys",
+      "fstype": "proc",
+      "root": "/sys",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/sysrq-trigger",
+      "fstype": "proc",
+      "root": "/sysrq-trigger",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/asound",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/acpi",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/kcore",
+      "fstype": "tmpfs",
+      "root": "/null",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/keys",
+      "fstype": "tmpfs",
+      "root": "/null",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/proc/timer_list",
+      "fstype": "tmpfs",
+      "root": "/null",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    },
+    {
+      "mount_point": "/sys/firmware",
+      "fstype": "tmpfs",
+      "root": "/",
+      "class": "system",
+      "rule": "M4 system mount",
+      "reliability": "high"
+    }
+  ],
+  "identity": {
+    "kernel_uid": 950,
+    "harness_uid": 951,
+    "tool_uid": 1000
+  },
+  "notes": []
+}
