@@ -132,6 +132,7 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
             paths.logs_dir(),
         ],
         protected_groups,
+        account_dir: None,
     };
     let mut andromeda = vec![paths.lib_dir().to_owned(), home.clone()];
     andromeda.extend(workspaces.iter().cloned());

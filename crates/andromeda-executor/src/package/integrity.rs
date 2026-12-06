@@ -41,7 +41,28 @@ pub struct Anchors {
     pub state_recursive: Vec<PathBuf>,
     /// Group names no new account may join (the deployment's accounts).
     pub protected_groups: BTreeSet<String>,
+    /// Directory holding `passwd`, `group`, `shadow`, `gshadow` and
+    /// `login.defs`; `None` is `/etc`. Only tests point it elsewhere.
+    pub account_dir: Option<PathBuf>,
 }
+
+impl Anchors {
+    /// Where one of the account files (named by its `/etc` path) lives.
+    fn account_path(&self, file: &str) -> PathBuf {
+        match &self.account_dir {
+            None => PathBuf::from(file),
+            Some(dir) => dir.join(Path::new(file).file_name().unwrap_or_default()),
+        }
+    }
+}
+
+/// The four account files, by their `/etc` path.
+const ACCOUNT_FILES: [&str; 4] = [
+    accounts::PASSWD,
+    accounts::GROUP,
+    accounts::SHADOW,
+    accounts::GSHADOW,
+];
 
 /// The metadata compared for one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +166,8 @@ fn walk(
     Ok(())
 }
 
-fn read_accounts() -> io::Result<AccountFiles> {
-    let read = |path: &str| match fs::read_to_string(path) {
+fn read_accounts(anchors: &Anchors) -> io::Result<AccountFiles> {
+    let read = |file: &str| match fs::read_to_string(anchors.account_path(file)) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -168,7 +189,7 @@ pub struct Snapshot {
     audited: BTreeMap<PathBuf, Node>,
     state: BTreeMap<PathBuf, Node>,
     accounts: AccountFiles,
-    account_nodes: BTreeMap<PathBuf, Node>,
+    account_nodes: BTreeMap<&'static str, Node>,
 }
 
 /// What the comparison found.
@@ -202,16 +223,15 @@ fn state_nodes(anchors: &Anchors) -> io::Result<BTreeMap<PathBuf, Node>> {
     Ok(out)
 }
 
-fn account_nodes() -> BTreeMap<PathBuf, Node> {
-    [
-        accounts::PASSWD,
-        accounts::GROUP,
-        accounts::SHADOW,
-        accounts::GSHADOW,
-    ]
-    .iter()
-    .filter_map(|p| Some((PathBuf::from(p), Node::of(&fs::symlink_metadata(p).ok()?))))
-    .collect()
+/// Owner and mode of the account files, keyed by their `/etc` path.
+fn account_nodes(anchors: &Anchors) -> BTreeMap<&'static str, Node> {
+    ACCOUNT_FILES
+        .iter()
+        .filter_map(|&file| {
+            let meta = fs::symlink_metadata(anchors.account_path(file)).ok()?;
+            Some((file, Node::of(&meta)))
+        })
+        .collect()
 }
 
 /// Take the snapshot.
@@ -238,8 +258,8 @@ pub fn snapshot(anchors: &Anchors) -> io::Result<Snapshot> {
         detect_only,
         audited,
         state: state_nodes(anchors)?,
-        accounts: read_accounts()?,
-        account_nodes: account_nodes(),
+        accounts: read_accounts(anchors)?,
+        account_nodes: account_nodes(anchors),
     })
 }
 
@@ -381,7 +401,7 @@ impl Snapshot {
     }
 
     fn check_accounts(&self, report: &mut Report) {
-        let after = match read_accounts() {
+        let after = match read_accounts(&self.anchors) {
             Ok(after) => after,
             Err(err) => {
                 report.findings.push(finding(
@@ -393,26 +413,23 @@ impl Snapshot {
                 return;
             }
         };
-        let range =
-            accounts::system_range(fs::read_to_string(accounts::LOGIN_DEFS).ok().as_deref());
+        let login_defs = fs::read_to_string(self.anchors.account_path(accounts::LOGIN_DEFS));
+        let range = accounts::system_range(login_defs.ok().as_deref());
         let rules = Rules {
             protected: &self.anchors.protected_groups,
             range,
         };
         let mut violations = rules.check(&self.accounts, &after);
         // Owner and mode are not in the text: compare them as well.
-        for (path, node) in &self.account_nodes {
-            let now = fs::symlink_metadata(path).ok().map(|m| Node::of(&m));
+        for (&file, node) in &self.account_nodes {
+            let now = fs::symlink_metadata(self.anchors.account_path(file))
+                .ok()
+                .map(|m| Node::of(&m));
             if now.as_ref().is_some_and(|n| {
                 (n.mode, n.uid, n.gid, n.kind) != (node.mode, node.uid, node.gid, node.kind)
             }) {
                 violations.push(accounts::Violation {
-                    file: match path.to_str() {
-                        Some(accounts::GROUP) => accounts::GROUP,
-                        Some(accounts::SHADOW) => accounts::SHADOW,
-                        Some(accounts::GSHADOW) => accounts::GSHADOW,
-                        _ => accounts::PASSWD,
-                    },
+                    file,
                     change: "owner or mode changed".into(),
                 });
             }
@@ -428,8 +445,8 @@ impl Snapshot {
             (accounts::SHADOW, &self.accounts.shadow),
             (accounts::GSHADOW, &self.accounts.gshadow),
         ] {
-            let path = Path::new(file);
-            let ok = match (text, self.account_nodes.get(path)) {
+            let path = &self.anchors.account_path(file);
+            let ok = match (text, self.account_nodes.get(file)) {
                 (Some(text), Some(node)) => replace_file(path, text.as_bytes(), node.mode)
                     .and_then(|()| set_owner_mode(path, node, true))
                     .is_ok(),
@@ -528,13 +545,71 @@ mod tests {
         fs::create_dir_all(dir.0.join("lib")).unwrap();
         fs::write(dir.0.join("lib/policy.toml"), "x").unwrap();
         fs::create_dir_all(dir.0.join("conf.d")).unwrap();
+        // The account files live in the fixture too: an unprivileged test
+        // cannot read the real /etc/shadow, and a root one must not touch it.
+        let accounts = dir.0.join("accounts");
+        fs::create_dir_all(&accounts).unwrap();
+        for (file, text) in [
+            (
+                "passwd",
+                "root:x:0:0:root:/root:/bin/bash\nagent:x:1000:1000::/home/agent:/bin/bash\n",
+            ),
+            ("group", "root:x:0:\nsudo:x:27:\nagent:x:1000:\n"),
+            (
+                "shadow",
+                "root:*:19000:0:99999:7:::\nagent:!:19000:0:99999:7:::\n",
+            ),
+            ("gshadow", "root:*::\nsudo:*::\nagent:!::\n"),
+        ] {
+            fs::write(accounts.join(file), text).unwrap();
+        }
         let anchors = Anchors {
             restorable: vec![etc, dir.0.join("sudoers"), dir.0.join("preload")],
             detect_only: vec![dir.0.join("lib")],
             audited: vec![dir.0.join("conf.d")],
+            protected_groups: ["sudo".to_owned()].into(),
+            account_dir: Some(accounts),
             ..Anchors::default()
         };
         (dir, anchors)
+    }
+
+    /// A new account joining a protected group is found, and all four
+    /// files are put back as they were; an appended system account is not
+    /// a finding.
+    #[test]
+    fn an_account_change_is_found_and_put_back() {
+        let (dir, anchors) = tree();
+        let accounts = dir.0.join("accounts");
+        let snapshot = snapshot(&anchors).unwrap();
+        let append = |file: &str, line: &str| {
+            let mut text = fs::read_to_string(accounts.join(file)).unwrap();
+            text.push_str(line);
+            fs::write(accounts.join(file), text).unwrap();
+        };
+        append("passwd", "_svc:x:120:120::/nonexistent:/usr/sbin/nologin\n");
+        append("group", "_svc:x:120:\n");
+        append("shadow", "_svc:!:19000::::::\n");
+        append("gshadow", "_svc:!::\n");
+        assert_eq!(snapshot.check_and_restore(), Report::default());
+
+        let snapshot = super::snapshot(&anchors).unwrap();
+        let before = fs::read_to_string(accounts.join("group")).unwrap();
+        fs::write(
+            accounts.join("group"),
+            before.replace("sudo:x:27:", "sudo:x:27:_svc"),
+        )
+        .unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == accounts::GROUP && f.restored),
+            "{report:?}"
+        );
+        assert!(!report.unrestorable);
+        assert_eq!(fs::read_to_string(accounts.join("group")).unwrap(), before);
     }
 
     mod tempdir {
