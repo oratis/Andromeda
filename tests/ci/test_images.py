@@ -85,14 +85,17 @@ class ListFileTests(unittest.TestCase):
         self.assertEqual(checks.denied(cli - {""}, patterns), [])
 
     def test_setuid_allowlist_is_empty(self):
-        # T12 §9 question 7, decided 2026-12-06: no setuid or setgid program.
+        # Decision Q7 (T12 §9 question 7, 2026-12-06): no setuid or setgid program.
         self.assertEqual(checks.setuid_allowlist((IMAGES / "setuid.allow").read_text()), {})
 
     def test_the_containerfile_strips_setuid_and_setgid_in_the_cli_layers(self):
-        text = (ROOT / "images/linux/Containerfile").read_text()
-        os_cli = text.split("FROM debian-base AS os-cli", 1)[1].split("\nFROM ", 1)[0]
-        self.assertIn("find / -xdev -type f -perm /6000 -exec chmod u-s,g-s {} +", os_cli)
-        self.assertIn('test -z "$(find / -xdev -type f -perm /6000 -print -quit)"', os_cli)
+        step = setuid_step()
+        # In the package layer, after the install: no extra layer keeps the bits.
+        package_run = os_cli_stage().split("\nRUN ", 2)[1]
+        self.assertIn("apt-get install", package_run.split(step, 1)[0])
+        self.assertIn("find / -xdev -type f -perm /6000 -print -exec chmod u-s,g-s {} +", step)
+        self.assertLess(step.index("exit 1"), step.index("chmod u-s,g-s"))
+        self.assertTrue(step.rstrip().endswith('test -z "$(find / -xdev -type f -perm /6000 -print -quit)"'))
 
     def test_secret_allowlist_is_valid(self):
         allowed = checks.secret_allowlist((IMAGES / "secrets.allow").read_text())
@@ -113,6 +116,98 @@ class ListFileTests(unittest.TestCase):
         for parse, text in cases:
             with self.subTest(text=text), self.assertRaises(ValueError):
                 parse(text)
+
+
+def os_cli_stage():
+    text = (ROOT / "images/linux/Containerfile").read_text()
+    return text.split("FROM debian-base AS os-cli", 1)[1].split("\nFROM ", 1)[0]
+
+
+def setuid_step():
+    """The setuid part of the os-cli package RUN, from `known=(` to its last line."""
+    run = os_cli_stage().split("\nRUN ", 2)[1]
+    return run[run.index("known=("):run.index("\n#")]
+
+
+# The 13 setuid and setgid files of Debian trixie and openssh-client (T12 §4.15).
+KNOWN_SETUID = ["/usr/bin/chage", "/usr/bin/chfn", "/usr/bin/chsh", "/usr/bin/expiry", "/usr/bin/gpasswd",
+                "/usr/bin/mount", "/usr/bin/newgrp", "/usr/bin/passwd", "/usr/bin/ssh-agent", "/usr/bin/su",
+                "/usr/bin/umount", "/usr/lib/openssh/ssh-keysign", "/usr/sbin/unix_chkpwd"]
+SETGID = {"/usr/bin/chage", "/usr/bin/expiry", "/usr/bin/ssh-agent", "/usr/sbin/unix_chkpwd"}
+
+
+class StripSetuidStepTests(unittest.TestCase):
+    """The Containerfile's own setuid step (decision Q7), run with bash on a scratch tree.
+
+    `find /` is pointed at the tree and the paths it prints are made absolute again, so the
+    step compares with its 13 known files unchanged. BSD find spells `-perm /6000` as `+6000`.
+    """
+
+    FIND = r"""find() {
+    if [[ $1 != / ]]; then command find "$@"; return; fi
+    shift
+    local args=() arg
+    for arg in "$@"; do [[ $arg == /6000 ]] && arg=$PERM_ANY; args+=("$arg"); done
+    command find "$ROOT" "${args[@]}" | sed "s|^$ROOT||"
+}
+"""
+
+    def run_step(self, root):
+        gnu = subprocess.run(["find", str(root), "-maxdepth", "0", "-perm", "/6000"], capture_output=True)
+        env = {**os.environ, "ROOT": str(root), "PERM_ANY": "/6000" if gnu.returncode == 0 else "+6000"}
+        return subprocess.run(["bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c",
+                               self.FIND + setuid_step()], env=env, capture_output=True, encoding="utf-8")
+
+    @staticmethod
+    def make(root, path, mode):
+        file = root / path.lstrip("/")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("#!/bin/sh\n")
+        os.chown(file, -1, os.getgid())   # a setgid bit needs a group we are in
+        os.chmod(file, mode)
+
+    def tree(self, tmp, known):
+        root = Path(tmp) / "root"
+        self.make(root, "/usr/bin/true", 0o755)
+        for path in known:
+            self.make(root, path, 0o2755 if path in SETGID else 0o4755)
+        return root
+
+    @staticmethod
+    def modes(root):
+        return {"/" + p.relative_to(root).as_posix(): p.stat().st_mode & 0o7777
+                for p in root.rglob("*") if p.is_file()}
+
+    def test_the_step_names_the_known_files(self):
+        listed = setuid_step().split(")", 1)[0].split("(", 1)[1].split()
+        self.assertEqual([word for word in listed if word != "\\"], KNOWN_SETUID)
+
+    def test_the_known_files_lose_both_bits_and_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, KNOWN_SETUID)
+            result = self.run_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(result.stdout.split()), KNOWN_SETUID)
+            self.assertEqual(set(self.modes(root).values()), {0o755})
+
+    def test_a_known_file_that_is_gone_is_no_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, KNOWN_SETUID[1:])
+            result = self.run_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(set(self.modes(root).values()), {0o755})
+
+    def test_any_other_setuid_or_setgid_file_fails_before_anything_is_stripped(self):
+        for extra, mode in (("/usr/bin/fusermount3", 0o4755), ("/usr/local/bin/tool", 0o2755)):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                root = self.tree(tmp, KNOWN_SETUID)
+                self.make(root, extra, mode)
+                result = self.run_step(root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"T12 §4.15): {extra}\n", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.modes(root)[extra], mode)
+                self.assertEqual(self.modes(root)["/usr/bin/su"], 0o4755)
 
 
 class PackageTests(unittest.TestCase):
@@ -578,7 +673,7 @@ class SbomTests(unittest.TestCase):
 #       on each start: andromedad started (the default with FAKE_DAEMON=present),
 #       #214's refusal (the default with FAKE_DAEMON=absent), that refusal on
 #       the first start only and another failure after it, another failure
-#   FAKE_GENERATION=present  andromedad makes step 8's harness link (#274)
+#   FAKE_GENERATION=absent  andromedad does not make step 8's harness link (before #274)
 #   FAKE_LATE_DAEMON=process|socket  after the first restart, andromedad runs,
 #       or its socket is there
 #   FAKE_PS_SEQUENCE='["lines", ...]'  the n-th `ps` in a container adds the
@@ -660,7 +755,7 @@ if not DAEMON:
     for path in [HOME + "/VERSION", HOME + "/harness", "/run/andromeda/andromedad.sock"]:
         del STAT[path]
 # Step 8's link: only once andromedad activates generations (T04-4, #274).
-GENERATION = DAEMON and env("FAKE_GENERATION", "absent") == "present"
+GENERATION = DAEMON and env("FAKE_GENERATION", "present") == "present"
 if DAEMON and not GENERATION:
     del STAT[HOME + "/harness"]
 HELPER = env("FAKE_HELPER", "present") == "present"
@@ -876,7 +971,7 @@ class ScriptTests(unittest.TestCase):
                         FAKE_LISA_VERSION=lock["lisa"]["version"], ANDROMEDA_TEST_PREFIX="unit",
                         ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="present")
         # The image once every boot step has landed, checked as hard as it will be.
-        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present", "FAKE_GENERATION": "present"}
+        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present"}
 
     def run_script(self, name, *args, **env):
         return subprocess.run([str(IMAGES / name), *args], capture_output=True, text=True,
@@ -884,18 +979,25 @@ class ScriptTests(unittest.TestCase):
 
     def run_waiting(self, *args, **env):
         """test-container-boot.sh as it was while step 5 waited for T06-15:
-        a copy with WAITING_DAEMON=T06-15 restored, beside the original so
-        its libraries resolve, and an image without andromedad by default.
-        The tripwire for a waiting step that has landed stays tested once
-        no real step waits for it."""
+        a copy with WAITING_DAEMON=T06-15 restored, and an image without
+        andromedad by default. The tripwire for a waiting step that has
+        landed stays tested once no real step waits for it."""
+        return self.run_with_waiting({"DAEMON": "T06-15"}, *args, **dict({"FAKE_DAEMON": "absent"}, **env))
+
+    def run_with_waiting(self, entries, *args, **env):
+        """A copy of test-container-boot.sh with `entries` ({step: task})
+        restored in its WAITING_* table, beside the original so its
+        libraries resolve."""
         script = (IMAGES / "test-container-boot.sh").read_text()
-        waiting = re.sub(r"(?m)^WAITING_DAEMON=.*$", "WAITING_DAEMON=T06-15", script, count=1)
+        waiting = script
+        for step, task in entries.items():
+            waiting = re.sub(rf"(?m)^WAITING_{step}=.*$", f"WAITING_{step}={task}", waiting, count=1)
         self.assertNotEqual(waiting, script)
         copy = IMAGES / f".test-container-boot-waiting-{os.getpid()}.sh"
         copy.write_text(waiting)
         copy.chmod(0o755)
         self.addCleanup(copy.unlink, missing_ok=True)
-        merged = dict(self.env, FAKE_DAEMON="absent")
+        merged = dict(self.env)
         merged.update(env)
         return subprocess.run([str(copy), *args], capture_output=True, text=True, env=merged, timeout=120)
 
@@ -958,8 +1060,8 @@ class ScriptTests(unittest.TestCase):
                                         r"budget_seconds=5$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertNotIn("_PENDING reason=T06-15", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_STATE_LAYOUT_HARNESS_PENDING reason=T04-4:no-generation-step\n", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=STATE_LAYOUT_HARNESS,"
+        self.assertNotIn("STATE_LAYOUT_HARNESS", result.stdout)
+        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
                       "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
         calls = self.calls()
         # The socket T04 §4.4 names, checked as a 0666 socket.
@@ -972,10 +1074,22 @@ class ScriptTests(unittest.TestCase):
         self.forget()
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="absent")
         self.assertEqual(result.returncode, 1, result.stdout)
-        # Step 8 waits for #274; once andromedad makes the harness link the
-        # entry has outlived its step and the run fails.
+        # Step 8 has landed (#274): an image without the harness link fails.
         self.forget()
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_GENERATION="present")
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_GENERATION="absent")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("/var/lib/andromeda/harness is missing", result.stderr)
+
+    def test_the_generation_entry_cannot_outlive_step_8(self):
+        # While WAITING_GENERATION waited for #274 the link was pending; once
+        # andromedad made it, the entry had outlived its step and the run
+        # failed. Kept on a copy with the entry restored.
+        waiting = {"GENERATION": "T04-4"}
+        result = self.run_with_waiting(waiting, "andromeda:cli-amd64", FAKE_GENERATION="absent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_STATE_LAYOUT_HARNESS_PENDING reason=T04-4:no-generation-step\n", result.stdout)
+        self.forget()
+        result = self.run_with_waiting(waiting, "andromeda:cli-amd64")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("/var/lib/andromeda/harness exists, yet WAITING_GENERATION is set (T04-4)", result.stderr)
 
