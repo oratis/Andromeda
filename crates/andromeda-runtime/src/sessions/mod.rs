@@ -11,7 +11,8 @@ pub mod store;
 
 pub use ports::{
     ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,
-    IssueRequest, Issued, KernelContext, ParentUsage, Ports,
+    IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports, Requested,
+    SecretScan,
 };
 pub use record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,

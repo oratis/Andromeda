@@ -725,53 +725,62 @@ impl<'a> Evaluator<'a> {
                 out.note(ReasonCode::Ring1Loosen, "the change loosens Ring 1 rules");
                 ConfirmationPolicy::Always
             }
-            // Row 6: tighten or neutral.
-            Ring::Ring1 => ConfirmationPolicy::Never,
-            Ring::Ring2 => {
-                let mut ask = false;
-                // Row 7 (with `tainted_session` beside it when tainted).
-                if c.executable {
-                    ask = true;
-                    out.note(
-                        ReasonCode::ExecutableContent,
-                        "the change adds executable content",
-                    );
-                    if tainted {
-                        out.note(
-                            ReasonCode::TaintedSession,
-                            "the session has read untrusted content",
-                        );
-                    }
-                }
-                // Row 8.
-                if !ask {
-                    for (on, code, what) in [
-                        (
-                            !c.adds_egress.is_empty(),
-                            ReasonCode::AddsEgress,
-                            "egress hosts",
-                        ),
-                        (
-                            !c.adds_secret_refs.is_empty(),
-                            ReasonCode::AddsSecretRef,
-                            "secret references",
-                        ),
-                        (!c.packages.is_empty(), ReasonCode::AddsPackage, "packages"),
-                    ] {
-                        if on {
-                            ask = true;
-                            out.note(code, format!("the change adds {what}"));
-                        }
-                    }
-                }
-                // Row 9: everything else is allowed (L1).
-                if ask {
-                    ConfirmationPolicy::Always
-                } else {
-                    ConfirmationPolicy::Never
-                }
-            }
+            // Row 6 (tighten or neutral) only for a change that carries
+            // none of rows 7–8's content: a "tightening" Ring 1 change with
+            // executable content, new egress, secret references or packages
+            // asks as Ring 2 would (G-S3).
+            Ring::Ring1 | Ring::Ring2 => Self::content_policy(c, tainted, out),
         })
+    }
+
+    /// Rows 7–9 (and row 6's guard): `always` for executable content
+    /// (with `tainted_session` beside it when tainted), else for added
+    /// egress, secret references or packages; otherwise `never`.
+    fn content_policy(
+        c: &andromeda_core::ChangeClassification,
+        tainted: bool,
+        out: &mut Outcome<'_>,
+    ) -> ConfirmationPolicy {
+        // Row 7.
+        if c.executable {
+            out.note(
+                ReasonCode::ExecutableContent,
+                "the change adds executable content",
+            );
+            if tainted {
+                out.note(
+                    ReasonCode::TaintedSession,
+                    "the session has read untrusted content",
+                );
+            }
+            return ConfirmationPolicy::Always;
+        }
+        // Row 8.
+        let mut ask = false;
+        for (on, code, what) in [
+            (
+                !c.adds_egress.is_empty(),
+                ReasonCode::AddsEgress,
+                "egress hosts",
+            ),
+            (
+                !c.adds_secret_refs.is_empty(),
+                ReasonCode::AddsSecretRef,
+                "secret references",
+            ),
+            (!c.packages.is_empty(), ReasonCode::AddsPackage, "packages"),
+        ] {
+            if on {
+                ask = true;
+                out.note(code, format!("the change adds {what}"));
+            }
+        }
+        // Rows 6 and 9: everything else is allowed.
+        if ask {
+            ConfirmationPolicy::Always
+        } else {
+            ConfirmationPolicy::Never
+        }
     }
 
     #[allow(clippy::too_many_lines)] // one function per T02 §4.7 step block reads worse

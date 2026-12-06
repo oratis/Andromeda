@@ -1005,12 +1005,12 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | 序 | 断言 |
 |---|---|
 | 1 | 60 秒内 `andromeda --quiet whoami` 返回 0；记录 `ANDROMEDA_STARTUP_OBSERVED form=container seconds=…`，对照 `budgets.toml`（G-A3） |
-| 2 | PID 1 是 `andromeda-init`；`andromedad` 以 UID 950 运行；除 init 之外唯一的 root 常驻进程是特权助手 |
+| 2 | PID 1 是 `andromeda-init`；`andromedad` 以 UID 950 运行（init 第 5 步落地之前是 pending，见下文现状）；除 init 之外的 root 常驻进程只有特权助手及其 apt 工作进程（T06 §4.4.3，后者必须是助手的子进程），在助手的启动自检结束后判定；从 `/proc/<pid>/status` 看，助手的 `CapEff`、`CapPrm`、`CapBnd` 都是 KILL、SETGID、SETUID（`0xe0`），`CapInh`、`CapAmb` 为 0，`NoNewPrivs` 为 1；apt 工作进程的 `CapEff` 为 0，`CapBnd` 是 CHOWN、DAC_OVERRIDE、FOWNER、FSETID、SETPCAP、SETFCAP（`0x8000011b`） |
 | 3 | `getent` 得到的账户、组、ID、HOME 与 00 §2.2、T06 一致；`agent` 不在 `andromeda-operators`；`sudo`、`bwrap` 不存在 |
-| 4 | 状态卷内目录的属主与模式与 00 §3.3 逐项一致；`/run/andromeda` 下各 socket 的模式与 00 §3.2 一致 |
+| 4 | 状态卷内目录的属主与模式与 00 §3.3 逐项一致；`/run/andromeda` 下各 socket 的模式与 00 §3.2 一致；特权助手的状态目录 `/var/lib/andromeda-sandbox` 在运行时仍是 root 所有、0700（T06 §4.4.3） |
 | 5 | 两卷场景：`$ANDROMEDA_HOME/workspace` 是指向 `/workspace` 的符号链接；另跑一次单卷场景：`/workspace` 是符号链接 |
 | 6 | G-F1：`dpkg-query -W -f '${Package}\n'` 与 `tests/images/display-packages.deny` 无交集 |
-| 7 | 无状态：同一镜像、全新的卷再起一个容器，首次初始化成功；`docker diff` 的改动只落在 `/run`、`/tmp` 与两个卷 |
+| 7 | 无状态：同一镜像、全新的卷再起一个容器，首次初始化成功；助手的启动自检结束后，`docker diff` 的改动只落在 `/run`、`/tmp` 与两个卷 |
 | 8 | setuid 白名单；镜像内密钥特征扫描为空；`/usr/lib/andromeda/lisa/current/package.json` 的版本等于 lock |
 | 9 | `docker restart` 后当前代际不变；`andromeda audit verify`（M2 起）通过 |
 | 10 | `docker stop` 在 45 秒内结束，退出码 0，审计里有 `daemon.stopping` |
@@ -1028,7 +1028,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
-| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败 |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：`DAEMON`（init 第 5 步，等 T06-15）、`DOCTOR`（等 T10）。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`；`DOCTOR` 列着时，`andromeda doctor --help` 必须仍是 clap 的 "unrecognized subcommand"。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2） |
 | [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
 
 与上表的出入：
@@ -1042,6 +1042,9 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
   报告为 `unhealthy` 立即失败。这一项也覆盖 §4.6 里 OCI media type 是否保留 `HEALTHCHECK` 的问题。
 - `docker diff` 的输出先存进变量，它失败时 STATELESS 失败，而不是读到空输出照样通过。
   第 10 项判定的是 `daemon.stopping` 记录数比停止前多。
+- **助手的启动自检**（#242 review）：助手的 socket 在启动自检之前就已出现（T06 §4.4.1）。自检期间，助手下面有 root 身份的启动器（`andromeda-sandbox run …`）
+  与 apt 通道以 root 运行的 `selfcheck`，`/var/tmp` 下也有它的探测目录，结束后都会消失。所以第 2 项与第 7 项的 `docker diff` 都在自检结束后才取：
+  反复取进程表，直到连续两次相同、且助手下面（任意深度）没有 `run` 或 `selfcheck` 进程为止，以 60 秒为限。
 - 整个运行由 `BOOT_DEADLINE_SECONDS=600` 限时，`check_timeout_budget.py` 从 `images.yml#container` 的超时链读取它。
 - 启动测试至今没有在真实镜像上跑通过，因为还没有 `andromeda-init`。它的判定逻辑由 [`test_images.py`](../../../tests/ci/test_images.py) 用一个替身 `docker` 演练。
   那个替身按 00 §2.2、§3.2、§3.3 应答，并演练了 77、通过、各种失败（含没有执行位的 `andromeda-init`、CLI 崩溃、`docker diff` 失败、
