@@ -83,6 +83,17 @@ class RenovateTests(unittest.TestCase):
         self.assertIs(rule["automerge"], False)
 
 
+class WorkflowTests(unittest.TestCase):
+    def test_the_job_runs_on_request_in_the_pins_environment(self):
+        # Until the bot App and its secrets exist (the repository owner
+        # creates them), the job runs only on request; its secrets are the
+        # `pins` environment's. Re-enabling the schedule updates this test.
+        text = (ROOT / ".github/workflows/pins.yml").read_text()
+        on = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(on.strip(), "workflow_dispatch:")
+        self.assertRegex(text, r"\n    environment: pins\n")
+
+
 @unittest.skipUnless(shutil.which("git"), "needs git")
 class OpenPinsPrTests(unittest.TestCase):
     """open-pins-pr.sh in a throwaway repository, without network or gh."""
