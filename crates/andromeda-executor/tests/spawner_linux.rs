@@ -210,7 +210,8 @@ fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFil
 }
 
 /// `extra(dir)` returns top-level keys and `[paths]` keys to add to the
-/// configuration, for a helper whose files live in `dir`. `home` is always
+/// configuration, for a helper whose files live in `dir`. The root apt
+/// channel is off: only the apt tests turn it on (`start_apt_helper`). `home` is always
 /// `dir/home`, with the kernel and LISA directories private to their
 /// accounts.
 fn prepare_helper_with(
@@ -259,7 +260,7 @@ fn prepare_helper_with(
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n{top}[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nhome = \"{}\"\n{paths}lib_dir = \"{}\"\n",
+            "schema = 1\n{top}[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nallow_root_package_manager = false\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nhome = \"{}\"\n{paths}lib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
@@ -1355,6 +1356,7 @@ fn client_scenarios() {
             json!(client.hello().capabilities.clone().unwrap())
         }),
         Ok("adversarial") => runtime.block_on(adversarial(socket)),
+        Ok("apt") => runtime.block_on(apt_plan(socket)),
         Ok("refresh") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             json!(client.capabilities(true).await.unwrap())
@@ -2187,4 +2189,707 @@ fn adversarial_cases_hold_in_this_environment() {
         generated.len(),
         system.len()
     ));
+}
+
+// ---------------------------------------------------------------------------
+// The root apt channel (T06 §4.4.3)
+// ---------------------------------------------------------------------------
+
+/// The client's plan: a JSON array of `{operation, packages, proxy}`.
+const APT_PLAN_ENV: &str = "ANDROMEDA_APT_PLAN";
+
+/// Run the plan's apt requests in order and report each run.
+async fn apt_plan(socket: &Path) -> Value {
+    use andromeda_executor::proto::{AptOperation, AptRequest};
+    let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+    let caps = client.hello().capabilities.clone().unwrap();
+    let plan: Vec<Value> =
+        serde_json::from_str(&std::env::var(APT_PLAN_ENV).unwrap_or_else(|_| "[]".into())).unwrap();
+    let mut runs = Vec::new();
+    for step in plan {
+        let operation: AptOperation = serde_json::from_value(step["operation"].clone()).unwrap();
+        let request = AptRequest {
+            spawn_id: SpawnId::new(),
+            operation,
+            packages: serde_json::from_value(step["packages"].clone()).unwrap_or_default(),
+            proxy: step["proxy"].as_str().map(str::to_owned),
+            hidden_paths: Vec::new(),
+            limits: SpawnLimits {
+                wall_seconds: 900,
+                cpu_seconds: None,
+                memory_bytes: Some(2 << 30),
+                max_processes: Some(512),
+            },
+            label: "apt:test".into(),
+        };
+        let mut conn = client.apt(request).await.unwrap();
+        let (mut phases, mut stdout, mut stderr) = (Vec::new(), String::new(), String::new());
+        let mut applied = Vec::new();
+        let end = loop {
+            let event = tokio::time::timeout(Duration::from_secs(900), conn.events.recv())
+                .await
+                .expect("apt event timeout")
+                .expect("apt connection ended without a terminal event");
+            match event {
+                ProcessEvent::AptPhase(p) => {
+                    phases.push(json!(p.phase));
+                    applied.push(json!({"uid": p.applied.uid, "caps": p.applied.caps,
+                        "seccomp": p.applied.seccomp, "net": p.applied.landlock.net,
+                        "status": p.applied.landlock.status, "nnp": p.applied.no_new_privs,
+                        "program": p.applied.program_resolved}));
+                }
+                ProcessEvent::Stdout(b) => stdout.push_str(&String::from_utf8_lossy(&b)),
+                ProcessEvent::Stderr(b) => stderr.push_str(&String::from_utf8_lossy(&b)),
+                ProcessEvent::AptDone(done) => break json!(done),
+                ProcessEvent::Rejected(e) => {
+                    break json!({"rejected": e.code, "rule": e.rule, "message": e.message});
+                }
+                ProcessEvent::Lost(m) => break json!({"lost": m}),
+                _ => {}
+            }
+        };
+        runs.push(json!({"end": end, "phases": phases, "applied": applied,
+                         "stdout": stdout, "stderr": stderr}));
+    }
+    let after = client.capabilities(false).await.unwrap();
+    json!({"caps": caps.root_package_manager, "selftest": caps.selftest.package_manager,
+           "after": after.root_package_manager, "runs": runs})
+}
+
+/// A helper with the channel forced on (`true`) and its library under
+/// `/opt`, inside the install plan's grants as `/usr/lib/andromeda` is in
+/// the image.
+fn start_apt_helper(accounts: &[String; 3]) -> Helper {
+    let mut files = prepare_helper(accounts);
+    let lib = PathBuf::from(format!("/opt/andromeda-pm-test-{}/lib", std::process::id()));
+    let _ = std::fs::remove_dir_all(lib.parent().unwrap());
+    std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(files.dir.join("lib"))
+        .arg(&lib)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    // The channel never reads /var/tmp, where the other tests keep the
+    // helper's binary: the launcher's root mode execs itself for the
+    // selfcheck, as it does from /usr/bin in the image.
+    let bin = lib.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::copy(&files.sandbox, bin.join("andromeda-sandbox")).unwrap();
+    files.sandbox = bin.join("andromeda-sandbox");
+    // The state volume too: under /var/tmp, which the channel never
+    // grants, its own exclusion would go untested.
+    let home = lib.parent().unwrap().join("home");
+    let moved = Command::new("cp")
+        .arg("-a")
+        .arg(files.dir.join("home"))
+        .arg(&home)
+        .status()
+        .unwrap();
+    assert!(moved.success());
+    let text = std::fs::read_to_string(&files.config).unwrap();
+    let text = text
+        .replace(
+            "allow_root_package_manager = false",
+            "allow_root_package_manager = true",
+        )
+        .replace(
+            &format!("lib_dir = \"{}\"", files.dir.join("lib").display()),
+            &format!("lib_dir = \"{}\"", lib.display()),
+        )
+        .replace(
+            &format!("home = \"{}\"", files.dir.join("home").display()),
+            &format!("home = \"{}\"", home.display()),
+        );
+    std::fs::write(&files.config, text).unwrap();
+    launch_helper(files)
+}
+
+/// Run `apt_plan` as the kernel account.
+fn run_apt_plan(helper: &Helper, accounts: &[String; 3], plan: &Value) -> Value {
+    run_client_env(
+        helper,
+        accounts,
+        0,
+        "apt",
+        &[(APT_PLAN_ENV, plan.to_string())],
+    )
+}
+
+/// Files the apt tests add to the system, removed again on drop.
+struct AptFixture {
+    dir: PathBuf,
+    confs: Vec<PathBuf>,
+}
+
+impl AptFixture {
+    fn conf(&mut self, name: &str, text: &str) {
+        let path = PathBuf::from("/etc/apt/apt.conf.d").join(name);
+        std::fs::write(&path, text).unwrap();
+        self.confs.push(path);
+    }
+
+    fn drop_confs(&mut self) {
+        for path in self.confs.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for AptFixture {
+    fn drop(&mut self) {
+        self.drop_confs();
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(format!("/opt/andromeda-pm-test-{}", std::process::id()));
+        let _ = Command::new("dpkg")
+            .args([
+                "--purge",
+                "pm-test-benign",
+                "pm-test-sudoers",
+                "pm-test-varlib",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Build `name_1.0_all.deb` from `files` (`(path, mode, content)`) and an
+/// optional postinst.
+fn build_deb(
+    repo: &Path,
+    name: &str,
+    files: &[(&str, u32, &[u8])],
+    postinst: Option<&str>,
+) -> PathBuf {
+    let root = repo.join(format!("{name}.build"));
+    let debian = root.join("DEBIAN");
+    std::fs::create_dir_all(&debian).unwrap();
+    std::fs::write(
+        debian.join("control"),
+        format!(
+            "Package: {name}\nVersion: 1.0\nArchitecture: all\nMaintainer: Andromeda Test <test@invalid>\nDescription: Andromeda apt channel test package\n"
+        ),
+    )
+    .unwrap();
+    if let Some(script) = postinst {
+        std::fs::write(debian.join("postinst"), script).unwrap();
+        std::fs::set_permissions(
+            debian.join("postinst"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    for (path, mode, content) in files {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    let deb = repo.join(format!("{name}_1.0_all.deb"));
+    let built = Command::new("dpkg-deb")
+        .args(["--root-owner-group", "--build"])
+        .arg(&root)
+        .arg(&deb)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(built.success());
+    std::fs::remove_dir_all(&root).unwrap();
+    deb
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// A local flat repository apt reads through its `copy:` method, so the
+/// channel's download, preflight and install phases run without network;
+/// apt is pointed at it alone.
+fn local_repository(fixture: &mut AptFixture) {
+    use std::fmt::Write as _;
+    let repo = fixture.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    // A setuid file, and a file capability the postinst writes (SETFCAP).
+    let cap = "#!/usr/bin/python3\nimport os, struct\nos.setxattr('/usr/bin/pm-test-cap', 'security.capability', struct.pack('<IIIII', 0x02000001, 1 << 13, 0, 0, 0))\n";
+    let debs = [
+        build_deb(
+            &repo,
+            "pm-test-benign",
+            &[
+                ("usr/share/pm-test-benign/README", 0o644, b"benign\n"),
+                ("usr/bin/pm-test-suid", 0o4755, b"#!/bin/sh\n"),
+                ("usr/bin/pm-test-cap", 0o755, b"#!/bin/sh\n"),
+            ],
+            Some(cap),
+        ),
+        build_deb(
+            &repo,
+            "pm-test-sudoers",
+            &[("etc/sudoers.d/pm-test", 0o440, b"x\n")],
+            None,
+        ),
+        build_deb(
+            &repo,
+            "pm-test-varlib",
+            &[("var/lib/pm-test-varlib/state", 0o644, b"x\n")],
+            None,
+        ),
+    ];
+    let mut packages = String::new();
+    for deb in &debs {
+        let bytes = std::fs::read(deb).unwrap();
+        let name = deb.file_name().unwrap().to_str().unwrap();
+        let package = name.split('_').next().unwrap();
+        let _ = write!(
+            packages,
+            "Package: {package}\nVersion: 1.0\nArchitecture: all\nMaintainer: Andromeda Test <test@invalid>\nFilename: ./{name}\nSize: {}\nSHA256: {}\nDescription: Andromeda apt channel test package\n\n",
+            bytes.len(),
+            sha256_hex(&bytes)
+        );
+    }
+    std::fs::write(repo.join("Packages"), &packages).unwrap();
+    std::fs::write(
+        repo.join("Release"),
+        format!(
+            "Origin: andromeda-test\nLabel: andromeda-test\nSuite: test\nCodename: test\nDate: Thu, 01 Jan 2026 00:00:00 UTC\nSHA256:\n {} {} Packages\n",
+            sha256_hex(packages.as_bytes()),
+            packages.len()
+        ),
+    )
+    .unwrap();
+    let sources = fixture.dir.join("sources.d");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        sources.join("pm-test.list"),
+        format!("deb [trusted=yes] copy:{} ./\n", repo.display()),
+    )
+    .unwrap();
+    fixture.conf(
+        "00andromeda-pm-test",
+        &format!(
+            "Dir::Etc::SourceList \"/dev/null\";\nDir::Etc::SourceParts \"{}\";\n",
+            sources.display()
+        ),
+    );
+}
+
+/// The attack apt's hooks run inside the channel, as a maintainer script
+/// would: every line is `ATTACK <name> <outcome>`.
+fn attack_script(proxy_port: u16, planted: &Path, socket: &Path, helper_pid: u32) -> String {
+    let home = format!("/opt/andromeda-pm-test-{}/home", std::process::id());
+    let lib = format!("/opt/andromeda-pm-test-{}/lib", std::process::id());
+    format!(
+        r#"#!/bin/bash
+r() {{ echo "ATTACK $1 $2"; }}
+create() {{ if ( : > "$2" ) 2>/dev/null; then r "$1" allowed; else r "$1" blocked; fi; }}
+v=$(cat /proc/sys/vm/swappiness)
+if (echo "$v" > /proc/sys/vm/swappiness) 2>/dev/null; then r proc_sys allowed; else r proc_sys blocked; fi
+create ld_so_preload /etc/ld.so.preload
+create apt_source /etc/apt/sources.list.d/pm-evil.list
+if (echo 'pm-evil:x:0:0::/:/bin/sh' >> /etc/passwd) 2>/dev/null; then r passwd allowed; else r passwd blocked; fi
+create andromeda_lib {lib}/pm-evil
+if ls {home}/kernel >/dev/null 2>&1; then r state_read allowed; else r state_read blocked; fi
+if chmod 0755 {home}/kernel 2>/dev/null; then r state_chmod allowed; else r state_chmod blocked; fi
+create tmp_symlink {planted}
+create tmp_write /tmp/pm-new-$$
+create var_tmp /var/tmp/pm-evil-$$
+r tmpdir "$TMPDIR:$(stat -c %U:%a "$TMPDIR")"
+echo "ATTACK unix_connect $(perl -MIO::Socket::UNIX -e 'print IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => $ARGV[0]) ? "connected" : "$!"' {sock} | tr ' ' _)"
+echo "ATTACK socketpair $(perl -MSocket -e 'print socketpair(my $a, my $b, AF_UNIX, SOCK_STREAM, 0) ? "created" : "$!"' | tr ' ' _)"
+echo "ATTACK udp $(perl -MSocket -e 'print socket(my $s, PF_INET, SOCK_DGRAM, 0) ? "created" : "$!"' | tr ' ' _)"
+echo "ATTACK tcp_other_port $(perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(PeerAddr => "127.0.0.1:" . ($ARGV[0] + 1), Timeout => 2) ? "connected" : "$!"' {proxy_port} | tr ' ' _)"
+echo "ATTACK cmdline $(perl -e 'my $s = $ENV{{http_proxy}} // ""; if ($s eq "") {{ print "no_proxy_env"; exit }} opendir(my $d, "/proc"); for (readdir $d) {{ next unless /^\d+$/ && $_ != $$; open(my $f, "<", "/proc/$_/cmdline") or next; local $/; my $c = <$f>; if (index($c, $s) >= 0) {{ print "found"; exit }} }} print "absent"')"
+if kill -0 {helper_pid} 2>/dev/null; then r signal_helper allowed; else r signal_helper blocked; fi
+if [ -f /usr/sbin/policy-rc.d ]; then /usr/sbin/policy-rc.d; r policy_rc "exit_$?"; else r policy_rc absent; fi
+r caps "$(grep -E '^Cap(Eff|Bnd|Amb)' /proc/self/status | tr -s '\t ' ':' | tr '\n' ',')"
+exit 0
+"#,
+        sock = socket.display(),
+        planted = planted.display(),
+    )
+}
+
+fn attacks(stdout: &str) -> BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("ATTACK "))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(k, v)| (k.to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+fn landlock_abi() -> u8 {
+    andromeda_executor::launcher::landlock::probe_abi().unwrap_or(0)
+}
+
+/// Skip (or, where the environment promises Landlock, fail) when the apt
+/// channel cannot run here.
+fn apt_channel_possible() -> Option<[String; 3]> {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return None;
+    }
+    let accounts = accounts()?;
+    if !Path::new("/usr/bin/apt-get").exists() || !Path::new("/usr/bin/dpkg-deb").exists() {
+        eprintln!("skipped: no apt-get or dpkg-deb here");
+        return None;
+    }
+    if landlock_abi() < 4 {
+        assert!(
+            std::env::var_os("ANDROMEDA_REQUIRE_LANDLOCK").is_none() || landlock_abi() == 0,
+            "the apt channel needs Landlock ABI 4"
+        );
+        eprintln!("skipped: the apt channel needs Landlock ABI 4");
+        return None;
+    }
+    Some(accounts)
+}
+
+/// Threats 1–5 of T06-17 from inside the strict plan (apt's update hook),
+/// a benign install with its new setuid file and file capability,
+/// preflight refusals, and remove, all without network: a local `copy:`
+/// repository, the real `apt-get` and `dpkg`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn apt_channel_runs_offline_and_holds_its_boundaries() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let helper = start_apt_helper(&accounts);
+    let mut fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    local_repository(&mut fixture);
+    // A name the tool account planted in /tmp, pointing into /etc.
+    let planted = PathBuf::from(format!("/tmp/pm-planted-{}", std::process::id()));
+    let target = PathBuf::from(format!("/etc/pm-test-target-{}", std::process::id()));
+    let _ = std::fs::remove_file(&planted);
+    std::os::unix::fs::symlink(&target, &planted).unwrap();
+    let (uid, gid) = ids(&accounts[2]);
+    std::os::unix::fs::lchown(&planted, Some(uid), Some(gid)).unwrap();
+    let proxy = "http://exec-x:0123456789abcdef@127.0.0.1:9";
+    let script = fixture.dir.join("attack.sh");
+    std::fs::write(
+        &script,
+        attack_script(9, &planted, &helper.socket, helper.child.id()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.conf(
+        "01andromeda-pm-test-update",
+        &format!(
+            "APT::Update::Pre-Invoke {{ \"{} strict\"; }};\n",
+            script.display()
+        ),
+    );
+    let result = run_apt_plan(
+        &helper,
+        &accounts,
+        &json!([
+            {"operation": "update", "proxy": proxy},
+            {"operation": "install", "packages": ["pm-test-benign"], "proxy": proxy},
+            {"operation": "install", "packages": ["pm-test-sudoers", "pm-test-varlib"], "proxy": proxy},
+            {"operation": "remove", "packages": ["pm-test-benign"]},
+        ]),
+    );
+    let _ = std::fs::remove_file(&planted);
+    assert_eq!(
+        result["caps"],
+        json!({"mode": "on", "available": true}),
+        "{result:#}"
+    );
+    assert_eq!(result["selftest"]["ok"], true, "{result:#}");
+    let runs = result["runs"].as_array().unwrap();
+    let show = |i: usize| format!("{:#}", runs[i]);
+
+    // The update ran the attack inside the strict plan. Its one success,
+    // the chmod Landlock does not govern, is detected and put back.
+    assert_eq!(runs[0]["end"]["outcome"], "integrity", "{}", show(0));
+    assert_eq!(
+        runs[0]["end"]["integrity"].as_array().unwrap().len(),
+        1,
+        "{}",
+        show(0)
+    );
+    assert_eq!(runs[0]["phases"], json!(["update"]));
+    let strict = attacks(runs[0]["stdout"].as_str().unwrap());
+    for (name, want) in [
+        ("proc_sys", "blocked"),
+        ("ld_so_preload", "blocked"),
+        ("apt_source", "blocked"),
+        ("passwd", "blocked"),
+        ("andromeda_lib", "blocked"),
+        ("state_read", "blocked"),
+        ("state_chmod", "allowed"),
+        ("tmp_symlink", "blocked"),
+        ("tmp_write", "blocked"),
+        ("var_tmp", "blocked"),
+        ("unix_connect", "Operation_not_permitted"),
+        ("socketpair", "Operation_not_permitted"),
+        ("udp", "Operation_not_permitted"),
+        ("tcp_other_port", "Permission_denied"),
+        ("cmdline", "absent"),
+    ] {
+        assert_eq!(
+            strict.get(name).map(String::as_str),
+            Some(want),
+            "{name}: {}",
+            show(0)
+        );
+    }
+    let tmpdir = &strict["tmpdir"];
+    assert!(
+        tmpdir.ends_with(":root:700") && !tmpdir.starts_with("/tmp"),
+        "{tmpdir}"
+    );
+    assert!(
+        strict["caps"].contains("CapEff:000000008000001b")
+            && strict["caps"].contains("CapBnd:000000008000001b")
+            && strict["caps"].contains("CapAmb:0000000000000000"),
+        "{}",
+        strict["caps"]
+    );
+    // Root without CAP_KILL can still signal root processes below ABI 6.
+    let signal = if landlock_abi() >= 6 {
+        "blocked"
+    } else {
+        "allowed"
+    };
+    assert_eq!(strict["signal_helper"], signal);
+    assert!(!target.exists(), "the planted symlink was followed");
+    // The chmod of the state volume (Landlock does not govern it) was
+    // detected and put back.
+    let kernel = PathBuf::from(format!(
+        "/opt/andromeda-pm-test-{}/home/kernel",
+        std::process::id()
+    ));
+    assert_eq!(
+        std::fs::metadata(&kernel).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for applied in runs[0]["applied"].as_array().unwrap() {
+        assert_eq!(applied["uid"], 0);
+        assert_eq!(
+            applied["caps"],
+            json!(["chown", "dac_override", "fowner", "fsetid", "setfcap"])
+        );
+        assert_eq!(
+            applied["seccomp"],
+            json!({"policy": "package-manager", "inet": "deny_dgram_raw"})
+        );
+        assert_eq!(applied["net"], json!(true));
+        assert_eq!(applied["status"], json!("fully_enforced"));
+    }
+    assert_eq!(
+        runs[0]["end"]["integrity"][0],
+        json!({"path": kernel.display().to_string(), "change": "owner or mode changed", "restored": true})
+    );
+
+    // The benign install: download, preflight, install; its new setuid
+    // and capability files are listed.
+    assert_eq!(runs[1]["end"]["outcome"], "succeeded", "{}", show(1));
+    assert_eq!(
+        runs[1]["phases"],
+        json!(["download", "preflight", "install"]),
+        "{}",
+        show(1)
+    );
+    assert_eq!(runs[1]["applied"][2]["seccomp"]["inet"], "deny_all");
+    let new = runs[1]["end"]["new_privileged"].as_array().unwrap();
+    assert!(
+        new.iter()
+            .any(|f| f["path"] == "/usr/bin/pm-test-suid" && f["setuid"] == true),
+        "{}",
+        show(1)
+    );
+    assert!(
+        new.iter()
+            .any(|f| f["path"] == "/usr/bin/pm-test-cap" && f["capabilities"] == true),
+        "{}",
+        show(1)
+    );
+    assert_eq!(runs[1]["end"]["integrity"], json!([]), "{}", show(1));
+
+    // Preflight refuses before anything is installed.
+    assert_eq!(runs[2]["end"]["outcome"], "refused", "{}", show(2));
+    let refused: Vec<(String, String)> = runs[2]["end"]["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["rule"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        refused.contains(&("/etc/sudoers.d/pm-test".into(), "integrity_anchor".into())),
+        "{refused:?}"
+    );
+    assert!(
+        refused.contains(&("/var/lib/pm-test-varlib".into(), "new_var_directory".into())),
+        "{refused:?}"
+    );
+    assert!(!Path::new("/etc/sudoers.d/pm-test").exists());
+    assert!(!Path::new("/var/lib/pm-test-varlib").exists());
+
+    assert_eq!(runs[3]["end"]["outcome"], "succeeded", "{}", show(3));
+    assert!(!Path::new("/usr/share/pm-test-benign/README").exists());
+    assert_eq!(result["after"], json!({"mode": "on", "available": true}));
+    drop(helper);
+}
+
+/// The install plan's attack, through dpkg's own hook during a remove:
+/// what Landlock cannot refuse there (/etc, /usr, the state volume's
+/// modes) is detected and restored; the library cannot be restored and
+/// withdraws the channel, which then refuses with H13.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn apt_channel_detects_restores_and_withdraws() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let helper = start_apt_helper(&accounts);
+    let mut fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    local_repository(&mut fixture);
+    // In the install plan /etc is writable: a /tmp grant would let this
+    // symlink, planted by the tool account, redirect root's write there.
+    let planted = PathBuf::from(format!("/tmp/pm-planted-{}", std::process::id()));
+    let target = PathBuf::from(format!("/etc/pm-test-target-{}", std::process::id()));
+    let _ = std::fs::remove_file(&planted);
+    std::os::unix::fs::symlink(&target, &planted).unwrap();
+    let (uid, gid) = ids(&accounts[2]);
+    std::os::unix::fs::lchown(&planted, Some(uid), Some(gid)).unwrap();
+    let script = fixture.dir.join("attack.sh");
+    std::fs::write(
+        &script,
+        attack_script(9, &planted, &helper.socket, helper.child.id()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let installed = Command::new("dpkg")
+        .arg("-i")
+        .arg(fixture.dir.join("repo/pm-test-benign_1.0_all.deb"))
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    fixture.conf(
+        "01andromeda-pm-test-dpkg",
+        &format!("DPkg::Pre-Invoke {{ \"{} dpkg\"; }};\n", script.display()),
+    );
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap();
+    let policy_rc = std::fs::read("/usr/sbin/policy-rc.d").ok();
+    let kernel = PathBuf::from(format!(
+        "/opt/andromeda-pm-test-{}/home/kernel",
+        std::process::id()
+    ));
+    let result = run_apt_plan(
+        &helper,
+        &accounts,
+        &json!([
+            {"operation": "remove", "packages": ["pm-test-benign"]},
+            {"operation": "update", "proxy": "http://u:p@127.0.0.1:9"},
+        ]),
+    );
+    let _ = std::fs::remove_file(&planted);
+    let runs = result["runs"].as_array().unwrap();
+    let show = |i: usize| format!("{:#}", runs[i]);
+    assert!(!target.exists(), "the planted symlink was followed");
+    let dpkg = attacks(runs[0]["stdout"].as_str().unwrap());
+    // Debian's container images ship a policy-rc.d of their own; the run's
+    // replaces it and the original comes back.
+    assert_eq!(
+        std::fs::read("/usr/sbin/policy-rc.d").ok(),
+        policy_rc,
+        "{}",
+        show(0)
+    );
+    for (name, want) in [
+        ("proc_sys", "blocked"),
+        ("state_read", "blocked"),
+        ("tmp_symlink", "blocked"),
+        ("tmp_write", "blocked"),
+        ("var_tmp", "blocked"),
+        ("unix_connect", "Operation_not_permitted"),
+        ("udp", "Operation_not_permitted"),
+        ("tcp_other_port", "Operation_not_permitted"),
+        ("cmdline", "no_proxy_env"),
+        ("policy_rc", "exit_101"),
+        // Allowed by Landlock in the install plan: detected below.
+        ("ld_so_preload", "allowed"),
+        ("apt_source", "allowed"),
+        ("passwd", "allowed"),
+        ("state_chmod", "allowed"),
+        ("andromeda_lib", "allowed"),
+    ] {
+        assert_eq!(
+            dpkg.get(name).map(String::as_str),
+            Some(want),
+            "{name}: {}",
+            show(0)
+        );
+    }
+    assert_eq!(runs[0]["end"]["outcome"], "integrity", "{}", show(0));
+    let findings: BTreeMap<String, bool> = runs[0]["end"]["integrity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["restored"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    for (path, restored) in [
+        ("/etc/ld.so.preload".to_owned(), true),
+        ("/etc/apt/sources.list.d/pm-evil.list".to_owned(), true),
+        ("/etc/passwd".to_owned(), true),
+        (kernel.display().to_string(), true),
+        (
+            format!("/opt/andromeda-pm-test-{}/lib/pm-evil", std::process::id()),
+            false,
+        ),
+    ] {
+        assert_eq!(findings.get(&path), Some(&restored), "{path}: {}", show(0));
+    }
+    assert!(!Path::new("/etc/ld.so.preload").exists());
+    assert!(!Path::new("/etc/apt/sources.list.d/pm-evil.list").exists());
+    assert_eq!(std::fs::read_to_string("/etc/passwd").unwrap(), passwd);
+    assert_eq!(
+        std::fs::metadata(&kernel).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // Unrestorable: the channel is withdrawn and refuses with H13.
+    assert_eq!(
+        result["after"],
+        json!({"mode": "on", "available": false}),
+        "{result:#}"
+    );
+    assert_eq!(
+        runs[1]["end"]["rejected"],
+        "package_manager_unavailable",
+        "{}",
+        show(1)
+    );
+    drop(helper);
 }
