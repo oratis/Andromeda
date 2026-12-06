@@ -827,6 +827,46 @@ fn count(n: &std::sync::atomic::AtomicU32) -> u32 {
     n.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// T04 §4.9 (Track C): a reason is at most 256 characters as sent, and is
+/// kept and audited with its control characters and bidirectional text
+/// controls escaped, so it cannot rewrite a terminal that shows it.
+#[tokio::test]
+async fn a_stop_reason_is_short_and_its_control_characters_are_escaped() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    kernel
+        .emergency
+        .set_hooks(std::sync::Arc::new(Hooks::default()));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let sent = format!(
+        "bad\u{1b}[2J\r\nrun\u{202e}gpj.exe\u{7}{}",
+        "停".repeat(235)
+    );
+    assert_eq!(sent.chars().count(), 256);
+    let too_long = format!("{sent}x");
+    let body = |r: &str| serde_json::json!({ "reason": r }).to_string();
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", &body(&too_long)).await;
+    assert_eq!(status, 400);
+    assert!(!kernel.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let (status, answer) = call(&router, operator, "POST", "/v2/stop-all", &body(&sent)).await;
+    assert_eq!(status, 200, "{answer}");
+    let kept = format!(
+        "bad\\u{{1b}}[2J\\r\\nrun\\u{{202e}}gpj.exe\\u{{7}}{}",
+        "停".repeat(235)
+    );
+    let stored: Value =
+        serde_json::from_slice(&fs::read(f.kernel().join("stopped")).unwrap()).unwrap();
+    assert_eq!(stored["reason"], kept.as_str());
+    let audited = f
+        .audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "stop_all")
+        .unwrap();
+    assert_eq!(audited["data"]["reason"], kept.as_str());
+    assert!(!kept.chars().any(char::is_control));
+}
+
 /// T04-8 (T04 §4.9, F07 §3.9): an operator's stop takes effect at once
 /// (the guard's flag, the processes, the services), is written to
 /// `kernel/stopped` and audited, and lasts across a restart; a second
@@ -849,8 +889,8 @@ async fn an_emergency_stop_holds_until_an_operator_resumes() {
         assert_eq!(call(&router, uid, "POST", "/v2/stop-all", "").await.0, 403);
     }
     assert!(!kernel.stopped.load(Ordering::SeqCst));
-    // A reason over 500 characters, or an unknown field: 400, not stopped.
-    let long = format!("{{\"reason\":\"{}\"}}", "x".repeat(501));
+    // A reason over 256 characters, or an unknown field: 400, not stopped.
+    let long = format!("{{\"reason\":\"{}\"}}", "x".repeat(257));
     assert_eq!(
         call(&router, operator, "POST", "/v2/stop-all", &long)
             .await

@@ -93,8 +93,28 @@ pub struct StopView {
     pub by: Option<Principal>,
 }
 
-/// The longest stop reason kept (characters).
-pub const MAX_REASON_CHARS: usize = 500;
+/// The longest stop reason accepted (characters, as sent).
+pub const MAX_REASON_CHARS: usize = 256;
+
+/// A stop reason as it is kept and audited: each control character, and
+/// each bidirectional text control, escaped (`\n`, `\u{1b}`, `\u{202e}`),
+/// so a reason shown in a terminal or a log viewer cannot move the cursor,
+/// recolour, or reorder what follows it.
+#[must_use]
+pub fn escape_reason(reason: &str) -> String {
+    fn bidi(c: char) -> bool {
+        matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+    let mut out = String::with_capacity(reason.len());
+    for c in reason.chars() {
+        if c.is_control() || bidi(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// Why a stop or resume did not complete.
 #[derive(Debug, thiserror::Error)]
@@ -236,7 +256,8 @@ impl EmergencyStop {
     /// # Errors
     /// [`StopError::Incomplete`] when the flag file or the audit record
     /// could not be written: the stop is in effect all the same.
-    /// [`StopError::BadRequest`] for a reason over 500 characters.
+    /// [`StopError::BadRequest`] for a reason over [`MAX_REASON_CHARS`]
+    /// characters. A reason is kept as [`escape_reason`] leaves it.
     pub async fn stop(
         &self,
         by: Principal,
@@ -251,6 +272,7 @@ impl EmergencyStop {
                 "the reason exceeds {MAX_REASON_CHARS} characters"
             )));
         }
+        let reason = reason.map(|r| escape_reason(&r));
         let _one = self.serial.lock().await;
         let hooks = self.hooks();
         if *self.state() != State::Running {
