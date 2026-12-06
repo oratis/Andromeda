@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const METADATA_ADDRESSES: [&str; 6] = [
     "169.254.169.254", // AWS, Azure, GCP, OpenStack (IPv4)
     "169.254.170.2",   // AWS ECS task metadata
-    "169.254.169.123", // AWS time sync
+    "169.254.169.123", // AWS time sync (link-local, listed for completeness)
     "100.100.100.200", // Alibaba Cloud
     "fd00:ec2::254",   // AWS IPv6
     "fd20:ce::254",    // Google Cloud IPv6

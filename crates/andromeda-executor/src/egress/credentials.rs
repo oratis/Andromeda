@@ -19,8 +19,10 @@ use crate::proto::SpawnId;
 
 /// Most concurrent tunnels one credential may hold.
 pub const MAX_TUNNELS: u32 = 64;
-/// Most concurrent tunnels of all credentials together, so a few
-/// executions cannot exhaust `andromedad`'s descriptors (#158 review).
+/// Most concurrent tunnels of all executions (`exec-*`) together, so a
+/// few executions cannot exhaust `andromedad`'s descriptors (#158 review).
+/// LISA's and the services' credentials are not counted or held to it:
+/// executions must not starve them (#158 re-review).
 pub const MAX_TUNNELS_TOTAL: u32 = 256;
 
 /// Whose credential it is; the user name's prefix.
@@ -91,6 +93,9 @@ struct Entry {
 #[derive(Default)]
 pub struct CredentialTable {
     entries: Mutex<HashMap<String, Entry>>,
+    /// Open tunnels of executions, revoked credentials' included until
+    /// the tunnel ends.
+    exec_tunnels: std::sync::atomic::AtomicU32,
 }
 
 impl fmt::Debug for CredentialTable {
@@ -129,6 +134,7 @@ pub struct Lease<'a> {
     table: &'a CredentialTable,
     user: String,
     alive: watch::Receiver<()>,
+    exec: bool,
 }
 
 impl Lease<'_> {
@@ -158,6 +164,11 @@ impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(entry) = self.table.lock().get_mut(&self.user) {
             entry.active = entry.active.saturating_sub(1);
+        }
+        if self.exec {
+            self.table
+                .exec_tunnels
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -242,11 +253,19 @@ impl CredentialTable {
     /// [`MAX_TUNNELS_TOTAL`] in all.
     #[must_use]
     pub fn lease(&self, user: &str) -> Option<Lease<'_>> {
+        use std::sync::atomic::Ordering;
         let mut entries = self.lock();
-        let total: u32 = entries.values().map(|e| e.active).sum();
         let entry = entries.get_mut(user)?;
-        if entry.active >= MAX_TUNNELS || total >= MAX_TUNNELS_TOTAL {
+        let exec = entry.holder.kind == CredentialKind::Exec;
+        // Counted per open tunnel, not per live credential: a revoked
+        // credential's tunnel still holds a descriptor until it ends.
+        if entry.active >= MAX_TUNNELS
+            || (exec && self.exec_tunnels.load(Ordering::SeqCst) >= MAX_TUNNELS_TOTAL)
+        {
             return None;
+        }
+        if exec {
+            self.exec_tunnels.fetch_add(1, Ordering::SeqCst);
         }
         entry.active += 1;
         entry.stats.connections += 1;
@@ -254,6 +273,7 @@ impl CredentialTable {
             table: self,
             user: user.to_owned(),
             alive: entry.alive.subscribe(),
+            exec,
         })
     }
 
@@ -349,6 +369,14 @@ mod tests {
         }
         let id = SpawnId::new();
         table.issue(CredentialKind::Exec, id, EgressGrant::Any, listen);
+        assert!(table.lease(&format!("exec-{id}")).is_none());
+        // LISA's and the services' credentials are not held to it.
+        let harness = SpawnId::new();
+        table.issue(CredentialKind::Harness, harness, EgressGrant::Live, listen);
+        assert!(table.lease(&format!("harness-{harness}")).is_some());
+        // A revoked credential's open tunnels still count until they end.
+        let first: SpawnId = users[0].strip_prefix("exec-").unwrap().parse().unwrap();
+        table.revoke(CredentialKind::Exec, first);
         assert!(table.lease(&format!("exec-{id}")).is_none());
         leases.pop();
         assert!(table.lease(&format!("exec-{id}")).is_some());

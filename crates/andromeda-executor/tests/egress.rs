@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use andromeda_executor::backend::BoxFut;
 use andromeda_executor::egress::{
     CredentialKind, CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder,
-    Resolver,
+    Resolver, Timeouts,
 };
 use andromeda_executor::envbuild::ProxyUrl;
 use andromeda_executor::proto::SpawnId;
@@ -32,7 +32,9 @@ impl EgressPolicy for Policy {
                 literal: Some(host.parse().unwrap()),
             },
             "allowed.test" | "rebind.test" | "private.test" | "evil.test" | "nat64.test"
-            | "error.test" | "3324575748" | DENIED => Decision::Allow { literal: None },
+            | "error.test" | "slow.test" | "3324575748" | DENIED => {
+                Decision::Allow { literal: None }
+            }
             _ => Decision::Deny {
                 rule: "not_granted".into(),
             },
@@ -63,6 +65,8 @@ impl Resolver for Fake {
             "error.test" => {
                 return Box::pin(async { Err(io::Error::other("SERVFAIL")) });
             }
+            // A resolver that never answers.
+            "slow.test" => return Box::pin(std::future::pending()),
             _ => vec![],
         };
         Box::pin(async move { Ok(answer) })
@@ -81,6 +85,11 @@ struct Setup {
 /// An origin that records each request head and answers `200 hello`; a
 /// proxy listener that routes every connection to the egress proxy.
 async fn setup() -> Setup {
+    setup_with(Timeouts::default()).await
+}
+
+/// [`setup`] with other proxy deadlines.
+async fn setup_with(timeouts: Timeouts) -> Setup {
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = origin_listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -115,11 +124,10 @@ async fn setup() -> Setup {
     let rest = url.strip_prefix("http://").unwrap();
     let (user, rest) = rest.split_once(':').unwrap();
     let (password, _) = rest.split_once('@').unwrap();
-    let server = Arc::new(EgressProxy::new(
-        Arc::clone(&table),
-        Arc::new(Policy),
-        Arc::new(Fake),
-    ));
+    let server = Arc::new(
+        EgressProxy::new(Arc::clone(&table), Arc::new(Policy), Arc::new(Fake))
+            .with_timeouts(timeouts),
+    );
     tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = proxy_listener.accept().await else {
@@ -400,4 +408,123 @@ async fn malformed_requests_get_400() {
     }
     let out = exchange(s.proxy, "GARBAGE\r\n\r\n", b"").await;
     assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+}
+
+/// Deadlines short enough for a test.
+fn short() -> Timeouts {
+    let short = std::time::Duration::from_millis(300);
+    Timeouts {
+        head: short,
+        resolve: short,
+        idle: short,
+        ..Timeouts::default()
+    }
+}
+
+/// Send `head` and read whatever comes back until the proxy closes.
+async fn ask(proxy: SocketAddr, head: &[u8]) -> String {
+    let mut socket = TcpStream::connect(proxy).await.unwrap();
+    socket.write_all(head).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        socket.read_to_end(&mut out),
+    )
+    .await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The #158 re-review, minor 3: a head that never ends is `408`, a
+/// resolver that never answers is `504`.
+#[tokio::test]
+async fn slow_heads_and_slow_resolvers_time_out() {
+    let s = setup_with(short()).await;
+    let out = ask(s.proxy, b"CONNECT allowed.test:443 HTTP/1.1\r\n").await;
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+    let head = format!(
+        "CONNECT slow.test:443 HTTP/1.1\r\n{}\r\n",
+        auth(&s.user, &s.password)
+    );
+    let out = ask(s.proxy, head.as_bytes()).await;
+    assert!(out.starts_with("HTTP/1.1 504"), "{out}");
+}
+
+/// An origin that accepts and then neither reads nor writes.
+async fn silent_origin() -> SocketAddr {
+    let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = hold.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Ok((socket, _)) = hold.accept().await {
+            kept.push(socket);
+        }
+    });
+    addr
+}
+
+/// The #158 re-review, minor 3: a tunnel where nothing moves is closed
+/// after the idle timeout.
+#[tokio::test]
+async fn an_idle_tunnel_is_closed() {
+    let s = setup_with(short()).await;
+    let origin = silent_origin().await;
+    let head = format!(
+        "CONNECT {origin} HTTP/1.1\r\n{}\r\n",
+        auth(&s.user, &s.password)
+    );
+    let out = ask(s.proxy, head.as_bytes()).await;
+    assert_eq!(out, "HTTP/1.1 200 Connection Established\r\n\r\n");
+}
+
+/// The #158 re-review, blocker: the upstream never reads, so the proxy's
+/// write to it blocks once the socket buffers are full. Revoking the
+/// credential still ends the tunnel; the write used to block forever,
+/// out of reach of revocation and of the idle timeout, and leak the
+/// descriptors.
+#[tokio::test]
+async fn a_stalled_write_ends_with_the_credential() {
+    let s = setup().await;
+    let origin = silent_origin().await;
+    let socket = TcpStream::connect(s.proxy).await.unwrap();
+    let (mut rd, mut wr) = socket.into_split();
+    let head = format!(
+        "CONNECT {origin} HTTP/1.1\r\n{}\r\n",
+        auth(&s.user, &s.password)
+    );
+    wr.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"\r\n\r\n") {
+        let mut byte = [0_u8; 1];
+        assert_eq!(rd.read(&mut byte).await.unwrap(), 1);
+        answer.push(byte[0]);
+    }
+    let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = Arc::clone(&written);
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0_u8; 64 * 1024];
+        while wr.write_all(&chunk).await.is_ok() {
+            counter.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    // Until every buffer on the way is full: our writes stop moving, so
+    // the proxy is blocked in its write to the upstream.
+    let mut last = u64::MAX;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let now = written.load(std::sync::atomic::Ordering::SeqCst);
+        if now == last {
+            break;
+        }
+        last = now;
+    }
+    let id: SpawnId = s.user.strip_prefix("exec-").unwrap().parse().unwrap();
+    s.table.revoke(CredentialKind::Exec, id);
+    let mut rest = [0_u8; 64];
+    // Promptly: revocation, not some later timeout or reset, ends it.
+    let end = tokio::time::timeout(std::time::Duration::from_secs(2), rd.read(&mut rest)).await;
+    assert!(
+        matches!(end, Ok(Ok(0) | Err(_))),
+        "the tunnel stayed open: {end:?}"
+    );
+    writer.abort();
 }

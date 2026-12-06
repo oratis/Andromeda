@@ -6,4 +6,6 @@ pub mod credentials;
 pub mod proxy;
 
 pub use credentials::{CredentialKind, CredentialTable, EgressGrant, EgressStats, Holder};
-pub use proxy::{Decision, EgressPolicy, EgressProxy, Resolver, Route, SystemResolver, route};
+pub use proxy::{
+    Decision, EgressPolicy, EgressProxy, Resolver, Route, SystemResolver, Timeouts, route,
+};

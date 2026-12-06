@@ -111,11 +111,33 @@ impl Resolver for SystemResolver {
     }
 }
 
+/// The proxy's deadlines. [`Timeouts::default`] is the deployed set;
+/// tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    pub head: Duration,
+    pub resolve: Duration,
+    pub connect: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            head: HEAD_TIMEOUT,
+            resolve: RESOLVE_TIMEOUT,
+            connect: CONNECT_TIMEOUT,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
+
 /// The proxy `andromedad` shares with the gateway's listener.
 pub struct EgressProxy {
     credentials: Arc<CredentialTable>,
     policy: Arc<dyn EgressPolicy>,
     resolver: Arc<dyn Resolver>,
+    timeouts: Timeouts,
 }
 
 /// A parsed request head.
@@ -326,12 +348,13 @@ fn host_header(host: &str, port: u16) -> String {
 }
 
 /// Copy both ways, counting bytes as they pass, until both sides close,
-/// either side fails, nothing moves for [`IDLE_TIMEOUT`], the credential is
+/// either side fails, nothing moves for the idle timeout, the credential is
 /// revoked or its byte limit is used up (#158 review).
 async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     upstream: &mut TcpStream,
     lease: &mut Lease<'_>,
+    idle: Duration,
 ) {
     let mut up = vec![0_u8; CHUNK];
     let mut down = vec![0_u8; CHUNK];
@@ -341,26 +364,43 @@ async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
             read = client.read(&mut up), if client_open => match read {
                 Ok(0) => {
                     client_open = false;
-                    upstream.shutdown().await.map(|()| 0)
+                    bounded(upstream.shutdown(), lease, idle).await.map(|()| 0)
                 }
-                Ok(n) => upstream.write_all(&up[..n]).await.map(|()| n),
+                Ok(n) => bounded(upstream.write_all(&up[..n]), lease, idle).await.map(|()| n),
                 Err(err) => Err(err),
             },
             read = upstream.read(&mut down), if upstream_open => match read {
                 Ok(0) => {
                     upstream_open = false;
-                    client.shutdown().await.map(|()| 0)
+                    bounded(client.shutdown(), lease, idle).await.map(|()| 0)
                 }
-                Ok(n) => client.write_all(&down[..n]).await.map(|()| n),
+                Ok(n) => bounded(client.write_all(&down[..n]), lease, idle).await.map(|()| n),
                 Err(err) => Err(err),
             },
-            () = tokio::time::sleep(IDLE_TIMEOUT) => return,
+            () = tokio::time::sleep(idle) => return,
             () = lease.revoked() => return,
         };
         match carried {
             Ok(n) if lease.add_bytes(n as u64) => {}
             _ => return,
         }
+    }
+}
+
+/// A write that ends with the tunnel's limits: a peer that keeps its
+/// window at zero would otherwise hold it, and its descriptor, forever,
+/// out of reach of the idle timeout and of revocation (#158 re-review).
+async fn bounded<F: std::future::Future<Output = io::Result<()>>>(
+    write: F,
+    lease: &mut Lease<'_>,
+    idle: Duration,
+) -> io::Result<()> {
+    tokio::select! {
+        written = write => written,
+        () = tokio::time::sleep(idle) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "the write stalled"))
+        }
+        () = lease.revoked() => Err(io::Error::other("the credential was revoked")),
     }
 }
 
@@ -392,7 +432,15 @@ impl EgressProxy {
             credentials,
             policy,
             resolver,
+            timeouts: Timeouts::default(),
         }
+    }
+
+    /// The same proxy with other deadlines.
+    #[must_use]
+    pub const fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     /// Serve one connection the listener routed here; `read` holds the
@@ -405,7 +453,7 @@ impl EgressProxy {
         mut stream: S,
         read: Vec<u8>,
     ) -> io::Result<()> {
-        let head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream, read)).await;
+        let head = tokio::time::timeout(self.timeouts.head, read_head(&mut stream, read)).await;
         let Ok(head) = head else {
             return respond(&mut stream, "408 Request Timeout", &[], None).await;
         };
@@ -459,7 +507,7 @@ impl EgressProxy {
         let mut upstream = None;
         for address in &addresses {
             if let Ok(Ok(connected)) =
-                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
+                tokio::time::timeout(self.timeouts.connect, TcpStream::connect(address)).await
             {
                 upstream = Some(connected);
                 break;
@@ -481,7 +529,7 @@ impl EgressProxy {
         }
         upstream.write_all(&rest).await?;
         if lease.add_bytes(rest.len() as u64) {
-            tunnel(&mut stream, &mut upstream, &mut lease).await;
+            tunnel(&mut stream, &mut upstream, &mut lease, self.timeouts.idle).await;
         }
         Ok(())
     }
@@ -502,7 +550,8 @@ impl EgressProxy {
         let addresses = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
             Err(_) => {
-                match tokio::time::timeout(RESOLVE_TIMEOUT, self.resolver.resolve(host, port)).await
+                match tokio::time::timeout(self.timeouts.resolve, self.resolver.resolve(host, port))
+                    .await
                 {
                     Ok(Ok(addresses)) if !addresses.is_empty() => addresses,
                     Ok(_) => return Err(Refused::Status("502 Bad Gateway")),
