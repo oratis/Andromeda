@@ -116,9 +116,9 @@ pub struct GatewayParts {
     /// non-origin-form request 400.
     pub handoff: Option<Arc<dyn Handoff>>,
     /// Where refusals are audited (T05 §4.10): a `model.request` for each
-    /// after G4, a per-minute count for those before. `None` audits
-    /// nothing (tests; `andromedad` always gives the pipe `Metering` has).
-    pub audit: Option<Arc<AuditPipe>>,
+    /// after G4, a per-minute count for those before. The same pipe
+    /// `Metering` has; required, so no wiring can leave it out.
+    pub audit: Arc<AuditPipe>,
 }
 
 /// The model gateway on its listener.
@@ -130,7 +130,7 @@ pub struct Gateway {
     peer: Option<Arc<dyn PeerUid>>,
     forward: Arc<dyn Forward>,
     handoff: Option<Arc<dyn Handoff>>,
-    audit: Option<Arc<AuditPipe>>,
+    audit: Arc<AuditPipe>,
     stopped: AtomicBool,
     failures: FailureLimiter,
     connections: Arc<Semaphore>,
@@ -207,9 +207,7 @@ impl Gateway {
                 "the model gateway listens on loopback only",
             ));
         }
-        if let Some(audit) = &self.audit {
-            audit.start();
-        }
+        self.audit.start();
         loop {
             let Ok((stream, remote)) = listener.accept().await else {
                 // EMFILE and the like: back off instead of spinning.
@@ -218,6 +216,8 @@ impl Gateway {
             };
             let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
                 drop(stream);
+                // G1 drops count with the refusals before G4 (#203 review).
+                self.audit.unauthenticated();
                 continue;
             };
             let gateway = Arc::clone(&self);
@@ -240,6 +240,7 @@ impl Gateway {
         let (line, read) = match first {
             Ok(Ok((FirstLine::Line(line), read))) => (line, read),
             Ok(Ok((FirstLine::TooLong, _))) => {
+                self.audit.unauthenticated();
                 let _ = stream.write_all(&plain_400("request line too long")).await;
                 return;
             }
@@ -256,6 +257,7 @@ impl Gateway {
             return;
         }
         if !origin_form(line) {
+            self.audit.unauthenticated();
             let _ = stream.write_all(&plain_400("not a gateway request")).await;
             return;
         }
@@ -292,14 +294,19 @@ impl Gateway {
         remote: SocketAddr,
         peer: Peer,
     ) -> Response<GatewayBody> {
-        let mut seen = None;
-        match self.admit(request, remote, peer, &mut seen).await {
+        // A client that leaves after G4 while its body is read or waits for
+        // memory quota is audited too (#203 review).
+        let mut abandoned = Abandoned {
+            audit: Arc::clone(&self.audit),
+            seen: None,
+        };
+        let admitted = self.admit(request, remote, peer, &mut abandoned.seen).await;
+        let seen = abandoned.seen.take();
+        match admitted {
             Ok(admitted) => self.forward.forward(admitted).await,
             Err(refusal) => {
                 let mut response = refusal_response(&refusal);
-                let Some(audit) = &self.audit else {
-                    return response;
-                };
+                let audit = &self.audit;
                 match seen {
                     // G5–G9: refused after the token was accepted.
                     Some(mut request) => {
@@ -515,6 +522,23 @@ impl Gateway {
     }
 }
 
+/// Audits a request whose client left after G4, during G5–G9 (the future
+/// was dropped): `client_aborted`, nothing forwarded.
+struct Abandoned {
+    audit: Arc<AuditPipe>,
+    seen: Option<RequestAudit>,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let Some(mut request) = self.seen.take() {
+            request.request_id = Some(uuid::Uuid::new_v4().to_string());
+            request.outcome = "client_aborted";
+            self.audit.send(request.entry());
+        }
+    }
+}
+
 /// What the audit may know of a request once G4 has accepted its token
 /// (never the token itself).
 fn audit_after_g4(target: &Target, token: &TokenMatch) -> RequestAudit {
@@ -574,4 +598,50 @@ fn plain_400(reason: &str) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::audit::{AuditEntry, AuditFuture, GatewayAudit};
+
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<AuditEntry>>);
+
+    impl GatewayAudit for Kept {
+        fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+            self.0.lock().unwrap().push(entry);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// #203 review: a request dropped after G4 (its client left while the
+    /// body was read or waited for quota) is audited as `client_aborted`;
+    /// one dropped before G4, or that ended normally, is not.
+    #[tokio::test]
+    async fn a_request_dropped_after_g4_is_audited() {
+        let kept = Arc::new(Kept::default());
+        let pipe = AuditPipe::new(Arc::clone(&kept) as Arc<dyn GatewayAudit>);
+        pipe.start();
+        drop(Abandoned {
+            audit: Arc::clone(&pipe),
+            seen: Some(RequestAudit {
+                provider: Some("anthropic".to_owned()),
+                token_label: Some(crate::token::TokenLabel::Lisa),
+                ..RequestAudit::default()
+            }),
+        });
+        drop(Abandoned {
+            audit: Arc::clone(&pipe),
+            seen: None,
+        });
+        assert!(pipe.drain(Duration::from_secs(1)).await);
+        let entries = kept.0.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data["outcome"], "client_aborted");
+        assert_eq!(entries[0].data["provider"], "anthropic");
+        assert!(entries[0].data["request_id"].is_string());
+    }
 }

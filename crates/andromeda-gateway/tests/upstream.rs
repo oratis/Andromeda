@@ -268,11 +268,16 @@ async fn start_inner(
     }
     let forward = Arc::new(forward);
     let models = Arc::new(models);
+    // One pipe for the listener and `Metering`, as `andromedad` wires it.
+    let pipe = match &metered {
+        Some((_, audit)) => AuditPipe::new(Arc::clone(audit)),
+        None => AuditPipe::new(Arc::new(Audited::default())),
+    };
     let outer: Arc<dyn Forward> = match metered {
-        Some((ledger, audit)) => Arc::new(Metering::new(
+        Some((ledger, _)) => Arc::new(Metering::new(
             Arc::clone(&forward) as Arc<dyn TappedForward>,
             ledger,
-            AuditPipe::new(audit),
+            Arc::clone(&pipe),
             Budgets::default(),
             &config,
         )),
@@ -286,7 +291,7 @@ async fn start_inner(
         peer: Some(Arc::new(FixedPeer)),
         forward: outer,
         handoff: None,
-        audit: None,
+        audit: pipe,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

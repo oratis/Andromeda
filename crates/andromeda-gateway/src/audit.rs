@@ -28,6 +28,27 @@ use crate::usage::{Source, Tokens};
 /// How often requests that failed before G4 are summed into one record.
 pub const UNAUTHENTICATED_WINDOW: Duration = Duration::from_secs(60);
 
+/// How long one write may take before the log counts as failed: a log
+/// that hangs must close the gateway as one that errs does (T04 §4.12).
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest client-chosen text (a model name, a path) a record keeps
+/// (#203 review: an audit line stays small and carries no smuggled text).
+pub const TEXT_BYTES: usize = 256;
+
+/// `text` cut to [`TEXT_BYTES`] on a character boundary, marked when cut.
+#[must_use]
+pub fn clip(text: &str) -> String {
+    if text.len() <= TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// One audit record (T03's `AuditEvent` without the ids the gateway does
 /// not have in mode B).
 #[derive(Debug, Clone, PartialEq)]
@@ -63,11 +84,21 @@ pub struct AuditPipe {
     failure: Mutex<Option<String>>,
     /// Requests that failed before G4 since the last aggregate record.
     unauthenticated: AtomicU64,
+    /// Records queued or being written, for [`AuditPipe::drain`].
+    pending: AtomicU64,
+    drained: tokio::sync::Notify,
+    write_timeout: Duration,
 }
 
 impl AuditPipe {
     #[must_use]
     pub fn new(sink: Arc<dyn GatewayAudit>) -> Arc<Self> {
+        Self::with_write_timeout(sink, WRITE_TIMEOUT)
+    }
+
+    /// The pipe with another write timeout than [`WRITE_TIMEOUT`] (tests).
+    #[must_use]
+    pub fn with_write_timeout(sink: Arc<dyn GatewayAudit>, limit: Duration) -> Arc<Self> {
         let (sender, receiver) = unbounded_channel();
         Arc::new(Self {
             sink,
@@ -77,6 +108,9 @@ impl AuditPipe {
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
             unauthenticated: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            drained: tokio::sync::Notify::new(),
+            write_timeout: limit,
         })
     }
 
@@ -100,9 +134,14 @@ impl AuditPipe {
                     // Concurrently: a log that batches its writes must not
                     // hold up the records behind this one.
                     tokio::spawn(async move {
-                        if let Err(error) = pipe.sink.record(entry).await {
-                            pipe.fail(error.0);
+                        let limit = pipe.write_timeout;
+                        match tokio::time::timeout(limit, pipe.sink.record(entry)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => pipe.fail(error.0),
+                            Err(_) => pipe
+                                .fail(format!("a write took longer than {} ms", limit.as_millis())),
                         }
+                        pipe.written();
                     });
                 }
             });
@@ -121,9 +160,35 @@ impl AuditPipe {
 
     /// Queues a record. Never blocks and never spawns: safe in `Drop`.
     pub fn send(&self, entry: AuditEntry) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
         if self.sender.send(entry).is_err() {
             self.fail("the audit writer has stopped".to_owned());
+            self.written();
         }
+    }
+
+    fn written(&self) {
+        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+
+    /// For a planned shutdown (`andromedad` stopping): writes the minute's
+    /// aggregate, then waits up to `limit` for every queued record to be
+    /// written. Whether all were. A crash loses what is still queued.
+    pub async fn drain(&self, limit: Duration) -> bool {
+        self.flush_unauthenticated();
+        tokio::time::timeout(limit, async {
+            loop {
+                let notified = self.drained.notified();
+                if self.pending.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     /// Counts one request that failed before G4 (§4.10: summed per minute).
@@ -238,10 +303,11 @@ impl RequestAudit {
             .input
             .saturating_add(tokens.cache_read)
             .saturating_add(tokens.cache_write);
+        let model = self.model.as_deref().map(clip);
         let summary = format!(
             "{} {} {} in={tokens_in} out={}",
             self.provider.as_deref().unwrap_or("-"),
-            self.model.as_deref().unwrap_or("-"),
+            model.as_deref().unwrap_or("-"),
             self.error.map_or_else(
                 || self
                     .status
@@ -266,9 +332,9 @@ impl RequestAudit {
             data: json!({
                 "request_id": self.request_id,
                 "provider": self.provider,
-                "model": self.model,
+                "model": model,
                 "family": self.family,
-                "path": self.path,
+                "path": self.path.as_deref().map(clip),
                 "aux": self.aux,
                 "stream": self.stream,
                 "attribution": "unattributed",
@@ -279,6 +345,9 @@ impl RequestAudit {
                 "error": self.error,
                 "reason": self.reason,
                 "usage": usage,
+                // T03 §4.4.4's viewer allowlist keeps these two.
+                "tokens_in": self.usage.map(|_| tokens_in),
+                "tokens_out": self.usage.map(|(tokens, _)| tokens.output),
                 "cost_usd_micros": self.cost_usd_micros,
                 "request_bytes": self.request_bytes,
                 "response_bytes": self.response_bytes,
