@@ -227,8 +227,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 网关的开关随第 10–11 步接上；在那之前它什么都不做。
   - **要求**（`Requirements`，fail closed，T06 §4.14，#320 评审）：经链接的每次派生要求三者之并（`start::require_reported`）：
     - 请求建好时的要求，即第 13 步的下限：助手当时的报告，没有报告时是 Landlock 与 seccomp；
-    - 本次连接握手时报告的全部机制；
-    - 助手现在报告的全部机制。
+    - 本次连接握手时报告的全部机制（`HelperLink::handshake()`，对这次连接固定不变）；
+    - 助手现在报告的全部机制（`reported()`，含推送）。
     推送或被破坏的自检只能加、不能减。助手不再报告其中某个机制时，派生不发出，服务带着缺的机制名等待（`start::missing`；最长退避，不计入崩溃窗口），而不是在没有它的情况下运行。
     回来时少了机制的助手，同样让服务等到它重新报告该机制或 `andromedad` 重启（新的第 13 步以新的报告为下限）。
     服务**没有**固定的 Landlock + seccomp 下限（协调方决定，2026-12-06，#320 评审）：没有 Landlock 的主机按 T07 的设计降级运行并说明，
@@ -274,9 +274,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 所允许的回滚（F07 §4.3；标记本身在第 8 步之后、第 9 步之前已检查，见 T04-12 的现状）、
     启动时的应用日志恢复（T08-8，#243 的 `recover()` 必须插在 `ensure_active` 之前：在任何东西读 LISA 域或视图之前）、出厂层更新（T08-14）。
     激活也还没有审计记录：`daemon.started` 写在第 8 步之前，首次启动写第 1 代、出厂层变了重新物化视图，审计里都看不到。
-  - **与 #219（T08-14，未合并）的接口冲突**：#219 把 `ensure_active` 的返回值改成 `Started {current, factory_update, unverified_update, overlay_dropped}`，
-    本节与 #219 后合并的那个在 `activate_generation` 处编译不过，由它改接。改接时第 8 步不能只取 `.current`：`unverified_update` 为真时要跑验证（T08 §4.8、T08-9），
-    `overlay_dropped` 有值时要通知 operator；否则一次丢掉了用户 overlay 的出厂层更新会在没人知道的情况下照常运行。代码在调用处留了同样的注释。
+  - **#219（T08-14）的 `Started`**：第 8 步取 `.current`。`unverified_update` 为真时应跑验证（T08 §4.8、T08-9），`overlay_dropped` 有值时应通知 operator。
+    验证要等重载端口接上（T04-11 第二部分），在那之前两者只在每次启动时写警告日志（`Started` 每次都从存储重新得出，所以不会因一次失败的启动而漏掉）；
+    验证与审计记录仍是第 8 步的待办，所以 `pending_steps` 仍含 8。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
   第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
   编译失败时先单独编译内置规则：单独也失败才是 `builtin_policy_invalid`（镜像缺陷）；否则是当前代际的 `generation_policy_invalid`（65，F07 §3.5），说明点名代际与文件，
@@ -301,9 +301,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **密钥扫描**：`StoredSecrets`，即 T05 密钥库的 `scan`（8 字节以上的值的原文、base64、hex），用的是 `/v2/secrets` 端点写的同一个实时密钥库，启动后新存的密钥立即生效；
     T04-5 的“落盘前替换”一项（§7）因此在生产中生效（T03 §4.13）。测试 `the_session_service_scans_with_the_stored_secrets`：经端点存下的密钥出现在会话的 `client_ref` 里时创建被拒（400），
     什么都不写，下次启动照旧；换回 `NoSecrets` 时这个测试失败（#218 的漏洞正是生产中用 `NoSecrets`）。
-  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。第 7、8 步还没到的部分一律从严：
-    - 姿态 = `pending_posture`：个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`；
-    - 隔离证明为 `none`（没有助手连接）：需要隔离的执行一律拒绝（`posture_violation`，有测试；隔离时同一调用只是询问）；
+  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。先从严，第 7 步之后换成判定的结果：
+    - 姿态：启动时为 `pending_posture`（个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`），第 7 步换成判定并记录的姿态与摘要（T07 §4.8），之后姿态变化时再换；
+    - 隔离证明：执行器的证明由第 7 步按助手握手对默认档位预测（没有助手时为 `none`，需要隔离的执行一律拒绝，`posture_violation`，有测试；隔离时同一调用只是询问）；harness 的证明在 LISA 运行之前为 `none`；
     - 网关与特权执行器都不算在运行；
     - 代际为第 8 步激活的当前代际，规则是第 9 步按它编译的（第 1 代即出厂默认）。
   - 测试：`the_session_service_starts_with_the_kernel`：创建会话、信封与授权的签名能用内核公钥验证、执行被以 `posture_violation` 拒绝、重启后会话仍在；

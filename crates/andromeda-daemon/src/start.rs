@@ -58,11 +58,11 @@ impl Launch for crate::posture::HelperLink {
         mut request: SpawnRequest,
     ) -> BoxFut<'_, Result<crate::supervisor::ServiceProcess, String>> {
         let client = self.current();
-        let now = self.capabilities();
-        let handshake = client
-            .as_deref()
-            .and_then(crate::posture::handshake_capabilities);
-        request.require = require_reported(request.require, handshake.as_ref(), now.as_deref());
+        // The connection's own handshake is its floor; the latest report
+        // (pushes included) only adds, and says what is missing now.
+        let handshake = self.handshake();
+        let now = self.reported();
+        request.require = require_reported(request.require, handshake.as_deref(), now.as_deref());
         let lacking = now.as_deref().map(|caps| missing(request.require, caps));
         Box::pin(async move {
             let Some(client) = client else {

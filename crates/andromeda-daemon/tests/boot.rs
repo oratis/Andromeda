@@ -267,13 +267,17 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No posture yet (step 7 is pending): never reported as "ok".
+    // No executor service yet (T06-10): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
-    for key in ["build", "image", "disk", "posture", "generation"] {
+    for key in ["build", "image", "disk", "generation"] {
         assert!(health[key].is_null(), "{key}");
     }
+    // Step 7's posture, summarized (F06 §3.2).
+    assert!(health["posture"]["kind"].is_string(), "{health}");
+    assert!(health["posture"]["digest"].is_string(), "{health}");
+    assert!(health["posture"]["degraded_count"].is_u64(), "{health}");
     assert_eq!(health["audit"]["writable"], true);
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
     let (status, missing) = get(&socket, "/v2/sessions").await;
