@@ -453,6 +453,15 @@ struct Live {
     epoch: u64,
 }
 
+/// What a taint did to the session it was reported for.
+struct Own {
+    taint: TaintState,
+    audit_seq: u64,
+    /// Its `client_ref`, when it is a Web session closed in memory: the
+    /// successor gets the taint through the link.
+    closed_ref: Option<String>,
+}
+
 /// A subagent's parent as a re-issue of the subagent needs it.
 struct ParentNow {
     envelope: Envelope,
@@ -1064,6 +1073,54 @@ impl SessionService {
         }
         self.touch(state);
         Ok(audit_seq)
+    }
+
+    /// Several sessions' records, each after its own audit record, in one
+    /// transaction in the order given; each state is folded forward once
+    /// the writer acknowledges. Their audit sequences, in order.
+    async fn append_many(
+        &self,
+        parts: Vec<(&mut SessionState, AuditEvent, SessionRec)>,
+        durability: Durability,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<u64>, SessionError> {
+        let i = &self.inner;
+        let mut appends = Vec::with_capacity(parts.len() * 2);
+        let mut states = Vec::with_capacity(parts.len());
+        for (state, event, rec) in parts {
+            appends.push(AuditLog::op(event, now)?);
+            appends.push(op_after_audit(state.id, rec.clone(), now));
+            states.push((state, rec));
+        }
+        let ack = i
+            .writer
+            .write(Txn {
+                appends,
+                durability,
+            })
+            .await?;
+        if let Err(e) = i.audit.after_append(now).await {
+            tracing::warn!(error = %e, "audit rotation failed after session records");
+        }
+        let mut seqs = Vec::with_capacity(states.len());
+        for (k, (state, rec)) in states.into_iter().enumerate() {
+            let audit_seq = ack.assigned[2 * k].seq;
+            let applied = state.apply(&line(
+                ack.assigned[2 * k + 1].seq,
+                now,
+                rec.with_audit_seq(audit_seq),
+            ));
+            if let Err(reason) = applied {
+                return Err(SessionStoreError::Corrupt {
+                    id: state.id,
+                    reason,
+                }
+                .into());
+            }
+            self.touch(state);
+            seqs.push(audit_seq);
+        }
+        Ok(seqs)
     }
 
     /// Copy a session's last activity to the index the idle close reads.
@@ -2068,47 +2125,51 @@ impl SessionService {
             ));
         }
         let mut parent = None;
-        let mut open_result = None;
-        // The reference of a closed Web session: its late taint goes on to
-        // the conversation's link and next session (T03 §4.8).
-        let mut closed_ref = None;
+        let mut open = None;
         if let Some((slot, index)) = self.slot(id) {
             Self::may_see(by, index.created_by)?;
             parent = index.parent;
-            let mut guard = slot.lock().await;
+            let mut guard = Arc::clone(&slot).lock_owned().await;
             match self.ready(id, &mut guard).await {
-                Ok(()) => {
-                    if let Some(live) = guard.as_mut() {
-                        let seq = self
-                            .add_taint(&mut live.state, by, &sources, None, None, now)
-                            .await?;
-                        if live.state.closed.is_some() {
-                            closed_ref = web_ref(&live.state).map(str::to_owned);
-                        }
-                        open_result = Some((live.state.taint.clone(), seq));
-                    }
-                }
+                Ok(()) if guard.is_some() => open = Some(guard),
                 // Closed while this request waited: the closed log takes it.
-                Err(SessionError::NotFound(_)) => {}
+                Ok(()) | Err(SessionError::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
         }
-        let (taint, audit_seq) = if let Some(done) = open_result {
-            done
+        // The session and its open ancestors in one transaction (T03-12).
+        let (own, ancestors, closed_root) = if let Some(guard) = open {
+            self.taint_up(id, Some(guard), parent, by, &sources, now)
+                .await?
         } else {
             let closed = self.taint_closed(by, id, &sources, now).await?;
             parent = closed.state.parent;
-            closed_ref = web_ref(&closed.state).map(str::to_owned);
-            (closed.state.taint, closed.audit_seq)
+            let (_, ancestors, closed_root) =
+                self.taint_up(id, None, parent, by, &sources, now).await?;
+            (
+                Some(Own {
+                    taint: closed.state.taint.clone(),
+                    audit_seq: closed.audit_seq,
+                    closed_ref: web_ref(&closed.state).map(str::to_owned),
+                }),
+                ancestors,
+                closed_root,
+            )
         };
+        let own = own.ok_or(SessionError::NotFound(id))?;
+        let (taint, audit_seq) = (own.taint, own.audit_seq);
         let mut propagated_to = Vec::new();
-        if let Some(r) = closed_ref
+        if let Some(r) = own.closed_ref
             && let Some(successor) = self.pass_on(&r, id, &sources, now).await?
         {
             propagated_to.push(successor);
         }
-        self.propagate_up(id, parent, &sources, now, &mut propagated_to)
-            .await?;
+        propagated_to.extend(ancestors);
+        if let Some((r, root)) = closed_root
+            && let Some(successor) = self.pass_on(&r, root, &sources, now).await?
+        {
+            propagated_to.push(successor);
+        }
         Ok(TaintAck {
             session: id,
             tainted: taint.is_tainted(),
@@ -2119,25 +2180,36 @@ impl SessionService {
         })
     }
 
-    /// Append `sources` to every open ancestor of `id` (`via_child`); a
-    /// closed ancestor is skipped and the ones above it still get them.
-    async fn propagate_up(
+    /// Record `sources` on `id` (when its locked state is given, as `by`)
+    /// and on every open ancestor (`via_child`, by the kernel) in one
+    /// synced transaction (T03-12): a write or sync failure leaves none of
+    /// them changed. Its records go highest ancestor first, the session
+    /// itself last, and the writer syncs logs in the order it first wrote
+    /// them: whatever part a crash keeps, a session never keeps the taint
+    /// an ancestor of it lost. Locks are taken upwards from `id`. A closed
+    /// ancestor is skipped and the ones above it still get them; the first
+    /// closed Web root met is returned, its successor gets them through its
+    /// link (`pass_on`). Also the ancestors written, nearest first.
+    async fn taint_up(
         &self,
         id: SessionId,
+        own: Option<OwnedMutexGuard<Option<Live>>>,
         parent: Option<SessionId>,
+        by: Principal,
         sources: &[TaintSource],
         now: DateTime<Utc>,
-        propagated_to: &mut Vec<SessionId>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<(Option<Own>, Vec<SessionId>, Option<(String, SessionId)>), SessionError> {
         // A closed Web root above: its conversation goes on in a successor,
         // which must get this taint too (review blocker 1, #208).
         let mut closed_root: Option<(String, SessionId)> = None;
         let web = |index: &IndexEntry| index.client_ref.clone().filter(|_| index.parent.is_none());
+        let mut held: Vec<OwnedMutexGuard<Option<Live>>> = own.into_iter().collect();
+        let mut ancestors = Vec::new();
         let mut at = parent;
         while let Some(ancestor) = at {
             if let Some((slot, index)) = self.slot(ancestor) {
                 at = index.parent;
-                let mut guard = slot.lock().await;
+                let mut guard = Arc::clone(&slot).lock_owned().await;
                 match self.ready(ancestor, &mut guard).await {
                     Ok(()) => {}
                     // Closed (and moved) while this request waited.
@@ -2147,18 +2219,10 @@ impl SessionService {
                     }
                     Err(e) => return Err(e),
                 }
-                match guard.as_mut() {
+                match guard.as_ref() {
                     Some(live) if live.state.closed.is_none() => {
-                        self.add_taint(
-                            &mut live.state,
-                            Principal::Kernel,
-                            sources,
-                            Some(id),
-                            None,
-                            now,
-                        )
-                        .await?;
-                        propagated_to.push(ancestor);
+                        held.push(guard);
+                        ancestors.push(ancestor);
                     }
                     Some(_) => closed_root = closed_root.or(web(&index).map(|r| (r, ancestor))),
                     None => {}
@@ -2187,23 +2251,48 @@ impl SessionService {
                 };
             }
         }
-        if let Some((r, root)) = closed_root
-            && let Some(successor) = self.pass_on(&r, root, sources, now).await?
-        {
-            propagated_to.push(successor);
+        let mut parts = Vec::with_capacity(held.len());
+        for guard in held.iter_mut().rev() {
+            let state = &mut guard.as_mut().ok_or(SessionError::NotFound(id))?.state;
+            let (who, via_child) = if state.id == id {
+                (by, None)
+            } else {
+                (Principal::Kernel, Some(id))
+            };
+            let (event, rec) = Self::taint_parts(state, who, sources, via_child, None)?;
+            parts.push((state, event, rec));
         }
-        Ok(())
+        if parts.is_empty() {
+            return Ok((None, ancestors, closed_root));
+        }
+        let seqs = self.append_many(parts, Durability::Sync, now).await?;
+        let own = held
+            .first()
+            .and_then(|g| g.as_ref())
+            .filter(|live| live.state.id == id)
+            .map(|live| Own {
+                taint: live.state.taint.clone(),
+                // `parts` ran from the top down: the session's is last.
+                audit_seq: *seqs.last().unwrap_or(&0),
+                closed_ref: live
+                    .state
+                    .closed
+                    .is_some()
+                    .then(|| web_ref(&live.state).map(str::to_owned))
+                    .flatten(),
+            });
+        Ok((own, ancestors, closed_root))
     }
 
-    async fn add_taint(
-        &self,
-        state: &mut SessionState,
+    /// The `session.tainted` audit record and `tainted` session record that
+    /// add `sources` to `state`.
+    fn taint_parts(
+        state: &SessionState,
         by: Principal,
         sources: &[TaintSource],
         via_child: Option<SessionId>,
         via_predecessor: Option<SessionId>,
-        now: DateTime<Utc>,
-    ) -> Result<u64, SessionError> {
+    ) -> Result<(AuditEvent, SessionRec), SessionError> {
         let mut after = state.taint.clone();
         for s in sources {
             after
@@ -2229,6 +2318,19 @@ impl SessionService {
             dropped_total: after.dropped(),
             audit_seq: 0,
         });
+        Ok((event, rec))
+    }
+
+    async fn add_taint(
+        &self,
+        state: &mut SessionState,
+        by: Principal,
+        sources: &[TaintSource],
+        via_child: Option<SessionId>,
+        via_predecessor: Option<SessionId>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, SessionError> {
+        let (event, rec) = Self::taint_parts(state, by, sources, via_child, via_predecessor)?;
         self.append(state, event, rec, Durability::Sync, now).await
     }
 

@@ -44,6 +44,28 @@ fn rules() -> RuleSet {
 
 /// The factory rules, less the envelope template for `(origin, posture)`.
 fn rules_without(template: Option<(&str, &str)>) -> RuleSet {
+    rules_edited(&|name, mut text| {
+        if let Some((origin, posture)) = template {
+            let blocks: Vec<&str> = text.split("\n[[template]]").collect();
+            let kept: Vec<&str> = blocks
+                .iter()
+                .filter(|b| {
+                    !(b.contains(&format!("origin = \"{origin}\""))
+                        && b.contains(&format!("posture = \"{posture}\"")))
+                })
+                .copied()
+                .collect();
+            if name == "40-templates.toml" {
+                assert_eq!(kept.len() + 1, blocks.len(), "one template dropped");
+            }
+            text = kept.join("\n[[template]]");
+        }
+        text
+    })
+}
+
+/// The factory rules, each defaults file passed through `edit`.
+fn rules_edited(edit: &dyn Fn(&str, String) -> String) -> RuleSet {
     let vars = PathVars {
         andromeda_home: "/vol".into(),
         workspace: "/workspace".into(),
@@ -59,25 +81,7 @@ fn rules_without(template: Option<(&str, &str)>) -> RuleSet {
         "50-confirm.toml",
     ]
     .iter()
-    .map(|n| {
-        let mut text = read(&format!("defaults/{n}"));
-        if let Some((origin, posture)) = template {
-            let blocks: Vec<&str> = text.split("\n[[template]]").collect();
-            let kept: Vec<&str> = blocks
-                .iter()
-                .filter(|b| {
-                    !(b.contains(&format!("origin = \"{origin}\""))
-                        && b.contains(&format!("posture = \"{posture}\"")))
-                })
-                .copied()
-                .collect();
-            if *n == "40-templates.toml" {
-                assert_eq!(kept.len() + 1, blocks.len(), "one template dropped");
-            }
-            text = kept.join("\n[[template]]");
-        }
-        ((*n).to_owned(), text)
-    })
+    .map(|n| ((*n).to_owned(), edit(n, read(&format!("defaults/{n}")))))
     .collect();
     let builtin = read("builtin.toml");
     let sources: Vec<RuleSource<'_>> = texts
@@ -366,6 +370,8 @@ struct Volume {
     paths: Paths,
     /// The posture's kind: `disposable` unless a test needs another.
     posture: &'static str,
+    /// The free space the writer's probe needs to come back (0: any).
+    probe_min_free: u64,
 }
 
 impl Volume {
@@ -382,6 +388,7 @@ impl Volume {
             dir,
             paths,
             posture: "disposable",
+            probe_min_free: 0,
         }
     }
 
@@ -409,7 +416,7 @@ impl Volume {
         let audit_tail = audit.log.head().seq;
         let (ledger_log, ledger) = open_ledger(&self.ledger_dir(), now()).unwrap().into_parts();
         let mut wcfg = WriterConfig::new(self.dir.path().to_owned());
-        wcfg.probe_min_free_bytes = 0;
+        wcfg.probe_min_free_bytes = self.probe_min_free;
         wcfg.max_delay = Duration::from_millis(1);
         wcfg.probe_every = Duration::from_millis(20);
         let writer = Writer::start(
@@ -4674,4 +4681,382 @@ async fn an_approval_used_before_a_stop_is_settled_at_start() {
         .unwrap();
     assert_eq!(person(&k.view(id).await), 1);
     k.stop().await;
+}
+
+/// A grandparent, its subagent and that one's subagent.
+async fn three_generations(k: &Kernel) -> [SessionId; 3] {
+    let g = k.create(SessionOrigin::Interactive).await.unwrap();
+    let p = k.create(sub(g)).await.unwrap();
+    let c = k.create(sub(p)).await.unwrap();
+    [g, p, c]
+}
+
+/// Whether each of `ids` holds a source with `reference`.
+async fn holds(k: &Kernel, ids: &[SessionId], reference: &str) -> Vec<bool> {
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(
+            k.view(*id)
+                .await
+                .taint
+                .sources
+                .iter()
+                .any(|s| s.reference == reference),
+        );
+    }
+    out
+}
+
+/// T03-12: a taint and its propagation to every open ancestor are one
+/// transaction. Whichever of its six record writes fails, none of the
+/// three sessions keeps the source; once the writer recovers, the next
+/// report reaches all three.
+#[tokio::test]
+async fn a_taint_reaches_all_its_ancestors_or_none() {
+    for k_th in 1..=6 {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let chain = three_generations(&k).await;
+        k.writer
+            .faults()
+            .fail_write_in
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    chain[2],
+                    vec![web("https://lost.test/")],
+                    now()
+                )
+                .await
+                .is_err(),
+            "write {k_th}"
+        );
+        let mut tries = 0;
+        let ack = loop {
+            match k
+                .svc
+                .taint(
+                    Principal::Harness,
+                    chain[2],
+                    vec![web("https://kept.test/")],
+                    now(),
+                )
+                .await
+            {
+                Ok(ack) => break ack,
+                Err(SessionError::Store(_)) if tries < 250 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("the writer did not recover: {e}"),
+            }
+        };
+        assert_eq!(ack.propagated_to, [chain[1], chain[0]]);
+        assert_eq!(
+            holds(&k, &chain, "https://lost.test/").await,
+            [false; 3],
+            "write {k_th}"
+        );
+        assert_eq!(holds(&k, &chain, "https://kept.test/").await, [true; 3]);
+        k.stop().await;
+    }
+}
+
+/// T03-12: killed after any of the propagation's six record writes, the
+/// kernel restarts with a prefix of them, written highest ancestor first:
+/// a session never keeps a source one of its ancestors lost. (A session
+/// record kept without its audit record is dropped at start, T03 §4.9.1.)
+#[tokio::test]
+async fn a_kill_never_leaves_a_taint_below_an_untainted_ancestor() {
+    // Records: grandparent, parent, child, each its audit line first.
+    let kept = [
+        [false, false, false],
+        [true, false, false],
+        [true, false, false],
+        [true, true, false],
+        [true, true, false],
+        [true, true, true],
+    ];
+    for (k_th, want) in (1..=6).zip(kept) {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let chain = three_generations(&k).await;
+        k.writer
+            .faults()
+            .kill_after_writes
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    chain[2],
+                    vec![web("https://read.test/")],
+                    now()
+                )
+                .await
+                .is_err()
+        );
+        // Killed: nothing is stopped cleanly.
+        drop(k);
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        assert_eq!(
+            holds(&k, &chain, "https://read.test/").await,
+            want,
+            "killed after write {k_th}"
+        );
+        k.stop().await;
+    }
+}
+
+/// T03-12 (T03 §4.9.2): an allow written `Batched` and answered, then lost
+/// with the audit record it follows when the next sync fails, is not
+/// replayed from memory: once the writer is back, the same call is decided
+/// again and written again.
+#[tokio::test]
+async fn a_batched_allow_lost_to_a_writer_failure_is_decided_again() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([execute(&["test"], "none")]));
+    let epoch = k.writer.epoch();
+    k.writer
+        .faults()
+        .fail_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Allow, "{:?}", first.reasons);
+    // The batch's sync fails (the writer syncs within its max_delay).
+    for _ in 0..500 {
+        if k.writer.epoch() > epoch {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(k.writer.epoch() > epoch, "the sync did not fail");
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    assert!(
+        !fs_read(&log).contains(&call.to_string()),
+        "the allow is gone with its audit record"
+    );
+    let mut tries = 0;
+    let again = loop {
+        match k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+        {
+            Ok(d) => break d,
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
+        }
+    };
+    assert_eq!(again.effect, Effect::Allow);
+    k.writer.flush().await.unwrap();
+    assert!(fs_read(&log).contains(&call.to_string()), "decided again");
+    let decided = audit_records(&vol)
+        .into_iter()
+        .filter(|r| r["kind"] == "call.authorized" && r["call"] == json!(call))
+        .count();
+    assert_eq!(decided, 1, "the lost record is not on disk, the new one is");
+    k.stop().await;
+}
+
+/// T03-12 (T03 §6, concurrency): eight calls at once on one session whose
+/// envelope allows three uses: exactly three are allowed, the rest refused
+/// for the budget; the session lock decides them one at a time.
+#[tokio::test]
+async fn concurrent_calls_never_overspend_a_session() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    k.ctx.change(|s| {
+        s.rules = Arc::new(rules_edited(&|name, text| {
+            if name == "40-templates.toml" {
+                text.replacen("budget = { uses = 20000,", "budget = { uses = 3,", 1)
+            } else {
+                text
+            }
+        }));
+    });
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    assert_eq!(k.view(id).await.budget.uses, Some(3));
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move {
+                svc.authorize(
+                    Principal::Harness,
+                    id,
+                    request(CallId::new(), json!([execute(&["test"], "none")])),
+                    now(),
+                )
+                .await
+                .unwrap()
+            })
+        })
+        .collect();
+    let mut allowed = 0;
+    for call in calls {
+        let d = call.await.unwrap();
+        match d.effect {
+            Effect::Allow => allowed += 1,
+            _ => assert!(codes(&d).contains(&"budget_exhausted".to_owned()), "{d:?}"),
+        }
+    }
+    assert_eq!(allowed, 3);
+    assert_eq!(k.view(id).await.usage.uses, 3);
+    k.stop().await;
+}
+
+/// T03-12 (T03 §6, concurrency): 64 sessions created, decided and tainted
+/// at once: the audit log's sequence numbers have no gap and no repeat,
+/// and so does every session's log.
+#[tokio::test]
+async fn sixty_four_concurrent_sessions_leave_gapless_logs() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let runs: Vec<_> = (0..64)
+        .map(|i| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move {
+                let created = svc
+                    .create(
+                        Principal::Harness,
+                        CreateSession {
+                            origin: SessionOrigin::Interactive,
+                            requested_mode: None,
+                            client_ref: None,
+                        },
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+                let id = full(&created.view).id;
+                for _ in 0..2 {
+                    svc.authorize(
+                        Principal::Harness,
+                        id,
+                        request(CallId::new(), json!([execute(&["test"], "none")])),
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                svc.taint(
+                    Principal::Harness,
+                    id,
+                    vec![web(&format!("https://{i}.test/"))],
+                    now(),
+                )
+                .await
+                .unwrap();
+                id
+            })
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for run in runs {
+        ids.push(run.await.unwrap());
+    }
+    k.writer.flush().await.unwrap();
+    let mut seqs: Vec<u64> = audit_records(&vol)
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs.len(), 64 * 4, "created, two calls, tainted");
+    assert!(
+        seqs.windows(2).all(|w| w[1] == w[0] + 1),
+        "a gap or a repeat"
+    );
+    for id in ids {
+        let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+        let seqs: Vec<u64> = log
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, (1..=4).collect::<Vec<_>>(), "{id}");
+    }
+    k.stop().await;
+}
+
+/// T03-12 (T03 §6, concurrency): while the writer is failed (and the disk
+/// stays full, so it does not come back), every request that writes is
+/// refused (503) and reading a session still works.
+#[tokio::test]
+async fn a_failed_writer_refuses_writes_and_still_answers_reads() {
+    let vol = Volume {
+        probe_min_free: 1,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let faults = k.writer.faults();
+    faults
+        .disk_full
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    faults
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let store = |r: Result<(), SessionError>| matches!(r, Err(SessionError::Store(_)));
+    assert!(store(
+        k.svc
+            .taint(Principal::Harness, id, vec![web("https://a.test/")], now())
+            .await
+            .map(|_| ())
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(store(
+        k.svc
+            .taint(Principal::Harness, id, vec![web("https://b.test/")], now())
+            .await
+            .map(|_| ())
+    ));
+    assert!(store(
+        k.svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(CallId::new(), json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .map(|_| ())
+    ));
+    assert!(store(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .map(|_| ())
+    ));
+    assert!(store(
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .map(|_| ())
+    ));
+    let view = k.view(id).await;
+    assert_eq!(view.state, "open");
+    assert_eq!(view.taint.sources.len(), 0);
 }

@@ -13,8 +13,11 @@
 //! Every transaction not yet acknowledged fails, and each log is cut back to
 //! where the earliest of them began. A log whose write or sync failed is also
 //! cut back to its last successful sync: after a failed `fdatasync` the bytes
-//! past it cannot be trusted even if reading them back works. Healthy logs
-//! sync what they keep at once. Every later write is refused until a probe,
+//! past it cannot be trusted even if reading them back works. When the audit
+//! log loses records this way, a record that followed one of them in its own
+//! transaction goes too, acknowledged or not: no session record outlives the
+//! audit record whose sequence number it carries. Healthy logs sync what they
+//! keep at once. Every later write is refused until a probe,
 //! at most once per `probe_every`, finds enough free space and reopens each
 //! damaged log at its cut point. "Better unavailable than unaudited" (T04
 //! §4.12).
@@ -176,6 +179,13 @@ pub struct Faults {
     pub pause: Mutex<()>,
     /// The writer thread panics before its next command (the exit guard test).
     pub panic: AtomicBool,
+    /// The n-th record write from now (1 = the next one) is the writer's
+    /// last, as if the process were killed right after it (T03-12): nothing
+    /// more is written, synced, cut back or acknowledged, and the thread
+    /// ends. The files hold what a killed kernel leaves (writes are not
+    /// buffered in the process); a new writer over them recovers as a
+    /// restart would. 0 disables.
+    pub kill_after_writes: AtomicU64,
 }
 
 /// Counters for tests and metrics.
@@ -307,6 +317,9 @@ impl Writer {
             faults: Arc::clone(&faults),
             stats: Arc::clone(&stats),
             dirty: Vec::new(),
+            killed: false,
+            journal: Vec::new(),
+            txn_mark: 0,
             unsynced_records: 0,
             unsynced_bytes: 0,
             batch_records: 0,
@@ -542,6 +555,16 @@ struct State {
     /// Logs written since their last sync, in the order of their first write
     /// (the audit line comes first in a transaction, so it is synced first).
     dirty: Vec<LogId>,
+    /// `kill_after_writes` fired: the thread ends without another step.
+    killed: bool,
+    /// Every record written since the last complete sync, in write order,
+    /// with its log's head just before it and whether an audit record
+    /// precedes it in its own transaction (a session record names that
+    /// record's sequence): a failure that loses an audit record also cuts
+    /// the records that follow it (T03-12).
+    journal: Vec<(LogId, ChainHead, bool)>,
+    /// Where the transaction being written began in `journal`.
+    txn_mark: usize,
     unsynced_records: usize,
     unsynced_bytes: usize,
     batch_records: usize,
@@ -600,6 +623,9 @@ impl State {
             if self.batch_records > 0 {
                 self.written.send_modify(|n| *n = n.wrapping_add(1));
             }
+            if self.killed {
+                return;
+            }
             if stop {
                 // Commands still queued get `Stopped` when the receiver drops.
                 break;
@@ -626,7 +652,10 @@ impl State {
         );
         match command {
             Command::Stop => return true,
-            Command::Write(txn, reply) => self.write(txn, reply),
+            Command::Write(txn, reply) => {
+                self.write(txn, reply);
+                return self.killed;
+            }
             Command::Add(id, log, reply) => {
                 let _ = reply.send(self.add(id, *log));
             }
@@ -711,6 +740,9 @@ impl State {
         }
         let mut before: BTreeMap<LogId, ChainHead> = BTreeMap::new();
         let mut touched: Vec<LogId> = Vec::new();
+        self.txn_mark = self.journal.len();
+        let audit = LogId::new(crate::audit::AUDIT_LOG);
+        let mut after_audit = false;
         let mut assigned: Vec<Assigned> = Vec::with_capacity(txn.appends.len());
         let mut bytes = 0;
         for append in txn.appends {
@@ -734,14 +766,23 @@ impl State {
             if fires(&self.faults.fail_write_in) {
                 log.inject_partial_write();
             }
+            let was = log.head().clone();
             match catch_unwind(AssertUnwindSafe(|| log.append(&line))) {
                 Ok(Ok(head)) => {
+                    let follows = after_audit && append.log != audit;
+                    after_audit |= append.log == audit;
+                    self.journal.push((append.log.clone(), was, follows));
                     bytes += line.len() + 1;
                     assigned.push(Assigned {
                         log: append.log.clone(),
                         seq: head.seq,
                         hash: head.hash,
                     });
+                    if fires(&self.faults.kill_after_writes) {
+                        // Killed: the reply is dropped, nothing else runs.
+                        self.killed = true;
+                        return;
+                    }
                 }
                 Ok(Err(ChainError::Rejected { reason, .. })) => {
                     return self.reject(&before, reply, reason);
@@ -787,6 +828,7 @@ impl State {
 
     /// Refuse a transaction: cut the logs it touched back to where it began.
     fn reject(&mut self, before: &BTreeMap<LogId, ChainHead>, reply: AckSender, reason: String) {
+        self.journal.truncate(self.txn_mark);
         let mut error = None;
         for (id, head) in before {
             if let Some(log) = self.logs.get_mut(id)
@@ -830,6 +872,7 @@ impl State {
                 }
             }
         }
+        self.journal.clear();
         for w in self.waiting.drain(..) {
             let _ = w.reply.send(Ok(Ack {
                 assigned: w.assigned,
@@ -854,6 +897,7 @@ impl State {
                 lower(&mut cut, id, head);
             }
         }
+        self.after_lost_audit(&mut cut);
         let mut damaged = BTreeMap::new();
         for (id, log) in &mut self.logs {
             let synced = self
@@ -886,6 +930,7 @@ impl State {
             damaged.extend(to);
         }
         self.cut = damaged;
+        self.journal.clear();
         self.dirty.clear();
         self.unsynced_records = 0;
         self.unsynced_bytes = 0;
@@ -897,6 +942,44 @@ impl State {
         // failure never finds its record still on disk.
         for w in waiting {
             let _ = w.reply.send(Err(WriterError::Failed(reason.to_owned())));
+        }
+    }
+
+    /// No record outlives the audit record it follows (T03-12): where the
+    /// audit log loses records (cut back for a failed transaction, or to
+    /// its last sync when it is damaged), a record written after the first
+    /// one lost that follows an audit record in its own transaction is cut
+    /// too, with what its log holds after it; acknowledged `Batched`
+    /// records included (their contract allows it; the session service
+    /// reloads what it held from its log, §4.9.2). Otherwise a session
+    /// record would name an audit sequence number the next audit record
+    /// reuses. Records of transactions without an audit record stay.
+    fn after_lost_audit(&self, cut: &mut BTreeMap<LogId, ChainHead>) {
+        let audit = LogId::new(crate::audit::AUDIT_LOG);
+        let Some(log) = self.logs.get(&audit) else {
+            return;
+        };
+        let mut keep = cut.get(&audit).cloned();
+        if log.poisoned().is_some()
+            && let Some(synced) = self.synced.get(&audit)
+            && keep.as_ref().is_none_or(|k| synced.seq < k.seq)
+        {
+            keep = Some(synced.clone());
+        }
+        let Some(keep) = keep else {
+            return;
+        };
+        let Some(first_lost) = self
+            .journal
+            .iter()
+            .position(|(id, was, _)| *id == audit && was.seq >= keep.seq)
+        else {
+            return;
+        };
+        for (id, was, follows) in &self.journal[first_lost..] {
+            if *follows {
+                lower(cut, id, was);
+            }
         }
     }
 

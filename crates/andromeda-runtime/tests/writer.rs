@@ -791,3 +791,39 @@ fn a_log_given_twice_is_refused_at_start() {
     ];
     assert!(Writer::start(config(dir.path()), logs).is_err());
 }
+
+/// T03-12: a record that follows an audit record in its transaction never
+/// outlives it. The audit log's sync fails, so it goes back to its last
+/// sync; the session record acknowledged after the lost audit record goes
+/// with it (kept, it would name a sequence number the next audit record
+/// reuses). A ledger record of a transaction without an audit record stays.
+#[tokio::test]
+async fn a_record_never_outlives_the_audit_record_it_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.max_delay = Duration::from_secs(3600);
+    cfg.probe_min_free_bytes = u64::MAX;
+    let w = start(dir.path(), &["audit", "ledger", "session"], cfg);
+    w.write(txn(
+        vec![note("audit", "kept"), note("session", "kept")],
+        Durability::Sync,
+    ))
+    .await
+    .unwrap();
+    w.faults().fail_sync.store(true, Ordering::SeqCst);
+    let ack = w
+        .write(txn(
+            vec![note("audit", "lost"), note("session", "follows it")],
+            Durability::Batched,
+        ))
+        .await
+        .unwrap();
+    assert!(!ack.durable);
+    w.write(txn(vec![note("ledger", "alone")], Durability::Batched))
+        .await
+        .unwrap();
+    assert!(w.flush().await.is_err(), "the audit sync fails");
+    assert_eq!(texts(dir.path(), "audit"), ["kept"]);
+    assert_eq!(texts(dir.path(), "session"), ["kept"]);
+    assert_eq!(texts(dir.path(), "ledger"), ["alone"]);
+}
