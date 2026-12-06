@@ -782,9 +782,10 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
-    // Step 8: the socket, then drop CAP_CHOWN.
+    // Step 8: the socket, then drop CAP_CHOWN and CAP_DAC_OVERRIDE.
     let listener = listen(&config.socket, &private_dir, &accounts)?;
-    let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
+    let resident = caps::drop_startup_only()
+        .map_err(|err| format!("dropping CAP_CHOWN and CAP_DAC_OVERRIDE: {err}"))?;
 
     // The capability report before the selfcheck (step 6, which runs once
     // the runtime is up).
