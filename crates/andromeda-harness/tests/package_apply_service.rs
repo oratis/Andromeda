@@ -24,9 +24,9 @@ use andromeda_executor::profile::builtin::FACTORY;
 use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
     Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, AptDone, AptOperation,
-    AptOutcome, AptPhase, AptPhaseStarted, AptRequest, Exit, ExitUsage, HelperCapabilities,
-    HelperMessage, InetRule, KillAllOk, LandlockStatus, LiveSpawn, PackageManagerMode, SpawnId,
-    SpawnRequest, Spawned, Started,
+    AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn, Exit, ExitUsage,
+    HelperCapabilities, HelperMessage, InetRule, KillAllOk, LandlockStatus, LiveSpawn,
+    PackageManagerMode, SpawnId, SpawnRequest, Spawned, Started,
 };
 use andromeda_executor::service::{EgressConfig, PackageEgress};
 use andromeda_executor::spawner::{ControlEvent, ProcessConnection, ProcessControl, ProcessEvent};
@@ -36,8 +36,8 @@ use andromeda_executor::store::{
 use andromeda_executor::{ExecConfig, ExecService};
 use andromeda_harness::PackagesToml;
 use andromeda_harness::package_apply::{
-    ApplyReport, Approval, ExecRunner, PACKAGE_PROFILE, PackagePlan, RunStatus, RunnerConfig, Step,
-    apply, undo,
+    ApplyReport, Approval, AptChannel, ExecRunner, FailureReason, PACKAGE_PROFILE, PackagePlan,
+    RunStatus, RunnerConfig, Step, apply, apply_recorded, undo,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -53,9 +53,11 @@ struct Helper {
     present: Mutex<BTreeSet<String>>,
     spawned: Mutex<Vec<SpawnRequest>>,
     apt: Mutex<Vec<AptRequest>>,
+    /// The channel was withdrawn after an integrity failure.
+    withdrawn: AtomicBool,
 }
 
-fn capabilities() -> HelperCapabilities {
+fn capabilities(withdrawn: bool) -> HelperCapabilities {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../andromeda-executor/tests/golden/hello_ok.json"
@@ -65,8 +67,8 @@ fn capabilities() -> HelperCapabilities {
         HelperMessage::HelloOk(ok) => {
             let mut caps = *ok.capabilities.unwrap();
             caps.root_package_manager.mode = PackageManagerMode::On;
-            caps.root_package_manager.available = true;
-            caps.root_package_manager.withdrawn = None;
+            caps.root_package_manager.available = !withdrawn;
+            caps.root_package_manager.withdrawn = withdrawn.then_some(ChannelWithdrawn::Integrity);
             caps
         }
         other => panic!("{other:?}"),
@@ -248,7 +250,7 @@ impl SandboxBackend for Helper {
         "linux-landlock".into()
     }
     fn capabilities(&self) -> Option<HelperCapabilities> {
-        Some(capabilities())
+        Some(capabilities(self.withdrawn.load(Ordering::SeqCst)))
     }
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
         self.spawned.lock().unwrap().push(request.clone());
@@ -661,7 +663,7 @@ async fn an_apply_and_its_undo_run_through_the_exec_service() {
 
     // The undo takes out what the apply installed, through the same service.
     let before = w.helper.spawned.lock().unwrap().len();
-    let undone = undo(&plan, &report, &runner).await;
+    let undone = undo(&report, &runner).await;
     assert!(undone.complete(), "{undone:#?}");
     let present = w.helper.present.lock().unwrap().clone();
     for key in [
@@ -775,4 +777,35 @@ fn check_audit(w: &World, report: &ApplyReport) {
             assert_eq!(record.data["profile"], PACKAGE_PROFILE, "{record:#?}");
         }
     }
+}
+
+/// A channel withdrawn after an integrity failure: the executor refuses the
+/// apt run as unavailable, as it does a closed one, and the runner tells
+/// them apart by the helper's report. The apply fails at its first apt
+/// step instead of deferring it (#225 re-review NOTE), and nothing after it
+/// runs.
+#[tokio::test]
+async fn a_withdrawn_channel_fails_the_apply_through_the_service() {
+    let w = world(&["apt:jq", "npm-g:eslint"]).await;
+    w.helper.withdrawn.store(true, Ordering::SeqCst);
+    let runner = ExecRunner::new(&w.service, runner_config(&w.home));
+    let report = apply_recorded(&plan(&w.home), &runner, AptChannel::Available, |_| Ok(())).await;
+    let failure = report.failure.as_ref().expect("the apply failed");
+    assert_eq!(failure.reason, FailureReason::ChannelUnavailable);
+    assert_eq!(
+        failure.error.as_ref().map(|e| e.code.as_str()),
+        Some("package_channel_withdrawn")
+    );
+    assert_eq!(report.deferred, Vec::<Step>::new());
+    assert_eq!(report.ran.len(), 1, "{report:#?}");
+    assert_eq!(*w.helper.apt.lock().unwrap(), []);
+    // Only the probes ran: nothing reached the network.
+    assert!(
+        w.helper
+            .spawned
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.network == NetworkNeed::None)
+    );
 }
