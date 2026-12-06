@@ -96,6 +96,30 @@ apt 层的缓存随这个值失效，不需要另做周期性的缓存失效。
 **Node 校验和不符**（`fetch-node.sh` 报 checksum mismatch）：不要改校验和让构建通过。运行 `update-pins.sh --node`，需要 gpg 与能访问 keyserver 的网络；
 只有经发布者签名校验的值才会写入。校验失败时，先查 Node 的发布公告与 README 的发布者公钥列表是否有变化，再更新 `node-release-keys.txt`，并在 PR 里写明来源。
 
+## 残余风险
+
+下面两项是已知的、目前接受的风险。改动其中任一处的 PR 要同时更新这里。
+
+**Debian 快照走明文 http，构建时又关掉了 `Acquire::Check-Valid-Until`**（[`apt-sources.sh`](../../images/linux/scripts/apt-sources.sh) 的 `snapshot` 模式）。
+
+- 快照里的 `Release` 早已过了 `Valid-Until`，不关掉这项检查 apt 就拒绝使用快照。代价是 apt 不再能识别过时的元数据。
+- 构建时能篡改网络的攻击者因此可以重放任何一份以前签过名的 `Release`：降级到含已知漏洞的旧包，或者把包集合冻结在某个旧时间点。
+- 签名校验仍然生效，所以攻击者注入不了 Debian 没签过的代码。
+- 计划中的缓解办法（二选一，都未实现）：
+  - 先从快照装 `ca-certificates`，再把快照改成 https；
+  - 或者核对 `InRelease` 的 `Date:` 与 `ARG DEBIAN_SNAPSHOT` 的时间戳一致，不一致就让构建失败。
+- 发布的镜像（`rolling` 模式）不关这项检查，不受影响。
+
+**`lisa-build` 阶段的 `npm ci` 会运行依赖的安装脚本，包括 dev 依赖**（[`Containerfile`](../../images/linux/Containerfile) 的 `lisa-build`）。
+
+- 从源码构建 LISA 需要 dev 依赖和它们的安装脚本。运行阶段 `lisa` 用的是 `npm ci --omit=dev --omit=optional --ignore-scripts`，不运行任何安装脚本。
+- 这是 T11 §4.2.1 接受的风险：依赖由 LISA 的 `package-lock.json` 按 integrity 固定，被攻陷的依赖仍可能在构建容器里执行任意代码。
+- 影响范围：最终镜像只从构建阶段拷 `dist`、`contracts`、`src/web/assets`。安装脚本能改这些产物，但碰不到别的阶段；Containerfile 没有任何 secret 挂载，脚本也拿不到 secret。
+- G-E1 的 `git diff --exit-code HEAD` 能发现对受跟踪源码的改动，发现不了对 `dist` 的改动。
+
+**信任根的变更需要专门审查。** [`node-release-keys.txt`](../../images/linux/scripts/node-release-keys.txt)（Node 发布者公钥指纹）、`apt-sources.sh` 写入的 `Signed-By` keyring 路径，以及 `lisa.lock.toml` 的 commit，决定了哪些上游产物会被信任。
+改动它们的 PR 要在描述里写明来源，并由维护者单独审查，不能随刷新 PR 一起顺带合并。仓库目前没有 CODEOWNERS；以后加上时，这些路径应列入。
+
 ## Rust 依赖审计
 
 `ci.yml` 的 `audit` 作业（T17-1）运行 `cargo deny check bans licenses sources` 与 [`run-audit.sh`](../../tests/ci/run-audit.sh)。
