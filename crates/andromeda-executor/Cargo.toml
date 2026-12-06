@@ -22,7 +22,10 @@ uuid.workspace = true
 landlock = "0.4.8"
 libc = "0.2.189"
 seccompiler = "0.5.0"
-rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "pty", "termios", "thread"] }
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "param", "process", "pty", "termios", "thread"] }
+# The apt launcher's waiter outlives a signal to the run's group and then
+# exits by the run's own signal (T06-18); already in the lock (the CLI).
+signal-hook = "0.4"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }

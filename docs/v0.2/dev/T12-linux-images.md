@@ -680,7 +680,7 @@ Before=andromedad.service
 Type=notify                                  # T06 §4.4.1 第 9 步：VM 形态向 NOTIFY_SOCKET 发 READY=1
 ExecStart=/usr/bin/andromeda-sandbox spawner
 User=root
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETPCAP CAP_FOWNER CAP_FSETID CAP_SETFCAP
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETPCAP CAP_FOWNER CAP_FSETID CAP_SETFCAP CAP_SYS_ADMIN   # SYS_ADMIN：只给 apt 工作进程的挂载命名空间（T06-18，T06 §4.4.3）
 Delegate=yes                                 # cgroup 子树，用于逐进程限额与整组终止（T06 §4.10.1）
 KillMode=control-group                       # 助手停止时它派生的全部进程一并终止
 Restart=on-failure
