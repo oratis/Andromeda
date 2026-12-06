@@ -1281,7 +1281,7 @@ impl AuditLog {
         // (#226 review).
         let mut page = tokio::task::spawn_blocking(move || {
             if q.before_seq.is_some() {
-                scan_newest(&dir, &q, active, limit_offset, max)
+                scan_newest(&dir, &q, active, limit_offset, tail_seq, max)
             } else {
                 scan_segments(&dir, &q, active, limit_offset, max)
             }
@@ -1431,14 +1431,18 @@ fn each_line(
 /// known before reading); older lines are skipped on their sequence alone.
 /// When the bound stops the walk, the cursor is the lowest sequence
 /// considered, so a page that found nothing still continues (#226 review).
+/// `before` is capped just above `tail`, the newest published record: a
+/// cursor past it would put the window above every record, and the walk
+/// would skip the segment as if it were scanned (#226 re-review).
 fn scan_newest(
     dir: &Path,
     q: &AuditQuery,
     active: u64,
     active_end: u64,
+    tail: u64,
     max_scan: u64,
 ) -> Result<AuditPage, AuditError> {
-    let mut before = q.before_seq.unwrap_or(u64::MAX);
+    let mut before = q.before_seq.unwrap_or(u64::MAX).min(tail.saturating_add(1));
     let limit = q.limit.max(1);
     let segments = list_segments(dir)?;
     let mut out: Vec<AuditRecord> = Vec::new();
@@ -1455,22 +1459,9 @@ fn scan_newest(
             u64::MAX
         };
         let budget = max_scan - scanned;
-        // From the tail, `before` is past the newest record: the window
-        // starts at the segment's first record at most `budget` back from
-        // its end, found by counting.
-        let end = if before == u64::MAX {
-            let mut last = None;
-            each_line(path, readable, |seq, _| {
-                last = Some(seq);
-                true
-            })?;
-            match last {
-                Some(l) => l + 1,
-                None => continue,
-            }
-        } else {
-            before
-        };
+        // `before` is at most one past the newest record, so it is where
+        // this segment's records end.
+        let end = before;
         let window = end.saturating_sub(budget).max(*first);
         let mut found: std::collections::VecDeque<AuditRecord> = std::collections::VecDeque::new();
         each_line(path, readable, |seq, line| {
@@ -1519,6 +1510,11 @@ fn scan_newest(
     })
 }
 
+/// Oldest first after `q.after_seq`. Whole segments before the cursor are
+/// skipped; within one, lines up to the cursor are passed over on their
+/// sequence alone, so a filtered follower woken by each batch parses only
+/// what is new (#226 re-review), though it still reads the segment from
+/// its start.
 fn scan_segments(
     dir: &Path,
     q: &AuditQuery,
@@ -1527,9 +1523,11 @@ fn scan_segments(
     max_scan: u64,
 ) -> Result<AuditPage, AuditError> {
     let segments = list_segments(dir)?;
+    let limit = q.limit.max(1);
     let mut records = Vec::new();
     let mut scanned = 0_u64;
     let mut last_seq = q.after_seq;
+    let mut stopped = false;
     for (i, (first, path)) in segments.iter().enumerate() {
         if *first > active {
             break;
@@ -1540,40 +1538,34 @@ fn scan_segments(
         {
             continue;
         }
-        let file = File::open(path).map_err(io(path))?;
         let readable = if *first == active {
             active_end
         } else {
             u64::MAX
         };
-        let mut reader = BufReader::new(file.take(readable));
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line).map_err(io(path))?;
-            if n == 0 || line.last() != Some(&b'\n') {
-                break;
+        each_line(path, readable, |seq, line| {
+            if seq <= q.after_seq {
+                return true;
             }
-            let Ok(record) = serde_json::from_slice::<AuditRecord>(&line[..line.len() - 1]) else {
-                continue;
+            let Ok(record) = serde_json::from_slice::<AuditRecord>(line) else {
+                return true;
             };
-            if record.seq <= q.after_seq {
-                continue;
-            }
             scanned += 1;
             last_seq = record.seq;
             if q.matches(&record) {
                 records.push(record);
             }
-            if records.len() >= q.limit.max(1) || scanned >= max_scan {
-                return Ok(AuditPage {
-                    scan_limit_hit: records.len() < q.limit.max(1),
-                    records,
-                    next_after_seq: Some(last_seq),
-                    next_before_seq: None,
-                    tail_seq: 0,
-                });
-            }
+            stopped = records.len() >= limit || scanned >= max_scan;
+            !stopped
+        })?;
+        if stopped {
+            return Ok(AuditPage {
+                scan_limit_hit: records.len() < limit,
+                records,
+                next_after_seq: Some(last_seq),
+                next_before_seq: None,
+                tail_seq: 0,
+            });
         }
     }
     // The end: a follower continues after the last record read, matching

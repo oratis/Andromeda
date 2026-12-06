@@ -1043,6 +1043,42 @@ async fn newest_first_pages_never_dead_end_at_the_scan_bound() {
     writer.shutdown().unwrap();
 }
 
+/// #226 re-review minor 1: a `before_seq` past the tail pages from the
+/// tail. Uncapped, the scan window sat above every record, nothing counted
+/// against the bound, and the walk passed the segment by as if it had been
+/// scanned: every record was skipped and paging ended at once.
+#[tokio::test]
+async fn a_cursor_past_the_tail_pages_from_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    fill(&audit, 42).await;
+    let tail = audit.tail_seq().await.unwrap();
+    assert_eq!(tail, 42);
+    let mut before = Some(tail + 30);
+    let mut all = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 30, "no progress");
+        all.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=42).rev().collect::<Vec<_>>());
+    writer.shutdown().unwrap();
+}
+
 /// #226 review blocker 2: an ascending page that reaches the end without a
 /// match still continues after the last record read, so a filtered
 /// follower never reads the same unmatched records again.
