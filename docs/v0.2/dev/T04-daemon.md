@@ -194,9 +194,11 @@ change_ttl_seconds = 86400              # 变更类（F04）
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
 **现状（T04-4 第一至第三部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务与关闭；
-第 7 步、第 8 步的其余部分（启动计数、回退、恢复，见下）、第 10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
-在那之前 `daemon.started.data.pending_steps` 列出它们（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务与关闭。
+第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
+它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
+第 8 步的其余部分（启动计数、回退、恢复，见下）、第 10、11、13、14 步随 T08、T05、T04-6、T04-9 接入，
+在那之前 `daemon.started.data.pending_steps` 列出它们（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
   daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
