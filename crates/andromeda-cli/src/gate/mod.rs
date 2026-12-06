@@ -173,19 +173,11 @@ pub(crate) fn denied(code: &str, message: &str) -> String {
     )
 }
 
-/// Keeps a model-facing line short and on one line: control characters and
-/// the Unicode line and paragraph separators become spaces.
+/// Keeps a model-facing line short and on one line: control characters,
+/// line separators and the characters that hide or reorder text become
+/// spaces.
 fn one_line(text: &str, limit: usize) -> String {
-    let flat: String = text
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
+    let flat = crate::output::flatten(text);
     let mut out: String = flat.chars().take(limit).collect();
     if flat.chars().count() > limit {
         out.push('…');
@@ -602,17 +594,9 @@ fn summary(tool: &str, input: &Value) -> String {
     } else {
         format!("{tool}: {detail}")
     };
-    let flat: String = text
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    flat.chars().take(200).collect()
+    // Bidirectional overrides too: an approval's summary must read as the
+    // call it is (#227 review).
+    crate::output::flatten(&text).chars().take(200).collect()
 }
 
 /// Replaces every occurrence of each token in `bytes`.
@@ -816,6 +800,14 @@ mod tests {
         assert_eq!(long.chars().count(), 200);
         assert!(!long.contains('\n'));
         assert_eq!(summary("task", &json!({})), "task");
+        // An approval reads as the call it is: no bidirectional override or
+        // zero-width character survives (#227 review).
+        let turned = summary(
+            "bash",
+            &json!({"command": "mv a \u{202e}gpj.exe \u{2066}b\u{2069}\u{200b}"}),
+        );
+        assert_eq!(turned, "bash: mv a  gpj.exe  b  ");
+        assert!(!one_line("x\u{202e}y\u{061c}", 10).contains(['\u{202e}', '\u{061c}']));
     }
 
     #[test]

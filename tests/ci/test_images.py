@@ -673,7 +673,7 @@ class SbomTests(unittest.TestCase):
 #       on each start: andromedad started (the default with FAKE_DAEMON=present),
 #       #214's refusal (the default with FAKE_DAEMON=absent), that refusal on
 #       the first start only and another failure after it, another failure
-#   FAKE_GENERATION=present  andromedad makes step 8's harness link (#274)
+#   FAKE_GENERATION=absent  andromedad does not make step 8's harness link (before #274)
 #   FAKE_LATE_DAEMON=process|socket  after the first restart, andromedad runs,
 #       or its socket is there
 #   FAKE_PS_SEQUENCE='["lines", ...]'  the n-th `ps` in a container adds the
@@ -757,7 +757,7 @@ if not DAEMON:
     for path in [HOME + "/VERSION", HOME + "/harness", "/run/andromeda/andromedad.sock"]:
         del STAT[path]
 # Step 8's link: only once andromedad activates generations (T04-4, #274).
-GENERATION = DAEMON and env("FAKE_GENERATION", "absent") == "present"
+GENERATION = DAEMON and env("FAKE_GENERATION", "present") == "present"
 if DAEMON and not GENERATION:
     del STAT[HOME + "/harness"]
 HELPER = env("FAKE_HELPER", "present") == "present"
@@ -979,7 +979,7 @@ class ScriptTests(unittest.TestCase):
                         FAKE_LISA_VERSION=lock["lisa"]["version"], ANDROMEDA_TEST_PREFIX="unit",
                         ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="present")
         # The image once every boot step has landed, checked as hard as it will be.
-        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present", "FAKE_GENERATION": "present"}
+        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present"}
 
     def run_script(self, name, *args, **env):
         return subprocess.run([str(IMAGES / name), *args], capture_output=True, text=True,
@@ -987,18 +987,25 @@ class ScriptTests(unittest.TestCase):
 
     def run_waiting(self, *args, **env):
         """test-container-boot.sh as it was while step 5 waited for T06-15:
-        a copy with WAITING_DAEMON=T06-15 restored, beside the original so
-        its libraries resolve, and an image without andromedad by default.
-        The tripwire for a waiting step that has landed stays tested once
-        no real step waits for it."""
+        a copy with WAITING_DAEMON=T06-15 restored, and an image without
+        andromedad by default. The tripwire for a waiting step that has
+        landed stays tested once no real step waits for it."""
+        return self.run_with_waiting({"DAEMON": "T06-15"}, *args, **dict({"FAKE_DAEMON": "absent"}, **env))
+
+    def run_with_waiting(self, entries, *args, **env):
+        """A copy of test-container-boot.sh with `entries` ({step: task})
+        restored in its WAITING_* table, beside the original so its
+        libraries resolve."""
         script = (IMAGES / "test-container-boot.sh").read_text()
-        waiting = re.sub(r"(?m)^WAITING_DAEMON=.*$", "WAITING_DAEMON=T06-15", script, count=1)
+        waiting = script
+        for step, task in entries.items():
+            waiting = re.sub(rf"(?m)^WAITING_{step}=.*$", f"WAITING_{step}={task}", waiting, count=1)
         self.assertNotEqual(waiting, script)
         copy = IMAGES / f".test-container-boot-waiting-{os.getpid()}.sh"
         copy.write_text(waiting)
         copy.chmod(0o755)
         self.addCleanup(copy.unlink, missing_ok=True)
-        merged = dict(self.env, FAKE_DAEMON="absent")
+        merged = dict(self.env)
         merged.update(env)
         return subprocess.run([str(copy), *args], capture_output=True, text=True, env=merged, timeout=120)
 
@@ -1061,8 +1068,8 @@ class ScriptTests(unittest.TestCase):
                                         r"budget_seconds=5$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertNotIn("_PENDING reason=T06-15", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_STATE_LAYOUT_HARNESS_PENDING reason=T04-4:no-generation-step\n", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=STATE_LAYOUT_HARNESS,"
+        self.assertNotIn("STATE_LAYOUT_HARNESS", result.stdout)
+        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending="
                       "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
         calls = self.calls()
         # The socket T04 §4.4 names, checked as a 0666 socket.
@@ -1075,10 +1082,22 @@ class ScriptTests(unittest.TestCase):
         self.forget()
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="absent")
         self.assertEqual(result.returncode, 1, result.stdout)
-        # Step 8 waits for #274; once andromedad makes the harness link the
-        # entry has outlived its step and the run fails.
+        # Step 8 has landed (#274): an image without the harness link fails.
         self.forget()
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_GENERATION="present")
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_GENERATION="absent")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("/var/lib/andromeda/harness is missing", result.stderr)
+
+    def test_the_generation_entry_cannot_outlive_step_8(self):
+        # While WAITING_GENERATION waited for #274 the link was pending; once
+        # andromedad made it, the entry had outlived its step and the run
+        # failed. Kept on a copy with the entry restored.
+        waiting = {"GENERATION": "T04-4"}
+        result = self.run_with_waiting(waiting, "andromeda:cli-amd64", FAKE_GENERATION="absent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_STATE_LAYOUT_HARNESS_PENDING reason=T04-4:no-generation-step\n", result.stdout)
+        self.forget()
+        result = self.run_with_waiting(waiting, "andromeda:cli-amd64")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("/var/lib/andromeda/harness exists, yet WAITING_GENERATION is set (T04-4)", result.stderr)
 
