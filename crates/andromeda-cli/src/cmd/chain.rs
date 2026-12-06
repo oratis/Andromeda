@@ -10,12 +10,23 @@
 //!   sha256 of the line before it without the `\n` (`chain_broken`). Time
 //!   going back and kinds this CLI does not know are counted as warnings.
 //! - The first record chains to the header's `anchor_prev`; seq 1 to 64
-//!   zeros. A start past seq 1 is `anchored` (pruned before it): what came
-//!   before is the anchor's word, which an export cannot show.
-//! - The export: a header of version 1 that says the chain is verifiable
-//!   (no `kinds` filter), an end line whose `records`, `last_seq`,
-//!   `last_hash` and `sha256` (of every line before it) agree with what was
-//!   read, and nothing after it.
+//!   zeros (and a header that says otherwise is `header_mismatch`). A
+//!   start past seq 1 is `anchored`: what came before is an anchor's word.
+//!   F06 §3.5: a later `audit.pruned` record must confirm it (its
+//!   `data.through_seq` the seq before the start, its `data.last_hash` the
+//!   first record's `prev`). Online, over the whole log, a start nobody
+//!   confirms is `anchor_unconfirmed`, `--to-seq` stopping before the
+//!   confirmation included. A file is any range of the log: its start is
+//!   reported, confirmed or not, and is not a failure there.
+//! - The export: a header of version 1, an end line whose `records`,
+//!   `last_seq`, `last_hash` and `sha256` (of every line before it) agree
+//!   with what was read, and nothing after it. A header that says the
+//!   chain is not verifiable means a selection (`kinds`, `not_verifiable`)
+//!   or, without `kinds`, a run across a quarantine (T03 §4.4.3), whose
+//!   sequence skips: the checks run up to that skip and stop there
+//!   (`quarantine_crossed`, with both sides' seqs for `--to-seq` and
+//!   `--from-seq`). A check that did not run is `None`, never passed or
+//!   failed; records are counted all the same.
 //! - `audit export` uses the same reader for completeness alone
 //!   ([`Verifier::exported`]).
 
@@ -55,13 +66,22 @@ pub(crate) struct Warning {
     pub(crate) count: u64,
 }
 
-/// The F06 §3.5 checks.
+/// The F06 §3.5 checks; `None`: not run (or not over the whole export).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Checks {
-    pub(crate) seq_continuous: bool,
-    pub(crate) chain_intact: bool,
+    pub(crate) seq_continuous: Option<bool>,
+    pub(crate) chain_intact: Option<bool>,
     /// `None`: not checked (a file, or nothing read).
     pub(crate) tail_matches_daemon: Option<bool>,
+}
+
+/// Where an export across a quarantine skips (T03 §4.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Crossing {
+    /// The last record before the skip.
+    pub(crate) after_seq: u64,
+    /// The first record after it.
+    pub(crate) resume_seq: u64,
 }
 
 /// What `audit verify --json` prints (F06 §3.5; `segments` is the direct
@@ -74,6 +94,10 @@ pub(crate) struct Report {
     pub(crate) last_seq: Option<u64>,
     pub(crate) last_hash: Option<String>,
     pub(crate) anchored: bool,
+    /// The `audit.pruned` record that confirms an anchored start.
+    pub(crate) anchor_confirmed_by: Option<u64>,
+    /// The quarantine an export crosses, when its skip was seen.
+    pub(crate) quarantine: Option<Crossing>,
     pub(crate) checks: Checks,
     pub(crate) problems: Vec<Problem>,
     /// Problems found beyond the ones listed.
@@ -112,12 +136,30 @@ struct Failed {
     chain: bool,
 }
 
+/// Why the chain checks do not cover the whole export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// They do.
+    Whole,
+    /// A header that did not parse, or a selection (`kinds`): none run.
+    None,
+    /// A run across a quarantine: they run up to the skip.
+    UntilQuarantine,
+}
+
 /// Reads an export line by line.
 pub(crate) struct Verifier {
     /// The line number of the last line fed.
     line: u64,
-    /// Chain checks are on: a verifiable export with a header that parsed.
+    /// Chain checks are on now.
     chain: bool,
+    coverage: Coverage,
+    /// An anchored start must be confirmed (online, the whole log).
+    confirm: bool,
+    /// The through seq and hash an `audit.pruned` record must give.
+    anchor: Option<(u64, String)>,
+    confirmed_by: Option<u64>,
+    quarantine: Option<Crossing>,
     start: Start,
     header: Option<Value>,
     expected_seq: Option<u64>,
@@ -131,7 +173,6 @@ pub(crate) struct Verifier {
     records: u64,
     first_seq: Option<u64>,
     last_ts: Option<DateTime<Utc>>,
-    anchored: bool,
     ended: bool,
     problems: Vec<Problem>,
     more_problems: u64,
@@ -143,10 +184,16 @@ pub(crate) struct Verifier {
 impl Verifier {
     /// A verifier for a whole export, or (`start_after = Some(N)`) one that
     /// starts with record `N - 1`, which only gives the chain its start.
-    pub(crate) fn new(start_after: Option<u64>) -> Self {
+    /// `confirm`: an anchored start needs its `audit.pruned` record.
+    pub(crate) fn new(start_after: Option<u64>, confirm: bool) -> Self {
         Self {
             line: 0,
             chain: true,
+            coverage: Coverage::Whole,
+            confirm,
+            anchor: None,
+            confirmed_by: None,
+            quarantine: None,
             start: start_after
                 .filter(|start| *start > 1)
                 .map_or(Start::First, Start::After),
@@ -159,13 +206,21 @@ impl Verifier {
             records: 0,
             first_seq: None,
             last_ts: None,
-            anchored: false,
             ended: false,
             problems: Vec::new(),
             more_problems: 0,
             failed: Failed::default(),
             ts_regressions: 0,
             unknown_kinds: 0,
+        }
+    }
+
+    /// Keeps a problem found at the end, within the cap.
+    fn keep(&mut self, problem: Problem) {
+        if self.problems.len() < KEPT_PROBLEMS {
+            self.problems.push(problem);
+        } else {
+            self.more_problems += 1;
         }
     }
 
@@ -243,13 +298,24 @@ impl Verifier {
                 let actual = other.map(|header| header["v"].to_string());
                 self.mismatch(ChainProblem::BadHeader, None, Some("1".to_owned()), actual);
                 self.chain = false;
+                self.coverage = Coverage::None;
                 self.header = Some(Value::Null);
                 return;
             }
         };
         if header["chain_verifiable"] != true {
-            self.problem(ChainProblem::NotVerifiable, None);
-            self.chain = false;
+            let selection = header["filters"]["kinds"]
+                .as_array()
+                .is_some_and(|kinds| !kinds.is_empty());
+            if selection {
+                self.problem(ChainProblem::NotVerifiable, None);
+                self.chain = false;
+                self.coverage = Coverage::None;
+            } else {
+                // Without `kinds`, only a quarantine on the way makes an
+                // export unverifiable (#272): checked up to its skip.
+                self.coverage = Coverage::UntilQuarantine;
+            }
         }
         self.expected_seq = header["first_seq"].as_u64();
         self.expected_prev = header["anchor_prev"].as_str().map(str::to_owned);
@@ -264,6 +330,10 @@ impl Verifier {
         let seq = record.as_ref().map(|record| record.seq);
         self.last_line = Some((seq, hash.clone()));
         if !self.chain {
+            // Not checked, but counted.
+            if let Some(record) = &record {
+                self.count(record);
+            }
             return;
         }
         let Some(record) = record else {
@@ -288,16 +358,44 @@ impl Verifier {
         self.check(&record, hash);
     }
 
+    /// Counts a record, and sees whether it confirms the anchor.
+    fn count(&mut self, record: &AuditRecord) {
+        self.first_seq.get_or_insert(record.seq);
+        self.records += 1;
+        if let Some((through, hash)) = &self.anchor
+            && self.confirmed_by.is_none()
+            && record.kind == "audit.pruned"
+            && record.data["through_seq"].as_u64() == Some(*through)
+            && record.data["last_hash"].as_str() == Some(hash.as_str())
+        {
+            self.confirmed_by = Some(record.seq);
+        }
+    }
+
     fn check(&mut self, record: &AuditRecord, hash: String) {
         let first = self.first_seq.is_none();
         if first {
-            self.first_seq = Some(record.seq);
             // Seq 1 chains to 64 zeros, whatever the header says; a start
-            // past it chains to a pruning anchor the export cannot show.
+            // past it chains to an anchor, which a later `audit.pruned`
+            // record confirms (F06 §3.5).
             if record.seq == 1 {
+                if self.start == Start::First
+                    && self
+                        .expected_prev
+                        .as_deref()
+                        .is_some_and(|anchor| anchor != GENESIS_HASH)
+                {
+                    let actual = self.expected_prev.clone();
+                    self.mismatch(
+                        ChainProblem::HeaderMismatch,
+                        Some(1),
+                        Some(GENESIS_HASH.to_owned()),
+                        actual,
+                    );
+                }
                 self.expected_prev = Some(GENESIS_HASH.to_owned());
-            } else {
-                self.anchored = self.start == Start::First;
+            } else if self.start == Start::First {
+                self.anchor = Some((record.seq - 1, record.prev.clone()));
             }
             if self.start == Start::First && self.expected_seq.is_some_and(|seq| seq != record.seq)
             {
@@ -312,6 +410,16 @@ impl Verifier {
             self.expected_seq = Some(record.seq);
         }
         let expected_seq = self.expected_seq.unwrap_or(record.seq);
+        if self.coverage == Coverage::UntilQuarantine && record.seq > expected_seq {
+            // The skip a quarantine leaves: the checks end here.
+            self.quarantine = Some(Crossing {
+                after_seq: expected_seq - 1,
+                resume_seq: record.seq,
+            });
+            self.chain = false;
+            self.count(record);
+            return;
+        }
         if record.seq < expected_seq {
             self.mismatch(
                 ChainProblem::SeqDuplicate,
@@ -345,7 +453,7 @@ impl Verifier {
         self.last_ts = Some(record.ts);
         self.expected_prev = Some(hash);
         self.expected_seq = Some(record.seq + 1);
-        self.records += 1;
+        self.count(record);
     }
 
     fn end(&mut self, end: &Value) {
@@ -381,6 +489,33 @@ impl Verifier {
             self.line += 1;
             self.problem(ChainProblem::Incomplete, None);
         }
+        if self.coverage == Coverage::UntilQuarantine {
+            let (expected, actual) = self.quarantine.map_or((None, None), |crossing| {
+                (
+                    Some(crossing.after_seq.to_string()),
+                    Some(crossing.resume_seq.to_string()),
+                )
+            });
+            let seq = self.quarantine.map(|crossing| crossing.resume_seq);
+            self.keep(Problem {
+                code: ChainProblem::QuarantineCrossed,
+                seq,
+                line: None,
+                expected,
+                actual,
+            });
+        }
+        if self.confirm
+            && let (Some((through, hash)), None) = (self.anchor.clone(), self.confirmed_by)
+        {
+            self.keep(Problem {
+                code: ChainProblem::AnchorUnconfirmed,
+                seq: self.first_seq,
+                line: None,
+                expected: Some(format!("audit.pruned through_seq {through}")),
+                actual: Some(hash),
+            });
+        }
         let mut warnings = Vec::new();
         if self.ts_regressions > 0 {
             warnings.push(Warning {
@@ -395,16 +530,28 @@ impl Verifier {
             });
         }
         let last = self.last_line.filter(|_| self.records > 0);
+        // A check that found a failure says so; one that did not run over
+        // the whole export is not a pass.
+        let whole = self.coverage == Coverage::Whole;
+        let outcome = |failed: bool| {
+            if failed {
+                Some(false)
+            } else {
+                whole.then_some(true)
+            }
+        };
         Report {
             ok: self.problems.is_empty(),
             records: self.records,
             first_seq: self.first_seq,
             last_seq: last.as_ref().and_then(|(seq, _)| *seq),
             last_hash: last.map(|(_, hash)| hash),
-            anchored: self.anchored,
+            anchored: self.anchor.is_some(),
+            anchor_confirmed_by: self.confirmed_by,
+            quarantine: self.quarantine,
             checks: Checks {
-                seq_continuous: self.chain && !self.failed.seq,
-                chain_intact: self.chain && !self.failed.chain,
+                seq_continuous: outcome(self.failed.seq),
+                chain_intact: outcome(self.failed.chain),
                 tail_matches_daemon: None,
             },
             problems: self.problems,
@@ -496,12 +643,59 @@ mod tests {
         lines
     }
 
+    /// The end line computed again, after the header or records changed.
+    fn reseal(mut lines: Vec<String>) -> Vec<String> {
+        lines.pop();
+        let mut sha = Sha256::new();
+        for line in &lines {
+            sha.update(line.as_bytes());
+            sha.update(b"\n");
+        }
+        let last = lines[1..].last().map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            (record["seq"].clone(), previous_line_hash(line.as_bytes()))
+        });
+        let end = json!({"export_end": {"records": lines.len() - 1,
+            "last_seq": last.as_ref().map(|(seq, _)| seq.clone()),
+            "last_hash": last.map(|(_, hash)| hash),
+            "sha256": hex::encode(&sha.finalize())}});
+        lines.push(end.to_string());
+        lines
+    }
+
+    /// Online: an anchored start needs its `audit.pruned` record.
     fn verify(lines: &[String], start_after: Option<u64>) -> Report {
-        let mut verifier = Verifier::new(start_after);
+        check(lines, start_after, true)
+    }
+
+    fn check(lines: &[String], start_after: Option<u64>, confirm: bool) -> Report {
+        let mut verifier = Verifier::new(start_after, confirm);
         for line in lines {
             verifier.line(line.as_bytes());
         }
         verifier.finish()
+    }
+
+    /// Records `first..first + count` chained from `anchor`, plus a last
+    /// `audit.pruned` record with `data`.
+    fn with_pruned(first: u64, count: u64, anchor: &str, data: &Value) -> Vec<String> {
+        let mut prev = anchor.to_owned();
+        let mut records = Vec::new();
+        for seq in first..first + count {
+            let line = stored(seq, &prev, "daemon.started", "2026-12-03T15:00:00Z");
+            prev = previous_line_hash(line.as_bytes());
+            records.push(line);
+        }
+        let mut pruned: Value = serde_json::from_str(&stored(
+            first + count,
+            &prev,
+            "audit.pruned",
+            "2026-12-03T15:00:00Z",
+        ))
+        .unwrap();
+        pruned["data"] = data.clone();
+        records.push(pruned.to_string());
+        seal(first, anchor, records)
     }
 
     fn codes(report: &Report) -> Vec<ChainProblem> {
@@ -515,17 +709,79 @@ mod tests {
         assert_eq!(report.records, 5);
         assert_eq!((report.first_seq, report.last_seq), (Some(1), Some(5)));
         assert!(!report.anchored);
-        assert!(report.checks.seq_continuous && report.checks.chain_intact);
+        assert_eq!(report.checks.seq_continuous, Some(true));
+        assert_eq!(report.checks.chain_intact, Some(true));
         assert_eq!(report.warnings, []);
     }
 
-    /// A start after pruning chains to the anchor and says so.
+    /// F06 §3.5: a start after pruning is confirmed by a later
+    /// `audit.pruned` record naming the seq before it and the first
+    /// record's `prev`.
     #[test]
-    fn a_pruned_start_is_anchored() {
-        let report = verify(&export(1001, 3, &"a".repeat(64)), None);
+    fn a_pruned_start_is_confirmed_by_its_audit_pruned_record() {
+        let anchor = "a".repeat(64);
+        let lines = with_pruned(
+            1001,
+            3,
+            &anchor,
+            &json!({"through_seq": 1000, "last_hash": anchor}),
+        );
+        let report = verify(&lines, None);
         assert!(report.ok, "{report:?}");
         assert!(report.anchored);
+        assert_eq!(report.anchor_confirmed_by, Some(1004));
         assert_eq!(report.first_seq, Some(1001));
+    }
+
+    /// Adversarial (#281 review): the head of the log deleted and the
+    /// export re-sealed from the cut. Online it is `anchor_unconfirmed`,
+    /// as is an `audit.pruned` record for another seq or hash; a file is
+    /// any range, so there the start is reported unconfirmed, not failed.
+    #[test]
+    fn a_cut_head_is_not_a_pruning_anchor() {
+        let lines = export(1, 6, GENESIS_HASH);
+        let mut records: Vec<String> = lines[1..lines.len() - 1].to_vec();
+        let cut: Vec<String> = records.drain(3..).collect();
+        let first: Value = serde_json::from_str(&cut[0]).unwrap();
+        let anchor = first["prev"].as_str().unwrap().to_owned();
+        let resealed = seal(4, &anchor, cut);
+        let report = verify(&resealed, None);
+        assert_eq!(codes(&report), [ChainProblem::AnchorUnconfirmed]);
+        assert!(!report.ok);
+        assert_eq!(report.problems[0].seq, Some(4));
+        // The chain itself is whole: only its start is unconfirmed.
+        assert_eq!(report.checks.chain_intact, Some(true));
+
+        let file = check(&resealed, None, false);
+        assert!(file.ok, "{file:?}");
+        assert!(file.anchored);
+        assert_eq!(file.anchor_confirmed_by, None);
+
+        for data in [
+            json!({"through_seq": 999, "last_hash": "a".repeat(64)}),
+            json!({"through_seq": 1000, "last_hash": "b".repeat(64)}),
+            json!({}),
+        ] {
+            let lines = with_pruned(1001, 2, &"a".repeat(64), &data);
+            assert_eq!(
+                codes(&verify(&lines, None)),
+                [ChainProblem::AnchorUnconfirmed],
+                "{data}"
+            );
+        }
+    }
+
+    /// Seq 1 chains to 64 zeros: a header that says another anchor is a
+    /// mismatch.
+    #[test]
+    fn a_header_anchor_for_seq_one_must_be_zeros() {
+        let mut lines = export(1, 2, GENESIS_HASH);
+        lines[0] = lines[0].replace(GENESIS_HASH, &"d".repeat(64));
+        let report = verify(&lines, None);
+        assert!(
+            codes(&report).contains(&ChainProblem::HeaderMismatch),
+            "{report:?}"
+        );
     }
 
     /// Seq 1 must chain to 64 zeros, even when the header agrees with a
@@ -536,7 +792,7 @@ mod tests {
         // `validate` refuses seq 1 with another prev: a parse error, so
         // the chain is not intact either way.
         assert!(!report.ok);
-        assert!(!report.checks.chain_intact);
+        assert_eq!(report.checks.chain_intact, Some(false));
     }
 
     /// One byte changed in a record: its successor's `prev` no longer
@@ -561,8 +817,8 @@ mod tests {
         );
         assert_eq!(report.problems[0].seq, Some(3));
         assert_eq!(report.problems[0].line, Some(4));
-        assert!(!report.checks.chain_intact);
-        assert!(report.checks.seq_continuous);
+        assert_eq!(report.checks.chain_intact, Some(false));
+        assert_eq!(report.checks.seq_continuous, Some(true));
     }
 
     /// An edit that is re-sealed (end line recomputed) still breaks the
@@ -588,7 +844,8 @@ mod tests {
             codes(&report),
             [ChainProblem::SeqGap, ChainProblem::ChainBroken]
         );
-        assert!(!report.checks.seq_continuous && !report.checks.chain_intact);
+        assert_eq!(report.checks.seq_continuous, Some(false));
+        assert_eq!(report.checks.chain_intact, Some(false));
     }
 
     /// A record repeated is a duplicate.
@@ -626,8 +883,8 @@ mod tests {
         let mut lines = export(1, 2, GENESIS_HASH);
         lines[0] = lines[0].replace("\"chain_verifiable\":true", "\"chain_verifiable\":false");
         let report = verify(&lines, None);
-        assert!(codes(&report).contains(&ChainProblem::NotVerifiable));
-        assert!(!report.checks.chain_intact);
+        // Without `kinds`, an unverifiable header is a quarantine crossing.
+        assert!(codes(&report).contains(&ChainProblem::QuarantineCrossed));
 
         let lines = vec![stored(
             1,
@@ -668,6 +925,115 @@ mod tests {
         assert_eq!(report.records, 3);
         assert_eq!((report.first_seq, report.last_seq), (Some(3), Some(5)));
         assert!(!report.anchored);
+    }
+
+    /// A selection (`kinds`) is counted, its checks not run: neither
+    /// passed nor failed.
+    #[test]
+    fn a_selection_is_counted_not_checked() {
+        let mut lines = export(1, 3, GENESIS_HASH);
+        lines[0] = lines[0]
+            .replace("\"chain_verifiable\":true", "\"chain_verifiable\":false")
+            .replace("\"filters\":{}", "\"filters\":{\"kinds\":[\"daemon.*\"]}");
+        let lines = reseal(lines);
+        let report = check(&lines, None, false);
+        assert_eq!(codes(&report), [ChainProblem::NotVerifiable]);
+        assert_eq!(report.records, 3);
+        assert_eq!((report.first_seq, report.last_seq), (Some(1), Some(3)));
+        assert_eq!(report.checks.seq_continuous, None);
+        assert_eq!(report.checks.chain_intact, None);
+        // `audit export --kind` to a file: whole, and its records counted.
+        let mut verifier = Verifier::new(None, false);
+        for line in &lines {
+            verifier.line(line.as_bytes());
+        }
+        assert_eq!(verifier.exported().map(|report| report.records), Ok(3));
+    }
+
+    /// #281 review, coordinator's decision: an export across a quarantine
+    /// (unverifiable without `kinds`) is checked up to its skip; past it
+    /// nothing is shown as passed or failed; records are counted; the skip
+    /// is reported for `--to-seq` and `--from-seq`.
+    #[test]
+    fn a_quarantine_crossing_is_checked_up_to_its_skip() {
+        let before = export(1, 3, GENESIS_HASH);
+        let mut records: Vec<String> = before[1..before.len() - 1].to_vec();
+        // After the quarantine the log resumes at 10, on a new chain.
+        let after = export(10, 2, &"e".repeat(64));
+        records.extend(after[1..after.len() - 1].iter().cloned());
+        let mut lines = seal(1, GENESIS_HASH, records);
+        lines[0] = lines[0].replace("\"chain_verifiable\":true", "\"chain_verifiable\":false");
+        let lines = reseal(lines);
+        let report = verify(&lines, None);
+        assert_eq!(codes(&report), [ChainProblem::QuarantineCrossed]);
+        assert_eq!(
+            report.quarantine,
+            Some(Crossing {
+                after_seq: 3,
+                resume_seq: 10
+            })
+        );
+        assert_eq!(report.records, 5);
+        assert_eq!(report.last_seq, Some(11));
+        assert_eq!(report.checks.seq_continuous, None);
+        assert_eq!(report.checks.chain_intact, None);
+
+        // A break before the skip is still a failure.
+        let mut broken = lines.clone();
+        broken[2] = broken[2].replace("record 2", "record X");
+        let report = verify(&reseal(broken), None);
+        assert_eq!(report.checks.chain_intact, Some(false));
+    }
+
+    /// Adversarial (00 §8): what else an export can get wrong.
+    #[test]
+    fn altered_exports_fail() {
+        let lines = export(1, 4, GENESIS_HASH);
+        // Two records swapped, re-sealed.
+        let mut records: Vec<String> = lines[1..lines.len() - 1].to_vec();
+        records.swap(1, 2);
+        let report = verify(&seal(1, GENESIS_HASH, records), None);
+        assert!(
+            codes(&report).contains(&ChainProblem::SeqDuplicate),
+            "{report:?}"
+        );
+        assert!(codes(&report).contains(&ChainProblem::ChainBroken));
+        // The header twice.
+        let mut twice = lines.clone();
+        twice.insert(1, lines[0].clone());
+        assert!(codes(&verify(&twice, None)).contains(&ChainProblem::ParseError));
+        // The end line wrong in one field at a time.
+        for (field, value) in [
+            ("records", json!(3)),
+            ("last_seq", json!(3)),
+            ("last_hash", json!("f".repeat(64))),
+        ] {
+            let mut end: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+            end["export_end"][field] = value;
+            let mut altered = lines.clone();
+            *altered.last_mut().unwrap() = end.to_string();
+            assert_eq!(
+                codes(&verify(&altered, None)),
+                [ChainProblem::EndMismatch],
+                "{field}"
+            );
+        }
+        // Converted to CRLF: every line hashes differently.
+        let crlf: Vec<String> = lines.iter().map(|line| format!("{line}\r")).collect();
+        let report = verify(&crlf, None);
+        assert!(!report.ok);
+        assert_eq!(report.checks.chain_intact, Some(false));
+        // A line that is not UTF-8.
+        let mut verifier = Verifier::new(None, true);
+        verifier.line(lines[0].as_bytes());
+        verifier.line(b"{\"seq\": 1, \xff}");
+        assert!(
+            verifier
+                .finish()
+                .problems
+                .iter()
+                .any(|problem| problem.code == ChainProblem::ParseError)
+        );
     }
 
     /// Time going back and unknown kinds are warnings, not failures.

@@ -203,13 +203,27 @@ fn chain(first: u64, count: u64, anchor: &str) -> Vec<String> {
 }
 
 /// The export of `records` as andromedad writes it: header, the lines,
-/// the end line.
+/// the end line. Not verifiable: a selection (`kinds`).
 fn sealed(records: &[String], verifiable: bool) -> Vec<u8> {
+    let filters = if verifiable {
+        json!({})
+    } else {
+        json!({"kinds": ["call.*"]})
+    };
+    sealed_with(records, verifiable, &filters)
+}
+
+/// The export of a run across a quarantine: not verifiable, no `kinds`.
+fn sealed_across(records: &[String]) -> Vec<u8> {
+    sealed_with(records, false, &json!({"kinds": []}))
+}
+
+fn sealed_with(records: &[String], verifiable: bool, filters: &Value) -> Vec<u8> {
     let first: Option<Value> = records
         .first()
         .map(|line| serde_json::from_str(line).unwrap());
     let header = json!({"export": {"v": 1, "generated_at": "2026-12-03T15:30:00Z",
-        "filters": {}, "first_seq": first.as_ref().map(|r| r["seq"].clone()),
+        "filters": filters, "first_seq": first.as_ref().map(|r| r["seq"].clone()),
         "anchor_prev": first.as_ref().map(|r| r["prev"].clone()),
         "chain_verifiable": verifiable}});
     let mut out = format!("{header}\n").into_bytes();
@@ -469,6 +483,18 @@ fn verify_file_needs_no_daemon() {
         assert_eq!(output.status.code(), Some(1), "{missing}");
         assert!(text(&output.stderr).contains("could not read the export"));
     }
+    // A line over 8 MiB is refused, not read whole.
+    let mut long = text(&sealed(&records, true))
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    long.push('\n');
+    long.push_str(&"x".repeat(9 << 20));
+    std::fs::write(&path, long).unwrap();
+    let output = andromeda(&server.path, &["audit", "verify", "--file", file]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("longer than 8 MiB"));
     let output = andromeda(
         &server.path,
         &["audit", "verify", "--file", file, "--from-seq", "2"],
@@ -573,13 +599,160 @@ fn a_failed_export_leaves_no_file() {
     }
 }
 
+/// A CSV export as andromedad writes it (#272): the rows, then the
+/// `export_end` row whose `sha256` is that of every byte before it.
+fn csv_export(rows: &[u8]) -> Vec<u8> {
+    let sha = andromeda_core::encoding::hex::encode(&Sha256::digest(rows));
+    let end = json!({"records": 1, "last_seq": 1, "last_hash": "ab", "sha256": sha})
+        .to_string()
+        .replace('"', "\"\"");
+    let mut out = rows.to_vec();
+    out.extend_from_slice(
+        format!(",2026-12-03T15:30:00.000Z,export_end,,,,,,,\"{end}\"\r\n").as_bytes(),
+    );
+    out
+}
+
+const CSV_ROWS: &[u8] =
+    b"seq,ts,kind,principal,session,call,change,generation,summary,data_json\r\n\
+    1,2026-12-03T15:21:07.104Z,call.authorized,harness,,,,,\"'=cmd\nsecond line\",{}\r\n";
+
+/// #281 review: a CSV export must end with its `export_end` row, and the
+/// row's `sha256` must be that of what came before; otherwise nothing is
+/// left under the name. A file export is published whole, and no partial
+/// file stays beside it.
+#[test]
+fn a_csv_export_is_checked_by_its_end_row() {
+    let whole = csv_export(CSV_ROWS);
+    let mut altered = whole.clone();
+    altered[CSV_ROWS.len() - 5] = b'X';
+    for (bytes, says) in [
+        (
+            CSV_ROWS.to_vec(),
+            Some("the export ends before its end line"),
+        ),
+        (
+            whole[..whole.len() - 2].to_vec(),
+            Some("the export ends before its end line"),
+        ),
+        (altered, Some("the end line does not match what was read")),
+        (whole.clone(), None),
+    ] {
+        let server = serve(Daemon::new(Export::Whole(bytes.clone())));
+        let path = server.dir.path().join("audit.csv");
+        let output = andromeda(
+            &server.path,
+            &["audit", "export", path.to_str().unwrap(), "--format", "csv"],
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(server.dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".partial-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        if let Some(says) = says {
+            assert_eq!(output.status.code(), Some(1), "{says}");
+            assert!(
+                text(&output.stderr).contains(says),
+                "{}",
+                text(&output.stderr)
+            );
+            assert!(!path.exists());
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+}
+
+/// `audit export --kind` to a file: a selection, noted as such, whose
+/// records are still counted (#281 review minor 1).
+#[test]
+fn a_selection_export_counts_its_records() {
+    let records = chain(1, 3, GENESIS_HASH);
+    let server = serve(Daemon::new(Export::Whole(sealed(&records, false))));
+    let path = server.dir.path().join("calls.ndjson");
+    let file = path.to_str().unwrap();
+    let output = andromeda(&server.path, &["audit", "export", file, "--kind", "call.*"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        format!("Exported 3 records (seq 1 → 3) to {file}.\n")
+    );
+    assert!(text(&output.stderr).contains("selection"));
+}
+
+/// The coordinator's decision on #281: an export across a quarantine is
+/// its own finding, its checks past the skip are not run (not passed, not
+/// failed), its records are counted, and the report says how to verify
+/// each side.
+#[test]
+fn a_run_across_a_quarantine_says_how_to_verify_each_side() {
+    let mut records = chain(1, 3, GENESIS_HASH);
+    let after = chain(10, 2, &"e".repeat(64));
+    records.extend(after.iter().cloned());
+    let tail = previous_line_hash(records[4].as_bytes());
+    let server = serve(
+        Daemon::new(Export::Whole(sealed_across(&records)))
+            .get("GET /v2/audit?after_seq=11&limit=1", empty_page())
+            .get("GET /v2/health", health(11, &tail)),
+    );
+    let output = andromeda(&server.path, &["audit", "verify"]);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    for expected in [
+        "Audit chain: 5 records (seq 1 → 11)\n",
+        "  – sequence not checked   – hash chain not checked   ✔ tail matches andromedad\n",
+        "the export crosses a quarantine",
+        "`andromeda audit verify --to-seq 3` and `andromeda audit verify --from-seq 11`",
+    ] {
+        assert!(stdout.contains(expected), "{expected}\n{stdout}");
+    }
+    assert!(!stdout.contains("--kind"), "{stdout}");
+    assert!(!stdout.contains("passed"), "{stdout}");
+    let output = andromeda(&server.path, &["--json", "audit", "verify"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"]["seq_continuous"], Value::Null);
+    assert_eq!(report["checks"]["chain_intact"], Value::Null);
+    assert_eq!(
+        report["quarantine"],
+        json!({"after_seq": 3, "resume_seq": 10})
+    );
+    assert_eq!(report["records"], 5);
+}
+
+/// A log that keeps growing through three looks: its tail is not
+/// compared, which is not a mismatch. A range without records checks
+/// nothing and says so.
+#[test]
+fn a_moving_tail_and_an_empty_range_are_not_verdicts() {
+    let records = chain(1, 3, GENESIS_HASH);
+    let server = serve(
+        Daemon::new(Export::Whole(sealed(&records, true)))
+            .get("GET /v2/audit?after_seq=3&limit=1", empty_page())
+            .get("GET /v2/health", health(9, &"f".repeat(64))),
+    );
+    let output = andromeda(&server.path, &["audit", "verify"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("– tail not compared"));
+    assert!(text(&output.stderr).contains("kept growing"));
+
+    let server = serve(Daemon::new(Export::Whole(sealed(&[], true))));
+    let output = andromeda(&server.path, &["audit", "verify", "--from-seq", "50"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).ends_with("nothing was checked: the range holds no records\n"));
+    assert!(!text(&output.stdout).contains("passed"));
+}
+
 /// `-`: the export on stdout as sent, CSV copied as it comes; `--kind`
 /// goes into the body and is noted as a selection. Never onto a terminal.
 #[test]
 fn export_to_stdout_but_not_to_a_terminal() {
-    let csv = b"seq,ts,kind,principal,session,call,change,generation,summary,data_json\r\n\
-                1,2026-12-03T15:21:07.104Z,call.authorized,harness,,,,,'=cmd,{}\r\n"
-        .to_vec();
+    let csv = csv_export(CSV_ROWS);
     let server = serve(Daemon::new(Export::Whole(csv.clone())));
     let output = andromeda(
         &server.path,

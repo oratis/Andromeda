@@ -302,11 +302,13 @@ pub(crate) enum AuditMsg {
         first_seq: Option<u64>,
         last_seq: Option<u64>,
         anchored: bool,
+        /// The `audit.pruned` record that confirms the anchor.
+        confirmed_by: Option<u64>,
     },
-    /// The F06 §3.5 checks; `tail` is `None` when not compared.
+    /// The F06 §3.5 checks; `None` when not run (over the whole export).
     VerifyChecks {
-        seq_continuous: bool,
-        chain_intact: bool,
+        seq_continuous: Option<bool>,
+        chain_intact: Option<bool>,
         tail: Option<bool>,
     },
     /// One problem; hashes already shortened by the caller.
@@ -327,6 +329,15 @@ pub(crate) enum AuditMsg {
     VerifyTail { seq: u64, hash: String },
     /// The chain verified.
     VerifyPassed,
+    /// No problem, but no record either: nothing was checked.
+    VerifyNothing,
+    /// An export across a quarantine: how to verify each side.
+    QuarantineHint {
+        after_seq: Option<u64>,
+        resume_seq: Option<u64>,
+    },
+    /// andromedad's tail kept moving: not compared.
+    TailMoving,
     /// The exit-8 error: the chain did not verify.
     VerifyFailed { problems: u64 },
     /// andromedad's health has no audit tail: not compared.
@@ -382,6 +393,12 @@ pub(crate) enum ChainProblem {
     TrailingData,
     /// The chain's end is not andromedad's tail (online only).
     TailMismatch,
+    /// A start past seq 1 that no `audit.pruned` record confirms (online,
+    /// the whole log; F06 §3.5).
+    AnchorUnconfirmed,
+    /// The export crosses a quarantine: its sequence skips, and the chain
+    /// past the skip is not checked.
+    QuarantineCrossed,
 }
 
 impl ChainProblem {
@@ -399,7 +416,7 @@ impl ChainProblem {
     }
 
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::BadHeader,
         Self::NotVerifiable,
         Self::HeaderMismatch,
@@ -411,6 +428,8 @@ impl ChainProblem {
         Self::EndMismatch,
         Self::TrailingData,
         Self::TailMismatch,
+        Self::AnchorUnconfirmed,
+        Self::QuarantineCrossed,
     ];
 }
 
@@ -980,6 +999,9 @@ mod tests {
                 AuditMsg::UnknownKinds { .. } => "Audit::UnknownKinds",
                 AuditMsg::VerifyTail { .. } => "Audit::VerifyTail",
                 AuditMsg::VerifyPassed => "Audit::VerifyPassed",
+                AuditMsg::VerifyNothing => "Audit::VerifyNothing",
+                AuditMsg::QuarantineHint { .. } => "Audit::QuarantineHint",
+                AuditMsg::TailMoving => "Audit::TailMoving",
                 AuditMsg::VerifyFailed { .. } => "Audit::VerifyFailed",
                 AuditMsg::TailUnknown => "Audit::TailUnknown",
                 AuditMsg::FromAfterTo => "Audit::FromAfterTo",
@@ -1130,7 +1152,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 106] = [
+    const VARIANTS: [&str; 109] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1223,6 +1245,9 @@ mod tests {
         "Audit::UnknownKinds",
         "Audit::VerifyTail",
         "Audit::VerifyPassed",
+        "Audit::VerifyNothing",
+        "Audit::QuarantineHint",
+        "Audit::TailMoving",
         "Audit::VerifyFailed",
         "Audit::TailUnknown",
         "Audit::FromAfterTo",
@@ -1493,33 +1518,48 @@ mod tests {
                     first_seq: Some(1),
                     last_seq: Some(48_239),
                     anchored: false,
+                    confirmed_by: None,
                 },
                 AuditMsg::VerifyRecords {
                     records: 3,
                     first_seq: Some(1001),
                     last_seq: Some(1003),
                     anchored: true,
+                    confirmed_by: Some(1002),
+                },
+                AuditMsg::VerifyRecords {
+                    records: 3,
+                    first_seq: Some(1001),
+                    last_seq: Some(1003),
+                    anchored: true,
+                    confirmed_by: None,
                 },
                 AuditMsg::VerifyRecords {
                     records: 0,
                     first_seq: None,
                     last_seq: None,
                     anchored: false,
+                    confirmed_by: None,
                 },
                 AuditMsg::VerifyChecks {
-                    seq_continuous: true,
-                    chain_intact: true,
+                    seq_continuous: Some(true),
+                    chain_intact: Some(true),
                     tail: Some(true),
                 },
                 AuditMsg::VerifyChecks {
-                    seq_continuous: false,
-                    chain_intact: false,
+                    seq_continuous: Some(false),
+                    chain_intact: Some(false),
                     tail: None,
                 },
                 AuditMsg::VerifyChecks {
-                    seq_continuous: true,
-                    chain_intact: true,
+                    seq_continuous: Some(true),
+                    chain_intact: Some(true),
                     tail: Some(false),
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: None,
+                    chain_intact: None,
+                    tail: None,
                 },
                 AuditMsg::VerifyProblem {
                     problem: ChainProblem::Incomplete,
@@ -1536,6 +1576,16 @@ mod tests {
                     hash: "4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a".into(),
                 },
                 AuditMsg::VerifyPassed,
+                AuditMsg::VerifyNothing,
+                AuditMsg::QuarantineHint {
+                    after_seq: Some(40_000),
+                    resume_seq: Some(40_100),
+                },
+                AuditMsg::QuarantineHint {
+                    after_seq: None,
+                    resume_seq: None,
+                },
+                AuditMsg::TailMoving,
                 AuditMsg::VerifyFailed { problems: 1 },
                 AuditMsg::TailUnknown,
                 AuditMsg::FromAfterTo,

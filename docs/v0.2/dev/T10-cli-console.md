@@ -496,27 +496,55 @@ $ andromeda audit verify
   比上面示例多了日期（审计跨天，§4.4 第 5 条），比 §4.4 的 `HH:MM UTC` 多了秒。每个字段先过 `sanitize_line`，摘要里的转义序列显示为 `\x1b`。
 - `--json`：`query` 与不跟随的 `tail` 原样输出响应体；`tail -f` 输出 NDJSON，每行一条记录。
 - **`audit verify`**（T10-14，F06 §3.5 的在线与文件两种模式；直接模式是 `rescue audit-verify`，属于 T10-17）：
-  在线时对 `POST /v2/audit/export` 发 `{"format":"ndjson"}`（不带 `kinds`），按收到的原始字节逐行校验，内存里只留上一行的哈希。
-  每条记录要能解析为 `AuditRecord` v1，序号接续，`prev` 等于上一行（不含 `\n`）的 sha256；seq 1 必须接 64 个 `0`，起点大于 1 时 `anchored` 为真（清理锚点之前的内容导出里看不到）。
-  时间倒退、本版本不认识的事件类型只计为警告。导出本身也要完整：首行是版本 1 且 `chain_verifiable` 为真，末行的 `records`、`last_seq`、`last_hash`、`sha256` 与读到的一致，末行之后没有内容。
-  读完后核对链尾：`GET /v2/audit?after_seq=<last_seq>&limit=1` 有下一条时，它必须是 `last_seq + 1` 且 `prev` 等于 `last_hash`；没有时 `GET /v2/health` 的 `audit.tail_seq`、`tail_hash` 必须等于它们。
-  其间又写了新记录（健康检查的链尾更靠后）时重查下一条，最多 3 次。健康检查没有给链尾时提示并不核对（`tail_matches_daemon: null`）。导出本身有问题时不核对链尾。
-  `--from-seq N` 发 `from_seq: N-1`，第 N-1 条只提供起点哈希，不计数、不查它自己的 `prev`；N-1 不在（被清理或隔离）时按导出自己的起点校验。`--from-seq` 大于 `--to-seq` 是用法错误，不发请求。
-  `--file` 读磁盘上的导出（必须是普通文件；以非阻塞方式打开，FIFO 被拒），不发任何请求，不核对链尾。
-  人读输出照上面的示例，另外逐条列出问题（最多 100 条，其余计数）和警告，最后给出链尾的 `seq` 与完整哈希，提醒存到机器之外（F06 §3.5 的缓解办法）。
-  有问题时退出码 8，stderr 说明问题数。导出中途断开（分块不完整、连接中断）是错误而不是结论：照 `ClientError` 退出（通常 1），不输出“通过”。
-  `--json` 输出 F06 §3.5 的形状：`ok`、`records`、`first_seq`、`last_seq`、`anchored`、`checks`、`problems[{code, seq, line, expected, actual}]`、`warnings[{code, count}]`。
-  与 F06 不同或补充之处：没有 `segments`（导出看不到分段，只有直接模式才有）；多了 `last_hash` 与 `more_problems`；
-  问题码在 F06 的 `parse_error`、`seq_duplicate`、`seq_gap`、`chain_broken`、`tail_mismatch` 之外多了导出本身的 `bad_header`、`not_verifiable`、`header_mismatch`、`incomplete`、`end_mismatch`、`trailing_data`。
+  - **读取**：在线时对 `POST /v2/audit/export` 发 `{"format":"ndjson"}`（不带 `kinds`），按收到的原始字节逐行校验，内存里只留上一行的哈希。
+  - **每条记录**：要能解析为 `AuditRecord` v1，序号接续，`prev` 等于上一行（不含 `\n`）的 sha256。时间倒退、本版本不认识的事件类型只计为警告。
+  - **起点**：
+    - seq 1 必须接 64 个 `0`，首行给的 `anchor_prev` 不是 64 个 `0` 时报 `header_mismatch`。
+    - 起点大于 1 时 `anchored` 为真。按 F06 §3.5，其后的链上必须有一条 `audit.pruned`：`data.through_seq` 等于起点减一，`data.last_hash` 等于第一条记录的 `prev`。确认它的那条记录的序号记在 `anchor_confirmed_by`。
+    - 在线校验整份日志时，找不到这条记录就报 `anchor_unconfirmed`（`--to-seq` 在它之前就停下时也一样）。删掉日志开头再重新封装的导出因此不能通过。
+    - `--file` 的导出可以是任意一段，起点照实说明（确认与否），不算失败。
+  - **导出本身**：首行是版本 1，末行的 `records`、`last_seq`、`last_hash`、`sha256` 与读到的一致，末行之后没有内容。
+  - **`chain_verifiable` 为假**（协调者的决定，2026-12-06）：
+    - 带 `kinds`：是部分记录（`not_verifiable`），不做链检查；
+    - 不带 `kinds`：只可能是范围跨越了隔离（#272）。这时检查做到序号跳过的地方为止，记 `quarantine_crossed`，`quarantine` 里给出两侧的序号，并提示用 `--to-seq <after_seq>` 与 `--from-seq <resume_seq + 1>` 分别校验两侧。
+    - 两种情况下，没有覆盖整份导出的检查都显示为“没检查”（`null`、“–”），既不算通过也不算失败（跳号之前发现的问题照样报 ✘），记录照常计数。
+    - 首行列出隔离恢复点、让客户端跨过跳号，是 v0.2 之后的后续项（T03 §9 第 7 条）。
+  - **链尾**：读完后核对。`GET /v2/audit?after_seq=<last_seq>&limit=1` 有下一条时，它必须是 `last_seq + 1` 且 `prev` 等于 `last_hash`；没有时，`GET /v2/health` 的 `audit.tail_seq`、`tail_hash` 必须等于它们。
+    - 其间又写了新记录（健康检查的链尾更靠后）时重查下一条，最多 3 次；3 次后链尾仍在移动，就提示并不核对，而不是报不一致。
+    - 健康检查没有给链尾时同样不核对（`tail_matches_daemon: null`）。导出本身有问题时不核对链尾。
+  - **`--from-seq N`**：发 `from_seq: N-1`，第 N-1 条只提供起点哈希，不计数，不查它自己的 `prev`。N-1 不在（被清理或隔离）时，按导出自己的起点校验。`--from-seq` 大于 `--to-seq` 是用法错误，不发请求。
+  - **`--file`**：读磁盘上的导出（必须是普通文件；以非阻塞方式打开，FIFO 被拒；单行超过 8 MiB 时报错），不发任何请求，不核对链尾。
+  - **人读输出**：照上面的示例，另外逐条列出问题（最多 100 条，其余计数）和警告，最后给出链尾的 `seq` 与完整哈希，提醒存到机器之外（F06 §3.5 的缓解办法）。范围里一条记录也没有时，说明什么都没检查，不说“通过”。
+  - **退出码**：有问题时退出码 8，stderr 说明问题数。导出中途断开（分块不完整、连接中断）是错误而不是结论：照 `ClientError` 退出（通常 1），不输出“通过”。
+  - **`--json`**：输出 F06 §3.5 的形状：`ok`、`records`、`first_seq`、`last_seq`、`anchored`、`checks`、`problems[{code, seq, line, expected, actual}]`、`warnings[{code, count}]`。与 F06 不同或补充之处：
+    - 没有 `segments`：导出看不到分段，只有直接模式才有；
+    - 多了 `last_hash`、`more_problems`、`anchor_confirmed_by`、`quarantine`；
+    - `checks` 的前两项没跑时为 `null`；
+    - 问题码在 F06 的 `parse_error`、`seq_duplicate`、`seq_gap`、`chain_broken`、`tail_mismatch`、`anchor_unconfirmed` 之外，多了导出本身的 `bad_header`、`not_verifiable`、`quarantine_crossed`、`header_mismatch`、`incomplete`、`end_mismatch`、`trailing_data`。
 - **`audit export <PATH|->`**（T10-14，F06 §3.6）：请求体为 `{"format", "kinds", "since", "until"}`（`--since`、`--until` 的写法同 `query`）。写到 `-`（stdout）或一个新文件。
-  新文件以 0600 新建，已存在时退出码 2，并且不发请求（不为一次失败的导出留下 `audit.exported`）。数据按到达顺序写出，不在内存里攒整份；写完 `fsync`。
-  NDJSON 必须以末行结束，末行要与收到的内容一致；CSV 要求分块完整。任何失败（中断、缺末行、末行不符、守护进程拒绝、写盘失败）都删掉已写的部分文件并说明，所以留下的文件都是完整的。
-  stdout 是终端时拒绝写出（退出码 2）：记录里是 harness 与模型的原话，JSON 只转义 C0 控制字符，C1 与双向控制字符照原样输出，CSV 什么都不转义。写到 `-` 时 stdout 只有导出内容，其余提示在 stderr。
-  带 `--kind` 时提示这只是部分记录，无法校验链。写到文件时 stdout 给出条数与序号范围（CSV 给字节数）；`--json` 给 `{path, format, bytes, records, first_seq, last_seq, last_hash}`。
-- 测试：`chain.rs` 的单元测试覆盖完整的链、清理后的起点、seq 1 不接 64 个 `0`、改动一条（包括重新封装末行后仍然断链）、删掉一条、重复一条、缺末行、末行之后还有内容、部分记录导出、不是导出的文件、
-  不能解析的行、`--from-seq` 的起点、时钟回拨与新事件类型只计为警告、问题数上限。`tests/audit_verify.rs` 用分块发送导出的模拟 `andromedad` 跑真实二进制：在线校验与链尾核对、改动后退出 8 并点名、
-  链尾与守护进程不符（健康检查的哈希不同，或下一条接不上）、`--from-seq`/`--to-seq` 的请求体、导出断开不算通过、`--file` 不发请求、
-  导出文件 0600 且逐字节一致、已存在的文件不覆盖也不发请求、四种失败都不留文件、写到 stdout 与拒绝写到终端（伪终端）。
+  - **写入**：
+    - 目标已存在时退出码 2，并且不发请求，不为一次失败的导出留下 `audit.exported`。
+    - 数据先按到达顺序写进同目录的 `.<名字>.partial-<pid>`：以 0600、`O_EXCL` 新建，不在内存里攒整份，写完 `fsync`。
+    - 校验通过后用 `link(2)` 以原名发布（`link` 从不替换已有文件），删掉临时名，再 `fsync` 所在目录。
+    - 所以中断、崩溃或被杀时，原名下不会出现不完整的文件：最多留下带 `.partial-` 的临时文件。任何报出的失败（中断、缺末行、末行不符、守护进程拒绝、写盘失败）都会删掉临时文件并说明。
+  - **完整性**：NDJSON 必须以末行结束，末行要与收到的内容一致。CSV 必须以 `export_end` 行结束，该行 `data_json` 里的 `sha256` 必须等于此前全部字节的 sha256；分块完整但缺这一行，同样算不完整。
+  - **不写到终端**：stdout 是终端时拒绝写出（退出码 2）：记录里是 harness 与模型的原话，JSON 只转义 C0 控制字符，C1 与双向控制字符照原样输出，CSV 什么都不转义。写到 `-` 时 stdout 只有导出内容，其余提示在 stderr。
+  - **输出**：带 `--kind` 时提示这只是部分记录，无法校验链，记录照常计数。写到文件时 stdout 给出条数与序号范围（CSV 给字节数）；`--json` 给 `{path, format, bytes, records, first_seq, last_seq, last_hash}`。
+- **测试**：
+  - `chain.rs` 的单元测试：
+    - 基本情况：完整的链、经 `audit.pruned` 确认的清理起点；
+    - 对抗性：
+      - 删掉开头再重新封装（在线报 `anchor_unconfirmed`，文件只说明），`audit.pruned` 的序号或哈希不对，seq 1 的首行锚点不是 64 个 `0`；
+      - 改动一条（包括重新封装末行后仍然断链）、删掉一条、重复一条、两条调换、首行重复；
+      - 末行的 `records`、`last_seq`、`last_hash` 分别错一项，缺末行，末行之后还有内容；
+      - 转成 CRLF、非 UTF-8 的行、不能解析的行，不是导出的文件；
+    - `chain_verifiable` 为假：部分记录计数但不检查；跨越隔离时只检查到跳号处，跳号前的断链仍报失败；
+    - 其他：`--from-seq` 的起点，时钟回拨与新事件类型只计为警告，问题数上限。
+  - `tests/audit_verify.rs` 用分块发送导出的模拟 `andromedad` 跑真实二进制：
+    - 校验：在线校验与链尾核对，改动后退出 8 并点名，链尾与守护进程不符（健康检查的哈希不同，或下一条接不上），链尾一直在移动时不核对，`--from-seq`/`--to-seq` 的请求体，空范围说明什么都没检查；
+    - 失败与跨越：导出断开不算通过，跨越隔离的导出（单独的提示、两项检查显示为没检查、分别校验的命令）；
+    - `--file`：不发请求，FIFO、超过 8 MiB 的行被拒；
+    - 导出：文件 0600 且逐字节一致，已存在的文件不覆盖也不发请求，四种失败都不留文件；CSV 缺 `export_end` 行、行被截断、`sha256` 不符时都不发布，也不留临时文件；`--kind` 导出到文件时仍计条数；写到 stdout 与拒绝写到终端（伪终端）。
 - 尚未：`andromedad` 的路由还没有接上 `/v2/audit` 与 `/v2/audit/export`（#268，叠在 #226、#272 上），对真守护进程今天得到 404（退出 7）。`doctor --footprint` 是 T10-14 的另一部分，另提。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`

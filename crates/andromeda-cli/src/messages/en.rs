@@ -747,11 +747,17 @@ fn audit_check(message: &AuditMsg) -> String {
             first_seq,
             last_seq,
             anchored,
+            confirmed_by,
         } => {
-            let anchor = if *anchored {
-                ", starting after a pruning anchor"
-            } else {
-                ""
+            let before = first_seq.map_or(0, |seq| seq.saturating_sub(1));
+            let anchor = match (anchored, confirmed_by) {
+                (false, _) => String::new(),
+                (true, Some(by)) => format!(
+                    ", starting after seq {before} (pruned; confirmed by audit.pruned at seq {by})"
+                ),
+                (true, None) => format!(
+                    ", starting after seq {before}, which no audit.pruned record here confirms"
+                ),
             };
             format!(
                 "Audit chain: {}{}{anchor}",
@@ -768,11 +774,15 @@ fn audit_check(message: &AuditMsg) -> String {
                 Some(matches) => format!("{} tail matches andromedad", mark(*matches)),
                 None => "– tail not compared".to_owned(),
             };
-            format!(
-                "  {} sequence continuous   {} hash chain intact   {tail}",
-                mark(*seq_continuous),
-                mark(*chain_intact)
-            )
+            let seq = match seq_continuous {
+                Some(continuous) => format!("{} sequence continuous", mark(*continuous)),
+                None => "– sequence not checked".to_owned(),
+            };
+            let chain = match chain_intact {
+                Some(intact) => format!("{} hash chain intact", mark(*intact)),
+                None => "– hash chain not checked".to_owned(),
+            };
+            format!("  {seq}   {chain}   {tail}")
         }
         AuditMsg::VerifyProblem {
             problem,
@@ -809,6 +819,22 @@ fn audit_check(message: &AuditMsg) -> String {
              they are still on the chain."
         ),
         AuditMsg::VerifyPassed => "passed".to_owned(),
+        AuditMsg::VerifyNothing => "nothing was checked: the range holds no records".to_owned(),
+        AuditMsg::QuarantineHint {
+            after_seq: Some(after),
+            resume_seq: Some(resume),
+        } => format!(
+            "The log skips from seq {after} to seq {resume} at a quarantine. Verify each side on \
+             its own: `andromeda audit verify --to-seq {after}` and `andromeda audit verify \
+             --from-seq {}`.",
+            resume + 1
+        ),
+        AuditMsg::QuarantineHint { .. } => "The export crosses a quarantine. Verify each side \
+                                            on its own with --to-seq and --from-seq."
+            .to_owned(),
+        AuditMsg::TailMoving => "andromedad's log kept growing while the tail was compared, so \
+                                 it was not compared"
+            .to_owned(),
         AuditMsg::VerifyFailed { problems: 1 } => {
             "the audit chain did not verify: 1 problem".to_owned()
         }
@@ -875,6 +901,13 @@ fn chain_problem(problem: ChainProblem) -> &'static str {
         ChainProblem::EndMismatch => "the end line does not match what was read",
         ChainProblem::TrailingData => "lines follow the end line",
         ChainProblem::TailMismatch => "the chain does not end where andromedad's log does",
+        ChainProblem::AnchorUnconfirmed => {
+            "the chain starts after pruned records, but no audit.pruned record confirms the anchor"
+        }
+        ChainProblem::QuarantineCrossed => {
+            "the export crosses a quarantine: the sequence skips there, and the chain past it was \
+             not checked"
+        }
     }
 }
 

@@ -157,17 +157,23 @@
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
 [Audit::VerifyRecords] 审计链：48,239 条（seq 1 → 48239）
-[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点是清理锚点
+[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点在 seq 1000 之后（已清理；seq 1002 的 audit.pruned 确认了锚点）
+[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点在 seq 1000 之后，这里没有 audit.pruned 记录确认它
 [Audit::VerifyRecords] 审计链：没有记录
 [Audit::VerifyChecks]   ✔ 序号连续   ✔ 哈希链完整   ✔ 链尾与守护进程一致
 [Audit::VerifyChecks]   ✘ 序号连续   ✘ 哈希链完整   – 未核对链尾
 [Audit::VerifyChecks]   ✔ 序号连续   ✔ 哈希链完整   ✘ 链尾与守护进程一致
+[Audit::VerifyChecks]   – 未检查序号   – 未检查哈希链   – 未核对链尾
 [Audit::VerifyProblem]   ✘ 导出在末行之前就结束了
 [Audit::VerifyMore]   ……另有 12 个未列出
 [Audit::TimeWentBack]   ! 2 条记录的时间早于前一条（时钟被回拨）
 [Audit::UnknownKinds]   ! 1 条记录的事件类型本版本不认识（较新版本写入）
 [Audit::VerifyTail] 链尾：seq 48239，哈希 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a。把两者存到这台机器之外，之后可以核对它们仍在链上。
 [Audit::VerifyPassed] 通过
+[Audit::VerifyNothing] 什么都没有检查：这个范围里没有记录
+[Audit::QuarantineHint] 日志在一次隔离处从 seq 40000 跳到 seq 40100。请分别校验两侧：`andromeda audit verify --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。
+[Audit::QuarantineHint] 导出跨越了一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧。
+[Audit::TailMoving] 核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾
 [Audit::VerifyFailed] 审计链未通过校验：1 个问题
 [Audit::TailUnknown] andromedad 没有给出审计链尾，未核对链尾
 [Audit::FromAfterTo] --from-seq 在 --to-seq 之后
@@ -192,6 +198,8 @@
 [Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：末行与读到的内容不符；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
 [Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：末行之后还有内容；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
 [Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链的末端与 andromedad 的日志末端不一致；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链从已清理的记录之后开始，但没有 audit.pruned 记录确认这个锚点；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出跨越了一次隔离：序号在那里跳过，之后的链没有检查；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

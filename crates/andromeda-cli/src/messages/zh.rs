@@ -635,11 +635,19 @@ fn audit_check(message: &AuditMsg) -> String {
             first_seq,
             last_seq,
             anchored,
+            confirmed_by,
         } => {
-            let anchor = if *anchored {
-                "，起点是清理锚点"
-            } else {
-                ""
+            let before = first_seq.map_or(0, |seq| seq.saturating_sub(1));
+            let anchor = match (anchored, confirmed_by) {
+                (false, _) => String::new(),
+                (true, Some(by)) => {
+                    format!(
+                        "，起点在 seq {before} 之后（已清理；seq {by} 的 audit.pruned 确认了锚点）"
+                    )
+                }
+                (true, None) => {
+                    format!("，起点在 seq {before} 之后，这里没有 audit.pruned 记录确认它")
+                }
             };
             format!(
                 "审计链：{} 条{}{anchor}",
@@ -656,11 +664,15 @@ fn audit_check(message: &AuditMsg) -> String {
                 Some(matches) => format!("{} 链尾与守护进程一致", mark(*matches)),
                 None => "– 未核对链尾".to_owned(),
             };
-            format!(
-                "  {} 序号连续   {} 哈希链完整   {tail}",
-                mark(*seq_continuous),
-                mark(*chain_intact)
-            )
+            let seq = match seq_continuous {
+                Some(continuous) => format!("{} 序号连续", mark(*continuous)),
+                None => "– 未检查序号".to_owned(),
+            };
+            let chain = match chain_intact {
+                Some(intact) => format!("{} 哈希链完整", mark(*intact)),
+                None => "– 未检查哈希链".to_owned(),
+            };
+            format!("  {seq}   {chain}   {tail}")
         }
         AuditMsg::VerifyProblem {
             problem,
@@ -696,6 +708,20 @@ fn audit_check(message: &AuditMsg) -> String {
             "链尾：seq {seq}，哈希 {hash}。把两者存到这台机器之外，之后可以核对它们仍在链上。"
         ),
         AuditMsg::VerifyPassed => "通过".to_owned(),
+        AuditMsg::VerifyNothing => "什么都没有检查：这个范围里没有记录".to_owned(),
+        AuditMsg::QuarantineHint {
+            after_seq: Some(after),
+            resume_seq: Some(resume),
+        } => format!(
+            "日志在一次隔离处从 seq {after} 跳到 seq {resume}。请分别校验两侧：`andromeda audit verify --to-seq {after}` 与 `andromeda audit verify --from-seq {}`。",
+            resume + 1
+        ),
+        AuditMsg::QuarantineHint { .. } => {
+            "导出跨越了一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧。".to_owned()
+        }
+        AuditMsg::TailMoving => {
+            "核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾".to_owned()
+        }
         AuditMsg::VerifyFailed { problems } => {
             format!("审计链未通过校验：{} 个问题", grouped(*problems))
         }
@@ -752,6 +778,10 @@ fn chain_problem(problem: ChainProblem) -> &'static str {
         ChainProblem::EndMismatch => "末行与读到的内容不符",
         ChainProblem::TrailingData => "末行之后还有内容",
         ChainProblem::TailMismatch => "链的末端与 andromedad 的日志末端不一致",
+        ChainProblem::AnchorUnconfirmed => {
+            "链从已清理的记录之后开始，但没有 audit.pruned 记录确认这个锚点"
+        }
+        ChainProblem::QuarantineCrossed => "导出跨越了一次隔离：序号在那里跳过，之后的链没有检查",
     }
 }
 
