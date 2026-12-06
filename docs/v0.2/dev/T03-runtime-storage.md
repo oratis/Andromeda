@@ -934,6 +934,10 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
   `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
   并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
 
+**现状（`andromedad` 接线，Track C，[`audit_api.rs`](../../../crates/andromeda-daemon/src/audit_api.rs)）**：两条路由已挂上端点表的两行，分别把调用者的主体与原始查询串、请求体交给上面的
+`audit_wire::query` 与 `audit_export::export`，按 `WireError` 的状态码、错误码、说明与 `details` 回答。导出按块流式输出，某块出错就在那里结束响应体（没有末行，客户端知道导出不完整）。
+查询把 `Booted.session_service.as_ref()` 交给 `audit_wire::query`；会话服务接入启动序列之前它为 `None`，此时只有 harness 被拒（503 `storage_unavailable`，无法核对它的会话归属），operator、host 与 viewer 照常得到应答。导出不需要会话服务。
+
 ### 4.9 关键流程
 
 #### 4.9.1 启动（T04 第 4、6、9 步）

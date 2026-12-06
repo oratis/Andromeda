@@ -116,6 +116,10 @@ pub struct Booted {
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
+    /// The session service (T03-7), for the harness's audit scope. `None`
+    /// until boot builds it: `GET /v2/audit` then refuses only the harness
+    /// (503 `storage_unavailable`); the other callers query as usual.
+    pub session_service: Option<andromeda_runtime::sessions::SessionService>,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -242,6 +246,7 @@ async fn boot_locked(
         models: Arc::new(models),
         started_at: now,
         stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
+        session_service: None,
         exec: None,
         _lock: lock,
     })
@@ -900,6 +905,10 @@ impl Booted {
             models: Arc::clone(&self.models),
             audit: self.audit.clone(),
         };
+        let audit = crate::audit_api::AuditState {
+            audit: self.audit.clone(),
+            sessions: self.session_service.clone(),
+        };
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
@@ -921,6 +930,10 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
+                    (_, "/v2/audit/export") => {
+                        axum::routing::post(crate::audit_api::export).with_state(audit.clone())
+                    }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
