@@ -83,7 +83,7 @@ jobs:
           persist-credentials: false   # the job holds packages: write; the token stays out of .git/config
       - name: Create the buildx builder
         run: |
-          mkdir -p out/reports out/digest
+          mkdir -p out/reports out/digest out/sbom
           docker buildx create --use --name andromeda --driver docker-container
           docker buildx inspect --bootstrap        # records the BuildKit version in the log
       - name: Log in to ghcr.io (push and schedule)
@@ -122,9 +122,20 @@ jobs:
         run: tests/images/test-setuid.sh "$IMAGE" | tee out/reports/setuid.txt
       - name: Secret scan
         run: tests/images/test-secrets.sh "$IMAGE" | tee out/reports/secrets.txt
-      # Not yet here (T17 §4.8.2 lists them): the G-E2 LISA-side conformance
-      # run needs integrations/lisa/conformance/run.mjs and tests/policy-mapping.toml
-      # (T17-10); test-sbom.sh comes with T12-6 and T17-12.
+      - name: Install syft (pinned version, checksum verified)
+        run: tests/ci/install-syft.sh "$RUNNER_TEMP/syft"
+      - name: SBOM (SPDX JSON, T12 §4.13)
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          "$RUNNER_TEMP/syft/syft" scan "docker:$IMAGE" --quiet \
+            --output "spdx-json=out/sbom/andromeda-$PROFILE-$ARCH.spdx.json"
+      - name: SBOM content and licence notices
+        run: |
+          tests/images/test-sbom.sh "$IMAGE" "out/sbom/andromeda-$PROFILE-$ARCH.spdx.json" \
+            | tee out/reports/sbom.txt
+      # Not yet here (T17 §4.8.2 lists it): the G-E2 LISA-side conformance run
+      # needs integrations/lisa/conformance/run.mjs and tests/policy-mapping.toml (T17-10).
       - name: Container boot (pending until the image has andromeda-init, T04-7)
         run: |
           status=0
@@ -158,6 +169,7 @@ jobs:
           name: evidence-${{ matrix.profile }}-${{ matrix.arch }}
           path: |
             out/reports/
+            out/sbom/
             out/digest/*.buildx.json
           if-no-files-found: warn
 
@@ -202,4 +214,6 @@ jobs:
       # Signing is pending open question Q9 (docs/v0.2/dev/README.md): whether
       # cosign keyless signing, with its public transparency log, is acceptable
       # (T17 §4.10). Until it is decided the tag is published unsigned and this
-      # job requests no id-token.
+      # job requests no id-token. Attaching each architecture's SBOM to its
+      # digest (cosign attest --type spdxjson, with the SPDX file from the
+      # container job's evidence artifact) belongs here too and waits for Q9 as well.
