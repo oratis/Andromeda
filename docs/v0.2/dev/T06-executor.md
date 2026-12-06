@@ -829,7 +829,15 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 
 助手依次：① 冻结该账户的新派生；② 对每个存活进程 `cgroup.kill` 或按组 KILL；③ 派生一个 `kind = "killall"` 的启动器，降权到该账户后执行 `kill(-1, SIGKILL)`（杀掉该 UID 能发信号的全部进程，覆盖调过 `setsid` 的逃逸者），重复 3 次、间隔 50 ms；④ 扫描 `/proc`，把同 UID 的剩余进程数作为 `remaining`，2 秒内不为 0 则再来一轮。`andromedad` 给正在流式输出的执行写 `exit.reason = "stopped"`；`POST /v2/resume` 时发 `unblock`。T04 停掉 LISA 之后对 `harness` 做同样的 `kill_all`，清掉 LISA 的钩子与 MCP 子进程。
 
-实现（T06-8）：第 ③ 步的“降权后执行 `kill(-1, SIGKILL)`”是一个独立的子命令 `andromeda-sandbox killall <uid> <gid>`：它与启动器共用身份切换与复核代码（拒绝 UID 或 GID 为 0），之后三次、间隔 50 ms 发出 `kill(-1, SIGKILL)`（经 rustix 的 `kill_process_group(1)`，即 `kill(-1)`：该身份能发信号的全部进程，调用者自己除外）。第 ④ 步按 `/proc/*/status` 的真实 UID 计数，僵尸进程不计。助手启动第 4 步的清场用同一个子命令，对 `tool` 与 `harness` 各执行至多三轮。`kill_all_ok.swept_pids` 是清扫开始时该账户的存活进程数（含被管进程）。还在启动中（尚未有 PID）的条目同样计入 `killed_spawns` 并被标记：尚未启动启动器的不再启动，以 `spawn_failed`（`step = "killed"`）结束；已启动的在监管开始时立即处理排队的 KILL。测试（需要 root）：助手启动前以 `tool` 身份起的进程被启动清场杀死；`kill_all{block_new: true}` 之后被管进程以 `KILL` 结束（含 `setsid` 的后代）、`remaining = 0`，新的派生被 H4 以 `blocked` 拒绝，`unblock` 之后恢复。CI 为这些测试建专用的系统账户 `andromeda-test-harness`、`andromeda-test-tool`，因为清场会杀死这两个账户的全部进程。
+实现（T06-8）：第 ③ 步的“降权后执行 `kill(-1, SIGKILL)`”是一个独立的子命令 `andromeda-sandbox killall <uid> <gid>`：它与启动器共用身份切换与复核代码（拒绝 UID 或 GID 为 0），之后三次、间隔 50 ms 发出 `kill(-1, SIGKILL)`（经 rustix 的 `kill_process_group(1)`，即 `kill(-1)`：该身份能发信号的全部进程，调用者自己除外）。第 ④ 步按 `/proc/*/status` 的真实 UID 计数，僵尸进程不计。
+
+- **启动中的派生（#145 review）。** 每个条目带一个 kill 标志（`watch`），`kill_all` 在登记表锁内把匹配的条目都标记上，不经 control 通道（那里可能排满标准输入，`send().await` 会堵住 `kill_all`）。监管在三处看这个标志：启动启动器之前（不再启动，`spawn_failed`，`step = "killed"`）；等待状态 FIFO 期间，此时启动器仍以 root 运行在 `execve` 之前，按 UID 扫描 `/proc` 看不到它，于是直接杀掉启动器（它还没被 reap，PID 不会被复用），同样以 `step = "killed"` 结束，目标程序不会运行；`execve` 之后，在负责 reap 的同一个任务里按 cgroup 或进程组 KILL。`kill_all` 随后等到每个被标记的条目都以 `exit` 或 `spawn_failed` 结束（至多 10 秒），然后才扫描。
+- **清扫不依赖 `/proc` 的可见性。** 每个账户至少无条件执行一次 `killall`，再看 `/proc`；仍有存活进程时，助手以 root 补一刀：`pidfd_open` → 复核 `/proc/<pid>/status` 的真实 UID → `pidfd_send_signal(SIGKILL)`。`killall` 进程以目标身份运行，可能被目标先杀掉；pidfd 钉住了进程，复核之前 PID 被复用会过不了 UID 检查，复核之后被复用则 pidfd 指向的已不是它，信号落空。`/proc` 读不出（目录不可读、某个进程的 `status` 读不出、或以 `hidepid` 挂载而助手在第 7 步后没有 `CAP_SYS_PTRACE`）时，`swept_pids` 与 `remaining` 为 `null`（未知），不是 0。
+- 助手启动第 4 步的清场用同一个子命令与回退，对 `tool` 与 `harness` 各至多三轮，并记录清扫前发现的进程（数量与 PID）和剩下的进程；`/proc` 看不到时记下原因，`killall` 照样执行。`kill_all_ok.swept_pids` 是清扫开始时（等待被标记条目结束之后）该账户的存活进程数。
+
+测试：单元测试 `kill_all_reaches_a_launcher_that_has_not_reported` 用一个持有状态 FIFO 写端、永不回报的替身启动器，确定性地覆盖“标志已设”与“等待中被设置”两种情形：`read_status` 立即以 `killed` 结束（旧实现要等 10 秒超时），`launch_failed` 杀掉并 reap 替身。需要 root 的测试：助手启动前以 `tool` 身份起的进程被启动清场杀死；`kill_all{block_new: true}` 之后被管进程以 `KILL` 结束（含 `setsid` 的后代）、`remaining = 0`，新的派生被 H4 以 `blocked` 拒绝，`unblock` 之后恢复；不等 `started` 就 `kill_all`（五次）时，`kill_all` 返回的那一刻与 300 ms 之后 `tool` 都没有存活进程、`remaining = 0`，派生以 `killed` 或 `KILL` 结束。测试账户只取 `ANDROMEDA_TEST_ACCOUNTS`，没有默认值（清场会杀死这些账户的全部进程，开发机上的 `daemon`、`nobody` 不能拿来用）；CI 为此建专用的系统账户 `andromeda-test-harness`、`andromeda-test-tool`。
+
+`kill_all` 期间 control 连接是阻塞的（等待被标记条目至多 10 秒，每个账户的清扫至多 2 秒），这期间 `ping`、`list` 没有应答；`killall` 的退出码不看，以最后对 `/proc` 的检查为准。
 
 #### 4.12.9 `POST /v2/exec/{id}/signal`
 

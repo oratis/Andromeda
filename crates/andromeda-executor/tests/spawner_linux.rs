@@ -3,9 +3,11 @@
 //! side runs in a re-executed copy of this test binary under the kernel
 //! account, because the helper only talks to that UID.
 //!
-//! Accounts come from `ANDROMEDA_TEST_ACCOUNTS=kernel,harness,tool`, or
-//! default to `$SUDO_USER,daemon,nobody`. Without either, or without root,
-//! the tests skip.
+//! Accounts come from `ANDROMEDA_TEST_ACCOUNTS=kernel,harness,tool`. The
+//! helper sweeps and kills every process of the harness and tool accounts,
+//! so there is no default: without the variable, or without root, the
+//! tests skip (they never pick accounts such as `daemon` or `nobody` that a
+//! developer's machine runs processes under).
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -34,11 +36,10 @@ const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
 const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
 fn accounts() -> Option<[String; 3]> {
-    let spec = std::env::var("ANDROMEDA_TEST_ACCOUNTS").ok().or_else(|| {
-        std::env::var("SUDO_USER")
-            .ok()
-            .map(|u| format!("{u},daemon,nobody"))
-    })?;
+    let Ok(spec) = std::env::var("ANDROMEDA_TEST_ACCOUNTS") else {
+        eprintln!("skipped: ANDROMEDA_TEST_ACCOUNTS=kernel,harness,tool is not set");
+        return None;
+    };
     let parts: Vec<String> = spec.split(',').map(str::to_owned).collect();
     parts.try_into().ok()
 }
@@ -405,6 +406,8 @@ fn assert_sandbox_results(result: &Value) {
         json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
                "refused": ["blocked", "H4"], "after_unblock": 0})
     );
+    let clean = json!({"remaining": 0, "alive_at_return": 0, "alive_later": 0, "killed": true});
+    assert_eq!(result["kill_all_starting"], json!(vec![clean; 5]));
     assert_eq!(
         result["landlock"],
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
@@ -626,6 +629,41 @@ async fn kill_all_scenario(client: &SpawnerClient) -> Value {
     let after_unblock = collect(&mut conn, |_| false).await;
     json!({"killed_spawns": report.killed_spawns, "remaining": report.remaining, "blocked": report.blocked,
            "signal": exit_of(&c).signal, "refused": blocked, "after_unblock": exit_of(&after_unblock).exit_code})
+}
+
+/// The #145 review: `kill_all` while a spawn is still starting (no wait
+/// for `started`). Whether it lands before the launcher starts, while the
+/// launcher runs as root before `execve`, or just after, nothing of the
+/// tool account is alive when `kill_all` returns, nothing starts later, and
+/// the spawn ends killed.
+async fn kill_all_while_starting(client: &SpawnerClient, tool_uid: u32) -> Value {
+    use andromeda_executor::spawner::server::processes_of;
+    let mut outcomes = Vec::new();
+    for _ in 0..5 {
+        let mut conn = client
+            .spawn(request(
+                "workspace",
+                "sh",
+                &["-c", "setsid sleep 30 & sleep 30"],
+            ))
+            .await
+            .unwrap();
+        let report = client.kill_all(&[Account::Tool], false).await.unwrap();
+        let alive_at_return = processes_of(tool_uid).unwrap().len();
+        let c = collect(&mut conn, |_| false).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alive_later = processes_of(tool_uid).unwrap().len();
+        let killed = match &c.terminal {
+            Some(ProcessEvent::SpawnFailed(f)) => f.step == "killed",
+            Some(ProcessEvent::Exit(exit)) => exit.signal.as_deref() == Some("KILL"),
+            _ => false,
+        };
+        outcomes.push(
+            json!({"remaining": report.remaining, "alive_at_return": alive_at_return,
+                             "alive_later": alive_later, "killed": killed}),
+        );
+    }
+    json!(outcomes)
 }
 
 /// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
@@ -890,6 +928,7 @@ async fn scenarios(socket: &Path) -> Value {
     };
 
     let kill_all = kill_all_scenario(&client).await;
+    let kill_all_starting = kill_all_while_starting(&client, caps.accounts.tool.uid).await;
 
     let cgroup = if caps.cgroup.delegated {
         cgroup_scenarios(&client).await
@@ -915,7 +954,8 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "after": after,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
+           "kill_all_starting": kill_all_starting, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
 }
 
