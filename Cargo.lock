@@ -61,6 +61,7 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-executor",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
