@@ -15,7 +15,7 @@ use andromeda_core::Paths;
 use andromeda_gateway::registry::{CompiledModels, compile_models};
 use andromeda_gateway::secrets::api::{self, ApiError, AuditRecord};
 use andromeda_gateway::secrets::{FileBackend, SecretStore};
-use andromeda_gateway::{BackendKind, SecretsConfig};
+use andromeda_gateway::{BackendKind, SecretsConfig, TokenStore, TokensLoad};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use axum::Json;
 use axum::body::Bytes;
@@ -76,9 +76,9 @@ pub fn settings(config: &DeploymentConfig) -> Result<SecretsConfig, StartupFailu
 }
 
 /// Step 10, first part: the `[secrets]` backend (only `file` in this
-/// build), the store under `kernel/secrets/`, and the built-in providers
-/// registry the endpoints name users from (a generation's overlay and
-/// routes come with T08).
+/// build), the store under `kernel/secrets/` with the gateway tokens'
+/// hashes beside it, and the built-in providers registry the endpoints
+/// name users from (a generation's overlay and routes come with T08).
 ///
 /// # Errors
 /// `secrets_config_invalid` (78), `secrets_unavailable` (65) or
@@ -86,7 +86,8 @@ pub fn settings(config: &DeploymentConfig) -> Result<SecretsConfig, StartupFailu
 pub fn open(
     paths: &Paths,
     config: &DeploymentConfig,
-) -> Result<(SecretStore, CompiledModels), StartupFailure> {
+    now: chrono::DateTime<Utc>,
+) -> Result<(SecretStore, CompiledModels, TokenStore), StartupFailure> {
     let settings = settings(config)?;
     if let Some(dir) = &settings.import_dir {
         tracing::warn!(
@@ -114,6 +115,13 @@ pub fn open(
             "the secret store recovered from an interrupted write or found stray files"
         );
     }
+    // Before the store takes the backend: the hashes live beside it
+    // (`gateway_tokens.json`). A damaged file is dropped and logged; LISA
+    // gets a new token at its next start (T05 §4.12).
+    let (tokens, load) = TokenStore::open(&backend, now).map_err(|e| unavailable(&e))?;
+    if load == TokensLoad::Corrupt {
+        tracing::warn!("gateway_tokens.json could not be read: every gateway token is dropped");
+    }
     let store = SecretStore::open(Box::new(backend)).map_err(|e| unavailable(&e))?;
     let builtin = paths.builtin_providers();
     let invalid = |message: String| {
@@ -128,7 +136,7 @@ pub fn open(
         .map_err(|e| invalid(format!("cannot read {}: {e}", builtin.display())))?;
     let (models, _findings) = compile_models(&text, None, None, &store.index())
         .map_err(|e| invalid(format!("{} does not compile: {e}", builtin.display())))?;
-    Ok((store, models))
+    Ok((store, models, tokens))
 }
 
 fn api_error(error: &ApiError) -> Response {

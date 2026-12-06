@@ -7,10 +7,10 @@
 //!   restart the services when personal mounts appear (T06 §4.14);
 //! - the rest of step 8 (the boot counter, the fallback, recovery,
 //!   factory updates): Track B's T08 stack;
-//! - steps 10–11 (the model gateway and LISA's token): Track C, T05,
-//!   through [`crate::gateway::LisaEnvSource`]; until they land,
-//!   `gateway::NoGateway` stands in and `lisa` waits;
 //! - step 13 (this module) and step 14 (the scheduler, T04-9): Track A.
+//!
+//! Steps 10–11 hand step 13 [`crate::gateway::LisaEnvSource`]
+//! (`gateway::LisaTokens`): a new token for every start of `lisa`.
 //!
 //! Step 13 ([`start_services`]) runs the supervisor over the built-in
 //! `lisa` (T11 §4.2.2) and the current generation's

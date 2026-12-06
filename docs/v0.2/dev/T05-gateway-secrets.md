@@ -1225,6 +1225,9 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 **接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录，§4.10 现状）合并之前，
 `andromedad` 不得把 `meter::Metering` 接进运行中的网关——宁可不可用，不可无审计。在那之前 T05-10 保持未完成。
 接入时 `Metering` 与 `GatewayParts.audit` 必须是同一个 `AuditPipe`，`GatewayParts.audit` 不得为 `None`。
+现状（T04-4 第四部分，启动序列第 10–11 步，T04 §4.3）：`andromedad` 按此接入。`Metering` 与监听器共用一个 `AuditPipe`，它写进 T03 审计日志；
+账本是 T03 的 `UsageStore`，预算取当前代际 `harness.toml` 的 `[budget]`；计划中的关闭先 `Metering::drain`、再 `AuditPipe::drain`（各 2 秒），然后写 `daemon.stopping`。
+A 模式（`with_sessions`，T05-16）还没有接，所以请求都记为无归属。
 
 ### 4.13 并发、持久化、性能预算与依赖
 

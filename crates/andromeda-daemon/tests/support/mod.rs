@@ -70,6 +70,16 @@ fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// A loopback port nothing listens on now: each kernel's gateway gets its
+/// own (`[listen] gateway` refuses port 0), so tests run in parallel.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 impl Fixture {
     /// A volume, runtime and library directory under one temporary root,
     /// with the factory policy where the layout expects it. `None` when the
@@ -109,7 +119,9 @@ impl Fixture {
             &config,
             format!(
                 "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
-                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n"
+                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n\
+                 [listen]\ngateway = \"127.0.0.1:{port}\"\n",
+                port = free_port(),
             ),
         )
         .unwrap();

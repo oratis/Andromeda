@@ -1,0 +1,589 @@
+#![cfg(unix)]
+//! Startup steps 10 and 11 (T04 §4.3, T04-4): the model gateway bound at
+//! step 10 and served with the kernel, the egress proxy behind it, the
+//! adapters over T03's ledger and audit log, the generation's budgets, and
+//! LISA's gateway token, new for every start of `lisa`.
+
+#[macro_use]
+mod support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::time::Duration;
+
+use andromeda_core::{Principal, ProviderId, SecretName, Usage};
+use andromeda_daemon::boot::Booted;
+use andromeda_daemon::gateway::KernelLedger;
+use andromeda_daemon::gateway::LisaEnv;
+use andromeda_daemon::startup::StartupFailure;
+use andromeda_executor::egress::{CredentialKind, EgressGrant};
+use andromeda_executor::proto::SpawnId;
+use andromeda_gateway::meter::{Attribution, ModelUsageRecord, UsageBy, UsageLedger, UsageQuery};
+use andromeda_gateway::upstream::Outcome;
+use andromeda_gateway::usage::{Source, Tokens};
+use andromeda_gateway::{FileBackend, SecretSource, SecretStore, SecretValue, TokenLabel};
+use chrono::{DurationRound as _, Utc};
+use support::Fixture;
+
+fn refused(
+    result: Result<Booted, StartupFailure>,
+    step: u8,
+    code: &str,
+    exit: u8,
+) -> StartupFailure {
+    let failure = result.expect_err("startup must fail");
+    assert_eq!(
+        (failure.step.number(), failure.code, failure.exit_code),
+        (step, code, exit),
+        "{failure}"
+    );
+    failure
+}
+
+/// The `[listen] gateway` port the fixture chose.
+fn gateway_port(f: &Fixture) -> u16 {
+    let config = fs::read_to_string(&f.config).unwrap();
+    let line = config
+        .lines()
+        .find_map(|l| l.strip_prefix("gateway = \"127.0.0.1:"))
+        .unwrap();
+    line.trim_end_matches('"').parse().unwrap()
+}
+
+fn env(e: &LisaEnv) -> BTreeMap<String, String> {
+    e.set.iter().cloned().collect()
+}
+
+/// One request on its own connection; what came back until the server
+/// closed it (or two seconds passed).
+async fn exchange(addr: SocketAddr, request: String) -> String {
+    tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        String::from_utf8_lossy(&reply).into_owned()
+    })
+    .await
+    .unwrap()
+}
+
+/// `Proxy-Authorization: Basic` for `http://user:password@host`.
+fn basic(url: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let auth = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.rsplit_once('@'))
+        .unwrap()
+        .0
+        .as_bytes();
+    let mut out = String::new();
+    for chunk in auth.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+async fn wait_for(path: &Path) {
+    for _ in 0..200 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} never appeared", path.display());
+}
+
+/// Step 10 binds `[listen] gateway` itself: an address in use refuses the
+/// start as F07 §3.5 says (`gateway_bind`, 69, which the supervisor
+/// retries), with the failure file and `daemon.stopping`; the kernel holds
+/// the port while it runs and frees it when it stops.
+#[tokio::test]
+async fn step_10_refuses_a_gateway_address_in_use() {
+    let f = fixture!();
+    let port = gateway_port(&f);
+    let held = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let failure = refused(f.boot().await, 10, "gateway_bind", 69);
+    assert!(
+        failure.message.contains(&format!("127.0.0.1:{port}")),
+        "{failure}"
+    );
+    assert!(failure.fix.contains("[listen] gateway"), "{failure}");
+    assert_eq!(f.failure_file().unwrap()["code"], "gateway_bind");
+    let stopping = f.audit().pop().unwrap();
+    assert_eq!(stopping["kind"], "daemon.stopping");
+    assert_eq!(stopping["data"]["step"], 10);
+    assert_eq!(stopping["data"]["code"], "gateway_bind");
+    drop(held);
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.model_gateway.addr.port(), port);
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "held by the kernel"
+    );
+    kernel.stop("test").await;
+    std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+}
+
+/// Step 11: every start of `lisa` gets a new gateway token and the
+/// previous one stops working; the token is bound to the harness account
+/// and never a provider key; LISA's environment points at this gateway;
+/// `lisa_web_token` is created once (0600), kept across restarts, and a
+/// damaged one is never replaced (that start is refused). Only hashes of
+/// the tokens are on disk, and `LisaEnv`'s `Debug` shows neither secret.
+#[tokio::test]
+async fn step_11_issues_a_new_lisa_token_for_every_start() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let key = "sk-ant-provider-key-that-lisa-must-never-see";
+    {
+        let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+        let store = SecretStore::open(Box::new(backend)).unwrap();
+        store
+            .put(
+                SecretName::new("anthropic_api_key").unwrap(),
+                SecretValue::new(key.as_bytes().to_vec()).unwrap(),
+                Principal::Operator,
+                SecretSource::Stdin,
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let first = kernel.gateway_start.lisa.for_next_start().await.unwrap();
+    let second = kernel.gateway_start.lisa.for_next_start().await.unwrap();
+    let (a, b) = (env(&first), env(&second));
+    let (token_a, token_b) = (&a["ANTHROPIC_API_KEY"], &b["ANTHROPIC_API_KEY"]);
+    assert!(
+        token_a.starts_with("agw_") && token_a.len() == 68,
+        "{token_a}"
+    );
+    assert_ne!(token_a, token_b, "a new token for every start");
+    assert_eq!(
+        a["ANTHROPIC_BASE_URL"],
+        format!("http://{}/anthropic", kernel.model_gateway.addr)
+    );
+    for (name, value) in first.set.iter().chain(&second.set) {
+        assert!(!value.contains(key), "{name} carries the provider key");
+        assert!(
+            !value.starts_with("agw_") || value == token_a || value == token_b,
+            "{name}"
+        );
+    }
+    let shown = format!("{first:?}");
+    assert!(!shown.contains(token_a.as_str()), "{shown}");
+    assert!(!shown.contains(&first.web_token), "{shown}");
+
+    let now = Utc::now();
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(tokens.verify(token_a.as_bytes(), now).is_none(), "revoked");
+    let current = tokens.verify(token_b.as_bytes(), now).unwrap();
+    assert_eq!(current.label, TokenLabel::Lisa);
+    assert_eq!(current.uid, Some(f.me + 1), "the harness account");
+    assert!(current.budget.is_none());
+    let stored = fs::read_to_string(f.kernel().join("secrets/gateway_tokens.json")).unwrap();
+    assert!(!stored.contains(&token_b[4..]), "hashes only");
+
+    let web = f.kernel().join("secrets/lisa_web_token");
+    assert_eq!(first.web_token, second.web_token);
+    assert_eq!(first.web_token.len(), 64);
+    assert!(
+        first
+            .web_token
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    );
+    assert_eq!(
+        fs::read_to_string(&web).unwrap(),
+        format!("{}\n", first.web_token)
+    );
+    assert_eq!(
+        fs::metadata(&web).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    kernel.stop("test").await;
+
+    let kernel = f.boot().await.unwrap();
+    let third = kernel.gateway_start.lisa.for_next_start().await.unwrap();
+    assert_eq!(third.web_token, first.web_token, "kept across restarts");
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(tokens.verify(token_b.as_bytes(), Utc::now()).is_none());
+    kernel.stop("test").await;
+
+    fs::write(&web, "not a token\n").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let refusal = kernel
+        .gateway_start
+        .lisa
+        .for_next_start()
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("lisa_web_token"), "{refusal}");
+    assert_eq!(fs::read_to_string(&web).unwrap(), "not a token\n");
+    kernel.stop("test").await;
+}
+
+/// During an emergency stop the gateway revokes every token at the start
+/// and LISA gets none (T05 §4.9).
+#[tokio::test]
+async fn an_emergency_stop_revokes_lisas_token_and_issues_none() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let token =
+        env(&kernel.gateway_start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"]
+            .clone();
+    kernel.stop("test").await;
+    fs::write(f.kernel().join("stopped"), b"{}").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(tokens.verify(token.as_bytes(), Utc::now()).is_none());
+    let refusal = kernel
+        .gateway_start
+        .lisa
+        .for_next_start()
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("emergency stop"), "{refusal}");
+    assert_eq!(tokens.live(Utc::now()), 0);
+    kernel.stop("test").await;
+}
+
+/// `Booted::serve` serves step 10's listener: a model request without a
+/// token is refused by the gateway (401), and `CONNECT` goes to the
+/// egress proxy: 407 without a credential, 403 for a `Live` grant (closed
+/// until step 7 decides it) and for an address a `deny_host` rule names
+/// even when granted. The gateway stops accepting with the kernel, and the
+/// refusals are audited before `daemon.stopping`.
+#[tokio::test]
+async fn the_kernel_serves_the_gateway_and_the_egress_proxy() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let addr = kernel.model_gateway.addr;
+    let credentials = &kernel.model_gateway.egress_credentials;
+    let live = credentials.issue(
+        CredentialKind::Harness,
+        SpawnId::new(),
+        EgressGrant::Live,
+        addr,
+    );
+    let metadata = credentials.issue(
+        CredentialKind::Exec,
+        SpawnId::new(),
+        EgressGrant::Hosts(vec!["169.254.169.254".into()]),
+        addr,
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    wait_for(&f.control()).await;
+
+    let reply = exchange(
+        addr,
+        "GET /anthropic/v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".into(),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+    let reply = exchange(
+        addr,
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".into(),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 407"), "{reply}");
+    let reply = exchange(
+        addr,
+        format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\
+             Proxy-Authorization: Basic {}\r\n\r\n",
+            basic(&live.0)
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(reply.contains("live_grant_pending"), "{reply}");
+    let reply = exchange(
+        addr,
+        format!(
+            "CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\
+             Proxy-Authorization: Basic {}\r\n\r\n",
+            basic(&metadata.0)
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(
+        std::net::TcpStream::connect(addr).is_err(),
+        "no longer accepting"
+    );
+    let kinds = f.kinds();
+    let request = kinds.iter().position(|k| k == "model.request");
+    let stopping = kinds.iter().rposition(|k| k == "daemon.stopping");
+    assert!(request.is_some() && request < stopping, "{kinds:?}");
+}
+
+/// `[gateway]` is checked at step 1, so `--check` and the start refuse
+/// what the gateway cannot run with (an unknown key, a zero limit).
+#[tokio::test]
+async fn step_1_checks_the_gateway_section() {
+    let f = fixture!();
+    let good = fs::read_to_string(&f.config).unwrap();
+    for (bad, named) in [
+        ("[gateway]\nmax_conections = 8\n", "max_conections"),
+        ("[gateway]\nmax_connections = 0\n", "max_connections"),
+    ] {
+        fs::write(&f.config, format!("{good}{bad}")).unwrap();
+        let failure = refused(f.boot().await, 1, "config_invalid", 78);
+        assert!(failure.message.contains(named), "{failure}");
+    }
+    fs::write(&f.config, format!("{good}[gateway]\nmax_connections = 8\n")).unwrap();
+    f.boot().await.unwrap().stop("test").await;
+}
+
+/// The current generation's `[budget]` reaches the gateway, whose use is
+/// T03's ledger through `KernelLedger` (a recorded request counts, and
+/// shows by model and by day for its hour); a `harness.toml` that does not
+/// validate refuses the start at step 8 instead of running without budgets.
+#[tokio::test]
+async fn the_generations_budgets_and_t03s_ledger_meter_the_gateway() {
+    let f = fixture!();
+    let factory = f.dir.path().join("lib/defaults/harness/harness.toml");
+    fs::write(&factory, "schema = 1\n[budget.daily]\nrequests = 1000\n").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let now = Utc::now();
+    let ledger = KernelLedger(kernel.usage.clone());
+    ledger
+        .record_model(ModelUsageRecord {
+            at: now,
+            request_id: uuid::Uuid::new_v4(),
+            provider: ProviderId::new("anthropic").unwrap(),
+            model: Some("claude-test".into()),
+            attribution: Attribution::Unattributed {
+                label: TokenLabel::Lisa,
+            },
+            origin: None,
+            usage: Usage {
+                requests: 1,
+                tokens_in: 10,
+                tokens_out: 5,
+                cost_usd_micros: 7,
+                ..Usage::default()
+            },
+            tokens: Tokens::default(),
+            source: Source::Body,
+            outcome: Outcome::Complete,
+        })
+        .await
+        .unwrap();
+    let report = kernel.model_gateway.metering.budget_report(now).unwrap();
+    let day = report.iter().find(|r| r.scope == "day").unwrap();
+    assert_eq!(day.limit["requests"], 1000);
+    assert_eq!(day.used["requests"], 1);
+    assert_eq!(day.used["tokens_out"], 5);
+
+    let hour = now.duration_trunc(chrono::Duration::hours(1)).unwrap();
+    let ask = |by| UsageQuery {
+        by,
+        since: hour,
+        until: hour + chrono::Duration::hours(1),
+        session: None,
+    };
+    let rows = ledger.query(&ask(UsageBy::Model)).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].key["provider"], "anthropic");
+    assert_eq!(rows[0].key["model"], "claude-test");
+    assert_eq!((rows[0].requests, rows[0].tokens_in), (1, 10));
+    assert_eq!(rows[0].failed, None, "not kept by T03, never a made-up 0");
+    let rows = ledger.query(&ask(UsageBy::Day)).unwrap();
+    assert_eq!(rows[0].key["day"], hour.date_naive().to_string());
+    let earlier = UsageQuery {
+        until: hour,
+        since: hour - chrono::Duration::hours(1),
+        ..ask(UsageBy::Provider)
+    };
+    assert_eq!(ledger.query(&earlier).unwrap(), Vec::new());
+    assert!(ledger.query(&ask(UsageBy::Session)).is_err());
+    kernel.stop("test").await;
+
+    let view = f.home().join("harness/harness.toml");
+    let _ = fs::set_permissions(&view, fs::Permissions::from_mode(0o600));
+    fs::write(&view, "schema = 1\n[budget.daily]\nuses = 1\n").unwrap();
+    let failure = refused(f.boot().await, 8, "no_usable_generation", 65);
+    assert!(failure.message.contains("harness.toml"), "{failure}");
+}
+
+/// A helper that records each spawn and keeps the process until signalled.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>);
+
+impl andromeda_daemon::supervisor::Launch for Recorder {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ExitInfo, ServiceEvent, ServiceProcess};
+        self.0.lock().unwrap().push(request);
+        Box::pin(async {
+            let (events, rx) = tokio::sync::mpsc::channel(16);
+            let (signals, mut signalled) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = events.send(ServiceEvent::Started { pid: Some(7) }).await;
+                let _ = signalled.recv().await;
+                let _ = events
+                    .send(ServiceEvent::Exited(ExitInfo {
+                        code: Some(0),
+                        signal: None,
+                        oom_kill: false,
+                    }))
+                    .await;
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// Steps 11 and 13 together: the supervisor starts `lisa` with the
+/// environment step 11 built (T11's `launch::environment` accepts it), its
+/// gateway token is the live LISA token of the harness account, and its
+/// web token is the kernel secret.
+#[tokio::test]
+async fn step_13_starts_lisa_with_step_11s_environment() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let launch = std::sync::Arc::new(Recorder::default());
+    kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    for _ in 0..400 {
+        if !launch.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let spawn = launch.0.lock().unwrap()[0].clone();
+    assert_eq!(spawn.label, "service:lisa");
+    let token = &spawn.env["ANTHROPIC_API_KEY"];
+    let current = kernel
+        .model_gateway
+        .tokens
+        .verify(token.as_bytes(), Utc::now())
+        .unwrap();
+    assert_eq!(current.label, TokenLabel::Lisa);
+    assert_eq!(current.uid, Some(f.me + 1));
+    assert_eq!(
+        spawn.env["ANTHROPIC_BASE_URL"],
+        format!("http://{}/anthropic", kernel.model_gateway.addr)
+    );
+    let web = fs::read_to_string(f.kernel().join("secrets/lisa_web_token")).unwrap();
+    assert_eq!(spawn.env["LISA_WEB_TOKEN"], web.trim_end());
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// Step 11 for step 14 (T04-9): each scheduled run gets a `heartbeat`
+/// token of its own, bound to the harness account, carrying the run's
+/// budget, recorded for its session and expiring after its wall time;
+/// ending the run revokes it (twice is fine). LISA's token and a run's
+/// never revoke each other. None is issued without a wall time or during
+/// an emergency stop.
+#[tokio::test]
+async fn each_scheduled_run_gets_a_heartbeat_token_of_its_own() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let start = &kernel.gateway_start;
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let budget = andromeda_core::Budget {
+        requests: Some(20),
+        ..andromeda_core::Budget::default()
+    };
+    let lisa = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    let run = start
+        .runs
+        .for_run(session, Some(budget.clone()), Duration::from_secs(600))
+        .await
+        .unwrap();
+    let vars: BTreeMap<String, String> = run.set.iter().cloned().collect();
+    let token = vars["ANTHROPIC_API_KEY"].clone();
+    assert_ne!(token, lisa);
+    assert_eq!(
+        vars["ANTHROPIC_BASE_URL"],
+        format!("http://{}/anthropic", kernel.model_gateway.addr)
+    );
+    assert!(!format!("{run:?}").contains(&token), "{run:?}");
+    let tokens = &kernel.model_gateway.tokens;
+    let found = tokens.verify(token.as_bytes(), Utc::now()).unwrap();
+    assert_eq!(found.id, run.token);
+    assert_eq!(found.label, TokenLabel::Heartbeat);
+    assert_eq!(found.uid, Some(f.me + 1));
+    assert_eq!(found.budget, Some(budget));
+    let later = Utc::now() + chrono::Duration::seconds(601);
+    assert!(tokens.verify(token.as_bytes(), later).is_none(), "expires");
+    assert_eq!(
+        kernel.model_gateway.lisa.run_session(run.token),
+        Some(session)
+    );
+
+    let lisa = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_some(),
+        "LISA's start leaves it"
+    );
+    start.runs.end_run(run.token).await.unwrap();
+    start.runs.end_run(run.token).await.unwrap();
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "revoked"
+    );
+    assert!(
+        tokens.verify(lisa.as_bytes(), Utc::now()).is_some(),
+        "LISA's stays"
+    );
+    assert_eq!(kernel.model_gateway.lisa.run_session(run.token), None);
+    assert!(
+        start
+            .runs
+            .for_run(session, None, Duration::ZERO)
+            .await
+            .is_err()
+    );
+    kernel.stop("test").await;
+
+    fs::write(f.kernel().join("stopped"), b"{}").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let refusal = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("emergency stop"), "{refusal}");
+    kernel.stop("test").await;
+}
