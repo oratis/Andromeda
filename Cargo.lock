@@ -63,6 +63,7 @@ dependencies = [
  "andromeda-core",
  "andromeda-executor",
  "andromeda-gateway",
+ "andromeda-harness",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -174,6 +175,7 @@ name = "andromeda-mcp"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "chrono",
  "serde_json",
  "sha2",
 ]
