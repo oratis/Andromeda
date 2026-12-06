@@ -1,0 +1,5 @@
+{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","services":["lisa","indexer"],
+ "reason":"crash_loop","restarts":5,"window_seconds":300,"last_exit":{"code":1,"signal":null},
+ "generation":17,"good":15,
+ "auto_rollback":{"attempted_for":17,"to":15,"generation":null,"result":"needs_person","failed_checks":[],
+                  "why":"generation 16 was proposed by the operator, and only a person undoes that"}}
