@@ -4,13 +4,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use andromeda_core::GenerationId;
 use andromeda_harness::change::classify_path;
-use andromeda_harness::store::Domain;
-use andromeda_harness::view::check_view;
+use andromeda_harness::store::{Domain, GenerationStore};
+use andromeda_harness::view::{Layout, check_view, ensure_active};
 use andromeda_harness::{HarnessToml, PackagesToml};
 
 fn defaults() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("defaults")
+}
+
+/// T02's five factory policy files, which the image build stages into
+/// `defaults/harness/policy/` (T12 §4.4, `stage-andromeda.sh`).
+fn policy_defaults() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../andromeda-policy/builtin/defaults")
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
 }
 
 fn files(root: &Path, rel: &Path, out: &mut Vec<String>) {
@@ -82,4 +102,46 @@ fn the_model_files_are_inert_placeholders() {
             "{file}"
         );
     }
+}
+
+/// The factory layer as the image ships it (T12 §4.4: this scaffold, and
+/// T02's policy files in `policy/`) goes through a first start: generation
+/// 1 is written, materialized and passes the check, with every shipped
+/// file in the view (#223 review).
+#[test]
+fn the_shipped_factory_layer_materializes() {
+    let root = std::env::temp_dir().join(format!("andromeda-shipped-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let layout = Layout {
+        factory_harness: root.join("lib/defaults/harness"),
+        factory_lisa: root.join("lib/defaults/lisa-plugin"),
+        views: root.join("home/harness.d"),
+        link: root.join("home/harness"),
+    };
+    copy_tree(&defaults(), &layout.factory_harness);
+    copy_tree(&policy_defaults(), &layout.factory_harness.join("policy"));
+    fs::create_dir_all(root.join("home")).unwrap();
+    let store = GenerationStore::open(&root.join("home/generations")).unwrap();
+    let started = ensure_active(&store, &layout, chrono::Utc::now()).unwrap();
+    assert_eq!(started.current, GenerationId::new(1).unwrap());
+    let mut shipped = Vec::new();
+    files(&layout.factory_harness, Path::new(""), &mut shipped);
+    assert_eq!(
+        shipped.iter().filter(|f| f.starts_with("policy/")).count(),
+        5,
+        "{shipped:?}"
+    );
+    for file in &shipped {
+        assert_eq!(
+            fs::read(layout.link.join(file)).unwrap(),
+            fs::read(layout.factory_harness.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+    // Views are read-only.
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&root)
+        .status();
+    fs::remove_dir_all(&root).unwrap();
 }

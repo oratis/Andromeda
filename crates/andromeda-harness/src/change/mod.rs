@@ -16,7 +16,8 @@ mod table;
 mod wire;
 
 pub use preview::{
-    Effects, FileDiff, MAX_DIFF_BYTES, PackageEffects, Preview, generation_diff, preview,
+    DIFF_TIMEOUT, Effects, FactoryStep, FileDiff, GenerationDiff, MAX_DIFF_BYTES, PackageEffects,
+    Preview, generation_diff, preview,
 };
 pub(crate) use propose::effective as effective_content;
 pub use propose::{ChangeError, Operation, Proposal, Submitter, effective_operations, propose};
