@@ -27,6 +27,9 @@ pub struct PathClass {
 /// Why a path cannot be changed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PathError {
+    /// V2: not a plain relative path (`path_invalid`).
+    #[error("{0}")]
+    Invalid(String),
     /// V3: no row of §4.2 maps it (`path_unmapped`).
     #[error("{0}: no harness component lives here")]
     Unmapped(String),
@@ -48,6 +51,7 @@ impl PathError {
         match self {
             Self::Unmapped(_) | Self::Untracked(_) | Self::Denied(..) => "path_unmapped",
             Self::Ring0(_) => "ring0_immutable",
+            Self::Invalid(_) => "path_invalid",
         }
     }
 }
@@ -61,11 +65,14 @@ const fn class(kind: HarnessKind, ring: Ring, executable: bool, category: Catego
     }
 }
 
-/// Classify one path (already checked to be plain and relative).
+/// Classify one path. It is checked to be plain and relative first
+/// (V2): `tools/x/../../policy/a.toml` must never look like a tool.
 ///
 /// # Errors
-/// The path maps to no component, is untracked LISA state, or is Ring 0.
+/// The path is not plain, maps to no component, is untracked LISA state,
+/// or is Ring 0.
 pub fn classify_path(domain: Domain, path: &str) -> Result<PathClass, PathError> {
+    crate::store::check_path(path).map_err(PathError::Invalid)?;
     let segments: Vec<&str> = path.split('/').collect();
     match domain {
         Domain::Andromeda => {

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use andromeda_core::{ChangeId, GenerationId, HarnessKind, Ring, SessionId};
+use andromeda_core::{ChangeDirection, ChangeId, GenerationId, HarnessKind, Ring, SessionId};
 use andromeda_harness::change::{
     Category, ChangeError, ChangeRequest, Operation, PathError, Submitter, classify_path, propose,
 };
@@ -659,8 +659,11 @@ fn a_rollback_request_becomes_the_effective_difference() {
         (b"schema = 1\n".to_vec(), "0644")
     );
     assert_eq!(to1.operations.len(), 3);
-    // Ring 1 is touched (harness.toml): rolling back is classified too.
+    // Ring 1 is touched (harness.toml): rolling back is classified too,
+    // and as loosening until V12 shows otherwise (#221 review).
     assert_eq!(to1.classification.ring, Ring::Ring1);
+    assert_eq!(to1.classification.direction, ChangeDirection::Loosen);
+    assert_eq!(to2.classification.direction, ChangeDirection::Neutral);
     // Nothing to change is refused.
     let err = propose(
         &store,
@@ -670,4 +673,254 @@ fn a_rollback_request_becomes_the_effective_difference() {
     )
     .unwrap_err();
     assert!(matches!(err, ChangeError::Invalid(_)));
+}
+
+/// #221 review, blocker: Ring 1 changes are loosening until V12 (T08-6)
+/// proves otherwise: a put, a delete (here of the factory's
+/// `harness.toml`) and a rollback alike. Ring 2 stays neutral.
+#[test]
+fn ring_1_changes_start_as_loosening() {
+    let (_dir, layout, store) = home();
+    for (operations, direction) in [
+        (
+            vec![put(
+                "andromeda",
+                "policy/extra.toml",
+                "0644",
+                b"schema = 1\n",
+            )],
+            ChangeDirection::Loosen,
+        ),
+        (
+            vec![json!({"op": "delete", "domain": "andromeda", "path": "harness.toml"})],
+            ChangeDirection::Loosen,
+        ),
+        (
+            vec![put("andromeda", "schedules/daily.toml", "0644", b"x")],
+            ChangeDirection::Neutral,
+        ),
+    ] {
+        let p = propose(
+            &store,
+            &layout,
+            &harness_change(1, operations.clone()),
+            Submitter::Harness,
+        )
+        .unwrap();
+        assert_eq!(p.classification.direction, direction, "{operations:?}");
+    }
+}
+
+/// #221 review: `classify_path` checks its own input, so a path that only
+/// looks like a tool or a panel is never classified as one.
+#[test]
+fn classify_path_refuses_paths_that_are_not_plain() {
+    for path in [
+        "tools/x/../../policy/a.toml",
+        "ui/../policy/a.toml",
+        "tools/./x/tool.toml",
+        "/policy/a.toml",
+    ] {
+        let err = classify_path(Domain::Andromeda, path).unwrap_err();
+        assert_eq!(err.code(), "path_invalid", "{path}");
+    }
+}
+
+/// #221 review: the proposer is recorded and covered by the digest; only
+/// the harness names a session, the operator and the kernel never do.
+#[test]
+fn the_proposer_is_recorded_and_sealed() {
+    let (_dir, layout, store) = home();
+    let mut p = propose(
+        &store,
+        &layout,
+        &harness_change(1, vec![put("andromeda", "schedules/a.toml", "0644", b"x")]),
+        Submitter::Harness,
+    )
+    .unwrap();
+    assert_eq!(p.proposer, Submitter::Harness);
+    let sealed = p.digest.clone();
+    p.proposer = Submitter::Operator;
+    assert_ne!(p.content_digest(), sealed);
+    let operator = request(json!({
+        "base_generation": 1, "title": "t", "operations": [put("andromeda", "schedules/a.toml", "0644", b"x")]
+    }));
+    for submitter in [Submitter::Operator, Submitter::System] {
+        assert_eq!(
+            propose(&store, &layout, &operator, submitter)
+                .unwrap()
+                .proposer,
+            submitter
+        );
+        let mut with_session = operator.clone();
+        with_session.session = Some(SessionId::new());
+        let err = propose(&store, &layout, &with_session, submitter).unwrap_err();
+        assert_eq!(err.code(), "bad_request");
+    }
+}
+
+/// #221 review: a rollback copies overlay modes as they are (the store
+/// accepts any permission bits), so any execute bit counts, not only 0755.
+#[test]
+fn any_execute_bit_makes_content_executable() {
+    let (_dir, layout, store) = home();
+    for (n, mode) in [(2, 0o700), (3, 0o644)] {
+        let lock = store.lock().unwrap();
+        let bytes = format!("generation {n}");
+        let factory = store.manifest(g(1)).unwrap().factory_digest;
+        store
+            .write(
+                &lock,
+                &Manifest {
+                    generation: g(n),
+                    factory_digest: factory,
+                    entries: vec![Entry {
+                        domain: Domain::Andromeda,
+                        path: "schedules/a.toml".into(),
+                        op: EntryOp::Put {
+                            sha256: store.objects().put(bytes.as_bytes()).unwrap(),
+                            mode,
+                            size: bytes.len() as u64,
+                        },
+                    }],
+                },
+                &meta(n, n - 1),
+            )
+            .unwrap();
+        store.set_current(&lock, g(n)).unwrap();
+    }
+    let back = propose(
+        &store,
+        &layout,
+        &request(json!({"base_generation": 3, "title": "back", "session": SessionId::new(), "rollback_to": 2})),
+        Submitter::Harness,
+    )
+    .unwrap();
+    assert!(back.classification.executable);
+}
+
+/// #221 review: a factory file that cannot be read, or a link in the
+/// factory layer, is an error, not an absent file a rollback would delete.
+#[test]
+fn a_rollback_never_deletes_what_it_could_not_read() {
+    let (_dir, layout, store) = home();
+    let p = propose(
+        &store,
+        &layout,
+        &harness_change(
+            1,
+            vec![put(
+                "andromeda",
+                "policy/link.toml",
+                "0644",
+                b"schema = 1\n",
+            )],
+        ),
+        Submitter::Harness,
+    )
+    .unwrap();
+    let lock = store.lock().unwrap();
+    let factory = store.manifest(g(1)).unwrap().factory_digest;
+    let Operation::Put { sha256, size, .. } = &p.operations[0] else {
+        unreachable!()
+    };
+    store
+        .write(
+            &lock,
+            &Manifest {
+                generation: g(2),
+                factory_digest: factory,
+                entries: vec![Entry {
+                    domain: Domain::Andromeda,
+                    path: "policy/link.toml".into(),
+                    op: EntryOp::Put {
+                        sha256: sha256.clone(),
+                        mode: 0o644,
+                        size: *size,
+                    },
+                }],
+            },
+            &meta(2, 1),
+        )
+        .unwrap();
+    store.set_current(&lock, g(2)).unwrap();
+    drop(lock);
+    std::fs::create_dir_all(layout.factory_harness.join("policy")).unwrap();
+    std::os::unix::fs::symlink(
+        "/etc/passwd",
+        layout.factory_harness.join("policy/link.toml"),
+    )
+    .unwrap();
+    let err = propose(
+        &store,
+        &layout,
+        &request(json!({"base_generation": 2, "title": "back", "session": SessionId::new(), "rollback_to": 1})),
+        Submitter::Harness,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChangeError::Invalid(_)), "{err}");
+}
+
+/// #221 review: unknown fields inside an operation are refused too.
+#[test]
+fn unknown_fields_inside_an_operation_are_refused() {
+    let mut op = put("andromeda", "schedules/a.toml", "0644", b"x");
+    op["extra"] = json!(1);
+    let value = json!({"base_generation": 1, "title": "t", "session": SessionId::new(), "operations": [op]});
+    assert!(serde_json::from_value::<ChangeRequest>(value).is_err());
+    let value = json!({"base_generation": 1, "title": "t", "session": SessionId::new(),
+                       "operations": [{"op": "delete", "domain": "lisa", "path": "skills/a/SKILL.md", "mode": "0644"}]});
+    assert!(serde_json::from_value::<ChangeRequest>(value).is_err());
+}
+
+/// #221 review: the wire formats, pinned: the request as sent, and the
+/// proposal T08-7 stores.
+#[test]
+fn requests_and_proposals_match_their_goldens() {
+    let (_dir, layout, store) = home();
+    let session: SessionId = "4f2a9c1e-8b3d-4e6f-9a0b-1c2d3e4f5a6b".parse().unwrap();
+    let request_json = json!({
+        "base_generation": 1,
+        "title": "add a schedule",
+        "rationale": "asked for",
+        "session": session,
+        "operations": [
+            put("andromeda", "schedules/daily.toml", "0644", b"schema = 1\n"),
+            {"op": "delete", "domain": "lisa", "path": "skills/old/SKILL.md"},
+        ],
+    });
+    let parsed: ChangeRequest = serde_json::from_value(request_json.clone()).unwrap();
+    let proposal = propose(&store, &layout, &parsed, Submitter::Harness).unwrap();
+    for (name, value) in [
+        ("change_request", request_json),
+        ("proposal", serde_json::to_value(&proposal).unwrap()),
+    ] {
+        let path = format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
+        }
+        let golden: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value, golden, "{name}");
+    }
+    let back: andromeda_harness::change::Proposal =
+        serde_json::from_value(serde_json::to_value(&proposal).unwrap()).unwrap();
+    assert_eq!(back, proposal);
+}
+
+fn meta(n: u64, parent: u64) -> Meta {
+    Meta {
+        generation: g(n),
+        parent: Some(g(parent)),
+        created_at: Utc::now(),
+        source: Source::Drift {},
+        proposer: "harness".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: None,
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    }
 }

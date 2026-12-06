@@ -20,13 +20,19 @@ use super::wire::{
 use crate::store::{Digest, Domain, EntryOp, GenerationStore, Manifest, StoreError, check_path};
 use crate::view::Layout;
 
-/// Who submits a change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Who submits a change: from the caller (the authenticated principal),
+/// never from the request body. Recorded in the proposal and its digest,
+/// so policy (T02) never has to guess it from `session`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Submitter {
     /// LISA: names its own session (the daemon checks that it is).
     Harness,
     /// A human on the control plane: no session.
     Operator,
+    /// The kernel itself, for content it found changed outside the
+    /// pipeline (a drift revert, T08-13): no session. Not an operator.
+    System,
 }
 
 /// One staged operation: content is in the object store.
@@ -69,6 +75,7 @@ impl Operation {
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
     pub base_generation: GenerationId,
+    pub proposer: Submitter,
     pub title: String,
     pub rationale: String,
     pub session: Option<SessionId>,
@@ -107,6 +114,7 @@ impl Proposal {
             .collect();
         let value = json!({
             "base_generation": self.base_generation,
+            "proposer": self.proposer,
             "operations": operations,
             "classification": self.classification,
         });
@@ -195,9 +203,9 @@ pub fn propose(
                 "the harness names its session".into(),
             ));
         }
-        (Submitter::Operator, Some(_)) => {
+        (Submitter::Operator | Submitter::System, Some(_)) => {
             return Err(ChangeError::BadRequest(
-                "an operator's change has no session".into(),
+                "only the harness names a session".into(),
             ));
         }
         _ => {}
@@ -244,7 +252,7 @@ pub fn propose(
                 // V8 from the path, the mode and a `#!` line; T08-6 adds
                 // what content inspection finds.
                 classification.executable |=
-                    class.executable || mode == 0o755 || bytes.starts_with(b"#!");
+                    class.executable || mode & 0o111 != 0 || bytes.starts_with(b"#!");
                 Operation::Put {
                     domain,
                     path,
@@ -257,11 +265,20 @@ pub fn propose(
         });
     }
     operations.sort_by(|a, b| (a.domain(), a.path()).cmp(&(b.domain(), b.path())));
+    // A Ring 1 change counts as loosening until shown otherwise (T02
+    // §4.10: what is not provably no wider is loosening). V12 (T08-6)
+    // replaces this with T02's comparison; until it runs, a deleted rule
+    // file or a rollback past a tightening is never `neutral` and allowed
+    // without asking.
+    if classification.ring == Ring::Ring1 {
+        classification.direction = ChangeDirection::Loosen;
+    }
     classification
         .validate()
         .map_err(|e| ChangeError::Invalid(e.to_string()))?;
     let mut proposal = Proposal {
         base_generation: current,
+        proposer: submitter,
         title: request.title.clone(),
         rationale: request.rationale.clone(),
         session: request.session,
@@ -408,7 +425,26 @@ fn effective(
         return Ok(None);
     }
     let file = layout.factory_harness.join(path);
+    let io = |source| ChangeError::Io {
+        path: file.clone(),
+        source,
+    };
     match fs::symlink_metadata(&file) {
+        // Nothing there, or a file where a directory on the way is.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(io(err)),
+        // The factory layer holds files and directories only (T08-4): a
+        // link is an error, not an absent file a rollback would delete.
+        Ok(meta) if meta.file_type().is_symlink() => Err(ChangeError::Invalid(format!(
+            "the factory layer has a symbolic link at {path}"
+        ))),
         Ok(meta) if meta.is_file() => {
             let bytes = fs::read(&file).map_err(|source| ChangeError::Io {
                 path: file.clone(),
@@ -421,6 +457,6 @@ fn effective(
             };
             Ok(Some((mode, bytes)))
         }
-        _ => Ok(None),
+        Ok(_) => Ok(None),
     }
 }

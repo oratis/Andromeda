@@ -442,22 +442,25 @@ proposed … approved ─提出者撤回─► withdrawn
 
 - **`propose(store, layout, request, submitter)`**：把请求变成 `Proposal`（内容已暂存进对象库，带初步归类与摘要）。按以下顺序检查：
   1. 标题与理由的长度；
-  2. 提交者与 `session` 的对应关系：harness 必须给出，operator 必须不给；
+  2. 提交者与 `session` 的对应关系：harness 必须给出，operator 与 system（内核自己，例如漂移还原，T08-13）必须不给。提交者取自调用方，不取自请求体；它记在提案的 `proposer` 里并计入摘要，T02 不必靠 `session` 是否为空去猜；
   3. `base_generation` 必须等于 `current`，否则立即返回 `generation_conflict`；
   4. `operations` 与 `rollback_to` 只能有一个；
   5. V1 的数量、单文件与总大小，同一路径不得出现两次，一个路径不能既是文件又是目录；
   6. 模式只能是 0644 或 0755，内容是严格的 base64（拒绝空白与非规范的填充）；
-  7. V2：路径不超过 512 字节，逐段不得为空、`.`、`..`；
+  7. V2：路径不超过 512 字节，逐段不得为空、`.`、`..`。`classify_path` 自己也先做这项检查（`path_invalid`），所以预览、漂移扫描等直接调用它的地方也不会把 `tools/x/../../policy/a.toml` 当成工具；
   8. V3、V4：§4.2 的归类表。
      - Andromeda 域用本模块的表。
      - LISA 域整份交给 T11 的 `andromeda_lisa::layout::classify`，T08 不留副本。T11 归为 Ring 0 的（`plugins/andromeda/**`、`skills/andromeda-*/**`、`.home/**`、`config.env`）以 `ring0_immutable` 拒绝；不跟踪的、结构目录、以及被拒的路径（如 `skills/<slug>/tool.js`，附 T11 给的理由）以 `path_unmapped` 拒绝。
 - **初步归类**：
   - 环取各路径的最内层；`kinds` 是各路径的类别。
-  - `executable` 在三种情况下为真：路径本身算可执行，模式为 0755，或内容以 `#!` 开头。删除不算。
-  - 其余字段（方向、新增出网、密钥引用、软件包）由 T08-6 的 V8–V12 补全。
+  - `executable` 在三种情况下为真：路径本身算可执行，模式带任一执行位（回滚会原样复制覆盖里的模式），或内容以 `#!` 开头。删除不算。
+  - **方向**：Ring 1 的变更先记为 `loosen`，其余为 `neutral`。T02 规定无法证明没有变宽的按放宽处理；在 V12（T08-6）用 T02 的比较器给出真正的方向之前，删除规则文件或回滚到一次收紧之前，都不会以 `neutral` 不问人就放行。V12 会替换这个值。
+  - 其余字段（新增出网、密钥引用、软件包）由 T08-6 的 V8–V12 补全。
   - 最后用 T01-10 的 `ChangeClassification::validate` 核对。
-- **摘要**：对 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。T08-6 改动归类后调用 `seal()` 重新计算。
-- **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。
+- **摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。T08-6 改动归类后调用 `seal()` 重新计算。标题与理由不在摘要里。应用时（T08-8）重新计算并与批准所绑定的摘要比较。
+- **暂存的内容**：提出时就存进对象库。等待批准超过清理宽限期的变更，由 T08-7 把仍有效的变更的摘要作为根传给 `prune`（§4.10 的 T08-15），否则内容会在批准前被回收。待定变更的数量上限（§4.12，64 个）同样由 T08-7 执行。
+- **线上格式**：请求与提案见 [`tests/golden/change_request.json`](../../../crates/andromeda-harness/tests/golden/change_request.json) 与 [`tests/golden/proposal.json`](../../../crates/andromeda-harness/tests/golden/proposal.json)；每一层（包括每个操作内部）都拒绝未知字段。
+- **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。出厂层里读不出的文件或符号链接是错误，不当作"不存在"去生成删除。
 operator 直接提交的变更按“无污点、人已在场”处理，但 Ring 0 照样拒绝。
 
 ### 4.8 应用、激活与验证
