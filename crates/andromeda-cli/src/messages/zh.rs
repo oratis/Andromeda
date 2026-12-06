@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, Step, Who};
+use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -234,6 +234,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Ops(message) => ops(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -495,6 +496,96 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+    }
+}
+
+fn ops(message: &OpsMsg) -> String {
+    match message {
+        OpsMsg::ServicesHeader => "名称\t账户\t状态\tPID\t已运行\t窗口内重启\t内存".to_owned(),
+        OpsMsg::ServicesFooter { count, components } => {
+            format!("共 {count} 个被管进程。内部组件：{components}")
+        }
+        OpsMsg::Restarting { service, state } => format!("正在重启 {service}（{state}）"),
+        OpsMsg::StopOn { since, by } => {
+            let mut text = "紧急停止已启用".to_owned();
+            match (since, by) {
+                (Some(since), Some(by)) => {
+                    let _ = write!(text, "（自 {since}，由 {by} 触发）");
+                }
+                (Some(since), None) => {
+                    let _ = write!(text, "（自 {since}）");
+                }
+                (None, Some(by)) => {
+                    let _ = write!(text, "（由 {by} 触发）");
+                }
+                (None, None) => {}
+            }
+            text.push_str(
+                "。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。",
+            );
+            text
+        }
+        OpsMsg::StopEffects => "待确认事项在停止期间只能拒绝。恢复：`andromeda resume`".to_owned(),
+        OpsMsg::ReasonDropped { too_long: true } => {
+            "理由超过 256 个字符，没有记录；停止已照常生效".to_owned()
+        }
+        OpsMsg::ReasonDropped { too_long: false } => {
+            "andromedad 没有接受理由；停止已照常生效，理由未记录".to_owned()
+        }
+        OpsMsg::NotStopped => "系统不在紧急停止状态，无需恢复。".to_owned(),
+        OpsMsg::ResumePrompt { code } => format!("输入确认码 {code} 解除紧急停止，直接回车取消: "),
+        OpsMsg::ResumeCancelled => "未恢复，紧急停止仍然有效。".to_owned(),
+        OpsMsg::ResumeNeedsYes => {
+            "恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`".to_owned()
+        }
+        OpsMsg::Resumed => "紧急停止已解除：lisa 与常驻服务重新启动。".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "紧急停止已生效{}，但有步骤没有完成",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, "：{detail}");
+                }
+            } else {
+                let _ = write!(text, "：{}", failures.join("；"));
+            }
+            text.push_str("。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("紧急停止没有生效：{detail}"),
+            None => "andromedad 已应答，但说紧急停止没有生效。".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!("仍处于紧急停止{}", stop_since(since.as_ref(), by.as_ref()));
+            if let Some(detail) = detail {
+                let _ = write!(text, "：{detail}");
+            }
+            text.push('。');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => {
+            format!(
+                "紧急停止已解除，但有步骤没有完成：{detail}。用 `andromeda services list` 检查。"
+            )
+        }
+        OpsMsg::BadService => "这不是服务名；参见 `andromeda services list`。".to_owned(),
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!("（自 {since} 起，由 {by} 发起）"),
+        (Some(since), None) => format!("（自 {since} 起）"),
+        (None, Some(by)) => format!("（由 {by} 发起）"),
+        (None, None) => String::new(),
     }
 }
 
