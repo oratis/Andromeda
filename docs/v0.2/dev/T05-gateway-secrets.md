@@ -1333,6 +1333,21 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | 对抗 | `agent` 身份无令牌访问 → 401；`/openai/files` → 404；上游 3xx → 502 且无 `Location`；正文超限 → 400；`base_url` 指向 `169.254.169.254` → 编译错误；`public` 服务商被解析到 `127.0.0.1`（桩解析器）→ 502 `address_filtered`；缺 `include_usage` → 400；预算用尽 → 429 且 `x-should-retry: false`；紧急停止时在途流被中止且记账；`X-Andromeda-Session` 指向已关闭会话 → 403 且不回退 |
 | 基准 | 对模拟上游测网关增加的延迟 p50/p99 与每路流的内存，在 M0 搭的 2 CPU / 6 GiB 环境里跑，结果写回 §4.13 |
 
+现状（T05-15 第一部分，[`tests/acceptance.rs`](../../../crates/andromeda-gateway/tests/acceptance.rs)）：三道门在网关 crate 一层先落地，每次 `cargo test` 都跑，经真实的监听器、`Metering`、`Upstream` 与 TLS，
+对模拟上游（T17）。服务商注册表用**出厂的** `builtin/providers.toml`，只改模拟上游逼着改的两处：每个 `base_url` 加上模拟上游的端口，每个服务商加 `network = "local"`
+（公网类的服务商不许解析到回环）；族、路径、鉴权模板都按出厂。`local` 类默认不要求流式用量，所以 OpenAI 族的各家另写 `require_stream_usage = true`，与出厂的公网设置一致，
+  G-D1 照样经过 `include_usage` 的 400 检查（#246 评审后）。
+- **G-D1**：Anthropic、OpenAI、xAI、Gemini、Kimi（`moonshot`）、OpenRouter 与 G-D3 的 `acme` 各跑一次 `g_d1_stream_and_tool` 的两轮对话（流式一句话加 `bash` 调用，再回答工具结果）：
+  拼出的流式文本逐字相符、用量按服务商报告的入账（120/24、180/9，`Source::Stream`）、每次交换一条 `outcome = "ok"` 的 `model.request`、上游收到的是该服务商自己的 key 与鉴权头。
+  LISA 固定版本 SDK 的代码路径在镜像一层（T17-8 的 `g-d1-providers-mock.sh`）。
+- **G-D2**：每个服务商一把 `sk-andromeda-canary-<uuid>`，跑完整对话与 `upstream_auth_echo`（401）、`upstream_forbidden`（403）、回显 key 的 500、`fault_error_event`；
+  LISA 收到的全部响应头与正文、全部审计条目、全部用量记录里都搜不到任何一把 key 的明文、base64（标准与 URL 安全、有无填充）、十六进制（大小写）或 uuid 尾段，网关令牌也搜不到。
+  #246 评审后：base64 另按 key 在更大编码块里的三种对齐各搜一遍（去掉两端与相邻字节共用的字符，如 `Basic base64(user:key)`）；每个服务商的每个场景都断言上游确实收到了它的有效 key，搜索不会是空转。
+  网关 crate 自己不写日志；`andromedad` 的日志、`/proc/*/environ` 与文件系统的搜索在镜像一层（T17-8 的 `g-d2-key-canary.sh`）。
+- **G-D3**：`acme` 只在注册表文本里出现（`family = "openai"`、自带 `x-acme-key` 鉴权头），参与上面的 G-D1 与 G-D2，`chat` 能路由到它（#246 评审后补的断言）；上游记录显示用的是 `x-acme-key`；它的网关路径是 `/compat/acme`（非原生服务商一律在 `/compat/` 下）。
+  “二进制与内置文件的哈希不变”在镜像一层判定。
+- **未做**（T05-15 余下部分）：基准（网关增加的延迟 p50/p99、每路流内存）与二进制体积实测都要等 `andromedad` 接入网关（Track A）之后在 release 构建上测；对抗项已由 `tests/proxy.rs`、`tests/upstream.rs` 覆盖。
+
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
