@@ -2,6 +2,7 @@
 //! compiled and tested on every platform against fixture trees.
 
 pub mod boundary;
+pub mod cgroup;
 pub mod mountinfo;
 
 use std::io;
