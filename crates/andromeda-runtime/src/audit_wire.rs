@@ -30,9 +30,6 @@ pub const MAX_KINDS: usize = 32;
 /// once, as if `wait_seconds` were 0 (#226 review).
 pub const MAX_WAITING: usize = 16;
 
-/// How often a long poll looks at the audit tail.
-const POLL: Duration = Duration::from_millis(200);
-
 /// The long polls waiting now.
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -295,16 +292,18 @@ fn shaped(by: Principal, record: &AuditRecord) -> Value {
     v
 }
 
-/// `GET /v2/audit` for `by`: the response body.
+/// `GET /v2/audit` for `by`: the response body. `sessions` is needed only
+/// for the harness's scope: without it (the session service not started
+/// yet) the harness gets 503 and everyone else is answered as usual.
 ///
 /// # Errors
 /// 400 for the query string, 403 for the scope, 503 when the store
-/// cannot be read.
+/// cannot be read or the harness asks before the session service runs.
 pub async fn query(
     by: Principal,
     raw_query: &str,
     audit: &AuditLog,
-    sessions: &SessionService,
+    sessions: Option<&SessionService>,
 ) -> Result<Value, WireError> {
     let params = AuditParams::parse(raw_query)?;
     match by {
@@ -318,6 +317,16 @@ pub async fn query(
             // Only a session it created and that can be read; anything
             // else (someone else's, none, corrupt, unreadable) is the same
             // 403, never a hint that it exists (#226 review).
+            let Some(sessions) = sessions else {
+                return Err(WireError {
+                    status: 503,
+                    code: "storage_unavailable",
+                    message: "the session service is not running yet: the harness's scope \
+                              cannot be checked"
+                        .into(),
+                    details: None,
+                });
+            };
             if !sessions.harness_owns(session) {
                 return Err(forbidden("not a session of the harness"));
             }
@@ -339,15 +348,16 @@ pub async fn query(
         .flatten();
     if waiting.is_some() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(params.wait_seconds);
-        while page.records.is_empty()
-            && !page.scan_limit_hit
-            && tokio::time::Instant::now() < deadline
-        {
+        while page.records.is_empty() && !page.scan_limit_hit {
             q.after_seq = page.next_after_seq.unwrap_or(q.after_seq);
-            tokio::time::sleep(POLL.min(deadline - tokio::time::Instant::now())).await;
-            if audit.tail_seq().await.map_err(store)? > q.after_seq {
-                page = audit.query(&q).await.map_err(store)?;
+            if !audit
+                .wait_after(q.after_seq, deadline)
+                .await
+                .map_err(store)?
+            {
+                break;
             }
+            page = audit.query(&q).await.map_err(store)?;
         }
         if page.next_after_seq.is_none() && q.after_seq > start {
             page.next_after_seq = Some(q.after_seq);

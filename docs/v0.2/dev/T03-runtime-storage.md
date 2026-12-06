@@ -880,10 +880,12 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - **新→旧的页**：从最新的分段往回读。序号是连续的，所以每段只考虑 `before` 以下、扫描上限还允许的那些最新记录，更旧的行只读序号就跳过；扫描上限在段内同样生效。
   因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
-- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
-- **长轮询**：每 200 毫秒看一次链尾，有新记录就从上次读到的位置继续查（不从头重扫），最长 `wait_seconds`。
+- **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
+  等待方被它唤醒后再看链尾。别的事务里写的审计记录（`AuditLog::op`，与会话记录同一事务）也会唤醒。有新记录就从上次读到的位置继续查（不从头重扫），最长 `wait_seconds`。
   扫描上限截断的页立即返回游标，不等待。同时等待的长轮询至多 16 个，超出时按 `wait_seconds = 0` 立即作答。
 测试：`queries_filter_by_every_field_and_page_newest_first`（`tests/audit.rs`）与 `tests/session_service.rs` 的 `the_audit_answers_each_principal_in_its_scope`、
 `the_audit_follows_with_after_seq_and_a_long_poll`、`the_audit_query_string_is_strict`。
