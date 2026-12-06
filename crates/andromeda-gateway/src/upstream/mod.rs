@@ -11,6 +11,6 @@ pub mod roots;
 
 pub use body::{NoTap, Outcome, Tap};
 pub use client::Client;
-pub use forward::{TapFactory, TapRequest, Upstream};
+pub use forward::{MakeTap, TapFactory, TapRequest, TappedForward, Upstream};
 pub use resolve::{Resolve, SystemResolver};
 pub use roots::Roots;

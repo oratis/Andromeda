@@ -84,6 +84,30 @@ impl CompiledRoutes {
         self.route(ModelPurpose::Triage)
     }
 
+    /// Whether no route, fallback or allow entry is configured: nothing is
+    /// admitted without a session (§4.9 `no_routes`).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty() && self.fallback.is_empty() && self.allow.is_empty()
+    }
+
+    /// Whether the route whitelist (the same set as [`Self::model_grants`])
+    /// admits `model` of `provider`: G11 for a request without a session.
+    #[must_use]
+    pub fn admits(&self, provider: &ProviderId, model: &str) -> bool {
+        self.routes
+            .iter()
+            .any(|route| route.provider == *provider && route.model == model)
+            || self
+                .fallback
+                .iter()
+                .any(|target| target.provider == *provider && target.model == model)
+            || self.allow.iter().any(|entry| {
+                entry.provider == *provider
+                    && entry.models.iter().any(|pattern| pattern.matches(model))
+            })
+    }
+
     /// The model whitelist derived from the routes: routes ∪ fallback ∪ allow,
     /// grouped by provider in id order, entries in first-seen order. This is
     /// T02's `EnvelopeRequest.model_routes` and the unattributed-request

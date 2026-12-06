@@ -1,7 +1,8 @@
 //! G14 and G15 (T05 §4.6.3): the upstream request and the response on its
-//! way back. `andromedad` plugs this into the listener as its
-//! [`Forward`](crate::proxy::Forward); attribution, admission and budgets
-//! (G10–G13) wrap it in T05-10.
+//! way back. Attribution, admission and budgets (G10–G13) and the ledger
+//! (G16) wrap it: [`Metering`](crate::meter::Metering) is the listener's
+//! [`Forward`](crate::proxy::Forward) and calls the [`TappedForward`] it
+//! wraps with a tap of its own.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -46,6 +47,23 @@ pub struct TapRequest<'a> {
 
 /// Makes the tap of a response (T05-9 supplies the usage extractor).
 pub type TapFactory = dyn Fn(&TapRequest<'_>) -> Box<dyn Tap> + Send + Sync;
+
+/// Makes the tap of one request.
+pub type MakeTap = Box<dyn FnOnce(&TapRequest<'_>) -> Box<dyn Tap> + Send>;
+
+/// G14 and G15 with the caller's tap and request id: what
+/// [`Metering`](crate::meter::Metering) wraps. [`Upstream`] is the one
+/// implementation outside tests.
+pub trait TappedForward: Send + Sync + 'static {
+    /// Calls `make_tap` once, before anything is sent, and finishes the tap
+    /// exactly once, whatever ends the exchange (T05-8).
+    fn forward_tapped(
+        &self,
+        admitted: Admitted,
+        request_id: String,
+        make_tap: MakeTap,
+    ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>>;
+}
 
 /// A tap that has not been handed to a body yet. Whatever path ends the
 /// exchange, `finish` runs exactly once: explicitly, or on drop with the
@@ -100,9 +118,33 @@ impl Upstream {
         self
     }
 
-    async fn exchange(&self, mut admitted: Admitted) -> Result<Response<GatewayBody>, Refusal> {
+    /// G14 and G15 for `admitted`, with the tap `make_tap` makes and
+    /// `request_id` in `x-andromeda-request-id`.
+    async fn respond(
+        &self,
+        admitted: Admitted,
+        request_id: &str,
+        make_tap: impl FnOnce(&TapRequest<'_>) -> Box<dyn Tap> + Send,
+    ) -> Response<GatewayBody> {
+        let mut response = match self.exchange(admitted, make_tap).await {
+            Ok(response) => response,
+            Err(refusal) => refusal_response(&refusal),
+        };
+        if let Ok(value) = HeaderValue::from_str(request_id) {
+            response
+                .headers_mut()
+                .insert("x-andromeda-request-id", value);
+        }
+        response
+    }
+
+    async fn exchange(
+        &self,
+        mut admitted: Admitted,
+        make_tap: impl FnOnce(&TapRequest<'_>) -> Box<dyn Tap>,
+    ) -> Result<Response<GatewayBody>, Refusal> {
         let mut pending = Pending {
-            tap: Some((self.taps)(&TapRequest {
+            tap: Some(make_tap(&TapRequest {
                 provider: &admitted.provider,
                 target: &admitted.target,
                 model: admitted.prepared.model.as_deref(),
@@ -334,17 +376,20 @@ impl Forward for Upstream {
     ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>> {
         Box::pin(async move {
             let id = uuid::Uuid::new_v4().to_string();
-            let mut response = match self.exchange(request).await {
-                Ok(response) => response,
-                Err(refusal) => refusal_response(&refusal),
-            };
-            if let Ok(value) = HeaderValue::from_str(&id) {
-                response
-                    .headers_mut()
-                    .insert("x-andromeda-request-id", value);
-            }
-            response
+            self.respond(request, &id, |tap_request| (self.taps)(tap_request))
+                .await
         })
+    }
+}
+
+impl TappedForward for Upstream {
+    fn forward_tapped(
+        &self,
+        admitted: Admitted,
+        request_id: String,
+        make_tap: MakeTap,
+    ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>> {
+        Box::pin(async move { self.respond(admitted, &request_id, make_tap).await })
     }
 }
 
