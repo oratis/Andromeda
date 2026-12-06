@@ -9,15 +9,19 @@
 #                   against budgets.toml [startup] container_cli_seconds (G-A3)
 #     HEALTH        the image has a HEALTHCHECK, and Docker reports the container
 #                   healthy within its 60 s start period (T12 §4.6)
-#   2 PROCESSES     PID 1 is andromeda-init; the only other resident root processes
-#                   are the privileged helper and its apt worker (T06 §4.4.3)
+#   2 PROCESSES     once the helper's startup selfcheck is over: PID 1 is
+#                   andromeda-init; the only other resident root processes are the
+#                   privileged helper and its apt worker (T06 §4.4.3), with the
+#                   capability sets and no_new_privs of /proc/<pid>/status below
 #     DAEMON        exactly one andromedad, running as andromeda
 #   3 ACCOUNTS      accounts, groups, IDs, homes and shells of 00 §2.2; no sudo, no bwrap
-#   4 STATE_LAYOUT  the state volume (00 §3.3) and the runtime directories (00 §3.2)
+#   4 STATE_LAYOUT  the state volume (00 §3.3), the runtime directories (00 §3.2)
+#                   and the helper's state directory /var/lib/andromeda-sandbox
 #   5 WORKSPACE     two volumes: $ANDROMEDA_HOME/workspace links to /workspace;
 #                   one volume: /workspace links to $ANDROMEDA_HOME/workspace
-#   7 STATELESS     a second container on fresh volumes initializes; `docker diff`
-#                   changes only /run, /tmp and the two volumes
+#   7 STATELESS     a second container on fresh volumes initializes; once its helper's
+#                   startup selfcheck is over, `docker diff` changes only /run, /tmp
+#                   and the two volumes
 #   8 LISA_VERSION  the installed LISA is the version of integrations/lisa/lisa.lock.toml
 #   9 RESTART       `docker restart` keeps the current generation; `andromeda audit verify`
 #  10 STOP          `docker stop` ends within 45 s with status 0; the audit log has
@@ -29,8 +33,15 @@
 # ANDROMEDA_TEST_<ITEM>_PENDING reason=<task>:<why> instead of _OK and is
 # never reported as passed; the last line then says PARTIAL, not OK. The
 # pull request that lands a step clears its entry, which turns those
-# checks into hard ones. While DAEMON waits, an andromedad that does run
-# fails the test, so the entry cannot outlive the step.
+# checks into hard ones. An entry cannot outlive its step (#242 review):
+#   DAEMON  on every start, andromeda-init must log its refusal of step 5 and
+#           name the task (#214: StartFailed("andromedad", "… needs T06-15 …"));
+#           and neither an andromedad process nor andromedad.sock may show up,
+#           checked after the first boot and again just before the stop.
+#   DOCTOR  `andromeda doctor --help` must still be clap's "unrecognized
+#           subcommand".
+# Any of these failing fails the test, whatever the reason: a step that
+# runs, or that fails some other way, is no longer what the entry says.
 #
 # Item 6 (G-F1) and the setuid and secret scans of item 8 need no running
 # container. They are test-display-packages.sh, test-setuid.sh and
@@ -43,10 +54,11 @@
 #   sudo tests/images/test-container-boot.sh <image>
 #
 # Exit status: 0 every asserted item passed (the last line is
-# ANDROMEDA_TEST_CONTAINER_BOOT_OK, or _PARTIAL with the pending items); 1 an item failed (the docker logs tail and
-# `andromeda --json doctor` follow); 2 usage; 77 pending: the image has no
-# /usr/bin/andromeda-init (T04-7), so nothing can boot yet. images.yml reports
-# 77 as a notice, not as a failure.
+# ANDROMEDA_TEST_CONTAINER_BOOT_OK, or _PARTIAL with the pending items); 1 an
+# item failed (the docker logs tail and `andromeda --json doctor` follow); 2
+# usage; 77 pending: the image has no /usr/bin/andromeda-init (T04-7), so
+# nothing can boot yet. images.yml reports 77 as a notice and each _PENDING
+# item as a warning (and in the step summary), not as a failure.
 #
 # Containers and volumes are named ${ANDROMEDA_TEST_PREFIX}-boot-<pid>-* and
 # removed on exit. BOOT_DEADLINE_SECONDS bounds the whole run;
@@ -59,6 +71,13 @@ readonly READY_SECONDS=60
 readonly HEALTHY_SECONDS=65
 readonly STOP_SECONDS=45
 readonly PENDING_STATUS=77
+# The capability sets of the resident root processes (T06 §4.4.3, #237), as
+# /proc/<pid>/status prints them. The helper: KILL, SETGID and SETUID in its
+# effective, permitted and bounding sets, none inheritable or ambient. The
+# apt worker: none effective, bounded by CHOWN, DAC_OVERRIDE, FOWNER,
+# FSETID, SETPCAP and SETFCAP.
+readonly HELPER_CAPS=00000000000000e0
+readonly APT_WORKER_CAPBND=000000008000011b
 
 # Bound the whole run. TERM from timeout runs the EXIT trap, which removes
 # every container and volume.
@@ -88,6 +107,8 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 #   DAEMON  T04 §4.11 step 5: andromedad started as andromeda through the
 #           launcher's kernel-daemon spec (T06-15, then T04-7)
 #   DOCTOR  `andromeda doctor` (T10)
+# While DAEMON waits, nothing measures the start time, so G-A3/container-start
+# in tests/acceptance/gates.toml must stay unenforced (tests/ci/test_images.py).
 WAITING_DAEMON=T06-15
 WAITING_DOCTOR=T10
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
@@ -190,13 +211,61 @@ wait_up() {
     up_seconds="$(since "${started}")"
 }
 
-# wait_ready <container> <start time>: wait_up, then, unless DAEMON waits,
-# until whoami answers; sets ready_seconds.
+# step5 <container> [<n>]: how often andromeda-init has logged the outcome
+# of step 5, Started("andromedad", …) or StartFailed("andromedad", …), one
+# per start of the container; then, given n, the n-th of those lines.
+step5() {
+    local logs
+    logs="$(docker logs "$1" 2>&1)" || return 1
+    awk -v want="${2:-0}" '
+        index($0, "andromeda-init: Started(\"andromedad\", ") ||
+            index($0, "andromeda-init: StartFailed(\"andromedad\", ") {
+            if (++n == want) line = $0
+        }
+        END { print n + 0; if (line != "") print line }' <<<"${logs}"
+}
+
+# wait_refused <container> <start time> <step 5 outcomes before>: while
+# DAEMON waits, the outcome of step 5 for this start must be init's refusal
+# naming the task (#214 logs: StartFailed("andromedad", "… needs T06-15 (not
+# available in this build)")). Anything else fails, whatever the cause (step
+# 5 has landed, or andromedad fails some other way): the pending items
+# would hide it (#242 review).
+wait_refused() {
+    local name="$1" started="$2" seen="$3" out count line
+    local clear="If step 5 has landed, clear WAITING_DAEMON in tests/images/test-container-boot.sh."
+    while :; do
+        out="$(step5 "${name}" $((seen + 1)))" || fail "docker logs ${name} failed"
+        count="${out%%$'\n'*}"
+        if ((count > seen)); then
+            line="${out#*$'\n'}"
+            [[ "${line}" == *'StartFailed("andromedad", '*"${WAITING_DAEMON}"* ]] && return 0
+            fail "andromeda-init did not refuse step 5 for ${WAITING_DAEMON} in ${name}, yet WAITING_DAEMON is set" \
+                "step 5 logged: ${line}" "${clear}"
+        fi
+        if [[ "$(docker inspect --format '{{.State.Running}}' "${name}" 2>/dev/null)" != true ]]; then
+            fail "container ${name} stopped before andromeda-init logged step 5" \
+                "state: $(docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}' "${name}" 2>&1)"
+        fi
+        at_most "$(since "${started}")" "${READY_SECONDS}" \
+            || fail "andromeda-init logged no outcome of step 5 within ${READY_SECONDS}s in ${name}" \
+                "WAITING_DAEMON is set (${WAITING_DAEMON}): every start must log" \
+                "  andromeda-init: StartFailed(\"andromedad\", \"… ${WAITING_DAEMON} …\")" "${clear}"
+        sleep 0.5
+    done
+}
+
+# wait_ready <container> <start time> [<step 5 outcomes before>]: wait_up;
+# then, while DAEMON waits, init's refusal of step 5 (wait_refused), else
+# until whoami answers, which sets ready_seconds.
 ready_seconds=''
 wait_ready() {
-    local name="$1" started="$2"
+    local name="$1" started="$2" seen="${3:-0}"
     wait_up "${name}" "${started}"
-    waiting DAEMON && return 0
+    if waiting DAEMON; then
+        wait_refused "${name}" "${started}" "${seen}"
+        return 0
+    fi
     until docker exec "${name}" andromeda --quiet whoami >/dev/null 2>&1; do
         if [[ "$(docker inspect --format '{{.State.Running}}' "${name}" 2>/dev/null)" != true ]]; then
             fail "container ${name} stopped before andromeda whoami answered" \
@@ -241,6 +310,97 @@ expect_paths() {
             || fail "${path}: mode ${mode}, expected ${e_mode}"
         [[ "${e_owner}" == - || "${owner}" == "${e_owner}" ]] || fail "${path}: owner ${owner}, expected ${e_owner}"
         [[ "${e_group}" == - || "${group}" == "${e_group}" ]] || fail "${path}: group ${group}, expected ${e_group}"
+    done
+}
+
+# starting: the lines of a process table (pid ppid uid program args) that
+# are a launcher (`andromeda-sandbox run …`) or a `selfcheck` under the
+# privileged helper, at any depth. Both are the helper's own program,
+# usually through /proc/self/exe.
+starting() {
+    awk '
+        {
+            args = $0
+            sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+[^ \t]+[ \t]*/, "", args)
+            n = split($4, part, "/")
+            parent[$1] = $2; pid[NR] = $1; rest[NR] = args; line[NR] = $0
+            own[NR] = (part[n] ~ /^(andromeda-sandbox|exe)$/)
+            if ($3 == 0 && part[n] == "andromeda-sandbox" && args ~ /^spawner( |$)/) helper[$1] = 1
+        }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (!own[i] || rest[i] !~ /^(run|selfcheck)( |$)/) continue
+                p = parent[pid[i]]
+                for (depth = 0; depth < 64 && p != "" && p != 0; depth++) {
+                    if (p in helper) { print line[i]; break }
+                    p = (p in parent) ? parent[p] : ""
+                }
+            }
+        }'
+}
+
+# settled <container>: sets processes to the container's process table
+# (pid ppid uid program args, without the docker exec sessions, this ps
+# among them) once the helper's startup selfcheck is over (#242 review).
+# The helper's socket appears before that selfcheck runs (T06 §4.4.1);
+# until it ends, root launchers (`andromeda-sandbox run …`) and the apt
+# channel's root `selfcheck` come and go under the helper, and so do their
+# probe directories under /var/tmp. So: `ps` until two snapshots in a row
+# agree and neither is there, within READY_SECONDS.
+processes=''
+settled() {
+    local name="$1" started previous='' snapshot busy
+    started="$(now)"
+    while :; do
+        snapshot="$(docker exec "${name}" ps -eo pid=,ppid=,uid=,args=)" || fail "ps failed in ${name}" "${snapshot}"
+        snapshot="$(awk '$1 == 1 || $2 != 0' <<<"${snapshot}")"
+        busy="$(starting <<<"${snapshot}")"
+        if [[ -z "${busy}" && "${snapshot}" == "${previous}" ]]; then
+            processes="${snapshot}"
+            return 0
+        fi
+        if ! at_most "$(since "${started}")" "${READY_SECONDS}"; then
+            [[ -n "${busy}" ]] || busy="(none; the process table kept changing)"
+            fail "the processes of ${name} did not settle within ${READY_SECONDS}s" \
+                "launchers and selfchecks under the privileged helper:" "${busy}" "last process table:" "${snapshot}"
+        fi
+        previous="${snapshot}"
+        sleep 0.5
+    done
+}
+
+# daemon_absent <container> <when>: while DAEMON waits, neither an
+# andromedad process nor its socket (#242 review).
+daemon_absent() {
+    local name="$1" when="$2" table found status=0
+    table="$(docker exec "${name}" ps -eo pid=,ppid=,uid=,args=)" || fail "ps failed in ${name}" "${table}"
+    found="$(awk '{ n = split($4, part, "/") } part[n] == "andromedad"' <<<"${table}")"
+    [[ -z "${found}" ]] || fail "andromedad runs, yet WAITING_DAEMON is set (${WAITING_DAEMON})" \
+        "found ${when} in ${name}:" "${found}" \
+        "the step has landed: clear WAITING_DAEMON in tests/images/test-container-boot.sh"
+    docker exec "${name}" test -e "${run}/andromedad.sock" || status=$?
+    case "${status}" in
+        0) fail "${run}/andromedad.sock exists, yet WAITING_DAEMON is set (${WAITING_DAEMON})" \
+            "found ${when} in ${name}" \
+            "the step has landed: clear WAITING_DAEMON in tests/images/test-container-boot.sh" ;;
+        1) ;;
+        *) fail "cannot look for ${run}/andromedad.sock in ${name} (docker exec exited ${status})" ;;
+    esac
+}
+
+# expect_status <container> <pid> <what> <field>=<hex>...: fields of
+# /proc/<pid>/status (capability sets, NoNewPrivs), compared as numbers.
+expect_status() {
+    local name="$1" pid="$2" what="$3" status pair field want got
+    shift 3
+    status="$(docker exec "${name}" cat "/proc/${pid}/status")" \
+        || fail "cannot read /proc/${pid}/status of the ${what} in ${name}" "${status}"
+    for pair in "$@"; do
+        field="${pair%%=*}"
+        want="${pair#*=}"
+        got="$(awk -v field="${field}:" '$1 == field { print $2; exit }' <<<"${status}")"
+        [[ "${got}" =~ ^[0-9a-f]+$ ]] || fail "the ${what} (pid ${pid}) has no ${field} in /proc/${pid}/status" "${status}"
+        ((16#${got} == 16#${want})) || fail "the ${what} (pid ${pid}) has ${field} ${got}, expected ${want}"
     done
 }
 
@@ -303,19 +463,21 @@ fi
 
 # --- 2. processes ------------------------------------------------------------------------
 andromeda_uid="$(in_container id -u andromeda)"
-processes="$(in_container ps -eo pid=,ppid=,uid=,args=)"
+settled "${a}"
 # The helper first: its apt worker (T06 §4.4.3) is the one other root
 # process allowed, and only as the helper's child.
 helper_pids=" "
 while read -r pid ppid uid program args; do
-    if [[ "${uid}" == 0 && "${program##*/}" == andromeda-sandbox && "${args}" == spawner* ]]; then
+    if [[ "${uid}" == 0 && "${program##*/}" == andromeda-sandbox && "${args}" =~ ^spawner( |$) ]]; then
         helper_pids+="${pid} "
     fi
 done <<<"${processes}"
 init=0
 daemons=0
 helpers=0
+helper_pid=''
 workers=0
+worker_pid=''
 strays=()
 while read -r pid ppid uid program args; do
     case "${pid}" in '' | *[!0-9]*) continue ;; esac
@@ -323,7 +485,6 @@ while read -r pid ppid uid program args; do
         [[ "${program##*/}" == andromeda-init ]] && init=1
         continue
     fi
-    [[ "${ppid}" != 0 ]] || continue          # docker exec sessions, this ps among them
     if [[ "${program##*/}" == andromedad ]]; then
         [[ "${uid}" == "${andromeda_uid}" ]] || fail "andromedad (pid ${pid}) runs as uid ${uid}, not andromeda (${andromeda_uid})"
         daemons=$((daemons + 1))
@@ -331,8 +492,12 @@ while read -r pid ppid uid program args; do
     if [[ "${uid}" == 0 ]]; then
         if [[ "${helper_pids}" == *" ${pid} "* ]]; then
             helpers=$((helpers + 1))
-        elif [[ "${helper_pids}" == *" ${ppid} "* && "${args}" == apt-worker* ]]; then
+            helper_pid="${pid}"
+        # The apt worker is the helper re-executed through /proc/self/exe.
+        elif [[ "${helper_pids}" == *" ${ppid} "* && "${program##*/}" =~ ^(andromeda-sandbox|exe)$ \
+            && "${args}" =~ ^apt-worker( |$) ]]; then
             workers=$((workers + 1))
+            worker_pid="${pid}"
         else
             strays+=("pid ${pid}: ${program} ${args}")
         fi
@@ -342,10 +507,18 @@ done <<<"${processes}"
 ((helpers == 1)) || fail "expected one privileged helper (andromeda-sandbox spawner) running as root, found ${helpers}"
 ((workers <= 1)) || fail "expected at most one apt worker under the privileged helper, found ${workers}"
 ((${#strays[@]} == 0)) || fail "root processes besides andromeda-init, the privileged helper and its apt worker:" "${strays[@]}"
+# What #237 fixed (T06 §4.4.3): the helper keeps only what it needs to start
+# spawns as other accounts, and the apt worker only what apt needs as root.
+expect_status "${a}" "${helper_pid}" "privileged helper" CapInh=0 CapPrm="${HELPER_CAPS}" \
+    CapEff="${HELPER_CAPS}" CapBnd="${HELPER_CAPS}" CapAmb=0 NoNewPrivs=1
+if [[ -n "${worker_pid}" ]]; then
+    expect_status "${a}" "${worker_pid}" "apt worker" CapEff=0 CapBnd="${APT_WORKER_CAPBND}"
+fi
 ok PROCESSES "helpers=${helpers} apt_workers=${workers}"
 if waiting DAEMON; then
     ((daemons == 0)) || fail "andromedad runs, yet WAITING_DAEMON is set (${WAITING_DAEMON})" \
         "the step has landed: clear WAITING_DAEMON in tests/images/test-container-boot.sh"
+    daemon_absent "${a}" "after the first boot"
     pending_item DAEMON "$(why DAEMON init-step-5)"
 else
     ((daemons == 1)) || fail "expected one andromedad, found ${daemons}"
@@ -391,6 +564,8 @@ ${run}                      directory      755  andromeda  andromeda
 ${run}/spawner.sock         socket         600  andromeda  -
 /run/andromeda-sandbox      directory      700  root       -
 /run/user/1000              directory      700  agent      -
+# The helper's [spawner] state_dir (T06 §4.4.3), shipped by the image.
+/var/lib/andromeda-sandbox  directory      700  root       root
 EOF
 # What andromedad makes.
 if waiting DAEMON; then
@@ -424,6 +599,9 @@ volume "${fresh}-state"
 volume "${fresh}-ws"
 start "${fresh}" -v "${fresh}-state:${home}" -v "${fresh}-ws:/workspace"
 wait_ready "${fresh}" "$(now)"
+# The helper's startup selfcheck makes probe directories under /var/tmp and
+# removes them again: diff once it is over (#242 review).
+settled "${fresh}"
 changes=()
 # Into a variable first: a failing `docker diff` inside the here-string below
 # would leave the loop nothing to read, and STATELESS would pass (#176 review).
@@ -456,11 +634,15 @@ generation() {
         || fail "andromeda --json gen list gave no current generation" "${out}"
 }
 before=''
-if ! waiting DAEMON && has_cli gen list; then
+refused=0
+if waiting DAEMON; then
+    # The restart must log a refusal of its own.
+    refused="$(step5 "${a}")" || fail "docker logs ${a} failed"
+elif has_cli gen list; then
     before="$(generation)"
 fi
 require "restart ${a}" docker restart "${a}" >/dev/null
-wait_ready "${a}" "$(now)"
+wait_ready "${a}" "$(now)" "${refused}"
 if waiting DAEMON; then
     pending_item RESTART_GENERATION "$(why DAEMON no-andromedad)"
     pending_item AUDIT_VERIFY "$(why DAEMON no-andromedad)"
@@ -481,6 +663,11 @@ ok RESTART "generation=${before:-pending}"
 
 # --- andromeda doctor (T10) -------------------------------------------------------------
 if waiting DOCTOR; then
+    # has_cli fails on anything but "unrecognized subcommand" (#242 review).
+    if has_cli doctor; then
+        fail "andromeda doctor exists, yet WAITING_DOCTOR is set (${WAITING_DOCTOR})" \
+            "the step has landed: clear WAITING_DOCTOR in tests/images/test-container-boot.sh"
+    fi
     pending_item DOCTOR "$(why DOCTOR no-doctor-command)"
 else
     report="$(in_container andromeda --json doctor)" || fail "andromeda --json doctor failed"
@@ -497,7 +684,10 @@ stops() { # how often daemon.stopping occurs in the audit query's answer
     "${PYTHON}" -c 'import sys; print(sys.argv[1].count("daemon.stopping"))' "${out}"
 }
 before=''
-if ! waiting DAEMON && has_cli audit query; then
+if waiting DAEMON; then
+    # Still no andromedad after the restart and everything above.
+    daemon_absent "${a}" "before the stop"
+elif has_cli audit query; then
     before="$(stops)"
 fi
 t0="$(now)"
