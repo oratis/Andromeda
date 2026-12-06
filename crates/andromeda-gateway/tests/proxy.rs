@@ -35,7 +35,16 @@ impl Forward for Echo {
         &self,
         request: Admitted,
     ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>> {
+        let debug = format!("{request:?}");
+        let names: Vec<String> = request
+            .headers
+            .keys()
+            .map(|n| n.as_str().to_owned())
+            .collect();
         let seen = json!({
+            "debug": debug,
+            "headers": names,
+            "query_key": request.target.query_key,
             "provider": request.prepared.provider.as_str(),
             "model": request.prepared.model,
             "stream": request.prepared.stream,
@@ -82,6 +91,9 @@ impl Handoff for Proxy {
                     .as_bytes(),
                 )
                 .await;
+            // Like a tunnel: open until the client goes away.
+            let mut rest = [0_u8; 64];
+            while matches!(stream.read(&mut rest).await, Ok(n) if n > 0) {}
         })
     }
 }
@@ -147,6 +159,7 @@ async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(Arc::clone(&gateway).serve(listener));
+    tokio::task::yield_now().await;
     Harness {
         address,
         token,
@@ -423,4 +436,209 @@ async fn proc_net_tcp_finds_this_process_as_the_peer() {
     let local = server.local_addr().unwrap();
     assert_eq!(remote, client.local_addr().unwrap());
     assert_eq!(ProcNetTcp.peer_uid(local, remote), Some(uid));
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+/// Adversarial (#180 review, G8): a disabled provider is unknown, even
+/// without a key to check (the built-in `local` is disabled and has none).
+#[tokio::test]
+async fn a_disabled_provider_is_refused() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let auth = bearer(&harness.token);
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/compat/local/chat/completions",
+            &[
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+            ],
+            r#"{"model":"llama","messages":[]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(json_body(&answer)["error"], "provider_unknown");
+    assert!(harness.seen.0.lock().unwrap().is_empty());
+}
+
+/// Adversarial (#180 review): the forwarder never gets the gateway token:
+/// not in the headers, not as Gemini's `key`, not through `Debug`.
+#[tokio::test]
+async fn the_token_does_not_reach_the_forwarder() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let auth = bearer(&harness.token);
+    for (path, headers, body) in [
+        (
+            "/compat/_auto/chat/completions".to_owned(),
+            vec![
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            r#"{"model":"@openrouter/m","messages":[]}"#,
+        ),
+        (
+            "/anthropic/v1/messages".to_owned(),
+            vec![
+                ("x-api-key", harness.token.as_str()),
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            r#"{"model":"claude-x","messages":[]}"#,
+        ),
+    ] {
+        let (status, answer) = exchange(harness.address, &post(&path, &headers, body)).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        let seen = json_body(&answer);
+        assert!(!seen["debug"].as_str().unwrap().contains("agw_"), "{seen}");
+        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+            assert!(
+                !seen["headers"].as_array().unwrap().contains(&json!(name)),
+                "{seen}"
+            );
+        }
+        assert!(!answer.contains(&harness.token));
+    }
+}
+
+/// G1: past `max_connections` a connection is closed at once; a tunnel
+/// handed to the egress proxy does not count (#180 review, Track B).
+#[tokio::test]
+async fn connections_are_limited_and_tunnels_do_not_count() {
+    let config = GatewayConfig {
+        max_connections: 1,
+        ..GatewayConfig::default()
+    };
+    let harness = start(Some(PEER), config).await;
+    // A tunnel stays open; the gateway still serves.
+    let mut tunnel = TcpStream::connect(harness.address).await.unwrap();
+    tunnel
+        .write_all(b"CONNECT api.example.com:443 HTTP/1.1\r\nhost: api.example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0_u8; 64];
+    let _ = tunnel.read(&mut buf).await.unwrap();
+    let (status, _) = exchange(
+        harness.address,
+        format!(
+            "GET /anthropic/v1/models HTTP/1.1\r\nhost: x\r\nx-api-key: {}\r\nconnection: close\r\n\r\n",
+            harness.token
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // A gateway connection that has not sent its line holds the one place.
+    let held = TcpStream::connect(harness.address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut refused = TcpStream::connect(harness.address).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(2), refused.read(&mut buf))
+        .await
+        .expect("closed at once");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    drop((held, tunnel));
+}
+
+/// G1: a client that sends nothing is closed after the header timeout.
+#[tokio::test]
+async fn a_silent_client_is_closed() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let mut silent = TcpStream::connect(harness.address).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut buf = [0_u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(20), silent.read(&mut buf))
+        .await
+        .expect("closed by the gateway");
+    assert!(matches!(read, Ok(0) | Err(_)));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(9) && waited < Duration::from_secs(15),
+        "{waited:?}"
+    );
+}
+
+/// G6: when the body memory is taken, a request waits `queue_timeout` and
+/// gets 503 `gateway_busy`.
+#[tokio::test]
+async fn a_full_body_quota_is_busy() {
+    let config = GatewayConfig {
+        request_body_bytes: 2048,
+        body_memory_bytes: 2048,
+        queue_timeout_seconds: 1,
+        ..GatewayConfig::default()
+    };
+    let harness = start(Some(PEER), config).await;
+    let key = ("x-api-key", harness.token.as_str());
+    let json = ("content-type", "application/json");
+    // Announces 2000 bytes and sends ten: its share stays taken.
+    let mut slow = TcpStream::connect(harness.address).await.unwrap();
+    slow.write_all(
+        format!(
+            "POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\nx-api-key: {}\r\n\
+             content-type: application/json\r\ncontent-length: 2000\r\n\r\n{{\"model\":",
+            harness.token
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[key, json],
+            r#"{"model":"claude-x","messages":[]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(json_body(&answer)["error"], "gateway_busy");
+    drop(slow);
+    // A GET takes no share: it is served even now.
+    let (status, _) = exchange(
+        harness.address,
+        format!(
+            "GET /anthropic/v1/models HTTP/1.1\r\nhost: x\r\nx-api-key: {}\r\nconnection: close\r\n\r\n",
+            harness.token
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+/// G4: past 20 failures a minute each failure is answered after a delay.
+#[tokio::test]
+async fn failed_tokens_are_slowed_down() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let fake = format!("agw_{}", "0".repeat(64));
+    let request = post(
+        "/anthropic/v1/messages",
+        &[("x-api-key", &fake), ("content-type", "application/json")],
+        "{}",
+    );
+    for _ in 0..20 {
+        let started = std::time::Instant::now();
+        assert_eq!(exchange(harness.address, &request).await.0, 401);
+        assert!(started.elapsed() < Duration::from_millis(900));
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(exchange(harness.address, &request).await.0, 401);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+/// The gateway refuses to serve anywhere but loopback (T05 §4.6.1).
+#[tokio::test]
+async fn the_gateway_serves_only_on_loopback() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let wide = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let refused = Arc::clone(&harness.gateway).serve(wide).await;
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }

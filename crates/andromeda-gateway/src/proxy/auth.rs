@@ -2,6 +2,7 @@
 //! peer uid it is bound to, and the global limit on failed attempts.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -85,9 +86,11 @@ pub trait PeerUid: Send + Sync {
     fn peer_uid(&self, local: SocketAddr, remote: SocketAddr) -> Option<u32>;
 }
 
-/// Linux: the client socket's owner from `/proc/net/tcp`. The client end of
-/// a loopback connection is listed with its own address as local and the
-/// gateway's as remote, and its `uid` column is the uid that created it.
+/// Linux: the client socket's owner from `/proc/net/tcp` (IPv4) or
+/// `/proc/net/tcp6` (IPv6, including IPv4-mapped peers of a `[::]`
+/// listener). The client end of a loopback connection is listed with its
+/// own address as local and the gateway's as remote, and its `uid` column
+/// is the uid that created it.
 ///
 /// T05 §4.6.2 names `sock_diag`; this reads the same kernel table through
 /// procfs, which needs no netlink code and no `unsafe`.
@@ -96,24 +99,47 @@ pub struct ProcNetTcp;
 
 impl PeerUid for ProcNetTcp {
     fn peer_uid(&self, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
-        let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+        let v4 = local.is_ipv4() && remote.is_ipv4();
+        let table = std::fs::read_to_string(if v4 {
+            "/proc/net/tcp"
+        } else {
+            "/proc/net/tcp6"
+        })
+        .ok()?;
         uid_in_table(&table, local, remote)
     }
 }
 
+/// An address as the kernel prints it in `/proc/net/tcp*`: each 32-bit word
+/// of the network-order address as a native-endian integer, then the port.
+/// IPv4 addresses are written in IPv4 form when both ends are IPv4, else
+/// IPv4-mapped (the `tcp6` table's form).
+fn kernel_form(ip: IpAddr, port: u16, v4_table: bool) -> Option<String> {
+    let words = |octets: &[u8]| {
+        octets.chunks(4).fold(String::new(), |mut out, word| {
+            let _ = write!(
+                out,
+                "{:08X}",
+                u32::from_ne_bytes([word[0], word[1], word[2], word[3]])
+            );
+            out
+        })
+    };
+    let address = match (ip, v4_table) {
+        (IpAddr::V4(v4), true) => words(&v4.octets()),
+        (IpAddr::V4(v4), false) => words(&v4.to_ipv6_mapped().octets()),
+        (IpAddr::V6(v6), false) => words(&v6.octets()),
+        (IpAddr::V6(_), true) => return None,
+    };
+    Some(format!("{address}:{port:04X}"))
+}
+
 /// The `uid` of the row whose local address is `remote` and whose remote
-/// address is `local` (IPv4 only: the gateway listens on 127.0.0.1).
+/// address is `local`.
 fn uid_in_table(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
-    let (IpAddr::V4(local_ip), IpAddr::V4(remote_ip)) = (local.ip(), remote.ip()) else {
-        return None;
-    };
-    // The kernel prints the address as the native-endian integer of its
-    // network-order bytes, and the port as a number.
-    let encode = |ip: std::net::Ipv4Addr, port: u16| {
-        format!("{:08X}:{port:04X}", u32::from_ne_bytes(ip.octets()))
-    };
-    let client = encode(remote_ip, remote.port());
-    let server = encode(local_ip, local.port());
+    let v4 = local.is_ipv4() && remote.is_ipv4();
+    let client = kernel_form(remote.ip(), remote.port(), v4)?;
+    let server = kernel_form(local.ip(), local.port(), v4)?;
     let mut matches = table.lines().skip(1).filter_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
         (fields.get(1)?.eq_ignore_ascii_case(&client)
@@ -127,48 +153,44 @@ fn uid_in_table(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u3
     matches.all(|other| other == uid).then_some(uid)
 }
 
-/// Whether this platform can tell the peer's uid.
-#[derive(Clone, Copy)]
-pub enum PeerCheck<'a> {
-    /// The uid is checked; an unknown uid is refused.
-    Required(&'a dyn PeerUid),
-    /// No peer uids here (the posture report says so, T05 §4.6.2).
-    Unsupported,
+/// What the gateway knows about the connection's peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peer {
+    /// This platform has no peer uids (the posture report says so, T05
+    /// §4.6.2): tokens are not bound.
+    Unchecked,
+    /// Looked up once when the connection was accepted; `None` when the
+    /// lookup failed, which refuses every request on it.
+    Uid(Option<u32>),
 }
+
+/// The one message for every token failure: an unknown, expired or
+/// misbound token look the same, so a stolen token's validity is not
+/// revealed (#180 review).
+const NOT_ACCEPTED: &str = "the gateway token was not accepted";
 
 /// Verifies `token` and its binding to the connection's peer uid (G4).
 ///
 /// # Errors
 /// 401 `principal_unknown` for an unknown or expired token, a peer uid that
-/// differs from the token's, or a peer uid that cannot be found where it is
-/// required.
+/// differs from the token's, a token bound to no uid where peers are
+/// checked, or a peer uid that could not be found.
 pub fn authenticate(
     store: &TokenStore,
     token: &str,
-    peer: PeerCheck<'_>,
-    local: SocketAddr,
-    remote: SocketAddr,
+    peer: Peer,
     now: DateTime<Utc>,
 ) -> Result<TokenMatch, Refusal> {
     let Some(found) = store.verify(token.as_bytes(), now) else {
-        return Err(Refusal::unauthorized("unknown or expired gateway token"));
+        return Err(Refusal::unauthorized(NOT_ACCEPTED));
     };
-    if let (PeerCheck::Required(lookup), Some(bound)) = (peer, found.uid) {
-        match lookup.peer_uid(local, remote) {
-            Some(uid) if uid == bound => {}
-            Some(_) => {
-                return Err(Refusal::unauthorized(
-                    "this token belongs to another account",
-                ));
-            }
-            None => {
-                return Err(Refusal::unauthorized(
-                    "the caller's account cannot be determined",
-                ));
-            }
-        }
+    match (peer, found.uid) {
+        (Peer::Unchecked, _) => Ok(found),
+        (Peer::Uid(Some(uid)), Some(bound)) if uid == bound => Ok(found),
+        // Another account, an unknown peer, or a token bound to nobody
+        // (usable from any account where peers are checked).
+        (Peer::Uid(_), _) => Err(Refusal::unauthorized(NOT_ACCEPTED)),
     }
-    Ok(found)
 }
 
 /// Failed authentications across all ports: past 20 a minute, each further
@@ -306,6 +328,65 @@ mod tests {
         }
         let other: SocketAddr = "127.0.0.1:50001".parse().unwrap();
         assert_eq!(uid_in_table(table, local, other), None);
+    }
+
+    /// #180 review: a `[::1]` or `[::]` listener is looked up in `tcp6`,
+    /// IPv4-mapped peers included.
+    #[test]
+    fn ipv6_and_mapped_peers_are_read_from_tcp6() {
+        if !cfg!(target_endian = "little") {
+            return;
+        }
+        let table = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000001000000:C350 00000000000000000000000001000000:1E64 01 00000000:00000000 00:00000000 00000000  1002        0 1 1\n\
+   1: 0000000000000000FFFF00000100007F:C351 0000000000000000FFFF00000100007F:1E64 01 00000000:00000000 00:00000000 00000000  1003        0 2 1\n";
+        let local: SocketAddr = "[::1]:7780".parse().unwrap();
+        let remote: SocketAddr = "[::1]:50000".parse().unwrap();
+        assert_eq!(uid_in_table(table, local, remote), Some(1002));
+        let local: SocketAddr = "[::ffff:127.0.0.1]:7780".parse().unwrap();
+        let remote: SocketAddr = "[::ffff:127.0.0.1]:50001".parse().unwrap();
+        assert_eq!(uid_in_table(table, local, remote), Some(1003));
+    }
+
+    fn store_with(uid: Option<u32>) -> (tempfile::TempDir, TokenStore, String) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (backend, _) = crate::FileBackend::open(&dir.path().join("s")).unwrap();
+        let (store, _) = TokenStore::open(&backend, Utc::now()).unwrap();
+        let token = store
+            .issue(crate::TokenLabel::Lisa, uid, None, None, Utc::now())
+            .unwrap()
+            .value()
+            .to_owned();
+        (dir, store, token)
+    }
+
+    /// Adversarial (#180 review): where peers are checked, a token bound to
+    /// no uid is refused (it would work from any account, `agent`
+    /// included), as are another account and an unknown peer; every
+    /// refusal reads the same.
+    #[test]
+    fn tokens_are_bound_to_their_account() {
+        let (_dir, store, unbound) = store_with(None);
+        let refused =
+            authenticate(&store, &unbound, Peer::Uid(Some(1001)), Utc::now()).unwrap_err();
+        assert_eq!(
+            (refused.status, refused.message.as_str()),
+            (401, NOT_ACCEPTED)
+        );
+        assert!(authenticate(&store, &unbound, Peer::Unchecked, Utc::now()).is_ok());
+        let (_dir, store, bound) = store_with(Some(1001));
+        assert!(authenticate(&store, &bound, Peer::Uid(Some(1001)), Utc::now()).is_ok());
+        for peer in [Peer::Uid(Some(1002)), Peer::Uid(None)] {
+            let refused = authenticate(&store, &bound, peer, Utc::now()).unwrap_err();
+            assert_eq!(refused.message, NOT_ACCEPTED);
+        }
+        let unknown = authenticate(
+            &store,
+            &TOKEN.replace('0', "9"),
+            Peer::Unchecked,
+            Utc::now(),
+        );
+        assert_eq!(unknown.unwrap_err().message, NOT_ACCEPTED);
     }
 
     #[test]

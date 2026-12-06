@@ -10,7 +10,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::refusal::Refusal;
-use super::route::{Method, ProviderRef, Target, unknown_provider};
+use super::route::{Method, ProviderRef, Target, provider as enabled_provider, unknown_provider};
 use crate::registry::{CompiledProviders, Family};
 
 /// The provider `_auto` uses for a model without `@<id>/` (T05 §4.6.1).
@@ -169,9 +169,7 @@ fn resolve_auto(
     if upstream_model.is_empty() {
         return Err(Refusal::bad_request("model", "the model name is empty"));
     }
-    let registered = providers
-        .get(&provider)
-        .ok_or_else(|| unknown_provider(provider.as_str()))?;
+    let registered = enabled_provider(providers, &provider)?;
     if registered.family != Family::Openai {
         return Err(Refusal::bad_request(
             "model",
@@ -229,8 +227,10 @@ impl<'de> Visitor<'de> for Members {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut members: Vec<(String, Box<RawValue>)> = Vec::new();
+        // Linear in the number of keys: the body's size is the client's.
+        let mut seen = std::collections::HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if members.iter().any(|(seen, _)| *seen == key) {
+            if !seen.insert(key.clone()) {
                 return Err(serde::de::Error::custom(format!("{DUPLICATE} {key:?}")));
             }
             let value: Box<RawValue> = map.next_value()?;
@@ -354,7 +354,18 @@ mod tests {
         assert_eq!(refusal.reason, Some("include_usage"));
         let with = r#"{"model":"gpt-5","stream":true,"stream_options":{"include_usage":true}}"#;
         assert!(run("POST", "/openai/chat/completions", with).is_ok());
-        assert!(run("POST", "/compat/local/chat/completions", without).is_ok());
+        // `local` (enabled here; it ships disabled) does not need usage.
+        let models = crate::registry::compile_models(
+            crate::registry::BUILTIN_PROVIDERS,
+            Some("schema = 1\n[[provider]]\nid = \"local\"\nenabled = true\n"),
+            None,
+            &crate::secrets::SecretIndex::default(),
+        )
+        .unwrap()
+        .0;
+        let local =
+            parse_target("POST", "/compat/local/chat/completions", models.providers()).unwrap();
+        assert!(prepare(&local, without.as_bytes().to_vec(), models.providers()).is_ok());
         assert!(run("POST", "/openai/chat/completions", r#"{"model":"gpt-5"}"#).is_ok());
     }
 

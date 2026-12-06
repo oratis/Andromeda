@@ -25,8 +25,9 @@ pub enum RouteKind {
     Auxiliary,
 }
 
-/// An allowed request target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An allowed request target. Its `Debug` hides `query_key`, which is a
+/// gateway token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Target {
     pub provider: ProviderRef,
     pub family: Family,
@@ -44,6 +45,24 @@ pub struct Target {
     pub query: Option<String>,
     /// Gemini's `key` query parameter, removed from the forwarded query.
     pub query_key: Option<String>,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Target")
+            .field("provider", &self.provider)
+            .field("family", &self.family)
+            .field("method", &self.method)
+            .field("suffix", &self.suffix)
+            .field("route", &self.route)
+            .field("kind", &self.kind)
+            .field("path_model", &self.path_model)
+            .field("path_stream", &self.path_stream)
+            .field("query", &self.query)
+            .field("query_key", &self.query_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,9 +190,7 @@ fn split_prefix<'a>(
             continue;
         };
         let id = ProviderId::new(name).expect("built-in provider ids are valid");
-        if providers.get(&id).is_none() {
-            return Err(unknown_provider(name));
-        }
+        provider(providers, &id)?;
         return Ok((ProviderRef::Fixed(id), family, suffix));
     }
     let Some(rest) = path.strip_prefix("/compat/") else {
@@ -189,9 +206,7 @@ fn split_prefix<'a>(
     let Ok(id) = ProviderId::new(id) else {
         return Err(Refusal::not_found("no such gateway path"));
     };
-    let Some(provider) = providers.get(&id) else {
-        return Err(unknown_provider(id.as_str()));
-    };
+    let provider = provider(providers, &id)?;
     if provider.family != Family::Openai {
         return Err(Refusal::not_found(format!(
             "provider {id} speaks the {} protocol; use its own prefix",
@@ -322,14 +337,24 @@ fn filter_query(
     Ok((kept, key))
 }
 
-/// The registered provider of a resolved request.
+/// G8: the provider, registered **and enabled**. A disabled provider is
+/// unknown to clients, even with its key still stored (T05 §4.6.3).
+///
+/// # Errors
+/// 422 `provider_unknown`.
 pub(crate) fn provider<'p>(
     providers: &'p CompiledProviders,
     id: &ProviderId,
 ) -> Result<&'p Provider, Refusal> {
-    providers
-        .get(id)
-        .ok_or_else(|| unknown_provider(id.as_str()))
+    match providers.get(id) {
+        Some(provider) if provider.enabled => Ok(provider),
+        Some(_) => Err(Refusal::new(
+            422,
+            "provider_unknown",
+            format!("provider {id} is disabled"),
+        )),
+        None => Err(unknown_provider(id.as_str())),
+    }
 }
 
 #[cfg(test)]
@@ -457,6 +482,53 @@ pub(crate) mod tests {
             assert!(parse("POST", &path).is_err(), "{model:?}");
         }
         assert!(parse("GET", &format!("/openai/models/{}", "m".repeat(128))).is_ok());
+    }
+
+    /// Adversarial (#180 review, G8): a disabled provider is unknown under
+    /// its own prefix, under `/compat/`, and through `_auto`, even with its
+    /// key stored.
+    #[test]
+    fn disabled_providers_are_unknown() {
+        let models = compile_models(
+            BUILTIN_PROVIDERS,
+            Some("schema = 1\n[[provider]]\nid = \"anthropic\"\nenabled = false\n[[provider]]\nid = \"openrouter\"\nenabled = false\n"),
+            None,
+            &SecretIndex::default(),
+        )
+        .unwrap()
+        .0;
+        for path in [
+            "/anthropic/v1/messages",
+            "/compat/openrouter/chat/completions",
+        ] {
+            let refusal = parse_target("POST", path, models.providers()).unwrap_err();
+            assert_eq!(
+                (refusal.status, refusal.code),
+                (422, "provider_unknown"),
+                "{path}"
+            );
+            assert!(refusal.message.contains("disabled"));
+        }
+        let auto =
+            parse_target("POST", "/compat/_auto/chat/completions", models.providers()).unwrap();
+        for model in ["@openrouter/x", "@local/llama"] {
+            let body = format!(r#"{{"model":"{model}"}}"#).into_bytes();
+            let refusal = super::super::body::prepare(&auto, body, models.providers()).unwrap_err();
+            assert_eq!(refusal.code, "provider_unknown", "{model}");
+        }
+    }
+
+    /// #180 review: `Debug` never shows Gemini's `key` (a gateway token).
+    #[test]
+    fn the_query_key_is_not_printed() {
+        let target = parse(
+            "POST",
+            "/gemini/v1beta/models/m:generateContent?key=agw_secret_token",
+        )
+        .unwrap();
+        let printed = format!("{target:?}");
+        assert!(!printed.contains("agw_secret_token"), "{printed}");
+        assert!(printed.contains("<redacted>"));
     }
 
     /// Adversarial: only `beta=true` (Anthropic) and `alt=sse` / `key`

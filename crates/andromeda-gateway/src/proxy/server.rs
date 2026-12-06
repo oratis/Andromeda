@@ -24,7 +24,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::auth::{FailureLimiter, PeerCheck, PeerUid, authenticate, presented};
+use super::auth::{FailureLimiter, Peer, PeerUid, authenticate, presented};
 use super::body::{Prepared, check_content_type, prepare};
 use super::handoff::{FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line};
 use super::refusal::Refusal;
@@ -40,24 +40,49 @@ pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BLOCKING_PARSE_BYTES: usize = 256 * 1024;
 /// The body memory quota is counted in KiB, so it fits a semaphore.
 const QUOTA_UNIT: u64 = 1024;
+/// How long a client may take to send a whole request body (G6): a slow
+/// body would otherwise hold its quota share and a connection for ever.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// The headers that carry a gateway token (§4.6.2), removed after G4 so no
+/// later stage can log or forward the token.
+const TOKEN_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
 
 /// A response body: whole for the gateway's own answers, streamed for the
 /// upstream's (T05-8).
 pub type GatewayBody = BoxBody<Bytes, std::io::Error>;
 
-/// A request that passed G1–G9.
-#[derive(Debug)]
+/// A request that passed G1–G9. The gateway token is gone from it: its
+/// headers and Gemini's `key` were removed after G4, and `Debug` prints
+/// header names and the body's size only.
 pub struct Admitted {
     pub target: Target,
     pub prepared: Prepared,
     pub token: TokenMatch,
-    /// The client's headers, as received. The upstream request is rebuilt
-    /// from an allowlist (T05 §4.6.5), never forwarded wholesale.
+    /// The client's headers without the token headers. The upstream request
+    /// is rebuilt from an allowlist (T05 §4.6.5), never forwarded wholesale.
     pub headers: HeaderMap,
     pub remote: SocketAddr,
     /// Holds the request's share of the body memory quota until the
     /// forwarder drops it (G16 releases it).
     pub quota: OwnedSemaphorePermit,
+}
+
+impl std::fmt::Debug for Admitted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.keys().map(http::HeaderName::as_str).collect();
+        formatter
+            .debug_struct("Admitted")
+            .field("target", &self.target)
+            .field("provider", &self.prepared.provider)
+            .field("model", &self.prepared.model)
+            .field("stream", &self.prepared.stream)
+            .field("body_bytes", &self.prepared.body.len())
+            .field("token", &(self.token.id, self.token.label))
+            .field("headers", &names)
+            .field("remote", &self.remote)
+            .field("quota_kib", &self.quota.num_permits())
+            .finish_non_exhaustive()
+    }
 }
 
 /// G10–G16, provided by `andromedad`.
@@ -74,7 +99,9 @@ pub struct GatewayParts {
     pub models: Arc<CompiledModels>,
     pub tokens: Arc<TokenStore>,
     pub secrets: Arc<SecretStore>,
-    /// `None` on platforms without peer uids (T05 §4.6.2).
+    /// How the peer uid is found; `None` takes the platform's own
+    /// (`/proc/net/tcp*` on Linux) and, where there is none, leaves tokens
+    /// unbound (T05 §4.6.2: the posture report says so).
     pub peer: Option<Arc<dyn PeerUid>>,
     pub forward: Arc<dyn Forward>,
     /// The egress proxy sharing the listener; `None` answers every
@@ -109,7 +136,7 @@ impl Gateway {
             models: RwLock::new(parts.models),
             tokens: parts.tokens,
             secrets: parts.secrets,
-            peer: parts.peer,
+            peer: parts.peer.or_else(platform_peer),
             forward: parts.forward,
             handoff: parts.handoff,
             stopped: AtomicBool::new(false),
@@ -135,8 +162,21 @@ impl Gateway {
     }
 
     /// Accepts connections until the task is dropped. G1: past
-    /// `max_connections` a new connection is closed at once.
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+    /// `max_connections` a new connection is closed at once; a connection
+    /// handed to the egress proxy gives its place back, since its tunnel can
+    /// live long and the proxy limits tunnels itself (T06 §4.9.3).
+    ///
+    /// # Errors
+    /// When `listener` is not on a loopback address (the gateway is never
+    /// reachable from outside the machine, T05 §4.6.1), or its address
+    /// cannot be read.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        if !listener.local_addr()?.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the model gateway listens on loopback only",
+            ));
+        }
         loop {
             let Ok((stream, remote)) = listener.accept().await else {
                 // EMFILE and the like: back off instead of spinning.
@@ -149,13 +189,17 @@ impl Gateway {
             };
             let gateway = Arc::clone(&self);
             tokio::spawn(async move {
-                let _permit = permit;
-                gateway.connection(stream, remote).await;
+                gateway.connection(stream, remote, permit).await;
             });
         }
     }
 
-    async fn connection(self: Arc<Self>, mut stream: TcpStream, remote: SocketAddr) {
+    async fn connection(
+        self: Arc<Self>,
+        mut stream: TcpStream,
+        remote: SocketAddr,
+        permit: OwnedSemaphorePermit,
+    ) {
         let Ok(local) = stream.local_addr() else {
             return;
         };
@@ -172,6 +216,7 @@ impl Gateway {
         if let Some(handoff) = &self.handoff
             && handoff.claims(line)
         {
+            drop(permit);
             handoff.handle(stream, read).await;
             return;
         }
@@ -179,25 +224,40 @@ impl Gateway {
             let _ = stream.write_all(&plain_400("not a gateway request")).await;
             return;
         }
+        // Once per connection, off the async workers: the uid of a
+        // connection does not change.
+        let peer = match &self.peer {
+            None => Peer::Unchecked,
+            Some(lookup) => {
+                let lookup = Arc::clone(lookup);
+                Peer::Uid(
+                    tokio::task::spawn_blocking(move || lookup.peer_uid(local, remote))
+                        .await
+                        .ok()
+                        .flatten(),
+                )
+            }
+        };
         let gateway = Arc::clone(&self);
         let service = service_fn(move |request| {
             let gateway = Arc::clone(&gateway);
-            async move { Ok::<_, Infallible>(gateway.handle(request, local, remote).await) }
+            async move { Ok::<_, Infallible>(gateway.handle(request, remote, peer).await) }
         });
         let _ = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(HEADER_TIMEOUT)
             .serve_connection(TokioIo::new(Rewind::new(read, stream)), service)
             .await;
+        drop(permit);
     }
 
     async fn handle(
         &self,
         request: Request<Incoming>,
-        local: SocketAddr,
         remote: SocketAddr,
+        peer: Peer,
     ) -> Response<GatewayBody> {
-        match self.admit(request, local, remote).await {
+        match self.admit(request, remote, peer).await {
             Ok(admitted) => self.forward.forward(admitted).await,
             Err(refusal) => refusal_response(&refusal),
         }
@@ -207,10 +267,10 @@ impl Gateway {
     async fn admit(
         &self,
         request: Request<Incoming>,
-        local: SocketAddr,
         remote: SocketAddr,
+        peer: Peer,
     ) -> Result<Admitted, Refusal> {
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         // A later request on a kept-alive connection is parsed by hyper:
         // it must be origin-form too.
         if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
@@ -220,7 +280,7 @@ impl Gateway {
         let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
         // G2 and G5 together: the route whitelist is public (T05 §4.6.4),
         // and the token's place (Gemini's `key`) depends on the query.
-        let target = parse_target(parts.method.as_str(), path_and_query, models.providers())?;
+        let mut target = parse_target(parts.method.as_str(), path_and_query, models.providers())?;
         // G3.
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Refusal::new(
@@ -230,7 +290,7 @@ impl Gateway {
             ));
         }
         // G4.
-        let token = match self.authenticate(&target, &parts.headers, local, remote) {
+        let token = match self.authenticate(&target, &parts.headers, peer) {
             Ok(token) => token,
             Err(refusal) => {
                 let delay = self.failures.failed(Instant::now());
@@ -240,12 +300,37 @@ impl Gateway {
                 return Err(refusal);
             }
         };
+        // The token has done its job: no later stage sees it, logs it or
+        // can forward it by mistake.
+        for name in TOKEN_HEADERS {
+            parts.headers.remove(name);
+        }
+        target.query_key = None;
         // G6.
-        let content_type = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
+        let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
+        let content_type = content_types.next().and_then(|value| value.to_str().ok());
+        if content_types.next().is_some() {
+            return Err(Refusal::bad_request(
+                "content_type",
+                "content-type is given twice",
+            ));
+        }
         check_content_type(target.method, content_type)?;
+        let encodings: Vec<&[u8]> = parts
+            .headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .map(header::HeaderValue::as_bytes)
+            .collect();
+        if encodings
+            .iter()
+            .any(|value| !value.eq_ignore_ascii_case(b"identity"))
+        {
+            return Err(Refusal::bad_request(
+                "content_encoding",
+                "request bodies must not be compressed",
+            ));
+        }
         let (bytes, quota) = self.read_body(&parts.headers, body).await?;
         // G7 (G8 for `_auto`).
         let prepared = if bytes.len() > BLOCKING_PARSE_BYTES {
@@ -285,15 +370,10 @@ impl Gateway {
         &self,
         target: &Target,
         headers: &HeaderMap,
-        local: SocketAddr,
-        remote: SocketAddr,
+        peer: Peer,
     ) -> Result<TokenMatch, Refusal> {
         let token = presented(target.family, headers, target.query_key.as_deref())?;
-        let peer = self
-            .peer
-            .as_deref()
-            .map_or(PeerCheck::Unsupported, PeerCheck::Required);
-        authenticate(&self.tokens, &token, peer, local, remote, Utc::now())
+        authenticate(&self.tokens, &token, peer, Utc::now())
     }
 
     /// G6: the body, within `request_body_bytes`, holding its share of the
@@ -324,8 +404,13 @@ impl Gateway {
         if declared.is_some_and(|length| length > limit) {
             return Err(too_large());
         }
-        let share = declared.unwrap_or(limit).div_ceil(QUOTA_UNIT).max(1);
-        let share = u32::try_from(share).unwrap_or(u32::MAX);
+        // An empty body (a GET) takes no share; an unknown length (chunked)
+        // takes the limit until the body is read.
+        let expected = hyper::body::Body::size_hint(&body)
+            .exact()
+            .or(declared)
+            .unwrap_or(limit);
+        let share = u32::try_from(expected.div_ceil(QUOTA_UNIT)).unwrap_or(u32::MAX);
         let queue = Duration::from_secs(self.config.queue_timeout_seconds);
         let quota = tokio::time::timeout(
             queue,
@@ -336,14 +421,26 @@ impl Gateway {
         .and_then(Result::ok)
         .ok_or_else(|| Refusal::new(503, "gateway_busy", "too many request bodies in memory"))?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let collected = Limited::new(body, limit).collect().await.map_err(|error| {
-            if error.is::<http_body_util::LengthLimitError>() {
-                too_large()
-            } else {
-                Refusal::bad_request("body", "the request body could not be read")
-            }
-        })?;
-        Ok((collected.to_bytes().to_vec(), quota))
+        let collected = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect())
+            .await
+            .map_err(|_| {
+                Refusal::bad_request("body_timeout", "the request body did not arrive in time")
+            })?
+            .map_err(|error| {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    too_large()
+                } else {
+                    Refusal::bad_request("body", "the request body could not be read")
+                }
+            })?;
+        let bytes = collected.to_bytes().to_vec();
+        // Keep only the share the body really takes.
+        let mut quota = quota;
+        let used = usize::try_from((bytes.len() as u64).div_ceil(QUOTA_UNIT)).unwrap_or(usize::MAX);
+        if quota.num_permits() > used {
+            drop(quota.split(quota.num_permits() - used));
+        }
+        Ok((bytes, quota))
     }
 }
 
@@ -361,6 +458,18 @@ pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
         header::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+/// The platform's own peer lookup: `/proc/net/tcp*` on Linux.
+#[cfg(target_os = "linux")]
+fn platform_peer() -> Option<Arc<dyn PeerUid>> {
+    Some(Arc::new(super::auth::ProcNetTcp))
+}
+
+/// No peer uids on this platform (T05 §4.6.2).
+#[cfg(not(target_os = "linux"))]
+fn platform_peer() -> Option<Arc<dyn PeerUid>> {
+    None
 }
 
 fn plain_400(reason: &str) -> Vec<u8> {

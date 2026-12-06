@@ -614,6 +614,20 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
 - G9：服务商声明了 `secret` 而密钥库里没有 → 422 `secret_missing`，消息里给出 `andromeda keys add <服务商>`。
 - 网关自己的拒绝用 00 的通用错误形状（`{"error","message","details":{"reason"}}`），服务商形状的错误体随 T05-11。
+- T05-7 评审后：
+  - **G8 查启用**：服务商存在但 `enabled = false` 一律 422 `provider_unknown`（固定前缀、`/compat/<id>`、`_auto` 三处），即使 key 仍在库里；内置 `local` 默认关闭且没有 key，也因此到不了转发器。
+  - **令牌不出 G4**：认证通过后立即删掉 `authorization`、`x-api-key`、`x-goog-api-key` 与 Gemini 的 `key`，转发器与之后的任何日志都拿不到令牌；`Admitted`、`Target` 的 `Debug`
+    手写，只印头名与正文长度，`query_key` 印为 `<redacted>`。
+  - **UID 绑定不开放失败**：检查对端 UID 的平台上，记录里没有 `uid` 的令牌也 401。所有令牌失败（未知、过期、别的账户、查不到对端）用同一句话，不泄露令牌是否有效。
+    对端 UID 每条连接在接受后查一次（阻塞线程池里），不在每个请求上读 `/proc`；IPv4 读 `/proc/net/tcp`，IPv6 与 IPv4 映射地址读 `/proc/net/tcp6`，所以 `[::1]:7780` 也能用。
+    `GatewayParts.peer` 为 `None` 时用平台自己的查法（Linux 为 procfs），没有查法的平台不绑定。
+  - **正文配额按实际占用**：长度已知（hyper 的 `size_hint`，GET 为 0）按长度申请，分块按上限申请、读完后缩到实际字节数；整个正文须在 60 秒内收完（`reason = "body_timeout"`）。
+    非 identity 的 `content-encoding` 与重复的 `content-type` 一律 400。
+  - **出网隧道不占网关的连接名额**：名额在接受连接时取，请求行判定为出网代理的请求后立即归还，隧道的数量由 T06 按凭据限制；否则一次并行的 `npm install` 就能占满 `max_connections`。
+  - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
+  - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
+  - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
+    它给 `GatewayParts` 加一个审计接收端，监听器在拒绝处调用；本模块现在不写审计。
 - 测试：`proxy::route`、`proxy::body`、`proxy::auth`、`proxy::handoff` 的单元测试，以及 [`tests/proxy.rs`](../../../crates/andromeda-gateway/tests/proxy.rs) 在真实回环监听上的端到端测试
   （令牌与对端 UID、紧急停止、缺 key、正文上限与分块、`_auto` 改写、出网代理的交接与长连接上的绝对 URI）。
 
