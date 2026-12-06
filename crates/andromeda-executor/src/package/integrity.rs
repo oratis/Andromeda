@@ -6,7 +6,7 @@
 //! updates `ctime` on every change of content or metadata, and nothing in
 //! the channel can set it (`settimeofday` and `clock_settime` are refused
 //! by seccomp). Small anchors also keep their content, so they can be put
-//! back; large trees (`/usr/lib/andromeda`) are only detected.
+//! back; large trees (the Andromeda library directory) are only detected.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
