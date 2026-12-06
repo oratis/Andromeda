@@ -649,6 +649,10 @@ impl<'a> Evaluator<'a> {
         if self.ctx.principal == Principal::Operator
             && self.ctx.posture.principal_separation == PrincipalSeparation::Full
         {
+            // What it overrides no longer explains the decision.
+            out.reasons.retain(|(c, _)| {
+                !matches!(c, ReasonCode::ModeAskMutating | ReasonCode::TaintedSession)
+            });
             out.note(ReasonCode::OperatorProposed, "proposed by the operator");
             return None;
         }
@@ -996,6 +1000,13 @@ impl<'a> Evaluator<'a> {
         }
         let (confirm, rule) = self.confirm_policy(action);
         need = need.stricter(confirm);
+        // A change is never confirmed once for the session (§4.10): whatever
+        // asked once (the mode, the harness grant, a rule) asks every time.
+        if matches!(action, Action::HarnessChange { .. })
+            && need == ConfirmationPolicy::OncePerSession
+        {
+            need = ConfirmationPolicy::Always;
+        }
         if let Some(rule) = rule
             && !matches!(action, Action::ModelCall { .. })
         {

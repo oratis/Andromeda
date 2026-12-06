@@ -576,6 +576,10 @@ evaluate(rules, env, req, ctx):
 第 4–9 行只与此前的要求取更严者（例如 `Resource::Harness` 授权自身的 `confirmation`）。原因码用 `note` 记下，Ask 由第 9 步的 `needs_confirmation` 给出；
 变更的确认恒为 `always`，所以批准从不把任何授权记入本会话已确认的集合。测试 `harness_changes_follow_the_three_ring_table` 逐行走一遍（含主体分离降级时第 3 行不成立、
 第 7 行有污点时并列 `tainted_session`、第 9 行在污点会话里也放行）。
+评审（#240）：第 6、9 行返回 `never` 时，此前来自 `ask_mutating` 模式、授权自身或之后 `[[confirm]]` 规则的 `once_per_session` 会留下来，已确认的授权便会让之后的变更不再询问；
+所以对变更，查表与确认规则之后的 `once_per_session` 一律提升为 `always`。第 3 行放行时去掉它覆盖掉的 `mode_ask_mutating`、`tainted_session` 说明，不留 Ask 类原因。
+测试 `changes_ask_every_time_and_the_rows_keep_their_order` 覆盖这三个来源与行序（operator 也不能改 Ring 0、没有授权时 operator 也被拒、第 6 行的 `neutral`、
+第 4 行先于第 5 行、污点会话里的第 8 行）。
 
 ### 4.11 `PackageChange`、`ModelCall` 与出网
 

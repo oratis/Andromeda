@@ -714,55 +714,66 @@ fn a_plain_ring2_change_is_not_refused_for_isolation() {
     );
 }
 
+/// A session of `principal` holding a harness grant, with the stored
+/// change of `class`.
+fn change_fixture(class: &Value, principal: Principal, tainted: bool, separation: &str) -> Fixture {
+    let mut f = fixture();
+    f.principal = principal;
+    f.env.issued_to = principal;
+    let mut posture = posture_json("disposable", "enforced", &[]);
+    posture.principal_separation = serde_json::from_value(json!(separation)).unwrap();
+    f = f.with_posture(posture);
+    if tainted {
+        f.taint
+            .record(
+                serde_json::from_value(
+                    json!({"kind":"web","reference":"https://x","call":null,"at":now()}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let mut harness = grant(
+        210,
+        json!({"type":"harness","max_ring":"ring1","kinds":["memory","policy_rule","tool","package"],
+               "allow_executable":true}),
+    );
+    harness.issued_to = principal;
+    f.env.grants.push(harness);
+    f.change = Some(stored_change(
+        SESSION.parse().unwrap(),
+        &"1".repeat(64),
+        andromeda_core::GenerationId::new(1).unwrap(),
+        serde_json::from_value(class.clone()).unwrap(),
+    ));
+    f
+}
+
+fn change_action(class: &Value) -> Value {
+    json!({"kind":"harness_change","change":SESSION,"content_digest":"1".repeat(64),
+           "classification":class})
+}
+
+fn class(
+    ring: &str,
+    direction: &str,
+    kind: &str,
+    executable: bool,
+    egress: &[&str],
+    secrets: &[&str],
+    packages: &[&str],
+) -> Value {
+    json!({"ring":ring,"direction":direction,"kinds":[kind],"executable":executable,
+           "adds_egress":egress,"adds_secret_refs":secrets,"packages":packages})
+}
+
 /// T02-10: the §4.10 table, row by row, for a change T08 stored with this
 /// classification (rows 1 and 2 are the risk floor and grant coverage).
 #[test]
 #[allow(clippy::too_many_lines)] // the §4.10 table, one row per line
 fn harness_changes_follow_the_three_ring_table() {
     let run = |class: Value, principal: Principal, tainted: bool, separation: &str| {
-        let mut f = fixture();
-        f.principal = principal;
-        f.env.issued_to = principal;
-        let mut posture = posture_json("disposable", "enforced", &[]);
-        posture.principal_separation = serde_json::from_value(json!(separation)).unwrap();
-        f = f.with_posture(posture);
-        if tainted {
-            f.taint
-                .record(
-                    serde_json::from_value(
-                        json!({"kind":"web","reference":"https://x","call":null,"at":now()}),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-        }
-        let mut harness = grant(
-            210,
-            json!({"type":"harness","max_ring":"ring1","kinds":["memory","policy_rule","tool","package"],
-                   "allow_executable":true}),
-        );
-        harness.issued_to = principal;
-        f.env.grants.push(harness);
-        f.change = Some(stored_change(
-            SESSION.parse().unwrap(),
-            &"1".repeat(64),
-            andromeda_core::GenerationId::new(1).unwrap(),
-            serde_json::from_value(class.clone()).unwrap(),
-        ));
-        f.one(
-            json!({"kind":"harness_change","change":SESSION,"content_digest":"1".repeat(64),
-                     "classification":class}),
-        )
-    };
-    let class = |ring: &str,
-                 direction: &str,
-                 kind: &str,
-                 executable: bool,
-                 egress: &[&str],
-                 secrets: &[&str],
-                 packages: &[&str]| {
-        json!({"ring":ring,"direction":direction,"kinds":[kind],"executable":executable,
-               "adds_egress":egress,"adds_secret_refs":secrets,"packages":packages})
+        change_fixture(&class, principal, tainted, separation).one(change_action(&class))
     };
     let h = Principal::Harness;
     let plain2 = class("ring2", "neutral", "memory", false, &[], &[], &[]);
@@ -908,6 +919,96 @@ fn harness_changes_follow_the_three_ring_table() {
         "full",
     );
     assert_eq!(v.newly_confirmed, vec![]);
+}
+
+/// Review (#240): a change is never confirmed once for the session.
+/// Whatever would ask once (an `ask_mutating` mode, a `once_per_session`
+/// harness grant, a `[[confirm]]` rule) asks every time, even with the
+/// grant confirmed. And the rows keep their order: Ring 0 and a missing
+/// grant deny even the operator's own proposal.
+#[test]
+fn changes_ask_every_time_and_the_rows_keep_their_order() {
+    let h = Principal::Harness;
+    let plain2 = class("ring2", "neutral", "memory", false, &[], &[], &[]);
+    let harness_grant = |f: &Fixture| {
+        f.env
+            .grants
+            .iter()
+            .find(|g| matches!(g.resource, andromeda_core::Resource::Harness { .. }))
+            .unwrap()
+            .id
+    };
+    // The mode.
+    let mut f = change_fixture(&plain2, h, false, "full");
+    f.env.mode = andromeda_core::PermissionMode::AskMutating;
+    f.confirmed.insert(harness_grant(&f));
+    let v = f.one(change_action(&plain2));
+    assert_eq!(v.effect, Effect::Ask, "{v:?}");
+    assert!(!codes(&v).contains(&"confirmed_this_session"), "{v:?}");
+    // The harness grant's own confirmation.
+    let mut f = change_fixture(&plain2, h, false, "full");
+    let id = harness_grant(&f);
+    for g in &mut f.env.grants {
+        if g.id == id {
+            g.confirmation = andromeda_core::ConfirmationPolicy::OncePerSession;
+        }
+    }
+    f.confirmed.insert(id);
+    let v = f.one(change_action(&plain2));
+    assert_eq!(v.effect, Effect::Ask, "{v:?}");
+    assert!(!codes(&v).contains(&"confirmed_this_session"), "{v:?}");
+    // A confirmation rule.
+    let mut f = change_fixture(&plain2, h, false, "full");
+    f.rules = rules_with(
+        "schema = 1\n[[confirm]]\nid = \"changes\"\nactions = [\"harness_change\"]\npolicy = \"once_per_session\"\n",
+    );
+    f.confirmed.insert(harness_grant(&f));
+    let v = f.one(change_action(&plain2));
+    assert_eq!(v.effect, Effect::Ask, "{v:?}");
+    assert!(!codes(&v).contains(&"confirmed_this_session"), "{v:?}");
+
+    // Row 1 before row 3: not even the operator changes Ring 0.
+    let ring0 = class("ring0", "neutral", "memory", false, &[], &[], &[]);
+    let v = change_fixture(&ring0, Principal::Operator, false, "full").one(change_action(&ring0));
+    assert_eq!((v.effect, codes(&v)[0]), (Effect::Deny, "ring0_immutable"));
+    // Row 2 before row 3: the operator needs a harness grant too.
+    let loosen1 = class("ring1", "loosen", "policy_rule", false, &[], &[], &[]);
+    let mut f = change_fixture(&loosen1, Principal::Operator, false, "full");
+    f.env
+        .grants
+        .retain(|g| !matches!(g.resource, andromeda_core::Resource::Harness { .. }));
+    let v = f.one(change_action(&loosen1));
+    assert_eq!(v.effect, Effect::Deny, "{v:?}");
+    // Row 6 with `neutral`.
+    let neutral1 = class("ring1", "neutral", "policy_rule", false, &[], &[], &[]);
+    let v = change_fixture(&neutral1, h, false, "full").one(change_action(&neutral1));
+    assert_eq!(v.effect, Effect::Allow, "{v:?}");
+    // Row 4 before row 5: a tainted loosening asks for the taint.
+    let v = change_fixture(&loosen1, h, true, "full").one(change_action(&loosen1));
+    assert_eq!(
+        (v.effect, codes(&v)),
+        (Effect::Ask, vec!["tainted_session", "needs_confirmation"])
+    );
+    // Row 8 in a tainted session.
+    let egress2 = class(
+        "ring2",
+        "neutral",
+        "memory",
+        false,
+        &["api.example.com"],
+        &[],
+        &[],
+    );
+    let v = change_fixture(&egress2, h, true, "full").one(change_action(&egress2));
+    assert_eq!(v.effect, Effect::Ask, "{v:?}");
+    assert!(codes(&v).contains(&"adds_egress"), "{v:?}");
+    // Row 3 in a tainted session: allowed, and no Ask-class reason left over.
+    let v =
+        change_fixture(&loosen1, Principal::Operator, true, "full").one(change_action(&loosen1));
+    assert_eq!(
+        (v.effect, codes(&v)),
+        (Effect::Allow, vec!["operator_proposed"])
+    );
 }
 
 #[test]
