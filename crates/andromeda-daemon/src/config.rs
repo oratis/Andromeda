@@ -118,6 +118,8 @@ section!(
         egress_filter: String = "auto".into(),
         allow_root_package_manager: RootPackageManager = RootPackageManager::Auto,
         cgroup_base: String = "auto".into(),
+        // The helper's apt journal (T06 §4.4.3); only the helper reads it.
+        state_dir: Option<PathBuf> = None,
     }
 );
 
@@ -519,6 +521,20 @@ impl DeploymentConfig {
             .unwrap_or_else(|| paths.spawner_socket())
     }
 
+    /// The privileged helper's state directory (`[spawner] state_dir`, its
+    /// apt journal): by default `<home>-sandbox`, beside the state volume,
+    /// as the helper computes it (T06 §4.4.3).
+    #[must_use]
+    pub fn spawner_state_dir(&self, paths: &Paths) -> PathBuf {
+        self.spawner.state_dir.clone().unwrap_or_else(|| {
+            let home = paths.home();
+            let name = home
+                .file_name()
+                .map_or_else(|| "andromeda".into(), |n| n.to_string_lossy().into_owned());
+            home.with_file_name(format!("{name}-sandbox"))
+        })
+    }
+
     /// Model gateway listener.
     ///
     /// # Errors
@@ -660,7 +676,33 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// F04 §3.5: the ranges the approval broker accepts.
+    fn validate_approval_ttls(&self) -> Result<(), String> {
+        for (field, value, range) in [
+            (
+                "approvals.call_ttl_seconds",
+                self.approvals.call_ttl_seconds,
+                60..=3600,
+            ),
+            (
+                "approvals.change_ttl_seconds",
+                self.approvals.change_ttl_seconds,
+                600..=604_800,
+            ),
+        ] {
+            if !range.contains(&value) {
+                return Err(format!(
+                    "{field} must be within {}–{}, not {value}",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_numbers(&self) -> Result<(), String> {
+        self.validate_approval_ttls()?;
         let sup = &self.supervisor;
         if sup.restart_backoff_ms.is_empty() || sup.restart_backoff_ms.contains(&0) {
             return Err(

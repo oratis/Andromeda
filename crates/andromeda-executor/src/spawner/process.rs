@@ -15,14 +15,16 @@ use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::pty::{self, Master, Terminal, Written};
 use super::server::HelperState;
 use crate::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
-    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, Signal, SignalTarget,
-    SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned, Started, StdioMode,
+    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, PtySize, PtyWritten,
+    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned,
+    Started, StdioMode,
 };
 use andromeda_core::NetworkNeed;
 
@@ -34,6 +36,9 @@ pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BACKSTOP_GRACE: Duration = Duration::from_secs(5 + 30);
 /// How long to drain pipes after the main process exited.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a launcher that reported `failed` gets to exit with its own
+/// code before it is killed (it closes the status FIFO first).
+const FAILED_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// Output is read in pieces of this size: one piece may wait for the
 /// client while the process keeps being supervised (T06 §4.16 budget).
 const READ_CHUNK: usize = 16 * 1024;
@@ -42,11 +47,22 @@ const READ_CHUNK: usize = 16 * 1024;
 /// supervision loop (signals arrive on the same connection).
 const STDIN_QUEUE: usize = 4;
 
+/// After a terminal's client left, how long the hangup's `SIGHUP` has
+/// before the spawn is killed like any other (T06-18).
+pub const HANGUP_GRACE: Duration = Duration::from_millis(250);
+
 /// Messages from the connection to the process task.
 pub(super) enum ProcControl {
     Signal(Signal, SignalTarget),
     Stdin(Vec<u8>),
     CloseStdin,
+    /// Keyboard input for the terminal, with its slot in the client's
+    /// window (`pty::Input`).
+    Pty(pty::Input),
+    /// A new terminal size.
+    Resize(PtySize),
+    /// Hang the terminal up but stay connected (`hangup`).
+    Hangup,
     /// The connection closed.
     Disconnected,
     /// A new connection takes over a detached process.
@@ -139,13 +155,14 @@ fn resolve(
     profile: &Profile,
     cgroup_dir: Option<PathBuf>,
     basis: Basis,
-) -> Resolved {
-    let account = state.accounts.spawnable(request.account);
+) -> Option<Resolved> {
+    // `None` only for the kernel account, which H3 refused already.
+    let account = state.accounts.spawnable(request.account)?;
     // The same predicate as `andromedad`'s claim (`in_effect`): an
     // installed filter that was not read back does not stand in for the
     // seccomp tier or ports.
     let packet_filter = basis.packet_filter;
-    Resolved {
+    Some(Resolved {
         uid: account.uid,
         gid: account.gid,
         groups: account.groups.clone(),
@@ -160,7 +177,7 @@ fn resolve(
                 .flatten(),
         },
         cgroup_dir,
-        oom_score_adj: profile.oom_score_adj,
+        oom_score_adj: Some(profile.oom_score_adj),
         egress_tier: egress_tier(request.network, packet_filter),
         landlock: Some(LandlockPlan {
             read: profile.read.clone(),
@@ -177,10 +194,10 @@ fn resolve(
                 && !packet_filter)
                 .then(|| vec![GATEWAY_PORT]),
         }),
-    }
+    })
 }
 
-fn write_spec(path: &Path, spec: &SpawnSpec) -> std::io::Result<()> {
+pub(super) fn write_spec<T: serde::Serialize>(path: &Path, spec: &T) -> std::io::Result<()> {
     let text = serde_json::to_vec(spec).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new()
@@ -280,8 +297,8 @@ pub fn group_members(leader: u32) -> Vec<u32> {
 
 /// Where a spawn lives: its process group and, when delegated, its cgroup.
 pub(super) struct Placement {
-    pid: u32,
-    cgroup: Option<PathBuf>,
+    pub(super) pid: u32,
+    pub(super) cgroup: Option<PathBuf>,
 }
 
 fn kill_pid(pid: u32, signal: rustix::process::Signal) {
@@ -293,7 +310,7 @@ fn kill_pid(pid: u32, signal: rustix::process::Signal) {
 /// Signal the whole spawn: every process of its cgroup (descendants that
 /// called `setsid` included), or, without a cgroup, its process group and
 /// every other member of its session.
-fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
+pub(super) fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     let raw = to_rustix(signal);
     match (target, &at.cgroup) {
         (SignalTarget::Process, _) => kill_pid(at.pid, raw),
@@ -314,7 +331,7 @@ fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     }
 }
 
-async fn read_some<R: AsyncRead + Unpin>(
+pub(super) async fn read_some<R: AsyncRead + Unpin>(
     pipe: &mut Option<R>,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
@@ -396,11 +413,35 @@ pub(super) async fn supervise(
         finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
         return;
     }
-    let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
-        request,
+    let Some(resolved) = resolve(&state, &request, &profile, cgroup.clone(), basis) else {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "the kernel account cannot be spawned".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("account", message))).await;
+        return;
     };
-    let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
+    let spec = SpawnSpec { request, resolved };
+    // A terminal (T06-18), root's and 0600, before anything else of the
+    // launch exists: a failure leaves nothing to clean up but the cgroup.
+    let terminal = match spec.request.stdio.terminal() {
+        Some(size) => match pty::allocate(size) {
+            Ok(terminal) => Some(terminal),
+            Err(err) => {
+                if let Some(dir) = &cgroup {
+                    super::cgroup::remove(dir).await;
+                }
+                state.finish(id, &dummy_exit(id), false);
+                let failed = failed("pty", err.to_string());
+                finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
+                return;
+            }
+        },
+        None => None,
+    };
+    let launched = start_launcher(&state, &spec, &spec_path, &status_path, terminal);
+    let (mut child, status, master) = match launched {
         Ok(started) => started,
         Err((step, message)) => {
             cleanup(&spec_path, &status_path);
@@ -468,7 +509,19 @@ pub(super) async fn supervise(
         }
     }
 
-    run(state, &request, child, at, sink, control, killed).await;
+    let (master, written) = match master.map(Master::new).transpose() {
+        Ok(Some((master, written))) => (Some(master), Some(written)),
+        Ok(None) => (None, None),
+        Err(err) => {
+            // Without its master the terminal cannot be relayed: end the
+            // spawn as if its client had left.
+            eprintln!("andromeda-sandbox spawner: terminal of {id}: {err}");
+            deliver(&at, Signal::Kill, SignalTarget::Group);
+            (None, None)
+        }
+    };
+    let terminal = (master, written);
+    run(state, &request, child, at, sink, control, killed, terminal).await;
 }
 
 /// The `spawn_failed` for a launch that never reached `execve` (or ran a
@@ -503,35 +556,58 @@ async fn launch_failed(
     }
 }
 
-/// Write the spec, create the status FIFO and start the launcher.
+/// Write the spec, create the status FIFO and start the launcher. With a
+/// terminal, its slave becomes the launcher's fds 0, 1 and 2 and the
+/// helper keeps only the master, which is returned.
 fn start_launcher(
     state: &HelperState,
     spec: &SpawnSpec,
     spec_path: &Path,
     status_path: &Path,
-) -> Result<(Child, pipe::Receiver), (&'static str, String)> {
+    terminal: Option<Terminal>,
+) -> Result<(Child, pipe::Receiver, Option<std::os::fd::OwnedFd>), (&'static str, String)> {
     let prepare = |err: std::io::Error| ("prepare", err.to_string());
+    let (stdin, stdout, stderr, master) = if let Some(Terminal { master, slave }) = terminal {
+        let copy = |fd: &std::os::fd::OwnedFd| fd.try_clone().map(Stdio::from);
+        let (stdin, stdout) = (
+            copy(&slave).map_err(prepare)?,
+            copy(&slave).map_err(prepare)?,
+        );
+        (stdin, stdout, Stdio::from(slave), Some(master))
+    } else {
+        let stdio = |mode| match mode {
+            StdioMode::Pipe => Stdio::piped(),
+            // A terminal is the whole plan or nothing (H1).
+            StdioMode::Null | StdioMode::Pty { .. } => Stdio::null(),
+        };
+        let plan = &spec.request.stdio;
+        (
+            stdio(plan.stdin),
+            stdio(plan.stdout),
+            stdio(plan.stderr),
+            None,
+        )
+    };
     write_spec(spec_path, spec).map_err(prepare)?;
     rustix::fs::mkfifoat(CWD, status_path, Mode::from_raw_mode(0o600))
         .map_err(|err| prepare(err.into()))?;
     let status = pipe::OpenOptions::new()
         .open_receiver(status_path)
         .map_err(prepare)?;
-    let stdio = |mode| match mode {
-        StdioMode::Null => Stdio::null(),
-        StdioMode::Pipe => Stdio::piped(),
-    };
     let request = &spec.request;
+    // The command, and with it the helper's copies of the slave, is gone
+    // at the end of this statement: only the launcher holds the slave, so
+    // the master reads `EIO` once the spawn's last process closed it.
     let child = Command::new(&state.launcher)
         .args(["run", "--spawn", &request.spawn_id.to_string()])
         .env_clear()
-        .stdin(stdio(request.stdio.stdin))
-        .stdout(stdio(request.stdio.stdout))
-        .stderr(stdio(request.stdio.stderr))
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr)
         .kill_on_drop(false)
         .spawn()
         .map_err(|err| ("launcher", err.to_string()))?;
-    Ok((child, status))
+    Ok((child, status, master))
 }
 
 fn dummy_exit(id: SpawnId) -> Exit {
@@ -550,13 +626,13 @@ fn dummy_exit(id: SpawnId) -> Exit {
     }
 }
 
-fn cleanup(spec: &Path, status: &Path) {
+pub(super) fn cleanup(spec: &Path, status: &Path) {
     let _ = std::fs::remove_file(spec);
     let _ = std::fs::remove_file(spec.with_extension("json.tmp"));
     let _ = std::fs::remove_file(status);
 }
 
-enum Launch {
+pub(super) enum Launch {
     Applied(Box<crate::proto::Applied>),
     /// The failure and, if the launcher already exited, its status.
     Failed(StatusFailure, Option<ExitStatus>),
@@ -578,7 +654,7 @@ async fn until_killed(killed: &mut watch::Receiver<bool>) {
 /// it (#145 review): every wait also watches the kill flag, and a marked
 /// spawn fails at step `killed`, so the caller kills the launcher (not yet
 /// reaped: its PID cannot have been reused) before it can exec.
-async fn read_status(
+pub(super) async fn read_status(
     status: &pipe::Receiver,
     child: &mut Child,
     killed: &mut watch::Receiver<bool>,
@@ -653,7 +729,24 @@ async fn read_status(
             // `failed` line ran exec; anything else is a failure.
             Launch::Applied(applied)
         }
-        Some(Ok(StatusLine::Failed(failure))) => Launch::Failed(failure, exited),
+        Some(Ok(StatusLine::Failed(failure))) => {
+            // The launcher's status writer closes before the process
+            // exits (it drops with the launcher's locals), so EOF can come
+            // first. Killing it in that gap turned a missing program's 127
+            // into 125, now and then. Wait for its own exit, briefly; the
+            // kill flag still ends the wait at once.
+            let exited = if exited.is_some() {
+                exited
+            } else {
+                tokio::select! {
+                    waited = tokio::time::timeout(FAILED_EXIT_GRACE, child.wait()) => {
+                        waited.ok().and_then(Result::ok)
+                    }
+                    () = until_killed(killed) => None,
+                }
+            };
+            Launch::Failed(failure, exited)
+        }
         Some(Err(err)) => Launch::Failed(
             StatusFailure {
                 step: "status".into(),
@@ -697,12 +790,21 @@ fn stdin_writer(stdin: Option<tokio::process::ChildStdin>) -> Option<mpsc::Sende
     Some(tx)
 }
 
+/// Resolves at `deadline`; never without one.
+async fn until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Supervise a started process until it exits. Nothing in the loop awaits
 /// the client: output is read only when the previous piece has been handed
 /// to the connection (one piece may wait), and standard input goes through
 /// a queue. Signals, `child.wait()` and the backstop therefore always run,
-/// even when the client stops reading (T06 §4.12.7).
-#[allow(clippy::too_many_lines)]
+/// even when the client stops reading (T06 §4.12.7). A terminal's output
+/// is read like a pipe's; its input and size go to `master`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run(
     state: Arc<HelperState>,
     request: &SpawnRequest,
@@ -711,6 +813,7 @@ async fn run(
     mut sink: Option<Sink>,
     mut control: mpsc::Receiver<ProcControl>,
     mut killed: watch::Receiver<bool>,
+    (mut master, mut written): (Option<Master>, Option<Written>),
 ) {
     let id = request.spawn_id;
     let pid = at.pid;
@@ -719,6 +822,10 @@ async fn run(
     let mut stdin = stdin_writer(child.stdin.take());
     let mut out_buf = vec![0_u8; READ_CHUNK];
     let mut err_buf = vec![0_u8; READ_CHUNK];
+    let mut pty_buf = vec![0_u8; READ_CHUNK];
+    // Set when a terminal's client left: the terminal was hung up, and the
+    // spawn is killed at this instant.
+    let mut hangup: Option<tokio::time::Instant> = None;
     let backstop = async {
         if request.kind == SpawnKind::Exec {
             tokio::time::sleep(
@@ -761,6 +868,22 @@ async fn run(
                 }
                 _ => stderr = None,
             },
+            // The terminal stops being read by itself at `EIO`.
+            read = pty::read_some(&mut master, &mut pty_buf), if pending.is_none() => {
+                if let Ok(n) = read
+                    && n > 0
+                    && sink.is_some()
+                {
+                    pending = Some(Frame::Pty(pty_buf[..n].to_vec()));
+                }
+            }
+            // Each input frame written in full is answered, so the client
+            // may send the next (T06 §4.3.6 `pty_written`).
+            bytes = pty::written(&mut written), if pending.is_none() => {
+                if sink.is_some() {
+                    pending = HelperMessage::PtyWritten(PtyWritten { bytes }).to_frame().ok();
+                }
+            }
             message = control.recv(), if control_open => match message {
                 Some(ProcControl::Signal(signal, target)) => deliver(&at, signal, target),
                 Some(ProcControl::Stdin(bytes)) => {
@@ -771,6 +894,29 @@ async fn run(
                     }
                 }
                 Some(ProcControl::CloseStdin) => stdin = None,
+                // The connection admitted the frame into the client's
+                // window, for which the queue has room: it waits there
+                // until the target reads (`Master::input`). Without a
+                // terminal (hung up) or a writer (no slave open any more)
+                // it is never answered with `pty_written`.
+                Some(ProcControl::Pty(input)) => {
+                    if let Some(master) = &master {
+                        master.input(input);
+                    }
+                }
+                Some(ProcControl::Resize(size)) => {
+                    if let Some(master) = &master {
+                        master.resize(size);
+                    }
+                }
+                // As when the client leaves (below), but the connection
+                // stays and gets the `exit`.
+                Some(ProcControl::Hangup) => {
+                    if let Some(master) = master.take() {
+                        master.hang_up();
+                        hangup = Some(tokio::time::Instant::now() + HANGUP_GRACE);
+                    }
+                }
                 Some(ProcControl::Attach(new)) => {
                     pending = None;
                     sink = Some(new);
@@ -786,13 +932,27 @@ async fn run(
                     sink = None;
                     pending = None;
                     if request.on_disconnect == OnDisconnect::Kill {
-                        deliver(&at, Signal::Kill, SignalTarget::Group);
+                        match master.take() {
+                            // A terminal is hung up first, as when a real
+                            // one goes away: the kernel sends SIGHUP to the
+                            // session leader. Whatever is left is killed
+                            // after a short grace, like any spawn.
+                            Some(master) => {
+                                master.hang_up();
+                                hangup = Some(tokio::time::Instant::now() + HANGUP_GRACE);
+                            }
+                            None => deliver(&at, Signal::Kill, SignalTarget::Group),
+                        }
                     } else {
                         detached = true;
                         state.update(&id, |entry| entry.attached = false);
                     }
                 }
             },
+            () = until(hangup) => {
+                hangup = None;
+                deliver(&at, Signal::Kill, SignalTarget::Group);
+            }
             status = child.wait() => break status,
             () = &mut backstop, if !backstop_fired => {
                 backstop_fired = true;
@@ -838,7 +998,10 @@ async fn run(
         if let Some(frame) = pending.take() {
             emit(&mut sink, frame).await;
         }
-        while stdout.is_some() || stderr.is_some() {
+        // A terminal ends with `EIO` once the last process holding its
+        // slave is gone.
+        while stdout.is_some() || stderr.is_some() || master.as_ref().is_some_and(Master::readable)
+        {
             tokio::select! {
                 read = read_some(&mut stdout, &mut out_buf) => match read {
                     Ok(n) if n > 0 => emit(&mut sink, Frame::Stdout(out_buf[..n].to_vec())).await,
@@ -848,10 +1011,16 @@ async fn run(
                     Ok(n) if n > 0 => emit(&mut sink, Frame::Stderr(err_buf[..n].to_vec())).await,
                     _ => stderr = None,
                 },
+                read = pty::read_some(&mut master, &mut pty_buf) => {
+                    if let Ok(n) = read && n > 0 {
+                        emit(&mut sink, Frame::Pty(pty_buf[..n].to_vec())).await;
+                    }
+                }
             }
         }
     };
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+    drop(master);
 
     let (exit_code, signal) = match &status {
         Ok(status) => (status.code(), status.signal().map(signal_name)),
@@ -889,6 +1058,61 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for a launcher that reports `failed`, closes the status
+    /// FIFO, and only exits with `code` after `delay`, as the real one does
+    /// when its writer drops before `main` returns.
+    fn failing_launcher(dir: &Path, code: u8, delay: &str) -> (pipe::Receiver, Child) {
+        let fifo = dir.join("failing.status");
+        rustix::fs::mkfifoat(CWD, &fifo, Mode::from_raw_mode(0o600)).unwrap();
+        let status = pipe::OpenOptions::new().open_receiver(&fifo).unwrap();
+        let line = StatusLine::Failed(StatusFailure {
+            step: "resolve".into(),
+            errno: Some(2),
+            message: "no-such-program: not found".into(),
+        })
+        .to_line()
+        .unwrap();
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "exec 3>\"$1\"; printf '%s' \"$2\" >&3; exec 3>&-; sleep \"$3\"; exit \"$4\"",
+                "sh",
+            ])
+            .arg(&fifo)
+            .arg(line)
+            .arg(delay)
+            .arg(code.to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        (status, child)
+    }
+
+    /// CI flake on #159 and #176: a missing program sometimes failed with
+    /// 125, not 127. The launcher's status FIFO reaches EOF before the
+    /// process exits; the helper took the EOF as the end, found nothing
+    /// reaped and killed the launcher, whose exit code was then lost. The
+    /// helper now waits for the exit, so the launcher's own code is kept.
+    #[tokio::test]
+    async fn a_failed_launch_keeps_the_launchers_own_exit_code() {
+        let dir = std::env::temp_dir().join(format!("andromeda-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (status, mut child) = failing_launcher(&dir, 127, "0.3");
+        let (_kill, mut killed) = watch::channel(false);
+        let outcome = read_status(&status, &mut child, &mut killed).await;
+        let Launch::Failed(failure, exited) = outcome else {
+            panic!("the launch did not fail");
+        };
+        assert_eq!(failure.step, "resolve");
+        assert_eq!(exited.and_then(|s| s.code()), Some(127), "{exited:?}");
+        let pid = child.id().unwrap_or(0);
+        let at = Placement { pid, cgroup: None };
+        let failed = launch_failed(&mut child, SpawnId::new(), &at, failure, exited).await;
+        assert_eq!((failed.step.as_str(), failed.exit_code), ("resolve", 127));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// A stand-in for a launcher still at work before `execve`: it holds
     /// the status FIFO's write end open and never reports.

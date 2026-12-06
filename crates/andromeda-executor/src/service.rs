@@ -15,27 +15,33 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::api::{
-    ErrorBody, ExecEvent, ExecId, ExecRequest, ExecState, ExitError, ExitEvent, ExitReason,
-    LimitMechanism, LimitsApplied, NetworkEnforcement, OutputEvent, SignalResponse, SpillPaths,
+    DEFAULT_TTY_SIZE, ErrorBody, ExecEvent, ExecId, ExecRequest, ExecState, ExitError, ExitEvent,
+    ExitReason, LimitMechanism, LimitsApplied, MAX_INPUT_BYTES, NetworkEnforcement, OutputEvent,
+    SignalResponse,
 };
 use crate::attest;
 use crate::backend::{BackendError, SandboxBackend};
+use crate::egress::{CredentialKind, CredentialTable, EgressGrant, EgressStats};
 use crate::envbuild::{self, EnvContext};
 use crate::output::{Chunk, OutputBudget, Stream, Utf8Splitter};
 use crate::profile::{MemoryFallback, Profile, ProfileSet, related, within};
 use crate::proto::{
     Account, Applied, HelperCapabilities, InetRule, KillAllOk, LandlockStatus, OnDisconnect,
-    ProfileName, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest, Started,
-    StdioMode, StdioPlan,
+    ProfileName, PtySize, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest,
+    Started, StdioMode, StdioPlan,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::{
     AuditEvent, AuditSink, CallLookup, CallStore, ExecContext, PolicyLimits, StoreError,
 };
+
+mod apt;
+
+pub use apt::{AptDiff, AptRun, AptStream, PackageEgress, privileged_executor};
 
 /// Domain separator of the action digest (T06 §4.12.3).
 pub const ACTION_DIGEST_DOMAIN: &str = "andromeda.exec.v2";
@@ -70,6 +76,17 @@ pub struct ExecConfig {
     pub tool_account: String,
     pub tool_home: PathBuf,
     pub kernel_uid: u32,
+    /// The egress proxy's credentials and where it listens; `None` while
+    /// no proxy runs (no proxy variables are injected then).
+    pub egress: Option<EgressConfig>,
+}
+
+/// Where executions with `allowlist` or `full` get their proxy credential.
+#[derive(Debug, Clone)]
+pub struct EgressConfig {
+    pub credentials: Arc<CredentialTable>,
+    /// `127.0.0.1:7780`, shared with the model gateway.
+    pub listen: std::net::SocketAddr,
 }
 
 /// Who an execution is for.
@@ -109,6 +126,10 @@ pub enum ExecError {
     Storage(#[from] StoreError),
     #[error("no such execution")]
     NotFound,
+    /// The root apt channel is off, not available, or has no proxy
+    /// (T06 §4.4.3).
+    #[error("the root apt channel is not available")]
+    PackageManagerUnavailable,
 }
 
 impl ExecError {
@@ -116,7 +137,10 @@ impl ExecError {
     #[must_use]
     pub const fn status(&self) -> u16 {
         match self {
-            Self::Stopped | Self::SandboxUnavailable { .. } | Self::Storage(_) => 503,
+            Self::Stopped
+            | Self::SandboxUnavailable { .. }
+            | Self::Storage(_)
+            | Self::PackageManagerUnavailable => 503,
             Self::BadRequest(_) => 400,
             Self::NotAuthorized { .. } => 403,
             Self::NotFound => 404,
@@ -151,6 +175,7 @@ impl ExecError {
             Self::PostureViolation(_) => ("posture_violation", vec![]),
             Self::Storage(_) => ("storage_unavailable", vec![]),
             Self::NotFound => ("not_found", vec![]),
+            Self::PackageManagerUnavailable => ("package_manager_unavailable", vec![]),
         };
         ErrorBody {
             error: code.to_owned(),
@@ -223,14 +248,53 @@ struct InflightFile {
     execs: Vec<InflightEntry>,
 }
 
+/// The answer a `/stdin` call waits for, and its turn: the driver holds
+/// the turn until the helper answered the frame (or the execution ended),
+/// not until the caller stops waiting. A call dropped while it waits
+/// (the HTTP client went away, its request timed out) therefore does not
+/// let the next frame go to the helper early: at most one frame is ever
+/// unanswered there (T06 §4.3.6).
+#[derive(Debug)]
+struct Answer {
+    caller: oneshot::Sender<()>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// What `/signal`, `/stdin` and `/resize` hand to an execution's driver.
+#[derive(Debug)]
+enum Control {
+    Signal(Signal, SignalTarget),
+    /// Keyboard input for the terminal (T06-18), answered once the helper
+    /// wrote it to the terminal in full (`pty_written`). Dropped
+    /// unanswered when the execution ends first or its terminal was hung
+    /// up.
+    Input(Vec<u8>, Answer),
+    /// A new terminal size.
+    Resize(PtySize),
+}
+
+/// Input and resizes the driver takes in while its helper connection is
+/// busy; more wait in the channel, and so the caller waits.
+const CONTROL_BACKLOG: usize = 16;
+
+#[allow(clippy::struct_excessive_bools)] // independent flags of one execution's life
 struct Running {
     principal: Principal,
     session: Option<SessionId>,
-    /// Signals for the driver, which forwards them once the process exists.
-    control: Option<mpsc::Sender<(Signal, SignalTarget)>>,
+    /// For the driver, which forwards it once the process exists.
+    control: Option<mpsc::Sender<Control>>,
     exited: bool,
     killed: bool,
     stopped: bool,
+    /// A run of the root apt channel (`ExecService::apt`).
+    apt: bool,
+    /// The execution has a terminal (operator, `tty: true`).
+    tty: bool,
+    /// The turn of the one `/stdin` call in flight (T06-18): held by the
+    /// call until its frame is handed to the driver, then by the driver
+    /// until the helper answered it ([`Answer`]). The next call waits, so
+    /// input reaches the helper in order and one frame at a time.
+    input_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Inner {
@@ -270,6 +334,37 @@ struct Job {
     posture: Posture,
     granted: Vec<PathBuf>,
     caps: HelperCapabilities,
+    /// The proxy credential, revoked when the execution ends (with its
+    /// counters, in `record_exit`) and in any case when the job is dropped,
+    /// even by a panic (#158 review).
+    proxy: Option<Credential>,
+    /// Hosts in the credential's snapshot for `exec.started`; `None` when
+    /// it may reach any host (`full`) or is decided live.
+    allow_hosts: Option<usize>,
+    /// The terminal's first size, for an execution with one (T06-18).
+    tty: Option<PtySize>,
+}
+
+/// A proxy credential issued by `prepare`; revoked on drop, so a request
+/// that fails after it was issued, or a job that is dropped, leaves no live
+/// credential behind.
+struct Credential {
+    table: Arc<CredentialTable>,
+    id: ExecId,
+    url: crate::envbuild::ProxyUrl,
+}
+
+impl Credential {
+    /// Revoke now and return the counters.
+    fn revoke(&self) -> EgressStats {
+        self.table.revoke(CredentialKind::Exec, self.id)
+    }
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        self.table.revoke(CredentialKind::Exec, self.id);
+    }
 }
 
 /// A concurrency slot taken by `prepare`; released unless the execution
@@ -455,15 +550,6 @@ impl ExecService {
             .unwrap_or_else(|| attest::none_attestation(posture.boundary))
     }
 
-    /// T02's `BrokerFacts.privileged_executor`.
-    #[must_use]
-    pub fn privileged_executor(&self) -> bool {
-        self.inner
-            .backend()
-            .capabilities()
-            .is_some_and(|c| c.root_package_manager)
-    }
-
     /// Start an execution (T06 §4.12.2).
     ///
     /// # Errors
@@ -536,9 +622,20 @@ impl ExecService {
         request: ExecRequest,
     ) -> Result<Job, ExecError> {
         let inner = &self.inner;
-        if request.tty {
-            return Err(ExecError::BadRequest("tty is not supported".into()));
-        }
+        // A terminal is the operator's (T06-18, D7): `exec -t` and the
+        // LISA REPL. The harness and the kernel never get one.
+        let tty = match (request.tty, request.tty_size, origin) {
+            (false, None, _) => None,
+            (false, Some(_), _) => {
+                return Err(ExecError::BadRequest("tty_size requires tty".into()));
+            }
+            (true, size, ExecOrigin::Operator) => Some(size.unwrap_or(DEFAULT_TTY_SIZE)),
+            (true, _, _) => {
+                return Err(ExecError::BadRequest(
+                    "only the operator may ask for a terminal".into(),
+                ));
+            }
+        };
         if inner.ctx.stopped() {
             return Err(ExecError::Stopped);
         }
@@ -573,7 +670,7 @@ impl ExecService {
         };
 
         // Authorization (§4.12.3) or operator limits (§4.12.2 step 5).
-        let (action, profile_name, limits, network, write_roots, granted) = match origin {
+        let (action, profile_name, limits, network, write_roots, granted, hosts) = match origin {
             ExecOrigin::Authorized { session, call } => {
                 if request.profile.is_some() {
                     return Err(ExecError::BadRequest(
@@ -630,6 +727,7 @@ impl ExecService {
                     c.network,
                     c.write_roots.clone(),
                     stored.granted_personal.clone(),
+                    Some(stored.egress_hosts.clone()),
                 )
             }
             ExecOrigin::Operator | ExecOrigin::Kernel => {
@@ -667,6 +765,7 @@ impl ExecService {
                     network.narrower(rules.max_network),
                     write_roots.clone(),
                     Vec::new(),
+                    None,
                 )
             }
         };
@@ -728,6 +827,9 @@ impl ExecService {
                     exited: false,
                     killed: false,
                     stopped: false,
+                    apt: false,
+                    tty: tty.is_some(),
+                    input_turn: Arc::default(),
                 },
             );
             Reservation {
@@ -778,6 +880,32 @@ impl ExecService {
             ));
         }
 
+        // Proxy credential (§4.9.3) for `allowlist` and `full`: an
+        // authorized `allowlist` gets the envelope's hosts at decision time,
+        // an operator's is decided live from the current generation.
+        let mut allow_hosts = Some(0);
+        let proxy = match (&inner.config.egress, network) {
+            (Some(egress), NetworkNeed::Allowlist | NetworkNeed::Full) => {
+                let grant = match (network, hosts) {
+                    (NetworkNeed::Full, _) => EgressGrant::Any,
+                    (_, Some(hosts)) => EgressGrant::Hosts(hosts),
+                    (_, None) => EgressGrant::Live,
+                };
+                allow_hosts = match &grant {
+                    EgressGrant::Hosts(hosts) => Some(hosts.len()),
+                    _ => None,
+                };
+                Some(Credential {
+                    table: Arc::clone(&egress.credentials),
+                    id,
+                    url: egress
+                        .credentials
+                        .issue(CredentialKind::Exec, id, grant, egress.listen),
+                })
+            }
+            _ => None,
+        };
+
         // Environment (§4.12.2 step 7).
         let exec_text = id.to_string();
         let env_vars = envbuild::build(
@@ -789,7 +917,7 @@ impl ExecService {
                 exec_id: &exec_text,
                 control_socket: &inner.config.control_socket,
                 profile_env: &profile.env_set,
-                proxy: None,
+                proxy: proxy.as_ref().map(|c| &c.url),
             },
         )
         .map_err(|e| ExecError::BadRequest(e.to_string()))?;
@@ -812,11 +940,14 @@ impl ExecService {
                 memory_bytes: limits.memory_bytes,
                 max_processes: limits.max_processes,
             },
-            stdio: StdioPlan {
-                stdin: StdioMode::Null,
-                stdout: StdioMode::Pipe,
-                stderr: StdioMode::Pipe,
-            },
+            stdio: tty.map_or(
+                StdioPlan {
+                    stdin: StdioMode::Null,
+                    stdout: StdioMode::Pipe,
+                    stderr: StdioMode::Pipe,
+                },
+                StdioPlan::pty,
+            ),
             on_disconnect: OnDisconnect::Kill,
             require: Requirements {
                 landlock: caps.landlock.fs && caps.landlock.abi.is_some(),
@@ -840,6 +971,9 @@ impl ExecService {
         }
         reservation.keep();
         Ok(Job {
+            proxy,
+            allow_hosts,
+            tty,
             id,
             principal,
             session,
@@ -891,7 +1025,7 @@ impl ExecService {
             entry.control.clone()
         };
         let delivered = match control {
-            Some(control) => control.send((signal, target)).await.is_ok(),
+            Some(control) => control.send(Control::Signal(signal, target)).await.is_ok(),
             None => false,
         };
         Ok(SignalResponse {
@@ -899,6 +1033,123 @@ impl ExecService {
             delivered,
             state: ExecState::Running,
         })
+    }
+
+    /// `POST /v2/exec/{id}/stdin` (T06-18): keyboard input for the
+    /// terminal of an operator execution, at most [`MAX_INPUT_BYTES`]. Only
+    /// the operator; anything else is `not_found`, as for `/signal`.
+    ///
+    /// Answers once the helper wrote all of `bytes` to the terminal
+    /// (`delivered: true`), which waits while the program does not read
+    /// its input; one call at a time per execution, in arrival order.
+    /// `delivered: false` when the execution ended first, or its terminal
+    /// was hung up for the output budget: the bytes may then be partly
+    /// written, never reordered.
+    ///
+    /// # Errors
+    /// [`ExecError::NotFound`]; [`ExecError::BadRequest`] when the
+    /// execution has no terminal or `bytes` is too long.
+    pub async fn input(
+        &self,
+        id: ExecId,
+        by: Principal,
+        bytes: Vec<u8>,
+    ) -> Result<SignalResponse, ExecError> {
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(ExecError::BadRequest(format!(
+                "at most {MAX_INPUT_BYTES} bytes of input per request"
+            )));
+        }
+        let (control, turn) = match self.terminal(id, by)? {
+            Ok(found) => found,
+            Err(exited) => return Ok(exited),
+        };
+        let turn = turn.lock_owned().await;
+        let (caller, answer) = oneshot::channel();
+        let delivered = match control {
+            Some(control) => {
+                let input = Control::Input(
+                    bytes,
+                    Answer {
+                        caller,
+                        _turn: turn,
+                    },
+                );
+                control.send(input).await.is_ok() && answer.await.is_ok()
+            }
+            None => false,
+        };
+        Ok(SignalResponse {
+            exec: id,
+            delivered,
+            state: self.state(id),
+        })
+    }
+
+    /// `POST /v2/exec/{id}/resize` (T06-18): a new size for the terminal of
+    /// an operator execution; the program gets `SIGWINCH`.
+    ///
+    /// # Errors
+    /// As for [`ExecService::input`].
+    pub async fn resize(
+        &self,
+        id: ExecId,
+        by: Principal,
+        size: PtySize,
+    ) -> Result<SignalResponse, ExecError> {
+        PtySize::new(size.rows, size.cols).map_err(|e| ExecError::BadRequest(e.to_string()))?;
+        let control = match self.terminal(id, by)? {
+            Ok((control, _)) => control,
+            Err(exited) => return Ok(exited),
+        };
+        let delivered = match control {
+            Some(control) => control.send(Control::Resize(size)).await.is_ok(),
+            None => false,
+        };
+        Ok(SignalResponse {
+            exec: id,
+            delivered,
+            state: ExecState::Running,
+        })
+    }
+
+    /// The driver and input turn of a running operator execution with a
+    /// terminal; `Err` carries the answer for one that already exited.
+    #[allow(clippy::type_complexity)]
+    fn terminal(
+        &self,
+        id: ExecId,
+        by: Principal,
+    ) -> Result<
+        Result<(Option<mpsc::Sender<Control>>, Arc<tokio::sync::Mutex<()>>), SignalResponse>,
+        ExecError,
+    > {
+        let running = lock(&self.inner.running);
+        let entry = running.get(&id).ok_or(ExecError::NotFound)?;
+        if by != Principal::Operator || entry.principal != Principal::Operator {
+            return Err(ExecError::NotFound);
+        }
+        if !entry.tty {
+            return Err(ExecError::BadRequest(
+                "the execution has no terminal".into(),
+            ));
+        }
+        if entry.exited {
+            return Ok(Err(SignalResponse {
+                exec: id,
+                delivered: false,
+                state: ExecState::Exited,
+            }));
+        }
+        Ok(Ok((entry.control.clone(), Arc::clone(&entry.input_turn))))
+    }
+
+    /// `exited` once the execution's record says so (or is gone).
+    fn state(&self, id: ExecId) -> ExecState {
+        match lock(&self.inner.running).get(&id) {
+            Some(entry) if !entry.exited => ExecState::Running,
+            _ => ExecState::Exited,
+        }
     }
 
     /// Emergency stop (T06 §4.12.8): mark running executions `stopped`, then
@@ -1097,20 +1348,17 @@ impl Outbox {
 }
 
 /// The exit reason of a process that exited on its own terms.
-fn exit_reason(
-    inner: &Inner,
-    id: ExecId,
-    timed_out: bool,
-    exit: &crate::proto::Exit,
-) -> ExitReason {
+fn exit_reason(inner: &Inner, id: ExecId, flow: &Flow, exit: &crate::proto::Exit) -> ExitReason {
     let (killed, stopped) = lock(&inner.running)
         .get(&id)
         .map(|r| (r.killed, r.stopped))
         .unwrap_or_default();
     if stopped {
         ExitReason::Stopped
-    } else if timed_out || exit.backstop {
+    } else if flow.timed_out || exit.backstop {
         ExitReason::Timeout
+    } else if flow.hangup != Hangup::No {
+        ExitReason::OutputLimit
     } else if exit.oom_kill {
         ExitReason::Oom
     } else if killed {
@@ -1124,21 +1372,37 @@ fn exit_reason(
     }
 }
 
+/// A terminal's hangup for the output budget (T06-18): an operator who
+/// can no longer see the terminal must not go on typing into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hangup {
+    No,
+    /// The budget is used up; `hangup` goes to the helper next.
+    Due,
+    Sent,
+}
+
 /// Mutable state of one execution's loop.
 struct Flow {
     outbox: Outbox,
     budget: OutputBudget,
-    splitters: [Utf8Splitter; 2],
+    /// One per [`Stream`] (`Stream::index`).
+    splitters: [Utf8Splitter; 3],
     seq: u64,
     pid: u32,
     timed_out: bool,
+    /// The callers of `/stdin` whose input went to the helper, oldest
+    /// first, with their turns: each `pty_written` answers the oldest and
+    /// lets the next call go on.
+    written: VecDeque<Answer>,
+    hangup: Hangup,
 }
 
 impl Flow {
     /// Route output through the budget and the splitter into the outbox.
     fn output(&mut self, stream: Stream, bytes: &[u8], exec: ExecId) {
         let routed = self.budget.route(stream, bytes);
-        let splitter = &mut self.splitters[usize::from(stream == Stream::Stderr)];
+        let splitter = &mut self.splitters[stream.index()];
         if !routed.stream.is_empty()
             && let Some(chunk) = splitter.push(&routed.stream)
         {
@@ -1147,24 +1411,26 @@ impl Flow {
                 .push(output_line(stream, output_event(exec, self.seq, chunk)));
         }
         if routed.truncated_now {
-            let spill = self
-                .budget
-                .spill_paths()
-                .map(|(stdout, stderr)| SpillPaths { stdout, stderr });
             self.outbox.push(ExecEvent::Truncated {
                 exec,
                 streamed_bytes: self.budget.streamed(),
-                spill,
+                spill: self.budget.spill_paths(),
             });
+            // The rest of a terminal's output only goes to the spill
+            // file: the operator types blind from here, so the terminal
+            // is hung up (`output_limit`).
+            if stream == Stream::Pty && self.hangup == Hangup::No {
+                self.hangup = Hangup::Due;
+            }
         }
     }
 }
 
 fn output_line(stream: Stream, event: OutputEvent) -> ExecEvent {
-    if stream == Stream::Stdout {
-        ExecEvent::Stdout(event)
-    } else {
-        ExecEvent::Stderr(event)
+    match stream {
+        Stream::Stdout => ExecEvent::Stdout(event),
+        Stream::Stderr => ExecEvent::Stderr(event),
+        Stream::Pty => ExecEvent::Pty(event),
     }
 }
 
@@ -1276,6 +1542,7 @@ async fn on_started(
         attestation,
         network_enforcement: enforcement,
         limits_applied,
+        tty: job.tty,
         audit_seq: Some(start_seq),
     });
     None
@@ -1313,9 +1580,18 @@ async fn on_process_event(
         }
         ProcessEvent::Stdout(bytes) => flow.output(Stream::Stdout, &bytes, id),
         ProcessEvent::Stderr(bytes) => flow.output(Stream::Stderr, &bytes, id),
+        // Only a connection with a terminal carries these (the codec
+        // refuses them on any other).
+        ProcessEvent::Pty(bytes) => flow.output(Stream::Pty, &bytes, id),
+        // The oldest input sent was written in full: its caller hears so.
+        ProcessEvent::PtyWritten(_) => {
+            if let Some(answer) = flow.written.pop_front() {
+                let _ = answer.caller.send(());
+            }
+        }
         ProcessEvent::Exit(exit) => {
             return Some(Outcome {
-                reason: exit_reason(inner, id, flow.timed_out, &exit),
+                reason: exit_reason(inner, id, flow, &exit),
                 exit_code: exit.exit_code,
                 signal: exit.signal.clone(),
                 usage: (
@@ -1355,6 +1631,16 @@ async fn on_process_event(
                 message,
             ));
         }
+        // An execution's connection never carries apt messages.
+        ProcessEvent::AptPhase(_) | ProcessEvent::AptDone(_) => {
+            return Some(Outcome::failed(
+                ExitReason::SpawnFailed,
+                None,
+                "launch_digest_mismatch",
+                None,
+                "the helper answered a spawn with an apt message".into(),
+            ));
+        }
     }
     None
 }
@@ -1367,7 +1653,7 @@ async fn supervise(
     job: &Job,
     flow: &mut Flow,
     tx: &mpsc::Sender<ExecEvent>,
-    signals: &mut mpsc::Receiver<(Signal, SignalTarget)>,
+    signals: &mut mpsc::Receiver<Control>,
 ) -> Outcome {
     let spawn_started = Instant::now();
     let launch_digest = match job.request.launch_digest() {
@@ -1443,6 +1729,12 @@ async fn supervise(
                 if let Some(outcome) = on_process_event(inner, job, flow, event, &launch_digest, spawn_started).await {
                     break outcome;
                 }
+                // Ahead of anything queued: the operator no longer sees
+                // what the input would do.
+                if flow.hangup == Hangup::Due {
+                    flow.hangup = Hangup::Sent;
+                    control.push_front(ProcessControl::Hangup);
+                }
             }
             permit = conn.control.reserve(), if !control.is_empty() => match permit {
                 Ok(permit) => {
@@ -1452,9 +1744,24 @@ async fn supervise(
                 }
                 Err(_) => control.clear(),
             },
-            Some((signal, target)) = signals.recv() => {
-                control.push_back(ProcessControl::Signal(signal, target));
-            }
+            // Bounded: input waits in the channel (and its sender with it)
+            // while the helper connection is busy.
+            Some(message) = signals.recv(), if control.len() < CONTROL_BACKLOG => match message {
+                Control::Signal(signal, target) => {
+                    control.push_back(ProcessControl::Signal(signal, target));
+                }
+                // One `/stdin` at a time (`Running::input_turn`, held
+                // here until the answer), so at most one frame is
+                // unanswered, well within the helper's window. After the
+                // hangup it is answered `false` here.
+                Control::Input(bytes, answer) => {
+                    if flow.hangup == Hangup::No {
+                        flow.written.push_back(answer);
+                        control.push_back(ProcessControl::Pty(bytes));
+                    }
+                }
+                Control::Resize(size) => control.push_back(ProcessControl::Resize(size)),
+            },
             () = &mut wall, if !flow.timed_out => {
                 flow.timed_out = true;
                 control.push_back(ProcessControl::Signal(Signal::Term, SignalTarget::Group));
@@ -1518,6 +1825,7 @@ async fn record_exit(
         leftovers_killed: outcome.leftovers,
         stdout_bytes: flow.budget.stdout_bytes,
         stderr_bytes: flow.budget.stderr_bytes,
+        pty_bytes: job.tty.map(|_| flow.budget.pty_bytes),
         truncated: flow.budget.truncated(),
         spill_bytes: flow.budget.spill_bytes,
         spill_dropped_bytes: flow.budget.spill_dropped_bytes,
@@ -1529,10 +1837,12 @@ async fn record_exit(
         map.remove("audit_seq");
         map.insert("session".into(), serde_json::json!(job.session));
         map.insert("call".into(), serde_json::json!(job.call));
-        map.insert(
-            "egress".into(),
-            serde_json::json!({"connections": 0, "bytes": 0, "denied": 0}),
-        );
+        // The credential dies with the process (§4.9.3).
+        let stats = job
+            .proxy
+            .as_ref()
+            .map_or_else(EgressStats::default, Credential::revoke);
+        map.insert("egress".into(), serde_json::json!(stats));
     }
     let finished = inner
         .audit
@@ -1573,7 +1883,7 @@ async fn drive(
     inner: Arc<Inner>,
     job: Job,
     tx: mpsc::Sender<ExecEvent>,
-    mut signals: mpsc::Receiver<(Signal, SignalTarget)>,
+    mut signals: mpsc::Receiver<Control>,
 ) {
     let id = job.id;
     let started = Instant::now();
@@ -1584,11 +1894,14 @@ async fn drive(
             inner.config.spill_max_bytes,
             inner.config.spill_dir.join(id.to_string()),
         )
-        .with_group(inner.config.spill_gid),
-        splitters: [Utf8Splitter::default(), Utf8Splitter::default()],
+        .with_group(inner.config.spill_gid)
+        .with_terminal(job.tty.is_some()),
+        splitters: Default::default(),
         seq: 0,
         pid: 0,
         timed_out: false,
+        written: VecDeque::new(),
+        hangup: Hangup::No,
     };
     flow.outbox.push(ExecEvent::Accepted {
         exec: id,
@@ -1598,8 +1911,8 @@ async fn drive(
     });
     let outcome = supervise(&inner, &job, &mut flow, &tx, &mut signals).await;
     let gone = outcome.reason == ExitReason::ClientDisconnected;
-    for stream in [Stream::Stdout, Stream::Stderr] {
-        if let Some(chunk) = flow.splitters[usize::from(stream == Stream::Stderr)].finish() {
+    for stream in [Stream::Stdout, Stream::Stderr, Stream::Pty] {
+        if let Some(chunk) = flow.splitters[stream.index()].finish() {
             flow.seq += 1;
             flow.outbox
                 .push(output_line(stream, output_event(id, flow.seq, chunk)));
@@ -1663,10 +1976,11 @@ fn started_data(
         "account": "tool", "profile": r.profile, "program": r.program, "program_resolved": applied.program_resolved,
         "argv_preview": preview, "argc": r.args.len() + 1, "args_digest": args_digest,
         "cwd": r.cwd, "env_policy": job.env_policy, "env_names": r.env.keys().collect::<Vec<_>>(),
-        "network": {"requested": job.requested_network, "applied": r.network, "enforcement": enforcement, "allow_hosts": 0},
+        "network": {"requested": job.requested_network, "applied": r.network, "enforcement": enforcement, "allow_hosts": job.allow_hosts},
         "write_roots": r.write_roots, "limits": job.limits, "limits_applied": limits_applied,
         "attestation": attestation, "action_digest": job.action_digest, "launch_digest": applied.launch_digest,
         "pid": pid, "spawn_ms": u64::try_from(spawn.as_millis()).unwrap_or(u64::MAX),
+        "tty": job.tty.is_some(),
     })
 }
 
@@ -1718,6 +2032,7 @@ mod tests {
             }),
             cgroup: false,
             hidden_ok: true,
+            caps: Vec::new(),
         }
     }
 
