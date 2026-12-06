@@ -1250,7 +1250,7 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
   - **坏**：`gpg-agent` 的 pinentry（`pinentry-curses`、`pinentry-tty`）按 `GPG_TTY` 打开终端，`gpg --symmetric` 报 `problem with the agent: Permission denied` 后失败；绕过办法是 `gpg --pinentry-mode loopback`（口令经 gpg 自己的 `/dev/tty` 读入，实测可用）。`stty -F "$(tty)"`、`exec 3<>"$(tty)"` 之类按名字打开的写法失败。`mesg y` 一类改终端模式的操作（`chmod g+w "$(tty)"`、`fchmod(0, …)`）是 `EPERM`。
   - **照常**：经 `/dev/tty` 读口令的程序（Python `getpass`、`ssh-keygen` 的口令提示、git 的凭据提示、`gpg --pinentry-mode loopback`）、`less`、`script`、`screen`、`tmux`，以及只用 fd 0、1、2 的程序。
   - 未逐一核实的同类：把 `ttyname` 交给另一个进程去打开的程序（例如 `emacsclient -t` 让 Emacs 服务器打开终端）同样会坏。
-  - F04 §6.2.2 第 4 条按控制终端的属主识别 agent 的终端；助手分配的终端归 root，不靠这一条：其中的进程在助手的 cgroup 里、祖先是 `agent`，由第 2、3 条拒绝。
+  - F04 §6.2.2 第 5 条按控制终端的属主识别 agent 的终端；助手分配的终端归 root，不靠这一条：其中的进程在助手的 cgroup 里、带 `no_new_privs`、祖先是 `agent`，由第 2、4 条拒绝。
 
 | 威胁 | 对策 |
 |---|---|
