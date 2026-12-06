@@ -351,7 +351,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 8 | 监听 `spawner.sock`：在 umask 0177 下 `bind` 到私有目录里的临时名 `spawner-<uuid>.sock`；`lchown` 给 kernel 账户；`lstat` 复核“是 socket、属主正确、模式 0600”；再 `rename(2)` 到 `[spawner].socket`，复核目标的设备号与 inode 就是刚建的 socket。`/run/andromeda` 属 `andromeda`，它能在那里放符号链接或在 `bind` 与 `lchown` 之间换掉名字；私有目录只有 root 能进，`rename` 替换目标处的任何东西（符号链接也只替换链接本身）而不跟随。两者必须在同一文件系统（都在 `/run` 下） | 退出 1 |
 | 9 | 就绪：容器形态由 `andromeda-init` 等待 socket 出现；VM 形态向 `NOTIFY_SOCKET` 发 `READY=1` | — |
 
-第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
+第 8 步在第 7 步之后。它需要两项能力：`lchown` 用 `CAP_CHOWN`；`rename` 进 socket 所在目录用 `CAP_DAC_OVERRIDE`，因为 `/run/andromeda` 是 0755 `andromeda:andromeda`，root 没有这项能力就写不进去（#214）。两者在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。bounding 集里已经没有它们，所以这段时间里 exec 的启动器拿不到。测试在 kernel 账户拥有的 0755 目录里走一遍真实启动，再从 `/proc` 确认第 8 步之后各集合只剩常驻集。
 
 实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。`home` 与 `runtime_dir` 和 `andromedad` 一样只从 `[paths]` 读（T04 §4.2，`[paths]` 的形状与 `PathsConfig` 相同）；写在顶层时助手直接拒绝，不会被当作其他段的键忽略，否则两个进程会对布局各执一词。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12 落地。第 6 步的自检（T06-9，[`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)）走与客户端相同的派生路径，要用异步运行时，所以实际在第 8 步之后、接受第一条连接之前执行。自检因此在收窄后的能力集下运行，与之后的每次派生一致。此时 `spawner.sock` 已在监听，但连接要等自检结束才会被接受，所以 `hello_ok` 带的总是自检之后的报告；systemd 的 `READY=1` 也在自检之后发出。
 
@@ -361,7 +361,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 |---|---|---|
 | 常驻 | `CAP_SETUID`、`CAP_SETGID` | 启动器以 root 被 exec 后从 bounding 集继承，用于切换身份 |
 | 常驻 | `CAP_KILL` | 向 `lisa`、`agent` 的进程发信号 |
-| 仅启动期 | `CAP_CHOWN`（socket 与自检目录的属主）、`CAP_NET_ADMIN`（装载出网规则）、`CAP_DAC_OVERRIDE`（cgroupfs 属主不是 0 时建子树） | 第 7、8 步之后从全部集合中移除 |
+| 仅启动期 | `CAP_CHOWN`（socket 与自检目录的属主）、`CAP_NET_ADMIN`（装载出网规则）、`CAP_DAC_OVERRIDE`（cgroupfs 属主不是 0 时建子树；第 8 步把 socket 改名进 kernel 账户拥有的目录） | `CHOWN`、`DAC_OVERRIDE` 第 7 步移出 bounding 与 inheritable，第 8 步之后移出 effective 与 permitted；其余第 7 步即从全部集合移除 |
 | apt 工作进程（§4.4.3，仅 `allow_root_package_manager` 不为 `false` 时存在） | `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`、`CAP_SETPCAP`：在工作进程的 permitted 与 bounding 集里，effective 只在快照、复核与恢复时提升 | 助手在第 7 步之前派生的独立进程，主助手自己不持有；它启动的 apt 子进程只剩前五个，`SETPCAP` 在设置 securebits 之后、exec 之前丢掉 |
 | 永不 | 其余全部：`CAP_SYS_ADMIN`、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_DAC_READ_SEARCH`、`CAP_MKNOD`、`CAP_BPF` 等，以及主助手的 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`（只有 apt 工作进程持有）；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
 

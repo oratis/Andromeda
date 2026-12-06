@@ -3328,6 +3328,51 @@ chmod 0755 {}
     drop(helper);
 }
 
+/// #214: in the image the socket's directory (`/run/andromeda`) is 0755
+/// and owned by the kernel account, so step 8's `rename` into it needs
+/// `CAP_DAC_OVERRIDE`. The real startup in such a directory, then `/proc`
+/// once the helper serves: SETUID, SETGID and KILL in every set, and
+/// neither `CHOWN` nor `DAC_OVERRIDE` left anywhere (T06 §4.4.1, §4.4.2).
+#[test]
+fn the_helper_places_its_socket_in_the_kernel_accounts_directory() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        eprintln!("skipped: set ANDROMEDA_TEST_ACCOUNTS or run under sudo");
+        return;
+    };
+    let files = prepare_helper(&accounts);
+    let (uid, gid) = ids(&accounts[0]);
+    std::os::unix::fs::chown(&files.run_dir, Some(uid), Some(gid)).unwrap();
+    std::fs::set_permissions(&files.run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let helper = launch_helper(files);
+    let meta = std::fs::symlink_metadata(&helper.socket).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!((meta.uid(), meta.mode() & 0o777), (uid, 0o600));
+    // Serving means step 8 and the drop after it are done.
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["caps"]["effective"],
+        json!(["kill", "setgid", "setuid"])
+    );
+    let bit = |n: u32| 1_u64 << n;
+    // CAP_KILL 5, CAP_SETGID 6, CAP_SETUID 7.
+    let resident = bit(5) | bit(6) | bit(7);
+    let pid = helper.child.id();
+    for field in ["CapPrm", "CapEff", "CapBnd"] {
+        assert_eq!(cap_mask(pid, field), resident, "helper {field}");
+    }
+    for field in ["CapInh", "CapAmb"] {
+        assert_eq!(cap_mask(pid, field), 0, "helper {field}");
+    }
+    drop(helper);
+}
+
 /// One `Cap*:` line of `/proc/<pid>/status`, as a bit mask.
 fn cap_mask(pid: u32, field: &str) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
