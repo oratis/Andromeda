@@ -990,7 +990,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 |---|---|---|
 | `hyper`、`hyper-util`、`http-body-util`、`bytes` | 服务端与客户端 | 锁文件已有 |
 | `rustls` 0.23（关闭默认特性，启用 `ring`、`tls12`、`std`） | TLS | 新增。不用默认的 `aws-lc-rs`：它需要 C 工具链与 cmake |
-| `tokio-rustls`、`rustls-native-certs` | 连接器、系统根 | 现状（T05-8）：`rustls`、`tokio-rustls` 与 `tests/mock-upstream` 同版本同特性，锁文件已有；`rustls-native-certs` 不引入（系统根直接读平台 PEM 文件，§4.6.6 现状）；hyper 的 `client` 特性新增 `want`、`try-lock` 两个小 crate（MIT，hyper 作者维护） |
+| `tokio-rustls`、`rustls-native-certs` | 连接器、系统根 | 现状（T05-8）：`rustls`、`tokio-rustls` 与 `tests/mock-upstream` 同版本同特性，锁文件已有；`rustls-native-certs` 不引入（系统根直接读平台 PEM 文件，§4.6.6 现状）；hyper 的 `client` 特性新增 `want`、`try-lock` 两个小 crate（MIT，hyper 作者维护）。镜像里的二进制还都不链接网关，所以这两个列在 `images/linux/scripts/rust-unlinked.txt`（cargo auditable 记了、cargo-about 不列）；`andromedad` 链接网关后删掉这两行 |
 | `subtle`、`zeroize`、`memchr`、`sha2` | 常量时间比较、清零、子串查找、摘要 | 已有 |
 | `toml` | 解析注册表与路由 | 新增（T02 同样引入） |
 
