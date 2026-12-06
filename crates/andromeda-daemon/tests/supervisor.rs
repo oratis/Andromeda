@@ -313,6 +313,26 @@ async fn a_service_starts_logs_and_stops() {
     assert_eq!(r.audit.0.lock().unwrap()[1].1["next"], "stopped");
 }
 
+/// The first listener of `critical_failures` hears a failure that came
+/// before it listened: its receiver was made before any service task ran
+/// (#314 review: safe mode's `watch` subscribes after `start`).
+#[tokio::test]
+async fn the_first_critical_listener_misses_nothing() {
+    let fake = Fake::new(Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    });
+    let r = start(
+        vec![service("svc", "critical = true\n")],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("failed", || state(&r, "svc").state == ServiceState::Failed).await;
+    let mut critical = r.sup.critical_failures();
+    let failure = critical.try_recv().expect("the failure before listening");
+    assert_eq!(failure.service, "svc");
+}
+
 /// A crashing service backs off; reaching the restart limit within the
 /// window makes it `Failed`, and a critical one is reported for safe mode.
 /// An operator restart starts it again with a fresh window.

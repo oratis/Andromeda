@@ -30,7 +30,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use andromeda_core::{GenerationId, InstallLayout, Paths, Principal, SigningKey, key_id};
@@ -156,6 +156,9 @@ pub struct Booted {
     /// Steps 10–11's part for step 13 (Track C, T05): until they land,
     /// `gateway::NoGateway`.
     pub gateway_start: crate::gateway::GatewayStart,
+    /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
+    /// have no LISA installed put their own).
+    pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
     /// with no helper or during an emergency stop (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
@@ -347,6 +350,7 @@ async fn boot_locked(
         safe_mode,
         held,
         gateway_start: crate::gateway::GatewayStart::unavailable(),
+        lisa_preflight: Arc::new(crate::start::InstalledLisa),
         supervisor: None,
         generation,
         exec: None,
@@ -1540,10 +1544,11 @@ impl Booted {
 
     /// Startup step 13 (T04-6 part 2): the supervisor over `lisa` and the
     /// generation's services, spawning through step 7's helper link, with
-    /// safe mode watching its critical failures and new personal mounts
-    /// restarting what runs (T06 §4.14). While no helper is connected the
-    /// services wait for one (the longest backoff, uncounted); nothing
-    /// starts during an emergency stop.
+    /// safe mode watching its critical failures, the emergency stop's hooks
+    /// on it, and new personal mounts restarting what runs (T06 §4.14).
+    /// While no helper is connected the services wait for one (the longest
+    /// backoff, uncounted); during an emergency stop every service is
+    /// registered `stopped`, and the resume starts it.
     pub fn start_services(&mut self) {
         let link = Arc::new(self.helper.clone()) as Arc<dyn crate::supervisor::Launch>;
         self.start_services_with(Some(link));
@@ -1578,13 +1583,21 @@ impl Booted {
             launch,
             requirements: reqs,
             lisa: Arc::clone(&self.gateway_start.lisa),
+            preflight: Arc::clone(&self.lisa_preflight),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
             held: &self.held,
-            stopped: self.stopped.load(Ordering::SeqCst),
+            stopped: Arc::clone(&self.stopped),
             logs_dir: &logs,
         });
         match started {
-            Services::Started(supervisor) => {
+            Services::Started(supervisor, parked) => {
+                // An emergency stop and its resume reach the services now.
+                self.emergency
+                    .set_hooks(Arc::new(crate::start::KernelStopHooks::new(
+                        Arc::clone(&supervisor),
+                        self.safe_mode.clone(),
+                        &parked,
+                    )));
                 let paths = self.paths.clone();
                 let fallback = self.generation;
                 crate::safe_mode::watch(
@@ -1602,9 +1615,6 @@ impl Booted {
             }
             Services::NoHelper => {
                 tracing::warn!("no privileged helper (step 7): no service is started");
-            }
-            Services::Stopped => {
-                tracing::info!("emergency stop in force: no service is started (step 13)");
             }
             Services::Failed(e) => {
                 tracing::error!(error = %e, "step 13 started no service");
