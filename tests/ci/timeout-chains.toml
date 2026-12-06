@@ -18,6 +18,7 @@ stages = [
   { name = "cold build of the cli target", assume_minutes = 30, observed = "A cold build took about 1.5 minutes on colima arm64 (Apple silicon, 4 vCPU) on 2026-12-05. Hosted runners are slower, and the apt layers come from snapshot.debian.org, whose throughput varies (T12 §9 question 4). Calibrate from the first images.yml runs." },
   { name = "push and pull, or docker save and artifact upload", assume_minutes = 5, observed = "Initial allowance for about 330 MB compressed (T12 §4.8)." },
   { name = "layer budget, display packages, setuid and secret scans", assume_minutes = 3, observed = "About 20 seconds in total against the local arm64 build on 2026-12-05." },
+  { name = "syft install, SBOM and its checks", assume_minutes = 3, observed = "Locally on 2026-12-05: syft 1.57.2 scanned the arm64 cli image in 8 seconds and test-sbom.sh took 8 seconds; the 29 MB download is the rest." },
   { name = "container boot test", parse = { file = "tests/images/test-container-boot.sh", var = "BOOT_DEADLINE_SECONDS" } },
   { name = "evidence upload", assume_minutes = 1, observed = "Initial allowance; reports only." },
 ]
