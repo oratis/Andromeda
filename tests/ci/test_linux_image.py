@@ -231,9 +231,17 @@ class LicenceNoticeTests(unittest.TestCase):
         licences = rust.merge([about_report(("MIT", "t", [("serde", "1.0.0", REGISTRY), ("syn", "2.0.0", REGISTRY)]))])
         runtime = {("serde", "1.0.0"), ("toml_writer", "1.2.0")}
         recorded = runtime | {("syn", "2.0.0")}
-        self.assertEqual(rust.reconcile(licences, runtime, recorded), [("toml_writer", "1.2.0")])
+        reviewed = {"toml_writer": "1"}
+        self.assertEqual(rust.reconcile(licences, runtime, recorded, reviewed), [("toml_writer", "1.2.0")])
         with self.assertRaisesRegex(ValueError, "syn 2.0.0"):
-            rust.reconcile(licences, runtime, runtime)
+            rust.reconcile(licences, runtime, runtime, reviewed)
+        # #183 review: a crate cargo-about leaves out and nobody reviewed fails
+        # the build instead of being called "not compiled in".
+        with self.assertRaisesRegex(ValueError, "rust-unlinked.txt does not list.*toml_writer 1.2.0"):
+            rust.reconcile(licences, runtime, recorded, {})
+        with self.assertRaisesRegex(ValueError, "linked 0.1.0"):
+            rust.reconcile(licences, runtime | {("linked", "0.1.0")}, recorded | {("linked", "0.1.0")},
+                           reviewed)
         page = rust.render(licences, ["andromeda"], [("toml_writer", "1.2.0")])
         self.assertIn('<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>', page)
         self.assertNotIn("not-compiled", rust.render(licences, ["andromeda"]))

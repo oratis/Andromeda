@@ -6,8 +6,13 @@ tests/images/image_checks.py; Python standard library only.
 """
 
 import json
+import re
 import struct
 import zlib
+from pathlib import Path
+
+# The reviewed crates the binaries record but do not compile in (#183 review).
+UNLINKED = Path(__file__).resolve().parent / "rust-unlinked.txt"
 
 
 def elf_section(data, wanted):
@@ -55,3 +60,29 @@ def third_party(data, build=False):
     """{(name, version)} of the embedded packages that are not this repository's."""
     return {(package["name"], package["version"]) for package in packages(data, build) or []
             if package.get("source") != "local"}
+
+
+def unlinked_reviewed(text):
+    """{crate: version series} from rust-unlinked.txt; every line needs a reason."""
+    reviewed = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        body, _, reason = line.partition("#")
+        if not body.strip():
+            continue
+        fields = body.split()
+        if len(fields) != 2 or not reason.strip():
+            raise ValueError(f"rust-unlinked.txt:{number}: expected '<crate> <series>  # reason'")
+        name, series = fields
+        if not re.fullmatch(r"[1-9][0-9]*|0\.[0-9]+", series):
+            raise ValueError(f"rust-unlinked.txt:{number}: {series} is not a major or 0.<minor> series")
+        if name in reviewed:
+            raise ValueError(f"rust-unlinked.txt:{number}: {name} is listed twice")
+        reviewed[name] = series
+    return reviewed
+
+
+def is_reviewed(name, version, reviewed):
+    """Whether name@version is in the reviewed series (build metadata ignored)."""
+    series = reviewed.get(name)
+    core = version.split("+", 1)[0]
+    return series is not None and (core == series or core.startswith(series + "."))

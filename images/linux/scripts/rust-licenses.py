@@ -16,9 +16,12 @@ which is what the SBOM lists. cargo auditable copies the `cargo metadata`
 resolve, which also follows optional dependencies of features no package
 enables; cargo-about resolves features and leaves those crates out, and they
 are not compiled in. They get a section of their own, so every crate of the
-SBOM is accounted for. cargo-about also lists proc-macros, which the binaries
-record as build-only; a crate that cargo-about lists and no binary records at
-all is an error: the two views of the build disagree.
+SBOM is accounted for. That section is limited to the crates reviewed in
+rust-unlinked.txt: any other crate the binaries record and cargo-about leaves
+out fails the build, since it may be linked in with its licence missing (#183
+review). cargo-about also lists proc-macros, which the binaries record as
+build-only; a crate that cargo-about lists and no binary records at all is an
+error: the two views of the build disagree.
 
 Each crate is marked data-crate="<name>@<version>", and each crate of that
 extra section data-crate-unlinked="<name>@<version>"; tests/images reads both.
@@ -71,19 +74,26 @@ def merge(reports):
     return sorted(result, key=lambda entry: (entry["id"], sorted(entry["crates"])[0], entry["text"]))
 
 
-def reconcile(licences, runtime, recorded):
+def reconcile(licences, runtime, recorded, reviewed):
     """The runtime crates the binaries record but cargo-about leaves out.
 
     runtime: the crates cargo auditable records as linked; recorded: those plus
     the build-only ones (proc-macros, which cargo-about counts as normal
-    dependencies and the notice keeps). A crate only cargo-about knows is an error.
+    dependencies and the notice keeps); reviewed: rust-unlinked.txt. A crate only
+    cargo-about knows is an error, and so is one left out but not reviewed.
     """
     noticed = {crate for licence in licences for crate in licence["crates"]}
     unknown = sorted(noticed - recorded)
     if unknown:
         raise ValueError("cargo-about lists crates no binary records: "
                          + ", ".join(f"{name} {version}" for name, version in unknown))
-    return sorted(runtime - noticed)
+    unlinked = sorted(runtime - noticed)
+    unreviewed = [crate for crate in unlinked if not auditable.is_reviewed(*crate, reviewed)]
+    if unreviewed:
+        raise ValueError("the binaries record crates cargo-about leaves out and rust-unlinked.txt does not "
+                         "list; they may be linked in without their licence: "
+                         + ", ".join(f"{name} {version}" for name, version in unreviewed))
+    return unlinked
 
 
 def render(licences, binaries, unlinked=()):
@@ -113,8 +123,8 @@ def render(licences, binaries, unlinked=()):
         out += ['<h2 id="not-compiled">Listed in the SBOM, not compiled in</h2>',
                 '<p>The SBOM takes the crates from the list cargo auditable embeds in each binary. That list '
                 'follows the cargo metadata resolve, which includes optional dependencies of features that no '
-                'package enables. These crates are such dependencies: they are not built into the binaries, '
-                'so no licence of theirs applies here.</p>', '<ul>']
+                'package enables. These crates are such dependencies, each reviewed: they are not built into '
+                'the binaries, so no licence of theirs applies here.</p>', '<ul>']
         out += [f'<li data-crate-unlinked="{e(name)}@{e(version)}">{e(name)} {e(version)}</li>'
                 for name, version in unlinked]
         out.append('</ul>')
@@ -149,7 +159,8 @@ def main():
                                   "--config", args.config, "--target", target, "--manifest-path", manifest))
                    for manifest in manifests]
         licences = merge(reports)
-        unlinked = reconcile(licences, runtime, recorded)
+        reviewed = auditable.unlinked_reviewed(auditable.UNLINKED.read_text())
+        unlinked = reconcile(licences, runtime, recorded, reviewed)
     except subprocess.CalledProcessError as error:
         sys.exit(f"rust-licenses: {' '.join(error.cmd)} failed:\n{error.stderr}")
     except (OSError, ValueError, StopIteration) as error:

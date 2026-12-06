@@ -782,11 +782,17 @@ Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二
   二进制里找不到它们的源码路径字符串；cargo-about 按特性解析后也不列它们。
   `rust-licenses.py` 读取二进制里嵌入的清单（[`auditable.py`](../../../images/linux/scripts/auditable.py)，镜像构建与测试共用），把这些 crate 列在说明末尾的“列入 SBOM、未编入”一节，
   使 SBOM 里的每个 crate 在说明里都有着落。反过来，cargo-about 列出、但二进制完全没记录的 crate 会让构建失败。cargo-about 额外列出的过程宏（二进制把它们记为构建期依赖）保留在说明里。
+  **“未编入”只限审过的 crate**（#183 review）：此前二进制记录了、cargo-about 没列的任何 crate 都会被放进这一节，没有证据表明它真的没编进去；
+  一次依赖更新让 cargo-about 漏掉一个确实链接进来的 crate，许可就会被省略，构建与检查照样通过。现在审过的集合提交在
+  [`rust-unlinked.txt`](../../../images/linux/scripts/rust-unlinked.txt)：每行一个 crate、一个版本系列（主版本号，1.0 以下为 `0.<次版本>`）和理由。
+  集合之外的 crate 让 `rust-licenses.py` 构建失败，`test-sbom.sh` 的“Rust notice”也只承认集合内的“未编入”。加入新条目前先用
+  `cargo tree -e normal --target <主机> -i <crate>` 确认没有启用的特性引入它。
 - **Node 与 npm**：在装 Node 与 LISA 的那一层（`os-cli`）里，`third-party/node/LICENSE` 复制自 Node 官方包；该文件也涵盖随 Node 附带的 npm、OpenSSL、ICU、V8 等。
   [`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 写出 `third-party/npm.txt`，以 tab 分隔，每行是 LISA 及其每个已装 npm 包的名称、版本、许可与相对路径。
-  未声明许可的写 `UNKNOWN`；LISA 0.34.0 目前没有这种包。
+  未声明许可的写 `UNKNOWN`；LISA 0.34.0 目前没有这种包。`test-sbom.sh` 把 `UNKNOWN` 当作没有许可（#183 review），LISA 新加一个不声明许可的依赖会让检查失败。
 - **`test-sbom.sh <镜像> <sbom.spdx.json>`** 读取 `docker export`（容器只创建、不启动）与 SBOM。它检查 SBOM 含有：
   每个已安装 dpkg 包及其版本；lock 版本的 Node（`pkg:generic/node`）；lock 版本的 LISA；LISA 下的每个 npm 包；每个二进制嵌入的全部运行期 crate。
+  `andromeda`、`andromedad`、`andromeda-sandbox` 三个二进制都必须在（`andromeda-init` 在 T04-7 之前可缺），少一个，它的 crate 就无从检查。
   它还检查镜像里有：`LICENSE`；`rust.html` 为上述每个第三方 crate 给出许可或列入“未编入”一节；`node/LICENSE` 与 Node 自带的 `LICENSE` 相同；
   `npm.txt` 为每个 npm 包写了许可；每个已安装 dpkg 包都有 `/usr/share/doc/<包>/copyright`（跟随符号链接）。`debian:trixie-slim` 保留了这些 copyright 文件，上述“待核实”已有答案：190 个包全部有。
 - **实测**（2026-12-05，colima arm64）：SBOM 共 758 项，其中 190 个 deb、332 个 npm（含 Node 自带 npm 的包）、234 个按二进制计的 cargo 条目（112 个不同 crate）、1 个 Node。

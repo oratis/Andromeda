@@ -523,6 +523,8 @@ def cmd_secrets(args):
 # --- SBOM and licence notices (T12 §4.13) ----------------------------------------------
 
 BINARIES = ("andromeda", "andromedad", "andromeda-sandbox", "andromeda-init")
+# Each must be there for its crates to be checked; andromeda-init is optional until T04-7.
+REQUIRED_BINARIES = ("andromeda", "andromedad", "andromeda-sandbox")
 DOC = "/usr/share/doc"
 THIRD_PARTY = DOC + "/andromeda/third-party"
 LISA = "/usr/lib/andromeda/lisa"
@@ -640,7 +642,10 @@ def check_sbom(facts, document, lock):
     node = lock["node"]["version"]
     npm_lines = [line.split("\t") for line in texts.get(THIRD_PARTY + "/npm.txt", "").splitlines()
                  if line and not line.startswith("#")]
-    npm_listed = {(fields[0], fields[1]) for fields in npm_lines if len(fields) >= 3 and fields[2].strip()}
+    # UNKNOWN is what npm-licenses.py writes for a package that declares no licence (#183 review).
+    npm_listed = {(fields[0], fields[1]) for fields in npm_lines
+                  if len(fields) >= 3 and fields[2].strip() not in ("", "UNKNOWN")}
+    reviewed = auditable.unlinked_reviewed(auditable.UNLINKED.read_text())
     rust_html = texts.get(THIRD_PARTY + "/rust.html", "")
 
     def missing(items, present, show=lambda item: f"{item[0]} {item[1]}"):
@@ -655,16 +660,19 @@ def check_sbom(facts, document, lock):
                          else []),
         "npm in SBOM": (len(lisa), missing(sorted({(n, v) for n, v, _ in lisa}), npm)),
         "Rust in SBOM": (len(crates), [f"{name}: no cargo auditable data" for name, packages in binaries.items()
-                                       if packages is None] + (["no Andromeda binary"] if not binaries else [])
+                                       if packages is None]
+                         + [f"/usr/bin/{name} is missing" for name in REQUIRED_BINARIES if name not in binaries]
                          + missing([(n, v) for n, v, _ in crates], cargo)),
         "Andromeda LICENSE": (1, [] if texts.get(DOC + "/andromeda/LICENSE", "").strip()
                               else [DOC + "/andromeda/LICENSE"]),
         # Either with its licence, or in the notice's list of crates the binaries record
-        # but do not compile in (rust-licenses.py explains why there are such).
+        # but do not compile in (rust-licenses.py explains why there are such), which
+        # only rust-unlinked.txt's reviewed crates may be in (#183 review).
         "Rust notice": (len([c for c in crates if c[2] != "local"]),
                         [f"{n} {v}" for n, v, source in crates if source != "local"
                          and f'data-crate="{n}@{v}"' not in rust_html
-                         and f'data-crate-unlinked="{n}@{v}"' not in rust_html]),
+                         and not (f'data-crate-unlinked="{n}@{v}"' in rust_html
+                                  and auditable.is_reviewed(n, v, reviewed))]),
         "Node notice": (1, [] if texts.get(NODE_LICENSE, "").strip()
                         and texts.get(THIRD_PARTY + "/node/LICENSE") == texts.get(NODE_LICENSE)
                         else [THIRD_PARTY + "/node/LICENSE differs from Node's LICENSE or is missing"]),

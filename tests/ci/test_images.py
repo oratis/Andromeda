@@ -21,6 +21,9 @@ from unittest import mock
 
 from test_linux_image import dep_v0, elf
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "images/linux/scripts"))
+import auditable  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 IMAGES = ROOT / "tests/images"
 
@@ -397,6 +400,12 @@ NOTICES = DOC + "/andromeda/third-party"
 LISA_DIR = "usr/lib/andromeda/lisa/0.34.0"
 
 
+def andromeda_binary(*extra):
+    return elf([(b".dep-v0", dep_v0(("andromeda-cli", "0.1.0", "local"), ("serde", "1.0.0", "crates.io"),
+                                    ("toml_writer", "1.2.0", "crates.io"), ("syn", "2.0.0", "crates.io", "build"),
+                                    *extra))])
+
+
 def image_files(drop=(), **replace):
     """A small image filesystem with everything check_sbom() looks at; replace or drop by path."""
     files = {
@@ -416,10 +425,9 @@ def image_files(drop=(), **replace):
         LISA_DIR + "/node_modules/a/package.json": b'{"name": "a", "version": "1.0.0"}',
         LISA_DIR + "/node_modules/a/lib/package.json": b'{"type": "module"}',
         "usr/lib/andromeda/lisa/current": ("0.34.0", "sym"),
-        "usr/bin/andromeda": elf([(b".dep-v0", dep_v0(("andromeda-cli", "0.1.0", "local"),
-                                                      ("serde", "1.0.0", "crates.io"),
-                                                      ("toml_writer", "1.2.0", "crates.io"),
-                                                      ("syn", "2.0.0", "crates.io", "build")))]),
+        "usr/bin/andromeda": andromeda_binary(),
+        "usr/bin/andromedad": andromeda_binary(),
+        "usr/bin/andromeda-sandbox": andromeda_binary(),
         "usr/bin/andromeda-tool": b"not one of the checked binaries",
     }
     files.update(replace)
@@ -483,6 +491,49 @@ class SbomTests(unittest.TestCase):
         result = self.check(files=image_files(**{LISA_DIR + "/package.json": b'{"name": "@oratis/lisa", '
                                                                             b'"version": "0.33.0"}'}))
         self.assertTrue(result["LISA in SBOM"])
+
+    def test_an_unreviewed_crate_cannot_pass_as_not_compiled_in(self):
+        # #183 review: any crate the binaries record used to pass once rust.html
+        # listed it as unlinked, which rust-licenses.py did for every one.
+        files = image_files(**{
+            "usr/bin/andromedad": andromeda_binary(("linked-but-unlisted", "0.3.0", "crates.io")),
+            NOTICES + "/rust.html": b'<li data-crate="serde@1.0.0">serde 1.0.0</li>\n'
+                                    b'<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>\n'
+                                    b'<li data-crate-unlinked="linked-but-unlisted@0.3.0">x</li>'})
+        document = spdx()
+        document["packages"].append({"name": "linked-but-unlisted", "versionInfo": "0.3.0", "externalRefs": [
+            {"referenceType": "purl", "referenceLocator": "pkg:cargo/linked-but-unlisted@0.3.0"}]})
+        result = self.check(files=files, document=document)
+        self.assertEqual(result["Rust notice"], ["linked-but-unlisted 0.3.0"])
+        # A reviewed crate outside its series is not reviewed either.
+        files = image_files(**{
+            "usr/bin/andromedad": andromeda_binary(("toml_writer", "2.0.0", "crates.io")),
+            NOTICES + "/rust.html": b'<li data-crate="serde@1.0.0">serde 1.0.0</li>\n'
+                                    b'<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>\n'
+                                    b'<li data-crate-unlinked="toml_writer@2.0.0">toml_writer 2.0.0</li>'})
+        document = spdx()
+        document["packages"].append({"name": "toml_writer", "versionInfo": "2.0.0", "externalRefs": [
+            {"referenceType": "purl", "referenceLocator": "pkg:cargo/toml_writer@2.0.0"}]})
+        self.assertEqual(self.check(files=files, document=document)["Rust notice"], ["toml_writer 2.0.0"])
+
+    def test_unknown_npm_licences_and_missing_binaries_fail(self):
+        result = self.check(files=image_files(**{
+            NOTICES + "/npm.txt": b"@oratis/lisa\t0.34.0\tMIT\t.\na\t1.0.0\tUNKNOWN\tnode_modules/a\n"}))
+        self.assertEqual(result["npm notice"], ["a 1.0.0"])
+        result = self.check(files=image_files(drop={"usr/bin/andromedad", "usr/bin/andromeda-sandbox"}))
+        self.assertEqual(result["Rust in SBOM"], ["/usr/bin/andromedad is missing",
+                                                  "/usr/bin/andromeda-sandbox is missing"])
+        self.assertEqual(self.check(files=image_files(drop={"usr/bin/andromeda-init"}))["Rust in SBOM"], [])
+
+    def test_the_reviewed_list_parses(self):
+        reviewed = auditable.unlinked_reviewed(auditable.UNLINKED.read_text())
+        self.assertEqual(reviewed["hashbrown"], "0.17")
+        self.assertTrue(auditable.is_reviewed("toml_writer", "1.2.0+spec-1.1.0", reviewed))
+        self.assertFalse(auditable.is_reviewed("hashbrown", "0.16.1", reviewed))
+        self.assertFalse(auditable.is_reviewed("hashbrown", "0.170.0", reviewed))
+        for text in ["x 1\n", "x 1.2  # patch level\n", "x 1  # a\nx 2  # b\n"]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                auditable.unlinked_reviewed(text)
 
     def test_links_resolve_like_the_image(self):
         links = {"/usr/share/doc/a": "b", "/usr/share/doc/b": "/usr/share/doc/c", "/x": "/x"}
