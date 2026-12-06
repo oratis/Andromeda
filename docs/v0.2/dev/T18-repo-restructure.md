@@ -45,7 +45,7 @@
 | hardware 的测试 | 68 个：`matcher` 36、`signing` 12、`diagnosis` 10、`verify` 4、`sysfs` 4、`model` 2（`model` 的两个测的是 HCM 选择器的 ID 匹配） | `#[test]` 计数 |
 | Windows 专用代码 | `probe/windows.rs`；core、policy、cli 里有 `cfg(windows)` 分支（路径大小写等） | `git grep` |
 | CI 中引用 `os/` 的步骤 | `ci.yml` 49、56–58、66、67、100 行；`platform` 矩阵含 `windows-latest`（112 行）并运行 `hardware probe`（122 行） | [`ci.yml`](../../../.github/workflows/ci.yml) |
-| 发布 | `release-beta.yml`：Windows CLI（112–113 行）、`iso` job（159–202 行） | [`release-beta.yml`](../../../.github/workflows/release-beta.yml) |
+| 发布 | `release-beta.yml`：Windows CLI（112–113 行）、`iso` job（159–202 行） | [`release-beta.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/release-beta.yml) |
 | 入口文档 | `README.md` 995 行、`README.zh-CN.md` 913 行，大量链接指向将移动的文档与 `os/` 脚本（如 `README.md` 102–103、300、728–784、828–831、924–950 行） | — |
 
 ## 4. 设计
