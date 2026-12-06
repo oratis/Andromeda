@@ -72,7 +72,7 @@ macOS、FreeBSD、Android 打包的具体步骤（T14、T15、T16，本文只给
 tests/
 ├── policy-mapping.toml          # 格式见 T02 §4.13；T02、T11、T17 共用
 ├── lib/                         # 由 os/scripts/lib 迁来（T18）：assert.sh、markers.sh、qemu.sh
-│                                # 新增：container.sh、lisa.sh、report.sh（§4.4）
+│                                # 新增：container.sh、lisa.sh、report.sh（§4.4）；image.sh（T12-5，tests/images 的镜像引用与只创建不启动的容器）
 ├── mock-upstream/               # Rust crate andromeda-mock-upstream（publish = false），§4.3
 │   ├── src/                     # lib.rs（路由、鉴权、请求记录、控制接口）、main.rs、scenario.rs、serve.rs、shapes.rs、tls.rs、
 │   │                            # families/{anthropic,openai,gemini}.rs、bin/andromeda-provider-shapes.rs（§4.8.4）

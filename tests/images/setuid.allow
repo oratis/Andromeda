@@ -1,0 +1,12 @@
+# setuid and setgid files allowed in the cli image (T12 §4.15). test-setuid.sh
+# fails on any other setuid or setgid file and on a different mode or owner;
+# an entry that is no longer in the image is reported, not failed.
+#
+# Empty: the image keeps no setuid or setgid program (T12 §9 question 7 and
+# T06 §10 item 9, decided under the owner's delegation on 2026-12-06). The
+# Containerfile strips the bits from the 13 files Debian trixie and
+# openssh-client install (su, mount, umount, passwd, chfn, chsh, gpasswd,
+# newgrp, chage, expiry, unix_chkpwd, ssh-keysign, ssh-agent). Adding a line
+# here needs the same kind of decision.
+#
+# mode  owner:group  path                       # package: reason

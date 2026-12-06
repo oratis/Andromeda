@@ -1,0 +1,5 @@
+# File capabilities (security.capability) the cli image may carry (T12 §4.15).
+# A capability is as strong as setuid: cap_setuid+ep lets an unprivileged user
+# become root within Docker's default bounding set. The image ships none.
+#
+# Format: <absolute path> <cap_a[,cap_b]+flags as image_checks.py prints it>  # reason
