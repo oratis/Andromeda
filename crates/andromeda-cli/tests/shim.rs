@@ -32,6 +32,10 @@ struct Daemon {
     exec_status: u16,
     /// How many `/taint` requests fail (503) before they succeed.
     taint_failures: Arc<Mutex<u32>>,
+    /// How many `/authorize` requests answer `envelope_expired` first.
+    expire: Arc<Mutex<u32>>,
+    /// Session ids for successive `POST /v2/sessions`; once empty, SESSION.
+    sessions: Arc<Mutex<Vec<&'static str>>>,
 }
 
 struct Server {
@@ -49,6 +53,7 @@ fn respond(stream: &mut UnixStream, status: u16, body: &Value) {
     );
 }
 
+#[allow(clippy::too_many_lines)] // One arm per endpoint the shim calls.
 fn handle(mut stream: UnixStream, daemon: &Daemon) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
@@ -93,7 +98,17 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
                 &json!({"error": "not_found", "message": "no call"}),
             ),
         },
-        "POST /v2/sessions" => respond(&mut stream, 201, &json!({"session": {"id": SESSION}})),
+        "POST /v2/sessions" => {
+            let id = {
+                let mut sessions = daemon.sessions.lock().unwrap();
+                if sessions.is_empty() {
+                    SESSION
+                } else {
+                    sessions.remove(0)
+                }
+            };
+            respond(&mut stream, 201, &json!({"session": {"id": id}}));
+        }
         "POST /v2/exec" if daemon.exec_status != 200 => respond(
             &mut stream,
             daemon.exec_status,
@@ -120,7 +135,18 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
             let _ = write!(stream, "0\r\n\r\n");
         }
         path if path.ends_with("/authorize") => {
-            respond(&mut stream, 200, &complete(daemon.decision.clone(), &body));
+            let expired = {
+                let mut left = daemon.expire.lock().unwrap();
+                let expired = *left > 0;
+                *left = left.saturating_sub(1);
+                expired
+            };
+            let decision = if expired {
+                json!({"effect": "deny", "risk": null, "reasons": [{"code": "envelope_expired", "message": "expired"}], "approval": null, "constraints": null, "audit_seq": 5})
+            } else {
+                daemon.decision.clone()
+            };
+            respond(&mut stream, 200, &complete(decision, &body));
         }
         path if path.ends_with("/taint") => {
             let mut failures = daemon.taint_failures.lock().unwrap();
@@ -209,6 +235,8 @@ fn daemon(claim: Option<Value>, exec: Vec<String>) -> Daemon {
         claim_status: 200,
         exec_status: 200,
         taint_failures: Arc::default(),
+        expire: Arc::default(),
+        sessions: Arc::default(),
     }
 }
 
@@ -369,6 +397,63 @@ fn a_subagent_command_gets_a_tainted_fallback_session() {
             &json!("taint-untracked:subagent")
         ]
     );
+}
+
+/// T03-8: an unhooked command's fallback session that expired is opened
+/// again (conversation, then sub-agent); the command is authorized and run
+/// in the successor, as a new call.
+#[test]
+fn an_expired_fallback_session_is_renewed_once() {
+    const CONVERSATION: &str = "1f1f1f1f-2222-4333-8444-555555555555";
+    const SUCCESSOR: &str = "5be1c0de-0000-4000-8000-000000000001";
+    let renewing = daemon(None, finished(0));
+    *renewing.expire.lock().unwrap() = 1;
+    *renewing.sessions.lock().unwrap() = vec![CONVERSATION, SESSION, CONVERSATION, SUCCESSOR];
+    let server = serve(renewing);
+    let (_dir, cwd) = workdir();
+    let output = bash(&server.path, &cwd, "ls", &[("LISA_SESSION_ID", "s1")]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let seen = server.seen.lock().unwrap();
+    let authorized: Vec<&(String, Value)> = seen
+        .iter()
+        .filter(|(line, _)| line.ends_with("/authorize"))
+        .collect();
+    assert_eq!(authorized.len(), 2);
+    assert_eq!(
+        authorized[0].0,
+        format!("POST /v2/sessions/{SESSION}/authorize")
+    );
+    assert_eq!(
+        authorized[1].0,
+        format!("POST /v2/sessions/{SUCCESSOR}/authorize")
+    );
+    assert_ne!(authorized[0].1["call"], authorized[1].1["call"]);
+    let exec = seen
+        .iter()
+        .find(|(line, _)| line == "POST /v2/exec")
+        .unwrap();
+    assert_eq!(exec.1["session"], SUCCESSOR);
+    assert_eq!(exec.1["call"], authorized[1].1["call"]);
+}
+
+/// Adversarial (T03-8): with `ANDROMEDA_SESSION` the session is never
+/// swapped; an expired one refuses the command.
+#[test]
+fn a_named_fallback_session_is_never_renewed() {
+    let expiring = daemon(None, finished(0));
+    *expiring.expire.lock().unwrap() = 1;
+    let server = serve(expiring);
+    let (_dir, cwd) = workdir();
+    let output = bash(&server.path, &cwd, "ls", &[("ANDROMEDA_SESSION", SESSION)]);
+    assert_eq!(output.status.code(), Some(126), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("envelope_expired"),
+        "{}",
+        stderr(&output)
+    );
+    let seen = server.seen.lock().unwrap();
+    assert!(!seen.iter().any(|(line, _)| line == "POST /v2/sessions"));
+    assert!(!seen.iter().any(|(line, _)| line == "POST /v2/exec"));
 }
 
 #[test]

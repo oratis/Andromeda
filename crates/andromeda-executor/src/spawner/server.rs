@@ -18,15 +18,14 @@ use rustix::thread::{CapabilitySet, Gid, Uid};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
-use super::codec::{read_frame, write_frame};
+use super::codec::{read_frame_in, write_frame};
 use super::config::{EgressFilterMode, SpawnerConfig};
 use super::process::{self, ProcControl, Sink};
 use crate::profile::{PathContext, ProfileSet};
-use crate::proto::Direction;
 use crate::proto::{
     Account, Attached, CapabilitiesUpdate, CapsReport, CgroupReport, ClientMessage,
     EgressFilterReport, ErrorCode, ErrorMessage, Exit, Frame, HelloOk, HelperCapabilities,
@@ -34,6 +33,7 @@ use crate::proto::{
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
+use crate::proto::{Direction, PTY_INPUT_WINDOW, StreamMode};
 
 /// This process's own executable, resolved by the kernel at each exec.
 const SELF_EXE: &str = "/proc/self/exe";
@@ -782,9 +782,10 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
-    // Step 8: the socket, then drop CAP_CHOWN.
+    // Step 8: the socket, then drop CAP_CHOWN and CAP_DAC_OVERRIDE.
     let listener = listen(&config.socket, &private_dir, &accounts)?;
-    let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
+    let resident = caps::drop_startup_only()
+        .map_err(|err| format!("dropping CAP_CHOWN and CAP_DAC_OVERRIDE: {err}"))?;
 
     // The capability report before the selfcheck (step 6, which runs once
     // the runtime is up).
@@ -1052,7 +1053,16 @@ pub(super) enum Received {
 }
 
 pub(super) async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
-    match read_frame(reader, Direction::ToHelper).await {
+    receive_in(reader, StreamMode::Pipe).await
+}
+
+/// [`receive`] on a connection in `mode`: after a `spawn` with a terminal,
+/// `pty` frames instead of the pipe frames (T06 §4.3.1).
+pub(super) async fn receive_in(
+    reader: &mut OwnedReadHalf,
+    mode: StreamMode,
+) -> Result<Received, ErrorMessage> {
+    match read_frame_in(reader, Direction::ToHelper, mode).await {
         Ok(Some(Frame::Control(text))) => ClientMessage::decode(&text)
             .map(Received::Message)
             .map_err(|err| err.to_message()),
@@ -1251,7 +1261,7 @@ async fn process_loop(
 ) {
     // Second frame: spawn, or attach (which may be retried after
     // `not_found` or `already_attached`).
-    let (control, done) = loop {
+    let (control, done, mode) = loop {
         match receive(reader).await {
             Ok(Received::Message(ClientMessage::Spawn(request))) => {
                 let (control, control_rx) = mpsc::channel(8);
@@ -1262,6 +1272,8 @@ async fn process_loop(
                         return;
                     }
                 };
+                // A terminal decides the data frames from here on.
+                let mode = request.stdio.stream_mode();
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
                 let basis = process::Basis::of(&state.capabilities());
@@ -1273,15 +1285,19 @@ async fn process_loop(
                     control_rx,
                     basis,
                 ));
-                break (control, done);
+                break (control, done, mode);
             }
             Ok(Received::Message(ClientMessage::Apt(request))) => {
                 super::apt::serve(state, *request, reader, out).await;
                 return;
             }
+            // Only detached services can be attached, and a terminal is
+            // never detached (H11): an attached connection is a pipe one.
             Ok(Received::Message(ClientMessage::Attach(attach))) => {
                 match attach_to(state, attach.spawn_id, out).await {
-                    AttachOutcome::Attached(control, done) => break (control, done),
+                    AttachOutcome::Attached(control, done) => {
+                        break (control, done, StreamMode::Pipe);
+                    }
                     AttachOutcome::Finished => return,
                     AttachOutcome::Retry => {}
                 }
@@ -1305,32 +1321,62 @@ async fn process_loop(
             }
         }
     };
-    let mut done = done;
+    relay(reader, out, &control, done, mode).await;
+}
+
+/// After `spawn` or `attach`: hand what the client sends to the process
+/// task until either side is done.
+async fn relay(
+    reader: &mut OwnedReadHalf,
+    out: &mpsc::Sender<Frame>,
+    control: &mpsc::Sender<ProcControl>,
+    mut done: oneshot::Receiver<()>,
+    mode: StreamMode,
+) {
+    // The client's window of unanswered keyboard input (T06 §4.3.6): a
+    // slot per `pty` frame, back once the frame is written in full.
+    let window = Arc::new(Semaphore::new(PTY_INPUT_WINDOW));
     loop {
         let received = tokio::select! {
-            received = receive(reader) => received,
+            received = receive_in(reader, mode) => received,
             _ = &mut done => return,
         };
+        // The decoder already refused data frames of the other mode
+        // (`bad_frame`); `resize` needs a terminal too.
         let message = match received {
             Ok(Received::Message(ClientMessage::Signal(signal))) => {
                 ProcControl::Signal(signal.signal, signal.target)
             }
+            Ok(Received::Message(ClientMessage::Resize(size))) if mode == StreamMode::Pty => {
+                ProcControl::Resize(size)
+            }
             Ok(Received::Frame(Frame::Stdin(bytes))) => ProcControl::Stdin(bytes),
             Ok(Received::Frame(Frame::StdinClose)) => ProcControl::CloseStdin,
+            Ok(Received::Frame(Frame::Pty(bytes))) => {
+                let Ok(slot) = Arc::clone(&window).try_acquire_owned() else {
+                    // Past the window the frame could only be dropped or
+                    // block the signals behind it. The terminal is hung up
+                    // first, as for a client that left: telling a client
+                    // that stopped reading must not keep it open.
+                    let _ = control.send(ProcControl::Disconnected).await;
+                    let message = format!(
+                        "more than {PTY_INPUT_WINDOW} pty frames are not answered by pty_written"
+                    );
+                    reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
+                    return;
+                };
+                ProcControl::Pty((bytes, slot))
+            }
             Ok(Received::Closed) => {
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;
             }
             Ok(_) => {
-                reply(
-                    out,
-                    error(
-                        ErrorCode::InvalidRequest,
-                        Some("H1"),
-                        "only signal and stdin may follow spawn",
-                    ),
-                )
-                .await;
+                let message = match mode {
+                    StreamMode::Pipe => "only signal and stdin may follow spawn",
+                    StreamMode::Pty => "only signal, resize and pty input may follow spawn",
+                };
+                reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;
             }

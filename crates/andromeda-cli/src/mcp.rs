@@ -190,8 +190,9 @@ fn config(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Config {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         session,
         tokens: tokens(vars),
-        // The tools themselves arrive with T09-3 to T09-5.
-        tools: Vec::new(),
+        // The query tools (T09-4); execution, changes and generations
+        // arrive with T09-5 to T09-7.
+        tools: andromeda_mcp::query::tools(),
     }
 }
 
