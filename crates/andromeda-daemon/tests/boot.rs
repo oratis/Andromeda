@@ -267,13 +267,17 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No posture yet (step 7 is pending): never reported as "ok".
+    // No executor service yet (T06-10): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
-    for key in ["build", "image", "disk", "posture", "generation"] {
+    for key in ["build", "image", "disk", "generation"] {
         assert!(health[key].is_null(), "{key}");
     }
+    // Step 7's posture, summarized (F06 §3.2).
+    assert!(health["posture"]["kind"].is_string(), "{health}");
+    assert!(health["posture"]["digest"].is_string(), "{health}");
+    assert!(health["posture"]["degraded_count"].is_u64(), "{health}");
     assert_eq!(health["audit"]["writable"], true);
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
     let (status, missing) = get(&socket, "/v2/sessions").await;
@@ -288,13 +292,18 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
+    // Step 7 records the posture it determined (T07 §4.8).
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "posture.determined", "daemon.stopping"]
+    );
     let started = &f.audit()[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(f.audit()[1]["data"]["reason"], "signal");
+    assert_eq!(f.audit()[1]["data"]["trigger"], "startup");
+    assert_eq!(f.audit()[2]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -307,8 +316,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         f.kinds(),
         [
             "daemon.started",
+            "posture.determined",
             "daemon.stopping",
             "daemon.started",
+            "posture.determined",
             "daemon.stopping"
         ]
     );
@@ -1726,7 +1737,24 @@ async fn the_session_service_starts_with_the_kernel() {
     assert_eq!(env.generation.get(), 1);
     let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
     assert_eq!(env.posture_digest, snapshot.posture_digest);
-    assert_eq!(snapshot.posture.degraded[0].code, "posture_pending");
+    // Step 7 put the posture it determined in force: the one its
+    // `posture.determined` record names.
+    assert!(
+        snapshot
+            .posture
+            .degraded
+            .iter()
+            .all(|d| d.code != "posture_pending"),
+        "{:?}",
+        snapshot.posture.degraded
+    );
+    let determined = f
+        .audit()
+        .into_iter()
+        .find(|r| r["kind"] == "posture.determined")
+        .unwrap();
+    assert_eq!(determined["data"]["digest"], snapshot.posture_digest);
+    assert_eq!(determined["data"]["trigger"], "startup");
     assert!(f.kinds().iter().any(|k| k == "session.created"));
 
     let call: CallRequest = serde_json::from_value(serde_json::json!({

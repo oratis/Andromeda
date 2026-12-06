@@ -739,16 +739,24 @@ verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
 import json, sys
 # Checks doctor may skip in a running container, each with what lands it
 # (#245 review): a skip of anything else fails, and so does an entry that
-# no longer skips, so no entry outlives its step. When posture is served
-# (T07-10), posture.lisa_web skips until T07 reports its code (T11-10).
+# no longer skips, so no entry outlives its step. The posture is served
+# since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
-    "posture": "T07-10:posture-not-served",
     "sandbox": "T04-6:services-not-served",
     "services": "T04-6:services-not-served",
     "providers": "T05-13:providers-not-served",
     "generation": "T04-3:health-generation-null",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
+}
+# Posture checks that fail in a default container until a step lands, the
+# same way: a failure of anything else fails, and so does an entry that no
+# longer fails. Without CAP_NET_ADMIN there is no egress control until the
+# egress proxy runs (T06-11), and tool processes reach the LISA web server on
+# the loopback (T07 reports it) until T11-10 hardens it.
+PENDING_FAILS = {
+    "posture.egress": "T06-11:egress-proxy-not-started",
+    "posture.lisa_web": "T11-10:lisa-web-loopback-trusted",
 }
 # Skips that are not a pending step: docker exec gives doctor no terminal.
 ALLOWED_SKIPS = {"operator_tty"}
@@ -774,10 +782,12 @@ if mode == "offline":
         problem("a start failed: " + json.dumps(offline.get("startup_failure")))
 else:
     passed = [name for name in ("daemon", "api_version", "identity") if checks.get(name) != "pass"]
-    failed = sorted(name for name, state in checks.items() if state == "fail")
+    failed = sorted(name for name, state in checks.items()
+                    if state == "fail" and name not in PENDING_FAILS)
     skipped = sorted(name for name, state in checks.items() if state == "skip")
     unexplained = [name for name in skipped if name not in PENDING_SKIPS and name not in ALLOWED_SKIPS]
     outlived = sorted(name for name in PENDING_SKIPS if checks.get(name) != "skip")
+    no_longer_failing = sorted(name for name in PENDING_FAILS if checks.get(name) != "fail")
     if status not in (0, 8):
         problem(f"exit {status}, not 0 or 8")
     elif passed:
@@ -788,9 +798,12 @@ else:
         problem("skipped without a pending step: " + ", ".join(unexplained))
     elif outlived:
         problem("no longer skipped, clear PENDING_SKIPS: " + ", ".join(outlived))
-    for name in skipped:
-        if name in PENDING_SKIPS:
-            print(f"pending: DOCTOR_{name.upper()} {PENDING_SKIPS[name]}")
+    elif no_longer_failing:
+        problem("no longer failing, clear PENDING_FAILS: " + ", ".join(no_longer_failing))
+    pending = {**{name: PENDING_SKIPS[name] for name in skipped if name in PENDING_SKIPS},
+               **PENDING_FAILS}
+    for name in sorted(pending):
+        print(f"pending: DOCTOR_{name.upper().replace('.', '_')} {pending[name]}")
 PY
 )"
 problem="$(sed -n 's/^problem: //p' <<<"${verdict}")"

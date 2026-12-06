@@ -737,6 +737,8 @@ fn the_failure_code_table_is_pinned() {
         ("audit_unwritable", 6, 65),
         ("audit_chain_broken", 6, 65),
         ("storage_unreadable", 6, 65),
+        ("posture_config_invalid", 7, 78),
+        ("posture_unrecordable", 7, 65),
         ("no_usable_generation", 8, 65),
         ("builtin_policy_invalid", 9, 65),
         ("generation_policy_invalid", 9, 65),
