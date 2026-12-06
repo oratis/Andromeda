@@ -1,4 +1,4 @@
-//! `andromeda keys add|list|rm` (T10 §4.6.1, F01 §3.5, T10-5).
+//! `andromeda keys add|list|rm|test` (T10 §4.6.1, F01 §3.5, T10-5).
 //!
 //! - **A key never reaches an argument, a log, the screen or a core dump**:
 //!   typed with echo off (and the terminal restored on SIGINT, SIGTERM or
@@ -22,6 +22,10 @@
 //!   (the probe would test the other key). An andromedad that does not
 //!   serve the providers list or the probe yet (404) is noted, not treated
 //!   as a failure.
+//! - **Testing** (`keys test`): probes the provider given, or every
+//!   provider whose key is stored, each with the model its routes use
+//!   (chat first). A failed probe, or a routed model the provider does not
+//!   list (T08's `model.route` would fail it too), exits 8.
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::fd::AsFd as _;
@@ -58,6 +62,8 @@ pub(crate) enum KeysCommand {
     List,
     /// Delete a stored key (asks first; --yes does not).
     Rm(RmArgs),
+    /// Probe a provider with its stored key, or every provider that has one.
+    Test(TestArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -84,6 +90,13 @@ pub(crate) struct AddArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub(crate) struct TestArgs {
+    /// The provider to probe; every provider with a stored key when
+    /// omitted.
+    provider: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
 pub(crate) struct RmArgs {
     /// The key's name, as `andromeda keys list` shows it.
     name: String,
@@ -98,6 +111,7 @@ pub(crate) fn run(context: &Context, command: &KeysCommand) -> Result<(), CliErr
         KeysCommand::Add(args) => add(context, args),
         KeysCommand::List => list(context),
         KeysCommand::Rm(args) => remove(context, args),
+        KeysCommand::Test(args) => test(context, args),
     }
 }
 
@@ -815,6 +829,145 @@ fn remove(context: &Context, args: &RmArgs) -> Result<(), CliError> {
     output.line(&Msg::Keys(KeysMsg::Removed {
         name: name.to_string(),
     }))
+}
+
+/// The model `provider`'s routes use, chat first, from
+/// `GET /v2/models/routes` (T05 §4.11.2); `None` when no route names it or
+/// andromedad does not serve the routes yet.
+fn routed_model(routes: &[Value], provider: &ProviderId) -> Option<String> {
+    let mine = || {
+        routes
+            .iter()
+            .filter(|route| route["provider"] == provider.as_str())
+    };
+    mine()
+        .find(|route| route["purpose"] == "chat")
+        .or_else(|| mine().next())
+        .and_then(|route| route["model"].as_str())
+        .map(str::to_owned)
+}
+
+/// The providers to test: the one given, or every provider a stored key
+/// serves (`GET /v2/secrets`), in order. The one given must be registered
+/// (or shipped, while andromedad does not list providers) before it is
+/// sent or shown: it may be a key typed in the wrong place.
+fn to_test(
+    context: &Context,
+    client: &Client,
+    args: &TestArgs,
+) -> Result<Vec<ProviderId>, CliError> {
+    let output = context.output;
+    if let Some(provider) = &args.provider {
+        let provider = ProviderId::new(provider.as_str())
+            .map_err(|_| failed(output, exit::USAGE, &KeysMsg::BadProvider))?;
+        registered(context, client, &provider, false)?;
+        return Ok(vec![provider]);
+    }
+    let (_, secrets) = secrets(context, client)?;
+    let providers: std::collections::BTreeSet<String> = secrets
+        .iter()
+        .flat_map(|secret| names(&secret["providers"]))
+        .collect();
+    let providers: Vec<ProviderId> = providers
+        .iter()
+        .filter_map(|id| ProviderId::new(id.as_str()).ok())
+        .collect();
+    if providers.is_empty() {
+        return Err(failed(output, exit::NOT_FOUND, &KeysMsg::NothingToTest));
+    }
+    Ok(providers)
+}
+
+/// One probe for `keys test`: its result, or the refusal for a provider
+/// andromedad does not know (exit 7, listing the registered ones) or a
+/// probe it does not serve yet (exit 7).
+fn test_probe(
+    context: &Context,
+    client: &Client,
+    provider: &ProviderId,
+    model: Option<&str>,
+) -> Result<Value, CliError> {
+    let output = context.output;
+    let mut body = json!({"provider": provider});
+    if let Some(model) = model {
+        body["model"] = json!(model);
+    }
+    match client.send(Method::Post, "/v2/models/probe", Some(&body)) {
+        Ok(result) => Ok(result),
+        Err(error) if error.code() == Some("provider_unknown") => {
+            let registered = providers(context, client)?
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|entry| entry["id"].as_str())
+                .map(sanitize_line)
+                .collect();
+            Err(failed(
+                output,
+                exit::NOT_FOUND,
+                &KeysMsg::ProviderNotRegistered { registered },
+            ))
+        }
+        Err(error) if unserved(&error) => {
+            Err(failed(output, exit::NOT_FOUND, &KeysMsg::TestUnavailable))
+        }
+        Err(error) => Err(CliError::from_client(&error, client, output)),
+    }
+}
+
+/// `andromeda keys test [<PROVIDER>]` (F01 §3.5): one line per provider on
+/// stdout; exit 8 when any failed.
+fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    let providers = to_test(context, &client, args)?;
+    let routes = match client.send(Method::Get, "/v2/models/routes", None) {
+        Ok(answer) => answer["routes"].as_array().cloned().unwrap_or_default(),
+        Err(error) if unserved(&error) => Vec::new(),
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    let mut results = Vec::new();
+    let mut failures = 0;
+    for provider in &providers {
+        let model = routed_model(&routes, provider);
+        let result = test_probe(context, &client, provider, model.as_deref())?;
+        let works = result["ok"] == true;
+        let message = if works {
+            let model = result["model"]
+                .as_str()
+                .or(model.as_deref())
+                .map(sanitize_line);
+            KeysMsg::KeyWorks {
+                provider: provider.to_string(),
+                status: status_of(&result),
+                latency_ms: result["latency_ms"].as_u64(),
+                listed: result["model_listed"].as_bool(),
+                model,
+            }
+        } else {
+            probe_failure(provider, &result)
+        };
+        if !works || result["model_listed"] == false {
+            failures += 1;
+        }
+        if !output.json {
+            output.line(&Msg::Keys(message))?;
+        }
+        results.push(result);
+    }
+    if output.json {
+        Output::data(&json!({"results": results}))?;
+    }
+    if failures > 0 {
+        return Err(failed(
+            output,
+            exit::CHECK_FAILED,
+            &KeysMsg::TestFailed {
+                failed: failures,
+                total: providers.len(),
+            },
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

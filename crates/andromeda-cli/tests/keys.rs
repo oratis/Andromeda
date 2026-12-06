@@ -1,4 +1,4 @@
-//! `andromeda keys add|list|rm` (T10 §4.6.1, F01 §3.5), run as the real
+//! `andromeda keys add|list|rm|test` (T10 §4.6.1, F01 §3.5), run as the real
 //! binary against a fake andromedad on a real UNIX socket. The fake keeps
 //! what the endpoints of T05 §4.3 keep and logs every request, so each test
 //! can say what was sent, and that nothing was.
@@ -25,6 +25,12 @@ struct Daemon {
     secrets: Vec<Value>,
     /// `None`: andromedad does not probe (404).
     probe: Option<Value>,
+    /// Probe results by provider, before `probe`.
+    probe_by: Vec<(&'static str, Value)>,
+    /// Providers andromedad does not know: 422 `provider_unknown`.
+    unknown: Vec<&'static str>,
+    /// `None`: andromedad does not serve the routes (404).
+    routes: Option<Value>,
     /// The secret store's backend (`file` unless set).
     backend: Option<&'static str>,
     /// A refusal for every `PUT` (status and error body).
@@ -180,9 +186,30 @@ async fn probe(
     uri: Uri,
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
-    log(&state, &method, &uri, Some(body));
-    let probe = state.lock().unwrap().probe.clone();
-    probe.map_or_else(not_found, |result| v2(StatusCode::OK, &result))
+    log(&state, &method, &uri, Some(body.clone()));
+    let daemon = state.lock().unwrap();
+    let provider = body["provider"].as_str().unwrap_or_default();
+    if daemon.unknown.contains(&provider) {
+        return v2(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!({"error": "provider_unknown", "message": "no such provider"}),
+        );
+    }
+    let mine = daemon
+        .probe_by
+        .iter()
+        .find(|(id, _)| *id == provider)
+        .map(|(_, result)| result.clone());
+    mine.or_else(|| daemon.probe.clone())
+        .map_or_else(not_found, |result| v2(StatusCode::OK, &result))
+}
+
+async fn routes(State(state): State<Shared>, method: Method, uri: Uri) -> Response {
+    log(&state, &method, &uri, None);
+    let routes = state.lock().unwrap().routes.clone();
+    routes.map_or_else(not_found, |routes| {
+        v2(StatusCode::OK, &json!({"generation": 1, "routes": routes}))
+    })
 }
 
 fn serve(daemon: Daemon) -> Server {
@@ -192,6 +219,7 @@ fn serve(daemon: Daemon) -> Server {
         .route("/v2/secrets", get(list))
         .route("/v2/secrets/{name}", put(store).delete(delete))
         .route("/v2/models/probe", post(probe))
+        .route("/v2/models/routes", get(routes))
         .fallback({
             let state = Arc::clone(&state);
             move |method: Method, uri: Uri| async move {
@@ -1029,4 +1057,225 @@ fn replacing_on_a_terminal_asks_first() {
     let mut piped = Typing::start(&server.path, &["keys", "add", "anthropic", "--stdin"]);
     assert_eq!(piped.child.wait().unwrap().code(), Some(2));
     piped.wait_for("--stdin reads a key that is piped");
+}
+
+/// A probe result for `provider`: passed, with `model` and whether it is
+/// listed.
+fn probed(provider: &str, model: Option<&str>, listed: Option<bool>) -> Value {
+    json!({"provider": provider, "ok": true, "http_status": 200, "latency_ms": 201,
+        "checked_at": "2026-12-03T15:02:12Z", "model": model, "model_listed": listed, "error": null})
+}
+
+fn rejected(provider: &str) -> Value {
+    json!({"provider": provider, "ok": false, "http_status": 401, "latency_ms": 90,
+        "checked_at": "2026-12-03T15:02:12Z", "model": null, "model_listed": null,
+        "error": {"kind": "auth_failed", "message": "invalid key"}})
+}
+
+/// Two providers with stored keys, one unreferenced key, and routes that
+/// use both providers.
+fn two_providers() -> Daemon {
+    Daemon {
+        secrets: vec![
+            stored("openrouter_api_key", &["openrouter"]),
+            stored("anthropic_api_key", &["anthropic"]),
+            stored("old_api_key", &[]),
+        ],
+        routes: Some(json!([
+            {"purpose": "plan", "provider": "anthropic", "model": "claude-plan"},
+            {"purpose": "chat", "provider": "anthropic", "model": "claude-sonnet-4-5"},
+            {"purpose": "triage", "provider": "openrouter", "model": "vendor/small"},
+        ])),
+        probe_by: vec![
+            (
+                "anthropic",
+                probed("anthropic", Some("claude-sonnet-4-5"), Some(true)),
+            ),
+            ("openrouter", rejected("openrouter")),
+        ],
+        ..registered()
+    }
+}
+
+/// F01 §3.5: without a provider, every provider a stored key serves is
+/// probed, in order, each with the model its routes use (chat first); a
+/// failure exits 8 after all were tested. Nothing is written.
+#[test]
+fn test_probes_every_provider_with_a_stored_key() {
+    let server = serve(two_providers());
+    let output = andromeda(&server.path, &["keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(8));
+    assert_eq!(
+        text(&output.stdout),
+        "anthropic ✔ passed (HTTP 200, 201 ms) · claude-sonnet-4-5 is in the model list\n\
+         openrouter ✘ authentication failed (HTTP 401): the key is invalid or revoked. Enter it \
+         again with `andromeda keys add openrouter`.\n"
+    );
+    assert!(
+        text(&output.stderr).contains("1 of 2 providers did not pass."),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(
+        server.requests(),
+        [
+            "GET /v2/secrets",
+            "GET /v2/models/routes",
+            "POST /v2/models/probe",
+            "POST /v2/models/probe"
+        ]
+    );
+    let bodies: Vec<Value> = server
+        .state
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|(line, _)| line == "POST /v2/models/probe")
+        .map(|(_, body)| body.clone().unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!({"provider": "anthropic", "model": "claude-sonnet-4-5"}),
+            json!({"provider": "openrouter", "model": "vendor/small"}),
+        ]
+    );
+    assert_eq!(server.writes(), Vec::<String>::new());
+}
+
+/// One provider given: only it is probed, and passing exits 0. Without
+/// routes (andromedad does not serve them yet) no model is sent.
+#[test]
+fn test_of_one_provider_passes() {
+    let server = serve(Daemon {
+        probe_by: vec![("anthropic", probed("anthropic", None, None))],
+        ..registered()
+    });
+    let output = andromeda(&server.path, &["keys", "test", "anthropic"], b"");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "anthropic ✔ passed (HTTP 200, 201 ms)\n"
+    );
+    assert_eq!(
+        server.requests(),
+        [
+            "GET /v2/models/providers",
+            "GET /v2/models/routes",
+            "POST /v2/models/probe"
+        ]
+    );
+    assert_eq!(
+        server.body("POST /v2/models/probe"),
+        Some(json!({"provider": "anthropic"}))
+    );
+}
+
+/// A key that works, but the model the routes use is not listed: the route
+/// would fail T08's `model.route` check, so the test fails too.
+#[test]
+fn a_routed_model_the_provider_does_not_list_fails() {
+    let server = serve(Daemon {
+        probe_by: vec![(
+            "anthropic",
+            probed("anthropic", Some("claude-sonnet-4-5"), Some(false)),
+        )],
+        ..two_providers()
+    });
+    let output = andromeda(&server.path, &["keys", "test", "anthropic"], b"");
+    assert_eq!(output.status.code(), Some(8));
+    assert!(
+        text(&output.stdout).starts_with(
+            "anthropic ✘ the key works (HTTP 200, 201 ms), but claude-sonnet-4-5, which the \
+             routes use, is not in the provider's model list."
+        ),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(text(&output.stderr).contains("1 of 1 provider did not pass."));
+}
+
+/// A provider andromedad does not list exits 7 and names the registered
+/// ones, without probing or repeating the argument; so does one the probe
+/// does not know (removed meanwhile). Nothing to test, or no probe
+/// endpoint yet, also exit 7, and nothing is probed.
+#[test]
+fn unknown_providers_and_nothing_to_test_exit_7() {
+    let server = serve(Daemon {
+        unknown: vec!["openai"],
+        ..registered()
+    });
+    let output = andromeda(&server.path, &["keys", "test", "acme"], b"");
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(
+        text(&output.stderr),
+        "error: This provider is not registered. Registered: anthropic, openai.\n"
+    );
+    assert_never_shown(&output, "acme");
+    assert_eq!(server.requests(), ["GET /v2/models/providers"]);
+    let output = andromeda(&server.path, &["keys", "test", "openai"], b"");
+    assert_eq!(output.status.code(), Some(7));
+    assert!(
+        text(&output.stderr).contains("This provider is not registered."),
+        "{}",
+        text(&output.stderr)
+    );
+
+    let empty = serve(registered());
+    let output = andromeda(&empty.path, &["keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(7));
+    assert!(text(&output.stderr).contains("No provider has a stored key."));
+    assert_eq!(empty.requests(), ["GET /v2/secrets"]);
+
+    let old = serve(Daemon {
+        secrets: vec![stored("anthropic_api_key", &["anthropic"])],
+        ..Daemon::default()
+    });
+    let output = andromeda(&old.path, &["keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(7));
+    assert!(text(&output.stderr).contains("cannot probe providers yet; nothing was tested"));
+    assert_eq!(output.stdout, b"");
+}
+
+/// `--json`: every probe result as andromedad gave it, then the same exit
+/// code. A key-shaped argument is refused without being repeated, and
+/// nothing is sent.
+#[test]
+fn test_json_keeps_the_results_and_refuses_key_shaped_arguments() {
+    let server = serve(two_providers());
+    let output = andromeda(&server.path, &["--json", "keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let mut values = serde_json::Deserializer::from_str(&stdout).into_iter::<Value>();
+    let data = values.next().unwrap().unwrap();
+    assert_eq!(
+        data,
+        json!({"results": [
+            probed("anthropic", Some("claude-sonnet-4-5"), Some(true)),
+            rejected("openrouter"),
+        ]})
+    );
+
+    // KEY is also a valid provider id: it is checked against the list
+    // before anything else, and never probed or shown.
+    let quiet = serve(registered());
+    for (args, exit) in [
+        (vec!["keys", "test", KEY], 7),
+        (vec!["keys", "test", "sk-ant-api03_ABC"], 2),
+    ] {
+        let output = andromeda(&quiet.path, &args, b"");
+        assert_eq!(output.status.code(), Some(exit), "{args:?}");
+        assert_never_shown(&output, args[2]);
+    }
+    assert_eq!(quiet.requests(), ["GET /v2/models/providers"]);
+    // Without andromedad's list, only a shipped provider id is used.
+    let old = serve(Daemon {
+        probe: Some(passed()),
+        ..Daemon::default()
+    });
+    let output = andromeda(&old.path, &["keys", "test", KEY], b"");
+    assert_eq!(output.status.code(), Some(2));
+    assert_never_shown(&output, KEY);
+    assert_eq!(old.requests(), ["GET /v2/models/providers"]);
 }

@@ -100,6 +100,12 @@
 [Keys::ProbePassed] 正在探测 anthropic … 通过（HTTP 200，212 ms）
 [Keys::ProbePassed] 正在探测 anthropic … 通过
 [Keys::ProbeUnavailable] andromedad 还不能探测服务商：anthropic 的 key 已保存，但没有验证。
+[Keys::KeyWorks] anthropic ✔ 通过（HTTP 200，201 ms）· claude-sonnet-4-5 在模型列表中
+[Keys::KeyWorks] openrouter ✘ key 可用（HTTP 200，388 ms），但路由使用的 vendor/retired-model 不在服务商的模型列表中。运行 `andromeda setup` 换一个模型。
+[Keys::KeyWorks] deepseek ✔ 通过
+[Keys::NothingToTest] 没有已录入 key 的服务商。先运行 `andromeda keys add <服务商>`。
+[Keys::TestUnavailable] andromedad 还不能探测服务商，没有测试任何 key。
+[Keys::TestFailed] 2 个服务商中有 1 个未通过。
 [Keys::Header] 名称	服务商	录入时间	最近探测
 [Keys::CellPassed] 通过
 [Keys::CellFailed] 失败：HTTP 401
