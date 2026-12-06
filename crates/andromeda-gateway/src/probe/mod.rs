@@ -5,14 +5,19 @@
 //! (no tokens), `chat` asks for one output token (a little). Either way the
 //! probe is an ordinary request through [`Metering`] under
 //! [`TokenLabel::Probe`]: the same upstream path (TLS, address filter,
-//! permits), the audit, and for `chat` the budgets and the ledger as an
-//! unattributed request. Route admission (G11) is skipped, since `keys
-//! add` and T08's `model.route` check probe models no route names yet.
+//! permits), the audit under the caller's principal, and for `chat` the
+//! budgets and the ledger as an unattributed request. Route admission
+//! (G11) is skipped for the operator, the host and the kernel, since
+//! `keys add` and T08's `model.route` check probe models no route names
+//! yet; the harness's probes are admitted like its requests.
 //!
 //! The answer is data, HTTP 200 whatever the provider said; only a body
 //! that cannot be read (400) or a provider that is not registered (422)
-//! is refused. A probe of the same provider and model within 5 seconds
-//! gets the cached result. The result is written to the key's
+//! is refused. A model list that is cut (another page, too long, broken
+//! off) says nothing about a model: `model_listed` is then `null`. The
+//! same probe within 5 seconds, with the same key, gets the cached result;
+//! a `models` probe's list is cached once for every model. The cache
+//! holds at most [`CACHE_ENTRIES`]. The result is written to the key's
 //! `last_probe` only if the key was not replaced meanwhile.
 
 use std::collections::HashMap;
@@ -49,6 +54,10 @@ pub const SAMPLE: usize = 50;
 const LIST_BYTES: usize = 4 * 1024 * 1024;
 /// Most bytes of an error message kept.
 const MESSAGE_BYTES: usize = 256;
+/// Most cached probes.
+pub const CACHE_ENTRIES: usize = 64;
+/// Longest model name a probe takes.
+const MODEL_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,8 +93,29 @@ impl ProbeResult {
     }
 }
 
-/// Results by provider and model, with when they were found.
-type Cache = HashMap<(ProviderId, Option<String>), (Instant, ProbeResult)>;
+/// What a cached probe is for: the compiled registry it ran against (by
+/// identity: a reloaded generation is a new one), the provider, the model
+/// (`None` for a `models` probe, whose list serves every model), the
+/// stored key's `updated_at` (a new key is a new probe, #210 review) and
+/// whether route admission applied (the harness's probes are admitted,
+/// the others not).
+type CacheKey = (
+    usize,
+    ProviderId,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    bool,
+);
+
+/// A cached probe: when, its result, and for a `models` probe the whole
+/// list (`None` when it was cut).
+struct Cached {
+    at: Instant,
+    result: ProbeResult,
+    names: Option<Vec<String>>,
+}
+
+type Cache = HashMap<CacheKey, Cached>;
 
 /// Probes providers through [`Metering`].
 pub struct Prober {
@@ -132,10 +162,22 @@ impl Prober {
             message: format!("the body is not a probe request: {error}"),
             details: None,
         })?;
+        if request
+            .model
+            .as_ref()
+            .is_some_and(|model| model.len() > MODEL_BYTES)
+        {
+            return Err(ApiError {
+                status: 400,
+                code: "bad_request",
+                message: format!("a model name has at most {MODEL_BYTES} bytes"),
+                details: Some(json!({"field": "model"})),
+            });
+        }
         let provider =
             ProviderId::new(&request.provider).map_err(|_| unknown(&request.provider))?;
         let mut result = self
-            .probe(models, &provider, request.model.as_deref(), now)
+            .probe(models, &provider, request.model.as_deref(), caller, now)
             .await?;
         if !matches!(caller, Principal::Operator | Principal::Host) {
             result.models_sample = None;
@@ -147,7 +189,9 @@ impl Prober {
     }
 
     /// The probe itself, for the endpoint, `keys add` and T08's
-    /// `model.route` check ([`ProbeResult::route_ok`]).
+    /// `model.route` check ([`ProbeResult::route_ok`]). `caller` is the
+    /// principal it is audited under; an in-process caller (T08) is
+    /// [`Principal::Kernel`].
     ///
     /// # Errors
     /// 422 `provider_unknown` for a provider that is not registered.
@@ -156,6 +200,7 @@ impl Prober {
         models: &Arc<CompiledModels>,
         id: &ProviderId,
         model: Option<&str>,
+        caller: Principal,
         now: DateTime<Utc>,
     ) -> Result<ProbeResult, ApiError> {
         let provider = models
@@ -163,31 +208,68 @@ impl Prober {
             .get(id)
             .ok_or_else(|| unknown(id.as_str()))?
             .clone();
-        let key = (provider.id.clone(), model.map(str::to_owned));
-        if let Some((at, cached)) = self
+        let listing = matches!(provider.probe, ProbeSpec::Models {});
+        let key_at = provider
+            .secret
+            .as_ref()
+            .and_then(|name| self.secrets.meta(name))
+            .map(|meta| meta.updated_at);
+        let key: CacheKey = (
+            Arc::as_ptr(models) as usize,
+            provider.id.clone(),
+            if listing {
+                None
+            } else {
+                model.map(str::to_owned)
+            },
+            key_at,
+            caller == Principal::Harness,
+        );
+        if let Some(cached) = self
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
-            && at.elapsed() < CACHE_FOR
+            .filter(|cached| cached.at.elapsed() < CACHE_FOR)
         {
-            return Ok(cached.clone());
+            let mut result = cached.result.clone();
+            if listing {
+                result.model = model.map(str::to_owned);
+                result.model_listed = listed_in(cached.names.as_deref(), model);
+            }
+            return Ok(result);
         }
-        let result = self.run(models, &provider, model, now).await;
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, (Instant::now(), result.clone()));
+        let (result, names) = self.run(models, &provider, model, caller, now).await;
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|_, cached| cached.at.elapsed() < CACHE_FOR);
+        if cache.len() >= CACHE_ENTRIES
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.at)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            Cached {
+                at: Instant::now(),
+                result: result.clone(),
+                names,
+            },
+        );
         Ok(result)
     }
 
+    /// The probe, and for a `models` probe the whole list (`None` when cut).
     async fn run(
         &self,
         models: &Arc<CompiledModels>,
         provider: &Provider,
         model: Option<&str>,
+        caller: Principal,
         now: DateTime<Utc>,
-    ) -> ProbeResult {
+    ) -> (ProbeResult, Option<Vec<String>>) {
         let mut result = ProbeResult {
             provider: provider.id.clone(),
             ok: false,
@@ -204,7 +286,7 @@ impl Prober {
                 ProbeErrorKind::Disabled,
                 "the provider is disabled",
             ));
-            return result;
+            return (result, None);
         }
         // The key's metadata as the probe starts: the result is written
         // only if the key is still this one when it ends.
@@ -215,14 +297,15 @@ impl Prober {
                         ProbeErrorKind::SecretMissing,
                         &format!("no API key is stored for {}", provider.id),
                     ));
-                    return result;
+                    return (result, None);
                 };
                 Some((name.clone(), meta.updated_at))
             }
             None => None,
         };
         let listing = matches!(provider.probe, ProbeSpec::Models {});
-        match self.exchange(models, provider, model).await {
+        let mut names = None;
+        match self.exchange(models, provider, model, caller).await {
             Err(error) => result.error = Some(error),
             Ok(answer) => {
                 result.http_status = Some(answer.status);
@@ -232,10 +315,15 @@ impl Prober {
                 } else {
                     result.ok = true;
                     if listing {
-                        let names = listed(provider.family, &answer.body);
-                        result.model_listed =
-                            model.map(|model| names.iter().any(|name| name == model));
-                        result.models_sample = Some(names.into_iter().take(SAMPLE).collect());
+                        // A list that is cut says nothing about a model.
+                        names = answer
+                            .body
+                            .as_deref()
+                            .and_then(|body| listed(provider.family, body));
+                        result.model_listed = listed_in(names.as_deref(), model);
+                        result.models_sample = names
+                            .as_ref()
+                            .map(|names| names.iter().take(SAMPLE).cloned().collect());
                     }
                 }
             }
@@ -254,7 +342,7 @@ impl Prober {
             // caller still gets this result.
             let _ = self.secrets.record_probe(&name, record, updated_at);
         }
-        result
+        (result, names)
     }
 
     /// The probe's request through `Metering`, within the time limit.
@@ -263,22 +351,25 @@ impl Prober {
         models: &Arc<CompiledModels>,
         provider: &Provider,
         model: Option<&str>,
+        caller: Principal,
     ) -> Result<Answer, ProbeErrorRecord> {
         let admitted = admitted(models, provider, model)?;
         let started = Instant::now();
         let exchanged = tokio::time::timeout(self.timeout, async {
-            let response = self.metering.probe(admitted).await;
+            let response = self.metering.probe(admitted, caller).await;
             let status = response.status().as_u16();
             let code = response
                 .headers()
                 .get("x-andromeda-error")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
+            // `None` when the body could not be read whole (too long, or
+            // broken off).
             let body = Limited::new(response.into_body(), LIST_BYTES)
                 .collect()
                 .await
                 .map(http_body_util::Collected::to_bytes)
-                .unwrap_or_default();
+                .ok();
             (status, code, body)
         })
         .await;
@@ -289,7 +380,7 @@ impl Prober {
                 &format!("no answer within {} s", self.timeout.as_secs()),
             ));
         };
-        let error = classify(status, code.as_deref(), &body);
+        let error = classify(status, code.as_deref(), body.as_deref().unwrap_or_default());
         Ok(Answer {
             status,
             latency_ms,
@@ -299,11 +390,11 @@ impl Prober {
     }
 }
 
-/// What came back.
+/// What came back; `body` is `None` when it could not be read whole.
 struct Answer {
     status: u16,
     latency_ms: u64,
-    body: Bytes,
+    body: Option<Bytes>,
     error: Option<ProbeErrorRecord>,
 }
 
@@ -363,24 +454,39 @@ fn message_of(status: u16, code: Option<&str>, body: &[u8]) -> String {
     }
 }
 
-/// The model names of a model list (`data[].id`; Gemini's
-/// `models[].name` without `models/`).
-fn listed(family: Family, body: &[u8]) -> Vec<String> {
-    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let (items, field) = match family {
-        Family::Gemini => (&value["models"], "name"),
-        Family::Anthropic | Family::Openai => (&value["data"], "id"),
+/// The model names of a whole model list (`data[].id`; Gemini's
+/// `models[].name` without `models/`), or `None` when the list is not
+/// whole: another page follows (`has_more` in the Anthropic and `OpenAI` families,
+/// Gemini's `nextPageToken`), or it is not a list at all.
+fn listed(family: Family, body: &[u8]) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let (items, field, more) = match family {
+        Family::Gemini => (
+            &value["models"],
+            "name",
+            value["nextPageToken"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty()),
+        ),
+        Family::Anthropic | Family::Openai => (&value["data"], "id", value["has_more"] == true),
     };
-    items
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item[field].as_str())
-                .map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    if more {
+        return None;
+    }
+    let names = items
+        .as_array()?
+        .iter()
+        .filter_map(|item| item[field].as_str())
+        .map(|name| name.strip_prefix("models/").unwrap_or(name).to_owned())
+        .collect();
+    Some(names)
+}
+
+/// Whether a whole list has `model`; `None` without a model or a whole
+/// list.
+fn listed_in(names: Option<&[String]>, model: Option<&str>) -> Option<bool> {
+    let model = model?;
+    Some(names?.iter().any(|name| name == model))
 }
 
 /// The probe as an admitted request: a model list, or one output token.

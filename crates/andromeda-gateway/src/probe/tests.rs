@@ -43,20 +43,69 @@ fn answers_are_classified_by_code_then_status() {
     assert_eq!(error.message, "the provider answered HTTP 500");
 }
 
-/// Model lists in each family's format; anything else lists nothing.
+/// Model lists in each family's format; anything else is no list.
 #[test]
 fn model_lists_are_read_per_family() {
     let openai = br#"{"object":"list","data":[{"id":"gpt-a"},{"id":"gpt-b"},{"name":"x"}]}"#;
-    assert_eq!(listed(Family::Openai, openai), ["gpt-a", "gpt-b"]);
+    assert_eq!(listed(Family::Openai, openai).unwrap(), ["gpt-a", "gpt-b"]);
     let anthropic = br#"{"data":[{"id":"claude-a"}],"has_more":false}"#;
-    assert_eq!(listed(Family::Anthropic, anthropic), ["claude-a"]);
+    assert_eq!(listed(Family::Anthropic, anthropic).unwrap(), ["claude-a"]);
     let gemini = br#"{"models":[{"name":"models/gemini-a"},{"name":"tunedModels/t"}]}"#;
     assert_eq!(
-        listed(Family::Gemini, gemini),
+        listed(Family::Gemini, gemini).unwrap(),
         ["gemini-a", "tunedModels/t"]
     );
-    assert_eq!(listed(Family::Openai, b"not json"), Vec::<String>::new());
-    assert_eq!(listed(Family::Gemini, openai), Vec::<String>::new());
+    assert_eq!(listed(Family::Openai, b"not json"), None);
+    assert_eq!(listed(Family::Gemini, openai), None);
+}
+
+/// #210 review: a list with another page says nothing about a model; a
+/// model outside the first page is not "not listed".
+#[test]
+fn a_paged_list_says_nothing_about_a_model() {
+    let anthropic = br#"{"data":[{"id":"claude-a"}],"has_more":true,"last_id":"claude-a"}"#;
+    assert_eq!(listed(Family::Anthropic, anthropic), None);
+    let gemini = br#"{"models":[{"name":"models/gemini-a"}],"nextPageToken":"abc"}"#;
+    assert_eq!(listed(Family::Gemini, gemini), None);
+    let last_page = br#"{"models":[{"name":"models/gemini-a"}],"nextPageToken":""}"#;
+    assert_eq!(listed(Family::Gemini, last_page).unwrap(), ["gemini-a"]);
+    let names = vec!["a".to_owned()];
+    assert_eq!(listed_in(Some(&names), Some("a")), Some(true));
+    assert_eq!(listed_in(Some(&names), Some("b")), Some(false));
+    assert_eq!(listed_in(None, Some("b")), None);
+    assert_eq!(listed_in(Some(&names), None), None);
+}
+
+/// 00 §8: the wire format of a probe's answer, locked.
+#[test]
+fn the_probe_result_has_a_golden_shape() {
+    let at: DateTime<Utc> = "2026-12-03T15:02:12Z".parse().unwrap();
+    let passed = ProbeResult {
+        provider: ProviderId::new("anthropic").unwrap(),
+        ok: true,
+        http_status: Some(200),
+        latency_ms: Some(212),
+        checked_at: at,
+        model: Some("claude-a".to_owned()),
+        model_listed: Some(true),
+        models_sample: Some(vec!["claude-a".to_owned(), "claude-b".to_owned()]),
+        error: None,
+    };
+    let failed = ProbeResult {
+        provider: ProviderId::new("openrouter").unwrap(),
+        ok: false,
+        http_status: Some(401),
+        latency_ms: Some(80),
+        checked_at: at,
+        model: None,
+        model_listed: None,
+        models_sample: None,
+        error: Some(failure(
+            ProbeErrorKind::AuthFailed,
+            "the provider answered HTTP 401",
+        )),
+    };
+    crate::golden::assert_golden("probe_results", &[passed, failed]);
 }
 
 /// T08's check: `ok`, and not a list that leaves the model out.
