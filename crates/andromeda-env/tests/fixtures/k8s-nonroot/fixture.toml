@@ -19,6 +19,6 @@ kind = "disposable"
 principal_separation = "degraded"
 egress_control = "cooperative"
 sandbox_backend = "none"
-degraded = ["egress_not_enforced", "no_privileged_helper"]
+degraded = ["egress_not_enforced", "lisa_web_loopback_trusted", "no_privileged_helper"]
 cpu_limit_millis = 2000
 memory_limit_bytes = 6442450944
