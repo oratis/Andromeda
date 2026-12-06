@@ -1142,10 +1142,10 @@ impl ApprovalBroker {
 
     /// Set `consumed_at` to `now`, once (F04 §5.2); idempotent. No audit
     /// record of its own: the record of the use names the approval
-    /// (`call.authorized` for a call; `change.applied`, written first, for
-    /// a change). Under `writes`, like every change: each revision is used
-    /// once, and a cancellation and a consumption never overwrite each
-    /// other.
+    /// (`call.authorized` for a call; `change.applied`, or `change.rejected`
+    /// for a rollback, written first, for a change). Under `writes`, like
+    /// every change: each revision is used once, and a cancellation and a
+    /// consumption never overwrite each other.
     ///
     /// # Errors
     /// The item is unknown or could not be stored.

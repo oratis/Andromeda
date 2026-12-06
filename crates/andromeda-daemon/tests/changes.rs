@@ -1312,6 +1312,60 @@ async fn a_failed_apply_follows_what_t08_8_says() {
     assert_eq!(rec.result.as_ref().unwrap()["code"], "package_failed");
 }
 
+/// #269 re-review minor 1: a rollback used the approval (the packages ran
+/// and were undone), so its item is marked consumed once `change.rejected`
+/// (`rolled_back`) names it, and is not left approved and unused until the
+/// session closes. A failure that changed nothing leaves it unused for the
+/// retry.
+#[tokio::test]
+async fn a_rolled_back_change_uses_its_approval() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    f.apply.fail.lock().unwrap().push_back("drift_pending");
+    f.changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap_err();
+    assert_eq!(f.broker.get(x).unwrap().consumed_at, None, "for the retry");
+
+    let later = now() + TimeDelta::seconds(5);
+    f.apply.fail.lock().unwrap().push_back("package_failed");
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), later)
+        .await;
+    assert_eq!(err.unwrap_err().wire(), (422, "package_failed"));
+    assert_eq!(
+        f.changes.get(rec.id).unwrap().state,
+        ChangeState::RolledBack
+    );
+    let item = f.broker.get(x).unwrap();
+    assert_eq!(
+        (item.state, item.consumed_at),
+        (State::Approved, Some(later))
+    );
+    let rolled = f.audit.last("change.rejected");
+    assert_eq!(
+        (
+            rolled.change,
+            &rolled.data["state"],
+            &rolled.data["approval"]
+        ),
+        (Some(rec.id), &json!("rolled_back"), &json!(x))
+    );
+    // Used, so a closed session finds nothing of it to cancel.
+    assert_eq!(
+        f.broker.cancel_session(session, later).await.unwrap(),
+        vec![]
+    );
+    assert_eq!(f.broker.get(x).unwrap().state, State::Approved);
+}
+
 /// T08 §4.12: past 64 pending changes a new one is refused (429), and
 /// accepted again once one is no longer pending.
 #[tokio::test]

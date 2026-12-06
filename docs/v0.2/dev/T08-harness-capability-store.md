@@ -475,8 +475,18 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   3. 转 `verifying` 再转 `applied` 并存下，`result` 记新旧代际；
   4. 取代基础代际过期的待定变更。
   其中任何一步失败都只记日志，不返回错误。记录存不下时内存里是 `applied`，磁盘上仍是 `applying`，由第二部分启动时按 T08-8 `recover` 的结果收尾；没能取代的变更由下一次 `supersede` 处理，应用时也会得到 `generation_conflict`。
-- **应用失败**：先改状态，再取消事项（取消失败只记日志：已结束的变更的事项不再被 `sync` 与 `apply` 采用）。终态的审计写不进去时不进终态，退回 `approved`：再 apply 会遇到同样的失败，下次生效会取代它。
+- **应用失败**：
+  - 没有改动任何东西的失败（`drift_pending`、内部错误）退回 `approved`，事项保持未用，留给重试；
+  - `generation_conflict` 转 `superseded`，事项取消（`change_superseded`）；
+  - `package_failed` 转 `rolled_back`。这次批准已经用过（软件包装过又撤掉），所以与生效之后相同：`change.rejected`（`data.state` 为 `rolled_back`，`data.approval` 为所用事项）写下之后，置事项的 `consumed_at`，
+    而不是让它一直显示为“已批准、未使用”，直到会话关闭（#269 复审次要 1，有测试）。
+  - 都是先改状态，再取消或标记事项（失败只记日志：已结束的变更的事项不再被 `sync` 与 `apply` 采用）。终态的审计写不进去时不进终态，退回 `approved`，事项不动：再 apply 会遇到同样的失败，下次生效会取代它。
   崩溃后停在 `applying`、`verifying` 的记录由第二部分在启动时按 T08-8 `recover` 的结果收尾。
+- **已知的不一致**（#269 复审的 NOTE，未改）：
+  - `apply` 分两段持写锁（核对并转 `applying` 一段，T08-8 返回之后一段），中间调用 T08-8 时不持锁。会话恰在这时关闭，`cancel_session` 会取消这个正被使用的事项，之后 `consume_at` 见它已不是 `approved`，什么也不做。
+    于是日志里先有 `approval.cancelled`，后有指向同一事项的 `change.applied`。授权在 `apply` 入口已经核对过（已批准、未用、摘要一致），所以这不是绕过，只是两条记录的先后与事实相反。
+  - 先写审计再存记录，所以审计写进去了、存储却失败时，日志比记录超前：留下一条没有对应记录的 `change.proposed`；或者一个由策略放行、没有事项的变更留下一条 `change.withdrawn`，记录却仍是 `approved`，之后还能 apply。
+    这是失败关闭的方向：没有哪个转换不留记录，日志只会多出一条（之后的 apply 照样先写 `change.applied`）；而且要存储出故障才会出现。
 - **清理**：`live_objects` 给出待定、应用中与结束不满 7 天的变更暂存的对象，作为 T08-15 `prune` 的 `live`；`retain` 删除结束满 7 天的记录，目录里还有应用日志的保留给启动时的恢复。
 - **留给第二部分**：HTTP 端点与接线、启动时调用 `sync` 并收尾 `applying`、`verifying`、会话关闭后调用 `sync`、生产用的 `Applier`（写 `generation.activated` 后 `acknowledge`）。
   被拒的变更没有冷却期，LISA 可以立即重新提交（评审 #269 的 NOTE 指出这与 F04 §3.4 的防审批疲劳措施有张力，需要 owner 决定）。

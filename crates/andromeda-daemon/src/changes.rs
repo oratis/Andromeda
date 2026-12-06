@@ -1158,12 +1158,18 @@ impl ChangeService {
 
     /// T08-8 refused or failed: nothing it made is active. One that
     /// changed nothing (`drift_pending`, an internal error) leaves the
-    /// change `approved` to retry; `generation_conflict` supersedes it and
-    /// `package_failed` rolls it back. The state first: a failure to cancel
+    /// change `approved` to retry, its item unused; `generation_conflict`
+    /// supersedes it (its item cancelled, `change_superseded`) and
+    /// `package_failed` rolls it back. A rollback used the approval (the
+    /// packages ran and were undone): the item is marked consumed once
+    /// `change.rejected` (`rolled_back`) names it, as after an activation,
+    /// not left approved and unused until its session closes (#269
+    /// re-review minor 1). The state first: a failure to cancel or mark
     /// the item must not leave the change `applying` (a live item of a
     /// finished change is inert). A final state that cannot be recorded is
-    /// not taken: the change goes back to `approved`, where an apply meets
-    /// the same failure (and an activation supersedes it).
+    /// not taken: the change goes back to `approved`, its item unused,
+    /// where an apply meets the same failure (and an activation supersedes
+    /// it).
     async fn failed(
         &self,
         mut rec: ChangeRecord,
@@ -1193,7 +1199,13 @@ impl ChangeService {
                     tracing::warn!(change = %id, error = %e, "a superseded change's item could not be cancelled");
                 }
             }
-            Ok(_) => {}
+            Ok(rec) => {
+                if let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval)
+                    && let Err(e) = self.broker.consume_at(approval, now).await
+                {
+                    tracing::warn!(change = %id, %approval, error = %e, "a rolled-back change's approval could not be marked consumed");
+                }
+            }
             Err(why) => {
                 if let Some(e) = why {
                     tracing::error!(change = %id, error = %e, "a failed apply could not be recorded as {}", next.as_str());
