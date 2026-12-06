@@ -292,7 +292,7 @@ pub fn handshake_facts(caps: &HelperCapabilities, default_profile: &Profile) -> 
         features,
         landlock_abi: caps.landlock.abi,
         cgroup_delegated: caps.cgroup.delegated,
-        egress_filter: caps.egress_filter.installed && caps.egress_filter.verified_at.is_some(),
+        egress_filter: caps.egress_filter.in_effect(),
         caps: caps.caps.effective.clone(),
         selftest_failed,
         namespaces: caps.namespaces,

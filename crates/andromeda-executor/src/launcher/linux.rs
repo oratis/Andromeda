@@ -288,7 +288,18 @@ fn apply_landlock(spec: &SpawnSpec) -> Result<AppliedLandlock, Failure> {
         spec.resolved.landlock.as_ref().ok_or_else(|| {
             Failure::new("landlock", "Landlock is required but the spec has no plan")
         })?;
-    match super::landlock::apply(plan, &request.hidden_paths, &request.write_roots) {
+    required_landlock(super::landlock::apply(
+        plan,
+        &request.hidden_paths,
+        &request.write_roots,
+    ))
+}
+
+/// A required Landlock counts only when fully enforced. `apply` reports
+/// `not_enforced` when the kernel has no Landlock (`probe_abi() == None`);
+/// that, a partial ruleset and a ruleset error all fail closed with 125.
+fn required_landlock(outcome: super::landlock::Outcome) -> Result<AppliedLandlock, Failure> {
+    match outcome {
         super::landlock::Outcome::Applied(applied)
             if applied.status == LandlockStatus::FullyEnforced =>
         {
@@ -530,4 +541,48 @@ fn apply_rlimits(spec: &SpawnSpec) -> Result<AppliedRlimits, Failure> {
         nproc,
         address_space,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::landlock::Outcome;
+
+    fn landlock(status: LandlockStatus) -> AppliedLandlock {
+        AppliedLandlock {
+            status,
+            abi: Some(4),
+            rules: 3,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    /// The ruleset of `build` cannot come out partial on its own (rights
+    /// follow the probed ABI and the object type), so the mapping is
+    /// checked here; `not_enforced` is what `apply` returns without
+    /// Landlock (the end-to-end case is
+    /// `a_required_landlock_on_a_kernel_without_it_fails_closed`).
+    #[test]
+    fn a_required_landlock_that_is_not_fully_enforced_exits_125() {
+        for status in [
+            LandlockStatus::PartiallyEnforced,
+            LandlockStatus::NotEnforced,
+        ] {
+            let Err(failure) = required_landlock(Outcome::Applied(landlock(status))) else {
+                panic!("{status:?} accepted");
+            };
+            assert_eq!(failure.step, "landlock");
+            assert_eq!(failure.exit, EXIT_LAUNCH_FAILED);
+            assert_eq!(EXIT_LAUNCH_FAILED, 125);
+        }
+        let Err(failure) = required_landlock(Outcome::Failed("ruleset".into())) else {
+            panic!("a ruleset error accepted");
+        };
+        assert_eq!((failure.step, failure.exit), ("landlock", 125));
+        assert!(
+            required_landlock(Outcome::Applied(landlock(LandlockStatus::FullyEnforced))).is_ok()
+        );
+    }
 }

@@ -113,7 +113,9 @@ pub const GATEWAY_PORT: u16 = 7780;
 
 fn resolve(state: &HelperState, request: &SpawnRequest, profile: &Profile) -> Resolved {
     let account = state.accounts.spawnable(request.account);
-    let packet_filter = state.capabilities.egress_filter.installed;
+    // The same predicate as `andromedad`'s claim: an installed filter that
+    // was not read back does not stand in for the seccomp tier or ports.
+    let packet_filter = state.capabilities.egress_filter.in_effect();
     Resolved {
         uid: account.uid,
         gid: account.gid,

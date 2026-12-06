@@ -27,5 +27,7 @@ print(paths[0])
 ' "$test_name"
   )
   echo "running $package/$test_name as root: $binary"
-  sudo -n "$binary" --test-threads=1
+  # A runner without Landlock fails the Landlock tests instead of skipping
+  # them (T06 §6).
+  sudo -n env ANDROMEDA_REQUIRE_LANDLOCK=1 "$binary" --test-threads=1
 done

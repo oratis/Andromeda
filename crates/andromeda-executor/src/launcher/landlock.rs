@@ -1,16 +1,22 @@
 //! Applying the Landlock plan (T06 §4.5.2 step 6, §4.7). Runs after the
-//! identity change, so the grants are opened as the target: a path root
-//! could open but the target cannot is never granted by accident.
+//! identity change, so the grants are resolved and opened as the target: a
+//! path root could open but the target cannot is never granted by
+//! accident.
+//!
+//! Every grant root and every exclusion is first resolved to its real path,
+//! and the roots are expanded by descriptor ([`super::expand`]): what is
+//! granted is exactly the object that was compared with the exclusions.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
-    PathFd, Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus,
-    Scope,
+    Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus, Scope,
 };
+use rustix::fd::OwnedFd;
 
-use super::expand::{expand, list_dir};
+use super::expand::{FdWalker, expand, open_no_symlinks, real_path};
 use super::spec::LandlockPlan;
 use crate::proto::{AppliedLandlock, LandlockStatus};
 
@@ -83,65 +89,114 @@ fn device_rights(abi: ABI, path: &Path) -> BitFlags<AccessFs> {
     rights & AccessFs::from_all(abi)
 }
 
-/// Add a rule; a path that does not exist (or cannot be opened as the
-/// target) grants nothing. Files only get file rights.
-fn grant(
-    ruleset: RulesetCreated,
-    path: &Path,
-    rights: BitFlags<AccessFs>,
-    abi: ABI,
-    count: &mut u32,
-) -> Result<RulesetCreated, RulesetError> {
-    let Ok(fd) = PathFd::new(path) else {
-        return Ok(ruleset);
-    };
-    let rights = if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+/// The rights a granted object gets: files only get file rights.
+fn rights_for(fd: &OwnedFd, rights: BitFlags<AccessFs>, abi: ABI) -> BitFlags<AccessFs> {
+    use rustix::fs::FileType;
+    let is_dir = rustix::fs::fstat(fd)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory);
+    if is_dir {
         rights
     } else {
         rights & AccessFs::from_file(abi)
-    };
-    *count += 1;
-    ruleset.add_rule(PathBeneath::new(fd, rights))
+    }
 }
 
-/// Add a write rule for a requested write root, opened without following
-/// any symlink in any component (`RESOLVE_NO_SYMLINKS`). `andromedad`
-/// resolved the root before sending it, but the root may not have existed
-/// then: a symlink the tool account planted since must not redirect the
-/// grant. A root that leads through a symlink grants nothing and is listed
-/// in `skipped`.
-fn grant_requested_write(
-    ruleset: RulesetCreated,
-    path: &Path,
-    abi: ABI,
-    count: &mut u32,
-    skipped: &mut Vec<PathBuf>,
-) -> Result<RulesetCreated, RulesetError> {
-    use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags};
-    let opened = rustix::fs::openat2(
-        CWD,
-        path,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    );
-    let fd = match opened {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::LOOP) => {
-            skipped.push(path.to_owned());
-            return Ok(ruleset);
+/// A profile grant root, opened at its real path. The profile's grants
+/// are Ring 0 and checked on disk (P4), but a root may be an alias (the two
+/// spellings of the workspace, T12 §4.5) or lie behind a symlinked
+/// `$ANDROMEDA_HOME`. The exclusions are real paths, so the root must be
+/// one too, or nothing below it would compare as related to them. The real
+/// path is then opened without following any symlink, so the descriptor is
+/// the object that path names. A root that names nothing grants nothing;
+/// one that cannot be resolved or opened is listed in `skipped`.
+fn open_profile_root(root: &Path, skipped: &mut Vec<PathBuf>) -> Option<(PathBuf, OwnedFd)> {
+    let real = match std::fs::canonicalize(root) {
+        Ok(real) => real,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return None;
         }
-        Err(_) => return Ok(ruleset),
+        Err(_) => {
+            skipped.push(root.to_owned());
+            return None;
+        }
     };
-    let is_dir = rustix::fs::fstat(&fd)
-        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory);
-    let rights = if is_dir {
-        write_rights(abi)
+    if let Ok(fd) = open_no_symlinks(&real) {
+        Some((real, fd))
     } else {
-        write_rights(abi) & AccessFs::from_file(abi)
-    };
-    *count += 1;
-    ruleset.add_rule(PathBeneath::new(fd, rights))
+        skipped.push(root.to_owned());
+        None
+    }
+}
+
+/// A requested write root, opened without following any symlink in any
+/// component (`RESOLVE_NO_SYMLINKS`). `andromedad` resolved the root before
+/// sending it, but the root may not have existed then: a symlink the tool
+/// account planted since must not redirect the grant. Any failure (a
+/// symlink, `ENOENT`, `EACCES`, `EPERM` from a runtime that filters
+/// `openat2`) grants nothing and is listed in `skipped`.
+fn open_requested_root(root: &Path, skipped: &mut Vec<PathBuf>) -> Option<(PathBuf, OwnedFd)> {
+    if let Ok(fd) = open_no_symlinks(root) {
+        Some((root.to_owned(), fd))
+    } else {
+        skipped.push(root.to_owned());
+        None
+    }
+}
+
+/// Open each root once, by real path.
+fn open_roots(
+    roots: &[PathBuf],
+    requested: bool,
+    seen: &mut BTreeSet<PathBuf>,
+    skipped: &mut Vec<PathBuf>,
+) -> Vec<(PathBuf, OwnedFd)> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            if requested {
+                open_requested_root(root, skipped)
+            } else {
+                open_profile_root(root, skipped)
+            }
+        })
+        .filter(|(real, _)| seen.insert(real.clone()))
+        .collect()
+}
+
+/// Expand opened roots around the exclusions, by descriptor.
+fn expand_roots(
+    roots: Vec<(PathBuf, OwnedFd)>,
+    exclude: &[PathBuf],
+    skipped: &mut Vec<PathBuf>,
+) -> Vec<OwnedFd> {
+    let mut grants = Vec::new();
+    for (root, fd) in roots {
+        expand(&mut FdWalker, &root, fd, exclude, &mut grants, skipped);
+    }
+    grants.into_iter().map(|(_, fd)| fd).collect()
+}
+
+/// The exclusions as real paths: the profile's deny sets and the request's
+/// hidden paths, each resolved as the target ([`real_path`]: a path that
+/// does not exist yet resolves through its deepest existing ancestor, so a
+/// runtime directory created later stays carved out). A path that cannot be
+/// resolved at all is kept as given. A hidden path that only resolves
+/// through a symlink is carved out at its target, but still leaves
+/// `hidden_ok` false ([`hidden_paths_resolve`]).
+fn exclusions(deny: &[PathBuf], hidden: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = deny
+        .iter()
+        .chain(hidden)
+        .map(|path| real_path(path).unwrap_or_else(|| path.clone()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Whether every hidden path names an object under exactly that name,
@@ -155,17 +210,7 @@ fn grant_requested_write(
 /// `PersonalDataHidden` (`hidden_ok` is false).
 #[must_use]
 pub fn hidden_paths_resolve(hidden: &[PathBuf]) -> bool {
-    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags};
-    hidden.iter().all(|path| {
-        rustix::fs::openat2(
-            CWD,
-            path,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .is_ok()
-    })
+    hidden.iter().all(|path| open_no_symlinks(path).is_ok())
 }
 
 /// What [`apply`] did, or why it could not.
@@ -206,20 +251,30 @@ fn build(
     abi: ABI,
     n: u8,
 ) -> Result<AppliedLandlock, RulesetError> {
-    let mut exclude: Vec<PathBuf> = plan.exclude.clone();
-    exclude.extend(hidden.iter().cloned());
-    let (mut reads, mut writes, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
-    let mut requested = Vec::new();
-    for root in &plan.read {
-        expand(root, &exclude, &list_dir, &mut reads, &mut skipped);
+    let exclude = exclusions(&plan.exclude, hidden);
+    let mut skipped = Vec::new();
+    let mut grants: Vec<(BitFlags<AccessFs>, OwnedFd)> = Vec::new();
+    let reads = open_roots(&plan.read, false, &mut BTreeSet::new(), &mut skipped);
+    for fd in expand_roots(reads, &exclude, &mut skipped) {
+        grants.push((read_rights(abi), fd));
     }
-    // The profile's own grants are Ring 0 and checked on disk (P4); the
-    // request's write roots are opened without following symlinks.
-    for root in &plan.write {
-        expand(root, &exclude, &list_dir, &mut writes, &mut skipped);
+    let mut seen = BTreeSet::new();
+    let mut writes = open_roots(&plan.write, false, &mut seen, &mut skipped);
+    writes.extend(open_roots(write_roots, true, &mut seen, &mut skipped));
+    for fd in expand_roots(writes, &exclude, &mut skipped) {
+        grants.push((write_rights(abi), fd));
     }
-    for root in write_roots {
-        expand(root, &exclude, &list_dir, &mut requested, &mut skipped);
+    // A device keeps the rights of the name the profile gives it.
+    for device in &plan.devices {
+        let opened = open_roots(
+            std::slice::from_ref(device),
+            false,
+            &mut BTreeSet::new(),
+            &mut skipped,
+        );
+        for fd in expand_roots(opened, &exclude, &mut skipped) {
+            grants.push((device_rights(abi, device), fd));
+        }
     }
 
     let mut ruleset = Ruleset::default()
@@ -246,17 +301,10 @@ fn build(
     }
     let mut created = ruleset.create()?;
     let mut count = 0;
-    for path in &reads {
-        created = grant(created, path, read_rights(abi), abi, &mut count)?;
-    }
-    for path in &writes {
-        created = grant(created, path, write_rights(abi), abi, &mut count)?;
-    }
-    for path in &requested {
-        created = grant_requested_write(created, path, abi, &mut count, &mut skipped)?;
-    }
-    for path in &plan.devices {
-        created = grant(created, path, device_rights(abi, path), abi, &mut count)?;
+    for (rights, fd) in grants {
+        let rights = rights_for(&fd, rights, abi);
+        created = created.add_rule(PathBeneath::new(fd, rights))?;
+        count += 1;
     }
     if net {
         for port in plan.connect_ports.iter().flatten() {

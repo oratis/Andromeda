@@ -320,6 +320,10 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         json!(["kill", "setgid", "setuid"])
     );
     let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert!(
+        abi.is_some() || std::env::var_os("ANDROMEDA_REQUIRE_LANDLOCK").is_none_or(|v| v != "1"),
+        "ANDROMEDA_REQUIRE_LANDLOCK=1 but this kernel has no Landlock"
+    );
     assert_eq!(result["hello"]["landlock_abi"], json!(abi));
     assert_eq!(result["echo"]["stdout"], format!("out\n{tool_uid}\n"));
     assert_eq!(result["echo"]["stderr"], "err\n");

@@ -522,6 +522,17 @@ pub struct EgressFilterReport {
     pub verified_at: Option<DateTime<Utc>>,
 }
 
+impl EgressFilterReport {
+    /// Whether the filter counts as present: loaded and read back. The
+    /// helper picks the seccomp tier and the Landlock ports from this, and
+    /// `andromedad` claims kernel enforcement from it, so the two never
+    /// disagree about an unverified filter (T06 §4.9.2).
+    #[must_use]
+    pub const fn in_effect(&self) -> bool {
+        self.installed && self.verified_at.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamespacesReport {
