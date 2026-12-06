@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::api::base64;
+use crate::api::{SpillPaths, base64};
 
 /// A chunk ready for the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,39 @@ impl Utf8Splitter {
 pub enum Stream {
     Stdout,
     Stderr,
+    /// A terminal: stdout and stderr merged (T06-18).
+    Pty,
+}
+
+impl Stream {
+    /// A small index per stream, for per-stream state.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Stdout => 0,
+            Self::Stderr => 1,
+            Self::Pty => 2,
+        }
+    }
+}
+
+/// The open spill files: one per pipe, or the terminal's one.
+#[derive(Debug)]
+enum SpillFiles {
+    Pipes { stdout: File, stderr: File },
+    Terminal(File),
+}
+
+impl SpillFiles {
+    fn for_stream(&mut self, stream: Stream) -> Option<&mut File> {
+        match (self, stream) {
+            (Self::Pipes { stdout, .. }, Stream::Stdout) => Some(stdout),
+            (Self::Pipes { stderr, .. }, Stream::Stderr) => Some(stderr),
+            (Self::Terminal(file), Stream::Pty) => Some(file),
+            // A stream the execution does not have: nothing is written.
+            _ => None,
+        }
+    }
 }
 
 /// What to do with a piece of output.
@@ -72,13 +105,16 @@ pub struct OutputBudget {
     streamed: u64,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+    pub pty_bytes: u64,
     pub spill_bytes: u64,
     pub spill_dropped_bytes: u64,
-    files: Option<(File, File)>,
+    files: Option<SpillFiles>,
     spill_failed: bool,
     truncated: bool,
     /// The group of the spill directory and files (`lisa`).
     group: Option<u32>,
+    /// Output comes from a terminal: one spill file, `pty`.
+    terminal: bool,
 }
 
 impl OutputBudget {
@@ -91,13 +127,23 @@ impl OutputBudget {
             streamed: 0,
             stdout_bytes: 0,
             stderr_bytes: 0,
+            pty_bytes: 0,
             spill_bytes: 0,
             spill_dropped_bytes: 0,
             files: None,
             spill_failed: false,
             truncated: false,
             group: None,
+            terminal: false,
         }
+    }
+
+    /// Output of an execution with a terminal: spilled to one file, `pty`,
+    /// instead of `stdout` and `stderr`.
+    #[must_use]
+    pub const fn with_terminal(mut self, terminal: bool) -> Self {
+        self.terminal = terminal;
+        self
     }
 
     /// Give the spill directory and files this group, so the harness can
@@ -122,15 +168,24 @@ impl OutputBudget {
 
     /// The spill paths, once spilling started.
     #[must_use]
-    pub fn spill_paths(&self) -> Option<(PathBuf, PathBuf)> {
-        self.files
-            .as_ref()
-            .map(|_| (self.dir.join("stdout"), self.dir.join("stderr")))
+    pub fn spill_paths(&self) -> Option<SpillPaths> {
+        self.files.as_ref().map(|files| match files {
+            SpillFiles::Pipes { .. } => SpillPaths {
+                stdout: Some(self.dir.join("stdout")),
+                stderr: Some(self.dir.join("stderr")),
+                pty: None,
+            },
+            SpillFiles::Terminal(_) => SpillPaths {
+                stdout: None,
+                stderr: None,
+                pty: Some(self.dir.join("pty")),
+            },
+        })
     }
 
-    fn open(&mut self) -> Option<&mut (File, File)> {
+    fn open(&mut self) -> Option<&mut SpillFiles> {
         if self.files.is_none() && !self.spill_failed {
-            match open_spill(&self.dir, self.group) {
+            match open_spill(&self.dir, self.group, self.terminal) {
                 Ok(files) => self.files = Some(files),
                 // A full disk stops spilling; the process is unaffected.
                 Err(_) => self.spill_failed = true,
@@ -145,6 +200,7 @@ impl OutputBudget {
         match stream {
             Stream::Stdout => self.stdout_bytes += len,
             Stream::Stderr => self.stderr_bytes += len,
+            Stream::Pty => self.pty_bytes += len,
         }
         let room = usize::try_from(self.limit.saturating_sub(self.streamed)).unwrap_or(usize::MAX);
         let (head, tail) = bytes.split_at(room.min(bytes.len()));
@@ -159,15 +215,8 @@ impl OutputBudget {
             let allowed = usize::try_from(self.spill_max.saturating_sub(self.spill_bytes))
                 .unwrap_or(usize::MAX);
             let (kept, dropped) = tail.split_at(allowed.min(tail.len()));
-            let written = match self.open() {
-                Some((out, err)) => {
-                    let file = if stream == Stream::Stdout { out } else { err };
-                    if file.write_all(kept).is_ok() {
-                        kept.len()
-                    } else {
-                        0
-                    }
-                }
+            let written = match self.open().and_then(|files| files.for_stream(stream)) {
+                Some(file) => file.write_all(kept).map_or(0, |()| kept.len()),
                 None => 0,
             };
             self.spill_bytes += written as u64;
@@ -177,7 +226,23 @@ impl OutputBudget {
     }
 }
 
-fn open_spill(dir: &Path, group: Option<u32>) -> std::io::Result<(File, File)> {
+fn open_spill(dir: &Path, group: Option<u32>, terminal: bool) -> std::io::Result<SpillFiles> {
+    let open = open_spill_dir(dir, group)?;
+    if terminal {
+        Ok(SpillFiles::Terminal(open("pty")?))
+    } else {
+        Ok(SpillFiles::Pipes {
+            stdout: open("stdout")?,
+            stderr: open("stderr")?,
+        })
+    }
+}
+
+/// Create the spill directory; returns how to create a file in it.
+fn open_spill_dir(
+    dir: &Path,
+    group: Option<u32>,
+) -> std::io::Result<impl Fn(&str) -> std::io::Result<File>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -190,7 +255,7 @@ fn open_spill(dir: &Path, group: Option<u32>) -> std::io::Result<(File, File)> {
         if group.is_some() {
             std::os::unix::fs::chown(dir, None, group)?;
         }
-        let open = |name: &str| -> std::io::Result<File> {
+        Ok(move |name: &str| -> std::io::Result<File> {
             let file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -201,17 +266,13 @@ fn open_spill(dir: &Path, group: Option<u32>) -> std::io::Result<(File, File)> {
                 std::os::unix::fs::fchown(&file, None, group)?;
             }
             Ok(file)
-        };
-        Ok((open("stdout")?, open("stderr")?))
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = group;
         std::fs::create_dir_all(dir)?;
-        Ok((
-            File::create(dir.join("stdout"))?,
-            File::create(dir.join("stderr"))?,
-        ))
+        Ok(move |name: &str| File::create(dir.join(name)))
     }
 }
 
@@ -279,6 +340,40 @@ mod tests {
                 0o640
             );
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// T06-18: a terminal's output is one stream, counted as `pty_bytes`
+    /// and spilled to the one file `pty`.
+    #[test]
+    fn a_terminal_spills_to_one_file() {
+        let dir = std::env::temp_dir().join(format!("andromeda-spill-pty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut budget = OutputBudget::new(4, 100, dir.clone()).with_terminal(true);
+        assert_eq!(budget.spill_paths(), None);
+        let r = budget.route(Stream::Pty, b"abcdef");
+        assert_eq!(
+            (r.stream.as_slice(), r.truncated_now),
+            (b"abcd".as_slice(), true)
+        );
+        budget.route(Stream::Pty, b"gh");
+        assert_eq!(
+            budget.spill_paths(),
+            Some(SpillPaths {
+                stdout: None,
+                stderr: None,
+                pty: Some(dir.join("pty")),
+            })
+        );
+        assert_eq!(std::fs::read(dir.join("pty")).unwrap(), b"efgh");
+        assert!(!dir.join("stdout").exists() && !dir.join("stderr").exists());
+        assert_eq!(
+            (budget.pty_bytes, budget.stdout_bytes, budget.spill_bytes),
+            (8, 0, 4)
+        );
+        // A pipe stream on a terminal has no file: counted as dropped.
+        budget.route(Stream::Stdout, b"zz");
+        assert_eq!(budget.spill_dropped_bytes, 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

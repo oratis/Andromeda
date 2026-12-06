@@ -21,6 +21,7 @@ mod fsutil;
 mod generation;
 mod generations;
 mod objects;
+mod prune;
 
 pub use digest::{Digest, InvalidDigest, tree_digest};
 pub use generation::{
@@ -28,3 +29,4 @@ pub use generation::{
 };
 pub use generations::{GenerationStore, Pointers, StoreError, StoreLock};
 pub use objects::ObjectStore;
+pub use prune::{OBJECT_GRACE, Pruned, Retention};
