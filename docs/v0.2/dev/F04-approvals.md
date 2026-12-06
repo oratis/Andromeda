@@ -273,7 +273,8 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
 
 `kind = change` 时的差异：`call`、`subject` 为 `null`，`change` 为变更 ID，`digest_kind = "change"`，`scopes` 恒为 `["once"]`，
 `summary` 是变更的 `title`；`details` 为 `{proposer, base_generation, title, rationale, classification, operations:[{op,domain,path,mode,sha256,size}],
-files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`why` 与 T08 §4.11 预览的同名字段相同（文本差异超过 64 KiB 截断）。
+files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`why` 与 T08 §4.11 预览的同名字段相同（文本差异超过 64 KiB 截断），
+`warnings` 是 T08 §4.5 `validation` 的发现（如 `package_next_start`：软件包下次启动才装）。
 
 | 字段 | 说明 |
 |---|---|
@@ -284,7 +285,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `decided_by` | `{"principal":"operator","surface":"console","uid":1001,"listener":"control"}`；签名决定时另有 `"approver":"alice-phone","key_id":"…"`，`principal` 记信使主体 |
 | `note` | 决定人的备注，≤ 500 字符，原样回传给 harness |
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
-| `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`replaced`、`generation_changed`、`posture_changed` |
+| `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`change_rejected`（提交中途崩溃留下的变更被拒，T08 §4.6）、`replaced`、`generation_changed`、`posture_changed` |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
@@ -299,7 +300,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `pending` → `approved` / `denied` | §4.2 | `approval.decided` |
 | `pending` → `expired` | 到期（单调时钟 + 启动时墙钟基准，T04 §4.12） | `approval.expired` |
 | `pending` / `approved`（未用）→ `cancelled` | 会话关闭；变更被撤回或被取代（T08 §4.6）；同一 `(session, call)` 按新摘要重新登记（`replaced`）；代际或姿态变化使 `subject.generation` / `posture_digest` 不再是当前值 | `approval.cancelled`（§11 第 5 条） |
-| `approved` → 置 `consumed_at` | T03 写放行判定时 | 体现在 `call.authorized` 的 `data.approval` |
+| `approved` → 置 `consumed_at` | T03 写放行判定时；变更在新代际生效后，或应用后回滚（`rolled_back`，T08-7） | 体现在 `call.authorized` 的 `data.approval`；变更为 `change.applied` 或 `change.rejected`（`rolled_back`）的 `data.approval`（先写记录再置） |
 
 不变量：每个 `(session, call)` 至多一个未终结或未用掉的事项；每个变更至多一个；终态与 `consumed_at` 不可逆；
 `denied`、`expired`、`cancelled` 都等同拒绝。终态事项保留 7 天或最近 1000 个，之后删除文件。
@@ -405,7 +406,7 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 
 | 事件 | `principal` | `summary` 示例 | `data` |
 |---|---|---|---|
-| `approval.requested` | 提出者（harness） | `0b6f2c1e execute: git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","scopes","generation","expires_at"}` |
+| `approval.requested` | 提出者（harness；变更类另有 operator 与 kernel，T08 §4.6） | `0b6f2c1e execute: git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","scopes","generation","expires_at"}` |
 | `approval.decided` | operator / host | `0b6f2c1e approve（once）` | `{"approval","decision","scope","digest","surface","uid","listener","signed":null 或 {"approver","key_id"},"note"}` |
 | `approval.expired` | kernel | `0b6f2c1e expired` | `{"approval","created_at","expires_at","late"}` |
 | `approval.cancelled`（待登记） | kernel | `0b6f2c1e cancelled（replaced）` | `{"approval","cause","replaced_by"}` |

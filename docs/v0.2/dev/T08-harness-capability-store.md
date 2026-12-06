@@ -424,11 +424,72 @@ proposed ─校验─► validated
 
 approved / awaiting_approval ─当前代际已变─► superseded
 proposed … approved ─提出者撤回─► withdrawn
+approved ─批准的事项在使用前被取消（会话关闭）─► rejected
 ```
 
 - 策略判定为放行的变更停在 `approved`，**仍需显式调用 apply**。提案和生效分两步，是为了让 LISA 先把预览讲给用户听。
 - `superseded`：别的变更先生效了。提出者需要基于新代际重新提交。
 - 终态：`applied`、`rolled_back`、`rejected`、`withdrawn`、`superseded`。终态的暂存内容保留 7 天后清理。
+
+**实现（T08-7 第一部分）**：[`changes.rs`](../../../crates/andromeda-daemon/src/changes.rs) 的 `ChangeService`，测试在 [`tests/changes.rs`](../../../crates/andromeda-daemon/tests/changes.rs)。HTTP 端点与守护进程接线是第二部分，`verifying` 与 `applied` 之间的验证是 T08-9。
+
+- **记录**：`kernel/changes/<id>/change.json`（目录 0700，T08-8 的 `apply.journal` 在同一目录），临时文件、fsync、改名、目录 fsync。内容是状态、T08-6 封好的提案、§4.5 的 `validation` 与 `decision`、提交时会话是否带污点、时间与终态的 `result`。
+  格式由 golden 锁定（[`tests/golden/change_record.json`](../../../crates/andromeda-daemon/tests/golden/change_record.json)）。
+  文件改名到位就算存下：之后只是目录 fsync 失败时只记警告，内存随之更新，与确认代理的事项相同（评审 #269 次要 5）；改名之前失败则内存与磁盘都不变。
+  启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
+- **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。
+  比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
+  应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
+- **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
+  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 只登记了这四个变更事件名，`data.state` 区分是哪一种）。
+  记录的顶层 `change` 为变更 ID；`data` 含新旧状态、摘要、提出者与会话、T02 的 `effect`、所用事项 `approval`、污点与 `result`。撤回与应用的主体是调用方（`Caller`：harness 的会话或 operator），其余终态的主体是 kernel。
+  **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
+- **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：
+  - 先核对内核自己给的输入：提案的摘要必须等于按内容重算的摘要（封过），预览的摘要必须等于提案的摘要；否则返回 500 `internal_error`，什么都不记、不问任何人（人批准的摘要永远是给他看的那份内容）；
+  - 待定（`proposed` 到 `approved`）满 64 个时返回 429 `limit_exceeded`（§4.12）；
+  - 写 `change.proposed`，存 `proposed`；
+  - 有 error 级发现即 `rejected`，`result` 是那条发现，不再问 T02；`validation.ok` 为假却没有 error 级发现（T08-6 自相矛盾）同样 `rejected`，`result.code` 为 `validation_failed`；
+  - 否则 `validated`，交给 T02（接缝 `ChangeJudge`，第二部分经会话信封接通）：`allow` 停在 `approved`（仍需显式 apply），`deny` 转 `rejected`，
+    `ask` 向确认代理登记变更类事项后转 `awaiting_approval`；代理以上限拒绝时转 `rejected`，原因随之记下。
+  - T02 或确认代理在判定时不可用：变更转 `rejected`（`result.code` 为 `policy_unavailable` 或 `storage_unavailable`），返回 503，不会停在 `validated` 占着待定名额无人推进。
+  - `submit` 全程持写锁，T02 与确认代理慢时其他转换要等（评审 #269 的 NOTE，未改）：正因如此，别的操作看到的 `proposed`、`validated` 只能是提交中途崩溃留下的，由 `sync` 收尾（下）。
+  - 事项的 `details` 按 F04 §5.1：`proposer`、`base_generation`、`title`、`rationale`、`classification`、带 `sha256` 与 `size` 的 `operations`，
+    以及与 §4.11 预览相同的 `files`（文本差异）与 `effects`（重启、新出网、新密钥引用、软件包），`why` 是 T02 的原因，`taint_sources`；另有 `warnings`，即 T08-6 的全部发现，
+    其中 V11 的 `package_next_start`（apt 通道关闭或不可用时下次启动才装）让批准的人看得到“下次启动生效”。格式由 golden 锁定（[`tests/golden/change_approval_details.json`](../../../crates/andromeda-daemon/tests/golden/change_approval_details.json)）。
+  - 事项的 `approval.requested` 以提出者为主体：operator 的变更在主体分离降级时也会询问（T02 §4.10 第 3 行条件不满足），记为 operator 而不是 kernel。
+- **跟随代理**（`sync`，F04 §4.2 第 10 步；启动时、每次决定后与每次会话关闭后运行，可重复）：
+  - `awaiting_approval` 的事项已批准转 `approved`；
+  - `awaiting_approval` 或 `approved` 的事项被拒、过期、被取消（会话关闭会取消已批准未用的，F04 §5.2）、已用掉、已删除，或不是本变更自己的变更类事项，都转 `rejected`，`result.state` 记下原因（`foreign` 为后者）；
+  - `proposed`、`validated` 是提交中途崩溃（或存不下结果）留下的：转 `rejected`（`result.code` 为 `submit_interrupted`，提出者重新提交），它可能已登记的事项一并取消（`change_rejected`）。
+  这样每个待定变更都有东西推进，不会一直占着 64 个名额。
+- **撤回**（`withdraw`）：提出者自己的会话或 operator，且变更仍待定；事项一并取消（`change_withdrawn`）；`change.withdrawn` 记下是谁。终态返回 409。
+- **取代**（`supersede`）：每次生效后，基础代际不是当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+- **应用**（`apply(id, expected_digest, by)`）：状态必须是 `approved`（否则 422 `approval_required`，终态 409）。**用存储的内容重新计算 `content_digest()`**，必须同时等于封好的摘要、调用方的 `expected_digest`，
+  以及人批准的事项的摘要；事项必须是本变更自己的、类型为 `change`、已批准且未用掉。所以批准绑定的是内容而不是变更 ID：批准后在磁盘上换内容、或把别的变更的事项挂过来，都在调用 T08-8 之前被拒（有测试）。
+  事项已不再有效（被取消、已用掉、已删除）时变更就地转 `rejected` 并返回 409，而不是让它停在 `approved`、每次 apply 都得到一个误导的 422。
+  然后转 `applying`，把 `ApprovedChange` 交给 T08-8（接缝 `Applier`）。`ApprovedChange` 带变更 ID、提案、摘要、污点、所用事项与调用方，字段私有，只有 `apply` 在上面的核对之后构造，
+  所以接缝拿不到这些核对没见过的提案、摘要或污点（评审 #243 次要 6、#269 阻塞 2；有 `compile_fail` 文档测试）。第二部分的 `Applier` 全部取自它，并在 `acknowledge` 之前写 `generation.activated`（带所用事项）。
+- **生效之后**：新代际已经生效，变更就是已应用的，`apply` 一定返回成功（评审 #269 次要 2）。依次：
+  1. 写 `change.applied`（顶层 `generation` 为新代际，`data.approval` 为所用事项，主体与会话为调用方），于是日志里有一条记录把事项、变更与新代际连起来；
+  2. 置事项的 `consumed_at`（取 `apply` 的 `now`）：使用先有记录，再标记，与调用类的 `call.authorized` 相同；
+  3. 转 `verifying` 再转 `applied` 并存下，`result` 记新旧代际；
+  4. 取代基础代际过期的待定变更。
+  其中任何一步失败都只记日志，不返回错误。记录存不下时内存里是 `applied`，磁盘上仍是 `applying`，由第二部分启动时按 T08-8 `recover` 的结果收尾；没能取代的变更由下一次 `supersede` 处理，应用时也会得到 `generation_conflict`。
+- **应用失败**：
+  - 没有改动任何东西的失败（`drift_pending`、内部错误）退回 `approved`，事项保持未用，留给重试；
+  - `generation_conflict` 转 `superseded`，事项取消（`change_superseded`）；
+  - `package_failed` 转 `rolled_back`。这次批准已经用过（软件包装过又撤掉），所以与生效之后相同：`change.rejected`（`data.state` 为 `rolled_back`，`data.approval` 为所用事项）写下之后，置事项的 `consumed_at`，
+    而不是让它一直显示为“已批准、未使用”，直到会话关闭（#269 复审次要 1，有测试）。
+  - 都是先改状态，再取消或标记事项（失败只记日志：已结束的变更的事项不再被 `sync` 与 `apply` 采用）。终态的审计写不进去时不进终态，退回 `approved`，事项不动：再 apply 会遇到同样的失败，下次生效会取代它。
+  崩溃后停在 `applying`、`verifying` 的记录由第二部分在启动时按 T08-8 `recover` 的结果收尾。
+- **已知的不一致**（#269 复审的 NOTE，未改）：
+  - `apply` 分两段持写锁（核对并转 `applying` 一段，T08-8 返回之后一段），中间调用 T08-8 时不持锁。会话恰在这时关闭，`cancel_session` 会取消这个正被使用的事项，之后 `consume_at` 见它已不是 `approved`，什么也不做。
+    于是日志里先有 `approval.cancelled`，后有指向同一事项的 `change.applied`。授权在 `apply` 入口已经核对过（已批准、未用、摘要一致），所以这不是绕过，只是两条记录的先后与事实相反。
+  - 先写审计再存记录，所以审计写进去了、存储却失败时，日志比记录超前：留下一条没有对应记录的 `change.proposed`；或者一个由策略放行、没有事项的变更留下一条 `change.withdrawn`，记录却仍是 `approved`，之后还能 apply。
+    这是失败关闭的方向：没有哪个转换不留记录，日志只会多出一条（之后的 apply 照样先写 `change.applied`）；而且要存储出故障才会出现。
+- **清理**：`live_objects` 给出待定、应用中与结束不满 7 天的变更暂存的对象，作为 T08-15 `prune` 的 `live`；`retain` 删除结束满 7 天的记录，目录里还有应用日志的保留给启动时的恢复。
+- **留给第二部分**：HTTP 端点与接线、启动时调用 `sync` 并收尾 `applying`、`verifying`、会话关闭后调用 `sync`、生产用的 `Applier`（写 `generation.activated` 后 `acknowledge`）。
+  被拒的变更没有冷却期，LISA 可以立即重新提交（评审 #269 的 NOTE 指出这与 F04 §3.4 的防审批疲劳措施有张力，需要 owner 决定）。
 
 ### 4.7 校验与归类
 

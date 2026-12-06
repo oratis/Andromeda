@@ -1,0 +1,1272 @@
+//! The change state machine (T08 §4.6; T08-7 part 1): each change is a
+//! record under `kernel/changes/<id>/change.json` that moves through
+//! §4.6's states, joined to T02's judgement and to the approval broker's
+//! `change` items.
+//!
+//! - [`ChangeService::submit`] takes a proposal that T08-5 made and T08-6
+//!   validated, with T08-12's preview of it. It records it, rejects it on
+//!   an error finding, asks T02 ([`ChangeJudge`]), and then approves it,
+//!   rejects it, or asks a person.
+//! - [`ChangeService::sync`] follows the broker. An approved item approves
+//!   the change; a refused, expired or cancelled one rejects it, even
+//!   after the change was approved. It also rejects what an interrupted
+//!   `submit` left behind.
+//! - [`ChangeService::apply`] rehashes the stored content
+//!   (`Proposal::content_digest`) and requires it to equal the sealed
+//!   digest, the caller's `expected_digest` and the digest the person
+//!   approved. Only then does it hand the change to T08-8 ([`Applier`]),
+//!   as an [`ApprovedChange`] that nothing else can make.
+//! - [`ChangeService::withdraw`] and [`ChangeService::supersede`] end a
+//!   pending change and cancel its live item.
+//! - [`ChangeService::live_objects`] gives the objects T08-15's prune must
+//!   keep, and [`ChangeService::retain`] removes finished records after
+//!   seven days.
+//!
+//! Every change is audited (00 §7): `change.proposed` when it is
+//! submitted, then one record for its final state: `change.applied`,
+//! `change.withdrawn`, or `change.rejected` for `rejected`, `superseded`
+//! and `rolled_back` (`data.state` says which). The record is written
+//! before the state is stored, and one that cannot be written refuses the
+//! move: rather unavailable than unaudited (T04 §4.12). The one exception
+//! is an activation, which has happened whatever the log says.
+//!
+//! Part 2 adds the HTTP endpoints and the daemon wiring. T08-9 adds the
+//! verification between `verifying` and `applied`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+
+use andromeda_core::{ApprovalId, ChangeId, GenerationId, Principal, SessionId};
+use andromeda_harness::change::{Operation, Preview, Proposal, Submitter, Validation};
+use andromeda_harness::store::Digest;
+use andromeda_runtime::sessions::{PortFuture, Requested};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::approvals::{
+    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, State as ItemState, Unsynced,
+};
+
+/// The record's file inside `kernel/changes/<id>/` (T08-8 keeps
+/// `apply.journal` beside it).
+pub const RECORD: &str = "change.json";
+
+/// At most this many changes wait for a person or an apply (T08 §4.12).
+pub const MAX_PENDING: usize = 64;
+
+/// Finished changes, and the content they staged, are kept this long
+/// (T08 §4.6).
+pub const KEEP_FINISHED: TimeDelta = TimeDelta::days(7);
+
+/// T08 §4.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeState {
+    Proposed,
+    Validated,
+    AwaitingApproval,
+    Approved,
+    Applying,
+    Verifying,
+    Applied,
+    RolledBack,
+    Rejected,
+    Withdrawn,
+    Superseded,
+}
+
+impl ChangeState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Validated => "validated",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Approved => "approved",
+            Self::Applying => "applying",
+            Self::Verifying => "verifying",
+            Self::Applied => "applied",
+            Self::RolledBack => "rolled_back",
+            Self::Rejected => "rejected",
+            Self::Withdrawn => "withdrawn",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    /// `applied`, `rolled_back`, `rejected`, `withdrawn`, `superseded`.
+    #[must_use]
+    pub const fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Applied | Self::RolledBack | Self::Rejected | Self::Withdrawn | Self::Superseded
+        )
+    }
+
+    /// Waiting for a person or an apply: counts toward [`MAX_PENDING`],
+    /// and can still be withdrawn or superseded.
+    #[must_use]
+    pub const fn pending(self) -> bool {
+        matches!(
+            self,
+            Self::Proposed | Self::Validated | Self::AwaitingApproval | Self::Approved
+        )
+    }
+
+    /// §4.6's arrows. An apply that fails before anything changed (drift
+    /// still to scan, an internal error) goes back to `approved` (§4.8
+    /// step 3); one whose base is no longer current is `superseded`.
+    #[must_use]
+    pub fn may_become(self, next: Self) -> bool {
+        use ChangeState as S;
+        match (self, next) {
+            (S::Proposed, S::Validated | S::Rejected)
+            | (S::Validated, S::Approved | S::AwaitingApproval | S::Rejected)
+            | (S::AwaitingApproval, S::Approved | S::Rejected)
+            | (S::Approved, S::Applying | S::Rejected)
+            | (S::Applying, S::Verifying | S::Approved | S::RolledBack | S::Superseded)
+            | (S::Verifying, S::Applied | S::RolledBack) => true,
+            (from, S::Withdrawn | S::Superseded) => from.pending(),
+            _ => false,
+        }
+    }
+}
+
+/// T02's effect on a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// One reason, as §4.5's `decision.reasons` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reason {
+    pub code: String,
+    pub message: String,
+}
+
+/// §4.5's `decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeDecision {
+    pub effect: Effect,
+    pub reasons: Vec<Reason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalId>,
+}
+
+/// One change, as stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeRecord {
+    pub id: ChangeId,
+    pub state: ChangeState,
+    /// As T08-6 sealed it (before validation, as T08-5 made it).
+    pub proposal: Proposal,
+    /// §4.5's `validation`.
+    pub validation: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ChangeDecision>,
+    /// The proposing session was tainted when T02 judged the change.
+    pub tainted: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+    /// In a final state: the generation made, or why not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+impl ChangeRecord {
+    /// Still counts for prune: pending, being applied, or finished less
+    /// than [`KEEP_FINISHED`] ago.
+    fn live_at(&self, now: DateTime<Utc>) -> bool {
+        self.finished_at.is_none_or(|t| now - t < KEEP_FINISHED)
+    }
+}
+
+/// T02's answer about one change (`Action::HarnessChange`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judgement {
+    pub effect: Effect,
+    pub reasons: Vec<Reason>,
+    /// The proposing session is tainted (always false for an operator).
+    pub tainted: bool,
+    /// F04 §5.1 `taint_sources`, shown to the person.
+    pub taint_sources: Vec<Value>,
+}
+
+/// T02, through the proposer's session envelope: the harness's session
+/// with its taint; an operator untainted, a person present (T02 §4.10
+/// row 3); the kernel's own changes (drift reverts) as tainted.
+pub trait ChangeJudge: Send + Sync + 'static {
+    /// # Errors
+    /// T02 or the session service is unavailable.
+    fn judge<'a>(
+        &'a self,
+        change: ChangeId,
+        proposal: &'a Proposal,
+    ) -> PortFuture<'a, Result<Judgement, String>>;
+}
+
+/// Who asks for an operation on a change (00 §4.3: withdraw and apply are
+/// for the harness and an operator).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    /// The harness, in one of its sessions.
+    Harness(SessionId),
+    Operator,
+}
+
+impl Caller {
+    #[must_use]
+    pub const fn principal(self) -> Principal {
+        match self {
+            Self::Harness(_) => Principal::Harness,
+            Self::Operator => Principal::Operator,
+        }
+    }
+
+    #[must_use]
+    pub const fn session(self) -> Option<SessionId> {
+        match self {
+            Self::Harness(session) => Some(session),
+            Self::Operator => None,
+        }
+    }
+}
+
+/// A change [`ChangeService::apply`] checked: `approved`, its stored
+/// content rehashed to the sealed digest, the caller's `expected_digest`
+/// and, when a person was asked, the digest of its own approved and
+/// unused item. It is what T08-8's [`Applier`] is handed, and the only way
+/// to hand it anything: the fields are private and nothing else makes
+/// one, so the seam cannot be given a proposal, digest or taint that
+/// these checks did not see (#243 minor 6). It also carries the approval
+/// it uses, for `generation.activated`.
+///
+/// Outside this module it cannot be built:
+///
+/// ```compile_fail
+/// use andromeda_daemon::changes::{ApprovedChange, Caller};
+/// use andromeda_harness::change::Proposal;
+///
+/// fn forge(proposal: Proposal) -> ApprovedChange {
+///     ApprovedChange {
+///         change: andromeda_core::ChangeId::new(),
+///         digest: proposal.digest.clone(),
+///         proposal,
+///         tainted: false,
+///         approval: None,
+///         by: Caller::Operator,
+///     }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ApprovedChange {
+    change: ChangeId,
+    proposal: Proposal,
+    digest: Digest,
+    tainted: bool,
+    approval: Option<ApprovalId>,
+    by: Caller,
+}
+
+impl ApprovedChange {
+    #[must_use]
+    pub const fn change(&self) -> ChangeId {
+        self.change
+    }
+
+    /// As stored, and rehashed to [`ApprovedChange::digest`].
+    #[must_use]
+    pub const fn proposal(&self) -> &Proposal {
+        &self.proposal
+    }
+
+    /// T08-8's `expected`.
+    #[must_use]
+    pub const fn digest(&self) -> &Digest {
+        &self.digest
+    }
+
+    /// The proposing session was tainted when T02 judged the change.
+    #[must_use]
+    pub const fn tainted(&self) -> bool {
+        self.tainted
+    }
+
+    /// The person's approval it uses; `None` when T02 allowed it.
+    #[must_use]
+    pub const fn approval(&self) -> Option<ApprovalId> {
+        self.approval
+    }
+
+    /// Who asked for the apply.
+    #[must_use]
+    pub const fn by(&self) -> Caller {
+        self.by
+    }
+}
+
+/// What T08-8 made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activated {
+    pub generation: GenerationId,
+    pub previous: GenerationId,
+}
+
+/// T08-8 refused or failed; `code` is `ApplyError::code()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyFailure {
+    pub code: String,
+    pub message: String,
+}
+
+/// T08-8's `apply`, under the store lock. Part 2's implementation takes
+/// everything from the [`ApprovedChange`], and records
+/// `generation.activated` (with its approval) before `acknowledge`.
+pub trait Applier: Send + Sync + 'static {
+    /// # Errors
+    /// See [`ApplyFailure`].
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>>;
+}
+
+/// Why a change operation was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChangeError {
+    #[error("change {0} not found")]
+    NotFound(ChangeId),
+    #[error("more than {MAX_PENDING} changes are waiting")]
+    TooManyPending,
+    #[error("the change is {0}, not approved")]
+    ApprovalRequired(&'static str),
+    #[error("the change is {0}")]
+    Finished(&'static str),
+    #[error("the digest does not match the approved change")]
+    DigestMismatch,
+    #[error("only the proposing session or an operator may withdraw a change")]
+    Forbidden,
+    #[error("apply failed ({code}): {message}")]
+    Apply { code: String, message: String },
+    /// The kernel's own inputs disagree (an unsealed proposal, a preview
+    /// of other content); nothing was recorded.
+    #[error("internal error: {0}")]
+    Internal(String),
+    #[error("changes are unavailable: {0}")]
+    Unavailable(String),
+}
+
+impl ChangeError {
+    /// HTTP status and 00 §4.4 code (T08 §4.8, §4.12).
+    #[must_use]
+    pub fn wire(&self) -> (u16, &str) {
+        match self {
+            Self::NotFound(_) => (404, "not_found"),
+            Self::TooManyPending => (429, "limit_exceeded"),
+            Self::ApprovalRequired(_) => (422, "approval_required"),
+            Self::Finished(_) => (409, "revision_conflict"),
+            Self::DigestMismatch => (409, "approval_digest_mismatch"),
+            Self::Forbidden => (403, "forbidden"),
+            Self::Apply { code, .. } => match code.as_str() {
+                "generation_conflict" | "drift_pending" | "approval_digest_mismatch" => {
+                    (409, code.as_str())
+                }
+                "package_failed" => (422, code.as_str()),
+                _ => (500, "internal_error"),
+            },
+            Self::Internal(_) => (500, "internal_error"),
+            Self::Unavailable(_) => (503, "storage_unavailable"),
+        }
+    }
+}
+
+fn unavailable(e: impl std::fmt::Display) -> ChangeError {
+    ChangeError::Unavailable(e.to_string())
+}
+
+/// The audit principal of whoever proposed `p`.
+const fn proposer(p: &Proposal) -> Principal {
+    match p.proposer {
+        Submitter::Harness => Principal::Harness,
+        Submitter::Operator => Principal::Operator,
+        Submitter::System => Principal::Kernel,
+    }
+}
+
+fn short(id: ChangeId) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+/// `change.proposed`: what was proposed, by whom, and what T08-6 found.
+/// The summary is the kernel's (T03 §4.4.1); the title is the harness's
+/// words and stays in the record.
+fn proposed_entry(rec: &ChangeRecord, validation: &Validation) -> AuditEntry {
+    let p = &rec.proposal;
+    let n = p.operations.len();
+    AuditEntry {
+        kind: "change.proposed",
+        principal: proposer(p),
+        session: p.session,
+        call: None,
+        change: Some(rec.id),
+        generation: None,
+        summary: format!(
+            "{} proposed: {n} operation{}",
+            short(rec.id),
+            if n == 1 { "" } else { "s" }
+        ),
+        data: json!({
+            "digest": p.digest,
+            "base_generation": p.base_generation,
+            "proposer": p.proposer,
+            "rollback_to": p.rollback_to,
+            "operations": n,
+            "classification": p.classification,
+            "validation": {
+                "ok": validation.ok,
+                "codes": validation.findings.iter().map(|f| f.code.as_str()).collect::<Vec<_>>(),
+            },
+        }),
+    }
+}
+
+/// The record of a move into a final state. 00 §7 registers four change
+/// kinds, so `superseded` and `rolled_back` are `change.rejected` too, and
+/// `data.state` says which. `by` is who asked (a withdrawal, an apply);
+/// otherwise the kernel ended the change.
+fn final_entry(
+    rec: &ChangeRecord,
+    from: ChangeState,
+    by: Option<Caller>,
+    generation: Option<GenerationId>,
+) -> AuditEntry {
+    let p = &rec.proposal;
+    let code = rec
+        .result
+        .as_ref()
+        .and_then(|r| r.get("code"))
+        .and_then(Value::as_str);
+    let (kind, summary) = match (rec.state, generation, code) {
+        (ChangeState::Applied, Some(g), _) => (
+            "change.applied",
+            format!("{} applied: generation {g}", short(rec.id)),
+        ),
+        (ChangeState::Applied, None, _) => ("change.applied", format!("{} applied", short(rec.id))),
+        (ChangeState::Withdrawn, ..) => {
+            ("change.withdrawn", format!("{} withdrawn", short(rec.id)))
+        }
+        (state, _, Some(code)) => (
+            "change.rejected",
+            format!("{} {} ({code})", short(rec.id), state.as_str()),
+        ),
+        (state, _, None) => (
+            "change.rejected",
+            format!("{} {}", short(rec.id), state.as_str()),
+        ),
+    };
+    let decision = rec.decision.as_ref();
+    AuditEntry {
+        kind,
+        principal: by.map_or(Principal::Kernel, Caller::principal),
+        session: by.and_then(Caller::session).or(p.session),
+        call: None,
+        change: Some(rec.id),
+        generation,
+        summary: summary.chars().take(200).collect(),
+        data: json!({
+            "state": rec.state,
+            "from": from,
+            "digest": p.digest,
+            "base_generation": p.base_generation,
+            "proposer": p.proposer,
+            "session": p.session,
+            "effect": decision.map(|d| d.effect),
+            "approval": decision.and_then(|d| d.approval),
+            "tainted": rec.tainted,
+            "result": rec.result,
+        }),
+    }
+}
+
+/// Where a change's item stands, for that change.
+enum Grant {
+    /// Still waiting for a person.
+    Pending,
+    /// Approved and not yet used.
+    Granted { digest: String },
+    /// Refused, expired, cancelled (a closed session), used, or gone:
+    /// never again an approval of this change.
+    Gone(&'static str),
+    /// Not a `change` item of this change.
+    Foreign,
+}
+
+fn not_granted(approval: ApprovalId, state: &str) -> Value {
+    json!({"code": "approval_not_granted", "approval": approval, "state": state})
+}
+
+/// The records, in memory and on disk.
+struct Book {
+    dir: PathBuf,
+    records: StdMutex<BTreeMap<ChangeId, ChangeRecord>>,
+}
+
+impl Book {
+    fn records(&self) -> std::sync::MutexGuard<'_, BTreeMap<ChangeId, ChangeRecord>> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write `rec` (temporary file, fsync, rename, directory fsync), then
+    /// take it into memory. Placed is stored: once renamed into place the
+    /// file is the record, whether or not the directory sync after it
+    /// succeeded, so memory follows it, as the broker's items do (#269
+    /// minor 5). A failure before the rename leaves both as they were.
+    fn store(&self, rec: ChangeRecord) -> Result<ChangeRecord, ChangeError> {
+        let dir = self.dir.join(rec.id.to_string());
+        if !dir.is_dir() {
+            create_private_dir(&dir).map_err(unavailable)?;
+            crate::approvals::sync_dir(&self.dir).map_err(unavailable)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&rec).map_err(unavailable)?;
+        if let Err(Unsynced(e)) =
+            crate::approvals::place(&dir, RECORD, &bytes).map_err(unavailable)?
+        {
+            tracing::warn!(change = %rec.id, error = %e, "a change record is in place but not synced");
+        }
+        self.records().insert(rec.id, rec.clone());
+        Ok(rec)
+    }
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+/// The change state machine. Cheap to clone.
+#[derive(Clone)]
+pub struct ChangeService {
+    book: Arc<Book>,
+    /// One transition at a time (an apply holds it only to enter and to
+    /// leave `applying`). `submit` holds it throughout, so nothing else
+    /// sees its `proposed` and `validated` records.
+    writes: Arc<tokio::sync::Mutex<()>>,
+    broker: ApprovalBroker,
+    audit: Arc<dyn ApprovalAudit>,
+    judge: Arc<dyn ChangeJudge>,
+    applier: Arc<dyn Applier>,
+}
+
+impl std::fmt::Debug for ChangeService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeService")
+            .field("dir", &self.book.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChangeService {
+    /// Load every `kernel/changes/<id>/change.json`. A directory without
+    /// one (an apply journal alone) is not a change of ours; an unreadable
+    /// record is refused, not skipped: a change must not disappear.
+    /// `change.*` records go to `audit`.
+    ///
+    /// # Errors
+    /// The directory or a record cannot be read.
+    pub fn open(
+        dir: PathBuf,
+        broker: ApprovalBroker,
+        audit: Arc<dyn ApprovalAudit>,
+        judge: Arc<dyn ChangeJudge>,
+        applier: Arc<dyn Applier>,
+    ) -> Result<Self, String> {
+        create_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut records = BTreeMap::new();
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = entry.path().join(RECORD);
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let rec: ChangeRecord =
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            if entry.file_name().to_str() != Some(rec.id.to_string().as_str()) {
+                return Err(format!("{} names another change", path.display()));
+            }
+            records.insert(rec.id, rec);
+        }
+        Ok(Self {
+            book: Arc::new(Book {
+                dir,
+                records: StdMutex::new(records),
+            }),
+            writes: Arc::new(tokio::sync::Mutex::new(())),
+            broker,
+            audit,
+            judge,
+            applier,
+        })
+    }
+
+    #[must_use]
+    pub fn get(&self, id: ChangeId) -> Option<ChangeRecord> {
+        self.book.records().get(&id).cloned()
+    }
+
+    /// Every record, newest first; `state` filters.
+    #[must_use]
+    pub fn list(&self, state: Option<ChangeState>) -> Vec<ChangeRecord> {
+        let mut v: Vec<ChangeRecord> = self
+            .book
+            .records()
+            .values()
+            .filter(|r| state.is_none_or(|s| r.state == s))
+            .cloned()
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        v
+    }
+
+    /// `rec` moved to `next`, checked against §4.6; not stored.
+    fn moved(
+        mut rec: ChangeRecord,
+        next: ChangeState,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        if !rec.state.may_become(next) {
+            return Err(ChangeError::Unavailable(format!(
+                "{} cannot become {}",
+                rec.state.as_str(),
+                next.as_str()
+            )));
+        }
+        rec.state = next;
+        rec.updated_at = now;
+        if next.terminal() {
+            rec.finished_at = Some(now);
+        }
+        Ok(rec)
+    }
+
+    /// Move `rec` to `next`, a state on the way (no record of its own),
+    /// and store it.
+    fn advance(
+        &self,
+        rec: ChangeRecord,
+        next: ChangeState,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        debug_assert!(!next.terminal(), "{} is audited", next.as_str());
+        self.book.store(Self::moved(rec, next, now)?)
+    }
+
+    /// Move `rec` (its `result` set) to the final state `next`: its audit
+    /// record first, then the file. A record that cannot be written
+    /// changes nothing.
+    async fn end(
+        &self,
+        rec: ChangeRecord,
+        next: ChangeState,
+        by: Option<Caller>,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        let from = rec.state;
+        let rec = Self::moved(rec, next, now)?;
+        self.audit
+            .record(final_entry(&rec, from, by, None))
+            .await
+            .map_err(unavailable)?;
+        self.book.store(rec)
+    }
+
+    /// `POST /v2/changes` after T08-5's `propose`, T08-6's `validate` and
+    /// T08-12's `preview` (T08 §4.6, §4.7). Returns the record in its
+    /// state after T02: `rejected`, `approved` or `awaiting_approval`.
+    ///
+    /// # Errors
+    /// [`ChangeError::Internal`] when the proposal is not sealed or the
+    /// preview is of other content; [`ChangeError::TooManyPending`] past
+    /// [`MAX_PENDING`]; storage, the audit log, the broker or T02
+    /// unavailable.
+    pub async fn submit(
+        &self,
+        proposal: Proposal,
+        validation: &Validation,
+        preview: &Preview,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        // The kernel's own inputs, checked before anything is recorded or
+        // anyone asked: the digest a person approves is the content's, and
+        // the preview they read is of this content.
+        if proposal.content_digest() != proposal.digest {
+            return Err(ChangeError::Internal("the proposal is not sealed".into()));
+        }
+        if preview.digest != proposal.digest {
+            return Err(ChangeError::Internal(
+                "the preview is of other content".into(),
+            ));
+        }
+        let _w = self.writes.lock().await;
+        let waiting = self
+            .book
+            .records()
+            .values()
+            .filter(|r| r.state.pending())
+            .count();
+        if waiting >= MAX_PENDING {
+            return Err(ChangeError::TooManyPending);
+        }
+        let id = ChangeId::new();
+        let rec = ChangeRecord {
+            id,
+            state: ChangeState::Proposed,
+            validation: serde_json::to_value(validation).map_err(unavailable)?,
+            proposal,
+            decision: None,
+            tainted: false,
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+            result: None,
+        };
+        self.audit
+            .record(proposed_entry(&rec, validation))
+            .await
+            .map_err(unavailable)?;
+        let mut rec = self.book.store(rec)?;
+        // `ok` false without an error finding is T08-6 contradicting
+        // itself: rejected all the same.
+        let rejection = match validation.rejection() {
+            Some(f) => Some(json!({"code": f.code, "message": f.message})),
+            None if !validation.ok => Some(json!({"code": "validation_failed",
+                                                  "message": "the validation did not pass"})),
+            None => None,
+        };
+        if rejection.is_some() {
+            rec.result = rejection;
+            return self.end(rec, ChangeState::Rejected, None, now).await;
+        }
+        let mut rec = self.advance(rec, ChangeState::Validated, now)?;
+        let judged = match self.judge.judge(id, &rec.proposal).await {
+            Ok(j) => j,
+            Err(e) => return Err(self.give_up(rec, "policy_unavailable", e, now).await),
+        };
+        rec.tainted = judged.tainted;
+        let mut decision = ChangeDecision {
+            effect: judged.effect,
+            reasons: judged.reasons.clone(),
+            approval: None,
+        };
+        let next = match judged.effect {
+            Effect::Allow => ChangeState::Approved,
+            Effect::Deny => ChangeState::Rejected,
+            Effect::Ask => {
+                let asked = match self
+                    .broker
+                    .request_change(Self::approval_request(&rec, &judged, preview), now)
+                    .await
+                {
+                    Ok(a) => a,
+                    Err(e) => return Err(self.give_up(rec, "storage_unavailable", e, now).await),
+                };
+                match asked {
+                    Requested::Asked(approval) => {
+                        decision.approval = Some(approval);
+                        ChangeState::AwaitingApproval
+                    }
+                    Requested::Refused { code, message } => {
+                        decision.reasons.push(Reason {
+                            code: code.as_str().to_owned(),
+                            message,
+                        });
+                        ChangeState::Rejected
+                    }
+                }
+            }
+        };
+        if next == ChangeState::Rejected {
+            rec.result = decision
+                .reasons
+                .last()
+                .map(|r| json!({"code": r.code, "message": r.message}));
+            rec.decision = Some(decision);
+            return self.end(rec, next, None, now).await;
+        }
+        rec.decision = Some(decision);
+        self.advance(rec, next, now)
+    }
+
+    /// T02 or the broker failed while judging: the change is `rejected`
+    /// (the proposer submits it again), not left `validated`, where it
+    /// would count toward [`MAX_PENDING`] with nothing to move it on. If
+    /// even that cannot be recorded, the next [`ChangeService::sync`]
+    /// rejects it.
+    async fn give_up(
+        &self,
+        mut rec: ChangeRecord,
+        code: &str,
+        why: String,
+        now: DateTime<Utc>,
+    ) -> ChangeError {
+        rec.result = Some(json!({"code": code, "message": why}));
+        if let Err(e) = self.end(rec, ChangeState::Rejected, None, now).await {
+            tracing::error!(error = %e, "a change T02 could not judge stays validated until the next sync");
+        }
+        ChangeError::Unavailable(why)
+    }
+
+    /// F04 §5.1's change item: the digest and what the person reads.
+    /// `files`, `effects` and `why` are those of T08 §4.11's preview;
+    /// `warnings` are T08-6's findings, among them V11's
+    /// `package_next_start` (apt at the next start, not with the change).
+    fn approval_request(
+        rec: &ChangeRecord,
+        judged: &Judgement,
+        preview: &Preview,
+    ) -> ChangeApprovalRequest {
+        let p = &rec.proposal;
+        let operations: Vec<Value> = p
+            .operations
+            .iter()
+            .map(|op| match op {
+                Operation::Put {
+                    domain,
+                    path,
+                    mode,
+                    sha256,
+                    size,
+                } => json!({"op": "put", "domain": domain, "path": path, "mode": mode,
+                            "sha256": sha256, "size": size}),
+                Operation::Delete { domain, path } => {
+                    json!({"op": "delete", "domain": domain, "path": path})
+                }
+            })
+            .collect();
+        ChangeApprovalRequest {
+            change: rec.id,
+            proposer: proposer(p),
+            session: p.session,
+            base_generation: p.base_generation,
+            title: p.title.clone(),
+            digest: p.digest.as_str().to_owned(),
+            reason_codes: judged.reasons.iter().map(|r| r.code.clone()).collect(),
+            tainted: judged.tainted,
+            details: json!({
+                "proposer": p.proposer,
+                "base_generation": p.base_generation,
+                "title": p.title,
+                "rationale": p.rationale,
+                "classification": p.classification,
+                "operations": operations,
+                "files": preview.files,
+                "effects": preview.effects,
+                "warnings": rec.validation["findings"],
+                "why": judged.reasons,
+                "taint_sources": judged.taint_sources,
+            }),
+        }
+    }
+
+    /// Where `change`'s item `approval` stands.
+    fn grant(&self, change: ChangeId, approval: ApprovalId) -> Grant {
+        let Some(item) = self.broker.get(approval) else {
+            // Gone (retention): never approved here.
+            return Grant::Gone("missing");
+        };
+        if item.kind != "change" || item.change != Some(change) {
+            return Grant::Foreign;
+        }
+        match item.state {
+            ItemState::Pending => Grant::Pending,
+            ItemState::Approved if item.consumed_at.is_none() => Grant::Granted {
+                digest: item.digest,
+            },
+            ItemState::Approved => Grant::Gone("consumed"),
+            state => Grant::Gone(state.as_str()),
+        }
+    }
+
+    /// Follow the broker (F04 §4.2 step 10): a change awaiting approval
+    /// becomes `approved` when its item is approved; one awaiting or
+    /// approved becomes `rejected` when its item is refused, expired,
+    /// cancelled (a closed session cancels approved items not yet used,
+    /// F04 §5.2) or gone. A `proposed` or `validated` record is what an
+    /// interrupted `submit` left (it holds the write lock throughout, so
+    /// nothing else is seen here): it is rejected (`submit_interrupted`)
+    /// and an item it made cancelled (`change_rejected`). Idempotent; run
+    /// at start and after every decision and closed session. Returns the
+    /// changes moved.
+    ///
+    /// # Errors
+    /// A record could not be stored or audited, or an item cancelled.
+    pub async fn sync(&self, now: DateTime<Utc>) -> Result<Vec<ChangeId>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let open: Vec<ChangeRecord> = self
+            .book
+            .records()
+            .values()
+            .filter(|r| r.state.pending())
+            .cloned()
+            .collect();
+        let mut moved = Vec::new();
+        for mut rec in open {
+            let id = rec.id;
+            if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
+                self.broker
+                    .cancel_change(id, "change_rejected", now)
+                    .await
+                    .map_err(ChangeError::Unavailable)?;
+                rec.result = Some(json!({"code": "submit_interrupted"}));
+                self.end(rec, ChangeState::Rejected, None, now).await?;
+                moved.push(id);
+                continue;
+            }
+            // Allowed by T02: no item to follow.
+            let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
+                continue;
+            };
+            let state = match self.grant(id, approval) {
+                Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
+                    self.advance(rec, ChangeState::Approved, now)?;
+                    moved.push(id);
+                    continue;
+                }
+                Grant::Pending | Grant::Granted { .. } => continue,
+                Grant::Gone(state) => state,
+                Grant::Foreign => "foreign",
+            };
+            rec.result = Some(not_granted(approval, state));
+            self.end(rec, ChangeState::Rejected, None, now).await?;
+            moved.push(id);
+        }
+        Ok(moved)
+    }
+
+    /// `POST /v2/changes/{id}/withdraw` (T08 §4.11): by the proposing
+    /// session or an operator, while the change is pending; its live item
+    /// is cancelled (`change_withdrawn`). `change.withdrawn` names who.
+    ///
+    /// # Errors
+    /// Not found, finished or being applied, not the proposer's, or not
+    /// stored or audited.
+    pub async fn withdraw(
+        &self,
+        id: ChangeId,
+        by: Caller,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        let _w = self.writes.lock().await;
+        let rec = self.get(id).ok_or(ChangeError::NotFound(id))?;
+        if let Caller::Harness(session) = by
+            && (rec.proposal.proposer != Submitter::Harness
+                || rec.proposal.session != Some(session))
+        {
+            return Err(ChangeError::Forbidden);
+        }
+        if !rec.state.pending() {
+            return Err(ChangeError::Finished(rec.state.as_str()));
+        }
+        self.broker
+            .cancel_change(id, "change_withdrawn", now)
+            .await
+            .map_err(ChangeError::Unavailable)?;
+        self.end(rec, ChangeState::Withdrawn, Some(by), now).await
+    }
+
+    /// The current generation is `current`: every pending change on
+    /// another base is `superseded` and its live item cancelled
+    /// (`change_superseded`, T08 §4.6). Run after every activation.
+    ///
+    /// # Errors
+    /// A record could not be stored or audited, or an item cancelled.
+    pub async fn supersede(
+        &self,
+        current: GenerationId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ChangeId>, ChangeError> {
+        let _w = self.writes.lock().await;
+        self.supersede_locked(current, now).await
+    }
+
+    async fn supersede_locked(
+        &self,
+        current: GenerationId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ChangeId>, ChangeError> {
+        let stale: Vec<ChangeRecord> = self
+            .book
+            .records()
+            .values()
+            .filter(|r| r.state.pending() && r.proposal.base_generation != current)
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for mut rec in stale {
+            self.broker
+                .cancel_change(rec.id, "change_superseded", now)
+                .await
+                .map_err(ChangeError::Unavailable)?;
+            rec.result = Some(json!({"code": "generation_conflict", "current": current}));
+            out.push(self.end(rec, ChangeState::Superseded, None, now).await?.id);
+        }
+        Ok(out)
+    }
+
+    /// `POST /v2/changes/{id}/apply` (T08 §4.8 step 1, then T08-8).
+    ///
+    /// The content is rehashed from the stored record
+    /// (`Proposal::content_digest`). It must equal the sealed digest, the
+    /// caller's `expected_digest`, and, for a change a person approved, the
+    /// digest of its own approved, unused item: approval binds the
+    /// content, not the id. An item no longer granted (a closed session
+    /// cancelled it) rejects the change here. Only then is the change
+    /// `applying` and handed to T08-8 as an [`ApprovedChange`].
+    ///
+    /// Once the new generation is active the change is applied, and this
+    /// returns it whatever follows: `change.applied` (naming the approval,
+    /// the generation and who applied it), then the approval consumed,
+    /// then the record stored, then older changes superseded. A step that
+    /// fails there is logged, not returned. T08-9 will verify the
+    /// generation between `verifying` and `applied`; until then
+    /// `verifying` passes at once.
+    ///
+    /// # Errors
+    /// See [`ChangeError`]; T08-8's failures as [`ChangeError::Apply`].
+    pub async fn apply(
+        &self,
+        id: ChangeId,
+        expected_digest: &str,
+        by: Caller,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        let approved = {
+            let _w = self.writes.lock().await;
+            let rec = self.get(id).ok_or(ChangeError::NotFound(id))?;
+            match rec.state {
+                ChangeState::Approved => {}
+                s if s.terminal() => return Err(ChangeError::Finished(s.as_str())),
+                s => return Err(ChangeError::ApprovalRequired(s.as_str())),
+            }
+            let content = rec.proposal.content_digest();
+            if content != rec.proposal.digest || content.as_str() != expected_digest {
+                return Err(ChangeError::DigestMismatch);
+            }
+            let decision = rec
+                .decision
+                .as_ref()
+                .ok_or(ChangeError::ApprovalRequired("approved without a decision"))?;
+            let approval = match (decision.effect, decision.approval) {
+                (Effect::Allow, None) => None,
+                (Effect::Ask, Some(approval)) => match self.grant(id, approval) {
+                    Grant::Granted { digest } if digest == content.as_str() => Some(approval),
+                    Grant::Granted { .. } => return Err(ChangeError::DigestMismatch),
+                    Grant::Gone(state) => {
+                        let mut rec = rec;
+                        rec.result = Some(not_granted(approval, state));
+                        let rec = self.end(rec, ChangeState::Rejected, None, now).await?;
+                        return Err(ChangeError::Finished(rec.state.as_str()));
+                    }
+                    Grant::Pending | Grant::Foreign => {
+                        return Err(ChangeError::ApprovalRequired(
+                            "approved, not by its own item",
+                        ));
+                    }
+                },
+                _ => return Err(ChangeError::ApprovalRequired("not approved by T02")),
+            };
+            let rec = self.advance(rec, ChangeState::Applying, now)?;
+            ApprovedChange {
+                change: id,
+                digest: content,
+                tainted: rec.tainted,
+                approval,
+                by,
+                proposal: rec.proposal,
+            }
+        };
+        let outcome = self.applier.apply(&approved, now).await;
+        let _w = self.writes.lock().await;
+        // Re-read: nothing else moves an `applying` change, but the record
+        // in memory is the one to advance.
+        let rec = self.get(id).ok_or(ChangeError::NotFound(id))?;
+        match outcome {
+            Ok(done) => Ok(self.activated(rec, &approved, &done, now).await),
+            Err(failure) => Err(self.failed(rec, failure, now).await),
+        }
+    }
+
+    /// The generation `done` is active: the change is applied, whatever
+    /// fails from here (#269 minor 2). The record of it comes first and
+    /// names the approval, so the approval's use is on record before it is
+    /// marked (F04 §5.2). A record that cannot be stored stays `applying`
+    /// on disk, for part 2's recovery at start (T08-8 `recover` reports
+    /// the activation); memory has the truth meanwhile.
+    async fn activated(
+        &self,
+        rec: ChangeRecord,
+        approved: &ApprovedChange,
+        done: &Activated,
+        now: DateTime<Utc>,
+    ) -> ChangeRecord {
+        let id = rec.id;
+        let from = rec.state;
+        let mut rec = rec;
+        rec.result = Some(json!({"generation": done.generation, "previous": done.previous}));
+        let rec = match Self::moved(rec.clone(), ChangeState::Verifying, now)
+            .and_then(|r| Self::moved(r, ChangeState::Applied, now))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(change = %id, error = %e, "an activated change is not applying");
+                return rec;
+            }
+        };
+        let entry = final_entry(&rec, from, Some(approved.by), Some(done.generation));
+        if let Err(e) = self.audit.record(entry).await {
+            tracing::error!(change = %id, error = %e, "change.applied could not be recorded");
+        }
+        if let Some(approval) = approved.approval
+            && let Err(e) = self.broker.consume_at(approval, now).await
+        {
+            tracing::warn!(%approval, error = %e, "a used change approval could not be marked consumed");
+        }
+        if let Err(e) = self.book.store(rec.clone()) {
+            tracing::error!(change = %id, error = %e, "an applied change is stored as applying");
+            self.book.records().insert(id, rec.clone());
+        }
+        if let Err(e) = self.supersede_locked(done.generation, now).await {
+            tracing::warn!(change = %id, error = %e, "older changes are not all superseded yet");
+        }
+        rec
+    }
+
+    /// T08-8 refused or failed: nothing it made is active. One that
+    /// changed nothing (`drift_pending`, an internal error) leaves the
+    /// change `approved` to retry, its item unused; `generation_conflict`
+    /// supersedes it (its item cancelled, `change_superseded`) and
+    /// `package_failed` rolls it back. A rollback used the approval (the
+    /// packages ran and were undone): the item is marked consumed once
+    /// `change.rejected` (`rolled_back`) names it, as after an activation,
+    /// not left approved and unused until its session closes (#269
+    /// re-review minor 1). The state first: a failure to cancel or mark
+    /// the item must not leave the change `applying` (a live item of a
+    /// finished change is inert). A final state that cannot be recorded is
+    /// not taken: the change goes back to `approved`, its item unused,
+    /// where an apply meets the same failure (and an activation supersedes
+    /// it).
+    async fn failed(
+        &self,
+        mut rec: ChangeRecord,
+        failure: ApplyFailure,
+        now: DateTime<Utc>,
+    ) -> ChangeError {
+        let id = rec.id;
+        let next = match failure.code.as_str() {
+            "generation_conflict" => ChangeState::Superseded,
+            "package_failed" => ChangeState::RolledBack,
+            _ => ChangeState::Approved,
+        };
+        let back = rec.clone();
+        let ended = if next == ChangeState::Approved {
+            Err(None)
+        } else {
+            rec.result = Some(json!({"code": failure.code, "message": failure.message}));
+            self.end(rec, next, None, now).await.map_err(Some)
+        };
+        match ended {
+            Ok(_) if next == ChangeState::Superseded => {
+                if let Err(e) = self
+                    .broker
+                    .cancel_change(id, "change_superseded", now)
+                    .await
+                {
+                    tracing::warn!(change = %id, error = %e, "a superseded change's item could not be cancelled");
+                }
+            }
+            Ok(rec) => {
+                if let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval)
+                    && let Err(e) = self.broker.consume_at(approval, now).await
+                {
+                    tracing::warn!(change = %id, %approval, error = %e, "a rolled-back change's approval could not be marked consumed");
+                }
+            }
+            Err(why) => {
+                if let Some(e) = why {
+                    tracing::error!(change = %id, error = %e, "a failed apply could not be recorded as {}", next.as_str());
+                }
+                if let Err(e) = self.advance(back, ChangeState::Approved, now) {
+                    tracing::error!(change = %id, error = %e, "a failed apply stays applying");
+                }
+            }
+        }
+        ChangeError::Apply {
+            code: failure.code,
+            message: failure.message,
+        }
+    }
+
+    /// The objects staged by changes that still count (pending, being
+    /// applied, or finished less than [`KEEP_FINISHED`] ago): T08-15's
+    /// `prune` keeps them (T08 §4.4).
+    #[must_use]
+    pub fn live_objects(&self, now: DateTime<Utc>) -> BTreeSet<Digest> {
+        self.book
+            .records()
+            .values()
+            .filter(|r| r.live_at(now))
+            .flat_map(|r| r.proposal.operations.iter())
+            .filter_map(|op| match op {
+                Operation::Put { sha256, .. } => Some(sha256.clone()),
+                Operation::Delete { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Remove the records of changes finished more than [`KEEP_FINISHED`]
+    /// ago (T08 §4.6). A directory that still holds an apply journal is
+    /// kept: the next start's recovery needs it.
+    ///
+    /// # Errors
+    /// A record could not be removed.
+    pub async fn retain(&self, now: DateTime<Utc>) -> Result<Vec<ChangeId>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let old: Vec<ChangeId> = self
+            .book
+            .records()
+            .values()
+            .filter(|r| !r.live_at(now))
+            .map(|r| r.id)
+            .collect();
+        let mut gone = Vec::new();
+        for id in old {
+            let dir = self.book.dir.join(id.to_string());
+            if dir.join(andromeda_harness::apply::JOURNAL).exists() {
+                continue;
+            }
+            fs::remove_file(dir.join(RECORD)).map_err(unavailable)?;
+            let _ = fs::remove_dir(&dir);
+            self.book.records().remove(&id);
+            gone.push(id);
+        }
+        if !gone.is_empty() {
+            crate::approvals::sync_dir(&self.book.dir).map_err(unavailable)?;
+        }
+        Ok(gone)
+    }
+}
