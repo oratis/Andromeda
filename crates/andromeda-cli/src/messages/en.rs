@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{ApprovalsMsg, Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -270,6 +270,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Approvals(message) => approvals(message),
     }
 }
 
@@ -588,5 +589,124 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!(" (since {since})"),
         (None, Some(by)) => format!(" (by {by})"),
         (None, None) => String::new(),
+    }
+}
+
+fn seq_text(seq: Option<u64>) -> String {
+    seq.map(|seq| format!(" Audit seq {seq}."))
+        .unwrap_or_default()
+}
+
+// One arm per message.
+#[allow(clippy::too_many_lines)]
+fn approvals(message: &ApprovalsMsg) -> String {
+    match message {
+        ApprovalsMsg::BadId => {
+            "An approval ID, or at least its first 8 characters, is expected.".to_owned()
+        }
+        ApprovalsMsg::NoSuchItem => {
+            "No approval among the 200 newest starts with that ID.".to_owned()
+        }
+        ApprovalsMsg::Ambiguous { count } => {
+            format!("That ID starts {count} approvals; give more of it.")
+        }
+        ApprovalsMsg::NoneListed { state } => format!("No approvals ({state})."),
+        ApprovalsMsg::ListHeader => "ID\tKIND\tRISK\tTAINT\tLEFT\tSESSION\tSUMMARY".to_owned(),
+        ApprovalsMsg::Yes => "yes".to_owned(),
+        ApprovalsMsg::No => "no".to_owned(),
+        ApprovalsMsg::ListFooter { pending } => {
+            format!("{pending} pending. Details: andromeda approvals show <ID>")
+        }
+        ApprovalsMsg::WatchHeader { at } => format!("— updated {at} —"),
+        ApprovalsMsg::Title { id, state, left } => match left {
+            Some(left) => format!("Approval {id} · state {state} · {left} left"),
+            None => format!("Approval {id} · state {state}"),
+        },
+        ApprovalsMsg::Facts {
+            kind,
+            risk,
+            session,
+            origin,
+            generation,
+        } => {
+            let mut text = format!("kind {kind} · risk {risk}");
+            if let Some(session) = session {
+                let _ = write!(text, " · session {session}");
+                if let Some(origin) = origin {
+                    let _ = write!(text, " ({origin})");
+                }
+            }
+            if let Some(generation) = generation {
+                let _ = write!(text, " · generation {generation}");
+            }
+            text
+        }
+        ApprovalsMsg::Tainted { sources } => {
+            let mut text = "TAINTED: this session read untrusted content".to_owned();
+            if !sources.is_empty() {
+                let _ = write!(text, " — {}", sources.join("; "));
+            }
+            text
+        }
+        ApprovalsMsg::Untrusted { text } => format!("The harness says (untrusted): {text}"),
+        ApprovalsMsg::OperationsTitle => "Files the change touches:".to_owned(),
+        ApprovalsMsg::ActionsTitle => "Actions the kernel resolved:".to_owned(),
+        ApprovalsMsg::Reasons { reasons } => format!("Why it asks: {}", reasons.join("; ")),
+        ApprovalsMsg::Scopes { scopes } => format!("Scopes offered: {}", scopes.join(" | ")),
+        ApprovalsMsg::Digest { short } => format!("Digest: sha256 {short}"),
+        ApprovalsMsg::AskStats {
+            asked,
+            denied,
+            minutes,
+        } => format!(
+            "This session was asked {asked} times in the last {minutes} minutes, {denied} denied."
+        ),
+        ApprovalsMsg::NotPending { state } => {
+            format!("This approval is no longer pending (it is {state}); nothing was sent.")
+        }
+        ApprovalsMsg::NotThisDigest => {
+            "The digest given is not this approval's; nothing was sent.".to_owned()
+        }
+        ApprovalsMsg::DigestDiffers => "The approval's digest does not match its actions as \
+                                        this CLI computes them; nothing was sent. Report this."
+            .to_owned(),
+        ApprovalsMsg::CannotVerify => "This CLI cannot check a change's digest yet, so it does \
+                                       not approve changes; approve it in the console. Denying \
+                                       works here."
+            .to_owned(),
+        ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
+        ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
+        ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
+                                   another digest for it); look at it again."
+            .to_owned(),
+        ApprovalsMsg::AgentSurface { evidence } => format!(
+            "andromedad refused: this terminal belongs to the agent's desktop ({evidence}). \
+             Decide from an operator's own terminal."
+        ),
+        ApprovalsMsg::NeedsDigest => "Without a terminal, approve and deny need the whole ID \
+                                      and --digest (`andromeda approvals show --json <ID>` shows \
+                                      both); --yes does not stand in for them."
+            .to_owned(),
+        ApprovalsMsg::HarnessContext => "approve does not run where ANDROMEDA_SESSION is set: \
+                                         that is the harness's context, and andromedad refuses it \
+                                         too. Approve from an operator's terminal."
+            .to_owned(),
+        ApprovalsMsg::ScopeNotOffered { offered } => {
+            format!(
+                "That scope is not offered; this approval offers: {}.",
+                offered.join(", ")
+            )
+        }
+        ApprovalsMsg::CodePrompt { code, tainted } => format!(
+            "{}Type {code} to approve, or press Enter to cancel: ",
+            if *tainted {
+                "This session read untrusted content. "
+            } else {
+                ""
+            }
+        ),
+        ApprovalsMsg::Cancelled => "Nothing was decided.".to_owned(),
+        ApprovalsMsg::ReasonTooLong => "The reason is longer than 500 characters.".to_owned(),
+        ApprovalsMsg::DenyPrompt => "Press Enter to deny, or Ctrl-D to cancel: ".to_owned(),
     }
 }

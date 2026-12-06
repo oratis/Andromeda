@@ -272,6 +272,94 @@ pub(crate) enum Msg {
     Keys(KeysMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
     Ops(OpsMsg),
+    /// `andromeda approvals` (T10 §4.6.3).
+    Approvals(ApprovalsMsg),
+}
+
+/// The lines of `andromeda approvals` (T10 §4.6.3, F04). Every text that
+/// came from the daemon or the harness is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalsMsg {
+    BadId,
+    NoSuchItem,
+    Ambiguous {
+        count: usize,
+    },
+    NoneListed {
+        state: String,
+    },
+    ListHeader,
+    Yes,
+    No,
+    ListFooter {
+        pending: u64,
+    },
+    WatchHeader {
+        at: String,
+    },
+    Title {
+        id: String,
+        state: String,
+        left: Option<String>,
+    },
+    Facts {
+        kind: String,
+        risk: String,
+        session: Option<String>,
+        origin: Option<String>,
+        generation: Option<u64>,
+    },
+    Tainted {
+        sources: Vec<String>,
+    },
+    Untrusted {
+        text: String,
+    },
+    OperationsTitle,
+    ActionsTitle,
+    Reasons {
+        reasons: Vec<String>,
+    },
+    Scopes {
+        scopes: Vec<String>,
+    },
+    Digest {
+        short: String,
+    },
+    AskStats {
+        asked: u64,
+        denied: u64,
+        minutes: u64,
+    },
+    NotPending {
+        state: String,
+    },
+    NotThisDigest,
+    DigestDiffers,
+    CannotVerify,
+    Approved {
+        scope: String,
+        seq: Option<u64>,
+    },
+    Denied {
+        seq: Option<u64>,
+    },
+    Replaced,
+    AgentSurface {
+        evidence: String,
+    },
+    NeedsDigest,
+    HarnessContext,
+    ScopeNotOffered {
+        offered: Vec<String>,
+    },
+    CodePrompt {
+        code: String,
+        tainted: bool,
+    },
+    Cancelled,
+    ReasonTooLong,
+    DenyPrompt,
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -509,6 +597,42 @@ mod tests {
                 OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
                 OpsMsg::BadService => "Ops::BadService",
             },
+            Msg::Approvals(approvals) => match approvals {
+                ApprovalsMsg::BadId => "Approvals::BadId",
+                ApprovalsMsg::NoSuchItem => "Approvals::NoSuchItem",
+                ApprovalsMsg::Ambiguous { .. } => "Approvals::Ambiguous",
+                ApprovalsMsg::NoneListed { .. } => "Approvals::NoneListed",
+                ApprovalsMsg::ListHeader => "Approvals::ListHeader",
+                ApprovalsMsg::Yes => "Approvals::Yes",
+                ApprovalsMsg::No => "Approvals::No",
+                ApprovalsMsg::ListFooter { .. } => "Approvals::ListFooter",
+                ApprovalsMsg::WatchHeader { .. } => "Approvals::WatchHeader",
+                ApprovalsMsg::Title { .. } => "Approvals::Title",
+                ApprovalsMsg::Facts { .. } => "Approvals::Facts",
+                ApprovalsMsg::Tainted { .. } => "Approvals::Tainted",
+                ApprovalsMsg::Untrusted { .. } => "Approvals::Untrusted",
+                ApprovalsMsg::OperationsTitle => "Approvals::OperationsTitle",
+                ApprovalsMsg::ActionsTitle => "Approvals::ActionsTitle",
+                ApprovalsMsg::Reasons { .. } => "Approvals::Reasons",
+                ApprovalsMsg::Scopes { .. } => "Approvals::Scopes",
+                ApprovalsMsg::Digest { .. } => "Approvals::Digest",
+                ApprovalsMsg::AskStats { .. } => "Approvals::AskStats",
+                ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
+                ApprovalsMsg::NotThisDigest => "Approvals::NotThisDigest",
+                ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
+                ApprovalsMsg::CannotVerify => "Approvals::CannotVerify",
+                ApprovalsMsg::Approved { .. } => "Approvals::Approved",
+                ApprovalsMsg::Denied { .. } => "Approvals::Denied",
+                ApprovalsMsg::Replaced => "Approvals::Replaced",
+                ApprovalsMsg::AgentSurface { .. } => "Approvals::AgentSurface",
+                ApprovalsMsg::NeedsDigest => "Approvals::NeedsDigest",
+                ApprovalsMsg::HarnessContext => "Approvals::HarnessContext",
+                ApprovalsMsg::ScopeNotOffered { .. } => "Approvals::ScopeNotOffered",
+                ApprovalsMsg::CodePrompt { .. } => "Approvals::CodePrompt",
+                ApprovalsMsg::Cancelled => "Approvals::Cancelled",
+                ApprovalsMsg::ReasonTooLong => "Approvals::ReasonTooLong",
+                ApprovalsMsg::DenyPrompt => "Approvals::DenyPrompt",
+            },
         }
     }
 
@@ -554,7 +678,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 80] = [
+    const VARIANTS: [&str; 114] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -635,6 +759,40 @@ mod tests {
         "Ops::StillStopped",
         "Ops::ResumeIncomplete",
         "Ops::BadService",
+        "Approvals::BadId",
+        "Approvals::NoSuchItem",
+        "Approvals::Ambiguous",
+        "Approvals::NoneListed",
+        "Approvals::ListHeader",
+        "Approvals::Yes",
+        "Approvals::No",
+        "Approvals::ListFooter",
+        "Approvals::WatchHeader",
+        "Approvals::Title",
+        "Approvals::Facts",
+        "Approvals::Tainted",
+        "Approvals::Untrusted",
+        "Approvals::OperationsTitle",
+        "Approvals::ActionsTitle",
+        "Approvals::Reasons",
+        "Approvals::Scopes",
+        "Approvals::Digest",
+        "Approvals::AskStats",
+        "Approvals::NotPending",
+        "Approvals::NotThisDigest",
+        "Approvals::DigestDiffers",
+        "Approvals::CannotVerify",
+        "Approvals::Approved",
+        "Approvals::Denied",
+        "Approvals::Replaced",
+        "Approvals::AgentSurface",
+        "Approvals::NeedsDigest",
+        "Approvals::HarnessContext",
+        "Approvals::ScopeNotOffered",
+        "Approvals::CodePrompt",
+        "Approvals::Cancelled",
+        "Approvals::ReasonTooLong",
+        "Approvals::DenyPrompt",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -868,6 +1026,111 @@ mod tests {
             ]
             .into_iter()
             .map(Msg::Ops),
+        );
+        samples.extend(
+            [
+                ApprovalsMsg::BadId,
+                ApprovalsMsg::NoSuchItem,
+                ApprovalsMsg::Ambiguous { count: 2 },
+                ApprovalsMsg::NoneListed {
+                    state: "pending".into(),
+                },
+                ApprovalsMsg::ListHeader,
+                ApprovalsMsg::Yes,
+                ApprovalsMsg::No,
+                ApprovalsMsg::ListFooter { pending: 2 },
+                ApprovalsMsg::ListFooter { pending: 0 },
+                ApprovalsMsg::WatchHeader {
+                    at: "15:13:30 UTC".into(),
+                },
+                ApprovalsMsg::Title {
+                    id: "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11".into(),
+                    state: "pending".into(),
+                    left: Some("08:41".into()),
+                },
+                ApprovalsMsg::Title {
+                    id: "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11".into(),
+                    state: "approved".into(),
+                    left: None,
+                },
+                ApprovalsMsg::Facts {
+                    kind: "call".into(),
+                    risk: "L3".into(),
+                    session: Some("7979a783".into()),
+                    origin: Some("interactive".into()),
+                    generation: Some(17),
+                },
+                ApprovalsMsg::Facts {
+                    kind: "change".into(),
+                    risk: "L2".into(),
+                    session: None,
+                    origin: None,
+                    generation: None,
+                },
+                ApprovalsMsg::Tainted {
+                    sources: vec!["web https://example.com/post (15:01:12Z)".into()],
+                },
+                ApprovalsMsg::Tainted { sources: vec![] },
+                ApprovalsMsg::Untrusted {
+                    text: "git push origin main".into(),
+                },
+                ApprovalsMsg::OperationsTitle,
+                ApprovalsMsg::ActionsTitle,
+                ApprovalsMsg::Reasons {
+                    reasons: vec![
+                        "needs_confirmation: github.com:443 is not on the allowlist".into(),
+                    ],
+                },
+                ApprovalsMsg::Scopes {
+                    scopes: vec!["once".into(), "session".into()],
+                },
+                ApprovalsMsg::Digest {
+                    short: "9f2c41d7a0e35b1c…b7e1".into(),
+                },
+                ApprovalsMsg::AskStats {
+                    asked: 3,
+                    denied: 1,
+                    minutes: 60,
+                },
+                ApprovalsMsg::NotPending {
+                    state: "expired".into(),
+                },
+                ApprovalsMsg::NotThisDigest,
+                ApprovalsMsg::DigestDiffers,
+                ApprovalsMsg::CannotVerify,
+                ApprovalsMsg::Approved {
+                    scope: "once".into(),
+                    seq: Some(48231),
+                },
+                ApprovalsMsg::Approved {
+                    scope: "session".into(),
+                    seq: None,
+                },
+                ApprovalsMsg::Denied { seq: Some(48232) },
+                ApprovalsMsg::Denied { seq: None },
+                ApprovalsMsg::Replaced,
+                ApprovalsMsg::AgentSurface {
+                    evidence: "controlling tty /dev/pts/3 owned by agent".into(),
+                },
+                ApprovalsMsg::NeedsDigest,
+                ApprovalsMsg::HarnessContext,
+                ApprovalsMsg::ScopeNotOffered {
+                    offered: vec!["once".into()],
+                },
+                ApprovalsMsg::CodePrompt {
+                    code: "K7Q2".into(),
+                    tainted: true,
+                },
+                ApprovalsMsg::CodePrompt {
+                    code: "K7Q2".into(),
+                    tainted: false,
+                },
+                ApprovalsMsg::Cancelled,
+                ApprovalsMsg::ReasonTooLong,
+                ApprovalsMsg::DenyPrompt,
+            ]
+            .into_iter()
+            .map(Msg::Approvals),
         );
         samples
     }
@@ -1247,8 +1510,7 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 5] = [
-        ("approvals", "T10-12"),
+    const PLANNED: [(&str, &str); 4] = [
         ("doctor", "T10-6"),
         ("rescue", "T10-17"),
         ("setup", "T10-5"),

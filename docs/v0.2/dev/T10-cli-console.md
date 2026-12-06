@@ -386,6 +386,26 @@ harness 自述（不可信）  git push origin main
 已批准（once）。审计序号 48231。
 ```
 
+现状（T10-12，[`cmd/approvals.rs`](../../../crates/andromeda-cli/src/cmd/approvals.rs)）：
+
+- `list` 发 `GET /v2/approvals?state=…[&session=…]`，表格列为 ID 前 8 位、种类、风险（`l3_…` 写成 `L3`）、污点、剩余（待确认的按 `expires_at` 算，一小时内 `08:41`，以上 `23:58h`；其他状态写状态名）、
+  会话前 8 位、摘要（转义，截到 60 字符），末行是 `counts.pending`。`--session` 要完整 ID。`--watch` 先取一次，再以响应的 `rev` 做 `since_rev` 长轮询；`rev` 变了就带时间戳重印，
+  待确认数增加时向 stderr 响铃；没变化又立即返回时至少隔 1 秒再问；守护进程重启时按 1、2、5、10 秒重试。`--json` 原样输出（`--watch` 时每次变化一行）。
+- `show` 按 F04 §3.2 的次序：标题与剩余时间、种类与风险与会话（来源）与代际、**污点来源在前**、harness 自述标为不可信、内核解析出的动作（`execute` 写程序与参数，次行是 cwd、env、network、限时；
+  `network_request` 写主机与端口；其他种类写规范化 JSON）、原因、可选范围、摘要前 16 位与后 4 位、本会话最近一小时的询问与拒绝次数。变更事项列出 `details.operations`。所有守护进程文本都转义。
+- ID 可给完整 ID，或至少前 8 个字符（§4.4 第 6 条）：在最近 200 个事项（`state=all`）里唯一匹配才用，没有匹配退出 7，多个匹配退出 2。
+- 决定之前本地核对（F04 §3.2 第 5 条）：事项必须是 `pending`（否则退出 6）；给了 `--digest` 必须与事项的一致（退出 6）；调用事项按 F04 §5.3 从 `subject` 重算摘要
+  （`sha256("andromeda.approval.v2\n" + canonical_json(subject))`，与 `andromeda_policy::approval_digest` 对同一主题相同，有测试），不符即退出 1、不发送。
+  变更的摘要（T08 §4.5）本 CLI 还算不出，所以**不在这里批准变更**（退出 1，提示到 console 批准）；拒绝变更照常发送它显示的摘要。`--scope` 必须在事项的 `scopes` 里（退出 2）。
+- 交互式批准：打印与 `show` 相同的详情（`--json` 时写到 stderr），清掉已键入的输入后提示 4 位确认码（与 `resume` 同一个生成器与提示函数，F04 §6.2.3），带污点时前面加一句提醒；
+  输入别的（含提前键入的）即取消，退出 1。拒绝打印详情后要一次回车，输入结束（Ctrl-D）取消。没有终端时两者都必须给完整 ID 与 `--digest`（退出 2），`--yes` 不能代替。
+- 决定请求为 `{"decision","digest","scope"（仅批准）,"surface":"cli","note"}`，`--reason` 即 `note`（至多 500 字符，否则退出 2）。成功打印“已批准（once）。审计序号 N。”；
+  409 `revision_conflict` 说明事项已不是待确认（退出 6），`approval_digest_mismatch` 说明事项在显示后变了（退出 6），403 `agent_surface` 说明这是 agent 桌面的终端并附上证据（退出 4）。
+- 设置了 `ANDROMEDA_SESSION` 时 `approve` 不运行（退出 4，什么都不发）。
+- 测试：[`tests/approvals.rs`](../../../crates/andromeda-cli/tests/approvals.rs)，脚本化守护进程 + 伪终端：列表转义、`show` 的次序与短 ID、确认码批准与回传内容、输错与提前键入、
+  无终端的完整 ID 与摘要要求、五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）、变更只拒不批、两种拒绝的说明、`--watch` 的长轮询与响铃。
+- 尚未：`andromedad` 的 `/v2/approvals` 路由随 T04-10 第 2 部分（Track A，#273 之后）；在那之前对真守护进程得到 404（退出 7）。
+
 #### 4.6.4 `gen`、`harness`、`change`
 
 ```text
@@ -836,7 +856,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`doctor` T10-6、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `doctor` T10-6、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

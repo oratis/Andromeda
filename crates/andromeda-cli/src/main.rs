@@ -125,6 +125,11 @@ enum Command {
     },
     /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
     Resume,
+    /// What asks a person: list, show, approve or deny it (operator).
+    Approvals {
+        #[command(subcommand)]
+        command: cmd::approvals::ApprovalsCommand,
+    },
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
     Gate {
@@ -559,6 +564,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
+        Command::Approvals { command } => cmd::approvals::run(&context, &command),
         Command::Resume => cmd::control::resume(&context),
         Command::Task { command } => run_task(
             cli.connect,

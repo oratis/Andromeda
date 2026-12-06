@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{ApprovalsMsg, Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -235,6 +235,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Approvals(message) => approvals(message),
     }
 }
 
@@ -501,5 +502,108 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!("（自 {since} 起）"),
         (None, Some(by)) => format!("（由 {by} 发起）"),
         (None, None) => String::new(),
+    }
+}
+
+fn seq_text(seq: Option<u64>) -> String {
+    seq.map(|seq| format!("审计序号 {seq}。"))
+        .unwrap_or_default()
+}
+
+// 每条消息一个分支。
+#[allow(clippy::too_many_lines)]
+fn approvals(message: &ApprovalsMsg) -> String {
+    match message {
+        ApprovalsMsg::BadId => "需要待确认事项的 ID，或至少它的前 8 个字符。".to_owned(),
+        ApprovalsMsg::NoSuchItem => "最近 200 个待确认事项里没有以此开头的 ID。".to_owned(),
+        ApprovalsMsg::Ambiguous { count } => format!("有 {count} 个事项以此开头；请多给几位。"),
+        ApprovalsMsg::NoneListed { state } => format!("没有待确认事项（{state}）。"),
+        ApprovalsMsg::ListHeader => "ID\t种类\t风险\t污点\t剩余\t会话\t摘要".to_owned(),
+        ApprovalsMsg::Yes => "是".to_owned(),
+        ApprovalsMsg::No => "否".to_owned(),
+        ApprovalsMsg::ListFooter { pending } => {
+            format!("{pending} 项待确认。详情：andromeda approvals show <ID>")
+        }
+        ApprovalsMsg::WatchHeader { at } => format!("— 更新于 {at} —"),
+        ApprovalsMsg::Title { id, state, left } => match left {
+            Some(left) => format!("待确认事项 {id}  状态 {state} · 剩余 {left}"),
+            None => format!("待确认事项 {id}  状态 {state}"),
+        },
+        ApprovalsMsg::Facts {
+            kind,
+            risk,
+            session,
+            origin,
+            generation,
+        } => {
+            let mut text = format!("种类 {kind} · 风险 {risk}");
+            if let Some(session) = session {
+                let _ = write!(text, " · 会话 {session}");
+                if let Some(origin) = origin {
+                    let _ = write!(text, "（{origin}）");
+                }
+            }
+            if let Some(generation) = generation {
+                let _ = write!(text, " · 代际 {generation}");
+            }
+            text
+        }
+        ApprovalsMsg::Tainted { sources } => {
+            let mut text = "污点：该会话读入过不可信内容".to_owned();
+            if !sources.is_empty() {
+                let _ = write!(text, " —— {}", sources.join("；"));
+            }
+            text
+        }
+        ApprovalsMsg::Untrusted { text } => format!("harness 自述（不可信）  {text}"),
+        ApprovalsMsg::OperationsTitle => "变更涉及的文件：".to_owned(),
+        ApprovalsMsg::ActionsTitle => "内核解析出的动作：".to_owned(),
+        ApprovalsMsg::Reasons { reasons } => format!("需要确认的原因  {}", reasons.join("；")),
+        ApprovalsMsg::Scopes { scopes } => format!("可选范围        {}", scopes.join(" | ")),
+        ApprovalsMsg::Digest { short } => format!("摘要            sha256 {short}"),
+        ApprovalsMsg::AskStats {
+            asked,
+            denied,
+            minutes,
+        } => format!("本会话最近 {minutes} 分钟内被询问 {asked} 次，拒绝 {denied} 次。"),
+        ApprovalsMsg::NotPending { state } => {
+            format!("该事项已不是待确认状态（现在是 {state}）；没有发出任何决定。")
+        }
+        ApprovalsMsg::NotThisDigest => "给出的摘要不是该事项的；没有发出任何决定。".to_owned(),
+        ApprovalsMsg::DigestDiffers => {
+            "该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。".to_owned()
+        }
+        ApprovalsMsg::CannotVerify => {
+            "本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。"
+                .to_owned()
+        }
+        ApprovalsMsg::Approved { scope, seq } => format!("已批准（{scope}）。{}", seq_text(*seq)),
+        ApprovalsMsg::Denied { seq } => format!("已拒绝。{}", seq_text(*seq)),
+        ApprovalsMsg::Replaced => {
+            "该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。".to_owned()
+        }
+        ApprovalsMsg::AgentSurface { evidence } => format!(
+            "andromedad 拒绝了：这个终端属于 agent 的桌面（{evidence}）。请在操作员自己的终端里决定。"
+        ),
+        ApprovalsMsg::NeedsDigest => "没有终端时，approve 与 deny 必须给出完整 ID 与 --digest\
+                                      （`andromeda approvals show --json <ID>` 里都有）；--yes 不能代替。"
+            .to_owned(),
+        ApprovalsMsg::HarnessContext => "设置了 ANDROMEDA_SESSION 的环境里不运行 approve：那是 \
+                                         harness 的上下文，andromedad 同样会拒绝。请在操作员的终端里批准。"
+            .to_owned(),
+        ApprovalsMsg::ScopeNotOffered { offered } => {
+            format!("没有提供这个范围；该事项提供：{}。", offered.join("、"))
+        }
+        ApprovalsMsg::CodePrompt { code, tainted } => format!(
+            "{}输入确认码 {code} 批准，直接回车取消: ",
+            if *tainted {
+                "该会话读入过不可信内容。"
+            } else {
+                ""
+            }
+        ),
+        ApprovalsMsg::Cancelled => "没有做出任何决定。".to_owned(),
+        ApprovalsMsg::ReasonTooLong => "原因超过 500 个字符。".to_owned(),
+        ApprovalsMsg::DenyPrompt => "按回车拒绝，Ctrl-D 取消: ".to_owned(),
     }
 }
