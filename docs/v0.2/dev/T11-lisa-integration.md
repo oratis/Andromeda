@@ -219,6 +219,38 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 `lisa heartbeat run` 自带运行锁与“主动模式”开关（`src/heartbeat/runner.ts:79-101`），重复触发会被 LISA 自己跳过。
 通道（M2 起）：每个启用的通道一个被监督服务 `N serve --channels <name>`，`ANDROMEDA_LISA_SURFACE=channel`，会话来源 `channel{name}`，由 andromedad 在服务启动时创建并经 `ANDROMEDA_SESSION` 传入。
 
+现状（T11-12 的库部分，[`integrations/lisa/src/schedule.rs`](../../../integrations/lisa/src/schedule.rs)）：与 T11-3 一样只给出决定，不派生进程。
+- 接口：
+  - `schedule::Action::{Heartbeat{task}, Prompt{schedule, prompt}}`；
+  - `validate(动作)`、`argv`、`cwd`、`environment(paths, 模型变量, unset, &SessionId, 动作)`、`born(paths)`；
+  - `Action::origin()`（两种都是 `SessionOrigin::Heartbeat`）、`Action::surface()`（`heartbeat`、`prompt`）、`Action::taint_reference()`（`taint-untracked:<表面>`）、`TOKEN_LABEL = "heartbeat"`。
+- 会话来源由库固定为 `Heartbeat`，不交给调用方：
+  - heartbeat 令牌只能绑定 `Heartbeat` 来源的会话（#216）；
+  - 日程运行是自驱的，应当拿到 T02 §4.5 的自驱模板；
+  - T04 §4.7 的清单 `origin` 字段暂不生效。
+- `validate` 做与 `argv` 相同的检查，供加载清单的一方（T04-9、T08）在加载时就拒绝，而不是每次触发都跳过。
+- 何时触发、建会话并写初始污点、签发与吊销每次运行的令牌、经特权助手派生、墙钟上限、关闭会话、`state.json` 都归 T04-9；分工见共享笔记里与 Track A 商定的接口。
+- 环境与服务共用 §4.2.3 的固定变量（`launch::assemble`），另加 `ANDROMEDA_SESSION` 与 `ANDROMEDA_LISA_SURFACE`；没有 `LISA_WEB_TOKEN`、`LISA_PORT`（这些运行不提供 Web 服务），
+  模型变量设置它们即拒绝。禁止列表由服务的 `launch::NEVER` 去掉 `ANDROMEDA_SESSION`（单会话进程需要它，这里设置）得到，服务的列表一变，这里随之变。
+  会话参数是 `SessionId`，不是任意字符串。
+- 拒绝而跳过本次运行的情况：
+  - 心跳任务名为空、超过 128 个字符、以 `-` 开头或含控制字符；
+  - 日程名超出 1–64 个字符或含字母、数字、`-`、`_`、`.` 以外的字符（前缀要能装下它）；
+  - 提示为空或含 NUL；
+  - 提示连同前缀超过单个参数的上限 131071 字节（Linux 的 `MAX_ARG_STRLEN`，T11-1 测得）。
+- `born`：`soul/seed.json` 是普通文件才算已出生（符号链接不算）；读不到时返回错误，调度器按未出生处理并记日志。
+- 要知道的后果（#297 review）：
+  - **`--approval auto` 关掉了 LISA 自己的审批层**：LISA 的 `cli.ts` 里显式参数优先于 `LISA_APPROVAL=warden`，Warden 也只在 serve-web 下工作。
+    所以对日程提示，管控只剩 Andromeda 的 PreToolUse 闸门（§4.5）和自驱来源的授权模板（T02 §4.5），这也是来源要固定为 `Heartbeat` 的原因。
+  - **提示在命令行里可见**：除非 `/proc` 以 `hidepid` 挂载，其他 UID 能在 `/proc/<pid>/cmdline` 里看到提示原文。日程提示不应写入秘密。
+  - **E2BIG**：单个参数的检查是对的；但特权助手若把 `RLIMIT_STACK` 设得很小，派生仍可能以 E2BIG 失败，T04-9 应按跳过并记日志处理。
+- 测试（`schedule.rs`）：
+  - 命令行：两种命令行；提示的前缀使任何提示都不会被当成子命令或参数；
+  - 拒绝：各种拒绝，提示正好在单参数上限时接受、多一个字节即拒绝；`validate` 与 `argv` 的结论一致；
+  - 来源：两种运行都是 `Heartbeat`；
+  - 环境：与服务的固定变量一致且不含 Web 变量；服务禁止列表里的每一项在这里都被拒绝；模型变量改不了会话与表面；
+  - 出生判定：缺失、符号链接、普通文件。
+
 ### 4.4 `andromeda` 插件
 
 #### 4.4.1 布局（`$LISA_HOME/plugins/andromeda/`，真实目录）
