@@ -405,23 +405,28 @@ fn update_factory(
     // The overlay is carried over unchanged, and so is its review flag
     // (§4.9): content from a tainted session stays on the review list.
     let tainted = store.meta(manifest.generation)?.tainted;
+    let title = "factory layer update";
     // An overlay whose objects are corrupt cannot be written again (§4.12),
     // and one that cannot be built on the new layer or does not pass the
     // check is no better: in each case the overlay is dropped and the start
     // goes on, instead of failing (and leaving a generation) every time.
-    let first = match write_update(
-        store,
-        lock,
-        manifest.generation,
-        manifest.entries.clone(),
-        &Update {
-            digest: &digest,
-            conflicts: &conflicts,
-            title: "factory layer update".into(),
-            tainted,
-            now,
-        },
-    ) {
+    let written = match pending_update(store, manifest, &digest, title)? {
+        Some(pending) => Ok(pending),
+        None => write_update(
+            store,
+            lock,
+            manifest.generation,
+            manifest.entries.clone(),
+            &Update {
+                digest: &digest,
+                conflicts: &conflicts,
+                title: title.into(),
+                tainted,
+                now,
+            },
+        ),
+    };
+    let first = match written {
         Ok(first) => Ok(first),
         Err(ViewError::Store(err @ StoreError::Corrupt { .. })) => Err(err.to_string()),
         Err(err) => return Err(err),
@@ -487,6 +492,43 @@ fn update_factory(
             ))
         }
     }
+}
+
+/// The `factory_update` generation an earlier start wrote for this layer
+/// and never made current (it failed in between, e.g. an I/O error while
+/// the view was built): reused, so a start that keeps failing does not
+/// leave one more generation each time, which pruning would then count
+/// among the newest (#219 re-review). It has the current generation as
+/// parent, the same factory digest, the overlay unchanged, the same title
+/// and no verification. One that cannot be read is not reused.
+fn pending_update(
+    store: &GenerationStore,
+    manifest: &Manifest,
+    digest: &crate::store::Digest,
+    title: &str,
+) -> Result<Option<GenerationId>, ViewError> {
+    for generation in store.list()?.into_iter().rev() {
+        if generation <= manifest.generation {
+            break;
+        }
+        let Ok(meta) = store.meta(generation) else {
+            continue;
+        };
+        if meta.parent != Some(manifest.generation)
+            || !matches!(meta.source, Source::FactoryUpdate {})
+            || meta.verify.is_some()
+            || meta.title != title
+        {
+            continue;
+        }
+        if let Ok(pending) = store.manifest(generation)
+            && pending.factory_digest == *digest
+            && pending.entries == manifest.entries
+        {
+            return Ok(Some(generation));
+        }
+    }
+    Ok(None)
 }
 
 /// What a `factory_update` generation records besides its overlay.
