@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, Step, Who};
+use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -269,6 +269,7 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Ops(message) => ops(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -625,6 +626,108 @@ fn keys(message: &KeysMsg) -> String {
             "{failed} of {total} {} did not pass.",
             if *total == 1 { "provider" } else { "providers" }
         ),
+    }
+}
+
+fn ops(message: &OpsMsg) -> String {
+    match message {
+        OpsMsg::ServicesHeader => "NAME\tACCOUNT\tSTATE\tPID\tUPTIME\tRESTARTS\tMEMORY".to_owned(),
+        OpsMsg::ServicesFooter { count, components } => format!(
+            "{count} supervised {}. Internal components: {components}",
+            if *count == 1 { "process" } else { "processes" }
+        ),
+        OpsMsg::Restarting { service, state } => format!("restarting {service} ({state})"),
+        OpsMsg::StopOn { since, by } => {
+            let mut text = "Emergency stop is on".to_owned();
+            match (since, by) {
+                (Some(since), Some(by)) => {
+                    let _ = write!(text, " (since {since}, by {by})");
+                }
+                (Some(since), None) => {
+                    let _ = write!(text, " (since {since})");
+                }
+                (None, Some(by)) => {
+                    let _ = write!(text, " (by {by})");
+                }
+                (None, None) => {}
+            }
+            text.push_str(
+                ". Processes running as agent were ended, lisa and the services were stopped, \
+                 and the model gateway refuses every request.",
+            );
+            text
+        }
+        OpsMsg::StopEffects => {
+            "Pending approvals can only be denied while stopped. To resume: `andromeda resume`"
+                .to_owned()
+        }
+        OpsMsg::ReasonDropped { too_long: true } => "the reason is longer than 256 characters \
+                                                     and was not recorded; the stop went \
+                                                     through without it"
+            .to_owned(),
+        OpsMsg::ReasonDropped { too_long: false } => {
+            "andromedad did not take the reason; the stop went through without it".to_owned()
+        }
+        OpsMsg::NotStopped => "Andromeda is not in emergency stop; nothing to resume.".to_owned(),
+        OpsMsg::ResumePrompt { code } => {
+            format!("Type {code} to lift the emergency stop, or press Enter to cancel: ")
+        }
+        OpsMsg::ResumeCancelled => "Not resumed; the emergency stop stays on.".to_owned(),
+        OpsMsg::ResumeNeedsYes => "resuming asks for a confirmation code on a terminal; \
+                                   without one, run `andromeda resume --yes`"
+            .to_owned(),
+        OpsMsg::Resumed => "Emergency stop lifted: lisa and the services start again.".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "The emergency stop is in effect{}, but not every step finished",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, ": {detail}");
+                }
+            } else {
+                let _ = write!(text, ": {}", failures.join("; "));
+            }
+            text.push_str(". Check with `andromeda doctor`; `andromeda stop` can be run again.");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("The emergency stop is NOT in effect: {detail}"),
+            None => "andromedad answered, but says the emergency stop is NOT in effect.".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!(
+                "Still in emergency stop{}",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if let Some(detail) = detail {
+                let _ = write!(text, ": {detail}");
+            }
+            text.push('.');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => format!(
+            "The emergency stop is lifted, but not every step finished: {detail}. Check with \
+             `andromeda services list`."
+        ),
+        OpsMsg::BadService => {
+            "That is not a service name; see `andromeda services list`.".to_owned()
+        }
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!(" (since {since}, by {by})"),
+        (Some(since), None) => format!(" (since {since})"),
+        (None, Some(by)) => format!(" (by {by})"),
+        (None, None) => String::new(),
     }
 }
 

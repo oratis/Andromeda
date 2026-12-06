@@ -202,15 +202,8 @@ fn self_authorize(
             json!({"argv": argv}),
         ),
     };
-    let summary: String = format!("{prefix}{tool}: {text}")
+    let summary: String = crate::output::flatten(&format!("{prefix}{tool}: {text}"))
         .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
         .take(200)
         .collect();
     let request = CallRequest {
@@ -279,7 +272,9 @@ fn run(client: &Client, session: SessionId, call: CallId, action: &Value) -> ! {
                             .get(key)
                             .and_then(Value::as_str)
                             .map(|text| {
-                                text.chars().filter(|c| !c.is_control()).collect::<String>()
+                                text.chars()
+                                    .filter(|c| crate::output::shown_plainly(*c))
+                                    .collect::<String>()
                             })
                             .unwrap_or_default()
                     };
@@ -314,7 +309,10 @@ fn exec_refused(error: &crate::client::ClientError) -> String {
     match error {
         crate::client::ClientError::Http(failure) => {
             let clean = |text: &str| -> String {
-                text.chars().filter(|c| !c.is_control()).take(300).collect()
+                text.chars()
+                    .filter(|c| crate::output::shown_plainly(*c))
+                    .take(300)
+                    .collect()
             };
             format!(
                 "[andromeda] lisa-shim refused: the executor refused the command ({}): {}. Not \

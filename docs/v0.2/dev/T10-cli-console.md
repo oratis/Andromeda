@@ -514,6 +514,26 @@ $ andromeda stop --reason "可疑的外发请求"
 
 `stop` 不提问：它必须一条命令立即生效。`resume` 要求输入确认码。语义见 [F07 §3.9](./F07-recovery-update.md)。
 
+现状（T10-11 的 `services`、`stop`、`resume`，[`cmd/control.rs`](../../../crates/andromeda-cli/src/cmd/control.rs)）：
+
+- `services list` 按 F06 §3.3 的响应体列出名称、账户、状态、PID、已运行、窗口内重启与内存（`uptime_seconds` 写成 `2h12m`，`memory_bytes` 取整到 MiB，缺的值写 `—`），
+  末行是被管进程数与内部组件的 `名称 状态`。来自守护进程的每个单元格先过 `sanitize_line`。`--json` 原样输出响应体。
+- `services restart <NAME>` 把名字百分号编码成一个路径段：`../../stop-all` 只会变成 `/v2/services/..%2F..%2Fstop-all/restart`（对抗测试）。
+- `stop` 不读标准输入、不提问，即使在终端上；结果写 stdout，“待确认事项在停止期间只能拒绝。恢复：`andromeda resume`”是提示，`-q` 压制。
+  `--reason` 作为请求体 `{"reason": …}` 发出：可选，至多 256 个字符，记进审计的停止事件（协调会话 2026-12-06 的决定，T04 §4.9 由 Track A 补上）。
+  超过 256 个字符的理由不发送，停止照常生效并提示理由未记录；守护进程以 400 拒绝带理由的请求时，CLI 去掉理由再发一次并同样提示。
+  这个回退是永久的：停止绝不因为一个可选字段而失败。其他错误照常报告。
+- `resume` 先读 `GET /v2/health` 的 `stopped.active`：为 `false` 时说明没有停止、不提问、不发请求（`--json` 输出 `{"stopped":false,"since":null,"by":null}`，与恢复的响应同形）。
+  否则在终端上要求输入 4 位确认码：取自 `/dev/urandom`，字符表与 F04 §6.2.3 相同（拒绝采样，没有取模偏差），不区分大小写；提示之前用 `tcflush(TCIFLUSH)` 丢掉已经输入的内容，
+  提前敲下的行（或终端应答的字节）不会被当作答案（对抗测试 `input_typed_ahead_is_discarded`，去掉冲刷后该测试失败）。输错或直接回车即取消，退出 1，不重试（§4.10）。
+  `--yes` 跳过确认码（§4.4：它对批准无效，`resume` 不是批准）；没有终端又没有 `--yes` 时退出 6，与 `keys rm` 相同。
+- 应答按内容判断，不只看状态码（#259 评审后，对齐 #249 的 `details`）：
+  - `stop` 收到 200 但 `stopped` 不是 `true` 时退出 1（停止没有生效）；`resume` 收到 200 但 `stopped` 仍为 `true` 时退出 9。
+  - 503 时按 `details.stopped` 说明，与错误码无关：`stop` 已生效但有步骤失败时写出何时、由谁、哪些步骤（`details.failures`），退出 1；没有生效时说“没有生效”，退出 1；
+    `resume` 没有恢复（仍在停止）退出 9，已恢复但没做完退出 1，原因取应答的 `message`。`--json` 时把错误体（含 `details`）写到 stdout。
+  - `services restart` 的名字为空、`.` 或 `..` 时是用法错误，不发请求（百分号编码不处理点号）。`--yes` 的帮助写明它也跳过 `resume` 的确认码。
+- 尚未：`andromedad` 的路由还没有接上 `/v2/services`、`/v2/stop-all`、`/v2/resume`，对真守护进程今天得到 404（退出 7）；`/v2/health` 已接上，所以没有停止时 `resume` 照常回答。`session show|close` 属于 T10-13。
+
 #### 4.6.7 `exec`
 
 ```text
@@ -895,7 +915,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`resume` 与 `usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。
