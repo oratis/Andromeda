@@ -797,6 +797,8 @@ cloud_final_modules: []
 只读根下 `[[apt]]` 非空时第 3 步失败并由姿态说明）、`image.json` 的 `build_id`（F07 §4.4 据此识别“换了镜像”）。
 镜像变化后首次启动要补装全部 apt 包，这段时间不计入 02 §10 的启动时间预算。
 
+现状（T12-8）：镜像侧条件都已满足：最终阶段换回滚动源（`apt-sources.sh rolling`）、根文件系统可写、`image.json` 带 `build_id`；`andromeda-init --apply-apt` 已由 T04 实现。容器测试第 11 项（§6.2）还不能写：它要先把一个 `[[apt]]` 包经变更管线写进当前代际（`POST /v2/changes` 与应用，T08-7、T04-10）并激活（T04-4 第 3 部分，#274），这些都还没进 main；接上后在 `test-container-boot.sh` 里补上，并随之置真。
+
 ### 4.13 SBOM 与许可义务
 
 **SBOM**：每个镜像、每个架构一份 SPDX JSON，由 syft 扫描最终镜像生成（流水线见 T17）。`tests/images/test-sbom.sh` 断言其包含：全部 dpkg 包（名称与版本）、

@@ -1565,7 +1565,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 | T06-13 | 证明计算、`predicted_attestation`、`covers`；到 T07 `SandboxFacts` 的转换。`harness_attestation` 的持有（`started` 时设置，退出、失败、断连时清除）随 T06-10 的 `ExecService` 落地 | T06-9 | M1 | 1 人日 |
 | T06-14 | 对抗测试 A1–A16 与两种环境的 CI 矩阵 | T06-10 至 T06-12、T17 | M1 | 4 人日 |
 | T06-15 | 与 `andromeda-init`（T04-7）和 systemd 单元（T12）联调 | T06-6 | M1 | 1.5 人日 |
-| T06-16 | FreeBSD、Android 后端桩与 trait 一致性测试 | T06-10 | M4 | 1 人日 |
+| T06-16 | FreeBSD、Android 后端桩与 trait 一致性测试 | T06-10 | M4（推迟到 v0.4，README §4 方案 A） | 1 人日 |
 | T06-17 | 受限 root 的 apt 通道（§4.4.3，仓库所有者批准 2026-12-05）：工作进程、root 模式启动器、分阶段计划、预检、完整性检查与恢复、审计清单 | T06-4 至 T06-12 | M2 | 3 人日 |
 | T06-18 | 命名空间层（`netns`、mount namespace）与 PTY | — | M5 | 6 人日 |
 | T06-19 | 协议模糊测试；评估助手自身的 seccomp | T06-6 | M5 | 2 人日 |
