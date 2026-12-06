@@ -910,18 +910,20 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 
 | 命令 | 直接模式 | 在线模式 | 改动状态 |
 |---|---|---|---|
-| `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped`、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
+| `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
 | `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用 | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对属主与权限，先列出将要做的修改，确认后执行 | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
-| `rescue clear-stop` | 删除 `kernel/stopped` | `POST /v2/resume` | 是 |
+| `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
 | `rescue clear-safe-mode` | 删除安全模式标记（F07 §5.1） | `POST /v2/services/lisa/restart` | 是 |
 | `rescue restore-backup [<NAME>]` | 见 F07 §4.5 | 不适用 | 是 |
 | `rescue factory-reset --level harness\|lisa\|all [--keep-workspace]` | 见 F07 §3.8 | `harness` 级可在线；其余要求先停守护进程 | 是 |
 
 规则：
 
+- 紧急停止的标志有两个文件：`resume` 先把 `kernel/stopped` 改名为 `kernel/stopped.resuming`，写完 `resume` 审计记录后再删掉它（T04-8，`andromeda-daemon` 的 `stop::resuming_path`）。
+  恢复被打断时只剩 `.resuming`，下次启动仍按停止处理，所以 `rescue status` 把任一文件存在都报告为“紧急停止：是”，`rescue clear-stop` 两个都删。
 - 每个会改动状态的步骤开始前，先向审计追加一条 `rescue.invoked`
   （`principal` 记 `operator`，`data` 为 `{"mode":"direct","action":"rollback","args":{…},"uid":0,"sudo_user":"alice"}`），
   用 T03 的离线追加接口，保持哈希链连续。审计写不进去时该步骤不执行；`--without-audit` 可强制继续，
