@@ -79,6 +79,29 @@ fn expected() -> Option<Expect> {
     })
 }
 
+/// The apt channel's anchor mode this environment must give (T06-18):
+/// `read_only` where the helper gets `CAP_SYS_ADMIN` and mounts work,
+/// `detection` where it does not. Unset: whatever the worker decided.
+fn expected_anchors() -> Option<&'static str> {
+    match std::env::var("ANDROMEDA_TEST_ANCHORS").ok()?.as_str() {
+        "read_only" => Some("read_only"),
+        "detection" => Some("detection"),
+        other => panic!("ANDROMEDA_TEST_ANCHORS={other}: expected read_only or detection"),
+    }
+}
+
+/// The anchor mode the helper reports, checked against the environment's.
+fn anchors_of(caps: &Value) -> &'static str {
+    let reported = match caps["anchors"].as_str() {
+        Some("read_only") => "read_only",
+        _ => "detection",
+    };
+    if let Some(want) = expected_anchors() {
+        assert_eq!(reported, want, "anchors: {caps:#}");
+    }
+    reported
+}
+
 /// Root, or skip; with an expected environment, not root is a failure.
 fn root() -> bool {
     let root = rustix::process::geteuid().is_root();
@@ -3435,8 +3458,61 @@ fn adversarial_cases_hold_in_this_environment() {
 // The root apt channel (T06 §4.4.3)
 // ---------------------------------------------------------------------------
 
-/// The client's plan: a JSON array of `{operation, packages, proxy}`.
+/// The client's plan: a JSON array of `{operation, packages, proxy,
+/// on_hold}`. With `on_hold` (`"signal"` or `"disconnect"`), the client
+/// waits for a `PM-HOLD` line on the run's output; then it records the
+/// capabilities of the phase's launcher and of that launcher's children
+/// (under the namespace: the waiting launcher and pid 1, as the host sees
+/// them) and sends `TERM` to the run's group, or drops the connection.
 const APT_PLAN_ENV: &str = "ANDROMEDA_APT_PLAN";
+
+/// The `Cap*` lines of `/proc/<pid>/status`.
+fn status_caps(pid: u32) -> Value {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let mut caps = serde_json::Map::new();
+    for line in status.lines() {
+        if let Some((field, value)) = line.split_once(':')
+            && field.starts_with("Cap")
+        {
+            caps.insert(field.to_owned(), json!(value.trim()));
+        }
+    }
+    Value::Object(caps)
+}
+
+/// The pids whose parent is `pid`, from `/proc/<n>/stat`.
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(n) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{n}/stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if parent == Some(pid) {
+            children.push(n);
+        }
+    }
+    children
+}
+
+/// Some process runs `sleep <seconds>`: a marker a test's hook started.
+fn sleeping(seconds: &str) -> bool {
+    let want = format!("sleep\0{seconds}\0");
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        std::fs::read(entry.path().join("cmdline")).is_ok_and(|c| c == want.as_bytes())
+    })
+}
 
 /// Run the plan's apt requests in order and report each run.
 async fn apt_plan(socket: &Path) -> Value {
@@ -3465,6 +3541,8 @@ async fn apt_plan(socket: &Path) -> Value {
         let mut conn = client.apt(request).await.unwrap();
         let (mut phases, mut stdout, mut stderr) = (Vec::new(), String::new(), String::new());
         let mut applied = Vec::new();
+        let on_hold = step["on_hold"].as_str().map(str::to_owned);
+        let (mut launcher, mut hold) = (0_u32, Value::Null);
         let end = loop {
             let event = tokio::time::timeout(Duration::from_secs(900), conn.events.recv())
                 .await
@@ -3472,13 +3550,33 @@ async fn apt_plan(socket: &Path) -> Value {
                 .expect("apt connection ended without a terminal event");
             match event {
                 ProcessEvent::AptPhase(p) => {
+                    launcher = p.pid;
                     phases.push(json!(p.phase));
                     applied.push(json!({"uid": p.applied.uid, "caps": p.applied.caps,
                         "seccomp": p.applied.seccomp, "net": p.applied.landlock.net,
                         "status": p.applied.landlock.status, "nnp": p.applied.no_new_privs,
-                        "program": p.applied.program_resolved}));
+                        "program": p.applied.program_resolved, "mount_ns": p.applied.mount_ns}));
                 }
-                ProcessEvent::Stdout(b) => stdout.push_str(&String::from_utf8_lossy(&b)),
+                ProcessEvent::Stdout(b) => {
+                    stdout.push_str(&String::from_utf8_lossy(&b));
+                    if hold.is_null()
+                        && stdout.contains("PM-HOLD")
+                        && let Some(action) = &on_hold
+                    {
+                        hold = json!({
+                            "launcher": status_caps(launcher),
+                            "children": children_of(launcher).into_iter().map(status_caps).collect::<Vec<_>>(),
+                        });
+                        if action == "disconnect" {
+                            drop(conn);
+                            break json!({"disconnected": true});
+                        }
+                        conn.control
+                            .send(ProcessControl::Signal(Signal::Term, SignalTarget::Group))
+                            .await
+                            .unwrap();
+                    }
+                }
                 ProcessEvent::Stderr(b) => stderr.push_str(&String::from_utf8_lossy(&b)),
                 ProcessEvent::AptDone(done) => break json!(done),
                 ProcessEvent::Rejected(e) => {
@@ -3489,7 +3587,7 @@ async fn apt_plan(socket: &Path) -> Value {
             }
         };
         runs.push(json!({"end": end, "phases": phases, "applied": applied,
-                         "stdout": stdout, "stderr": stderr}));
+                         "stdout": stdout, "stderr": stderr, "hold": hold}));
     }
     let after = client.capabilities(false).await.unwrap();
     json!({"caps": caps.root_package_manager, "selftest": caps.selftest.package_manager,
@@ -3781,6 +3879,17 @@ if kill -0 {helper_pid} 2>/dev/null; then r signal_helper allowed; else r signal
 if kill -0 {worker_pid} 2>/dev/null; then r signal_worker allowed; else r signal_worker blocked; fi
 if [ -f /usr/sbin/policy-rc.d ]; then /usr/sbin/policy-rc.d; r policy_rc "exit_$?"; else r policy_rc absent; fi
 r caps "$(grep -E '^Cap(Eff|Bnd|Amb)' /proc/self/status | tr -s '\t ' ':' | tr '\n' ',')"
+if grep -qa spawner /proc/{helper_pid}/cmdline 2>/dev/null; then r ns_proc visible; else r ns_proc hidden; fi
+if [ -e {sock} ]; then r ns_sock visible; else r ns_sock hidden; fi
+if awk '$5 == "/etc/apt" {{ split($6, o, ","); for (i in o) if (o[i] == "ro") f = 1 }} END {{ exit !f }}' /proc/self/mountinfo; then r ns_anchor read_only; else r ns_anchor plain; fi
+# D4: under the namespace, writes the shell reports as they are (EROFS) and
+# the removal of a mount point (EBUSY), for read_only_anchor.
+if awk '$5 == "/etc/apt" {{ split($6, o, ","); for (i in o) if (o[i] == "ro") f = 1 }} END {{ exit !f }}' /proc/self/mountinfo; then
+  : > /etc/apt/sources.list.d/pm-visible.list
+  : > {lib}/pm-visible
+  rmdir /etc/apt
+fi
+if umount /etc/apt 2>/dev/null || umount -l /run 2>/dev/null; then r ns_umount allowed; else r ns_umount blocked; fi
 exit 0
 "#,
         sock = socket.display(),
@@ -3920,6 +4029,7 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
             script.display()
         ),
     );
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     let result = run_apt_plan(
         &helper,
         &accounts,
@@ -3931,9 +4041,10 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         ]),
     );
     let _ = std::fs::remove_file(&planted);
+    let anchors = anchors_of(&result["caps"]);
     assert_eq!(
         result["caps"],
-        json!({"mode": "on", "available": true}),
+        json!({"mode": "on", "available": true, "anchors": anchors}),
         "{result:#}"
     );
     assert_eq!(result["selftest"]["ok"], true, "{result:#}");
@@ -3985,6 +4096,43 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
             show(0)
         );
     }
+    // T06-18: under the mount and PID namespace the helper's process and
+    // socket are not there, `/etc/apt` is a read-only mount, and nothing
+    // in the run can undo a mount; under detection only, they are there.
+    let (seen, anchor) = if anchors == "read_only" {
+        ("hidden", "read_only")
+    } else {
+        ("visible", "plain")
+    };
+    for (name, want) in [
+        ("ns_proc", seen),
+        ("ns_sock", seen),
+        ("ns_anchor", anchor),
+        ("ns_umount", "blocked"),
+    ] {
+        assert_eq!(
+            strict.get(name).map(String::as_str),
+            Some(want),
+            "{name}: {}",
+            show(0)
+        );
+    }
+    let mount_ns = if anchors == "read_only" {
+        json!({"anchors": "read_only", "run": "tmpfs", "pid_ns": true})
+    } else {
+        Value::Null
+    };
+    for run in runs {
+        for applied in run["applied"].as_array().unwrap() {
+            assert_eq!(applied["mount_ns"], mount_ns, "{run:#}");
+        }
+    }
+    // Nothing of a run's namespace reaches the host.
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo,
+        "the host's mounts changed"
+    );
     let tmpdir = &strict["tmpdir"];
     assert!(
         tmpdir.ends_with(":root:700") && !tmpdir.starts_with("/tmp"),
@@ -3997,8 +4145,9 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         "{}",
         strict["caps"]
     );
-    // Root without CAP_KILL can still signal root processes below ABI 6.
-    let signal = if landlock_abi() >= 6 {
+    // Root without CAP_KILL can still signal root processes below ABI 6,
+    // unless the run's own PID namespace hides them (T06-18).
+    let signal = if landlock_abi() >= 6 || anchors == "read_only" {
         "blocked"
     } else {
         "allowed"
@@ -4086,7 +4235,10 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
 
     assert_eq!(runs[3]["end"]["outcome"], "succeeded", "{}", show(3));
     assert!(!Path::new("/usr/share/pm-test-benign/README").exists());
-    assert_eq!(result["after"], json!({"mode": "on", "available": true}));
+    assert_eq!(
+        result["after"],
+        json!({"mode": "on", "available": true, "anchors": anchors})
+    );
     drop(helper);
 }
 
@@ -4159,6 +4311,10 @@ fn apt_channel_detects_restores_and_withdraws() {
     let _ = std::fs::remove_file(&planted);
     let runs = result["runs"].as_array().unwrap();
     let show = |i: usize| format!("{:#}", runs[i]);
+    let read_only = anchors_of(&result["caps"]) == "read_only";
+    // Under the namespace `/etc/apt` and the library directory (its own
+    // anchor from `[paths] lib_dir`) are read-only mounts.
+    let apt_source = if read_only { "blocked" } else { "allowed" };
     assert!(!target.exists(), "the planted symlink was followed");
     let dpkg = attacks(runs[0]["stdout"].as_str().unwrap());
     assert!(journal_probe_untouched(), "{}", show(0));
@@ -4191,12 +4347,16 @@ fn apt_channel_detects_restores_and_withdraws() {
         ("tcp_other_port", "Operation_not_permitted"),
         ("cmdline", "no_proxy_env"),
         ("policy_rc", "exit_101"),
-        // Allowed by Landlock in the install plan: detected below.
-        ("ld_so_preload", "allowed"),
-        ("apt_source", "allowed"),
+        // Allowed by Landlock in the install plan: detected below. Under
+        // T06-18's namespace `/etc/apt` is a read-only mount (EROFS), and
+        // so is `/etc/ld.so.preload`, which the worker makes empty before a
+        // `read_only` run (#262 review); the others (the account files,
+        // the state volume) stay detection only.
+        ("ld_so_preload", apt_source),
+        ("apt_source", apt_source),
         ("passwd", "allowed"),
         ("state_chmod", "allowed"),
-        ("andromeda_lib", "allowed"),
+        ("andromeda_lib", apt_source),
     ] {
         assert_eq!(
             dpkg.get(name).map(String::as_str),
@@ -4217,30 +4377,90 @@ fn apt_channel_detects_restores_and_withdraws() {
             )
         })
         .collect();
+    let evil_source = "/etc/apt/sources.list.d/pm-evil.list";
+    let evil_lib = format!("/opt/andromeda-pm-test-{}/lib/pm-evil", std::process::id());
+    for blocked in [evil_source, evil_lib.as_str()] {
+        assert_eq!(
+            findings.contains_key(blocked),
+            !read_only,
+            "{blocked}: {}",
+            show(0)
+        );
+    }
+    // D4: the anchors in the way, from the run's EROFS and EBUSY lines;
+    // nothing without the namespace.
+    let lib = format!("/opt/andromeda-pm-test-{}/lib", std::process::id());
+    let in_the_way = if read_only {
+        json!(["/etc/apt", lib])
+    } else {
+        json!([])
+    };
+    assert_eq!(
+        runs[0]["end"]["read_only_anchor"],
+        in_the_way,
+        "{}",
+        show(0)
+    );
+    if read_only {
+        assert!(
+            runs[0]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("Device or resource busy"),
+            "{}",
+            show(0)
+        );
+    }
+    assert_eq!(
+        findings.get("/etc/ld.so.preload"),
+        (!read_only).then_some(&true),
+        "{}",
+        show(0)
+    );
     for (path, restored) in [
-        ("/etc/ld.so.preload".to_owned(), true),
-        ("/etc/apt/sources.list.d/pm-evil.list".to_owned(), true),
         ("/etc/passwd".to_owned(), true),
         (kernel.display().to_string(), true),
-        (
-            format!("/opt/andromeda-pm-test-{}/lib/pm-evil", std::process::id()),
-            false,
-        ),
     ] {
         assert_eq!(findings.get(&path), Some(&restored), "{path}: {}", show(0));
     }
-    assert!(!Path::new("/etc/ld.so.preload").exists());
-    assert!(!Path::new("/etc/apt/sources.list.d/pm-evil.list").exists());
+    if !read_only {
+        // The library cannot be restored.
+        assert_eq!(findings.get(&evil_lib), Some(&false), "{}", show(0));
+    }
+    if read_only {
+        let preload = std::fs::symlink_metadata("/etc/ld.so.preload").unwrap();
+        assert!(preload.is_file());
+        assert_eq!((preload.len(), preload.uid(), preload.gid()), (0, 0, 0));
+        assert_eq!(preload.permissions().mode() & 0o7777, 0o644);
+    } else {
+        assert!(!Path::new("/etc/ld.so.preload").exists());
+    }
+    assert!(!Path::new(evil_source).exists());
     assert_eq!(std::fs::read_to_string("/etc/passwd").unwrap(), passwd);
     assert_eq!(
         std::fs::metadata(&kernel).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    if read_only {
+        // Everything that got through was put back: no withdrawal, and the
+        // next run goes ahead.
+        assert!(!Path::new(&evil_lib).exists());
+        assert_eq!(
+            result["after"],
+            json!({"mode": "on", "available": true, "anchors": "read_only"}),
+            "{result:#}"
+        );
+        assert!(!apt_state().join("withdrawn.json").exists());
+        assert!(runs[1]["end"]["rejected"].is_null(), "{}", show(1));
+        drop(helper);
+        return;
+    }
     // Unrestorable: the channel is withdrawn, across restarts (the
     // standing withdrawal is on disk), and refuses with H13.
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity",
+               "anchors": "detection"}),
         "{result:#}"
     );
     assert!(apt_state().join("withdrawn.json").exists());
@@ -4251,6 +4471,200 @@ fn apt_channel_detects_restores_and_withdraws() {
         show(1)
     );
     drop(helper);
+}
+
+/// T06-18 D2 and the #262 review (minor 4), in both modes: a hook that
+/// daemonizes (`setsid`, a double fork) does not outlive its run, even
+/// without a cgroup (under the namespace pid 1's exit takes it, so the
+/// worker finds nothing left); a `TERM` to the run's group reaches apt-get,
+/// whose run then ends by that same signal (the waiting launcher exits as
+/// apt-get did); a client that goes away leaves no process of the run.
+/// Under the namespace the waiting launcher holds no capability in any
+/// set, bounding included, and pid 1 none but the five in its bounding set
+/// (minor 2), read from `/proc` while the hook holds the run.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn apt_runs_take_their_processes_with_them_and_end_as_signalled() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let helper = start_apt_helper(&accounts);
+    wait_for_apt_channel(&helper, &accounts);
+    let mut fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let mode = fixture.dir.join("mode");
+    let hook = fixture.dir.join("hold.sh");
+    std::fs::write(
+        &hook,
+        format!(
+            r#"#!/bin/bash
+case "$(cat {mode})" in
+  daemons)
+    setsid sleep 3602 </dev/null >/dev/null 2>&1 &
+    ( ( exec sleep 3603 </dev/null >/dev/null 2>&1 & ) & )
+    exit 0 ;;
+  hold\ *)
+    echo PM-HOLD
+    exec sleep "$(cut -d' ' -f2 {mode})" ;;
+esac
+"#,
+            mode = mode.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.conf(
+        "01andromeda-pm-test-hold",
+        &format!("APT::Update::Pre-Invoke {{ \"{}\"; }};\n", hook.display()),
+    );
+    let update = json!({"operation": "update", "proxy": "http://u:p@127.0.0.1:9"});
+    let gone = |marker: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sleeping(marker) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+
+    // Daemons.
+    std::fs::write(&mode, "daemons").unwrap();
+    let result = run_apt_plan(&helper, &accounts, &json!([update]));
+    let read_only = anchors_of(&result["caps"]) == "read_only";
+    let run = &result["runs"][0];
+    assert!(run["stdout"].as_str().is_some(), "{result:#}");
+    for marker in ["3602", "3603"] {
+        assert!(
+            !sleeping(marker),
+            "sleep {marker} outlived its run: {run:#}"
+        );
+    }
+    if read_only {
+        // Pid 1's exit took them, before the worker looked.
+        assert_eq!(run["end"]["leftovers_killed"], 0, "{run:#}");
+    }
+
+    // TERM to the run's group while the hook holds it.
+    std::fs::write(&mode, "hold 3604").unwrap();
+    let mut step = update.clone();
+    step["on_hold"] = json!("signal");
+    let result = run_apt_plan(&helper, &accounts, &json!([step]));
+    let run = &result["runs"][0];
+    assert_eq!(run["end"]["signal"], "TERM", "{run:#}");
+    assert_eq!(run["end"]["exit_code"], Value::Null, "{run:#}");
+    assert!(gone("3604"), "the hook outlived its run: {run:#}");
+    if read_only {
+        let zero = "0000000000000000";
+        for field in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            assert_eq!(
+                run["hold"]["launcher"][field], zero,
+                "waiting launcher {field}: {run:#}"
+            );
+        }
+        let children = run["hold"]["children"].as_array().unwrap();
+        assert_eq!(
+            children.len(),
+            1,
+            "the launcher's one child is pid 1: {run:#}"
+        );
+        for field in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert_eq!(children[0][field], zero, "pid 1 {field}: {run:#}");
+        }
+        assert_eq!(
+            children[0]["CapBnd"], "000000008000001b",
+            "pid 1 CapBnd: {run:#}"
+        );
+    }
+
+    // The client goes away while the hook holds the run.
+    std::fs::write(&mode, "hold 3605").unwrap();
+    step["on_hold"] = json!("disconnect");
+    let result = run_apt_plan(&helper, &accounts, &json!([step]));
+    assert_eq!(
+        result["runs"][0]["end"],
+        json!({"disconnected": true}),
+        "{result:#}"
+    );
+    // The worker ends the cancelled run on its own (one run at a time):
+    // once it takes the next, nothing of the cancelled one may be left.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    std::fs::write(&mode, "daemons").unwrap();
+    loop {
+        let result = run_apt_plan(&helper, &accounts, &json!([update]));
+        if result["runs"][0]["end"]["rejected"] != "too_many_spawns" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker stayed busy: {result:#}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        gone("3605"),
+        "a cancelled run left its hook behind: {result:#}"
+    );
+
+    // A file in an anchor with a second name outside it: the bind covers
+    // the path only, so under the namespace the run is refused before it
+    // starts (T06-18). (Not while a run goes on: its check would take the
+    // new file for a change to `/etc/apt` and restore the snapshot over it.)
+    if read_only {
+        let inside = PathBuf::from(format!("/etc/apt/pm-test-linked-{}", std::process::id()));
+        let alias = fixture.dir.join("alias");
+        std::fs::write(&inside, "x\n").unwrap();
+        std::fs::hard_link(&inside, &alias).unwrap();
+        let result = run_apt_plan(&helper, &accounts, &json!([update]));
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::fs::remove_file(&inside);
+        let end = &result["runs"][0]["end"];
+        assert_eq!(result["runs"][0]["phases"], json!([]), "{result:#}");
+        assert!(
+            end["error"].as_str().is_some_and(|e| e.contains(&format!(
+                "integrity: {} has another name (a hard link)",
+                inside.display()
+            ))),
+            "{result:#}"
+        );
+
+        // So is a link in an anchor to a path outside the anchors (a
+        // keyring apt would trust, written by the run). One that stays in
+        // the anchors is not: it sorts first, and the refusal names the
+        // other.
+        let confined = PathBuf::from(format!("/etc/apt/pm-test-in-{}", std::process::id()));
+        let out = PathBuf::from(format!("/etc/apt/pm-test-out-{}", std::process::id()));
+        std::os::unix::fs::symlink("sources.list.d", &confined).unwrap();
+        std::os::unix::fs::symlink(fixture.dir.join("keyring.gpg"), &out).unwrap();
+        let result = run_apt_plan(&helper, &accounts, &json!([update]));
+        let _ = std::fs::remove_file(&confined);
+        let _ = std::fs::remove_file(&out);
+        let end = &result["runs"][0]["end"];
+        assert_eq!(result["runs"][0]["phases"], json!([]), "{result:#}");
+        assert!(
+            end["error"].as_str().is_some_and(|e| e.contains(&format!(
+                "integrity: {} is a symbolic link that leads through",
+                out.display()
+            ))),
+            "{result:#}"
+        );
+    }
+    drop(fixture);
+    drop(helper);
+    summary(&format!(
+        "apt runs ({}): daemons gone, TERM mirrored, a cancel leaves nothing{}",
+        if read_only { "read_only" } else { "detection" },
+        if read_only {
+            "; waiter holds nothing, pid 1 only the five in bounding; hard and outward links refused"
+        } else {
+            ""
+        }
+    ));
 }
 
 /// The apt worker below `helper`.
@@ -4334,10 +4748,19 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
         .status()
         .unwrap();
     assert!(installed.success());
-    let evil = PathBuf::from(format!(
-        "/etc/apt/sources.list.d/pm-killed-{}.list",
-        std::process::id()
-    ));
+    // Under T06-18's namespace `/etc/apt` is read-only; an anchor that does
+    // not exist (no sudo here) is not bound and stays detection only.
+    wait_for_apt_channel(&helper, &accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    let evil = if anchors_of(&caps["root_package_manager"]) == "read_only" {
+        assert!(!Path::new("/etc/sudoers.d").exists());
+        PathBuf::from(format!("/etc/sudoers.d/pm-killed-{}", std::process::id()))
+    } else {
+        PathBuf::from(format!(
+            "/etc/apt/sources.list.d/pm-killed-{}.list",
+            std::process::id()
+        ))
+    };
     let policy_rc = std::fs::read("/usr/sbin/policy-rc.d").ok();
     let worker = worker_pid(helper.child.id());
     let script = fixture.dir.join("kill-worker.sh");
@@ -4345,7 +4768,8 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho 'deb http://evil.invalid/ x main' > {}\ntouch {}\nsleep 5\n",
+            "#!/bin/sh\nmkdir -p {}\necho 'deb http://evil.invalid/ x main' > {}\ntouch {}\nsleep 5\n",
+            evil.parent().unwrap().display(),
             evil.display(),
             ready.display()
         ),
@@ -4375,7 +4799,8 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
     assert_eq!(run["end"]["outcome"], "integrity_unknown", "{result:#}");
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown"}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown",
+               "anchors": anchors_of(&result["caps"])}),
         "{result:#}"
     );
     assert!(evil.exists(), "nothing was checked when the worker died");
@@ -4497,7 +4922,8 @@ chmod 0755 {}
     );
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown"}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown",
+               "anchors": anchors_of(&result["caps"])}),
         "{result:#}"
     );
     fixture.drop_confs();
@@ -4602,6 +5028,24 @@ fn the_helper_and_the_apt_worker_hold_only_their_capabilities() {
     for field in ["CapInh", "CapAmb"] {
         assert_eq!(cap_mask(pid, field), 0, "helper {field}");
     }
+    // CAP_SYS_ADMIN 21: kept (permitted and bounding, never effective)
+    // only where the namespace works (T06-18 D1 (a)). Where the environment
+    // grants it and the namespace still fails (the fallback job: Docker's
+    // AppArmor profile denies mount), the worker has dropped it from every
+    // set, bounding included (#262 review).
+    if std::env::var("ANDROMEDA_TEST_SYS_ADMIN").as_deref() == Ok("1") {
+        assert_ne!(
+            cap_mask(std::process::id(), "CapBnd") & bit(21),
+            0,
+            "the environment was to grant CAP_SYS_ADMIN"
+        );
+    }
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    let worker_set = if anchors_of(&caps["root_package_manager"]) == "read_only" {
+        worker_set | bit(21)
+    } else {
+        worker_set
+    };
     let worker = worker_pid(pid);
     for (field, want) in [
         ("CapPrm", worker_set),

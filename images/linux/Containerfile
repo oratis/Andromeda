@@ -130,19 +130,34 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]
 # no Andromeda file, so a code change never invalidates them (T12 §4.2).
 FROM debian-base AS os-cli
 # No setuid or setgid program stays in the image (T12 §9 question 7, decided
-# 2026-12-06): the 13 that the base image and openssh-client install lose the
-# bits in this same layer, and the build fails if any is left
-# (tests/images/setuid.allow is empty). Tool processes run with no_new_privs
-# anyway; this closes the path for everything outside the sandbox too.
+# by the repository owner on 2026-12-06): the 13 that the base image and
+# openssh-client install lose the bits in this same layer, the build log lists
+# them, and the build fails if any is left (tests/images/setuid.allow is
+# empty). A setuid or setgid file outside those 13, say from a package newly
+# added to cli.txt, fails the build instead of quietly losing its bit: whether
+# that program keeps it is a decision (T12 §4.15). Tool processes run with
+# no_new_privs anyway; this closes the path for everything outside the sandbox.
 RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
     apt-get update \
  && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/cli.txt | xargs apt-get install --no-install-recommends -y \
  && apt-get clean && rm -rf /var/lib/apt/lists/* \
- && find / -xdev -type f -perm /6000 -exec chmod u-s,g-s {} + \
+ && known=(/usr/bin/chage /usr/bin/chfn /usr/bin/chsh /usr/bin/expiry /usr/bin/gpasswd /usr/bin/mount \
+      /usr/bin/newgrp /usr/bin/passwd /usr/bin/ssh-agent /usr/bin/su /usr/bin/umount \
+      /usr/lib/openssh/ssh-keysign /usr/sbin/unix_chkpwd) \
+ && found="$(find / -xdev -type f -perm /6000 | sort)" \
+ && new="$(comm -23 <(printf '%s\n' "$found") <(printf '%s\n' "${known[@]}" | sort))" \
+ && if [[ -n $new ]]; then \
+      printf 'setuid or setgid file outside the 13 known ones (decide it first, T12 §4.15): %s\n' $new >&2; \
+      exit 1; \
+    fi \
+ && find / -xdev -type f -perm /6000 -print -exec chmod u-s,g-s {} + \
  && test -z "$(find / -xdev -type f -perm /6000 -print -quit)"
 # Accounts (00 §2.2, T12 §4.4). The numbers are defaults a build may move; the
 # code looks accounts up by name only. Every account is created locked (no
 # password); only agent has a shell, the one the executor runs commands with.
+# /etc/ld.so.preload ships empty, root's, 0644: ld.so reads it for every
+# program, and the apt channel binds it read-only only if it exists (T06
+# §4.4.3, T06-18), so it must be there from the first run.
 ARG UID_ANDROMEDA=950
 ARG UID_LISA=951
 ARG GID_OPERATORS=952
@@ -163,7 +178,8 @@ RUN groupadd --system --gid "$UID_ANDROMEDA" andromeda \
  && install -d -m 0750 -o root -g andromeda /etc/andromeda \
  && install -d -m 0755 -o andromeda -g andromeda /var/lib/andromeda \
  && install -d -m 0700 -o root -g root /var/lib/andromeda-sandbox \
- && install -d -m 2775 -o agent -g andromeda-ws /workspace
+ && install -d -m 2775 -o agent -g andromeda-ws /workspace \
+ && install -m 0644 -o root -g root /dev/null /etc/ld.so.preload
 # The state volume and the workspace stay empty mount points: the image never
 # writes into either (00 §3.3); andromeda-init and andromedad initialize them.
 # /var/lib/andromeda-sandbox is the helper's [spawner] state_dir (T06

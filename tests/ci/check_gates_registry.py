@@ -74,14 +74,36 @@ def _mentions(text, word):
     return re.search(rf"(?<![\w./-]){re.escape(word)}(?![\w.-])", text) is not None
 
 
-def refers(workflow_text, workflow, job, script):
-    """Whether `job` of the workflow runs `script`, directly or as a
+def _local_actions(block):
+    """The local actions a job's steps use (`uses: ./<dir>`), as paths."""
+    return re.findall(r"^\s*(?:-\s*)?uses:\s*['\"]?\./([^\s'\"#]+)", block, re.MULTILINE)
+
+
+def _action_runs(root, action, script):
+    """Whether the local action at `action` (a directory under `root`) has
+    `script` outside its comments: a composite action shared by workflows
+    (T17 §4.8.5: images.yml and release.yml run the same image checks)."""
+    for name in ("action.yml", "action.yaml"):
+        path = Path(root) / action / name
+        if path.is_file():
+            text = "\n".join(
+                line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
+            )
+            return _mentions(text, script)
+    return False
+
+
+def refers(workflow_text, workflow, job, script, root=None):
+    """Whether `job` of the workflow runs `script`: directly, through a
+    local composite action its steps use (read from `root`), or as a
     matrix entry of run.sh fed by `list_gates.py --enforced` for this
     workflow and job."""
     block = job_block(workflow_text, job)
     if block is None:
         return False
     if _mentions(block, script):
+        return True
+    if root is not None and any(_action_runs(root, a, script) for a in _local_actions(block)):
         return True
     if not _mentions(block, "tests/acceptance/run.sh"):
         return False
@@ -116,7 +138,9 @@ def check(root, base_text=None):
         if script.suffix == ".sh" and not os.access(script, os.X_OK):
             raise ValueError(f"{part['id']}: script {part['script']} is not executable")
         workflow = root / ".github/workflows" / part["workflow"]
-        if not workflow.exists() or not refers(workflow.read_text(), part["workflow"], part["job"], part["script"]):
+        if not workflow.exists() or not refers(
+            workflow.read_text(), part["workflow"], part["job"], part["script"], root
+        ):
             raise ValueError(
                 f"{part['id']}: job {part['job']} of {part['workflow']} does not run {part['script']}"
             )

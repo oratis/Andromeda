@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, Membership, Msg, Step, Who};
+use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -268,12 +268,421 @@ pub(super) fn render(message: &Msg) -> String {
             found.as_deref().unwrap_or("(none)")
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
+        Msg::Keys(message) => keys(message),
+        Msg::Ops(message) => ops(message),
+        Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+    }
+}
+
+fn http(status: Option<u16>) -> String {
+    status
+        .map(|status| format!(" (HTTP {status})"))
+        .unwrap_or_default()
+}
+
+fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) -> String {
+    let http = http(status);
+    match kind {
+        "auth_failed" => format!(
+            "{provider} ✘ authentication failed{http}: the key is invalid or revoked. Enter it \
+             again with `andromeda keys add {provider}`."
+        ),
+        "network" => format!(
+            "{provider} ✘ network error: {message}. Check this machine's DNS and outbound \
+             network; the key itself was not checked."
+        ),
+        "timeout" => {
+            format!("{provider} ✘ no answer in time: {message}. The key itself was not checked.")
+        }
+        "rate_limited" => format!(
+            "{provider} ✘ rate limited{http}: the provider accepted the key but is throttling \
+             it now."
+        ),
+        "not_found" => format!(
+            "{provider} ✘ the provider did not find what the probe asked for{http}: {message}"
+        ),
+        "secret_missing" => format!("{provider} ✘ no key is stored for it."),
+        "disabled" => {
+            format!("{provider} ✘ the provider is not enabled; run `andromeda setup` to choose it.")
+        }
+        _ => format!("{provider} ✘ the provider answered with an error{http}: {message}"),
+    }
+}
+
+fn exec(message: &ExecMsg) -> String {
+    let look_up = |exec: &Option<String>| match exec {
+        Some(id) => format!(" Look for exec {id} in the audit log."),
+        None => String::new(),
+    };
+    match message {
+        ExecMsg::NotRun => "The command did not run.".to_owned(),
+        ExecMsg::Invalid { detail } => {
+            format!("the command cannot be sent to the executor: {detail}")
+        }
+        ExecMsg::Forwarded { signal } => {
+            format!("sent SIG{signal} to the command; press Ctrl-C again to kill it")
+        }
+        ExecMsg::KillSent => "sent SIGKILL to the command; press Ctrl-C again to disconnect \
+                              (the executor then kills whatever is left)"
+            .to_owned(),
+        ExecMsg::SignalFailed { signal, detail } => {
+            format!("could not send SIG{signal} to the command: {detail}")
+        }
+        ExecMsg::Truncated {
+            streamed_bytes,
+            stdout,
+            stderr,
+        } => {
+            let mut text = "output truncated".to_owned();
+            if let Some(bytes) = streamed_bytes {
+                let _ = write!(text, " after {bytes} bytes");
+            }
+            match (stdout, stderr) {
+                (Some(stdout), Some(stderr)) => {
+                    let _ = write!(
+                        text,
+                        "; the executor kept the rest in {stdout} and {stderr}"
+                    );
+                }
+                _ => text.push_str("; the executor kept the rest"),
+            }
+            text
+        }
+        ExecMsg::SpillDropped { bytes } => {
+            format!("{bytes} bytes of output past the executor's spill limit were dropped")
+        }
+        ExecMsg::SpawnFailed {
+            code,
+            step,
+            message,
+        } => format!("the command could not be started ({code} at {step}): {message}"),
+        ExecMsg::Ended { end, signal } => {
+            let what = match end {
+                ExecEnd::Signaled => "the command was killed by a signal".to_owned(),
+                ExecEnd::Timeout => "the command reached its time limit and was stopped".to_owned(),
+                ExecEnd::CpuLimit => "the command reached its CPU-time limit".to_owned(),
+                ExecEnd::Oom => "the command ran out of memory and was killed".to_owned(),
+                ExecEnd::Killed => "the command was killed on request".to_owned(),
+                ExecEnd::Stopped => "the command was ended by an emergency stop".to_owned(),
+                ExecEnd::PostureChanged => "the command was stopped because a new personal data \
+                                            mount appeared and the sandbox is rebuilt"
+                    .to_owned(),
+                ExecEnd::ClientDisconnected => {
+                    "the executor stopped the command because this client went quiet".to_owned()
+                }
+                ExecEnd::HelperLost => {
+                    "the executor lost its sandbox helper; the command's outcome is unknown"
+                        .to_owned()
+                }
+                ExecEnd::Other(reason) => format!("the command ended: {reason}"),
+            };
+            match signal {
+                Some(signal) => format!("{what} (SIG{signal})"),
+                None => what,
+            }
+        }
+        ExecMsg::Interrupted { exec, detail } => format!(
+            "the exec stream broke off ({detail}); the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
+        ExecMsg::NoExit { exec } => format!(
+            "the exec stream ended without an exit event; the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
+        ExecMsg::Undecodable { exec } => format!(
+            "the executor sent output that could not be decoded; the CLI stopped reading, and \
+             the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
     }
 }
 
 fn list(items: &[String]) -> String {
     items.join(", ")
+}
+
+// One arm per message.
+#[allow(clippy::too_many_lines)]
+fn keys(message: &KeysMsg) -> String {
+    match message {
+        KeysMsg::OnCommandLine => "A key is not accepted on the command line: it would stay in \
+                                   the shell history and the process list. Drop that argument \
+                                   and type the key when asked, or use --stdin or --from-file. \
+                                   Consider removing that line from your shell history."
+            .to_owned(),
+        KeysMsg::NeedsInput => "No terminal to type the key on: pass it with --stdin or \
+                                --from-file <PATH>."
+            .to_owned(),
+        KeysMsg::Prompt {
+            provider: Some(provider),
+        } => format!("{provider} API key (input is not echoed): "),
+        KeysMsg::Prompt { provider: None } => "API key (input is not echoed): ".to_owned(),
+        KeysMsg::Empty => "The key is empty.".to_owned(),
+        KeysMsg::TooLong => "The key is longer than 8192 bytes.".to_owned(),
+        KeysMsg::BadByte { position } => format!(
+            "The key contains a space or an invisible character (byte {position}). Copy it \
+             again and retry."
+        ),
+        KeysMsg::FileExposed => "The key file can be read by its group or by others: make it \
+                                 readable by its owner only (chmod 600) and retry."
+            .to_owned(),
+        KeysMsg::FileUnreadable { error } => format!("cannot read the key file: {error}"),
+        KeysMsg::DeleteFile => {
+            "The key is stored; delete the key file now, it is no longer needed.".to_owned()
+        }
+        KeysMsg::BadProvider => "The provider argument is not a provider id (lowercase letters, \
+                                 digits and -, starting with a letter, at most 32). If you typed \
+                                 the key there, it was not sent or shown: remove it from your \
+                                 shell history."
+            .to_owned(),
+        KeysMsg::BadName => "The name is not a key name (lowercase letters, digits and _, \
+                             starting with a letter, at most 64). If you typed the key there, it \
+                             was not sent or shown: remove it from your shell history."
+            .to_owned(),
+        KeysMsg::ProviderUnverified => "andromedad does not list its providers yet, and this is \
+                                        not a provider Andromeda ships: give the key's name \
+                                        with --name to store it anyway."
+            .to_owned(),
+        KeysMsg::StdinIsTerminal => "--stdin reads a key that is piped or redirected; on a \
+                                     terminal it would show what you type. Leave --stdin out to \
+                                     be asked without echo."
+            .to_owned(),
+        KeysMsg::ProviderNotRegistered { registered } => {
+            if registered.is_empty() {
+                "This provider is not registered. No provider is registered.".to_owned()
+            } else {
+                format!(
+                    "This provider is not registered. Registered: {}.",
+                    registered.join(", ")
+                )
+            }
+        }
+        KeysMsg::ProvidersUnchecked {
+            provider: Some(provider),
+        } => format!(
+            "andromedad does not list its providers yet, so whether {provider} is registered \
+             was not checked."
+        ),
+        KeysMsg::ProvidersUnchecked { provider: None } => "andromedad does not list its \
+                                                           providers yet, so whether this \
+                                                           provider is registered was not \
+                                                           checked."
+            .to_owned(),
+        KeysMsg::ProviderDisabled { provider } => format!(
+            "Provider {provider} is not enabled. Run `andromeda setup` and choose it to enable \
+             it."
+        ),
+        KeysMsg::NameNotReferenced {
+            provider,
+            referenced,
+        } => format!(
+            "{provider} references {referenced}; --name only stores the key under the name given \
+             and does not change the reference (that takes a change to providers.toml)."
+        ),
+        KeysMsg::ProbeSkipped {
+            provider: Some(provider),
+        } => format!(
+            "Not probed: a probe of {provider} tests the key it references, not the one just \
+             stored."
+        ),
+        KeysMsg::ProbeSkipped { provider: None } => "Not probed: a probe of the provider tests \
+                                                     the key it references, not the one just \
+                                                     stored."
+            .to_owned(),
+        KeysMsg::ReplacePrompt { name, set_at } => match set_at {
+            Some(at) => format!("{name} already exists (set {at}). Replace it? [y/N] "),
+            None => format!("{name} already exists. Replace it? [y/N] "),
+        },
+        KeysMsg::ExistsNeedsYes { name } => format!(
+            "{name} already exists. To replace it without a terminal to confirm on, pass --yes."
+        ),
+        KeysMsg::Cancelled => "Cancelled; nothing was changed.".to_owned(),
+        KeysMsg::Stored {
+            name: Some(name),
+            created: true,
+        } => format!("Stored as {name}."),
+        KeysMsg::Stored {
+            name: Some(name),
+            created: false,
+        } => format!("Replaced {name}."),
+        KeysMsg::Stored {
+            name: None,
+            created: true,
+        } => "Stored under the name given with --name.".to_owned(),
+        KeysMsg::Stored {
+            name: None,
+            created: false,
+        } => "Replaced the key under the name given with --name.".to_owned(),
+        KeysMsg::ProbePassed {
+            provider,
+            status,
+            latency_ms,
+        } => {
+            let mut details = Vec::new();
+            if let Some(status) = status {
+                details.push(format!("HTTP {status}"));
+            }
+            if let Some(latency) = latency_ms {
+                details.push(format!("{latency} ms"));
+            }
+            if details.is_empty() {
+                format!("Probing {provider} … passed")
+            } else {
+                format!("Probing {provider} … passed ({})", details.join(", "))
+            }
+        }
+        KeysMsg::ProbeFailed {
+            provider,
+            kind,
+            status,
+            message,
+        } => probe_failed(provider, kind, *status, message),
+        KeysMsg::ProbeUnavailable { provider } => format!(
+            "andromedad cannot probe providers yet, so the key for {provider} was stored but \
+             not checked."
+        ),
+        KeysMsg::Header => "NAME\tPROVIDERS\tUPDATED\tLAST PROBE".to_owned(),
+        KeysMsg::CellPassed => "passed".to_owned(),
+        KeysMsg::CellFailed { status, kind } => match status {
+            Some(status) => format!("failed: HTTP {status}"),
+            None => format!("failed: {kind}"),
+        },
+        KeysMsg::CellNotProbed => "not probed".to_owned(),
+        KeysMsg::CellUnreferenced => "— (unreferenced)".to_owned(),
+        KeysMsg::Footer { count } => format!(
+            "{count} {}. Key values are never shown anywhere.",
+            if *count == 1 { "key" } else { "keys" }
+        ),
+        KeysMsg::NotFound { stored } => {
+            if stored.is_empty() {
+                "No key has that name; no key is stored.".to_owned()
+            } else {
+                format!("No key has that name. Stored: {}.", stored.join(", "))
+            }
+        }
+        KeysMsg::RemoveImpact { name, providers } => {
+            if providers.is_empty() {
+                format!("Will delete {name}. No provider uses it.")
+            } else {
+                format!(
+                    "Will delete {name}. Providers left without a key: {}; requests to them \
+                     will fail with secret_missing.",
+                    providers.join(", ")
+                )
+            }
+        }
+        KeysMsg::RemovePrompt => "Deleting cannot be undone (rolling back a generation does not \
+                                  restore keys). Continue? [y/N] "
+            .to_owned(),
+        KeysMsg::RemoveNeedsYes { name } => format!(
+            "Deleting {name} needs a confirmation: pass --yes when there is no terminal to \
+             confirm on."
+        ),
+        KeysMsg::Removed { name } => format!("Deleted {name}."),
+    }
+}
+
+fn ops(message: &OpsMsg) -> String {
+    match message {
+        OpsMsg::ServicesHeader => "NAME\tACCOUNT\tSTATE\tPID\tUPTIME\tRESTARTS\tMEMORY".to_owned(),
+        OpsMsg::ServicesFooter { count, components } => format!(
+            "{count} supervised {}. Internal components: {components}",
+            if *count == 1 { "process" } else { "processes" }
+        ),
+        OpsMsg::Restarting { service, state } => format!("restarting {service} ({state})"),
+        OpsMsg::StopOn { since, by } => {
+            let mut text = "Emergency stop is on".to_owned();
+            match (since, by) {
+                (Some(since), Some(by)) => {
+                    let _ = write!(text, " (since {since}, by {by})");
+                }
+                (Some(since), None) => {
+                    let _ = write!(text, " (since {since})");
+                }
+                (None, Some(by)) => {
+                    let _ = write!(text, " (by {by})");
+                }
+                (None, None) => {}
+            }
+            text.push_str(
+                ". Processes running as agent were ended, lisa and the services were stopped, \
+                 and the model gateway refuses every request.",
+            );
+            text
+        }
+        OpsMsg::StopEffects => {
+            "Pending approvals can only be denied while stopped. To resume: `andromeda resume`"
+                .to_owned()
+        }
+        OpsMsg::ReasonDropped { too_long: true } => "the reason is longer than 256 characters \
+                                                     and was not recorded; the stop went \
+                                                     through without it"
+            .to_owned(),
+        OpsMsg::ReasonDropped { too_long: false } => {
+            "andromedad did not take the reason; the stop went through without it".to_owned()
+        }
+        OpsMsg::NotStopped => "Andromeda is not in emergency stop; nothing to resume.".to_owned(),
+        OpsMsg::ResumePrompt { code } => {
+            format!("Type {code} to lift the emergency stop, or press Enter to cancel: ")
+        }
+        OpsMsg::ResumeCancelled => "Not resumed; the emergency stop stays on.".to_owned(),
+        OpsMsg::ResumeNeedsYes => "resuming asks for a confirmation code on a terminal; \
+                                   without one, run `andromeda resume --yes`"
+            .to_owned(),
+        OpsMsg::Resumed => "Emergency stop lifted: lisa and the services start again.".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "The emergency stop is in effect{}, but not every step finished",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, ": {detail}");
+                }
+            } else {
+                let _ = write!(text, ": {}", failures.join("; "));
+            }
+            text.push_str(". Check with `andromeda doctor`; `andromeda stop` can be run again.");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("The emergency stop is NOT in effect: {detail}"),
+            None => "andromedad answered, but says the emergency stop is NOT in effect.".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!(
+                "Still in emergency stop{}",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if let Some(detail) = detail {
+                let _ = write!(text, ": {detail}");
+            }
+            text.push('.');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => format!(
+            "The emergency stop is lifted, but not every step finished: {detail}. Check with \
+             `andromeda services list`."
+        ),
+        OpsMsg::BadService => {
+            "That is not a service name; see `andromeda services list`.".to_owned()
+        }
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!(" (since {since}, by {by})"),
+        (Some(since), None) => format!(" (since {since})"),
+        (None, Some(by)) => format!(" (by {by})"),
+        (None, None) => String::new(),
+    }
 }
 
 // One arm per message.

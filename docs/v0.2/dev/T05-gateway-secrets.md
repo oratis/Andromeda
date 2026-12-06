@@ -758,13 +758,18 @@ T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G1
 | B 未归属 | 无头的请求记为 `Unattributed { label }`：模型白名单取路由导出的允许表（与 T02 `@models` 同源：路由 ∪ `fallback` ∪ `allow`）；预算看日、月、未归属每日，心跳令牌的请求另看 `heartbeat` 来源日与令牌预算（F05） | 现在即可用 |
 
 ```rust
-pub enum Attribution { Session { session: SessionId, origin: OriginKind }, Unattributed { label: TokenLabel } }
+pub enum Attribution { Session { session: SessionId, origin: Option<String>, grants: Vec<CapabilityId> }, Unattributed { label: TokenLabel } }
+/// 点名会话的令牌（#216 评审后）：andromedad 据此拒绝这个令牌无权点名的会话。
+pub struct NamedBy { pub label: TokenLabel, pub token: Uuid }
 pub trait SessionLookup: Send + Sync {
-    /// 会话不存在、已关闭或不属于 harness → Err。信封姿态摘要过期时由 T03 先重签再返回。
-    fn model_call_context(&self, session: SessionId) -> Result<ModelCallContext, LookupError>;
+    /// T02 对该会话这次模型调用的判决。会话不存在、已关闭、不属于 harness 或 `by` 无权点名 → Refused；
+    /// andromedad 答不出（存储不可用）→ Unavailable。信封姿态摘要过期时由 T03 先重签再判决。
+    fn model_call(&self, session: SessionId, by: NamedBy, provider: &ProviderId, model: Option<&str>,
+                  purpose: Option<ModelPurpose>, now: DateTime<Utc>) -> Result<SessionVerdict, LookupError>;
 }
-pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub session_usage: Usage,
-                              pub grant_usage: BTreeMap<CapabilityId, Usage>, pub posture: Posture }
+pub enum SessionVerdict { Allow { origin: Option<String>, grants: Vec<CapabilityId> },
+                          Deny { code: String, message: String, details: Option<Map<String, Value>> } }
+pub enum LookupError { Refused(String), Unavailable(String) }
 ```
 
 规则：头存在但会话无效 → 403 `forbidden`（`details.reason = "session_invalid"`），**不回退到 B**，否则一个写错的头就能绕过会话预算。
@@ -776,6 +781,42 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
    硬上限始终是日、月预算，它们不依赖归属。
 2. B 模式下 T02 模板里的会话级 `requests`、`tokens_in`、`tokens_out` **对模型请求不生效**，`usage --by session` 没有模型用量；`/v2/usage` 的 `attribution` 字段如实报告当前模式。
 3. 不做“最近活跃会话”之类的猜测：猜错比不归属更糟，会把后台调用记到交互会话上并提前耗尽它。
+
+**现状（T05-16，只有网关一侧；工作项未完成）**：`Metering::with_sessions(Arc<dyn SessionLookup>)` 打开 A 模式。LISA 一侧发送这个头要等 L8。
+**`andromedad` 一侧的适配器还没有写**，所以 A 模式实际还开不起来；按 #201 的约定，T05-16 在下列各项完成前保持未完成（#216 评审后写明）：
+
+| 剩余工作 | 验收 |
+|---|---|
+| `andromedad` 实现 `SessionLookup`：取会话（T03），已关闭或过期 → `Refused`；按信封、污点、会话与授权用量调 T02 `evaluate_model_call`；读不到污点或用量时失败即关闭（`Unavailable`，503） | 对抗测试：已关闭、已过期、被污染、授权用尽的会话各自被拒；存储不可用时 503，绝不放行 |
+| 令牌与会话的绑定：`NamedBy` 的 `label`、`token` 与会话的创建者核对（心跳令牌只能点名它那次运行的会话） | 对抗测试：别的令牌点名同一会话被拒 |
+| 启动序列用 `with_sessions` 接上适配器；查询不阻塞运行时（内存查询，或 `spawn_blocking`） | 端到端：带头的请求按会话计费 |
+| `/v2/usage` 让 harness 用 `by=session` 看自己的会话（§4.11.4 的“随 T05-16 到来”） | harness 只看到自己会话的行 |
+| 会话预算计在途数（T03 的先预留后结算；Q14(b) 子会话的并发不能超出配额） | 并发请求不超出会话的 `requests` 上限 |
+
+与上文的出入：
+
+- **接口**：`SessionLookup::model_call(session, by, provider, model, purpose, now) -> Result<SessionVerdict, LookupError>`，直接返回 T02 的判决（`Allow { origin, grants }` 或 `Deny { code, message, details }`），不返回旧设计里的上下文结构。
+  `evaluate_model_call` 还要规则集、姿态、隔离与代理事实，这些都在 `andromedad` 手里，所以由 `andromedad` 的适配器调用 T02；网关不依赖 `andromeda-policy`。
+  `by`（`NamedBy`：令牌的 label 与 id）让适配器拒绝令牌无权点名的会话（#216 评审后）。`LookupError::Unavailable` 回 503 `storage_unavailable`（`reason = "session_lookup"`），不当作会话无效。
+- **心跳令牌**（#216 评审后）：带自己来源的令牌（心跳）只能点名同一来源的会话，判决的来源不同或没有时 403 `session_invalid`，所以 `heartbeat` 来源日预算总是适用（对抗测试 `a_heartbeat_token_keeps_its_origin_whatever_session_it_names`）。
+- **G10**：
+  - 没有头时，`require_session = true` 回 403 `session_required`，否则走 B 模式。
+  - 头读不出会话号、会话不存在或已关闭，或网关没有 `SessionLookup`，一律 403 `session_invalid`，绝不回退到 B（对抗测试 `a_wrong_session_header_is_refused_never_dropped`）。
+  - `X-Andromeda-Purpose` 读不出为 400（`reason = "purpose"`）。
+- **G11**：
+  - 先查服务商自己的白名单，不在其中回 403 `model_not_allowed`，不去问 T02；再问 T02，路由白名单不参与。
+  - T02 的 `budget_exhausted` 成为 429，其余原因码为 403；原因码进 `details.reason`，T02 给的 `details` 原样带上。
+  - 会话与授权预算的 `budget.exceeded` 同样只写第一次，记录带会话号；去重键含会话号，T02 不带 `details` 的用尽也是每个会话各写一次（#216 评审后，`each_sessions_used_up_budget_is_audited`）。
+- **预算**：日、月预算照常，来源日预算按会话的来源；未归属日预算不适用。
+  会话自己的预算由 T02 按会话已用量判定，不计在途数（T03 的“先预留、后结算”还没接），所以并发请求可能让会话预算超出，连 `requests` 也不精确；Q14(b) 的子会话可以靠并发超出配额。这是上表的剩余工作。
+- **记录**：
+  - 账本记录的 `attribution` 为 `Session { session, origin, grants }`，`origin` 为会话的来源；
+  - 审计 `model.request` 带 `attribution: "session"`、`session` 与 `purpose`，`AuditEntry.session` 给 T03 的 `AuditEvent.session`；
+  - 只有 `andromedad` 认过的会话（允许，或 T02 给了判决的拒绝）才写进 `AuditEntry.session` 与 `attribution: "session"`；`session_invalid` 等之前的拒绝只在 `data.claimed_session` 里记下头的原文，
+    任何令牌都不能往别人会话的记录里写被拒事件（#216 评审后，`only_a_confirmed_session_is_audited_as_one`）。
+    认过的会话之后又被网关自己拒绝（G12 的日、月、来源预算或 `unpriced_model`，G13 的 `gateway_busy`）或客户端在排队时离开，记录仍归这个会话，`budget.exceeded` 也带它（#216 复审后）。`purpose` 只记 T02 认得的名字。
+  - `/v2/usage` 的 `attribution` 按当前模式给出：有 `SessionLookup` 时为 `session`，否则 `unattributed`（局限第 2 条）。
+- **探测**（T05-12）不属于任何会话，不受 `require_session` 约束。
 
 ### 4.8 计量与预算
 
@@ -923,7 +964,7 @@ pub trait UsageLedger: Send + Sync {
   - 拒绝时带 `details.{scope, key, dimension, limit, used}`。按时间窗的作用域另带 `resets_at` 与 `retry-after`；令牌预算两者都不带。
   - 设有 `cost_usd_micros` 上限，而价格表关闭（`[pricing] enabled = false`）或没有这个模型的价格行时，`unpriced = "deny"` 照样拒绝，因为金额无从计算。
 - **G13**：先取服务商的许可，再取全局许可，合计等待不超过 `queue_timeout_seconds`，超时回 503 `gateway_busy`。服务商在上限时，等待中的请求不占全局许可。
-- **A 模式（会话归属）与 `evaluate_model_call` 移到 T05-16**：只有读 `X-Andromeda-Session` 才会有带会话的请求。在那之前，带这个头的请求一律 403 `forbidden`（`session_invalid`），不当作未归属处理（对抗测试 `a_session_header_is_refused_not_ignored`）。
+- **A 模式（会话归属）与 `evaluate_model_call` 移到 T05-16**（已在 T05-16 实现网关一侧，§4.7 现状）：只有读 `X-Andromeda-Session` 才会有带会话的请求。在那之前，带这个头的请求一律 403 `forbidden`（`session_invalid`），不当作未归属处理（对抗测试 `a_session_header_is_refused_not_ignored`）。
 - **审计在 T05-10 的第二个 PR**：`model.request`、未认证请求的 60 秒聚合、`budget.exceeded` 去重、G6–G9 被拒的已认证请求都在那里。这个 PR 不写审计。
   审计 PR 合并之前 T05-10 不算完成，`andromedad` 也不得接入 `Metering`（§4.12）。
 - **跨窗口的在途计数（#201 复审）**：在途数按作用域的种类计（日、月、未归属日、来源日、令牌），不按日期。账本按完成时间记账，所以一个请求在途时，计入它准入时的窗口，以及其间检查到的每个后续窗口。
@@ -1291,6 +1332,21 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | 新增服务商（G-D3） | 提交只改 `providers.toml` 的变更（`id = "acme"`、`family = "openai"`、`base_url` 指向模拟上游），录入 key，把 `chat` 路由到它，LISA 对话成功；断言二进制与内置文件的哈希未变 |
 | 对抗 | `agent` 身份无令牌访问 → 401；`/openai/files` → 404；上游 3xx → 502 且无 `Location`；正文超限 → 400；`base_url` 指向 `169.254.169.254` → 编译错误；`public` 服务商被解析到 `127.0.0.1`（桩解析器）→ 502 `address_filtered`；缺 `include_usage` → 400；预算用尽 → 429 且 `x-should-retry: false`；紧急停止时在途流被中止且记账；`X-Andromeda-Session` 指向已关闭会话 → 403 且不回退 |
 | 基准 | 对模拟上游测网关增加的延迟 p50/p99 与每路流的内存，在 M0 搭的 2 CPU / 6 GiB 环境里跑，结果写回 §4.13 |
+
+现状（T05-15 第一部分，[`tests/acceptance.rs`](../../../crates/andromeda-gateway/tests/acceptance.rs)）：三道门在网关 crate 一层先落地，每次 `cargo test` 都跑，经真实的监听器、`Metering`、`Upstream` 与 TLS，
+对模拟上游（T17）。服务商注册表用**出厂的** `builtin/providers.toml`，只改模拟上游逼着改的两处：每个 `base_url` 加上模拟上游的端口，每个服务商加 `network = "local"`
+（公网类的服务商不许解析到回环）；族、路径、鉴权模板都按出厂。`local` 类默认不要求流式用量，所以 OpenAI 族的各家另写 `require_stream_usage = true`，与出厂的公网设置一致，
+  G-D1 照样经过 `include_usage` 的 400 检查（#246 评审后）。
+- **G-D1**：Anthropic、OpenAI、xAI、Gemini、Kimi（`moonshot`）、OpenRouter 与 G-D3 的 `acme` 各跑一次 `g_d1_stream_and_tool` 的两轮对话（流式一句话加 `bash` 调用，再回答工具结果）：
+  拼出的流式文本逐字相符、用量按服务商报告的入账（120/24、180/9，`Source::Stream`）、每次交换一条 `outcome = "ok"` 的 `model.request`、上游收到的是该服务商自己的 key 与鉴权头。
+  LISA 固定版本 SDK 的代码路径在镜像一层（T17-8 的 `g-d1-providers-mock.sh`）。
+- **G-D2**：每个服务商一把 `sk-andromeda-canary-<uuid>`，跑完整对话与 `upstream_auth_echo`（401）、`upstream_forbidden`（403）、回显 key 的 500、`fault_error_event`；
+  LISA 收到的全部响应头与正文、全部审计条目、全部用量记录里都搜不到任何一把 key 的明文、base64（标准与 URL 安全、有无填充）、十六进制（大小写）或 uuid 尾段，网关令牌也搜不到。
+  #246 评审后：base64 另按 key 在更大编码块里的三种对齐各搜一遍（去掉两端与相邻字节共用的字符，如 `Basic base64(user:key)`）；每个服务商的每个场景都断言上游确实收到了它的有效 key，搜索不会是空转。
+  网关 crate 自己不写日志；`andromedad` 的日志、`/proc/*/environ` 与文件系统的搜索在镜像一层（T17-8 的 `g-d2-key-canary.sh`）。
+- **G-D3**：`acme` 只在注册表文本里出现（`family = "openai"`、自带 `x-acme-key` 鉴权头），参与上面的 G-D1 与 G-D2，`chat` 能路由到它（#246 评审后补的断言）；上游记录显示用的是 `x-acme-key`；它的网关路径是 `/compat/acme`（非原生服务商一律在 `/compat/` 下）。
+  “二进制与内置文件的哈希不变”在镜像一层判定。
+- **未做**（T05-15 余下部分）：基准（网关增加的延迟 p50/p99、每路流内存）与二进制体积实测都要等 `andromedad` 接入网关（Track A）之后在 release 构建上测；对抗项已由 `tests/proxy.rs`、`tests/upstream.rs` 覆盖。
 
 ## 7. 工作分解
 
