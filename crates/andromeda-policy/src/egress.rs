@@ -6,13 +6,16 @@
 //! (any subdomain), with `:port` when only that port is allowed; an IPv6
 //! literal with a port is written in brackets. [`egress_hosts`] produces the
 //! snapshot stored with an authorized `allowlist` execution;
-//! [`generation_egress_hosts`] the live list for `svc-*` and `harness-*`
-//! credentials and operator executions; [`denied_address`] checks each
-//! address a granted name resolves to.
+//! [`generation_egress_hosts`] the live list for `svc-*` credentials and
+//! operator executions; [`harness_egress_hosts`] the generation's part of
+//! the `harness-*` list; [`denied_address`] checks each address a granted
+//! name resolves to.
 
 use std::net::IpAddr;
 
-use andromeda_core::{ConfirmationPolicy, Envelope, GrantSource, HostPattern, Resource, Usage};
+use andromeda_core::{
+    ConfirmationPolicy, Envelope, GrantSource, HostPattern, PostureKind, Resource, Usage,
+};
 
 use crate::evaluate::{EvalContext, deny_host_hit, normalize_host};
 use crate::rules::RuleSet;
@@ -148,6 +151,62 @@ pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
                 {
                     hosts.push(text);
                 }
+            }
+        }
+    }
+    hosts
+}
+
+/// The generation's part of the `harness-*` credential's live list (T06
+/// §4.9.3; decision on T02 §9 #14): what LISA's own proxied traffic may
+/// reach without anyone being asked.
+///
+/// - `manifest`: the hosts the current generation's harness manifests
+///   declare (T08 V9: provider upstreams, channels, tools'
+///   `requires.network`, HTTP MCP servers). A person approved them with
+///   the change that added them, so they are always in.
+/// - The generation's `[[egress]]` entries ([`generation_egress_hosts`])
+///   never on a personal posture, and on another posture only when no
+///   template of it asks for `@egress`. A proxied connection belongs to no
+///   session and nobody can confirm it; on a personal posture LISA reaches
+///   those hosts only through tools that ask (`NetworkRequest`, an
+///   `allowlist` execution), not through its own proxied traffic.
+///
+/// The caller passes the posture in effect (degraded included) and the
+/// hosts of the current, approved generation.
+///
+/// The `Approval` grants of live harness envelopes are added by the caller.
+#[must_use]
+pub fn harness_egress_hosts(
+    rules: &RuleSet,
+    posture: PostureKind,
+    manifest: &[HostPattern],
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for pattern in manifest {
+        if let Some(text) = entry(pattern, None)
+            && !hosts.contains(&text)
+        {
+            hosts.push(text);
+        }
+    }
+    // Decided by the posture itself: on a personal posture nothing but the
+    // manifest goes in, whatever the templates say, so a change that drops
+    // `@egress` from them (or sets it to `never`, both counted as tightening)
+    // cannot open the generation's hosts to LISA's own traffic.
+    if posture == PostureKind::Personal {
+        return hosts;
+    }
+    let asks = rules.compiled().template.iter().any(|t| {
+        t.posture == posture
+            && t.grants.iter().any(|g| g == "@egress")
+            && t.egress_confirmation
+                .is_some_and(|c| c != ConfirmationPolicy::Never)
+    });
+    if !asks {
+        for text in generation_egress_hosts(rules) {
+            if !hosts.contains(&text) {
+                hosts.push(text);
             }
         }
     }
