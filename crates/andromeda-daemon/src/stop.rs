@@ -25,17 +25,23 @@
 //! startup steps 13 and 14 run again, within [`HOOK_TIMEOUT`]. A stop that
 //! came in while the resume held the lock takes the resume's place
 //! instead: the flag stays set, no resume hook runs, and the stop runs
-//! once it has the lock.
+//! once it has the lock. Stops wait in line, each with its own place: a
+//! resume installs the oldest, and a stop that has the lock leaves only
+//! its own place. What a stop does after setting the flag runs on a task
+//! of its own, so a caller that goes away (a client that disconnects while
+//! a slow resume holds the lock) does not take the stop's file, hooks and
+//! record with it.
 //!
 //! A file that does not parse (written by hand, or by `rescue`) still
 //! means stopped, with no time or principal to show.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use andromeda_core::Principal;
@@ -242,13 +248,44 @@ pub struct EmergencyStop {
     state: RwLock<State>,
     /// One stop or resume at a time; a stop sets the flag before it waits.
     serial: tokio::sync::Mutex<()>,
-    /// A stop waiting for `serial`: a resume about to lift the stop
-    /// installs it instead (#249 re-review).
-    pending: std::sync::Mutex<Option<StopRecord>>,
+    /// The stops waiting for `serial`, oldest first, each under its own
+    /// token: a resume about to lift the stop installs the oldest instead
+    /// and removes it, and each stop removes only its own place
+    /// ([`Place`]) (#249 re-reviews).
+    waiting: std::sync::Mutex<VecDeque<(u64, StopRecord)>>,
+    /// The next stop's token.
+    tokens: AtomicU64,
     audit: AuditLog,
     hooks: RwLock<Arc<dyn StopHooks>>,
     /// [`HOOK_TIMEOUT`], in milliseconds.
-    hook_timeout_ms: std::sync::atomic::AtomicU64,
+    hook_timeout_ms: AtomicU64,
+}
+
+/// A stop's place in [`EmergencyStop::waiting`], left when this is dropped:
+/// once the stop has the lock, or if it never gets it (its task dropped at
+/// shutdown, or a panic). So no place outlives its stop, and a resume
+/// never installs a stop that is not coming.
+struct Place {
+    stop: Arc<EmergencyStop>,
+    token: u64,
+}
+
+impl Place {
+    /// Join the line with `record`.
+    fn take(stop: &Arc<EmergencyStop>, record: &StopRecord) -> Self {
+        let token = stop.tokens.fetch_add(1, Ordering::Relaxed);
+        stop.line().push_back((token, record.clone()));
+        Self {
+            stop: Arc::clone(stop),
+            token,
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.stop.line().retain(|(token, _)| *token != self.token);
+    }
 }
 
 impl std::fmt::Debug for EmergencyStop {
@@ -301,10 +338,11 @@ impl EmergencyStop {
             flag,
             state: RwLock::new(state),
             serial: tokio::sync::Mutex::new(()),
-            pending: std::sync::Mutex::new(None),
+            waiting: std::sync::Mutex::new(VecDeque::new()),
+            tokens: AtomicU64::new(0),
             audit,
             hooks: RwLock::new(Arc::new(NoHooks)),
-            hook_timeout_ms: std::sync::atomic::AtomicU64::new(
+            hook_timeout_ms: AtomicU64::new(
                 u64::try_from(HOOK_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
             ),
         }
@@ -330,6 +368,11 @@ impl EmergencyStop {
 
     fn hooks(&self) -> Arc<dyn StopHooks> {
         Arc::clone(&self.hooks.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The stops waiting for the lock.
+    fn line(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, StopRecord)>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A copy of the state (no lock held afterwards).
@@ -374,16 +417,17 @@ impl EmergencyStop {
         }
     }
 
-    /// `POST /v2/stop-all` by `by`.
+    /// `POST /v2/stop-all` by `by`. Everything after the flag runs on a
+    /// task of its own and completes even if the caller goes away.
     ///
     /// # Errors
     /// [`StopError::Incomplete`] when a hook failed or the flag file or
-    /// the audit record could not be written: the stop is in effect all
-    /// the same. [`StopError::BadRequest`] for a reason over
-    /// [`MAX_REASON_CHARS`] characters. A reason is kept as
+    /// the audit record could not be written, or the task did not finish:
+    /// the stop is in effect all the same. [`StopError::BadRequest`] for a
+    /// reason over [`MAX_REASON_CHARS`] characters. A reason is kept as
     /// [`escape_reason`] leaves it.
     pub async fn stop(
-        &self,
+        self: &Arc<Self>,
         by: Principal,
         reason: Option<String>,
         now: DateTime<Utc>,
@@ -404,17 +448,42 @@ impl EmergencyStop {
         // In effect before waiting: a resume may hold the lock while its
         // hooks run (it then leaves this stop in place). `mark` does nothing
         // while stopped, so a resume that has not lifted the stop yet finds
-        // this one waiting and installs it instead (#249 re-review).
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(|| record.clone());
+        // this one in line and installs it instead (#249 re-review).
+        let place = Place::take(self, &record);
         self.mark(&record);
+        // The rest on a task of its own: a caller that goes away while it
+        // waits (a client that disconnects during a slow resume) leaves
+        // neither a stop that never writes its file, drives its hooks or
+        // records `stop_all`, nor a place a later resume would install
+        // (#249 re-review minor 2).
+        let this = Arc::clone(self);
+        let task = tokio::spawn(async move { this.stop_in_turn(place, record, now).await });
+        match task.await {
+            Ok(done) => done,
+            Err(e) => {
+                let mut failures = serde_json::Map::new();
+                failures.insert(
+                    "stop".into(),
+                    json!(format!("the stop did not finish ({e})")),
+                );
+                Err(self.incomplete(failures))
+            }
+        }
+    }
+
+    /// A stop once the flag is set: wait for the lock, then the file, the
+    /// hooks and `stop_all`.
+    async fn stop_in_turn(
+        &self,
+        place: Place,
+        record: StopRecord,
+        now: DateTime<Utc>,
+    ) -> Result<StopView, StopError> {
         let _one = self.serial.lock().await;
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        // Only this stop's place: a resume may have installed it already,
+        // and a stop that came in since keeps its own (#249 re-review
+        // minor 1).
+        drop(place);
         // A resume that held the lock first may have lifted it again.
         self.mark(&record);
         let (current, audited) = match self.snapshot() {
@@ -489,9 +558,15 @@ impl EmergencyStop {
     /// still run, else `storage_unavailable`.
     fn incomplete(&self, failures: serde_json::Map<String, serde_json::Value>) -> StopError {
         tracing::error!(?failures, "the emergency stop did not complete");
-        let processes = ["gateway", "kill_agents", "stop_services", "kill_harness"]
-            .iter()
-            .any(|k| failures.contains_key(*k));
+        let processes = [
+            "gateway",
+            "kill_agents",
+            "stop_services",
+            "kill_harness",
+            "stop",
+        ]
+        .iter()
+        .any(|k| failures.contains_key(*k));
         StopError::Incomplete {
             code: if processes {
                 "sandbox_unavailable"
@@ -553,16 +628,12 @@ impl EmergencyStop {
         let resuming = resuming_path(&self.path);
         let removed = blocking(move || remove_flag(&resuming)).await;
         // Only the stop this resume read: one that came in meanwhile stays,
-        // and one still waiting for the lock takes its place, so nothing
-        // runs between them; it persists, drives and audits itself once it
-        // has the lock (#249 re-review).
+        // and the oldest still waiting for the lock takes its place (and
+        // leaves the line), so nothing runs between them; it persists,
+        // drives and audits itself once it has the lock (#249 re-reviews).
         {
             let mut s = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            let waiting = self
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let waiting = self.line().pop_front().map(|(_, stop)| stop);
             if let Some(stop) = waiting {
                 *s = State::Stopped {
                     since: Some(stop.since),

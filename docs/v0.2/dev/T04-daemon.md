@@ -583,13 +583,18 @@ impl ApprovalBroker {
 - **`kernel/stopped`**：0600，`{since, by, reason?}`，整体写入（临时文件、fsync、rename、目录 fsync）。启动时读它设内存标志；读不出的文件（手写或 `rescue` 留下）
   照样算停止，`since`、`by` 显示为 `null`。`GET /v2/health` 的 `stopped` 带上 `since` 与 `by`。
 - **停止先生效、后审计**：先置内存标志（守卫与调度器读它）。这一步在等待串行锁之前完成，所以即使恢复正在执行它的钩子，停止也立即生效（#249 评审次要 5）。
-  恢复还没清标志时（改名、写 `resume` 期间）置标志什么也不做，所以停止在等锁之前还把自己放进一个待处理槽；恢复要清标志时若槽里有停止，就改为装上这次停止、不跑恢复的钩子（仍答 200，`stopped: true`），停止拿到锁后照常写文件、驱动钩子、写 `stop_all`。两者之间系统从不运行（#249 复审次要 5）。
+  恢复还没清标志时（改名、写 `resume` 期间）置标志什么也不做，所以停止在等锁之前还按到达顺序排进一个等待队列，每个停止占自己的一格（带各自的令牌）；
+  恢复要清标志时若队列里有停止，就取出最早的一个装上、不跑恢复的钩子（仍答 200，`stopped: true`），这次停止拿到锁后照常写文件、驱动钩子、写 `stop_all`。两者之间系统从不运行（#249 复审次要 5）。
+  拿到锁的停止只移除自己那一格：恢复可能已经把它取走了，而之后进来的停止的格子留给下一次恢复。否则（第二次复审次要 1）停止 A 拿到锁时会删掉后来的停止 B 的格子，排在 A 后面的恢复就找不到 B，把系统恢复运行。
+  置标志之后的工作（等锁、写文件、驱动钩子、写 `stop_all`）在独立的任务里运行，调用方只等它的结果（第二次复审次要 2）：客户端在等锁时断开（CLI 的 IO 超时 30 秒，短于 `HOOK_TIMEOUT`），处理函数的 future 被丢弃，
+  这次停止照样写文件、驱动钩子、写 `stop_all`，不会只置了标志却什么都没做（9fdf0aa7 以来的缺口），也不会留下一格让之后的恢复装上一条从没写进磁盘、也没有审计的停止。
+  格子随一个守卫释放：拿到锁时，或者任务根本没拿到锁就被丢弃（关停时运行时丢弃任务、或 panic），都会移除自己那一格。
   之后依次写文件、驱动钩子、写 `stop_all`（`data` 含原因、终止数、各项失败、文件是否写成）。
   - **钩子的顺序**：先推送网关（T05 §4.9：拒绝新的模型请求、切断进行中的流、吊销全部网关令牌），再终止全部 `agent` 进程并冻结新派生，
     再停 `lisa` 与代际服务，最后在 `lisa` 停下后对 `harness` 账户 `kill_all`，清掉 LISA 的 hook 与 MCP 子进程（T06 §4.12.8）。
     网关必须由停止主动推送：只读标志的一方切不断已经在进行的流。启动时读到停止标志，网关也必须以停止状态起来（随接线）。
   - **没完成就不报成功**（#249 评审阻塞 2）：任何一个钩子失败（进程可能还在运行），返回 503 `sandbox_unavailable`；文件或审计写不成，返回 503 `storage_unavailable`。
-    两种情况下停止都照样生效，`details` 为当前状态加 `failures`（逐项写明）。审计写不进不能挡住紧急停止。
+    两种情况下停止都照样生效，`details` 为当前状态加 `failures`（逐项写明）。审计写不进不能挡住紧急停止。停止的任务没有跑完（panic）同样返回 503 `sandbox_unavailable`，`failures.stop` 写明。
     每个钩子同样以 `HOOK_TIMEOUT` 为时限，超时算该步失败：挂住的助手不会一直占着锁，挡住之后所有的停止与恢复（#249 复审）。
 - **再次停止**：本表改为停止期间放行 `stop-all`（原为 503）。F07 §3.9 要求重复的 `stop` 返回当前状态、不写审计。
   重复的停止会再驱动一遍全部钩子（前一次可能失败了），并补上第一次没写成的东西：标志文件不在就写，`stop_all` 没写成就补写（#249 评审次要 3）。
@@ -612,7 +617,9 @@ impl ApprovalBroker {
 - **阻塞 I/O**：标志文件的写、改名与目录 fsync 在 `spawn_blocking` 里执行。
 - 测试：`tests/boot.rs` 的 `an_emergency_stop_holds_until_an_operator_resumes`（含钩子顺序）、`an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through`（含补写 `stop_all`）、
   `a_stop_that_could_not_kill_is_not_reported_done`、`a_repeated_stop_writes_the_flag_the_first_could_not`、`a_failed_resume_never_forgets_the_stop`
-  （kernel 目录不可写加审计失败；改名后崩溃再启动仍为停止）、`a_stop_during_a_slow_resume_takes_effect_at_once`（含钩子超时）、`an_unreadable_stop_flag_still_stops`。
+  （kernel 目录不可写加审计失败；改名后崩溃再启动仍为停止）、`a_stop_during_a_slow_resume_takes_effect_at_once`（含钩子超时）、`an_unreadable_stop_flag_still_stops`，
+  以及等待队列与独立任务：`a_stop_while_a_resume_is_recorded_takes_its_place`、`a_stop_with_the_lock_leaves_only_its_own_place`（A、B、R2 的交错）、
+  `a_stop_whose_caller_goes_away_still_completes`、`a_stop_dropped_before_its_turn_leaves_no_place`（运行时关停时丢弃的停止不留格子）。
 
 ### 4.10 宿主通道
 
