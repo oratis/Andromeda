@@ -800,6 +800,8 @@ struct Hooks {
     resumes: std::sync::atomic::AtomicU32,
     kill_fails: std::sync::atomic::AtomicBool,
     services_fail: std::sync::atomic::AtomicBool,
+    /// `stop_services` never returns.
+    services_hang: std::sync::atomic::AtomicBool,
     /// The resume hook waits for this.
     held: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
 }
@@ -835,7 +837,11 @@ impl andromeda_daemon::stop::StopHooks for Hooks {
         self.service_stops
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let fails = self.services_fail.load(std::sync::atomic::Ordering::SeqCst);
+        let hangs = self.services_hang.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
             if fails {
                 Err("lisa did not stop".into())
             } else {
@@ -1331,6 +1337,105 @@ async fn a_stop_during_a_slow_resume_takes_effect_at_once() {
     kernel.stop("test").await;
 }
 
+/// #249 re-review minor 5: a stop that comes in while a resume is still
+/// recording itself (its audit write held up here) takes the resume's
+/// place. The flag never drops, no resume hook runs, and the stop then
+/// writes its flag file, drives its hooks and records `stop_all`.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the writer stays paused across the calls
+async fn a_stop_while_a_resume_is_recorded_takes_its_place() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    let before = hooks.calls().len();
+    let resuming = f.kernel().join("stopped.resuming");
+    let paused = kernel.writer.faults().pause.lock().unwrap();
+    let ((resumed, body), (stopped, stop_body)) =
+        tokio::join!(call(&router, operator, "POST", "/v2/resume", ""), async {
+            // The resume has set the flag file aside and waits for its
+            // record: a stop now finds the state still stopped.
+            while !resuming.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(kernel.stopped.load(Ordering::SeqCst));
+                drop(paused);
+            };
+            let (stop, ()) =
+                tokio::join!(call(&router, operator, "POST", "/v2/stop-all", ""), release);
+            stop
+        });
+    assert_eq!((resumed, stopped), (200, 200), "{body} {stop_body}");
+    assert_eq!(body["stopped"], true, "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert!(f.kernel().join("stopped").exists());
+    assert!(!resuming.exists());
+    assert_eq!(
+        hooks.calls()[before..],
+        [
+            "gateway:true",
+            "kill_agents",
+            "stop_services",
+            "kill_harness"
+        ]
+    );
+    let kinds = f.kinds();
+    assert_eq!(kinds.iter().filter(|k| *k == "resume").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| *k == "stop_all").count(), 2);
+    kernel.stop("test").await;
+}
+
+/// #249 re-review NOTE: a stop hook that never returns (a hung helper) is
+/// cut off after the hook timeout, reported as 503 with the step that
+/// timed out, and does not keep the lock from the next resume.
+#[tokio::test]
+async fn a_stop_hook_that_hangs_is_cut_off() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    hooks.services_hang.store(true, Ordering::SeqCst);
+    kernel.emergency.set_hooks(hooks.clone());
+    kernel
+        .emergency
+        .set_hook_timeout(std::time::Duration::from_millis(200));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        call(&router, operator, "POST", "/v2/stop-all", ""),
+    )
+    .await
+    .expect("the stop answers");
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "sandbox_unavailable");
+    assert!(
+        body["details"]["failures"]["stop_services"]
+            .as_str()
+            .is_some_and(|m| m.contains("timed out")),
+        "{body}"
+    );
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    // The steps after it still ran, and the lock is free again.
+    assert_eq!(
+        hooks.calls().last().map(String::as_str),
+        Some("kill_harness")
+    );
+    hooks.services_hang.store(false, Ordering::SeqCst);
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    kernel.stop("test").await;
+}
+
 /// T04-8: a flag file that does not parse (written by hand or by
 /// `rescue`) still means stopped, with nothing to show for when or who;
 /// a resume clears it.
@@ -1353,5 +1458,11 @@ async fn an_unreadable_stop_flag_still_stops() {
     assert_eq!(status, 200);
     assert!(!kernel.stopped.load(Ordering::SeqCst));
     assert!(!f.kernel().join("stopped").exists());
+    kernel.stop("test").await;
+    // #249 re-review NOTE: a flag that cannot be read for another reason
+    // than not being there (here a directory) still means stopped.
+    fs::create_dir(f.kernel().join("stopped")).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.stopped.load(Ordering::SeqCst));
     kernel.stop("test").await;
 }

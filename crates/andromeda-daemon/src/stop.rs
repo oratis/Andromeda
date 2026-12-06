@@ -22,7 +22,10 @@
 //! record cannot be written, the file is renamed back; if even that fails,
 //! the `.resuming` file still keeps the next start stopped. Then the flag
 //! is cleared, the gateway told, the helper's spawn block lifted and
-//! startup steps 13 and 14 run again, within [`HOOK_TIMEOUT`].
+//! startup steps 13 and 14 run again, within [`HOOK_TIMEOUT`]. A stop that
+//! came in while the resume held the lock takes the resume's place
+//! instead: the flag stays set, no resume hook runs, and the stop runs
+//! once it has the lock.
 //!
 //! A file that does not parse (written by hand, or by `rescue`) still
 //! means stopped, with no time or principal to show.
@@ -103,7 +106,8 @@ impl StopHooks for NoHooks {
     }
 }
 
-/// How long a resume waits for its hooks (a stop waits for the resume).
+/// How long a resume waits for its hooks (a stop waits for the resume), and
+/// a stop for each of its own.
 pub const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `kernel/stopped` while a resume is being recorded.
@@ -238,6 +242,9 @@ pub struct EmergencyStop {
     state: RwLock<State>,
     /// One stop or resume at a time; a stop sets the flag before it waits.
     serial: tokio::sync::Mutex<()>,
+    /// A stop waiting for `serial`: a resume about to lift the stop
+    /// installs it instead (#249 re-review).
+    pending: std::sync::Mutex<Option<StopRecord>>,
     audit: AuditLog,
     hooks: RwLock<Arc<dyn StopHooks>>,
     /// [`HOOK_TIMEOUT`], in milliseconds.
@@ -294,6 +301,7 @@ impl EmergencyStop {
             flag,
             state: RwLock::new(state),
             serial: tokio::sync::Mutex::new(()),
+            pending: std::sync::Mutex::new(None),
             audit,
             hooks: RwLock::new(Arc::new(NoHooks)),
             hook_timeout_ms: std::sync::atomic::AtomicU64::new(
@@ -307,7 +315,8 @@ impl EmergencyStop {
         *self.hooks.write().unwrap_or_else(PoisonError::into_inner) = hooks;
     }
 
-    /// How long a resume waits for its hooks (tests shorten it).
+    /// How long a resume waits for its hooks, and a stop for each of its
+    /// own (tests shorten it).
     pub fn set_hook_timeout(&self, timeout: std::time::Duration) {
         self.hook_timeout_ms.store(
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
@@ -393,9 +402,19 @@ impl EmergencyStop {
             reason: reason.map(|r| escape_reason(&r)),
         };
         // In effect before waiting: a resume may hold the lock while its
-        // hooks run (it then leaves this stop in place).
+        // hooks run (it then leaves this stop in place). `mark` does nothing
+        // while stopped, so a resume that has not lifted the stop yet finds
+        // this one waiting and installs it instead (#249 re-review).
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| record.clone());
         self.mark(&record);
         let _one = self.serial.lock().await;
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         // A resume that held the lock first may have lifted it again.
         self.mark(&record);
         let (current, audited) = match self.snapshot() {
@@ -418,7 +437,7 @@ impl EmergencyStop {
                 )),
             );
         }
-        let (killed, harness) = drive(&*self.hooks(), &mut failures).await;
+        let (killed, harness) = drive(&*self.hooks(), self.hook_timeout(), &mut failures).await;
         if !audited {
             let stop = current.unwrap_or(record);
             let mut event = AuditEvent::new("stop_all", stop.by, "emergency stop");
@@ -533,10 +552,25 @@ impl EmergencyStop {
         }
         let resuming = resuming_path(&self.path);
         let removed = blocking(move || remove_flag(&resuming)).await;
-        // Only the stop this resume read: one that came in meanwhile stays.
+        // Only the stop this resume read: one that came in meanwhile stays,
+        // and one still waiting for the lock takes its place, so nothing
+        // runs between them; it persists, drives and audits itself once it
+        // has the lock (#249 re-review).
         {
             let mut s = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            if *s == before {
+            let waiting = self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(stop) = waiting {
+                *s = State::Stopped {
+                    since: Some(stop.since),
+                    by: Some(stop.by),
+                    record: Some(stop),
+                    audited: false,
+                };
+            } else if *s == before {
                 self.flag.store(false, Ordering::SeqCst);
                 *s = State::Running;
             }
@@ -575,32 +609,45 @@ impl EmergencyStop {
 }
 
 /// A stop's hooks in order: the gateway, the agents, the services, then
-/// LISA's leftovers. Each failure goes into `failures` under its name;
-/// returns how many agent and harness processes were killed.
+/// LISA's leftovers, each within `limit` so a hung helper cannot hold the
+/// lock for every later stop and resume. Each failure goes into `failures`
+/// under its name; returns how many agent and harness processes were
+/// killed.
 async fn drive(
     hooks: &dyn StopHooks,
+    limit: std::time::Duration,
     failures: &mut serde_json::Map<String, serde_json::Value>,
 ) -> (serde_json::Value, serde_json::Value) {
     let (mut killed, mut harness) = (json!(null), json!(null));
-    if let Err(e) = hooks.gateway(true).await {
+    if let Err(e) = within(limit, hooks.gateway(true)).await {
         failures.insert("gateway".into(), json!(e));
     }
-    match hooks.kill_agents().await {
+    match within(limit, hooks.kill_agents()).await {
         Ok(n) => killed = json!(n),
         Err(e) => {
             failures.insert("kill_agents".into(), json!(e));
         }
     }
-    if let Err(e) = hooks.stop_services().await {
+    if let Err(e) = within(limit, hooks.stop_services()).await {
         failures.insert("stop_services".into(), json!(e));
     }
-    match hooks.kill_harness().await {
+    match within(limit, hooks.kill_harness()).await {
         Ok(n) => harness = json!(n),
         Err(e) => {
             failures.insert("kill_harness".into(), json!(e));
         }
     }
     (killed, harness)
+}
+
+/// `hook`, or a failure once `limit` has passed.
+async fn within<T>(
+    limit: std::time::Duration,
+    hook: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, hook)
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {limit:?}")))
 }
 
 /// `kernel/stopped` → `kernel/stopped.resuming` (nothing to set aside when
