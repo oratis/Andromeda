@@ -528,8 +528,9 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 T06 的 `EgressProxy::handle`；
 origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-gateway` 依赖 `andromeda-executor`，网关的服务入口接收一个注入的分派钩子
 （`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>, slot: ConnectionSlot); }`）。
-**`andromedad` 的适配器实现 `Handoff`**：`claims` 调 T06 的 `egress::route`，`handle` 把连接、已读字节和 `ConnectionSlot` 原样传进 `EgressProxy::handle`；
-T06 在 `lease()` 成功之后释放 `slot`（§4.6.3 现状“出网隧道不占网关的连接名额”）。未注入时非 origin-form 一律 400。
+**`andromedad` 的适配器实现 `Handoff`**：`claims` 调 T06 的 `egress::route`，`handle` 把连接、已读字节和 `ConnectionSlot` 原样传进 `EgressProxy::handle(stream, read, slot)`；
+代理拿到隧道租约（`lease()` 成功）之后丢弃 `slot`，名额随之放回（§4.6.3 现状“出网隧道不占网关的连接名额”；T06 §4.9.3“与 T05 监听器的关系”）。
+`EgressProxy::handle` 对 `slot` 只要求“丢弃即放回”（泛型 `Slot: Send`），所以 `andromeda-executor` 也不依赖网关。未注入时非 origin-form 一律 400。
 代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
 
 #### 4.6.2 网关令牌
@@ -630,7 +631,7 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   - **出网隧道不占网关的连接名额**：名额在接受连接时取；请求行判定为出网代理的请求后，名额随连接以 `ConnectionSlot` 交给 `Handoff::handle`，
     代理在自己计数之后（读完请求头、核对凭据、拿到隧道租约）释放它，此后隧道的数量由 T06 按凭据限制，一次并行的 `npm install` 占不满 `max_connections`。
     没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。
-    分工同 §4.6.1：`andromedad` 的适配器实现 `Handoff`，把 `ConnectionSlot` 原样传进 T06 的 `EgressProxy::handle`，T06 在 `lease()` 成功之后释放它。
+    分工同 §4.6.1：`andromedad` 的适配器实现 `Handoff`，把 `ConnectionSlot` 原样传进 T06 的 `EgressProxy::handle(stream, read, slot)`，代理拿到隧道租约之后丢弃它（#158）。
   - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
   - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
   - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
