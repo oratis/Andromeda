@@ -113,16 +113,40 @@ pub struct Metering {
     counts: Arc<Mutex<Counts>>,
     /// Set when the ledger fails a record: from then on new requests are
     /// refused (§4.8.4, "rather unavailable than unaudited").
-    ledger_failed: Arc<AtomicBool>,
+    ledger_failed: Arc<LedgerHealth>,
     queue: Duration,
     global: Arc<Semaphore>,
-    providers: Mutex<HashMap<ProviderId, (u32, Arc<Semaphore>)>>,
+    /// One semaphore per provider and limit: requests of two generations
+    /// with different limits each use their own, so a reload that goes back
+    /// and forth does not hand out a fresh set of permits each time.
+    providers: Mutex<HashMap<(ProviderId, u32), Arc<Semaphore>>>,
     clock: Arc<Clock>,
     /// Finished requests on their way to the ledger.
     settled: UnboundedSender<Settled>,
     /// Taken by the settling task when the first request starts it.
     settling: Mutex<Option<UnboundedReceiver<Settled>>>,
     started: Once,
+}
+
+/// Whether the ledger has failed, and how (for `doctor`).
+#[derive(Debug, Default)]
+struct LedgerHealth {
+    failed: AtomicBool,
+    reason: Mutex<Option<String>>,
+}
+
+impl LedgerHealth {
+    fn fail(&self, reason: String) {
+        self.reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(reason);
+        self.failed.store(true, Ordering::SeqCst);
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
 }
 
 /// A finished request for the ledger, with the in-flight count it gives
@@ -187,8 +211,8 @@ impl Metering {
                     // Concurrently: a ledger that batches its writes must
                     // not hold up the requests behind this one.
                     tokio::spawn(async move {
-                        if ledger.record_model(record).await.is_err() {
-                            ledger_failed.store(true, Ordering::SeqCst);
+                        if let Err(error) = ledger.record_model(record).await {
+                            ledger_failed.fail(error.0);
                         }
                         // Only now does the request leave the in-flight
                         // counts: until the ledger counts it, they do.
@@ -223,7 +247,18 @@ impl Metering {
     /// Whether a ledger failure has closed the gateway.
     #[must_use]
     pub fn ledger_failed(&self) -> bool {
-        self.ledger_failed.load(Ordering::SeqCst)
+        self.ledger_failed.failed()
+    }
+
+    /// The first ledger failure's message, for `doctor` and the posture
+    /// report.
+    #[must_use]
+    pub fn ledger_failure(&self) -> Option<String> {
+        self.ledger_failed
+            .reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
@@ -316,22 +351,19 @@ impl Metering {
         }
     }
 
-    /// The provider's semaphore; a new limit (a new generation) gets a new
-    /// one, and requests holding the old one finish on it.
+    /// The provider's semaphore for its current limit. A new limit (a new
+    /// generation) gets its own; requests of the old one finish on theirs.
     fn provider_permits(&self, provider: &Provider) -> Arc<Semaphore> {
         let limit = provider.limits.max_concurrency;
         let mut providers = self
             .providers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match providers.get(&provider.id) {
-            Some((current, semaphore)) if *current == limit => Arc::clone(semaphore),
-            _ => {
-                let semaphore = Arc::new(Semaphore::new(limit as usize));
-                providers.insert(provider.id.clone(), (limit, Arc::clone(&semaphore)));
-                semaphore
-            }
-        }
+        Arc::clone(
+            providers
+                .entry((provider.id.clone(), limit))
+                .or_insert_with(|| Arc::new(Semaphore::new(limit as usize))),
+        )
     }
 
     /// G14–G16.
@@ -380,7 +412,7 @@ struct Settle {
     model: Option<String>,
     charge: Charge,
     settled: UnboundedSender<Settled>,
-    ledger_failed: Arc<AtomicBool>,
+    ledger_failed: Arc<LedgerHealth>,
     clock: Arc<Clock>,
 }
 
@@ -416,7 +448,8 @@ impl Settle {
         if self.settled.send(Settled { record, in_flight }).is_err() {
             // The settling task is gone (the runtime is shutting down): the
             // record cannot reach the ledger.
-            self.ledger_failed.store(true, Ordering::SeqCst);
+            self.ledger_failed
+                .fail("the settling task has stopped".to_owned());
         }
     }
 }

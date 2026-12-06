@@ -105,6 +105,32 @@ struct Script {
     outcome: Outcome,
     /// Waits for this before it answers.
     hold: Option<Arc<Notify>>,
+    /// Answers with a body that sends `body` and then nothing, as a stream
+    /// does; the tap finishes when the client drops it.
+    stream: bool,
+}
+
+/// A streamed body after its first frame: pending until dropped.
+struct Held(Option<Box<dyn Tap>>);
+
+impl http_body::Body for Held {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, std::io::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(mut tap) = self.0.take() {
+            tap.finish(Outcome::ClientAborted);
+        }
+    }
 }
 
 const ANSWER: &str = r#"{"content":[],"usage":{"input_tokens":10,"output_tokens":5}}"#;
@@ -115,6 +141,7 @@ fn answer() -> Script {
         body: ANSWER,
         outcome: Outcome::Complete,
         hold: None,
+        stream: false,
     }
 }
 
@@ -165,12 +192,15 @@ impl TappedForward for FakeUpstream {
                 tap.status(script.status);
                 tap.observe(script.body.as_bytes());
             }
-            tap.finish(script.outcome);
-            let mut response = Response::new(
+            let body = if script.stream {
+                Held(Some(tap)).boxed()
+            } else {
+                tap.finish(script.outcome);
                 Empty::<Bytes>::new()
                     .map_err(|never| match never {})
-                    .boxed(),
-            );
+                    .boxed()
+            };
+            let mut response = Response::new(body);
             response
                 .headers_mut()
                 .insert("x-andromeda-request-id", request_id.parse().unwrap());
@@ -185,6 +215,8 @@ struct FakeLedger {
     records: Mutex<Vec<ModelUsageRecord>>,
     seeded: Mutex<HashMap<LedgerKey, Usage>>,
     fail: AtomicBool,
+    /// Answers one total fewer than asked.
+    short: AtomicBool,
     /// When set, a record waits for it before it counts.
     gate: Mutex<Option<Arc<Notify>>>,
 }
@@ -233,6 +265,11 @@ impl UsageLedger for FakeLedger {
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
         let seeded = self.seeded.lock().unwrap();
         let records = self.records.lock().unwrap();
+        let keys = if self.short.load(Ordering::SeqCst) {
+            &keys[1..]
+        } else {
+            keys
+        };
         keys.iter()
             .map(|key| {
                 let mut total = seeded.get(key).cloned().unwrap_or_default();
@@ -252,22 +289,29 @@ struct Rig {
     metering: Arc<Metering>,
     upstream: Arc<FakeUpstream>,
     ledger: Arc<FakeLedger>,
+    /// The clock; starts at [`new_years_eve`].
+    now: Arc<Mutex<DateTime<Utc>>>,
 }
 
 fn rig(budgets: Budgets, config: &GatewayConfig) -> Rig {
     let upstream = FakeUpstream::new();
     let ledger = Arc::new(FakeLedger::default());
+    let now = Arc::new(Mutex::new(new_years_eve()));
     let metering = Metering::new(
         Arc::clone(&upstream) as Arc<dyn TappedForward>,
         Arc::clone(&ledger) as Arc<dyn UsageLedger>,
         budgets,
         config,
     )
-    .with_clock(Arc::new(new_years_eve));
+    .with_clock({
+        let now = Arc::clone(&now);
+        Arc::new(move || *now.lock().unwrap())
+    });
     Rig {
         metering: Arc::new(metering),
         upstream,
         ledger,
+        now,
     }
 }
 
@@ -759,8 +803,235 @@ async fn a_failed_ledger_closes_the_gateway() {
         200
     );
     assert!(rig.metering.ledger_failed());
+    assert_eq!(rig.metering.ledger_failure().as_deref(), Some("disk full"));
     let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
     assert_eq!(answer.status, 500);
     assert_eq!(answer.body["details"]["reason"], "ledger_unavailable");
     assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Starts `ask` in a task that the fake upstream holds until `hold` is
+/// notified; returns once the request has reached the upstream.
+async fn held(
+    rig: &Arc<Rig>,
+    models: &Arc<CompiledModels>,
+    request: &Ask<'_>,
+    hold: &Arc<Notify>,
+) -> tokio::task::JoinHandle<u16> {
+    let before = rig.upstream.calls.load(Ordering::SeqCst);
+    rig.upstream.play(Script {
+        hold: Some(Arc::clone(hold)),
+        ..answer()
+    });
+    let task = {
+        let rig = Arc::clone(rig);
+        let admitted = admitted(models, request);
+        tokio::spawn(async move { ask(&rig.metering, admitted).await.status })
+    };
+    while rig.upstream.calls.load(Ordering::SeqCst) == before {
+        tokio::task::yield_now().await;
+    }
+    rig.upstream.play(answer());
+    task
+}
+
+/// Adversarial (#201 review): a request in flight counts in every window
+/// a check looks at while it is in flight, across midnight and into a new
+/// month, and then in the window it completed in. `requests` stays exact.
+#[tokio::test]
+async fn in_flight_requests_count_across_midnight_and_the_month() {
+    let models = models(ROUTES, None);
+    for (budgets, key) in [
+        (
+            Budgets {
+                daily: requests(1),
+                ..Budgets::default()
+            },
+            "2027-01-01",
+        ),
+        (
+            Budgets {
+                monthly: requests(1),
+                ..Budgets::default()
+            },
+            "2027-01",
+        ),
+        (
+            Budgets {
+                unattributed_daily: requests(1),
+                ..Budgets::default()
+            },
+            "2027-01-01",
+        ),
+    ] {
+        let rig = Arc::new(rig(budgets, &GatewayConfig::default()));
+        let hold = Arc::new(Notify::new());
+        let first = held(&rig, &models, &chat("claude-a"), &hold).await;
+        *rig.now.lock().unwrap() = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 10).unwrap();
+        let during = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+        assert_eq!(
+            during.status, 429,
+            "{key}: admitted yesterday, still in flight"
+        );
+        assert_eq!(during.body["details"]["key"], key);
+        assert_eq!(during.body["details"]["used"], 1);
+        hold.notify_one();
+        assert_eq!(first.await.unwrap(), 200);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let records = rig.ledger.records();
+        assert_eq!(
+            records[0].at,
+            Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 10).unwrap()
+        );
+        let after = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+        assert_eq!(after.status, 429, "{key}: now in the ledger's new window");
+    }
+}
+
+/// Adversarial (#201 review): a ledger that answers fewer totals than
+/// asked never lets a budget count as unused.
+#[tokio::test]
+async fn a_ledger_that_answers_short_fails_closed() {
+    let rig = rig(
+        Budgets {
+            daily: requests(10),
+            monthly: requests(10),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    rig.ledger.short.store(true, Ordering::SeqCst);
+    let models = models(ROUTES, None);
+    let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 500);
+    assert_eq!(answer.body["details"]["reason"], "ledger_totals");
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+/// Adversarial (#201 review): a client that leaves while queued at G13
+/// gives back its in-flight count and takes no permit with it.
+#[tokio::test]
+async fn a_client_that_leaves_while_queued_gives_its_place_back() {
+    let config = GatewayConfig {
+        max_upstream_concurrency: 1,
+        queue_timeout_seconds: 30,
+        ..GatewayConfig::default()
+    };
+    let rig = Arc::new(rig(
+        Budgets {
+            daily: requests(2),
+            ..Budgets::default()
+        },
+        &config,
+    ));
+    let models = models(ROUTES, None);
+    let hold = Arc::new(Notify::new());
+    let first = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let queued = {
+        let rig = Arc::clone(&rig);
+        let admitted = admitted(&models, &chat("claude-a"));
+        tokio::spawn(async move { ask(&rig.metering, admitted).await.status })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!queued.is_finished(), "waiting for the permit");
+    queued.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+    // With its count gone, a third request passes G12 (one of two in
+    // flight) and queues for the permit instead of being refused.
+    let third = {
+        let rig = Arc::clone(&rig);
+        let admitted = admitted(&models, &chat("claude-a"));
+        tokio::spawn(async move { ask(&rig.metering, admitted).await.status })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!third.is_finished(), "admitted and queued, not refused");
+    hold.notify_one();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(third.await.unwrap(), 200, "the permit was free for it");
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+/// Adversarial (#201 review): a client that drops a stream midway gives
+/// both permits back and is charged as aborted, its output estimated.
+#[tokio::test]
+async fn a_stream_dropped_midway_gives_its_permits_back_and_is_charged() {
+    let config = GatewayConfig {
+        max_upstream_concurrency: 1,
+        queue_timeout_seconds: 1,
+        ..GatewayConfig::default()
+    };
+    let rig = rig(Budgets::default(), &config);
+    let models = models(ROUTES, None);
+    rig.upstream.play(Script {
+        stream: true,
+        body: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":1}}}\n\n",
+        ..answer()
+    });
+    let response = rig
+        .metering
+        .forward(admitted(&models, &chat("claude-a")))
+        .await;
+    assert_eq!(response.status(), 200);
+    rig.upstream.play(answer());
+    let busy = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(busy.status, 503, "an open stream holds its permits");
+    drop(response);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let record = rig.ledger.records().pop().expect("the aborted stream");
+    assert_eq!(
+        (record.outcome, record.source),
+        (Outcome::ClientAborted, Source::Estimated)
+    );
+    // The reported input, and the request's own limit as output.
+    assert_eq!((record.tokens.input, record.tokens.output), (120, 100));
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+}
+
+/// Adversarial (#201 review, T05 §4.8.4 现状): a request waiting for its
+/// provider's permit holds no global one, so other providers go on.
+#[tokio::test]
+async fn a_provider_at_its_limit_holds_no_global_permit_while_it_waits() {
+    let config = GatewayConfig {
+        max_upstream_concurrency: 2,
+        queue_timeout_seconds: 2,
+        ..GatewayConfig::default()
+    };
+    let rig = Arc::new(rig(Budgets::default(), &config));
+    let models = models(
+        &format!("{ROUTES}[[allow]]\nprovider = \"gemini\"\nmodels = [\"gemini-*\"]\n"),
+        Some("schema = 1\n[[provider]]\nid = \"anthropic\"\nlimits = { max_concurrency = 1 }\n"),
+    );
+    let hold = Arc::new(Notify::new());
+    let first = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let second = {
+        let rig = Arc::clone(&rig);
+        let admitted = admitted(&models, &chat("claude-a"));
+        tokio::spawn(async move { ask(&rig.metering, admitted).await.status })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        rig.upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the second waits for anthropic's permit"
+    );
+    let gemini = Ask {
+        path: "/gemini/v1beta/models/gemini-a:generateContent",
+        ..chat("gemini-a")
+    };
+    let started = tokio::time::Instant::now();
+    let answer = ask(&rig.metering, admitted(&models, &gemini)).await;
+    assert_eq!(answer.status, 200, "the free global permit is still free");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    hold.notify_one();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(second.await.unwrap(), 200);
 }

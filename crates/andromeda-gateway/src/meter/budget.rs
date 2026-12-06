@@ -38,10 +38,16 @@ pub enum LedgerKey {
     OriginDay(String, NaiveDate),
 }
 
-/// What a request's in-flight count is kept under.
+/// What a request's in-flight count is kept under: the kind of scope, not
+/// its window. A request is recorded in the window where it completes, so
+/// while it is in flight it counts in its admission window and in every
+/// later one a check looks at (#201 review: across midnight and the month).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum CountKey {
-    Ledger(LedgerKey),
+    Day,
+    Month,
+    UnattributedDay,
+    OriginDay(&'static str),
     /// A token's own budget: its use lives in memory only (§4.8.2).
     Token(Uuid),
 }
@@ -70,6 +76,8 @@ pub(super) struct Scope {
     key: String,
     origin: Option<&'static str>,
     count: CountKey,
+    /// The ledger total it is checked against; `None` for a token.
+    ledger: Option<LedgerKey>,
     budget: Budget,
     /// When the window starts again; `None` for a token's budget, which
     /// lasts as long as the token.
@@ -112,7 +120,8 @@ pub(super) fn scopes(
             name: "day",
             key: day_key.clone(),
             origin: None,
-            count: CountKey::Ledger(LedgerKey::Day(today)),
+            count: CountKey::Day,
+            ledger: Some(LedgerKey::Day(today)),
             budget: budgets.daily.clone(),
             resets_at: tomorrow,
         },
@@ -120,7 +129,8 @@ pub(super) fn scopes(
             name: "month",
             key: format!("{year:04}-{month:02}"),
             origin: None,
-            count: CountKey::Ledger(LedgerKey::Month { year, month }),
+            count: CountKey::Month,
+            ledger: Some(LedgerKey::Month { year, month }),
             budget: budgets.monthly.clone(),
             resets_at: next_month,
         },
@@ -130,7 +140,8 @@ pub(super) fn scopes(
             name: "unattributed_day",
             key: day_key.clone(),
             origin: None,
-            count: CountKey::Ledger(LedgerKey::UnattributedDay(today)),
+            count: CountKey::UnattributedDay,
+            ledger: Some(LedgerKey::UnattributedDay(today)),
             budget: budgets.unattributed_daily.clone(),
             resets_at: tomorrow,
         }),
@@ -140,7 +151,8 @@ pub(super) fn scopes(
             name: "origin_day",
             key: day_key,
             origin: Some(origin),
-            count: CountKey::Ledger(LedgerKey::OriginDay(origin.to_owned(), today)),
+            count: CountKey::OriginDay(origin),
+            ledger: Some(LedgerKey::OriginDay(origin.to_owned(), today)),
             budget: budgets
                 .origin_daily
                 .get(origin)
@@ -155,6 +167,7 @@ pub(super) fn scopes(
             key: token.id.to_string(),
             origin: None,
             count: CountKey::Token(token.id),
+            ledger: None,
             budget: budget.clone(),
             resets_at: None,
         });
@@ -213,7 +226,9 @@ impl Drop for InFlight {
 ///
 /// # Errors
 /// 429 `budget_exhausted` with the scope, key, dimension, limit, use and
-/// (for a window) `resets_at` and `retry-after`.
+/// (for a window) `resets_at` and `retry-after`; 500 `internal_error`
+/// (`ledger_totals`) when the ledger answers fewer totals than asked: a
+/// budget is never taken as unused because the ledger did not say.
 pub(super) fn precheck(
     counts: &Arc<Mutex<Counts>>,
     ledger: &dyn UsageLedger,
@@ -227,23 +242,27 @@ pub(super) fn precheck(
         .collect();
     let keys: Vec<LedgerKey> = limited
         .iter()
-        .filter_map(|scope| match &scope.count {
-            CountKey::Ledger(key) => Some(key.clone()),
-            CountKey::Token(_) => None,
-        })
+        .filter_map(|scope| scope.ledger.clone())
         .collect();
-    let mut totals = if keys.is_empty() {
+    let totals = if keys.is_empty() {
         Vec::new()
     } else {
         ledger.totals(&keys)
+    };
+    if totals.len() != keys.len() {
+        return Err(Refusal::new(
+            500,
+            "internal_error",
+            "the usage ledger did not give a total for every budget",
+        )
+        .with_reason("ledger_totals"));
     }
-    .into_iter();
+    let mut totals = totals.into_iter();
     for scope in limited {
-        let mut used = match &scope.count {
-            // A ledger that answers fewer totals than asked counts as
-            // nothing used; the requests in flight still count.
-            CountKey::Ledger(_) => totals.next().unwrap_or_default(),
-            CountKey::Token(id) => guard.tokens.get(id).cloned().unwrap_or_default(),
+        let mut used = match (&scope.ledger, &scope.count) {
+            (Some(_), _) => totals.next().unwrap_or_default(),
+            (None, CountKey::Token(id)) => guard.tokens.get(id).cloned().unwrap_or_default(),
+            (None, _) => Usage::default(),
         };
         used.requests = used
             .requests

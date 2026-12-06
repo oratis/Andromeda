@@ -902,6 +902,19 @@ pub trait UsageLedger: Send + Sync {
 - **G13**：先取服务商的许可，再取全局许可，合计等待不超过 `queue_timeout_seconds`，超时回 503 `gateway_busy`。服务商在上限时，等待中的请求不占全局许可。
 - **A 模式（会话归属）与 `evaluate_model_call` 移到 T05-16**：只有读 `X-Andromeda-Session` 才会有带会话的请求。在那之前，带这个头的请求一律 403 `forbidden`（`session_invalid`），不当作未归属处理（对抗测试 `a_session_header_is_refused_not_ignored`）。
 - **审计在 T05-10 的第二个 PR**：`model.request`、未认证请求的 60 秒聚合、`budget.exceeded` 去重、G6–G9 被拒的已认证请求都在那里。这个 PR 不写审计。
+  审计 PR 合并之前 T05-10 不算完成，`andromedad` 也不得接入 `Metering`（§4.12）。
+- **跨窗口的在途计数（#201 复审）**：在途数按作用域的种类计（日、月、未归属日、来源日、令牌），不按日期。账本按完成时间记账，所以一个请求在途时，计入它准入时的窗口，以及其间检查到的每个后续窗口。
+  23:59:50 准入、00:00:20 结束的流，在新一天的检查里也算在途，`requests` 跨午夜、跨月照样精确（对抗测试 `in_flight_requests_count_across_midnight_and_the_month`）。
+- **账本少返回合计时不放行（#201 复审）**：`totals` 返回的条数少于所问的，就回 500 `internal_error`（`reason = "ledger_totals"`），绝不当作没用过（对抗测试 `a_ledger_that_answers_short_fails_closed`）。
+- **取消与许可的对抗测试（#201 复审）**：
+  - 在 G13 排队时离开的客户端，交回在途计数，不带走许可（`a_client_that_leaves_while_queued_gives_its_place_back`）；
+  - 流到一半被丢弃的，两个许可都还回，按 `ClientAborted` 记账，输出按估算（`a_stream_dropped_midway_gives_its_permits_back_and_is_charged`）；
+  - 服务商在上限时，等待中的请求不占全局许可（`a_provider_at_its_limit_holds_no_global_permit_while_it_waits`）。
+- **其余**：
+  - 服务商信号量按（服务商, 上限）各一个，重载期间新旧代际交替到达时不会一再发出整套新许可；
+  - 账本失败的第一条错误文本由 `Metering::ledger_failure()` 给 `doctor`；
+  - 令牌在途时被 `forget_token`，结算会给它留下一个很小的用量条目，不影响别的令牌，接受；
+  - 预算拒绝的措辞与 F05 §3.5 对齐、加 `Operator:` 提示，随 T05-11 的服务商形状错误体一起做。
 
 ### 4.9 网关生成的错误
 
@@ -1043,6 +1056,10 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 账本或审计写入失败 | 500 `internal_error`，拒绝新请求；在途请求完成后再尝试写入 |
 | 令牌文件损坏 | 视为空列表并告警；LISA 下次重启拿新令牌，期间其请求 401 |
 | `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
+| 账本少返回了合计（适配器的缺陷） | 500 `internal_error`（`details.reason = "ledger_totals"`），不把那个预算当作没用过（§4.8.4 现状） |
+
+**接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录）合并之前，
+`andromedad` 不得把 `meter::Metering` 接进运行中的网关——宁可不可用，不可无审计。在那之前 T05-10 保持未完成。
 
 ### 4.13 并发、持久化、性能预算与依赖
 
@@ -1164,7 +1181,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto`；按请求行把 `CONNECT`/绝对 URI 交给 T06 出网代理的分派钩子（§4.6.1） | T05-5、T05-6、T06-11 | M1 | 4 人日 |
 | T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
 | T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
-| T05-10 | 归属（B 模式）、预检与在途计数、上游并发许可、`UsageLedger` 接入；`model.request` 审计、`budget.exceeded` 去重、监听器的审计接收端（未认证请求的 60 秒聚合记录、G6–G9 被拒的已认证请求的 `model.request`，§4.6.3 现状）。分两个 PR，计量在前、审计在后（§4.8.4 现状）；`evaluate_model_call` 接入移到 T05-16 | T05-9、T03 账本 | M1 | 3 人日 |
+| T05-10 | 归属（B 模式）、预检与在途计数、上游并发许可、`UsageLedger` 接入；`model.request` 审计、`budget.exceeded` 去重、监听器的审计接收端（未认证请求的 60 秒聚合记录、G6–G9 被拒的已认证请求的 `model.request`，§4.6.3 现状）。分两个 PR，计量在前、审计在后（§4.8.4 现状），审计 PR 合并之前本项不算完成，`andromedad` 也不得接入 `Metering`（§4.12），审计 PR 排在 T05-11 之前；`evaluate_model_call` 接入移到 T05-16 | T05-9、T03 账本 | M1 | 3 人日 |
 | T05-11 | 服务商形状的错误、紧急停止对接、上游鉴权错误体替换 | T05-8、T04-8 | M1 | 1.5 人日 |
 | T05-12 | 探测端点、`last_probe`、`model.route` 验证钩子 | T05-8 | M1 | 1.5 人日 |
 | T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |
