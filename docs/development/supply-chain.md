@@ -99,7 +99,7 @@ apt 层的缓存随这个值失效，不需要另做周期性的缓存失效。
 
 ## 残余风险
 
-下面两项是已知的、目前接受的风险。改动其中任一处的 PR 要同时更新这里。
+下面两项是本文档记录的已知残余风险，都还没有解决。改动其中任一处的 PR 要同时更新这里。
 
 **Debian 快照走明文 http，构建时又关掉了 `Acquire::Check-Valid-Until`**（[`apt-sources.sh`](../../images/linux/scripts/apt-sources.sh) 的 `snapshot` 模式）。
 
@@ -108,15 +108,17 @@ apt 层的缓存随这个值失效，不需要另做周期性的缓存失效。
 - 签名校验仍然生效，所以攻击者注入不了 Debian 没签过的代码。
 - 计划中的缓解办法（二选一，都未实现）：
   - 先从快照装 `ca-certificates`，再把快照改成 https；
-  - 或者核对 `InRelease` 的 `Date:` 与 `ARG DEBIAN_SNAPSHOT` 的时间戳一致，不一致就让构建失败。
-- 发布的镜像（`rolling` 模式）不关这项检查，不受影响。
+  - 或者核对 `InRelease` 的 `Date:` 不晚于 `ARG DEBIAN_SNAPSHOT` 的时间，且早不超过约 24 小时，超出这个范围就让构建失败。
+    快照给出的是那个时间之前最后发布的 `Release`，所以 `Date:` 总是更早一些，不会正好相等。
+- 只有镜像运行时的 apt（`rolling` 模式）不关这项检查，不受影响。镜像里预装的包是构建时经同一条可被重放的路径装进去的，同样受这项风险影响。
 
 **`lisa-build` 阶段的 `npm ci` 会运行依赖的安装脚本，包括 dev 依赖**（[`Containerfile`](../../images/linux/Containerfile) 的 `lisa-build`）。
 
 - 从源码构建 LISA 需要 dev 依赖和它们的安装脚本。运行阶段 `lisa` 用的是 `npm ci --omit=dev --omit=optional --ignore-scripts`，不运行任何安装脚本。
-- 这是 T11 §4.2.1 接受的风险：依赖由 LISA 的 `package-lock.json` 按 integrity 固定，被攻陷的依赖仍可能在构建容器里执行任意代码。
-- 影响范围：最终镜像只从构建阶段拷 `dist`、`contracts`、`src/web/assets`。安装脚本能改这些产物，但碰不到别的阶段；Containerfile 没有任何 secret 挂载，脚本也拿不到 secret。
-- G-E1 的 `git diff --exit-code HEAD` 能发现对受跟踪源码的改动，发现不了对 `dist` 的改动。
+- 这是本文档记录的已知残余风险，构建阶段的写法见 [T12 §4.2](../v0.2/dev/T12-linux-images.md#42-containerfile注释草图) 的 `lisa-build`。依赖由 LISA 的 `package-lock.json` 按 integrity 固定，被攻陷的依赖仍可能在构建容器里执行任意代码。
+- 后续二选一：在构建阶段也加 `--ignore-scripts`（要先让 LISA 的构建不再依赖安装脚本），或者由 owner 明确接受这项风险。
+- 影响范围：最终镜像只从构建阶段拷 `package.json`、`package-lock.json`（决定运行阶段的 `npm ci` 装什么）和 `dist`、`contracts`、`src/web/assets`。安装脚本能改这些文件，但碰不到别的阶段；Containerfile 没有任何 secret 挂载，脚本也拿不到 secret。
+- G-E1 的 `git diff --exit-code HEAD` 能发现对受跟踪文件的改动，`package.json`、`package-lock.json` 是受跟踪的，所以被它覆盖；它发现不了对 `dist` 的改动。
 
 **信任根的变更需要专门审查。** [`node-release-keys.txt`](../../images/linux/scripts/node-release-keys.txt)（Node 发布者公钥指纹）、`apt-sources.sh` 写入的 `Signed-By` keyring 路径，以及 `lisa.lock.toml` 的 commit，决定了哪些上游产物会被信任。
 改动它们的 PR 要在描述里写明来源，并由维护者单独审查，不能随刷新 PR 一起顺带合并。仓库目前没有 CODEOWNERS；以后加上时，这些路径应列入。
