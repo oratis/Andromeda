@@ -310,12 +310,11 @@ fn time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// Sums of the rows; a field no row records stays `None`.
-fn add(total: Option<u64>, value: Option<u64>) -> Option<u64> {
-    match (total, value) {
-        (None, None) => None,
-        (total, value) => Some(total.unwrap_or(0).saturating_add(value.unwrap_or(0))),
-    }
+/// The total of a field some rows may not record: `None` as soon as one
+/// row does not (ADR 0007, #212 re-review). A sum of the recorded rows
+/// alone would read as the total of all of them.
+fn total(mut values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    values.try_fold(0u64, |sum, value| Some(sum.saturating_add(value?)))
 }
 
 /// `GET /v2/usage` (§4.11.4) for `caller`, from the raw query string:
@@ -379,12 +378,14 @@ pub fn usage(
     })?;
     let priced = models.providers().pricing().enabled;
     let cost = |cost: u64| priced.then_some(cost);
-    let mut totals = UsageRow::default();
+    let mut totals = UsageRow {
+        failed: total(rows.iter().map(|row| row.failed)),
+        ..UsageRow::default()
+    };
     let rows: Vec<UsageRowView> = rows
         .iter()
         .map(|row| {
             totals.requests = totals.requests.saturating_add(row.requests);
-            totals.failed = add(totals.failed, row.failed);
             totals.tokens_in = totals.tokens_in.saturating_add(row.tokens_in);
             totals.tokens_out = totals.tokens_out.saturating_add(row.tokens_out);
             totals.cost_usd_micros = totals.cost_usd_micros.saturating_add(row.cost_usd_micros);

@@ -55,7 +55,7 @@
   ],
   "totals": {
     "cost_usd_micros": null,
-    "failed": 14,
+    "failed": null,
     "requests": 212,
     "tokens_in": 1800000,
     "tokens_out": 92000
