@@ -463,6 +463,17 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
 
+**现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
+- **输入** `Activation`：T08-8 的 `Affected`（受影响的类别、新增/删除/改变的服务清单、是否重启 `lisa` 与渠道），加上目录有变化的工具（`changed_tools`，比较两代在同一出厂层上的覆盖层；出厂层不同则返回 `None`，由调用方视为全部工具都变了）与本次新增的软件包。
+- **重载**（`ReloadPlan::of`）按上表；`lisa` 是否重启以 T08-8 的结论为准（T11），`Hook`、`LisaConfig`、`Channel` 这几个类别本身不触发。服务按 T04 §4.6：新增启动、删除停止、改变重启。
+  顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。网关报告 LISA 的启动参数变了时也重启 `lisa`。
+- **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑）；默认路由的密钥已录入才跑 `model.route`；
+  第 8 步重启了 `lisa` 才跑 `lisa.health`。
+- **时限**：第 8 步的每一项与第 9 步各以 `verify.total_timeout_seconds` 为总时限，`lisa.health` 另受 `lisa_health_timeout_seconds` 限制；超时算失败，总时限用完后剩下的检查记为“未运行”的失败。
+- **记录**：`meta.json` 的 `verify` 记每项检查（名称、是否通过、毫秒），失败的重载也记一项 `reload.<部件>`（“记入验证结果”），所以重载失败同样回滚；成功的重载不记。失败的原因随变更的 `rolled_back` 记录（`Verification.failures`）。
+- **待接线**：各端口的实现随各部件（T02 规则重载、T05 网关、T04 监督器与调度器、T09、T13），在 `/v2/changes/{id}/apply`（T08-7 第二部分与 T08-8）里调用；`Activation` 由 T08-8 的 `Affected` 填。
+  测试：`tests/reload.rs`（harness：重载表逐类、只跑有关的检查、结果汇总、工具比较）与 `andromeda-daemon` 的 `tests/reload.rs`（顺序、失败的重载、启动参数变化重启 `lisa`、自检、总时限）。
+
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
 

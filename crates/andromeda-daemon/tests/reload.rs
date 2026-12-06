@@ -1,0 +1,301 @@
+//! T04-11 with T08-9: steps 8 and 9 after an activation, through fake
+//! ports.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use andromeda_core::HarnessKind;
+use andromeda_daemon::reload::{
+    CheckPorts, GatewayReloaded, Limits, PortFuture, ReloadPorts, reload_and_verify,
+};
+use andromeda_harness::reload::{Activation, Check};
+
+/// Records every call; fails or hangs the ones that start as named.
+#[derive(Default)]
+struct Fake {
+    calls: Mutex<Vec<String>>,
+    fail: BTreeSet<String>,
+    hang: BTreeSet<String>,
+    lisa_args_changed: bool,
+    key: bool,
+}
+
+impl Fake {
+    fn answer<T: Send + 'static>(&self, call: String, ok: T) -> PortFuture<'_, Result<T, String>> {
+        self.calls.lock().unwrap().push(call.clone());
+        let named = |set: &BTreeSet<String>| set.iter().any(|n| call.starts_with(n.as_str()));
+        let (fail, hang) = (named(&self.fail), named(&self.hang));
+        Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            if fail {
+                Err(format!("{call} failed"))
+            } else {
+                Ok(ok)
+            }
+        })
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ReloadPorts for Fake {
+    fn policy(&self) -> PortFuture<'_, Result<(), String>> {
+        self.answer("policy".into(), ())
+    }
+    fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>> {
+        self.answer(
+            "gateway".into(),
+            GatewayReloaded {
+                lisa_args_changed: self.lisa_args_changed,
+            },
+        )
+    }
+    fn stop_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
+        self.answer(format!("stop:{name}"), ())
+    }
+    fn restart_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
+        self.answer(format!("restart:{name}"), ())
+    }
+    fn start_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
+        self.answer(format!("start:{name}"), ())
+    }
+    fn schedules(&self) -> PortFuture<'_, Result<(), String>> {
+        self.answer("schedules".into(), ())
+    }
+    fn tools(&self) -> PortFuture<'_, Result<(), String>> {
+        self.answer("tools".into(), ())
+    }
+    fn ui_panels(&self) -> PortFuture<'_, Result<(), String>> {
+        self.answer("ui_panels".into(), ())
+    }
+    fn restart_channels(&self) -> PortFuture<'_, Result<(), String>> {
+        self.answer("channels".into(), ())
+    }
+    fn restart_lisa(&self) -> PortFuture<'_, Result<(), String>> {
+        self.answer("lisa".into(), ())
+    }
+}
+
+impl CheckPorts for Fake {
+    fn route_key_stored(&self) -> bool {
+        self.key
+    }
+    fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
+        self.answer(
+            format!("check {} {}ms", check.name(), limit.as_millis()),
+            (),
+        )
+    }
+}
+
+fn limits(total_ms: u64, lisa_ms: u64) -> Limits {
+    Limits {
+        total: Duration::from_millis(total_ms),
+        lisa_health: Duration::from_millis(lisa_ms),
+    }
+}
+
+fn kinds(list: &[HarnessKind]) -> BTreeSet<HarnessKind> {
+    list.iter().copied().collect()
+}
+
+/// Every part is told in T04's order (lisa last), and then the checks
+/// run; all passing is `ok`, and only the checks are recorded.
+#[tokio::test]
+async fn every_part_is_told_in_order_then_checked() {
+    let fake = Fake {
+        key: true,
+        ..Fake::default()
+    };
+    let a = Activation {
+        kinds: kinds(&[
+            HarnessKind::PolicyRule,
+            HarnessKind::ModelRoute,
+            HarnessKind::Service,
+            HarnessKind::Schedule,
+            HarnessKind::Tool,
+            HarnessKind::UiPanel,
+        ]),
+        services_added: vec!["new".into()],
+        services_removed: vec!["old".into()],
+        services_changed: vec!["web".into()],
+        restart_lisa: true,
+        restart_channels: true,
+        ..Activation::default()
+    };
+    let v = reload_and_verify(&a, &BTreeSet::new(), &fake, &fake, limits(5_000, 1_000)).await;
+    let calls = fake.calls();
+    assert_eq!(
+        calls[..10],
+        [
+            "policy",
+            "gateway",
+            "stop:old",
+            "restart:web",
+            "start:new",
+            "schedules",
+            "tools",
+            "ui_panels",
+            "channels",
+            "lisa",
+        ]
+    );
+    assert!(v.result.ok, "{v:?}");
+    assert_eq!(v.failures, []);
+    assert!(v.lisa_restarted);
+    assert_eq!(
+        v.result
+            .checks
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "policy.load",
+            "service.ready:new",
+            "service.ready:web",
+            "model.route",
+            "lisa.health",
+        ]
+    );
+    // lisa.health has its own, shorter limit.
+    assert!(
+        calls.iter().any(|c| c == "check lisa.health 1000ms"),
+        "{calls:?}"
+    );
+}
+
+/// A change nothing reloads or checks (skills): no call, nothing recorded,
+/// and it passes.
+#[tokio::test]
+async fn a_change_of_skills_tells_nobody() {
+    let fake = Fake::default();
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::Skill]),
+        ..Activation::default()
+    };
+    let v = reload_and_verify(&a, &BTreeSet::new(), &fake, &fake, limits(1_000, 100)).await;
+    assert_eq!(fake.calls(), Vec::<String>::new());
+    assert!(v.result.ok && v.result.checks.is_empty());
+}
+
+/// A reload that fails is a failed `reload.<part>` in the result, so the
+/// change rolls back; the other parts and the checks still run.
+#[tokio::test]
+async fn a_failed_reload_fails_the_verification() {
+    let fake = Fake {
+        fail: ["gateway".to_owned()].into(),
+        key: true,
+        ..Fake::default()
+    };
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::ModelProvider, HarnessKind::PolicyRule]),
+        ..Activation::default()
+    };
+    let v = reload_and_verify(&a, &BTreeSet::new(), &fake, &fake, limits(1_000, 100)).await;
+    assert!(!v.result.ok);
+    let failed: Vec<_> = v.result.checks.iter().filter(|c| !c.ok).collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].name, "reload.gateway");
+    assert_eq!(
+        v.failures,
+        [("reload.gateway".to_owned(), "gateway failed".to_owned())]
+    );
+    let calls = fake.calls();
+    assert!(calls.iter().any(|c| c.starts_with("check policy.load")));
+    assert!(calls.iter().any(|c| c.starts_with("check model.route")));
+}
+
+/// The gateway reports new launch arguments for LISA: `lisa` restarts
+/// (once, last) and its health is checked, though T08-8 did not ask.
+#[tokio::test]
+async fn new_launch_arguments_restart_lisa() {
+    let fake = Fake {
+        lisa_args_changed: true,
+        ..Fake::default()
+    };
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::ModelRoute]),
+        ..Activation::default()
+    };
+    let v = reload_and_verify(&a, &BTreeSet::new(), &fake, &fake, limits(1_000, 100)).await;
+    let calls = fake.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "lisa").count(), 1);
+    assert!(v.lisa_restarted);
+    assert!(calls.iter().any(|c| c.starts_with("check lisa.health")));
+    // No key for the default route: no probe.
+    assert!(!calls.iter().any(|c| c.starts_with("check model.route")));
+}
+
+/// Only a changed tool that declares a selftest gets one.
+#[tokio::test]
+async fn a_changed_tool_with_a_selftest_is_run() {
+    let fake = Fake::default();
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::Tool]),
+        tools_changed: ["fmt".to_owned(), "repo_digest".to_owned()].into(),
+        ..Activation::default()
+    };
+    let v = reload_and_verify(
+        &a,
+        &["repo_digest".to_owned()].into(),
+        &fake,
+        &fake,
+        limits(1_000, 100),
+    )
+    .await;
+    assert_eq!(
+        v.result
+            .checks
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["tool.selftest:repo_digest"]
+    );
+    assert_eq!(fake.calls()[0], "tools");
+}
+
+/// A check that never answers is cut off at the total limit, and the
+/// checks after it fail as not run: verification never waits longer than
+/// `[verify] total_timeout_seconds`. A reload that never answers is cut
+/// off the same way.
+#[tokio::test]
+async fn nothing_waits_past_the_total_limit() {
+    let fake = Fake {
+        hang: ["check policy.load".to_owned(), "schedules".to_owned()].into(),
+        ..Fake::default()
+    };
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::PolicyRule, HarnessKind::Schedule]),
+        packages_added: vec!["jq".into()],
+        ..Activation::default()
+    };
+    let start = std::time::Instant::now();
+    let v = tokio::time::timeout(
+        Duration::from_secs(5),
+        reload_and_verify(&a, &BTreeSet::new(), &fake, &fake, limits(300, 100)),
+    )
+    .await
+    .expect("the verification ends at its limit");
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(!v.result.ok);
+    let names: Vec<_> = v
+        .failures
+        .iter()
+        .map(|(n, m)| format!("{n}: {m}"))
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(
+        names[0].starts_with("reload.schedules: timed out"),
+        "{names:?}"
+    );
+    assert!(names[1].starts_with("policy.load: timed out"), "{names:?}");
+    assert!(
+        names[2].starts_with("packages.present: not run"),
+        "{names:?}"
+    );
+}
