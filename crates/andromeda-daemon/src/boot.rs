@@ -116,6 +116,10 @@ pub struct Booted {
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
+    /// The service supervisor (T04-6), started at step 13. `None` until
+    /// that step is wired: `/v2/services` then answers 503
+    /// `sandbox_unavailable`.
+    pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
     /// Held until the process exits: the single-instance lock (step 3).
     _lock: File,
 }
@@ -238,6 +242,7 @@ async fn boot_locked(
         models: Arc::new(models),
         started_at: now,
         stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
+        supervisor: None,
         _lock: lock,
     })
 }
@@ -895,6 +900,10 @@ impl Booted {
             models: Arc::clone(&self.models),
             audit: self.audit.clone(),
         };
+        let services = crate::services::ServicesState {
+            supervisor: self.supervisor.clone(),
+            audit: self.audit.clone(),
+        };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -912,6 +921,10 @@ impl Booted {
                     }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::DELETE => {
                         axum::routing::delete(crate::secrets::delete).with_state(secrets.clone())
+                    }
+                    (_, "/v2/services") => get(crate::services::list).with_state(services.clone()),
+                    (Some(m), "/v2/services/{name}/restart") if m == axum::http::Method::POST => {
+                        axum::routing::post(crate::services::restart).with_state(services.clone())
                     }
                     _ => return None,
                 };
