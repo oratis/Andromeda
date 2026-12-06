@@ -7,8 +7,16 @@
 //! mechanisms are behind `cfg(target_os = "linux")` so the crate builds on
 //! every development platform.
 
+pub mod api;
 pub mod attest;
+pub mod backend;
+pub mod envbuild;
 pub mod launcher;
+pub mod output;
 pub mod profile;
 pub mod proto;
+pub mod service;
 pub mod spawner;
+pub mod store;
+
+pub use service::{ExecConfig, ExecError, ExecOrigin, ExecService, ExecStream};

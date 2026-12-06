@@ -1,0 +1,8 @@
+schema = 1
+name = "upstream_auth_echo"
+description = "Refuse with 401 and echo the received credential header in the error body (G-D2, T05 §4.6.5)"
+
+[[turn]]
+[turn.respond]
+status = 401
+echo_auth = true

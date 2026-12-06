@@ -1,0 +1,9 @@
+schema = 1
+name = "usage_detailed"
+description = "Answer with every usage counter set, for the gateway's metering (T05 §4.8.1)"
+
+[[turn]]
+[turn.respond]
+text = "This answer came partly from the cache."
+chunk_chars = 8
+usage = { input_tokens = 100, output_tokens = 30, cache_read_tokens = 400, cache_write_tokens = 50, thoughts_tokens = 12 }

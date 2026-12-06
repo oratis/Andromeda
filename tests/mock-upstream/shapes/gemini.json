@@ -1,0 +1,27 @@
+{
+  "error": [
+    "error",
+    "error.code",
+    "error.message",
+    "error.status"
+  ],
+  "response": [
+    "candidates",
+    "candidates[].content",
+    "candidates[].content.parts",
+    "candidates[].content.parts[].functionCall",
+    "candidates[].content.parts[].functionCall.args",
+    "candidates[].content.parts[].functionCall.name",
+    "candidates[].content.parts[].text",
+    "candidates[].content.role",
+    "candidates[].finishReason",
+    "candidates[].index",
+    "modelVersion",
+    "usageMetadata",
+    "usageMetadata.cachedContentTokenCount",
+    "usageMetadata.candidatesTokenCount",
+    "usageMetadata.promptTokenCount",
+    "usageMetadata.thoughtsTokenCount",
+    "usageMetadata.totalTokenCount"
+  ]
+}
