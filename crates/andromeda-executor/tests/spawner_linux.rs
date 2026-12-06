@@ -28,7 +28,9 @@ use andromeda_executor::proto::{
     Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
 };
 use andromeda_executor::spawner::codec::{read_frame, write_frame};
-use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient};
+use andromeda_executor::spawner::{
+    ClientError, ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient,
+};
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
@@ -504,7 +506,18 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
             ["profile_mismatch", "H5"],
             ["limit_exceeded", "H9"],
             ["invalid_request", "H11"],
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"],
             ["spawn_id_in_use", "H2"]
+        ])
+    );
+    // Nor can the control connection kill, freeze or thaw it.
+    assert_eq!(
+        result["kernel_control"],
+        json!([
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"]
         ])
     );
     assert_eq!(
@@ -1735,6 +1748,9 @@ fn assert_robustness(result: &Value) {
         json!([
             ["error:protocol_mismatch", "closed"],
             ["error:invalid_request:H1", "closed"],
+            // `kernel` decodes (init's spec uses it, T06-15) and H3 refuses
+            // it; an account the protocol does not know is still H1.
+            ["hello_ok", "error:account_forbidden:H3", "closed"],
             ["hello_ok", "error:invalid_request:H1", "closed"],
             ["hello_ok", "error:invalid_request:H1", "closed"]
         ])
@@ -2175,6 +2191,14 @@ async fn scenarios(socket: &Path) -> Value {
     let mut detached_exec = request("workspace", "true", &[]);
     detached_exec.on_disconnect = OnDisconnect::Detach;
     bad.push(detached_exec);
+    // T06-15: the kernel account exists only in init's spec. Neither the
+    // reserved profile nor any real one gets it past H3.
+    let mut kernel = request("workspace", "true", &[]);
+    kernel.account = Account::Kernel;
+    bad.push(kernel.clone());
+    kernel.profile = ProfileName::new("kernel-daemon").unwrap();
+    kernel.kind = SpawnKind::Service;
+    bad.push(kernel);
     for r in bad {
         let mut conn = client.spawn(r).await.unwrap();
         if let ProcessEvent::Rejected(e) = next(&mut conn).await {
@@ -2294,6 +2318,20 @@ async fn scenarios(socket: &Path) -> Value {
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     };
 
+    let mut kernel_control = Vec::new();
+    for outcome in [
+        client.kill_all(&[Account::Kernel], false).await.map(drop),
+        client
+            .kill_all(&[Account::Tool, Account::Kernel], true)
+            .await
+            .map(drop),
+        client.unblock(&[Account::Kernel]).await,
+    ] {
+        kernel_control.push(match outcome {
+            Err(ClientError::Rejected(e)) => json!([e.code, e.rule]),
+            other => json!(format!("{other:?}")),
+        });
+    }
     let kill_all = kill_all_scenario(&client).await;
     let kill_all_starting = kill_all_while_starting(&client, caps.accounts.tool.uid).await;
 
@@ -2321,7 +2359,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "kernel_control": kernel_control,
            "kill_all_starting": kill_all_starting, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
@@ -2405,6 +2443,14 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
             vec![
                 hello_frame(PROTOCOL_VERSION, Role::Process),
                 tampered_spawn("account", json!("kernel"))
+            ]
+        )
+        .await,
+        raw_exchange(
+            socket,
+            vec![
+                hello_frame(PROTOCOL_VERSION, Role::Process),
+                tampered_spawn("account", json!("root"))
             ]
         )
         .await,
