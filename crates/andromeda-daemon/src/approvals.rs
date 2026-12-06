@@ -46,10 +46,16 @@ pub struct BrokerConfig {
     /// `[approvals] call_ttl_seconds` (F04 §3.5): how long a call's item
     /// waits. `gate pre` waits this long plus 30 s.
     pub call_ttl: TimeDelta,
+    /// `[approvals] change_ttl_seconds` (F04 §3.5): how long a change's
+    /// item waits.
+    pub change_ttl: TimeDelta,
 }
 
 /// `[approvals] call_ttl_seconds` bounds (F04 §3.5).
 pub const CALL_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=3600;
+
+/// `[approvals] change_ttl_seconds` bounds (F04 §3.5).
+pub const CHANGE_TTL_SECONDS: std::ops::RangeInclusive<u64> = 600..=604_800;
 
 impl BrokerConfig {
     #[must_use]
@@ -62,6 +68,7 @@ impl BrokerConfig {
             retain: TimeDelta::days(7),
             retain_count: 1000,
             call_ttl: TimeDelta::seconds(600),
+            change_ttl: TimeDelta::seconds(86_400),
         }
     }
 
@@ -78,6 +85,42 @@ impl BrokerConfig {
         self.call_ttl = TimeDelta::seconds(i64::try_from(seconds).map_err(|e| e.to_string())?);
         Ok(self)
     }
+
+    /// With `[approvals] change_ttl_seconds`.
+    ///
+    /// # Errors
+    /// Outside 600–604 800 seconds.
+    pub fn with_change_ttl_seconds(mut self, seconds: u64) -> Result<Self, String> {
+        if !CHANGE_TTL_SECONDS.contains(&seconds) {
+            return Err(format!(
+                "approvals.change_ttl_seconds must be within 600–604800, not {seconds}"
+            ));
+        }
+        self.change_ttl = TimeDelta::seconds(i64::try_from(seconds).map_err(|e| e.to_string())?);
+        Ok(self)
+    }
+}
+
+/// A change's request (F04 §5.1, `kind = change`; T08-7): what T08
+/// sends when T02 asks a person about a change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangeApprovalRequest {
+    pub change: ChangeId,
+    /// The proposing harness session; `None` for the kernel's own changes
+    /// (a drift revert, T08-13). An operator's changes never ask.
+    pub session: Option<SessionId>,
+    pub base_generation: GenerationId,
+    /// The change's `title`: the harness's words, shown as untrusted.
+    pub title: String,
+    /// T08 §4.5's digest of the change, which the decision binds to.
+    pub digest: String,
+    /// T02's reason codes (`ring1_loosen`, `executable_content`, …).
+    pub reason_codes: Vec<String>,
+    pub tainted: bool,
+    /// F04 §5.1's change details (`proposer`, `base_generation`, `title`,
+    /// `rationale`, `classification`, `operations`, `effects`, `why`,
+    /// `taint_sources`); `ask_stats` is added here.
+    pub details: Value,
 }
 
 /// Where `approval.*` records go (the T03 audit log in production).
@@ -125,7 +168,8 @@ pub enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
@@ -331,14 +375,14 @@ fn io_err(path: &Path, e: &std::io::Error) -> String {
     format!("{}: {e}", path.display())
 }
 
-fn sync_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     fs::File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| io_err(dir, &e))
 }
 
 /// Temporary file (0600), fsync, rename, directory fsync.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let written = fs::OpenOptions::new()
@@ -665,6 +709,159 @@ impl ApprovalBroker {
         };
         let done = self.commit(item, entry, Seq::Requested).await?;
         Ok(Requested::Asked(done.id))
+    }
+
+    /// The new item for a change's request (not stored yet).
+    fn new_change_item(
+        req: ChangeApprovalRequest,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Approval {
+        Approval {
+            id: ApprovalId::new(),
+            rev: 0,
+            kind: "change".into(),
+            state: State::Pending,
+            session: req.session,
+            call: None,
+            change: Some(req.change),
+            generation: Some(req.base_generation),
+            summary: req.title,
+            risk: None,
+            reason_codes: req.reason_codes,
+            tainted: req.tainted,
+            scopes: vec![Scope::Once],
+            digest_kind: "change".into(),
+            digest: req.digest,
+            created_at: now,
+            expires_at,
+            decided_at: None,
+            decided_by: None,
+            decision: None,
+            scope: None,
+            note: None,
+            consumed_at: None,
+            cancel_cause: None,
+            audit: AuditSeqs::default(),
+            subject: None,
+            details: req.details,
+            challenge: None,
+        }
+    }
+
+    /// A change's request (F04 §5.1, T08-7): the live item for the same
+    /// change and digest; or a refusal at the caps; or a new item of kind
+    /// `change`, which waits `[approvals] change_ttl_seconds` and can only
+    /// be approved once (`scopes = ["once"]`). A change has at most one
+    /// live item: one for other content is cancelled as `replaced`.
+    ///
+    /// # Errors
+    /// It could not be stored or audited.
+    pub async fn request_change(
+        &self,
+        req: ChangeApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Requested, String> {
+        let _w = self.inner.writes.lock().await;
+        let expires_at = now
+            .checked_add_signed(self.inner.cfg.change_ttl)
+            .ok_or("the approval's expiry is out of range")?;
+        let (earlier, pending_here, pending_all, asked_hour, denied_hour) = {
+            let book = self.book();
+            let earlier = book
+                .items
+                .values()
+                .find(|a| a.live() && a.change == Some(req.change))
+                .cloned();
+            let pending = |a: &&Approval| a.state == State::Pending;
+            let here = req.session.map_or(0, |s| {
+                book.items
+                    .values()
+                    .filter(pending)
+                    .filter(|a| a.session == Some(s))
+                    .count()
+            });
+            let all = book.items.values().filter(pending).count();
+            let hour = |a: &&Approval| {
+                a.session == req.session && now - a.created_at < TimeDelta::hours(1)
+            };
+            let asked = book.items.values().filter(hour).count();
+            let denied = book
+                .items
+                .values()
+                .filter(hour)
+                .filter(|a| a.decision == Some(Decision::Deny))
+                .count();
+            (earlier, here, all, asked, denied)
+        };
+        if let Some(e) = &earlier
+            && e.digest == req.digest
+        {
+            return Ok(Requested::Asked(e.id));
+        }
+        let replacing = earlier.as_ref().is_some_and(|e| e.state == State::Pending);
+        if (req.session.is_some()
+            && pending_here - usize::from(replacing) >= self.inner.cfg.per_session)
+            || pending_all - usize::from(replacing) >= self.inner.cfg.max_pending
+        {
+            return Ok(Requested::Refused {
+                code: ReasonCode::TooManyPending,
+                message: "too many approvals are waiting for a person".into(),
+            });
+        }
+        let mut item = Self::new_change_item(req, expires_at, now);
+        if let Some(d) = item.details.as_object_mut() {
+            d.insert(
+                "ask_stats".into(),
+                json!({"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour}),
+            );
+        }
+        if let Some(e) = earlier {
+            self.cancel_inner(e, "replaced", Some(item.id), now).await?;
+        }
+        let entry = AuditEntry {
+            kind: "approval.requested",
+            principal: if item.session.is_some() {
+                Principal::Harness
+            } else {
+                Principal::Kernel
+            },
+            session: item.session,
+            call: None,
+            summary: format!("{} approval requested for a change", item.short()),
+            data: json!({"approval": item.id, "kind": item.kind, "change": item.change,
+                         "digest_kind": item.digest_kind, "digest": item.digest,
+                         "reason_codes": item.reason_codes, "tainted": item.tainted,
+                         "scopes": item.scopes, "generation": item.generation,
+                         "expires_at": item.expires_at}),
+        };
+        let done = self.commit(item, entry, Seq::Requested).await?;
+        Ok(Requested::Asked(done.id))
+    }
+
+    /// A change's live item, cancelled because the change was withdrawn
+    /// (`change_withdrawn`) or superseded (`change_superseded`) (F04 §5.2,
+    /// T08 §4.6). Nothing to do when it is no longer live.
+    ///
+    /// # Errors
+    /// It could not be stored or audited.
+    pub async fn cancel_change(
+        &self,
+        change: ChangeId,
+        cause: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApprovalId>, String> {
+        let _w = self.inner.writes.lock().await;
+        let live = self
+            .book()
+            .items
+            .values()
+            .find(|a| a.live() && a.change == Some(change))
+            .cloned();
+        match live {
+            Some(a) => Ok(Some(self.cancel_inner(a, cause, None, now).await?.id)),
+            None => Ok(None),
+        }
     }
 
     /// F04 §4.2 steps 3 and 5–10.

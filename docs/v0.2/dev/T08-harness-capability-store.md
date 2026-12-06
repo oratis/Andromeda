@@ -430,6 +430,28 @@ proposed … approved ─提出者撤回─► withdrawn
 - `superseded`：别的变更先生效了。提出者需要基于新代际重新提交。
 - 终态：`applied`、`rolled_back`、`rejected`、`withdrawn`、`superseded`。终态的暂存内容保留 7 天后清理。
 
+**实现（T08-7 第一部分）**：[`changes.rs`](../../../crates/andromeda-daemon/src/changes.rs) 的 `ChangeService`，测试在 [`tests/changes.rs`](../../../crates/andromeda-daemon/tests/changes.rs)。HTTP 端点与守护进程接线是第二部分，`verifying` 与 `applied` 之间的验证是 T08-9。
+
+- **记录**：`kernel/changes/<id>/change.json`（目录 0700，T08-8 的 `apply.journal` 在同一目录），临时文件、fsync、改名、目录 fsync。内容是状态、T08-6 封好的提案、§4.5 的 `validation` 与 `decision`、提交时会话是否带污点、时间与终态的 `result`。
+  启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
+- **状态**：`ChangeState::may_become` 就是上图的箭头。只有 `approved` 能进 `applying`，终态不再变。应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。
+  `generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
+- **提交**（`submit`，在 T08-5 `propose` 与 T08-6 `validate` 之后）：
+  - 待定（`proposed` 到 `approved`）满 64 个时返回 429 `limit_exceeded`（§4.12）；
+  - 有 error 级发现即 `rejected`，`result` 是那条发现，不再问 T02；
+  - 否则 `validated`，交给 T02（接缝 `ChangeJudge`，第二部分经会话信封接通）：`allow` 停在 `approved`（仍需显式 apply），`deny` 转 `rejected`，
+    `ask` 向确认代理登记变更类事项后转 `awaiting_approval`；代理以上限拒绝时转 `rejected`，原因随之记下。
+  - T02 或确认代理在判定时不可用：变更转 `rejected`（`result.code` 为 `policy_unavailable` 或 `storage_unavailable`），返回 503，不会停在 `validated` 占着待定名额无人推进。
+  - 事项的 `effects` 列出不随变更立即生效的部分：V11 的 `package_next_start`（apt 通道关闭或不可用时下次启动才装），批准的人因此看得到“下次启动生效”。
+- **跟随代理**（`sync`，F04 §4.2 第 10 步；每次决定后与启动时运行，可重复）：事项已批准转 `approved`；被拒、过期、被取消（会话关闭）转 `rejected`，`result.state` 记下原因。
+- **撤回**（`withdraw`）：提出者自己的会话或 operator，且变更仍待定；事项一并取消（`change_withdrawn`）。终态返回 409。
+- **取代**（`supersede`）：每次生效后，基础代际不是当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+- **应用**（`apply`）：状态必须是 `approved`（否则 422 `approval_required`，终态 409）。**用存储的内容重新计算 `content_digest()`**，必须同时等于封好的摘要、调用方的 `expected_digest`，
+  以及人批准的事项的摘要；事项必须是本变更自己的、类型为 `change`、状态为已批准。所以批准绑定的是内容而不是变更 ID：批准后在磁盘上换内容、或把别的变更的事项挂过来，都在调用 T08-8 之前被拒（有测试）。
+  然后转 `applying` 交给 T08-8（接缝 `Applier`，传入污点）；生效后使用掉事项、转 `verifying` 再转 `applied`，`result` 记新旧代际。
+- **应用失败**：先改状态，再取消事项（取消失败只记日志：已结束的变更的事项不再被 `sync` 与 `apply` 读到）。崩溃后停在 `applying`、`verifying` 的记录由第二部分在启动时按 T08-8 `recover` 的结果收尾。
+- **清理**：`live_objects` 给出待定、应用中与结束不满 7 天的变更暂存的对象，作为 T08-15 `prune` 的 `live`；`retain` 删除结束满 7 天的记录，目录里还有应用日志的保留给启动时的恢复。
+
 ### 4.7 校验与归类
 
 全部是确定性检查，按顺序执行，遇到 `error` 级发现即转 `rejected`：

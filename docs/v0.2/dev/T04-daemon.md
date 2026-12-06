@@ -541,6 +541,12 @@ impl ApprovalBroker {
   `cancel`、会话关闭（`cancel_session`，原因 `session_closed`，已批准未用的也取消）、`expire`、按 7 天与 1000 条保留（先删结束得早的；同一时刻结束的按请求顺序，不按随机的编号），冷却期内人的拒绝像活跃事项一样保留
   （否则用大量替换把它挤掉就能让同样的动作再递到人面前）。
   `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **变更类事项（T08-7 第一部分）**：`request_change(ChangeApprovalRequest)` 建 `kind = change` 的事项（F04 §5.1）：`call`、`subject` 为空，`change` 为变更 ID，
+  `digest_kind = "change"`，摘要是 T08 §4.5 的变更摘要，`scopes` 恒为 `["once"]`，有效期 `[approvals] change_ttl_seconds`（`with_change_ttl_seconds`，600–604 800，默认 86 400），
+  `summary` 是变更标题（harness 的话，按不可信显示），`details` 由 T08-7 填（`proposer`、`base_generation`、`title`、`rationale`、`classification`、
+  带 `sha256` 与 `size` 的 `operations`、`effects`、`why`、`taint_sources`，这里补 `ask_stats`）。每个变更至多一个活跃事项：同一摘要返回原事项，摘要不同则取消旧的（`replaced`）。
+  待定上限照常计入（有会话时按会话，另有全局）；调用类的冷却期不适用于变更（被拒的变更转 `rejected`，再提就是新变更）。审计主体：有会话为 harness，内核自己的变更（漂移还原）为 kernel。
+  `cancel_change(change, cause)` 取消变更的活跃事项（`change_withdrawn`、`change_superseded`）。
 - **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
   会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
