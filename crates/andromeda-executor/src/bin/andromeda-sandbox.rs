@@ -10,7 +10,7 @@ use andromeda_core::{Paths, install_layout};
 use andromeda_executor::launcher;
 use andromeda_executor::proto::{PROTOCOL_VERSION, SpawnId};
 
-const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | killall <uid> <gid> | selfcheck [--json] --kernel-dir <path> --spawner-sock <path> [--lisa-home <path>] [--probe-dir <path>] [--seccomp <filters>] [--egress] | version";
+const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | run --apt <id> | killall <uid> <gid> | selfcheck [--json] --kernel-dir <path> --spawner-sock <path> [--lisa-home <path>] [--probe-dir <path>] [--seccomp <filters>] [--egress] | version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = match std::env::args_os()
@@ -34,7 +34,7 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        ["run", "--spawn", id] => {
+        ["run", mode @ ("--spawn" | "--apt"), id] => {
             let Ok(id) = id.parse::<SpawnId>() else {
                 return usage();
             };
@@ -45,7 +45,11 @@ fn main() -> ExitCode {
                 eprintln!("andromeda-sandbox: no spawner directory on this platform");
                 return ExitCode::from(launcher::spec::EXIT_LAUNCH_FAILED);
             };
-            launcher::run(&dir, &id)
+            if *mode == "--apt" {
+                launcher::run_apt(&dir, &id)
+            } else {
+                launcher::run(&dir, &id)
+            }
         }
         ["killall", uid, gid] => match (uid.parse(), gid.parse()) {
             (Ok(uid), Ok(gid)) => launcher::killall(uid, gid),

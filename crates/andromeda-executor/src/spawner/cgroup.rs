@@ -33,7 +33,12 @@ pub fn memory_max(bytes: u64) -> u64 {
 /// The `memory.max` and `pids.max` a spawn's cgroup holds for `request`.
 #[must_use]
 pub fn leaf_limits(request: &SpawnRequest) -> (String, String) {
-    let limits = &request.limits;
+    leaf_limits_for(&request.limits)
+}
+
+/// [`leaf_limits`] from the limits alone (an apt run has no `SpawnRequest`).
+#[must_use]
+pub fn leaf_limits_for(limits: &crate::proto::SpawnLimits) -> (String, String) {
     (
         limits
             .memory_bytes

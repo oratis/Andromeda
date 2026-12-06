@@ -14,6 +14,7 @@ pub mod egress;
 pub mod envbuild;
 pub mod launcher;
 pub mod output;
+pub mod package;
 pub mod profile;
 pub mod proto;
 pub mod service;
