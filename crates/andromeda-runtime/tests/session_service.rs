@@ -20,8 +20,8 @@ use andromeda_policy::{
 use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
-    GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
-    SessionDirs, SessionError, SessionService, SessionView, TaintInput,
+    GrantLending, IssueError, IssueRequest, Issued, KernelContext, NoSecrets, Ports, SecretScan,
+    SessionConfig, SessionDirs, SessionError, SessionService, SessionView, TaintInput,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -283,6 +283,15 @@ impl Volume {
     }
 
     async fn run(&self, issuer: Arc<Issuer>, cfg: SessionConfig) -> Kernel {
+        self.run_with(issuer, cfg, Arc::new(NoSecrets)).await
+    }
+
+    async fn run_with(
+        &self,
+        issuer: Arc<Issuer>,
+        cfg: SessionConfig,
+        secrets: Arc<dyn SecretScan>,
+    ) -> Kernel {
         let settings = AuditSettings::default();
         std::fs::create_dir_all(self.audit_dir()).unwrap();
         let audit = open_audit(&self.audit_dir(), &settings, now()).unwrap();
@@ -321,6 +330,7 @@ impl Volume {
                 issuer,
                 approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
                 ctx: context(),
+                secrets,
             },
             cfg,
             index,
@@ -2087,4 +2097,113 @@ async fn a_lost_outcome_holds_a_subagent_only_for_its_time_limit() {
     assert_eq!(closed[0].session, child);
     assert_eq!(k.usage.allocations(), vec![]);
     k.stop().await;
+}
+
+fn taint_refs(view: &andromeda_runtime::sessions::FullView) -> Vec<String> {
+    view.taint
+        .sources
+        .iter()
+        .map(|s| s.reference.clone())
+        .collect()
+}
+
+/// Pretends one secret is stored: `openai_api_key`.
+struct OneSecret;
+
+const LEAKED: &str = "sk-live-0123456789abcdef";
+
+impl SecretScan for OneSecret {
+    fn secrets_in(&self, text: &str) -> Vec<String> {
+        if text.contains(LEAKED) {
+            vec!["openai_api_key".into()]
+        } else {
+            vec![]
+        }
+    }
+}
+
+/// T04-5, T03 §4.13: harness text that contains a stored secret (taint
+/// reference, call summary, outcome error and evidence, close message) is
+/// replaced by `[REDACTED:<name>]` before it reaches a session log, the
+/// audit chain or an approval request; the value is nowhere on disk.
+#[tokio::test]
+async fn stored_secrets_never_reach_the_logs_or_the_audit() {
+    let vol = Volume::new();
+    let k = vol
+        .run_with(
+            Issuer::new(7),
+            SessionConfig::default(),
+            Arc::new(OneSecret),
+        )
+        .await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            id,
+            vec![web_taint(&format!("https://x.test/?key={LEAKED}"))],
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(taint_refs(&k.view(id).await), ["[REDACTED:openai_api_key]"]);
+    let call = CallId::new();
+    let mut req = request(call, json!([execute(&["test"], "full")]));
+    req.summary = format!("export KEY={LEAKED}");
+    k.svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    let asked = k.approvals.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|(_, a)| !a.summary.contains(LEAKED)));
+    let mut out = report(call, OutcomeStatus::Failed);
+    out.error = Some(format!("401 for key {LEAKED}"));
+    out.evidence = vec![andromeda_core::Evidence {
+        kind: "log".into(),
+        summary: format!("token={LEAKED}"),
+        attributes: BTreeMap::from([("header".into(), format!("Bearer {LEAKED}"))]),
+    }];
+    k.svc
+        .record_outcome(Principal::Harness, id, out, now())
+        .await
+        .unwrap();
+    k.svc
+        .close(
+            Principal::Harness,
+            id,
+            Some(format!("leaked {LEAKED}")),
+            now(),
+        )
+        .await
+        .unwrap();
+    let v = k.view(id).await;
+    assert_eq!(
+        v.closed.unwrap().message.as_deref(),
+        Some("[REDACTED:openai_api_key]")
+    );
+    k.stop().await;
+    let mut seen = 0;
+    for entry in walk(vol.dir.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).into_owned();
+        assert!(
+            !text.contains(LEAKED),
+            "{} holds the secret",
+            entry.display()
+        );
+        seen += text.matches("[REDACTED:openai_api_key]").count();
+    }
+    assert!(seen >= 6, "{seen}");
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }

@@ -487,7 +487,7 @@ pub struct SessionState {
 
 **现状（T03-1）**：`service.rs`、`store.rs`、`admission.rs` 原样移入 [`src/tasks/`](../../../crates/andromeda-runtime/src/tasks)，crate 根的 re-export 不变，v0.1 的全部测试原样通过。
 `FileTaskStore` 以 0700 建根目录、以 0600 建锁文件、修订文件与 `.latest` 指针的临时文件（显式 mode，不依赖 umask）。`TaskService::with_rules(&RuleSet)` 返回共享同一存储、
-策略换成 `to_v1_policy_set()` 的克隆，T04 在启动与每次代际激活时调用；接到守护进程上随 T04-4。测试在 [`tests/tasks.rs`](../../../crates/andromeda-runtime/tests/tasks.rs)：
+策略换成 `to_v1_policy_set()` 的克隆，T04 在启动与每次代际激活时调用；T04-5 已把它接到守护进程（`Booted.tasks`，`kernel/tasks/`，端点表上的 `/v1/tasks…`）。测试在 [`tests/tasks.rs`](../../../crates/andromeda-runtime/tests/tasks.rs)：
 新建文件全为 0600、应用规则后 v1 默认放行的 `kernel/` 读取被拒绝、`andromeda-executor` 的清单里没有 `andromeda-runtime` 依赖。
 
 ### 4.7 crate 接口
@@ -627,7 +627,7 @@ pub enum SessionError {
 - **请求跑完为止**：`create`、`close`、`taint` 在自己的任务里运行，调用方（HTTP 连接）中途离开也不会停在写入与内存更新之间。
 - **污点**：写入全部提交的来源（同步），已关闭的会话也接受；向上追加到每个仍打开的祖先（`via_child`），中间已关闭的祖先跳过、继续向上。
   对 `closed/` 下日志的迟到追加按会话加锁（从载入已关闭的状态到释放日志），两个并发的迟到追加不会从同一个 head 写。
-  `reference` 与关闭的 `message` 落盘前去掉控制字符（§4.13）；与已存密钥值比对替换为 `[REDACTED:<名>]` 需要 T05 的匹配器，由 T04 接入时补上。
+  `reference` 与关闭的 `message` 落盘前去掉控制字符，并按已存密钥脱敏（§4.13，T04-5）。
   向祖先的传播是每个会话一个事务：崩溃落在中间时，较高的祖先可能没有这条污点（失败方向是放宽），整体一个多日志事务留给 T03-12 的崩溃注入一起做。
   审计 `session.tainted.data` 为 `sources[]`（`kind`、`reference`、`call`）、`via_child`、`total_sources`、`dropped`；`session.created.data` 按 §4.4.1，另加 `allocation`。
 - **载入**：首次使用或写者 epoch 变化后载入；epoch 变化时写者仍持有日志，用只校验的 `read_open` 重读。信封验签失败或授权超过 256 条时写 `session.closed{reason:"corrupt"}`、
@@ -650,7 +650,7 @@ pub enum SessionError {
 - **`record_outcome`**（§4.8）：同一调用只收一条结果，内容相同返回同一应答，不同 409；未放行的调用照收、`authorized = false`、同步写入；已关闭的会话经 `reopen_closed` 照收，
   在该会话的迟到追加锁内进行，并且一律同步写入（关闭后的日志写完即释放，审计行必须先落盘）。
   证据 ≤ 16 条，`kind` ≤ 64、`summary` ≤ 200 字符，属性 ≤ 16 对、键 ≤ 64、值 ≤ 256 字符；`exec`、`output_digest` ≤ 128 字符；`error` ≤ 2000 字符、落盘截到 512。
-  `error` 与证据的各文本落盘前去掉控制字符（§4.13；与已存密钥值的比对随 T05 的匹配器由 T04 接入）。只查内存里最近的 1024 次调用，更早的返回 `CallNotFound`（冷路径扫盘留给 T03-12）。
+  `error` 与证据的各文本落盘前去掉控制字符并按已存密钥脱敏（§4.13，T04-5）。只查内存里最近的 1024 次调用，更早的返回 `CallNotFound`（冷路径扫盘留给 T03-12）。
 - **已有结果的调用不再判定**：同一 `call` 已有 outcome（例如先 `Ask`、harness 照样执行并上报了 `authorized = false`），再次 authorize 返回 409，不会再发确认请求、也不会变成放行。
 - **已关闭但仍在内存里的会话**（关闭在 `closed` 落盘之后失败，会话留在打开的表里）：authorize 与已关闭的会话一样以 `envelope_expired` 拒绝（只写审计），
   `model_call`、`exec_started` 返回 `NotFound`，`consume_execute` 返回 `false`，所以 `closed` 之后不会写出 `call` 记录；再次关闭即可完成。
@@ -984,6 +984,10 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 
 - **落盘前清洗来自 harness 的文本**（`client_ref`、`reference`、`error`、证据摘要）：去掉控制字符、截断到上限，并用 T05 提供的已存密钥值匹配器把命中替换为 `[REDACTED:<密钥名>]`。
   这是 G-D2（假 key 不得出现在会话与审计中）的纵深防线；主防线仍是 LISA 拿不到 key。
+  **现状（T04-5）**：会话服务的端口 `Ports.secrets: Arc<dyn SecretScan>`（`secrets_in(text) -> 名称`，`NoSecrets` 为空实现），对应 T05 `SecretStore::scan`
+  （字面、base64、十六进制，8 字节以上的值）。去掉控制字符后有命中时**整段**换成 `[REDACTED:<名,…>]`（超过 64 字符时为 `[REDACTED]`，因而不超过任何字段的上限），
+  不做局部替换：编码后的值的边界不可靠，宁可丢掉整段。覆盖污点 `reference`、调用的 `summary`（`call.authorized` 审计与确认请求）、结果的 `error` 与证据的每段文本、关闭的 `message`。
+  测试 `stored_secrets_never_reach_the_logs_or_the_audit` 走遍卷上的每个文件断言值不出现。`andromedad` 在接入会话服务时把 `SecretStore::scan` 的适配器交给它（随 T04-4 第二部分，依赖 #200 的密钥库）。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
 - 哈希链不防 root 与 `andromeda` 账户；导出带 `anchor_prev` 与末行 sha256，可在机外存档比对（v0.2 不做远程锚定）。
 - 其余已在正文：输入上界（§4.8）、验签前查条数（§4.3.4）、文件权限（§4.2）、默认拒绝的脱敏（§4.4.4）、重签不放宽（§4.9.3）、未放行调用的结果照样留证（§4.8）。

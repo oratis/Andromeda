@@ -130,10 +130,30 @@ pub trait ApprovalPort: Send + Sync + 'static {
     fn consume(&self, id: ApprovalId) -> Result<(), String>;
 }
 
+/// The stored secret values (T05 `SecretStore::scan`): the harness's text
+/// is checked against them before it reaches a session log or the audit
+/// chain, where nothing can be removed later (T03 §4.13, T04-5).
+pub trait SecretScan: Send + Sync {
+    /// The names of stored secrets that appear in `text` (literally or
+    /// encoded); never the values.
+    fn secrets_in(&self, text: &str) -> Vec<String>;
+}
+
+/// No stored secrets (tests, and a kernel without a secret store).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoSecrets;
+
+impl SecretScan for NoSecrets {
+    fn secrets_in(&self, _text: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 /// The service's collaborators.
 #[derive(Clone)]
 pub struct Ports {
     pub issuer: Arc<dyn EnvelopeIssuer>,
     pub approvals: Arc<dyn ApprovalPort>,
     pub ctx: Arc<dyn KernelContext>,
+    pub secrets: Arc<dyn SecretScan>,
 }
