@@ -200,6 +200,7 @@ pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFai
     result
 }
 
+#[allow(clippy::too_many_lines)] // T04 §4.3's steps, in order
 async fn boot_locked(
     paths: &Paths,
     config: DeploymentConfig,
