@@ -160,6 +160,10 @@ pub struct IndexEntry {
     pub created_by: Principal,
     pub parent: Option<SessionId>,
     pub expires_at: DateTime<Utc>,
+    /// `POST /v2/sessions` is idempotent by it while the session is open.
+    pub client_ref: Option<String>,
+    /// The time of its last record.
+    pub active_at: DateTime<Utc>,
 }
 
 /// A session's state with its log, ready to hand to the writer.
@@ -700,6 +704,8 @@ impl SessionDirs {
             created_by: state.created_by,
             parent: state.parent,
             expires_at: state.envelope.expires_at,
+            client_ref: state.client_ref.clone(),
+            active_at: state.active_at,
         }))
     }
 

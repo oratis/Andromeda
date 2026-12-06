@@ -548,6 +548,8 @@ fn children_are_grouped_by_parent() {
         created_by: andromeda_core::Principal::Harness,
         parent: Some(parent),
         expires_at: now(),
+        client_ref: None,
+        active_at: now(),
     }];
     assert_eq!(
         children_of(&index)[&parent],
@@ -1110,6 +1112,7 @@ async fn records_lines_and_checkpoints_are_golden() {
     assert_eq!(
         keys(&cp["state"]),
         [
+            "active_at",
             "calls_total",
             "children",
             "client_ref",

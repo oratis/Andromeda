@@ -27,7 +27,7 @@ use andromeda_policy::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
     ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
@@ -36,7 +36,7 @@ use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
     RecordDurability, SessionLine, SessionRec, TaintedRec,
 };
-use super::state::{ClosedInfo, SessionState};
+use super::state::{ClosedInfo, RECENT_CALLS, SessionState};
 use super::store::{IndexEntry, SessionDirs, SessionStoreError, log_id, op, op_after_audit};
 use crate::audit::{AuditError, AuditEvent, AuditLog};
 use crate::usage::{
@@ -51,6 +51,10 @@ pub struct SessionConfig {
     pub max_sessions: usize,
     /// `[sessions] call_approval_ttl_seconds`.
     pub call_approval_ttl_seconds: u64,
+    /// `[sessions] subagent_idle_close_seconds`: a subagent session with no
+    /// record for this long is closed and its share given back (T03 §4.5);
+    /// zero turns it off.
+    pub subagent_idle_close_seconds: u64,
 }
 
 impl Default for SessionConfig {
@@ -58,6 +62,7 @@ impl Default for SessionConfig {
         Self {
             max_sessions: 64,
             call_approval_ttl_seconds: 900,
+            subagent_idle_close_seconds: 900,
         }
     }
 }
@@ -106,6 +111,10 @@ pub enum SessionError {
     OutcomeConflict(CallId),
     #[error("approval broker: {0}")]
     Approval(String),
+    /// The open session with this `client_ref` has another origin or mode:
+    /// 409 `already_exists` (T03 §4.8).
+    #[error("client_ref {0} belongs to an open session with another origin or mode")]
+    ClientRefInUse(String),
     /// A reservation would take the session (or the grant it charges) past
     /// its budget: 429 `budget_exhausted`, `dimension = "session"`.
     #[error("session {0} has no budget left for this reservation")]
@@ -142,6 +151,18 @@ pub struct CreateSession {
     pub origin: SessionOrigin,
     pub requested_mode: Option<PermissionMode>,
     pub client_ref: Option<String>,
+}
+
+/// How long past an execution's own wall-time limit a missing outcome
+/// still counts as work in flight for the idle close.
+pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
+
+/// What `POST /v2/sessions` answered: a new session (201) or the open
+/// session that already has this `client_ref` (200).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Created {
+    pub view: SessionView,
+    pub new: bool,
 }
 
 /// One taint source as the harness reports it; the kernel adds the time.
@@ -384,6 +405,59 @@ struct Open {
     /// Locks for late appends to logs in `closed/` (T03 §4.8), held from
     /// loading the closed state to releasing the log.
     closed_locks: HashMap<SessionId, Arc<Mutex<()>>>,
+    refs: HashMap<String, RefSlot>,
+}
+
+/// Who has a `client_ref`: an open session, or a creation in progress that
+/// later requests for it wait for.
+#[derive(Debug)]
+enum RefSlot {
+    Open(SessionId),
+    Creating(Arc<Mutex<()>>),
+}
+
+impl Open {
+    /// Forget an open session and the `client_ref` it holds.
+    fn remove(&mut self, id: SessionId) {
+        if let Some(e) = self.sessions.remove(&id)
+            && let Some(r) = e.index.client_ref
+        {
+            self.drop_ref(&r, id);
+        }
+    }
+
+    /// Free `client_ref` if it still names `id`.
+    fn drop_ref(&mut self, r: &str, id: SessionId) {
+        if matches!(self.refs.get(r), Some(RefSlot::Open(o)) if *o == id) {
+            self.refs.remove(r);
+        }
+    }
+}
+
+/// The right to create the session for a `client_ref`. Dropping it before
+/// the session is in the map (a failure) frees the reference; the lock
+/// wakes the requests waiting for it.
+struct RefClaim<'a> {
+    service: &'a SessionService,
+    key: String,
+    mutex: Arc<Mutex<()>>,
+    _held: OwnedMutexGuard<()>,
+}
+
+impl Drop for RefClaim<'_> {
+    fn drop(&mut self) {
+        let mut open = self.service.open();
+        if matches!(open.refs.get(&self.key), Some(RefSlot::Creating(m)) if Arc::ptr_eq(m, &self.mutex))
+        {
+            open.refs.remove(&self.key);
+        }
+    }
+}
+
+enum RefStep<'a> {
+    Found(SessionId),
+    Wait(Arc<Mutex<()>>),
+    Mine(RefClaim<'a>),
 }
 
 /// `used` leaves less than 2 in a dimension `cap` limits with a positive
@@ -530,6 +604,20 @@ impl SessionService {
         index: Vec<IndexEntry>,
         now: DateTime<Utc>,
     ) -> Result<Self, SessionError> {
+        let mut refs: HashMap<String, (DateTime<Utc>, SessionId)> = HashMap::new();
+        for e in &index {
+            if let Some(r) = &e.client_ref {
+                // Two open sessions with one reference only after a crash
+                // between a creation's write and its registration: the most
+                // recently active one answers.
+                if refs.contains_key(r) {
+                    tracing::warn!(client_ref = %r, "two open sessions share a client_ref");
+                }
+                if refs.get(r).is_none_or(|(at, _)| e.active_at > *at) {
+                    refs.insert(r.clone(), (e.active_at, e.id));
+                }
+            }
+        }
         let sessions = index
             .into_iter()
             .map(|e| {
@@ -552,6 +640,10 @@ impl SessionService {
                 cfg,
                 open: StdMutex::new(Open {
                     sessions,
+                    refs: refs
+                        .into_iter()
+                        .map(|(r, (_, id))| (r, RefSlot::Open(id)))
+                        .collect(),
                     ..Open::default()
                 }),
             }),
@@ -722,7 +814,7 @@ impl SessionService {
             // Closed (and moved) while this request waited for the lock:
             // no longer open, so it leaves the map if it is still there.
             Err(SessionStoreError::NotFound(_)) => {
-                self.open().sessions.remove(&id);
+                self.open().remove(id);
                 return Err(SessionError::NotFound(id));
             }
             other => other?,
@@ -764,7 +856,7 @@ impl SessionService {
         if let Err(e) = i.dirs.mark_corrupt(id) {
             return e.into();
         }
-        self.open().sessions.remove(&id);
+        self.open().remove(id);
         SessionError::NotFound(id)
     }
 
@@ -805,7 +897,15 @@ impl SessionService {
             }
             .into());
         }
+        self.touch(state);
         Ok(audit_seq)
+    }
+
+    /// Copy a session's last activity to the index the idle close reads.
+    fn touch(&self, state: &SessionState) {
+        if let Some(e) = self.open().sessions.get_mut(&state.id) {
+            e.index.active_at = state.active_at;
+        }
     }
 
     fn depth(&self, mut id: SessionId) -> u32 {
@@ -869,9 +969,108 @@ impl SessionService {
         by: Principal,
         req: CreateSession,
         now: DateTime<Utc>,
-    ) -> Result<SessionView, SessionError> {
-        self.detached(move |s| async move { s.create_inner(by, req, now).await })
+    ) -> Result<Created, SessionError> {
+        self.detached(move |s| async move { s.create_by_ref(by, req, now).await })
             .await
+    }
+
+    /// Idempotent by `client_ref` while its session is open: requests that
+    /// race for one reference wait for the first, and all get its session
+    /// (one session, one allocation). A closed session's reference is free
+    /// again, so the next request creates a new session.
+    async fn create_by_ref(
+        &self,
+        by: Principal,
+        req: CreateSession,
+        now: DateTime<Utc>,
+    ) -> Result<Created, SessionError> {
+        if !matches!(by, Principal::Harness | Principal::Kernel) {
+            return Err(SessionError::Forbidden);
+        }
+        let Some(key) = req.client_ref.clone() else {
+            let view = self.create_inner(by, req, now).await?;
+            return Ok(Created { view, new: true });
+        };
+        if !valid_client_ref(&key) {
+            return Err(SessionError::BadRequest("client_ref".into()));
+        }
+        loop {
+            let step = {
+                let mut open = self.open();
+                match open.refs.get(&key) {
+                    Some(RefSlot::Open(id)) => RefStep::Found(*id),
+                    Some(RefSlot::Creating(m)) => RefStep::Wait(Arc::clone(m)),
+                    None => {
+                        let mutex = Arc::new(Mutex::new(()));
+                        // A new lock is free.
+                        let Ok(held) = Arc::clone(&mutex).try_lock_owned() else {
+                            continue;
+                        };
+                        open.refs
+                            .insert(key.clone(), RefSlot::Creating(Arc::clone(&mutex)));
+                        RefStep::Mine(RefClaim {
+                            service: self,
+                            key: key.clone(),
+                            mutex,
+                            _held: held,
+                        })
+                    }
+                }
+            };
+            match step {
+                RefStep::Found(id) => {
+                    if let Some(view) = self.existing(by, id, &req, now).await? {
+                        return Ok(Created { view, new: false });
+                    }
+                    // Closed or gone: the reference no longer names it.
+                    self.open().drop_ref(&key, id);
+                }
+                RefStep::Wait(m) => drop(m.lock().await),
+                RefStep::Mine(claim) => {
+                    // `register` puts the reference in the map with the
+                    // session; the claim then only wakes the waiters.
+                    let view = self.create_inner(by, req, now).await;
+                    drop(claim);
+                    return view.map(|view| Created { view, new: true });
+                }
+            }
+        }
+    }
+
+    /// The open session a `client_ref` names, if it is still open. A hit
+    /// counts as activity in memory, so the idle close gives the caller a
+    /// full window to use it.
+    async fn existing(
+        &self,
+        by: Principal,
+        id: SessionId,
+        req: &CreateSession,
+        now: DateTime<Utc>,
+    ) -> Result<Option<SessionView>, SessionError> {
+        let Some((slot, index)) = self.slot(id) else {
+            return Ok(None);
+        };
+        Self::may_see(by, index.created_by)?;
+        let mut guard = slot.lock().await;
+        match self.ready(id, &mut guard).await {
+            Err(SessionError::NotFound(_)) => return Ok(None),
+            other => other?,
+        }
+        let Some(live) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let state = &mut live.state;
+        if state.closed.is_some() {
+            return Ok(None);
+        }
+        if state.origin != req.origin || state.requested_mode != req.requested_mode {
+            return Err(SessionError::ClientRefInUse(
+                req.client_ref.clone().unwrap_or_default(),
+            ));
+        }
+        state.active_at = state.active_at.max(now);
+        self.touch(state);
+        Ok(Some(self.view(state, 20)))
     }
 
     async fn create_inner(
@@ -880,16 +1079,6 @@ impl SessionService {
         req: CreateSession,
         now: DateTime<Utc>,
     ) -> Result<SessionView, SessionError> {
-        if !matches!(by, Principal::Harness | Principal::Kernel) {
-            return Err(SessionError::Forbidden);
-        }
-        if req
-            .client_ref
-            .as_deref()
-            .is_some_and(|r| !valid_client_ref(r))
-        {
-            return Err(SessionError::BadRequest("client_ref".into()));
-        }
         {
             let mut open = self.open();
             let max = self.inner.cfg.max_sessions;
@@ -1012,25 +1201,7 @@ impl SessionService {
             Ok((audit_seq, seq)) => {
                 let state = SessionState::first(&line(seq, now, opened.with_audit_seq(audit_seq)))
                     .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
-                let index = IndexEntry {
-                    id,
-                    created_by: by,
-                    parent: state.parent,
-                    expires_at: state.envelope.expires_at,
-                };
-                let view = self.view(&state, 20);
-                let live = Live {
-                    state,
-                    epoch: i.writer.epoch(),
-                };
-                self.open().sessions.insert(
-                    id,
-                    Entry {
-                        index,
-                        slot: Arc::new(Mutex::new(Some(live))),
-                    },
-                );
-                Ok(view)
+                Ok(self.register(state))
             }
             Err(e) => {
                 // The child never existed: give its share back now, or the
@@ -1044,6 +1215,36 @@ impl SessionService {
                 Err(e)
             }
         }
+    }
+
+    /// Put a new session in the map, with its `client_ref`.
+    fn register(&self, state: SessionState) -> SessionView {
+        let id = state.id;
+        let index = IndexEntry {
+            id,
+            created_by: state.created_by,
+            parent: state.parent,
+            expires_at: state.envelope.expires_at,
+            client_ref: state.client_ref.clone(),
+            active_at: state.active_at,
+        };
+        let view = self.view(&state, 20);
+        let live = Live {
+            state,
+            epoch: self.inner.writer.epoch(),
+        };
+        let mut open = self.open();
+        if let Some(r) = &index.client_ref {
+            open.refs.insert(r.clone(), RefSlot::Open(id));
+        }
+        open.sessions.insert(
+            id,
+            Entry {
+                index,
+                slot: Arc::new(Mutex::new(Some(live))),
+            },
+        );
+        view
     }
 
     /// Hold the child's share of the parent's finite budgets, in one step,
@@ -1286,7 +1487,7 @@ impl SessionService {
         loop {
             self.close_below(id, &mut cascade, now).await?;
             match self
-                .close_one(id, by, reason, message.clone(), cascade.clone(), now)
+                .close_one(id, by, reason, message.clone(), cascade.clone(), None, now)
                 .await
             {
                 Ok(Some(ack)) => return Ok(ack),
@@ -1319,6 +1520,7 @@ impl SessionService {
                         CloseReason::ParentClosed,
                         None,
                         vec![],
+                        None,
                         now,
                     )
                     .await
@@ -1333,6 +1535,82 @@ impl SessionService {
                 }
             }
         }
+    }
+
+    /// Work in flight: an execution started (`executed`) without an
+    /// outcome yet, until its own wall-time limit plus
+    /// [`EXEC_OUTCOME_GRACE_SECONDS`] has passed (a killed shim or a crashed
+    /// harness never reports, and must not hold the share until the
+    /// envelope expires); or a reservation not settled (a model request,
+    /// an execution's bound).
+    fn busy(&self, state: &SessionState, now: DateTime<Utc>) -> bool {
+        state.recent.newest(RECENT_CALLS).any(|c| {
+            let wall = c
+                .decision
+                .constraints
+                .as_ref()
+                .map_or(0, |k| i64::from(k.limits.wall_seconds));
+            let until = c.executed_at.unwrap_or(c.at)
+                + chrono::TimeDelta::seconds(wall + EXEC_OUTCOME_GRACE_SECONDS);
+            c.consumed_by.is_some() && c.outcome.is_none() && now < until
+        }) || self.inner.usage.has_open_reservation(state.id)
+    }
+
+    /// Close the subagent sessions that have had no record for
+    /// `subagent_idle_close_seconds`, deepest first, and give back what they
+    /// did not use (Q14 (b), T03 §4.5). A session with an open child, work
+    /// in flight, or a record after the cutoff (checked under its lock) is
+    /// kept. T03-8 `maintain` calls it; until then nothing does.
+    ///
+    /// # Errors
+    /// Storage failures.
+    pub async fn close_idle(&self, now: DateTime<Utc>) -> Result<Vec<CloseAck>, SessionError> {
+        self.detached(move |s| async move { s.close_idle_inner(now).await })
+            .await
+    }
+
+    async fn close_idle_inner(&self, now: DateTime<Utc>) -> Result<Vec<CloseAck>, SessionError> {
+        let secs = self.inner.cfg.subagent_idle_close_seconds;
+        let Some(cutoff) = i64::try_from(secs)
+            .ok()
+            .filter(|s| *s > 0)
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|d| now.checked_sub_signed(d))
+        else {
+            return Ok(vec![]);
+        };
+        let mut idle: Vec<(u32, SessionId)> = {
+            let open = self.open();
+            open.sessions
+                .values()
+                .filter(|e| e.index.parent.is_some() && e.index.active_at <= cutoff)
+                .map(|e| e.index.id)
+                .collect::<Vec<_>>()
+        }
+        .into_iter()
+        .map(|id| (self.depth(id), id))
+        .collect();
+        idle.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut closed = Vec::new();
+        for (_, id) in idle {
+            match self
+                .close_one(
+                    id,
+                    Principal::Kernel,
+                    CloseReason::Idle,
+                    None,
+                    vec![],
+                    Some(cutoff),
+                    now,
+                )
+                .await
+            {
+                Ok(Some(ack)) => closed.push(ack),
+                Ok(None) | Err(SessionError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(closed)
     }
 
     /// The answer for a session that is already closed.
@@ -1357,7 +1635,10 @@ impl SessionService {
 
     /// Close one session that has no open child, checked under its lock
     /// (children are created under their parent's lock); `None` when it
-    /// still has one.
+    /// still has one. With `idle_since`, also `None` unless it is still
+    /// open, has had no record after that time and has no work in flight
+    /// (an execution started and not reported, or an open reservation).
+    #[allow(clippy::too_many_arguments)] // the close record's fields
     async fn close_one(
         &self,
         id: SessionId,
@@ -1365,6 +1646,7 @@ impl SessionService {
         reason: CloseReason,
         message: Option<String>,
         cascade: Vec<SessionId>,
+        idle_since: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<Option<CloseAck>, SessionError> {
         let i = &self.inner;
@@ -1378,6 +1660,14 @@ impl SessionService {
         }
         let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
         let state = &mut live.state;
+        // A subagent already closed in memory (its close failed after the
+        // record) is finished here too, so its share is released.
+        if let Some(cutoff) = idle_since
+            && state.closed.is_none()
+            && (state.active_at > cutoff || self.busy(state, now))
+        {
+            return Ok(None);
+        }
         let mut audit_seq = None;
         if state.closed.is_none() {
             let mut event = AuditEvent::new("session.closed", by, "session closed");
@@ -1410,7 +1700,7 @@ impl SessionService {
         let closed = state.closed.clone().ok_or(SessionError::NotFound(id))?;
         *guard = None;
         drop(guard);
-        self.open().sessions.remove(&id);
+        self.open().remove(id);
         Ok(Some(CloseAck {
             session: id,
             closed_at: closed.at,
@@ -2400,6 +2690,7 @@ impl SessionService {
         state
             .apply(&line(ack.assigned[0].seq, now, rec))
             .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
+        self.touch(state);
         Ok(true)
     }
 

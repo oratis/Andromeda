@@ -18,9 +18,10 @@ pub use record::{
     RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
 };
 pub use service::{
-    AuthorizedCall, CloseAck, CreateSession, ExecLookup, FullView, ModelCallGrant, OutcomeAck,
-    OutcomeReport, RecentCallView, SessionConfig, SessionError, SessionService, SessionView,
-    StoreError, TaintAck, TaintInput, TaintView, request_digest,
+    AuthorizedCall, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS, ExecLookup,
+    FullView, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
+    SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
+    request_digest,
 };
 pub use state::{CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState};
 pub use store::{
