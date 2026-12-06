@@ -167,7 +167,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn a_view_is_the_factory_layer_with_the_overlay_sealed() {
     let (_dir, layout, store) = home();
-    assert_eq!(ensure_active(&store, &layout, now()).unwrap(), g(1));
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(1));
     generation(
         &store,
         2,
@@ -281,7 +281,7 @@ fn the_link_switches_atomically_and_old_views_go() {
 #[test]
 fn ensure_active_starts_repairs_and_follows_current() {
     let (_dir, layout, store) = home();
-    assert_eq!(ensure_active(&store, &layout, now()).unwrap(), g(1));
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(1));
     let pointers = store.pointers().unwrap();
     assert_eq!((pointers.current, pointers.good), (Some(g(1)), Some(g(1))));
     let inode = |p: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(p).unwrap());
@@ -301,7 +301,7 @@ fn ensure_active_starts_repairs_and_follows_current() {
     ensure_active(&store, &layout, now()).unwrap();
     assert!(layout.link.join("tools/repo_digest/tool.toml").exists());
     generation(&store, 2, vec![whiteout("harness.toml")]);
-    assert_eq!(ensure_active(&store, &layout, now()).unwrap(), g(2));
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(2));
     assert_eq!(linked_generation(&layout).unwrap().unwrap().0, g(2));
     assert!(!layout.link.join("harness.toml").exists());
 }
@@ -731,5 +731,411 @@ fn the_view_survives_pruned_history() {
     assert_eq!(
         (schedule.since_generation, schedule.source),
         (g(4), "change")
+    );
+}
+
+/// A new image with a new factory layer (§4.1): the next start writes a
+/// `factory_update` generation with the same overlay on the new layer. It
+/// lists as conflicts only the overlay paths the new layer changed; the
+/// overlay wins, and a whiteout stays a whiteout (§9 #2).
+#[test]
+fn a_new_factory_layer_gets_a_generation_with_the_overlay_on_top() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(
+        &store,
+        2,
+        vec![
+            put(
+                &store,
+                Domain::Andromeda,
+                "harness.toml",
+                "schema = 1\n# mine\n",
+                0o644,
+            ),
+            put(
+                &store,
+                Domain::Andromeda,
+                "policy/extra.toml",
+                "schema = 1\n",
+                0o644,
+            ),
+            whiteout("tools/repo_digest/repo-digest"),
+        ],
+    );
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!((started.current, started.factory_update), (g(2), None));
+    // The image changes harness.toml and the tool's program, adds a file,
+    // and leaves policy/ alone.
+    let factory = &layout.factory_harness;
+    fs::write(factory.join("harness.toml"), "schema = 1\n# new image\n").unwrap();
+    fs::write(
+        factory.join("tools/repo_digest/repo-digest"),
+        "#!/bin/sh\n# v2\n",
+    )
+    .unwrap();
+    fs::write(factory.join("new-default.toml"), "x").unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!(update.generation, g(3));
+    assert_eq!(started.current, g(3));
+    assert_eq!(
+        update.conflicts,
+        [
+            "andromeda:harness.toml",
+            "andromeda:tools/repo_digest/repo-digest"
+        ]
+    );
+    assert_eq!(update.overlay_dropped, None);
+    let meta = store.meta(g(3)).unwrap();
+    assert_eq!(
+        (meta.source, meta.parent),
+        (Source::FactoryUpdate {}, Some(g(2)))
+    );
+    assert_eq!(meta.factory_conflicts, update.conflicts);
+    assert_eq!(
+        store.manifest(g(3)).unwrap().entries,
+        store.manifest(g(2)).unwrap().entries
+    );
+    assert_ne!(
+        store.manifest(g(3)).unwrap().factory_digest,
+        store.manifest(g(2)).unwrap().factory_digest
+    );
+    // In effect: the overlay over the new layer.
+    assert_eq!(
+        fs::read_to_string(layout.link.join("harness.toml")).unwrap(),
+        "schema = 1\n# mine\n"
+    );
+    assert!(!layout.link.join("tools/repo_digest/repo-digest").exists());
+    assert_eq!(
+        fs::read_to_string(layout.link.join("new-default.toml")).unwrap(),
+        "x"
+    );
+    // A further start with the same layer changes nothing.
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!((started.current, started.factory_update), (g(3), None));
+}
+
+/// §4.12: when the overlay does not pass the check on the new factory
+/// layer, the start goes on with the factory layer alone and says why; the
+/// overlay is still in the earlier generations.
+#[test]
+fn an_overlay_that_fails_on_the_new_layer_is_dropped_and_reported() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(
+        &store,
+        2,
+        vec![put(
+            &store,
+            Domain::Andromeda,
+            "tools/mine/tool.toml",
+            "not toml at all [",
+            0o644,
+        )],
+    );
+    // Accepted before (no check runs without a factory update) …
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# new\n",
+    )
+    .unwrap();
+    // … refused on the new layer.
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!(started.current, g(4));
+    assert!(
+        update
+            .overlay_dropped
+            .as_deref()
+            .is_some_and(|r| r.contains("tools/mine/tool.toml")),
+        "{update:?}"
+    );
+    assert_eq!(update.conflicts, ["andromeda:tools/mine/tool.toml"]);
+    assert_eq!(store.manifest(g(4)).unwrap().entries, Vec::<Entry>::new());
+    assert_eq!(store.meta(g(4)).unwrap().parent, Some(g(3)));
+    assert_eq!(
+        store.manifest(g(3)).unwrap().entries,
+        store.manifest(g(2)).unwrap().entries
+    );
+    assert!(!layout.link.join("tools/mine").exists());
+    assert_eq!(
+        fs::read_to_string(layout.link.join("harness.toml")).unwrap(),
+        "schema = 1\n# new\n"
+    );
+    assert_eq!(linked_generation(&layout).unwrap().unwrap().0, g(4));
+    // #219 re-review: the notice is in the store, not only in this start's
+    // answer: the next start (say after one that failed) says it again
+    // until the generation is verified.
+    assert_eq!(started.overlay_dropped, update.overlay_dropped);
+    let again = ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!(again.factory_update, None);
+    assert!(again.unverified_update);
+    assert_eq!(again.overlay_dropped, update.overlay_dropped);
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(g(4)).unwrap();
+    meta.verify = Some(andromeda_harness::store::VerifyResult {
+        ok: true,
+        checks: Vec::new(),
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    assert_eq!(
+        ensure_active(&store, &layout, now())
+            .unwrap()
+            .overlay_dropped,
+        None
+    );
+}
+
+/// #219 re-review: an I/O error while the new layer's view is built (a full
+/// disk, here a `harness.d` it cannot write) fails the start and drops
+/// nothing; the next start, once it can write, keeps the overlay. Starts
+/// that fail again and again reuse the one generation the first wrote.
+#[test]
+fn an_io_error_on_the_new_layer_fails_the_start_and_keeps_the_overlay() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root writes regardless of mode bits");
+        return;
+    }
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation(&store, 2, vec![entry]);
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o555)).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            ensure_active(&store, &layout, now()),
+            Err(ViewError::Io { .. })
+        ));
+    }
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o755)).unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!(update.overlay_dropped, None);
+    assert!(layout.link.join("policy/extra.toml").exists());
+    // Exactly one new generation, the one the first failed start wrote.
+    assert_eq!(update.generation, g(3));
+    assert_eq!(store.list().unwrap(), [g(1), g(2), g(3)]);
+    assert_eq!(store.pointers().unwrap().current, Some(g(3)));
+}
+
+/// A store from before listings were kept has no listing of the old layer:
+/// every overlay path the new layer has counts as a conflict.
+#[test]
+fn without_the_old_listing_every_overlaid_factory_path_is_a_conflict() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(
+        &store,
+        2,
+        vec![
+            put(
+                &store,
+                Domain::Andromeda,
+                "harness.toml",
+                "schema = 1\n# mine\n",
+                0o644,
+            ),
+            put(&store, Domain::Andromeda, "only-mine.txt", "x", 0o644),
+        ],
+    );
+    fs::remove_dir_all(dir.0.join("home/generations/factory")).unwrap();
+    fs::write(
+        layout.factory_harness.join("policy/base.toml"),
+        "schema = 1\n# new\n",
+    )
+    .unwrap();
+    let update = ensure_active(&store, &layout, now())
+        .unwrap()
+        .factory_update
+        .unwrap();
+    assert_eq!(update.conflicts, ["andromeda:harness.toml"]);
+}
+
+/// Write generation `n` on top of `current` with `entries`, `tainted` as
+/// given, and make it current.
+fn generation_tainted(store: &GenerationStore, n: u64, mut entries: Vec<Entry>, tainted: bool) {
+    generation(store, n, std::mem::take(&mut entries));
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(g(n)).unwrap();
+    meta.tainted = tainted;
+    store.update_meta(&lock, &meta).unwrap();
+}
+
+/// #219 review, blocker 1: the new image turns directory `ui/old` into a
+/// file while the overlay whites out `ui/old/panel.toml`. The start goes
+/// on (nothing to white out there), once.
+#[test]
+fn a_whiteout_below_a_path_that_became_a_file_does_not_stop_the_start() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(&store, 2, vec![whiteout("ui/old/panel.toml")]);
+    ensure_active(&store, &layout, now()).unwrap();
+    let factory = &layout.factory_harness;
+    fs::remove_dir_all(factory.join("ui/old")).unwrap();
+    fs::write(factory.join("ui/old"), "now a file").unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!((update.generation, update.overlay_dropped), (g(3), None));
+    assert_eq!(update.conflicts, ["andromeda:ui/old/panel.toml"]);
+    assert_eq!(
+        fs::read_to_string(layout.link.join("ui/old")).unwrap(),
+        "now a file"
+    );
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(3));
+    assert_eq!(store.list().unwrap().last(), Some(&g(3)));
+}
+
+/// #219 review, blocker 1: an overlay that cannot be carried over (here a
+/// corrupt object) is dropped like one that fails the check, instead of
+/// failing every start.
+#[test]
+fn an_overlay_that_cannot_be_built_is_dropped_once() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation(&store, 2, vec![entry.clone()]);
+    ensure_active(&store, &layout, now()).unwrap();
+    let EntryOp::Put { sha256, .. } = &entry.op else {
+        unreachable!()
+    };
+    let object = store.objects().path(sha256);
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&object, "tampered").unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert!(
+        update
+            .overlay_dropped
+            .as_deref()
+            .is_some_and(|r| r.contains("corrupt")),
+        "{update:?}"
+    );
+    // The overlay with the corrupt object cannot be written again: the
+    // factory layer alone follows generation 2 directly.
+    assert_eq!(started.current, g(3));
+    assert_eq!(store.meta(g(3)).unwrap().parent, Some(g(2)));
+    assert_eq!(ensure_active(&store, &layout, now()).unwrap().current, g(3));
+    assert_eq!(store.list().unwrap().last(), Some(&g(3)));
+}
+
+/// #219 review, blocker 2: the overlay keeps its review flag across a
+/// factory update (§4.9).
+#[test]
+fn a_factory_update_keeps_the_review_flag() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation_tainted(&store, 2, vec![entry], true);
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!(started.current, g(3));
+    assert!(store.meta(g(3)).unwrap().tainted);
+}
+
+/// #219 review, minors 3 and 4: a whiteout of a whole directory conflicts
+/// with an image change below it; a damaged listing of the old layer
+/// counts as missing instead of stopping the start.
+#[test]
+fn directory_whiteouts_conflict_and_a_damaged_listing_is_ignored() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(&store, 2, vec![whiteout("ui/old")]);
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(layout.factory_harness.join("ui/old/panel.toml"), "v2").unwrap();
+    let update = ensure_active(&store, &layout, now())
+        .unwrap()
+        .factory_update
+        .unwrap();
+    assert_eq!(update.conflicts, ["andromeda:ui/old"]);
+    assert!(!layout.link.join("ui/old").exists());
+    // Damage every listing, then change the image again.
+    for entry in fs::read_dir(dir.0.join("home/generations/factory")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, "not a listing").unwrap();
+    }
+    fs::write(layout.factory_harness.join("ui/old/panel.toml"), "v3").unwrap();
+    let update = ensure_active(&store, &layout, now())
+        .unwrap()
+        .factory_update
+        .unwrap();
+    assert_eq!(update.conflicts, ["andromeda:ui/old"]);
+}
+
+/// #219 review, minor 5: a factory update without a verification result is
+/// reported at every start until one is recorded, so a crash before
+/// verifying cannot leave it unverified for good.
+#[test]
+fn an_unverified_factory_update_is_reported_until_verified() {
+    let (_dir, layout, store) = home();
+    assert!(
+        !ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    assert!(
+        ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+    assert!(
+        ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
+    );
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(g(2)).unwrap();
+    meta.verify = Some(andromeda_harness::store::VerifyResult {
+        ok: true,
+        checks: Vec::new(),
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    assert!(
+        !ensure_active(&store, &layout, now())
+            .unwrap()
+            .unverified_update
     );
 }

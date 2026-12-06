@@ -4948,6 +4948,27 @@ esac
             ))),
             "{result:#}"
         );
+
+        // So is a link in an anchor to a path outside the anchors (a
+        // keyring apt would trust, written by the run). One that stays in
+        // the anchors is not: it sorts first, and the refusal names the
+        // other.
+        let confined = PathBuf::from(format!("/etc/apt/pm-test-in-{}", std::process::id()));
+        let out = PathBuf::from(format!("/etc/apt/pm-test-out-{}", std::process::id()));
+        std::os::unix::fs::symlink("sources.list.d", &confined).unwrap();
+        std::os::unix::fs::symlink(fixture.dir.join("keyring.gpg"), &out).unwrap();
+        let result = run_apt_plan(&helper, &accounts, &json!([update]));
+        let _ = std::fs::remove_file(&confined);
+        let _ = std::fs::remove_file(&out);
+        let end = &result["runs"][0]["end"];
+        assert_eq!(result["runs"][0]["phases"], json!([]), "{result:#}");
+        assert!(
+            end["error"].as_str().is_some_and(|e| e.contains(&format!(
+                "integrity: {} is a symbolic link that leads through",
+                out.display()
+            ))),
+            "{result:#}"
+        );
     }
     drop(fixture);
     drop(helper);
@@ -4955,7 +4976,7 @@ esac
         "apt runs ({}): daemons gone, TERM mirrored, a cancel leaves nothing{}",
         if read_only { "read_only" } else { "detection" },
         if read_only {
-            "; waiter holds nothing, pid 1 only the five in bounding"
+            "; waiter holds nothing, pid 1 only the five in bounding; hard and outward links refused"
         } else {
             ""
         }

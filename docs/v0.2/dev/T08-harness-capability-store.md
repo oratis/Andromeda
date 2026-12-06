@@ -56,6 +56,33 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
 - 镜像升级带来新的出厂层时，启动时自动生成一个来源为 `factory_update` 的新代际并走验证；覆盖与新出厂层同路径时覆盖优先，并在该代际的元数据里列出冲突项。
 - 回滚到旧代际时使用的是**当前镜像**的出厂层，旧镜像的出厂内容拿不回来。
 
+**实现（T08-14）**：在 [`view/materialize.rs`](../../../crates/andromeda-harness/src/view/materialize.rs) 的 `ensure_active`，测试在 [`tests/view.rs`](../../../crates/andromeda-harness/tests/view.rs)。
+
+- **出厂层的列表**：每次启动列出两个域的出厂层（每个文件的路径、权限位、内容摘要，每个符号链接的目标），按摘要存一份在 `generations/factory/<摘要>.json`。清理时删掉不再有代际引用的列表。
+- **判断换了出厂层**：当前代际的 `factory_digest` 与新摘要不同。
+- **新代际**：写第 N+1 代，来源 `factory_update`，覆盖原样照抄，`factory_digest` 为新摘要，待复核标记 `tainted` 也从父代际照抄（§4.9）。
+  - **冲突项**：覆盖条目与新旧两份列表里有变化的路径相交，记作 `<域>:<路径>`。相交包括同一路径、变化发生在条目之下（对整个目录的 `whiteout` 或 `put`），以及条目在一个变成了文件的路径之下。覆盖优先；`whiteout` 保持删除（§9 第 2 条）。
+  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
+- **检查**：物化后检查一遍，缺省只检查本模块定义的清单能否解析（`harness.toml`、`packages.toml`、各 `tool.toml`，V5）；调用方可以换一个检查。
+  - **通过**：激活。
+  - **不通过**（§4.12），或者覆盖根本无法带过来：覆盖的对象损坏（第 N+1 代写不进去），或在新出厂层上物化失败。这时再写一代，只有新出厂层、覆盖为空，冲突项列出被丢弃的全部覆盖，标题写明原因，然后激活。覆盖仍在之前的代际里，修好后可以回滚过去。启动照常继续，不会每次启动都失败、各留下一个代际。
+  - `whiteout` 的上级路径在新出厂层里变成了文件时，那里本来就没有东西可删，按不存在处理。
+- **LISA 域**：覆盖被丢弃时，LISA 域的覆盖也随之失效。磁盘上的对齐由启动时 T08-8 的 `recover` 与 `lisa_mismatches` 负责（§4.8 的"对两个域各做一次对齐检查"）。
+- **返回值**：`Started { current, factory_update, unverified_update, overlay_dropped }`。
+  - `factory_update`：带新代际号、冲突项，以及覆盖被丢弃时的原因。
+  - `unverified_update`：每次启动都按元数据重新计算。只要 `current` 是 `factory_update` 代际且没有验证结果就为真，所以上次启动在验证之前崩溃也不会漏掉。
+  - `overlay_dropped`：`unverified_update` 为真、且这一代丢弃了覆盖时给出原因，同样每次启动按元数据（这一代的标题）重新得出。丢弃覆盖的那次启动之后若再失败，下一次启动仍会给出，直到这一代有验证结果（#219 re-review）。
+  - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`overlay_dropped` 有值时提示操作员。
+  - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。下次再试时复用上次已经写好、但没能成为 `current` 的那一代（父代际是 `current`、出厂 digest、覆盖条目与标题都相同、没有验证结果），不再新写一代：反复失败的启动不会每次多留一代，修剪时也就不会把这些孤儿算作最新的几代、挤掉真正的回滚目标（#219 re-review）。
+
+**实现（T08-1）**：出厂层的内容在 [`crates/andromeda-harness/defaults/`](../../../crates/andromeda-harness/defaults)，构建镜像时装到 `/usr/lib/andromeda/defaults/harness/`（T12 §4.4）。测试在 [`tests/defaults.rs`](../../../crates/andromeda-harness/tests/defaults.rs)。
+
+- **`harness.toml`**：逐项写明内置默认值，测试要求解析结果与只写 `schema = 1` 时完全相同。
+- **`packages.toml`**：空表，附示例注释。
+- **`models/providers.toml`、`models/routes.toml`**：只有 `schema = 1` 和注释的占位文件，T05 编译出来没有额外的服务商，也没有路由。
+- **策略**：不在这里。T02 的五个出厂策略文件由构建从 `andromeda-policy` 装进 `policy/`，构建会拒绝这里出现 `policy/`。
+- **测试**：每个文件都必须能被归类表映射，并通过启动时的检查（T08-14）。
+
 ### 4.2 脚手架目录与归类表
 
 变更里每个文件的路径决定它属于哪类能力、在哪一环、是否算可执行内容。**归类只看路径与内容，不采信提案方的说法。**
@@ -418,6 +445,30 @@ proposed … approved ─提出者撤回─► withdrawn
 | V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
 
 归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
+
+**实现（T08-5，V1–V4）**：[`change/`](../../../crates/andromeda-harness/src/change/mod.rs)，测试在 [`tests/changes.rs`](../../../crates/andromeda-harness/tests/changes.rs)。
+
+- **`propose(store, layout, request, submitter)`**：把请求变成 `Proposal`（内容已暂存进对象库，带初步归类与摘要）。按以下顺序检查：
+  1. 标题与理由的长度；
+  2. 提交者与 `session` 的对应关系：harness 必须给出，operator 与 system（内核自己，例如漂移还原，T08-13）必须不给。提交者取自调用方，不取自请求体；它记在提案的 `proposer` 里并计入摘要，T02 不必靠 `session` 是否为空去猜；
+  3. `base_generation` 必须等于 `current`，否则立即返回 `generation_conflict`；
+  4. `operations` 与 `rollback_to` 只能有一个；
+  5. V1 的数量、单文件与总大小，同一路径不得出现两次，一个路径不能既是文件又是目录；
+  6. 模式只能是 0644 或 0755，内容是严格的 base64（拒绝空白与非规范的填充）；
+  7. V2：路径不超过 512 字节，逐段不得为空、`.`、`..`。`classify_path` 自己也先做这项检查（`path_invalid`），所以预览、漂移扫描等直接调用它的地方也不会把 `tools/x/../../policy/a.toml` 当成工具；
+  8. V3、V4：§4.2 的归类表。
+     - Andromeda 域用本模块的表。
+     - LISA 域整份交给 T11 的 `andromeda_lisa::layout::classify`，T08 不留副本。T11 归为 Ring 0 的（`plugins/andromeda/**`、`skills/andromeda-*/**`、`.home/**`、`config.env`）以 `ring0_immutable` 拒绝；不跟踪的、结构目录、以及被拒的路径（如 `skills/<slug>/tool.js`，附 T11 给的理由）以 `path_unmapped` 拒绝。
+- **初步归类**：
+  - 环取各路径的最内层；`kinds` 是各路径的类别。
+  - `executable` 在三种情况下为真：路径本身算可执行，模式带任一执行位（回滚会原样复制覆盖里的模式），或内容以 `#!` 开头。删除不算。
+  - **方向**：Ring 1 的变更先记为 `loosen`，其余为 `neutral`。T02 规定无法证明没有变宽的按放宽处理；在 V12（T08-6）用 T02 的比较器给出真正的方向之前，删除规则文件或回滚到一次收紧之前，都不会以 `neutral` 不问人就放行。V12 会替换这个值。
+  - 其余字段（新增出网、密钥引用、软件包）由 T08-6 的 V8–V12 补全。
+  - 最后用 T01-10 的 `ChangeClassification::validate` 核对。
+- **摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。T08-6 改动归类后调用 `seal()` 重新计算。标题与理由不在摘要里。应用时（T08-8）重新计算并与批准所绑定的摘要比较。
+- **暂存的内容**：提出时就存进对象库。等待批准超过清理宽限期的变更，由 T08-7 把仍有效的变更的摘要作为根传给 `prune`（§4.10 的 T08-15），否则内容会在批准前被回收。待定变更的数量上限（§4.12，64 个）同样由 T08-7 执行。
+- **线上格式**：请求与提案见 [`tests/golden/change_request.json`](../../../crates/andromeda-harness/tests/golden/change_request.json) 与 [`tests/golden/proposal.json`](../../../crates/andromeda-harness/tests/golden/proposal.json)；每一层（包括每个操作内部）都拒绝未知字段。
+- **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。出厂层里读不出的文件或符号链接是错误，不当作"不存在"去生成删除。
 operator 直接提交的变更按“无污点、人已在场”处理，但 Ring 0 照样拒绝。
 
 ### 4.8 应用、激活与验证
@@ -441,13 +492,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 | 受影响的类别 | 通知谁 | 动作 |
 |---|---|---|
-| `PolicyRule`、`HarnessParam` | T02、T04 | 重新载入规则；新会话用新模板，既有信封在下次授权时按新规则判定 |
+| `PolicyRule`、`HarnessParam` | T02、T04 | 重新载入规则；新会话用新模板，既有信封在下次授权时按新规则判定；`[loop]` 变了则重启 `lisa` |
+| `HarnessParam` | T05 | 重新载入预算（F05 §3.6），不重启 `lisa` |
 | `ModelProvider`、`ModelRoute` | T05 | 重新载入；路由变化若影响 LISA 的启动参数则重启 `lisa` |
 | `Service` | T04 监督器 | 按差异启停 |
 | `Schedule` | T04 调度器 | 重新载入 |
-| `Tool` | T09 | MCP 服务器发出工具列表变更通知 |
+| `Tool` | T09、T04 监督器 | MCP 服务器发出工具列表变更通知；并重启 `lisa`（客户端不处理 `list_changed`，T11 F7、§12 #10，直到 L10） |
 | `UiPanel` | T13 | 重新载入面板 |
-| `Hook`、`LisaConfig`、`Channel` | T04 监督器 | 重启 `lisa`（LISA 是否需要重启才能读到这些变化，以 T11 的结论为准） |
+| `Hook`、`LisaConfig` | T04 监督器 | 重启 `lisa`（T11 §12 #10） |
+| `Channel` | T04 监督器 | 只重启对应的通道服务（T11 §12 #10） |
 | `Skill` | — | LISA 自己热重载 |
 
 **验证项**（只跑与本次变更有关的）：
@@ -462,6 +515,22 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `packages.present` | 软件包变了 | 新增的包可被查询到 |
 
 软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
+
+**现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
+- **输入** `Activation`：T08-8 的 `Affected`（受影响的类别、新增/删除/改变的服务清单、是否重启 `lisa` 与渠道），加上目录有变化的工具（`changed_tools`，比较两代在同一出厂层上的覆盖层，只改模式也算；出厂层不同则返回 `None`，由调用方视为全部工具都变了）
+  与本次装上的软件包（连同包管理器；推迟到下次启动的 apt 包不算，#248 V11 已接受这种变更）。
+- **重载**（`ReloadPlan::of`）按上表，表已按 T11 §12 #10 改过（#282 评审）：`Tool` 除通知外还重启 `lisa`（LISA 不处理 `tools/list_changed`，T11 F7，直到 L10）；`Hook`、`LisaConfig` 重启 `lisa`；
+  `Channel` 只重启通道服务；`HarnessParam` 同时通知 T05（预算只经 `reload` 装载，F05 §3.6）。每个类别一个分支（穷尽的 `match`），新加的类别不写明重载什么就编译不过。T08-8 的两个标志另外叠加。
+  顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
+- **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
+  路由或服务商变了、且默认路由的密钥已录入才跑 `model.route`（只改预算不探测）；第 8 步要重启 `lisa` 就跑 `lisa.health`，重启失败也跑。
+- **时限**：第 8、9 步共用一个期限，`verify.total_timeout_seconds` 从开始算；`lisa.health` 另受 `lisa_health_timeout_seconds` 限制。期限已到时，后面的重载与检查**不再启动**，记为“未运行”的失败
+  （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。整个过程持有 `generations/.lock`（`reload_and_verify` 要求传入 `StoreLock`）。
+- **记录**：`meta.json` 的 `verify` 记每项检查（名称、是否通过、毫秒；golden `tests/golden/verify_result.json`），失败的重载也记一项 `reload.<部件>`（“记入验证结果”），所以重载失败同样回滚；成功的重载不记。失败的原因随变更的 `rolled_back` 记录（`Verification.failures`）。
+- **待接线**：各端口的实现随各部件（T02 规则重载、T05 网关、T04 监督器与调度器、T09、T13），在 `/v2/changes/{id}/apply`（T08-7 第二部分与 T08-8）里调用；`Activation` 由 T08-8 的 `Affected` 填
+  （#243 合并后可直接包一层 `Affected`，工具变化改用它按路径的 `effective_content`，出厂层更新后也有确切结果）。
+  测试：`tests/reload.rs`（harness：重载表逐类、只跑有关的检查、只改预算不探测路由、结果汇总与 golden、工具比较含只改模式）与 `andromeda-daemon` 的 `tests/reload.rs`
+  （顺序、失败的重载、启动参数或 `[loop]` 变化重启 `lisa`、重启失败仍查健康、自检、共用期限、期限后的重载不启动）。
 
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
@@ -510,9 +579,9 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   "classification": { … },
   "files": [
     {"domain":"andromeda","path":"tools/repo_digest/tool.toml","op":"put","is_text":true,
-     "diff":"--- /dev/null\n+++ b/tools/repo_digest/tool.toml\n@@ …"},
+     "diff":"new file mode 0644\n--- /dev/null\n+++ b/tools/repo_digest/tool.toml\n@@ …","mode":"0644"},
     {"domain":"andromeda","path":"tools/repo_digest/repo-digest","op":"put","is_text":false,
-     "size":20480,"sha256":"…"}
+     "size":20480,"sha256":"…","mode":"0755"}
   ],
   "effects": {"restarts":["lisa"],"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove":[]}},
   "requires_confirmation": true,
@@ -520,7 +589,21 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 }
 ```
 
-文本文件给统一差异格式，单文件差异超过 64 KiB 时截断并标注；二进制只给大小与摘要。
+文本文件给统一差异格式，单文件差异超过 64 KiB 时截断并标注；二进制只给大小与摘要。每个文件都给出 `mode`（`put` 之后的权限位），权限位改变时再给 `old_mode`。
+
+**实现（T08-12）**：[`change/preview.rs`](../../../crates/andromeda-harness/src/change/preview.rs)，测试在 [`tests/preview.rs`](../../../crates/andromeda-harness/tests/preview.rs)。差异由 `similar` crate 生成。
+
+- **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。先核对 `proposal.digest` 与按操作重算的摘要一致，展示的就是审批绑定的内容；`mode` 不是八进制时报 `invalid_change`，不回落到 0644；对象内容与摘要不符（被改过）时报错（#222 review）。
+- **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位像 git 那样写在差异前：变化时 `old mode` / `new mode` 两行，新建文件 `new file mode`，删除文件 `deleted file mode`；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要；权限位另有 `mode`、`old_mode` 两个字段，二进制只改权限位时也看得出来（#222 review）。
+- **路径**：头部里的路径含控制字符、引号或反斜杠时像 git 那样加引号转义，路径里的换行写不出自己的差异行（伪造 hunk）（#222 review）。
+- **耗时**：每个文件的差异最多搜索 500 毫秒（`DIFF_TIMEOUT`），超时后 `similar` 给出更粗但仍然正确的差异。两个 2 MiB、毫无共同之处的文本否则要算上几个小时，而能读差异的主体都能触发（#222 review）。
+- **截断**：单文件差异超过 64 KiB 时在行边界截断，标注 `truncated: true` 并在末尾写明。
+- **`effects`**：
+  - `restarts` 按 §4.8 的重载表：钩子、LISA 配置、通道改动重启 `lisa`；每个改动的服务记为 `service:<名>`。
+  - `new_egress`、`new_secret_refs` 取自归类（由 T08-6 填）。
+  - `packages` 按 T08-2 的 `PackagesToml::diff` 给出 `<管理器>:<名>`。
+- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。
+- **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容与权限位，返回 `{"factory": {"from","to"}?, "files": [...]}`，`files` 的格式与预览相同。两代基于不同的出厂层时给出 `factory`：只能读到现在装着的出厂层，`files` 只是覆盖那部分，出厂层也变了要明说（ADR 0007）。代际不存在时错误码为 `not_found`（404），不是 `internal`（#222 review）。
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
 `GET /v2/changes/{id}`：返回 §4.5 的 `change` 对象，终态时附 `result`（生成的代际号或失败项）。
@@ -571,7 +654,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | 应用中途进程被杀 | 重启后按日志还原；`current` 要么是旧值要么是新值，不会是中间态 |
 | 验证超时 | 视为失败，回滚 |
 | 回滚本身的验证失败 | 保持在回滚后的代际，标记为未验证，关键服务若不可用则进入安全模式（F07） |
-| 出厂层升级后覆盖项无法解析 | 该代际不激活，停留在上一代际的覆盖 + 新出厂层的组合上重试；仍失败则只用新出厂层启动并提示操作员 |
+| 出厂层升级后覆盖项无法解析、无法物化，或覆盖的对象损坏 | 覆盖 + 新出厂层的那一代不激活；立即另写一代只含新出厂层并激活，启动照常继续，提示操作员。覆盖仍在之前的代际里，修好后可以回滚（§4.1 的 T08-14） |
 | `objects/` 里的内容与摘要不符 | 该代际视为损坏，不可激活；审计并提示 |
 | 待定变更过多 | 超过 64 个时新提案返回 429 |
 
@@ -642,7 +725,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | T08-13 | 漂移扫描、收编与还原 | T08-8 | M2 | 3 人日 |
 | T08-14 | 出厂层升级处理 | T08-4 | M2 | 3 人日 |
 | T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
-| T08-16 | 界面清单接入归类与重载 | T13 | M3 | 1.5 人日 |
+| T08-16 | 界面清单接入归类与重载 | T13 | M3（推迟到 v0.3，README §4 方案 A） | 1.5 人日 |
 
 ## 8. 完成定义
 

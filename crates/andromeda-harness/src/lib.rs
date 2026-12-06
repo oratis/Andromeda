@@ -3,7 +3,9 @@
 //! The manifests the store validates (T08 §4.3) and the generation store
 //! (§4.4). The change pipeline and drift handling build on them.
 
+pub mod change;
 pub mod manifest;
+pub mod reload;
 pub mod store;
 pub mod view;
 
