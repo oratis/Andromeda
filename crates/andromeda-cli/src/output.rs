@@ -61,7 +61,6 @@ impl Output {
     }
 
     /// Prints a note on stderr unless `--quiet`.
-    #[allow(dead_code)] // First used by `keys` and `doctor` (T10-5, T10-6).
     pub(crate) fn note(self, message: &Msg) {
         if !self.quiet {
             eprintln!("{}", self.render(message));

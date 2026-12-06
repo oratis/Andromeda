@@ -256,9 +256,9 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 
 ```text
 andromeda setup [--non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]]
-andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe]
+andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe] [--yes]
 andromeda keys list
-andromeda keys rm <SECRET_NAME>
+andromeda keys rm <SECRET_NAME> [--yes]
 andromeda keys test [<PROVIDER>]
 ```
 
@@ -266,6 +266,17 @@ andromeda keys test [<PROVIDER>]
 - 交互式读入时关闭终端回显。实现用 `rustix::termios`（安全接口；`rustix` 已在锁文件里，是现有依赖的传递依赖）。
 - `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
+
+现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm` 已实现；`keys test` 与 `setup` 仍待做（`keys test` 等 `POST /v2/models/probe` 接入 `andromedad`）。与上文不同或补充之处：
+- **`--yes`**：`keys add` 与 `keys rm` 都有（F01 §3.5 的行为需要，上面的语法未列）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
+- **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
+- **读 key**：交互时先关回显（保留 `ECHONL`）再显示提示，读完恢复；读的过程中收到 SIGINT、SIGTERM、SIGHUP 先恢复终端再以 128 + 信号编号退出。超过 8192 字节的一行整行丢弃后重新提示，余下部分不会被当成下一个 key。
+  `--stdin` 读到结束，去掉末尾一个换行（`\n` 或 `\r\n`）。`--from-file` 在打开的文件上检查：不是普通文件 → 退出码 1；属组或其他用户可读（`mode & 077`）→ 退出码 2；存好后提示删除该文件。
+  本地预检不合格只报字节位置；`--stdin`、`--from-file` 时退出码 2，交互时重新提示。参数里多出的值（疑似 key）一律拒绝、不回显，退出码 2，什么都不发送。`source` 依次为 `tty`、`stdin`、`file`。
+- **服务商列表与探测尚未接入时**（`andromedad` 对 `GET /v2/models/providers`、`POST /v2/models/probe` 回 404）：在 stderr 说明“未核对是否注册”“已保存但未验证”，不算失败。
+  列表可用时，未注册的服务商退出码 7 并列出已注册的；服务商未启用、`--name` 与服务商引用的名称不同时给出提示。探测失败 key 保留，按 T05 §4.11.3 的失败类别给出说明，退出码 8。
+- **`--json`**：`keys list` 原样输出 `GET /v2/secrets` 的应答体；`keys rm` 原样输出 `DELETE` 的应答体；`keys add` 输出 `{"stored": <PUT 应答体>, "probe": <探测应答体或 null>}`，探测失败时照样输出，再以退出码 8 结束。
+- 测试（`tests/keys.rs`，真实二进制 + UNIX socket 上的模拟 `andromedad`）：参数里的 key 拒绝且不出现在任何输出（F01-A4）；在伪终端里输入的 key 不回显、之后回显恢复；名称先校验再进路径；替换与删除的确认；`--from-file` 的权限；探测失败退出码 8。
 
 ```console
 $ andromeda keys add anthropic

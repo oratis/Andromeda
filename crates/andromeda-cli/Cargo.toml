@@ -22,9 +22,9 @@ andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true
 clap.workspace = true
-# Safe wrappers for getuid (the 401 explanation, T10 §4.3) and, later,
-# terminal echo control (T10-5). Already in the lockfile through tempfile.
-rustix = { version = "1.1.6", features = ["process"] }
+# Safe wrappers for getuid (the 401 explanation, T10 §4.3) and terminal echo
+# control (`keys add`, T10-5). Already in the lockfile through tempfile.
+rustix = { version = "1.1.6", features = ["process", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 # Parses integrations/lisa/tool-map.toml (T11 §4.6). Same version and features
@@ -51,6 +51,8 @@ signal-hook = "0.4"
 # Every entry below is already in the lockfile, so this adds no package.
 andromeda-daemon.workspace = true
 axum.workspace = true
+# A pseudo-terminal for the `keys add` echo test (T10-5).
+rustix = { version = "1.1.6", features = ["fs", "pty", "termios"] }
 tempfile = "3.20.0"
 tokio.workspace = true
 

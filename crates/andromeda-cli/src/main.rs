@@ -102,6 +102,11 @@ enum Command {
     Whoami,
     /// Show the CLI version, build commit and target, and the daemon's version.
     Version,
+    /// Store, list and delete the providers' API keys (operator).
+    Keys {
+        #[command(subcommand)]
+        command: cmd::keys::KeysCommand,
+    },
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
     Gate {
@@ -532,6 +537,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
+        Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Task { command } => run_task(
             cli.connect,
             cli.state_dir,

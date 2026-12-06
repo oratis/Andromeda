@@ -268,6 +268,120 @@ pub(crate) enum Msg {
     UnreadableResponse { detail: String },
     /// The request could not be built.
     InvalidRequest { detail: String },
+    /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
+    Keys(KeysMsg),
+}
+
+/// The lines of `andromeda keys`. Every text that came from the daemon or
+/// the user is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeysMsg {
+    /// A key typed as an argument: refused, and never repeated.
+    OnCommandLine,
+    /// No terminal to type the key on, and neither `--stdin` nor
+    /// `--from-file`.
+    NeedsInput,
+    /// The prompt for the key (no newline).
+    Prompt {
+        provider: String,
+    },
+    Empty,
+    TooLong,
+    /// A byte outside `0x21..=0x7E`, by its 1-based position only.
+    BadByte {
+        position: usize,
+    },
+    /// `--from-file` names a file its group or others can read.
+    FileExposed {
+        path: String,
+    },
+    FileUnreadable {
+        path: String,
+        error: String,
+    },
+    /// After `--from-file`: delete the file.
+    DeleteFile {
+        path: String,
+    },
+    BadProvider {
+        provider: String,
+    },
+    BadName {
+        name: String,
+    },
+    ProviderNotRegistered {
+        provider: String,
+        registered: Vec<String>,
+    },
+    /// andromedad does not list providers (yet): nothing was checked.
+    ProvidersUnchecked {
+        provider: String,
+    },
+    ProviderDisabled {
+        provider: String,
+    },
+    /// `--name` differs from the name the provider references.
+    NameNotReferenced {
+        provider: String,
+        referenced: String,
+        name: String,
+    },
+    /// Replace an existing key? (no newline)
+    ReplacePrompt {
+        name: String,
+        set_at: Option<String>,
+    },
+    ExistsNeedsYes {
+        name: String,
+    },
+    Cancelled,
+    Stored {
+        name: String,
+        created: bool,
+    },
+    ProbePassed {
+        provider: String,
+        status: Option<u16>,
+        latency_ms: Option<u64>,
+    },
+    /// T05 §4.11.3's failure kinds; `message` is the daemon's.
+    ProbeFailed {
+        provider: String,
+        kind: String,
+        status: Option<u16>,
+        message: String,
+    },
+    /// andromedad does not probe (yet): the key was stored, not checked.
+    ProbeUnavailable {
+        provider: String,
+    },
+    /// `keys list` column titles, separated by tabs.
+    Header,
+    CellPassed,
+    CellFailed {
+        status: Option<u16>,
+        kind: String,
+    },
+    CellNotProbed,
+    CellUnreferenced,
+    Footer {
+        count: usize,
+    },
+    NotFound {
+        name: String,
+    },
+    RemoveImpact {
+        name: String,
+        providers: Vec<String>,
+    },
+    /// Delete it? (no newline)
+    RemovePrompt,
+    RemoveNeedsYes {
+        name: String,
+    },
+    Removed {
+        name: String,
+    },
 }
 
 impl Msg {
@@ -320,11 +434,50 @@ mod tests {
             Msg::ApiVersionMismatch { .. } => "ApiVersionMismatch",
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
+            Msg::Keys(keys) => keys_variant(keys),
+        }
+    }
+
+    fn keys_variant(message: &KeysMsg) -> &'static str {
+        match message {
+            KeysMsg::OnCommandLine => "Keys::OnCommandLine",
+            KeysMsg::NeedsInput => "Keys::NeedsInput",
+            KeysMsg::Prompt { .. } => "Keys::Prompt",
+            KeysMsg::Empty => "Keys::Empty",
+            KeysMsg::TooLong => "Keys::TooLong",
+            KeysMsg::BadByte { .. } => "Keys::BadByte",
+            KeysMsg::FileExposed { .. } => "Keys::FileExposed",
+            KeysMsg::FileUnreadable { .. } => "Keys::FileUnreadable",
+            KeysMsg::DeleteFile { .. } => "Keys::DeleteFile",
+            KeysMsg::BadProvider { .. } => "Keys::BadProvider",
+            KeysMsg::BadName { .. } => "Keys::BadName",
+            KeysMsg::ProviderNotRegistered { .. } => "Keys::ProviderNotRegistered",
+            KeysMsg::ProvidersUnchecked { .. } => "Keys::ProvidersUnchecked",
+            KeysMsg::ProviderDisabled { .. } => "Keys::ProviderDisabled",
+            KeysMsg::NameNotReferenced { .. } => "Keys::NameNotReferenced",
+            KeysMsg::ReplacePrompt { .. } => "Keys::ReplacePrompt",
+            KeysMsg::ExistsNeedsYes { .. } => "Keys::ExistsNeedsYes",
+            KeysMsg::Cancelled => "Keys::Cancelled",
+            KeysMsg::Stored { .. } => "Keys::Stored",
+            KeysMsg::ProbePassed { .. } => "Keys::ProbePassed",
+            KeysMsg::ProbeFailed { .. } => "Keys::ProbeFailed",
+            KeysMsg::ProbeUnavailable { .. } => "Keys::ProbeUnavailable",
+            KeysMsg::Header => "Keys::Header",
+            KeysMsg::CellPassed => "Keys::CellPassed",
+            KeysMsg::CellFailed { .. } => "Keys::CellFailed",
+            KeysMsg::CellNotProbed => "Keys::CellNotProbed",
+            KeysMsg::CellUnreferenced => "Keys::CellUnreferenced",
+            KeysMsg::Footer { .. } => "Keys::Footer",
+            KeysMsg::NotFound { .. } => "Keys::NotFound",
+            KeysMsg::RemoveImpact { .. } => "Keys::RemoveImpact",
+            KeysMsg::RemovePrompt => "Keys::RemovePrompt",
+            KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
+            KeysMsg::Removed { .. } => "Keys::Removed",
         }
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 28] = [
+    const VARIANTS: [&str; 61] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -353,6 +506,39 @@ mod tests {
         "ApiVersionMismatch",
         "UnreadableResponse",
         "InvalidRequest",
+        "Keys::OnCommandLine",
+        "Keys::NeedsInput",
+        "Keys::Prompt",
+        "Keys::Empty",
+        "Keys::TooLong",
+        "Keys::BadByte",
+        "Keys::FileExposed",
+        "Keys::FileUnreadable",
+        "Keys::DeleteFile",
+        "Keys::BadProvider",
+        "Keys::BadName",
+        "Keys::ProviderNotRegistered",
+        "Keys::ProvidersUnchecked",
+        "Keys::ProviderDisabled",
+        "Keys::NameNotReferenced",
+        "Keys::ReplacePrompt",
+        "Keys::ExistsNeedsYes",
+        "Keys::Cancelled",
+        "Keys::Stored",
+        "Keys::ProbePassed",
+        "Keys::ProbeFailed",
+        "Keys::ProbeUnavailable",
+        "Keys::Header",
+        "Keys::CellPassed",
+        "Keys::CellFailed",
+        "Keys::CellNotProbed",
+        "Keys::CellUnreferenced",
+        "Keys::Footer",
+        "Keys::NotFound",
+        "Keys::RemoveImpact",
+        "Keys::RemovePrompt",
+        "Keys::RemoveNeedsYes",
+        "Keys::Removed",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -523,6 +709,140 @@ mod tests {
             });
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
+        samples.extend(keys_samples().into_iter().map(Msg::Keys));
+        samples
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn keys_samples() -> Vec<KeysMsg> {
+        let mut samples = vec![
+            KeysMsg::OnCommandLine,
+            KeysMsg::NeedsInput,
+            KeysMsg::Prompt {
+                provider: "Anthropic".into(),
+            },
+            KeysMsg::Empty,
+            KeysMsg::TooLong,
+            KeysMsg::BadByte { position: 41 },
+            KeysMsg::FileExposed {
+                path: "/tmp/key".into(),
+            },
+            KeysMsg::FileUnreadable {
+                path: "/tmp/key".into(),
+                error: "No such file or directory (os error 2)".into(),
+            },
+            KeysMsg::DeleteFile {
+                path: "/tmp/key".into(),
+            },
+            KeysMsg::BadProvider {
+                provider: "Acme!".into(),
+            },
+            KeysMsg::BadName {
+                name: "../health".into(),
+            },
+            KeysMsg::ProviderNotRegistered {
+                provider: "acme".into(),
+                registered: vec!["anthropic".into(), "openai".into()],
+            },
+            KeysMsg::ProviderNotRegistered {
+                provider: "acme".into(),
+                registered: Vec::new(),
+            },
+            KeysMsg::ProvidersUnchecked {
+                provider: "anthropic".into(),
+            },
+            KeysMsg::ProviderDisabled {
+                provider: "local".into(),
+            },
+            KeysMsg::NameNotReferenced {
+                provider: "anthropic".into(),
+                referenced: "anthropic_api_key".into(),
+                name: "spare_key".into(),
+            },
+            KeysMsg::ReplacePrompt {
+                name: "anthropic_api_key".into(),
+                set_at: Some("2026-12-03 15:02 UTC".into()),
+            },
+            KeysMsg::ReplacePrompt {
+                name: "anthropic_api_key".into(),
+                set_at: None,
+            },
+            KeysMsg::ExistsNeedsYes {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::Cancelled,
+            KeysMsg::Stored {
+                name: "anthropic_api_key".into(),
+                created: true,
+            },
+            KeysMsg::Stored {
+                name: "anthropic_api_key".into(),
+                created: false,
+            },
+            KeysMsg::ProbePassed {
+                provider: "anthropic".into(),
+                status: Some(200),
+                latency_ms: Some(212),
+            },
+            KeysMsg::ProbePassed {
+                provider: "anthropic".into(),
+                status: None,
+                latency_ms: None,
+            },
+            KeysMsg::ProbeUnavailable {
+                provider: "anthropic".into(),
+            },
+            KeysMsg::Header,
+            KeysMsg::CellPassed,
+            KeysMsg::CellFailed {
+                status: Some(401),
+                kind: "auth_failed".into(),
+            },
+            KeysMsg::CellFailed {
+                status: None,
+                kind: "network".into(),
+            },
+            KeysMsg::CellNotProbed,
+            KeysMsg::CellUnreferenced,
+            KeysMsg::Footer { count: 2 },
+            KeysMsg::NotFound {
+                name: "old_api_key".into(),
+            },
+            KeysMsg::RemoveImpact {
+                name: "anthropic_api_key".into(),
+                providers: vec!["anthropic".into()],
+            },
+            KeysMsg::RemoveImpact {
+                name: "old_api_key".into(),
+                providers: Vec::new(),
+            },
+            KeysMsg::RemovePrompt,
+            KeysMsg::RemoveNeedsYes {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::Removed {
+                name: "anthropic_api_key".into(),
+            },
+        ];
+        for (kind, status) in [
+            ("auth_failed", Some(401)),
+            ("auth_failed", None),
+            ("network", None),
+            ("timeout", None),
+            ("rate_limited", Some(429)),
+            ("not_found", Some(404)),
+            ("secret_missing", None),
+            ("disabled", None),
+            ("upstream_error", Some(500)),
+            ("something_new", None),
+        ] {
+            samples.push(KeysMsg::ProbeFailed {
+                provider: "openrouter".into(),
+                kind: kind.into(),
+                status,
+                message: "could not resolve openrouter.ai".into(),
+            });
+        }
         samples
     }
 
@@ -531,6 +851,7 @@ mod tests {
         for message in samples() {
             let label = match &message {
                 Msg::Code { code } => format!("Code {}", code.wire()),
+                Msg::Keys(KeysMsg::ProbeFailed { kind, .. }) => format!("Keys::ProbeFailed {kind}"),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -765,9 +1086,9 @@ mod tests {
     const PLANNED: [(&str, &str); 6] = [
         ("approvals", "T10-12"),
         ("doctor", "T10-6"),
-        ("keys", "T10-5"),
         ("rescue", "T10-17"),
         ("resume", "T10-11"),
+        ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];
 
