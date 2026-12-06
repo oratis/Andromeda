@@ -1298,18 +1298,45 @@ fn rounds_until(home: &Home, planted: &str, rounds: usize) -> andromeda_harness:
             return drift;
         }
         assert!(
-            !drift.protected.is_empty() || !drift.unnamed_entries.is_empty(),
-            "round {round}: nothing reported, no progress: {:?}",
+            p4_round(home, &drift),
+            "round {round}: nothing removed: {:?}",
             drift.truncated
-        );
-        let reverts = home.revert(&drift.protected).unwrap();
-        assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
-        assert!(
-            !reverts.reverted.is_empty(),
-            "round {round}: nothing removed"
         );
     }
     panic!("{planted} not reported in {rounds} rounds");
+}
+
+/// One round of P4 at start (T08 §4.9) on what a scan reported: revert
+/// `protected`, remove `unnamed_entries`. Whether it removed anything,
+/// the progress P4 needs to scan again.
+fn p4_round(home: &Home, drift: &andromeda_harness::apply::Drift) -> bool {
+    let reverts = home.revert(&drift.protected).unwrap();
+    assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+    let removed =
+        andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &drift.unnamed_entries)
+            .unwrap();
+    assert!(removed.failed.is_empty(), "{:?}", removed.failed);
+    !reverts.reverted.is_empty() || !removed.reverted.is_empty()
+}
+
+/// P4 at start: rounds while each gets further, until a scan sees
+/// everything and has nothing to revert or remove. The rounds it took.
+fn p4(home: &Home, rounds: usize) -> usize {
+    for round in 0..rounds {
+        let drift = home.scan();
+        if drift.looked_at_everything()
+            && drift.protected.is_empty()
+            && drift.unnamed_entries.is_empty()
+        {
+            return round;
+        }
+        assert!(
+            p4_round(home, &drift),
+            "round {round}: no progress, lisa would not start: {:?}",
+            drift.truncated
+        );
+    }
+    panic!("P4 did not finish in {rounds} rounds");
 }
 
 /// #250 re-review, blocker: more empty skill directories than the scan
@@ -1335,16 +1362,7 @@ fn empty_skill_directories_beyond_the_budget_go_round_by_round() {
     // empty directories left then are not reported: only a truncated scan
     // reports them, so a skill directory `lisa` just made is not removed
     // before its SKILL.md is written.
-    let mut clean = false;
-    for _ in 0..3 {
-        let drift = home.scan();
-        if drift.is_empty() {
-            clean = true;
-            break;
-        }
-        home.revert(&drift.protected).unwrap();
-    }
-    assert!(clean);
+    p4(&home, 3);
     assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
     assert!(home.scan().is_empty());
 }
@@ -1378,36 +1396,82 @@ fn empty_directories_below_skills_are_reported_and_removed() {
     assert!(left.looked_at_everything(), "{:?}", left.truncated);
 }
 
-/// #250 re-review, blocker: names that are not UTF-8 in `skills/` and in
-/// a skill's directory are listed by their bytes and removed by them; the
-/// next scan is clean. (macOS file systems refuse such names.)
+/// #250 re-review, blocker: names that are not UTF-8 in `skills/`, in a
+/// skill's directory and deeper (in a directory of the generation's) are
+/// listed by their bytes and removed by them; the generation's files stay
+/// and the next scan is clean. (macOS file systems refuse such names.)
 #[cfg(target_os = "linux")]
 #[test]
 fn names_that_are_not_utf8_are_removed_by_their_bytes() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let home = Home::new();
-    home.apply(&[put("skills/a/SKILL.md", b"a\n")]).unwrap();
+    home.apply(&[
+        put("skills/a/SKILL.md", b"a\n"),
+        put("skills/a/templates/t.md", b"t\n"),
+    ])
+    .unwrap();
     let bad = |dir: &str, name: &[u8]| home.lisa(dir).join(OsStr::from_bytes(name));
     fs::write(bad("skills", b"bad\xff"), b"x").unwrap();
     fs::create_dir(bad("skills", b"dir\xfe")).unwrap();
     fs::write(bad("skills/a", b"note\xff"), b"x").unwrap();
+    fs::write(bad("skills/a/templates", b"deep\xff"), b"x").unwrap();
     let drift = home.scan();
-    assert_eq!(drift.unnamed_entries.len(), 3, "{:?}", drift.unnamed);
+    assert_eq!(drift.unnamed_entries.len(), 4, "{:?}", drift.unnamed);
     assert!(!drift.is_empty());
     let removed =
         andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &drift.unnamed_entries)
             .unwrap();
-    assert_eq!(removed.reverted.len(), 3, "{:?}", removed.failed);
+    assert_eq!(removed.reverted.len(), 4, "{:?}", removed.failed);
     assert!(!bad("skills", b"bad\xff").exists());
     assert!(!bad("skills/a", b"note\xff").exists());
+    assert!(!bad("skills/a/templates", b"deep\xff").exists());
+    assert_eq!(
+        fs::read(home.lisa("skills/a/templates/t.md")).unwrap(),
+        b"t\n"
+    );
     assert!(home.scan().is_empty());
-    // Only skills/ and a skill's directory.
-    let elsewhere = andromeda_harness::apply::UnnamedEntry {
-        parent: "plugins".into(),
+    // Only skills/ and below it, by plain paths.
+    let elsewhere: Vec<_> = [
+        "plugins",
+        "skills/../plugins",
+        "skills/a/./templates",
+        "skills//a",
+    ]
+    .into_iter()
+    .map(|parent| andromeda_harness::apply::UnnamedEntry {
+        parent: parent.into(),
         name: b"x\xff".to_vec(),
-    };
+    })
+    .collect();
     let refused =
-        andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &[elsewhere]).unwrap();
-    assert_eq!(refused.failed.len(), 1);
+        andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &elsewhere).unwrap();
+    assert_eq!(refused.failed.len(), 4, "{:?}", refused.reverted);
+}
+
+/// #250 re-review, blocker: more names that are not UTF-8 in `skills/`
+/// than a scan looks at, and a planted file. P4 at start removes them as
+/// it reverts and counts that as progress, so each round gets further:
+/// the rounds end with a scan that saw everything, the planted file gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_utf8_beyond_the_budget_go_round_by_round() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let home = Home::new();
+    home.apply(&[put("skills/a/SKILL.md", b"a\n")]).unwrap();
+    let skills = home.lisa("skills");
+    for i in 0..16_500 {
+        let mut name = format!("n{i:05}").into_bytes();
+        name.push(0xff);
+        fs::write(skills.join(OsStr::from_bytes(&name)), b"").unwrap();
+    }
+    fs::create_dir(home.lisa("skills/zzz")).unwrap();
+    fs::write(home.lisa("skills/zzz/tool.js"), b"planted").unwrap();
+    let first = home.scan();
+    assert!(!first.looked_at_everything(), "{:?}", first.truncated);
+    assert!(first.unnamed_entries.len() > 16_000);
+    assert!(p4(&home, 8) >= 2);
+    assert!(!home.lisa("skills/zzz/tool.js").exists());
+    assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
 }

@@ -100,9 +100,10 @@ pub struct Drift {
     /// Names that are not UTF-8, shown lossily: no path T11 classifies,
     /// and LISA (Node) cannot open them by name. For the audit.
     pub unnamed: Vec<String>,
-    /// Those of them directly in `skills/` or a `skills/<slug>/`, by their
-    /// bytes, for [`remove_unnamed`]: they only take the scan's budget, and
-    /// the rest of a skill is reported whole (#250 re-review).
+    /// Those of them in `skills/` or anywhere below it, by their bytes, for
+    /// [`remove_unnamed`]: they only take the scan's budget, and no
+    /// generation path is one (#250 re-review; deeper ones too: `lisa`
+    /// can rename a kernel directory and make its own in its place).
     pub unnamed_entries: Vec<UnnamedEntry>,
     /// Where the scan's budget ([`lisa::MAX_SCAN_ENTRIES`] entries on top
     /// of the generation's files) ran out: `skills/`, `plugins/`, or a
@@ -116,10 +117,10 @@ pub struct Drift {
     pub truncated: Vec<String>,
 }
 
-/// A name that is not UTF-8, in `skills/` or a `skills/<slug>/`.
+/// A name that is not UTF-8, in `skills/` or a directory below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnnamedEntry {
-    /// `skills` or `skills/<slug>`.
+    /// `skills`, or a directory below it.
     pub parent: String,
     /// The name's bytes.
     pub name: Vec<u8>,
@@ -545,7 +546,7 @@ impl Walker<'_> {
                 Err(raw) => {
                     self.unnamed
                         .push(format!("{path}/{}", raw.to_string_lossy()));
-                    if depth <= 2 && path.starts_with("skills") {
+                    if path == "skills" || path.starts_with("skills/") {
                         self.unnamed_entries.push(UnnamedEntry {
                             parent: path.to_owned(),
                             name: raw.into_bytes(),
@@ -967,8 +968,8 @@ pub fn revert(
     Ok(out)
 }
 
-/// Remove the names that are not UTF-8 a scan found in `skills/` or a
-/// `skills/<slug>/` ([`Drift::unnamed_entries`]), by their bytes, never
+/// Remove the names that are not UTF-8 a scan found in `skills/` or below
+/// it ([`Drift::unnamed_entries`]), by their bytes, never
 /// following a link (#250 re-review: nothing removed them, and enough of
 /// them truncated every scan). Each goes whole; one that cannot is in
 /// `failed`, for the daemon to escalate like any revert.
@@ -1004,6 +1005,24 @@ pub fn remove_unnamed(
         }
     }
     Ok(out)
+}
+
+/// Remove an empty `skills/<slug>` only while it is still empty.
+fn empty_skill(
+    dir: &rustix::fd::OwnedFd,
+    name: &str,
+    path: &str,
+) -> Result<Option<Reverted>, ApplyError> {
+    if !lisa::remove_empty_dir(dir, name, path)? {
+        return Ok(None);
+    }
+    Ok(Some(Reverted {
+        path: path.to_owned(),
+        found: Found::Directory,
+        restored: false,
+        metadata_only: false,
+        reason: None,
+    }))
 }
 
 /// Why a name that is not UTF-8 goes.
@@ -1061,15 +1080,16 @@ impl Revert<'_> {
             // are those of one the kernel can list.
             (true, Node::Absent) => return Ok(None),
             // An empty `skills/<slug>` the generation has nothing in: a
-            // truncated scan reports it, and it goes (#250 re-review). One
-            // with something in it now is left to the next scan.
+            // truncated scan reports it, and it goes (#250 re-review), by
+            // a removal that fails if it is no longer empty: one with
+            // something in it now is left to the next scan.
             (true, Node::Directory)
                 if class.category == Category::Structural
                     && path.starts_with("skills/")
                     && under.is_empty()
                     && lisa::empty_dir(&dir, &name, path) =>
             {
-                Found::Directory
+                return empty_skill(&dir, &name, path);
             }
             (true, Node::Directory)
                 if lisa::listable(&dir, &name, path, lisa::MAX_SCAN_ENTRIES) =>

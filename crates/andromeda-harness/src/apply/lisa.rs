@@ -994,21 +994,37 @@ pub(crate) fn empty_dir(dir: &OwnedFd, name: &str, path: &str) -> bool {
     }
 }
 
+/// Remove the directory `name` in `dir` only if it is empty at that
+/// moment: `unlinkat(REMOVEDIR)` refuses one with anything in it, so what
+/// `lisa` writes between a check and the removal is not lost (#250
+/// re-review). `false`: not empty, not a directory, or gone; left to the
+/// next scan.
+pub(crate) fn remove_empty_dir(dir: &OwnedFd, name: &str, path: &str) -> Result<bool, LisaError> {
+    match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            rustix::fs::fsync(dir).map_err(io_err(path))?;
+            Ok(true)
+        }
+        Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::NOENT) => Ok(false),
+        Err(err) => Err(io_err(path)(err)),
+    }
+}
+
 /// Remove the entry `name` (raw bytes: a name that is not UTF-8) in the
-/// directory `parent` of `LISA_HOME` (`skills` or `skills/<slug>`), and
+/// directory `parent` of `LISA_HOME` (`skills` or a directory below it), and
 /// all below it, never following a link (#250 re-review: such names only
 /// took the scan's budget, and nothing removed them).
 pub(crate) fn remove_raw(root: &Path, parent: &str, name: &CStr) -> Result<bool, LisaError> {
-    match parent.strip_prefix("skills/") {
-        None if parent == "skills" => {}
-        Some(slug) if !slug.contains('/') => check_revertable(parent)?,
-        _ => {
+    if parent != "skills" {
+        if !parent.starts_with("skills/") {
             return Err(LisaError::Unsafe {
                 path: parent.to_owned(),
-                why: "only skills/ and a skill's directory are cleared of names that are not UTF-8"
+                why: "only skills/ and what is below it are cleared of names that are not UTF-8"
                     .into(),
             });
         }
+        // Plain segments only (no `.`, `..` or empty ones), a tracked path.
+        check_revertable(parent)?;
     }
     let shown = format!("{parent}/{}", name.to_string_lossy());
     let Reach::Reached(walk) = walk(root, &format!("{parent}/x"), WalkMode::Look)? else {
@@ -1160,4 +1176,30 @@ pub(crate) fn remove_any(root: &Path, path: &str) -> Result<(), LisaError> {
     remove_tree(walk.parent(), &name, path, Closed::Fail)?;
     rustix::fs::fsync(walk.parent()).map_err(io_err(path))?;
     remove_empty_parents(&walk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #250 re-review: an empty skill directory goes only while it is
+    /// empty. One `lisa` wrote into after the check stays with what it
+    /// holds; something else, or nothing, under the name is left alone.
+    #[test]
+    fn an_empty_directory_goes_only_while_empty() {
+        let root = std::env::temp_dir().join(format!("andromeda-empty-dir-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("full")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("full/SKILL.md"), b"x").unwrap();
+        std::fs::write(root.join("file"), b"x").unwrap();
+        let dir = open_root(&root).unwrap();
+        assert!(!remove_empty_dir(&dir, "full", "skills/full").unwrap());
+        assert!(root.join("full/SKILL.md").exists());
+        assert!(!remove_empty_dir(&dir, "file", "skills/file").unwrap());
+        assert!(root.join("file").exists());
+        assert!(!remove_empty_dir(&dir, "gone", "skills/gone").unwrap());
+        assert!(remove_empty_dir(&dir, "empty", "skills/empty").unwrap());
+        assert!(!root.join("empty").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
