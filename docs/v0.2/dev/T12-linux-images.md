@@ -710,7 +710,7 @@ WantedBy=multi-user.target
 - **`RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY`**：工具与助手都不需要这些地址族，启动器对工具也已经拒绝 `AF_PACKET` 与 `AF_VSOCK`（T06 的 A13）。
   macOS guest 的 vsock 通道走 `andromedad.service`，由它的 drop-in 加上 `AF_VSOCK`，不受这个单元影响。
 - **刻意不加 `RestrictNamespaces`、`~@mount` 与 `~@debug`**：系统调用过滤会被继承，这个单元之下要用到的都会被挡住：
-  - T06-18 的 apt 挂载命名空间（等仓库所有者决定）要调 `unshare(CLONE_NEWNS | CLONE_NEWPID)` 与 `mount`；
+  - T06-18 的 apt 挂载命名空间（已决定，仓库所有者 2026-12-06：“全部按照推荐进行”；见 T06 §9 第 1 条）要调 `unshare(CLONE_NEWNS | CLONE_NEWPID)` 与 `mount`，落地时这个单元的 `CapabilityBoundingSet` 还要加 `CAP_SYS_ADMIN`（只给 apt 工作进程）；
   - 每次执行的网络或用户命名空间（T06 §4.9.1，备选）；
   - 将来的 `debug` 策略（`ptrace`）。
 - **只管 VM**：这些指令只在 VM 的 systemd 单元里。容器形态的下限由运行时的 seccomp 配置决定（Docker 的默认配置已覆盖其中大部分），不在 T12 的范围。
@@ -873,13 +873,13 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 - **保留。** 只要还有由它构建的镜像带着标签，对应的源码制品就不删。清理任务（将来有的话）先删镜像的标签，再删 `:sha-<短号>-sources`，并核对清单里的镜像 digest 都已没有标签。同一个仓库并不自动给出相同的保留期：清理无标签的版本时，必须照这条规则来。
 - **关联镜像与源码。**
   - 现在：靠标签的对应，以及源码清单和注解里的镜像 digest。
-  - 计划中（Q9）：镜像的 SBOM 证明记下源码制品的 digest。`images.yml` 现在不做 SBOM 证明，发布时的证明是 T17 §4.10 里等 Q9 的 cosign 步骤。
+  - 计划中（Q9）：镜像的 SBOM 证明记下源码制品的 digest。`images.yml` 不做 SBOM 证明，发布时的证明是 T17 §4.10 的 cosign 步骤（Q9 已决定，仓库所有者 2026-12-06：“全部按照推荐进行”；随 T17-14 实现）。
   - OCI 1.1 的 referrers 不适用：它的 `subject` 只能指向一个 digest，而一个源码制品覆盖 2 个 profile × 2 个架构。ghcr 是否支持 referrers 也**待核实**。
 
 **后备：发布资产。** 只用于发布。OCI 制品推不出去时（推送失败，或某次发布没有镜像），同一个 tar 作为 GitHub Release 资产上传：
 - 单个资产上限 2 GiB，超出时按源码包分卷。
 - 发布说明写明源码在哪里、怎样取回（`oras pull` 命令或资产名）。
-- 私有的包同样接受推送，包是否公开不是推送失败的理由；公开与否是仓库所有者的操作。
+- 私有的包同样接受推送，包是否公开不是推送失败的理由；公开与否是仓库所有者的操作。已决定两个包都公开（仓库所有者 2026-12-06：“全部按照推荐进行”，T17 §4.8.2）。
 
 **VM 产物。** VM 只随发布出现：发布资产、`andromeda-vm` 仓库（T17 §4.8.5）、DMG。所以它的源码：
 - 覆盖 VM rootfs 的整个 dpkg 数据库，包括内核、`systemd-boot`，以及 initramfs 里的 busybox、klibc 等只在 VM 里的包；
@@ -895,7 +895,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 
 **分工。**
 - T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
-- T17-14，等 Q9（发布签名）定了再接：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
+- T17-14（Q9 发布签名已决定，仓库所有者 2026-12-06：“全部按照推荐进行”）：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
 
 ### 4.14 失败路径
 
@@ -913,7 +913,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 
 ### 4.15 安全考量
 
-- `tests/images` 列出全部 setuid/setgid 文件并与白名单比对，新增即失败。白名单是空的：镜像里不留任何 setuid/setgid 程序（§9 问题 7，2026-12-06 决定）。
+- `tests/images` 列出全部 setuid/setgid 文件并与白名单比对，新增即失败。白名单是空的：镜像里不留任何 setuid/setgid 程序（§9 问题 7，仓库所有者 2026-12-06 决定：“全部按照推荐进行”）。
   现状（T12-3，arm64 实测）：基础镜像自带的 `su`、`mount`、`umount`、`passwd`、`chfn`、`chsh`、`gpasswd`、`newgrp`（setuid root）与
   `chage`、`expiry`、`unix_chkpwd`（setgid `shadow`），加上 `openssh-client` 的 `/usr/lib/openssh/ssh-keysign`（setuid root）与 `ssh-agent`（setgid `_ssh`）。
   没有 Andromeda 的文件。这 13 个文件在 `cli` 的 `os-cli` 阶段、装包的同一层里去掉 setuid/setgid 位（`find / -xdev -type f -perm /6000 -exec chmod u-s,g-s`），随后再查一遍，有残留即构建失败；不新增层，文件本身都保留。
@@ -1101,7 +1101,7 @@ ANDROMEDA_VM_E2E_OK
 | T12-11 | `build-disk.sh`（`disk`、`direct`、`macos` 三种格式）与 `repart.d`；两个架构 | T12-10 | M3 | 5 人日 |
 | T12-12 | `test-vm-boot.sh`、`ci-verify`（含助手单元下限的探测、单元下的 apt 安装与终端派生，§4.10）、`qemu.sh` 的 arm64 支持；直接引导用例 | T12-11 | M3 | 4 人日 |
 | T12-13 | macOS guest：平台生成器、`andromedad.macos.toml`、`desktop.macos.toml`、`hvc0` 救援登录、`/mnt/host` 与 Rosetta 单元 | T14、T04-14 | M3 | 2.5 人日 |
-| T12-14 | GPL 源码包收集（snapshot.debian.org 上的精确源码版本）、清单与注解，`images.yml` 每次提交的 `:sha-<短号>-sources` 与 `:edge-sources`（先源码后镜像），npm 原生二进制检查；VM 升级用例；发布集成（`:<版本>-sources`、VM 源码、发布资产后备，等 Q9） | T17-14（仅发布集成） | M5 | 3 人日 |
+| T12-14 | GPL 源码包收集（snapshot.debian.org 上的精确源码版本）、清单与注解，`images.yml` 每次提交的 `:sha-<短号>-sources` 与 `:edge-sources`（先源码后镜像），npm 原生二进制检查；VM 升级用例；发布集成（`:<版本>-sources`、VM 源码、发布资产后备，随 T17-14） | T17-14（仅发布集成） | M5 | 3 人日 |
 
 合计约 41 人日。
 
@@ -1135,10 +1135,10 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 2. **通用 VM 是否预装 cloud-init。** 它带一批 Python 依赖并可能拉长启动时间；不装则云主机上只能靠预置的 SSH 公钥登录。倾向：装。
 3. **arm64 托管 runner 的可用性与费用**，决定 §4.7 用原生构建还是交叉编译退路。
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
-5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06）。不采用书面提供。
-   理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 Q9 与 T17-14。
+5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06；仓库所有者同日确认：“全部按照推荐进行”，ghcr 的包随之公开，见 T17 §4.8.2）。不采用书面提供。
+   理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 T17-14；Q9 已于 2026-12-06 决定（T17 §4.10）。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
-7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A）。T06 §10 第 9 条与本文 §4.15 由此一致。
+7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A；仓库所有者同日确认：“全部按照推荐进行”）。已在 T12-5（#176）实现。T06 §10 第 9 条与本文 §4.15 由此一致。
    `cli` 的 `os-cli` 阶段在装包的同一层里对这 13 个文件 `chmod u-s,g-s`（不删文件、不新增层），构建时再查一遍；[`setuid.allow`](../../../tests/images/setuid.allow) 清空，`test-setuid.sh` 对任何 setuid/setgid 文件都失败。
    代价：`su`、`passwd`、`chsh`、用户挂载等在容器里不能再由非 root 使用；`ssh-keysign` 的基于主机的认证不再可用；`ssh-agent` 不再以 setgid 防 ptrace。
    `agent` 本来没有口令，也不需要 `su`；沙箱启动器对工具进程设置了 `no_new_privs`（T06 §4.5.2 第 5 步），对它们来说 setuid 位本来就不生效。去掉这些位，让沙箱之外的进程也没有这条提权路径。

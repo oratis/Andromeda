@@ -149,7 +149,7 @@ T01 的类型一旦被 T03 持久化或被 T04 放上线，改动就是破坏性
 | Q6 | 桌面里的对话一律视为带污点；macOS 用户是否需要一个宿主原生的、机主级的 LISA 窗口 | 暂不做 | T13 §9、T14 |
 | Q7 | 共享一个 Mac 目录就让整个 guest 变为个人姿态，之后每次修改都要询问；是否改为按目录授权 | 维持现设计 | T13、T14 |
 | Q8 | `cli` 镜像是否预装编译器（体积的最大来源） | 不预装，按需安装 | T12 |
-| Q9 | 发布签名用 cosign 无密钥签名（写入公共透明日志）是否可接受；APK 签名密钥由谁持有 | 待定 | T12、T17、T16 |
+| Q9 | 发布签名用 cosign 无密钥签名（写入公共透明日志）是否可接受；APK 签名密钥由谁持有 | **仓库所有者决定（2026-12-06：“全部按照推荐进行”）：接受，不设长期密钥**。镜像与 `SHA256SUMS` 用 Sigstore 无密钥签名（cosign 加 GitHub OIDC），文件产物另用 `actions/attest-build-provenance` 生成构建来源证明；`id-token: write`、`attestations: write` 与 `packages: write` 只给 `release.yml` 的发布 job，`images.yml` 不申请签名权限；验证时证书身份固定为 `.github/workflows/release.yml@refs/tags/v*`，签发者固定为 `https://token.actions.githubusercontent.com`。APK 签名密钥由谁持有等 T16 再定 | [T17 §4.10](./T17-tests-ci-release.md#410-发布产物校验和sbom签名)、[§9](./T17-tests-ci-release.md#9-未决问题) 第 3 条；T12、T16 |
 | Q10 | Android 上 LISA 自身的隔离是否算 `sandbox`；FreeBSD 裸机上 jail 是否满足 L2 | 不算；不满足（等 bhyve） | T16、T15 |
 | Q11 | 已登记设备的签名审批是否进 v0.2.0 | 不进，M5 视情况 | F04 |
 | Q12 | 是否支持上游 HTTP 代理；`local` 服务商是否默认关闭 | 不支持；默认关闭 | T05 |
