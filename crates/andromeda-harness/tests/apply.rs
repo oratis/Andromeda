@@ -391,8 +391,12 @@ impl PackageStep for Recording {
         _: &ChangeId,
         generation: GenerationId,
         diff: &PackageDiff,
+        record: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
     ) -> Result<PackageRun, PackageFailure> {
         self.seen.borrow_mut().push((generation, diff.clone()));
+        // As T08-10 does: the probes go to the journal before any install.
+        record(&PackageRun(json!({ "probed": diff.install.len() })))
+            .map_err(|why| PackageFailure { why, partial: None })?;
         if let Some(during) = &self.during {
             during();
         }
@@ -889,4 +893,33 @@ fn the_journal_matches_its_golden() {
     let golden: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(value, golden);
     assert_eq!(serde_json::from_value::<Journal>(golden).unwrap(), journal);
+}
+
+/// #225 review: the package step's progress is in the journal on disk while
+/// it runs, so a crash in the middle of step 4 leaves what recovery undoes.
+#[test]
+fn the_package_steps_progress_is_in_the_journal_while_it_runs() {
+    let home = Home::new();
+    let packages = b"schema = 1\n\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let proposal = home.propose(1, &[put("andromeda", "packages.toml", packages)]);
+    let changes = home.layout.changes.clone();
+    let seen_on_disk = std::rc::Rc::new(RefCell::new(None));
+    let seen = std::rc::Rc::clone(&seen_on_disk);
+    let step = Recording {
+        during: Some(Box::new(move || {
+            let journal = fs::read_dir(&changes)
+                .unwrap()
+                .map(|e| e.unwrap().path().join(JOURNAL))
+                .find(|p| p.exists())
+                .map(|p| serde_json::from_slice::<Journal>(&fs::read(p).unwrap()).unwrap());
+            *seen.borrow_mut() = journal.and_then(|j| j.packages);
+        })),
+        ..Recording::default()
+    };
+    home.apply_with(&proposal, &step).unwrap();
+    assert_eq!(
+        seen_on_disk.borrow().clone(),
+        Some(PackageRun(json!({ "probed": 1 }))),
+        "the probes were on disk before the step went on"
+    );
 }

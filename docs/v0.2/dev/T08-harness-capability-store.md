@@ -533,6 +533,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 格式见 [`tests/golden/apply_journal.json`](../../../crates/andromeda-harness/tests/golden/apply_journal.json)。
   - 切换成功后日志保留，直到调用方写完审计 `generation.activated` 并调用 `acknowledge`。这样切换后、审计前崩溃，启动时仍能补写审计。
 - **第 4 步**：经 `PackageStep` 接口调用 T08-10。
+  `PackageStep::run` 带一个记录回调：T08-10 的 `apply_recorded` 在第一次安装之前（带安装前的查询结果）与每一步之后调用它，本步骤把报告写进日志（#225 review）。第 4 步中途崩溃时，日志里已有查询结果与已执行的步骤，恢复照常撤销；记录写不进去，包步骤就在下一次运行之前停下。
   - `run(change, generation, diff)` 返回 T08-10 的报告（失败时带上已做部分的报告）。
   - `undo(change, generation, report)` 只卸掉这次新装的。
   - T08-10 的执行是异步的，守护进程用阻塞调用桥接；整个应用期间持有存储锁，这是 §4.8 本来的要求。

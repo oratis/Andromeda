@@ -70,6 +70,12 @@ impl ApplyLayout {
 pub trait PackageStep {
     /// Run `diff` for `change`, which becomes generation `generation`.
     ///
+    /// `record` writes the report so far into the apply's journal: the
+    /// step calls it before its first install (with what each package was
+    /// before) and after every step (T08-10's `apply_recorded`), so a crash
+    /// in the middle leaves what a recovery needs to undo it (#225 review).
+    /// A step whose `record` fails stops before its next run.
+    ///
     /// # Errors
     /// Why it failed, with T08-10's report of what it did before failing,
     /// so the apply can undo that before it stops.
@@ -78,6 +84,7 @@ pub trait PackageStep {
         change: &ChangeId,
         generation: GenerationId,
         diff: &PackageDiff,
+        record: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
     ) -> Result<PackageRun, PackageFailure>;
 
     /// Undo what `run` reported, best-effort (T08-10: removes only the
@@ -111,6 +118,7 @@ impl PackageStep for NoPackages {
         _: &ChangeId,
         _: GenerationId,
         _: &PackageDiff,
+        _: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
     ) -> Result<PackageRun, PackageFailure> {
         Err(PackageFailure {
             why: "this deployment has no package channel".into(),
@@ -471,14 +479,28 @@ impl Run<'_> {
         let mut package_run = None;
         if let Some(diff) = package_diff.filter(|d| !d.is_empty()) {
             self.journal(Phase::Packages)?;
-            match self.packages.run(&self.journal.change, generation, diff) {
+            let change = self.journal.change;
+            let packages = self.packages;
+            // The step's progress goes into the journal as it happens, not
+            // only once it returns (#225 review).
+            let changes = &layout.changes;
+            let journal = &mut self.journal;
+            let path = &mut self.journal_path;
+            let mut record = |run: &PackageRun| -> Result<(), String> {
+                journal.packages = Some(run.clone());
+                *path = journal::write(changes, journal).map_err(|err| err.to_string())?;
+                Ok(())
+            };
+            match packages.run(&change, generation, diff, &mut record) {
                 Ok(report) => {
                     self.journal.packages = Some(report.clone());
                     self.journal(Phase::Packages)?;
                     package_run = Some(report);
                 }
                 Err(failure) => {
-                    self.journal.packages = failure.partial;
+                    if failure.partial.is_some() {
+                        self.journal.packages = failure.partial;
+                    }
                     return Err(ApplyError::Packages(failure.why));
                 }
             }
