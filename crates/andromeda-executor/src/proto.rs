@@ -773,6 +773,11 @@ pub struct CgroupReport {
     /// `Some(2)` for cgroup v2, `Some(1)` for v1 or hybrid, `None` when absent.
     pub version: Option<u8>,
     pub delegated: bool,
+    /// Delegated: the base of the spawn tree (`<base>/{supervisor,lisa,
+    /// exec,services}`). Not delegated: the helper's own cgroup, where
+    /// spawns stay with everything else started there (`/sys/fs/cgroup`,
+    /// the root, in a default container); never a spawn root then.
+    /// `None` off a cgroup v2 hierarchy.
     pub base: Option<PathBuf>,
     pub controllers: Vec<String>,
     pub kill: bool,
