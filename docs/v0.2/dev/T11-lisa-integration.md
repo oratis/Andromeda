@@ -384,7 +384,7 @@ gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 
 
 #### 4.5.4 内核需要提供的配套（新增，见 §12）
 
-- `POST /v2/sessions` 按 `client_ref`（T03 §4.8 已有字段）幂等：已存在且仍打开 → 200 返回该会话；信封过期时为同一 `SessionId` 重签（污点保留）。
+- `POST /v2/sessions` 按 `client_ref`（T03 §4.8 已有字段）幂等：已存在且仍打开 → 200 返回该会话；信封过期时~~为同一 `SessionId` 重签~~在这一次调用里由内核关闭并建继任会话（201），污点全部继承（T03 §4.8，见 §12 第 3 条的说明）。
 - `POST /v2/sessions/claim`（harness）：`{"match":{"tool":"<名>","input_digest":"<hex>"}}` 或 `{"match":{"exec":{"argv":[…],"cwd":"…"}},"lisa_session_hint":"…"}`
   （T11-9 评审后补充：可选 `"session":"<SessionId>"`，给出时只在该会话内认领；响应另带已授权的 `action`，见 §12 第 18 条）
   → `{"session":"…","call":"…"|null,"client_ref":"…"}`；只认领 120 s 内放行、未认领、未执行的调用，单次有效；argv 相同而 cwd 不同时返回 `call: null`；没有则 404。
@@ -455,7 +455,7 @@ T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列�
 
 | LISA 表面 | 钩子 | Andromeda 会话的确定 | `SessionOrigin` | 初始污点 | 关闭 |
 |---|---|---|---|---|---|
-| Web 对话（`serve --web`，机主级） | Pre/Post | gate 以 `client_ref = lisa:<SESSION_ID>` 幂等创建；切换会话即换 ID | `interactive` | 无；之后从 `tainted.json` 导入 | 不显式关闭；信封过期后下次调用重签同一会话 |
+| Web 对话（`serve --web`，机主级） | Pre/Post | gate 以 `client_ref = lisa:<SESSION_ID>` 幂等创建；切换会话即换 ID | `interactive` | 无；之后从 `tainted.json` 导入 | 不显式关闭；信封过期后由继任会话接续（同一 `client_ref`，污点继承，T03 §4.8） |
 | Web 对话（桌面级，L1 之后，T13 LD2） | Pre/Post（`full` 档） | 同上；gate 从钩子载荷的 `client_tier = "desktop"`（L1、L9）得知层级 | `interactive` | `channel`，reference `desktop-console`，在第一次授权之前写入 | 同上 |
 | CLI REPL（`andromeda chat`，T10） | 全部 | 同上，`surface=cli` | `interactive` | `unknown: taint-untracked:cli` | `SessionEnd` → `gate end` |
 | 一次性提示（`lisa_prompt`） | Pre/Post | `ANDROMEDA_SESSION`（调度器预建） | `heartbeat` | `taint-untracked:prompt` | 调度器在进程退出后关闭 |
@@ -862,7 +862,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 |---|---|---|
 | 1 | 00 §3.3 | `lisa/` 改为 `andromeda:lisa 3770`（原为 `2770 lisa:lisa`），并引用本文 §4.12 的子路径表 |
 | 2 | 00 §3.1 | 登记 `/usr/lib/andromeda/node/`、`/usr/lib/andromeda/lisa/`（T12 §4.2 的安装位置）、`/usr/lib/andromeda/lisa-shim/bin/`、`defaults/lisa-plugin/system-skills/` |
-| 3 | 00 §4.3、T03 §4.8 | 新增 `POST /v2/sessions/claim`（harness）；`POST /v2/sessions` 按 `client_ref` 幂等，信封过期为同一 `SessionId` 重签；outcomes 允许以 `match:{tool,input_digest}` 代替 `call` |
+| 3 | 00 §4.3、T03 §4.8 | 新增 `POST /v2/sessions/claim`（harness）；`POST /v2/sessions` 按 `client_ref` 幂等，信封过期~~为同一 `SessionId` 重签~~时由继任会话接续（见下）；outcomes 允许以 `match:{tool,input_digest}` 代替 `call` |
 | 4 | T10 §4.6.8 | `gate` 的会话解析改为 `--session` → `ANDROMEDA_SESSION` → 由钩子环境的 `SESSION_ID` 按 `client_ref = lisa:<id>` 映射（`serve --web` 是多会话进程，不能设 `ANDROMEDA_SESSION`）；LISA v0.34.0 的钩子输入在环境变量里，不在 stdin（stdin JSON 要等 L9）；增加 `gate end` |
 | 5 | T06 | `/v2/exec` 请求体至少含 `call`、`argv`、`cwd`、可选 `stdin_b64`；NDJSON 帧至少有 `started`（含 `IsolationAttestation`）、`stdout`、`stderr`、`exit`；客户端断开即终止进程组；M2 支持双向 stdin 流（`mcp wrap`） |
 | 6 | 00 §6 | 新增 `ANDROMEDA_LISA_SURFACE`（`web`/`cli`/`prompt`/`heartbeat`/`channel`）；写明 `ANDROMEDA_SESSION` 只设给单会话 LISA 进程，永不设给 `serve --web` |
@@ -878,3 +878,9 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 16 | 02 §6.4 | 上游改动编号定为：L8 模型请求带会话归属（T05 提出）、L9 钩子覆盖与失败即拒绝（含不用登录 shell）、L10 插件技能与 MCP 热更新；L1、L4 的验收条件并入 T13 的 LD1–LD3 |
 | 17 | F04 §10 第 2 条 | 本文按“等到事项过期”实现 `gate pre`，不依赖 `cancel` 端点；若加 `cancel`，gate 在收到信号退出前尽力调用一次 |
 | 18 | T03 §4.8、T04（认领端点） | `POST /v2/sessions/claim` 接受可选 `"session"`（只在该会话内认领），并把 `lisa_session_hint` 当作硬过滤条件（只认领 `client_ref` 等于 `lisa:<hint>` 的会话里的调用）；响应带已授权的 `action`（垫片原样回传，不必重建；带自定义超时的 `bash` 调用因此不会 `action_mismatch`），并始终带 `client_ref`。**依赖**：垫片与 MCP 服务器已经在请求里发 `"session"`；若认领端点先上线却按 `deny_unknown_fields` 拒绝这个字段（400），单会话进程（提示、心跳、通道）上每次认领都会失败、命令以 126 拒绝（失败即拒绝，但不可用） |
+
+**第 3 条的说明（2026-12-06，协调方定，T03-8 第二部分）**：重签不能延长会话（T03 §4.9.3），所以 Web 会话到期后不再为同一 `SessionId` 重签。
+一个 `client_ref` 是一段对话：它的会话不论因什么关闭（到期、harness、operator），同一 `client_ref` 的下一个会话都是继任会话，继承前任的全部污点，
+在 `predecessor` 里指向前任，不继承确认、授权与剩余预算（T03 §4.8）；新的对话要用新的 `client_ref`。
+`POST /v2/sessions` 遇到同一 `client_ref` 下信封已过期、尚未关闭的会话时，**在同一次调用里**关闭它并建继任会话（201；并发的请求拿到同一个，200），不会把过期的会话交回。
+所以 **gate 收到 `envelope_expired` 时只需重试一次**：以同一 `client_ref` 再调 `POST /v2/sessions`，在拿到的继任会话上重试这次调用。

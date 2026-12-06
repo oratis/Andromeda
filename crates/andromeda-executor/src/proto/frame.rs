@@ -3,6 +3,10 @@
 //! A frame is a big-endian `u32` length `L`, a one-byte type and `L - 1`
 //! payload bytes. `L` counts the type byte, so the smallest frame is
 //! `L = 1` (an empty payload) and the largest is [`MAX_FRAME_LEN`].
+//!
+//! Which data frames a connection carries depends on its [`StreamMode`]:
+//! the decoder checks a frame's direction and mode from its header, before
+//! the payload is buffered.
 
 use std::io::{self, Read, Write};
 
@@ -12,7 +16,7 @@ use thiserror::Error;
 pub const MAX_FRAME_LEN: u32 = 1_048_577;
 /// Largest control payload: one UTF-8 JSON object.
 pub const MAX_CONTROL_PAYLOAD: usize = 1_048_576;
-/// Largest stdout, stderr or stdin payload.
+/// Largest stdout, stderr, stdin or pty payload.
 pub const MAX_DATA_PAYLOAD: usize = 65_536;
 
 /// Which end of the connection wrote the frame being decoded.
@@ -24,6 +28,18 @@ pub enum Direction {
     ToClient,
 }
 
+/// Which data frames a connection carries (T06 §4.3.1). A process
+/// connection whose `spawn` asked for a terminal (`stdio` = `pty`) carries
+/// [`FrameType::Pty`] in both directions and none of the four pipe frames;
+/// every other connection carries the pipe frames and no `Pty` frame.
+/// Control frames travel in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamMode {
+    #[default]
+    Pipe,
+    Pty,
+}
+
 /// The type byte of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -33,6 +49,9 @@ pub enum FrameType {
     Stderr = 0x03,
     Stdin = 0x04,
     StdinClose = 0x05,
+    /// Terminal bytes: what the target's terminal shows, towards the
+    /// client; keyboard input, towards the helper (T06-18).
+    Pty = 0x06,
 }
 
 impl FrameType {
@@ -45,6 +64,7 @@ impl FrameType {
             0x03 => Some(Self::Stderr),
             0x04 => Some(Self::Stdin),
             0x05 => Some(Self::StdinClose),
+            0x06 => Some(Self::Pty),
             _ => None,
         }
     }
@@ -53,16 +73,28 @@ impl FrameType {
     #[must_use]
     pub const fn allowed(self, direction: Direction) -> bool {
         match self {
-            Self::Control => true,
+            Self::Control | Self::Pty => true,
             Self::Stdout | Self::Stderr => matches!(direction, Direction::ToClient),
             Self::Stdin | Self::StdinClose => matches!(direction, Direction::ToHelper),
+        }
+    }
+
+    /// Whether this frame type may travel on a connection in `mode`.
+    #[must_use]
+    pub const fn allowed_in(self, mode: StreamMode) -> bool {
+        match self {
+            Self::Control => true,
+            Self::Pty => matches!(mode, StreamMode::Pty),
+            Self::Stdout | Self::Stderr | Self::Stdin | Self::StdinClose => {
+                matches!(mode, StreamMode::Pipe)
+            }
         }
     }
 
     const fn max_payload(self) -> usize {
         match self {
             Self::Control => MAX_CONTROL_PAYLOAD,
-            Self::Stdout | Self::Stderr | Self::Stdin => MAX_DATA_PAYLOAD,
+            Self::Stdout | Self::Stderr | Self::Stdin | Self::Pty => MAX_DATA_PAYLOAD,
             Self::StdinClose => 0,
         }
     }
@@ -77,6 +109,7 @@ pub enum Frame {
     Stderr(Vec<u8>),
     Stdin(Vec<u8>),
     StdinClose,
+    Pty(Vec<u8>),
 }
 
 impl Frame {
@@ -88,18 +121,22 @@ impl Frame {
             Self::Stderr(_) => FrameType::Stderr,
             Self::Stdin(_) => FrameType::Stdin,
             Self::StdinClose => FrameType::StdinClose,
+            Self::Pty(_) => FrameType::Pty,
         }
     }
 
     fn payload(&self) -> &[u8] {
         match self {
             Self::Control(text) => text.as_bytes(),
-            Self::Stdout(bytes) | Self::Stderr(bytes) | Self::Stdin(bytes) => bytes,
+            Self::Stdout(bytes) | Self::Stderr(bytes) | Self::Stdin(bytes) | Self::Pty(bytes) => {
+                bytes
+            }
             Self::StdinClose => &[],
         }
     }
 
-    /// Serialize the frame for `direction`.
+    /// Serialize the frame for `direction`. The connection's mode is not
+    /// checked here: the writer knows it ([`Frame::encode_in`] checks both).
     ///
     /// # Errors
     /// Returns [`FrameError::WrongDirection`] when the type may not travel in
@@ -128,6 +165,19 @@ impl Frame {
         out.extend_from_slice(payload);
         Ok(out)
     }
+
+    /// [`Frame::encode`] for a connection in `mode`.
+    ///
+    /// # Errors
+    /// As for [`Frame::encode`], and [`FrameError::WrongMode`] when the type
+    /// may not travel on a connection in `mode`.
+    pub fn encode_in(&self, direction: Direction, mode: StreamMode) -> Result<Vec<u8>, FrameError> {
+        let kind = self.frame_type();
+        if kind.allowed(direction) && !kind.allowed_in(mode) {
+            return Err(FrameError::WrongMode(kind, mode));
+        }
+        self.encode(direction)
+    }
 }
 
 /// A framing violation. Every variant maps to the wire error `bad_frame`
@@ -140,6 +190,8 @@ pub enum FrameError {
     UnknownType(u8),
     #[error("{0:?} frames may not travel in this direction")]
     WrongDirection(FrameType),
+    #[error("{0:?} frames may not travel on a {1:?} connection")]
+    WrongMode(FrameType, StreamMode),
     #[error("{kind:?} payload of {len} bytes exceeds its limit")]
     PayloadTooLarge { kind: FrameType, len: usize },
     #[error("control payload is not valid UTF-8")]
@@ -151,20 +203,31 @@ pub enum FrameError {
 /// Incremental decoder for frames arriving in `direction`.
 ///
 /// Push whatever bytes the socket returned, then drain complete frames. The
-/// length prefix is checked as soon as it arrives, so an oversized frame is
-/// rejected before its payload is buffered.
+/// length prefix, the direction and the mode are checked as soon as the
+/// header arrives, so an oversized or misplaced frame is rejected before
+/// its payload is buffered.
 #[derive(Debug)]
 pub struct FrameDecoder {
     direction: Direction,
+    mode: StreamMode,
     buf: Vec<u8>,
     failed: Option<FrameError>,
 }
 
 impl FrameDecoder {
+    /// A decoder for a connection in [`StreamMode::Pipe`]: control
+    /// connections, and process connections without a terminal.
     #[must_use]
     pub const fn new(direction: Direction) -> Self {
+        Self::new_in(direction, StreamMode::Pipe)
+    }
+
+    /// A decoder for a connection in `mode`.
+    #[must_use]
+    pub const fn new_in(direction: Direction, mode: StreamMode) -> Self {
         Self {
             direction,
+            mode,
             buf: Vec::new(),
             failed: None,
         }
@@ -233,6 +296,9 @@ impl FrameDecoder {
         if !kind.allowed(self.direction) {
             return Err(FrameError::WrongDirection(kind));
         }
+        if !kind.allowed_in(self.mode) {
+            return Err(FrameError::WrongMode(kind, self.mode));
+        }
         let payload_len = (len - 1) as usize;
         if payload_len > kind.max_payload() {
             return Err(FrameError::PayloadTooLarge {
@@ -254,6 +320,7 @@ impl FrameDecoder {
             FrameType::Stderr => Frame::Stderr(payload),
             FrameType::Stdin => Frame::Stdin(payload),
             FrameType::StdinClose => Frame::StdinClose,
+            FrameType::Pty => Frame::Pty(payload),
         }))
     }
 }
@@ -267,8 +334,9 @@ pub enum ReadFrameError {
     Io(#[from] io::Error),
 }
 
-/// Read one frame from a blocking reader. Returns `Ok(None)` on a clean end
-/// of stream between frames.
+/// Read one frame from a blocking reader on a connection in
+/// [`StreamMode::Pipe`]. Returns `Ok(None)` on a clean end of stream
+/// between frames.
 ///
 /// # Errors
 /// Returns a framing violation, [`FrameError::Truncated`] when the stream
@@ -277,7 +345,19 @@ pub fn read_frame<R: Read>(
     reader: &mut R,
     direction: Direction,
 ) -> Result<Option<Frame>, ReadFrameError> {
-    let mut decoder = FrameDecoder::new(direction);
+    read_frame_in(reader, direction, StreamMode::Pipe)
+}
+
+/// [`read_frame`] on a connection in `mode`.
+///
+/// # Errors
+/// As for [`read_frame`].
+pub fn read_frame_in<R: Read>(
+    reader: &mut R,
+    direction: Direction,
+    mode: StreamMode,
+) -> Result<Option<Frame>, ReadFrameError> {
+    let mut decoder = FrameDecoder::new_in(direction, mode);
     let mut header = [0_u8; 5];
     let mut filled = 0;
     while filled < header.len() {
