@@ -186,11 +186,14 @@ fn each_check_refuses_what_it_is_for() {
             .unwrap()
             .contains("process 300 runs as uid 1000")
     );
+}
 
-    // 5. The controlling terminal /dev/pts/3 belongs to the agent (here the
-    // test's own UID stands in for the agent's). The process itself runs,
-    // and logged in, as some other UID, so only the terminal gives it away
-    // (a CI runner's own UID may be `OPERATOR`).
+/// Check 5: the controlling terminal `/dev/pts/3` belongs to the agent (here the
+/// test's own UID stands in for the agent's). The process itself runs, and
+/// logged in, as some other UID, so only the terminal gives it away (a CI
+/// runner's own UID may be `OPERATOR`, a workstation's `AGENT`).
+#[test]
+fn check_5_refuses_the_agents_terminal() {
     let me = rustix::process::geteuid().as_raw();
     let other = if me == OPERATOR {
         OPERATOR + 1
