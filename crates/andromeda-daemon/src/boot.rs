@@ -19,14 +19,15 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use andromeda_core::{InstallLayout, Paths, Principal, SigningKey, key_id};
-use andromeda_policy::{PathVars, RuleSet, RuleSource};
+use andromeda_policy::{PathVars, PolicyEngine, RuleSet, RuleSource};
 use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{IndexEntry, RecoveryReport, SessionDirs};
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::volume::{self, MigrationError, VolumeStatus};
 use andromeda_runtime::{
-    AuditError, AuditEvent, AuditLog, AuditSettings, ChainStatus, Durability, LogId, OnBrokenChain,
-    Recovery, UsageStore, Writer, WriterConfig, open_audit, open_ledger,
+    AuditError, AuditEvent, AuditLog, AuditSettings, CapabilityAdmission, ChainStatus, Durability,
+    FileTaskStore, LogId, OnBrokenChain, Recovery, TaskService, UsageStore, Writer, WriterConfig,
+    open_audit, open_ledger,
 };
 use axum::Json;
 use axum::extract::State;
@@ -105,6 +106,9 @@ pub struct Booted {
     pub index: Vec<IndexEntry>,
     pub recovered: Recovered,
     pub rules: Arc<RuleSet>,
+    /// The v0.1 task API (`/v1/tasks…`, T04-5) over `kernel/tasks/`, with
+    /// the v1 policy derived from `rules` (T03 §4.6).
+    pub tasks: TaskService,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
@@ -232,6 +236,14 @@ async fn boot_locked(
         sessions: storage.sessions,
         index: storage.index,
         recovered: storage.recovered,
+        // Admission stays `unsigned_for_development`: no execution path in
+        // v0.2 trusts v1 task state (T03 §4.6).
+        tasks: TaskService::new(
+            storage.tasks,
+            PolicyEngine::default(),
+            CapabilityAdmission::unsigned_for_development(),
+        )
+        .with_rules(&rules),
         rules: Arc::new(rules),
         secrets: Arc::new(secrets),
         models: Arc::new(models),
@@ -544,6 +556,7 @@ struct Storage {
     sessions: SessionDirs,
     index: Vec<IndexEntry>,
     recovered: Recovered,
+    tasks: FileTaskStore,
 }
 
 fn audit_settings(config: &DeploymentConfig) -> AuditSettings {
@@ -617,6 +630,8 @@ async fn open_storage(
     let (index, report) = sessions
         .recover(audit_tail)
         .map_err(|e| storage_failure("the session logs", &e))?;
+    let tasks = FileTaskStore::open(paths.tasks_dir())
+        .map_err(|e| storage_failure("the v0.1 task store", &e))?;
     let storage = &config.storage;
     let mut wcfg = WriterConfig::new(paths.home().to_owned());
     wcfg.queue = usize::try_from(storage.writer_queue).unwrap_or(usize::MAX);
@@ -669,6 +684,7 @@ async fn open_storage(
             ledger_reserves_settled,
             sessions: report,
         },
+        tasks,
     })
 }
 
@@ -886,6 +902,7 @@ impl Booted {
                 VolumeStatus::Migrated { to, .. } => *to,
             },
         };
+        let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
         let secrets = crate::secrets::SecretsState {
             store: Arc::clone(&self.secrets),
             models: Arc::clone(&self.models),
@@ -898,6 +915,10 @@ impl Booted {
                 let route: MethodRouter = match (method, e.path()) {
                     (_, "/v2/health") => get(health).with_state(health_state.clone()),
                     (_, "/v2/whoami") => get(endpoints::whoami),
+                    (_, path) if path.starts_with("/v1/tasks") => tasks
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
                     (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
                         .with_state(Arc::clone(&self.emergency)),
