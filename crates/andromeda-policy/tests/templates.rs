@@ -73,6 +73,7 @@ fn request<'a>(
         posture,
         parent: None,
         model_routes: routes,
+        replaces: None,
         now: now(),
     }
 }
@@ -590,6 +591,7 @@ fn child_after(
                 depth: 0,
             }),
             model_routes: routes,
+            replaces: None,
             now: now(),
         },
     )
@@ -917,4 +919,172 @@ fn a_child_borrows_at_most_half_of_what_its_parent_has_left() {
     let child = child_after(&rules, &parent, &p, &routes, None, &capped).unwrap();
     assert_eq!(child.grants[0].budget, Some(Budget::default()));
     assert_eq!(child.grants[0].allocated_from, None);
+}
+
+/// T03 §4.9.3: a re-issue names, for each grant, the replaced envelope's
+/// `Generation` grant for the same resource it continues (each at most
+/// once; a person's or the operator's grant is carried as signed, never
+/// continued), so the issuer keeps its ID.
+#[test]
+fn a_reissue_continues_the_grants_for_the_same_resources() {
+    let p = posture(PostureKind::Disposable);
+    let rules = rules(BUILTIN, TEMPLATES);
+    let routes = [("local".parse().unwrap(), vec!["small".into()])];
+    let origin = SessionOrigin::Interactive;
+    let first = envelope_spec(&rules, &request(&origin, &p, &routes)).unwrap();
+    assert!(first.grants.iter().all(|g| g.continues.is_none()));
+    let mut old = issue_from_spec(&first, &origin, &p);
+    // The first grant was a person's: carried by the issuer, not continued.
+    old.grants[0].source = andromeda_core::GrantSource::Operator;
+    let again = envelope_spec(
+        &rules,
+        &EnvelopeRequest {
+            replaces: Some(&old),
+            ..request(&origin, &p, &routes)
+        },
+    )
+    .unwrap();
+    assert_eq!(again.grants.len(), old.grants.len());
+    assert_eq!(again.grants[0].continues, None);
+    for (new, was) in again.grants.iter().zip(&old.grants).skip(1) {
+        assert_eq!(new.resource, was.resource);
+        assert_eq!(new.continues, Some(was.id));
+    }
+    // A resource the old envelope did not hold starts a new grant.
+    let narrower = envelope_spec(
+        &rules,
+        &EnvelopeRequest {
+            replaces: Some(&old),
+            ..request(
+                &origin,
+                &p,
+                &[("local".parse().unwrap(), vec!["other".into()])],
+            )
+        },
+    )
+    .unwrap();
+    let model = narrower
+        .grants
+        .iter()
+        .find(|g| matches!(g.resource, Resource::Model { .. }))
+        .unwrap();
+    assert_eq!(model.continues, None);
+}
+
+/// T03 §4.9.3 step 5 (Q14 (b), T02 §4.5): a subagent's re-issue keeps
+/// what it was lent: its budget and its finite copies' are the replaced
+/// envelope's (no more than the template's or the parent grant's now),
+/// however much its parent has spent since; a finite copy it did not hold
+/// is not made; nothing is lent anew.
+#[test]
+fn a_subagents_reissue_keeps_what_it_was_lent() {
+    let p = posture(PostureKind::Disposable);
+    let rules = rules(BUILTIN, TEMPLATES);
+    let routes = [("local".parse().unwrap(), vec!["exact".into()])];
+    let mut parent = parent_env(&p);
+    parent.budget = Budget {
+        tokens_out: Some(100),
+        ..Budget::default()
+    };
+    let ten_uses = CapabilityId::new();
+    parent.grants[0].id = ten_uses;
+    parent.grants[0].budget = Some(Budget {
+        uses: Some(10),
+        ..Budget::default()
+    });
+    let spent = Spent {
+        template_budget: Budget {
+            tokens_out: Some(1000),
+            ..Budget::default()
+        },
+        ..Spent::default()
+    };
+    let first = child_after(&rules, &parent, &p, &routes, None, &spent).unwrap();
+    assert_eq!(first.budget.tokens_out, Some(50));
+    let origin = SessionOrigin::Subagent {
+        parent: parent.session,
+    };
+    let old = issue_from_spec(&first, &origin, &p);
+    let reissue = |parent: &Envelope, spent: &Spent, old: &Envelope| {
+        envelope_spec(
+            &rules,
+            &EnvelopeRequest {
+                origin: &origin,
+                requested_mode: None,
+                posture: &p,
+                parent: Some(ParentFacts {
+                    envelope: parent,
+                    usage: &spent.usage,
+                    grant_usage: &spent.grants,
+                    template_budget: &spent.template_budget,
+                    generation: andromeda_core::GenerationId::new(1).unwrap(),
+                    depth: 0,
+                }),
+                model_routes: &routes,
+                replaces: Some(old),
+                now: now(),
+            },
+        )
+        .unwrap()
+    };
+    // The parent spent most of what it had since: a new child would get
+    // little; the re-issued one keeps its share and takes nothing more.
+    let since = Spent {
+        usage: tokens(90),
+        grants: BTreeMap::from([(
+            ten_uses,
+            Usage {
+                uses: 9,
+                ..Usage::default()
+            },
+        )]),
+        template_budget: spent.template_budget.clone(),
+    };
+    let again = reissue(&parent, &since, &old);
+    assert_eq!(again.budget, first.budget);
+    assert_eq!(again.allocation, Usage::default());
+    assert_eq!(again.grants.len(), 1);
+    assert_eq!(again.grants[0].budget, first.grants[0].budget);
+    assert_eq!(again.grants[0].allocated_from, None);
+    assert_eq!(again.grants[0].continues, Some(old.grants[0].id));
+
+    // The template is smaller now, and so is the parent grant: the kept
+    // share is capped by both.
+    let mut smaller = parent.clone();
+    smaller.grants[0].budget = Some(Budget {
+        uses: Some(2),
+        ..Budget::default()
+    });
+    let capped = Spent {
+        template_budget: Budget {
+            tokens_out: Some(20),
+            ..Budget::default()
+        },
+        ..Spent::default()
+    };
+    let again = reissue(&smaller, &capped, &old);
+    assert_eq!(again.budget.tokens_out, Some(20));
+    assert_eq!(
+        again.grants[0].budget.as_ref().and_then(|b| b.uses),
+        Some(2)
+    );
+
+    // The parent grant is unlimited now: the copy stays as finite as it was.
+    let mut unlimited = parent.clone();
+    unlimited.grants[0].budget = None;
+    let again = reissue(&unlimited, &spent, &old);
+    assert_eq!(again.grants[0].budget, first.grants[0].budget);
+
+    // A finite copy the old child held only unlimited is not made.
+    let mut old_unlimited = old.clone();
+    old_unlimited.grants[0].budget = None;
+    let again = reissue(&parent, &spent, &old_unlimited);
+    assert_eq!(again.grants, vec![]);
+}
+
+fn tokens(tokens_out: u64) -> Usage {
+    Usage {
+        tokens_out,
+        ..Usage::default()
+    }
 }

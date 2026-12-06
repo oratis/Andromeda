@@ -181,6 +181,7 @@ impl EnvelopeIssuer for KernelIssuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                replaces: req.replaces,
                 now: req.now,
             },
         )
@@ -194,8 +195,10 @@ impl EnvelopeIssuer for KernelIssuer {
         let mut lendings = Vec::new();
         let mut grants = Vec::with_capacity(spec.grants.len() + req.carry_grants.len());
         for g in &spec.grants {
+            // A re-issue keeps the ID of the grant this one continues.
+            let id = g.continues.unwrap_or_else(CapabilityId::new);
             let mut grant: Grant = serde_json::from_value(json!({
-                "id": CapabilityId::new(), "resource": g.resource, "issued_to": "harness",
+                "id": id, "resource": g.resource, "issued_to": "harness",
                 "session": req.session, "issued_at": req.now, "expires_at": null,
                 "confirmation": g.confirmation, "budget": g.budget,
                 "source": {"from": "generation", "generation": req.ctx.generation},

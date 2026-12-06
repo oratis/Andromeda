@@ -39,6 +39,11 @@ fn now() -> DateTime<Utc> {
 }
 
 fn rules() -> RuleSet {
+    rules_without(None)
+}
+
+/// The factory rules, less the envelope template for `(origin, posture)`.
+fn rules_without(template: Option<(&str, &str)>) -> RuleSet {
     let vars = PathVars {
         andromeda_home: "/vol".into(),
         workspace: "/workspace".into(),
@@ -54,7 +59,25 @@ fn rules() -> RuleSet {
         "50-confirm.toml",
     ]
     .iter()
-    .map(|n| ((*n).to_owned(), read(&format!("defaults/{n}"))))
+    .map(|n| {
+        let mut text = read(&format!("defaults/{n}"));
+        if let Some((origin, posture)) = template {
+            let blocks: Vec<&str> = text.split("\n[[template]]").collect();
+            let kept: Vec<&str> = blocks
+                .iter()
+                .filter(|b| {
+                    !(b.contains(&format!("origin = \"{origin}\""))
+                        && b.contains(&format!("posture = \"{posture}\"")))
+                })
+                .copied()
+                .collect();
+            if *n == "40-templates.toml" {
+                assert_eq!(kept.len() + 1, blocks.len(), "one template dropped");
+            }
+            text = kept.join("\n[[template]]");
+        }
+        ((*n).to_owned(), text)
+    })
     .collect();
     let builtin = read("builtin.toml");
     let sources: Vec<RuleSource<'_>> = texts
@@ -79,11 +102,21 @@ fn posture(kind: &str) -> Posture {
     .unwrap()
 }
 
-struct Context(Arc<ContextSnapshot>);
+struct Context(Mutex<Arc<ContextSnapshot>>);
 
 impl KernelContext for Context {
     fn snapshot(&self) -> Arc<ContextSnapshot> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.0.lock().unwrap())
+    }
+}
+
+impl Context {
+    /// T04 swaps the snapshot: a generation activated, the posture changed.
+    fn change(&self, f: impl FnOnce(&mut ContextSnapshot)) {
+        let mut current = self.0.lock().unwrap();
+        let mut next = (**current).clone();
+        f(&mut next);
+        *current = Arc::new(next);
     }
 }
 
@@ -93,7 +126,7 @@ fn context(kind: &str) -> Arc<Context> {
         json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
     )
     .unwrap();
-    Arc::new(Context(Arc::new(ContextSnapshot {
+    Arc::new(Context(Mutex::new(Arc::new(ContextSnapshot {
         rules: Arc::new(rules()),
         generation: andromeda_core::GenerationId::new(1).unwrap(),
         posture_digest: posture.digest().unwrap(),
@@ -106,7 +139,7 @@ fn context(kind: &str) -> Arc<Context> {
         },
         stopped: false,
         model_routes: Arc::new(vec![("local".parse().unwrap(), vec!["small".into()])]),
-    })))
+    }))))
 }
 
 /// T04's issuer in miniature: T02 `envelope_spec`, issuer IDs, signatures.
@@ -143,6 +176,7 @@ impl EnvelopeIssuer for Issuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                replaces: req.replaces,
                 now: req.now,
             },
         )
@@ -154,12 +188,12 @@ impl EnvelopeIssuer for Issuer {
         })?;
         let placeholder = json!({"key_id":"pending","sig":"00".repeat(64)});
         let mut lendings = Vec::new();
-        let grants: Vec<Grant> = spec
+        let mut grants: Vec<Grant> = spec
             .grants
             .iter()
             .map(|g| {
                 let mut grant: Grant = serde_json::from_value(json!({
-                    "id": CapabilityId::new(), "resource": g.resource, "issued_to": "harness",
+                    "id": g.continues.unwrap_or_else(CapabilityId::new), "resource": g.resource, "issued_to": "harness",
                     "session": req.session, "issued_at": req.now, "expires_at": null,
                     "confirmation": g.confirmation, "budget": g.budget,
                     "source": {"from":"generation","generation":req.ctx.generation},
@@ -176,11 +210,15 @@ impl EnvelopeIssuer for Issuer {
                 grant
             })
             .collect();
+        grants.extend(req.carry_grants.iter().cloned());
+        let expires_at = req
+            .not_after
+            .map_or(spec.expires_at, |n| spec.expires_at.min(n));
         let mut envelope: Envelope = serde_json::from_value(json!({
             "id": EnvelopeId::new(), "session": req.session, "issued_to": "harness",
             "generation": req.ctx.generation, "mode": spec.mode, "origin": req.origin,
             "grants": grants, "budget": spec.budget, "posture_digest": req.ctx.posture_digest,
-            "issued_at": req.now, "expires_at": spec.expires_at, "signature": placeholder}))
+            "issued_at": req.now, "expires_at": expires_at, "signature": placeholder}))
         .unwrap();
         envelope.signature = sign(&self.key, &envelope).unwrap();
         Ok(Issued {
@@ -277,6 +315,7 @@ impl ApprovalPort for Approvals {
 /// A running kernel over one volume; `stop` and `run` again restart it.
 struct Kernel {
     svc: SessionService,
+    ctx: Arc<Context>,
     audit: AuditLog,
     approvals: Arc<Approvals>,
     writer: Writer,
@@ -356,6 +395,7 @@ impl Volume {
         let (index, _) = dirs.recover(audit_tail).unwrap();
         let approvals = Arc::new(Approvals::default());
         let audit = log.clone();
+        let ctx = context(self.posture);
         let svc = SessionService::start(
             dirs.clone(),
             writer.clone(),
@@ -364,7 +404,7 @@ impl Volume {
             Ports {
                 issuer,
                 approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
-                ctx: context(self.posture),
+                ctx: Arc::clone(&ctx) as Arc<dyn KernelContext>,
                 secrets,
             },
             cfg,
@@ -375,6 +415,7 @@ impl Volume {
         .unwrap();
         Kernel {
             svc,
+            ctx,
             audit,
             approvals,
             writer,
@@ -4176,5 +4217,251 @@ async fn closing_a_session_ends_its_approvals() {
         .unwrap();
     let closed = k.approvals.closed.lock().unwrap().clone();
     assert_eq!(closed, [child, root], "the cascade first, then the session");
+    k.stop().await;
+}
+
+fn generation(n: u64) -> andromeda_core::GenerationId {
+    andromeda_core::GenerationId::new(n).unwrap()
+}
+
+/// Each grant's ID by its resource.
+fn grant_ids(v: &andromeda_runtime::sessions::FullView) -> BTreeMap<String, CapabilityId> {
+    v.envelope
+        .grants
+        .iter()
+        .map(|g| (serde_json::to_string(&g.resource).unwrap(), g.id))
+        .collect()
+}
+
+/// The `session.resigned` audit records of `id`.
+async fn resigned(k: &Kernel, vol: &Volume, id: SessionId) -> Vec<serde_json::Value> {
+    k.writer.flush().await.unwrap();
+    audit_records(vol)
+        .into_iter()
+        .filter(|r| r["kind"] == "session.resigned" && r["session"] == json!(id))
+        .collect()
+}
+
+/// T03-8 part 3 (T03 §4.9.3): after a generation activates, or the posture
+/// changes, a session's next call re-issues its envelope instead of being
+/// refused `envelope_stale`: the new envelope is current, ends no later and
+/// is no looser; its grants for the same resources keep their IDs, so a
+/// `once_per_session` confirmation still holds; `resigned` is in the
+/// session's log and `session.resigned` in the audit log, with the cause.
+/// A model call re-issues it too.
+#[tokio::test]
+async fn a_new_generation_or_posture_reissues_the_envelope() {
+    let vol = Volume {
+        posture: "personal",
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
+    let github = || request(CallId::new(), json!([network("github.com")]));
+    // github.com's grant asks once per session: confirmed here.
+    let call = CallId::new();
+    let first = ask(request(call, json!([network("github.com")])))
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    k.approvals
+        .decide(first.approval.unwrap(), ApprovalStatus::Approved);
+    let approved = ask(request(call, json!([network("github.com")])))
+        .await
+        .unwrap();
+    assert_eq!(approved.effect, Effect::Allow, "{:?}", approved.reasons);
+    assert_eq!(ask(github()).await.unwrap().effect, Effect::Allow);
+    let before = k.view(id).await;
+
+    k.ctx.change(|s| s.generation = generation(2));
+    assert!(!k.view(id).await.envelope_current);
+    // An hour on: the template would give it longer; it keeps its end.
+    let hour = now() + TimeDelta::hours(1);
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, hour);
+    let later = ask(github()).await.unwrap();
+    assert_eq!(later.effect, Effect::Allow, "{:?}", later.reasons);
+    assert_eq!(k.approvals.asked(), 1, "still confirmed: not asked again");
+    let after = k.view(id).await;
+    assert!(after.envelope_current);
+    assert_eq!(after.envelope.generation, generation(2));
+    assert_ne!(after.envelope.id, before.envelope.id);
+    assert_eq!(grant_ids(&after), grant_ids(&before));
+    assert_eq!(after.envelope.expires_at, before.envelope.expires_at);
+    assert_eq!(after.mode, before.mode);
+    let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    assert!(
+        log.contains(r#""type":"resigned","reason":"generation""#),
+        "{log}"
+    );
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["data"]["reason"], "generation");
+    assert_eq!(audit[0]["data"]["old_envelope"], json!(before.envelope.id));
+    assert_eq!(audit[0]["data"]["new_envelope"], json!(after.envelope.id));
+    // Current now: the next call does not re-issue it again.
+    assert_eq!(ask(github()).await.unwrap().effect, Effect::Allow);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+
+    // The posture changes (same kind): a model call re-issues it.
+    k.ctx.change(|s| {
+        let mut p = serde_json::to_value(&*s.posture).unwrap();
+        p["cpu_limit_millis"] = json!(1000);
+        let p: Posture = serde_json::from_value(p).unwrap();
+        s.posture_digest = p.digest().unwrap();
+        s.posture = Arc::new(p);
+    });
+    let bound = Usage {
+        requests: 1,
+        ..Usage::default()
+    };
+    let granted = k
+        .svc
+        .model_call(id, &"local".parse().unwrap(), "small", bound, hour)
+        .await
+        .unwrap();
+    assert!(
+        matches!(granted, ModelCallGrant::Allowed { .. }),
+        "{granted:?}"
+    );
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[1]["data"]["reason"], "posture");
+    assert!(k.view(id).await.envelope_current);
+    k.stop().await;
+}
+
+/// T03 §4.9.3 step 5 (Q14 (b)): a subagent's call after a new generation
+/// re-issues its parent first, then the subagent, which keeps the share it
+/// was lent (not half of what its parent has left now) and takes nothing
+/// more: the ledger's allocations are unchanged.
+#[tokio::test]
+async fn a_subagent_is_reissued_after_its_parent_and_keeps_its_share() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    // A session that asked for a stricter mode than its template's.
+    let strict = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: Some(andromeda_core::PermissionMode::ReadOnly),
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    k.spend(parent, 1000).await;
+    let held = k.usage.allocations();
+    let (parent_before, child_before) = (k.view(parent).await, k.view(child).await);
+
+    k.ctx.change(|s| s.generation = generation(2));
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            child,
+            request(CallId::new(), json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    let (parent_after, child_after) = (k.view(parent).await, k.view(child).await);
+    assert!(parent_after.envelope_current, "the parent goes first");
+    assert!(child_after.envelope_current);
+    assert_eq!(grant_ids(&parent_after), grant_ids(&parent_before));
+    assert_eq!(grant_ids(&child_after), grant_ids(&child_before));
+    assert_eq!(child_after.budget, child_before.budget);
+    assert_eq!(k.usage.allocations(), held);
+    assert_eq!(resigned(&k, &vol, parent).await.len(), 1);
+    assert_eq!(resigned(&k, &vol, child).await.len(), 1);
+
+    // A re-issue never loosens the mode the session has.
+    let granted = k
+        .svc
+        .model_call(
+            strict,
+            &"local".parse().unwrap(),
+            "small",
+            Usage::default(),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(granted, ModelCallGrant::Allowed { .. }),
+        "{granted:?}"
+    );
+    let strict = k.view(strict).await;
+    assert!(strict.envelope_current);
+    assert_eq!(strict.mode, andromeda_core::PermissionMode::ReadOnly);
+    k.stop().await;
+}
+
+/// T03 §4.9.3 step 4: when the issuer has no template for the session any
+/// more, the call is refused `envelope_stale` and the session is closed
+/// `resign_failed`, with its descendants; a model call is refused and
+/// closes its session the same way.
+#[tokio::test]
+async fn a_session_that_cannot_be_reissued_is_closed() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(id)).await.unwrap();
+    let other = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.ctx.change(|s| {
+        s.generation = generation(2);
+        s.rules = Arc::new(rules_without(Some(("interactive", "disposable"))));
+    });
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.effect, codes(&d)),
+        (Effect::Deny, vec!["envelope_stale".to_owned()])
+    );
+    let closed = k.view(id).await.closed.unwrap();
+    assert_eq!(closed.reason, CloseReason::ResignFailed);
+    assert_eq!(closed.cascade, [child]);
+    assert_eq!(
+        k.view(child).await.closed.unwrap().reason,
+        CloseReason::ParentClosed
+    );
+    assert_eq!(
+        resigned(&k, &vol, id).await,
+        Vec::<serde_json::Value>::new()
+    );
+
+    let refused = k
+        .svc
+        .model_call(
+            other,
+            &"local".parse().unwrap(),
+            "small",
+            Usage::default(),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(refused, ModelCallGrant::Denied(_)), "{refused:?}");
+    assert_eq!(
+        k.view(other).await.closed.unwrap().reason,
+        CloseReason::ResignFailed
+    );
     k.stop().await;
 }

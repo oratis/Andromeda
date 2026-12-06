@@ -54,6 +54,9 @@ pub struct IssueRequest<'a> {
     pub not_after: Option<DateTime<Utc>>,
     /// `Approval` and `Operator` grants kept by a re-issue.
     pub carry_grants: &'a [Grant],
+    /// The envelope a re-issue replaces (T03 §4.9.3): its grants for the
+    /// same resources keep their IDs, and a subagent keeps its budgets.
+    pub replaces: Option<&'a Envelope>,
     pub now: DateTime<Utc>,
 }
 

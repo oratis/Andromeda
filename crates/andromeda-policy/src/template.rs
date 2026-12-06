@@ -6,9 +6,9 @@ use std::{
 };
 
 use andromeda_core::{
-    Budget, CapabilityId, ConfirmationPolicy, EgressControl, Envelope, GenerationId, GrantSource,
-    HostPattern, NetworkNeed, PackageManager, PermissionMode, Posture, PostureKind, Principal,
-    ProviderId, Resource, SessionId, SessionOrigin, Usage, grant::valid_model_pattern,
+    Budget, CapabilityId, ConfirmationPolicy, EgressControl, Envelope, GenerationId, Grant,
+    GrantSource, HostPattern, NetworkNeed, PackageManager, PermissionMode, Posture, PostureKind,
+    Principal, ProviderId, Resource, SessionId, SessionOrigin, Usage, grant::valid_model_pattern,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -39,6 +39,10 @@ pub struct EnvelopeRequest<'a> {
     pub parent: Option<ParentFacts<'a>>,
     /// Effective model routes from the gateway, never from a harness request.
     pub model_routes: &'a [(ProviderId, Vec<String>)],
+    /// The envelope a re-issue replaces (T03 §4.9.3), already verified: a
+    /// grant for a resource it held continues that grant, and a subagent
+    /// keeps what it was lent instead of taking a new share.
+    pub replaces: Option<&'a Envelope>,
     pub now: DateTime<Utc>,
 }
 
@@ -51,6 +55,11 @@ pub struct GrantSpec {
     /// part of that grant the issuer holds for the child.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allocated_from: Option<GrantAllocation>,
+    /// On a re-issue, the replaced envelope's `Generation` grant for the
+    /// same resource: the issuer keeps its ID, so the usage, confirmation,
+    /// ledger lines and allocations recorded under it stay with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continues: Option<CapabilityId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,6 +204,7 @@ impl Grants<'_> {
             confirmation,
             budget,
             allocated_from: None,
+            continues: None,
         });
         Ok(())
     }
@@ -293,6 +303,7 @@ impl Grants<'_> {
                             confirmation: ConfirmationPolicy::Never,
                             budget: None,
                             allocated_from: None,
+                            continues: None,
                         }));
                 }
                 name => {
@@ -402,20 +413,84 @@ fn inherited(
         PostureKind::Disposable => ceiling.disposable,
         PostureKind::Personal => ceiling.personal,
     };
+    let mode = env
+        .mode
+        .stricter(request.requested_mode.unwrap_or(env.mode))
+        .stricter(max_mode);
+    if let Some(old) = request.replaces {
+        return Ok(EnvelopeSpec {
+            mode,
+            grants: kept_shares(grants.items, old, env),
+            budget: old.budget.intersect(parent.template_budget),
+            expires_at: expires,
+            allocation: Usage::default(),
+        });
+    }
     let budget = env
         .budget
         .half_remaining(parent.usage)
         .intersect(parent.template_budget);
     Ok(EnvelopeSpec {
-        mode: env
-            .mode
-            .stricter(request.requested_mode.unwrap_or(env.mode))
-            .stricter(max_mode),
+        mode,
         grants: grants.items,
         allocation: held(&budget, &env.budget),
         budget,
         expires_at: expires,
     })
+}
+
+/// A subagent's re-issue (T03 §4.9.3 step 5, T02 §4.5): what it was lent
+/// stays lent, never a new share of what its parent has left. A copy that
+/// was finite keeps the replaced copy's budget, no more than the parent
+/// grant's own now; a finite copy the replaced envelope held only
+/// unlimited, or not at all, is not made; nothing is lent anew, so no copy
+/// names an allocation.
+fn kept_shares(items: Vec<GrantSpec>, old: &Envelope, parent: &Envelope) -> Vec<GrantSpec> {
+    let mut items = items;
+    let matched = continued(&mut items, old);
+    let finite = |b: Option<&Budget>| b.is_some_and(|b| *b != Budget::default());
+    items
+        .into_iter()
+        .zip(matched)
+        .filter_map(|(mut item, was)| {
+            let lent = item.allocated_from.take();
+            let was = was
+                .and_then(|g| g.budget.as_ref())
+                .filter(|b| finite(Some(b)));
+            match (lent, was) {
+                (Some(_), None) => None,
+                (lent, Some(kept)) => {
+                    let own = lent
+                        .and_then(|l| parent.grants.iter().find(|g| g.id == l.parent))
+                        .and_then(|g| g.budget.clone())
+                        .unwrap_or_default();
+                    item.budget = Some(kept.intersect(&own));
+                    Some(item)
+                }
+                (None, None) => Some(item),
+            }
+        })
+        .collect()
+}
+
+/// Mark each item that continues one of `old`'s `Generation` grants for
+/// the same resource (each old grant at most once); the old grant matched
+/// for each item, in order.
+fn continued<'a>(items: &mut [GrantSpec], old: &'a Envelope) -> Vec<Option<&'a Grant>> {
+    let mut free: Vec<&Grant> = old
+        .grants
+        .iter()
+        .filter(|g| matches!(g.source, GrantSource::Generation { .. }))
+        .collect();
+    items
+        .iter_mut()
+        .map(|item| {
+            let at = free.iter().position(|g| g.resource == item.resource)?;
+            let was = free.remove(at);
+            item.continues = Some(was.id);
+            Some(was)
+        })
+        .collect()
 }
 
 /// The budget of the template a root session of `origin` gets under a
@@ -491,6 +566,9 @@ pub fn envelope_spec(
         .find(|t| t.origin == origin && t.posture == request.posture.kind)
         .ok_or(TemplateError::NoTemplate)?;
     grants.expand_template(policy, template, request.origin)?;
+    if let Some(old) = request.replaces {
+        continued(&mut grants.items, old);
+    }
     Ok(EnvelopeSpec {
         mode: template
             .mode
