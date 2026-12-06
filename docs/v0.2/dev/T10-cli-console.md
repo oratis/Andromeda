@@ -1,7 +1,7 @@
 # T10 · CLI 与 console（`andromeda-cli`）
 
 > 所属：技术模块。里程碑：M1（传输层、setup、keys、doctor、gate、exec、task、审计查询、紧急停止），
-> M2（approvals、console、gen、change、rescue、state、补全），M3（G-F2 清单核对）。
+> M2（approvals、console、gen、change、rescue、state、补全、G-F2 cli 部分的清单核对），M3（G-F2 的图形界面与 `--viewer` 部分）。
 > 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)、[目标架构 §8.4、§9.2](../02-target-architecture.md)。
 > 相关：[T04](./T04-daemon.md)、[T08](./T08-harness-capability-store.md)、[F04](./F04-approvals.md)、[F06](./F06-audit-observability.md)、[F07](./F07-recovery-update.md)。
 >
@@ -964,7 +964,8 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
 | T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |
 | T10-19 | `completions` 与镜像安装钩子 | T12 | M2 | 1 人日 |
-| T10-20 | G-F2 核对测试。现状：方案 A 下属 v0.3（G-F2 是 M3 的验收门），不在 v0.2.0 | 全部命令 | M3 | 1 人日 |
+| T10-20（cli 部分） | G-F2 核对测试的 cli 部分：§6 的那条测试，只跑 Linux、只用 `cli` profile。现状：方案 A 下留在 v0.2.0（协调者，2026-12-06）：F03-A15（M2）靠它检查。落地时把 `tests/acceptance/gates.toml` 里 G-F2 的 cli 部分单独列出（里程碑 M2），图形界面部分留在 M3 | 全部命令 | M2 | 1 人日 |
+| T10-20（viewer 部分） | G-F2 的图形界面与 console `--viewer` 部分（F08-A8、F08-A15）。现状：方案 A 下属 v0.3，不在 v0.2.0 | T10-16 的 `--viewer`、T13、T14 | M3 | 含在 T10-16 与 F08 的验收里 |
 | T10-21 | 已登记设备的管理命令 `approvers add|list|revoke`（取决于 F04 §11 的建议是否被接受）。现状：签名批准不进入 v0.2.0，随 T16 推迟到 v0.4（协调者，2026-12-06），见 F04 §10 第 5 条 | F04 | M5 | 1.5 人日 |
 
 ## 8. 完成定义
@@ -974,7 +975,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 - `gate pre` 在故障注入下没有一条路径以 0 退出；
 - console 每一屏有快照测试；以 `lisa`、`agent` 身份或在 harness 环境里无法启动（`--viewer` 除外）；
 - 在 `andromedad` 停止的状态卷上，`rescue rollback --last-good` 之后守护进程能启动且审计链校验通过（G-C2 的一部分）；
-- G-F2 核对测试通过；
+- G-F2 cli 部分的核对测试（T10-20）通过；图形界面与 `--viewer` 部分在 v0.3（方案 A）；
 - 没有 `unsafe`，clippy 无告警，新增依赖通过 `cargo deny`；二进制体积已实测并写回 §4.11。
 
 ## 9. 未决问题
