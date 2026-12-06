@@ -189,6 +189,17 @@ has_cli() {
     fail "andromeda $* --help failed with status ${status}" "${err}"
 }
 
+# generations_served: 0 when andromedad answers GET /v2/generations (T08's
+# routes); 1 when it does not yet (404: the CLI exits 7, pending). Anything
+# else fails.
+generations_served() {
+    local status=0
+    in_container andromeda --json gen list --limit 1 >/dev/null 2>&1 || status=$?
+    ((status == 0)) && return 0
+    ((status == 7)) && return 1
+    fail "andromeda --json gen list --limit 1 failed with status ${status}"
+}
+
 # start <container> <docker run options...>: the §4.6 run parameters, detached.
 start() {
     local name="$1"
@@ -694,12 +705,17 @@ generation() {
         || fail "andromeda --json gen list gave no current generation" "${out}"
 }
 before=''
+restart_generation=no-gen-list-command
 refused=0
 if waiting DAEMON; then
     # The restart must log a refusal of its own.
     refused="$(step5 "${a}")" || fail "docker logs ${a} failed"
 elif has_cli gen list; then
-    before="$(generation)"
+    if generations_served; then
+        before="$(generation)"
+    else
+        restart_generation=T08:no-generations-route
+    fi
 fi
 require "restart ${a}" docker restart "${a}" >/dev/null
 wait_ready "${a}" "$(now)" "${refused}"
@@ -711,7 +727,7 @@ else
         after="$(generation)"
         [[ "${after}" == "${before}" ]] || fail "the current generation was ${before} before the restart and is ${after} after it"
     else
-        pending_item RESTART_GENERATION "no-gen-list-command"
+        pending_item RESTART_GENERATION "${restart_generation}"
     fi
     if has_cli audit verify; then
         in_container andromeda audit verify >/dev/null || fail "andromeda audit verify failed after the restart"
