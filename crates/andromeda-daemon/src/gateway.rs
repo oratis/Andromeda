@@ -18,7 +18,9 @@
 //!   one is issued bound to the harness account, and T05's `LisaModelEnv`
 //!   is resolved with it, together with the kernel secret `lisa_web_token`.
 //!   An error refuses that start of `lisa` and never the kernel's: F07
-//!   lists no failure code for step 11.
+//!   lists no failure code for step 11. Each scheduled run (step 14's
+//!   `RunEnvSource`) gets a `heartbeat` token of its own: the run's budget,
+//!   its wall time as expiry, its session recorded, revoked when it ends.
 //!
 //! Not wired yet, and closed until it is: mode A (`Metering::with_sessions`,
 //! T05-16), so every model request is unattributed; `EgressGrant::Live`
@@ -36,7 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use andromeda_core::{Budget, Paths, Principal, Usage};
+use andromeda_core::{Budget, Paths, Principal, SessionId, Usage};
 use andromeda_executor::egress::{
     CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder, Route, route,
 };
@@ -50,7 +52,7 @@ use andromeda_gateway::registry::{CompiledModels, LisaModelEnv};
 use andromeda_gateway::upstream::{
     Client, Roots, StopSwitch, SystemResolver, TappedForward, Upstream,
 };
-use andromeda_gateway::{GatewayDeploy, SecretStore, TokenLabel, TokenStore};
+use andromeda_gateway::{GatewayConfig, GatewayDeploy, SecretStore, TokenLabel, TokenStore};
 use andromeda_harness::manifest::harness::{BudgetWindow, HarnessToml};
 use andromeda_policy::{EgressDecision, RuleSet, decide_egress, denied_address};
 use andromeda_runtime::usage::{self, Reservation, Source};
@@ -58,6 +60,7 @@ use andromeda_runtime::{AuditEvent, AuditLog, Durability, UsageStore};
 use chrono::Utc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::config::DeploymentConfig;
 use crate::startup::{StartupFailure, Step};
@@ -94,7 +97,54 @@ pub trait LisaEnvSource: Send + Sync + 'static {
     fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>>;
 }
 
-/// No gateway, so LISA does not start (tests).
+/// One scheduled run's model environment (T04 §4.7, T11 §4.3): LISA's
+/// `LisaModelEnv` resolved with a `heartbeat` token issued for this run.
+/// `Debug` shows the names and the token's id only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunEnv {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// The token's id, for [`RunEnvSource::end_run`]. Not the secret.
+    pub token: Uuid,
+}
+
+impl std::fmt::Debug for RunEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.set.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("RunEnv")
+            .field("set", &names)
+            .field("unset", &self.unset)
+            .field("token", &self.token)
+            .finish()
+    }
+}
+
+/// Steps 10–11's part for the scheduler (step 14, T04-9).
+pub trait RunEnvSource: Send + Sync + 'static {
+    /// A `heartbeat` token for one run of a schedule: the run's `session`
+    /// is the only one it may name, `budget` (the manifest's `[budget]`)
+    /// limits it on top of the session's, and it expires after `ttl` (the
+    /// run's wall time). LISA's model environment resolved with it.
+    ///
+    /// # Errors
+    /// The gateway cannot issue one now (an emergency stop, the token file
+    /// unwritable, a zero or out-of-range `ttl`): that run is skipped.
+    fn for_run(
+        &self,
+        session: SessionId,
+        budget: Option<Budget>,
+        ttl: Duration,
+    ) -> BoxFut<'_, Result<RunEnv, String>>;
+
+    /// The run ended: revoke its token. Idempotent.
+    ///
+    /// # Errors
+    /// The revocation could not be written; the token is revoked in memory
+    /// anyway and expires with its `ttl`.
+    fn end_run(&self, token: Uuid) -> BoxFut<'_, Result<(), String>>;
+}
+
+/// No gateway, so LISA does not start and no run gets a token (tests).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoGateway;
 
@@ -104,10 +154,27 @@ impl LisaEnvSource for NoGateway {
     }
 }
 
-/// Steps 10–11's result for step 13: [`LisaTokens`] after every start.
+impl RunEnvSource for NoGateway {
+    fn for_run(
+        &self,
+        _: SessionId,
+        _: Option<Budget>,
+        _: Duration,
+    ) -> BoxFut<'_, Result<RunEnv, String>> {
+        Box::pin(async { Err("the model gateway is not started (steps 10–11)".into()) })
+    }
+
+    fn end_run(&self, _: Uuid) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Steps 10–11's result for steps 13 and 14: [`LisaTokens`] before every
+/// start of `lisa` and every scheduled run.
 #[derive(Clone)]
 pub struct GatewayStart {
     pub lisa: Arc<dyn LisaEnvSource>,
+    pub runs: Arc<dyn RunEnvSource>,
 }
 
 impl std::fmt::Debug for GatewayStart {
@@ -121,6 +188,7 @@ impl GatewayStart {
     pub fn unavailable() -> Self {
         Self {
             lisa: Arc::new(NoGateway),
+            runs: Arc::new(NoGateway),
         }
     }
 }
@@ -416,7 +484,8 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Step 11 for step 13: LISA's environment for its next start.
+/// Step 11 for steps 13 and 14: LISA's environment for its next start,
+/// and each scheduled run's.
 pub struct LisaTokens {
     tokens: Arc<TokenStore>,
     models: Arc<CompiledModels>,
@@ -424,9 +493,27 @@ pub struct LisaTokens {
     harness_uid: u32,
     web_token: PathBuf,
     stopped: Arc<AtomicBool>,
+    /// A run token's own budget is counted here (in memory, T05 §4.8.2).
+    metering: Arc<Metering>,
+    /// The session each live run token may name. Mode A's session lookup
+    /// (T05-16) refuses any other ([`LisaTokens::run_session`]); until it
+    /// is wired every request is unattributed.
+    runs: std::sync::Mutex<BTreeMap<Uuid, SessionId>>,
     /// One start at a time: the web token is created once, and a revoke
     /// is never interleaved with another start's issue.
     turn: tokio::sync::Mutex<()>,
+}
+
+impl LisaTokens {
+    /// The session the live run token `token` was issued for.
+    #[must_use]
+    pub fn run_session(&self, token: Uuid) -> Option<SessionId> {
+        self.runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&token)
+            .copied()
+    }
 }
 
 impl std::fmt::Debug for LisaTokens {
@@ -475,6 +562,68 @@ impl LisaEnvSource for LisaTokens {
     }
 }
 
+impl RunEnvSource for LisaTokens {
+    fn for_run(
+        &self,
+        session: SessionId,
+        budget: Option<Budget>,
+        ttl: Duration,
+    ) -> BoxFut<'_, Result<RunEnv, String>> {
+        Box::pin(async move {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err("the emergency stop is in force: no run gets a gateway token".into());
+            }
+            if ttl.is_zero() {
+                return Err("a run needs a wall time for its gateway token".into());
+            }
+            let tokens = Arc::clone(&self.tokens);
+            let uid = self.harness_uid;
+            let token = tokio::task::spawn_blocking(move || {
+                tokens
+                    .issue(
+                        TokenLabel::Heartbeat,
+                        Some(uid),
+                        Some(ttl),
+                        budget,
+                        Utc::now(),
+                    )
+                    .map_err(|e| format!("cannot issue the run's gateway token: {e}"))
+            })
+            .await
+            .map_err(|e| format!("issuing the run's gateway token: {e}"))??;
+            self.runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(token.id(), session);
+            let env = LisaModelEnv::build(&self.models, &self.deploy);
+            let resolved = env.resolve(token.value());
+            Ok(RunEnv {
+                set: resolved
+                    .pairs()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+                unset: env.unset().iter().map(|&name| name.to_owned()).collect(),
+                token: token.id(),
+            })
+        })
+    }
+
+    fn end_run(&self, token: Uuid) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&token);
+            self.metering.forget_token(token);
+            let tokens = Arc::clone(&self.tokens);
+            tokio::task::spawn_blocking(move || tokens.revoke(token))
+                .await
+                .map_err(|e| format!("revoking the run's gateway token: {e}"))?
+                .map_err(|e| format!("cannot revoke the run's gateway token: {e}"))
+        })
+    }
+}
+
 /// What step 10 is built from.
 pub struct StepTen<'a> {
     pub paths: &'a Paths,
@@ -518,6 +667,46 @@ impl std::fmt::Debug for ModelGateway {
     }
 }
 
+/// Step 10's configuration and listener: `[secrets]`, `[gateway]` and
+/// `[listen] gateway`, bound.
+async fn bind(
+    config: &DeploymentConfig,
+) -> Result<(GatewayDeploy, GatewayConfig, TcpListener), StartupFailure> {
+    let settings = crate::secrets::settings(config)?;
+    let gateway = config.gateway_settings().map_err(|e| {
+        StartupFailure::new(
+            Step::Gateway,
+            "secrets_config_invalid",
+            e,
+            "correct the [gateway] section of the deployment configuration",
+        )
+    })?;
+    let deploy =
+        GatewayDeploy::new(&config.listen.gateway, settings, gateway.clone()).map_err(|e| {
+            StartupFailure::new(
+                Step::Gateway,
+                "secrets_config_invalid",
+                e.to_string(),
+                "correct the [listen], [secrets] and [gateway] sections of the \
+                         deployment configuration",
+            )
+        })?;
+    let addr = deploy.listen();
+    let listener = TcpListener::bind(addr).await.map_err(|e| {
+        StartupFailure::new(
+            Step::Gateway,
+            "gateway_bind",
+            format!("cannot listen on {addr}: {e}"),
+            format!(
+                "find the process that holds the port (`ss -ltnp 'sport = :{}'`) and stop \
+                     it, or set another [listen] gateway",
+                addr.port()
+            ),
+        )
+    })?;
+    Ok((deploy, gateway, listener))
+}
+
 impl ModelGateway {
     /// Step 10: bind `[listen] gateway` and build the gateway on it.
     ///
@@ -526,38 +715,8 @@ impl ModelGateway {
     /// `secrets_config_invalid` (78) for a configuration step 1 did not
     /// catch (none is known).
     pub async fn start(step: StepTen<'_>) -> Result<Self, StartupFailure> {
-        let settings = crate::secrets::settings(step.config)?;
-        let config = step.config.gateway_settings().map_err(|e| {
-            StartupFailure::new(
-                Step::Gateway,
-                "secrets_config_invalid",
-                e,
-                "correct the [gateway] section of the deployment configuration",
-            )
-        })?;
-        let deploy = GatewayDeploy::new(&step.config.listen.gateway, settings, config.clone())
-            .map_err(|e| {
-                StartupFailure::new(
-                    Step::Gateway,
-                    "secrets_config_invalid",
-                    e.to_string(),
-                    "correct the [listen], [secrets] and [gateway] sections of the \
-                         deployment configuration",
-                )
-            })?;
+        let (deploy, config, listener) = bind(step.config).await?;
         let addr = deploy.listen();
-        let listener = TcpListener::bind(addr).await.map_err(|e| {
-            StartupFailure::new(
-                Step::Gateway,
-                "gateway_bind",
-                format!("cannot listen on {addr}: {e}"),
-                format!(
-                    "find the process that holds the port (`ss -ltnp 'sport = :{}'`) and stop \
-                     it, or set another [listen] gateway",
-                    addr.port()
-                ),
-            )
-        })?;
         let roots = Roots::load(config.ca_bundle.as_deref());
         if let Some(problem) = &roots.problem {
             tracing::error!(%problem, "no trust roots: every upstream request fails");
@@ -614,6 +773,8 @@ impl ModelGateway {
             harness_uid: step.harness_uid,
             web_token: step.paths.secrets_dir().join(WEB_TOKEN_FILE),
             stopped: Arc::clone(step.stopped),
+            metering: Arc::clone(&metering),
+            runs: std::sync::Mutex::new(BTreeMap::new()),
             turn: tokio::sync::Mutex::new(()),
         });
         Ok(Self {

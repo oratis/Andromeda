@@ -359,6 +359,7 @@ async fn boot_locked(
         held,
         gateway_start: crate::gateway::GatewayStart {
             lisa: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::LisaEnvSource>,
+            runs: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::RunEnvSource>,
         },
         model_gateway,
         supervisor: None,

@@ -1433,6 +1433,7 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
         lisa: std::sync::Arc::clone(&source)
             as std::sync::Arc<dyn andromeda_daemon::gateway::LisaEnvSource>,
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
     };
     let helper = StepHelper::new(50);
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
@@ -1467,7 +1468,10 @@ async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
     fs::write(f.kernel().join("stopped"), b"{}").unwrap();
     let mut kernel = f.boot().await.unwrap();
     let helper = StepHelper::new(50);
-    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     assert!(kernel.supervisor.is_none(), "stopped");
     kernel.stop("test").await;
@@ -1481,7 +1485,10 @@ async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
     )
     .unwrap();
     let mut kernel = f.boot().await.unwrap();
-    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     let supervisor = kernel.supervisor.clone().unwrap();
     assert!(supervisor.status().iter().all(|s| s.name != "lisa"), "held");
@@ -1524,6 +1531,7 @@ async fn lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment(
     let mut kernel = f.boot().await.unwrap();
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
         lisa: tokens(&[("NODE_OPTIONS", "--require /tmp/x.js")]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
     };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     let supervisor = kernel.supervisor.clone().unwrap();
@@ -1566,7 +1574,10 @@ async fn step_13_starts_the_generations_services() {
     );
     let mut kernel = f.boot().await.unwrap();
     assert!(f.home().join("harness/services/web.toml").exists());
-    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
     let helper = StepHelper::new(60_000);
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     wait_until("both", || helper.spawned().len() >= 2).await;

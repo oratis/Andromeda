@@ -277,6 +277,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **web 令牌**：附上内核密钥 `lisa_web_token`，即 `kernel/secrets/lisa_web_token`：64 个小写十六进制字符加换行，0600，首次使用时原子写入，重启后不变。
     内容不对时不覆盖，那次启动被拒；删掉后会重新生成。它不在 T05 的密钥库里，所以会话记录的密钥扫描（T03 §4.13）不覆盖它。
   - **出错**：只拒绝那一次 `lisa` 的启动，从不拒绝内核启动（F07 §3.5 第 11 步没有失败码）。紧急停止期间不签。`LisaEnv` 的 `Debug` 只列变量名。
+  - **定时运行（第 14 步，T04-9 用）**：`gateway_start.runs`（`RunEnvSource`，同样由 `LisaTokens` 实现）给每次定时运行签一个自己的 `heartbeat` 令牌：
+    绑定 harness 账户的 UID，带清单的 `[budget]`（在会话预算之上，计在内存里），以运行的墙钟时间为有效期（为 0 拒绝），并记下这次运行的会话
+    （`LisaTokens::run_session`；A 模式（T05-16）接上后，会话查询据此拒绝这个令牌点名别的会话，在那之前请求都记为无归属）。
+    返回用它解析的 `LisaModelEnv` 与令牌的 ID；运行结束时 `end_run(ID)` 作废它（可重复调用）。LISA 的令牌与运行的令牌互不作废。紧急停止期间不签。
   - **测试**（`tests/gateway.rs`）：
     - 第 10 步：地址被占用时拒绝启动；内核运行时占着端口，停止后释放。
     - 第 11 步：每次启动一个新令牌，旧的随即失效；令牌绑定 harness 账户，不含服务商密钥，磁盘上只有哈希；web 令牌跨重启不变，损坏时不覆盖。
@@ -285,6 +289,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - `[gateway]` 在第 1 步被拒。
     - 代际预算到达网关；记一条用量后，预算报告与按模型、按天的行都看得到。
     - 第 13 步用第 11 步的环境拉起 `lisa`。
+    - 定时运行：各自的 `heartbeat` 令牌（预算、到期、会话、结束即作废、与 LISA 的令牌互不影响、紧急停止与无墙钟时间时不签）。
 - **会话服务（T04-4 第二部分）**：第 10 步打开密钥库之后建好 `Booted.session_service`（每次成功启动都是 `Some`）、`Booted.approvals`（`kernel/approvals/` 的确认代理，T04-10）与 `Booted.context`。
   它的密钥扫描要用第 10 步的密钥库，所以算作第 10 步的末尾（T03 §4.9.1 写的“第 9 步后”）。起不来（确认代理、内核上下文或会话服务）以 `sessions_unavailable`（第 10 步，65，F07 §3.5）拒绝启动，
   同样写 `startup-failure.json` 与 `daemon.stopping`（评审 #273：此前报成第 6 步的 `storage_unreadable`，而失败发生在第 10 步之后）。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：

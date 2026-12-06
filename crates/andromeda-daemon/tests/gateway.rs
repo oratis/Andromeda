@@ -506,3 +506,84 @@ async fn step_13_starts_lisa_with_step_11s_environment() {
     supervisor.stop_all().await;
     kernel.stop("test").await;
 }
+
+/// Step 11 for step 14 (T04-9): each scheduled run gets a `heartbeat`
+/// token of its own, bound to the harness account, carrying the run's
+/// budget, recorded for its session and expiring after its wall time;
+/// ending the run revokes it (twice is fine). LISA's token and a run's
+/// never revoke each other. None is issued without a wall time or during
+/// an emergency stop.
+#[tokio::test]
+async fn each_scheduled_run_gets_a_heartbeat_token_of_its_own() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let start = &kernel.gateway_start;
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let budget = andromeda_core::Budget {
+        requests: Some(20),
+        ..andromeda_core::Budget::default()
+    };
+    let lisa = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    let run = start
+        .runs
+        .for_run(session, Some(budget.clone()), Duration::from_secs(600))
+        .await
+        .unwrap();
+    let vars: BTreeMap<String, String> = run.set.iter().cloned().collect();
+    let token = vars["ANTHROPIC_API_KEY"].clone();
+    assert_ne!(token, lisa);
+    assert_eq!(
+        vars["ANTHROPIC_BASE_URL"],
+        format!("http://{}/anthropic", kernel.model_gateway.addr)
+    );
+    assert!(!format!("{run:?}").contains(&token), "{run:?}");
+    let tokens = &kernel.model_gateway.tokens;
+    let found = tokens.verify(token.as_bytes(), Utc::now()).unwrap();
+    assert_eq!(found.id, run.token);
+    assert_eq!(found.label, TokenLabel::Heartbeat);
+    assert_eq!(found.uid, Some(f.me + 1));
+    assert_eq!(found.budget, Some(budget));
+    let later = Utc::now() + chrono::Duration::seconds(601);
+    assert!(tokens.verify(token.as_bytes(), later).is_none(), "expires");
+    assert_eq!(
+        kernel.model_gateway.lisa.run_session(run.token),
+        Some(session)
+    );
+
+    let lisa = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_some(),
+        "LISA's start leaves it"
+    );
+    start.runs.end_run(run.token).await.unwrap();
+    start.runs.end_run(run.token).await.unwrap();
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "revoked"
+    );
+    assert!(
+        tokens.verify(lisa.as_bytes(), Utc::now()).is_some(),
+        "LISA's stays"
+    );
+    assert_eq!(kernel.model_gateway.lisa.run_session(run.token), None);
+    assert!(
+        start
+            .runs
+            .for_run(session, None, Duration::ZERO)
+            .await
+            .is_err()
+    );
+    kernel.stop("test").await;
+
+    fs::write(f.kernel().join("stopped"), b"{}").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let refusal = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("emergency stop"), "{refusal}");
+    kernel.stop("test").await;
+}
