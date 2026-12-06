@@ -684,6 +684,8 @@ class SbomTests(unittest.TestCase):
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
 #   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
 #       goes wrong (it answers its T10-6 report otherwise)
+#   FAKE_GEN_ROUTE=absent  andromedad does not serve /v2/generations yet: `gen`
+#       exits 7 (404)
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
@@ -873,7 +875,10 @@ if command == "exec":
         if not known:
             sys.stderr.write(f"error: unrecognized subcommand '{cmd[1]}'\n")
         say("", 0 if known else 2)
-    if cmd == ["andromeda", "--json", "gen", "list"]:
+    if cmd[:3] == ["andromeda", "--json", "gen"] and env("FAKE_GEN_ROUTE") == "absent":
+        sys.stderr.write("error: andromedad does not serve this yet (404 not_found)\n")
+        sys.exit(7)
+    if cmd[:4] == ["andromeda", "--json", "gen", "list"]:
         say('{"current":1,"good":1,"pinned":[]}\n')
     if cmd == ["andromeda", "audit", "verify"]:
         say()
@@ -1152,6 +1157,17 @@ class ScriptTests(unittest.TestCase):
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_PENDING reason=T07-10:posture-not-served$")
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
+
+    def test_the_generation_check_waits_for_the_generations_route(self):
+        """The CLI has `gen list` (#299) before andromedad serves
+        /v2/generations (T08): the restart's generation check is pending,
+        never failed."""
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1",
+                                 FAKE_GEN_ROUTE="absent", **self.complete)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout,
+                         r"(?m)^ANDROMEDA_TEST_RESTART_GENERATION_PENDING reason=T08:no-generations-route$")
+        self.assertFalse([c for c in self.calls() if c.endswith("andromeda --json gen list")])
 
     def test_boot_failures_name_the_item(self):
         both = [
