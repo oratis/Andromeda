@@ -288,18 +288,34 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    // Step 7 records the posture it determined (T07 §4.8).
+    // Step 7 records the posture it determined (T07 §4.8). Step 13 ran:
+    // with no gateway (steps 10–11) and no helper here, `lisa` waits, each
+    // wait a `service.restarted` at the longest backoff, never a start.
+    let lifecycle = || -> Vec<Value> {
+        f.audit()
+            .into_iter()
+            .filter(|r| r["kind"] != "service.restarted")
+            .collect()
+    };
+    let kinds = |records: &[Value]| -> Vec<String> {
+        records
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let records = lifecycle();
     assert_eq!(
-        f.kinds(),
+        kinds(&records),
         ["daemon.started", "posture.determined", "daemon.stopping"]
     );
-    let started = &f.audit()[0]["data"];
+    assert!(!f.kinds().iter().any(|k| k == "service.started"));
+    let started = &records[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(f.audit()[1]["data"]["trigger"], "startup");
-    assert_eq!(f.audit()[2]["data"]["reason"], "signal");
+    assert_eq!(records[1]["data"]["trigger"], "startup");
+    assert_eq!(records[2]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -309,7 +325,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(again.key.id, key_id);
     again.stop("test").await;
     assert_eq!(
-        f.kinds(),
+        kinds(&lifecycle()),
         [
             "daemon.started",
             "posture.determined",
@@ -1466,14 +1482,31 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
     kernel.stop("test").await;
 }
 
-/// Step 13 starts nothing without a helper (step 7), during an emergency
-/// stop (T04 §4.3), and never the service safe mode holds (T04-12).
+/// Step 13 spawns through step 7's link: with no helper connected, `lisa`
+/// waits for one (the longest backoff, not counted toward a crash loop).
+/// Nothing starts during an emergency stop (T04 §4.3), and never the
+/// service safe mode holds (T04-12).
 #[tokio::test]
-async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
+async fn step_13_waits_for_a_helper_and_starts_nothing_during_a_stop_or_held() {
+    use andromeda_daemon::supervisor::ServiceState;
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
+    assert!(kernel.helper.current().is_none());
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     kernel.start_services();
-    assert!(kernel.supervisor.is_none(), "no helper");
+    let supervisor = kernel.supervisor.clone().expect("the supervisor runs");
+    let waiting = || {
+        supervisor.status().into_iter().find(|s| {
+            s.name == "lisa"
+                && s.state == ServiceState::Backoff
+                && s.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("no privileged helper is connected"))
+        })
+    };
+    wait_until("lisa waits for the helper", || waiting().is_some()).await;
+    assert_eq!(waiting().unwrap().restarts_in_window, 0, "not a crash");
+    supervisor.stop_all().await;
     kernel.stop("test").await;
 
     fs::write(f.kernel().join("stopped"), b"{}").unwrap();
@@ -1596,4 +1629,128 @@ async fn step_13_starts_the_generations_services() {
     assert_eq!(names.len(), 2, "{names:?}");
     kernel.supervisor.as_ref().unwrap().stop_all().await;
     kernel.stop("test").await;
+}
+
+/// T06 §4.14: a posture with new personal mounts restarts the services
+/// that run (ready or starting), each audited as `posture_changed`, so
+/// none keeps a sandbox built before the mounts; a change without new
+/// personal mounts restarts nothing.
+#[tokio::test]
+async fn new_personal_mounts_restart_the_running_services() {
+    use andromeda_daemon::posture::PostureChange;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    wait_until("both", || helper.spawned().len() >= 2).await;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let watcher =
+        andromeda_daemon::start::restart_on_new_mounts(rx, std::sync::Arc::clone(&supervisor));
+    let change = |mounts: Vec<std::path::PathBuf>| {
+        Some(PostureChange {
+            posture: std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(
+                chrono::Utc::now(),
+            )),
+            digest: "d".into(),
+            new_personal_mounts: mounts,
+        })
+    };
+    tx.send_replace(change(vec![]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(helper.spawned().len(), 2, "no new personal mounts");
+    tx.send_replace(change(vec!["/home/user".into()]));
+    wait_until("both again", || helper.spawned().len() >= 4).await;
+    let labels: Vec<String> = helper.spawned()[2..]
+        .iter()
+        .map(|s| s.label.clone())
+        .collect();
+    assert!(labels.contains(&"service:lisa".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"service:web".to_owned()), "{labels:?}");
+    let reasons: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "service.restarted")
+        .map(|r| r["data"]["reason"].clone())
+        .collect();
+    assert_eq!(
+        reasons.iter().filter(|r| *r == "posture_changed").count(),
+        2,
+        "{reasons:?}"
+    );
+    // Stopped services stay stopped.
+    supervisor.stop_all().await;
+    let spawned = helper.spawned().len();
+    tx.send_replace(change(vec!["/home/other".into()]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        helper.spawned().len(),
+        spawned,
+        "a stopped service stays so"
+    );
+    watcher.abort();
+    kernel.stop("test").await;
+}
+
+/// Each spawn requires every isolation mechanism the helper reports, and
+/// nothing it does not have.
+#[test]
+fn a_spawn_requires_what_the_helper_reports() {
+    use andromeda_executor::proto::{HelloOk, Requirements};
+    let mut wire: Value = serde_json::from_str(include_str!(
+        "../../andromeda-executor/tests/golden/hello_ok.json"
+    ))
+    .unwrap();
+    wire.as_object_mut().unwrap().remove("type");
+    let hello: HelloOk = serde_json::from_value(wire).unwrap();
+    let mut caps = *hello.capabilities.unwrap();
+    caps.landlock.fs = true;
+    caps.seccomp.available = true;
+    caps.cgroup.delegated = true;
+    let all = Requirements {
+        landlock: true,
+        seccomp: true,
+        cgroup: true,
+    };
+    assert_eq!(andromeda_daemon::start::requirements(&caps), all);
+    caps.landlock.fs = false;
+    caps.seccomp.available = false;
+    caps.cgroup.delegated = false;
+    let none = Requirements {
+        landlock: false,
+        seccomp: false,
+        cgroup: false,
+    };
+    assert_eq!(andromeda_daemon::start::requirements(&caps), none);
+
+    // Through the link: what the connected helper reports, not what the
+    // request was built with; without a report, as built.
+    let web = andromeda_harness::ServiceManifest::parse(
+        "harness/services/web.toml",
+        "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+         cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        andromeda_harness::ServiceSource::Generation,
+    )
+    .unwrap();
+    let basic = andromeda_daemon::supervisor::BasicRequests {
+        path: "/usr/bin".into(),
+        network: andromeda_core::NetworkNeed::None,
+        require: all,
+    };
+    let built = basic.plain(&web, andromeda_executor::proto::SpawnId::new());
+    let held = andromeda_daemon::start::require_reported(built.clone(), Some(&caps));
+    assert_eq!(held.require, none);
+    let unreported = andromeda_daemon::start::require_reported(built, None);
+    assert_eq!(unreported.require, all);
 }

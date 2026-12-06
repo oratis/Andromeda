@@ -477,7 +477,8 @@ pub struct ServiceStatus {
 }
 
 enum Command {
-    Restart,
+    /// Start it again now; the reason goes in `service.restarted`.
+    Restart(&'static str),
     Stop(oneshot::Sender<()>),
 }
 
@@ -554,7 +555,7 @@ enum End {
         ran: Option<Ran>,
         ack: oneshot::Sender<()>,
     },
-    Restart(Option<Ran>),
+    Restart(Option<Ran>, &'static str),
     /// An audit record could not be written; the program was stopped.
     AuditFailed(Option<Ran>),
 }
@@ -690,8 +691,15 @@ impl Supervisor {
     /// or blocked service with a fresh crash window). `None` for an unknown
     /// service.
     pub async fn restart(&self, name: &str) -> Option<ServiceState> {
+        self.restart_because(name, "operator").await
+    }
+
+    /// Start a service again now for `reason` (`service.restarted`'s
+    /// `reason`): `"operator"` for the API, `"posture_changed"` when new
+    /// personal mounts need new sandboxes (T06 §4.14).
+    pub async fn restart_because(&self, name: &str, reason: &'static str) -> Option<ServiceState> {
         let tx = self.shared.commands.get(name)?;
-        tx.send(Command::Restart).await.ok()?;
+        tx.send(Command::Restart(reason)).await.ok()?;
         Some(ServiceState::Starting)
     }
 
@@ -871,7 +879,7 @@ impl Service {
         loop {
             if matches!(next, Next::Park) {
                 match self.commands.recv().await {
-                    Some(Command::Restart) => {
+                    Some(Command::Restart(_)) => {
                         window.clear();
                         self.publish(&window);
                         step = 0;
@@ -929,7 +937,7 @@ impl Service {
                 }
                 cmd = commands.recv() => match cmd {
                     Some(Command::Stop(ack)) => return DepWait::Stop(ack),
-                    Some(Command::Restart) | None => {}
+                    Some(Command::Restart(_)) | None => {}
                 }
             }
         }
@@ -1014,10 +1022,10 @@ impl Service {
                         let exit = self.stop_process(&mut process).await;
                         return End::Stopped { ran: started.then(|| ran(exit, ready_since)), ack };
                     }
-                    Some(Command::Restart) => {
+                    Some(Command::Restart(reason)) => {
                         self.set(ServiceState::Stopping, |_| {});
                         let exit = self.stop_process(&mut process).await;
-                        return End::Restart(started.then(|| ran(exit, ready_since)));
+                        return End::Restart(started.then(|| ran(exit, ready_since)), reason);
                     }
                     None => {}
                 }
@@ -1112,7 +1120,7 @@ impl Service {
                     self.audit_down()
                 };
             }
-            End::Restart(ran) => {
+            End::Restart(ran, reason) => {
                 if let Some(r) = &ran
                     && self.exited(r, "restart").await.is_err()
                 {
@@ -1121,7 +1129,7 @@ impl Service {
                 let restarted = self
                     .audit(
                         "service.restarted",
-                        json!({"reason": "operator", "backoff_ms": 0}),
+                        json!({"reason": reason, "backoff_ms": 0}),
                     )
                     .await;
                 return if restarted.is_ok() {
@@ -1299,7 +1307,7 @@ impl Service {
                     let _ = ack.send(());
                     Next::Park
                 }
-                Some(Command::Restart) | None => Next::Start,
+                Some(Command::Restart(_)) | None => Next::Start,
             }
         }
     }

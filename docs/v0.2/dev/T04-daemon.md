@@ -201,15 +201,17 @@ change_ttl_seconds = 86400              # 变更类（F04）
 各待做步骤的负责方（协调方，2026-12-06）：第 7 步（特权助手与姿态）Track B（T07）；第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；
 第 10–11 步（模型网关与 LISA 的令牌）Track C（T05）；第 13 步 Track A（T04-6 第二部分，见下）；第 14 步（调度器）Track A（T04-9）。
 第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`（`LisaEnvSource`）；
-在它们接入之前，第 13 步没有可派生的助手、`NoGateway` 让 `lisa` 等着。
+第 10–11 步接入之前，`NoGateway` 让 `lisa` 等着。
 
 - **第 13 步**（T04-6 第二部分）：在 `serve` 里、控制 socket 绑定之后（LISA 要连它）运行，路由在它之后建，所以 `/v2/services` 看得到监督器（`Booted.supervisor`）。
-  没有助手链接（第 7 步）或处于紧急停止时什么都不拉起；否则监督器管内置的 `lisa`（T11 §4.2.2：harness 账户、`service-lisa` 档位、关键服务、`127.0.0.1:5757/healthz` 就绪、TERM 与 10 秒宽限）
+  处于紧急停止时什么都不拉起；否则监督器经第 7 步的助手链接派生（`impl Launch for HelperLink`：每次派生取当时连着的客户端；没有时按助手不可用处理，即最长退避、不计入崩溃窗口，助手连上或回来后服务随之起来），管内置的 `lisa`（T11 §4.2.2：harness 账户、`service-lisa` 档位、关键服务、`127.0.0.1:5757/healthz` 就绪、TERM 与 10 秒宽限）
   与当前代际的 `harness/services/*.toml`（解析失败的单个服务记日志后略去；整组不合法时只拉起 `lisa`），略去安全模式扣住的服务（T04-12），并让安全模式的 `watch` 盯住关键服务的失败。
   请求由 `KernelRequests` 构造：代际里的服务按 T06 §4.3.4、没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
   `ServiceRequests` 因此改为异步、可失败：网关不在（`Unavailable`）按助手不可用处理（最长退避、不计入崩溃窗口），T11 拒绝的环境（`Refused`）算一次失败。
-  要求（`Requirements`）将取助手报告具备的全部隔离机制（`start::requirements`，随第 7 步的链接接入；在那之前要求 Landlock 与 seccomp），某个机制失效时派生失败而不是在没有它的情况下运行。关闭时在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
-  测试在 `tests/boot.rs`（`step_13_*`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）。没有做：T11 §4.2.4 的预检 P1、P5（读 `package.json`、`node --version`、就绪后的 API 版本），随 Track C 的 T11 接线；服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）。
+  要求（`Requirements`）取助手报告具备的全部隔离机制（`start::requirements`），某个机制失效时派生失败而不是在没有它的情况下运行。
+  经链接派生时按当时连着的助手的报告（`start::require_reported`；链接先发布能力、再发布对应的客户端），所以第 13 步之后才连上、或回来时少了某个机制的助手按它自己的报告要求；还没有报告时要求 Landlock 与 seccomp。
+  姿态变化带来新的个人数据挂载（`PostureState::changes()` 的 `new_personal_mounts`）时，`start::restart_on_new_mounts` 重启正在运行（就绪或启动中）的服务，审计 `service.restarted{reason: "posture_changed"}`，让它们按新的 `hidden_paths` 重建沙箱（T06 §4.14）；停止或失败的服务保持原状。关闭时在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
+  测试在 `tests/boot.rs`（`step_13_*`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`、`new_personal_mounts_restart_the_running_services`、`a_spawn_requires_what_the_helper_reports`）。没有做：T11 §4.2.4 的预检 P1、P5（读 `package.json`、`node --version`、就绪后的 API 版本），随 Track C 的 T11 接线；服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
   daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
@@ -474,7 +476,7 @@ Stopped ──start──► Starting ──ready──► Ready
   依赖只在别的 profile 里的服务不等它）。服务等它 `after` 的服务都 `Ready` 后才启动，靠状态变化唤醒、不轮询，状态里写明在等谁。
   派生经 `Launch`（生产中是 T06 的 `SpawnerClient`，适配成 `Started`/`Output`/`Exited`/`Failed` 四种事件），请求由 `ServiceRequests` 构造：
   `BasicRequests` 给出 T06 §4.3.4 的服务请求（`kind = service`、`label = service:<名称>`、清单的程序、参数、目录与变量加 `PATH`，两路输出管道到日志），
-  启动序列第 13 步（随 T04-4 第二部分接入）会换成知道姿态、助手能力与 LISA 环境（T11）的构造器。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
+  启动序列第 13 步用的是 `start::KernelRequests`（LISA 的环境，T11），经助手链接派生时按助手能力定要求（§4.3 第 13 步）。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
 - **已实现的规则**：就绪探测在程序启动后开始，超时内未就绪则停止并按失败重试；就绪前以 0 退出且不是 `always` 的转 `Stopped`（`detail = "exited 0"`）；
   `never` 任何退出都停；`on-failure` 退出码 0 停、其余重启；退避取 `restart_backoff_ms`，就绪满 60 秒后归零；`crash_loop_window_seconds` 内已重启
   `crash_loop_max_restarts` 次后再失败即 `Failed`，`critical` 的服务此时经 `critical_failures()` 通知（`CriticalFailure`：服务、窗口内重启次数、窗口秒数、最后一次退出、原因），这一条 `service.exited` 带 `safe_mode: true`（安全模式见下面 T04-12 的现状）；操作员 `restart` 从 `Failed` 以新的窗口重来。
@@ -484,7 +486,8 @@ Stopped ──start──► Starting ──ready──► Ready
 - **日志**：输出写 `logs/<名称>.log`（0640），超过 10 MiB 轮转为 `.1`…`.5`；写不进去只告警，不影响服务。
 - **审计**：每次启动成功（`execve`）写 `service.started{pid}`，同一次运行结束时恰好一条 `service.exited{code, signal, oom_kill, ready, next}`
   （`next` 为 `stopped`、`restart`、`failed`）；从未启动的尝试不写 `exited`，只在重试时写 `service.restarted{reason, backoff_ms, restarts_in_window}`，
-  在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
+  在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。
+  立即重启写 `service.restarted{reason, backoff_ms: 0}`：操作员的重启（`Supervisor::restart`）为 `operator`，新的个人数据挂载（第 13 步）为 `posture_changed`（`Supervisor::restart_because`）。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
   `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
@@ -501,7 +504,7 @@ Stopped ──start──► Starting ──ready──► Ready
 - **退出**：`SafeMode::clear(service)`（`services restart <名>` 调用：只清为该服务进入的标记；标记读不了时任何重启都清）审计 `safe_mode.cleared{how: "restarted"}`；`rescue clear-safe-mode` 只删文件（T10）。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`，状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态（随进入、退出更新）。
 - **还没接上的**：生产中的回滚是 `NoRollback`（T08-11 的 `rollback` 在 #244，未合并）。它不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
-  监督器本身还没有在启动时运行（第 13 步待做），所以 `watch` 还没有生产调用方，`Booted.held` 也还没有消费方；`services restart` 端点与调度器暂停随第 13 步与 T04-9。
+  第 13 步运行监督器时接上 `watch`，并按 `Booted.held` 略去扣住的服务；`services restart` 端点随 Track C 的 `/v2/services`，调度器暂停随 T04-9。
 
 #### 代际激活后的重载
 

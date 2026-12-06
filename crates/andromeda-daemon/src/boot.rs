@@ -1522,26 +1522,31 @@ impl Booted {
     }
 
     /// Startup step 13 (T04-6 part 2): the supervisor over `lisa` and the
-    /// generation's services, with safe mode watching its critical
-    /// failures. Nothing starts without a helper (step 7) or during an
-    /// emergency stop.
+    /// generation's services, spawning through step 7's helper link, with
+    /// safe mode watching its critical failures and new personal mounts
+    /// restarting what runs (T06 §4.14). While no helper is connected the
+    /// services wait for one (the longest backoff, uncounted); nothing
+    /// starts during an emergency stop.
     pub fn start_services(&mut self) {
-        // Step 7 (Track B) brings the helper link this spawns through;
-        // until then there is nothing to spawn with.
-        self.start_services_with(None);
+        let link = Arc::new(self.helper.clone()) as Arc<dyn crate::supervisor::Launch>;
+        self.start_services_with(Some(link));
     }
 
     /// [`Booted::start_services`] spawning through `launch` (tests give a
     /// helper of their own).
     pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
         use crate::start::{Services, ServicesStart, start_services};
-        // What the helper reports it has comes with step 7's link; until
-        // then Landlock and seccomp, which every supported kernel has.
-        let reqs = andromeda_executor::proto::Requirements {
-            landlock: true,
-            seccomp: true,
-            cgroup: false,
-        };
+        // Every mechanism the helper reports it has; without a helper yet,
+        // Landlock and seccomp. Through the link, each spawn requires what
+        // the helper connected at that moment reports instead.
+        let reqs = self.helper.capabilities().map_or(
+            andromeda_executor::proto::Requirements {
+                landlock: true,
+                seccomp: true,
+                cgroup: false,
+            },
+            |caps| crate::start::requirements(&caps),
+        );
         let logs = self.paths.logs_dir();
         let started = start_services(&ServicesStart {
             paths: &self.paths,
@@ -1571,6 +1576,11 @@ impl Booted {
                     Arc::new(move || current_generations(&paths, fallback)),
                     Arc::new(crate::safe_mode::NoRollback),
                 );
+                // Runs as long as the posture does (the daemon's life).
+                drop(crate::start::restart_on_new_mounts(
+                    self.posture.changes(),
+                    Arc::clone(&supervisor),
+                ));
                 self.supervisor = Some(supervisor);
             }
             Services::NoHelper => {

@@ -3,7 +3,8 @@
 //! Owners of the startup steps still pending (coordinator, 2026-12-06):
 //! - step 7 (the helper and the posture): Track B, T07. Its helper link
 //!   (`posture::HelperLink`, which reconnects) is what step 13 spawns
-//!   through; until it lands, step 13 has nothing to spawn with;
+//!   through (`impl Launch for HelperLink`), and its posture changes
+//!   restart the services when personal mounts appear (T06 §4.14);
 //! - the rest of step 8 (the boot counter, the fallback, recovery,
 //!   factory updates): Track B's T08 stack;
 //! - steps 10–11 (the model gateway and LISA's token): Track C, T05,
@@ -31,6 +32,32 @@ use crate::supervisor::{
     BasicRequests, BoxFut, Launch, RequestError, ServiceAudit, ServiceRequests, Supervisor,
     SupervisorConfig,
 };
+
+/// Step 13 spawns through step 7's link: whichever helper client is
+/// connected at that moment. While none is, the spawn answers that the
+/// helper is unavailable, which the supervisor waits out (the longest
+/// backoff, not a crash), so the services come up when the helper
+/// connects or comes back.
+///
+/// Each spawn requires what that helper reports it has ([`requirements`]
+/// over the link's capabilities, which the link publishes before the
+/// client they belong to), so a helper that connects after step 13, or
+/// comes back with less, is held to its own report.
+impl Launch for crate::posture::HelperLink {
+    fn spawn(
+        &self,
+        request: SpawnRequest,
+    ) -> BoxFut<'_, Result<crate::supervisor::ServiceProcess, String>> {
+        let client = self.current();
+        let request = require_reported(request, self.capabilities().as_deref());
+        Box::pin(async move {
+            let Some(client) = client else {
+                return Err("no privileged helper is connected".into());
+            };
+            Launch::spawn(&*client, request).await
+        })
+    }
+}
 
 /// The built-in `lisa` service (T11 §4.2.2): `serve --web` from the
 /// installed package, in the workspace, critical, ready when
@@ -105,6 +132,20 @@ pub fn requirements(caps: &HelperCapabilities) -> Requirements {
     }
 }
 
+/// A request held to what the connected helper reports (`caps`): it
+/// requires every mechanism there and no other. Without a report it is
+/// left as built.
+#[must_use]
+pub fn require_reported(
+    mut request: SpawnRequest,
+    caps: Option<&HelperCapabilities>,
+) -> SpawnRequest {
+    if let Some(caps) = caps {
+        request.require = requirements(caps);
+    }
+    request
+}
+
 /// Step 13's request builder: T06 §4.3.4's request for every service
 /// (no network for a generation's service), and for `lisa` the gateway
 /// only and T11 §4.2.3's environment, built anew for each start.
@@ -142,6 +183,40 @@ impl ServiceRequests for KernelRequests {
             Ok(request)
         })
     }
+}
+
+/// T06 §4.14 (step 13): a posture that brings personal mounts the one before did not
+/// have restarts the running services, so none keeps a view of the file
+/// system from before (step 7's `PostureState::changes`). Services that are
+/// failed or stopped stay so.
+#[must_use = "the watcher runs until the posture's sender is dropped; abort it to stop it sooner"]
+pub fn restart_on_new_mounts(
+    mut changes: tokio::sync::watch::Receiver<Option<crate::posture::PostureChange>>,
+    supervisor: Arc<Supervisor>,
+) -> tokio::task::JoinHandle<()> {
+    use crate::supervisor::ServiceState;
+    // The posture in force at the start is not a change for the services
+    // that start under it.
+    changes.borrow_and_update();
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let mounts = changes
+                .borrow_and_update()
+                .as_ref()
+                .map_or(0, |c| c.new_personal_mounts.len());
+            if mounts == 0 {
+                continue;
+            }
+            for service in supervisor.status() {
+                if matches!(service.state, ServiceState::Ready | ServiceState::Starting) {
+                    tracing::info!(service = %service.name, mounts, "new personal mounts: restarting");
+                    let _ = supervisor
+                        .restart_because(&service.name, "posture_changed")
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 /// What step 13 starts from.
