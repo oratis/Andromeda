@@ -1,8 +1,13 @@
 //! UNIX socket listeners and per-connection identification (T04 §4.4, §4.12).
 
+use std::future::Future;
+use std::io;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use andromeda_core::Principal;
 use axum::extract::connect_info::Connected;
@@ -12,7 +17,10 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::serve::IncomingStream;
 use serde_json::json;
-use tokio::net::UnixListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, Sleep};
 
 use crate::accounts::ResolvedAccounts;
 use crate::peer::{IdentifyError, ListenerKind, PeerCred, identify};
@@ -25,6 +33,136 @@ pub struct UdsPeer(pub Option<PeerCred>);
 impl Connected<IncomingStream<'_, UnixListener>> for UdsPeer {
     fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
         Self(stream.io().peer_cred().ok().map(PeerCred::from))
+    }
+}
+
+impl Connected<IncomingStream<'_, LimitedListener>> for UdsPeer {
+    fn connect_info(stream: IncomingStream<'_, LimitedListener>) -> Self {
+        Self(stream.io().stream.peer_cred().ok().map(PeerCred::from))
+    }
+}
+
+/// Most connections one listener serves at once (T04 §4.13); a connection
+/// beyond it is closed as soon as it is accepted.
+pub const MAX_CONNECTIONS: usize = 256;
+
+/// A connection with no bytes in either direction for this long is closed
+/// (T04 §4.13). Long-poll and streaming endpoints, when they land, need an
+/// exemption.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A UNIX listener with a connection cap and an idle timeout per connection.
+pub struct LimitedListener {
+    inner: UnixListener,
+    permits: Arc<Semaphore>,
+    idle: Duration,
+}
+
+impl LimitedListener {
+    #[must_use]
+    pub fn new(inner: UnixListener, max: usize, idle: Duration) -> Self {
+        Self {
+            inner,
+            permits: Arc::new(Semaphore::new(max)),
+            idle,
+        }
+    }
+}
+
+impl axum::serve::Listener for LimitedListener {
+    type Io = LimitedStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = match self.inner.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // EMFILE and the like: wait instead of spinning.
+                    tracing::warn!(%error, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
+                return (
+                    LimitedStream {
+                        stream,
+                        _permit: permit,
+                        idle: self.idle,
+                        deadline: Box::pin(tokio::time::sleep(self.idle)),
+                    },
+                    addr,
+                );
+            }
+            tracing::warn!("connection limit reached; closing a new connection");
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// One accepted connection: it holds a slot of the cap until dropped, and
+/// fails a read once nothing moved for the idle timeout.
+pub struct LimitedStream {
+    stream: UnixStream,
+    _permit: OwnedSemaphorePermit,
+    idle: Duration,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl LimitedStream {
+    fn active(&mut self) {
+        let next = Instant::now() + self.idle;
+        self.deadline.as_mut().reset(next);
+    }
+}
+
+impl AsyncRead for LimitedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.stream).poll_read(cx, buf) {
+            Poll::Ready(result) => {
+                this.active();
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                if this.deadline.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for LimitedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        let written = Pin::new(&mut this.stream).poll_write(cx, buf);
+        if matches!(written, Poll::Ready(Ok(n)) if n > 0) {
+            this.active();
+        }
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -148,7 +286,11 @@ pub async fn serve_unix(
     router: axum::Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let listener = UnixListener::from_std(listener)?;
+    let listener = LimitedListener::new(
+        UnixListener::from_std(listener)?,
+        MAX_CONNECTIONS,
+        IDLE_TIMEOUT,
+    );
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<UdsPeer>(),

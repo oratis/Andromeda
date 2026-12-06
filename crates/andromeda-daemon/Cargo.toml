@@ -35,7 +35,8 @@ serde_json.workspace = true
 # Condenses the kernel signing key's seed (startup step 5). Already locked.
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# `sync` and `time`: the listener's connection cap and idle timeout.
+tokio = { workspace = true, features = ["sync", "time"] }
 # Deployment configuration (`src/config.rs`); same version and features as
 # `andromeda-policy`, so this adds no lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }

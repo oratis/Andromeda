@@ -12,7 +12,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,48 +123,59 @@ impl std::fmt::Debug for Booted {
 /// Steps 1–6 and 9. A failure after `daemon.started` is written also
 /// writes `daemon.stopping{reason: "startup_failed"}`.
 ///
+/// `logs/startup-failure.json` is written only by a start that holds
+/// `kernel/.lock`: a refused account (root, another user) or a second
+/// instance never writes to the volume, so it can neither leave files the
+/// kernel account cannot replace nor overwrite a running daemon's record.
+///
 /// # Errors
 /// The first failing step.
 pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFailure> {
     let LoadedConfig { paths, config, .. } =
         config::load(config_path, env.config_owner, &env.layout)?;
-    let result = boot_with(&paths, config, env).await;
+    // Step 1 (rest): files are private unless created with explicit modes
+    // (T04 §4.2), and no core dumps, so keys and tokens never reach one.
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    no_core_dumps()?;
+    // Step 2.
+    let resolved = accounts::resolve(&config.accounts, env.accounts)?;
+    accounts::check_own_uid(env.uid, &resolved, &config.accounts.kernel)?;
+    // Step 3, first part: from here the volume is ours.
+    let lock = lock_volume(&paths)?;
+    let now = env.now;
+    let result = boot_locked(&paths, config, resolved, lock, now).await;
     if let Err(failure) = &result {
         record_failure(&paths, failure, Utc::now());
     }
     result
 }
 
-async fn boot_with(
+async fn boot_locked(
     paths: &Paths,
     config: DeploymentConfig,
-    env: BootEnv,
+    resolved: ResolvedAccounts,
+    lock: File,
+    now: DateTime<Utc>,
 ) -> Result<Booted, StartupFailure> {
-    // Step 1 (rest): no core dumps, so keys and tokens never reach one.
-    no_core_dumps()?;
-    // Step 2.
-    let resolved = accounts::resolve(&config.accounts, env.accounts)?;
-    accounts::check_own_uid(env.uid, &resolved, &config.accounts.kernel)?;
-    // Step 3.
-    let lock = lock_volume(paths)?;
     crate::check::state_volume(
         paths.home(),
         &paths.kernel_dir(),
         Some((&config.accounts.kernel, resolved.kernel)),
     )?;
     // Step 4.
-    let volume = volume::ensure_volume(paths, env.now).map_err(|e| volume_failure(&e))?;
+    let volume = volume::ensure_volume(paths, now).map_err(|e| volume_failure(&e))?;
     // Step 5.
-    let key = kernel_key(paths)?;
+    let fresh = matches!(volume, VolumeStatus::Initialized { .. });
+    let key = kernel_key(paths, fresh)?;
     // Step 6.
-    let storage = open_storage(paths, &config, env.now).await?;
+    let storage = open_storage(paths, &config, now).await?;
     let started = Started {
         paths,
         volume: &volume,
         key: &key,
         storage: &storage,
     };
-    write_started(&started, env.now).await?;
+    write_started(&started, now).await?;
     // Step 9.
     let rules = match load_rules(paths) {
         Ok(rules) => rules,
@@ -192,7 +203,7 @@ async fn boot_with(
         index: storage.index,
         recovered: storage.recovered,
         rules: Arc::new(rules),
-        started_at: env.now,
+        started_at: now,
         stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
         _lock: lock,
     })
@@ -211,7 +222,7 @@ fn record_failure(paths: &Paths, failure: &StartupFailure, at: DateTime<Utc>) {
         "fix": failure.fix,
     });
     let dir = paths.logs_dir();
-    if fs::create_dir_all(&dir).is_ok() {
+    if create_dir(&dir, LOGS_MODE).is_ok() {
         let _ = write_private(
             &dir.join("startup-failure.json"),
             body.to_string().as_bytes(),
@@ -243,10 +254,19 @@ fn no_core_dumps() -> Result<(), StartupFailure> {
     Ok(())
 }
 
+/// `logs/`: 0750 (00 §3.3; the image gives it the operators group).
+const LOGS_MODE: u32 = 0o750;
+
+/// The runtime directory holds the 0666 sockets: 0755.
+const RUNTIME_MODE: u32 = 0o755;
+
+/// Create a directory with exactly `mode` (the umask is 0077); an existing
+/// one is left as it is.
 fn create_dir(path: &Path, mode: u32) -> std::io::Result<()> {
     match fs::DirBuilder::new().mode(mode).create(path) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        other => other,
+        Err(e) => Err(e),
+        Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(mode)),
     }
 }
 
@@ -350,7 +370,13 @@ fn random_seed() -> [u8; 32] {
 
 /// Step 5: load the kernel's signing key, or generate it on first start.
 /// The file is 64 lowercase hex characters and a newline, mode 0600.
-fn kernel_key(paths: &Paths) -> Result<KernelKey, StartupFailure> {
+///
+/// It is generated only when the volume was just initialized or `keys/`
+/// does not exist at all (a factory reset or a state import, which never
+/// carry keys, F07 §4.4). A key missing from an existing `keys/` on a used
+/// volume is a loss, not a first start: the start is refused instead of
+/// silently invalidating every envelope.
+fn kernel_key(paths: &Paths, fresh: bool) -> Result<KernelKey, StartupFailure> {
     let dir = paths.keys_dir();
     let path = dir.join(SIGNING_KEY_FILE);
     let invalid = |message: String| {
@@ -362,6 +388,11 @@ fn kernel_key(paths: &Paths) -> Result<KernelKey, StartupFailure> {
         )
     };
     let io = |p: &Path, e: &std::io::Error| invalid(format!("cannot use {}: {e}", p.display()));
+    let keys_existed = match fs::symlink_metadata(&dir) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io(&dir, &e)),
+    };
     create_dir(&dir, 0o700).map_err(|e| io(&dir, &e))?;
     let (seed, generated) = match fs::read_to_string(&path) {
         Ok(text) => {
@@ -374,11 +405,18 @@ fn kernel_key(paths: &Paths) -> Result<KernelKey, StartupFailure> {
             })?;
             (seed, false)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && (fresh || !keys_existed) => {
             let seed = random_seed();
             let text = format!("{}\n", encode_hex(&seed));
             write_private(&path, text.as_bytes()).map_err(|e| io(&path, &e))?;
             (seed, true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(invalid(format!(
+                "{} is missing on a volume that is already in use; refusing to replace the \
+                 kernel's key, which would invalidate every envelope",
+                path.display()
+            )));
         }
         Err(e) => return Err(io(&path, &e)),
     };
@@ -512,11 +550,9 @@ async fn open_storage(
     );
     let usage = UsageStore::new(writer.clone(), &ledger_dir, ledger);
     let ledger_reserves_settled = usage.recover(now).await.map_err(|e| {
-        StartupFailure::new(
-            Step::Audit,
-            "audit_unwritable",
-            format!("cannot settle the reservations left by the last run: {e}"),
-            "free space on the state volume and start again",
+        storage_failure(
+            "the usage ledger (settling the last run's reservations)",
+            &e,
         )
     })?;
     if let Some(journal) =
@@ -721,6 +757,8 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "volume_schema": s.volume_schema,
         "started_at": s.started_at,
         "uptime_seconds": (now - s.started_at).num_seconds().max(0),
+        "build": null,
+        "image": null,
         "stopped": {"active": stopped, "since": null, "by": null},
         "safe_mode": null,
         "generation": null,
@@ -728,7 +766,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "posture": null,
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
-        "pending_steps": PENDING_STEPS,
+        "disk": null,
     }))
 }
 
@@ -804,7 +842,15 @@ impl Booted {
             let parent = path.parent().map(Path::to_owned);
             let listener = parent
                 .as_deref()
-                .map_or(Ok(()), fs::create_dir_all)
+                .map_or(Ok(()), |dir| {
+                    if dir.exists() {
+                        Ok(())
+                    } else {
+                        fs::create_dir_all(dir).and_then(|()| {
+                            fs::set_permissions(dir, fs::Permissions::from_mode(RUNTIME_MODE))
+                        })
+                    }
+                })
                 .map_err(|e| {
                     StartupFailure::new(
                         Step::Listeners,

@@ -258,10 +258,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     // No posture yet (step 7 is pending): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
-    assert_eq!(
-        health["pending_steps"],
-        serde_json::json!([7, 8, 10, 11, 13, 14])
-    );
+    // F06 §3.2 keys this build cannot fill yet are present as null.
+    for key in ["build", "image", "disk", "posture", "generation"] {
+        assert!(health[key].is_null(), "{key}");
+    }
     assert_eq!(health["audit"]["writable"], true);
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
     let (status, missing) = get(&socket, "/v2/sessions").await;
@@ -309,7 +309,8 @@ async fn a_second_instance_is_refused_while_the_first_runs() {
         "{}",
         failure.message
     );
-    assert_eq!(f.failure_file().unwrap()["code"], "instance_running");
+    // The running daemon's volume is not touched: no failure file.
+    assert!(f.failure_file().is_none());
     first.stop("test").await;
     // Released with the first instance.
     f.boot().await.unwrap().stop("test").await;
@@ -331,8 +332,9 @@ async fn only_the_kernel_account_may_start() {
         "wrong_account",
         78,
     );
-    // Nothing was created for a refused account.
-    assert!(!f.kernel().exists());
+    // Nothing was created for a refused account, not even the failure
+    // file: it would belong to the wrong user (#193 review).
+    assert!(!f.home().exists());
 }
 
 /// Steps 3–6: each refusal names its step and code, is written to
@@ -363,7 +365,13 @@ async fn a_bad_volume_is_refused_at_the_step_that_finds_it() {
     fs::write(&key_file, "not a key\n").unwrap();
     assert_failure(f.boot().await, 5, "signing_key_invalid", 65);
     assert_eq!(fs::read_to_string(&key_file).unwrap(), "not a key\n");
+    // A key missing from a used volume is a loss, not a first start.
+    fs::remove_file(&key_file).unwrap();
+    let missing = assert_failure(f.boot().await, 5, "signing_key_invalid", 65);
+    assert!(missing.message.contains("missing"), "{}", missing.message);
+    assert!(!key_file.exists());
     fs::write(&key_file, &seed).unwrap();
+    mode(&key_file, 0o600);
 
     // Step 6: an edited audit record breaks the chain (refuse by default).
     let audit_dir = f.kernel().join("audit");
@@ -441,4 +449,76 @@ async fn a_failure_after_daemon_started_is_audited() {
         Some("daemon.stopping")
     );
     assert_eq!(f.failure_file().unwrap()["code"], "socket_in_use");
+}
+
+/// Review minor (#193): a crash (no `daemon.stopping`, a torn audit tail,
+/// a reservation never settled) is recovered at the next start and the
+/// counts reach `daemon.started`; a broken ledger stops the start at step 6.
+#[tokio::test]
+async fn a_crash_is_recovered_and_a_broken_ledger_refused() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let ticket = kernel
+        .usage
+        .reserve(
+            andromeda_runtime::Reservation {
+                session: None,
+                grant: None,
+                principal: andromeda_core::Principal::Kernel,
+                source: andromeda_runtime::Source::Model,
+                origin: None,
+                provider: None,
+                model: None,
+                usage: andromeda_core::Usage {
+                    requests: 1,
+                    ..andromeda_core::Usage::default()
+                },
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    // The process dies: nothing settles the ticket or writes `daemon.stopping`.
+    std::mem::forget(ticket);
+    kernel.writer.flush().await.unwrap();
+    drop(kernel);
+    let audit_dir = f.kernel().join("audit");
+    let segment = fs::read_dir(&audit_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|x| x == "jsonl")
+                && p.file_name().is_some_and(|n| n != "anchors.jsonl")
+        })
+        .unwrap();
+    let mut torn = fs::read(&segment).unwrap();
+    torn.extend_from_slice(b"{\"v\":1,\"seq\":");
+    fs::write(&segment, torn).unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.recovered.audit_truncated_bytes > 0);
+    assert_eq!(kernel.recovered.ledger_reserves_settled, 1);
+    kernel.stop("test").await;
+    let started = f
+        .audit()
+        .into_iter()
+        .rev()
+        .find(|r| r["kind"] == "daemon.started")
+        .unwrap();
+    assert_eq!(started["data"]["recovered"]["ledger_reserves_settled"], 1);
+    assert_eq!(
+        f.kinds().iter().filter(|k| *k == "daemon.stopping").count(),
+        1
+    );
+
+    // An edited ledger record: the start stops at step 6.
+    let ledger = f.kernel().join("usage/ledger");
+    let day = fs::read_dir(&ledger)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .unwrap();
+    let text = fs::read_to_string(&day).unwrap();
+    fs::write(&day, text.replacen("\"requests\":1", "\"requests\":2", 1)).unwrap();
+    assert_failure(f.boot().await, 6, "storage_unreadable", 65);
 }

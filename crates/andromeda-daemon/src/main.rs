@@ -17,9 +17,10 @@ struct Args {
     /// v2 deployment configuration (T04 §4.2). Defaults to the platform path.
     ///
     /// Selects the v2 control plane: with `--check` only the checks run,
-    /// otherwise the v2 startup sequence (T04 §4.3). Without either flag the
-    /// v0.1 task API below starts as before.
-    #[arg(long)]
+    /// otherwise the v2 startup sequence (T04 §4.3). Also taken from
+    /// `ANDROMEDA_CONFIG` (00 §6). Without either the v0.1 task API below
+    /// starts as before.
+    #[arg(long, env = "ANDROMEDA_CONFIG")]
     config: Option<PathBuf>,
     /// Check the deployment configuration and the state volume, print the
     /// result and exit without starting any service.
