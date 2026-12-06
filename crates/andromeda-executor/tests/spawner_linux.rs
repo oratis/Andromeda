@@ -17,6 +17,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use andromeda_core::NetworkNeed;
@@ -2892,4 +2893,142 @@ fn apt_channel_detects_restores_and_withdraws() {
         show(1)
     );
     drop(helper);
+}
+
+/// The test's stand-in for andromedad's policy: a `HostsOnPorts` grant
+/// matches its hosts exactly (the proxy has checked the port).
+struct GrantedHosts;
+
+impl andromeda_executor::egress::EgressPolicy for GrantedHosts {
+    fn decide(
+        &self,
+        holder: &andromeda_executor::egress::Holder,
+        host: &str,
+        _: u16,
+    ) -> andromeda_executor::egress::Decision {
+        use andromeda_executor::egress::{Decision, EgressGrant};
+        match &holder.grant {
+            EgressGrant::HostsOnPorts { hosts, .. } if hosts.iter().any(|h| h == host) => {
+                Decision::Allow { literal: None }
+            }
+            _ => Decision::Deny {
+                rule: "not_granted".into(),
+            },
+        }
+    }
+
+    fn deny_address(&self, _: std::net::IpAddr, _: u16) -> Option<String> {
+        None
+    }
+}
+
+/// Serve the egress proxy on loopback from a thread of its own; returns
+/// the proxy URL with an `apt-` credential for the `os_packages` entry.
+fn debian_proxy() -> (
+    String,
+    Arc<andromeda_executor::egress::CredentialTable>,
+    SpawnId,
+) {
+    use andromeda_executor::egress::{
+        CredentialKind, CredentialTable, EgressGrant, EgressProxy, SystemResolver,
+    };
+    let table = Arc::new(CredentialTable::default());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listen = listener.local_addr().unwrap();
+    let proxy = Arc::new(EgressProxy::new(
+        Arc::clone(&table),
+        Arc::new(GrantedHosts),
+        Arc::new(SystemResolver),
+    ));
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let proxy = Arc::clone(&proxy);
+                tokio::spawn(async move {
+                    let _ = proxy.handle(socket, Vec::new(), ()).await;
+                });
+            }
+        });
+    });
+    let id = SpawnId::new();
+    let url = table
+        .issue(
+            CredentialKind::Apt,
+            id,
+            EgressGrant::HostsOnPorts {
+                hosts: vec!["deb.debian.org".into(), "security.debian.org".into()],
+                ports: vec![80, 443],
+            },
+            listen,
+        )
+        .0;
+    (url, table, id)
+}
+
+/// Debian's own archive, reached only through the egress proxy and the
+/// `os_packages` grant: `update`, `install jq`, `remove jq`. Needs a
+/// Debian system that can reach deb.debian.org; skips otherwise.
+#[test]
+fn apt_channel_installs_from_debian_through_the_proxy() {
+    use andromeda_executor::egress::CredentialKind;
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let debian = std::fs::read_to_string("/etc/os-release")
+        .is_ok_and(|t| t.lines().any(|l| l == "ID=debian"));
+    let reachable = std::net::ToSocketAddrs::to_socket_addrs("deb.debian.org:80")
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .is_some_and(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_ok()
+        });
+    if !debian || !reachable {
+        eprintln!("skipped: needs Debian with network access to deb.debian.org");
+        return;
+    }
+    if Path::new("/usr/bin/jq").exists() {
+        eprintln!("skipped: jq is already installed here");
+        return;
+    }
+    let helper = start_apt_helper(&accounts);
+    let (proxy, table, id) = debian_proxy();
+    let first = run_apt_plan(
+        &helper,
+        &accounts,
+        &json!([
+            {"operation": "update", "proxy": proxy},
+            {"operation": "install", "packages": ["jq"], "proxy": proxy},
+        ]),
+    );
+    let installed = Path::new("/usr/bin/jq").exists();
+    let second = run_apt_plan(
+        &helper,
+        &accounts,
+        &json!([{"operation": "remove", "packages": ["jq"]}]),
+    );
+    let stats = table.revoke(CredentialKind::Apt, id);
+    let runs = first["runs"].as_array().unwrap();
+    for run in runs.iter().chain(second["runs"].as_array().unwrap()) {
+        assert_eq!(run["end"]["outcome"], "succeeded", "{run:#}");
+        assert_eq!(run["end"]["integrity"], json!([]), "{run:#}");
+    }
+    assert_eq!(runs[1]["phases"][0], "download");
+    assert_eq!(
+        runs[1]["phases"].as_array().unwrap().last().unwrap(),
+        "install"
+    );
+    assert!(installed, "jq was not installed: {:#}", runs[1]);
+    assert!(!Path::new("/usr/bin/jq").exists(), "jq was not removed");
+    // Everything apt fetched went through the proxy, nothing was refused.
+    assert!(stats.connections > 0 && stats.bytes > 0, "{stats:?}");
+    assert_eq!(stats.denied, 0, "{stats:?}");
 }
