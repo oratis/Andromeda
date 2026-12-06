@@ -389,7 +389,20 @@ async fn ask(metering: &Metering, admitted: Admitted) -> Answer {
     let body = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        // The gateway's own part: a provider-shaped refusal carries the
+        // 00 shape as `andromeda` (T05 §4.9).
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        match value.get("andromeda").cloned() {
+            // The message lives once, in the family's `error.message`.
+            Some(mut ours) => {
+                if let Some(message) = value["error"]["message"].as_str() {
+                    let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+                    ours["message"] = Value::String(message.to_owned());
+                }
+                ours
+            }
+            None => value,
+        }
     };
     // The ledger's task runs on this runtime.
     for _ in 0..10 {
@@ -508,6 +521,14 @@ async fn a_used_up_budget_is_refused_with_its_scope() {
         assert_eq!(details["dimension"], dimension);
         assert_eq!(details["resets_at"], resets_at);
         assert_eq!(answer.retry_after.as_deref(), Some("30"), "{scope}");
+        if scope == "day" {
+            // F05 §3.5's wording.
+            assert_eq!(
+                answer.body["message"],
+                "daily requests budget exhausted (3 / 3); resets at 2027-01-01T00:00:00Z.\n\
+                 Operator: \"andromeda usage\" shows details; raising the budget needs confirmation in the console."
+            );
+        }
         assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
     }
     // Heartbeat requests also count in their origin's day.

@@ -344,7 +344,7 @@ impl Metering {
                 if refusal.code == "budget_exhausted" && refusal.reason != Some("unpriced_model") {
                     self.budget_exceeded(&admitted, &refusal);
                 }
-                let mut response = refusal_response(&refusal);
+                let mut response = refusal_response(&refusal, Some(admitted.provider.family));
                 if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
                     response
                         .headers_mut()
@@ -685,7 +685,8 @@ fn admit_model(admitted: &Admitted) -> Result<(), Refusal> {
             403,
             "forbidden",
             format!(
-                "model \"{model}\" is not allowed for provider \"{}\" by the current routes.",
+                "model \"{}\" is not allowed for provider \"{}\" by the current routes.",
+                clip(model),
                 provider.id
             ),
         )

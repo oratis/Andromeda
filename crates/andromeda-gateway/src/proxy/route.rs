@@ -173,6 +173,23 @@ fn check_canonical_query(query: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The family a path's prefix names, before anything else is checked: a
+/// refusal of the rest (method, route, query, an unknown `/compat/` id)
+/// then takes that family's error shape (#207 review). `/compat/` is
+/// `OpenAI`'s.
+#[must_use]
+pub fn family_of(path: &str) -> Option<Family> {
+    [
+        ("/anthropic/", Family::Anthropic),
+        ("/openai/", Family::Openai),
+        ("/gemini/", Family::Gemini),
+        ("/compat/", Family::Openai),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| path.starts_with(prefix))
+    .map(|(_, family)| family)
+}
+
 fn split_prefix<'a>(
     path: &'a str,
     providers: &CompiledProviders,
