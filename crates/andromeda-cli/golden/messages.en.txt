@@ -166,6 +166,7 @@
 [Approvals::Facts] kind change · risk L2
 [Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z)
 [Approvals::Tainted] TAINTED: this session read untrusted content (sources not reported)
+[Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z) (and 3 more, not listed)
 [Approvals::Untrusted] The harness says (untrusted): git push origin main
 [Approvals::OperationsTitle] Files the change touches:
 [Approvals::ActionsTitle] Actions the kernel resolved:

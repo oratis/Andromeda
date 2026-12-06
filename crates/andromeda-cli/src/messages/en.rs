@@ -737,12 +737,15 @@ fn approvals(message: &ApprovalsMsg) -> String {
             }
             text
         }
-        ApprovalsMsg::Tainted { sources } => {
+        ApprovalsMsg::Tainted { sources, dropped } => {
             let mut text = "TAINTED: this session read untrusted content".to_owned();
-            if sources.is_empty() {
+            if sources.is_empty() && *dropped == 0 {
                 text.push_str(" (sources not reported)");
-            } else {
+            } else if !sources.is_empty() {
                 let _ = write!(text, " — {}", sources.join("; "));
+            }
+            if *dropped > 0 {
+                let _ = write!(text, " (and {dropped} more, not listed)");
             }
             text
         }

@@ -166,6 +166,7 @@
 [Approvals::Facts] 种类 change · 风险 L2
 [Approvals::Tainted] 污点：该会话读入过不可信内容 —— web https://example.com/post (15:01:12Z)
 [Approvals::Tainted] 污点：该会话读入过不可信内容（来源未报告）
+[Approvals::Tainted] 污点：该会话读入过不可信内容 —— web https://example.com/post (15:01:12Z)（另有 3 个来源未列出）
 [Approvals::Untrusted] harness 自述（不可信）  git push origin main
 [Approvals::OperationsTitle] 变更涉及的文件：
 [Approvals::ActionsTitle] 内核解析出的动作：

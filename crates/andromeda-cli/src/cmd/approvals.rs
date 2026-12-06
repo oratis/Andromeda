@@ -431,9 +431,11 @@ fn action_lines(index: usize, action: &Value) -> Vec<String> {
             words.extend(action["args"].as_array().into_iter().flatten().map(word));
             let mut lines = vec![
                 format!("  {index}  {kind:<9} {}", words.join(" ")),
+                // Quoted when unusual, so a value with spaces cannot pass
+                // for more fields (#280 review).
                 format!(
                     "{pad}cwd {} · network {}",
-                    text(&action["cwd"]),
+                    word(&action["cwd"]),
                     text(&action["network"])
                 ),
                 format!("{pad}env {}", text(&action["env"]["mode"])),
@@ -441,13 +443,7 @@ fn action_lines(index: usize, action: &Value) -> Vec<String> {
             match &action["env"]["vars"] {
                 Value::Object(vars) => {
                     for (name, value) in vars {
-                        lines.push(format!(
-                            "{pad}  {}={}",
-                            sanitize_line(name),
-                            value
-                                .as_str()
-                                .map_or_else(|| sanitize_line(&value.to_string()), sanitize_line)
-                        ));
+                        lines.push(format!("{pad}  {}={}", sanitize_line(name), word(value)));
                     }
                 }
                 Value::Null => {}
@@ -457,7 +453,7 @@ fn action_lines(index: usize, action: &Value) -> Vec<String> {
                 lines.push(format!("{pad}  {env_rest}"));
             }
             for root in action["write_roots"].as_array().into_iter().flatten() {
-                lines.push(format!("{pad}write {}", text(root)));
+                lines.push(format!("{pad}write {}", word(root)));
             }
             let limits: Vec<String> = action["limits"]
                 .as_object()
@@ -544,21 +540,9 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
     let render = |message: ApprovalsMsg| output.render(&Msg::Approvals(message));
     let details = &item["details"];
     let mut lines = Vec::new();
-    if item["kind"] == "change" {
-        lines.push(render(ApprovalsMsg::OperationsTitle));
-        for operation in details["operations"].as_array().into_iter().flatten() {
-            lines.push(format!(
-                "  {:<7} {}:{}{}",
-                text(&operation["op"]).unwrap_or_default(),
-                text(&operation["domain"]).unwrap_or_default(),
-                text(&operation["path"]).unwrap_or_default(),
-                operation["size"]
-                    .as_u64()
-                    .map(|size| format!(" ({size} B)"))
-                    .unwrap_or_default()
-            ));
-        }
-    } else {
+    // What is shown follows what the digest covers (`digest_kind`), as
+    // `checked` does, not the item's `kind`.
+    if item["digest_kind"] == "call_subject" {
         let subject = &item["subject"];
         lines.push(render(ApprovalsMsg::Tool {
             name: text(&subject["tool"]).unwrap_or_else(|| "?".to_owned()),
@@ -578,7 +562,12 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
             .flatten()
             .map(|grant| sanitize_line(&canonical_json::to_string(grant)))
             .collect();
-        if !grants.is_empty() {
+        // Only where a session scope is offered: a tainted session gets
+        // none (#280 review).
+        let session_offered = item["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "session"));
+        if !grants.is_empty() && session_offered {
             lines.push(render(ApprovalsMsg::SessionGrants { grants }));
         }
         if details["confirms_session_grants"] == true {
@@ -597,11 +586,25 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
         ) {
             lines.push(render(ApprovalsMsg::Binds { text: other }));
         }
+    } else {
+        lines.push(render(ApprovalsMsg::OperationsTitle));
+        for operation in details["operations"].as_array().into_iter().flatten() {
+            lines.push(format!(
+                "  {:<7} {}:{}{}",
+                text(&operation["op"]).unwrap_or_default(),
+                text(&operation["domain"]).unwrap_or_default(),
+                text(&operation["path"]).unwrap_or_default(),
+                operation["size"]
+                    .as_u64()
+                    .map(|size| format!(" ({size} B)"))
+                    .unwrap_or_default()
+            ));
+        }
     }
     lines.push(render(ApprovalsMsg::Untrusted {
         text: text(&item["summary"]).unwrap_or_default(),
     }));
-    if item["kind"] == "change"
+    if item["digest_kind"] != "call_subject"
         && let Some(rationale) = text(&details["rationale"])
     {
         lines.push(render(ApprovalsMsg::Untrusted { text: rationale }));
@@ -635,6 +638,12 @@ fn reasons_of(item: &Value) -> Vec<String> {
     )
 }
 
+/// Whether the item is tainted: the checked subject's flag (the digest
+/// binds it), or the item's.
+fn tainted(item: &Value) -> bool {
+    item["subject"]["tainted"] == true || item["tainted"] == true
+}
+
 /// The item as `show` prints it (F04 §3.2's order: the taint and what it
 /// would do first).
 fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
@@ -657,9 +666,10 @@ fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
         }),
     ];
     // The checked subject's taint, as the digest binds it (#280 review).
-    if item["subject"]["tainted"] == true || item["tainted"] == true {
+    if tainted(item) {
         lines.push(render(ApprovalsMsg::Tainted {
             sources: taint_sources(details),
+            dropped: details["taint_dropped"].as_u64().unwrap_or(0),
         }));
     }
     lines.extend(body_lines(output, item));
@@ -876,7 +886,7 @@ fn approve(context: &Context, args: &ApproveArgs) -> Result<(), CliError> {
     }
     if !unattended {
         present(output, &item);
-        let tainted = item["tainted"] == true;
+        let tainted = tainted(&item);
         let yes = super::control::code_confirmed(output, |code| {
             Msg::Approvals(ApprovalsMsg::CodePrompt { code, tainted })
         })?;

@@ -315,6 +315,8 @@ pub(crate) enum ApprovalsMsg {
     },
     Tainted {
         sources: Vec<String>,
+        /// Sources past T03's cap that are not listed (`taint_dropped`).
+        dropped: u64,
     },
     /// The tool the call is for.
     Tool {
@@ -1494,8 +1496,16 @@ mod tests {
                 },
                 ApprovalsMsg::Tainted {
                     sources: vec!["web https://example.com/post (15:01:12Z)".into()],
+                    dropped: 0,
                 },
-                ApprovalsMsg::Tainted { sources: vec![] },
+                ApprovalsMsg::Tainted {
+                    sources: vec![],
+                    dropped: 0,
+                },
+                ApprovalsMsg::Tainted {
+                    sources: vec!["web https://example.com/post (15:01:12Z)".into()],
+                    dropped: 3,
+                },
                 ApprovalsMsg::Untrusted {
                     text: "git push origin main".into(),
                 },
