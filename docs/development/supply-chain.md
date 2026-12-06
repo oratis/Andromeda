@@ -38,6 +38,7 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 | Rust crate | `Cargo.lock` | A | 锁文件 | Dependabot 每周；Renovate 装上后由它的 cargo manager 接手（每周一组，不自动合并） | 变更都经过 `cargo audit` 与 `cargo deny`（见下） |
 | GitHub Actions | `.github/workflows/*` | A | 第三方按 SHA、一方按主版本 | Dependabot 每周 | 已固定 |
 | CI 工具（cargo-audit、cargo-deny；以后的 syft、cosign、oras） | workflow 里的版本字符串 | A | 精确版本 | Renovate 的 regex manager（装上后） | 已固定 |
+| 镜像构建工具（cargo-auditable；T12-6 起还有 cargo-about） | `images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本，`--locked` 用工具自带的 lock | Renovate 的同一个 regex manager（装上后，#185） | 已固定 |
 | runner 上的 qemu、ovmf、systemd-repart | VM 任务的 `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据 | M3 随 `images.yml` 的 `vm` 任务实现 |
 | 发布物 | ghcr、GitHub Releases | D | 签名 | T17 §4.10 | **待定**：签名方式是未决问题 Q9 |
 
@@ -79,7 +80,7 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 
 - **`ci.yml`**：`supply-chain` 作业以咨询模式运行（不加 `--fail-on`，有发现也退出 0），而且没有叠加 `continue-on-error`。咨询模式下退出 2 只表示检查本身坏了，例如用法错误、一个引用都没扫到、没有可用的 registry 客户端，这种情况应当变红。
 - **夜间**：`ci.yml` 03:30 UTC 的调度只跑 `supply-chain` 与 `audit` 两个作业（`guards`、`rust` 带 `if: github.event_name != 'schedule'`），所以“快要过期”的提醒不必等下一个 PR 出现。
-- **需要门禁的调用方**显式加 `--fail-on unresolvable`，例如 `release.yml` 的预检（T17 §4.8.5）和下面手册的第 4 步。
+- **需要门禁的调用方**显式加 `--fail-on unresolvable`，例如计划中的 `release.yml` 的预检（T17 §4.8.5，这个 workflow 还没有）和下面手册的第 4 步。
 
 ## Pin 失效时的处理
 
