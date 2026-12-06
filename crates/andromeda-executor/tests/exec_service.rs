@@ -156,6 +156,7 @@ fn applied(request: &SpawnRequest) -> Applied {
         cgroup: true,
         hidden_ok: true,
         caps: Vec::new(),
+        mount_ns: None,
     }
 }
 
@@ -2887,6 +2888,7 @@ mod apt {
                     .map(str::to_owned)
                     .to_vec()
             },
+            mount_ns: None,
         })
     }
 
@@ -3025,6 +3027,7 @@ mod apt {
             report: PackageManagerReport {
                 mode,
                 available,
+                anchors: andromeda_executor::proto::AnchorMode::Detection,
                 withdrawn: None,
             },
             weak,

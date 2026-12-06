@@ -15,8 +15,8 @@ use tokio::sync::{mpsc, watch};
 use super::codec::{read_frame, write_frame};
 use super::server::{HelperState, Received, receive, reply};
 use crate::proto::{
-    AptDone, AptOutcome, AptPhaseStarted, AptRequest, ChannelWithdrawn, ClientMessage, Direction,
-    ErrorCode, ExitUsage, Frame, HelperCapabilities, HelperMessage, PackageManagerMode,
+    AnchorMode, AptDone, AptOutcome, AptPhaseStarted, AptRequest, ChannelWithdrawn, ClientMessage,
+    Direction, ErrorCode, ExitUsage, Frame, HelperCapabilities, HelperMessage, PackageManagerMode,
     PackageManagerReport, SelftestResult, ShapeError, Signal,
 };
 
@@ -54,6 +54,9 @@ pub(super) enum FromWorker {
     Done(Box<AptDone>),
     Selfcheck {
         result: Result<SelftestResult, String>,
+        /// The anchors' protection, once decided (T06-18).
+        #[serde(default)]
+        anchors: AnchorMode,
     },
     /// No more runs until an operator clears the withdrawal.
     Withdrawn {
@@ -185,6 +188,8 @@ struct Status {
     ready: bool,
     withdrawn: Option<(ChannelWithdrawn, String)>,
     selftest: Option<SelftestResult>,
+    /// As the worker last reported it.
+    anchors: AnchorMode,
 }
 
 /// The channel as the helper holds it.
@@ -265,6 +270,7 @@ impl Channel {
                 && status.ready
                 && status.withdrawn.is_none()
                 && status.selftest.as_ref().is_some_and(|s| s.ok),
+            anchors: status.anchors,
             withdrawn: status.withdrawn.as_ref().map(|w| w.0),
         }
     }
@@ -289,7 +295,10 @@ pub(super) async fn selftest(state: &HelperState, caps: &mut HelperCapabilities)
             let answer = tokio::time::timeout(SELFCHECK_TIMEOUT, async {
                 loop {
                     match link.next().await {
-                        Event::Message(FromWorker::Selfcheck { result }) => break Some(result),
+                        Event::Message(FromWorker::Selfcheck { result, anchors }) => {
+                            channel.status().anchors = anchors;
+                            break Some(result);
+                        }
                         Event::Closed => break None,
                         _ => {}
                     }

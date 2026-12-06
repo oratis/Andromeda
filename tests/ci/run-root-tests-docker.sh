@@ -13,11 +13,23 @@ image="rust:1.100.1-trixie@sha256:b374c4920d0fe1b53f8f6159590c7c9cdfa1ed7e0c1528
 summary=$(mktemp)
 trap 'rm -f "$summary"' EXIT
 status=0
-docker run --rm \
+# T06-18: with ANDROMEDA_DOCKER_SYS_ADMIN=1 the container gets
+# CAP_SYS_ADMIN and no AppArmor profile (Docker's own denies mount), so the
+# apt channel's anchors are read-only in a mount namespace; without it,
+# the way most users run the image, they stay detection only. The tests
+# assert which.
+extra=()
+anchors=detection
+if [[ ${ANDROMEDA_DOCKER_SYS_ADMIN:-0} == 1 ]]; then
+  extra=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined)
+  anchors=read_only
+fi
+docker run --rm "${extra[@]}" \
   -v "$PWD":/src -w /src \
   -v "$summary":/summary \
   -e CARGO_PROFILE_DEV_DEBUG=0 \
   -e CARGO_TERM_COLOR=always \
+  -e ANDROMEDA_TEST_ANCHORS="$anchors" \
   "$image" bash -euo pipefail -c '
     for account in andromeda-test-kernel andromeda-test-harness andromeda-test-tool; do
       useradd --system --no-create-home --shell /usr/sbin/nologin "$account"

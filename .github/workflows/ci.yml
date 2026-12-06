@@ -82,6 +82,22 @@ jobs:
       - name: Run root-only executor tests in a default Docker container
         run: tests/ci/run-root-tests-docker.sh
 
+  executor-docker-namespace:
+    # T06-18: the same tests in a container that grants CAP_SYS_ADMIN (and
+    # no AppArmor profile, whose Docker default denies mount): the apt
+    # channel's anchors are read-only in a mount and PID namespace there.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run root-only executor tests with CAP_SYS_ADMIN
+        env:
+          ANDROMEDA_DOCKER_SYS_ADMIN: "1"
+        run: tests/ci/run-root-tests-docker.sh
+
   supply-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

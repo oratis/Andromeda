@@ -94,16 +94,35 @@ pub const APT_WORKER_RAISED: CapabilitySet = CapabilitySet::CHOWN
     .union(CapabilitySet::DAC_OVERRIDE)
     .union(CapabilitySet::FOWNER);
 
+/// What the worker also keeps when the environment grants it (T06-18 D1
+/// (a)): `SYS_ADMIN`, in its permitted and bounding sets only, never
+/// effective. The root-mode launcher it starts holds it effective just for
+/// the mount namespace's setup; the narrowing to the five removes it there.
+pub const APT_WORKER_NAMESPACE: CapabilitySet = CapabilitySet::SYS_ADMIN;
+
 /// The worker's narrowing, before anything else it does: the bounding set
 /// to [`APT_WORKER`] (`SETPCAP` is kept, so it goes last only in the
-/// launcher), permitted to [`APT_WORKER`], effective and inheritable empty,
-/// ambient cleared.
+/// launcher) and, when held, [`APT_WORKER_NAMESPACE`]; permitted the same,
+/// effective and inheritable empty, ambient cleared. Returns whether
+/// `SYS_ADMIN` was held and kept.
 ///
 /// # Errors
 /// Any failing `prctl` or `capset`; the worker then exits.
-pub fn narrow_apt_worker() -> io::Result<()> {
+pub fn narrow_apt_worker() -> io::Result<bool> {
+    let held = capabilities(None)?;
+    if !held.permitted.contains(APT_WORKER) {
+        return Err(io::Error::other(
+            "the apt worker started without the package-manager capabilities",
+        ));
+    }
+    let namespace = held.permitted.contains(APT_WORKER_NAMESPACE);
+    let keep = if namespace {
+        APT_WORKER | APT_WORKER_NAMESPACE
+    } else {
+        APT_WORKER
+    };
     for (_, cap) in CapabilitySet::all().iter_names() {
-        if APT_WORKER.contains(cap) {
+        if keep.contains(cap) {
             continue;
         }
         if capability_is_in_bounding_set(cap)? {
@@ -111,25 +130,42 @@ pub fn narrow_apt_worker() -> io::Result<()> {
         }
     }
     rustix::thread::clear_ambient_capability_set()?;
-    let held = capabilities(None)?;
-    if !held.permitted.contains(APT_WORKER) {
-        return Err(io::Error::other(
-            "the apt worker started without the package-manager capabilities",
-        ));
-    }
-    set_effective(CapabilitySet::empty())
+    set_effective(CapabilitySet::empty())?;
+    Ok(namespace)
 }
 
-/// Set the effective set (within [`APT_WORKER`]) of this thread.
+/// The worker drops `SYS_ADMIN` for good: the anchors stay detection only
+/// (no namespace was possible), so nothing it starts may hold it.
+///
+/// # Errors
+/// `prctl` or `capset` failed.
+pub fn drop_namespace() -> io::Result<()> {
+    if capability_is_in_bounding_set(APT_WORKER_NAMESPACE)? {
+        remove_capability_from_bounding_set(APT_WORKER_NAMESPACE)?;
+    }
+    set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: APT_WORKER,
+            inheritable: CapabilitySet::empty(),
+        },
+    )?;
+    Ok(())
+}
+
+/// Set the effective set (within [`APT_WORKER`]) of this thread; the
+/// permitted set keeps what the worker kept.
 ///
 /// # Errors
 /// `capset` failed.
 pub fn set_effective(effective: CapabilitySet) -> io::Result<()> {
+    let kept = capabilities(None)?.permitted & APT_WORKER_NAMESPACE;
     set_capabilities(
         None,
         CapabilitySets {
             effective: effective & APT_WORKER,
-            permitted: APT_WORKER,
+            permitted: APT_WORKER | kept,
             inheritable: CapabilitySet::empty(),
         },
     )?;

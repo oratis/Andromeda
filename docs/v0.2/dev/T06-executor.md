@@ -369,8 +369,8 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 常驻 | `CAP_SETUID`、`CAP_SETGID` | 启动器以 root 被 exec 后从 bounding 集继承，用于切换身份 |
 | 常驻 | `CAP_KILL` | 向 `lisa`、`agent` 的进程发信号 |
 | 仅启动期 | `CAP_CHOWN`（socket 与自检目录的属主）、`CAP_NET_ADMIN`（装载出网规则）、`CAP_DAC_OVERRIDE`（cgroupfs 属主不是 0 时建子树；第 8 步把 socket 改名进 kernel 账户拥有的目录） | `CHOWN`、`DAC_OVERRIDE` 第 7 步移出 bounding 与 inheritable，第 8 步之后移出 effective 与 permitted；其余第 7 步即从全部集合移除 |
-| apt 工作进程（§4.4.3，仅 `allow_root_package_manager` 不为 `false` 时存在） | `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`、`CAP_SETPCAP`：在工作进程的 permitted 与 bounding 集里，effective 只在快照、复核与恢复时提升 | 助手在第 7 步之前派生的独立进程，主助手自己不持有；它启动的 apt 子进程只剩前五个，`SETPCAP` 在设置 securebits 之后、exec 之前丢掉 |
-| 永不 | 其余全部：`CAP_SYS_ADMIN`（T06-18 落地后只有 apt 工作进程例外，见 §9 第 1 条）、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_DAC_READ_SEARCH`、`CAP_MKNOD`、`CAP_BPF` 等，以及主助手的 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`（只有 apt 工作进程持有）；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
+| apt 工作进程（§4.4.3，仅 `allow_root_package_manager` 不为 `false` 时存在） | `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`、`CAP_SETPCAP`：在工作进程的 permitted 与 bounding 集里，effective 只在快照、复核与恢复时提升。环境授予 `CAP_SYS_ADMIN` 时也保留它（permitted 与 bounding，从不 effective；T06-18，§4.4.3“挂载与 PID 命名空间”），模式定为 `detection` 时即丢掉 | 助手在第 7 步之前派生的独立进程，主助手自己不持有；它启动的 apt 子进程只剩前五个，`SETPCAP` 在设置 securebits 之后、exec 之前丢掉，`SYS_ADMIN` 只在 root 模式启动器建命名空间时有效，收窄时一并移除 |
+| 永不 | 其余全部：`CAP_SYS_ADMIN`（只有 apt 工作进程例外，见上一行与 §9 第 1 条）、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_DAC_READ_SEARCH`、`CAP_MKNOD`、`CAP_BPF` 等，以及主助手的 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`（只有 apt 工作进程持有）；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
 
 bounding 集收窄后，助手 exec 启动器时 root 获得的 permitted 也只剩常驻集。启动器切到非 0 UID 时内核清空其 permitted、effective、ambient，目标程序没有任何能力（启动器第 3 步复核）。助手本身不加 seccomp，评估与理由见 §4.4.4（T06-19）。
 
@@ -382,13 +382,32 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 > 关闭或不可用时，`packages.toml` 的 `[[apt]]` 由 `andromeda-init`（容器）或镜像内的一次性 systemd 单元（VM）在**下次启动时**应用；npm、pip、cargo 始终走 `package-install` 档位，以 `agent` 身份装到 `${agent_home}`。
 > 本节取代 2026-12-03 架构师决定里的“备选”方案，差异见本节末。
 
-**为什么不是“Landlock 禁写这些文件”。** Landlock 只能授予，不能在已授予的树里拒绝单个文件，而创建、删除、改名只看父目录的权限：dpkg 要在 `/etc`、`/usr/bin` 里建文件，这些目录就必须有目录级写权，其下的每个名字随之可写。Docker 实测（内核 6.8，ABI 4）：`/etc` 按子项展开、扣除 `passwd`、`apt`、`ld.so.*` 等之后，`apt-get install jq` 在 libc-bin 的触发器里失败（`ldconfig` 写 `/etc/ld.so.cache~` 再改名，`EACCES`），dpkg 留下半配置的 libc-bin；给 `/etc` 目录级写权后安装成功。所以原方案里 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers*`、`/etc/apt/*`、`/usr/bin/andromeda*` 的“禁写”改为**检测加恢复**（下文“完整性检查”）；真正的阻止要等 T06-18 的挂载命名空间（只读绑定，M5）。
+**为什么不是“Landlock 禁写这些文件”。** Landlock 只能授予，不能在已授予的树里拒绝单个文件，而创建、删除、改名只看父目录的权限：dpkg 要在 `/etc`、`/usr/bin` 里建文件，这些目录就必须有目录级写权，其下的每个名字随之可写。Docker 实测（内核 6.8，ABI 4）：`/etc` 按子项展开、扣除 `passwd`、`apt`、`ld.so.*` 等之后，`apt-get install jq` 在 libc-bin 的触发器里失败（`ldconfig` 写 `/etc/ld.so.cache~` 再改名，`EACCES`），dpkg 留下半配置的 libc-bin；给 `/etc` 目录级写权后安装成功。所以原方案里 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers*`、`/etc/apt/*`、`/usr/bin/andromeda*` 的“禁写”改为**检测加恢复**（下文“完整性检查”）。环境授予 `CAP_SYS_ADMIN` 时，T06-18 的挂载命名空间（只读绑定）在此之上阻止，见下一段。
+
+**挂载与 PID 命名空间（T06-18，D1 (a)、D2 (b)，仓库所有者 2026-12-06：“全部按照推荐进行”）。** 环境授予 `CAP_SYS_ADMIN` 时（VM 单元；容器默认不授予，见下），锚点从“检测加恢复”变成“阻止，再检测”：
+
+- **谁持有 `CAP_SYS_ADMIN`**：只有 apt 工作进程，放在它的 permitted 与 bounding 集里，从不 effective（[`spawner/caps.rs`](../../../crates/andromeda-executor/src/spawner/caps.rs) 的 `APT_WORKER_NAMESPACE`）。它为每个阶段 exec 的 root 模式启动器以 root 语义拿到它，只用来建命名空间；随后的收窄把它连同 `CAP_SETPCAP` 从全部集合移除，“四个能力集恰为这五个”的复核照旧，apt-get 与维护脚本拿不到。主助手第 7 步照旧丢掉它。
+- **模式只定一次**：工作进程第一次自检通过时，若持有 `CAP_SYS_ADMIN`，再在命名空间里跑一遍同样的自检，外加三项：`pm_ns_read_only`（TMPDIR 里一个只读绑定的探针，写入是 `EROFS`、改名覆盖是 `EBUSY`，之后从宿主一侧读回不变）、`pm_ns_pid`（`/proc/self` 是本 PID 命名空间里的号，父进程是 1）、`pm_ns_run`（`/run` 是 tmpfs，助手 socket 与 `/run/systemd/system` 都不在）；全部通过才是 `anchors = "read_only"`。否则（没有授予，或 Docker 的 AppArmor、seccomp 拦下 `mount`）为 `"detection"`，工作进程随即把 `CAP_SYS_ADMIN` 从 bounding 与 permitted 丢掉。之后每个阶段都按这个模式：`read_only` 下启动器建不好命名空间就以 125 失败，助手一生里不会悄悄降级。
+- **步骤**（[`launcher/apt_ns.rs`](../../../crates/andromeda-executor/src/launcher/apt_ns.rs)，在加入 cgroup 与 OOM 调整之后、收窄与 Landlock 之前，因为 Landlock 一旦施加就不许再改挂载拓扑）：
+  1. `unshare(CLONE_NEWNS | CLONE_NEWPID)`；`/` 递归设为 slave：这里的挂载不传回宿主，宿主的卸载仍传进来，运行不会钉住宿主的挂载。
+  2. 每个存在的锚点绑定到自身，再重新挂载为 `ro,nosuid,nodev`（其下若有挂载点也一样）。锚点表编译在代码里，不从规格来（`package::READ_ONLY_ANCHORS`）：`/etc/sudoers`、`/etc/sudoers.d`、`/etc/apt`、`/etc/ld.so.preload`、`/etc/andromeda`、`/etc/pam.d`、`/usr/lib/andromeda`、`/usr/sbin/policy-rc.d`（工作进程在启动器之前放好），以及每个 `/usr/bin/andromeda*`。锚点是符号链接则运行停止。命名空间里此时只有启动器自己，绑定与重新挂载之间可写的那一刻没有别的进程。写入为 `EROFS`；改名或删除到绑定的文件上为 `EBUSY`（它是挂载点）；从绑定里往外建硬链接为 `EXDEV`。
+  3. `/run` 换成空的 tmpfs（`nosuid,nodev,noexec,mode=0755`），运行的 TMPDIR（在 `/run` 下）先 `open_tree` 克隆，再 `move_mount` 回原路径。这挡住了 `andromedad.sock`、助手 socket、`/run/systemd/private` 与 D-Bus 系统 socket；维护脚本看到 `[ -d /run/systemd/system ]` 为假，跳过 `systemctl`，与容器或 chroot 里构建时一样（威胁 1 原先的代价）。代价：脚本写在 `/run` 下的文件（例如 reboot-required 标记）随命名空间消失。
+  4. 命名空间的 pid 1 是本二进制新起的 `run --apt-init <id>`（启动器经 socket pair 把规格交给它，它的状态行由启动器转写进状态 FIFO）。它先挂上本 PID 命名空间自己的 `/proc`，再从 `/proc/self/mountinfo` 核对：每个锚点（与自检的探针）是 `ro,nosuid,nodev` 的挂载点、其下没有可写的挂载、`/run` 是 tmpfs、TMPDIR 挂回且可写、`/proc` 是 procfs；不符即以 125 失败，apt 的代码一行都没跑。然后照旧收窄、`no_new_privs`、Landlock、seccomp、报告 `applied`（多一个 `mount_ns: {"anchors":"read_only","run":"tmpfs","pid_ns":true}`，工作进程要求它与模式相符，否则视为启动器做了别的事），以 pid 2 启动 apt-get。
+  5. pid 1 不持有能力（apt-get 起来之后它把三个集合清空；`no_new_privs` 下子进程 exec 时的能力受父进程 permitted 限制，所以不能更早），只做 `wait`：随时回收维护脚本留下的孤儿，等到 apt-get 退出，把它的等待状态交给启动器，然后退出。pid 1 退出时内核杀掉命名空间里剩下的进程并等它们清空，所以维护脚本的子进程活不过这次运行。
+  6. 启动器在 pid 1 起来之后丢掉全部能力，只当等待者：工作进程发给运行进程组或 cgroup 的信号也到它，它注册了 TERM、INT、HUP 的处理而不退出；等 pid 1 结束后以 apt-get 的方式退出（同样的退出码，或被同样的信号杀死），工作进程看到的与没有命名空间时一样。
+
+  与 §9 第 1 条的设想不同的一处：pid 1 不转发信号。apt-get 不是 pid 1，工作进程的 TERM 按进程组或 cgroup 发出，直接到达 apt-get；pid 1 没有处理函数的信号被内核丢弃，它照常等待。设想里“KILL 其余进程并等待清空”由 pid 1 的退出完成（内核的做法，见上）。整个实现不用 `unsafe`（工作区禁止）：进程经 `Command` 启动，挂载经 `rustix`。
+- **仍只检测加恢复的**：账户文件（`adduser` 写 `passwd+` 再改名进来，绑定会让它 `EBUSY`，每个建系统用户的包都会坏）；`/etc/ld.so.cache`（`ldconfig` 改名进来，必须可写）与 `/etc/ld.so.conf*`（只审计）；不存在的锚点（绑定需要已存在的挂载点，而在命名空间里新建文件会建到宿主上）：其中 `/etc/ld.so.preload` 的使用者 ld.so 总在，T12 应该随镜像带一个空的、root 所有 0644 的 `/etc/ld.so.preload`，检查随之从“不存在”变成“不变且为空”（T12 的后续）；可写目录里的新名字（例如 `/usr/bin/andromeda-x`）；状态卷的属主与权限。
+- **新前提：硬链接**。绑定保护的是路径，不是 inode：锚点里的普通文件若另有名字（链接数大于 1），那个名字就是绑定管不到的可写别名。`read_only` 下工作进程每次运行前检查（`hard_linked_anchor`），有则拒绝运行（`integrity`，在任何写入之前）。
+- **会坏的包**：正是今天完整性检查会抓到的那一类，现在更早失败：写锚点的维护脚本，例如安装或升级 `libpam-systemd` 一类 PAM 模块时的 `pam-auth-update`、添加 apt 源或密钥的厂商包、改 sudoers 的脚本。它们在 dpkg 里遇到 `EROFS`，运行以 `failed` 结束，dpkg 留在半配置状态，由人用 `remove` 收尾，与现在一样。什么都没改，所以不撤回通道；运行后的完整性检查照跑（它仍是账户文件与新名字的检测层，也是命名空间的自检）。D4 设想的结果字段 `read_only_anchor: [路径]`（从 dpkg 的输出里尽力找出被拦的锚点）尚未实现，现在只能从运行的输出里看到 `Read-only file system`。
+- **报告**：助手的 `root_package_manager` 多 `anchors: "read_only" | "detection"`（自检决定之前为 `detection`），经 `attest::HandshakeFacts.root_package_manager` 交给 T07：`package_channel_detection_only` 只在 `anchors = "detection"` 时报（D3 (a)）。
+- **容器**：Docker 默认不授予 `CAP_SYS_ADMIN`，默认的 AppArmor 配置也拒绝 `mount`，所以容器里是 `detection`；不推荐为此 `--cap-add SYS_ADMIN`（它同时放开 Docker seccomp 的一大片，并且通常要 `apparmor=unconfined`）。CI 另有 `executor-docker-namespace` 作业用 `--cap-add SYS_ADMIN --security-opt apparmor=unconfined` 跑同一套测试，断言为 `read_only`。
 
 **门控与能力报告。**
 
 - `false`：助手不派生 apt 工作进程，报告 `root_package_manager = {"mode":"off","available":false}`。
 - `"auto"`：`andromedad` 按姿态把关（`personal` 拒绝）；部署配置 `[posture] force_kind = "personal"` 时助手自己也不提供通道。
-- `true`：不看姿态。T06-18 之前，个人姿态下开启会让 T07 记降级原因 `package_channel_detection_only`（这些文件只有检测，没有阻止）。
+- `true`：不看姿态。锚点只有检测（`anchors = "detection"`，没有 T06-18 的挂载命名空间）时，个人姿态下开启会让 T07 记降级原因 `package_channel_detection_only`（这些文件只有检测，没有阻止）。
 - 报告 `root_package_manager = {"mode":"off"|"auto"|"on","available":…}`。`available` 只在以下全部成立时为真（失败关闭）：工作进程在运行；Landlock ABI ≥ 4 能完全施加；seccomp 可用；`/usr/bin/apt-get` 与 `/usr/bin/dpkg-deb` 属 root、组与其他不可写；通道自检（§4.5.4）通过。
 - `ExecService::privileged_executor()`（T02 `BrokerFacts.privileged_executor`）= `available` 且（`on`，或 `auto` 且姿态为 `disposable`）。通道不可用时的 `apt` 请求得到独立的错误码 `package_manager_unavailable`（H13）。
 
@@ -469,7 +488,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 | # | 威胁 | 措施 |
 |---|---|---|
-| 1 | root 恒为操作员：通道内的进程连 `andromedad.sock` | seccomp 拒绝 `AF_UNIX` 的 `socket` 与 `socketpair`；ABI ≥ 6 加抽象 UNIX 作用域。需要 systemd socket 的维护脚本在 T06-18 之前失败 |
+| 1 | root 恒为操作员：通道内的进程连 `andromedad.sock` | seccomp 拒绝 `AF_UNIX` 的 `socket` 与 `socketpair`；ABI ≥ 6 加抽象 UNIX 作用域；`anchors = "read_only"` 时 `/run` 是空的 tmpfs，socket 根本不在。需要 systemd socket 的维护脚本在 `detection` 下失败，在命名空间里看不到 systemd，跳过 `systemctl` |
 | 2 | 写授予过宽（`/` 的写授予跨挂载覆盖 `/proc/sys`、`/sys` 与设备） | 每个阶段一个白名单计划；不授予 `/`、`/proc`、`/sys`、设备（只有 `/dev/null` 等）、`/tmp`、`/var/tmp`、状态卷；`/etc`、`/usr/bin` 里的单个文件改为完整性检查 |
 | 3 | 工具账户在 `/tmp` 放符号链接攻击 root | 私有 root 0700 TMPDIR；`/tmp`、`/var/tmp` 不可写 |
 | 4 | 网络 | seccomp 只留 TCP；Landlock 只能连代理端口；代理只放行 `os_packages` 的主机与端口；凭据只在环境里，安装阶段之前作废 |
@@ -483,12 +502,12 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 - 带 PAM、apt 或 sudoers 文件的包同样，例如 `openssh-server`、`cron`、`sudo`、`login`、`unattended-upgrades`、`apt-listchanges`；
 - 维护脚本需要下载、或 debconf 问题需要网络的包，安装失败；
 - 包内容的信任来自人批准与 Debian 签名（威胁 7）；
-- ABI < 6 时通道里的 root 进程仍能向其他 root 进程（包括助手与工作进程）发信号。杀掉工作进程不再能绕过检查（日志），但会让通道撤回，直到下次启动完成恢复；没有 cgroup 时直到操作员清除撤回。
+- ABI < 6、且没有 T06-18 的 PID 命名空间（`anchors = "detection"`）时，通道里的 root 进程仍能向其他 root 进程（包括助手与工作进程）发信号；命名空间之下它们看不见这些进程，信号发不出去。杀掉工作进程不再能绕过检查（日志），但会让通道撤回，直到下次启动完成恢复；没有 cgroup 时直到操作员清除撤回。
 
 **残余风险。**
 
 - 安装阶段里 `/etc`、`/usr` 整体可写：锚点之外的文件没有检测，例如 `/usr/lib/<三元组>/libc.so.6`，而助手每次 exec 启动器都会加载它。恶意或被篡改的包因此能持久化，这属于威胁 7 接受的范围。
-- 检测发生在运行之后：运行期间诸如 `/etc/ld.so.preload` 的改动会影响同一时刻 exec 的其他进程，直到被恢复。
+- 检测发生在运行之后：运行期间诸如 `/etc/ld.so.preload` 的改动会影响同一时刻 exec 的其他进程，直到被恢复。`anchors = "read_only"` 时存在的锚点写不进去；不存在的锚点（`/etc/ld.so.preload` 在镜像里不存在）仍是这样，直到 T12 随镜像带一个空文件。
 - Landlock 网络规则只按端口：维护脚本能直连任意主机上的代理端口号。
 - `auto` 的姿态判定由 `andromedad` 执行（助手看不见姿态，只看 `force_kind`）：被攻破的 `andromedad` 在个人姿态下仍能使用通道，但只能安装经代理放行主机上、带 Debian 签名的包。状态卷的属主与权限按描述符恢复（见下），它借通道拿不到 root（#187 review 阻塞 1）。
 - 工作进程被杀、或运行结束后进程没能全部停下，而运行没有 cgroup 时，运行的进程可能还活着：这时什么都不恢复（它们能在恢复途中把路径换成符号链接），日志留给操作员，通道撤回为 `integrity_unknown`。受保护的文件（包括运行的 `policy-rc.d`）保持运行留下的样子，直到操作员确认那些进程已经没了（重启即可）、删除 `withdrawn.json`，下次启动按留下的日志恢复。
@@ -524,7 +543,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - 事件 `AptEvent`：`accepted`、`phase`、`stdout`、`stderr`、`keepalive`、`exit`（`AptExit`）。
   - 凭据在第一个离线阶段（`preflight`）开始时作废。
   - 墙钟到点先 TERM，宽限后 KILL。
-- **降级原因（交给 T07）**：`package_channel_detection_only`，条件为姿态 `personal`、`root_package_manager.mode = "on"` 且 `available`：这些文件只有检测，没有阻止，直到 T06-18。`package_channel_withdrawn`，任何姿态下通道撤回时都报，`message` 为撤回原因（`integrity` 或 `integrity_unknown`），doctor 据此显示“integrity unknown”（#187 与 #188 的决定）。数据来源：`attest::HandshakeFacts.root_package_manager`（模式、`available`、`withdrawn`），`andromedad` 一一填进 T07 的 `SandboxFacts.package_channel`（#188）；通道自检的失败以 `package_manager:<检查>` 进 `selftest_failed`（#187 review 阻塞 2）。
+- **降级原因（交给 T07）**：`package_channel_detection_only`，条件为姿态 `personal`、`root_package_manager.mode = "on"`、`available` 且 `anchors = "detection"`：这些文件只有检测，没有阻止（T06-18 的命名空间之下不报，D3 (a)）。`package_channel_withdrawn`，任何姿态下通道撤回时都报，`message` 为撤回原因（`integrity` 或 `integrity_unknown`），doctor 据此显示“integrity unknown”（#187 与 #188 的决定）。数据来源：`attest::HandshakeFacts.root_package_manager`（模式、`available`、`withdrawn`），`andromedad` 一一填进 T07 的 `SandboxFacts.package_channel`（#188）；通道自检的失败以 `package_manager:<检查>` 进 `selftest_failed`（#187 review 阻塞 2）。
 - **状态卷按描述符恢复**（#187 review 阻塞 1）：状态卷属于内核账户，它能在检查与恢复之间把任一项换成指向 `/etc/passwd` 的符号链接；按路径恢复时 `chown`、`chmod` 会跟随它。现在从状态根用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 以 `O_PATH` 打开，`fstat` 核对仍是快照里的同一个 inode，再经这个描述符 `fchownat(AT_EMPTY_PATH)`，权限经它的 `/proc/self/fd` 链接修改。换过的项不动，记为未恢复并撤回通道。单元测试 `a_state_node_swapped_for_a_symlink_is_never_followed`（按路径恢复时失败）。
 - **日志与撤回**（#187 review，仓库所有者授权的协调会话决定）：
   - `[spawner] state_dir`（缺省为状态卷的同级目录 `<home>-sandbox`，Linux 上即 `/var/lib/andromeda-sandbox`；root 0700，跨重启保留）放 `journal.json`、`held.json` 与 `withdrawn.json`，都是 root 0600；所有计划的读写都排除这个目录。打开时核对它的上级属 root（或工作进程）且别人不能写（粘滞位除外），否则别人能把日志目录换掉（#187 re-review NOTE）。`andromedad` 的配置解析接受这个键（T04 一行改动），只有助手读它。
@@ -556,6 +575,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | 5 | 单元测试 `a_failed_selfcheck_or_a_withdrawal_clears_available`（`Channel::report`：自检不过或撤回时 `available` 为假）；`apt_channel_detects_restores_and_withdraws` 的 H13 与持久的 `withdrawn.json`；`tests/exec_service.rs` 的 `runs_follow_the_mode_and_the_posture` |
 | 6 | 严格计划的攻击里向助手和工作进程发信号（`kill -0`）：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险）；`the_helper_and_the_apt_worker_hold_only_their_capabilities` 从 `/proc/<pid>/status` 读两者的能力集（助手只有 `SETUID`、`SETGID`、`KILL`，工作进程的 permitted 与 bounding 恰为它的六个、effective 为空）；单元测试 `an_unsettled_run_is_neither_checked_nor_restored`、`a_withdrawal_that_cannot_be_written_keeps_the_journal`；`apt_channel_recovers_a_run_whose_worker_was_killed`：维护脚本在 `remove` 期间写 `/etc/apt/sources.list.d`，测试随即从外部杀掉工作进程（ABI ≥ 6 时通道里的 `kill` 被信号作用域拒绝，CI 的内核就是这样），结果为 `integrity_unknown`、通道撤回；重启助手后：有 cgroup 时杀掉残留、按日志恢复（文件被删，`policy-rc.d` 放回），通道回来；没有 cgroup 时不恢复（文件还在，日志变成 `held.json`），跨重启保持撤回，删掉 `withdrawn.json` 后下次启动才恢复并回来。`a_run_that_opens_up_the_journal_withdraws_the_channel`：运行中 chmod 日志目录，运行后撤回为 `integrity_unknown`，下次启动仍撤回；两个攻击测试的 `journal_*` 各项：严格与安装计划下列、读、追加、删、改名、新建日志目录里的文件都被拒（日志目录放在安装计划整体授予的 `/opt` 下，只靠它自己的排除）；单元测试 `restore_all_never_lists_through_a_link_it_could_not_replace`、`a_hard_linked_state_file_is_not_restored`、`a_held_run_stays_until_released`、`a_parent_others_can_change_is_refused` |
 | 7 | 设计上接受；`apt_channel_runs_offline_and_holds_its_boundaries` 断言新的 setuid 文件与 postinst 设置的文件能力出现在结果里 |
+| T06-18 | 测试按 `ANDROMEDA_TEST_ANCHORS` 断言环境给出的模式（`executor-docker` 为 `detection`，`executor-docker-namespace` 与特权容器为 `read_only`）。`apt_channel_runs_offline_and_holds_its_boundaries`：运行里看不到助手的进程（`/proc` 是本命名空间的）与 socket（`/run` 是 tmpfs），`/etc/apt` 是只读挂载，`umount` 被拒，每个阶段的 `applied.mount_ns` 与模式相符，运行之后宿主的 mountinfo 不变。`apt_channel_detects_restores_and_withdraws`：往 `/etc/apt` 写被拒（`EROFS`），不在发现里，其余照旧检测与恢复。`apt_channel_recovers_a_run_whose_worker_was_killed`：命名空间之下改写一个不存在、因而没有绑定的锚点。`the_helper_and_the_apt_worker_hold_only_their_capabilities`：只在 `read_only` 下工作进程的 permitted 与 bounding 多出 `SYS_ADMIN`。单元测试（`launcher/apt_ns.rs`）：mountinfo 的解析与转义，`check_mounts` 对可写的锚点、缺失的挂载、锚点下可写的挂载、`/run` 不是 tmpfs、TMPDIR 没挂回、`/proc` 不是新的、探针没绑定都失败 |
 
 **Docker 实测补充（内核 6.8，ABI 4）。**
 

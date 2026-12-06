@@ -2,16 +2,18 @@
 //! `andromeda-sandbox run --apt <launch_id>`.
 //!
 //! The apt worker starts it with its permitted set (the five
-//! package-manager capabilities and `SETPCAP`). It keeps UID 0, narrows
-//! the bounding set to the five, locks the ambient set, drops `SETPCAP`
-//! last, and then applies the phase's plan from [`crate::package`]: cgroup,
+//! package-manager capabilities and `SETPCAP`, and `SYS_ADMIN` when the
+//! channel's anchors are read-only). Under [`AnchorMode::ReadOnly`] it
+//! first sets up the mount and PID namespace ([`super::apt_ns`]); the
+//! namespace's pid 1 then continues below. It keeps UID 0, narrows the
+//! bounding set to the five, locks the ambient set, drops `SETPCAP` last,
+//! and then applies the phase's plan from [`crate::package`]: cgroup,
 //! rlimits, `no_new_privs`, Landlock (ABI 4 or later, with the network
 //! rule), the package-manager seccomp policy, and the fixed command line.
 
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -19,13 +21,17 @@ use rustix::fs::Mode;
 use rustix::process::Resource;
 use rustix::thread::{CapabilitiesSecureBits, CapabilitySet, CapabilitySets};
 
+use super::apt_ns::{self, InitInput, Link};
 use super::linux::{
     Failure, Never, check_inherited_fds, join_cgroup, lower, open_status, raise_oom_score,
     read_spec, require_single_thread, required_landlock, status_field,
 };
 use super::spec::{EXIT_LAUNCH_FAILED, EXIT_NOT_EXECUTABLE, StatusFailure, StatusLine};
 use crate::package::{self, APT_CAPS, AptSpec};
-use crate::proto::{Applied, AppliedRlimits, AppliedSeccomp, AptPhase, LandlockStatus, SpawnId};
+use crate::proto::{
+    AnchorMode, Applied, AppliedMountNs, AppliedRlimits, AppliedSeccomp, AptPhase, LandlockStatus,
+    SpawnId,
+};
 
 /// The capabilities an apt phase keeps.
 pub const KEEP: CapabilitySet = CapabilitySet::CHOWN
@@ -174,10 +180,6 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     let spec: AptSpec = read_spec(spec_path)?;
     spec.validate(id)
         .map_err(|err| Failure::new("spec", err.to_string()))?;
-    let request = &spec.request;
-    let launch_digest = request
-        .launch_digest()
-        .map_err(|err| Failure::new("spec", err.to_string()))?;
     require_single_thread()?;
     if !rustix::process::geteuid().is_root() {
         return Err(Failure::new("caps", "the apt launcher must run as root"));
@@ -185,11 +187,75 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
     let cgroup = match &spec.resolved.cgroup_dir {
-        Some(dir) => join_cgroup(dir, &request.limits)?,
+        Some(dir) => join_cgroup(dir, &spec.request.limits)?,
         None => false,
     };
     raise_oom_score(package::OOM_SCORE_ADJ)?;
 
+    if spec.resolved.anchors == AnchorMode::ReadOnly {
+        let anchors = apt_ns::enter(
+            &spec.resolved.tmpdir,
+            spec.resolved.ro_probe.as_deref(),
+            &spec.resolved.read_only,
+        )?;
+        let input = InitInput {
+            spec,
+            cgroup,
+            anchors,
+        };
+        return apt_ns::start_init(id, &input, status);
+    }
+    let command = confine(&spec, cgroup, None, &mut |line| {
+        status
+            .write_all(line.as_bytes())
+            .map_err(|err| Failure::io("status", "status channel", &err))
+    })?;
+    let err = apt_ns::exec(command);
+    Err(Failure {
+        step: "exec",
+        errno: err.raw_os_error(),
+        message: format!("execve: {err}"),
+        exit: EXIT_LAUNCH_FAILED,
+    })
+}
+
+/// `andromeda-sandbox run --apt-init <id>`: the mount and PID namespace's
+/// pid 1 (T06-18). The launcher hands it the spec on standard input.
+pub fn run_init(id: &SpawnId) -> ExitCode {
+    let _ = check_inherited_fds();
+    apt_ns::run_init(id, init)
+}
+
+fn init(input: &InitInput, link: &mut Link) -> Result<Never, Failure> {
+    require_single_thread()?;
+    if !rustix::process::geteuid().is_root() {
+        return Err(Failure::new("caps", "the apt launcher must run as root"));
+    }
+    apt_ns::own_proc(input)?;
+    let command = confine(
+        &input.spec,
+        input.cgroup,
+        Some(AppliedMountNs::read_only()),
+        &mut |line| {
+            link.status_text(line);
+            Ok(())
+        },
+    )?;
+    apt_ns::reap(command, link)
+}
+
+/// Narrow, confine and report `applied` (through `report`); returns the
+/// command that runs the phase's program.
+fn confine(
+    spec: &AptSpec,
+    cgroup: bool,
+    mount_ns: Option<AppliedMountNs>,
+    report: &mut dyn FnMut(&str) -> Result<(), Failure>,
+) -> Result<Command, Failure> {
+    let request = &spec.request;
+    let launch_digest = request
+        .launch_digest()
+        .map_err(|err| Failure::new("spec", err.to_string()))?;
     narrow()?;
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|e| Failure::errno("dumpable", "PR_SET_DUMPABLE", e))?;
@@ -210,11 +276,18 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         return Err(Failure::new("no_new_privs", "NoNewPrivs is not set"));
     }
 
-    let plan = package::launch_plan(&spec);
-    let hidden_found = super::landlock::hidden_paths_resolve(&request.hidden_paths);
+    let plan = package::launch_plan(spec);
+    // Under the namespace, a hidden path below `/run` is not there at all.
+    let hidden: Vec<_> = request
+        .hidden_paths
+        .iter()
+        .filter(|p| mount_ns.is_none() || !p.starts_with("/run"))
+        .cloned()
+        .collect();
+    let hidden_found = super::landlock::hidden_paths_resolve(&hidden);
     let landlock = required_landlock(super::landlock::apply(
         &plan.landlock,
-        &request.hidden_paths,
+        &hidden,
         &plan.write_roots,
     ))?;
     // ABI 4 or later, so the TCP connect rule is in force too.
@@ -224,8 +297,8 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
             "the apt channel needs Landlock ABI 4 or later with the network rule",
         ));
     }
-    let hidden_ok = request.hidden_paths.is_empty()
-        || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
+    let hidden_ok =
+        hidden.is_empty() || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
 
     super::seccomp::apply_package_manager(plan.inet)
         .map_err(|message| Failure::new("seccomp", message))?;
@@ -258,24 +331,15 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         cgroup,
         hidden_ok,
         caps: APT_CAPS.iter().map(|c| (*c).to_owned()).collect(),
+        mount_ns,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
         .map_err(|err| Failure::new("status", err.to_string()))?;
-    status
-        .write_all(line.as_bytes())
-        .map_err(|err| Failure::io("status", "status channel", &err))?;
-    let err = Command::new(&plan.program)
-        .args(&plan.args)
-        .env_clear()
-        .envs(&plan.env)
-        .exec();
-    Err(Failure {
-        step: "exec",
-        errno: err.raw_os_error(),
-        message: format!("execve {}: {err}", plan.program.display()),
-        exit: EXIT_LAUNCH_FAILED,
-    })
+    report(&line)?;
+    let mut command = Command::new(&plan.program);
+    command.args(&plan.args).env_clear().envs(&plan.env);
+    Ok(command)
 }
 
 #[cfg(test)]

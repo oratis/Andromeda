@@ -570,6 +570,7 @@ mod tests {
         caps.root_package_manager = crate::proto::PackageManagerReport {
             mode,
             available,
+            anchors: crate::proto::AnchorMode::Detection,
             withdrawn: None,
         };
         caps

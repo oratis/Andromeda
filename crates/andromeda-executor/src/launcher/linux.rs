@@ -218,6 +218,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         cgroup,
         hidden_ok,
         caps: Vec::new(),
+        mount_ns: None,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()

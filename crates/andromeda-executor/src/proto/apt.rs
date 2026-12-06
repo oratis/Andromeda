@@ -76,6 +76,47 @@ string_enum! {
     pub enum PackageManagerMode { Off => "off", Auto => "auto", On => "on" }
 }
 
+/// How the root package-manager channel protects its integrity anchors
+/// (T06 §4.4.3, T06-18), decided once, at the worker's first selfcheck.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorMode {
+    /// Every phase runs in a mount namespace where the anchors are bound
+    /// read-only, `/run` is an empty tmpfs and `/proc` shows only the
+    /// run's own PID namespace: prevention, then the check after the run.
+    ReadOnly,
+    /// No mount namespace (the worker has no `CAP_SYS_ADMIN`, or its
+    /// probe failed): the anchors are only snapshotted, checked and
+    /// restored after the run.
+    #[default]
+    Detection,
+}
+
+/// `applied.mount_ns`: what an apt phase under [`AnchorMode::ReadOnly`]
+/// ran in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedMountNs {
+    /// Always [`AnchorMode::ReadOnly`].
+    pub anchors: AnchorMode,
+    /// What `/run` is: `tmpfs`.
+    pub run: String,
+    /// A PID namespace of its own, with its own `/proc`.
+    pub pid_ns: bool,
+}
+
+impl AppliedMountNs {
+    /// What every phase under [`AnchorMode::ReadOnly`] reports.
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            anchors: AnchorMode::ReadOnly,
+            run: "tmpfs".to_owned(),
+            pid_ns: true,
+        }
+    }
+}
+
 /// `root_package_manager` in the capability report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +125,10 @@ pub struct PackageManagerReport {
     /// The worker runs, every mechanism is present and the channel's
     /// selfcheck passed. `andromedad` still applies the posture to `auto`.
     pub available: bool,
+    /// Prevention or detection only for the integrity anchors (T06-18);
+    /// `detection` until the first selfcheck decided it.
+    #[serde(default)]
+    pub anchors: AnchorMode,
     /// Withdrawn across restarts until an operator clears it (removes the
     /// worker's `withdrawn.json`); `available` is then false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +142,7 @@ impl PackageManagerReport {
         Self {
             mode: PackageManagerMode::Off,
             available: false,
+            anchors: AnchorMode::Detection,
             withdrawn: None,
         }
     }

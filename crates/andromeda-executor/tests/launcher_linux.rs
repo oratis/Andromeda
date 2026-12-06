@@ -1696,7 +1696,10 @@ fn the_standard_seccomp_policy_and_its_inet_tiers() {
         Some(_) => assert!(!outer, "a filter before ours on the runner: {}", baseline.0),
         None => {}
     }
-    if outer {
+    // A runtime filter that lets user namespaces through (Docker's profile
+    // grants them with CAP_SYS_ADMIN, T06-18's `executor-docker-namespace`
+    // job) is no outer refusal: ours must do it.
+    if outer && baseline.get("unshare_newuser") != "ok" {
         // The refusals below prove nothing about our filter here; the
         // runner's job, without an outer filter, covers them.
         eprintln!("note: an outer seccomp filter refuses user namespaces already");
@@ -1856,6 +1859,7 @@ fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
         egress: false,
         dns: false,
         package_manager: None,
+        namespace: None,
     };
     SelfcheckTree {
         base,
@@ -1968,6 +1972,7 @@ fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
         egress: false,
         dns: false,
         package_manager: None,
+        namespace: None,
     };
     let output = Command::new(&tree.bin)
         .arg("selfcheck")

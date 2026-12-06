@@ -7,6 +7,11 @@
 //! restore. It talks only to the helper, accepts only `run`, `selfcheck`
 //! and `signal`, and runs one apt run at a time, from the snapshot to the
 //! check. Each phase is a launcher in root mode (`run --apt`).
+//!
+//! When the environment grants `SYS_ADMIN`, the worker keeps it (permitted
+//! and bounding, never effective) and decides at its first good selfcheck
+//! whether the channel's integrity anchors are `read_only` (every phase in
+//! a mount and PID namespace, T06-18) or stay `detection` only.
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -35,9 +40,9 @@ use crate::package::{
 };
 use crate::profile::{DenySet, deny_set};
 use crate::proto::{
-    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
-    Direction, ExitUsage, Frame, IntegrityFinding, PreflightFinding, Signal, SignalTarget, SpawnId,
-    SpawnLimits,
+    AnchorMode, AppliedMountNs, AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted,
+    AptRequest, ChannelWithdrawn, Direction, ExitUsage, Frame, IntegrityFinding, PreflightFinding,
+    Signal, SignalTarget, SpawnId, SpawnLimits,
 };
 
 /// The `/etc` anchors whose content a snapshot keeps (T06 §4.4.3).
@@ -71,6 +76,14 @@ struct Ctx {
     exclude_strict: Vec<PathBuf>,
     inventory_skip: Vec<PathBuf>,
     standing: Standing,
+    /// The deployment's own anchors bound read-only under the namespace:
+    /// its configuration and library directories and its executables.
+    read_only: Vec<PathBuf>,
+    /// `SYS_ADMIN` was granted and is kept (T06-18 D1 (a)).
+    namespace: bool,
+    /// The anchors' protection, decided at the first selfcheck that
+    /// passes; the same for every phase of the worker's life.
+    anchor_mode: Option<AnchorMode>,
 }
 
 /// The journal and the standing withdrawal: what outlives a worker
@@ -121,7 +134,9 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
     let mut restorable: Vec<PathBuf> = ETC_ANCHORS.iter().map(PathBuf::from).collect();
     restorable.push(config_dir.clone());
     let mut detect_only = vec![paths.lib_dir().to_owned()];
-    detect_only.extend(binaries);
+    detect_only.extend(binaries.iter().cloned());
+    let mut read_only = vec![config_dir.clone(), paths.lib_dir().to_owned()];
+    read_only.extend(binaries);
     let mut protected_groups = BTreeSet::new();
     for name in [
         &config.accounts.kernel,
@@ -181,6 +196,9 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
             journal: None,
             withdrawn: None,
         },
+        read_only,
+        namespace: false,
+        anchor_mode: None,
     })
 }
 
@@ -232,10 +250,13 @@ pub fn main(config_path: &Path) -> ExitCode {
         return ExitCode::from(1);
     }
     // First of all: the worker's own narrowing.
-    if let Err(err) = caps::narrow_apt_worker() {
-        eprintln!("andromeda-sandbox apt-worker: capabilities: {err}");
-        return ExitCode::from(1);
-    }
+    let namespace = match caps::narrow_apt_worker() {
+        Ok(namespace) => namespace,
+        Err(err) => {
+            eprintln!("andromeda-sandbox apt-worker: capabilities: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let _ = rustix::thread::set_no_new_privs(true);
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     rustix::process::umask(Mode::from_raw_mode(0o077));
@@ -253,6 +274,7 @@ pub fn main(config_path: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    ctx.namespace = namespace;
     let link = std::io::stdin()
         .as_fd()
         .try_clone_to_owned()
@@ -376,11 +398,12 @@ async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String
             }
             ToWorker::Selfcheck { seccomp_base } => {
                 let result = if problems.is_empty() {
-                    run_selfcheck(ctx, seccomp_base, &mut inbox, &out).await
+                    selfcheck(ctx, seccomp_base, &mut inbox, &out).await
                 } else {
                     Err(problems.join("; "))
                 };
-                send(&out, &FromWorker::Selfcheck { result }).await;
+                let anchors = ctx.anchor_mode.unwrap_or_default();
+                send(&out, &FromWorker::Selfcheck { result, anchors }).await;
             }
             ToWorker::Signal { .. } => {}
         }
@@ -724,6 +747,20 @@ async fn run(
     if let Err(err) = request.validate_shape() {
         return failed_before_start(request, err.to_string());
     }
+    let anchors = ctx.anchor_mode.unwrap_or_default();
+    // A bind covers a path, not a file: another name of an anchor's file
+    // would be a writable alias (T06-18).
+    if anchors == AnchorMode::ReadOnly
+        && let Some(path) = raised(|| hard_linked_anchor(&ctx.read_only))
+    {
+        return failed_before_start(
+            request,
+            format!(
+                "integrity: {} has another name (a hard link), which the read-only bind does not cover",
+                path.display()
+            ),
+        );
+    }
     let tmpdir = ctx.apt_root.join(format!("tmp-{}", request.spawn_id));
     if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&tmpdir) {
         return failed_before_start(request, format!("{}: {err}", tmpdir.display()));
@@ -766,6 +803,8 @@ async fn run(
         cgroup_dir: cgroup_dir.as_deref(),
         tmpdir: &tmpdir,
         deadline,
+        anchors,
+        ro_probe: None,
     };
     for phase in phases {
         // An unsettled phase ends the run: the next must not start while
@@ -982,6 +1021,32 @@ fn conclude(
 
 /// Downloaded archives of earlier runs go first, so that every archive
 /// present after `download` belongs to this run and is preflighted.
+/// A regular file under a read-only anchor with more than one name, if
+/// any (directories walked to a fixed depth, links not followed).
+fn hard_linked_anchor(own: &[PathBuf]) -> Option<PathBuf> {
+    fn walk(path: &Path, depth: usize) -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.is_file() && meta.nlink() > 1 {
+            return Some(path.to_path_buf());
+        }
+        if meta.is_dir() && depth < 8 {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+                .ok()?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .collect();
+            entries.sort();
+            return entries.iter().find_map(|e| walk(e, depth + 1));
+        }
+        None
+    }
+    package::READ_ONLY_ANCHORS
+        .iter()
+        .map(PathBuf::from)
+        .chain(own.iter().cloned())
+        .find_map(|p| walk(&p, 0))
+}
+
 fn clear_archives() {
     let dir = Path::new(ARCHIVES);
     for sub in [dir.to_path_buf(), dir.join("partial")] {
@@ -1102,6 +1167,10 @@ struct Launcher<'a> {
     cgroup_dir: Option<&'a Path>,
     tmpdir: &'a Path,
     deadline: tokio::time::Instant,
+    /// What every phase's launcher sets up (T06-18).
+    anchors: AnchorMode,
+    /// The read-only probe of a selfcheck in the namespace.
+    ro_probe: Option<&'a Path>,
 }
 
 impl Launcher<'_> {
@@ -1117,6 +1186,13 @@ impl Launcher<'_> {
                 exclude_strict: self.ctx.exclude_strict.clone(),
                 archive: archive.map(Path::to_path_buf),
                 selfcheck,
+                anchors: self.anchors,
+                ro_probe: self.ro_probe.map(Path::to_path_buf),
+                read_only: if self.anchors == AnchorMode::ReadOnly {
+                    self.ctx.read_only.clone()
+                } else {
+                    Vec::new()
+                },
             },
         }
     }
@@ -1216,7 +1292,10 @@ impl Launcher<'_> {
                 if applied.launch_digest == digest
                     && applied.spawn_id == self.request.spawn_id
                     && applied.uid == 0
-                    && applied.caps == APT_CAPS =>
+                    && applied.caps == APT_CAPS
+                    && applied.mount_ns
+                        == (self.anchors == AnchorMode::ReadOnly)
+                            .then(AppliedMountNs::read_only) =>
             {
                 applied
             }
@@ -1465,9 +1544,56 @@ fn write_root_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()
 
 /// The channel's selfcheck: the launcher's root mode with the network plan
 /// running `andromeda-sandbox selfcheck --package-manager`.
+/// The channel's selfcheck in the mode decided, deciding it the first time
+/// a selfcheck passes: `read_only` when `SYS_ADMIN` was kept and the same
+/// selfcheck passes in the namespace (its probe refused there and
+/// unchanged on the host); otherwise `detection`, and `SYS_ADMIN` goes.
+async fn selfcheck(
+    ctx: &mut Ctx,
+    seccomp_base: Option<u32>,
+    inbox: &mut mpsc::Receiver<ToWorker>,
+    out: &mpsc::Sender<Frame>,
+) -> Result<crate::proto::SelftestResult, String> {
+    if let Some(mode) = ctx.anchor_mode {
+        return run_selfcheck(ctx, seccomp_base, mode, inbox, out).await;
+    }
+    let plain = run_selfcheck(ctx, seccomp_base, AnchorMode::Detection, inbox, out).await;
+    if !plain.as_ref().is_ok_and(|r| r.ok) {
+        return plain;
+    }
+    if ctx.namespace {
+        match run_selfcheck(ctx, seccomp_base, AnchorMode::ReadOnly, inbox, out).await {
+            Ok(result) if result.ok => {
+                ctx.anchor_mode = Some(AnchorMode::ReadOnly);
+                return Ok(result);
+            }
+            Ok(result) => eprintln!(
+                "andromeda-sandbox apt-worker: the anchors stay detection only; the namespace selfcheck failed: {}",
+                result.failed.join(", ")
+            ),
+            Err(err) => eprintln!(
+                "andromeda-sandbox apt-worker: the anchors stay detection only; the namespace selfcheck failed: {err}"
+            ),
+        }
+    }
+    if ctx.namespace
+        && let Err(err) = caps::drop_namespace()
+    {
+        return Err(format!("dropping CAP_SYS_ADMIN: {err}"));
+    }
+    ctx.namespace = false;
+    ctx.anchor_mode = Some(AnchorMode::Detection);
+    plain
+}
+
+/// What the selfcheck's read-only probe holds: unchanged on the host after
+/// a selfcheck in the namespace, or the namespace did not hold.
+const RO_PROBE: &[u8] = b"andromeda apt namespace probe\n";
+
 async fn run_selfcheck(
     ctx: &Ctx,
     seccomp_base: Option<u32>,
+    anchors: AnchorMode,
     inbox: &mut mpsc::Receiver<ToWorker>,
     out: &mpsc::Sender<Frame>,
 ) -> Result<crate::proto::SelftestResult, String> {
@@ -1494,6 +1620,10 @@ async fn run_selfcheck(
     // Landlock refuses a file here.
     let probe = PathBuf::from(format!("/var/tmp/andromeda-pm-probe-{}", SpawnId::new()));
     let made = std::fs::DirBuilder::new().mode(0o700).create(&probe);
+    let ro_probe = (anchors == AnchorMode::ReadOnly).then(|| tmpdir.join("ro-probe"));
+    if let Some(path) = &ro_probe {
+        write_root_file(path, RO_PROBE, 0o644).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let args = SelfcheckArgs {
         kernel_dir: ctx.paths.kernel_dir(),
         spawner_sock: ctx.socket.clone(),
@@ -1503,6 +1633,7 @@ async fn run_selfcheck(
         egress: false,
         dns: false,
         package_manager: Some(SELFCHECK_PORT),
+        namespace: ro_probe.clone(),
     };
     let launcher = Launcher {
         ctx,
@@ -1510,6 +1641,8 @@ async fn run_selfcheck(
         cgroup_dir: None,
         tmpdir: &tmpdir,
         deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+        anchors,
+        ro_probe: ro_probe.as_deref(),
     };
     let spec = launcher.spec(AptPhase::Selfcheck, None, args.to_args());
     let mut stdout = Vec::new();
@@ -1529,6 +1662,10 @@ async fn run_selfcheck(
     let _ = launcher
         .launch(spec, Some(&mut stdout), &mut st, inbox, out)
         .await;
+    // Read back from the host: a write the namespace let through shows.
+    let held = ro_probe
+        .as_ref()
+        .is_none_or(|path| std::fs::read(path).is_ok_and(|b| b == RO_PROBE));
     let _ = std::fs::remove_dir_all(&probe);
     let _ = std::fs::remove_dir_all(&tmpdir);
     let requested = args.checks();
@@ -1545,6 +1682,10 @@ async fn run_selfcheck(
             if made.is_err() {
                 result.ok = false;
                 result.failed.push(selfcheck::LANDLOCK_WRITE.to_owned());
+            }
+            if !held {
+                result.ok = false;
+                result.failed.push(selfcheck::PM_NS_READ_ONLY.to_owned());
             }
             Ok(result)
         }
