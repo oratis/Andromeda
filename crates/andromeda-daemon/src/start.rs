@@ -35,7 +35,7 @@ use crate::gateway::LisaEnvSource;
 use crate::safe_mode::{AtStart, SafeMode};
 use crate::stop::{HookFuture, StopHooks};
 use crate::supervisor::{
-    BasicRequests, BoxFut, Launch, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
+    BasicRequests, BoxFut, Launch, OnCritical, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
     ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
 };
 
@@ -408,6 +408,9 @@ pub struct ServicesStart<'a> {
     /// What each spawn hid.
     pub hidden: Arc<HiddenAtSpawn>,
     pub audit: Arc<dyn ServiceAudit>,
+    /// Safe mode's step 1, run by a failing critical service's own task
+    /// before its failure is audited (T04-12, F07 §4.3).
+    pub on_critical: Option<Arc<dyn OnCritical>>,
     /// What safe mode holds at this start (T04-12).
     pub held: &'a AtStart,
     /// The emergency stop's flag: while it is set, every service is
@@ -502,6 +505,7 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
             &s.cfg,
             s.logs_dir,
             &parked,
+            s.on_critical.clone(),
         )
         .map(|sup| Services::Started(Arc::new(sup), parked))
     };
@@ -644,11 +648,21 @@ impl StopHooks for KernelStopHooks {
                 .filter(|s| s.critical)
                 .map(|s| s.name)
                 .collect();
-            let safe = self.safe_mode.health();
+            let active = self.safe_mode.health().active;
+            // Every service the marker holds; an unreadable marker holds
+            // every critical one. A rollback that awaits `lisa_ready`
+            // holds nothing.
+            let held: Option<Vec<String>> = self.safe_mode.marker().map(|m| {
+                let rolled_back = m
+                    .auto_rollback
+                    .as_ref()
+                    .is_some_and(|a| a.result == crate::safe_mode::RollbackResult::RolledBack);
+                if rolled_back { Vec::new() } else { m.held() }
+            });
             for name in names {
-                let holds = safe.active
+                let holds = active
                     && critical.contains(&name)
-                    && safe.service.as_ref().is_none_or(|s| *s == name);
+                    && held.as_ref().is_none_or(|list| list.contains(&name));
                 if holds {
                     tracing::warn!(service = %name, "held by safe mode: not started by the resume");
                     continue;
