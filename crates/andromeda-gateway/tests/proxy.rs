@@ -14,6 +14,7 @@ use andromeda_gateway::proxy::{
     Admitted, ConnectionSlot, Forward, Gateway, GatewayBody, GatewayParts, Handoff, PeerUid,
 };
 use andromeda_gateway::registry::{BUILTIN_PROVIDERS, compile_models};
+use andromeda_gateway::upstream::StopSwitch;
 use andromeda_gateway::{
     FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
     TokenStore,
@@ -198,6 +199,7 @@ async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
         peer: Some(Arc::new(FixedPeer(peer))),
         forward: Arc::clone(&seen) as Arc<dyn Forward>,
         handoff: Some(Arc::new(Proxy)),
+        stop: StopSwitch::default(),
         audit: Arc::clone(&pipe),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -264,8 +266,11 @@ fn post(path: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     request.into_bytes()
 }
 
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` (T05 §4.9).
 fn json_body(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"))
+    let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"));
+    ours(&value)
 }
 
 #[tokio::test]
@@ -365,11 +370,24 @@ async fn stop_and_missing_keys_are_answered_by_the_gateway() {
     let (status, answer) = exchange(harness.address, &request).await;
     assert_eq!(status, 422, "{answer}");
     assert_eq!(json_body(&answer)["error"], "secret_missing");
-    harness.gateway.set_stopped(true);
+    // T05 §4.9: in OpenAI's shape, with the fix in the message.
+    let body: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "secret_missing");
+    assert_eq!(
+        body["error"]["message"],
+        "[andromeda:secret_missing] provider \"openai\" has no API key configured. \
+         Operator: run \"andromeda keys add openai\" or \"andromeda setup\"."
+    );
+    harness.gateway.set_stopped(true).unwrap();
     let (status, answer) = exchange(harness.address, &request).await;
     assert_eq!(status, 503);
     assert_eq!(json_body(&answer)["error"], "stopped");
     assert!(harness.seen.0.lock().unwrap().is_empty());
+    // T05 §4.9: the stop revoked every token; clearing it brings none back.
+    harness.gateway.set_stopped(false).unwrap();
+    let (status, answer) = exchange(harness.address, &request).await;
+    assert_eq!(status, 401, "{answer}");
 }
 
 /// G6: the size limit holds with and without `content-length`, and a POST
@@ -907,4 +925,89 @@ async fn refusals_are_audited_after_the_token_and_counted_before_it() {
     assert_eq!(entries[1].data["outcome"], "unauthenticated");
     assert_eq!(entries[1].data["count"], 3);
     assert_eq!(entries[1].data["window_seconds"], 60);
+}
+
+/// T05 §4.9: a refusal takes the shape of the family whose route was
+/// asked for, even before the token is checked; a path that names no
+/// family keeps the general shape.
+#[tokio::test]
+async fn refusals_take_the_shape_of_the_route_asked_for() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let json = ("content-type", "application/json");
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/gemini/v1beta/models/gemini-x:generateContent",
+            &[("x-goog-api-key", "agw_wrong"), json],
+            "{}",
+        ),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let body: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(body["error"]["code"], 401);
+    assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+    assert_eq!(body["andromeda"]["error"], "principal_unknown");
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[("x-api-key", "agw_wrong"), json],
+            "{}",
+        ),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let body: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        (&body["type"], &body["error"]["type"]),
+        (&json!("error"), &json!("authentication_error"))
+    );
+    let (status, answer) = exchange(harness.address, &post("/nowhere", &[json], "{}")).await;
+    assert_eq!(status, 404);
+    let body: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(body["error"], "not_found");
+    // #207 review: refused after the prefix is known (route whitelist,
+    // query, an unknown compat id), still in that family's shape.
+    for (path, status, shape) in [
+        (
+            "/gemini/v1beta/models/gemini-x:embedContent",
+            404,
+            "NOT_FOUND",
+        ),
+        (
+            "/gemini/v1beta/models/gemini-x:generateContent?debug=1",
+            400,
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        let (got, answer) = exchange(harness.address, &post(path, &[json], "{}")).await;
+        assert_eq!(got, status, "{path}: {answer}");
+        let body: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(body["error"]["status"], shape, "{path}");
+        assert_eq!(body["error"]["code"], status, "{path}");
+    }
+    let (status, answer) = exchange(
+        harness.address,
+        &post("/compat/nobody/chat/completions", &[json], "{}"),
+    )
+    .await;
+    assert_eq!(status, 422, "{answer}");
+    let body: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(body["error"]["code"], "provider_unknown");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` with the message in the
+/// family's own `error.message` (T05 §4.9).
+fn ours(value: &Value) -> Value {
+    let Some(mut ours) = value.get("andromeda").cloned() else {
+        return value.clone();
+    };
+    if let Some(message) = value["error"]["message"].as_str() {
+        let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+        ours["message"] = Value::String(message.to_owned());
+    }
+    ours
 }

@@ -98,7 +98,7 @@ pub struct GatewayDeps {
 
 impl GatewayHandle {
     pub fn reload(&self, models: CompiledModels, budget: BudgetConfig) -> ReloadOutcome; // { lisa_env_changed: bool }
-    pub fn set_stopped(&self, stopped: bool);                                   // 置真即中止全部在途请求，§4.9
+    pub fn set_stopped(&self, stopped: bool) -> Result<(), SecretError>;        // 置真即中止全部在途请求并吊销令牌，§4.9；吊销写不了时报错，停止照样生效
     pub fn issue_token(&self, label: TokenLabel, uid: Option<u32>, ttl: Option<Duration>, budget: Option<Budget>)
         -> Result<IssuedToken, GatewayError>;                                   // budget：令牌预算，§4.8.2；heartbeat 必须带 ttl
     pub fn revoke(&self, id: Uuid) -> Result<(), GatewayError>;                 // 心跳运行结束
@@ -405,10 +405,31 @@ cache_write_usd_micros_per_mtok = 1250000
 | 新增服务商；改 `base_url`；`enabled` false → true；`models`、`paths` 变宽；`require_stream_usage` true → false；`limits` 变大 | 放宽 |
 | 改 `secret`（包括改成另一个服务商也在用的密钥名，例如让 `xai` 用 `anthropic_api_key`：不新增主机，V9 拦不住，key 却会发往别的服务商） | 放宽 |
 | 删除服务商；`enabled` true → false；上述各项反向 | 收紧 |
-| 降低或删除价格行；`pricing.enabled` true → false；`unpriced` deny → allow | 放宽（会让金额上限更晚触发） |
-| 提高或新增价格行；上述反向 | 收紧 |
+| 降低、删除、新增或调换价格行；`pricing.enabled` true → false；`unpriced` deny → allow | 放宽（金额上限更晚触发；新增的行可能给 `deny` 拒绝的模型定价，或插在更宽的行前面降低费率） |
+| `pricing.enabled` false → true | `unpriced = "allow"` 时收紧（开始计费）；`deny` 时放宽（关着时有金额上限就拒绝一切，开了有价格的模型就放行） |
+| 提高保留下来的价格行的费率；`unpriced` allow → deny | 收紧 |
 | `display_name`、`extra_headers`、`probe` | 中性 |
 | `routes.toml` 的任何改动，只要指向已启用的服务商 | 中性（T02 §4.10） |
+
+**现状（T05-14，[`registry/direction.rs`](../../../crates/andromeda-gateway/src/registry/direction.rs)）**：`models_direction(old, new)` 返回 `DirectionReport { direction, reasons }`。
+`reasons` 列出每一处有方向的改动（服务商、字段、方向），中性的不列；整体方向是 `ChangeDirection::combine` 的合成，有放宽即为放宽。上表之外补充的判定：
+
+- **一律放宽的改动**：`auth`、`family`、`network` 的任何改动，因为 key 可能换一种方式或发往别处。`network` 的两类允许的地址集合互不相交（`upstream/resolve.rs::allowed`），
+  改成 `public` 后同一个主机名可以解析到任何公网地址，V9 却看不到新的 origin，所以两个方向都放宽（#213 评审后改；原先“改成 public 收紧”是错的）。
+- **字段穷尽**：`provider_changes` 解构 `Provider` 与 `ProviderLimits` 的每个字段，新增字段时编译不过，必须先定方向，不会默认成中性（#213 评审后）。中性的有 `display_name`、`extra_headers`、`probe`、`suggested`、`source`、`overridden`。
+- **`models` 收紧**，只当新的每个模式都被旧的某个模式覆盖：模式只有精确名与尾部 `*` 前缀两种，覆盖关系可以精确判定。
+- **`paths`**：省略即全族白名单，所以省略 → 列出为收紧，列出 → 省略为放宽。
+- **`limits.total_timeout_seconds`**：只有两个显式值之间变小才算收紧，涉及缺省值的改动证明不了更短，按放宽。
+- **价格行**：降低、删除或新增放宽，只有保留下来的行提高费率才收紧（#213 评审后：新增原先算收紧，但它可能给 `deny` 拒绝的模型定价，或插在更宽的行前面，例如 `[claude-* @3]` → `[claude-opus-x @1, claude-* @3]`
+  让 claude-opus-x 几乎免费）；两行按 provider 与 models 认作同一行，改了这两项的行视作删一行加一行。行的顺序变了也算放宽，因为同一模型取第一条命中的行。
+  `pricing.enabled` 打开只在 `unpriced = "allow"` 时收紧。
+
+**现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
+- 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
+- `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
+- 探测缓存不用清：缓存键里有结果所用的那一代注册表（条目持有它的 `Arc`），新代际查不到旧代际的结果，跨重载仍在运行的探测写入的也只是旧代际的键（#213 评审后，去掉了 `Prober::forget()`）；
+  旧上限下的服务商许可自然耗尽（§4.8.4 现状）。新预算对下一个请求立即生效，在途请求照样计入（`new_budgets_apply_at_once_and_in_flight_requests_still_count`）；
+  重载测试等到上游真正收到流式请求再重载，不再靠固定的等待。`reload()` 先换注册表再换预算，两把锁之间到达的请求可能用新注册表配旧预算，至多一个请求，接受。
 
 ### 4.5 路由 `routes.toml` 与注入 LISA
 
@@ -617,7 +638,7 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
   T05-9 起 G7 还读出输出上限与回答数（`Prepared.limits`），读不出时 400（`reason = "output_limit"`，§4.8.1 现状）。
 - G9：服务商声明了 `secret` 而密钥库里没有 → 422 `secret_missing`，消息里给出 `andromeda keys add <服务商>`。
-- 网关自己的拒绝用 00 的通用错误形状（`{"error","message","details":{"reason"}}`），服务商形状的错误体随 T05-11。
+- 网关自己的拒绝：路径前缀认出族之后用该族的错误形状（T05-11，§4.9 现状），认不出族的用 00 的通用形状（`{"error","message","details":{"reason"}}`）。
 - T05-7 评审后：
   - **G8 查启用**：服务商存在但 `enabled = false` 一律 422 `provider_unknown`（固定前缀、`/compat/<id>`、`_auto` 三处），即使 key 仍在库里；内置 `local` 默认关闭且没有 key，也因此到不了转发器。
   - **令牌不出 G4**：认证通过后立即删掉 `authorization`、`x-api-key`、`x-goog-api-key` 与 Gemini 的 `key`，转发器与之后的任何日志都拿不到令牌；`Admitted`、`Target` 的 `Debug`
@@ -864,6 +885,7 @@ pub trait UsageLedger: Send + Sync {
     /// 热路径：只读内存，不做 I/O。
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
     /// GET /v2/usage：按小时桶（provider × model × origin）聚合；会话维度取 T03 会话记录。
+    /// 现状（T05-13）：`fn query(&self, q: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>`，见 §4.11.4 现状。
     fn query(&self, q: &UsageQuery) -> Result<UsageReport, LedgerError>;
 }
 ```
@@ -940,6 +962,8 @@ pub trait UsageLedger: Send + Sync {
 | `upstream_unavailable`、`upstream_timeout` | 502、504 | `api_error` | `server_error` | `UNAVAILABLE`、`DEADLINE_EXCEEDED` | 不设 |
 | `upstream_auth_failed` | 上游的 401 或 403 | `authentication_error` / `permission_error` | `invalid_request_error` | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `false` |
 | `internal_error` | 500 | `api_error` | `server_error` | `INTERNAL` | `false` |
+| `storage_unavailable`（审计或账本写不了、卡住，§4.12，00 §4.4） | 503 | `api_error` | `server_error` | `UNAVAILABLE` | `false`（重启 `andromedad` 之前重试无用） |
+| `upstream_error`（服务商自己的错误状态，错误体因命中密钥扫描或被压缩而扣下，§4.6.5） | 服务商的状态 | 按状态：429 `rate_limit_error`，503/529 `overloaded_error`，其余 4xx `invalid_request_error`，5xx `api_error` | 429 `rate_limit_exceeded`，其余同左按类 | 429 `RESOURCE_EXHAUSTED`，503/529 `UNAVAILABLE`，4xx `INVALID_ARGUMENT`，5xx `INTERNAL` | 不设；服务商的 `retry-after` 照传 |
 
 错误类型名与 SDK 对 `x-should-retry`、`retry-after` 的处理都是**待核实**，由契约测试锁定；即使 SDK 不认这个头，重试也只会再被拒一次，不产生花费。
 每个响应另带 `x-andromeda-error: <码>`。说明文字给出修复动作，例如 secret_missing：
@@ -953,6 +977,32 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 
 **紧急停止**（T04 §4.9 第 4 步）：`set_stopped(true)` 后 G3 对新请求返回 503 `stopped`；在途请求经各自的 `watch` 通道立即中止，按上面的中途规则结束，
 已观察到的用量照常记账（`outcome = stopped`）；同时 `revoke_all()`。`set_stopped(false)` 只清标志，令牌由 LISA 重启时重新签发。
+
+**现状（T05-11）**：
+- **错误形状**：`refusal_response(refusal, family)` 按上表给出三族的错误形状，`Refusal::body_for`。只要路由解析出了族就用它的形状，在 G4 之前也是，因为路径本来就是公开的；连族都认不出的请求（未知路径）保持 00 的通用形状。
+  每个回复都带 `x-andromeda-error`。`x-should-retry: false` 不发给 `gateway_busy`、`upstream_unavailable`、`upstream_timeout`，也不发给 `upstream_error`（服务商自己的错误，只是错误体被扣下了，§4.6.5），这些按服务商的状态码由 SDK 决定是否重试。
+  `upstream_error` 的错误类型按它的状态码取：429 为限流，其余 4xx 为请求错误，5xx 为服务端错误。
+- **文案**：`secret_missing` 用上面的原文；预算用 F05 §3.5 的原文（`daily tokens_out budget exhausted (N / L); resets at …` 加 `Operator:` 一行）。日、月、未归属日、来源日分别写作 `daily`、`monthly`、`daily unattributed`、`daily <来源>`，令牌预算写作 `this run's`，令牌预算没有重置时间。
+- **紧急停止**：`StopSwitch`（watch 通道）由 `GatewayParts.stop` 与 `Upstream::with_stop` 共用。
+  - `Gateway::set_stopped(true)` 设开关，G3 据此拒绝新请求，并 `revoke_all()` 撤销所有令牌；吊销写不了时返回错误，但停止照样生效。
+  - 在途的流立即结束，`Outcome::Stopped`，审计记 `outcome: "stopped"`，用量按“断开”的规则估算（§4.8.1 现状）。
+  - 还在等响应头的请求立即得到 503 `stopped`，同样记 `Stopped`。
+- **流式中途出错**（停止、上游断开、帧间或总时限超时）：Anthropic 的事件流在末尾追加一个 `event: error`，正常结束，SDK 照常报错；OpenAI 与 Gemini 的流直接断开，SDK 报流中断。整体（非流式）响应不追加。
+- **#207 复审之后**：
+  - **事件中途截断**：上游的帧是任意字节块，最后转发的一帧可能停在事件中间。追加的 `event: error` 前面总先加一个空行，先结束那个半截事件（没有待处理内容时空行不派发任何东西），否则错误会拼进半截的事件名，被 SDK 当作未知事件忽略，流看似正常结束。
+  - **消息只存一份、有上限**：族形状里的消息只在该族的 `error.message`，`andromeda` 成员只留码与 `details`；消息最多 1 KiB（`MESSAGE_BYTES`），回显客户端模型名的消息另截到 256 字节。
+  - **族在路径前缀就定下**：方法、路由白名单、查询参数、未知的 `/compat/<id>` 这些在前缀之后的拒绝也用该族的形状（`/compat/` 属 OpenAI）。
+  - **停止时尚未发出的请求不计费**：在 G13 排队、停止之后才到转发器的请求，回 503 `stopped`，按 `NotSent` 结束；发送途中才停止的仍记 `Stopped`，因为请求可能已到服务商。
+  - **接线**：`Upstream::new` 必须带 `StopSwitch`，不再有可漏掉的 `with_stop`。
+  - 服务商的 503/529 映射为过载，扣下的 429 保留服务商的 `retry-after`；`Refusal` 的码集中在 `proxy::refusal::CODES`，测试检查每个码都有表中一行，且 crate 不用表外的码。
+- **测试**：
+  - golden 文件 `golden/refusals.json`：每个码（含 `upstream_error` 的各类状态）× 三族与通用形状的响应体和头；`every_code_is_in_the_table_and_no_other_is_used`、`a_message_is_bounded_and_stored_once`、`refusal_headers_tell_the_sdk_whether_to_retry`；
+  - `a_stream_cut_mid_event_still_ends_with_an_error_the_sdk_sees`（按 SSE 规则解析，截在 `event:` 行、`data:` 行、事件之间，以及停止时）与 `other_streams_cut_mid_event_end_in_an_error`；去掉空行这一修复，前一个测试就失败；
+  - `a_request_stopped_before_it_is_sent_is_not_charged`；
+  - `refusals_take_the_shape_of_the_route_asked_for`：G4 之前的 401 也用 Gemini、Anthropic 的形状；
+  - `the_emergency_stop_ends_exchanges_in_flight`：流中途停止时追加 `event: error`，等待头的请求得到 503，两者都记 `Stopped`；
+  - `a_broken_anthropic_stream_ends_with_an_error_event`；
+  - 停止之后旧令牌失效。
 
 ### 4.10 审计
 
@@ -1054,6 +1104,29 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 探测期间 key 被替换则丢弃结果。
 T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
 
+**现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点；`andromedad` 还没有路由它（按角色 harness、operator、host 的路由随网关接入，Track A），`handle` 本身不检查角色。
+`Prober::probe(models, provider, model, caller, now)` 供进程内调用（T08 的 `model.route` 验证项以 `Principal::Kernel` 调用），判定用 `ProbeResult::route_ok()`。与上文的出入与补充（#210 评审后）：
+
+- **经 `Metering` 走普通请求的路径**：探测是一个由网关自己构造的请求，经 `Metering::probe` 发出，走同样的 TLS、地址过滤与上游许可，并照常写 `model.request` 审计（`token_label: "probe"`）。
+  - `models` 探测是辅助请求，不进预算也不记账；`chat` 探测按未归属请求计入日、月与未归属日预算并写账本，与上文一致。
+  - **审计主体是调用方**：`model.request` 的主体取探测的调用方（operator、host、harness 或进程内的 kernel），不再一律写 harness。
+  - **G11（路由准入）只对 operator、host 与 kernel 跳过**：`keys add`（operator）与 T08 的验证项探测的正是还没有路由的模型；harness 发起的探测与它的请求一样经过路由准入（不在路由与 `allow` 里的模型回 403 `model_not_routed`，什么都不发）。
+    #210 复审后写成白名单（`meter::probe_admits_as_route`）：tool、viewer 等其他调用者同样要过路由准入；5 秒缓存的键用同一个判断，跳过准入的结果不会给要过准入的调用者。
+  - 它的标签是新增的 `TokenLabel::Probe`。`TokenStore::issue` 拒绝签发这个标签的令牌（对抗测试 `no_token_is_issued_as_a_probe`），所以没有客户端能把自己的请求冒充成探测。
+- **时限 15 秒**涵盖整个探测，包括在 G13 排队。
+- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`。
+  过期条目在插入时清掉，至多 64 条，满了淘汰最旧的；模型名至多 256 字节（否则 400）。没有 single-flight：同时到达的两个相同探测各发一次。
+- **列表不全时不下结论**：Anthropic 与 OpenAI 族的 `has_more: true`、Gemini 的非空 `nextPageToken`、读不全的正文（超过 4 MiB 或中途断开）、不是列表的正文，`model_listed` 都为 `null`，`models_sample` 为 `null`；
+  `ok` 仍按服务商的状态。所以模型不在第一页时不会被判成“未列出”，T08 的路由检查不会因此误判。
+- **错误种类**：先看网关自己的码，再看服务商的状态。
+  - `secret_missing` → `secret_missing`；`provider_unknown`（被禁用）→ `disabled`；`upstream_auth_failed` → `auth_failed`；`upstream_unavailable` → `network`；`upstream_timeout` → `timeout`；`budget_exhausted`、`gateway_busy` → `rate_limited`；
+  - 服务商的 401/403 → `auth_failed`，404 → `not_found`，429 → `rate_limited`，其余 → `upstream_error`；
+  - 被禁用与没有 key 的服务商不发任何请求。
+- **`last_probe`**：只在 key 没被替换时写入（测试：探测中途替换 key，结果不写入；对照组不替换时写入）。写入失败时保留旧的 `last_probe`，本次结果照样返回给调用方。
+  #210 复审后：只有真正问过服务商的探测才写入。网关自己拒绝的（应答带不是 `upstream_*` 的错误码，例如 G11 的 403）或请求根本没构造出来的不写入，否则 harness 能让一个好 key 在 `keys list` 里显示为失败；超时仍写入（请求已发出）。
+  缓存条目持有它那一代注册表的 `Arc`，所以缓存键里的注册表地址在条目存在期间不会被新的代际复用。
+- **线上格式**：`ProbeResult` 有 golden（`golden/probe_results.json`）。探测的内存许可是本地临时造的，每次至多 4 MiB 的列表缓冲不计入网关 48 MiB 的正文预算（已知局限）。
+
 #### 4.11.4 `GET /v2/usage`（harness、operator、host、viewer）
 
 查询参数：`by=provider|model|session|day`（默认 `provider`）、`since`、`until`（RFC 3339；按小时向下取整，实际窗口在响应里给出）、`session=<id>`。
@@ -1074,6 +1147,22 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 ```
 
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+
+**现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
+**`andromedad` 还没有路由它们**（按角色路由并给出代际号随网关接入，Track A）；`/v2/usage` 需要 `Metering`，#203 合入之后才可以接（#201 的约定）。与上文的出入与补充（#212 评审后）：
+
+- **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
+- **`/v2/models/routes`**：
+  - `warnings` 用代际编译时的 `Finding`；其中的 `secret_missing` 按此刻存着的 key 重新算，因为编译之后录入或删除了 key，旧结论就不对了。
+  - `lisa_env` 是 `LisaModelEnv::model_vars()`，只有模型名类变量。
+- **`/v2/usage`**：
+  - 行由 `Metering::usage_rows`（即 `UsageLedger::query`，§4.8.4，T03 的按小时桶，`andromedad` 的适配器负责）给出；`Metering` 只暴露读这一面。`UsageRow` 的 `failed`、`estimated_requests` 与缓存 token 是 `Option`：账本不记的为 `null`，不写成 0（T03 的小时桶只存 `Usage`）。合计（`totals.failed`）只要有一行为 `null` 就为 `null`（ADR 0007，#212 复审后）：只加有值的行，读起来会像是全部请求里的失败数；没有行时为 0。
+  - `budgets` 来自 `Metering::budget_report`：日、月、未归属日，以及部署配置里每个来源的日预算，只列有上限的作用域；`used` 含在途请求，列出 `Usage` 的全部维度（`exhausted` 指的维度一定在其中）。来源日预算的在途数只算网关认得出的 `heartbeat`。
+    先锁在途计数再读账本总数（与 `precheck` 相同），刚结算的请求不会两边都漏掉；账本给的总数少于所问时 500 `internal_error`，`details.reason = "ledger_totals"`（#201 的失败即关闭，不说成“没用过”）。
+  - 窗口：`until` 缺省为现在，向上取整到小时；`since` 缺省为 `until` 当天的 00:00Z（所以只给一个更早的 `until` 也有意义），向下取整到小时；`since` 不早于 `until` 时 400。查询参数按 `%XX` 解码，字面的 `+` 原样保留：偏移写 `+01:00` 或 `%2B01:00` 都可以。
+  - 未知、重复或读不了的参数一律 400；账本读不了时 503 `storage_unavailable`。
+  - **会话类查询只给 operator 与 host**（白名单，#212 评审后；tool、kernel、viewer、harness 问 `by=session` 或 `session=` 都是 403）。harness 查看自己会话的部分随 T05-16 到来；在那之前 harness 拿到的是全局行（mode B 下用量都未归属），
+    T09-4 的 `this_session_only` 会在 `session=` 上得到 403，并如实说明没有按会话过滤（#220）。
 
 ### 4.12 失败路径
 
