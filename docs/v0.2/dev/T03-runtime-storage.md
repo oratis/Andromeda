@@ -681,8 +681,8 @@ pub enum SessionError {
 **现状（T03-8 第一部分：`maintain`）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs)、
 [`sessions/store.rs`](../../../crates/andromeda-runtime/src/sessions/store.rs)，测试同上（`maintain_*`）。
 
-- **`maintain(now) -> MaintainReport`** 按 §4.9.4 的顺序执行，在自己的任务里跑完；某一步的存储失败返回错误，之前各步已做的保持（下一轮接着做）。
-  `MaintainReport` 列出 `expired`、`expired_kept`、`idle_closed`、`finished`、`deleted_closed`、`evicted` 的会话与 `audit_segments_pruned`、`ledger_files_folded` 的个数，供 T04 写日志。
+- **`maintain(now) -> MaintainReport`** 按 §4.9.4 的顺序执行，在自己的任务里跑完。**各步、步内的各会话互不牵连**（#205 评审）：失败记进 `failed[{step, session, error}]`
+  并打警告日志，其余照做（写者失败、磁盘满时保留期照样删）；只有服务已停时整个调用返回错误。`MaintainReport` 列出 `expired`、`expired_kept`、`idle_closed`、`finished`、`deleted_closed`、`evicted` 的会话与 `audit_segments_pruned`、`ledger_files_folded` 的个数，供 T04 写日志。
 - **到期的 Web 根会话不关闭**（与本节初稿的偏离）：带 `client_ref` 且没有父会话的会话到期时只列进 `expired_kept`，不关闭。原因：关闭后该引用空出（T03-7），
   下一次 `POST /v2/sessions` 就会以同一引用建一个**没有污点**的新会话，Web 对话的污点就此丢掉（放宽）。留着它，引用照旧指向它，调用以 `envelope_expired` 拒绝，污点不丢。
   代价是这样的对话到期后只能由 harness 或 operator 关闭再重开；到期后的去留（例如关闭并让同一引用的下一个会话继承前任的污点）待协调方定夺，定下后改这里与 §4.9.4 第 1 步。
@@ -693,6 +693,7 @@ pub enum SessionError {
   会话仍在打开表里，下一次请求重新载入（§4.7.2 的“载入”）。正在用的（锁被占）这一轮跳过。按 `cache_bytes` 的总量逐出尚未实现，只按闲置时间。
 - **保留期**（第 3 步）：`SessionDirs::closed_inventory()` 列出 `closed/` 下每个会话的关闭时刻（取检查点里的 `closed.at`，没有检查点时取目录的修改时间）与字节数，按时间排序；
   先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
+  写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
   `delete_closed` 删目录后同步 `closed/`。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
 - **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
 - **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；

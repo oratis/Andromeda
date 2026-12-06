@@ -191,6 +191,34 @@ pub struct MaintainReport {
     pub ledger_files_folded: usize,
     /// Sessions that left memory (step 5).
     pub evicted: Vec<SessionId>,
+    /// Steps (or sessions within a step) that failed; every other step and
+    /// session still ran.
+    pub failed: Vec<MaintainFailure>,
+}
+
+/// One failure during `maintain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MaintainFailure {
+    /// `expire`, `idle_close`, `finish`, `evict`, `retention`,
+    /// `audit_prune` or `ledger_compact`.
+    pub step: &'static str,
+    pub session: Option<SessionId>,
+    pub error: String,
+}
+
+impl MaintainReport {
+    fn fail(
+        &mut self,
+        step: &'static str,
+        session: Option<SessionId>,
+        error: &dyn std::fmt::Display,
+    ) {
+        self.failed.push(MaintainFailure {
+            step,
+            session,
+            error: error.to_string(),
+        });
+    }
 }
 
 /// What `POST /v2/sessions` answered: a new session (201) or the open
@@ -2737,8 +2765,12 @@ impl SessionService {
     /// after their record, evict idle sessions from memory, delete closed
     /// sessions past retention, prune the audit log and fold the ledger.
     ///
+    /// Each step, and each session within a step, runs on its own: a
+    /// failure is logged and reported in `failed`, and the rest still runs
+    /// (retention, say, while the writer is failed and the disk full).
+    ///
     /// # Errors
-    /// Storage failures; what was done before stays done.
+    /// Only when the request cannot run at all (the service stopped).
     pub async fn maintain(&self, now: DateTime<Utc>) -> Result<MaintainReport, SessionError> {
         self.detached(move |s| async move { s.maintain_inner(now).await })
             .await
@@ -2767,44 +2799,45 @@ impl SessionService {
             match self.close_inner(Principal::Kernel, id, None, now).await {
                 Ok(ack) if ack.audit_seq.is_some() => report.expired.push(id),
                 Ok(_) | Err(SessionError::NotFound(_)) => {}
-                Err(e) => return Err(e),
+                Err(e) => report.fail("expire", Some(id), &e),
             }
         }
         // 1a. Idle subagents.
-        report.idle_closed = self
-            .close_idle_inner(now)
-            .await?
-            .into_iter()
-            .map(|a| a.session)
-            .collect();
+        match self.close_idle_inner(now).await {
+            Ok(acks) => report.idle_closed = acks.into_iter().map(|a| a.session).collect(),
+            Err(e) => report.fail("idle_close", None, &e),
+        }
         // 2 and 5: finish failed closes; evict idle sessions.
-        self.finish_and_evict(now, &mut report).await?;
+        self.finish_and_evict(now, &mut report).await;
         // 3. Retention of closed sessions.
-        report.deleted_closed = self.prune_closed(now)?;
+        self.prune_closed(now, &mut report).await;
         // 4. Audit retention and ledger folding (blocking I/O off the workers).
-        report.audit_segments_pruned = self.inner.audit.prune(now).await?.len();
+        match self.inner.audit.prune(now).await {
+            Ok(pruned) => report.audit_segments_pruned = pruned.len(),
+            Err(e) => report.fail("audit_prune", None, &e),
+        }
         let usage = self.inner.usage.clone();
         let (raw, aggregate) = (
             self.inner.cfg.raw_retain_days,
             self.inner.cfg.aggregate_retain_days,
         );
-        report.ledger_files_folded =
-            tokio::task::spawn_blocking(move || usage.compact(now, raw, aggregate))
-                .await
-                .map_err(|_| SessionError::Store(StoreError::Writer(WriterError::Stopped)))??
-                .len();
+        match tokio::task::spawn_blocking(move || usage.compact(now, raw, aggregate)).await {
+            Ok(Ok(folded)) => report.ledger_files_folded = folded.len(),
+            Ok(Err(e)) => report.fail("ledger_compact", None, &e),
+            Err(e) => report.fail("ledger_compact", None, &e),
+        }
+        for f in &report.failed {
+            tracing::warn!(step = f.step, session = ?f.session, error = %f.error, "maintenance step failed");
+        }
         Ok(report)
     }
 
     /// Step 2 (a close that failed after its `closed` record, still in
     /// memory) and step 5 (sessions with no record for
     /// `idle_evict_seconds`: checkpoint, release the log, empty the slot;
-    /// the next request loads them again). Busy sessions are skipped.
-    async fn finish_and_evict(
-        &self,
-        now: DateTime<Utc>,
-        report: &mut MaintainReport,
-    ) -> Result<(), SessionError> {
+    /// the next request loads them again). Busy sessions are skipped; a
+    /// session that fails is reported and the others still run.
+    async fn finish_and_evict(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
         let evict_before = i64::try_from(self.inner.cfg.idle_evict_seconds)
             .ok()
             .and_then(chrono::TimeDelta::try_seconds)
@@ -2827,7 +2860,10 @@ impl SessionService {
             match self.ready(id, &mut guard).await {
                 Ok(()) => {}
                 Err(SessionError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    report.fail("finish", Some(id), &e);
+                    continue;
+                }
             }
             let Some(live) = guard.as_ref() else {
                 continue;
@@ -2837,50 +2873,74 @@ impl SessionService {
                 match self.close_inner(Principal::Kernel, id, None, now).await {
                     Ok(_) => report.finished.push(id),
                     Err(SessionError::NotFound(_)) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => report.fail("finish", Some(id), &e),
                 }
                 continue;
             }
             if evict_before.is_none_or(|t| active_at > t) {
                 continue;
             }
-            let head = self.inner.writer.remove_log(log_id(id)).await?;
+            let head = match self.inner.writer.remove_log(log_id(id)).await {
+                Ok(head) => head,
+                Err(e) => {
+                    report.fail("evict", Some(id), &e);
+                    continue;
+                }
+            };
             // A checkpoint that cannot be written (or does not match the
             // head) only makes the next load replay more of the log.
             let _ = self.inner.dirs.write_checkpoint(&live.state, &head);
             *guard = None;
             report.evicted.push(id);
         }
-        Ok(())
     }
 
     /// Step 3: delete closed sessions older than `retain_closed_days`, then
-    /// the oldest while `closed/` exceeds `retain_closed_max_bytes`, each
-    /// under its closed-log lock so no late record is being appended.
-    fn prune_closed(&self, now: DateTime<Utc>) -> Result<Vec<SessionId>, SessionError> {
+    /// the oldest while `closed/` exceeds `retain_closed_max_bytes`. A
+    /// session is skipped (until the next run) while its closed-log lock is
+    /// held, while it is still in memory, or while the writer still holds
+    /// its log (a late append whose release failed): its directory is never
+    /// deleted under an open log.
+    async fn prune_closed(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
         let cfg = &self.inner.cfg;
         let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
-        let inventory = self.inner.dirs.closed_inventory()?;
+        let inventory = match self.inner.dirs.closed_inventory() {
+            Ok(i) => i,
+            Err(e) => return report.fail("retention", None, &e),
+        };
         let mut total: u64 = inventory.iter().map(|e| e.bytes).sum();
-        let mut deleted = Vec::new();
+        let due =
+            |at: DateTime<Utc>, total: u64| at < cutoff || total > cfg.retain_closed_max_bytes;
+        if !inventory.iter().any(|e| due(e.at, total)) {
+            return;
+        }
+        let held = match self.inner.writer.heads().await {
+            Ok(heads) => heads,
+            Err(e) => return report.fail("retention", None, &e),
+        };
         for entry in inventory {
-            if entry.at >= cutoff && total <= cfg.retain_closed_max_bytes {
+            if !due(entry.at, total) {
+                continue;
+            }
+            if held.contains_key(&log_id(entry.id)) || self.slot(entry.id).is_some() {
                 continue;
             }
             let lock = self.closed_lock(entry.id);
-            let Ok(held) = lock.try_lock() else {
+            let removed = match lock.try_lock() {
+                Ok(_held) => Some(self.inner.dirs.delete_closed(entry.id)),
                 // A late record is being appended now: next time.
-                drop(lock);
-                continue;
+                Err(_) => None,
             };
-            let removed = self.inner.dirs.delete_closed(entry.id);
-            drop(held);
             self.release_closed_lock(entry.id, lock);
-            removed?;
-            total = total.saturating_sub(entry.bytes);
-            deleted.push(entry.id);
+            match removed {
+                Some(Ok(())) => {
+                    total = total.saturating_sub(entry.bytes);
+                    report.deleted_closed.push(entry.id);
+                }
+                Some(Err(e)) => report.fail("retention", Some(entry.id), &e),
+                None => {}
+            }
         }
-        Ok(deleted)
     }
 
     /// The ids of the open sessions, for T04 and `maintain`.

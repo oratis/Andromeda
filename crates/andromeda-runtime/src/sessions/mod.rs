@@ -19,9 +19,9 @@ pub use record::{
 };
 pub use service::{
     AuthorizedCall, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS, ExecLookup,
-    FullView, MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView,
-    SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput,
-    TaintView, request_digest,
+    FullView, MaintainFailure, MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport,
+    RecentCallView, SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck,
+    TaintInput, TaintView, request_digest,
 };
 pub use state::{CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState};
 pub use store::{

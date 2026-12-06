@@ -21,7 +21,7 @@ use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
     GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
-    SessionDirs, SessionError, SessionService, SessionView, TaintInput,
+    SessionDirs, SessionError, SessionService, SessionView, TaintInput, log_id,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -2275,14 +2275,12 @@ async fn maintain_finishes_only_closes_that_reached_the_disk() {
     let retry = async || {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                match k.svc.maintain(now()).await {
-                    Ok(r) => break r,
-                    // The writer recovers at its next probe.
-                    Err(SessionError::Store(_)) => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    Err(e) => panic!("{e}"),
+                let r = k.svc.maintain(now()).await.unwrap();
+                if r.failed.is_empty() {
+                    break r;
                 }
+                // The writer recovers at its next probe.
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -2339,5 +2337,59 @@ async fn maintain_finishes_only_closes_that_reached_the_disk() {
     assert_eq!(c.closed.unwrap().reason, CloseReason::Harness);
     assert_eq!(k.usage.allocations(), vec![]);
     assert_eq!(k.svc.open_sessions(), BTreeSet::from([parent]));
+    k.stop().await;
+}
+
+/// Review (#205): every maintenance step runs on its own. With the writer
+/// failed, the expiry close fails and is reported, and retention (which
+/// needs no writer) still deletes what is due.
+#[tokio::test]
+async fn a_failing_step_does_not_stop_the_others() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let old = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, old, None, now())
+        .await
+        .unwrap();
+    let open = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let later = now() + TimeDelta::days(8);
+    let report = k.svc.maintain(later).await.unwrap();
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|f| f.step == "expire" && f.session == Some(open)),
+        "{report:?}"
+    );
+    assert_eq!(report.deleted_closed, [old]);
+    k.stop().await;
+}
+
+/// Review (#205): retention never deletes a closed session whose log the
+/// writer still holds (a late append whose release failed).
+#[tokio::test]
+async fn retention_skips_a_log_the_writer_still_holds() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    k.writer
+        .add_log(log_id(id), k.dirs.reopen_closed(id).unwrap())
+        .await
+        .unwrap();
+    let later = now() + TimeDelta::days(8);
+    assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, NONE);
+    assert!(k.dirs.closed_dir(id).exists());
+    k.writer.remove_log(log_id(id)).await.unwrap();
+    assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [id]);
+    assert!(!k.dirs.closed_dir(id).exists());
     k.stop().await;
 }
