@@ -1381,7 +1381,7 @@ impl ExecService {
 - 环境变量只记名字，不记值；参数只记前 1 KiB 的预览与摘要，完整动作在 T03 的会话事件日志里。
 - `tty`：执行是否有终端（§4.12.10）；有终端时 `exec.finished` 另带 `pty_bytes`。键盘输入不进审计。
 - 被 §4.12.3 拒绝的请求记 `exec.rejected`（§10 #5 已在 00 采纳）。
-- apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。
+- apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称与 `approval: {change, generation, purpose}`（`purpose` 为 `apply` 或 `undo`，#289）；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。
 - 在途表 `$ANDROMEDA_HOME/kernel/exec/inflight.json`（§10 #7）：`exec.started` 之后加入、`exec.finished` 之后移除，原子重写。守护进程启动时对表里残留的每一项补写 `exec.finished`，`reason = "orphaned"`。
 
 ### 4.16 并发、持久化与性能预算

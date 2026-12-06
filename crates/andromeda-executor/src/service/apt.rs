@@ -53,8 +53,12 @@ pub enum AptPurpose {
     /// removals.
     #[default]
     Apply,
-    /// Undoes an apply of the change: removes some of what it installed,
-    /// never anything else, and installs nothing.
+    /// Undoes an apply of the change: removes names listed among the
+    /// change's installs (`AptDiff::install`), and installs nothing. The
+    /// executor checks the names against that list only; what the apply
+    /// actually installed is the caller's to know (T08-10's undo), and apt
+    /// still takes the reverse dependencies of what it removes (#289
+    /// review).
     Undo,
 }
 
