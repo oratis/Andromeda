@@ -92,7 +92,7 @@ workspace_group = "andromeda-ws"
 
 [listen]
 control = "/run/andromeda/andromedad.sock"
-viewer = "/run/andromeda/viewer.sock"   # 留空则不开只读接口
+viewer = ""                              # v0.2.0 默认关闭；写上路径（如 "/run/andromeda/viewer.sock"）才开只读接口
 gateway = "127.0.0.1:7780"
 legacy_tasks_tcp = ""                   # 留空 = 不开 v0.1 的 TCP 监听
 
@@ -143,7 +143,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 失败文案与退出码在 [`startup.rs`](../../../crates/andromeda-daemon/src/startup.rs)（F07 §3.5 的表逐行锁定）。
 每个键都带默认值，只写 `schema = 1` 的文件也合法；默认值一览见 [`tests/fixtures/andromedad.toml`](../../../crates/andromeda-daemon/tests/fixtures/andromedad.toml)。与上面示例的差别：
 
-- `[listen] control`、`viewer` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径；`viewer = ""` 关闭只读接口。
+- `[listen] control` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径。只读接口 `viewer` **v0.2.0 默认关闭**（协调方决定，2026-12-06：它是 0666、不认证的），省略或为空都不开，写上套接字路径（布局值见 `Paths::viewer_socket`）才开。
 - `[paths]` 的形状与 T01 `PathsConfig` 相同（`home`、`runtime_dir`、`workspace`、`workspace_aliases`、`bin_dir`、`lib_dir`、`cache_dir`），与 T15、T16 的配置一致；顶层不再有 `home`、`runtime_dir`。
 - `[storage] [sessions] [audit] [usage]` 按 T03 §5 带类型解析；`[secrets] [gateway]`（T05）与 `[executor]`（T06）先作为原始表保留，
   由所属模块接入时用自己的 `deny_unknown_fields` 类型校验（T05 的类型在 #99）。其余未知段与未知键一律拒绝，错误按 F07 §3.5 写作 `<路径> line N: unknown field "foo" in [listen]`。
@@ -318,6 +318,13 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
   方法核对（404）→ 只读监听口只放行 GET、HEAD（403）→ 主体列表（403）→ 紧急停止（503）→ 请求体上限 → 处理函数。
   限速排在主体检查之前，是为了让被拒的请求同样计数，防止 403 洪水拖慢判定。
 - **与 §4.5 的偏离**：`viewer` 没有单独的表，而是主表里的主体之一；允许 `viewer` 的行全部是 GET（测试断言），只读监听口上的非 GET、HEAD 请求在中间件里直接 403。脱敏 DTO 随 T04-13（M3）。
+- **`viewer` 的两条规则（协调方决定，2026-12-06）**：
+  - **只读监听口 v0.2.0 默认关闭**：`[listen] viewer` 省略或为空都不开，部署配置写上套接字路径才开（它是 0666、不认证的）。v0.2.0 里没有东西依赖它（CLI、doctor、启动测试、T17 的门都不用；cli 镜像本来就写了 `viewer = ""`）。
+  - **没有脱敏器就不给 `viewer`**，由代码保证而不是文档约定：[`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `VIEWER_REDACTORS` 登记了哪些行由处理函数为 `viewer` 脱敏、在哪里
+    （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
+    `tests/boot.rs` 的 `every_served_viewer_row_has_a_redactor` 遍历内核实际挂上的行（`Booted::mounted`），任何允许 `viewer`、已挂上、却没有脱敏器的行都让它失败；
+    `tests/endpoints.rs` 的 `a_viewer_row_without_a_redactor_answers_403` 断言执行。新挂一个对 `viewer` 开放的读接口，必须同时写好脱敏并登记，否则 `viewer` 拿不到它。T04-13（v0.3）的只读 DTO 照此登记。
+- **签名批准推迟到 v0.4**（协调方决定，2026-12-06，随 T16）：`POST /v2/approvals/{id}/signed-decide` 与 `/v2/approvers` 三行按 00 §4.3 留在表里，v0.2.0 不挂（404）。
 - 紧急停止期间**全部 GET、HEAD 放行**，包括方法不限的 v0.1 路由；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
 - 表里不表达“仅自己会话”“仅提出者”“脱敏”这类资源级限制，它们在处理函数里检查（见 00 §4.3 主体一栏的括注）。
 - 请求体上限：`Default` = `[limits] request_body_bytes`，`Change` = `change_body_bytes`，`Secret` = 16 KiB（T05 §4.3），GET 不接受请求体。

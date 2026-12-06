@@ -789,3 +789,26 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
+
+/// Coordinator, 2026-12-06: every row this kernel serves that the table
+/// opens to `viewer` has a viewer redactor; a route mounted without one
+/// fails here (and answers viewer 403 regardless). The read-only listener
+/// is off unless the deployment names it.
+#[tokio::test]
+async fn every_served_viewer_row_has_a_redactor() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let mounted = kernel.mounted();
+    assert!(mounted.iter().any(|e| e.path() == "/v2/health"));
+    let bare: Vec<&str> = mounted
+        .iter()
+        .filter(|e| e.allows(andromeda_core::Principal::Viewer) && !e.viewer_redacted())
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(
+        bare,
+        Vec::<&str>::new(),
+        "served to viewer without a redactor"
+    );
+    kernel.stop("test").await;
+}
