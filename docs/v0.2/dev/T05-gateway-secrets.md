@@ -864,6 +864,7 @@ pub trait UsageLedger: Send + Sync {
     /// 热路径：只读内存，不做 I/O。
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
     /// GET /v2/usage：按小时桶（provider × model × origin）聚合；会话维度取 T03 会话记录。
+    /// 现状（T05-13）：`fn query(&self, q: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>`，见 §4.11.4 现状。
     fn query(&self, q: &UsageQuery) -> Result<UsageReport, LedgerError>;
 }
 ```
@@ -1125,6 +1126,22 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 ```
 
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+
+**现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
+**`andromedad` 还没有路由它们**（按角色路由并给出代际号随网关接入，Track A）；`/v2/usage` 需要 `Metering`，#203 合入之后才可以接（#201 的约定）。与上文的出入与补充（#212 评审后）：
+
+- **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
+- **`/v2/models/routes`**：
+  - `warnings` 用代际编译时的 `Finding`；其中的 `secret_missing` 按此刻存着的 key 重新算，因为编译之后录入或删除了 key，旧结论就不对了。
+  - `lisa_env` 是 `LisaModelEnv::model_vars()`，只有模型名类变量。
+- **`/v2/usage`**：
+  - 行由 `Metering::usage_rows`（即 `UsageLedger::query`，§4.8.4，T03 的按小时桶，`andromedad` 的适配器负责）给出；`Metering` 只暴露读这一面。`UsageRow` 的 `failed`、`estimated_requests` 与缓存 token 是 `Option`：账本不记的为 `null`，不写成 0（T03 的小时桶只存 `Usage`）。合计（`totals.failed`）只要有一行为 `null` 就为 `null`（ADR 0007，#212 复审后）：只加有值的行，读起来会像是全部请求里的失败数；没有行时为 0。
+  - `budgets` 来自 `Metering::budget_report`：日、月、未归属日，以及部署配置里每个来源的日预算，只列有上限的作用域；`used` 含在途请求，列出 `Usage` 的全部维度（`exhausted` 指的维度一定在其中）。来源日预算的在途数只算网关认得出的 `heartbeat`。
+    先锁在途计数再读账本总数（与 `precheck` 相同），刚结算的请求不会两边都漏掉；账本给的总数少于所问时 500 `internal_error`，`details.reason = "ledger_totals"`（#201 的失败即关闭，不说成“没用过”）。
+  - 窗口：`until` 缺省为现在，向上取整到小时；`since` 缺省为 `until` 当天的 00:00Z（所以只给一个更早的 `until` 也有意义），向下取整到小时；`since` 不早于 `until` 时 400。查询参数按 `%XX` 解码，字面的 `+` 原样保留：偏移写 `+01:00` 或 `%2B01:00` 都可以。
+  - 未知、重复或读不了的参数一律 400；账本读不了时 503 `storage_unavailable`。
+  - **会话类查询只给 operator 与 host**（白名单，#212 评审后；tool、kernel、viewer、harness 问 `by=session` 或 `session=` 都是 403）。harness 查看自己会话的部分随 T05-16 到来；在那之前 harness 拿到的是全局行（mode B 下用量都未归属），
+    T09-4 的 `this_session_only` 会在 `session=` 上得到 403，并如实说明没有按会话过滤（#220）。
 
 ### 4.12 失败路径
 

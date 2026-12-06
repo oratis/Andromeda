@@ -34,6 +34,7 @@ use std::time::Duration;
 use andromeda_core::{Principal, ProviderId, Usage};
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Response};
+use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -49,7 +50,7 @@ use crate::token::TokenLabel;
 use crate::upstream::{MakeTap, Outcome, Tap, TappedForward};
 use crate::usage::{Metered, Source, Tokens, UsageTap};
 
-pub use budget::{Budgets, LedgerKey};
+pub use budget::{BudgetReport, Budgets, LedgerKey, ShortTotals};
 use budget::{Counts, InFlight};
 
 /// Mode A's header (§4.7); T05-16 reads it.
@@ -102,6 +103,53 @@ pub trait UsageLedger: Send + Sync + 'static {
 
     /// The use so far under each key, from memory: G12's hot path.
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
+
+    /// `GET /v2/usage`'s rows (§4.11.4): model usage in the window,
+    /// grouped as asked (T03's hourly buckets).
+    ///
+    /// # Errors
+    /// When the ledger cannot be read.
+    fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>;
+}
+
+/// What `GET /v2/usage` groups by (§4.11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBy {
+    Provider,
+    Model,
+    Session,
+    Day,
+}
+
+/// One `GET /v2/usage` question (§4.11.4): whole hours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageQuery {
+    pub by: UsageBy,
+    pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    pub session: Option<andromeda_core::SessionId>,
+}
+
+/// One row of `GET /v2/usage` (§4.11.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UsageRow {
+    /// The group: `{"provider": …}`, `{"provider", "model"}`,
+    /// `{"session": …}` or `{"day": …}`.
+    pub key: std::collections::BTreeMap<String, String>,
+    pub requests: u64,
+    /// Requests that ended in an error status or another failure. The
+    /// fields below are `None` when the ledger does not record them (T03's
+    /// hourly buckets hold `Usage` only): `null`, never a made-up 0
+    /// (#212 review).
+    pub failed: Option<u64>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// Requests whose usage was estimated (§4.8.1).
+    pub estimated_requests: Option<u64>,
+    pub cost_usd_micros: u64,
 }
 
 /// The current time; tests replace it to cross a day or a month.
@@ -311,6 +359,26 @@ impl Metering {
         })
         .await
         .is_ok()
+    }
+
+    /// The global budgets with a limit, their use (the ledger's totals and
+    /// the requests in flight) and when they reset: `GET /v2/usage`'s
+    /// `budgets` (§4.11.4).
+    ///
+    /// # Errors
+    /// [`ShortTotals`] when the ledger answers fewer totals than
+    /// asked.
+    pub fn budget_report(&self, now: DateTime<Utc>) -> Result<Vec<BudgetReport>, ShortTotals> {
+        let budgets = Arc::clone(&self.budgets.read().unwrap_or_else(PoisonError::into_inner));
+        budget::report(&budgets, &self.counts, self.ledger.as_ref(), now)
+    }
+
+    /// `GET /v2/usage`'s rows; only the ledger's reading side is shown.
+    ///
+    /// # Errors
+    /// When the ledger cannot be read.
+    pub fn usage_rows(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+        self.ledger.query(query)
     }
 
     /// Whether a ledger failure has closed the gateway.
