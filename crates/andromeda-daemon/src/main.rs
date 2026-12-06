@@ -16,11 +16,11 @@ use tracing_subscriber::EnvFilter;
 struct Args {
     /// v2 deployment configuration (T04 §4.2). Defaults to the platform path.
     ///
-    /// Selects the v2 control plane. Until the v2 startup sequence lands
-    /// (T04-4) only `--check` is supported with it; without either flag the
-    /// v0.1 task API below starts as before. `ANDROMEDA_CONFIG` is honoured
-    /// from T04-4 on: until then setting it must not stop the v0.1 service.
-    #[arg(long)]
+    /// Selects the v2 control plane: with `--check` only the checks run,
+    /// otherwise the v2 startup sequence (T04 §4.3). Also taken from
+    /// `ANDROMEDA_CONFIG` (00 §6). Without either the v0.1 task API below
+    /// starts as before.
+    #[arg(long, env = "ANDROMEDA_CONFIG")]
     config: Option<PathBuf>,
     /// Check the deployment configuration and the state volume, print the
     /// result and exit without starting any service.
@@ -85,7 +85,7 @@ struct Args {
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     if args.check || args.config.is_some() {
-        return v2(&args);
+        return v2(&args).await;
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -107,7 +107,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 /// The v2 entry point. Startup failures go to stderr in the F07 §3.5 shape.
-fn v2(args: &Args) -> std::process::ExitCode {
+async fn v2(args: &Args) -> std::process::ExitCode {
     use andromeda_daemon::startup::exit;
     let layout = andromeda_core::install_layout()
         // Development hosts without a system layout check against the Linux defaults.
@@ -123,13 +123,30 @@ fn v2(args: &Args) -> std::process::ExitCode {
         },
     };
     if !args.check {
-        eprintln!(
-            "andromedad: --config without --check is not supported by this build; the v2 \
-             startup sequence is not implemented yet (T04-4). Run `andromedad --check --config {}`, \
-             or start without --config for the v0.1 task API.",
-            config.display()
-        );
-        return std::process::ExitCode::from(exit::USAGE);
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .with_writer(std::io::stderr)
+            .init();
+        let env = andromeda_daemon::boot::BootEnv {
+            layout,
+            config_owner: andromeda_daemon::config::TrustedOwner::ROOT,
+            accounts: Box::new(andromeda_daemon::accounts::FileAccountDb::system()),
+            uid: rustix::process::geteuid().as_raw(),
+            now: chrono::Utc::now(),
+        };
+        let result = match andromeda_daemon::boot::boot(&config, env).await {
+            Ok(kernel) => kernel.serve(shutdown_signal()).await,
+            Err(failure) => Err(failure),
+        };
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(failure) => {
+                eprintln!("{failure}");
+                std::process::ExitCode::from(failure.exit_code)
+            }
+        };
     }
     match andromeda_daemon::check::run(
         &config,
