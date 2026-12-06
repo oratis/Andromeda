@@ -372,7 +372,6 @@ struct Kernel {
     writer: Writer,
     usage: UsageStore,
     dirs: SessionDirs,
-    ctx: Arc<Context>,
 }
 
 struct Volume {
@@ -451,7 +450,6 @@ impl Volume {
         let approvals = Arc::new(Approvals::default());
         let ctx = context(self.posture);
         let audit = log.clone();
-        let ctx = context(self.posture);
         let svc = SessionService::start(
             dirs.clone(),
             writer.clone(),
@@ -477,7 +475,6 @@ impl Volume {
             writer,
             usage,
             dirs,
-            ctx,
         }
     }
 }
