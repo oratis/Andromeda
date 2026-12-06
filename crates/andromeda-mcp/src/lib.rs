@@ -11,21 +11,37 @@
 //! an async runtime (T10 §9 Q1): the `andromeda` binary stays free of a
 //! runtime, and the server never handles more than a few calls at once.
 
+pub mod exec;
+#[cfg(test)]
+mod golden;
 mod protocol;
 pub mod query;
 mod result;
 mod server;
 mod session;
+#[cfg(test)]
+mod tests;
 
 pub use protocol::{PROTOCOL_VERSIONS, negotiate};
 pub use result::{
     DIFF_BYTES, LIST_ITEMS, MAX_TEXT_BYTES, Output, STDERR_BYTES, STDOUT_BYTES, ToolError,
     cap_diffs, failure, redact,
 };
-pub use server::{CallContext, Config, Handler, Shutdown, Tool, serve, serve_with};
+pub use server::{CallContext, Config, Handler, Shutdown, Tool, refer, serve, serve_with};
 pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;
+
+/// Every tool this server offers, in T09 §4.5.1's order: execution (T09-5)
+/// and the queries (T09-4). Changes and generations (T09-6, T09-7) join at
+/// M2. Their names, descriptions and schemas are what the model reads, so
+/// `golden/tools-list.json` locks them (T09 §6).
+#[must_use]
+pub fn tools() -> Vec<Tool> {
+    let mut tools = exec::tools();
+    tools.extend(query::tools());
+    tools
+}
 
 /// HTTP methods of the control interface the tools use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,4 +78,29 @@ pub trait ControlApi: Send + Sync {
     /// Returns an [`ApiError`] for any failure; the server maps it to a tool
     /// error (T09 §4.4.4).
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError>;
+
+    /// Sends one request whose 2xx answer is NDJSON (`POST /v2/exec`, T06
+    /// §4.12.6) and returns its lines as they arrive. A stream that breaks
+    /// off, or ends inside a line, yields an error as its last item; a
+    /// clean end is just the end (the caller knows its final event). The
+    /// failures before the answer are those of [`ControlApi::request`].
+    ///
+    /// The default refuses: an interface without streams offers no
+    /// execution tools.
+    ///
+    /// # Errors
+    /// Returns an [`ApiError`] when the request fails or is answered with
+    /// an error.
+    fn stream(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Frames, ApiError> {
+        let _ = (method, path, body);
+        Err(ApiError {
+            status: None,
+            code: Some("internal_error".to_owned()),
+            message: "this control interface cannot stream".to_owned(),
+            details: None,
+        })
+    }
 }
+
+/// The lines of an NDJSON answer ([`ControlApi::stream`]).
+pub type Frames = Box<dyn Iterator<Item = Result<Value, ApiError>> + Send>;
