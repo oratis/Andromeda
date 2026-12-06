@@ -529,6 +529,7 @@ $ andromeda audit verify
     - 数据先按到达顺序写进同目录的 `.<名字>.partial-<pid>`：以 0600、`O_EXCL` 新建，不在内存里攒整份，写完 `fsync`。
     - 校验通过后用 `link(2)` 以原名发布（`link` 从不替换已有文件），删掉临时名，再 `fsync` 所在目录。
     - 所以中断、崩溃或被杀时，原名下不会出现不完整的文件：最多留下带 `.partial-` 的临时文件。任何报出的失败（中断、缺末行、末行不符、守护进程拒绝、写盘失败）都会删掉临时文件并说明。
+    - 不支持硬链接的文件系统（exFAT、vfat、部分 SMB/FUSE）上发布会失败：导出已经流完、`audit.exported` 已经写了，报错并删掉临时文件，不退回会替换文件的 `rename`。
   - **完整性**：NDJSON 必须以末行结束，末行要与收到的内容一致。CSV 必须以 `export_end` 行结束，该行 `data_json` 里的 `sha256` 必须等于此前全部字节的 sha256；分块完整但缺这一行，同样算不完整。
   - **不写到终端**：stdout 是终端时拒绝写出（退出码 2）：记录里是 harness 与模型的原话，JSON 只转义 C0 控制字符，C1 与双向控制字符照原样输出，CSV 什么都不转义。写到 `-` 时 stdout 只有导出内容，其余提示在 stderr。
   - **输出**：带 `--kind` 时提示这只是部分记录，无法校验链，记录照常计数。写到文件时 stdout 给出条数与序号范围（CSV 给字节数）；`--json` 给 `{path, format, bytes, records, first_seq, last_seq, last_hash}`。
