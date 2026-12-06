@@ -1668,7 +1668,11 @@ async fn probes_are_the_callers_and_the_cache_follows_the_key() {
     assert_eq!(principals, [Principal::Operator], "the second was cached");
 
     // G11: the openai chat probe's model is in no route. The operator's
-    // probe asks anyway; the harness's is refused before anything is sent.
+    // probe asks anyway; the harness's is refused before anything is sent,
+    // and leaves the key's `last_probe` alone (#210 re-review): the key was
+    // not tested, so it must not show as failed.
+    let openai_key = andromeda_core::SecretName::new("openai_api_key").unwrap();
+    let last_before = harness.secrets.meta(&openai_key).unwrap().last_probe;
     let asked = harness.mock.requests().len();
     let refused = prober
         .probe(
@@ -1686,6 +1690,21 @@ async fn probes_are_the_callers_and_the_cache_follows_the_key() {
         asked,
         "nothing reached the provider"
     );
+    assert_eq!(
+        harness.secrets.meta(&openai_key).unwrap().last_probe,
+        last_before,
+        "a probe the gateway refused itself is not the key's last probe"
+    );
+    // G11 is skipped for the people and the kernel only: a tool or a viewer
+    // is admitted as a route too (an allowlist, #210 re-review).
+    for caller in [Principal::Tool, Principal::Viewer] {
+        let refused = prober
+            .probe(&harness.models, &id("openai"), None, caller, now)
+            .await
+            .unwrap();
+        assert!(!refused.ok, "{caller:?}: {refused:?}");
+        assert_eq!(harness.mock.requests().len(), asked, "{caller:?}");
+    }
     let operator = prober
         .probe(
             &harness.models,
