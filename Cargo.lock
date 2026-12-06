@@ -61,6 +61,7 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-gateway",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -80,6 +81,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
