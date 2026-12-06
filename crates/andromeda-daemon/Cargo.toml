@@ -13,7 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 andromeda-core.workspace = true
-# The supervisor spawns services through the privileged helper (T04-6).
+# The executor's call store over the session service (`src/calls.rs`) and
+# the supervisor, which spawns services through the privileged helper (T04-6).
 andromeda-executor.workspace = true
 # Service manifests (T04 §4.6).
 andromeda-harness.workspace = true

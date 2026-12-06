@@ -69,6 +69,7 @@ fn call(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
         decision: serde_json::from_value(json!({"call":call_id(n),"effect":effect,
             "risk":"l1_sandboxed","reasons":[],"approval":null,"constraints":null,"audit_seq":audit_seq}))
         .unwrap(),
+        execute: None,
     }))
 }
 
@@ -197,6 +198,7 @@ fn the_call_record_has_the_documented_shape() {
             "charges",
             "decision",
             "durability",
+            "execute",
             "input_digest",
             "newly_confirmed",
             "request_digest",
@@ -546,6 +548,8 @@ fn children_are_grouped_by_parent() {
         created_by: andromeda_core::Principal::Harness,
         parent: Some(parent),
         expires_at: now(),
+        client_ref: None,
+        active_at: now(),
     }];
     assert_eq!(
         children_of(&index)[&parent],
@@ -713,6 +717,7 @@ async fn a_checkpoint_that_does_not_fit_its_log_is_never_resumed() {
         by: andromeda_core::Principal::Operator,
         at: now(),
         message: None,
+        cascade: vec![],
     });
     for (name, cp) in [
         ("lags", with(&untainted, &after)),
@@ -1010,7 +1015,7 @@ async fn records_lines_and_checkpoints_are_golden() {
             json!({"type":"call","tool":"bash","request_digest":format!("{:064x}", 1),
                    "input_digest":"e".repeat(64),"durability":"batched",
                    "charges":[{"grant":grant_id(1),"usage":uses_json(1)},{"grant":null,"usage":uses_json(1)}],
-                   "newly_confirmed":[grant_id(1)],"decision":decision}),
+                   "newly_confirmed":[grant_id(1)],"decision":decision,"execute":null}),
         ),
         (
             outcome(1, 3),
@@ -1030,6 +1035,13 @@ async fn records_lines_and_checkpoints_are_golden() {
         (
             closed(6),
             json!({"type":"closed","reason":"harness","by":"harness","message":"done","cascade":[],"audit_seq":6}),
+        ),
+        (
+            SessionRec::Executed(andromeda_runtime::sessions::ExecutedRec {
+                call: call_id(1).parse().unwrap(),
+                exec: "exec-1".into(),
+            }),
+            json!({"type":"executed","call":call_id(1),"exec":"exec-1"}),
         ),
     ];
     for (rec, expected) in &golden {
@@ -1100,6 +1112,7 @@ async fn records_lines_and_checkpoints_are_golden() {
     assert_eq!(
         keys(&cp["state"]),
         [
+            "active_at",
             "calls_total",
             "children",
             "client_ref",

@@ -5,8 +5,10 @@ build.sh --dry-run, or build.sh against a stand-in `docker` on PATH.
 """
 
 import importlib.util
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -290,6 +292,199 @@ class PushDigestTests(unittest.TestCase):
         result = self.run_build("sha256:" + "cd" * 32, engine="x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("linux/arm64 on a linux/amd64 engine runs under emulation", result.stderr)
+
+
+def final_stage(steps, name="cli"):
+    """The instructions of one stage, from its FROM to the next."""
+    start = next(i for i, s in enumerate(steps) if re.match(rf"FROM \S+ AS {name}$", s))
+    end = next((i for i, s in enumerate(steps) if i > start and s.startswith("FROM ")), len(steps))
+    return steps[start:end]
+
+
+def image_stages(steps, name="cli"):
+    """The instructions of a stage and of every stage it is built FROM."""
+    chain = []
+    while True:
+        stage = final_stage(steps, name)
+        chain = stage + chain
+        parent = stage[0].split()[1]
+        if not any(re.match(rf"FROM \S+ AS {re.escape(parent)}$", s) for s in steps):
+            return chain
+        name = parent
+
+
+class RuntimeStageTests(unittest.TestCase):
+    """The permission properties #167 left untested (00 §8: every "never" has a test)."""
+
+    def setUp(self):
+        self.steps = instructions(CONTAINERFILE.read_text())
+
+    def run_step(self, needle):
+        [step] = [s for s in self.steps if s.startswith("RUN ") and needle in s]
+        return step
+
+    def test_accounts_match_00_section_2_2(self):
+        args = {m.group(1): m.group(2) for s in self.steps if (m := re.match(r"ARG (\w+)=(\S+)$", s))}
+        self.assertEqual({k: args[k] for k in ["UID_ANDROMEDA", "UID_LISA", "GID_OPERATORS", "GID_WS",
+                                               "UID_AGENT"]},
+                         {"UID_ANDROMEDA": "950", "UID_LISA": "951", "GID_OPERATORS": "952",
+                          "GID_WS": "953", "UID_AGENT": "1000"})
+        step = self.run_step("UID_ANDROMEDA\" andromeda")
+        users = {m.group(2): m.group(1) for m in re.finditer(r"useradd ([^&]*?)\s+(\w+)\s*(?:&&|$)", step)}
+        self.assertEqual(set(users), {"andromeda", "lisa", "agent"})
+        expected = {
+            "andromeda": ("--system", '--uid "$UID_ANDROMEDA"', "--gid andromeda", "--groups lisa,andromeda-ws",
+                          "--home-dir /nonexistent", "--shell /usr/sbin/nologin"),
+            "lisa": ("--system", '--uid "$UID_LISA"', "--gid lisa", "--groups andromeda-ws",
+                     "--home-dir /var/lib/andromeda/lisa/.home", "--shell /usr/sbin/nologin"),
+            "agent": ('--uid "$UID_AGENT"', "--gid agent", "--groups andromeda-ws",
+                      "--home-dir /workspace/.home", "--shell /bin/bash"),
+        }
+        for user, flags in expected.items():
+            with self.subTest(user=user):
+                for flag in (*flags, "--no-log-init", "--no-create-home"):
+                    self.assertIn(flag, users[user])
+                # Locked: no password is ever given.
+                self.assertNotRegex(users[user], r"--password|-p ")
+        self.assertNotIn("--system", users["agent"])
+        for group, gid in [("andromeda", "UID_ANDROMEDA"), ("lisa", "UID_LISA"),
+                           ("andromeda-operators", "GID_OPERATORS"), ("andromeda-ws", "GID_WS"),
+                           ("agent", "UID_AGENT")]:
+            self.assertRegex(step, rf'groupadd (--system )?--gid "\${gid}" {group}(?: |$)')
+
+    def test_directories_have_their_modes(self):
+        step = self.run_step("UID_ANDROMEDA\" andromeda")
+        made = re.findall(r"install -d -m (\d+) -o (\S+) -g (\S+) (\S+)", step)
+        self.assertEqual(made, [("0755", "root", "root", "/usr/lib/andromeda"),
+                                ("0750", "root", "andromeda", "/etc/andromeda"),
+                                ("0755", "andromeda", "andromeda", "/var/lib/andromeda"),
+                                ("2775", "agent", "andromeda-ws", "/workspace")])
+        # The payload stage has no accounts: the last RUN restores the group.
+        self.assertIn("chown root:andromeda /etc/andromeda && chmod 0750 /etc/andromeda",
+                      self.run_step("andromedad --check"))
+
+    def test_the_image_declares_no_volume_port_command_or_user(self):
+        stage = final_stage(self.steps)
+        # The cli image and the stages it is built FROM; other targets (the M0
+        # measurement image) have their own.
+        built = image_stages(self.steps)
+        self.assertTrue(built[0].startswith("FROM docker.io/library/debian:"))
+        for instruction in ["VOLUME", "EXPOSE", "CMD", "USER"]:
+            with self.subTest(instruction=instruction):
+                self.assertFalse([s for s in built if s.split()[0] == instruction])
+        [entrypoint] = [s for s in stage if s.startswith("ENTRYPOINT")]
+        self.assertEqual(entrypoint, 'ENTRYPOINT ["/usr/bin/andromeda-init"]')
+        self.assertIn("STOPSIGNAL SIGTERM", stage)
+        self.assertTrue([s for s in stage if s.startswith("HEALTHCHECK ")])
+
+    def test_npm_prefix_and_login_path_for_agent(self):
+        # #167 review: nothing set npm's prefix, so `npm i -g` wrote into the
+        # read-only /usr/lib/andromeda/node, and `bash -lc` lost ~/.local/bin.
+        step = self.run_step("/usr/bin/npm")
+        self.assertIn("--mount=type=bind,source=images/linux/config,target=/tmp/config", step)
+        self.assertIn("install -D -m 0644 /tmp/config/npmrc /usr/lib/andromeda/node/etc/npmrc", step)
+        self.assertIn("install -m 0644 /tmp/config/andromeda-user-bin.sh /etc/profile.d/andromeda-user-bin.sh",
+                      step)
+        settings = [line.strip() for line in (IMAGE / "config/npmrc").read_text().splitlines()
+                    if line.strip() and not line.startswith(("#", ";"))]
+        self.assertEqual(settings, ["prefix=${HOME}/.npm-global"])
+        snippet = IMAGE / "config/andromeda-user-bin.sh"
+        env = {"HOME": "/workspace/.home", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+        path = subprocess.run(["sh", "-c", f'. "{snippet}"; printf %s "$PATH"'], env=env,
+                              capture_output=True, text=True, check=True).stdout
+        # The executor's minimal PATH (T06 §4.12.4) starts with the same three.
+        envbuild = (ROOT / "crates/andromeda-executor/src/envbuild.rs").read_text()
+        executor = re.search(r'"(\{home\}/\.local/bin:[^"]*)"', envbuild).group(1)
+        first = [entry.replace("{home}", "/workspace/.home") for entry in executor.split(":")[:3]]
+        if os.geteuid() != 0:
+            self.assertEqual(path.split(":")[:3], first)
+            self.assertEqual(path.split(":")[3:], ["/usr/local/bin", "/usr/bin", "/bin"])
+        else:
+            self.assertEqual(path, env["PATH"])   # root keeps Debian's own PATH
+
+
+class StageScriptTests(unittest.TestCase):
+    """stage-andromeda.sh against a stand-in binary directory: plain POSIX sh, no Docker."""
+
+    SCRIPT = IMAGE / "scripts/stage-andromeda.sh"
+    ENV = {"ANDROMEDA_VERSION": "0.2.0", "GIT_SHA": "a" * 40, "BUILD_ID": "0123456789abcdef",
+           "SOURCE_DATE_EPOCH": "1700000000", "DEBIAN_SNAPSHOT": "20260101T000000Z",
+           "NODE_VERSION": "24.11.1", "LISA_TAG": "v1.2.3"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.stage = self.tmp / "stage"
+        self.stage.mkdir()
+        for name in ["andromeda", "andromedad", "andromeda-sandbox", "andromeda-init"]:
+            binary = self.stage / name
+            # A CLI that knows --version and nothing else: the probes report pieces as pending.
+            binary.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\nexit 2\n')
+            binary.chmod(0o755)
+
+    def stage_into(self, src=ROOT, **env):
+        dest = self.tmp / "dest"
+        result = subprocess.run(["sh", str(self.SCRIPT), "--profile", "cli", "--arch", "amd64",
+                                 "--stage", str(self.stage), "--src", str(src), "--dest", str(dest)],
+                                capture_output=True, text=True, timeout=120,
+                                env={**os.environ, **self.ENV, **env})
+        return result, dest
+
+    def test_staged_tree_is_read_only_content(self):
+        result, dest = self.stage_into()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        writable = []
+        for path in [dest, *dest.rglob("*")]:
+            mode = path.lstat().st_mode & 0o7777
+            if mode & 0o022:
+                writable.append(f"{path.relative_to(dest)} {mode:04o}")
+            if path.is_symlink():
+                writable.append(f"{path.relative_to(dest)} is a symlink")
+        self.assertEqual(writable, [])
+        self.assertEqual((dest / "etc/andromeda").stat().st_mode & 0o7777, 0o750)
+        for name in ["andromeda", "andromedad", "andromeda-sandbox", "andromeda-init"]:
+            self.assertEqual((dest / "usr/bin" / name).stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((dest / "usr/lib/andromeda/policy/builtin.toml").stat().st_mode & 0o7777, 0o644)
+
+    def test_shims_exec_the_cli(self):
+        _, dest = self.stage_into()
+        shims = sorted(p.name for p in (dest / "usr/lib/andromeda/lisa-shim/bin").iterdir())
+        self.assertEqual(shims, ["bwrap", "gh", "git", "npm", "npx", "pnpm", "yarn"])
+        for name in shims:
+            self.assertEqual((dest / "usr/lib/andromeda/lisa-shim/bin" / name).read_text(),
+                             f'#!/bin/sh\nexec /usr/bin/andromeda lisa-shim {name} -- "$@"\n')
+
+    def test_image_json_is_validated(self):
+        _, dest = self.stage_into()
+        meta = json.loads((dest / "usr/lib/andromeda/image.json").read_text())
+        self.assertEqual(meta, {"schema": 1, "version": "0.2.0", "commit": "a" * 40,
+                                "build_id": "0123456789abcdef", "profile": "cli", "arch": "amd64",
+                                "form": "container", "debian_snapshot": "20260101T000000Z",
+                                "node_version": "24.11.1", "lisa_tag": "v1.2.3",
+                                "built_at": "2023-11-14T22:13:20Z"})
+        for key, value in [("GIT_SHA", "abc"), ("BUILD_ID", "x"), ("LISA_TAG", "1.2.3"),
+                           ("ANDROMEDA_VERSION", 'a"b'), ("SOURCE_DATE_EPOCH", "")]:
+            with self.subTest(key=key):
+                result, _ = self.stage_into(**{key: value})
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"{key}='{value}' is not valid", result.stderr)
+
+    def test_a_symlink_in_a_copied_tree_is_refused(self):
+        src = self.tmp / "src"
+        for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
+                     "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
+                     "integrations/lisa/plugin", "tests/footprint", "images/linux/config"]:
+            if (ROOT / part).is_dir():
+                (src / part).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(ROOT / part, src / part)
+        (src / "LICENSE").write_text("licence\n")
+        ok, _ = self.stage_into(src)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        (src / "integrations/lisa/plugin/escape").symlink_to("/etc/shadow")
+        refused, _ = self.stage_into(src)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("only directories and regular files are staged", refused.stderr)
 
 
 if __name__ == "__main__":
