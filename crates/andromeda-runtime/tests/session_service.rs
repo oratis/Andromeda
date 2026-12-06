@@ -2367,6 +2367,15 @@ async fn a_failing_step_does_not_stop_the_others() {
         "{report:?}"
     );
     assert_eq!(report.deleted_closed, [old]);
+    // The writer recovers at its next probe; stopping before that would
+    // end it in the failed state.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while k.writer.failure().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
     k.stop().await;
 }
 
