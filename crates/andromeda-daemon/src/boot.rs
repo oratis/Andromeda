@@ -109,6 +109,11 @@ pub struct Booted {
     /// The v0.1 task API (`/v1/tasks…`, T04-5) over `kernel/tasks/`, with
     /// the v1 policy derived from `rules` (T03 §4.6).
     pub tasks: TaskService,
+    /// Step 10: the secret store and the providers registry (T05). Not
+    /// public: the store's unaudited `put`/`delete` are reached only
+    /// through the audited endpoints.
+    secrets: Arc<andromeda_gateway::SecretStore>,
+    models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
     /// Held until the process exits: the single-instance lock (step 3).
@@ -191,9 +196,12 @@ async fn boot_locked(
         storage: &storage,
     };
     write_started(&started, now).await?;
-    // Step 9.
-    let rules = match load_rules(paths) {
-        Ok(rules) => rules,
+    // Step 9, then step 10's secret store.
+    let loaded = load_rules(paths).and_then(|rules| {
+        crate::secrets::open(paths, &config).map(|(store, models)| (rules, store, models))
+    });
+    let (rules, secrets, models) = match loaded {
+        Ok(loaded) => loaded,
         Err(failure) => {
             stop(
                 &storage.writer,
@@ -226,6 +234,8 @@ async fn boot_locked(
         )
         .with_rules(&rules),
         rules: Arc::new(rules),
+        secrets: Arc::new(secrets),
+        models: Arc::new(models),
         started_at: now,
         stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
         _lock: lock,
@@ -854,6 +864,19 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
 }
 
 impl Booted {
+    /// The control socket's router with a guard of its own (tests drive
+    /// it with `tower::ServiceExt::oneshot`; `serve` shares one guard
+    /// between its listeners).
+    pub fn control_router(&self) -> axum::Router {
+        let limits = &self.config.limits;
+        let guard = Arc::new(Guard::new(
+            Arc::clone(&self.stopped),
+            limits.request_body_bytes,
+            limits.change_body_bytes,
+        ));
+        self.router(ListenerKind::Control, &guard)
+    }
+
     fn router(&self, listener: ListenerKind, guard: &Arc<Guard>) -> axum::Router {
         let health_state = HealthState {
             started_at: self.started_at,
@@ -867,16 +890,29 @@ impl Booted {
             },
         };
         let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
+        let secrets = crate::secrets::SecretsState {
+            store: Arc::clone(&self.secrets),
+            models: Arc::clone(&self.models),
+            audit: self.audit.clone(),
+        };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
             .iter()
             .filter_map(|e| {
-                let route: MethodRouter = match e.path() {
-                    "/v2/health" => get(health).with_state(health_state.clone()),
-                    "/v2/whoami" => get(endpoints::whoami),
-                    path if path.starts_with("/v1/tasks") => tasks
+                let method = e.method();
+                let route: MethodRouter = match (method, e.path()) {
+                    (_, "/v2/health") => get(health).with_state(health_state.clone()),
+                    (_, "/v2/whoami") => get(endpoints::whoami),
+                    (_, path) if path.starts_with("/v1/tasks") => tasks
                         .iter()
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
+                    (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
+                        axum::routing::put(crate::secrets::put).with_state(secrets.clone())
+                    }
+                    (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::DELETE => {
+                        axum::routing::delete(crate::secrets::delete).with_state(secrets.clone())
+                    }
                     _ => return None,
                 };
                 Some((e, route))
