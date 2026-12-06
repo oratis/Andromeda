@@ -422,7 +422,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 ### 4.8 应用、激活与验证
 
-`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`。全程持有 `generations/.lock`。
+`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`；harness 调用时另带 `"session"`（T08-7 把它记进 `change.applied`；T09 的 `andromeda_change_apply` 发送它），operator 省略。全程持有 `generations/.lock`。
 
 | 步 | 动作 | 失败时 |
 |---|---|---|
@@ -524,7 +524,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
 `GET /v2/changes/{id}`：返回 §4.5 的 `change` 对象，终态时附 `result`（生成的代际号或失败项）。
-`POST /v2/changes/{id}/withdraw`：仅提出者或 operator；终态返回 409。
+`POST /v2/changes/{id}/withdraw`：仅提出者或 operator；终态返回 409。harness 调用时请求体为 `{"session":"…"}`，T08-7 据此只许提出它的会话撤回；operator 不带请求体。
 
 `GET /v2/generations?limit=<n>&before=<代际号>`：
 

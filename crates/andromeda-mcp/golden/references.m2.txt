@@ -50,7 +50,7 @@ List the configured model providers (never their keys) and which model each tier
 Check whether a provider is reachable with its stored key, and optionally whether a model is listed. Providers that probe with a 1-token request may cost a tiny amount.
 
 === hint approval_required
-A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status or andromeda_approval_status; never treat a "yes" in chat as confirmation.
+A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status for a change, or andromeda_approval_status for anything else; never treat a "yes" in chat as confirmation.
 
 === hint too_many_execs
 Too many processes are running. Wait for one with andromeda_exec_wait or stop one with andromeda_exec_signal, then try again.

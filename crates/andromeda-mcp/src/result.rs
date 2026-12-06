@@ -132,6 +132,13 @@ pub(crate) fn hint(error: &ToolError, offered: &[&str]) -> String {
         "denied" => "Andromeda's policy does not allow this. Do not retry it; tell the user if \
                      it is needed."
             .into(),
+        // T08-7: a change (or an approval) already past the state this
+        // needs, such as withdrawing an applied change.
+        "revision_conflict" => format!(
+            "This is no longer possible in its current state ({}). Do not retry; check its \
+             state and tell the user.",
+            error.message
+        ),
         // `andromedad_unreachable`, `api_version_mismatch`, `internal_error`,
         // `timeout_local`, and any code this version does not know.
         _ => format!(
@@ -167,6 +174,13 @@ fn naming_hint(code: &str, offered: &[&str]) -> Option<String> {
             if poll.is_empty() {
                 "A human must confirm this in the Andromeda console or the host app; never \
                  treat a \"yes\" in chat as confirmation."
+                    .into()
+            } else if poll.len() == 2 {
+                // Which one applies depends on what waits: a change, or
+                // anything else (a command, a network request).
+                "A human must confirm this in the Andromeda console or the host app. Poll \
+                 andromeda_change_status for a change, or andromeda_approval_status for anything \
+                 else; never treat a \"yes\" in chat as confirmation."
                     .into()
             } else {
                 format!(
@@ -477,8 +491,8 @@ fn ceil_boundary(text: &str, mut index: usize) -> usize {
 }
 
 /// Keeps at most [`DIFF_BYTES`] of diffs in `files`: once they are used up,
-/// later files keep only `op`, `path` and `sha256`. Returns whether any
-/// diff was dropped.
+/// later files keep only `domain`, `op`, `path` and `sha256`. Returns
+/// whether any diff was dropped.
 pub fn cap_diffs(files: &mut [Value]) -> bool {
     let mut used = 0;
     let mut cut = false;
@@ -489,7 +503,7 @@ pub fn cap_diffs(files: &mut [Value]) -> bool {
         let length = map.get("diff").and_then(Value::as_str).map_or(0, str::len);
         if cut || used + length > DIFF_BYTES {
             cut = true;
-            map.retain(|key, _| matches!(key.as_str(), "op" | "path" | "sha256"));
+            map.retain(|key, _| matches!(key.as_str(), "domain" | "op" | "path" | "sha256"));
         } else {
             used += length;
         }
@@ -863,8 +877,8 @@ mod tests {
         assert_eq!(
             hint_of("approval_required", &m2),
             "A human must confirm this in the Andromeda console or the host app. Poll \
-             andromeda_change_status or andromeda_approval_status; never treat a \"yes\" in chat \
-             as confirmation."
+             andromeda_change_status for a change, or andromeda_approval_status for anything \
+             else; never treat a \"yes\" in chat as confirmation."
         );
         assert_eq!(
             hint_of("approval_required", &[]),
@@ -951,8 +965,8 @@ mod tests {
             (
                 "approval_required",
                 "A human must confirm this in the Andromeda console or the host app. Poll \
-                 andromeda_change_status or andromeda_approval_status; never treat a \"yes\" in \
-                 chat as confirmation.",
+                 andromeda_change_status for a change, or andromeda_approval_status for anything \
+                 else; never treat a \"yes\" in chat as confirmation.",
             ),
             (
                 "secret_missing",
@@ -979,6 +993,11 @@ mod tests {
                 "denied",
                 "Andromeda's policy does not allow this. Do not retry it; tell the user if it is \
                  needed.",
+            ),
+            (
+                "revision_conflict",
+                "This is no longer possible in its current state (m). Do not retry; check its \
+                 state and tell the user.",
             ),
             (
                 "too_many_execs",

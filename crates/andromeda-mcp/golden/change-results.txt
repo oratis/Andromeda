@@ -1,3 +1,31 @@
+=== andromeda_change_apply: approval_required (isError: true)
+[andromeda:approval_required] the change awaits a human's confirmation
+A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status for a change, or andromeda_approval_status for anything else; never treat a "yes" in chat as confirmation.
+
+=== andromeda_change_propose: ring0_immutable (isError: true)
+[andromeda:ring0_immutable] plugins/andromeda/** cannot be changed
+This touches the trust kernel, which cannot be changed through conversation. Explain this to the user.
+
+=== andromeda_change_propose: invalid_change (isError: true)
+[andromeda:invalid_change] validation found 1 error
+Validation failed: {"findings":[{"code":"embedded_secret","message":"the file holds what looks like an API key","path":"tools/x/tool.toml","severity":"error"}]}. Fix the files and propose again.
+
+=== andromeda_change_withdraw: forbidden (isError: true)
+[andromeda:forbidden] only the proposing session may withdraw it
+Andromeda refused this tool for the harness. Do not retry; tell the user.
+
+=== andromeda_change_withdraw: revision_conflict (isError: true)
+[andromeda:revision_conflict] the change is applied already
+This is no longer possible in its current state (the change is applied already). Do not retry; check its state and tell the user.
+
+=== andromeda_change_propose: session_unresolved (isError: true)
+[andromeda:session_unresolved] no Andromeda session: the hook did not authorize this call and the process names no session
+This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.
+
+=== andromeda_rollback_request: session_unresolved (isError: true)
+[andromeda:session_unresolved] no Andromeda session: the hook did not authorize this call and the process names no session
+This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.
+
 === andromeda_harness_describe: ok (isError: false)
 andromeda: the harness's current capabilities
 {
@@ -51,24 +79,24 @@ andromeda: the proposed change
   },
   "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
   "id": "5d21aa07-0000-4000-8000-000000000000",
-  "rationale": "<untrusted:2>",
+  "rationale": "<untrusted:1>",
   "restarts": [
     "lisa"
   ],
   "state": "awaiting_approval",
-  "title": "<untrusted:1>",
+  "title": "<untrusted:2>",
   "validation": {
     "findings": [],
     "ok": true
   }
 }
 
-<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_propose/title">>>
-add repo_digest
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_propose/rationale">>>
+the user asked
 <<<END-EXTERNAL-CONTENT id=<id1>>>>
 
-<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_propose/rationale">>>
-the user asked
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_propose/title">>>
+add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
 
@@ -141,24 +169,24 @@ andromeda: the change after applying
   },
   "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
   "id": "5d21aa07-0000-4000-8000-000000000000",
-  "rationale": "<untrusted:2>",
+  "rationale": "<untrusted:1>",
   "restarts": [
     "lisa"
   ],
   "state": "awaiting_approval",
-  "title": "<untrusted:1>",
+  "title": "<untrusted:2>",
   "validation": {
     "findings": [],
     "ok": true
   }
 }
 
-<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_apply/title">>>
-add repo_digest
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_apply/rationale">>>
+the user asked
 <<<END-EXTERNAL-CONTENT id=<id1>>>>
 
-<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_apply/rationale">>>
-the user asked
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_apply/title">>>
+add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
 
@@ -170,7 +198,6 @@ The digest does not match the change. Use the digest from andromeda_change_previ
 andromeda: the change state
 {
   "base_generation": 17,
-  "changes": null,
   "classification": {
     "adds_egress": [],
     "executable": true,
@@ -192,24 +219,24 @@ andromeda: the change state
   },
   "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
   "id": "5d21aa07-0000-4000-8000-000000000000",
-  "rationale": "<untrusted:2>",
+  "rationale": "<untrusted:1>",
   "restarts": [
     "lisa"
   ],
   "state": "awaiting_approval",
-  "title": "<untrusted:1>",
+  "title": "<untrusted:2>",
   "validation": {
     "findings": [],
     "ok": true
   }
 }
 
-<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_status/title">>>
-add repo_digest
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_status/rationale">>>
+the user asked
 <<<END-EXTERNAL-CONTENT id=<id1>>>>
 
-<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_status/rationale">>>
-the user asked
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_status/title">>>
+add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
 
@@ -238,24 +265,24 @@ andromeda: the withdrawn change
   },
   "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
   "id": "5d21aa07-0000-4000-8000-000000000000",
-  "rationale": "<untrusted:2>",
+  "rationale": "<untrusted:1>",
   "restarts": [
     "lisa"
   ],
   "state": "awaiting_approval",
-  "title": "<untrusted:1>",
+  "title": "<untrusted:2>",
   "validation": {
     "findings": [],
     "ok": true
   }
 }
 
-<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_withdraw/title">>>
-add repo_digest
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_withdraw/rationale">>>
+the user asked
 <<<END-EXTERNAL-CONTENT id=<id1>>>>
 
-<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_withdraw/rationale">>>
-the user asked
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_withdraw/title">>>
+add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
 
@@ -332,24 +359,24 @@ andromeda: the rollback change
   },
   "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
   "id": "5d21aa07-0000-4000-8000-000000000000",
-  "rationale": "<untrusted:2>",
+  "rationale": "<untrusted:1>",
   "restarts": [
     "lisa"
   ],
   "state": "awaiting_approval",
-  "title": "<untrusted:1>",
+  "title": "<untrusted:2>",
   "validation": {
     "findings": [],
     "ok": true
   }
 }
 
-<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_rollback_request/title">>>
-add repo_digest
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_rollback_request/rationale">>>
+the user asked
 <<<END-EXTERNAL-CONTENT id=<id1>>>>
 
-<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_rollback_request/rationale">>>
-the user asked
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_rollback_request/title">>>
+add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
 

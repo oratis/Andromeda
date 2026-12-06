@@ -4,14 +4,23 @@
 //! and judges each change when it is proposed (T08 §4.7), and a person
 //! confirms what needs confirming outside the conversation (F04).
 //!
-//! - Proposals and rollback requests need the session (T09 §4.3); the
-//!   others do not.
-//! - Text that people or the model wrote (titles, rationales, summaries,
-//!   diffs) is fenced as untrusted (T09 §4.7); diffs share one byte budget
-//!   ([`crate::result::cap_diffs`]).
-//! - `andromeda_change_apply` sends the request in the background and waits
-//!   at most 45 s; then it answers `applying` with `andromeda_change_status`
-//!   to poll, and the request goes on.
+//! - Proposals, rollback requests, applies and withdrawals carry the
+//!   caller's session (T09 §4.3): T08-7 records who applied a change and
+//!   lets a harness session withdraw only its own. The read-only tools need
+//!   none.
+//! - Text that people or the model wrote (`title`, `rationale`, `summary`,
+//!   `diff`) is fenced as untrusted (T09 §4.7) wherever it is in the
+//!   answer, whatever the answer's shape (the wire `change`, T08-7's
+//!   stored record with its `proposal`, a list under any key); diffs share
+//!   one byte budget ([`crate::result::cap_diffs`]), and a cut says so
+//!   (`diffs_truncated`).
+//! - `andromeda_change_apply` sends the request in the background
+//!   ([`CallContext::request_detached`]), which may take up to 10 minutes,
+//!   and waits at most 45 s (less when the call is cancelled); then it
+//!   answers `applying` with `andromeda_change_status` to poll, and the
+//!   request goes on.
+//! - `andromeda_harness_describe` lists at most 200 items (T09 §4.4.3),
+//!   with `truncated` when there were more.
 
 use std::time::Duration;
 
@@ -33,8 +42,19 @@ const ANDROMEDA_GENERATION_DIFF: &str =
     "Show the file-level differences between two generations. Read-only.";
 const ANDROMEDA_ROLLBACK_REQUEST: &str = "Ask to return the system to an earlier generation. This creates an ordinary change that goes through the same classification and policy (rolling back to looser rules needs human confirmation); follow up with andromeda_change_preview and andromeda_change_apply. base_generation is the current generation.";
 
-/// How long `andromeda_change_apply` waits before answering `applying`.
+/// How long `andromeda_change_apply` waits before answering `applying`
+/// (short in tests, so the background path is exercised).
+#[cfg(not(test))]
 const APPLY_WAIT: Duration = Duration::from_secs(45);
+#[cfg(test)]
+const APPLY_WAIT: Duration = Duration::from_millis(300);
+/// How long the apply request itself may take: T08's apply runs package
+/// steps and verification, silent all the while.
+const APPLY_DEADLINE: Duration = Duration::from_secs(600);
+/// T09 §4.4.3's list limit.
+const MAX_ITEMS: usize = 200;
+/// The fields people or the model wrote, fenced at any depth (T09 §4.7).
+const FENCED: [&str; 4] = ["title", "rationale", "summary", "diff"];
 /// T08 §4.5's limits, checked before sending.
 const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -279,7 +299,7 @@ fn rationale(object: &Map<String, Value>) -> Result<String, ToolError> {
     }
 }
 
-/// The session a proposal is made in (T09 §4.3): required.
+/// The session a change request is made in (T09 §4.3): required.
 fn session(context: &CallContext<'_>, tool: &str, input: &Value) -> Result<String, ToolError> {
     match context.resolve_session(tool, input)? {
         Resolution::Claimed { session, .. } | Resolution::Configured { session } => {
@@ -288,32 +308,52 @@ fn session(context: &CallContext<'_>, tool: &str, input: &Value) -> Result<Strin
     }
 }
 
-/// Fences `fields` of `object` (titles, rationales, summaries).
-fn fence(output: &mut Output, object: &mut Value, fields: &[&str]) {
-    for field in fields {
-        if let Some(Value::String(text)) = object.get(*field) {
-            let text = text.clone();
-            object[*field] = output.untrusted(field, &text);
+/// Fences every [`FENCED`] string in `value`, at any depth, whatever the
+/// answer's shape: a guessed key that is not there would let the text
+/// through unfenced.
+fn fence_all(output: &mut Output, value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, field) in map.iter_mut() {
+                match field {
+                    Value::String(text) if FENCED.contains(&key.as_str()) => {
+                        let text = std::mem::take(text);
+                        *field = output.untrusted(key, &text);
+                    }
+                    other => fence_all(output, other),
+                }
+            }
         }
+        Value::Array(list) => {
+            for item in list {
+                fence_all(output, item);
+            }
+        }
+        _ => {}
     }
 }
 
-/// A change object (wire or stored record) with its people's words fenced.
-fn fence_change(output: &mut Output, change: &mut Value) {
-    fence(output, change, &["title", "rationale"]);
-    if change["proposal"].is_object() {
-        fence(output, &mut change["proposal"], &["title", "rationale"]);
-    }
+/// The list under `key`, without inserting it (`IndexMut` would, and
+/// panics on an answer that is not an object).
+fn list_mut<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Vec<Value>> {
+    value.get_mut(key)?.as_array_mut()
 }
 
-/// A preview or diff's `files`: diffs fenced, within one byte budget.
-fn fence_files(output: &mut Output, files: &mut Value) {
-    if let Some(list) = files.as_array_mut() {
-        cap_diffs(list);
-        for file in list {
-            fence(output, file, &["diff"]);
-        }
+/// A preview's or diff's `files` within one byte budget of diffs; a cut
+/// is said (`diffs_truncated`). A bare list (T08-12's `generation_diff`)
+/// becomes `{"files": …}`.
+fn cap_files(answer: Value) -> Value {
+    let mut answer = match answer {
+        Value::Array(files) => json!({ "files": files }),
+        other => other,
+    };
+    if let Some(files) = list_mut(&mut answer, "files")
+        && cap_diffs(files)
+        && let Some(map) = answer.as_object_mut()
+    {
+        map.insert("diffs_truncated".to_owned(), Value::Bool(true));
     }
+    answer
 }
 
 fn change_object(answer: Value) -> Value {
@@ -339,16 +379,26 @@ fn harness_describe(context: &CallContext<'_>, input: &Value) -> Value {
     };
     match run() {
         Ok((component, mut answer)) => {
-            if let Some(list) = answer["components"].as_array_mut() {
+            let mut truncated = false;
+            if let Some(list) = list_mut(&mut answer, "components") {
                 if let Some(component) = &component {
                     list.retain(|group| group["component"] == component.as_str());
                 }
+                let mut left = MAX_ITEMS;
                 for group in list {
-                    for item in group["items"].as_array_mut().into_iter().flatten() {
-                        fence(&mut output, item, &["summary"]);
+                    if let Some(items) = list_mut(group, "items") {
+                        if items.len() > left {
+                            items.truncate(left);
+                            truncated = true;
+                        }
+                        left -= items.len();
                     }
                 }
             }
+            if truncated && let Some(map) = answer.as_object_mut() {
+                map.insert("truncated".to_owned(), Value::Bool(true));
+            }
+            fence_all(&mut output, &mut answer);
             output.success(context, "the harness's current capabilities", &answer)
         }
         Err(error) => failure(context, &error),
@@ -377,13 +427,15 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// Decoded size of a base64 text, or `None` when it is not base64.
+/// Decoded size of a base64 text, or `None` when it is not base64 (`=`
+/// only as the last one or two characters).
 fn base64_size(text: &str) -> Option<usize> {
-    let valid = text.len().is_multiple_of(4)
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
     let padding = text.bytes().rev().take_while(|byte| *byte == b'=').count();
+    let body = &text.as_bytes()[..text.len() - padding];
+    let valid = text.len().is_multiple_of(4)
+        && body
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'));
     (valid && padding <= 2).then(|| text.len() / 4 * 3 - padding)
 }
 
@@ -477,7 +529,7 @@ fn change_propose(context: &CallContext<'_>, input: &Value) -> Value {
     match run() {
         Ok(answer) => {
             let mut change = change_object(answer);
-            fence_change(&mut output, &mut change);
+            fence_all(&mut output, &mut change);
             output.success(context, "the proposed change", &change)
         }
         Err(error) => failure(context, &error),
@@ -496,8 +548,9 @@ fn change_preview(context: &CallContext<'_>, input: &Value) -> Value {
         context.request(Method::Post, &format!("{}/preview", change_path(&id)), None)
     };
     match run() {
-        Ok(mut preview) => {
-            fence_files(&mut output, &mut preview["files"]);
+        Ok(preview) => {
+            let mut preview = cap_files(preview);
+            fence_all(&mut output, &mut preview);
             output.success(context, "what the change would do", &preview)
         }
         Err(error) => failure(context, &error),
@@ -519,27 +572,31 @@ fn change_apply(context: &CallContext<'_>, input: &Value) -> Value {
                 "expected_digest must be 64 lowercase hex digits",
             ));
         }
+        let session = session(context, "andromeda_change_apply", input)?;
         let path = format!("{}/apply", change_path(&id));
         match context.request_detached(
             Method::Post,
             &path,
-            json!({"expected_digest": digest}),
+            json!({"expected_digest": digest, "session": session}),
             APPLY_WAIT,
+            APPLY_DEADLINE,
         ) {
             None => {
                 Ok(json!({"change": id, "state": "applying", "next": "andromeda_change_status"}))
             }
             Some(outcome) => {
-                outcome?;
-                context
+                let applied = outcome?;
+                // The change as it is now; if that cannot be read, what
+                // the apply answered: it did apply.
+                Ok(context
                     .request(Method::Get, &change_path(&id), None)
-                    .map(change_object)
+                    .map_or_else(|_| change_object(applied), change_object))
             }
         }
     };
     match run() {
         Ok(mut change) => {
-            fence_change(&mut output, &mut change);
+            fence_all(&mut output, &mut change);
             let summary = if change["state"] == "applying" && change["next"].is_string() {
                 "the change is still applying; poll andromeda_change_status"
             } else {
@@ -576,13 +633,7 @@ fn change_status(context: &CallContext<'_>, input: &Value) -> Value {
     };
     match run() {
         Ok(mut answer) => {
-            if let Some(list) = answer["changes"].as_array_mut() {
-                for change in list {
-                    fence_change(&mut output, change);
-                }
-            } else {
-                fence_change(&mut output, &mut answer);
-            }
+            fence_all(&mut output, &mut answer);
             output.success(context, "the change state", &answer)
         }
         Err(error) => failure(context, &error),
@@ -594,17 +645,18 @@ fn change_withdraw(context: &CallContext<'_>, input: &Value) -> Value {
     let run = || {
         let object = arguments(input, &["change"])?;
         let id = required(uuid(object, "change")?, "change")?;
+        let session = session(context, "andromeda_change_withdraw", input)?;
         context
             .request(
                 Method::Post,
                 &format!("{}/withdraw", change_path(&id)),
-                None,
+                Some(&json!({ "session": session })),
             )
             .map(change_object)
     };
     match run() {
         Ok(mut change) => {
-            fence_change(&mut output, &mut change);
+            fence_all(&mut output, &mut change);
             output.success(context, "the withdrawn change", &change)
         }
         Err(error) => failure(context, &error),
@@ -624,9 +676,7 @@ fn generation_list(context: &CallContext<'_>, input: &Value) -> Value {
     };
     match run() {
         Ok(mut answer) => {
-            for generation in answer["generations"].as_array_mut().into_iter().flatten() {
-                fence(&mut output, generation, &["title"]);
-            }
+            fence_all(&mut output, &mut answer);
             output.success(context, "recent generations", &answer)
         }
         Err(error) => failure(context, &error),
@@ -646,8 +696,9 @@ fn generation_diff(context: &CallContext<'_>, input: &Value) -> Value {
         )
     };
     match run() {
-        Ok(mut answer) => {
-            fence_files(&mut output, &mut answer["files"]);
+        Ok(answer) => {
+            let mut answer = cap_files(answer);
+            fence_all(&mut output, &mut answer);
             output.success(context, "the differences between the generations", &answer)
         }
         Err(error) => failure(context, &error),
@@ -673,7 +724,7 @@ fn rollback_request(context: &CallContext<'_>, input: &Value) -> Value {
     match run() {
         Ok(answer) => {
             let mut change = change_object(answer);
-            fence_change(&mut output, &mut change);
+            fence_all(&mut output, &mut change);
             output.success(context, "the rollback change", &change)
         }
         Err(error) => failure(context, &error),
