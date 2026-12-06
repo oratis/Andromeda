@@ -10,7 +10,7 @@ use andromeda_core::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::record::{CallRec, CloseReason, OpenedRec, OutcomeRec, SessionRec};
+use super::record::{CallRec, CloseReason, OpenedRec, OutcomeRec, SessionLine, SessionRec};
 
 /// How many calls a session keeps in memory for replay and `GET`.
 pub const RECENT_CALLS: usize = 1024;
@@ -91,6 +91,11 @@ pub struct ClosedInfo {
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
     pub id: SessionId,
+    /// The seq of the last record folded in. A checkpoint is used only when
+    /// its state is at its own `through_seq`, and every later record must
+    /// carry the next seq, so a state that lags or runs ahead of its log is
+    /// never resumed.
+    pub seq: u64,
     pub created_at: DateTime<Utc>,
     pub created_by: Principal,
     pub origin: SessionOrigin,
@@ -113,11 +118,22 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// The state right after the `opened` record.
+    /// The state after a log's first line, which must be `opened` at seq 1.
     ///
     /// # Errors
-    /// The record does not describe its own envelope's session.
-    pub fn opened(rec: &OpenedRec, at: DateTime<Utc>) -> Result<Self, String> {
+    /// Any other first line, or an `opened` record that does not describe
+    /// its own envelope's session.
+    pub fn first(line: &SessionLine) -> Result<Self, String> {
+        let SessionRec::Opened(rec) = &line.rec else {
+            return Err("the log does not start with `opened`".into());
+        };
+        if line.seq != 1 {
+            return Err(format!("`opened` has seq {}, not 1", line.seq));
+        }
+        Self::opened(rec, line.ts)
+    }
+
+    fn opened(rec: &OpenedRec, at: DateTime<Utc>) -> Result<Self, String> {
         if rec.envelope.session != rec.session {
             return Err("the envelope belongs to another session".into());
         }
@@ -127,6 +143,7 @@ impl SessionState {
         }
         Ok(Self {
             id: rec.session,
+            seq: 1,
             created_at: at,
             created_by: rec.created_by,
             origin: rec.origin.clone(),
@@ -146,14 +163,29 @@ impl SessionState {
         })
     }
 
-    /// Fold one later record in.
+    /// Fold the next line in.
     ///
     /// # Errors
-    /// A record that cannot follow: a second `opened`, anything after
-    /// `closed`, an envelope for another session.
-    pub fn apply(&mut self, rec: &SessionRec, at: DateTime<Utc>) -> Result<(), String> {
-        if self.closed.is_some() {
-            return Err("a record follows `closed`".into());
+    /// A line that is not the next seq, or a record that cannot follow: a
+    /// second `opened`, an envelope for another session, or after `closed`
+    /// anything but `tainted` and `outcome` (both are accepted for a closed
+    /// session, T03 §4.8: a call allowed before the close may finish later).
+    pub fn apply(&mut self, line: &SessionLine) -> Result<(), String> {
+        if line.seq != self.seq + 1 {
+            return Err(format!(
+                "seq {} follows seq {}: the state is not at this point of the log",
+                line.seq, self.seq
+            ));
+        }
+        self.apply_rec(&line.rec, line.ts)?;
+        self.seq = line.seq;
+        Ok(())
+    }
+
+    fn apply_rec(&mut self, rec: &SessionRec, at: DateTime<Utc>) -> Result<(), String> {
+        if self.closed.is_some() && !matches!(rec, SessionRec::Tainted(_) | SessionRec::Outcome(_))
+        {
+            return Err("only `tainted` and `outcome` may follow `closed`".into());
         }
         match rec {
             SessionRec::Opened(_) => return Err("a second `opened` record".into()),

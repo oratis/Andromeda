@@ -186,13 +186,15 @@ pub struct SessionState {
     pub confirmed: BTreeSet<CapabilityId>,              // once_per_session 已确认的授权
     pub recent: RecentCalls,                            // 最近 1024 次调用：CallId → CallEntry{request_digest, decision, outcome}
     pub calls_total: u64,
-    cursor: LogCursor,                                  // next_seq、last_hash、文件偏移
+    pub seq: u64,                                       // 已折叠的最后一条记录的 seq
 }
 ```
 
 `checkpoint.json` = `{"v":1,"session":…,"through_seq":N,"through_offset":…,"through_hash":…,"state":<SessionState 的序列化>}`。
-写者线程在每 1000 条记录、关闭时、正常停机时写检查点（临时文件 → `sync_all` → rename → 目录 fsync），不阻塞任何应答。
-检查点损坏或其 `through_hash` 与日志第 N 行的哈希不符时，丢弃检查点从头重放。
+会话服务在每 1000 条记录、关闭时、正常停机时、逐出缓存时写检查点（各用一个独立的临时文件 → `sync_all` → rename → 目录 fsync），不阻塞任何应答。
+它在会话锁内取状态与写者给出的该日志 head，`state.seq ≠ head.seq` 时拒绝写入，所以检查点里的状态与 head 指的是同一条记录（原设计让写者线程写，改为这种绑定，写者不必理解会话状态）。
+只有 `v = 1`、`session` 与 `state.id` 都是本会话、`state.seq = through_seq`、`through_*` 指向日志里以该 seq 与哈希结尾的那一行时才从检查点续放；之后每行必须是下一个 seq 且能折叠进去。
+任何一条不满足（损坏、过时、状态落后或超前、续放出错），都丢弃检查点从头重放。
 
 #### 4.3.4 会话状态机
 
@@ -214,14 +216,24 @@ pub struct SessionState {
 - **记录**（`record.rs`）：六种记录各是一个 `deny_unknown_fields` 的结构，`rec` 以 `type` 区分；`SessionRec::audit_seq()` 给出同一事务里审计记录的序号（`call` 取 `decision.audit_seq`）。
   日志的 `accept` 解析整行，追加与打开时都检查。`op(id, rec, ts)` 生成写者步骤，供 T03-7 与审计记录放进同一事务；写者里的日志名是 `session/<id>`。
 - **状态**（`state.rs`）：`SessionState` 由 `opened` 起逐条折叠：`call` 记调用次数（`grant = null` 记会话，否则记授权）、`newly_confirmed`、最近调用；`outcome` 挂到对应调用上；
-  `tainted` 并入污点；`resigned` 换信封并按 `usage_carry` 把授权用量与确认搬到新授权；`closed` 之后再有记录、第二条 `opened`、属于别的会话的信封都视为日志不一致。
+  `tainted` 并入污点；`resigned` 换信封并按 `usage_carry` 把授权用量与确认搬到新授权。`closed` 之后只接受 `tainted` 与 `outcome`（§4.8：已关闭的会话也接受污点，
+  关闭前放行的调用可能稍后才上报结果），其他记录、第二条 `opened`、属于别的会话的信封都视为日志不一致；每行的 seq 必须紧接上一行，第一行必须是 seq 1 的 `opened`。
   最近调用最多 1024 条，同一调用再次判定（先 `Ask` 后放行）移到最新。`children` 不在日志里，由索引（`children_of`）填。资源用量在账本里，由 T03-7 合并。
-- **存储**（`store.rs`）：`SessionDirs` 取 `Paths::open_sessions()`、`closed_sessions()`；新会话目录 0700、日志 0600。`load` 在检查点仍指向日志里的同一条记录时从它续放，否则整条重放；
-  `write_checkpoint` 原子替换（0600），不经写者线程。`move_to_closed`、`mark_corrupt`（日志改名 `events.corrupt.jsonl`、删检查点、移到 `closed/`）、`is_corrupt`、`load_closed`（只读、先验链）。
-- **启动恢复**（`recover(audit_tail)`，§4.9.1）：逐个打开 `open/` 下的会话，修尾部撕裂；第一条 `audit_seq > 审计 tail` 的记录及其后的全部截掉（会话行落盘而审计行没有），检查点随之作废；
-  连 `opened` 都没进审计的会话目录整个删掉；有 `closed` 的移到 `closed/`；链断裂或记录接不上的按损坏处理。返回仍打开会话的索引（ID、创建者、父会话、到期时间）与 `RecoveryReport`（`daemon.started.data.recovered` 用）。
+- **存储**（`store.rs`）：`SessionDirs` 取 `Paths::open_sessions()`、`closed_sessions()`；新会话目录 0700、日志 0600。日志逐行读取、每行只解析一次，任何时候都不把整份日志放进内存。
+  `load` 按上文规则从检查点续放或整条重放；它会修复撕裂尾，所以只用于写者不持有的日志（缓存未命中）。`read_open` 只校验、不修复（从创世起验链，只读已验证的完整记录），
+  写者持有并追加时也可用（§4.9.2 的 epoch 重载）。`write_checkpoint` 原子替换（0600）。`move_to_closed`、`mark_corrupt`（日志改名 `events.corrupt.jsonl`、删检查点、移到 `closed/`）、
+  `is_corrupt`、`load_closed`（只读、先验链）。会话目录移到 `closed/` 之后到达的 `tainted` 与 `outcome`：`reopen_closed` 把 `closed/` 下的日志交给写者追加，写完释放。
+- **启动恢复**（`recover(audit_tail)`，§4.9.1）：逐个打开 `open/` 下的会话，**从创世起**验链并修尾部撕裂，再从头一遍流式折叠（检查点未经认证，不能用来建索引）；
+  第一条 `audit_seq > 审计 tail` 的记录及其后的全部截掉（会话行落盘而审计行没有）；有 `closed` 的移到 `closed/`；仍打开的在已验证的 head 处留一个检查点，第一次载入就不必重放。
+  从未对任何人存在过的会话（没有 `events.jsonl`、日志为空、只有撕裂的 `opened`、`opened` 的审计记录不在）整个删掉，按 ID 列在 `ghosts`；每个会话截掉的字节数列在 `trimmed`。
+  链断裂、行解析失败或记录接不上按损坏处理（`mark_corrupt`，启动继续）；I/O 错误（含 `Poisoned`）让启动失败，不会把一个暂时读不了的会话判成损坏。
+  `mark_corrupt` 改名后、移动前崩溃的会话在下次启动时补完移动。`audit_tail` 是审计日志接续的 head：隔离之后传恢复后的 head（`resume_seq - 1`），不是断裂前最后一条好记录。
+  启动开销因此与打开会话的日志总量成正比（§4.9.1 原写“从检查点头部建索引”，为了 §6 P3 改为从头校验），T03-13 的基准会量 64 个会话的启动时间。
+  返回仍打开会话的索引（ID、创建者、父会话、到期时间）与 `RecoveryReport`（`daemon.started.data.recovered` 用）。
 - **缓存**：`SessionCache` 记每个会话最后一次使用的时刻，`to_evict` 先选闲置满 `idle` 的，再按最久未用选到不超过上限；逐出时写检查点、释放写者日志由 T03-7 做。
-  内存上限暂按会话个数计，按字节估算留给 T03-13 的基准。验信封签名（§4.3.4）在 T03-7 载入会话时做。
+  内存上限暂按会话个数计，按字节估算留给 T03-13 的基准。
+- **留给 T03-7**：载入会话时验信封签名与 `grants.len() ≤ 256`（§4.3.4）；恢复只比较 `audit_seq` 与审计 tail，核对该 seq 上的审计记录确是对应的调用或会话事件由 T03-7 做；
+  污点的 `dropped` 由折叠时逐条 `record` 重新算出（`TaintedRec.dropped_total` 只作记录），所以 T03-7 写 `tainted` 时要写入全部提交的来源（含超过 64 条而被丢弃的），折叠才能还原同一个计数。
 
 ### 4.4 审计日志
 
@@ -659,7 +671,7 @@ pub enum SessionError {
 第 9 步后 SessionService::new：对带 approved 的放行记录逐个 ApprovalPort::consume（幂等）
 ```
 
-会话在启动时只建索引（ID、`expires_at`、`created_by`、父子关系，来自检查点头部），完整状态在第一次被访问时才载入并验签。
+会话在启动时只建索引（ID、`expires_at`、`created_by`、父子关系，来自从创世起校验并折叠的日志，见 §4.3.4 现状），完整状态在第一次被访问时才从启动时留下的检查点载入并验签。
 
 #### 4.9.2 一次授权
 

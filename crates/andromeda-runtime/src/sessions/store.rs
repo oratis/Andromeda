@@ -2,10 +2,13 @@
 //! `events.jsonl` (the authority) and `checkpoint.json` (a cache); a closed
 //! session's directory moves to `closed/`. A log that fails its chain is
 //! renamed `events.corrupt.jsonl` and moved to `closed/` as evidence.
+//!
+//! Lines are read one at a time and parsed once, so no log is ever held
+//! in memory whole.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::record::{SessionLine, SessionRec, valid_line};
 use super::state::SessionState;
-use crate::chain::{ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
+use crate::chain::{self, ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 use crate::writer::{Append, LogId};
 
 const EVENTS: &str = "events.jsonl";
@@ -30,12 +33,22 @@ pub enum SessionStoreError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// A transient chain failure (I/O, a poisoned handle): retry, never
+    /// treat the session as corrupt.
     #[error(transparent)]
     Chain(#[from] ChainError),
+    /// The log itself is bad: a broken chain, a line that does not parse,
+    /// records that cannot follow each other.
     #[error("session {id} log is inconsistent: {reason}")]
     Corrupt { id: SessionId, reason: String },
     #[error("session {0} not found")]
     NotFound(SessionId),
+    #[error("session {id}: the state is at seq {state} but the head at seq {head}")]
+    StateNotAtHead {
+        id: SessionId,
+        state: u64,
+        head: u64,
+    },
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> SessionStoreError + '_ {
@@ -47,6 +60,23 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> SessionStoreError + '_ {
 
 fn sync_dir(dir: &Path) -> Result<(), SessionStoreError> {
     File::open(dir).and_then(|d| d.sync_all()).map_err(io(dir))
+}
+
+fn corrupt(id: SessionId, reason: impl Into<String>) -> SessionStoreError {
+    SessionStoreError::Corrupt {
+        id,
+        reason: reason.into(),
+    }
+}
+
+/// I/O failures stay errors; anything a log's bytes caused is corruption.
+fn chain_fault(id: SessionId, e: ChainError) -> SessionStoreError {
+    match e {
+        ChainError::Io { .. } | ChainError::Poisoned { .. } => SessionStoreError::Chain(e),
+        ChainError::Broken { .. } | ChainError::Rejected { .. } | ChainError::StaleHead { .. } => {
+            corrupt(id, e.to_string())
+        }
+    }
 }
 
 /// The writer's name for a session's log.
@@ -83,6 +113,24 @@ struct Checkpoint {
     state: SessionState,
 }
 
+impl Checkpoint {
+    fn head(&self) -> ChainHead {
+        ChainHead {
+            seq: self.through_seq,
+            hash: self.through_hash.clone(),
+            offset: self.through_offset,
+        }
+    }
+
+    /// Usable for `id`: this session, and a state at its own head.
+    fn fits(&self, id: SessionId) -> bool {
+        self.v == 1
+            && self.session == id
+            && self.state.id == id
+            && self.state.seq == self.through_seq
+    }
+}
+
 /// What startup knows about an open session without loading it (T03 §4.9.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexEntry {
@@ -104,14 +152,98 @@ pub struct LoadedSession {
     pub replayed: u64,
 }
 
-/// Startup recovery counts for `daemon.started.data.recovered`.
+/// Startup recovery results for `daemon.started.data.recovered`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub sessions_recovered: usize,
     pub sessions_corrupt: Vec<SessionId>,
     pub session_records_dropped: u64,
     pub torn_tails: usize,
+    /// Bytes cut from each log (a torn tail, records past the audit tail).
+    pub trimmed: Vec<(SessionId, u64)>,
     pub moved_to_closed: Vec<SessionId>,
+    /// Sessions that never existed for anyone, deleted: no log, an empty
+    /// log, a torn `opened`, or an `opened` whose audit record is missing.
+    pub ghosts: Vec<SessionId>,
+}
+
+/// How reading a log's lines failed.
+enum LineError {
+    Io(std::io::Error),
+    Bad(String),
+}
+
+impl LineError {
+    fn into_store(self, id: SessionId, path: &Path) -> SessionStoreError {
+        match self {
+            Self::Io(source) => SessionStoreError::Io {
+                path: path.to_owned(),
+                source,
+            },
+            Self::Bad(reason) => corrupt(id, reason),
+        }
+    }
+}
+
+/// Call `f` for every complete line between byte offsets `from` and `end`
+/// (record boundaries of a verified chain), with the head each line ends
+/// at; `f` returns whether to go on. Each line is parsed once.
+fn each_line(
+    path: &Path,
+    from: u64,
+    end: u64,
+    mut f: impl FnMut(SessionLine, ChainHead) -> Result<bool, String>,
+) -> Result<(), LineError> {
+    let mut file = File::open(path).map_err(LineError::Io)?;
+    file.seek(SeekFrom::Start(from)).map_err(LineError::Io)?;
+    let mut reader = BufReader::new(file).take(end.saturating_sub(from));
+    let mut offset = from;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(LineError::Io)?;
+        let Some(body) = buf.strip_suffix(b"\n") else {
+            return Ok(());
+        };
+        let at = offset;
+        offset += count(n);
+        let line: SessionLine = serde_json::from_slice(body)
+            .map_err(|e| LineError::Bad(format!("the line at byte {at}: {e}")))?;
+        let head = ChainHead {
+            seq: line.seq,
+            hash: previous_line_hash(body),
+            offset,
+        };
+        if !f(line, head).map_err(LineError::Bad)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Fold the next line into a state that starts at the log's first line.
+fn step(state: &mut Option<SessionState>, line: &SessionLine) -> Result<(), String> {
+    match state {
+        None => *state = Some(SessionState::first(line)?),
+        Some(s) => s.apply(line)?,
+    }
+    Ok(())
+}
+
+/// Fold a whole verified log, up to `end`.
+fn fold_log(
+    id: SessionId,
+    path: &Path,
+    end: u64,
+) -> Result<(SessionState, u64), SessionStoreError> {
+    let mut state = None;
+    let mut lines = 0;
+    each_line(path, 0, end, |line, _| {
+        step(&mut state, &line)?;
+        lines += 1;
+        Ok(true)
+    })
+    .map_err(|e| e.into_store(id, path))?;
+    Ok((state.ok_or_else(|| corrupt(id, "the log is empty"))?, lines))
 }
 
 /// The sessions directories (from [`Paths`]).
@@ -159,45 +291,63 @@ impl SessionDirs {
         )?)
     }
 
-    /// Load an open session: from its checkpoint when the checkpoint still
-    /// describes a record of the log, otherwise by replaying the whole log.
+    /// Load an open session whose log the writer does not hold (it may
+    /// repair a torn tail). From its checkpoint when the checkpoint fits
+    /// (this session, a state at its own head, a head that ends a record
+    /// of the log) and every later line folds in; otherwise, or on any
+    /// failure after the checkpoint, by replaying the whole log. The bytes
+    /// before a checkpoint were verified from genesis by startup recovery.
     ///
     /// # Errors
-    /// [`SessionStoreError::NotFound`], I/O errors, a broken chain, or
-    /// records that cannot follow each other ([`SessionStoreError::Corrupt`]).
+    /// [`SessionStoreError::NotFound`], I/O errors, and
+    /// [`SessionStoreError::Corrupt`] for a log that fails from genesis.
     pub fn load(&self, id: SessionId) -> Result<LoadedSession, SessionStoreError> {
         let dir = self.open_dir(id);
         let events = dir.join(EVENTS);
         if !events.exists() {
             return Err(SessionStoreError::NotFound(id));
         }
-        let corrupt = |reason: String| SessionStoreError::Corrupt { id, reason };
-        if let Some(cp) = read_checkpoint(&dir).filter(|cp| cp.session == id && cp.v == 1) {
-            let head = ChainHead {
-                seq: cp.through_seq,
-                hash: cp.through_hash.clone(),
-                offset: cp.through_offset,
-            };
-            if let Ok((log, recovery)) = ChainedLog::open_from(&events, &head, valid_line) {
-                let mut state = cp.state;
-                let lines = read_after(&events, head.offset)?;
-                let replayed = count(lines.len());
-                for line in lines {
-                    state.apply(&line.rec, line.ts).map_err(corrupt)?;
+        if let Some(cp) = read_checkpoint(&dir).filter(|cp| cp.fits(id)) {
+            match ChainedLog::open_from(&events, &cp.head(), valid_line) {
+                Ok((log, recovery)) => {
+                    let start = cp.through_offset;
+                    let mut state = cp.state;
+                    let mut replayed = 0;
+                    let end = log.head().offset;
+                    match each_line(&events, start, end, |line, _| {
+                        state.apply(&line)?;
+                        replayed += 1;
+                        Ok(true)
+                    }) {
+                        Ok(()) => {
+                            return Ok(LoadedSession {
+                                state,
+                                log,
+                                recovery,
+                                from_checkpoint: true,
+                                replayed,
+                            });
+                        }
+                        Err(LineError::Io(source)) => {
+                            return Err(SessionStoreError::Io {
+                                path: events,
+                                source,
+                            });
+                        }
+                        // The checkpoint does not fit what follows it.
+                        Err(LineError::Bad(_)) => {}
+                    }
                 }
-                return Ok(LoadedSession {
-                    state,
-                    log,
-                    recovery,
-                    from_checkpoint: true,
-                    replayed,
-                });
+                Err(e @ (ChainError::Io { .. } | ChainError::Poisoned { .. })) => {
+                    return Err(SessionStoreError::Chain(e));
+                }
+                // Stale, or broken after the head: the whole log decides.
+                Err(_) => {}
             }
         }
-        let (log, recovery) = ChainedLog::open(&events, &ChainStart::genesis(), valid_line)?;
-        let lines = read_after(&events, 0)?;
-        let replayed = count(lines.len());
-        let state = fold(&lines).map_err(corrupt)?;
+        let (log, recovery) = ChainedLog::open(&events, &ChainStart::genesis(), valid_line)
+            .map_err(|e| chain_fault(id, e))?;
+        let (state, replayed) = fold_log(id, &events, log.head().offset)?;
         Ok(LoadedSession {
             state,
             log,
@@ -207,16 +357,36 @@ impl SessionDirs {
         })
     }
 
-    /// Save the state as of `head` (temporary file, sync, rename, directory
-    /// sync). The writer thread is not involved: a checkpoint is only a cache.
+    /// Fold an open session's log without changing the file: the chain is
+    /// verified from genesis and only whole verified records are read. Safe
+    /// while the writer holds and appends to the log (the epoch reload of
+    /// T03 §4.9.2). Returns the state and the head it is at.
     ///
     /// # Errors
-    /// I/O errors.
+    /// As [`SessionDirs::load`].
+    pub fn read_open(&self, id: SessionId) -> Result<(SessionState, ChainHead), SessionStoreError> {
+        read_verified(id, &self.open_dir(id).join(EVENTS))
+    }
+
+    /// Save the state as of `head`: a temporary file of its own, sync,
+    /// rename, directory sync. The session service calls it under the
+    /// session's lock with the writer's head for this log, so the state and
+    /// the head describe the same record; a state at another seq is refused.
+    ///
+    /// # Errors
+    /// [`SessionStoreError::StateNotAtHead`]; I/O errors.
     pub fn write_checkpoint(
         &self,
         state: &SessionState,
         head: &ChainHead,
     ) -> Result<(), SessionStoreError> {
+        if state.seq != head.seq {
+            return Err(SessionStoreError::StateNotAtHead {
+                id: state.id,
+                state: state.seq,
+                head: head.seq,
+            });
+        }
         let dir = self.open_dir(state.id);
         let checkpoint = Checkpoint {
             v: 1,
@@ -230,15 +400,19 @@ impl SessionDirs {
             path: dir.join(CHECKPOINT),
             source: std::io::Error::other(e),
         })?;
-        let tmp = dir.join(".checkpoint.json.tmp");
-        let _ = fs::remove_file(&tmp);
+        let tmp = dir.join(format!(".checkpoint.{}.tmp", uuid::Uuid::new_v4()));
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp).map_err(io(&tmp))?;
-        file.write_all(&bytes).map_err(io(&tmp))?;
-        file.sync_all().map_err(io(&tmp))?;
+        let written = options.open(&tmp).and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+        if let Err(source) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(SessionStoreError::Io { path: tmp, source });
+        }
         let path = dir.join(CHECKPOINT);
         fs::rename(&tmp, &path).map_err(io(&path))?;
         sync_dir(&dir)
@@ -282,28 +456,45 @@ impl SessionDirs {
         dir.join(CORRUPT).exists() && !dir.join(EVENTS).exists()
     }
 
-    /// Load a closed session for `GET` (never written to again).
+    /// Load a closed session for `GET` (verify-only, never repaired).
     ///
     /// # Errors
     /// As [`SessionDirs::load`].
     pub fn load_closed(&self, id: SessionId) -> Result<SessionState, SessionStoreError> {
+        read_verified(id, &self.closed_dir(id).join(EVENTS)).map(|(state, _)| state)
+    }
+
+    /// A closed session's log, for the writer to append a late `tainted`
+    /// or `outcome` record after the directory moved to `closed/` (T03
+    /// §4.8); the caller releases it afterwards.
+    ///
+    /// # Errors
+    /// As [`SessionDirs::load`].
+    pub fn reopen_closed(&self, id: SessionId) -> Result<ChainedLog, SessionStoreError> {
         let events = self.closed_dir(id).join(EVENTS);
         if !events.exists() {
             return Err(SessionStoreError::NotFound(id));
         }
-        crate::chain::verify(&events, &ChainStart::genesis(), valid_line)?;
-        fold(&read_after(&events, 0)?).map_err(|reason| SessionStoreError::Corrupt { id, reason })
+        ChainedLog::open(&events, &ChainStart::genesis(), valid_line)
+            .map(|(log, _)| log)
+            .map_err(|e| chain_fault(id, e))
     }
 
-    /// Startup step 6 (T03 §4.9.1) for every open session: repair a torn
-    /// tail, drop trailing records whose audit record is past `audit_tail`
-    /// (the session line reached the disk, the audit line did not), move a
-    /// session that has a `closed` record to `closed/`, and set aside a log
-    /// that fails its chain. Returns the index of the sessions still open.
+    /// Startup step 6 (T03 §4.9.1) for every open session: verify the
+    /// whole log from genesis and repair a torn tail, drop trailing records
+    /// whose audit record is past `audit_tail` (the session line reached
+    /// the disk, the audit line did not), fold from genesis, move a session
+    /// that has a `closed` record to `closed/`, set aside a corrupt log,
+    /// delete a session that never existed, and leave a checkpoint at the
+    /// verified head of each session still open. Returns their index.
+    ///
+    /// `audit_tail` is the head the audit log continues from: after a
+    /// quarantine, the resumed head (`resume_seq - 1`), not the last good
+    /// record before the break.
     ///
     /// # Errors
-    /// The directories cannot be read; a single bad log is reported, not
-    /// returned.
+    /// I/O errors stop the start: a session that cannot be read now is not
+    /// declared corrupt. A corrupt log is reported, not returned.
     pub fn recover(
         &self,
         audit_tail: u64,
@@ -329,13 +520,11 @@ impl SessionDirs {
             match self.recover_one(id, audit_tail, &mut report) {
                 Ok(Some(entry)) => index.push(entry),
                 Ok(None) => {}
-                Err(SessionStoreError::Io { path, source }) => {
-                    return Err(SessionStoreError::Io { path, source });
-                }
-                Err(_) => {
+                Err(SessionStoreError::Corrupt { .. }) => {
                     self.mark_corrupt(id)?;
                     report.sessions_corrupt.push(id);
                 }
+                Err(e) => return Err(e),
             }
         }
         Ok((index, report))
@@ -347,44 +536,60 @@ impl SessionDirs {
         audit_tail: u64,
         report: &mut RecoveryReport,
     ) -> Result<Option<IndexEntry>, SessionStoreError> {
-        let LoadedSession {
-            mut log, recovery, ..
-        } = self.load(id)?;
-        if recovery != Recovery::Clean {
-            report.torn_tails += 1;
+        let dir = self.open_dir(id);
+        let events = dir.join(EVENTS);
+        remove_stale_temporaries(&dir)?;
+        if !events.exists() {
+            if dir.join(CORRUPT).exists() {
+                // Set aside before a crash, not moved yet.
+                return Err(corrupt(id, "the log was set aside as corrupt"));
+            }
+            return self.forget(id, report);
         }
-        let events = self.open_dir(id).join(EVENTS);
-        let lines = read_lines(&events)?;
-        // The first record whose audit record is not on disk, and every
-        // record after it, goes.
-        if let Some(cut) = lines
-            .iter()
-            .position(|(line, _)| line.rec.audit_seq() > audit_tail)
-        {
-            let keep = if cut == 0 {
-                ChainStart::genesis().head()
-            } else {
-                lines[cut - 1].1.clone()
-            };
-            log.truncate_to(&keep)?;
-            report.session_records_dropped += count(lines.len() - cut);
-            let _ = fs::remove_file(self.open_dir(id).join(CHECKPOINT));
+        let (mut log, recovery) = ChainedLog::open(&events, &ChainStart::genesis(), valid_line)
+            .map_err(|e| chain_fault(id, e))?;
+        let mut trimmed = 0;
+        if let Recovery::TornTail { dropped_bytes, .. } = recovery {
+            report.torn_tails += 1;
+            trimmed += dropped_bytes;
+        }
+        let end = log.head().clone();
+        let mut state = None;
+        let mut kept = ChainStart::genesis().head();
+        each_line(&events, 0, end.offset, |line, head| {
+            // The first record whose audit record is not on disk, and every
+            // record after it, goes.
+            if line.rec.audit_seq() > audit_tail {
+                return Ok(false);
+            }
+            step(&mut state, &line)?;
+            kept = head;
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        if kept.seq < end.seq {
+            log.truncate_to(&kept).map_err(|e| chain_fault(id, e))?;
+            report.session_records_dropped += end.seq - kept.seq;
+            trimmed += end.offset - kept.offset;
         }
         drop(log);
-        let kept: Vec<SessionLine> = read_lines(&events)?.into_iter().map(|(l, _)| l).collect();
-        if kept.is_empty() {
-            // Not even `opened` reached the audit log: the session never
-            // existed for anyone.
-            fs::remove_dir_all(self.open_dir(id)).map_err(io(&self.open))?;
-            sync_dir(&self.open)?;
-            return Ok(None);
+        if trimmed > 0 {
+            report.trimmed.push((id, trimmed));
         }
-        let state = fold(&kept).map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
+        let Some(state) = state else {
+            return self.forget(id, report);
+        };
         report.sessions_recovered += 1;
         if state.closed.is_some() {
             self.move_to_closed(id)?;
             report.moved_to_closed.push(id);
             return Ok(None);
+        }
+        // The first load then resumes here instead of replaying.
+        let current = read_checkpoint(&dir)
+            .is_some_and(|cp| cp.fits(id) && cp.head() == kept && cp.state == state);
+        if !current {
+            self.write_checkpoint(&state, &kept)?;
         }
         Ok(Some(IndexEntry {
             id,
@@ -393,6 +598,49 @@ impl SessionDirs {
             expires_at: state.envelope.expires_at,
         }))
     }
+
+    /// Delete a session that never existed for anyone.
+    fn forget(
+        &self,
+        id: SessionId,
+        report: &mut RecoveryReport,
+    ) -> Result<Option<IndexEntry>, SessionStoreError> {
+        let dir = self.open_dir(id);
+        fs::remove_dir_all(&dir).map_err(io(&dir))?;
+        sync_dir(&self.open)?;
+        report.ghosts.push(id);
+        Ok(None)
+    }
+}
+
+/// Verify a log from genesis without changing it, then fold its verified records.
+fn read_verified(
+    id: SessionId,
+    events: &Path,
+) -> Result<(SessionState, ChainHead), SessionStoreError> {
+    if !events.exists() {
+        return Err(SessionStoreError::NotFound(id));
+    }
+    let (head, _) = chain::verify(events, &ChainStart::genesis(), valid_line)
+        .map_err(|e| chain_fault(id, e))?;
+    let (state, _) = fold_log(id, events, head.offset)?;
+    Ok((state, head))
+}
+
+/// Temporary checkpoint files a crash left behind.
+fn remove_stale_temporaries(dir: &Path) -> Result<(), SessionStoreError> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".checkpoint.") && name.ends_with(".tmp") {
+            let path = entry.path();
+            fs::remove_file(&path).map_err(io(&path))?;
+        }
+    }
+    Ok(())
 }
 
 fn count(n: usize) -> u64 {
@@ -401,52 +649,6 @@ fn count(n: usize) -> u64 {
 
 fn read_checkpoint(dir: &Path) -> Option<Checkpoint> {
     serde_json::from_slice(&fs::read(dir.join(CHECKPOINT)).ok()?).ok()
-}
-
-/// Every complete line with the head it ends at.
-fn read_lines(path: &Path) -> Result<Vec<(SessionLine, ChainHead)>, SessionStoreError> {
-    let bytes = fs::read(path).map_err(io(path))?;
-    let mut out = Vec::new();
-    let mut offset = 0_u64;
-    for raw in bytes.split_inclusive(|b| *b == b'\n') {
-        let Some(body) = raw.strip_suffix(b"\n") else {
-            break;
-        };
-        offset += count(raw.len());
-        let line: SessionLine =
-            serde_json::from_slice(body).map_err(|e| SessionStoreError::Io {
-                path: path.to_owned(),
-                source: std::io::Error::other(e),
-            })?;
-        let head = ChainHead {
-            seq: line.seq,
-            hash: previous_line_hash(body),
-            offset,
-        };
-        out.push((line, head));
-    }
-    Ok(out)
-}
-
-fn read_after(path: &Path, offset: u64) -> Result<Vec<SessionLine>, SessionStoreError> {
-    Ok(read_lines(path)?
-        .into_iter()
-        .filter(|(_, head)| head.offset > offset)
-        .map(|(line, _)| line)
-        .collect())
-}
-
-/// Fold a whole log: `opened` first, then everything else.
-fn fold(lines: &[SessionLine]) -> Result<SessionState, String> {
-    let (first, rest) = lines.split_first().ok_or("the log is empty")?;
-    let SessionRec::Opened(opened) = &first.rec else {
-        return Err("the log does not start with `opened`".into());
-    };
-    let mut state = SessionState::opened(opened, first.ts)?;
-    for line in rest {
-        state.apply(&line.rec, line.ts)?;
-    }
-    Ok(state)
 }
 
 /// The sessions kept in memory, with their last use, and the choice of
