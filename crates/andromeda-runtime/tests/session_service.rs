@@ -183,6 +183,8 @@ struct Issuer {
     ring: Keyring,
     /// `sign_grants` fails (a signing failure).
     fail_sign: std::sync::atomic::AtomicBool,
+    /// A re-issue is refused (`NoTemplate`).
+    refuse_reissue: std::sync::atomic::AtomicBool,
     /// A resource each new root session also gets from the operator (a
     /// grant a re-issue carries as signed, T03 §4.9.3).
     operator: Option<serde_json::Value>,
@@ -197,6 +199,7 @@ impl Issuer {
             key,
             ring,
             fail_sign: std::sync::atomic::AtomicBool::new(false),
+            refuse_reissue: std::sync::atomic::AtomicBool::new(false),
             operator: None,
         })
     }
@@ -210,6 +213,13 @@ impl Issuer {
 
 impl EnvelopeIssuer for Issuer {
     fn issue(&self, req: &IssueRequest<'_>) -> Result<Issued, IssueError> {
+        if req.replaces.is_some()
+            && self
+                .refuse_reissue
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(IssueError::NoTemplate);
+        }
         let unlimited = Budget::default();
         let parent = req.parent.map(|p| ParentFacts {
             envelope: p.envelope,
@@ -5015,6 +5025,211 @@ async fn an_approval_for_the_session_adds_its_grants() {
     let kept = k.view(id).await;
     assert_eq!(kept.envelope.generation, generation(2));
     assert!(kept.envelope.grants.contains(added[0]));
+    k.stop().await;
+}
+
+/// The grants of the person's approvals in `v`'s envelope.
+fn person_grants(v: &andromeda_runtime::sessions::FullView) -> usize {
+    v.envelope
+        .grants
+        .iter()
+        .filter(|g| matches!(g.source, andromeda_core::GrantSource::Approval { .. }))
+        .count()
+}
+
+/// Ask for `host` under `call`, approve it for the rest of the session,
+/// and ask again: allowed. The approval.
+async fn approve_for_session(
+    k: &Kernel,
+    id: SessionId,
+    call: CallId,
+    host: &str,
+) -> andromeda_core::ApprovalId {
+    let req = request(call, json!([network(host)]));
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    let approval = asked.approval.unwrap();
+    k.approvals.decide(approval, ApprovalStatus::Approved);
+    k.approvals.session_scoped.lock().unwrap().insert(approval);
+    let allowed = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    approval
+}
+
+/// Review of #309: the start runs under the posture placeholder (until
+/// step 7, T04 §4.2). An approval used before the stop whose grants were
+/// not added is marked used at start, but its grants are not added under
+/// a context the envelope was not issued in: that re-issue would narrow
+/// the session's mode for good, and fold a posture change into an
+/// `approval_grants` re-issue. The session's next call adds them, under
+/// the posture then.
+#[tokio::test]
+async fn grants_owed_at_start_are_added_under_the_sessions_own_posture() {
+    let mut vol = Volume::new();
+    let issuer = Issuer::new(7);
+    issuer
+        .fail_sign
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let k = vol.run(issuer, SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let approval = approve_for_session(&k, id, call, "api.example.com").await;
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), []);
+    assert_eq!(person_grants(&k.view(id).await), 0);
+    k.stop().await;
+
+    // The start's placeholder: not the posture the session runs in.
+    vol.posture = "personal";
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let settled = k
+        .svc
+        .settle_approvals(vec![(approval, id, call)], now())
+        .await
+        .unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    let v = k.view(id).await;
+    assert_eq!(person_grants(&v), 0, "not added under the placeholder");
+    assert_eq!(v.mode, andromeda_core::PermissionMode::Auto);
+    assert_eq!(
+        resigned(&k, &vol, id).await,
+        Vec::<serde_json::Value>::new()
+    );
+
+    // Step 7 finds the posture the session was issued under.
+    k.ctx.change(|s| set_posture(s, "disposable"));
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(k.approvals.asked(), 0, "not asked again");
+    let v = k.view(id).await;
+    assert_eq!(person_grants(&v), 1);
+    assert_eq!(v.mode, andromeda_core::PermissionMode::Auto);
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["data"]["reason"], "approval_grants");
+    k.stop().await;
+}
+
+/// Review of #309: when the re-issue that would add a session approval's
+/// grants is refused, the approval is marked used (it allowed its call),
+/// and the grants stay owed by the call's record, not dropped: a later
+/// call adds them.
+#[tokio::test]
+async fn grants_a_refused_reissue_did_not_add_stay_owed() {
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    issuer
+        .refuse_reissue
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let approval = approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    assert_eq!(person_grants(&k.view(id).await), 0);
+    issuer
+        .refuse_reissue
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(k.approvals.asked(), 1);
+    assert_eq!(person_grants(&k.view(id).await), 1);
+    k.stop().await;
+}
+
+/// Review of #309, a known limit (T03 §4.9.2 现状): adding a session
+/// approval's grants re-issues the envelope, and every approval's digest
+/// names the envelope (F04 §5.3). Another approval of the same session,
+/// asked before it, is stale after it: its call is asked again with a
+/// new item (`approval_stale`).
+#[tokio::test]
+async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |call, host: &str| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([network(host)])),
+            now(),
+        )
+    };
+    let (a, b) = (CallId::new(), CallId::new());
+    let first_a = ask(a, "a.example.com").await.unwrap().approval.unwrap();
+    let first_b = ask(b, "b.example.com").await.unwrap().approval.unwrap();
+    k.approvals.decide(first_a, ApprovalStatus::Approved);
+    k.approvals.session_scoped.lock().unwrap().insert(first_a);
+    k.approvals.decide(first_b, ApprovalStatus::Approved);
+    assert_eq!(ask(a, "a.example.com").await.unwrap().effect, Effect::Allow);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+    let again = ask(b, "b.example.com").await.unwrap();
+    assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
+    assert!(
+        codes(&again).contains(&"approval_stale".to_owned()),
+        "{:?}",
+        codes(&again)
+    );
+    assert_ne!(again.approval, Some(first_b));
+    assert_eq!(k.approvals.asked(), 3);
+    k.stop().await;
+}
+
+/// Review of #309 (#205): a Web session's successor inherits its taint,
+/// never its grants. An untainted Web root gets a person's grant for the
+/// session and expires; the session continuing it under the same
+/// reference has none, and the host is asked again.
+#[tokio::test]
+async fn a_web_sessions_successor_has_none_of_its_grants() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    approve_for_session(&k, web, CallId::new(), "api.example.com").await;
+    assert_eq!(person_grants(&k.view(web).await), 1);
+    assert_eq!(k.view(web).await.taint.sources, []);
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(report.expired.contains(&web), "{report:?}");
+    let (next, new) = create_ref_at(&k, "web:conv_9", hours(13)).await.unwrap();
+    assert!(new);
+    let v = k.view(next).await;
+    assert_eq!(v.predecessor, Some(web));
+    assert_eq!(person_grants(&v), 0, "{:?}", v.envelope.grants);
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            next,
+            request(CallId::new(), json!([network("api.example.com")])),
+            hours(13),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
     k.stop().await;
 }
 

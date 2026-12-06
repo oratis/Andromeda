@@ -987,9 +987,20 @@ LISA 钩子            T04 api            SessionService                    T02 
 - **按会话批准**：`ApprovalPort` 不返回 `ApprovalView`，只多一个 `for_session(id)`（批准人选了 `session` 范围）。追加的资源不取确认代理存的主体，而由内核在同一上下文里不带批准再判定一次、取 T02 主体的 `offered_grants`，且只在其摘要正是被批准的摘要时才取。
   它们与所用的批准一起写进 `call` 记录（`used_approval`、`session_grants`），所以先落盘的是判定，追加在后。
 - **追加**：`EnvelopeIssuer::sign_grants` 把这些资源签成 `source = Approval` 的授权（发给 harness、确认 `never`、无自己的预算、随信封到期），再以 `approval_grants` 重签（§4.9.3 的同一路径，经 `carry_grants` 带入）；
-  信封里已有该批准的授权时不再追加。重签被拒（无模板、过深）时授权加不上，批准照样标为已用；签名或存储失败时不标已用，留给启动对账。之后同一资源上的调用不再询问，代际变化后的重签照样带着它们。
+  信封里已有该批准的授权时不再追加。之后同一资源上的调用不再询问，代际变化后的重签照样带着它们。
+  只往在当前上下文里签发的信封上追加（有效，代际与姿态摘要都是当前的；第 ⑨ 步总是如此，第 ② 步已重签），`approval_grants` 重签因此从不夹带代际或姿态变化。
+  没加上的授权由 `call` 记录欠着（`used_approval`、`session_grants`，信封里还没有该批准的授权）：该会话下一次调用在第 ② 步之后、判定之前补上（`add_owed`）。
+  重签被拒时批准照样标为已用（它放行过调用），授权仍欠着，不丢；签名或存储失败时不标已用，留给启动对账（#309 评审：原先被拒就丢掉授权，只留一行日志）。
 - **启动对账**：确认代理列出已批准、未标已用的调用类事项（`approved_unused`），`SessionService::settle_approvals` 逐个核对：`call` 记录的 `used_approval` 正是它、且该调用已放行的，按第 ⑨ 步补完（追加授权、标已用），其余不动（可能还会被用，或到期）。
   T04 启动时在事项的过期与 `cancel_stale` **之前**做（[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)）：用过的批准不会被当作过期，也不会因重启后姿态不同被取消为 `posture_changed`。
+  这时上下文还是姿态占位（第 7 步之前，T04 `pending_posture`）：信封不是在它之下签发的，就只标已用、不追加，授权留给该会话下一次调用、在那时的姿态下补上。
+  否则按占位姿态重签会永久收窄会话的模式（之后的重签从不放宽），还会把姿态变化并进 `approval_grants`（#309 评审）。
+- **已知限制：按会话批准会让同一会话里其他的批准过时**（#309 评审）。追加授权的重签换了信封 ID，而审批摘要包含信封 ID（F04 §5.3）：
+  同一会话里先前询问、尚未使用的另一项批准在此之后得到 `approval_stale`，以 `replaced` 取消并重新询问。代际变化的重签本来也会这样，但很少见；
+  这个在交互中每次用会话范围都会发生，与 F04 §3.4（审批疲劳）相违。要保留这些事项，需要改摘要绑定的内容（F04 §5.3、T02），留待协调。
+- **测试**：`an_approval_for_the_session_adds_its_grants`、`an_approval_used_before_a_stop_is_settled_at_start`；#309 评审补了
+  `grants_owed_at_start_are_added_under_the_sessions_own_posture`（启动时姿态不同、授权还没加上）、`grants_a_refused_reissue_did_not_add_stay_owed`、
+  `a_session_approval_makes_the_sessions_other_approvals_stale`（锁定上面的已知限制）、`a_web_sessions_successor_has_none_of_its_grants`（#205：继任会话只继承污点，不继承授权）。
 
 第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留。
 写入失败时写者进入失败态、拒绝全部后续写入（§4.10），并把失败事务连同排在它后面已应答的 `Batched` 记录一起截掉；探测成功后写者会在进程内恢复，

@@ -2866,6 +2866,8 @@ impl SessionService {
                 }
             }
         }
+        // Grants a person gave for the session not added yet (T03-16).
+        self.add_owed(state, &snap, now).await;
         let session_usage = self.usage_of(state);
         let grant_usage = self.grant_usage_of(state);
         let ectx = Self::eval_ctx(
@@ -2968,9 +2970,17 @@ impl SessionService {
     /// Step ⑨ (T03 §4.9.2), once the call an approval allowed is on disk:
     /// the grants a person gave for the rest of the session, signed and
     /// added by a re-issue (`approval_grants`) unless the envelope holds
-    /// them already, then the approval marked used. Failures are logged:
-    /// the decision stands; one that leaves the approval unused is done
-    /// again at the next start ([`Self::settle_approvals`]).
+    /// them already, then the approval marked used.
+    ///
+    /// The re-issue only adds them to an envelope current under `snap`
+    /// (always so at step ⑨, after step ②): never under a context the
+    /// envelope was not issued in (at start, the posture placeholder until
+    /// step 7 determines the posture, T04 §4.2), and never folding a
+    /// generation or posture change into an `approval_grants` re-issue.
+    /// Grants not added here stay owed by the call's record, and the
+    /// session's next call adds them ([`Self::add_owed`]); the approval is
+    /// marked used all the same, as it allowed its call. Only a storage or
+    /// signing failure leaves it unused, for the next start.
     async fn finish_approval(
         &self,
         state: &mut SessionState,
@@ -2980,29 +2990,18 @@ impl SessionService {
         now: DateTime<Utc>,
     ) {
         let i = &self.inner;
-        let held =
-            state.envelope.grants.iter().any(
-                |g| matches!(g.source, GrantSource::Approval { approval: a } if a == approval),
-            );
-        let valid = state.envelope.issued_at <= now && now < state.envelope.expires_at;
-        if !resources.is_empty() && !held && valid && state.closed.is_none() {
-            let added = match i
-                .ports
-                .issuer
-                .sign_grants(state.id, approval, resources, now)
+        if !resources.is_empty()
+            && !Self::holds(&state.envelope, approval)
+            && state.closed.is_none()
+            && Self::current(&state.envelope, snap, now)
+        {
+            match self
+                .add_grants(state, snap, &[(approval, resources.to_vec())], now)
+                .await
             {
-                Ok(grants) => {
-                    self.resign(state, snap, ResignReason::ApprovalGrants, &grants, now)
-                        .await
-                }
-                Err(e) => Err(SessionError::Issue(e.to_string())),
-            };
-            match added {
                 Ok(Ok(())) => {}
-                // Not re-issued (no template, too deep): the grants cannot
-                // be added; the approval is used all the same.
                 Ok(Err(unissued)) => {
-                    tracing::warn!(session = %state.id, approval = %approval, error = %unissued.refused, "the grants approved for the session were not added");
+                    tracing::warn!(session = %state.id, approval = %approval, error = %unissued.refused, "the grants approved for the session were not added; the next call tries again");
                 }
                 // Storage or signing: left unused, so the next start adds them.
                 Err(e) => {
@@ -3016,13 +3015,92 @@ impl SessionService {
         }
     }
 
+    /// `env` holds the grants the approval `approval` gave.
+    fn holds(env: &Envelope, approval: andromeda_core::ApprovalId) -> bool {
+        env.grants
+            .iter()
+            .any(|g| matches!(g.source, GrantSource::Approval { approval: a } if a == approval))
+    }
+
+    /// `env` is valid now and of `snap`'s generation and posture.
+    fn current(env: &Envelope, snap: &ContextSnapshot, now: DateTime<Utc>) -> bool {
+        env.issued_at <= now
+            && now < env.expires_at
+            && env.generation == snap.generation
+            && env.posture_digest == snap.posture_digest
+    }
+
+    /// Sign the grants each approval gave for the rest of the session and
+    /// add them by one re-issue (`approval_grants`).
+    ///
+    /// # Errors
+    /// Signing and storage failures.
+    async fn add_grants(
+        &self,
+        state: &mut SessionState,
+        snap: &ContextSnapshot,
+        owed: &[(andromeda_core::ApprovalId, Vec<Resource>)],
+        now: DateTime<Utc>,
+    ) -> Result<Result<(), Unissued>, SessionError> {
+        let mut grants = Vec::new();
+        for (approval, resources) in owed {
+            grants.extend(
+                self.inner
+                    .ports
+                    .issuer
+                    .sign_grants(state.id, *approval, resources, now)
+                    .map_err(|e| SessionError::Issue(e.to_string()))?,
+            );
+        }
+        self.resign(state, snap, ResignReason::ApprovalGrants, &grants, now)
+            .await
+    }
+
+    /// The grants approvals gave this session for the rest of it (the
+    /// `call` records of the calls they allowed, still among the recent
+    /// ones) that its envelope does not hold: an add that failed, or one
+    /// put off at start (T03-16).
+    fn owed(state: &SessionState) -> Vec<(andromeda_core::ApprovalId, Vec<Resource>)> {
+        let mut owed: Vec<(andromeda_core::ApprovalId, Vec<Resource>)> = Vec::new();
+        for c in state.recent.newest(RECENT_CALLS) {
+            if let Some(a) = c.used_approval
+                && c.decision.effect == Effect::Allow
+                && !c.session_grants.is_empty()
+                && !Self::holds(&state.envelope, a)
+                && !owed.iter().any(|(o, _)| *o == a)
+            {
+                owed.push((a, c.session_grants.clone()));
+            }
+        }
+        owed
+    }
+
+    /// Before a call is decided (after step ②, so the envelope is current):
+    /// add what [`Self::owed`] finds. A failure is logged, and the call is
+    /// decided without them; the next call tries again.
+    async fn add_owed(&self, state: &mut SessionState, snap: &ContextSnapshot, now: DateTime<Utc>) {
+        let owed = Self::owed(state);
+        if owed.is_empty() || !Self::current(&state.envelope, snap, now) {
+            return;
+        }
+        let error = match self.add_grants(state, snap, &owed, now).await {
+            Ok(Ok(())) => return,
+            Ok(Err(unissued)) => unissued.refused.to_string(),
+            Err(e) => e.to_string(),
+        };
+        tracing::warn!(session = %state.id, error = %error, "the grants approved for the session could not be added before this call");
+    }
+
     /// T03-16, at start: approvals approved but not marked used, each with
     /// the session and call it was asked for. One that allowed its call
     /// (the call's record names it) is finished as step ⑨ would have:
-    /// the grants it gave for the session added, then marked used. Any
-    /// other is left alone: it may still be used, or it expires. Sessions
-    /// not open are skipped (their approvals are cancelled). The number
-    /// finished.
+    /// the grants it gave for the session added, then marked used. The
+    /// grants are added now only to an envelope current under the start
+    /// context; otherwise (the posture placeholder before step 7, another
+    /// generation) the session's next call adds them, under the context
+    /// then ([`Self::finish_approval`]). Any other approval is left alone:
+    /// it may still be used, or it expires. Sessions not open are skipped
+    /// (their approvals are cancelled). The number finished.
     ///
     /// # Errors
     /// A session cannot be loaded.
