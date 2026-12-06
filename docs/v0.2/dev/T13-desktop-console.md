@@ -684,7 +684,7 @@ G-S2 对抗用例（在 `gui` 容器内以 `agent` 身份与经 RFB 注入两种
 4. VM 形态给 `agent` 加 `video`、`input` 组，等于让 agent 能读虚拟输入设备上人的按键。人在桌面里的按键本来就会被合成器转交给 agent 的窗口，倾向接受。
 5. wayvnc 的认证方式若与 macOS 屏幕共享等常用客户端不兼容，是接受 `rfb_auth = "none"` 加 SSH，还是因此偏向 B。
 6. **v0.3 发布阻塞项：批准的来源检查在桌面里的缺口**（协调方，2026-12-06；F04 §6.2.2）。v0.2.0 接受的残余缺口——操作员在 agent 的桌面终端里 `su` 后，被注入的 `setsid -f` 进程绕过祖先与控制终端两条检查——必须在 `gui` 发布前关闭，两项都要做：
-   - 给 agent 的桌面会话一个专用 cgroup，来源检查拒绝来自其中的进程（cgroup 随 `fork`、`setsid` 与 `su` 保留）；
+   - 给 agent 的桌面会话一个专用 cgroup，来源检查拒绝来自其中的进程（cgroup 随 `fork`、`setsid` 与 `su` 保留）。这要求 `gui` 形态委派了 cgroup：默认 Docker 容器没有委派，助手建不了任何 cgroup，第 2 条给不出证据（#305），所以 `gui` 形态未委派时 `doctor` 判失败；
    - `gui` 镜像启用 `pam_loginuid`，桌面会话的登录 UID 为 agent；桌面会话的 `loginuid` 未设置时 `doctor` 判失败。
 
 ## 10. 对共享约定的修改建议

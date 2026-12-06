@@ -9,9 +9,14 @@
 //! be read (#287 review: what cannot be shown is never allowed):
 //! 1. no PID, `/proc/<pid>` unreadable (`hidepid`), or another process now
 //!    holds the PID;
-//! 2. the process is in the privileged helper's cgroup subtree
-//!    (`/andromeda/…`, T06 §4.10.1): an operator's process is never spawned
-//!    by the helper, and cgroups survive `setsid` and reparenting;
+//! 2. the process is in a cgroup the privileged helper made for a spawn:
+//!    strictly below the base the helper reports in its handshake
+//!    (`HelloOk.capabilities.cgroup.base`, T06 §4.10.1) and not its own
+//!    `supervisor` cgroup, compared component by component. An operator's
+//!    process is never spawned by the helper, and cgroups survive `setsid`
+//!    and reparenting. Without delegated cgroups (the default container,
+//!    where spawns stay in the helper's, and the container's, own cgroup)
+//!    there is no such evidence and this check is skipped (#305);
 //! 3. its login UID (`/proc/<pid>/loginuid`, set by PAM at login and kept
 //!    across `su`, `setsid` and reparenting) is `lisa`'s or `agent`'s: a
 //!    desktop the agent logged into. A kernel without it skips this one;
@@ -21,8 +26,8 @@
 //!
 //! What remains (F04 §6.2.2): a process the agent started with `setsid`
 //! after an operator's `su` in the agent's terminal, on a desktop without
-//! a login UID and outside the helper's cgroups. Agent processes spawned
-//! by the helper run with `no_new_privs`, so `su` does not work in them.
+//! a login UID and without delegated cgroups. Agent processes spawned by
+//! the helper run with `no_new_privs`, so `su` does not work in them.
 //!
 //! Elsewhere than Linux the check cannot be made, and so refuses.
 
@@ -66,16 +71,27 @@ pub fn start_time(pid: Option<i32>) -> Option<u64> {
     stat_field(&stat, 22)
 }
 
+/// What the check compares a process with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OriginFacts {
+    /// The UIDs of `lisa` and `agent`.
+    pub agents: Vec<u32>,
+    /// The base of the helper's spawn cgroups, as its handshake reports it
+    /// when cgroups are delegated (`/sys/fs/cgroup/<…>` or relative to
+    /// it); `None` when they are not, or before `andromedad` holds the
+    /// handshake (startup step 7): check 2 then has no evidence.
+    pub cgroup_base: Option<String>,
+}
+
 /// Why a decision from `pid` (started at `start`) is refused, as
-/// `details.evidence`; `None` when none of the checks hit. `agents`: the
-/// UIDs of `lisa` and `agent`.
+/// `details.evidence`; `None` when none of the checks hit.
 #[must_use]
-pub fn agent_surface(pid: Option<i32>, start: Option<u64>, agents: &[u32]) -> Option<String> {
+pub fn agent_surface(pid: Option<i32>, start: Option<u64>, facts: &OriginFacts) -> Option<String> {
     if pid.is_none_or(|p| p <= 0) {
         return Some("the peer's PID is unknown".into());
     }
     if cfg!(target_os = "linux") {
-        agent_surface_in(&Roots::system(), pid, start, agents)
+        agent_surface_in(&Roots::system(), pid, start, facts)
     } else {
         Some("the origin check is not available on this platform".into())
     }
@@ -87,8 +103,9 @@ pub fn agent_surface_in(
     roots: &Roots,
     pid: Option<i32>,
     start: Option<u64>,
-    agents: &[u32],
+    facts: &OriginFacts,
 ) -> Option<String> {
+    let agents = facts.agents.as_slice();
     let Some(pid) = pid.filter(|p| *p > 0) else {
         return Some("the peer's PID is unknown".into());
     };
@@ -108,12 +125,15 @@ pub fn agent_surface_in(
     let Ok(cgroups) = std::fs::read_to_string(dir.join("cgroup")) else {
         return Some(format!("/proc/{pid}/cgroup cannot be read"));
     };
-    if let Some(path) = cgroups
-        .lines()
-        .filter_map(|l| l.splitn(3, ':').nth(2))
-        .find(|p| *p == "/andromeda" || p.starts_with("/andromeda/"))
+    if let Some(base) = &facts.cgroup_base
+        && let Some(path) = cgroups
+            .lines()
+            .filter_map(|l| l.splitn(3, ':').nth(2))
+            .find(|p| spawned_below(p, base))
     {
-        return Some(format!("cgroup {path} belongs to the privileged helper"));
+        return Some(format!(
+            "cgroup {path} is one the privileged helper made for a spawn"
+        ));
     }
     // 3.
     match std::fs::read_to_string(dir.join("loginuid")) {
@@ -181,6 +201,25 @@ fn ancestors(proc: &Path, pid: i32, status: String, agents: &[u32]) -> Option<St
     Some(format!(
         "process {pid} has more than {MAX_ANCESTORS} ancestors"
     ))
+}
+
+/// Whether the cgroup `path` (as `/proc/<pid>/cgroup` shows it) is
+/// strictly below the helper's `base` and not its `supervisor` cgroup,
+/// component by component (`/andromeda-x` is not below `/andromeda`).
+fn spawned_below(path: &str, base: &str) -> bool {
+    let parts = |p: &str| -> Vec<String> {
+        p.split('/')
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut base = parts(base);
+    // The handshake may name it under the cgroup mount.
+    if base.starts_with(&["sys".to_owned(), "fs".to_owned(), "cgroup".to_owned()]) {
+        base.drain(..3);
+    }
+    let path = parts(path);
+    path.len() > base.len() && path.starts_with(&base) && path[base.len()] != "supervisor"
 }
 
 /// Field `n` (1-based, as `proc(5)` numbers them) of a `/proc/<pid>/stat`

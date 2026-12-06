@@ -129,7 +129,10 @@ impl Fixture {
                 id == mine
             }),
             stopped: Arc::clone(&self.stopped),
-            agents: vec![951, 1000],
+            origin_facts: andromeda_daemon::origin::OriginFacts {
+                agents: vec![951, 1000],
+                cgroup_base: None,
+            },
             origin: self.origin,
         }
     }
@@ -548,8 +551,8 @@ async fn decisions_follow_the_steps_of_f04() {
     // From the agent's surface: refused with the evidence, and the item
     // stays pending. The host, and the operator on another listener, are
     // not checked.
-    f.origin = |pid, _, agents| {
-        (pid == Some(4242) && agents == [951, 1000])
+    f.origin = |pid, _, facts| {
+        (pid == Some(4242) && facts.agents == [951, 1000])
             .then(|| "controlling tty /dev/pts/3 owned by uid 1000".into())
     };
     let (status, reply) = f

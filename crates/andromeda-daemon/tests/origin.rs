@@ -6,7 +6,9 @@
 use std::fs;
 use std::path::Path;
 
-use andromeda_daemon::origin::{MAX_ANCESTORS, Roots, agent_surface, agent_surface_in, pts_number};
+use andromeda_daemon::origin::{
+    MAX_ANCESTORS, OriginFacts, Roots, agent_surface, agent_surface_in, pts_number,
+};
 
 const AGENT: u32 = 1000;
 const OPERATOR: u32 = 1001;
@@ -79,8 +81,17 @@ fn roots(root: &Path) -> Roots {
     }
 }
 
+/// The agents' UIDs, with the helper's spawn cgroups under `/andromeda`
+/// as a delegated helper would report it.
+fn facts(agents: &[u32]) -> OriginFacts {
+    OriginFacts {
+        agents: agents.to_vec(),
+        cgroup_base: Some("/sys/fs/cgroup/andromeda".into()),
+    }
+}
+
 fn check(root: &Path, agents: &[u32]) -> Option<String> {
-    agent_surface_in(&roots(root), Some(500), Some(START), agents)
+    agent_surface_in(&roots(root), Some(500), Some(START), &facts(agents))
 }
 
 /// The operator's own shell passes; each check refuses what it is for.
@@ -175,26 +186,45 @@ fn each_check_refuses_what_it_is_for() {
             .unwrap()
             .contains("process 300 runs as uid 1000")
     );
+}
 
-    // 5. The controlling terminal /dev/pts/3 belongs to the agent (here the
-    // test's own UID stands in for the agent's).
+/// Check 5: the controlling terminal `/dev/pts/3` belongs to the agent (here the
+/// test's own UID stands in for the agent's). The process itself runs, and
+/// logged in, as some other UID, so only the terminal gives it away (a CI
+/// runner's own UID may be `OPERATOR`, a workstation's `AGENT`).
+#[test]
+fn check_5_refuses_the_agents_terminal() {
     let me = rustix::process::geteuid().as_raw();
+    let other = if me == OPERATOR {
+        OPERATOR + 1
+    } else {
+        OPERATOR
+    };
+    let login = other.to_string();
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
         &Proc {
             tty: (136 << 8) | 3,
+            uid: other,
+            euid: other,
+            loginuid: Some(&login),
             ..Proc::default()
         },
     );
     let r = roots(dir.path());
     fs::write(r.pts.join("3"), b"").unwrap();
-    let evidence = agent_surface_in(&r, Some(500), Some(START), &[me]).unwrap();
+    let evidence = agent_surface_in(&r, Some(500), Some(START), &facts(&[me])).unwrap();
     assert!(
         evidence.contains("controlling tty /dev/pts/3 owned by uid"),
         "{evidence}"
     );
-    assert_eq!(agent_surface_in(&r, Some(500), Some(START), &[AGENT]), None);
+    // Owned by someone who is not the agent: nothing gives it away.
+    let stranger = if me == 2000 { 2001 } else { 2000 };
+    assert_eq!(
+        agent_surface_in(&r, Some(500), Some(START), &facts(&[stranger])),
+        None
+    );
 }
 
 /// What cannot be shown is refused: an unknown PID, a PID another process
@@ -203,21 +233,24 @@ fn each_check_refuses_what_it_is_for() {
 #[test]
 fn what_cannot_be_shown_is_refused() {
     for pid in [None, Some(0), Some(-5)] {
-        assert!(agent_surface(pid, Some(START), &[]).is_some(), "{pid:?}");
+        assert!(
+            agent_surface(pid, Some(START), &facts(&[])).is_some(),
+            "{pid:?}"
+        );
     }
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &Proc::default());
     let r = roots(dir.path());
     // Reused: another start time than at accept, or none taken.
     for start in [Some(START + 1), None] {
-        let evidence = agent_surface_in(&r, Some(500), start, &[AGENT]).unwrap();
+        let evidence = agent_surface_in(&r, Some(500), start, &facts(&[AGENT])).unwrap();
         assert!(
             evidence.contains("not the one that connected"),
             "{evidence}"
         );
     }
     // Gone.
-    assert!(agent_surface_in(&r, Some(501), Some(START), &[AGENT]).is_some());
+    assert!(agent_surface_in(&r, Some(501), Some(START), &facts(&[AGENT])).is_some());
 
     for missing in ["status", "cgroup"] {
         let dir = tempfile::tempdir().unwrap();
@@ -300,7 +333,7 @@ fn the_real_check() {
     let me = i32::try_from(std::process::id()).unwrap();
     let start = andromeda_daemon::origin::start_time(Some(me));
     let uid = rustix::process::getuid().as_raw();
-    let evidence = agent_surface(Some(me), start, &[uid]);
+    let evidence = agent_surface(Some(me), start, &facts(&[uid]));
     if cfg!(target_os = "linux") {
         // Its own UID, or a login of it (a logged-in machine).
         let evidence = evidence.unwrap();
@@ -309,4 +342,48 @@ fn the_real_check() {
     } else {
         assert!(evidence.unwrap().contains("not available"));
     }
+}
+
+/// Check 2 judges the cgroup by the base the helper reports, component by
+/// component (#305): a spawn's leaf strictly below it is refused, wherever
+/// the base is; the helper's own cgroup and its `supervisor` cgroup are
+/// not spawns; a sibling whose name merely starts like the base is not
+/// below it. Without a base (cgroups not delegated, or no handshake yet)
+/// the cgroup is no evidence at all.
+#[test]
+fn check_2_follows_the_helpers_base() {
+    let judged = |cgroup: &str, base: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &Proc {
+                cgroup,
+                ..Proc::default()
+            },
+        );
+        let facts = OriginFacts {
+            agents: vec![AGENT],
+            cgroup_base: base.map(str::to_owned),
+        };
+        agent_surface_in(&roots(dir.path()), Some(500), Some(START), &facts)
+    };
+    let auto = Some("/sys/fs/cgroup/andromeda-test-1");
+    assert!(judged("0::/andromeda-test-1/services/web", auto).is_some());
+    assert!(judged("0::/andromeda-test-1/exec/3f0c", Some("/andromeda-test-1")).is_some());
+    assert_eq!(
+        judged("0::/andromeda-test-1", auto),
+        None,
+        "the helper's own"
+    );
+    assert_eq!(judged("0::/andromeda-test-1/supervisor", auto), None);
+    assert_eq!(
+        judged("0::/andromeda-test-10/exec/x", auto),
+        None,
+        "a sibling"
+    );
+    assert_eq!(
+        judged("0::/andromeda/exec/x", None),
+        None,
+        "no base, no evidence"
+    );
 }
