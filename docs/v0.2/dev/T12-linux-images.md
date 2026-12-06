@@ -362,6 +362,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/etc/andromeda/desktop.toml`（仅 `gui`） | 0644 | `config/desktop.gui.toml`；`lisa_view` 取 `lisa.lock.toml` 的 `[capabilities] desktop_view`（T11、T13） |
 | `/etc/fonts/conf.d/60-andromeda-cjk.conf`（仅 `gui`） | 0644 | T13 |
 | `/usr/share/doc/andromeda/LICENSE`、`third-party/**` | 0644 | §4.13 |
+| `/etc/ld.so.preload`（空） | 0644 | `os-cli` 阶段建账户的那一层。ld.so 为每个程序读它；apt 通道的只读锚点只绑定已存在的路径（T06 §4.4.3，T06-18），所以镜像自带一个空的，从第一次运行起就被绑定。2026-12-06 对同一基础镜像加 `cli.txt` 的包核对过：锚点（`/etc/apt`、`/etc/pam.d`、`/usr/sbin/policy-rc.d`）里没有符号链接，也没有硬链接 |
 | 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
@@ -579,7 +580,7 @@ images/linux/vm/build-disk.sh --arch amd64|arm64 --profile cli|gui --rootfs <roo
 
 1. 以 root 把 tar 解到暂存目录（保留数字属主）；取出 `/boot/vmlinuz-*`、`/boot/initrd.img-*`；
 2. `--format disk`：组装 ESP 暂存目录，`systemd-repart --empty=create --size=<3G|5G> --definitions=images/linux/vm/repart.d --root=<暂存> --seed=<固定值> <out>.raw`，
-   再 `qemu-img convert -f raw -O qcow2 -c` 得到 `andromeda-<v>-<profile>-<arch>.qcow2`；raw 压成 `.raw.zst`（发布资产单文件上限 2 GiB，见现有 `release-beta.yml`）；
+   再 `qemu-img convert -f raw -O qcow2 -c` 得到 `andromeda-<v>-<profile>-<arch>.qcow2`；raw 压成 `.raw.zst`（发布资产单文件上限 2 GiB，见 [T17 §4.8.5](./T17-tests-ci-release.md#485-releaseyml)）；
 3. `--format direct`（microVM 平台）：`…-rootfs.ext4`（`mkfs.ext4 -L andromeda-root -d <暂存>`，稀疏）、`…-vmlinuz`、`…-initrd.img`、
    `…-cmdline.txt`（`console=ttyS0 root=LABEL=andromeda-root rw`，arm64 用 `ttyAMA0`）；amd64 另出未压缩 ELF `…-vmlinux`，供只接受 ELF 的 VMM（如 Firecracker，待核实）；
 4. `--format macos`（只用于 `gui` arm64，T14 的直接引导）：输出到 `images/out/macos-arm64/`：`Image`（arm64 未压缩内核）、`initrd.img`、
@@ -796,6 +797,8 @@ cloud_final_modules: []
 只读根下 `[[apt]]` 非空时第 3 步失败并由姿态说明）、`image.json` 的 `build_id`（F07 §4.4 据此识别“换了镜像”）。
 镜像变化后首次启动要补装全部 apt 包，这段时间不计入 02 §10 的启动时间预算。
 
+现状（T12-8）：镜像侧条件都已满足：最终阶段换回滚动源（`apt-sources.sh rolling`）、根文件系统可写、`image.json` 带 `build_id`；`andromeda-init --apply-apt` 已由 T04 实现。容器测试第 11 项（§6.2）还不能写：它要先把一个 `[[apt]]` 包经变更管线写进当前代际（`POST /v2/changes` 与应用，T08-7、T04-10）并激活（T04-4 第 3 部分，#274），这些都还没进 main；接上后在 `test-container-boot.sh` 里补上，并随之置真。
+
 ### 4.13 SBOM 与许可义务
 
 **SBOM**：每个镜像、每个架构一份 SPDX JSON，由 syft 扫描最终镜像生成（流水线见 T17）。`tests/images/test-sbom.sh` 断言其包含：全部 dpkg 包（名称与版本）、
@@ -896,6 +899,8 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 **分工。**
 - T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
 - T17-14（Q9 发布签名已决定，仓库所有者 2026-12-06：“全部按照推荐进行”）：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
+
+  现状：`release.yml` 已有（T17 §4.8.5），`sources` job 还没有，因为它要用的收集还没有实现；T12-14 的收集脚本就绪后，按上面“先源码，后镜像”的顺序接进 `release` job。
 
 ### 4.14 失败路径
 
@@ -1033,7 +1038,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | [`test-display-packages.sh`](../../../tests/images/test-display-packages.sh) + [`display-packages.deny`](../../../tests/images/display-packages.deny) | 第 6 项、G-F1 | 读镜像的 `/var/lib/dpkg/status`（`docker cp`），范围与 `dpkg-query -W` 相同（除 not-installed 以外的全部包）；拒绝表的每行是包名或 shell 通配，并带理由 |
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
-| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；`DAEMON` 另从 `andromedad` 的 `/proc/<pid>/status` 与 `/proc/<pid>/limits` 断言它没有任何能力（`CapInh`、`CapPrm`、`CapEff`、`CapAmb` 为 0）、`NoNewPrivs` 为 1、附加组恰为内核账户的组（`id -G` 去掉主组）、core 为 0、nofile 为 65536（#278 评审）；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：现在是 `GENERATION`（`andromedad` 第 8 步激活当前代际、把 `$ANDROMEDA_HOME/harness` 指向它的视图，等 T04-4 第三部分 #274；等待期间 `harness` 链接报为待定 `STATE_LAYOUT_HARNESS`，而且不得存在，出现即失败）。`DAEMON`（init 第 5 步）随 T04-7 后续（#278，init 经 T06-15 的启动器启动 `andromedad`）清空，第 5 步的各项已是硬检查，`DOCTOR` 也随之走在线分支。现状（T10-6）：`DOCTOR` 已是硬检查：`andromedad` 未启动时要求 `doctor` 走离线分支（退出 3、JSON 报告里 `daemon` 失败并带 `offline`，socket 不存在、`andromedad --check` 以 0 退出、没有 `startup_failure`）；启动后要求退出 0 或 8，`daemon`、`api_version`、`identity` 通过，除 `providers`（新容器还没有 key）外没有失败项，`skip` 只允许脚本里 `PENDING_SKIPS` 列出、并写明落地任务的检查（`posture` T07-10，`sandbox` 与 `services` T04-6，`providers` T05-13，`generation`、`approvals`、`disk` T04-3），每项经 `pending_item` 报为 `DOCTOR_<名称>` 待定，所以还有这样的检查时整次运行是 `…_PARTIAL`，不会是 `…_OK`；`operator_tty`（`docker exec` 下没有终端）是允许的 skip，不是待定步骤；列着的检查不再 skip 时测试失败，条目不会比步骤活得更久。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2）；它清空后这一部分已改为 enforced，等待机制改在恢复了 `WAITING_DAEMON` 的脚本副本上测（`run_waiting`） |
+| [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK`、`INIT`（init 第 1–4 步：特权助手的 socket 出现）与 `DOCTOR`；第 2 项里除 init 外允许的 root 常驻进程是特权助手及其 apt 工作进程（T06 §4.4.3，且必须是助手的子进程、程序是 `andromeda-sandbox` 或 `/proc/self/exe`、参数以 `apt-worker` 开头），两者的能力集从 `/proc/<pid>/status` 断言；`DAEMON` 另从 `andromedad` 的 `/proc/<pid>/status` 与 `/proc/<pid>/limits` 断言它没有任何能力（`CapInh`、`CapPrm`、`CapEff`、`CapAmb` 为 0）、`NoNewPrivs` 为 1、附加组恰为内核账户的组（`id -G` 去掉主组）、core 为 0、nofile 为 65536（#278 评审）；第 4 项另查 `/var/lib/andromeda-sandbox` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败。脚本里的 `WAITING_*` 列出镜像还做不到的启动步骤及落地它的任务：现在没有条目。`GENERATION`（`andromedad` 第 8 步激活当前代际、把 `$ANDROMEDA_HOME/harness` 指向它的视图）随 T04-4 第三部分（#274）清空，`harness` 链接成为硬检查；等待期间它报为待定 `STATE_LAYOUT_HARNESS`，而且不得存在、出现即失败，这一绊线改在恢复了该条目的脚本副本上测（`run_with_waiting`）。`DAEMON`（init 第 5 步）随 T04-7 后续（#278，init 经 T06-15 的启动器启动 `andromedad`）清空，第 5 步的各项已是硬检查，`DOCTOR` 也随之走在线分支。现状（T10-6）：`DOCTOR` 已是硬检查：`andromedad` 未启动时要求 `doctor` 走离线分支（退出 3、JSON 报告里 `daemon` 失败并带 `offline`，socket 不存在、`andromedad --check` 以 0 退出、没有 `startup_failure`）；启动后要求退出 0 或 8，`daemon`、`api_version`、`identity` 通过，除 `providers`（新容器还没有 key）外没有失败项，`skip` 只允许脚本里 `PENDING_SKIPS` 列出、并写明落地任务的检查（`posture` T07-10，`sandbox` 与 `services` T04-6，`providers` T05-13，`generation`、`approvals`、`disk` T04-3），每项经 `pending_item` 报为 `DOCTOR_<名称>` 待定，所以还有这样的检查时整次运行是 `…_PARTIAL`，不会是 `…_OK`；`operator_tty`（`docker exec` 下没有终端）是允许的 skip，不是待定步骤；列着的检查不再 skip 时测试失败，条目不会比步骤活得更久。依赖这些步骤的检查输出 `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过，最后一行是 `…_PARTIAL` 而不是 `…_OK`；`images.yml` 为每一项发一条 `::warning`，并在 step summary 里列出（退出 77 时只有整次运行的那一条 notice）。落地某一步的 PR 清掉对应条目，这些检查随之变成硬检查。条目不会比步骤活得更久，也不会掩盖别的失败（#242 review）：`DAEMON` 列着时，每次启动（含 restart）init 记录的第 5 步结果都必须是它为该任务给出的拒绝（#214 的 `StartFailed("andromedad", "… needs T06-15 …")`；`Started` 或别的 `StartFailed` 立即失败），首次启动后与 `docker stop` 之前都不能有 `andromedad` 进程或 `andromedad.sock`。`DAEMON` 列着时 `G-A3/container-start` 不能是 enforced（`tests/ci/test_images.py`，见 T17 §4.8.2）；它清空后这一部分已改为 enforced，等待机制改在恢复了 `WAITING_DAEMON` 的脚本副本上测（`run_waiting`） |
 | [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
 
 与上表的出入：
@@ -1144,6 +1149,7 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 3. **arm64 托管 runner 的可用性与费用**，决定 §4.7 用原生构建还是交叉编译退路。
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
 5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06；仓库所有者同日确认：“全部按照推荐进行”，ghcr 的包随之公开，见 T17 §4.8.2）。不采用书面提供。
+   **正式发布要等 T12-14，预发布不等（协调方，2026-12-06）**：`release.yml` 拒绝没有已发布源码制品的正式版标签；`-rc`、`-beta` 预发布可以先发，说明里写明 Debian 快照日期与 snapshot.debian.org 上对应源码的位置（T17 §4.8.5）。T12-14 因此提前。
    理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 T17-14；Q9 已于 2026-12-06 决定（T17 §4.10）。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
 7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A；仓库所有者同日确认：“全部按照推荐进行”）。已在 T12-5（#176）实现。T06 §10 第 9 条与本文 §4.15 由此一致。

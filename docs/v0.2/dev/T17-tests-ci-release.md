@@ -45,7 +45,7 @@ macOS、FreeBSD、Android 打包的具体步骤（T14、T15、T16，本文只给
 | 第三方 action 按完整 SHA 固定并带版本注释，`actions/*` 用主版本标签 | `ci.yml` 38–40 行注释；[`renovate.json`](../../../.github/renovate.json) | **原样沿用** |
 | 夜间 `schedule` 只跑供应链 job，其余 job 带 `if: github.event_name != 'schedule'`；并发组把 `event_name` 放进键 | `ci.yml` 8–22 行 | 沿用到所有新工作流 |
 | `os-e2e.yml`：构建 ISO、QEMU 生命周期与硬件矩阵，带详细的超时嵌套推导 | [`os-e2e.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/os-e2e.yml) | 删除（T18）；推导方法沿用（§4.7） |
-| `release-beta.yml`：三平台 CLI、ISO、`SHA256SUMS`、超过 2 GiB 的资产改为 workflow artifact | [`release-beta.yml`](../../../.github/workflows/release-beta.yml) | 由 `release.yml` 取代 |
+| `release-beta.yml`：三平台 CLI、ISO、`SHA256SUMS`、超过 2 GiB 的资产改为 workflow artifact | [`release-beta.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/release-beta.yml) | 由 `release.yml` 取代，T17-14 已删除（§4.8.5） |
 | `test-ci-timeout-budget.sh`：从文件里**解析**已强制的超时，其余写成**具名假设**，逐 job 校验嵌套与余量上限 | [`test-ci-timeout-budget.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-ci-timeout-budget.sh) | 思路沿用，泛化为 §4.7 |
 | `markers.sh`（去 NUL/CR/ANSI、修复被内核日志截断的行）、`assert.sh`（`require_marker_sequence`：每个 marker 恰好一次且按序） | [`os/scripts/lib/`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/lib/markers.sh) | T18 移到 `tests/lib/`，VM 验收复用 |
 | `check-pin-freshness.sh`：UNRESOLVABLE / STALE / INDETERMINATE / OK 四类，默认咨询模式 | [`check-pin-freshness.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/check-pin-freshness.sh) | 移到 `tests/ci/`，扫描对象改为 `images/linux/Containerfile` |
@@ -122,7 +122,7 @@ profiles = ["cli"]
 `tests/ci/check_gates_registry.py`（每次提交运行）：
 
 1. 从 [04 §4](../04-roadmap.md) 的表里抽出全部 `G-xx` 编号，断言每个恰好在 `gates.toml` 出现一次；
-2. `enforced = true` 的门：脚本存在且可执行；`workflow` 文件里能找到对它的调用（直接或经 `run.sh` 的矩阵生成）；
+2. `enforced = true` 的门：脚本存在且可执行；`workflow` 文件的那个 job 里能找到对它的调用：直接写在步骤里，经该 job 用到的本仓库组合 action（`uses: ./.github/actions/<名>`，读它 `action.yml` 里注释之外的内容；T17-14 起 `images.yml` 与 `release.yml` 经 `image-checks` 共用镜像检查），或经 `run.sh` 的矩阵生成；
 3. 对比 `origin/main` 的版本，`enforced` 不允许从 `true` 变回 `false`（要放宽必须改本脚本，PR 里一眼可见）。
 
 `acceptance.yml` 的矩阵由 `python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml` 生成，不在 YAML 里手写门列表。
@@ -148,6 +148,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查在 Containerfile 的 `lisa-build` 阶段，构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3、G-S1 要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
 
 ### 4.3 模拟的模型上游
 
@@ -654,18 +655,21 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 | 上传 digest 文件 `digest-<profile>-<arch>` | 否 | 是 | 否 |
 | 上传证据（各脚本输出、`layer-budget.json`、SBOM、buildx 元数据），`if: always()` | 是 | 是 | 是 |
 
+表中第 4 至 6 行的检查（层预算到启动测试）自 T17-14 起在复合 action [`.github/actions/image-checks`](../../../.github/actions/image-checks/action.yml) 里，
+`release.yml` 的 `images` job 跑同一个 action，发布的镜像与每次提交的镜像过的是同一组检查（§4.8.5）。
+
 `merge`（只在 push main 时运行）：下载两个架构的 digest，确认两者都在，用 `docker buildx imagetools create` 打出 `ghcr.io/oratis/andromeda:sha-<7 位提交号>-<profile>`；
 只要有一个架构的 `container` 失败，`merge` 就不运行。
 
 与上文大纲的出入：
 
 - **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限（`id-token: write`、`attestations: write`）只给 `release.yml` 的 `release` job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。`merge` 与 `container` 的 `packages: write` 只用来推 `sha-` 标签与层缓存。
-  SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。工作流里的注释仍写着“等 Q9”，随 T17-14 改。
+  SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。`merge` 末尾的注释已随 T17-14 改为指向这一决定。
 - **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤，因为 `integrations/lisa/conformance/run.mjs` 与 `tests/policy-mapping.toml` 在本分支上都还不存在，由 T17-10 接上。
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
 - **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
-  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `GENERATION`：第 8 步的 `harness` 链接，等 T04-4 第三部分；`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
+  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在没有条目：`GENERATION` 随 T04-4 第三部分清空，`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
   `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过；其余各项照常判定，任一失败就以 1 退出。全部通过而有 pending 项时，最后一行是 `ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL`
   （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不算一项，不重复报告。
   脚本保证这些条目不会比步骤活得更久，也不会掩盖别的失败，见 T12 §6.2 的现状。
@@ -844,12 +848,11 @@ on:
 concurrency: { group: "release-${{ inputs.tag || github.ref }}", cancel-in-progress: false }
 permissions: { contents: read }
 jobs:
-  preflight:     # 标签与 workspace 版本一致（沿用 release-beta.yml 的逻辑）；cargo test；cargo deny；cargo audit（阻断）；
+  preflight:     # 标签与 workspace 版本一致；cargo test；cargo deny；cargo audit（阻断）；
                  # check-pin-freshness.sh --fail-on unresolvable；gates.toml 中里程碑已到的门全部 enforced
   cli:           # x86_64-unknown-linux-musl（ubuntu-24.04）、aarch64-unknown-linux-musl（ubuntu-24.04-arm）、aarch64-apple-darwin（macos-latest）
                  # cargo auditable build --release -p andromeda-cli；tar.gz；静态 musl 是为了不依赖宿主 glibc 版本
-  images:        # arch × profile：build.sh --output push-digest；输出 digest
-  images-merge:  # :<版本>-cli、:<版本>-gui；正式版另打 :<主.次>-<profile>；cosign 签名与 SBOM 证明（§4.10）
+  images:        # arch × profile：build.sh 输出 OCI 归档（只读，不推送）；镜像检查；SBOM
   vm:            # arch × profile：build-disk --format disk 与 direct；gui arm64 另跑 --format macos（T12 §4.9）；test-vm-boot（amd64 必过）
   acceptance:    # uses: ./.github/workflows/acceptance.yml，两个架构（G-P1）
   macos:         # T14：用 vm 的 images/out/macos-arm64/ 产物构建 Andromeda.app；有 Apple 机密则签名、公证、装订，否则出未公证 DMG 并在说明里写明
@@ -857,14 +860,81 @@ jobs:
   android:       # T16，实验等级
   sbom:          # 对每个产物运行 syft，输出 SPDX JSON
   sources:       # GPL 源码包：OCI 制品 :<版本>-sources，发布资产为后备（T12 §4.13）
-  publish:       # needs 全部；条件：必需 job 全部成功，实验 job 允许失败（说明里列出缺失项）
-                 # 校验每个 .sha256 → 生成 SHA256SUMS → cosign sign-blob → gh release create（标签含 “-” 则 --prerelease）
+  release:       # 唯一有写权限的 job（Q9）；needs 全部；条件：必需 job 全部成功，实验 job 允许失败（说明里列出缺失项）
+                 # 按 digest 推镜像与多架构 index → cosign 签名与 SBOM 证明 → SHA256SUMS、cosign sign-blob、构建来源证明
+                 # → :<版本>-<profile>（正式版另打 :<主.次>-<profile>）→ gh release create（标签含 “-” 则 --prerelease）
 ```
 
-必需：`preflight`、`cli`、`images-merge`、`vm`、`acceptance`、`macos`、`sbom`、`sources`。实验：`freebsd`、`android`（03 §1 的等级定义）。
-按 Q9（§4.10 的权限），大纲里所有写入与签名（`images` 与 `sources` 的推送、`images-merge` 的签名与 SBOM 证明、`publish`）由一个持有写权限的发布 job 做，其余 job 只读；T17-14 实现时据此合并这几个 job。
-单个资产超过 2 GiB 时（沿用 `release-beta.yml` 的处理），VM 磁盘改用 `oras push` 推为 `ghcr.io/oratis/andromeda-vm:<版本>-<profile>-<arch>`，
+必需：`preflight`、`cli`、`images`、`vm`、`acceptance`、`macos`、`sbom`、`sources`。实验：`freebsd`、`android`（03 §1 的等级定义）。
+按 Q9（§4.10 的权限），大纲里所有写入与签名（`images` 与 `sources` 的推送、`images-merge` 的签名与 SBOM 证明、`publish`）由一个持有写权限的发布 job 做，其余 job 只读；T17-14 据此把它们并成 `release`（见下文“与大纲的出入”）。
+单个资产超过 2 GiB 时（v0.1 的 `release-beta.yml` 的做法），VM 磁盘改用 `oras push` 推为 `ghcr.io/oratis/andromeda-vm:<版本>-<profile>-<arch>`，
 说明里给出拉取命令与摘要。
+
+**现状（T17-14）**：[`release.yml`](../../../.github/workflows/release.yml) 有 `precheck`、`cli`、`images`、`release` 四个 job。
+`release-beta.yml` 已删除：`v*-beta*` 标签匹配 `v*`，同样走 `release.yml`，作为预发布发布，产物比原来多了 arm64 Linux CLI、镜像、SBOM 与签名，
+同时也要过镜像检查与预检才能发布。
+
+触发：
+
+- **push `v*` 标签**：完整流程。
+- **试运行**：`workflow_dispatch`，以及改了 `release.yml`、`tests/ci/release_tag.py`、`tests/ci/oci_archive.py` 的 PR（大纲之外加的，好让改动在合并前真跑一遍构建）。
+  构建与检查照常，`release` job 由 `if` 跳过：不推送、不签名、不发布。资产名用 `v<版本>-dry-run`。
+- **重发**：大纲里 `workflow_dispatch` 带 `tag` 输入，现在不用。发布失败时对原运行用 “Re-run failed jobs”，`release` job 拿到的是同一次运行的构建产物（交接工件保留 7 天），镜像 digest 不变。
+  重新推一个标签会重新构建，digest 随之改变。
+
+| job | runner | 令牌权限 | 内容 |
+|---|---|---|---|
+| `precheck` | `ubuntu-24.04` | `contents: read` | [`release_tag.py`](../../../tests/ci/release_tag.py)：标签必须是 `v<andromeda-cli 的版本>` 或其后加预发布段，输出 `tag`、`version`、`prerelease`、`minor`；`check-pin-freshness.sh --fail-on unresolvable`；`check-advisory-ignores.sh`、`cargo deny`、`run-audit.sh`（PR 以外阻断）；`cargo test --workspace --locked` |
+| `cli` | 三个目标各自的原生 runner | `contents: read` | `cargo install --locked cargo-auditable@0.7.8`，`cargo auditable build --release --locked -p andromeda-cli`；Linux 的二进制不得有 `PT_INTERP`（静态）；`andromeda-<标签>-<目标>.tar.gz`（`andromeda` 与 `LICENSE`）；syft 读二进制里的依赖清单生成 SPDX，至少要有一个 `pkg:cargo/`；`.sha256` |
+| `images` | amd64、arm64 各自的原生 runner，`profile` 只有 `cli` | `contents: read` | `build.sh --cache none --output oci:<归档>`；再 `--output load`（命中 builder 自己的缓存，同一份构建）；[`oci_archive.py check`](../../../tests/ci/oci_archive.py)：归档与加载后的镜像平台、层（diff_ids）与运行配置相同，记下 manifest digest；复合 action `image-checks`；上传归档、digest 与 SBOM |
+| `release` | `ubuntu-24.04`，Environment `release` | `contents`、`packages`、`id-token`、`attestations` 四项 `write` | 见下 |
+
+`release` 的步骤，按顺序：
+
+1. 再核对一次：事件是 push，ref 是 `refs/tags/v*`，且就是 `precheck` 解析出的标签。
+2. 下载工件，核对每个 `.sha256`；`oci_archive.py describe` 复核归档里每个 blob 与 `images` 记下的 digest。
+3. [`install-release-tools.sh`](../../../tests/ci/install-release-tools.sh) 装 cosign 3.1.6 与 oras 1.4.0（§4.10）。
+4. `oras cp --from-oci-layout <归档>@<digest>` 按 digest 推各架构镜像；`oci_archive.py index` 在本地写出多架构 index，推之前就知道它的 digest；`oras manifest push` 推上去并核对 digest。此时都不带标签。
+5. `cosign sign --recursive` 签 index 与各平台镜像；`cosign attest --type spdxjson` 把各架构的 SBOM 附到对应的平台 digest 上。
+6. 对全部发布文件（CLI 的 tar.gz、CLI 与镜像的 SBOM）生成 `SHA256SUMS`，`cosign sign-blob --bundle SHA256SUMS.sigstore.json`；`actions/attest-build-provenance` 以 `SHA256SUMS` 为 subject 清单生成构建来源证明。
+7. [`release_notes.py`](../../../tests/ci/release_notes.py) 生成说明，然后把说明“Verify”一节的命令原样执行一遍，再对 `SHA256SUMS` 里每个文件跑 `gh attestation verify`。说明里的命令过不了，发布就停在这一步：镜像没有标签，也没有 release。
+8. `oras tag` 打 `:<版本>-<profile>`，正式版另打 `:<主.次>-<profile>`。
+9. `gh release create --verify-tag --generate-notes`，标签含 “-” 加 `--prerelease`；重跑时 `gh release upload --clobber`。
+
+与大纲的出入：
+
+- **没有单独的 `images-merge`、`sbom`、`publish` job**：Q9 要求写权限与签名只在一个 job 里，所以推送、合并、签名都在 `release`；SBOM 在产出产物的 job 里生成。预检 job 叫 `precheck`。
+- **构建 job 交来的文件按名字收**（#260 review）：构建 job 运行着 `release` 不信任的代码（例如某个依赖的 `build.rs`），它放进 `dist/` 的文件名会经 `SHA256SUMS` 与验证脚本进到持有签名身份的 shell。`release` 在读任何文件之前，按标签、`cli` 的目标（job 的 `TARGETS`，测试核对它与 `cli` 的矩阵一致）、profile 与架构算出应有的文件名，多一个或少一个都失败（`release_notes.py assets`）；文件名在任何读取处都只接受 `[A-Za-z0-9._+-]`，写进命令处一律 `shlex.quote`。
+- **标签必须打在 main 的提交上**：`precheck` 对 push 事件运行 `git merge-base --is-ancestor "$GITHUB_SHA" origin/main`。改过的 `release.yml` 可以删掉这一步，所以前提仍是 §5 的 `v*` 标签规则集。
+- **镜像以 OCI 归档交接**：构建 job 只读，推送在 `release`。`build.sh` 的 `oci:` 输出用 OCI 媒体类型，所以发布的镜像是 OCI 媒体类型，`images.yml` 的 `sha-` 标签仍是 Docker 媒体类型。
+  T12 §4.6 里 OCI 媒体类型是否保留 `HEALTHCHECK` 的问题，由 `oci_archive.py check` 比较归档与加载后镜像的 `Healthcheck` 回答，不同就失败。
+- **不读 registry 缓存**（`--cache none`）：发布不建立在 main 与夜间运行写的可变缓存上，代价是一次冷构建（`tests/ci/timeout-chains.toml` 的 `release.yml#images` 链）。
+- **action 全部按完整 SHA 固定**，`actions/*` 也一样。§4.8 的共同约定里 `actions/*` 用主版本标签；这个工作流能以本仓库的身份签名，所以例外。Dependabot 照样更新这些 SHA。
+- **预检少一项**：“`gates.toml` 中里程碑已到的门全部 enforced”还没有实现，注册表里没有版本到里程碑的对应，随 `acceptance` 一起接（T17-8、T17-15）。
+- CLI 的 tar.gz 里多放了 `LICENSE`。
+
+尚未构建，各由对应的工作项接入（说明末尾也列出）：
+
+| 产物或 job | 工作项 |
+|---|---|
+| `gui` 镜像（`images` 与 `release` 的 `profile` 只有 `cli`） | T12-9 |
+| `sources`：GPL 源码 OCI 制品 `:<版本>-sources`，发布资产为后备 | T12-14 的收集脚本；接入后 `release` 先推源码、后打镜像标签（T12 §4.13），并用同一无密钥身份签名（§4.10） |
+| `vm`：VM 磁盘与 microVM 产物 | T12-10 至 T12-13、T17-11 |
+| `acceptance`：两个架构的验收门（G-P1） | T17-8（`acceptance.yml`）、T17-15 |
+| `macos`：DMG | T14 |
+| `freebsd` | T15 |
+| `android`：APK 与其签名密钥 | T16 |
+
+**正式发布要等 T12-14，预发布不等（协调方，2026-12-06）**，由工作流强制，不靠约定：
+- `precheck` 遇到正式版标签（没有预发布部分，例如 `v0.2.0`）直接失败：T12-14 接入之前本工作流不构建源码制品。接入后去掉这一步。
+- `release` 在第一次推送之前再查一次（#260 review：原先在推送、签名之后才查，正式版没有源码时镜像已可按 digest 拉取、签名已进透明日志）：正式版必须有 `$RUNNER_TEMP/sources.json`（本 job 自己写的已推送源码制品的引用与摘要，不是提交能带进来的 `out/` 下的文件），并且 `oras manifest fetch` 取得到它，否则失败。这一步在 T12-14 之后仍是正式发布的门。
+- 预发布（`-rc`、`-beta`）可以在 T12-14 之前发出。说明里写明镜像安装软件包所用的 Debian 快照（`images/linux/Containerfile` 的 `ARG DEBIAN_SNAPSHOT`），给出该日期的两个归档（`debian` 与 `debian-security`），并指出基础镜像自带的包可能早于快照，要按 SBOM 里的确切版本查 `snapshot.debian.org/mr/package/<源码包>/<版本>/srcfiles`（`release_notes.py` 生成，没有快照或格式不对就不生成；#260 review）。
+- 测试：`test_a_final_tag_is_refused_without_its_gpl_sources`、`test_a_final_release_carries_its_gpl_sources`、`test_a_prerelease_names_the_debian_snapshot`、`test_the_release_takes_only_the_files_it_expects`、`test_a_hostile_file_name_never_reaches_a_command`、`test_the_tag_must_be_on_main`；去掉任一处，对应测试失败。
+
+测试：[`tests/ci/test_release_workflow.py`](../../../tests/ci/test_release_workflow.py) 用标准库读工作流（[`workflow_yaml.py`](../../../tests/ci/workflow_yaml.py)，只认仓库里用到的 YAML 子集，其余一律报错），检查：
+只有 `release` 有写权限，且恰好是上面四项；任何其他工作流都不申请 `id-token: write`、`attestations: write`；`release` 只在 push `v*` 标签时运行，推送、签名与发布命令只出现在它里面，且先签名后打标签；
+每个 `uses:` 都是完整 SHA 加版本注释（本地 action 除外）；每个 job 的 `timeout-minutes` 不超过 120；不直接 `curl`，工具都经固定版本、校验和的安装脚本；两个镜像工作流跑同一个 `image-checks`；
+说明里每条验证命令都带 §4.10 的身份与签发者，T17 本节的命令也一样。另测 `release_tag.py`、`oci_archive.py`（合成的 OCI 归档）、`install-release-tools.sh`（假 `curl`）。
 
 #### 4.8.6 `pins.yml`
 
@@ -996,34 +1066,50 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 | 产物（03 §6） | 来源 job | SBOM | 签名 |
 |---|---|---|---|
-| `ghcr.io/oratis/andromeda:<版本>-cli`、`-gui`（多架构） | `images-merge` | 每架构 SPDX，作为 cosign 证明附在镜像上 | cosign 无密钥签名 |
-| VM 磁盘与 microVM 产物 | `vm` | 每个 rootfs 一份 | 由 `SHA256SUMS` 的签名覆盖 |
-| `Andromeda-<版本>-arm64.dmg` | `macos` | 应用内容 | Apple Developer ID 签名与公证（T14）；同时被 `SHA256SUMS` 覆盖 |
-| FreeBSD 软件包等 | `freebsd` | 有 | `SHA256SUMS` |
-| `andromeda-<版本>-arm64.apk` | `android` | 有 | APK 签名（T16）+ `SHA256SUMS` |
-| CLI 单独二进制 | `cli` | 由 `cargo auditable` 嵌入的数据生成 | `SHA256SUMS` |
-| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`，推不出去时为发布资产；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources` | — | 发布资产由 `SHA256SUMS` 覆盖；OCI 制品要不要另签名，Q9 的决定没有说到（它只点名镜像与 `SHA256SUMS`），T17-14 时再定 |
+| `ghcr.io/oratis/andromeda:<版本>-cli`（多架构；`-gui` 随 T12-9） | `images` 构建，`release` 推送 | 每架构 SPDX，作为 cosign 证明（`spdxjson`）附在该架构的 digest 上，也作为发布文件 `andromeda-<标签>-image-<profile>-<arch>.spdx.json` | cosign 无密钥签名，index 与各平台镜像（`--recursive`） |
+| VM 磁盘与 microVM 产物 | `vm`（未实现：T12-10 至 T12-13、T17-11） | 每个 rootfs 一份 | 由 `SHA256SUMS` 的签名覆盖 |
+| `Andromeda-<版本>-arm64.dmg` | `macos`（未实现：T14） | 应用内容 | Apple Developer ID 签名与公证（T14）；同时被 `SHA256SUMS` 覆盖 |
+| FreeBSD 软件包等 | `freebsd`（未实现：T15） | 有 | `SHA256SUMS` |
+| `andromeda-<版本>-arm64.apk` | `android`（未实现：T16） | 有 | APK 签名（密钥由谁持有等 T16）+ `SHA256SUMS` |
+| CLI：`andromeda-<标签>-<目标>.tar.gz`（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`aarch64-apple-darwin`） | `cli` | syft 读 `cargo auditable` 嵌入的依赖清单，`andromeda-<标签>-<目标>.spdx.json` | `SHA256SUMS` 的签名；另有构建来源证明 |
+| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`，推不出去时为发布资产；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources`（未实现：T12-14 的收集脚本） | — | 发布资产由 `SHA256SUMS` 覆盖。OCI 制品由 `release` 用同一个无密钥身份 `cosign sign`：Q9 只点名镜像与 `SHA256SUMS`，这一条是 T17-14 定的，同一个 job、同一个信任根，不多出东西；不要时去掉那一步签名与说明里对应的验证命令即可 |
+| `SHA256SUMS`、`SHA256SUMS.sigstore.json` | `release` | — | `cosign sign-blob`，Sigstore bundle |
 
-**签名已决定（Q9）**：仓库所有者 2026-12-06 决定（“全部按照推荐进行”），见 [README](./README.md#7-需要你决定的问题) 的 Q9 与本文 §9 问题 3。在 T17-14 实现之前，发布流程还不签名；`images.yml` 的 `merge`（T17-5）一直不签名。
-上表“作为 cosign 证明附在镜像上”的 SBOM 也一样：T17-12 生成并检查每个架构的 SBOM，但只作为工件上传，`cosign attest` 随 T17-14 在发布时做。
+**签名（Q9，T17-14 实现）**：仓库所有者 2026-12-06 决定（“全部按照推荐进行”），见 [README](./README.md#7-需要你决定的问题) 的 Q9 与本文 §9 问题 3。
+cosign 无密钥模式：GitHub OIDC 换取短期证书，记录进 Sigstore 的透明日志，签镜像与 `SHA256SUMS`；文件产物另用 `actions/attest-build-provenance` 生成构建来源证明。不设长期私钥，也就没有密钥要保管。
+`images.yml` 的 `merge`（T17-5）不签名，`sha-` 标签不带签名。
 
-**签名工具**：cosign 无密钥模式（GitHub OIDC 换取短期证书，记录进 Sigstore 的透明日志），签镜像与 `SHA256SUMS`。不设长期私钥，也就没有密钥要保管。
-- **权限**：按 job 声明，工作流级保持 `contents: read`。
-  - `id-token: write`、`attestations: write` 只给 `release.yml` 的 `release` job；推送、签名、证明、建发布都在这一个 job 里。§4.8.5 大纲里分开的 `images-merge`（签名与 SBOM 证明）和 `images`、`sources` 的推送，随 T17-14 并进 `release`，构建 job 只读。
-  - `packages: write`：`release.yml` 里只有 `release`；`images.yml` 的 `container`、`merge`（T12-14 起还有 `sources`）也有，只推 `sha-` 标签与层缓存，不签名。
-  - 其他工作流都不申请 `id-token: write` 与 `attestations: write`。
-- **验证**：证书身份固定为 `.github/workflows/release.yml@refs/tags/v*`，签发者固定为 `https://token.actions.githubusercontent.com`。验证命令写进发布说明：
+- **权限**：工作流级 `permissions: {}`；`precheck`、`cli`、`images` 只有 `contents: read`；`release` job 有 `contents: write`（release）、`packages: write`（镜像、签名、证明）、`id-token: write`（无密钥签名）、`attestations: write`（构建来源证明）。
+  `images.yml` 的 `container`、`merge`（T12-14 起还有 `sources`）也有 `packages: write`，只推 `sha-` 标签与层缓存，不签名。
+  其他工作流都不申请 `id-token: write` 与 `attestations: write`。两条都由 `tests/ci/test_release_workflow.py` 检查。
+- **工具**：cosign 3.1.6、oras 1.4.0，由 `tests/ci/install-release-tools.sh` 按固定版本安装，Linux 与 macOS 的 amd64、arm64 各有固定的 sha256，先校验再安装。
+  这些值取自各自 release 的校验和文件（`cosign_checksums.txt`、`oras_1.4.0_checksums.txt`），并与 GitHub API 给出的资产 digest 核对过，两者一致。
+  版本写在 `# renovate:` 注释的下一行，由 Renovate 跟踪；校验和与 syft 一样随版本手工更新，不一致时脚本在下载之前就停下（§4.8.2 的 T17-12 现状）。
+- **顺序**：推送（不带标签）→ 签名与 SBOM 证明 → `SHA256SUMS` 的签名与构建来源证明 → 生成说明，并把其中的验证命令执行一遍 → 打标签 → 创建 release（§4.8.5）。
+- **验证**：证书身份固定为 `.github/workflows/release.yml@refs/tags/v*`，签发者固定为 `https://token.actions.githubusercontent.com`。
+  身份用正则 `^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v`：`^` 锚定开头，点都转义，以 `refs/tags/v` 结尾即“任何 `v` 开头的标签”；
+  其他工作流、分支上的运行、fork 都不匹配。这个正则与签发者在代码里只写在 `tests/ci/release_notes.py` 一处。发布说明里的验证命令（以 `v0.2.0` 为例，digest 由说明填入）：
 
 ```sh
-cosign verify ghcr.io/oratis/andromeda:0.2.0-cli \
-  --certificate-identity-regexp '^https://github.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+cosign verify ghcr.io/oratis/andromeda@sha256:<index 的 digest> \
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign verify-attestation --type spdxjson ghcr.io/oratis/andromeda@sha256:<各平台镜像的 digest> \
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp '…同上…' --certificate-oidc-issuer https://token.actions.githubusercontent.com
+  --certificate-identity-regexp '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo oratis/Andromeda \
+  --cert-identity-regex '^https://github\.com/oratis/Andromeda/\.github/workflows/release\.yml@refs/tags/v' \
+  --cert-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-补充：用 `actions/attest-build-provenance` 为文件产物生成构建来源证明。不采用 minisign 或 GPG 的长期密钥（§9 问题 3）。
-APK 签名密钥由谁持有等 T16 再定。
+验证需要 cosign 3 或更新的版本：cosign 3 默认把签名存成 OCI 1.1 的引用制品，并使用新的 bundle 格式。
+`release` job 发布前就执行这些命令（§4.8.5 第 7 步），所以说明里的命令在发布那一刻是通过的；之后若有人拉不到，先查 ghcr 包是否公开（§5）。
+
+不采用 minisign 或 GPG 的长期密钥（§9 问题 3）。APK 签名密钥由谁持有等 T16 再定。
 
 ### 4.11 验收门对照表
 
@@ -1072,6 +1158,20 @@ APK 签名密钥由谁持有等 T16 再定。
 | `RENOVATE_ACTIVE` | 仓库变量 | Renovate App 证明可用后置 `true`，`pins.yml` 不再刷新 digest |
 | `ANDROMEDA_ALLOW_TCG` | 环境变量（只在本地调试或 arm64 夜间） | `tests/lib/qemu.sh` |
 | `UPDATE_GOLDEN` | 环境变量（只在测试里读） | T10 的 golden 更新 |
+| `release` | Environment：`release.yml` 的 `release` job 声明了 `environment: release`。签名是无密钥的，现在这个 Environment 里没有机密 | §4.8.5、§4.10。仓库所有者在推第一个 `v*` 标签之前建好它，部署分支与标签只允许标签 `v*`（不建的话，第一次运行会自动建一个不带保护规则的）；建议再加必需审批人，发布前人工放行。上面 T14、T16 的机密存入之前，这条限制必须已经在 |
+| `v*` 标签的规则集 | 仓库 Rules → Rulesets：目标为标签 `v*`，限制创建、更新与删除，只允许发布负责人（或绕过列表里的人）推 | §4.8.5（#260 review）。Environment 的“只允许 `v*` 标签”不限制标签打在哪个提交上：能推 `v*` 的人就能让任意提交里的 `release.yml`（可能删掉了检查）以发布身份签名。`precheck` 还会拒绝不在 main 上的提交（`git merge-base --is-ancestor`），但改过的 `release.yml` 可以连这一步一起删掉，所以规则集是前提。仓库所有者的操作，推第一个 `v*` 标签之前 |
+| `ghcr.io/oratis/andromeda`（及 `andromeda-cache`）的包设置 | GitHub 包设置：公开，并关联本仓库、给本仓库的 Actions 写权限 | §4.8.2、§4.10。`release` 推镜像、签名与证明要写权限；用户匿名 `docker pull`、`cosign verify` 要公开。仓库所有者的操作（2026-12-06 决定），第一次推送建出包之后做一次 |
+
+工作流令牌的写权限（§4.8：工作流级只读或为空，按 job 放宽）：
+
+| 工作流 | job | 写权限 | 用途 |
+|---|---|---|---|
+| `release.yml` | `release` | `contents`、`packages`、`id-token`、`attestations` | 创建 release；推镜像、签名与证明；无密钥签名；构建来源证明（§4.10） |
+| `release.yml` | `precheck`、`cli`、`images` | 无，只有 `contents: read` | 构建与检查，产物以工件交给 `release` |
+| `images.yml` | `container`、`merge` | `packages` | 推 `sha-` 镜像与层缓存，只在本仓库的 push main 与夜间运行（§4.8.2）；不签名 |
+| `ci.yml`、`m0-footprint.yml`、`pins.yml`、`providers-live.yml` | 全部 | 无 | `pins.yml` 用 App 令牌开 PR，不用 `GITHUB_TOKEN` 的写权限 |
+
+`id-token: write` 与 `attestations: write` 只出现在第一行；`tests/ci/test_release_workflow.py` 检查所有工作流。
 
 ## 6. 测试计划（测试基础设施自身）
 

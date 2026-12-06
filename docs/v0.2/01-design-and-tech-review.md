@@ -32,7 +32,7 @@
 |---|---|---|
 | 产品定义 | “面向 PC 与 Mac 硬件的 AI 原生桌面操作系统”，要保留 Windows 的游戏、Office、文件兼容，达到 macOS 的可靠性 | [`README.md`](../../README.md)、[产品开发计划](../legacy/desktop-v0.1/product-development-plan.md) §1 |
 | 系统基座 | Fedora bootc 44 + KDE Plasma 6 + SDDM；镜像内含 LibreOffice、Firefox、Flatpak/Discover、打印扫描、蓝牙、全套 GPU/无线固件、游戏基础包（gamescope、mangohud、i686 图形库）、中文输入法 | [`os/Containerfile`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/Containerfile) |
-| 交付形态 | 仅 x86-64 UEFI 离线安装 ISO（记录的 ISO 约 3.8 GiB）；没有容器形态，没有 arm64 | [`README.md`](../../README.md) “Verified evidence”、[`release-beta.yml`](../../.github/workflows/release-beta.yml) |
+| 交付形态 | 仅 x86-64 UEFI 离线安装 ISO（记录的 ISO 约 3.8 GiB）；没有容器形态，没有 arm64 | [`README.md`](../../README.md) “Verified evidence”、[`release-beta.yml`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/.github/workflows/release-beta.yml) |
 | 验收用规格 | 安装验收 VM 为 4 vCPU / 8 GiB 内存 / 64 GiB 磁盘；示例 HCM 要求内存 ≥ 8 GiB | [`os/scripts/test-install.sh`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/os/scripts/test-install.sh) 第 131、149–150 行；[`examples/hcm/developer-x86_64-pc.json`](https://github.com/oratis/Andromeda/blob/desktop-v0.1-final/examples/hcm/developer-x86_64-pc.json) |
 | Rust 代码 | 7 个 crate，共 16,461 行（含测试）：core 2,047、policy 1,119、runtime 2,856、taskd 2,969、cli 2,698、hardware 3,838、migration 934 | `crates/` |
 | 控制面二进制 | release 构建（macOS arm64）：`andromeda` 2.8 MB，`andromeda-taskd` 4.9 MB；taskd 启动并响应数次请求后常驻内存约 7.7 MB；未带令牌访问 `/healthz` 返回 401，带令牌返回 200 | 本次实测，见下方注 |
