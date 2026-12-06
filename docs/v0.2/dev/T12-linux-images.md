@@ -483,6 +483,8 @@ images/linux/build.sh --target cli|gui|vm-cli|vm-gui|measure-lisa --arch amd64|a
   默认是 `none`；`--cache-write` 不能与 `none` 同用。
 - 选 `mode=max`，是为了缓存不进入最终镜像的阶段，即 `cargo-auditable` 的安装与 LISA 的构建。`--mount=type=cache` 挂载的
   cargo registry 与 target 不随 registry 缓存导出，所以 CI 上任何 crate 改动都会让 workspace 从头编译。
+- 每次构建都显式传 `--provenance=false --sbom=false`（#175 review）。交给 buildx 的默认值时，`docker-container` builder 会附加 provenance，推上去的是一个 image index 加一个 attestation manifest：`containerimage.digest` 成了 index 的 digest，形状随 buildx 版本变化，还会碰到 §4.6 里 OCI media type 是否保留 `HEALTHCHECK` 的未决问题。SBOM 由 syft 另行生成（T17-12），签名的 attestation 等发布流程（T17 §4.10）。
+- `--` 之后的参数原样交给 buildx，仍可加 `--tag`、`--push` 或 `--cache-to`，绕过按 digest 推送与只读缓存的规则。这些参数只由调用方控制。
 - CI 用 `docker-container` 驱动的 builder（`docker buildx create --use`）做缓存导入导出与 `push-digest`。默认的 `docker` 驱动只有在启用 containerd 镜像存储时才支持 registry 与 local 缓存。
 - 请求的架构与 Docker 引擎的架构不同时（例如在 arm64 的 Mac 上构建 amd64），`build.sh` 照常构建，但会在 stderr 提示这是模拟构建，CI 在各自的原生 runner 上构建。
 - 新选项都由 [`test_linux_image.py`](../../../tests/ci/test_linux_image.py) 经 `--dry-run` 检查。digest 的读取与写入用一个替身 `docker` 检查，不需要 Docker。

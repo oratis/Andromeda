@@ -157,6 +157,19 @@ class MultiArchTests(unittest.TestCase):
 
     CACHE = "ghcr.io/oratis/andromeda-cache:arm64-cli"
 
+    def test_every_build_turns_attestations_off(self):
+        # #175 review: left to buildx's default, a docker-container builder
+        # attaches provenance and pushes an OCI index instead of the image.
+        for output in ["load", "oci:/tmp/a.tar", "tar:/tmp/b.tar"]:
+            with self.subTest(output=output):
+                _, argv = dry_run("cli", "arm64", "--output", output)
+                self.assertIn("--provenance=false", argv)
+                self.assertIn("--sbom=false", argv)
+        _, argv = dry_run("cli", "amd64", "--output", "push-digest:ghcr.io/oratis/andromeda",
+                          "--digest-file", "/tmp/out/cli-amd64.digest")
+        self.assertIn("--provenance=false", argv)
+        self.assertIn("--sbom=false", argv)
+
     def test_local_outputs_keep_their_tag_and_use_no_cache(self):
         for output, expected in [("load", None), ("oci:/tmp/a.tar", "type=oci,dest=/tmp/a.tar"),
                                  ("tar:/tmp/b.tar", "type=tar,dest=/tmp/b.tar")]:

@@ -62,6 +62,9 @@ while [[ $# -gt 0 ]]; do
         --cache) cache=${2:?missing cache}; shift 2 ;;
         --cache-write) cache_write=1; shift ;;
         --dry-run) dry_run=1; shift ;;
+        # Arguments after `--` go to buildx unchanged. They can still add a
+        # --tag, --push or --cache-to around the rules above; only the caller
+        # controls them (#175 review).
         --) shift; extra=("$@"); break ;;
         *) usage ;;
     esac
@@ -140,7 +143,12 @@ args+=(--build-arg "ANDROMEDA_VERSION=$version" --build-arg "GIT_SHA=$git_sha"
 
 tag_args=()
 [[ -n $push_repo ]] || tag_args=(--tag "${tag:-andromeda:$target-$arch}")
-cmd=(docker buildx build "${out[@]}" ${cache_args[@]+"${cache_args[@]}"} --target "$target"
+# No build attestations: with them buildx pushes an OCI index plus an
+# attestation manifest whose shape depends on the buildx version, and the
+# OCI media type may drop HEALTHCHECK (§4.6). The SBOM comes from syft
+# (T17-12); signed attestations wait for the release workflow (#175 review).
+cmd=(docker buildx build "${out[@]}" --provenance=false --sbom=false
+    ${cache_args[@]+"${cache_args[@]}"} --target "$target"
     --platform "linux/$arch" ${tag_args[@]+"${tag_args[@]}"} "${args[@]}"
     ${extra[@]+"${extra[@]}"} --file "$containerfile" "$root")
 if [[ $dry_run == 1 ]]; then
