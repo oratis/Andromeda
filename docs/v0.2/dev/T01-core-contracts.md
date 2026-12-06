@@ -657,6 +657,7 @@ impl Paths {
 | 兼容 | v1 → v2 动作转换的正反例；v1 的任务记录仍能解析 |
 | 属性测试 | 路径归一化、主机匹配（既有评审建议的 property test 目标） |
 | 事件名 | 代码中出现的审计事件名都在注册表里 |
+| Schema 漂移 | `schemas/v2/` 的 JSON Schema 与 Rust 类型逐项比对（T01-12，见 §6 现状） |
 
 对应验收门：间接支撑 G-S1、G-S3、G-S4（类型层面让违规状态不可表示）。
 
@@ -678,6 +679,19 @@ impl Paths {
 | T01-12 | `schemas/v2/` 下的 JSON Schema 与漂移测试 | T01-6、T01-10 | M2 | 2 人日 |
 | T01-13 | `Paths` 与 `InstallLayout`；硬编码路径的 CI 检查 | T01-1 | M1 | 1.5 人日 |
 | T01-14 | `coverage_units`、严格度比较函数、`ProgramSelector`、保留环境变量名校验 | T01-3、T01-4 | M1 | 1.5 人日 |
+
+**现状（T01-12）**：[`schemas/v2/`](../../../schemas/v2/README.md) 下 15 个 JSON Schema（2020-12）文件。14 个对应 §4 的线上类型：`Action`、`ChangeClassification`、`Resource`、`Grant`、`Budget`、`Usage`、`Envelope`、`CallRequest`、`Decision`、`IsolationAttestation`、`Posture`、`TaintSource`、`TaintState`、`AuditRecord`；
+`common.schema.json` 只放共用定义（00 §5 的标识与名称、整数宽度、时间、绝对路径、`Principal`、签名）。文件之间用相对 `$ref` 引用。
+
+漂移测试在 [`tests/v2_schemas.rs`](../../../crates/andromeda-core/tests/v2_schemas.rs)，沿用 v0.1 对 HCM schema 的做法，不加依赖。测试自带一个校验器，只实现这些文件用到的关键字，遇到其他关键字直接报错。对每个类型取 golden 的完整与最小样例，检查：
+
+- 样例通过 schema 且能反序列化；Rust 再序列化的结果须带齐 schema 声明的每个属性，也不能多出字段；
+- 每层对象加一个未知键，serde 与 schema 都拒绝（`vars`、`data` 这类开放映射除外）；逐个删键，serde 接受当且仅当 schema 接受，以此锁定必填与可选，含 schema 能表达的跨字段规则（任务来源至少有 `task` 或 `external_ref`，`ask` 判定必带 `approval`，审计 `seq` 为 1 时 `prev` 全为 0）；
+- 整数、长度、数量的边界两侧，两边结论一致；
+- 字符串枚举与联合标签的取值表等于 Rust 的变体，靠穷尽 `match` 保证新增变体在测试和 schema 列入之前编译不过。
+
+`pattern` 与 `format` 只写不验（本 crate 没有正则引擎）。路径归一化、保留环境变量名、主机语法、环与类的一致、`expires_at` 晚于 `issued_at`、未评级拒绝的原因码、签名等由解码器检查，schema 不表达。
+schema 比解码器更严的只有三处：`CallRequest` 的动作按提议解码，数量与动作不变量由 `validate_actions` 判为拒绝（§4.8）；`ChangeClassification` 按解码 `Action` 时 `validate()` 的要求写（`kinds` 非空、包名合法、出网条目非空），单独解码归类不调用 `validate()`；时间戳须以 `Z` 结尾（00 §4.1）。
 
 ## 7. 完成定义
 

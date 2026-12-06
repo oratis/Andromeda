@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/usage.schema.json",
+  "title": "Usage",
+  "description": "andromeda_core::Usage (T01 section 4.6). Cumulative counters with the Budget field names; every counter is present.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "uses",
+    "requests",
+    "tokens_in",
+    "tokens_out",
+    "cost_usd_micros",
+    "wall_seconds",
+    "cpu_seconds",
+    "egress_bytes"
+  ],
+  "properties": {
+    "uses": { "$ref": "common.schema.json#/$defs/u64" },
+    "requests": { "$ref": "common.schema.json#/$defs/u64" },
+    "tokens_in": { "$ref": "common.schema.json#/$defs/u64" },
+    "tokens_out": { "$ref": "common.schema.json#/$defs/u64" },
+    "cost_usd_micros": { "$ref": "common.schema.json#/$defs/u64" },
+    "wall_seconds": { "$ref": "common.schema.json#/$defs/u64" },
+    "cpu_seconds": { "$ref": "common.schema.json#/$defs/u64" },
+    "egress_bytes": { "$ref": "common.schema.json#/$defs/u64" }
+  }
+}

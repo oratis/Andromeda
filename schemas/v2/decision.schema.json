@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/decision.schema.json",
+  "title": "Decision",
+  "description": "andromeda_core::Decision (T01 section 4.8), the authorization decision for one call. risk is always present: null only on an unrated deny (ADR 0013). The decoder also requires an unrated deny for the reason codes reached before rating (stopped, principal_mismatch, envelope_expired, envelope_stale, session_closed, unsupported_call_shape, invalid_action, ring0_immutable).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["call", "effect", "risk", "reasons", "audit_seq"],
+  "properties": {
+    "call": { "$ref": "common.schema.json#/$defs/uuid_v4" },
+    "effect": { "$ref": "#/$defs/effect" },
+    "risk": {
+      "anyOf": [
+        { "$ref": "#/$defs/risk_level" },
+        { "type": "null" }
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/reason" }
+    },
+    "approval": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/uuid_v4" },
+        { "type": "null" }
+      ]
+    },
+    "constraints": {
+      "anyOf": [
+        { "$ref": "#/$defs/exec_constraints" },
+        { "type": "null" }
+      ]
+    },
+    "audit_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    }
+  },
+  "oneOf": [
+    {
+      "description": "allow: rated, no approval. Constraints only when the call executes.",
+      "properties": {
+        "effect": { "const": "allow" },
+        "risk": { "$ref": "#/$defs/risk_level" },
+        "approval": { "type": "null" }
+      }
+    },
+    {
+      "description": "ask: rated, with a reason and an approval ID.",
+      "required": ["approval"],
+      "properties": {
+        "effect": { "const": "ask" },
+        "risk": { "$ref": "#/$defs/risk_level" },
+        "reasons": { "minItems": 1 },
+        "approval": { "$ref": "common.schema.json#/$defs/uuid_v4" },
+        "constraints": { "type": "null" }
+      }
+    },
+    {
+      "description": "deny: with a reason; risk is null when unrated.",
+      "properties": {
+        "effect": { "const": "deny" },
+        "reasons": { "minItems": 1 },
+        "approval": { "type": "null" },
+        "constraints": { "type": "null" }
+      }
+    }
+  ],
+  "$defs": {
+    "effect": {
+      "description": "Effect.",
+      "enum": ["allow", "deny", "ask"]
+    },
+    "risk_level": {
+      "description": "RiskLevel.",
+      "enum": ["l0_reasoning", "l1_sandboxed", "l2_strong_isolation", "l3_external_side_effect"]
+    },
+    "reason": {
+      "description": "Reason: a stable code (registry in T02 section 4.8) and a message for people.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" }
+      }
+    },
+    "exec_constraints": {
+      "description": "ExecConstraints for an allowed call that executes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "limits", "network", "write_roots"],
+      "properties": {
+        "profile": { "type": "string", "minLength": 1 },
+        "limits": { "$ref": "action.schema.json#/$defs/exec_limits" },
+        "network": { "$ref": "action.schema.json#/$defs/network_need" },
+        "write_roots": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/absolute_path" }
+        }
+      }
+    }
+  }
+}

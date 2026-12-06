@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/common.schema.json",
+  "title": "Andromeda v2 shared definitions",
+  "description": "Identifiers and names (docs/v0.2/dev/00-conventions.md section 5), integer widths, timestamps, paths, principals and detached signatures shared by the other v2 schemas. Not a document type.",
+  "$defs": {
+    "u8": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    },
+    "u16": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "u32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "uuid_v4": {
+      "description": "Session, call, envelope, change, approval, capability and task IDs: a lowercase, hyphenated UUID v4.",
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "generation_id": {
+      "description": "GenerationId: a positive decimal integer, starting at 1.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "secret_name": {
+      "description": "SecretName.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "provider_id": {
+      "description": "ProviderId.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "item_name": {
+      "description": "ItemName: tool, skill and service names.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "sha256_hex": {
+      "description": "A SHA-256 digest in lowercase hex.",
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "description": "RFC 3339 UTC, ending in Z (00-conventions section 4.1). Serializers always write Z. Decoders other than Posture.determined_at also accept a numeric offset.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "absolute_path": {
+      "description": "An absolute path. Decoders also normalize it and reject NUL and '..' above the root.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^/"
+    },
+    "principal": {
+      "description": "Principal.",
+      "enum": [
+        "operator",
+        "host",
+        "harness",
+        "tool",
+        "kernel",
+        "viewer"
+      ]
+    },
+    "capability_signature": {
+      "description": "CapabilitySignature: a detached ed25519 signature. Decoding does not verify it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "key_id",
+        "sig"
+      ],
+      "properties": {
+        "key_id": {
+          "type": "string"
+        },
+        "sig": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
