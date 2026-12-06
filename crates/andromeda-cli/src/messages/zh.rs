@@ -309,5 +309,9 @@ fn exec(message: &ExecMsg) -> String {
             "exec 的输出流结束时没有 exit 事件，命令的结果未知。{}",
             look_up(exec)
         ),
+        ExecMsg::Undecodable { exec } => format!(
+            "执行器发来的输出无法解码，CLI 已停止读取，命令的结果未知。{}",
+            look_up(exec)
+        ),
     }
 }

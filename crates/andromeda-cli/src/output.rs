@@ -63,7 +63,11 @@ impl Output {
     /// Prints a note on stderr unless `--quiet`.
     pub(crate) fn note(self, message: &Msg) {
         if !self.quiet {
-            eprintln!("{}", self.render(message));
+            let mut text = self.render(message);
+            text.push('\n');
+            // Not `eprintln!`: a closed stderr must not panic, least of all
+            // on `exec`'s signal thread (#257 review).
+            let _ = std::io::stderr().write_all(text.as_bytes());
         }
     }
 

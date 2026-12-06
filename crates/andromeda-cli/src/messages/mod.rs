@@ -316,6 +316,8 @@ pub(crate) enum ExecMsg {
     },
     /// The stream ended without its `exit` event.
     NoExit { exec: Option<String> },
+    /// A chunk of output that could not be decoded: a protocol error.
+    Undecodable { exec: Option<String> },
 }
 
 /// `exit.reason` other than `exited` and `spawn_failed` (T06 §4.12.6).
@@ -419,10 +421,11 @@ mod tests {
             ExecMsg::Ended { .. } => "Ended",
             ExecMsg::Interrupted { .. } => "Interrupted",
             ExecMsg::NoExit { .. } => "NoExit",
+            ExecMsg::Undecodable { .. } => "Undecodable",
         }
     }
 
-    const EXEC_VARIANTS: usize = 11;
+    const EXEC_VARIANTS: usize = 12;
 
     /// One sample of every `exec` message and every branch inside one:
     /// each end reason, with and without the optional fields.
@@ -465,6 +468,7 @@ mod tests {
             },
             ExecMsg::NoExit { exec: exec() },
             ExecMsg::NoExit { exec: None },
+            ExecMsg::Undecodable { exec: exec() },
         ];
         for end in [
             ExecEnd::Signaled,
@@ -846,8 +850,9 @@ mod tests {
     /// not merged yet).
     #[test]
     fn print_macros_appear_only_where_allowed() {
-        const ALLOWED: [(&str, usize, &str); 4] = [
-            ("output.rs", 1, "Output::note prints a rendered Msg"),
+        // `Output::note` writes without a macro since #257 (a closed stderr
+        // must not panic).
+        const ALLOWED: [(&str, usize, &str); 3] = [
             (
                 "gate/mod.rs",
                 1,
@@ -896,7 +901,7 @@ mod tests {
             );
         }
         assert!(
-            found.iter().any(|(file, _)| file == "output.rs"),
+            found.iter().any(|(file, _)| file == "main.rs"),
             "the scan found nothing: {found:?}"
         );
     }

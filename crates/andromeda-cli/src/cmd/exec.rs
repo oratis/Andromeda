@@ -16,9 +16,16 @@
 //! - Ctrl-C forwards INT (TERM and HUP forward themselves), the next one
 //!   KILL; one more disconnects, and the executor kills what is left of a
 //!   client that went away. Before the executor accepted the command there
-//!   is nothing to signal, and the first one disconnects.
+//!   is nothing to signal, and the first one disconnects. Signals are
+//!   counted on one thread and sent on another, so the third one ends the
+//!   CLI at once even while a forward hangs (#257 review).
+//! - On a terminal, input the CLI never read is discarded as it exits:
+//!   answers to queries the command's output made (DECRQSS, a title
+//!   report) would otherwise reach the operator's shell as keystrokes.
+//! - `--env NAME` takes the value from the CLI's own environment, so it is
+//!   not in the process list as `--env NAME=VALUE` would be.
 
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -56,8 +63,9 @@ pub(crate) struct ExecArgs {
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
     /// Add K=V to the executor's minimal environment (repeatable; the last
-    /// value of a name wins).
-    #[arg(long = "env", value_name = "K=V", value_parser = env_pair)]
+    /// value of a name wins). `--env NAME` takes the value from this
+    /// environment: a secret given as K=V is visible in the process list.
+    #[arg(long = "env", value_name = "K=V|NAME", value_parser = env_pair)]
     env: Vec<(String, String)>,
     /// Network access of the command; the policy's maximum narrows it.
     #[arg(long, value_enum, default_value = "none")]
@@ -96,13 +104,40 @@ impl From<Network> for NetworkNeed {
 fn env_pair(text: &str) -> Result<(String, String), String> {
     match text.split_once('=') {
         Some((name, value)) if !name.is_empty() => Ok((name.to_owned(), value.to_owned())),
-        _ => Err("expected NAME=VALUE".to_owned()),
+        // `docker -e NAME`: the value stays out of argv.
+        None if !text.is_empty() => std::env::var(text)
+            .map(|value| (text.to_owned(), value))
+            .map_err(|_| format!("{text} is not set in this environment")),
+        Some(_) | None => Err("expected NAME=VALUE or NAME".to_owned()),
+    }
+}
+
+/// Discards what the terminal queued as input while the command ran (the
+/// CLI never reads it), then exits with `code`.
+fn leave(code: i32) -> ! {
+    flush_typed_input();
+    std::process::exit(code)
+}
+
+/// Terminal replies to queries in the command's output would otherwise be
+/// read by the operator's shell once the CLI exits (#257 review; the PTY
+/// client's rule, T06-18). Only on a terminal.
+fn flush_typed_input() {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
     }
 }
 
 /// `andromeda exec`. Returns only on a failure; otherwise exits with the
 /// command's code.
 pub(crate) fn exec(context: &Context, args: &ExecArgs) -> Result<(), CliError> {
+    let result = run(context, args);
+    flush_typed_input();
+    result
+}
+
+fn run(context: &Context, args: &ExecArgs) -> Result<(), CliError> {
     let output = context.output;
     let body = request(output, args)?;
     let exec_id: Arc<Mutex<Option<String>>> = Arc::default();
@@ -126,9 +161,11 @@ pub(crate) fn exec(context: &Context, args: &ExecArgs) -> Result<(), CliError> {
                 *exec_id.lock().unwrap_or_else(PoisonError::into_inner) =
                     exec.clone().filter(|id| signalable(id));
             }
-            Some("stdout") if !output.json => write_stdout(&chunk(&event).unwrap_or_default())?,
+            Some("stdout") if !output.json => {
+                write_stdout(&decoded(output, exec.as_deref(), &event)?)?;
+            }
             Some("stderr") if !output.json => {
-                let _ = std::io::stderr().write_all(&chunk(&event).unwrap_or_default());
+                let _ = std::io::stderr().write_all(&decoded(output, exec.as_deref(), &event)?);
             }
             Some("truncated") => {
                 truncated = true;
@@ -146,7 +183,7 @@ pub(crate) fn exec(context: &Context, args: &ExecArgs) -> Result<(), CliError> {
                 if !output.json {
                     report(output, &event, truncated);
                 }
-                std::process::exit(exit_code(&event));
+                leave(exit_code(&event));
             }
             _ => {}
         }
@@ -156,6 +193,19 @@ pub(crate) fn exec(context: &Context, args: &ExecArgs) -> Result<(), CliError> {
         code: None,
         message: output.render(&Msg::Exec(ExecMsg::NoExit {
             exec: exec.as_deref().map(sanitize_line),
+        })),
+        causes: Vec::new(),
+    })
+}
+
+/// A chunk's bytes; one that cannot be decoded is a protocol error, never
+/// output silently left out (#257 review).
+fn decoded(output: Output, exec: Option<&str>, event: &Value) -> Result<Vec<u8>, CliError> {
+    chunk(event).ok_or_else(|| CliError {
+        exit: exit::FAILED,
+        code: None,
+        message: output.render(&Msg::Exec(ExecMsg::Undecodable {
+            exec: exec.map(sanitize_line),
         })),
         causes: Vec::new(),
     })
@@ -249,13 +299,16 @@ fn forward_signals(context: &Context, exec: Arc<Mutex<Option<String>>>) -> Resul
     })?;
     let client = context.client();
     let output = context.output;
+    // Sending can take up to the client's deadline; counting must not
+    // wait for it (#257 review).
+    let (forward, forwards) = std::sync::mpsc::channel::<(String, &'static str)>();
     std::thread::spawn(move || {
         for (sent, signal) in signals.forever().enumerate() {
             let id = exec.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let Some(id) = id.filter(|_| sent < 2) else {
                 // The executor kills the process group of a client that
                 // went away (T06 §4.12.6 `client_disconnected`).
-                std::process::exit(128 + signal);
+                leave(128 + signal);
             };
             let name = match (sent, signal) {
                 (1, _) => "KILL",
@@ -263,6 +316,11 @@ fn forward_signals(context: &Context, exec: Arc<Mutex<Option<String>>>) -> Resul
                 (_, SIGHUP) => "HUP",
                 _ => "TERM",
             };
+            let _ = forward.send((id, name));
+        }
+    });
+    std::thread::spawn(move || {
+        for (id, name) in forwards {
             let result = client.send(
                 Method::Post,
                 &format!("/v2/exec/{id}/signal"),
@@ -334,9 +392,7 @@ fn write_stdout(bytes: &[u8]) -> Result<(), CliError> {
     let mut stdout = std::io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => {
-            std::process::exit(exit::BROKEN_PIPE)
-        }
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => leave(exit::BROKEN_PIPE),
         Err(error) => Err(CliError {
             exit: exit::FAILED,
             ..CliError::runtime(format!("could not write to stdout: {error}"))

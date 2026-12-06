@@ -352,5 +352,10 @@ fn exec(message: &ExecMsg) -> String {
             "the exec stream ended without an exit event; the command's outcome is unknown.{}",
             look_up(exec)
         ),
+        ExecMsg::Undecodable { exec } => format!(
+            "the executor sent output that could not be decoded; the CLI stopped reading, and \
+             the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
     }
 }

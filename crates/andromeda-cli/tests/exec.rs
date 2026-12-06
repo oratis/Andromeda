@@ -25,6 +25,9 @@ struct Daemon {
     /// final chunk; `UNTIL_KILL` waits for a forwarded KILL.
     lines: Vec<String>,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
+    /// How `/signal` answers: 200 (delivered), another status refuses,
+    /// 0 holds the answer for 30 s.
+    signal_status: u16,
 }
 
 struct Server {
@@ -110,6 +113,7 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
                         return;
                     }
                     "CUT" => return,
+                    "PAUSE" => std::thread::sleep(Duration::from_millis(500)),
                     "UNTIL_KILL" => {
                         let started = Instant::now();
                         while !daemon.seen.lock().unwrap().iter().any(|(line, body)| {
@@ -133,6 +137,14 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
             }
             let _ = write!(stream, "0\r\n\r\n");
         }
+        path if path.ends_with("/signal") && daemon.signal_status == 0 => {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        path if path.ends_with("/signal") && daemon.signal_status != 200 => respond(
+            &mut stream,
+            daemon.signal_status,
+            &json!({"error": "not_found", "message": "no such execution"}),
+        ),
         path if path.ends_with("/signal") => respond(
             &mut stream,
             200,
@@ -152,6 +164,7 @@ fn serve(lines: &[Value]) -> Server {
         error: Value::Null,
         lines: lines.iter().map(Value::to_string).collect(),
         seen: Arc::default(),
+        signal_status: 200,
     })
 }
 
@@ -182,6 +195,7 @@ fn script(events: &[Value], then: &[&str]) -> Daemon {
         error: Value::Null,
         lines,
         seen: Arc::default(),
+        signal_status: 200,
     }
 }
 
@@ -364,6 +378,7 @@ fn json_mode_passes_the_events_on_byte_for_byte() {
         error: Value::Null,
         lines: lines.iter().map(|line| (*line).to_owned()).collect(),
         seen: Arc::default(),
+        signal_status: 200,
     });
     let output = andromeda(&server.path, &["--json", "exec", "--", "true"]);
     assert_eq!(output.status.code(), Some(143), "{}", stderr(&output));
@@ -485,6 +500,7 @@ fn refusals_exit_126_and_say_the_command_did_not_run() {
             error: json!({"error": code, "message": "refused here"}),
             lines: Vec::new(),
             seen: Arc::default(),
+            signal_status: 200,
         };
         let server = serve_daemon(daemon);
         let output = andromeda(&server.path, &["exec", "--", "true"]);
@@ -652,4 +668,168 @@ fn usage_errors_send_nothing() {
         assert_eq!(output.stdout, b"");
     }
     assert_eq!(server.seen(), Vec::new());
+}
+
+/// #257 review: a forward the daemon refuses is said, and the command
+/// still ends with the next signals.
+#[test]
+fn a_refused_forward_is_reported() {
+    let mut daemon = script(&accepted(), &["HANG"]);
+    daemon.signal_status = 404;
+    let server = serve_daemon(daemon);
+    let child = spawn(&server.path, &["exec", "--", "sleep", "100"]);
+    wait_for("the exec request", || !server.seen().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    kill(&child, "INT");
+    wait_for("INT", || server.signals().len() == 1);
+    kill(&child, "INT");
+    wait_for("KILL", || server.signals().len() == 2);
+    kill(&child, "INT");
+    let output = wait_with_timeout(child);
+    assert_eq!(output.status.code(), Some(130));
+    let text = stderr(&output);
+    assert!(
+        text.contains("could not send SIGINT to the command:"),
+        "{text}"
+    );
+    assert!(
+        text.contains("could not send SIGKILL to the command:"),
+        "{text}"
+    );
+}
+
+/// #257 review: the third signal ends the CLI at once, even while the
+/// daemon holds the forwards (counting does not wait for sending).
+#[test]
+fn the_third_signal_does_not_wait_for_a_hanging_forward() {
+    let mut daemon = script(&accepted(), &["HANG"]);
+    daemon.signal_status = 0;
+    let server = serve_daemon(daemon);
+    let child = spawn(&server.path, &["exec", "--", "sleep", "100"]);
+    wait_for("the exec request", || !server.seen().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    for _ in 0..3 {
+        kill(&child, "INT");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let output = wait_with_timeout(child);
+    assert_eq!(output.status.code(), Some(130), "{}", stderr(&output));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// #257 review: with stderr closed (`2>&1 | head -1`), the notes cannot
+/// take the signal handling down; Ctrl-C still forwards and disconnects.
+#[test]
+fn a_closed_stderr_does_not_stop_the_signals() {
+    let server = serve_daemon(script(&accepted(), &["HANG"]));
+    let mut child = spawn(&server.path, &["exec", "--", "sleep", "100"]);
+    drop(child.stderr.take());
+    wait_for("the exec request", || !server.seen().is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    kill(&child, "INT");
+    wait_for("INT", || server.signals().len() == 1);
+    kill(&child, "INT");
+    wait_for("KILL", || server.signals().len() == 2);
+    kill(&child, "INT");
+    let output = wait_with_timeout(child);
+    assert_eq!(output.status.code(), Some(130));
+}
+
+/// #257 review: `--env NAME` takes the value from the CLI's environment,
+/// so it is not in the process list; an unset name is a usage error.
+#[test]
+fn env_by_name_comes_from_the_environment() {
+    let server = serve(&[accepted()[0].clone(), accepted()[1].clone(), exited(0)]);
+    let output = command(
+        &server.path,
+        &["exec", "--env", "DEPLOY_TOKEN", "--", "true"],
+    )
+    .env("DEPLOY_TOKEN", "s3cr3t-value")
+    .output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let (_, body) = server
+        .seen()
+        .into_iter()
+        .find(|(line, _)| line == "POST /v2/exec")
+        .unwrap();
+    assert_eq!(
+        body["action"]["env"],
+        json!({"mode": "explicit", "vars": {"DEPLOY_TOKEN": "s3cr3t-value"}})
+    );
+    let unset = command(
+        &server.path,
+        &["exec", "--env", "NOT_SET_ANYWHERE", "--", "true"],
+    )
+    .env_remove("NOT_SET_ANYWHERE")
+    .output()
+    .unwrap();
+    assert_eq!(unset.status.code(), Some(2));
+    assert!(
+        stderr(&unset).contains("NOT_SET_ANYWHERE is not set"),
+        "{}",
+        stderr(&unset)
+    );
+}
+
+/// #257 review: output that cannot be decoded is a protocol error (125),
+/// never silently left out.
+#[test]
+fn undecodable_output_is_a_protocol_error() {
+    let mut events = accepted();
+    events.push(json!({"event": "stdout", "exec": EXEC, "seq": 1, "data_b64": "!!not base64!!"}));
+    events.push(exited(0));
+    let server = serve(&events);
+    let output = andromeda(&server.path, &["exec", "--", "cat", "f"]);
+    assert_eq!(output.status.code(), Some(125));
+    assert!(
+        stderr(&output).contains("could not be decoded"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// #257 review: on a terminal, input the CLI never read (a terminal's
+/// answer to a query in the command's output) is discarded as it exits,
+/// instead of reaching the operator's shell as keystrokes.
+#[test]
+fn unread_terminal_input_is_discarded_at_exit() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    let mut master = std::fs::File::from(master);
+    let mut events = accepted();
+    let exit = exited(0);
+    events.truncate(2);
+    let mut daemon = script(&events, &["PAUSE", "PAUSE"]);
+    daemon.lines.push(exit.to_string());
+    let server = serve_daemon(daemon);
+    let child = command(&server.path, &["exec", "--", "cat", "/etc/motd"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("the exec request", || !server.seen().is_empty());
+    // What a terminal answers to DECRQSS, as if typed.
+    master.write_all(b"\x1bP1$r0m\x1b\\rm -rf ~\n").unwrap();
+    let output = wait_with_timeout(child);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        rustix::io::ioctl_fionread(&slave).unwrap(),
+        0,
+        "the queued input is gone"
+    );
 }
