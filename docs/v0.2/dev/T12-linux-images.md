@@ -908,6 +908,9 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 - **文件先从归档本身取**：snapshot.debian.org 前面的 CDN 没缓存的文件来得很慢（实测一个 1.8 MB 的 tarball 用了约 90 秒，缓存过的 94 MB 文件 40 MB/s）。
   所以每个文件先按 snapshot 给的池路径从 deb.debian.org（`debian`、`debian-security`）取，那里 404 或连续失败两次再按 SHA-1 从 snapshot 取。
   核对与来源无关：镜像给的字节不符就失败，不再去 snapshot 重试。池路径只接受 `/pool/…` 且不含 `..`。
+- **实测**（#267 的第一次 CI，2026-12-06，没有缓存）：两个 `cli` 镜像（amd64、arm64）共 108 个源码包，`sources.tar` 602,603,520 字节（575 MiB），
+  GitHub 托管 runner 上取完用了 17 秒。对照：本地只从 snapshot.debian.org 取 `rust:1.100.1-trixie` 的 195 个源码包，用了 25 分钟以上，多数时间在等 CDN 没缓存的文件。
+  `sources` job 的 60 分钟上限因此宽裕；第一次推送 main 时再看一次推送 575 MiB 到 ghcr 的时间。
 - 产出：`files/<源码包>_<版本>/`（目录名不含 epoch，与 `dpkg-source` 一致）、`manifest.json`（提交号；按 `<profile>/<架构>` 的镜像 digest；
   每个源码包的名称、版本、`.dsc` 的 SHA-256、各文件的名称、SHA-1、SHA-256、大小，以及带着它的镜像）、`sources.tar`
   （按名称排序，属主 0:0，权限 0644/0755，mtime 为提交时间；相同输入得到相同字节）。
