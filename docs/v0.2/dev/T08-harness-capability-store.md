@@ -308,6 +308,15 @@ $ANDROMEDA_HOME/
   - `GET /v2/harness` 已在 andromedad 的端点表里，处理函数返回 `harness_view(&store, &layout)`（不依赖 axum）。
   - 线上格式见 [`tests/golden/harness_view.json`](../../../crates/andromeda-harness/tests/golden/harness_view.json)。
 
+**实现（T08-15）**：`GenerationStore::prune`（[`store/prune.rs`](../../../crates/andromeda-harness/src/store/prune.rs)），测试在 [`tests/prune.rs`](../../../crates/andromeda-harness/tests/prune.rs)。
+
+- **删哪些代际**：按 `[generations]` 的 `keep` 与 `keep_days`，排在最新 `keep` 个之外，或早于 `keep_days` 天的代际删除。`current`、`good`、被固定的除外，读不了元数据的也留给操作员。
+- **怎样删**：先改名为 `.<代际号>.pruned` 再删，所以代际是整体消失的。代际号照旧不复用。
+- **残留目录**：持锁时删掉中断的写入留下的 `.<n>.tmp` 与 `.<n>.pruned`。
+- **对象回收**：只回收不再被任何剩余代际引用、且修改时间早于 1 小时宽限期的对象。正在提出或应用的变更可能已经先存了对象，宽限期给它们留了时间。
+- **返回值**：删掉的代际、对象数与字节数，供审计 `generation.pruned`。
+- **回溯在缺口处停下**：`harness_view` 沿 `parent` 链回溯时，遇到已删除的代际就停在最早还在的那一代。
+
 ### 4.5 变更的线上格式
 
 `POST /v2/changes`（harness、operator）：
