@@ -120,6 +120,7 @@ fn applied(request: &SpawnRequest) -> Applied {
         cgroup: true,
         hidden_ok: true,
         caps: Vec::new(),
+        mount_ns: None,
     }
 }
 
@@ -152,6 +153,7 @@ fn apt_applied(request: &AptRequest) -> Box<Applied> {
         caps: ["chown", "dac_override", "fowner", "fsetid", "setfcap"]
             .map(str::to_owned)
             .to_vec(),
+        mount_ns: None,
     })
 }
 
@@ -344,6 +346,7 @@ impl SandboxBackend for Helper {
                     integrity: vec![],
                     audited: vec![],
                     new_privileged: vec![],
+                    read_only_anchor: vec![],
                     inventory_truncated: false,
                     error: None,
                 })))
