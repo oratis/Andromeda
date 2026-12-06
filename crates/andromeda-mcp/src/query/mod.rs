@@ -210,21 +210,45 @@ fn usage(context: &CallContext<'_>, input: &Value) -> Value {
                 let _ = write!(query, "&{key}={}", encode(&at));
             }
         }
-        if only_this && let Some(session) = session_of(context, "andromeda_usage", input) {
-            let _ = write!(query, "&session={session}");
+        // Asked for this session's usage but no session can be told: the
+        // answer covers everything the harness may see, and says so (#220
+        // review), never passing for this session's own.
+        let filtered = if only_this {
+            match session_of(context, "andromeda_usage", input) {
+                Some(session) => {
+                    let _ = write!(query, "&session={session}");
+                    Some(true)
+                }
+                None => Some(false),
+            }
+        } else {
+            None
+        };
+        let mut answer = context.request(Method::Get, &format!("/v2/usage?{query}"), None)?;
+        if let (Some(filtered), Some(object)) = (filtered, answer.as_object_mut()) {
+            object.insert("this_session_only".to_owned(), json!(filtered));
         }
-        let answer = context.request(Method::Get, &format!("/v2/usage?{query}"), None)?;
-        Ok((by, answer))
+        Ok((by, filtered, answer))
     };
     match run() {
-        Ok((by, answer)) => Output::new("andromeda_usage").success(
-            context,
-            &format!("model usage by {by}"),
-            &answer,
-        ),
+        Ok((by, filtered, answer)) => {
+            let summary = match filtered {
+                Some(false) => format!(
+                    "model usage by {by}, NOT limited to this session: the session could not \
+                     be told, so these are the totals the harness may see"
+                ),
+                Some(true) => format!("model usage by {by}, this session only"),
+                None => format!("model usage by {by}"),
+            };
+            Output::new("andromeda_usage").success(context, &summary, &answer)
+        }
         Err(error) => failure(context, &error),
     }
 }
+
+/// Most approvals one listing returns (F04 §5.4 allows up to 200; 50 keep
+/// the result well inside 96 KiB).
+const LIST_LIMIT: usize = 50;
 
 /// The fields of an approval LISA may see (T09 §4.5.4); `summary` and
 /// `note` are fenced, the rest dropped (§4.7: digests, subject, challenge,
@@ -304,7 +328,7 @@ fn approval_status(context: &CallContext<'_>, input: &Value) -> Value {
                 ))
             }
             None => {
-                let mut path = "/v2/approvals?state=pending".to_owned();
+                let mut path = format!("/v2/approvals?state=pending&limit={LIST_LIMIT}");
                 if let Some(session) = session_of(context, "andromeda_approval_status", input) {
                     let _ = write!(path, "&session={session}");
                 }
@@ -326,18 +350,41 @@ fn approval_status(context: &CallContext<'_>, input: &Value) -> Value {
         }
         Ok((None, answer)) => {
             let mut output = Output::new("andromeda_approval_status");
-            let items: Vec<Value> = answer
-                .get("approvals")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|item| approval_view(&mut output, item))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let summary = format!("{} pending approvals", items.len());
-            output.success(context, &summary, &json!({"approvals": items}))
+            // An answer without the list is not "none pending" (#220 review).
+            let Some(listed) = answer.get("approvals").and_then(Value::as_array) else {
+                return failure(
+                    context,
+                    &ToolError::new(
+                        "internal_error",
+                        "andromedad's answer has no list of approvals",
+                    ),
+                );
+            };
+            let items: Vec<Value> = listed
+                .iter()
+                .map(|item| approval_view(&mut output, item))
+                .collect();
+            // F04 §5.4: `counts` has every pending one, the page at most
+            // LIST_LIMIT; `next_before_rev` says there are more.
+            let total = answer["counts"]["pending"]
+                .as_u64()
+                .and_then(|total| usize::try_from(total).ok())
+                .unwrap_or(items.len())
+                .max(items.len());
+            let truncated = total > items.len() || !answer["next_before_rev"].is_null();
+            let summary = if truncated {
+                format!(
+                    "{total} pending approvals; the {} newest are listed",
+                    items.len()
+                )
+            } else {
+                format!("{total} pending approvals")
+            };
+            output.success(
+                context,
+                &summary,
+                &json!({"approvals": items, "pending_total": total, "truncated": truncated}),
+            )
         }
         Err(error) => failure(context, &error),
     }

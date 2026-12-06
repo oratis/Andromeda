@@ -250,7 +250,7 @@ fn approvals_are_trimmed_and_their_free_text_fenced() {
     );
     assert_eq!(
         asked(&daemon).last().unwrap(),
-        &format!("/v2/approvals?state=pending&session={SESSION}")
+        &format!("/v2/approvals?state=pending&limit=50&session={SESSION}")
     );
     assert_eq!(
         result["structuredContent"]["approvals"][0]["state"],
@@ -350,4 +350,92 @@ fn a_daemon_refusal_is_the_tools_error() {
             .unwrap()
             .starts_with("[andromeda:forbidden]")
     );
+}
+
+/// #220 review: a list longer than one page says how many there are and
+/// that it is cut; an answer without the list is an error, not "none".
+#[test]
+fn a_long_approval_list_says_it_is_cut() {
+    let items: Vec<Value> = (0..50)
+        .map(|_| json!({"id": APPROVAL, "state": "pending", "summary": "x"}))
+        .collect();
+    let daemon = Daemon {
+        answers: vec![
+            (
+                "/v2/sessions/claim",
+                Ok(json!({"session": SESSION, "call": null, "client_ref": "lisa:s1"})),
+            ),
+            (
+                "/v2/approvals?",
+                Ok(
+                    json!({"rev": 300, "counts": {"pending": 120}, "approvals": items, "next_before_rev": 251}),
+                ),
+            ),
+        ],
+        ..Daemon::default()
+    };
+    let result = call(&daemon, None, "andromeda_approval_status", &json!({}));
+    let view = &result["structuredContent"];
+    assert_eq!(view["pending_total"], 120);
+    assert_eq!(view["truncated"], true);
+    assert_eq!(view["approvals"].as_array().unwrap().len(), 50);
+    assert!(
+        text_of(&result)
+            .starts_with("andromeda: 120 pending approvals; the 50 newest are listed\n"),
+        "{}",
+        text_of(&result)
+    );
+
+    let renamed = Daemon {
+        answers: vec![
+            (
+                "/v2/sessions/claim",
+                Ok(json!({"session": SESSION, "call": null})),
+            ),
+            ("/v2/approvals?", Ok(json!({"rev": 3, "items": []}))),
+        ],
+        ..Daemon::default()
+    };
+    let result = call(&renamed, None, "andromeda_approval_status", &json!({}));
+    assert_eq!(result["isError"], true);
+    assert!(text_of(&result).starts_with("[andromeda:internal_error]"));
+}
+
+/// #220 review: "this session only" that cannot be applied says so.
+#[test]
+fn this_session_only_says_when_it_could_not_filter() {
+    let daemon = Daemon {
+        answers: vec![
+            ("/v2/sessions/claim", Err(not_found())),
+            ("/v2/usage", Ok(json!({"by": "provider", "rows": []}))),
+        ],
+        ..Daemon::default()
+    };
+    let result = call(
+        &daemon,
+        None,
+        "andromeda_usage",
+        &json!({"this_session_only": true}),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["this_session_only"], false);
+    assert!(
+        text_of(&result).contains("NOT limited to this session"),
+        "{}",
+        text_of(&result)
+    );
+    assert_eq!(asked(&daemon).last().unwrap(), "/v2/usage?by=provider");
+}
+
+fn text_of(result: &Value) -> &str {
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+fn not_found() -> ApiError {
+    ApiError {
+        status: Some(404),
+        code: Some("not_found".into()),
+        message: "no call".into(),
+        details: None,
+    }
 }
