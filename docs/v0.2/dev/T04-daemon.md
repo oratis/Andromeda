@@ -415,6 +415,7 @@ Stopped ──start──► Starting ──ready──► Ready
 **现状（T04-6 第一部分）**：清单类型在 [`andromeda-harness` 的 `manifest/service.rs`](../../../crates/andromeda-harness/src/manifest/service.rs)（T08 §4.2 的 `services/<name>.toml`），
 监督器在 [`supervisor.rs`](../../../crates/andromeda-daemon/src/supervisor.rs)，测试在 [`tests/supervisor.rs`](../../../crates/andromeda-daemon/tests/supervisor.rs) 与
 [`andromeda-harness/tests/service_manifest.rs`](../../../crates/andromeda-harness/tests/service_manifest.rs)。
+终端事件（`Pty`、`PtyWritten`，T06-18）在服务的连接上是协议错误：先经助手 KILL 该服务的进程组，再以 `Failed` 结束这次运行（按重启策略处理）；事件逐个命名，新增的变体不处理就编译不过。
 
 - **清单**：上面的示例按原样解析；未知键拒绝。代际里的清单名必须等于文件名（`reference_invalid`），不能用 `account = "harness"`；
   `argv[0]` 与 `cwd` 必须是规范化的绝对路径；`account = "tool"` 必须写 `profile`（T06 档位名）；`env` 不能写 `andromedad` 自己设置的变量

@@ -192,6 +192,12 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     }
 }
 
+/// Whether the pinned LISA treats any loopback client as its owner (T11
+/// §4.11; F15 for v0.34.0). A release with L1 or L4 does not: the pin's
+/// `lisa.lock.toml` then says `desktop_view = true` (T11 §6.1), and a
+/// test requires this to be revisited whenever the pinned version changes.
+pub const LISA_TRUSTS_LOOPBACK: bool = true;
+
 fn egress_control(report: &EnvReport) -> EgressControl {
     if report.sandbox.as_ref().is_some_and(|s| s.egress_filter) {
         EgressControl::Enforced
@@ -280,6 +286,12 @@ fn degraded(
         EgressControl::Cooperative => out.push(reason("egress_not_enforced", None)),
         EgressControl::None => out.push(reason("egress_uncontrolled", None)),
         EgressControl::Enforced => {}
+    }
+    // T11 §4.11, F02: without enforced egress a tool process can reach
+    // LISA's web server on the loopback, which the pinned LISA treats as
+    // its owner (it could approve its own Warden questions).
+    if LISA_TRUSTS_LOOPBACK && egress != EgressControl::Enforced {
+        out.push(reason("lisa_web_loopback_trusted", None));
     }
     match boundary {
         MachineBoundary::None => out.push(reason("no_machine_boundary", None)),
