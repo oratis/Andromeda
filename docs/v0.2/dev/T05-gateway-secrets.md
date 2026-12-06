@@ -165,6 +165,9 @@ $ANDROMEDA_HOME/kernel/secrets/          0700 andromeda
 
 **给 T08 的扫描接口**：`SecretStore::scan(&self, haystack: &[u8]) -> Vec<SecretName>`，对每个长度 ≥ 8 的值做逐字子串查找（`memchr::memmem`），
 另查其标准 base64 与小写十六进制编码。T08 拿到的只是命中的名称，永远拿不到值。
+现状（T05-3，[`store.rs`](../../../crates/andromeda-gateway/src/secrets/store.rs)）：`SecretStore::scan` 按上面实现，另查大写十六进制；base64 在值可能落在更长编码里的
+三种字节偏移上各查一次（`base64("user:" + key)`、`base64("Bearer " + key)` 都能找到），去掉混入前后字节的字符；值少于 8 字节的不查。比较用的编码放在会清零的缓冲区里，
+扫描时不持有存储的读锁（先复制值的句柄），长时间扫描不挡密钥轮换。
 
 #### 4.2.2 后端抽象
 
@@ -182,7 +185,7 @@ pub trait SecretBackend: Send + Sync {
 | 后端 | 用于 | 行为 |
 |---|---|---|
 | `file` | Linux、FreeBSD、macOS guest 的回退 | §4.2.1 |
-| `host` | macOS guest（[T14](./T14-macos-app.md)） | 只在内存；值由宿主应用在 guest 启动、key 变更时经宿主通道以 `host` 主体 `PUT /v2/secrets/{name}` 注入，从不写 guest 磁盘。guest 内 operator 的写入返回 403 `forbidden`，`details.reason = "host_managed"` |
+| `host` | macOS guest（[T14](./T14-macos-app.md)） | 只在内存；值由宿主应用在 guest 启动、key 变更时经宿主通道以 `host` 主体 `PUT /v2/secrets/{name}` 注入，从不写 guest 磁盘。guest 内 operator 的写入返回 403 `host_managed`（独立的错误码，00 §4.4、F01） |
 | `android_keystore` | Android（[T16](./T16-android.md)） | 值以 Keystore 持有的密钥加密后存应用私有目录；解密经应用的 JNI 桥。接口在 M4 由 T16 定稿 |
 
 后端由部署配置 `[secrets] backend` 选择（Ring 0，§5），对话无法更改。
@@ -223,7 +226,7 @@ pub trait SecretBackend: Send + Sync {
 | 新建 | 201 `{"secret":{…同上的单项…},"created":true}` |
 | 替换 | 200 `{"secret":{…},"created":false}` |
 | 名称不合 `SecretName`、值越界或含非法字节、未知字段 | 400 `bad_request`，`details.field` 指明字段；**错误信息不回显值** |
-| `host` 后端且调用方不是 host | 403 `forbidden`，`details.reason = "host_managed"` |
+| `host` 后端且调用方不是 host | 403 `host_managed`（独立的错误码，与 00 §4.4、F01、T10 一致；2026-12-06 用户授权的决定），在读正文之前判定 |
 | 其他后端上无写权限的主体（端点表本应先拦下） | 403 `forbidden`（`SecretError::NotPermitted`，不用 `host_managed`） |
 
 写入后内存立即替换，**下一个网关请求即用新值，LISA 不需要重启**（LISA 只持有网关令牌）。
@@ -231,6 +234,17 @@ pub trait SecretBackend: Send + Sync {
 
 `DELETE /v2/secrets/{name}` → 200 `{"deleted":"anthropic_api_key","providers_affected":["anthropic"]}`；不存在 → 404 `not_found`。
 已在途的请求不受影响（鉴权头已拼好）；之后引用它的请求得到 `secret_missing`。审计 `secret.deleted`：`{"name":…,"providers_affected":[…]}`。
+
+现状（T05-3，[`secrets/api.rs`](../../../crates/andromeda-gateway/src/secrets/api.rs)）：三个端点的逻辑不依赖 web 框架。`api::list` 只接收注册表（谁能调用由
+`andromedad` 的端点表决定：operator 与 host）；`api::put`、`api::delete` 接收调用方主体、原始请求（名称、正文字节）与一个审计回调，返回状态码与正文（`wire` 里的 DTO），
+或 00 §4.4 形状的 `ApiError`。`andromedad`（T04）按端点表的三行（`HUMAN`、`BodyLimit::Secret`）把它们接到路由上；本库不记录正文。
+- **先审计**（T05-3 评审后）：审计记录（上面的 `secret.set`、`secret.deleted`）在改动**之前**写：`SecretStore::put_audited`、`delete_audited` 在写锁下先调用回调，
+  回调失败就什么都不改（T04 §4.12“宁可不可用，不可无审计”，T03 §4.10 的顺序）。回调写成功之后存储写失败，最多留下一条多余的审计记录，永远不会有没记录的改动。
+  `andromedad` 的回调把记录交给 T03 的审计写入器并等它落盘；写不进去时返回 503 `storage_unavailable`，原样返回给客户端。删除一个不存在的名称不写审计。
+- **先判权限**：`host` 后端上非 host 调用方 403 `host_managed`，其他无写权限的主体 403 `forbidden`；都在解析正文之前，所以格式错的请求同样得到 403，值也不会被解析。
+- 正文解析错误只给字段名（`details.field` 为 `name`、`value`、`source` 或 `body`），从不回显收到的内容——包括把密钥误放进 `source` 或未知字段名时；`source`、`value` 缺失也按字段报 400。
+- 状态卷写失败（`SecretError::Io`，如磁盘满、只读）为 503 `storage_unavailable`（00 §4.4）；其余存储错误 500 `internal_error`。错误里只有路径与原因，没有值。
+  `providers` 与 `providers_affected` 取调用方传入的当前代际注册表。
 
 ### 4.4 服务商注册表
 
@@ -509,6 +523,12 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 
 `_auto` 不匹配 `ProviderId` 的正则，不会与服务商 ID 冲突。路径必须是规范的 ASCII：含 `..`、`//`、`\`、`%2f`、`%2e`（不分大小写）或非 ASCII 即 400。
 其他任何路径 → 404 `not_found`（00 的通用错误形状）。只监听 `127.0.0.1:7780`（`ensure_loopback_bind`），只说 HTTP/1.1。
+
+**与出网代理共用监听口（T06 §4.9.3，计划，T05-7）**：同一个 `127.0.0.1:7780` 也是 T06 的受控出网代理。监听器先读请求行（上限 8 KiB，超出 400），
+调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 `EgressProxy::handle(连接, 已读字节)`；
+origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-gateway` 依赖 `andromeda-executor`，网关的服务入口接收一个注入的分派钩子
+（`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>); }`），由 `andromedad`（T04）用 T06 的两个函数实现；
+未注入时非 origin-form 一律 400。代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
 
 #### 4.6.2 网关令牌
 
@@ -990,7 +1010,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-4 | `providers.toml` schema、内置文件、合并与编译、`upstream_hosts`、价格表 | T05-1 | M1 | 3 人日 |
 | T05-5 | `routes.toml`、`lisa_model` 映射、`LisaModelEnv`、`model_routes` | T05-4 | M1 | 2.5 人日 |
 | T05-6 | 网关令牌：签发、吊销、哈希持久化、校验 | T05-2 | M1 | 1.5 人日 |
-| T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto` | T05-5、T05-6 | M1 | 4 人日 |
+| T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto`；按请求行把 `CONNECT`/绝对 URI 交给 T06 出网代理的分派钩子（§4.6.1） | T05-5、T05-6、T06-11 | M1 | 4 人日 |
 | T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
 | T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
 | T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重 | T05-9、T02-6、T03 账本 | M1 | 3 人日 |

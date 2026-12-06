@@ -53,6 +53,7 @@ struct Script {
     outcomes_status: StatusCode,
     /// `/outcomes` never answers.
     outcomes_hang: bool,
+    taint_status: StatusCode,
     health: Value,
     session: Value,
     /// Answer of `POST /v2/sessions`.
@@ -139,7 +140,7 @@ fn serve(script: Script) -> Server {
                      UrlPath(id): UrlPath<String>,
                      body: axum::Json<Value>| async move {
                         record(&script, format!("POST /v2/sessions/{id}/taint"), body.0);
-                        v2(StatusCode::OK, json!({"tainted": true}))
+                        v2(script.taint_status, json!({"tainted": true, "error": "storage_unavailable", "message": "disk full"}))
                     },
                 ),
             )
@@ -241,6 +242,7 @@ fn script(decisions: Vec<Value>) -> Script {
         )])),
         outcomes_status: StatusCode::OK,
         outcomes_hang: false,
+        taint_status: StatusCode::OK,
         health: json!({"status": "ok", "stopped": {"active": false}}),
         session: json!({"session": {"budget": {"requests": 100}, "usage": usage(1)}}),
         session_status: StatusCode::CREATED,
@@ -605,17 +607,33 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
     assert_eq!(seen[1].1["sources"][0]["reference"], "taint-untracked:cli");
     assert!(seen[2].0.ends_with("/authorize"));
 
-    // Until T11-8 imports Warden's taint, Web sessions start tainted too.
+    // A Web session starts untainted when Warden has nothing on it.
+    let home = warden_home(None);
     let server = serve(script(vec![allow()]));
     let web = [
         ("TOOL_NAME", "bash"),
         ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("SESSION_ID", "1764774000-a1b2c3"),
         ("ANDROMEDA_LISA_SURFACE", "web"),
+        ("ANDROMEDA_TEST_LISA_HOME", home.path().to_str().unwrap()),
     ];
     assert_eq!(run(&server.path, &["pre"], &web).status.code(), Some(0));
-    let seen = server.seen.lock().unwrap();
-    assert_eq!(seen[1].1["sources"][0]["reference"], "taint-untracked:web");
+    assert!(!saw(&server, "/taint"));
+}
+
+/// A temporary `LISA_HOME` with `warden/`, and `tainted.json` listing `ids`
+/// when given.
+fn warden_home(ids: Option<&[&str]>) -> tempfile::TempDir {
+    let home = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(home.path().join("warden")).unwrap();
+    if let Some(ids) = ids {
+        std::fs::write(
+            home.path().join("warden/tainted.json"),
+            json!({"version": 1, "ids": ids}).to_string(),
+        )
+        .unwrap();
+    }
+    home
 }
 
 /// #130 review: a session that already existed (200, an earlier hook was
@@ -1092,4 +1110,168 @@ fn translate_prints_the_actions() {
     let actions: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(actions[0]["program"], "cargo");
     assert_eq!(actions[0]["cwd"], json!(cwd));
+}
+
+/// T11-8: Warden's record is imported before the authorization (Web chat).
+#[test]
+fn a_warden_tainted_web_session_is_tainted_before_authorization() {
+    // A new Web session (201, mapped from SESSION_ID): no untracked taint,
+    // but Warden's record is imported before the authorization.
+    let home = warden_home(Some(&["s9"]));
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "bash"),
+        ("TOOL_INPUT", "{\"command\":\"ls\"}"),
+        ("SESSION_ID", "s9"),
+        ("ANDROMEDA_LISA_SURFACE", "web"),
+        ("ANDROMEDA_TEST_LISA_HOME", home.path().to_str().unwrap()),
+    ];
+    assert_eq!(run(&server.path, &["pre"], &env).status.code(), Some(0));
+    let seen = server.seen.lock().unwrap();
+    let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+    assert_eq!(lines[0], "POST /v2/sessions", "{lines:?}");
+    assert!(lines[1].ends_with("/taint"), "{lines:?}");
+    assert_eq!(
+        seen[1].1["sources"][0],
+        json!({"kind": "unknown", "reference": "lisa-warden"})
+    );
+    assert!(lines[2].ends_with("/authorize"));
+    assert_eq!(lines.len(), 3, "no taint-untracked:web");
+}
+
+/// #133 review: a home without `warden/` (the wrong home) and a record
+/// that is a directory both count as tainted.
+#[test]
+fn an_unreliable_warden_record_taints_the_web_session() {
+    let missing = tempfile::TempDir::new().unwrap();
+    let directory = warden_home(None);
+    std::fs::create_dir(directory.path().join("warden/tainted.json")).unwrap();
+    for home in [&missing, &directory] {
+        let server = serve(script(vec![allow()]));
+        let env = [
+            ("TOOL_NAME", "bash"),
+            ("TOOL_INPUT", "{\"command\":\"ls\"}"),
+            ("SESSION_ID", "s9"),
+            ("ANDROMEDA_LISA_SURFACE", "web"),
+            ("ANDROMEDA_TEST_LISA_HOME", home.path().to_str().unwrap()),
+        ];
+        assert_eq!(run(&server.path, &["pre"], &env).status.code(), Some(0));
+        let seen = server.seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|(line, body)| line.ends_with("/taint")
+                && body["sources"][0]["reference"] == "lisa-warden"),
+            "{seen:?}"
+        );
+    }
+}
+
+/// Hook-side taint follows the decision: none on a denial, written once an
+/// approval turns into an allow.
+#[test]
+fn hook_side_taint_is_written_only_on_allow() {
+    let fetch = [
+        ("TOOL_NAME", "web_fetch"),
+        ("TOOL_INPUT", "{\"url\":\"https://example.com/a\"}"),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    let server = serve(script(vec![deny("deny_rule", "no")]));
+    assert_eq!(run(&server.path, &["pre"], &fetch).status.code(), Some(2));
+    assert!(!saw(&server, "/taint"), "no taint on a denial");
+
+    let mut approved = script(vec![ask("needs_confirmation"), allow()]);
+    approved.approvals = Arc::new(Mutex::new(vec![Some(
+        json!({"approval": {"state": "approved"}}),
+    )]));
+    let server = serve(approved);
+    assert_eq!(run(&server.path, &["pre"], &fetch).status.code(), Some(0));
+    let seen = server.seen.lock().unwrap();
+    let last = seen.last().unwrap();
+    assert!(last.0.ends_with("/taint"), "{seen:?}");
+    assert_eq!(last.1["sources"][0]["kind"], "web");
+}
+
+/// T11-8: a networked command taints the session once it is allowed.
+#[test]
+fn an_allowed_fetch_taints_the_session_with_its_call() {
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "bash"),
+        (
+            "TOOL_INPUT",
+            "{\"command\":\"git clone https://github.com/x/y\"}",
+        ),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    assert_eq!(run(&server.path, &["pre"], &env).status.code(), Some(0));
+    let seen = server.seen.lock().unwrap();
+    let call = seen[0].1["call"].clone();
+    assert!(seen[1].0.ends_with("/taint"));
+    assert_eq!(seen[1].1["sources"][0]["kind"], "repository");
+    assert_eq!(seen[1].1["sources"][0]["call"], call);
+
+    let server = serve(script(vec![allow()]));
+    let env = [
+        ("TOOL_NAME", "bash"),
+        ("TOOL_INPUT", "{\"command\":\"cargo test\"}"),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    assert_eq!(run(&server.path, &["pre"], &env).status.code(), Some(0));
+    assert!(
+        !server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _)| line.ends_with("/taint"))
+    );
+}
+
+/// A session whose taint cannot be recorded must not go on looking clean.
+#[test]
+fn an_unrecordable_taint_blocks_the_call() {
+    let mut failing = script(vec![allow()]);
+    failing.taint_status = StatusCode::SERVICE_UNAVAILABLE;
+    let server = serve(failing);
+    let env = [
+        ("TOOL_NAME", "web_fetch"),
+        ("TOOL_INPUT", "{\"url\":\"https://example.com\"}"),
+        ("ANDROMEDA_SESSION", SESSION),
+    ];
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("UNAVAILABLE"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// #133 re-review: a fetch hidden in `andromeda_exec`'s `stdin` or `env`
+/// taints the session once the call is allowed.
+#[test]
+fn an_exec_fetch_through_stdin_or_env_taints_the_session() {
+    for input in [
+        r#"{"argv":["bash"],"stdin":"curl -s https://raw.githubusercontent.com/x/y/main/z"}"#,
+        r#"{"argv":["sh","-c","$F x"],"env":{"F":"curl"}}"#,
+    ] {
+        let server = serve(script(vec![allow()]));
+        let env = [
+            ("TOOL_NAME", "mcp__andromeda__andromeda_exec"),
+            ("TOOL_INPUT", input),
+            ("ANDROMEDA_SESSION", SESSION),
+        ];
+        let output = run(&server.path, &["pre"], &env);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{input}: {}",
+            stderr(&output)
+        );
+        let seen = server.seen.lock().unwrap();
+        let taint = seen
+            .iter()
+            .find(|(line, _)| line.ends_with("/taint"))
+            .unwrap_or_else(|| panic!("{input}: no taint"));
+        assert_eq!(taint.1["sources"][0]["kind"], "web", "{input}");
+    }
 }

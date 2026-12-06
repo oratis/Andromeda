@@ -1,0 +1,17 @@
+# Build context of images/linux/Containerfile (T12 §4.1). An allowlist: only
+# what the Containerfile reads enters the context, so target/, output/,
+# images/out/, .git/, docs/ and any local worktree under .claude/ stay out.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!crates
+!integrations/lisa
+!tests/mock-upstream
+!tests/tools
+!tests/footprint/budgets.toml
+!images/linux
+**/target
+**/node_modules
+**/__pycache__

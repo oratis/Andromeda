@@ -14,6 +14,8 @@ serde.workspace = true
 serde_json.workspace = true
 # LisaModelEnv digest (T05 §4.5.4); already a workspace dependency.
 sha2.workspace = true
+# Substring search for SecretStore::scan (T05 §4.2.1); already locked.
+memchr = "2.8.3"
 # Constant-time comparison of gateway token digests (T05 §4.6.2); already locked.
 subtle = "2.6.1"
 thiserror.workspace = true
