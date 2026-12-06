@@ -5,6 +5,10 @@
 //!
 //! Lines are read one at a time (the chain check and the fold each read
 //! the file once), so no log is ever held in memory whole.
+//!
+//! `kernel/sessions/links/<sha256(client_ref)>.json` holds, for a Web
+//! conversation whose session closed, the taint the next session under the
+//! same `client_ref` inherits (T03 §4.8).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::audit::previous_line_hash;
-use andromeda_core::{Paths, Principal, SessionId};
+use andromeda_core::{Paths, Principal, SessionId, TaintState};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +29,26 @@ use crate::writer::{Append, LogId};
 const EVENTS: &str = "events.jsonl";
 const CORRUPT: &str = "events.corrupt.jsonl";
 const CHECKPOINT: &str = "checkpoint.json";
+const LINKS: &str = "links";
+
+/// The link of a Web conversation's `client_ref` to the session that last
+/// closed under it, for whatever reason (T03 §4.8). `taint` is everything
+/// the conversation was tainted by so far; it only grows, and the next
+/// session under the same reference starts with it. Written before that
+/// session's `closed` record, so a close never frees the reference without
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefLink {
+    pub v: u32,
+    pub client_ref: String,
+    /// The session that closed last under this reference.
+    pub predecessor: SessionId,
+    pub closed_at: DateTime<Utc>,
+    pub taint: TaintState,
+    /// The session that continued it, once there is one.
+    pub successor: Option<SessionId>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionStoreError {
@@ -289,14 +313,20 @@ fn fold_log(
 pub struct SessionDirs {
     open: PathBuf,
     closed: PathBuf,
+    links: PathBuf,
 }
 
 impl SessionDirs {
     #[must_use]
     pub fn new(paths: &Paths) -> Self {
+        let open = paths.open_sessions();
+        let links = open
+            .parent()
+            .map_or_else(|| open.join(LINKS), |p| p.join(LINKS));
         Self {
-            open: paths.open_sessions(),
+            open,
             closed: paths.closed_sessions(),
+            links,
         }
     }
 
@@ -521,6 +551,80 @@ impl SessionDirs {
         let dir = self.closed_dir(id);
         fs::remove_dir_all(&dir).map_err(io(&dir))?;
         sync_dir(&self.closed)
+    }
+
+    fn link_path(&self, client_ref: &str) -> PathBuf {
+        use sha2::{Digest as _, Sha256};
+        self.links.join(format!(
+            "{}.json",
+            andromeda_core::encoding::hex::encode(&Sha256::digest(client_ref))
+        ))
+    }
+
+    /// The link of `client_ref`, if one was written (T03 §4.8).
+    ///
+    /// # Errors
+    /// I/O errors, and a link that does not parse or names another
+    /// reference (as `InvalidData`): the caller fails closed.
+    pub fn read_link(&self, client_ref: &str) -> Result<Option<RefLink>, SessionStoreError> {
+        let path = self.link_path(client_ref);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(&path)(e)),
+        };
+        let invalid = |reason: String| SessionStoreError::Io {
+            path: path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, reason),
+        };
+        let link: RefLink = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+        if link.v != 1 || link.client_ref != client_ref {
+            return Err(invalid("the link names another reference".into()));
+        }
+        Ok(Some(link))
+    }
+
+    /// Replace the link of `link.client_ref`: written to a temporary file,
+    /// synced, renamed, and the directory synced.
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn write_link(&self, link: &RefLink) -> Result<(), SessionStoreError> {
+        if !exists(&self.links)? {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&self.links) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io(&self.links)(e)),
+            }
+            if let Some(parent) = self.links.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        let path = self.link_path(&link.client_ref);
+        let bytes = serde_json::to_vec(link).map_err(|e| SessionStoreError::Io {
+            path: path.clone(),
+            source: std::io::Error::other(e),
+        })?;
+        let tmp = self
+            .links
+            .join(format!(".link.{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&tmp).and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+        if let Err(source) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(SessionStoreError::Io { path: tmp, source });
+        }
+        fs::rename(&tmp, &path).map_err(io(&path))?;
+        sync_dir(&self.links)
     }
 
     /// A closed session marked corrupt: its directory holds only the

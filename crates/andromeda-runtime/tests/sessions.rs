@@ -50,6 +50,8 @@ fn opened(session: &str, parent: Option<&str>, audit_seq: u64) -> SessionRec {
         client_ref: Some("lisa-1".into()),
         rules_digest: "b".repeat(64),
         inherited_taint: vec![],
+        inherited_dropped: 0,
+        predecessor: None,
         envelope: serde_json::from_value(envelope(session, 1)).unwrap(),
         audit_seq,
     }))
@@ -106,6 +108,7 @@ fn tainted(audit_seq: u64) -> SessionRec {
             .unwrap(),
         ],
         via_child: None,
+        via_predecessor: None,
         dropped_total: 0,
         audit_seq,
     })
@@ -913,6 +916,7 @@ fn taint_is_never_removed() {
             .unwrap(),
         ],
         via_child: Some(CHILD.parse().unwrap()),
+        via_predecessor: None,
         dropped_total: 0,
         audit_seq: 6,
     });
