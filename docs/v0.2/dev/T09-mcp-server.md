@@ -435,7 +435,7 @@ T10-10 评审后：交换中途断开（连接关闭、应答不完整、流中�
 
 另读取（只用来脱敏，T09-2 评审后补记）：四个网关令牌变量（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`LISA_API_KEY`）与 `LISA_WEB_TOKEN`（T11 §4.2.3）。
 
-**分工（T10-10 评审后定案）**：`andromeda-mcp`（T09）是只依赖 `serde_json` 的库：协议、`ControlApi` 接口、结果格式、错误映射与各工具；
+**分工（T10-10 评审后定案）**：`andromeda-mcp`（T09）是不含传输、HTTP 与异步运行时的库（依赖 `serde_json`、`andromeda-core`、`sha2`）：协议、`ControlApi` 接口、结果格式、错误映射与各工具；
 T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp serve`（T10-10，`crates/andromeda-cli/src/mcp.rs`）：
 
 - `ControlApi` 适配器：在 T10 的 UDS 客户端上实现。只有 `ClientError::is_unreachable()`（什么都没发出去）映射成 `andromedad_unreachable`；
