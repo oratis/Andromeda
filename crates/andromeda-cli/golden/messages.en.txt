@@ -1,0 +1,74 @@
+[PrincipalUnknown] andromedad does not recognize the current identity: uid=1000(ada) is not root and not in the andromeda-operators group. Ask an administrator to run `usermod -aG andromeda-operators ada` and log in again, or run this command with sudo.
+[PrincipalUnknown] andromedad does not recognize the current identity: uid=70001 is not root and not in the andromeda-operators group. This uid has no entry in /etc/passwd (a directory account?): ask an administrator to add it to the andromeda-operators group, then log in again; or run this command with sudo.
+[PrincipalUnknown] andromedad does not recognize the current identity: uid=1000(ada). The account is in the andromeda-operators group, but this login session started before it was added: log in again (or start a new session with `newgrp andromeda-operators`), or run this command with sudo.
+[PrincipalUnknown] andromedad does not recognize the current identity: uid=1000(ada), although this process is in the andromeda-operators group. andromedad caches group memberships for 60 seconds: retry in a minute. If it persists, andromedad resolves accounts from another database than this machine's files; ask an administrator.
+[NeedsOperatorTool] This command needs an operator. The current process is identified as tool (uid=1000(ada)) — the agent's working identity, which by design cannot approve, enter keys, roll back or stop the system. Run it as an operator in a separate terminal, an SSH session or a container exec.
+[NeedsOperatorHarness] This command needs an operator. The current process is identified as harness (an unknown uid). LISA and its child processes may propose changes and read their own sessions' records, but cannot decide.
+[OperatorNotAllowed] Operators cannot call this endpoint: it belongs to another principal (the harness, or the host app).
+[Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app. Evidence: pty /dev/pts/3 belongs to uid 1000.
+[Refused] andromedad refused this request (reason: quota).
+[Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app.
+[NeedsOperatorOther] This command is not available to the host_app principal (uid=1000(ada)). Run it as an operator.
+[Ring0Immutable] This change touches the trust kernel itself and cannot go through the change pipeline; it is only updated with a release.
+[Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z, triggered by operator). Resume it with `andromeda resume`.
+[Stopped] The system is in emergency stop. Resume it with `andromeda resume`.
+[Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z). Resume it with `andromeda resume`.
+[Stopped] The system is in emergency stop (triggered by host). Resume it with `andromeda resume`.
+[DaemonSaid] andromedad said: the call is gone
+[WhoamiLine] operator (uid 0, listener unix)
+[WhoamiLine] tool
+[WhoamiLine] harness (uid 951)
+[WhoamiLine] viewer (listener viewer)
+[VersionCli] andromeda 9.9.9 (commit abc1234, aarch64-apple-darwin)
+[VersionDaemon] andromedad 9.9.9
+[VersionDaemonUnreachable] andromedad: not reachable
+[VersionDaemonMismatch] andromedad: answers with control API version (none), this CLI speaks version 2; install matching versions
+[VersionDaemonMismatch] andromedad: answers with control API version 1, this CLI speaks version 2; install matching versions
+[VersionDaemonRefused] andromedad: reachable, but refused to tell its version (HTTP 403)
+[VersionDaemonFailed] andromedad: reachable, but its answer did not carry a version
+[HttpFailed] andromedad refused POST /v2/exec: HTTP 418 teapot.
+[HttpFailed] andromedad refused GET /v2/usage: HTTP 502.
+[SocketMissing] cannot find the control interface /tmp/t/andromedad.sock: andromedad is not running, or ANDROMEDA_SOCKET points at the wrong place. Run `andromeda doctor` first; if the daemon will not start, use `sudo andromeda rescue`
+[NotListening] the socket file /tmp/t/andromedad.sock exists but nothing is listening: andromedad has exited. Check the andromedad log, or run `sudo andromeda rescue`
+[ConnectFailed] cannot connect to andromedad at /tmp/t/andromedad.sock: Permission denied (os error 13)
+[ClosedWithoutAnswer] andromedad at /tmp/t/andromedad.sock closed the connection without answering; it may have restarted. Retry, or run `andromeda doctor`
+[StreamInterrupted] the stream from andromedad at /tmp/t/andromedad.sock was interrupted (connection reset); the outcome of the operation is unknown, check the audit log
+[ApiVersionMismatch] the CLI and andromedad do not match: this CLI (<version>) speaks control API v2, but /tmp/t/andromedad.sock answered with API version 1. Install matching versions of andromeda and andromedad
+[ApiVersionMismatch] the CLI and andromedad do not match: this CLI (<version>) speaks control API v2, but /tmp/t/andromedad.sock answered with API version (none). Install matching versions of andromeda and andromedad
+[UnreadableResponse] andromedad answered with something that is not JSON
+[InvalidRequest] the path must start with /v2/
+[TimedOut] timed out trying to connect to andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not connect to andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[TimedOut] timed out trying to configure the connection to andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not configure the connection to andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[TimedOut] timed out trying to send the request to andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not send the request to andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[TimedOut] timed out trying to read the response from andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not read the response from andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[TimedOut] timed out trying to receive the whole response from andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not receive the whole response from andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[TimedOut] timed out trying to resolve andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not resolve andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[TimedOut] timed out trying to tunnel to andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
+[TransportFailed] could not tunnel to andromedad at /tmp/t/andromedad.sock: Broken pipe (os error 32)
+[Code bad_request] andromedad rejected the request as malformed.
+[Code exec_not_authorized] This execution has no allowing decision: authorize the call first.
+[Code host_managed] On this platform the host app manages the keys: add or remove them there, not in the guest.
+[Code not_found] No such object: check the id.
+[Code already_exists] It already exists.
+[Code revision_conflict] It changed meanwhile (or is no longer pending): fetch it again and retry.
+[Code generation_conflict] The system moved to another generation meanwhile: review the current generation and propose again.
+[Code approval_digest_mismatch] The item changed or was replaced since you looked at it: open it again and confirm what it says now.
+[Code invalid_task] The task is not valid.
+[Code invalid_change] The change did not pass validation.
+[Code approval_required] This needs an approval first: find it with `andromeda approvals list`, decide it, then retry.
+[Code secret_missing] The key it needs is not stored: add it with `andromeda keys add <provider>`.
+[Code provider_unknown] No such provider is registered.
+[Code posture_violation] The current isolation posture does not allow this: see `andromeda doctor`.
+[Code action_mismatch] What would run differs from what was authorized, so it was not run.
+[Code authorization_stale] The authorization is too old to execute: authorize the call again.
+[Code budget_exhausted] The budget is exhausted: see `andromeda usage`.
+[Code limit_exceeded] A count limit was reached (sessions, pending items and the like): finish or close some first.
+[Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
+[Code storage_unavailable] The state volume cannot be written (a full disk?), so nothing that must be audited can run: free space, then see `andromeda doctor`.
+[Code internal_error] andromedad failed internally: see its log, or run `andromeda doctor`.
