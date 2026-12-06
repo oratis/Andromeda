@@ -17,12 +17,13 @@ use rustix::process::{DumpableBehavior, umask};
 use rustix::thread::{CapabilitySet, Gid, Uid};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
 use super::codec::{read_frame, write_frame};
-use super::config::SpawnerConfig;
+use super::config::{EgressFilterMode, SpawnerConfig};
 use super::process::{self, ProcControl, Sink};
 use crate::profile::{PathContext, ProfileSet};
 use crate::proto::Direction;
@@ -33,6 +34,9 @@ use crate::proto::{
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
+
+/// How often the egress filter is confirmed while it is claimed.
+pub const EGRESS_RECHECK: Duration = Duration::from_secs(60);
 
 /// H12: live processes.
 pub const MAX_LIVE_SPAWNS: usize = 256;
@@ -48,7 +52,14 @@ pub struct HelperState {
     pub(super) profiles: ProfileSet,
     pub(super) private_dir: PathBuf,
     pub(super) launcher: PathBuf,
-    pub(super) capabilities: HelperCapabilities,
+    /// The report before the selftest: what startup found.
+    base_capabilities: HelperCapabilities,
+    /// The report with the latest selftest applied.
+    capabilities: Mutex<HelperCapabilities>,
+    /// Pushed to every control connection as `capabilities_changed`.
+    changes: broadcast::Sender<HelperCapabilities>,
+    /// One selftest at a time.
+    selftest: tokio::sync::Mutex<()>,
     pub(super) cgroups: Option<super::cgroup::Cgroups>,
     info: HelperInfo,
     registry: Mutex<Registry>,
@@ -98,6 +109,40 @@ impl HelperState {
             });
         }
         Ok(())
+    }
+
+    /// The current capability report (T06 §4.3.3).
+    pub(super) fn capabilities(&self) -> HelperCapabilities {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Rerun the selfcheck (§4.5.4) against the startup report, keep the
+    /// result and push it to the control connections if it changed. A
+    /// selfcheck that was not admitted (frozen account, spawn limit) keeps
+    /// the last report: nothing was learned (#157 review).
+    pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
+        let _one = self.selftest.lock().await;
+        let previous = self.capabilities().selftest;
+        let Some(next) = super::selftest::run(self, &self.base_capabilities, &previous).await
+        else {
+            return self.capabilities();
+        };
+        let changed = {
+            let mut current = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = *current != next;
+            current.clone_from(&next);
+            changed
+        };
+        if changed {
+            let _ = self.changes.send(next.clone());
+        }
+        next
     }
 
     /// Run H2–H12 and reserve the spawn id. On success the entry exists
@@ -360,8 +405,26 @@ pub fn main(config_path: &Path) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        notify_ready();
         let state = Arc::new(state);
+        // Step 6: the selfcheck needs the spawn path and so the runtime. It
+        // runs before the first connection is accepted, under the narrowed
+        // capability sets every later spawn inherits.
+        state.refresh_capabilities().await;
+        notify_ready();
+        // Without CAP_NET_ADMIN the table cannot be listed again; the
+        // selfcheck's `egress` check confirms it by its effect, every minute
+        // while the filter is claimed (T06 §4.9.4).
+        if state.base_capabilities.egress_filter.installed {
+            let watched = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(EGRESS_RECHECK);
+                every.tick().await;
+                loop {
+                    every.tick().await;
+                    watched.refresh_capabilities().await;
+                }
+            });
+        }
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -594,18 +657,29 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         }
     };
 
-    // Step 7: narrow the capability sets.
+    // Step 5 (egress filter), while CAP_NET_ADMIN is still held.
     let initial = caps::current().map_err(|err| format!("capget: {err}"))?;
+    let egress = install_egress_filter(&config, &accounts, initial.effective);
+
+    // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
     // Step 8: the socket, then drop CAP_CHOWN.
     let listener = listen(&config.socket, &private_dir, &accounts)?;
     let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
 
-    // Step 6: the capability report (selfcheck arrives with T06-9).
+    // The capability report before the selfcheck (step 6, which runs once
+    // the runtime is up).
     let mut capabilities = report(&accounts, initial.permitted, resident);
     if let Some(cgroups) = &cgroups {
         capabilities.cgroup = cgroups.report();
+    }
+    if let Some(verified_at) = egress {
+        capabilities.egress_filter = EgressFilterReport {
+            installed: true,
+            mechanism: Some("nftables".to_owned()),
+            verified_at: Some(verified_at),
+        };
     }
     let info = HelperInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -619,13 +693,37 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
             profiles,
             private_dir,
             launcher,
-            capabilities,
+            capabilities: Mutex::new(capabilities.clone()),
+            base_capabilities: capabilities,
+            changes: broadcast::channel(8).0,
+            selftest: tokio::sync::Mutex::new(()),
             cgroups,
             info,
             registry: Mutex::new(Registry::default()),
         },
         listener,
     ))
+}
+
+/// Step 5: load and verify the egress filter when configured and
+/// `CAP_NET_ADMIN` is held (T06 §4.9.4). Returns when it was verified.
+fn install_egress_filter(
+    config: &SpawnerConfig,
+    accounts: &Accounts,
+    effective: CapabilitySet,
+) -> Option<DateTime<Utc>> {
+    match config.egress_filter {
+        EgressFilterMode::Off => None,
+        EgressFilterMode::Auto if !effective.contains(CapabilitySet::NET_ADMIN) => None,
+        EgressFilterMode::Auto => match super::pf::install(accounts.harness.uid, accounts.tool.uid)
+        {
+            Ok(verified_at) => Some(verified_at),
+            Err(reason) => {
+                eprintln!("andromeda-sandbox spawner: egress filter not installed: {reason}");
+                None
+            }
+        },
+    }
 }
 
 fn prepare_private_dir(dir: &Path) -> Result<(), String> {
@@ -732,7 +830,7 @@ fn report(
         .unwrap_or(0);
     let not_run = SelftestResult {
         ok: false,
-        failed: vec!["not_run".to_owned()],
+        failed: vec![crate::launcher::selfcheck::NOT_RUN.to_owned()],
     };
     let abi = crate::launcher::landlock::probe_abi();
     HelperCapabilities {
@@ -861,6 +959,8 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         Ok(cred) if cred.uid() == state.accounts.kernel.uid => {}
         _ => return,
     }
+    // Subscribe before `hello_ok` carries the report, so no change is lost.
+    let changes = state.changes.subscribe();
     let (mut reader, mut writer) = stream.into_split();
     // Small on purpose: every frame is up to 64 KiB, and the helper serves
     // up to 256 processes within the budget of T06 §4.16.
@@ -892,7 +992,7 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         }
         Ok(Received::Message(ClientMessage::Hello(hello))) => {
             let capabilities =
-                (hello.role == Role::Control).then(|| Box::new(state.capabilities.clone()));
+                (hello.role == Role::Control).then(|| Box::new(state.capabilities()));
             let ok = HelperMessage::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
                 helper: state.info.clone(),
@@ -919,7 +1019,12 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         }
     };
     match role {
-        Some(Role::Control) => control_loop(&state, &mut reader, &out).await,
+        Some(Role::Control) => {
+            let push = tokio::spawn(push_changes(changes, out.clone()));
+            control_loop(&state, &mut reader, &out).await;
+            push.abort();
+            let _ = push.await;
+        }
         Some(Role::Process) => process_loop(&state, &mut reader, &out).await,
         None => {}
     }
@@ -927,7 +1032,32 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
     let _ = writer_task.await;
 }
 
-async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mpsc::Sender<Frame>) {
+/// Forward capability changes to one control connection.
+async fn push_changes(
+    mut changes: broadcast::Receiver<HelperCapabilities>,
+    out: mpsc::Sender<Frame>,
+) {
+    loop {
+        match changes.recv().await {
+            Ok(capabilities) => {
+                let update = CapabilitiesUpdate {
+                    capabilities: Box::new(capabilities),
+                };
+                if !reply(&out, HelperMessage::CapabilitiesChanged(update)).await {
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn control_loop(
+    state: &Arc<HelperState>,
+    reader: &mut OwnedReadHalf,
+    out: &mpsc::Sender<Frame>,
+) {
     loop {
         let answer = match receive(reader).await {
             Ok(Received::Message(message)) => match message {
@@ -935,9 +1065,14 @@ async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mps
                 ClientMessage::List {} => HelperMessage::ListOk(ListOk {
                     spawns: state.list(),
                 }),
-                ClientMessage::Capabilities(_) => {
+                ClientMessage::Capabilities(query) => {
+                    let capabilities = if query.refresh {
+                        state.refresh_capabilities().await
+                    } else {
+                        state.capabilities()
+                    };
                     HelperMessage::CapabilitiesOk(CapabilitiesUpdate {
-                        capabilities: Box::new(state.capabilities.clone()),
+                        capabilities: Box::new(capabilities),
                     })
                 }
                 ClientMessage::KillAll(request) => HelperMessage::KillAllOk(
@@ -1004,12 +1139,14 @@ async fn process_loop(
                 };
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
+                let basis = process::Basis::of(&state.capabilities());
                 tokio::spawn(process::supervise(
                     Arc::clone(state),
                     *request,
                     profile,
                     sink,
                     control_rx,
+                    basis,
                 ));
                 break (control, done);
             }

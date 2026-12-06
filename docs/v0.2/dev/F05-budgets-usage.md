@@ -52,7 +52,7 @@
 | 来源每日 | `[budget.origin_daily.<origin>]`，`<origin>` 取 `interactive`、`task`、`channel`、`heartbeat`、`subagent` | 同上 | 每日 | 网关；需要知道请求的来源（见下） |
 | 未归属每日 | `[budget.unattributed_daily]` | 同上 | 每日 | 网关，只对未归属请求 |
 | 会话 | `policy/40-templates.toml` 各模板的 `budget`（T02 §4.5 表 A） | 全部八个 | 不重置；会话结束即作废 | T02 判定；模型维度见下 |
-| 子代理 | 设计：父会话剩余量的一半与父模板取小（T02 §4.5）。现状：记账方式待 [Q14](./README.md#7-需要你决定的问题) 决定，父信封或待复制授权带有限预算时不签发子信封 | 全部 | 同会话 | T02 |
+| 子代理 | 父会话剩余量的一半与父模板取小（T02 §4.5）。**仓库所有者决定（2026-12-05）：(b)**（[Q14](./README.md#7-需要你决定的问题)）：签发子信封时从父会话与父授权原子划拨，子会话关闭时退回未用部分 | 全部 | 同会话 | T02、T03 |
 | 授权 | `grant_set.<名称>.budget` 或已签发 Grant 的 `budget` | 全部 | 随授权过期 | T02 |
 | 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros` | 每次运行 | 网关（T05 令牌预算） |
 

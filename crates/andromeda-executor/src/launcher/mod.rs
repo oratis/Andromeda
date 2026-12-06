@@ -7,6 +7,7 @@
 
 pub mod expand;
 pub mod resolve;
+pub mod selfcheck;
 pub mod spec;
 
 #[cfg(target_os = "linux")]

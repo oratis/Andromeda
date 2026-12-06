@@ -190,3 +190,60 @@ impl SandboxBackend for HelperBackend {
         self.client.subscribe()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::proto::{CapabilitiesUpdate, Direction, HelperMessage};
+    use crate::spawner::codec::{read_frame, write_frame};
+
+    /// The #146 review's note: a `capabilities_changed` the helper pushes
+    /// right after `hello_ok`, before the backend subscribes, must reach the
+    /// backend's cache instead of being dropped.
+    #[tokio::test]
+    async fn a_push_right_after_the_handshake_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("andromeda-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let text = include_str!("../../tests/golden/hello_ok.json");
+        let HelperMessage::HelloOk(hello) = HelperMessage::decode(text).unwrap() else {
+            panic!("golden is not hello_ok");
+        };
+        let mut changed = *hello.capabilities.clone().unwrap();
+        changed.seccomp.available = !changed.seccomp.available;
+        let pushed = changed.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_frame(&mut stream, Direction::ToHelper).await.unwrap();
+            let frames = [
+                HelperMessage::HelloOk(hello),
+                HelperMessage::CapabilitiesChanged(CapabilitiesUpdate {
+                    capabilities: Box::new(pushed),
+                }),
+            ];
+            for message in frames {
+                let frame = message.to_frame().unwrap();
+                write_frame(&mut stream, &frame, Direction::ToClient)
+                    .await
+                    .unwrap();
+            }
+            // Keep the connection open until the test is done.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let client = SpawnerClient::connect(&socket, "test").await.unwrap();
+        // The push is dispatched before anyone subscribes.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let backend = HelperBackend::new(client).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while backend.capabilities().as_ref() != Some(&changed) {
+            assert!(tokio::time::Instant::now() < deadline, "the push was lost");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
