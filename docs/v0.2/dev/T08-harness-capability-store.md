@@ -281,6 +281,27 @@ $ANDROMEDA_HOME/
 - **锁**：`generations/.lock` 是排他的 `flock`，写代际或指针时必须持有。对象写入不需要锁：临时文件名对每个写入者唯一，同一对象的并发写入各自改名到位、内容相同。
 - **根目录**：必须是调用者自己的目录，且组与其他用户没有任何权限位（0700）。
 
+**实现（T08-4）**：[`view/`](../../../crates/andromeda-harness/src/view/mod.rs)，测试在 [`tests/view.rs`](../../../crates/andromeda-harness/tests/view.rs)。
+
+- **物化**：`materialize` 先复制出厂层，再叠加该代际 Andromeda 域的覆盖：`put` 替换同路径的文件或目录，挡路的文件让位给目录，`whiteout` 删除。
+  - 完成后文件去掉写位，目录为 0555。
+  - 先写在临时名下，再改名为 `harness.d/<代际号>`。同一代际已有目录（可能正在使用）时取名 `<代际号>.1`、`.2`……，从不就地改写正在使用的目录。
+  - 出厂层里只能有文件与目录：符号链接可能把视图引到树外，直接拒绝。
+  - LISA 域不在这里物化，由应用（T08-8）对齐到 `$LISA_HOME`。
+- **切换**：`activate` 先建一个新的符号链接，再改名覆盖 `harness`，读者看到的不是旧树就是新树。
+  - 链接目标是相对的 `harness.d/<名字>`。
+  - `harness` 还是普通目录时（代际之前的布局），先把它移到 `harness.d/pre-generations` 留给操作员。
+- **`switch_to`**：物化、切换，然后只保留新的与切换前的两个视图（另保留 `pre-generations`）。
+- **`ensure_active`**：启动时调用。
+  - 持锁计算出厂层两个域的摘要，必要时写第 1 代（T08-3）。
+  - 链接已指向 `current` 且目录在，就保持不动；否则物化并切换。
+- **`harness_view`**：`GET /v2/harness` 的内容。11 个部件按 §4.11 的顺序给出。
+  - **Andromeda 域**：从生效的树里读，工具的 `summary` 取自 `tool.toml` 的 `description`。
+  - **LISA 域**：从当前代际的覆盖里读，另把出厂插件列为 Ring 0 的 `plugins/andromeda`。`mcp.json` 归在 tools 部件，`heartbeat.json` 归在 schedules 部件。
+  - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。
+  - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
+- **路由**：`GET /v2/harness` 已在 andromedad 的端点表里，处理函数与启动时调用 `ensure_active` 由 Track A 接线（`track-b-executor-interfaces.md` 的“T08-4”）。
+
 ### 4.5 变更的线上格式
 
 `POST /v2/changes`（harness、operator）：
