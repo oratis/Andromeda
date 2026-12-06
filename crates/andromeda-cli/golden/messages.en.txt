@@ -136,3 +136,11 @@
 [Ops::ResumeCancelled] Not resumed; the emergency stop stays on.
 [Ops::ResumeNeedsYes] resuming asks for a confirmation code on a terminal; without one, run `andromeda resume --yes`
 [Ops::Resumed] Emergency stop lifted: lisa and the services start again.
+[Ops::StopIncomplete] The emergency stop is in effect (since 2026-12-03 15:02 UTC, by operator), but not every step finished: kill_agents: 2 processes did not end. Check with `andromeda doctor`; `andromeda stop` can be run again.
+[Ops::StopIncomplete] The emergency stop is in effect, but not every step finished. Check with `andromeda doctor`; `andromeda stop` can be run again.
+[Ops::StopNotOn] The emergency stop is NOT in effect: the state volume cannot be written
+[Ops::StopNotOn] andromedad answered, but says the emergency stop is NOT in effect.
+[Ops::StillStopped] Still in emergency stop (since 2026-12-03 15:02 UTC, by operator): the state volume cannot be written.
+[Ops::StillStopped] Still in emergency stop.
+[Ops::ResumeIncomplete] The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s. Check with `andromeda services list`.
+[Ops::BadService] That is not a service name; see `andromeda services list`.

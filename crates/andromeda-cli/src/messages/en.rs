@@ -507,5 +507,56 @@ fn ops(message: &OpsMsg) -> String {
                                    without one, run `andromeda resume --yes`"
             .to_owned(),
         OpsMsg::Resumed => "Emergency stop lifted: lisa and the services start again.".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "The emergency stop is in effect{}, but not every step finished",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, ": {detail}");
+                }
+            } else {
+                let _ = write!(text, ": {}", failures.join("; "));
+            }
+            text.push_str(". Check with `andromeda doctor`; `andromeda stop` can be run again.");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("The emergency stop is NOT in effect: {detail}"),
+            None => "andromedad answered, but says the emergency stop is NOT in effect.".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!(
+                "Still in emergency stop{}",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if let Some(detail) = detail {
+                let _ = write!(text, ": {detail}");
+            }
+            text.push('.');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => format!(
+            "The emergency stop is lifted, but not every step finished: {detail}. Check with \
+             `andromeda services list`."
+        ),
+        OpsMsg::BadService => {
+            "That is not a service name; see `andromeda services list`.".to_owned()
+        }
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!(" (since {since}, by {by})"),
+        (Some(since), None) => format!(" (since {since})"),
+        (None, Some(by)) => format!(" (by {by})"),
+        (None, None) => String::new(),
     }
 }

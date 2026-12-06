@@ -303,6 +303,25 @@ pub(crate) enum OpsMsg {
     ResumeNeedsYes,
     /// The stop is lifted.
     Resumed,
+    /// The stop is on, but steps failed (#249's `failures`).
+    StopIncomplete {
+        since: Option<String>,
+        by: Option<String>,
+        failures: Vec<String>,
+        detail: Option<String>,
+    },
+    /// The daemon says the stop is not on.
+    StopNotOn { detail: Option<String> },
+    /// `resume` left the stop on.
+    StillStopped {
+        since: Option<String>,
+        by: Option<String>,
+        detail: Option<String>,
+    },
+    /// The stop is lifted, but not every step finished.
+    ResumeIncomplete { detail: String },
+    /// `services restart` with no name, `.` or `..`.
+    BadService,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -480,6 +499,11 @@ mod tests {
                 OpsMsg::ResumeCancelled => "Ops::ResumeCancelled",
                 OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
                 OpsMsg::Resumed => "Ops::Resumed",
+                OpsMsg::StopIncomplete { .. } => "Ops::StopIncomplete",
+                OpsMsg::StopNotOn { .. } => "Ops::StopNotOn",
+                OpsMsg::StillStopped { .. } => "Ops::StillStopped",
+                OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
+                OpsMsg::BadService => "Ops::BadService",
             },
         }
     }
@@ -526,7 +550,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 75] = [
+    const VARIANTS: [&str; 80] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -602,6 +626,11 @@ mod tests {
         "Ops::ResumeCancelled",
         "Ops::ResumeNeedsYes",
         "Ops::Resumed",
+        "Ops::StopIncomplete",
+        "Ops::StopNotOn",
+        "Ops::StillStopped",
+        "Ops::ResumeIncomplete",
+        "Ops::BadService",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -802,6 +831,36 @@ mod tests {
                 OpsMsg::ResumeCancelled,
                 OpsMsg::ResumeNeedsYes,
                 OpsMsg::Resumed,
+                OpsMsg::StopIncomplete {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    failures: vec!["kill_agents: 2 processes did not end".into()],
+                    detail: Some("the stop is on, but not every step finished".into()),
+                },
+                OpsMsg::StopIncomplete {
+                    since: None,
+                    by: None,
+                    failures: Vec::new(),
+                    detail: None,
+                },
+                OpsMsg::StopNotOn {
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StopNotOn { detail: None },
+                OpsMsg::StillStopped {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StillStopped {
+                    since: None,
+                    by: None,
+                    detail: None,
+                },
+                OpsMsg::ResumeIncomplete {
+                    detail: "the lisa service did not start within 30 s".into(),
+                },
+                OpsMsg::BadService,
             ]
             .into_iter()
             .map(Msg::Ops),

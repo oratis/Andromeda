@@ -431,5 +431,52 @@ fn ops(message: &OpsMsg) -> String {
             "恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`".to_owned()
         }
         OpsMsg::Resumed => "紧急停止已解除：lisa 与常驻服务重新启动。".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "紧急停止已生效{}，但有步骤没有完成",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, "：{detail}");
+                }
+            } else {
+                let _ = write!(text, "：{}", failures.join("；"));
+            }
+            text.push_str("。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("紧急停止没有生效：{detail}"),
+            None => "andromedad 已应答，但说紧急停止没有生效。".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!("仍处于紧急停止{}", stop_since(since.as_ref(), by.as_ref()));
+            if let Some(detail) = detail {
+                let _ = write!(text, "：{detail}");
+            }
+            text.push('。');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => {
+            format!(
+                "紧急停止已解除，但有步骤没有完成：{detail}。用 `andromeda services list` 检查。"
+            )
+        }
+        OpsMsg::BadService => "这不是服务名；参见 `andromeda services list`。".to_owned(),
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!("（自 {since} 起，由 {by} 发起）"),
+        (Some(since), None) => format!("（自 {since} 起）"),
+        (None, Some(by)) => format!("（由 {by} 发起）"),
+        (None, None) => String::new(),
     }
 }

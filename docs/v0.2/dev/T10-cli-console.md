@@ -489,6 +489,11 @@ $ andromeda stop --reason "可疑的外发请求"
   否则在终端上要求输入 4 位确认码：取自 `/dev/urandom`，字符表与 F04 §6.2.3 相同（拒绝采样，没有取模偏差），不区分大小写；提示之前用 `tcflush(TCIFLUSH)` 丢掉已经输入的内容，
   提前敲下的行（或终端应答的字节）不会被当作答案（对抗测试 `input_typed_ahead_is_discarded`，去掉冲刷后该测试失败）。输错或直接回车即取消，退出 1，不重试（§4.10）。
   `--yes` 跳过确认码（§4.4：它对批准无效，`resume` 不是批准）；没有终端又没有 `--yes` 时退出 6，与 `keys rm` 相同。
+- 应答按内容判断，不只看状态码（#259 评审后，对齐 #249 的 `details`）：
+  - `stop` 收到 200 但 `stopped` 不是 `true` 时退出 1（停止没有生效）；`resume` 收到 200 但 `stopped` 仍为 `true` 时退出 9。
+  - 503 时按 `details.stopped` 说明，与错误码无关：`stop` 已生效但有步骤失败时写出何时、由谁、哪些步骤（`details.failures`），退出 1；没有生效时说“没有生效”，退出 1；
+    `resume` 没有恢复（仍在停止）退出 9，已恢复但没做完退出 1，原因取应答的 `message`。`--json` 时把错误体（含 `details`）写到 stdout。
+  - `services restart` 的名字为空、`.` 或 `..` 时是用法错误，不发请求（百分号编码不处理点号）。`--yes` 的帮助写明它也跳过 `resume` 的确认码。
 - 尚未：`andromedad` 的路由还没有接上 `/v2/services`、`/v2/stop-all`、`/v2/resume`，对真守护进程今天得到 404（退出 7）；`/v2/health` 已接上，所以没有停止时 `resume` 照常回答。`session show|close` 属于 T10-13。
 
 #### 4.6.7 `exec`

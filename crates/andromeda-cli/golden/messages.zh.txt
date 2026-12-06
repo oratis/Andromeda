@@ -136,3 +136,11 @@
 [Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
 [Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
 [Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
+[Ops::StopIncomplete] 紧急停止已生效（自 2026-12-03 15:02 UTC 起，由 operator 发起），但有步骤没有完成：kill_agents: 2 processes did not end。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopIncomplete] 紧急停止已生效，但有步骤没有完成。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopNotOn] 紧急停止没有生效：the state volume cannot be written
+[Ops::StopNotOn] andromedad 已应答，但说紧急停止没有生效。
+[Ops::StillStopped] 仍处于紧急停止（自 2026-12-03 15:02 UTC 起，由 operator 发起）：the state volume cannot be written。
+[Ops::StillStopped] 仍处于紧急停止。
+[Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
+[Ops::BadService] 这不是服务名；参见 `andromeda services list`。
