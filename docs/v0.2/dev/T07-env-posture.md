@@ -424,6 +424,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。`report_digest` 不含 `collected_at`（§4.2），所以姿态摘要不变时周期性重新采集只更新内存里的报告，只要事实没变，`GET /v2/posture` 返回的报告与审计里的 `report_digest` 仍对得上。姿态摘要不变而报告里别的事实变了（例如多了一个 `Other` 类挂载、`notes` 多了一条）时，不写审计，内存里的报告就不再对应审计里的 `report_digest`：审计只证明“判定当时依据的是哪份报告”。
 
+实现（T07-9 的库部分）：[`evaluate.rs`](../../../crates/andromeda-env/src/evaluate.rs)。`Evaluator::evaluate(trigger, report, cfg, now)` 判定并比较摘要：相同时只换掉内存里的报告（姿态保留原来的 `determined_at`），返回 `Unchanged`，`startup` 例外；不同时返回 `Determined`：`record` 即上面 `posture.determined` 的 `data`（`PostureDetermined`，`deny_unknown_fields`；`changed` 是与上一份姿态不同的字段，按字母排序，不含 `determined_at`，启动时为全部字段；`boundary_signals` 只记信号的 `id`），`summary` 形如 `disposable · container · full · enforced`（线上的名字），`new_personal_mounts` 是新增的个人数据挂载，交给 T06 重建沙箱。`MountWatch::changed(fs)` 比较两次读到的 `/proc/self/mountinfo`（上限与采集相同），变了才返回真；读不了算一次变化，恢复可读时再算一次。`Trigger` 是上表的 `trigger`。守护进程一侧（T04 启动第 7 步：何时采集、写审计、原子替换姿态、通知 T03 与 T06、60 秒的挂载比对与 300 秒的复查）在 T04-4（#274）合并后接入；在那之前守护进程用 `pending_posture`（最严的姿态，带 `posture_pending`）。
+
 ### 4.9 `GET /v2/posture`
 
 允许全部主体（00 §4.3）；`report` 字段只对 `operator`、`host` 返回，其他主体省略。
@@ -459,6 +461,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 ```
 
 响应 DTO 有 golden 测试；`posture` 部分逐字节等于 T01 `Posture` 的序列化。示例数字只是示意。
+
+实现（T07-10 的库部分）：`evaluate::view(evaluated, principal)` 给出 `PostureView`（`deny_unknown_fields`）；`report` 只对 `operator`、`host` 给出，其他主体的响应里没有这个键。golden 为 [`tests/golden/posture_view.json`](../../../crates/andromeda-env/tests/golden/posture_view.json)（由测试报告的 golden 判定而来）。路由（`endpoints.rs` 里已登记为全部主体可读）的处理函数随第 7 步一起接入。
 
 ### 4.10 `andromeda doctor` 的姿态部分
 
