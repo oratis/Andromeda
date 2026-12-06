@@ -347,7 +347,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 
 现状（T11-6 评审后）：
 - 判定：应答反序列化为 T01 `Decision` 并调用 `validate_for(&request)`：缺字段、多字段、`audit_seq` 为 0、`call` 不是本次请求的、风险与动作的最高风险不符，都按 UNAVAILABLE 退出 2；只有通过校验的 `allow` 以 0 退出。
-- 污点：每次解析会话都确保初始污点，返回的 `session.taint.sources` 已含 `taint-untracked:<表面>` 时才跳过；在 T11-8 导入 Warden 污点之前，Web 会话同样以污点开始。
+- 污点：每次解析会话都确保初始污点，返回的 `session.taint.sources` 已含 `taint-untracked:<表面>` 时才跳过；T11-8 的 Warden 导入落地之后，只有 Web 会话以无污点开始。
 - 会话：设置了但为空的 `ANDROMEDA_SESSION` 是错误（不再落到 `SESSION_ID`）；`SESSION_ID` 只能含字母、数字与 `._-`（不含 `:`，`lisa:<id>` 不会与垫片的 `lisa:<id>:subagent` 等兜底引用相撞）。
 - 第 4a 步只读 `$LISA_HOME/sessions/<SESSION_ID>.jsonl` 的首行、至多 64 KiB，`LISA_HOME` 取自 `Paths`（00 §3），不取钩子环境；日志存在但首行不是 JSON（含非 UTF-8）时以 `session_log_unreadable` 拒绝 `bash`。
 - 等待批准：期间登记待撤销的事项；到期放弃时（2 秒内）、以及信号路径上（300 毫秒内）调用 `POST /v2/approvals/{id}/cancel`。信号路径的时限很短，因为进程退出之前若再被 SIGKILL，仍会被 LISA 记为放行。
@@ -547,6 +547,28 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 | 桌面级 Web 访问（T13 LD2） | 会话创建时带污点 | `channel`，reference `desktop-console` |
 
 Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`：`{"version":1,"categories":{},"tools":{},"targets":{},"trustedMcpServers":["andromeda"]}`（0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
+
+现状（T11-8，[`gate/taint.rs`](../../../crates/andromeda-cli/src/gate/taint.rs)）：Warden 导入只在 `ANDROMEDA_LISA_SURFACE=web` 时做；`tainted.json` 不存在视为无污点，
+读不出、不是 JSON、没有 `ids` 数组都按有污点处理。钩子侧污点按 `tool-map.toml` 的 `taint` 列，放行后立即上报并带上本次 `call`；`bash` 与 `andromeda_exec`
+的联网判定扫描命令里每个位置的词（复合命令 `cd repo && git fetch` 也算），`git clone/fetch/pull/submodule` 与 `gh` 记 `repository`，`curl`、`wget`、`ssh`、`npx`
+及包管理器的 `install`/`add`/`ci`/`fetch` 等记 `web`（与 Warden 启发式的逐项对照**待核实**，T11-14；多算是安全方向）；未知工具记 `unknown`，第三方 MCP 记
+`third_party_mcp`（`reference` 为服务器名）。`reference` 去掉控制字符并截到 256 字符。**污点上报失败时 `pre` 以 2 退出**：记不下污点的会话不能继续显得干净。
+
+现状（T11-8 评审后）：
+- Warden 导入一律失败即视为有污点：没有 `SESSION_ID`；`LISA_HOME`（取自 `Paths`，00 §3，不取钩子环境）下没有 `warden/`（andromedad 在 LISA 启动前建好它，缺了说明 home 不对，而不是会话干净）；
+  `tainted.json` 是目录、读不了（EACCES）、超过 1 MiB（指向 `/dev/zero` 会耗尽内存，而被 OOM 杀掉的钩子等于放行）、不是 JSON、没有 `ids`。只有 `warden/` 存在而 `tainted.json` 不存在才是“还没有污点”。
+  测试构建（`debug_assertions`）里 `ANDROMEDA_TEST_LISA_HOME` 可以把 gate 指向临时目录，发布构建不含这段代码。
+- 联网判定只为这项检查把词再按空白与 ``;|&()<>=`'"$\{}`` 切开：`sh -c 'curl …'`、`argv` 里内嵌的脚本、`X=$(curl …)`、`<(curl …)` 都能识别；`git` 之后任何位置出现
+  `clone`/`fetch`/`pull`/`submodule`/`ls-remote` 都算联网（`git -C repo fetch`、`git -c k=v pull`）。
+- `mcp__andromeda__<名>` 中不以 `andromeda_` 开头的（代际工具，T09 §4.6）一律记 `unknown`：Warden 信任整个 `andromeda` 服务器，在按清单读取 `taint_output` 之前由 gate 兜底。
+- 污点种类用 T01 的 `TaintKind`（改名会直接编译失败）。
+- `andromeda_exec` 的每个输入通道都扫描（T11-8 复审后）：`argv` 或 `command`，以及 `stdin` 与 `env` 的值（`{"argv":["bash"],"stdin":"curl …"}`、`{"argv":["sh","-c","$F x"],"env":{"F":"curl"}}`）。
+  另扫一份去掉 `'`、`"`、`\` 的副本（shell 会把 `cu''rl`、`c\url` 拼回 `curl`）；有网络时（`network` 不是 `none`）带内联代码的解释器调用
+  （`python3 -c`、`node -e`、`perl -e`、`php -r`、`deno run https://…` 等）一律算联网；`git remote update` 算 `repository`。
+  残余风险（交给 T11-14）：解释器执行脚本文件里的请求（`python3 fetch.py`）查不出来；启发式只是兜底，执行器的出网白名单才是边界。
+- 残余风险（写入 T11-14 的一致性测试）：`tainted.json` 与 `rules.json` 归 `lisa` 所有且不跟踪，gate 不读也不核验 `rules.json`；`web_fetch`、`web_search` 与附件的污点在 M1 完全来自 Warden，
+  `rules.json` 的 `targets`、`tools` 能否让 Warden 不打污点**待核实**；导入按 LISA 的 `SESSION_ID` 匹配 Warden 的 `ids`，F8 说 Warden 每轮新建会话，若两者对不上导入会静默返回“干净”，**待核实**；
+  Warden 若非原子写入，可能读到写了一半的文件，按有污点处理（安全方向，但会持续误判）。第 5 步目前每次调用都导入（多一次往返，计入 §4.5.5），返回的会话已带 `lisa-warden` 时可省去，留待 T03 会话体稳定后再做。
 
 残余风险：Warden 异步写 `tainted.json`（`src/web/warden-api.ts`，`rememberTaint`），同一轮里 `web_fetch` 后紧接的 `bash` 可能读到旧文件（**待核实**窗口大小）。
 `full` 档下 gate 直接看到 `web_fetch` 等，窗口消失。
