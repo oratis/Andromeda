@@ -1312,6 +1312,32 @@ impl AuditLog {
         })
     }
 
+    /// Wait until a record after `seq` is published, or `deadline`.
+    /// `true` when one is (also at once, when it already is); `false` at
+    /// the deadline or when the writer stops. Woken by the writer after
+    /// each batch it writes ([`Writer::written`]), never by polling.
+    ///
+    /// # Errors
+    /// Writer failures.
+    pub async fn wait_after(
+        &self,
+        seq: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, AuditError> {
+        // Subscribe before the first look: a write in between still wakes.
+        let mut written = self.writer.written();
+        loop {
+            written.borrow_and_update();
+            if self.tail_seq().await? > seq {
+                return Ok(true);
+            }
+            match tokio::time::timeout_at(deadline, written.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Ok(false),
+            }
+        }
+    }
+
     /// The sequence of the last record the writer has acknowledged.
     ///
     /// # Errors

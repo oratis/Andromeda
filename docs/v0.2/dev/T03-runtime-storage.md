@@ -883,7 +883,8 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
-- **长轮询**：每 200 毫秒看一次链尾，有新记录就从上次读到的位置继续查（不从头重扫），最长 `wait_seconds`。
+- **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
+  等待方被它唤醒后再看链尾。别的事务里写的审计记录（`AuditLog::op`，与会话记录同一事务）也会唤醒。有新记录就从上次读到的位置继续查（不从头重扫），最长 `wait_seconds`。
   扫描上限截断的页立即返回游标，不等待。同时等待的长轮询至多 16 个，超出时按 `wait_seconds = 0` 立即作答。
 测试：`queries_filter_by_every_field_and_page_newest_first`（`tests/audit.rs`）与 `tests/session_service.rs` 的 `the_audit_answers_each_principal_in_its_scope`、
 `the_audit_follows_with_after_seq_and_a_long_poll`、`the_audit_query_string_is_strict`。
