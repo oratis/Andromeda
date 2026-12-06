@@ -1,0 +1,25 @@
+{
+  "checks": [
+    {
+      "ms": 30000,
+      "name": "reload.gateway",
+      "ok": false
+    },
+    {
+      "ms": 3,
+      "name": "policy.load",
+      "ok": true
+    },
+    {
+      "ms": 412,
+      "name": "tool.selftest:repo_digest",
+      "ok": true
+    },
+    {
+      "ms": 30000,
+      "name": "lisa.health",
+      "ok": false
+    }
+  ],
+  "ok": false
+}
