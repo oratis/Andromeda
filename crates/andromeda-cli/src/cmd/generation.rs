@@ -130,7 +130,7 @@ fn failed(output: Output, exit: u8, message: GenMsg) -> CliError {
 /// The list `key` of an answer. Missing, or not a list, it is a failure:
 /// read as empty it would say "no generations" or "the same content"
 /// (ADR 0007).
-fn list_of<'a>(
+pub(crate) fn list_of<'a>(
     output: Output,
     answer: &'a Value,
     key: &'static str,
@@ -422,7 +422,7 @@ fn diff(context: &Context, from: u64, to: u64) -> Result<(), CliError> {
 
 /// Writes what is about to be confirmed on stderr: shown even with
 /// `--quiet` and `--json`.
-fn tell(lines: &[String]) {
+pub(crate) fn tell(lines: &[String]) {
     let mut text = lines.join("\n");
     text.push('\n');
     let _ = std::io::stderr().write_all(text.as_bytes());
@@ -430,13 +430,18 @@ fn tell(lines: &[String]) {
 
 /// Asks on the terminal unless `--yes`: no terminal and no `--yes` is
 /// refused with `refusal`, an answer other than yes cancels.
-fn agree(context: &Context, refusal: GenMsg) -> Result<(), CliError> {
+pub(crate) fn agree(context: &Context, refusal: &Msg) -> Result<(), CliError> {
     let output = context.output;
     if context.yes {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        return Err(failed(output, exit::CONFLICT, refusal));
+        return Err(CliError {
+            exit: exit::CONFLICT,
+            code: None,
+            message: output.render(refusal),
+            causes: Vec::new(),
+        });
     }
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(output.render(&Msg::Gen(GenMsg::Prompt)).as_bytes());
@@ -557,7 +562,7 @@ fn rollback(
     )?;
     let files = files_of(output, &diff)?;
     tell(&plan(output, current, target, target_meta, files));
-    agree(context, GenMsg::RollbackNeedsYes)?;
+    agree(context, &Msg::Gen(GenMsg::RollbackNeedsYes))?;
     // The plan is the step from `current`; the rollback request cannot name
     // it (T08 §4.10 has no expected current generation), so check it here.
     // What changes between this check and the POST is not covered.
@@ -618,7 +623,7 @@ fn mark_current_good(context: &Context) -> Result<(), CliError> {
         tainted,
     }))]);
     if tainted != Some(false) {
-        agree(context, GenMsg::MarkGoodNeedsYes)?;
+        agree(context, &Msg::Gen(GenMsg::MarkGoodNeedsYes))?;
     }
     mark(context, generation, "mark-good")
 }

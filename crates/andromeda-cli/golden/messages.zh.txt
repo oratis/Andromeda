@@ -196,21 +196,38 @@
 [Change::NoChanges] 没有匹配的变更
 [Change::Head] 变更 5d21aa07-0000-4000-8000-000000000000 · awaiting_approval · 新增 repo_digest 工具
 [Change::Head] 变更 5d21aa07 · applied
-[Change::Facts] 基于代际 17 · 提出者 harness · 来自有污点的会话
-[Change::Facts] 基于代际 — · 提出者 —
-[Change::Classification] ring2 · tool · 含可执行内容 · 新增出网：api.github.com
-[Change::Classification] ring1 · policy_rule · 不含可执行内容 · 新增出网：无
+[Change::Facts] 基于代际 17 · 提出者 harness（会话 ses_01J） · 来自有污点的会话
+[Change::Facts] 基于代际 ? · 提出者 ?
+[Change::Facts] 基于代际 17 · 提出者 operator · 污点：?
+[Change::Rationale] 理由：用户要求能快速了解陌生仓库
+[Change::Classification] ring2 · 既不放宽也不收紧 · tool · 含可执行内容 · 新增出网：api.github.com · 新引用的密钥：github_token · 软件包：apt:ripgrep
+[Change::Classification] ring1 · 放宽 · policy_rule · 不含可执行内容 · 新增出网：无 · 新引用的密钥：无 · 软件包：无
+[Change::Classification] ring1 · 收紧 · ? · 是否含可执行内容：? · 新增出网：? · 新引用的密钥：? · 软件包：?
+[Change::Classification] ? · sideways · policy_rule · 不含可执行内容 · 新增出网：无 · 新引用的密钥：无 · 软件包：无
+[Change::NoClassification] 归类：andromedad 的应答里没有
 [Change::Finding]   校验 warning secret_missing tools/x/tool.toml：the secret github_token is not stored yet
 [Change::Finding]   校验 error invalid_change
 [Change::Decision] 策略判定：ask（executable_content: the change has executable content）
 [Change::Decision] 策略判定：allow
-[Change::Operation]   put andromeda/tools/repo_digest/repo-digest 0755
+[Change::Operation]   put andromeda/tools/repo_digest/repo-digest 0755（可执行）
 [Change::Operation]   delete lisa/skills/old/SKILL.md
 [Change::Digest] 摘要 0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e
+[Change::Outcome] 结果：代际 18
+[Change::Outcome] 结果：失败：verify_failed: lisa.health
+[Change::Outcome] 结果：无法读取
 [Change::Effects] 影响：重启 lisa · 新增出网 api.github.com · 新引用的密钥 github_token · 安装 ripgrep · 移除 无
 [Change::Effects] 影响：重启 无 · 新增出网 无 · 新引用的密钥 无 · 安装 无 · 移除 无
+[Change::Effects] 影响：重启 ? · 新增出网 ? · 新引用的密钥 ? · 安装 ? · 移除 ?
 [Change::Confirmation] 需要人批准后才能应用：executable_content: the change has executable content
 [Change::Confirmation] 无需批准；用 `andromeda change apply` 应用。
+[Change::Confirmation] andromedad 没有说明是否需要人批准。
+[Change::ApplyTitle] 这会应用下面的变更；发回的摘要就是这里显示的那个。
+[Change::ApplyNeedsYes] 应用变更需要确认：没有终端可确认时请加 --yes
+[Change::ProposePlan] 这会基于代际 17 提出 3 个操作：
+[Change::ProposePlan] 这会基于代际 17 提出 1 个操作：
+[Change::ProposeNeedsYes] 提出变更需要确认：没有终端可确认时请加 --yes
+[Change::BadEntry] 无法读取 andromedad 的应答：有清单条目缺少路径、操作、摘要或权限
+[Change::BadRationale] 理由最多 2000 个字符
 [Change::Withdrawn] 已撤回变更 5d21aa07。
 [Change::Applied] 变更 5d21aa07 已应用为代际 18。
 [Change::Applied] 变更 5d21aa07 已提交应用。
@@ -219,7 +236,7 @@
 [Change::NoDomain] 目录里既没有 andromeda/ 也没有 lisa/（脚手架的两个域）
 [Change::NothingChanged] 目录内容与当前代际相同，没有可提出的变更
 [Change::TooManyOperations] 共 300 个操作；一个变更最多 256 个
-[Change::TooLarge] 新内容共 8.6 MiB；一个变更最多 8 MiB
+[Change::TooLarge] 请求体将有 8.6 MiB；一个变更请求最多 8 MiB
 [Change::FileTooLarge] /tmp/new/andromeda/tools/x/big 超过单个文件 2 MiB 的上限
 [Change::NotAFile] /tmp/new/lisa/skills/x/link 不是普通文件（不跟随符号链接）
 [Change::BadPath] /tmp/new/andromeda/x：路径不是 UTF-8，或长于 512 字节
