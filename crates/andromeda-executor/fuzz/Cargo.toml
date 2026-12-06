@@ -1,0 +1,74 @@
+# cargo-fuzz targets for the executor's parsers (T06-19, T06 §8). Not a
+# member of the root workspace: it has its own workspace and lockfile, so
+# libfuzzer-sys never enters the root Cargo.lock. Each target calls one
+# entry point of `andromeda_executor::fuzzing`, which the stable smoke
+# test `tests/fuzz_smoke.rs` also runs. See README.md for how to run them.
+
+[package]
+name = "andromeda-executor-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+andromeda-executor = { path = ".." }
+libfuzzer-sys = "0.4.10"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "specs"
+path = "fuzz_targets/specs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_head"
+path = "fuzz_targets/proxy_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "preflight"
+path = "fuzz_targets/preflight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "accounts"
+path = "fuzz_targets/accounts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "selfcheck_args"
+path = "fuzz_targets/selfcheck_args.rs"
+test = false
+doc = false
+bench = false

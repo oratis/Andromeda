@@ -666,6 +666,51 @@ fn forwarded_head(head: &Head, path: &str, host: &str, port: u16) -> String {
     forwarded
 }
 
+/// The fuzz entry for the head (T06-19): everything the proxy derives from
+/// the bytes before the blank line, without a socket. A head that parses
+/// and names an absolute URI yields a forwarded head that parses back to
+/// the same request: nothing in the client's bytes splits it in two.
+pub(crate) fn fuzz_head(bytes: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let _ = route(text.split("\r\n").next().unwrap_or(""));
+    }
+    let Some(head) = parse_head(bytes) else {
+        return;
+    };
+    let _ = credentials(&head);
+    let Some((host, port, Some(path))) = destination(&head) else {
+        return;
+    };
+    let host = canonical_host(&host);
+    let forwarded = forwarded_head(&head, &path, &host, port);
+    assert_eq!(
+        forwarded.find("\r\n\r\n"),
+        Some(forwarded.len() - 4),
+        "the forwarded head ends at its only blank line: {forwarded:?}"
+    );
+    let again = parse_head(forwarded.as_bytes()).expect("the forwarded head parses");
+    assert_eq!(
+        (again.method.as_str(), again.target.as_str()),
+        (head.method.as_str(), path.as_str()),
+        "the forwarded request line"
+    );
+    assert_eq!(again.version, head.version, "the forwarded version");
+    let expected: Vec<(String, String)> =
+        std::iter::once(("Host".to_owned(), host_header(&host, port)))
+            .chain(
+                head.headers
+                    .iter()
+                    .filter(|(name, _)| !DROPPED.iter().any(|d| name.eq_ignore_ascii_case(d)))
+                    .cloned(),
+            )
+            .chain(std::iter::once((
+                "Connection".to_owned(),
+                "close".to_owned(),
+            )))
+            .collect();
+    assert_eq!(again.headers, expected, "the forwarded headers");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
