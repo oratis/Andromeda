@@ -6,3 +6,8 @@
 {"signal":"TERM","target":"group"}
 {"exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","delivered":true,"state":"running"}
 {"error":"authorization_stale","message":"the authorization is no longer valid: envelope_stale","details":{"why":"envelope_stale"}}
+{"event":"started","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","pid":4243,"program":"/usr/bin/bash","started_at":"2026-12-03T15:00:00Z","attestation":{"level":"sandbox","features":[{"feature":"uid_separation"}],"boundary":"container","backend":"linux-uid"},"network_enforcement":"kernel","limits_applied":{"memory":"cgroup","processes":"cgroup","cpu_seconds":null},"tty":{"rows":24,"cols":80},"audit_seq":9}
+{"event":"pty","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","seq":1,"data":"$ \u001b[1mls\u001b[0m\r\n"}
+{"event":"truncated","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","streamed_bytes":1048576,"spill":{"pty":"/var/lib/andromeda/cache/exec/x/pty"}}
+{"event":"exit","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","reason":"exited","exit_code":0,"signal":null,"wall_ms":61000,"cpu_user_ms":40,"cpu_sys_ms":20,"memory_peak_bytes":4194304,"oom_killed":false,"leftovers_killed":0,"stdout_bytes":0,"stderr_bytes":0,"pty_bytes":1050000,"truncated":true,"spill_bytes":1424,"spill_dropped_bytes":0,"error":null,"audit_seq":10}
+{"rows":50,"cols":132}

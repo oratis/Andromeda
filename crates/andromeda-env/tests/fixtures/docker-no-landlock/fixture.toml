@@ -28,6 +28,6 @@ kind = "disposable"
 principal_separation = "full"
 egress_control = "cooperative"
 sandbox_backend = "linux-landlock"
-degraded = ["cgroup_not_delegated", "egress_not_enforced", "landlock_unavailable"]
+degraded = ["cgroup_not_delegated", "egress_not_enforced", "landlock_unavailable", "lisa_web_loopback_trusted"]
 cpu_limit_millis = 2000
 memory_limit_bytes = 6442450944
