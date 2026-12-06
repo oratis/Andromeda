@@ -17,7 +17,7 @@
 
 mod guard;
 pub(crate) mod hook;
-mod taint;
+pub(crate) mod taint;
 pub(crate) mod translate;
 
 /// Writes a line to stderr and exits (shared with `lisa-shim`).
