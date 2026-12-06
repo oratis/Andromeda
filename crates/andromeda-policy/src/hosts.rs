@@ -18,13 +18,20 @@ pub(crate) fn split_host_port(target: &str) -> (String, Option<u16>) {
     (host.to_ascii_lowercase(), port)
 }
 
-/// [`split_host_port`] for a v1 `NetworkRequest` target, or `None` when the
-/// target cannot be normalized (T02-13): a host that still contains `:`
-/// after the port is split off (`evil.com:abc`, `evil.com:443:1`, an
-/// unbracketed IPv6 literal), that ends in a dot after one trailing dot is
-/// stripped (`evil.com..`), or that is empty. Such a target would not
-/// compare equal to the deny rule it names, so it is refused instead.
-/// IPv6 literals are written in brackets: `[::1]` or `[::1]:443`.
+/// A v1 `NetworkRequest` target, normalized as v2 normalizes hosts, or
+/// `None` when it cannot be (T02-13): it is refused, since it would not
+/// compare equal to the deny rule it names (threat model §6.4).
+///
+/// - `[addr]` or `[addr]:port`: an IPv6 literal, in canonical form
+///   (`[0:0:0:0:0:0:0:1]` is `::1`, `[::ffff:169.254.169.254]` is
+///   `169.254.169.254`).
+/// - `host` or `host:port`: one trailing dot stripped, lowercased, and then
+///   a hostname or IP address as T01 accepts one (`HostPattern::exact`):
+///   ASCII letters, digits, `-` and `.` only, so no `@`, `%`, whitespace or
+///   full-width forms, and no all-digit or `0x` last label, so no `127.1`,
+///   `2852039166` or `0xa9fea9fe`. An IPv4 address in canonical form.
+/// - Anything else (a port that is not a `u16`, `evil.com:443:1`, an
+///   unbracketed IPv6 literal, a second trailing dot, empty): `None`.
 pub(crate) fn normalized_target(target: &str) -> Option<(String, Option<u16>)> {
     let trimmed = target.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
@@ -33,15 +40,44 @@ pub(crate) fn normalized_target(target: &str) -> Option<(String, Option<u16>)> {
             "" => None,
             p => Some(p.strip_prefix(':')?.parse::<u16>().ok()?),
         };
-        let ok = !inner.is_empty()
-            && inner.contains(':')
-            && inner
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-        return ok.then(|| (inner.to_ascii_lowercase(), port));
+        let ip: std::net::Ipv6Addr = inner.parse().ok()?;
+        return Some((std::net::IpAddr::V6(ip).to_canonical().to_string(), port));
     }
     let (host, port) = split_host_port(trimmed);
-    (!host.is_empty() && !host.contains(':') && !host.ends_with('.')).then_some((host, port))
+    if host.is_empty() || host.contains(':') || host.ends_with('.') {
+        return None;
+    }
+    andromeda_core::HostPattern::exact(&host).ok()?;
+    Some((canonical_ip(&host).unwrap_or(host), port))
+}
+
+/// A deny or grant entry of a v1 policy set: as [`normalized_target`], and
+/// a bare IPv6 address too (`::1`); else the plain textual form.
+pub(crate) fn normalized_entry(entry: &str) -> (String, Option<u16>) {
+    if let Some(ip) = canonical_ip(entry.trim()) {
+        return (ip, None);
+    }
+    normalized_target(entry).unwrap_or_else(|| split_host_port(entry))
+}
+
+fn canonical_ip(host: &str) -> Option<String> {
+    host.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical().to_string())
+}
+
+/// Whether the normalized `host` is denied by the normalized entry
+/// `denied`, as v2's `deny_host` decides: a name covers its subdomains; an
+/// address matches itself, and a listed loopback address (or `localhost`)
+/// covers the whole loopback range and the unspecified address, which all
+/// reach local listeners.
+pub(crate) fn denied_host_matches(host: &str, denied: &str) -> bool {
+    use std::net::IpAddr;
+    match (host.parse::<IpAddr>(), denied.parse::<IpAddr>()) {
+        (Ok(h), Ok(d)) => h == d || (d.is_loopback() && (h.is_loopback() || h.is_unspecified())),
+        (Ok(h), Err(_)) => denied == "localhost" && (h.is_loopback() || h.is_unspecified()),
+        (Err(_), _) => host_is_or_is_subdomain_of(host, denied),
+    }
 }
 
 /// Whether `host` equals `ancestor` or is a subdomain of it. Both sides must

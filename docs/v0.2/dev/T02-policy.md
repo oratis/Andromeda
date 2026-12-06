@@ -752,7 +752,11 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
 **现状（T02-14，Linux）**：Linux 的内置规则文件随源码在 [`builtin/`](../../../crates/andromeda-policy/builtin)，安装到 `Paths::builtin_policy()` 与 `Paths::defaults_policy()`（由打包放置，T12）；
 FreeBSD 与 Android 的两份属 M4，不在 v0.2.0 范围内。`RuleSet::to_v1_policy_set()` 给出 `/v1/tasks` 的 v1 策略：v1 默认拒绝根 ∪ 全部 `deny_path` 根（已代入变量与别名）∪ 全部 `deny_host` 主机。
 v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒绝得更多：只拒写的根也拒读，只拒部分端口的主机全端口拒绝，`.后缀` 连域名本身也拒；IPv6 字面量同时以裸形式与方括号形式列出
-（v1 的 IPv6 目标写成方括号形式 `[addr]` 或 `[addr]:port`；T02-13 起，去掉端口与一个尾点后主机里仍有 `:`、仍以 `.` 结尾或为空的目标按不可归一化拒绝，原因写明“cannot be normalized”，也不算被任何授权覆盖。实现：`hosts.rs` 的 `normalized_target`，测试 `unnormalizable_network_targets_are_refused`）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
+（v1 的 IPv6 目标写成方括号形式 `[addr]` 或 `[addr]:port`；T02-13 起，去掉端口与一个尾点后主机里仍有 `:`、仍以 `.` 结尾或为空的目标按不可归一化拒绝，原因写明“cannot be normalized”，也不算被任何授权覆盖。评审（#229）后与 v2 一致：方括号里的 IPv6 按 `Ipv6Addr` 解析并取规范形式（`[::ffff:169.254.169.254]` 即 `169.254.169.254`）；
+不带方括号的主机须是 T01 接受的主机名或 IP（`HostPattern::exact`：只有 ASCII 字母、数字、`-`、`.`，最后一段不能全是数字或以 `0x` 开头），
+`127.1`、`2852039166`、`0xa9fea9fe`、`user@evil.com`、`evil%2ecom`、带空白或全角字符的目标都按不可归一化拒绝；拒绝条目与授权条目同样规范化（裸写的 `::1` 也认）；
+拒绝列表里的回环地址或 `localhost` 覆盖整个回环段与未指定地址，与 v2 的 `deny_host` 相同。
+实现：`hosts.rs` 的 `normalized_target`、`normalized_entry`、`denied_host_matches`，测试 `unnormalizable_network_targets_are_refused`、`every_spelling_of_a_denied_address_is_denied`）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
 
 ## 5. 配置项
 
