@@ -518,6 +518,7 @@ class RuntimeStageTests(unittest.TestCase):
         self.assertEqual(made, [("0755", "root", "root", "/usr/lib/andromeda"),
                                 ("0750", "root", "andromeda", "/etc/andromeda"),
                                 ("0755", "andromeda", "andromeda", "/var/lib/andromeda"),
+                                ("0700", "root", "root", "/var/lib/andromeda-sandbox"),
                                 ("2775", "agent", "andromeda-ws", "/workspace")])
         # The payload stage has no accounts: the last RUN restores the group.
         self.assertIn("chown root:andromeda /etc/andromeda && chmod 0750 /etc/andromeda",
