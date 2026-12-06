@@ -31,8 +31,9 @@ use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEven
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
-/// What the re-executed client does: `all` (the scenarios) or `refused`
-/// (connect raw and count the bytes the helper sends).
+/// What the re-executed client does: `all` (the scenarios), `refused`
+/// (connect raw and count the bytes the helper sends) or `caps` (report
+/// the handshake's capability report).
 const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
 fn accounts() -> Option<[String; 3]> {
@@ -104,7 +105,22 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     launch_helper(prepare_helper(accounts))
 }
 
+/// Start a helper whose profile directory lacks `missing`.
+fn start_helper_without(accounts: &[String; 3], missing: &[&str]) -> Helper {
+    launch_helper(prepare_helper_without(accounts, missing))
+}
+
 fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
+    prepare_helper_without(accounts, &[])
+}
+
+fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFiles {
+    prepare_helper_with(accounts, missing, 0o700)
+}
+
+/// `kernel_mode` is the mode of the kernel state directory, which the
+/// selfcheck must find refused by DAC (0700, the kernel account's).
+fn prepare_helper_with(accounts: &[String; 3], missing: &[&str], kernel_mode: u32) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
@@ -118,22 +134,40 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let profiles = dir.join("lib/sandbox/profiles");
     std::fs::create_dir_all(&profiles).unwrap();
-    for (name, text) in FACTORY {
+    for (name, text) in FACTORY.iter().filter(|(n, _)| !missing.contains(n)) {
         let file = profiles.join(format!("{name}.toml"));
         std::fs::write(&file, text).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // The state directories the selfcheck probes: the kernel's and LISA's,
+    // private to their accounts as in the image. A missing one would not
+    // be a refusal.
+    let home = dir.join("home");
+    for (sub, owner, mode) in [
+        ("", None, 0o755),
+        ("kernel", Some(&accounts[0]), kernel_mode),
+        ("lisa", Some(&accounts[1]), 0o700),
+    ] {
+        let path = home.join(sub);
+        std::fs::create_dir_all(&path).unwrap();
+        if let Some(owner) = owner {
+            let (uid, gid) = ids(owner);
+            std::os::unix::fs::chown(&path, Some(uid), Some(gid)).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
     let socket = run_dir.join("spawner.sock");
     let config = dir.join("andromedad.toml");
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nhome = \"{}\"\nlib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
             std::process::id(),
+            home.display(),
             dir.join("lib").display()
         ),
     )
@@ -400,7 +434,128 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     assert_eq!(result["after"], json!([]));
 }
 
+/// The #146 re-review: a selfcheck that cannot join its cgroup withdraws
+/// the delegation and nothing else. After startup the base's
+/// `cgroup.procs` is made read-only; the launcher, without
+/// `CAP_DAC_OVERRIDE`, can no longer move into a spawn's cgroup.
+#[test]
+fn a_failed_cgroup_join_withdraws_only_the_delegation() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    if caps["cgroup"]["delegated"] != json!(true) {
+        assert!(
+            std::env::var_os("ANDROMEDA_REQUIRE_CGROUP").is_none_or(|v| v != "1"),
+            "ANDROMEDA_REQUIRE_CGROUP=1 but the helper reports cgroups not delegated"
+        );
+        eprintln!("skipped: cgroups are not delegated here");
+        return;
+    }
+    let procs = PathBuf::from(format!(
+        "/sys/fs/cgroup/andromeda-test-{}/cgroup.procs",
+        std::process::id()
+    ));
+    std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for who in ["tool", "harness"] {
+        assert_eq!(
+            refreshed["selftest"][who]["failed"],
+            json!(["cgroup"]),
+            "{who}: {}",
+            refreshed["selftest"]
+        );
+    }
+    assert_eq!(refreshed["cgroup"]["delegated"], json!(false));
+    assert_eq!(
+        json!([
+            refreshed["uid_separation"],
+            refreshed["landlock"]["fs"],
+            refreshed["seccomp"]["available"]
+        ]),
+        json!([
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        "{refreshed}"
+    );
+}
+
+/// A selftest that cannot run confirms nothing: without the harness
+/// profile the harness selfcheck is refused, and the helper stops claiming
+/// UID separation, Landlock and seccomp (T06 §4.5.4).
+#[test]
+fn an_unconfirmed_selftest_withdraws_every_claim() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper_without(&accounts, &["service-lisa"]);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": false, "failed": ["spawn"]}})
+    );
+    assert_eq!(
+        json!([
+            caps["backend"],
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        json!(["linux-uid", false, false, false])
+    );
+}
+
+/// The #146 review, minor 3: the UID checks run once more without
+/// Landlock. Here the kernel directory is world-readable, a DAC hole that
+/// the workspace profile's deny set would hide from a Landlocked selfcheck;
+/// UID separation (the first line of defence) must not be confirmed.
+#[test]
+fn landlock_does_not_mask_a_dac_hole_in_the_uid_checks() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    if andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        eprintln!("skipped: without Landlock nothing masks the DAC hole");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = launch_helper(prepare_helper_with(&accounts, &[], 0o755));
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(caps["uid_separation"], json!(false), "{caps}");
+    for who in ["tool", "harness"] {
+        assert!(
+            caps["selftest"][who]["failed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("kernel_dir")),
+            "{who}: {}",
+            caps["selftest"]
+        );
+    }
+}
+
 fn assert_sandbox_results(result: &Value) {
+    // Both identities confirm every claim, Landlock is claimed exactly
+    // when the kernel has it, and a refresh changes nothing.
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(
+        result["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": true, "failed": []},
+               "landlock": abi.is_some(), "seccomp": true, "uid_separation": true,
+               "refreshed_unchanged": true})
+    );
     assert_eq!(
         result["kill_all"],
         json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
@@ -771,10 +926,17 @@ fn client_scenarios() {
         .build()
         .unwrap();
     let socket = Path::new(&socket);
-    let result = if std::env::var(MODE_ENV).as_deref() == Ok("refused") {
-        json!({"bytes": refused_bytes(socket)})
-    } else {
-        runtime.block_on(scenarios(socket))
+    let result = match std::env::var(MODE_ENV).as_deref() {
+        Ok("refused") => json!({"bytes": refused_bytes(socket)}),
+        Ok("caps") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.hello().capabilities.clone().unwrap())
+        }),
+        Ok("refresh") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.capabilities(true).await.unwrap())
+        }),
+        _ => runtime.block_on(scenarios(socket)),
     };
     println!("RESULT {result}");
 }
@@ -787,6 +949,10 @@ async fn scenarios(socket: &Path) -> Value {
     assert_eq!(client.capabilities(false).await.unwrap(), *caps);
     let hello =
         json!({"accounts": caps.accounts, "caps": caps.caps, "landlock_abi": caps.landlock.abi});
+    let selftest = json!({"tool": caps.selftest.tool, "harness": caps.selftest.harness,
+                          "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+                          "uid_separation": caps.uid_separation,
+                          "refreshed_unchanged": client.capabilities(true).await.unwrap() == *caps});
 
     // Output, order, identity and exit code.
     let mut conn = client
@@ -956,7 +1122,8 @@ async fn scenarios(socket: &Path) -> Value {
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
            "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
            "kill_all_starting": kill_all_starting, "after": after,
-           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
+           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate,
+           "selftest": selftest})
 }
 
 /// Send `frames` on a fresh connection and describe every control message
