@@ -579,6 +579,11 @@ pub(crate) enum DoctorMsg {
     FootprintBudgets {
         error: String,
     },
+    /// An item not judged, and why (a skip `--strict` counts).
+    FootprintSkipped {
+        item: FootprintItem,
+        note: Option<FootprintNote>,
+    },
 }
 
 // `cpus` is a budget read from a file: never NaN.
@@ -640,6 +645,8 @@ pub(crate) enum FootprintNote {
     Headroom { bytes: u64 },
     /// Startup does not count the container runtime.
     ExcludesRuntime,
+    /// Whether the machine is idle could not be told.
+    IdleUnknown,
     /// lisa restarted: its first ready time is gone.
     Restarted,
     /// The cgroup sample failed.
@@ -660,6 +667,7 @@ impl FootprintNote {
             Self::Samples { .. } => "samples",
             Self::Headroom { .. } => "headroom",
             Self::ExcludesRuntime => "excludes_runtime",
+            Self::IdleUnknown => "idle_unknown",
             Self::Restarted => "restarted",
             Self::Unreadable { .. } => "unreadable",
         }
@@ -1143,10 +1151,11 @@ mod tests {
             DoctorMsg::FootprintNoteText { .. } => "FootprintNoteText",
             DoctorMsg::FootprintOver { .. } => "FootprintOver",
             DoctorMsg::FootprintBudgets { .. } => "FootprintBudgets",
+            DoctorMsg::FootprintSkipped { .. } => "FootprintSkipped",
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 76;
+    const DOCTOR_VARIANTS: usize = 77;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -1442,6 +1451,14 @@ mod tests {
             DoctorMsg::FootprintBudgets {
                 error: "No such file or directory (os error 2)".into(),
             },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Pss("kernel".into()),
+                note: Some(FootprintNote::NeedsRoot),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Startup,
+                note: None,
+            },
         ]
         .into_iter()
         .chain(
@@ -1468,6 +1485,7 @@ mod tests {
                     bytes: 6_140_461_056,
                 },
                 FootprintNote::ExcludesRuntime,
+                FootprintNote::IdleUnknown,
                 FootprintNote::Restarted,
                 FootprintNote::Unreadable {
                     error: "/sys/fs/cgroup/memory.peak: No such file or directory".into(),

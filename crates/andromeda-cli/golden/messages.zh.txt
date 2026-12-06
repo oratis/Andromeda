@@ -195,6 +195,8 @@
 [Doctor::FootprintColumns] 项	实测	预算	结果
 [Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
 [Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel 组 PSS 未判定（需要 root）
+[Doctor::FootprintSkipped] 启动到可对话 未判定
 [Doctor::FootprintItemName] kernel 组 PSS
 [Doctor::FootprintItemName] 工作集
 [Doctor::FootprintItemName] 空闲 CPU
@@ -210,5 +212,6 @@
 [Doctor::FootprintNoteText] 9,822 次
 [Doctor::FootprintNoteText] 余量 5.7 GiB
 [Doctor::FootprintNoteText] 不含容器运行时
+[Doctor::FootprintNoteText] 无法判断是否空闲
 [Doctor::FootprintNoteText] lisa 之后重启过
 [Doctor::FootprintNoteText] 无法读取：/sys/fs/cgroup/memory.peak: No such file or directory

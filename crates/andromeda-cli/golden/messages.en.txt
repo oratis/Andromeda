@@ -195,6 +195,8 @@
 [Doctor::FootprintColumns] ITEM	MEASURED	BUDGET	RESULT
 [Doctor::FootprintOver] harness PSS is 402.0 MiB, over its budget (≤ 350.0 MiB)
 [Doctor::FootprintBudgets] the footprint budgets could not be read, so nothing was measured: No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel PSS was not judged (needs root)
+[Doctor::FootprintSkipped] start to chat was not judged
 [Doctor::FootprintItemName] kernel PSS
 [Doctor::FootprintItemName] working set
 [Doctor::FootprintItemName] idle CPU
@@ -210,5 +212,6 @@
 [Doctor::FootprintNoteText] 9,822 samples
 [Doctor::FootprintNoteText] 5.7 GiB left
 [Doctor::FootprintNoteText] without the container runtime
+[Doctor::FootprintNoteText] idle could not be told
 [Doctor::FootprintNoteText] lisa restarted since
 [Doctor::FootprintNoteText] could not read: /sys/fs/cgroup/memory.peak: No such file or directory

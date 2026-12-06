@@ -339,15 +339,22 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   全部失败 → `fail`，部分失败或尚未探测 → `warn`（F06 写“没有任何 ok 的服务商”为 `fail`；全都尚未探测时这里是 `warn`）；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
 - **`--footprint`**（T10-14，F06 §3.10，[`cmd/footprint.rs`](../../../crates/andromeda-cli/src/cmd/footprint.rs)）：预算读镜像里的 `budgets.toml`（`Paths::footprint_budgets`），`--budgets <PATH>` 可以换一份（须与 `--footprint` 同用；F06 没有这个参数，测试和开发时用）。
-  profile 与形态取 `health.image`（没有时按 `cli`、`container`）。先判断空闲：运行时间不到 `settle_seconds`、`GET /v2/services` 的 `tool` 组有进程、`GET /v2/audit` 最近 60 秒有 `model.request`，
-  都算不空闲；不空闲时只采一次样，依赖空闲的项记 `skip`（`not_idle`、`settling`），数值照样给出供参考。正在应用的变更 CLI 还看不到（T08），没有算进去。
+  profile 与形态取 `health.image`（没有时按 `cli`、`container`）。预算文件按 schema 1 严格解析：嵌套表不认识的键、缺 `settle_seconds`、非有限或为负的预算一律拒绝（预算读不到，#285 评审后）。
+  先判断空闲：运行时间不到 `settle_seconds` 为 `settling`；`GET /v2/services` 的 `tool` 组有进程、`GET /v2/audit` 最近 60 秒有 `model.request` 为不空闲；
+  **三个信号都读到且都说空闲才算空闲**，任一读不到为“未知”（ADR 0007），依赖空闲的项记 `skip`（`idle_unknown`），不判定（#285 评审后）。
+  不空闲或未知时只采一次样，数值照样给出供参考。窗口里每次采样都再看一次 `tool` 组（services 的进程数或 root 采样的 PSS），中途出现就按不空闲处理。
+  正在应用的变更 CLI 还看不到（T08），一个还没结束的长模型请求在审计里也还看不到（记录在结束时才写），都没有算进去。
   空闲时按 `interval_seconds` 采样 `window_seconds`（含首尾），PSS 与工作集取最大值，CPU 取首尾之差的平均。以 root 且为容器形态时调用 `andromeda-env` 的 `footprint::sample`（与 CI 足迹门同一份实现），
   读容器 cgroup（cgroup 命名空间的根 `/sys/fs/cgroup`）、`/proc` 与账户表；否则每次采样取 `GET /v2/services` 的 `limits.working_set_bytes` 与各组 `cpu_seconds` 之和，PSS 各项记 `skip`（`needs_root`）。
-  VM 形态的 PSS（`base` = `MemTotal − MemAvailable` − 其余各组）还没有测量，记 `skip`（`vm_not_measured`），工作集与 CPU 照常判定。
+  VM 形态的 PSS（`base` = `MemTotal − MemAvailable` − 其余各组）还没有测量，记 `skip`（`vm_not_measured`），工作集与 CPU 照常判定（所以 F06-A12 还过不了，T10-14 尚未完成）。
+  CPU 取各组 `cpu_seconds` 之和，任一组没有值（或没有组）时这次采样的 CPU 为未知，不当作 0。root 采样时采样器本身就在被测的 cgroup 里，它读 `smaps_rollup` 的 CPU 与它自己的 PSS（计入 `base`）都算在内；
+  也没有核对 `/sys/fs/cgroup` 就是 `andromedad` 的 cgroup。CI 的足迹门因此从宿主测量（T17 §4.5），这里的结果只作机内参考。
+  余量 = 机器的内存上限（`GET /v2/services` 的 `limits.memory_limit_bytes`）− 工作集，不是预算里的上限；不知道机器上限时不给余量。百分比、毫秒与秒显示两位小数。
   授权 p99 取 `latency.since_start.authorize`，少于 100 次记 `skip`；预算读 `budgets.toml` 的 `[latency] authorize_p99_ms`（本 PR 按 02 §10 补上 5 ms；没有这一项时记 `skip`）。
   启动时间 = `lisa` 的 `ready_at` − 守护进程的 `started_at`，对照 `[startup] <形态>_<profile>_seconds`；`lisa` 的 `started_at` 比守护进程晚出这个预算以上时说明它重启过，首次 `ready_at` 已不可知，记 `skip`（`restarted`）。
   人读输出在检查列表之后给出一行概况和一张表（项、实测、预算、结果与说明）；`--json` 增加 `footprint`（`profile`、`form`、`idle`、`window_seconds`、`calibrated`、`items[{name, measured, budget, unit, status, note}]`，`note` 是代码）。
-  超预算的项以 `footprint.<名称>` 的 `fail` 进入检查列表，退出码因此为 8；预算读不到时是一项 `footprint` 的 `warn`，不做测量。采样期间在 stderr 提示要等多久。
+  超预算的项以 `footprint.<名称>` 的 `fail` 进入检查列表，退出码因此为 8；跳过的项以 `footprint.<名称>` 的 `skip` 进入，`--strict` 下也算失败（#245 的规则，#285 评审后）。
+  预算读不到时是一项 `footprint` 的 `warn`，不做测量，`--json` 里 `footprint` 为 `null`（键始终在）。采样期间在 stderr 提示要等多久。
   测试：`footprint.rs` 的单元测试（随仓库的 `budgets.toml` 能解析、窗口取最大与平均、预算内通过与超出失败、各种 `skip`、启动时间与重启、`services` 的采样）；
   `tests/doctor.rs`（非 root：PSS 记 `skip` 而不是通过，其余各项判定；超预算退出 8 并给出检查；不空闲只采一次且不判定；预算读不到为警告，`--strict` 下退出 8，`--budgets` 离开 `--footprint` 是用法错误）。
 - **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续），`hardware probe` 暂留。

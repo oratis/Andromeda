@@ -70,6 +70,7 @@ impl Num {
 /// The parts of T17's `budgets.toml` this check reads.
 #[derive(Debug, Deserialize)]
 struct Budgets {
+    schema: u64,
     #[serde(default)]
     calibrated: bool,
     limits: Limits,
@@ -81,14 +82,18 @@ struct Budgets {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Limits {
     cpus: Num,
     memory_bytes: u64,
+    /// The CI gate's; not judged here.
+    #[serde(default, rename = "swap_bytes")]
+    _swap_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Idle {
-    #[serde(default)]
     settle_seconds: u64,
     window_seconds: u64,
     interval_seconds: u64,
@@ -98,12 +103,14 @@ struct Idle {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Group {
     name: String,
     pss_bytes: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Latency {
     authorize_p99_ms: Option<Num>,
 }
@@ -113,7 +120,39 @@ impl Budgets {
     /// The file cannot be read or parsed.
     fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-        toml::from_str(&text).map_err(|error| error.message().to_owned())
+        let budgets: Self = toml::from_str(&text).map_err(|error| error.message().to_owned())?;
+        budgets.check()?;
+        Ok(budgets)
+    }
+
+    /// Schema 1, and every budget a finite, non-negative number: `NaN`
+    /// would make `measured > budget` always false (#285 review).
+    fn check(&self) -> Result<(), String> {
+        if self.schema != 1 {
+            return Err(format!("schema {} is not 1", self.schema));
+        }
+        let mut numbers = vec![("limits.cpus", self.limits.cpus)];
+        for (profile, idle) in &self.idle {
+            numbers.push((profile.as_str(), idle.cpu_percent_of_one_core));
+        }
+        numbers.extend(
+            self.startup
+                .iter()
+                .map(|(key, value)| (key.as_str(), *value)),
+        );
+        if let Some(p99) = self.latency.authorize_p99_ms {
+            numbers.push(("latency.authorize_p99_ms", p99));
+        }
+        match numbers
+            .iter()
+            .find(|(_, value)| !value.get().is_finite() || value.get() < 0.0)
+        {
+            Some((name, value)) => Err(format!(
+                "{name} = {} is not a finite, non-negative number",
+                value.get()
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -180,14 +219,17 @@ enum Idleness {
     Settling,
     /// A tool process, or a recent model request.
     Busy,
-    /// Neither could be read.
+    /// Not every signal could be read.
     Unknown,
 }
 
 impl Idleness {
+    /// Why the items that need idle are skipped: anything but a known
+    /// idle (ADR 0007: unknown is never a pass, #285 review).
     fn waits(self) -> Option<FootprintNote> {
         match self {
-            Self::Idle | Self::Unknown => None,
+            Self::Idle => None,
+            Self::Unknown => Some(FootprintNote::IdleUnknown),
             Self::Settling => Some(FootprintNote::Settling),
             Self::Busy => Some(FootprintNote::NotIdle),
         }
@@ -212,6 +254,8 @@ struct Facts {
     authorize: Option<(u64, f64)>,
     /// Startup in seconds, or why it is not known.
     startup: Result<f64, FootprintNote>,
+    /// The machine's memory limit (`limits.memory_limit_bytes`), when told.
+    machine_memory: Option<u64>,
 }
 
 /// One judged item.
@@ -298,9 +342,10 @@ fn shown(unit: &str, value: f64) -> String {
     match unit {
         "bytes" if value == 0.0 => "0".to_owned(),
         "bytes" => bytes(value as u64),
-        "percent" => format!("{value:.1}%"),
-        "ms" => format!("{value:.1} ms"),
-        _ => format!("{value:.1} s"),
+        // Two decimals: a judgement never reads "1.0% ≤ 1.0% ✘" (#285).
+        "percent" => format!("{value:.2}%"),
+        "ms" => format!("{value:.2} ms"),
+        _ => format!("{value:.2} s"),
     }
 }
 
@@ -330,9 +375,14 @@ fn judge(
             None,
         ));
     }
-    let headroom = measured.working_set.map(|set| FootprintNote::Headroom {
-        bytes: budgets.limits.memory_bytes.saturating_sub(set),
-    });
+    // The machine's own limit (F06 §3.10), not the budget's: a container
+    // limited to 2 GiB must not show 5.7 GiB left (#285 review).
+    let headroom = measured
+        .working_set
+        .zip(facts.machine_memory)
+        .map(|(set, limit)| FootprintNote::Headroom {
+            bytes: limit.saturating_sub(set),
+        });
     items.push(Item::judged(
         FootprintItem::WorkingSet,
         measured.working_set.map(|set| set as f64),
@@ -419,13 +469,22 @@ fn startup(health: &Value, services: Option<&Value>, budget: f64) -> Result<f64,
 /// One sample from `GET /v2/services`: the working set and CPU, no PSS.
 fn services_point(services: &Value, at: Duration) -> Point {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cpu_usec = services["groups"].as_array().map(|groups| {
-        groups
-            .iter()
-            .filter_map(|group| group["cpu_seconds"].as_f64())
-            .map(|seconds| (seconds * 1_000_000.0) as u64)
-            .sum()
-    });
+    // Every group's, or none: a missing one would read as idle (#285).
+    let cpu_usec = services["groups"]
+        .as_array()
+        .filter(|groups| !groups.is_empty())
+        .and_then(|groups| {
+            groups
+                .iter()
+                .map(|group| group["cpu_seconds"].as_f64())
+                .collect::<Option<Vec<f64>>>()
+        })
+        .map(|seconds| {
+            seconds
+                .iter()
+                .map(|seconds| (seconds * 1_000_000.0) as u64)
+                .sum()
+        });
     Point {
         at,
         pss: None,
@@ -476,17 +535,15 @@ impl Footprint {
 }
 
 /// Whether the machine is idle, as far as andromedad tells.
+/// Idle only when every signal says so: up for `settle` seconds, no `tool`
+/// process, no model request in the last minute. One that cannot be read
+/// makes it unknown, never idle (#285 review).
 fn idleness(client: &Client, health: &Value, services: Option<&Value>, settle: u64) -> Idleness {
-    if health["uptime_seconds"]
-        .as_u64()
-        .is_some_and(|uptime| uptime < settle)
-    {
+    let uptime = health["uptime_seconds"].as_u64();
+    if uptime.is_some_and(|uptime| uptime < settle) {
         return Idleness::Settling;
     }
-    let tools = services
-        .and_then(|body| body["groups"].as_array())
-        .and_then(|groups| groups.iter().find(|group| group["group"] == "tool"))
-        .and_then(|group| group["processes"].as_u64());
+    let tools = services.and_then(tool_processes);
     let since = (Utc::now() - chrono::TimeDelta::seconds(QUIET_SECONDS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let path = with_query(
@@ -501,12 +558,21 @@ fn idleness(client: &Client, health: &Value, services: Option<&Value>, settle: u
         .send(Method::Get, &path, None)
         .ok()
         .and_then(|answer| answer["records"].as_array().map(Vec::len));
-    match (tools, requests) {
-        (Some(tools), _) if tools > 0 => Idleness::Busy,
-        (_, Some(requests)) if requests > 0 => Idleness::Busy,
-        (None, None) => Idleness::Unknown,
-        _ => Idleness::Idle,
+    match (uptime, tools, requests) {
+        (_, Some(tools), _) if tools > 0 => Idleness::Busy,
+        (_, _, Some(requests)) if requests > 0 => Idleness::Busy,
+        (Some(_), Some(_), Some(_)) => Idleness::Idle,
+        _ => Idleness::Unknown,
     }
+}
+
+/// The `tool` group's process count in a `GET /v2/services` answer.
+fn tool_processes(services: &Value) -> Option<u64> {
+    services["groups"]
+        .as_array()?
+        .iter()
+        .find(|group| group["group"] == "tool")?["processes"]
+        .as_u64()
 }
 
 /// Samples every `interval` over `window` seconds (at least once): the
@@ -517,10 +583,12 @@ fn sample_window(
     cgroup: bool,
     window: u64,
     interval: Duration,
-) -> (Vec<Point>, Option<FootprintNote>) {
+) -> (Vec<Point>, Option<FootprintNote>, bool) {
     let started = Instant::now();
     let mut points = Vec::new();
     let mut unreadable = None;
+    // A tool process during the window makes it busy (#285 review).
+    let mut busy = false;
     loop {
         let at = started.elapsed();
         let point = if cgroup {
@@ -531,7 +599,13 @@ fn sample_window(
             ) {
                 Ok(sample) => Some(Point {
                     at,
-                    pss: Some(sample.group_pss_bytes),
+                    pss: {
+                        busy |= sample
+                            .group_pss_bytes
+                            .get("tool")
+                            .is_some_and(|pss| *pss > 0);
+                        Some(sample.group_pss_bytes)
+                    },
                     working_set: Some(sample.working_set_bytes),
                     cpu_usec: Some(sample.usage_usec),
                 }),
@@ -548,7 +622,10 @@ fn sample_window(
         let point = match point {
             Some(point) => point,
             None => match client.send(Method::Get, "/v2/services", None) {
-                Ok(body) => services_point(&body, at),
+                Ok(body) => {
+                    busy |= tool_processes(&body).is_some_and(|tools| tools > 0);
+                    services_point(&body, at)
+                }
                 Err(_) => Point {
                     at,
                     ..Point::default()
@@ -561,7 +638,7 @@ fn sample_window(
         }
         std::thread::sleep(interval.saturating_sub(started.elapsed().saturating_sub(at)));
     }
-    (points, unreadable)
+    (points, unreadable, busy)
 }
 
 /// Runs the check: budgets from `budgets_path`, facts from andromedad,
@@ -605,7 +682,12 @@ pub(crate) fn run(
             seconds: window,
         }));
     }
-    let (points, unreadable) = sample_window(client, no_pss.is_none(), window, interval);
+    let (points, unreadable, busy) = sample_window(client, no_pss.is_none(), window, interval);
+    let idleness = if busy && idleness == Idleness::Idle {
+        Idleness::Busy
+    } else {
+        idleness
+    };
     let measured = summarize(&points);
     let authorize = services.and_then(|body| {
         let since_start = &body["latency"]["since_start"]["authorize"];
@@ -623,6 +705,7 @@ pub(crate) fn run(
         no_pss: no_pss.or(unreadable),
         authorize,
         startup: startup(health, services, startup_budget),
+        machine_memory: services.and_then(|body| body["limits"]["memory_limit_bytes"].as_u64()),
     };
     let items = judge(&budgets, idle, &form, &profile, &measured, &facts);
     Ok(Footprint {
@@ -718,6 +801,7 @@ authorize_p99_ms = 5
             no_pss: None,
             authorize: Some((9822, 3.1)),
             startup: Ok(3.4),
+            machine_memory: Some(6_442_450_944),
         }
     }
 
@@ -875,5 +959,51 @@ authorize_p99_ms = 5
         assert_eq!(point.pss, None);
         assert_eq!(point.working_set, Some(301_989_888));
         assert_eq!(point.cpu_usec, Some(2_000_000));
+    }
+
+    /// #285 review: a budget file that would turn a check off is refused.
+    #[test]
+    fn budgets_that_would_turn_a_check_off_are_refused() {
+        let with = |from: &str, to: &str| -> Result<Budgets, String> {
+            let text = BUDGETS.replacen(from, to, 1);
+            let budgets: Budgets =
+                toml::from_str(&text).map_err(|error| error.message().to_owned())?;
+            budgets.check()?;
+            Ok(budgets)
+        };
+        assert!(with("", "").is_ok());
+        for (from, to) in [
+            ("schema = 1", "schema = 2"),
+            (
+                "cpu_percent_of_one_core = 1.0",
+                "cpu_percent_of_one_core = nan",
+            ),
+            ("container_cli_seconds = 5", "container_cli_seconds = -1.0"),
+            ("authorize_p99_ms = 5", "authorize_p99_ms = inf"),
+            ("settle_seconds = 60\n", ""),
+            (
+                "settle_seconds = 60",
+                "settle_seconds = 60\nsettle_secs = 0",
+            ),
+            (
+                "{ name = \"tool\", pss_bytes = 0 }",
+                "{ name = \"tool\", pss_bytes = 0, extra = 1 }",
+            ),
+        ] {
+            assert!(with(from, to).is_err(), "{to}");
+        }
+    }
+
+    /// A group without its CPU time makes the sample's CPU unknown, never
+    /// zero (#285 review).
+    #[test]
+    fn cpu_is_unknown_when_a_group_lacks_it() {
+        let point = services_point(
+            &json!({"groups": [{"group": "kernel", "cpu_seconds": 1.5}, {"group": "tool", "cpu_seconds": null}]}),
+            Duration::from_secs(0),
+        );
+        assert_eq!(point.cpu_usec, None);
+        let point = services_point(&json!({"groups": []}), Duration::from_secs(0));
+        assert_eq!(point.cpu_usec, None);
     }
 }

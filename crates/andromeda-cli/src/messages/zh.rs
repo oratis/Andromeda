@@ -628,6 +628,10 @@ fn doctor(message: &DoctorMsg) -> String {
             measured,
             budget,
         } => format!("{} 实测 {measured}，超出预算（{budget}）", footprint_item(item)),
+        DoctorMsg::FootprintSkipped { item, note } => match note {
+            Some(note) => format!("{} 未判定（{}）", footprint_item(item), footprint_note(note)),
+            None => format!("{} 未判定", footprint_item(item)),
+        },
         DoctorMsg::FootprintBudgets { error } => {
             format!("无法读取足迹预算，未做测量：{error}")
         }
@@ -656,6 +660,7 @@ fn footprint_note(note: &FootprintNote) -> String {
         FootprintNote::Samples { count } => format!("{} 次", grouped(*count)),
         FootprintNote::Headroom { bytes: left } => format!("余量 {}", bytes(*left)),
         FootprintNote::ExcludesRuntime => "不含容器运行时".to_owned(),
+        FootprintNote::IdleUnknown => "无法判断是否空闲".to_owned(),
         FootprintNote::Restarted => "lisa 之后重启过".to_owned(),
         FootprintNote::Unreadable { error } => format!("无法读取：{error}"),
     }

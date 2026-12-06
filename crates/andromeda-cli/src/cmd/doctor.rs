@@ -44,7 +44,8 @@ pub(crate) struct DoctorArgs {
     /// the image's footprint budgets (PSS needs root).
     #[arg(long)]
     footprint: bool,
-    /// Budgets to judge against instead of the image's (with --footprint).
+    /// Budgets to judge against instead of the image's (with --footprint;
+    /// for tests and development).
     #[arg(long, value_name = "PATH", requires = "footprint")]
     budgets: Option<PathBuf>,
 }
@@ -1016,7 +1017,11 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
         &bodies,
         &checks,
         args.strict,
-        footprint.as_ref(),
+        match (&footprint, args.footprint) {
+            (_, false) => Part::NotAsked,
+            (Some(footprint), true) => Part::Measured(footprint),
+            (None, true) => Part::Unread,
+        },
     )
 }
 
@@ -1040,19 +1045,25 @@ fn footprint_checks(
         .unwrap_or_else(|| paths().footprint_budgets());
     match footprint::run(context.output, client, health, services, &path) {
         Ok(result) => {
-            for item in result
-                .items
-                .iter()
-                .filter(|item| item.status == Status::Fail)
-            {
-                checks.push(Check {
-                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
-                    status: Status::Fail,
-                    message: DoctorMsg::FootprintOver {
+            // A failed item fails; a skipped one is a skip, which
+            // `--strict` counts as a failure (#245; #285 review).
+            for item in &result.items {
+                let message = match item.status {
+                    Status::Fail => DoctorMsg::FootprintOver {
                         item: item.what.clone(),
                         measured: item.shown_measured(),
                         budget: item.shown_budget(),
                     },
+                    Status::Skip => DoctorMsg::FootprintSkipped {
+                        item: item.what.clone(),
+                        note: item.note.clone(),
+                    },
+                    Status::Pass | Status::Warn => continue,
+                };
+                checks.push(Check {
+                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
+                    status: item.status,
+                    message,
                 });
             }
             Some(result)
@@ -1068,6 +1079,15 @@ fn footprint_checks(
             None
         }
     }
+}
+
+/// The footprint part of a report.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    NotAsked,
+    /// `--footprint`, but its budgets could not be read.
+    Unread,
+    Measured(&'a Footprint),
 }
 
 /// The footprint section: its header and table (F06 §3.10).
@@ -1154,7 +1174,14 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict, None)
+            report(
+                output,
+                &json!(null),
+                &unread(),
+                &checks,
+                strict,
+                Part::NotAsked,
+            )
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1179,7 +1206,14 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict, None)
+            report(
+                output,
+                &json!(null),
+                &unread(),
+                &checks,
+                strict,
+                Part::NotAsked,
+            )
         }
         error => {
             let mut checks = vec![check(
@@ -1190,7 +1224,14 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict, None)
+            report(
+                output,
+                &json!(null),
+                &unread(),
+                &checks,
+                strict,
+                Part::NotAsked,
+            )
         }
     }
 }
@@ -1202,7 +1243,7 @@ fn report(
     bodies: &Map<String, Value>,
     checks: &[Check],
     strict: bool,
-    footprint: Option<&Footprint>,
+    footprint: Part<'_>,
 ) -> Result<(), CliError> {
     let status = exit_status(checks, strict);
     if output.json {
@@ -1215,8 +1256,11 @@ fn report(
             document[key] = value.clone();
         }
         document["checks"] = Value::Array(render_checks(output, checks));
-        if let Some(footprint) = footprint {
-            document["footprint"] = footprint.json();
+        match footprint {
+            Part::NotAsked => {}
+            // Asked for but unread: `null`, every key kept (T10 §4.6.2).
+            Part::Unread => document["footprint"] = Value::Null,
+            Part::Measured(footprint) => document["footprint"] = footprint.json(),
         }
         Output::data(&document)?;
         return finish(status, output);
@@ -1228,7 +1272,7 @@ fn report(
         profile: text(&health["image"]["profile"]),
     }))?;
     print_checks(output, checks)?;
-    if let Some(footprint) = footprint {
+    if let Part::Measured(footprint) = footprint {
         print_footprint(output, footprint)?;
     }
     finish(status, output)

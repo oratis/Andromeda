@@ -334,7 +334,7 @@ VM 的 `base` 组 =（`MemTotal − MemAvailable`）− 其余各组 PSS 之和�
    每个负载在自己的 `deadline_seconds` 内完成；记录 `memory.peak`；
 6. 无论成败输出 JSON 报告与 marker 行，并作为 artifact 上传。
 
-**阈值文件** `tests/footprint/budgets.toml`（体积与启动时间的预算也在这里，T12 引用，不另存一份）。
+**阈值文件** `tests/footprint/budgets.toml`（体积与启动时间的预算也在这里，T12 引用，不另存一份）。另有 `[latency] authorize_p99_ms`（02 §10 的授权判定 p99，由 `andromeda doctor --footprint` 在机内判定，T10-14）。
 02 §10 的 “MB” 一律按 MiB 解释，与 6 GiB 的限额单位一致（§9 问题 5）：
 
 ```toml

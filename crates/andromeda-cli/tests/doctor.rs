@@ -586,10 +586,14 @@ fn footprint_without_root_judges_what_andromedad_reports() {
     );
     assert_eq!(report["footprint"]["items"][2]["measured"], 288 << 20);
     assert_eq!(report["footprint"]["items"][5]["measured"], 3.4);
+    // Skipped items are skips in the checks, which `--strict` counts.
+    let listed = checks(&report);
+    assert_eq!(status_of(&listed, "footprint.kernel_pss"), "skip");
+    assert_eq!(status_of(&listed, "footprint.tool_pss"), "skip");
     assert!(
-        !checks(&report)
+        !listed
             .iter()
-            .any(|(name, _)| name.starts_with("footprint"))
+            .any(|(name, status)| name.starts_with("footprint") && status != "skip")
     );
 
     let output = doctor(
@@ -701,7 +705,7 @@ fn unreadable_budgets_are_a_warning() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(status_of(&checks(&report), "footprint"), "warn");
-    assert!(report.get("footprint").is_none());
+    assert_eq!(report["footprint"], Value::Null);
     let output = doctor(
         &server.path,
         bin.path(),
@@ -716,4 +720,54 @@ fn unreadable_budgets_are_a_warning() {
     assert_eq!(output.status.code(), Some(8));
     let output = doctor(&server.path, bin.path(), &["doctor", "--budgets", "/x"]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// ADR 0007 (#285 review): when idle cannot be told (no audit answer), or
+/// andromedad has just started, nothing that needs idle is judged, and
+/// `--strict` fails on those skips.
+#[test]
+fn unknown_or_settling_idle_is_not_judged() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let budgets = budgets.to_str().unwrap();
+    let mut routes = measurable(288 << 20, 0);
+    routes.retain(|(path, ..)| *path != "/v2/audit");
+    let server = serve(routes);
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["--json", "doctor", "--footprint", "--budgets", budgets],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["footprint"]["idle"], Value::Null);
+    let listed = items(&report);
+    assert_eq!(
+        listed[2],
+        (
+            "working_set".into(),
+            "skip".into(),
+            Some("idle_unknown".into())
+        )
+    );
+    assert_eq!(listed[3].2.as_deref(), Some("idle_unknown"));
+    let strict = doctor(
+        &server.path,
+        bin.path(),
+        &["doctor", "--strict", "--footprint", "--budgets", budgets],
+    );
+    assert_eq!(strict.status.code(), Some(8));
+
+    let mut routes = measurable(288 << 20, 0);
+    routes[0].2["uptime_seconds"] = json!(10);
+    let server = serve(routes);
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["--json", "doctor", "--footprint", "--budgets", budgets],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(items(&report)[2].2.as_deref(), Some("settling"));
 }

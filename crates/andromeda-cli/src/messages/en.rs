@@ -714,6 +714,14 @@ fn doctor(message: &DoctorMsg) -> String {
             "{} is {measured}, over its budget ({budget})",
             footprint_item(item)
         ),
+        DoctorMsg::FootprintSkipped { item, note } => match note {
+            Some(note) => format!(
+                "{} was not judged ({})",
+                footprint_item(item),
+                footprint_note(note)
+            ),
+            None => format!("{} was not judged", footprint_item(item)),
+        },
         DoctorMsg::FootprintBudgets { error } => {
             format!("the footprint budgets could not be read, so nothing was measured: {error}")
         }
@@ -742,6 +750,7 @@ fn footprint_note(note: &FootprintNote) -> String {
         FootprintNote::Samples { count } => format!("{} samples", grouped(*count)),
         FootprintNote::Headroom { bytes: left } => format!("{} left", bytes(*left)),
         FootprintNote::ExcludesRuntime => "without the container runtime".to_owned(),
+        FootprintNote::IdleUnknown => "idle could not be told".to_owned(),
         FootprintNote::Restarted => "lisa restarted since".to_owned(),
         FootprintNote::Unreadable { error } => format!("could not read: {error}"),
     }
