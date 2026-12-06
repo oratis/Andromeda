@@ -3,13 +3,13 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use andromeda_env::linux::mountinfo::{self, MountEntry};
 use andromeda_env::linux::mounts::{
-    DECLARED_RULE, HOME_BIND_RULE, HOST_DATA_RULE, MountContext, NOT_UTF8_RULE, OTHER_RULE,
-    OURS_RULE, RULES, SHARED_FS_RULE, SYSTEM_RULE, UNKNOWN_BIND_RULE, WAIVABLE_RULES, classify,
-    classify_one, mounts, personal_mounts, waivable,
+    DECLARED_RULE, HOME_BIND_RULE, HOME_MARKERS, HOST_DATA_RULE, MountContext, NOT_UTF8_RULE,
+    OTHER_RULE, OURS_RULE, RULES, SHARED_FS_RULE, SYSTEM_RULE, UNKNOWN_BIND_RULE, WAIVABLE_RULES,
+    WORKSPACE_HOME_RULE, classify, classify_one, home_markers, mounts, personal_mounts, waivable,
 };
 use andromeda_env::report::{MountClass, MountFinding, Reliability};
 use support::Tree;
@@ -35,6 +35,7 @@ fn ctx(declared: &[&str]) -> MountContext {
         .iter()
         .map(PathBuf::from)
         .collect(),
+        workspace: paths(&["/workspace", "/var/lib/andromeda/workspace"]),
     }
 }
 
@@ -166,7 +167,9 @@ const CASES: &[Case] = &[
     ("/mnt/data", "/", "xfs", HOST_DATA_RULE),
     ("/homework/x", "/", "ext4", OTHER_RULE),
     ("/mediax", "/", "ext4", OTHER_RULE),
-    ("/hostfs", "/", "ext4", OTHER_RULE),
+    ("/hostfs", "/", "ext4", HOST_DATA_RULE),
+    ("/rootfs", "/", "xfs", HOST_DATA_RULE),
+    ("/hostfsx", "/", "ext4", OTHER_RULE),
     ("/run/hostx", "/", "ext4", OTHER_RULE),
     // M4.
     ("/", "/", "overlay", SYSTEM_RULE),
@@ -261,7 +264,7 @@ fn expected(rule: &str) -> (MountClass, Option<Reliability>) {
         DECLARED_RULE | SHARED_FS_RULE | HOME_BIND_RULE => {
             (MountClass::Personal, Some(Reliability::High))
         }
-        NOT_UTF8_RULE | HOST_DATA_RULE | UNKNOWN_BIND_RULE => {
+        NOT_UTF8_RULE | HOST_DATA_RULE | WORKSPACE_HOME_RULE | UNKNOWN_BIND_RULE => {
             (MountClass::Personal, Some(Reliability::Medium))
         }
         SYSTEM_RULE => (MountClass::System, Some(Reliability::High)),
@@ -293,6 +296,17 @@ fn every_rule_is_listed_and_reachable() {
     let mut odd = entry("/", "/", "tmpfs");
     odd.mount_point = std::ffi::OsString::from_vec(b"/media/caf\xe9".to_vec()).into();
     reached.insert(classify_one(&odd, &c).1);
+    // M5h comes from `mounts`, which looks inside the workspace.
+    let tree = Tree::new()
+        .file(
+            "/proc/self/mountinfo",
+            "40 36 8:1 / /workspace rw - ext4 /dev/sdb rw\n",
+        )
+        .dir("/workspace/.ssh");
+    let found = mounts(&tree.fs(), &c, &mut Vec::new()).expect("the table is known");
+    let rules: Vec<&str> = found.iter().map(|f| f.rule.as_str()).collect();
+    assert_eq!(rules, [WORKSPACE_HOME_RULE]);
+    reached.insert(WORKSPACE_HOME_RULE);
     assert_eq!(reached, RULES.iter().copied().collect::<BTreeSet<_>>());
     assert_eq!(RULES.len(), reached.len(), "RULES has a duplicate");
 }
@@ -335,6 +349,7 @@ fn only_detected_rules_can_be_waived() {
             SHARED_FS_RULE,
             HOME_BIND_RULE,
             HOST_DATA_RULE,
+            WORKSPACE_HOME_RULE,
             UNKNOWN_BIND_RULE
         ]
     );
@@ -710,4 +725,222 @@ fn a_mount_point_that_is_not_utf8_is_known_personal_and_noted() {
         .collect();
     assert_eq!(ids, ["overlay_root"]);
     assert_eq!(notes, Vec::<String>::new());
+}
+
+/// A workspace mount of its own: a dedicated disk (root `/`).
+const WORKSPACE_DISK: &str = "\
+36 35 0:30 / / rw - overlay overlay rw
+40 36 8:17 / /workspace rw - ext4 /dev/sdb1 rw
+";
+
+fn workspace_finding(fs: &dyn andromeda_env::hostfs::HostFs) -> (MountFinding, Vec<String>) {
+    let mut notes = Vec::new();
+    let found = mounts(fs, &ctx(&[]), &mut notes).expect("the table is known");
+    let ws = found
+        .into_iter()
+        .find(|f| f.mount_point == Path::new("/workspace"))
+        .expect("the workspace is listed");
+    (ws, notes)
+}
+
+fn assert_home_like(fs: &dyn andromeda_env::hostfs::HostFs, marker: &str) {
+    let (ws, notes) = workspace_finding(fs);
+    assert_eq!(
+        (ws.class, ws.rule.as_str(), ws.reliability),
+        (
+            MountClass::Personal,
+            WORKSPACE_HOME_RULE,
+            Some(Reliability::Medium)
+        ),
+        "{marker}"
+    );
+    assert_eq!(notes.len(), 1, "{marker}: {notes:?}");
+    assert!(
+        notes[0].contains("workspace mount /workspace looks like a home directory")
+            && notes[0].contains(marker)
+            && notes[0].contains("Mount a project directory"),
+        "{marker}: {notes:?}"
+    );
+    assert_eq!(
+        personal_mounts(std::slice::from_ref(&ws), &[], &[]),
+        [PathBuf::from("/workspace")],
+        "{marker}"
+    );
+}
+
+/// The markers that are directories; the rest are files.
+const DIR_MARKERS: &[&str] = &[".ssh", ".gnupg", ".password-store", ".config/gcloud"];
+
+/// `-v ~:/workspace` with the home its own filesystem (systemd-homed, a
+/// per-user ZFS dataset): each credential at the top level makes the
+/// workspace personal data, though the path is ours and the root is `/`.
+#[test]
+fn a_workspace_that_is_a_home_is_personal() {
+    for marker in HOME_MARKERS {
+        let tree = Tree::new()
+            .file("/proc/self/mountinfo", WORKSPACE_DISK)
+            .file("/workspace/README.md", "x");
+        let at = format!("/workspace/{marker}");
+        let tree = if DIR_MARKERS.contains(marker) {
+            tree.dir(&at)
+        } else {
+            tree.file(&at, "secret")
+        };
+        assert_home_like(&tree.fs(), marker);
+    }
+}
+
+/// `-v /:/workspace`: a host root.
+#[test]
+fn a_workspace_that_is_a_host_root_is_personal() {
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", WORKSPACE_DISK)
+        .file("/workspace/etc/passwd", "root:x:0:0::/root:/bin/sh\n")
+        .dir("/workspace/usr/bin");
+    assert_home_like(&tree.fs(), "etc/passwd");
+}
+
+/// `-v /home:/workspace` with `/home` on its own partition: homes one
+/// level down, whether `andromedad` can read them or not.
+#[test]
+fn a_workspace_that_is_a_tree_of_homes_is_personal() {
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", WORKSPACE_DISK)
+        .dir("/workspace/lost+found")
+        .file("/workspace/alice/.kube/config", "x");
+    assert_home_like(&tree.fs(), "*/.kube/config");
+
+    // bob's home is 0700 and not ours: what cannot be read is not shown
+    // harmless. The note never names bob.
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", WORKSPACE_DISK)
+        .dir("/workspace/bob/Documents");
+    let fs = Unlistable {
+        inner: tree.fs(),
+        path: PathBuf::from("/workspace/bob"),
+    };
+    assert_home_like(&fs, "a top-level directory that cannot be listed");
+    let (_, notes) = workspace_finding(&fs);
+    assert!(!notes[0].contains("bob"), "{notes:?}");
+    // So is a workspace that cannot be listed at all.
+    let fs = Unlistable {
+        inner: tree.fs(),
+        path: PathBuf::from("/workspace"),
+    };
+    assert_eq!(
+        home_markers(&fs, Path::new("/workspace")),
+        ["a workspace that cannot be listed"]
+    );
+}
+
+/// A named volume at the workspace and a whole filesystem under it are
+/// looked into too; `ANDROMEDA_HOME` is not a workspace (LISA's home is in
+/// it).
+#[test]
+fn every_workspace_mount_is_looked_into_and_nothing_else() {
+    let tree = Tree::new()
+        .file(
+            "/proc/self/mountinfo",
+            "36 35 0:30 / / rw - overlay overlay rw\n\
+             40 36 8:1 /var/lib/docker/volumes/ws/_data /workspace rw - ext4 /dev/sda1 rw\n\
+             41 40 8:33 / /workspace/old-laptop rw - ext4 /dev/sdc1 rw\n\
+             42 36 8:1 /var/lib/docker/volumes/state/_data /var/lib/andromeda rw - ext4 /dev/sda1 rw\n",
+        )
+        .file("/workspace/.aws/credentials", "x")
+        .file("/workspace/old-laptop/etc/passwd", "x")
+        .file("/var/lib/andromeda/lisa/.ssh/known_hosts", "x")
+        .file("/var/lib/andromeda/.ssh/config", "x");
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).expect("the table is known");
+    let rules: Vec<(&str, &str)> = found
+        .iter()
+        .map(|f| (f.mount_point.to_str().unwrap(), f.rule.as_str()))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("/", SYSTEM_RULE),
+            ("/workspace", WORKSPACE_HOME_RULE),
+            ("/workspace/old-laptop", WORKSPACE_HOME_RULE),
+            ("/var/lib/andromeda", OURS_RULE),
+        ]
+    );
+    assert_eq!(notes.len(), 2, "{notes:?}");
+}
+
+/// Projects keep build files in `.docker/`, `azd` keeps `.azure/`, a
+/// symlink may point anywhere: none of that is a home. Such a workspace
+/// stays ours, with no note.
+#[test]
+fn a_project_workspace_stays_ours() {
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", WORKSPACE_DISK)
+        .dir("/workspace/lost+found")
+        .file("/workspace/app/.docker/Dockerfile", "FROM x")
+        .file("/workspace/app/.azure/dev/.env", "x")
+        .file("/workspace/app/.config/nvim/init.lua", "x")
+        .file("/workspace/app/etc/app.conf", "x")
+        .file("/workspace/app/src/main.rs", "x")
+        .file("/workspace/notes.ssh", "x")
+        .file("/workspace/.gitignore", ".ssh\n")
+        .file("/elsewhere/.ssh/id_rsa", "x");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        tree.path().join("elsewhere"),
+        tree.path().join("workspace/link"),
+    )
+    .unwrap();
+    let (ws, notes) = workspace_finding(&tree.fs());
+    assert_eq!((ws.class, ws.rule.as_str()), (MountClass::Ours, OURS_RULE));
+    assert_eq!(notes, Vec::<String>::new());
+    // A mount point that is not visible from here: nothing to hide.
+    let tree = Tree::new().file("/proc/self/mountinfo", WORKSPACE_DISK);
+    let (ws, notes) = workspace_finding(&tree.fs());
+    assert_eq!((ws.rule.as_str(), notes.len()), (OURS_RULE, 0));
+}
+
+/// The operator can waive it (Ring 1 `not_personal`), as the other
+/// detected rules.
+#[test]
+fn a_home_like_workspace_can_be_waived() {
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", WORKSPACE_DISK)
+        .dir("/workspace/.gnupg");
+    let (ws, _) = workspace_finding(&tree.fs());
+    assert!(waivable(&ws.rule));
+    assert_eq!(
+        personal_mounts(&[ws], &[], &paths(&["/workspace"])),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// A fixture in which one directory cannot be listed or searched, as the
+/// home of another account for `andromedad`, whoever runs the test.
+struct Unlistable {
+    inner: andromeda_env::hostfs::FixtureFs,
+    path: PathBuf,
+}
+
+impl andromeda_env::hostfs::HostFs for Unlistable {
+    fn read_bytes(&self, path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+        self.inner.read_bytes(path, max_bytes)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        if path != self.path && path.starts_with(&self.path) {
+            return false;
+        }
+        self.inner.exists(path)
+    }
+    fn list(&self, path: &Path) -> std::io::Result<Vec<String>> {
+        if path == self.path {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        self.inner.list(path)
+    }
+    fn kind(&self, path: &Path) -> Option<andromeda_env::hostfs::FileKind> {
+        self.inner.kind(path)
+    }
+    fn owner_uid(&self, path: &Path) -> Option<u32> {
+        self.inner.owner_uid(path)
+    }
 }

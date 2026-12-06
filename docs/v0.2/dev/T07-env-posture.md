@@ -234,22 +234,31 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 | M1 | 挂载点等于或位于部署配置 `[posture] personal_mounts` 中某项之下 | `Personal`（声明） | 高 |
 | M2 | 文件系统类型属于共享目录、网络或可移动介质类：`virtiofs`、`9p`、`vboxsf`、`vmhgfs`、`fuse.vmhgfs-fuse`、`prl_fs`、`fakeowner`、`fuse.grpcfuse`、`fuse.sshfs`、`nfs`、`nfs4`、`cifs`、`smb3`、`smbfs`、`ceph`、`glusterfs`、`afs`、`lustre`、`beegfs`、`gpfs`、`fuseblk`、`vfat`、`exfat`、`ntfs`、`ntfs3`；或其他任何 FUSE 类型（`fuse`、`fuse.*`，如 rclone、s3fs、gcsfuse、`fuse.osxfs`）。例外：系统 FUSE（`fuse.lxcfs`、`fusectl`、`fuse.fuse-overlayfs`）与挂在 `/proc`、`/sys` 之下的 FUSE；挂在 `/boot`、`/efi` 之下的 `vfat`（EFI 系统分区） | `Personal`（共享、网络或可移动） | 高 |
 | M3 | root 字段以 `/home/`、`/Users/`、`/root/` 开头，或匹配 `^/mnt/[a-z]/Users/`（WSL）；rootless 命名卷除外（见下） | `Personal`（宿主家目录绑定） | 高 |
-| M3b | 整盘，且挂载点等于或位于 `/home`、`/Users`、`/root`、`/host`、`/run/host`、`/media`、`/run/media`、`/mnt` 之下 | `Personal`（宿主数据目录） | 中 |
+| M3b | 整盘，且挂载点等于或位于 `/home`、`/Users`、`/root`、`/host`、`/hostfs`、`/rootfs`、`/run/host`、`/media`、`/run/media`、`/mnt` 之下 | `Personal`（宿主数据目录） | 中 |
 | M4 | 以下任一：挂载点为 `/`（root 不限：btrfs 子卷、ostree 部署）；挂载点等于或位于 `/proc`、`/sys` 之下；伪文件系统 `proc sysfs devtmpfs devpts mqueue cgroup cgroup2 securityfs debugfs tracefs bpf hugetlbfs nsfs fusectl fuse.lxcfs`（root 不限）；整盘且挂载点为 `/dev`、`/run`、`/tmp`；整盘且类型为能装数据的 `tmpfs overlay fuse.fuse-overlayfs autofs`；挂载点等于或位于运行时绑定 `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/run/.containerenv`、`/run/secrets`、`/var/run/secrets/kubernetes.io/serviceaccount` 之下 | `System` | 高 |
 | M5 | 挂载点是 `ANDROMEDA_HOME` 或工作区，且不满足 M6（整盘或容器卷） | `Ours` | 高 |
+| M5h | 挂载点等于或位于工作区之下、按 M5 或 M7 归类（整盘或容器卷），且里面看起来是家目录、一组家目录或宿主根目录（见下） | `Personal`（工作区里是家目录或宿主根） | 中 |
 | M6 | 绑定挂载（root ≠ `/`），且 root 不是容器卷：不以 `/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/` 开头，也不是 rootless 命名卷；root 含 `..` 时不算容器卷 | `Personal`（未知来源的绑定） | 中 |
 | M7 | 其他（如挂在别处的整盘、PVC、容器卷） | `Other`，只报告 | — |
 
 - M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
-- M5 不替来源担保：挂载点是我们的路径，说明不了挂进来的是什么。所以只有整盘（如 PVC）或容器卷才是 `Ours`，其他绑定先按 M6 判成个人数据。M3 认不出的家目录绑定因此仍是 `Personal`（M6，中）：宿主 `/home` 是独立分区（root 为 `/alice/code`）、Ubuntu btrfs 的 `@home` 子卷（`/@home/alice/code`）、root 用户的 `-v ~:/workspace`（root 为 `/root`）、`-v /home:/workspace`（root 为 `/home`）。同一个 `/workspace`，root 是命名卷时才是 `Ours`。残余：整个文件系统挂在工作区路径上时仍算 `Ours`，因为专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主独立 `/home` 分区在 mountinfo 里无法区分，两者的 root 都是 `/`；后者由部署者负责，必要时用 Ring 0 的 `personal_mounts` 声明。
+- M5 不替来源担保：挂载点是我们的路径，说明不了挂进来的是什么。所以只有整盘（如 PVC）或容器卷才是 `Ours`，其他绑定先按 M6 判成个人数据。M3 认不出的家目录绑定因此仍是 `Personal`（M6，中）：宿主 `/home` 是独立分区（root 为 `/alice/code`）、Ubuntu btrfs 的 `@home` 子卷（`/@home/alice/code`）、root 用户的 `-v ~:/workspace`（root 为 `/root`）、`-v /home:/workspace`（root 为 `/home`）。同一个 `/workspace`，root 是命名卷时才是 `Ours`。
+- M5h 补上 mountinfo 分不出来的情况：整个文件系统挂在工作区上时 root 也是 `/`，专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主数据看起来一样。例如宿主 `/home` 是独立分区时的 `-v /home:/workspace`、home 自成文件系统时（systemd-homed、zsys 的每用户 ZFS dataset）的 `-v ~:/workspace`、`-v /:/workspace`。所以 M5 或 M7 归类之后，`mounts()` 经 `HostFs` 看一眼工作区里的每个这类挂载（工作区本身与其下的整盘，如 `/workspace/old-laptop`；`ANDROMEDA_HOME` 不看，LISA 的家目录在里面）：
+  - 顶层有家目录才有的凭据（`mounts::HOME_MARKERS`）：`.ssh`、`.gnupg`、`.password-store`、`.netrc`、`.git-credentials`、`.aws/credentials`、`.aws/config`、`.azure/azureProfile.json`、`.config/gcloud`、`.kube/config`、`.docker/config.json`。名字本身说明问题的看目录，否则看凭据文件本身：项目里放构建文件的 `.docker/`、`azd` 的 `.azure/` 不算。
+  - 顶层有 `etc/passwd`（宿主根目录）。
+  - 下一层的某个目录里有上面的凭据（一组家目录）。
+  - 工作区本身或顶层某个目录列不出来：别的账户的家目录通常是 0700 或 0750，`andromedad` 读不了；查不了的不算无害。`lost+found` 跳过（ext4 的每个文件系统根都有），不存在的不算。
+  - 只看到下一层，不跟随符号链接；最多看前 1024 个顶层条目，超过时也算命中。
+  命中时归为 M5h，记一条 `notes`，列出命中的标志（不写目录名，避免带出用户名），并提示改为挂载项目目录。M5h 可以用 Ring 1 的 `not_personal` 豁免（误判时，例如工作区里克隆了带 `.ssh/` 的 dotfiles 仓库）。§4.5 据此把姿态判为 `personal`，并报 `workspace_looks_like_home`（§4.6）。工作区照常可用：与 `-v ~/code:/workspace`（M3）一样，执行时由授权覆盖的个人挂载不隐藏（T06 §4.11）。
+- **部署要求**：工作区应当挂载项目目录或专用卷，不要挂整个家目录、整个 `/home` 或宿主根目录。挂了的话，M3、M6 或 M5h 会把它判为个人数据，姿态因此是 `personal`。
 - M4 对能装数据的文件系统只认整盘。从 tmpfs 的 `$XDG_RUNTIME_DIR` 或 `/tmp` 绑定出来的东西（`-v $SSH_AUTH_SOCK:/ssh-agent`、`-v /run/user/1000/gnupg:…`、tmpfs `/tmp` 上的 `-v /tmp/data:/data`）与 ext4 上同样的绑定一样落到 M6。固定挂载点 `/dev`、`/run`、`/tmp` 同样只认整盘，绑到 `/tmp` 的宿主目录也落到 M6。运行时自己注入的东西另有覆盖：podman 从 `/run` 的 tmpfs 绑进来的 `/run/.containerenv`、`/etc/hosts` 等属于运行时绑定；运行时用 `/dev/null` 或空 tmpfs 遮住的 `/proc/kcore`、`/sys/firmware` 等位于 `/proc`、`/sys` 之下（runc 不允许把别的目录绑进 `/proc`）。
-- M2 与 M3b 同样是失败关闭。FUSE（rclone、s3fs、gcsfuse 等）可以挂任何东西，U 盘类与网络文件系统装的多是用户数据，都按个人数据处理。整盘挂在宿主存放用户数据的位置也是：`-v /home:/home` 且宿主 `/home` 是独立分区，`-v /:/host`，toolbox 与 distrobox 的 `/run/host`，可移动磁盘。代价是噪声，例如 Azure VM 挂在 `/mnt` 的临时盘、Kubernetes 的 CephFS 卷也算个人数据，操作员用 Ring 1 的 `not_personal` 放宽（§4.7）。
+- M2 与 M3b 同样是失败关闭。FUSE（rclone、s3fs、gcsfuse 等）可以挂任何东西，U 盘类与网络文件系统装的多是用户数据，都按个人数据处理。整盘挂在宿主存放用户数据的位置也是：`-v /home:/home` 且宿主 `/home` 是独立分区，`-v /:/host`，监控代理惯用的 `-v /:/hostfs`（Metricbeat）与 `-v /:/rootfs`（cAdvisor），toolbox 与 distrobox 的 `/run/host`，可移动磁盘。代价是噪声，例如 Azure VM 挂在 `/mnt` 的临时盘、Kubernetes 的 CephFS 卷也算个人数据，操作员用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - rootless podman 与 rootless Docker 的命名卷在用户家目录下。root 恰为 `/home/<用户>/.local/share/containers/storage/volumes/<卷名>/_data` 或 `/home/<用户>/.local/share/docker/volumes/<卷名>/_data`（`/root/…` 同理，其后可以再跟卷内路径）时按容器卷处理，既不是 M3 也不是 M6；家目录下的其他路径，包括形状不符或含 `..` 的，仍是 M3。
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：M3 只认 root 的写法，宿主 `/home` 是独立分区或 btrfs 子卷时认不出，落到 M6（中，仍是个人数据）。最可靠的方式始终是在部署配置里声明。
-- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的可豁免项，再并上部署配置声明的全部路径，按路径排序去重。可豁免的只有检测项 M2、M3、M3b、M6（`mounts::WAIVABLE_RULES`，是白名单）；M0、M1 与以后新增的规则（如 §4.11 macOS guest 的 `host_declared`）都不可豁免。声明的路径总是计入，不论它是不是挂载点、是否位于某个被豁免的挂载之内、挂载表是否读得到：声明 `/data/personal` 而挂载的是 `/data`（M6）时，即使 `not_personal = ["/data"]`，`personal_mounts` 仍含 `/data/personal`。没有任何挂载点等于或位于其下的声明路径各记一条 `notes`。
+- `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的可豁免项，再并上部署配置声明的全部路径，按路径排序去重。可豁免的只有检测项 M2、M3、M3b、M5h、M6（`mounts::WAIVABLE_RULES`，是白名单）；M0、M1 与以后新增的规则（如 §4.11 macOS guest 的 `host_declared`）都不可豁免。声明的路径总是计入，不论它是不是挂载点、是否位于某个被豁免的挂载之内、挂载表是否读得到：声明 `/data/personal` 而挂载的是 `/data`（M6）时，即使 `not_personal = ["/data"]`，`personal_mounts` 仍含 `/data/personal`。没有任何挂载点等于或位于其下的声明路径各记一条 `notes`。
 - M0 是失败关闭：报告里的路径用 U+FFFD 替换了非法字节，与真实路径对不上，按这个路径既证明不了无害，也隐藏不了它。所以不论文件系统类型，一律按个人数据处理、不可用 `not_personal` 放宽，并让姿态拿不到 `PersonalDataHidden`（§4.5）。
-- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。规则码与理由是该文件的常量，`RULES` 列出全部，`MountFinding.rule` 取其一；golden 里出现的每个 `rule` 都由测试核对在 `RULES` 之内。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算，`/run/secretsX`、`/etc/hostsx` 不算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件、超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）、有解析不了的行或一条挂载都没有时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表或部分表：空表等于断言“没有个人数据”，跳过的行里可能正是个人数据，而这些情况只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知，也不会让采集失败：解析时挂载点保留原字节，归类为 M0；`MountFinding.mount_point` 把非法字节显示为 U+FFFD（`root` 等其余字段同样），报告因此总能序列化；每个这样的挂载点记一条 `notes`，写明它不是 UTF-8、按无法隐藏的个人数据处理。
+- 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。规则码与理由是该文件的常量，`RULES` 列出全部，`MountFinding.rule` 取其一；golden 里出现的每个 `rule` 都由测试核对在 `RULES` 之内。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算，`/run/secretsX`、`/etc/hostsx` 不算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写，M5h 的 `workspace` 只含工作区的每个拼写（`MountContext`）。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件、超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）、有解析不了的行或一条挂载都没有时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表或部分表：空表等于断言“没有个人数据”，跳过的行里可能正是个人数据，而这些情况只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知，也不会让采集失败：解析时挂载点保留原字节，归类为 M0；`MountFinding.mount_point` 把非法字节显示为 U+FFFD（`root` 等其余字段同样），报告因此总能序列化；每个这样的挂载点记一条 `notes`，写明它不是 UTF-8、按无法隐藏的个人数据处理。
 
 ### 4.4 边界裁决
 
@@ -323,6 +332,7 @@ determined_at = now
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
 | `personal_data_unhidden` | 安全 | `kind = personal`、`personal_mounts` 非空，且特征集合里没有 `PersonalDataHidden` | 个人数据对工具可见；T01 规则下 L2 不满足 |
+| `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
 | `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
@@ -339,7 +349,7 @@ determined_at = now
 |---|---|---|---|---|
 | Ring 0 | `/etc/andromeda/andromedad.toml` `[posture]`（T04 §4.2） | `personal_mounts`（追加声明）、`force_kind = "personal"` | 只能调严 | root 修改后重启 `andromedad` |
 | Ring 1 | `harness.toml` `[posture]`（§10 #2） | `force_kind = "personal"` | 调严 | 变更管线自动放行（T02 §4.10 第 6 行） |
-| Ring 1 | 同上 | `not_personal`（把检测到的 M2/M3/M3b/M6 挂载声明为非个人数据） | 放宽 | Ring 1 `loosen`：经人控面带外确认（T02 §4.10 第 4、5 行） |
+| Ring 1 | 同上 | `not_personal`（把检测到的 M2/M3/M3b/M5h/M6 挂载声明为非个人数据） | 放宽 | Ring 1 `loosen`：经人控面带外确认（T02 §4.10 第 4、5 行） |
 | Ring 1 | 同上 | `assume_boundary = "container" \| "vm"`（仅当检测为 `unknown` 时生效） | 放宽 | 同上 |
 
 ```toml

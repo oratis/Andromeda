@@ -2,10 +2,11 @@
 //! down; the first match decides. What cannot be proven harmless counts as
 //! personal data.
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use super::mountinfo::{self, MountEntry};
-use crate::hostfs::HostFs;
+use crate::hostfs::{FileKind, HostFs};
 use crate::report::{MountClass, MountFinding, Reliability};
 
 /// The rule for a mount point that is not UTF-8 (M0). The report shows it
@@ -28,13 +29,18 @@ pub const SYSTEM_RULE: &str = "M4 system mount";
 /// `ANDROMEDA_HOME` or the workspace, as a whole filesystem or a container
 /// volume (M5).
 pub const OURS_RULE: &str = "M5 Andromeda volume";
+/// A workspace mount that holds a home directory, a tree of homes or a
+/// host root (M5h): our path, someone's personal data. Applied by
+/// [`mounts`], which can look inside, to the workspace's M5 and M7 mounts.
+pub const WORKSPACE_HOME_RULE: &str = "M5h workspace holds a home or a host root";
 /// A bind whose source is neither a whole filesystem nor a container
 /// volume (M6).
 pub const UNKNOWN_BIND_RULE: &str = "M6 bind of unknown origin";
 /// Anything else: reported, nothing concluded (M7).
 pub const OTHER_RULE: &str = "M7 other";
 
-/// Every rule [`classify_one`] can return, in evaluation order.
+/// Every rule a finding can carry, in evaluation order: those
+/// [`classify_one`] returns, and M5h, which [`mounts`] applies after it.
 pub const RULES: &[&str] = &[
     NOT_UTF8_RULE,
     DECLARED_RULE,
@@ -43,6 +49,7 @@ pub const RULES: &[&str] = &[
     HOST_DATA_RULE,
     SYSTEM_RULE,
     OURS_RULE,
+    WORKSPACE_HOME_RULE,
     UNKNOWN_BIND_RULE,
     OTHER_RULE,
 ];
@@ -54,6 +61,7 @@ pub const WAIVABLE_RULES: &[&str] = &[
     SHARED_FS_RULE,
     HOME_BIND_RULE,
     HOST_DATA_RULE,
+    WORKSPACE_HOME_RULE,
     UNKNOWN_BIND_RULE,
 ];
 
@@ -139,18 +147,43 @@ pub const RUNTIME_BINDS: &[&str] = &[
 ];
 /// Where a host keeps user data: a whole filesystem mounted at or under
 /// one of these (`-v /home:/home` with `/home` on its own partition,
-/// `-v /:/host`, toolbox's `/run/host`, removable disks) is personal
+/// `-v /:/host`, toolbox's `/run/host`, the `-v /:/hostfs` and
+/// `-v /:/rootfs` of monitoring agents, removable disks) is personal
 /// (M3b).
 pub const HOST_DATA_POINTS: &[&str] = &[
     "/home",
     "/Users",
     "/root",
     "/host",
+    "/hostfs",
+    "/rootfs",
     "/run/host",
     "/media",
     "/run/media",
     "/mnt",
 ];
+/// What a home directory holds and a project does not (M5h): keys,
+/// credential stores and cloud logins. A directory where its name is
+/// telling, otherwise the credential file itself, so that a project's
+/// `.docker/` build files or `azd`'s `.azure/` do not count.
+pub const HOME_MARKERS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".password-store",
+    ".netrc",
+    ".git-credentials",
+    ".aws/credentials",
+    ".aws/config",
+    ".azure/azureProfile.json",
+    ".config/gcloud",
+    ".kube/config",
+    ".docker/config.json",
+];
+/// What a host's root filesystem holds (M5h: `-v /:/workspace`).
+pub const HOST_ROOT_MARKERS: &[&str] = &["etc/passwd"];
+/// Most top-level entries of a workspace M5h looks into; the rest are
+/// noted as not checked.
+pub const MAX_WORKSPACE_ENTRIES: usize = 1024;
 /// Where container runtimes keep named volumes; binds from here are not
 /// host data (M6).
 pub const VOLUME_PREFIXES: &[&str] = &[
@@ -178,6 +211,9 @@ pub struct MountContext {
     pub declared_personal: Vec<PathBuf>,
     /// `ANDROMEDA_HOME` and every spelling of the workspace (M5).
     pub ours: Vec<PathBuf>,
+    /// Every spelling of the workspace, also in `ours`: mounts at or under
+    /// it are looked into for a home or a host root (M5h).
+    pub workspace: Vec<PathBuf>,
 }
 
 /// `path` is one of `prefixes` or under one, by path components.
@@ -325,6 +361,66 @@ pub fn classify_one(
     (MountClass::Other, OTHER_RULE, None)
 }
 
+/// Why the workspace mount at `point` looks like a home directory, a tree
+/// of homes or a host root (M5h); empty when it does not. Looks at the top
+/// level for [`HOME_MARKERS`] and [`HOST_ROOT_MARKERS`], and one level down
+/// for [`HOME_MARKERS`] (`-v /home:/workspace` with `/home` on its own
+/// partition). Never follows a symlink to a child. What cannot be checked
+/// is not shown harmless: a workspace that cannot be listed, or a top-level
+/// directory that cannot be (the home of another account usually is not
+/// readable by `andromedad`), counts too, unless it does not exist (gone
+/// between the listing and the check, or not visible from here: nothing
+/// there to hide); `lost+found` is skipped, every filesystem root on ext4
+/// has one. The result names markers, never the entries they were found
+/// in (user names).
+#[must_use]
+pub fn home_markers(fs: &dyn HostFs, point: &Path) -> Vec<String> {
+    let mut found: Vec<String> = HOME_MARKERS
+        .iter()
+        .chain(HOST_ROOT_MARKERS)
+        .filter(|m| fs.exists(&point.join(m)))
+        .map(|m| (*m).to_owned())
+        .collect();
+    let names = match fs.list(point) {
+        Ok(names) => names,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return found,
+        Err(_) => {
+            found.push("a workspace that cannot be listed".to_owned());
+            return found;
+        }
+    };
+    let mut add = |marker: String| {
+        if !found.contains(&marker) {
+            found.push(marker);
+        }
+    };
+    for name in names.iter().take(MAX_WORKSPACE_ENTRIES) {
+        let child = point.join(name);
+        if name == "lost+found" || fs.kind(&child) != Some(FileKind::Dir) {
+            continue;
+        }
+        match fs.list(&child) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                add("a top-level directory that cannot be listed".to_owned());
+                continue;
+            }
+        }
+        for marker in HOME_MARKERS {
+            if fs.exists(&child.join(marker)) {
+                add(format!("*/{marker}"));
+            }
+        }
+    }
+    if names.len() > MAX_WORKSPACE_ENTRIES {
+        add(format!(
+            "more than {MAX_WORKSPACE_ENTRIES} top-level entries (the rest not checked)"
+        ));
+    }
+    found
+}
+
 /// Classify a parsed mount table. A mount point that is not UTF-8 is
 /// reported with U+FFFD for the invalid bytes (rule M0).
 #[must_use]
@@ -352,7 +448,10 @@ pub fn classify(entries: &[MountEntry], ctx: &MountContext) -> Vec<MountFinding>
 /// so a mount point that is not UTF-8 does not make it unknown: it is noted
 /// and classified as personal data that cannot be hidden (M0). A declared
 /// personal path with no mount at or under it is noted too; it stays
-/// personal data (see [`personal_mounts`]).
+/// personal data (see [`personal_mounts`]). A whole filesystem or volume
+/// at or under the workspace (M5, M7) that holds a home or a host root
+/// ([`home_markers`]) is personal data (M5h), with a note naming the
+/// markers.
 pub fn mounts(
     fs: &dyn HostFs,
     ctx: &MountContext,
@@ -396,7 +495,29 @@ pub fn mounts(
             ));
         }
     }
-    Some(classify(&entries, ctx))
+    let mut findings = classify(&entries, ctx);
+    for finding in &mut findings {
+        let at_workspace = ctx
+            .workspace
+            .iter()
+            .any(|w| finding.mount_point.starts_with(w));
+        if !at_workspace || ![OURS_RULE, OTHER_RULE].contains(&finding.rule.as_str()) {
+            continue;
+        }
+        let markers = home_markers(fs, &finding.mount_point);
+        if markers.is_empty() {
+            continue;
+        }
+        notes.push(format!(
+            "workspace mount {} looks like a home directory or a host root ({}); it counts as personal data. Mount a project directory as the workspace, not a home or a whole disk",
+            finding.mount_point.display(),
+            markers.join(", ")
+        ));
+        finding.class = MountClass::Personal;
+        WORKSPACE_HOME_RULE.clone_into(&mut finding.rule);
+        finding.reliability = Some(Reliability::Medium);
+    }
+    Some(findings)
 }
 
 /// The posture's `personal_mounts`: every mount classified as personal,
