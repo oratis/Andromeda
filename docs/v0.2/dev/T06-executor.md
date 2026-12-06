@@ -1146,7 +1146,7 @@ M1 合计约 50.5 人日。
 | 6 | 00 §2.2 | 登记 `agent` 的 HOME 为 `/workspace/.home`（在状态卷内，随工作区保留） | 按此写 |
 | 7 | 00 §3.1–§3.3、§5 | 登记 `/usr/lib/andromeda/sandbox/profiles/`（Ring 0 档位）；`/run/andromeda-sandbox/`（0700 root，助手私有）；`kernel/exec/inflight.json`；`cache/exec/<id>/`；档位名格式 `^[a-z][a-z0-9-]{0,31}$`；执行 ID 为 UUID v4 | 按此写 |
 | 8 | T04 §4.3、§4.11 | 启动第 7 步只采集环境，姿态在第 11 步握手之后判定并写 `posture.determined`（否则启动时写两次、刚签的信封立即失效）；`andromeda-init` 增加：建 `/run/andromeda-sandbox`、cgroup 预置（§4.10.1）、建 `/run/user/<agent UID>`、以 `kernel-daemon` 档位经启动器启动 `andromedad` | 按此写 |
-| 9 | T04 §4.2、T12 | `/etc/andromeda` 设为 0750 root:andromeda（T02 `deploy_config` 拒绝根的 DAC 落点）；镜像带 `nftables`；镜像内不留 setuid 程序 | — |
+| 9 | T04 §4.2、T12 | `/etc/andromeda` 设为 0750 root:andromeda（T02 `deploy_config` 拒绝根的 DAC 落点）；镜像带 `nftables`；镜像内不留 setuid 程序 | 不留 setuid 程序：**已决定**（仓库所有者授权的协调会话，2026-12-06）。`cli` 镜像去掉 13 个 setuid/setgid 文件的权限位，白名单为空（T12 §4.15、§9 问题 7） |
 | 10 | T01 §4.4 | `EnvPolicy::Explicit` 的不变量增加：不得含保留名 `ANDROMEDA_*`、`*_PROXY`（大小写不敏感） | 执行器在 §4.12.4 拒绝 |
 | 11 | T03 | 提供 `authorized_execute(session, call)` 与原子的 `consume_execute(session, call, exec_id)` | 按 §4.12.3 |
 | 12 | T01 §4.9 | `PersonalDataHidden` 的定义补一句：“人经批准或操作员直接授予的个人数据路径除外”；否则批准访问共享目录的执行会因此不满足 L2 | 按 §4.11 |
