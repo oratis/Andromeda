@@ -793,6 +793,23 @@ pub struct Recovered {
     pub outcome: Recovery,
 }
 
+impl Recovered {
+    /// The journal stays until the caller has recorded this and calls
+    /// [`acknowledge`]: an activation, or a rollback whose packages may
+    /// still be installed (its undo failed or left some for the operator).
+    #[must_use]
+    pub const fn awaits_acknowledge(&self) -> bool {
+        matches!(
+            self.outcome,
+            Recovery::Activated
+                | Recovery::RolledBack {
+                    packages: PackagesBack::Failed(_) | PackagesBack::Unknown(_),
+                    ..
+                }
+        )
+    }
+}
+
 /// Which side of the switch an interrupted apply was on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovery {
@@ -896,17 +913,21 @@ pub fn recover(
                 packages: packages_back,
             }
         };
-        // An activation keeps its journal until the caller has recorded it
-        // and calls [`acknowledge`], as after an apply: a crash before that
-        // reports it again (#243 re-review NOTE: the record could be lost).
-        if outcome != Recovery::Activated {
-            journal::remove(&path).map_err(io_at(&path))?;
-        }
-        done.push(Recovered {
+        // What the caller must record keeps its journal until it has, and
+        // calls [`acknowledge`] (#243 re-review): an activation (its
+        // `generation.activated`), and a rollback whose packages may still be
+        // installed (its undo failed, or left some for the operator). A crash
+        // before the record reports it again, and an undo that failed only
+        // for now (the executor not up yet) is tried again.
+        let recovered = Recovered {
             journal,
             current,
             outcome,
-        });
+        };
+        if !recovered.awaits_acknowledge() {
+            journal::remove(&path).map_err(io_at(&path))?;
+        }
+        done.push(recovered);
     }
     Ok(done)
 }

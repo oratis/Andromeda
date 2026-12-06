@@ -823,6 +823,23 @@ fn recovery_goes_on_past_a_package_undo_and_names_what_it_left() {
             packages: PackagesBack::Failed("npm uninstall left-pad: exit 1".into()),
         }
     );
+    // The journal is the only record of what may still be installed: it
+    // stays until the caller records it (#243 re-review), and the next
+    // recovery tries the undo again (the failure may have been for now).
+    assert!(done[0].awaits_acknowledge());
+    assert_eq!(home.journals(), 1);
+    let working = Recording::default();
+    let again = recover(&home.store, &home.layout, &working).unwrap();
+    assert_eq!(again[0].journal.change, done[0].journal.change);
+    assert!(matches!(
+        again[0].outcome,
+        Recovery::RolledBack {
+            packages: PackagesBack::Undone,
+            ..
+        }
+    ));
+    assert!(!again[0].awaits_acknowledge());
+    assert_eq!(working.undone.borrow().len(), 1);
     home.assert_untouched(2);
 
     crashed_packages(&home, 4, &["install npm:left-pad"], Some(run));
@@ -838,6 +855,8 @@ fn recovery_goes_on_past_a_package_undo_and_names_what_it_left() {
         packages,
         &PackagesBack::Unknown(vec!["Pip:requests".into()])
     );
+    assert!(done[0].awaits_acknowledge());
+    acknowledge(&home.layout, &done[0].journal.change).unwrap();
     home.assert_untouched(2);
 
     // Past the package step's phase with nothing planned: nothing ran.
