@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use andromeda_core::{NetworkNeed, Paths, install_layout};
 use andromeda_executor::launcher::selfcheck::{SelfcheckArgs, SelfcheckReport};
 use andromeda_executor::launcher::spec::{
-    LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
+    KernelDaemon, LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
 };
 use andromeda_executor::proto::{
     Account, InetRule, OnDisconnect, ProfileName, PtySize, Requirements, SpawnId, SpawnKind,
@@ -131,7 +131,7 @@ fn spec(request: SpawnRequest) -> SpawnSpec {
                 nproc: None,
                 address_space: None,
             },
-            oom_score_adj: 1000,
+            oom_score_adj: Some(1000),
             egress_tier: InetRule::Allow,
             landlock: None,
         },
@@ -269,6 +269,77 @@ fn target_runs_unprivileged_with_the_recorded_restrictions() {
     ] {
         assert_eq!(status_value(&out, name), want, "{name}");
     }
+}
+
+/// T06-15: `andromeda-init` starts `andromedad` through the launcher with
+/// the kernel-daemon spec. The identity switch, `no_new_privs` and rlimits
+/// are the same as for tools; no Landlock or seccomp; the OOM score is
+/// lowered only where the kernel lets root do it (`CAP_SYS_RESOURCE`).
+#[test]
+fn kernel_daemon_spec_switches_identity_without_a_sandbox() {
+    if !as_root() {
+        return;
+    }
+    let own = fs::read_to_string("/proc/self/status").unwrap();
+    let cap_eff = u64::from_str_radix(status_value(&own, "CapEff"), 16).unwrap();
+    let sys_resource = cap_eff & (1 << 24) != 0;
+    let inherited = fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+    // A container runtime may have installed filters before ours; the
+    // launcher must not add one.
+    let filters = status_value(&own, "Seccomp_filters").to_owned();
+    let spec = SpawnSpec::kernel_daemon(KernelDaemon {
+        spawn_id: SpawnId::new(),
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "cat /proc/self/status; echo OomScoreAdj: $(cat /proc/self/oom_score_adj)".into(),
+        ],
+        env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+        cwd: "/".into(),
+        uid: NOBODY,
+        gid: NOBODY,
+        groups: vec![NOBODY],
+        nofile: 4096,
+        oom_score_adj: Some(-800),
+    });
+    let launch = run_launcher(&spec);
+    assert!(launch.output.status.success(), "{:?}", launch.status);
+    let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+        panic!("unexpected status {:?}", launch.status);
+    };
+    assert_eq!((applied.uid, applied.gid), (NOBODY, NOBODY));
+    assert!(applied.no_new_privs && !applied.cgroup && applied.seccomp.is_none());
+    assert_eq!(
+        applied.landlock.status,
+        andromeda_executor::proto::LandlockStatus::NotEnforced
+    );
+    assert!(applied.hidden_ok);
+    let out = stdout(&launch);
+    let oom = if sys_resource {
+        "-800"
+    } else {
+        inherited.trim()
+    };
+    for (name, want) in [
+        ("Uid", "65534\t65534\t65534\t65534"),
+        ("Gid", "65534\t65534\t65534\t65534"),
+        ("Groups", "65534"),
+        ("NoNewPrivs", "1"),
+        ("Seccomp_filters", filters.as_str()),
+        ("CapEff", "0000000000000000"),
+        ("CapPrm", "0000000000000000"),
+        ("OomScoreAdj", oom),
+    ] {
+        assert_eq!(status_value(&out, name), want, "{name}");
+    }
+
+    // Neither half of the pairing lends the other its exemption: a tool
+    // spec naming the reserved profile is refused before anything runs.
+    let mut borrowed = self::spec(request("true", &[]));
+    borrowed.request.profile = ProfileName::new("kernel-daemon").unwrap();
+    let launch = run_launcher(&borrowed);
+    assert_eq!(launch.output.status.code(), Some(125));
+    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "spec"));
 }
 
 #[test]
@@ -660,7 +731,7 @@ fn limits_umask_and_oom_score_hold_inside_the_target() {
     // A higher inherited score is kept: lowering it needs CAP_SYS_RESOURCE,
     // which a container may not grant.
     let mut lower = spec(request("cat", &["/proc/self/oom_score_adj"]));
-    lower.resolved.oom_score_adj = 300;
+    lower.resolved.oom_score_adj = Some(300);
     let _guard = serialized();
     let raised = "echo 900 > /proc/self/oom_score_adj && exec \"$@\"";
     let launch = launch_locked(&lower, write_private, &["/bin/sh", "-c", raised, "sh"]);

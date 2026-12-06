@@ -283,7 +283,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 |---|---|---|
 | H1 | 帧大小、JSON 结构、未知字段 | `bad_frame` / `invalid_request` |
 | H2 | `spawn_id` 不与存活进程重复（小写 UUID v4 的格式在解码时检查，不合格按 H1 报 `invalid_request`） | `spawn_id_in_use` |
-| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`} 在解码时检查，其他取值按 H1 报 `invalid_request`） | `account_forbidden` |
+| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`, `kernel`} 在解码时检查，其他取值按 H1 报 `invalid_request`）。`kernel` 只用于 `andromeda-init` 自己写的规格（§4.5.2 末段），助手一律拒绝：`spawn` 以及 `kill_all`、`unblock` 里出现 `kernel` 都报这一条 | `account_forbidden` |
 | H4 | 该账户正被 `kill_all{block_new:true}` 冻结 | `blocked` |
 | H5 | `profile` 文件存在且通过 P1–P6（名称格式在解码时检查，不合格按 H1 报 `invalid_request`）；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
 | H6 | `program` 非空、无 NUL；含 `/` 时必须是绝对路径；`args` 每项无 NUL；`program` 与 `args` 总长 ≤ 128 KiB（T01 §4.4） | `invalid_request` |
@@ -608,7 +608,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 #### 4.5.1 输入与状态通道
 
 - 调用形式只有一种：`andromeda-sandbox run --spawn <spawn_id>`。助手以 `env_clear()` 启动它，只继承 fd 0、1、2（Rust 标准库打开的文件默认带 `O_CLOEXEC`；启动器在 P1 断言 `/proc/self/fd` 里没有别的描述符）。
-- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容是 `{"request": …, "resolved": …}`：`request` 是 §4.3.4 的请求原样（去掉 `type`），`resolved` 是助手补充的 `{uid, gid, groups, cgroup_dir, rlimits:{nofile, nproc, as}, oom_score_adj, egress_tier}`，`egress_tier` 取 §4.5.3 `seccomp.inet` 的值。两层对象而不是把 `resolved` 并进请求，是因为 serde 的展开与 `deny_unknown_fields` 不能同时使用。启动器重跑不需要档位文件和账户数据库的那部分检查（与助手共用同一份代码 `validate_shape`）：H6–H8 的形状、H10、H11 与 `label`，H3 中“`uid`、`gid`、附加组都不为 0”的一半；另外核对 `request.spawn_id` 等于命令行的 `<spawn_id>`、`cgroup_dir` 是 `/sys/fs/cgroup/` 之下的规范化绝对路径、`oom_score_adj` 在 0–1000（工具只能被调成更先被 OOM 杀）、`nofile` 在 1–2²⁰。**不重跑**：H3 的“不是 kernel 账户”、H5（档位、账户与种类）、H8 中 `write_roots` 是否落在档位允许的范围内、H9（网络不超过档位上限）。这些要读账户数据库和档位文件，启动器信任助手；规格文件在 root 专属的 0700 目录里、本身 root 所有 0600，替换它本来就需要 root。实现：[`launcher/spec.rs`](../../../crates/andromeda-executor/src/launcher/spec.rs)。
+- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容是 `{"request": …, "resolved": …}`：`request` 是 §4.3.4 的请求原样（去掉 `type`），`resolved` 是助手补充的 `{uid, gid, groups, cgroup_dir, rlimits:{nofile, nproc, as}, oom_score_adj, egress_tier}`，`egress_tier` 取 §4.5.3 `seccomp.inet` 的值。两层对象而不是把 `resolved` 并进请求，是因为 serde 的展开与 `deny_unknown_fields` 不能同时使用。启动器重跑不需要档位文件和账户数据库的那部分检查（与助手共用同一份代码 `validate_shape`）：H6–H8 的形状、H10、H11 与 `label`，H3 中“`uid`、`gid`、附加组都不为 0”的一半；另外核对 `request.spawn_id` 等于命令行的 `<spawn_id>`、`cgroup_dir` 是 `/sys/fs/cgroup/` 之下的规范化绝对路径、`oom_score_adj` 存在且在 0–1000（工具只能被调成更先被 OOM 杀；只有 kernel 规格可以不给或给负值，见 §4.5.2 末段）、`nofile` 在 1–2²⁰、`account = kernel` 当且仅当 `profile = kernel-daemon`。**不重跑**：H3 的“不是 kernel 账户”、H5（档位、账户与种类）、H8 中 `write_roots` 是否落在档位允许的范围内、H9（网络不超过档位上限）。这些要读账户数据库和档位文件，启动器信任助手；规格文件在 root 专属的 0700 目录里、本身 root 所有 0600，替换它本来就需要 root。实现：[`launcher/spec.rs`](../../../crates/andromeda-executor/src/launcher/spec.rs)。
 - **状态通道** `/run/andromeda-sandbox/<id>.status`：助手 `mkfifo` 0600，先以非阻塞方式打开读端；启动器以 root 用 `O_WRONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK` 打开写端（助手没有在读时立即以 `ENXIO` 失败而不是挂起；打开后清除 `O_NONBLOCK`），`fstat` 校验是属 root、无组与其他权限位的 FIFO，然后逐行写 JSON。成功时最后一行是 `{"stage":"applied",…}`，紧接着 `execve`，写端随 exec 关闭，助手读到 EOF 即判定“已启动”。失败时写 `{"stage":"failed","step":…,"errno":…,"message":…}`，然后以 125/126/127 退出。状态 FIFO 本身打不开或校验不过（不是 FIFO、属主不是 root、有组或其他权限位、路径是符号链接、没有读端）时没有地方写 `failed`：启动器把原因写到 stderr，以 125 退出，规格文件留给助手清理（助手在每条路径上都会删除规格与 FIFO）。命令行用法错误时以 64 退出（`EX_USAGE`），这不是助手会触发的情形。
 - 规格与状态都在 root 专属目录里，`andromeda` 账户无法篡改；这比经 stdin 传规格、经 stderr 回报状态更简单，也不需要向子进程传额外的文件描述符。
 
@@ -622,7 +622,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | P2 | `setsid()` | 新会话与进程组，便于按组发信号；脱离控制终端 |
 | P2a | 仅 `stdio` 为终端时（T06-18）：`ioctl(0, TIOCSCTTY, 0)`，再核对 `tcgetsid(0) == getpid()`；任一不成立以 125 失败关闭（`step = "controlling_tty"`），目标不运行 | 目标在自己的新会话里以自己的从端为控制终端（作业控制、`SIGINT`、挂断时的 `SIGHUP` 才成立）。参数 0 从不抢占别的会话的终端（抢占要参数 1 加 `CAP_SYS_ADMIN`）；fd 0 不是终端、或已是别的会话的控制终端时失败 |
 | P3 | `resolved.cgroup_dir` 非空时，以 `O_WRONLY|O_NOFOLLOW`（不带 `O_CREAT`，文件不存在就失败，绝不新建）打开其 `cgroup.procs` 写入自己的 PID；再读 `/proc/self/cgroup` 确认内核把本进程放进了这个 cgroup，并确认 `memory.max`、`pids.max` 等于助手为该请求写入的值（`memory_bytes` 按页向下取整，即内核保存的值，未给出时为 `max`；`max_processes` 未给出时为默认的 2048，从不为 `max`）。任一不成立都失败关闭（`step = "cgroup"`），**与 `require.cgroup` 无关**：助手已经把这次派生放进这个 cgroup、为它去掉了 `RLIMIT_NPROC`，并通过它限额、计量和终止，留在 cgroup 之外的进程既没有进程数上限也杀不掉（#142 review）。入组成功且两个限额都是数字时 `applied.cgroup` 才为真（`CgroupLimits`） | 在 fork 任何子进程之前入组，没有竞态；`applied.cgroup` 是姿态证据，必须属实 |
-| P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)` | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
+| P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)`（kernel 规格见 §4.5.2 末段） | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
 
 主序列（顺序固定，有安全含义）：
 
@@ -642,7 +642,18 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 两点理由：Landlock 在 seccomp 之前，是为了让 seccomp 策略将来即使拒绝 `landlock_*` 也不影响已生效的规则；规则编译放在降权之后，是为了用目标身份打开规则路径，root 能打开而目标打不开的路径不会意外被授予。
 
-`andromeda-init` 以 `kernel-daemon` 档位启动 `andromedad` 时，规格文件由 init 自己写入，只执行 P1、P2、主序列 1–5、8、9（T04 §4.11 第 5 步）。现在的规格格式还表达不了这条路径：`oom_score_adj` 必填且每次都写，`Account` 只有 `tool`、`harness`。T04-7 依赖这一格式之前，要先把 `oom_score_adj` 改为可选并定下 kernel 账户的写法（T06-15 一并处理）。
+`andromeda-init` 以 `kernel-daemon` 档位启动 `andromedad` 时，规格文件由 init 自己写入（T04 §4.11 第 5 步），用 `SpawnSpec::kernel_daemon` 生成，样例见 [`kernel_daemon_spec.json`](../../../crates/andromeda-executor/tests/golden/kernel_daemon_spec.json)。规格里 `account = "kernel"`、`profile = "kernel-daemon"`，两者必须同时出现。启动器另外要求：
+
+- `kind = "service"`，`require` 三项全为假；
+- `cgroup_dir`、`landlock` 为空，`write_roots`、`hidden_paths` 为空，`egress_tier = "allow"`；
+- `oom_score_adj` 为空或在 −1000–1000 之内；
+- 身份照常不得为 0。
+
+不满足任一条都以 125 失败关闭（`step = "spec"`）。执行的步骤是 P1、P2、P4（仅当给出分数时）、主序列 1–5、8、9。第 6、7 步跳过，`applied` 记 `landlock.status = "not_enforced"`、`seccomp = null`、`cgroup = false`。
+
+这条路径上 P4 不取 `max`：按给出的值写入，尽力而为（§4.10.2：`andromedad` 为 −800）。调低需要 `CAP_SYS_RESOURCE`，没有时内核返回 `EACCES`，此时保留继承的分数、继续启动；其他写入错误仍以 125 失败。规格文件与状态 FIFO 的约定和助手一样（§4.5.1）：init 先建 FIFO 并以非阻塞方式打开读端，再写规格、以 `env_clear()` 只带 0、1、2 运行 `andromeda-sandbox run --spawn <id>`。
+
+助手不会写出这种规格：H3 拒绝 `kernel`，H5 拒绝 `kernel-daemon`，档位文件的 `accounts` 不接受 `kernel`（`schema`）。
 
 #### 4.5.3 `applied` 记录
 

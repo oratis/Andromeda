@@ -288,6 +288,13 @@ impl Cgroups {
             (Account::Harness, _) => "lisa",
             (Account::Tool, SpawnKind::Service) => "services",
             (Account::Tool, SpawnKind::Exec) => "exec",
+            // Refused at H3; never a leaf of the spawn pools.
+            (Account::Kernel, _) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the kernel account has no spawn cgroup",
+                ));
+            }
         };
         self.create_leaf(parent, request.spawn_id, &request.limits)
     }
