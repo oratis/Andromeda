@@ -15,6 +15,12 @@
 | L9 | [LISA #562](https://github.com/oratis/LISA/issues/562) | M1 使用宿主侧执行与策略控制。上游对正常调用面提供同一明确的钩子契约后，复核接口覆盖范围及失败语义。 |
 | L10 | [LISA #563](https://github.com/oratis/LISA/issues/563) | 系统技能按已支持的技能目录部署；工具集修改后重启服务。待上游提供动态刷新及类型化图像结果后切换。 |
 
+## 待发的跟进评论（草稿）
+
+M1 实现（T11-4 至 T11-9）中发现、需要上游回答或补进接口的几点，已写成可直接粘贴的英文评论草稿：[addenda.md](./addenda.md)。
+涉及 L9（被信号杀死的钩子、matcher 的大小写与锚定、`tool_use_id`、不用登录 shell）、L2（绝对路径派生、`SKILL.md` 的写入方式、子进程变量清单、stdin）、
+Warden（`tainted.json` 的会话 ID、`rules.json` 能否压掉污点、原子写入）。**尚未发布**：在上游仓库发评论属于对外发布，需用户确认后再发。
+
 ## Improve 的运行时核对
 
 用未改动的 `@oratis/lisa@0.34.0` 发布包，在临时的新 LISA_HOME 里创建仅含 Markdown 的 `m0-welcome` 技能。依次执行 create、preview、apply，并用发布包的 `discoverSkills(null)` 检查正常技能索引。结果如下。

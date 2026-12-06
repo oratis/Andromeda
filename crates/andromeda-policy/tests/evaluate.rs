@@ -680,6 +680,40 @@ fn a_change_digest_must_match_the_stored_change() {
     assert!(codes(&v).contains(&"classification_mismatch"), "{v:?}");
 }
 
+/// A plain Ring 2 change is rated L1 and applied by the capability store,
+/// so the isolation check does not apply to it. It used to be refused with
+/// `posture_violation`, because a brokered channel never meets L1. Until
+/// T02-10 implements the §4.10 table every change asks (row 9 will allow).
+#[test]
+fn a_plain_ring2_change_is_not_refused_for_isolation() {
+    let classification = json!({"ring":"ring2","direction":"neutral","kinds":["memory"],
+      "executable":false,"adds_egress":[],"adds_secret_refs":[],"packages":[]});
+    let mut f = fixture();
+    f.env.grants.push(grant(
+        210,
+        json!({"type":"harness","max_ring":"ring2","kinds":["memory"],"allow_executable":false}),
+    ));
+    f.change = Some(stored_change(
+        SESSION.parse().unwrap(),
+        &"1".repeat(64),
+        andromeda_core::GenerationId::new(1).unwrap(),
+        serde_json::from_value(classification.clone()).unwrap(),
+    ));
+    let v = f.one(
+        json!({"kind":"harness_change","change":SESSION,"content_digest":"1".repeat(64),
+      "classification":classification}),
+    );
+    assert_eq!(
+        (v.effect, v.risk, codes(&v)),
+        (
+            Effect::Ask,
+            Some(andromeda_core::RiskLevel::L1Sandboxed),
+            vec!["needs_confirmation"]
+        ),
+        "{v:?}"
+    );
+}
+
 #[test]
 fn a_read_only_session_cannot_ask_for_anything_but_a_read() {
     let mut f = fixture();
