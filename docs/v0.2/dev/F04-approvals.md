@@ -477,7 +477,7 @@ T10 的 console 在客户端检查 `ANDROMEDA_SESSION` 与祖先进程；客户�
 检查在连接接入时完成，进程不退出 PID 就不会被复用。这是纵深防御：根本保证仍是 agent 无法成为操作员（§6.2 第 1–3 行）。
 FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制终端查询，**待核实**（T15）。
 现状（T04-10 第二部分）：[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。连接接入时记下对端 PID 与该进程的启动时间（`/proc/<pid>/stat` 第 22 项），决定时先核对仍是同一进程，PID 已被别的进程占用即拒绝（#287 评审）。随后依次：第 2 条认 `/proc/<pid>/cgroup` 里 `/andromeda` 或 `/andromeda/…`；**另加登录 UID**：`/proc/<pid>/loginuid`（PAM 登录时设置，`su`、`setsid`、重新挂接都不变）是 `lisa` 或 `agent` 即拒绝，内核没有这个文件时跳过；第 3 条；第 4 条按 `tty_nr` 换算 `/dev/pts/N`。**查不清一律拒绝**：读不了的 `/proc` 条目、读不了的父进程、超过 64 层的祖先、看不了的 pty 设备都拒绝。其他平台一律拒绝。只对经控制 socket 而来的 `operator` 做；`host` 与宿主通道不做。
-**残余缺口（待协调方确认接受）**：`setsid -f` 使进程脱离控制终端并挂到 PID 1 下，第 3、4 条因此查不到（#287 评审）。v0.2.0 里助手派生的 agent 进程带 `no_new_privs`，在其中 `su` 无效，经助手派生的进程又有第 2 条（cgroup 随 `setsid` 保留，前提是 T06 把派生放进 `/andromeda` 子树）；桌面终端的情形（`gui`，v0.3）由登录 UID 覆盖。仍查不到的是：桌面没有 `pam_loginuid`、进程也不在助手的 cgroup 里，而操作员在 agent 的终端里 `su` 后被注入 `setsid -f …`。
+**残余缺口：v0.2.0 接受（协调方，2026-12-06）；gui 发布前必须关闭**（T13 §9 第 6 条，v0.3 的发布阻塞项）。`setsid -f` 使进程脱离控制终端并挂到 PID 1 下，第 3、4 条因此查不到（#287 评审）。这种情形的每个前提都要一个桌面终端，那是 `gui`/T13，v0.2.0 不发布；v0.2.0 里每个 agent 进程都由助手派生、带 `no_new_privs`（其中 `su` 无效）并且在助手的 cgroup 里，所以 cgroup 与登录 UID 两条都成立。cgroup 这一条依赖 T06 把每个派生放进 `/andromeda` 子树，需有测试断言任一助手派生的 `/proc/<pid>/cgroup` 都在 `/andromeda` 下（已请 Track B 补）。仍查不到的是：桌面没有 `pam_loginuid`、进程也不在助手的 cgroup 里，而操作员在 agent 的终端里 `su` 后被注入 `setsid -f …`。
 
 #### 6.2.3 误触与确认码
 
