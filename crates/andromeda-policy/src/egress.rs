@@ -6,13 +6,16 @@
 //! (any subdomain), with `:port` when only that port is allowed; an IPv6
 //! literal with a port is written in brackets. [`egress_hosts`] produces the
 //! snapshot stored with an authorized `allowlist` execution;
-//! [`generation_egress_hosts`] the live list for `svc-*` and `harness-*`
-//! credentials and operator executions; [`denied_address`] checks each
-//! address a granted name resolves to.
+//! [`generation_egress_hosts`] the live list for `svc-*` credentials and
+//! operator executions; [`harness_egress_hosts`] the generation's part of
+//! the `harness-*` list; [`denied_address`] checks each address a granted
+//! name resolves to.
 
 use std::net::IpAddr;
 
-use andromeda_core::{ConfirmationPolicy, Envelope, GrantSource, HostPattern, Resource, Usage};
+use andromeda_core::{
+    ConfirmationPolicy, Envelope, GrantSource, HostPattern, PostureKind, Resource, Usage,
+};
 
 use crate::evaluate::{EvalContext, deny_host_hit, normalize_host};
 use crate::rules::RuleSet;
@@ -148,6 +151,52 @@ pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
                 {
                     hosts.push(text);
                 }
+            }
+        }
+    }
+    hosts
+}
+
+/// The generation's part of the `harness-*` credential's live list (T06
+/// §4.9.3; decision on T02 §9 #14): what LISA's own proxied traffic may
+/// reach without anyone being asked.
+///
+/// - `manifest`: the hosts the current generation's harness manifests
+///   declare (T08 V9: provider upstreams, channels, tools'
+///   `requires.network`, HTTP MCP servers). A person approved them with
+///   the change that added them, so they are always in.
+/// - The generation's `[[egress]]` entries ([`generation_egress_hosts`])
+///   only when no template of this posture asks for `@egress`. On a
+///   personal posture the session templates ask once per session, and a
+///   proxied connection belongs to no session and cannot be confirmed, so
+///   those hosts are reached the way tools reach them: through a
+///   `NetworkRequest` that asks.
+///
+/// The `Approval` grants of live harness envelopes are added by the caller.
+#[must_use]
+pub fn harness_egress_hosts(
+    rules: &RuleSet,
+    posture: PostureKind,
+    manifest: &[HostPattern],
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for pattern in manifest {
+        if let Some(text) = entry(pattern, None)
+            && !hosts.contains(&text)
+        {
+            hosts.push(text);
+        }
+    }
+    let asks = rules.compiled().template.iter().any(|t| {
+        t.posture == posture
+            && t.grants.iter().any(|g| g == "@egress")
+            && t.egress_confirmation
+                .is_some_and(|c| c != ConfirmationPolicy::Never)
+    });
+    if !asks {
+        for text in generation_egress_hosts(rules) {
+            if !hosts.contains(&text) {
+                hosts.push(text);
             }
         }
     }

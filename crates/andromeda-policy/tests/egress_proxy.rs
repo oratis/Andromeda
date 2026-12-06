@@ -1,14 +1,16 @@
 //! Egress decisions for the T06 proxy (T06 §4.9.3): `egress_hosts`,
-//! `generation_egress_hosts`, `decide_egress` and `denied_address`.
+//! `generation_egress_hosts`, `harness_egress_hosts`, `decide_egress` and
+//! `denied_address`.
 #![allow(clippy::needless_pass_by_value)] // JSON fixtures read better by value
 
 mod common;
 
 use std::net::IpAddr;
 
-use andromeda_core::{Grant, Principal, Usage};
+use andromeda_core::{Grant, HostPattern, PostureKind, Principal, Usage};
 use andromeda_policy::{
     EgressDecision, decide_egress, denied_address, egress_hosts, generation_egress_hosts,
+    harness_egress_hosts,
 };
 use chrono::Duration;
 use common::*;
@@ -360,5 +362,74 @@ fn an_ipv4_mapped_literal_comes_back_as_requested() {
         EgressDecision::Allow {
             literal: Some("::ffff:10.0.0.5".parse::<IpAddr>().unwrap())
         }
+    );
+}
+
+fn manifest() -> Vec<HostPattern> {
+    vec![
+        HostPattern::exact("api.telegram.org").unwrap(),
+        HostPattern::suffix(".discord.gg").unwrap(),
+    ]
+}
+
+/// Decision on T02 §9 #14 (#163): on a personal posture LISA's own proxied
+/// traffic reaches without asking only the hosts its approved manifests
+/// declare. The generation's `[[egress]]` hosts, which personal sessions
+/// confirm once per session, stay out of the `harness-*` list.
+#[test]
+fn on_a_personal_posture_the_harness_reaches_only_its_manifest_hosts_unasked() {
+    let rules = rules();
+    let personal = harness_egress_hosts(&rules, PostureKind::Personal, &manifest());
+    assert_eq!(personal, allowed(&["api.telegram.org", ".discord.gg"]));
+    for (host, port) in [
+        ("deb.debian.org", 443),
+        ("pypi.org", 443),
+        ("github.com", 443),
+    ] {
+        assert_eq!(
+            decide_egress(&rules, Some(&personal), host, port),
+            deny("not_granted"),
+            "{host}"
+        );
+    }
+    assert_eq!(
+        decide_egress(&rules, Some(&personal), "api.telegram.org", 443),
+        ALLOW
+    );
+    assert_eq!(
+        decide_egress(&rules, Some(&personal), "cdn.discord.gg", 443),
+        ALLOW
+    );
+    // Without a manifest nothing is reachable unasked (fail closed until
+    // T08 reports the declared hosts).
+    assert_eq!(
+        harness_egress_hosts(&rules, PostureKind::Personal, &[]),
+        Vec::<String>::new()
+    );
+    // `deny_host` still wins over a declared host.
+    let local = [HostPattern::exact("127.0.0.1").unwrap()];
+    let list = harness_egress_hosts(&rules, PostureKind::Personal, &local);
+    assert!(matches!(
+        decide_egress(&rules, Some(&list), "127.0.0.1", 7780),
+        EgressDecision::Deny { .. }
+    ));
+}
+
+/// On a disposable posture no template asks for `@egress`, so the harness
+/// list also has the generation's unconfirmed `[[egress]]` entries.
+#[test]
+fn on_a_disposable_posture_the_harness_list_adds_the_generation_entries() {
+    let rules = rules();
+    let disposable = harness_egress_hosts(&rules, PostureKind::Disposable, &manifest());
+    assert_eq!(
+        &disposable[..2],
+        &allowed(&["api.telegram.org", ".discord.gg"])[..]
+    );
+    for entry in generation_egress_hosts(&rules) {
+        assert!(disposable.contains(&entry), "{entry}");
+    }
+    assert_eq!(
+        decide_egress(&rules, Some(&disposable), "pypi.org", 443),
+        ALLOW
     );
 }
