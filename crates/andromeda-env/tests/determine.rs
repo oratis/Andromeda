@@ -18,7 +18,7 @@ use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
     EnvReport, IdentityFinding, KernelFinding, LimitSource, MountClass, MountFinding, OsInfo,
-    Platform, Reliability, UsernsFinding,
+    PackageChannelFacts, PackageChannelMode, Platform, Reliability, UsernsFinding,
 };
 use andromeda_env::{EnvProbe, LinuxProbe, ProbeContext, determine};
 use chrono::{DateTime, Utc};
@@ -69,6 +69,7 @@ fn the_registry_is_locked() {
         ("landlock_unavailable", Severity::Security),
         ("no_machine_boundary", Severity::Security),
         ("no_privileged_helper", Severity::Security),
+        ("package_channel_detection_only", Severity::Security),
         ("personal_data_unhidden", Severity::Security),
         ("resources_below_minimum", Severity::Resource),
         ("sandbox_selftest_failed", Severity::Security),
@@ -1242,4 +1243,48 @@ fn a_declared_path_that_cannot_be_hidden_withholds_personal_data_hidden() {
             "{path}"
         );
     }
+}
+
+/// `allow_root_package_manager = true` forces the root package channel on
+/// even in a personal posture. Until T06-18, files like /etc/passwd are
+/// then only detected and restored, so the posture says so (T06 §4.4.3).
+/// `auto` is off in a personal posture, and a disposable one has nothing
+/// personal to protect.
+#[test]
+fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
+    let personal = PostureConfig {
+        deploy: DeployPosture {
+            force_personal: true,
+            ..DeployPosture::default()
+        },
+        ..PostureConfig::default()
+    };
+    let with = |mode, available| {
+        let mut report = capable();
+        report.sandbox.as_mut().unwrap().package_channel =
+            Some(PackageChannelFacts { mode, available });
+        report
+    };
+    let flagged = |report: &EnvReport, cfg: &PostureConfig| {
+        codes(report, cfg).contains(&"package_channel_detection_only".to_owned())
+    };
+    assert!(flagged(&with(PackageChannelMode::On, true), &personal));
+    for (mode, available) in [
+        (PackageChannelMode::On, false),
+        (PackageChannelMode::Auto, true),
+        (PackageChannelMode::Off, false),
+    ] {
+        assert!(
+            !flagged(&with(mode, available), &personal),
+            "{mode:?} {available}"
+        );
+    }
+    assert!(!flagged(
+        &with(PackageChannelMode::On, true),
+        &PostureConfig::default()
+    ));
+    assert!(!flagged(&capable(), &personal));
+    // The facts are optional on the wire: absent stays absent.
+    let json = serde_json::to_value(&capable().sandbox).unwrap();
+    assert!(json.get("package_channel").is_none());
 }

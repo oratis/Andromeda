@@ -191,6 +191,27 @@ pub struct SandboxFacts {
     pub caps: Vec<String>,
     pub selftest_failed: Vec<String>,
     pub namespaces: NamespaceFacts,
+    /// The root package channel (T06 §4.4.3): its configured mode and
+    /// whether the helper offers it, copied from the helper's
+    /// `root_package_manager` report. Absent when not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_channel: Option<PackageChannelFacts>,
+}
+
+/// `[spawner] allow_root_package_manager` as the helper resolved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageChannelMode {
+    Off,
+    Auto,
+    On,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageChannelFacts {
+    pub mode: PackageChannelMode,
+    pub available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

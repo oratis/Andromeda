@@ -139,7 +139,10 @@ pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCap
     pub backend: String, pub uid_separation: bool, pub features: BTreeSet<SandboxFeature>,
     pub landlock_abi: Option<u8>, pub cgroup_delegated: bool, pub egress_filter: bool,
     pub caps: Vec<String>, pub selftest_failed: Vec<String>, pub namespaces: NamespaceFacts,
+    pub package_channel: Option<PackageChannelFacts>,   // T06 §4.4.3；未报告时缺省，序列化时省略
 }
+pub enum PackageChannelMode { Off, Auto, On }           // `[spawner] allow_root_package_manager`
+pub struct PackageChannelFacts { pub mode: PackageChannelMode, pub available: bool }
 pub enum MountClass { Personal, Ours, System, Other }
 pub struct MountFinding { pub mount_point: PathBuf, pub fstype: String, pub root: String,
                           pub class: MountClass, pub rule: String, pub reliability: Option<Reliability> /* M7 为 None */ }
@@ -345,6 +348,7 @@ determined_at = now
 | `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
 | `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
+| `package_channel_detection_only` | 安全 | `kind = personal`，且 root 包管理通道被强制开启（`package_channel.mode = on`）并且可用 | 只是提示：在 T06-18 的挂载命名空间之前，`/etc/passwd` 等锚点只能检测并恢复，不能阻止（T06 §4.4.3）；`auto` 在 personal 姿态下本来就关闭 |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
 | `personal_data_unhidden` | 安全 | `kind = personal`，且特征集合里没有 `PersonalDataHidden`（挂载表读不到、有 M0 挂载或 `personal_mounts` 为空时 §4.5 已去掉它） | 个人数据对工具可见；T01 规则下 L2 不满足 |

@@ -60,6 +60,11 @@ pub const REGISTRY: &[(&str, Severity, &str)] = &[
         "The privileged helper is not connected; commands cannot run",
     ),
     (
+        "package_channel_detection_only",
+        Severity::Security,
+        "The root package channel is forced on in a personal posture: system files are protected by detection and restore, not prevention",
+    ),
+    (
         "personal_data_unhidden",
         Severity::Security,
         "Personal data may be visible to tools: it is not known to be hidden",
