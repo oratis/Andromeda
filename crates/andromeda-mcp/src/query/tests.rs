@@ -17,6 +17,16 @@ struct Daemon {
 }
 
 impl ControlApi for Daemon {
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        _: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        self.request(method, path, body)
+    }
+
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         self.asked
             .lock()

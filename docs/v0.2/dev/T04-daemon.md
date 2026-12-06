@@ -602,9 +602,17 @@ impl ApprovalBroker {
 - **决定**（F04 §4.2 第 3、5–10 步）：先查主体（只有 operator 与 host，其余 403，不透露事项是否存在、状态与摘要是否相符），再查紧急停止时不能批准（503 `stopped`）、事项存在、待定且未过期（409 `revision_conflict`，`details.state`）、摘要逐字节相等
   （409 `approval_digest_mismatch`）、范围在 `scopes` 内且拒绝不带范围、`surface` 与主体相符（operator：`console`、`cli`；host：`macos`、`android`）、备注 ≤ 500 字符。
   `consume` 只置一次 `consumed_at`（之后 `view` 给 T02 的是 `consumed`），与其他变化一样持写锁（端口的 `consume` 改为异步），修订号不会重复、取消与使用不会互相覆盖；
+  它没有自己的审计记录，使用由先写的记录点名（调用为 `call.authorized`，变更为 `change.applied`）；`consume_at(id, now)` 取调用方的时间，端口的 `consume` 取当前时间；
   `cancel`、会话关闭（`cancel_session`，原因 `session_closed`，已批准未用的也取消）、`expire`、按 7 天与 1000 条保留（先删结束得早的；同一时刻结束的按请求顺序，不按随机的编号），冷却期内人的拒绝像活跃事项一样保留
   （否则用大量替换把它挤掉就能让同样的动作再递到人面前）。
   `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **变更类事项（T08-7 第一部分）**：`request_change(ChangeApprovalRequest)` 建 `kind = change` 的事项（F04 §5.1）：`call`、`subject` 为空，`change` 为变更 ID，
+  `digest_kind = "change"`，摘要是 T08 §4.5 的变更摘要，`scopes` 恒为 `["once"]`，有效期 `[approvals] change_ttl_seconds`（`with_change_ttl_seconds`，600–604 800，默认 86 400），
+  `summary` 是变更标题（harness 的话，按不可信显示），`details` 由 T08-7 填（`proposer`、`base_generation`、`title`、`rationale`、`classification`、
+  带 `sha256` 与 `size` 的 `operations`、与 T08 §4.11 预览相同的 `files` 与 `effects`、`warnings`、`why`、`taint_sources`，这里补 `ask_stats`）。每个变更至多一个活跃事项：同一摘要返回原事项，摘要不同则取消旧的（`replaced`）。
+  待定上限照常计入（有会话时按会话，另有全局）；调用类的冷却期不适用于变更（被拒的变更转 `rejected`，再提就是新变更）。审计主体是请求里的提出者：harness、operator（主体分离降级时 operator 的变更也会询问），内核自己的变更（漂移还原）为 kernel（评审 #269 的 NOTE）。
+  变更类事项的 `approval.*` 记录带顶层 `change`。
+  `cancel_change(change, cause)` 取消变更的活跃事项（`change_withdrawn`、`change_superseded`，提交中途崩溃留下的变更为 `change_rejected`）。
 - **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
   会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
@@ -850,7 +858,7 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
 | T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
-| T04-11 | 代际激活后的重载对接 | T08 | M2 | 2 人日 |
+| T04-11 | 代际激活后的重载对接；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级） | T08 | M2 | 2 人日 |
 | T04-12 | 安全模式 | T04-6、T08 | M2 | 2 人日 |
 | T04-13 | 只读接口与脱敏 DTO | T04-3 | M3 | 2 人日 |
 | T04-14 | vsock 宿主通道 | T14 的协议 | M3 | 3 人日 |
