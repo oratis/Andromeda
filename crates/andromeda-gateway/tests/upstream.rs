@@ -16,6 +16,7 @@ use andromeda_core::{Principal, SecretName};
 use andromeda_gateway::proxy::{Forward, Gateway, GatewayParts, PeerUid};
 use andromeda_gateway::registry::compile_models;
 use andromeda_gateway::upstream::{Client, Outcome, Resolve, Roots, Tap, TapFactory, Upstream};
+use andromeda_gateway::usage::{Metered, Source, UsageTap};
 use andromeda_gateway::{
     FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
     TokenStore,
@@ -928,4 +929,70 @@ async fn sent_but_unanswered_and_empty_answers_are_metered_right() {
     assert_eq!((reply.status, reply.body.as_str()), (200, ""));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(take(&seen).outcomes, [Outcome::Complete]);
+}
+
+/// Path, headers, body, and where the usage should be read from.
+type Case<'a> = (String, &'a [(&'a str, &'a str)], String, Source);
+
+/// T05-9: the usage tap reads what the providers report, through the real
+/// forwarder, for all three families, streamed and whole (the mock's
+/// `smoke` scenario reports 5 tokens in and 1 out).
+#[tokio::test]
+async fn usage_is_read_from_every_family_streamed_and_whole() {
+    let metered: Arc<std::sync::Mutex<Vec<Metered>>> = Arc::default();
+    let shared = Arc::clone(&metered);
+    let pricing = andromeda_gateway::registry::Pricing::default();
+    let taps: Arc<TapFactory> = Arc::new(move |request| {
+        let shared = Arc::clone(&shared);
+        Box::new(UsageTap::for_request(
+            request,
+            &pricing,
+            Box::new(move |m| shared.lock().unwrap().push(m)),
+        )) as Box<dyn Tap>
+    });
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let bearer = format!("Bearer {}", harness.token);
+    let anthropic = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let openai = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let gemini_key = [
+        ("x-goog-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let contents = r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"#;
+    let cases: Vec<Case<'_>> = vec![
+        ("/anthropic/v1/messages".into(), &anthropic, anthropic_body("claude-mock-smoke", false), Source::Body),
+        ("/anthropic/v1/messages".into(), &anthropic, anthropic_body("claude-mock-smoke", true), Source::Stream),
+        ("/openai/chat/completions".into(), &openai, r#"{"model":"gpt-mock-smoke","messages":[{"role":"user","content":"ping"}]}"#.into(), Source::Body),
+        (
+            "/openai/chat/completions".into(),
+            &openai,
+            r#"{"model":"gpt-mock-smoke","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"ping"}]}"#.into(),
+            Source::Stream,
+        ),
+        ("/gemini/v1beta/models/gemini-mock-smoke:generateContent".into(), &gemini_key, contents.into(), Source::Body),
+        ("/gemini/v1beta/models/gemini-mock-smoke:streamGenerateContent?alt=sse".into(), &gemini_key, contents.into(), Source::Stream),
+    ];
+    for (path, headers, body, source) in cases {
+        let reply = send(harness.address, &path, headers, &body).await;
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let m = metered
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| panic!("{path}: nothing metered"));
+        assert_eq!((m.source, m.outcome), (source, Outcome::Complete), "{path}");
+        assert_eq!(
+            (m.usage.requests, m.usage.tokens_in, m.usage.tokens_out),
+            (1, 5, 1),
+            "{path} {source:?}"
+        );
+    }
 }

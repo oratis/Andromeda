@@ -711,8 +711,8 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   （服务商 `limits.total_timeout_seconds` 只能更紧）。帧间或总时长超时时流以错误结束，客户端看到被截断的响应。
 - **用量旁路**：每帧先交给 `Tap::observe`；收到响应头时 `Tap::status`；每个请求恰好一次 `Tap::finish(Outcome)`，任何路径都不例外：
   `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒或连不上）、
-  `ClientAborted`（请求可能已发出后客户端离开）、`UpstreamError`、`TimedOut`。T05-9 提供抽取用量的 `Tap`；工厂只拿到 `TapRequest`（服务商、路由、模型、是否流式、令牌记录），
-  拿不到请求头与正文。请求正文从 `Admitted` 里移出（不复制），内存配额在请求写出后（拿到响应头时）归还。
+  `ClientAborted`（请求可能已发出后客户端离开）、`UpstreamError`、`TimedOut`。T05-9 提供抽取用量的 `Tap`；工厂只拿到 `TapRequest`（服务商、路由、模型、是否流式、令牌记录，
+  T05-9 起还有估算要用的 `RequestFacts`，§4.8.1 现状），拿不到请求头与正文。请求正文从 `Admitted` 里移出（不复制），内存配额在请求写出后（拿到响应头时）归还。
 - **已知局限**：帧间与总时限都只在 hyper 取下一帧时检查，也就是客户端在读的时候；客户端停止读取（不断开）时，上游连接可能一直开着，直到客户端断开。
 - T05-8 复审后：请求可能已经写出、却没等到响应头就断了的失败是 `UpstreamError`（502 `reason = "upstream_reset"`，服务商可能已经计费），只有发出之前的失败才是 `NotSent`；
   空正文的 2xx（204、`content-length: 0`）在 hyper 来取之前就已结束，记 `Complete`；错误正文读取时上游出错记 `UpstreamError`。
@@ -774,6 +774,22 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 
 映射到 T01 `Usage`：`requests = 1`（辅助请求为 0）；`tokens_in = input + cache_read + cache_write`；`tokens_out = output`；
 `cost_usd_micros` 仅在 `pricing.enabled` 且有价格行时计算：⌈Σ 各类 token × 对应费率 / 1 000 000⌉（u128 运算）。其余维度为 0。明细（四类 token 与 `source`）另存。
+
+**现状（T05-9）**：`andromeda-gateway` 的 `usage` 模块。`UsageTap` 实现 T05-8 的 `Tap`，由 `UsageTap::for_request(&TapRequest, &Pricing, sink)` 创建，
+转发器在 G14 之前把 `RequestFacts`（族、是否辅助请求、发出的正文字节数、请求自己的输出上限、要几个回答）放进 `TapRequest.facts`。
+响应结束时（无论怎样结束）它把一个 `Metered { usage, tokens, source, outcome, status }` 交给 `sink`，恰好一次；T05-10 再把它写进账本与审计。
+`Extractor` 是解析器本身。与上文的出入：
+
+- 流式还是整体，看响应正文第一个非空白字节：`{` 或 `[` 是整体 JSON，否则按 SSE 读。所以 Gemini 不带 `alt=sse` 的 `streamGenerateContent`（一个 JSON 数组）按整体读，取最后一个带 `usageMetadata` 的元素，`source = Body`。
+- 找 `"usage"` / `usageMetadata` 用普通字节搜索，没有引入 `memchr`。
+- **流在最终用量之前断开时**（客户端挂断、上游出错、超时），已读到的计数只是一部分：Anthropic 的 `message_start`、Gemini 的累计计数。
+  只有读到收尾事件——Anthropic 的 `message_delta`、OpenAI 的用量 chunk、Gemini 带 `finishReason` 的 chunk——用量才算完整。
+  不完整时，输入侧按服务商报的数记（一个都没报则用估算），输出取 max(已报, 估算)，`source = "estimated"`。
+  这样，客户端在 `message_start` 之后挂断，也只能按估算的输出记账，躲不掉（对抗测试 `a_stream_cut_before_its_final_usage_pays_the_estimated_output`）。
+- 估算的输出乘以请求要的回答数：OpenAI 的 `n`、Gemini 的 `generationConfig.candidateCount`（缺省或 0 按 1 算）。
+- **上游返回错误状态（≥ 300）**时记 `requests = 1`、token 为 0，`source = "error_status"`，不按“抽不到用量”去估算。错误响应不会生成输出；如果按估算记，一个 429 就要扣掉 `max_tokens` 那么多。这与 §4.8.3 “发出后失败的请求记 `requests = 1` 与已知 token”一致。
+- 什么都没发出（`Outcome::NotSent`，例如 G14 之前密钥被删）时 `source = "not_sent"`，`Metered::chargeable()` 为 false，账本不记。
+- 辅助请求的 `usage` 全为 0（明细照样读出）。估算的用量同样按价格行计费。
 
 #### 4.8.2 预算的作用域
 
