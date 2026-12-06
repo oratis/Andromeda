@@ -1,0 +1,34 @@
+# docker-bind-unknown with Ring 1 not_personal = ["/data"].
+base = "docker-bind-unknown"
+landlock_abi = 6
+euid = 950
+egress_proxy_running = true
+harness_attestation_level = "sandbox"
+host_channel = "none"
+
+[helper]
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "cgroup_limits", "landlock:6", "seccomp", "personal_data_hidden"]
+cgroup_delegated = true
+egress_filter = true
+selftest_failed = []
+
+[deploy]
+personal_mounts = []
+force_kind = ""
+
+[harness]
+force_kind = ""
+not_personal = ["/data"]
+assume_boundary = ""
+
+[expect]
+boundary = "container"
+kind = "disposable"
+principal_separation = "full"
+egress_control = "enforced"
+sandbox_backend = "linux-landlock"
+degraded = []
+cpu_limit_millis = 2000
+memory_limit_bytes = 6442450944

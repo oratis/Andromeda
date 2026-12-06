@@ -14,3 +14,4 @@
 !images/linux
 **/target
 **/node_modules
+**/__pycache__

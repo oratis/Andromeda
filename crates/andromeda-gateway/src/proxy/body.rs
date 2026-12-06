@@ -1,0 +1,419 @@
+//! G6 and G7 (T05 §4.6.3, §4.6.4): the request body. The top level is read
+//! as ordered raw members with duplicate keys refused, so the gateway and the
+//! upstream can never read different `model` or `stream` values, and an
+//! `_auto` rewrite changes only the bytes of `model`.
+
+use std::fmt;
+
+use andromeda_core::ProviderId;
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde_json::value::RawValue;
+
+use super::refusal::Refusal;
+use super::route::{Method, ProviderRef, Target, provider as enabled_provider, unknown_provider};
+use crate::registry::{CompiledProviders, Family};
+
+/// The provider `_auto` uses for a model without `@<id>/` (T05 §4.6.1).
+const AUTO_DEFAULT: &str = "openai";
+
+/// G6: a POST must say `application/json` (parameters such as `charset`
+/// allowed); a GET carries no body.
+///
+/// # Errors
+/// 400 `bad_request`.
+pub fn check_content_type(method: Method, content_type: Option<&str>) -> Result<(), Refusal> {
+    if method == Method::Get {
+        return Ok(());
+    }
+    let essence = content_type
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    if essence.is_some_and(|essence| essence.eq_ignore_ascii_case("application/json")) {
+        Ok(())
+    } else {
+        Err(Refusal::bad_request(
+            "content_type",
+            "a POST must be content-type: application/json",
+        ))
+    }
+}
+
+/// A request after G7.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    pub provider: ProviderId,
+    pub family: Family,
+    /// The model the upstream sees (after an `_auto` rewrite).
+    pub model: Option<String>,
+    pub stream: bool,
+    /// The body to forward: the original bytes, or with only `model`
+    /// rewritten.
+    pub body: Vec<u8>,
+}
+
+/// G7 for `target` and its `body` (G8's registry check included).
+///
+/// # Errors
+/// 400 `bad_request` for a body that is not one JSON object, has a duplicate
+/// key, lacks a string `model` where one is needed, has a non-boolean
+/// `stream`, or streams an OpenAI-family provider that needs usage without
+/// `stream_options.include_usage: true`; 422 `provider_unknown` for an
+/// `_auto` provider that is not registered.
+pub fn prepare(
+    target: &Target,
+    body: Vec<u8>,
+    providers: &CompiledProviders,
+) -> Result<Prepared, Refusal> {
+    if target.method == Method::Get {
+        if !body.is_empty() {
+            return Err(Refusal::bad_request("body", "a GET carries no body"));
+        }
+        let ProviderRef::Fixed(provider) = target.provider.clone() else {
+            return Err(Refusal::bad_request(
+                "body",
+                "_auto needs a model in the body",
+            ));
+        };
+        return Ok(Prepared {
+            provider,
+            family: target.family,
+            model: target.path_model.clone(),
+            stream: false,
+            body,
+        });
+    }
+    let members = top_level(&body)?;
+    let field = |name: &str| {
+        members
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw)
+    };
+    let stream = match field("stream") {
+        None => target.path_stream,
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw.get()) {
+            Ok(serde_json::Value::Bool(stream)) => stream || target.path_stream,
+            Ok(serde_json::Value::Null) => target.path_stream,
+            _ => return Err(Refusal::bad_request("stream", "stream must be a boolean")),
+        },
+    };
+    let body_model = match field("model") {
+        None => None,
+        Some(raw) => Some(
+            serde_json::from_str::<String>(raw.get())
+                .map_err(|_| Refusal::bad_request("model", "model must be a string"))?,
+        ),
+    };
+    let (provider, model, body) = match (&target.provider, target.family) {
+        (ProviderRef::Auto, _) => {
+            let model = body_model
+                .ok_or_else(|| Refusal::bad_request("model", "the body names no model"))?;
+            let (provider, upstream_model) = resolve_auto(&model, providers)?;
+            let body = if upstream_model == model {
+                body
+            } else {
+                rewrite_model(&members, &upstream_model)
+            };
+            (provider, Some(upstream_model), body)
+        }
+        (ProviderRef::Fixed(provider), Family::Gemini) => {
+            (provider.clone(), target.path_model.clone(), body)
+        }
+        (ProviderRef::Fixed(provider), _) => {
+            let model = body_model
+                .ok_or_else(|| Refusal::bad_request("model", "the body names no model"))?;
+            (provider.clone(), Some(model), body)
+        }
+    };
+    if target.family == Family::Openai
+        && stream
+        && providers
+            .get(&provider)
+            .is_some_and(|provider| provider.require_stream_usage)
+        && !include_usage(field("stream_options").map(|raw| raw.get()))?
+    {
+        return Err(Refusal::bad_request(
+            "include_usage",
+            "a streamed request to this provider must set stream_options.include_usage: true",
+        ));
+    }
+    Ok(Prepared {
+        provider,
+        family: target.family,
+        model,
+        stream,
+        body,
+    })
+}
+
+/// `_auto` (T05 §4.6.1): `@<id>/<model>` goes to `<id>` as `<model>`; a
+/// model without `@` goes to `openai` unchanged. Only OpenAI-family
+/// providers can be reached this way.
+fn resolve_auto(
+    model: &str,
+    providers: &CompiledProviders,
+) -> Result<(ProviderId, String), Refusal> {
+    let (provider, upstream_model) = match model.strip_prefix('@') {
+        Some(rest) => {
+            let (id, model) = rest.split_once('/').ok_or_else(|| {
+                Refusal::bad_request("model", "an @ model is @<provider>/<model>")
+            })?;
+            let id = ProviderId::new(id).map_err(|_| unknown_provider(id))?;
+            (id, model.to_owned())
+        }
+        None => (
+            ProviderId::new(AUTO_DEFAULT).expect("a valid id"),
+            model.to_owned(),
+        ),
+    };
+    if upstream_model.is_empty() {
+        return Err(Refusal::bad_request("model", "the model name is empty"));
+    }
+    let registered = enabled_provider(providers, &provider)?;
+    if registered.family != Family::Openai {
+        return Err(Refusal::bad_request(
+            "model",
+            format!(
+                "provider {provider} speaks the {} protocol; _auto is for OpenAI-style providers",
+                registered.family.as_str()
+            ),
+        ));
+    }
+    Ok((provider, upstream_model))
+}
+
+/// `stream_options.include_usage`, refusing duplicate keys there too.
+fn include_usage(raw: Option<&str>) -> Result<bool, Refusal> {
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let members = top_level(raw.as_bytes())
+        .map_err(|_| Refusal::bad_request("include_usage", "stream_options must be an object"))?;
+    Ok(members
+        .iter()
+        .find(|(key, _)| key == "include_usage")
+        .is_some_and(|(_, value)| value.get().trim() == "true"))
+}
+
+/// The members of a top-level JSON object, in order, values unparsed.
+///
+/// # Errors
+/// 400 `bad_request` for anything but one object, or a duplicate key.
+pub fn top_level(body: &[u8]) -> Result<Vec<(String, Box<RawValue>)>, Refusal> {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let members = deserializer
+        .deserialize_map(Members)
+        .and_then(|members| deserializer.end().map(|()| members))
+        .map_err(|error| {
+            if error.to_string().starts_with(DUPLICATE) {
+                Refusal::bad_request("duplicate_key", error.to_string())
+            } else {
+                Refusal::bad_request("json", format!("the body is not one JSON object: {error}"))
+            }
+        })?;
+    Ok(members)
+}
+
+const DUPLICATE: &str = "duplicate key";
+
+struct Members;
+
+impl<'de> Visitor<'de> for Members {
+    type Value = Vec<(String, Box<RawValue>)>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut members: Vec<(String, Box<RawValue>)> = Vec::new();
+        // Linear in the number of keys: the body's size is the client's.
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!("{DUPLICATE} {key:?}")));
+            }
+            let value: Box<RawValue> = map.next_value()?;
+            members.push((key, value));
+        }
+        Ok(members)
+    }
+}
+
+/// The object again, in the same order, with only `model`'s value
+/// replaced; every other value keeps its bytes (T05 §4.6.4).
+fn rewrite_model(members: &[(String, Box<RawValue>)], model: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'{');
+    for (index, (key, value)) in members.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend(
+            serde_json::to_string(key)
+                .expect("a string serializes")
+                .as_bytes(),
+        );
+        out.push(b':');
+        if key == "model" {
+            out.extend(
+                serde_json::to_string(model)
+                    .expect("a string serializes")
+                    .as_bytes(),
+            );
+        } else {
+            out.extend(value.get().as_bytes());
+        }
+    }
+    out.push(b'}');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::route::parse_target;
+    use super::super::route::tests::builtin;
+    use super::*;
+
+    fn run(method: &str, target: &str, body: &str) -> Result<Prepared, Refusal> {
+        let models = builtin();
+        let target = parse_target(method, target, models.providers()).unwrap();
+        prepare(&target, body.as_bytes().to_vec(), models.providers())
+    }
+
+    #[test]
+    fn the_model_and_stream_flag_are_read() {
+        let prepared = run(
+            "POST",
+            "/anthropic/v1/messages",
+            r#"{"model":"claude-sonnet-4-5","stream":true,"messages":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(prepared.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(prepared.stream);
+        let gemini = run(
+            "POST",
+            "/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+            r#"{"contents":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(gemini.model.as_deref(), Some("gemini-2.5-pro"));
+        assert!(gemini.stream);
+    }
+
+    /// Adversarial (G7): a duplicate key at the top level, or in
+    /// `stream_options`, is refused, so the gateway and the upstream never
+    /// read different values.
+    #[test]
+    fn duplicate_keys_are_refused() {
+        for body in [
+            r#"{"model":"gpt-5","model":"o3","messages":[]}"#,
+            r#"{"model":"gpt-5","stream":false,"stream":true}"#,
+            r#"{"model":"gpt-5","stream":true,"stream_options":{"include_usage":false,"include_usage":true}}"#,
+        ] {
+            let refusal = run("POST", "/openai/chat/completions", body).unwrap_err();
+            assert_eq!(refusal.status, 400, "{body}");
+            assert!(
+                matches!(refusal.reason, Some("duplicate_key" | "include_usage")),
+                "{body}: {refusal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_bodies_are_refused() {
+        for body in [
+            "",
+            "[]",
+            "{\"model\":\"gpt-5\"} trailing",
+            "{\"model\":5}",
+            "{\"messages\":[]}",
+            "{\"model\":\"gpt-5\",\"stream\":\"yes\"}",
+            "{\"model\":\"gpt-5\",",
+        ] {
+            assert_eq!(
+                run("POST", "/openai/chat/completions", body)
+                    .unwrap_err()
+                    .status,
+                400,
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            run("GET", "/openai/models", "{}").unwrap_err().reason,
+            Some("body")
+        );
+    }
+
+    /// T05 §4.6.4: a streamed `OpenAI` request to a provider that needs usage
+    /// must ask for it; `local` does not need it.
+    #[test]
+    fn streamed_openai_requests_must_include_usage() {
+        let without = r#"{"model":"gpt-5","stream":true}"#;
+        let refusal = run("POST", "/openai/chat/completions", without).unwrap_err();
+        assert_eq!(refusal.reason, Some("include_usage"));
+        let with = r#"{"model":"gpt-5","stream":true,"stream_options":{"include_usage":true}}"#;
+        assert!(run("POST", "/openai/chat/completions", with).is_ok());
+        // `local` (enabled here; it ships disabled) does not need usage.
+        let models = crate::registry::compile_models(
+            crate::registry::BUILTIN_PROVIDERS,
+            Some("schema = 1\n[[provider]]\nid = \"local\"\nenabled = true\n"),
+            None,
+            &crate::secrets::SecretIndex::default(),
+        )
+        .unwrap()
+        .0;
+        let local =
+            parse_target("POST", "/compat/local/chat/completions", models.providers()).unwrap();
+        assert!(prepare(&local, without.as_bytes().to_vec(), models.providers()).is_ok());
+        assert!(run("POST", "/openai/chat/completions", r#"{"model":"gpt-5"}"#).is_ok());
+    }
+
+    /// T05 §4.6.4: `_auto` changes only `model`; every other value keeps its
+    /// bytes and the members keep their order.
+    #[test]
+    fn auto_rewrites_only_the_model() {
+        let body = r#"{"messages":[{"role":"user","content":"hi é"}],"model":"@openrouter/anthropic/claude-sonnet-4.5","temperature":0.10}"#;
+        let prepared = run("POST", "/compat/_auto/chat/completions", body).unwrap();
+        assert_eq!(prepared.provider.as_str(), "openrouter");
+        assert_eq!(
+            prepared.model.as_deref(),
+            Some("anthropic/claude-sonnet-4.5")
+        );
+        assert_eq!(
+            String::from_utf8(prepared.body).unwrap(),
+            r#"{"messages":[{"role":"user","content":"hi é"}],"model":"anthropic/claude-sonnet-4.5","temperature":0.10}"#
+        );
+        let plain = r#"{ "model" : "gpt-5" }"#;
+        let prepared = run("POST", "/compat/_auto/chat/completions", plain).unwrap();
+        assert_eq!(prepared.provider.as_str(), "openai");
+        assert_eq!(prepared.body, plain.as_bytes(), "unchanged bytes");
+        for (body, status) in [
+            (r#"{"model":"@nosuch/m"}"#, 422),
+            (r#"{"model":"@anthropic/claude"}"#, 400),
+            (r#"{"model":"@openrouter"}"#, 400),
+            (r#"{"model":"@openrouter/"}"#, 400),
+        ] {
+            assert_eq!(
+                run("POST", "/compat/_auto/chat/completions", body)
+                    .unwrap_err()
+                    .status,
+                status,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_post_must_be_json() {
+        assert!(check_content_type(Method::Post, Some("application/json")).is_ok());
+        assert!(check_content_type(Method::Post, Some("Application/JSON; charset=utf-8")).is_ok());
+        for value in [None, Some("text/plain"), Some("application/jsonx")] {
+            assert_eq!(
+                check_content_type(Method::Post, value).unwrap_err().reason,
+                Some("content_type")
+            );
+        }
+        assert!(check_content_type(Method::Get, None).is_ok());
+    }
+}
