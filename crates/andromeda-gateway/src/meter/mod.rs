@@ -405,7 +405,7 @@ impl Metering {
             // 503 as for every audited operation (T04 §4.12).
             return Err(Refusal::new(
                 503,
-                "internal_error",
+                "storage_unavailable",
                 "the audit log failed; the gateway takes no requests until andromedad restarts",
             )
             .with_reason("audit_unavailable"));
@@ -413,7 +413,7 @@ impl Metering {
         if self.ledger_failed() {
             return Err(Refusal::new(
                 503,
-                "internal_error",
+                "storage_unavailable",
                 "the usage ledger failed; the gateway takes no requests until andromedad restarts",
             )
             .with_reason("ledger_unavailable"));

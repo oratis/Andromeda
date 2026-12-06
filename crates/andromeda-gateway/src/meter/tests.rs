@@ -858,6 +858,7 @@ async fn a_failed_ledger_closes_the_gateway() {
     assert_eq!(rig.metering.ledger_failure().as_deref(), Some("disk full"));
     let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
     assert_eq!(answer.status, 503, "as every audited operation, T04 §4.12");
+    assert_eq!(answer.body["error"], "storage_unavailable", "00 §4.4");
     assert_eq!(answer.body["details"]["reason"], "ledger_unavailable");
     assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 1);
 }
@@ -1245,6 +1246,7 @@ async fn a_failed_audit_closes_the_gateway() {
     }
     let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
     assert_eq!(answer.status, 503, "as every audited operation, T04 §4.12");
+    assert_eq!(answer.body["error"], "storage_unavailable", "00 §4.4");
     assert_eq!(answer.body["details"]["reason"], "audit_unavailable");
     assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 1);
 }
@@ -1368,8 +1370,16 @@ async fn a_hanging_audit_or_ledger_closes_the_gateway() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
     assert_eq!(
-        (answer.status, &answer.body["details"]["reason"]),
-        (503, &json!("audit_unavailable"))
+        (
+            answer.status,
+            &answer.body["error"],
+            &answer.body["details"]["reason"]
+        ),
+        (
+            503,
+            &json!("storage_unavailable"),
+            &json!("audit_unavailable")
+        )
     );
     let rig = rig_timed(
         Budgets::default(),

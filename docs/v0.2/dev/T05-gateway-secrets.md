@@ -891,7 +891,7 @@ pub trait UsageLedger: Send + Sync {
     - 多一个 `origin`：心跳令牌的请求是 `"heartbeat"`，供 T03 的 `OriginDay`；
     - 明细直接用 T05-9 的 `tokens` 与 `source`；
     - `outcome` 用 T05-8 的 `Outcome`。`Stopped` 随紧急停止对接一起加（T05-11）。
-- **账本失败**：写账本失败或一次写入超过 10 秒（`audit::WRITE_TIMEOUT`，卡住的账本与出错的同样处理）后，`Metering` 一直拒绝新请求（503 `internal_error`，`details.reason = "ledger_unavailable"`，与 T04 §4.12 的 503 一致），直到 `andromedad` 重启；不会自己恢复。
+- **账本失败**：写账本失败或一次写入超过 10 秒（`audit::WRITE_TIMEOUT`，卡住的账本与出错的同样处理）后，`Metering` 一直拒绝新请求（503 `storage_unavailable`，`details.reason = "ledger_unavailable"`，与 T04 §4.12 的 503 一致；00 的约定里 `internal_error` 配 500），直到 `andromedad` 重启；不会自己恢复。
 - **关闭时排空**：计划中的关闭由 `andromedad` 调 `Metering::drain(上限)`，等还在路上的记录进账本；崩溃时丢失通道里与正在写的记录，界限是那一刻在途的请求数。
 - **不记账的请求**：辅助请求、没发出的请求（`Outcome::NotSent`）不写账本。辅助请求也不进预检：用完的预算不拦它们（§4.6.4）。
 - **令牌预算**：用量只在 `Metering` 的内存里，令牌吊销时由 `andromedad` 调 `forget_token` 清掉；超出时的 `details.key` 是令牌记录的 ID（不是令牌本身）。
@@ -980,7 +980,7 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 - **接口**：`andromedad` 用 T03 的 `AuditLog::append` 实现 `GatewayAudit::record(AuditEntry { kind, principal, summary, data })`，交给网关一个 `AuditPipe`。
   `Gateway`（`GatewayParts.audit`）与 `Metering` 共用这个 `AuditPipe`。
 - **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在 `serve` 或第一个计量请求时启动，每条记录各开一个任务写。
-- **写入失败**：写入出错或超过 10 秒（`WRITE_TIMEOUT`）后，`Metering` 从此回 503 `internal_error`（`reason = "audit_unavailable"`，T04 §4.12 的 503），直到 `andromedad` 重启；第一条错误文本由 `AuditPipe::failure()` 给 `doctor`。
+- **写入失败**：写入出错或超过 10 秒（`WRITE_TIMEOUT`）后，`Metering` 从此回 503 `storage_unavailable`（`reason = "audit_unavailable"`，T04 §4.12 的 503），直到 `andromedad` 重启；第一条错误文本由 `AuditPipe::failure()` 给 `doctor`。
 - **必有审计**：`GatewayParts.audit` 是必填的 `Arc<AuditPipe>`，与 `Metering` 共用同一个，类型上就不能漏接。
 - **关闭时排空**：计划中的关闭由 `andromedad` 调 `AuditPipe::drain(上限)`，它先写出当前分钟的未认证聚合，再等排队的记录写完；崩溃时丢失排队与正在写的记录（以及不足一分钟的计数）。
 - **离开的客户端（#203 复审）**：在 G4 之后、请求被回答之前离开的客户端，也各有一条 `outcome: "client_aborted"` 的 `model.request`，`usage` 为 `null`。
@@ -1087,7 +1087,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 上游 DNS 失败、连接失败、TLS 失败 | 502 `upstream_unavailable`，`details.reason` 为 `dns`、`connect`、`tls`、`address_filtered` |
 | 上游超时 | 头之前 504 `upstream_timeout`；流式中途见 §4.9 |
 | 上游 4xx/5xx | 原样透传状态码与响应体；401/403 换成 `upstream_auth_failed`，命中密钥扫描的换成网关错误体（§4.6.5） |
-| 账本或审计写入失败或卡住超过 10 秒 | 503 `internal_error`（`reason` 为 `ledger_unavailable` 或 `audit_unavailable`，与 T04 §4.12 一致），拒绝新请求直到 `andromedad` 重启 |
+| 账本或审计写入失败或卡住超过 10 秒 | 503 `storage_unavailable`（`reason` 为 `ledger_unavailable` 或 `audit_unavailable`，与 T04 §4.12 一致），拒绝新请求直到 `andromedad` 重启 |
 | 令牌文件损坏 | 视为空列表并告警；LISA 下次重启拿新令牌，期间其请求 401 |
 | `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
 | 账本少返回了合计（适配器的缺陷） | 500 `internal_error`（`details.reason = "ledger_totals"`），不把那个预算当作没用过（§4.8.4 现状） |
