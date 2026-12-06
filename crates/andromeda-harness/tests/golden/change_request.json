@@ -1,0 +1,20 @@
+{
+  "base_generation": 1,
+  "operations": [
+    {
+      "content_b64": "c2NoZW1hID0gMQo=",
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "schedules/daily.toml"
+    },
+    {
+      "domain": "lisa",
+      "op": "delete",
+      "path": "skills/old/SKILL.md"
+    }
+  ],
+  "rationale": "asked for",
+  "session": "4f2a9c1e-8b3d-4e6f-9a0b-1c2d3e4f5a6b",
+  "title": "add a schedule"
+}
