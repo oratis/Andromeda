@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod chain;
+pub mod sessions;
 mod tasks;
 pub mod usage;
 pub mod volume;
@@ -25,8 +26,8 @@ pub use tasks::service::{
 };
 pub use tasks::store::{FileTaskStore, ListWarning, StoreError, TaskListing};
 pub use usage::{
-    BucketKey, DayTotals, LedgerKey, LedgerState, LedgerView, OpenedLedger, Reservation, SettledBy,
-    Source, UsageError, UsageStore, UsageTicket, open_ledger,
+    AllocatedFrom, Allocation, BucketKey, DayTotals, LedgerKey, LedgerState, LedgerView,
+    OpenedLedger, Reservation, SettledBy, Source, UsageError, UsageStore, UsageTicket, open_ledger,
 };
 pub use writer::{
     Ack, Append, AppendCtx, Assigned, Durability, LogId, MakeLog, Txn, Writer, WriterConfig,

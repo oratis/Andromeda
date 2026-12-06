@@ -584,7 +584,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 |---|---|
 | `exec-*`，`allowlist` | 执行开始时信封里 `Resource::Network` 授权的快照（T02 §4.11） |
 | `exec-*`，`full` | 任意主机 |
-| `harness-*` | 当前代际 `[[egress]]` ∪ 存活 harness 信封里来源为 `Approval` 的 `Network` 授权 ∪ T11 声明的通道主机；随信封变化刷新 |
+| `harness-*` | T02 `harness_egress_hosts`：当前代际 harness 清单声明的主机（T08 V9，含 T11 的通道主机），加上该姿态下没有模板对 `@egress` 要求确认时的当前代际 `[[egress]]`（个人姿态不加，T02 §9 第 14 条）∪ 存活 harness 信封里来源为 `Approval` 的 `Network` 授权；随代际与信封变化刷新 |
 | `svc-*` | 当前代际 `[[egress]]` |
 
 - **检查顺序**：主机按 T02 `hosts.rs` 归一化 → `deny_host`（Ring 0 + Ring 1）→ 授权匹配（精确 / 后缀；代理请求的端口总是显式的：`CONNECT` 自带，绝对 URI 缺省 80）→ 在 `andromedad` 内解析 DNS → 任一解析结果命中 `deny_host`（T02 `denied_address`）即拒绝 → 任一解析结果落在回环、链路本地、`169.254.169.254`、`fd00:ec2::254`、RFC 1918、ULA、组播、`0.0.0.0/8` 即拒绝（授权条目本身就是该 IP 字面量时除外）→ 只连接已检查过的地址（防 DNS 重绑定）。拒绝时返回 `403`，响应体 `{"error":"forbidden","message":"…","details":{"host":"…","rule":"…"}}`。
