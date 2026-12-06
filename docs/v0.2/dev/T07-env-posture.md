@@ -161,7 +161,7 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 | `containerenv` | `/run/.containerenv` 存在且属 root | 容器 | 高 | Podman |
 | `k8s_serviceaccount` | `/var/run/secrets/kubernetes.io/serviceaccount` 是目录 | 容器 | 高 | 关闭了自动挂载的 Pod 上没有 |
 | `userns_mapped` | `/proc/self/uid_map` 不是 `0 0 4294967295` | 容器 | 中 | 也可能是裸机上的 user namespace 沙箱 |
-| `overlay_root` | `/proc/self/mountinfo` 中 `/` 的文件系统类型为 `overlay` 或 `fuse-overlayfs` | 容器 | 中 | Live 系统也用 overlay 根 |
+| `overlay_root` | `/proc/self/mountinfo` 中 `/` 的文件系统类型为 `overlay` 或 `fuse.fuse-overlayfs`（mountinfo 把 FUSE 写作 `fuse.<子类型>`，rootless Podman 的 fuse-overlayfs 即此） | 容器 | 中 | Live 系统也用 overlay 根 |
 | `cgroupns_root` | `/proc/self/cgroup` 为 `0::/` 且 PID 1 不是 `systemd`/`init` | 容器 | 低 | 只作佐证 |
 | `host_channel_vsock` | 部署配置 `host_channel.kind = "vsock"`，且 `/sys/bus/virtio/devices` 非空 | VM | 高 | 封装声明：macOS guest（T04 §4.10）。配置只是声明，必须有 virtio 设备佐证（vsock 本身就是 virtio 设备），否则不计并记 `notes`：Ring 0 配置只能收紧，不能凭空放宽边界 |
 | `dmi_vm_vendor` | `/sys/class/dmi/id/{sys_vendor,product_name,bios_vendor}` 匹配 VM 名单：`QEMU`、`KVM`、`VMware`、`VirtualBox`/`innotek`、`Xen`、`Microsoft Corporation`+`Virtual Machine`、`Amazon EC2`、`Google Compute Engine`、`SeaBIOS`、`EFI Development Kit II / OVMF`、`Apple Virtualization`（待核实） | VM | 高 | arm64 上常没有 DMI |
