@@ -225,6 +225,12 @@ impl Launch for SpawnerClient {
                                     | ProcessEvent::AptPhase(_)
                                     | ProcessEvent::AptDone(_),
                                 ) => continue,
+                                // Not for a service either: a service never asks for a
+                                // terminal (T06-18), so these never come; ignored if they do.
+                                Some(ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_)) => {
+                                    tracing::warn!("a terminal event on a service connection, ignored");
+                                    continue;
+                                }
                                 None => ServiceEvent::Failed("the helper connection closed".into()),
                             };
                             let terminal = matches!(
