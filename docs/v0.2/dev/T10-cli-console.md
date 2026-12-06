@@ -272,6 +272,9 @@ andromeda keys test [<PROVIDER>]
 - **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
 - **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
   服务商列表不可用时，参数必须是出厂注册表（编译进二进制的 `builtin/providers.toml`）里的 ID，否则要用 `--name` 给出名称，退出码 2：未经核实的参数不会成为 secret 名称。
+  #235 复审后：短的小写 key 也能通过服务商 ID 与密钥名的格式校验，所以照常使用但不显示。服务商只在 `andromedad` 列出它或它是出厂 ID 时才显示（否则说明与终端提示里写“这个服务商”）；
+  密钥名只在 `andromedad` 已知道时显示（已存储，或是服务商引用的那个），否则写“--name 给出的名称”；`keys rm` 找不到时不引用参数，改为列出已存储的名称。
+  `--json` 仍原样输出 `andromedad` 的应答体，其中有存入的名称。
 - **内存与转储**（#235 评审后）：`keys add` 一开始就把 core 大小上限设为 0，Linux 上再设为不可转储；key 直接从文件描述符 0（或打开的文件）读进用完即擦除的缓冲（`zeroize`），
   不经 std 的 stdin 缓冲；`PUT` 的请求体在同样的缓冲里拼成 JSON 字节，原样写进 socket（`Client::send_bytes`），不经 `serde_json::Value`。
 - **主机管理的平台**：`GET /v2/secrets` 的 `backend` 为 `host` 时，在读 key 之前就以 `host_managed` 拒绝（退出码 4）。`--stdin` 遇到终端时拒绝（退出码 2，否则输入会回显）；`--from-file` 以非阻塞方式打开，FIFO 立即拒绝。
@@ -435,7 +438,7 @@ andromeda usage [--by provider|model|session|day] [--since <TIME>] [--session <I
 andromeda audit tail [-n <N>] [-f]
 andromeda audit query [--since <TIME>] [--until <TIME>] [--kind <GLOB>]… [--principal <P>]
                       [--session <ID>] [--call <ID>] [--change <ID>] [--generation <N>]
-                      [--after-seq <N>] [--limit <N>] [--reverse]
+                      [--after-seq <N> | --before-seq <N>] [--limit <N>] [--reverse]
 andromeda audit verify [--from-seq <N>] [--to-seq <N>] [--file <PATH>]
 andromeda audit export <PATH|-> [--format ndjson|csv] [--since <TIME>] [--until <TIME>] [--kind <GLOB>]…
 ```
@@ -461,9 +464,14 @@ $ andromeda audit verify
 - 请求按 F06 §3.4 的对照表：`tail -n N`（默认 20，1–1000）不带游标、`limit=N`，倒过来打印，最新的在最后；`tail -f` 从应答的 `tail_seq` 起循环 `after_seq=n`，
   长轮询 25 秒，`n` 取 `next.after_seq`（没有时取本批最大的 `seq`）。连不上或连接在应答前关闭（守护进程重启）当作无变化，按 1、2、5、此后每 10 秒退避重试，`after_seq` 不变，
   所以不漏记录（测试里守护进程丢掉一次长轮询，重试仍带原来的 `after_seq`）；其他错误照常退出。
-- `query` 不带游标时按守护进程的降序打印；`--after-seq N` 升序；`--reverse` 发 `after_seq=0`，两者互斥。每个过滤值都百分号编码进查询串（`--change 'x&limit=1000'` 加不出参数）。
-  `--since`、`--until` 接受 RFC 3339 或 `30s`、`15m`、`2h`、`3d`（多了秒），一律换算成 UTC 的 RFC 3339 再发；写错是用法错误。只取一页：
-  `next` 带 `after_seq` 时提示用 `--after-seq` 继续，降序页的 `next` 提示还有更早的记录，`scanned_limit_hit` 另有提示；没有匹配时 stdout 为空并提示。提示受 `-q` 压制。
+- `query` 不带游标时按守护进程的降序打印；`--before-seq N` 接着降序翻页（#261 评审后新增）；`--after-seq N` 升序；`--reverse` 发 `after_seq=0`；三者两两互斥。
+  每个过滤值都百分号编码进查询串（`--principal 'x&limit=1000'` 加不出参数）。`--session`、`--call`、`--change` 按 F06 §3.4 精确匹配，所以只收完整的 36 字符 ID（大小写不限，发送小写）；
+  列表里显示的 8 个字符是用法错误并说明要完整 ID（`--json` 里有），不会悄悄查不到（#261 评审后）。
+  `--since`、`--until` 接受 RFC 3339 或 `30s`、`15m`、`2h`、`3d`（多了秒），一律换算成 UTC 的 RFC 3339 再发；RFC 3339 的小数秒保留（`until` 不含端点，丢掉会漏记录）；
+  单位按字符切分，`15分` 是用法错误而不是崩溃（#261 评审后）。只取一页，翻页按 #226 定稿的 `next`：
+  升序时 `next.after_seq` 是读到的最后一条（不论是否匹配），所以只在整页（`--limit`，缺省 100）或 `scanned_limit_hit` 时提示用它继续；
+  降序时 `next.before_seq` 只在可能还有更多时出现，提示用 `--before-seq` 继续；提示都写“可能还有”并提醒保持同样的过滤条件。`scanned_limit_hit` 另有提示；`next` 为 `null` 时不给游标。
+  没有匹配时 stdout 为空并提示。提示受 `-q` 压制。`tail -f` 的一次轮询立即返回且没有记录时，至少隔 1 秒再问（守护进程不理 `wait_seconds` 时不至于空转）。
 - 每条一行：序号、时间、主体、事件、调用（没有时为会话，再没有为变更）的前 8 位、摘要；有 `data.effect` 时接在摘要后面（`→ allow`）。时间写成 `2026-12-03 15:21:07Z`：
   比上面示例多了日期（审计跨天，§4.4 第 5 条），比 §4.4 的 `HH:MM UTC` 多了秒。每个字段先过 `sanitize_line`，摘要里的转义序列显示为 `\x1b`。
 - `--json`：`query` 与不跟随的 `tail` 原样输出响应体；`tail -f` 输出 NDJSON，每行一条记录。
@@ -515,6 +523,11 @@ $ andromeda stop --reason "可疑的外发请求"
   否则在终端上要求输入 4 位确认码：取自 `/dev/urandom`，字符表与 F04 §6.2.3 相同（拒绝采样，没有取模偏差），不区分大小写；提示之前用 `tcflush(TCIFLUSH)` 丢掉已经输入的内容，
   提前敲下的行（或终端应答的字节）不会被当作答案（对抗测试 `input_typed_ahead_is_discarded`，去掉冲刷后该测试失败）。输错或直接回车即取消，退出 1，不重试（§4.10）。
   `--yes` 跳过确认码（§4.4：它对批准无效，`resume` 不是批准）；没有终端又没有 `--yes` 时退出 6，与 `keys rm` 相同。
+- 应答按内容判断，不只看状态码（#259 评审后，对齐 #249 的 `details`）：
+  - `stop` 收到 200 但 `stopped` 不是 `true` 时退出 1（停止没有生效）；`resume` 收到 200 但 `stopped` 仍为 `true` 时退出 9。
+  - 503 时按 `details.stopped` 说明，与错误码无关：`stop` 已生效但有步骤失败时写出何时、由谁、哪些步骤（`details.failures`），退出 1；没有生效时说“没有生效”，退出 1；
+    `resume` 没有恢复（仍在停止）退出 9，已恢复但没做完退出 1，原因取应答的 `message`。`--json` 时把错误体（含 `details`）写到 stdout。
+  - `services restart` 的名字为空、`.` 或 `..` 时是用法错误，不发请求（百分号编码不处理点号）。`--yes` 的帮助写明它也跳过 `resume` 的确认码。
 - 尚未：`andromedad` 的路由还没有接上 `/v2/services`、`/v2/stop-all`、`/v2/resume`，对真守护进程今天得到 404（退出 7）；`/v2/health` 已接上，所以没有停止时 `resume` 照常回答。`session show|close` 属于 T10-13。
 
 #### 4.6.7 `exec`

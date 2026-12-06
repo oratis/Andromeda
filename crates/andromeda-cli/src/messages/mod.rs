@@ -343,7 +343,10 @@ pub(crate) enum AuditMsg {
     NoRecords,
     /// More records match than were shown: ascending pages go on with
     /// `--after-seq`, a newest-first page has older records behind it.
-    More { after_seq: Option<u64> },
+    More {
+        after_seq: Option<u64>,
+        before_seq: Option<u64>,
+    },
     /// The daemon stopped scanning at its limit (F06 §3.4).
     ScanLimitHit,
     /// `tail -f`: andromedad did not answer; the next try is after this.
@@ -379,6 +382,25 @@ pub(crate) enum OpsMsg {
     ResumeNeedsYes,
     /// The stop is lifted.
     Resumed,
+    /// The stop is on, but steps failed (#249's `failures`).
+    StopIncomplete {
+        since: Option<String>,
+        by: Option<String>,
+        failures: Vec<String>,
+        detail: Option<String>,
+    },
+    /// The daemon says the stop is not on.
+    StopNotOn { detail: Option<String> },
+    /// `resume` left the stop on.
+    StillStopped {
+        since: Option<String>,
+        by: Option<String>,
+        detail: Option<String>,
+    },
+    /// The stop is lifted, but not every step finished.
+    ResumeIncomplete { detail: String },
+    /// `services restart` with no name, `.` or `..`.
+    BadService,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -391,8 +413,10 @@ pub(crate) enum KeysMsg {
     /// `--from-file`.
     NeedsInput,
     /// The prompt for the key (no newline).
+    /// `None`: the provider is not confirmed (it may be a key typed in the
+    /// wrong place), so it is not shown.
     Prompt {
-        provider: String,
+        provider: Option<String>,
     },
     Empty,
     TooLong,
@@ -421,7 +445,7 @@ pub(crate) enum KeysMsg {
     },
     /// andromedad does not list providers (yet): nothing was checked.
     ProvidersUnchecked {
-        provider: String,
+        provider: Option<String>,
     },
     ProviderDisabled {
         provider: String,
@@ -433,7 +457,7 @@ pub(crate) enum KeysMsg {
     },
     /// The probe would test the provider's own key, not the one stored.
     ProbeSkipped {
-        provider: String,
+        provider: Option<String>,
     },
     /// Replace an existing key? (no newline)
     ReplacePrompt {
@@ -444,8 +468,9 @@ pub(crate) enum KeysMsg {
         name: String,
     },
     Cancelled,
+    /// `name` is `None` for a `--name` andromedad did not already know.
     Stored {
-        name: String,
+        name: Option<String>,
         created: bool,
     },
     ProbePassed {
@@ -476,8 +501,9 @@ pub(crate) enum KeysMsg {
     Footer {
         count: usize,
     },
+    /// No key has the name given (not repeated); the stored names.
     NotFound {
-        name: String,
+        stored: Vec<String>,
     },
     RemoveImpact {
         name: String,
@@ -556,6 +582,11 @@ mod tests {
                 OpsMsg::ResumeCancelled => "Ops::ResumeCancelled",
                 OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
                 OpsMsg::Resumed => "Ops::Resumed",
+                OpsMsg::StopIncomplete { .. } => "Ops::StopIncomplete",
+                OpsMsg::StopNotOn { .. } => "Ops::StopNotOn",
+                OpsMsg::StillStopped { .. } => "Ops::StillStopped",
+                OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
+                OpsMsg::BadService => "Ops::BadService",
             },
             Msg::View(view) => match view {
                 ViewMsg::UsageHeader { .. } => "View::UsageHeader",
@@ -627,7 +658,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 96] = [
+    const VARIANTS: [&str; 101] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -703,6 +734,11 @@ mod tests {
         "Ops::ResumeCancelled",
         "Ops::ResumeNeedsYes",
         "Ops::Resumed",
+        "Ops::StopIncomplete",
+        "Ops::StopNotOn",
+        "Ops::StillStopped",
+        "Ops::ResumeIncomplete",
+        "Ops::BadService",
         "Audit::NoRecords",
         "Audit::More",
         "Audit::ScanLimitHit",
@@ -924,6 +960,36 @@ mod tests {
                 OpsMsg::ResumeCancelled,
                 OpsMsg::ResumeNeedsYes,
                 OpsMsg::Resumed,
+                OpsMsg::StopIncomplete {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    failures: vec!["kill_agents: 2 processes did not end".into()],
+                    detail: Some("the stop is on, but not every step finished".into()),
+                },
+                OpsMsg::StopIncomplete {
+                    since: None,
+                    by: None,
+                    failures: Vec::new(),
+                    detail: None,
+                },
+                OpsMsg::StopNotOn {
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StopNotOn { detail: None },
+                OpsMsg::StillStopped {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StillStopped {
+                    since: None,
+                    by: None,
+                    detail: None,
+                },
+                OpsMsg::ResumeIncomplete {
+                    detail: "the lisa service did not start within 30 s".into(),
+                },
+                OpsMsg::BadService,
             ]
             .into_iter()
             .map(Msg::Ops),
@@ -933,8 +999,16 @@ mod tests {
                 AuditMsg::NoRecords,
                 AuditMsg::More {
                     after_seq: Some(48236),
+                    before_seq: None,
                 },
-                AuditMsg::More { after_seq: None },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: Some(48_236),
+                },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: None,
+                },
                 AuditMsg::ScanLimitHit,
                 AuditMsg::Reconnecting { seconds: 5 },
             ]
@@ -1000,8 +1074,9 @@ mod tests {
             KeysMsg::OnCommandLine,
             KeysMsg::NeedsInput,
             KeysMsg::Prompt {
-                provider: "Anthropic".into(),
+                provider: Some("Anthropic".into()),
             },
+            KeysMsg::Prompt { provider: None },
             KeysMsg::Empty,
             KeysMsg::TooLong,
             KeysMsg::BadByte { position: 41 },
@@ -1021,8 +1096,9 @@ mod tests {
                 registered: Vec::new(),
             },
             KeysMsg::ProvidersUnchecked {
-                provider: "anthropic".into(),
+                provider: Some("anthropic".into()),
             },
+            KeysMsg::ProvidersUnchecked { provider: None },
             KeysMsg::ProviderDisabled {
                 provider: "local".into(),
             },
@@ -1031,8 +1107,9 @@ mod tests {
                 referenced: "anthropic_api_key".into(),
             },
             KeysMsg::ProbeSkipped {
-                provider: "anthropic".into(),
+                provider: Some("anthropic".into()),
             },
+            KeysMsg::ProbeSkipped { provider: None },
             KeysMsg::ReplacePrompt {
                 name: "anthropic_api_key".into(),
                 set_at: Some("2026-12-03 15:02 UTC".into()),
@@ -1046,11 +1123,19 @@ mod tests {
             },
             KeysMsg::Cancelled,
             KeysMsg::Stored {
-                name: "anthropic_api_key".into(),
+                name: Some("anthropic_api_key".into()),
                 created: true,
             },
             KeysMsg::Stored {
-                name: "anthropic_api_key".into(),
+                name: Some("anthropic_api_key".into()),
+                created: false,
+            },
+            KeysMsg::Stored {
+                name: None,
+                created: true,
+            },
+            KeysMsg::Stored {
+                name: None,
                 created: false,
             },
             KeysMsg::ProbePassed {
@@ -1080,8 +1165,9 @@ mod tests {
             KeysMsg::CellUnreferenced,
             KeysMsg::Footer { count: 2 },
             KeysMsg::NotFound {
-                name: "old_api_key".into(),
+                stored: vec!["anthropic_api_key".into(), "old_api_key".into()],
             },
+            KeysMsg::NotFound { stored: vec![] },
             KeysMsg::RemoveImpact {
                 name: "anthropic_api_key".into(),
                 providers: vec!["anthropic".into()],

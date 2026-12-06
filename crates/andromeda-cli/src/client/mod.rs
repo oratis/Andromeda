@@ -32,6 +32,13 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const API_VERSION: &str = "2";
 const API_VERSION_HEADER: &str = "x-andromeda-api-version";
 
+/// A JSON request body as bytes.
+fn encode(body: Option<&Value>) -> Result<Option<Vec<u8>>, ClientError> {
+    body.map(serde_json::to_vec).transpose().map_err(|error| {
+        ClientError::Request(format!("could not encode the request body: {error}"))
+    })
+}
+
 /// The control socket: `--socket`, else `ANDROMEDA_SOCKET` (both handled by
 /// clap), else the platform layout's default. There is never a fallback to
 /// TCP, nor to a relative path (which could name a socket an agent planted in
@@ -40,13 +47,6 @@ const API_VERSION_HEADER: &str = "x-andromeda-api-version";
 /// # Panics
 /// Never in practice: the Linux and FreeBSD layouts need no configuration
 /// (`the_default_socket_is_the_layout_default`).
-/// A JSON request body as bytes.
-fn encode(body: Option<&Value>) -> Result<Option<Vec<u8>>, ClientError> {
-    body.map(serde_json::to_vec).transpose().map_err(|error| {
-        ClientError::Request(format!("could not encode the request body: {error}"))
-    })
-}
-
 pub(crate) fn default_socket() -> PathBuf {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     Paths::for_layout(&layout)

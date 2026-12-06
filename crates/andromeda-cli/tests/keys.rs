@@ -639,7 +639,14 @@ fn rm_needs_a_confirmation_and_an_existing_key() {
     assert_eq!(refused.status.code(), Some(6));
     let missing = andromeda(&server.path, &["keys", "rm", "old_api_key", "--yes"], b"");
     assert_eq!(missing.status.code(), Some(7));
-    assert!(text(&missing.stderr).contains("No key named old_api_key"));
+    // The name asked for is not repeated (it may be a key); the stored
+    // names are listed instead.
+    assert!(
+        text(&missing.stderr).contains("No key has that name. Stored: "),
+        "{}",
+        text(&missing.stderr)
+    );
+    assert!(!text(&missing.stderr).contains("old_api_key"));
     assert_eq!(server.writes(), Vec::<String>::new());
     let deleted = andromeda(
         &server.path,
@@ -808,6 +815,67 @@ fn a_key_in_any_argument_is_never_repeated() {
     assert_eq!(server.writes(), Vec::<String>::new());
     assert_eq!(bare.writes(), Vec::<String>::new());
     drop(dir);
+}
+
+/// #235 re-review: a short lowercase key passes for a key name and, with
+/// --name, for a provider andromedad cannot confirm. In every position it
+/// is used as asked but never shown: `rm` lists the stored names instead,
+/// and notes say "this provider" and "the name given with --name".
+#[test]
+fn a_key_that_passes_for_a_name_is_never_shown() {
+    let server = serve(Daemon {
+        secrets: vec![stored("anthropic_api_key", &["anthropic"])],
+        ..registered()
+    });
+    let output = andromeda(&server.path, &["keys", "rm", LOWKEY], b"");
+    assert_eq!(output.status.code(), Some(7));
+    assert_never_shown(&output, LOWKEY);
+    assert_eq!(
+        text(&output.stderr),
+        "error: No key has that name. Stored: anthropic_api_key.\n"
+    );
+
+    let output = andromeda(
+        &server.path,
+        &["keys", "add", "anthropic", "--name", LOWKEY, "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_never_shown(&output, LOWKEY);
+    assert_eq!(
+        text(&output.stdout),
+        "Stored under the name given with --name.\n"
+    );
+
+    // Without andromedad's list the provider position takes it with --name.
+    let bare = serve(Daemon::default());
+    let output = andromeda(
+        &bare.path,
+        &["keys", "add", LOWKEY, "--name", "my_key", "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_never_shown(&output, LOWKEY);
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("whether this provider is registered was not checked"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Not probed: a probe of the provider"),
+        "{stderr}"
+    );
+    assert_eq!(bare.writes(), ["PUT /v2/secrets/my_key"]);
+
+    // And the terminal prompt does not name it.
+    let mut typing = Typing::start(
+        &bare.path,
+        &["keys", "add", LOWKEY, "--name", "my_other_key"],
+    );
+    typing.wait_for("API key (input is not echoed): ");
+    typing.type_line(KEY);
+    assert_eq!(typing.child.wait().unwrap().code(), Some(0));
+    assert!(!String::from_utf8_lossy(&typing.text).contains(LOWKEY));
 }
 
 /// #235 review: refusals of the PUT itself never carry the key; the host's

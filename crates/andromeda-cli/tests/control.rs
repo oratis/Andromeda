@@ -519,3 +519,120 @@ fn a_reason_longer_than_256_characters_is_left_out() {
         [None, Some(json!({"reason": fits}))]
     );
 }
+
+/// #249's 503 for a stop: `details.stopped` says whether it took effect,
+/// whatever the code; failures are named, the exit is not 0, and `--json`
+/// puts the error body on stdout (#259 review).
+#[test]
+fn a_stop_that_partly_failed_says_whether_it_is_on() {
+    let partial = json!({"error": "sandbox_unavailable", "message": "the stop is on, but not every step finished",
+        "details": {"stopped": true, "since": "2026-12-03T15:04:05Z", "by": "operator",
+                    "failures": {"kill_agents": "2 processes did not end"}}});
+    let server = serve(Daemon::default().answer("POST /v2/stop-all", 503, &partial));
+    let output = andromeda(&server.path, &["stop"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("The emergency stop is in effect (since 2026-12-03 15:04 UTC, by operator), but not every step finished: kill_agents: 2 processes did not end"),
+        "{stderr}"
+    );
+    let output = andromeda(&server.path, &["--json", "stop"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = text(&output.stdout);
+    let printed: Value = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(printed["details"]["stopped"], true);
+    assert_eq!(
+        printed["details"]["failures"]["kill_agents"],
+        "2 processes did not end"
+    );
+
+    let not_on = json!({"error": "storage_unavailable", "message": "the stop could not be recorded",
+        "details": {"stopped": false, "since": null, "by": null}});
+    let server = serve(Daemon::default().answer("POST /v2/stop-all", 503, &not_on));
+    let output = andromeda(&server.path, &["stop"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr)
+            .contains("The emergency stop is NOT in effect: the stop could not be recorded"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// #259 review: a 200 is read too: a stop the daemon says is not on fails.
+#[test]
+fn a_stop_answered_as_not_on_fails() {
+    let server = serve(Daemon::default().answer(
+        "POST /v2/stop-all",
+        200,
+        &json!({"stopped": false, "since": null, "by": null}),
+    ));
+    let output = andromeda(&server.path, &["stop"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("NOT in effect"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!text(&output.stdout).contains("Emergency stop is on"));
+}
+
+/// #249's answers to a resume: not resumed (still stopped, exit 9),
+/// resumed but unfinished (exit 1), and a 200 that is still stopped
+/// (exit 9) (#259 review).
+#[test]
+fn a_resume_says_whether_the_stop_is_lifted() {
+    let still = json!({"error": "storage_unavailable", "message": "the state volume cannot be written",
+        "details": {"stopped": true, "since": "2026-12-03T15:04:05Z", "by": "operator"}});
+    let server = serve(
+        Daemon::default()
+            .answer("GET /v2/health", 200, &health(true))
+            .answer("POST /v2/resume", 503, &still),
+    );
+    let output = andromeda(&server.path, &["--yes", "resume"]);
+    assert_eq!(output.status.code(), Some(9));
+    assert!(
+        text(&output.stderr).contains("Still in emergency stop (since 2026-12-03 15:04 UTC, by operator): the state volume cannot be written."),
+        "{}",
+        text(&output.stderr)
+    );
+
+    let unfinished = json!({"error": "sandbox_unavailable", "message": "the lisa service did not start within 30 s",
+        "details": {"stopped": false, "since": null, "by": null}});
+    let server = serve(
+        Daemon::default()
+            .answer("GET /v2/health", 200, &health(true))
+            .answer("POST /v2/resume", 503, &unfinished),
+    );
+    let output = andromeda(&server.path, &["--yes", "resume"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s."),
+        "{}",
+        text(&output.stderr)
+    );
+
+    let server = serve(
+        Daemon::default()
+            .answer("GET /v2/health", 200, &health(true))
+            .answer("POST /v2/resume", 200, &stopped_answer()),
+    );
+    let output = andromeda(&server.path, &["--yes", "resume"]);
+    assert_eq!(output.status.code(), Some(9));
+    assert!(text(&output.stderr).contains("Still in emergency stop"));
+}
+
+/// `.` and `..` are no service names: refused before anything is sent.
+#[test]
+fn dot_names_are_not_services() {
+    let server = serve(Daemon::default());
+    for name in [".", ".."] {
+        let output = andromeda(&server.path, &["services", "restart", name]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+    }
+    assert_eq!(server.daemon.requests(), Vec::<String>::new());
+}

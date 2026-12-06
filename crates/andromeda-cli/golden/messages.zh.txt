@@ -75,6 +75,7 @@
 [Keys::OnCommandLine] 不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。去掉这个参数后按提示输入，或使用 --stdin / --from-file。建议清理这条 shell 历史。
 [Keys::NeedsInput] 没有可以输入 key 的终端：请用 --stdin 或 --from-file <PATH> 提供。
 [Keys::Prompt] Anthropic API key（输入不回显）: 
+[Keys::Prompt] API key（输入不回显）: 
 [Keys::Empty] key 为空。
 [Keys::TooLong] key 超过 8192 字节。
 [Keys::BadByte] key 含空格或不可见字符（第 41 个字节）。请重新复制后再输入。
@@ -88,15 +89,19 @@
 [Keys::ProviderNotRegistered] 这个服务商未注册。已注册：anthropic、openai。
 [Keys::ProviderNotRegistered] 这个服务商未注册。目前没有已注册的服务商。
 [Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对 anthropic 是否已注册。
+[Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对这个服务商是否已注册。
 [Keys::ProviderDisabled] 服务商 local 未启用。运行 `andromeda setup` 选择它即可一并启用。
 [Keys::NameNotReferenced] anthropic 当前引用 anthropic_api_key；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。
 [Keys::ProbeSkipped] 未探测：探测 anthropic 检验的是它引用的 key，不是刚存入的这个。
+[Keys::ProbeSkipped] 未探测：探测服务商检验的是它引用的 key，不是刚存入的这个。
 [Keys::ReplacePrompt] anthropic_api_key 已存在（录入于 2026-12-03 15:02 UTC），替换？[y/N] 
 [Keys::ReplacePrompt] anthropic_api_key 已存在，替换？[y/N] 
 [Keys::ExistsNeedsYes] anthropic_api_key 已存在。没有可以确认的终端时，替换需要带 --yes。
 [Keys::Cancelled] 已取消，没有任何改动。
 [Keys::Stored] 已保存为 anthropic_api_key。
 [Keys::Stored] 已替换 anthropic_api_key。
+[Keys::Stored] 已按 --name 给出的名称保存。
+[Keys::Stored] 已替换 --name 给出的名称下的 key。
 [Keys::ProbePassed] 正在探测 anthropic … 通过（HTTP 200，212 ms）
 [Keys::ProbePassed] 正在探测 anthropic … 通过
 [Keys::ProbeUnavailable] andromedad 还不能探测服务商：anthropic 的 key 已保存，但没有验证。
@@ -107,7 +112,8 @@
 [Keys::CellNotProbed] 未探测
 [Keys::CellUnreferenced] —（未引用）
 [Keys::Footer] 共 2 个。密钥的值在任何地方都不会显示。
-[Keys::NotFound] 没有名为 old_api_key 的 key。
+[Keys::NotFound] 没有这个名称的 key。已存储：anthropic_api_key、old_api_key。
+[Keys::NotFound] 没有这个名称的 key；目前没有存储任何 key。
 [Keys::RemoveImpact] 将删除 anthropic_api_key。影响：服务商 anthropic 将没有 key，对它们的请求会得到 secret_missing。
 [Keys::RemoveImpact] 将删除 old_api_key。没有服务商引用它。
 [Keys::RemovePrompt] 删除不可撤销（代际回滚也不会恢复 key）。继续？[y/N] 
@@ -136,9 +142,18 @@
 [Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
 [Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
 [Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
+[Ops::StopIncomplete] 紧急停止已生效（自 2026-12-03 15:02 UTC 起，由 operator 发起），但有步骤没有完成：kill_agents: 2 processes did not end。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopIncomplete] 紧急停止已生效，但有步骤没有完成。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopNotOn] 紧急停止没有生效：the state volume cannot be written
+[Ops::StopNotOn] andromedad 已应答，但说紧急停止没有生效。
+[Ops::StillStopped] 仍处于紧急停止（自 2026-12-03 15:02 UTC 起，由 operator 发起）：the state volume cannot be written。
+[Ops::StillStopped] 仍处于紧急停止。
+[Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
+[Ops::BadService] 这不是服务名；参见 `andromeda services list`。
 [Audit::NoRecords] 没有匹配的审计记录
-[Audit::More] 还有更多匹配的记录；用 --after-seq 48236 继续
-[Audit::More] 还有更早的匹配记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
+[Audit::More] 可能还有匹配的记录；保持同样的过滤条件，用 --after-seq 48236 继续
+[Audit::More] 可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq 48236 继续
+[Audit::More] 可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：未归属（LISA 尚未声明会话） · 价格表：未启用

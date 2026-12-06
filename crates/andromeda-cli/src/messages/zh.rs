@@ -277,7 +277,10 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::NeedsInput => {
             "没有可以输入 key 的终端：请用 --stdin 或 --from-file <PATH> 提供。".to_owned()
         }
-        KeysMsg::Prompt { provider } => format!("{provider} API key（输入不回显）: "),
+        KeysMsg::Prompt {
+            provider: Some(provider),
+        } => format!("{provider} API key（输入不回显）: "),
+        KeysMsg::Prompt { provider: None } => "API key（输入不回显）: ".to_owned(),
         KeysMsg::Empty => "key 为空。".to_owned(),
         KeysMsg::TooLong => "key 超过 8192 字节。".to_owned(),
         KeysMsg::BadByte { position } => {
@@ -307,8 +310,11 @@ fn keys(message: &KeysMsg) -> String {
                 format!("这个服务商未注册。已注册：{}。", registered.join("、"))
             }
         }
-        KeysMsg::ProvidersUnchecked { provider } => {
-            format!("andromedad 还不能列出服务商，因此没有核对 {provider} 是否已注册。")
+        KeysMsg::ProvidersUnchecked {
+            provider: Some(provider),
+        } => format!("andromedad 还不能列出服务商，因此没有核对 {provider} 是否已注册。"),
+        KeysMsg::ProvidersUnchecked { provider: None } => {
+            "andromedad 还不能列出服务商，因此没有核对这个服务商是否已注册。".to_owned()
         }
         KeysMsg::ProviderDisabled { provider } => {
             format!("服务商 {provider} 未启用。运行 `andromeda setup` 选择它即可一并启用。")
@@ -319,8 +325,11 @@ fn keys(message: &KeysMsg) -> String {
         } => format!(
             "{provider} 当前引用 {referenced}；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。"
         ),
-        KeysMsg::ProbeSkipped { provider } => {
-            format!("未探测：探测 {provider} 检验的是它引用的 key，不是刚存入的这个。")
+        KeysMsg::ProbeSkipped {
+            provider: Some(provider),
+        } => format!("未探测：探测 {provider} 检验的是它引用的 key，不是刚存入的这个。"),
+        KeysMsg::ProbeSkipped { provider: None } => {
+            "未探测：探测服务商检验的是它引用的 key，不是刚存入的这个。".to_owned()
         }
         KeysMsg::ReplacePrompt { name, set_at } => match set_at {
             Some(at) => format!("{name} 已存在（录入于 {at}），替换？[y/N] "),
@@ -331,13 +340,21 @@ fn keys(message: &KeysMsg) -> String {
         }
         KeysMsg::Cancelled => "已取消，没有任何改动。".to_owned(),
         KeysMsg::Stored {
-            name,
+            name: Some(name),
             created: true,
         } => format!("已保存为 {name}。"),
         KeysMsg::Stored {
-            name,
+            name: Some(name),
             created: false,
         } => format!("已替换 {name}。"),
+        KeysMsg::Stored {
+            name: None,
+            created: true,
+        } => "已按 --name 给出的名称保存。".to_owned(),
+        KeysMsg::Stored {
+            name: None,
+            created: false,
+        } => "已替换 --name 给出的名称下的 key。".to_owned(),
         KeysMsg::ProbePassed {
             provider,
             status,
@@ -374,7 +391,13 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::CellNotProbed => "未探测".to_owned(),
         KeysMsg::CellUnreferenced => "—（未引用）".to_owned(),
         KeysMsg::Footer { count } => format!("共 {count} 个。密钥的值在任何地方都不会显示。"),
-        KeysMsg::NotFound { name } => format!("没有名为 {name} 的 key。"),
+        KeysMsg::NotFound { stored } => {
+            if stored.is_empty() {
+                "没有这个名称的 key；目前没有存储任何 key。".to_owned()
+            } else {
+                format!("没有这个名称的 key。已存储：{}。", stored.join("、"))
+            }
+        }
         KeysMsg::RemoveImpact { name, providers } => {
             if providers.is_empty() {
                 format!("将删除 {name}。没有服务商引用它。")
@@ -433,6 +456,53 @@ fn ops(message: &OpsMsg) -> String {
             "恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`".to_owned()
         }
         OpsMsg::Resumed => "紧急停止已解除：lisa 与常驻服务重新启动。".to_owned(),
+        OpsMsg::StopIncomplete {
+            since,
+            by,
+            failures,
+            detail,
+        } => {
+            let mut text = format!(
+                "紧急停止已生效{}，但有步骤没有完成",
+                stop_since(since.as_ref(), by.as_ref())
+            );
+            if failures.is_empty() {
+                if let Some(detail) = detail {
+                    let _ = write!(text, "：{detail}");
+                }
+            } else {
+                let _ = write!(text, "：{}", failures.join("；"));
+            }
+            text.push_str("。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。");
+            text
+        }
+        OpsMsg::StopNotOn { detail } => match detail {
+            Some(detail) => format!("紧急停止没有生效：{detail}"),
+            None => "andromedad 已应答，但说紧急停止没有生效。".to_owned(),
+        },
+        OpsMsg::StillStopped { since, by, detail } => {
+            let mut text = format!("仍处于紧急停止{}", stop_since(since.as_ref(), by.as_ref()));
+            if let Some(detail) = detail {
+                let _ = write!(text, "：{detail}");
+            }
+            text.push('。');
+            text
+        }
+        OpsMsg::ResumeIncomplete { detail } => {
+            format!(
+                "紧急停止已解除，但有步骤没有完成：{detail}。用 `andromeda services list` 检查。"
+            )
+        }
+        OpsMsg::BadService => "这不是服务名；参见 `andromeda services list`。".to_owned(),
+    }
+}
+
+fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
+    match (since, by) {
+        (Some(since), Some(by)) => format!("（自 {since} 起，由 {by} 发起）"),
+        (Some(since), None) => format!("（自 {since} 起）"),
+        (None, Some(by)) => format!("（由 {by} 发起）"),
+        (None, None) => String::new(),
     }
 }
 
@@ -441,9 +511,14 @@ fn audit(message: &AuditMsg) -> String {
         AuditMsg::NoRecords => "没有匹配的审计记录".to_owned(),
         AuditMsg::More {
             after_seq: Some(seq),
-        } => format!("还有更多匹配的记录；用 --after-seq {seq} 继续"),
-        AuditMsg::More { after_seq: None } => {
-            "还有更早的匹配记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
+            ..
+        } => format!("可能还有匹配的记录；保持同样的过滤条件，用 --after-seq {seq} 继续"),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!("可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq {seq} 继续"),
+        AuditMsg::More { .. } => {
+            "可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
                 .to_owned()
         }
         AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),

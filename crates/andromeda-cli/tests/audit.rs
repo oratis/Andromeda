@@ -194,10 +194,11 @@ fn tail_prints_the_newest_oldest_first() {
 #[test]
 fn query_sends_every_filter() {
     let target = "/v2/audit?since=2026-12-03T00%3A00%3A00Z&until=2026-12-03T16%3A00%3A00Z\
-                  &kind=call.%2A&kind=exec.started&principal=harness\
+                  &kind=call.%2A&kind=exec.started&principal=x%26limit%3D1000\
                   &session=7c3e0000-0000-4000-8000-000000000000\
-                  &call=7979a783-3202-4c37-81e0-5504bb5f6049&change=x%26limit%3D1000\
-                  &generation=17&after_seq=100&limit=50";
+                  &call=7979a783-3202-4c37-81e0-5504bb5f6049\
+                  &change=0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11\
+                  &generation=17&after_seq=100&limit=1";
     let body = page(
         &[record(101, "exec.started", "make")],
         &json!({"after_seq": 101}),
@@ -218,26 +219,28 @@ fn query_sends_every_filter() {
             "--kind",
             "exec.started",
             "--principal",
-            "harness",
+            "x&limit=1000",
             "--session",
             "7c3e0000-0000-4000-8000-000000000000",
             "--call",
             "7979a783-3202-4c37-81e0-5504bb5f6049",
             "--change",
-            "x&limit=1000",
+            "0B6F2C1E-8D0A-4C57-9D1B-0F4F6A3C2E11",
             "--generation",
             "17",
             "--after-seq",
             "100",
             "--limit",
-            "50",
+            "1",
         ],
     );
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(server.daemon.requests(), [format!("GET {target}")]);
     assert!(text(&output.stdout).starts_with("101  "));
     assert!(
-        text(&output.stderr).contains("more records match; continue with --after-seq 101"),
+        text(&output.stderr).contains(
+            "more records may match; continue with --after-seq 101, keeping the same filters"
+        ),
         "{}",
         text(&output.stderr)
     );
@@ -265,6 +268,7 @@ fn relative_times_and_reverse_order() {
     for args in [
         &["audit", "query", "--reverse", "--after-seq", "5"][..],
         &["audit", "query", "--since", "15w"],
+        &["audit", "query", "--since", "15分"],
         &["audit", "query", "--until", "yesterday"],
         &["audit", "query", "--limit", "0"],
         &["audit", "query", "--generation", "-1"],
@@ -289,7 +293,10 @@ fn notes_say_what_was_not_shown() {
     assert_eq!(output.status.code(), Some(0));
     let stderr = text(&output.stderr);
     assert!(stderr.contains("stopped at its scan limit"), "{stderr}");
-    assert!(stderr.contains("older records match too"), "{stderr}");
+    assert!(
+        stderr.contains("older records may match; continue with --before-seq 9"),
+        "{stderr}"
+    );
     let output = andromeda(&server.path, &["audit", "query", "--principal", "host"]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(text(&output.stdout), "");
@@ -384,4 +391,60 @@ fn following_survives_a_restart_without_missing_records() {
             assert!(text(&output.stderr).contains("did not answer; trying again in 1 s"));
         }
     }
+}
+
+/// #226's `next` (#261 review): oldest first, `after_seq` is offered only
+/// for a full page or a scan cut short (it names the last record read even
+/// when nothing more matches); newest first, `--before-seq` goes on; a scan
+/// cut short with nothing left says so and offers no cursor.
+#[test]
+fn page_hints_follow_the_cursor_the_daemon_gives() {
+    let last = page(
+        &[record(7, "resume", "resumed")],
+        &json!({"after_seq": 7}),
+        20,
+    );
+    let empty_cut =
+        json!({"records": [], "next": null, "scanned_limit_hit": true, "tail_seq": 20}).to_string();
+    let older = page(
+        &[record(40, "resume", "resumed")],
+        &json!({"before_seq": 40}),
+        50,
+    );
+    let server = serve(
+        Daemon::default()
+            .answer("/v2/audit?after_seq=5", &last)
+            .answer("/v2/audit?principal=kernel", &empty_cut)
+            .answer("/v2/audit?before_seq=41&limit=1", &older),
+    );
+    let output = andromeda(&server.path, &["audit", "query", "--after-seq", "5"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stderr), "", "one record of 100: nothing more");
+    let output = andromeda(&server.path, &["audit", "query", "--principal", "kernel"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("stopped at its scan limit"), "{stderr}");
+    assert!(!stderr.contains("continue with"), "{stderr}");
+    let output = andromeda(
+        &server.path,
+        &["audit", "query", "--before-seq", "41", "--limit", "1"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("continue with --before-seq 40"),
+        "{}",
+        text(&output.stderr)
+    );
+    // IDs are whole: the 8 characters a list shows are refused before
+    // anything is sent.
+    let asked = server.daemon.requests().len();
+    for args in [
+        &["audit", "query", "--call", "7979a783"][..],
+        &["audit", "query", "--session", "x&limit=1000"],
+        &["audit", "query", "--before-seq", "4", "--reverse"],
+    ] {
+        let output = andromeda(&server.path, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(server.daemon.requests().len(), asked);
 }
