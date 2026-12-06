@@ -97,3 +97,94 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
+[Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
+[Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
+[Doctor::DaemonAnswers] andromedad 9.9.9 有应答（已运行 2h 13m）
+[Doctor::DaemonAnswers] andromedad 有应答
+[Doctor::DaemonFailed] andromedad 有应答，但没有给出健康状态：andromedad refused GET /v2/health: HTTP 500.
+[Doctor::DaemonUnreachable] 连不上 andromedad：cannot find the control interface /tmp/t/andromedad.sock
+[Doctor::ApiVersion] 控制接口 v2
+[Doctor::ApiVersionMismatch] andromedad 使用控制接口版本 1，本 CLI 使用 v2：请安装相互匹配的版本
+[Doctor::ApiVersionMismatch] andromedad 使用控制接口版本 （无），本 CLI 使用 v2：请安装相互匹配的版本
+[Doctor::NotServed] 这个 andromedad 还不报告这一项
+[Doctor::NotVisible] 不向 harness 主体显示
+[Doctor::RequestFailed] 无法读取：andromedad refused GET /v2/services: HTTP 500.
+[Doctor::NotReported] andromedad 没有报告这一项
+[Doctor::Identity] 主体 operator（uid 1001）
+[Doctor::Identity] 主体 harness：operator 能看到本报告的更多内容
+[Doctor::PostureMissing] andromedad 的应答里没有姿态：无法为隔离作任何担保
+[Doctor::Boundary] disposable · 边界 container
+[Doctor::Boundary] personal · 边界 none：没有机器边界，命令执行会被拒绝
+[Doctor::Separation] 主体分离（full）
+[Doctor::Separation] 主体分离 degraded：agent 的进程没有被隔开
+[Doctor::NoSandbox] 没有沙箱后端：命令无法被约束
+[Doctor::Sandbox] linux-landlock，特性：uid_separation、landlock、seccomp
+[Doctor::Egress] 出网控制 enforced
+[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
+[Doctor::Egress] 出网控制 none：出站流量不受控制
+[Doctor::LimitsDelegated] cgroup 限额已委派
+[Doctor::LimitsNotDelegated] cgroup 未委派：限额退回 rlimit
+[Doctor::Resources] CPU 2000m · 内存 6.0 GiB（建议 2000m 与 5.5 GiB）
+[Doctor::Resources] CPU 未知 · 内存未知（建议 2000m 与 5.5 GiB）
+[Doctor::PersonalDataHidden] 没有对工具可见的个人数据
+[Doctor::PersonalDataUnhidden] 个人数据对 agent 的工具可见
+[Doctor::HarnessSandboxed] LISA 在沙箱中运行
+[Doctor::HarnessUnsandboxed] LISA 没有在沙箱中运行
+[Doctor::HarnessUnknown] 没有报告 LISA 的隔离（未运行，或不向当前主体显示）
+[Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）
+[Doctor::LisaWebNotReported] 尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务
+[Doctor::DegradedMissing] 姿态里没有降级列表，无法确认这一项
+[Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity unknown）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
+[Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
+[Doctor::ChannelDetectionOnly] root 包管理通道已开启，受保护文件只检测与恢复，不阻止
+[Doctor::ChannelReported] 包管理通道报告正常
+[Doctor::ChannelUnknown] 没有包管理通道的报告（未知）
+[Doctor::ServicesUnlisted] andromedad 没有列出任何服务，连 LISA 也没有
+[Doctor::NotRecognized] 身份未被识别：andromedad does not recognize the current identity
+[Doctor::OfflineIdentity] 调用者   uid 1000（ada），不在 andromeda-operators 组里
+[Doctor::OfflineIdentity] 调用者   uid 1000，已加入 andromeda-operators，需重新登录才生效
+[Doctor::OfflineIdentity] 调用者   uid 0（root），在 andromeda-operators 组里
+[Doctor::SandboxReady] linux-landlock 就绪
+[Doctor::SandboxReady] 就绪
+[Doctor::SandboxUnavailable] 沙箱未就绪（unknown）：执行类请求会得到 sandbox_unavailable
+[Doctor::ServicesReady] 3 个服务就绪
+[Doctor::ServicesNotReady] 未就绪：notes backoff
+[Doctor::ServicesFailed] 关键服务失败：lisa
+[Doctor::SafeMode] 处于安全模式（因 lisa）
+[Doctor::SafeMode] 处于安全模式
+[Doctor::ProvidersOk] 最近一次探测通过：anthropic
+[Doctor::ProvidersFailed] 最近一次探测失败：openrouter；见 `andromeda keys list`
+[Doctor::ProvidersNotProbed] 尚未探测：anthropic、openai
+[Doctor::ProvidersNoKey] 没有任何已启用的服务商录入了 key：用 `andromeda keys add <provider>` 添加
+[Doctor::Generation] 17（已标记良好）
+[Doctor::Generation] 17（最近已知良好 15），待复核
+[Doctor::Generation] 1（还没有标记良好的代际）
+[Doctor::Approvals] 没有待确认事项
+[Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::NotStopped] 未处于紧急停止
+[Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
+[Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
+[Doctor::AuditWritable] 审计日志可写
+[Doctor::AuditUnwritable] 审计日志不可写：需要审计的操作都无法进行
+[Doctor::Disk] 剩余 41.2 GiB
+[Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
+[Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本
+[Doctor::CliPathMissing] PATH 里没有 andromeda
+[Doctor::ProcReadable] /proc 能看到其他进程
+[Doctor::ProcHidden] /proc 以 hidepid 挂载，无法核对批准来自哪里
+[Doctor::NoProc] 这里没有 /proc
+[Doctor::TerminalPrivate] 当前终端的属组不可写
+[Doctor::TerminalGroupWritable] 其他用户可以写入当前终端：运行 `mesg n`
+[Doctor::NoTerminal] 不是在终端里运行
+[Doctor::Summary] 检查 15 项：11 通过，1 警告，1 失败，2 跳过
+[Doctor::Unreachable] 连不上 andromedad；报告列出了本地能检查的内容
+[Doctor::ChecksFailed] 有检查未通过，见报告
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock 不存在
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock 存在，但没有进程应答
+[Doctor::OfflineVolume] 状态卷   VERSION 1
+[Doctor::OfflineVolume] 状态卷   VERSION 无法读取：No such file or directory (os error 2)
+[Doctor::OfflineStartupFailure] 启动     最近一次启动失败（第 7 步）：secrets_unavailable：cannot open the secret store。 处置：sudo andromeda rescue fix-perms
+[Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
+[Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
+[Doctor::OfflineCheck] 自检     andromedad --check 未结束
