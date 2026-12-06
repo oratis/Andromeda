@@ -339,6 +339,23 @@ pub struct SessionState {
 崩溃后，没有对应 `settle` 的 `reserve` 按预留量计入，并补写一条 `"by":"recovery"` 的 `settle`。因此**可能多计、不会少计**，前提是预留量确为上界。
 一次 `settle` 若大于预留量（上界失效），按实际值记并在该 `settle` 记录里置 `"exceeded_reservation": true`，由 T05 告警。
 
+**子会话的划拨（Q14，仓库所有者决定（2026-12-05）：(b)）。** 子会话的有限预算从父会话与父授权划拨（T02 §4.5），账本记 `allocate`：
+
+```json
+{"v":1,"seq":9004,"ts":"…","prev":"…","rec":{"type":"allocate","id":"<UUID>","allocation":{"child":"<SessionId>","from":{"session":"<父 SessionId>"},"usage":{…}}}}
+{"v":1,"seq":9005,"ts":"…","prev":"…","rec":{"type":"allocate","id":"<UUID>","allocation":{"child":"<SessionId>","from":{"grant":{"parent":"<父授权 ID>","child":"<子授权 ID>"}},"usage":{…}}}}
+{"v":1,"seq":9006,"ts":"…","prev":"…","rec":{"type":"settle","id":"<9004 的 id>","by":"released","usage":{…},"exceeded_reservation":false}}
+```
+
+划拨不是用量：它只计入被划拨的父会话或父授权的合计，不进按日、来源、未归属与按小时的合计（子会话自己的用量照常计入那里）。
+子会话关闭时用 `settle`（`by` = `released`）按子会话的实际用量结算：父方继续承担子会话用掉的部分，未用部分退回。
+所以父会话的合计 = 自己的用量 + 打开的子会话占着的划拨 + 已关闭的子会话的实际用量；孙会话同样从子会话的预算里划拨。
+子会话（或子授权）的实际用量 = 会话日志里的调用计数加账本里该会话（或该授权）的合计。
+
+签发顺序：T04 签好子信封（子授权 ID 由此确定）→ `allocate_if` 在账本锁内检查父方此刻仍够、把全部划拨一起计入，并在一个同步事务里落盘，写不进去就全部撤回 → 写子会话日志。
+崩溃落在后两步之间时，划拨对应的子会话不存在。启动时（`recover()` 之后）对 `allocations()` 里子会话已不打开的每条划拨补写 `settle`（`by` = `reconciled`）：
+子会话已关闭的按其实际用量，从未建成的按 0，日志损坏的按划拨量（不退回，宁可多计）。`recover()` 不碰划拨。
+
 `aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶，外加折叠点上仍未结算的预留表；
 快照只由上一份快照与被折叠的记录本身构建，与内存状态无关，所以在后面的文件里才结算的预留重放时照样找得到。会话与授权的合计不进快照（见下）。
 启动时载入快照、删掉快照已覆盖却还没删的文件（折叠在换快照与删文件之间中断），再重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
@@ -359,11 +376,17 @@ pub struct SessionState {
   `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
 - 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
   先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
+- 子会话划拨（Q14 (b)）：`allocate_if(parts, now, check) -> Option<Vec<String>>`（全部或全无）、`release(id, actual, by, now)`、`allocations()`；
+  `Allocation { child, from: AllocatedFrom::{Session(父会话), Grant { parent, child }}, usage }`，`SettledBy` 增加 `released` 与 `reconciled`。
+  `release` 只结算划拨，不结算预留，同一划拨只能结算一次。快照的 `held` 带着折叠点上仍未结算的划拨（为空时省略，旧快照照常读入），启动时重新计入父方。
+  签发、关闭与启动对账的接线随 T03-7。
 - 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并经 `reserve_if` 预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
 - 与 T05 §4.8.4 的对应：`record_model` 对应 `record`（异步，经写者；`at` 取完成时间）；`totals` 同名；`query` 的按小时桶由 `day().hours` 提供，按会话的部分取会话记录。
   四类 token 明细与 `outcome` 不进账本，记在 `model.request` 审计事件里（T05 G16）。
 - 测试：预留与结算的替换、三种行的 golden、日/月/来源/未归属窗口与按小时桶、按完成时刻计入、跨午夜结算后折叠再重启、折叠时仍未结算的预留、折叠在删文件前中断、
-  折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改。
+  折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改；
+  划拨计入父方而不进日合计、结算后父方只承担实际用量、重启后仍在且 `recover` 不碰、16 路并发的子会话划拨只放行 3 个、写入失败全部撤回、检查拒绝时什么都不写、
+  折叠后仍在、`release` 不结算预留也不结算两次、两种划拨行与 `reconciled` 结算行的 golden。
 
 ### 4.6 v0.1 `FileTaskStore`
 
@@ -431,7 +454,7 @@ pub trait EnvelopeIssuer: Send + Sync + 'static {            // T04 实现：调
 pub struct IssueRequest<'a> {
     pub ctx: &'a ContextSnapshot, pub session: SessionId, pub origin: &'a SessionOrigin,
     pub requested_mode: Option<PermissionMode>,
-    pub parent: Option<(&'a Envelope, &'a Usage)>,             // 子代理：父信封与父会话已用量
+    pub parent: Option<(&'a Envelope, &'a Usage, &'a BTreeMap<CapabilityId, Usage>)>, // 子代理：父信封、父会话与父授权已用量（含子会话占着的划拨，§4.5）
     pub created_at: DateTime<Utc>, pub not_after: Option<DateTime<Utc>>, // 重签时不得晚于原到期时间
     pub carry_grants: &'a [Grant],                             // 重签时保留的 Approval / Operator 来源授权
     pub now: DateTime<Utc>,
@@ -586,7 +609,8 @@ pub enum SessionError {
 
 #### `POST /v2/sessions/{id}/close`（harness 仅自己的；operator 全部）
 
-请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5）。
+请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
+每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
 `{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`。错误：404。
 
@@ -637,7 +661,8 @@ pub enum SessionError {
           └─ 启动写者线程；补写孤儿预留的 settle
         T04 写 volume.migrated（若迁移过）→ daemon.started{data.recovered:{audit_truncated_bytes, sessions_recovered,
           sessions_corrupt[], session_records_dropped, ledger_reserves_settled}}
-第 9 步后 SessionService::new：对带 approved 的放行记录逐个 ApprovalPort::consume（幂等）
+第 9 步后 SessionService::new：对带 approved 的放行记录逐个 ApprovalPort::consume（幂等）；
+          对子会话已不打开的划拨补写 settle（by = reconciled，§4.5）
 ```
 
 会话在启动时只建索引（ID、`expires_at`、`created_by`、父子关系，来自检查点头部），完整状态在第一次被访问时才载入并验签。

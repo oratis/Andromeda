@@ -269,14 +269,22 @@ harness 请求的模式只能把它调严（生效模式 = 两者中更严者，
 `channel_reply` 的 `never` 只表示授权本身不附加确认要求。`reply` 仍是 `ExternalCall`，与 Ring 0 的 `external_side_effects = always` 合成后须确认。出厂通道回复沿用该规则。
 
 子代理（`SessionOrigin::Subagent`）不查表：授权 = 父信封里的授权逐条复制并去掉 `Harness` 与 `Package` 两类；
-预算每个维度 = min（父会话剩余量的一半，父模板该维度）（设计；有限预算的记账方式待 §9 第 8 条决定，现状是一律拒绝，见下文）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
+预算每个维度 = min（父会话剩余量的一半，父模板该维度），父会话在该维度有限时这部分从父会话划拨（§9 第 8 条，见下文）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
 这保证 T01 的“授权不超过父会话”。
 
 本模块输出的是未签名的 `EnvelopeSpec`，由 T04 补上 ID、`issued_to = Harness`、`source = Generation`、时间与签名，成为 T01 的 `Envelope`。
 
 T02 的模板编译产物不带签名，模型授权只取 T05 当前路由与已授权模型范围的交集。子代理只能复制与父会话、主体、当前代际、姿态和有效期相符的授权。复制后整份子信封取所有保留授权中最早的到期时间。重新签发为 Generation 时，原来源要求的逐次出网确认继续生效。
 
-受限预算的划拨或跨会话共享计量需要 T03 的持久化事实。单个会话的剩余预算快照不能证明兄弟会话或父会话已经让渡额度。在取得这项事实之前，父信封有有限预算，或待复制的有效授权有有限预算时，模板返回 `TemplateError::DelegationAccountingRequired`。调用方收到此错误时不签发子信封。例如父授权仅剩一次使用，子授权换用新 ID 后若各自单独记账，父子可各花一次。T02 可计算上限。T03 负责持久化与并发，跨会话按授权来源共享扣费或创建时原子划拨的方式待定。
+**有限预算从父方划拨，不复制**（Q14，仓库所有者决定（2026-12-05）：(b)）。单个会话的剩余预算快照不能证明父会话已经让渡额度，所以子会话拿到的有限额度要从父方扣下：
+
+- `ParentFacts.usage` 与 `ParentFacts.grant_usage` 由 T03 给出，是父会话与各有限预算父授权的已用量，**含**仍打开的子会话占着的划拨；不在 `grant_usage` 里的授权按未用计。
+- `EnvelopeSpec.allocation` 是子会话预算中父会话预算有限的那些维度，其余维度为 0：父会话无限、只被父模板限住的维度不从父会话划拨。
+- 复制的授权若有有限预算，其预算 = 该父授权剩余量的一半，`GrantSpec.allocated_from = {parent: 父授权 ID, usage: 这份预算的有限维度}`；各维度都无限的预算照旧复制，不划拨。
+  例如父授权仅剩一次使用，一半向下取整为 0，子授权拿不到这一次，父子不会各花一次。
+- T02 只算划拨量。T03 在子会话存在之前，用账本的 `allocate_if` 在一个同步事务里记下父会话与各父授权的划拨（并检查父方此刻仍够），
+  子会话关闭时按其实际用量结算、退回未用部分，崩溃后由启动对账退回已不存在的子会话的划拨（T03 §4.5）。
+- 根会话没有划拨：`allocation` 为 0、`allocated_from` 为空，序列化时省略这两个字段，所以根会话模板的 golden 摘要不变。
 
 ### 4.6 公开接口
 
@@ -296,11 +304,19 @@ impl RuleSet {
 
 pub struct EnvelopeRequest<'a> {
     pub origin: &'a SessionOrigin, pub requested_mode: Option<PermissionMode>, pub posture: &'a Posture,
-    pub parent: Option<ParentFacts<'a>>,             // 子代理：父信封与父会话剩余预算
+    pub parent: Option<ParentFacts<'a>>,             // 子代理：父信封与父方已用量
     pub model_routes: &'a [(ProviderId, Vec<String>)], pub now: DateTime<Utc>,
 }
-pub struct GrantSpec { pub resource: Resource, pub confirmation: ConfirmationPolicy, pub budget: Option<Budget> }
-pub struct EnvelopeSpec { pub mode: PermissionMode, pub grants: Vec<GrantSpec>, pub budget: Budget, pub expires_at: DateTime<Utc> }
+pub struct ParentFacts<'a> {                         // T03 已验过父信封与其中每条授权的签名
+    pub envelope: &'a Envelope, pub usage: &'a Usage,   // 父会话已用量，含打开的子会话占着的划拨
+    pub grant_usage: &'a BTreeMap<CapabilityId, Usage>, // 各有限预算父授权的已用量，同上
+    pub template_budget: &'a Budget, pub generation: GenerationId, pub depth: u32,
+}
+pub struct GrantSpec { pub resource: Resource, pub confirmation: ConfirmationPolicy, pub budget: Option<Budget>,
+                       pub allocated_from: Option<GrantAllocation> }   // 子代理复制的有限预算授权
+pub struct GrantAllocation { pub parent: CapabilityId, pub usage: Usage }
+pub struct EnvelopeSpec { pub mode: PermissionMode, pub grants: Vec<GrantSpec>, pub budget: Budget, pub expires_at: DateTime<Utc>,
+                          pub allocation: Usage }                      // 子代理从父会话划拨的量；根会话为 0
 pub fn envelope_spec(rules: &RuleSet, req: &EnvelopeRequest<'_>) -> Result<EnvelopeSpec, TemplateError>;
 
 pub struct IsolationFacts<'a> { pub executor: &'a IsolationAttestation, pub harness: &'a IsolationAttestation }
@@ -764,10 +780,10 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    (a) **共用余额**：子会话与子授权按来源（父会话、父授权 ID）共享同一个计数器，T03 在一个事务里对整条父子链扣费；
    (b) **创建时原子划拨**：签发子信封时从父会话与父授权的剩余量中扣下子会话的额度，划出去的部分父会话不能再用，子会话关闭时把未用部分退回。
    (a) 不需要预估子会话要多少，但每次扣费都要锁住整条链；(b) 扣费仍是单会话的，但要在签发时决定额度，§4.5 的“剩余量的一半”就是 (b) 的一种取法。
-   两种都依赖 T03 的持久化与并发保证，T02 只能给出上限。**现状**（T02-3）：在决定之前一律拒绝——父信封带有限预算，
-   或待复制的有效授权带有限预算时，`envelope_spec` 返回 `TemplateError::DelegationAccountingRequired`，调用方不签发子信封。
-   出厂模板的会话预算全部有限，所以出厂配置下任何会话都不能派生子代理。只有无限预算的父信封（例如操作员直接签发）才能派生，
-   子信封的会话预算取父模板预算。决定后由 T03 实现记账，再放开这条拒绝。
+   两种都依赖 T03 的持久化与并发保证，T02 只能给出上限。**仓库所有者决定（2026-12-05）：(b)。**
+   `envelope_spec` 不再拒绝有限预算：子会话预算取父剩余量的一半与父模板取小，复制过去的有限预算授权取该父授权剩余量的一半，
+   `EnvelopeSpec.allocation`（父会话）与各 `GrantSpec.allocated_from`（父授权）给出要划走的量（§4.5），由 T03 在签发时以账本预留、子会话关闭时按实际用量结算（退回未用部分），
+   崩溃恢复时退回已不存在的子会话的划拨（T03 §4.5）。孙会话从其父会话（即子会话）的预算里再划拨；子会话用完后，父会话可以再派生，没有共享计数。
 9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
 
