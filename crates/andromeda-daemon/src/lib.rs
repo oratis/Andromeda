@@ -18,6 +18,7 @@ pub mod init;
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;
+pub mod scheduler;
 pub mod secrets;
 pub mod startup;
 pub mod supervisor;
