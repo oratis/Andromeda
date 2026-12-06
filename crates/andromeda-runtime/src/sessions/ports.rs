@@ -10,7 +10,7 @@ use andromeda_core::{
     ApprovalId, CallId, CapabilityId, Envelope, GenerationId, Grant, IsolationAttestation,
     PermissionMode, Posture, ProviderId, RiskLevel, SessionId, SessionOrigin, Usage,
 };
-use andromeda_policy::{ApprovalFacts, ApprovalSubject, BrokerFacts, RuleSet};
+use andromeda_policy::{ApprovalFacts, ApprovalSubject, BrokerFacts, ReasonCode, RuleSet};
 use chrono::{DateTime, Utc};
 
 /// One consistent view of the kernel's policy, posture and brokers; T04
@@ -112,13 +112,29 @@ pub struct ApprovalRequest {
     pub ttl_seconds: u64,
 }
 
+/// A boxed future, for the async methods of the ports.
+pub type PortFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// What the broker did with a request (F04 §3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requested {
+    /// A person is asked: a new item, or the pending one for the same call
+    /// and content.
+    Asked(ApprovalId),
+    /// Not asked at all: the call is denied with this reason
+    /// (`approval_denied` during the cooldown after a person refused the
+    /// same actions, `too_many_pending` at the caps).
+    Refused { code: ReasonCode, message: String },
+}
+
 /// T04's approval broker, as far as calls need it.
 pub trait ApprovalPort: Send + Sync + 'static {
-    /// Record a new request (T04 writes it before answering).
+    /// Record a request, with its `approval.requested` audit record, before
+    /// answering.
     ///
     /// # Errors
-    /// The broker cannot take it.
-    fn request(&self, req: ApprovalRequest) -> Result<ApprovalId, String>;
+    /// The broker cannot take it (storage or audit): 503.
+    fn request(&self, req: ApprovalRequest) -> PortFuture<'_, Result<Requested, String>>;
 
     /// The current facts of an earlier request, if it is known.
     fn view(&self, id: ApprovalId) -> Option<ApprovalFacts>;

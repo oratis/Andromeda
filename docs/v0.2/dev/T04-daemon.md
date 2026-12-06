@@ -489,6 +489,23 @@ impl ApprovalBroker {
 - **上限**：待定事项超过 `max_pending_approvals` 时，新的请求直接按拒绝处理，原因码 `too_many_pending`。
 - **通知**：状态变化时唤醒在 `wait` 上的调用方；同时把事件推给宿主通道（若有）。
 
+**现状（T04-10 第一部分）**：[`approvals.rs`](../../../crates/andromeda-daemon/src/approvals.rs) 的 `ApprovalBroker`，实现 T03 的 `ApprovalPort`。
+
+- **存储**：`kernel/approvals/`（0700），每项一个 `<id>.json`（0600，临时文件、fsync、改名、目录 fsync），全局修订号在 `rev`；每次变化先写事项、再写计数、最后写审计。
+  审计写不进去就把这次变化撤回（请求不留下事项，决定后事项仍是待定），返回 503。启动时修订号取计数与各事项的最大值，停机期间过期的转 `expired`（`data.late = true`）。
+- **请求**（F04 §3.4、§5.2）：同一 `(session, call)` 的待定事项摘要相同就返回它；摘要不同则把旧的取消（`replaced`）后新建。人拒绝之后 600 秒内，同一会话里动作指纹
+  （`{session, actions, offered_grants}` 的规范化 JSON 的 sha256）相同的请求不再询问，返回拒绝 `approval_denied` 并点名被拒的事项；每会话待定至多 16 个、全局至多
+  `[limits] max_pending_approvals`，超出返回拒绝 `too_many_pending`。范围：未污染且 `offered_grants` 非空时为 `once`、`session`，否则只有 `once`。
+- **决定**（F04 §4.2 第 3、5–10 步）：紧急停止时不能批准（503 `stopped`）、事项存在、待定且未过期（409 `revision_conflict`，`details.state`）、摘要逐字节相等
+  （409 `approval_digest_mismatch`）、范围在 `scopes` 内且拒绝不带范围、`surface` 与主体相符（operator：`console`、`cli`；host：`macos`、`android`）、备注 ≤ 500 字符。
+  `consume` 只置一次 `consumed_at`（之后 `view` 给 T02 的是 `consumed`）；`cancel`、会话关闭（`cancel_session`，原因 `session_closed`）、`expire`、按 7 天与 1000 条保留。
+  `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
+  会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
+- **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
+  变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
+  测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
+
 ### 4.9 紧急停止
 
 `POST /v2/stop-all`（操作员、宿主）：

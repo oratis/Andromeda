@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
-    Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
-    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
-    TaintKind, TaintSource, TaintState, Usage,
+    Action, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope, Evidence,
+    ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus, PermissionMode,
+    Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource,
+    TaintState, Usage,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -2097,8 +2097,9 @@ impl SessionService {
                 .any(|r| r.code == ReasonCode::Approved.as_str());
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
-        let approval =
-            self.approval_for(id, &req, &verdict, facts.as_ref(), state.taint.is_tainted())?;
+        let (verdict, approval) = self
+            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
             Self::authorized_exec(&req, &verdict, &state.envelope, &ectx)
@@ -2141,16 +2142,42 @@ impl SessionService {
         Ok(decision)
     }
 
+    /// The verdict with the approval it names: an `Ask` the broker took, or
+    /// a `Deny` with the broker's reason when it would not ask (F04 §3.4).
+    async fn ask(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        verdict: Verdict,
+        facts: Option<&ApprovalFacts>,
+        tainted: bool,
+    ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
+        Ok(
+            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+                Some(Requested::Asked(a)) => (verdict, Some(a)),
+                Some(Requested::Refused { code, message }) => {
+                    let mut denied = verdict;
+                    denied.effect = Effect::Deny;
+                    denied.constraints = None;
+                    denied.approval = None;
+                    denied.reasons.push(code.reason(message));
+                    (denied, None)
+                }
+                None => (verdict, None),
+            },
+        )
+    }
+
     /// The approval an `Ask` points at: the pending one while the call is
     /// unchanged, otherwise a new request.
-    fn approval_for(
+    async fn approval_for(
         &self,
         id: SessionId,
         req: &CallRequest,
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
-    ) -> Result<Option<ApprovalId>, SessionError> {
+    ) -> Result<Option<Requested>, SessionError> {
         let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
             return Ok(None);
         };
@@ -2158,7 +2185,7 @@ impl SessionService {
             && f.digest == *want
             && f.status == ApprovalStatus::Pending
         {
-            return Ok(Some(f.id));
+            return Ok(Some(Requested::Asked(f.id)));
         }
         self.inner
             .ports
@@ -2173,6 +2200,7 @@ impl SessionService {
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
             })
+            .await
             .map(Some)
             .map_err(SessionError::Approval)
     }
