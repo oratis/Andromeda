@@ -871,7 +871,9 @@ async fn the_session_service_starts_with_the_kernel() {
 }
 
 /// #273: a session service that cannot start refuses the start with a
-/// registered code (an unregistered one would panic): its storage, step 6.
+/// registered code (an unregistered one would panic) of the step it
+/// starts in, the end of step 10 (#273 review: not step 6's), in the
+/// failure file and in `daemon.stopping` too.
 #[tokio::test]
 async fn a_session_service_that_cannot_start_refuses_the_start() {
     let f = fixture!();
@@ -880,5 +882,111 @@ async fn a_session_service_that_cannot_start_refuses_the_start() {
     let _ = fs::remove_dir_all(&approvals);
     // A file where the broker's directory goes.
     fs::write(&approvals, b"").unwrap();
-    assert_failure(f.boot().await, 6, "storage_unreadable", 65);
+    let failure = assert_failure(f.boot().await, 10, "sessions_unavailable", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("cannot start the approval broker: "),
+        "{failure}"
+    );
+    let file = f.failure_file().unwrap();
+    assert_eq!(file["step"], 10);
+    assert_eq!(file["code"], "sessions_unavailable");
+    let stopping = f.audit().pop().unwrap();
+    assert_eq!(stopping["kind"], "daemon.stopping");
+    assert_eq!(stopping["data"]["step"], 10);
+    assert_eq!(stopping["data"]["code"], "sessions_unavailable");
+}
+
+/// Every regular file under `dir`, without following links.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// #273 review: production scans session input with the T05 store, the
+/// same live one `/v2/secrets` writes (#218: `NoSecrets` in production
+/// went unnoticed). A secret set through the endpoint after the start
+/// refuses a session whose `client_ref` carries it (400, nothing written),
+/// and so does the store the next start reopens. Adversarial: with
+/// `NoSecrets` in `boot.rs` the session is created and the value stored.
+#[tokio::test]
+async fn the_session_service_scans_with_the_stored_secrets() {
+    use andromeda_core::{Principal, SessionOrigin};
+    use andromeda_runtime::sessions::wire::WireError;
+    use andromeda_runtime::sessions::{CreateSession, SessionError};
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let value = "sk-test-0123456789abcdef";
+    let body = format!("{{\"value\":\"{value}\",\"source\":\"stdin\"}}");
+    let router = kernel.control_router();
+    let put = call(
+        &router,
+        f.me + 3,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(put.0, 201, "{}", put.1);
+    let create = |client_ref: &str| CreateSession {
+        origin: SessionOrigin::Interactive,
+        requested_mode: None,
+        client_ref: Some(client_ref.to_owned()),
+    };
+    // A well-formed reference: only the scan can refuse it.
+    let carrying = format!("ref:{value}");
+    for start in ["the start that stored it", "the next start"] {
+        let svc = kernel.session_service.clone().unwrap();
+        let refused = svc
+            .create(Principal::Harness, create(&carrying), Utc::now())
+            .await
+            .map(|c| c.new)
+            .expect_err(start);
+        assert!(
+            matches!(&refused, SessionError::BadRequest(m) if m.contains("anthropic_api_key")),
+            "{start}: {refused}"
+        );
+        let wire = WireError::from(&refused);
+        assert_eq!(wire.status, 400, "{start}");
+        assert!(!wire.body().to_string().contains(value), "{start}");
+        kernel.writer.flush().await.unwrap();
+        assert!(
+            !f.kinds().iter().any(|k| k == "session.created"),
+            "{start}: a session was created"
+        );
+        for file in files_under(&f.home()) {
+            if file.starts_with(f.kernel().join("secrets")) {
+                continue;
+            }
+            let bytes = fs::read(&file).unwrap_or_default();
+            assert!(
+                !bytes.windows(value.len()).any(|w| w == value.as_bytes()),
+                "{start}: the value reached {}",
+                file.display()
+            );
+        }
+        drop(svc);
+        kernel.stop("test").await;
+        kernel = f.boot().await.unwrap();
+    }
+    // The same reference without the value is accepted.
+    let svc = kernel.session_service.clone().unwrap();
+    svc.create(Principal::Harness, create("ref:clean"), Utc::now())
+        .await
+        .unwrap();
+    drop(svc);
+    kernel.stop("test").await;
 }

@@ -233,6 +233,8 @@ async fn boot_locked(
     let secrets = Arc::new(secrets);
     let models = Arc::new(models);
     let stopped = Arc::new(AtomicBool::new(paths.stopped_file().exists()));
+    // The end of step 10: the session service, whose secret scan is the
+    // store step 10 just opened.
     let sessions = SessionsStart {
         paths,
         config: &config,
@@ -317,14 +319,16 @@ impl SessionsStart<'_> {
     > {
         use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
         use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
-        // The broker's and the sessions' storage: step 6's code (a code
-        // must be registered, F07 §3.5).
+        // Started at the end of step 10, after the secret store its scan
+        // reads: a code of its own there, so the failure file and
+        // `daemon.stopping` name the step it happened in (#273 review).
         let fail = |what: &str, e: String| {
             StartupFailure::new(
-                Step::Audit,
-                "storage_unreadable",
-                format!("{what}: {e}"),
-                "check the state volume (kernel/approvals, kernel/sessions)",
+                Step::Gateway,
+                "sessions_unavailable",
+                format!("cannot start {what}: {e}"),
+                "run `andromeda rescue status`; free space or fix the permissions of \
+                 kernel/approvals and kernel/sessions, then start again",
             )
         };
         let c = self.config;
