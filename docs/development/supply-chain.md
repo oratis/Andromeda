@@ -40,7 +40,7 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 | CI 工具（cargo-audit、cargo-deny；以后的 syft、cosign、oras） | workflow 里的版本字符串 | A | 精确版本 | Renovate 的 regex manager（装上后） | 已固定 |
 | 镜像构建工具（cargo-auditable；T12-6 起还有 cargo-about） | `images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本，`--locked` 用工具自带的 lock | Renovate 的同一个 regex manager（装上后，#185） | 已固定 |
 | runner 上的 qemu、ovmf、systemd-repart | VM 任务的 `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据 | M3 随 `images.yml` 的 `vm` 任务实现 |
-| 发布物 | ghcr、GitHub Releases | D | 签名 | T17 §4.10 | **待定**：签名方式是未决问题 Q9 |
+| 发布物 | ghcr、GitHub Releases | D | 签名 | T17 §4.10 | 签名方式已决定（Q9，仓库所有者 2026-12-06）：Sigstore 无密钥签名，证书身份固定为 `release.yml` 的 `v*` 标签；随 T17-14 实现 |
 
 ## 刷新自动化
 
@@ -144,4 +144,4 @@ apt 层的缓存随这个值失效，不需要另做周期性的缓存失效。
 - **fedora-bootc**：见开头的故障。v0.2 换成 Debian 基础镜像，Docker Hub 保留历史 digest，不会重演；即便如此，刷新路径仍是上面的硬约束。
 - **ghcr 保留策略**：当时的调查结论是 GitHub Packages 不会自动回收 digest（只有用户主动删除，30 天内可恢复），而且被固定的 `image-builder-cli` digest 一直带着 `sha-<commit>` tag。v0.2 已不再使用该镜像。
 - **dnf 快照评估**：Fedora 没有可靠的公共快照源，当时的结论是不做逐包固定。v0.2 的 Debian 有 snapshot.debian.org，于是改为 B 级快照。
-- **未签名的 `ghcr.io/oratis/andromeda:edge`**（v0.1 的安全评审发现 #4）：v0.2 的发布签名见 T17 §4.10，签名方式取决于 Q9。
+- **未签名的 `ghcr.io/oratis/andromeda:edge`**（v0.1 的安全评审发现 #4）：v0.2 的发布签名见 T17 §4.10，方式已由 Q9 决定（cosign 无密钥签名）。只有 `release.yml` 在 `v*` 标签上签名；每次提交的 `sha-` 标签不签名，验证要用发布版本的标签。

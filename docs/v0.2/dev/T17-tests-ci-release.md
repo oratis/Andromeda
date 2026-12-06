@@ -659,7 +659,7 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 
 与上文大纲的出入：
 
-- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限只给 `release.yml` 的发布 job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。
+- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限（`id-token: write`、`attestations: write`）只给 `release.yml` 的 `release` job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。`merge` 与 `container` 的 `packages: write` 只用来推 `sha-` 标签与层缓存。
   SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。工作流里的注释仍写着“等 Q9”，随 T17-14 改。
 - **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤，因为 `integrations/lisa/conformance/run.mjs` 与 `tests/policy-mapping.toml` 在本分支上都还不存在，由 T17-10 接上。
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
@@ -854,6 +854,7 @@ jobs:
 ```
 
 必需：`preflight`、`cli`、`images-merge`、`vm`、`acceptance`、`macos`、`sbom`、`sources`。实验：`freebsd`、`android`（03 §1 的等级定义）。
+按 Q9（§4.10 的权限），大纲里所有写入与签名（`images` 与 `sources` 的推送、`images-merge` 的签名与 SBOM 证明、`publish`）由一个持有写权限的发布 job 做，其余 job 只读；T17-14 实现时据此合并这几个 job。
 单个资产超过 2 GiB 时（沿用 `release-beta.yml` 的处理），VM 磁盘改用 `oras push` 推为 `ghcr.io/oratis/andromeda-vm:<版本>-<profile>-<arch>`，
 说明里给出拉取命令与摘要。
 
@@ -999,7 +1000,10 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 上表“作为 cosign 证明附在镜像上”的 SBOM 也一样：T17-12 生成并检查每个架构的 SBOM，但只作为工件上传，`cosign attest` 随 T17-14 在发布时做。
 
 **签名工具**：cosign 无密钥模式（GitHub OIDC 换取短期证书，记录进 Sigstore 的透明日志），签镜像与 `SHA256SUMS`。不设长期私钥，也就没有密钥要保管。
-- **权限**：`id-token: write`、`attestations: write` 与 `packages: write` 只给 `release.yml` 的发布 job，按 job 声明，工作流级保持 `contents: read`；其他工作流都不申请 `id-token: write` 与 `attestations: write`。
+- **权限**：按 job 声明，工作流级保持 `contents: read`。
+  - `id-token: write`、`attestations: write` 只给 `release.yml` 的 `release` job；推送、签名、证明、建发布都在这一个 job 里。§4.8.5 大纲里分开的 `images-merge`（签名与 SBOM 证明）和 `images`、`sources` 的推送，随 T17-14 并进 `release`，构建 job 只读。
+  - `packages: write`：`release.yml` 里只有 `release`；`images.yml` 的 `container`、`merge`（T12-14 起还有 `sources`）也有，只推 `sha-` 标签与层缓存，不签名。
+  - 其他工作流都不申请 `id-token: write` 与 `attestations: write`。
 - **验证**：证书身份固定为 `.github/workflows/release.yml@refs/tags/v*`，签发者固定为 `https://token.actions.githubusercontent.com`。验证命令写进发布说明：
 
 ```sh
