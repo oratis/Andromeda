@@ -19,6 +19,7 @@
 //! the paths of an unfinished journal to `current`, whichever side of the
 //! switch the crash fell on.
 
+mod history;
 mod journal;
 mod lisa;
 
@@ -28,6 +29,10 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
+pub use history::{
+    Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
+    mark_observed, observation, rollback, set_pin,
+};
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
 
@@ -170,6 +175,9 @@ pub struct Affected {
 /// journal stays, and [`recover`] reports an activation not acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
+    /// Names the journal: pass it to [`acknowledge`] once the activation is
+    /// recorded. A rollback makes its own.
+    pub change: ChangeId,
     pub generation: GenerationId,
     pub previous: GenerationId,
     /// The `harness.d/` directory the link names.
@@ -204,6 +212,10 @@ pub enum ApplyError {
     RecoveryPending(String),
     #[error("packages: {0}")]
     Packages(String),
+    #[error("generation {0} does not exist")]
+    UnknownGeneration(GenerationId),
+    #[error("generation {0} is current already")]
+    NothingToRollBack(GenerationId),
     #[error(transparent)]
     Lisa(#[from] LisaError),
     /// Undoing a failed step failed too. The journal stays, and
@@ -234,6 +246,8 @@ impl ApplyError {
             Self::Drift { .. } | Self::Lisa(LisaError::Drift { .. }) => "drift_pending",
             Self::RecoveryPending(_) => "recovery_pending",
             Self::Packages(_) => "package_failed",
+            Self::UnknownGeneration(_) => "generation_unknown",
+            Self::NothingToRollBack(_) => "nothing_to_roll_back",
             Self::Lisa(LisaError::Unsafe { .. } | LisaError::NotTracked { .. }) => {
                 "lisa_tree_unsafe"
             }
@@ -317,7 +331,7 @@ pub fn apply(
         request.change,
         &manifest,
         &meta,
-        packages,
+        Packages::Run(packages),
     )
 }
 
@@ -330,6 +344,18 @@ pub(crate) struct Current<'a> {
     pub manifest: &'a Manifest,
 }
 
+/// Whether an activation runs the package step.
+#[derive(Clone, Copy)]
+pub(crate) enum Packages<'a> {
+    /// Step 4 runs the package diff through this step.
+    Run(&'a dyn PackageStep),
+    /// What is installed stays as it is (§4.10: a fallback at start). No
+    /// step 4, and nothing about packages in the journal: a recovery has no
+    /// report to hand to an undo (#244 re-review: the fallback's own report
+    /// went to T08-10's undo, which could not read it).
+    Leave,
+}
+
 /// Steps 3–7 for a new generation whose manifest and meta are made. The
 /// LISA preflight, the package diff and the affected parts come first,
 /// before anything is written; `change` names the journal.
@@ -338,7 +364,7 @@ pub(crate) fn activate_new(
     change: &ChangeId,
     manifest: &Manifest,
     meta: &Meta,
-    packages: &dyn PackageStep,
+    packages: Packages<'_>,
 ) -> Result<Applied, ApplyError> {
     let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
     let generation = manifest.generation;
@@ -350,7 +376,10 @@ pub(crate) fn activate_new(
             paths: drifted,
         });
     }
-    let package_diff = package_diff(store, &layout.view, base, manifest)?;
+    let (package_diff, packages) = match packages {
+        Packages::Run(step) => (package_diff(store, &layout.view, base, manifest)?, step),
+        Packages::Leave => (None, &NoPackages as &dyn PackageStep),
+    };
     // Computed before the switch: after it, only the switch itself may fail
     // the apply.
     let affected = affected(store, &layout.view, base, manifest)?;
@@ -422,6 +451,7 @@ pub(crate) fn activate_new(
         warnings.push(format!("old views: {err}"));
     }
     Ok(Applied {
+        change: *change,
         generation,
         previous,
         view: name,

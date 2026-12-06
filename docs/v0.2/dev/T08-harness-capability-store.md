@@ -680,6 +680,29 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - 清理：超过 `keep` 个或早于 `keep_days` 的代际被删除，但当前、`good`、被固定的除外；随后对 `objects/` 做一次引用扫描回收。
   审计 `generation.pruned`。
 
+**实现（T08-11）**：[`apply/history.rs`](../../../crates/andromeda-harness/src/apply/history.rs)，测试在 [`tests/apply.rs`](../../../crates/andromeda-harness/tests/apply.rs)。
+
+- **`rollback`** 写出第 N+1 代：覆盖项取目标代际的，出厂层摘要取当前安装的，来源记为 `rollback`，再走与变更相同的第 3–7 步。
+  - 目标所做的覆盖与当前安装的出厂层之间的冲突，按 T08-14 的规则列进 `factory_conflicts`。
+  - 待复核标记从目标代际继承：目标尚未经人复核，回滚后它的内容回来，标记也跟着回来。
+  - LISA 域的预检照样适用，未收编的改动不会被覆盖。
+  - 拒绝的情况：目标就是当前代际，或覆盖与当前代际相同（`nothing_to_roll_back`）；不存在（`generation_unknown`，在锁内判断）；对象与摘要不符的目标不激活。
+  - 和任何应用一样，调用方写完审计后用 `Applied.change` 调用 `acknowledge`。
+- **`mark_good`** 是人通过 `POST /v2/generations/{n}/mark-good` 做的标记：记下 `marked_good_at`，清除待复核标记。
+  - **`mark_observed`** 是观察期结束时守护进程做的标记：同样记时间、移动 `good`，但**保留**待复核标记。只有人能清除它（§4.9）。
+  - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
+- **`set_pin`** 用于 `pin` 与 `unpin`。
+- **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
+- **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
+  - 当前代际未标记良好时，回滚到 `good`，提出者记为 `system`。
+  - **只在不需要人的时候自动回退**（#244 review 第 3 条；owner 决定，协调方 2026-12-06）：要撤销的每一代（`current` 一线上 `good` 之后的各代）都由 LISA、漂移或系统提出（`proposer` 为 `harness` 或 `system`），**并且**回到 `good` 的那个变更（以 `system` 提出的 `rollback_to`，经 T08-5 暂存与分类）是 T02 允许 `system` 不经询问就做的（接缝 `FallbackGate`：守护进程跑 V5–V12 并问策略引擎，除了直接允许都算否）。途中有读不出来的代际（被清理或损坏）也算要人：无法证明它是 harness 的（#244 review NOTE）。否则什么都不改，返回 `NeedsPerson { good, why }`：守护进程留在安全模式，并为人生成一个待处理项，控制台的待处理列表与 `andromeda doctor` 都显示它（`why` 原样给出）。这样自动回退不会撤销人做的收紧，也不会在没人看的情况下放宽策略。
+  - 不再回退的情况（`AlreadyFellBack`）：已经为当前代际回退过，上一次回退失败（F07 §4.3 第 3 步：停在安全模式），或当前代际本身就是回退到 `good` 的结果。守护进程在回退后记下 `attempted_for` 并跑验证。
+  - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。回退根本不跑第 4 步（`Packages::Leave`），日志里也没有任何软件包记录：回退的第 5–7 步失败或崩溃时，恢复不会把一份不是 T08-10 产生的报告交给它的撤销（#244 re-review：原来回退返回一份 `{"skipped"}` 报告，以 `packages` 阶段记进日志，T08-10 的严格解析读不了它，每次启动的恢复都会失败）。
+  - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
+  - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
+- **还没有覆盖的**：
+  - F07 §4.1 的"当前代际不可物化"（对象缺失、摘要不符）需要一种不读当前代际内容的回退：目前 `rollback` 要读当前代际来做 LISA 预检与差异。
+
 ### 4.11 其余端点
 
 `POST /v2/changes/{id}/preview`：

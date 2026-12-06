@@ -1198,3 +1198,494 @@ fn views_of_a_discarded_generation_go_only_from_a_checked_directory() {
     recover(&home.store, &home.layout, &NoPackages).unwrap();
     home.assert_untouched(2);
 }
+
+// T08-11: rollback, pinning, marking good, observation, fallback at start.
+
+fn rollback_to(home: &Home, to: u64) -> Result<andromeda_harness::apply::Applied, ApplyError> {
+    let applied = andromeda_harness::apply::rollback(
+        &home.store,
+        &home.layout,
+        &andromeda_harness::apply::Rollback {
+            to: g(to),
+            proposer: "operator",
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )?;
+    acknowledge(&home.layout, &applied.change)?;
+    Ok(applied)
+}
+
+/// Generation 2 has skill `a` and a new `harness.toml`; generation 3
+/// drops `a`, adds `b` and changes `harness.toml` again.
+fn two_changes() -> Home {
+    let home = Home::new();
+    let p = home.propose(
+        1,
+        &[
+            put("andromeda", "harness.toml", b"schema = 1\n# two\n"),
+            put("lisa", "skills/a/SKILL.md", b"a\n"),
+        ],
+    );
+    home.apply(&p).unwrap();
+    let p = home.propose(
+        2,
+        &[
+            put("andromeda", "harness.toml", b"schema = 1\n# three\n"),
+            delete("lisa", "skills/a/SKILL.md"),
+            put("lisa", "skills/b/SKILL.md", b"b\n"),
+        ],
+    );
+    home.apply(&p).unwrap();
+    home
+}
+
+#[test]
+fn a_rollback_is_a_new_generation_with_the_targets_overlay() {
+    let home = two_changes();
+    let applied = rollback_to(&home, 2).unwrap();
+    assert_eq!((applied.previous, applied.generation), (g(3), g(4)));
+    assert_eq!(home.current(), g(4));
+    assert_eq!(
+        home.store.manifest(g(4)).unwrap().entries,
+        home.store.manifest(g(2)).unwrap().entries
+    );
+    let meta = home.store.meta(g(4)).unwrap();
+    assert_eq!(meta.source, Source::Rollback { to: g(2) });
+    assert_eq!(
+        (meta.parent, meta.proposer.as_str()),
+        (Some(g(3)), "operator")
+    );
+    assert_eq!(
+        fs::read_to_string(home.layout.view.link.join("harness.toml")).unwrap(),
+        "schema = 1\n# two\n"
+    );
+    assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
+    assert!(!home.lisa("skills/b").exists());
+    assert!(applied.affected.kinds.contains(&HarnessKind::Skill));
+    // History stays: generation 3 is still there to roll forward to.
+    rollback_to(&home, 3).unwrap();
+    assert_eq!(home.current(), g(5));
+    assert_eq!(fs::read(home.lisa("skills/b/SKILL.md")).unwrap(), b"b\n");
+}
+
+#[test]
+fn a_rollback_to_nothing_useful_is_refused() {
+    let home = two_changes();
+    for (to, code) in [(3, "nothing_to_roll_back"), (99, "generation_unknown")] {
+        let err = rollback_to(&home, to).unwrap_err();
+        assert_eq!(err.code(), code, "{err}");
+        home.assert_untouched(3);
+    }
+    // LISA's unadopted edits are not overwritten by a rollback either.
+    fs::write(home.lisa("skills/b/SKILL.md"), b"LISA's own\n").unwrap();
+    let err = rollback_to(&home, 2).unwrap_err();
+    assert_eq!(err.code(), "drift_pending", "{err}");
+    home.assert_untouched(3);
+}
+
+#[test]
+fn marking_good_records_clears_the_review_flag_and_never_moves_good_back() {
+    let home = Home::new();
+    let p = home.propose(1, &[put("lisa", "skills/a/SKILL.md", b"a\n")]);
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: true,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    acknowledge(&home.layout, &change).unwrap();
+    assert!(home.store.meta(g(2)).unwrap().tainted);
+    let p = home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"three\n")]);
+    home.apply(&p).unwrap();
+    let mark = |n| andromeda_harness::apply::mark_good(&home.store, g(n), Utc::now());
+    mark(3).unwrap();
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(3)));
+    mark(2).unwrap();
+    let meta = home.store.meta(g(2)).unwrap();
+    assert!(meta.marked_good_at.is_some() && !meta.tainted);
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(3)));
+    assert_eq!(mark(9).unwrap_err().code(), "generation_unknown");
+}
+
+#[test]
+fn pinning_and_unpinning() {
+    let home = two_changes();
+    let pin = |n, on| andromeda_harness::apply::set_pin(&home.store, g(n), on);
+    pin(2, true).unwrap();
+    pin(2, true).unwrap();
+    assert_eq!(
+        home.store
+            .pointers()
+            .unwrap()
+            .pinned
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [g(2)]
+    );
+    pin(2, false).unwrap();
+    pin(2, false).unwrap();
+    assert!(home.store.pointers().unwrap().pinned.is_empty());
+    assert_eq!(pin(9, true).unwrap_err().code(), "generation_unknown");
+}
+
+#[test]
+fn the_observation_period_ends_in_due_unless_marked() {
+    use andromeda_harness::apply::{Observation, observation};
+    let home = Home::new();
+    let p = home.propose(1, &[put("lisa", "skills/a/SKILL.md", b"a\n")]);
+    home.apply(&p).unwrap();
+    let written = home.store.meta(g(2)).unwrap().created_at;
+    assert_eq!(
+        observation(&home.store, written, 30, written).unwrap(),
+        Observation::Watching {
+            generation: g(2),
+            until: written + chrono::Duration::minutes(30),
+        }
+    );
+    let later = written + chrono::Duration::minutes(30);
+    assert_eq!(
+        observation(&home.store, later, 30, written).unwrap(),
+        Observation::Due(g(2))
+    );
+    // #244 review, minor 5: time switched off does not count. A daemon
+    // that started two hours after the generation was written watches it
+    // for the whole period from its own start.
+    let restarted = written + chrono::Duration::hours(2);
+    assert_eq!(
+        observation(
+            &home.store,
+            restarted + chrono::Duration::minutes(5),
+            30,
+            restarted
+        )
+        .unwrap(),
+        Observation::Watching {
+            generation: g(2),
+            until: restarted + chrono::Duration::minutes(30),
+        }
+    );
+    andromeda_harness::apply::mark_observed(&home.store, g(2), later).unwrap();
+    assert_eq!(
+        observation(&home.store, later, 30, written).unwrap(),
+        Observation::Good
+    );
+}
+
+/// #244 review, blocker: the end of an observation period marks good but
+/// keeps the review flag; only a human (`mark_good`) clears it. A rollback
+/// to a generation still under review keeps its flag too (minor 2).
+#[test]
+fn only_a_human_clears_the_review_flag() {
+    let home = Home::new();
+    let p = home.propose(1, &[put("lisa", "skills/a/SKILL.md", b"a\n")]);
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: true,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    acknowledge(&home.layout, &change).unwrap();
+    andromeda_harness::apply::mark_observed(&home.store, g(2), Utc::now()).unwrap();
+    let meta = home.store.meta(g(2)).unwrap();
+    assert!(meta.marked_good_at.is_some() && meta.tainted);
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(2)));
+    // A rollback back to it, from a later change, keeps the flag.
+    home.apply(&home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"b\n")]))
+        .unwrap();
+    rollback_to(&home, 2).unwrap();
+    assert!(home.store.meta(g(4)).unwrap().tainted);
+    // A human looks and clears it.
+    andromeda_harness::apply::mark_good(&home.store, g(2), Utc::now()).unwrap();
+    assert!(!home.store.meta(g(2)).unwrap().tainted);
+}
+
+/// The daemon's gate in these tests: T02's answer for the `system`,
+/// recording what it was asked.
+#[derive(Default)]
+struct Gate {
+    allow: bool,
+    asked: RefCell<Vec<Proposal>>,
+}
+
+impl andromeda_harness::apply::FallbackGate for Gate {
+    fn auto_allowed(&self, proposal: &mut Proposal) -> bool {
+        self.asked.borrow_mut().push(proposal.clone());
+        self.allow
+    }
+}
+
+fn allowing() -> Gate {
+    Gate {
+        allow: true,
+        ..Gate::default()
+    }
+}
+
+#[test]
+fn the_fallback_at_start_goes_back_to_good_once() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    let home = two_changes();
+    let gate = allowing();
+    let fallback = |safe_mode: Option<SafeMode>| {
+        fallback_at_start(
+            &home.store,
+            &home.layout,
+            safe_mode.as_ref(),
+            Utc::now(),
+            &gate,
+        )
+    };
+    let failing = Some(SafeMode::default());
+    assert_eq!(fallback(None).unwrap(), Fallback::NotNeeded);
+    // The factory generation is good from the start.
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(1)));
+    andromeda_harness::apply::mark_good(&home.store, g(2), Utc::now()).unwrap();
+    // F07: not again for a generation a fallback was made for, nor after
+    // one failed.
+    for done in [
+        SafeMode {
+            attempted_for: Some(g(3)),
+            failed: false,
+        },
+        SafeMode {
+            attempted_for: Some(g(1)),
+            failed: true,
+        },
+    ] {
+        assert_eq!(fallback(Some(done)).unwrap(), Fallback::AlreadyFellBack);
+    }
+    let Fallback::RolledBack(applied) = fallback(failing).unwrap() else {
+        panic!("no rollback");
+    };
+    acknowledge(&home.layout, &applied.change).unwrap();
+    assert_eq!((applied.previous, applied.generation), (g(3), g(4)));
+    // T02 was asked about the change back, from the system.
+    let asked = gate.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].rollback_to, Some(g(2)));
+    assert_eq!(asked[0].proposer, Submitter::System);
+    drop(asked);
+    let meta = home.store.meta(g(4)).unwrap();
+    assert_eq!(
+        (meta.source, meta.proposer.as_str()),
+        (Source::Rollback { to: g(2) }, "system")
+    );
+    assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
+    // Still crashing: F07 tries once, then leaves it to the operator.
+    assert_eq!(fallback(failing).unwrap(), Fallback::AlreadyFellBack);
+    assert_eq!(home.current(), g(4));
+    // A current generation marked good is not replaced.
+    andromeda_harness::apply::mark_good(&home.store, g(4), Utc::now()).unwrap();
+    assert_eq!(fallback(failing).unwrap(), Fallback::CurrentIsGood);
+}
+
+/// #244 review, item 3 (owner's decision via the coordinator, 2026-12-06):
+/// the fallback never undoes what a person did, and never makes a change
+/// T02 would not let the system make unasked. It stays in safe mode for a
+/// person instead, and nothing changes.
+#[test]
+fn a_fallback_that_needs_a_person_changes_nothing() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    // An operator tightened something after `good`.
+    let home = Home::new();
+    let request: ChangeRequest = serde_json::from_value(json!({
+        "base_generation": 1,
+        "title": "an operator's change",
+        "operations": [put("andromeda", "harness.toml", b"schema = 1\n# operator\n")],
+    }))
+    .unwrap();
+    let by_operator = propose(
+        &home.store,
+        &home.layout.view,
+        &request,
+        Submitter::Operator,
+    )
+    .unwrap();
+    home.apply(&by_operator).unwrap();
+    home.apply(&home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"a\n")]))
+        .unwrap();
+    let gate = allowing();
+    let outcome = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &gate,
+    )
+    .unwrap();
+    let Fallback::NeedsPerson { good, why } = outcome else {
+        panic!("fell back over an operator's change: {outcome:?}");
+    };
+    assert_eq!(good, g(1));
+    assert!(
+        why.contains("generation 2") && why.contains("operator"),
+        "{why}"
+    );
+    assert!(gate.asked.borrow().is_empty());
+    assert_eq!(home.current(), g(3));
+
+    // Only harness changes, but T02 would ask about the change back.
+    let home = two_changes();
+    let refusing = Gate::default();
+    let outcome = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &refusing,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, Fallback::NeedsPerson { good, .. } if good == g(1)),
+        "{outcome:?}"
+    );
+    assert_eq!(refusing.asked.borrow().len(), 1);
+    assert_eq!(home.current(), g(3));
+}
+
+/// #244 review, minor 7: a fallback leaves packages alone (T10, F07 §4.4):
+/// `good` declaring other packages than `current` does not stop it, even
+/// on a deployment without a package channel.
+#[test]
+fn a_fallback_leaves_packages_alone() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    let home = Home::new();
+    let packages = b"schema = 1\n\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let step = Recording::default();
+    home.apply_with(
+        &home.propose(1, &[put("andromeda", "packages.toml", packages)]),
+        &step,
+    )
+    .unwrap();
+    let Fallback::RolledBack(applied) = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &allowing(),
+    )
+    .unwrap() else {
+        panic!("no rollback");
+    };
+    assert_eq!(applied.generation, g(3));
+    assert_eq!(
+        step.seen.borrow().len(),
+        1,
+        "only the change ran the package step"
+    );
+    // #244 re-review: nothing about packages in the fallback's journal, so a
+    // recovery never hands an undo a report the fallback made up. Taken back
+    // to before the switch (a crash in steps 5–7), recovery undoes nothing.
+    let path = home
+        .layout
+        .changes
+        .join(applied.change.to_string())
+        .join(JOURNAL);
+    let journal: Journal = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(journal.packages, None);
+    assert_eq!(journal.packages_planned, Vec::<String>::new());
+    let mut crashed = journal;
+    crashed.phase = Phase::Aligning;
+    fs::write(&path, serde_json::to_vec(&crashed).unwrap()).unwrap();
+    {
+        let lock = home.store.lock().unwrap();
+        home.store.set_current(&lock, g(2)).unwrap();
+    }
+    let undoing = Recording::default();
+    let done = recover(&home.store, &home.layout, &undoing).unwrap();
+    assert!(matches!(
+        done[0].outcome,
+        Recovery::RolledBack {
+            packages: PackagesBack::NotRun,
+            ..
+        }
+    ));
+    assert_eq!(undoing.undone.borrow().len(), 0);
+    home.assert_untouched(2);
+}
+
+/// #244 review, minor 8 and NOTEs: a rollback to a generation made on an
+/// earlier factory layer carries its overlay onto the layer installed now
+/// and lists the conflicts; content equal to the current is nothing to roll
+/// back to.
+#[test]
+fn a_rollback_lands_on_the_factory_layer_installed_now() {
+    let home = Home::new();
+    home.apply(&home.propose(
+        1,
+        &[put("andromeda", "harness.toml", b"schema = 1\n# two\n")],
+    ))
+    .unwrap();
+    home.apply(&home.propose(2, &[delete("andromeda", "harness.toml")]))
+        .unwrap();
+    // A new image changes harness.toml under generation 2's overlay.
+    fs::write(
+        home.layout.view.factory_harness.join("harness.toml"),
+        "schema = 1\n# new image\n",
+    )
+    .unwrap();
+    let started = ensure_active(&home.store, &home.layout.view, Utc::now()).unwrap();
+    let now_layer = home.store.manifest(started.current).unwrap().factory_digest;
+    let applied = rollback_to(&home, 2).unwrap();
+    let manifest = home.store.manifest(applied.generation).unwrap();
+    assert_eq!(manifest.factory_digest, now_layer);
+    assert_eq!(
+        home.store
+            .meta(applied.generation)
+            .unwrap()
+            .factory_conflicts,
+        ["andromeda:harness.toml"]
+    );
+    // Generation 2's overlay again: the current one has it already.
+    let err = rollback_to(&home, 2).unwrap_err();
+    assert_eq!(err.code(), "nothing_to_roll_back", "{err}");
+}
+
+/// #244 review NOTE: a generation on the way back to `good` that cannot be
+/// read (pruned, damaged) cannot be shown to be the harness's: the fallback
+/// is for a person, not an error that skips the pending item.
+#[test]
+fn a_fallback_over_an_unreadable_generation_needs_a_person() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    let home = two_changes();
+    let meta = fs::read_dir(home.dir.0.join("home/generations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().ends_with("000002"))
+        .unwrap()
+        .join("meta.json");
+    fs::write(&meta, b"not json").unwrap();
+    let gate = allowing();
+    let outcome = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &gate,
+    )
+    .unwrap();
+    let Fallback::NeedsPerson { good, why } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(good, g(1));
+    assert!(why.contains("generation 2"), "{why}");
+    assert!(gate.asked.borrow().is_empty());
+    assert_eq!(home.current(), g(3));
+}
