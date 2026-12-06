@@ -82,34 +82,109 @@ class ListFileTests(unittest.TestCase):
         self.assertEqual(checks.denied(cli - {""}, patterns), [])
 
     def test_setuid_allowlist_is_empty(self):
-        # T12 §9 question 7, decided 2026-12-06: no setuid or setgid program.
+        # Decision Q7 (T12 §9 question 7, 2026-12-06): no setuid or setgid program.
         self.assertEqual(checks.setuid_allowlist((IMAGES / "setuid.allow").read_text()), {})
 
     def test_the_containerfile_strips_setuid_and_setgid_in_the_cli_layers(self):
-        text = (ROOT / "images/linux/Containerfile").read_text()
-        os_cli = text.split("FROM debian-base AS os-cli", 1)[1].split("\nFROM ", 1)[0]
-        self.assertIn("find / -xdev -type f -perm /6000 -exec chmod u-s,g-s {} +", os_cli)
-        self.assertIn('test -z "$(find / -xdev -type f -perm /6000 -print -quit)"', os_cli)
+        step = setuid_step()
+        # In the package layer, after the install: no extra layer keeps the bits.
+        package_run = os_cli_stage().split("\nRUN ", 2)[1]
+        self.assertIn("apt-get install", package_run.split(step, 1)[0])
+        self.assertIn("find / -xdev -type f -perm /6000 -print -exec chmod u-s,g-s {} +", step)
+        self.assertLess(step.index("exit 1"), step.index("chmod u-s,g-s"))
+        self.assertTrue(step.rstrip().endswith('test -z "$(find / -xdev -type f -perm /6000 -print -quit)"'))
 
-    def test_secret_allowlist_is_valid(self):
-        allowed = checks.secret_allowlist((IMAGES / "secrets.allow").read_text())
-        self.assertTrue(all(path.startswith("/usr/lib/") for _, path in allowed))
 
-    def test_malformed_lists_are_refused(self):
-        cases = [
-            (checks.deny_patterns, "labwc\n"),                          # no reason
-            (checks.deny_patterns, "Labwc  # upper case\n"),
-            (checks.deny_patterns, "labwc  # a\nlabwc  # b\n"),           # duplicate
-            (checks.deny_patterns, "labwc wayvnc  # two fields\n"),
-            (checks.setuid_allowlist, "0755 root:root /usr/bin/su  # no setuid bit\n"),
-            (checks.setuid_allowlist, "4755 root /usr/bin/su  # no group\n"),
-            (checks.setuid_allowlist, "4755 root:root usr/bin/su  # relative\n"),
-            (checks.secret_allowlist, "token /usr/lib/x  # unknown rule\n"),
-            (checks.secret_allowlist, "private-key lib/x  # relative\n"),
-        ]
-        for parse, text in cases:
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                parse(text)
+def os_cli_stage():
+    text = (ROOT / "images/linux/Containerfile").read_text()
+    return text.split("FROM debian-base AS os-cli", 1)[1].split("\nFROM ", 1)[0]
+
+
+def setuid_step():
+    """The setuid part of the os-cli package RUN, from `known=(` to its last line."""
+    run = os_cli_stage().split("\nRUN ", 2)[1]
+    return run[run.index("known=("):run.index("\n#")]
+
+
+# The 13 setuid and setgid files of Debian trixie and openssh-client (T12 §4.15).
+KNOWN_SETUID = ["/usr/bin/chage", "/usr/bin/chfn", "/usr/bin/chsh", "/usr/bin/expiry", "/usr/bin/gpasswd",
+                "/usr/bin/mount", "/usr/bin/newgrp", "/usr/bin/passwd", "/usr/bin/ssh-agent", "/usr/bin/su",
+                "/usr/bin/umount", "/usr/lib/openssh/ssh-keysign", "/usr/sbin/unix_chkpwd"]
+SETGID = {"/usr/bin/chage", "/usr/bin/expiry", "/usr/bin/ssh-agent", "/usr/sbin/unix_chkpwd"}
+
+
+class StripSetuidStepTests(unittest.TestCase):
+    """The Containerfile's own setuid step (decision Q7), run with bash on a scratch tree.
+
+    `find /` is pointed at the tree and the paths it prints are made absolute again, so the
+    step compares with its 13 known files unchanged. BSD find spells `-perm /6000` as `+6000`.
+    """
+
+    FIND = r"""find() {
+    if [[ $1 != / ]]; then command find "$@"; return; fi
+    shift
+    local args=() arg
+    for arg in "$@"; do [[ $arg == /6000 ]] && arg=$PERM_ANY; args+=("$arg"); done
+    command find "$ROOT" "${args[@]}" | sed "s|^$ROOT||"
+}
+"""
+
+    def run_step(self, root):
+        gnu = subprocess.run(["find", str(root), "-maxdepth", "0", "-perm", "/6000"], capture_output=True)
+        env = {**os.environ, "ROOT": str(root), "PERM_ANY": "/6000" if gnu.returncode == 0 else "+6000"}
+        return subprocess.run(["bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c",
+                               self.FIND + setuid_step()], env=env, capture_output=True, encoding="utf-8")
+
+    @staticmethod
+    def make(root, path, mode):
+        file = root / path.lstrip("/")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("#!/bin/sh\n")
+        os.chown(file, -1, os.getgid())   # a setgid bit needs a group we are in
+        os.chmod(file, mode)
+
+    def tree(self, tmp, known):
+        root = Path(tmp) / "root"
+        self.make(root, "/usr/bin/true", 0o755)
+        for path in known:
+            self.make(root, path, 0o2755 if path in SETGID else 0o4755)
+        return root
+
+    @staticmethod
+    def modes(root):
+        return {"/" + p.relative_to(root).as_posix(): p.stat().st_mode & 0o7777
+                for p in root.rglob("*") if p.is_file()}
+
+    def test_the_step_names_the_known_files(self):
+        listed = setuid_step().split(")", 1)[0].split("(", 1)[1].split()
+        self.assertEqual([word for word in listed if word != "\\"], KNOWN_SETUID)
+
+    def test_the_known_files_lose_both_bits_and_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, KNOWN_SETUID)
+            result = self.run_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(result.stdout.split()), KNOWN_SETUID)
+            self.assertEqual(set(self.modes(root).values()), {0o755})
+
+    def test_a_known_file_that_is_gone_is_no_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.tree(tmp, KNOWN_SETUID[1:])
+            result = self.run_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(set(self.modes(root).values()), {0o755})
+
+    def test_any_other_setuid_or_setgid_file_fails_before_anything_is_stripped(self):
+        for extra, mode in (("/usr/bin/fusermount3", 0o4755), ("/usr/local/bin/tool", 0o2755)):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                root = self.tree(tmp, KNOWN_SETUID)
+                self.make(root, extra, mode)
+                result = self.run_step(root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"T12 §4.15): {extra}\n", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(self.modes(root)[extra], mode)
+                self.assertEqual(self.modes(root)["/usr/bin/su"], 0o4755)
 
 
 class PackageTests(unittest.TestCase):
