@@ -531,7 +531,14 @@ pub fn check_view(view: &Path) -> Result<(), String> {
 
 /// Remove every materialized directory but `keep` (and leftovers of
 /// interrupted runs). A moved-aside legacy tree is kept.
-fn prune(layout: &Layout, keep: &[Option<&str>]) -> Result<(), ViewError> {
+/// Remove `harness.d/<name>` (a view that never became live).
+pub(crate) fn remove_view(layout: &Layout, name: &str) -> Result<(), ViewError> {
+    check_owned(&layout.views)?;
+    remove_tree(&layout.views.join(name))?;
+    sync_dir(&layout.views)
+}
+
+pub(crate) fn prune(layout: &Layout, keep: &[Option<&str>]) -> Result<(), ViewError> {
     match fs::symlink_metadata(&layout.views) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         _ => {}

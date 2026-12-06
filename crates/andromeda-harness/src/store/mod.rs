@@ -18,7 +18,7 @@
 
 mod digest;
 mod factory;
-mod fsutil;
+pub(crate) mod fsutil;
 mod generation;
 mod generations;
 mod objects;

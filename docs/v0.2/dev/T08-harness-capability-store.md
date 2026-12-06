@@ -517,6 +517,19 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
 
+**实现（T08-8）**：[`apply/`](../../../crates/andromeda-harness/src/apply/mod.rs)，测试在 [`tests/apply.rs`](../../../crates/andromeda-harness/tests/apply.rs)。
+
+- **`apply`** 执行第 1 步的摘要核对、第 2–7 步，返回新代际与“受影响部件”（`Affected`：变化的部件种类；新增、删除、改动的服务；是否重启 `lisa`、是否重启通道服务），供第 8 步使用。变更状态归 T08-7，第 9 步的验证归 T08-9。
+  - 第 4 步经 `PackageStep` 接口调用 T08-10。没有软件包通道的部署用 `NoPackages`，任何软件包差异都会失败。
+  - LISA 域在写第 N+1 代之前先预检：每条路径必须是 T11 表里的受保护或自由内容，沿途不经符号链接，磁盘内容等于第 N 代。
+  - 内容不一致时报 `drift_pending`，什么也不写：LISA 尚未收编的自由内容不会被覆盖，交给漂移扫描（§4.9）处理。
+- **对齐**（`apply/lisa.rs`）全程经以 `O_NOFOLLOW` 打开的目录句柄进行。`lisa` 能在 `skills/` 下建条目，也能替换 `skills/<slug>/` 里的条目，所以那里出现的符号链接会被拒绝（`lisa_tree_unsafe`），不会被跟随。
+  - 写入：同目录临时文件，`fchown` 组、`fchmod`，再 `renameat`。属组与模式取 T11 §4.12 的表。
+  - 删除后，`skills/`、`plugins/` 以下变空的目录一并删除。
+- **第 7 步之前任何一步失败**，都会把 LISA 域还原到第 N 代，并删除日志、物化目录与第 N+1 代。还原本身也失败时报 `internal`（`Unrecovered`），日志保留给下次启动。
+- **`recover`** 在启动时把每份未完成日志里的路径对齐到 `current`，丢弃从未成为 `current` 的那一代，然后删除日志。
+- **`lisa_mismatches`** 列出 LISA 域里与某一代不符的路径，供启动检查与 T08-13 使用。
+
 ### 4.9 漂移处理
 
 漂移 = 受跟踪的内容与当前代际的清单不一致，但不是经管线造成的。

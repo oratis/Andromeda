@@ -18,6 +18,7 @@ mod wire;
 pub use preview::{
     Effects, FileDiff, MAX_DIFF_BYTES, PackageEffects, Preview, generation_diff, preview,
 };
+pub(crate) use propose::effective as effective_content;
 pub use propose::{ChangeError, Operation, Proposal, Submitter, effective_operations, propose};
 pub use table::{Category, PathClass, PathError, classify_path};
 pub use wire::{
