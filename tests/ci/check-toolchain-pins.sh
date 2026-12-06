@@ -33,4 +33,12 @@ if image.exists():
     # The M0 measurement image builds Node and LISA only. Validate every Rust stage when present.
     if any(tag.split("-")[0] != rust for tag in tags):
         raise SystemExit(f"{image}: expected Rust builder tag {rust}, found {tags}")
+# The Docker root run of the executor tests (T06-14) uses the Rust builder
+# image too: the pinned toolchain, by digest (T17 §4.9, #159 review). The
+# digest may lag the Containerfile's: update-pins.sh refreshes only that.
+script = Path("tests/ci/run-root-tests-docker.sh")
+if script.exists():
+    found = re.findall(r'^image="(?:docker.io/library/)?rust:([^"@]+)@sha256:[0-9a-f]{64}"$', script.read_text(), re.M)
+    if len(found) != 1 or found[0].split("-")[0] != rust:
+        raise SystemExit(f"{script}: expected image=\"rust:{rust}-…@sha256:<digest>\", found {found}")
 PY

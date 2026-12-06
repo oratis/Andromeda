@@ -45,6 +45,9 @@ uuid.workspace = true
 zeroize = "1.9.0"
 
 [dev-dependencies]
+# T11's `lisa` service environment, checked against what this crate's
+# LisaModelEnv sets and unsets (registry/lisa_env.rs tests).
+andromeda-lisa = { version = "0.1.0", path = "../../integrations/lisa" }
 # The scripted providers (T17), for the upstream tests: TLS on the real host
 # names, and a record of what reached them.
 andromeda-mock-upstream = { version = "0.1.0", path = "../../tests/mock-upstream" }

@@ -112,6 +112,15 @@ pub const CLONE_NEW: &[u64] = &[
 
 const TIOCSTI: u64 = 0x5412;
 const TIOCLINUX: u64 = 0x541C;
+/// Sets a terminal's line discipline (T06-18). Its argument is a pointer,
+/// so the filter cannot let `N_TTY` through alone: the whole request is
+/// refused. Other disciplines reach rarely used kernel code (`n_gsm` has
+/// had CVEs) that is autoloaded as a module while
+/// `dev.tty.ldisc_autoload = 1`, and the workspace profile grants
+/// `/dev/ptmx`, so any target could open a terminal of its own and try.
+const TIOCSETD: u64 = 0x5423;
+/// The terminal `ioctl` requests every policy refuses.
+pub const DENIED_IOCTLS: &[u64] = &[TIOCSTI, TIOCLINUX, TIOCSETD];
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
@@ -135,6 +144,18 @@ pub fn allowed_families(inet: InetRule) -> Option<&'static [u64]> {
         InetRule::Allow => None,
         InetRule::DenyAll => Some(&[AF_UNIX, AF_NETLINK]),
         InetRule::DenyDgramRaw => Some(&[AF_UNIX, AF_NETLINK, AF_INET, AF_INET6]),
+    }
+}
+
+/// The families of the root apt channel (T06 §4.4.3): the tier's
+/// allowlist without `AF_UNIX`. Root is always an operator, so no process
+/// of the channel may reach `andromedad.sock` (or any other UNIX socket);
+/// Landlock up to ABI 8 does not govern UNIX `connect`.
+#[must_use]
+pub fn package_manager_families(inet: InetRule) -> &'static [u64] {
+    match inet {
+        InetRule::DenyDgramRaw => &[AF_NETLINK, AF_INET, AF_INET6],
+        InetRule::Allow | InetRule::DenyAll => &[AF_NETLINK],
     }
 }
 
@@ -167,6 +188,18 @@ fn socket_family(family: u64) -> Result<SeccompRule, String> {
 /// # Errors
 /// The rules do not compile (a programming error caught by the unit test).
 pub fn build(inet: InetRule) -> Result<[BpfProgram; 2], String> {
+    build_for(inet, allowed_families(inet))
+}
+
+/// [`build`] for the root apt channel: [`package_manager_families`].
+///
+/// # Errors
+/// As for [`build`].
+pub fn build_package_manager(inet: InetRule) -> Result<[BpfProgram; 2], String> {
+    build_for(inet, Some(package_manager_families(inet)))
+}
+
+fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2], String> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         DENIED.iter().map(|nr| (*nr, Vec::new())).collect();
     rules.insert(
@@ -185,7 +218,7 @@ pub fn build(inet: InetRule) -> Result<[BpfProgram; 2], String> {
     );
     rules.insert(
         libc::SYS_ioctl,
-        [TIOCSTI, TIOCLINUX]
+        DENIED_IOCTLS
             .iter()
             .map(|request| {
                 rule(vec![cond(
@@ -197,7 +230,7 @@ pub fn build(inet: InetRule) -> Result<[BpfProgram; 2], String> {
             })
             .collect::<Result<_, _>>()?,
     );
-    let mut socket: Vec<SeccompRule> = match allowed_families(inet) {
+    let mut socket: Vec<SeccompRule> = match families {
         // One rule: the family is none of the allowed ones.
         Some(allowed) => vec![rule(
             allowed
@@ -299,7 +332,19 @@ pub fn x32_filter() -> BpfProgram {
 /// # Errors
 /// Compilation or `seccomp(2)` failed.
 pub fn apply(inet: InetRule) -> Result<(), String> {
-    for program in build(inet)? {
+    install(build(inet)?)
+}
+
+/// Install the root apt channel's filters ([`build_package_manager`]).
+///
+/// # Errors
+/// As for [`apply`].
+pub fn apply_package_manager(inet: InetRule) -> Result<(), String> {
+    install(build_package_manager(inet)?)
+}
+
+fn install(programs: [BpfProgram; 2]) -> Result<(), String> {
+    for program in programs {
         seccompiler::apply_filter(&program).map_err(|e| e.to_string())?;
     }
     if cfg!(target_arch = "x86_64") {
@@ -443,18 +488,46 @@ mod tests {
         }
     }
 
+    /// A16 and T06-18: `TIOCSTI`, `TIOCLINUX` and `TIOCSETD` are refused
+    /// by every policy (the standard tiers and the apt channel's), whatever
+    /// the high half of the request word; the terminal requests a terminal
+    /// program needs pass.
     #[test]
     fn terminal_injection_ioctls_are_refused() {
-        for request in [TIOCSTI, TIOCLINUX, TIOCSTI | 0xffff_ffff_0000_0000] {
-            assert_eq!(
-                verdict(InetRule::Allow, libc::SYS_ioctl, [0, request, 0, 0, 0, 0]),
-                EPERM
-            );
+        const TCGETS: u64 = 0x5401;
+        const TIOCGWINSZ: u64 = 0x5413;
+        const TIOCSWINSZ: u64 = 0x5414;
+        const TIOCGETD: u64 = 0x5424;
+        const TIOCSCTTY: u64 = 0x540E;
+        let policies: Vec<[BpfProgram; 2]> = TIERS
+            .iter()
+            .flat_map(|inet| [build(*inet).unwrap(), build_package_manager(*inet).unwrap()])
+            .collect();
+        let verdict = |programs: &[BpfProgram; 2], request: u64| {
+            programs
+                .iter()
+                .map(|p| {
+                    run(
+                        p,
+                        u32::try_from(libc::SYS_ioctl).unwrap(),
+                        native_arch(),
+                        [0, request, 0, 0, 0, 0],
+                    )
+                })
+                .min_by_key(|ret| (ret & 0xffff_0000).cast_signed())
+                .unwrap()
+        };
+        assert_eq!(DENIED_IOCTLS, [TIOCSTI, TIOCLINUX, TIOCSETD]);
+        for programs in &policies {
+            for request in DENIED_IOCTLS {
+                for high in [0, 0xffff_ffff_0000_0000] {
+                    assert_eq!(verdict(programs, request | high), EPERM, "{request:#x}");
+                }
+            }
+            for request in [TCGETS, TIOCGWINSZ, TIOCSWINSZ, TIOCGETD, TIOCSCTTY] {
+                assert_eq!(verdict(programs, request), ALLOW, "{request:#x}");
+            }
         }
-        assert_eq!(
-            verdict(InetRule::Allow, libc::SYS_ioctl, [0, 0x5401, 0, 0, 0, 0]),
-            ALLOW
-        );
     }
 
     /// The #139 review, blocker 2 and A13: `deny_all` allows only `AF_UNIX`
@@ -509,6 +582,64 @@ mod tests {
             ),
             ALLOW
         );
+    }
+
+    /// T06-17 threat 1: the apt channel refuses `AF_UNIX` for `socket`
+    /// and `socketpair` in both its tiers, keeps TCP with the network and
+    /// refuses every IP socket without it.
+    #[test]
+    fn the_package_manager_never_gets_a_unix_socket() {
+        const SOCK_STREAM: u64 = 1;
+        let verdict = |inet, nr, family, kind| {
+            let program = build_package_manager(inet).unwrap();
+            program
+                .iter()
+                .map(|p| {
+                    run(
+                        p,
+                        u32::try_from(nr).unwrap(),
+                        native_arch(),
+                        [family, kind, 0, 0, 0, 0],
+                    )
+                })
+                .min_by_key(|ret| (ret & 0xffff_0000).cast_signed())
+                .unwrap()
+        };
+        for inet in [InetRule::DenyDgramRaw, InetRule::DenyAll] {
+            for nr in [libc::SYS_socket, libc::SYS_socketpair] {
+                assert_eq!(verdict(inet, nr, AF_UNIX, SOCK_STREAM), EPERM, "{inet:?}");
+                assert_eq!(verdict(inet, nr, AF_UNIX, SOCK_DGRAM), EPERM, "{inet:?}");
+                assert_eq!(verdict(inet, nr, AF_NETLINK, SOCK_RAW), ALLOW, "{inet:?}");
+                assert_eq!(verdict(inet, nr, AF_PACKET, SOCK_RAW), EPERM, "{inet:?}");
+            }
+        }
+        assert_eq!(
+            verdict(
+                InetRule::DenyDgramRaw,
+                libc::SYS_socket,
+                AF_INET,
+                SOCK_STREAM
+            ),
+            ALLOW
+        );
+        assert_eq!(
+            verdict(
+                InetRule::DenyDgramRaw,
+                libc::SYS_socket,
+                AF_INET6,
+                SOCK_DGRAM
+            ),
+            EPERM
+        );
+        assert_eq!(
+            verdict(InetRule::DenyAll, libc::SYS_socket, AF_INET, SOCK_STREAM),
+            EPERM
+        );
+        // The standard tiers keep AF_UNIX: tools must reach andromedad.sock.
+        for inet in [InetRule::DenyAll, InetRule::DenyDgramRaw] {
+            assert!(allowed_families(inet).unwrap().contains(&AF_UNIX));
+            assert!(!package_manager_families(inet).contains(&AF_UNIX));
+        }
     }
 
     /// The #139 review, blocker 1: on `x86_64` every x32 number (bit 30)

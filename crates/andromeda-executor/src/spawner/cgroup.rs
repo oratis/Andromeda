@@ -33,7 +33,12 @@ pub fn memory_max(bytes: u64) -> u64 {
 /// The `memory.max` and `pids.max` a spawn's cgroup holds for `request`.
 #[must_use]
 pub fn leaf_limits(request: &SpawnRequest) -> (String, String) {
-    let limits = &request.limits;
+    leaf_limits_for(&request.limits)
+}
+
+/// [`leaf_limits`] from the limits alone (an apt run has no `SpawnRequest`).
+#[must_use]
+pub fn leaf_limits_for(limits: &crate::proto::SpawnLimits) -> (String, String) {
     (
         limits
             .memory_bytes
@@ -283,10 +288,38 @@ impl Cgroups {
             (Account::Harness, _) => "lisa",
             (Account::Tool, SpawnKind::Service) => "services",
             (Account::Tool, SpawnKind::Exec) => "exec",
+            // Refused at H3; never a leaf of the spawn pools.
+            (Account::Kernel, _) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the kernel account has no spawn cgroup",
+                ));
+            }
         };
-        let dir = self.base.join(parent).join(request.spawn_id.to_string());
+        self.create_leaf(parent, request.spawn_id, &request.limits)
+    }
+
+    /// The cgroup of one apt run (T06 §4.4.3), in the execution pool.
+    ///
+    /// # Errors
+    /// As for [`Self::create`].
+    pub fn create_apt(
+        &self,
+        id: crate::proto::SpawnId,
+        limits: &crate::proto::SpawnLimits,
+    ) -> io::Result<PathBuf> {
+        self.create_leaf("exec", id, limits)
+    }
+
+    fn create_leaf(
+        &self,
+        parent: &str,
+        id: crate::proto::SpawnId,
+        limits: &crate::proto::SpawnLimits,
+    ) -> io::Result<PathBuf> {
+        let dir = self.base.join(parent).join(id.to_string());
         fs::create_dir(&dir)?;
-        let (memory, pids) = leaf_limits(request);
+        let (memory, pids) = leaf_limits_for(limits);
         let limited = (|| {
             write_if_present(&dir, "memory.max", &memory)?;
             // Without swap accounting the file is missing and swap is not
@@ -357,6 +390,19 @@ pub fn usage(dir: &Path) -> (ExitUsage, bool) {
             .and_then(|t| t.trim().parse().ok()),
     };
     (usage, stat(&events, "oom_kill").is_some_and(|n| n > 0))
+}
+
+/// Whether any process is still in `dir`.
+#[must_use]
+pub fn populated(dir: &Path) -> bool {
+    events(dir, "populated") == Some(1)
+}
+
+/// `populated` from `cgroup.events`, or `None` when it cannot be read:
+/// where "empty" decides that a restore may run, unknown is not empty.
+#[must_use]
+pub fn populated_known(dir: &Path) -> Option<bool> {
+    events(dir, "populated").map(|v| v != 0)
 }
 
 fn events(dir: &Path, key: &str) -> Option<u64> {
