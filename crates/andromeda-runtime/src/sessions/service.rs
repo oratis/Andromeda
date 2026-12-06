@@ -752,7 +752,12 @@ impl SessionService {
             "session log failed a check",
         );
         event.session = Some(id);
-        event.data = serde_json::json!({"reason": "corrupt", "detail": reason});
+        event.data = serde_json::json!({
+            "reason": "corrupt",
+            "by": Principal::Kernel,
+            "cascade": [],
+            "detail": reason,
+        });
         if let Err(e) = i.audit.append(event, Durability::Sync, Utc::now()).await {
             return e.into();
         }
@@ -1509,12 +1514,21 @@ impl SessionService {
                 }
             } else {
                 // A closed ancestor is skipped; its own parent may be open.
-                at = self
-                    .inner
-                    .dirs
-                    .load_closed(ancestor)
-                    .ok()
-                    .and_then(|s| s.parent);
+                // An I/O error is a 503 (the harness retries; the taint is
+                // recorded again, which only repeats sources); a corrupt or
+                // deleted ancestor ends the chain, its parent is unknown.
+                at = match self.inner.dirs.load_closed(ancestor) {
+                    Ok(state) => state.parent,
+                    Err(SessionStoreError::Corrupt { .. } | SessionStoreError::NotFound(_)) => {
+                        tracing::warn!(
+                            session = %id,
+                            ancestor = %ancestor,
+                            "taint not propagated past an ancestor whose log is unusable"
+                        );
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                };
             }
         }
         Ok(TaintAck {
@@ -1982,6 +1996,7 @@ impl SessionService {
             return Err(SessionError::Forbidden);
         }
         check_outcome(&report)?;
+        let keys_before: usize = report.evidence.iter().map(|e| e.attributes.len()).sum();
         let report = OutcomeReport {
             error: report.error.map(|e| clean(&e)),
             evidence: report
@@ -1999,6 +2014,17 @@ impl SessionService {
                 .collect(),
             ..report
         };
+        if report
+            .evidence
+            .iter()
+            .map(|e| e.attributes.len())
+            .sum::<usize>()
+            != keys_before
+        {
+            return Err(SessionError::BadRequest(
+                "evidence: attribute keys that differ only in control characters".into(),
+            ));
+        }
         if let Some((slot, index)) = self.slot(id) {
             if index.created_by != Principal::Harness {
                 return Err(SessionError::NotFound(id));
@@ -2381,5 +2407,30 @@ impl SessionService {
     #[must_use]
     pub fn open_sessions(&self) -> BTreeSet<SessionId> {
         self.open().sessions.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dimension the parent's own template limits to 0 (such as
+    /// `wall_seconds = 0` in the personal channel and heartbeat templates)
+    /// never makes the parent starved; one with less than 2 left does.
+    #[test]
+    fn a_zero_limit_is_not_starvation() {
+        let cap = Budget {
+            wall_seconds: Some(0),
+            tokens_out: Some(100),
+            ..Budget::default()
+        };
+        assert!(!starved(&cap, &Usage::default()));
+        let used = |tokens_out| Usage {
+            tokens_out,
+            ..Usage::default()
+        };
+        assert!(!starved(&cap, &used(98)));
+        assert!(starved(&cap, &used(99)));
+        assert!(starved(&cap, &used(100)));
     }
 }
