@@ -27,6 +27,7 @@
 
 mod direct;
 mod online;
+mod perms;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,6 +54,18 @@ pub(crate) enum RescueCommand {
     ClearStop(Audited),
     /// Remove the safe-mode marker (F07 §5.1).
     ClearSafeMode(Audited),
+    /// Put `kernel/`'s owners and modes back to what andromedad accepts
+    /// (00 §3.3): lists the changes, then asks (`--yes` skips).
+    FixPerms(FixPerms),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct FixPerms {
+    /// List the changes only.
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    audited: Audited,
 }
 
 #[derive(Debug, clap::Args)]
@@ -82,6 +95,8 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::Status => online::status(context),
             RescueCommand::ClearStop(_) => super::control::resume(context),
             RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
+            // andromedad running means its own check passed (T10 §4.8).
+            RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
             RescueCommand::AuditVerify => {
                 let volume = volume(output)?;
                 become_kernel(output, &volume.account)?;
@@ -90,6 +105,17 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
         };
     }
     let volume = volume(output)?;
+    // The one step that stays root: it changes owners, by descriptor only.
+    if let RescueCommand::FixPerms(fix) = command {
+        return perms::fix(
+            output,
+            &volume.paths,
+            &volume.account,
+            fix.dry_run,
+            fix.audited.without_audit,
+            context.yes,
+        );
+    }
     // As root, before rescue becomes the kernel account.
     let check = matches!(command, RescueCommand::Status)
         .then(|| crate::cmd::doctor::andromedad_check(&volume.paths))
@@ -115,6 +141,7 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
                 audited.without_audit,
             )
         }
+        RescueCommand::FixPerms(_) => unreachable!("handled above"),
     }
 }
 

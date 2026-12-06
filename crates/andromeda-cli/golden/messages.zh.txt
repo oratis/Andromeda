@@ -276,6 +276,15 @@
 [Rescue::CannotSwitch] rescue 以内核账户 andromeda 而不是 root 操作状态卷，但切换不到这个账户：Operation not permitted (os error 1)
 [Rescue::UnknownAccount] 内核账户 andromeda（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷
 [Rescue::SafeModeNoService] 安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
+[Rescue::PermsOwner]   属主  /srv/andromeda/kernel/secrets/values/anthropic_api_key：uid 0 → andromeda
+[Rescue::PermsMode]   权限  /srv/andromeda/kernel/audit：0755 → 0700
+[Rescue::PermsRefused]   不动  /srv/andromeda/kernel/approvals/x：a symbolic link；不该在这里的请手工删除
+[Rescue::PermsNothing] kernel/ 的属主与权限都符合 andromedad 的要求：没有要修的。
+[Rescue::PermsPrompt] 做这 3 处改动？[y/N] 
+[Rescue::PermsNeedsYes] 没有终端时，fix-perms 需要 --yes（或用 --dry-run 只列出改动）。
+[Rescue::PermsCancelled] 什么都没有改动。
+[Rescue::PermsApplied] 已做 3 处改动。
+[Rescue::PermsOnline] andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。
 [Rescue::Volume] 状态卷 schema 2 · 剩余空间 41.2 GiB
 [Rescue::Volume] 状态卷 schema 未知 · 剩余空间 未知
 [Rescue::Generations] 当前代际 17 · 最近已知良好 15

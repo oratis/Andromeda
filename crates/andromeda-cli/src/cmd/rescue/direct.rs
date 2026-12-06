@@ -81,7 +81,7 @@ pub(super) fn probe(output: Output, paths: &Paths) -> Result<Option<File>, CliEr
     }
 }
 
-fn hung(output: Output, pid: &str) -> CliError {
+pub(super) fn hung(output: Output, pid: &str) -> CliError {
     failed(
         output,
         exit::UNREACHABLE,
@@ -445,9 +445,48 @@ fn unaudited(
 
 /// What holds the volume while a step runs: the offline audit log (the
 /// lock is its), or the lock alone (`--without-audit`).
-enum Held {
+pub(super) enum Held {
     Audit { _audit: Box<OfflineAudit> },
     Lock { _lock: File },
+}
+
+/// `rescue.invoked`'s `data` (T10 §4.8).
+pub(super) fn invoked_data(action: &str, without_audit: bool) -> Value {
+    json!({
+        "mode": "direct",
+        "action": action,
+        "args": {"without_audit": without_audit},
+        "uid": rustix::process::getuid().as_raw(),
+        "sudo_user": std::env::var("SUDO_USER").ok().map(|user| sanitize_line(&user)),
+    })
+}
+
+/// Opens the audit log (taking the lock) and appends `rescue.invoked`,
+/// synced; the open log holds the lock until dropped. A broken chain is
+/// refused, never quarantined here: that is `audit-verify`'s business.
+///
+/// # Errors
+/// The log cannot be opened (the lock held: `WouldBlock`; missing:
+/// `NotFound`) or the record cannot be written.
+pub(super) fn append_invoked(
+    paths: &Paths,
+    action: &str,
+    data: &Value,
+) -> Result<Box<OfflineAudit>, AuditError> {
+    let now = Utc::now();
+    let mut event = AuditEvent::new(
+        "rescue.invoked",
+        Principal::Operator,
+        format!("rescue {action}"),
+    );
+    event.data = data.clone();
+    let settings = AuditSettings {
+        on_broken_chain: OnBrokenChain::Refuse,
+        ..AuditSettings::default()
+    };
+    let mut audit = OfflineAudit::open(paths, &settings, now)?;
+    audit.append(event, now)?;
+    Ok(Box::new(audit))
 }
 
 /// `rescue.invoked` (T10 §4.8 rules): appended and synced before the step.
@@ -469,35 +508,9 @@ fn audited(
             },
         ));
     }
-    let now = Utc::now();
-    let data = json!({
-        "mode": "direct",
-        "action": action,
-        "args": {"without_audit": without_audit},
-        "uid": rustix::process::getuid().as_raw(),
-        "sudo_user": std::env::var("SUDO_USER").ok().map(|user| sanitize_line(&user)),
-    });
-    let mut event = AuditEvent::new(
-        "rescue.invoked",
-        Principal::Operator,
-        format!("rescue {action}"),
-    );
-    event.data = data.clone();
-    // Refuse a broken chain rather than quarantine it here: that is
-    // `audit-verify`'s business, and status must not change the log.
-    let settings = AuditSettings {
-        on_broken_chain: OnBrokenChain::Refuse,
-        ..AuditSettings::default()
-    };
-    let error = match OfflineAudit::open(paths, &settings, now) {
-        Ok(mut audit) => match audit.append(event, now) {
-            Ok(_) => {
-                return Ok(Held::Audit {
-                    _audit: Box::new(audit),
-                });
-            }
-            Err(error) => error,
-        },
+    let data = invoked_data(action, without_audit);
+    let error = match append_invoked(paths, action, &data) {
+        Ok(audit) => return Ok(Held::Audit { _audit: audit }),
         Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {
             let pid = read_small(&lock_path)
                 .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())

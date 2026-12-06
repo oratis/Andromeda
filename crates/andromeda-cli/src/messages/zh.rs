@@ -896,6 +896,27 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::SafeModeNoService => "安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：\
                                          请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。"
             .to_owned(),
+        RescueMsg::PermsOwner { path, from, to } => {
+            format!("  属主  {path}：uid {from} → {to}")
+        }
+        RescueMsg::PermsMode { path, from, to } => {
+            format!("  权限  {path}：{from:04o} → {to:04o}")
+        }
+        RescueMsg::PermsRefused { path, why } => {
+            format!("  不动  {path}：{why}；不该在这里的请手工删除")
+        }
+        RescueMsg::PermsNothing => {
+            "kernel/ 的属主与权限都符合 andromedad 的要求：没有要修的。".to_owned()
+        }
+        RescueMsg::PermsPrompt { count } => format!("做这 {count} 处改动？[y/N] "),
+        RescueMsg::PermsNeedsYes => {
+            "没有终端时，fix-perms 需要 --yes（或用 --dry-run 只列出改动）。".to_owned()
+        }
+        RescueMsg::PermsCancelled => "什么都没有改动。".to_owned(),
+        RescueMsg::PermsApplied { count } => format!("已做 {count} 处改动。"),
+        RescueMsg::PermsOnline => {
+            "andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。".to_owned()
+        }
         RescueMsg::LockUnreadable { path, error } => format!("无法取得 {path}：{error}"),
         RescueMsg::Config { path, error } => format!("无法从 {path} 得知状态卷的位置：{error}"),
         RescueMsg::Header {
