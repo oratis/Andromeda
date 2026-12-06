@@ -600,6 +600,17 @@ impl ApprovalBroker {
   评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
   停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
+- **现状（第二部分 a）**：四个端点挂上了（[`approvals_api.rs`](../../../crates/andromeda-daemon/src/approvals_api.rs)），F04 §6.2.2 的来源检查在 [`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。
+  - **可见范围**按 F04 §5.4：operator、host 全部；harness 只看自己创建的会话里的事项（`SessionService::harness_owns`；会话服务未启动时什么也看不到），去掉 `decided_by.uid` 与 `listener`；
+    viewer 只有 ID、种类、状态、风险、污点、`action_kinds`、会话 ID 前 8 位、修订号与时间；tool 403。看不到的事项按不存在处理（404）；harness 用别人的 `session` 过滤列表是 403。
+    列表去掉 `subject`、`details`、`challenge`、`note`，operator 的列表也不带 `decided_by.uid`，另加 `action_kinds`。
+  - **长轮询**：列表的 `since_rev` 等于当前修订号时最多等 `wait_seconds`（≤ 25），其余立即返回，回答总是完整的过滤结果；详情在待定时等到决定。参数严格：未知或重复的键、越界的值都是 400，值只能是字母、数字、`-`、`_`。
+  - **决定**按 F04 §4.2：请求体 ≤ 4 KiB、无未知字段、`digest` 为 64 位小写十六进制、`note` ≤ 500 字符；紧急停止中只能拒绝；经控制 socket 的 `operator` 过来源检查，不过返回 403 `agent_surface` 带证据并记警告；其余由 broker 查。
+    `decided_by.listener` 记监听口。`Booted.origin_check` 默认是真实的检查，测试（请求不带 PID）替换它。
+  - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
+  - 未做（第二部分 b）：`details` 的完整内容、变更类事项的决定推进变更（T08-7 第二部分）、关闭会话的钩子与 `maintain` 的定时器、上面评审 #238 列下的其余项。
+  测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
+  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)、`tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。
 
 ### 4.9 紧急停止
 

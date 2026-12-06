@@ -1247,3 +1247,36 @@ async fn the_harness_never_runs_on_an_old_directory() {
     assert!(planted(&kernel));
     kernel.stop("test").await;
 }
+
+/// T04-10 part 2: `/v2/approvals` is mounted for the principals F04 §5.4
+/// names (LISA for its own sessions; tools never). A decision from a peer
+/// whose PID is unknown, as every request in these tests, fails the real
+/// origin check (F04 §6.2.2: what cannot be shown is refused); with the
+/// check replaced the item is simply not there.
+#[tokio::test]
+async fn approvals_are_served_and_decisions_check_their_origin() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let operator = f.me + 3;
+    let router = kernel.control_router();
+    let (status, list) = call(&router, operator, "GET", "/v2/approvals", "").await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["approvals"], serde_json::json!([]));
+    assert_eq!(list["counts"]["pending"], 0);
+    let (status, _) = call(&router, f.me + 1, "GET", "/v2/approvals", "").await;
+    assert_eq!(status, 200, "LISA lists its own");
+    let (status, _) = call(&router, f.me + 2, "GET", "/v2/approvals", "").await;
+    assert_eq!(status, 403, "tools never");
+    let decide = format!("/v2/approvals/{}/decide", andromeda_core::ApprovalId::new());
+    let body =
+        serde_json::json!({"decision":"deny","digest":"0".repeat(64),"surface":"cli"}).to_string();
+    let (status, refused) = call(&router, operator, "POST", &decide, &body).await;
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(refused["details"]["reason"], "agent_surface");
+    assert_eq!(refused["details"]["evidence"], "the peer's PID is unknown");
+    kernel.origin_check = |_, _| None;
+    let router = kernel.control_router();
+    let (status, _) = call(&router, operator, "POST", &decide, &body).await;
+    assert_eq!(status, 404);
+    kernel.stop("test").await;
+}

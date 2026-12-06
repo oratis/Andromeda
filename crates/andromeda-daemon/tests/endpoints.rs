@@ -643,6 +643,7 @@ fn buckets_refill_at_their_rate_and_cap_at_their_burst() {
         principal,
         uid: Some(uid),
         listener: ListenerKind::Control,
+        pid: None,
     };
     let tool = caller(Principal::Tool, TOOL);
     let t0 = Instant::now();

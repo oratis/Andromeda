@@ -284,7 +284,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `decided_by` | `{"principal":"operator","surface":"console","uid":1001,"listener":"control"}`；签名决定时另有 `"approver":"alice-phone","key_id":"…"`，`principal` 记信使主体 |
 | `note` | 决定人的备注，≤ 500 字符，原样回传给 harness |
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
-| `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`replaced`、`generation_changed`、`posture_changed` |
+| `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
@@ -476,6 +476,7 @@ T10 的 console 在客户端检查 `ANDROMEDA_SESSION` 与祖先进程；客户�
 拒绝返回 403 `forbidden`，`details` 为 `{"reason":"agent_surface","evidence":"controlling tty /dev/pts/3 owned by agent"}`，并在 `andromedad.log` 记一条警告。
 检查在连接接入时完成，进程不退出 PID 就不会被复用。这是纵深防御：根本保证仍是 agent 无法成为操作员（§6.2 第 1–3 行）。
 FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制终端查询，**待核实**（T15）。
+现状（T04-10 第二部分）：Linux 上四条都已实现（[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)），第 2 条认 `/proc/<pid>/cgroup` 里 `/andromeda` 或 `/andromeda/…` 的路径，第 4 条按 `tty_nr` 换算 `/dev/pts/N`（主设备号 136–143）；连接接入时的 PID 随请求带到处理函数（`Caller.pid`，不进限速的键）。其他平台一律拒绝（第 1 条的口径）。只对经控制 socket 而来的 `operator` 做；`host` 与宿主通道不做。
 
 #### 6.2.3 误触与确认码
 

@@ -3,6 +3,8 @@
 #[cfg(unix)]
 pub mod accounts;
 pub mod approvals;
+#[cfg(unix)]
+pub mod approvals_api;
 pub mod auth;
 pub mod boot;
 pub mod calls;
@@ -16,6 +18,7 @@ pub mod exec;
 pub mod kernel;
 #[cfg(unix)]
 pub mod listen;
+pub mod origin;
 #[cfg(unix)]
 pub mod peer;
 pub mod secrets;
