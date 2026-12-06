@@ -235,6 +235,11 @@ pub struct EnvReport {
     /// `None` when the mount table could not be read: unknown, which the
     /// posture decision treats as possibly personal, never as no mounts.
     pub mounts: Option<Vec<MountFinding>>,
+    /// Declared personal paths (normalized) that T06 cannot hide: missing,
+    /// not checkable or with a symlink on the way. The posture does not
+    /// claim `PersonalDataHidden` while there is one (T07 §4.3.5, §4.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_unhideable: Vec<PathBuf>,
     pub identity: IdentityFinding,
     /// Read failures and cross-check disagreements, for the operator.
     pub notes: Vec<String>,

@@ -111,6 +111,7 @@ pub struct EnvReport {
     pub harness_attestation: Option<IsolationAttestation>,   // T06 harness_attestation()
     pub egress_proxy_running: bool,
     pub mounts: Option<Vec<MountFinding>>,   // None = 挂载表读不到（不是“没有挂载”）
+    pub declared_unhideable: Vec<PathBuf>,   // T06 隐藏不了的声明路径（§4.3.5）；为空时不序列化
     pub identity: IdentityFinding,
     pub notes: Vec<String>,                  // 读取失败、交叉校验不一致等，面向操作员
 }
@@ -260,6 +261,7 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 - M6 是“证明不了就从严”：来历不明的宿主绑定按个人数据处理，操作员可以用 Ring 1 的 `not_personal` 放宽（§4.7）。
 - 局限：M3 只认 root 的写法，宿主 `/home` 是独立分区或 btrfs 子卷时认不出，落到 M6（中，仍是个人数据）。最可靠的方式始终是在部署配置里声明。
 - `personal_mounts` = 归类为 `Personal` 的挂载点，去掉 Ring 1 `not_personal` 覆盖的可豁免项，再并上部署配置声明的全部路径，按路径排序去重。可豁免的只有检测项 M2、M3、M3b、M5h、M6（`mounts::WAIVABLE_RULES`，是白名单）；M0、M1 与以后新增的规则（如 §4.11 macOS guest 的 `host_declared`）都不可豁免。声明的路径总是计入，不论它是不是挂载点、是否位于某个被豁免的挂载之内、挂载表是否读得到：声明 `/data/personal` 而挂载的是 `/data`（M6）时，即使 `not_personal = ["/data"]`，`personal_mounts` 仍含 `/data/personal`。没有任何挂载点等于或位于其下的声明路径各记一条 `notes`。
+- 声明的路径先规范化（`mounts::normalized_declared`，用 `andromeda_core::normalized_absolute`）：T04 接受 `/srv/photos/`、`/./srv`，而 T06 只接受规范写法（`check_path`），原样交给执行器会让每个隐藏个人数据的执行都得到 400。`collect` 再经 `HostFs` 逐级检查每个规范化后的路径（`mounts::declared_unhideable`）：路径必须存在，途中任何一级都不能是符号链接，查不了的一级按不存在处理。T06 的启动器以 `RESOLVE_NO_SYMLINKS` 打开每个隐藏路径，打不开就不算隐藏（T06 §4.11 的 `hidden_paths_resolve`），典型例子是 Fedora Silverblue 的 `/home -> var/home` 而声明了 `/home/alice/Photos`。不满足的路径记一条 `notes`，列入 `EnvReport.declared_unhideable`，§4.5 据此像 M0 一样去掉 `PersonalDataHidden`：T02 一开始就拒绝 L2，而不是执行器启动时因证明不符把它杀掉。路径本身仍计入 `personal_mounts`。
 - M0 是失败关闭：报告里的路径用 U+FFFD 替换了非法字节，与真实路径对不上，按这个路径既证明不了无害，也隐藏不了它。所以不论文件系统类型，一律按个人数据处理、不可用 `not_personal` 放宽，并让姿态拿不到 `PersonalDataHidden`（§4.5）。
 - 实现：[`linux/mounts.rs`](../../../crates/andromeda-env/src/linux/mounts.rs)。规则码与理由是该文件的常量，`RULES` 列出全部，`MountFinding.rule` 取其一；golden 里出现的每个 `rule` 都由测试核对在 `RULES` 之内。M1 与 `not_personal` 都按“挂载点等于或位于该路径之下”匹配；运行时绑定按前缀匹配（`/run/secrets/…` 下的单个文件也算，`/run/secretsX`、`/etc/hostsx` 不算）；M5 的 `ours` 包括 `ANDROMEDA_HOME` 与工作区的每个拼写，M5h 的 `workspace` 只含工作区的每个拼写（`MountContext`）。同一挂载点出现多次时逐条归类，只要有一条是 `Personal` 就算个人数据（从严）。M7 只报告，`reliability` 为 `null`。`/proc/self/mountinfo` 读不到、不是普通文件、超过 4 MiB（`mountinfo::MAX_BYTES`，§4.3.1）、有解析不了的行或一条挂载都没有时，`EnvReport.mounts` 为 `null` 并记一条 `notes`，绝不当作空表或部分表：空表等于断言“没有个人数据”，跳过的行里可能正是个人数据，而这些情况只说明“不知道”，§4.5 按可能有个人数据处理。挂载表按字节读取（`HostFs::read_bytes`），含非 UTF-8 字节的挂载点不会让整张表变成未知，也不会让采集失败：解析时挂载点保留原字节，归类为 M0；`MountFinding.mount_point` 把非法字节显示为 U+FFFD（`root` 等其余字段同样），报告因此总能序列化；每个这样的挂载点记一条 `notes`，写明它不是 UTF-8、按无法隐藏的个人数据处理。
 
@@ -284,10 +286,10 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
 pub struct PostureConfig {
     pub deploy: DeployPosture,     // personal_mounts: Vec<PathBuf>, force_personal: bool   （Ring 0，T04 §4.2）
     pub harness: HarnessPosture,   // force_personal: bool, not_personal: Vec<PathBuf>, assume_boundary: Option<MachineBoundary>（Ring 1）
-    pub profile: DeployProfile,    // cli | gui
+    pub profile: DeployProfile,    // cli | gui；预留，v0.2.0 的 determine 不读
 }
 pub struct PostureDecision { pub posture: Posture, pub explain: Explain }
-pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
+pub struct Explain { pub kind_reasons: Vec<String>, pub boundary_signals: Vec<Signal>, pub overrides_applied: Vec<String> }
 ```
 
 算法：
@@ -296,45 +298,56 @@ pub struct Explain { pub kind_reasons: Vec<DegradedReason>, pub boundary_signals
 boundary = report.boundary.detected
 if boundary == Unknown and cfg.harness.assume_boundary ∈ {Container, Vm}:
     boundary = assume_boundary；overrides_applied += "assume_boundary"
-personal = §4.3.5 得出的 personal_mounts
+personal = §4.3.5 的 personal_mounts：可豁免的检测项去掉 not_personal 覆盖的，
+           再并上 cfg.deploy.personal_mounts（总是计入；report.mounts 为 null 时就是这些声明）
 
 kind:
   cfg.deploy.force_personal or cfg.harness.force_personal   → Personal（kind_reasons: forced_personal）
   boundary ∉ {Container, Vm, Jail}                          → Personal（kind_reasons: no_provable_boundary）
   personal 非空                                             → Personal（kind_reasons: personal_mounts_present）
+  report.mounts 为 null（挂载表读不到）                     → Personal（kind_reasons: mounts_unknown）
   否则                                                      → Disposable
 
 s = report.sandbox
-principal_separation = Full  当且仅当  s 存在 且 s.uid_separation
-                                       且 identity 中三个 UID 两两不同且都非 0
+principal_separation = Full  当且仅当  s 存在 且 s.uid_separation 且 s.features 含 UidSeparation
+                                       且 identity 中三个 UID 都已知（非 null）、两两不同且都非 0
+                                       且平台不是单 UID 平台（Android）
                        否则 Degraded
 egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
                = None        其他
 sandbox_backend  = s 存在 ? s.backend : "none"
-sandbox_features = s 存在 ? s.features : {}
+sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null、含 M0 挂载，
+                   或 kind = Personal 而 personal 为空时，去掉 PersonalDataHidden
 cpu_limit_millis、memory_limit_bytes = report.resources 的对应值
 degraded = §4.6 的规则逐条求值，按码排序
 determined_at = now
 ```
 
-两点说明：
+实现：[`decide.rs`](../../../crates/andromeda-env/src/decide.rs)。`Explain.kind_reasons` 是码的列表（`forced_personal`、`no_provable_boundary`、`personal_mounts_present`、`mounts_unknown`），`boundary_signals` 是支持裁决结果的信号对象（`suggests` 与最终边界一致的那些），`overrides_applied` 列出实际起了作用的覆盖（`assume_boundary`、`not_personal`、`force_personal`；部署配置的 `force_personal` 不是覆盖，不列）。`PostureConfig.profile` 是预留字段：v0.2.0 的姿态规则对 `cli` 与 `gui` 相同，`determine` 不读它。`resources_below_minimum` 在限额已知且低于门槛时产生，限额未知（`null`，例如探测到 cgroup 却读不到其上限，§4.3.2）时也产生，`message` 的括号里写明哪一项未知：未知的限额可能是任何值，不能跳过这项检查；5.5 GiB 按 5.5 × 2³⁰ 字节计。`determine` 从不读 `report.kernel` 与 `report.os`：锁定测试（`tests/determine.rs` 的 `kernel_facts_never_change_the_posture`）对多组 `KernelFinding`（Landlock ABI 0–7、`seccomp_mode` 0–2、各开关取真假与 `null`）证明它们永远不改变 `Posture`，所以推测的 `landlock_abi` 不会得出 `Landlock`，`seccomp_mode = 0` 也不会得出或否定 `Seccomp`（§4.3.3）。
+
+五点说明：
 
 - `kind` 只能被调严。`not_personal` 与 `assume_boundary` 改变的是**输入**（哪些挂载算个人数据、边界是什么），不能直接把 `kind` 设成 `Disposable`；部署配置里声明的个人数据与 `force_personal` 不受它们影响。
 - 没有外层边界（裸机）或无法证明边界时一律 `Personal`。此时 T01 `isolation_satisfied` 的第 2 条也不成立，`Execute`（L2）会被拒绝，`doctor` 把它报为失败项（§4.10）。
+- 读不到的观测不按“安全”算。挂载表读不到（§4.3.5）时 `kind = Personal`，`personal_mounts` 只含部署配置声明的路径（检测项无从得知），`sandbox_features` 去掉 `PersonalDataHidden`：它的含义是“姿态列出的个人数据挂载都已隐藏”，挂载未知时无从证明，于是 `personal_data_unhidden` 成立、L2 不满足；`not_personal` 与 `assume_boundary` 都改变不了这一点。`personal` 姿态而 `personal_mounts` 为空时同理（强制为 `personal` 而没有声明，或证明不了边界）：个人数据在没列出的地方，没有任何东西已知被隐藏，所以去掉 `PersonalDataHidden`，`personal_data_unhidden` 成立。T06 §4.11 判定与预测 `PersonalDataHidden` 时用同一条规则。挂载点不是 UTF-8（M0，§4.3.5）时同理：它出现在 `personal_mounts` 里，但那是替换过字符的路径，隐藏不了真实挂载，所以 `sandbox_features` 同样去掉 `PersonalDataHidden`，任何覆盖都改变不了。T06 的启动器以 `RESOLVE_NO_SYMLINKS` 打开每个隐藏路径，不存在或途中有符号链接的不算隐藏成功（T06 §4.11 的 `hidden_paths_resolve`，#138），所以替换过字符的路径不会被自身“覆盖”。同样的道理，`EnvReport.declared_unhideable` 非空（声明的路径不存在、查不了或途中有符号链接，§4.3.5）时也去掉 `PersonalDataHidden`，任何覆盖都改变不了。任一 UID 未知时 `principal_separation = Degraded`。
+- 工作区里是家目录、一组家目录或宿主根目录（M5h，§4.3.5）且未被豁免时，它作为个人挂载使 `kind = Personal`，并附 `workspace_looks_like_home`（`message` 的括号里是挂载点）。`PersonalDataHidden` 不因此去掉：与 M3 的家目录绑定一样，覆盖整个工作区的授权让它在执行时不隐藏（T06 §4.11），工作区照常可用。
+- `Full` 同时要求 `uid_separation` 与特征 `UidSeparation`：`uid_separation` 取自助手自检之前的能力，而自检的 `uid` 等检查失败、`not_run` 或 `spawn` 时，T06 的预测只从特征集合里去掉 `UidSeparation`（T06 §4.11），握手里的 `uid_separation` 不变。没有确认过的事实不能得出更宽松的 `Full`。单 UID 平台（Android）一律 `Degraded` 并附 `single_uid_platform`；只有 UID 条件本身不满足时才附 `uid_separation_unavailable`。
 
 ### 4.6 `DegradedReason` 注册表
+
+实现：[`registry.rs`](../../../crates/andromeda-env/src/registry.rs) 的 `REGISTRY`，按码排序，逐项（码与级别）锁定测试在 [`tests/determine.rs`](../../../crates/andromeda-env/tests/determine.rs)。`message` 是英文的一句说明，带细节时以括号追加（如自检失败的检查名、Landlock 的 ABI）。
 
 码是稳定字符串，改名即破坏性变更；`message` 面向人、可本地化。新增码要改这张表与 `registry.rs` 的锁定测试。“级别”决定 `doctor` 的呈现（§4.10），不进 T01 的结构。
 
 | 码 | 级别 | 条件 | 影响 |
 |---|---|---|---|
 | `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
-| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false`，或三个 UID 不满足两两不同且非 0 | `principal_separation = degraded` |
+| `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
-| `personal_data_unhidden` | 安全 | `kind = personal`、`personal_mounts` 非空，且特征集合里没有 `PersonalDataHidden` | 个人数据对工具可见；T01 规则下 L2 不满足 |
+| `personal_data_unhidden` | 安全 | `kind = personal`，且特征集合里没有 `PersonalDataHidden`（挂载表读不到、有 M0 挂载或 `personal_mounts` 为空时 §4.5 已去掉它） | 个人数据对工具可见；T01 规则下 L2 不满足 |
 | `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
@@ -379,7 +392,7 @@ assume_boundary = ""       # "" | "container" | "vm"
 | 宿主通道推送共享目录变化 | T14 | `host_shares_changed` |
 | LISA 重启（`harness_attestation` 可能变化） | T04 | `harness_restarted` |
 
-流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。挂载点含非 UTF-8 字节时采集照常完成：报告与姿态里该路径的非法字节显示为 U+FFFD，它按 M0 归为个人数据（§4.3.5），姿态不含 `PersonalDataHidden`（§4.5），于是 `personal_data_unhidden` 成立、L2 不满足。替换过字符的路径只是给人看的标签，不能当作要隐藏的路径：T06 若照它设 `hidden_paths`，隐藏的是一个不存在的路径，真实挂载仍可见（待与 T06 对齐：不存在的隐藏路径不能算隐藏成功）。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
+流程：`collect` → `determine` → 计算并比较 `Posture::digest()`。挂载点含非 UTF-8 字节时采集照常完成：报告与姿态里该路径的非法字节显示为 U+FFFD，它按 M0 归为个人数据（§4.3.5），姿态不含 `PersonalDataHidden`（§4.5），于是 `personal_data_unhidden` 成立、L2 不满足。替换过字符的路径只是给人看的标签，不能当作要隐藏的路径：T06 照它设 `hidden_paths` 时打不开这个路径，按 `hidden_paths_resolve`（#138）不算隐藏成功，实际证明里也没有 `PersonalDataHidden`，与预测一致。摘要不变：只更新内存里的 `EnvReport`，不写审计（`startup` 例外，总是写）。摘要变化：
 
 1. 原子替换 `Arc<Posture>`，写 `posture.determined`；
 2. T03：既有信封的 `posture_digest` 不再等于当前值，T02 第 0 步对它们给出 `envelope_stale`；T03 在下次载入会话时按新姿态与新模板重签（`kind` 变化时模板也会变，授权可能变窄）；
@@ -458,8 +471,8 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.sandbox` | 有 `Landlock` 与 `Seccomp` | 只有 UID 分离、NNP、rlimit | `sandbox_backend = none` |
 | `posture.egress` | `enforced` | `cooperative` | `none` |
 | `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退） | — |
-| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于 | — |
-| `posture.personal_data` | 没有个人数据挂载，或已隐藏 | — | `personal_data_unhidden` |
+| `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
+| `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
@@ -533,6 +546,8 @@ pub struct ProbeContext<'a> {
     pub host: Option<&'a HostFacts>,                  // macOS guest：宿主通道给出的共享目录（T14）
     pub deploy: &'a DeployPosture,
     pub accounts: &'a ResolvedAccounts,               // T04 启动第 2 步的结果
+    pub ours: Vec<PathBuf>,                           // ANDROMEDA_HOME 与工作区的每个拼写（M5）
+    pub workspace: Vec<PathBuf>,                      // 工作区的每个拼写（M5h）
     pub now: DateTime<Utc>,
 }
 pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
@@ -547,12 +562,14 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 
 `determine` 对所有平台相同；平台差异只在 `collect`。
 
+实现（T07-7）：[`collect.rs`](../../../crates/andromeda-env/src/collect.rs)。`ProbeContext` 按实现收敛为：`fs`、`sys`、`sandbox`、`harness_attestation`、`egress_proxy_running`、`host_channel_vsock`（部署配置声明的边界信号）、`deploy`（M1 声明）、`identity`（T04 启动第 2 步解析出的三个 UID，即 `IdentityFinding`；报告里的 `kernel_uid` 只在 `SysQuery::euid()` 读到且等于它时保留，否则为 `null` 并记一条 `notes`）、`ours`（M5 的路径）、`workspace`（M5h 要看进去的工作区拼写，也都在 `ours` 里；`collect` 由它得出 agent 账户的家目录 `<工作区>/.home`（00 §2）的每种写法，作为 `MountContext.tool_home`，M5h 不看进去）、`arch`、`now`。`HostFacts` 随 T07-13（M3）加入。v0.2.0 只有 `LinuxProbe`，`probe_for_current_platform()` 在任何构建上都返回它，读不到的项按“未知”报告。`collect` 在助手报告的 Landlock ABI 与从文件推断的不同时记一条 `notes`，以助手为准。
+
 ### 4.12 失败路径、性能、安全与隐私
 
 | 情况 | 行为 |
 |---|---|
 | 某个文件读不到、格式不认识 | 对应字段为 `None`，`notes` 记一条；不 panic，不中止采集 |
-| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数 |
+| cgroup 文件读不了或给出非法值；cgroup 目录定位不到 | 该项限额为 `null`、来源 `unknown`，并记 `notes`（§4.3.2）；不回落到宿主的 `MemTotal` 或在线 CPU 数；§4.6 对未知的限额给出 `resources_below_minimum` |
 | 助手未连接 | `sandbox = None` → `no_privileged_helper`；其余照常判定 |
 | `determine` | 全函数，任何输入都有结果 |
 
@@ -634,10 +651,10 @@ memory_limit_bytes = 6442450944
 | `macos-guest-share` | `host_channel = vsock`、virtio、`/mnt/host/Projects` 为 virtiofs | vm | personal | full | enforced | — |
 | `macos-guest-share-no-landlock` | 同上，助手特征无 `landlock`、无 `personal_data_hidden` | vm | personal | full | enforced | `landlock_unavailable`、`personal_data_unhidden` |
 | `container-on-vm` | `.dockerenv` + `hypervisor` 标志 + DMI `KVM` | container | disposable | full | enforced | — |
-| `bare-metal-x86` | DMI 物理厂商、无 `hypervisor`、无容器信号 | none | personal | full | enforced | `no_machine_boundary` |
-| `unknown-arm64` | 无 DMI、无设备树提示、无容器信号 | unknown | personal | full | enforced | `boundary_unknown` |
+| `bare-metal-x86` | DMI 物理厂商、无 `hypervisor`、无容器信号 | none | personal | full | enforced | `no_machine_boundary`、`personal_data_unhidden` |
+| `unknown-arm64` | 无 DMI、无设备树提示、无容器信号 | unknown | personal | full | enforced | `boundary_unknown`、`personal_data_unhidden` |
 | `unknown-arm64-assumed` | 同上 + `assume_boundary = "vm"` | vm | disposable | full | enforced | — |
-| `forced-personal` | `docker-capable` + 部署配置 `force_kind = "personal"` | container | personal | full | enforced | — |
+| `forced-personal` | `docker-capable` + 部署配置 `force_kind = "personal"` | container | personal | full | enforced | `personal_data_unhidden` |
 | `cgroup-v1` | v1 层级，`memory.limit_in_bytes` 4 GiB；助手未委派（T06 只在 v2 上委派） | container | disposable | full | enforced | `cgroup_not_delegated`、`resources_below_minimum` |
 | `meminfo-only` | 无 cgroup 文件，`MemTotal` 64 GiB；助手未委派 | container | disposable | full | enforced | `cgroup_not_delegated`（`memory_source = meminfo`，有 `notes`） |
 | `harness-unsandboxed` | `docker-capable` + `harness_attestation_level = "none"` | container | disposable | full | enforced | `harness_unsandboxed` |
@@ -647,7 +664,7 @@ memory_limit_bytes = 6442450944
 | 类别 | 内容 |
 |---|---|
 | 单元 | 每个边界信号的正反例；cgroup `cpu.max` 与 `memory.max` 的解析（`max`、非法值、多级取小）；`/sys/devices/system/cpu/online` 区间解析；挂载归类 M0–M7 逐行；覆盖的方向判定 |
-| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载 |
+| 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载或路径（包括位于被豁免挂载之内的声明路径） |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
 | 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径（对 `HostFs` 的调用记录做检查） |

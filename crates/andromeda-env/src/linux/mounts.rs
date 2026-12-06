@@ -549,6 +549,48 @@ pub fn mounts(
     Some(findings)
 }
 
+/// The deployment's declared personal paths in the one spelling the
+/// executor accepts (T06 `check_path`): lexically normalized, without `.`
+/// and repeated or trailing `/`, sorted and deduplicated. T04 refuses
+/// relative paths and `..`; a path that still cannot be normalized is kept
+/// as given, and [`declared_unhideable`] reports it.
+#[must_use]
+pub fn normalized_declared(raw: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = raw
+        .iter()
+        .map(|p| andromeda_core::normalized_absolute(p).unwrap_or_else(|| p.clone()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Why T06 cannot hide the declared path `path` (normalized), `None` when
+/// it can. The launcher opens every hidden path with
+/// `RESOLVE_NO_SYMLINKS` and counts one it cannot open as not hidden (T06
+/// §4.11, `hidden_paths_resolve`), so the path must exist and no
+/// component on the way may be a symlink (Fedora Silverblue's `/home ->
+/// var/home`). A component that cannot be checked counts as missing.
+#[must_use]
+pub fn declared_unhideable(fs: &dyn HostFs, path: &Path) -> Option<&'static str> {
+    // Spellings, not `Path` values: `Path` equality ignores `.` and a
+    // trailing `/`.
+    let normalized = andromeda_core::normalized_absolute(path);
+    if normalized.as_ref().map(|p| p.as_os_str()) != Some(path.as_os_str()) {
+        return Some("is not a normalized absolute path");
+    }
+    let mut prefix = PathBuf::from("/");
+    for part in path.components().skip(1) {
+        prefix.push(part);
+        match fs.kind(&prefix) {
+            None => return Some("does not exist or cannot be checked"),
+            Some(FileKind::Symlink) => return Some("has a symlink on the way"),
+            Some(_) => {}
+        }
+    }
+    None
+}
+
 /// The posture's `personal_mounts`: every mount classified as personal,
 /// minus the waivable ones (see [`waivable`]) under a Ring 1
 /// `not_personal` entry, plus every declared path. Declared paths count
