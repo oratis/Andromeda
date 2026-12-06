@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod accounts;
+pub mod approvals;
 pub mod auth;
 pub mod boot;
 pub mod calls;
@@ -11,11 +12,14 @@ pub mod check;
 pub mod config;
 #[cfg(unix)]
 pub mod endpoints;
+pub mod exec;
 #[cfg(unix)]
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;
+pub mod secrets;
 pub mod startup;
+pub mod supervisor;
 mod wire;
 
 use std::net::SocketAddr;
@@ -27,12 +31,13 @@ use andromeda_runtime::{
     CreateTaskRequest, EvaluationRequest, GrantCapabilitiesRequest, RecordOutcomeRequest,
     ServiceError, StateTransitionRequest, StoreError, TaskService, TransitionGuardError,
 };
+use axum::Extension;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,22 +70,73 @@ struct AppState {
 /// unauthenticated request is rejected before the Host check, before body
 /// parsing, and before any store lock is taken.
 pub fn app(service: TaskService, authenticator: Authenticator) -> Router {
-    Router::new()
-        .route("/healthz", get(health))
-        .route("/v1/tasks", get(list_tasks).post(create_task))
-        .route("/v1/tasks/{task_id}", get(get_task))
-        .route("/v1/tasks/{task_id}/capabilities", post(grant_capabilities))
-        .route("/v1/tasks/{task_id}/outcomes", post(record_outcome))
-        .route("/v1/tasks/{task_id}/evaluate", post(evaluate_task))
-        .route("/v1/tasks/{task_id}/transition", post(transition_task))
+    let service = Arc::new(service);
+    let mut router = Router::new().route(
+        "/healthz",
+        get(health).with_state(AppState {
+            service: Arc::clone(&service),
+        }),
+    );
+    for (path, route) in task_routes(service) {
+        router = router.route(path, route);
+    }
+    router
         .layer(middleware::from_fn(require_loopback_host))
         .layer(middleware::from_fn_with_state(
             Arc::new(authenticator),
             require_token,
         ))
-        .with_state(AppState {
-            service: Arc::new(service),
-        })
+}
+
+/// The six `/v1/tasks…` routes over `service`, with neither authentication
+/// nor a Host check: [`app`] (the v0.1 TCP listener) adds the bearer token
+/// and the Host check; `andromedad`'s control socket mounts them on its
+/// endpoint table, which identifies the caller first (T04-5, T04 §4.5).
+/// There a request's `actor` becomes `"<principal>/<actor>"` (T03 §4.6), so
+/// the stored history names who really asked; the wire shape is unchanged.
+pub fn task_routes(service: Arc<TaskService>) -> Vec<(&'static str, MethodRouter)> {
+    let state = AppState { service };
+    vec![
+        (
+            "/v1/tasks",
+            get(list_tasks).post(create_task).with_state(state.clone()),
+        ),
+        (
+            "/v1/tasks/{task_id}",
+            get(get_task).with_state(state.clone()),
+        ),
+        (
+            "/v1/tasks/{task_id}/capabilities",
+            post(grant_capabilities).with_state(state.clone()),
+        ),
+        (
+            "/v1/tasks/{task_id}/outcomes",
+            post(record_outcome).with_state(state.clone()),
+        ),
+        (
+            "/v1/tasks/{task_id}/evaluate",
+            post(evaluate_task).with_state(state.clone()),
+        ),
+        (
+            "/v1/tasks/{task_id}/transition",
+            post(transition_task).with_state(state),
+        ),
+    ]
+}
+
+/// `"<principal>/<actor>"` behind the v2 endpoint table, the actor as sent
+/// on the v0.1 listener (which has no caller identity).
+fn attributed(caller: Option<&listen::Caller>, actor: String) -> String {
+    match caller {
+        Some(c) => {
+            let principal = serde_json::to_value(c.principal)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{principal}/{actor}")
+        }
+        None => actor,
+    }
 }
 
 /// Rejects any request that does not carry the local API token.
@@ -265,8 +321,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 async fn create_task(
     State(state): State<AppState>,
-    Json(request): Json<CreateTaskRequest>,
+    caller: Option<Extension<listen::Caller>>,
+    Json(mut request): Json<CreateTaskRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    request.actor = attributed(caller.as_deref(), request.actor);
     let record = run_blocking(&state, move |service| service.create(request)).await?;
     Ok((
         StatusCode::CREATED,
@@ -312,9 +370,11 @@ async fn get_task(
 
 async fn grant_capabilities(
     State(state): State<AppState>,
+    caller: Option<Extension<listen::Caller>>,
     Path(task_id): Path<String>,
-    Json(request): Json<GrantCapabilitiesRequest>,
+    Json(mut request): Json<GrantCapabilitiesRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    request.actor = attributed(caller.as_deref(), request.actor);
     let task_id = parse_task_id(&task_id)?;
     let record = run_blocking(&state, move |service| {
         service.grant_capabilities(task_id, request)
@@ -325,9 +385,11 @@ async fn grant_capabilities(
 
 async fn record_outcome(
     State(state): State<AppState>,
+    caller: Option<Extension<listen::Caller>>,
     Path(task_id): Path<String>,
-    Json(request): Json<RecordOutcomeRequest>,
+    Json(mut request): Json<RecordOutcomeRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    request.actor = attributed(caller.as_deref(), request.actor);
     let task_id = parse_task_id(&task_id)?;
     let record = run_blocking(&state, move |service| {
         service.record_outcome(task_id, request)
@@ -350,9 +412,11 @@ async fn evaluate_task(
 
 async fn transition_task(
     State(state): State<AppState>,
+    caller: Option<Extension<listen::Caller>>,
     Path(task_id): Path<String>,
-    Json(request): Json<StateTransitionRequest>,
+    Json(mut request): Json<StateTransitionRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    request.actor = attributed(caller.as_deref(), request.actor);
     let task_id = parse_task_id(&task_id)?;
     let record = run_blocking(&state, move |service| service.transition(task_id, request)).await?;
     Ok(Json(serde_json::to_value(TaskView::from(&record))?))

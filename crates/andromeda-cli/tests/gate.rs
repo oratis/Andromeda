@@ -58,6 +58,9 @@ struct Script {
     session: Value,
     /// Answer of `POST /v2/sessions`.
     session_status: StatusCode,
+    /// Session ids for successive `POST /v2/sessions` (T03-8 successors);
+    /// once empty, `created` answers.
+    successors: Arc<Mutex<Vec<&'static str>>>,
     created: Value,
 }
 
@@ -103,7 +106,14 @@ fn serve(script: Script) -> Server {
                 post(
                     |State(script): State<Script>, body: axum::Json<Value>| async move {
                         record(&script, "POST /v2/sessions".into(), body.0);
-                        v2(script.session_status, script.created.clone())
+                        let next = {
+                            let mut successors = script.successors.lock().unwrap();
+                            (!successors.is_empty()).then(|| successors.remove(0))
+                        };
+                        match next {
+                            Some(id) => v2(script.session_status, json!({"session": {"id": id}})),
+                            None => v2(script.session_status, script.created.clone()),
+                        }
                     },
                 ),
             )
@@ -246,6 +256,7 @@ fn script(decisions: Vec<Value>) -> Script {
         health: json!({"status": "ok", "stopped": {"active": false}}),
         session: json!({"session": {"budget": {"requests": 100}, "usage": usage(1)}}),
         session_status: StatusCode::CREATED,
+        successors: Arc::default(),
         created: json!({"session": {"id": SESSION}}),
     }
 }
@@ -1274,4 +1285,235 @@ fn an_exec_fetch_through_stdin_or_env_taints_the_session() {
             .unwrap_or_else(|| panic!("{input}: no taint"));
         assert_eq!(taint.1["sources"][0]["kind"], "web", "{input}");
     }
+}
+
+const SUCCESSOR: &str = "5be1c0de-0000-4000-8000-000000000001";
+const THIRD: &str = "5be1c0de-0000-4000-8000-000000000002";
+
+/// The kernel's answer for a session whose envelope expired: an unrated
+/// denial (T01 §4.9).
+fn expired() -> Value {
+    json!({"effect": "deny", "risk": null, "reasons": [{"code": "envelope_expired", "message": "the session's envelope expired"}], "approval": null, "constraints": null, "audit_seq": 5})
+}
+
+/// A Web conversation mapped through `client_ref`, with Warden's record of
+/// it as tainted.
+fn mapped_web(home: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("TOOL_NAME", "bash".into()),
+        ("TOOL_INPUT", "{\"command\":\"cargo test\"}".into()),
+        ("SESSION_ID", "1764774000-a1b2c3".into()),
+        ("ANDROMEDA_LISA_SURFACE", "web".into()),
+        ("ANDROMEDA_TEST_LISA_HOME", home.to_str().unwrap().into()),
+    ]
+}
+
+fn requests(server: &Server, suffix: &str) -> Vec<(String, Value)> {
+    server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.ends_with(suffix))
+        .cloned()
+        .collect()
+}
+
+/// T03-8: a session mapped from LISA's `SESSION_ID` that expired is resolved
+/// again (same `client_ref`); the call is authorized as a new call in the
+/// successor, which gets Warden's taint too.
+#[test]
+fn an_expired_mapped_session_is_renewed_once() {
+    let home = warden_home(Some(&["1764774000-a1b2c3"]));
+    let mut renewing = script(vec![expired(), allow()]);
+    renewing.successors = Arc::new(Mutex::new(vec![SESSION, SUCCESSOR]));
+    let server = serve(renewing);
+    let env = mapped_web(home.path());
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let opened = requests(&server, "POST /v2/sessions");
+    assert_eq!(opened.len(), 2);
+    assert_eq!(
+        opened[0].1, opened[1].1,
+        "the same client_ref, the same origin"
+    );
+    let authorized = requests(&server, "/authorize");
+    assert_eq!(
+        authorized
+            .iter()
+            .map(|(line, _)| line.clone())
+            .collect::<Vec<_>>(),
+        [
+            format!("POST /v2/sessions/{SESSION}/authorize"),
+            format!("POST /v2/sessions/{SUCCESSOR}/authorize")
+        ]
+    );
+    assert_ne!(
+        authorized[0].1["call"], authorized[1].1["call"],
+        "a new call"
+    );
+    assert_eq!(
+        authorized[0].1["input_digest"],
+        authorized[1].1["input_digest"]
+    );
+    let tainted: Vec<String> = requests(&server, "/taint")
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(
+        tainted,
+        [
+            format!("POST /v2/sessions/{SESSION}/taint"),
+            format!("POST /v2/sessions/{SUCCESSOR}/taint")
+        ]
+    );
+}
+
+/// Adversarial (T03-8): the same session coming back is no successor; the
+/// call fails closed, and is not sent to that session again.
+#[test]
+fn an_unrenewed_session_fails_closed() {
+    let home = warden_home(None);
+    let mut stuck = script(vec![expired()]);
+    stuck.successors = Arc::new(Mutex::new(vec![SESSION, SESSION]));
+    let server = serve(stuck);
+    let env = mapped_web(home.path());
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).starts_with(
+            "[andromeda] DENIED (envelope_expired) — this conversation's Andromeda session \
+             expired and was not renewed. Not executed. Try again in a minute"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(requests(&server, "/authorize").len(), 1);
+    assert_eq!(requests(&server, "POST /v2/sessions").len(), 2);
+}
+
+/// Adversarial (T03-8): at most one renewal per call; a successor that is
+/// expired too is not renewed again.
+#[test]
+fn a_session_is_renewed_at_most_once() {
+    let home = warden_home(None);
+    let mut twice = script(vec![expired(), expired(), allow()]);
+    twice.successors = Arc::new(Mutex::new(vec![SESSION, SUCCESSOR, THIRD]));
+    let server = serve(twice);
+    let env = mapped_web(home.path());
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("was not renewed"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(requests(&server, "POST /v2/sessions").len(), 2);
+    assert_eq!(requests(&server, "/authorize").len(), 2);
+}
+
+/// Adversarial (T03-8): a session named by `ANDROMEDA_SESSION` or `--session`
+/// is never swapped for another; its expiry is the answer.
+#[test]
+fn a_named_session_is_never_renewed() {
+    for args in [vec!["pre"], vec!["pre", "--session", SESSION]] {
+        let server = serve(script(vec![expired(), allow()]));
+        let env: Vec<(&str, &str)> = if args.len() == 1 {
+            BASH.to_vec()
+        } else {
+            BASH[..2].to_vec()
+        };
+        let output = run(&server.path, &args, &env);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&output).starts_with(
+                "[andromeda] DENIED (envelope_expired) — the session's envelope expired."
+            ),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!saw(&server, "POST /v2/sessions"));
+        assert_eq!(requests(&server, "/authorize").len(), 1);
+    }
+}
+
+/// An unrated denial with `code` (T01 §4.9: `stopped`, `session_closed`
+/// and the like are decided before rating).
+fn unrated(code: &str) -> Value {
+    json!({"effect": "deny", "risk": null, "reasons": [{"code": code, "message": "refused"}], "approval": null, "constraints": null, "audit_seq": 5})
+}
+
+/// Adversarial (T03-8, #239 review): only the session's own expiry renews
+/// it. Any other refusal (emergency stop, a deny rule, a tainted session)
+/// is the answer: no second `POST /v2/sessions`, no second authorization,
+/// so a renewal can never get a refused call past its refusal.
+#[test]
+fn other_refusals_never_renew() {
+    for (decision, code) in [
+        (unrated("stopped"), "stopped"),
+        (deny("deny_rule", "writes to protected path"), "deny_rule"),
+        (
+            deny("tainted_session", "the session is tainted"),
+            "tainted_session",
+        ),
+    ] {
+        let home = warden_home(None);
+        let mut refusing = script(vec![decision, allow()]);
+        refusing.successors = Arc::new(Mutex::new(vec![SESSION, SUCCESSOR]));
+        let server = serve(refusing);
+        let env = mapped_web(home.path());
+        let env: Vec<(&str, &str)> = env
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        let output = run(&server.path, &["pre"], &env);
+        assert_eq!(output.status.code(), Some(2), "{code}");
+        assert!(
+            stderr(&output).starts_with(&format!("[andromeda] DENIED ({code})")),
+            "{code}: {}",
+            stderr(&output)
+        );
+        assert_eq!(requests(&server, "POST /v2/sessions").len(), 1, "{code}");
+        assert_eq!(requests(&server, "/authorize").len(), 1, "{code}");
+    }
+}
+
+/// T03-8: a session maintain already closed (`session_closed` alone) is
+/// renewed like an expired one.
+#[test]
+fn a_closed_session_is_renewed_too() {
+    let home = warden_home(None);
+    let mut closed = script(vec![unrated("session_closed"), allow()]);
+    closed.successors = Arc::new(Mutex::new(vec![SESSION, SUCCESSOR]));
+    let server = serve(closed);
+    let env = mapped_web(home.path());
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let output = run(&server.path, &["pre"], &env);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(requests(&server, "POST /v2/sessions").len(), 2);
+    assert_eq!(
+        requests(&server, "/authorize")
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect::<Vec<_>>(),
+        [
+            format!("POST /v2/sessions/{SESSION}/authorize"),
+            format!("POST /v2/sessions/{SUCCESSOR}/authorize")
+        ]
+    );
 }

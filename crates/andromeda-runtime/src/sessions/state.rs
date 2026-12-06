@@ -138,6 +138,9 @@ pub struct SessionState {
     /// Filled from the index of the other sessions, not from this log.
     pub children: BTreeSet<SessionId>,
     pub client_ref: Option<String>,
+    /// The closed Web session this one continues (T03 §4.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<SessionId>,
     pub rules_digest: String,
     pub closed: Option<ClosedInfo>,
     pub envelope: Envelope,
@@ -149,6 +152,32 @@ pub struct SessionState {
     pub confirmed: BTreeSet<CapabilityId>,
     pub recent: RecentCalls,
     pub calls_total: u64,
+}
+
+/// `taint` with its `dropped` count set: `TaintState` only counts drops
+/// as sources overflow, so a count carried over is set through its stored
+/// form (`{sources, dropped}`), which checks the sources again.
+///
+/// # Errors
+/// Sources that the stored form refuses.
+pub fn with_dropped(taint: &TaintState, dropped: u64) -> Result<TaintState, String> {
+    serde_json::from_value(serde_json::json!({"sources": taint.sources(), "dropped": dropped}))
+        .map_err(|e| e.to_string())
+}
+
+/// Everything `from` holds added to `into`: its sources (overflow counts
+/// as dropped) and at least its `dropped` count. Taint only grows.
+///
+/// # Errors
+/// A source that `TaintState::record` refuses.
+pub fn merge_taint(into: &mut TaintState, from: &TaintState) -> Result<(), String> {
+    for source in from.sources() {
+        into.record(source.clone()).map_err(|e| e.to_string())?;
+    }
+    if from.dropped() > into.dropped() {
+        *into = with_dropped(into, from.dropped())?;
+    }
+    Ok(())
 }
 
 impl SessionState {
@@ -175,6 +204,12 @@ impl SessionState {
         for source in &rec.inherited_taint {
             taint.record(source.clone()).map_err(|e| e.to_string())?;
         }
+        if rec.inherited_dropped > 0 {
+            taint = with_dropped(
+                &taint,
+                taint.dropped().saturating_add(rec.inherited_dropped),
+            )?;
+        }
         Ok(Self {
             id: rec.session,
             seq: 1,
@@ -186,6 +221,7 @@ impl SessionState {
             parent: rec.parent,
             children: BTreeSet::new(),
             client_ref: rec.client_ref.clone(),
+            predecessor: rec.predecessor,
             rules_digest: rec.rules_digest.clone(),
             closed: None,
             envelope: rec.envelope.clone(),
