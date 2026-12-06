@@ -218,6 +218,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         cgroup,
         hidden_ok,
         caps: Vec::new(),
+        mount_ns: None,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -406,8 +407,16 @@ fn exec(request: &SpawnRequest, program: &Path) -> Failure {
     }
 }
 
+/// No descriptor beyond standard input, output and error was inherited.
+///
+/// The listing's own descriptor is recognized by the pid `/proc/self`
+/// resolves to, not by `getpid`: in the apt namespace's pid 1 the `/proc`
+/// is still the parent namespace's until it mounts its own, so `getpid` (1)
+/// never matched and the check could only fail (#262 review).
 pub(super) fn check_inherited_fds() -> Result<(), Failure> {
-    let own = format!("/proc/{}/fd", std::process::id());
+    let pid = std::fs::read_link("/proc/self")
+        .map_err(|err| Failure::io("inherited_fds", "/proc/self", &err))?;
+    let own = Path::new("/proc").join(pid).join("fd");
     let entries = std::fs::read_dir("/proc/self/fd")
         .map_err(|err| Failure::io("inherited_fds", "/proc/self/fd", &err))?;
     let mut extra = Vec::new();
@@ -425,7 +434,7 @@ pub(super) fn check_inherited_fds() -> Result<(), Failure> {
         }
         // The directory being listed is itself an open descriptor.
         match std::fs::read_link(entry.path()) {
-            Ok(target) if target == Path::new(&own) => {}
+            Ok(target) if target == own => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             _ => extra.push(fd),
         }

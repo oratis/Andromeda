@@ -430,7 +430,7 @@ fn cfg(privileged: bool, socket: PathBuf) -> Pid1Config {
 
 async fn run_until(
     cfg: &Pid1Config,
-    starter: &Sh,
+    starter: &Arc<impl Starter>,
     stop_when: impl Fn(&[Event]) -> bool + Send + 'static,
 ) -> (u8, Vec<Event>) {
     let events = Arc::new(Mutex::new(Vec::<Event>::new()));
@@ -448,7 +448,7 @@ async fn run_until(
     let mut log = move |e: Event| sink.lock().unwrap().push(e);
     let code = tokio::time::timeout(
         Duration::from_secs(20),
-        pid1::run(cfg, starter, stop, &mut log),
+        pid1::run(cfg, &**starter, stop, &mut log),
     )
     .await
     .expect("init stops")
@@ -586,38 +586,69 @@ async fn the_helper_comes_first_and_both_restart_together() {
     assert_eq!(*s.starts.lock().unwrap(), (2, 2));
 }
 
-/// A program that cannot be started is not retried: init holds.
+/// A start of `andromedad` that fails (#278 review: a launch that timed
+/// out under load) is retried with backoff like a failed run; one that
+/// never succeeds is held after five in a row, and the container stays up.
 #[tokio::test]
-async fn a_daemon_that_cannot_start_holds() {
-    struct Never;
-    impl Starter for Never {
+async fn a_failed_start_is_retried_then_held() {
+    struct Flaky {
+        fails: u32,
+        calls: Mutex<u32>,
+    }
+    impl Starter for Flaky {
         fn helper(&self) -> std::io::Result<u32> {
             Err(std::io::Error::other("no helper"))
         }
         fn daemon(&self) -> std::io::Result<u32> {
-            Err(std::io::Error::other("needs T06-15"))
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls <= self.fails {
+                return Err(std::io::Error::other(format!("launch {calls} timed out")));
+            }
+            Ok(std::process::Command::new("sleep").arg("30").spawn()?.id())
         }
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let c = cfg(false, tmp.path().join("s"));
-    let mut events = Vec::new();
-    let mut log = |e: Event| events.push(e);
-    let code = pid1::run(
-        &c,
-        &Never,
-        async { rustix::process::Signal::TERM },
-        &mut log,
-    )
-    .await
-    .unwrap();
-    // `andromedad` never ran: init ends as the signal ended it.
-    assert_eq!(code, 128 + 15);
-    assert!(
+    let failed = |events: &[Event]| {
         events
             .iter()
-            .any(|e| matches!(e, Event::Holding(r) if r.contains("T06-15"))),
+            .filter(|e| matches!(e, Event::StartFailed("andromedad", _)))
+            .count()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cfg(false, tmp.path().join("s"));
+
+    // Two failed launches, then one that starts: andromedad runs.
+    let s = Arc::new(Flaky {
+        fails: 2,
+        calls: Mutex::new(0),
+    });
+    let (code, events) = run_until(&c, &s, |e| {
+        e.iter()
+            .any(|e| matches!(e, Event::Started("andromedad", _)))
+    })
+    .await;
+    assert_eq!(failed(&events), 2, "{events:?}");
+    assert!(!holding(&events), "{events:?}");
+    assert_eq!(*s.calls.lock().unwrap(), 3);
+    // It ran and the forwarded TERM ended it.
+    assert_eq!(code, 128 + 15, "{events:?}");
+
+    // Never: held after the fifth failure, not before, and not retried.
+    let s = Arc::new(Flaky {
+        fails: u32::MAX,
+        calls: Mutex::new(0),
+    });
+    let (code, events) = run_until(&c, &s, holding).await;
+    assert_eq!(failed(&events), 5, "{events:?}");
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::Holding(r) if r.contains("5 times") && r.contains("status 125"))
+        ),
         "{events:?}"
     );
+    assert_eq!(*s.calls.lock().unwrap(), 5);
+    // `andromedad` never ran: init ends as the signal ended it.
+    assert_eq!(code, 128 + 15);
 }
 
 // --- Review (#214) -------------------------------------------------------
@@ -970,6 +1001,7 @@ fn the_privileged_starter_never_spawns_the_daemon() {
         andromedad: program,
         config: tmp.path().join("andromedad.toml"),
         privileged: true,
+        launch: None,
     };
     assert!(Starter::daemon(&starter).is_err());
     std::thread::sleep(Duration::from_millis(200));
@@ -1236,4 +1268,249 @@ fn init_clears_the_inheritable_and_ambient_capabilities() {
         .unwrap();
     let child = String::from_utf8(out.stdout).unwrap();
     assert_eq!((set(&child, "CapInh"), set(&child, "CapAmb")), (0, 0));
+}
+
+// --- Step 5 through the launcher (T06-15) ------------------------------
+
+fn kernel_db(dir: &Path) -> FileAccountDb {
+    let passwd = dir.join("passwd");
+    let group = dir.join("group");
+    std::fs::write(
+        &passwd,
+        "root:x:0:0::/root:/bin/sh\nandromeda:x:950:950::/nonexistent:/usr/sbin/nologin\n\
+         lisa:x:951:951::/:/bin/false\nagent:x:1000:1000::/:/bin/bash\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &group,
+        "root:x:0:\nandromeda:x:950:\nlisa:x:951:andromeda\nandromeda-operators:x:952:\n\
+         andromeda-ws:x:953:lisa,agent,andromeda\nagent:x:1000:\n",
+    )
+    .unwrap();
+    FileAccountDb { passwd, group }
+}
+
+/// T04 §4.11 step 5: the kernel account as the launcher sets it, with the
+/// supplementary groups the group file lists it in (00 §2.2: `lisa`,
+/// `andromeda-ws`); root or a missing account is refused. The spec is
+/// T06-15's `kernel-daemon` one and passes the launcher's own checks.
+#[test]
+fn the_daemon_starts_as_the_kernel_account_through_the_launcher_spec() {
+    use andromeda_daemon::init::launch::{self, Launch};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = kernel_db(tmp.path());
+    let account = launch::kernel_account(&db, "andromeda").unwrap();
+    assert_eq!(
+        (account.uid, account.gid, account.groups.clone()),
+        (950, 950, vec![951, 953])
+    );
+    assert!(launch::kernel_account(&db, "root").is_err());
+    assert!(launch::kernel_account(&db, "nobody").is_err());
+    let l = Launch {
+        sandbox: "/usr/lib/andromeda/andromeda-sandbox".into(),
+        dir: tmp.path().into(),
+        program: "/usr/lib/andromeda/andromedad".into(),
+        args: vec!["--config".into(), "/etc/andromeda/andromedad.toml".into()],
+        env: std::iter::once(("PATH".to_owned(), "/usr/bin:/bin".to_owned())).collect(),
+        account,
+        timeout: launch::LAUNCH_TIMEOUT,
+    };
+    let id = andromeda_executor::proto::SpawnId::new();
+    let spec = l.spec(id).unwrap();
+    spec.validate(&id).unwrap();
+    let json = serde_json::to_value(&spec).unwrap();
+    // #278 review NOTE: an argument that is not UTF-8 is refused, never
+    // passed on as a lossy copy naming another file.
+    let mut odd = l.clone();
+    odd.args.push(std::os::unix::ffi::OsStringExt::from_vec(
+        b"/etc/\xffx.toml".to_vec(),
+    ));
+    assert!(odd.spec(id).is_err());
+    assert_eq!(json["request"]["account"], "kernel");
+    assert_eq!(json["request"]["profile"], "kernel-daemon");
+    assert_eq!(json["request"]["args"][0], "--config");
+    assert_eq!(json["resolved"]["uid"], 950);
+    assert_eq!(json["resolved"]["groups"], serde_json::json!([951, 953]));
+    assert_eq!(json["resolved"]["oom_score_adj"], -800);
+}
+
+/// The launcher protocol with a stand-in launcher (Linux: a FIFO): `applied`
+/// for this start of `andromedad` as the kernel account, then EOF, is a
+/// running daemon and the launcher's PID; `failed`, an early exit, another
+/// identity, program or limit, or no report by the deadline is not, and
+/// the launcher is killed. The status FIFO is removed either way, and the
+/// spec (it carries the environment) whenever the launcher did not take
+/// it. The launcher gets a cleared environment and none of init's own
+/// descriptors: only 0, 1, 2 and what this process itself inherited
+/// without close-on-exec (#278 review and CI).
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)] // one case after another
+fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
+    use andromeda_daemon::init::launch::{self, Launch};
+    /// A change to the `applied` line the stand-in reports.
+    type Edit = fn(&mut serde_json::Value);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("run");
+    std::fs::create_dir(&dir).unwrap();
+    let account = launch::kernel_account(&kernel_db(tmp.path()), "andromeda").unwrap();
+    // `__ID__` is the spawn id the launcher was given (`run --spawn <id>`).
+    let applied = |edit: Edit| {
+        let mut line = serde_json::json!({"stage":"applied","spawn_id":"00000000-0000-4000-8000-000000000000",
+            "launch_digest":"x","program_resolved":"/usr/lib/andromeda/andromedad","uid":950,"gid":950,
+            "groups":[951,953],"no_new_privs":true,
+            "rlimits":{"core":0,"nofile":launch::nofile_limit(),"cpu":null,"nproc":null,"as":null},
+            "landlock":{"status":"not_enforced","abi":null,"rules":0,"net":false,"scopes":[],"skipped":[]},
+            "seccomp":null,"cgroup":false,"hidden_ok":true});
+        edit(&mut line);
+        line.to_string()
+            .replace("00000000-0000-4000-8000-000000000000", "__ID__")
+    };
+    let n = std::cell::Cell::new(0);
+    let script = |body: &str| {
+        n.set(n.get() + 1);
+        let path = tmp.path().join(format!("launcher-{}", n.get()));
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nid=\"$3\"\ncp \"{d}/$id.spec.json\" \"{d}/seen.json\"\n{body}\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let write_line = |line: &str| {
+        format!(
+            "sed \"s/__ID__/$id/\" > \"{}/$id.status\" <<'EOF'\n{line}\nEOF",
+            dir.display()
+        )
+    };
+    let launch_with = |launcher: PathBuf, timeout: Duration| Launch {
+        sandbox: launcher,
+        dir: dir.clone(),
+        program: "/usr/lib/andromeda/andromedad".into(),
+        args: vec![],
+        env: std::collections::BTreeMap::new(),
+        account: account.clone(),
+        timeout,
+    };
+    // What init leaves in the helper's private directory: never a FIFO,
+    // a spec or a temporary spec.
+    let leftovers = || {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                [".status", ".spec.json", ".json.tmp"]
+                    .iter()
+                    .any(|s| n.ends_with(s))
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    // Applied as the kernel account, then exec: running, its PID. The
+    // stand-in records the environment it was started with and the
+    // descriptors it holds: `ls` exec'd in a subshell, so no descriptor sh
+    // keeps for itself (the script, a saved stdout) shows up, only ls's own
+    // directory under /proc.
+    let ok = script(&format!(
+        "tr '\\0' '\\n' < /proc/$$/environ > \"{d}/env.txt\"\n\
+         (exec ls -l /proc/self/fd > \"{d}/fds.txt\")\n\
+         {}\nrm -f \"{d}/$id.spec.json\"\nexec sleep 30",
+        write_line(&applied(|_| {})),
+        d = dir.display()
+    ));
+    // What this process holds without close-on-exec, it hands to every
+    // child: CI runners leave such pipes open. Under Docker, PID 1 starts
+    // with 0, 1 and 2 only. What init must not add is its own: the FIFO, the
+    // spec, anything it opened (#278 CI).
+    let before: std::collections::BTreeMap<String, String> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let target = std::fs::read_link(e.path()).ok()?;
+            Some((
+                e.file_name().to_string_lossy().into_owned(),
+                target.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    let pid = launch_with(ok.clone(), Duration::from_secs(10))
+        .run()
+        .unwrap();
+    let seen: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("seen.json")).unwrap()).unwrap();
+    assert_eq!(seen["request"]["account"], "kernel");
+    assert_eq!(std::fs::read_to_string(dir.join("env.txt")).unwrap(), "");
+    let fds = std::fs::read_to_string(dir.join("fds.txt")).unwrap();
+    let held: Vec<(&str, &str)> = fds
+        .lines()
+        .filter_map(|l| l.split_once(" -> "))
+        .filter(|(_, target)| !target.starts_with("/proc/") && Path::new(target) != ok)
+        .filter_map(|(fd, target)| Some((fd.split_whitespace().last()?, target)))
+        .collect();
+    let ours: Vec<_> = held
+        .iter()
+        .filter(|(fd, target)| {
+            !["0", "1", "2"].contains(fd) && before.get(*fd).map(String::as_str) != Some(*target)
+        })
+        .collect();
+    assert_eq!(ours, Vec::<&(&str, &str)>::new(), "{fds}");
+    for fd in ["0", "1", "2"] {
+        assert!(held.iter().any(|(f, _)| *f == fd), "no fd {fd}: {fds}");
+    }
+    assert_eq!(leftovers(), Vec::<String>::new());
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+        rustix::process::Signal::KILL,
+    );
+
+    // Another identity, program or limits: refused, the daemon killed, and
+    // the spec it left behind removed.
+    let others: [(&str, Edit); 5] = [
+        ("root", |a| a["uid"] = serde_json::json!(0)),
+        ("groups", |a| a["groups"] = serde_json::json!([0, 951, 953])),
+        ("program", |a| a["program_resolved"] = "/bin/sh".into()),
+        ("core", |a| a["rlimits"]["core"] = serde_json::json!(1)),
+        ("nofile", |a| {
+            a["rlimits"]["nofile"] = serde_json::json!(1024);
+        }),
+    ];
+    for (what, edit) in others {
+        let other = script(&format!("{}\nexec sleep 30", write_line(&applied(edit))));
+        let err = launch_with(other, Duration::from_secs(10))
+            .run()
+            .unwrap_err();
+        assert!(err.to_string().contains("something else"), "{what}: {err}");
+        assert_eq!(leftovers(), Vec::<String>::new(), "{what}");
+    }
+    // A failure line, then exit 125.
+    let failed = script(&format!(
+        "{}\nexit 125",
+        write_line(r#"{"stage":"failed","step":"uid","errno":1,"message":"setresuid refused"}"#)
+    ));
+    let err = launch_with(failed, Duration::from_secs(10))
+        .run()
+        .unwrap_err();
+    assert!(err.to_string().contains("setresuid refused"), "{err}");
+    assert_eq!(leftovers(), Vec::<String>::new());
+    // Gone without a word.
+    let silent = script("exit 3");
+    assert!(launch_with(silent, Duration::from_secs(10)).run().is_err());
+    assert_eq!(leftovers(), Vec::<String>::new());
+    // No report by the deadline: killed.
+    let at = std::time::Instant::now();
+    let stuck = script("sleep 30");
+    assert!(
+        launch_with(stuck, Duration::from_millis(500))
+            .run()
+            .is_err()
+    );
+    assert!(at.elapsed() < Duration::from_secs(10));
+    assert_eq!(leftovers(), Vec::<String>::new());
 }
