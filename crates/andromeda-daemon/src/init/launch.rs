@@ -39,6 +39,15 @@ pub const OOM_SCORE_ADJ: i32 = -800;
 /// How long the launcher gets to report.
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The `RLIMIT_NOFILE` the launcher applies: [`NOFILE`], lowered to our
+/// own hard limit, which it inherits and can only lower further.
+#[must_use]
+pub fn nofile_limit() -> u64 {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .maximum
+        .map_or(NOFILE, |max| max.min(NOFILE))
+}
+
 /// The kernel account as the launcher sets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelAccount {
@@ -177,24 +186,38 @@ impl Launch {
         }
     }
 
-    /// What the launcher says it applied is this start, as the kernel
-    /// account, with `no_new_privs` and no capability (T06-15): anything
-    /// else is not `andromedad` as it must run, and is killed.
+    /// What the launcher says it applied is this start of `andromedad`, as
+    /// the kernel account, with `no_new_privs`, no capability, no core dumps
+    /// and its `nofile` (T06-15): anything else is not `andromedad` as it
+    /// must run, and is killed. The account fields are copied from the
+    /// spec, so they mostly show the launcher read this spec; the program
+    /// it resolved and the limits it set are its own (#278 review).
     fn check(&self, id: SpawnId, a: &andromeda_executor::proto::Applied) -> io::Result<()> {
         let a_ = &self.account;
         let mut groups = a.groups.clone();
         groups.sort_unstable();
         if a.spawn_id != id
+            || Path::new(&a.program_resolved) != self.program
             || a.uid != a_.uid
             || a.gid != a_.gid
             || groups != a_.groups
             || !a.no_new_privs
             || !a.caps.is_empty()
+            || a.rlimits.core != 0
+            || a.rlimits.nofile != nofile_limit()
         {
             return Err(io::Error::other(format!(
-                "the launcher applied something else: spawn {}, uid {}, gid {}, groups {:?}, \
-                 no_new_privs {}, caps {:?}",
-                a.spawn_id, a.uid, a.gid, a.groups, a.no_new_privs, a.caps
+                "the launcher applied something else: spawn {}, program {}, uid {}, gid {}, \
+                 groups {:?}, no_new_privs {}, caps {:?}, core {}, nofile {}",
+                a.spawn_id,
+                a.program_resolved,
+                a.uid,
+                a.gid,
+                a.groups,
+                a.no_new_privs,
+                a.caps,
+                a.rlimits.core,
+                a.rlimits.nofile
             )));
         }
         Ok(())

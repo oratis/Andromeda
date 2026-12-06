@@ -430,7 +430,7 @@ fn cfg(privileged: bool, socket: PathBuf) -> Pid1Config {
 
 async fn run_until(
     cfg: &Pid1Config,
-    starter: &Sh,
+    starter: &Arc<impl Starter>,
     stop_when: impl Fn(&[Event]) -> bool + Send + 'static,
 ) -> (u8, Vec<Event>) {
     let events = Arc::new(Mutex::new(Vec::<Event>::new()));
@@ -448,7 +448,7 @@ async fn run_until(
     let mut log = move |e: Event| sink.lock().unwrap().push(e);
     let code = tokio::time::timeout(
         Duration::from_secs(20),
-        pid1::run(cfg, starter, stop, &mut log),
+        pid1::run(cfg, &**starter, stop, &mut log),
     )
     .await
     .expect("init stops")
@@ -586,38 +586,69 @@ async fn the_helper_comes_first_and_both_restart_together() {
     assert_eq!(*s.starts.lock().unwrap(), (2, 2));
 }
 
-/// A program that cannot be started is not retried: init holds.
+/// A start of `andromedad` that fails (#278 review: a launch that timed
+/// out under load) is retried with backoff like a failed run; one that
+/// never succeeds is held after five in a row, and the container stays up.
 #[tokio::test]
-async fn a_daemon_that_cannot_start_holds() {
-    struct Never;
-    impl Starter for Never {
+async fn a_failed_start_is_retried_then_held() {
+    struct Flaky {
+        fails: u32,
+        calls: Mutex<u32>,
+    }
+    impl Starter for Flaky {
         fn helper(&self) -> std::io::Result<u32> {
             Err(std::io::Error::other("no helper"))
         }
         fn daemon(&self) -> std::io::Result<u32> {
-            Err(std::io::Error::other("needs T06-15"))
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls <= self.fails {
+                return Err(std::io::Error::other(format!("launch {calls} timed out")));
+            }
+            Ok(std::process::Command::new("sleep").arg("30").spawn()?.id())
         }
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let c = cfg(false, tmp.path().join("s"));
-    let mut events = Vec::new();
-    let mut log = |e: Event| events.push(e);
-    let code = pid1::run(
-        &c,
-        &Never,
-        async { rustix::process::Signal::TERM },
-        &mut log,
-    )
-    .await
-    .unwrap();
-    // `andromedad` never ran: init ends as the signal ended it.
-    assert_eq!(code, 128 + 15);
-    assert!(
+    let failed = |events: &[Event]| {
         events
             .iter()
-            .any(|e| matches!(e, Event::Holding(r) if r.contains("T06-15"))),
+            .filter(|e| matches!(e, Event::StartFailed("andromedad", _)))
+            .count()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let c = cfg(false, tmp.path().join("s"));
+
+    // Two failed launches, then one that starts: andromedad runs.
+    let s = Arc::new(Flaky {
+        fails: 2,
+        calls: Mutex::new(0),
+    });
+    let (code, events) = run_until(&c, &s, |e| {
+        e.iter()
+            .any(|e| matches!(e, Event::Started("andromedad", _)))
+    })
+    .await;
+    assert_eq!(failed(&events), 2, "{events:?}");
+    assert!(!holding(&events), "{events:?}");
+    assert_eq!(*s.calls.lock().unwrap(), 3);
+    // It ran and the forwarded TERM ended it.
+    assert_eq!(code, 128 + 15, "{events:?}");
+
+    // Never: held after the fifth failure, not before, and not retried.
+    let s = Arc::new(Flaky {
+        fails: u32::MAX,
+        calls: Mutex::new(0),
+    });
+    let (code, events) = run_until(&c, &s, holding).await;
+    assert_eq!(failed(&events), 5, "{events:?}");
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::Holding(r) if r.contains("5 times") && r.contains("status 125"))
+        ),
         "{events:?}"
     );
+    assert_eq!(*s.calls.lock().unwrap(), 5);
+    // `andromedad` never ran: init ends as the signal ended it.
+    assert_eq!(code, 128 + 15);
 }
 
 // --- Review (#214) -------------------------------------------------------
@@ -1297,12 +1328,16 @@ fn the_daemon_starts_as_the_kernel_account_through_the_launcher_spec() {
 }
 
 /// The launcher protocol with a stand-in launcher (Linux: a FIFO): `applied`
-/// for this start as the kernel account, then EOF, is a running daemon and
-/// the launcher's PID; `failed`, an early exit, another identity, or no
-/// report by the deadline is not, and the launcher is killed. The status
-/// FIFO is removed either way.
+/// for this start of `andromedad` as the kernel account, then EOF, is a
+/// running daemon and the launcher's PID; `failed`, an early exit, another
+/// identity, program or limit, or no report by the deadline is not, and
+/// the launcher is killed. The status FIFO is removed either way, and the
+/// spec (it carries the environment) whenever the launcher did not take
+/// it. The launcher gets a cleared environment and only fds 0, 1 and 2
+/// (#278 review).
 #[cfg(target_os = "linux")]
 #[test]
+#[allow(clippy::too_many_lines)] // one case after another
 fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     use andromeda_daemon::init::launch::{self, Launch};
     let tmp = tempfile::tempdir().unwrap();
@@ -1310,18 +1345,21 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     std::fs::create_dir(&dir).unwrap();
     let account = launch::kernel_account(&kernel_db(tmp.path()), "andromeda").unwrap();
     // `__ID__` is the spawn id the launcher was given (`run --spawn <id>`).
-    let applied = |uid: u32| {
-        serde_json::json!({"stage":"applied","spawn_id":"00000000-0000-4000-8000-000000000000",
-            "launch_digest":"x","program_resolved":"/usr/lib/andromeda/andromedad","uid":uid,"gid":950,
+    let applied = |edit: fn(&mut serde_json::Value)| {
+        let mut line = serde_json::json!({"stage":"applied","spawn_id":"00000000-0000-4000-8000-000000000000",
+            "launch_digest":"x","program_resolved":"/usr/lib/andromeda/andromedad","uid":950,"gid":950,
             "groups":[951,953],"no_new_privs":true,
-            "rlimits":{"core":0,"nofile":65536,"cpu":null,"nproc":null,"as":null},
+            "rlimits":{"core":0,"nofile":launch::nofile_limit(),"cpu":null,"nproc":null,"as":null},
             "landlock":{"status":"not_enforced","abi":null,"rules":0,"net":false,"scopes":[],"skipped":[]},
-            "seccomp":null,"cgroup":false,"hidden_ok":true})
-        .to_string()
-        .replace("00000000-0000-4000-8000-000000000000", "__ID__")
+            "seccomp":null,"cgroup":false,"hidden_ok":true});
+        edit(&mut line);
+        line.to_string()
+            .replace("00000000-0000-4000-8000-000000000000", "__ID__")
     };
+    let n = std::cell::Cell::new(0);
     let script = |body: &str| {
-        let path = tmp.path().join(format!("launcher-{}", body.len()));
+        n.set(n.get() + 1);
+        let path = tmp.path().join(format!("launcher-{}", n.get()));
         std::fs::write(
             &path,
             format!(
@@ -1348,34 +1386,76 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
         account: account.clone(),
         timeout,
     };
-    let fifos = || {
-        std::fs::read_dir(&dir)
+    // What init leaves in the helper's private directory: never a FIFO,
+    // a spec or a temporary spec.
+    let leftovers = || {
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".status"))
-            .count()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                [".status", ".spec.json", ".json.tmp"]
+                    .iter()
+                    .any(|s| n.ends_with(s))
+            })
+            .collect();
+        names.sort();
+        names
     };
-    // Applied as the kernel account, then exec: running, its PID.
+
+    // Applied as the kernel account, then exec: running, its PID. The
+    // stand-in records the environment it was started with and the
+    // descriptors it holds: `ls` exec'd in a subshell, so no descriptor sh
+    // keeps for itself (the script, a saved stdout) shows up, only ls's own
+    // directory under /proc.
     let ok = script(&format!(
-        "{}\nrm -f \"{}/$id.spec.json\"\nexec sleep 30",
-        write_line(&applied(950)),
-        dir.display()
+        "tr '\\0' '\\n' < /proc/$$/environ > \"{d}/env.txt\"\n\
+         (exec ls -l /proc/self/fd > \"{d}/fds.txt\")\n\
+         {}\nrm -f \"{d}/$id.spec.json\"\nexec sleep 30",
+        write_line(&applied(|_| {})),
+        d = dir.display()
     ));
-    let pid = launch_with(ok, Duration::from_secs(10)).run().unwrap();
+    let pid = launch_with(ok.clone(), Duration::from_secs(10))
+        .run()
+        .unwrap();
     let seen: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("seen.json")).unwrap()).unwrap();
     assert_eq!(seen["request"]["account"], "kernel");
-    assert_eq!(fifos(), 0);
+    assert_eq!(std::fs::read_to_string(dir.join("env.txt")).unwrap(), "");
+    let fds = std::fs::read_to_string(dir.join("fds.txt")).unwrap();
+    let mut held: Vec<&str> = fds
+        .lines()
+        .filter_map(|l| l.split_once(" -> "))
+        .filter(|(_, target)| !target.starts_with("/proc/") && Path::new(target) != ok)
+        .filter_map(|(fd, _)| fd.split_whitespace().last())
+        .collect();
+    held.sort_unstable();
+    assert_eq!(held, ["0", "1", "2"], "{fds}");
+    assert_eq!(leftovers(), Vec::<String>::new());
     let _ = rustix::process::kill_process(
         rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
         rustix::process::Signal::KILL,
     );
-    // Another identity: refused.
-    let root = script(&format!("{}\nexec sleep 30", write_line(&applied(0))));
-    let err = launch_with(root, Duration::from_secs(10))
-        .run()
-        .unwrap_err();
-    assert!(err.to_string().contains("something else"), "{err}");
+
+    // Another identity, program or limits: refused, the daemon killed, and
+    // the spec it left behind removed.
+    let others: [(&str, fn(&mut serde_json::Value)); 5] = [
+        ("root", |a| a["uid"] = serde_json::json!(0)),
+        ("groups", |a| a["groups"] = serde_json::json!([0, 951, 953])),
+        ("program", |a| a["program_resolved"] = "/bin/sh".into()),
+        ("core", |a| a["rlimits"]["core"] = serde_json::json!(1)),
+        ("nofile", |a| {
+            a["rlimits"]["nofile"] = serde_json::json!(1024);
+        }),
+    ];
+    for (what, edit) in others {
+        let other = script(&format!("{}\nexec sleep 30", write_line(&applied(edit))));
+        let err = launch_with(other, Duration::from_secs(10))
+            .run()
+            .unwrap_err();
+        assert!(err.to_string().contains("something else"), "{what}: {err}");
+        assert_eq!(leftovers(), Vec::<String>::new(), "{what}");
+    }
     // A failure line, then exit 125.
     let failed = script(&format!(
         "{}\nexit 125",
@@ -1385,9 +1465,11 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
         .run()
         .unwrap_err();
     assert!(err.to_string().contains("setresuid refused"), "{err}");
+    assert_eq!(leftovers(), Vec::<String>::new());
     // Gone without a word.
     let silent = script("exit 3");
     assert!(launch_with(silent, Duration::from_secs(10)).run().is_err());
+    assert_eq!(leftovers(), Vec::<String>::new());
     // No report by the deadline: killed.
     let at = std::time::Instant::now();
     let stuck = script("sleep 30");
@@ -1397,5 +1479,5 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
             .is_err()
     );
     assert!(at.elapsed() < Duration::from_secs(10));
-    assert_eq!(fifos(), 0);
+    assert_eq!(leftovers(), Vec::<String>::new());
 }
