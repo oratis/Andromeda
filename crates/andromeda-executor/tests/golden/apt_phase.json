@@ -1,0 +1,11 @@
+{"type":"apt_phase","spawn_id":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","phase":"download","pid":4242,
+ "applied":{"spawn_id":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "launch_digest":"0000000000000000000000000000000000000000000000000000000000000000",
+  "program_resolved":"/usr/bin/apt-get",
+  "uid":0,"gid":0,"groups":[],"no_new_privs":true,
+  "rlimits":{"core":0,"nofile":65536,"cpu":null,"nproc":null,"as":null},
+  "landlock":{"status":"fully_enforced","abi":6,"rules":214,"net":true,
+              "scopes":["signal","abstract_unix_socket"],"skipped":[]},
+  "seccomp":{"policy":"package-manager","inet":"deny_dgram_raw"},
+  "cgroup":true,"hidden_ok":true,
+  "caps":["chown","dac_override","fowner","fsetid","setfcap"]}}

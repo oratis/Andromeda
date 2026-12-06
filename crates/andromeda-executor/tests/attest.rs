@@ -71,6 +71,7 @@ fn full_applied() -> Applied {
         }),
         cgroup: true,
         hidden_ok: true,
+        caps: Vec::new(),
     }
 }
 
