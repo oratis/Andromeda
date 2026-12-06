@@ -312,10 +312,12 @@ impl SessionsStart<'_> {
     > {
         use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
         use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
+        // The broker's and the sessions' storage: step 6's code (a code
+        // must be registered, F07 §3.5).
         let fail = |what: &str, e: String| {
             StartupFailure::new(
-                Step::Policy,
-                "sessions_unavailable",
+                Step::Audit,
+                "storage_unreadable",
                 format!("{what}: {e}"),
                 "check the state volume (kernel/approvals, kernel/sessions)",
             )

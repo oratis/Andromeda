@@ -869,3 +869,16 @@ async fn the_session_service_starts_with_the_kernel() {
     assert!(matches!(again, SessionView::Full(v) if v.id == id && v.state == "open"));
     kernel.stop("test").await;
 }
+
+/// #273: a session service that cannot start refuses the start with a
+/// registered code (an unregistered one would panic): its storage, step 6.
+#[tokio::test]
+async fn a_session_service_that_cannot_start_refuses_the_start() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let approvals = f.kernel().join("approvals");
+    let _ = fs::remove_dir_all(&approvals);
+    // A file where the broker's directory goes.
+    fs::write(&approvals, b"").unwrap();
+    assert_failure(f.boot().await, 6, "storage_unreadable", 65);
+}

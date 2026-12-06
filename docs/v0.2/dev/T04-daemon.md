@@ -222,7 +222,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   `--check` 也检查 `[secrets]`；设了 `import_dir` 时启动告警一次（导入还没接）。
   `[secrets] import_dir` 的导入与网关监听（同属第 10 步）随网关接线（T05），所以 `pending_steps` 仍含 10。
 - **会话服务（T04-4 第二部分）**：第 10 步之后建好 `Booted.session_service`（每次成功启动都是 `Some`）、`Booted.approvals`（`kernel/approvals/` 的确认代理，T04-10）与 `Booted.context`。
-  起不来以 `sessions_unavailable`（第 9 步）拒绝启动。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：
+  起不来以 `storage_unreadable`（第 6 步的存储码，失败码必须已登记）拒绝启动。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：
   - **签发**：`KernelIssuer` 用 T02 `envelope_spec` 与内核签名密钥签信封及每个授权；子代理受其根会话模板的预算约束（`andromeda_policy::template_budget`），
     子代理的子代理受其父信封自身的预算约束；重签带过来的授权必须是本内核签的，信封不晚于 `not_after` 到期。
   - **确认**：确认代理本身；`[approvals] call_ttl_seconds` 生效。
