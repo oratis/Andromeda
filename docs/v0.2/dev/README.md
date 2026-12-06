@@ -136,6 +136,7 @@ T01 的类型一旦被 T03 持久化或被 T04 放上线，改动就是破坏性
 | A12 | F03 示例 4 改为“换强模型档或小模型档” | LISA 只有两档路由，不能只换对话 | F03 §3.3 |
 | A13 | 00 登记新增的端点 8 个、错误码 10 个、审计事件 13 个与若干文件路径 | 各篇实际用到但未登记 | 00 §3、§4、§7 |
 | A14 | T01 增加 `coverage_units`、严格度比较函数、`Paths`、`TaintKind::Desktop`、`SandboxFeature::Rctl` 等 | T02、T06、T13、T15、T16 提出 | T01 |
+| A15 | 软件包变更在校验时（T08-6 的 V11）的处理（**协调方，2026-12-06**，更正先前对 #225 的回答）：root 软件包通道不能运行时（T06 的 `privileged_executor()` 不成立），apt 变更**接受并推迟到下次启动**（容器里由 `andromeda-init`、VM 上由一次性单元安装 `[[apt]]`），审批详情写明“下次启动时生效”，跨过 apt 新增的 `rollback_to` 同样推迟；npm、pip、cargo 照 T06 走 `package-install` 档位，只有运行中的镜像里没有该管理器的程序时拒绝（`manager_unavailable`）。v0.2 的 `cli` 镜像只带 npm，pip、cargo 要先经 apt 装上 `python3-pip`、`cargo` | 先前的回答（通道关闭时拒绝 apt、pip 与 cargo 一律拒绝）与 owner 于 2026-12-05 批准的 T06 §4.4.3 矛盾（#248 review 指出） | T08 §4.7（#248）、T06 §4.4.3、T12 §4.4 |
 
 ## 7. 需要你决定的问题
 
