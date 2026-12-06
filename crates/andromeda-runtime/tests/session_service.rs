@@ -3230,3 +3230,93 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
     assert_eq!(k.dirs.read_link("web:conv_15").unwrap().unwrap(), link);
     k.stop().await;
 }
+
+/// One `judge_change` with fresh facts for `c` on base generation `base`.
+async fn judge_one(
+    svc: &SessionService,
+    c: &andromeda_core::ChangeClassification,
+    digest: &str,
+    base: u64,
+    session: SessionId,
+) -> Result<andromeda_runtime::sessions::ChangeJudgement, SessionError> {
+    let facts = andromeda_policy::ChangeFacts {
+        id: andromeda_core::ChangeId::new(),
+        content_digest: digest,
+        base_generation: andromeda_core::GenerationId::new(base).unwrap(),
+        classification: c,
+    };
+    svc.judge_change(session, &facts, now()).await
+}
+
+/// T08-7: T02 judges a harness change through the proposing session's
+/// envelope and taint, with T08's facts (§4.10 rows): executable content
+/// asks, a clean Ring 1 tightening passes, another base generation is
+/// refused, taint asks. Nothing is asked or recorded in the session; a
+/// session the harness did not create, or none, is `NotFound`.
+#[tokio::test]
+async fn a_change_is_judged_through_the_proposing_session() {
+    use andromeda_core::ChangeClassification;
+    use andromeda_runtime::sessions::ChangeJudgement;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let class = |ring: &str, kind: &str, executable: bool| -> ChangeClassification {
+        serde_json::from_value(json!({"ring":ring,"direction":"tighten","kinds":[kind],
+            "executable":executable,"adds_egress":[],"adds_secret_refs":[],"packages":[]}))
+        .unwrap()
+    };
+    let exec = class("ring2", "tool", true);
+    let ring1 = class("ring1", "policy_rule", false);
+    let digest = "d".repeat(64);
+    let codes = |j: &ChangeJudgement| {
+        j.verdict
+            .reasons
+            .iter()
+            .map(|r| r.code.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let j = judge_one(&k.svc, &exec, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Ask);
+    assert!(
+        codes(&j).contains(&"executable_content".to_owned()),
+        "{:?}",
+        codes(&j)
+    );
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!((j.verdict.effect, j.tainted), (Effect::Allow, false));
+    let j = judge_one(&k.svc, &ring1, &digest, 2, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Deny);
+    assert_eq!(codes(&j), ["generation_conflict"]);
+    k.svc
+        .taint(
+            Principal::Harness,
+            id,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Ask);
+    assert!(codes(&j).contains(&"tainted_session".to_owned()));
+    assert!(j.tainted);
+    assert_eq!(j.taint_sources.len(), 1);
+    // Nothing asked, nothing recorded.
+    assert_eq!(k.approvals.asked(), 0);
+    let SessionView::Full(view) = k.svc.get(Principal::Harness, id, 20).await.unwrap() else {
+        panic!("corrupt");
+    };
+    assert_eq!(view.recent_calls.len(), 0);
+    // Not the harness's own, or none: one answer.
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    for other in [theirs, SessionId::new()] {
+        assert!(matches!(
+            judge_one(&k.svc, &ring1, &digest, 1, other).await,
+            Err(SessionError::NotFound(_))
+        ));
+    }
+    k.stop().await;
+}

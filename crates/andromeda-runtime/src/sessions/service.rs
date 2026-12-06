@@ -173,6 +173,16 @@ pub struct CreateSession {
 /// still counts as work in flight for the idle close.
 pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
 
+/// [`SessionService::judge_change`]'s answer.
+#[derive(Debug, Clone)]
+pub struct ChangeJudgement {
+    pub verdict: Verdict,
+    /// The proposing session is tainted (T02 §4.10 rows 4 and 7).
+    pub tainted: bool,
+    /// What tainted it, for the person asked (F04 §5.1 `taint_sources`).
+    pub taint_sources: Vec<TaintSource>,
+}
+
 /// What `maintain` did (T03 §4.9.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MaintainReport {
@@ -1632,6 +1642,59 @@ impl SessionService {
                 })
                 .collect(),
         }))
+    }
+
+    /// T02's verdict on a harness change for the session that proposes it
+    /// (T08-7, T08 §4.7): the session's envelope, mode, grants and taint,
+    /// with the change's facts from T08 (never the request's own). Nothing
+    /// is asked and nothing is recorded in the session: the change
+    /// pipeline asks a person through a `change` item and keeps its own
+    /// record. A session the harness did not create, or that is closed or
+    /// unknown, is `NotFound` (one answer, no hint which).
+    ///
+    /// # Errors
+    /// `NotFound`; storage failures.
+    pub async fn judge_change(
+        &self,
+        id: SessionId,
+        change: &andromeda_policy::ChangeFacts<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeJudgement, SessionError> {
+        let Some((slot, index)) = self.slot(id) else {
+            return Err(SessionError::NotFound(id));
+        };
+        if index.created_by != Principal::Harness {
+            return Err(SessionError::NotFound(id));
+        }
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let live = guard.as_ref().ok_or(SessionError::NotFound(id))?;
+        let state = &live.state;
+        if state.closed.is_some() {
+            return Err(SessionError::NotFound(id));
+        }
+        let req = CallRequest {
+            call: CallId::new(),
+            tool: "harness_change".into(),
+            actions: vec![Action::HarnessChange {
+                change: change.id,
+                content_digest: change.content_digest.to_owned(),
+                classification: change.classification.clone(),
+            }],
+            summary: format!("harness change {}", change.id),
+            input_digest: change.content_digest.to_owned(),
+        };
+        let snap = self.inner.ports.ctx.snapshot();
+        let session_usage = self.usage_of(state);
+        let grant_usage = self.grant_usage_of(state);
+        let mut ectx = Self::eval_ctx(&snap, state, &session_usage, &grant_usage, None, now);
+        ectx.change = Some(change);
+        let verdict = evaluate(&snap.rules, &state.envelope, &req, &ectx);
+        Ok(ChangeJudgement {
+            verdict,
+            tainted: state.taint.is_tainted(),
+            taint_sources: state.taint.sources().to_vec(),
+        })
     }
 
     /// `GET /v2/sessions/{id}?calls=<n>`: the harness sees the sessions it

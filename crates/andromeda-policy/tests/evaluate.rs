@@ -1205,3 +1205,64 @@ fn an_empty_tool_profile_falls_back_to_the_default() {
     let c = f.one(exec("ls", &[], "/workspace")).constraints.unwrap();
     assert_eq!(c.profile, "workspace");
 }
+
+/// T08-7: `change_rows` is T02 §4.10 rows 3–9 on their own, for a change no
+/// session proposes; `evaluate` uses the same function. Row 3 only with
+/// full separation; otherwise the operator's change falls through to the
+/// rows like anyone's; a tainted change (the kernel's drift revert) asks
+/// for Ring 1 and for executable content.
+#[test]
+fn change_rows_are_the_ring_table_on_their_own() {
+    use andromeda_core::{
+        ChangeClassification, ConfirmationPolicy, Principal, PrincipalSeparation,
+    };
+    use andromeda_policy::{ReasonCode, change_rows};
+    let c = |v: Value| -> ChangeClassification { serde_json::from_value(v).unwrap() };
+    let codes =
+        |r: &andromeda_policy::ChangeRows| r.reasons.iter().map(|(c, _)| *c).collect::<Vec<_>>();
+    let exec = c(class("ring2", "neutral", "tool", true, &[], &[], &[]));
+    let plain = c(class("ring2", "neutral", "skill", false, &[], &[], &[]));
+    let ring1 = c(class(
+        "ring1",
+        "tighten",
+        "policy_rule",
+        false,
+        &[],
+        &[],
+        &[],
+    ));
+    let full = PrincipalSeparation::Full;
+    let degraded = PrincipalSeparation::Degraded;
+    // Row 3.
+    let r = change_rows(&exec, Principal::Operator, full, true);
+    assert_eq!(
+        (r.confirmation, codes(&r)),
+        (None, vec![ReasonCode::OperatorProposed])
+    );
+    // Not row 3 without full separation: the operator could be anyone.
+    let r = change_rows(&exec, Principal::Operator, degraded, false);
+    assert_eq!(r.confirmation, Some(ConfirmationPolicy::Always));
+    assert_eq!(codes(&r), vec![ReasonCode::ExecutableContent]);
+    // Rows 4 and 7 tainted; rows 6 and 9.
+    let r = change_rows(&ring1, Principal::Harness, full, true);
+    assert_eq!(
+        (r.confirmation, codes(&r)),
+        (
+            Some(ConfirmationPolicy::Always),
+            vec![ReasonCode::TaintedSession]
+        )
+    );
+    let r = change_rows(&exec, Principal::Harness, full, true);
+    assert_eq!(
+        codes(&r),
+        vec![ReasonCode::ExecutableContent, ReasonCode::TaintedSession]
+    );
+    assert_eq!(
+        change_rows(&ring1, Principal::Harness, full, false).confirmation,
+        Some(ConfirmationPolicy::Never)
+    );
+    assert_eq!(
+        change_rows(&plain, Principal::Harness, full, true).confirmation,
+        Some(ConfirmationPolicy::Never)
+    );
+}
