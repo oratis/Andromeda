@@ -592,6 +592,14 @@ P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
 姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；循环与压缩参数 = 中性。
 
+**表本身作为公开函数（T08-7 第二部分 a）**：第 1 行与第 3–9 行是 `andromeda_policy::change_rows(classification, principal, separation, tainted) -> ChangeRows { rule, reasons }`，
+`rule` 为 `ChangeRule::Deny`（第 1 行，`ring0_immutable`）、`Allow`（第 3 行）或 `Confirm(policy)`（第 4–9 行，询问一律 `always`）。
+**第 1 行在第 3 行之前**：Ring 0 的变更不论谁提出都是 `Deny`，函数自己失败关闭，不靠调用方先做风险检查（#277 评审次要 1：此前第 3 行在前，主体完全分离时 operator 的 Ring 0 变更在这里得到放行，
+只是 `evaluate` 的风险下限先拒了它）。第 2 行（授权覆盖）仍在 `evaluate` 的覆盖检查里。
+`evaluate` 的 `ring_table` 就调用它（第 1 行时与风险下限一样记 `ring0_immutable` 并拒绝；第 3 行时再去掉被它覆盖的模式与污点原因），所以两处不会走样。T08 用它判定没有会话的变更：
+operator 直接提交（只有主体完全分离时才是第 3 行，否则同任何人一样走第 4–9 行）、内核自己的漂移还原（按带污点处理）。
+测试 `change_rows_are_the_ring_table_on_their_own`（含 Ring 0 对任何主体、分离程度与污点都是 `Deny`）。
+
 **现状（T02-10）**：[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `ring_table`，在第 8 步核对 `ChangeFacts` 之后。第 1 行是风险下限（Ring 0 没有风险等级，
 `ring0_immutable`），第 2 行是授权覆盖（变更不可询问，未覆盖即 `no_grant`）。第 3 行（`operator` 提出且主体分离为 `full`）覆盖此前的一切确认要求，包括污点下限；
 第 4–9 行只与此前的要求取更严者（例如 `Resource::Harness` 授权自身的 `confirmation`）。原因码用 `note` 记下，Ask 由第 9 步的 `needs_confirmation` 给出；
