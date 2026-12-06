@@ -677,8 +677,8 @@ pub enum SessionError {
 - **`close_idle(now)`**：按 §4.5 关闭闲置的子代理会话，返回各自的 `CloseAck`。`SessionState.active_at` 是最后一条记录的时刻（检查点里也有），
   `IndexEntry.active_at` 由启动恢复填入、之后每次追加记录时更新，所以选候选不必载入会话；真正关闭前在会话锁内复查（新记录、进行中的工作、打开的子会话）。
   进行中的工作取自内存里的最近调用（`executed` 而无结果）与账本里该会话未结的预留（`UsageStore::has_open_reservation`）。
-  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用，在 T04-4 第二部分把会话服务接进 `andromedad` 之前没有调用方，
-  所以 Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
+  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用。T04-4 第二部分已把会话服务接进 `andromedad`，但没有接定时调用（随 T04-10 第二部分，T04 §4.8），
+  所以 `maintain` 至今仍没有调用方，Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
   部署配置 `[sessions] subagent_idle_close_seconds`（0 关闭）已加进 `andromedad` 的配置解析。
 
 **现状（T03-8 第一部分：`maintain`）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs)、
@@ -1110,8 +1110,10 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
   替换会改掉记录里“请求的是什么”或弄坏查找键；拒绝之后由 LISA 改用按引用传密钥。测试 `stored_secrets_in_actions_and_identifiers_are_refused`
   逐项试过并走遍卷上的文件。
   **局限**：整段替换只认得 T05 扫描器认得的写法，密钥被拆进两个字段或做了 URL 编码时发现不了（T05 扫描器的局限）。v1 `/v1/tasks` 已存的任务记录（计划里的动作与 `env`）
-  不在本项范围内，既不脱敏也不迁移。**生产中尚未生效**：`andromedad` 接入会话服务时才把 `SecretStore::scan` 的适配器交给它（随 T04-4 第二部分，依赖 #200 的密钥库）；
-  在此之前会话服务用的是 `NoSecrets`。
+  不在本项范围内，既不脱敏也不迁移。**生产中已生效**（T04-4 第二部分）：`andromedad` 把 `SecretStore::scan` 的适配器 `StoredSecrets`
+  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库；`NoSecrets` 只用于测试。
+  andromeda-daemon 的测试 `the_session_service_scans_with_the_stored_secrets` 锁定这一点（评审 #273）：经端点存下的密钥出现在 `client_ref` 里时创建以 400 拒绝、什么都不写，
+  下次启动照旧；生产退回 `NoSecrets` 时它失败。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
 - 哈希链不防 root 与 `andromeda` 账户；导出带 `anchor_prev` 与末行 sha256，可在机外存档比对（v0.2 不做远程锚定）。
 - 其余已在正文：输入上界（§4.8）、验签前查条数（§4.3.4）、文件权限（§4.2）、默认拒绝的脱敏（§4.4.4）、重签不放宽（§4.9.3）、未放行调用的结果照样留证（§4.8）。
