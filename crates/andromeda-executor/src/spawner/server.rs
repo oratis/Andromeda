@@ -35,6 +35,9 @@ use crate::proto::{
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
 
+/// This process's own executable, resolved by the kernel at each exec.
+const SELF_EXE: &str = "/proc/self/exe";
+
 /// How often the egress filter is confirmed while it is claimed.
 pub const EGRESS_RECHECK: Duration = Duration::from_secs(60);
 
@@ -730,7 +733,12 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     );
 
     // Step 4: clear what a previous instance left.
-    let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    // Every launcher is this very binary through `/proc/self/exe`, not its
+    // path: the root apt channel can change files under /usr/bin, and a
+    // replaced `andromeda-sandbox` must never be what the helper runs as
+    // root. The path is resolved in each child, which is a copy of this
+    // process (T06 §4.4.3).
+    let launcher = PathBuf::from(SELF_EXE);
     sweep_at_startup(&launcher, &accounts);
 
     // Step 5: the private directory.

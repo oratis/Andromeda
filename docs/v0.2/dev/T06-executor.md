@@ -500,7 +500,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 - **协议**：[`proto/apt.rs`](../../../crates/andromeda-executor/src/proto/apt.rs)：`AptRequest` 与 `validate_shape`（助手与启动器共用）、`apt_phase`、`apt_done`、`PackageManagerReport`；golden 为 `tests/golden/apt*.json`。客户端是 `SpawnerClient::apt`，事件为 `ProcessEvent::AptPhase`、`ProcessEvent::AptDone`。
 - **计划**：[`package/mod.rs`](../../../crates/andromeda-executor/src/package/mod.rs) 的 `launch_plan` 从阶段与请求得出程序、参数、环境与 Landlock 计划，规格文件 `<launch_id>.apt.json` 不携带任何程序或参数。
 - **启动器 root 模式**：[`launcher/apt.rs`](../../../crates/andromeda-executor/src/launcher/apt.rs)：`run --apt <id>`。Landlock 低于 ABI 4、或网络规则没有施加时以 125 失败；`apt-get`、`dpkg-deb` 不是 root 所有、他人不可写时以 126 失败。
-- **工作进程与助手一侧**：[`spawner/apt_worker.rs`](../../../crates/andromeda-executor/src/spawner/apt_worker.rs)、[`spawner/apt.rs`](../../../crates/andromeda-executor/src/spawner/apt.rs)。工作进程经 `/proc/self/exe` 启动启动器，所以运行期间被替换的 `/usr/bin/andromeda-sandbox` 不会被它执行。每次运行在执行池下有自己的 cgroup（已委派时）。
+- **工作进程与助手一侧**：[`spawner/apt_worker.rs`](../../../crates/andromeda-executor/src/spawner/apt_worker.rs)、[`spawner/apt.rs`](../../../crates/andromeda-executor/src/spawner/apt.rs)。工作进程与主助手都经 `/proc/self/exe` 启动启动器（内核在每个子进程里解析，指向进程自己的二进制），所以通道运行期间或之后被替换的 `/usr/bin/andromeda-sandbox` 不会以 root 被执行，直到助手重启（重启前完整性检查已撤回通道并记审计）。测试 `a_replaced_helper_binary_is_never_run`。每次运行在执行池下有自己的 cgroup（已委派时）。
 - **预检、完整性、清单**：[`package/preflight.rs`](../../../crates/andromeda-executor/src/package/preflight.rs)、[`package/accounts.rs`](../../../crates/andromeda-executor/src/package/accounts.rs)、[`package/integrity.rs`](../../../crates/andromeda-executor/src/package/integrity.rs)、[`package/inventory.rs`](../../../crates/andromeda-executor/src/package/inventory.rs)。
   - 结果里的变化写作 `created`、`removed`、`modified`、`owner or mode changed`。
   - 保存内容的上限是每个文件 4 MiB、总共 64 MiB，超过的锚点只能检测。
@@ -1239,7 +1239,7 @@ impl ExecService {
 ### 4.16 并发、持久化与性能预算
 
 - `andromedad` 侧：每个执行一个 tokio 任务，持有它的进程连接；在途表 ≤ 256 项；执行记录在退出后保留 10 分钟供 `/signal` 查询。
-- 助手：tokio current-thread；每个进程一个监管任务（读两条管道、收控制消息）与一个写标准输入的任务；控制连接一个任务。不持久化任何状态（重启即清场）。启动器路径取 `current_exe()`：助手本身就是 `andromeda-sandbox`，`/proc/self/exe` 指向的文件 root 所有，不可被替换，与 `Paths::bin` 指向同一文件，测试里又能从复制出的位置运行。
+- 助手：tokio current-thread；每个进程一个监管任务（读两条管道、收控制消息）与一个写标准输入的任务；控制连接一个任务。不持久化任何状态（重启即清场）。启动器一律经 `/proc/self/exe` 执行（不是 `current_exe()` 读出的路径）：助手本身就是 `andromeda-sandbox`，内核在每个子进程里把 `/proc/self/exe` 解析为进程自己的二进制，即使磁盘上的文件已被替换（root apt 通道可以写 `/usr/bin`，§4.4.3）；测试里也能从复制出的位置运行。
 - 持久化只有在途表与落盘文件。
 
 | 项 | 目标值 |

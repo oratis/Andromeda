@@ -590,6 +590,35 @@ fn a_failed_cgroup_join_withdraws_only_the_delegation() {
 /// A selftest that cannot run confirms nothing: without the harness
 /// profile the harness selfcheck is refused, and the helper stops claiming
 /// UID separation, Landlock and seccomp (T06 §4.5.4).
+/// Every launcher is the helper's own binary through `/proc/self/exe`. A
+/// package run in the root apt channel can replace files under /usr/bin;
+/// a replaced `andromeda-sandbox` on disk must never be what the helper
+/// runs as root (T06 §4.4.3). With the old `current_exe()` path the
+/// replacement ran and the spawn failed.
+#[test]
+fn a_replaced_helper_binary_is_never_run() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let marker = helper.files.dir.join("replacement-ran");
+    // A new file renamed over the old one, as dpkg replaces files.
+    let replacement = helper.files.dir.join("bin/andromeda-sandbox.new");
+    std::fs::write(
+        &replacement,
+        format!("#!/bin/sh\ntouch {}\nexit 97\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&replacement, &helper.files.sandbox).unwrap();
+    let result = run_client(&helper, &accounts, 0, "one");
+    assert_eq!(result, json!({"stdout": "ok\n", "terminal": 0}), "{result}");
+    assert!(!marker.exists(), "the replaced binary ran");
+}
+
 #[test]
 fn an_unconfirmed_selftest_withdraws_every_claim() {
     if std::env::var_os(CLIENT_ENV).is_some() || !root() {
@@ -1358,6 +1387,23 @@ fn client_scenarios() {
         }),
         Ok("adversarial") => runtime.block_on(adversarial(socket)),
         Ok("apt") => runtime.block_on(apt_plan(socket)),
+        Ok("one") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            match client
+                .spawn(request("workspace", "sh", &["-c", "echo ok"]))
+                .await
+            {
+                Ok(mut conn) => {
+                    let c = collect(&mut conn, |_| false).await;
+                    let terminal = match &c.terminal {
+                        Some(ProcessEvent::Exit(exit)) => json!(exit.exit_code),
+                        other => json!(format!("{other:?}")),
+                    };
+                    json!({"stdout": c.stdout, "terminal": terminal})
+                }
+                Err(err) => json!({"error": err.to_string()}),
+            }
+        }),
         Ok("refresh") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             json!(client.capabilities(true).await.unwrap())
