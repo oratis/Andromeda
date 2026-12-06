@@ -275,24 +275,16 @@ async fn boot_locked(
         stopped: &stopped,
         generation,
     };
-    let (approvals, context, session_service) = match sessions.start(now).await {
-        Ok(started) => started,
-        Err(failure) => {
-            stop(
-                &storage.writer,
-                &storage.audit,
-                "startup_failed",
-                Some(&failure),
-            )
-            .await;
-            return Err(failure);
-        }
-    };
+    let (approvals, context, session_service) =
+        stopping_on_failure(&storage, sessions.start(now).await).await?;
     // Step 7: the helper's handshake and the posture (T07), once the
     // context it goes into exists. A helper that cannot be reached is not
     // fatal: the posture says there is no sandbox.
-    let (posture, helper) =
-        determine_posture(paths, &config, &resolved, &context, &storage, now).await?;
+    let (posture, helper) = stopping_on_failure(
+        &storage,
+        posture_step(paths, &config, &resolved, &context, &storage, now).await,
+    )
+    .await?;
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -329,25 +321,13 @@ async fn boot_locked(
     })
 }
 
-/// Startup step 7 (T04 §4.3, T07 §4.8): connect to the helper, collect
-/// the environment report and determine the posture, record it and put
-/// it in the kernel context. A failure writes `daemon.stopping`.
-async fn determine_posture(
-    paths: &Paths,
-    config: &DeploymentConfig,
-    accounts: &ResolvedAccounts,
-    context: &Arc<crate::kernel::BootContext>,
+/// A failure after `daemon.started` also writes
+/// `daemon.stopping{reason: "startup_failed"}`.
+async fn stopping_on_failure<T>(
     storage: &Storage,
-    now: DateTime<Utc>,
-) -> Result<
-    (
-        Arc<crate::posture::PostureState>,
-        Option<andromeda_executor::spawner::client::SpawnerClient>,
-    ),
-    StartupFailure,
-> {
-    let determined = posture_step(paths, config, accounts, context, storage, now).await;
-    if let Err(failure) = &determined {
+    result: Result<T, StartupFailure>,
+) -> Result<T, StartupFailure> {
+    if let Err(failure) = &result {
         stop(
             &storage.writer,
             &storage.audit,
@@ -356,9 +336,12 @@ async fn determine_posture(
         )
         .await;
     }
-    determined
+    result
 }
 
+/// Startup step 7 (T04 §4.3, T07 §4.8): connect to the helper, collect
+/// the environment report and determine the posture, record it and put
+/// it in the kernel context.
 async fn posture_step(
     paths: &Paths,
     config: &DeploymentConfig,
@@ -387,7 +370,7 @@ async fn posture_step(
         &config.posture.personal_mounts,
         &config.posture.force_kind,
     )
-    .map_err(|e| failure("config_invalid", e.to_string()))?;
+    .map_err(|e| failure("posture_config_invalid", e.to_string()))?;
     let profile = ProfileName::new(profile::DEFAULT_PROFILE)
         .map_err(|e| e.to_string())
         .and_then(|name| {
@@ -435,13 +418,20 @@ async fn posture_step(
     state
         .evaluate(andromeda_env::Trigger::Startup, Some(caps), now)
         .await
-        .map_err(|e| match e {
-            crate::posture::PostureError::Audit(e) => audit_failure(&e),
-            e @ crate::posture::PostureError::Evaluate(_) => {
-                failure("internal_error", e.to_string())
-            }
-        })?;
+        .map_err(|e| posture_failure(&e))?;
     Ok((state, helper))
+}
+
+/// Step 7's failure: the posture could not be recorded (an audit append
+/// refused, a digest that cannot be made, a report that could not be
+/// collected), reported as step 7, not step 6 (#313 review).
+fn posture_failure(e: &crate::posture::PostureError) -> StartupFailure {
+    StartupFailure::new(
+        Step::Posture,
+        "posture_unrecordable",
+        format!("cannot record the posture: {e}"),
+        "free space on the state volume and start again; `andromeda doctor` shows the posture",
+    )
 }
 
 /// What the session service is made of (T04-4 part 2, T03 §4.7.2): the
@@ -1233,9 +1223,23 @@ async fn stop(writer: &Writer, audit: &AuditLog, reason: &str, failure: Option<&
 #[derive(Clone)]
 struct HealthState {
     started_at: DateTime<Utc>,
+    /// Step 7's posture, summarized (F06 §3.2).
+    context: Arc<crate::kernel::BootContext>,
     stop: Arc<crate::stop::EmergencyStop>,
     writer: Writer,
     volume_schema: u32,
+}
+
+/// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
+fn posture_summary(context: &crate::kernel::BootContext) -> Value {
+    use andromeda_runtime::sessions::KernelContext as _;
+    let snapshot = context.snapshot();
+    let p = &snapshot.posture;
+    json!({
+        "kind": p.kind, "boundary": p.boundary,
+        "principal_separation": p.principal_separation, "egress_control": p.egress_control,
+        "degraded_count": p.degraded.len(), "digest": snapshot.posture_digest,
+    })
 }
 
 /// `GET /v2/health` (F06 §3.2), with what this build knows; the parts that
@@ -1248,7 +1252,8 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     let status = if stopped {
         "stopped"
     } else if writable {
-        // No posture yet (step 7): the kernel cannot vouch for isolation.
+        // The executor service is not wired yet (T06-10): commands cannot
+        // run whatever the posture says, so never "ok".
         "degraded"
     } else {
         "audit_unwritable"
@@ -1272,7 +1277,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "safe_mode": null,
         "generation": null,
         "approvals": null,
-        "posture": null,
+        "posture": posture_summary(&s.context),
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
         "disk": null,
@@ -1296,6 +1301,7 @@ impl Booted {
     fn router(&self, listener: ListenerKind, guard: &Arc<Guard>) -> axum::Router {
         let health_state = HealthState {
             started_at: self.started_at,
+            context: Arc::clone(&self.context),
             stop: Arc::clone(&self.emergency),
             writer: self.writer.clone(),
             volume_schema: match &self.volume {
@@ -1448,6 +1454,7 @@ impl Booted {
                 Arc::clone(&self.posture),
                 self.config.spawner_socket(&self.paths),
                 self.helper.clone(),
+                crate::posture::Intervals::default(),
                 async move {
                     let _ = rx.wait_for(|s| *s).await;
                 },
@@ -1456,7 +1463,13 @@ impl Booted {
         shutdown.await;
         tracing::info!("shutting down");
         let _ = tx.send(true);
-        let _ = maintain.await;
+        // A panic would have stopped the posture from being kept current
+        // without a word (#313 review).
+        if let Err(err) = maintain.await
+            && err.is_panic()
+        {
+            tracing::error!("the posture task panicked; the posture was not kept current");
+        }
         if tokio::time::timeout(SHUTDOWN_GRACE, async {
             while servers.join_next().await.is_some() {}
         })

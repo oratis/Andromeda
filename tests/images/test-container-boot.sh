@@ -803,7 +803,7 @@ else:
     pending = {**{name: PENDING_SKIPS[name] for name in skipped if name in PENDING_SKIPS},
                **PENDING_FAILS}
     for name in sorted(pending):
-        print(f"pending: DOCTOR_{name.upper().replace(".", "_")} {pending[name]}")
+        print(f"pending: DOCTOR_{name.upper().replace('.', '_')} {pending[name]}")
 PY
 )"
 problem="$(sed -n 's/^problem: //p' <<<"${verdict}")"

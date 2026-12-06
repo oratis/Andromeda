@@ -4,16 +4,18 @@
 //! scan over the T05 store. The approval port is the broker
 //! ([`crate::approvals::ApprovalBroker`]).
 //!
-//! What startup does not have yet stays fail-closed in the context:
-//! - **posture** (step 7, T07): [`pending_posture`], the strictest one a
-//!   kernel could report (personal, no boundary, degraded separation, no
-//!   egress control), with a `posture_pending` reason;
-//! - **isolation** (the helper, step 7): `none` attestations, so T02 denies
-//!   what needs isolation;
+//! The context starts fail-closed and is filled in as startup goes:
+//! - **posture**: [`pending_posture`] (the strictest one a kernel could
+//!   report, with a `posture_pending` reason) until step 7 puts the
+//!   determined posture and its digest in ([`crate::posture`]), and again
+//!   whenever it changes;
+//! - **isolation**: the executor's attestation predicted from the helper's
+//!   handshake by step 7 (`none` without a helper); the harness's stays
+//!   `none` until LISA runs (T11);
 //! - **brokers**: neither the gateway nor the privileged executor counts as
-//!   running;
+//!   running yet.
 //!
-//! T04 replaces the snapshot ([`BootContext::replace`]) as those steps land.
+//! [`BootContext::replace`] swaps the snapshot whole.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
