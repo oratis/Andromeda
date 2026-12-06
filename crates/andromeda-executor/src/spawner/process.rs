@@ -180,7 +180,7 @@ fn resolve(
     }
 }
 
-fn write_spec(path: &Path, spec: &SpawnSpec) -> std::io::Result<()> {
+pub(super) fn write_spec<T: serde::Serialize>(path: &Path, spec: &T) -> std::io::Result<()> {
     let text = serde_json::to_vec(spec).map_err(std::io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new()
@@ -280,8 +280,8 @@ pub fn group_members(leader: u32) -> Vec<u32> {
 
 /// Where a spawn lives: its process group and, when delegated, its cgroup.
 pub(super) struct Placement {
-    pid: u32,
-    cgroup: Option<PathBuf>,
+    pub(super) pid: u32,
+    pub(super) cgroup: Option<PathBuf>,
 }
 
 fn kill_pid(pid: u32, signal: rustix::process::Signal) {
@@ -293,7 +293,7 @@ fn kill_pid(pid: u32, signal: rustix::process::Signal) {
 /// Signal the whole spawn: every process of its cgroup (descendants that
 /// called `setsid` included), or, without a cgroup, its process group and
 /// every other member of its session.
-fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
+pub(super) fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     let raw = to_rustix(signal);
     match (target, &at.cgroup) {
         (SignalTarget::Process, _) => kill_pid(at.pid, raw),
@@ -314,7 +314,7 @@ fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     }
 }
 
-async fn read_some<R: AsyncRead + Unpin>(
+pub(super) async fn read_some<R: AsyncRead + Unpin>(
     pipe: &mut Option<R>,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
@@ -550,13 +550,13 @@ fn dummy_exit(id: SpawnId) -> Exit {
     }
 }
 
-fn cleanup(spec: &Path, status: &Path) {
+pub(super) fn cleanup(spec: &Path, status: &Path) {
     let _ = std::fs::remove_file(spec);
     let _ = std::fs::remove_file(spec.with_extension("json.tmp"));
     let _ = std::fs::remove_file(status);
 }
 
-enum Launch {
+pub(super) enum Launch {
     Applied(Box<crate::proto::Applied>),
     /// The failure and, if the launcher already exited, its status.
     Failed(StatusFailure, Option<ExitStatus>),
@@ -578,7 +578,7 @@ async fn until_killed(killed: &mut watch::Receiver<bool>) {
 /// it (#145 review): every wait also watches the kill flag, and a marked
 /// spawn fails at step `killed`, so the caller kills the launcher (not yet
 /// reaped: its PID cannot have been reused) before it can exec.
-async fn read_status(
+pub(super) async fn read_status(
     status: &pipe::Receiver,
     child: &mut Child,
     killed: &mut watch::Receiver<bool>,

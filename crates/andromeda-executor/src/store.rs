@@ -31,6 +31,9 @@ pub struct AuthorizedExecute {
     /// Personal-data paths a human granted for this call (`Approval` or
     /// `Operator` grants): they are not hidden.
     pub granted_personal: Vec<PathBuf>,
+    /// The hosts of the envelope's `Network` grants when T02 decided, for
+    /// an `allowlist` execution's proxy credential (T06 §4.9.3).
+    pub egress_hosts: Vec<String>,
 }
 
 /// The outcome of looking a call up.
