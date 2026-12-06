@@ -1,0 +1,34 @@
+# An arm64 board without DMI or a hypervisor node: nothing proves a boundary.
+arch = "aarch64"
+landlock_abi = 6
+euid = 950
+egress_proxy_running = true
+harness_attestation_level = "sandbox"
+host_channel = "none"
+
+[helper]
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "cgroup_limits", "landlock:6", "seccomp", "personal_data_hidden"]
+cgroup_delegated = true
+egress_filter = true
+selftest_failed = []
+
+[deploy]
+personal_mounts = []
+force_kind = ""
+
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+
+[expect]
+boundary = "unknown"
+kind = "personal"
+principal_separation = "full"
+egress_control = "enforced"
+sandbox_backend = "linux-landlock"
+degraded = ["boundary_unknown", "personal_data_unhidden"]
+cpu_limit_millis = 4000
+memory_limit_bytes = 8192000000

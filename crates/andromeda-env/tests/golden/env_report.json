@@ -55,7 +55,7 @@
   "egress_proxy_running": true,
   "mounts": [
     {"mount_point": "/", "fstype": "overlay", "root": "/", "class": "system", "rule": "M4 system mount", "reliability": "high"},
-    {"mount_point": "/var/lib/andromeda", "fstype": "ext4", "root": "/var/lib/docker/volumes/andromeda-state/_data", "class": "ours", "rule": "M5 state volume", "reliability": "high"}
+    {"mount_point": "/var/lib/andromeda", "fstype": "ext4", "root": "/var/lib/docker/volumes/andromeda-state/_data", "class": "ours", "rule": "M5 Andromeda volume", "reliability": "high"}
   ],
   "identity": {"kernel_uid": 950, "harness_uid": 951, "tool_uid": 1000},
   "notes": []

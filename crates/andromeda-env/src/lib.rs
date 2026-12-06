@@ -5,13 +5,19 @@
 //! `andromeda doctor --probe` (T10) replaces `andromeda hardware probe`; the
 //! posture modules below do not use them.
 
+pub mod collect;
+pub mod decide;
 pub mod footprint;
 mod hardware;
 pub mod hostfs;
 pub mod linux;
+pub mod overrides;
 mod probe;
+pub mod registry;
 pub mod report;
 
+pub use collect::{EnvProbe, LinuxProbe, ProbeContext, probe_for_current_platform};
+pub use decide::{Explain, PostureDecision, determine};
 pub use hardware::{
     BootInfo, CpuInfo, DeviceInfo, HardwareIdentity, HardwareReport, MemoryInfo, OsFamily,
 };

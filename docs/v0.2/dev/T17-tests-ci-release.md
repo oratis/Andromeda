@@ -637,6 +637,43 @@ jobs:
 fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需要另做周戳。arm64 的 VM 测试需要 KVM，
 `ubuntu-24.04-arm` 上是否可用**待核实**；不可用时 arm64 VM 只在夜间以 TCG 跑并不判启动时间。
 
+**现状（T17-5）**：[`images.yml`](../../../.github/workflows/images.yml) 有 `container` 与 `merge` 两个 job，`vm` 留给 T17-11（M3）。
+
+`container` 的矩阵是 amd64、arm64 两个架构，各在原生 runner 上运行；`profile` 写成 `[cli, gui]`，并用 `exclude` 去掉 `gui`，直到 T12-9。
+每一步在三种触发下的行为：
+
+| 步骤 | PR、手动触发 | push 到 main | schedule（夜间） |
+|---|---|---|---|
+| 建 `docker-container` builder，并在日志里记下 BuildKit 版本 | 是 | 是 | 是 |
+| 登录 ghcr.io | 否 | 是 | 是 |
+| `build.sh` | `--cache registry`（只读）`--output load` | `--cache registry --cache-write --output push-digest:ghcr.io/oratis/andromeda`，之后 `docker pull` 该 digest | `--cache registry --cache-write --output load -- --no-cache` |
+| `test-layer-budget.sh image`、`test-display-packages.sh`（仅 `cli`）、`test-setuid.sh`、`test-secrets.sh` | 是 | 是 | 是 |
+| `sudo test-container-boot.sh` | 是 | 是 | 是 |
+| `docker save` 并上传 `image-<profile>-<arch>`，保留 3 天，供 acceptance 复用 | 是 | 否 | 否 |
+| 上传 digest 文件 `digest-<profile>-<arch>` | 否 | 是 | 否 |
+| 上传证据（各脚本输出、`layer-budget.json`、buildx 元数据），`if: always()` | 是 | 是 | 是 |
+
+`merge`（只在 push main 时运行）：下载两个架构的 digest，确认两者都在，用 `docker buildx imagetools create` 打出 `ghcr.io/oratis/andromeda:sha-<7 位提交号>-<profile>`；
+只要有一个架构的 `container` 失败，`merge` 就不运行。
+
+与上文大纲的出入：
+
+- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。签名方式取决于 [README](../README.md) 的未决问题 Q9（是否接受 cosign 无密钥签名与公共透明日志），**待定**。Q9 定下之前，`sha-` 标签不带签名。
+- **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤，因为 `integrations/lisa/conformance/run.mjs` 与 `tests/policy-mapping.toml` 在本分支上都还不存在，由 T17-10 接上。
+  没有 `test-sbom.sh`，它随 T12-6 与 T17-12 加入。
+- **启动测试**：镜像里还没有 `andromeda-init`（T04-7），这时 `test-container-boot.sh` 以 77 退出。工作流把 77 显示为 notice，job 不失败；其他退出码照常失败。
+  这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
+- **触发路径**：在大纲的列表上补了实际进入镜像或影响判定的文件：`rust-toolchain.toml`、`.dockerignore`、`tests/mock-upstream/**`、`tests/tools/**`
+  （workspace 成员，构建要用）、`tests/footprint/budgets.toml`、`tests/footprint/image_size.py`。`pull_request` 与 `push` 各写一遍完整列表，不用 YAML 锚点。
+  `workflow_dispatch` 暂不带 `vm` 输入，因为还没有 `vm` job。
+- **写权限的范围**：登录、推送与写缓存还要求 `github.repository == 'oratis/Andromeda'`，所以 fork 上的 main 与夜间运行只构建和测试，不尝试写入。
+- **夜间运行**：夜间加 `--no-cache`。命中缓存的构建不会访问快照源与 npm registry，也就发现不了上游漂移；夜间构建完再把结果写回缓存。
+- **并发**：只有 PR 的运行会被同一 PR 更新的运行取消，main 上每个提交都保留自己的镜像。
+- **超时**：`tests/ci/timeout-chains.toml` 新增 `images.yml#container` 链，`test-container-boot.sh` 的 `BOOT_DEADLINE_SECONDS` 从脚本里解析。
+- **层大小的取法**：不用 `imagetools inspect --raw` 取层大小，见 T12 §4.8 的现状。
+- **ghcr 包的可见性**：`andromeda` 与 `andromeda-cache` 两个包若不是公开的，fork 的 PR 读不到缓存，buildx 只打印警告、照常构建。
+  T12-4 本地实测：缓存不存在时 ghcr 返回 403，构建照常完成。
+
 #### 4.8.3 `acceptance.yml`
 
 ```yaml
@@ -932,6 +969,8 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 | `andromeda-<版本>-arm64.apk` | `android` | 有 | APK 签名（T16）+ `SHA256SUMS` |
 | CLI 单独二进制 | `cli` | 由 `cargo auditable` 嵌入的数据生成 | `SHA256SUMS` |
 | GPL 源码包 | `sources` | — | `SHA256SUMS` |
+
+**签名待定（Q9）**：本节的签名方案尚未批准，取决于 [README](../README.md) 的 Q9 与本文 §9 问题 3。在此之前，`images.yml` 的 `merge`（T17-5）不签名。
 
 **签名工具（提议）**：cosign 无密钥模式（GitHub OIDC 换取短期证书，记录进 Sigstore 的透明日志）。理由：不需要保管长期私钥；
 验证命令可以写进发布说明：

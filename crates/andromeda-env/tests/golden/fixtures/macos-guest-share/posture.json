@@ -1,0 +1,38 @@
+{
+  "kind": "personal",
+  "boundary": "vm",
+  "principal_separation": "full",
+  "egress_control": "enforced",
+  "sandbox_backend": "linux-landlock",
+  "sandbox_features": [
+    {
+      "feature": "uid_separation"
+    },
+    {
+      "feature": "no_new_privs"
+    },
+    {
+      "feature": "rlimits"
+    },
+    {
+      "feature": "cgroup_limits"
+    },
+    {
+      "feature": "landlock",
+      "abi": 6
+    },
+    {
+      "feature": "seccomp"
+    },
+    {
+      "feature": "personal_data_hidden"
+    }
+  ],
+  "personal_mounts": [
+    "/mnt/host/Projects"
+  ],
+  "cpu_limit_millis": 2000,
+  "memory_limit_bytes": 6227701760,
+  "degraded": [],
+  "determined_at": "2026-12-03T15:00:02Z"
+}
