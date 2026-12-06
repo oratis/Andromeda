@@ -1,0 +1,3 @@
+engine="podman-5.4.2"
+name="andromeda"
+rootless=1

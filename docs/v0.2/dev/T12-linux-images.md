@@ -685,6 +685,11 @@ Delegate=yes                                 # cgroup 子树，用于逐进程�
 KillMode=control-group                       # 助手停止时它派生的全部进程一并终止
 Restart=on-failure
 RestartSec=1s
+# 助手与它派生的全部进程共同的系统调用下限（见下文；T06-19 的评估）
+SystemCallArchitectures=native
+SystemCallFilter=~keyctl add_key request_key io_uring_setup io_uring_enter io_uring_register userfaultfd bpf
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY
 
 [Install]
 WantedBy=multi-user.target
@@ -694,6 +699,33 @@ WantedBy=multi-user.target
 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP` 只给 apt 工作进程（T06 §4.4.3）：它在助手丢掉能力之前派生，缺了这三个就起不来，apt 通道随之不可用。主助手在第 7 步之后不再持有它们（`/proc/<pid>/status` 的检查见 T06 §4.4.2）。
 它的子进程就是 LISA 与全部 agent 负载，systemd 的文件系统隔离会被子进程继承，所以这里**刻意不加** `ProtectSystem`、`PrivateTmp`、
 `PrivateDevices` 一类指令：子进程的限制由沙箱启动器逐个施加，不能在单元层面一刀切（否则 `/workspace` 不可写、桌面打不开 `/dev/dri`）。
+
+**系统调用与地址族的下限。** 依据：T06-19 的评估（#199），由仓库所有者授权的协调会话决定（2026-12-06）。助手与 apt 工作进程本身不加进程内的 seccomp 过滤，T06-18 落地后再评估。
+这个单元里另加一个便宜的下限，它对助手及其派生的一切都生效（LISA、agent 负载、apt 通道），因为系统调用过滤会被继承：
+- **`SystemCallArchitectures=native`**：拒绝本机 ABI 以外的系统调用（x86-64 上的 x32 与 32 位兼容层）。启动器对工具的过滤本来就这样做。
+- **`SystemCallFilter=~…`**：拒绝内核密钥环（`keyctl`、`add_key`、`request_key`）、`io_uring_*`、`userfaultfd` 与 `bpf`。
+  - systemd 不接受通配符，所以三个 `io_uring_*` 分别列出。
+  - 这些都是常见的内核漏洞入口，沙箱里的工具与助手都不需要。
+- **`SystemCallErrorNumber=EPERM`**：被拒的调用返回 `EPERM`，而不是用缺省的 `SIGSYS` 杀掉进程。Node（libuv）与 liburing 会先试 `io_uring_setup`，失败后退回普通读写；用 `SIGSYS` 时 LISA 会崩溃。
+- **`RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY`**：工具与助手都不需要这些地址族，启动器对工具也已经拒绝 `AF_PACKET` 与 `AF_VSOCK`（T06 的 A13）。
+  macOS guest 的 vsock 通道走 `andromedad.service`，由它的 drop-in 加上 `AF_VSOCK`，不受这个单元影响。
+- **刻意不加 `RestrictNamespaces`、`~@mount` 与 `~@debug`**：系统调用过滤会被继承，这个单元之下要用到的都会被挡住：
+  - T06-18 的 apt 挂载命名空间（等仓库所有者决定）要调 `unshare(CLONE_NEWNS | CLONE_NEWPID)` 与 `mount`；
+  - 每次执行的网络或用户命名空间（T06 §4.9.1，备选）；
+  - 将来的 `debug` 策略（`ptrace`）。
+- **只管 VM**：这些指令只在 VM 的 systemd 单元里。容器形态的下限由运行时的 seccomp 配置决定（Docker 的默认配置已覆盖其中大部分），不在 T12 的范围。
+- **报告**：`require.seccomp = false` 的派生（启动器不装过滤器）在 VM 上仍在这个继承来的过滤器之下运行，而结果里的 `applied.seccomp` 是空的。报告的是启动器装了什么，不是进程实际受到的全部限制。
+- **测试**（单元文件落地时，T12-10 与 T12-12）：以工具身份探测证明不了什么，启动器的 `standard` 过滤器本来就对这些调用返回 `EPERM`、拒绝这些地址族，单元的下限缺了也照样通过。所以要测下限本身：
+  - **单元文件测试**（T12-10）：
+    - 断言四条指令的取值；
+    - 跑 `systemd-analyze verify`，并要求没有警告。systemd 遇到不认识的系统调用名只警告、跳过，一个拼写错误就会让下限悄悄变薄。
+  - **`ci-verify`**（§6.3，T12-12），在启动后的 VM 里：
+    - `systemctl show andromeda-sandbox-spawner.service -p SystemCallArchitectures -p SystemCallFilter -p SystemCallErrorNumber -p RestrictAddressFamilies` 与上面的取值一致；
+    - 助手进程（它自己不装过滤器）的 `/proc/<pid>/status` 是 `Seccomp: 2`，`Seccomp_filters` 至少为 1，这个过滤器只能来自单元；
+    - 一个 `require.seccomp = false` 的派生，那里只有单元的下限：`io_uring_setup`、`keyctl` 返回 `EPERM`，`socket(AF_PACKET)`、`socket(AF_VSOCK)` 返回 `EAFNOSUPPORT`；
+    - LISA 照常启动。没有 `SystemCallErrorNumber=EPERM` 时，下限的 `SIGSYS` 先于启动器的 `EPERM` 生效，会杀掉 LISA（libuv 先试 `io_uring_setup`）；
+    - 在这个单元之下跑一次 apt 通道安装和一次带终端的派生。VM 没有别的 CI 会走到它们。
+    - 以上都通过才输出 `ANDROMEDA_SPAWNER_FLOOR_OK phase=first-boot`。
 
 **其余单元与文件**：
 
@@ -770,6 +802,36 @@ cloud_final_modules: []
 Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二进制里的 Rust crate（二进制用 `cargo auditable` 构建并嵌入依赖清单，syft 能否读出**待核实**；
 读不出时由 `Cargo.lock` 另行生成并合并）。VM 产物对暂存目录做同样的扫描。
 
+**现状（T12-6）**：许可说明随镜像构建生成，内容断言由 [`test-sbom.sh`](../../../tests/images/test-sbom.sh) 完成。SBOM 本身由 T17-12 在 `images.yml` 里生成。
+
+- **Rust**：[`rust-licenses.py`](../../../images/linux/scripts/rust-licenses.py) 在 `rust-builder` 阶段紧接构建、单独一步运行，改说明不会触发重新编译。
+  它按 `cargo metadata` 找到每个二进制所属的 package，对每个 package 跑一次 `cargo about generate --format json --fail`（cargo-about 0.9.3，`--target` 取主机三元组），
+  合并后写出 `/usr/share/doc/andromeda/third-party/rust.html`。本仓库自己的 crate 由 `LICENSE` 覆盖，不列入。
+  配置 [`about.toml`](../../../images/linux/scripts/about.toml) 只列 workspace 实际用到的许可：Apache-2.0、MIT、BSD-3-Clause、ISC、Unicode-3.0，
+  都在 `deny.toml` 允许范围内；构建依赖与开发依赖不列入。
+- **核实结果，cargo auditable 多报**：syft 能读出 cargo auditable 的数据，arm64 的 SBOM 里有三个二进制的全部 crate。但 cargo auditable 0.7.8（目前最新）照抄 `cargo metadata` 的 resolve，
+  其中包括没有任何 package 启用的特性所带的可选依赖：toml 的 display 与 preserve_order、ed25519 的 pkcs8、regex-automata 的 perf-literal。
+  因此 SBOM 多列了 10 个没有编进二进制的 crate：`aho-corasick`、`base64ct`、`const-oid`、`der`、`equivalent`、`hashbrown` 0.17、`indexmap`、`pkcs8`、`spki`、`toml_writer`。
+  二进制里找不到它们的源码路径字符串；cargo-about 按特性解析后也不列它们。
+  `rust-licenses.py` 读取二进制里嵌入的清单（[`auditable.py`](../../../images/linux/scripts/auditable.py)，镜像构建与测试共用），把这些 crate 列在说明末尾的“列入 SBOM、未编入”一节，
+  使 SBOM 里的每个 crate 在说明里都有着落。反过来，cargo-about 列出、但二进制完全没记录的 crate 会让构建失败。cargo-about 额外列出的过程宏（二进制把它们记为构建期依赖）保留在说明里。
+  **“未编入”只限审过的 crate**（#183 review）：此前二进制记录了、cargo-about 没列的任何 crate 都会被放进这一节，没有证据表明它真的没编进去；
+  一次依赖更新让 cargo-about 漏掉一个确实链接进来的 crate，许可就会被省略，构建与检查照样通过。现在审过的集合提交在
+  [`rust-unlinked.txt`](../../../images/linux/scripts/rust-unlinked.txt)：每行一个 crate、一个版本系列（主版本号，1.0 以下为 `0.<次版本>`）和理由。
+  集合之外的 crate 让 `rust-licenses.py` 构建失败，`test-sbom.sh` 的“Rust notice”也只承认集合内的“未编入”。加入新条目前先用
+  `cargo tree -e normal --target <主机> -i <crate>` 确认没有启用的特性引入它。
+- **Node 与 npm**：在装 Node 与 LISA 的那一层（`os-cli`）里，`third-party/node/LICENSE` 复制自 Node 官方包；该文件也涵盖随 Node 附带的 npm、OpenSSL、ICU、V8 等。
+  [`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 写出 `third-party/npm.txt`，以 tab 分隔，每行是 LISA 及其每个已装 npm 包的名称、版本、许可与相对路径。
+  未声明许可的写 `UNKNOWN`；LISA 0.34.0 目前没有这种包。`test-sbom.sh` 把 `UNKNOWN` 当作没有许可（#183 review），LISA 新加一个不声明许可的依赖会让检查失败。
+- **`test-sbom.sh <镜像> <sbom.spdx.json>`** 读取 `docker export`（容器只创建、不启动）与 SBOM。它检查 SBOM 含有：
+  每个已安装 dpkg 包及其版本；lock 版本的 Node（`pkg:generic/node`）；lock 版本的 LISA；LISA 下的每个 npm 包；每个二进制嵌入的全部运行期 crate。
+  `andromeda`、`andromedad`、`andromeda-sandbox` 三个二进制都必须在（`andromeda-init` 在 T04-7 之前可缺），少一个，它的 crate 就无从检查。
+  它还检查镜像里有：`LICENSE`；`rust.html` 为上述每个第三方 crate 给出许可或列入“未编入”一节；`node/LICENSE` 与 Node 自带的 `LICENSE` 相同；
+  `npm.txt` 为每个 npm 包写了许可；每个已安装 dpkg 包都有 `/usr/share/doc/<包>/copyright`（跟随符号链接）。`debian:trixie-slim` 保留了这些 copyright 文件，上述“待核实”已有答案：190 个包全部有。
+- **实测**（2026-12-05，colima arm64）：SBOM 共 758 项，其中 190 个 deb、332 个 npm（含 Node 自带 npm 的包）、234 个按二进制计的 cargo 条目（112 个不同 crate）、1 个 Node。
+  `test-sbom.sh` 十项检查全部通过。`rust.html` 217 KB，列 106 个 crate、41 段许可文本，另有 10 个“未编入”。`npm.txt` 178 个包。
+  镜像压缩后 328,419,446 字节（增加 37 KB），Andromeda 层 4,785,802 字节。
+
 **许可义务**：
 
 | 组件 | 许可（概括） | 镜像内的做法 |
@@ -782,8 +844,58 @@ Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二
 | Debian 软件包（含 GPL、LGPL） | 各异 | 保留每个包的 `/usr/share/doc/<包>/copyright`（`debian:*-slim` 是否保留该文件**待核实**，测试断言其存在） |
 | Linux 内核（VM） | GPL-2.0 | 同下 |
 
-GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与版本，用 `apt-get source`（指向同一快照日期）取回，打成 `andromeda-<版本>-sources.tar`
-作为发布物，超过发布资产上限时推送为 OCI 制品。这是对义务的工程化理解，不是法律意见；正式发布前由项目所有者确认（§9 问题 5）。
+GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计，T12-14 实现）。这是对义务的工程化理解，不是法律意见。
+
+**收集。**
+- 源码包名与版本取自镜像里的 dpkg 数据库：`dpkg-query -W -f '${source:Package} ${source:Version}\n'`。重新构建过的二进制（`+bN`）版本与源码版本不同，所以不用二进制的版本。
+- 按这个精确版本从 snapshot.debian.org 取：`/mr/package/<源码包>/<版本>/srcfiles` 列出文件，按其中的 SHA-1 逐个下载并核对，或者用 `debsnap`。
+- 不用按快照日期的 `apt-get source`，它不能复现，原因有二：
+  - `apt-sources.sh` 只写了 `Types: deb`，没有 `deb-src`；
+  - Containerfile 不升级基础镜像，基础镜像带来的包可能比 `DEBIAN_SNAPSHOT` 旧，不在那一天的 Sources 索引里。
+- 源码包与架构无关：同一次提交的两个架构、两个 profile 合并去重后，打成一个 tar。
+
+**清单。** tar 附一份清单，列出：
+- 每个源码包的名称、版本与 `.dsc` 的 SHA-256；
+- 每个源码包对应哪些镜像与架构；
+- 由它构建的每个镜像的 digest，按 profile × 架构列出。
+
+同样的 digest 也写进制品的 OCI 注解：`org.opencontainers.image.revision` 为提交号，另一个注解列出镜像 digest。
+
+**OCI 制品（主渠道）。** 用 `oras push` 推到镜像所在的仓库 `ghcr.io/oratis/andromeda`，artifactType 提议为 `application/vnd.oratis.andromeda.sources.v1+tar`。标签与镜像的标签一一对应：
+
+| 镜像的标签 | 源码的标签 | 何时推送 |
+|---|---|---|
+| `:sha-<7 位提交号>-<profile>`（`images.yml`，每次推送 main，T17 §4.8.2） | `:sha-<7 位提交号>-sources` | 同一次运行 |
+| `:<版本>-<profile>`（`release.yml`，T17 §4.8.5） | `:<版本>-sources` | 发布 |
+| — | `:edge-sources` | 移动标签，指向 main 上最新一次推送的源码，只为方便查找 |
+
+- **先源码，后镜像。** 同一个 job 里先推源码，再给镜像打标签。源码推不出去，打标签这一步也失败，所以不会出现带标签、却没有对应源码的镜像。
+- **保留。** 只要还有由它构建的镜像带着标签，对应的源码制品就不删。清理任务（将来有的话）先删镜像的标签，再删 `:sha-<短号>-sources`，并核对清单里的镜像 digest 都已没有标签。同一个仓库并不自动给出相同的保留期：清理无标签的版本时，必须照这条规则来。
+- **关联镜像与源码。**
+  - 现在：靠标签的对应，以及源码清单和注解里的镜像 digest。
+  - 计划中（Q9）：镜像的 SBOM 证明记下源码制品的 digest。`images.yml` 现在不做 SBOM 证明，发布时的证明是 T17 §4.10 里等 Q9 的 cosign 步骤。
+  - OCI 1.1 的 referrers 不适用：它的 `subject` 只能指向一个 digest，而一个源码制品覆盖 2 个 profile × 2 个架构。ghcr 是否支持 referrers 也**待核实**。
+
+**后备：发布资产。** 只用于发布。OCI 制品推不出去时（推送失败，或某次发布没有镜像），同一个 tar 作为 GitHub Release 资产上传：
+- 单个资产上限 2 GiB，超出时按源码包分卷。
+- 发布说明写明源码在哪里、怎样取回（`oras pull` 命令或资产名）。
+- 私有的包同样接受推送，包是否公开不是推送失败的理由；公开与否是仓库所有者的操作。
+
+**VM 产物。** VM 只随发布出现：发布资产、`andromeda-vm` 仓库（T17 §4.8.5）、DMG。所以它的源码：
+- 覆盖 VM rootfs 的整个 dpkg 数据库，包括内核、`systemd-boot`，以及 initramfs 里的 busybox、klibc 等只在 VM 里的包；
+- 随发布推到 `andromeda-vm` 仓库的 `<版本>-sources`，并作为发布资产。
+上面"同一个仓库"的论证对 VM 不适用。
+
+**不在范围内的组件，以及原因：**
+- **Rust crate**：`deny.toml` 的许可允许列表里没有 GPL 或 LGPL，CI 跑 `cargo deny check licenses`。
+- **Node 运行时**：MIT。
+- **npm 包**：随源码分发（`node_modules` 原样保留，见上面的许可表）。另加一项检查（T12-14）：`third-party/npm.txt` 里不得有带预编译原生二进制（`.node` 文件）的 GPL 或 LGPL 条目，有就失败。
+
+**不采用书面提供**（GPLv2 §3b）：那样项目要在三年内按请求提供源码，构建也得足够可复现才能兑现。
+
+**分工。**
+- T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
+- T17-14，等 Q9（发布签名）定了再接：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
 
 ### 4.14 失败路径
 
@@ -917,6 +1029,7 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
 | [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败 |
+| [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
 
 与上表的出入：
 
@@ -955,6 +1068,7 @@ ANDROMEDA_VM_BOOT_OK phase=first-boot
 ANDROMEDA_STATE_VOLUME_OK phase=first-boot formatted=yes
 ANDROMEDA_DAEMON_READY_OK phase=first-boot
 ANDROMEDA_POSTURE_OK phase=first-boot boundary=vm
+ANDROMEDA_SPAWNER_FLOOR_OK phase=first-boot
 ANDROMEDA_GENERATION_OK phase=first-boot current=1
 ANDROMEDA_VM_BOOT_OK phase=reboot
 ANDROMEDA_STATE_VOLUME_OK phase=reboot formatted=no
@@ -966,7 +1080,7 @@ ANDROMEDA_VM_E2E_OK
 - 超时嵌套由 T17 的 `check_timeout_budget.py` 解析：单元 5 分钟 + 约 2 分钟启动开销 = 每次启动 7 分钟；两次 14 分钟 < 脚本的
   `BOOT_DEADLINE_SECONDS=1080`（18 分钟）< 工作流 job 的 `timeout-minutes`。
 - 直接引导用例：`-kernel …-vmlinuz -initrd …-initrd.img -append "$(cat …-cmdline.txt) andromeda.ci=1"`，`rootfs.ext4` 作第一块 virtio 盘，
-  只断言第一阶段的五个 marker。另以 `andromeda.platform=macos` 追加参数跑一次 arm64 用例，断言生成器生效（`andromedad` 以 macOS 配置启动、cloud-init 被 mask）。
+  只断言第一阶段的六个 marker。另以 `andromeda.platform=macos` 追加参数跑一次 arm64 用例，断言生成器生效（`andromedad` 以 macOS 配置启动、cloud-init 被 mask）。
 - （M5）升级用例：版本 N 的系统盘完成首次启动后换成 N+1 的系统盘、保留状态盘再启动，断言 `ANDROMEDA_UPGRADE_OK`、代际与审计链连续、
   `[[apt]]` 包被补装。
 
@@ -983,11 +1097,11 @@ ANDROMEDA_VM_E2E_OK
 | T12-7 | `update-pins.sh`（改写 `lisa.lock.toml` 的 `[node]` 与 Containerfile 的快照日期）；`check-pin-freshness.sh` 扫描新 Containerfile | T12-2、T17-4 | M1 | 2 人日 |
 | T12-8 | `[[apt]]` 启动时应用的镜像侧条件与容器测试第 11 项 | T04 的 `--apply-apt`、T08-10 | M2 | 1.5 人日 |
 | T12-9 | `os-gui`、`payload-gui`、`gui` 目标；`andromedad.gui.toml`、`desktop.gui.toml`、字体配置 | T13 的包清单 | M3 | 2 人日 |
-| T12-10 | VM 层与全部单元、`state-setup`、cloud-init、sshd 配置；单元文件测试 | T04、T06 | M3 | 4 人日 |
+| T12-10 | VM 层与全部单元、`state-setup`、cloud-init、sshd 配置；单元文件测试（含助手单元的四条下限与 `systemd-analyze verify`，§4.10） | T04、T06 | M3 | 4 人日 |
 | T12-11 | `build-disk.sh`（`disk`、`direct`、`macos` 三种格式）与 `repart.d`；两个架构 | T12-10 | M3 | 5 人日 |
-| T12-12 | `test-vm-boot.sh`、`ci-verify`、`qemu.sh` 的 arm64 支持；直接引导用例 | T12-11 | M3 | 4 人日 |
+| T12-12 | `test-vm-boot.sh`、`ci-verify`（含助手单元下限的探测、单元下的 apt 安装与终端派生，§4.10）、`qemu.sh` 的 arm64 支持；直接引导用例 | T12-11 | M3 | 4 人日 |
 | T12-13 | macOS guest：平台生成器、`andromedad.macos.toml`、`desktop.macos.toml`、`hvc0` 救援登录、`/mnt/host` 与 Rosetta 单元 | T14、T04-14 | M3 | 2.5 人日 |
-| T12-14 | GPL 源码包收集；VM 升级用例；发布集成 | T17-14 | M5 | 3 人日 |
+| T12-14 | GPL 源码包收集（snapshot.debian.org 上的精确源码版本）、清单与注解，`images.yml` 每次提交的 `:sha-<短号>-sources` 与 `:edge-sources`（先源码后镜像），npm 原生二进制检查；VM 升级用例；发布集成（`:<版本>-sources`、VM 源码、发布资产后备，等 Q9） | T17-14（仅发布集成） | M5 | 3 人日 |
 
 合计约 41 人日。
 
@@ -1003,7 +1117,7 @@ ANDROMEDA_VM_E2E_OK
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
 | `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 
-不在本批范围、也未装入的：`/usr/share/doc/andromeda/third-party/**` 与 SBOM（T12-6）、`gui` 与 VM 目标（T12-9 起）。
+不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
 T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。
 
 ## 8. 完成定义
@@ -1012,7 +1126,7 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 - §6.2 全部断言在两个架构上通过；G-F1、G-E1 在每次构建中执行；
 - VM 的 raw、qcow2、直接引导与 macOS 产物在两个架构上由 §6.3 验证，marker 序列通过；
 - 层与体积预算由 `test-layer-budget.sh` 强制，实测值进入 `budgets.toml` 的校准记录；
-- 每个发布物都有 SBOM，覆盖 dpkg、Node、npm、Rust 四类组件；GPL 源码包随发布提供；
+- 每个发布物都有 SBOM，覆盖 dpkg、Node、npm、Rust 四类组件；GPL 源码包作为 OCI 制品与镜像并列提供，推送不了时作为发布资产提供；
 - 两个基础镜像 digest、快照日期、Node 校验和都有自动刷新路径，且至少一次刷新 PR 已被实际提出（supply-chain.md 的验收信号）。
 
 ## 9. 未决问题
@@ -1021,7 +1135,8 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 2. **通用 VM 是否预装 cloud-init。** 它带一批 Python 依赖并可能拉长启动时间；不装则云主机上只能靠预置的 SSH 公钥登录。倾向：装。
 3. **arm64 托管 runner 的可用性与费用**，决定 §4.7 用原生构建还是交叉编译退路。
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
-5. **GPL 源码提供方式**：发布资产、OCI 制品，还是书面提供。需要项目所有者确认。
+5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06）。不采用书面提供。
+   理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 Q9 与 T17-14。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
 7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A）。T06 §10 第 9 条与本文 §4.15 由此一致。
    `cli` 的 `os-cli` 阶段在装包的同一层里对这 13 个文件 `chmod u-s,g-s`（不删文件、不新增层），构建时再查一遍；[`setuid.allow`](../../../tests/images/setuid.allow) 清空，`test-setuid.sh` 对任何 setuid/setgid 文件都失败。
