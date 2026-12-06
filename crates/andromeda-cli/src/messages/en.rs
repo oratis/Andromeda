@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, Step, Who,
+    ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg,
+    Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -272,6 +273,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Gen(message) => generation(message),
+        Msg::Change(message) => change(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -1020,4 +1022,154 @@ fn gen_source(source: &GenSource) -> String {
         GenSource::Other { kind: Some(kind) } => kind.clone(),
         GenSource::Other { kind: None } => "unknown".to_owned(),
     }
+}
+
+/// `andromeda change` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn change(message: &ChangeMsg) -> String {
+    let or_none = |text: &str| {
+        if text.is_empty() {
+            "none".to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    match message {
+        ChangeMsg::ListColumns => "ID\tSTATE\tBASE\tPROPOSER\tTITLE".to_owned(),
+        ChangeMsg::NoChanges => "no changes match".to_owned(),
+        ChangeMsg::Head { id, state, title } => match title {
+            Some(title) => format!("Change {id} · {state} · {title}"),
+            None => format!("Change {id} · {state}"),
+        },
+        ChangeMsg::Facts {
+            base,
+            proposer,
+            tainted,
+        } => {
+            let base = base.map_or_else(|| "—".to_owned(), |base| base.to_string());
+            let proposer = proposer.as_deref().unwrap_or("—");
+            let taint = if *tainted {
+                " · from a tainted session"
+            } else {
+                ""
+            };
+            format!("on generation {base} · proposed by {proposer}{taint}")
+        }
+        ChangeMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "executable content"
+            } else {
+                "no executable content"
+            };
+            format!(
+                "{ring} · {} · {executable} · new egress: {}",
+                or_none(kinds),
+                or_none(egress)
+            )
+        }
+        ChangeMsg::Finding {
+            severity,
+            code,
+            path,
+            message,
+        } => {
+            let path = path
+                .as_deref()
+                .map(|path| format!(" {path}"))
+                .unwrap_or_default();
+            let message = message
+                .as_deref()
+                .map(|message| format!(": {message}"))
+                .unwrap_or_default();
+            format!("  {severity} {code}{path}{message}")
+        }
+        ChangeMsg::Decision { effect, reasons } => {
+            if reasons.is_empty() {
+                format!("policy: {effect}")
+            } else {
+                format!("policy: {effect} ({reasons})")
+            }
+        }
+        ChangeMsg::Operation {
+            op,
+            domain,
+            path,
+            mode,
+        } => match mode {
+            Some(mode) => format!("  {op} {domain}/{path} {mode}"),
+            None => format!("  {op} {domain}/{path}"),
+        },
+        ChangeMsg::Digest { digest } => format!("digest {digest}"),
+        ChangeMsg::Effects {
+            restarts,
+            egress,
+            secrets,
+            install,
+            remove,
+        } => format!(
+            "Effects: restarts {} · new egress {} · new secret references {} · installs {} · removes {}",
+            or_none(restarts),
+            or_none(egress),
+            or_none(secrets),
+            or_none(install),
+            or_none(remove)
+        ),
+        ChangeMsg::Confirmation { needed: true, why } => {
+            if why.is_empty() {
+                "A person must approve it before it can be applied.".to_owned()
+            } else {
+                format!("A person must approve it before it can be applied: {why}")
+            }
+        }
+        ChangeMsg::Confirmation { needed: false, .. } => {
+            "No approval needed; `andromeda change apply` applies it.".to_owned()
+        }
+        ChangeMsg::Withdrawn { id } => format!("Change {id} is withdrawn."),
+        ChangeMsg::Applied {
+            id,
+            state,
+            generation,
+        } => match (state, generation) {
+            (_, Some(generation)) => format!("Change {id} is applied as generation {generation}."),
+            (Some(state), None) => format!("Change {id}: {state}."),
+            (None, None) => format!("Change {id} was sent for applying."),
+        },
+        ChangeMsg::NoDigest => {
+            "andromedad gave no digest for this change, so it cannot be applied safely".to_owned()
+        }
+        ChangeMsg::NoCurrent => "andromedad reports no current generation".to_owned(),
+        ChangeMsg::NoDomain => {
+            "the directory has neither andromeda/ nor lisa/ (the scaffold's two domains)".to_owned()
+        }
+        ChangeMsg::NothingChanged => {
+            "the directory has the content of the current generation: nothing to propose".to_owned()
+        }
+        ChangeMsg::TooManyOperations { count } => {
+            format!("{count} operations; a change has at most 256")
+        }
+        ChangeMsg::TooLarge { bytes } => {
+            format!(
+                "{} of new content; a change has at most 8 MiB",
+                bytes_text(*bytes)
+            )
+        }
+        ChangeMsg::FileTooLarge { path } => format!("{path} is over 2 MiB, the limit for one file"),
+        ChangeMsg::NotAFile { path } => {
+            format!("{path} is not a regular file (symlinks are not followed)")
+        }
+        ChangeMsg::BadPath { path } => {
+            format!("{path}: the path is not UTF-8 or is longer than 512 bytes")
+        }
+        ChangeMsg::BadTitle => "the title must be 1-120 characters".to_owned(),
+        ChangeMsg::Unreadable { path, error } => format!("cannot read {path}: {error}"),
+    }
+}
+
+fn bytes_text(value: u64) -> String {
+    super::bytes(value)
 }

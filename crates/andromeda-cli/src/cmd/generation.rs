@@ -296,7 +296,7 @@ fn show(context: &Context, generation: u64) -> Result<(), CliError> {
 
 /// The lines of a `files` list (T08 §4.11): a header per file, then its
 /// diff (each line sanitized) or its size and digest.
-fn file_lines(output: Output, files: &[Value]) -> Vec<String> {
+pub(crate) fn file_lines(output: Output, files: &[Value]) -> Vec<String> {
     let render = |message: GenMsg| output.render(&Msg::Gen(message));
     let text = |value: &Value| value.as_str().map_or_else(|| "?".to_owned(), sanitize_line);
     let mut lines = Vec::new();

@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, Step, Who,
+    ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg,
+    Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -237,6 +238,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
         Msg::Gen(message) => generation(message),
+        Msg::Change(message) => change(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -885,5 +887,138 @@ fn gen_source(source: &GenSource) -> String {
         GenSource::FactoryUpdate => "出厂层更新".to_owned(),
         GenSource::Other { kind: Some(kind) } => kind.clone(),
         GenSource::Other { kind: None } => "未知".to_owned(),
+    }
+}
+
+/// `andromeda change`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn change(message: &ChangeMsg) -> String {
+    let or_none = |text: &str| {
+        if text.is_empty() {
+            "无".to_owned()
+        } else {
+            text.to_owned()
+        }
+    };
+    match message {
+        ChangeMsg::ListColumns => "ID\t状态\t基于代际\t提出者\t标题".to_owned(),
+        ChangeMsg::NoChanges => "没有匹配的变更".to_owned(),
+        ChangeMsg::Head { id, state, title } => match title {
+            Some(title) => format!("变更 {id} · {state} · {title}"),
+            None => format!("变更 {id} · {state}"),
+        },
+        ChangeMsg::Facts {
+            base,
+            proposer,
+            tainted,
+        } => {
+            let base = base.map_or_else(|| "—".to_owned(), |base| base.to_string());
+            let proposer = proposer.as_deref().unwrap_or("—");
+            let taint = if *tainted {
+                " · 来自有污点的会话"
+            } else {
+                ""
+            };
+            format!("基于代际 {base} · 提出者 {proposer}{taint}")
+        }
+        ChangeMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "含可执行内容"
+            } else {
+                "不含可执行内容"
+            };
+            format!(
+                "{ring} · {} · {executable} · 新增出网：{}",
+                or_none(kinds),
+                or_none(egress)
+            )
+        }
+        ChangeMsg::Finding {
+            severity,
+            code,
+            path,
+            message,
+        } => {
+            let path = path
+                .as_deref()
+                .map(|path| format!(" {path}"))
+                .unwrap_or_default();
+            let message = message
+                .as_deref()
+                .map(|message| format!("：{message}"))
+                .unwrap_or_default();
+            format!("  校验 {severity} {code}{path}{message}")
+        }
+        ChangeMsg::Decision { effect, reasons } => {
+            if reasons.is_empty() {
+                format!("策略判定：{effect}")
+            } else {
+                format!("策略判定：{effect}（{reasons}）")
+            }
+        }
+        ChangeMsg::Operation {
+            op,
+            domain,
+            path,
+            mode,
+        } => match mode {
+            Some(mode) => format!("  {op} {domain}/{path} {mode}"),
+            None => format!("  {op} {domain}/{path}"),
+        },
+        ChangeMsg::Digest { digest } => format!("摘要 {digest}"),
+        ChangeMsg::Effects {
+            restarts,
+            egress,
+            secrets,
+            install,
+            remove,
+        } => format!(
+            "影响：重启 {} · 新增出网 {} · 新引用的密钥 {} · 安装 {} · 移除 {}",
+            or_none(restarts),
+            or_none(egress),
+            or_none(secrets),
+            or_none(install),
+            or_none(remove)
+        ),
+        ChangeMsg::Confirmation { needed: true, why } => {
+            if why.is_empty() {
+                "需要人批准后才能应用。".to_owned()
+            } else {
+                format!("需要人批准后才能应用：{why}")
+            }
+        }
+        ChangeMsg::Confirmation { needed: false, .. } => {
+            "无需批准；用 `andromeda change apply` 应用。".to_owned()
+        }
+        ChangeMsg::Withdrawn { id } => format!("已撤回变更 {id}。"),
+        ChangeMsg::Applied {
+            id,
+            state,
+            generation,
+        } => match (state, generation) {
+            (_, Some(generation)) => format!("变更 {id} 已应用为代际 {generation}。"),
+            (Some(state), None) => format!("变更 {id}：{state}。"),
+            (None, None) => format!("变更 {id} 已提交应用。"),
+        },
+        ChangeMsg::NoDigest => "andromedad 没有给出这个变更的摘要，无法安全应用".to_owned(),
+        ChangeMsg::NoCurrent => "andromedad 没有给出当前代际".to_owned(),
+        ChangeMsg::NoDomain => "目录里既没有 andromeda/ 也没有 lisa/（脚手架的两个域）".to_owned(),
+        ChangeMsg::NothingChanged => "目录内容与当前代际相同，没有可提出的变更".to_owned(),
+        ChangeMsg::TooManyOperations { count } => {
+            format!("共 {count} 个操作；一个变更最多 256 个")
+        }
+        ChangeMsg::TooLarge { bytes } => {
+            format!("新内容共 {}；一个变更最多 8 MiB", super::bytes(*bytes))
+        }
+        ChangeMsg::FileTooLarge { path } => format!("{path} 超过单个文件 2 MiB 的上限"),
+        ChangeMsg::NotAFile { path } => format!("{path} 不是普通文件（不跟随符号链接）"),
+        ChangeMsg::BadPath { path } => format!("{path}：路径不是 UTF-8，或长于 512 字节"),
+        ChangeMsg::BadTitle => "标题须为 1–120 个字符".to_owned(),
+        ChangeMsg::Unreadable { path, error } => format!("无法读取 {path}：{error}"),
     }
 }

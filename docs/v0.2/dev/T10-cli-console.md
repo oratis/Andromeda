@@ -451,7 +451,7 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 
 “待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
 
-现状（T10-13 的 `gen`，[`cmd/generation.rs`](../../../crates/andromeda-cli/src/cmd/generation.rs)；`change`、`session` 另提）：
+现状（T10-13 的 `gen` 与 `change`，[`cmd/generation.rs`](../../../crates/andromeda-cli/src/cmd/generation.rs)、[`cmd/change.rs`](../../../crates/andromeda-cli/src/cmd/change.rs)；`session` 另提）：
 
 - 按 T08 §4.10–§4.11 的线上格式。代际的 `meta.json` 以 T08-11（#244）的 `store::generation::Meta` 为准，差异的 `files` 以 T08-12（#222）的预览格式为准，
   变更来源以 T08-7（#269）为准。`andromedad` 的路由还没有接上这些端点，对真守护进程今天得到 404（退出 7）。
@@ -464,6 +464,16 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
   没有终端且没有全局 `--yes` 时退出 6，不发请求。之后 `POST /v2/generations/rollback {"to": M}`，输出新代际号与验证结果（应答里没有时省略）。
   T10 示例里按部件归纳的说明（“移除 1 个工具……会重启 lisa”）没有做：差异里没有部件归类，只给文件数。
 - `gen pin|unpin N`、`gen mark-good [N]`（缺省为当前代际）：各发一个 `POST`。`--json` 时各子命令原样输出应答体。
+- `change list [--state S]`、`change show ID [--diff]`：同时认 §4.5 的线上 `change` 对象与 T08-7（#269）存下的记录（`proposal` 嵌在里面）；
+  `show` 给出状态、标题、基于的代际、提出者与污点、归类（环、类别、是否可执行、新增出网）、校验发现、策略判定与原因、每个操作和摘要；`--diff` 另取预览的 `files`。
+- `change preview ID`：文件差异（同 `gen diff`），再给影响（重启、新增出网、新引用的密钥、安装与移除的软件包）与是否需要人批准及原因。`change withdraw ID` 发一个 `POST`。
+- `change apply ID`：先 `GET` 取变更的 `digest`，作为 `expected_digest` 发回（T10 §4.6.4），所以应用的就是看到的内容；取不到摘要时不发。
+- `change propose --from DIR --title T`：`DIR/andromeda/…`、`DIR/lisa/…` 是这两个域的目标内容（脚手架的布局），与当前代际的条目比较：新增或内容、权限不同的文件为 `put`
+  （有可执行位为 `0755`，否则 `0644`，内容以标准 base64 编码，CLI 自带编码器，不引入依赖），`DIR` 给出的域里当前有而 `DIR` 没有的条目为 `delete`，没给出的域不动。
+  只读普通文件，符号链接等一律拒绝（不跟随）；发送前按 T08 §4.5 检查操作数 1–256、单文件 2 MiB、总量 8 MiB、路径 512 字节与标题 1–120 字符，任一不符为用法错误，不发请求。
+  基于的代际取 `GET /v2/generations` 的 `current`；operator 提交时不带 `session`。
+- 测试（`tests/change.rs`）：列表与 `show --diff` 读存下的记录、标题里的转义序列被显示而不执行、`apply` 发回 `show` 给出的摘要、预览的影响与需要批准、撤回、
+  `propose` 发出的操作（新增、可执行、未变的不发、缺少的删除）以及拒绝的情形（没有域目录、没有差异、符号链接、标题过长），拒绝时不发请求。
 - 测试（`tests/generation.rs`，真实二进制 + 模拟 `andromedad`）：列表的标记与来源、`show` 的检查与条目以及标题里的转义序列、差异的净化与二进制、
   回滚的说明与确认（无终端无 `--yes` 不发请求）、`--last-good` 与 `--previous` 的目标、拒绝回滚到当前代际、固定与标记良好的路径。
 

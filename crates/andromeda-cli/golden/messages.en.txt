@@ -171,6 +171,39 @@
 [Gen::Source] factory update
 [Gen::Source] imported
 [Gen::Source] unknown
+[Change::ListColumns] ID	STATE	BASE	PROPOSER	TITLE
+[Change::NoChanges] no changes match
+[Change::Head] Change 5d21aa07-0000-4000-8000-000000000000 · awaiting_approval · 新增 repo_digest 工具
+[Change::Head] Change 5d21aa07 · applied
+[Change::Facts] on generation 17 · proposed by harness · from a tainted session
+[Change::Facts] on generation — · proposed by —
+[Change::Classification] ring2 · tool · executable content · new egress: api.github.com
+[Change::Classification] ring1 · policy_rule · no executable content · new egress: none
+[Change::Finding]   warning secret_missing tools/x/tool.toml: the secret github_token is not stored yet
+[Change::Finding]   error invalid_change
+[Change::Decision] policy: ask (executable_content: the change has executable content)
+[Change::Decision] policy: allow
+[Change::Operation]   put andromeda/tools/repo_digest/repo-digest 0755
+[Change::Operation]   delete lisa/skills/old/SKILL.md
+[Change::Digest] digest 0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e
+[Change::Effects] Effects: restarts lisa · new egress api.github.com · new secret references github_token · installs ripgrep · removes none
+[Change::Effects] Effects: restarts none · new egress none · new secret references none · installs none · removes none
+[Change::Confirmation] A person must approve it before it can be applied: executable_content: the change has executable content
+[Change::Confirmation] No approval needed; `andromeda change apply` applies it.
+[Change::Withdrawn] Change 5d21aa07 is withdrawn.
+[Change::Applied] Change 5d21aa07 is applied as generation 18.
+[Change::Applied] Change 5d21aa07 was sent for applying.
+[Change::NoDigest] andromedad gave no digest for this change, so it cannot be applied safely
+[Change::NoCurrent] andromedad reports no current generation
+[Change::NoDomain] the directory has neither andromeda/ nor lisa/ (the scaffold's two domains)
+[Change::NothingChanged] the directory has the content of the current generation: nothing to propose
+[Change::TooManyOperations] 300 operations; a change has at most 256
+[Change::TooLarge] 8.6 MiB of new content; a change has at most 8 MiB
+[Change::FileTooLarge] /tmp/new/andromeda/tools/x/big is over 2 MiB, the limit for one file
+[Change::NotAFile] /tmp/new/lisa/skills/x/link is not a regular file (symlinks are not followed)
+[Change::BadPath] /tmp/new/andromeda/x: the path is not UTF-8 or is longer than 512 bytes
+[Change::BadTitle] the title must be 1-120 characters
+[Change::Unreadable] cannot read /tmp/new/andromeda: Permission denied (os error 13)
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
