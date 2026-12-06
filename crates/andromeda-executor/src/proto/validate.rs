@@ -118,7 +118,7 @@ impl SpawnRequest {
     ///
     /// # Errors
     /// Returns the first violated rule in the order H6, H7, H8, H10, H11,
-    /// then the label check (reported under H1).
+    /// then the stdio plan and the label checks (reported under H1).
     pub fn validate_shape(&self) -> Result<(), ShapeError> {
         // H6: program and arguments.
         if self.program.is_empty() || self.program.contains('\0') {
@@ -175,11 +175,25 @@ impl SpawnRequest {
         // H10: compile-time ceilings.
         check_limits(&self.limits)?;
 
-        // H11: only services survive their connection.
+        // H11: only services survive their connection, and never with a
+        // terminal: a terminal is its connection's (T06-18), and a later
+        // `attach` could not be told that its frames are `pty` frames.
         if self.on_disconnect == OnDisconnect::Detach && self.kind != SpawnKind::Service {
             return Err(invalid(
                 "H11",
                 "on_disconnect = detach requires kind = service",
+            ));
+        }
+        if self.on_disconnect == OnDisconnect::Detach && self.stdio.names_pty() {
+            return Err(invalid("H11", "a terminal requires on_disconnect = kill"));
+        }
+
+        // The stdio plan: per-stream modes, or one terminal for all three
+        // streams with a size in 1..=4096 (decoding enforces the same).
+        if !self.stdio.is_consistent() {
+            return Err(invalid(
+                "H1",
+                "a terminal must be stdin, stdout and stderr alike, with rows and cols in 1..=4096",
             ));
         }
 

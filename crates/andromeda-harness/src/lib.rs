@@ -8,5 +8,9 @@ pub mod store;
 
 pub use manifest::harness::{BudgetWindow, Budgets, HarnessToml, PostureOverrides, Warning};
 pub use manifest::packages::{PackageDiff, PackageEntry, PackagesToml};
+pub use manifest::service::{
+    RESERVED_SERVICE_NAMES, ReadyKind, ReadySpec, RestartPolicy, ServiceAccount, ServiceManifest,
+    ServiceSource, StopSignal, StopSpec, start_order,
+};
 pub use manifest::tool::{RESERVED_PREFIX, ToolFacts, ToolManifest};
 pub use manifest::{ManifestError, ManifestErrorKind};
