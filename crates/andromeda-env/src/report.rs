@@ -191,6 +191,44 @@ pub struct SandboxFacts {
     pub caps: Vec<String>,
     pub selftest_failed: Vec<String>,
     pub namespaces: NamespaceFacts,
+    /// The root package channel (T06 §4.4.3): its configured mode and
+    /// whether the helper offers it, copied from the helper's
+    /// `root_package_manager` report. Absent when not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_channel: Option<PackageChannelFacts>,
+}
+
+/// `[spawner] allow_root_package_manager` as the helper resolved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageChannelMode {
+    Off,
+    Auto,
+    On,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageChannelFacts {
+    pub mode: PackageChannelMode,
+    pub available: bool,
+    /// Why the channel is withdrawn until an operator clears it (T06
+    /// §4.4.3, the helper's `root_package_manager.withdrawn`). Absent when
+    /// it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<PackageChannelWithdrawn>,
+}
+
+/// T06's `ChannelWithdrawn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageChannelWithdrawn {
+    /// A run changed a protected file that could not be put back.
+    Integrity,
+    /// What a run did is not known: its worker died and its processes may
+    /// have outlived it, or the journal cannot be trusted. Nothing was put
+    /// back.
+    IntegrityUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +239,8 @@ pub struct MountFinding {
     /// The `root` field of mountinfo: the source path inside its filesystem.
     pub root: String,
     pub class: MountClass,
-    /// Classification rule `M1`–`M7` and a short reason.
+    /// Classification rule `M0`–`M7` and a short reason, one of
+    /// `linux::mounts::RULES`.
     pub rule: String,
     /// `None` for M7: the mount is only reported, nothing is concluded.
     pub reliability: Option<Reliability>,
@@ -231,7 +270,14 @@ pub struct EnvReport {
     pub sandbox: Option<SandboxFacts>,
     pub harness_attestation: Option<IsolationAttestation>,
     pub egress_proxy_running: bool,
-    pub mounts: Vec<MountFinding>,
+    /// `None` when the mount table could not be read: unknown, which the
+    /// posture decision treats as possibly personal, never as no mounts.
+    pub mounts: Option<Vec<MountFinding>>,
+    /// Declared personal paths (normalized) that T06 cannot hide: missing,
+    /// not checkable or with a symlink on the way. The posture does not
+    /// claim `PersonalDataHidden` while there is one (T07 §4.3.5, §4.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_unhideable: Vec<PathBuf>,
     pub identity: IdentityFinding,
     /// Read failures and cross-check disagreements, for the operator.
     pub notes: Vec<String>,
@@ -244,7 +290,8 @@ impl EnvReport {
     /// the same digest whenever they were collected (T07 §4.8).
     ///
     /// # Errors
-    /// Fails when a mount path is not UTF-8.
+    /// Fails only for a report built by hand with a mount path that is not
+    /// UTF-8: the collector shows invalid bytes as U+FFFD (rule M0).
     pub fn digest(&self) -> Result<String, serde_json::Error> {
         use sha2::{Digest, Sha256};
         let serde_json::Value::Object(mut fields) = serde_json::to_value(self)? else {

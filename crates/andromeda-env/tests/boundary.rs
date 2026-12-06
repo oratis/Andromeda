@@ -201,6 +201,23 @@ fn the_last_root_mount_decides_overlay_root() {
 }
 
 #[test]
+fn a_fuse_overlayfs_root_is_an_overlay_root() {
+    // Rootless Podman without native overlay: FUSE types are reported as
+    // fuse.<subtype>, never as the bare subtype.
+    for (fstype, expected) in [
+        ("fuse.fuse-overlayfs", vec!["overlay_root"]),
+        ("fuse-overlayfs", vec![]),
+        ("fuse.sshfs", vec![]),
+    ] {
+        let tree = Tree::new().file(
+            "/proc/self/mountinfo",
+            &format!("1000 900 0:80 / / rw,nodev,noatime - {fstype} fuse-overlayfs rw,user_id=0\n"),
+        );
+        assert_eq!(x86(&tree).1, expected, "{fstype}");
+    }
+}
+
+#[test]
 fn virtual_machines() {
     let kvm = kvm_dmi(Tree::new())
         .file("/proc/1/comm", "systemd\n")

@@ -1,0 +1,508 @@
+//! The listener and G1–G9 of the request pipeline (T05 §4.6.3). What comes
+//! after admission (attribution, model admission, budgets, the upstream
+//! request and metering, G10–G16) is a [`Forward`] that `andromedad` plugs
+//! in (T05-8, T05-10); this module never talks to an upstream itself.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use chrono::Utc;
+use http::{HeaderMap, Request, Response, StatusCode, header};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use super::auth::{FailureLimiter, Peer, PeerUid, authenticate, presented};
+use super::body::{Prepared, check_content_type, prepare};
+use super::handoff::{
+    ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
+};
+use super::refusal::Refusal;
+use super::route::{Target, parse_target, provider};
+use crate::config::GatewayConfig;
+use crate::registry::{CompiledModels, Provider};
+use crate::secrets::SecretStore;
+use crate::token::{TokenMatch, TokenStore};
+
+/// G1: how long a client may take to send the request line and headers.
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bodies larger than this are parsed on the blocking pool (T05 §4.6.3).
+const BLOCKING_PARSE_BYTES: usize = 256 * 1024;
+/// The body memory quota is counted in KiB, so it fits a semaphore.
+const QUOTA_UNIT: u64 = 1024;
+/// How long a client may take to send a whole request body (G6): a slow
+/// body would otherwise hold its quota share and a connection for ever.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// The headers that carry a gateway token (§4.6.2), removed after G4 so no
+/// later stage can log or forward the token.
+const TOKEN_HEADERS: [&str; 3] = ["authorization", "x-api-key", "x-goog-api-key"];
+
+/// A response body: whole for the gateway's own answers, streamed for the
+/// upstream's (T05-8).
+pub type GatewayBody = BoxBody<Bytes, std::io::Error>;
+
+/// A request that passed G1–G9. The gateway token is gone from it: its
+/// headers and Gemini's `key` were removed after G4, and `Debug` prints
+/// header names and the body's size only.
+pub struct Admitted {
+    pub target: Target,
+    /// The provider as the request's registry generation has it.
+    pub provider: Provider,
+    pub prepared: Prepared,
+    pub token: TokenMatch,
+    /// The client's headers without the token headers. The upstream request
+    /// is rebuilt from an allowlist (T05 §4.6.5), never forwarded wholesale.
+    pub headers: HeaderMap,
+    pub remote: SocketAddr,
+    /// Holds the request's share of the body memory quota until the
+    /// forwarder drops it (G16 releases it).
+    pub quota: OwnedSemaphorePermit,
+}
+
+impl std::fmt::Debug for Admitted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.keys().map(http::HeaderName::as_str).collect();
+        formatter
+            .debug_struct("Admitted")
+            .field("target", &self.target)
+            .field("provider", &self.prepared.provider)
+            .field("model", &self.prepared.model)
+            .field("stream", &self.prepared.stream)
+            .field("body_bytes", &self.prepared.body.len())
+            .field("token", &(self.token.id, self.token.label))
+            .field("headers", &names)
+            .field("remote", &self.remote)
+            .field("quota_kib", &self.quota.num_permits())
+            .finish_non_exhaustive()
+    }
+}
+
+/// G10–G16, provided by `andromedad`.
+pub trait Forward: Send + Sync + 'static {
+    fn forward(
+        &self,
+        request: Admitted,
+    ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>>;
+}
+
+/// What the gateway is built from.
+pub struct GatewayParts {
+    pub config: GatewayConfig,
+    pub models: Arc<CompiledModels>,
+    pub tokens: Arc<TokenStore>,
+    pub secrets: Arc<SecretStore>,
+    /// How the peer uid is found; `None` takes the platform's own
+    /// (`/proc/net/tcp*` on Linux) and, where there is none, leaves tokens
+    /// unbound (T05 §4.6.2: the posture report says so).
+    pub peer: Option<Arc<dyn PeerUid>>,
+    pub forward: Arc<dyn Forward>,
+    /// The egress proxy sharing the listener; `None` answers every
+    /// non-origin-form request 400.
+    pub handoff: Option<Arc<dyn Handoff>>,
+}
+
+/// The model gateway on its listener.
+pub struct Gateway {
+    config: GatewayConfig,
+    models: RwLock<Arc<CompiledModels>>,
+    tokens: Arc<TokenStore>,
+    secrets: Arc<SecretStore>,
+    peer: Option<Arc<dyn PeerUid>>,
+    forward: Arc<dyn Forward>,
+    handoff: Option<Arc<dyn Handoff>>,
+    stopped: AtomicBool,
+    failures: FailureLimiter,
+    connections: Arc<Semaphore>,
+    body_memory: Arc<Semaphore>,
+    /// [`BODY_TIMEOUT`], in milliseconds; tests shorten it.
+    body_timeout_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Gateway {
+    #[must_use]
+    pub fn new(parts: GatewayParts) -> Arc<Self> {
+        let connections = usize::try_from(parts.config.max_connections).unwrap_or(usize::MAX);
+        let memory = usize::try_from(parts.config.body_memory_bytes.div_ceil(QUOTA_UNIT))
+            .unwrap_or(usize::MAX)
+            .min(Semaphore::MAX_PERMITS);
+        Arc::new(Self {
+            config: parts.config,
+            models: RwLock::new(parts.models),
+            tokens: parts.tokens,
+            secrets: parts.secrets,
+            peer: parts.peer.or_else(platform_peer),
+            forward: parts.forward,
+            handoff: parts.handoff,
+            stopped: AtomicBool::new(false),
+            failures: FailureLimiter::default(),
+            connections: Arc::new(Semaphore::new(connections)),
+            body_timeout_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(BODY_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ),
+            body_memory: Arc::new(Semaphore::new(memory)),
+        })
+    }
+
+    /// Shortens [`BODY_TIMEOUT`], for tests only.
+    #[doc(hidden)]
+    pub fn set_body_timeout(&self, timeout: Duration) {
+        self.body_timeout_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// G3: emergency stop (T04-8 sets it; requests get 503 `stopped`).
+    pub fn set_stopped(&self, stopped: bool) {
+        self.stopped.store(stopped, Ordering::SeqCst);
+    }
+
+    /// Installs the registry of a new generation (T05-14); requests in
+    /// flight keep the one they started with.
+    pub fn set_models(&self, models: Arc<CompiledModels>) {
+        *self.models.write().unwrap_or_else(PoisonError::into_inner) = models;
+    }
+
+    fn models(&self) -> Arc<CompiledModels> {
+        Arc::clone(&self.models.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Accepts connections until the task is dropped. G1: past
+    /// `max_connections` a new connection is closed at once. A connection
+    /// handed to the egress proxy takes its place along ([`ConnectionSlot`])
+    /// and gives it back only after the proxy has counted it (head read,
+    /// credentials checked, tunnel lease taken), since its tunnel can live
+    /// long and from then on the proxy limits tunnels itself (T06 §4.9.3).
+    ///
+    /// # Errors
+    /// When `listener` is not on a loopback address (the gateway is never
+    /// reachable from outside the machine, T05 §4.6.1), or its address
+    /// cannot be read.
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        if !listener.local_addr()?.ip().to_canonical().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the model gateway listens on loopback only",
+            ));
+        }
+        loop {
+            let Ok((stream, remote)) = listener.accept().await else {
+                // EMFILE and the like: back off instead of spinning.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let gateway = Arc::clone(&self);
+            tokio::spawn(async move {
+                gateway.connection(stream, remote, permit).await;
+            });
+        }
+    }
+
+    async fn connection(
+        self: Arc<Self>,
+        mut stream: TcpStream,
+        remote: SocketAddr,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let Ok(local) = stream.local_addr() else {
+            return;
+        };
+        let first = tokio::time::timeout(HEADER_TIMEOUT, read_first_line(&mut stream)).await;
+        let (line, read) = match first {
+            Ok(Ok((FirstLine::Line(line), read))) => (line, read),
+            Ok(Ok((FirstLine::TooLong, _))) => {
+                let _ = stream.write_all(&plain_400("request line too long")).await;
+                return;
+            }
+            _ => return,
+        };
+        let line = trim_line(&line);
+        if let Some(handoff) = &self.handoff
+            && handoff.claims(line)
+        {
+            // The proxy frees the place once it counts the connection itself.
+            handoff
+                .handle(stream, read, ConnectionSlot::new(permit))
+                .await;
+            return;
+        }
+        if !origin_form(line) {
+            let _ = stream.write_all(&plain_400("not a gateway request")).await;
+            return;
+        }
+        // Once per connection, off the async workers: the uid of a
+        // connection does not change.
+        let peer = match &self.peer {
+            None => Peer::Unchecked,
+            Some(lookup) => {
+                let lookup = Arc::clone(lookup);
+                Peer::Uid(
+                    tokio::task::spawn_blocking(move || lookup.peer_uid(local, remote))
+                        .await
+                        .ok()
+                        .flatten(),
+                )
+            }
+        };
+        let gateway = Arc::clone(&self);
+        let service = service_fn(move |request| {
+            let gateway = Arc::clone(&gateway);
+            async move { Ok::<_, Infallible>(gateway.handle(request, remote, peer).await) }
+        });
+        let _ = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_TIMEOUT)
+            .serve_connection(TokioIo::new(Rewind::new(read, stream)), service)
+            .await;
+        drop(permit);
+    }
+
+    async fn handle(
+        &self,
+        request: Request<Incoming>,
+        remote: SocketAddr,
+        peer: Peer,
+    ) -> Response<GatewayBody> {
+        match self.admit(request, remote, peer).await {
+            Ok(admitted) => self.forward.forward(admitted).await,
+            Err(refusal) => refusal_response(&refusal),
+        }
+    }
+
+    /// G2–G9.
+    async fn admit(
+        &self,
+        request: Request<Incoming>,
+        remote: SocketAddr,
+        peer: Peer,
+    ) -> Result<Admitted, Refusal> {
+        let (mut parts, body) = request.into_parts();
+        // A later request on a kept-alive connection is parsed by hyper:
+        // it must be origin-form too.
+        if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
+            return Err(Refusal::bad_request("target", "not a gateway request"));
+        }
+        let models = self.models();
+        let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+        // G2 and G5 together: the route whitelist is public (T05 §4.6.4),
+        // and the token's place (Gemini's `key`) depends on the query.
+        let mut target = parse_target(parts.method.as_str(), path_and_query, models.providers())?;
+        // G3.
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(Refusal::new(
+                503,
+                "stopped",
+                "Andromeda is in emergency stop",
+            ));
+        }
+        // G4.
+        let token = match self.authenticate(&target, &parts.headers, peer) {
+            Ok(token) => token,
+            Err(refusal) => {
+                let delay = self.failures.failed(Instant::now());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                return Err(refusal);
+            }
+        };
+        // The token has done its job: no later stage sees it, logs it or
+        // can forward it by mistake.
+        for name in TOKEN_HEADERS {
+            parts.headers.remove(name);
+        }
+        target.query_key = None;
+        // G6.
+        let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
+        let content_type = content_types.next().and_then(|value| value.to_str().ok());
+        if content_types.next().is_some() {
+            return Err(Refusal::bad_request(
+                "content_type",
+                "content-type is given twice",
+            ));
+        }
+        check_content_type(target.method, content_type)?;
+        let encodings: Vec<&[u8]> = parts
+            .headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .map(header::HeaderValue::as_bytes)
+            .collect();
+        if encodings
+            .iter()
+            .any(|value| !value.eq_ignore_ascii_case(b"identity"))
+        {
+            return Err(Refusal::bad_request(
+                "content_encoding",
+                "request bodies must not be compressed",
+            ));
+        }
+        let (bytes, quota) = self.read_body(&parts.headers, body).await?;
+        // G7 (G8 for `_auto`).
+        let prepared = if bytes.len() > BLOCKING_PARSE_BYTES {
+            let target = target.clone();
+            let models = Arc::clone(&models);
+            tokio::task::spawn_blocking(move || prepare(&target, bytes, models.providers()))
+                .await
+                .map_err(|_| Refusal::new(500, "internal_error", "the body parser failed"))??
+        } else {
+            prepare(&target, bytes, models.providers())?
+        };
+        // G8, G9.
+        let registered = provider(models.providers(), &prepared.provider)?;
+        if let Some(secret) = &registered.secret
+            && self.secrets.meta(secret).is_none()
+        {
+            return Err(Refusal::new(
+                422,
+                "secret_missing",
+                format!(
+                    "no API key for {}: add it with `andromeda keys add {}`",
+                    registered.id, registered.id
+                ),
+            ));
+        }
+        Ok(Admitted {
+            provider: registered.clone(),
+            target,
+            prepared,
+            token,
+            headers: parts.headers,
+            remote,
+            quota,
+        })
+    }
+
+    fn authenticate(
+        &self,
+        target: &Target,
+        headers: &HeaderMap,
+        peer: Peer,
+    ) -> Result<TokenMatch, Refusal> {
+        let token = presented(target.family, headers, target.query_key.as_deref())?;
+        authenticate(&self.tokens, &token, peer, Utc::now())
+    }
+
+    /// G6: the body, within `request_body_bytes`, holding its share of the
+    /// memory quota. With a `content-length` the share is that length;
+    /// without one (chunked) it is the limit.
+    async fn read_body(
+        &self,
+        headers: &HeaderMap,
+        body: Incoming,
+    ) -> Result<(Vec<u8>, OwnedSemaphorePermit), Refusal> {
+        let limit = self.config.request_body_bytes;
+        let too_large = || {
+            Refusal::bad_request(
+                "body_too_large",
+                format!("the request body is larger than {limit} bytes"),
+            )
+        };
+        let declared = match headers.get(header::CONTENT_LENGTH) {
+            None => None,
+            Some(value) => Some(
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .ok_or_else(|| Refusal::bad_request("content_length", "bad content-length"))?,
+            ),
+        };
+        if declared.is_some_and(|length| length > limit) {
+            return Err(too_large());
+        }
+        // An empty body (a GET) takes no share; an unknown length (chunked)
+        // takes the limit until the body is read.
+        let expected = hyper::body::Body::size_hint(&body)
+            .exact()
+            .or(declared)
+            .unwrap_or(limit);
+        let share = u32::try_from(expected.div_ceil(QUOTA_UNIT)).unwrap_or(u32::MAX);
+        let queue = Duration::from_secs(self.config.queue_timeout_seconds);
+        let quota = tokio::time::timeout(
+            queue,
+            Arc::clone(&self.body_memory).acquire_many_owned(share),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| Refusal::new(503, "gateway_busy", "too many request bodies in memory"))?;
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let body_timeout = Duration::from_millis(self.body_timeout_ms.load(Ordering::SeqCst));
+        let collected = tokio::time::timeout(body_timeout, Limited::new(body, limit).collect())
+            .await
+            .map_err(|_| {
+                Refusal::bad_request("body_timeout", "the request body did not arrive in time")
+            })?
+            .map_err(|error| {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    too_large()
+                } else {
+                    Refusal::bad_request("body", "the request body could not be read")
+                }
+            })?;
+        let bytes = collected.to_bytes().to_vec();
+        // Keep only the share the body really takes.
+        let mut quota = quota;
+        let used = usize::try_from((bytes.len() as u64).div_ceil(QUOTA_UNIT)).unwrap_or(usize::MAX);
+        if quota.num_permits() > used {
+            drop(quota.split(quota.num_permits() - used));
+        }
+        Ok((bytes, quota))
+    }
+}
+
+/// The gateway's own answer for a refusal.
+#[must_use]
+pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
+    let body = Full::new(Bytes::from(refusal.body().to_string()))
+        .map_err(|never| match never {})
+        .boxed();
+    let mut response = Response::new(body);
+    *response.status_mut() =
+        StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// The platform's own peer lookup: `/proc/net/tcp*` on Linux.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // The other platforms' version returns `None`.
+fn platform_peer() -> Option<Arc<dyn PeerUid>> {
+    Some(Arc::new(super::auth::ProcNetTcp))
+}
+
+/// No peer uids on this platform (T05 §4.6.2).
+#[cfg(not(target_os = "linux"))]
+fn platform_peer() -> Option<Arc<dyn PeerUid>> {
+    None
+}
+
+fn plain_400(reason: &str) -> Vec<u8> {
+    let body = Refusal::bad_request("target", reason).body().to_string();
+    format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
