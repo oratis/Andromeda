@@ -254,8 +254,8 @@ pub struct RequestAudit {
     pub token_label: Option<TokenLabel>,
     /// The status the client got.
     pub status: Option<u16>,
-    /// `ok`, `client_aborted`, `upstream_error`, `timeout`, `not_sent`,
-    /// `refused`.
+    /// `ok`, `client_aborted`, `upstream_error`, `timeout`, `stopped`,
+    /// `not_sent`, `refused`.
     pub outcome: &'static str,
     pub error: Option<&'static str>,
     pub reason: Option<&'static str>,
@@ -267,6 +267,9 @@ pub struct RequestAudit {
     pub first_byte_ms: Option<u64>,
     pub total_ms: Option<u64>,
     pub upstream_request_id: Option<String>,
+    /// Who made the request: the harness, but for a probe its caller
+    /// (T05 §4.10, #210 review).
+    pub principal: Option<Principal>,
 }
 
 /// The JSON name of an outcome.
@@ -278,6 +281,7 @@ pub fn outcome_name(outcome: Outcome) -> &'static str {
         Outcome::ClientAborted => "client_aborted",
         Outcome::UpstreamError => "upstream_error",
         Outcome::TimedOut => "timeout",
+        Outcome::Stopped => "stopped",
     }
 }
 
@@ -327,7 +331,7 @@ impl RequestAudit {
         });
         AuditEntry {
             kind: "model.request",
-            principal: Principal::Harness,
+            principal: self.principal.unwrap_or(Principal::Harness),
             summary,
             data: json!({
                 "request_id": self.request_id,
