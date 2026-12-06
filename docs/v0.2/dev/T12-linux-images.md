@@ -916,7 +916,12 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 - `tests/images` 列出全部 setuid/setgid 文件并与白名单比对，新增即失败。白名单是空的：镜像里不留任何 setuid/setgid 程序（§9 问题 7，仓库所有者 2026-12-06 决定：“全部按照推荐进行”）。
   现状（T12-3，arm64 实测）：基础镜像自带的 `su`、`mount`、`umount`、`passwd`、`chfn`、`chsh`、`gpasswd`、`newgrp`（setuid root）与
   `chage`、`expiry`、`unix_chkpwd`（setgid `shadow`），加上 `openssh-client` 的 `/usr/lib/openssh/ssh-keysign`（setuid root）与 `ssh-agent`（setgid `_ssh`）。
-  没有 Andromeda 的文件。这 13 个文件在 `cli` 的 `os-cli` 阶段、装包的同一层里去掉 setuid/setgid 位（`find / -xdev -type f -perm /6000 -exec chmod u-s,g-s`），随后再查一遍，有残留即构建失败；不新增层，文件本身都保留。
+  没有 Andromeda 的文件。这 13 个文件在 `cli` 的 `os-cli` 阶段、装包的同一层里去掉 setuid/setgid 位；不新增层，文件本身都保留。
+  **现状（已实现，Q7）**：装包的同一个 `RUN` 先列出全部 setuid/setgid 文件，与 Containerfile 里写明的这 13 个路径比对。多出任何一个（例如 `cli.txt` 新加的包带来的 `fusermount3`）构建即失败，并报出它的路径；它不会悄悄丢掉自己的位，保不保留要先经过决定（见下）。13 个里少了某个不算错。
+  比对通过后，`find / -xdev -type f -perm /6000 -print -exec chmod u-s,g-s {} +` 去掉这些位，并在构建日志里逐个列出；随后再查一遍，有残留即构建失败。
+  `tests/ci/test_images.py` 的 `StripSetuidStepTests` 在临时目录树上直接运行 Containerfile 里的这一步：13 个都去掉位；多一个 setuid 或 setgid 文件时失败，且什么都不改。
+  13 个里有 11 个来自 Debian 的基础层。chmod 只是在 `os-cli` 层写了不带位的副本，基础层里的原件仍带着位，但容器只看到合并后的文件系统，运行时没有影响。
+  这条规则只管构建出来的镜像：启动时补装的 `[[apt]]` 包与运行时经 apt 通道装的包都可能带回 setuid 文件；后者由 apt 通道的审计清单记下（T06 §4.4.3），不拒绝。
   **现状（T12-5）**：[`test-setuid.sh`](../../../tests/images/test-setuid.sh) 把镜像里的 setuid/setgid 文件与白名单 [`setuid.allow`](../../../tests/images/setuid.allow) 比对；
   白名单为空，所以任何 setuid/setgid 文件都算失败。以后要加一行，需要同样经过决定，并写明模式、属主、属组与来源包。
   setgid 目录（`/workspace`、`/var/mail`）不是程序，不在范围内。
