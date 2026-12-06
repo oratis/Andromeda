@@ -367,7 +367,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 |---|---|---|
 | `daemon.started`、`daemon.stopping` | 守护进程启动、停止 | T04 |
 | `posture.determined` | 启动时或姿态变化时 | T07 |
-| `session.created`、`session.closed`、`session.tainted`、`session.resigned` | 会话生命周期；`resigned` 为姿态或代际变化后重签信封 | T03 |
+| `session.created`、`session.closed`、`session.tainted`、`session.resigned` | 会话生命周期；`resigned` 为重签信封：姿态或代际变化之后（T03-8），或会话范围的审批把它的授权加进信封之后（T03-16） | T03 |
 | `call.authorized` | 每次授权判定（放行、拒绝、需确认都记） | T02 / T03 |
 | `call.outcome` | 调用结果上报 | T03 |
 | `exec.started`、`exec.finished`、`exec.rejected` | 执行器启动、结束一个进程，或拒绝一次执行请求 | T06 |
