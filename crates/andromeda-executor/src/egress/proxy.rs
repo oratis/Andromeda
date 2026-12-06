@@ -387,6 +387,30 @@ async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// What goes out between the lease and the tunnel: `200` to the client
+/// for `CONNECT`, or the rewritten head to the upstream for an absolute
+/// URI; then whatever the client sent after its head. Each write is
+/// [`bounded`] like the tunnel's: an upstream that accepts and never reads
+/// would otherwise keep the lease, one of the 256, until `andromedad`
+/// restarts (#158 re-review).
+async fn opening<C: AsyncWrite + Unpin, U: AsyncWrite + Unpin>(
+    client: &mut C,
+    upstream: &mut U,
+    forwarded: Option<&[u8]>,
+    rest: &[u8],
+    lease: &mut Lease<'_>,
+    idle: Duration,
+) -> io::Result<()> {
+    match forwarded {
+        None => bounded(client.write_all(ESTABLISHED), lease, idle).await?,
+        Some(head) => bounded(upstream.write_all(head), lease, idle).await?,
+    }
+    bounded(upstream.write_all(rest), lease, idle).await
+}
+
+/// The answer to a granted `CONNECT`.
+const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
 /// A write that ends with the tunnel's limits: a peer that keeps its
 /// window at zero would otherwise hold it, and its descriptor, forever,
 /// out of reach of the idle timeout and of revocation (#158 re-review).
@@ -508,40 +532,51 @@ impl EgressProxy {
         // Counted by the proxy from here on (64 per credential, 256 for
         // executions): the listener's place goes back.
         drop(slot);
+        // From here on everything ends with the credential or the idle
+        // timeout, since the lease is one of the 256 (#158 re-review).
+        let idle = self.timeouts.idle;
         let addresses = match self.checked_addresses(&host, port, literal).await {
             Ok(addresses) => addresses,
-            Err(Refused::Status(status)) => return respond(&mut stream, status, &[], None).await,
+            Err(Refused::Status(status)) => {
+                return bounded(respond(&mut stream, status, &[], None), &mut lease, idle).await;
+            }
             Err(Refused::Rule(rule, message)) => {
                 let body = refuse(&rule, message);
-                return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
+                let answer = respond(&mut stream, "403 Forbidden", &[], Some(body));
+                return bounded(answer, &mut lease, idle).await;
             }
         };
-        let mut upstream = None;
-        for address in &addresses {
-            if let Ok(Ok(connected)) =
-                tokio::time::timeout(self.timeouts.connect, TcpStream::connect(address)).await
-            {
-                upstream = Some(connected);
-                break;
+        let connect = async {
+            for address in &addresses {
+                if let Ok(Ok(connected)) =
+                    tokio::time::timeout(self.timeouts.connect, TcpStream::connect(address)).await
+                {
+                    return Some(connected);
+                }
             }
-        }
+            None
+        };
+        let upstream = tokio::select! {
+            upstream = connect => upstream,
+            () = lease.revoked() => return Ok(()),
+        };
         let Some(mut upstream) = upstream else {
-            return respond(&mut stream, "502 Bad Gateway", &[], None).await;
+            let answer = respond(&mut stream, "502 Bad Gateway", &[], None);
+            return bounded(answer, &mut lease, idle).await;
         };
-        match path {
-            None => {
-                stream
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-            }
-            Some(path) => {
-                let forwarded = forwarded_head(&head, &path, &host, port);
-                upstream.write_all(forwarded.as_bytes()).await?;
-            }
-        }
-        upstream.write_all(&rest).await?;
+        let forwarded = path.map(|path| forwarded_head(&head, &path, &host, port));
+        let forwarded = forwarded.as_ref().map(String::as_bytes);
+        opening(
+            &mut stream,
+            &mut upstream,
+            forwarded,
+            &rest,
+            &mut lease,
+            idle,
+        )
+        .await?;
         if lease.add_bytes(rest.len() as u64) {
-            tunnel(&mut stream, &mut upstream, &mut lease, self.timeouts.idle).await;
+            tunnel(&mut stream, &mut upstream, &mut lease, idle).await;
         }
         Ok(())
     }
@@ -621,6 +656,103 @@ fn forwarded_head(head: &Head, path: &str, host: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::egress::{CredentialKind, EgressGrant};
+    use crate::proto::SpawnId;
+
+    /// A lease on a fresh `exec-` credential of `table`.
+    fn leased(table: &CredentialTable) -> (Lease<'_>, SpawnId) {
+        let id = SpawnId::new();
+        let listen = SocketAddr::from(([127, 0, 0, 1], 7780));
+        let _ = table.issue(CredentialKind::Exec, id, EgressGrant::Any, listen);
+        (table.lease(&format!("exec-{id}")).unwrap(), id)
+    }
+
+    /// What goes out before the tunnel, and how much the client takes.
+    type Case<'a> = (Option<&'a [u8]>, &'a [u8], usize);
+
+    /// The #158 re-review, blocker 2: each write between the lease and the
+    /// tunnel (`200` to the client, the forwarded head, the bytes after
+    /// the head) to a peer that never reads ends when the credential is
+    /// revoked, and with the idle timeout otherwise.
+    #[tokio::test]
+    async fn writes_before_the_tunnel_end_with_the_credential_or_idle() {
+        let big = vec![0_u8; 64 * 1024];
+        // Which write stalls: (forwarded head, rest, the client's buffer).
+        let cases: [Case<'_>; 3] = [
+            (None, b"", 8),
+            (Some(&big), b"", 1 << 20),
+            (None, &big, 1 << 20),
+        ];
+        for (i, (forwarded, rest, client_buffer)) in cases.into_iter().enumerate() {
+            for revoke in [true, false] {
+                let table = CredentialTable::default();
+                let (mut lease, id) = leased(&table);
+                // The far ends stay open and are never read.
+                let (mut client, _client_far) = tokio::io::duplex(client_buffer);
+                let (mut upstream, _upstream_far) = tokio::io::duplex(64);
+                let idle = if revoke {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_millis(200)
+                };
+                let open = opening(
+                    &mut client,
+                    &mut upstream,
+                    forwarded,
+                    rest,
+                    &mut lease,
+                    idle,
+                );
+                let revoker = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if revoke {
+                        let _ = table.revoke(CredentialKind::Exec, id);
+                    }
+                };
+                let ended = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(open, revoker).0
+                })
+                .await;
+                assert!(
+                    matches!(ended, Ok(Err(_))),
+                    "case {i}, revoke {revoke}: {ended:?}"
+                );
+            }
+        }
+    }
+
+    /// The same writes complete when the peers read.
+    #[tokio::test]
+    async fn writes_before_the_tunnel_complete_when_read() {
+        let table = CredentialTable::default();
+        let (mut lease, _) = leased(&table);
+        let (mut client, mut client_far) = tokio::io::duplex(64);
+        let (mut upstream, mut upstream_far) = tokio::io::duplex(64);
+        let idle = Duration::from_secs(300);
+        let open = async {
+            opening(&mut client, &mut upstream, None, b"rest", &mut lease, idle).await?;
+            opening(
+                &mut client,
+                &mut upstream,
+                Some(b"head"),
+                b"",
+                &mut lease,
+                idle,
+            )
+            .await
+        };
+        let read = async {
+            let mut answer = vec![0_u8; ESTABLISHED.len()];
+            client_far.read_exact(&mut answer).await.unwrap();
+            let mut sent = [0_u8; 8];
+            upstream_far.read_exact(&mut sent).await.unwrap();
+            (answer, sent)
+        };
+        let (opened, (answer, sent)) = tokio::join!(open, read);
+        opened.unwrap();
+        assert_eq!(answer, ESTABLISHED);
+        assert_eq!(&sent, b"resthead");
+    }
 
     #[test]
     fn the_request_line_decides_the_route() {

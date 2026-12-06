@@ -475,8 +475,18 @@ async fn an_idle_tunnel_is_closed() {
         "CONNECT {origin} HTTP/1.1\r\n{}\r\n",
         auth(&s.user, &s.password)
     );
-    let out = ask(s.proxy, head.as_bytes()).await;
-    assert_eq!(out, "HTTP/1.1 200 Connection Established\r\n\r\n");
+    let mut socket = TcpStream::connect(s.proxy).await.unwrap();
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    // The #158 re-review, minor 1: the proxy closes it, well before the
+    // test would give up.
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.read_to_end(&mut out),
+    )
+    .await;
+    assert!(matches!(read, Ok(Ok(_))), "the idle tunnel stayed open");
+    assert_eq!(out, b"HTTP/1.1 200 Connection Established\r\n\r\n");
 }
 
 /// The #158 re-review, blocker: the upstream never reads, so the proxy's
