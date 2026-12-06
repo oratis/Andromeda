@@ -6,7 +6,7 @@
 //! Lines are read one at a time and parsed once, so no log is ever held
 //! in memory whole.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -187,6 +187,9 @@ pub struct RecoveryReport {
     /// Sessions that never existed for anyone, deleted: no log, an empty
     /// log, a torn `opened`, or an `opened` whose audit record is missing.
     pub ghosts: Vec<SessionId>,
+    /// Closed sessions whose late records (appended through
+    /// [`SessionDirs::reopen_closed`]) were cut, with the bytes cut.
+    pub closed_trimmed: Vec<(SessionId, u64)>,
 }
 
 /// How reading a log's lines failed.
@@ -209,7 +212,8 @@ impl LineError {
 
 /// Call `f` for every complete line between byte offsets `from` and `end`
 /// (record boundaries of a verified chain), with the head each line ends
-/// at; `f` returns whether to go on. Each line is parsed once.
+/// at; `f` returns whether to go on. Each line is parsed once here (the
+/// chain verification that precedes it reads the file separately).
 fn each_line(
     path: &Path,
     from: u64,
@@ -326,7 +330,7 @@ impl SessionDirs {
     pub fn load(&self, id: SessionId) -> Result<LoadedSession, SessionStoreError> {
         let dir = self.open_dir(id);
         let events = dir.join(EVENTS);
-        if !events.exists() {
+        if !exists(&events)? {
             return Err(SessionStoreError::NotFound(id));
         }
         if let Some(cp) = read_checkpoint(&dir).filter(|cp| cp.fits(id)) {
@@ -460,13 +464,7 @@ impl SessionDirs {
     /// # Errors
     /// I/O errors.
     pub fn mark_corrupt(&self, id: SessionId) -> Result<(), SessionStoreError> {
-        let dir = self.open_dir(id);
-        let events = dir.join(EVENTS);
-        if events.exists() {
-            fs::rename(&events, dir.join(CORRUPT)).map_err(io(&events))?;
-        }
-        let _ = fs::remove_file(dir.join(CHECKPOINT));
-        sync_dir(&dir)?;
+        set_aside(&self.open_dir(id))?;
         self.move_to_closed(id)
     }
 
@@ -494,7 +492,7 @@ impl SessionDirs {
     /// As [`SessionDirs::load`].
     pub fn reopen_closed(&self, id: SessionId) -> Result<ChainedLog, SessionStoreError> {
         let events = self.closed_dir(id).join(EVENTS);
-        if !events.exists() {
+        if !exists(&events)? {
             return Err(SessionStoreError::NotFound(id));
         }
         ChainedLog::open(&events, &ChainStart::genesis(), valid_line)
@@ -523,22 +521,7 @@ impl SessionDirs {
     ) -> Result<(Vec<IndexEntry>, RecoveryReport), SessionStoreError> {
         let mut index = Vec::new();
         let mut report = RecoveryReport::default();
-        let entries = match fs::read_dir(&self.open) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((index, report)),
-            Err(source) => {
-                return Err(SessionStoreError::Io {
-                    path: self.open.clone(),
-                    source,
-                });
-            }
-            Ok(entries) => entries,
-        };
-        let mut ids: Vec<SessionId> = entries
-            .filter_map(Result::ok)
-            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
-            .collect();
-        ids.sort();
-        for id in ids {
+        for id in session_ids(&self.open)? {
             match self.recover_one(id, audit_tail, &mut report) {
                 Ok(Some(entry)) => index.push(entry),
                 Ok(None) => {}
@@ -549,7 +532,93 @@ impl SessionDirs {
                 Err(e) => return Err(e),
             }
         }
+        // Sessions moved by this pass were checked above.
+        let moved: BTreeSet<SessionId> = report.moved_to_closed.iter().copied().collect();
+        for id in session_ids(&self.closed)? {
+            if moved.contains(&id) {
+                continue;
+            }
+            match self.recover_closed(id, audit_tail, &mut report) {
+                Ok(()) => {}
+                Err(SessionStoreError::Corrupt { .. }) => {
+                    set_aside(&self.closed_dir(id))?;
+                    report.sessions_corrupt.push(id);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Ok((index, report))
+    }
+
+    /// A closed session's log takes late `tainted` and `outcome` records
+    /// (T03 §4.8), so startup checks its tail as it checks open logs: the
+    /// chain after the checkpoint written at close (from genesis without
+    /// one), a torn tail repaired, and the first record whose audit record
+    /// is past `audit_tail` cut with everything after it. The records after
+    /// the checkpoint must fold onto the closed state; a log that fails is
+    /// set aside as corrupt in place.
+    fn recover_closed(
+        &self,
+        id: SessionId,
+        audit_tail: u64,
+        report: &mut RecoveryReport,
+    ) -> Result<(), SessionStoreError> {
+        let dir = self.closed_dir(id);
+        let events = dir.join(EVENTS);
+        remove_stale_temporaries(&dir)?;
+        if !exists(&events)? {
+            // Set aside earlier, or a directory with nothing to check.
+            return Ok(());
+        }
+        let opened = read_checkpoint(&dir)
+            .filter(|cp| cp.fits(id))
+            .and_then(|cp| {
+                ChainedLog::open_from(&events, &cp.head(), valid_line)
+                    .ok()
+                    .map(|(log, recovery)| (log, recovery, Some(cp)))
+            });
+        let (mut log, recovery, cp) = if let Some(found) = opened {
+            found
+        } else {
+            let (log, recovery) = ChainedLog::open(&events, &ChainStart::genesis(), valid_line)
+                .map_err(|e| chain_fault(id, e))?;
+            (log, recovery, None)
+        };
+        let mut trimmed = 0;
+        if let Recovery::TornTail { dropped_bytes, .. } = recovery {
+            report.torn_tails += 1;
+            trimmed += dropped_bytes;
+        }
+        let end = log.head().clone();
+        let (mut state, mut kept, start) = match cp {
+            Some(cp) => {
+                let head = cp.head();
+                (Some(cp.state), head, cp.through_offset)
+            }
+            None => (None, ChainStart::genesis().head(), 0),
+        };
+        each_line(&events, start, end.offset, |line, head| {
+            if line.rec.audit_seq() > audit_tail {
+                return Ok(false);
+            }
+            step(&mut state, &line)?;
+            kept = head;
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        if kept.seq < end.seq {
+            log.truncate_to(&kept).map_err(|e| chain_fault(id, e))?;
+            report.session_records_dropped += end.seq - kept.seq;
+            trimmed += end.offset - kept.offset;
+        }
+        drop(log);
+        if state.is_none_or(|s| s.closed.is_none()) {
+            return Err(corrupt(id, "a log in closed/ without a `closed` record"));
+        }
+        if trimmed > 0 {
+            report.closed_trimmed.push((id, trimmed));
+        }
+        Ok(())
     }
 
     fn recover_one(
@@ -561,10 +630,14 @@ impl SessionDirs {
         let dir = self.open_dir(id);
         let events = dir.join(EVENTS);
         remove_stale_temporaries(&dir)?;
-        if !events.exists() {
-            if dir.join(CORRUPT).exists() {
+        if !exists(&events)? {
+            if exists(&dir.join(CORRUPT))? {
                 // Set aside before a crash, not moved yet.
                 return Err(corrupt(id, "the log was set aside as corrupt"));
+            }
+            if exists(&dir.join(CHECKPOINT))? {
+                // A checkpoint is only written after records: the log is lost.
+                return Err(corrupt(id, "the log is missing but its checkpoint is not"));
             }
             return self.forget(id, report);
         }
@@ -635,12 +708,36 @@ impl SessionDirs {
     }
 }
 
+/// Keep a log that failed a check as evidence, in its directory: rename it
+/// `events.corrupt.jsonl` (an empty one when the log itself is missing) and
+/// drop the checkpoint.
+fn set_aside(dir: &Path) -> Result<(), SessionStoreError> {
+    let events = dir.join(EVENTS);
+    let marker = dir.join(CORRUPT);
+    if exists(&events)? {
+        fs::rename(&events, &marker).map_err(io(&events))?;
+    } else if !exists(&marker)? {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&marker).map_err(io(&marker))?;
+    }
+    match fs::remove_file(dir.join(CHECKPOINT)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io(&dir.join(CHECKPOINT))(e));
+        }
+        _ => {}
+    }
+    sync_dir(dir)
+}
+
 /// Verify a log from genesis without changing it, then fold its verified records.
 fn read_verified(
     id: SessionId,
     events: &Path,
 ) -> Result<(SessionState, ChainHead), SessionStoreError> {
-    if !events.exists() {
+    if !exists(events)? {
         return Err(SessionStoreError::NotFound(id));
     }
     let (head, _) = chain::verify(events, &ChainStart::genesis(), valid_line)
@@ -667,6 +764,39 @@ fn remove_stale_temporaries(dir: &Path) -> Result<(), SessionStoreError> {
 
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// Whether `path` exists. Only "not found" is `false`: any other error is
+/// an I/O error, so a log that cannot be inspected now is never taken for
+/// a missing one.
+fn exists(path: &Path) -> Result<bool, SessionStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(SessionStoreError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+fn session_ids(dir: &Path) -> Result<Vec<SessionId>, SessionStoreError> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(source) => {
+            return Err(SessionStoreError::Io {
+                path: dir.to_owned(),
+                source,
+            });
+        }
+        Ok(entries) => entries,
+    };
+    let mut ids: Vec<SessionId> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
+        .collect();
+    ids.sort();
+    Ok(ids)
 }
 
 fn read_checkpoint(dir: &Path) -> Option<Checkpoint> {
