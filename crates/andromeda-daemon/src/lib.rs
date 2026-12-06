@@ -20,6 +20,7 @@ pub mod listen;
 #[cfg(unix)]
 pub mod peer;
 pub mod reload;
+pub mod scheduler;
 pub mod secrets;
 pub mod startup;
 pub mod stop;
