@@ -20,9 +20,9 @@ use andromeda_policy::{
 use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
-    GrantLending, IssueError, IssueRequest, Issued, KernelContext, NoSecrets, Ports, SecretScan,
-    SessionConfig, SessionDirs, SessionError, SessionService, SessionView, TaintAck, TaintInput,
-    log_id,
+    GrantLending, IssueError, IssueRequest, Issued, KernelContext, NoSecrets, Ports, Requested,
+    SecretScan, SessionConfig, SessionDirs, SessionError, SessionService, SessionView, TaintAck,
+    TaintInput, log_id,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -206,8 +206,10 @@ struct Approvals {
     asked: Mutex<Vec<(andromeda_core::ApprovalId, ApprovalRequest)>>,
     status: Mutex<BTreeMap<andromeda_core::ApprovalId, ApprovalStatus>>,
     consumed: Mutex<Vec<andromeda_core::ApprovalId>>,
-    /// The broker refuses new requests (T04's `too_many_pending`).
+    /// The broker cannot take new requests (storage): 503.
     refuse: std::sync::atomic::AtomicBool,
+    /// The broker refuses to ask (F04 §3.4 cooldown): a Deny.
+    cooldown: std::sync::atomic::AtomicBool,
 }
 
 impl Approvals {
@@ -221,14 +223,25 @@ impl Approvals {
 }
 
 impl ApprovalPort for Approvals {
-    fn request(&self, req: ApprovalRequest) -> Result<andromeda_core::ApprovalId, String> {
-        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("too_many_pending".into());
-        }
-        let id = andromeda_core::ApprovalId::new();
-        self.asked.lock().unwrap().push((id, req));
-        self.decide(id, ApprovalStatus::Pending);
-        Ok(id)
+    fn request(
+        &self,
+        req: ApprovalRequest,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<Requested, String>> {
+        Box::pin(async move {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the broker is down".into());
+            }
+            if self.cooldown.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Requested::Refused {
+                    code: andromeda_policy::ReasonCode::ApprovalDenied,
+                    message: "denied a moment ago".into(),
+                });
+            }
+            let id = andromeda_core::ApprovalId::new();
+            self.asked.lock().unwrap().push((id, req));
+            self.decide(id, ApprovalStatus::Pending);
+            Ok(Requested::Asked(id))
+        })
     }
 
     fn view(&self, id: andromeda_core::ApprovalId) -> Option<ApprovalFacts> {
@@ -241,10 +254,13 @@ impl ApprovalPort for Approvals {
         })
     }
 
-    fn consume(&self, id: andromeda_core::ApprovalId) -> Result<(), String> {
+    fn consume(
+        &self,
+        id: andromeda_core::ApprovalId,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<(), String>> {
         self.consumed.lock().unwrap().push(id);
         self.decide(id, ApprovalStatus::Consumed);
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -2738,6 +2754,37 @@ async fn retention_skips_a_log_the_writer_still_holds() {
     k.writer.remove_log(log_id(id)).await.unwrap();
     assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [id]);
     assert!(!k.dirs.closed_dir(id).exists());
+    k.stop().await;
+}
+
+/// T04-10: a broker that will not ask (F04 §3.4: the cooldown after a
+/// person refused the same actions, or the caps) makes the call a Deny
+/// with its reason, not a 503, and no approval is named.
+#[tokio::test]
+async fn a_refused_approval_request_denies_the_call() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.approvals
+        .cooldown
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let decision = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([execute(&["test"], "full")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.effect, Effect::Deny);
+    assert!(
+        codes(&decision).contains(&"approval_denied".to_owned()),
+        "{decision:?}"
+    );
+    assert_eq!(decision.approval, None);
+    assert_eq!(decision.constraints, None);
     k.stop().await;
 }
 
