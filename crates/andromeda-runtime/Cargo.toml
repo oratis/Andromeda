@@ -12,6 +12,9 @@ andromeda-core.workspace = true
 andromeda-policy.workspace = true
 chrono.workspace = true
 fs4.workspace = true
+# The offline volume lock: `kernel/` and `.lock` opened without following
+# links, and the drop to the kernel account (T03 §4.7.4). As the daemon.
+rustix = { workspace = true, features = ["fs", "process", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
