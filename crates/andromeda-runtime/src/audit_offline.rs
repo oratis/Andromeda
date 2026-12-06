@@ -5,7 +5,10 @@
 //! - [`OfflineAudit::open`] takes `kernel/.lock` without waiting: while
 //!   the daemon runs it holds the lock, and this fails with
 //!   [`std::io::ErrorKind::WouldBlock`]. The lock is held until the
-//!   handle is dropped. The log is then opened as startup step 6 opens it
+//!   handle is dropped. A missing lock file is refused
+//!   ([`std::io::ErrorKind::NotFound`]), never created: a tool running as
+//!   root would make it root's, and the daemon could not open it at its
+//!   next start (#319). The log is then opened as startup step 6 opens it
 //!   (an interrupted quarantine or retention finished, a torn tail
 //!   repaired); a broken chain is refused under `refuse`, changing
 //!   nothing, so `rescue audit-verify` can still locate it read-only.
@@ -17,10 +20,14 @@
 //!   holding a bad record into `audit/quarantine/`, as `on_broken_chain =
 //!   "quarantine"` does at start, and continues after the last good one.
 //! - [`list_sessions`] reads which sessions are open, closed or corrupt.
+//!
+//! Every file and directory these write under `audit/` (a new segment,
+//! anchors, `quarantine/`) is given to `kernel/`'s owner and group before
+//! the call returns, so a tool run as root (`rescue`) leaves nothing the
+//! kernel account cannot open.
 
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use andromeda_core::{Paths, SessionId};
@@ -38,6 +45,8 @@ pub struct OfflineAudit {
     opened: OpenedAudit,
     /// Unsynced head file still on disk (removed before the first append).
     head_removed: bool,
+    /// `kernel/`'s owner and group: the kernel account.
+    owner: (u32, u32),
     _lock: File,
 }
 
@@ -47,7 +56,9 @@ impl OfflineAudit {
     ///
     /// # Errors
     /// [`AuditError::Io`] with [`std::io::ErrorKind::WouldBlock`] while
-    /// the daemon (or another tool) holds the lock; the errors of
+    /// the daemon (or another tool) holds the lock, and with
+    /// [`std::io::ErrorKind::NotFound`] when there is no lock file (the
+    /// daemon never started on this volume); the errors of
     /// [`audit::open_audit`], [`AuditError::ChainBroken`] among them.
     pub fn open(
         paths: &Paths,
@@ -55,12 +66,19 @@ impl OfflineAudit {
         now: DateTime<Utc>,
     ) -> Result<Self, AuditError> {
         let lock = take_lock(&paths.kernel_lock())?;
+        let owner = owner_of(&paths.kernel_dir())?;
         let dir = paths.audit_dir();
-        let opened = audit::open_audit(&dir, settings, now)?;
+        let opened = audit::open_audit(&dir, settings, now);
+        // What opening wrote (a finished quarantine, a repaired tail) is
+        // the kernel account's, even when the open failed afterwards.
+        let given = give_back(&dir, owner);
+        let opened = opened?;
+        given?;
         Ok(Self {
             dir,
             opened,
             head_removed: false,
+            owner,
             _lock: lock,
         })
     }
@@ -93,8 +111,15 @@ impl OfflineAudit {
         }
         let (seq, prev) = self.opened.log.next();
         let line = record_line(event, seq, prev, ts).map_err(AuditError::Invalid)?;
-        self.opened.log.append(&line)?;
-        self.opened.log.sync()?;
+        let appended = self
+            .opened
+            .log
+            .append(&line)
+            .and_then(|_| self.opened.log.sync());
+        // A new segment, when the record rotated into one.
+        let given = give_back(&self.dir, self.owner);
+        appended?;
+        given?;
         Ok(seq)
     }
 
@@ -137,7 +162,7 @@ impl OfflineAudit {
         let good = audit::expected_before(&segments, index, &start)?;
         let head = read_head(&self.dir);
         let known = known_max(&anchors, head.as_ref(), start.0);
-        self.opened = audit::quarantine(
+        let quarantined = audit::quarantine(
             &self.dir,
             &mut anchors,
             &segments,
@@ -146,14 +171,54 @@ impl OfflineAudit {
             &good,
             known,
             now,
-        )?;
+        );
+        // The anchors, `quarantine/<ts>/` and the new segment.
+        let given = give_back(&self.dir, self.owner);
+        self.opened = quarantined?;
+        given?;
         self.head_removed = true;
         Ok(self.opened.status.clone())
     }
 }
 
+/// `dir`'s owner and group.
+fn owner_of(dir: &Path) -> Result<(u32, u32), AuditError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(dir).map_err(|e| AuditError::Io {
+        path: dir.to_owned(),
+        source: e,
+    })?;
+    Ok((meta.uid(), meta.gid()))
+}
+
+/// Give `dir`, and everything below it that `owner` does not own, to
+/// `owner` (uid and group). Entries already the owner's are left as they
+/// are; links are changed themselves, never followed.
+fn give_back(dir: &Path, owner: (u32, u32)) -> Result<(), AuditError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |e: std::io::Error| AuditError::Io { path, source: e }
+    };
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(dir)(e)),
+    };
+    if meta.uid() != owner.0 {
+        std::os::unix::fs::lchown(dir, Some(owner.0), Some(owner.1)).map_err(io(dir))?;
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(io(dir))? {
+        give_back(&entry.map_err(io(dir))?.path(), owner)?;
+    }
+    Ok(())
+}
+
 /// `kernel/.lock`, taken without waiting, as the daemon takes it (T04
-/// startup step 3).
+/// startup step 3). Never created here: see the module's notes.
 fn take_lock(path: &Path) -> Result<File, AuditError> {
     let io = |e: std::io::Error| AuditError::Io {
         path: path.to_owned(),
@@ -166,14 +231,16 @@ fn take_lock(path: &Path) -> Result<File, AuditError> {
             "the lock file is a symbolic link",
         )));
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map_err(io)?;
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "kernel/.lock is missing: andromedad has never started on this volume",
+            )));
+        }
+        Err(e) => return Err(io(e)),
+    };
     match fs4::FileExt::try_lock(&file) {
         Ok(()) => Ok(file),
         Err(fs4::TryLockError::WouldBlock) => {

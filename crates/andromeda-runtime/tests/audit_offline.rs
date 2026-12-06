@@ -16,7 +16,8 @@ fn now() -> DateTime<Utc> {
     "2026-12-04T00:00:00Z".parse().unwrap()
 }
 
-/// A volume under a temporary home, its kernel and audit directories made.
+/// A volume under a temporary home, its kernel and audit directories and
+/// `kernel/.lock` made (as a daemon that has run leaves them).
 fn volume() -> (tempfile::TempDir, Paths) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = PathsConfig {
@@ -26,7 +27,19 @@ fn volume() -> (tempfile::TempDir, Paths) {
     let paths = Paths::resolve(&InstallLayout::LinuxFhs, &cfg).unwrap();
     fs::create_dir_all(paths.kernel_dir()).unwrap();
     fs::create_dir_all(paths.audit_dir()).unwrap();
+    fs::write(paths.kernel_lock(), "").unwrap();
     (dir, paths)
+}
+
+/// `dir` and everything below it.
+fn tree(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![dir.to_owned()];
+    if dir.is_dir() && !dir.is_symlink() {
+        for entry in fs::read_dir(dir).unwrap() {
+            out.extend(tree(&entry.unwrap().path()));
+        }
+    }
+    out
 }
 
 fn small() -> AuditSettings {
@@ -228,4 +241,56 @@ fn sessions_are_listed_offline() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     assert_eq!(as_set(&listed), as_set(&want));
+}
+
+/// #319: an offline tool never creates `kernel/.lock` (run as root it would
+/// be root's, and the kernel account's daemon could not open it at its
+/// next start): without the file the open is refused, and none is made.
+#[test]
+fn a_missing_lock_is_refused_and_never_created() {
+    let (_tmp, paths) = volume();
+    fs::remove_file(paths.kernel_lock()).unwrap();
+    let err = OfflineAudit::open(&paths, &AuditSettings::default(), now()).unwrap_err();
+    let AuditError::Io { source, .. } = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+    assert!(!paths.kernel_lock().exists());
+}
+
+/// #319: run as root (`rescue`), everything an offline tool writes under
+/// `audit/` (the segments it rotates into, anchors, `quarantine/`) goes to
+/// `kernel/`'s owner and group, so the kernel account's daemon can open it
+/// at its next start. Changing owners needs root: this runs in the Linux
+/// container (as root) and returns at once elsewhere.
+#[tokio::test]
+async fn what_an_offline_tool_writes_as_root_is_the_kernel_accounts() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (tmp, paths) = volume();
+    let probe = tmp.path().join("probe");
+    fs::write(&probe, "").unwrap();
+    if fs::metadata(&probe).unwrap().uid() != 0 {
+        return;
+    }
+    let dir = paths.audit_dir();
+    written(&dir, 40).await;
+    let kernel = (4242, 4343);
+    for path in tree(&paths.kernel_dir()).into_iter().chain(tree(&dir)) {
+        std::os::unix::fs::lchown(&path, Some(kernel.0), Some(kernel.1)).unwrap();
+    }
+    let before = tree(&dir).len();
+    let mut offline = OfflineAudit::open(&paths, &small(), now()).unwrap();
+    for n in 0..20 {
+        offline.append(event(100 + n), now()).unwrap();
+    }
+    let segments = list_segments(&dir).unwrap();
+    let (third, _) = segments[2];
+    offline.quarantine_from(third + 1, now()).unwrap();
+    drop(offline);
+    let after = tree(&dir);
+    assert!(after.len() > before, "new segments, anchors, quarantine/");
+    for path in after.iter().chain([&paths.kernel_lock()]) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), kernel, "{}", path.display());
+    }
 }
