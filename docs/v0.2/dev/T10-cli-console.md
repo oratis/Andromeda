@@ -424,6 +424,10 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 
 “待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
 
+现状（T10-11 的 `harness describe`，[`cmd/usage.rs`](../../../crates/andromeda-cli/src/cmd/usage.rs)；其余命令属于 T10-13）：按 T08 §4.11 的 `GET /v2/harness` 每项一行（部件、名称、环、域、自代际、来源、说明），
+每个单元格先过 `sanitize_line`（说明由 harness 写成）；当前代际作为提示写到 stderr。`--component` 在 CLI 一侧筛选（T08 没有这个查询参数），代际里没有该部件时退出 7 并列出现有部件。
+`--json` 原样输出响应体。`andromedad` 还没有接上 `/v2/harness`（T08-4），对真守护进程今天得到 404。
+
 #### 4.6.5 `usage` 与 `audit`
 
 ```text
@@ -464,6 +468,15 @@ $ andromeda audit verify
   比上面示例多了日期（审计跨天，§4.4 第 5 条），比 §4.4 的 `HH:MM UTC` 多了秒。每个字段先过 `sanitize_line`，摘要里的转义序列显示为 `\x1b`。
 - `--json`：`query` 与不跟随的 `tail` 原样输出响应体；`tail -f` 输出 NDJSON，每行一条记录。
 - 尚未：`andromedad` 的路由还没有接上 `/v2/audit`，对真守护进程今天得到 404（退出 7）。
+
+现状（T10-11 的 `usage`，[`cmd/usage.rs`](../../../crates/andromeda-cli/src/cmd/usage.rs)）：
+
+- 按 F05 §3.7：缺省 `--by provider`、`--since` 为今日 00:00 UTC（CLI 自己算好再发），`--since` 与 `audit` 一样接受相对值；`--session` 原样作为查询参数。`--json` 原样输出响应体。
+- 人读：首行是窗口起点、会话归属（`unattributed` 写成“未归属（LISA 尚未声明会话）”，`session` 写成“按会话”）与价格表开关；然后是预算表：`day`、`month`、`unattributed_day`、
+  `origin_day`（取 `origin`）、`session`（ID 前 8 位）各一行，请求、输入与输出 token、花费写成“已用/上限”，token 有上限时加 8 格的条，用尽的维度另起一列；
+  然后是按 `by` 分组的行与合计（列：请求、失败、输入、其中缓存、输出、估算、花费，账本没记的值写 `—`）；末行是各预算的重置时间。数字：请求用千分位，token 取三位有效数字（`1.84M`、`96k`）。
+- 与 F05 的示例不同的地方：按会话分组时没有调用、执行墙钟与出网三列（T05 §4.11.4 的行里没有这些维度，它们在会话预算的 `used` 里）；各种分组共用一套列。
+- 尚未：`andromedad` 还没有接上 `/v2/usage`，对真守护进程今天得到 404（退出 7）。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`
 
@@ -841,7 +854,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`doctor` T10-6、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`doctor` T10-6、`rescue` T10-17、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

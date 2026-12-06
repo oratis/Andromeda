@@ -141,3 +141,30 @@
 [Audit::More] 还有更早的匹配记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
+[View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：未归属（LISA 尚未声明会话） · 价格表：未启用
+[View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：按会话 · 价格表：已启用
+[View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：per_hook · 价格表：未启用
+[View::BudgetsHeader] 预算	请求	输入 token	输出 token	花费
+[View::BudgetToday] 今日
+[View::BudgetMonth] 本月
+[View::BudgetUnattributedToday] 未归属 今日
+[View::BudgetOriginToday] heartbeat 今日
+[View::BudgetSession] 会话 7979a783
+[View::BudgetOther] run r1（预算）
+[View::Exhausted] 已用尽：tokens_out
+[View::Total] 合计
+[View::NoRows] 这段时间没有模型请求
+[View::Resets] 重置：today 2026-12-04 00:00 UTC
+[View::HarnessHeader] 部件	名称	环	域	自代际	来源	说明
+[View::NoComponent] 这个代际没有部件 tool；现有：tools, skills
+[View::Generation] 当前代际 17
+[View::RowsTitle] 按服务商
+[View::RowsHeader] 服务商	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按模型
+[View::RowsHeader] 模型	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按会话
+[View::RowsHeader] 会话	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按日期
+[View::RowsHeader] 日期	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按 week
+[View::RowsHeader] week	请求	失败	输入 token	其中缓存	输出 token	估算	花费

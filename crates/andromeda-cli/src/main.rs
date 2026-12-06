@@ -99,6 +99,17 @@ struct Cli {
     command: Command,
 }
 
+/// `andromeda harness …`
+#[derive(Debug, Subcommand)]
+enum HarnessCommand {
+    /// What the current generation gives the harness, by component.
+    Describe {
+        /// Only this component (tools, skills, models, policy, …).
+        #[arg(long, value_name = "NAME")]
+        component: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show the principal andromedad identifies you as.
@@ -128,6 +139,24 @@ enum Command {
     Audit {
         #[command(subcommand)]
         command: cmd::audit::AuditCommand,
+    },
+    /// Model usage and budgets (operator).
+    Usage {
+        /// Group the rows by provider, model, session or day.
+        #[arg(long, value_enum, default_value = "provider")]
+        by: cmd::usage::By,
+        /// From this time on: RFC 3339, or `15m`, `2h`, `3d` ago [default:
+        /// today 00:00 UTC].
+        #[arg(long, value_name = "TIME", value_parser = cmd::audit::time)]
+        since: Option<String>,
+        /// Only this session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// The current harness: its capabilities by component.
+    Harness {
+        #[command(subcommand)]
+        command: HarnessCommand,
     },
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
@@ -565,6 +594,12 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Resume => cmd::control::resume(&context),
         Command::Audit { command } => cmd::audit::run(&context, &command),
+        Command::Usage { by, since, session } => {
+            cmd::usage::usage(&context, by, since.as_deref(), session.as_deref())
+        }
+        Command::Harness {
+            command: HarnessCommand::Describe { component },
+        } => cmd::usage::describe(&context, component.as_deref()),
         Command::Task { command } => run_task(
             cli.connect,
             cli.state_dir,

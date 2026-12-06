@@ -274,6 +274,66 @@ pub(crate) enum Msg {
     Ops(OpsMsg),
     /// `andromeda audit tail|query` (T10 §4.6.5).
     Audit(AuditMsg),
+    /// `andromeda usage` and `harness describe` (T10 §4.6.4, §4.6.5).
+    View(ViewMsg),
+}
+
+/// The lines of `andromeda usage` and `harness describe`. Every text from
+/// the daemon is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewMsg {
+    /// The window's start, the session attribution, pricing on or off.
+    UsageHeader {
+        since: String,
+        attribution: String,
+        pricing: bool,
+    },
+    /// The budgets' header, tab-separated.
+    BudgetsHeader,
+    BudgetToday,
+    BudgetMonth,
+    BudgetUnattributedToday,
+    BudgetOriginToday {
+        origin: String,
+    },
+    BudgetSession {
+        id: String,
+    },
+    BudgetOther {
+        scope: String,
+        key: String,
+    },
+    /// The dimension a budget ran out of.
+    Exhausted {
+        dimension: String,
+    },
+    /// The title over the rows: by provider, model, session or day.
+    RowsTitle {
+        by: String,
+    },
+    /// The rows' header, tab-separated; the first column follows `by`.
+    RowsHeader {
+        by: String,
+    },
+    /// The totals row's name.
+    Total,
+    /// No requests in the window.
+    NoRows,
+    /// When the budgets reset.
+    Resets {
+        list: String,
+    },
+    /// `harness describe`'s header, tab-separated.
+    HarnessHeader,
+    /// `--component` names one the generation does not have.
+    NoComponent {
+        name: String,
+        known: String,
+    },
+    /// The generation described.
+    Generation {
+        generation: u64,
+    },
 }
 
 /// The notes of `andromeda audit tail|query`.
@@ -497,6 +557,25 @@ mod tests {
                 OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
                 OpsMsg::Resumed => "Ops::Resumed",
             },
+            Msg::View(view) => match view {
+                ViewMsg::UsageHeader { .. } => "View::UsageHeader",
+                ViewMsg::BudgetsHeader => "View::BudgetsHeader",
+                ViewMsg::BudgetToday => "View::BudgetToday",
+                ViewMsg::BudgetMonth => "View::BudgetMonth",
+                ViewMsg::BudgetUnattributedToday => "View::BudgetUnattributedToday",
+                ViewMsg::BudgetOriginToday { .. } => "View::BudgetOriginToday",
+                ViewMsg::BudgetSession { .. } => "View::BudgetSession",
+                ViewMsg::BudgetOther { .. } => "View::BudgetOther",
+                ViewMsg::Exhausted { .. } => "View::Exhausted",
+                ViewMsg::RowsTitle { .. } => "View::RowsTitle",
+                ViewMsg::RowsHeader { .. } => "View::RowsHeader",
+                ViewMsg::Total => "View::Total",
+                ViewMsg::NoRows => "View::NoRows",
+                ViewMsg::Resets { .. } => "View::Resets",
+                ViewMsg::HarnessHeader => "View::HarnessHeader",
+                ViewMsg::NoComponent { .. } => "View::NoComponent",
+                ViewMsg::Generation { .. } => "View::Generation",
+            },
             Msg::Audit(audit) => match audit {
                 AuditMsg::NoRecords => "Audit::NoRecords",
                 AuditMsg::More { .. } => "Audit::More",
@@ -548,7 +627,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 79] = [
+    const VARIANTS: [&str; 96] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -628,6 +707,23 @@ mod tests {
         "Audit::More",
         "Audit::ScanLimitHit",
         "Audit::Reconnecting",
+        "View::UsageHeader",
+        "View::BudgetsHeader",
+        "View::BudgetToday",
+        "View::BudgetMonth",
+        "View::BudgetUnattributedToday",
+        "View::BudgetOriginToday",
+        "View::BudgetSession",
+        "View::BudgetOther",
+        "View::Exhausted",
+        "View::RowsTitle",
+        "View::RowsHeader",
+        "View::Total",
+        "View::NoRows",
+        "View::Resets",
+        "View::HarnessHeader",
+        "View::NoComponent",
+        "View::Generation",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -845,6 +941,56 @@ mod tests {
             .into_iter()
             .map(Msg::Audit),
         );
+        let mut views = vec![
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "unattributed".into(),
+                pricing: false,
+            },
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "session".into(),
+                pricing: true,
+            },
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "per_hook".into(),
+                pricing: false,
+            },
+            ViewMsg::BudgetsHeader,
+            ViewMsg::BudgetToday,
+            ViewMsg::BudgetMonth,
+            ViewMsg::BudgetUnattributedToday,
+            ViewMsg::BudgetOriginToday {
+                origin: "heartbeat".into(),
+            },
+            ViewMsg::BudgetSession {
+                id: "7979a783".into(),
+            },
+            ViewMsg::BudgetOther {
+                scope: "run".into(),
+                key: "r1".into(),
+            },
+            ViewMsg::Exhausted {
+                dimension: "tokens_out".into(),
+            },
+            ViewMsg::Total,
+            ViewMsg::NoRows,
+            ViewMsg::Resets {
+                list: "today 2026-12-04 00:00 UTC".into(),
+            },
+            ViewMsg::HarnessHeader,
+            ViewMsg::NoComponent {
+                name: "tool".into(),
+                known: "tools, skills".into(),
+            },
+            ViewMsg::Generation { generation: 17 },
+        ];
+        for by in ["provider", "model", "session", "day", "week"] {
+            views.push(ViewMsg::RowsTitle { by: by.into() });
+            views.push(ViewMsg::RowsHeader { by: by.into() });
+        }
+        samples.extend(views.into_iter().map(Msg::View));
         samples
     }
 
@@ -1211,12 +1357,11 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 5] = [
+    const PLANNED: [(&str, &str); 4] = [
         ("approvals", "T10-12"),
         ("doctor", "T10-6"),
         ("rescue", "T10-17"),
         ("setup", "T10-5"),
-        ("usage", "T10-11"),
     ];
 
     /// #179 review: every `andromeda <command>` a message tells the user to

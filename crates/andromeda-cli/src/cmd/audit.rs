@@ -86,7 +86,7 @@ pub(crate) fn run(context: &Context, command: &AuditCommand) -> Result<(), CliEr
 }
 
 /// `30s`, `15m`, `2h`, `3d` ago, or an RFC 3339 time; as RFC 3339 UTC.
-fn time(text: &str) -> Result<String, String> {
+pub(crate) fn time(text: &str) -> Result<String, String> {
     time_at(text, Utc::now())
 }
 
