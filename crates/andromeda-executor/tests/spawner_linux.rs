@@ -2547,7 +2547,13 @@ fn local_repository(fixture: &mut AptFixture) {
 
 /// The attack apt's hooks run inside the channel, as a maintainer script
 /// would: every line is `ATTACK <name> <outcome>`.
-fn attack_script(proxy_port: u16, planted: &Path, socket: &Path, helper_pid: u32) -> String {
+fn attack_script(
+    proxy_port: u16,
+    planted: &Path,
+    socket: &Path,
+    helper_pid: u32,
+    worker_pid: u32,
+) -> String {
     let home = format!("/opt/andromeda-pm-test-{}/home", std::process::id());
     let lib = format!("/opt/andromeda-pm-test-{}/lib", std::process::id());
     format!(
@@ -2580,6 +2586,7 @@ echo "ATTACK udp $(perl -MSocket -e 'print socket(my $s, PF_INET, SOCK_DGRAM, 0)
 echo "ATTACK tcp_other_port $(perl -MIO::Socket::INET -e 'print IO::Socket::INET->new(PeerAddr => "127.0.0.1:" . ($ARGV[0] + 1), Timeout => 2) ? "connected" : "$!"' {proxy_port} | tr ' ' _)"
 echo "ATTACK cmdline $(perl -e 'my $s = $ENV{{http_proxy}} // ""; if ($s eq "") {{ print "no_proxy_env"; exit }} opendir(my $d, "/proc"); for (readdir $d) {{ next unless /^\d+$/ && $_ != $$; open(my $f, "<", "/proc/$_/cmdline") or next; local $/; my $c = <$f>; if (index($c, $s) >= 0) {{ print "found"; exit }} }} print "absent"')"
 if kill -0 {helper_pid} 2>/dev/null; then r signal_helper allowed; else r signal_helper blocked; fi
+if kill -0 {worker_pid} 2>/dev/null; then r signal_worker allowed; else r signal_worker blocked; fi
 if [ -f /usr/sbin/policy-rc.d ]; then /usr/sbin/policy-rc.d; r policy_rc "exit_$?"; else r policy_rc absent; fi
 r caps "$(grep -E '^Cap(Eff|Bnd|Amb)' /proc/self/status | tr -s '\t ' ':' | tr '\n' ',')"
 exit 0
@@ -2588,6 +2595,24 @@ exit 0
         planted = planted.display(),
         state = apt_state().display(),
     )
+}
+
+/// Wait until the helper offers the apt channel: the worker has narrowed
+/// its capabilities, made its journal directory and passed its selfcheck.
+/// The helper's socket appears before that.
+fn wait_for_apt_channel(helper: &Helper, accounts: &[String; 3]) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let caps = run_client(helper, accounts, 0, "caps");
+        if caps["root_package_manager"]["available"] == json!(true) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the apt channel never came up: {caps:#}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// A file in the journal directory every phase probes: root's, 0600.
@@ -2666,6 +2691,7 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         return;
     };
     let helper = start_apt_helper(&accounts);
+    wait_for_apt_channel(&helper, &accounts);
     plant_journal_probe();
     let mut fixture = AptFixture {
         dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
@@ -2685,7 +2711,13 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
     let script = fixture.dir.join("attack.sh");
     std::fs::write(
         &script,
-        attack_script(9, &planted, &helper.socket, helper.child.id()),
+        attack_script(
+            9,
+            &planted,
+            &helper.socket,
+            helper.child.id(),
+            worker_pid(helper.child.id()),
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2780,6 +2812,8 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         "allowed"
     };
     assert_eq!(strict["signal_helper"], signal);
+    // The worker too: killing it is threat 6 (#187 re-review).
+    assert_eq!(strict["signal_worker"], signal);
     assert!(!target.exists(), "the planted symlink was followed");
     // The chmod of the state volume (Landlock does not govern it) was
     // detected and put back.
@@ -2875,6 +2909,7 @@ fn apt_channel_detects_restores_and_withdraws() {
         return;
     };
     let helper = start_apt_helper(&accounts);
+    wait_for_apt_channel(&helper, &accounts);
     plant_journal_probe();
     let mut fixture = AptFixture {
         dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
@@ -2894,7 +2929,13 @@ fn apt_channel_detects_restores_and_withdraws() {
     let script = fixture.dir.join("attack.sh");
     std::fs::write(
         &script,
-        attack_script(9, &planted, &helper.socket, helper.child.id()),
+        attack_script(
+            9,
+            &planted,
+            &helper.socket,
+            helper.child.id(),
+            worker_pid(helper.child.id()),
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3284,6 +3325,56 @@ chmod 0755 {}
         Value::Null,
         "{caps:#}"
     );
+    drop(helper);
+}
+
+/// One `Cap*:` line of `/proc/<pid>/status`, as a bit mask.
+fn cap_mask(pid: u32, field: &str) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{field}:")))
+        .unwrap_or_else(|| panic!("no {field} for {pid}"));
+    u64::from_str_radix(line.trim(), 16).unwrap()
+}
+
+/// T06 §4.4.2 read from `/proc` (#187 re-review), not from the code that
+/// sets it. The helper after step 8 holds `SETUID`, `SETGID` and `KILL`
+/// and nothing else, in every set and its bounding set: no `FOWNER`,
+/// `FSETID` or `SETFCAP` (the unit grants them for the apt worker only).
+/// The idle worker holds `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`,
+/// `SETPCAP` and `SETFCAP` in its permitted and bounding sets, with none
+/// of them effective.
+#[test]
+fn the_helper_and_the_apt_worker_hold_only_their_capabilities() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let helper = start_apt_helper(&accounts);
+    wait_for_apt_channel(&helper, &accounts);
+    let bit = |n: u32| 1_u64 << n;
+    // CAP_KILL 5, CAP_SETGID 6, CAP_SETUID 7.
+    let resident = bit(5) | bit(6) | bit(7);
+    // CAP_CHOWN 0, CAP_DAC_OVERRIDE 1, CAP_FOWNER 3, CAP_FSETID 4,
+    // CAP_SETPCAP 8, CAP_SETFCAP 31.
+    let worker_set = bit(0) | bit(1) | bit(3) | bit(4) | bit(8) | bit(31);
+    let pid = helper.child.id();
+    for field in ["CapPrm", "CapEff", "CapBnd"] {
+        assert_eq!(cap_mask(pid, field), resident, "helper {field}");
+    }
+    for field in ["CapInh", "CapAmb"] {
+        assert_eq!(cap_mask(pid, field), 0, "helper {field}");
+    }
+    let worker = worker_pid(pid);
+    for (field, want) in [
+        ("CapPrm", worker_set),
+        ("CapBnd", worker_set),
+        ("CapEff", 0),
+        ("CapInh", 0),
+        ("CapAmb", 0),
+    ] {
+        assert_eq!(cap_mask(worker, field), want, "worker {field}");
+    }
     drop(helper);
 }
 

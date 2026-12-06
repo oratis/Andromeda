@@ -70,7 +70,13 @@ struct Ctx {
     exclude: Vec<PathBuf>,
     exclude_strict: Vec<PathBuf>,
     inventory_skip: Vec<PathBuf>,
-    /// `[spawner] state_dir`: the journal (§4.4.3).
+    standing: Standing,
+}
+
+/// The journal and the standing withdrawal: what outlives a worker
+/// (§4.4.3).
+struct Standing {
+    /// `[spawner] state_dir`.
     state_dir: PathBuf,
     journal: Option<Journal>,
     /// No more runs until an operator clears `withdrawn.json`.
@@ -170,9 +176,11 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
         exclude_strict: vec![config_dir],
         inventory_skip,
         paths,
-        state_dir: config.state_dir.clone(),
-        journal: None,
-        withdrawn: None,
+        standing: Standing {
+            state_dir: config.state_dir.clone(),
+            journal: None,
+            withdrawn: None,
+        },
     })
 }
 
@@ -263,21 +271,22 @@ pub fn main(config_path: &Path) -> ExitCode {
     if let Err(err) = private_directory(&ctx.apt_root) {
         problems.push(err);
     }
-    match Journal::open(&ctx.state_dir) {
-        Ok(journal) => ctx.journal = Some(journal),
+    let standing = &mut ctx.standing;
+    match Journal::open(&standing.state_dir) {
+        Ok(journal) => standing.journal = Some(journal),
         Err(err) => {
-            problems.push(format!("journal {}: {err}", ctx.state_dir.display()));
+            problems.push(format!("journal {}: {err}", standing.state_dir.display()));
             // There, but not ours, not private, or in a parent others can
             // change: an unfinished run's journal or a standing withdrawal
             // in it can no longer be told from a forgery, and a root
             // process of the channel can chmod it (#187 re-review).
-            if std::fs::symlink_metadata(&ctx.state_dir).is_ok() {
-                ctx.withdrawn = Some(Withdrawal {
+            if std::fs::symlink_metadata(&standing.state_dir).is_ok() {
+                standing.withdrawn = Some(Withdrawal {
                     reason: ChannelWithdrawn::IntegrityUnknown,
                     run: None,
                     detail: format!(
                         "the journal directory {} cannot be trusted: {err}",
-                        ctx.state_dir.display()
+                        standing.state_dir.display()
                     ),
                     at: chrono::Utc::now(),
                 });
@@ -289,7 +298,7 @@ pub fn main(config_path: &Path) -> ExitCode {
     if let Err(err) = rustix::process::set_child_subreaper(Some(rustix::process::getpid())) {
         problems.push(format!("child subreaper: {err}"));
     }
-    recover(&mut ctx);
+    recover(&mut ctx.standing);
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -335,7 +344,11 @@ async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String
     });
     let ready = FromWorker::Ready {
         problems: problems.clone(),
-        withdrawn: ctx.withdrawn.as_ref().map(|w| (w.reason, w.detail.clone())),
+        withdrawn: ctx
+            .standing
+            .withdrawn
+            .as_ref()
+            .map(|w| (w.reason, w.detail.clone())),
     };
     send(&out, &ready).await;
     while let Some(message) = inbox.recv().await {
@@ -349,7 +362,7 @@ async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String
                 } else {
                     failed_before_start(&request, problems.join("; "))
                 };
-                if let Some(w) = &ctx.withdrawn {
+                if let Some(w) = &ctx.standing.withdrawn {
                     send(
                         &out,
                         &FromWorker::Withdrawn {
@@ -422,7 +435,12 @@ fn raised<T>(f: impl FnOnce() -> T) -> T {
 /// `true` once `withdrawn.json` is on disk: only then may a run's journal
 /// go (#187 re-review: a failed write, ENOSPC from a script say, used to
 /// lose both and bring the channel back at the next start).
-fn withdraw(ctx: &mut Ctx, reason: ChannelWithdrawn, run: Option<SpawnId>, detail: String) -> bool {
+fn withdraw(
+    standing: &mut Standing,
+    reason: ChannelWithdrawn,
+    run: Option<SpawnId>,
+    detail: String,
+) -> bool {
     eprintln!("andromeda-sandbox apt-worker: the channel is withdrawn ({reason}): {detail}");
     let withdrawal = Withdrawal {
         reason,
@@ -430,7 +448,7 @@ fn withdraw(ctx: &mut Ctx, reason: ChannelWithdrawn, run: Option<SpawnId>, detai
         detail,
         at: chrono::Utc::now(),
     };
-    let kept = ctx
+    let kept = standing
         .journal
         .as_ref()
         .ok_or_else(|| "no journal to keep the withdrawal in".to_owned())
@@ -447,7 +465,7 @@ fn withdraw(ctx: &mut Ctx, reason: ChannelWithdrawn, run: Option<SpawnId>, detai
         ),
         Err(err) => eprintln!("andromeda-sandbox apt-worker: {err}"),
     }
-    ctx.withdrawn = Some(withdrawal);
+    standing.withdrawn = Some(withdrawal);
     durable
 }
 
@@ -459,42 +477,15 @@ fn withdraw(ctx: &mut Ctx, reason: ChannelWithdrawn, run: Option<SpawnId>, detai
 /// held and the channel withdrawn as `integrity_unknown` until an operator
 /// removes `withdrawn.json`, their word that those processes are gone. A
 /// journal goes only once its withdrawal, if any, is on disk.
-fn recover(ctx: &mut Ctx) {
-    let Some(j) = &ctx.journal else { return };
-    ctx.withdrawn = j.withdrawn();
-    let held = if ctx.withdrawn.is_none() {
-        j.held()
-    } else {
-        None
-    };
-    if let Some(held) = held {
-        let finding = match held {
-            Err(err) => Some((
-                ChannelWithdrawn::IntegrityUnknown,
-                None,
-                format!("the held journal cannot be used: {err}"),
-            )),
-            Ok(p) => restore_run(&p).then(|| {
-                (
-                    ChannelWithdrawn::Integrity,
-                    Some(p.run),
-                    format!(
-                        "a protected path changed in the held run {} and could not be restored",
-                        p.run
-                    ),
-                )
-            }),
-        };
-        let durable =
-            finding.is_none_or(|(reason, run, detail)| withdraw(ctx, reason, run, detail));
-        if durable
-            && let Some(j) = &ctx.journal
-            && let Err(err) = j.release()
-        {
-            eprintln!("andromeda-sandbox apt-worker: journal: {err}");
-        }
+fn recover(standing: &mut Standing) {
+    let Some(j) = &standing.journal else { return };
+    standing.withdrawn = j.withdrawn();
+    if standing.withdrawn.is_none()
+        && let Some(held) = j.held()
+    {
+        recover_held(standing, held);
     }
-    let Some(pending) = ctx.journal.as_ref().and_then(Journal::pending) else {
+    let Some(pending) = standing.journal.as_ref().and_then(Journal::pending) else {
         return;
     };
     let (finding, keep_for_operator) = match pending {
@@ -533,12 +524,13 @@ fn recover(ctx: &mut Ctx) {
             false,
         ),
     };
-    let durable = finding.is_none_or(|(reason, run, detail)| withdraw(ctx, reason, run, detail));
+    let durable =
+        finding.is_none_or(|(reason, run, detail)| withdraw(standing, reason, run, detail));
     if !durable {
         // The next start decides again from the same journal.
         return;
     }
-    if let Some(j) = &ctx.journal {
+    if let Some(j) = &standing.journal {
         let kept = if keep_for_operator {
             j.hold()
         } else {
@@ -547,6 +539,56 @@ fn recover(ctx: &mut Ctx) {
         if let Err(err) = kept {
             eprintln!("andromeda-sandbox apt-worker: journal: {err}");
         }
+    }
+}
+
+/// A held run, once the operator cleared its withdrawal.
+fn recover_held(standing: &mut Standing, held: Result<Pending, String>) {
+    // The operator's word covers processes nothing can find; a cgroup
+    // the held run still names is emptied and checked all the same
+    // (#187 re-review).
+    let (finding, release) = match held {
+        Err(err) => (
+            Some((
+                ChannelWithdrawn::IntegrityUnknown,
+                None,
+                format!("the held journal cannot be used: {err}"),
+            )),
+            true,
+        ),
+        Ok(p) if p.cgroup_dir.is_some() && !stop_leftovers(p.cgroup_dir.as_deref()) => (
+            Some((
+                ChannelWithdrawn::IntegrityUnknown,
+                Some(p.run),
+                format!(
+                    "processes of the held run {} are still in its cgroup, so nothing was restored",
+                    p.run
+                ),
+            )),
+            false,
+        ),
+        Ok(p) => (
+            restore_run(&p).then(|| {
+                (
+                    ChannelWithdrawn::Integrity,
+                    Some(p.run),
+                    format!(
+                        "a protected path changed in the held run {} and could not be restored",
+                        p.run
+                    ),
+                )
+            }),
+            true,
+        ),
+    };
+    let durable =
+        finding.is_none_or(|(reason, run, detail)| withdraw(standing, reason, run, detail));
+    if durable
+        && release
+        && let Some(j) = &standing.journal
+        && let Err(err) = j.release()
+    {
+        eprintln!("andromeda-sandbox apt-worker: journal: {err}");
     }
 }
 
@@ -581,13 +623,19 @@ fn stop_leftovers(cgroup_dir: Option<&Path>) -> bool {
     }
     let _ = std::fs::write(dir.join("cgroup.kill"), "1");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while super::cgroup::populated(dir) {
+    while !emptied(dir) {
         if std::time::Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     true
+}
+
+/// The cgroup is known to be empty, or gone. An unreadable
+/// `cgroup.events` is neither (#187 re-review: it read as empty).
+fn emptied(dir: &Path) -> bool {
+    super::cgroup::populated_known(dir) == Some(false) || !dir.exists()
 }
 
 /// Every process below the worker, zombies included. With the worker as
@@ -667,7 +715,7 @@ async fn run(
     inbox: &mut mpsc::Receiver<ToWorker>,
     out: &mpsc::Sender<Frame>,
 ) -> AptDone {
-    if let Some(w) = &ctx.withdrawn {
+    if let Some(w) = &ctx.standing.withdrawn {
         return failed_before_start(
             request,
             format!("the channel is withdrawn ({}): {}", w.reason, w.detail),
@@ -707,7 +755,6 @@ async fn run(
         error: None,
     };
     let mut policy = None;
-    let mut extra_findings = Vec::new();
     let phases: &[AptPhase] = match request.operation {
         AptOperation::Update => &[AptPhase::Update],
         AptOperation::Install => &[AptPhase::Download, AptPhase::Preflight, AptPhase::Install],
@@ -721,7 +768,9 @@ async fn run(
         deadline,
     };
     for phase in phases {
-        if st.killed || st.failed || !st.refused.is_empty() {
+        // An unsettled phase ends the run: the next must not start while
+        // the last one's processes may still live (#187 re-review).
+        if st.killed || st.failed || st.unsettled || !st.refused.is_empty() {
             break;
         }
         match phase {
@@ -747,7 +796,7 @@ async fn run(
                         break;
                     }
                 };
-                let begun = launcher.ctx.journal.as_ref().map(|j| {
+                let begun = launcher.ctx.standing.journal.as_ref().map(|j| {
                     j.begin(&journal::Begin {
                         run: request.spawn_id,
                         operation: request.operation,
@@ -787,75 +836,19 @@ async fn run(
             break;
         }
     }
-    // Nothing is checked or put back while processes of the run may still
-    // be alive: they could swap a path for a symlink under the restore
-    // (#187 re-review). The run's journal is held for the operator instead,
-    // and `policy-rc.d` stays the run's until it is restored from there.
-    let report = if st.unsettled {
-        integrity::Report::default()
-    } else {
-        if let Some(policy) = policy {
-            extra_findings.extend(policy.finish());
-        }
-        raised(|| snapshot.check_and_restore())
-    };
+    let report = conclude(
+        &mut ctx.standing,
+        &Ended {
+            run: request.spawn_id,
+            unsettled: st.unsettled,
+            journaled,
+        },
+        &snapshot,
+        policy,
+    );
     let after = raised(|| inventory::take(&roots, &ctx.inventory_skip));
     let _ = std::fs::remove_dir_all(&tmpdir);
-    let mut integrity = report.findings;
-    integrity.extend(extra_findings);
-    let unrestorable = report.unrestorable || integrity.iter().any(|f| !f.restored);
-    // The journal's directory itself: chmod and chown are not Landlock's.
-    let opened_up = match ctx.journal.as_ref().map(Journal::check) {
-        Some(Err(err)) => {
-            integrity.push(IntegrityFinding {
-                path: ctx.state_dir.display().to_string(),
-                change: format!("owner or mode changed: {err}"),
-                restored: false,
-            });
-            true
-        }
-        _ => false,
-    };
-    let withdrawal = if st.unsettled {
-        Some((
-            ChannelWithdrawn::IntegrityUnknown,
-            "processes of the run could not all be stopped, so nothing was checked or restored; \
-             once they are gone (a reboot ends them), removing the withdrawal restores from the \
-             held journal at the next start",
-        ))
-    } else if opened_up {
-        Some((
-            ChannelWithdrawn::IntegrityUnknown,
-            "the journal's directory was opened up during the run, so what it holds cannot be \
-             trusted",
-        ))
-    } else if unrestorable {
-        Some((
-            ChannelWithdrawn::Integrity,
-            "a protected path changed and could not be restored",
-        ))
-    } else {
-        None
-    };
-    let durable = withdrawal.is_none_or(|(reason, detail)| {
-        withdraw(
-            ctx,
-            reason,
-            Some(request.spawn_id),
-            format!("{detail} (run {})", request.spawn_id),
-        )
-    });
-    // The journal goes only once the withdrawal is on disk; otherwise the
-    // next start checks the run again from it.
-    if journaled
-        && durable
-        && let Some(j) = &ctx.journal
-    {
-        let kept = if st.unsettled { j.hold() } else { j.finish() };
-        if let Err(err) = kept {
-            eprintln!("andromeda-sandbox apt-worker: journal: {err}");
-        }
-    }
+    let integrity = report.findings;
     let (usage, oom_kill) = cgroup_dir
         .as_deref()
         .map_or_else(|| (empty_usage(), false), super::cgroup::usage);
@@ -889,6 +882,102 @@ async fn run(
         inventory_truncated: before.truncated || after.truncated,
         error: st.error,
     }
+}
+
+/// How a run's phases ended, as far as its end needs to know.
+struct Ended {
+    run: SpawnId,
+    /// Some of its processes may still be alive.
+    unsettled: bool,
+    /// Its journal was written (it reached a system-writing phase).
+    journaled: bool,
+}
+
+/// The end of a run (§4.4.3). Unless its processes may still be alive, put
+/// `policy-rc.d` back and check and restore from the snapshot (#187
+/// re-review: they could swap a path for a symlink under the restore).
+/// Check the journal's directory. Withdraw the channel if needed, and drop
+/// the journal, or hold it for the operator, only once that withdrawal is
+/// on disk. Returns the report with every finding.
+fn conclude(
+    standing: &mut Standing,
+    ended: &Ended,
+    snapshot: &integrity::Snapshot,
+    policy: Option<PolicyRcD>,
+) -> integrity::Report {
+    let mut report = if ended.unsettled {
+        // `policy-rc.d` stays the run's until the held journal restores it.
+        integrity::Report::default()
+    } else {
+        let policy = policy.and_then(PolicyRcD::finish);
+        let mut report = raised(|| snapshot.check_and_restore());
+        report.findings.extend(policy);
+        report
+    };
+    let unrestorable = report.unrestorable || report.findings.iter().any(|f| !f.restored);
+    // The journal's directory itself: chmod and chown are not Landlock's.
+    let opened_up = match standing.journal.as_ref().map(Journal::check) {
+        Some(Err(err)) => {
+            report.findings.push(IntegrityFinding {
+                path: standing.state_dir.display().to_string(),
+                change: format!("owner or mode changed: {err}"),
+                restored: false,
+            });
+            true
+        }
+        _ => false,
+    };
+    let withdrawal = if ended.unsettled && ended.journaled {
+        Some((
+            ChannelWithdrawn::IntegrityUnknown,
+            "processes of the run could not all be stopped, so nothing was checked or restored; \
+             once they are gone (a reboot ends them), removing the withdrawal restores from the \
+             held journal at the next start",
+        ))
+    } else if ended.unsettled {
+        Some((
+            ChannelWithdrawn::IntegrityUnknown,
+            "processes of the run could not all be stopped, so nothing was checked; the run had \
+             no system-writing phase and left no journal",
+        ))
+    } else if opened_up {
+        Some((
+            ChannelWithdrawn::IntegrityUnknown,
+            "the journal's directory was opened up during the run, so what it holds cannot be \
+             trusted",
+        ))
+    } else if unrestorable {
+        Some((
+            ChannelWithdrawn::Integrity,
+            "a protected path changed and could not be restored",
+        ))
+    } else {
+        None
+    };
+    let durable = withdrawal.is_none_or(|(reason, detail)| {
+        withdraw(
+            standing,
+            reason,
+            Some(ended.run),
+            format!("{detail} (run {})", ended.run),
+        )
+    });
+    // The journal goes only once the withdrawal is on disk; otherwise the
+    // next start checks the run again from it.
+    if ended.journaled
+        && durable
+        && let Some(j) = &standing.journal
+    {
+        let kept = if ended.unsettled {
+            j.hold()
+        } else {
+            j.finish()
+        };
+        if let Err(err) = kept {
+            eprintln!("andromeda-sandbox apt-worker: journal: {err}");
+        }
+    }
+    report
 }
 
 /// Downloaded archives of earlier runs go first, so that every archive
@@ -1248,7 +1337,7 @@ impl Launcher<'_> {
         let deadline = tokio::time::Instant::now() + SETTLE;
         loop {
             let busy = match &at.cgroup {
-                Some(dir) => super::cgroup::populated(dir),
+                Some(dir) => !emptied(dir),
                 None => !descendants().is_empty(),
             };
             if !busy {
@@ -1476,5 +1565,163 @@ mod tests {
         let root = apt_root(private);
         assert_eq!(root, Path::new("/run/x-sandbox-apt"));
         assert!(!root.starts_with(private));
+    }
+
+    /// A journal in a fresh directory, and a snapshot of one restorable
+    /// file (`etc/x`, "1") and one detect-only file (`lib/y`).
+    fn fixture() -> (PathBuf, Standing, integrity::Snapshot) {
+        let base = std::env::temp_dir().join(format!("andromeda-conclude-{}", SpawnId::new()));
+        std::fs::create_dir_all(base.join("etc")).unwrap();
+        std::fs::create_dir_all(base.join("lib")).unwrap();
+        std::fs::write(base.join("etc/x"), "1").unwrap();
+        std::fs::write(base.join("lib/y"), "1").unwrap();
+        let anchors = Anchors {
+            restorable: vec![base.join("etc")],
+            detect_only: vec![base.join("lib")],
+            account_dir: Some(base.join("accounts")),
+            ..Anchors::default()
+        };
+        let snapshot = integrity::snapshot(&anchors).unwrap();
+        let state_dir = base.join("j");
+        let standing = Standing {
+            journal: Some(Journal::open(&state_dir).unwrap()),
+            state_dir,
+            withdrawn: None,
+        };
+        (base, standing, snapshot)
+    }
+
+    fn begin(standing: &Standing, run: SpawnId, snapshot: &integrity::Snapshot) {
+        standing
+            .journal
+            .as_ref()
+            .unwrap()
+            .begin(&journal::Begin {
+                run,
+                operation: AptOperation::Remove,
+                cgroup_dir: None,
+                snapshot,
+                policy_rc_d: &PolicyOriginal::Absent,
+            })
+            .unwrap();
+    }
+
+    /// The #187 re-review: a run whose processes may still be alive is
+    /// neither checked nor restored (they could swap a path for a symlink
+    /// under the restore). Its journal is held for the operator and the
+    /// channel withdrawn as `integrity_unknown`, on disk.
+    #[test]
+    fn an_unsettled_run_is_neither_checked_nor_restored() {
+        let (base, mut standing, snapshot) = fixture();
+        let run = SpawnId::new();
+        begin(&standing, run, &snapshot);
+        std::fs::write(base.join("etc/x"), "2").unwrap();
+        let ended = Ended {
+            run,
+            unsettled: true,
+            journaled: true,
+        };
+        let report = conclude(&mut standing, &ended, &snapshot, None);
+        assert!(report.findings.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read_to_string(base.join("etc/x")).unwrap(), "2");
+        let j = standing.journal.as_ref().unwrap();
+        assert!(j.pending().is_none());
+        assert_eq!(j.held().unwrap().unwrap().run, run);
+        let on_disk = j.withdrawn().unwrap();
+        assert_eq!(on_disk.reason, ChannelWithdrawn::IntegrityUnknown);
+        assert!(
+            on_disk.detail.contains("held journal"),
+            "{}",
+            on_disk.detail
+        );
+        assert_eq!(standing.withdrawn, Some(on_disk));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The same run once its processes are gone: restored, the journal
+    /// forgotten, nothing withdrawn.
+    #[test]
+    fn a_settled_run_is_restored_and_forgotten() {
+        let (base, mut standing, snapshot) = fixture();
+        let run = SpawnId::new();
+        begin(&standing, run, &snapshot);
+        std::fs::write(base.join("etc/x"), "2").unwrap();
+        let ended = Ended {
+            run,
+            unsettled: false,
+            journaled: true,
+        };
+        let report = conclude(&mut standing, &ended, &snapshot, None);
+        assert!(!report.unrestorable, "{report:?}");
+        assert_eq!(std::fs::read_to_string(base.join("etc/x")).unwrap(), "1");
+        let j = standing.journal.as_ref().unwrap();
+        assert!(j.pending().is_none() && j.held().is_none());
+        assert!(standing.withdrawn.is_none() && j.withdrawn().is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// An unsettled run that never wrote a journal (update only) names no
+    /// held journal in its withdrawal (#187 re-review NOTE).
+    #[test]
+    fn an_unsettled_update_names_no_held_journal() {
+        let (base, mut standing, snapshot) = fixture();
+        let ended = Ended {
+            run: SpawnId::new(),
+            unsettled: true,
+            journaled: false,
+        };
+        let _ = conclude(&mut standing, &ended, &snapshot, None);
+        let w = standing.withdrawn.unwrap();
+        assert_eq!(w.reason, ChannelWithdrawn::IntegrityUnknown);
+        assert!(!w.detail.contains("held journal"), "{}", w.detail);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The #187 re-review, blocker 2's test: when `withdrawn.json` cannot
+    /// be written, the journal stays, and the next start decides again from
+    /// it instead of bringing the channel back with the change in place.
+    #[test]
+    fn a_withdrawal_that_cannot_be_written_keeps_the_journal() {
+        let (base, mut standing, snapshot) = fixture();
+        let run = SpawnId::new();
+        begin(&standing, run, &snapshot);
+        // Detect-only: cannot be restored, so the run withdraws the channel.
+        // Another size: a same-size rewrite in the same `ctime` tick keeps
+        // every compared field of a file whose content is not kept.
+        std::fs::write(base.join("lib/y"), "changed").unwrap();
+        // The withdrawal's temporary name is taken: its write fails.
+        let blocker = base.join("j/.withdrawn.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let ended = Ended {
+            run,
+            unsettled: false,
+            journaled: true,
+        };
+        let report = conclude(&mut standing, &ended, &snapshot, None);
+        assert!(report.unrestorable, "{report:?}");
+        assert_eq!(
+            standing.withdrawn.as_ref().map(|w| w.reason),
+            Some(ChannelWithdrawn::Integrity)
+        );
+        let j = standing.journal.as_ref().unwrap();
+        assert!(j.withdrawn().is_none(), "the withdrawal was not written");
+        assert_eq!(j.pending().unwrap().unwrap().run, run, "the journal stays");
+        // The next start: nothing stops the run's processes here (no
+        // cgroup), so the run is held and withdrawn, this time on disk.
+        std::fs::remove_dir(&blocker).unwrap();
+        let mut next = Standing {
+            journal: Some(Journal::open(&base.join("j")).unwrap()),
+            state_dir: base.join("j"),
+            withdrawn: None,
+        };
+        recover(&mut next);
+        let j = next.journal.as_ref().unwrap();
+        assert_eq!(
+            j.withdrawn().map(|w| w.reason),
+            Some(ChannelWithdrawn::IntegrityUnknown)
+        );
+        assert!(j.pending().is_none());
+        assert_eq!(j.held().unwrap().unwrap().run, run);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

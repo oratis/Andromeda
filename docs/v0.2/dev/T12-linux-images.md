@@ -691,7 +691,7 @@ WantedBy=multi-user.target
 ```
 
 能力集取 T06 §4.4.2 列出的“常驻”“仅启动期”与“apt 工作进程”三组的并集，助手启动后自行丢掉后两组；`CAP_SETPCAP` 用于收窄自身的能力集。
-`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP` 只给 apt 工作进程（T06 §4.4.3）：它在助手丢掉能力之前派生，缺了这三个就起不来，apt 通道随之不可用。主助手自己从不持有它们。
+`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP` 只给 apt 工作进程（T06 §4.4.3）：它在助手丢掉能力之前派生，缺了这三个就起不来，apt 通道随之不可用。主助手在第 7 步之后不再持有它们（`/proc/<pid>/status` 的检查见 T06 §4.4.2）。
 它的子进程就是 LISA 与全部 agent 负载，systemd 的文件系统隔离会被子进程继承，所以这里**刻意不加** `ProtectSystem`、`PrivateTmp`、
 `PrivateDevices` 一类指令：子进程的限制由沙箱启动器逐个施加，不能在单元层面一刀切（否则 `/workspace` 不可写、桌面打不开 `/dev/dri`）。
 

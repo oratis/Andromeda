@@ -391,6 +391,13 @@ pub fn populated(dir: &Path) -> bool {
     events(dir, "populated") == Some(1)
 }
 
+/// `populated` from `cgroup.events`, or `None` when it cannot be read:
+/// where "empty" decides that a restore may run, unknown is not empty.
+#[must_use]
+pub fn populated_known(dir: &Path) -> Option<bool> {
+    events(dir, "populated").map(|v| v != 0)
+}
+
 fn events(dir: &Path, key: &str) -> Option<u64> {
     fs::read_to_string(dir.join("cgroup.events"))
         .ok()
