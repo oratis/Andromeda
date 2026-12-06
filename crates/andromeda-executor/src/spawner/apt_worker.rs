@@ -1160,8 +1160,9 @@ fn anchor_alias_in(anchors: &[PathBuf]) -> Option<String> {
 /// bound anchor. A run cannot rename `/` or what is in it (`/` is not
 /// writable); deeper directories above an anchor (`/usr/lib`) it can (T06
 /// §4.4.3), so a link passes through one only if it is below it itself and
-/// shares that weakness already (#291 review: `/etc/apt/x` to
-/// `/usr/lib/andromeda/x` made the `/etc` anchor as weak as `/usr`'s).
+/// shares that weakness already (#291 review: a link from `/etc/apt/x`
+/// into the kernel's install root below `/usr/lib` made the `/etc` anchor
+/// as weak as `/usr`'s).
 /// Links are followed, `link` included, at most [`LINK_HOPS`] of them.
 fn link_leaves(link: &Path, bound: &[&Path]) -> Option<String> {
     enum Step {
