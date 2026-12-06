@@ -797,3 +797,31 @@ fn the_default_probe_limits_cover_the_kernel_and_the_workspace() {
         ]
     );
 }
+
+/// Re-review minor (#197): `restarts_in_window` is counted against the
+/// window when the status is read, so restarts older than the window stop
+/// counting even while the service stays ready.
+#[tokio::test]
+async fn restarts_leave_the_count_as_the_window_slides() {
+    let fake = Fake::new(Script::Run { stubborn: false });
+    for _ in 0..2 {
+        fake.scripts.lock().unwrap().push_back(Script::Exit {
+            code: 1,
+            after: Duration::from_millis(5),
+        });
+    }
+    let mut c = cfg();
+    c.crash_window = Duration::from_millis(400);
+    let r = start(vec![service("svc", "")], Arc::clone(&fake), &c);
+    wait_for("ready after two restarts", || {
+        let s = state(&r, "svc");
+        s.state == ServiceState::Ready && fake.spawned().len() == 3
+    })
+    .await;
+    assert_eq!(state(&r, "svc").restarts_in_window, 2);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let s = state(&r, "svc");
+    assert_eq!(s.state, ServiceState::Ready);
+    assert_eq!(s.restarts_in_window, 0);
+    r.sup.stop_all().await;
+}

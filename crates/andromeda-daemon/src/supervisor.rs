@@ -103,6 +103,11 @@ pub fn default_probe_forbidden(paths: &Paths) -> Vec<PathBuf> {
         paths.workspace(),
         paths.runtime_dir().to_owned(),
     ]
+    .into_iter()
+    // Under `/run` too, and only the helper or the desktop's (re-review NOTE).
+    .chain(paths.spawner_private_dir().map(Path::to_owned))
+    .chain(paths.desktop_runtime_dir())
+    .collect()
 }
 
 impl SupervisorConfig {
@@ -387,6 +392,10 @@ enum Command {
 
 struct Shared {
     status: StdMutex<BTreeMap<String, ServiceStatus>>,
+    /// Each service's counted restarts, so `restarts_in_window` is counted
+    /// against the window when read, not only at the next failure.
+    windows: StdMutex<BTreeMap<String, Vec<Instant>>>,
+    crash_window: Duration,
     commands: BTreeMap<String, mpsc::Sender<Command>>,
     order: Vec<String>,
     critical: broadcast::Sender<String>,
@@ -395,6 +404,10 @@ struct Shared {
 impl Shared {
     fn status(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ServiceStatus>> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn windows(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<Instant>>> {
+        self.windows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -519,6 +532,8 @@ impl Supervisor {
         }
         let shared = Arc::new(Shared {
             status: StdMutex::new(rows),
+            windows: StdMutex::new(BTreeMap::new()),
+            crash_window: cfg.crash_window,
             commands,
             order: order.clone(),
             critical,
@@ -557,12 +572,27 @@ impl Supervisor {
     /// Every supervised service, in start order.
     #[must_use]
     pub fn status(&self) -> Vec<ServiceStatus> {
-        let status = self.shared.status();
-        self.shared
-            .order
-            .iter()
-            .filter_map(|n| status.get(n).cloned())
-            .collect()
+        let mut out: Vec<ServiceStatus> = {
+            let status = self.shared.status();
+            self.shared
+                .order
+                .iter()
+                .filter_map(|n| status.get(n).cloned())
+                .collect()
+        };
+        // The window slides: restarts older than it no longer count.
+        let windows = self.shared.windows();
+        let now = Instant::now();
+        for s in &mut out {
+            if let Some(times) = windows.get(&s.name) {
+                let span = self.shared.crash_window;
+                s.restarts_in_window = times
+                    .iter()
+                    .filter(|t| now.duration_since(**t) <= span)
+                    .count();
+            }
+        }
+        out
     }
 
     /// `POST /v2/services/{name}/restart`: start it again now (a `Failed`
@@ -752,6 +782,7 @@ impl Service {
                 match self.commands.recv().await {
                     Some(Command::Restart) => {
                         window.clear();
+                        self.publish(&window);
                         step = 0;
                         // Read first: the borrow must end before `set` writes.
                         let current = *self.state.borrow();
@@ -1063,6 +1094,13 @@ impl Service {
 
     /// A failure that counts toward the crash loop: back off and retry, or
     /// `Failed` once the restart limit is reached in the window.
+    /// The counted restarts, for [`Supervisor::status`].
+    fn publish(&self, window: &VecDeque<Instant>) {
+        self.shared
+            .windows()
+            .insert(self.name.clone(), window.iter().copied().collect());
+    }
+
     async fn counted_failure(
         &mut self,
         ran: Option<Ran>,
@@ -1111,6 +1149,7 @@ impl Service {
             }
         }
         window.push_back(now);
+        self.publish(window);
         let delay = self.cfg.backoff(*step);
         *step += 1;
         self.backoff(delay, reason, window.len()).await

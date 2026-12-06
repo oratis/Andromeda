@@ -394,7 +394,7 @@ Stopped ──start──► Starting ──ready──► Ready
   （内置服务与守护进程自己的日志名）。`[ready]`：`none` 不带 `target`；`tcp` 为**回环 IP 字面量**加端口（`127.x.x.x:port`、`[::1]:port`）；`http` 为 `http://<回环 IP>:port/path`，
   路径只能是可见 ASCII（2xx、3xx 算就绪）；`file` 为规范化绝对路径；`delay` 为秒数；超时与等待都在 1–600 秒内。探测以内核账户运行，包过滤不限制它，
   所以不解析主机名（否则是一条 DNS 通道）、不连外部地址、路径里不能夹带第二个请求；`file` 探测（#197 复审）只认允许的根（`SupervisorConfig.probe_roots`，默认 `/run`、`/tmp`）之下、
-  且不在禁止的根之下的目标；默认禁止 `/proc`、`/sys`、`/dev`、状态卷、部署配置目录（`/etc/andromeda`）、工作区与运行时目录（`default_probe_forbidden(paths)`）。
+  且不在禁止的根之下的目标；默认禁止 `/proc`、`/sys`、`/dev`、状态卷、部署配置目录（`/etc/andromeda`）、工作区、运行时目录，以及助手私有目录与桌面运行时目录（`default_probe_forbidden(paths)`）。
   不合要求的服务显示 `Failed`、从不派生，否则可读的服务状态会泄露这些地方某个路径是否存在。探测本身从 `/` 逐级以 `O_NOFOLLOW`（Linux 另加 `O_PATH`）打开目录、
   最后一项不跟随地 `stat` 且不能是链接，所以 `/proc/self/root/…`、指进工作区的链接或路径上任何一个链接都当作不存在（与 `openat2` 的 `RESOLVE_NO_SYMLINKS` 等价，各平台一套代码）。`[stop].signal` 只能是 `TERM`、`INT`、`HUP`、`QUIT`、`USR1`、`USR2`（`KILL` 是宽限期之后的事）。
   `start_order` 按 `after` 排序（Kahn，同层按名字），重名或指向不存在的服务为 `reference_invalid`，成环为 `manifest_invalid`。
@@ -413,7 +413,7 @@ Stopped ──start──► Starting ──ready──► Ready
 - **审计**：每次启动成功（`execve`）写 `service.started{pid}`，同一次运行结束时恰好一条 `service.exited{code, signal, oom_kill, ready, next}`
   （`next` 为 `stopped`、`restart`、`failed`）；从未启动的尝试不写 `exited`，只在重试时写 `service.restarted{reason, backoff_ms, restarts_in_window}`，
   在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
-  `restarts_in_window` 随窗口滑动更新，操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
+  `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
