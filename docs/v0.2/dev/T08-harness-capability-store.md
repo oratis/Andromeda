@@ -200,9 +200,10 @@ global = true
 - **`packages.toml`**：表名为 `apt`、`pkg`、`npm`、`pip`、`cargo`（`other` 不能声明）；包名用 T01 的规则，另加各管理器会另作解释的写法：apt 包名只能是小写字母、数字与 `+-.` 且不得以 `-`、`+` 结尾（apt 会当成删除或安装）；
   pip 包名必须是 PEP 508 项目名（字母数字开头结尾，中间只有 `._-`；`/`、`@` 会被当成路径或直接引用），且不得以 `.whl`、`.tar.gz` 等归档后缀结尾（本地有同名文件时会装本地归档）；
   npm 包名只能是 `name` 或 `@scope/name`（其余的 `/` 是 GitHub 简写，开头以外的 `@` 会夹带别的 spec，归档后缀会被当成文件），`version` 不得含 `:`、不得以 `.` 开头、不得以归档后缀结尾
-  （`npm:别名`、`file:..`、`..`、`x.tgz` 都会装别的东西）。`version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符；`global` 只用于 npm。
+  （`npm:别名`、`file:..`、`..`、`x.tgz` 都会装别的东西）；pip 的 `version` 同样不得以归档后缀结尾（T08-10：`requests==1.0.whl` 在本地有同名文件时会装那个文件）。
+  `version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符，且不得以 `-` 开头（T08-10：`cargo install --version` 单独接收版本，会把它当成选项）；`global` 只用于 npm。
   一个安装的身份是“管理器 + 按该管理器比较的名字（pip 按 PEP 503 归一；npm 区分大小写，因为 `JSONStream` 这类旧的大小写混合包与小写名是两个包；apt、pkg、cargo 不分大小写）+ npm 的 `global`”，同一身份只能声明一次。
-  `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
+  `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；`replaced` 另列改了版本的条目在旧清单里的样子，回滚时不卸它们（§4.8 实现说明）。npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
 - **留给 T08-6**：档位名是否属于 harness 可用的档位；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；`diff` 目前是 O(n·m) 的比较，清单数量与大小的上限随 T08-6 一起定。
 
@@ -463,6 +464,30 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
 
+**实现（T08-10）**：[`src/package_apply/`](../../../crates/andromeda-harness/src/package_apply/mod.rs)，测试在 [`tests/package_apply.rs`](../../../crates/andromeda-harness/tests/package_apply.rs)。
+
+- **计划**：`PackagePlan::new(差异, Approval { change, generation }, 工具账户的家目录)` 按 T08-2 的规则把每个条目再查一遍（差异不一定来自解析过的清单），另外拒绝：同一身份出现两次（含同时装与卸）；apt 安装带 `version`（root 通道只按名字装，T06 §4.4.3）；不符合 Debian 名称规则（至少两个字符）的 apt 名称；`pkg`（要 root，v0.2 没有 pkg 通道，T15）与 `other`；一次超过 256 个 apt 名称。错误码都是 `manifest_invalid`。`PackagePlan::validate(差异)` 只做这些检查，供 T08-6 在 V11 提前拒绝。
+- **顺序：先装后卸**。安装：apt（`update`，再一次 `install` 带全部名称）→ npm → pip → cargo，同一管理器内按新清单顺序；卸载：npm → pip → cargo，按旧清单顺序 → 一次 apt `remove`。先装，是因为卸载撤销不了、安装可以：任何安装失败时还什么都没卸。系统包先装后卸，因为 npm、pip、cargo 可能就来自这些系统包（例如同时去掉 `nodejs` 与一个 npm 全局包）。
+- **`update`**：只在有 apt 安装时、在安装之前跑一次；只有卸载时不跑（卸载离线）。镜像清空了 `/var/lib/apt/lists`，上次留下的列表又可能指向镜像源已删除的旧版本。
+- **执行**：经 `PackageRunner` 的两个调用：一次 apt 运行（`AptJob`，带批准的 `AptDiff`，名称恰好是计划里的）与一次命令行执行（`ExecJob { argv, purpose }`）。两者都返回 `RunOutcome`：结束状态、标准输出与标准错误各自最后 64 KiB、apt 的预检拒绝与完整性发现、执行器 `exec.finished` 的审计序号。`apply` 先对每个待装的包查询一次是否已存在，再按顺序执行，遇到第一个失败即停。报告（可序列化，供审计与日志）列出：已执行的步骤（只有最后一个可能失败）、失败原因、未执行的步骤、本次新装的包。任何运行都不重试。
+- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 拒绝（通道关闭、不可用或已撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。
+- **撤销**：`undo(计划, 报告)` 只卸同时满足以下条件的包：
+  - 在计划的安装列表里；
+  - 安装前查询为“不存在”（查询失败或读不懂按“存在”处理）；
+  - 不在 `PackageDiff.replaced` 里（旧清单已声明、只改了版本）；
+  - 它的安装步骤成功了。
+
+  按安装的逆序，每个包一次运行；apt 也是一个名称一次，其 `AptDiff` 只含这一个卸载，沿用同一变更与代际。失败不停，逐个记下原因与输出末尾。报告另列三类：原样保留的（此前已存在或已声明，可能已升级）；本次卸掉、撤销不重装的；失败那一步涉及的包（可能装了一半，交给操作员，例如 `integrity` 之后的 `remove`）。依赖不在其内：apt 与 pip 带进来的依赖都不卸。反过来，apt 的 `remove` 会连带卸掉依赖被卸包的包：这是通道固定模板的行为，本模块管不了。
+- **各管理器的 argv**：从不经 shell。包名是 `--` 之后唯一的参数：npm（nopt）、pip（optparse）、cargo（clap）、dpkg-query 都把 `--` 当作选项结束（cargo 与 dpkg-query 在 Docker 里实测过）。版本能单独传就单独传，只有 npm 的 `名@版本` 与 pip 的 `名==版本` 不得不拼，两部分都已按上面的规则查过。
+  - npm：`npm install [--global] --prefix <前缀> --no-audit --no-fund --no-update-notifier -- <名>[@<版本>]`。全局前缀是 `${agent_home}/.npm-global`（与镜像的 npmrc、执行器的 `PATH` 一致），本地为家目录本身（`~/node_modules`）。前缀显式传入，安装、查询、卸载都作用在同一棵树上，不受 `~/.npmrc` 影响。卸载用 `npm uninstall …`；查询用 `npm ls … --depth=0 --json`，只看 JSON（树有问题时 npm 也退出 1）。
+  - pip：`python3 -m pip install --user --break-system-packages --no-input --disable-pip-version-check -- <名>[==<版本>]`。Debian 的 PEP 668 标记连 `--user` 的安装与卸载也拒绝，`--break-system-packages` 只解除这一点；以工具账户运行，它只写得了家目录里的用户站点。卸载用 `pip uninstall --yes`，查询用 `pip show`。**cli 镜像目前没有 `python3-pip`**（只有 `python3-venv`）：T12 补上之前，pip 条目都会失败。
+  - cargo：`cargo install --locked --root ${agent_home}/.cargo [--version <版本>] -- <名>`；卸载用 `cargo uninstall --root … -- <名>`；查询用 `cargo install --list --root …`。镜像里没有 cargo，需要先声明 `[[apt]] cargo`，或者由 agent 自己在 `~/.cargo/bin` 装 rustup。
+  - apt：不构造命令行，名称交给 root 通道（它把名称放在 `--` 之后）。查询为 `/usr/bin/dpkg-query --show --showformat=${db:Status-Abbrev}\n -- <名>`：`ii` 为已装，`rc`、`un` 与 “no packages found” 为未装，其余为未知。
+  - npm、pip、cargo 按工具账户的 `PATH` 查找程序：它们本来就以该账户、在它的沙箱里、带它的环境运行，该账户能改的东西只影响它自己的家目录。dpkg-query 例外，用绝对路径：它的结果决定撤销时是否请 root 通道卸载，不能运行该账户可写目录里的程序（`PATH` 以 `~/.local/bin` 等开头）。
+- **`packages.present`**：`check_present(计划)` 对计划里每个待装的包跑同一个查询，都必须“存在”；查询失败或读不懂算不通过。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
+- **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
+- **尚未接线**：T08-8 的应用流程在第 4 步调用 `apply`，在第 9 步验证失败时调用 `undo`，并把两份报告写进审计与日志；`packages.present` 由 T08-9 接入验证表。通道是关闭（而非撤回）时，`[[apt]]` 是否改为留给 `andromeda-init` 在下次启动时应用、而不让应用失败，留给 T08-8 与 T04-7 决定；目前按失败处理（`channel_unavailable`）。
+
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
 
@@ -656,6 +681,6 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 1. 自由类别是否应当只有技能正文。把 `heartbeat.json` 也设为自由会让 LISA 调整心跳更顺手，但它影响自驱行为，目前归为受保护。
 2. 出厂层 ⊕ 覆盖的模型在“用户删除了某个出厂技能，新镜像又更新了它”时，是保持删除还是提示。倾向保持删除并在冲突列表里列出。
-3. 软件包变更是否要在应用前就试装（提前暴露失败），代价是装了又可能因后续步骤失败而要卸载。目前的顺序是先装再激活。
+3. ~~软件包变更是否要在应用前就试装（提前暴露失败），代价是装了又可能因后续步骤失败而要卸载。~~ **已定（T08-10）**：不试装。任何安装都要等人批准，§4.8 第 4 步已经是批准之后最早的时刻，又在物化与激活之前；安装失败时只需撤销本次新装的包。为了让失败尽量发生在任何卸载之前，同一变更里先装后卸（§4.8 实现说明）。
 4. 观察期内若用户又提交了新变更，前一代际是否自动视为良好。倾向：不自动，良好标记只看时间与故障。
 5. 是否提供“只对本会话生效”的试用式变更（不产生代际）。v0.2 不做。

@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 andromeda-core.workspace = true
+# T08-10 runs package changes through the executor (`package_apply::ExecRunner`).
+andromeda-executor.workspace = true
 chrono.workspace = true
 fs4.workspace = true
 rustix = { workspace = true, features = ["process"] }
@@ -18,6 +20,9 @@ sha2.workspace = true
 thiserror.workspace = true
 # Same version and features as andromeda-policy and the daemon: no new lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 [lints]
 workspace = true
