@@ -1745,8 +1745,12 @@ fn adversarial_cases_hold_in_this_environment() {
     };
     let files = prepare_helper_with(&accounts, &[], |dir| {
         (
-            format!("runtime_dir = \"{}\"\n", dir.join("run").display()),
-            format!("workspace = \"{}\"\n", dir.join("ws").display()),
+            String::new(),
+            format!(
+                "runtime_dir = \"{}\"\nworkspace = \"{}\"\n",
+                dir.join("run").display(),
+                dir.join("ws").display()
+            ),
         )
     });
     let dir = files.dir.clone();
