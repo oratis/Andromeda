@@ -146,21 +146,12 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     rustix::thread::set_no_new_privs(true)
         .map_err(|e| Failure::errno("no_new_privs", "PR_SET_NO_NEW_PRIVS", e))?;
 
-    // Step 6: Landlock (T06-4). Until it exists, a requirement fails closed.
-    if request.require.landlock {
-        return Err(Failure::new(
-            "landlock",
-            "Landlock is required but this build cannot apply it",
-        ));
-    }
-    let landlock = AppliedLandlock {
-        status: LandlockStatus::NotEnforced,
-        abi: None,
-        rules: 0,
-        net: false,
-        scopes: Vec::new(),
-        skipped: Vec::new(),
-    };
+    // Step 6: Landlock. Hidden paths are carved out by name, so each must
+    // name a real object, reached without symlinks, as the target.
+    let hidden_found = super::landlock::hidden_paths_resolve(&request.hidden_paths);
+    let landlock = apply_landlock(&spec)?;
+    let hidden_ok = request.hidden_paths.is_empty()
+        || (hidden_found && landlock.status == LandlockStatus::FullyEnforced);
 
     // Step 7: seccomp (T06-5). Same rule.
     if request.require.seccomp {
@@ -208,8 +199,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         landlock,
         seccomp: None,
         cgroup,
-        // Nothing can be hidden without Landlock.
-        hidden_ok: request.hidden_paths.is_empty(),
+        hidden_ok,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -278,6 +268,52 @@ fn raise_oom_score(requested: i32) -> Result<(), Failure> {
         .unwrap_or(i32::MIN);
     std::fs::write(PATH, requested.max(current).to_string())
         .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
+}
+
+/// Step 6: applied only when required, and then it must be fully
+/// enforced: a partial ruleset is not a filesystem boundary.
+fn apply_landlock(spec: &SpawnSpec) -> Result<AppliedLandlock, Failure> {
+    let request = &spec.request;
+    if !request.require.landlock {
+        return Ok(AppliedLandlock {
+            status: LandlockStatus::NotEnforced,
+            abi: None,
+            rules: 0,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+    let plan =
+        spec.resolved.landlock.as_ref().ok_or_else(|| {
+            Failure::new("landlock", "Landlock is required but the spec has no plan")
+        })?;
+    required_landlock(super::landlock::apply(
+        plan,
+        &request.hidden_paths,
+        &request.write_roots,
+    ))
+}
+
+/// A required Landlock counts only when fully enforced. `apply` reports
+/// `not_enforced` when the kernel has no Landlock (`probe_abi() == None`);
+/// that, a partial ruleset and a ruleset error all fail closed with 125.
+fn required_landlock(outcome: super::landlock::Outcome) -> Result<AppliedLandlock, Failure> {
+    match outcome {
+        super::landlock::Outcome::Applied(applied)
+            if applied.status == LandlockStatus::FullyEnforced =>
+        {
+            Ok(applied)
+        }
+        super::landlock::Outcome::Applied(applied) => Err(Failure::new(
+            "landlock",
+            format!(
+                "Landlock is required but the ruleset is {:?}",
+                applied.status
+            ),
+        )),
+        super::landlock::Outcome::Failed(message) => Err(Failure::new("landlock", message)),
+    }
 }
 
 fn drop_identity(resolved: &Resolved) -> Result<(), Failure> {
@@ -505,4 +541,48 @@ fn apply_rlimits(spec: &SpawnSpec) -> Result<AppliedRlimits, Failure> {
         nproc,
         address_space,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::landlock::Outcome;
+
+    fn landlock(status: LandlockStatus) -> AppliedLandlock {
+        AppliedLandlock {
+            status,
+            abi: Some(4),
+            rules: 3,
+            net: false,
+            scopes: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    /// The ruleset of `build` cannot come out partial on its own (rights
+    /// follow the probed ABI and the object type), so the mapping is
+    /// checked here; `not_enforced` is what `apply` returns without
+    /// Landlock (the end-to-end case is
+    /// `a_required_landlock_on_a_kernel_without_it_fails_closed`).
+    #[test]
+    fn a_required_landlock_that_is_not_fully_enforced_exits_125() {
+        for status in [
+            LandlockStatus::PartiallyEnforced,
+            LandlockStatus::NotEnforced,
+        ] {
+            let Err(failure) = required_landlock(Outcome::Applied(landlock(status))) else {
+                panic!("{status:?} accepted");
+            };
+            assert_eq!(failure.step, "landlock");
+            assert_eq!(failure.exit, EXIT_LAUNCH_FAILED);
+            assert_eq!(EXIT_LAUNCH_FAILED, 125);
+        }
+        let Err(failure) = required_landlock(Outcome::Failed("ruleset".into())) else {
+            panic!("a ruleset error accepted");
+        };
+        assert_eq!((failure.step, failure.exit), ("landlock", 125));
+        assert!(
+            required_landlock(Outcome::Applied(landlock(LandlockStatus::FullyEnforced))).is_ok()
+        );
+    }
 }

@@ -53,6 +53,24 @@ pub struct ResolvedRlimits {
     pub address_space: Option<u64>,
 }
 
+/// The Landlock grants of a spawn, expanded from its profile by the helper
+/// (T06 §4.7). The launcher expands `read` and `write` around `exclude`
+/// and the request's `hidden_paths` itself, as the target identity.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandlockPlan {
+    pub read: Vec<PathBuf>,
+    /// The profile's write grants; the request's `write_roots` are added.
+    pub write: Vec<PathBuf>,
+    pub devices: Vec<PathBuf>,
+    /// The profile's deny sets.
+    pub exclude: Vec<PathBuf>,
+    /// `signal`, `abstract_unix_socket` (ABI 6).
+    pub scopes: Vec<String>,
+    /// When set (ABI 4), TCP `connect` is allowed only to these ports.
+    pub connect_ports: Option<Vec<u16>>,
+}
+
 /// What the helper resolved for one spawn. Requests never carry these: the
 /// identity comes from the account database and the rest from the profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +86,8 @@ pub struct Resolved {
     pub oom_score_adj: i32,
     /// The extra seccomp rule on IP sockets for this spawn (T06 §4.9.2).
     pub egress_tier: InetRule,
+    /// Applied when the request requires Landlock.
+    pub landlock: Option<LandlockPlan>,
 }
 
 /// Contents of `<id>.spec.json`: the request exactly as the helper received
@@ -237,6 +257,7 @@ mod tests {
                 },
                 oom_score_adj: 1000,
                 egress_tier: InetRule::DenyAll,
+                landlock: None,
             },
         }
     }
@@ -248,7 +269,7 @@ mod tests {
             json!({"uid":1000,"gid":1000,"groups":[953],
                    "cgroup_dir":"/sys/fs/cgroup/andromeda/exec/3f0c9a1e",
                    "rlimits":{"nofile":65536,"nproc":null,"as":null},
-                   "oom_score_adj":1000,"egress_tier":"deny_all"})
+                   "oom_score_adj":1000,"egress_tier":"deny_all","landlock":null})
         );
         let text = serde_json::to_string(&spec()).unwrap();
         assert_eq!(serde_json::from_str::<SpawnSpec>(&text).unwrap(), spec());

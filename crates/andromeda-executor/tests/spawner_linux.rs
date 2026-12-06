@@ -319,6 +319,12 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         result["hello"]["caps"]["effective"],
         json!(["kill", "setgid", "setuid"])
     );
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert!(
+        abi.is_some() || std::env::var_os("ANDROMEDA_REQUIRE_LANDLOCK").is_none_or(|v| v != "1"),
+        "ANDROMEDA_REQUIRE_LANDLOCK=1 but this kernel has no Landlock"
+    );
+    assert_eq!(result["hello"]["landlock_abi"], json!(abi));
     assert_eq!(result["echo"]["stdout"], format!("out\n{tool_uid}\n"));
     assert_eq!(result["echo"]["stderr"], "err\n");
     assert_eq!(result["echo"]["exit_code"], 3);
@@ -360,6 +366,10 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     assert_eq!(
         result["missing"],
         json!({"step": "resolve", "exit_code": 127})
+    );
+    assert_eq!(
+        result["landlock"],
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     );
     assert_eq!(result["after"], json!([]));
 }
@@ -549,7 +559,8 @@ async fn scenarios(socket: &Path) -> Value {
     client.ping().await.unwrap();
     let caps = client.hello().capabilities.clone().unwrap();
     assert_eq!(client.capabilities(false).await.unwrap(), *caps);
-    let hello = json!({"accounts": caps.accounts, "caps": caps.caps});
+    let hello =
+        json!({"accounts": caps.accounts, "caps": caps.caps, "landlock_abi": caps.landlock.abi});
 
     // Output, order, identity and exit code.
     let mut conn = client
@@ -671,6 +682,24 @@ async fn scenarios(socket: &Path) -> Value {
     };
 
     let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
+    // With Landlock, the workspace profile's grants are enforced: /tmp is
+    // writable, /var/tmp (world-writable by DAC) is not.
+    let landlock = if caps.landlock.fs {
+        let mut confined = request(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "(touch /tmp/ll-ok-$$) 2>/dev/null && echo tmp:ok; (touch /var/tmp/ll-no-$$) 2>/dev/null && echo var:ok || echo var:denied",
+            ],
+        );
+        confined.require.landlock = true;
+        let mut conn = client.spawn(confined).await.unwrap();
+        let c = collect(&mut conn, |_| false).await;
+        json!({"stdout": c.stdout, "started": c.started_uid.is_some()})
+    } else {
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
+    };
 
     let after: Vec<SpawnId> = client
         .list()
@@ -681,7 +710,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "after": after,
+           "detach": detach, "missing": missing, "landlock": landlock, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
 }
 
@@ -827,5 +856,7 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
         }
     }
     let rate = json!({"h12": h12});
+    // Let the one-second rate window drain for the scenarios that follow.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     (raw, flood, stdin_overflow, rate)
 }

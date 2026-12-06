@@ -348,7 +348,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 第 8 步在第 7 步之后，`lchown` 所需的 `CAP_CHOWN` 在第 7 步只从 bounding 与 inheritable 移除，effective 中保留到第 8 步完成后再丢弃。
 
-实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。`home` 与 `runtime_dir` 和 `andromedad` 一样只从 `[paths]` 读（T04 §4.2，`[paths]` 的形状与 `PathsConfig` 相同）；写在顶层时助手直接拒绝，不会被当作其他段的键忽略，否则两个进程会对布局各执一词。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地；在此之前能力报告的 `backend` 为 `linux-uid`，`selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、Landlock、seccomp、出网过滤均报告为不可用，与启动器实际能施加的一致。
+实现（T06-6）：[`spawner/server.rs`](../../../crates/andromeda-executor/src/spawner/server.rs)。第 1–8 步都在主线程上同步执行，异步运行时在第 8 步之后才建立：能力集与 `no_new_privs` 是线程级属性，必须在任何其他线程出现之前收窄，之后创建的线程与 `exec` 的启动器都继承收窄后的集合。部署配置只解析助手用到的 `[paths]`、`[accounts]`、`[spawner]` 三段，段内未知键即拒绝，其余各段由 `andromedad --check` 校验。`home` 与 `runtime_dir` 和 `andromedad` 一样只从 `[paths]` 读（T04 §4.2，`[paths]` 的形状与 `PathsConfig` 相同）；写在顶层时助手直接拒绝，不会被当作其他段的键忽略，否则两个进程会对布局各执一词。账户只从 `/etc/passwd`、`/etc/group` 读，校验见 [`spawner/accounts.rs`](../../../crates/andromeda-executor/src/spawner/accounts.rs)。第 4 步的清场随 T06-8、第 5 步的 cgroup 准备随 T06-7、出网规则随 T06-12、第 6 步的自检随 T06-9 落地。在此之前 `selftest.*` 为 `{ok: false, failed: ["not_run"]}`，cgroup、seccomp、出网过滤报告为不可用；Landlock 自 T06-4 起按探测结果报告（探测成功时 `backend = linux-landlock`，§4.7“ABI 探测”），与启动器实际能施加的一致，T06-9 的自检再撤回未经确认的部分。
 
 #### 4.4.2 能力集
 
@@ -425,7 +425,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
  "cgroup":true,"hidden_ok":true}
 ```
 
-`seccomp` 在没有安装过滤器时为 `null`。`landlock.status` 取 crate 返回的 `fully_enforced | partially_enforced | not_enforced`；`skipped` 列出因列不出子项而整体不授予的子树（§4.7）；`seccomp.inet` ∈ `allow | deny_all | deny_dgram_raw`（§4.9.2）；`hidden_ok` 表示 `hidden_paths` 全部扣除成功。
+`seccomp` 在没有安装过滤器时为 `null`。`landlock.status` 取 crate 返回的 `fully_enforced | partially_enforced | not_enforced`；`skipped` 列出因列不出子项而整体不授予的子树（§4.7）；`seccomp.inet` ∈ `allow | deny_all | deny_dgram_raw`（§4.9.2）；`hidden_ok` 表示 `hidden_paths` 全部扣除成功：Landlock 完全生效，并且每个隐藏路径在施加 Landlock 之前以目标身份按原名打开成功（`O_PATH` + `RESOLVE_NO_SYMLINKS`）。Landlock 按名字扣除，一个不指向任何对象的隐藏路径（例如 T07 规则 M0 用 U+FFFD 拼出的非 UTF-8 挂载点、已经移走的挂载）或途经符号链接的隐藏路径什么也扣除不了，真实对象仍可按自己的名字读到，所以这时 `hidden_ok` 为假，任何打开错误（包括某一级目录的 `EACCES`）都按未证实处理（失败关闭）。
 
 #### 4.5.4 自检 `andromeda-sandbox selfcheck`
 
@@ -468,7 +468,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 Landlock 只能授予，不能在已授予的子树里再扣除。所以“读 `/` 但不读 `kernel/`”要展开成兄弟节点：
 
 ```text
-expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden_paths），全部为规范化绝对路径
+expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden_paths），全部先解析为真实路径
   若 R 与 X 中任何路径都没有祖先/后代关系 → 输出 R
   若 R ∈ X，或 R 在某个 x ∈ X 之下      → 输出空
   否则（某个 x 在 R 之下）               → 对 R 的每个直接子项 c：expand(R/c, X)
@@ -477,10 +477,24 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 
 例：读 `/`，排除 `/var/lib/andromeda/{kernel,generations,logs,lisa}`、`/etc/andromeda`、`/run/andromeda`、`/run/andromeda-sandbox`、`/boot` 与个人数据挂载，展开结果是 `/` 的其余子项、`/var` 中除 `lib` 外的子项……直到被排除路径的兄弟节点。写授予按同样方式扣除。展开在启动器里、降权之后执行。
 
+实现（T06-4）：展开算法在 [`launcher/expand.rs`](../../../crates/andromeda-executor/src/launcher/expand.rs)，施加在 [`launcher/landlock.rs`](../../../crates/andromeda-executor/src/launcher/landlock.rs)。实现中的取舍：
+
+- **只比较真实路径。** 排除按路径前缀判断，而同一个对象可以有多种写法：`${workspace}` 展开成 `/workspace` 与 `$ANDROMEDA_HOME/workspace`，T12 §4.5 的两种容器布局里其中一个是指向另一个的符号链接；隐藏路径取自 mountinfo，只有真实路径一种写法；`$ANDROMEDA_HOME` 本身也可能在符号链接之后。按字面比较时，`$ANDROMEDA_HOME/workspace` 与 `/workspace/code` 看不出关系，整个根被授予，个人挂载随之可读可写（#138 review）。所以启动器在降权之后、以目标身份，先把每个档位授予根（`read`、`write`、`devices`）解析为真实路径（`canonicalize`），把每个排除项（拒绝集合 ∪ `hidden_paths`）也解析为真实路径（尚不存在的路径按其最深的已存在祖先解析，例如之后才创建的 `/run/andromeda`；完全解析不了时保留原样），然后只拿真实路径比较。解析到同一真实路径的根只授予一次。隐藏路径另受 §4.5.3 的规则约束：途经符号链接时按目标扣除，但 `hidden_ok` 仍为假。对抗测试：`a_grant_root_through_a_symlink_keeps_hidden_paths_hidden`（写根是符号链接，隐藏路径在其目标之下，读、写、列目录、新建都被拒）、`an_exclusion_behind_a_symlink_is_carved_out_at_its_real_path`。
+- **按描述符展开，打开之后不再回到路径。** 根以 `openat2(O_PATH, RESOLVE_NO_SYMLINKS)` 打开真实路径；子项经父目录的描述符列出（`openat(fd, ".")` 后 `getdents`），逐个以 `openat2(父 fd, 名字, O_PATH|O_NOFOLLOW, RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` 相对父目录打开，对该描述符 `fstat` 判断类型，递归也沿描述符进行，授予用的就是这个描述符（`PathBeneath::new(fd)`）。列目录与打开之间把子目录换成符号链接，打开得到的是链接本身，不授予；旧实现按完整路径经 `PathFd` 重新打开并跟随链接，会把链接目标整个授予。单元测试 `a_child_swapped_for_a_symlink_after_listing_is_not_granted` 在列目录之后、打开子项之前用钩子确定性地换掉目录。路径只用于与排除项比较和填写 `skipped`。
+- **符号链接子项不授予。** 展开时遇到符号链接（如 `/bin → usr/bin`、`/var/run → /run`）一律跳过：授予链接等于授予其目标（`/var/run` 会把整个 `/run` 连同被排除的 `/run/andromeda` 一起授予）。Landlock 按解析后的真实对象判定，经链接的访问落到目标所在的授予上，所以跳过不会误拒。
+- **请求的写根不跟随符号链接。** 请求里的 `write_roots` 由 `andromedad` 解析过符号链接，但它们可以尚不存在；工具账户有机会在启动器打开之前，把这个位置换成一个符号链接。所以启动器以 `openat2(RESOLVE_NO_SYMLINKS)` 打开每个请求的写根（于是它的真实路径就是它自己），打开失败的（任何一级是符号链接、`ENOENT`、`EACCES`、旧容器 seccomp 配置拦截 `openat2` 时的 `EPERM` 等）一律不授予，并列入 `skipped`。对抗测试：写根 `link` 指向 DAC 允许写的 `secret` 时，写入被拒，`skipped` 只含 `link`；不存在的写根也列入 `skipped`（`every_requested_write_root_that_cannot_be_opened_is_skipped`）。
+- 普通文件只授予文件类访问权（`AccessFs::from_file`），目录才授予 `READ_DIR` 等目录权。档位授予根不存在时不授予，也不报错；解析或打开失败（如 `EACCES`）时不授予，并列入 `skipped`。
+- **处理的 ABI 上限为 6。** `landlock` 0.4.8 已认识 ABI 7（6.15）、8（7.0）、9（7.1，新增 `RESOLVE_UNIX`：连接命名 UNIX socket 也受文件规则约束）与 10（7.2）。在 ABI 9 及以上处理全部访问权会把 `andromedad.sock` 也挡在外面，而工具按 00 §2.3 需要连它读健康与姿态，所以本实现只处理到 ABI 6 的访问权；“连接命名 UNIX socket 不受 Landlock 文件规则约束”在 ABI ≤ 8 上成立（来源：`landlock` 0.4.8 `src/fs.rs`）。
+- **ABI 探测**：以 `HardRequirement` 依次创建要求 ABI 6、5……1 全部特性（文件权、ABI 4 起的 TCP、ABI 6 的作用域）的规则集，第一个创建成功的即内核 ABI；只创建不施加，不限制调用进程。助手的能力报告同样用它（`linux-landlock` 当且仅当探测成功，T06-9 的自检再加确认）。
+- **规则来源**：档位的授予由助手展开后放进规格文件的 `resolved.landlock`（`{read, write, devices, exclude, scopes, connect_ports}`），启动器在降权后自己完成展开（排除集合再加上请求的 `hidden_paths`，写授予再加上 `write_roots`）。启动器不再重读档位文件：规格文件与请求同在 root 专属目录，信任级别相同；这与 §4.5.1“启动器再执行一遍 H5”不同，H5 的检查留在助手。
+- `require.landlock` 为真时只接受 `fully_enforced`，其余（含 `partially_enforced`）以 125 失败；为假时不施加，`applied.landlock.status = "not_enforced"`。`connect_ports` 只在档位 `landlock_net = true`、网络需求为 `gateway_only` 且没有包过滤时设为 `[7780]`。
+- 对抗测试（需要 root）：属目标身份、DAC 允许写的目录在授予之外写入失败；排除子树经直接路径与经符号链接都读不到；`hidden_paths` 从所有授予中扣除，而不指向任何对象或途经符号链接的隐藏路径让 `hidden_ok` 为假（`a_hidden_path_that_names_nothing_or_a_symlink_is_not_hidden`）；系统读取与 `/dev/null` 写入不受影响；`workspace` 档位下 `/tmp` 可写、`/var/tmp`（DAC 1777）不可写；写授予与只读或被排除目录之间两个方向的跨目录 rename、link 都被拒（REFER，`renames_and_links_never_cross_a_grant_boundary`，对照组不施加 Landlock 时全部成功）；ABI ≥ 3 时只读授予、DAC 可写的文件不能 `truncate(2)`（`a_read_only_grant_cannot_be_truncated_from_abi_3`）；ABI ≥ 4 设了 `connect_ports` 时连其他端口被拒（`tcp_connect_is_limited_to_the_listed_ports_from_abi_4`）；要求 Landlock 而内核没有（`probe_abi() == None`，测试里用 seccomp 让 `landlock_create_ruleset` 返回 `ENOSYS`）时以 125 退出（`a_required_landlock_on_a_kernel_without_it_fails_closed`），`partially_enforced` 同样以 125 退出（构建出的规则集本身不会部分生效，所以这条由单元测试 `a_required_landlock_that_is_not_fully_enforced_exits_125` 锁定映射）。这些测试在没有 Landlock 的内核上跳过；CI 的两个 root 环境设置 `ANDROMEDA_REQUIRE_LANDLOCK=1`，此时缺少 Landlock 让测试失败而不是什么都没测就通过。在内核 6.8（ABI 4）的容器与 CI 的 ubuntu runner 上验证。
+
 已知后果：
 
 - `/etc` 下百余个子项各占一条规则（目标值：编译加施加 ≤ 10 ms）。展开之后才新建在被展开目录下的顶层项（例如新装软件包在 `/etc` 下建的目录）对已经运行的沙箱不可见，对新启动的可见。
-- 同一目录以两个路径出现（`/workspace` 与 `$ANDROMEDA_HOME/workspace`）时两个都授予。
+- 同一目录以两个路径出现（`/workspace` 与 `$ANDROMEDA_HOME/workspace`）时，解析到同一真实路径，只授予一次；经别名的访问由 Landlock 按真实对象判定。
+- 隐藏靠的是在被展开的目录上不放规则。一个能写隐藏挂载某个祖先目录、又不受同一套规则约束的进程，可以把挂载连同其上级目录 rename 到已授予的目录之下（rename 只拒绝挂载点本身）；工具账户的其他沙箱进程受同一组排除约束，在被展开的目录里没有建、删条目的权限，做不到这一点。
 - ABI 1（内核 5.13–5.18，待核实）不处理 `REFER`，跨目录 rename/link 一律 `EXDEV`，`mv` 会退回复制。
 - 在已授予目录之下新出现的挂载，其内容同样被授予（Landlock 沿路径向上查规则，待核实）。所以出现新的个人数据挂载时必须重建沙箱（§4.14）。
 
@@ -571,7 +585,7 @@ table inet andromeda {
 
 | 事实 | 取值 |
 |---|---|
-| Landlock ABI 与内核版本 | 1：5.13；2：5.19（REFER）；3：6.2（TRUNCATE）；4：6.7（TCP bind/connect）；5：6.10（IOCTL_DEV）；6：6.12（信号与抽象 UNIX socket 作用域） |
+| Landlock ABI 与内核版本（现状：`landlock` 0.4.8 `src/compat.rs`） | 1：5.13；2：5.19（REFER）；3：6.2（TRUNCATE）；4：6.7（TCP bind/connect）；5：6.10（IOCTL_DEV）；6：6.12（信号与抽象 UNIX socket 作用域）；7：6.15；8：7.0；9：7.1（RESOLVE_UNIX）；10：7.2 |
 | Debian 12 / 13 默认内核 | 6.1（ABI 2）/ 6.12（ABI 6）。容器形态用的是宿主内核 |
 | Docker 默认 seccomp 配置是否放行 `landlock_*` | 新版本放行，旧版本返回 `EPERM` |
 | `cgroup.kill` / `memory.peak` | 5.14+ / 5.19+ |
@@ -639,6 +653,7 @@ backend  = Landlock ∈ features ? "linux-landlock" : "linux-uid"
 
 - `partially_enforced` 不计入 `Landlock`：有访问权未被处理，不能声称文件系统受限。
 - 姿态没有个人数据挂载时，`PersonalDataHidden` 的条件按空集成立（只要 Landlock 生效）。T07 计算姿态里的 `sandbox_features` 时用同一条规则。
+- `PersonalDataHidden` 的确切含义随 ABI 而不同，`abi` 如实报告：ABI 1–2（如 Debian 12 的 6.1 内核是 ABI 2）下，被隐藏的路径**不可读、不可列目录**，也不能打开写入、不能在其中建删条目，但按路径截断的 `truncate(2)`（不需要打开文件）不受管，ABI 3 起才管；任何 ABI 都管不住 `stat`、`chmod`、`chown`、`utimes` 与扩展属性，所以元数据可见、属主和权限位仍可被（DAC 允许的）身份修改。也就是“内容不可读、不可列”，不是“不可见、不可改”。不提高 ABI 门槛；T01 中“不可见”的说法以此为准。
 - `level` 的门槛只看 UID 分离、NNP、rlimit：密钥、`LISA_HOME`、`spawner.sock` 的第一道防线是 DAC，Landlock 与 seccomp 是纵深防御，它们缺失时姿态降级（T07）但不否定 `Sandbox`。
 
 实现：[`attest.rs`](../../../crates/andromeda-executor/src/attest.rs) 的 `from_applied(started, request, …)`。它先确认记录属于这次派生：`started.spawn_id`、`applied.spawn_id` 等于 `request.spawn_id`，两处 `launch_digest` 都等于对 `request` 重算的摘要，否则返回 `None`（不给任何证明）；`hidden_paths` 取自已过 H8 的 `request.hidden_paths`，不由调用方另给。启动器在第 3 步复核全部 UID 槽位与能力集、`setrlimit` 失败即失败关闭，所以存在 `applied` 本身就证明能力集为 0、rlimit 全部设置成功；`UidSeparation` 只需再核对 UID 不是 0 或内核账户。`applied.cgroup` 只在启动器确认入组且 `memory.max`、`pids.max` 等于请求值时为真（§4.5.2 P3）。`Landlock` 与 `PersonalDataHidden` 基于同一个判断（完全生效且 ABI 已知），不会出现有 `PersonalDataHidden` 而无 `Landlock` 的组合。`PersonalDataHidden` 的判定：姿态里的每个个人数据挂载都有一个祖先（或自身）在 `hidden_paths` 中，只有人授予的路径等于该挂载或在它之上时才豁免（T01 §4.9 只豁免被授予的路径本身）；授予严格落在挂载内部时，挂载仍须被隐藏，判定失败关闭。空路径与相对路径既不算隐藏也不算授予（`Path::starts_with("")` 恒为真）。逐项锁定测试：[`tests/attest.rs`](../../../crates/andromeda-executor/tests/attest.rs)。

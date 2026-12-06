@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::server::HelperState;
 use crate::launcher::spec::{
-    Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
+    LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
@@ -108,8 +108,14 @@ pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
     }
 }
 
+/// The model gateway and egress proxy port (00 §4.2).
+pub const GATEWAY_PORT: u16 = 7780;
+
 fn resolve(state: &HelperState, request: &SpawnRequest, profile: &Profile) -> Resolved {
     let account = state.accounts.spawnable(request.account);
+    // The same predicate as `andromedad`'s claim: an installed filter that
+    // was not read back does not stand in for the seccomp tier or ports.
+    let packet_filter = state.capabilities.egress_filter.in_effect();
     Resolved {
         uid: account.uid,
         gid: account.gid,
@@ -123,7 +129,22 @@ fn resolve(state: &HelperState, request: &SpawnRequest, profile: &Profile) -> Re
                 .flatten(),
         },
         oom_score_adj: profile.oom_score_adj,
-        egress_tier: egress_tier(request.network, state.capabilities.egress_filter.installed),
+        egress_tier: egress_tier(request.network, packet_filter),
+        landlock: Some(LandlockPlan {
+            read: profile.read.clone(),
+            write: profile.write.clone(),
+            devices: profile.devices.clone(),
+            exclude: profile.deny.iter().map(|d| d.path.clone()).collect(),
+            scopes: profile
+                .landlock_scopes
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+            connect_ports: (profile.landlock_net
+                && request.network == NetworkNeed::GatewayOnly
+                && !packet_filter)
+                .then(|| vec![GATEWAY_PORT]),
+        }),
     }
 }
 
