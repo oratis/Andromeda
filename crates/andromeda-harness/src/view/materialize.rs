@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{GenerationId, Paths};
 use chrono::{DateTime, Utc};
 
-use crate::store::{Domain, EntryOp, GenerationStore, StoreError, StoreLock, tree_digest};
+use crate::store::{
+    Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source, StoreError, StoreLock,
+    TreeIndex,
+};
 
 /// Where the layers and the view live.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,12 +207,34 @@ pub fn switch_to(
     Ok(name)
 }
 
-/// At start (T08-3, T08-4): write generation 1 if the store is new, and
-/// make sure the `harness` link points at a materialized `current` built
-/// from the factory layer of this image. A view built from another factory
-/// layer (a new image on the same state volume) is built again: what is in
-/// effect is the image's factory layer with the overlay (§4.1). T08-14
-/// makes that a generation of its own. Returns the current generation.
+/// What a start did about a new factory layer (T08 §4.1, §4.12, T08-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryUpdate {
+    /// The new generation, now current, with source `factory_update`.
+    pub generation: GenerationId,
+    /// Overlay entries (`<domain>:<path>`) whose path the new factory
+    /// layer also changed. The overlay wins, a whiteout stays (§9 #2).
+    pub conflicts: Vec<String>,
+    /// Set when the overlay did not pass the check on the new factory
+    /// layer: the new generation is the factory layer alone, and this says
+    /// why. The overlay is still in earlier generations, for a rollback
+    /// once it is fixed. The operator must be told.
+    pub overlay_dropped: Option<String>,
+}
+
+/// What a start found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub current: GenerationId,
+    /// A new factory layer came with the image. The daemon runs the
+    /// generation's verification (§4.8, T08-9), as for any activation.
+    pub factory_update: Option<FactoryUpdate>,
+}
+
+/// At start (T08-3, T08-4, T08-14), with the default check
+/// ([`check_view`]): write generation 1 if the store is new, handle a new
+/// factory layer, and make sure the `harness` link points at a
+/// materialized `current`.
 ///
 /// # Errors
 /// The store, the factory layer or the view cannot be read or written.
@@ -217,19 +242,46 @@ pub fn ensure_active(
     store: &GenerationStore,
     layout: &Layout,
     now: DateTime<Utc>,
-) -> Result<GenerationId, ViewError> {
+) -> Result<Started, ViewError> {
+    ensure_active_with(store, layout, now, &check_view)
+}
+
+/// [`ensure_active`] with the check a new factory layer's generation must
+/// pass before it is activated.
+///
+/// # Errors
+/// As [`ensure_active`].
+pub fn ensure_active_with(
+    store: &GenerationStore,
+    layout: &Layout,
+    now: DateTime<Utc>,
+    check: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<Started, ViewError> {
     let lock = store.lock()?;
-    let factory = tree_digest(&[
-        ("andromeda", layout.factory_harness.as_path()),
-        ("lisa", layout.factory_lisa.as_path()),
+    let index = TreeIndex::of(&[
+        (ANDROMEDA, layout.factory_harness.as_path()),
+        (LISA, layout.factory_lisa.as_path()),
     ])
     .map_err(io_at(&layout.factory_harness))?;
-    let current = store.init_factory(&lock, &factory, now)?;
-    let same_factory = store.manifest(current)?.factory_digest == factory;
-    match linked_generation(layout)? {
-        Some((linked, name))
-            if same_factory
-                && linked == current
+    let digest = store.save_factory_index(&lock, &index)?;
+    let mut current = store.init_factory(&lock, &digest, now)?;
+    let manifest = store.manifest(current)?;
+    let mut factory_update = None;
+    let mut fresh = None;
+    if manifest.factory_digest != digest {
+        let (update, name) = update_factory(store, &lock, layout, &manifest, &index, now, check)?;
+        current = update.generation;
+        fresh = name;
+        factory_update = Some(update);
+    }
+    match (linked_generation(layout)?, fresh) {
+        (_, Some(name)) => {
+            let previous = linked_generation(layout)?.map(|(_, n)| n);
+            activate(&lock, layout, &name)?;
+            prune(layout, &[Some(name.as_str()), previous.as_deref()])?;
+        }
+        (Some((linked, name)), None)
+            if linked == current
                 && fs::symlink_metadata(layout.views.join(&name)).is_ok_and(|m| m.is_dir()) =>
         {
             prune(layout, &[Some(name.as_str())])?;
@@ -239,7 +291,172 @@ pub fn ensure_active(
         }
     }
     drop(lock);
-    Ok(current)
+    Ok(Started {
+        current,
+        factory_update,
+    })
+}
+
+const ANDROMEDA: &str = "andromeda";
+const LISA: &str = "lisa";
+
+fn label(domain: Domain) -> &'static str {
+    match domain {
+        Domain::Andromeda => ANDROMEDA,
+        Domain::Lisa => LISA,
+    }
+}
+
+/// A new factory layer: generation N+1 with the same overlay (source
+/// `factory_update`, conflicts listed), checked once materialized. If the
+/// check fails, N+2 is the factory layer alone (§4.12). Returns the update
+/// and the name of a view already materialized for it, if any.
+#[allow(clippy::too_many_arguments)]
+fn update_factory(
+    store: &GenerationStore,
+    lock: &StoreLock,
+    layout: &Layout,
+    manifest: &Manifest,
+    index: &TreeIndex,
+    now: DateTime<Utc>,
+    check: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(FactoryUpdate, Option<String>), ViewError> {
+    // Without the old listing (a store from before listings were kept),
+    // every path of the new layer counts as changed.
+    let old = store.factory_index(&manifest.factory_digest)?;
+    let changed = |e: &Entry| match &old {
+        Some(old) => old
+            .changed(index)
+            .contains(&(label(e.domain).to_owned(), e.path.clone())),
+        None => index.contains(label(e.domain), &e.path),
+    };
+    let conflicts: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| changed(e))
+        .map(|e| format!("{}:{}", label(e.domain), e.path))
+        .collect();
+    let digest = index.digest();
+    let first = write_update(
+        store,
+        lock,
+        manifest.generation,
+        manifest.entries.clone(),
+        &digest,
+        &conflicts,
+        "factory layer update".into(),
+        now,
+    )?;
+    let name = materialize(store, lock, layout, first)?;
+    match check(&layout.views.join(&name)) {
+        Ok(()) => {
+            store.set_current(lock, first)?;
+            Ok((
+                FactoryUpdate {
+                    generation: first,
+                    conflicts,
+                    overlay_dropped: None,
+                },
+                Some(name),
+            ))
+        }
+        Err(reason) => {
+            remove_tree(&layout.views.join(&name))?;
+            let dropped: Vec<String> = manifest
+                .entries
+                .iter()
+                .map(|e| format!("{}:{}", label(e.domain), e.path))
+                .collect();
+            let title = format!("factory layer update without the overlay: {reason}");
+            let second = write_update(
+                store,
+                lock,
+                first,
+                Vec::new(),
+                &digest,
+                &dropped,
+                title,
+                now,
+            )?;
+            store.set_current(lock, second)?;
+            Ok((
+                FactoryUpdate {
+                    generation: second,
+                    conflicts: dropped,
+                    overlay_dropped: Some(reason),
+                },
+                None,
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_update(
+    store: &GenerationStore,
+    lock: &StoreLock,
+    parent: GenerationId,
+    entries: Vec<Entry>,
+    digest: &crate::store::Digest,
+    conflicts: &[String],
+    title: String,
+    now: DateTime<Utc>,
+) -> Result<GenerationId, ViewError> {
+    let generation = store.next_id()?;
+    store.write(
+        lock,
+        &Manifest {
+            generation,
+            factory_digest: digest.clone(),
+            entries,
+        },
+        &Meta {
+            generation,
+            parent: Some(parent),
+            created_at: now,
+            source: Source::FactoryUpdate {},
+            proposer: "system".into(),
+            session: None,
+            tainted: false,
+            classification: None,
+            title,
+            verify: None,
+            factory_conflicts: conflicts.to_vec(),
+            marked_good_at: None,
+        },
+    )?;
+    Ok(generation)
+}
+
+/// The default check of a materialized view: every manifest this crate
+/// defines parses (T08 §4.3, V5): `harness.toml`, `packages.toml` and each
+/// `tools/<name>/tool.toml`.
+///
+/// # Errors
+/// The first that does not parse, or cannot be read.
+pub fn check_view(view: &Path) -> Result<(), String> {
+    let read =
+        |path: &Path| fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    if view.join("harness.toml").is_file() {
+        crate::HarnessToml::parse(&read(&view.join("harness.toml"))?, false)
+            .map_err(|e| e.to_string())?;
+    }
+    if view.join("packages.toml").is_file() {
+        crate::PackagesToml::parse(&read(&view.join("packages.toml"))?)
+            .map_err(|e| e.to_string())?;
+    }
+    let tools = view.join("tools");
+    if tools.is_dir() {
+        for entry in fs::read_dir(&tools).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let manifest = entry.path().join("tool.toml");
+            if manifest.is_file() {
+                crate::ToolManifest::parse(&name, &read(&manifest)?).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove every materialized directory but `keep` (and leftovers of
