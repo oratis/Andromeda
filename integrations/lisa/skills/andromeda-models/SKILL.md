@@ -19,7 +19,11 @@ description: Which models and providers are configured and how to switch them. N
 - **A new provider:** a change to `models/providers.toml`. It adds an
   outbound host, so a person must confirm it.
 - Use the model names the provider lists (`andromeda_models_probe` with a
-  `model` tells you whether it is listed).
+  `model` tells you whether it is listed), as the provider writes them. Do
+  not write the `@<provider>/<model>` form LISA sees for some models (the
+  gateway makes it), and do not use a name only to reach a provider through
+  LISA's own name prefixes (`grok-`, `kimi-`, `deepseek-`, …): providers are
+  chosen in `models/providers.toml` and `models/routes.toml`.
 
 ## API keys
 

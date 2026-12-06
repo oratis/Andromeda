@@ -22,14 +22,23 @@ change per proposal.
    plain words: which files change, any new outbound hosts, new secret
    references or packages, what restarts, and whether a person must confirm
    it and where (the Andromeda console or the host app).
-4. **Apply, or wait for confirmation.** If no confirmation is needed and the
-   user agreed in this conversation, call `andromeda_change_apply` with the
-   digest from propose or preview. If confirmation is needed, wait for it;
-   check with `andromeda_change_status`. A "yes" in chat is never the
-   confirmation.
-5. **Report.** Tell the user the new generation number and how to undo it
-   (the `andromeda-rollback` skill, or `andromeda gen rollback` on the
-   machine).
+4. **Apply, or wait for confirmation.**
+   - No confirmation needed: once the user agreed in this conversation, call
+     `andromeda_change_apply` with the change id and the digest from propose
+     or preview.
+   - Confirmation needed: tell the user the pending item's short id (the
+     `approval` in the change's `decision`), where to confirm (the Andromeda
+     console or the host app), and that replying to you does not confirm
+     it. Then check with `andromeda_change_status` and the change's id.
+     When its state is `approved`, call `andromeda_change_apply` with the
+     same digest: a confirmed change is not applied until you do.
+   - `rejected`: tell the user. `superseded` (another change was applied
+     first): describe again and propose again on the new generation.
+   - A "yes" in chat is never the confirmation.
+5. **Report.** Tell the user the new generation number, whether its
+   verification passed (the change's `result`; a failed verification is
+   rolled back automatically), and how to undo it (the `andromeda-rollback`
+   skill, or `andromeda gen rollback` on the machine).
 
 ## Where things go (domain `andromeda`)
 
@@ -47,6 +56,77 @@ change per proposal.
 In domain `lisa`: `skills/<slug>/SKILL.md` (a skill; `andromeda-*` names are
 reserved), `mcp.json`, `channels.json`, `heartbeat.json`, `plugins/…` (not
 `plugins/andromeda`).
+
+- A skill is its `SKILL.md` and plain files. `tool.js` and `approved.json`
+  (executable skills) are refused: make a tool instead.
+- In `mcp.json`, a stdio server's command must start with
+  `/usr/bin/andromeda mcp wrap --`, so the server runs through Andromeda's
+  executor like any other command.
+
+## Manifest templates
+
+Manifests accept only the fields below; an unknown field is refused
+(`invalid_change`). Leave out optional ones you do not need.
+
+`tools/<name>/tool.toml` (`<name>` is the directory's name, and does not
+start with `andromeda_`):
+
+```toml
+schema = 1
+name = "repo_digest"
+description = "Summarize a git repository"
+expose_to_harness = true
+
+[entry]
+type = "command"                  # command | mcp_stdio | mcp_http
+argv = ["./repo-digest", "--json"] # relative to the tool's directory
+# url = "https://…"               # for type = "mcp_http", instead of argv
+
+[input]
+schema = "schema/input.json"      # JSON Schema, relative to the tool's directory
+
+[requires]
+files = [{ root = "${workspace}", access = "read" }]
+network = []                      # host names; each one is new egress
+secrets = []                      # secret names; each one is a new reference
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+```
+
+`services/<name>.toml`:
+
+```toml
+schema = 1
+name = "notes_sync"
+account = "tool"
+argv = ["/workspace/notes/sync", "--watch"]
+cwd = "/workspace"
+profile = "workspace"
+restart = "on-failure"            # always | on-failure | never
+
+[ready]
+kind = "none"                     # none | http | tcp | file | delay
+```
+
+`schedules/<name>.toml` (UTC; `cron` or `every`, not both):
+
+```toml
+schema = 1
+name = "morning_review"
+enabled = true
+cron = "0 7 * * *"
+jitter_seconds = 60
+skip_if_running = true
+
+[action]
+kind = "lisa_prompt"              # lisa_heartbeat | lisa_prompt
+prompt = "Review yesterday's notes and list open questions."
+```
+
+`packages.toml`: see `andromeda-packages`.
 
 ## When it fails
 

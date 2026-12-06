@@ -23,6 +23,10 @@ uuid.workspace = true
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 [dev-dependencies]
+# The system skills' test checks every tool they name against the MCP
+# server's own list (T09 §4.4.4). No cycle: andromeda-mcp depends on core,
+# chrono, serde_json and sha2 only.
+andromeda-mcp.workspace = true
 tempfile = "3.20.0"
 
 [lints]

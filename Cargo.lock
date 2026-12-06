@@ -179,6 +179,7 @@ name = "andromeda-lisa"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-mcp",
  "rustix",
  "serde",
  "serde_json",

@@ -7,13 +7,37 @@ description: How to install system packages vs. project dependencies.
 
 There are two kinds, handled differently.
 
-## System packages (apt)
+## System packages (`packages.toml`)
 
-Programs the machine itself should have (for example `ripgrep`) are a change
-to `packages.toml` in domain `andromeda`, made through the
-`andromeda-change` steps. Installing system packages always needs a
-person's confirmation. Do not try `apt`, `apt-get` or `dpkg` yourself:
-system packages come only through a change.
+Programs the machine itself should have are a change to `packages.toml` in
+domain `andromeda`, made through the `andromeda-change` steps:
+
+```toml
+schema = 1
+
+[[apt]]
+name = "ripgrep"
+
+[[npm]]
+name = "typescript"
+version = "5.6.3"   # optional
+global = true       # npm only
+
+[[pip]]
+name = "httpx"
+
+[[cargo]]
+name = "just"
+```
+
+- Installing a package needs a person's confirmation, unless the policy's
+  allowlist covers it; the preview says which.
+- Only what changed runs: new entries are installed, removed ones
+  uninstalled.
+- `apt` packages may be applied at the machine's next start rather than
+  at once; the preview's findings say so. Tell the user.
+- Do not try `apt`, `apt-get` or `dpkg` yourself: system packages come only
+  through a change.
 
 ## Project dependencies
 

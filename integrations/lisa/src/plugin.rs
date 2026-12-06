@@ -406,16 +406,30 @@ fn tree_modes(owners: &Owners) -> TreeModes {
 /// have created it (the root is 3770) and every path below would lead into
 /// a directory `lisa` controls.
 fn check_plugins_dir(lisa_home: &Path, owners: &Owners) -> Result<(), PluginError> {
-    let path = lisa_home.join("plugins");
-    let ownership = classify(Path::new("plugins"))
+    check_prepared_dir(lisa_home, owners, "plugins")
+}
+
+/// `LISA_HOME/<relative>` is the real directory P2 makes: kernel-owned,
+/// with the group and mode of the path table. `lisa` can create these
+/// directories itself on a home that was not prepared, and swap what is
+/// under them for links while the kernel writes there.
+fn check_prepared_dir(
+    lisa_home: &Path,
+    owners: &Owners,
+    relative: &str,
+) -> Result<(), PluginError> {
+    let path = lisa_home.join(relative);
+    let ownership = classify(Path::new(relative))
         .ok()
         .and_then(|class| class.ownership)
-        .expect("plugins/ has an ownership row");
+        .expect("a prepared directory has an ownership row");
     let gid = match ownership.group {
         Account::Kernel => owners.kernel_gid,
         Account::Harness => owners.harness_gid,
     };
-    let mode = ownership.dir_mode.expect("plugins/ has a directory mode");
+    let mode = ownership
+        .dir_mode
+        .expect("a prepared directory has a directory mode");
     let not_prepared = |reason: String| PluginError::NotPrepared {
         path: path.clone(),
         reason,
@@ -529,21 +543,10 @@ pub fn materialize_skills(
     owners: &Owners,
 ) -> Result<MaterializeReport, PluginError> {
     let skills = lisa_home.join("skills");
-    match fs::symlink_metadata(&skills) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(PluginError::NotPrepared {
-                path: skills,
-                reason: "not a directory".to_owned(),
-            });
-        }
-        Err(error) => {
-            return Err(PluginError::NotPrepared {
-                path: skills,
-                reason: error.to_string(),
-            });
-        }
-    }
+    // The same checks as for `plugins/`: a `skills/` that `lisa` owns
+    // could have `andromeda-system` swapped for a link between the
+    // directory check and the write.
+    check_prepared_dir(lisa_home, owners, "skills")?;
     let ownership = classify(Path::new("skills/andromeda-system/SKILL.md"))
         .ok()
         .and_then(|class| class.ownership)
@@ -1050,37 +1053,102 @@ mod tests {
             materialize_skills(&bare, &owners),
             Err(PluginError::NotPrepared { .. })
         ));
+        // A `skills/` that is not as P2 leaves it (here: another mode, as
+        // a `skills/` that `lisa` made would have): refused, nothing
+        // written into it.
+        let skills = bare.join("skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::set_permissions(&skills, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            materialize_skills(&bare, &owners),
+            Err(PluginError::NotPrepared { .. })
+        ));
+        assert_eq!(fs::read_dir(&skills).unwrap().count(), 0);
     }
 
-    /// The skills name only tools this server offers and the commands that
-    /// exist (T09 §4.4.4's rule, applied to the skills).
+    /// The skills name only tools the MCP server offers (T09 §4.4.4's
+    /// rule, applied to the skills), checked against the server's own
+    /// list: `andromeda_<tool>`, `mcp__andromeda__<tool>`, and no tool by
+    /// its bare name (`change_apply`), which the model would not find.
     #[test]
     fn system_skills_name_only_offered_tools() {
-        let offered = [
-            "andromeda_harness_describe",
-            "andromeda_change_propose",
-            "andromeda_change_preview",
-            "andromeda_change_apply",
-            "andromeda_change_status",
-            "andromeda_change_withdraw",
-            "andromeda_generation_list",
-            "andromeda_generation_diff",
-            "andromeda_rollback_request",
-            "andromeda_exec",
-            "andromeda_exec_wait",
-            "andromeda_exec_signal",
-            "andromeda_posture",
-            "andromeda_usage",
-            "andromeda_approval_status",
-            "andromeda_models_list",
-            "andromeda_models_probe",
-        ];
+        let tools = andromeda_mcp::tools();
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name).collect();
+        let bare: Vec<&str> = offered
+            .iter()
+            .filter_map(|name| name.strip_prefix("andromeda_"))
+            .filter(|name| name.contains('_'))
+            .collect();
         for (name, content) in SYSTEM_SKILLS {
             for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-                if word.starts_with("andromeda_") {
-                    assert!(offered.contains(&word), "{name} names {word}");
+                let tool = word.strip_prefix("mcp__andromeda__").unwrap_or(word);
+                // `andromeda_` alone is the reserved prefix, not a tool.
+                if tool.starts_with("andromeda_") && tool != "andromeda_" {
+                    assert!(offered.contains(&tool), "{name} names {word}");
                 }
+                assert!(
+                    !bare.contains(&word),
+                    "{name} names {word} without its prefix"
+                );
             }
+        }
+    }
+
+    /// The `andromeda …` commands the skills give exist: T10 (or T11, for
+    /// the internal ones) has each.
+    #[test]
+    fn system_skills_name_only_existing_commands() {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/v0.2/dev");
+        let known = ["T10-cli-console.md", "T11-lisa-integration.md"]
+            .iter()
+            .map(|file| fs::read_to_string(docs.join(file)).unwrap())
+            .collect::<String>();
+        let mut checked = 0;
+        for (name, content) in SYSTEM_SKILLS {
+            for span in content.split('`').skip(1).step_by(2) {
+                let Some(rest) = ["sudo andromeda ", "/usr/bin/andromeda ", "andromeda "]
+                    .iter()
+                    .find_map(|lead| span.strip_prefix(lead))
+                else {
+                    continue;
+                };
+                let words: Vec<&str> = rest
+                    .split_whitespace()
+                    .take_while(|word| word.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+                    .filter(|word| !word.starts_with('-'))
+                    .take(2)
+                    .collect();
+                let command = format!("andromeda {}", words.join(" "));
+                assert!(
+                    known.contains(&command),
+                    "{name}: {command} is in neither T10 nor T11"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8, "{checked}");
+    }
+
+    /// Each skill's frontmatter `description` is T11 §4.4.5's, word for
+    /// word.
+    #[test]
+    fn system_skill_descriptions_are_t11s() {
+        let t11 = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/v0.2/dev/T11-lisa-integration.md"),
+        )
+        .unwrap();
+        for (name, content) in SYSTEM_SKILLS {
+            let description = content
+                .lines()
+                .find_map(|line| line.strip_prefix("description: "))
+                .unwrap();
+            let description = description
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+                .unwrap_or(description);
+            let row = format!("| `{name}` | `{description}` |");
+            assert!(t11.contains(&row), "{name}: {description}");
         }
     }
 

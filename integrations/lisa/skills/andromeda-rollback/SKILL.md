@@ -24,4 +24,4 @@ content, which itself makes a new generation (numbers never go back).
 
 If LISA itself is broken and cannot do this, tell the user what to run on
 the machine: `andromeda gen rollback --last-good` (or a generation number),
-or `andromeda rescue` when Andromeda does not start.
+or `sudo andromeda rescue` when Andromeda does not start.
