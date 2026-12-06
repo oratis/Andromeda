@@ -37,9 +37,9 @@
 
 | 项 | 位置 | 事实 | v0.2 处理 |
 |---|---|---|---|
-| 任务存储 | [`store.rs`](../../../crates/andromeda-runtime/src/store.rs) | 每个 revision 一个完整 JSON；`commit`（206–213 行）= 写 revision 文件（`sync_all` + rename + 目录 fsync）→ 写 `.latest` 指针（同样两次 fsync）→ 压实；跨进程锁 `.lock`（fs4）；打开时清理 `.tmp` 孤儿；5 个测试 | 原样保留给 `/v1/tasks`（§4.6） |
-| 任务服务 | [`service.rs`](../../../crates/andromeda-runtime/src/service.rs) | `evaluate`（434–479 行）读整条记录、追加事件、整条重写；事件内嵌在记录里只增不减。v0.1 文档记录了实测：1000 条事件时单条记录 224 390 B（[task-control-plane.md](../../development/task-control-plane.md) “读取形状与事件上界”） | 每次写入的代价随历史线性增长，不能用于逐调用授权的热路径；这就是 [02 §8.1](../02-target-architecture.md) “事件改为追加式日志” 的原因 |
-| 准入 | [`admission.rs`](../../../crates/andromeda-runtime/src/admission.rs) | `CapabilityAdmission` 无 `Default`；`admit`（98–118 行）先查长度上界再验签 | 思路沿用：载入信封时先确认授权数 ≤ 256 再逐条验签 |
+| 任务存储 | [`store.rs`](../../../crates/andromeda-runtime/src/tasks/store.rs) | 每个 revision 一个完整 JSON；`commit`（206–213 行）= 写 revision 文件（`sync_all` + rename + 目录 fsync）→ 写 `.latest` 指针（同样两次 fsync）→ 压实；跨进程锁 `.lock`（fs4）；打开时清理 `.tmp` 孤儿；5 个测试 | 原样保留给 `/v1/tasks`（§4.6） |
+| 任务服务 | [`service.rs`](../../../crates/andromeda-runtime/src/tasks/service.rs) | `evaluate`（434–479 行）读整条记录、追加事件、整条重写；事件内嵌在记录里只增不减。v0.1 文档记录了实测：1000 条事件时单条记录 224 390 B（[task-control-plane.md](../../development/task-control-plane.md) “读取形状与事件上界”） | 每次写入的代价随历史线性增长，不能用于逐调用授权的热路径；这就是 [02 §8.1](../02-target-architecture.md) “事件改为追加式日志” 的原因 |
+| 准入 | [`admission.rs`](../../../crates/andromeda-runtime/src/tasks/admission.rs) | `CapabilityAdmission` 无 `Default`；`admit`（98–118 行）先查长度上界再验签 | 思路沿用：载入信封时先确认授权数 ≤ 256 再逐条验签 |
 | wire 层 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 处理函数只序列化 DTO；`task_json_shape_is_locked`（585 行）用手写完整 JSON 锁定 | 本文全部端点照此办理（§6） |
 | 阻塞调用 | [`andromeda-taskd/src/lib.rs`](../../../crates/andromeda-daemon/src/lib.rs) 229 行 | 存储调用都进 `spawn_blocking` | v1 路径沿用；v2 热路径改为专用写者线程（§4.11） |
 | 审计 | — | 仓库里没有审计日志、哈希链、导出；v0.1 文档明确写着 “正式 audit ledger 需要……哈希链……独立导出” 未实现 | 本文新增 |
@@ -374,6 +374,11 @@ pub struct SessionState {
 | `MAX_PLAN_ACTIONS`、`MAX_TASK_CAPABILITIES`、乐观并发、门控转换 | `TaskService` 的 `PolicyEngine` 用 T02 `RuleSet::to_v1_policy_set()` 构造，代际激活时 T04 换一个新实例（`TaskService` 可廉价克隆） |
 | `spawn_blocking` 调用方式 | 请求体里的 `actor` 由 T04 改写为 `"<主体>/<原值>"`，形状不变、取值带上了真实主体 |
 | 准入模式仍是 `unsigned_for_development`：v0.2 里**没有任何执行路径以 v1 任务状态为授权依据**（执行只走 `/v2/exec` + 逐调用授权），由一条依赖测试守住：`andromeda-executor` 不依赖 `TaskService` | v1 任务的变化不写审计链（见 §9 未决 3） |
+
+**现状（T03-1）**：`service.rs`、`store.rs`、`admission.rs` 原样移入 [`src/tasks/`](../../../crates/andromeda-runtime/src/tasks)，crate 根的 re-export 不变，v0.1 的全部测试原样通过。
+`FileTaskStore` 以 0700 建根目录、以 0600 建锁文件、修订文件与 `.latest` 指针的临时文件（显式 mode，不依赖 umask）。`TaskService::with_rules(&RuleSet)` 返回共享同一存储、
+策略换成 `to_v1_policy_set()` 的克隆，T04 在启动与每次代际激活时调用；接到守护进程上随 T04-4。测试在 [`tests/tasks.rs`](../../../crates/andromeda-runtime/tests/tasks.rs)：
+新建文件全为 0600、应用规则后 v1 默认放行的 `kernel/` 读取被拒绝、`andromeda-executor` 的清单里没有 `andromeda-runtime` 依赖。
 
 ### 4.7 crate 接口
 

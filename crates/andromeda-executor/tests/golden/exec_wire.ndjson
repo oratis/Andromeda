@@ -1,0 +1,8 @@
+{"event":"accepted","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","profile":"workspace","account":"tool","network":"none"}
+{"event":"started","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","pid":4242,"program":"/usr/bin/cargo","started_at":"2026-12-03T15:00:00Z","attestation":{"level":"sandbox","features":[{"feature":"uid_separation"},{"feature":"no_new_privs"},{"feature":"rlimits"}],"boundary":"container","backend":"linux-uid"},"network_enforcement":"kernel","limits_applied":{"memory":"cgroup","processes":"cgroup","cpu_seconds":60},"audit_seq":7}
+{"event":"stdout","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","seq":1,"data":"ok\n"}
+{"event":"truncated","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","streamed_bytes":1048576,"spill":{"stdout":"/var/lib/andromeda/cache/exec/x/stdout","stderr":"/var/lib/andromeda/cache/exec/x/stderr"}}
+{"event":"exit","exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","reason":"spawn_failed","exit_code":125,"signal":null,"wall_ms":12,"cpu_user_ms":null,"cpu_sys_ms":null,"memory_peak_bytes":null,"oom_killed":false,"leftovers_killed":0,"stdout_bytes":0,"stderr_bytes":0,"truncated":false,"spill_bytes":0,"spill_dropped_bytes":0,"error":{"code":"spawn_failed","step":"chdir","message":"no such directory"},"audit_seq":8}
+{"signal":"TERM","target":"group"}
+{"exec":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10","delivered":true,"state":"running"}
+{"error":"authorization_stale","message":"the authorization is no longer valid: envelope_stale","details":{"why":"envelope_stale"}}

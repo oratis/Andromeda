@@ -76,7 +76,11 @@ impl FileTaskStore {
     /// locked, or scanned for orphaned temporary files.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&root)?;
         let store = Self { root };
         store.remove_orphan_temp_files()?;
         Ok(store)
@@ -248,10 +252,7 @@ impl FileTaskStore {
     /// full-directory scan.
     fn write_pointer(&self, task_id: TaskId, revision: u64) -> Result<(), StoreError> {
         let temporary = self.root.join(format!(".{}.tmp", Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
+        let mut file = private_new().open(&temporary)?;
         file.write_all(revision.to_string().as_bytes())?;
         file.sync_all()?;
         fs::rename(&temporary, self.pointer_path(task_id))?;
@@ -354,12 +355,11 @@ impl FileTaskStore {
 
     fn lock_exclusive(&self) -> Result<File, StoreError> {
         let lock_path = self.root.join(".lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let lock = options.open(lock_path)?;
         FileExt::lock(&lock)?;
         Ok(lock)
     }
@@ -371,10 +371,7 @@ impl FileTaskStore {
 
     fn write_atomic(&self, destination: &Path, record: &TaskRecord) -> Result<(), StoreError> {
         let temporary = self.root.join(format!(".{}.tmp", Uuid::new_v4()));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
+        let file = private_new().open(&temporary)?;
         let mut writer = BufWriter::new(file);
         serde_json::to_writer_pretty(&mut writer, record)?;
         writer.write_all(b"\n")?;
@@ -385,6 +382,16 @@ impl FileTaskStore {
         sync_directory(&self.root)?;
         Ok(())
     }
+}
+
+/// Options for a new file with mode 0600 whatever the umask: T04 refuses to
+/// start when a file under `kernel/` is wider (T03 §4.6).
+fn private_new() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 #[cfg(unix)]

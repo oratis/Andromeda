@@ -510,6 +510,12 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 `_auto` 不匹配 `ProviderId` 的正则，不会与服务商 ID 冲突。路径必须是规范的 ASCII：含 `..`、`//`、`\`、`%2f`、`%2e`（不分大小写）或非 ASCII 即 400。
 其他任何路径 → 404 `not_found`（00 的通用错误形状）。只监听 `127.0.0.1:7780`（`ensure_loopback_bind`），只说 HTTP/1.1。
 
+**与出网代理共用监听口（T06 §4.9.3，计划，T05-7）**：同一个 `127.0.0.1:7780` 也是 T06 的受控出网代理。监听器先读请求行（上限 8 KiB，超出 400），
+调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 `EgressProxy::handle(连接, 已读字节)`；
+origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-gateway` 依赖 `andromeda-executor`，网关的服务入口接收一个注入的分派钩子
+（`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>); }`），由 `andromedad`（T04）用 T06 的两个函数实现；
+未注入时非 origin-form 一律 400。代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
+
 #### 4.6.2 网关令牌
 
 - **格式**：`agw_` + 64 个小写十六进制字符（32 字节，生成方式同 `auth.rs`）。固定前缀便于金丝雀测试与日志扫描发现它。
@@ -990,7 +996,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-4 | `providers.toml` schema、内置文件、合并与编译、`upstream_hosts`、价格表 | T05-1 | M1 | 3 人日 |
 | T05-5 | `routes.toml`、`lisa_model` 映射、`LisaModelEnv`、`model_routes` | T05-4 | M1 | 2.5 人日 |
 | T05-6 | 网关令牌：签发、吊销、哈希持久化、校验 | T05-2 | M1 | 1.5 人日 |
-| T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto` | T05-5、T05-6 | M1 | 4 人日 |
+| T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto`；按请求行把 `CONNECT`/绝对 URI 交给 T06 出网代理的分派钩子（§4.6.1） | T05-5、T05-6、T06-11 | M1 | 4 人日 |
 | T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
 | T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
 | T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重 | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
