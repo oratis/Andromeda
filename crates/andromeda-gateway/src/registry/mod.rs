@@ -5,6 +5,7 @@
 //! every generation switch.
 
 pub mod addr;
+mod direction;
 pub mod family;
 pub mod lisa_env;
 pub mod pricing;
@@ -12,6 +13,7 @@ pub mod providers;
 pub mod routes;
 pub mod url;
 
+pub use direction::{DirectionReason, DirectionReport, models_direction};
 pub use family::Family;
 pub use lisa_env::{EnvValue, LisaModelEnv};
 pub use pricing::{PriceRow, Pricing, Unpriced};
