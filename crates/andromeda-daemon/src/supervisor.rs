@@ -951,7 +951,7 @@ impl Service {
             None => Next::Start,
             Some(Parked::Held) => {
                 self.set(ServiceState::Failed, |s| {
-                    s.detail = Some(HELD_DETAIL.into())
+                    s.detail = Some(HELD_DETAIL.into());
                 });
                 Next::Park
             }
@@ -1181,6 +1181,22 @@ impl Service {
         self.audit("service.exited", data).await
     }
 
+    /// [`RequestError::Fatal`]: `failed` at once, audited, not retried.
+    async fn fatal(&mut self, reason: String) -> Next {
+        let audited = self
+            .audit(
+                "service.exited",
+                json!({"started": false, "next": "failed", "detail": reason}),
+            )
+            .await;
+        self.set(ServiceState::Failed, |s| s.detail = Some(reason));
+        if audited.is_ok() {
+            Next::Park
+        } else {
+            self.audit_down()
+        }
+    }
+
     /// Park after an audit failure: never run unaudited.
     fn audit_down(&self) -> Next {
         self.set(ServiceState::Failed, |s| {
@@ -1195,20 +1211,7 @@ impl Service {
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
         self.requests.ended(&self.spec).await;
         let (ran, reason) = match end {
-            End::Fatal(reason) => {
-                let audited = self
-                    .audit(
-                        "service.exited",
-                        json!({"started": false, "next": "failed", "detail": reason}),
-                    )
-                    .await;
-                self.set(ServiceState::Failed, |s| s.detail = Some(reason));
-                return if audited.is_ok() {
-                    Next::Park
-                } else {
-                    self.audit_down()
-                };
-            }
+            End::Fatal(reason) => return self.fatal(reason).await,
             End::Stopped { ran, ack } => {
                 let audited = match &ran {
                     Some(r) => self.exited(r, "stopped").await,
