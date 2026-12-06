@@ -186,7 +186,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "description": "List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Changing them is a change to models/routes.toml through andromeda_change_propose. Only a human can enter an API key, with \"andromeda keys add <provider>\"; never ask for a key in chat. Read-only.",
+      "description": "List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Only a human can enter an API key, with \"andromeda keys add <provider>\"; never ask for a key in chat. Read-only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},

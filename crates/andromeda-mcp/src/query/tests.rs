@@ -46,7 +46,7 @@ fn call(daemon: &Daemon, session: Option<&str>, tool: &str, input: &Value) -> Va
         version: "0.2.0".into(),
         session: session.map(str::to_owned),
         tokens: vec!["agw_secret_token_value_000000".to_owned()],
-        tools: Vec::new(),
+        tools: crate::tools(),
         exec: None,
     };
     let cancelled = AtomicBool::new(false);

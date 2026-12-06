@@ -211,7 +211,7 @@ impl Server {
                 version: "0.2.0".into(),
                 session: session.map(str::to_owned),
                 tokens: vec!["agw_secret_token_value_000000".to_owned()],
-                tools: Vec::new(),
+                tools: crate::tools(),
                 exec: Some(ExecSupport::new(action, taint)),
             },
             calls: CallTable::default(),

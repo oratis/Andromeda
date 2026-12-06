@@ -2,6 +2,7 @@
 //! is a golden file, byte for byte, and the tools offered are the ones
 //! T09 §4.5.1 lists for this milestone.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -188,55 +189,94 @@ fn every_schema_is_closed_and_self_contained() {
     }
 }
 
-/// Tools a description names before this server offers them, each with
-/// the reason. T09 §4.5.4 gives `andromeda_models_list`'s description
-/// verbatim, and it points to `andromeda_change_propose`, which arrives
-/// with T09-6 (M2): until then a model that follows it calls an unknown
-/// tool. Once the tool is offered the entry must go.
-const NAMED_BEFORE_OFFERED: [(&str, &str, &str); 1] = [(
-    "andromeda_models_list",
-    "andromeda_change_propose",
-    "T09 §4.5.4's text; offered with T09-6",
-)];
+/// Every `andromeda_*` name in `text`.
+fn named(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("andromeda_") {
+        let name: String = rest[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+            .collect();
+        rest = &rest[at + name.len()..];
+        names.push(name);
+    }
+    names
+}
 
-/// A description that names another tool names one this server offers
-/// (or one listed in [`NAMED_BEFORE_OFFERED`], which is in T09 §4.5.1):
-/// the model would otherwise call a tool that does not exist.
-#[test]
-fn descriptions_name_only_offered_tools() {
-    let offered: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
-    let designed: Vec<String> = table().into_iter().map(|(name, _, _)| name).collect();
-    let mut used = Vec::new();
+/// What a server offering `offered` tells the model about other tools:
+/// each description as `tools/list` renders it, and each hint that can
+/// name a tool.
+fn references(offered: &[&str]) -> String {
+    let mut text = String::new();
     for tool in tools() {
-        let mut rest = tool.description;
-        while let Some(at) = rest.find("andromeda_") {
-            let name: String = rest[at..]
-                .chars()
-                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
-                .collect();
-            let excepted = NAMED_BEFORE_OFFERED
-                .iter()
-                .any(|(by, named, _)| *by == tool.name && *named == name);
-            assert!(
-                offered.contains(&name.as_str()) || excepted,
-                "{} names {name}, which is not offered",
-                tool.name
-            );
-            if excepted {
-                assert!(designed.contains(&name), "{name} is not in T09 §4.5.1");
-                used.push((tool.name, name.clone()));
-            }
-            rest = &rest[at + name.len()..];
+        let _ = write!(
+            text,
+            "=== description {}\n{}\n\n",
+            tool.name,
+            crate::refer(tool.description, offered)
+        );
+    }
+    for code in [
+        "approval_required",
+        "too_many_execs",
+        "generation_conflict",
+        "approval_digest_mismatch",
+    ] {
+        let error = crate::ToolError::new(code, "m");
+        let _ = write!(
+            text,
+            "=== hint {code}\n{}\n\n",
+            crate::result::hint(&error, offered)
+        );
+    }
+    text
+}
+
+/// The coordinator's rule (2026-12-06): a description or hint names
+/// another tool only if this server offers it. Locked for the M1 set (the
+/// tools offered now: nothing of `andromeda_change_*`) and for the M2 set
+/// (every tool of T09 §4.5.1).
+#[test]
+fn references_follow_the_offered_tools() {
+    let m1: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
+    let rows = table();
+    let m2: Vec<&str> = rows.iter().map(|(name, _, _)| name.as_str()).collect();
+    for (offered, golden) in [(&m1, "references.m1.txt"), (&m2, "references.m2.txt")] {
+        let text = references(offered);
+        for name in named(&text) {
+            assert!(offered.contains(&name.as_str()), "{golden}: {name}");
+        }
+        crate::golden::assert_golden(golden, &text);
+    }
+    assert!(!references(&m1).contains("andromeda_change_"));
+    assert!(references(&m2).contains("andromeda_change_propose"));
+}
+
+/// The rule holds for everything the model reads at M1: the `tools/list`
+/// answer and every result text the goldens lock.
+#[test]
+fn m1_texts_name_only_offered_tools() {
+    let offered: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
+    let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/golden/");
+    for file in ["tools-list.json", "query-results.txt", "exec-results.txt"] {
+        let text = std::fs::read_to_string(format!("{golden}{file}")).unwrap();
+        for name in named(&text) {
+            assert!(offered.contains(&name.as_str()), "{file} names {name}");
         }
     }
-    for (by, named, why) in NAMED_BEFORE_OFFERED {
-        assert!(
-            !offered.contains(&named),
-            "{named} is offered now: remove it from NAMED_BEFORE_OFFERED ({why})"
-        );
-        assert!(
-            used.iter().any(|(tool, name)| *tool == by && name == named),
-            "{by} no longer names {named}: remove the entry ({why})"
-        );
-    }
+    assert!(!listed("2025-06-18").contains("andromeda_change_"));
+}
+
+#[test]
+fn references_render_only_offered_tools() {
+    let text = "a{andromeda_x| names x}b{andromeda_y|y|no y}c{not_a_tool|kept}{andromeda_z}d{";
+    assert_eq!(
+        crate::refer(text, &["andromeda_x"]),
+        "a names xbno yc{not_a_tool|kept}{andromeda_z}d{"
+    );
+    assert_eq!(
+        crate::refer(text, &["andromeda_y"]),
+        "abyc{not_a_tool|kept}{andromeda_z}d{"
+    );
 }

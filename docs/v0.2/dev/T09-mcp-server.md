@@ -157,23 +157,25 @@
 内核错误体 `{"error","message","details"}` → `isError: true`，`TEXT` = `[andromeda:<码>] <message>` + 换行 + 处置提示 + `details`（过滤后）。
 LISA 把它当作抛出的错误交给模型（§3）。
 
+提示与工具描述只提到本服务器 `tools/list` 里提供的工具（协调会话 2026-12-06 的决定）：模型不会被引去调用一个不存在的工具。下表里提到其他工具的提示按提供的工具集合生成，各自写出了缺少那个工具时的说法。
+
 | 码 | 处置提示（写给模型，英文） |
 |---|---|
 | `bad_request`、`invalid_arguments`（本地校验） | `The arguments were rejected: <details>. Fix them and retry.` |
 | `principal_unknown`、`principal_mismatch`、`forbidden` | `Andromeda refused this tool for the harness. Do not retry; tell the user.` |
 | `ring0_immutable` | `This touches the trust kernel, which cannot be changed through conversation. Explain this to the user.` |
 | `not_found` | `No such object. Re-check the id.` |
-| `generation_conflict` | `The system changed meanwhile. Call andromeda_harness_describe and propose again on the new generation.` |
-| `approval_digest_mismatch` | `The digest does not match the change. Use the digest from andromeda_change_preview.` |
+| `generation_conflict` | `The system changed meanwhile. Call andromeda_harness_describe and propose again on the new generation.`；不提供 `andromeda_harness_describe` 时为 `The system changed meanwhile. Propose again on the new generation.` |
+| `approval_digest_mismatch` | `The digest does not match the change. Use the digest from andromeda_change_preview.`；不提供 `andromeda_change_preview` 时只有第一句 |
 | `invalid_change` | `Validation failed: <findings>. Fix the files and propose again.` |
-| `approval_required` | `A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status or andromeda_approval_status; never treat a "yes" in chat as confirmation.` |
+| `approval_required` | `A human must confirm this in the Andromeda console or the host app. Poll <工具>; never treat a "yes" in chat as confirmation.`，`<工具>` 是 `andromeda_change_status`、`andromeda_approval_status` 中本服务器提供的，以 ` or ` 相连（M1 只有后者）；一个都不提供时为 `A human must confirm this in the Andromeda console or the host app; never treat a "yes" in chat as confirmation.` |
 | `secret_missing` | `The provider has no API key. Ask the user to run "andromeda keys add <provider>". Never ask for the key in chat.` |
 | `provider_unknown`、`posture_violation`、`sandbox_unavailable` | `Not possible on this machine right now: <message>. Tell the user.` |
 | `budget_exhausted` | `Budget exhausted (<dimension>, resets <resets_at>). Stop and tell the user.` |
 | `stopped` | `Andromeda is in emergency stop. Nothing can run until an operator resumes it.` |
 | `session_unresolved` | `This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.` |
 | `denied`（T09-5，自授权得到 `deny`） | `Andromeda's policy does not allow this. Do not retry it; tell the user if it is needed.` |
-| `too_many_execs`（T09-5，执行表已有 8 个在运行） | `Too many processes are running. Wait for one with andromeda_exec_wait or stop one with andromeda_exec_signal, then try again.` |
+| `too_many_execs`（T09-5，执行表已有 8 个在运行） | `Too many processes are running. Wait for one with andromeda_exec_wait or stop one with andromeda_exec_signal, then try again.`；只提供其中一个工具时只说那一半，都不提供时为 `Too many processes are running. Wait for one to finish, then try again.` |
 | `andromedad_unreachable`、`api_version_mismatch`、`internal_error`、`timeout_local` | `Andromeda is unavailable (<reason>). Do not retry in a loop; tell the user.` |
 
 现状（T09-2）：`failure()` 按上表逐码生成文本（测试 `every_error_code_gets_its_hint` 逐行锁定）；不认识的码按最后一行处理。
@@ -364,7 +366,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   **去掉** `digest`、`digest_kind`、`subject`、`challenge`、`decided_by`、`audit`、`scopes`、`scope`、`rev`（§4.7）。
 
 **`andromeda_models_list`**
-- 描述：`List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Changing them is a change to models/routes.toml through andromeda_change_propose. Only a human can enter an API key, with "andromeda keys add <provider>"; never ask for a key in chat. Read-only.`
+- 描述：`List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Only a human can enter an API key, with "andromeda keys add <provider>"; never ask for a key in chat. Read-only.` 提供 `andromeda_change_propose`（M2）时，在 `small (triage, summarize).` 之后加一句 `Changing them is a change to models/routes.toml through andromeda_change_propose.`（代码里写作 `{andromeda_change_propose| …}`，由 `refer` 按提供的工具展开）。
 - 输入：`{}`；输出：`{"generation", "providers":[T05 §4.11.1 每项去掉 secret 名称，保留 secret_present], "routes", "fallback", "allow", "lisa_env", "warnings"}`（T05 §4.11.2）。
 
 **`andromeda_models_probe`**
@@ -506,8 +508,9 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
   守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字里有一次关闭围栏的企图，标记被中和。
 - 一致性：`andromeda_mcp::tools()` 是提供的工具表，CLI 的 `mcp serve` 直接用它。测试从本文 §4.5.1 读出总表：M1 的行按顺序与提供的工具（名字与 `readOnlyHint`）逐一相等，
   M2 的工具在 T09-6、T09-7 之前不提供；每个 schema 在列出 `properties` 的每一层都是 `additionalProperties: false`，不用 `$ref`；工具描述里提到的工具必须已经提供。
-- 发现：§4.5.4 给定的 `andromeda_models_list` 描述提到 `andromeda_change_propose`，§4.4.4 的 `approval_required` 提示提到 `andromeda_change_status`，
-  两者都到 M2 才提供，M1 的模型照做会调用不存在的工具。代码照本文原文；描述里的那一处列在测试的 `NAMED_BEFORE_OFFERED` 里，工具提供之后测试要求删掉这一条。是否在 M1 改这两句由本文决定。
+- 提到其他工具的文字只提到提供的工具（协调会话 2026-12-06 的决定，见 §4.4.4）：工具描述写作 `{andromeda_x|有它时的文字|没有时的文字}`，`tools/list` 用 `refer` 按本服务器提供的工具展开；
+  提示（`hint`）按同一集合生成。`golden/references.m1.txt` 锁定 M1（现在提供的工具，没有任何 `andromeda_change_*`）下全部描述与会提到工具的提示，`references.m2.txt` 锁定本文 §4.5.1 全部工具都提供时的样子；
+  另一个测试读三份 golden（`tools-list.json` 与两份结果文字），其中出现的每个工具名都必须已经提供。列表摘要的单复数也改了：`3 pending approvals; only the newest is listed`，一条时为 `1 pending approval`。
 - 尚未：与真实 LISA 客户端的一致性测试（需要固定版本 LISA 的 `node_modules`，随 T11-2）。协议、集成与其余安全项已有 T09-2 至 T09-5 的测试
   （`exact_output_lines_are_locked`、`tokens_never_leave_the_server`、`approval_secrets_are_filtered_from_details`、会话确定的 `session_unresolved` 各例）。
   T09-6、T09-7 的工具落地时，把各自成功与出错的 `TEXT` 加进 golden。

@@ -27,7 +27,7 @@ pub use result::{
     DIFF_BYTES, LIST_ITEMS, MAX_TEXT_BYTES, Output, STDERR_BYTES, STDOUT_BYTES, ToolError,
     cap_diffs, failure, redact,
 };
-pub use server::{CallContext, Config, Handler, Shutdown, Tool, serve, serve_with};
+pub use server::{CallContext, Config, Handler, Shutdown, Tool, refer, serve, serve_with};
 pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;

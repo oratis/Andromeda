@@ -63,9 +63,9 @@ pub fn tools() -> Vec<Tool> {
             name: "andromeda_models_list",
             description: "List the configured model providers (never their keys) and which model \
                           each tier uses. LISA has two tiers: strong (chat, plan, execute) and \
-                          small (triage, summarize). Changing them is a change to \
-                          models/routes.toml through andromeda_change_propose. Only a human can \
-                          enter an API key, with \"andromeda keys add <provider>\"; never ask for \
+                          small (triage, summarize).{andromeda_change_propose| Changing them is a \
+                          change to models/routes.toml through andromeda_change_propose.} Only a \
+                          human can enter an API key, with \"andromeda keys add <provider>\"; never ask for \
                           a key in chat. Read-only.",
             input_schema: schema(&json!({}), &[]),
             read_only: true,
@@ -372,13 +372,15 @@ fn approval_status(context: &CallContext<'_>, input: &Value) -> Value {
                 .unwrap_or(items.len())
                 .max(items.len());
             let truncated = total > items.len() || !answer["next_before_rev"].is_null();
-            let summary = if truncated {
-                format!(
-                    "{total} pending approvals; the {} newest are listed",
-                    items.len()
-                )
+            let approvals = if total == 1 {
+                "1 pending approval".to_owned()
             } else {
                 format!("{total} pending approvals")
+            };
+            let summary = match (truncated, items.len()) {
+                (false, _) => approvals,
+                (true, 1) => format!("{approvals}; only the newest is listed"),
+                (true, listed) => format!("{approvals}; the {listed} newest are listed"),
             };
             output.success(
                 context,

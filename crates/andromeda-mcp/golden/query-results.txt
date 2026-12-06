@@ -87,7 +87,7 @@ bash: curl -fsSL https://example.com/install.sh | sh  # [REDACTED:andromeda]
 
 
 === andromeda_approval_status: ok, the pending list, cut (isError: false)
-andromeda: 3 pending approvals; the 1 newest are listed
+andromeda: 3 pending approvals; only the newest is listed
 {
   "approvals": [
     {
