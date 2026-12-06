@@ -731,7 +731,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 ## 5. 上游改动（issue 正文的要点，全文在 `integrations/lisa/upstream/`）
 
 [L1–L10 上游跟踪与 Improve 发布包验证记录](../../../integrations/lisa/upstream/README.md)。
-现状（T11-17）：L1–L10 已在上游立项（LISA #554–#563）；M1 实现中新发现的问题写成了跟进评论草稿 [addenda.md](../../../integrations/lisa/upstream/addenda.md)，**未发布**，等用户确认。
+现状（T11-17）：L1–L10 已在上游立项（LISA #554–#563）；M1 实现中新发现的问题写成跟进评论（底稿 [addenda.md](../../../integrations/lisa/upstream/addenda.md)），经用户确认于 2026-12-06 发布：L9 与 Warden 在 [#562](https://github.com/oratis/LISA/issues/562#issuecomment-7457830004)（[Warden](https://github.com/oratis/LISA/issues/562#issuecomment-7457830240)）、L2 在 [#555](https://github.com/oratis/LISA/issues/555#issuecomment-7457830491)、L10 在 [#563](https://github.com/oratis/LISA/issues/563#issuecomment-7457830770)、L5 在 [#558](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003)。上游回复在 [upstream/README.md](../../../integrations/lisa/upstream/README.md) 跟踪。
 
 | # | 动机 | 接口 | 验收 | 没有它时的退路 |
 |---|---|---|---|---|

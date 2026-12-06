@@ -794,6 +794,26 @@ fn a_stdio_plan_refuses_duplicate_keys() {
     );
 }
 
+/// `hangup` (#204): its golden, it travels to the helper only, and it has
+/// no fields.
+#[test]
+fn hangup_matches_golden() {
+    let message = assert_client_golden("hangup");
+    assert_eq!(message, ClientMessage::Hangup {});
+    assert_eq!(message.type_name(), "hangup");
+    assert_eq!(
+        HelperMessage::decode(&golden("hangup").to_string())
+            .unwrap_err()
+            .code,
+        ErrorCode::BadFrame
+    );
+    let extra = json!({"type":"hangup","now":true});
+    assert_eq!(
+        ClientMessage::decode(&extra.to_string()).unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+}
+
 /// `pty_written` answers one keyboard input frame: its golden, it travels
 /// to the client only, and its shape is closed.
 #[test]
