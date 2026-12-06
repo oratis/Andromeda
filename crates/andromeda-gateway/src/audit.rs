@@ -56,6 +56,8 @@ pub struct AuditEntry {
     /// `model.request` or `budget.exceeded`.
     pub kind: &'static str,
     pub principal: Principal,
+    /// The session, in mode A (T03's `AuditEvent.session`).
+    pub session: Option<andromeda_core::SessionId>,
     pub summary: String,
     pub data: Value,
 }
@@ -205,6 +207,7 @@ impl AuditPipe {
         self.send(AuditEntry {
             kind: "model.request",
             principal: Principal::Harness,
+            session: None,
             summary: format!("{count} unauthenticated requests"),
             data: json!({
                 "outcome": "unauthenticated",
@@ -252,13 +255,16 @@ pub struct RequestAudit {
     pub aux: bool,
     pub stream: bool,
     pub token_label: Option<TokenLabel>,
+    /// Mode A: the session the request named, and its purpose header.
+    pub session: Option<andromeda_core::SessionId>,
+    pub purpose: Option<String>,
     /// The status the client got.
     pub status: Option<u16>,
     /// `ok`, `client_aborted`, `upstream_error`, `timeout`, `stopped`,
     /// `not_sent`, `refused`.
     pub outcome: &'static str,
     pub error: Option<&'static str>,
-    pub reason: Option<&'static str>,
+    pub reason: Option<String>,
     pub usage: Option<(Tokens, Source)>,
     /// `None` when the model has no price (or pricing is off).
     pub cost_usd_micros: Option<u64>,
@@ -332,6 +338,7 @@ impl RequestAudit {
         AuditEntry {
             kind: "model.request",
             principal: self.principal.unwrap_or(Principal::Harness),
+            session: self.session,
             summary,
             data: json!({
                 "request_id": self.request_id,
@@ -341,9 +348,10 @@ impl RequestAudit {
                 "path": self.path.as_deref().map(clip),
                 "aux": self.aux,
                 "stream": self.stream,
-                "attribution": "unattributed",
+                "attribution": if self.session.is_some() { "session" } else { "unattributed" },
+                "session": self.session.map(|session| session.to_string()),
                 "token_label": self.token_label.map(TokenLabel::as_str),
-                "purpose": null,
+                "purpose": self.purpose.as_deref().map(clip),
                 "status": self.status,
                 "outcome": self.outcome,
                 "error": self.error,

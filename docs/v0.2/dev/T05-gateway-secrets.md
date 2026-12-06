@@ -770,6 +770,26 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 2. B 模式下 T02 模板里的会话级 `requests`、`tokens_in`、`tokens_out` **对模型请求不生效**，`usage --by session` 没有模型用量；`/v2/usage` 的 `attribution` 字段如实报告当前模式。
 3. 不做“最近活跃会话”之类的猜测：猜错比不归属更糟，会把后台调用记到交互会话上并提前耗尽它。
 
+**现状（T05-16，网关一侧）**：`Metering::with_sessions(Arc<dyn SessionLookup>)` 打开 A 模式。LISA 一侧发送这个头要等 L8。与上文的出入：
+
+- **接口**：`SessionLookup::model_call(session, provider, model, purpose, now) -> Result<SessionVerdict, LookupError>`，直接返回 T02 的判决（`Allow { origin, grants }` 或 `Deny { code, message, details }`），不返回 `ModelCallContext`。
+  `evaluate_model_call` 还要规则集、姿态、隔离与代理事实，这些都在 `andromedad` 手里，所以由 `andromedad` 的适配器调用 T02；网关不依赖 `andromeda-policy`。
+- **G10**：
+  - 没有头时，`require_session = true` 回 403 `session_required`，否则走 B 模式。
+  - 头读不出会话号、会话不存在或已关闭，或网关没有 `SessionLookup`，一律 403 `session_invalid`，绝不回退到 B（对抗测试 `a_wrong_session_header_is_refused_never_dropped`）。
+  - `X-Andromeda-Purpose` 读不出为 400（`reason = "purpose"`）。
+- **G11**：
+  - 先查服务商自己的白名单，不在其中回 403 `model_not_allowed`，不去问 T02；再问 T02，路由白名单不参与。
+  - T02 的 `budget_exhausted` 成为 429，其余原因码为 403；原因码进 `details.reason`，T02 给的 `details` 原样带上。
+  - 会话与授权预算的 `budget.exceeded` 同样只写第一次，记录带会话号。
+- **预算**：日、月预算照常，来源日预算按会话的来源；未归属日预算不适用。
+  会话自己的预算由 T02 按会话已用量判定，不计在途数（T03 的“先预留、后结算”还没接），所以并发请求可能让会话预算超出一点，界限同 §4.8.3。
+- **记录**：
+  - 账本记录的 `attribution` 为 `Session { session, origin, grants }`，`origin` 为会话的来源；
+  - 审计 `model.request` 带 `attribution: "session"`、`session` 与 `purpose`，`AuditEntry.session` 给 T03 的 `AuditEvent.session`；
+  - 被拒请求的记录也带上头里的会话号。
+- **探测**（T05-12）不属于任何会话，不受 `require_session` 约束。
+
 ### 4.8 计量与预算
 
 #### 4.8.1 用量抽取
@@ -916,7 +936,7 @@ pub trait UsageLedger: Send + Sync {
   - 拒绝时带 `details.{scope, key, dimension, limit, used}`。按时间窗的作用域另带 `resets_at` 与 `retry-after`；令牌预算两者都不带。
   - 设有 `cost_usd_micros` 上限，而价格表关闭（`[pricing] enabled = false`）或没有这个模型的价格行时，`unpriced = "deny"` 照样拒绝，因为金额无从计算。
 - **G13**：先取服务商的许可，再取全局许可，合计等待不超过 `queue_timeout_seconds`，超时回 503 `gateway_busy`。服务商在上限时，等待中的请求不占全局许可。
-- **A 模式（会话归属）与 `evaluate_model_call` 移到 T05-16**：只有读 `X-Andromeda-Session` 才会有带会话的请求。在那之前，带这个头的请求一律 403 `forbidden`（`session_invalid`），不当作未归属处理（对抗测试 `a_session_header_is_refused_not_ignored`）。
+- **A 模式（会话归属）与 `evaluate_model_call` 移到 T05-16**（已在 T05-16 实现网关一侧，§4.7 现状）：只有读 `X-Andromeda-Session` 才会有带会话的请求。在那之前，带这个头的请求一律 403 `forbidden`（`session_invalid`），不当作未归属处理（对抗测试 `a_session_header_is_refused_not_ignored`）。
 - **审计在 T05-10 的第二个 PR**：`model.request`、未认证请求的 60 秒聚合、`budget.exceeded` 去重、G6–G9 被拒的已认证请求都在那里。这个 PR 不写审计。
   审计 PR 合并之前 T05-10 不算完成，`andromedad` 也不得接入 `Metering`（§4.12）。
 - **跨窗口的在途计数（#201 复审）**：在途数按作用域的种类计（日、月、未归属日、来源日、令牌），不按日期。账本按完成时间记账，所以一个请求在途时，计入它准入时的窗口，以及其间检查到的每个后续窗口。
