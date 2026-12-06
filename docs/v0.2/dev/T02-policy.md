@@ -567,6 +567,15 @@ evaluate(rules, env, req, ctx):
 | `template` | 模式调严；去掉授权集合；预算维度下降或从不限变为有限；有效期缩短；询问 → 拒绝 | 相反方向的任何改动；新增一个原先不存在的模板 |
 | `confirm` | 新增；策略升级；匹配范围变大 | 删除；策略降级；匹配范围变小 |
 
+**现状（T02-11）**：[`direction.rs`](../../../crates/andromeda-policy/src/direction.rs) 的 `rules_direction(old, new) -> DirectionReport { direction, loosened, tightened }`，
+逐类给出“不变 / 收紧 / 放宽”，列出各自的种类名。三种形状：**限制**（`deny_path`、`deny_host`、`exec_rule`、`confirm`、`human_only`）在每条旧条目都被某条新条目蕴含时不放宽
+（根相同或上移、`any` 覆盖 `write`、`principals`/`ports` 去掉限定或变多；`deny` 覆盖 `ask`、`args_prefix` 变短；确认的匹配范围不变小、策略不降级）；
+**许可**（`egress`、`package`、`grant_set`、`template`）在每条新条目都落在某条旧条目之内时不放宽（主机 ⊆，后缀条目只覆盖子域、不覆盖裸域名；端口 ⊆；确认策略不降级；
+包名不出现新的 `*`、操作 ⊆；授权集合的资源与旧资源相同或文件根下移且访问不增，预算各维不升，同名集合才比较，新增集合即放宽；模板按 `(origin, posture)` 对应，
+模式不放宽、授权集合 ⊆、预算不升、有效期不延长、`ask` → `deny` 算收紧，新增模板即放宽）；**数值**（`[exec]`）任一值上升或 `default_profile` 改变即放宽。
+`ceiling` 与路径变量属 Ring 0：不等即放宽。证明不了的一律放宽。测试 [`tests/direction.rs`](../../../crates/andromeda-policy/tests/direction.rs)：
+P9 前半（同一规则恒为 `neutral`）、各种类两个方向的改动、混合时放宽优先，以及 P9 后半：每一组判为 `tighten` 的规则对上，一组覆盖工作区内外读写、出网、执行的请求在新规则下的判定都不比旧规则宽。
+
 其余 Ring 1 种类的方向由 T08 按同一原则计算，约定如下：`HarnessParam` 里的默认权限模式、预算、有效期按上表 `template` 行；
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
 姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；循环与压缩参数 = 中性。
