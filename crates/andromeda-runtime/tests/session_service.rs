@@ -239,6 +239,7 @@ impl Volume {
         let mut wcfg = WriterConfig::new(self.dir.path().to_owned());
         wcfg.probe_min_free_bytes = 0;
         wcfg.max_delay = Duration::from_millis(1);
+        wcfg.probe_every = Duration::from_millis(20);
         let writer = Writer::start(
             wcfg,
             vec![
@@ -874,5 +875,55 @@ async fn concurrent_closes_and_late_taints_agree() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     assert_eq!(k.view(leaf).await.taint.sources.len(), 8);
     assert_eq!(k.view(mid).await.state, "closed");
+    k.stop().await;
+}
+
+/// Re-review (#182): after a writer failure the next request reloads the
+/// session from its log (the writer epoch changed), so a record the
+/// failure cut is not in memory either.
+#[tokio::test]
+async fn a_writer_failure_reloads_the_session_from_its_log() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        k.svc
+            .taint(
+                Principal::Harness,
+                id,
+                vec![web("https://lost.test/")],
+                now()
+            )
+            .await
+            .is_err()
+    );
+    let mut tries = 0;
+    let ack = loop {
+        match k
+            .svc
+            .taint(
+                Principal::Harness,
+                id,
+                vec![web("https://kept.test/")],
+                now(),
+            )
+            .await
+        {
+            Ok(ack) => break ack,
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
+        }
+    };
+    assert_eq!(ack.sources, 1);
+    let sources = k.view(id).await.taint.sources;
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].reference, "https://kept.test/");
     k.stop().await;
 }
