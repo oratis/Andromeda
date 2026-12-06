@@ -1,0 +1,414 @@
+//! Direct mode (T10 §4.8): andromedad is not running and rescue works on
+//! the state volume itself, through T03's offline interfaces.
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+use andromeda_core::Principal;
+use andromeda_core::paths::Paths;
+use andromeda_runtime::audit::verify_all;
+use andromeda_runtime::audit_offline::OfflineAudit;
+use andromeda_runtime::{AuditError, AuditEvent, AuditSettings, OnBrokenChain};
+use chrono::Utc;
+use serde_json::{Value, json};
+
+use super::failed;
+use crate::failure::{CliError, exit};
+use crate::messages::{DoctorMsg, Msg, RescueMsg, RescueTarget};
+use crate::output::{Output, sanitize_line};
+
+/// How many of the last audit records `status` shows.
+const TAIL: usize = 20;
+
+/// What rescue can clear.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Target {
+    Stop,
+    SafeMode,
+}
+
+/// `kernel/.lock`, taken without waiting and never created.
+enum Lock {
+    Taken(File),
+    Held(String),
+    Missing(PathBuf),
+}
+
+fn take_lock(paths: &Paths) -> Result<Lock, std::io::Error> {
+    let path = paths.kernel_lock();
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Lock::Missing(path));
+        }
+        Err(error) => return Err(error),
+    };
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Lock::Taken(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            let mut holder = String::new();
+            let _ = (&file).take(64).read_to_string(&mut holder);
+            Ok(Lock::Held(holder.trim().to_owned()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Step 3 of the mode decision: the lock is free (direct mode) or held by
+/// an andromedad that does not answer. A missing lock file is direct mode
+/// too: nothing runs on this volume; steps that change it say so.
+pub(super) fn probe(output: Output, paths: &Paths) -> Result<(), CliError> {
+    match take_lock(paths) {
+        Ok(Lock::Taken(_) | Lock::Missing(_)) => Ok(()),
+        Ok(Lock::Held(pid)) => Err(hung(output, &pid)),
+        Err(error) => Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::LockUnreadable {
+                path: sanitize_line(&paths.kernel_lock().display().to_string()),
+                error: sanitize_line(&error.to_string()),
+            },
+        )),
+    }
+}
+
+fn hung(output: Output, pid: &str) -> CliError {
+    failed(
+        output,
+        exit::UNREACHABLE,
+        RescueMsg::Hung {
+            pid: sanitize_line(pid),
+        },
+    )
+}
+
+fn stopped_files(paths: &Paths) -> [PathBuf; 2] {
+    let stopped = paths.stopped_file();
+    let mut name = stopped.file_name().unwrap_or_default().to_os_string();
+    name.push(".resuming");
+    let resuming = stopped.with_file_name(name);
+    [stopped, resuming]
+}
+
+fn number(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// The last `TAIL` audit records as `(seq, ts, kind)`, from the newest
+/// segments, or why they could not be read.
+fn audit_tail(dir: &Path) -> Result<Vec<(u64, String, String)>, String> {
+    let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension().is_some_and(|x| x == "jsonl")
+                && path.file_name().is_some_and(|n| n != "anchors.jsonl")
+        })
+        .collect();
+    segments.sort();
+    let mut records = Vec::new();
+    for segment in segments.iter().rev().take(2).rev() {
+        let text = std::fs::read_to_string(segment).map_err(|e| e.to_string())?;
+        for line in text.lines() {
+            let Ok(record) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let field = |key: &str| sanitize_line(record[key].as_str().unwrap_or("?"));
+            records.push((
+                record["seq"].as_u64().unwrap_or(0),
+                field("ts"),
+                field("kind"),
+            ));
+        }
+    }
+    let skip = records.len().saturating_sub(TAIL);
+    Ok(records.split_off(skip))
+}
+
+/// `rescue status` in direct mode (T10 §4.8's table): read only.
+pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
+    let home = sanitize_line(&paths.home().display().to_string());
+    let version = std::fs::read_to_string(paths.version_file())
+        .ok()
+        .map(|text| sanitize_line(text.trim()));
+    let free = rustix::fs::statvfs(paths.home())
+        .ok()
+        .map(|s| s.f_bavail.saturating_mul(s.f_frsize));
+    let generations = paths.generations_dir();
+    let (current, good) = (
+        number(&generations.join("current")),
+        number(&generations.join("good")),
+    );
+    let stopped = stopped_files(paths).iter().any(|path| path.exists());
+    let marker = std::fs::read(paths.safe_mode_file()).ok();
+    let held = marker.as_ref().map(|bytes| {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|v| v["service"].as_str().map(sanitize_line))
+    });
+    let kernel = std::fs::symlink_metadata(paths.kernel_dir()).ok();
+    let (owner, mode) = (
+        kernel.as_ref().map(MetadataExt::uid),
+        kernel.as_ref().map(|m| m.mode() & 0o7777),
+    );
+    let failure = std::fs::read(paths.logs_dir().join("startup-failure.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object);
+    let tail = audit_tail(&paths.audit_dir());
+    let check = crate::cmd::doctor::andromedad_check(paths);
+    if output.json {
+        return crate::output::Output::data(&json!({
+            "mode": "direct",
+            "home": home,
+            "volume_version": version,
+            "free_bytes": free,
+            "generations": {"current": current, "good": good},
+            "stopped": stopped,
+            "safe_mode": {"active": marker.is_some(), "service": held.clone().flatten()},
+            "kernel": {"owner": owner, "mode": mode.map(|m| format!("{m:04o}"))},
+            "startup_failure": failure,
+            "audit_tail": tail.as_ref().ok().map(|records| records
+                .iter()
+                .map(|(seq, ts, kind)| json!({"seq": seq, "ts": ts, "kind": kind}))
+                .collect::<Vec<_>>()),
+            "audit_error": tail.as_ref().err().map(|e| sanitize_line(e)),
+            "andromedad_check": check,
+        }));
+    }
+    let mut lines = vec![
+        RescueMsg::Header { direct: true, home },
+        RescueMsg::Volume { version, free },
+        RescueMsg::Generations { current, good },
+        RescueMsg::Stopped { active: stopped },
+        RescueMsg::SafeMode {
+            active: marker.is_some(),
+            service: held.flatten(),
+        },
+        RescueMsg::KernelDir { owner, mode },
+    ];
+    lines.push(match &failure {
+        Some(failure) => RescueMsg::StartupFailure {
+            step: failure["step"].as_u64(),
+            code: sanitize_line(failure["code"].as_str().unwrap_or("?")),
+            message: sanitize_line(failure["message"].as_str().unwrap_or("")),
+        },
+        None => RescueMsg::NoStartupFailure,
+    });
+    match tail {
+        Ok(records) => lines.extend(
+            records
+                .into_iter()
+                .map(|(seq, ts, kind)| RescueMsg::AuditRecord { seq, ts, kind }),
+        ),
+        Err(error) => lines.push(RescueMsg::AuditUnreadable {
+            error: sanitize_line(&error),
+        }),
+    }
+    for line in lines {
+        output.line(&Msg::Rescue(line))?;
+    }
+    if let Some(check) = check {
+        output.line(&Msg::Doctor(DoctorMsg::OfflineCheck {
+            exit_code: check["exit_code"].as_i64(),
+            output: check["output"].as_str().unwrap_or("").to_owned(),
+        }))?;
+    }
+    Ok(())
+}
+
+/// `rescue audit-verify` (F06 §3.5): the whole chain, read only; it is
+/// safe while andromedad writes, so online mode uses it too.
+pub(super) fn audit_verify(output: Output, paths: &Paths) -> Result<(), CliError> {
+    match verify_all(&paths.audit_dir()) {
+        Ok(report) => {
+            if output.json {
+                return Output::data(&json!({
+                    "intact": true, "first_seq": report.first_seq, "last_seq": report.last_seq,
+                    "last_hash": report.last_hash, "segments": report.segments,
+                    "bridges": report.bridges,
+                }));
+            }
+            output.line(&Msg::Rescue(RescueMsg::AuditIntact {
+                first: report.first_seq,
+                last: report.last_seq,
+                segments: report.segments,
+                bridges: report.bridges,
+            }))
+        }
+        Err(error) => Err(failed(
+            output,
+            exit::CHECK_FAILED,
+            RescueMsg::AuditBroken {
+                error: sanitize_line(&error.to_string()),
+            },
+        )),
+    }
+}
+
+/// `rescue clear-stop` and `rescue clear-safe-mode`: `rescue.invoked`
+/// first, then the files.
+pub(super) fn clear(
+    output: Output,
+    paths: &Paths,
+    target: Target,
+    without_audit: bool,
+) -> Result<(), CliError> {
+    let files: Vec<PathBuf> = match target {
+        Target::Stop => stopped_files(paths).into(),
+        Target::SafeMode => vec![paths.safe_mode_file()],
+    };
+    let (action, shown) = match target {
+        Target::Stop => ("clear-stop", RescueTarget::Stop),
+        Target::SafeMode => ("clear-safe-mode", RescueTarget::SafeMode),
+    };
+    if !files.iter().any(|path| path.exists()) {
+        return output.line(&Msg::Rescue(RescueMsg::NothingToClear { target: shown }));
+    }
+    let _held = audited(output, paths, action, without_audit)?;
+    for path in &files {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(failed(
+                    output,
+                    exit::RUNTIME,
+                    RescueMsg::FileFailed {
+                        path: sanitize_line(&path.display().to_string()),
+                        error: sanitize_line(&error.to_string()),
+                    },
+                ));
+            }
+        }
+    }
+    output.line(&Msg::Rescue(RescueMsg::Cleared { target: shown }))?;
+    output.line(&Msg::Rescue(RescueMsg::NextStep))
+}
+
+/// What holds the volume while a step runs: the offline audit log (the
+/// lock is its), or the lock alone (`--without-audit`).
+enum Held {
+    Audit { _audit: Box<OfflineAudit> },
+    Lock { _lock: File },
+}
+
+/// `rescue.invoked` (T10 §4.8 rules): appended and synced before the step.
+/// When it cannot be: refused, or with `--without-audit` written to
+/// `logs/rescue.log` and the step goes on under the lock alone.
+fn audited(
+    output: Output,
+    paths: &Paths,
+    action: &str,
+    without_audit: bool,
+) -> Result<Held, CliError> {
+    let lock_path = paths.kernel_lock();
+    if !lock_path.exists() {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::NoLockFile {
+                path: sanitize_line(&lock_path.display().to_string()),
+            },
+        ));
+    }
+    let now = Utc::now();
+    let data = json!({
+        "mode": "direct",
+        "action": action,
+        "args": {"without_audit": without_audit},
+        "uid": rustix::process::getuid().as_raw(),
+        "sudo_user": std::env::var("SUDO_USER").ok().map(|user| sanitize_line(&user)),
+    });
+    let mut event = AuditEvent::new(
+        "rescue.invoked",
+        Principal::Operator,
+        format!("rescue {action}"),
+    );
+    event.data = data.clone();
+    // Refuse a broken chain rather than quarantine it here: that is
+    // `audit-verify`'s business, and status must not change the log.
+    let settings = AuditSettings {
+        on_broken_chain: OnBrokenChain::Refuse,
+        ..AuditSettings::default()
+    };
+    let error = match OfflineAudit::open(paths, &settings, now) {
+        Ok(mut audit) => match audit.append(event, now) {
+            Ok(_) => {
+                return Ok(Held::Audit {
+                    _audit: Box::new(audit),
+                });
+            }
+            Err(error) => error,
+        },
+        Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {
+            return Err(hung(output, &source.to_string()));
+        }
+        Err(error) => error,
+    };
+    if !without_audit {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::AuditRefused {
+                error: sanitize_line(&error.to_string()),
+            },
+        ));
+    }
+    let lock = match take_lock(paths) {
+        Ok(Lock::Taken(file)) => file,
+        Ok(Lock::Held(pid)) => return Err(hung(output, &pid)),
+        Ok(Lock::Missing(path)) => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::NoLockFile {
+                    path: sanitize_line(&path.display().to_string()),
+                },
+            ));
+        }
+        Err(error) => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::LockUnreadable {
+                    path: sanitize_line(&lock_path.display().to_string()),
+                    error: sanitize_line(&error.to_string()),
+                },
+            ));
+        }
+    };
+    let log = paths.logs_dir().join("rescue.log");
+    let line = json!({"ts": now, "kind": "rescue.invoked", "principal": "operator",
+                      "data": data, "audit_error": error.to_string()});
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .open(&log)
+        .and_then(|mut file| {
+            file.write_all(format!("{line}\n").as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| {
+            failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::FileFailed {
+                    path: sanitize_line(&log.display().to_string()),
+                    error: sanitize_line(&e.to_string()),
+                },
+            )
+        })?;
+    output.note(&Msg::Rescue(RescueMsg::WithoutAudit {
+        log: sanitize_line(&log.display().to_string()),
+    }));
+    Ok(Held::Lock { _lock: lock })
+}

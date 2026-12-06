@@ -1,0 +1,346 @@
+#![cfg(unix)]
+//! `andromeda rescue` (T10 §4.8, T10-17 part 1) on a temporary state
+//! volume: the mode decision, `status`, `audit-verify`, `clear-stop` and
+//! `clear-safe-mode`, with `rescue.invoked` appended before every change
+//! (debug builds stand in for root with `ANDROMEDA_TEST_RESCUE_AS_ROOT`).
+
+use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use andromeda_core::{InstallLayout, Paths, PathsConfig, Principal};
+use andromeda_runtime::audit::{AuditEvent, AuditSettings, list_segments, verify_all};
+use andromeda_runtime::audit_offline::OfflineAudit;
+use serde_json::Value;
+
+struct Volume {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    paths: Paths,
+}
+
+/// A state volume that andromedad has run on: `kernel/.lock`, `logs/`,
+/// three audit records, generations 3 (current) and 2 (good).
+fn volume() -> Volume {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display().to_string();
+    let config = dir.path().join("andromedad.toml");
+    fs::write(
+        &config,
+        format!(
+            "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
+             lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n[listen]\n\
+             gateway = \"127.0.0.1:7780\"\n"
+        ),
+    )
+    .unwrap();
+    let cfg = PathsConfig {
+        home: Some(dir.path().join("home")),
+        runtime_dir: Some(dir.path().join("run")),
+        lib_dir: Some(dir.path().join("lib")),
+        workspace: Some(dir.path().join("workspace")),
+        ..PathsConfig::default()
+    };
+    let paths = Paths::resolve(&InstallLayout::LinuxFhs, &cfg).unwrap();
+    fs::create_dir_all(paths.audit_dir()).unwrap();
+    fs::create_dir_all(paths.logs_dir()).unwrap();
+    fs::create_dir_all(paths.generations_dir()).unwrap();
+    fs::set_permissions(paths.kernel_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(paths.kernel_lock(), "").unwrap();
+    fs::write(paths.generations_dir().join("current"), "3\n").unwrap();
+    fs::write(paths.generations_dir().join("good"), "2\n").unwrap();
+    let mut audit =
+        OfflineAudit::open(&paths, &AuditSettings::default(), chrono::Utc::now()).unwrap();
+    for n in 0..3 {
+        let mut event = AuditEvent::new("service.started", Principal::Kernel, format!("event {n}"));
+        event.data = serde_json::json!({"n": n});
+        audit.append(event, chrono::Utc::now()).unwrap();
+    }
+    drop(audit);
+    Volume { dir, config, paths }
+}
+
+impl Volume {
+    fn rescue(&self, args: &[&str], as_root: bool) -> Output {
+        rescue_on(
+            &self.dir.path().join("none.sock"),
+            &self.config,
+            args,
+            as_root,
+        )
+    }
+
+    fn records(&self) -> Vec<Value> {
+        list_segments(&self.paths.audit_dir())
+            .unwrap()
+            .iter()
+            .flat_map(|(_, path)| {
+                fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn stop(&self) {
+        fs::write(self.paths.stopped_file(), "{}").unwrap();
+        fs::write(resuming(&self.paths), "{}").unwrap();
+    }
+}
+
+fn resuming(paths: &Paths) -> PathBuf {
+    paths.kernel_dir().join("stopped.resuming")
+}
+
+fn rescue_on(socket: &Path, config: &Path, args: &[&str], as_root: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_andromeda"));
+    command
+        .arg("--socket")
+        .arg(socket)
+        .arg("rescue")
+        .args(args)
+        .env("ANDROMEDA_CONFIG", config)
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .env_remove("SUDO_USER")
+        .stdin(Stdio::null());
+    if as_root {
+        command.env("ANDROMEDA_TEST_RESCUE_AS_ROOT", "1");
+    } else {
+        command.env_remove("ANDROMEDA_TEST_RESCUE_AS_ROOT");
+    }
+    command.output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Direct mode reads the volume: generations, stop, safe mode, the
+/// kernel directory, the last audit records; `--json` too. Nothing on
+/// the volume changes.
+#[test]
+fn direct_mode_status_reads_the_volume() {
+    let v = volume();
+    v.stop();
+    fs::write(v.paths.safe_mode_file(), r#"{"v":1,"service":"lisa"}"#).unwrap();
+    let before = v.records().len();
+    let output = v.rescue(&["status"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    for line in [
+        "Andromeda rescue · direct mode",
+        "Current generation 3 · last known good 2",
+        "Emergency stop: yes",
+        "Safe mode: yes (holding lisa)",
+        "kernel/: owner uid",
+        "mode 0700",
+        "No startup failure recorded",
+        "service.started",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    let json = v.rescue(&["--json", "status"], true);
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["mode"], "direct");
+    assert_eq!(report["stopped"], true);
+    assert_eq!(report["generations"]["current"], 3);
+    assert_eq!(report["safe_mode"]["service"], "lisa");
+    assert_eq!(report["audit_tail"].as_array().unwrap().len(), 3);
+    assert_eq!(v.records().len(), before, "status changes nothing");
+    // Plain `andromeda rescue` is status, for now.
+    let plain = v.rescue(&[], true);
+    assert!(text(&plain.stdout).contains("direct mode"));
+}
+
+/// `clear-stop` appends `rescue.invoked` (mode, action, uid) and only then
+/// removes both stop files; the chain still verifies. Again: nothing to
+/// clear, and no record.
+#[test]
+fn clearing_the_stop_is_audited_first() {
+    let v = volume();
+    v.stop();
+    let output = v.rescue(&["clear-stop"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("Emergency stop cleared"));
+    assert!(text(&output.stdout).contains("Rescue does not start andromedad"));
+    assert!(!v.paths.stopped_file().exists());
+    assert!(!resuming(&v.paths).exists());
+    let records = v.records();
+    let last = records.last().unwrap();
+    assert_eq!(last["kind"], "rescue.invoked");
+    assert_eq!(last["principal"], "operator");
+    assert_eq!(last["data"]["mode"], "direct");
+    assert_eq!(last["data"]["action"], "clear-stop");
+    assert!(last["data"]["uid"].is_u64());
+    verify_all(&v.paths.audit_dir()).unwrap();
+
+    let again = v.rescue(&["clear-stop"], true);
+    assert_eq!(again.status.code(), Some(0));
+    assert!(text(&again.stdout).contains("There is no emergency stop to clear."));
+    assert_eq!(v.records().len(), records.len());
+}
+
+/// `clear-safe-mode` removes the marker, audited first.
+#[test]
+fn clearing_safe_mode_is_audited_first() {
+    let v = volume();
+    fs::write(v.paths.safe_mode_file(), r#"{"v":1,"service":"lisa"}"#).unwrap();
+    let output = v.rescue(&["clear-safe-mode"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!v.paths.safe_mode_file().exists());
+    let records = v.records();
+    assert_eq!(records.last().unwrap()["data"]["action"], "clear-safe-mode");
+}
+
+/// When `rescue.invoked` cannot be written the step is not taken;
+/// `--without-audit` takes it and writes the record to `logs/rescue.log`.
+#[test]
+fn no_audit_record_no_change_unless_forced() {
+    let v = volume();
+    v.stop();
+    let segments = list_segments(&v.paths.audit_dir()).unwrap();
+    let active = &segments.last().unwrap().1;
+    fs::set_permissions(active, fs::Permissions::from_mode(0o400)).unwrap();
+    if fs::OpenOptions::new().append(true).open(active).is_ok() {
+        eprintln!("skipped: this user can write a read-only file (root)");
+        return;
+    }
+    let output = v.rescue(&["clear-stop"], true);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("rescue.invoked could not be written"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(v.paths.stopped_file().exists(), "nothing changed");
+
+    let output = v.rescue(&["clear-stop", "--without-audit"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!v.paths.stopped_file().exists());
+    assert!(text(&output.stderr).contains("Not audited"));
+    let log = fs::read_to_string(v.paths.logs_dir().join("rescue.log")).unwrap();
+    let line: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(line["kind"], "rescue.invoked");
+    assert_eq!(line["data"]["action"], "clear-stop");
+    assert_eq!(line["data"]["args"]["without_audit"], true);
+}
+
+/// `audit-verify` reads the whole chain: intact (exit 0), or not (exit 8)
+/// after one record was edited; it changes nothing.
+#[test]
+fn audit_verify_reports_the_chain() {
+    let v = volume();
+    let output = v.rescue(&["audit-verify"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Audit chain intact: records 1–3"),
+        "{}",
+        text(&output.stdout)
+    );
+    let segments = list_segments(&v.paths.audit_dir()).unwrap();
+    let first = &segments[0].1;
+    let edited = fs::read_to_string(first)
+        .unwrap()
+        .replacen("event 0", "event X", 1);
+    fs::write(first, edited).unwrap();
+    let output = v.rescue(&["audit-verify"], true);
+    assert_eq!(output.status.code(), Some(8));
+    assert!(text(&output.stderr).contains("does not verify"));
+}
+
+/// andromedad holds the lock but does not answer: rescue names its pid and
+/// does nothing, with no way to force past it.
+#[test]
+fn a_held_lock_is_an_andromedad_that_does_not_answer() {
+    let v = volume();
+    v.stop();
+    fs::write(v.paths.kernel_lock(), "4242\n").unwrap();
+    let daemon = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(v.paths.kernel_lock())
+        .unwrap();
+    rustix::fs::flock(
+        &daemon,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    for args in [&["status"][..], &["clear-stop", "--without-audit"]] {
+        let output = v.rescue(args, true);
+        assert_eq!(output.status.code(), Some(3), "{args:?}");
+        assert!(
+            text(&output.stderr).contains("pid 4242"),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+    assert!(v.paths.stopped_file().exists());
+}
+
+/// No `kernel/.lock`: andromedad never ran here. A change is refused and
+/// the file is not created (as root it would keep andromedad out).
+#[test]
+fn a_missing_lock_file_is_never_created() {
+    let v = volume();
+    v.stop();
+    fs::remove_file(v.paths.kernel_lock()).unwrap();
+    let output = v.rescue(&["clear-stop", "--without-audit"], true);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("does not exist"));
+    assert!(!v.paths.kernel_lock().exists());
+    assert!(v.paths.stopped_file().exists());
+}
+
+/// Without root, only `rescue status` through andromedad: nothing else,
+/// and nothing at all when andromedad does not answer (exit 4).
+#[test]
+fn without_root_only_status_through_andromedad() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let v = volume();
+    v.stop();
+    for args in [&["status"][..], &["clear-stop"]] {
+        let output = v.rescue(args, false);
+        assert_eq!(output.status.code(), Some(4), "{args:?}");
+        assert!(text(&output.stderr).contains("sudo"));
+    }
+    assert!(v.paths.stopped_file().exists());
+
+    let socket = v.dir.path().join("andromedad.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let body = r#"{"status":"degraded","stopped":{"active":true},"safe_mode":{"active":false},"generation":null,"audit":{"tail_seq":41}}"#;
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let output = rescue_on(&socket, &v.config, &["status"], false);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("online mode"), "{stdout}");
+    assert!(
+        stdout.contains("andromedad degraded · generation unknown · emergency stop yes · safe mode no · audit tail #41"),
+        "{stdout}"
+    );
+    let output = rescue_on(&socket, &v.config, &["clear-stop"], false);
+    assert_eq!(output.status.code(), Some(4), "still root only");
+}

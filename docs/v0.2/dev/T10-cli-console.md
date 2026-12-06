@@ -892,6 +892,43 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - 直接模式不负责拉起 `andromedad`。退出时按环境打印下一步：容器里是“重启容器，或让 `andromeda-init` 重新拉起”，
   VM 里是 `systemctl start andromedad`。
 
+**现状（T10-17 第一部分，[`cmd/rescue/`](../../../crates/andromeda-cli/src/cmd/rescue/mod.rs)，依赖 T03-15 的 `audit_offline`）**：
+- **已有的步骤**：`rescue status [--json]`、`rescue audit-verify`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
+  `rollback`、`reset-routes`、`fix-perms`、`restore-backup`、`factory-reset` 与交互菜单随后续部分。
+- **模式判定**按上面的顺序：
+  - 不是 root 时只有经 socket 的 `status`；守护进程不应答时也拒绝（退出 4）。
+  - `GET /v2/health` 2 秒内有应答 → 在线模式：`status` 显示健康状态的一行，`clear-stop` 即 `andromeda resume`，`clear-safe-mode` 即重启 `lisa`。
+  - 没有应答 → 非阻塞地取 `kernel/.lock`：
+    - 被占 → 打印锁文件里的 pid，退出 3，没有强行继续的开关；
+    - 锁文件不存在 → 仍是直接模式，但改动状态的步骤拒绝，**不创建**它（以 root 创建的锁文件 `andromedad` 打不开，起不来）。
+- **状态卷的位置**取部署配置（`ANDROMEDA_CONFIG`，否则安装布局的 `andromedad.toml`）的 `[paths]`，没有文件时用布局缺省值；配置里只读这一节。
+- **`status`（直接模式，只读）**：
+  - `VERSION` 与剩余空间；
+  - `generations/{current,good}`；
+  - 紧急停止（`stopped` 或 `stopped.resuming` 任一存在）；
+  - 安全模式标记与它扣住的服务；
+  - `kernel/` 的属主与权限；
+  - `logs/startup-failure.json`；
+  - 最近 20 条审计记录（最新的两个分段）；
+  - 以 root 运行时另有 `andromedad --check`（与 `doctor` 的离线分支共用）。
+- **`audit-verify`**：两种模式都直接读 `kernel/audit/`（T03 `verify_all`，只读，守护进程在写时也安全）；完整 → 退出 0，不完整 → 退出 8。
+- **`rescue.invoked`**：
+  - 改动前经 `OfflineAudit` 追加并同步，`data` 为 `{"mode":"direct","action":…,"args":{"without_audit":…},"uid":…,"sudo_user":…}`，打开审计时对断链一律拒绝、不隔离。
+  - 写不进去时那一步不做（退出 1）。
+  - `--without-audit` 照样做：在锁下进行，并把同样的记录（附上写不进去的原因）追加到 `logs/rescue.log`。
+  - 没有可清除的时候什么都不写。
+- **测试**：[`tests/rescue.rs`](../../../crates/andromeda-cli/tests/rescue.rs)，在临时状态卷上，debug 构建以 `ANDROMEDA_TEST_RESCUE_AS_ROOT=1` 代替 root。覆盖：
+  - 直接模式的 `status` 与 `--json`；
+  - 清除前先审计，链仍通过校验，重跑时什么都不写；
+  - 审计写不进去时拒绝，`--without-audit` 写 `rescue.log`；
+  - `audit-verify` 的完整与被改；
+  - 锁被占（报出 pid）；
+  - 锁文件缺失时不创建；
+  - 非 root 只能经守护进程看 `status`。
+- **已知缺口（随后续部分）**：
+  - 以 root 写入时新建的文件（审计在打开时可能新建分段、`logs/rescue.log`）属主是 root；`fix-perms` 能纠正，更稳的做法是写入时降为内核账户，留待与 T03 一起定。
+  - 直接模式的审计设置除 `on_broken_chain` 外用缺省值（分段大小、时长），不读部署配置的 `[audit]`。
+
 ### 4.9 消息目录
 
 - 人读文本全部来自 `messages::Msg` 枚举。`zh.rs` 与 `en.rs` 各有一个对 `Msg` 的穷尽 `match`，缺一条就编译不过。

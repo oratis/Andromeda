@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget,
+    Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -272,6 +275,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Ops(message) => ops(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+        Msg::Rescue(message) => rescue(message),
     }
 }
 
@@ -988,5 +992,130 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
+fn rescue(message: &RescueMsg) -> String {
+    let or_unknown =
+        |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    let yes_no = |value: Option<bool>| match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    match message {
+        RescueMsg::NeedsRoot => "rescue needs root for everything but `andromeda rescue status` \
+                                 (read through andromedad): run it with sudo"
+            .to_owned(),
+        RescueMsg::Hung { pid } => format!(
+            "andromedad holds the state volume (pid {pid}) but does not answer. Stop it first \
+             (restart the container, or `systemctl stop andromedad`), then run rescue again; \
+             rescue never works past a running andromedad."
+        ),
+        RescueMsg::LockUnreadable { path, error } => format!("cannot take {path}: {error}"),
+        RescueMsg::Config { path, error } => {
+            format!("cannot tell where the state volume is from {path}: {error}")
+        }
+        RescueMsg::Header { direct: true, home } => format!(
+            "Andromeda rescue · direct mode (andromedad is not running; the state volume is \
+             locked) · {home}"
+        ),
+        RescueMsg::Header {
+            direct: false,
+            home,
+        } => {
+            format!("Andromeda rescue · online mode (andromedad answers on {home})")
+        }
+        RescueMsg::Volume { version, free } => format!(
+            "State volume schema {} · {} free",
+            version.as_deref().unwrap_or("unknown"),
+            free.map_or_else(|| "unknown".to_owned(), super::bytes)
+        ),
+        RescueMsg::Generations { current, good } => format!(
+            "Current generation {} · last known good {}",
+            or_unknown(*current),
+            good.map_or_else(|| "none".to_owned(), |g| g.to_string())
+        ),
+        RescueMsg::Stopped { active } => {
+            format!("Emergency stop: {}", if *active { "yes" } else { "no" })
+        }
+        RescueMsg::SafeMode {
+            active: true,
+            service: Some(service),
+        } => {
+            format!("Safe mode: yes (holding {service})")
+        }
+        RescueMsg::SafeMode { active, .. } => {
+            format!("Safe mode: {}", if *active { "yes" } else { "no" })
+        }
+        RescueMsg::KernelDir { owner, mode } => format!(
+            "kernel/: owner uid {}, mode {}",
+            owner.map_or_else(|| "unknown".to_owned(), |o| o.to_string()),
+            mode.map_or_else(|| "unknown".to_owned(), |m| format!("{m:04o}"))
+        ),
+        RescueMsg::StartupFailure {
+            step,
+            code,
+            message,
+        } => format!(
+            "Last startup failure: step {} {code}: {message}",
+            or_unknown(*step)
+        ),
+        RescueMsg::NoStartupFailure => "No startup failure recorded".to_owned(),
+        RescueMsg::AuditRecord { seq, ts, kind } => format!("  audit #{seq} {ts} {kind}"),
+        RescueMsg::AuditUnreadable { error } => format!("The audit log cannot be read: {error}"),
+        RescueMsg::AuditIntact {
+            first,
+            last,
+            segments,
+            bridges,
+        } => format!(
+            "Audit chain intact: records {first}–{last} in {segments} segments, \
+             {bridges} quarantine bridges"
+        ),
+        RescueMsg::AuditBroken { error } => {
+            format!("The audit chain does not verify: {error}. Nothing was changed.")
+        }
+        RescueMsg::NothingToClear {
+            target: RescueTarget::Stop,
+        } => "There is no emergency stop to clear.".to_owned(),
+        RescueMsg::NothingToClear {
+            target: RescueTarget::SafeMode,
+        } => "There is no safe-mode marker to clear.".to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::Stop,
+        } => "Emergency stop cleared (kernel/stopped and kernel/stopped.resuming removed)."
+            .to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::SafeMode,
+        } => "Safe mode cleared (the marker is removed).".to_owned(),
+        RescueMsg::FileFailed { path, error } => format!("cannot change {path}: {error}"),
+        RescueMsg::NoLockFile { path } => format!(
+            "{path} does not exist: andromedad has never started on this state volume. Rescue \
+             does not create it (a root-owned lock would keep andromedad from starting)."
+        ),
+        RescueMsg::AuditRefused { error } => format!(
+            "rescue.invoked could not be written to the audit log ({error}), so nothing was \
+             changed. --without-audit goes on anyway and writes the record to logs/rescue.log."
+        ),
+        RescueMsg::WithoutAudit { log } => format!("Not audited: the record went to {log}."),
+        RescueMsg::NextStep => "Rescue does not start andromedad: restart the container (or let \
+                                andromeda-init start it again); on a VM, `systemctl start \
+                                andromedad`."
+            .to_owned(),
+        RescueMsg::Online {
+            status,
+            generation,
+            stopped,
+            safe_mode,
+            tail_seq,
+        } => format!(
+            "andromedad {status} · generation {} · emergency stop {} · safe mode {} · audit tail {}",
+            or_unknown(*generation),
+            yes_no(*stopped),
+            yes_no(*safe_mode),
+            tail_seq.map_or_else(|| "unknown".to_owned(), |seq| format!("#{seq}"))
+        ),
     }
 }

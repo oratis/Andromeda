@@ -266,3 +266,38 @@
 [Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
+[Rescue::NeedsRoot] rescue needs root for everything but `andromeda rescue status` (read through andromedad): run it with sudo
+[Rescue::Hung] andromedad holds the state volume (pid 4242) but does not answer. Stop it first (restart the container, or `systemctl stop andromedad`), then run rescue again; rescue never works past a running andromedad.
+[Rescue::LockUnreadable] cannot take /srv/andromeda/kernel/.lock: Permission denied (os error 13)
+[Rescue::Config] cannot tell where the state volume is from /srv/andromedad.toml: unknown field `hom`
+[Rescue::Header] Andromeda rescue · direct mode (andromedad is not running; the state volume is locked) · /srv/andromeda
+[Rescue::Header] Andromeda rescue · online mode (andromedad answers on /tmp/t/andromedad.sock)
+[Rescue::Volume] State volume schema 2 · 41.2 GiB free
+[Rescue::Volume] State volume schema unknown · unknown free
+[Rescue::Generations] Current generation 17 · last known good 15
+[Rescue::Generations] Current generation unknown · last known good none
+[Rescue::Stopped] Emergency stop: yes
+[Rescue::Stopped] Emergency stop: no
+[Rescue::SafeMode] Safe mode: yes (holding lisa)
+[Rescue::SafeMode] Safe mode: yes
+[Rescue::SafeMode] Safe mode: no
+[Rescue::KernelDir] kernel/: owner uid 999, mode 0700
+[Rescue::KernelDir] kernel/: owner uid unknown, mode unknown
+[Rescue::StartupFailure] Last startup failure: step 10 gateway_bind: cannot listen on 127.0.0.1:7780: address in use
+[Rescue::StartupFailure] Last startup failure: step unknown ?: 
+[Rescue::NoStartupFailure] No startup failure recorded
+[Rescue::AuditRecord]   audit #48231 2026-12-06T12:00:00Z daemon.stopping
+[Rescue::AuditUnreadable] The audit log cannot be read: No such file or directory (os error 2)
+[Rescue::AuditIntact] Audit chain intact: records 1–48231 in 3 segments, 0 quarantine bridges
+[Rescue::AuditBroken] The audit chain does not verify: hash mismatch at seq 812. Nothing was changed.
+[Rescue::NothingToClear] There is no emergency stop to clear.
+[Rescue::NothingToClear] There is no safe-mode marker to clear.
+[Rescue::Cleared] Emergency stop cleared (kernel/stopped and kernel/stopped.resuming removed).
+[Rescue::Cleared] Safe mode cleared (the marker is removed).
+[Rescue::FileFailed] cannot change /srv/andromeda/kernel/stopped: Read-only file system (os error 30)
+[Rescue::NoLockFile] /srv/andromeda/kernel/.lock does not exist: andromedad has never started on this state volume. Rescue does not create it (a root-owned lock would keep andromedad from starting).
+[Rescue::AuditRefused] rescue.invoked could not be written to the audit log (the audit chain is broken at seq 812), so nothing was changed. --without-audit goes on anyway and writes the record to logs/rescue.log.
+[Rescue::WithoutAudit] Not audited: the record went to /srv/andromeda/logs/rescue.log.
+[Rescue::NextStep] Rescue does not start andromedad: restart the container (or let andromeda-init start it again); on a VM, `systemctl start andromedad`.
+[Rescue::Online] andromedad degraded · generation 17 · emergency stop no · safe mode yes · audit tail #48231
+[Rescue::Online] andromedad stopped · generation unknown · emergency stop unknown · safe mode unknown · audit tail unknown

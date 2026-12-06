@@ -276,6 +276,106 @@ pub(crate) enum Msg {
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
+    /// `andromeda rescue` (T10 §4.8).
+    Rescue(RescueMsg),
+}
+
+/// What `rescue clear-*` clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RescueTarget {
+    Stop,
+    SafeMode,
+}
+
+/// The lines of `andromeda rescue`. Text from the volume or the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescueMsg {
+    NeedsRoot,
+    Hung {
+        pid: String,
+    },
+    LockUnreadable {
+        path: String,
+        error: String,
+    },
+    Config {
+        path: String,
+        error: String,
+    },
+    Header {
+        direct: bool,
+        home: String,
+    },
+    Volume {
+        version: Option<String>,
+        free: Option<u64>,
+    },
+    Generations {
+        current: Option<u64>,
+        good: Option<u64>,
+    },
+    Stopped {
+        active: bool,
+    },
+    SafeMode {
+        active: bool,
+        service: Option<String>,
+    },
+    KernelDir {
+        owner: Option<u32>,
+        mode: Option<u32>,
+    },
+    StartupFailure {
+        step: Option<u64>,
+        code: String,
+        message: String,
+    },
+    NoStartupFailure,
+    AuditRecord {
+        seq: u64,
+        ts: String,
+        kind: String,
+    },
+    AuditUnreadable {
+        error: String,
+    },
+    AuditIntact {
+        first: u64,
+        last: u64,
+        segments: usize,
+        bridges: usize,
+    },
+    AuditBroken {
+        error: String,
+    },
+    NothingToClear {
+        target: RescueTarget,
+    },
+    Cleared {
+        target: RescueTarget,
+    },
+    FileFailed {
+        path: String,
+        error: String,
+    },
+    NoLockFile {
+        path: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    WithoutAudit {
+        log: String,
+    },
+    NextStep,
+    Online {
+        status: String,
+        generation: Option<u64>,
+        stopped: Option<bool>,
+        safe_mode: Option<bool>,
+        tail_seq: Option<u64>,
+    },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -820,6 +920,7 @@ mod tests {
             },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
+            Msg::Rescue(_) => "Rescue",
         }
     }
 
@@ -955,7 +1056,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 82] = [
+    const VARIANTS: [&str; 83] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1038,6 +1139,7 @@ mod tests {
         "Ops::BadService",
         "Exec",
         "Doctor",
+        "Rescue",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -1274,6 +1376,7 @@ mod tests {
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
         samples
     }
 
@@ -1752,6 +1855,175 @@ mod tests {
         ]
     }
 
+    /// The rescue variant's name, for the coverage test.
+    fn rescue_variant(message: &RescueMsg) -> &'static str {
+        match message {
+            RescueMsg::NeedsRoot => "NeedsRoot",
+            RescueMsg::Hung { .. } => "Hung",
+            RescueMsg::LockUnreadable { .. } => "LockUnreadable",
+            RescueMsg::Config { .. } => "Config",
+            RescueMsg::Header { .. } => "Header",
+            RescueMsg::Volume { .. } => "Volume",
+            RescueMsg::Generations { .. } => "Generations",
+            RescueMsg::Stopped { .. } => "Stopped",
+            RescueMsg::SafeMode { .. } => "SafeMode",
+            RescueMsg::KernelDir { .. } => "KernelDir",
+            RescueMsg::StartupFailure { .. } => "StartupFailure",
+            RescueMsg::NoStartupFailure => "NoStartupFailure",
+            RescueMsg::AuditRecord { .. } => "AuditRecord",
+            RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
+            RescueMsg::AuditIntact { .. } => "AuditIntact",
+            RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::NothingToClear { .. } => "NothingToClear",
+            RescueMsg::Cleared { .. } => "Cleared",
+            RescueMsg::FileFailed { .. } => "FileFailed",
+            RescueMsg::NoLockFile { .. } => "NoLockFile",
+            RescueMsg::AuditRefused { .. } => "AuditRefused",
+            RescueMsg::WithoutAudit { .. } => "WithoutAudit",
+            RescueMsg::NextStep => "NextStep",
+            RescueMsg::Online { .. } => "Online",
+        }
+    }
+
+    const RESCUE_VARIANTS: usize = 24;
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn rescue_samples() -> Vec<RescueMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            RescueMsg::NeedsRoot,
+            RescueMsg::Hung { pid: text("4242") },
+            RescueMsg::LockUnreadable {
+                path: text("/srv/andromeda/kernel/.lock"),
+                error: text("Permission denied (os error 13)"),
+            },
+            RescueMsg::Config {
+                path: text("/srv/andromedad.toml"),
+                error: text("unknown field `hom`"),
+            },
+            RescueMsg::Header {
+                direct: true,
+                home: text("/srv/andromeda"),
+            },
+            RescueMsg::Header {
+                direct: false,
+                home: text("/tmp/t/andromedad.sock"),
+            },
+            RescueMsg::Volume {
+                version: Some(text("2")),
+                free: Some(44_236_340_838),
+            },
+            RescueMsg::Volume {
+                version: None,
+                free: None,
+            },
+            RescueMsg::Generations {
+                current: Some(17),
+                good: Some(15),
+            },
+            RescueMsg::Generations {
+                current: None,
+                good: None,
+            },
+            RescueMsg::Stopped { active: true },
+            RescueMsg::Stopped { active: false },
+            RescueMsg::SafeMode {
+                active: true,
+                service: Some(text("lisa")),
+            },
+            RescueMsg::SafeMode {
+                active: true,
+                service: None,
+            },
+            RescueMsg::SafeMode {
+                active: false,
+                service: None,
+            },
+            RescueMsg::KernelDir {
+                owner: Some(999),
+                mode: Some(0o700),
+            },
+            RescueMsg::KernelDir {
+                owner: None,
+                mode: None,
+            },
+            RescueMsg::StartupFailure {
+                step: Some(10),
+                code: text("gateway_bind"),
+                message: text("cannot listen on 127.0.0.1:7780: address in use"),
+            },
+            RescueMsg::StartupFailure {
+                step: None,
+                code: text("?"),
+                message: String::new(),
+            },
+            RescueMsg::NoStartupFailure,
+            RescueMsg::AuditRecord {
+                seq: 48231,
+                ts: text("2026-12-06T12:00:00Z"),
+                kind: text("daemon.stopping"),
+            },
+            RescueMsg::AuditUnreadable {
+                error: text("No such file or directory (os error 2)"),
+            },
+            RescueMsg::AuditIntact {
+                first: 1,
+                last: 48231,
+                segments: 3,
+                bridges: 0,
+            },
+            RescueMsg::AuditBroken {
+                error: text("hash mismatch at seq 812"),
+            },
+            RescueMsg::NothingToClear {
+                target: RescueTarget::Stop,
+            },
+            RescueMsg::NothingToClear {
+                target: RescueTarget::SafeMode,
+            },
+            RescueMsg::Cleared {
+                target: RescueTarget::Stop,
+            },
+            RescueMsg::Cleared {
+                target: RescueTarget::SafeMode,
+            },
+            RescueMsg::FileFailed {
+                path: text("/srv/andromeda/kernel/stopped"),
+                error: text("Read-only file system (os error 30)"),
+            },
+            RescueMsg::NoLockFile {
+                path: text("/srv/andromeda/kernel/.lock"),
+            },
+            RescueMsg::AuditRefused {
+                error: text("the audit chain is broken at seq 812"),
+            },
+            RescueMsg::WithoutAudit {
+                log: text("/srv/andromeda/logs/rescue.log"),
+            },
+            RescueMsg::NextStep,
+            RescueMsg::Online {
+                status: text("degraded"),
+                generation: Some(17),
+                stopped: Some(false),
+                safe_mode: Some(true),
+                tail_seq: Some(48231),
+            },
+            RescueMsg::Online {
+                status: text("stopped"),
+                generation: None,
+                stopped: None,
+                safe_mode: None,
+                tail_seq: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_rescue_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
+        assert_eq!(sampled.len(), RESCUE_VARIANTS, "{sampled:?}");
+    }
+
     #[test]
     fn every_doctor_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = doctor_samples().iter().map(doctor_variant).collect();
@@ -1766,6 +2038,7 @@ mod tests {
                 Msg::Keys(KeysMsg::ProbeFailed { kind, .. }) => format!("Keys::ProbeFailed {kind}"),
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
+                Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -2004,9 +2277,8 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 4] = [
+    const PLANNED: [(&str, &str); 3] = [
         ("approvals", "T10-12"),
-        ("rescue", "T10-17"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];
