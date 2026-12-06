@@ -604,7 +604,7 @@ impl ApprovalBroker {
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
   评审 #238 记下留给第二部分的：`cancel` 带主体、broker 自己读停止标志、按会话隔离可见性的测试随 #287 完成；两种取消原因、停机期间关闭的会话的补取消、`taint_kinds` 与内核渲染的摘要、`confirms_session_grants` 随第二部分 b 完成；文件同步移出异步运行时仍待做。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
-- **现状（第二部分 a）**：四个端点挂上了（[`approvals_api.rs`](../../../crates/andromeda-daemon/src/approvals_api.rs)），F04 §6.2.2 的来源检查在 [`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。
+- **现状（第二部分 a）**：四个端点挂上了（[`approvals_api.rs`](../../../crates/andromeda-daemon/src/approvals_api.rs)），F04 §6.2.2 的来源检查：判断函数在 [`andromeda_executor::origin`](../../../crates/andromeda-executor/src/origin.rs)（#305），[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs) 只 re-export 它，再加上 `agent_surface`（只有一份，#287 NOTE）。
   - **可见范围**按 F04 §5.4：operator、host 全部；harness 只看自己创建的会话里的事项（`SessionService::harness_owns`；会话服务未启动时什么也看不到），去掉 `decided_by.uid` 与 `listener`；
     viewer 只有 ID、种类、状态、风险、污点、`action_kinds`、会话 ID 前 8 位、修订号与时间；tool 403。看不到的事项按不存在处理（404）；harness 用别人的 `session` 过滤列表是 403。
     列表去掉 `subject`、`details`、`challenge`、`note`，operator 的列表也不带 `decided_by.uid`，另加 `action_kinds`。
@@ -627,8 +627,8 @@ impl ApprovalBroker {
   测试：`tests/approvals.rs` 的 `an_item_carries_the_kernels_account`、`stale_items_are_cancelled_with_their_cause`；`andromeda-runtime` 的 `an_asked_call_carries_the_kernels_account`、
   `closing_a_session_ends_its_approvals`；`tests/boot.rs` 的 `approvals_are_caught_up_by_maintenance_and_at_start`。
   测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
-  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)（假的 `/proc`：每一条检查与每一种查不清即拒绝）、
-  [`tests/origin_live.rs`](../../../crates/andromeda-daemon/tests/origin_live.rs)（仅 Linux，对活进程跑 `andromedad` 调用的 `agent_surface`：带 `no_new_privs` 启动的进程经 `setsid -f` 脱离会话、被重新挂接的孙进程被拒，不带它启动的进程放行；#287 复审）、
+  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)（`agent_surface` 本身；仅 Linux 的一组对活进程跑它：带 `no_new_privs` 启动的进程经 `setsid -f` 脱离会话、被重新挂接的孙进程被拒，不带它启动的进程放行；#287 复审。
+  每一条检查与每一种查不清即拒绝在 executor 的 `tests/origin.rs`，对助手真实派生的在 `tests/spawner_linux.rs`，#305）、
   `tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。
 
 ### 4.9 紧急停止
