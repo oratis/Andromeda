@@ -290,9 +290,13 @@ andromeda keys test [<PROVIDER>]
   每个服务商发一次 `POST /v2/models/probe`，带上路由用的模型（`GET /v2/models/routes` 里该服务商 `chat` 的路由，没有则取第一条；路由不可用时不带）。
   每个服务商在 stdout 输出一行：通过为 `anthropic ✔ passed (HTTP 200, 201 ms) · <model> is in the model list`，失败沿用 `keys add` 的失败说明。
   key 可用但路由用的模型不在服务商列表里（`model_listed: false`）也算未通过：T08 的 `model.route` 验证同样会失败。全部测完后，有未通过的在 stderr 说明 `1 of 2 providers did not pass.`，退出码 8。
-  没有已存 key 的服务商、`andromedad` 不知道该服务商（探测回 422 `provider_unknown`）、探测端点尚未接入（404）时退出码 7，不发探测。`--json` 输出 `{"results":[探测应答体…]}`，退出码同上。
+  没有已存 key 的服务商、探测端点尚未接入（404）时退出码 7，不发探测；给定的服务商 `andromedad` 不知道（探测回 422 `provider_unknown`）时也是退出码 7。
+  不给服务商时逐个测完：未启用的服务商（探测结果 `error.kind` 为 `disabled`）输出 `local – not enabled; its key was not tested`，不算未通过、也不计入总数；
+  某个服务商的探测被 `andromedad` 拒绝（422、400、5xx）时输出一行点名该服务商的说明，计为未通过，接着测后面的服务商；拒绝调用者本身（401/403）或连不上 `andromedad` 时立即结束。
+  `--json` 输出 `{"results":[探测应答体…]}`，被拒的那一项为 `{"provider", "ok": false, "error": {"code", "message"}}`，退出码同上。
 - 测试（`tests/keys.rs`，真实二进制 + UNIX socket 上的模拟 `andromedad`）：参数里的 key 拒绝且不出现在任何输出（F01-A4）；在伪终端里输入的 key 不回显、之后回显恢复；名称先校验再进路径；替换与删除的确认；`--from-file` 的权限；探测失败退出码 8；
-  `keys test` 的服务商选择、按路由带模型、模型不在列表、退出码 7 的三种情形、`--json`，以及形如 key 的参数（本身也是合法的服务商 ID）不被探测、不被显示。
+  `keys test` 的服务商选择、按路由带模型、模型不在列表、退出码 7 的三种情形、`--json`，以及形如 key 的参数（本身也是合法的服务商 ID）不被探测、不被显示；
+  测全部服务商时未启用的只提示、被拒的探测不打断后面的服务商且 `--json` 保留全部结果，点名的未启用服务商仍退出码 8，403 立即结束。
 
 ```console
 $ andromeda keys add anthropic

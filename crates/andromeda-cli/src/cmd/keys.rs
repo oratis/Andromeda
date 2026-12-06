@@ -902,40 +902,52 @@ fn to_test(
     Ok(providers)
 }
 
-/// One probe for `keys test`: its result, or the refusal for a provider
-/// andromedad does not know (exit 7, listing the registered ones) or a
-/// probe it does not serve yet (exit 7).
+/// One probe for `keys test`.
 fn test_probe(
-    context: &Context,
     client: &Client,
     provider: &ProviderId,
     model: Option<&str>,
-) -> Result<Value, CliError> {
-    let output = context.output;
+) -> Result<Value, ClientError> {
     let mut body = json!({"provider": provider});
     if let Some(model) = model {
         body["model"] = json!(model);
     }
-    match client.send(Method::Post, "/v2/models/probe", Some(&body)) {
-        Ok(result) => Ok(result),
-        Err(error) if error.code() == Some("provider_unknown") => {
-            let registered = providers(context, client)?
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|entry| entry["id"].as_str())
-                .map(sanitize_line)
-                .collect();
-            Err(failed(
+    client.send(Method::Post, "/v2/models/probe", Some(&body))
+}
+
+/// A probe andromedad refused, testing one provider: a provider it does
+/// not know (exit 7, listing the registered ones), a probe it does not
+/// serve yet (exit 7), anything else as usual.
+fn single_refused(context: &Context, client: &Client, error: &ClientError) -> CliError {
+    let output = context.output;
+    match error {
+        error if error.code() == Some("provider_unknown") => {
+            let registered = match providers(context, client) {
+                Ok(list) => list
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|entry| entry["id"].as_str())
+                    .map(sanitize_line)
+                    .collect(),
+                Err(error) => return error,
+            };
+            failed(
                 output,
                 exit::NOT_FOUND,
                 &KeysMsg::ProviderNotRegistered { registered },
-            ))
+            )
         }
-        Err(error) if unserved(&error) => {
-            Err(failed(output, exit::NOT_FOUND, &KeysMsg::TestUnavailable))
-        }
-        Err(error) => Err(CliError::from_client(&error, client, output)),
+        error if unserved(error) => failed(output, exit::NOT_FOUND, &KeysMsg::TestUnavailable),
+        error => CliError::from_client(error, client, output),
     }
+}
+
+/// Whether andromedad answered a probe with a refusal of that probe
+/// (`provider_unknown`, a bad request, its own failure), not of the caller.
+fn refused_one(error: &ClientError) -> bool {
+    error
+        .status()
+        .is_some_and(|status| status != 401 && status != 403)
 }
 
 /// `andromeda keys test [<PROVIDER>]` (F01 §3.5): one line per provider on
@@ -949,11 +961,47 @@ fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
         Err(error) if unserved(&error) => Vec::new(),
         Err(error) => return Err(CliError::from_client(&error, &client, output)),
     };
+    // Testing every provider with a key: one that is not enabled is noted,
+    // not failed, and andromedad refusing one provider's probe does not end
+    // the run or lose the results before it. A refusal of the caller (401,
+    // 403) or no answer at all still ends it: the next probe would fare no
+    // better.
+    let every = args.provider.is_none();
     let mut results = Vec::new();
     let mut failures = 0;
+    let mut tested = 0;
     for provider in &providers {
         let model = routed_model(&routes, provider);
-        let result = test_probe(context, &client, provider, model.as_deref())?;
+        let result = match test_probe(&client, provider, model.as_deref()) {
+            Ok(result) => result,
+            Err(error) if !every || unserved(&error) || !refused_one(&error) => {
+                return Err(single_refused(context, &client, &error));
+            }
+            Err(error) => {
+                let detail = CliError::from_client(&error, &client, output).message;
+                tested += 1;
+                failures += 1;
+                if !output.json {
+                    output.line(&Msg::Keys(KeysMsg::ProbeRefused {
+                        provider: provider.to_string(),
+                        detail: sanitize_line(&detail),
+                    }))?;
+                }
+                results.push(json!({"provider": provider, "ok": false,
+                    "error": {"code": error.code(), "message": detail}}));
+                continue;
+            }
+        };
+        if every && result["ok"] != true && result["error"]["kind"] == "disabled" {
+            if !output.json {
+                output.line(&Msg::Keys(KeysMsg::NotEnabled {
+                    provider: provider.to_string(),
+                }))?;
+            }
+            results.push(result);
+            continue;
+        }
+        tested += 1;
         let works = result["ok"] == true;
         let message = if works {
             let model = result["model"]
@@ -987,7 +1035,7 @@ fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
             exit::CHECK_FAILED,
             &KeysMsg::TestFailed {
                 failed: failures,
-                total: providers.len(),
+                total: tested,
             },
         ));
     }

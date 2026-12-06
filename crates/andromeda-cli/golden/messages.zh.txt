@@ -111,6 +111,8 @@
 [Keys::NothingToTest] 没有已录入 key 的服务商。先运行 `andromeda keys add <服务商>`。
 [Keys::TestUnavailable] andromedad 还不能探测服务商，没有测试任何 key。
 [Keys::TestFailed] 2 个服务商中有 1 个未通过。
+[Keys::ProbeRefused] openrouter ✘ andromedad 拒绝了探测：andromedad failed: internal_error
+[Keys::NotEnabled] local – 未启用，没有测试它的 key
 [Keys::Header] 名称	服务商	录入时间	最近探测
 [Keys::CellPassed] 通过
 [Keys::CellFailed] 失败：HTTP 401

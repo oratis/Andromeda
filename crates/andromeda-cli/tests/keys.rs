@@ -29,6 +29,8 @@ struct Daemon {
     probe_by: Vec<(&'static str, Value)>,
     /// Providers andromedad does not know: 422 `provider_unknown`.
     unknown: Vec<&'static str>,
+    /// Probes andromedad refuses otherwise: provider, status, error code.
+    refused_by: Vec<(&'static str, u16, &'static str)>,
     /// `None`: andromedad does not serve the routes (404).
     routes: Option<Value>,
     /// The secret store's backend (`file` unless set).
@@ -193,6 +195,12 @@ async fn probe(
         return v2(
             StatusCode::UNPROCESSABLE_ENTITY,
             &json!({"error": "provider_unknown", "message": "no such provider"}),
+        );
+    }
+    if let Some((_, status, code)) = daemon.refused_by.iter().find(|(id, ..)| *id == provider) {
+        return v2(
+            StatusCode::from_u16(*status).unwrap(),
+            &json!({"error": code, "message": "refused"}),
         );
     }
     let mine = daemon
@@ -1346,4 +1354,133 @@ fn test_json_keeps_the_results_and_refuses_key_shaped_arguments() {
     assert_eq!(output.status.code(), Some(2));
     assert_never_shown(&output, KEY);
     assert_eq!(old.requests(), ["GET /v2/models/providers"]);
+}
+
+fn disabled(provider: &str) -> Value {
+    json!({"provider": provider, "ok": false, "http_status": null, "latency_ms": null,
+        "checked_at": "2026-12-03T15:02:12Z", "model": null, "model_listed": null,
+        "error": {"kind": "disabled", "message": "the provider is not enabled"}})
+}
+
+/// Four providers with keys: anthropic passes, local is not enabled,
+/// mistral's probe is refused (andromedad no longer knows it), openrouter
+/// passes.
+fn four_providers() -> Daemon {
+    Daemon {
+        secrets: vec![
+            stored("openrouter_api_key", &["openrouter"]),
+            stored("mistral_api_key", &["mistral"]),
+            stored("local_key", &["local"]),
+            stored("anthropic_api_key", &["anthropic"]),
+        ],
+        unknown: vec!["mistral"],
+        probe_by: vec![
+            ("anthropic", probed("anthropic", None, None)),
+            ("local", disabled("local")),
+            ("openrouter", probed("openrouter", None, None)),
+        ],
+        ..registered()
+    }
+}
+
+/// Testing every provider (#275 review): one that is not enabled is noted,
+/// not failed or counted; one whose probe andromedad refuses is named and
+/// failed, and the providers after it are still tested. `--json` keeps
+/// every result, the refusal as `{provider, ok: false, error: {code,
+/// message}}`.
+#[test]
+fn testing_every_provider_goes_past_a_refused_probe() {
+    let server = serve(four_providers());
+    let output = andromeda(&server.path, &["keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert_eq!(lines[0], "anthropic ✔ passed (HTTP 200, 201 ms)");
+    assert_eq!(lines[1], "local – not enabled; its key was not tested");
+    assert!(
+        lines[2].starts_with("mistral ✘ andromedad refused the probe: "),
+        "{stdout}"
+    );
+    assert_eq!(lines[3], "openrouter ✔ passed (HTTP 200, 201 ms)");
+    assert!(
+        text(&output.stderr).contains("1 of 3 providers did not pass."),
+        "{}",
+        text(&output.stderr)
+    );
+    let probes = server
+        .requests()
+        .iter()
+        .filter(|line| *line == "POST /v2/models/probe")
+        .count();
+    assert_eq!(probes, 4);
+
+    let output = andromeda(&server.path, &["--json", "keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    let data = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    let results = data["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "{data}");
+    assert_eq!(results[0], probed("anthropic", None, None));
+    assert_eq!(results[1], disabled("local"));
+    assert_eq!(results[2]["provider"], "mistral");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["error"]["code"], "provider_unknown");
+    assert!(results[2]["error"]["message"].is_string(), "{data}");
+    assert_eq!(results[3], probed("openrouter", None, None));
+
+    // Only a provider that is not enabled, besides one that passes: exit 0.
+    let quiet = serve(Daemon {
+        unknown: Vec::new(),
+        secrets: vec![
+            stored("local_key", &["local"]),
+            stored("anthropic_api_key", &["anthropic"]),
+        ],
+        ..four_providers()
+    });
+    let output = andromeda(&quiet.path, &["keys", "test"], b"");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "anthropic ✔ passed (HTTP 200, 201 ms)\nlocal – not enabled; its key was not tested\n"
+    );
+}
+
+/// Named, a provider that is not enabled fails as before (exit 8): it was
+/// asked for. A refusal of the caller (403) ends a run of every provider
+/// at once, without the providers after it.
+#[test]
+fn a_named_disabled_provider_fails_and_a_refused_caller_stops() {
+    let server = serve(Daemon {
+        providers: Some(
+            json!([anthropic(), {"id": "local", "display_name": "Local", "enabled": false}]),
+        ),
+        ..four_providers()
+    });
+    let output = andromeda(&server.path, &["keys", "test", "local"], b"");
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).starts_with("local ✘ "),
+        "{}",
+        text(&output.stdout)
+    );
+
+    let forbidden = serve(Daemon {
+        refused_by: vec![("anthropic", 403, "forbidden")],
+        ..four_providers()
+    });
+    let output = andromeda(&forbidden.path, &["keys", "test"], b"");
+    assert_ne!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"");
+    let probes = forbidden
+        .requests()
+        .iter()
+        .filter(|line| *line == "POST /v2/models/probe")
+        .count();
+    assert_eq!(probes, 1);
 }

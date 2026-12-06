@@ -374,6 +374,16 @@ pub(crate) enum KeysMsg {
     NothingToTest,
     /// andromedad does not probe (yet): nothing was tested.
     TestUnavailable,
+    /// `keys test` of every provider: andromedad refused this one's probe.
+    ProbeRefused {
+        provider: String,
+        detail: String,
+    },
+    /// `keys test` of every provider: this one is not enabled, so it was
+    /// not tested (not a failure).
+    NotEnabled {
+        provider: String,
+    },
     /// `keys test`: `failed` of `total` providers did not pass.
     TestFailed {
         failed: usize,
@@ -719,6 +729,8 @@ mod tests {
             KeysMsg::NothingToTest => "Keys::NothingToTest",
             KeysMsg::TestUnavailable => "Keys::TestUnavailable",
             KeysMsg::TestFailed { .. } => "Keys::TestFailed",
+            KeysMsg::ProbeRefused { .. } => "Keys::ProbeRefused",
+            KeysMsg::NotEnabled { .. } => "Keys::NotEnabled",
             KeysMsg::Header => "Keys::Header",
             KeysMsg::CellPassed => "Keys::CellPassed",
             KeysMsg::CellFailed { .. } => "Keys::CellFailed",
@@ -734,7 +746,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 69] = [
+    const VARIANTS: [&str; 71] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -792,6 +804,8 @@ mod tests {
         "Keys::NothingToTest",
         "Keys::TestUnavailable",
         "Keys::TestFailed",
+        "Keys::ProbeRefused",
+        "Keys::NotEnabled",
         "Keys::Header",
         "Keys::CellPassed",
         "Keys::CellFailed",
@@ -1088,6 +1102,13 @@ mod tests {
             KeysMsg::TestFailed {
                 failed: 1,
                 total: 2,
+            },
+            KeysMsg::ProbeRefused {
+                provider: "openrouter".into(),
+                detail: "andromedad failed: internal_error".into(),
+            },
+            KeysMsg::NotEnabled {
+                provider: "local".into(),
             },
             KeysMsg::Header,
             KeysMsg::CellPassed,

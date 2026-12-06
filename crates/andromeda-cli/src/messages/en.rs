@@ -526,6 +526,12 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::TestUnavailable => {
             "andromedad cannot probe providers yet; nothing was tested.".to_owned()
         }
+        KeysMsg::ProbeRefused { provider, detail } => {
+            format!("{provider} ✘ andromedad refused the probe: {detail}")
+        }
+        KeysMsg::NotEnabled { provider } => {
+            format!("{provider} – not enabled; its key was not tested")
+        }
         KeysMsg::TestFailed { failed, total } => format!(
             "{failed} of {total} {} did not pass.",
             if *total == 1 { "provider" } else { "providers" }

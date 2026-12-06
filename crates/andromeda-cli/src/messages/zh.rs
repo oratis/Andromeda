@@ -450,6 +450,10 @@ fn keys(message: &KeysMsg) -> String {
             "没有已录入 key 的服务商。先运行 `andromeda keys add <服务商>`。".to_owned()
         }
         KeysMsg::TestUnavailable => "andromedad 还不能探测服务商，没有测试任何 key。".to_owned(),
+        KeysMsg::ProbeRefused { provider, detail } => {
+            format!("{provider} ✘ andromedad 拒绝了探测：{detail}")
+        }
+        KeysMsg::NotEnabled { provider } => format!("{provider} – 未启用，没有测试它的 key"),
         KeysMsg::TestFailed { failed, total } => {
             format!("{total} 个服务商中有 {failed} 个未通过。")
         }
