@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    AuditMsg, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -235,6 +237,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -586,6 +589,26 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!("（自 {since} 起）"),
         (None, Some(by)) => format!("（由 {by} 发起）"),
         (None, None) => String::new(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "没有匹配的审计记录".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!("可能还有匹配的记录；保持同样的过滤条件，用 --after-seq {seq} 继续"),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!("可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq {seq} 继续"),
+        AuditMsg::More { .. } => {
+            "可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
+                .to_owned()
+        }
+        AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),
+        AuditMsg::Reconnecting { seconds } => format!("andromedad 没有应答；{seconds} 秒后重试"),
     }
 }
 

@@ -150,6 +150,12 @@
 [Ops::StillStopped] Still in emergency stop.
 [Ops::ResumeIncomplete] The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s. Check with `andromeda services list`.
 [Ops::BadService] That is not a service name; see `andromeda services list`.
+[Audit::NoRecords] no audit records match
+[Audit::More] more records may match; continue with --after-seq 48236, keeping the same filters
+[Audit::More] older records may match; continue with --before-seq 48236, keeping the same filters
+[Audit::More] more records may match; narrow with --since and --until, or page oldest first with --after-seq or --reverse
+[Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
+[Audit::Reconnecting] andromedad did not answer; trying again in 5 s
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it

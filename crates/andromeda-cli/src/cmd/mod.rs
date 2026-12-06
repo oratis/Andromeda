@@ -1,6 +1,7 @@
 //! v2 commands (T10 §4.5). One function per command; each returns a
 //! [`CliError`] carrying its exit code.
 
+pub(crate) mod audit;
 pub(crate) mod control;
 pub(crate) mod doctor;
 pub(crate) mod exec;

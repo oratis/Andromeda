@@ -121,6 +121,11 @@ enum Command {
     },
     /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
     Resume,
+    /// Read the audit log: the newest records, or a filtered query.
+    Audit {
+        #[command(subcommand)]
+        command: cmd::audit::AuditCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -597,6 +602,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Resume => cmd::control::resume(&context),
+        Command::Audit { command } => cmd::audit::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
