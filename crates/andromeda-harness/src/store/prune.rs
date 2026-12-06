@@ -104,6 +104,9 @@ impl GenerationStore {
         self.remove_leftovers(&mut pruned);
         pruned.generations.sort();
         pruned.generations.dedup();
+        if let Err(err) = self.prune_factory_indexes() {
+            pruned.failures.push(format!("factory listings: {err}"));
+        }
         match self.collect_objects(live, now) {
             Ok((objects, bytes)) => {
                 pruned.objects = objects;
