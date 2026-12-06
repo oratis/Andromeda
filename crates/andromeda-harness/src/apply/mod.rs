@@ -70,6 +70,14 @@ impl ApplyLayout {
 pub trait PackageStep {
     /// Run `diff` for `change`, which becomes generation `generation`.
     ///
+    /// `record` writes the report so far into the apply's journal: the
+    /// step calls it before its first install (with what each package was
+    /// before), and before and after every run, naming the run in progress
+    /// (T08-10's `apply_recorded`), so a crash in the middle leaves what a
+    /// recovery needs to undo it, and which run it may have cut short (#225
+    /// review, #243 re-review). A step whose `record` fails stops before its
+    /// next run.
+    ///
     /// # Errors
     /// Why it failed, with T08-10's report of what it did before failing,
     /// so the apply can undo that before it stops.
@@ -78,10 +86,14 @@ pub trait PackageStep {
         change: &ChangeId,
         generation: GenerationId,
         diff: &PackageDiff,
+        record: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
     ) -> Result<PackageRun, PackageFailure>;
 
     /// Undo what `run` reported, best-effort (T08-10: removes only the
-    /// packages that run newly installed).
+    /// packages that run newly installed). Returns the packages it left as
+    /// they are for the operator: those of the run that failed, or of the
+    /// run that was in progress when `run` was recorded (T08-10's
+    /// `uncertain`), which may be half installed.
     ///
     /// # Errors
     /// What could not be undone; the caller reports it.
@@ -90,7 +102,7 @@ pub trait PackageStep {
         change: &ChangeId,
         generation: GenerationId,
         run: &PackageRun,
-    ) -> Result<(), String>;
+    ) -> Result<Vec<String>, String>;
 }
 
 /// A package step that failed.
@@ -111,6 +123,7 @@ impl PackageStep for NoPackages {
         _: &ChangeId,
         _: GenerationId,
         _: &PackageDiff,
+        _: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
     ) -> Result<PackageRun, PackageFailure> {
         Err(PackageFailure {
             why: "this deployment has no package channel".into(),
@@ -118,8 +131,8 @@ impl PackageStep for NoPackages {
         })
     }
 
-    fn undo(&self, _: &ChangeId, _: GenerationId, _: &PackageRun) -> Result<(), String> {
-        Ok(())
+    fn undo(&self, _: &ChangeId, _: GenerationId, _: &PackageRun) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -471,14 +484,28 @@ impl Run<'_> {
         let mut package_run = None;
         if let Some(diff) = package_diff.filter(|d| !d.is_empty()) {
             self.journal(Phase::Packages)?;
-            match self.packages.run(&self.journal.change, generation, diff) {
+            let change = self.journal.change;
+            let packages = self.packages;
+            // The step's progress goes into the journal as it happens, not
+            // only once it returns (#225 review).
+            let changes = &layout.changes;
+            let journal = &mut self.journal;
+            let path = &mut self.journal_path;
+            let mut record = |run: &PackageRun| -> Result<(), String> {
+                journal.packages = Some(run.clone());
+                *path = journal::write(changes, journal).map_err(|err| err.to_string())?;
+                Ok(())
+            };
+            match packages.run(&change, generation, diff, &mut record) {
                 Ok(report) => {
                     self.journal.packages = Some(report.clone());
                     self.journal(Phase::Packages)?;
                     package_run = Some(report);
                 }
                 Err(failure) => {
-                    self.journal.packages = failure.partial;
+                    if failure.partial.is_some() {
+                        self.journal.packages = failure.partial;
+                    }
                     return Err(ApplyError::Packages(failure.why));
                 }
             }
@@ -512,12 +539,23 @@ impl Run<'_> {
         ) {
             problems.push(format!("LISA domain: {err}"));
         }
-        if let Some(run) = &self.journal.packages
-            && let Err(err) = self
+        let mut failed = failed;
+        if let Some(run) = &self.journal.packages {
+            match self
                 .packages
                 .undo(&self.journal.change, self.journal.to, run)
-        {
-            problems.push(format!("packages: {err}"));
+            {
+                Ok(left) if left.is_empty() => {}
+                // The run that failed may be half done: named with the
+                // failure, for the operator.
+                Ok(left) => {
+                    failed = ApplyError::Packages(format!(
+                        "{failed}; left as they are for the operator: {}",
+                        left.join(", ")
+                    ));
+                }
+                Err(err) => problems.push(format!("packages: {err}")),
+            }
         }
         if let Some(name) = &self.view
             && let Err(err) = crate::view::remove_view(&layout.view, name)
@@ -755,6 +793,23 @@ pub struct Recovered {
     pub outcome: Recovery,
 }
 
+impl Recovered {
+    /// The journal stays until the caller has recorded this and calls
+    /// [`acknowledge`]: an activation, or a rollback whose packages may
+    /// still be installed (its undo failed or left some for the operator).
+    #[must_use]
+    pub const fn awaits_acknowledge(&self) -> bool {
+        matches!(
+            self.outcome,
+            Recovery::Activated
+                | Recovery::RolledBack {
+                    packages: PackagesBack::Failed(_) | PackagesBack::Unknown(_),
+                    ..
+                }
+        )
+    }
+}
+
 /// Which side of the switch an interrupted apply was on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovery {
@@ -774,21 +829,29 @@ pub enum Recovery {
 /// What recovery did about the package step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackagesBack {
-    /// It had not started.
+    /// It had not started, or had nothing to do.
     NotRun,
     /// Its report was undone.
     Undone,
-    /// It started but its report was never recorded: these may be partly
-    /// installed or removed, and are left for the operator.
+    /// These may be partly installed or removed, and are left for the
+    /// operator: the step started but its report was never recorded (the
+    /// packages it planned), or the undo left a run that was in progress
+    /// or had failed (#243 re-review).
     Unknown(Vec<String>),
+    /// The undo failed; recovery went on without it (#243 re-review: it
+    /// stopped there, and every start failed the same way). The packages it
+    /// meant to remove may still be installed.
+    Failed(String),
 }
 
 /// At start, before anything reads the LISA domain or the view: for every
 /// unfinished journal, make the disk hold `current` again.
 /// - `current` is `to` (the switch happened): align the paths to it; the
-///   activation is reported, for its audit record.
+///   activation is reported, for its audit record, and the journal stays
+///   until the caller has written that record and calls [`acknowledge`].
 /// - Otherwise: align the paths to `current`, undo the package step from
-///   its report, point the link back at `current`'s view, and discard `to`.
+///   its report (a failed undo is reported, and the rest goes on), point
+///   the link back at `current`'s view, and discard `to`.
 ///
 /// The journal goes last; a failure leaves it for the next attempt.
 ///
@@ -818,14 +881,17 @@ pub fn recover(
         let outcome = if current == journal.to {
             Recovery::Activated
         } else {
+            // A package undo that fails is reported, not a reason to stop:
+            // the link and N+1 still go back (#243 re-review).
             let packages_back = match &journal.packages {
-                Some(run) => {
-                    packages
-                        .undo(&journal.change, journal.to, run)
-                        .map_err(ApplyError::Packages)?;
-                    PackagesBack::Undone
-                }
-                None if journal.phase >= Phase::Packages => {
+                Some(run) => match packages.undo(&journal.change, journal.to, run) {
+                    Ok(left) if left.is_empty() => PackagesBack::Undone,
+                    Ok(left) => PackagesBack::Unknown(left),
+                    Err(why) => PackagesBack::Failed(why),
+                },
+                None if journal.phase >= Phase::Packages
+                    && !journal.packages_planned.is_empty() =>
+                {
                     PackagesBack::Unknown(journal.packages_planned.clone())
                 }
                 None => PackagesBack::NotRun,
@@ -835,7 +901,10 @@ pub fn recover(
                 crate::view::switch_to(store, &lock, &layout.view, current)?;
             }
             let discarded = discard_unused(store, &lock, &journal, current)?;
-            if discarded {
+            // Its views go whether this attempt or an earlier one that
+            // failed after it discarded `to`: otherwise a retry would leave
+            // them for good.
+            if journal.to > current {
                 crate::view::remove_views_of(&layout.view, journal.to)?;
             }
             Recovery::RolledBack {
@@ -844,12 +913,21 @@ pub fn recover(
                 packages: packages_back,
             }
         };
-        journal::remove(&path).map_err(io_at(&path))?;
-        done.push(Recovered {
+        // What the caller must record keeps its journal until it has, and
+        // calls [`acknowledge`] (#243 re-review): an activation (its
+        // `generation.activated`), and a rollback whose packages may still be
+        // installed (its undo failed, or left some for the operator). A crash
+        // before the record reports it again, and an undo that failed only
+        // for now (the executor not up yet) is tried again.
+        let recovered = Recovered {
             journal,
             current,
             outcome,
-        });
+        };
+        if !recovered.awaits_acknowledge() {
+            journal::remove(&path).map_err(io_at(&path))?;
+        }
+        done.push(recovered);
     }
     Ok(done)
 }

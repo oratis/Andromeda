@@ -571,15 +571,16 @@ pub fn check_view(view: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove every materialized directory but `keep` (and leftovers of
-/// interrupted runs). A moved-aside legacy tree is kept.
 /// Remove every view of `generation` (`000017`, `000017.1`, …): a
-/// generation that was discarded (T08-8 recovery).
+/// generation that was discarded (T08-8 recovery). Like [`prune`], it
+/// lists `harness.d` only once it is checked (#243 re-review).
 pub(crate) fn remove_views_of(layout: &Layout, generation: GenerationId) -> Result<(), ViewError> {
-    let entries = match fs::read_dir(&layout.views) {
+    match fs::symlink_metadata(&layout.views) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other.map_err(io_at(&layout.views))?,
-    };
+        _ => {}
+    }
+    check_owned(&layout.views)?;
+    let entries = fs::read_dir(&layout.views).map_err(io_at(&layout.views))?;
     for entry in entries {
         let entry = entry.map_err(io_at(&layout.views))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -597,6 +598,8 @@ pub(crate) fn remove_view(layout: &Layout, name: &str) -> Result<(), ViewError> 
     sync_dir(&layout.views)
 }
 
+/// Remove every materialized directory but `keep` (and leftovers of
+/// interrupted runs). A moved-aside legacy tree is kept.
 pub(crate) fn prune(layout: &Layout, keep: &[Option<&str>]) -> Result<(), ViewError> {
     match fs::symlink_metadata(&layout.views) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
