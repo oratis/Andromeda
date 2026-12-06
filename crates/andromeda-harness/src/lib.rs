@@ -4,6 +4,8 @@
 //! (§4.4), and running a change's package diff (T08-10, [`package_apply`]).
 //! The change pipeline and drift handling build on them.
 
+pub mod apply;
+pub mod change;
 pub mod manifest;
 pub mod package_apply;
 pub mod reload;
