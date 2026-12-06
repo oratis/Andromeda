@@ -40,6 +40,13 @@ const API_VERSION_HEADER: &str = "x-andromeda-api-version";
 /// # Panics
 /// Never in practice: the Linux and FreeBSD layouts need no configuration
 /// (`the_default_socket_is_the_layout_default`).
+/// A JSON request body as bytes.
+fn encode(body: Option<&Value>) -> Result<Option<Vec<u8>>, ClientError> {
+    body.map(serde_json::to_vec).transpose().map_err(|error| {
+        ClientError::Request(format!("could not encode the request body: {error}"))
+    })
+}
+
 pub(crate) fn default_socket() -> PathBuf {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     Paths::for_layout(&layout)
@@ -224,6 +231,22 @@ impl Client {
         self.interpret(method, path, &response)
     }
 
+    /// [`Client::send`] with a body already encoded as JSON bytes: the
+    /// bytes go to the socket as they are, without a copy the caller cannot
+    /// wipe (`keys add` sends a key this way, T10-5).
+    ///
+    /// # Errors
+    /// As [`Client::send`].
+    pub(crate) fn send_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Value, ClientError> {
+        let response = self.exchange_bytes(method, path, Some(body), IO_TIMEOUT)?;
+        self.interpret(method, path, &response)
+    }
+
     /// [`Client::send`], returning the 2xx body exactly as it arrived
     /// (checked to be JSON), for `--json` (T10 §4.4 rule 2): parsing and
     /// re-serializing would reorder its keys.
@@ -257,8 +280,21 @@ impl Client {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<HttpResponse, ClientError> {
+        let body = encode(body)?;
+        self.exchange_bytes(method, path, body.as_deref(), deadline)
+    }
+
+    /// [`Client::exchange`] with the body as JSON bytes.
+    fn exchange_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&[u8]>,
+        deadline: Duration,
+    ) -> Result<HttpResponse, ClientError> {
         let started = Instant::now();
-        let mut stream = self.open_request(method, path, body, Some(deadline.min(IO_TIMEOUT)))?;
+        let mut stream =
+            self.open_request_bytes(method, path, body, Some(deadline.min(IO_TIMEOUT)))?;
         let mut raw = Vec::new();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -311,17 +347,26 @@ impl Client {
         body: Option<&Value>,
         read_timeout: Option<Duration>,
     ) -> Result<Stream, ClientError> {
+        let body = encode(body)?;
+        self.open_request_bytes(method, path, body.as_deref(), read_timeout)
+    }
+
+    /// [`Client::open_request`] with the body as JSON bytes.
+    fn open_request_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&[u8]>,
+        read_timeout: Option<Duration>,
+    ) -> Result<Stream, ClientError> {
         validate_path(path).map_err(ClientError::Request)?;
-        let body = body.map(serde_json::to_vec).transpose().map_err(|error| {
-            ClientError::Request(format!("could not encode the request body: {error}"))
-        })?;
         let head = match &self.transport {
             Transport::Unix { .. } => request_head(
                 method.as_str(),
                 path,
                 "localhost",
                 None,
-                body.as_ref().map(Vec::len),
+                body.map(<[u8]>::len),
             ),
             Transport::Tcp {
                 authority, token, ..
@@ -330,7 +375,7 @@ impl Client {
                 path,
                 authority,
                 Some(token),
-                body.as_ref().map(Vec::len),
+                body.map(<[u8]>::len),
             ),
         };
         let mut stream = self.connect()?;
@@ -339,7 +384,7 @@ impl Client {
             .map_err(|source| self.io_error("configure the connection to", source))?;
         stream
             .write_all(head.as_bytes())
-            .and_then(|()| match &body {
+            .and_then(|()| match body {
                 Some(body) => stream.write_all(body),
                 None => Ok(()),
             })

@@ -280,28 +280,28 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::BadByte { position } => {
             format!("key 含空格或不可见字符（第 {position} 个字节）。请重新复制后再输入。")
         }
-        KeysMsg::FileExposed { path } => {
-            format!("{path} 的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。")
+        KeysMsg::FileExposed => {
+            "key 文件的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。".to_owned()
         }
-        KeysMsg::FileUnreadable { path, error } => format!("无法读取 {path}：{error}"),
-        KeysMsg::DeleteFile { path } => format!("key 已保存；{path} 不再需要，请现在删除。"),
-        KeysMsg::BadProvider { provider } => {
-            format!("{provider} 不是服务商 ID：小写字母、数字与 -，以字母开头，至多 32 个字符。")
-        }
-        KeysMsg::BadName { name } => {
-            format!("{name} 不是 key 名称：小写字母、数字与 _，以字母开头，至多 64 个字符。")
-        }
-        KeysMsg::ProviderNotRegistered {
-            provider,
-            registered,
-        } => {
+        KeysMsg::FileUnreadable { error } => format!("无法读取 key 文件：{error}"),
+        KeysMsg::DeleteFile => "key 已保存；key 文件不再需要，请现在删除。".to_owned(),
+        KeysMsg::BadProvider => "服务商参数不是服务商 ID（小写字母、数字与 -，以字母开头，至多 32 个字符）。\
+                                 如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。"
+            .to_owned(),
+        KeysMsg::BadName => "名称不是 key 名称（小写字母、数字与 _，以字母开头，至多 64 个字符）。\
+                             如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。"
+            .to_owned(),
+        KeysMsg::ProviderUnverified => "andromedad 还不能列出服务商，而这不是 Andromeda 出厂的服务商：\
+                                        要照样存储，请用 --name 给出 key 的名称。"
+            .to_owned(),
+        KeysMsg::StdinIsTerminal => "--stdin 读取经管道或重定向给出的 key；在终端上会显示你输入的内容。\
+                                     去掉 --stdin，按提示无回显输入。"
+            .to_owned(),
+        KeysMsg::ProviderNotRegistered { registered } => {
             if registered.is_empty() {
-                format!("未注册的服务商 {provider}。目前没有已注册的服务商。")
+                "这个服务商未注册。目前没有已注册的服务商。".to_owned()
             } else {
-                format!(
-                    "未注册的服务商 {provider}。已注册：{}。",
-                    registered.join("、")
-                )
+                format!("这个服务商未注册。已注册：{}。", registered.join("、"))
             }
         }
         KeysMsg::ProvidersUnchecked { provider } => {
@@ -313,10 +313,12 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::NameNotReferenced {
             provider,
             referenced,
-            name,
         } => format!(
-            "{provider} 当前引用 {referenced}；--name 只存储 {name}，不改变引用（改引用需要修改 providers.toml）。"
+            "{provider} 当前引用 {referenced}；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。"
         ),
+        KeysMsg::ProbeSkipped { provider } => {
+            format!("未探测：探测 {provider} 检验的是它引用的 key，不是刚存入的这个。")
+        }
         KeysMsg::ReplacePrompt { name, set_at } => match set_at {
             Some(at) => format!("{name} 已存在（录入于 {at}），替换？[y/N] "),
             None => format!("{name} 已存在，替换？[y/N] "),

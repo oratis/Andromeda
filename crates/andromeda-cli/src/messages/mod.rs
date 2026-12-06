@@ -291,26 +291,23 @@ pub(crate) enum KeysMsg {
     BadByte {
         position: usize,
     },
-    /// `--from-file` names a file its group or others can read.
-    FileExposed {
-        path: String,
-    },
+    /// `--from-file` names a file its group or others can read. Values the
+    /// user gave as arguments are never repeated: they could be a key in
+    /// the wrong place (#235 review).
+    FileExposed,
     FileUnreadable {
-        path: String,
         error: String,
     },
     /// After `--from-file`: delete the file.
-    DeleteFile {
-        path: String,
-    },
-    BadProvider {
-        provider: String,
-    },
-    BadName {
-        name: String,
-    },
+    DeleteFile,
+    BadProvider,
+    BadName,
+    /// andromedad lists no providers, the argument is not a shipped one and
+    /// no `--name` was given.
+    ProviderUnverified,
+    /// `--stdin` on a terminal would show the key.
+    StdinIsTerminal,
     ProviderNotRegistered {
-        provider: String,
         registered: Vec<String>,
     },
     /// andromedad does not list providers (yet): nothing was checked.
@@ -324,7 +321,10 @@ pub(crate) enum KeysMsg {
     NameNotReferenced {
         provider: String,
         referenced: String,
-        name: String,
+    },
+    /// The probe would test the provider's own key, not the one stored.
+    ProbeSkipped {
+        provider: String,
     },
     /// Replace an existing key? (no newline)
     ReplacePrompt {
@@ -446,11 +446,14 @@ mod tests {
             KeysMsg::Empty => "Keys::Empty",
             KeysMsg::TooLong => "Keys::TooLong",
             KeysMsg::BadByte { .. } => "Keys::BadByte",
-            KeysMsg::FileExposed { .. } => "Keys::FileExposed",
+            KeysMsg::FileExposed => "Keys::FileExposed",
             KeysMsg::FileUnreadable { .. } => "Keys::FileUnreadable",
-            KeysMsg::DeleteFile { .. } => "Keys::DeleteFile",
-            KeysMsg::BadProvider { .. } => "Keys::BadProvider",
-            KeysMsg::BadName { .. } => "Keys::BadName",
+            KeysMsg::DeleteFile => "Keys::DeleteFile",
+            KeysMsg::BadProvider => "Keys::BadProvider",
+            KeysMsg::BadName => "Keys::BadName",
+            KeysMsg::ProviderUnverified => "Keys::ProviderUnverified",
+            KeysMsg::StdinIsTerminal => "Keys::StdinIsTerminal",
+            KeysMsg::ProbeSkipped { .. } => "Keys::ProbeSkipped",
             KeysMsg::ProviderNotRegistered { .. } => "Keys::ProviderNotRegistered",
             KeysMsg::ProvidersUnchecked { .. } => "Keys::ProvidersUnchecked",
             KeysMsg::ProviderDisabled { .. } => "Keys::ProviderDisabled",
@@ -477,7 +480,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 61] = [
+    const VARIANTS: [&str; 64] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -517,6 +520,9 @@ mod tests {
         "Keys::DeleteFile",
         "Keys::BadProvider",
         "Keys::BadName",
+        "Keys::ProviderUnverified",
+        "Keys::StdinIsTerminal",
+        "Keys::ProbeSkipped",
         "Keys::ProviderNotRegistered",
         "Keys::ProvidersUnchecked",
         "Keys::ProviderDisabled",
@@ -724,28 +730,19 @@ mod tests {
             KeysMsg::Empty,
             KeysMsg::TooLong,
             KeysMsg::BadByte { position: 41 },
-            KeysMsg::FileExposed {
-                path: "/tmp/key".into(),
-            },
+            KeysMsg::FileExposed,
             KeysMsg::FileUnreadable {
-                path: "/tmp/key".into(),
                 error: "No such file or directory (os error 2)".into(),
             },
-            KeysMsg::DeleteFile {
-                path: "/tmp/key".into(),
-            },
-            KeysMsg::BadProvider {
-                provider: "Acme!".into(),
-            },
-            KeysMsg::BadName {
-                name: "../health".into(),
-            },
+            KeysMsg::DeleteFile,
+            KeysMsg::BadProvider,
+            KeysMsg::BadName,
+            KeysMsg::ProviderUnverified,
+            KeysMsg::StdinIsTerminal,
             KeysMsg::ProviderNotRegistered {
-                provider: "acme".into(),
                 registered: vec!["anthropic".into(), "openai".into()],
             },
             KeysMsg::ProviderNotRegistered {
-                provider: "acme".into(),
                 registered: Vec::new(),
             },
             KeysMsg::ProvidersUnchecked {
@@ -757,7 +754,9 @@ mod tests {
             KeysMsg::NameNotReferenced {
                 provider: "anthropic".into(),
                 referenced: "anthropic_api_key".into(),
-                name: "spare_key".into(),
+            },
+            KeysMsg::ProbeSkipped {
+                provider: "anthropic".into(),
             },
             KeysMsg::ReplacePrompt {
                 name: "anthropic_api_key".into(),

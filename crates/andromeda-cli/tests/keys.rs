@@ -25,6 +25,10 @@ struct Daemon {
     secrets: Vec<Value>,
     /// `None`: andromedad does not probe (404).
     probe: Option<Value>,
+    /// The secret store's backend (`file` unless set).
+    backend: Option<&'static str>,
+    /// A refusal for every `PUT` (status and error body).
+    put: Option<(u16, Value)>,
     log: Vec<(String, Option<Value>)>,
 }
 
@@ -117,10 +121,10 @@ async fn providers(State(state): State<Shared>, method: Method, uri: Uri) -> Res
 
 async fn list(State(state): State<Shared>, method: Method, uri: Uri) -> Response {
     log(&state, &method, &uri, None);
-    let secrets = state.lock().unwrap().secrets.clone();
+    let daemon = state.lock().unwrap();
     v2(
         StatusCode::OK,
-        &json!({"backend": "file", "secrets": secrets, "unreferenced": []}),
+        &json!({"backend": daemon.backend.unwrap_or("file"), "secrets": daemon.secrets, "unreferenced": []}),
     )
 }
 
@@ -133,6 +137,9 @@ async fn store(
 ) -> Response {
     log(&state, &method, &uri, Some(body));
     let mut daemon = state.lock().unwrap();
+    if let Some((status, error)) = &daemon.put {
+        return v2(StatusCode::from_u16(*status).unwrap(), error);
+    }
     let created = !daemon.secrets.iter().any(|secret| secret["name"] == name);
     let secret = stored(&name, &["anthropic"]);
     if created {
@@ -354,9 +361,14 @@ fn an_unregistered_provider_exits_7() {
     );
     assert_eq!(output.status.code(), Some(7));
     assert!(
-        text(&output.stderr).contains("Unregistered provider acme. Registered: anthropic, openai."),
+        text(&output.stderr)
+            .contains("This provider is not registered. Registered: anthropic, openai."),
         "{}",
         text(&output.stderr)
+    );
+    assert!(
+        !text(&output.stderr).contains("acme"),
+        "the argument is not repeated"
     );
     assert_eq!(server.writes(), Vec::<String>::new());
 }
@@ -455,7 +467,7 @@ fn from_file_takes_only_a_private_file() {
         server.body("PUT /v2/secrets/anthropic_api_key"),
         Some(json!({"value": KEY, "source": "file"}))
     );
-    assert!(text(&output.stderr).contains(&format!("delete {path} now")));
+    assert!(text(&output.stderr).contains("delete the key file now"));
     assert_unseen(&output);
 }
 
@@ -494,20 +506,67 @@ fn missing_providers_and_probe_endpoints_are_noted() {
     let server = serve(Daemon::default());
     let output = andromeda(
         &server.path,
-        &["keys", "add", "open-router", "--stdin"],
+        &["keys", "add", "openrouter", "--stdin"],
         KEY.as_bytes(),
     );
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    assert_eq!(server.writes(), ["PUT /v2/secrets/open_router_api_key"]);
+    assert_eq!(server.writes(), ["PUT /v2/secrets/openrouter_api_key"]);
     let stderr = text(&output.stderr);
     assert!(stderr.contains("was not checked"), "{stderr}");
     assert!(stderr.contains("stored but not checked"), "{stderr}");
     let quiet = andromeda(
         &server.path,
-        &["--quiet", "keys", "add", "open-router", "--stdin", "--yes"],
+        &["--quiet", "--yes", "keys", "add", "openrouter", "--stdin"],
         KEY.as_bytes(),
     );
     assert_eq!(text(&quiet.stderr), "");
+}
+
+/// #235 review: without andromedad's list, an argument that is not a
+/// shipped provider never becomes a secret's name; `--name` stores it
+/// under the name given, and the probe (which tests the provider's own
+/// key) is skipped.
+#[test]
+fn an_unverifiable_provider_needs_a_name() {
+    let server = serve(Daemon::default());
+    let refused = andromeda(
+        &server.path,
+        &["keys", "add", "open-router", "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        text(&refused.stderr).contains("--name"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert!(!text(&refused.stderr).contains("open-router"));
+    assert_eq!(server.writes(), Vec::<String>::new());
+    let named = andromeda(
+        &server.path,
+        &[
+            "keys",
+            "add",
+            "open-router",
+            "--name",
+            "router_key",
+            "--stdin",
+        ],
+        KEY.as_bytes(),
+    );
+    assert_eq!(named.status.code(), Some(0), "{}", text(&named.stderr));
+    assert_eq!(server.writes(), ["PUT /v2/secrets/router_key"]);
+    assert!(
+        text(&named.stderr).contains("Not probed"),
+        "{}",
+        text(&named.stderr)
+    );
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|line| line == "POST /v2/models/probe")
+    );
 }
 
 /// `--name` stores under another name and says the provider does not use
@@ -677,4 +736,297 @@ fn a_typed_key_is_not_echoed() {
             .contains(rustix::termios::LocalModes::ECHO),
         "echo is back on"
     );
+}
+
+/// A short, lowercase key: it passes for a provider id or a key name.
+const LOWKEY: &str = "abcdef0123456789abcdef0123456789";
+
+fn assert_never_shown(output: &Output, value: &str) {
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(
+            !text(stream).contains(value),
+            "{value} shown: {}",
+            text(stream)
+        );
+    }
+}
+
+/// Blocker of the #235 review: a key in any argument position is never
+/// repeated, and a short lowercase one never becomes a secret's name.
+#[test]
+fn a_key_in_any_argument_is_never_repeated() {
+    let server = serve(registered());
+    let dir = tempfile::TempDir::new().unwrap();
+    for (args, exit) in [
+        // Shaped like a provider id: the list does not have it (exit 7).
+        (vec!["keys", "add", KEY, "--stdin"], 7),
+        (vec!["keys", "add", "--stdin", KEY], 7),
+        (
+            vec![
+                "keys",
+                "add",
+                "sk-ant-api03-AbCdEf0123456789abcdef",
+                "--stdin",
+            ],
+            2,
+        ),
+        (
+            vec!["keys", "add", "anthropic", "--name", KEY, "--stdin"],
+            2,
+        ),
+        (vec!["keys", "rm", KEY], 2),
+        (vec!["keys", "add", "anthropic", "--from-file", KEY], 1),
+    ] {
+        let output = andromeda(&server.path, &args, b"");
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert_never_shown(&output, KEY);
+        assert_never_shown(&output, "0123456789abcdef");
+    }
+    // A key that passes for a provider id: refused by the list (exit 7),
+    // never shown, never stored.
+    let output = andromeda(
+        &server.path,
+        &["keys", "add", LOWKEY, "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(7));
+    assert_never_shown(&output, LOWKEY);
+    // Without the list it is no shipped provider: refused before any write.
+    let bare = serve(Daemon::default());
+    let output = andromeda(
+        &bare.path,
+        &["keys", "add", LOWKEY, "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_never_shown(&output, LOWKEY);
+    assert_eq!(server.writes(), Vec::<String>::new());
+    assert_eq!(bare.writes(), Vec::<String>::new());
+    drop(dir);
+}
+
+/// #235 review: refusals of the PUT itself never carry the key; the host's
+/// keys are refused before any key is read.
+#[test]
+fn refusals_never_carry_the_key() {
+    for (status, error, exit) in [
+        (
+            403,
+            json!({"error": "host_managed", "message": "the host app manages keys"}),
+            4,
+        ),
+        (
+            403,
+            json!({"error": "forbidden", "message": "operators only"}),
+            4,
+        ),
+        (
+            400,
+            json!({"error": "bad_request", "message": "value is too long", "details": {"field": "value"}}),
+            1,
+        ),
+        (
+            500,
+            json!({"error": "internal_error", "message": "the request did not complete"}),
+            1,
+        ),
+    ] {
+        let server = serve(Daemon {
+            put: Some((status, error.clone())),
+            ..registered()
+        });
+        let output = andromeda(
+            &server.path,
+            &["keys", "add", "anthropic", "--stdin"],
+            KEY.as_bytes(),
+        );
+        assert_eq!(output.status.code(), Some(exit), "{error}");
+        assert_unseen(&output);
+        let json = andromeda(
+            &server.path,
+            &["--json", "keys", "add", "anthropic", "--stdin"],
+            KEY.as_bytes(),
+        );
+        assert_unseen(&json);
+    }
+    let host = serve(Daemon {
+        backend: Some("host"),
+        ..registered()
+    });
+    let output = andromeda(
+        &host.path,
+        &["keys", "add", "anthropic", "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(4));
+    assert!(
+        text(&output.stderr).contains("host app manages the keys"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(host.writes(), Vec::<String>::new());
+}
+
+/// #235 review: `--from-file` on a FIFO is refused at once, not waited on.
+#[test]
+fn a_fifo_is_not_a_key_file() {
+    let server = serve(registered());
+    let dir = tempfile::TempDir::new().unwrap();
+    let fifo = dir.path().join("key");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let started = std::time::Instant::now();
+    let output = andromeda(
+        &server.path,
+        &[
+            "keys",
+            "add",
+            "anthropic",
+            "--from-file",
+            fifo.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        text(&output.stderr).contains("not a regular file"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// #235 review: a probe after `--name` would test the provider's own key.
+#[test]
+fn a_key_stored_under_another_name_is_not_probed() {
+    let server = serve(registered());
+    let output = andromeda(
+        &server.path,
+        &["keys", "add", "anthropic", "--name", "spare_key", "--stdin"],
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("Not probed"));
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|line| line == "POST /v2/models/probe")
+    );
+}
+
+/// Starts `andromeda` on a fresh pseudo-terminal and waits for `prompt`.
+struct Typing {
+    child: std::process::Child,
+    master: std::fs::File,
+    slave: std::fs::File,
+    seen: std::sync::mpsc::Receiver<Vec<u8>>,
+    text: Vec<u8>,
+}
+
+impl Typing {
+    fn start(socket: &Path, args: &[&str]) -> Self {
+        let Pty { master, slave } = pty();
+        let child = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+            .arg("--socket")
+            .arg(socket)
+            .args(args)
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
+            .env_remove("LANG")
+            .stdin(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = master.try_clone().unwrap();
+        let (sender, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0_u8; 1024];
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 || sender.send(chunk[..read].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            master,
+            slave,
+            seen,
+            text: Vec::new(),
+        }
+    }
+
+    fn wait_for(&mut self, needle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !String::from_utf8_lossy(&self.text).contains(needle) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let chunk = self.seen.recv_timeout(left).unwrap_or_else(|_| {
+                panic!("no {needle:?} in {:?}", String::from_utf8_lossy(&self.text))
+            });
+            self.text.extend(chunk);
+        }
+    }
+
+    fn type_line(&mut self, line: &str) {
+        self.master
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+
+    fn echo_is_on(&self) -> bool {
+        rustix::termios::tcgetattr(&self.slave)
+            .unwrap()
+            .local_modes
+            .contains(rustix::termios::LocalModes::ECHO)
+    }
+}
+
+/// #235 review: Ctrl-C (SIGINT) at the prompt puts echo back and exits 130.
+#[test]
+fn an_interrupted_prompt_restores_echo() {
+    let server = serve(registered());
+    let mut typing = Typing::start(&server.path, &["keys", "add", "anthropic", "--no-probe"]);
+    typing.wait_for("(input is not echoed): ");
+    assert!(!typing.echo_is_on(), "echo is off at the prompt");
+    let pid = rustix::process::Pid::from_raw(i32::try_from(typing.child.id()).unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+    let status = typing.child.wait().unwrap();
+    assert_eq!(status.code(), Some(130));
+    assert!(typing.echo_is_on(), "echo is back on");
+    assert_eq!(server.writes(), Vec::<String>::new());
+}
+
+/// F01 §3.5: on a terminal, replacing asks; `n` changes nothing, `y`
+/// replaces. `--stdin` on a terminal is refused (the key would show).
+#[test]
+fn replacing_on_a_terminal_asks_first() {
+    let server = serve(Daemon {
+        secrets: vec![stored("anthropic_api_key", &["anthropic"])],
+        ..registered()
+    });
+    let mut declined = Typing::start(&server.path, &["keys", "add", "anthropic", "--no-probe"]);
+    declined.wait_for("Replace it? [y/N] ");
+    declined.type_line("n");
+    assert_eq!(declined.child.wait().unwrap().code(), Some(1));
+    assert_eq!(server.writes(), Vec::<String>::new());
+
+    let mut accepted = Typing::start(&server.path, &["keys", "add", "anthropic", "--no-probe"]);
+    accepted.wait_for("Replace it? [y/N] ");
+    accepted.type_line("y");
+    accepted.wait_for("(input is not echoed): ");
+    accepted.type_line(KEY);
+    assert_eq!(accepted.child.wait().unwrap().code(), Some(0));
+    assert_eq!(server.writes(), ["PUT /v2/secrets/anthropic_api_key"]);
+    assert!(!String::from_utf8_lossy(&accepted.text).contains(KEY));
+
+    let mut piped = Typing::start(&server.path, &["keys", "add", "anthropic", "--stdin"]);
+    assert_eq!(piped.child.wait().unwrap().code(), Some(2));
+    piped.wait_for("--stdin reads a key that is piped");
 }

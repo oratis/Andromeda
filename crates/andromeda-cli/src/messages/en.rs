@@ -326,31 +326,36 @@ fn keys(message: &KeysMsg) -> String {
             "The key contains a space or an invisible character (byte {position}). Copy it \
              again and retry."
         ),
-        KeysMsg::FileExposed { path } => format!(
-            "{path} can be read by its group or by others: make it readable by its owner only \
-             (chmod 600) and retry."
-        ),
-        KeysMsg::FileUnreadable { path, error } => format!("cannot read {path}: {error}"),
-        KeysMsg::DeleteFile { path } => {
-            format!("The key is stored; delete {path} now, it is no longer needed.")
+        KeysMsg::FileExposed => "The key file can be read by its group or by others: make it \
+                                 readable by its owner only (chmod 600) and retry."
+            .to_owned(),
+        KeysMsg::FileUnreadable { error } => format!("cannot read the key file: {error}"),
+        KeysMsg::DeleteFile => {
+            "The key is stored; delete the key file now, it is no longer needed.".to_owned()
         }
-        KeysMsg::BadProvider { provider } => format!(
-            "{provider} is not a provider id: lowercase letters, digits and -, starting with a \
-             letter, at most 32."
-        ),
-        KeysMsg::BadName { name } => format!(
-            "{name} is not a key name: lowercase letters, digits and _, starting with a letter, \
-             at most 64."
-        ),
-        KeysMsg::ProviderNotRegistered {
-            provider,
-            registered,
-        } => {
+        KeysMsg::BadProvider => "The provider argument is not a provider id (lowercase letters, \
+                                 digits and -, starting with a letter, at most 32). If you typed \
+                                 the key there, it was not sent or shown: remove it from your \
+                                 shell history."
+            .to_owned(),
+        KeysMsg::BadName => "The name is not a key name (lowercase letters, digits and _, \
+                             starting with a letter, at most 64). If you typed the key there, it \
+                             was not sent or shown: remove it from your shell history."
+            .to_owned(),
+        KeysMsg::ProviderUnverified => "andromedad does not list its providers yet, and this is \
+                                        not a provider Andromeda ships: give the key's name \
+                                        with --name to store it anyway."
+            .to_owned(),
+        KeysMsg::StdinIsTerminal => "--stdin reads a key that is piped or redirected; on a \
+                                     terminal it would show what you type. Leave --stdin out to \
+                                     be asked without echo."
+            .to_owned(),
+        KeysMsg::ProviderNotRegistered { registered } => {
             if registered.is_empty() {
-                format!("Unregistered provider {provider}. No provider is registered.")
+                "This provider is not registered. No provider is registered.".to_owned()
             } else {
                 format!(
-                    "Unregistered provider {provider}. Registered: {}.",
+                    "This provider is not registered. Registered: {}.",
                     registered.join(", ")
                 )
             }
@@ -366,10 +371,13 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::NameNotReferenced {
             provider,
             referenced,
-            name,
         } => format!(
-            "{provider} references {referenced}; --name only stores {name} and does not change \
-             the reference (that takes a change to providers.toml)."
+            "{provider} references {referenced}; --name only stores the key under the name given \
+             and does not change the reference (that takes a change to providers.toml)."
+        ),
+        KeysMsg::ProbeSkipped { provider } => format!(
+            "Not probed: a probe of {provider} tests the key it references, not the one just \
+             stored."
         ),
         KeysMsg::ReplacePrompt { name, set_at } => match set_at {
             Some(at) => format!("{name} already exists (set {at}). Replace it? [y/N] "),

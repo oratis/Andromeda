@@ -1,23 +1,31 @@
 //! `andromeda keys add|list|rm` (T10 §4.6.1, F01 §3.5, T10-5).
 //!
-//! - **A key never reaches an argument, a log or the screen**: typed with
-//!   echo off (and the terminal restored on SIGINT, SIGTERM or SIGHUP), or
-//!   read from stdin or from a file only its owner can read. A value given
-//!   as an argument is refused without being repeated. The checks of a bad
+//! - **A key never reaches an argument, a log, the screen or a core dump**:
+//!   typed with echo off (and the terminal restored on SIGINT, SIGTERM or
+//!   SIGHUP), or read from stdin or from a file only its owner can read;
+//!   read straight from the descriptor into buffers that are wiped when
+//!   dropped, in a process that cannot dump core, and sent as those bytes.
+//!   No error repeats an argument that could be a key: a key given in any
+//!   argument position is refused without being shown. The checks of a bad
 //!   key name the byte's position, never the byte.
 //! - **Names are checked before they reach a path**: a provider id and a
 //!   key name are parsed as `ProviderId` and `SecretName` first, so
-//!   `keys rm ../health` sends nothing.
+//!   `keys rm ../health` sends nothing. A provider andromedad cannot
+//!   confirm (it does not list providers yet) must be a shipped one, or the
+//!   name must be given with `--name`: an unverified argument never becomes
+//!   a secret's name.
 //! - **Replacing or deleting asks first** on a terminal; without one it
-//!   takes `--yes` (exit 6 otherwise).
+//!   takes the global `--yes` (exit 6 otherwise).
 //! - **Probing**: `keys add` probes the provider after storing the key
-//!   (`--no-probe` skips it); a failed probe keeps the key and exits 8. An
-//!   andromedad that does not serve the providers list or the probe yet
-//!   (404) is noted, not treated as a failure.
+//!   (`--no-probe` skips it); a failed probe keeps the key and exits 8. A
+//!   key stored under a name the provider does not reference is not probed
+//!   (the probe would test the other key). An andromedad that does not
+//!   serve the providers list or the probe yet (404) is noted, not treated
+//!   as a failure.
 
-use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -25,15 +33,20 @@ use andromeda_core::{ProviderId, SecretName};
 use chrono::{DateTime, Utc};
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use super::Context;
 use crate::client::{Client, ClientError, Method};
 use crate::failure::{CliError, exit};
-use crate::messages::{KeysMsg, Msg};
+use crate::messages::{Code, KeysMsg, Msg};
 use crate::output::{Output, sanitize_line};
 
 /// Longest key (F01 §3.2's local check), and how much is read to tell.
 const MAX_KEY_BYTES: usize = 8192;
+const READ_LIMIT: usize = MAX_KEY_BYTES + 3;
+/// The shipped provider registry: the ids `keys add` accepts when
+/// andromedad does not list providers yet.
+const SHIPPED_PROVIDERS: &str = include_str!("../../../andromeda-gateway/builtin/providers.toml");
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum KeysCommand {
@@ -43,7 +56,7 @@ pub(crate) enum KeysCommand {
     /// List the stored keys: names, providers, when set, last probe. Key
     /// values are never shown.
     List,
-    /// Delete a stored key.
+    /// Delete a stored key (asks first; --yes does not).
     Rm(RmArgs),
 }
 
@@ -55,7 +68,8 @@ pub(crate) struct AddArgs {
     /// references.
     #[arg(long, value_name = "SECRET_NAME")]
     name: Option<String>,
-    /// Read the key from stdin (one trailing newline is removed).
+    /// Read the key from stdin when it is not a terminal (one trailing
+    /// newline is removed).
     #[arg(long, conflicts_with = "from_file")]
     stdin: bool,
     /// Read the key from a file that only its owner can read.
@@ -64,9 +78,6 @@ pub(crate) struct AddArgs {
     /// Do not probe the provider after storing the key.
     #[arg(long)]
     no_probe: bool,
-    /// Replace an existing key without asking.
-    #[arg(long)]
-    yes: bool,
     /// A key typed as an argument: refused, never repeated (F01 §3.5).
     #[arg(hide = true, num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
     stray: Vec<String>,
@@ -76,9 +87,6 @@ pub(crate) struct AddArgs {
 pub(crate) struct RmArgs {
     /// The key's name, as `andromeda keys list` shows it.
     name: String,
-    /// Delete without asking.
-    #[arg(long)]
-    yes: bool,
 }
 
 /// Runs `command`.
@@ -106,22 +114,30 @@ fn note(output: Output, message: KeysMsg) {
     output.note(&Msg::Keys(message));
 }
 
-/// The secret name `name`, or exit 2 before anything is sent.
+/// The secret name `name`, or exit 2 before anything is sent. The message
+/// does not repeat `name`: it could be a key in the wrong place.
 fn secret_name(output: Output, name: &str) -> Result<SecretName, CliError> {
-    SecretName::new(name).map_err(|_| {
-        failed(
-            output,
-            exit::USAGE,
-            &KeysMsg::BadName {
-                name: sanitize_line(name),
-            },
-        )
-    })
+    SecretName::new(name).map_err(|_| failed(output, exit::USAGE, &KeysMsg::BadName))
 }
 
 /// T10 §4.6.1's default: the provider id with `-` as `_`, then `_api_key`.
 fn default_name(provider: &ProviderId) -> String {
     format!("{}_api_key", provider.as_str().replace('-', "_"))
+}
+
+/// The ids of the shipped registry.
+fn shipped_ids() -> Vec<String> {
+    let parsed: toml::Table = toml::from_str(SHIPPED_PROVIDERS).unwrap_or_default();
+    parsed
+        .get("provider")
+        .and_then(toml::Value::as_array)
+        .map(|providers| {
+            providers
+                .iter()
+                .filter_map(|provider| provider.get("id")?.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether andromedad answered that it does not serve this request yet.
@@ -141,10 +157,13 @@ fn providers(context: &Context, client: &Client) -> Result<Option<Vec<Value>>, C
     }
 }
 
-/// The stored keys (`GET /v2/secrets`).
-fn secrets(context: &Context, client: &Client) -> Result<Vec<Value>, CliError> {
+/// `GET /v2/secrets`: its backend and the stored keys.
+fn secrets(context: &Context, client: &Client) -> Result<(Option<String>, Vec<Value>), CliError> {
     let answer = context.request(client, Method::Get, "/v2/secrets", None)?;
-    Ok(answer["secrets"].as_array().cloned().unwrap_or_default())
+    Ok((
+        answer["backend"].as_str().map(str::to_owned),
+        answer["secrets"].as_array().cloned().unwrap_or_default(),
+    ))
 }
 
 fn find<'a>(secrets: &'a [Value], name: &str) -> Option<&'a Value> {
@@ -170,25 +189,47 @@ fn when(value: &Value) -> Option<String> {
     Some(at.format("%Y-%m-%d %H:%M UTC").to_string())
 }
 
+/// Reads from fd 0 into a wiped buffer, never through std's stdin buffer:
+/// up to `limit` bytes, or (with `line`) up to and including a newline.
+fn read_stdin(limit: usize, line: bool) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let stdin = std::io::stdin();
+    // Reserved up front: growing would leave copies behind.
+    let mut out = Zeroizing::new(Vec::with_capacity(limit + 1));
+    let mut chunk = Zeroizing::new([0_u8; 512]);
+    while out.len() < limit {
+        let room = (limit - out.len()).min(chunk.len());
+        let read = match rustix::io::read(stdin.as_fd(), &mut chunk[..room]) {
+            Ok(read) => read,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..read]);
+        if line && chunk[..read].contains(&b'\n') {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Writes a prompt on stderr (even with `--quiet`) and reads one answer
 /// line from the terminal: `y` or `yes`, in any case, is yes.
 fn confirm(output: Output, prompt: &KeysMsg) -> Result<bool, CliError> {
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(output.render(&Msg::Keys(prompt.clone())).as_bytes());
     let _ = stderr.flush();
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .take(64)
-        .read_line(&mut line)
+    let line = read_stdin(64, true)
         .map_err(|error| CliError::runtime(format!("cannot read the answer: {error}")))?;
-    let answer = line.trim();
+    let answer = String::from_utf8_lossy(&line);
+    let answer = answer.trim();
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
 /// F01 §3.2's local check: 1 to 8192 bytes, each in `0x21..=0x7E`. The
 /// failure names a position, never a byte.
-fn check_key(bytes: &[u8]) -> Result<String, KeysMsg> {
+fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
     if bytes.is_empty() {
         return Err(KeysMsg::Empty);
     }
@@ -200,56 +241,49 @@ fn check_key(bytes: &[u8]) -> Result<String, KeysMsg> {
             position: index + 1,
         });
     }
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+    Ok(())
 }
 
-/// Removes one trailing newline (`\n`, or `\r\n`).
-fn chomp(mut bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.ends_with(b"\n") {
-        bytes.pop();
-        if bytes.ends_with(b"\r") {
-            bytes.pop();
-        }
+/// The length without one trailing newline (`\n`, or `\r\n`).
+fn chomped(bytes: &[u8]) -> usize {
+    match bytes {
+        [rest @ .., b'\r', b'\n'] | [rest @ .., b'\n'] => rest.len(),
+        _ => bytes.len(),
     }
-    bytes
 }
 
-/// Reads at most one byte more than a key may have.
-fn read_bounded(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_KEY_BYTES as u64 + 3)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// `--from-file`: a regular file its group and others cannot read,
-/// checked on the open file so it cannot be swapped in between.
-fn read_file(output: Output, path: &Path) -> Result<Vec<u8>, CliError> {
-    let shown = sanitize_line(&path.display().to_string());
+/// `--from-file`: a regular file its group and others cannot read, checked
+/// on the open file so it cannot be swapped in between; opened without
+/// blocking, so a FIFO is refused rather than waited on. The error never
+/// repeats the path: it could be a key in the wrong place.
+fn read_file(output: Output, path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let unreadable = |error: std::io::Error| {
         failed(
             output,
             exit::RUNTIME,
             &KeysMsg::FileUnreadable {
-                path: shown.clone(),
                 error: sanitize_line(&error.to_string()),
             },
         )
     };
-    let file = std::fs::File::open(path).map_err(unreadable)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(unreadable(std::io::Error::other("not a regular file")));
     }
     if meta.permissions().mode() & 0o077 != 0 {
-        return Err(failed(
-            output,
-            exit::USAGE,
-            &KeysMsg::FileExposed { path: shown },
-        ));
+        return Err(failed(output, exit::USAGE, &KeysMsg::FileExposed));
     }
-    read_bounded(file).map_err(unreadable)
+    let mut out = Zeroizing::new(Vec::with_capacity(READ_LIMIT + 1));
+    (&mut file)
+        .take(READ_LIMIT as u64)
+        .read_to_end(&mut out)
+        .map_err(unreadable)?;
+    Ok(out)
 }
 
 /// The terminal settings to put back if a signal ends the process while
@@ -310,14 +344,13 @@ fn restore_on_signals() -> Result<(), CliError> {
 
 /// Asks for the key on the terminal, echo off, until it passes the local
 /// check; end of input cancels.
-fn read_typed(output: Output, provider: &str) -> Result<String, CliError> {
+fn read_typed(output: Output, provider: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
     restore_on_signals()?;
     let terminal = |error: std::io::Error| {
         CliError::runtime(format!("cannot read the key from the terminal: {error}"))
     };
     loop {
-        let mut line = Vec::new();
-        let read = {
+        let mut line = {
             // Echo goes off before the prompt shows: nothing typed after
             // the prompt can be echoed.
             let _echo_off = EchoOff::new().map_err(terminal)?;
@@ -327,37 +360,23 @@ fn read_typed(output: Output, provider: &str) -> Result<String, CliError> {
             }));
             let _ = stderr.write_all(prompt.as_bytes());
             let _ = stderr.flush();
-            std::io::stdin()
-                .lock()
-                .take(MAX_KEY_BYTES as u64 + 3)
-                .read_until(b'\n', &mut line)
-                .map_err(terminal)?
+            read_stdin(READ_LIMIT, true).map_err(terminal)?
         };
-        if read == 0 {
+        if line.is_empty() {
             return Err(failed(output, exit::RUNTIME, &KeysMsg::Cancelled));
         }
-        if !line.ends_with(b"\n") && line.len() > MAX_KEY_BYTES {
+        if !line.ends_with(b"\n") && line.len() >= READ_LIMIT {
             // The rest of an over-long line must not pass for a new key.
-            skip_line().map_err(terminal)?;
+            let _echo_off = EchoOff::new().map_err(terminal)?;
+            while !read_stdin(4096, true).map_err(terminal)?.ends_with(b"\n") {}
             note(output, KeysMsg::TooLong);
             continue;
         }
-        match check_key(&chomp(line)) {
-            Ok(key) => return Ok(key),
+        let length = chomped(&line);
+        line.truncate(length);
+        match check_key(&line) {
+            Ok(()) => return Ok(line),
             Err(problem) => note(output, problem),
-        }
-    }
-}
-
-/// Discards the terminal input up to the end of the line.
-fn skip_line() -> std::io::Result<()> {
-    let _echo_off = EchoOff::new()?;
-    let mut stdin = std::io::stdin().lock();
-    loop {
-        let mut chunk = Vec::new();
-        let read = (&mut stdin).take(4096).read_until(b'\n', &mut chunk)?;
-        if read == 0 || chunk.ends_with(b"\n") {
-            return Ok(());
         }
     }
 }
@@ -367,11 +386,11 @@ fn read_key(
     output: Output,
     args: &AddArgs,
     provider: &str,
-) -> Result<(String, &'static str), CliError> {
-    let (bytes, source) = if let Some(path) = &args.from_file {
+) -> Result<(Zeroizing<Vec<u8>>, &'static str), CliError> {
+    let (mut bytes, source) = if let Some(path) = &args.from_file {
         (read_file(output, path)?, "file")
     } else if args.stdin {
-        let bytes = read_bounded(std::io::stdin().lock())
+        let bytes = read_stdin(READ_LIMIT, false)
             .map_err(|error| CliError::runtime(format!("cannot read stdin: {error}")))?;
         (bytes, "stdin")
     } else if std::io::stdin().is_terminal() {
@@ -379,20 +398,60 @@ fn read_key(
     } else {
         return Err(failed(output, exit::USAGE, &KeysMsg::NeedsInput));
     };
-    let key = check_key(&chomp(bytes)).map_err(|problem| failed(output, exit::USAGE, &problem))?;
-    Ok((key, source))
+    let length = chomped(&bytes);
+    bytes.truncate(length);
+    check_key(&bytes).map_err(|problem| failed(output, exit::USAGE, &problem))?;
+    Ok((bytes, source))
 }
 
-/// The provider's entry in `GET /v2/models/providers`, `None` (noted) when
-/// andromedad does not list providers yet; exit 7 when it is not
-/// registered (F01 §3.5).
+/// `{"value":…,"source":…}` as bytes in a wiped buffer. The key holds only
+/// `0x21..=0x7E` (checked), so `"` and `\` are all there is to escape.
+fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
+    let mut body = Zeroizing::new(Vec::with_capacity(2 * key.len() + 48));
+    body.extend_from_slice(b"{\"value\":\"");
+    for &byte in key {
+        if byte == b'"' || byte == b'\\' {
+            body.push(b'\\');
+        }
+        body.push(byte);
+    }
+    body.extend_from_slice(b"\",\"source\":\"");
+    body.extend_from_slice(source.as_bytes());
+    body.extend_from_slice(b"\"}");
+    body
+}
+
+/// No core file can hold the key: the process is not dumpable (Linux) and
+/// its core size limit is 0.
+fn no_core_dumps() {
+    let _ = rustix::process::setrlimit(
+        rustix::process::Resource::Core,
+        rustix::process::Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    );
+    #[cfg(target_os = "linux")]
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+}
+
+/// The provider's entry in `GET /v2/models/providers`, or `None` when
+/// andromedad does not list providers yet: then the provider must be a
+/// shipped one, or the name must be given (`--name`), so an unverified
+/// argument (perhaps a key) never becomes a secret's name. Exit 7 for a
+/// provider the list does not have (F01 §3.5). No message repeats the
+/// argument.
 fn registered(
     context: &Context,
     client: &Client,
     provider: &ProviderId,
+    named: bool,
 ) -> Result<Option<Value>, CliError> {
     let output = context.output;
     let Some(list) = providers(context, client)? else {
+        if !named && !shipped_ids().iter().any(|id| id == provider.as_str()) {
+            return Err(failed(output, exit::USAGE, &KeysMsg::ProviderUnverified));
+        }
         note(
             output,
             KeysMsg::ProvidersUnchecked {
@@ -408,7 +467,6 @@ fn registered(
         output,
         exit::NOT_FOUND,
         &KeysMsg::ProviderNotRegistered {
-            provider: provider.to_string(),
             registered: list
                 .iter()
                 .filter_map(|entry| entry["id"].as_str())
@@ -419,14 +477,15 @@ fn registered(
 }
 
 /// The name to store under: `--name`, else the one the provider
-/// references, else T10's default. Notes a `--name` the provider does not
-/// use, and a provider that is not enabled.
+/// references, else T10's default; and whether the probe would test this
+/// key (the provider references it). Notes a `--name` the provider does
+/// not use, and a provider that is not enabled.
 fn target_name(
     output: Output,
     args: &AddArgs,
     provider: &ProviderId,
     entry: Option<&Value>,
-) -> Result<SecretName, CliError> {
+) -> Result<(SecretName, bool), CliError> {
     let referenced = entry
         .and_then(|entry| entry["secret"].as_str())
         .and_then(|name| SecretName::new(name).ok());
@@ -434,6 +493,12 @@ fn target_name(
         (Some(name), _) => secret_name(output, name)?,
         (None, Some(referenced)) => referenced.clone(),
         (None, None) => secret_name(output, &default_name(provider))?,
+    };
+    let probes_this = match (&args.name, &referenced) {
+        (None, _) => true,
+        (Some(_), Some(referenced)) => *referenced == name,
+        // The provider's own name is unknown: the probe may test another.
+        (Some(_), None) => false,
     };
     if let (Some(referenced), Some(_)) = (&referenced, &args.name)
         && *referenced != name
@@ -443,7 +508,6 @@ fn target_name(
             KeysMsg::NameNotReferenced {
                 provider: provider.to_string(),
                 referenced: referenced.to_string(),
-                name: name.to_string(),
             },
         );
     }
@@ -455,23 +519,34 @@ fn target_name(
             },
         );
     }
-    Ok(name)
+    Ok((name, probes_this))
 }
 
-/// F01 §3.5: replacing a stored key asks on a terminal, and takes `--yes`
-/// without one (exit 6).
-fn may_replace(
+/// Before any key is read: the host app owns the keys on its platform
+/// (`backend = "host"`, exit 4), and replacing a stored key asks on a
+/// terminal or takes `--yes` without one (F01 §3.5, exit 6).
+fn may_store(
     context: &Context,
     client: &Client,
     args: &AddArgs,
     name: &SecretName,
 ) -> Result<(), CliError> {
     let output = context.output;
-    let secrets = secrets(context, client)?;
+    let (backend, secrets) = secrets(context, client)?;
+    if backend.as_deref() == Some("host") {
+        return Err(CliError {
+            exit: exit::PRINCIPAL,
+            code: Some("host_managed".to_owned()),
+            message: output.render(&Msg::Code {
+                code: Code::HostManaged,
+            }),
+            causes: Vec::new(),
+        });
+    }
     let Some(existing) = find(&secrets, name.as_str()) else {
         return Ok(());
     };
-    if args.yes {
+    if context.yes {
         return Ok(());
     }
     let interactive = !args.stdin && args.from_file.is_none() && std::io::stdin().is_terminal();
@@ -498,47 +573,35 @@ fn may_replace(
 /// `andromeda keys add`.
 fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
     let output = context.output;
+    no_core_dumps();
     if !args.stray.is_empty() {
         return Err(failed(output, exit::USAGE, &KeysMsg::OnCommandLine));
     }
-    let provider = ProviderId::new(args.provider.as_str()).map_err(|_| {
-        failed(
-            output,
-            exit::USAGE,
-            &KeysMsg::BadProvider {
-                provider: sanitize_line(&args.provider),
-            },
-        )
-    })?;
+    // Typed into --stdin on a terminal, the key would show.
+    if args.stdin && std::io::stdin().is_terminal() {
+        return Err(failed(output, exit::USAGE, &KeysMsg::StdinIsTerminal));
+    }
+    let provider = ProviderId::new(args.provider.as_str())
+        .map_err(|_| failed(output, exit::USAGE, &KeysMsg::BadProvider))?;
     if let Some(name) = &args.name {
         secret_name(output, name)?;
     }
     let client = context.client();
-    let entry = registered(context, &client, &provider)?;
-    let name = target_name(output, args, &provider, entry.as_ref())?;
-    may_replace(context, &client, args, &name)?;
+    let entry = registered(context, &client, &provider, args.name.is_some())?;
+    let (name, probes_this) = target_name(output, args, &provider, entry.as_ref())?;
+    may_store(context, &client, args, &name)?;
     let display = entry
         .as_ref()
         .and_then(|entry| entry["display_name"].as_str())
         .map_or_else(|| provider.to_string(), sanitize_line);
-    let (key, source) = read_key(output, args, &display)?;
     let stored = {
-        let body = json!({"value": key, "source": source});
+        let (key, source) = read_key(output, args, &display)?;
+        let body = put_body(&key, source);
         drop(key);
-        context.request(
-            &client,
-            Method::Put,
-            &format!("/v2/secrets/{name}"),
-            Some(&body),
-        )?
+        context.request_bytes(&client, Method::Put, &format!("/v2/secrets/{name}"), &body)?
     };
-    if let Some(path) = &args.from_file {
-        note(
-            output,
-            KeysMsg::DeleteFile {
-                path: sanitize_line(&path.display().to_string()),
-            },
-        );
+    if args.from_file.is_some() {
+        note(output, KeysMsg::DeleteFile);
     }
     if !output.json {
         output.line(&Msg::Keys(KeysMsg::Stored {
@@ -548,8 +611,16 @@ fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
     }
     let probe = if args.no_probe {
         None
-    } else {
+    } else if probes_this {
         probe(context, &client, &provider)?
+    } else {
+        note(
+            output,
+            KeysMsg::ProbeSkipped {
+                provider: provider.to_string(),
+            },
+        );
+        None
     };
     if output.json {
         Output::data(&json!({"stored": stored, "probe": probe}))?;
@@ -657,7 +728,7 @@ fn list(context: &Context) -> Result<(), CliError> {
         let body = context.request_raw(&client, Method::Get, "/v2/secrets", None)?;
         return Output::raw(&body);
     }
-    let secrets = secrets(context, &client)?;
+    let (_, secrets) = secrets(context, &client)?;
     let cell = |message: KeysMsg| output.render(&Msg::Keys(message));
     let mut rows = vec![
         cell(KeysMsg::Header)
@@ -705,7 +776,7 @@ fn remove(context: &Context, args: &RmArgs) -> Result<(), CliError> {
     let output = context.output;
     let name = secret_name(output, &args.name)?;
     let client = context.client();
-    let secrets = secrets(context, &client)?;
+    let (_, secrets) = secrets(context, &client)?;
     let Some(secret) = find(&secrets, name.as_str()) else {
         return Err(failed(
             output,
@@ -715,7 +786,7 @@ fn remove(context: &Context, args: &RmArgs) -> Result<(), CliError> {
             },
         ));
     };
-    if !args.yes {
+    if !context.yes {
         if !std::io::stdin().is_terminal() {
             return Err(failed(
                 output,
@@ -752,7 +823,7 @@ mod tests {
 
     #[test]
     fn the_local_check_names_positions_not_bytes() {
-        assert_eq!(check_key(b"sk-ant-123").unwrap(), "sk-ant-123");
+        assert_eq!(check_key(b"sk-ant-123"), Ok(()));
         assert_eq!(check_key(b""), Err(KeysMsg::Empty));
         assert_eq!(check_key(b"sk ant"), Err(KeysMsg::BadByte { position: 3 }));
         assert_eq!(
@@ -766,10 +837,26 @@ mod tests {
 
     #[test]
     fn one_trailing_newline_is_removed() {
-        assert_eq!(chomp(b"key\n".to_vec()), b"key");
-        assert_eq!(chomp(b"key\r\n".to_vec()), b"key");
-        assert_eq!(chomp(b"key\n\n".to_vec()), b"key\n");
-        assert_eq!(chomp(b"key".to_vec()), b"key");
+        assert_eq!(chomped(b"key\n"), 3);
+        assert_eq!(chomped(b"key\r\n"), 3);
+        assert_eq!(chomped(b"key\n\n"), 4);
+        assert_eq!(chomped(b"key"), 3);
+        assert_eq!(chomped(b""), 0);
+    }
+
+    #[test]
+    fn the_body_escapes_quotes_and_backslashes() {
+        let body = put_body(br#"a"b\c"#, "stdin");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed, json!({"value": "a\"b\\c", "source": "stdin"}));
+    }
+
+    #[test]
+    fn the_shipped_providers_are_known() {
+        let ids = shipped_ids();
+        for id in ["anthropic", "openai", "gemini", "openrouter"] {
+            assert!(ids.iter().any(|known| known == id), "{id}: {ids:?}");
+        }
     }
 
     #[test]

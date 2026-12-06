@@ -50,6 +50,9 @@ struct Cli {
     /// Do not print notes on stderr; errors are still printed.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Answer yes to confirmations: replace or delete without asking.
+    #[arg(long, global = true)]
+    yes: bool,
     /// Language of human-readable text: `zh` or `en`. Defaults to the
     /// locale (`LC_ALL`, `LC_MESSAGES`, `LANG`): Chinese when it starts with
     /// `zh`, English otherwise. JSON, error codes, commands and flags are
@@ -530,6 +533,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     let context = cmd::Context {
         output,
         socket: cli.socket.clone().unwrap_or_else(client::default_socket),
+        yes: cli.yes,
     };
     match cli.command {
         Command::Gate { command } => gate::run(command, &context.socket),

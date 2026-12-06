@@ -78,16 +78,19 @@
 [Keys::Empty] key 为空。
 [Keys::TooLong] key 超过 8192 字节。
 [Keys::BadByte] key 含空格或不可见字符（第 41 个字节）。请重新复制后再输入。
-[Keys::FileExposed] /tmp/key 的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。
-[Keys::FileUnreadable] 无法读取 /tmp/key：No such file or directory (os error 2)
-[Keys::DeleteFile] key 已保存；/tmp/key 不再需要，请现在删除。
-[Keys::BadProvider] Acme! 不是服务商 ID：小写字母、数字与 -，以字母开头，至多 32 个字符。
-[Keys::BadName] ../health 不是 key 名称：小写字母、数字与 _，以字母开头，至多 64 个字符。
-[Keys::ProviderNotRegistered] 未注册的服务商 acme。已注册：anthropic、openai。
-[Keys::ProviderNotRegistered] 未注册的服务商 acme。目前没有已注册的服务商。
+[Keys::FileExposed] key 文件的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。
+[Keys::FileUnreadable] 无法读取 key 文件：No such file or directory (os error 2)
+[Keys::DeleteFile] key 已保存；key 文件不再需要，请现在删除。
+[Keys::BadProvider] 服务商参数不是服务商 ID（小写字母、数字与 -，以字母开头，至多 32 个字符）。如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。
+[Keys::BadName] 名称不是 key 名称（小写字母、数字与 _，以字母开头，至多 64 个字符）。如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。
+[Keys::ProviderUnverified] andromedad 还不能列出服务商，而这不是 Andromeda 出厂的服务商：要照样存储，请用 --name 给出 key 的名称。
+[Keys::StdinIsTerminal] --stdin 读取经管道或重定向给出的 key；在终端上会显示你输入的内容。去掉 --stdin，按提示无回显输入。
+[Keys::ProviderNotRegistered] 这个服务商未注册。已注册：anthropic、openai。
+[Keys::ProviderNotRegistered] 这个服务商未注册。目前没有已注册的服务商。
 [Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对 anthropic 是否已注册。
 [Keys::ProviderDisabled] 服务商 local 未启用。运行 `andromeda setup` 选择它即可一并启用。
-[Keys::NameNotReferenced] anthropic 当前引用 anthropic_api_key；--name 只存储 spare_key，不改变引用（改引用需要修改 providers.toml）。
+[Keys::NameNotReferenced] anthropic 当前引用 anthropic_api_key；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。
+[Keys::ProbeSkipped] 未探测：探测 anthropic 检验的是它引用的 key，不是刚存入的这个。
 [Keys::ReplacePrompt] anthropic_api_key 已存在（录入于 2026-12-03 15:02 UTC），替换？[y/N] 
 [Keys::ReplacePrompt] anthropic_api_key 已存在，替换？[y/N] 
 [Keys::ExistsNeedsYes] anthropic_api_key 已存在。没有可以确认的终端时，替换需要带 --yes。
