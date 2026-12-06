@@ -75,6 +75,14 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
   - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`overlay_dropped` 有值时提示操作员。
   - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。
 
+**实现（T08-1）**：出厂层的内容在 [`crates/andromeda-harness/defaults/`](../../../crates/andromeda-harness/defaults)，构建镜像时装到 `/usr/lib/andromeda/defaults/harness/`（T12 §4.4）。测试在 [`tests/defaults.rs`](../../../crates/andromeda-harness/tests/defaults.rs)。
+
+- **`harness.toml`**：逐项写明内置默认值，测试要求解析结果与只写 `schema = 1` 时完全相同。
+- **`packages.toml`**：空表，附示例注释。
+- **`models/providers.toml`、`models/routes.toml`**：只有 `schema = 1` 和注释的占位文件，T05 编译出来没有额外的服务商，也没有路由。
+- **策略**：不在这里。T02 的五个出厂策略文件由构建从 `andromeda-policy` 装进 `policy/`，构建会拒绝这里出现 `policy/`。
+- **测试**：每个文件都必须能被归类表映射，并通过启动时的检查（T08-14）。
+
 ### 4.2 脚手架目录与归类表
 
 变更里每个文件的路径决定它属于哪类能力、在哪一环、是否算可执行内容。**归类只看路径与内容，不采信提案方的说法。**
@@ -683,6 +691,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T08-1 | 出厂脚手架内容（默认 `harness.toml`、默认策略、默认服务商与路由的占位） | T02、T05 的清单定义 | M1 | 2 人日 |
+
 | T08-2 | 清单类型与解析：`harness.toml`、`tool.toml`、`packages.toml` | T01 | M1 | 3 人日 |
 | T08-3 | 代际存储：对象库、清单、元数据、`current` 指针、首次启动建第 1 代 | — | M1 | 4 人日 |
 | T08-4 | 物化与符号链接切换；`GET /v2/harness` | T08-3 | M1 | 3 人日 |

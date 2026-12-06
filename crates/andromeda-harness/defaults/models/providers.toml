@@ -1,0 +1,10 @@
+# Providers added to the built-in registry (T05 §4.4). Ring 1: a new
+# upstream host is new egress and needs confirmation. Keys never go here;
+# they are entered through the control plane (`andromeda secrets`).
+schema = 1
+
+# [[provider]]
+# id = "example"
+# family = "openai"
+# base_url = "https://api.example.com"
+# secret = "example_api_key"
