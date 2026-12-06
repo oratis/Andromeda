@@ -7,14 +7,14 @@
 //! literal with a port is written in brackets. [`egress_hosts`] produces the
 //! snapshot stored with an authorized `allowlist` execution;
 //! [`generation_egress_hosts`] the live list for `svc-*` and `harness-*`
-//! credentials and operator executions.
+//! credentials and operator executions; [`denied_address`] checks each
+//! address a granted name resolves to.
 
 use std::net::IpAddr;
 
-use andromeda_core::{ConfirmationPolicy, Envelope, HostPattern, Resource};
-use chrono::{DateTime, Utc};
+use andromeda_core::{ConfirmationPolicy, Envelope, GrantSource, HostPattern, Resource, Usage};
 
-use crate::evaluate::{deny_host_hit, normalize_host};
+use crate::evaluate::{EvalContext, deny_host_hit, normalize_host};
 use crate::rules::RuleSet;
 
 /// The answer for one destination (the executor's `egress::Decision`).
@@ -76,15 +76,42 @@ fn parse_entry(text: &str) -> Option<(HostPattern, Option<u16>, Option<IpAddr>)>
     Some((pattern, port, literal))
 }
 
-/// The hosts of the envelope's `Network` grants live at `now`: the snapshot
-/// an authorized `allowlist` execution keeps for its whole run
-/// (`AuthorizedExecute.egress_hosts`, T06 §4.9.3, T02 §4.11).
+/// The snapshot an authorized `allowlist` execution keeps for its whole
+/// run (`AuthorizedExecute.egress_hosts`, T06 §4.9.3, T02 §4.11): the hosts
+/// of the envelope's `Network` grants that a `NetworkRequest` in the same
+/// context `ctx` (the one the execution was authorized in) could use
+/// without asking. Nobody can confirm a proxied connection, so a grant is
+/// left out unless `evaluate` would take it and let it pass unasked:
+/// issued to `ctx.principal` for this session, live at `ctx.now`, within
+/// its budget, with `never` confirmation or a `once_per_session` one
+/// already confirmed, and, in a tainted session, from the generation (the
+/// taint floor asks for anything else).
+///
+/// It is not the `harness-*` list, which takes only `Approval` grants.
 #[must_use]
-pub fn egress_hosts(envelope: &Envelope, now: DateTime<Utc>) -> Vec<String> {
+pub fn egress_hosts(envelope: &Envelope, ctx: &EvalContext<'_>) -> Vec<String> {
     let mut hosts = Vec::new();
+    if envelope.issued_to != ctx.principal {
+        return hosts;
+    }
+    let unused = Usage::default();
+    let tainted = ctx.taint.is_tainted();
     for grant in &envelope.grants {
-        let live = grant.issued_at <= now && grant.expires_at.is_none_or(|e| now < e);
-        if let (true, Resource::Network { host, port }) = (live, &grant.resource)
+        let usable = grant.issued_to == ctx.principal
+            && grant.session.is_none_or(|s| s == envelope.session)
+            && grant.issued_at <= ctx.now
+            && grant.expires_at.is_none_or(|e| ctx.now < e)
+            && grant.budget.as_ref().is_none_or(|b| {
+                b.exhausted_by(ctx.grant_usage.get(&grant.id).unwrap_or(&unused))
+                    .is_none()
+            })
+            && match grant.confirmation {
+                ConfirmationPolicy::Never => true,
+                ConfirmationPolicy::OncePerSession => ctx.confirmed_grants.contains(&grant.id),
+                ConfirmationPolicy::Always => false,
+            }
+            && (!tainted || matches!(grant.source, GrantSource::Generation { .. }));
+        if let (true, Resource::Network { host, port }) = (usable, &grant.resource)
             && let Some(text) = entry(host, *port)
             && !hosts.contains(&text)
         {
@@ -153,10 +180,23 @@ pub fn decide_egress(
             continue;
         };
         if pattern.covers(entry_port, host, Some(port)) {
+            // As requested, not canonical: the proxy compares it with the
+            // resolved address, and `::ffff:a.b.c.d` resolves to itself.
             return EgressDecision::Allow {
-                literal: literal.filter(|ip| Some(*ip) == requested_ip),
+                literal: literal
+                    .filter(|ip| Some(*ip) == requested_ip)
+                    .and(host.parse::<IpAddr>().ok()),
             };
         }
     }
     deny("not_granted")
+}
+
+/// The `deny_host` rule (Ring 0 or Ring 1) that a resolved address hits on
+/// `port`, if any. The proxy calls it for every address a host resolves to
+/// before connecting, so a granted name (or any name under `full`) cannot
+/// reach an address a rule denies (T06 §4.9.3).
+#[must_use]
+pub fn denied_address(rules: &RuleSet, addr: IpAddr, port: u16) -> Option<String> {
+    deny_host_hit(rules.compiled(), &addr.to_string(), Some(port)).map(str::to_owned)
 }

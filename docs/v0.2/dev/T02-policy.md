@@ -589,11 +589,17 @@ evaluate(rules, env, req, ctx):
 `manager = other` 只有操作员签发的授权能覆盖。
 
 **现状（出网代理的判定，T06 §4.9.3）**：[`egress.rs`](../../../crates/andromeda-policy/src/egress.rs) 供 `andromedad` 实现执行器的 `EgressPolicy`（执行器因此不依赖本 crate）。
-允许列表统一写成字符串：`host` 或 `.后缀`，只允许某端口时带 `:端口`，带端口的 IPv6 字面量写在方括号里。`egress_hosts(envelope, now)` 给出信封里当时有效的 `Network` 授权快照，
-T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定；`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+允许列表统一写成字符串：`host` 或 `.后缀`，只允许某端口时带 `:端口`，带端口的 IPv6 字面量写在方括号里。`egress_hosts(envelope, ctx)` 给出 `Network` 授权的快照，
+T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定。`ctx` 是批准这次执行时的同一个 `EvalContext`；
+代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
+发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
+信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
 （代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*`、`harness-*` 与 operator 的执行逐次判定。`decide_egress(rules, allowed, host, port)` 依次检查：
 主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
-都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`，只有这种情况代理才放行禁止网段里的地址。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)。
+都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
+`denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
+判定本身不写审计，`Allow` 也不带授权 ID；接线（T03-7、T04-4）给每个判定写审计。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)：
+快照里没有需要确认的、被污染会话里非代际来源的、其他主体或会话的、预算用完的授权，解析出的地址也查 `deny_host`。
 
 ### 4.12 L3 确认摘要
 
@@ -772,6 +778,9 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
    子信封的会话预算取父模板预算。决定后由 T03 实现记账，再放开这条拒绝。
 9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
+11. **harness 自己的出网跳过个人姿态的逐会话确认。** `generation_egress_hosts` 不看模板的 `egress_confirmation`：个人会话的信封对 `@egress` 要求 `once_per_session`，
+   但 LISA 经代理的流量（`harness-*` 凭据）按当前代际 `[[egress]]` 逐次判定，不经这次确认。这与 T06 §4.9.3 的表格一致，属于 T02/T06 层面的设计问题，待定：
+   个人姿态下 `harness-*` 列表是否只取 `confirmation = never` 且模板未要求确认的条目。
 
 ## 10. 对共享约定的修改建议
 
