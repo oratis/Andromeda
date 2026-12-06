@@ -633,6 +633,102 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    /// T02 §4.10 rows 3–9 for a change (rows 1 and 2, Ring 0 and grant
+    /// coverage, are the risk floor and the coverage check above): the
+    /// confirmation it needs, or `None` for row 3, which overrides the
+    /// taint floor too. Every Ask is `always`; `once_per_session` never
+    /// applies to a change.
+    fn ring_table(
+        &self,
+        c: &andromeda_core::ChangeClassification,
+        out: &mut Outcome<'_>,
+    ) -> Option<ConfirmationPolicy> {
+        use andromeda_core::{ChangeDirection, PrincipalSeparation, Ring};
+        let tainted = self.ctx.taint.is_tainted();
+        // Row 3: the operator's own proposal, when principals are separate.
+        if self.ctx.principal == Principal::Operator
+            && self.ctx.posture.principal_separation == PrincipalSeparation::Full
+        {
+            // What it overrides no longer explains the decision.
+            out.reasons.retain(|(c, _)| {
+                !matches!(c, ReasonCode::ModeAskMutating | ReasonCode::TaintedSession)
+            });
+            out.note(ReasonCode::OperatorProposed, "proposed by the operator");
+            return None;
+        }
+        Some(match c.ring {
+            Ring::Ring0 => ConfirmationPolicy::Always,
+            // Row 4: a tainted session's Ring 1 change, whatever its direction.
+            Ring::Ring1 if tainted => {
+                out.note(
+                    ReasonCode::TaintedSession,
+                    "the session has read untrusted content",
+                );
+                ConfirmationPolicy::Always
+            }
+            // Row 5.
+            Ring::Ring1 if c.direction == ChangeDirection::Loosen => {
+                out.note(ReasonCode::Ring1Loosen, "the change loosens Ring 1 rules");
+                ConfirmationPolicy::Always
+            }
+            // Row 6 (tighten or neutral) only for a change that carries
+            // none of rows 7–8's content: a "tightening" Ring 1 change with
+            // executable content, new egress, secret references or packages
+            // asks as Ring 2 would (G-S3).
+            Ring::Ring1 | Ring::Ring2 => Self::content_policy(c, tainted, out),
+        })
+    }
+
+    /// Rows 7–9 (and row 6's guard): `always` for executable content
+    /// (with `tainted_session` beside it when tainted), else for added
+    /// egress, secret references or packages; otherwise `never`.
+    fn content_policy(
+        c: &andromeda_core::ChangeClassification,
+        tainted: bool,
+        out: &mut Outcome<'_>,
+    ) -> ConfirmationPolicy {
+        // Row 7.
+        if c.executable {
+            out.note(
+                ReasonCode::ExecutableContent,
+                "the change adds executable content",
+            );
+            if tainted {
+                out.note(
+                    ReasonCode::TaintedSession,
+                    "the session has read untrusted content",
+                );
+            }
+            return ConfirmationPolicy::Always;
+        }
+        // Row 8.
+        let mut ask = false;
+        for (on, code, what) in [
+            (
+                !c.adds_egress.is_empty(),
+                ReasonCode::AddsEgress,
+                "egress hosts",
+            ),
+            (
+                !c.adds_secret_refs.is_empty(),
+                ReasonCode::AddsSecretRef,
+                "secret references",
+            ),
+            (!c.packages.is_empty(), ReasonCode::AddsPackage, "packages"),
+        ] {
+            if on {
+                ask = true;
+                out.note(code, format!("the change adds {what}"));
+            }
+        }
+        // Rows 6 and 9: everything else is allowed.
+        if ask {
+            ConfirmationPolicy::Always
+        } else {
+            ConfirmationPolicy::Never
+        }
+    }
+
     #[allow(clippy::too_many_lines)] // one function per T02 §4.7 step block reads worse
     fn action(&self, action: &Action, planned: &mut Planned) -> Outcome<'a> {
         self.steps(action, planned).finish()
@@ -905,10 +1001,21 @@ impl<'a> Evaluator<'a> {
                     "the change does not match the stored change and its classification",
                 ),
             }
-            need = ConfirmationPolicy::Always;
+            // Row 3 overrides what came before; rows 4–9 only add to it.
+            need = match self.ring_table(classification, &mut out) {
+                Some(table) => need.stricter(table),
+                None => ConfirmationPolicy::Never,
+            };
         }
         let (confirm, rule) = self.confirm_policy(action);
         need = need.stricter(confirm);
+        // A change is never confirmed once for the session (§4.10): whatever
+        // asked once (the mode, the harness grant, a rule) asks every time.
+        if matches!(action, Action::HarnessChange { .. })
+            && need == ConfirmationPolicy::OncePerSession
+        {
+            need = ConfirmationPolicy::Always;
+        }
         if let Some(rule) = rule
             && !matches!(action, Action::ModelCall { .. })
         {

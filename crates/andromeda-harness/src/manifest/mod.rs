@@ -1,11 +1,12 @@
-//! Manifests this module defines (T08 §4.3): `harness.toml`, `tools/<name>/tool.toml`
-//! and `packages.toml`. Every table rejects unknown keys; semantic rules run
+//! Manifests this module defines (T08 §4.3): `harness.toml`, `tools/<name>/tool.toml`,
+//! `packages.toml` and `services/<name>.toml` (T04 §4.6). Every table rejects unknown keys; semantic rules run
 //! after parsing. Manifests are Ring 1 or Ring 2 content written by the
 //! capability store, so every rule here is also a defence against a
 //! conversation that tries to smuggle something in.
 
 pub mod harness;
 pub mod packages;
+pub mod service;
 pub mod tool;
 
 use std::path::{Component, Path};

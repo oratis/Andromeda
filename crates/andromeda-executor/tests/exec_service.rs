@@ -18,7 +18,7 @@ use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
     Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, Exit, ExitUsage,
     HelperCapabilities, HelperMessage, InetRule, KillAllOk, LandlockStatus, LiveSpawn, ProfileName,
-    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
+    PtySize, Signal, SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
 };
 use andromeda_executor::service::action_digest;
 use andromeda_executor::spawner::{ControlEvent, ProcessConnection, ProcessControl, ProcessEvent};
@@ -60,6 +60,69 @@ struct FakeBackend {
 struct FakeLog {
     signals: Mutex<Vec<Signal>>,
     closed: AtomicBool,
+    /// Terminal input and sizes, in order (T06-18).
+    input: Mutex<Vec<u8>>,
+    resizes: Mutex<Vec<PtySize>>,
+    /// `hangup` messages received.
+    hangups: AtomicU64,
+}
+
+/// How a fake terminal program treats its input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// Reads it: every frame is answered `pty_written` and echoed.
+    Reads,
+    /// Never reads it: nothing is ever answered, as when the terminal's
+    /// buffers are full.
+    Deaf,
+}
+
+/// A terminal program: `prompt`, then every line of input echoed until
+/// `exit\r`. Signals end it as for the other programs; a `hangup` is
+/// logged, and the program keeps running until a signal, as one that
+/// ignores `SIGHUP` until the helper's kill.
+async fn terminal(
+    id: SpawnId,
+    events: &mpsc::Sender<ProcessEvent>,
+    control: &mut mpsc::Receiver<ProcessControl>,
+    log: &FakeLog,
+    prompt: &[u8],
+    reader: Reader,
+) {
+    let _ = events.send(ProcessEvent::Pty(prompt.to_vec())).await;
+    loop {
+        match control.recv().await {
+            Some(ProcessControl::Pty(bytes)) => {
+                log.input.lock().unwrap().extend_from_slice(&bytes);
+                if reader == Reader::Deaf {
+                    continue;
+                }
+                let len = u32::try_from(bytes.len()).unwrap();
+                let _ = events.send(ProcessEvent::PtyWritten(len)).await;
+                if bytes == b"exit\r" {
+                    let _ = events.send(exit(id, Some(0), None, false)).await;
+                    return;
+                }
+                let _ = events.send(ProcessEvent::Pty(bytes)).await;
+            }
+            Some(ProcessControl::Resize(size)) => log.resizes.lock().unwrap().push(size),
+            Some(ProcessControl::Hangup) => {
+                log.hangups.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(ProcessControl::Signal(signal, _)) => {
+                log.signals.lock().unwrap().push(signal);
+                let _ = events
+                    .send(exit(id, None, Some(signal.as_str()), false))
+                    .await;
+                return;
+            }
+            Some(_) => {}
+            None => {
+                log.closed.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
 }
 
 fn applied(request: &SpawnRequest) -> Applied {
@@ -92,6 +155,7 @@ fn applied(request: &SpawnRequest) -> Applied {
         }),
         cgroup: true,
         hidden_ok: true,
+        caps: Vec::new(),
     }
 }
 
@@ -200,6 +264,13 @@ async fn script(
             let _ = events.send(exit(id, Some(0), None, false)).await;
         }
         "stubborn" => wait_for_signal(id, &events, &mut control, &log, true).await,
+        "term" => terminal(id, &events, &mut control, &log, b"$ ", Reader::Reads).await,
+        "deaf" => terminal(id, &events, &mut control, &log, b"$ ", Reader::Deaf).await,
+        // A terminal that prints past the response budget at once.
+        "termbig" => {
+            let prompt = vec![b't'; 24];
+            terminal(id, &events, &mut control, &log, &prompt, Reader::Reads).await;
+        }
         _ => wait_for_signal(id, &events, &mut control, &log, false).await,
     }
 }
@@ -492,6 +563,7 @@ async fn world_custom(
         tool_account: "agent".into(),
         tool_home: root.join("ws/.home"),
         kernel_uid: 950,
+        egress: None,
     };
     let mut config = config;
     edit(&mut config);
@@ -545,6 +617,7 @@ fn request(action: Action, call: Option<(SessionId, CallId)>) -> ExecRequest {
         profile: None,
         stdin: StdinMode::None,
         tty: false,
+        tty_size: None,
     }
 }
 
@@ -575,6 +648,7 @@ fn authorize(w: &World, action: &Action, decided_at: DateTime<Utc>) -> (SessionI
             posture_digest: w.ctx.posture_digest(),
             consumed_by: None,
             granted_personal: vec![],
+            egress_hosts: vec!["registry.npmjs.org".into()],
         },
     );
     ids
@@ -625,6 +699,7 @@ async fn an_operator_command_runs_and_is_audited() {
             ExecEvent::Started { .. } => "started",
             ExecEvent::Stdout(_) => "stdout",
             ExecEvent::Stderr(_) => "stderr",
+            ExecEvent::Pty(_) => "pty",
             ExecEvent::Keepalive { .. } => "keepalive",
             ExecEvent::Truncated { .. } => "truncated",
             ExecEvent::Exit(_) => "exit",
@@ -832,11 +907,12 @@ async fn stop_sandbox_and_concurrency_refusals() {
         ),
         ("sandbox_unavailable", Some("nope"))
     );
+    // A terminal is the operator's alone (T06-18).
     let mut tty = request(execute(&w, "echo", &[]), None);
     tty.tty = true;
     assert_eq!(
         w.service
-            .start(ExecOrigin::Operator, tty)
+            .start(ExecOrigin::Kernel, tty)
             .await
             .err()
             .unwrap()
@@ -922,6 +998,7 @@ fn config_like(w: &World) -> ExecConfig {
         tool_account: "agent".into(),
         tool_home: w.root.join("ws/.home"),
         kernel_uid: 950,
+        egress: None,
     }
 }
 
@@ -951,8 +1028,15 @@ async fn output_over_the_budget_is_truncated_and_spilled() {
         .unwrap();
     assert_eq!(truncated.0, 10);
     let spill = truncated.1.unwrap();
-    assert_eq!(std::fs::read(&spill.stdout).unwrap(), vec![b'x'; 14]);
-    assert_eq!(std::fs::read(&spill.stderr).unwrap(), vec![0xff, 0xfe]);
+    assert_eq!(spill.pty, None);
+    assert_eq!(
+        std::fs::read(spill.stdout.unwrap()).unwrap(),
+        vec![b'x'; 14]
+    );
+    assert_eq!(
+        std::fs::read(spill.stderr.unwrap()).unwrap(),
+        vec![0xff, 0xfe]
+    );
     let exit = last_exit(&events);
     assert!(exit.truncated);
     assert_eq!(
@@ -1711,7 +1795,7 @@ async fn spills_get_the_harness_group_and_expire() {
             _ => None,
         })
         .unwrap();
-    let meta = std::fs::metadata(&spill.stdout).unwrap();
+    let meta = std::fs::metadata(spill.stdout.as_ref().unwrap()).unwrap();
     assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o640));
     // An old spill directory goes when the service opens.
     let spill_dir = w.root.join("home/cache/exec");
@@ -1736,10 +1820,11 @@ async fn spills_get_the_harness_group_and_expire() {
     .await
     .unwrap();
     assert!(!old.exists());
-    assert!(spill.stdout.exists());
+    assert!(spill.stdout.unwrap().exists());
 }
 
 /// Every wire shape of `/v2/exec` and `/signal`, byte for byte (00 §8).
+#[allow(clippy::too_many_lines)] // one literal per wire shape
 fn every_wire_line() -> Vec<String> {
     use andromeda_executor::api::{
         ExecState, ExitError, ExitEvent, LimitMechanism, LimitsApplied, NetworkEnforcement,
@@ -1778,6 +1863,7 @@ fn every_wire_line() -> Vec<String> {
                 processes: LimitMechanism::Cgroup,
                 cpu_seconds: Some(60),
             },
+            tty: None,
             audit_seq: Some(7),
         },
         ExecEvent::Stdout(OutputEvent {
@@ -1790,8 +1876,9 @@ fn every_wire_line() -> Vec<String> {
             exec: id,
             streamed_bytes: 1_048_576,
             spill: Some(SpillPaths {
-                stdout: "/var/lib/andromeda/cache/exec/x/stdout".into(),
-                stderr: "/var/lib/andromeda/cache/exec/x/stderr".into(),
+                stdout: Some("/var/lib/andromeda/cache/exec/x/stdout".into()),
+                stderr: Some("/var/lib/andromeda/cache/exec/x/stderr".into()),
+                pty: None,
             }),
         },
         ExecEvent::Exit(Box::new(ExitEvent {
@@ -1807,6 +1894,7 @@ fn every_wire_line() -> Vec<String> {
             leftovers_killed: 0,
             stdout_bytes: 0,
             stderr_bytes: 0,
+            pty_bytes: None,
             truncated: false,
             spill_bytes: 0,
             spill_dropped_bytes: 0,
@@ -1838,6 +1926,78 @@ fn every_wire_line() -> Vec<String> {
         )
         .unwrap(),
     );
+    lines.extend(terminal_wire_lines(id, at));
+    lines
+}
+
+/// The terminal's wire shapes (T06-18): `started` with its size, `pty`
+/// output, the one spill file, `pty_bytes`, and the `/resize` body.
+fn terminal_wire_lines(id: SpawnId, at: DateTime<Utc>) -> Vec<String> {
+    use andromeda_executor::api::{
+        ExitEvent, LimitMechanism, LimitsApplied, NetworkEnforcement, OutputEvent, SpillPaths,
+    };
+    let events = [
+        ExecEvent::Started {
+            exec: id,
+            pid: 4243,
+            program: "/usr/bin/bash".into(),
+            started_at: at,
+            attestation: andromeda_core::IsolationAttestation {
+                level: andromeda_core::IsolationLevel::Sandbox,
+                features: [andromeda_core::SandboxFeature::UidSeparation]
+                    .into_iter()
+                    .collect(),
+                boundary: MachineBoundary::Container,
+                backend: "linux-uid".into(),
+            },
+            network_enforcement: NetworkEnforcement::Kernel,
+            limits_applied: LimitsApplied {
+                memory: LimitMechanism::Cgroup,
+                processes: LimitMechanism::Cgroup,
+                cpu_seconds: None,
+            },
+            tty: Some(PtySize::new(24, 80).unwrap()),
+            audit_seq: Some(9),
+        },
+        ExecEvent::Pty(OutputEvent {
+            exec: id,
+            seq: 1,
+            data: Some("$ \u{1b}[1mls\u{1b}[0m\r\n".into()),
+            data_b64: None,
+        }),
+        ExecEvent::Truncated {
+            exec: id,
+            streamed_bytes: 1_048_576,
+            spill: Some(SpillPaths {
+                stdout: None,
+                stderr: None,
+                pty: Some("/var/lib/andromeda/cache/exec/x/pty".into()),
+            }),
+        },
+        ExecEvent::Exit(Box::new(ExitEvent {
+            exec: id,
+            reason: ExitReason::Exited,
+            exit_code: Some(0),
+            signal: None,
+            wall_ms: 61_000,
+            cpu_user_ms: Some(40),
+            cpu_sys_ms: Some(20),
+            memory_peak_bytes: Some(4_194_304),
+            oom_killed: false,
+            leftovers_killed: 0,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            pty_bytes: Some(1_050_000),
+            truncated: true,
+            spill_bytes: 1424,
+            spill_dropped_bytes: 0,
+            error: None,
+            audit_seq: Some(10),
+        })),
+    ];
+    let mut lines: Vec<String> = events.iter().map(|e| e.to_line().unwrap()).collect();
+    let resize: PtySize = serde_json::from_str(r#"{"rows":50,"cols":132}"#).unwrap();
+    lines.push(serde_json::to_string(&resize).unwrap());
     lines
 }
 
@@ -1896,6 +2056,7 @@ async fn audit_records_have_a_fixed_shape() {
             "program_resolved",
             "session",
             "spawn_ms",
+            "tty",
             "write_roots"
         ]
     );
@@ -1965,5 +2126,1137 @@ async fn a_personal_posture_without_mounts_starts_without_hiding() {
         };
         assert!(!attestation.features.contains(&hidden));
         assert_eq!(last_exit(&events).exit_code, Some(0));
+    }
+}
+
+/// `allowlist` and `full` executions get a proxy credential of their own:
+/// the envelope's hosts for an authorized `allowlist`, any host for
+/// `full`; it is void once the process ends (T06 §4.9.3).
+#[tokio::test]
+async fn proxied_executions_get_a_credential_that_dies_with_them() {
+    use andromeda_executor::egress::{CredentialTable, EgressGrant};
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+    })
+    .await;
+    let mut action = execute(&w, "sleep", &[]);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let ids = authorize(&w, &action, Utc::now());
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await
+        .unwrap();
+    while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    let url = spawned.env["HTTPS_PROXY"].clone();
+    assert_eq!(spawned.env["http_proxy"], url);
+    let rest = url.strip_prefix("http://").unwrap();
+    let (user, rest) = rest.split_once(':').unwrap();
+    let (password, listen) = rest.split_once('@').unwrap();
+    assert_eq!(
+        (user, listen),
+        (
+            format!("exec-{}", spawned.spawn_id).as_str(),
+            "127.0.0.1:7780"
+        )
+    );
+    let holder = table.authenticate(user, password).unwrap();
+    assert_eq!(
+        holder.grant,
+        EgressGrant::Hosts(vec!["registry.npmjs.org".into()])
+    );
+    w.service
+        .signal(
+            spawned.spawn_id,
+            Principal::Harness,
+            Signal::Term,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    assert!(table.authenticate(user, password).is_none());
+    let finished = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == "exec.finished")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        finished.data["egress"],
+        serde_json::json!({"connections": 0, "bytes": 0, "denied": 0})
+    );
+    // `exec.started` counts the snapshot's hosts (#158 review: always 0).
+    let started = w.audit.events.lock().unwrap()[0].clone();
+    assert_eq!(started.data["network"]["allow_hosts"], serde_json::json!(1));
+
+    // `none` gets no proxy variables; `full` gets a credential for any host.
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &[]), None),
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    assert!(!spawned.env.contains_key("HTTPS_PROXY"));
+}
+
+/// The #158 review, minor 3: `full` gets a credential for any host and an
+/// operator's `allowlist` one decided live; a start refused after its
+/// credential was issued (the call was consumed in the meantime) leaves no
+/// live credential behind.
+#[tokio::test]
+async fn credentials_follow_the_need_and_die_with_a_refused_start() {
+    use andromeda_executor::egress::{CredentialTable, EgressGrant};
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+    })
+    .await;
+    for (need, grant, allow_hosts) in [
+        (NetworkNeed::Full, EgressGrant::Any, serde_json::Value::Null),
+        (
+            NetworkNeed::Allowlist,
+            EgressGrant::Live,
+            serde_json::Value::Null,
+        ),
+    ] {
+        let mut action = execute(&w, "sleep", &[]);
+        if let Action::Execute { network, .. } = &mut action {
+            *network = need;
+        }
+        let mut stream = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .unwrap();
+        while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+        let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+        let url = spawned.env["HTTPS_PROXY"].clone();
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        assert_eq!(table.authenticate(user, password).unwrap().grant, grant);
+        let started = w
+            .audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e.kind == "exec.started")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            started.data["network"]["allow_hosts"], allow_hosts,
+            "{need:?}"
+        );
+        w.service
+            .signal(
+                spawned.spawn_id,
+                Principal::Operator,
+                Signal::Term,
+                SignalTarget::Group,
+            )
+            .await
+            .unwrap();
+        collect(&mut stream).await;
+        assert!(table.authenticate(user, password).is_none(), "{need:?}");
+    }
+    assert_eq!(table.live_count(), 0);
+
+    let mut action = execute(&w, "sleep", &[]);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let ids = authorize(&w, &action, Utc::now());
+    w.calls.steal.store(true, Ordering::SeqCst);
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await;
+    w.calls.steal.store(false, Ordering::SeqCst);
+    assert!(refused.is_err());
+    assert_eq!(table.live_count(), 0, "the issued credential was revoked");
+}
+
+/// A8, second half (T06 §6; untested until the #159 review): a `cwd` that
+/// is a link in the workspace to `LISA_HOME` or the kernel directory is
+/// resolved first and refused as outside the profile (400), like the
+/// directory itself.
+#[tokio::test]
+async fn a_cwd_linked_into_a_deny_root_is_refused() {
+    let w = world().await;
+    std::fs::create_dir_all(w.root.join("home/lisa")).unwrap();
+    for (link, target) in [("l", "home/lisa"), ("k", "home/kernel")] {
+        let at = w.root.join("ws/app").join(link);
+        std::os::unix::fs::symlink(w.root.join(target), &at).unwrap();
+        let mut action = execute(&w, "pwd", &[]);
+        if let Action::Execute { cwd, .. } = &mut action {
+            *cwd = at;
+        }
+        let refused = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, andromeda_executor::ExecError::BadRequest(m) if m.contains("outside the profile")),
+            "{link}: {refused:?}"
+        );
+    }
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Terminals (T06-18)
+// ---------------------------------------------------------------------------
+
+fn tty_request(w: &World, program: &str, size: Option<PtySize>) -> ExecRequest {
+    let mut r = request(execute(w, program, &[]), None);
+    r.tty = true;
+    r.tty_size = size;
+    r
+}
+
+/// The next event that is not a keepalive.
+async fn next_event(stream: &mut andromeda_executor::ExecStream) -> ExecEvent {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if !matches!(event, ExecEvent::Keepalive { .. }) {
+            return event;
+        }
+    }
+}
+
+/// An operator's terminal: the helper gets one terminal of the requested
+/// size for all three streams, its output comes back as `pty` events,
+/// keyboard input and a resize reach the helper in order, `started` and
+/// `exec.started` say so, and the exit counts `pty_bytes`.
+#[tokio::test]
+async fn an_operator_terminal_carries_input_resize_and_output() {
+    let w = world().await;
+    let size = PtySize::new(30, 100).unwrap();
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "term", Some(size)))
+        .await
+        .unwrap();
+    let id = stream.id;
+    assert!(matches!(
+        next_event(&mut stream).await,
+        ExecEvent::Accepted { .. }
+    ));
+    let ExecEvent::Started { tty, .. } = next_event(&mut stream).await else {
+        panic!("started")
+    };
+    assert_eq!(tty, Some(size));
+    let ExecEvent::Pty(prompt) = next_event(&mut stream).await else {
+        panic!("prompt")
+    };
+    assert_eq!((prompt.seq, prompt.data.as_deref()), (1, Some("$ ")));
+
+    let new_size = PtySize::new(40, 120).unwrap();
+    let answer = w
+        .service
+        .resize(id, Principal::Operator, new_size)
+        .await
+        .unwrap();
+    assert!(answer.delivered);
+    let answer = w
+        .service
+        .input(id, Principal::Operator, b"ls\r".to_vec())
+        .await
+        .unwrap();
+    assert!(answer.delivered);
+    let ExecEvent::Pty(echo) = next_event(&mut stream).await else {
+        panic!("echo")
+    };
+    assert_eq!(echo.data.as_deref(), Some("ls\r"));
+    w.service
+        .input(id, Principal::Operator, b"exit\r".to_vec())
+        .await
+        .unwrap();
+    let ExecEvent::Exit(exit) = next_event(&mut stream).await else {
+        panic!("exit")
+    };
+    assert_eq!(exit.exit_code, Some(0));
+    assert_eq!(
+        (exit.pty_bytes, exit.stdout_bytes, exit.stderr_bytes),
+        (Some(5), 0, 0)
+    );
+    assert_eq!(*w.backend.log.input.lock().unwrap(), b"ls\rexit\r");
+    assert_eq!(*w.backend.log.resizes.lock().unwrap(), [new_size]);
+
+    let spawned = w.backend.spawned.lock().unwrap()[0].clone();
+    assert_eq!(
+        spawned.stdio,
+        andromeda_executor::proto::StdioPlan::pty(size)
+    );
+    assert_eq!(
+        spawned.on_disconnect,
+        andromeda_executor::proto::OnDisconnect::Kill
+    );
+    let events = w.audit.events.lock().unwrap().clone();
+    let started = events.iter().find(|e| e.kind == "exec.started").unwrap();
+    assert_eq!(started.data["tty"], true);
+    let finished = events.iter().find(|e| e.kind == "exec.finished").unwrap();
+    assert_eq!(finished.data["pty_bytes"], 5);
+
+    // Once it ended, input is not delivered.
+    let late = w
+        .service
+        .input(id, Principal::Operator, b"x".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        (late.delivered, late.state),
+        (false, andromeda_executor::api::ExecState::Exited)
+    );
+}
+
+/// D7: only the operator gets a terminal. The harness's request is refused
+/// (and audited, as every refusal of a harness execution), so is the
+/// kernel's, and a size without `tty`. Without a size the terminal is
+/// 24×80. Pipe executions' output, spill and audit stay as they were.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn only_the_operator_gets_a_terminal() {
+    let w = world().await;
+    let action = execute(&w, "echo", &["x"]);
+    let ids = authorize(&w, &action, Utc::now());
+    let mut harness = request(action, Some(ids));
+    harness.tty = true;
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            harness,
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, ExecError::BadRequest(m) if m.contains("operator")),
+        "{refused:?}"
+    );
+    assert_eq!(w.audit.kinds(), ["exec.rejected"]);
+    let refused = w
+        .service
+        .start(ExecOrigin::Kernel, tty_request(&w, "term", None))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(refused, ExecError::BadRequest(_)), "{refused:?}");
+    let mut sized = request(execute(&w, "echo", &["x"]), None);
+    sized.tty_size = Some(PtySize::new(24, 80).unwrap());
+    let refused = w
+        .service
+        .start(ExecOrigin::Operator, sized)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, ExecError::BadRequest(m) if m.contains("tty_size")),
+        "{refused:?}"
+    );
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "term", None))
+        .await
+        .unwrap();
+    let id = stream.id;
+    assert!(matches!(
+        next_event(&mut stream).await,
+        ExecEvent::Accepted { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut stream).await,
+        ExecEvent::Started {
+            tty: Some(PtySize { rows: 24, cols: 80 }),
+            ..
+        }
+    ));
+    assert_eq!(
+        w.backend.spawned.lock().unwrap()[0].stdio.terminal(),
+        Some(PtySize::new(24, 80).unwrap())
+    );
+    // Only the operator reaches the terminal; others do not learn it
+    // exists. Unknown ids, oversized input and bad sizes are refused.
+    for by in [Principal::Harness, Principal::Kernel] {
+        let err = w.service.input(id, by, b"x".to_vec()).await.unwrap_err();
+        assert!(matches!(err, ExecError::NotFound), "{by:?}: {err:?}");
+        let err = w
+            .service
+            .resize(id, by, PtySize::new(1, 1).unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NotFound), "{by:?}: {err:?}");
+    }
+    let err = w
+        .service
+        .input(SpawnId::new(), Principal::Operator, b"x".to_vec())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::NotFound));
+    let err = w
+        .service
+        .input(
+            id,
+            Principal::Operator,
+            vec![b'x'; andromeda_executor::api::MAX_INPUT_BYTES + 1],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::BadRequest(_)));
+    let err = w
+        .service
+        .resize(id, Principal::Operator, PtySize { rows: 0, cols: 80 })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::BadRequest(_)));
+    w.service
+        .signal(id, Principal::Operator, Signal::Term, SignalTarget::Group)
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert_eq!(last_exit(&events).signal.as_deref(), Some("TERM"));
+
+    // A pipe execution has no terminal to type into.
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "sleepy", &[]), None),
+        )
+        .await
+        .unwrap();
+    let id = stream.id;
+    let err = w
+        .service
+        .input(id, Principal::Operator, b"x".to_vec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExecError::BadRequest(m) if m.contains("no terminal")),
+        "{err:?}"
+    );
+    w.service
+        .signal(id, Principal::Operator, Signal::Kill, SignalTarget::Group)
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(!events.iter().any(|e| matches!(e, ExecEvent::Pty(_))));
+    assert_eq!(last_exit(&events).pty_bytes, None);
+    let started = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "exec.started")
+        .map(|e| e.data["tty"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(started, [serde_json::json!(true), serde_json::json!(false)]);
+}
+
+/// A terminal's output past the budget goes to one spill file, `pty`, and
+/// the terminal is hung up there (#204 review): the operator would type
+/// into a terminal they no longer see. Input from then on is not
+/// delivered, and the exit says `output_limit`.
+#[tokio::test]
+async fn terminal_output_spills_to_one_file() {
+    let w = world().await;
+    let mut action = execute(&w, "termbig", &[]);
+    if let Action::Execute { limits, .. } = &mut action {
+        limits.output_bytes = 10;
+    }
+    let mut r = request(action, None);
+    r.tty = true;
+    let mut stream = w.service.start(ExecOrigin::Operator, r).await.unwrap();
+    let id = stream.id;
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut stream).await;
+        let truncated = matches!(event, ExecEvent::Truncated { .. });
+        events.push(event);
+        if truncated {
+            break;
+        }
+    }
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| log.hangups.load(Ordering::SeqCst) == 1).await);
+    // Hung up but still running (the program ignores SIGHUP until the
+    // helper's kill): the input is refused, not queued.
+    let late = w
+        .service
+        .input(id, Principal::Operator, b"ls\r".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        (late.delivered, late.state),
+        (false, andromeda_executor::api::ExecState::Running)
+    );
+    assert!(w.backend.log.input.lock().unwrap().is_empty());
+    w.service
+        .signal(id, Principal::Operator, Signal::Kill, SignalTarget::Group)
+        .await
+        .unwrap();
+    events.extend(collect(&mut stream).await);
+    let shown: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Pty(out) => out.data.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, "t".repeat(10));
+    let spill = events
+        .iter()
+        .find_map(|e| match e {
+            ExecEvent::Truncated { spill, .. } => spill.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((spill.stdout.as_ref(), spill.stderr.as_ref()), (None, None));
+    assert_eq!(std::fs::read(spill.pty.unwrap()).unwrap(), vec![b't'; 14]);
+    let exit = last_exit(&events);
+    assert_eq!(
+        (exit.pty_bytes, exit.spill_bytes, exit.truncated),
+        (Some(24), 14, true)
+    );
+    assert_eq!(exit.reason, ExitReason::OutputLimit);
+    assert_eq!(w.backend.log.hangups.load(Ordering::SeqCst), 1);
+    let finished = w.audit.events.lock().unwrap().clone();
+    let finished = finished.iter().find(|e| e.kind == "exec.finished").unwrap();
+    assert_eq!(finished.data["reason"], "output_limit");
+}
+
+/// `/stdin` answers only once the helper wrote the input to the terminal
+/// (`pty_written`; #202, #204 reviews). For a program that does not read:
+/// the call waits, the next caller waits behind it (one frame unanswered
+/// at a time), while `/resize` and `/signal` still get through; when the
+/// execution ends both calls answer `delivered: false`.
+#[tokio::test]
+async fn terminal_input_is_answered_once_written() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "deaf", None))
+        .await
+        .unwrap();
+    let id = stream.id;
+    while !matches!(next_event(&mut stream).await, ExecEvent::Pty(_)) {}
+    let service = Arc::new(w.service.clone());
+    let typed = |bytes: &'static [u8]| {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .input(id, Principal::Operator, bytes.to_vec())
+                .await
+                .unwrap()
+        })
+    };
+    let first = typed(b"first\r");
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| *log.input.lock().unwrap() == b"first\r").await);
+    let second = typed(b"second\r");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+    // The second frame never left the service: one is unanswered.
+    assert_eq!(*w.backend.log.input.lock().unwrap(), b"first\r");
+    let size = PtySize::new(40, 120).unwrap();
+    assert!(
+        w.service
+            .resize(id, Principal::Operator, size)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert!(eventually(|| *log.resizes.lock().unwrap() == [size]).await);
+    assert!(
+        w.service
+            .signal(id, Principal::Operator, Signal::Term, SignalTarget::Group)
+            .await
+            .unwrap()
+            .delivered
+    );
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(exit.signal.as_deref(), Some("TERM"));
+    for call in [first, second] {
+        let answer = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (answer.delivered, answer.state),
+            (false, andromeda_executor::api::ExecState::Exited)
+        );
+    }
+    assert_eq!(*w.backend.log.input.lock().unwrap(), b"first\r");
+}
+
+/// #204 re-review: a `/stdin` call dropped while it waits (the HTTP
+/// client went away, its request timed out) keeps its turn until the
+/// helper answers its frame. The next call still waits, and no second frame
+/// reaches the helper, which would refuse a fifth unanswered one and end
+/// the session.
+#[tokio::test]
+async fn a_dropped_input_call_keeps_its_turn_until_answered() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "deaf", None))
+        .await
+        .unwrap();
+    let id = stream.id;
+    while !matches!(next_event(&mut stream).await, ExecEvent::Pty(_)) {}
+    let service = Arc::new(w.service.clone());
+    let typed = |bytes: &'static [u8]| {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .input(id, Principal::Operator, bytes.to_vec())
+                .await
+                .unwrap()
+        })
+    };
+    let log = Arc::clone(&w.backend.log);
+    let first = typed(b"first\r");
+    assert!(eventually(|| *log.input.lock().unwrap() == b"first\r").await);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let second = typed(b"second\r");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    assert_eq!(*log.input.lock().unwrap(), b"first\r");
+    assert!(
+        w.service
+            .signal(id, Principal::Operator, Signal::Term, SignalTarget::Group)
+            .await
+            .unwrap()
+            .delivered
+    );
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(exit.signal.as_deref(), Some("TERM"));
+    let answer = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!answer.delivered);
+    assert_eq!(*log.input.lock().unwrap(), b"first\r");
+}
+
+/// `tty_size` decodes only with rows and cols in 1..=4096.
+#[test]
+fn a_terminal_size_outside_its_range_does_not_decode() {
+    let action = Action::Execute {
+        program: "bash".into(),
+        args: vec![],
+        cwd: "/workspace".into(),
+        env: EnvPolicy::Minimal,
+        network: NetworkNeed::None,
+        write_roots: vec![],
+        limits: ExecLimits {
+            wall_seconds: 60,
+            cpu_seconds: None,
+            memory_bytes: None,
+            max_processes: None,
+            output_bytes: 1 << 20,
+        },
+    };
+    let mut value = serde_json::to_value(request(action, None)).unwrap();
+    assert!(value.get("tty_size").is_none());
+    value["tty"] = serde_json::json!(true);
+    value["tty_size"] = serde_json::json!({"rows": 24, "cols": 80});
+    let decoded: ExecRequest = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(decoded.tty_size, Some(PtySize::new(24, 80).unwrap()));
+    for bad in [
+        serde_json::json!({"rows": 0, "cols": 80}),
+        serde_json::json!({"rows": 24, "cols": 4097}),
+        serde_json::json!({"rows": 24}),
+        serde_json::json!({"rows": 24, "cols": 80, "x": 1}),
+    ] {
+        value["tty_size"] = bad.clone();
+        assert!(
+            serde_json::from_value::<ExecRequest>(value.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The root apt channel (T06 §4.4.3)
+// ---------------------------------------------------------------------------
+
+mod apt {
+    use super::*;
+    use andromeda_executor::api::AptEvent;
+    use andromeda_executor::egress::{CredentialTable, EgressStats};
+    use andromeda_executor::proto::{
+        AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest,
+        PackageManagerMode, PackageManagerReport,
+    };
+    use andromeda_executor::service::{AptDiff, AptRun, EgressConfig, PackageEgress};
+
+    /// Plays the helper for apt runs: every phase of the operation runs as
+    /// promised (or, for `weak`, without its capability record).
+    struct AptBackend {
+        report: PackageManagerReport,
+        weak: bool,
+        requests: Mutex<Vec<AptRequest>>,
+        /// Whether the credential still authenticated when the install
+        /// phase was reported.
+        live_at_install: Arc<Mutex<Option<bool>>>,
+        table: Arc<CredentialTable>,
+    }
+
+    fn apt_applied(request: &AptRequest, weak: bool) -> Box<Applied> {
+        Box::new(Applied {
+            spawn_id: request.spawn_id,
+            launch_digest: request.launch_digest().unwrap(),
+            program_resolved: "/usr/bin/apt-get".into(),
+            uid: 0,
+            gid: 0,
+            groups: vec![],
+            no_new_privs: true,
+            rlimits: AppliedRlimits {
+                core: 0,
+                nofile: 65536,
+                cpu: None,
+                nproc: None,
+                address_space: None,
+            },
+            landlock: AppliedLandlock {
+                status: LandlockStatus::FullyEnforced,
+                abi: Some(6),
+                rules: 1,
+                net: true,
+                scopes: vec![],
+                skipped: vec![],
+            },
+            seccomp: Some(AppliedSeccomp {
+                policy: "package-manager".into(),
+                inet: InetRule::DenyDgramRaw,
+            }),
+            cgroup: true,
+            hidden_ok: true,
+            caps: if weak {
+                vec![]
+            } else {
+                ["chown", "dac_override", "fowner", "fsetid", "setfcap"]
+                    .map(str::to_owned)
+                    .to_vec()
+            },
+        })
+    }
+
+    fn authenticates(table: &CredentialTable, request: &AptRequest) -> bool {
+        let Some(url) = &request.proxy else {
+            return false;
+        };
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        table.authenticate(user, password).is_some()
+    }
+
+    impl SandboxBackend for AptBackend {
+        fn name(&self) -> String {
+            "linux-landlock".into()
+        }
+        fn capabilities(&self) -> Option<HelperCapabilities> {
+            let mut caps = capabilities();
+            caps.root_package_manager = self.report;
+            Some(caps)
+        }
+        fn spawn(&self, _: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable) })
+        }
+        fn apt(&self, request: AptRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+            self.requests.lock().unwrap().push(request.clone());
+            let (event_tx, events) = mpsc::channel(32);
+            let (control, control_rx) = mpsc::channel::<ProcessControl>(32);
+            let (weak, table, live) = (
+                self.weak,
+                Arc::clone(&self.table),
+                Arc::clone(&self.live_at_install),
+            );
+            tokio::spawn(async move {
+                let _control_rx = control_rx;
+                let phases: &[AptPhase] = match request.operation {
+                    AptOperation::Update => &[AptPhase::Update],
+                    AptOperation::Install => {
+                        &[AptPhase::Download, AptPhase::Preflight, AptPhase::Install]
+                    }
+                    AptOperation::Remove => &[AptPhase::Remove],
+                };
+                for phase in phases {
+                    if *phase == AptPhase::Install {
+                        // The service has seen `preflight` by now.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        *live.lock().unwrap() = Some(authenticates(&table, &request));
+                    }
+                    let _ = event_tx
+                        .send(ProcessEvent::AptPhase(AptPhaseStarted {
+                            spawn_id: request.spawn_id,
+                            phase: *phase,
+                            pid: 77,
+                            applied: apt_applied(&request, weak),
+                        }))
+                        .await;
+                }
+                let _ = event_tx
+                    .send(ProcessEvent::Stdout(b"Setting up jq\n".to_vec()))
+                    .await;
+                let _ = event_tx
+                    .send(ProcessEvent::AptDone(Box::new(AptDone {
+                        spawn_id: request.spawn_id,
+                        outcome: AptOutcome::Succeeded,
+                        phase: phases.last().copied(),
+                        exit_code: Some(0),
+                        signal: None,
+                        usage: ExitUsage {
+                            cpu_user_ms: None,
+                            cpu_sys_ms: None,
+                            memory_peak_bytes: None,
+                        },
+                        oom_kill: false,
+                        leftovers_killed: 0,
+                        backstop: false,
+                        refused: vec![],
+                        integrity: vec![],
+                        audited: vec![],
+                        new_privileged: vec![],
+                        inventory_truncated: false,
+                        error: None,
+                    })))
+                    .await;
+            });
+            Box::pin(async move { Ok(ProcessConnection { events, control }) })
+        }
+        fn attach(&self, _: SpawnId) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable) })
+        }
+        fn list(&self) -> BoxFut<'_, Result<Vec<LiveSpawn>, BackendError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn kill_all(
+            &self,
+            _: Vec<Account>,
+            _: bool,
+        ) -> BoxFut<'_, Result<KillAllOk, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable) })
+        }
+        fn unblock(&self, _: Vec<Account>) -> BoxFut<'_, Result<(), BackendError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+            broadcast::channel(1).1
+        }
+    }
+
+    struct AptWorld {
+        w: World,
+        backend: Arc<AptBackend>,
+    }
+
+    async fn apt_world(mode: PackageManagerMode, available: bool, egress: bool) -> AptWorld {
+        apt_world_weak(mode, available, egress, false).await
+    }
+
+    async fn apt_world_weak(
+        mode: PackageManagerMode,
+        available: bool,
+        egress: bool,
+        weak: bool,
+    ) -> AptWorld {
+        let table = Arc::new(CredentialTable::default());
+        let config_table = Arc::clone(&table);
+        let w = world_custom(8, None, move |c| {
+            if egress {
+                c.egress = Some(EgressConfig {
+                    credentials: config_table,
+                    listen: "127.0.0.1:7780".parse().unwrap(),
+                });
+            }
+        })
+        .await;
+        let backend = Arc::new(AptBackend {
+            report: PackageManagerReport {
+                mode,
+                available,
+                withdrawn: None,
+            },
+            weak,
+            requests: Mutex::new(vec![]),
+            live_at_install: Arc::new(Mutex::new(None)),
+            table,
+        });
+        w.service.replace_backend(backend.clone());
+        AptWorld { w, backend }
+    }
+
+    fn os_packages() -> PackageEgress {
+        PackageEgress {
+            hosts: vec!["deb.debian.org".into(), "security.debian.org".into()],
+            ports: vec![80, 443],
+        }
+    }
+
+    fn run(operation: AptOperation, packages: &[&str], approved: AptDiff) -> AptRun {
+        AptRun {
+            operation,
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+            approved,
+            egress: os_packages(),
+            wall_seconds: 900,
+        }
+    }
+
+    fn diff(install: &[&str], remove: &[&str]) -> AptDiff {
+        AptDiff {
+            install: install.iter().map(|p| (*p).to_owned()).collect(),
+            remove: remove.iter().map(|p| (*p).to_owned()).collect(),
+            change: "chg-0007".into(),
+            generation: 7,
+        }
+    }
+
+    async fn events(stream: &mut andromeda_executor::service::AptStream) -> Vec<AptEvent> {
+        let mut out = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(10), stream.events.recv())
+            .await
+            .unwrap()
+        {
+            let last = matches!(event, AptEvent::Exit(_));
+            out.push(event);
+            if last {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The gating rule of T06 §4.4.3: `auto` follows the posture, `on`
+    /// does not, `off` and an unavailable channel refuse with their own
+    /// code; `privileged_executor()` says the same.
+    #[tokio::test]
+    async fn runs_follow_the_mode_and_the_posture() {
+        let install = run(AptOperation::Install, &["jq"], diff(&["jq"], &[]));
+        let personal = posture(&[PathBuf::from("/home/alice")]);
+
+        let a = apt_world(PackageManagerMode::Auto, true, true).await;
+        assert!(a.w.service.privileged_executor());
+        assert!(a.w.service.apt(&install).is_ok());
+        *a.w.ctx.posture.lock().unwrap() = personal.clone();
+        assert!(!a.w.service.privileged_executor());
+        let err = a.w.service.apt(&install).unwrap_err();
+        assert!(matches!(err, ExecError::PostureViolation(_)), "{err}");
+        assert_eq!(err.body().error, "posture_violation");
+
+        let on = apt_world(PackageManagerMode::On, true, true).await;
+        *on.w.ctx.posture.lock().unwrap() = personal;
+        assert!(on.w.service.privileged_executor());
+        let mut stream = on.w.service.apt(&install).unwrap();
+        events(&mut stream).await;
+        // The posture's personal mounts are hidden from the run.
+        assert_eq!(
+            on.backend.requests.lock().unwrap()[0].hidden_paths,
+            [PathBuf::from("/home/alice")]
+        );
+
+        for (mode, available) in [
+            (PackageManagerMode::Off, false),
+            (PackageManagerMode::On, false),
+            (PackageManagerMode::Auto, false),
+        ] {
+            let x = apt_world(mode, available, true).await;
+            assert!(!x.w.service.privileged_executor());
+            let err = x.w.service.apt(&install).unwrap_err();
+            assert!(matches!(err, ExecError::PackageManagerUnavailable), "{err}");
+            assert_eq!(
+                (err.status(), err.body().error.as_str()),
+                (503, "package_manager_unavailable")
+            );
+        }
+        // Without the proxy only `remove` can run.
+        let x = apt_world(PackageManagerMode::On, true, false).await;
+        assert!(matches!(
+            x.w.service.apt(&install),
+            Err(ExecError::PackageManagerUnavailable)
+        ));
+        assert!(
+            x.w.service
+                .apt(&run(AptOperation::Remove, &["jq"], diff(&[], &["jq"])))
+                .is_ok()
+        );
+    }
+
+    /// Names must be exactly the approved change for that operation.
+    #[tokio::test]
+    async fn only_the_approved_names_run() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        for bad in [
+            run(AptOperation::Install, &["jq"], diff(&["jq", "curl"], &[])),
+            run(AptOperation::Install, &["jq", "curl"], diff(&["jq"], &[])),
+            run(AptOperation::Install, &["jq", "jq"], diff(&["jq"], &[])),
+            run(AptOperation::Install, &["jq"], diff(&[], &["jq"])),
+            run(AptOperation::Remove, &["jq"], diff(&["jq"], &[])),
+            run(AptOperation::Update, &["jq"], diff(&["jq"], &[])),
+            run(AptOperation::Install, &["jq-"], diff(&["jq-"], &[])),
+        ] {
+            let err = a.w.service.apt(&bad).unwrap_err();
+            assert!(matches!(err, ExecError::BadRequest(_)), "{bad:?}: {err}");
+        }
+        assert!(a.backend.requests.lock().unwrap().is_empty());
+        let mut stream =
+            a.w.service
+                .apt(&run(
+                    AptOperation::Install,
+                    &["curl", "jq"],
+                    diff(&["jq", "curl"], &["vim"]),
+                ))
+                .unwrap();
+        events(&mut stream).await;
+    }
+
+    /// A run streams its phases and output, is audited like `exec.*`, and
+    /// its credential (`apt-<id>`, the `os_packages` hosts and ports) reaches
+    /// apt only through the request's proxy and dies before the install
+    /// phase.
+    #[tokio::test]
+    async fn a_run_streams_is_audited_and_revokes_its_credential() {
+        let a = apt_world(PackageManagerMode::Auto, true, true).await;
+        let mut stream =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])))
+                .unwrap();
+        let id = stream.id;
+        let got = events(&mut stream).await;
+        let kinds: Vec<String> = got
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["event"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["accepted", "phase", "phase", "phase", "stdout", "exit"]
+        );
+        let AptEvent::Exit(exit) = got.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(exit.outcome, AptOutcome::Succeeded);
+        assert!(exit.audit_seq.is_some());
+        let request = a.backend.requests.lock().unwrap()[0].clone();
+        assert_eq!(request.spawn_id, id);
+        let proxy = request.proxy.clone().unwrap();
+        assert!(
+            proxy.starts_with(&format!("http://apt-{id}:")) && proxy.ends_with("@127.0.0.1:7780"),
+            "{proxy}"
+        );
+        assert_eq!(*a.backend.live_at_install.lock().unwrap(), Some(false));
+        assert!(!authenticates(&a.backend.table, &request));
+        let audit = a.w.audit.events.lock().unwrap().clone();
+        let started = audit.iter().find(|e| e.kind == "exec.started").unwrap();
+        let finished = audit.iter().find(|e| e.kind == "exec.finished").unwrap();
+        for record in [started, finished] {
+            assert_eq!(record.principal, Principal::Kernel);
+            assert_eq!(record.data["kind"], "apt");
+            assert_eq!(record.data["origin"], "kernel");
+            assert_eq!(record.data["exec"], serde_json::json!(id));
+            // The approval the run carries out (#187 review).
+            assert_eq!(
+                record.data["approval"],
+                serde_json::json!({"change": "chg-0007", "generation": 7})
+            );
+        }
+        assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
+        assert_eq!(finished.data["outcome"], "succeeded");
+        assert_eq!(
+            serde_json::from_value::<EgressStats>(finished.data["egress"].clone()).unwrap(),
+            EgressStats::default()
+        );
+        // One run at a time.
+        let again =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])));
+        assert!(again.is_ok(), "the first run has ended");
+    }
+
+    /// The #187 review, minor 8: an install or remove that names no
+    /// approved change is refused before anything runs.
+    #[tokio::test]
+    async fn an_install_without_its_approval_is_refused() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        let mut approved = diff(&["jq"], &[]);
+        approved.change.clear();
+        let refused =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], approved))
+                .map(|_| ())
+                .unwrap_err();
+        assert!(matches!(refused, ExecError::BadRequest(_)), "{refused:?}");
+        assert!(a.backend.requests.lock().unwrap().is_empty());
+    }
+
+    /// A phase that did not run as the channel promises ends the run.
+    #[tokio::test]
+    async fn a_phase_without_its_restrictions_ends_the_run() {
+        let a = apt_world_weak(PackageManagerMode::On, true, true, true).await;
+        let mut stream =
+            a.w.service
+                .apt(&run(AptOperation::Update, &[], diff(&[], &[])))
+                .unwrap();
+        let got = events(&mut stream).await;
+        let AptEvent::Exit(exit) = got.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(exit.outcome, AptOutcome::Failed);
+        assert_eq!(exit.error.as_ref().unwrap().code, "attestation_mismatch");
+        assert!(!got.iter().any(|e| matches!(e, AptEvent::Phase { .. })));
     }
 }

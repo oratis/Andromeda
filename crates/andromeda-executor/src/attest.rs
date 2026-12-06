@@ -214,8 +214,10 @@ pub fn predicted_features(
         .accounts
         .iter()
         .flat_map(|account| match account {
-            Account::Tool => &caps.selftest.tool.failed,
-            Account::Harness => &caps.selftest.harness.failed,
+            Account::Tool => caps.selftest.tool.failed.as_slice(),
+            Account::Harness => caps.selftest.harness.failed.as_slice(),
+            // Profiles never list it (their loader refuses `kernel`).
+            Account::Kernel => &[],
         })
         .map(String::as_str)
         .collect();
@@ -297,6 +299,10 @@ pub struct HandshakeFacts {
     pub caps: Vec<String>,
     pub selftest_failed: Vec<String>,
     pub namespaces: NamespacesReport,
+    /// The root apt channel (§4.4.3): its mode, whether it can run, and a
+    /// standing withdrawal. T07 reports `package_channel_detection_only`
+    /// from it (#187 review: nothing fed T07 before).
+    pub root_package_manager: crate::proto::PackageManagerReport,
 }
 
 /// Convert the handshake report for T07 (T06-13).
@@ -324,6 +330,13 @@ pub fn handshake_facts(caps: &HelperCapabilities, default_profile: &Profile) -> 
                 .iter()
                 .map(|c| format!("harness:{c}")),
         )
+        .chain(
+            caps.selftest
+                .package_manager
+                .iter()
+                .flat_map(|r| &r.failed)
+                .map(|c| format!("package_manager:{c}")),
+        )
         .collect();
     selftest_failed.sort();
     HandshakeFacts {
@@ -336,5 +349,6 @@ pub fn handshake_facts(caps: &HelperCapabilities, default_profile: &Profile) -> 
         caps: caps.caps.effective.clone(),
         selftest_failed,
         namespaces: caps.namespaces,
+        root_package_manager: caps.root_package_manager,
     }
 }
