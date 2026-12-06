@@ -272,6 +272,9 @@ andromeda keys test [<PROVIDER>]
 - **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
 - **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
   服务商列表不可用时，参数必须是出厂注册表（编译进二进制的 `builtin/providers.toml`）里的 ID，否则要用 `--name` 给出名称，退出码 2：未经核实的参数不会成为 secret 名称。
+  #235 复审后：短的小写 key 也能通过服务商 ID 与密钥名的格式校验，所以照常使用但不显示。服务商只在 `andromedad` 列出它或它是出厂 ID 时才显示（否则说明与终端提示里写“这个服务商”）；
+  密钥名只在 `andromedad` 已知道时显示（已存储，或是服务商引用的那个），否则写“--name 给出的名称”；`keys rm` 找不到时不引用参数，改为列出已存储的名称。
+  `--json` 仍原样输出 `andromedad` 的应答体，其中有存入的名称。
 - **内存与转储**（#235 评审后）：`keys add` 一开始就把 core 大小上限设为 0，Linux 上再设为不可转储；key 直接从文件描述符 0（或打开的文件）读进用完即擦除的缓冲（`zeroize`），
   不经 std 的 stdin 缓冲；`PUT` 的请求体在同样的缓冲里拼成 JSON 字节，原样写进 socket（`Client::send_bytes`），不经 `serde_json::Value`。
 - **主机管理的平台**：`GET /v2/secrets` 的 `backend` 为 `host` 时，在读 key 之前就以 `host_managed` 拒绝（退出码 4）。`--stdin` 遇到终端时拒绝（退出码 2，否则输入会回显）；`--from-file` 以非阻塞方式打开，FIFO 立即拒绝。

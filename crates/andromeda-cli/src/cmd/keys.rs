@@ -7,7 +7,10 @@
 //!   dropped, in a process that cannot dump core, and sent as those bytes.
 //!   No error repeats an argument that could be a key: a key given in any
 //!   argument position is refused without being shown. The checks of a bad
-//!   key name the byte's position, never the byte.
+//!   key name the byte's position, never the byte. A provider is shown only
+//!   once andromedad lists it or it is a shipped one, and a key name only
+//!   once andromedad knows it (stored, or the one a provider references): a
+//!   short lowercase key passes for either (#235 re-review).
 //! - **Names are checked before they reach a path**: a provider id and a
 //!   key name are parsed as `ProviderId` and `SecretName` first, so
 //!   `keys rm ../health` sends nothing. A provider andromedad cannot
@@ -138,6 +141,11 @@ fn shipped_ids() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether `provider` is in the shipped registry: an id that is not a key.
+fn shipped(provider: &ProviderId) -> bool {
+    shipped_ids().iter().any(|id| id == provider.as_str())
 }
 
 /// Whether andromedad answered that it does not serve this request yet.
@@ -344,7 +352,7 @@ fn restore_on_signals() -> Result<(), CliError> {
 
 /// Asks for the key on the terminal, echo off, until it passes the local
 /// check; end of input cancels.
-fn read_typed(output: Output, provider: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
+fn read_typed(output: Output, provider: Option<&str>) -> Result<Zeroizing<Vec<u8>>, CliError> {
     restore_on_signals()?;
     let terminal = |error: std::io::Error| {
         CliError::runtime(format!("cannot read the key from the terminal: {error}"))
@@ -356,7 +364,7 @@ fn read_typed(output: Output, provider: &str) -> Result<Zeroizing<Vec<u8>>, CliE
             let _echo_off = EchoOff::new().map_err(terminal)?;
             let mut stderr = std::io::stderr();
             let prompt = output.render(&Msg::Keys(KeysMsg::Prompt {
-                provider: provider.to_owned(),
+                provider: provider.map(str::to_owned),
             }));
             let _ = stderr.write_all(prompt.as_bytes());
             let _ = stderr.flush();
@@ -385,7 +393,7 @@ fn read_typed(output: Output, provider: &str) -> Result<Zeroizing<Vec<u8>>, CliE
 fn read_key(
     output: Output,
     args: &AddArgs,
-    provider: &str,
+    provider: Option<&str>,
 ) -> Result<(Zeroizing<Vec<u8>>, &'static str), CliError> {
     let (mut bytes, source) = if let Some(path) = &args.from_file {
         (read_file(output, path)?, "file")
@@ -449,13 +457,14 @@ fn registered(
 ) -> Result<Option<Value>, CliError> {
     let output = context.output;
     let Some(list) = providers(context, client)? else {
-        if !named && !shipped_ids().iter().any(|id| id == provider.as_str()) {
+        let shipped = shipped(provider);
+        if !named && !shipped {
             return Err(failed(output, exit::USAGE, &KeysMsg::ProviderUnverified));
         }
         note(
             output,
             KeysMsg::ProvidersUnchecked {
-                provider: provider.to_string(),
+                provider: shipped.then(|| provider.to_string()),
             },
         );
         return Ok(None);
@@ -524,13 +533,14 @@ fn target_name(
 
 /// Before any key is read: the host app owns the keys on its platform
 /// (`backend = "host"`, exit 4), and replacing a stored key asks on a
-/// terminal or takes `--yes` without one (F01 §3.5, exit 6).
+/// terminal or takes `--yes` without one (F01 §3.5, exit 6). Returns
+/// whether a key of that name is stored already.
 fn may_store(
     context: &Context,
     client: &Client,
     args: &AddArgs,
     name: &SecretName,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     let output = context.output;
     let (backend, secrets) = secrets(context, client)?;
     if backend.as_deref() == Some("host") {
@@ -544,10 +554,10 @@ fn may_store(
         });
     }
     let Some(existing) = find(&secrets, name.as_str()) else {
-        return Ok(());
+        return Ok(false);
     };
     if context.yes {
-        return Ok(());
+        return Ok(true);
     }
     let interactive = !args.stdin && args.from_file.is_none() && std::io::stdin().is_terminal();
     if !interactive {
@@ -564,7 +574,7 @@ fn may_store(
         set_at: when(&existing["updated_at"]),
     };
     if confirm(output, &prompt)? {
-        Ok(())
+        Ok(true)
     } else {
         Err(failed(output, exit::RUNTIME, &KeysMsg::Cancelled))
     }
@@ -589,13 +599,22 @@ fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
     let client = context.client();
     let entry = registered(context, &client, &provider, args.name.is_some())?;
     let (name, probes_this) = target_name(output, args, &provider, entry.as_ref())?;
-    may_store(context, &client, args, &name)?;
+    let existed = may_store(context, &client, args, &name)?;
+    // Shown only when confirmed: listed by andromedad or shipped.
+    let confirmed = (entry.is_some() || shipped(&provider)).then(|| provider.to_string());
     let display = entry
         .as_ref()
         .and_then(|entry| entry["display_name"].as_str())
-        .map_or_else(|| provider.to_string(), sanitize_line);
+        .map(sanitize_line)
+        .or_else(|| confirmed.clone());
+    // A --name andromedad did not know before (not stored, not the one the
+    // provider references) is not shown either.
+    let referenced = entry
+        .as_ref()
+        .is_some_and(|entry| entry["secret"] == name.as_str());
+    let shown_name = (args.name.is_none() || existed || referenced).then(|| name.to_string());
     let stored = {
-        let (key, source) = read_key(output, args, &display)?;
+        let (key, source) = read_key(output, args, display.as_deref())?;
         let body = put_body(&key, source);
         drop(key);
         context.request_bytes(&client, Method::Put, &format!("/v2/secrets/{name}"), &body)?
@@ -605,7 +624,7 @@ fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
     }
     if !output.json {
         output.line(&Msg::Keys(KeysMsg::Stored {
-            name: name.to_string(),
+            name: shown_name,
             created: stored["created"] != false,
         }))?;
     }
@@ -617,7 +636,7 @@ fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
         note(
             output,
             KeysMsg::ProbeSkipped {
-                provider: provider.to_string(),
+                provider: confirmed.clone(),
             },
         );
         None
@@ -777,12 +796,17 @@ fn remove(context: &Context, args: &RmArgs) -> Result<(), CliError> {
     let name = secret_name(output, &args.name)?;
     let client = context.client();
     let (_, secrets) = secrets(context, &client)?;
+    // The argument is not repeated (it may be a key): the stored names are.
     let Some(secret) = find(&secrets, name.as_str()) else {
         return Err(failed(
             output,
             exit::NOT_FOUND,
             &KeysMsg::NotFound {
-                name: name.to_string(),
+                stored: secrets
+                    .iter()
+                    .filter_map(|secret| secret["name"].as_str())
+                    .map(sanitize_line)
+                    .collect(),
             },
         ));
     };

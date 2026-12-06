@@ -75,6 +75,7 @@
 [Keys::OnCommandLine] A key is not accepted on the command line: it would stay in the shell history and the process list. Drop that argument and type the key when asked, or use --stdin or --from-file. Consider removing that line from your shell history.
 [Keys::NeedsInput] No terminal to type the key on: pass it with --stdin or --from-file <PATH>.
 [Keys::Prompt] Anthropic API key (input is not echoed): 
+[Keys::Prompt] API key (input is not echoed): 
 [Keys::Empty] The key is empty.
 [Keys::TooLong] The key is longer than 8192 bytes.
 [Keys::BadByte] The key contains a space or an invisible character (byte 41). Copy it again and retry.
@@ -88,15 +89,19 @@
 [Keys::ProviderNotRegistered] This provider is not registered. Registered: anthropic, openai.
 [Keys::ProviderNotRegistered] This provider is not registered. No provider is registered.
 [Keys::ProvidersUnchecked] andromedad does not list its providers yet, so whether anthropic is registered was not checked.
+[Keys::ProvidersUnchecked] andromedad does not list its providers yet, so whether this provider is registered was not checked.
 [Keys::ProviderDisabled] Provider local is not enabled. Run `andromeda setup` and choose it to enable it.
 [Keys::NameNotReferenced] anthropic references anthropic_api_key; --name only stores the key under the name given and does not change the reference (that takes a change to providers.toml).
 [Keys::ProbeSkipped] Not probed: a probe of anthropic tests the key it references, not the one just stored.
+[Keys::ProbeSkipped] Not probed: a probe of the provider tests the key it references, not the one just stored.
 [Keys::ReplacePrompt] anthropic_api_key already exists (set 2026-12-03 15:02 UTC). Replace it? [y/N] 
 [Keys::ReplacePrompt] anthropic_api_key already exists. Replace it? [y/N] 
 [Keys::ExistsNeedsYes] anthropic_api_key already exists. To replace it without a terminal to confirm on, pass --yes.
 [Keys::Cancelled] Cancelled; nothing was changed.
 [Keys::Stored] Stored as anthropic_api_key.
 [Keys::Stored] Replaced anthropic_api_key.
+[Keys::Stored] Stored under the name given with --name.
+[Keys::Stored] Replaced the key under the name given with --name.
 [Keys::ProbePassed] Probing anthropic … passed (HTTP 200, 212 ms)
 [Keys::ProbePassed] Probing anthropic … passed
 [Keys::ProbeUnavailable] andromedad cannot probe providers yet, so the key for anthropic was stored but not checked.
@@ -107,7 +112,8 @@
 [Keys::CellNotProbed] not probed
 [Keys::CellUnreferenced] — (unreferenced)
 [Keys::Footer] 2 keys. Key values are never shown anywhere.
-[Keys::NotFound] No key named old_api_key is stored.
+[Keys::NotFound] No key has that name. Stored: anthropic_api_key, old_api_key.
+[Keys::NotFound] No key has that name; no key is stored.
 [Keys::RemoveImpact] Will delete anthropic_api_key. Providers left without a key: anthropic; requests to them will fail with secret_missing.
 [Keys::RemoveImpact] Will delete old_api_key. No provider uses it.
 [Keys::RemovePrompt] Deleting cannot be undone (rolling back a generation does not restore keys). Continue? [y/N] 
