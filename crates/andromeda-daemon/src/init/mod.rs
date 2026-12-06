@@ -16,6 +16,7 @@
 //! operator; without root, `andromedad` is started directly.
 
 pub mod apt;
+pub mod launch;
 pub mod pid1;
 pub mod prepare;
 pub mod restart;
@@ -38,6 +39,10 @@ pub struct BinStarter {
     pub andromedad: PathBuf,
     pub config: PathBuf,
     pub privileged: bool,
+    /// As root: how `andromedad` is started (step 5 through the launcher);
+    /// `None` when the kernel account or the launcher's directory could not
+    /// be resolved, and then `andromedad` is never started.
+    pub launch: Option<launch::Launch>,
 }
 
 impl BinStarter {
@@ -49,7 +54,30 @@ impl BinStarter {
             andromedad: paths.bin(Executable::Andromedad)?,
             config,
             privileged,
+            launch: None,
         })
+    }
+
+    /// Step 5 as root through the launcher (T06-15), as the kernel
+    /// `account`, with the spec and the status FIFO in `dir`
+    /// (`Paths::spawner_private_dir`).
+    #[must_use]
+    pub fn with_launch(mut self, dir: PathBuf, account: launch::KernelAccount) -> Self {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned());
+        if let Some(v) = std::env::var_os("RUST_LOG").and_then(|v| v.into_string().ok()) {
+            env.insert("RUST_LOG".to_owned(), v);
+        }
+        self.launch = Some(launch::Launch {
+            sandbox: self.sandbox.clone(),
+            dir,
+            program: self.andromedad.clone(),
+            args: vec!["--config".into(), self.config.clone().into_os_string()],
+            env,
+            account,
+            timeout: launch::LAUNCH_TIMEOUT,
+        });
+        self
     }
 }
 
@@ -74,13 +102,15 @@ impl pid1::Starter for BinStarter {
 
     fn daemon(&self) -> io::Result<u32> {
         if self.privileged {
-            // T04 §4.11 step 5: never a plain setuid here (supplementary
-            // groups need the launcher), and the launcher cannot take the
-            // kernel account before T06-15.
-            return Err(io::Error::other(
-                "starting andromedad as the kernel account goes through `andromeda-sandbox run` with \
-                 the kernel-daemon profile, whose launch spec needs T06-15 (not available in this build)",
-            ));
+            // T04 §4.11 step 5: never a plain setuid here; the launcher sets
+            // the groups, drops every capability and checks the identity.
+            return match &self.launch {
+                Some(l) => l.run(),
+                None => Err(io::Error::other(
+                    "the kernel account or the launcher's directory is not known: \
+                     andromedad is not started (see the earlier error)",
+                )),
+            };
         }
         let mut cmd = Command::new(&self.andromedad);
         cmd.arg("--config").arg(&self.config).env_clear();
@@ -304,10 +334,21 @@ async fn pid1_main() -> ExitCode {
         loaded.config.spawner_socket(&loaded.paths),
         kernel_uid,
     );
-    let Some(starter) = BinStarter::new(&loaded.paths, loaded.path.clone(), root) else {
+    let Some(mut starter) = BinStarter::new(&loaded.paths, loaded.path.clone(), root) else {
         eprintln!("andromeda-init: this platform has no container init");
         return ExitCode::from(exit::CONFIG);
     };
+    if root {
+        let account = launch::kernel_account(
+            &crate::accounts::FileAccountDb::system(),
+            &loaded.config.accounts.kernel,
+        );
+        match (loaded.paths.spawner_private_dir(), account) {
+            (Some(dir), Ok(account)) => starter = starter.with_launch(dir.to_owned(), account),
+            (None, _) => eprintln!("andromeda-init: no launcher directory on this platform"),
+            (_, Err(e)) => eprintln!("andromeda-init: the kernel account: {e}"),
+        }
+    }
     let stop = async move {
         tokio::select! {
             _ = term.recv() => Signal::TERM,
