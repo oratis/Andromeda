@@ -5,8 +5,10 @@ mod client;
 mod cmd;
 mod failure;
 mod gate;
+mod mcp;
 mod messages;
 mod output;
+mod shim;
 mod taskd;
 
 use std::collections::BTreeMap;
@@ -97,6 +99,14 @@ enum Command {
     Gate {
         #[command(subcommand)]
         command: gate::GateCommand,
+    },
+    /// LISA execution shim (run through the shim directory on LISA's PATH).
+    #[command(hide = true, name = "lisa-shim")]
+    LisaShim(shim::ShimArgs),
+    /// The andromeda MCP server for LISA (started by LISA from its .mcp.json).
+    Mcp {
+        #[command(subcommand)]
+        command: mcp::McpCommand,
     },
     /// Create, inspect, and evaluate durable tasks.
     Task {
@@ -504,6 +514,8 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     };
     match cli.command {
         Command::Gate { command } => gate::run(command, &context.socket),
+        Command::LisaShim(args) => shim::main(args, context.socket),
+        Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Task { command } => run_task(

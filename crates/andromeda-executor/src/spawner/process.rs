@@ -3,7 +3,7 @@
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,11 +13,11 @@ use rustix::process::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::server::HelperState;
 use crate::launcher::spec::{
-    Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
+    LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
@@ -108,22 +108,51 @@ pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
     }
 }
 
-fn resolve(state: &HelperState, request: &SpawnRequest, profile: &Profile) -> Resolved {
+/// The model gateway and egress proxy port (00 §4.2).
+pub const GATEWAY_PORT: u16 = 7780;
+
+fn resolve(
+    state: &HelperState,
+    request: &SpawnRequest,
+    profile: &Profile,
+    cgroup_dir: Option<PathBuf>,
+) -> Resolved {
     let account = state.accounts.spawnable(request.account);
+    // The same predicate as `andromedad`'s claim: an installed filter that
+    // was not read back does not stand in for the seccomp tier or ports.
+    let packet_filter = state.capabilities.egress_filter.in_effect();
     Resolved {
         uid: account.uid,
         gid: account.gid,
         groups: account.groups.clone(),
-        cgroup_dir: None,
         rlimits: ResolvedRlimits {
             nofile: profile.nofile,
-            nproc: Some(FALLBACK_NPROC),
+            // A cgroup limits processes per spawn (its `pids.max` is never
+            // `max`); without one, per account. The launcher fails the spawn
+            // when it cannot join, so no process runs without either.
+            nproc: cgroup_dir.is_none().then_some(FALLBACK_NPROC),
             address_space: (profile.memory_fallback == MemoryFallback::RlimitAs)
                 .then_some(request.limits.memory_bytes)
                 .flatten(),
         },
+        cgroup_dir,
         oom_score_adj: profile.oom_score_adj,
-        egress_tier: egress_tier(request.network, state.capabilities.egress_filter.installed),
+        egress_tier: egress_tier(request.network, packet_filter),
+        landlock: Some(LandlockPlan {
+            read: profile.read.clone(),
+            write: profile.write.clone(),
+            devices: profile.devices.clone(),
+            exclude: profile.deny.iter().map(|d| d.path.clone()).collect(),
+            scopes: profile
+                .landlock_scopes
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+            connect_ports: (profile.landlock_net
+                && request.network == NetworkNeed::GatewayOnly
+                && !packet_filter)
+                .then(|| vec![GATEWAY_PORT]),
+        }),
     }
 }
 
@@ -225,26 +254,36 @@ pub fn group_members(leader: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Where a spawn lives: its process group and, when delegated, its cgroup.
+pub(super) struct Placement {
+    pid: u32,
+    cgroup: Option<PathBuf>,
+}
+
 fn kill_pid(pid: u32, signal: rustix::process::Signal) {
     if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
         let _ = rustix::process::kill_process(pid, signal);
     }
 }
 
-/// Signal the main process, or its process group and every other member
-/// of its session.
-fn deliver(pid: u32, signal: Signal, target: SignalTarget) {
-    let Some(leader) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return;
-    };
+/// Signal the whole spawn: every process of its cgroup (descendants that
+/// called `setsid` included), or, without a cgroup, its process group and
+/// every other member of its session.
+fn deliver(at: &Placement, signal: Signal, target: SignalTarget) {
     let raw = to_rustix(signal);
-    match target {
-        SignalTarget::Process => {
-            let _ = rustix::process::kill_process(leader, raw);
+    match (target, &at.cgroup) {
+        (SignalTarget::Process, _) => kill_pid(at.pid, raw),
+        (SignalTarget::Group, Some(dir)) if signal == Signal::Kill => super::cgroup::kill(dir),
+        (SignalTarget::Group, Some(dir)) => {
+            for pid in super::cgroup::members(dir) {
+                kill_pid(pid, raw);
+            }
         }
-        SignalTarget::Group => {
-            let _ = rustix::process::kill_process_group(leader, raw);
-            for member in group_members(pid) {
+        (SignalTarget::Group, None) => {
+            if let Some(pid) = i32::try_from(at.pid).ok().and_then(Pid::from_raw) {
+                let _ = rustix::process::kill_process_group(pid, raw);
+            }
+            for member in group_members(at.pid) {
                 kill_pid(member, raw);
             }
         }
@@ -261,8 +300,39 @@ async fn read_some<R: AsyncRead + Unpin>(
     }
 }
 
+/// The launch digest and, when cgroups are delegated, the spawn's cgroup.
+fn digest_and_cgroup(
+    state: &HelperState,
+    request: &SpawnRequest,
+) -> Result<(String, Option<PathBuf>), (&'static str, String)> {
+    let digest = request
+        .launch_digest()
+        .map_err(|e| ("spec", e.to_string()))?;
+    let cgroup = state
+        .cgroups
+        .as_ref()
+        .and_then(|c| match c.create(request) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                eprintln!(
+                    "andromeda-sandbox spawner: no cgroup for {}: {err}",
+                    request.spawn_id
+                );
+                None
+            }
+        });
+    if request.require.cgroup && cgroup.is_none() {
+        return Err((
+            "cgroup",
+            "a cgroup is required but could not be created".into(),
+        ));
+    }
+    Ok((digest, cgroup))
+}
+
 /// Run one spawn to completion. The connection hears `spawned`, then
 /// `started` or `spawn_failed`, then output and finally `exit`.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn supervise(
     state: Arc<HelperState>,
     request: SpawnRequest,
@@ -280,26 +350,35 @@ pub(super) async fn supervise(
         message,
         exit_code: crate::launcher::spec::EXIT_LAUNCH_FAILED,
     };
-    let launch_digest = match request.launch_digest() {
-        Ok(digest) => digest,
-        Err(err) => {
+    let mut killed = state.kill_watch(&id);
+    let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request) {
+        Ok(prepared) => prepared,
+        Err((step, message)) => {
             state.finish(id, &dummy_exit(id), false);
-            finish_sink(
-                sink,
-                HelperMessage::SpawnFailed(failed("spec", err.to_string())),
-            )
-            .await;
+            finish_sink(sink, HelperMessage::SpawnFailed(failed(step, message))).await;
             return;
         }
     };
+    if *killed.borrow() {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "kill_all reached the spawn before its launcher started".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
+        return;
+    }
     let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile),
+        resolved: resolve(&state, &request, &profile, cgroup.clone()),
         request,
     };
     let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
         Ok(started) => started,
         Err((step, message)) => {
             cleanup(&spec_path, &status_path);
+            if let Some(dir) = &cgroup {
+                super::cgroup::remove(dir).await;
+            }
             state.finish(id, &dummy_exit(id), false);
             finish_sink(sink, HelperMessage::SpawnFailed(failed(step, message))).await;
             return;
@@ -307,19 +386,20 @@ pub(super) async fn supervise(
     };
     let request = spec.request;
     let pid = child.id().unwrap_or(0);
+    let at = Placement { pid, cgroup };
     state.update(&id, |entry| entry.pid = pid);
     emit_message(
         &mut sink,
         HelperMessage::Spawned(Spawned {
             spawn_id: id,
             pid,
-            cgroup: None,
+            cgroup: at.cgroup.clone(),
             launch_digest: launch_digest.clone(),
         }),
     )
     .await;
 
-    let outcome = read_status(&status, &mut child).await;
+    let outcome = read_status(&status, &mut child, &mut killed).await;
     drop(status);
     cleanup(&spec_path, &status_path);
     let outcome = match outcome {
@@ -350,14 +430,17 @@ pub(super) async fn supervise(
             emit_message(&mut sink, HelperMessage::Started(started)).await;
         }
         Err((failure, status)) => {
-            let failed = launch_failed(&mut child, id, pid, failure, status).await;
+            let failed = launch_failed(&mut child, id, &at, failure, status).await;
+            if let Some(dir) = &at.cgroup {
+                super::cgroup::remove(dir).await;
+            }
             state.finish(id, &dummy_exit(id), false);
             finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
             return;
         }
     }
 
-    run(state, &request, child, pid, sink, control).await;
+    run(state, &request, child, at, sink, control, killed).await;
 }
 
 /// The `spawn_failed` for a launch that never reached `execve` (or ran a
@@ -365,7 +448,7 @@ pub(super) async fn supervise(
 async fn launch_failed(
     child: &mut Child,
     id: SpawnId,
-    pid: u32,
+    at: &Placement,
     failure: StatusFailure,
     status: Option<ExitStatus>,
 ) -> SpawnFailed {
@@ -374,7 +457,7 @@ async fn launch_failed(
     } else {
         // Before its setsid the launcher has no process group of its own,
         // so also kill it directly.
-        deliver(pid, Signal::Kill, SignalTarget::Group);
+        deliver(at, Signal::Kill, SignalTarget::Group);
         let _ = child.start_kill();
         child.wait().await.ok()
     };
@@ -451,15 +534,45 @@ enum Launch {
     Failed(StatusFailure, Option<ExitStatus>),
 }
 
+/// Resolves when `kill_all` marks the spawn; never once nothing can.
+async fn until_killed(killed: &mut watch::Receiver<bool>) {
+    if killed.wait_for(|k| *k).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Read the status FIFO until the launcher's write end closes. A FIFO with
 /// no writer reads as end-of-file, so until the first byte arrives an empty
 /// read means "not opened yet" unless the launcher has already exited.
-async fn read_status(status: &pipe::Receiver, child: &mut Child) -> Launch {
+///
+/// `kill_all` can reach the spawn here, while the launcher still runs as
+/// root before `execve` and no `/proc` sweep of the target account can see
+/// it (#145 review): every wait also watches the kill flag, and a marked
+/// spawn fails at step `killed`, so the caller kills the launcher (not yet
+/// reaped: its PID cannot have been reused) before it can exec.
+async fn read_status(
+    status: &pipe::Receiver,
+    child: &mut Child,
+    killed: &mut watch::Receiver<bool>,
+) -> Launch {
     let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
     let mut text = Vec::new();
     let mut buf = [0_u8; 4096];
     let mut exited = None;
+    let killed_failure = || {
+        Launch::Failed(
+            StatusFailure {
+                step: "killed".into(),
+                errno: None,
+                message: "kill_all reached the spawn before it started".into(),
+            },
+            None,
+        )
+    };
     loop {
+        if *killed.borrow() {
+            return killed_failure();
+        }
         if tokio::time::Instant::now() >= deadline {
             return Launch::Failed(
                 StatusFailure {
@@ -478,11 +591,17 @@ async fn read_status(status: &pipe::Receiver, child: &mut Child) -> Launch {
                     exited = Some(status);
                     continue;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    () = until_killed(killed) => return killed_failure(),
+                }
             }
             Ok(n) => text.extend_from_slice(&buf[..n]),
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                let _ = tokio::time::timeout_at(deadline, status.readable()).await;
+                tokio::select! {
+                    _ = tokio::time::timeout_at(deadline, status.readable()) => {}
+                    () = until_killed(killed) => return killed_failure(),
+                }
             }
             Err(err) => {
                 return Launch::Failed(
@@ -560,11 +679,13 @@ async fn run(
     state: Arc<HelperState>,
     request: &SpawnRequest,
     mut child: Child,
-    pid: u32,
+    at: Placement,
     mut sink: Option<Sink>,
     mut control: mpsc::Receiver<ProcControl>,
+    mut killed: watch::Receiver<bool>,
 ) {
     let id = request.spawn_id;
+    let pid = at.pid;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut stdin = stdin_writer(child.stdin.take());
@@ -582,6 +703,7 @@ async fn run(
     };
     tokio::pin!(backstop);
     let mut backstop_fired = false;
+    let mut kill_delivered = false;
     let mut detached = false;
     let mut control_open = true;
     // At most one frame waits for the client.
@@ -612,7 +734,7 @@ async fn run(
                 _ => stderr = None,
             },
             message = control.recv(), if control_open => match message {
-                Some(ProcControl::Signal(signal, target)) => deliver(pid, signal, target),
+                Some(ProcControl::Signal(signal, target)) => deliver(&at, signal, target),
                 Some(ProcControl::Stdin(bytes)) => {
                     // A full queue closes standard input rather than
                     // blocking: the process gets end-of-file.
@@ -636,7 +758,7 @@ async fn run(
                     sink = None;
                     pending = None;
                     if request.on_disconnect == OnDisconnect::Kill {
-                        deliver(pid, Signal::Kill, SignalTarget::Group);
+                        deliver(&at, Signal::Kill, SignalTarget::Group);
                     } else {
                         detached = true;
                         state.update(&id, |entry| entry.attached = false);
@@ -646,7 +768,13 @@ async fn run(
             status = child.wait() => break status,
             () = &mut backstop, if !backstop_fired => {
                 backstop_fired = true;
-                deliver(pid, Signal::Kill, SignalTarget::Group);
+                deliver(&at, Signal::Kill, SignalTarget::Group);
+            }
+            // `kill_all`: delivered here, in the task that reaps the child,
+            // so the group is signalled before its PID can be reused.
+            () = until_killed(&mut killed), if !kill_delivered => {
+                kill_delivered = true;
+                deliver(&at, Signal::Kill, SignalTarget::Group);
             }
         }
     };
@@ -670,9 +798,12 @@ async fn run(
     }
 
     // The main process is gone: nothing else of its group may survive.
-    let leftovers = group_members(pid);
+    let leftovers = match &at.cgroup {
+        Some(dir) => super::cgroup::members(dir),
+        None => group_members(pid),
+    };
     if !leftovers.is_empty() {
-        deliver(pid, Signal::Kill, SignalTarget::Group);
+        deliver(&at, Signal::Kill, SignalTarget::Group);
     }
     // Bounded: a client that stopped reading only loses the tail.
     let drain = async {
@@ -698,20 +829,99 @@ async fn run(
         Ok(status) => (status.code(), status.signal().map(signal_name)),
         Err(_) => (None, None),
     };
+    let (usage, oom_kill) = match &at.cgroup {
+        Some(dir) => {
+            let measured = super::cgroup::usage(dir);
+            super::cgroup::remove(dir).await;
+            measured
+        }
+        None => (
+            ExitUsage {
+                cpu_user_ms: None,
+                cpu_sys_ms: None,
+                memory_peak_bytes: None,
+            },
+            false,
+        ),
+    };
     let exit = Exit {
         spawn_id: id,
         exit_code,
         signal,
-        usage: ExitUsage {
-            cpu_user_ms: None,
-            cpu_sys_ms: None,
-            memory_peak_bytes: None,
-        },
-        oom_kill: false,
+        usage,
+        oom_kill,
         leftovers_killed: u32::try_from(leftovers.len()).unwrap_or(u32::MAX),
         backstop: backstop_fired,
     };
     let keep = detached && sink.is_none() && request.on_disconnect == OnDisconnect::Detach;
     state.finish(id, &exit, keep);
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, finish_sink(sink, HelperMessage::Exit(exit))).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for a launcher still at work before `execve`: it holds
+    /// the status FIFO's write end open and never reports.
+    fn stuck_launcher(dir: &Path) -> (pipe::Receiver, Child) {
+        let fifo = dir.join("stuck.status");
+        rustix::fs::mkfifoat(CWD, &fifo, Mode::from_raw_mode(0o600)).unwrap();
+        let status = pipe::OpenOptions::new().open_receiver(&fifo).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "exec 3>\"$1\"; exec sleep 60", "sh"])
+            .arg(&fifo)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        (status, child)
+    }
+
+    /// The #145 review: `kill_all` reaches a spawn whose launcher has not
+    /// reported yet, both when the flag is already set and when it is set
+    /// while the helper waits for the status. The spawn fails at step
+    /// `killed` at once (not after `LAUNCH_TIMEOUT`, not after `execve`),
+    /// and the launcher, still unreaped, is killed through `launch_failed`
+    /// as `supervise` does.
+    #[tokio::test]
+    async fn kill_all_reaches_a_launcher_that_has_not_reported() {
+        let dir = std::env::temp_dir().join(format!("andromeda-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for set_before in [true, false] {
+            let (status, mut child) = stuck_launcher(&dir);
+            let kill = watch::Sender::new(set_before);
+            let mut killed = kill.subscribe();
+            let marker = tokio::spawn(async move {
+                // Mark it while `read_status` waits (the stand-in never
+                // writes, so the wait would otherwise last 10 s).
+                tokio::task::yield_now().await;
+                kill.send_replace(true);
+                kill
+            });
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_status(&status, &mut child, &mut killed),
+            )
+            .await
+            .expect("read_status did not watch the kill flag");
+            let _kill = marker.await.unwrap();
+            let Launch::Failed(failure, None) = outcome else {
+                panic!("the launch did not fail before reporting");
+            };
+            assert_eq!(failure.step, "killed");
+            let pid = child.id().unwrap();
+            let at = Placement { pid, cgroup: None };
+            let failed = launch_failed(&mut child, SpawnId::new(), &at, failure, None).await;
+            assert_eq!(failed.step, "killed");
+            assert_eq!(failed.exit_code, 125);
+            let status = child
+                .try_wait()
+                .unwrap()
+                .expect("the launcher was not reaped");
+            assert_eq!(status.signal(), Some(9));
+            std::fs::remove_file(dir.join("stuck.status")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

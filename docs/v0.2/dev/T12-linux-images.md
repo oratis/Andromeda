@@ -793,6 +793,18 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | `UID_ANDROMEDA`、`UID_LISA`、`GID_OPERATORS`、`GID_WS`、`UID_AGENT` | 默认 950、951、952、953、1000 | 00 §2.2 |
 | `ANDROMEDA_VERSION`、`GIT_SHA`、`BUILD_ID`、`SOURCE_DATE_EPOCH` | `build.sh` 计算 | — |
 
+实现说明（T12-7）：`update-pins.sh` 是 [`update_pins.py`](../../../images/linux/scripts/update_pins.py) 的包装，需要 Python 3.11 及以上（`tomllib`），用 `PYTHON` 指定解释器。它有三个开关，可以组合使用：
+
+- `--node`：
+  - 从 `nodejs.org/dist/index.json` 取锁文件当前大版本（24）的最新补丁版本。
+  - 下载 `SHASUMS256.txt.asc`（明文签名），用 gpg 在临时目录里校验。公钥按 [`node-release-keys.txt`](../../../images/linux/scripts/node-release-keys.txt) 里的完整指纹从 keys.openpgp.org 取，取不到时退到 keyserver.ubuntu.com。指纹抄自 Node README 的“Release keys”一节，只收当前的发布者。
+  - 签名有效还不够：`VALIDSIG` 的主钥指纹必须是表里的一个。
+  - 两个架构的 sha256 只从校验通过的正文里读，然后只改写 `[node]` 表。
+- `--snapshot`：把 `ARG DEBIAN_SNAPSHOT` 推进到当天 00:00 UTC。写入前确认该快照能提供 trixie 的 `InRelease`，并且只前进不后退。
+- `--digests`：对每条 `FROM docker.io/…:标签@sha256:…` 向 Docker Hub 查询该标签当前的 digest（多架构索引）并改写。阶段别名不受影响。
+
+任何一步失败都不写文件并以 1 退出。`--dry-run` 只报告不改写，`--summary <文件>` 写出一份 Markdown 列表，供刷新 PR 的正文使用。测试在 `tests/ci/test_update_pins.py`，不联网：其中 gpg 部分用临时生成的密钥覆盖三种情况，即表内签名者通过、表外签名者与篡改过的正文都失败。
+
 运行期的配置是 `/etc/andromeda/andromedad.toml`（T04 §4.2）与 `gui` 的 `/etc/andromeda/desktop.toml`（T13），按 profile 与平台各一份；
 `andromedad.toml` 各份之间只有 `profile`、`[host_channel]` 与 `listen.viewer` 不同：`cli` 设 `viewer = ""`，不开只读 viewer socket。
 它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到在控制 socket 上作为 `tool` 被拒绝的审计、待确认事项、变更与用量（00 §2.3）；
