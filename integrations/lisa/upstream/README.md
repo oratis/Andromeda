@@ -15,11 +15,20 @@
 | L9 | [LISA #562](https://github.com/oratis/LISA/issues/562) | M1 使用宿主侧执行与策略控制。上游对正常调用面提供同一明确的钩子契约后，复核接口覆盖范围及失败语义。 |
 | L10 | [LISA #563](https://github.com/oratis/LISA/issues/563) | 系统技能按已支持的技能目录部署；工具集修改后重启服务。待上游提供动态刷新及类型化图像结果后切换。 |
 
-## 待发的跟进评论（草稿）
+## 跟进评论（2026-12-06 已发布）
 
-M1 实现（T11-4 至 T11-9）中发现、需要上游回答或补进接口的几点，已写成可直接粘贴的英文评论草稿：[addenda.md](./addenda.md)。
-涉及 L9（被信号杀死的钩子、matcher 的大小写与锚定、`tool_use_id`、不用登录 shell）、L2（绝对路径派生、`SKILL.md` 的写入方式、子进程变量清单、stdin）、
-Warden（`tainted.json` 的会话 ID、`rules.json` 能否压掉污点、原子写入）。**尚未发布**：在上游仓库发评论属于对外发布，需用户确认后再发。
+M1 实现（T11-4 至 T11-9）中发现、需要上游回答或补进接口的几点，写成英文评论（底稿：[addenda.md](./addenda.md)），经用户确认后于 2026-12-06 发布在上游：
+
+| 内容 | 评论 |
+|---|---|
+| L9：被信号杀死的钩子、matcher 的大小写与锚定、`tool_use_id`、不用登录 shell | [LISA #562 评论](https://github.com/oratis/LISA/issues/562#issuecomment-7457830004) |
+| Warden：`tainted.json` 的会话 ID、`rules.json` 能否压掉污点、原子写入（作为 #562 的第二条评论，没有另开 issue） | [LISA #562 评论](https://github.com/oratis/LISA/issues/562#issuecomment-7457830240) |
+| L2：绝对路径派生、`SKILL.md` 的写入方式、子进程变量清单、stdin | [LISA #555 评论](https://github.com/oratis/LISA/issues/555#issuecomment-7457830491) |
+| L10：插件技能、热更新、图像结果 | [LISA #563 评论](https://github.com/oratis/LISA/issues/563#issuecomment-7457830770) |
+| L5：Improve 的系统变更 | [LISA #558 评论](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003) |
+
+发布版与底稿的小差别：每条开头写明“checked against v0.34.0 (016c44c)”；“M1 shims”改为“the host's command shims”；“F8 suggests…”改为直接陈述事实，并附 `src/web/server.ts:6081` 与 `chat-controls.ts:69` 的出处。
+上游的回复在这里跟踪：回复改变了集成路径或验收点时，更新上表对应行与 T11。
 
 ## Improve 的运行时核对
 

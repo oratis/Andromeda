@@ -5,6 +5,7 @@
 
 pub mod manifest;
 pub mod store;
+pub mod view;
 
 pub use manifest::harness::{BudgetWindow, Budgets, HarnessToml, PostureOverrides, Warning};
 pub use manifest::packages::{PackageDiff, PackageEntry, PackagesToml};
