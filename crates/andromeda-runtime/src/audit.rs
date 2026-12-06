@@ -1295,6 +1295,23 @@ impl AuditLog {
         Ok(page)
     }
 
+    /// What an export reads (T03-14): the directory, the active segment's
+    /// first sequence and how far into it the writer has published, taken
+    /// together as for [`AuditLog::query`].
+    ///
+    /// # Errors
+    /// Writer failures.
+    pub async fn published(&self) -> Result<Published, AuditError> {
+        let r = self.rotation.lock().await;
+        let heads = self.writer.heads().await?;
+        let head = heads.get(&LogId::new(AUDIT_LOG));
+        Ok(Published {
+            dir: self.dir.clone(),
+            active: r.active_first_seq,
+            active_end: head.map_or(0, |h| h.offset),
+        })
+    }
+
     /// Wait until a record after `seq` is published, or `deadline`.
     /// `true` when one is (also at once, when it already is); `false` at
     /// the deadline or when the writer stops. Woken by the writer after
@@ -1332,6 +1349,124 @@ impl AuditLog {
             .await?
             .get(&LogId::new(AUDIT_LOG))
             .map_or(0, |h| h.seq))
+    }
+}
+
+/// The published part of the audit log at one moment ([`AuditLog::published`]).
+#[derive(Debug, Clone)]
+pub struct Published {
+    dir: PathBuf,
+    active: u64,
+    active_end: u64,
+}
+
+impl Published {
+    /// Every published record from `from_seq` on, in order, with its line
+    /// as stored (without its LF): `f(record, line)` says whether to go on.
+    /// Blocking I/O.
+    ///
+    /// Nothing is skipped (#272 review): a line that is not a valid record,
+    /// is longer than [`chain::MAX_RECORD_BYTES`] (read no further than
+    /// that) or lacks its LF ends the walk with [`AuditError::ChainBroken`],
+    /// so an export never leaves a stored line out unnoticed. The chain
+    /// itself is not checked here: copied byte for byte, a break stays for
+    /// `audit verify` to find (F06 §3.5).
+    ///
+    /// # Errors
+    /// [`AuditError::ChainBroken`] as above; the segments cannot be read.
+    pub fn each_record(
+        &self,
+        from_seq: u64,
+        mut f: impl FnMut(&AuditRecord, &[u8]) -> bool,
+    ) -> Result<(), AuditError> {
+        let segments = list_segments(&self.dir)?;
+        for (i, (first, path)) in segments.iter().enumerate() {
+            if *first > self.active {
+                break;
+            }
+            if segments
+                .get(i + 1)
+                .is_some_and(|(next, _)| *next <= from_seq && *next <= self.active)
+            {
+                continue;
+            }
+            let readable = if *first == self.active {
+                self.active_end
+            } else {
+                u64::MAX
+            };
+            if !each_stored_record(path, *first, readable, from_seq, &mut f)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where quarantines resumed the chain (`resume_seq`, T03 §4.4.3): the
+    /// record there does not follow the one before it in sequence.
+    ///
+    /// # Errors
+    /// `anchors.jsonl` cannot be read.
+    pub fn quarantine_resumes(&self) -> Result<Vec<u64>, AuditError> {
+        Ok(read_anchors(&self.dir, false)?
+            .iter()
+            .filter_map(|a| match a {
+                Anchor::Marker(Marker::Quarantined { resume_seq, .. }) => Some(*resume_seq),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+/// One segment's records from `from_seq` for [`Published::each_record`],
+/// nothing skipped; `false` when `f` stopped the walk.
+fn each_stored_record(
+    path: &Path,
+    first: u64,
+    readable: u64,
+    from_seq: u64,
+    f: &mut impl FnMut(&AuditRecord, &[u8]) -> bool,
+) -> Result<bool, AuditError> {
+    #[derive(serde::Deserialize)]
+    struct Seq {
+        seq: u64,
+    }
+    let file = File::open(path).map_err(io(path))?;
+    let mut reader = BufReader::new(file.take(readable));
+    let mut line = Vec::new();
+    // The sequence the next line should carry, for the error.
+    let mut next = first;
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(record_window())
+            .read_until(b'\n', &mut line)
+            .map_err(io(path))?;
+        if n == 0 {
+            return Ok(true);
+        }
+        let broken = |seq: u64| AuditError::ChainBroken {
+            first_bad_seq: seq,
+            segment: path.to_owned(),
+        };
+        // Over-long, or cut short.
+        let Some(body) = line.strip_suffix(b"\n") else {
+            return Err(broken(next));
+        };
+        let Ok(Seq { seq }) = serde_json::from_slice::<Seq>(body) else {
+            return Err(broken(next));
+        };
+        next = seq.saturating_add(1);
+        if seq < from_seq {
+            continue;
+        }
+        // Parsing validates the record too.
+        let Ok(record) = serde_json::from_slice::<AuditRecord>(body) else {
+            return Err(broken(seq));
+        };
+        if !f(&record, body) {
+            return Ok(false);
+        }
     }
 }
 
