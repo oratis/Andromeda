@@ -8,6 +8,7 @@
 //! request.
 
 pub mod accounts;
+pub mod blocked;
 pub mod preflight;
 
 #[cfg(unix)]
@@ -25,7 +26,23 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::launcher::spec::{CGROUP_ROOT, LandlockPlan};
-use crate::proto::{AptOperation, AptPhase, AptRequest, InetRule, ShapeError, SpawnId};
+use crate::proto::{AnchorMode, AptOperation, AptPhase, AptRequest, InetRule, ShapeError, SpawnId};
+
+/// The system's integrity anchors bound read-only in an apt phase's mount
+/// namespace (T06 §4.4.3, T06-18): policy files a maintainer script must
+/// not change. The deployment's own (its configuration and library
+/// directories, its executables) come from its `Paths`
+/// ([`AptResolved::read_only`]). Those that do not exist are not bound (a
+/// bind needs a mount point); they stay detection only. The account files
+/// stay detection only too: `adduser` renames into them.
+pub const READ_ONLY_ANCHORS: [&str; 6] = [
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/apt",
+    "/etc/ld.so.preload",
+    "/etc/pam.d",
+    POLICY_RC_D,
+];
 
 /// The only program the channel runs for apt work.
 pub const APT_GET: &str = "/usr/bin/apt-get";
@@ -88,6 +105,21 @@ pub struct AptResolved {
     pub archive: Option<PathBuf>,
     /// The selfcheck's arguments after `selfcheck`.
     pub selfcheck: Vec<String>,
+    /// Whether the launcher sets up the mount and PID namespace (T06-18):
+    /// the worker's mode, the same for every phase of its life.
+    #[serde(default)]
+    pub anchors: AnchorMode,
+    /// The selfcheck's probe file inside the TMPDIR, bound read-only like
+    /// an anchor: writing it must fail with `EROFS` (only a selfcheck
+    /// under [`AnchorMode::ReadOnly`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ro_probe: Option<PathBuf>,
+    /// The deployment's own anchors bound read-only besides
+    /// [`READ_ONLY_ANCHORS`]: its configuration and library directories and
+    /// its executables, from its `Paths` (only under
+    /// [`AnchorMode::ReadOnly`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<PathBuf>,
 }
 
 /// `<launch_id>.apt.json`: the run's request, the phase and what the worker
@@ -210,6 +242,23 @@ impl AptSpec {
         }
         if !r.selfcheck.is_empty() && self.phase != AptPhase::Selfcheck {
             return Err(AptSpecError::Extra);
+        }
+        if !r.read_only.is_empty()
+            && (r.anchors != AnchorMode::ReadOnly
+                || !r
+                    .read_only
+                    .iter()
+                    .all(|p| normalized(p) && p != Path::new("/")))
+        {
+            return Err(AptSpecError::Path("read_only"));
+        }
+        if let Some(probe) = &r.ro_probe
+            && (self.phase != AptPhase::Selfcheck
+                || r.anchors != AnchorMode::ReadOnly
+                || !normalized(probe)
+                || probe.parent() != Some(r.tmpdir.as_path()))
+        {
+            return Err(AptSpecError::Path("ro_probe"));
         }
         Ok(())
     }
@@ -417,6 +466,9 @@ mod tests {
                 archive: (phase == AptPhase::Preflight)
                     .then(|| PathBuf::from("/var/cache/apt/archives/jq_1.7.1-6_arm64.deb")),
                 selfcheck: Vec::new(),
+                anchors: AnchorMode::Detection,
+                ro_probe: None,
+                read_only: Vec::new(),
             },
         }
     }

@@ -21,7 +21,8 @@ use super::spec::{
     StatusFailure, StatusLine, spec_paths,
 };
 use crate::proto::{
-    Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId, SpawnRequest,
+    Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId,
+    SpawnRequest,
 };
 
 /// A step that failed before `execve`.
@@ -108,6 +109,12 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // P2: own session and process group; no controlling terminal.
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
 
+    // P2a (T06-18): a spawn with a terminal makes the slave the helper put
+    // on 0, 1 and 2 its controlling terminal.
+    if request.stdio.terminal().is_some() {
+        take_terminal()?;
+    }
+
     // P3: join the cgroup before any child can be forked. A spawn the
     // helper placed in a cgroup is limited, measured and killed through it
     // and has no RLIMIT_NPROC, so a failed join is fatal whether or not the
@@ -128,8 +135,13 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
     // P4: make the target an early OOM victim. Raising needs no privilege;
     // lowering does (CAP_SYS_RESOURCE, which a container may lack), so a
-    // higher inherited score is kept.
-    raise_oom_score(resolved.oom_score_adj)?;
+    // higher inherited score is kept. `validate` lets only the kernel-daemon
+    // spec go without a score or ask for a lower one.
+    match (request.account, resolved.oom_score_adj) {
+        (_, None) => {}
+        (Account::Kernel, Some(score)) => protect_from_oom(score)?,
+        (_, Some(score)) => raise_oom_score(score)?,
+    }
 
     // Steps 1–3: identity. There is no degraded mode for these steps.
     drop_identity(resolved)?;
@@ -206,6 +218,7 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         cgroup,
         hidden_ok,
         caps: Vec::new(),
+        mount_ns: None,
     };
     let line = StatusLine::Applied(Box::new(applied))
         .to_line()
@@ -218,6 +231,29 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
 /// The umask the target starts with.
 pub const TARGET_UMASK: u32 = 0o007;
+
+/// P2a: `ioctl(0, TIOCSCTTY, 0)`, then check that fd 0 is now the
+/// controlling terminal of this session. Argument 0 never steals a
+/// terminal that is another session's (stealing needs `CAP_SYS_ADMIN`
+/// besides). Anything else than our own new session behind fd 0 fails
+/// closed with 125: no target runs on a terminal that is not its own.
+pub(super) fn take_terminal() -> Result<(), Failure> {
+    let stdin = io::stdin();
+    rustix::process::ioctl_tiocsctty(&stdin)
+        .map_err(|e| Failure::errno("controlling_tty", "TIOCSCTTY", e))?;
+    let session = rustix::termios::tcgetsid(&stdin)
+        .map_err(|e| Failure::errno("controlling_tty", "tcgetsid", e))?;
+    if session != rustix::process::getpid() {
+        return Err(Failure::new(
+            "controlling_tty",
+            format!(
+                "the terminal on fd 0 belongs to session {}, not this one",
+                session.as_raw_nonzero()
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// The kernel's view of this process's cgroup, as a path under the
 /// cgroup2 mount.
@@ -273,6 +309,21 @@ pub(super) fn raise_oom_score(requested: i32) -> Result<(), Failure> {
         .unwrap_or(i32::MIN);
     std::fs::write(PATH, requested.max(current).to_string())
         .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
+}
+
+/// P4 for `andromedad` (kernel-daemon): write `score` as asked, best-effort
+/// (T06 §4.10): without `CAP_SYS_RESOURCE` the kernel refuses a lower score
+/// with EACCES, and the inherited score stays. Any other error fails.
+fn protect_from_oom(score: i32) -> Result<(), Failure> {
+    const PATH: &str = "/proc/self/oom_score_adj";
+    std::fs::write(PATH, score.to_string()).or_else(|err| {
+        let refused = Errno::from_io_error(&err);
+        if refused == Some(Errno::ACCESS) || refused == Some(Errno::PERM) {
+            Ok(())
+        } else {
+            Err(Failure::io("oom_score_adj", PATH, &err))
+        }
+    })
 }
 
 /// Step 6: applied only when required, and then it must be fully
@@ -356,8 +407,16 @@ fn exec(request: &SpawnRequest, program: &Path) -> Failure {
     }
 }
 
+/// No descriptor beyond standard input, output and error was inherited.
+///
+/// The listing's own descriptor is recognized by the pid `/proc/self`
+/// resolves to, not by `getpid`: in the apt namespace's pid 1 the `/proc`
+/// is still the parent namespace's until it mounts its own, so `getpid` (1)
+/// never matched and the check could only fail (#262 review).
 pub(super) fn check_inherited_fds() -> Result<(), Failure> {
-    let own = format!("/proc/{}/fd", std::process::id());
+    let pid = std::fs::read_link("/proc/self")
+        .map_err(|err| Failure::io("inherited_fds", "/proc/self", &err))?;
+    let own = Path::new("/proc").join(pid).join("fd");
     let entries = std::fs::read_dir("/proc/self/fd")
         .map_err(|err| Failure::io("inherited_fds", "/proc/self/fd", &err))?;
     let mut extra = Vec::new();
@@ -375,7 +434,7 @@ pub(super) fn check_inherited_fds() -> Result<(), Failure> {
         }
         // The directory being listed is itself an open descriptor.
         match std::fs::read_link(entry.path()) {
-            Ok(target) if target == Path::new(&own) => {}
+            Ok(target) if target == own => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             _ => extra.push(fd),
         }
@@ -570,7 +629,7 @@ pub fn killall(uid: u32, gid: u32) -> ExitCode {
             nproc: None,
             address_space: None,
         },
-        oom_score_adj: 1000,
+        oom_score_adj: Some(1000),
         egress_tier: crate::proto::InetRule::Allow,
         landlock: None,
     };

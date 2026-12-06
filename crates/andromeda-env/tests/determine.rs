@@ -18,8 +18,8 @@ use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
     EnvReport, IdentityFinding, KernelFinding, LimitSource, MountClass, MountFinding, OsInfo,
-    PackageChannelFacts, PackageChannelMode, PackageChannelWithdrawn, Platform, Reliability,
-    UsernsFinding,
+    PackageChannelAnchors, PackageChannelFacts, PackageChannelMode, PackageChannelWithdrawn,
+    Platform, Reliability, UsernsFinding,
 };
 use andromeda_env::{EnvProbe, LinuxProbe, ProbeContext, determine};
 use chrono::{DateTime, Utc};
@@ -68,6 +68,7 @@ fn the_registry_is_locked() {
         ("harness_unsandboxed", Severity::Security),
         ("landlock_abi_limited", Severity::Hint),
         ("landlock_unavailable", Severity::Security),
+        ("lisa_web_loopback_trusted", Severity::Security),
         ("no_machine_boundary", Severity::Security),
         ("no_privileged_helper", Severity::Security),
         ("package_channel_detection_only", Severity::Security),
@@ -143,6 +144,7 @@ const CASES: &[(
             "cgroup_not_delegated",
             "egress_not_enforced",
             "landlock_abi_limited",
+            "lisa_web_loopback_trusted",
         ],
     ),
     // No Landlock at all.
@@ -167,7 +169,11 @@ const CASES: &[(
         PostureKind::Disposable,
         PrincipalSeparation::Degraded,
         EgressControl::Cooperative,
-        &["egress_not_enforced", "no_privileged_helper"],
+        &[
+            "egress_not_enforced",
+            "lisa_web_loopback_trusted",
+            "no_privileged_helper",
+        ],
     ),
     // No helper and no proxy.
     (
@@ -178,7 +184,11 @@ const CASES: &[(
         PostureKind::Disposable,
         PrincipalSeparation::Degraded,
         EgressControl::None,
-        &["egress_uncontrolled", "no_privileged_helper"],
+        &[
+            "egress_uncontrolled",
+            "lisa_web_loopback_trusted",
+            "no_privileged_helper",
+        ],
     ),
     // A personal mount that Landlock hides.
     (
@@ -1267,6 +1277,7 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
             mode,
             available,
             withdrawn: None,
+            anchors: PackageChannelAnchors::Detection,
         });
         report
     };
@@ -1274,6 +1285,17 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
         codes(report, cfg).contains(&"package_channel_detection_only".to_owned())
     };
     assert!(flagged(&with(PackageChannelMode::On, true), &personal));
+    // Under T06-18's namespace the anchors are read-only: no reason.
+    let mut read_only = with(PackageChannelMode::On, true);
+    read_only
+        .sandbox
+        .as_mut()
+        .unwrap()
+        .package_channel
+        .as_mut()
+        .unwrap()
+        .anchors = PackageChannelAnchors::ReadOnly;
+    assert!(!flagged(&read_only, &personal));
     for (mode, available) in [
         (PackageChannelMode::On, false),
         (PackageChannelMode::Auto, true),
@@ -1298,13 +1320,14 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
     let json = serde_json::to_value(&on.sandbox).unwrap();
     assert_eq!(
         json["package_channel"],
-        serde_json::json!({"mode": "on", "available": true})
+        serde_json::json!({"mode": "on", "available": true, "anchors": "detection"})
     );
     for (wire, mode) in [
         ("off", PackageChannelMode::Off),
         ("auto", PackageChannelMode::Auto),
         ("on", PackageChannelMode::On),
     ] {
+        // A helper before T06-18 reports no `anchors`: detection.
         let facts: PackageChannelFacts =
             serde_json::from_value(serde_json::json!({"mode": wire, "available": false})).unwrap();
         assert_eq!(
@@ -1313,9 +1336,15 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
                 mode,
                 available: false,
                 withdrawn: None,
+                anchors: PackageChannelAnchors::Detection,
             }
         );
     }
+    let read_only: PackageChannelFacts = serde_json::from_value(
+        serde_json::json!({"mode": "on", "available": true, "anchors": "read_only"}),
+    )
+    .unwrap();
+    assert_eq!(read_only.anchors, PackageChannelAnchors::ReadOnly);
     assert!(
         serde_json::from_value::<PackageChannelFacts>(
             serde_json::json!({"mode": "on", "available": true, "extra": 1})
@@ -1335,6 +1364,7 @@ fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
             mode: PackageChannelMode::Auto,
             available: false,
             withdrawn,
+            anchors: PackageChannelAnchors::Detection,
         });
         report
     };
@@ -1364,16 +1394,65 @@ fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
         .unwrap();
     assert_eq!(
         json["package_channel"],
-        serde_json::json!({"mode": "auto", "available": false, "withdrawn": "integrity_unknown"})
+        serde_json::json!({"mode": "auto", "available": false, "withdrawn": "integrity_unknown", "anchors": "detection"})
     );
     let json = serde_json::to_value(&with(None).sandbox).unwrap();
     assert_eq!(
         json["package_channel"],
-        serde_json::json!({"mode": "auto", "available": false})
+        serde_json::json!({"mode": "auto", "available": false, "anchors": "detection"})
     );
     let facts: PackageChannelFacts = serde_json::from_value(
         serde_json::json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
     )
     .unwrap();
     assert_eq!(facts.withdrawn, Some(PackageChannelWithdrawn::Integrity));
+}
+
+/// T11 §4.11, F02: cooperative or no egress control leaves LISA's
+/// loopback-trusting web server reachable from tools; enforced egress does
+/// not.
+#[test]
+fn unenforced_egress_reports_the_loopback_trusting_lisa() {
+    let enforced = determine(&capable(), &PostureConfig::default(), now());
+    assert!(
+        !enforced
+            .posture
+            .degraded
+            .iter()
+            .any(|r| r.code == "lisa_web_loopback_trusted")
+    );
+    let mut cooperative = capable();
+    if let Some(sandbox) = cooperative.sandbox.as_mut() {
+        sandbox.egress_filter = false;
+    }
+    cooperative.egress_proxy_running = true;
+    let decision = determine(&cooperative, &PostureConfig::default(), now());
+    let codes: Vec<&str> = decision
+        .posture
+        .degraded
+        .iter()
+        .map(|r| r.code.as_str())
+        .collect();
+    assert!(codes.contains(&"egress_not_enforced"), "{codes:?}");
+    assert!(codes.contains(&"lisa_web_loopback_trusted"), "{codes:?}");
+}
+
+/// The constant follows the pinned LISA: v0.34.0 trusts the loopback (F15),
+/// and a pin that passes LD1–LD3 (`desktop_view = true`) must not be
+/// reported as trusting it. Moving the pin fails here until it is
+/// revisited.
+#[test]
+fn loopback_trust_follows_the_pinned_lisa() {
+    let lock: toml::Table = include_str!("../../../integrations/lisa/lisa.lock.toml")
+        .parse()
+        .unwrap();
+    let version = lock["lisa"]["version"].as_str().unwrap();
+    let desktop_view = lock["capabilities"]["desktop_view"].as_bool().unwrap();
+    assert_eq!(
+        version, "0.34.0",
+        "the pinned LISA changed: check whether it still trusts the loopback (T11 §4.11, \
+         §6.1) and update LISA_TRUSTS_LOOPBACK and this test"
+    );
+    // v0.34.0 fails LD1 (`desktop_view = false`) and trusts the loopback.
+    assert_eq!(andromeda_env::decide::LISA_TRUSTS_LOOPBACK, !desktop_view);
 }

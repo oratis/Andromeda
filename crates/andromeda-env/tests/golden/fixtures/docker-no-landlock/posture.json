@@ -33,6 +33,10 @@
     {
       "code": "landlock_unavailable",
       "message": "Landlock is not available: no filesystem defence in depth and no hidden personal data"
+    },
+    {
+      "code": "lisa_web_loopback_trusted",
+      "message": "Tool processes can reach LISA's web server on the loopback, which it trusts as its owner: a tool could approve its own requests; give the container CAP_NET_ADMIN for enforced egress"
     }
   ],
   "determined_at": "2026-12-03T15:00:02Z"

@@ -72,3 +72,197 @@
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
+[Keys::OnCommandLine] 不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。去掉这个参数后按提示输入，或使用 --stdin / --from-file。建议清理这条 shell 历史。
+[Keys::NeedsInput] 没有可以输入 key 的终端：请用 --stdin 或 --from-file <PATH> 提供。
+[Keys::Prompt] Anthropic API key（输入不回显）: 
+[Keys::Prompt] API key（输入不回显）: 
+[Keys::Empty] key 为空。
+[Keys::TooLong] key 超过 8192 字节。
+[Keys::BadByte] key 含空格或不可见字符（第 41 个字节）。请重新复制后再输入。
+[Keys::FileExposed] key 文件的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。
+[Keys::FileUnreadable] 无法读取 key 文件：No such file or directory (os error 2)
+[Keys::DeleteFile] key 已保存；key 文件不再需要，请现在删除。
+[Keys::BadProvider] 服务商参数不是服务商 ID（小写字母、数字与 -，以字母开头，至多 32 个字符）。如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。
+[Keys::BadName] 名称不是 key 名称（小写字母、数字与 _，以字母开头，至多 64 个字符）。如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。
+[Keys::ProviderUnverified] andromedad 还不能列出服务商，而这不是 Andromeda 出厂的服务商：要照样存储，请用 --name 给出 key 的名称。
+[Keys::StdinIsTerminal] --stdin 读取经管道或重定向给出的 key；在终端上会显示你输入的内容。去掉 --stdin，按提示无回显输入。
+[Keys::ProviderNotRegistered] 这个服务商未注册。已注册：anthropic、openai。
+[Keys::ProviderNotRegistered] 这个服务商未注册。目前没有已注册的服务商。
+[Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对 anthropic 是否已注册。
+[Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对这个服务商是否已注册。
+[Keys::ProviderDisabled] 服务商 local 未启用。运行 `andromeda setup` 选择它即可一并启用。
+[Keys::NameNotReferenced] anthropic 当前引用 anthropic_api_key；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。
+[Keys::ProbeSkipped] 未探测：探测 anthropic 检验的是它引用的 key，不是刚存入的这个。
+[Keys::ProbeSkipped] 未探测：探测服务商检验的是它引用的 key，不是刚存入的这个。
+[Keys::ReplacePrompt] anthropic_api_key 已存在（录入于 2026-12-03 15:02 UTC），替换？[y/N] 
+[Keys::ReplacePrompt] anthropic_api_key 已存在，替换？[y/N] 
+[Keys::ExistsNeedsYes] anthropic_api_key 已存在。没有可以确认的终端时，替换需要带 --yes。
+[Keys::Cancelled] 已取消，没有任何改动。
+[Keys::Stored] 已保存为 anthropic_api_key。
+[Keys::Stored] 已替换 anthropic_api_key。
+[Keys::Stored] 已按 --name 给出的名称保存。
+[Keys::Stored] 已替换 --name 给出的名称下的 key。
+[Keys::ProbePassed] 正在探测 anthropic … 通过（HTTP 200，212 ms）
+[Keys::ProbePassed] 正在探测 anthropic … 通过
+[Keys::ProbeUnavailable] andromedad 还不能探测服务商：anthropic 的 key 已保存，但没有验证。
+[Keys::Header] 名称	服务商	录入时间	最近探测
+[Keys::CellPassed] 通过
+[Keys::CellFailed] 失败：HTTP 401
+[Keys::CellFailed] 失败：network
+[Keys::CellNotProbed] 未探测
+[Keys::CellUnreferenced] —（未引用）
+[Keys::Footer] 共 2 个。密钥的值在任何地方都不会显示。
+[Keys::NotFound] 没有这个名称的 key。已存储：anthropic_api_key、old_api_key。
+[Keys::NotFound] 没有这个名称的 key；目前没有存储任何 key。
+[Keys::RemoveImpact] 将删除 anthropic_api_key。影响：服务商 anthropic 将没有 key，对它们的请求会得到 secret_missing。
+[Keys::RemoveImpact] 将删除 old_api_key。没有服务商引用它。
+[Keys::RemovePrompt] 删除不可撤销（代际回滚也不会恢复 key）。继续？[y/N] 
+[Keys::RemoveNeedsYes] 删除 anthropic_api_key 需要确认：没有可以确认的终端时请带 --yes。
+[Keys::Removed] 已删除 anthropic_api_key。
+[Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败（HTTP 401）：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
+[Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
+[Keys::ProbeFailed network] openrouter ✘ 网络错误：could not resolve openrouter.ai。检查本机 DNS 与出网；key 本身未被验证。
+[Keys::ProbeFailed timeout] openrouter ✘ 未在时限内应答：could not resolve openrouter.ai。key 本身未被验证。
+[Keys::ProbeFailed rate_limited] openrouter ✘ 被限流（HTTP 429）：服务商接受了 key，但目前在限制它的请求。
+[Keys::ProbeFailed not_found] openrouter ✘ 服务商找不到探测请求的对象（HTTP 404）：could not resolve openrouter.ai
+[Keys::ProbeFailed secret_missing] openrouter ✘ 还没有为它录入 key。
+[Keys::ProbeFailed disabled] openrouter ✘ 该服务商未启用；运行 `andromeda setup` 选择它。
+[Keys::ProbeFailed upstream_error] openrouter ✘ 服务商返回错误（HTTP 500）：could not resolve openrouter.ai
+[Keys::ProbeFailed something_new] openrouter ✘ 服务商返回错误：could not resolve openrouter.ai
+[Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
+[Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
+[Ops::Restarting] 正在重启 lisa（starting）
+[Ops::StopOn] 紧急停止已启用（自 2026-12-03 15:04 UTC，由 operator 触发）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopOn] 紧急停止已启用。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopEffects] 待确认事项在停止期间只能拒绝。恢复：`andromeda resume`
+[Ops::ReasonDropped] 理由超过 256 个字符，没有记录；停止已照常生效
+[Ops::ReasonDropped] andromedad 没有接受理由；停止已照常生效，理由未记录
+[Ops::NotStopped] 系统不在紧急停止状态，无需恢复。
+[Ops::ResumePrompt] 输入确认码 K7Q2 解除紧急停止，直接回车取消: 
+[Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
+[Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
+[Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
+[Ops::StopIncomplete] 紧急停止已生效（自 2026-12-03 15:02 UTC 起，由 operator 发起），但有步骤没有完成：kill_agents: 2 processes did not end。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopIncomplete] 紧急停止已生效，但有步骤没有完成。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopNotOn] 紧急停止没有生效：the state volume cannot be written
+[Ops::StopNotOn] andromedad 已应答，但说紧急停止没有生效。
+[Ops::StillStopped] 仍处于紧急停止（自 2026-12-03 15:02 UTC 起，由 operator 发起）：the state volume cannot be written。
+[Ops::StillStopped] 仍处于紧急停止。
+[Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
+[Ops::BadService] 这不是服务名；参见 `andromeda services list`。
+[Exec::NotRun] 命令没有运行。
+[Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
+[Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
+[Exec::KillSent] 已向命令发送 SIGKILL；再按一次 Ctrl-C 断开连接（执行器随即杀掉剩下的进程）
+[Exec::SignalFailed] 无法向命令发送 SIGKILL：connection refused
+[Exec::Truncated] 输出已截断（已输出 1048576 字节）；其余部分由执行器保存在 /state/cache/exec/3f0c9a1e/stdout 与 /state/cache/exec/3f0c9a1e/stderr
+[Exec::Truncated] 输出已截断；其余部分由执行器保存
+[Exec::SpillDropped] 超出执行器落盘上限的 4096 字节输出已丢弃
+[Exec::SpawnFailed] 命令未能启动（not_found，步骤 execve）：no such program: carg
+[Exec::Interrupted] exec 的输出流中断（no data for 120 s），命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::Interrupted] exec 的输出流中断（connection reset by peer），命令的结果未知。
+[Exec::NoExit] exec 的输出流结束时没有 exit 事件，命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::NoExit] exec 的输出流结束时没有 exit 事件，命令的结果未知。
+[Exec::Undecodable] 执行器发来的输出无法解码，CLI 已停止读取，命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::Ended] 命令被信号终止（SIGSEGV）
+[Exec::Ended] 命令到达时间上限，已被终止（SIGTERM）
+[Exec::Ended] 命令到达 CPU 时间上限（SIGTERM）
+[Exec::Ended] 命令内存耗尽，已被杀掉（SIGKILL）
+[Exec::Ended] 命令已按请求杀掉（SIGKILL）
+[Exec::Ended] 命令因紧急停止而结束（SIGTERM）
+[Exec::Ended] 出现了新的个人数据挂载，沙箱随之重建，命令已被终止（SIGTERM）
+[Exec::Ended] 本客户端长时间没有读取，执行器已终止命令（SIGTERM）
+[Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
+[Exec::Ended] 命令已结束：rebooted（SIGTERM）
+[Exec::Ended] 命令被信号终止
+[Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
+[Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
+[Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
+[Doctor::DaemonAnswers] andromedad 9.9.9 有应答（已运行 2h 13m）
+[Doctor::DaemonAnswers] andromedad 有应答
+[Doctor::DaemonFailed] andromedad 有应答，但没有给出健康状态：andromedad refused GET /v2/health: HTTP 500.
+[Doctor::DaemonUnreachable] 连不上 andromedad：cannot find the control interface /tmp/t/andromedad.sock
+[Doctor::ApiVersion] 控制接口 v2
+[Doctor::ApiVersionMismatch] andromedad 使用控制接口版本 1，本 CLI 使用 v2：请安装相互匹配的版本
+[Doctor::ApiVersionMismatch] andromedad 使用控制接口版本 （无），本 CLI 使用 v2：请安装相互匹配的版本
+[Doctor::NotServed] 这个 andromedad 还不报告这一项
+[Doctor::NotVisible] 不向 harness 主体显示
+[Doctor::RequestFailed] 无法读取：andromedad refused GET /v2/services: HTTP 500.
+[Doctor::NotReported] andromedad 没有报告这一项
+[Doctor::Identity] 主体 operator（uid 1001）
+[Doctor::Identity] 主体 harness：operator 能看到本报告的更多内容
+[Doctor::PostureMissing] andromedad 的应答里没有姿态：无法为隔离作任何担保
+[Doctor::Boundary] disposable · 边界 container
+[Doctor::Boundary] personal · 边界 none：没有机器边界，命令执行会被拒绝
+[Doctor::Separation] 主体分离（full）
+[Doctor::Separation] 主体分离 degraded：agent 的进程没有被隔开
+[Doctor::NoSandbox] 没有沙箱后端：命令无法被约束
+[Doctor::Sandbox] linux-landlock，特性：uid_separation、landlock、seccomp
+[Doctor::Egress] 出网控制 enforced
+[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
+[Doctor::Egress] 出网控制 none：出站流量不受控制
+[Doctor::LimitsDelegated] cgroup 限额已委派
+[Doctor::LimitsNotDelegated] cgroup 未委派：限额退回 rlimit
+[Doctor::Resources] CPU 2000m · 内存 6.0 GiB（建议 2000m 与 5.5 GiB）
+[Doctor::Resources] CPU 未知 · 内存未知（建议 2000m 与 5.5 GiB）
+[Doctor::PersonalDataHidden] 没有对工具可见的个人数据
+[Doctor::PersonalDataUnhidden] 个人数据对 agent 的工具可见
+[Doctor::HarnessSandboxed] LISA 在沙箱中运行
+[Doctor::HarnessUnsandboxed] LISA 没有在沙箱中运行
+[Doctor::HarnessUnknown] 没有报告 LISA 的隔离（未运行，或不向当前主体显示）
+[Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）
+[Doctor::LisaWebNotReported] 尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务
+[Doctor::DegradedMissing] 姿态里没有降级列表，无法确认这一项
+[Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity unknown）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
+[Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
+[Doctor::ChannelDetectionOnly] root 包管理通道已开启，受保护文件只检测与恢复，不阻止
+[Doctor::ChannelReported] 包管理通道报告正常
+[Doctor::ChannelUnknown] 没有包管理通道的报告（未知）
+[Doctor::ServicesUnlisted] andromedad 没有列出任何服务，连 LISA 也没有
+[Doctor::NotRecognized] 身份未被识别：andromedad does not recognize the current identity
+[Doctor::OfflineIdentity] 调用者   uid 1000（ada），不在 andromeda-operators 组里
+[Doctor::OfflineIdentity] 调用者   uid 1000，已加入 andromeda-operators，需重新登录才生效
+[Doctor::OfflineIdentity] 调用者   uid 0（root），在 andromeda-operators 组里
+[Doctor::SandboxReady] linux-landlock 就绪
+[Doctor::SandboxReady] 就绪
+[Doctor::SandboxUnavailable] 沙箱未就绪（unknown）：执行类请求会得到 sandbox_unavailable
+[Doctor::ServicesReady] 3 个服务就绪
+[Doctor::ServicesNotReady] 未就绪：notes backoff
+[Doctor::ServicesFailed] 关键服务失败：lisa
+[Doctor::SafeMode] 处于安全模式（因 lisa）
+[Doctor::SafeMode] 处于安全模式
+[Doctor::ProvidersOk] 最近一次探测通过：anthropic
+[Doctor::ProvidersFailed] 最近一次探测失败：openrouter；见 `andromeda keys list`
+[Doctor::ProvidersNotProbed] 尚未探测：anthropic、openai
+[Doctor::ProvidersNoKey] 没有任何已启用的服务商录入了 key：用 `andromeda keys add <provider>` 添加
+[Doctor::Generation] 17（已标记良好）
+[Doctor::Generation] 17（最近已知良好 15），待复核
+[Doctor::Generation] 1（还没有标记良好的代际）
+[Doctor::Approvals] 没有待确认事项
+[Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
+[Doctor::NotStopped] 未处于紧急停止
+[Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
+[Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
+[Doctor::AuditWritable] 审计日志可写
+[Doctor::AuditUnwritable] 审计日志不可写：需要审计的操作都无法进行
+[Doctor::Disk] 剩余 41.2 GiB
+[Doctor::CliPath] /opt/andromeda/bin/andromeda（已安装的位置）
+[Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda，不是 /opt/andromeda/bin/andromeda：请确认它是已安装的版本
+[Doctor::CliPathMissing] PATH 里没有 andromeda
+[Doctor::ProcReadable] /proc 能看到其他进程
+[Doctor::ProcHidden] /proc 以 hidepid 挂载，无法核对批准来自哪里
+[Doctor::NoProc] 这里没有 /proc
+[Doctor::TerminalPrivate] 当前终端的属组不可写
+[Doctor::TerminalGroupWritable] 其他用户可以写入当前终端：运行 `mesg n`
+[Doctor::NoTerminal] 不是在终端里运行
+[Doctor::Summary] 检查 15 项：11 通过，1 警告，1 失败，2 跳过
+[Doctor::Unreachable] 连不上 andromedad；报告列出了本地能检查的内容
+[Doctor::ChecksFailed] 有检查未通过，见报告
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock 不存在
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock 存在，但没有进程应答
+[Doctor::OfflineVolume] 状态卷   VERSION 1
+[Doctor::OfflineVolume] 状态卷   VERSION 无法读取：No such file or directory (os error 2)
+[Doctor::OfflineStartupFailure] 启动     最近一次启动失败（第 7 步）：secrets_unavailable：cannot open the secret store。 处置：sudo andromeda rescue fix-perms
+[Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
+[Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
+[Doctor::OfflineCheck] 自检     andromedad --check 未结束

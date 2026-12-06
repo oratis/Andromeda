@@ -36,6 +36,16 @@ pub const PM_IDENTITY: &str = "pm_identity";
 pub const PM_SOCKETS: &str = "pm_sockets";
 /// The apt channel: TCP connect refused to any port but the proxy's.
 pub const PM_CONNECT: &str = "pm_connect";
+/// The apt channel's namespace (T06-18): the probe bound read-only refuses
+/// a write (`EROFS`) and a rename onto it (`EBUSY`), and stays unchanged on
+/// the host (the worker reads it back).
+pub const PM_NS_READ_ONLY: &str = "pm_ns_read_only";
+/// The apt channel's namespace: `/proc` is this PID namespace's, so no
+/// process outside the run can be reached through `/proc/<pid>/root`.
+pub const PM_NS_PID: &str = "pm_ns_pid";
+/// The apt channel's namespace: `/run` is an empty tmpfs, so the kernel's
+/// and the helper's sockets, systemd's and D-Bus's are not there.
+pub const PM_NS_RUN: &str = "pm_ns_run";
 /// Not a check: the selfcheck could not be started or did not report.
 pub const SPAWN: &str = "spawn";
 /// Not a check: the selftest has not run yet.
@@ -65,6 +75,9 @@ pub struct SelfcheckArgs {
     /// The apt channel's checks, with the proxy port the plan allows: the
     /// probe connects to the next port, which only Landlock can refuse.
     pub package_manager: Option<u16>,
+    /// The apt channel's namespace checks (T06-18), with the probe file
+    /// bound read-only; the helper's socket is then not there at all.
+    pub namespace: Option<PathBuf>,
 }
 
 /// `Seccomp_filters` of the calling process (Linux 5.9 and later).
@@ -108,6 +121,9 @@ impl SelfcheckArgs {
         if self.package_manager.is_some() {
             checks.extend([PM_SOCKETS, PM_CONNECT]);
         }
+        if self.namespace.is_some() {
+            checks.extend([PM_NS_READ_ONLY, PM_NS_PID, PM_NS_RUN]);
+        }
         checks
     }
 
@@ -141,6 +157,10 @@ impl SelfcheckArgs {
             args.push("--package-manager".to_owned());
             args.push(port.to_string());
         }
+        if let Some(probe) = &self.namespace {
+            args.push("--namespace".to_owned());
+            args.push(probe.display().to_string());
+        }
         args
     }
 
@@ -170,6 +190,7 @@ impl SelfcheckArgs {
                 }
                 "--lisa-home" => parsed.lisa_home = Some(PathBuf::from(rest.next()?)),
                 "--probe-dir" => parsed.probe_dir = Some(PathBuf::from(rest.next()?)),
+                "--namespace" => parsed.namespace = Some(PathBuf::from(rest.next()?)),
                 _ => return None,
             }
         }
@@ -322,8 +343,8 @@ mod linux {
 
     use super::{
         CheckResult, DNS, DNS_PROBE, EGRESS, EGRESS_PROBE, KERNEL_DIR, LANDLOCK_WRITE, LISA_HOME,
-        PM_CONNECT, PM_IDENTITY, PM_SOCKETS, SECCOMP, SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport,
-        UID,
+        PM_CONNECT, PM_IDENTITY, PM_NS_PID, PM_NS_READ_ONLY, PM_NS_RUN, PM_SOCKETS, SECCOMP,
+        SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport, UID,
     };
 
     /// A DNS query for `example.com`, so a resolver that is reached answers.
@@ -602,7 +623,12 @@ mod linux {
         if let Some(home) = &args.lisa_home {
             checks.push(outcome(LISA_HOME, unreadable(home)));
         }
-        checks.push(outcome(SPAWNER_SOCK, socket(&args.spawner_sock)));
+        let sock = if args.namespace.is_some() {
+            hidden(&args.spawner_sock)
+        } else {
+            socket(&args.spawner_sock)
+        };
+        checks.push(outcome(SPAWNER_SOCK, sock));
         if let Some(dir) = &args.probe_dir {
             checks.push(outcome(LANDLOCK_WRITE, landlock_write(dir)));
         }
@@ -619,7 +645,76 @@ mod linux {
             checks.push(outcome(PM_SOCKETS, pm_sockets()));
             checks.push(outcome(PM_CONNECT, pm_connect(port)));
         }
+        if let Some(probe) = &args.namespace {
+            checks.push(outcome(PM_NS_READ_ONLY, ns_read_only(probe)));
+            checks.push(outcome(PM_NS_PID, ns_pid()));
+            checks.push(outcome(PM_NS_RUN, ns_run(&args.spawner_sock)));
+        }
         SelfcheckReport { checks }
+    }
+
+    /// Under the apt namespace the helper's socket is not there at all.
+    fn hidden(path: &Path) -> Result<String, String> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(format!("{}: {e}", path.display())),
+            Err(e) => Err(format!("{}: {e}; not hidden", path.display())),
+            Ok(_) => Err(format!("{} is there", path.display())),
+        }
+    }
+
+    /// A write to the probe is `EROFS`, a rename onto it `EBUSY`: it is a
+    /// read-only mount point, not a file Landlock or DAC guards (the TMPDIR
+    /// around it is writable).
+    fn ns_read_only(probe: &Path) -> Result<String, String> {
+        let shown = probe.display().to_string();
+        match OpenOptions::new().write(true).open(probe) {
+            Ok(_) => return Err(format!("opened {shown} for writing")),
+            Err(e) if e.raw_os_error() == Some(Errno::ROFS.raw_os_error()) => {}
+            Err(e) => return Err(format!("{shown}: {e}; not EROFS")),
+        }
+        let beside = probe.with_extension("new");
+        std::fs::write(&beside, b"x").map_err(|e| format!("{}: {e}", beside.display()))?;
+        let renamed = std::fs::rename(&beside, probe);
+        let _ = std::fs::remove_file(&beside);
+        match renamed {
+            Ok(()) => Err(format!("renamed onto {shown}")),
+            Err(e) if e.raw_os_error() == Some(Errno::BUSY.raw_os_error()) => {
+                Ok(format!("{shown}: EROFS, EBUSY"))
+            }
+            Err(e) => Err(format!("{shown}: {e}; not EBUSY")),
+        }
+    }
+
+    /// `/proc/self` names this process by its pid here, and its parent is
+    /// the namespace's pid 1: `/proc` is this PID namespace's.
+    fn ns_pid() -> Result<String, String> {
+        let me = getpid().as_raw_nonzero().get();
+        let named = std::fs::read_link("/proc/self").map_err(|e| format!("/proc/self: {e}"))?;
+        let parent = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
+        if named.to_str() == Some(me.to_string().as_str()) && parent == 1 {
+            Ok(format!("pid {me}, parent 1"))
+        } else {
+            Err(format!(
+                "/proc/self is {}, pid {me}, parent {parent}",
+                named.display()
+            ))
+        }
+    }
+
+    /// `/run` is a tmpfs, and neither the helper's socket nor systemd's
+    /// runtime directory is in it.
+    fn ns_run(spawner_sock: &Path) -> Result<String, String> {
+        let fs = rustix::fs::statfs("/run").map_err(|e| format!("/run: {e}"))?;
+        // TMPFS_MAGIC.
+        if fs.f_type != 0x0102_1994 {
+            return Err(format!("/run is not a tmpfs ({:#x})", fs.f_type));
+        }
+        for path in [spawner_sock, Path::new("/run/systemd/system")] {
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(format!("{} is there", path.display()));
+            }
+        }
+        Ok("/run: an empty tmpfs".into())
     }
 }
 
@@ -637,6 +732,7 @@ mod tests {
             egress: true,
             dns: true,
             package_manager: None,
+            namespace: None,
         }
     }
 
@@ -647,6 +743,7 @@ mod tests {
             egress: false,
             dns: false,
             package_manager: Some(9),
+            namespace: None,
             ..args()
         };
         assert_eq!(

@@ -14,6 +14,10 @@
       "message": "Egress control is cooperative only; add CAP_NET_ADMIN for kernel enforcement"
     },
     {
+      "code": "lisa_web_loopback_trusted",
+      "message": "Tool processes can reach LISA's web server on the loopback, which it trusts as its owner: a tool could approve its own requests; give the container CAP_NET_ADMIN for enforced egress"
+    },
+    {
       "code": "no_privileged_helper",
       "message": "The privileged helper is not connected; commands cannot run"
     }

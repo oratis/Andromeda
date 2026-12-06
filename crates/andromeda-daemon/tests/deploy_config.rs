@@ -259,6 +259,14 @@ fn semantic_rules_name_the_offending_key() {
             "usage.raw_retain_days",
         ),
         (
+            "schema = 1\n[usage]\nraw_retain_days = 1",
+            "usage.raw_retain_days",
+        ),
+        (
+            "schema = 1\n[usage]\nraw_retain_days = 30\naggregate_retain_days = 20",
+            "usage.aggregate_retain_days",
+        ),
+        (
             "schema = 1\n[supervisor]\nstop_grace_seconds = 0",
             "supervisor.stop_grace_seconds",
         ),
@@ -649,6 +657,20 @@ fn check_runs_the_config_then_the_volume() {
         (failure.step, failure.code),
         (Step::Accounts, "account_missing")
     );
+    // `[secrets]` is checked as the start would (#200 review).
+    fs::write(&file, "schema = 1\n[secrets]\nbackend = \"host\"\n").unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(
+        (failure.step, failure.code, failure.exit_code),
+        (Step::Gateway, "secrets_config_invalid", 78)
+    );
+    fs::write(
+        &file,
+        "schema = 1\n[secrets]\nbackend = \"file\"\nshell = 1\n",
+    )
+    .unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(failure.code, "secrets_config_invalid");
 }
 
 #[test]
@@ -717,7 +739,12 @@ fn the_failure_code_table_is_pinned() {
         ("storage_unreadable", 6, 65),
         ("no_usable_generation", 8, 65),
         ("builtin_policy_invalid", 9, 65),
+        ("generation_policy_invalid", 9, 65),
         ("gateway_bind", 10, 69),
+        ("secrets_config_invalid", 10, 78),
+        ("secrets_unavailable", 10, 65),
+        ("builtin_providers_invalid", 10, 65),
+        ("sessions_unavailable", 10, 65),
         ("socket_in_use", 12, 75),
     ];
     let actual: Vec<_> = registered_codes()
