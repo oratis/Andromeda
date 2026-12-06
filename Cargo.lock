@@ -62,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "andromeda-executor",
+ "andromeda-gateway",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -81,6 +82,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -93,6 +95,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -119,14 +122,24 @@ name = "andromeda-gateway"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-mock-upstream",
+ "bytes",
  "chrono",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "memchr",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
  "toml",
  "uuid",
  "zeroize",
@@ -851,6 +864,7 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "tokio",
+ "want",
 ]
 
 [[package]]
@@ -1726,6 +1740,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "try-lock"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1766,6 +1786,15 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "want"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+dependencies = [
+ "try-lock",
+]
 
 [[package]]
 name = "wasi"

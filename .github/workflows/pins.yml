@@ -1,14 +1,17 @@
 name: Pins
 
-# Weekly refresh of the Linux image pins (T17 §4.8.6): the Node runtime in
+# Refresh of the Linux image pins (T17 §4.8.6): the Node runtime in
 # integrations/lisa/lisa.lock.toml (GPG-verified), the Debian snapshot and,
 # while Renovate is not active, the base image digests. Changes go to one PR
 # opened with the bot App's token (a PR opened with GITHUB_TOKEN would not run
 # CI); without the App the diff lands in the job summary and the job fails.
 
+# On request only until the bot App exists (the repository owner creates it
+# and stores its secrets in the `pins` environment): without them every
+# weekly run would end red. Once they exist, re-enable the weekly schedule:
+#   schedule:
+#     - cron: "0 2 * * 1"
 on:
-  schedule:
-    - cron: "0 2 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +24,12 @@ concurrency:
 jobs:
   refresh:
     if: github.repository == 'oratis/Andromeda'
+    # The App's secrets live in this environment (T17 §4.12), not in the
+    # repository's secrets. Before storing them, limit the `pins`
+    # environment's deployment branches to `main`: the first manual run
+    # creates the environment with no protection rules, and a workflow on
+    # any branch could then read the App's private key.
+    environment: pins
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

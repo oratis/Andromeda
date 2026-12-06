@@ -30,6 +30,10 @@ impl Tree {
     }
 
     pub fn file(self, path: &str, content: &str) -> Self {
+        self.bytes(path, content.as_bytes())
+    }
+
+    pub fn bytes(self, path: &str, content: &[u8]) -> Self {
         let full = self.at(path);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(full, content).unwrap();

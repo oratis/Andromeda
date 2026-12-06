@@ -1,0 +1,36 @@
+# A container started without limits: memory.max and cpu.max are max, so MemTotal (64 GiB, the host's) is the only memory bound.
+base = "docker-capable"
+landlock_abi = 6
+euid = 950
+egress_proxy_running = true
+harness_attestation_level = "sandbox"
+host_channel = "none"
+
+[helper]
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "landlock:6", "seccomp", "personal_data_hidden"]
+cgroup_delegated = false
+egress_filter = true
+selftest_failed = []
+
+[deploy]
+personal_mounts = []
+force_kind = ""
+
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+
+[expect]
+boundary = "container"
+kind = "disposable"
+principal_separation = "full"
+egress_control = "enforced"
+sandbox_backend = "linux-landlock"
+degraded = ["cgroup_not_delegated"]
+cpu_limit_millis = 8000
+memory_limit_bytes = 68719476736
+memory_source = "meminfo"
+notes = ["the memory limit comes from MemTotal"]

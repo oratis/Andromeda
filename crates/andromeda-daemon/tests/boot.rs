@@ -18,6 +18,10 @@ use chrono::Utc;
 use serde_json::Value;
 
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
+const PROVIDERS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../andromeda-gateway/builtin/providers.toml"
+);
 
 struct Db {
     me: u32,
@@ -31,6 +35,7 @@ impl AccountDb for Db {
             ("andromeda", me),
             ("lisa", me + 1),
             ("agent", me + 2),
+            ("alice", me + 3),
         ]
         .map(|(n, u)| User {
             name: n.into(),
@@ -45,7 +50,7 @@ impl AccountDb for Db {
             Group {
                 name: "andromeda-operators".into(),
                 gid: self.me + 10,
-                members: vec![],
+                members: vec!["alice".into()],
             },
             Group {
                 name: "andromeda-ws".into(),
@@ -84,6 +89,8 @@ impl Fixture {
             lib.join("policy/builtin.toml"),
         )
         .unwrap();
+        fs::create_dir_all(lib.join("providers")).unwrap();
+        fs::copy(PROVIDERS, lib.join("providers/builtin.toml")).unwrap();
         let defaults = lib.join("defaults/harness/policy");
         fs::create_dir_all(&defaults).unwrap();
         for entry in fs::read_dir(Path::new(POLICY).join("defaults")).unwrap() {
@@ -559,4 +566,219 @@ async fn a_missing_keys_directory_gets_a_new_key_and_leftovers_go() {
     let third = f.boot().await.unwrap();
     assert!(!third.key.generated);
     third.stop("test").await;
+}
+
+/// One request through the control router, as `uid` (an operator is
+/// `me + 3`): the status and the JSON body.
+async fn call(
+    router: &axum::Router,
+    uid: u32,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Value) {
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_owned()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(andromeda_daemon::listen::UdsPeer(Some(
+            andromeda_daemon::peer::PeerCred {
+                uid,
+                gid: uid,
+                pid: None,
+            },
+        ))));
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// T05-3 wiring (startup step 10): an operator sets, lists and deletes a
+/// secret; each change is audited first and the value never reaches the
+/// audit log; other principals are refused; a change the audit log cannot
+/// record does not happen (503).
+#[tokio::test]
+async fn secrets_are_managed_by_operators_and_audited_first() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let value = "sk-test-0123456789abcdef";
+    let body = format!("{{\"value\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, created) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["created"], true);
+    assert!(!created.to_string().contains(value), "{created}");
+    // A value under an unknown field: 400, and the answer does not echo it.
+    let wrong = format!("{{\"secret\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, bad) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &wrong,
+    )
+    .await;
+    assert_eq!(status, 400, "{bad}");
+    assert!(!bad.to_string().contains(value), "{bad}");
+    let (status, _) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert_eq!(status, 200);
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    assert!(!listed.to_string().contains(value));
+    // The kernel account, LISA and tools are not human principals.
+    for uid in [f.me, f.me + 1, f.me + 2] {
+        let (status, refused) =
+            call(&router, uid, "PUT", "/v2/secrets/anthropic_api_key", &body).await;
+        assert_eq!(status, 403, "{uid}: {refused}");
+        assert_eq!(call(&router, uid, "GET", "/v2/secrets", "").await.0, 403);
+    }
+    let (status, _) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, missing) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 404, "{missing}");
+    kernel.writer.flush().await.unwrap();
+    let records: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"].as_str().is_some_and(|k| k.starts_with("secret.")))
+        .collect();
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["secret.set", "secret.set", "secret.deleted"]);
+    assert_eq!(records[0]["data"]["name"], "anthropic_api_key");
+    assert_eq!(records[0]["principal"], "operator");
+    for segment in fs::read_dir(f.kernel().join("audit")).unwrap() {
+        let text = fs::read_to_string(segment.unwrap().path()).unwrap_or_default();
+        assert!(!text.contains(value), "the value reached the audit log");
+    }
+
+    // The audit log fails: the change is refused and does not happen.
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/openai_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    assert_eq!(refused["error"], "storage_unavailable");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(!listed.to_string().contains("openai_api_key"), "{listed}");
+    kernel.stop("test").await;
+}
+
+/// Re-review (#200): a DELETE the audit log cannot record does not happen;
+/// a damaged key file stops step 10 with `secrets_unavailable` (65),
+/// `daemon.stopping` and the failure file.
+#[tokio::test]
+async fn an_unaudited_delete_and_a_damaged_store_are_refused() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let body = "{\"value\":\"sk-test-kept\",\"source\":\"stdin\"}";
+    let put = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        body,
+    )
+    .await;
+    assert_eq!(put.0, 201);
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    kernel.stop("test").await;
+
+    // A key file emptied on disk.
+    let value = f.kernel().join("secrets/values/anthropic_api_key");
+    assert!(value.exists());
+    fs::write(&value, b"").unwrap();
+    assert_failure(f.boot().await, 10, "secrets_unavailable", 65);
+    assert_eq!(f.failure_file().unwrap()["code"], "secrets_unavailable");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
+}
+
+/// Step 10 refuses a secrets backend this build does not have and a
+/// built-in providers file that does not compile (an image defect).
+#[tokio::test]
+async fn step_ten_refuses_what_it_cannot_serve() {
+    let f = fixture!();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(&f.config, format!("{good}[secrets]\nbackend = \"host\"\n")).unwrap();
+    assert_failure(f.boot().await, 10, "secrets_config_invalid", 78);
+    fs::write(&f.config, &good).unwrap();
+    let providers = f.dir.path().join("lib/providers/builtin.toml");
+    fs::write(&providers, "this is not toml [").unwrap();
+    assert_failure(f.boot().await, 10, "builtin_providers_invalid", 65);
+    // Both after `daemon.started`: each start also wrote `daemon.stopping`.
+    let kinds = f.kinds();
+    assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
+    assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
