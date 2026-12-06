@@ -108,15 +108,15 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // P2: own session and process group; no controlling terminal.
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
 
-    // P3: join the cgroup before any child can be forked. `applied.cgroup`
-    // is evidence for the posture, so it is true only when the kernel
-    // confirms the membership and the limits are the requested ones.
+    // P3: join the cgroup before any child can be forked. A spawn the
+    // helper placed in a cgroup is limited, measured and killed through it
+    // and has no RLIMIT_NPROC, so a failed join is fatal whether or not the
+    // request requires a cgroup: outside its leaf it would run unlimited
+    // and unkillable (#142 review). `applied.cgroup` is evidence for the
+    // posture (`CgroupLimits`), so it is true only when the kernel confirms
+    // the membership and both limits are numbers.
     let cgroup = match &resolved.cgroup_dir {
-        Some(dir) => match join_cgroup(dir, request) {
-            Ok(()) => true,
-            Err(failure) if request.require.cgroup => return Err(failure),
-            Err(_) => false,
-        },
+        Some(dir) => join_cgroup(dir, request)?,
         None if request.require.cgroup => {
             return Err(Failure::new(
                 "cgroup",
@@ -228,8 +228,10 @@ fn own_cgroup() -> Option<std::path::PathBuf> {
 
 /// P3: write this PID into `dir/cgroup.procs` without ever creating the
 /// file, confirm through `/proc/self/cgroup`, and check that `memory.max`
-/// and `pids.max` hold the requested limits (`max` when none).
-fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
+/// and `pids.max` hold what the helper writes for the request (memory
+/// rounded down to pages as the kernel stores it, `max` when none; the
+/// default `pids.max` when none). Returns whether both are limits.
+fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<bool, Failure> {
     let procs = dir.join("cgroup.procs");
     let shown = procs.display().to_string();
     let fd = rustix::fs::open(
@@ -247,12 +249,9 @@ fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
             format!("/proc/self/cgroup does not show {}", dir.display()),
         ));
     }
-    let limits = &request.limits;
-    for (knob, want) in [
-        ("memory.max", limits.memory_bytes.map(|m| m.to_string())),
-        ("pids.max", limits.max_processes.map(|p| p.to_string())),
-    ] {
-        let want = want.unwrap_or_else(|| "max".to_owned());
+    let (memory, pids) = crate::spawner::cgroup::leaf_limits(request);
+    let limited = memory != "max" && pids != "max";
+    for (knob, want) in [("memory.max", memory), ("pids.max", pids)] {
         let have = std::fs::read_to_string(dir.join(knob)).unwrap_or_default();
         if have.trim() != want {
             return Err(Failure::new(
@@ -261,7 +260,7 @@ fn join_cgroup(dir: &Path, request: &SpawnRequest) -> Result<(), Failure> {
             ));
         }
     }
-    Ok(())
+    Ok(limited)
 }
 
 /// P4: write `max(requested, current)` to `/proc/self/oom_score_adj`.

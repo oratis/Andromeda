@@ -540,17 +540,30 @@ fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
     assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "spec"));
     assert!(!Path::new("/tmp/notacgroup").exists());
 
+    // A join that fails is fatal even when the request does not require a
+    // cgroup (#142 review): the helper placed the spawn in that cgroup,
+    // dropped RLIMIT_NPROC for it and kills it through it, so running
+    // outside would leave it unlimited and unkillable. Here the cgroup
+    // directory is gone by the time the launcher joins.
     let missing = PathBuf::from(format!(
         "/sys/fs/cgroup/andromeda-missing-{}",
         std::process::id()
     ));
-    let mut absent = spec(request("true", &[]));
-    absent.resolved.cgroup_dir = Some(missing.clone());
-    absent.request.require.cgroup = true;
-    let launch = run_launcher(&absent);
-    assert_eq!(launch.output.status.code(), Some(125));
-    assert!(matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "cgroup"));
-    assert!(!missing.exists());
+    for require in [true, false] {
+        let mut absent = spec(request("sh", &["-c", "echo ran"]));
+        absent.resolved.cgroup_dir = Some(missing.clone());
+        absent.resolved.rlimits.nproc = None;
+        absent.request.require.cgroup = require;
+        let launch = run_launcher(&absent);
+        assert_eq!(launch.output.status.code(), Some(125), "require {require}");
+        assert_eq!(stdout(&launch), "");
+        assert!(
+            matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "cgroup"),
+            "{:?}",
+            launch.status
+        );
+        assert!(!missing.exists());
+    }
 
     let dir = PathBuf::from(format!(
         "/sys/fs/cgroup/andromeda-launcher-test-{}",
@@ -564,12 +577,15 @@ fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
         if !dir.join("memory.max").exists() || !dir.join("pids.max").exists() {
             return Err("memory or pids controller not enabled".to_owned());
         }
-        fs::write(dir.join("memory.max"), "268435456").map_err(|e| e.to_string())?;
+        // Not a multiple of the page size: the kernel stores 999997440 on
+        // 4 KiB pages, which is what the helper writes and the launcher
+        // expects (#142 review, minor 1).
+        fs::write(dir.join("memory.max"), "1000000000").map_err(|e| e.to_string())?;
         fs::write(dir.join("pids.max"), "64").map_err(|e| e.to_string())?;
         let mut confirmed = spec(request("cat", &["/proc/self/cgroup"]));
         confirmed.resolved.cgroup_dir = Some(dir.clone());
         confirmed.request.require.cgroup = true;
-        confirmed.request.limits.memory_bytes = Some(268_435_456);
+        confirmed.request.limits.memory_bytes = Some(1_000_000_000);
         confirmed.request.limits.max_processes = Some(64);
         let launch = run_launcher(&confirmed);
         let ok = launch.output.status.success()
@@ -577,7 +593,8 @@ fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
         let want = format!("0::/{}\n", dir.file_name().unwrap().to_str().unwrap());
         let shown = stdout(&launch);
 
-        // Limits that differ from the request do not count.
+        // Limits that differ from the request fail the spawn, required or
+        // not.
         let mut wrong = confirmed.clone();
         wrong.request.spawn_id = SpawnId::new();
         wrong.request.limits.memory_bytes = Some(1 << 30);
@@ -585,16 +602,27 @@ fn a_cgroup_counts_only_when_the_kernel_confirms_it() {
         wrong.request.spawn_id = SpawnId::new();
         wrong.request.require.cgroup = false;
         let optional = run_launcher(&wrong);
+
+        // No memory limit: the spawn runs in its cgroup, but `max` is no
+        // limit, so `applied.cgroup` (CgroupLimits) is false.
+        fs::write(dir.join("memory.max"), "max").map_err(|e| e.to_string())?;
+        let mut unlimited = confirmed.clone();
+        unlimited.request.spawn_id = SpawnId::new();
+        unlimited.request.require.cgroup = false;
+        unlimited.request.limits.memory_bytes = None;
+        let unlimited = run_launcher(&unlimited);
         Ok((
             ok,
             shown == want,
             required.output.status.code(),
-            matches!(&optional.status[..], [StatusLine::Applied(a)] if !a.cgroup),
+            optional.output.status.code(),
+            matches!(&unlimited.status[..], [StatusLine::Applied(a)] if !a.cgroup)
+                && stdout(&unlimited) == want,
         ))
     })();
     let _ = fs::remove_dir(&dir);
     match joined {
-        Ok(result) => assert_eq!(result, (true, true, Some(125), true)),
+        Ok(result) => assert_eq!(result, (true, true, Some(125), Some(125), true)),
         Err(why) => eprintln!("note: {why}; the join cases did not run"),
     }
 }

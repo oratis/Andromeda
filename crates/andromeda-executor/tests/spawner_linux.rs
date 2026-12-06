@@ -88,6 +88,14 @@ impl Drop for Helper {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.files.remove();
+        // The helper's cgroup subtree: children first (rmdir only).
+        let base = PathBuf::from(format!(
+            "/sys/fs/cgroup/andromeda-test-{}",
+            std::process::id()
+        ));
+        for child in ["supervisor", "exec", "lisa", "services", ""] {
+            let _ = std::fs::remove_dir(base.join(child));
+        }
     }
 }
 
@@ -119,11 +127,12 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
+            std::process::id(),
             dir.join("lib").display()
         ),
     )
@@ -367,11 +376,35 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
         result["missing"],
         json!({"step": "resolve", "exit_code": 127})
     );
+    assert_sandbox_results(&result);
+    assert_eq!(result["after"], json!([]));
+}
+
+fn assert_sandbox_results(result: &Value) {
     assert_eq!(
         result["landlock"],
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     );
-    assert_eq!(result["after"], json!([]));
+    let cgroup = &result["cgroup"];
+    if let Some(not) = cgroup.get("not_delegated") {
+        // CI's root run sets this, so a runner that silently lost the
+        // delegated path fails instead of skipping it.
+        assert!(
+            std::env::var_os("ANDROMEDA_REQUIRE_CGROUP").is_none_or(|v| v != "1"),
+            "ANDROMEDA_REQUIRE_CGROUP=1 but the helper reports cgroups not delegated"
+        );
+        assert_eq!(not["required"], "cgroup");
+        eprintln!("note: cgroups not delegated here; the cgroup scenarios did not run");
+        return;
+    }
+    assert_eq!(
+        *cgroup,
+        json!({"lifecycle": {"existed": true, "removed": true, "stdout": "done\n", "usage": true},
+               "pids": {"refused": true},
+               "oom": {"oom_kill": true, "signal": "KILL"},
+               "escaped": {"leftovers_killed": 1, "dead": true},
+               "confined": {"stdout": "join_own:denied\nraise_memory:denied\nraise_pids:denied\nmove_to_parent:denied\nmove_to_base:denied\nmove_to_root:denied\nmkdir_leaf:denied\nstill_in_leaf\n"}})
+    );
 }
 
 /// Run `client_scenarios` as `accounts[who]` against `helper`.
@@ -533,6 +566,101 @@ fn exit_of(c: &Collected) -> &andromeda_executor::proto::Exit {
         Some(ProcessEvent::Exit(exit)) => exit,
         other => panic!("expected exit, got {other:?}"),
     }
+}
+
+/// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
+/// subtree (root on a cgroup v2 host; not in a default Docker container).
+async fn cgroup_scenarios(client: &SpawnerClient) -> Value {
+    // The cgroup exists while the process runs and is removed afterwards;
+    // usage comes from it.
+    let mut busy = request(
+        "workspace",
+        "sh",
+        &[
+            "-c",
+            "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; echo done",
+        ],
+    );
+    busy.require.cgroup = true;
+    let mut conn = client.spawn(busy).await.unwrap();
+    let ProcessEvent::Spawned(spawned) = next(&mut conn).await else {
+        panic!("spawned")
+    };
+    // The launcher joins the cgroup before exec; `started` follows exec.
+    let ProcessEvent::Started(_) = next(&mut conn).await else {
+        panic!("started")
+    };
+    let dir = spawned.cgroup.clone().unwrap();
+    // The helper's cgroup directories are root-only (umask 0077); the
+    // process's own cgroup file is world-readable.
+    let existed = std::fs::read_to_string(format!("/proc/{}/cgroup", spawned.pid))
+        .is_ok_and(|text| text.trim_end().ends_with(&spawned.spawn_id.to_string()));
+    let c = collect(&mut conn, |_| false).await;
+    let usage = exit_of(&c).usage;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = std::fs::read_to_string(format!("/proc/{}/cgroup", spawned.pid)).is_ok();
+    let lifecycle = json!({"existed": existed, "removed": !listed && !dir.exists(), "stdout": c.stdout,
+                           "usage": usage.cpu_user_ms.is_some() && usage.memory_peak_bytes.is_some()});
+
+    // pids.max stops a burst of forks.
+    let mut forks = request(
+        "workspace",
+        "sh",
+        &["-c", "for i in 1 2 3 4 5 6 7 8; do sleep 1 & done; wait"],
+    );
+    forks.require.cgroup = true;
+    forks.limits.max_processes = Some(4);
+    let mut conn = client.spawn(forks).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let pids = json!({"refused": c.stderr.to_lowercase().contains("fork")});
+
+    // memory.max ends in the OOM killer.
+    let mut hog = request(
+        "workspace",
+        "dd",
+        &["if=/dev/zero", "of=/dev/null", "bs=256M", "count=1"],
+    );
+    hog.require.cgroup = true;
+    hog.limits.memory_bytes = Some(64 << 20);
+    let mut conn = client.spawn(hog).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let oom = json!({"oom_kill": exit_of(&c).oom_kill, "signal": exit_of(&c).signal});
+
+    // A descendant that left the process group still dies with the spawn:
+    // counted, and gone (or a zombie) afterwards.
+    let mut escape = request("workspace", "sh", &["-c", "setsid sleep 30 & echo $!"]);
+    escape.require.cgroup = true;
+    let mut conn = client.spawn(escape).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let runaway: u32 = c.stdout.trim().parse().unwrap();
+    let dead = std::fs::read_to_string(format!("/proc/{runaway}/status")).map_or(true, |s| {
+        s.lines()
+            .any(|l| l.starts_with("State:") && l.contains('Z'))
+    });
+    let escaped = json!({"leftovers_killed": exit_of(&c).leftovers_killed, "dead": dead});
+
+    // The tool account cannot touch its own cgroup: not join it again, not
+    // raise its limits, not move itself to an ancestor, not create a
+    // sibling below its leaf. Only DAC is in play here (no Landlock).
+    let script = r#"leaf=$(sed -n 's/^0:://p' /proc/self/cgroup)
+d=/sys/fs/cgroup$leaf
+t() { if (eval "$1") 2>/dev/null; then echo "$2:ok"; else echo "$2:denied"; fi; }
+t 'echo $$ > "$d/cgroup.procs"' join_own
+t 'echo 1073741824 > "$d/memory.max"' raise_memory
+t 'echo 100000 > "$d/pids.max"' raise_pids
+t 'echo $$ > "$d/../cgroup.procs"' move_to_parent
+t 'echo $$ > "$d/../../cgroup.procs"' move_to_base
+t 'echo $$ > /sys/fs/cgroup/cgroup.procs' move_to_root
+t 'mkdir "$d/escape"' mkdir_leaf
+[ "$(sed -n 's/^0:://p' /proc/self/cgroup)" = "$leaf" ] && echo still_in_leaf"#;
+    let mut confined = request("workspace", "sh", &["-c", script]);
+    confined.require.cgroup = true;
+    confined.limits.memory_bytes = Some(256 << 20);
+    let mut conn = client.spawn(confined).await.unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let confined = json!({"stdout": c.stdout});
+
+    json!({"lifecycle": lifecycle, "pids": pids, "oom": oom, "escaped": escaped, "confined": confined})
 }
 
 #[test]
@@ -701,6 +829,21 @@ async fn scenarios(socket: &Path) -> Value {
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     };
 
+    let cgroup = if caps.cgroup.delegated {
+        cgroup_scenarios(&client).await
+    } else {
+        // Without delegation a spawn that requires a cgroup fails closed.
+        let mut required = request("workspace", "true", &[]);
+        required.require.cgroup = true;
+        let mut conn = client.spawn(required).await.unwrap();
+        let c = collect(&mut conn, |_| false).await;
+        let step = match &c.terminal {
+            Some(ProcessEvent::SpawnFailed(f)) => f.step.clone(),
+            other => format!("{other:?}"),
+        };
+        json!({"not_delegated": {"required": step}})
+    };
+
     let after: Vec<SpawnId> = client
         .list()
         .await
@@ -710,7 +853,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "after": after,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
 }
 

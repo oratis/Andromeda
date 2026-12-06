@@ -328,7 +328,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 
 **兜底**：对执行类进程，助手另设墙钟上限 `wall_seconds + kill_grace_seconds + 30`，到点直接终止并在 `exit` 里置 `backstop = true`，防止 `andromedad` 卡死时进程无限运行。助手不读部署配置的 `[executor]` 段，`kill_grace_seconds` 按缺省值 5 秒计（`BACKSTOP_GRACE` = 35 秒）；兜底只需晚于 `andromedad` 自己的终止，取缺省值即可。
 
-**PID 复用。** 主进程先被回收、再按 pgid 与 sid 扫描残留成员。只要还有成员活着，内核就不会把这个号码分给新进程（它仍被用作进程组号或会话号）；扫描结果为空时不发信号。所以按组 KILL 不会打到复用了该号码的无关进程，除非成员恰好在扫描与 KILL 之间全部退出、且号码立即被一个新的组长复用。cgroup 可用时（§4.10.1）按 cgroup 终止，没有这个窗口。
+**PID 复用。** 主进程先被回收、再按 pgid 与 sid 扫描残留成员。只要还有成员活着，内核就不会把这个号码分给新进程（它仍被用作进程组号或会话号）；扫描结果为空时不发信号。所以按组 KILL 不会打到复用了该号码的无关进程，除非成员恰好在扫描与 KILL 之间全部退出、且号码立即被一个新的组长复用。cgroup 可用时（§4.10.1），`KILL` 经 `cgroup.kill` 由内核作用于 cgroup 里的全部进程，没有这个窗口；`TERM` 等其他信号仍是逐个发给读到的 `cgroup.procs` 成员，读取与发送之间某成员退出、号码又被复用的窗口依然存在（新进程不在该 cgroup 里，但信号按 PID 发出）。
 
 ### 4.4 特权助手自身的权限边界
 
@@ -390,7 +390,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 |---|---|---|
 | P1 | 断言只继承了 0、1、2（在启动器自己打开任何文件之前检查，结果在打开状态 FIFO 后上报）；打开状态 FIFO 写端；读取、校验并删除规格文件；断言 `/proc/self/status` 的 `Threads` 为 1（第 1–3 步的线程级系统调用因此等同进程级；不满足时 `step = "threads"`） | 见上 |
 | P2 | `setsid()` | 新会话与进程组，便于按组发信号；脱离控制终端 |
-| P3 | `resolved.cgroup_dir` 非空时，以 `O_WRONLY|O_NOFOLLOW`（不带 `O_CREAT`，文件不存在就失败，绝不新建）打开其 `cgroup.procs` 写入自己的 PID；再读 `/proc/self/cgroup` 确认内核把本进程放进了这个 cgroup，并确认 `memory.max`、`pids.max` 等于请求的 `memory_bytes`、`max_processes`（未给出时为 `max`）。三者都成立 `applied.cgroup` 才为真；任一不成立时，`require.cgroup = true` 则失败关闭（`step = "cgroup"`），否则记 `false` 继续 | 在 fork 任何子进程之前入组，没有竞态；`applied.cgroup` 是姿态证据，必须属实 |
+| P3 | `resolved.cgroup_dir` 非空时，以 `O_WRONLY|O_NOFOLLOW`（不带 `O_CREAT`，文件不存在就失败，绝不新建）打开其 `cgroup.procs` 写入自己的 PID；再读 `/proc/self/cgroup` 确认内核把本进程放进了这个 cgroup，并确认 `memory.max`、`pids.max` 等于助手为该请求写入的值（`memory_bytes` 按页向下取整，即内核保存的值，未给出时为 `max`；`max_processes` 未给出时为默认的 2048，从不为 `max`）。任一不成立都失败关闭（`step = "cgroup"`），**与 `require.cgroup` 无关**：助手已经把这次派生放进这个 cgroup、为它去掉了 `RLIMIT_NPROC`，并通过它限额、计量和终止，留在 cgroup 之外的进程既没有进程数上限也杀不掉（#142 review）。入组成功且两个限额都是数字时 `applied.cgroup` 才为真（`CgroupLimits`） | 在 fork 任何子进程之前入组，没有竞态；`applied.cgroup` 是姿态证据，必须属实 |
 | P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)` | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
 
 主序列（顺序固定，有安全含义）：
@@ -606,7 +606,7 @@ table inet andromeda {
 
 #### 4.10.1 cgroup v2（已委派时）
 
-委派判定：助手所在 cgroup（`/proc/self/cgroup` 的 `0::` 行）对应目录可写，`cgroup.controllers` 含 `cpu memory pids`，能建删子目录。容器形态里 `andromeda-init` 先把自己移到 `/sys/fs/cgroup/init`，再把助手放进 `/sys/fs/cgroup/andromeda`，避开 cgroup v2 的“非根 cgroup 不能既有进程又启用子控制器”规则（T04 需配合，§10 #8）；VM 形态由 systemd 单元的 `Delegate=yes` 给出。
+委派判定：助手所在 cgroup（`/proc/self/cgroup` 的 `0::` 行）对应目录可写，`cgroup.controllers` 含 `cpu memory pids`，能建删子目录；cgroup v2 必须挂在 `/sys/fs/cgroup`（启动器只接受其下的 `cgroup_dir`，并以它为根解释 `/proc/self/cgroup`，§4.5.2 P3），否则按未委派处理。容器形态里 `andromeda-init` 先把自己移到 `/sys/fs/cgroup/init`，再把助手放进 `/sys/fs/cgroup/andromeda`，避开 cgroup v2 的“非根 cgroup 不能既有进程又启用子控制器”规则（T04 需配合，§10 #8）；VM 形态由 systemd 单元的 `Delegate=yes` 给出。
 
 ```text
 <base>/                     cgroup.subtree_control = +cpu +memory +pids
@@ -621,6 +621,16 @@ table inet andromeda {
 
 - 执行结束时读 `memory.events` 的 `oom_kill`、`memory.peak`、`cpu.stat`，再写 `cgroup.kill`（没有此文件时先写 `cgroup.freeze` 再逐个 KILL），等 `cgroup.events` 出现 `populated 0` 后删除目录。
 - 执行池上限 = `min(4.5 GiB, 内存限额 − 1.5 GiB)`（`cli`）或 `min(4 GiB, 内存限额 − 2 GiB)`（`gui`），内存限额取 T07 的 `memory_limit_bytes`；部署配置可显式覆盖（§5）。
+
+实现（T06-7）：[`spawner/cgroup.rs`](../../../crates/andromeda-executor/src/spawner/cgroup.rs)。助手在启动第 5 步（收窄能力集之前）接管子树：`cgroup_base = "auto"` 时取自己的 cgroup（`/proc/self/cgroup` 的 `0::` 行，挂载点从 mountinfo 找 `cgroup2`），否则取配置的绝对路径（须在 cgroup2 挂载点之下，不存在则创建；含 `..` 的路径在解析配置时即被拒绝）；`<base>` 不得是 cgroup2 的根（根 cgroup 不受“无内部进程”规则约束，下面的 `EBUSY` 检查在那里永远不会触发，助手会把整棵树建在宿主的所有进程旁边）；核对 `cgroup.controllers` 含 `cpu memory pids`，建 `supervisor/` 并把自己移进去，再对 `<base>` 写 `+cpu +memory +pids`（`<base>` 下若还有别的进程，内核以 `EBUSY` 拒绝，助手即判为未委派）；最后建 `lisa/`、`exec/`、`services/` 并写上表的限额，删除上一个实例（例如崩溃后）留下的 `<spawn_id>/` 叶子（先杀其中的进程）。执行池的内存取 `<base>` 祖先链的 `memory.max` 与 `MemTotal` 的较小者代入 §4.10.1 的 `cli` 公式，报告的 `exec_pool_memory_max_bytes` 是写入后从内核读回的值（按页取整）。任一步失败都只让 cgroup 不可用，能力报告 `cgroup.delegated = false`，单次执行退回 rlimit，原因写入日志。
+
+- **只接受 root 所有、他人不可写的树（#142 review）。** 启动器以 root 入组，但第 7 步之后没有 `CAP_DAC_OVERRIDE`（§4.4.2），而 cgroup v2 移动进程要求写者对源与目标的共同祖先（即 `<base>`）的 `cgroup.procs` 有写权限。所以 `<base>`、其 `cgroup.procs` 与助手建的各目录必须属 root、属主可写、组与其他不可写；否则判为未委派（失败关闭）。非 root 所有的委派（例如 systemd 交给非特权用户的子树、cgroupfs 属主不是 0 的部署）因此不再报告为已委派。这也挡住了另一种情形：`<base>` 的非 root 属主可以在叶子旁边 `mkdir`，再把叶子里的进程挪过去。入组是否真的可行由 T06-9 的自检确认：自检的派生在已委派时要求 cgroup，入组失败即撤回 `cgroup.delegated`。
+- **入组失败总是致命的。** 见 §4.5.2 P3。助手只有在入组确认之后才会走到 `started`，所以 `Placement.cgroup` 与实际所在的 cgroup 一致，组 KILL、残留计数与 `usage` 都作用在进程真正所在的地方。
+- 每次派生在对应父目录下建 `<spawn_id>/` 并写 `memory.max`（按页向下取整）、`memory.swap.max 0`、`memory.oom.group 1`、`pids.max`（请求未给出时为 2048，与回退的账户级 `RLIMIT_NPROC` 同值，但按次派生；cgroup 派生没有 `RLIMIT_NPROC`，所以从不写 `max`）、`cpu.max`（内核没有的文件跳过；没有 swap 记账时 `memory.swap.max` 不存在，swap 因此不受限）。任一限额写不进去时删掉刚建的目录，失败原因写入日志。
+- `signal` 的 `group` 目标改为 cgroup 内的全部进程（`KILL` 用 `cgroup.kill`），主进程退出后的残留进程按 cgroup 成员计数并清除，`exit.usage` 取 `cpu.stat` 的 `user_usec`、`system_usec` 与 `memory.peak`，`oom_kill` 取 `memory.events`；随后等到 `populated 0` 再删除目录：每轮先杀再等至多 2 秒，至多三轮，仍删不掉时记录原因（`populated` 与剩余进程数）。没有 `cgroup.kill` 的内核（5.2–5.13）先写 `cgroup.freeze`，等 `cgroup.events` 出现 `frozen 1`（至多 0.5 秒；冻结过程中 fork 出的子进程这时已在成员表里），再逐个 KILL 并解冻。助手的 umask 为 0077，所以这些目录只有 root 能进入。
+- `kill_all`（§4.12.8）在 T06-8 落地之前回答“not available in this helper build”；cgroup 投递的是单次派生的信号与 KILL。
+
+验证：默认 Docker 容器的 `/sys/fs/cgroup` 只读，助手报告未委派并按 rlimit 运行，此时要求 cgroup 的派生以 `step = "cgroup"` 失败；在特权、`--cgroupns=host` 的容器与 CI 的 ubuntu runner（以 root 运行，`cgroup_base` 指向测试自建的 `/sys/fs/cgroup/andromeda-test-<pid>`）上，测试确认：进程在自己的 cgroup 里、退出后目录被删除；`pids.max = 4` 时 fork 失败；`memory.max = 64 MiB` 时 `dd bs=256M` 被 OOM 杀死并报告 `oom_kill`；用 `setsid` 脱离进程组的后代仍随执行结束被杀（之后不再存活）并计入 `leftovers_killed`；`usage` 有值；`tool` 身份不能写自己叶子的 `cgroup.procs`、`memory.max`、`pids.max`，不能把自己挪到父目录、`<base>` 或根 cgroup，不能在叶子下建目录。启动器测试：入组失败（叶子不存在）时无论是否要求 cgroup 都以 125 失败、目标不运行；限额与请求不符同样失败；不是页大小整数倍的 `memory_bytes` 按内核取整后的值比较；没有内存限额时照常入组但 `applied.cgroup` 为假。CI 的 root 运行设置 `ANDROMEDA_REQUIRE_CGROUP=1`，那里缺少委派会让测试失败而不是跳过。
 
 #### 4.10.2 回退（未委派时）
 
