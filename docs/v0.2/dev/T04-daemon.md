@@ -532,9 +532,16 @@ requests = 20
 - 同名日程上一轮还在跑且 `skip_if_running = true` 时跳过，并记一条日志。
 - 自驱类会话的授权模板比交互式更窄（T02 §4.5）。日程清单不含可执行内容，新增日程是不需确认的 Ring 2 变更（T08 §4.2）。
 - 上次运行时间存 `kernel/scheduler/state.json`。
-- 尚未规定（T04-9 落地时要补上，#297 review）：`every` 的最小间隔与 cron 的最高频率（`every = "0s"` 或过小的间隔要在加载清单时拒绝），
-  以及 jitter 不得大于间隔。清单里 T11-12 的 `schedule::validate` 拒绝的任务名、日程名与提示，也在加载时拒绝，而不是每次触发都跳过。
-  清单写了 `origin`（`lisa_prompt` 的 `origin = "task"` 或别的值）时同样在加载时拒绝（00 §8 的 `deny_unknown_fields`），而不是接受后静默按 `Heartbeat` 运行；`validate(&Action)` 看不到这个字段，所以由 T04-9 的清单解析检查（#297 re-review）。
+- 加载清单时拒绝（一次，并记日志，不是每次触发都跳过；#297 review）：未知键（包括 `origin`：日程运行一律是 `Heartbeat`）；`cron` 与 `every` 不是恰好一个；
+  `every` 不在 60 秒到一年之间（60 秒也是 cron 的分辨率，所以 cron 的最高频率同样是每分钟一次）；`jitter_seconds` 大于间隔（cron 取相邻两次运行的最短间隔）；
+  永远不会触发的 cron（如 2 月 31 日）；名字与文件名不同（`reference_invalid`）；以及 T11-12 的 `schedule::validate` 拒绝的任务名与提示。
+- cron 为 5 段、UTC：`*`、数字、区间 `a-b`、步长 `*/n` 与 `a-b/n`、它们的列表；星期 0–6（0 与 7 都是星期日），不认名字；两个日期字段都受限时任一满足即可（同 cron）。
+  `every` 为一个数加一个单位（`s`、`m`、`h`、`d`），从 Unix 纪元起算，所以重启不会让它漂移。
+
+**现状（T04-9 第一部分）**：清单与 cron 在 [`andromeda-harness` 的 `manifest/schedule.rs`](../../../crates/andromeda-harness/src/manifest/schedule.rs)（`ScheduleManifest`、`Cron::next_after`、`shortest_gap`），
+加载在 [`scheduler.rs`](../../../crates/andromeda-daemon/src/scheduler.rs)（`load`：解析并以 T11-12 的 `validate` 检查，拒绝的文件连同原因留下），测试在 `andromeda-harness/tests/schedule_manifest.rs` 与 `tests/scheduler.rs`。
+第二部分是运行：建会话（`Heartbeat`，初始 `unknown` 污点）、经第 10–11 步签 `heartbeat` 令牌（`RunEnvSource`，已向 Track C 提出）、经第 7 步的助手链接以 `harness` 身份派生、到墙钟上限杀进程组、
+结束后关会话、撤令牌、写 `kernel/scheduler/state.json`，以及第 14 步。
 
 ### 4.8 确认代理（内部机制）
 
