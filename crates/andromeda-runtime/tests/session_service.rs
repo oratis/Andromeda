@@ -1525,8 +1525,8 @@ async fn reservations_must_fit_and_outcomes_are_bounded() {
         .await
         .unwrap();
     k.writer.flush().await.unwrap();
-    let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
-    let outcome = log
+    let stored = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    let outcome = stored
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .find(|l| l["rec"]["type"] == "outcome")
