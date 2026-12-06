@@ -1295,6 +1295,23 @@ impl AuditLog {
         Ok(page)
     }
 
+    /// What an export reads (T03-14): the directory, the active segment's
+    /// first sequence and how far into it the writer has published, taken
+    /// together as for [`AuditLog::query`].
+    ///
+    /// # Errors
+    /// Writer failures.
+    pub async fn published(&self) -> Result<Published, AuditError> {
+        let r = self.rotation.lock().await;
+        let heads = self.writer.heads().await?;
+        let head = heads.get(&LogId::new(AUDIT_LOG));
+        Ok(Published {
+            dir: self.dir.clone(),
+            active: r.active_first_seq,
+            active_end: head.map_or(0, |h| h.offset),
+        })
+    }
+
     /// The sequence of the last record the writer has acknowledged.
     ///
     /// # Errors
@@ -1306,6 +1323,55 @@ impl AuditLog {
             .await?
             .get(&LogId::new(AUDIT_LOG))
             .map_or(0, |h| h.seq))
+    }
+}
+
+/// The published part of the audit log at one moment ([`AuditLog::published`]).
+#[derive(Debug, Clone)]
+pub struct Published {
+    dir: PathBuf,
+    active: u64,
+    active_end: u64,
+}
+
+impl Published {
+    /// Every complete published record line from `from_seq` on, in order,
+    /// as stored (without its LF): `f(seq, line)` says whether to go on.
+    /// Blocking I/O.
+    ///
+    /// # Errors
+    /// The segments cannot be read.
+    pub fn each_line(
+        &self,
+        from_seq: u64,
+        mut f: impl FnMut(u64, &[u8]) -> bool,
+    ) -> Result<(), AuditError> {
+        let segments = list_segments(&self.dir)?;
+        let mut go_on = true;
+        for (i, (first, path)) in segments.iter().enumerate() {
+            if *first > self.active || !go_on {
+                break;
+            }
+            if segments
+                .get(i + 1)
+                .is_some_and(|(next, _)| *next <= from_seq && *next <= self.active)
+            {
+                continue;
+            }
+            let readable = if *first == self.active {
+                self.active_end
+            } else {
+                u64::MAX
+            };
+            each_line(path, readable, |seq, line| {
+                if seq < from_seq {
+                    return true;
+                }
+                go_on = f(seq, line);
+                go_on
+            })?;
+        }
+        Ok(())
     }
 }
 

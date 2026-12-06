@@ -899,6 +899,16 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 中间是**原始记录行逐字节照抄**（未按 `kinds` 过滤时可离线验链），末行 `{"export_end":{"records":N,"last_seq":…,"last_hash":…,"sha256":"<前面所有行的 sha256>"}}`。
 按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`。错误：400。
 
+**现状（T03-14）**：[`audit_export.rs`](../../../crates/andromeda-runtime/src/audit_export.rs) 的 `export(by, body, &AuditLog, now)` 返回内容类型与按块的流（`mpsc` 接收端）；T04 只把它接成响应体（随 `/v2/audit` 的接线）。
+- **请求与范围**：只有 operator、host（其余 403）。请求体逐层拒绝未知字段；`kinds` 与 `GET` 同一规则、至多 32 个；`since > until`、`from_seq > to_seq` 为 400。
+- **先审计**：`audit.exported`（`data` 为 `format`、`filters`、`by`）同步写成之后才开始读；写不成返回 503，不导出（不会有未记录的导出）。导出包含这条记录本身。
+- **读取**：读写者已发布的部分，在阻塞线程池里逐行读，按 64 KiB 一块经通道送出，接收端走掉就停。中途读错只送出错误、不写末行：没有 `export_end` 的导出是不完整的。
+- **时间范围是连续的一段**：从第一条 `ts >= since` 的记录起，到第一条 `ts >= until` 的记录为止（不含），中间时钟回拨的记录也在内，所以只按时间筛选仍可验链；`from_seq`、`to_seq` 同样截出连续的一段。
+- **NDJSON**：记录行逐字节照抄存储的行；`last_hash` 是最后一行的哈希（下一条记录的 `prev` 应有的值）；`sha256` 覆盖末行之前的全部字节。没有选中任何记录时只有首末两行，`first_seq`、`anchor_prev` 为 `null`。
+- **CSV**：RFC 4180 引号规则，CRLF 换行。以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前加 `'`，防止电子表格把 harness 写的 `summary` 当公式执行。
+- 测试（`tests/audit.rs`）：`an_ndjson_export_copies_the_chain_and_verifies_offline`（逐字节与段文件一致、离线验链、`sha256`）、`export_filters_select_runs_and_kinds`、
+  `a_csv_export_quotes_and_defuses_formulas`、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）。
+
 ### 4.9 关键流程
 
 #### 4.9.1 启动（T04 第 4、6、9 步）

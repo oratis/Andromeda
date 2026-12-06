@@ -76,7 +76,18 @@ pub struct AuditParams {
     pub wait_seconds: u64,
 }
 
-fn bad(reason: &str, message: impl Into<String>) -> WireError {
+/// An event name (`call.authorized`) or a prefix (`call.*`), as `kind`
+/// takes it.
+pub(crate) fn valid_kind(value: &str) -> bool {
+    let name = value.strip_suffix(".*").unwrap_or(value);
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_')
+}
+
+pub(crate) fn bad(reason: &str, message: impl Into<String>) -> WireError {
     WireError {
         status: 400,
         code: "bad_request",
@@ -85,7 +96,7 @@ fn bad(reason: &str, message: impl Into<String>) -> WireError {
     }
 }
 
-fn forbidden(message: &str) -> WireError {
+pub(crate) fn forbidden(message: &str) -> WireError {
     WireError {
         status: 403,
         code: "forbidden",
@@ -151,13 +162,7 @@ impl AuditParams {
                 "since" => p.since = Some(parse_value(&key, &value)?),
                 "until" => p.until = Some(parse_value(&key, &value)?),
                 "kind" => {
-                    let name = value.strip_suffix(".*").unwrap_or(&value);
-                    let ok = !name.is_empty()
-                        && name.len() <= 64
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_');
-                    if !ok {
+                    if !valid_kind(&value) {
                         return Err(bad(
                             "invalid_value",
                             "kind: an event name or a prefix like call.*",
