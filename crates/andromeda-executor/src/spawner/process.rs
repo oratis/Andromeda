@@ -36,6 +36,9 @@ pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BACKSTOP_GRACE: Duration = Duration::from_secs(5 + 30);
 /// How long to drain pipes after the main process exited.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a launcher that reported `failed` gets to exit with its own
+/// code before it is killed (it closes the status FIFO first).
+const FAILED_EXIT_GRACE: Duration = Duration::from_secs(1);
 /// Output is read in pieces of this size: one piece may wait for the
 /// client while the process keeps being supervised (T06 §4.16 budget).
 const READ_CHUNK: usize = 16 * 1024;
@@ -58,6 +61,8 @@ pub(super) enum ProcControl {
     Pty(pty::Input),
     /// A new terminal size.
     Resize(PtySize),
+    /// Hang the terminal up but stay connected (`hangup`).
+    Hangup,
     /// The connection closed.
     Disconnected,
     /// A new connection takes over a detached process.
@@ -150,13 +155,14 @@ fn resolve(
     profile: &Profile,
     cgroup_dir: Option<PathBuf>,
     basis: Basis,
-) -> Resolved {
-    let account = state.accounts.spawnable(request.account);
+) -> Option<Resolved> {
+    // `None` only for the kernel account, which H3 refused already.
+    let account = state.accounts.spawnable(request.account)?;
     // The same predicate as `andromedad`'s claim (`in_effect`): an
     // installed filter that was not read back does not stand in for the
     // seccomp tier or ports.
     let packet_filter = basis.packet_filter;
-    Resolved {
+    Some(Resolved {
         uid: account.uid,
         gid: account.gid,
         groups: account.groups.clone(),
@@ -171,7 +177,7 @@ fn resolve(
                 .flatten(),
         },
         cgroup_dir,
-        oom_score_adj: profile.oom_score_adj,
+        oom_score_adj: Some(profile.oom_score_adj),
         egress_tier: egress_tier(request.network, packet_filter),
         landlock: Some(LandlockPlan {
             read: profile.read.clone(),
@@ -188,7 +194,7 @@ fn resolve(
                 && !packet_filter)
                 .then(|| vec![GATEWAY_PORT]),
         }),
-    }
+    })
 }
 
 pub(super) fn write_spec<T: serde::Serialize>(path: &Path, spec: &T) -> std::io::Result<()> {
@@ -407,10 +413,16 @@ pub(super) async fn supervise(
         finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
         return;
     }
-    let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
-        request,
+    let Some(resolved) = resolve(&state, &request, &profile, cgroup.clone(), basis) else {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "the kernel account cannot be spawned".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("account", message))).await;
+        return;
     };
+    let spec = SpawnSpec { request, resolved };
     // A terminal (T06-18), root's and 0600, before anything else of the
     // launch exists: a failure leaves nothing to clean up but the cgroup.
     let terminal = match spec.request.stdio.terminal() {
@@ -717,7 +729,24 @@ pub(super) async fn read_status(
             // `failed` line ran exec; anything else is a failure.
             Launch::Applied(applied)
         }
-        Some(Ok(StatusLine::Failed(failure))) => Launch::Failed(failure, exited),
+        Some(Ok(StatusLine::Failed(failure))) => {
+            // The launcher's status writer closes before the process
+            // exits (it drops with the launcher's locals), so EOF can come
+            // first. Killing it in that gap turned a missing program's 127
+            // into 125, now and then. Wait for its own exit, briefly; the
+            // kill flag still ends the wait at once.
+            let exited = if exited.is_some() {
+                exited
+            } else {
+                tokio::select! {
+                    waited = tokio::time::timeout(FAILED_EXIT_GRACE, child.wait()) => {
+                        waited.ok().and_then(Result::ok)
+                    }
+                    () = until_killed(killed) => None,
+                }
+            };
+            Launch::Failed(failure, exited)
+        }
         Some(Err(err)) => Launch::Failed(
             StatusFailure {
                 step: "status".into(),
@@ -880,6 +909,14 @@ async fn run(
                         master.resize(size);
                     }
                 }
+                // As when the client leaves (below), but the connection
+                // stays and gets the `exit`.
+                Some(ProcControl::Hangup) => {
+                    if let Some(master) = master.take() {
+                        master.hang_up();
+                        hangup = Some(tokio::time::Instant::now() + HANGUP_GRACE);
+                    }
+                }
                 Some(ProcControl::Attach(new)) => {
                     pending = None;
                     sink = Some(new);
@@ -1021,6 +1058,61 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for a launcher that reports `failed`, closes the status
+    /// FIFO, and only exits with `code` after `delay`, as the real one does
+    /// when its writer drops before `main` returns.
+    fn failing_launcher(dir: &Path, code: u8, delay: &str) -> (pipe::Receiver, Child) {
+        let fifo = dir.join("failing.status");
+        rustix::fs::mkfifoat(CWD, &fifo, Mode::from_raw_mode(0o600)).unwrap();
+        let status = pipe::OpenOptions::new().open_receiver(&fifo).unwrap();
+        let line = StatusLine::Failed(StatusFailure {
+            step: "resolve".into(),
+            errno: Some(2),
+            message: "no-such-program: not found".into(),
+        })
+        .to_line()
+        .unwrap();
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "exec 3>\"$1\"; printf '%s' \"$2\" >&3; exec 3>&-; sleep \"$3\"; exit \"$4\"",
+                "sh",
+            ])
+            .arg(&fifo)
+            .arg(line)
+            .arg(delay)
+            .arg(code.to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        (status, child)
+    }
+
+    /// CI flake on #159 and #176: a missing program sometimes failed with
+    /// 125, not 127. The launcher's status FIFO reaches EOF before the
+    /// process exits; the helper took the EOF as the end, found nothing
+    /// reaped and killed the launcher, whose exit code was then lost. The
+    /// helper now waits for the exit, so the launcher's own code is kept.
+    #[tokio::test]
+    async fn a_failed_launch_keeps_the_launchers_own_exit_code() {
+        let dir = std::env::temp_dir().join(format!("andromeda-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (status, mut child) = failing_launcher(&dir, 127, "0.3");
+        let (_kill, mut killed) = watch::channel(false);
+        let outcome = read_status(&status, &mut child, &mut killed).await;
+        let Launch::Failed(failure, exited) = outcome else {
+            panic!("the launch did not fail");
+        };
+        assert_eq!(failure.step, "resolve");
+        assert_eq!(exited.and_then(|s| s.code()), Some(127), "{exited:?}");
+        let pid = child.id().unwrap_or(0);
+        let at = Placement { pid, cgroup: None };
+        let failed = launch_failed(&mut child, SpawnId::new(), &at, failure, exited).await;
+        assert_eq!((failed.step.as_str(), failed.exit_code), ("resolve", 127));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// A stand-in for a launcher still at work before `execve`: it holds
     /// the status FIFO's write end open and never reports.

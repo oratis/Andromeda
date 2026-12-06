@@ -12,6 +12,7 @@
 //! runtime, and the server never handles more than a few calls at once.
 
 mod protocol;
+pub mod query;
 mod result;
 mod server;
 mod session;

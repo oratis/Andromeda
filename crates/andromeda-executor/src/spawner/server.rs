@@ -29,9 +29,9 @@ use crate::profile::{PathContext, ProfileSet};
 use crate::proto::{
     Account, Attached, CapabilitiesUpdate, CapsReport, CgroupReport, ClientMessage,
     EgressFilterReport, ErrorCode, ErrorMessage, Exit, Frame, HelloOk, HelperCapabilities,
-    HelperInfo, HelperLimits, HelperMessage, KillAllOk, LandlockReport, ListOk, LiveSpawn,
+    HelperInfo, HelperLimits, HelperMessage, KillAll, KillAllOk, LandlockReport, ListOk, LiveSpawn,
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
-    ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
+    ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState, Unblock,
 };
 use crate::proto::{Direction, PTY_INPUT_WINDOW, StreamMode};
 
@@ -276,7 +276,13 @@ impl HelperState {
             Err(err) if err.rule == "H2" => return Err(err),
             _ => {}
         }
-        let account = self.accounts.spawnable(request.account);
+        let Some(account) = self.accounts.spawnable(request.account) else {
+            return Err(shape(
+                "H3",
+                ErrorCode::AccountForbidden,
+                KERNEL_REFUSED.into(),
+            ));
+        };
         if account.uid == 0 || account.uid == self.accounts.kernel.uid || account.gid == 0 {
             return Err(shape(
                 "H3",
@@ -390,7 +396,10 @@ impl HelperState {
         self.settle(&marked, KILL_SETTLE).await;
         let (mut swept, mut remaining) = (Some(0_usize), Some(0_usize));
         for account in accounts {
-            let target = self.accounts.spawnable(*account);
+            // The control loop refuses `kernel` before this point.
+            let Some(target) = self.accounts.spawnable(*account) else {
+                continue;
+            };
             let first = processes_of(target.uid);
             let deadline = Instant::now() + Duration::from_secs(2);
             let left = loop {
@@ -782,9 +791,10 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
-    // Step 8: the socket, then drop CAP_CHOWN.
+    // Step 8: the socket, then drop CAP_CHOWN and CAP_DAC_OVERRIDE.
     let listener = listen(&config.socket, &private_dir, &accounts)?;
-    let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
+    let resident = caps::drop_startup_only()
+        .map_err(|err| format!("dropping CAP_CHOWN and CAP_DAC_OVERRIDE: {err}"))?;
 
     // The capability report before the selfcheck (step 6, which runs once
     // the runtime is up).
@@ -1082,6 +1092,9 @@ pub(super) async fn reply(out: &mpsc::Sender<Frame>, message: HelperMessage) -> 
     }
 }
 
+/// Why the helper refuses every request naming the kernel account.
+const KERNEL_REFUSED: &str = "the kernel account is started only by andromeda-init";
+
 fn error(code: ErrorCode, rule: Option<&str>, message: impl Into<String>) -> HelperMessage {
     HelperMessage::error(code, rule, message)
 }
@@ -1208,6 +1221,12 @@ async fn control_loop(
                     HelperMessage::CapabilitiesOk(CapabilitiesUpdate {
                         capabilities: Box::new(capabilities),
                     })
+                }
+                ClientMessage::KillAll(KillAll { accounts, .. })
+                | ClientMessage::Unblock(Unblock { accounts })
+                    if accounts.contains(&Account::Kernel) =>
+                {
+                    error(ErrorCode::AccountForbidden, Some("H3"), KERNEL_REFUSED)
                 }
                 ClientMessage::KillAll(request) => HelperMessage::KillAllOk(
                     state.kill_all(&request.accounts, request.block_new).await,
@@ -1349,6 +1368,9 @@ async fn relay(
             Ok(Received::Message(ClientMessage::Resize(size))) if mode == StreamMode::Pty => {
                 ProcControl::Resize(size)
             }
+            Ok(Received::Message(ClientMessage::Hangup {})) if mode == StreamMode::Pty => {
+                ProcControl::Hangup
+            }
             Ok(Received::Frame(Frame::Stdin(bytes))) => ProcControl::Stdin(bytes),
             Ok(Received::Frame(Frame::StdinClose)) => ProcControl::CloseStdin,
             Ok(Received::Frame(Frame::Pty(bytes))) => {
@@ -1373,7 +1395,7 @@ async fn relay(
             Ok(_) => {
                 let message = match mode {
                     StreamMode::Pipe => "only signal and stdin may follow spawn",
-                    StreamMode::Pty => "only signal, resize and pty input may follow spawn",
+                    StreamMode::Pty => "only signal, resize, hangup and pty input may follow spawn",
                 };
                 reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
                 let _ = control.send(ProcControl::Disconnected).await;
