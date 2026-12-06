@@ -13,7 +13,9 @@
 #                   andromeda-init; the only other resident root processes are the
 #                   privileged helper and its apt worker (T06 §4.4.3), with the
 #                   capability sets and no_new_privs of /proc/<pid>/status below
-#     DAEMON        exactly one andromedad, running as andromeda
+#     DAEMON        exactly one andromedad, running as andromeda with no capability,
+#                   no_new_privs, the account's supplementary groups, no core dumps
+#                   and nofile 65536 (/proc/<pid>/status and limits)
 #   3 ACCOUNTS      accounts, groups, IDs, homes and shells of 00 §2.2; no sudo, no bwrap
 #   4 STATE_LAYOUT  the state volume (00 §3.3), the runtime directories (00 §3.2)
 #                   and the helper's state directory /var/lib/andromeda-sandbox
@@ -45,6 +47,7 @@
 #           name the task (#214: StartFailed("andromedad", "… needs T06-15 …"));
 #           and neither an andromedad process nor andromedad.sock may show up,
 #           checked after the first boot and again just before the stop.
+#   GENERATION  ${home}/harness (step 8's link) may not exist.
 # Any of these failing fails the test, whatever the reason: a step that
 # runs, or that fails some other way, is no longer what the entry says.
 #
@@ -110,15 +113,20 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 
 # Boot steps the image cannot do yet (see the header).
 #   DAEMON  T04 §4.11 step 5: andromedad started as andromeda through the
-#           launcher's kernel-daemon spec (T06-15, then T04-7)
-# While DAEMON waits, nothing measures the start time, so G-A3/container-start
-# in tests/acceptance/gates.toml must stay unenforced (tests/ci/test_images.py).
-WAITING_DAEMON=T06-15
+#           launcher's kernel-daemon spec. Landed (T06-15, then T04-7):
+#           andromeda-init starts it, so it is cleared, and
+#           G-A3/container-start in tests/acceptance/gates.toml is enforced
+#           (tests/ci/test_images.py checks that the two go together).
+WAITING_DAEMON=''
+#   GENERATION  T04 §4.3 step 8: andromedad activates the current generation
+#           and points ${home}/harness at its view (T04-4 part 3, #274).
+#           While it waits the link must not exist (the tripwire below).
+WAITING_GENERATION=T04-4
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' ;;
+    none) WAITING_DAEMON='' WAITING_GENERATION='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -403,6 +411,37 @@ expect_status() {
     done
 }
 
+# expect_groups <container> <pid> <what> <account>: the supplementary groups
+# in /proc/<pid>/status are the account's (`id -G` without its primary group,
+# as the launcher sets them from the group file).
+expect_groups() {
+    local name="$1" pid="$2" what="$3" account="$4" status primary want got
+    status="$(docker exec "${name}" cat "/proc/${pid}/status")" \
+        || fail "cannot read /proc/${pid}/status of the ${what} in ${name}" "${status}"
+    primary="$(docker exec "${name}" id -g "${account}")" || fail "cannot look up the primary group of ${account} in ${name}"
+    want="$(docker exec "${name}" id -G "${account}")" || fail "cannot look up the groups of ${account} in ${name}"
+    want="$(tr ' ' '\n' <<<"${want}" | awk -v primary="${primary}" '$0 != "" && $0 != primary' | sort -n | xargs)"
+    got="$(awk '$1 == "Groups:" { for (i = 2; i <= NF; i++) print $i }' <<<"${status}" | sort -n | xargs)"
+    [[ "${got}" == "${want}" ]] \
+        || fail "the ${what} (pid ${pid}) has supplementary groups '${got}', expected '${want}' (those of ${account})"
+}
+
+# expect_limits <container> <pid> <what> '<limit>=<soft> <hard>'...: rows of
+# /proc/<pid>/limits, by the name they start with.
+expect_limits() {
+    local name="$1" pid="$2" what="$3" limits pair row want got
+    shift 3
+    limits="$(docker exec "${name}" cat "/proc/${pid}/limits")" \
+        || fail "cannot read /proc/${pid}/limits of the ${what} in ${name}" "${limits}"
+    for pair in "$@"; do
+        row="${pair%%=*}"
+        want="${pair#*=}"
+        got="$(awk -v row="${row}" 'index($0, row) == 1 {
+            split(substr($0, length(row) + 1), f, " "); print f[1], f[2]; exit }' <<<"${limits}")"
+        [[ "${got}" == "${want}" ]] || fail "the ${what} (pid ${pid}) has '${row}' ${got:-missing}, expected ${want}"
+    done
+}
+
 # --- pending: nothing to boot without andromeda-init (T04-7) -----------------------------
 image_require "${image}"
 probe="${prefix}-probe"
@@ -473,6 +512,7 @@ while read -r pid ppid uid program args; do
 done <<<"${processes}"
 init=0
 daemons=0
+daemon_pid=''
 helpers=0
 helper_pid=''
 workers=0
@@ -487,6 +527,7 @@ while read -r pid ppid uid program args; do
     if [[ "${program##*/}" == andromedad ]]; then
         [[ "${uid}" == "${andromeda_uid}" ]] || fail "andromedad (pid ${pid}) runs as uid ${uid}, not andromeda (${andromeda_uid})"
         daemons=$((daemons + 1))
+        daemon_pid="${pid}"
     fi
     if [[ "${uid}" == 0 ]]; then
         if [[ "${helper_pids}" == *" ${pid} "* ]]; then
@@ -521,6 +562,12 @@ if waiting DAEMON; then
     pending_item DAEMON "$(why DAEMON init-step-5)"
 else
     ((daemons == 1)) || fail "expected one andromedad, found ${daemons}"
+    # What the launcher sets (T06-15) on top of what init cleared (#214): no
+    # capability at all, no_new_privs, the kernel account's supplementary
+    # groups, no core dumps and its nofile (T06 §4.10; #278 review).
+    expect_status "${a}" "${daemon_pid}" andromedad CapInh=0 CapPrm=0 CapEff=0 CapAmb=0 NoNewPrivs=1
+    expect_groups "${a}" "${daemon_pid}" andromedad andromeda
+    expect_limits "${a}" "${daemon_pid}" andromedad 'Max core file size=0 0' 'Max open files=65536 65536'
     ok DAEMON "andromedad_uid=${andromeda_uid}"
 fi
 
@@ -572,9 +619,23 @@ if waiting DAEMON; then
 else
     expect_paths "${a}" <<EOF
 ${home}/VERSION             regular_file   -    -          -
-${home}/harness             symbolic_link  -    -          -
 ${run}/andromedad.sock      socket         666  -          -
 EOF
+    if waiting GENERATION; then
+        # The entry cannot outlive step 8: once andromedad makes the link,
+        # this fails until the entry is cleared.
+        status=0
+        in_container test -L "${home}/harness" -o -e "${home}/harness" || status=$?
+        case "${status}" in
+            0) fail "${home}/harness exists, yet WAITING_GENERATION is set (${WAITING_GENERATION})" \
+                "step 8 has landed: clear WAITING_GENERATION in tests/images/test-container-boot.sh" ;;
+            1) ;;
+            *) fail "cannot look for ${home}/harness in ${a} (docker exec exited ${status})" ;;
+        esac
+        pending_item STATE_LAYOUT_HARNESS "$(why GENERATION no-generation-step)"
+    else
+        expect_paths "${a}" <<<"${home}/harness             symbolic_link  -    -          -"
+    fi
 fi
 ok STATE_LAYOUT
 
@@ -759,7 +820,15 @@ require "stop ${a}" docker stop "${a}" >/dev/null
 seconds="$(since "${t0}")"
 code="$(docker inspect --format '{{.State.ExitCode}}' "${a}")"
 at_most "${seconds}" "${STOP_SECONDS}" || fail "docker stop took ${seconds}s (limit ${STOP_SECONDS}s)"
-[[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+if waiting DAEMON; then
+    # andromedad never ran: andromeda-init exits 128 + TERM (T04 §4.11), so
+    # 143; anything else hides another failure. Exit 0 waits for step 5.
+    [[ "${code}" == 143 ]] || fail "the container exited with status ${code} on docker stop" \
+        "while andromedad never runs, andromeda-init exits 143 (128 + TERM, T04 §4.11)"
+    pending_item STOP_EXIT "$(why DAEMON no-andromedad)"
+else
+    [[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+fi
 if [[ -n "${before}" ]]; then
     require "start ${a} again" docker start "${a}" >/dev/null
     wait_ready "${a}" "$(now)"
