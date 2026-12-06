@@ -268,10 +268,180 @@ pub(crate) enum Msg {
     UnreadableResponse { detail: String },
     /// The request could not be built.
     InvalidRequest { detail: String },
+    /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
+    Keys(KeysMsg),
+    /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
+    Ops(OpsMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
+}
+
+/// The lines of `andromeda services`, `stop` and `resume`. Every text that
+/// came from the daemon is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpsMsg {
+    /// The `services list` header, tab-separated.
+    ServicesHeader,
+    /// After the table: how many, and the internal components.
+    ServicesFooter { count: usize, components: String },
+    /// `services restart` accepted.
+    Restarting { service: String, state: String },
+    /// Emergency stop is on, since when and by whom when known.
+    StopOn {
+        since: Option<String>,
+        by: Option<String>,
+    },
+    /// What the stop did and how to undo it.
+    StopEffects,
+    /// The stop went through without its reason: too long, or refused.
+    ReasonDropped { too_long: bool },
+    /// `resume` when nothing is stopped.
+    NotStopped,
+    /// The confirmation code prompt (no newline: the answer follows).
+    ResumePrompt { code: String },
+    /// A wrong or empty answer.
+    ResumeCancelled,
+    /// No terminal to ask on and no `--yes`.
+    ResumeNeedsYes,
+    /// The stop is lifted.
+    Resumed,
+    /// The stop is on, but steps failed (#249's `failures`).
+    StopIncomplete {
+        since: Option<String>,
+        by: Option<String>,
+        failures: Vec<String>,
+        detail: Option<String>,
+    },
+    /// The daemon says the stop is not on.
+    StopNotOn { detail: Option<String> },
+    /// `resume` left the stop on.
+    StillStopped {
+        since: Option<String>,
+        by: Option<String>,
+        detail: Option<String>,
+    },
+    /// The stop is lifted, but not every step finished.
+    ResumeIncomplete { detail: String },
+    /// `services restart` with no name, `.` or `..`.
+    BadService,
+}
+
+/// The lines of `andromeda keys`. Every text that came from the daemon or
+/// the user is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeysMsg {
+    /// A key typed as an argument: refused, and never repeated.
+    OnCommandLine,
+    /// No terminal to type the key on, and neither `--stdin` nor
+    /// `--from-file`.
+    NeedsInput,
+    /// The prompt for the key (no newline).
+    /// `None`: the provider is not confirmed (it may be a key typed in the
+    /// wrong place), so it is not shown.
+    Prompt {
+        provider: Option<String>,
+    },
+    Empty,
+    TooLong,
+    /// A byte outside `0x21..=0x7E`, by its 1-based position only.
+    BadByte {
+        position: usize,
+    },
+    /// `--from-file` names a file its group or others can read. Values the
+    /// user gave as arguments are never repeated: they could be a key in
+    /// the wrong place (#235 review).
+    FileExposed,
+    FileUnreadable {
+        error: String,
+    },
+    /// After `--from-file`: delete the file.
+    DeleteFile,
+    BadProvider,
+    BadName,
+    /// andromedad lists no providers, the argument is not a shipped one and
+    /// no `--name` was given.
+    ProviderUnverified,
+    /// `--stdin` on a terminal would show the key.
+    StdinIsTerminal,
+    ProviderNotRegistered {
+        registered: Vec<String>,
+    },
+    /// andromedad does not list providers (yet): nothing was checked.
+    ProvidersUnchecked {
+        provider: Option<String>,
+    },
+    ProviderDisabled {
+        provider: String,
+    },
+    /// `--name` differs from the name the provider references.
+    NameNotReferenced {
+        provider: String,
+        referenced: String,
+    },
+    /// The probe would test the provider's own key, not the one stored.
+    ProbeSkipped {
+        provider: Option<String>,
+    },
+    /// Replace an existing key? (no newline)
+    ReplacePrompt {
+        name: String,
+        set_at: Option<String>,
+    },
+    ExistsNeedsYes {
+        name: String,
+    },
+    Cancelled,
+    /// `name` is `None` for a `--name` andromedad did not already know.
+    Stored {
+        name: Option<String>,
+        created: bool,
+    },
+    ProbePassed {
+        provider: String,
+        status: Option<u16>,
+        latency_ms: Option<u64>,
+    },
+    /// T05 §4.11.3's failure kinds; `message` is the daemon's.
+    ProbeFailed {
+        provider: String,
+        kind: String,
+        status: Option<u16>,
+        message: String,
+    },
+    /// andromedad does not probe (yet): the key was stored, not checked.
+    ProbeUnavailable {
+        provider: String,
+    },
+    /// `keys list` column titles, separated by tabs.
+    Header,
+    CellPassed,
+    CellFailed {
+        status: Option<u16>,
+        kind: String,
+    },
+    CellNotProbed,
+    CellUnreferenced,
+    Footer {
+        count: usize,
+    },
+    /// No key has the name given (not repeated); the stored names.
+    NotFound {
+        stored: Vec<String>,
+    },
+    RemoveImpact {
+        name: String,
+        providers: Vec<String>,
+    },
+    /// Delete it? (no newline)
+    RemovePrompt,
+    RemoveNeedsYes {
+        name: String,
+    },
+    Removed {
+        name: String,
+    },
 }
 
 /// The messages of `andromeda exec` (T10 §4.6.7). Text from the daemon
@@ -684,8 +854,68 @@ mod tests {
             Msg::ApiVersionMismatch { .. } => "ApiVersionMismatch",
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
+            Msg::Keys(keys) => keys_variant(keys),
+            Msg::Ops(ops) => match ops {
+                OpsMsg::ServicesHeader => "Ops::ServicesHeader",
+                OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
+                OpsMsg::Restarting { .. } => "Ops::Restarting",
+                OpsMsg::StopOn { .. } => "Ops::StopOn",
+                OpsMsg::StopEffects => "Ops::StopEffects",
+                OpsMsg::ReasonDropped { .. } => "Ops::ReasonDropped",
+                OpsMsg::NotStopped => "Ops::NotStopped",
+                OpsMsg::ResumePrompt { .. } => "Ops::ResumePrompt",
+                OpsMsg::ResumeCancelled => "Ops::ResumeCancelled",
+                OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
+                OpsMsg::Resumed => "Ops::Resumed",
+                OpsMsg::StopIncomplete { .. } => "Ops::StopIncomplete",
+                OpsMsg::StopNotOn { .. } => "Ops::StopNotOn",
+                OpsMsg::StillStopped { .. } => "Ops::StillStopped",
+                OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
+                OpsMsg::BadService => "Ops::BadService",
+            },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
+        }
+    }
+
+    fn keys_variant(message: &KeysMsg) -> &'static str {
+        match message {
+            KeysMsg::OnCommandLine => "Keys::OnCommandLine",
+            KeysMsg::NeedsInput => "Keys::NeedsInput",
+            KeysMsg::Prompt { .. } => "Keys::Prompt",
+            KeysMsg::Empty => "Keys::Empty",
+            KeysMsg::TooLong => "Keys::TooLong",
+            KeysMsg::BadByte { .. } => "Keys::BadByte",
+            KeysMsg::FileExposed => "Keys::FileExposed",
+            KeysMsg::FileUnreadable { .. } => "Keys::FileUnreadable",
+            KeysMsg::DeleteFile => "Keys::DeleteFile",
+            KeysMsg::BadProvider => "Keys::BadProvider",
+            KeysMsg::BadName => "Keys::BadName",
+            KeysMsg::ProviderUnverified => "Keys::ProviderUnverified",
+            KeysMsg::StdinIsTerminal => "Keys::StdinIsTerminal",
+            KeysMsg::ProbeSkipped { .. } => "Keys::ProbeSkipped",
+            KeysMsg::ProviderNotRegistered { .. } => "Keys::ProviderNotRegistered",
+            KeysMsg::ProvidersUnchecked { .. } => "Keys::ProvidersUnchecked",
+            KeysMsg::ProviderDisabled { .. } => "Keys::ProviderDisabled",
+            KeysMsg::NameNotReferenced { .. } => "Keys::NameNotReferenced",
+            KeysMsg::ReplacePrompt { .. } => "Keys::ReplacePrompt",
+            KeysMsg::ExistsNeedsYes { .. } => "Keys::ExistsNeedsYes",
+            KeysMsg::Cancelled => "Keys::Cancelled",
+            KeysMsg::Stored { .. } => "Keys::Stored",
+            KeysMsg::ProbePassed { .. } => "Keys::ProbePassed",
+            KeysMsg::ProbeFailed { .. } => "Keys::ProbeFailed",
+            KeysMsg::ProbeUnavailable { .. } => "Keys::ProbeUnavailable",
+            KeysMsg::Header => "Keys::Header",
+            KeysMsg::CellPassed => "Keys::CellPassed",
+            KeysMsg::CellFailed { .. } => "Keys::CellFailed",
+            KeysMsg::CellNotProbed => "Keys::CellNotProbed",
+            KeysMsg::CellUnreferenced => "Keys::CellUnreferenced",
+            KeysMsg::Footer { .. } => "Keys::Footer",
+            KeysMsg::NotFound { .. } => "Keys::NotFound",
+            KeysMsg::RemoveImpact { .. } => "Keys::RemoveImpact",
+            KeysMsg::RemovePrompt => "Keys::RemovePrompt",
+            KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
+            KeysMsg::Removed { .. } => "Keys::Removed",
         }
     }
 
@@ -780,7 +1010,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 30] = [
+    const VARIANTS: [&str; 82] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -809,6 +1039,58 @@ mod tests {
         "ApiVersionMismatch",
         "UnreadableResponse",
         "InvalidRequest",
+        "Keys::OnCommandLine",
+        "Keys::NeedsInput",
+        "Keys::Prompt",
+        "Keys::Empty",
+        "Keys::TooLong",
+        "Keys::BadByte",
+        "Keys::FileExposed",
+        "Keys::FileUnreadable",
+        "Keys::DeleteFile",
+        "Keys::BadProvider",
+        "Keys::BadName",
+        "Keys::ProviderUnverified",
+        "Keys::StdinIsTerminal",
+        "Keys::ProbeSkipped",
+        "Keys::ProviderNotRegistered",
+        "Keys::ProvidersUnchecked",
+        "Keys::ProviderDisabled",
+        "Keys::NameNotReferenced",
+        "Keys::ReplacePrompt",
+        "Keys::ExistsNeedsYes",
+        "Keys::Cancelled",
+        "Keys::Stored",
+        "Keys::ProbePassed",
+        "Keys::ProbeFailed",
+        "Keys::ProbeUnavailable",
+        "Keys::Header",
+        "Keys::CellPassed",
+        "Keys::CellFailed",
+        "Keys::CellNotProbed",
+        "Keys::CellUnreferenced",
+        "Keys::Footer",
+        "Keys::NotFound",
+        "Keys::RemoveImpact",
+        "Keys::RemovePrompt",
+        "Keys::RemoveNeedsYes",
+        "Keys::Removed",
+        "Ops::ServicesHeader",
+        "Ops::ServicesFooter",
+        "Ops::Restarting",
+        "Ops::StopOn",
+        "Ops::StopEffects",
+        "Ops::ReasonDropped",
+        "Ops::NotStopped",
+        "Ops::ResumePrompt",
+        "Ops::ResumeCancelled",
+        "Ops::ResumeNeedsYes",
+        "Ops::Resumed",
+        "Ops::StopIncomplete",
+        "Ops::StopNotOn",
+        "Ops::StillStopped",
+        "Ops::ResumeIncomplete",
+        "Ops::BadService",
         "Exec",
         "Doctor",
     ];
@@ -981,8 +1263,210 @@ mod tests {
             });
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
+        samples.extend(keys_samples().into_iter().map(Msg::Keys));
+        samples.extend(
+            [
+                OpsMsg::ServicesHeader,
+                OpsMsg::ServicesFooter {
+                    count: 1,
+                    components: "gateway ready · spawner ready · scheduler ready".into(),
+                },
+                OpsMsg::Restarting {
+                    service: "lisa".into(),
+                    state: "starting".into(),
+                },
+                OpsMsg::StopOn {
+                    since: Some("2026-12-03 15:04 UTC".into()),
+                    by: Some("operator".into()),
+                },
+                OpsMsg::StopOn {
+                    since: None,
+                    by: None,
+                },
+                OpsMsg::StopEffects,
+                OpsMsg::ReasonDropped { too_long: true },
+                OpsMsg::ReasonDropped { too_long: false },
+                OpsMsg::NotStopped,
+                OpsMsg::ResumePrompt {
+                    code: "K7Q2".into(),
+                },
+                OpsMsg::ResumeCancelled,
+                OpsMsg::ResumeNeedsYes,
+                OpsMsg::Resumed,
+                OpsMsg::StopIncomplete {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    failures: vec!["kill_agents: 2 processes did not end".into()],
+                    detail: Some("the stop is on, but not every step finished".into()),
+                },
+                OpsMsg::StopIncomplete {
+                    since: None,
+                    by: None,
+                    failures: Vec::new(),
+                    detail: None,
+                },
+                OpsMsg::StopNotOn {
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StopNotOn { detail: None },
+                OpsMsg::StillStopped {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StillStopped {
+                    since: None,
+                    by: None,
+                    detail: None,
+                },
+                OpsMsg::ResumeIncomplete {
+                    detail: "the lisa service did not start within 30 s".into(),
+                },
+                OpsMsg::BadService,
+            ]
+            .into_iter()
+            .map(Msg::Ops),
+        );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn keys_samples() -> Vec<KeysMsg> {
+        let mut samples = vec![
+            KeysMsg::OnCommandLine,
+            KeysMsg::NeedsInput,
+            KeysMsg::Prompt {
+                provider: Some("Anthropic".into()),
+            },
+            KeysMsg::Prompt { provider: None },
+            KeysMsg::Empty,
+            KeysMsg::TooLong,
+            KeysMsg::BadByte { position: 41 },
+            KeysMsg::FileExposed,
+            KeysMsg::FileUnreadable {
+                error: "No such file or directory (os error 2)".into(),
+            },
+            KeysMsg::DeleteFile,
+            KeysMsg::BadProvider,
+            KeysMsg::BadName,
+            KeysMsg::ProviderUnverified,
+            KeysMsg::StdinIsTerminal,
+            KeysMsg::ProviderNotRegistered {
+                registered: vec!["anthropic".into(), "openai".into()],
+            },
+            KeysMsg::ProviderNotRegistered {
+                registered: Vec::new(),
+            },
+            KeysMsg::ProvidersUnchecked {
+                provider: Some("anthropic".into()),
+            },
+            KeysMsg::ProvidersUnchecked { provider: None },
+            KeysMsg::ProviderDisabled {
+                provider: "local".into(),
+            },
+            KeysMsg::NameNotReferenced {
+                provider: "anthropic".into(),
+                referenced: "anthropic_api_key".into(),
+            },
+            KeysMsg::ProbeSkipped {
+                provider: Some("anthropic".into()),
+            },
+            KeysMsg::ProbeSkipped { provider: None },
+            KeysMsg::ReplacePrompt {
+                name: "anthropic_api_key".into(),
+                set_at: Some("2026-12-03 15:02 UTC".into()),
+            },
+            KeysMsg::ReplacePrompt {
+                name: "anthropic_api_key".into(),
+                set_at: None,
+            },
+            KeysMsg::ExistsNeedsYes {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::Cancelled,
+            KeysMsg::Stored {
+                name: Some("anthropic_api_key".into()),
+                created: true,
+            },
+            KeysMsg::Stored {
+                name: Some("anthropic_api_key".into()),
+                created: false,
+            },
+            KeysMsg::Stored {
+                name: None,
+                created: true,
+            },
+            KeysMsg::Stored {
+                name: None,
+                created: false,
+            },
+            KeysMsg::ProbePassed {
+                provider: "anthropic".into(),
+                status: Some(200),
+                latency_ms: Some(212),
+            },
+            KeysMsg::ProbePassed {
+                provider: "anthropic".into(),
+                status: None,
+                latency_ms: None,
+            },
+            KeysMsg::ProbeUnavailable {
+                provider: "anthropic".into(),
+            },
+            KeysMsg::Header,
+            KeysMsg::CellPassed,
+            KeysMsg::CellFailed {
+                status: Some(401),
+                kind: "auth_failed".into(),
+            },
+            KeysMsg::CellFailed {
+                status: None,
+                kind: "network".into(),
+            },
+            KeysMsg::CellNotProbed,
+            KeysMsg::CellUnreferenced,
+            KeysMsg::Footer { count: 2 },
+            KeysMsg::NotFound {
+                stored: vec!["anthropic_api_key".into(), "old_api_key".into()],
+            },
+            KeysMsg::NotFound { stored: vec![] },
+            KeysMsg::RemoveImpact {
+                name: "anthropic_api_key".into(),
+                providers: vec!["anthropic".into()],
+            },
+            KeysMsg::RemoveImpact {
+                name: "old_api_key".into(),
+                providers: Vec::new(),
+            },
+            KeysMsg::RemovePrompt,
+            KeysMsg::RemoveNeedsYes {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::Removed {
+                name: "anthropic_api_key".into(),
+            },
+        ];
+        for (kind, status) in [
+            ("auth_failed", Some(401)),
+            ("auth_failed", None),
+            ("network", None),
+            ("timeout", None),
+            ("rate_limited", Some(429)),
+            ("not_found", Some(404)),
+            ("secret_missing", None),
+            ("disabled", None),
+            ("upstream_error", Some(500)),
+            ("something_new", None),
+        ] {
+            samples.push(KeysMsg::ProbeFailed {
+                provider: "openrouter".into(),
+                kind: kind.into(),
+                status,
+                message: "could not resolve openrouter.ai".into(),
+            });
+        }
         samples
     }
 
@@ -1453,6 +1937,7 @@ mod tests {
         for message in samples() {
             let label = match &message {
                 Msg::Code { code } => format!("Code {}", code.wire()),
+                Msg::Keys(KeysMsg::ProbeFailed { kind, .. }) => format!("Keys::ProbeFailed {kind}"),
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
                 other => variant(other).to_owned(),
@@ -1693,11 +2178,10 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 5] = [
+    const PLANNED: [(&str, &str); 4] = [
         ("approvals", "T10-12"),
-        ("keys", "T10-5"),
         ("rescue", "T10-17"),
-        ("resume", "T10-11"),
+        ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];
 
