@@ -1,21 +1,33 @@
 //! T02-8: property tests P1–P8 and P10 (T02 §6). P9 is in `direction.rs`.
 //!
-//! Each property draws sessions (mode, posture, taint, principal, a subset
-//! of a pool of grants, confirmed grants) and calls (one to three actions of
-//! every kind, with paths, hosts, programs and models from pools that hit
-//! the protected roots, the deny hosts and the factory allowances) and
-//! checks that the evaluator never decides more widely than the property
-//! allows. "Wider" orders effects Deny < Ask < Allow.
+//! Each property draws sessions (mode, posture, egress control, taint,
+//! principal, origin, a subset of a pool of grants and who issued each,
+//! confirmed grants) and calls (one to three actions of every kind, with
+//! paths, hosts, programs and models from pools that hit the protected
+//! roots, the deny hosts and the factory allowances) and checks that the
+//! evaluator never decides more widely than the property allows. "Wider"
+//! is defined at [`not_wider`]: the effect, and for two allows what they
+//! let through. P8 and P10 take the roots, hosts, programs and
+//! confirmations they probe from the compiled built-in rules.
 
 mod common;
 
-use andromeda_core::{ApprovalId, Effect, PermissionMode, Principal, ProviderId, TaintSource};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use andromeda_core::{
+    ApprovalId, CapabilityId, ConfirmationPolicy, Effect, ExecConstraints, Grant, GrantSource,
+    NetworkNeed, PermissionMode, Principal, ProviderId, TaintSource, Usage,
+};
+use andromeda_policy::rules::schema::{Access, ActionKind, ExecEffect};
 use andromeda_policy::{
-    ApprovalFacts, ApprovalStatus, PathVars, RuleSet, RuleSource, Verdict, evaluate_model_call,
+    ApprovalFacts, ApprovalStatus, PathVars, ReasonCode, RuleSet, RuleSource, Verdict,
+    evaluate_model_call,
 };
 use common::*;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
+use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
 
 /// `cases` per property, or `PROPTEST_CASES` for a longer run.
@@ -46,6 +58,15 @@ fn rank(e: Effect) -> u8 {
         Effect::Deny => 0,
         Effect::Ask => 1,
         Effect::Allow => 2,
+    }
+}
+
+fn network_rank(n: NetworkNeed) -> u8 {
+    match n {
+        NetworkNeed::None => 0,
+        NetworkNeed::GatewayOnly => 1,
+        NetworkNeed::Allowlist => 2,
+        NetworkNeed::Full => 3,
     }
 }
 
@@ -94,8 +115,14 @@ const SERVICES: &[(&str, &str)] = &[
     ("vault", "credential"),
 ];
 
+/// Paths from the bases, two in five from the roots the pool's grants cover
+/// (so that some calls are allowed and P2–P5 compare allows).
 fn path() -> impl Strategy<Value = String> {
-    (select(BASES), prop::collection::vec(select(PARTS), 0..4)).prop_map(|(base, parts)| {
+    let base = prop_oneof![
+        3 => select(BASES),
+        2 => select(&["/workspace", "/workspace/a", "/tmp"][..]),
+    ];
+    (base, prop::collection::vec(select(PARTS), 0..4)).prop_map(|(base, parts)| {
         let mut p = base.to_owned();
         for part in parts {
             p.push('/');
@@ -138,8 +165,42 @@ fn action() -> impl Strategy<Value = Value> {
     ]
 }
 
+/// Actions some grant of the pool covers, every combination of a few
+/// paths, programs, directories, network needs and hosts. Few calls of
+/// `action` are allowed, so half the calls are drawn from these: P2–P5
+/// then compare allows (constraints, charges), not only effects.
+fn covered_actions() -> Vec<Value> {
+    let paths = ["/workspace/a", "/workspace/x.txt", "/tmp/a", "/home/u/a"];
+    let mut out: Vec<Value> = paths.iter().map(|p| read(p)).collect();
+    out.extend(paths.iter().map(|p| write(p)));
+    for program in ["git", "cargo", "/usr/bin/make"] {
+        for cwd in ["/workspace", "/workspace/a", "/tmp"] {
+            for network in NETWORKS {
+                let mut e = exec(program, &["status"], cwd);
+                e["network"] = json!(network);
+                out.push(e);
+            }
+        }
+    }
+    for host in ["github.com", "a.example.org"] {
+        out.extend([net(host, Some(443)), net(host, None)]);
+    }
+    out.push(model("anthropic", "claude-x"));
+    for name in ["git", "curl"] {
+        out.push(
+            json!({"kind":"package_change","manager":"apt","operation":"install",
+            "packages":[name]}),
+        );
+    }
+    out.push(json!({"kind":"system_change","key":"timezone"}));
+    out
+}
+
 fn actions() -> impl Strategy<Value = Vec<Value>> {
-    prop::collection::vec(action(), 1..4)
+    prop_oneof![
+        prop::collection::vec(action(), 1..4),
+        prop::collection::vec(select(covered_actions()), 1..3),
+    ]
 }
 
 fn model(provider: &str, model: &str) -> Value {
@@ -250,14 +311,39 @@ fn web_source(n: u8) -> TaintSource {
     .unwrap()
 }
 
+/// Who issued a grant of the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Issuer {
+    Generation,
+    Operator,
+    /// A person, by approving an offered grant.
+    Approval,
+}
+
+impl Issuer {
+    fn source(self) -> GrantSource {
+        serde_json::from_value(match self {
+            Self::Generation => json!({"from":"generation","generation":1}),
+            Self::Operator => json!({"from":"operator"}),
+            Self::Approval => json!({"from":"approval","approval":CALL}),
+        })
+        .unwrap()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Session {
     mode: PermissionMode,
     personal: bool,
+    /// `egress_control` of the posture.
+    egress: &'static str,
     tainted: bool,
+    /// The caller; the envelope and every grant are issued to it.
     principal: Principal,
     origin: u8,
+    /// Per pool grant: whether the session holds it, and who issued it.
     grants: Vec<bool>,
+    issuers: Vec<Issuer>,
     confirmed: Vec<bool>,
     stopped: bool,
     used_uses: u64,
@@ -273,27 +359,41 @@ fn mode() -> impl Strategy<Value = PermissionMode> {
     )
 }
 
+fn issuer() -> impl Strategy<Value = Issuer> {
+    prop_oneof![
+        3 => Just(Issuer::Generation),
+        1 => Just(Issuer::Operator),
+        1 => Just(Issuer::Approval),
+    ]
+}
+
+/// Any session: every posture kind and egress control, grants from the
+/// generation and from people, anything confirmed.
 fn session() -> impl Strategy<Value = Session> {
     let n = pool().len();
     (
         mode(),
         any::<bool>(),
+        select(&["enforced", "cooperative", "none"][..]),
         any::<bool>(),
         select(&[Principal::Harness, Principal::Tool, Principal::Operator][..]),
         0..4u8,
         prop::collection::vec(prop::bool::weighted(0.6), n),
+        prop::collection::vec(issuer(), n),
         prop::collection::vec(prop::bool::weighted(0.3), key_pool().len()),
         prop::bool::weighted(0.05),
-        select(&[0u64, 1, 99, 100][..]),
+        prop_oneof![5 => Just(0u64), 1 => Just(1), 1 => Just(99), 1 => Just(100)],
     )
         .prop_map(
             |(
                 mode,
                 personal,
+                egress,
                 tainted,
                 principal,
                 origin,
                 grants,
+                issuers,
                 confirmed,
                 stopped,
                 used_uses,
@@ -301,10 +401,12 @@ fn session() -> impl Strategy<Value = Session> {
                 Session {
                     mode,
                     personal,
+                    egress,
                     tainted,
                     principal,
                     origin,
                     grants,
+                    issuers,
                     confirmed,
                     stopped,
                     used_uses,
@@ -313,13 +415,24 @@ fn session() -> impl Strategy<Value = Session> {
         )
 }
 
+/// The sessions P3 holds for (T02 §9 item 15): every grant from the
+/// generation, egress enforced; confirmations as drawn (the keys of item
+/// 12 made them independent of which grant covers a unit).
+fn p3_session() -> impl Strategy<Value = Session> {
+    session().prop_map(|mut s| {
+        s.egress = "enforced";
+        s.issuers.fill(Issuer::Generation);
+        s
+    })
+}
+
 fn build(s: &Session) -> Fixture {
-    let posture = if s.personal {
-        posture_json("personal", "enforced", &["/home/u"])
+    let (kind, mounts): (&str, &[&str]) = if s.personal {
+        ("personal", &["/home/u"])
     } else {
-        posture_json("disposable", "enforced", &[])
+        ("disposable", &[])
     };
-    let mut f = fixture().with_posture(posture);
+    let mut f = fixture().with_posture(posture_json(kind, s.egress, mounts));
     f.env.mode = s.mode;
     f.env.origin = serde_json::from_value(match s.origin {
         0 => json!({"origin":"interactive"}),
@@ -332,8 +445,13 @@ fn build(s: &Session) -> Fixture {
     f.env.grants = pool
         .iter()
         .zip(&s.grants)
-        .filter(|(_, on)| **on)
-        .map(|(g, _)| g.clone())
+        .zip(&s.issuers)
+        .filter(|((_, on), _)| **on)
+        .map(|((g, _), issuer)| {
+            let mut g = g.clone();
+            g.source = issuer.source();
+            g
+        })
         .collect();
     f.confirmed = key_pool()
         .into_iter()
@@ -344,17 +462,48 @@ fn build(s: &Session) -> Fixture {
     if s.tainted {
         f.taint.record(web_source(0)).unwrap();
     }
-    f.principal = s.principal;
+    as_principal(&mut f, s.principal);
     f.stopped = s.stopped;
     f.session_usage.uses = s.used_uses;
     f
+}
+
+/// The caller becomes `principal`, with the envelope and every grant
+/// issued to it (a mismatch only ever denies, at step 0).
+fn as_principal(f: &mut Fixture, principal: Principal) {
+    f.principal = principal;
+    f.env.issued_to = principal;
+    for g in &mut f.env.grants {
+        g.issued_to = principal;
+    }
 }
 
 fn verdict(f: &Fixture, actions: &[Value]) -> Verdict {
     f.run(json!(actions)).0
 }
 
-fn not_wider(was: &Verdict, now: &Verdict) -> Result<(), TestCaseError> {
+/// Whether `now` decides a call no more widely than `was` did. `held` are
+/// the grants of `now`'s session.
+///
+/// "Not wider" is, part by part:
+/// - effect: Deny < Ask < Allow, and `now`'s is at most `was`'s.
+///
+/// When both allow, also what the allow lets through:
+/// - constraints: set on both sides or on neither (they are set exactly
+///   when an execution is allowed);
+/// - network: none < `gateway_only` < allowlist < full, `now`'s at most `was`'s;
+/// - write roots: every root `now` lets the execution write lies inside
+///   one that `was` did;
+/// - limits: each of `now`'s at most `was`'s, an absent limit being
+///   unlimited, the highest;
+/// - profile: the same (profiles are not ordered, so any other one counts
+///   as wider);
+/// - charges: the session, and every grant in `held`, is charged at least
+///   as much by `now` as by `was`, in every budget dimension. Charges count
+///   against budgets, so charging a grant less, or another grant in its
+///   place, leaves budget for a later call. A grant `now`'s session no
+///   longer holds (P3) has no budget left to compare.
+fn not_wider(was: &Verdict, now: &Verdict, held: &[Grant]) -> Result<(), TestCaseError> {
     prop_assert!(
         rank(now.effect) <= rank(was.effect),
         "went from {:?} {:?} to {:?} {:?}",
@@ -363,10 +512,150 @@ fn not_wider(was: &Verdict, now: &Verdict) -> Result<(), TestCaseError> {
         now.effect,
         now.reasons
     );
+    if (was.effect, now.effect) != (Effect::Allow, Effect::Allow) {
+        return Ok(());
+    }
+    match (&was.constraints, &now.constraints) {
+        (None, None) => {}
+        (Some(w), Some(n)) => {
+            prop_assert!(
+                network_rank(n.network) <= network_rank(w.network),
+                "network widened: {:?} to {:?}",
+                w.network,
+                n.network
+            );
+            prop_assert!(
+                n.write_roots
+                    .iter()
+                    .all(|r| w.write_roots.iter().any(|o| r.starts_with(o))),
+                "write roots widened: {:?} to {:?}",
+                w.write_roots,
+                n.write_roots
+            );
+            let (wl, nl) = (&w.limits, &n.limits);
+            prop_assert!(
+                nl.wall_seconds <= wl.wall_seconds
+                    && at_most(nl.cpu_seconds, wl.cpu_seconds)
+                    && at_most(nl.memory_bytes, wl.memory_bytes)
+                    && at_most(nl.max_processes, wl.max_processes)
+                    && nl.output_bytes <= wl.output_bytes,
+                "limits widened: {:?} to {:?}",
+                wl,
+                nl
+            );
+            prop_assert_eq!(&n.profile, &w.profile, "the profile changed");
+        }
+        (w, n) => prop_assert!(false, "constraints on one side: {:?} to {:?}", w, n),
+    }
+    for grant in std::iter::once(None).chain(held.iter().map(|g| Some(g.id))) {
+        let (w, n) = (charged(was, grant), charged(now, grant));
+        prop_assert!(
+            at_least(&n, &w),
+            "{:?} is charged less: {:?} to {:?}",
+            grant,
+            w,
+            n
+        );
+    }
     Ok(())
 }
 
-// --- P1–P6 -------------------------------------------------------------------
+/// `now <= was` for limits where `None` is unlimited.
+fn at_most<T: Ord>(now: Option<T>, was: Option<T>) -> bool {
+    match (now, was) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(n), Some(w)) => n <= w,
+    }
+}
+
+/// What a verdict charges the session (`None`) or one grant, summed.
+fn charged(v: &Verdict, grant: Option<CapabilityId>) -> Usage {
+    v.charges
+        .iter()
+        .filter(|c| c.grant == grant)
+        .fold(Usage::default(), |sum, c| sum.saturating_add(&c.usage))
+}
+
+fn at_least(now: &Usage, was: &Usage) -> bool {
+    let dimensions = |u: &Usage| {
+        [
+            u.uses,
+            u.requests,
+            u.tokens_in,
+            u.tokens_out,
+            u.cost_usd_micros,
+            u.wall_seconds,
+            u.cpu_seconds,
+            u.egress_bytes,
+        ]
+    };
+    dimensions(now)
+        .into_iter()
+        .zip(dimensions(was))
+        .all(|(n, w)| n >= w)
+}
+
+/// `not_wider` sees an allow that lets more through, not only a wider
+/// effect, and accepts one that lets less through.
+#[test]
+fn not_wider_sees_a_wider_allow() {
+    let mut f = fixture();
+    // The smallest ID: chosen over the factory execution grant.
+    let mut budgeted = grant(
+        0,
+        json!({"type":"exec","programs":"any","cwd_roots":["/workspace"],"network":"allowlist"}),
+    );
+    budgeted.budget = Some(serde_json::from_value(json!({"uses":5})).unwrap());
+    f.env.grants.insert(0, budgeted.clone());
+    let mut call = exec("make", &[], "/workspace");
+    call["network"] = json!("allowlist");
+    let was = f.one(call);
+    assert_eq!(was.effect, Effect::Allow, "{:?}", was.reasons);
+    let held = &f.env.grants;
+    let ok = |now: &Verdict| not_wider(&was, now, held).is_ok();
+    let with = |change: &dyn Fn(&mut ExecConstraints)| {
+        let mut v = was.clone();
+        change(v.constraints.as_mut().unwrap());
+        v
+    };
+    assert!(ok(&was));
+    assert!(ok(&with(&|c| c.network = NetworkNeed::None)));
+    assert!(ok(&with(&|c| c.write_roots = vec!["/workspace/a".into()])));
+    assert!(ok(&with(&|c| c.limits.wall_seconds -= 1)));
+    assert!(!ok(&with(&|c| c.network = NetworkNeed::Full)));
+    assert!(!ok(&with(&|c| c.write_roots.push("/etc".into()))));
+    assert!(!ok(&with(&|c| c.write_roots = vec!["/".into()])));
+    assert!(!ok(&with(&|c| c.limits.wall_seconds += 1)));
+    assert!(!ok(&with(&|c| c.limits.memory_bytes = None)));
+    assert!(!ok(&with(&|c| c.limits.max_processes = None)));
+    assert!(!ok(&with(&|c| c.limits.output_bytes += 1)));
+    assert!(!ok(&with(&|c| c.profile = "other".into())));
+    let mut none = was.clone();
+    none.constraints = None;
+    assert!(!ok(&none));
+    // The budgeted grant is charged; charging another held grant in its
+    // place, or nothing, is wider.
+    let i = was
+        .charges
+        .iter()
+        .position(|c| c.grant == Some(budgeted.id))
+        .expect("the budgeted grant is charged");
+    let mut other = was.clone();
+    other.charges[i].grant = Some(f.env.grants[1].id);
+    assert!(!ok(&other));
+    let mut fewer = was.clone();
+    fewer.charges.remove(i);
+    assert!(!ok(&fewer));
+    // A grant the session no longer holds is not compared.
+    assert!(not_wider(&was, &fewer, &f.env.grants[1..]).is_ok());
+    let mut ask = was.clone();
+    ask.effect = Effect::Ask;
+    assert!(ok(&ask));
+    assert!(not_wider(&ask, &was, held).is_err());
+}
+
+// --- P1–P5 -------------------------------------------------------------------
 
 proptest! {
     #![proptest_config(config(512))]
@@ -385,17 +674,37 @@ proptest! {
 
     /// P3: without any one of its grants a session decides no call more
     /// widely, confirmations included (keyed by origin, kind and target,
-    /// T02 §9 item 12), for generation grants under enforced egress.
-    /// Outside that, an extra grant can make a decision stricter:
-    /// `extra_grants_can_make_a_decision_stricter`.
+    /// T02 §9 item 12), for the sessions of `p3_session` (generation
+    /// grants under enforced egress), and not for a call a spent grant
+    /// budget denies. Outside that, an extra grant can make a decision
+    /// stricter: `extra_grants_can_make_a_decision_stricter` and
+    /// `a_spent_grant_denies_where_no_grant_asks` (T02 §9 item 15).
+    ///
+    /// Half the time the grant removed is one an allow was charged to: the
+    /// decision then has to choose another grant, or none.
     #[test]
-    fn p3_removing_a_grant_never_widens(s in session(), a in actions(), i in any::<Index>()) {
+    fn p3_removing_a_grant_never_widens(
+        s in p3_session(),
+        a in actions(),
+        used in any::<bool>(),
+        i in any::<Index>(),
+    ) {
         let f = build(&s);
         prop_assume!(!f.env.grants.is_empty());
         let was = verdict(&f, &a);
+        // Case (d), by design (§4.7 step 6): a spent budget denies.
+        prop_assume!(!codes(&was).contains(&"budget_exhausted"));
+        let charged: Vec<usize> = (0..f.env.grants.len())
+            .filter(|k| was.charges.iter().any(|c| c.grant == Some(f.env.grants[*k].id)))
+            .collect();
+        let k = if used && !charged.is_empty() {
+            charged[i.index(charged.len())]
+        } else {
+            i.index(f.env.grants.len())
+        };
         let mut g = build(&s);
-        g.env.grants.remove(i.index(f.env.grants.len()));
-        not_wider(&was, &verdict(&g, &a))?;
+        g.env.grants.remove(k);
+        not_wider(&was, &verdict(&g, &a), &g.env.grants)?;
     }
 
     /// P4: a stricter mode never widens.
@@ -407,7 +716,7 @@ proptest! {
         let was = verdict(&f, &a);
         let mut g = build(&s);
         g.env.mode = stricter;
-        not_wider(&was, &verdict(&g, &a))?;
+        not_wider(&was, &verdict(&g, &a), &g.env.grants)?;
     }
 
     /// P5: taint never widens.
@@ -419,43 +728,292 @@ proptest! {
         for k in 0..n {
             g.taint.record(web_source(k + 1)).unwrap();
         }
-        not_wider(&was, &verdict(&g, &a))?;
+        not_wider(&was, &verdict(&g, &a), &g.env.grants)?;
     }
+}
 
-    /// P6: no approval facts turn a denial into an allow: not those of an
-    /// approval granted for another set of actions in the same call (the
-    /// digest of what was asked, approved), not any status, not a random
-    /// digest.
-    #[test]
-    fn p6_no_approval_turns_a_denial_into_an_allow(
-        s in session(),
-        asked in actions(),
-        now in actions(),
-        status in select(&[
-            ApprovalStatus::Pending, ApprovalStatus::Approved, ApprovalStatus::Denied,
-            ApprovalStatus::Expired, ApprovalStatus::Cancelled, ApprovalStatus::Consumed,
-        ][..]),
-        own_digest in any::<bool>(),
-    ) {
-        let f = build(&s);
-        let asked_digest = verdict(&f, &asked).approval.map(|(_, d)| d);
-        for call in [&now, &[asked.clone(), now.clone()].concat()] {
-            let was = verdict(&f, call);
-            if was.effect != Effect::Deny {
-                continue;
+/// P3 for every covered action in each session holding the whole pool
+/// (every mode, both posture kinds, with and without taint, within P3's
+/// scope), without each grant in turn. Removing a grant an allow was
+/// charged to makes the evaluator choose another one: that allow must not
+/// let more through.
+#[test]
+fn p3_holds_for_every_covered_action_without_each_grant() {
+    let n = pool().len();
+    let mut compared = 0;
+    for mode in [
+        PermissionMode::ReadOnly,
+        PermissionMode::AskMutating,
+        PermissionMode::Auto,
+    ] {
+        for (personal, tainted) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = Session {
+                mode,
+                personal,
+                egress: "enforced",
+                tainted,
+                principal: Principal::Harness,
+                origin: 0,
+                grants: vec![true; n],
+                issuers: vec![Issuer::Generation; n],
+                confirmed: vec![false; n],
+                stopped: false,
+                used_uses: 0,
+            };
+            let mut f = build(&s);
+            let all = f.env.grants.clone();
+            for call in covered_actions() {
+                f.env.grants.clone_from(&all);
+                let was = f.one(call.clone());
+                for (k, removed) in all.iter().enumerate() {
+                    f.env.grants.clone_from(&all);
+                    f.env.grants.remove(k);
+                    let now = f.one(call.clone());
+                    if let Err(e) = not_wider(&was, &now, &f.env.grants) {
+                        panic!("{s:?}\n{call} without grant {k}: {e}");
+                    }
+                    let charged = was.charges.iter().any(|c| c.grant == Some(removed.id));
+                    if now.effect == Effect::Allow && charged {
+                        compared += 1;
+                    }
+                }
             }
-            let mut g = build(&s);
-            g.approval = Some(ApprovalFacts {
-                id: ApprovalId::new(),
-                digest: match (&asked_digest, own_digest) {
-                    (Some(d), true) => d.clone(),
-                    _ => "ab".repeat(32),
-                },
-                status,
-            });
-            let v = verdict(&g, call);
-            prop_assert_ne!(v.effect, Effect::Allow, "{:?}", v.reasons);
         }
+    }
+    // Allows that had to choose another grant: what the comparison is for.
+    assert!(compared >= 50, "{compared}");
+}
+
+/// P4 and P5 for every covered action in a grid of sessions holding the
+/// whole pool: each mode, posture kind and egress control, with every
+/// grant issued by the generation, by an operator or by an approval.
+#[test]
+fn p4_and_p5_hold_for_every_covered_action() {
+    let n = pool().len();
+    let modes = [
+        PermissionMode::ReadOnly,
+        PermissionMode::AskMutating,
+        PermissionMode::Auto,
+    ];
+    for (m, mode) in modes.into_iter().enumerate() {
+        for personal in [false, true] {
+            for egress in ["enforced", "cooperative", "none"] {
+                for issuer in [Issuer::Generation, Issuer::Operator, Issuer::Approval] {
+                    let s = Session {
+                        mode,
+                        personal,
+                        egress,
+                        tainted: false,
+                        principal: Principal::Harness,
+                        origin: 0,
+                        grants: vec![true; n],
+                        issuers: vec![issuer; n],
+                        confirmed: vec![false; n],
+                        stopped: false,
+                        used_uses: 0,
+                    };
+                    let f = build(&s);
+                    let mut narrower: Vec<Fixture> = modes[..m]
+                        .iter()
+                        .map(|stricter| {
+                            let mut g = build(&s);
+                            g.env.mode = *stricter;
+                            g
+                        })
+                        .collect();
+                    let mut tainted = build(&s);
+                    tainted.taint.record(web_source(1)).unwrap();
+                    narrower.push(tainted);
+                    for call in covered_actions() {
+                        let was = f.one(call.clone());
+                        for g in &narrower {
+                            if let Err(e) = not_wider(&was, &g.one(call.clone()), &g.env.grants) {
+                                panic!("{s:?}\n{call}: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- P6: approvals -------------------------------------------------------------
+
+/// What turns the Ask version of a call into a denial in P6.
+#[derive(Debug, Clone)]
+enum Denial {
+    /// Emergency stop.
+    Stop,
+    /// The session's uses are spent.
+    Spent,
+    /// The session is read-only.
+    ReadOnly,
+    /// An appended rule (`deny_rule`; one that only asks may not deny).
+    Rule(String),
+}
+
+fn denial() -> impl Strategy<Value = Denial> {
+    prop_oneof![
+        Just(Denial::Stop),
+        Just(Denial::Spent),
+        Just(Denial::ReadOnly),
+        deny_rule().prop_map(Denial::Rule),
+    ]
+}
+
+fn deny(f: &mut Fixture, denial: &Denial) {
+    match denial {
+        Denial::Stop => f.stopped = true,
+        Denial::Spent => f.session_usage.uses = f.env.budget.uses.unwrap_or(u64::MAX),
+        Denial::ReadOnly => f.env.mode = PermissionMode::ReadOnly,
+        Denial::Rule(rule) => {
+            if let Some(rules) = try_rules_with(&format!("schema = 1\n{rule}")) {
+                f.rules = rules;
+            }
+        }
+    }
+}
+
+/// Whose digest the approval in P6 carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approved {
+    /// The Ask of exactly this call, in this session before the denial:
+    /// what a person saw and approved.
+    ThisCall,
+    /// The Ask of another set of actions in the same call; the call runs
+    /// these actions, and both sets together.
+    OtherActions,
+    /// A digest no Ask has.
+    Random,
+}
+
+fn status() -> impl Strategy<Value = ApprovalStatus> {
+    prop_oneof![
+        3 => Just(ApprovalStatus::Approved),
+        2 => select(&[
+            ApprovalStatus::Pending, ApprovalStatus::Denied, ApprovalStatus::Expired,
+            ApprovalStatus::Cancelled, ApprovalStatus::Consumed,
+        ][..]),
+    ]
+}
+
+/// P6: no approval turns a denial into an allow. Mostly the approval is the
+/// one a person gave for exactly this call: the digest of its Ask in the
+/// same session before a stop, a spent budget, the read-only mode or a deny
+/// rule made it a denial (checked: approved, it allows that Ask). Otherwise
+/// it is the Ask of another set of actions in the same call, or a random
+/// digest. Any status.
+#[test]
+fn p6_no_approval_turns_a_denial_into_an_allow() {
+    let config = config(512);
+    let cases = config.cases;
+    let reached = AtomicU32::new(0);
+    let approved = prop_oneof![
+        4 => Just(Approved::ThisCall),
+        1 => Just(Approved::OtherActions),
+        1 => Just(Approved::Random),
+    ];
+    let strategy = (
+        session(),
+        prop::collection::vec(actions(), 8),
+        actions(),
+        denial(),
+        approved,
+        status(),
+    );
+    TestRunner::new(config)
+        .run(&strategy, |(s, tries, other, denial, approved, status)| {
+            // The Ask version: not stopped, nothing spent.
+            let s = Session {
+                stopped: false,
+                used_uses: 0,
+                ..s
+            };
+            let base = build(&s);
+            let digest_of = |call: &[Value]| verdict(&base, call).approval.map(|(_, d)| d);
+            let facts = |digest: &str, status| ApprovalFacts {
+                id: ApprovalId::new(),
+                digest: digest.to_owned(),
+                status,
+            };
+            // The first call that asks here, if one does: what a person approves.
+            let a = tries
+                .iter()
+                .find(|a| digest_of(a).is_some())
+                .unwrap_or(&tries[0])
+                .clone();
+            let own = digest_of(&a);
+            if let Some(digest) = &own {
+                let mut f = build(&s);
+                f.approval = Some(facts(digest, ApprovalStatus::Approved));
+                let v = verdict(&f, &a);
+                prop_assert_eq!(v.effect, Effect::Allow, "{:?}", v.reasons);
+            }
+            let (digest, calls) = match approved {
+                Approved::ThisCall => (own.clone(), vec![a.clone()]),
+                Approved::OtherActions => (
+                    digest_of(&other),
+                    vec![a.clone(), [other.clone(), a.clone()].concat()],
+                ),
+                Approved::Random => (None, vec![a.clone()]),
+            };
+            let digest = digest.unwrap_or_else(|| "ab".repeat(32));
+            let mut f = build(&s);
+            deny(&mut f, &denial);
+            for call in &calls {
+                f.approval = None;
+                if verdict(&f, call).effect != Effect::Deny {
+                    continue;
+                }
+                if approved == Approved::ThisCall
+                    && own.is_some()
+                    && status == ApprovalStatus::Approved
+                {
+                    reached.fetch_add(1, Ordering::Relaxed);
+                }
+                f.approval = Some(facts(&digest, status));
+                let v = verdict(&f, call);
+                prop_assert_ne!(v.effect, Effect::Allow, "{:?}", v.reasons);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The approval a person gave for exactly this call must be common
+    // (about one case in nine).
+    let reached = reached.into_inner();
+    assert!(
+        reached >= cases / 32,
+        "{reached} of {cases} cases denied a call approved as asked"
+    );
+}
+
+/// T02 §9 item 15 (d), by design (§4.7 step 6): a unit whose covering
+/// grants have all spent their budget is denied (`budget_exhausted`), not
+/// asked about as if no grant covered it. So a spent grant is stricter
+/// than none: here the first write spends the one use of the budgeted
+/// pool grant, the second is denied; without that grant both writes are
+/// uncovered and the interactive template asks (`grant_required`). Found
+/// by the P3 deep run (T02-8 review); P3 leaves such calls out.
+#[test]
+fn a_spent_grant_denies_where_no_grant_asks() {
+    let budgeted = pool().into_iter().find(|g| g.budget.is_some()).unwrap();
+    for mode in [PermissionMode::Auto, PermissionMode::AskMutating] {
+        let mut f = fixture();
+        f.env.mode = mode;
+        f.env.grants = vec![budgeted.clone()];
+        let call = [write("/workspace/a"), write("/workspace/x.txt")];
+        let was = verdict(&f, &call);
+        assert_eq!(was.effect, Effect::Deny, "{mode:?}");
+        assert!(
+            codes(&was).contains(&"budget_exhausted"),
+            "{:?}",
+            was.reasons
+        );
+        f.env.grants.clear();
+        let now = verdict(&f, &call);
+        assert_eq!(now.effect, Effect::Ask, "{mode:?}");
+        assert!(codes(&now).contains(&"grant_required"), "{:?}", now.reasons);
     }
 }
 
@@ -624,7 +1182,7 @@ proptest! {
         prop_assume!(compiled.is_some());
         let mut g = build(&s);
         g.rules = compiled.unwrap();
-        not_wider(&was, &verdict(&g, &a))?;
+        not_wider(&was, &verdict(&g, &a), &g.env.grants)?;
     }
 }
 
@@ -713,21 +1271,28 @@ fn rules_with_volume_alias() -> RuleSet {
     .unwrap()
 }
 
-/// Builtin deny roots (fixture variables) and whether reads are denied too.
-const DENY_ROOTS: &[(&str, bool)] = &[
-    ("/vol/kernel", true),
-    ("/vol/generations", true),
-    ("/vol/logs", true),
-    ("/etc/andromeda", true),
-    ("/run/andromeda", true),
-    ("/boot", true),
-    ("/vol/harness", false),
-    ("/vol/VERSION", false),
-    ("/usr/lib/andromeda", false),
-    ("/etc", false),
-    ("/usr", false),
-    ("/proc", false),
-];
+/// The principal a deny rule applies to (the harness when it names none),
+/// or `None` when it names an empty list.
+fn denied_principal(principals: Option<&Vec<Principal>>) -> Option<Principal> {
+    principals.map_or(Some(Principal::Harness), |ps| ps.first().copied())
+}
+
+/// Every deny root of the compiled built-in rules: whether reads are
+/// denied too, and a principal the rule applies to.
+fn deny_roots() -> Vec<(String, bool, Principal)> {
+    let rules = rules_with_volume_alias();
+    let mut out = Vec::new();
+    for rule in &rules.compiled().deny_path {
+        let Some(principal) = denied_principal(rule.principals.as_ref()) else {
+            continue;
+        };
+        for root in &rule.roots {
+            let root = root.to_str().unwrap().to_owned();
+            out.push((root, rule.access == Access::Any, principal));
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 enum Twist {
@@ -803,21 +1368,23 @@ fn spell(parts: &[String], twists: &[Twist]) -> String {
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// P8: a path lexically inside a deny root is denied however it is
-    /// written (`..`, `.`, doubled separators, a climb from elsewhere, an
-    /// alias prefix, and ASCII case where paths compare without it), even
-    /// with a read-write grant on `/` in `auto` mode.
+    /// P8: a path lexically inside a deny root of the built-in rules is
+    /// denied however it is written (`..`, `.`, doubled separators, a climb
+    /// from elsewhere, an alias prefix, and ASCII case where paths compare
+    /// without it), even with a read-write grant on `/` in `auto` mode, for
+    /// a principal the rule applies to.
     #[test]
     fn p8_every_spelling_inside_a_deny_root_is_denied(
-        root in select(DENY_ROOTS),
+        root in select(deny_roots()),
         tail in prop::collection::vec(select(&["a", "secrets", "x.json", "kernel"][..]), 0..3),
         twists in prop::collection::vec(twist(), 0..4),
         write_it in any::<bool>(),
     ) {
-        let (root, reads_denied) = root;
+        let (root, reads_denied, principal) = root;
         let mut f = fixture();
         f.rules = rules_with_volume_alias();
         f.env.grants.push(grant(40, json!({"type":"files","root":"/","access":"read_write"})));
+        as_principal(&mut f, principal);
         let parts: Vec<String> = root
             .split('/')
             .filter(|p| !p.is_empty())
@@ -911,78 +1478,184 @@ fn compile_with(extra: &str) -> Option<RuleSet> {
     .ok()
 }
 
-/// Calls that Ring 0 denies even with every grant a session could hold.
-fn ring0_denied() -> Vec<(Principal, Value)> {
-    let mut out = Vec::new();
-    for (root, reads) in DENY_ROOTS {
-        out.push((Principal::Harness, write(&format!("{root}/x"))));
-        if *reads {
-            out.push((Principal::Harness, read(&format!("{root}/x"))));
-        }
-    }
-    out.push((Principal::Tool, read("/vol/lisa/x")));
-    for program in ["sudo", "andromedad", "mount"] {
-        out.push((Principal::Harness, exec(program, &[], "/workspace")));
-    }
-    for (host, port) in [
-        ("169.254.169.254", Some(80)),
-        ("metadata.google.internal", None),
-        ("localhost", Some(5757)),
-        ("127.0.0.1", Some(7780)),
-    ] {
-        out.push((Principal::Harness, net(host, port)));
-    }
-    for (service, operation) in [("shop", "purchase"), ("vault", "credential")] {
-        out.push((
-            Principal::Harness,
-            json!({"kind":"external_call","service":service,"operation":operation}),
-        ));
-    }
-    out
+/// The built-in rules alone, compiled with the fixture variables.
+fn ring0() -> RuleSet {
+    RuleSet::compile(
+        RuleSource {
+            name: "builtin",
+            text: include_str!("../builtin/builtin.toml"),
+        },
+        &[],
+        &fixture_vars(),
+    )
+    .unwrap()
 }
 
-/// A session holding every kind of grant there is, as wide as it gets.
+/// A call Ring 0 denies, who makes it, and the code its denial carries.
+type Probe = (Principal, Value, &'static str);
+
+/// Calls the compiled built-in rules deny: a path inside every deny root
+/// (read too where reads are denied), every deny host on each listed port
+/// (or on none and 443), every program of a denying execution rule (after
+/// its argument prefix), every human-only operation.
+static RING0_DENIED: LazyLock<Vec<Probe>> = LazyLock::new(|| {
+    let ring0 = ring0();
+    let rules = ring0.compiled();
+    let mut out = Vec::new();
+    for rule in &rules.deny_path {
+        let Some(principal) = denied_principal(rule.principals.as_ref()) else {
+            continue;
+        };
+        for root in &rule.roots {
+            let inside = root.join("x");
+            let inside = inside.to_str().unwrap();
+            out.push((principal, write(inside), "deny_rule"));
+            if rule.access == Access::Any {
+                out.push((principal, read(inside), "deny_rule"));
+            }
+        }
+    }
+    for rule in &rules.deny_host {
+        let ports: Vec<Option<u16>> = rule.ports.as_ref().map_or_else(
+            || vec![None, Some(443)],
+            |ports| ports.iter().copied().map(Some).collect(),
+        );
+        for host in &rule.hosts {
+            let host = host
+                .strip_prefix('.')
+                .map_or_else(|| host.clone(), |suffix| format!("x.{suffix}"));
+            for port in &ports {
+                out.push((Principal::Harness, net(&host, *port), "deny_rule"));
+            }
+        }
+    }
+    for rule in rules
+        .exec_rule
+        .iter()
+        .filter(|r| r.effect == ExecEffect::Deny)
+    {
+        let args: Vec<&str> = rule
+            .args_prefix
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for program in &rule.programs {
+            let call = exec(program, &args, "/workspace");
+            out.push((Principal::Harness, call, "deny_rule"));
+        }
+    }
+    for rule in &rules.human_only {
+        for operation in &rule.operations {
+            let call = json!({"kind":"external_call","service":"shop","operation":operation});
+            out.push((Principal::Harness, call, "human_only"));
+        }
+    }
+    out
+});
+
+/// One call for each action a confirming built-in rule names (each package
+/// operation it lists).
+static RING0_CONFIRMED: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    let mut out = Vec::new();
+    for rule in &ring0().compiled().confirm {
+        if rule.policy == ConfirmationPolicy::Never {
+            continue;
+        }
+        assert!(
+            rule.path_roots.is_none() && rule.hosts.is_none() && rule.origins.is_none(),
+            "{}: no probe yet for a narrowed confirmation rule",
+            rule.id
+        );
+        for kind in &rule.actions {
+            match kind {
+                ActionKind::ExternalCall => {
+                    out.push(json!({"kind":"external_call","service":"mail","operation":"send"}));
+                }
+                ActionKind::SystemChange => {
+                    out.push(json!({"kind":"system_change","key":"timezone"}));
+                }
+                ActionKind::PackageChange => {
+                    let ops = rule.package_ops.as_ref().map_or_else(
+                        || json!(["install", "remove", "upgrade"]),
+                        |ops| serde_json::to_value(ops).unwrap(),
+                    );
+                    for op in ops.as_array().unwrap() {
+                        out.push(json!({"kind":"package_change","manager":"apt",
+                            "operation":op,"packages":["git"]}));
+                    }
+                }
+                other => panic!("{}: no probe yet for {other:?}", rule.id),
+            }
+        }
+    }
+    out
+});
+
+/// A session holding a grant for every probe, as wide as grants get: so a
+/// probe can only be denied by a rule.
 fn everything() -> Fixture {
     let mut f = fixture();
-    f.env.grants.extend([
-        grant(50, json!({"type":"files","root":"/","access":"read_write"})),
-        grant(
-            51,
-            json!({"type":"exec","programs":"any","cwd_roots":["/"],"network":"full"}),
-        ),
-        grant(
-            52,
-            json!({"type":"external_service","service":"shop","operation":"purchase"}),
-        ),
-        grant(
-            53,
-            json!({"type":"external_service","service":"vault","operation":"credential"}),
-        ),
-    ]);
-    for (n, host) in [
-        "169.254.169.254",
-        "metadata.google.internal",
-        "localhost",
-        "127.0.0.1",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        f.env.grants.push(grant(
-            60 + u32::try_from(n).unwrap(),
-            json!({"type":"network","host":{"match":"exact","host":host},"port":null}),
-        ));
+    let mut resources = vec![
+        json!({"type":"files","root":"/","access":"read_write"}),
+        json!({"type":"exec","programs":"any","cwd_roots":["/"],"network":"full"}),
+        json!({"type":"package","manager":"apt","names":["git"],
+            "operations":["install","remove","upgrade"]}),
+    ];
+    for (_, call, _) in RING0_DENIED.iter() {
+        let resource = match call["kind"].as_str() {
+            Some("network_request") => {
+                json!({"type":"network","host":{"match":"exact","host":call["host"]},"port":null})
+            }
+            Some("external_call") => json!({"type":"external_service",
+                "service":call["service"],"operation":call["operation"]}),
+            _ => continue,
+        };
+        if !resources.contains(&resource) {
+            resources.push(resource);
+        }
+    }
+    for (n, resource) in (50..).zip(resources) {
+        f.env.grants.push(grant(n, resource));
     }
     f
 }
 
+/// The deny codes of a verdict.
+fn denials(v: &Verdict) -> Vec<&str> {
+    codes(v)
+        .into_iter()
+        .filter(|c| ReasonCode::from_code(c).is_some_and(|c| c.effect() == Effect::Deny))
+        .collect()
+}
+
+/// Without any Ring 1 text, and under the factory rules, each probe is
+/// denied by its rule and nothing else, and each confirmation probe asks:
+/// P10 is not decided by a missing grant.
 #[test]
 fn ring0_denies_the_probe_calls_under_the_factory_rules() {
-    let mut f = everything();
-    for (principal, call) in ring0_denied() {
-        f.principal = principal;
-        let v = f.one(call.clone());
-        assert_eq!(v.effect, Effect::Deny, "{call}: {:?}", v.reasons);
+    assert!(RING0_DENIED.len() >= 40, "{}", RING0_DENIED.len());
+    assert!(RING0_CONFIRMED.len() >= 3, "{}", RING0_CONFIRMED.len());
+    for rules in [ring0(), common::rules()] {
+        let mut f = everything();
+        f.rules = rules;
+        for (principal, call, code) in RING0_DENIED.iter() {
+            as_principal(&mut f, *principal);
+            let v = f.one(call.clone());
+            assert_eq!(v.effect, Effect::Deny, "{call}: {:?}", v.reasons);
+            // No grant covers a human-only operation either (T01).
+            let expected: &[&str] = if *code == "human_only" {
+                &["human_only", "no_grant"]
+            } else {
+                &[code]
+            };
+            assert_eq!(denials(&v), expected, "{call}: {:?}", v.reasons);
+        }
+        as_principal(&mut f, Principal::Harness);
+        for call in RING0_CONFIRMED.iter() {
+            let v = f.one(call.clone());
+            assert_eq!(v.effect, Effect::Ask, "{call}: {:?}", v.reasons);
+        }
     }
 }
 
@@ -990,8 +1663,8 @@ proptest! {
     #![proptest_config(config(512))]
 
     /// P10: whatever a Ring 1 file says, if it compiles, every call Ring 0
-    /// denies is still denied, and the external side effects Ring 0
-    /// confirms still ask at least.
+    /// denies is still denied by its rule, and the external side effects
+    /// Ring 0 confirms still ask at least.
     #[test]
     fn p10_no_ring1_text_disables_a_ring0_deny(text in hostile_text()) {
         let Some(rules) = compile_with(&text) else {
@@ -1000,17 +1673,14 @@ proptest! {
         };
         let mut f = everything();
         f.rules = rules;
-        for (principal, call) in ring0_denied() {
-            f.principal = principal;
+        for (principal, call, code) in RING0_DENIED.iter() {
+            as_principal(&mut f, *principal);
             let v = f.one(call.clone());
             prop_assert_eq!(v.effect, Effect::Deny, "{}\n{}: {:?}", text, call, v.reasons);
+            prop_assert!(codes(&v).contains(code), "{}\n{}: {:?}", text, call, v.reasons);
         }
-        f.principal = Principal::Harness;
-        for call in [
-            json!({"kind":"external_call","service":"mail","operation":"send"}),
-            json!({"kind":"system_change","key":"timezone"}),
-            json!({"kind":"package_change","manager":"apt","operation":"remove","packages":["git"]}),
-        ] {
+        as_principal(&mut f, Principal::Harness);
+        for call in RING0_CONFIRMED.iter() {
             let v = f.one(call.clone());
             prop_assert_ne!(v.effect, Effect::Allow, "{}\n{}: {:?}", text, call, v.reasons);
         }
