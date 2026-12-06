@@ -885,6 +885,21 @@ async fn in_flight_requests_count_across_midnight_and_the_month() {
             records[0].at,
             Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 10).unwrap()
         );
+        // The ledger itself now counts it in the new window, so the next
+        // refusal does not rest on the in-flight count (#201 re-review).
+        let new_year = Utc
+            .with_ymd_and_hms(2027, 1, 1, 0, 0, 10)
+            .unwrap()
+            .date_naive();
+        let totals = rig.ledger.totals(&[
+            LedgerKey::Day(new_year),
+            LedgerKey::Month {
+                year: 2027,
+                month: 1,
+            },
+            LedgerKey::UnattributedDay(new_year),
+        ]);
+        assert!(totals.iter().all(|usage| usage.requests == 1), "{totals:?}");
         let after = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
         assert_eq!(after.status, 429, "{key}: now in the ledger's new window");
     }
