@@ -24,9 +24,10 @@ pub use propose::{ChangeError, Operation, Proposal, Submitter, effective_operati
 pub use table::{Category, PathClass, PathError, classify_path};
 pub use validate::{
     AfterOrder, ChannelHosts, ChannelUrls, Finding, ImagePackageManagers, MAX_PACKAGES,
-    MAX_SCHEDULES, MAX_SERVICES, MAX_TOOLS, ModelFacts, ModelRegistry, ModelsText, PackageManagers,
-    PolicyRules, SecretValues, ServiceManifests, Severity, TextFile, ToolProfiles, Validation,
-    Validators, generation_hosts, harness_direction, host_text, url_host, validate,
+    MAX_SCHEDULES, MAX_SERVICES, MAX_TOOLS, ModelFacts, ModelRegistry, ModelsText,
+    PackageAvailability, PackageManagers, PolicyRules, SecretValues, ServiceManifests, Severity,
+    TextFile, ToolProfiles, Validation, Validators, generation_hosts, harness_direction, host_text,
+    url_host, validate,
 };
 pub use wire::{
     ChangeRequest, MAX_FILE_BYTES, MAX_OPERATIONS, MAX_PATH_BYTES, MAX_RATIONALE_CHARS,

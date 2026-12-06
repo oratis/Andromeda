@@ -19,11 +19,12 @@ mod manifests;
 mod secret;
 mod tree;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use andromeda_core::action::MAX_ARGV_BYTES;
 use andromeda_core::{
-    ChangeClassification, ChangeDirection, GenerationId, HostPattern, PackageManager, SecretName,
+    ChangeClassification, ChangeDirection, GenerationId, HostPattern, PackageManager, Ring,
+    SecretName,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -164,12 +165,25 @@ pub trait PolicyRules {
     }
 }
 
-/// Which package managers this deployment can run (T08-10 through the
-/// executor): `None` when `manager` is available, else why not. V11 refuses
-/// a change that installs or removes a package nobody can apply, so no one
-/// is asked to approve a change that cannot be applied.
+/// When a package manager's part of a change is applied here (T06 §4.4.3;
+/// T08 §4.7 V11, coordinator, 2026-12-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageAvailability {
+    /// With the change.
+    Now,
+    /// Accepted, applied at the next start: apt while the root package
+    /// channel is off or unavailable (`andromeda-init` in a container, the
+    /// one-shot unit on a VM, installs `[[apt]]` then). The approval must
+    /// say so; V11 adds a `package_next_start` warning.
+    NextStart(String),
+    /// Refused (`manager_unavailable`): the running image has no such
+    /// manager, or there is no channel for it at all.
+    Unavailable(String),
+}
+
+/// Which package managers this deployment can run, and when (V11).
 pub trait PackageManagers {
-    fn unavailable(&self, manager: PackageManager) -> Option<String>;
+    fn availability(&self, manager: PackageManager) -> PackageAvailability;
 }
 
 /// `apt`, `npm`, … as `packages.toml` spells them.
@@ -180,36 +194,89 @@ fn manager_name(manager: PackageManager) -> String {
         .unwrap_or_default()
 }
 
-/// The v0.2 Linux images: npm is there; apt only while the root package
-/// channel is on (T06 §4.4.3, `allow_root_package_manager`); pip and cargo
-/// are not in the image (decided 2026-12-06); `pkg` and `other` have no
-/// channel at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A Linux image. apt runs now when T06's `privileged_executor()` holds
+/// (the root channel available, and mode `on`, or `auto` in a disposable
+/// posture), otherwise at the next start. npm, pip and cargo run on the
+/// `package-install` profile (T06 §4.2) when their program is in the
+/// running image: the v0.2 `cli` image ships npm only, so pip and cargo
+/// need their package (`python3-pip`, `cargo`) added through apt first.
+/// `pkg` and `other` have no channel here.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePackageManagers {
-    /// The helper reports the root package channel available.
+    /// T06's `privileged_executor()`, not the helper's `available` alone.
     pub apt_channel: bool,
+    /// The managers whose program the running image has
+    /// ([`ImagePackageManagers::probe`]).
+    pub programs: Vec<PackageManager>,
+}
+
+impl ImagePackageManagers {
+    /// The programs `npm`, `pip3` (or `pip`) and `cargo` found in `dirs`
+    /// (the `package-install` profile's `PATH`).
+    #[must_use]
+    pub fn probe(apt_channel: bool, dirs: &[&std::path::Path]) -> Self {
+        let has = |names: &[&str]| {
+            dirs.iter()
+                .any(|d| names.iter().any(|n| d.join(n).is_file()))
+        };
+        let programs = [
+            (PackageManager::Npm, &["npm"][..]),
+            (PackageManager::Pip, &["pip3", "pip"][..]),
+            (PackageManager::Cargo, &["cargo"][..]),
+        ]
+        .into_iter()
+        .filter(|(_, names)| has(names))
+        .map(|(m, _)| m)
+        .collect();
+        Self {
+            apt_channel,
+            programs,
+        }
+    }
 }
 
 impl PackageManagers for ImagePackageManagers {
-    fn unavailable(&self, manager: PackageManager) -> Option<String> {
+    fn availability(&self, manager: PackageManager) -> PackageAvailability {
         match manager {
-            PackageManager::Npm => None,
-            PackageManager::Apt if self.apt_channel => None,
-            PackageManager::Apt => Some(
-                "the root package channel is off (allow_root_package_manager), so apt \
-                 packages can be neither installed nor removed"
+            PackageManager::Apt if self.apt_channel => PackageAvailability::Now,
+            PackageManager::Apt => PackageAvailability::NextStart(
+                "the root package channel is off or unavailable here, so apt packages are \
+                 installed or removed at the next start"
                     .into(),
             ),
-            PackageManager::Pip => {
-                Some("the image has no pip (python3-pip is not installed)".into())
+            PackageManager::Npm | PackageManager::Pip | PackageManager::Cargo
+                if self.programs.contains(&manager) =>
+            {
+                PackageAvailability::Now
             }
-            PackageManager::Cargo => Some("the image has no cargo".into()),
-            PackageManager::Pkg | PackageManager::Other => Some(format!(
-                "there is no package channel for {}",
-                manager_name(manager)
-            )),
+            PackageManager::Npm | PackageManager::Pip | PackageManager::Cargo => {
+                PackageAvailability::Unavailable(format!(
+                    "the running image has no {0} (add its package through apt first)",
+                    manager_name(manager)
+                ))
+            }
+            PackageManager::Pkg | PackageManager::Other => PackageAvailability::Unavailable(
+                format!("there is no package channel for {}", manager_name(manager)),
+            ),
         }
     }
+}
+
+/// Most apt names one run takes (T06's `MAX_APT_PACKAGES`).
+const MAX_APT_NAMES: usize = 256;
+
+/// Debian policy for package names (§5.6.1), as T06's
+/// `debian_package_name`: at least two characters of `[a-z0-9+.-]`,
+/// starting with a letter or digit.
+fn debian_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(b))
 }
 
 /// T06's profile table: whether a harness tool may name a sandbox profile
@@ -292,6 +359,7 @@ pub fn validate(
         removed,
         v: validators,
         warnings: Vec::new(),
+        panels: std::cell::RefCell::default(),
     };
     let outcome = check.run();
     let mut findings = check.warnings;
@@ -475,6 +543,9 @@ struct Check<'p, 't, 'v> {
     removed: Vec<(Domain, String)>,
     v: &'v Validators<'v>,
     warnings: Vec<Finding>,
+    /// Whether each `ui/panels/<panel>/panel.toml` of the new tree makes
+    /// the panel code (V8), parsed once per panel.
+    panels: std::cell::RefCell<BTreeMap<String, bool>>,
 }
 
 impl Check<'_, '_, '_> {
@@ -488,6 +559,19 @@ impl Check<'_, '_, '_> {
         classification.adds_secret_refs = self.v10()?;
         classification.packages = self.v11()?;
         classification.direction = self.v12()?;
+        // A Ring 1 change that also brings executable content, egress,
+        // secret references or packages is never shown as tightening or
+        // neutral: a policy that lets a tightening through unasked would
+        // let its Ring 2 part through too (#248 review, coordinator,
+        // 2026-12-06; T02 row 6 is fixed on its side as well).
+        if classification.ring == Ring::Ring1
+            && (classification.executable
+                || !classification.adds_egress.is_empty()
+                || !classification.adds_secret_refs.is_empty()
+                || !classification.packages.is_empty())
+        {
+            classification.direction = ChangeDirection::Loosen;
+        }
         classification
             .validate()
             .map_err(|e| Stop::Internal(ChangeError::Invalid(e.to_string())))?;
@@ -862,11 +946,18 @@ impl Check<'_, '_, '_> {
         }
         let segments: Vec<&str> = path.split('/').collect();
         if let ["ui", "panels", panel, _, ..] = segments.as_slice() {
+            if let Some(known) = self.panels.borrow().get(*panel) {
+                return Ok(*known);
+            }
             let manifest = format!("ui/panels/{panel}/panel.toml");
-            return Ok(match self.new.read(domain, &manifest)? {
+            let is_code = match self.new.read(domain, &manifest)? {
                 Some(panel) => code(&panel),
                 None => true,
-            });
+            };
+            self.panels
+                .borrow_mut()
+                .insert((*panel).to_owned(), is_code);
+            return Ok(is_code);
         }
         Ok(true)
     }
@@ -918,9 +1009,13 @@ impl Check<'_, '_, '_> {
     }
 
     /// V11: the packages `packages.toml`'s difference installs or removes,
-    /// installs first, each name once. A package whose manager cannot run
-    /// here is refused (`package_unavailable`).
-    fn v11(&self) -> Result<Vec<String>, Stop> {
+    /// installs first, each name once. Refused: a manager the image does
+    /// not have (`manager_unavailable`), and what the apt channel could
+    /// not run after approval (`manifest_invalid`: a version pin, a name
+    /// Debian refuses, more than 256 names to install or to remove). apt
+    /// while the root channel cannot run here is accepted and applied at
+    /// the next start (a `package_next_start` warning).
+    fn v11(&mut self) -> Result<Vec<String>, Stop> {
         if !self.touched(Domain::Andromeda, |p| p == "packages.toml") {
             return Ok(Vec::new());
         }
@@ -932,15 +1027,65 @@ impl Check<'_, '_, '_> {
                 .unwrap_or_default())
         };
         let diff = PackagesToml::diff(&parse(self.old)?, &parse(self.new)?);
-        for (manager, entry) in diff.install.iter().chain(&diff.remove) {
-            if let Some(why) = self.v.package_managers.unavailable(*manager) {
-                return Err(error(
-                    "package_unavailable",
-                    Domain::Andromeda,
-                    "packages.toml",
-                    format!("{}: {}: {why}", manager_name(*manager), entry.name),
-                ));
+        let invalid = |message: String| {
+            error(
+                "manifest_invalid",
+                Domain::Andromeda,
+                "packages.toml",
+                message,
+            )
+        };
+        for (what, entries) in [("install", &diff.install), ("remove", &diff.remove)] {
+            let apt: Vec<_> = entries
+                .iter()
+                .filter(|(m, _)| *m == PackageManager::Apt)
+                .collect();
+            if apt.len() > MAX_APT_NAMES {
+                return Err(invalid(format!(
+                    "apt: {} packages to {what}; one run takes at most {MAX_APT_NAMES}",
+                    apt.len()
+                )));
             }
+            for (_, entry) in apt {
+                if !debian_name(&entry.name) {
+                    return Err(invalid(format!(
+                        "apt: {:?} is not a Debian package name",
+                        entry.name
+                    )));
+                }
+                if entry.version.is_some() {
+                    return Err(invalid(format!(
+                        "apt: {}: the root package channel installs by name only; remove \
+                         the version",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        let (mut deferred, mut why_deferred) = (Vec::new(), None);
+        for (manager, entry) in diff.install.iter().chain(&diff.remove) {
+            match self.v.package_managers.availability(*manager) {
+                PackageAvailability::Now => {}
+                PackageAvailability::NextStart(why) => {
+                    deferred.push(format!("{}: {}", manager_name(*manager), entry.name));
+                    why_deferred.get_or_insert(why);
+                }
+                PackageAvailability::Unavailable(why) => {
+                    return Err(error(
+                        "manager_unavailable",
+                        Domain::Andromeda,
+                        "packages.toml",
+                        format!("{}: {}: {why}", manager_name(*manager), entry.name),
+                    ));
+                }
+            }
+        }
+        if let Some(why) = why_deferred {
+            self.warn(
+                "package_next_start",
+                Some("packages.toml"),
+                format!("applies at the next start: {}; {why}", deferred.join(", ")),
+            );
         }
         let mut names: Vec<String> = Vec::new();
         for (_, entry) in diff.install.iter().chain(&diff.remove) {

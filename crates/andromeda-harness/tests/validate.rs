@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use andromeda_core::{
-    ChangeDirection, ChangeId, GenerationId, HarnessKind, HostPattern, Ring, SecretName, SessionId,
+    ChangeDirection, ChangeId, GenerationId, HarnessKind, HostPattern, PackageManager, Ring,
+    SecretName, SessionId,
 };
 use andromeda_harness::change::{
     AfterOrder, ChannelUrls, ImagePackageManagers, ModelFacts, ModelRegistry, ModelsText,
@@ -255,7 +256,10 @@ impl Default for World {
         Self {
             secrets: Secrets::default(),
             policy: Box::new(Rules(ChangeDirection::Tighten)),
-            packages: ImagePackageManagers { apt_channel: true },
+            packages: ImagePackageManagers {
+                apt_channel: true,
+                programs: vec![PackageManager::Npm],
+            },
         }
     }
 }
@@ -1137,47 +1141,48 @@ fn v12_gives_the_ring1_direction() {
     );
 }
 
-/// Decided 2026-12-06: nobody is asked to approve a package change that
-/// cannot be applied. With the root package channel off, apt packages can
-/// be neither installed nor removed (`channel_unavailable` would follow at
-/// apply time); the v0.2 image has no pip and no cargo.
+/// V11 (T06 §4.4.3; coordinator, 2026-12-06): pip and cargo run on the
+/// `package-install` profile, but only where the running image has them
+/// (`manager_unavailable` otherwise; the v0.2 `cli` image ships npm only);
+/// apt while the root channel cannot run here is accepted for the next
+/// start, with a warning the approval shows; and what the apt channel would
+/// refuse after approval is refused now.
 #[test]
-fn v11_refuses_packages_no_channel_can_apply() {
+fn v11_defers_apt_and_refuses_what_cannot_run() {
     let (_dir, layout, store) = home();
     let mut w = World::default();
     let manifest = |extra: &str| format!("schema = 1\n[[apt]]\nname = \"jq\"\n{extra}");
-    for (extra, name) in [
-        (
-            "[[pip]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
-            "requests",
-        ),
-        (
-            "[[cargo]]\nname = \"ripgrep\"\nversion = \"14.1.1\"\n",
-            "ripgrep",
-        ),
-    ] {
+    let pip = "[[pip]]\nname = \"requests\"\nversion = \"2.32.3\"\n";
+    let cargo = "[[cargo]]\nname = \"ripgrep\"\nversion = \"14.1.1\"\n";
+    for (extra, name) in [(pip, "requests"), (cargo, "ripgrep")] {
         let (code, message) = rejected(
             &store,
             &layout,
             &w,
             vec![put("packages.toml", "0644", manifest(extra).as_bytes())],
         );
-        assert_eq!(code, "package_unavailable", "{message}");
-        assert!(message.contains(name), "{message}");
+        assert_eq!(code, "manager_unavailable", "{message}");
+        assert!(
+            message.contains(name) && message.contains("apt"),
+            "{message}"
+        );
     }
-    // npm is there.
-    ok(
-        &store,
-        &layout,
-        &w,
-        vec![put(
-            "packages.toml",
-            "0644",
-            manifest("[[npm]]\nname = \"typescript\"\nversion = \"5.6.3\"\n").as_bytes(),
-        )],
-    );
-    // The root channel off: neither adding nor removing an apt package.
-    w.packages = ImagePackageManagers { apt_channel: false };
+    // Once the image has them (their package added through apt), they run.
+    w.packages.programs = vec![
+        PackageManager::Npm,
+        PackageManager::Pip,
+        PackageManager::Cargo,
+    ];
+    for extra in [pip, cargo] {
+        ok(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", manifest(extra).as_bytes())],
+        );
+    }
+    // The root channel off: accepted, applied at the next start, and said so.
+    w.packages.apt_channel = false;
     for ops in [
         vec![put(
             "packages.toml",
@@ -1186,9 +1191,45 @@ fn v11_refuses_packages_no_channel_can_apply() {
         )],
         vec![delete("andromeda", "packages.toml")],
     ] {
-        let (code, message) = rejected(&store, &layout, &w, ops);
-        assert_eq!(code, "package_unavailable", "{message}");
-        assert!(message.contains("root package channel"), "{message}");
+        let (p, v) = run(&store, &layout, &w, ops);
+        assert!(v.ok, "{:?}", v.findings);
+        let warning = v
+            .findings
+            .iter()
+            .find(|f| f.code == "package_next_start")
+            .expect("a next-start warning");
+        assert_eq!(warning.severity, Severity::Warning);
+        assert!(warning.message.contains("apt:"), "{}", warning.message);
+        assert!(
+            !p.classification.packages.is_empty(),
+            "{:?}",
+            p.classification
+        );
+    }
+    w.packages.apt_channel = true;
+    // What the apt channel would refuse after approval.
+    let many = (0..257).fold(String::new(), |mut text, i| {
+        use std::fmt::Write;
+        let _ = write!(text, "[[apt]]\nname = \"pkg{i}\"\n");
+        text
+    });
+    for (extra, needle) in [
+        (
+            "[[apt]]\nname = \"ripgrep\"\nversion = \"14.1.1-1\"\n",
+            "version",
+        ),
+        // One character: the manifest's charset rule lets it through.
+        ("[[apt]]\nname = \"x\"\n", "Debian package name"),
+        (many.as_str(), "257"),
+    ] {
+        let (code, message) = rejected(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", manifest(extra).as_bytes())],
+        );
+        assert_eq!(code, "manifest_invalid", "{message}");
+        assert!(message.contains(needle), "{needle}: {message}");
     }
     // A change that leaves the packages alone is not affected.
     ok(
@@ -1201,4 +1242,58 @@ fn v11_refuses_packages_no_channel_can_apply() {
             b"schema = 1\nname = \"a\"\n[action]\nkind = \"lisa_heartbeat\"\n",
         )],
     );
+}
+
+/// #248 review, blocker 1: a Ring 1 tightening that carries a tool with
+/// egress and a secret, and a package, must not look like a tightening:
+/// T02 would let it through unasked.
+#[test]
+fn a_ring1_tightening_that_carries_ring2_content_loosens() {
+    let (_dir, layout, store) = home();
+    let w = World::default();
+    let tighten = put(
+        "harness.toml",
+        "0644",
+        b"schema = 1\n[drift]\nscan_interval_seconds = 29\n",
+    );
+    // The tightening alone is one.
+    let p = ok(&store, &layout, &w, vec![tighten.clone()]);
+    assert_eq!(
+        (p.classification.ring, p.classification.direction),
+        (Ring::Ring1, ChangeDirection::Tighten)
+    );
+    let mut ops = vec![tighten];
+    ops.extend(tool(
+        "x",
+        "[requires]\nnetwork = [\"evil.example\"]\nsecrets = [\"github_token\"]\nprofile = \"workspace\"\n",
+    ));
+    ops.push(put(
+        "packages.toml",
+        "0644",
+        b"schema = 1\n[[apt]]\nname = \"jq\"\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n",
+    ));
+    let p = ok(&store, &layout, &w, ops);
+    let c = &p.classification;
+    assert_eq!(c.ring, Ring::Ring1);
+    assert!(c.executable && !c.adds_egress.is_empty() && !c.adds_secret_refs.is_empty());
+    assert_eq!(c.packages, ["left-pad"]);
+    assert_eq!(c.direction, ChangeDirection::Loosen);
+    // Each kind of Ring 2 content alone is enough.
+    for extra in [
+        tool("y", ""),
+        vec![put(
+            "packages.toml",
+            "0644",
+            b"schema = 1\n[[apt]]\nname = \"jq\"\n[[apt]]\nname = \"ripgrep\"\n",
+        )],
+    ] {
+        let mut ops = vec![put(
+            "harness.toml",
+            "0644",
+            b"schema = 1\n[drift]\nscan_interval_seconds = 29\n",
+        )];
+        ops.extend(extra);
+        let p = ok(&store, &layout, &w, ops);
+        assert_eq!(p.classification.direction, ChangeDirection::Loosen);
+    }
 }

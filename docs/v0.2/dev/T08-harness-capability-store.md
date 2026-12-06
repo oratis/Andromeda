@@ -207,7 +207,10 @@ global = true
 
 支持的管理器取自 T01 的 `PackageManager`。每次变更只执行**差异**（新增的装、删除的卸），顺序与清单一致。
 
-v0.2 的 Linux 镜像实际能执行的只有 npm，以及 root 软件包通道开着时的 apt。镜像里没有 pip 与 cargo，v0.2 也不加（2026-12-06 决定）。写了这些管理器的变更在校验时（T08-6 的 V11）以 `package_unavailable` 拒绝，并说明原因，不会进入批准。
+**何时生效、何时拒绝（协调方，2026-12-06；依据 owner 于 2026-12-05 批准的 T06 §4.4.3）**：
+- **apt**：root 软件包通道能运行时（T06 的 `privileged_executor()`：通道可用，且 mode 为 `on`，或 mode 为 `auto` 且姿态为 disposable）随变更执行；通道关着或不可用时**接受，推迟到下次启动**（容器里由 `andromeda-init`、VM 上由一次性的 systemd 单元安装 `[[apt]]`），审批详情写明“下次启动时生效”。跨过 apt 新增的 `rollback_to` 同样推迟，不拒绝。
+- **npm、pip、cargo**：照 T06 走 `package-install` 档位。只有运行中的镜像里没有该管理器的程序时，V11 才拒绝（`manager_unavailable`），这是镜像事实，不是策略。v0.2 的 `cli` 镜像只带 npm；要用 pip 或 cargo，先用一次 apt 变更装上 `python3-pip` 或 `cargo`（T12）。
+- **`pkg`、`other`**：本平台没有通道，拒绝（`manager_unavailable`）。
 
 #### 现状（T08-2）
 
@@ -443,7 +446,7 @@ proposed … approved ─提出者撤回─► withdrawn
 | V8 | 可执行内容检测：模式 0755、以 `#!` 开头、工具入口、服务的命令、带 `command` 动作的界面项、HTML 面板、插件与 MCP 服务器配置 | 不失败，置 `executable` |
 | V9 | 出网检测：服务商上游主机、通道、工具的 `requires.network`、HTTP 类 MCP 服务器，与当前代际比对出新增项 | 不失败，填 `adds_egress` |
 | V10 | 密钥引用检测：与当前代际比对出新增项 | 不失败，填 `adds_secret_refs` |
-| V11 | 软件包差异；管理器在本部署不可用的安装或卸载 | 填 `packages`；不可用时 `package_unavailable` |
+| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告 |
 | V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
 
 归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
@@ -505,13 +508,11 @@ proposed … approved ─提出者撤回─► withdrawn
   - **`adds_egress`**：新树的主机中旧树没有覆盖的，文本形式（`host` 或 `.后缀`）。后缀覆盖其下的主机与更窄的后缀，不覆盖裸域名（T02 §4.11）。
 - **V10**：新树中工具 `requires.secrets` 与服务商（接缝）引用的密钥，减去旧树的；尚未录入的给 `secret_missing` 警告。
 - **V11**：`packages.toml` 变化时，为 `PackagesToml::diff` 的安装项与删除项的名称，安装在前，各名称一次。旧清单解析不了时按空处理。
-  - 差异里任一项（安装或卸载）的管理器在本部署不可用时拒绝，码 `package_unavailable`，理由写明是哪个管理器、为什么。这样不会有人去批准一个应用时必然失败的变更（2026-12-06 决定）。
-  - 可用性来自接缝 `package_managers`；v0.2 的 Linux 镜像用 `ImagePackageManagers { apt_channel }`：
-    - npm 可用；
-    - apt 只在 root 软件包通道开着时可用（助手报告 `root_package_manager.available`，T06 §4.4.3）；通道关着时应用会以 `channel_unavailable` 失败，所以这里先拒绝；
-    - pip、cargo 不在镜像里，v0.2 不加；
-    - `pkg`、`other` 没有通道。
+  - 按上文“何时生效、何时拒绝”（协调方，2026-12-06）：接缝 `package_managers` 对每个管理器给出 `PackageAvailability::Now`、`NextStart(原因)` 或 `Unavailable(原因)`。`Unavailable` 拒绝（`manager_unavailable`，写明哪个管理器、为什么）；`NextStart` 接受，并给一条 `package_next_start` 警告（列出推迟的项与原因），T08-7 把它放进审批详情。
+  - v0.2 的 Linux 镜像用 `ImagePackageManagers { apt_channel, programs }`：`apt_channel` 是 T06 的 `privileged_executor()`（不是助手的 `available`：`auto` 加 personal 姿态下助手报告可用，`andromedad` 却不会用）；`programs` 是运行中镜像里有程序的管理器，`ImagePackageManagers::probe` 在 `package-install` 档位的 `PATH` 里找 `npm`、`pip3`（或 `pip`）、`cargo`。
+  - apt 通道执行不了、批准后才会失败的写法在这里就拒绝（`manifest_invalid`）：带版本号（通道只按名字安装）、名字不合 Debian 规则（同 T06 的 `debian_package_name`）、一次安装或卸载超过 256 个名字（T06 的 `MAX_APT_PACKAGES`）。
 - **V12**：各 Ring 1 部件的方向用 `ChangeDirection::combine` 合并；只涉及 Ring 2 时为 `neutral`。
+  - **夹带的 Ring 2 内容**（#248 review 阻塞 1，协调方 2026-12-06）：Ring 1 变更只要同时带有可执行内容、任何新增出网或密钥引用、或软件包，方向一律为 `loosen`。否则一个收紧（比如缩短漂移扫描间隔）会让 T02 第 6 行不问人放行它夹带的工具与软件包；T02 第 6 行另行修正（Track A）。
   - **`harness.toml`**：本模块按 T02 §4.10 计算（`harness_direction`）。默认权限模式、会话有效期、预算按 `template` 行；姿态覆盖用 `PostureOverrides::direction`；`[loop]` 中性。以下算放宽：保留的代际数与天数减少，自动标记良好提前，漂移扫描间隔加长，验证超时加长。任一侧解析不了按放宽。
   - **策略层、模型文件**：来自接缝。
 - **接缝（`Validators`，andromedad 在 T08-7 接线）**：
@@ -530,7 +531,7 @@ proposed … approved ─提出者撤回─► withdrawn
 - **留给后续**：
   - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15）；
   - `ui/` 的完整校验（T08-16）；
-  - V11 调用 T08-10 的 `PackagePlan::validate`（两者都合入后）；
+  - V11 改为调用 T08-10 的 `PackagePlan::validate`（两者谁后合入谁接上；版本号、名字与数量现在已由 V11 自己检查）；
   - `tree.rs` 的 `next_entries` 与 T08-8 的同名函数合为一份。
 
 operator 直接提交的变更按“无污点、人已在场”处理，但 Ring 0 照样拒绝。

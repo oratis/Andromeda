@@ -215,6 +215,11 @@ pub(crate) fn embedded(bytes: &[u8]) -> Option<&'static str> {
     private_key(bytes).or_else(|| key_prefix(bytes))
 }
 
+/// How far before `PRIVATE KEY` its header's `BEGIN` may start:
+/// `-----BEGIN OPENSSH PRIVATE KEY-----`, `-----BEGIN PGP PRIVATE KEY
+/// BLOCK-----` and `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----` all fit.
+const HEADER_LOOKBACK: usize = 64;
+
 /// `-----BEGIN … PRIVATE KEY-----` (PEM, OpenSSH, PKCS#8, PGP's
 /// `PRIVATE KEY BLOCK`), `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`, or a
 /// `PuTTY` key file.
@@ -224,10 +229,14 @@ fn private_key(bytes: &[u8]) -> Option<&'static str> {
     }
     let mut from = 0;
     while let Some(at) = find(bytes, b"PRIVATE KEY", from) {
-        let line_start = bytes[..at]
+        // The header's `-----BEGIN` is within a few dozen bytes on the same
+        // line: looking back no further keeps a file of nothing but
+        // "PRIVATE KEY" linear (#248 review).
+        let window = at.saturating_sub(HEADER_LOOKBACK);
+        let line_start = bytes[window..at]
             .iter()
             .rposition(|b| *b == b'\n')
-            .map_or(0, |i| i + 1);
+            .map_or(window, |i| window + i + 1);
         let before = &bytes[line_start..at];
         if let Some(begin) = find(before, b"BEGIN", 0)
             && find(&before[..begin], b"----", 0).is_some()
@@ -268,6 +277,20 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    /// #248 review, minor 5: 2 MiB of "PRIVATE KEY" without a line break
+    /// is scanned in linear time, and a real header is still found.
+    #[test]
+    fn a_file_of_private_key_words_is_scanned_quickly() {
+        let flood = b"PRIVATE KEY".repeat((2 << 20) / 11);
+        let started = std::time::Instant::now();
+        assert_eq!(embedded(&flood), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let mut planted = flood.clone();
+        planted.extend_from_slice(b"\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n");
+        assert_eq!(embedded(&planted), Some("a private key"));
+    }
+
     use super::embedded;
 
     #[test]
