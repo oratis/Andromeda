@@ -649,6 +649,11 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 姿态 | 没有网络命名空间时，T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红 | 无此项 |
 | 桌面内的 LISA 视图（T13 §4.7.4） | `lisa_view = "off"`：Console 不显示 LISA 界面，档位 `desktop` 连不到 5757 | 满足 LD1–LD3 的版本由 §6.1 判定后为 `"on"`：无令牌的回环请求是桌面级，会话带污点、不能批准 |
 
+现状（T11-10 的姿态部分，[`andromeda-env` 的 `decide.rs`](../../../crates/andromeda-env/src/decide.rs)）：`egress_control` 不是 `enforced` 时（协作式或没有，F02：没有 `NET_ADMIN`），
+T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA_TRUSTS_LOOPBACK` 为真。这个常量对应固定的 LISA：v0.34.0 信任回环（F15）。测试读 `lisa.lock.toml`，
+固定版本一变就失败，要求重新判断；`desktop_view = true`（满足 LD1–LD3）时常量必须为假。`andromeda doctor` 据此标红随 T10-6 的姿态检查（#245）。
+`lisa_web_token` 的首次生成在 `andromedad` 的启动序列里，随 Track A 的边界说明之后接入。
+
 **M1 出口要求（Q3，2026-12-04 已确认）。** 验收目标是本次发布的 Linux CLI 镜像。G-S1 必须提供下列至少一条实测证据。
 
 - 固定的 LISA 构建启用了 L1 的机主身份校验，或 L4 将机主接口限制在工具账户无权访问的 socket。验收覆盖受保护的机主操作及其正常操作员访问路径。

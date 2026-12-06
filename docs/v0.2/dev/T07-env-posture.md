@@ -361,6 +361,7 @@ determined_at = now
 | `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
+| `lisa_web_loopback_trusted` | 安全 | `egress_control` 不是 `enforced`，且固定的 LISA 把回环上的任何客户端当作机主（`LISA_TRUSTS_LOOPBACK`，v0.34.0 为真，T11 §4.11、F15） | 工具进程可能连到 `127.0.0.1:5757` 批准自己的 Warden 询问；`doctor` 标红（T11-10）。L1 或 L4 落地的版本没有此项 |
 | `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
 | `boundary_unknown` | 安全 | 边界为 `unknown` 且未被 `assume_boundary` 覆盖 | 同上 |
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
@@ -665,10 +666,10 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | 夹具 | 关键输入 | 边界 | 姿态 | 主体分离 | 出网 | 降级（码） |
 |---|---|---|---|---|---|---|
 | `docker-capable` | `.dockerenv`、overlay 根、cgroup v2 6 GiB / 2 核、助手：委派 + `pf` + ABI 6 | container | disposable | full | enforced | — |
-| `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited` |
-| `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable` |
-| `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`no_privileged_helper` |
-| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
+| `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited`、`lisa_web_loopback_trusted` |
+| `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable`、`lisa_web_loopback_trusted` |
+| `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`lisa_web_loopback_trusted`、`no_privileged_helper` |
+| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`lisa_web_loopback_trusted` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-workspace-home-direct` | `/workspace` 是 root 为 `/alice` 的绑定（M6），顶层有 `.ssh`：宿主 `/home` 是独立分区时的 `-v ~:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
