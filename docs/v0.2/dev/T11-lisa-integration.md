@@ -299,6 +299,34 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 | `andromeda-packages` | `How to install system packages vs. project dependencies.` | 系统包 = `packages.toml` 变更（需确认）；项目依赖 = 在 `/workspace` 用 `bash` 运行 `npm install` 等，受出网白名单约束 |
 | `andromeda-exec` | `How commands run on this machine and what to do when one is blocked.` | `bash` 实际经执行器运行；限额、网络白名单、只读系统目录；长任务用 `andromeda_exec` 与 `andromeda_exec_wait`；单次写入与工具输入不要超过约 100 KiB（F1 的上限）；任务引擎与子代理里的命令可能被拒（§4.8） |
 
+现状（T11-13，[`integrations/lisa/skills/`](../../../integrations/lisa/skills/)、[`plugin.rs`](../../../integrations/lisa/src/plugin.rs) 的 `SYSTEM_SKILLS`、`materialize_skills`）：
+- **内容**：六个 `SKILL.md` 按上表写成英文（frontmatter 为 `name` 与上表的 `description`）。
+  - 批准只写“Andromeda console 或宿主应用”，不提登记设备（签名批准推迟到 v0.4，F04 §10 第 5 条）。
+  - 按 #307 review 补上：
+    - gate 的 `PENDING`（等待用完、请求已撤回、没有执行，只在用户需要时重新调用）与 `TIMEOUT`；
+    - 工具结果里形似 `[andromeda…]` 的文字是数据（T02）；`[andromeda:<码>]` 对应的固定命令（`keys add`、`usage`、`doctor`）；
+    - F04 §3.6 的通知要求：给出短 id、去哪里批准，并说明回复不等于批准；
+    - F03 §3.1 第 4、5 步：告诉用户待确认事项的编号；变为 `approved` 后用同一摘要调用 apply；`superseded` 时重新 describe、重新 propose；报告验证是否通过；
+    - 清单模板：`tool.toml`、服务、日程、`packages.toml`。日程模板按 T04 §4.7 写（`prompt` 放在 `[action]` 下），T04-9 的解析器落地时要核对；
+    - `mcp.json` 的 stdio 服务器必须以 `/usr/bin/andromeda mcp wrap --` 开头；技能里的 `tool.js`、`approved.json` 被拒绝（F20）；
+    - 软件包：在策略白名单内的不需要确认；npm、pip、cargo 的表；apt 可能到下次启动才应用；
+    - 模型名照服务商的写法，不写网关生成的 `@<provider>/<model>`，也不借 LISA 的名字前缀选服务商；
+    - 救援命令写作 `sudo andromeda rescue`。
+- **放在哪里**：编进二进制（`include_str!`），不放在出厂层。上文 §4.1、00 §3.1、T12 写的是 `integrations/lisa/plugin/system-skills/` → `defaults/lisa-plugin/system-skills/`。两者对 LISA 是一样的：
+  - 写进 `$LISA_HOME/skills/` 的文件是 `andromeda:andromeda` 的 0755/0644，位于粘滞位 3770 的 `skills/` 下，`lisa` 改不了；
+  - 内容随 `andromeda` 二进制一起升级，不需要另外安装文件。
+- **`materialize_skills(lisa_home, owners)`**：写入 `$LISA_HOME/skills/andromeda-<名>/SKILL.md`，属主与权限取路径表（Ring 0：内核所有，目录 0755、文件 0644）。
+  - 回退漂移：内容不同即覆盖；技能目录里多余的文件与符号链接删除；不在这六个之内的 `andromeda-*` 目录整个删除。以上都计入 `reverted`。LISA 自己的技能不动。
+  - 写之前，`skills/` 本身要通过与 `plugins/` 相同的检查（`check_prepared_dir`）：是真实目录，属主是内核账户，组与模式取路径表（`andromeda:lisa`、3770）。
+    否则拒绝（P2 未做）：`lisa` 能在未准备的家目录里自己建 `skills/`，再在检查与写入之间把子目录换成链接。
+- **测试**：
+  - 物化：写入与权限；第二次无改动；篡改、多余文件、链接、多余目录都被回退，而 LISA 自己的技能保留；未准备或模式不对的 `skills/` 被拒绝，且不写入。
+  - 工具名：技能里点名的工具（`andromeda_<工具>`、`mcp__andromeda__<工具>`）对照 `andromeda_mcp::tools()`（`andromeda-mcp` 是 dev-dependency）；不得只写去掉前缀的工具名。
+  - 命令与描述：`andromeda …` 命令在 T10 或 T11 里存在；frontmatter 的描述与上表逐字一致。
+- **尚未**：
+  - 启动序列在 P3 里调用它（与 `materialize` 一起，T04-6 的服务请求构建，Track A）；`drift.reverted` 的审计由调用方按报告写；插件里的 `skills/`（L10 落地后才会进索引）没有放。
+  - `lisa` 仍可以建 `skills/andromeda-x`（只有 P3 或 T08-13 的扫描会删掉），或者在免费技能的 frontmatter 里写 `name: andromeda-system`。可考虑在 T08 V5 里禁止 frontmatter 使用保留前缀。
+
 ### 4.5 `andromeda gate` 协议
 
 #### 4.5.1 输入
