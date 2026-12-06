@@ -462,6 +462,7 @@ pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
 
 /// The platform's own peer lookup: `/proc/net/tcp*` on Linux.
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // The other platforms' version returns `None`.
 fn platform_peer() -> Option<Arc<dyn PeerUid>> {
     Some(Arc::new(super::auth::ProcNetTcp))
 }
