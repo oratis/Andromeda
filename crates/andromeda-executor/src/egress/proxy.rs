@@ -515,6 +515,12 @@ impl EgressProxy {
             self.credentials.denied(&holder.user);
             forbidden(&host, rule, message)
         };
+        // A grant with ports (the apt channel's `os_packages`) is checked
+        // here, before the policy: a port outside it is never reached.
+        if !holder.grant.port_allowed(port) {
+            let body = refuse("port_not_granted", "the destination port is not granted");
+            return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
+        }
         let literal = match self.policy.decide(&holder, &host, port) {
             Decision::Allow { literal } => literal,
             Decision::Deny { rule } => {
