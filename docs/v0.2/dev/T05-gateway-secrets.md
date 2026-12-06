@@ -758,13 +758,18 @@ T05-10 起，监听器的 `Forward` 是包在它外面的 `meter::Metering`（G1
 | B 未归属 | 无头的请求记为 `Unattributed { label }`：模型白名单取路由导出的允许表（与 T02 `@models` 同源：路由 ∪ `fallback` ∪ `allow`）；预算看日、月、未归属每日，心跳令牌的请求另看 `heartbeat` 来源日与令牌预算（F05） | 现在即可用 |
 
 ```rust
-pub enum Attribution { Session { session: SessionId, origin: OriginKind }, Unattributed { label: TokenLabel } }
+pub enum Attribution { Session { session: SessionId, origin: Option<String>, grants: Vec<CapabilityId> }, Unattributed { label: TokenLabel } }
+/// 点名会话的令牌（#216 评审后）：andromedad 据此拒绝这个令牌无权点名的会话。
+pub struct NamedBy { pub label: TokenLabel, pub token: Uuid }
 pub trait SessionLookup: Send + Sync {
-    /// 会话不存在、已关闭或不属于 harness → Err。信封姿态摘要过期时由 T03 先重签再返回。
-    fn model_call_context(&self, session: SessionId) -> Result<ModelCallContext, LookupError>;
+    /// T02 对该会话这次模型调用的判决。会话不存在、已关闭、不属于 harness 或 `by` 无权点名 → Refused；
+    /// andromedad 答不出（存储不可用）→ Unavailable。信封姿态摘要过期时由 T03 先重签再判决。
+    fn model_call(&self, session: SessionId, by: NamedBy, provider: &ProviderId, model: Option<&str>,
+                  purpose: Option<ModelPurpose>, now: DateTime<Utc>) -> Result<SessionVerdict, LookupError>;
 }
-pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub session_usage: Usage,
-                              pub grant_usage: BTreeMap<CapabilityId, Usage>, pub posture: Posture }
+pub enum SessionVerdict { Allow { origin: Option<String>, grants: Vec<CapabilityId> },
+                          Deny { code: String, message: String, details: Option<Map<String, Value>> } }
+pub enum LookupError { Refused(String), Unavailable(String) }
 ```
 
 规则：头存在但会话无效 → 403 `forbidden`（`details.reason = "session_invalid"`），**不回退到 B**，否则一个写错的头就能绕过会话预算。
@@ -777,10 +782,23 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 2. B 模式下 T02 模板里的会话级 `requests`、`tokens_in`、`tokens_out` **对模型请求不生效**，`usage --by session` 没有模型用量；`/v2/usage` 的 `attribution` 字段如实报告当前模式。
 3. 不做“最近活跃会话”之类的猜测：猜错比不归属更糟，会把后台调用记到交互会话上并提前耗尽它。
 
-**现状（T05-16，网关一侧）**：`Metering::with_sessions(Arc<dyn SessionLookup>)` 打开 A 模式。LISA 一侧发送这个头要等 L8。与上文的出入：
+**现状（T05-16，只有网关一侧；工作项未完成）**：`Metering::with_sessions(Arc<dyn SessionLookup>)` 打开 A 模式。LISA 一侧发送这个头要等 L8。
+**`andromedad` 一侧的适配器还没有写**，所以 A 模式实际还开不起来；按 #201 的约定，T05-16 在下列各项完成前保持未完成（#216 评审后写明）：
 
-- **接口**：`SessionLookup::model_call(session, provider, model, purpose, now) -> Result<SessionVerdict, LookupError>`，直接返回 T02 的判决（`Allow { origin, grants }` 或 `Deny { code, message, details }`），不返回 `ModelCallContext`。
+| 剩余工作 | 验收 |
+|---|---|
+| `andromedad` 实现 `SessionLookup`：取会话（T03），已关闭或过期 → `Refused`；按信封、污点、会话与授权用量调 T02 `evaluate_model_call`；读不到污点或用量时失败即关闭（`Unavailable`，503） | 对抗测试：已关闭、已过期、被污染、授权用尽的会话各自被拒；存储不可用时 503，绝不放行 |
+| 令牌与会话的绑定：`NamedBy` 的 `label`、`token` 与会话的创建者核对（心跳令牌只能点名它那次运行的会话） | 对抗测试：别的令牌点名同一会话被拒 |
+| 启动序列用 `with_sessions` 接上适配器；查询不阻塞运行时（内存查询，或 `spawn_blocking`） | 端到端：带头的请求按会话计费 |
+| `/v2/usage` 让 harness 用 `by=session` 看自己的会话（§4.11.4 的“随 T05-16 到来”） | harness 只看到自己会话的行 |
+| 会话预算计在途数（T03 的先预留后结算；Q14(b) 子会话的并发不能超出配额） | 并发请求不超出会话的 `requests` 上限 |
+
+与上文的出入：
+
+- **接口**：`SessionLookup::model_call(session, by, provider, model, purpose, now) -> Result<SessionVerdict, LookupError>`，直接返回 T02 的判决（`Allow { origin, grants }` 或 `Deny { code, message, details }`），不返回旧设计里的上下文结构。
   `evaluate_model_call` 还要规则集、姿态、隔离与代理事实，这些都在 `andromedad` 手里，所以由 `andromedad` 的适配器调用 T02；网关不依赖 `andromeda-policy`。
+  `by`（`NamedBy`：令牌的 label 与 id）让适配器拒绝令牌无权点名的会话（#216 评审后）。`LookupError::Unavailable` 回 503 `storage_unavailable`（`reason = "session_lookup"`），不当作会话无效。
+- **心跳令牌**（#216 评审后）：带自己来源的令牌（心跳）只能点名同一来源的会话，判决的来源不同或没有时 403 `session_invalid`，所以 `heartbeat` 来源日预算总是适用（对抗测试 `a_heartbeat_token_keeps_its_origin_whatever_session_it_names`）。
 - **G10**：
   - 没有头时，`require_session = true` 回 403 `session_required`，否则走 B 模式。
   - 头读不出会话号、会话不存在或已关闭，或网关没有 `SessionLookup`，一律 403 `session_invalid`，绝不回退到 B（对抗测试 `a_wrong_session_header_is_refused_never_dropped`）。
@@ -788,13 +806,15 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 - **G11**：
   - 先查服务商自己的白名单，不在其中回 403 `model_not_allowed`，不去问 T02；再问 T02，路由白名单不参与。
   - T02 的 `budget_exhausted` 成为 429，其余原因码为 403；原因码进 `details.reason`，T02 给的 `details` 原样带上。
-  - 会话与授权预算的 `budget.exceeded` 同样只写第一次，记录带会话号。
+  - 会话与授权预算的 `budget.exceeded` 同样只写第一次，记录带会话号；去重键含会话号，T02 不带 `details` 的用尽也是每个会话各写一次（#216 评审后，`each_sessions_used_up_budget_is_audited`）。
 - **预算**：日、月预算照常，来源日预算按会话的来源；未归属日预算不适用。
-  会话自己的预算由 T02 按会话已用量判定，不计在途数（T03 的“先预留、后结算”还没接），所以并发请求可能让会话预算超出一点，界限同 §4.8.3。
+  会话自己的预算由 T02 按会话已用量判定，不计在途数（T03 的“先预留、后结算”还没接），所以并发请求可能让会话预算超出，连 `requests` 也不精确；Q14(b) 的子会话可以靠并发超出配额。这是上表的剩余工作。
 - **记录**：
   - 账本记录的 `attribution` 为 `Session { session, origin, grants }`，`origin` 为会话的来源；
   - 审计 `model.request` 带 `attribution: "session"`、`session` 与 `purpose`，`AuditEntry.session` 给 T03 的 `AuditEvent.session`；
-  - 被拒请求的记录也带上头里的会话号。
+  - 只有 `andromedad` 认过的会话（允许，或 T02 给了判决的拒绝）才写进 `AuditEntry.session` 与 `attribution: "session"`；`session_invalid` 等之前的拒绝只在 `data.claimed_session` 里记下头的原文，
+    任何令牌都不能往别人会话的记录里写被拒事件（#216 评审后，`only_a_confirmed_session_is_audited_as_one`）。`purpose` 只记 T02 认得的名字。
+  - `/v2/usage` 的 `attribution` 按当前模式给出：有 `SessionLookup` 时为 `session`，否则 `unattributed`（局限第 2 条）。
 - **探测**（T05-12）不属于任何会话，不受 `require_session` 约束。
 
 ### 4.8 计量与预算

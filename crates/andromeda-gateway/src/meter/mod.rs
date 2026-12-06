@@ -93,10 +93,27 @@ pub enum SessionVerdict {
     },
 }
 
-/// The session could not be looked up.
+/// Why a session could not be looked up.
 #[derive(Debug, Error)]
-#[error("{0}")]
-pub struct LookupError(pub String);
+pub enum LookupError {
+    /// The session is unknown, closed, not the harness's, or not one this
+    /// token may name: 403 `session_invalid`.
+    #[error("{0}")]
+    Refused(String),
+    /// andromedad could not tell (its store is unavailable): 503, never
+    /// taken as an answer either way (#216 review).
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// The token that names a session (§4.7): its label and id, so andromedad
+/// can refuse a session this token may not name (#216 review: a heartbeat
+/// run's token naming a chat session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedBy {
+    pub label: TokenLabel,
+    pub token: Uuid,
+}
 
 /// The sessions, as `andromedad` (T03, T02) knows them (§4.7 mode A).
 pub trait SessionLookup: Send + Sync + 'static {
@@ -105,11 +122,14 @@ pub trait SessionLookup: Send + Sync + 'static {
     /// model calls, and its origin.
     ///
     /// # Errors
-    /// The session is unknown, closed or not the harness's: the request is
-    /// refused as `session_invalid`, never counted without a session.
+    /// [`LookupError::Refused`] when the session is unknown, closed, not
+    /// the harness's or not one `by` may name: the request is refused as
+    /// `session_invalid`, never counted without a session;
+    /// [`LookupError::Unavailable`] when andromedad cannot tell (503).
     fn model_call(
         &self,
         session: SessionId,
+        by: NamedBy,
         provider: &ProviderId,
         model: Option<&str>,
         purpose: Option<ModelPurpose>,
@@ -382,6 +402,13 @@ impl Metering {
         self
     }
 
+    /// Whether requests can be attributed to sessions (mode A, §4.7):
+    /// `/v2/usage` reports it (limitation 2).
+    #[must_use]
+    pub fn attributes_sessions(&self) -> bool {
+        self.sessions.is_some()
+    }
+
     /// Another ledger write timeout than [`WRITE_TIMEOUT`] (tests).
     #[must_use]
     pub fn with_write_timeout(mut self, limit: Duration) -> Self {
@@ -492,12 +519,16 @@ impl Metering {
             audit: Arc::clone(&self.audit),
             request: Some(audit_of(&admitted, request_id, probe)),
         };
-        let admitted_now = self.admit(&admitted, probe).await;
+        // The session andromedad confirmed, also when it then refused: only
+        // that one is audited as the request's session (#216 review).
+        let mut confirmed = None;
+        let admitted_now = self.admit(&admitted, probe, &mut confirmed).await;
         abandoned.request = None;
         match admitted_now {
             Ok(charge) => self.send(admitted, request_id, charge, probe).await,
             Err(refusal) => {
                 let mut audit = audit_of(&admitted, request_id, probe);
+                audit.session = confirmed;
                 audit.status = Some(refusal.status);
                 audit.outcome = "refused";
                 audit.error = Some(refusal.code);
@@ -513,7 +544,7 @@ impl Metering {
                 self.audit.send(audit.entry());
                 // An unpriced model is not a used-up budget (#203 review).
                 if refusal.code == "budget_exhausted" && refusal.reason != Some("unpriced_model") {
-                    self.budget_exceeded(&admitted, &refusal);
+                    self.budget_exceeded(&admitted, &refusal, confirmed);
                 }
                 let mut response = refusal_response(&refusal, Some(admitted.provider.family));
                 if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
@@ -528,13 +559,18 @@ impl Metering {
 
     /// `budget.exceeded` (§4.10), the first time a (scope, key, dimension)
     /// refuses a request.
-    fn budget_exceeded(&self, admitted: &Admitted, refusal: &Refusal) {
+    fn budget_exceeded(&self, admitted: &Admitted, refusal: &Refusal, session: Option<SessionId>) {
         let Some(details) = &refusal.details else {
             return;
         };
         let text = |name: &str| details.get(name).and_then(Value::as_str).unwrap_or("");
+        // The session too: T02's refusals may carry no scope or key, and
+        // then every session's would share one entry (#216 review).
         let seen = format!(
-            "{}/{}/{}/{}",
+            "{}/{}/{}/{}/{}",
+            session
+                .map(|session| session.to_string())
+                .unwrap_or_default(),
             text("scope"),
             text("origin"),
             text("key"),
@@ -556,7 +592,6 @@ impl Metering {
             "model".to_owned(),
             json!(admitted.prepared.model.as_deref().map(clip)),
         );
-        let session = named_session(admitted);
         data.insert(
             "session".to_owned(),
             json!(session.map(|session| session.to_string())),
@@ -584,6 +619,7 @@ impl Metering {
         &self,
         admitted: &Admitted,
         probe: Option<Principal>,
+        confirmed: &mut Option<SessionId>,
     ) -> Result<Charge, Refusal> {
         if self.audit.failed() {
             // 503 as for every audited operation (T04 §4.12).
@@ -610,7 +646,7 @@ impl Metering {
                 label: admitted.token.label,
             }
         } else {
-            self.attribute(admitted)?
+            self.attribute(admitted, confirmed)?
         };
         let origin = match &attribution {
             Attribution::Session { origin, .. } => origin.clone(),
@@ -707,6 +743,10 @@ impl Metering {
         probe: Option<Principal>,
     ) -> Response<GatewayBody> {
         let models = Arc::clone(&admitted.models);
+        let mut request = audit_of(&admitted, request_id, probe);
+        if let Attribution::Session { session, .. } = &charge.attribution {
+            request.session = Some(*session);
+        }
         let settle = Settle {
             request_id,
             provider: admitted.provider.id.clone(),
@@ -716,7 +756,7 @@ impl Metering {
             ledger_failed: Arc::clone(&self.ledger_failed),
             clock: Arc::clone(&self.clock),
             audit: Arc::clone(&self.audit),
-            request: audit_of(&admitted, request_id, probe),
+            request,
         };
         let make_tap: MakeTap = Box::new(move |request| {
             Box::new(UsageTap::for_request(
@@ -845,25 +885,24 @@ fn audit_of(admitted: &Admitted, request_id: Uuid, probe: Option<Principal>) -> 
         aux: admitted.target.kind == RouteKind::Auxiliary,
         stream: admitted.prepared.stream,
         token_label: Some(admitted.token.label),
-        session: named_session(admitted),
+        // Set once andromedad has confirmed the session; until then the
+        // header is only what was claimed (#216 review).
+        session: None,
+        claimed_session: admitted
+            .headers
+            .get(SESSION_HEADER)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
+        // A purpose is audited only as one of T02's names.
         purpose: admitted
             .headers
             .get(PURPOSE_HEADER)
             .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
+            .and_then(|text| serde_json::from_value::<ModelPurpose>(json!(text.trim())).ok())
+            .and_then(|purpose| serde_json::to_value(purpose).ok())
+            .and_then(|value| value.as_str().map(str::to_owned)),
         request_bytes: admitted.prepared.body.len() as u64,
         ..RequestAudit::default()
     }
-}
-
-/// The session a request's header names, if it reads as one (the audit of
-/// a refusal says which session it was refused for).
-fn named_session(admitted: &Admitted) -> Option<SessionId> {
-    admitted
-        .headers
-        .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse().ok())
 }
 
 impl Metering {
@@ -872,7 +911,11 @@ impl Metering {
     /// provider's own whitelist and T02's verdict for the session. A header
     /// that names no valid session is refused, never taken as "no session":
     /// that would let a wrong header slip past the session's budget.
-    fn attribute(&self, admitted: &Admitted) -> Result<Attribution, Refusal> {
+    fn attribute(
+        &self,
+        admitted: &Admitted,
+        confirmed: &mut Option<SessionId>,
+    ) -> Result<Attribution, Refusal> {
         let Some(header) = admitted.headers.get(SESSION_HEADER) else {
             if self.require_session {
                 return Err(Refusal::new(
@@ -934,29 +977,68 @@ impl Metering {
             )
             .with_reason("model_not_allowed"));
         }
-        match sessions.model_call(session, &provider.id, model, purpose, (self.clock)()) {
-            Err(error) => Err(invalid(format!(
-                "session {session} cannot make model calls: {error}"
-            ))),
-            Ok(SessionVerdict::Allow { origin, grants }) => Ok(Attribution::Session {
-                session,
-                origin,
-                grants,
-            }),
-            Ok(SessionVerdict::Deny {
-                code,
-                message,
-                details,
-            }) => {
-                let mut details = details.unwrap_or_default();
-                let refused = if code == "budget_exhausted" {
-                    Refusal::new(429, "budget_exhausted", message)
-                } else {
-                    Refusal::new(403, "forbidden", message)
-                };
-                details.insert("reason".to_owned(), Value::String(code));
-                Err(refused.with_details(details))
-            }
+        let by = NamedBy {
+            label: admitted.token.label,
+            token: admitted.token.id,
+        };
+        let answer = sessions.model_call(session, by, &provider.id, model, purpose, (self.clock)());
+        judged(admitted, session, answer, confirmed)
+    }
+}
+
+/// T02's answer for `session` (G10–G11, mode A): the attribution, or the
+/// refusal. A session T02 judged is `confirmed`, refused or not.
+fn judged(
+    admitted: &Admitted,
+    session: SessionId,
+    answer: Result<SessionVerdict, LookupError>,
+    confirmed: &mut Option<SessionId>,
+) -> Result<Attribution, Refusal> {
+    let invalid =
+        |message: String| Refusal::new(403, "forbidden", message).with_reason("session_invalid");
+    match answer {
+        Err(LookupError::Refused(error)) => Err(invalid(format!(
+            "session {session} cannot make model calls: {error}"
+        ))),
+        Err(LookupError::Unavailable(error)) => Err(Refusal::new(
+            503,
+            "storage_unavailable",
+            format!("andromedad cannot look up session {session}: {error}"),
+        )
+        .with_reason("session_lookup")),
+        // A token with its own origin (a heartbeat run's) names only a
+        // session of that origin, so its origin's budget always applies
+        // (#216 review); andromedad's check of the token is the other
+        // half.
+        Ok(SessionVerdict::Allow { origin, .. })
+            if budget::origin_of(&admitted.token)
+                .is_some_and(|own| origin.as_deref() != Some(own)) =>
+        {
+            Err(invalid(format!(
+                "a {} token can name only a session of origin {}",
+                admitted.token.label.as_str(),
+                budget::origin_of(&admitted.token).unwrap_or_default()
+            )))
+        }
+        Ok(SessionVerdict::Allow { origin, grants }) => Ok(Attribution::Session {
+            session,
+            origin,
+            grants,
+        }),
+        Ok(SessionVerdict::Deny {
+            code,
+            message,
+            details,
+        }) => {
+            let mut details = details.unwrap_or_default();
+            let refused = if code == "budget_exhausted" {
+                Refusal::new(429, "budget_exhausted", message)
+            } else {
+                Refusal::new(403, "forbidden", message)
+            };
+            details.insert("reason".to_owned(), Value::String(code));
+            *confirmed = Some(session);
+            Err(refused.with_details(details))
         }
     }
 }

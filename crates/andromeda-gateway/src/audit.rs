@@ -255,8 +255,13 @@ pub struct RequestAudit {
     pub aux: bool,
     pub stream: bool,
     pub token_label: Option<TokenLabel>,
-    /// Mode A: the session the request named, and its purpose header.
+    /// Mode A: the session andromedad confirmed for the request, and its
+    /// purpose header (as one of T02's names).
     pub session: Option<andromeda_core::SessionId>,
+    /// What `X-Andromeda-Session` said, recorded in `data` only while no
+    /// session is confirmed: a token cannot put a refusal into another
+    /// session's records (#216 review).
+    pub claimed_session: Option<String>,
     pub purpose: Option<String>,
     /// The status the client got.
     pub status: Option<u16>,
@@ -350,6 +355,11 @@ impl RequestAudit {
                 "stream": self.stream,
                 "attribution": if self.session.is_some() { "session" } else { "unattributed" },
                 "session": self.session.map(|session| session.to_string()),
+                "claimed_session": self
+                    .claimed_session
+                    .as_deref()
+                    .filter(|_| self.session.is_none())
+                    .map(clip),
                 "token_label": self.token_label.map(TokenLabel::as_str),
                 "purpose": self.purpose.as_deref().map(clip),
                 "status": self.status,
