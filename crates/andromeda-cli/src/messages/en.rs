@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    Code, DoctorMsg, FootprintItem, FootprintNote, Membership, Msg, Step, Who, bytes, grouped,
+    Code, DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, Membership, Msg, Step, Who,
+    bytes, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -270,7 +271,96 @@ pub(super) fn render(message: &Msg) -> String {
             found.as_deref().unwrap_or("(none)")
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
+        Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+    }
+}
+
+fn exec(message: &ExecMsg) -> String {
+    let look_up = |exec: &Option<String>| match exec {
+        Some(id) => format!(" Look for exec {id} in the audit log."),
+        None => String::new(),
+    };
+    match message {
+        ExecMsg::NotRun => "The command did not run.".to_owned(),
+        ExecMsg::Invalid { detail } => {
+            format!("the command cannot be sent to the executor: {detail}")
+        }
+        ExecMsg::Forwarded { signal } => {
+            format!("sent SIG{signal} to the command; press Ctrl-C again to kill it")
+        }
+        ExecMsg::KillSent => "sent SIGKILL to the command; press Ctrl-C again to disconnect \
+                              (the executor then kills whatever is left)"
+            .to_owned(),
+        ExecMsg::SignalFailed { signal, detail } => {
+            format!("could not send SIG{signal} to the command: {detail}")
+        }
+        ExecMsg::Truncated {
+            streamed_bytes,
+            stdout,
+            stderr,
+        } => {
+            let mut text = "output truncated".to_owned();
+            if let Some(bytes) = streamed_bytes {
+                let _ = write!(text, " after {bytes} bytes");
+            }
+            match (stdout, stderr) {
+                (Some(stdout), Some(stderr)) => {
+                    let _ = write!(
+                        text,
+                        "; the executor kept the rest in {stdout} and {stderr}"
+                    );
+                }
+                _ => text.push_str("; the executor kept the rest"),
+            }
+            text
+        }
+        ExecMsg::SpillDropped { bytes } => {
+            format!("{bytes} bytes of output past the executor's spill limit were dropped")
+        }
+        ExecMsg::SpawnFailed {
+            code,
+            step,
+            message,
+        } => format!("the command could not be started ({code} at {step}): {message}"),
+        ExecMsg::Ended { end, signal } => {
+            let what = match end {
+                ExecEnd::Signaled => "the command was killed by a signal".to_owned(),
+                ExecEnd::Timeout => "the command reached its time limit and was stopped".to_owned(),
+                ExecEnd::CpuLimit => "the command reached its CPU-time limit".to_owned(),
+                ExecEnd::Oom => "the command ran out of memory and was killed".to_owned(),
+                ExecEnd::Killed => "the command was killed on request".to_owned(),
+                ExecEnd::Stopped => "the command was ended by an emergency stop".to_owned(),
+                ExecEnd::PostureChanged => "the command was stopped because a new personal data \
+                                            mount appeared and the sandbox is rebuilt"
+                    .to_owned(),
+                ExecEnd::ClientDisconnected => {
+                    "the executor stopped the command because this client went quiet".to_owned()
+                }
+                ExecEnd::HelperLost => {
+                    "the executor lost its sandbox helper; the command's outcome is unknown"
+                        .to_owned()
+                }
+                ExecEnd::Other(reason) => format!("the command ended: {reason}"),
+            };
+            match signal {
+                Some(signal) => format!("{what} (SIG{signal})"),
+                None => what,
+            }
+        }
+        ExecMsg::Interrupted { exec, detail } => format!(
+            "the exec stream broke off ({detail}); the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
+        ExecMsg::NoExit { exec } => format!(
+            "the exec stream ended without an exit event; the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
+        ExecMsg::Undecodable { exec } => format!(
+            "the executor sent output that could not be decoded; the CLI stopped reading, and \
+             the command's outcome is unknown.{}",
+            look_up(exec)
+        ),
     }
 }
 
