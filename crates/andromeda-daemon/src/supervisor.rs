@@ -323,11 +323,29 @@ impl ServiceAudit for AuditLog {
     }
 }
 
-/// Builds the spawn request for a service (the boot sequence supplies one
-/// that knows the posture, the helper's capabilities and LISA's
-/// environment, T11).
+/// Why a spawn request could not be built for one attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// Something the request needs is not there yet (the model gateway for
+    /// LISA's environment): retried at the longest backoff, not counted as
+    /// a crash, like an unreachable helper.
+    Unavailable(String),
+    /// The request would be wrong (an environment T11 refuses): a failed
+    /// attempt, counted toward the crash loop.
+    Refused(String),
+}
+
+/// Builds the spawn request for each start of a service (the boot sequence
+/// supplies one that knows the posture and LISA's environment, T11, which
+/// is new for every start).
 pub trait ServiceRequests: Send + Sync + 'static {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest;
+    /// # Errors
+    /// The request cannot be built for this attempt.
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>>;
 }
 
 /// The plain request of T06 §4.3.4 for a service: `kind = service`,
@@ -348,7 +366,20 @@ pub struct BasicRequests {
 const SERVICE_WALL_SECONDS: u32 = 14_400;
 
 impl ServiceRequests for BasicRequests {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
+        let request = self.plain(service, spawn_id);
+        Box::pin(async move { Ok(request) })
+    }
+}
+
+impl BasicRequests {
+    /// The request T06 §4.3.4 describes for `service`.
+    #[must_use]
+    pub fn plain(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
         let (account, default_profile) = match service.account {
             ServiceAccount::Harness => (Account::Harness, "service-lisa"),
             ServiceAccount::Tool => (Account::Tool, "desktop"),
@@ -912,10 +943,19 @@ impl Service {
             s.next_restart_in_ms = None;
             s.detail = None;
         });
-        let request = self.requests.request(&self.spec, SpawnId::new());
+        let request = match self.requests.request(&self.spec, SpawnId::new()).await {
+            Ok(request) => request,
+            Err(RequestError::Unavailable(why)) => return End::Unavailable(why),
+            Err(RequestError::Refused(why)) => {
+                return End::Failed {
+                    ran: None,
+                    error: format!("the request was refused: {why}"),
+                };
+            }
+        };
         let mut process = match self.launch.spawn(request).await {
             Ok(p) => p,
-            Err(e) => return End::Unavailable(e),
+            Err(e) => return End::Unavailable(format!("the helper is unavailable: {e}")),
         };
         let timeout = Duration::from_secs(u64::from(self.spec.ready.timeout_seconds));
         let start_deadline = Instant::now() + timeout;
@@ -1110,9 +1150,7 @@ impl Service {
                     .await;
             }
             End::Unavailable(error) => {
-                return self
-                    .retry_uncounted(format!("the helper is unavailable: {error}"))
-                    .await;
+                return self.retry_uncounted(error).await;
             }
             End::Refused { code, message } => (None, format!("refused ({code}): {message}")),
             End::Failed { ran, error } => (ran, error),

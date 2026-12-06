@@ -1039,27 +1039,37 @@ async fn step_8_activates_a_generation_and_refuses_without_one() {
 /// with one Andromeda-domain file at `path`, and make it current; `good`
 /// stays where it was. Returns the file's object.
 fn write_generation(home: &Path, n: u64, path: &str, content: &str) -> PathBuf {
+    write_generation_files(home, n, &[(path, content)]).remove(0)
+}
+
+/// [`write_generation`] with several files; their objects, in order.
+fn write_generation_files(home: &Path, n: u64, files: &[(&str, &str)]) -> Vec<PathBuf> {
     use andromeda_core::{ChangeId, GenerationId};
     use andromeda_harness::store::{
         Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source,
     };
     let g = |n| GenerationId::new(n).unwrap();
     let store = GenerationStore::open(&home.join("generations")).unwrap();
-    let sha256 = store.objects().put(content.as_bytes()).unwrap();
-    let object = store.objects().path(&sha256);
-    let lock = store.lock().unwrap();
-    let manifest = Manifest {
-        generation: g(n),
-        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
-        entries: vec![Entry {
+    let mut objects = Vec::new();
+    let mut entries = Vec::new();
+    for (path, content) in files {
+        let sha256 = store.objects().put(content.as_bytes()).unwrap();
+        objects.push(store.objects().path(&sha256));
+        entries.push(Entry {
             domain: Domain::Andromeda,
-            path: path.into(),
+            path: (*path).into(),
             op: EntryOp::Put {
                 sha256,
                 mode: 0o644,
                 size: content.len() as u64,
             },
-        }],
+        });
+    }
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries,
     };
     let meta = Meta {
         generation: g(n),
@@ -1079,7 +1089,7 @@ fn write_generation(home: &Path, n: u64, path: &str, content: &str) -> PathBuf {
     };
     store.write(&lock, &manifest, &meta).unwrap();
     store.set_current(&lock, g(n)).unwrap();
-    object
+    objects
 }
 
 /// #274 review: a current generation that cannot be materialized (an
@@ -1291,5 +1301,275 @@ async fn a_safe_mode_marker_at_start_holds_its_service() {
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
     assert_eq!(health["status"], "safe_mode");
     assert!(health["safe_mode"]["service"].is_null());
+    kernel.stop("test").await;
+}
+
+/// A helper for step 13's tests: records every spawn; each process starts
+/// and exits with 1 after `after` (or when signalled).
+struct StepHelper {
+    spawns: std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>,
+    after: std::time::Duration,
+}
+
+impl StepHelper {
+    fn new(after_ms: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            spawns: std::sync::Mutex::new(Vec::new()),
+            after: std::time::Duration::from_millis(after_ms),
+        })
+    }
+
+    fn spawned(&self) -> Vec<andromeda_executor::proto::SpawnRequest> {
+        self.spawns.lock().unwrap().clone()
+    }
+}
+
+impl andromeda_daemon::supervisor::Launch for StepHelper {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ExitInfo, ServiceEvent, ServiceProcess};
+        self.spawns.lock().unwrap().push(request);
+        let after = self.after;
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let (signals, mut signal_rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx.send(ServiceEvent::Started { pid: Some(7) }).await;
+                tokio::select! {
+                    () = tokio::time::sleep(after) => {}
+                    _ = signal_rx.recv() => {}
+                }
+                let _ = tx
+                    .send(ServiceEvent::Exited(ExitInfo {
+                        code: Some(1),
+                        signal: None,
+                        oom_kill: false,
+                    }))
+                    .await;
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// Steps 10–11 for the tests: a new token for every start, counted.
+struct Tokens {
+    issued: std::sync::atomic::AtomicUsize,
+    extra: Vec<(String, String)>,
+}
+
+impl andromeda_daemon::start::LisaEnvSource for Tokens {
+    fn for_next_start(
+        &self,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<andromeda_daemon::start::LisaEnv, String>>
+    {
+        let n = self
+            .issued
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let mut set = vec![("ANTHROPIC_API_KEY".to_owned(), format!("token-{n}"))];
+        set.extend(self.extra.iter().cloned());
+        Box::pin(async move {
+            Ok(andromeda_daemon::start::LisaEnv {
+                set,
+                unset: vec!["OPENAI_ORG_ID".into()],
+                web_token: "ab".repeat(32),
+            })
+        })
+    }
+}
+
+fn tokens(extra: &[(&str, &str)]) -> std::sync::Arc<Tokens> {
+    std::sync::Arc::new(Tokens {
+        issued: std::sync::atomic::AtomicUsize::new(0),
+        extra: extra
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    })
+}
+
+async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// T04-6 part 2 (step 13): the supervisor starts the built-in `lisa` as
+/// the harness account (T11 §4.2.2), with T11 §4.2.3's environment built
+/// for **each** start from a token steps 10–11 issue anew (the first
+/// start's token is not the second's), only the gateway as its network,
+/// and never anything inherited.
+#[tokio::test]
+async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
+    use andromeda_executor::proto::Account;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let source = tokens(&[]);
+    kernel.gateway = andromeda_daemon::start::GatewayStart {
+        lisa: std::sync::Arc::clone(&source)
+            as std::sync::Arc<dyn andromeda_daemon::start::LisaEnvSource>,
+    };
+    let helper = StepHelper::new(50);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    wait_until("two starts of lisa", || helper.spawned().len() >= 2).await;
+    let spawns = helper.spawned();
+    let first = &spawns[0];
+    assert_eq!(first.label, "service:lisa");
+    assert_eq!(first.account, Account::Harness);
+    assert_eq!(first.network, andromeda_core::NetworkNeed::GatewayOnly);
+    assert_eq!(first.args[first.args.len() - 1], "--no-idle");
+    assert_eq!(first.env["ANTHROPIC_API_KEY"], "token-1");
+    assert_eq!(first.env["LISA_WEB_TOKEN"], "ab".repeat(32));
+    assert_eq!(first.env["LISA_PORT"], "5757");
+    assert!(!first.env.contains_key("NODE_OPTIONS"));
+    assert_eq!(spawns[1].env["ANTHROPIC_API_KEY"], "token-2", "a new token");
+    let status = kernel.supervisor.as_ref().unwrap().status();
+    assert!(status.iter().any(|s| s.name == "lisa" && s.critical));
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// Step 13 starts nothing without a helper (step 7), during an emergency
+/// stop (T04 §4.3), and never the service safe mode holds (T04-12).
+#[tokio::test]
+async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.start_services();
+    assert!(kernel.supervisor.is_none(), "no helper");
+    kernel.stop("test").await;
+
+    fs::write(f.kernel().join("stopped"), b"{}").unwrap();
+    let mut kernel = f.boot().await.unwrap();
+    let helper = StepHelper::new(50);
+    kernel.gateway = andromeda_daemon::start::GatewayStart { lisa: tokens(&[]) };
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    assert!(kernel.supervisor.is_none(), "stopped");
+    kernel.stop("test").await;
+    fs::remove_file(f.kernel().join("stopped")).unwrap();
+
+    fs::write(
+        f.kernel().join("safe-mode"),
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","reason":"crash_loop",
+            "restarts":5,"window_seconds":300,"last_exit":null,"generation":1,"good":1,
+            "auto_rollback":null}"#,
+    )
+    .unwrap();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.gateway = andromeda_daemon::start::GatewayStart { lisa: tokens(&[]) };
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    assert!(supervisor.status().iter().all(|s| s.name != "lisa"), "held");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(helper.spawned().len(), 0);
+    kernel.stop("test").await;
+}
+
+/// LISA waits for the gateway (steps 10–11) without counting crashes, and
+/// is never started with an environment T11 refuses (here one carrying
+/// `NODE_OPTIONS`): that attempt fails and counts.
+#[tokio::test]
+async fn lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment() {
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let helper = StepHelper::new(50);
+    // No gateway yet (the default stub).
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let lisa = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .unwrap()
+    };
+    wait_until("lisa to wait", || lisa().state == ServiceState::Backoff).await;
+    assert!(
+        lisa().detail.unwrap_or_default().contains("gateway"),
+        "{:?}",
+        lisa().detail
+    );
+    assert_eq!(lisa().restarts_in_window, 0, "not a crash");
+    assert_eq!(helper.spawned().len(), 0);
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+
+    let mut kernel = f.boot().await.unwrap();
+    kernel.gateway = andromeda_daemon::start::GatewayStart {
+        lisa: tokens(&[("NODE_OPTIONS", "--require /tmp/x.js")]),
+    };
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let lisa = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .unwrap()
+    };
+    wait_until("a counted failure", || lisa().restarts_in_window >= 1).await;
+    assert!(
+        lisa().detail.unwrap_or_default().contains("refused"),
+        "{:?}",
+        lisa().detail
+    );
+    assert_eq!(helper.spawned().len(), 0, "never started");
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// The generation's own services start too, with no network; one that does
+/// not parse is left out, and `lisa` still starts.
+#[tokio::test]
+async fn step_13_starts_the_generations_services() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        // Sorted by path, as a manifest must be.
+        &[
+            ("services/broken.toml", "this is not toml ["),
+            (
+                "services/web.toml",
+                "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+                 cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+            ),
+        ],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    assert!(f.home().join("harness/services/web.toml").exists());
+    kernel.gateway = andromeda_daemon::start::GatewayStart { lisa: tokens(&[]) };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    wait_until("both", || helper.spawned().len() >= 2).await;
+    let spawns = helper.spawned();
+    let web = spawns.iter().find(|s| s.label == "service:web").unwrap();
+    assert_eq!(web.network, andromeda_core::NetworkNeed::None);
+    assert!(spawns.iter().any(|s| s.label == "service:lisa"));
+    let names: Vec<String> = kernel
+        .supervisor
+        .as_ref()
+        .unwrap()
+        .status()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
     kernel.stop("test").await;
 }

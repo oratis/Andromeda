@@ -194,9 +194,19 @@ change_ttl_seconds = 86400              # 变更类（F04）
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
 **现状（T04-4 第一至第三部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务与关闭；
-第 7 步、第 8 步的其余部分（启动计数、回退、恢复，见下）、第 10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
-在那之前 `daemon.started.data.pending_steps` 列出它们（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务、第 13 步与关闭；
+其余各步在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
+各待做步骤的负责方（协调方，2026-12-06）：第 7 步（特权助手与姿态）Track B（T07）；第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；
+第 10–11 步（模型网关与 LISA 的令牌）Track C（T05）；第 13 步 Track A（T04-6 第二部分，见下）；第 14 步（调度器）Track A（T04-9）。
+第 7 步与第 10–11 步交给第 13 步的接口在 [`start.rs`](../../../crates/andromeda-daemon/src/start.rs)（`HelperStart`、`GatewayStart`），它们接入之前由 `helper_unavailable` 与 `NoGateway` 代替。
+
+- **第 13 步**（T04-6 第二部分）：在 `serve` 里、控制 socket 绑定之后（LISA 要连它）运行，路由在它之后建，所以 `/v2/services` 看得到监督器（`Booted.supervisor`）。
+  没有助手（第 7 步）或处于紧急停止时什么都不拉起；否则监督器管内置的 `lisa`（T11 §4.2.2：harness 账户、`service-lisa` 档位、关键服务、`127.0.0.1:5757/healthz` 就绪、TERM 与 10 秒宽限）
+  与当前代际的 `harness/services/*.toml`（解析失败的单个服务记日志后略去；整组不合法时只拉起 `lisa`），略去安全模式扣住的服务（T04-12），并让安全模式的 `watch` 盯住关键服务的失败。
+  请求由 `KernelRequests` 构造：代际里的服务按 T06 §4.3.4、没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
+  `ServiceRequests` 因此改为异步、可失败：网关不在（`Unavailable`）按助手不可用处理（最长退避、不计入崩溃窗口），T11 拒绝的环境（`Refused`）算一次失败。
+  要求（`Requirements`）是助手报告具备的全部隔离机制，某个机制失效时派生失败而不是在没有它的情况下运行。关闭时在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
+  测试在 `tests/boot.rs`（`step_13_*`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）。没有做：T11 §4.2.4 的预检 P1、P5（读 `package.json`、`node --version`、就绪后的 API 版本），随 Track C 的 T11 接线；服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
   daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
@@ -805,6 +815,7 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-4 | 启动与关闭序列、单实例锁、可读的失败说明 | T03、T07、T08 的最小接口 | M1 | 3 人日 |
 | T04-5 | 把 `/v1/tasks` 挂到新端点表上，保持 wire 不变；会话端点接线时把 T05 的已存密钥匹配器交给会话服务，harness 文本（`reference`、`error`、证据）落盘与写审计前把命中替换为 `[REDACTED:<名>]`（T03 §4.13；审计带哈希链，写进去的密钥以后删不掉） | T04-3、T05 | M1 | 1 人日 |
 | T04-6 | 监督器：状态机、退避、日志采集、就绪探测 | T06 的派生协议 | M1 | 5 人日 |
+| T04-6 第二部分 | 启动序列第 13 步：启动时运行监督器、内置 `lisa` 的服务请求（T11 的环境、每次启动轮换的网关令牌）、按姿态与助手能力构造请求；v0.2.0 必需（协调方，2026-12-06） | 第 7 步（T07）、第 10–11 步（T05）的输出接口 | M1 | 3 人日 |
 | T04-7 | `andromeda-init` | T06 的启动器 | M1 | 3 人日 |
 | T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |

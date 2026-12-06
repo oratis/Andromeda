@@ -74,6 +74,7 @@ dependencies = [
  "andromeda-executor",
  "andromeda-gateway",
  "andromeda-harness",
+ "andromeda-lisa",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
