@@ -113,10 +113,24 @@ impl UsageLedger for Kept {
 }
 
 /// The shipped registry, plus `extra`, pointed at the mock: `port` after
-/// each `https` host, and `network = "local"` for each such provider.
+/// each `https` host, and `network = "local"` for each such provider. A
+/// local provider defaults to `require_stream_usage = false`, so the
+/// OpenAI-family ones say `true` as their public selves do, and G-D1 runs
+/// the shipped `include_usage` check (#246 review).
 fn pointed_at_mock(port: u16, extra: &str) -> String {
     let mut out = String::new();
+    let mut family = "";
     for line in SHIPPED.lines().chain(extra.lines()) {
+        if line.starts_with("[[provider]]") {
+            family = "";
+        }
+        if let Some(rest) = line.strip_prefix("family = \"") {
+            family = if rest.starts_with("openai\"") {
+                "openai"
+            } else {
+                "other"
+            };
+        }
         let Some(rest) = line.strip_prefix("base_url = \"https://") else {
             out.push_str(line);
             out.push('\n');
@@ -127,6 +141,9 @@ fn pointed_at_mock(port: u16, extra: &str) -> String {
         let slash = if path.is_empty() { "" } else { "/" };
         let _ = writeln!(out, "base_url = \"https://{host}:{port}{slash}{path}\"");
         out.push_str("network = \"local\"\n");
+        if family == "openai" {
+            out.push_str("require_stream_usage = true\n");
+        }
     }
     out
 }
@@ -505,10 +522,12 @@ async fn every_provider_streams_a_reply_and_a_tool_call() {
             .filter(|record| record.provider.as_str() == provider)
             .collect();
         assert_eq!(mine.len(), 2, "{provider}: {kept:?}");
-        let tokens: Vec<(u64, u64)> = mine
+        // In either order: the two records may reach the ledger out of turn.
+        let mut tokens: Vec<(u64, u64)> = mine
             .iter()
             .map(|record| (record.usage.tokens_in, record.usage.tokens_out))
             .collect();
+        tokens.sort_unstable();
         assert_eq!(tokens, [(120, 24), (180, 9)], "{provider}");
         assert!(mine.iter().all(|record| record.source == Source::Stream));
         // The provider saw its own key through its own header.
@@ -576,14 +595,66 @@ fn the_new_provider_is_only_registry_text() {
         .expect("acme from providers.toml");
     // Not one of the native paths: under /compat/, as every added one.
     assert_eq!(acme.gateway_path(), "/compat/acme");
+    // Like the shipped OpenAI-family providers, it requires stream usage
+    // (#246 review: the mock's `network = "local"` must not switch it off).
+    for (id, _, family) in PROVIDERS {
+        if family == "openai" {
+            let provider = added
+                .providers()
+                .iter()
+                .find(|p| p.id.as_str() == id)
+                .unwrap();
+            assert!(provider.require_stream_usage, "{id}");
+        }
+    }
+    // G-D3 routes `chat` to it (T05 §6).
+    let routed = compile_models(
+        &pointed_at_mock(443, ACME),
+        None,
+        Some("schema = 1\n[routes]\nchat = { provider = \"acme\", model = \"gpt-mock-smoke\" }\n"),
+        &SecretIndex::default(),
+    )
+    .unwrap()
+    .0;
+    assert!(routed.routes().admits(&acme.id, "gpt-mock-smoke"));
     assert_eq!(
         added.providers().iter().count(),
         shipped.providers().iter().count() + 1
     );
 }
 
+/// Standard base64 of `bytes` without padding.
+fn base64(bytes: &[u8]) -> String {
+    const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(STANDARD[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The base64 characters that encode only `key`'s bits when it sits `offset`
+/// bytes into a larger block (`Basic base64(user:key)`, an encoded JSON
+/// error): the characters shared with a neighbouring byte are cut off at
+/// both ends, so the run is found whatever surrounds it (#246 review).
+fn base64_inside(key: &[u8], offset: usize) -> String {
+    let mut padded = vec![0_u8; offset];
+    padded.extend_from_slice(key);
+    let encoded = base64(&padded);
+    let first = (8 * offset).div_ceil(6);
+    let last = 8 * (offset + key.len()) / 6;
+    encoded[first..last.min(encoded.len())].to_owned()
+}
+
 /// Every way a key could be written down: as is, base64 (standard and
-/// URL-safe, with and without padding) and hex (both cases).
+/// URL-safe, with and without padding, and at each of the three alignments
+/// inside a larger block) and hex (both cases).
 fn spellings(key: &str) -> Vec<String> {
     const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = key.as_bytes();
@@ -608,7 +679,7 @@ fn spellings(key: &str) -> Vec<String> {
     });
     // The uuid alone marks the key even when the prefix is cut off.
     let marker = key.rsplit('-').next().unwrap_or(key).to_owned();
-    vec![
+    let mut all = vec![
         key.to_owned(),
         base64,
         unpadded,
@@ -616,7 +687,13 @@ fn spellings(key: &str) -> Vec<String> {
         hex.clone(),
         hex.to_ascii_uppercase(),
         marker,
-    ]
+    ];
+    for offset in 0..3 {
+        let inside = base64_inside(bytes, offset);
+        all.push(inside.replace('+', "-").replace('/', "_"));
+        all.push(inside);
+    }
+    all
 }
 
 /// G-D2 (T05 §6): canary keys, one per provider, go through whole
@@ -629,7 +706,7 @@ fn spellings(key: &str) -> Vec<String> {
 async fn a_canary_key_appears_nowhere() {
     let harness = start().await;
     let mut seen = String::new();
-    for (provider, _, family) in PROVIDERS {
+    for (provider, host, family) in PROVIDERS {
         for scenario in [
             "g_d1_stream_and_tool",
             "upstream_auth_echo",
@@ -643,16 +720,16 @@ async fn a_canary_key_appears_nowhere() {
                 let _ = write!(seen, "{}\n{}\n", reply.head, reply.body);
                 assert_ne!(reply.status, 0, "{provider} {scenario}: no answer");
             }
+            // This provider's mock got this scenario with its real key, so
+            // the search below has something to find (#246 review: per
+            // provider and scenario, not once for the whole run).
+            assert!(
+                harness.mock.requests().iter().any(|r| r.host == *host
+                    && r.scenario.as_deref() == Some(scenario)
+                    && r.auth.as_ref().is_some_and(|auth| auth.ok)),
+                "{provider} {scenario}: the mock never saw the key"
+            );
         }
-        // The provider did receive the key: the check below is not vacuous.
-        assert!(
-            harness
-                .mock
-                .requests()
-                .iter()
-                .any(|r| r.auth.as_ref().is_some_and(|auth| auth.ok)),
-            "{provider}"
-        );
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     for entry in harness.audit.0.lock().unwrap().iter() {
@@ -661,15 +738,6 @@ async fn a_canary_key_appears_nowhere() {
     for record in harness.ledger.0.lock().unwrap().iter() {
         let _ = writeln!(seen, "{record:?}");
     }
-    // The echoing scenarios did put the key in front of the gateway.
-    assert!(
-        harness
-            .mock
-            .requests()
-            .iter()
-            .any(|r| r.scenario.as_deref() == Some("upstream_auth_echo")),
-        "the echo scenarios ran"
-    );
     for (provider, key) in &harness.keys {
         for spelling in spellings(key) {
             assert!(
@@ -703,4 +771,20 @@ async fn each_provider_has_its_own_key() {
         harness.keys.iter().map(|(_, key)| key.as_str()).collect();
     assert_eq!(keys.len(), PROVIDERS.len());
     assert!(harness.key("acme").starts_with("sk-andromeda-canary-"));
+}
+
+/// #246 review: the search finds a key inside a larger base64 block, at any
+/// alignment (Basic auth, an encoded JSON error), not only on its own.
+#[test]
+fn a_key_is_found_inside_a_larger_base64_block() {
+    let key = "sk-andromeda-canary-0f1e2d3c";
+    for prefix in ["", "u:", "user:", "{\"key\":\""] {
+        let block = base64(format!("{prefix}{key}\"}}").as_bytes());
+        assert!(
+            spellings(key)
+                .iter()
+                .any(|spelling| block.contains(spelling.as_str())),
+            "{prefix:?}: {block}"
+        );
+    }
 }
