@@ -2748,6 +2748,22 @@ async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
         .stop(Principal::Operator, Some("again".into()), now)
         .await;
     wait_until("stopped again", || state("lisa") == ServiceState::Stopped).await;
+    enter_safe_mode_for_lisa(&kernel, now).await;
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
+    wait_until("web again", || spawned("service:web") == 3).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        spawned("service:lisa"),
+        2,
+        "held by safe mode at the resume"
+    );
+    assert_eq!(state("lisa"), ServiceState::Stopped);
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// Safe mode entered for `lisa` (as its crash loop would), no rollback.
+async fn enter_safe_mode_for_lisa(kernel: &Booted, now: chrono::DateTime<chrono::Utc>) {
     let failure = andromeda_daemon::supervisor::CriticalFailure {
         service: "lisa".into(),
         restarts: 5,
@@ -2770,17 +2786,6 @@ async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
         )
         .await
         .unwrap();
-    let _ = kernel.emergency.resume(Principal::Operator, now).await;
-    wait_until("web again", || spawned("service:web") == 3).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(
-        spawned("service:lisa"),
-        2,
-        "held by safe mode at the resume"
-    );
-    assert_eq!(state("lisa"), ServiceState::Stopped);
-    supervisor.stop_all().await;
-    kernel.stop("test").await;
 }
 
 /// T11 §4.2.4 P1: a LISA that is not the locked version is `failed` at
