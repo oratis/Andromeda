@@ -470,6 +470,29 @@ andromeda exec [--cwd <DIR>] [--env <K=V>]… [--network none|gateway_only|allow
 请求体与 NDJSON 事件的定义在 [T06](./T06-executor.md)。`--json` 时把事件流原样输出。
 按下 Ctrl-C 时 CLI 发 `POST /v2/exec/{id}/signal`，第二次 Ctrl-C 发 KILL。v0.2 不转发 stdin。
 
+现状（T10-8，[`cmd/exec.rs`](../../../crates/andromeda-cli/src/cmd/exec.rs)）：
+
+- 请求体按 T06 §4.12.1 的 operator 一栏：没有 `session`、`call`，`stdin: "none"`、`tty: false`，没有 `--profile` 时不带 `profile`（取 `[exec].default_profile`）。
+  `--cwd` 缺省取当前目录，相对路径按当前目录补全（`andromedad` 再规范化）；程序名带 `/` 又不以 `/` 开头（`./build.sh`）时接在 `cwd` 后面，因为执行器只接受 `PATH` 上的名字或绝对路径，`..` 留给内核解析，与本地一样。
+  没有 `--env` 时环境为 `minimal`，有时为 `explicit`，同名取最后一个。`--network` 缺省 `none`。
+  没给的限额按策略的上限去要：`wall_seconds` 为 `u32::MAX`（给了 `--timeout` 就取它，至少 1），`output_bytes` 为 `u64::MAX`，内存、进程数、CPU 时间为 `null`，
+  执行器逐项与 `[exec].max`、`[ceiling]` 取小（T06 §4.12.2 第 5 步）。发出之前用 `andromeda_core` 的同一个校验器检查动作（保留的环境变量名、程序名、路径），不合格是用法错误，什么都不发。
+- 输出：`stdout`、`stderr` 的块（`data` 或 `data_b64`）按字节原样写出，不转义：这是操作员自己的命令的输出，与在本地运行一样。
+  CLI 自己说的话（截断与落盘位置、非正常结束的原因、启动失败、信号已发出）走消息目录，其中来自守护进程的字段先过 `sanitize_line`。
+  `--json` 时 stdout 逐行原样输出事件（`NdjsonStream::next_line` 交出收到的字节，不重新序列化），stderr 不加人读文字。
+  截断提示受 `-q` 压制；非正常结束（`timeout`、`oom`、`stopped` 等）与启动失败的说明不受 `-q` 影响。
+- 退出码：命令自己的退出码；被信号 n 结束时 128+n（`exit.signal` 按本机的编号）；`spawn_failed` 透传它的 125、126、127。CLI 自己的失败：
+  用法错误照 §4.4 退出 2（clap 与上面的本地校验，命令没有发出）；守护进程拒绝（任何非 2xx）退出 126，说明末尾加“命令没有运行”；
+  连不上、API 版本不符、应答之前连接关闭退出 125，同样说明没有运行；已被接受之后流中断，或流正常结束却没有 `exit` 事件，退出 125，说明结果未知并给出 exec ID 供查审计（§4.10）；
+  stdout 被关闭（接到 `head`）时退出 141，即被 SIGPIPE 杀死的程序的退出码，断开连接让执行器按 `client_disconnected` 杀掉命令。
+- 信号：第一次 SIGINT（Ctrl-C）、SIGTERM、SIGHUP 按原名转发（`INT`、`TERM`、`HUP`，`target: "group"`），第二次发 `KILL`，之后继续读到 `exit` 事件，退出码反映实际结局；
+  第三次直接断开并以 128+n 退出，执行器杀掉剩下的进程。`accepted` 之前没有可发信号的对象，第一次就断开。
+  exec ID 来自守护进程的应答，只有 UUID 的字符（字母、数字、`-`，至多 64 字节）才会被放进 `/v2/exec/{id}/signal` 的路径，`..` 或带 `/`、`%` 的 ID 不会被送回去。
+- 测试：[`tests/exec.rs`](../../../crates/andromeda-cli/tests/exec.rs) 对着脚本化的守护进程覆盖：整个请求体逐字段比对、各选项、按字节透传与退出码、`--json` 逐字节、三种信号的转发与 `KILL`、第三次断开、接受之前的信号、
+  敌意的 exec ID 不被送回（对抗测试）、五种拒绝（人读与 `--json`）、连不上、三种流中断、启动失败及其文字的转义、各种非正常结束、截断与 `-q`、关闭的 stdout、十种用法错误都不发出请求。
+- 尚未：`andromedad` 的路由还没有接上 `/v2/exec`（端点表里有，`boot.rs` 只路由 health、whoami、secrets 与 `/v1/tasks`），所以对着真的守护进程今天得到 404，退出 126。
+  接上之后补镜像里的端到端测试。
+
 #### 4.6.8 `gate` 与 `mcp serve`
 
 ```text

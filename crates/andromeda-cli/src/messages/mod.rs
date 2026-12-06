@@ -268,6 +268,87 @@ pub(crate) enum Msg {
     UnreadableResponse { detail: String },
     /// The request could not be built.
     InvalidRequest { detail: String },
+    /// `andromeda exec` (T10 §4.6.7).
+    Exec(ExecMsg),
+}
+
+/// The messages of `andromeda exec` (T10 §4.6.7). Text from the daemon
+/// (paths, codes, messages, signal names) arrives sanitized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExecMsg {
+    /// Appended to a failure before the executor accepted the command.
+    NotRun,
+    /// The command failed a local check and was not sent (`detail` is the
+    /// shared action validator's own description).
+    Invalid { detail: String },
+    /// The first Ctrl-C (or TERM, HUP) was forwarded as this signal.
+    Forwarded { signal: &'static str },
+    /// The second one sent KILL.
+    KillSent,
+    /// Forwarding a signal failed.
+    SignalFailed {
+        signal: &'static str,
+        detail: String,
+    },
+    /// Output past the response limit went to the spill files.
+    Truncated {
+        streamed_bytes: Option<u64>,
+        stdout: Option<String>,
+        stderr: Option<String>,
+    },
+    /// Spilled output past the spill limit was dropped.
+    SpillDropped { bytes: u64 },
+    /// The executor could not start the command.
+    SpawnFailed {
+        code: String,
+        step: String,
+        message: String,
+    },
+    /// The command ended other than by exiting; `signal` without `SIG`.
+    Ended {
+        end: ExecEnd,
+        signal: Option<String>,
+    },
+    /// The stream broke off: the outcome is unknown.
+    Interrupted {
+        exec: Option<String>,
+        detail: String,
+    },
+    /// The stream ended without its `exit` event.
+    NoExit { exec: Option<String> },
+}
+
+/// `exit.reason` other than `exited` and `spawn_failed` (T06 §4.12.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExecEnd {
+    Signaled,
+    Timeout,
+    CpuLimit,
+    Oom,
+    Killed,
+    Stopped,
+    PostureChanged,
+    ClientDisconnected,
+    HelperLost,
+    /// A reason this CLI does not know, sanitized.
+    Other(String),
+}
+
+impl ExecEnd {
+    pub(crate) fn from_wire(reason: &str) -> Self {
+        match reason {
+            "signaled" => Self::Signaled,
+            "timeout" => Self::Timeout,
+            "cpu_limit" => Self::CpuLimit,
+            "oom" => Self::Oom,
+            "killed" => Self::Killed,
+            "stopped" => Self::Stopped,
+            "posture_changed" => Self::PostureChanged,
+            "client_disconnected" => Self::ClientDisconnected,
+            "helper_lost" => Self::HelperLost,
+            other => Self::Other(crate::output::sanitize_line(other)),
+        }
+    }
 }
 
 impl Msg {
@@ -320,11 +401,100 @@ mod tests {
             Msg::ApiVersionMismatch { .. } => "ApiVersionMismatch",
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
+            Msg::Exec(_) => "Exec",
         }
     }
 
+    /// The `exec` variant's name, for the coverage test.
+    fn exec_variant(message: &ExecMsg) -> &'static str {
+        match message {
+            ExecMsg::NotRun => "NotRun",
+            ExecMsg::Invalid { .. } => "Invalid",
+            ExecMsg::Forwarded { .. } => "Forwarded",
+            ExecMsg::KillSent => "KillSent",
+            ExecMsg::SignalFailed { .. } => "SignalFailed",
+            ExecMsg::Truncated { .. } => "Truncated",
+            ExecMsg::SpillDropped { .. } => "SpillDropped",
+            ExecMsg::SpawnFailed { .. } => "SpawnFailed",
+            ExecMsg::Ended { .. } => "Ended",
+            ExecMsg::Interrupted { .. } => "Interrupted",
+            ExecMsg::NoExit { .. } => "NoExit",
+        }
+    }
+
+    const EXEC_VARIANTS: usize = 11;
+
+    /// One sample of every `exec` message and every branch inside one:
+    /// each end reason, with and without the optional fields.
+    fn exec_samples() -> Vec<ExecMsg> {
+        let exec = || Some("3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10".to_owned());
+        let mut samples = vec![
+            ExecMsg::NotRun,
+            ExecMsg::Invalid {
+                detail: "invalid or reserved environment variable name or value".into(),
+            },
+            ExecMsg::Forwarded { signal: "INT" },
+            ExecMsg::KillSent,
+            ExecMsg::SignalFailed {
+                signal: "KILL",
+                detail: "connection refused".into(),
+            },
+            ExecMsg::Truncated {
+                streamed_bytes: Some(1_048_576),
+                stdout: Some("/state/cache/exec/3f0c9a1e/stdout".into()),
+                stderr: Some("/state/cache/exec/3f0c9a1e/stderr".into()),
+            },
+            ExecMsg::Truncated {
+                streamed_bytes: None,
+                stdout: None,
+                stderr: None,
+            },
+            ExecMsg::SpillDropped { bytes: 4096 },
+            ExecMsg::SpawnFailed {
+                code: "not_found".into(),
+                step: "execve".into(),
+                message: "no such program: carg".into(),
+            },
+            ExecMsg::Interrupted {
+                exec: exec(),
+                detail: "no data for 120 s".into(),
+            },
+            ExecMsg::Interrupted {
+                exec: None,
+                detail: "connection reset by peer".into(),
+            },
+            ExecMsg::NoExit { exec: exec() },
+            ExecMsg::NoExit { exec: None },
+        ];
+        for end in [
+            ExecEnd::Signaled,
+            ExecEnd::Timeout,
+            ExecEnd::CpuLimit,
+            ExecEnd::Oom,
+            ExecEnd::Killed,
+            ExecEnd::Stopped,
+            ExecEnd::PostureChanged,
+            ExecEnd::ClientDisconnected,
+            ExecEnd::HelperLost,
+            ExecEnd::Other("rebooted".into()),
+        ] {
+            let signal = match end {
+                ExecEnd::HelperLost => None,
+                ExecEnd::Oom | ExecEnd::Killed => Some("KILL".to_owned()),
+                ExecEnd::Signaled => Some("SEGV".to_owned()),
+                _ => Some("TERM".to_owned()),
+            };
+            samples.push(ExecMsg::Ended { end, signal });
+        }
+        samples.push(ExecMsg::Ended {
+            end: ExecEnd::Signaled,
+            signal: None,
+        });
+        samples
+    }
+
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 28] = [
+    const VARIANTS: [&str; 29] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -353,6 +523,7 @@ mod tests {
         "ApiVersionMismatch",
         "UnreadableResponse",
         "InvalidRequest",
+        "Exec",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -523,6 +694,7 @@ mod tests {
             });
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
+        samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples
     }
 
@@ -531,6 +703,7 @@ mod tests {
         for message in samples() {
             let label = match &message {
                 Msg::Code { code } => format!("Code {}", code.wire()),
+                Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -544,6 +717,12 @@ mod tests {
     fn both_catalogs_match_their_golden_files() {
         crate::golden::assert_golden("messages.en.txt", &catalog(Lang::En));
         crate::golden::assert_golden("messages.zh.txt", &catalog(Lang::Zh));
+    }
+
+    #[test]
+    fn every_exec_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = exec_samples().iter().map(exec_variant).collect();
+        assert_eq!(sampled.len(), EXEC_VARIANTS, "{sampled:?}");
     }
 
     #[test]

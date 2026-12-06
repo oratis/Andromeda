@@ -61,11 +61,19 @@ impl Output {
     }
 
     /// Prints a note on stderr unless `--quiet`.
-    #[allow(dead_code)] // First used by `keys` and `doctor` (T10-5, T10-6).
     pub(crate) fn note(self, message: &Msg) {
         if !self.quiet {
             eprintln!("{}", self.render(message));
         }
+    }
+
+    /// Prints a warning on stderr, `--quiet` or not: it says how something
+    /// ended (an `exec` stopped by its time limit), not how it is going.
+    pub(crate) fn warn(self, message: &Msg) {
+        let mut text = self.render(message);
+        text.push('\n');
+        // Nothing sensible is left to do if stderr itself is gone.
+        let _ = std::io::stderr().write_all(text.as_bytes());
     }
 
     /// Reports a failure on stderr in the selected format. The message and

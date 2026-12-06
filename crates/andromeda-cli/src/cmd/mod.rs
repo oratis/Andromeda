@@ -1,6 +1,8 @@
 //! v2 commands (T10 §4.5). One function per command; each returns a
 //! [`CliError`] carrying its exit code.
 
+pub(crate) mod exec;
+
 use std::path::PathBuf;
 
 use serde_json::{Value, json};

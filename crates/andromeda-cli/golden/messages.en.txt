@@ -72,3 +72,27 @@
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
 [Code storage_unavailable] The state volume cannot be written (a full disk?), so nothing that must be audited can run: free space, then see `andromeda doctor`.
 [Code internal_error] andromedad failed internally: see its log, or run `andromeda doctor`.
+[Exec::NotRun] The command did not run.
+[Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
+[Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
+[Exec::KillSent] sent SIGKILL to the command; press Ctrl-C again to disconnect (the executor then kills whatever is left)
+[Exec::SignalFailed] could not send SIGKILL to the command: connection refused
+[Exec::Truncated] output truncated after 1048576 bytes; the executor kept the rest in /state/cache/exec/3f0c9a1e/stdout and /state/cache/exec/3f0c9a1e/stderr
+[Exec::Truncated] output truncated; the executor kept the rest
+[Exec::SpillDropped] 4096 bytes of output past the executor's spill limit were dropped
+[Exec::SpawnFailed] the command could not be started (not_found at execve): no such program: carg
+[Exec::Interrupted] the exec stream broke off (no data for 120 s); the command's outcome is unknown. Look for exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 in the audit log.
+[Exec::Interrupted] the exec stream broke off (connection reset by peer); the command's outcome is unknown.
+[Exec::NoExit] the exec stream ended without an exit event; the command's outcome is unknown. Look for exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 in the audit log.
+[Exec::NoExit] the exec stream ended without an exit event; the command's outcome is unknown.
+[Exec::Ended] the command was killed by a signal (SIGSEGV)
+[Exec::Ended] the command reached its time limit and was stopped (SIGTERM)
+[Exec::Ended] the command reached its CPU-time limit (SIGTERM)
+[Exec::Ended] the command ran out of memory and was killed (SIGKILL)
+[Exec::Ended] the command was killed on request (SIGKILL)
+[Exec::Ended] the command was ended by an emergency stop (SIGTERM)
+[Exec::Ended] the command was stopped because a new personal data mount appeared and the sandbox is rebuilt (SIGTERM)
+[Exec::Ended] the executor stopped the command because this client went quiet (SIGTERM)
+[Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
+[Exec::Ended] the command ended: rebooted (SIGTERM)
+[Exec::Ended] the command was killed by a signal
