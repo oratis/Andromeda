@@ -681,8 +681,9 @@ fn doctor(message: &DoctorMsg) -> String {
         },
         DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
         DoctorMsg::LimitsNotDelegated => "cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用\
-                                          （限额退回 rlimit）。要委派：以 --cgroupns=private 并给一个已委派、\
-                                          可写的 cgroup 启动容器，或改用 VM 单元"
+                                          （限额退回 rlimit）。默认的 Docker 容器无法委派；请改用 VM 单元\
+                                          （Delegate=yes），或把 [spawner] cgroup_base 设为一个属 root、\
+                                          cpu、memory 与 pids 控制器可用的子树"
             .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,

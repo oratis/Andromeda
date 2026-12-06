@@ -1425,8 +1425,15 @@ mod tests {
         );
         for language in [crate::messages::Lang::En, crate::messages::Lang::Zh] {
             let text = Msg::Doctor(DoctorMsg::LimitsNotDelegated).render(language);
-            assert!(text.contains("--cgroupns=private"), "{text}");
-            assert!(text.contains('2'), "check 2 named: {text}");
+            let check_two = match language {
+                crate::messages::Lang::En => "check 2",
+                crate::messages::Lang::Zh => "第 2 条",
+            };
+            assert!(text.contains(check_two), "{text}");
+            for fix in ["Delegate=yes", "cgroup_base"] {
+                assert!(text.contains(fix), "{fix}: {text}");
+            }
+            assert!(!text.contains("--cgroupns"), "an untested fix: {text}");
         }
     }
 

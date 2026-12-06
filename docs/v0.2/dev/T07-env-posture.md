@@ -487,7 +487,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.principal_separation` | `full` | — | `degraded` |
 | `posture.sandbox` | 有 `Landlock` 与 `Seccomp` | 只有 UID 分离、NNP、rlimit | `sandbox_backend = none` |
 | `posture.egress` | `enforced` | `cooperative` | `none` |
-| `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退；单次执行的 cgroup 限额与批准来源检查第 2 条（F04 §6.2.2）都不可用，提示以 `--cgroupns=private` 加已委派、可写的 cgroup 启动容器，或改用 VM 单元） | — |
+| `posture.limits` | cgroup 已委派 | 未委派（rlimit 回退；单次执行的 cgroup 限额与批准来源检查第 2 条（F04 §6.2.2）都不可用，说明默认的 Docker 容器无法委派，提示改用 VM 单元（`Delegate=yes`），或把 `[spawner] cgroup_base` 设为属 root、cpu/memory/pids 控制器可用的子树——T06 §4.10 验证过的两种做法；`--cgroupns=private` 不行：`auto` 下助手的基是 cgroup2 的根，`Cgroups::prepare` 拒绝它，#317 评审） | — |
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
