@@ -906,8 +906,10 @@ fn generation(message: &GenMsg) -> String {
             good,
         } => {
             let mut marks = Vec::new();
-            if *tainted {
-                marks.push("pending review");
+            match tainted {
+                Some(true) => marks.push("pending review"),
+                Some(false) => {}
+                None => marks.push("pending review: ?"),
             }
             if *pinned {
                 marks.push("pinned");
@@ -918,6 +920,9 @@ fn generation(message: &GenMsg) -> String {
             marks.join(", ")
         }
         GenMsg::NoGenerations => "andromedad lists no generations".to_owned(),
+        GenMsg::Unreadable { key } => {
+            format!("cannot read andromedad's answer: it has no `{key}` list")
+        }
         GenMsg::ShowTitle { generation, title } => match title {
             Some(title) if !title.is_empty() => format!("Generation {generation}: {title}"),
             _ => format!("Generation {generation}"),
@@ -931,13 +936,33 @@ fn generation(message: &GenMsg) -> String {
         } => {
             let parent = parent.map_or_else(|| "none".to_owned(), |parent| parent.to_string());
             let mut line = format!("parent {parent} · created {created} · source {source}");
-            if *tainted {
-                line.push_str(" · pending review");
+            match tainted {
+                Some(true) => line.push_str(" · pending review"),
+                Some(false) => {}
+                None => line.push_str(" · pending review: ?"),
             }
             if let Some(since) = good_since {
                 let _ = write!(line, " · good since {since}");
             }
             line
+        }
+        GenMsg::Classification {
+            ring,
+            kinds,
+            executable,
+            egress,
+        } => {
+            let executable = if *executable {
+                "executable content"
+            } else {
+                "no executable content"
+            };
+            let kinds = if kinds.is_empty() { "none" } else { kinds };
+            let egress = if egress.is_empty() { "none" } else { egress };
+            format!("{ring} · {kinds} · {executable} · new egress: {egress}")
+        }
+        GenMsg::FactoryConflicts { paths } => {
+            format!("factory files changed under this overlay: {paths}")
         }
         GenMsg::Check { name, ok, ms } => {
             let mark = if *ok { '✔' } else { '✘' };
@@ -946,7 +971,7 @@ fn generation(message: &GenMsg) -> String {
                 None => format!("  {mark} {name}"),
             }
         }
-        GenMsg::EntryColumns => "DOMAIN\tPATH\tMODE\tSHA256".to_owned(),
+        GenMsg::EntryColumns => "DOMAIN\tPATH\tOP\tMODE\tSHA256".to_owned(),
         GenMsg::File { domain, path, op } => format!("=== {domain}/{path} ({op})"),
         GenMsg::DiffCut => "… (the diff is cut at 64 KiB)".to_owned(),
         GenMsg::Binary { size, sha256 } => {
@@ -957,6 +982,7 @@ fn generation(message: &GenMsg) -> String {
                 None => format!("binary, {size}"),
             }
         }
+        GenMsg::BinaryDeleted => "binary, deleted".to_owned(),
         GenMsg::NoDifference { from, to } => {
             format!("generations {from} and {to} have the same content")
         }
@@ -966,18 +992,52 @@ fn generation(message: &GenMsg) -> String {
         GenMsg::AlreadyCurrent { generation } => {
             format!("generation {generation} is the current one; nothing to roll back")
         }
-        GenMsg::RollbackPlan { next, to, files } => {
-            let files = if *files == 1 {
-                "1 file changes".to_owned()
-            } else {
-                format!("{files} files change")
+        GenMsg::RollbackPlan { from, to, files } => {
+            let files = match files {
+                0 => "no file's content changes.".to_owned(),
+                1 => "1 file changes:".to_owned(),
+                files => format!("{files} files change:"),
             };
             format!(
-                "This makes generation {next} with the content of generation {to}: {files}. \
-                 Numbers never go back; the history stays."
+                "This makes a new generation with the content of generation {to}; numbers \
+                 never go back and the history stays. From the current generation {from}, {files}"
             )
         }
-        GenMsg::RollbackPrompt => "Continue? [y/N] ".to_owned(),
+        GenMsg::PlanFile { domain, path, op } => format!("  {domain}/{path} ({op})"),
+        GenMsg::RollbackPackages => {
+            "packages.toml changes: the rollback installs or removes packages.".to_owned()
+        }
+        GenMsg::RollbackTarget {
+            generation,
+            tainted,
+            verified,
+        } => {
+            let review = match tainted {
+                Some(true) => format!(
+                    "Generation {generation} is pending review, and the new generation will be too."
+                ),
+                Some(false) => format!("Generation {generation} is not pending review."),
+                None => format!(
+                    "andromedad does not say whether generation {generation} is pending review; \
+                     the new generation takes its mark."
+                ),
+            };
+            let verified = match verified {
+                Some(true) => "Its verification passed.",
+                Some(false) => "Its verification failed.",
+                None => "It was not verified.",
+            };
+            format!("{review} {verified}")
+        }
+        GenMsg::RollbackUnassessed { from, to } => format!(
+            "Whether this loosens the policy is not assessed here: read \
+             `andromeda gen diff {from} {to}` first."
+        ),
+        GenMsg::CurrentMoved { was, now } => format!(
+            "the current generation moved from {was} to {now} after the plan was shown; \
+             nothing was sent: run the rollback again"
+        ),
+        GenMsg::Prompt => "Continue? [y/N] ".to_owned(),
         GenMsg::RollbackNeedsYes => {
             "a rollback needs a confirmation: pass --yes when there is no terminal to confirm on"
                 .to_owned()
@@ -1001,7 +1061,36 @@ fn generation(message: &GenMsg) -> String {
         }
         GenMsg::Pinned { generation } => format!("Generation {generation} is pinned."),
         GenMsg::Unpinned { generation } => format!("Generation {generation} is no longer pinned."),
-        GenMsg::MarkedGood { generation } => format!("Generation {generation} is marked good."),
+        GenMsg::MarkGoodTarget {
+            generation,
+            tainted,
+        } => match tainted {
+            Some(true) => format!(
+                "This marks the current generation {generation} good and clears its \
+                 \"pending review\" mark: read `andromeda gen show {generation}` first."
+            ),
+            Some(false) => format!("This marks the current generation {generation} good."),
+            None => format!(
+                "This marks the current generation {generation} good and clears its \
+                 \"pending review\" mark if it has one: andromedad does not say."
+            ),
+        },
+        GenMsg::MarkGoodNeedsYes => "marking good a generation that may be pending review needs \
+                                     a confirmation: pass --yes when there is no terminal to \
+                                     confirm on"
+            .to_owned(),
+        GenMsg::MarkedGood { generation, good } => {
+            let mut line =
+                format!("Generation {generation} is marked good and is no longer pending review.");
+            if let Some(good) = good {
+                let _ = write!(
+                    line,
+                    " The good pointer stays at generation {good}, which `rollback --last-good` \
+                     goes to."
+                );
+            }
+            line
+        }
     }
 }
 

@@ -48,6 +48,8 @@
 #           and neither an andromedad process nor andromedad.sock may show up,
 #           checked after the first boot and again just before the stop.
 #   GENERATION  ${home}/harness (step 8's link) may not exist.
+#   GENERATIONS_ROUTE  where the CLI has `gen list`, andromedad must refuse
+#           `andromeda --json gen list` with 404 (the CLI exits 7).
 # Any of these failing fails the test, whatever the reason: a step that
 # runs, or that fails some other way, is no longer what the entry says.
 #
@@ -122,11 +124,17 @@ WAITING_DAEMON=''
 #           and points ${home}/harness at its view (T04-4 part 3, #274).
 #           While it waits the link must not exist (the tripwire below).
 WAITING_GENERATION=T04-4
+#   GENERATIONS_ROUTE  andromedad serves GET /v2/generations (T08 §4.11,
+#           with T08-11's rollback, pin and mark-good). The CLI's `gen`
+#           (T10-13, #299) came first. While it waits, the restart's
+#           generation check is pending and the route must answer 404 (the
+#           tripwire in section 9).
+WAITING_GENERATIONS_ROUTE=T08-11
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' WAITING_GENERATION='' ;;
+    none) WAITING_DAEMON='' WAITING_GENERATION='' WAITING_GENERATIONS_ROUTE='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -189,15 +197,18 @@ has_cli() {
     fail "andromeda $* --help failed with status ${status}" "${err}"
 }
 
-# generations_served: 0 when andromedad answers GET /v2/generations (T08's
-# routes); 1 when it does not yet (404: the CLI exits 7, pending). Anything
-# else fails.
-generations_served() {
+# generations_route_waits: WAITING_GENERATIONS_ROUTE's tripwire. andromedad
+# must refuse GET /v2/generations with 404 (the CLI exits 7); an answer means
+# the route has landed and the entry has outlived it. Anything else fails.
+generations_route_waits() {
     local status=0
     in_container andromeda --json gen list --limit 1 >/dev/null 2>&1 || status=$?
-    ((status == 0)) && return 0
-    ((status == 7)) && return 1
-    fail "andromeda --json gen list --limit 1 failed with status ${status}"
+    case "${status}" in
+        7) ;;
+        0) fail "andromedad serves /v2/generations, yet WAITING_GENERATIONS_ROUTE is set (${WAITING_GENERATIONS_ROUTE})" \
+            "the route has landed: clear WAITING_GENERATIONS_ROUTE in tests/images/test-container-boot.sh" ;;
+        *) fail "andromeda --json gen list --limit 1 failed with status ${status}" ;;
+    esac
 }
 
 # start <container> <docker run options...>: the §4.6 run parameters, detached.
@@ -711,10 +722,11 @@ if waiting DAEMON; then
     # The restart must log a refusal of its own.
     refused="$(step5 "${a}")" || fail "docker logs ${a} failed"
 elif has_cli gen list; then
-    if generations_served; then
-        before="$(generation)"
+    if waiting GENERATIONS_ROUTE; then
+        generations_route_waits
+        restart_generation="$(why GENERATIONS_ROUTE no-generations-route)"
     else
-        restart_generation=T08:no-generations-route
+        before="$(generation)"
     fi
 fi
 require "restart ${a}" docker restart "${a}" >/dev/null
