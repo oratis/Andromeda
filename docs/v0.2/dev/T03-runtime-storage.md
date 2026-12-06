@@ -291,7 +291,7 @@ pub struct SessionState {
 | `session.created` | `origin`（种类名）、`parent`、`mode`、`envelope`（信封 ID）、`grants`（条数）、`expires_at`、`rules_digest`、`posture_digest`、`client_ref`、`inherited_taint`（条数）、`allocation`（子代理从父会话划走的量，Q14 (b)） |
 | `session.tainted` | `sources[]`、`via_child`、`total_sources`、`dropped` |
 | `session.closed` | `reason`、`by`、`cascade[]` |
-| `session.resigned`（待注册，§10） | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
+| `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`、`envelope`、`input_digest`、`approval`、`durability` |
 | `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes` |
 | `volume.migrated` | 见 §4.2 |
@@ -989,9 +989,20 @@ LISA 钩子            T04 api            SessionService                    T02 
 - **按会话批准**：`ApprovalPort` 不返回 `ApprovalView`，只多一个 `for_session(id)`（批准人选了 `session` 范围）。追加的资源不取确认代理存的主体，而由内核在同一上下文里不带批准再判定一次、取 T02 主体的 `offered_grants`，且只在其摘要正是被批准的摘要时才取。
   它们与所用的批准一起写进 `call` 记录（`used_approval`、`session_grants`），所以先落盘的是判定，追加在后。
 - **追加**：`EnvelopeIssuer::sign_grants` 把这些资源签成 `source = Approval` 的授权（发给 harness、确认 `never`、无自己的预算、随信封到期），再以 `approval_grants` 重签（§4.9.3 的同一路径，经 `carry_grants` 带入）；
-  信封里已有该批准的授权时不再追加。重签被拒（无模板、过深）时授权加不上，批准照样标为已用；签名或存储失败时不标已用，留给启动对账。之后同一资源上的调用不再询问，代际变化后的重签照样带着它们。
+  信封里已有该批准的授权时不再追加。之后同一资源上的调用不再询问，代际变化后的重签照样带着它们。
+  只往在当前上下文里签发的信封上追加（有效，代际与姿态摘要都是当前的；第 ⑨ 步总是如此，第 ② 步已重签），`approval_grants` 重签因此从不夹带代际或姿态变化。
+  没加上的授权由 `call` 记录欠着（`used_approval`、`session_grants`，信封里还没有该批准的授权）：该会话下一次调用在第 ② 步之后、判定之前补上（`add_owed`）。
+  重签被拒时批准照样标为已用（它放行过调用），授权仍欠着，不丢；签名或存储失败时不标已用，留给启动对账（#309 评审：原先被拒就丢掉授权，只留一行日志）。
 - **启动对账**：确认代理列出已批准、未标已用的调用类事项（`approved_unused`），`SessionService::settle_approvals` 逐个核对：`call` 记录的 `used_approval` 正是它、且该调用已放行的，按第 ⑨ 步补完（追加授权、标已用），其余不动（可能还会被用，或到期）。
   T04 启动时在事项的过期与 `cancel_stale` **之前**做（[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)）：用过的批准不会被当作过期，也不会因重启后姿态不同被取消为 `posture_changed`。
+  这时上下文还是姿态占位（第 7 步之前，T04 `pending_posture`）：信封不是在它之下签发的，就只标已用、不追加，授权留给该会话下一次调用、在那时的姿态下补上。
+  否则按占位姿态重签会永久收窄会话的模式（之后的重签从不放宽），还会把姿态变化并进 `approval_grants`（#309 评审）。
+- **已知限制：按会话批准会让同一会话里其他的批准过时**（#309 评审）。追加授权的重签换了信封 ID，而审批摘要包含信封 ID（F04 §5.3）：
+  同一会话里先前询问、尚未使用的另一项批准在此之后得到 `approval_stale`，以 `replaced` 取消并重新询问。代际变化的重签本来也会这样，但很少见；
+  这个在交互中每次用会话范围都会发生，与 F04 §3.4（审批疲劳）相违。要保留这些事项，需要改摘要绑定的内容（F04 §5.3、T02），留待协调。
+- **测试**：`an_approval_for_the_session_adds_its_grants`、`an_approval_used_before_a_stop_is_settled_at_start`；#309 评审补了
+  `grants_owed_at_start_are_added_under_the_sessions_own_posture`（启动时姿态不同、授权还没加上）、`grants_a_refused_reissue_did_not_add_stay_owed`、
+  `a_session_approval_makes_the_sessions_other_approvals_stale`（锁定上面的已知限制）、`a_web_sessions_successor_has_none_of_its_grants`（#205：继任会话只继承污点，不继承授权）。
 
 第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留。
 写入失败时写者进入失败态、拒绝全部后续写入（§4.10），并把失败事务连同排在它后面已应答的 `Batched` 记录一起截掉；探测成功后写者会在进程内恢复，
@@ -1008,6 +1019,8 @@ LISA 钩子            T04 api            SessionService                    T02 
 2. **用量随授权迁移**：对每条新的 `Generation` 来源授权，若旧信封里有 `resource` 规范化 JSON 相同的授权，则把其 `grant_usage` 与 `confirmed` 转过去，
    记入 `usage_carry`。否则一次自动生效的 Ring 2 变更就能触发重签、清零按授权计的预算。
    **实现与此不同（T03-8 第三部分）**：新授权直接沿用旧授权的 ID（T02 `GrantSpec.continues`，签发器重新签名），用量、确认、账本行与划拨都留在原 ID 上，`usage_carry` 写空表。
+   “相同”放宽为“相同或更窄”：先配 `resource` 相同的旧授权，再配被姿态或路由收窄的（exec 授权的网络上限变窄、模型授权的选择器变少，其余字段相同），
+   否则姿态 kind 变化收窄 `exec_max_network`、或代际去掉一条模型路由，都会让该授权换新 ID、用量清零。更宽的资源换新 ID：旧的确认不覆盖它（#308 评审）。
    这样运行中的预留（模型调用、执行的上界）结算到同一 ID，划拨的退款也不需要沿映射链合计。
 3. 追加 `resigned`（同步），写 `session.resigned`。
 4. `issue` 返回 `NoTemplate`（如姿态变为 `personal` 而该来源没有模板）→ 以 `resign_failed` 关闭会话，本次判定为 `Deny envelope_stale`。
@@ -1021,13 +1034,23 @@ LISA 钩子            T04 api            SessionService                    T02 
 
 - **触发**：`authorize` 第 ② 步，以及 `model_call`（与上文不同：否则只做模型调用的会话在代际变化后每次都被拒 `envelope_stale`，直到下一次工具调用）。此刻无效的信封（未生效或已过期）不重签，T02 照旧判 `envelope_expired`。
 - **签发**：`IssueRequest.replaces` 为旧信封，`requested_mode` 为旧信封的模式，`not_after` 为旧的到期时间，`carry_grants` 为旧信封里来源为 `Approval` / `Operator` 且未过期的授权。
-  T02 `EnvelopeRequest.replaces` 让 `envelope_spec` 为每条授权标出它接续的旧 `Generation` 授权（`GrantSpec.continues`，同一资源，每条旧授权至多接续一次），签发器沿用其 ID。
+  T02 `EnvelopeRequest.replaces` 让 `envelope_spec` 为每条授权标出它接续的旧 `Generation` 授权（`GrantSpec.continues`，同一资源或被姿态、路由收窄的资源，每条旧授权至多接续一次），签发器沿用其 ID。
 - **子代理**：先把父会话（必要时连同更上层）重签为当前，再签子代理，所以 T02 对父信封“须为当前代际与姿态”的检查照常成立。锁只向上取：持子会话的锁再取父会话的锁，没有任何路径持父锁再等子锁。
   T02 对重签的子代理：会话预算取旧信封的值与父模板此刻的值的较小者；旧子信封里有限的复制授权保留旧预算，并与父授权此刻的预算取较小者；旧子信封里没有或不限额、此刻有限的复制授权不复制；
   `allocation` 为零、`allocated_from` 为空，不写新的 `allocate`。
 - **失败**：`NoTemplate`、`TooDeep` → 本次 `Deny envelope_stale`（只写审计），会话连同子孙以 `resign_failed` 关闭（`model_call` 同样关闭并拒绝）；
-  父会话不可用（`InvalidParent`，例如正在关闭）→ 只拒绝，不关闭（父会话的关闭会级联）；签名失败 → 503。
+  子代理先调用、而父会话（或更上层）自己的重签被拒时，关闭的是被拒的那个祖先（`resign_failed`），在放开全部会话锁之后关闭，级联到发起调用的子代理（#308 评审：
+  原先只拒绝子代理，祖先要等它自己的下一次调用、闲置关闭或到期才关闭，子代理在此之前每次调用都被拒）；
+  父会话已不打开或此刻无效（`InvalidParent`，例如正在关闭或已到期）→ 只拒绝，不关闭（父会话的关闭会级联）；签名失败 → 503。
 - **记录**：`resigned` 同步写入，审计 `session.resigned`（§4.4.1）。`GET` 仍不触发重签，只显示 `envelope_current`。
+  重签可能让信封更早到期（代际缩短了模板的 TTL），内存索引里 `maintain` 读的到期时间随之更新，会话在新的到期时间被关闭（#308 评审）。
+- **已放行的调用不受重签影响**：① 的重放在 ② 之前返回存下的 Allow；执行器查询已放行的 `Execute` 时也不看信封是否已重签，只拿到判定时的 `generation` 与 `posture_digest`。
+  所以姿态收紧拦不住已放行、还没开始的 `Execute`（重签之前即如此）。
+- **测试**：除上文的测试外，#308 评审补了对抗性测试：子代理先调用而根会话不能重签（`a_subagent_calling_first_closes_the_root_that_cannot_be_reissued`）；
+  收紧生效（模板去掉授权、预算变小、姿态 kind 由 disposable 变为 personal，`a_reissue_takes_what_the_generation_or_posture_tightens`）；
+  污点保留、旧信封下批准的审批过时（`a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale`）；重启后重签的信封验签通过、确认仍有效
+  （`a_reissued_envelope_loads_after_a_restart_with_its_confirmations`）；到期时间提前后按新时间关闭（`maintain_expires_a_session_at_its_reissued_end`）；
+  T02 的收窄沿用（`templates.rs` 的 `a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed`）。G1 的崩溃测试与性质测试 P7 随 T03-12（§7）。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 

@@ -56,8 +56,10 @@ pub struct GrantSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allocated_from: Option<GrantAllocation>,
     /// On a re-issue, the replaced envelope's `Generation` grant for the
-    /// same resource: the issuer keeps its ID, so the usage, confirmation,
-    /// ledger lines and allocations recorded under it stay with it.
+    /// same resource, or for one this grant narrows (a posture's exec
+    /// network ceiling, the model routes): the issuer keeps its ID, so the
+    /// usage, confirmation, ledger lines and allocations recorded under it
+    /// stay with it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continues: Option<CapabilityId>,
 }
@@ -473,24 +475,78 @@ fn kept_shares(items: Vec<GrantSpec>, old: &Envelope, parent: &Envelope) -> Vec<
         .collect()
 }
 
-/// Mark each item that continues one of `old`'s `Generation` grants for
-/// the same resource (each old grant at most once); the old grant matched
-/// for each item, in order.
+/// Mark each item that continues one of `old`'s `Generation` grants (each
+/// old grant at most once): first the grants for the same resource, then
+/// those that [`Grants::scoped`] narrowed under the new posture or model
+/// routes ([`narrowed`]), so an automatic tightening does not start a
+/// grant's usage again. Never a wider resource: a confirmation given for
+/// the old grant must cover the new one. The old grant matched for each
+/// item, in order.
 fn continued<'a>(items: &mut [GrantSpec], old: &'a Envelope) -> Vec<Option<&'a Grant>> {
     let mut free: Vec<&Grant> = old
         .grants
         .iter()
         .filter(|g| matches!(g.source, GrantSource::Generation { .. }))
         .collect();
-    items
-        .iter_mut()
-        .map(|item| {
-            let at = free.iter().position(|g| g.resource == item.resource)?;
-            let was = free.remove(at);
-            item.continues = Some(was.id);
-            Some(was)
-        })
-        .collect()
+    let mut matched = vec![None; items.len()];
+    for same in [true, false] {
+        for (item, was) in items.iter_mut().zip(matched.iter_mut()) {
+            if was.is_some() {
+                continue;
+            }
+            let Some(at) = free.iter().position(|g| {
+                if same {
+                    g.resource == item.resource
+                } else {
+                    narrowed(&item.resource, &g.resource)
+                }
+            }) else {
+                continue;
+            };
+            let g = free.remove(at);
+            item.continues = Some(g.id);
+            *was = Some(g);
+        }
+    }
+    matched
+}
+
+/// `new` is `old` with only what [`Grants::scoped`] rewrites made no
+/// wider: an exec grant's network, a model grant's selectors.
+fn narrowed(new: &Resource, old: &Resource) -> bool {
+    match (new, old) {
+        (
+            Resource::Exec {
+                programs,
+                cwd_roots,
+                network,
+            },
+            Resource::Exec {
+                programs: was_programs,
+                cwd_roots: was_roots,
+                network: was_network,
+            },
+        ) => {
+            programs == was_programs
+                && cwd_roots == was_roots
+                && network.narrower(*was_network) == *network
+        }
+        (
+            Resource::Model { provider, models },
+            Resource::Model {
+                provider: was_provider,
+                models: was_models,
+            },
+        ) => {
+            provider == was_provider
+                && models.iter().all(|m| {
+                    was_models
+                        .iter()
+                        .any(|w| intersect_model(m, w) == Some(m.as_str()))
+                })
+        }
+        _ => false,
+    }
 }
 
 /// The budget of the template a root session of `origin` gets under a
