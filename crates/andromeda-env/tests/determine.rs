@@ -18,8 +18,8 @@ use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
     EnvReport, IdentityFinding, KernelFinding, LimitSource, MountClass, MountFinding, OsInfo,
-    PackageChannelFacts, PackageChannelMode, PackageChannelWithdrawn, Platform, Reliability,
-    UsernsFinding,
+    PackageChannelAnchors, PackageChannelFacts, PackageChannelMode, PackageChannelWithdrawn,
+    Platform, Reliability, UsernsFinding,
 };
 use andromeda_env::{EnvProbe, LinuxProbe, ProbeContext, determine};
 use chrono::{DateTime, Utc};
@@ -1277,6 +1277,7 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
             mode,
             available,
             withdrawn: None,
+            anchors: PackageChannelAnchors::Detection,
         });
         report
     };
@@ -1284,6 +1285,17 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
         codes(report, cfg).contains(&"package_channel_detection_only".to_owned())
     };
     assert!(flagged(&with(PackageChannelMode::On, true), &personal));
+    // Under T06-18's namespace the anchors are read-only: no reason.
+    let mut read_only = with(PackageChannelMode::On, true);
+    read_only
+        .sandbox
+        .as_mut()
+        .unwrap()
+        .package_channel
+        .as_mut()
+        .unwrap()
+        .anchors = PackageChannelAnchors::ReadOnly;
+    assert!(!flagged(&read_only, &personal));
     for (mode, available) in [
         (PackageChannelMode::On, false),
         (PackageChannelMode::Auto, true),
@@ -1308,13 +1320,14 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
     let json = serde_json::to_value(&on.sandbox).unwrap();
     assert_eq!(
         json["package_channel"],
-        serde_json::json!({"mode": "on", "available": true})
+        serde_json::json!({"mode": "on", "available": true, "anchors": "detection"})
     );
     for (wire, mode) in [
         ("off", PackageChannelMode::Off),
         ("auto", PackageChannelMode::Auto),
         ("on", PackageChannelMode::On),
     ] {
+        // A helper before T06-18 reports no `anchors`: detection.
         let facts: PackageChannelFacts =
             serde_json::from_value(serde_json::json!({"mode": wire, "available": false})).unwrap();
         assert_eq!(
@@ -1323,9 +1336,15 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
                 mode,
                 available: false,
                 withdrawn: None,
+                anchors: PackageChannelAnchors::Detection,
             }
         );
     }
+    let read_only: PackageChannelFacts = serde_json::from_value(
+        serde_json::json!({"mode": "on", "available": true, "anchors": "read_only"}),
+    )
+    .unwrap();
+    assert_eq!(read_only.anchors, PackageChannelAnchors::ReadOnly);
     assert!(
         serde_json::from_value::<PackageChannelFacts>(
             serde_json::json!({"mode": "on", "available": true, "extra": 1})
@@ -1345,6 +1364,7 @@ fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
             mode: PackageChannelMode::Auto,
             available: false,
             withdrawn,
+            anchors: PackageChannelAnchors::Detection,
         });
         report
     };
@@ -1374,12 +1394,12 @@ fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
         .unwrap();
     assert_eq!(
         json["package_channel"],
-        serde_json::json!({"mode": "auto", "available": false, "withdrawn": "integrity_unknown"})
+        serde_json::json!({"mode": "auto", "available": false, "withdrawn": "integrity_unknown", "anchors": "detection"})
     );
     let json = serde_json::to_value(&with(None).sandbox).unwrap();
     assert_eq!(
         json["package_channel"],
-        serde_json::json!({"mode": "auto", "available": false})
+        serde_json::json!({"mode": "auto", "available": false, "anchors": "detection"})
     );
     let facts: PackageChannelFacts = serde_json::from_value(
         serde_json::json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
