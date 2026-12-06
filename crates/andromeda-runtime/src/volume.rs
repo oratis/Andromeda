@@ -1114,6 +1114,16 @@ fn plan(
     let mut staged = Vec::new();
     walk(work, Path::new(""), &mut staged)?;
     staged.sort();
+    // The staged bytes must be on disk before a rename can make them live.
+    for rel in &staged {
+        let path = work.join(rel);
+        File::open(&path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| describe(&path, &e))?;
+        if let Some(dir) = path.parent() {
+            sync_dir(dir).map_err(|e| describe(dir, &e))?;
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut moved = Vec::new();
     let mut created = Vec::new();
@@ -1372,6 +1382,11 @@ pub fn restore_backup_with(
     let mut undone = Vec::new();
     let mut settled = false;
 
+    // Checked before anything changes: settling an unfinished migration
+    // below is only allowed when the target itself is valid.
+    if target == 0 || target > version {
+        return Err(MigrationError::BadTarget { target, version });
+    }
     // A prepare changed nothing visible: drop it.
     if let Some(j) = journal.take_if(|j| j.phase == Phase::Prepare && j.from == version) {
         remove_tree(&layout.work(j.to))?;
@@ -1379,7 +1394,7 @@ pub fn restore_backup_with(
         if read_manifest(&backup)?.is_none_or(|m| m.committed_at.is_none()) {
             remove_tree(&backup)?;
         }
-        clear_journal(&layout)?;
+        keep_unaudited(&layout, &j)?;
         settled = true;
     }
     // A commit that did not finish, or an undo that did not: put the
@@ -1388,34 +1403,49 @@ pub fn restore_backup_with(
         journal.take_if(|j| j.from == version && matches!(j.phase, Phase::Commit | Phase::Undo))
     {
         let backup = layout.backup(j.from);
-        if let Some(manifest) = read_manifest(&backup)? {
-            validate_step(&layout, &manifest, true)?;
-            let undone_rel = undo_dir_name(&layout, &j, &manifest, now)?;
-            write_journal(
-                &layout,
-                &Journal {
-                    phase: Phase::Undo,
-                    undone: Some(undone_rel.clone()),
-                    ..j.clone()
-                },
-            )?;
-            run_undo(&layout, &undone_rel, &manifest, &mut renamer)?;
-            undone.push(undone_rel);
+        match read_manifest(&backup)? {
+            Some(manifest) => {
+                if manifest.from != j.from || manifest.to != j.to {
+                    return Err(MigrationError::BackupMismatch {
+                        path: format!("kernel/migrations/backup/{}/manifest.json", j.from),
+                        reason: "describes another migration than the journal".into(),
+                    });
+                }
+                validate_step(&layout, &manifest, true)?;
+                let undone_rel = undo_dir_name(&layout, &j, &manifest, now)?;
+                write_journal(
+                    &layout,
+                    &Journal {
+                        phase: Phase::Undo,
+                        undone: Some(undone_rel.clone()),
+                        ..j.clone()
+                    },
+                )?;
+                run_undo(&layout, &undone_rel, &manifest, &mut renamer)?;
+                undone.push(undone_rel);
+            }
+            // Without its manifest a backup may hold the only copy of an
+            // original file: refuse rather than delete it.
+            None if backup_holds_files(&backup) => {
+                return Err(MigrationError::BackupMissing { from: j.from });
+            }
+            None => {}
         }
         remove_tree(&layout.work(j.to))?;
         remove_tree(&backup)?;
-        clear_journal(&layout)?;
+        keep_unaudited(&layout, &j)?;
         settled = true;
     }
-    if target == version && settled {
-        return Ok(Restored {
-            from: start,
-            to: version,
-            undone,
-        });
-    }
-    if target == 0 || target >= version {
-        return Err(MigrationError::BadTarget { target, version });
+    if target == version {
+        return if settled {
+            Ok(Restored {
+                from: start,
+                to: version,
+                undone,
+            })
+        } else {
+            Err(MigrationError::BadTarget { target, version })
+        };
     }
     let plans = validate_restore(&layout, target, version, journal.as_ref())?;
     for manifest in plans {
@@ -1453,6 +1483,35 @@ pub fn restore_backup_with(
         from: start,
         to: target,
         undone,
+    })
+}
+
+/// After settling an unfinished step: keep the earlier steps of the same
+/// run that were done but not yet audited (`volume.migrated` is written from
+/// them at the next start), or clear the journal.
+fn keep_unaudited(layout: &Layout, j: &Journal) -> Result<(), MigrationError> {
+    match j.steps.last() {
+        Some(last) => write_journal(
+            layout,
+            &Journal {
+                from: last.from,
+                to: last.to,
+                phase: Phase::DonePendingAudit,
+                error: None,
+                undone: None,
+                ..j.clone()
+            },
+        ),
+        None => clear_journal(layout),
+    }
+}
+
+/// Whether a backup directory holds anything but its manifest.
+fn backup_holds_files(backup: &Path) -> bool {
+    fs::read_dir(backup).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.file_name() != "manifest.json" && e.file_name() != "manifest.json.tmp")
     })
 }
 
@@ -1530,17 +1589,19 @@ fn validate_step(
         let saved = layout
             .real(&backup, &rel)
             .map_err(|e| mismatch(&moved.path, &e))?;
-        let live = layout
+        // The live path must be sound too: the undo moves the new file away.
+        layout
             .real(&layout.home, &rel)
             .map_err(|e| mismatch(&moved.path, &e))?;
-        let candidate = if exists(&saved) {
-            saved
-        } else if in_progress {
-            live
-        } else {
+        if !exists(&saved) {
+            if in_progress {
+                // Never moved: the undo leaves it where it is, whatever it
+                // holds now (possibly a write made after the prepare).
+                continue;
+            }
             return Err(mismatch(&moved.path, "missing from the backup"));
-        };
-        let sha256 = sha256_file(&candidate).map_err(|e| mismatch(&moved.path, &e))?;
+        }
+        let sha256 = sha256_file(&saved).map_err(|e| mismatch(&moved.path, &e))?;
         if sha256 != moved.sha256 {
             return Err(mismatch(&moved.path, "sha256 differs from the manifest"));
         }

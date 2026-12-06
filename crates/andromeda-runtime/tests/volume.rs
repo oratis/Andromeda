@@ -130,6 +130,14 @@ static CHAIN: [Migration; 2] = [
     },
 ];
 
+/// 1 → 2 touching only a directory no start creates (`sessions/open/s1`).
+static SESSION_STEP: [Migration; 1] = [Migration {
+    from: 1,
+    name: "checkpoint-v2",
+    touches: &["kernel/sessions"],
+    prepare: checkpoint_v3,
+}];
+
 const AUDIT: &str = "kernel/audit/00000000000000000001.jsonl";
 
 /// An initialized schema 1 volume with some data.
@@ -841,18 +849,19 @@ fn parent_directory_links_are_refused_at_every_phase() {
     );
     assert_eq!(snapshot(&outside, "\0"), before);
 
-    // Commit: a directory becomes a link after the prepare.
+    // Commit: a directory the daemon does not create itself becomes a link
+    // after the prepare, so only the commit's own check can catch it.
     let v = seeded();
     let faults = Faults {
         crash_after_renames: Some(0),
         ..Faults::default()
     };
-    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
-    let outside = link_out(&v, "kernel/tasks");
+    ensure_volume_with(&v.paths, now(), &with_faults(&SESSION_STEP, 2, faults)).unwrap_err();
+    let outside = link_out(&v, "kernel/sessions/open/s1");
     let before = snapshot(&outside, "\0");
-    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    let error = ensure_volume_with(&v.paths, now(), &opts(&SESSION_STEP, 2)).unwrap_err();
     assert!(
-        error.to_string().contains("not a real directory"),
+        matches!(&error, MigrationError::Failed { phase: Phase::Commit, error, .. } if error.contains("not a real directory")),
         "{error}"
     );
     assert_eq!(snapshot(&outside, "\0"), before);
@@ -1128,4 +1137,126 @@ fn leftovers_are_removed_after_a_successful_start() {
     assert!(!migrations.join("work/9").exists());
     assert!(!migrations.join("undone/2-20261101T000000Z").exists());
     assert!(migrations.join("undone/2-20261209T000000Z").exists());
+}
+
+/// Review: a commit refused because a live file changed after the prepare
+/// must still be undoable: the file never moved, so the undo leaves it.
+#[test]
+fn a_commit_refused_for_a_changed_file_can_be_undone() {
+    let v = seeded();
+    let home = v.home();
+    let faults = Faults {
+        crash_after_renames: Some(0),
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    fs::write(home.join("kernel/usage/aggregates.json"), b"written later").unwrap();
+    let error = ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MigrationError::Failed {
+                phase: Phase::Commit,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    let restored = restore_backup(&v.paths, 1, now()).unwrap();
+    assert_eq!((restored.from, restored.to), (1, 1));
+    assert_eq!(
+        fs::read(home.join("kernel/usage/aggregates.json")).unwrap(),
+        b"written later"
+    );
+    assert_eq!(journal_phase(home), None);
+    assert_eq!(
+        ensure_volume_with(&v.paths, now(), &opts(&[], 1)).unwrap(),
+        VolumeStatus::Current { version: 1 }
+    );
+}
+
+/// A crash while undoing an unfinished commit is finished by running the
+/// same command again.
+#[test]
+fn a_crash_while_undoing_an_unfinished_commit_is_finished() {
+    let v = seeded();
+    let home = v.home();
+    let before = snapshot(home, "kernel/migrations");
+    let faults = Faults {
+        crash_after_renames: Some(2),
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    let faults = Faults {
+        crash_after_renames: Some(0),
+        ..Faults::default()
+    };
+    restore_backup_with(&v.paths, 1, now(), faults).unwrap_err();
+    assert_eq!(journal_phase(home).as_deref(), Some("undo"));
+    assert!(matches!(
+        ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap_err(),
+        MigrationError::UndoInProgress { .. }
+    ));
+    restore_backup(&v.paths, 1, now()).unwrap();
+    assert_eq!(snapshot(home, "kernel/migrations"), before);
+    assert_eq!(journal_phase(home), None);
+}
+
+/// A bad target is refused before an unfinished migration is touched.
+#[test]
+fn a_bad_target_changes_nothing_even_with_a_migration_in_progress() {
+    let v = seeded();
+    let faults = Faults {
+        crash_after_renames: Some(1),
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    for target in [0, 2] {
+        let before = snapshot(v.home(), "\0");
+        let error = restore_backup(&v.paths, target, now()).unwrap_err();
+        assert!(
+            matches!(error, MigrationError::BadTarget { .. }),
+            "{target}: {error}"
+        );
+        assert_eq!(snapshot(v.home(), "\0"), before, "{target}");
+    }
+}
+
+/// Settling an unfinished step keeps the earlier steps of the run that
+/// still wait for their `volume.migrated` record.
+#[test]
+fn settling_keeps_unaudited_earlier_steps() {
+    let v = seeded();
+    ensure_volume_with(&v.paths, now(), &opts(&CHAIN[..1], 2)).unwrap();
+    let faults = Faults {
+        crash_in_prepare: true,
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN, 3, faults)).unwrap_err();
+    restore_backup(&v.paths, 2, now()).unwrap();
+    let journal = pending_audit(&v.paths).unwrap().unwrap();
+    assert_eq!((journal.from, journal.to, journal.steps.len()), (1, 2, 1));
+}
+
+/// Without its manifest, a backup that holds files may hold the only copy
+/// of an original: it is not deleted.
+#[test]
+fn a_backup_without_its_manifest_is_never_deleted() {
+    let v = seeded();
+    let faults = Faults {
+        crash_after_renames: Some(1),
+        ..Faults::default()
+    };
+    ensure_volume_with(&v.paths, now(), &with_faults(&CHAIN[..1], 2, faults)).unwrap_err();
+    let backup = v.home().join("kernel/migrations/backup/1");
+    fs::remove_file(backup.join("manifest.json")).unwrap();
+    let error = restore_backup(&v.paths, 1, now()).unwrap_err();
+    assert!(
+        matches!(error, MigrationError::BackupMissing { from: 1 }),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(backup.join("kernel/usage/aggregates.json")).unwrap(),
+        br#"{"days":1}"#
+    );
 }

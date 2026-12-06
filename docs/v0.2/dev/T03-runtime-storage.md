@@ -105,7 +105,7 @@ pub fn restore_backup(paths: &Paths, target: u32, now: DateTime<Utc>) -> Result<
 ```
 
 `prepare` 把每个新文件写到 `work/<to>/<相对路径>`，即它提交后的位置。提交由框架完成，不由迁移自己写：框架先按 `work/<to>/` 里的文件与 `Prepared.remove`
-生成 `backup/<from>/manifest.json`（F07 §5.2，含被移走文件的 sha256 与提交要新建的目录），再逐个 `rename`：原文件 → `backup/<from>/<相对路径>`（仅当备份里还没有它，且它的 sha256 仍与清单相同，
+先同步暂存的每个文件，再生成 `backup/<from>/manifest.json`（F07 §5.2，含被移走文件的 sha256 与提交要新建的目录），再逐个 `rename`：原文件 → `backup/<from>/<相对路径>`（仅当备份里还没有它，且它的 sha256 仍与清单相同，
 否则说明准备之后有人改过它，该级以 `migration_failed` 停下），暂存文件 → 原位。每个 `rename` 在源不存在时跳过，所以提交天然幂等，清单也不会漏记被替换的文件。
 迁移**只能改 `kernel/`**（`lisa/`、`workspace/` 等对别的主体可写，F07 §4.5 也规定迁移不碰 LISA 域），且不得暂存或移走 `VERSION`、`kernel/.lock`、`kernel/audit/`、`kernel/migrations/`，
 不得用 `..`、绝对路径、符号链接或非普通文件；在准备、提交与撤销时，从 `$ANDROMEDA_HOME` 到每个文件的每一级目录都必须是真实目录而不是符号链接。违反时该级以 `migration_failed` 失败、卷不变。
@@ -133,7 +133,9 @@ pub fn restore_backup(paths: &Paths, target: u32, now: DateTime<Utc>) -> Result<
 v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不做自动迁移；`FileTaskStore` 格式未变，需要时可手工拷入 `kernel/tasks/`。
 
 **撤销**（F07 §4.5 的 `rescue restore-backup`，调用方持有锁并已审计 `rescue.invoked`）：先处理未完成的迁移——停在 `prepare` 的直接丢弃（可见内容没变）；
-停在 `commit` 的按清单撤销已做的部分，`VERSION` 不变（目标等于当前 `VERSION` 时到此为止）。再校验从当前 `VERSION` 到目标的每一级都有已提交的清单、
+停在 `commit` 的按清单撤销已做的部分，`VERSION` 不变（目标等于当前 `VERSION` 时到此为止）：还没被移走的原文件留在原位不验摘要（提交正是因为它在准备之后被改过才停下的，撤销不碰它）；
+清单缺失而备份目录里有文件时拒绝（`BackupMissing`），不删可能唯一的原件副本；同一轮里此前已完成、尚未补审计的级数改记为 `done_pending_audit`，下次启动照样补写 `volume.migrated`。
+目标为 0 或高于当前 `VERSION` 时在动任何东西之前就拒绝。再校验从当前 `VERSION` 到目标的每一级都有已提交的清单、
 清单路径合法、被移走的每个文件在备份里是普通文件且 sha256 相符，任何一项不符都不改任何东西（`restore_refused`）；然后从高到低逐级：journal 记 `undo` →
 迁移新建的文件与被替换后的新文件移到 `kernel/migrations/undone/<to>-<UTC 时间>/` → 原文件从备份 `rename` 回原位 → 删除提交新建且已空的目录 → 原子写 `VERSION = from` → 删除 `backup/<from>/`。
 中断后重跑同一命令即可完成：journal 记着进度与 `undone` 目录，每个 `rename` 在源不存在时跳过。
