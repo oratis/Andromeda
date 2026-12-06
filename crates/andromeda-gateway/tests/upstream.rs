@@ -171,6 +171,9 @@ struct Harness {
     stop: StopSwitch,
     /// The metering layer, when the harness was started metered.
     metering: Option<Arc<Metering>>,
+    gateway: Arc<Gateway>,
+    /// The registry the models were compiled from.
+    registry_text: String,
     secrets: Arc<SecretStore>,
     _dir: tempfile::TempDir,
 }
@@ -194,7 +197,7 @@ async fn start_with(
 /// Routes for the metered gateway: the smoke model, and the other mock
 /// models by an allow entry.
 const METERED_ROUTES: &str = "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }\n\
-[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-upstream_*\"]\n";
+[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-upstream_*\", \"claude-mock-slow_*\"]\n";
 
 /// The gateway with `Metering` around `Upstream`, `ledger` and `audit`.
 async fn start_metered(ledger: Arc<dyn UsageLedger>, audit: Arc<dyn GatewayAudit>) -> Harness {
@@ -266,8 +269,9 @@ async fn start_inner(
             )
             .unwrap();
     }
+    let registry_text = registry(mock_port, network, fakes);
     let models = compile_models(
-        &registry(mock_port, network, fakes),
+        &registry_text,
         None,
         metered.is_some().then_some(METERED_ROUTES),
         &SecretIndex::default(),
@@ -319,8 +323,10 @@ async fn start_inner(
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(gateway.serve(listener));
+    tokio::spawn(Arc::clone(&gateway).serve(listener));
     Harness {
+        gateway,
+        registry_text,
         address,
         token,
         mock,
@@ -1872,4 +1878,104 @@ async fn probes_are_the_callers_and_the_cache_follows_the_key() {
         None,
         "the key replaced mid-probe has no probe of the one before"
     );
+}
+
+/// T05-14: a reload applies to new requests at once, while a request in
+/// flight finishes on the generation it started with; LISA's environment
+/// changes, and `lisa` is to restart, only when the routes do.
+#[tokio::test]
+async fn a_reload_applies_to_new_requests_only() {
+    use andromeda_gateway::config::SecretsConfig;
+    use andromeda_gateway::registry::LisaModelEnv;
+    use andromeda_gateway::reload::reload;
+
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let deploy = andromeda_gateway::GatewayDeploy::new(
+        "127.0.0.1:7780",
+        SecretsConfig::default(),
+        GatewayConfig::default(),
+    )
+    .unwrap();
+    let running = LisaModelEnv::build(&harness.models, &deploy);
+    let token = harness.token.clone();
+    let address = harness.address;
+    let streaming = tokio::spawn(async move {
+        let headers = [
+            ("x-api-key", token.as_str()),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        send(
+            address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-slow_stream", true),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The next generation has no routes.
+    let next = compile_models(
+        &harness.registry_text,
+        None,
+        Some("schema = 1\n"),
+        &SecretIndex::default(),
+    )
+    .unwrap()
+    .0;
+    let outcome = reload(
+        &harness.gateway,
+        &metering,
+        &deploy,
+        running.digest(),
+        next,
+        Budgets::default(),
+    );
+    assert!(outcome.lisa_env_changed, "LISA_MODEL is gone");
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let refused = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-smoke", false),
+    )
+    .await;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert_eq!(json(&refused.body)["details"]["reason"], "no_routes");
+    let streamed = streaming.await.unwrap();
+    assert_eq!(streamed.status, 200);
+    assert!(
+        streamed.body.contains("message_stop"),
+        "the old generation's request finished: {}",
+        streamed.body
+    );
+    // The same generation again: nothing for LISA to pick up.
+    let same = compile_models(
+        &harness.registry_text,
+        None,
+        Some("schema = 1\n"),
+        &SecretIndex::default(),
+    )
+    .unwrap()
+    .0;
+    let again = reload(
+        &harness.gateway,
+        &metering,
+        &deploy,
+        outcome.lisa_env.digest(),
+        same,
+        Budgets::default(),
+    );
+    assert!(!again.lisa_env_changed);
 }

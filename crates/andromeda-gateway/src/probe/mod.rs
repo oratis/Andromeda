@@ -136,6 +136,15 @@ impl Prober {
         }
     }
 
+    /// Drops every cached result: after a reload (T05-14), a provider may
+    /// point elsewhere.
+    pub fn forget(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// Another time limit than [`PROBE_TIMEOUT`] (tests).
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

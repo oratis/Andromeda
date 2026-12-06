@@ -410,6 +410,20 @@ cache_write_usd_micros_per_mtok = 1250000
 | `display_name`、`extra_headers`、`probe` | 中性 |
 | `routes.toml` 的任何改动，只要指向已启用的服务商 | 中性（T02 §4.10） |
 
+**现状（T05-14，[`registry/direction.rs`](../../../crates/andromeda-gateway/src/registry/direction.rs)）**：`models_direction(old, new)` 返回 `DirectionReport { direction, reasons }`。
+`reasons` 列出每一处有方向的改动（服务商、字段、方向），中性的不列；整体方向是 `ChangeDirection::combine` 的合成，有放宽即为放宽。上表之外补充的判定：
+
+- **一律放宽的改动**：`auth`、`family` 的任何改动，因为 key 可能换一种方式或发往别处。`network` 改成 `local` 放宽，改成 `public` 收紧。
+- **`models` 收紧**，只当新的每个模式都被旧的某个模式覆盖：模式只有精确名与尾部 `*` 前缀两种，覆盖关系可以精确判定。
+- **`paths`**：省略即全族白名单，所以省略 → 列出为收紧，列出 → 省略为放宽。
+- **`limits.total_timeout_seconds`**：只有两个显式值之间变小才算收紧，涉及缺省值的改动证明不了更短，按放宽。
+- **价格行**：降低或删除费率放宽，新增或提高费率收紧；两行按 provider 与 models 认作同一行，改了这两项的行视作删一行加一行。行的顺序变了也算放宽，因为同一模型取第一条命中的行。
+
+**现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
+- 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
+- `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
+- 探测缓存由 `andromedad` 在重载后调 `Prober::forget()` 清掉；旧上限下的服务商许可自然耗尽（§4.8.4 现状）。
+
 ### 4.5 路由 `routes.toml` 与注入 LISA
 
 #### 4.5.1 schema
