@@ -114,6 +114,16 @@
 [Doctor::Identity] 主体 operator（uid 1001）
 [Doctor::Identity] 主体 harness：operator 能看到本报告的更多内容
 [Doctor::PostureMissing] andromedad 的应答里没有姿态：无法为隔离作任何担保
+[Doctor::PostureLine] 姿态       disposable · 边界 container · 主体分离 full · 出网控制 cooperative
+[Doctor::PostureBasis] 边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）· 根文件系统为 overlay（中）
+[Doctor::PostureBasis] 边界依据   没有信号；覆盖：assume_boundary
+[Doctor::PostureSandbox] 沙箱       linux-landlock：uid_separation、landlock(abi 2)、seccomp
+[Doctor::PostureLimits] 限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）
+[Doctor::PostureLimits] 限额       CPU 未知 · 内存 6.0 GiB
+[Doctor::PosturePersonal] 个人数据   无
+[Doctor::PosturePersonal] 个人数据   /home/alice、/mnt/host/Projects（未对工具隐藏）
+[Doctor::PostureDegraded] 降级       egress_not_enforced、cgroup_not_delegated
+[Doctor::PostureDegraded] 降级       无
 [Doctor::Boundary] disposable · 边界 container
 [Doctor::Boundary] personal · 边界 none：没有机器边界，命令执行会被拒绝
 [Doctor::Separation] 主体分离（full）

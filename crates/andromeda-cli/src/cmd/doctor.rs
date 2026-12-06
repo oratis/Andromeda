@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use super::{COMMIT, Context, VERSION};
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
-use crate::messages::{DoctorMsg, Membership, Msg};
+use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
 use crate::output::{Output, sanitize_line};
 
 #[derive(Debug, clap::Args)]
@@ -1101,8 +1101,95 @@ fn report(
         schema: health["volume_schema"].as_u64(),
         profile: text(&health["image"]["profile"]),
     }))?;
+    for line in posture_block(bodies.get("posture").unwrap_or(&Value::Null)) {
+        output.line(&Msg::Doctor(line))?;
+    }
     print_checks(output, checks)?;
     finish(status, output)
+}
+
+/// The posture block (T07 §4.10, T07-11): six lines from the body of
+/// `GET /v2/posture`, before the checks. Nothing without a posture: the
+/// `posture` check says why. The limits' sources and the host's `MemTotal`
+/// come from the report, which only the operator and the host see.
+fn posture_block(body: &Value) -> Vec<DoctorMsg> {
+    let posture = &body["posture"];
+    if !posture.is_object() {
+        return Vec::new();
+    }
+    let word = |value: &Value| text(value).unwrap_or_else(|| "?".to_owned());
+    let words = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .map(|items| items.iter().filter_map(text).collect())
+            .unwrap_or_default()
+    };
+    let features: Vec<String> = posture["sandbox_features"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|f| match (text(&f["feature"]), f["abi"].as_u64()) {
+                    (Some(name), Some(abi)) => format!("{name}(abi {abi})"),
+                    (Some(name), None) => name,
+                    (None, _) => "?".to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let explain = &body["explain"];
+    let signals = explain["boundary_signals"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .take(3)
+                .map(|s| BasisSignal {
+                    id: word(&s["id"]),
+                    observed: word(&s["observed"]),
+                    reliability: word(&s["reliability"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let resources = &body["report"]["resources"];
+    let known = |value: &Value| text(value).filter(|s| s != "unknown");
+    let memory = posture["memory_limit_bytes"].as_u64();
+    vec![
+        DoctorMsg::PostureLine {
+            kind: word(&posture["kind"]),
+            boundary: word(&posture["boundary"]),
+            separation: word(&posture["principal_separation"]),
+            egress: word(&posture["egress_control"]),
+        },
+        DoctorMsg::PostureBasis {
+            signals,
+            overrides: words(&explain["overrides_applied"]),
+        },
+        DoctorMsg::PostureSandbox {
+            backend: word(&posture["sandbox_backend"]),
+            features: features.clone(),
+        },
+        DoctorMsg::PostureLimits {
+            cpu_millis: posture["cpu_limit_millis"].as_u64(),
+            cpu_source: known(&resources["cpu_source"]),
+            memory_bytes: memory,
+            memory_source: known(&resources["memory_source"]),
+            host_memory_bytes: resources["memory_total_bytes"]
+                .as_u64()
+                .filter(|total| Some(*total) != memory),
+        },
+        DoctorMsg::PosturePersonal {
+            mounts: words(&posture["personal_mounts"]),
+            hidden: features.iter().any(|f| f == "personal_data_hidden"),
+        },
+        DoctorMsg::PostureDegraded {
+            codes: posture["degraded"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|r| text(&r["code"])).collect())
+                .unwrap_or_default(),
+        },
+    ]
 }
 
 /// The offline branch (F06-A13): exit 3, with what can be found locally.
@@ -1188,6 +1275,76 @@ fn offline_lines(facts: &Offline) -> Vec<DoctorMsg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T07 §4.10's example (b): a restricted container, as the operator
+    /// sees it (with the report). The block reads exactly as the example.
+    #[test]
+    fn the_posture_block_reads_as_t07_shows_it() {
+        let body = json!({
+            "posture": {
+                "kind": "disposable", "boundary": "container", "principal_separation": "full",
+                "egress_control": "cooperative", "sandbox_backend": "linux-landlock",
+                "sandbox_features": [{"feature": "uid_separation"}, {"feature": "no_new_privs"},
+                    {"feature": "rlimits"}, {"feature": "landlock", "abi": 2}, {"feature": "seccomp"},
+                    {"feature": "personal_data_hidden"}],
+                "personal_mounts": [], "cpu_limit_millis": 2000, "memory_limit_bytes": 6_442_450_944_u64,
+                "degraded": [{"code": "egress_not_enforced", "message": "x"},
+                    {"code": "cgroup_not_delegated", "message": "x"},
+                    {"code": "landlock_abi_limited", "message": "x"}],
+                "determined_at": "2026-12-03T15:00:02Z"},
+            "digest": "5b9e",
+            "explain": {"kind_reasons": [], "overrides_applied": [], "boundary_signals": [
+                {"id": "pid1_andromeda_init", "observed": "andromeda-init", "suggests": "container", "reliability": "high"},
+                {"id": "dockerenv", "observed": "/.dockerenv", "suggests": "container", "reliability": "high"}]},
+            "report": {"resources": {"cpu_source": "cgroup_v2", "memory_source": "cgroup_v2",
+                "memory_total_bytes": 16_750_372_454_u64}}
+        });
+        let lines: Vec<String> = posture_block(&body)
+            .into_iter()
+            .map(|m| Msg::Doctor(m).render(crate::messages::Lang::Zh))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "姿态       disposable · 边界 container · 主体分离 full · 出网控制 cooperative",
+                "边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）",
+                "沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、landlock(abi 2)、seccomp、personal_data_hidden",
+                "限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）",
+                "个人数据   无",
+                "降级       egress_not_enforced、cgroup_not_delegated、landlock_abi_limited",
+            ]
+        );
+        // Without the report (any other principal): no sources, no host
+        // memory. Personal mounts are named, with whether they are hidden.
+        let mut other = body.clone();
+        other.as_object_mut().unwrap().remove("report");
+        other["posture"]["personal_mounts"] = json!(["/home/alice"]);
+        let lines: Vec<String> = posture_block(&other)
+            .into_iter()
+            .map(|m| Msg::Doctor(m).render(crate::messages::Lang::En))
+            .collect();
+        assert_eq!(lines[3], "Limits     CPU 2000m · memory 6.0 GiB");
+        assert_eq!(lines[4], "Personal   /home/alice (hidden from tools)");
+        // At most three signals; daemon text is sanitized.
+        let mut many = body.clone();
+        many["explain"]["boundary_signals"] = json!([
+            {"id": "dockerenv", "observed": "/.dockerenv\u{1b}[2J", "reliability": "high"},
+            {"id": "overlay_root", "observed": "overlay", "reliability": "medium"},
+            {"id": "userns_mapped", "observed": "x", "reliability": "medium"},
+            {"id": "virtio_bus", "observed": "y", "reliability": "medium"}]);
+        let DoctorMsg::PostureBasis { signals, .. } = &posture_block(&many)[1] else {
+            panic!("no basis line")
+        };
+        assert_eq!(signals.len(), 3);
+        assert!(
+            !signals[0].observed.contains('\u{1b}'),
+            "{:?}",
+            signals[0].observed
+        );
+        // No posture, no block.
+        assert_eq!(posture_block(&json!({"posture": null})), Vec::new());
+        assert_eq!(posture_block(&Value::Null), Vec::new());
+    }
 
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks

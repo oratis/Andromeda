@@ -114,6 +114,16 @@
 [Doctor::Identity] operator (uid 1001)
 [Doctor::Identity] harness: an operator sees more of this report
 [Doctor::PostureMissing] andromedad answered without a posture: nothing about isolation can be vouched for
+[Doctor::PostureLine] Posture    disposable · boundary container · principal separation full · egress control cooperative
+[Doctor::PostureBasis] Boundary   PID 1 is andromeda-init (high) · /.dockerenv (high) · the root is overlay (medium)
+[Doctor::PostureBasis] Boundary   no signal; overridden: assume_boundary
+[Doctor::PostureSandbox] Sandbox    linux-landlock: uid_separation, landlock(abi 2), seccomp
+[Doctor::PostureLimits] Limits     CPU 2000m (cgroup v2) · memory 6.0 GiB (cgroup v2; host MemTotal 15.6 GiB)
+[Doctor::PostureLimits] Limits     CPU unknown · memory 6.0 GiB
+[Doctor::PosturePersonal] Personal   none
+[Doctor::PosturePersonal] Personal   /home/alice, /mnt/host/Projects (not hidden from tools)
+[Doctor::PostureDegraded] Degraded   egress_not_enforced, cgroup_not_delegated
+[Doctor::PostureDegraded] Degraded   none
 [Doctor::Boundary] disposable · boundary container
 [Doctor::Boundary] personal · boundary none: no machine boundary, so commands are refused
 [Doctor::Separation] principals separated (full)

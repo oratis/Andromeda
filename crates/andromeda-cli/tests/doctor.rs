@@ -240,6 +240,22 @@ fn a_healthy_system_passes_and_reports_json() {
         line("✔ daemon ").ends_with("  andromedad 0.2.0 answers (up 1m 0s)"),
         "{stdout}"
     );
+    // The posture block (T07 §4.10) follows the header, before the checks.
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines[1]
+            .starts_with("Posture    disposable · boundary container · principal separation full"),
+        "{stdout}"
+    );
+    assert_eq!(
+        lines[2..7]
+            .iter()
+            .map(|l| l.split_whitespace().next().unwrap())
+            .collect::<Vec<_>>(),
+        ["Boundary", "Sandbox", "Limits", "Personal", "Degraded"],
+        "{stdout}"
+    );
+    assert!(lines[7].starts_with("✔ "), "{stdout}");
     line("! cli_path ");
     assert!(stdout.ends_with("skipped\n"), "{stdout}");
 }

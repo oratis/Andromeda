@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, Membership, Msg, Step, Who};
+use super::{BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, Membership, Msg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -321,10 +321,125 @@ fn list(items: &[String]) -> String {
     items.join("、")
 }
 
+/// 姿态块里边界信号的说法（T07 §4.3.1）。
+fn signal(signal: &BasisSignal) -> String {
+    let observed = &signal.observed;
+    let what = match signal.id.as_str() {
+        "pid1_andromeda_init" => "PID 1 为 andromeda-init".to_owned(),
+        "dockerenv" | "containerenv" => observed.clone(),
+        "k8s_serviceaccount" => "Kubernetes 服务账户".to_owned(),
+        "userns_mapped" => "user namespace 映射".to_owned(),
+        "overlay_root" => format!("根文件系统为 {observed}"),
+        "cgroupns_root" => "cgroup 命名空间的根".to_owned(),
+        "host_channel_vsock" => "宿主通道 vsock".to_owned(),
+        "dmi_vm_vendor" | "dmi_physical" => format!("DMI：{observed}"),
+        "xen_hypervisor" => format!("hypervisor {observed}"),
+        "virtio_bus" => "virtio 总线".to_owned(),
+        "dt_virt" => format!("设备树：{observed}"),
+        "cpuinfo_hypervisor" => "CPU 标志 hypervisor".to_owned(),
+        other => other.to_owned(),
+    };
+    let reliability = match signal.reliability.as_str() {
+        "high" => "高",
+        "medium" => "中",
+        "low" => "低",
+        other => other,
+    };
+    format!("{what}（{reliability}）")
+}
+
+/// 姿态块里限额的来源。
+fn source(source: &str) -> String {
+    match source {
+        "cgroup_v2" => "cgroup v2".to_owned(),
+        "cgroup_v1" => "cgroup v1".to_owned(),
+        "meminfo" => "MemTotal".to_owned(),
+        "online_cpus" => "在线 CPU".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn list_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "无".to_owned()
+    } else {
+        items.join("、")
+    }
+}
+
 // 每条消息一个分支。
 #[allow(clippy::too_many_lines)]
 fn doctor(message: &DoctorMsg) -> String {
     match message {
+        DoctorMsg::PostureLine {
+            kind,
+            boundary,
+            separation,
+            egress,
+        } => format!("姿态       {kind} · 边界 {boundary} · 主体分离 {separation} · 出网控制 {egress}"),
+        DoctorMsg::PostureBasis { signals, overrides } => {
+            let mut line = format!(
+                "边界依据   {}",
+                if signals.is_empty() {
+                    "没有信号".to_owned()
+                } else {
+                    // Each ends with a full-width parenthesis: no space before `·`.
+                    signals.iter().map(signal).collect::<Vec<_>>().join("· ")
+                }
+            );
+            if !overrides.is_empty() {
+                let _ = write!(line, "；覆盖：{}", overrides.join("、"));
+            }
+            line
+        }
+        DoctorMsg::PostureSandbox { backend, features } => {
+            format!("沙箱       {backend}：{}", list_or_none(features))
+        }
+        DoctorMsg::PostureLimits {
+            cpu_millis,
+            cpu_source,
+            memory_bytes,
+            memory_source,
+            host_memory_bytes,
+        } => {
+            let mut line = match cpu_millis {
+                Some(millis) => format!("限额       CPU {millis}m"),
+                None => "限额       CPU 未知".to_owned(),
+            };
+            if let Some(from) = cpu_source {
+                let _ = write!(line, "（{}）", source(from));
+            }
+            line.push_str(if line.ends_with('）') { "· " } else { " · " });
+            match memory_bytes {
+                Some(bytes) => {
+                    let _ = write!(line, "内存 {}", gib(*bytes));
+                }
+                None => line.push_str("内存未知"),
+            }
+            let mut notes = Vec::new();
+            if let Some(from) = memory_source {
+                notes.push(source(from));
+            }
+            if let Some(host) = host_memory_bytes {
+                notes.push(format!("宿主 MemTotal {}", gib(*host)));
+            }
+            if !notes.is_empty() {
+                let _ = write!(line, "（{}）", notes.join("；"));
+            }
+            line
+        }
+        DoctorMsg::PosturePersonal { mounts, hidden } => {
+            if mounts.is_empty() {
+                "个人数据   无".to_owned()
+            } else {
+                format!(
+                    "个人数据   {}（{}）",
+                    mounts.join("、"),
+                    if *hidden { "已对工具隐藏" } else { "未对工具隐藏" }
+                )
+            }
+        }
+        DoctorMsg::PostureDegraded { codes } => format!("降级       {}", list_or_none(codes)),
         DoctorMsg::Header {
             cli,
             daemon,
@@ -589,4 +704,11 @@ fn doctor(message: &DoctorMsg) -> String {
             }
         }
     }
+}
+
+/// GiB with one decimal, as the posture block shows memory.
+fn gib(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
+    let gib = bytes as f64 / f64::from(1u32 << 30);
+    format!("{gib:.1} GiB")
 }
