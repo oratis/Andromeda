@@ -221,6 +221,28 @@ change_ttl_seconds = 86400              # 变更类（F04）
   访问层与 hyper 的缓冲没有；真正的控制是第 1 步设的不可转储与无核心转储。密钥库的恢复报告（删掉的临时文件、孤立的值与元数据、被忽略的文件）只记名字与路径。
   `--check` 也检查 `[secrets]`；设了 `import_dir` 时启动告警一次（导入还没接）。
   `[secrets] import_dir` 的导入与网关监听（同属第 10 步）随网关接线（T05），所以 `pending_steps` 仍含 10。
+- **会话服务（T04-4 第二部分）**：第 10 步打开密钥库之后建好 `Booted.session_service`（每次成功启动都是 `Some`）、`Booted.approvals`（`kernel/approvals/` 的确认代理，T04-10）与 `Booted.context`。
+  它的密钥扫描要用第 10 步的密钥库，所以算作第 10 步的末尾（T03 §4.9.1 写的“第 9 步后”）。起不来（确认代理、内核上下文或会话服务）以 `sessions_unavailable`（第 10 步，65，F07 §3.5）拒绝启动，
+  同样写 `startup-failure.json` 与 `daemon.stopping`（评审 #273：此前报成第 6 步的 `storage_unreadable`，而失败发生在第 10 步之后）。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：
+  - **签发**：`KernelIssuer` 用 T02 `envelope_spec` 与内核签名密钥签信封及每个授权；子代理受其根会话模板的预算约束（`andromeda_policy::template_budget`），
+    子代理的子代理受其父信封自身的预算约束；重签带过来的授权必须是本内核签的，信封不晚于 `not_after` 到期。
+  - **确认**：确认代理本身；`[approvals] call_ttl_seconds` 生效。
+  - **密钥扫描**：`StoredSecrets`，即 T05 密钥库的 `scan`（8 字节以上的值的原文、base64、hex），用的是 `/v2/secrets` 端点写的同一个实时密钥库，启动后新存的密钥立即生效；
+    T04-5 的“落盘前替换”一项（§7）因此在生产中生效（T03 §4.13）。测试 `the_session_service_scans_with_the_stored_secrets`：经端点存下的密钥出现在会话的 `client_ref` 里时创建被拒（400），
+    什么都不写，下次启动照旧；换回 `NoSecrets` 时这个测试失败（#218 的漏洞正是生产中用 `NoSecrets`）。
+  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。第 7、8 步还没到的部分一律从严：
+    - 姿态 = `pending_posture`：个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`；
+    - 隔离证明为 `none`（没有助手连接）：需要隔离的执行一律拒绝（`posture_violation`，有测试；隔离时同一调用只是询问）；
+    - 网关与特权执行器都不算在运行；
+    - 代际为 1：启动编译的规则正是第 1 代的内容。
+  - 测试：`the_session_service_starts_with_the_kernel`：创建会话、信封与授权的签名能用内核公钥验证、执行被以 `posture_violation` 拒绝、重启后会话仍在；
+    `a_session_service_that_cannot_start_refuses_the_start`：第 10 步、`sessions_unavailable`，失败文件与 `daemon.stopping` 一致。
+  - **还没接上的**（评审 #273 的 NOTE；都要等会话端点或 `maintain` 接上才有影响）：
+    - `/v2/sessions/*` 还没有处理函数（#268），仍是 404；
+    - `maintain`（过期关闭、闲置关闭、按保留期删除）与确认代理的 `expire`、`retain` 都没有定时调用方（随 T04-10 第二部分，§4.8）：过期的待定事项一直计入
+      `max_pending_approvals` 直到重启，Web 根会话的过期关闭（#205）也不运行；
+    - 会话关闭不通知确认代理（`ApprovalPort` 还没有 `cancel_session`），启动时也不补取消停机期间关闭的会话的事项（T04-10 第二部分）；生产中目前没有东西关闭会话，所以不会积压；
+    - `[sessions] call_approval_ttl_seconds` 仍传给会话服务，但确认代理不看请求里的 TTL，这个键没有作用；随 T04-10 第二部分删去（§4.8）。
 - **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami` 与第 10 步的三个密钥端点），其余端点为 404。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
@@ -228,10 +250,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`generation`、`approvals`、`disk` 等）为 `null`。
   绑定成功后删除 `logs/startup-failure.json`（完整的第 14 步尚未接入）。
 - **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为），写完才释放锁（同一打开文件的第二个句柄）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
-  以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 9、12 步）
+  以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 9、10、12 步）
   再写 `daemon.stopping{reason:"startup_failed", step, code}`，审计里因此不会有一次没有结束的启动。
 - **关闭**：信号到达后停止接受连接，进行中的请求最多再等 5 秒，然后写 `daemon.stopping{reason:"signal"}`（同步）、flush 并停止写者，最后释放锁。
-- `SessionService` 的启动（第 9 步之后，T03 §4.9.1）随第二部分：它需要签发器（本节第 5 步的密钥）、确认代理端口与内核上下文（姿态）。
 
 ### 4.4 主体识别
 
@@ -330,7 +351,8 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 `TaskService` 在启动第 6 步打开 `kernel/tasks/`（失败为 `storage_unreadable`），第 9 步按编译出的规则取 `to_v1_policy_set()`（T03 §4.6）；准入仍是 `unsigned_for_development`。
 经端点表的请求，`actor` 改写为 `"<主体>/<原值>"`（例如 `operator/runner`），存下的历史因此带真实主体；v0.1 监听口没有主体，`actor` 原样。
 测试：`the_v1_task_api_answers_on_the_endpoint_table`（operator 建、harness 读、`actor` 带主体；tool、kernel、陌生 UID 被拒；v1 没有的方法 404）与启动测试里 kernel 访问 `/v1/tasks` 的 403。
-会话服务里的密钥脱敏与拒绝见 T03 §4.13；`andromedad` 把 T05 的扫描器接给会话服务之前（T04-4 第二部分）生产中用的是 `NoSecrets`，所以 §7 里 T04-5 的“落盘前替换”一项要到那时才算完成。
+会话服务里的密钥脱敏与拒绝见 T03 §4.13；T04-4 第二部分已把 T05 的扫描器（`StoredSecrets`，§4.3）接给生产中的会话服务，所以 §7 里 T04-5 的“落盘前替换”一项已完成，
+有测试锁定生产用的不是 `NoSecrets`（§4.3）；会话端点本身还没挂上（#268）。
 
 `GET /v2/whoami` 的响应：
 

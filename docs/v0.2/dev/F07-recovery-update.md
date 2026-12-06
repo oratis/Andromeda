@@ -131,6 +131,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 10 | `secrets_config_invalid` | 78 | `[secrets]: <错误>`，或 `[secrets] backend = "host" is not available in this build` | 改正部署配置的 `[secrets]` 段 |
 | 10 | `secrets_unavailable` | 65 | `cannot open the secret store /var/lib/andromeda/kernel/secrets: <错误>` | `sudo andromeda rescue fix-perms`；文件损坏时从备份恢复 `kernel/secrets/` |
 | 10 | `builtin_providers_invalid` | 65 | `/usr/lib/andromeda/providers/builtin.toml does not compile: <错误>` | 镜像缺陷（T12） |
+| 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
 | 12 | `socket_in_use` | 75 | `/run/andromeda/andromedad.sock is in use by another process` | 同 `instance_running` |
 
 退出码 78（配置）与 65（数据）表示重试无用：`andromeda-init` 遇到它们不再按退避重启，直接保持容器存活等操作员；VM 的 systemd 单元以 `RestartPreventExitStatus=65 78` 达到同样效果（§11 第 3 条）。

@@ -743,6 +743,7 @@ fn the_failure_code_table_is_pinned() {
         ("secrets_config_invalid", 10, 78),
         ("secrets_unavailable", 10, 65),
         ("builtin_providers_invalid", 10, 65),
+        ("sessions_unavailable", 10, 65),
         ("socket_in_use", 12, 75),
     ];
     let actual: Vec<_> = registered_codes()
