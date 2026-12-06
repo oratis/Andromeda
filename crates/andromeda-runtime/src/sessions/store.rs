@@ -319,14 +319,10 @@ pub struct SessionDirs {
 impl SessionDirs {
     #[must_use]
     pub fn new(paths: &Paths) -> Self {
-        let open = paths.open_sessions();
-        let links = open
-            .parent()
-            .map_or_else(|| open.join(LINKS), |p| p.join(LINKS));
         Self {
-            open,
+            open: paths.open_sessions(),
             closed: paths.closed_sessions(),
-            links,
+            links: paths.sessions_dir().join(LINKS),
         }
     }
 
@@ -627,6 +623,57 @@ impl SessionDirs {
         sync_dir(&self.links)
     }
 
+    /// A Web session whose taint can no longer be read (its log failed a
+    /// check): an `unknown` source naming it is merged into its reference's
+    /// link, so the next session there starts tainted, never clean. An
+    /// unreadable link is replaced: the result is tainted anyway. The
+    /// caller serializes link changes (the service's link lock; recovery
+    /// runs alone).
+    ///
+    /// # Errors
+    /// The link cannot be written.
+    pub fn link_unknown(
+        &self,
+        client_ref: &str,
+        id: SessionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), SessionStoreError> {
+        let old = self.read_link(client_ref).ok().flatten();
+        let mut taint = old.as_ref().map(|l| l.taint.clone()).unwrap_or_default();
+        let source = andromeda_core::TaintSource {
+            kind: andromeda_core::TaintKind::Unknown,
+            reference: format!("andromeda:session/{id}: log unusable"),
+            call: None,
+            at,
+        };
+        taint
+            .record(source)
+            .map_err(|e| corrupt(id, e.to_string()))?;
+        self.write_link(&RefLink {
+            v: 1,
+            client_ref: client_ref.to_owned(),
+            predecessor: id,
+            closed_at: at,
+            taint,
+            successor: None,
+        })
+    }
+
+    /// The `client_ref` of a Web session (no parent) from the first line of
+    /// its log, which a chain that fails further on still has.
+    fn web_ref_in(dir: &Path) -> Option<String> {
+        let file = File::open(dir.join(EVENTS)).ok()?;
+        let mut first = String::new();
+        BufReader::new(file.take(4 << 20))
+            .read_line(&mut first)
+            .ok()?;
+        let line: SessionLine = serde_json::from_str(&first).ok()?;
+        match line.rec {
+            SessionRec::Opened(o) if o.parent.is_none() => o.client_ref,
+            _ => None,
+        }
+    }
+
     /// A closed session marked corrupt: its directory holds only the
     /// renamed log.
     #[must_use]
@@ -680,11 +727,19 @@ impl SessionDirs {
     ) -> Result<(Vec<IndexEntry>, RecoveryReport), SessionStoreError> {
         let mut index = Vec::new();
         let mut report = RecoveryReport::default();
+        // A link write that a crash cut short (the link itself is renamed
+        // into place whole, or not at all).
+        remove_stale_temporaries(&self.links)?;
         for id in session_ids(&self.open)? {
             match self.recover_one(id, audit_tail, &mut report) {
                 Ok(Some(entry)) => index.push(entry),
                 Ok(None) => {}
                 Err(SessionStoreError::Corrupt { .. }) => {
+                    // Before its reference is free (it never reaches the
+                    // index): review blocker 2, #208.
+                    if let Some(r) = Self::web_ref_in(&self.open_dir(id)) {
+                        self.link_unknown(&r, id, chrono::Utc::now())?;
+                    }
                     self.mark_corrupt(id)?;
                     report.sessions_corrupt.push(id);
                 }
@@ -700,6 +755,10 @@ impl SessionDirs {
             match self.recover_closed(id, audit_tail, &mut report) {
                 Ok(()) => {}
                 Err(SessionStoreError::Corrupt { .. }) => {
+                    // Late taint after its close may be unreadable now.
+                    if let Some(r) = Self::web_ref_in(&self.closed_dir(id)) {
+                        self.link_unknown(&r, id, chrono::Utc::now())?;
+                    }
                     set_aside(&self.closed_dir(id))?;
                     report.sessions_corrupt.push(id);
                 }
@@ -924,7 +983,9 @@ fn remove_stale_temporaries(dir: &Path) -> Result<(), SessionStoreError> {
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(".checkpoint.") && name.ends_with(".tmp") {
+        if (name.starts_with(".checkpoint.") || name.starts_with(".link."))
+            && name.ends_with(".tmp")
+        {
             let path = entry.path();
             fs::remove_file(&path).map_err(io(&path))?;
         }

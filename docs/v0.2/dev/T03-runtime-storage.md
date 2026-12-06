@@ -190,10 +190,10 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 
 | `type` | 何时写 | 字段（全部必填，可空的写 `null`） | 持久性 |
 |---|---|---|---|
-| `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq`；接续到期 Web 会话的另有 `predecessor` 与 `inherited_dropped`（§4.8，没有时省略） | 同步 |
+| `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq`；接续已关闭 Web 会话（任何关闭原因）的另有 `predecessor` 与 `inherited_dropped`（§4.8，没有时省略） | 同步 |
 | `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[]`、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`） | 见 §4.11 |
 | `outcome` | 结果上报 | `call`、`status`、`authorized`、`started_at`、`finished_at`、`exec`、`exit_code`、`output_bytes`、`output_digest`、`evidence[]`（v1 `Evidence`，清洗后）、`error`、`audit_seq` | 见 §4.11 |
-| `tainted` | 标记污点 | `sources[]`（T01 `TaintSource`）、`via_child`、`dropped_total`、`audit_seq`；由到期前任的迟到污点转来的另有 `via_predecessor`（§4.8，没有时省略） | 同步 |
+| `tainted` | 标记污点 | `sources[]`（T01 `TaintSource`）、`via_child`、`dropped_total`、`audit_seq`；由已关闭前任（或其子代理）的迟到污点转来的另有 `via_predecessor`（§4.8，没有时省略） | 同步 |
 | `resigned` | 重签 | `reason`（`generation` / `posture` / `approval_grants`）、`envelope`、`usage_carry[{from,to}]`、`audit_seq` | 同步 |
 | `closed` | 关闭 | `reason`（`harness` / `operator` / `expired` / `parent_closed` / `resign_failed` / `idle`（子代理闲置，§4.5）；`corrupt` 只出现在审计里，见 §4.3.4）、`by`、`message`、`cascade[]`、`audit_seq` | 同步 |
 | `executed` | 执行器开始运行放行的 `Execute`（`consume_execute`） | `call`、`exec`；没有自己的审计记录（执行器写 `exec.started`），恢复按审计截断时视为 0 | 同步 |
@@ -671,7 +671,7 @@ pub enum SessionError {
 - **`create` 按 `client_ref` 幂等**（§4.8，T11 §12 第 3 条）：返回 `Created { view, new }`（`new = false` 时 T04 答 200）。打开会话的 `client_ref` 记在内存表里，启动时由索引（`IndexEntry.client_ref`）重建；
   同一引用的并发请求排在第一个后面，第一个建好后其余拿到同一会话；创建失败时引用空出来，排队的请求接着自己创建（创建在自己的任务里跑完，不会因调用方离开而中断）。
   已有会话的 `origin` 或 `requested_mode` 与请求不同 → `ClientRefInUse`（409）。会话关闭（含损坏）后引用即空出；引用指向的会话已关闭（包括关闭失败、仍留在内存里的）或已不在时，
-  该引用被删掉、请求接着建新的会话，不会反复查到同一个会话。信封已过期的会话照样返回（重签随 T03-8，在那之前它的调用以 `envelope_expired` 拒绝，污点不丢）。
+  该引用被删掉、请求接着建新的会话，不会反复查到同一个会话。信封已过期的会话**不再返回**：内核在这次调用里关闭它，再按 §4.8 建继任会话并继承污点（T03-8 第二部分）。
   两个打开的会话带同一引用只会出现在“创建写入之后、登记之前”崩溃时，启动重建引用时取最近活动的那个。
 - **`close_idle(now)`**：按 §4.5 关闭闲置的子代理会话，返回各自的 `CloseAck`。`SessionState.active_at` 是最后一条记录的时刻（检查点里也有），
   `IndexEntry.active_at` 由启动恢复填入、之后每次追加记录时更新，所以选候选不必载入会话；真正关闭前在会话锁内复查（新记录、进行中的工作、打开的子会话）。
@@ -751,6 +751,13 @@ pub enum SessionError {
 - **日志损坏**：Web 会话的日志或信封未通过检查而按损坏关闭时，先在链接里并入一条 `unknown` 来源（`andromeda:session/<id>: log unusable`），下一个会话带着它开始，不会是干净的。
 - **审计**：前任的 `session.closed.data` 带关闭原因（到期为 `expired`）与 `client_ref`；继任者的 `session.created.data.predecessor` 指向前任；`GET` 前任时，链接仍指向它就显示 `successor`，
   继任者显示 `predecessor`。审计记录只追加，前任的关闭记录写在继任者出现之前，所以继任关系记在继任者的创建记录与链接里。
+- **迟到污点经子代理**（#208 评审阻塞 1）：已关闭 Web 根的子代理收到的迟到污点，在向上传播时遇到已关闭的 Web 根也按上一条传给链接与继任者。
+- **启动或载入时丢失的 Web 会话**（#208 评审阻塞 2）：启动恢复发现日志链断裂、要把 Web 会话移到一边时，先从日志第一行读出它的 `client_ref`，在链接里并入 `unknown` 来源，
+  再移开（已关闭的同样处理，它关闭后的迟到污点可能读不到了）；运行中载入时发现目录既不在 `open/` 也不在 `closed/`，同样先写 `unknown` 再放开引用。
+- **增长与恢复**：链接从不删除，也不计入 `closed/` 的保留上限，每个曾关闭过会话的 Web 引用一个（几百字节到几十 KiB，取决于来源数），随引用数无界增长；
+  崩溃留下的 `.link.*.tmp` 在启动恢复时删除。**读不出的链接**挡住该引用下的创建（503）与关闭（关闭也要先写链接），`maintain` 每轮报错：
+  操作员检查 `kernel/sessions/links/<sha256(client_ref)>.json`，能修就修；删除它等于让这段对话干净重来，只应在确认对话可以丢弃污点时做；
+  改写为只含一条 `unknown` 来源的链接是不丢污点的做法。
 - **并发**：同一引用的并发创建与 `maintain` 的到期关闭按 #190 的规则排队：找到过期会话的请求先把它关掉，再争用该引用的创建权，只有一个请求建继任者，其余拿到它（200）。
 子代理：父会话必须打开且 `created_by == harness`，污点与父会话相同（T01 §4.11），信封按 T02 §4.5 收窄，父会话的 `children` 追加本会话。响应 201：
 

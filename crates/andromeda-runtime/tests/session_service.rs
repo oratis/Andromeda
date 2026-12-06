@@ -2729,3 +2729,66 @@ async fn retention_skips_a_log_the_writer_still_holds() {
     assert!(!k.dirs.closed_dir(id).exists());
     k.stop().await;
 }
+
+/// Review blocker 1 (#208): a subagent closed with its expired Web root
+/// still receives late taint (a tool result after the close); it reaches
+/// the link before a successor exists and the successor afterwards.
+#[tokio::test]
+async fn late_taint_on_a_closed_child_reaches_the_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    let child = k.create(sub(web)).await.unwrap();
+    k.svc.maintain(hours(13)).await.unwrap();
+    assert_eq!(k.view(child).await.state, "closed");
+    taint_at(&k, child, "https://late-child.test/", hours(13)).await;
+    let (next, _) = create_ref_at(&k, "web:conv_9", hours(13)).await.unwrap();
+    assert_eq!(sources(&k.view(next).await), ["https://late-child.test/"]);
+    let ack = taint_at(&k, child, "https://late-child2.test/", hours(14)).await;
+    assert!(ack.propagated_to.contains(&next), "{ack:?}");
+    assert_eq!(
+        sources(&k.view(next).await),
+        ["https://late-child.test/", "https://late-child2.test/"]
+    );
+    k.stop().await;
+}
+
+/// Review blocker 2 (#208): a Web session whose log fails its chain at
+/// startup, or whose directory is gone without a closed copy, gives its
+/// reference an `unknown` source before the reference is free: the next
+/// session there never starts clean.
+#[tokio::test]
+async fn a_web_session_lost_at_startup_or_at_load_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_10", now()).await.unwrap();
+    for host in ["a", "b", "c"] {
+        taint_at(&k, web, &format!("https://{host}.test/"), now()).await;
+    }
+    let log = k.dirs.open_dir(web).join("events.jsonl");
+    k.stop().await;
+    // A changed record in the middle: the chain fails from there on.
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("https://b.test/", "https://x.test/", 1)).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(!k.svc.open_sessions().contains(&web));
+    let (next, new) = create_ref_at(&k, "web:conv_10", now()).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown, "{:?}", n.taint);
+
+    // At load: the directory of an evicted Web session vanished.
+    let (gone, _) = create_ref_at(&k, "web:conv_11", now()).await.unwrap();
+    assert_eq!(k.svc.maintain(minutes(11)).await.unwrap().evicted.len(), 2);
+    std::fs::remove_dir_all(k.dirs.open_dir(gone)).unwrap();
+    let (after, new) = create_ref_at(&k, "web:conv_11", minutes(12)).await.unwrap();
+    assert!(new);
+    let a = k.view(after).await;
+    assert_eq!(a.predecessor, Some(gone));
+    assert_eq!(a.taint.sources[0].kind, TaintKind::Unknown);
+    // The view names both sides (T03-10 locks the whole DTO).
+    let shown = serde_json::to_value(&a).unwrap();
+    assert!(shown.get("predecessor").is_some() && shown.get("successor").is_some());
+    k.stop().await;
+}

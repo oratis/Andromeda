@@ -912,8 +912,19 @@ impl SessionService {
                 return Err(self.set_aside(id, &reason).await);
             }
             // Closed (and moved) while this request waited for the lock:
-            // no longer open, so it leaves the map if it is still there.
+            // no longer open, so it leaves the map if it is still there. A
+            // Web session whose directory is gone without a closed copy
+            // took its taint with it: its reference gets an `unknown`
+            // source before it is free (review blocker 2, #208).
             Err(SessionStoreError::NotFound(_)) => {
+                let web = self
+                    .slot(id)
+                    .and_then(|(_, e)| e.client_ref.filter(|_| e.parent.is_none()));
+                if let Some(r) = web
+                    && !i.dirs.closed_dir(id).exists()
+                {
+                    self.link_unreadable(&r, id).await?;
+                }
                 self.open().remove(id);
                 return Err(SessionError::NotFound(id));
             }
@@ -2002,6 +2013,10 @@ impl SessionService {
         now: DateTime<Utc>,
         propagated_to: &mut Vec<SessionId>,
     ) -> Result<(), SessionError> {
+        // A closed Web root above: its conversation goes on in a successor,
+        // which must get this taint too (review blocker 1, #208).
+        let mut closed_root: Option<(String, SessionId)> = None;
+        let web = |index: &IndexEntry| index.client_ref.clone().filter(|_| index.parent.is_none());
         let mut at = parent;
         while let Some(ancestor) = at {
             if let Some((slot, index)) = self.slot(ancestor) {
@@ -2009,22 +2024,28 @@ impl SessionService {
                 let mut guard = slot.lock().await;
                 match self.ready(ancestor, &mut guard).await {
                     Ok(()) => {}
-                    Err(SessionError::NotFound(_)) => continue,
+                    // Closed (and moved) while this request waited.
+                    Err(SessionError::NotFound(_)) => {
+                        closed_root = closed_root.or(web(&index).map(|r| (r, ancestor)));
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
-                if let Some(live) = guard.as_mut()
-                    && live.state.closed.is_none()
-                {
-                    self.add_taint(
-                        &mut live.state,
-                        Principal::Kernel,
-                        sources,
-                        Some(id),
-                        None,
-                        now,
-                    )
-                    .await?;
-                    propagated_to.push(ancestor);
+                match guard.as_mut() {
+                    Some(live) if live.state.closed.is_none() => {
+                        self.add_taint(
+                            &mut live.state,
+                            Principal::Kernel,
+                            sources,
+                            Some(id),
+                            None,
+                            now,
+                        )
+                        .await?;
+                        propagated_to.push(ancestor);
+                    }
+                    Some(_) => closed_root = closed_root.or(web(&index).map(|r| (r, ancestor))),
+                    None => {}
                 }
             } else {
                 // A closed ancestor is skipped; its own parent may be open.
@@ -2032,7 +2053,12 @@ impl SessionService {
                 // recorded again, which only repeats sources); a corrupt or
                 // deleted ancestor ends the chain, its parent is unknown.
                 at = match self.inner.dirs.load_closed(ancestor) {
-                    Ok(state) => state.parent,
+                    Ok(state) => {
+                        if let Some(r) = web_ref(&state) {
+                            closed_root = closed_root.or(Some((r.to_owned(), ancestor)));
+                        }
+                        state.parent
+                    }
                     Err(SessionStoreError::Corrupt { .. } | SessionStoreError::NotFound(_)) => {
                         tracing::warn!(
                             session = %id,
@@ -2044,6 +2070,11 @@ impl SessionService {
                     Err(e) => return Err(e.into()),
                 };
             }
+        }
+        if let Some((r, root)) = closed_root
+            && let Some(successor) = self.pass_on(&r, root, sources, now).await?
+        {
+            propagated_to.push(successor);
         }
         Ok(())
     }
@@ -2156,33 +2187,12 @@ impl SessionService {
     /// source naming it, merged into whatever the link held.
     async fn link_unreadable(&self, client_ref: &str, id: SessionId) -> Result<(), SessionError> {
         let lock = self.link_lock(client_ref);
-        let result = async {
+        let result = {
             let _held = lock.lock().await;
-            let dirs = &self.inner.dirs;
-            // An unreadable link is replaced: the result is tainted anyway.
-            let old = dirs.read_link(client_ref).ok().flatten();
-            let mut taint = old.as_ref().map(|l| l.taint.clone()).unwrap_or_default();
-            taint
-                .record(TaintSource {
-                    kind: TaintKind::Unknown,
-                    reference: format!("andromeda:session/{id}: log unusable"),
-                    call: None,
-                    at: Utc::now(),
-                })
-                .map_err(|e| SessionError::BadRequest(e.to_string()))?;
-            dirs.write_link(&RefLink {
-                v: 1,
-                client_ref: client_ref.to_owned(),
-                predecessor: id,
-                closed_at: Utc::now(),
-                taint,
-                successor: None,
-            })?;
-            Ok(())
-        }
-        .await;
+            self.inner.dirs.link_unknown(client_ref, id, Utc::now())
+        };
         self.release_link_lock(client_ref, lock);
-        result
+        result.map_err(SessionError::from)
     }
 
     /// Late taint of a closed Web session `from`: added to its

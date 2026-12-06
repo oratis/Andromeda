@@ -1015,6 +1015,22 @@ async fn records_lines_and_checkpoints_are_golden() {
                    "rules_digest":"b".repeat(64),"inherited_taint":[],"envelope":env1,"audit_seq":1}),
         ),
         (
+            // Review (#208): a successor's `opened` names its predecessor
+            // and carries the dropped count (both omitted otherwise).
+            {
+                let mut rec = opened(SESSION, None, 1);
+                if let SessionRec::Opened(o) = &mut rec {
+                    o.predecessor = Some(CHILD.parse().unwrap());
+                    o.inherited_dropped = 3;
+                }
+                rec
+            },
+            json!({"type":"opened","session":SESSION,"origin":{"origin":"interactive"},
+                   "requested_mode":null,"parent":null,"created_by":"harness","client_ref":"lisa-1",
+                   "rules_digest":"b".repeat(64),"inherited_taint":[],"inherited_dropped":3,
+                   "predecessor":CHILD,"envelope":env1,"audit_seq":1}),
+        ),
+        (
             call(1, "allow", 2),
             json!({"type":"call","tool":"bash","request_digest":format!("{:064x}", 1),
                    "input_digest":"e".repeat(64),"durability":"batched",
@@ -1030,6 +1046,17 @@ async fn records_lines_and_checkpoints_are_golden() {
         (
             tainted(4),
             json!({"type":"tainted","sources":[source],"via_child":null,"dropped_total":0,"audit_seq":4}),
+        ),
+        (
+            {
+                let mut rec = tainted(4);
+                if let SessionRec::Tainted(t) = &mut rec {
+                    t.via_predecessor = Some(CHILD.parse().unwrap());
+                }
+                rec
+            },
+            json!({"type":"tainted","sources":[source],"via_child":null,"via_predecessor":CHILD,
+                   "dropped_total":0,"audit_seq":4}),
         ),
         (
             resigned(5),
@@ -1239,4 +1266,57 @@ async fn an_unreadable_session_directory_stops_the_start() {
     let (index, report) = v.dirs.recover(100).unwrap();
     assert_eq!(index.len(), 1);
     assert_eq!(report.ghosts, vec![]);
+}
+
+/// Review (#208): the link file of a `client_ref` is locked: its path is
+/// `sessions/links/<sha256 hex of the reference>.json`, written 0600 in a
+/// 0700 directory, and its fields are exactly these.
+#[test]
+fn the_link_file_is_golden() {
+    use andromeda_runtime::sessions::RefLink;
+    use sha2::Digest as _;
+    let v = volume();
+    let mut taint = andromeda_core::TaintState::default();
+    taint
+        .record(andromeda_core::TaintSource {
+            kind: andromeda_core::TaintKind::Web,
+            reference: "https://a.test/".into(),
+            call: None,
+            at: "2026-12-03T15:21:07Z".parse().unwrap(),
+        })
+        .unwrap();
+    let link = RefLink {
+        v: 1,
+        client_ref: "lisa:sess_1".into(),
+        predecessor: SESSION.parse().unwrap(),
+        closed_at: "2026-12-03T16:00:00Z".parse().unwrap(),
+        taint,
+        successor: Some(CHILD.parse().unwrap()),
+    };
+    v.dirs.write_link(&link).unwrap();
+    let dir = v.paths.sessions_dir().join("links");
+    let hex = |text: &[u8]| andromeda_core::encoding::hex::encode(&sha2::Sha256::digest(text));
+    let name = format!("{}.json", hex(b"lisa:sess_1"));
+    let path = dir.join(&name);
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({"v":1,"client_ref":"lisa:sess_1","predecessor":SESSION,
+               "closed_at":"2026-12-03T16:00:00Z",
+               "taint":{"sources":[{"kind":"web","reference":"https://a.test/","call":null,
+                                    "at":"2026-12-03T15:21:07Z"}],"dropped":0},
+               "successor":CHILD})
+    );
+    assert_eq!(v.dirs.read_link("lisa:sess_1").unwrap(), Some(link));
+    // Another reference's link under this name is refused (fail closed).
+    fs::rename(&path, dir.join(format!("{}.json", hex(b"other")))).unwrap();
+    assert!(v.dirs.read_link("other").is_err());
 }
