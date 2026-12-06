@@ -187,6 +187,17 @@ struct Charge {
     permits: [OwnedSemaphorePermit; 2],
 }
 
+/// Whether a probe by `caller` must pass G11 as a route would. Only the
+/// people and the kernel skip it (T05 §4.11.3): an allowlist, so any other
+/// caller is admitted as a route (#210 re-review).
+#[must_use]
+pub fn probe_admits_as_route(caller: Principal) -> bool {
+    !matches!(
+        caller,
+        Principal::Operator | Principal::Host | Principal::Kernel
+    )
+}
+
 impl Metering {
     #[must_use]
     pub fn new(
@@ -444,7 +455,7 @@ impl Metering {
             .with_reason("ledger_unavailable"));
         }
         let attribution = if let Some(caller) = probe {
-            if caller == Principal::Harness {
+            if probe_admits_as_route(caller) {
                 admit_model(admitted)?;
             }
             Attribution::Unattributed {
