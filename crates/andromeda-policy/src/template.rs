@@ -418,6 +418,32 @@ fn inherited(
     })
 }
 
+/// The budget of the template a root session of `origin` gets under a
+/// posture of `kind` (T02 §4.3): what an issuer passes as
+/// [`ParentFacts::template_budget`] for that session's subagents. `None`
+/// for a subagent origin (its own parent's template applies) or when no
+/// template matches.
+#[must_use]
+pub fn template_budget(
+    rules: &RuleSet,
+    origin: &SessionOrigin,
+    kind: PostureKind,
+) -> Option<Budget> {
+    let origin = match origin {
+        SessionOrigin::Interactive => Origin::Interactive,
+        SessionOrigin::Heartbeat => Origin::Heartbeat,
+        SessionOrigin::Channel { .. } => Origin::Channel,
+        SessionOrigin::Task { .. } => Origin::Task,
+        SessionOrigin::Subagent { .. } => return None,
+    };
+    rules
+        .compiled()
+        .template
+        .iter()
+        .find(|t| t.origin == origin && t.posture == kind)
+        .map(|t| t.budget.clone())
+}
+
 /// Derive unsigned contents for the trusted issuer from a single policy snapshot.
 ///
 /// # Errors

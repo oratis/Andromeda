@@ -221,6 +221,18 @@ change_ttl_seconds = 86400              # 变更类（F04）
   访问层与 hyper 的缓冲没有；真正的控制是第 1 步设的不可转储与无核心转储。密钥库的恢复报告（删掉的临时文件、孤立的值与元数据、被忽略的文件）只记名字与路径。
   `--check` 也检查 `[secrets]`；设了 `import_dir` 时启动告警一次（导入还没接）。
   `[secrets] import_dir` 的导入与网关监听（同属第 10 步）随网关接线（T05），所以 `pending_steps` 仍含 10。
+- **会话服务（T04-4 第二部分）**：第 10 步之后建好 `Booted.session_service`（每次成功启动都是 `Some`）、`Booted.approvals`（`kernel/approvals/` 的确认代理，T04-10）与 `Booted.context`。
+  起不来以 `sessions_unavailable`（第 9 步）拒绝启动。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：
+  - **签发**：`KernelIssuer` 用 T02 `envelope_spec` 与内核签名密钥签信封及每个授权；子代理受其根会话模板的预算约束（`andromeda_policy::template_budget`），
+    子代理的子代理受其父信封自身的预算约束；重签带过来的授权必须是本内核签的，信封不晚于 `not_after` 到期。
+  - **确认**：确认代理本身；`[approvals] call_ttl_seconds` 生效。
+  - **密钥扫描**：T05 密钥库的 `scan`（原文、base64、hex）。
+  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。第 7、8 步还没到的部分一律从严：
+    - 姿态 = `pending_posture`：个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`；
+    - 隔离证明为 `none`（没有助手连接）：需要隔离的执行一律拒绝（`posture_violation`，有测试；隔离时同一调用只是询问）；
+    - 网关与特权执行器都不算在运行；
+    - 代际为 1：启动编译的规则正是第 1 代的内容。
+  - 测试：`the_session_service_starts_with_the_kernel`：创建会话、信封与授权的签名能用内核公钥验证、执行被以 `posture_violation` 拒绝、重启后会话仍在。
 - **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami` 与第 10 步的三个密钥端点），其余端点为 404。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭

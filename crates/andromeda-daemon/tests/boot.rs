@@ -789,3 +789,83 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
+
+/// T04-4 part 2: every start has a session service. A session it creates
+/// carries an envelope the kernel key signed, of generation 1, under the
+/// pending posture (step 7 is not in this build); it survives a restart.
+/// Adversarial: with no helper (no isolation attested) an execution is
+/// never allowed.
+#[tokio::test]
+async fn the_session_service_starts_with_the_kernel() {
+    use andromeda_core::CallRequest;
+    use andromeda_core::{Keyring, Principal, SessionOrigin, verify};
+    use andromeda_runtime::sessions::{CreateSession, SessionView};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().expect("a session service");
+    let created = svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let mut ring = Keyring::new();
+    ring.insert(kernel.key.key.verifying_key());
+    let env = &view.envelope;
+    assert!(verify(&ring, env, &env.signature).is_verified());
+    assert!(
+        env.grants
+            .iter()
+            .all(|g| verify(&ring, g, &g.signature).is_verified())
+    );
+    assert_eq!(env.generation.get(), 1);
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(env.posture_digest, snapshot.posture_digest);
+    assert_eq!(snapshot.posture.degraded[0].code, "posture_pending");
+    assert!(f.kinds().iter().any(|k| k == "session.created"));
+
+    let call: CallRequest = serde_json::from_value(serde_json::json!({
+        "call": andromeda_core::CallId::new(), "tool": "bash", "summary": "run the tests",
+        "input_digest": "e".repeat(64),
+        "actions": [{"kind":"execute","program":"cargo","args":["test"],"cwd":"/workspace",
+            "env":{"mode":"minimal"},"network":"none","write_roots":[],
+            "limits":{"wall_seconds":60,"cpu_seconds":null,"memory_bytes":null,
+                      "max_processes":null,"output_bytes":1024}}]}))
+    .unwrap();
+    let decision = svc
+        .authorize(Principal::Harness, view.id, call, Utc::now())
+        .await
+        .unwrap();
+    // Refused for the posture, not merely asked: isolated, the same call
+    // would be asked about (a grant).
+    assert_eq!(
+        decision.effect,
+        andromeda_core::Effect::Deny,
+        "{decision:?}"
+    );
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|r| r.code == "posture_violation"),
+        "{decision:?}"
+    );
+
+    let id = view.id;
+    drop(svc);
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().unwrap();
+    let again = svc.get(Principal::Operator, id, 0).await.unwrap();
+    assert!(matches!(again, SessionView::Full(v) if v.id == id && v.state == "open"));
+    kernel.stop("test").await;
+}

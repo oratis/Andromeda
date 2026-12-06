@@ -21,7 +21,9 @@ use std::time::Duration;
 use andromeda_core::{InstallLayout, Paths, Principal, SigningKey, key_id};
 use andromeda_policy::{PathVars, PolicyEngine, RuleSet, RuleSource};
 use andromeda_runtime::audit::AUDIT_LOG;
-use andromeda_runtime::sessions::{IndexEntry, RecoveryReport, SessionDirs};
+use andromeda_runtime::sessions::{
+    IndexEntry, Ports, RecoveryReport, SessionConfig, SessionDirs, SessionService,
+};
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::volume::{self, MigrationError, VolumeStatus};
 use andromeda_runtime::{
@@ -109,6 +111,16 @@ pub struct Booted {
     /// The v0.1 task API (`/v1/tasks…`, T04-5) over `kernel/tasks/`, with
     /// the v1 policy derived from `rules` (T03 §4.6).
     pub tasks: TaskService,
+    /// T04-10: the approval broker over `kernel/approvals/` (also the
+    /// session service's approval port).
+    pub approvals: crate::approvals::ApprovalBroker,
+    /// The session service's kernel context (T04-4 part 2): replaced as
+    /// steps 7 and 8 land.
+    pub context: Arc<crate::kernel::BootContext>,
+    /// The session service (T03 §4.7, T04-4 part 2). `Some` after every
+    /// start that returns; an `Option` so routes can be built in tests
+    /// before it.
+    pub session_service: Option<SessionService>,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
@@ -213,6 +225,33 @@ async fn boot_locked(
             return Err(failure);
         }
     };
+    let rules = Arc::new(rules);
+    let secrets = Arc::new(secrets);
+    let models = Arc::new(models);
+    let stopped = Arc::new(AtomicBool::new(paths.stopped_file().exists()));
+    let sessions = SessionsStart {
+        paths,
+        config: &config,
+        storage: &storage,
+        key: &key,
+        rules: &rules,
+        secrets: &secrets,
+        models: &models,
+        stopped: &stopped,
+    };
+    let (approvals, context, session_service) = match sessions.start(now).await {
+        Ok(started) => started,
+        Err(failure) => {
+            stop(
+                &storage.writer,
+                &storage.audit,
+                "startup_failed",
+                Some(&failure),
+            )
+            .await;
+            return Err(failure);
+        }
+    };
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -233,13 +272,104 @@ async fn boot_locked(
             CapabilityAdmission::unsigned_for_development(),
         )
         .with_rules(&rules),
-        rules: Arc::new(rules),
-        secrets: Arc::new(secrets),
-        models: Arc::new(models),
+        rules,
+        secrets,
+        models,
+        approvals,
+        context,
+        session_service: Some(session_service),
         started_at: now,
-        stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
+        stopped,
         _lock: lock,
     })
+}
+
+/// What the session service is made of (T04-4 part 2, T03 §4.7.2): the
+/// approval broker over `kernel/approvals/`, the kernel context, the
+/// issuer with the kernel key, and the secret scan over the T05 store.
+struct SessionsStart<'a> {
+    paths: &'a Paths,
+    config: &'a DeploymentConfig,
+    storage: &'a Storage,
+    key: &'a KernelKey,
+    rules: &'a Arc<RuleSet>,
+    secrets: &'a Arc<andromeda_gateway::SecretStore>,
+    models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
+    stopped: &'a Arc<AtomicBool>,
+}
+
+impl SessionsStart<'_> {
+    async fn start(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<
+        (
+            crate::approvals::ApprovalBroker,
+            Arc<crate::kernel::BootContext>,
+            SessionService,
+        ),
+        StartupFailure,
+    > {
+        use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
+        use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
+        let fail = |what: &str, e: String| {
+            StartupFailure::new(
+                Step::Policy,
+                "sessions_unavailable",
+                format!("{what}: {e}"),
+                "check the state volume (kernel/approvals, kernel/sessions)",
+            )
+        };
+        let c = self.config;
+        let broker_cfg = BrokerConfig::new(
+            self.paths.approvals_dir(),
+            usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
+        )
+        .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
+        .map_err(|e| fail("the approval broker", e))?;
+        let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
+        let broker = ApprovalBroker::open(broker_cfg, audit, now)
+            .await
+            .map_err(|e| fail("the approval broker", e))?;
+        let context = Arc::new(
+            BootContext::new(
+                Arc::clone(self.rules),
+                Arc::clone(self.stopped),
+                self.models.model_routes(),
+                now,
+            )
+            .map_err(|e| fail("the kernel context", e))?,
+        );
+        let ports = Ports {
+            issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
+            approvals: Arc::new(broker.clone()),
+            ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
+            secrets: Arc::new(StoredSecrets(Arc::clone(self.secrets))),
+        };
+        let cfg = SessionConfig {
+            max_sessions: usize::try_from(c.limits.max_sessions).unwrap_or(usize::MAX),
+            call_approval_ttl_seconds: c.sessions.call_approval_ttl_seconds,
+            subagent_idle_close_seconds: c.sessions.subagent_idle_close_seconds,
+            idle_evict_seconds: c.sessions.idle_evict_seconds,
+            retain_closed_days: c.sessions.retain_closed_days,
+            retain_closed_max_bytes: c.sessions.retain_closed_max_bytes,
+            raw_retain_days: c.usage.raw_retain_days,
+            aggregate_retain_days: c.usage.aggregate_retain_days,
+        };
+        let service = SessionService::start(
+            self.storage.sessions.clone(),
+            self.storage.writer.clone(),
+            self.storage.audit.clone(),
+            self.storage.usage.clone(),
+            ports,
+            cfg,
+            self.storage.index.clone(),
+            now,
+        )
+        .await
+        .map_err(|e| fail("the session service", e.to_string()))?;
+        Ok((broker, context, service))
+    }
 }
 
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
