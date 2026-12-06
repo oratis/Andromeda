@@ -71,6 +71,9 @@ pub struct SpawnerClient {
     hello: HelloOk,
     requests: mpsc::Sender<(ClientMessage, Pending)>,
     events: broadcast::Sender<ControlEvent>,
+    /// Subscribed before the dispatcher starts, so the first subscriber
+    /// also sees pushes that arrived between `hello_ok` and its call.
+    first: std::sync::Mutex<Option<broadcast::Receiver<ControlEvent>>>,
 }
 
 async fn send(writer: &mut OwnedWriteHalf, message: &ClientMessage) -> Result<(), ClientError> {
@@ -135,7 +138,7 @@ impl SpawnerClient {
     pub async fn connect(socket: &Path, client: &str) -> Result<Self, ClientError> {
         let (mut reader, mut writer, hello) = handshake(socket, client, Role::Control).await?;
         let (requests, mut queue) = mpsc::channel::<(ClientMessage, Pending)>(16);
-        let (events, _) = broadcast::channel(16);
+        let (events, first) = broadcast::channel(16);
         let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<Pending>();
 
         // Writer: forwards requests, sends the keepalive, and remembers
@@ -237,6 +240,7 @@ impl SpawnerClient {
             hello,
             requests,
             events,
+            first: std::sync::Mutex::new(Some(first)),
         })
     }
 
@@ -246,10 +250,17 @@ impl SpawnerClient {
         &self.hello
     }
 
-    /// Pushed capability changes and connection loss.
+    /// Pushed capability changes and connection loss. The first call gets
+    /// everything pushed since the handshake (a `capabilities_changed`
+    /// that arrived before anyone subscribed is not lost); later calls get
+    /// what is pushed from then on.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
-        self.events.subscribe()
+        self.first
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| self.events.subscribe())
     }
 
     async fn request(&self, message: ClientMessage) -> Result<HelperMessage, ClientError> {

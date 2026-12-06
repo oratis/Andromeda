@@ -2,21 +2,11 @@
 # fails on any other setuid or setgid file and on a different mode or owner;
 # an entry that is no longer in the image is reported, not failed.
 #
-# The list is what Debian trixie installs: the base image plus openssh-client
-# (found by the T12-3 build, 2026-12-05). T06 §10 item 9 proposes an image
-# without setuid programs; until that is decided (T12 §9 question 7) these stay.
+# Empty: the image keeps no setuid or setgid program (T12 §9 question 7 and
+# T06 §10 item 9, decided under the owner's delegation on 2026-12-06). The
+# Containerfile strips the bits from the 13 files Debian trixie and
+# openssh-client install (su, mount, umount, passwd, chfn, chsh, gpasswd,
+# newgrp, chage, expiry, unix_chkpwd, ssh-keysign, ssh-agent). Adding a line
+# here needs the same kind of decision.
 #
 # mode  owner:group  path                       # package: reason
-4755    root:root    /usr/bin/su                # util-linux: switch user
-4755    root:root    /usr/bin/mount             # mount: user mounts listed in fstab
-4755    root:root    /usr/bin/umount            # mount: user unmounts listed in fstab
-4755    root:root    /usr/bin/passwd            # passwd: change one's own password
-4755    root:root    /usr/bin/chfn              # passwd: change one's own finger information
-4755    root:root    /usr/bin/chsh              # passwd: change one's own login shell
-4755    root:root    /usr/bin/gpasswd           # passwd: administer group passwords
-2755    root:shadow  /usr/bin/chage             # passwd: read password ageing from /etc/shadow
-2755    root:shadow  /usr/bin/expiry            # passwd: check password expiry from /etc/shadow
-4755    root:root    /usr/bin/newgrp            # login: log in to a new group
-2755    root:shadow  /usr/sbin/unix_chkpwd      # libpam-modules-bin: pam_unix password check
-4755    root:root    /usr/lib/openssh/ssh-keysign  # openssh-client: host-based authentication
-2755    root:_ssh    /usr/bin/ssh-agent         # openssh-client: keeps ptrace away from the agent

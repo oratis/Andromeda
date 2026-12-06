@@ -129,10 +129,17 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]
 # The cli operating-system layers (packages, accounts, Node, LISA). They hold
 # no Andromeda file, so a code change never invalidates them (T12 §4.2).
 FROM debian-base AS os-cli
+# No setuid or setgid program stays in the image (T12 §9 question 7, decided
+# 2026-12-06): the 13 that the base image and openssh-client install lose the
+# bits in this same layer, and the build fails if any is left
+# (tests/images/setuid.allow is empty). Tool processes run with no_new_privs
+# anyway; this closes the path for everything outside the sandbox too.
 RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
     apt-get update \
  && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/cli.txt | xargs apt-get install --no-install-recommends -y \
- && apt-get clean && rm -rf /var/lib/apt/lists/*
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && find / -xdev -type f -perm /6000 -exec chmod u-s,g-s {} + \
+ && test -z "$(find / -xdev -type f -perm /6000 -print -quit)"
 # Accounts (00 §2.2, T12 §4.4). The numbers are defaults a build may move; the
 # code looks accounts up by name only. Every account is created locked (no
 # password); only agent has a shell, the one the executor runs commands with.

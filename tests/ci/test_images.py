@@ -81,12 +81,15 @@ class ListFileTests(unittest.TestCase):
                for line in (ROOT / "images/linux/packages/cli.txt").read_text().splitlines()}
         self.assertEqual(checks.denied(cli - {""}, patterns), [])
 
-    def test_setuid_allowlist_is_the_debian_list(self):
-        allowed = checks.setuid_allowlist((IMAGES / "setuid.allow").read_text())
-        names = {Path(path).name for path in allowed}
-        self.assertEqual(names, {"su", "mount", "umount", "passwd", "chfn", "chsh", "gpasswd", "newgrp",
-                                 "chage", "expiry", "unix_chkpwd", "ssh-keysign", "ssh-agent"})
-        self.assertEqual(allowed["/usr/bin/ssh-agent"], ("2755", "root:_ssh"))
+    def test_setuid_allowlist_is_empty(self):
+        # T12 §9 question 7, decided 2026-12-06: no setuid or setgid program.
+        self.assertEqual(checks.setuid_allowlist((IMAGES / "setuid.allow").read_text()), {})
+
+    def test_the_containerfile_strips_setuid_and_setgid_in_the_cli_layers(self):
+        text = (ROOT / "images/linux/Containerfile").read_text()
+        os_cli = text.split("FROM debian-base AS os-cli", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("find / -xdev -type f -perm /6000 -exec chmod u-s,g-s {} +", os_cli)
+        self.assertIn('test -z "$(find / -xdev -type f -perm /6000 -print -quit)"', os_cli)
 
     def test_secret_allowlist_is_valid(self):
         allowed = checks.secret_allowlist((IMAGES / "secrets.allow").read_text())
@@ -194,6 +197,26 @@ class SetuidTests(unittest.TestCase):
             caps.write_text(caps_allow)
             return subprocess.run([sys.executable, str(IMAGES / "image_checks.py"), "setuid", "--allow",
                                    str(allow), *extra], input=archive, capture_output=True, timeout=60)
+
+    def run_real_allowlist(self, archive):
+        return subprocess.run([sys.executable, str(IMAGES / "image_checks.py"), "setuid", "--allow",
+                               str(IMAGES / "setuid.allow"), "--min-files", "1"],
+                              input=archive, capture_output=True, timeout=60)
+
+    def test_the_real_allowlist_fails_any_setuid_or_setgid_file(self):
+        # T12 §9 question 7: with the allowlist empty, su with its Debian
+        # setuid bit (or a setgid bit) fails the scan; without it, it passes.
+        for mode in (0o4755, 0o2755):
+            archive = tar_of(("etc/passwd", self.PASSWD, 0o644, 0, 0), ("etc/group", self.GROUP, 0o644, 0, 0),
+                             ("usr/bin/su", b"x", mode, 0, 0), ("usr/bin/ls", b"x", 0o755, 0, 0))
+            result = self.run_real_allowlist(archive)
+            out = result.stdout.decode()
+            self.assertEqual(result.returncode, 1, out + result.stderr.decode())
+            self.assertIn("NOT ALLOWED", out)
+        clean = tar_of(("etc/passwd", self.PASSWD, 0o644, 0, 0), ("etc/group", self.GROUP, 0o644, 0, 0),
+                       ("usr/bin/su", b"x", 0o755, 0, 0))
+        result = self.run_real_allowlist(clean)
+        self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
 
     def test_cli_fails_on_a_capability_unless_allowlisted(self):
         archive = tar_of(("etc/passwd", self.PASSWD, 0o644, 0, 0), ("etc/group", self.GROUP, 0o644, 0, 0),

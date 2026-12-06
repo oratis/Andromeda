@@ -830,14 +830,13 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 
 ### 4.15 安全考量
 
-- `tests/images` 列出全部 setuid/setgid 文件并与白名单（Debian 默认）比对，新增即失败。
+- `tests/images` 列出全部 setuid/setgid 文件并与白名单比对，新增即失败。白名单是空的：镜像里不留任何 setuid/setgid 程序（§9 问题 7，2026-12-06 决定）。
   现状（T12-3，arm64 实测）：基础镜像自带的 `su`、`mount`、`umount`、`passwd`、`chfn`、`chsh`、`gpasswd`、`newgrp`（setuid root）与
   `chage`、`expiry`、`unix_chkpwd`（setgid `shadow`），加上 `openssh-client` 的 `/usr/lib/openssh/ssh-keysign`（setuid root）与 `ssh-agent`（setgid `_ssh`）。
-  没有 Andromeda 的文件。T06 §10 第 9 条提议“镜像内不留 setuid 程序”，与本条“对照 Debian 默认白名单”不一致。
-  **现状（T12-5）**：[`test-setuid.sh`](../../../tests/images/test-setuid.sh) 按白名单做法实现，白名单 [`setuid.allow`](../../../tests/images/setuid.allow)
-  就是上面这 13 个文件，逐个写明模式、属主、属组与来源包。任何其他 setuid/setgid 文件，以及模式或属主变了的，都算失败；白名单里有而镜像里没有的只提示。
+  没有 Andromeda 的文件。这 13 个文件在 `cli` 的 `os-cli` 阶段、装包的同一层里去掉 setuid/setgid 位（`find / -xdev -type f -perm /6000 -exec chmod u-s,g-s`），随后再查一遍，有残留即构建失败；不新增层，文件本身都保留。
+  **现状（T12-5）**：[`test-setuid.sh`](../../../tests/images/test-setuid.sh) 把镜像里的 setuid/setgid 文件与白名单 [`setuid.allow`](../../../tests/images/setuid.allow) 比对；
+  白名单为空，所以任何 setuid/setgid 文件都算失败。以后要加一行，需要同样经过决定，并写明模式、属主、属组与来源包。
   setgid 目录（`/workspace`、`/var/mail`）不是程序，不在范围内。
-  这里没有删掉任何文件。两种做法之间的选择列为 §9 问题 7，仍待决定。
   **文件能力同样算数**（#176 review）：`cap_setuid+ep` 之类的文件能力在 Docker 默认的边界集下能让 UID 1000 变成 root，作用与 setuid 相同。
   `docker export` 把它写成 PAX 记录 `SCHILY.xattr.security.capability`（已用真实的 `docker export` 确认），扫描对每个这样的文件解码出能力名，
   与 [`capabilities.allow`](../../../tests/images/capabilities.allow) 比对。白名单是空的：镜像里不应有任何文件能力。
@@ -1054,11 +1053,10 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
 5. **GPL 源码提供方式**：发布资产、OCI 制品，还是书面提供。需要项目所有者确认。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
-7. **镜像里的 setuid 程序：保留 Debian 默认，还是一个都不留。** T06 §10 第 9 条提议“镜像内不留 setuid 程序”；本文 §4.15 写的是对照 Debian 默认白名单。
-   T12-5 先按白名单实现（[`setuid.allow`](../../../tests/images/setuid.allow) 列了 13 个文件，没有删除任何文件）。
-   若改为“一个都不留”，可以在 `cli` 的最终阶段 `chmod u-s,g-s` 这些文件，并清空白名单。代价是：`su`、`passwd`、`chsh`、用户挂载等在容器里不能再由非 root 使用；
-   `ssh-keysign` 的基于主机的认证不再可用；`ssh-agent` 不再以 setgid 防 ptrace。`agent` 本来没有口令，也不需要 `su`。另外，沙箱启动器对工具进程设置了 `no_new_privs`（T06 §4.5.2 第 5 步），所以对它们来说 setuid 位本来就不生效。
-   需要 T06 与本文的负责人共同确定。
+7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A）。T06 §10 第 9 条与本文 §4.15 由此一致。
+   `cli` 的 `os-cli` 阶段在装包的同一层里对这 13 个文件 `chmod u-s,g-s`（不删文件、不新增层），构建时再查一遍；[`setuid.allow`](../../../tests/images/setuid.allow) 清空，`test-setuid.sh` 对任何 setuid/setgid 文件都失败。
+   代价：`su`、`passwd`、`chsh`、用户挂载等在容器里不能再由非 root 使用；`ssh-keysign` 的基于主机的认证不再可用；`ssh-agent` 不再以 setgid 防 ptrace。
+   `agent` 本来没有口令，也不需要 `su`；沙箱启动器对工具进程设置了 `no_new_privs`（T06 §4.5.2 第 5 步），对它们来说 setuid 位本来就不生效。去掉这些位，让沙箱之外的进程也没有这条提权路径。
 
 ## 10. 对共享约定的修改建议
 

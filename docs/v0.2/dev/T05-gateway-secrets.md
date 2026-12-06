@@ -165,6 +165,9 @@ $ANDROMEDA_HOME/kernel/secrets/          0700 andromeda
 
 **给 T08 的扫描接口**：`SecretStore::scan(&self, haystack: &[u8]) -> Vec<SecretName>`，对每个长度 ≥ 8 的值做逐字子串查找（`memchr::memmem`），
 另查其标准 base64 与小写十六进制编码。T08 拿到的只是命中的名称，永远拿不到值。
+现状（T05-3，[`store.rs`](../../../crates/andromeda-gateway/src/secrets/store.rs)）：`SecretStore::scan` 按上面实现，另查大写十六进制；base64 在值可能落在更长编码里的
+三种字节偏移上各查一次（`base64("user:" + key)`、`base64("Bearer " + key)` 都能找到），去掉混入前后字节的字符；值少于 8 字节的不查。比较用的编码放在会清零的缓冲区里，
+扫描时不持有存储的读锁（先复制值的句柄），长时间扫描不挡密钥轮换。
 
 #### 4.2.2 后端抽象
 
@@ -182,7 +185,7 @@ pub trait SecretBackend: Send + Sync {
 | 后端 | 用于 | 行为 |
 |---|---|---|
 | `file` | Linux、FreeBSD、macOS guest 的回退 | §4.2.1 |
-| `host` | macOS guest（[T14](./T14-macos-app.md)） | 只在内存；值由宿主应用在 guest 启动、key 变更时经宿主通道以 `host` 主体 `PUT /v2/secrets/{name}` 注入，从不写 guest 磁盘。guest 内 operator 的写入返回 403 `forbidden`，`details.reason = "host_managed"` |
+| `host` | macOS guest（[T14](./T14-macos-app.md)） | 只在内存；值由宿主应用在 guest 启动、key 变更时经宿主通道以 `host` 主体 `PUT /v2/secrets/{name}` 注入，从不写 guest 磁盘。guest 内 operator 的写入返回 403 `host_managed`（独立的错误码，00 §4.4、F01） |
 | `android_keystore` | Android（[T16](./T16-android.md)） | 值以 Keystore 持有的密钥加密后存应用私有目录；解密经应用的 JNI 桥。接口在 M4 由 T16 定稿 |
 
 后端由部署配置 `[secrets] backend` 选择（Ring 0，§5），对话无法更改。
@@ -223,7 +226,7 @@ pub trait SecretBackend: Send + Sync {
 | 新建 | 201 `{"secret":{…同上的单项…},"created":true}` |
 | 替换 | 200 `{"secret":{…},"created":false}` |
 | 名称不合 `SecretName`、值越界或含非法字节、未知字段 | 400 `bad_request`，`details.field` 指明字段；**错误信息不回显值** |
-| `host` 后端且调用方不是 host | 403 `forbidden`，`details.reason = "host_managed"` |
+| `host` 后端且调用方不是 host | 403 `host_managed`（独立的错误码，与 00 §4.4、F01、T10 一致；2026-12-06 用户授权的决定），在读正文之前判定 |
 | 其他后端上无写权限的主体（端点表本应先拦下） | 403 `forbidden`（`SecretError::NotPermitted`，不用 `host_managed`） |
 
 写入后内存立即替换，**下一个网关请求即用新值，LISA 不需要重启**（LISA 只持有网关令牌）。
@@ -231,6 +234,17 @@ pub trait SecretBackend: Send + Sync {
 
 `DELETE /v2/secrets/{name}` → 200 `{"deleted":"anthropic_api_key","providers_affected":["anthropic"]}`；不存在 → 404 `not_found`。
 已在途的请求不受影响（鉴权头已拼好）；之后引用它的请求得到 `secret_missing`。审计 `secret.deleted`：`{"name":…,"providers_affected":[…]}`。
+
+现状（T05-3，[`secrets/api.rs`](../../../crates/andromeda-gateway/src/secrets/api.rs)）：三个端点的逻辑不依赖 web 框架。`api::list` 只接收注册表（谁能调用由
+`andromedad` 的端点表决定：operator 与 host）；`api::put`、`api::delete` 接收调用方主体、原始请求（名称、正文字节）与一个审计回调，返回状态码与正文（`wire` 里的 DTO），
+或 00 §4.4 形状的 `ApiError`。`andromedad`（T04）按端点表的三行（`HUMAN`、`BodyLimit::Secret`）把它们接到路由上；本库不记录正文。
+- **先审计**（T05-3 评审后）：审计记录（上面的 `secret.set`、`secret.deleted`）在改动**之前**写：`SecretStore::put_audited`、`delete_audited` 在写锁下先调用回调，
+  回调失败就什么都不改（T04 §4.12“宁可不可用，不可无审计”，T03 §4.10 的顺序）。回调写成功之后存储写失败，最多留下一条多余的审计记录，永远不会有没记录的改动。
+  `andromedad` 的回调把记录交给 T03 的审计写入器并等它落盘；写不进去时返回 503 `storage_unavailable`，原样返回给客户端。删除一个不存在的名称不写审计。
+- **先判权限**：`host` 后端上非 host 调用方 403 `host_managed`，其他无写权限的主体 403 `forbidden`；都在解析正文之前，所以格式错的请求同样得到 403，值也不会被解析。
+- 正文解析错误只给字段名（`details.field` 为 `name`、`value`、`source` 或 `body`），从不回显收到的内容——包括把密钥误放进 `source` 或未知字段名时；`source`、`value` 缺失也按字段报 400。
+- 状态卷写失败（`SecretError::Io`，如磁盘满、只读）为 503 `storage_unavailable`（00 §4.4）；其余存储错误 500 `internal_error`。错误里只有路径与原因，没有值。
+  `providers` 与 `providers_affected` 取调用方传入的当前代际注册表。
 
 ### 4.4 服务商注册表
 

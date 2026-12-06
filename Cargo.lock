@@ -61,14 +61,18 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-executor",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
  "chrono",
  "clap",
+ "fs4",
  "http-body-util",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -116,6 +120,7 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "chrono",
+ "memchr",
  "serde",
  "serde_json",
  "sha2",
