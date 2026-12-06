@@ -3,10 +3,12 @@
 
 pub mod boundary;
 pub mod cgroup;
+pub mod kernel;
 pub mod mountinfo;
 
 use std::io;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::hostfs::HostFs;
 
@@ -45,4 +47,12 @@ pub(crate) fn read_noted(
 /// The note for a file that exists but could not be read.
 pub(crate) fn unreadable(path: &Path, err: &io::Error) -> String {
     format!("{}: unreadable ({err})", path.display())
+}
+
+/// A non-empty run of ASCII digits: no sign, no spaces.
+pub(crate) fn decimal<T: FromStr>(text: &str) -> Option<T> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }

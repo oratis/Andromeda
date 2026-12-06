@@ -208,12 +208,16 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 
 | 字段 | 读什么 | 可靠度 |
 |---|---|---|
-| `landlock_abi` | `SysQuery::landlock_abi()`（`andromedad` 自己查询，不需特权）。助手的报告优先：那是在实际派生的进程里施加并自检过的结果（容器的 seccomp 配置可能让查询成功而施加失败） | 高 |
-| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`、`Seccomp_filters`、`NoNewPrivs` | 高（只说明当前状态；能否再装过滤器以助手自检为准） |
-| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope` | 高 |
+| `landlock_abi` | `SysQuery::landlock_abi()`：**推测**，不是查询。`andromedad` 不调用 `landlock_create_ruleset`（`landlock` crate 不公开版本查询，§2；`unsafe_code = forbid` 排除直接发系统调用），而是在 `/sys/kernel/security/lsm` 列出 `landlock` 时按内核版本查表（§4.1）。可能少报（发行版回移植），也可能多报：securityfs 可见，而 `andromedad` 自身的 seccomp 过滤（systemd 的 `SystemCallFilter=`、较老的容器配置，待核实）挡住 `landlock_*` 时，文件显示 ABI 为 N，实际调用以 `EPERM` 失败。助手的报告优先：那是在实际派生的进程里施加并自检过的结果 | 中 |
+| `seccomp_mode`、`seccomp_filters`、`no_new_privs` | `/proc/self/status` 的 `Seccomp`（0–2）、`Seccomp_filters`、`NoNewPrivs`（0/1） | 高（只说明本进程的当前状态：`seccomp_mode = 0` 只说明本进程没有过滤器，不说明 seccomp 不可用；`Seccomp_filters` 这一行存在只说明内核编译了过滤器支持；能否再装过滤器以助手自检为准） |
+| `yama_ptrace_scope` | `/proc/sys/kernel/yama/ptrace_scope`（0–3） | 高 |
 | `userns` | `/proc/sys/user/max_user_namespaces`（0 = 禁用）、`/proc/sys/kernel/unprivileged_userns_clone`（Debian 补丁）、`/proc/sys/kernel/apparmor_restrict_unprivileged_userns`（Ubuntu） | 中：容器的 seccomp 配置还可能拦 `unshare`；以助手的 `namespaces.user` 为准 |
-| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限） |
-| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、`/etc/os-release` 的 `PRETTY_NAME` | 高 |
+| `kvm_present` | `/dev/kvm` 是字符设备 10:232 | 低：只说明存在，不说明可用（嵌套虚拟化、组权限）；`false` 表示“未观测到”（不存在、是别的文件或 lstat 失败），不是“确认没有” |
+| `kernel_release`、`distro` | `/proc/sys/kernel/osrelease`、os-release(5) 的 `PRETTY_NAME` | 高；只作展示 |
+
+实现：[`linux/kernel.rs`](../../../crates/andromeda-env/src/linux/kernel.rs)，同一文件给出 `OsInfo`（`osrelease`、架构、`PRETTY_NAME`、`/proc/1/comm`）。`kernel(fs, sys, notes)`、`os_info(fs, arch, notes)`：读不到或取值不认识的项一律为 `null`，不折算成 `false`。数值只接受十进制数字，并检查范围（开关 0/1、`seccomp_mode` 0–2、`yama_ptrace_scope` 0–3），超出范围与解析不了都记一条 `notes`，让操作员分清“不存在”与“垃圾值”；`/proc/self/status` 读不了也记一条；只在部分内核或发行版上存在的 sysctl（Yama、Debian 的 `unprivileged_userns_clone`、Ubuntu 的 `apparmor_restrict_unprivileged_userns`、没有 user namespace 时的 `max_user_namespaces`）缺失时不记。`/proc/self/status` 的字段按“名字 + 冒号”匹配，`Seccomp_filters` 不会被当成 `Seccomp`。`/dev/kvm` 必须是字符设备 10:232，同名的普通文件或别的设备号都不算；Linux 采集器总会探测，所以 `kvm_present` 总是 `true` 或 `false`，`null` 只留给不探测的平台桩。`PRETTY_NAME` 按 os-release(5)：先读 `/etc/os-release`，只有它不存在时才读 `/usr/lib/os-release`（读不了记 `notes`，不换另一个文件）；按 shell 语义取最后一次赋值；只去掉一对匹配的引号，双引号与不加引号时解码 `\"`、`\\`、`\$`、`` \` ``，单引号内不解码；引号不成对或闭引号后还有内容按格式错误处理（`null` 并记 `notes`）；去掉控制字符并截到 128 字符（`MAX_OBSERVED_CHARS`），因为它会进入 `EnvReport` 与 `doctor`。
+
+本节的内核特性只用于展示与 `notes`，§4.5 的判定从不读 `KernelFinding`：沙箱特征（`Landlock`、`Seccomp` 等）只来自助手（§4.3.4）。尤其不能由推测的 `landlock_abi` 得出 `SandboxFeature::Landlock`，也不能由 `seccomp_mode = 0` 得出或否定 `Seccomp`；T07-7 用锁定测试证明改动 `KernelFinding` 永远不改变 `Posture`。
 
 #### 4.3.4 助手事实
 
