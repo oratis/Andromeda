@@ -18,7 +18,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use andromeda_core::{GenerationId, InstallLayout, Paths, Principal, SigningKey, key_id};
@@ -137,7 +137,12 @@ pub struct Booted {
     secrets: Arc<andromeda_gateway::SecretStore>,
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
+    /// The emergency-stop flag the guard reads (and the scheduler, once
+    /// wired). The gateway is told by the stop's hooks instead, and starts
+    /// stopped when this is set at start (T05 §4.9).
     pub stopped: Arc<AtomicBool>,
+    /// T04-8: `stop-all` and `resume`, over `kernel/stopped`.
+    pub emergency: Arc<crate::stop::EmergencyStop>,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -245,7 +250,13 @@ async fn boot_locked(
     let rules = Arc::new(rules);
     let secrets = Arc::new(secrets);
     let models = Arc::new(models);
-    let stopped = Arc::new(AtomicBool::new(paths.stopped_file().exists()));
+    // The stop lasts across restarts (T04 §4.9): `kernel/stopped` sets the flag.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let emergency = Arc::new(crate::stop::EmergencyStop::load(
+        &paths.stopped_file(),
+        Arc::clone(&stopped),
+        storage.audit.clone(),
+    ));
     // The end of step 10: the session service, whose secret scan is the
     // store step 10 just opened.
     let sessions = SessionsStart {
@@ -300,6 +311,7 @@ async fn boot_locked(
         session_service: Some(session_service),
         origin_check: crate::origin::agent_surface,
         started_at: now,
+        emergency,
         stopped,
         exec: None,
         _lock: lock,
@@ -1099,7 +1111,7 @@ async fn stop(writer: &Writer, audit: &AuditLog, reason: &str, failure: Option<&
 #[derive(Clone)]
 struct HealthState {
     started_at: DateTime<Utc>,
-    stopped: Arc<AtomicBool>,
+    stop: Arc<crate::stop::EmergencyStop>,
     writer: Writer,
     volume_schema: u32,
 }
@@ -1108,7 +1120,8 @@ struct HealthState {
 /// come with later steps are `null`.
 async fn health(State(s): State<HealthState>) -> Json<Value> {
     let now = Utc::now();
-    let stopped = s.stopped.load(Ordering::SeqCst);
+    let stop = s.stop.view();
+    let stopped = stop.stopped;
     let writable = s.writer.failure().is_none();
     let status = if stopped {
         "stopped"
@@ -1133,7 +1146,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "uptime_seconds": (now - s.started_at).num_seconds().max(0),
         "build": null,
         "image": null,
-        "stopped": {"active": stopped, "since": null, "by": null},
+        "stopped": {"active": stopped, "since": stop.since, "by": stop.by},
         "safe_mode": null,
         "generation": null,
         "approvals": null,
@@ -1161,7 +1174,7 @@ impl Booted {
     fn router(&self, listener: ListenerKind, guard: &Arc<Guard>) -> axum::Router {
         let health_state = HealthState {
             started_at: self.started_at,
-            stopped: Arc::clone(&self.stopped),
+            stop: Arc::clone(&self.emergency),
             writer: self.writer.clone(),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
@@ -1226,6 +1239,10 @@ impl Booted {
                         axum::routing::post(crate::approvals_api::cancel)
                             .with_state(approvals.clone())
                     }
+                    (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
+                        .with_state(Arc::clone(&self.emergency)),
+                    (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
+                        .with_state(Arc::clone(&self.emergency)),
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
