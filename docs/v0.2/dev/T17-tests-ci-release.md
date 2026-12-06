@@ -831,7 +831,7 @@ jobs:
   freebsd:       # T15，实验等级
   android:       # T16，实验等级
   sbom:          # 对每个产物运行 syft，输出 SPDX JSON
-  sources:       # GPL 源码包（T12 §4.13）
+  sources:       # GPL 源码包：OCI 制品 :<版本>-sources，发布资产为后备（T12 §4.13）
   publish:       # needs 全部；条件：必需 job 全部成功，实验 job 允许失败（说明里列出缺失项）
                  # 校验每个 .sha256 → 生成 SHA256SUMS → cosign sign-blob → gh release create（标签含 “-” 则 --prerelease）
 ```
@@ -976,7 +976,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 | FreeBSD 软件包等 | `freebsd` | 有 | `SHA256SUMS` |
 | `andromeda-<版本>-arm64.apk` | `android` | 有 | APK 签名（T16）+ `SHA256SUMS` |
 | CLI 单独二进制 | `cli` | 由 `cargo auditable` 嵌入的数据生成 | `SHA256SUMS` |
-| GPL 源码包 | `sources` | — | `SHA256SUMS` |
+| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`，推不出去时为发布资产；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources` | — | 发布资产由 `SHA256SUMS` 覆盖；OCI 制品的签名随 Q9 |
 
 **签名待定（Q9）**：本节的签名方案尚未批准，取决于 [README](../README.md) 的 Q9 与本文 §9 问题 3。在此之前，`images.yml` 的 `merge`（T17-5）不签名。
 

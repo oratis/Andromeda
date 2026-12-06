@@ -844,8 +844,58 @@ Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二
 | Debian 软件包（含 GPL、LGPL） | 各异 | 保留每个包的 `/usr/share/doc/<包>/copyright`（`debian:*-slim` 是否保留该文件**待核实**，测试断言其存在） |
 | Linux 内核（VM） | GPL-2.0 | 同下 |
 
-GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与版本，用 `apt-get source`（指向同一快照日期）取回，打成 `andromeda-<版本>-sources.tar`
-作为发布物，超过发布资产上限时推送为 OCI 制品。这是对义务的工程化理解，不是法律意见；正式发布前由项目所有者确认（§9 问题 5）。
+GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计，T12-14 实现）。这是对义务的工程化理解，不是法律意见。
+
+**收集。**
+- 源码包名与版本取自镜像里的 dpkg 数据库：`dpkg-query -W -f '${source:Package} ${source:Version}\n'`。重新构建过的二进制（`+bN`）版本与源码版本不同，所以不用二进制的版本。
+- 按这个精确版本从 snapshot.debian.org 取：`/mr/package/<源码包>/<版本>/srcfiles` 列出文件，按其中的 SHA-1 逐个下载并核对，或者用 `debsnap`。
+- 不用按快照日期的 `apt-get source`，它不能复现，原因有二：
+  - `apt-sources.sh` 只写了 `Types: deb`，没有 `deb-src`；
+  - Containerfile 不升级基础镜像，基础镜像带来的包可能比 `DEBIAN_SNAPSHOT` 旧，不在那一天的 Sources 索引里。
+- 源码包与架构无关：同一次提交的两个架构、两个 profile 合并去重后，打成一个 tar。
+
+**清单。** tar 附一份清单，列出：
+- 每个源码包的名称、版本与 `.dsc` 的 SHA-256；
+- 每个源码包对应哪些镜像与架构；
+- 由它构建的每个镜像的 digest，按 profile × 架构列出。
+
+同样的 digest 也写进制品的 OCI 注解：`org.opencontainers.image.revision` 为提交号，另一个注解列出镜像 digest。
+
+**OCI 制品（主渠道）。** 用 `oras push` 推到镜像所在的仓库 `ghcr.io/oratis/andromeda`，artifactType 提议为 `application/vnd.oratis.andromeda.sources.v1+tar`。标签与镜像的标签一一对应：
+
+| 镜像的标签 | 源码的标签 | 何时推送 |
+|---|---|---|
+| `:sha-<7 位提交号>-<profile>`（`images.yml`，每次推送 main，T17 §4.8.2） | `:sha-<7 位提交号>-sources` | 同一次运行 |
+| `:<版本>-<profile>`（`release.yml`，T17 §4.8.5） | `:<版本>-sources` | 发布 |
+| — | `:edge-sources` | 移动标签，指向 main 上最新一次推送的源码，只为方便查找 |
+
+- **先源码，后镜像。** 同一个 job 里先推源码，再给镜像打标签。源码推不出去，打标签这一步也失败，所以不会出现带标签、却没有对应源码的镜像。
+- **保留。** 只要还有由它构建的镜像带着标签，对应的源码制品就不删。清理任务（将来有的话）先删镜像的标签，再删 `:sha-<短号>-sources`，并核对清单里的镜像 digest 都已没有标签。同一个仓库并不自动给出相同的保留期：清理无标签的版本时，必须照这条规则来。
+- **关联镜像与源码。**
+  - 现在：靠标签的对应，以及源码清单和注解里的镜像 digest。
+  - 计划中（Q9）：镜像的 SBOM 证明记下源码制品的 digest。`images.yml` 现在不做 SBOM 证明，发布时的证明是 T17 §4.10 里等 Q9 的 cosign 步骤。
+  - OCI 1.1 的 referrers 不适用：它的 `subject` 只能指向一个 digest，而一个源码制品覆盖 2 个 profile × 2 个架构。ghcr 是否支持 referrers 也**待核实**。
+
+**后备：发布资产。** 只用于发布。OCI 制品推不出去时（推送失败，或某次发布没有镜像），同一个 tar 作为 GitHub Release 资产上传：
+- 单个资产上限 2 GiB，超出时按源码包分卷。
+- 发布说明写明源码在哪里、怎样取回（`oras pull` 命令或资产名）。
+- 私有的包同样接受推送，包是否公开不是推送失败的理由；公开与否是仓库所有者的操作。
+
+**VM 产物。** VM 只随发布出现：发布资产、`andromeda-vm` 仓库（T17 §4.8.5）、DMG。所以它的源码：
+- 覆盖 VM rootfs 的整个 dpkg 数据库，包括内核、`systemd-boot`，以及 initramfs 里的 busybox、klibc 等只在 VM 里的包；
+- 随发布推到 `andromeda-vm` 仓库的 `<版本>-sources`，并作为发布资产。
+上面"同一个仓库"的论证对 VM 不适用。
+
+**不在范围内的组件，以及原因：**
+- **Rust crate**：`deny.toml` 的许可允许列表里没有 GPL 或 LGPL，CI 跑 `cargo deny check licenses`。
+- **Node 运行时**：MIT。
+- **npm 包**：随源码分发（`node_modules` 原样保留，见上面的许可表）。另加一项检查（T12-14）：`third-party/npm.txt` 里不得有带预编译原生二进制（`.node` 文件）的 GPL 或 LGPL 条目，有就失败。
+
+**不采用书面提供**（GPLv2 §3b）：那样项目要在三年内按请求提供源码，构建也得足够可复现才能兑现。
+
+**分工。**
+- T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
+- T17-14，等 Q9（发布签名）定了再接：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
 
 ### 4.14 失败路径
 
@@ -1051,7 +1101,7 @@ ANDROMEDA_VM_E2E_OK
 | T12-11 | `build-disk.sh`（`disk`、`direct`、`macos` 三种格式）与 `repart.d`；两个架构 | T12-10 | M3 | 5 人日 |
 | T12-12 | `test-vm-boot.sh`、`ci-verify`（含助手单元下限的探测、单元下的 apt 安装与终端派生，§4.10）、`qemu.sh` 的 arm64 支持；直接引导用例 | T12-11 | M3 | 4 人日 |
 | T12-13 | macOS guest：平台生成器、`andromedad.macos.toml`、`desktop.macos.toml`、`hvc0` 救援登录、`/mnt/host` 与 Rosetta 单元 | T14、T04-14 | M3 | 2.5 人日 |
-| T12-14 | GPL 源码包收集；VM 升级用例；发布集成 | T17-14 | M5 | 3 人日 |
+| T12-14 | GPL 源码包收集（snapshot.debian.org 上的精确源码版本）、清单与注解，`images.yml` 每次提交的 `:sha-<短号>-sources` 与 `:edge-sources`（先源码后镜像），npm 原生二进制检查；VM 升级用例；发布集成（`:<版本>-sources`、VM 源码、发布资产后备，等 Q9） | T17-14（仅发布集成） | M5 | 3 人日 |
 
 合计约 41 人日。
 
@@ -1076,7 +1126,7 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 - §6.2 全部断言在两个架构上通过；G-F1、G-E1 在每次构建中执行；
 - VM 的 raw、qcow2、直接引导与 macOS 产物在两个架构上由 §6.3 验证，marker 序列通过；
 - 层与体积预算由 `test-layer-budget.sh` 强制，实测值进入 `budgets.toml` 的校准记录；
-- 每个发布物都有 SBOM，覆盖 dpkg、Node、npm、Rust 四类组件；GPL 源码包随发布提供；
+- 每个发布物都有 SBOM，覆盖 dpkg、Node、npm、Rust 四类组件；GPL 源码包作为 OCI 制品与镜像并列提供，推送不了时作为发布资产提供；
 - 两个基础镜像 digest、快照日期、Node 校验和都有自动刷新路径，且至少一次刷新 PR 已被实际提出（supply-chain.md 的验收信号）。
 
 ## 9. 未决问题
@@ -1085,7 +1135,8 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 2. **通用 VM 是否预装 cloud-init。** 它带一批 Python 依赖并可能拉长启动时间；不装则云主机上只能靠预置的 SSH 公钥登录。倾向：装。
 3. **arm64 托管 runner 的可用性与费用**，决定 §4.7 用原生构建还是交叉编译退路。
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
-5. **GPL 源码提供方式**：发布资产、OCI 制品，还是书面提供。需要项目所有者确认。
+5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06）。不采用书面提供。
+   理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 Q9 与 T17-14。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
 7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A）。T06 §10 第 9 条与本文 §4.15 由此一致。
    `cli` 的 `os-cli` 阶段在装包的同一层里对这 13 个文件 `chmod u-s,g-s`（不删文件、不新增层），构建时再查一遍；[`setuid.allow`](../../../tests/images/setuid.allow) 清空，`test-setuid.sh` 对任何 setuid/setgid 文件都失败。
