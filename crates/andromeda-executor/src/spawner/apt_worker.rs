@@ -782,15 +782,19 @@ async fn run(
     // A bind covers a path, not a file: another name of an anchor's file
     // would be a writable alias (T06-18).
     if anchors == AnchorMode::ReadOnly
-        && let Some(path) = raised(|| hard_linked_anchor(&ctx.read_only))
+        && let Some(why) = raised(|| hard_linked_anchor(&ctx.read_only))
     {
-        return failed_before_start(
-            request,
-            format!(
-                "integrity: {} has another name (a hard link), which the read-only bind does not cover",
-                path.display()
-            ),
-        );
+        return failed_before_start(request, format!("integrity: {why}"));
+    }
+    // An anchor that does not exist is not bound (a bind needs a mount
+    // point), and `/etc/ld.so.preload` matters most: ld.so reads it for
+    // every program started on the host while the run goes on. Under
+    // `read_only` it is made empty, root's, 0644 before the snapshot, so it
+    // is bound like the others (#262 review; T12 ships it from then on).
+    if anchors == AnchorMode::ReadOnly
+        && let Err(err) = raised(ensure_empty_preload)
+    {
+        return failed_before_start(request, format!("{LD_SO_PRELOAD}: {err}"));
     }
     let tmpdir = ctx.apt_root.join(format!("tmp-{}", request.spawn_id));
     if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&tmpdir) {
@@ -952,6 +956,30 @@ async fn run(
     }
 }
 
+/// The ld.so preload list (an anchor, [`READ_ONLY_ANCHORS`]).
+const LD_SO_PRELOAD: &str = "/etc/ld.so.preload";
+
+/// Create [`LD_SO_PRELOAD`] empty, `root:root` 0644, unless something is
+/// there already (a file the snapshot and the bind then cover, or a
+/// symbolic link, which the launcher refuses as an anchor).
+fn ensure_empty_preload() -> std::io::Result<()> {
+    use rustix::fs::{Gid, OFlags, Uid};
+    match std::fs::symlink_metadata(LD_SO_PRELOAD) {
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let fd = rustix::fs::open(
+        LD_SO_PRELOAD,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
+    // The worker's umask is 077.
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o644))?;
+    rustix::fs::fchown(&fd, Some(Uid::ROOT), Some(Gid::ROOT))?;
+    Ok(())
+}
+
 /// How a run's phases ended, as far as its end needs to know.
 struct Ended {
     run: SpawnId,
@@ -1050,24 +1078,42 @@ fn conclude(
 
 /// Downloaded archives of earlier runs go first, so that every archive
 /// present after `download` belongs to this run and is preflighted.
-/// A regular file under a read-only anchor with more than one name, if
-/// any (directories walked to a fixed depth, links not followed).
-fn hard_linked_anchor(own: &[PathBuf]) -> Option<PathBuf> {
-    fn walk(path: &Path, depth: usize) -> Option<PathBuf> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
+/// Why a read-only anchor cannot be trusted to its bind, if it cannot: a
+/// regular file below it with more than one name, or a part that cannot be
+/// checked (an unreadable entry, or a tree deeper than [`ANCHOR_DEPTH`]).
+/// Links are not followed. Fails closed (#262 review: read errors and
+/// deep trees used to pass).
+fn hard_linked_anchor(own: &[PathBuf]) -> Option<String> {
+    fn walk(path: &Path, depth: usize) -> Option<String> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            // An anchor that does not exist is not bound; an entry gone
+            // since its directory was read has no other name either.
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(err) => return Some(format!("{} cannot be checked: {err}", path.display())),
+        };
         if meta.is_file() && meta.nlink() > 1 {
-            return Some(path.to_path_buf());
+            return Some(format!(
+                "{} has another name (a hard link), which the read-only bind does not cover",
+                path.display()
+            ));
         }
-        if meta.is_dir() && depth < 8 {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
-                .ok()?
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .collect();
-            entries.sort();
-            return entries.iter().find_map(|e| walk(e, depth + 1));
+        if !meta.is_dir() {
+            return None;
         }
-        None
+        if depth >= ANCHOR_DEPTH {
+            return Some(format!("{} is nested too deep to check", path.display()));
+        }
+        let entries = std::fs::read_dir(path).and_then(|dir| {
+            dir.map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        let mut entries = match entries {
+            Ok(entries) => entries,
+            Err(err) => return Some(format!("{} cannot be checked: {err}", path.display())),
+        };
+        entries.sort();
+        entries.iter().find_map(|e| walk(e, depth + 1))
     }
     package::READ_ONLY_ANCHORS
         .iter()
@@ -1075,6 +1121,10 @@ fn hard_linked_anchor(own: &[PathBuf]) -> Option<PathBuf> {
         .chain(own.iter().cloned())
         .find_map(|p| walk(&p, 0))
 }
+
+/// How deep [`hard_linked_anchor`] walks an anchor; a deeper tree refuses
+/// the run. `/etc/apt` and the deployment's directories are a few levels.
+const ANCHOR_DEPTH: usize = 32;
 
 fn clear_archives() {
     let dir = Path::new(ARCHIVES);

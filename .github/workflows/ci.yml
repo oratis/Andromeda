@@ -98,6 +98,23 @@ jobs:
           ANDROMEDA_DOCKER_SYS_ADMIN: "1"
         run: tests/ci/run-root-tests-docker.sh
 
+  executor-docker-namespace-fallback:
+    # T06-18's fallback (#262 review): CAP_SYS_ADMIN granted, but Docker's
+    # default AppArmor profile denies mount. The namespace selfcheck fails,
+    # the worker drops CAP_SYS_ADMIN from every set (bounding included) and
+    # the channel stays available with detection-only anchors.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run root-only executor tests with CAP_SYS_ADMIN under Docker's AppArmor profile
+        env:
+          ANDROMEDA_DOCKER_SYS_ADMIN: fallback
+        run: tests/ci/run-root-tests-docker.sh
+
   supply-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

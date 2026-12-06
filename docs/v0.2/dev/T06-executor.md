@@ -387,17 +387,21 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 **挂载与 PID 命名空间（T06-18，D1 (a)、D2 (b)，仓库所有者 2026-12-06：“全部按照推荐进行”）。** 环境授予 `CAP_SYS_ADMIN` 时（VM 单元；容器默认不授予，见下），锚点从“检测加恢复”变成“阻止，再检测”：
 
 - **谁持有 `CAP_SYS_ADMIN`**：只有 apt 工作进程，放在它的 permitted 与 bounding 集里，从不 effective（[`spawner/caps.rs`](../../../crates/andromeda-executor/src/spawner/caps.rs) 的 `APT_WORKER_NAMESPACE`）。它为每个阶段 exec 的 root 模式启动器以 root 语义拿到它，只用来建命名空间；随后的收窄把它连同 `CAP_SETPCAP` 从全部集合移除，“四个能力集恰为这五个”的复核照旧，apt-get 与维护脚本拿不到。主助手第 7 步照旧丢掉它。
-- **模式只定一次**：工作进程第一次自检通过时，若持有 `CAP_SYS_ADMIN`，再在命名空间里跑一遍同样的自检，外加三项：`pm_ns_read_only`（TMPDIR 里一个只读绑定的探针，写入是 `EROFS`、改名覆盖是 `EBUSY`，之后从宿主一侧读回不变）、`pm_ns_pid`（`/proc/self` 是本 PID 命名空间里的号，父进程是 1）、`pm_ns_run`（`/run` 是 tmpfs，助手 socket 与 `/run/systemd/system` 都不在）；全部通过才是 `anchors = "read_only"`。否则（没有授予，或 Docker 的 AppArmor、seccomp 拦下 `mount`）为 `"detection"`，工作进程随即把 `CAP_SYS_ADMIN` 从 bounding 与 permitted 丢掉。之后每个阶段都按这个模式：`read_only` 下启动器建不好命名空间就以 125 失败，助手一生里不会悄悄降级。
+- **模式只定一次**：工作进程第一次自检通过时，若持有 `CAP_SYS_ADMIN`，再在命名空间里跑一遍同样的自检，外加三项：`pm_ns_read_only`（TMPDIR 里一个只读绑定的探针，写入是 `EROFS`、改名覆盖是 `EBUSY`，之后从宿主一侧读回不变）、`pm_ns_pid`（`/proc/self` 是本 PID 命名空间里的号，父进程是 1）、`pm_ns_run`（`/run` 是 tmpfs，助手 socket 与 `/run/systemd/system` 都不在）；全部通过才是 `anchors = "read_only"`。否则（没有授予，或 Docker 的 AppArmor、seccomp 拦下 `mount`）为 `"detection"`，工作进程随即把 `CAP_SYS_ADMIN` 从 bounding 与 permitted 丢掉：`PR_CAPBSET_DROP` 要求 effective 里有 `CAP_SETPCAP`，工作进程只为这一步提升它，之后 effective 为空、permitted 为六个，并复核 `CAP_SYS_ADMIN` 已不在任何集合（#262 review：此前 effective 已空，丢弃以 `EPERM` 失败，通道一直不可用而不是退回 `detection`）。CI 的 `executor-docker-namespace-fallback` 作业正是这种环境（`--cap-add SYS_ADMIN`，Docker 默认的 AppArmor），断言 `detection` 且工作进程的 bounding 集没有第 21 位。之后每个阶段都按这个模式：`read_only` 下启动器建不好命名空间就以 125 失败，助手一生里不会悄悄降级。
 - **步骤**（[`launcher/apt_ns.rs`](../../../crates/andromeda-executor/src/launcher/apt_ns.rs)，在加入 cgroup 与 OOM 调整之后、收窄与 Landlock 之前，因为 Landlock 一旦施加就不许再改挂载拓扑）：
   1. `unshare(CLONE_NEWNS | CLONE_NEWPID)`；`/` 递归设为 slave：这里的挂载不传回宿主，宿主的卸载仍传进来，运行不会钉住宿主的挂载。
   2. 每个存在的锚点绑定到自身，再重新挂载为 `ro,nosuid,nodev`（其下若有挂载点也一样）。锚点表编译在代码里，不从规格来（`package::READ_ONLY_ANCHORS`）：`/etc/sudoers`、`/etc/sudoers.d`、`/etc/apt`、`/etc/ld.so.preload`、`/etc/andromeda`、`/etc/pam.d`、`/usr/lib/andromeda`、`/usr/sbin/policy-rc.d`（工作进程在启动器之前放好），以及每个 `/usr/bin/andromeda*`。锚点是符号链接则运行停止。命名空间里此时只有启动器自己，绑定与重新挂载之间可写的那一刻没有别的进程。写入为 `EROFS`；改名或删除到绑定的文件上为 `EBUSY`（它是挂载点）；从绑定里往外建硬链接为 `EXDEV`。
+     例外是 `/usr` 下的锚点（`/usr/lib/andromeda`、`/usr/bin/andromeda*`、`/usr/sbin/policy-rc.d`）：安装计划可写 `/usr`，而 `rename` 只在被改名的目录本身是挂载点时才 `EBUSY`，所以整个挪走父目录（`mv /usr/bin /usr/bin.x; mkdir /usr/bin`）会把绑定一起带走。这在威胁 7 之内（libc 本来就可写），运行后的检测仍能发现。`/etc` 下的锚点没有这条路，因为 `/` 不可写。
+     锚点里指向外面的符号链接（例如 `/etc/apt/trusted.gpg.d` 若链到 `/usr/share/keyrings`）与硬链接一样是可写的别名，绑定和基于 `lstat` 的检查都管不到链接目标；镜像里有没有这种链接尚未核实（T12 的后续）。
   3. `/run` 换成空的 tmpfs（`nosuid,nodev,noexec,mode=0755`），运行的 TMPDIR（在 `/run` 下）先 `open_tree` 克隆，再 `move_mount` 回原路径。这挡住了 `andromedad.sock`、助手 socket、`/run/systemd/private` 与 D-Bus 系统 socket；维护脚本看到 `[ -d /run/systemd/system ]` 为假，跳过 `systemctl`，与容器或 chroot 里构建时一样（威胁 1 原先的代价）。代价：脚本写在 `/run` 下的文件（例如 reboot-required 标记）随命名空间消失。
-  4. 命名空间的 pid 1 是本二进制新起的 `run --apt-init <id>`（启动器经 socket pair 把规格交给它，它的状态行由启动器转写进状态 FIFO）。它先挂上本 PID 命名空间自己的 `/proc`，再从 `/proc/self/mountinfo` 核对：每个锚点（与自检的探针）是 `ro,nosuid,nodev` 的挂载点、其下没有可写的挂载、`/run` 是 tmpfs、TMPDIR 挂回且可写、`/proc` 是 procfs；不符即以 125 失败，apt 的代码一行都没跑。然后照旧收窄、`no_new_privs`、Landlock、seccomp、报告 `applied`（多一个 `mount_ns: {"anchors":"read_only","run":"tmpfs","pid_ns":true}`，工作进程要求它与模式相符，否则视为启动器做了别的事），以 pid 2 启动 apt-get。
-  5. pid 1 不持有能力（apt-get 起来之后它把三个集合清空；`no_new_privs` 下子进程 exec 时的能力受父进程 permitted 限制，所以不能更早），只做 `wait`：随时回收维护脚本留下的孤儿，等到 apt-get 退出，把它的等待状态交给启动器，然后退出。pid 1 退出时内核杀掉命名空间里剩下的进程并等它们清空，所以维护脚本的子进程活不过这次运行。
-  6. 启动器在 pid 1 起来之后丢掉全部能力，只当等待者：工作进程发给运行进程组或 cgroup 的信号也到它，它注册了 TERM、INT、HUP 的处理而不退出；等 pid 1 结束后以 apt-get 的方式退出（同样的退出码，或被同样的信号杀死），工作进程看到的与没有命名空间时一样。
+  4. 命名空间的 pid 1 是本二进制新起的 `run --apt-init <id>`（启动器经 socket pair 把规格交给它，它的状态行由启动器转写进状态 FIFO）。它先确认没有继承标准输入、输出、错误以外的描述符（列出的目录描述符按 `/proc/self` 解析出的 pid 认出：此时 `/proc` 还是父命名空间的，`getpid` 是 1，#262 review），失败就经 socket pair 报告；再挂上本 PID 命名空间自己的 `/proc`，从 `/proc/self/mountinfo` 核对：每个锚点（与自检的探针）是 `ro,nosuid,nodev` 的挂载点、其下没有可写的挂载、`/run` 是 tmpfs、TMPDIR 挂回且可写、`/proc` 是 procfs；不符即以 125 失败，apt 的代码一行都没跑。然后照旧收窄、`no_new_privs`、Landlock、seccomp、报告 `applied`（多一个 `mount_ns: {"anchors":"read_only","run":"tmpfs","pid_ns":true}`，工作进程要求它与模式相符，否则视为启动器做了别的事），以 pid 2 启动 apt-get。
+  5. pid 1 不持有能力（apt-get 起来之后它把三个集合清空并复核，失败就在报告启动之前以 125 结束，带走 apt-get；`no_new_privs` 下子进程 exec 时的能力受父进程 permitted 限制，所以不能更早；它的 bounding 集已是那五个，没有 `SETPCAP` 再收窄），只做 `wait`：随时回收维护脚本留下的孤儿，等到 apt-get 退出，把它的等待状态交给启动器，然后退出。pid 1 退出时内核杀掉命名空间里剩下的进程并等它们清空，所以维护脚本的子进程活不过这次运行。
+  6. 启动器在 pid 1 起来之后丢掉全部能力，bounding 集也清空（`SETPCAP` 最后），并复核；任一步失败就杀掉 pid 1，运行以 125 失败（#262 review）。之后它只当等待者：工作进程发给运行进程组或 cgroup 的信号也到它，它注册了 TERM、INT、HUP 的处理而不退出；等 pid 1 结束后以 apt-get 的方式退出（同样的退出码，或被同样的信号杀死），工作进程看到的与没有命名空间时一样。
 
-  与 §9 第 1 条的设想不同的一处：pid 1 不转发信号。apt-get 不是 pid 1，工作进程的 TERM 按进程组或 cgroup 发出，直接到达 apt-get；pid 1 没有处理函数的信号被内核丢弃，它照常等待。设想里“KILL 其余进程并等待清空”由 pid 1 的退出完成（内核的做法，见上）。整个实现不用 `unsafe`（工作区禁止）：进程经 `Command` 启动，挂载经 `rustix`。
-- **仍只检测加恢复的**：账户文件（`adduser` 写 `passwd+` 再改名进来，绑定会让它 `EBUSY`，每个建系统用户的包都会坏）；`/etc/ld.so.cache`（`ldconfig` 改名进来，必须可写）与 `/etc/ld.so.conf*`（只审计）；不存在的锚点（绑定需要已存在的挂载点，而在命名空间里新建文件会建到宿主上）：其中 `/etc/ld.so.preload` 的使用者 ld.so 总在，T12 应该随镜像带一个空的、root 所有 0644 的 `/etc/ld.so.preload`，检查随之从“不存在”变成“不变且为空”（T12 的后续）；可写目录里的新名字（例如 `/usr/bin/andromeda-x`）；状态卷的属主与权限。
+  与 §9 第 1 条的设想不同的一处（协调方 2026-12-06 确认等价，见该条）：pid 1 不转发信号。apt-get 不是 pid 1，工作进程的 TERM 按进程组或 cgroup 发出，直接到达 apt-get；pid 1 没有处理函数的信号被内核丢弃，它照常等待。设想里“KILL 其余进程并等待清空”由 pid 1 的退出完成（内核的做法，见上）。整个实现不用 `unsafe`（工作区禁止）：进程经 `Command` 启动，挂载经 `rustix`。
+  测试（`tests/spawner_linux.rs` 的 `apt_runs_take_their_processes_with_them_and_end_as_signalled`，两种模式都跑）：钩子 `setsid` 与双 fork 出去的进程活不过运行，命名空间下工作进程找到的遗留为 0；钩子挂住时对运行的进程组发 `TERM`，运行以 `TERM` 结束；客户端断开后不留进程；钩子挂住时从宿主读 `/proc`，等待中的启动器五个能力集都为 0，pid 1 只有 bounding 集里的那五个。
+- **仍只检测加恢复的**：账户文件（`adduser` 写 `passwd+` 再改名进来，绑定会让它 `EBUSY`，每个建系统用户的包都会坏）；`/etc/ld.so.cache`（`ldconfig` 改名进来，必须可写）与 `/etc/ld.so.conf*`（只审计）；不存在的锚点（绑定需要已存在的挂载点，而在命名空间里新建文件会建到宿主上）；可写目录里的新名字（例如 `/usr/bin/andromeda-x`）；状态卷的属主与权限。
+- **`/etc/ld.so.preload`**：它影响运行期间宿主上启动的每个进程，包括助手的 root 启动器，却是镜像里唯一不存在的锚点。`read_only` 下，工作进程在每次运行的快照之前，若它不存在就建一个空的、root 所有、0644 的（#262 review），它于是也被绑定，检查从“不存在”变成“不变且为空”。T12 随镜像带上这个文件之后，这一步就什么也不做。
 - **新前提：硬链接**。绑定保护的是路径，不是 inode：锚点里的普通文件若另有名字（链接数大于 1），那个名字就是绑定管不到的可写别名。`read_only` 下工作进程每次运行前检查（`hard_linked_anchor`），有则拒绝运行（`integrity`，在任何写入之前）。
 - **会坏的包**：正是今天完整性检查会抓到的那一类，现在更早失败：写锚点的维护脚本，例如安装或升级 `libpam-systemd` 一类 PAM 模块时的 `pam-auth-update`、添加 apt 源或密钥的厂商包、改 sudoers 的脚本。它们在 dpkg 里遇到 `EROFS`，运行以 `failed` 结束，dpkg 留在半配置状态，由人用 `remove` 收尾，与现在一样。什么都没改，所以不撤回通道；运行后的完整性检查照跑（它仍是账户文件与新名字的检测层，也是命名空间的自检）。结果里的 `read_only_anchor: [路径]`（D4）列出被拦的锚点：工作进程把转发的每一行输出交给 [`package/blocked.rs`](../../../crates/andromeda-executor/src/package/blocked.rs)，
   带 `Read-only file system`、`Device or resource busy`（改名到锚点上或删除挂载点）或 Python 的 `[Errno 30]`、`[Errno 16]` 的行里，凡是落在某个只读锚点（系统的六个与部署自己的）之内的绝对路径，记下那个锚点；
@@ -418,7 +422,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 **进程结构：apt 工作进程（§4.4.2 的一行）。** 助手在启动第 5 步之后、第 7 步之前派生 `andromeda-sandbox apt-worker`，socketpair 的一端作为它的标准输入；配置为 `false`（或 `"auto"` 加 `force_kind = "personal"`）时不派生。工作进程：
 
-- 把 bounding 集收窄为 `CHOWN DAC_OVERRIDE FOWNER FSETID SETFCAP SETPCAP`，permitted 相同，effective 为空，只在快照、复核与恢复时临时提升；继承助手的 `no_new_privs`；
+- 把 bounding 集收窄为 `CHOWN DAC_OVERRIDE FOWNER FSETID SETFCAP SETPCAP`，环境授予 `CAP_SYS_ADMIN` 时再加它（只在 permitted 与 bounding，见“挂载与 PID 命名空间”；模式定为 `detection` 时丢掉），permitted 相同，effective 为空，只在快照、复核与恢复时临时提升；继承助手的 `no_new_privs`；
 - 只与主助手通信，只接受固定的消息（运行、自检、信号），一次只跑一个运行（快照与复核窗口也算在内）；
 - 每个阶段以 `andromeda-sandbox run --apt <launch_id>` 启动启动器的 root 模式（§4.5.2），启动器经 exec 得到上述 permitted 集；
 - 助手退出时读到 EOF，终止进行中的运行后退出。
@@ -1579,12 +1583,18 @@ M1 合计约 50.5 人日。
 
 ## 9. 未决问题
 
-1. ~~**apt 与“永不以 root 派生”的冲突**~~。**已决定（仓库所有者批准，2026-12-05）**：§4.4.3 的 apt 通道，`allow_root_package_manager = "auto"`。仍未解决的部分：`/etc`、`/usr/bin` 里的单个文件只有检测加恢复，阻止要等 T06-18 的挂载命名空间；`auto` 的姿态门控只在 `andromedad`（助手只认 `[posture] force_kind`）。
-   T06-18 挂载命名空间的做法**已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）**，代码尚未落地，落地前以上仍是现状：
+1. ~~**apt 与“永不以 root 派生”的冲突**~~。**已决定（仓库所有者批准，2026-12-05）**：§4.4.3 的 apt 通道，`allow_root_package_manager = "auto"`。`/etc`、`/usr/bin` 里的单个文件的阻止由 T06-18 的挂载与 PID 命名空间实现（§4.4.3）：授予 `CAP_SYS_ADMIN` 且命名空间自检通过时锚点只读，否则仍是检测加恢复；仍未解决的部分：`auto` 的姿态门控只在 `andromedad`（助手只认 `[posture] force_kind`）。
+   T06-18 挂载命名空间的做法**已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）**，随 #262 实现：
    - **D1 选 (a)**：`CAP_SYS_ADMIN` 只给 apt 工作进程，放在它的 permitted 与 bounding 集里；它为每个阶段 exec 的 root 模式启动器只在建命名空间时提升这项能力，建好后连同 `CAP_SETPCAP` 从全部集合丢掉（“恰为五个”的复核照旧），apt-get 与维护脚本拿不到。主助手与其他任何进程从不持有。不采用 (b) 启动时建模板命名空间后丢掉能力（以改名替换的文件会留下过时的绑定），也不采用 (c) 只检测不阻止。容器形态不推荐 `--cap-add SYS_ADMIN`，那里的通道仍只检测加恢复。
    - **D2 选 (b)**：挂载命名空间（锚点只读绑定、`/run` 换成空的 tmpfs、硬链接数检查）之外，再加 PID 命名空间与私有的 `/proc`，堵住 `/proc/<pid>/root` 这条别名。
-   - **pid 1 是一个最小的回收进程，不是 apt-get**：它不持有能力，把 SIGTERM、SIGINT、SIGHUP 转发给 apt-get，随时回收孤儿；apt-get 退出后 KILL 命名空间里其余的进程，等它清空，再以 apt-get 的退出码退出。apt-get 若是 pid 1，没有处理函数的信号会被忽略，墙钟到点时的 TERM 就不起作用。
-   - 落地时一并修改：§4.4.2 的能力表、§4.4.3，以及 T12 §4.10 VM 单元的 `CapabilityBoundingSet`（加 `CAP_SYS_ADMIN`）。
+   - **pid 1 是一个最小的回收进程，不是 apt-get**：它不持有能力，随时回收孤儿。apt-get 若是 pid 1，没有处理函数的信号会被忽略，墙钟到点时的 TERM 就不起作用。
+     原先设想 pid 1 转发 SIGTERM、SIGINT、SIGHUP，apt-get 退出后 KILL 其余进程并以 apt-get 的退出码退出。**实现的偏差，协调方已确认等价（2026-12-06）**：pid 1 不转发信号，自己以 0 退出，等待中的启动器以 apt-get 的结果退出（同样的退出码，或被同样的信号杀死）。等价的理由：
+     - 工作进程总是对运行的进程组或 cgroup 发信号，直接到达 apt-get；
+     - 命名空间的 pid 1 没有处理函数时，内核丢弃来自祖先命名空间的信号（KILL、STOP 除外）；
+     - pid 1 退出时内核杀掉命名空间里其余的进程，等它清空之后启动器的 `wait` 才返回。
+
+     对抗测试见 §4.4.3（`apt_runs_take_their_processes_with_them_and_end_as_signalled`）：`TERM` 到达 apt-get，运行以 `TERM` 结束；断开连接不留进程；`setsid` 与双 fork 的进程活不过运行。
+   - 一并修改：§4.4.2 的能力表、§4.4.3，以及 T12 §4.10 VM 单元的 `CapabilityBoundingSet`（加 `CAP_SYS_ADMIN`）。
 2. **无 root 的受限平台**（例如 Kubernetes 的 restricted Pod Security：非 root、丢弃全部能力）。助手跑不起来，M1 无法执行命令。可选的“同 UID + Landlock + seccomp”降级后端会让对端凭据无法区分 harness 与工具，必须同时引入 T16 的令牌式主体识别。倾向：v0.2 不做，在部署文档里写明最低权限要求（root，`SETUID`/`SETGID`/`KILL`）。
 3. **`gateway_only` 对工具有什么用**。工具拿不到网关令牌，能连 7780 本身没有意义。若要让工具经代理使用 `Secret` 授权，需要 T05 为单次执行签发限定范围的令牌，本文没有设计。
 4. **没有 `pf` 时工具可达 LISA 的 5757**。只能依赖 LISA 上游改动 L4（强制令牌或 UNIX socket 监听）；L4 落地前，默认 Docker 环境下 L-R1 没有完全关闭。

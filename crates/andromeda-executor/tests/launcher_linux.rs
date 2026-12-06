@@ -718,6 +718,47 @@ fn inherited_descriptors_beyond_stdio_are_refused() {
     );
 }
 
+/// The apt namespace's pid 1 checks for inherited descriptors before it
+/// opens anything itself, and reports a failure on its link (#262 review:
+/// the check compared the listing with `getpid`, which is 1 in the
+/// namespace while `/proc` is still the parent's, so it could only fail
+/// and its result was ignored). Run directly here; without a leak it gets
+/// past the check (and fails later, on the empty input).
+#[test]
+fn the_apt_init_refuses_inherited_descriptors() {
+    if !as_root() {
+        return;
+    }
+    let run = |leak: bool| {
+        let guard = serialized();
+        let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        // Opened without O_CLOEXEC, so the init inherits it.
+        let leaked =
+            leak.then(|| rustix::fs::open("/etc/hostname", OFlags::RDONLY, Mode::empty()).unwrap());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_andromeda-sandbox"));
+        command
+            .args(["run", "--apt-init", &SpawnId::new().to_string()])
+            .env_clear()
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command.status().unwrap();
+        drop(command);
+        drop(leaked);
+        drop(guard);
+        let mut text = String::new();
+        ours.read_to_string(&mut text).unwrap();
+        (status.code(), text)
+    };
+    let (code, text) = run(true);
+    assert_eq!(code, Some(125), "{text}");
+    assert!(text.contains("inherited_fds"), "{text}");
+    let (_, text) = run(false);
+    assert!(!text.is_empty(), "the init reports on its link");
+    assert!(!text.contains("inherited_fds"), "{text}");
+}
+
 #[test]
 fn limits_umask_and_oom_score_hold_inside_the_target() {
     if !as_root() {

@@ -245,15 +245,14 @@ pub(super) fn start_init(
         .stdin(Stdio::from(OwnedFd::from(theirs)))
         .spawn()
         .map_err(|err| Failure::io(STEP, "the namespace's init", &err))?;
-    // The launcher keeps nothing it does not need from here on.
-    let _ = rustix::thread::set_capabilities(
-        None,
-        CapabilitySets {
-            effective: CapabilitySet::empty(),
-            permitted: CapabilitySet::empty(),
-            inheritable: CapabilitySet::empty(),
-        },
-    );
+    // The launcher keeps nothing from here on, not even in its bounding set
+    // (D1 (a): out of every set). A drop that fails ends the run: pid 1 is
+    // killed, which takes the namespace with it (#262 review).
+    if let Err(failure) = drop_all() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failure);
+    }
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     // A signal to the run's group reaches the program itself; this process
     // only passes its exit on, so it must not die of one first.
@@ -294,6 +293,48 @@ pub(super) fn start_init(
         )),
         Err(failure) => Err(failure),
     }
+}
+
+/// Empty every capability set of this thread, the bounding set first
+/// (`SETPCAP` last, as removing from it needs `SETPCAP`), and check it.
+///
+/// # Errors
+/// A `prctl` or `capset` failed, or something is still held.
+fn drop_all() -> Result<(), Failure> {
+    use rustix::thread::{capability_is_in_bounding_set, remove_capability_from_bounding_set};
+    let caps = || {
+        CapabilitySet::all()
+            .iter_names()
+            .map(|(_, cap)| cap)
+            .filter(|cap| *cap != CapabilitySet::SETPCAP)
+            .chain([CapabilitySet::SETPCAP])
+    };
+    for cap in caps() {
+        if capability_is_in_bounding_set(cap).map_err(errno("bounding set"))? {
+            remove_capability_from_bounding_set(cap).map_err(errno("bounding set"))?;
+        }
+    }
+    rustix::thread::set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: CapabilitySet::empty(),
+            inheritable: CapabilitySet::empty(),
+        },
+    )
+    .map_err(errno("capset"))?;
+    let held = rustix::thread::capabilities(None).map_err(errno("capget"))?;
+    let bounding = caps()
+        .map(|cap| capability_is_in_bounding_set(cap).map_err(errno("bounding set")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !(held.effective | held.permitted | held.inheritable).is_empty() || bounding.contains(&true)
+    {
+        return Err(Failure::new(
+            STEP,
+            "the waiting launcher still holds capabilities",
+        ));
+    }
+    Ok(())
 }
 
 /// What the relay saw.
@@ -348,6 +389,7 @@ fn mirror(raw: i32) -> ! {
 /// launcher, report any failure back to it.
 pub(super) fn run_init(
     id: &SpawnId,
+    inherited: Result<(), Failure>,
     confine: impl FnOnce(&InitInput, &mut Link) -> Result<Never, Failure>,
 ) -> std::process::ExitCode {
     let mut link = match std::io::stdin().as_fd().try_clone_to_owned() {
@@ -357,7 +399,7 @@ pub(super) fn run_init(
             return std::process::ExitCode::from(EXIT_LAUNCH_FAILED);
         }
     };
-    let failure = match read_input(&mut link.0, id) {
+    let failure = match inherited.and_then(|()| read_input(&mut link.0, id)) {
         Ok(input) => match confine(&input, &mut link) {
             Ok(never) => match never {},
             Err(failure) => failure,
@@ -454,17 +496,38 @@ pub(super) fn reap(mut command: Command, link: &mut Link) -> Result<Never, Failu
             message: format!("execve: {err}"),
             exit: EXIT_LAUNCH_FAILED,
         })?;
-    link.send(&InitEvent::Started);
-    let program = Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
-    // Pid 1 keeps nothing while it waits.
-    let _ = rustix::thread::set_capabilities(
+    // Pid 1 keeps nothing while it waits; its bounding set is already the
+    // five (it has no SETPCAP left to narrow it further). A drop that fails
+    // ends the run before the start is reported: the failure goes to the
+    // status FIFO and pid 1's exit kills the program (#262 review).
+    let dropped = rustix::thread::set_capabilities(
         None,
         CapabilitySets {
             effective: CapabilitySet::empty(),
             permitted: CapabilitySet::empty(),
             inheritable: CapabilitySet::empty(),
         },
-    );
+    )
+    .map_err(errno("capset"))
+    .and_then(|()| {
+        let held = rustix::thread::capabilities(None).map_err(errno("capget"))?;
+        if (held.effective | held.permitted | held.inheritable).is_empty() {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                STEP,
+                "the namespace's init still holds capabilities",
+            ))
+        }
+    });
+    if let Err(failure) = dropped {
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failure);
+    }
+    link.send(&InitEvent::Started);
+    let program = Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
     let exit = loop {
         match rustix::process::wait(WaitOptions::empty()) {
             Ok(Some((pid, status))) if Some(pid) == program => break status.as_raw(),

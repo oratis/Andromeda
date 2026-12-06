@@ -221,9 +221,13 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
 /// `andromeda-sandbox run --apt-init <id>`: the mount and PID namespace's
 /// pid 1 (T06-18). The launcher hands it the spec on standard input.
+///
+/// The inherited-descriptor check runs first, before this process opens
+/// anything (the link is a copy of standard input); a failure is reported
+/// on the link like any other.
 pub fn run_init(id: &SpawnId) -> ExitCode {
-    let _ = check_inherited_fds();
-    apt_ns::run_init(id, init)
+    let inherited = check_inherited_fds();
+    apt_ns::run_init(id, inherited, init)
 }
 
 fn init(input: &InitInput, link: &mut Link) -> Result<Never, Failure> {
