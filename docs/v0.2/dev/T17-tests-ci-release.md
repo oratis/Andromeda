@@ -621,9 +621,9 @@ jobs:
   merge:                                                  # 仅 push main
     needs: container
     runs-on: ubuntu-24.04
-    permissions: { contents: read, packages: write, id-token: write }
+    permissions: { contents: read, packages: write }      # 不签名：签名只在 release.yml（Q9，§4.10）
     timeout-minutes: 15
-    steps: [imagetools create :sha-<short>-<profile>, cosign sign（§4.10）]
+    steps: [imagetools create :sha-<short>-<profile>]
   vm:                                                     # M3 起；push main、schedule、dispatch vm=true、或改了 images/linux/vm/**
     strategy: { fail-fast: false, matrix: { arch: [amd64, arm64], profile: [cli, gui] } }
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -648,21 +648,31 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 | 登录 ghcr.io | 否 | 是 | 是 |
 | `build.sh` | `--cache registry`（只读）`--output load` | `--cache registry --cache-write --output push-digest:ghcr.io/oratis/andromeda`，之后 `docker pull` 该 digest | `--cache registry --cache-write --output load -- --no-cache` |
 | `test-layer-budget.sh image`、`test-display-packages.sh`（仅 `cli`）、`test-setuid.sh`、`test-secrets.sh` | 是 | 是 | 是 |
+| 安装 syft（T17-12）、生成 `out/sbom/andromeda-<profile>-<arch>.spdx.json`、`test-sbom.sh` | 是 | 是 | 是 |
 | `sudo test-container-boot.sh` | 是 | 是 | 是 |
 | `docker save` 并上传 `image-<profile>-<arch>`，保留 3 天，供 acceptance 复用 | 是 | 否 | 否 |
 | 上传 digest 文件 `digest-<profile>-<arch>` | 否 | 是 | 否 |
-| 上传证据（各脚本输出、`layer-budget.json`、buildx 元数据），`if: always()` | 是 | 是 | 是 |
+| 上传证据（各脚本输出、`layer-budget.json`、SBOM、buildx 元数据），`if: always()` | 是 | 是 | 是 |
 
 `merge`（只在 push main 时运行）：下载两个架构的 digest，确认两者都在，用 `docker buildx imagetools create` 打出 `ghcr.io/oratis/andromeda:sha-<7 位提交号>-<profile>`；
 只要有一个架构的 `container` 失败，`merge` 就不运行。
 
 与上文大纲的出入：
 
-- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。签名方式取决于 [README](../README.md) 的未决问题 Q9（是否接受 cosign 无密钥签名与公共透明日志），**待定**。Q9 定下之前，`sha-` 标签不带签名。
+- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限（`id-token: write`、`attestations: write`）只给 `release.yml` 的 `release` job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。`merge` 与 `container` 的 `packages: write` 只用来推 `sha-` 标签与层缓存。
+  SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。工作流里的注释仍写着“等 Q9”，随 T17-14 改。
 - **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤，因为 `integrations/lisa/conformance/run.mjs` 与 `tests/policy-mapping.toml` 在本分支上都还不存在，由 T17-10 接上。
-  没有 `test-sbom.sh`，它随 T12-6 与 T17-12 加入。
-- **启动测试**：镜像里还没有 `andromeda-init`（T04-7），这时 `test-container-boot.sh` 以 77 退出。工作流把 77 显示为 notice，job 不失败；其他退出码照常失败。
+  `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
+- **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
+  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `GENERATION`：第 8 步的 `harness` 链接，等 T04-4 第三部分；`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
+  `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过；其余各项照常判定，任一失败就以 1 退出。全部通过而有 pending 项时，最后一行是 `ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL`
+  （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不算一项，不重复报告。
+  脚本保证这些条目不会比步骤活得更久，也不会掩盖别的失败，见 T12 §6.2 的现状。
+  **PARTIAL 不会让任务失败**（#242 review）：`G-A3/container-start` 直接接在 `images.yml#container` 上，不经 `run.sh`，所以 `STARTUP` 还是 pending 时把它设为 `enforced = true`，
+  得到的是一个从没测过启动时间、却是绿色的强制 gate（与下文 `G-D1/live` 的问题相同）。因此 `tests/ci/test_images.py` 检查：脚本里的 `WAITING_DAEMON` 不为空时，这一部分不能是 enforced。
+  它应当在清掉 `WAITING_DAEMON` 的那个 PR 里改为 enforced。T04-7 后续（init 经启动器启动 `andromedad`）就是那个 PR：`WAITING_DAEMON` 已清空，这一部分已是 enforced；
+  `test_a_waiting_step_that_has_landed_fails` 改在一份恢复了 `WAITING_DAEMON=T06-15` 的脚本副本上跑，等待机制仍有测试，留给下一个要等的步骤。
 - **触发路径**：在大纲的列表上补了实际进入镜像或影响判定的文件：`rust-toolchain.toml`、`.dockerignore`、`tests/mock-upstream/**`、`tests/tools/**`
   （workspace 成员，构建要用）、`tests/footprint/budgets.toml`、`tests/footprint/image_size.py`。`pull_request` 与 `push` 各写一遍完整列表，不用 YAML 锚点。
   `workflow_dispatch` 暂不带 `vm` 输入，因为还没有 `vm` job。
@@ -673,6 +683,21 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 - **层大小的取法**：不用 `imagetools inspect --raw` 取层大小，见 T12 §4.8 的现状。
 - **ghcr 包的可见性**：`andromeda` 与 `andromeda-cache` 两个包若不是公开的，fork 的 PR 读不到缓存，buildx 只打印警告、照常构建。
   T12-4 本地实测：缓存不存在时 ghcr 返回 403，构建照常完成。
+  **已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：两个包都公开，并关联到本仓库**（关联之后工作流的 `GITHUB_TOKEN` 才保有写权限）。这是仓库所有者在 GitHub 包设置里的操作，第一次推送 main 建出这两个包之后做一次；会话手里的令牌改不了，也不去改。
+
+**现状（T17-12）**：`container` job 在静态扫描之后接入 SBOM 流水线。
+
+- **安装**：[`tests/ci/install-syft.sh`](../../../tests/ci/install-syft.sh) 从 anchore/syft 的 GitHub release 下载固定版本（目前是 1.57.2）的 tarball。
+  脚本里固定了 Linux 与 macOS、amd64 与 arm64 四个 sha256，先校验再解出 `syft`。
+  这四个值取自该版本的 `syft_1.57.2_checksums.txt`，并与 GitHub API 给出的资产 digest 核对过，两者一致。
+- **版本刷新**：版本号写在 `# renovate: datasource=github-releases depName=anchore/syft` 的下一行，T17-4（#172）的 regex manager 读的就是这一格式。
+  Renovate 只会改版本号，不会改校验和；固定的校验和写明属于哪个版本（`CHECKSUMS_FOR`），两者不一致时脚本在下载之前就停下，并指出该从哪个文件抄新的校验和。
+  所以 Renovate 的升级 PR 会以这条清楚的报错失败，直到有人补上校验和。这一步也可以交给 T12-7 的 `update-pins.sh`，属于 T12-7 的范围。
+- **生成**：`syft scan docker:<镜像> --output spdx-json=out/sbom/andromeda-<profile>-<arch>.spdx.json`，设 `SYFT_CHECK_FOR_APP_UPDATE=false`，不访问更新检查服务。
+  随后 [`tests/images/test-sbom.sh`](../../../tests/images/test-sbom.sh)（T12-6）检查 SBOM 的内容与镜像里的许可说明。SBOM 随 `evidence-<profile>-<arch>` 工件上传，`if: always()`。
+- **超时**：`images.yml#container` 链加上“syft 安装、SBOM 与检查”一段，假设 3 分钟。本地实测 syft 扫描 8 秒，`test-sbom.sh` 8 秒。
+- **依赖**：与 T12-7、T17-4 都没有代码上的依赖，本分支不叠在它们之上。Renovate 经 `install-syft.sh` 里的 `# renovate:` 注释跟踪 syft 的版本（`.github/renovate.json` 的第二个 regex manager 扫描 `tests/**/*.sh`）。
+- **原先的未决事项已解决**：`images/linux/Containerfile` 里的 `cargo-auditable` 与 `cargo-about` 也是固定版本，crate regex manager 的 `managerFilePatterns` 现在包括 Containerfile，它们也在 Renovate 的视野里。
 
 #### 4.8.3 `acceptance.yml`
 
@@ -831,12 +856,13 @@ jobs:
   freebsd:       # T15，实验等级
   android:       # T16，实验等级
   sbom:          # 对每个产物运行 syft，输出 SPDX JSON
-  sources:       # GPL 源码包（T12 §4.13）
+  sources:       # GPL 源码包：OCI 制品 :<版本>-sources，发布资产为后备（T12 §4.13）
   publish:       # needs 全部；条件：必需 job 全部成功，实验 job 允许失败（说明里列出缺失项）
                  # 校验每个 .sha256 → 生成 SHA256SUMS → cosign sign-blob → gh release create（标签含 “-” 则 --prerelease）
 ```
 
 必需：`preflight`、`cli`、`images-merge`、`vm`、`acceptance`、`macos`、`sbom`、`sources`。实验：`freebsd`、`android`（03 §1 的等级定义）。
+按 Q9（§4.10 的权限），大纲里所有写入与签名（`images` 与 `sources` 的推送、`images-merge` 的签名与 SBOM 证明、`publish`）由一个持有写权限的发布 job 做，其余 job 只读；T17-14 实现时据此合并这几个 job。
 单个资产超过 2 GiB 时（沿用 `release-beta.yml` 的处理），VM 磁盘改用 `oras push` 推为 `ghcr.io/oratis/andromeda-vm:<版本>-<profile>-<arch>`，
 说明里给出拉取命令与摘要。
 
@@ -845,19 +871,25 @@ jobs:
 ```yaml
 name: Pins
 on:
-  schedule: [{ cron: "0 2 * * 1" }]
+  # schedule: [{ cron: "0 2 * * 1" }]             # App 与机密就绪前注释掉，见下面的实现说明
   workflow_dispatch:
 permissions: { contents: read }
+concurrency: { group: pins, cancel-in-progress: false }
 jobs:
   refresh:
+    if: github.repository == 'oratis/Andromeda'
+    environment: pins                              # App 的机密只放在这个环境里，环境限定 main 分支
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - run: images/linux/scripts/update-pins.sh --node --snapshot ${{ vars.RENOVATE_ACTIVE != 'true' && '--digests' || '' }}   # 改写 lisa.lock.toml 的 [node] 与 Containerfile
-      - uses: actions/create-github-app-token@v1        # 机密 ANDROMEDA_BOT_APP_ID、ANDROMEDA_BOT_PRIVATE_KEY
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: images/linux/scripts/update-pins.sh --node --snapshot ${{ vars.RENOVATE_ACTIVE != 'true' && '--digests' || '' }} --summary "$RUNNER_TEMP/pins.md"   # 改写 lisa.lock.toml 的 [node] 与 Containerfile
+      - id: bot                                    # App 是否配置：ANDROMEDA_BOT_APP_ID 非空时 configured=true
+      - uses: actions/create-github-app-token@v2   # 机密 ANDROMEDA_BOT_APP_ID、ANDROMEDA_BOT_PRIVATE_KEY
+        if: steps.bot.outputs.configured == 'true'
         id: app
-      - run: tests/ci/open-pins-pr.sh                    # 有差异则用 App 令牌开 PR；没有 App 机密则把差异写进摘要并以失败结束
+      - run: tests/ci/open-pins-pr.sh "$RUNNER_TEMP/pins.md"   # 有差异则用 App 令牌开 PR；没有 App 机密则把差异写进摘要并以失败结束
         env: { GH_TOKEN: "${{ steps.app.outputs.token }}" }
 ```
 
@@ -866,6 +898,8 @@ jobs:
 
 实现说明（T17-4）：
 
+- **App 就绪前只手动触发**（协调会话按仓库所有者授权决定，2026-12-06）：选定 GitHub App（仓库所有者 2026-12-06 确认：“全部按照推荐进行”），但 App 只能由仓库所有者创建。在它与机密就绪之前，`pins.yml` 只有 `workflow_dispatch`，上面的每周 `schedule` 注释掉了，免得每周都以失败结束；机密放进 Environment `pins` 之后恢复。
+- 作业声明 `environment: pins`：App 的两个机密在这个 Environment 里（§4.12），不是仓库级机密。存入 secret 之前，把 `pins` environment 的部署分支限制为 `main`：第一次引用它的手动运行会让 GitHub 创建这个 Environment，且不带任何保护规则，不限制的话任何分支上的工作流都能读到 App 的私钥（与 §4.8.4 的 `providers-live` 一样只限 main）。
 - `pins.yml` 只在 `oratis/Andromeda` 上运行，`persist-credentials: false`。
 - App 是否配置由一步单独判断（`if:` 里不能引用机密）：没配时跳过取令牌这一步，`open-pins-pr.sh` 拿到空的 `GH_TOKEN`。
 - [`open-pins-pr.sh`](../../../tests/ci/open-pins-pr.sh) 的三种结果：
@@ -887,13 +921,13 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 |---|---|---|---|---|
 | `debian:trixie-slim`、`rust:<版本>-trixie` | `images/linux/Containerfile` | A | digest | Renovate（dockerfile manager，已有配置）；`RENOVATE_ACTIVE` 未置真时由 `pins.yml --digests` 代劳 |
 | Rust 工具链 | `rust-toolchain.toml`、Containerfile 标签、workflow 注释 | A | 版本号 | 手动 PR，三处一起改，`check-toolchain-pins.sh` 核对 |
-| Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml` 每周 |
+| Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml`（bot App 就绪前手动触发，之后每周） |
 | Node 运行时 | `integrations/lisa/lisa.lock.toml` 的 `[node]`（版本 + 每架构 sha256，T11 §4.2.1） | A | 校验和 | `pins.yml`：取 24.x 最新补丁，用 Node 发布者的 GPG 公钥校验 `SHASUMS256.txt.sig` 后写入 |
 | LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
 | Cargo 依赖 | `Cargo.toml`、`Cargo.lock` | A | 锁文件 | Dependabot 每周检查，变更经过 T17-1 审计 |
 | GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Dependabot 每周检查 |
-| CI 工具（cargo-audit、cargo-deny、syft、cosign、oras）与镜像构建工具（cargo-auditable、cargo-about） | workflow 里的版本字符串；`images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本 | Renovate 自定义 regex manager |
+| CI 工具（cargo-audit、cargo-deny、syft、cosign、oras）与镜像构建工具（cargo-auditable、cargo-about） | workflow 里的版本字符串；syft 在 `tests/ci/install-syft.sh`（版本加四个 sha256，T17-12）；`images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本 | Renovate 自定义 regex manager；syft 的校验和随版本手工更新 |
 | runner 上的 qemu、ovmf、systemd-repart | `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据（补上 supply-chain.md 记录的 Tier C 缺口） |
 | 发布物 | ghcr、GitHub Releases | D | 签名 | §4.10 |
 
@@ -968,12 +1002,17 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 | FreeBSD 软件包等 | `freebsd` | 有 | `SHA256SUMS` |
 | `andromeda-<版本>-arm64.apk` | `android` | 有 | APK 签名（T16）+ `SHA256SUMS` |
 | CLI 单独二进制 | `cli` | 由 `cargo auditable` 嵌入的数据生成 | `SHA256SUMS` |
-| GPL 源码包 | `sources` | — | `SHA256SUMS` |
+| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`，推不出去时为发布资产；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources` | — | 发布资产由 `SHA256SUMS` 覆盖；OCI 制品要不要另签名，Q9 的决定没有说到（它只点名镜像与 `SHA256SUMS`），T17-14 时再定 |
 
-**签名待定（Q9）**：本节的签名方案尚未批准，取决于 [README](../README.md) 的 Q9 与本文 §9 问题 3。在此之前，`images.yml` 的 `merge`（T17-5）不签名。
+**签名已决定（Q9）**：仓库所有者 2026-12-06 决定（“全部按照推荐进行”），见 [README](./README.md#7-需要你决定的问题) 的 Q9 与本文 §9 问题 3。在 T17-14 实现之前，发布流程还不签名；`images.yml` 的 `merge`（T17-5）一直不签名。
+上表“作为 cosign 证明附在镜像上”的 SBOM 也一样：T17-12 生成并检查每个架构的 SBOM，但只作为工件上传，`cosign attest` 随 T17-14 在发布时做。
 
-**签名工具（提议）**：cosign 无密钥模式（GitHub OIDC 换取短期证书，记录进 Sigstore 的透明日志）。理由：不需要保管长期私钥；
-验证命令可以写进发布说明：
+**签名工具**：cosign 无密钥模式（GitHub OIDC 换取短期证书，记录进 Sigstore 的透明日志），签镜像与 `SHA256SUMS`。不设长期私钥，也就没有密钥要保管。
+- **权限**：按 job 声明，工作流级保持 `contents: read`。
+  - `id-token: write`、`attestations: write` 只给 `release.yml` 的 `release` job；推送、签名、证明、建发布都在这一个 job 里。§4.8.5 大纲里分开的 `images-merge`（签名与 SBOM 证明）和 `images`、`sources` 的推送，随 T17-14 并进 `release`，构建 job 只读。
+  - `packages: write`：`release.yml` 里只有 `release`；`images.yml` 的 `container`、`merge`（T12-14 起还有 `sources`）也有，只推 `sha-` 标签与层缓存，不签名。
+  - 其他工作流都不申请 `id-token: write` 与 `attestations: write`。
+- **验证**：证书身份固定为 `.github/workflows/release.yml@refs/tags/v*`，签发者固定为 `https://token.actions.githubusercontent.com`。验证命令写进发布说明：
 
 ```sh
 cosign verify ghcr.io/oratis/andromeda:0.2.0-cli \
@@ -983,8 +1022,8 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp '…同上…' --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-补充：用 `actions/attest-build-provenance` 为文件产物生成构建来源证明。备选方案是 minisign 或 GPG 的长期密钥，
-需要密钥保管与轮换流程，只在不接受公开透明日志时采用（§9 问题 3）。
+补充：用 `actions/attest-build-provenance` 为文件产物生成构建来源证明。不采用 minisign 或 GPG 的长期密钥（§9 问题 3）。
+APK 签名密钥由谁持有等 T16 再定。
 
 ### 4.11 验收门对照表
 
@@ -1029,7 +1068,7 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 | `ANTHROPIC_TEST_KEY`、`OPENAI_TEST_KEY`、`XAI_TEST_KEY`、`GEMINI_TEST_KEY`、`MOONSHOT_TEST_KEY`、`OPENROUTER_TEST_KEY` | Environment `providers-live` 的机密 | §4.8.4 |
 | `APPLE_DEVELOPER_ID_P12`、`APPLE_DEVELOPER_ID_P12_PASSWORD`、`APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`（或 App Store Connect API 密钥三项） | Environment `release` 的机密 | T14 §4.15 的签名与公证步骤使用这些名字 |
 | `ANDROID_KEYSTORE_B64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` | 同上 | T16 |
-| `ANDROMEDA_BOT_APP_ID`、`ANDROMEDA_BOT_PRIVATE_KEY` | Environment `pins` 的机密 | §4.8.6 |
+| `ANDROMEDA_BOT_APP_ID`、`ANDROMEDA_BOT_PRIVATE_KEY` | Environment `pins` 的机密：`pins.yml` 的作业声明了 `environment: pins`，存入之前把这个 Environment 的部署分支限为 `main` | §4.8.6。GitHub App（仓库所有者 2026-12-06 决定：“全部按照推荐进行”）由仓库所有者创建、安装并存入这两个机密；存入之前 `pins.yml` 只手动触发 |
 | `RENOVATE_ACTIVE` | 仓库变量 | Renovate App 证明可用后置 `true`，`pins.yml` 不再刷新 digest |
 | `ANDROMEDA_ALLOW_TCG` | 环境变量（只在本地调试或 arm64 夜间） | `tests/lib/qemu.sh` |
 | `UPDATE_GOLDEN` | 环境变量（只在测试里读） | T10 的 golden 更新 |
@@ -1082,7 +1121,7 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 
 1. **arm64 托管 runner** 对本仓库的可用性、KVM 支持与费用。决定 arm64 是每次提交跑还是只在夜间跑。
 2. **G-D1 的“流式对话 + 工具调用”在模拟上游里通过，是否足以代表真实服务商。** 本文的答案是“每次提交用模拟、每周用真实 key”，两者之间的漂移由形状比对兜住；若形状比对误报太多，需要改为只比对关键字段。
-3. **签名**：是否接受 Sigstore 公开透明日志（cosign 无密钥）。不接受则改用长期密钥，需要定保管人与轮换周期。
+3. ~~**签名**：是否接受 Sigstore 公开透明日志（cosign 无密钥）~~。**已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）**：接受。镜像与 `SHA256SUMS` 用 cosign 无密钥签名，另加 `actions/attest-build-provenance`，不设长期密钥，所以不需要保管人与轮换周期；做法、权限与验证命令见 §4.10。APK 签名密钥由谁持有等 T16（[README](./README.md#7-需要你决定的问题) 的 Q9）。
 4. **providers-live 的失败处理**：只写摘要，还是自动开 issue（需要 `issues: write`）。倾向：连续两周失败才开 issue。
 5. 02 §10 的 “MB” 按 MiB 还是 10^6 字节。本文按 MiB（与 6 GiB 一致）；若按 10^6，预算收紧约 5%。
 6. 实验等级的平台（FreeBSD、Android）构建失败时是否阻断发布。本文不阻断、在说明里列出缺失。

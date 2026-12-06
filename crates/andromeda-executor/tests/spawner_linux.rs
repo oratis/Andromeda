@@ -20,15 +20,25 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use andromeda_core::NetworkNeed;
+use andromeda_core::{
+    Action, CallId, EgressControl, EnvPolicy, ExecConstraints, ExecLimits, GenerationId,
+    InstallLayout, MachineBoundary, NetworkNeed, Paths, PathsConfig, Posture, PostureKind,
+    Principal, PrincipalSeparation, SandboxFeature, SessionId,
+};
+use andromeda_executor::api::{ExecEvent, ExecRequest, StdinMode};
+use andromeda_executor::backend::{BoxFut, HelperBackend};
 use andromeda_executor::profile::builtin::FACTORY;
+use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
-    Account, ClientMessage, Direction, ErrorCode, Frame, Hello, OnDisconnect, PROTOCOL_VERSION,
-    ProfileName, Requirements, Role, Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits,
-    SpawnRequest, StdioMode, StdioPlan,
+    Account, ClientMessage, Direction, ErrorCode, Frame, Hello, LandlockStatus, MAX_DATA_PAYLOAD,
+    OnDisconnect, PROTOCOL_VERSION, PTY_INPUT_WINDOW, ProfileName, PtySize, Requirements, Role,
+    Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
 };
 use andromeda_executor::spawner::codec::{read_frame, write_frame};
-use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient};
+use andromeda_executor::spawner::{
+    ClientError, ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient,
+};
+use andromeda_executor::{ExecConfig, ExecOrigin, ExecService};
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
@@ -504,7 +514,18 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
             ["profile_mismatch", "H5"],
             ["limit_exceeded", "H9"],
             ["invalid_request", "H11"],
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"],
             ["spawn_id_in_use", "H2"]
+        ])
+    );
+    // Nor can the control connection kill, freeze or thaw it.
+    assert_eq!(
+        result["kernel_control"],
+        json!([
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"]
         ])
     );
     assert_eq!(
@@ -533,6 +554,1141 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     );
     assert_sandbox_results(&result);
     assert_eq!(result["after"], json!([]));
+}
+
+/// T06-18: a spawn with a terminal, end to end through the helper.
+/// - The target's 0, 1 and 2 are one `/dev/pts` terminal that is its
+///   session's controlling terminal, nothing else is open, and the slave
+///   is root's with mode `0600` whatever the devpts mount's `mode=`.
+/// - `resize` reaches it as `SIGWINCH` with the new size, keyboard input
+///   arrives as typed, and the exit code comes back.
+/// - The target reopens its terminal through `/dev/tty` (under its
+///   profile's Landlock domain) and writes and reads through it; by its
+///   `/dev/pts/N` name it cannot (`EACCES`), the known cost.
+/// - The policy refuses `TIOCSETD`, `TIOCSTI` and `TIOCLINUX` on it.
+/// - A concurrent tool execution, as an agent's runs next to an
+///   operator's (both `agent`), under the workspace profile's Landlock
+///   domain, which grants `/dev/pts`: it opens a terminal of its own by
+///   name, so Landlock lets it, and gets `EACCES` on the operator-style
+///   terminal and on LISA's for reading, writing and both: DAC refuses it
+///   (#202 review).
+/// - Closing the client hangs the terminal up: the session leader gets
+///   `SIGHUP` (its trap writes a marker), and nothing of the spawn is left.
+///   So does `hangup`, after which the exit arrives on the connection.
+/// - The wire refuses pipe frames on a terminal connection, `pty` frames,
+///   `resize` and `hangup` on a pipe one, and a detached terminal (H11).
+/// - Every thread of the helper stays root on all four ID slots.
+#[test]
+fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let result = run_client(&helper, &accounts, 0, "pty");
+    let landlock = result["landlock"] == true;
+    if expected().is_some_and(|e| e.landlock) {
+        assert!(landlock, "Landlock is expected here: {result}");
+    }
+
+    let facts = &result["facts"];
+    assert_eq!(facts["isatty"], json!([true, true, true]), "{result}");
+    assert!(
+        facts["tty"].as_str().unwrap().starts_with("/dev/pts/"),
+        "{result}"
+    );
+    assert_eq!(facts["same"], true);
+    assert_eq!(facts["sid_is_pid"], true);
+    assert_eq!(facts["foreground"], true);
+    assert_eq!(facts["fds"], json!([0, 1, 2]));
+    // Root's and 0600, never the target's: devpts here is `mode=620`.
+    assert_eq!(facts["owner"], json!([0, "0o600"]), "{result}");
+    assert_eq!(facts["by_name"], "EACCES", "{result}");
+    assert_eq!(facts["size"], json!([24, 80]));
+    if result["seccomp"] == true {
+        for name in ["tiocsetd", "tiocsti", "tioclinux"] {
+            assert_eq!(facts[name], "EPERM", "{name}: {result}");
+        }
+    }
+    assert_eq!(
+        result["after"],
+        json!({"line": "go", "winch": true, "size": [50, 132], "tty_line": "through-tty"}),
+        "{result}"
+    );
+    assert!(result["via_tty"] == true, "{result}");
+    assert_eq!(result["exit_code"], 4, "{result}");
+
+    // The concurrent tool execution: Landlock grants /dev/pts (its own
+    // terminal opens by name under the same domain), DAC refuses the
+    // others' for reading, writing and both.
+    let probe = &result["probe"];
+    assert_eq!(probe["landlock"], json!(landlock), "{result}");
+    assert_eq!(probe["result"]["own"], "ok", "{result}");
+    for victim in ["operator", "lisa"] {
+        assert_eq!(
+            probe["result"][victim],
+            json!({"r": "EACCES", "w": "EACCES", "rw": "EACCES", "owner": [0, "0o600"]}),
+            "{victim}: {result}"
+        );
+    }
+    assert_eq!(result["lisa"], json!([0, "0o600"]), "{result}");
+
+    // The hangup reached the session leader before the kill.
+    let hangup = &result["hangup"];
+    let marker = PathBuf::from(format!(
+        "/tmp/andromeda-pty-hup-{}",
+        hangup["pid"].as_u64().unwrap()
+    ));
+    let trapped = std::fs::read_to_string(&marker);
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(trapped.ok().as_deref(), Some("hup\n"), "{result}");
+    assert_eq!(
+        hangup["gone"],
+        json!({"listed": false, "alive": false, "cgroup": false}),
+        "{result}"
+    );
+
+    // `hangup` keeps the connection: the trap ran, the exit came back.
+    let message = &result["hangup_message"];
+    let marker = PathBuf::from(format!(
+        "/tmp/andromeda-pty-hangup-{}",
+        message["pid"].as_u64().unwrap()
+    ));
+    let trapped = std::fs::read_to_string(&marker);
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(trapped.ok().as_deref(), Some("hup\n"), "{result}");
+    assert_eq!(
+        message["exit"],
+        json!({"code": 3, "signal": null}),
+        "{result}"
+    );
+
+    assert_eq!(
+        result["wire"],
+        json!({"stdin_on_pty": "bad_frame:H1", "pty_on_pipe": "bad_frame:H1",
+               "resize_on_pipe": "invalid_request:H1", "hangup_on_pipe": "invalid_request:H1",
+               "detached_pty": "invalid_request:H11"}),
+        "{result}"
+    );
+
+    // Every thread of the helper is still root on all four UID and GID
+    // slots: the terminal is opened without changing any credentials.
+    let tasks = format!("/proc/{}/task", helper.child.id());
+    for task in std::fs::read_dir(&tasks).unwrap() {
+        let status = std::fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+        for slot in ["Uid:", "Gid:"] {
+            let line = status.lines().find(|l| l.starts_with(slot)).unwrap();
+            assert!(
+                line[slot.len()..].split_whitespace().all(|id| id == "0"),
+                "a helper thread holds {line}"
+            );
+        }
+    }
+    summary(&format!(
+        "terminals: root 0600, /dev/tty reopens, a concurrent tool run gets EACCES (landlock {landlock}), SIGHUP on hangup, wire modes enforced"
+    ));
+}
+
+/// Read terminal output into `shown` until a complete line starts with
+/// `prefix`; returns the rest of that line, without the line discipline's
+/// "\r".
+async fn until_line(conn: &mut ProcessConnection, shown: &mut String, prefix: &str) -> String {
+    loop {
+        let complete = shown.rsplit_once('\n').map_or("", |(lines, _)| lines);
+        if let Some(line) = complete
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r'))
+            .find(|l| l.starts_with(prefix))
+        {
+            return line[prefix.len()..].to_owned();
+        }
+        match next(conn).await {
+            ProcessEvent::Pty(bytes) => shown.push_str(&String::from_utf8_lossy(&bytes)),
+            ProcessEvent::Spawned(_) | ProcessEvent::Started(_) | ProcessEvent::PtyWritten(_) => {}
+            other => panic!("waiting for {prefix:?} in {shown:?}: {other:?}"),
+        }
+    }
+}
+
+/// Send keyboard input and wait for its `pty_written`, as `andromedad`
+/// does (one frame unanswered at a time).
+async fn type_in(conn: &mut ProcessConnection, shown: &mut String, bytes: &[u8]) {
+    conn.control
+        .send(ProcessControl::Pty(bytes.to_vec()))
+        .await
+        .unwrap();
+    loop {
+        match next(conn).await {
+            ProcessEvent::PtyWritten(n) => {
+                assert_eq!(n as usize, bytes.len());
+                return;
+            }
+            ProcessEvent::Pty(out) => shown.push_str(&String::from_utf8_lossy(&out)),
+            other => panic!("waiting for pty_written: {other:?}"),
+        }
+    }
+}
+
+/// Opens the terminals named in its arguments (`label=path`) by name for
+/// reading, writing and both, after opening a terminal of its own by name:
+/// what a concurrent tool execution could do to someone else's.
+const PTY_PROBE: &str = r#"
+import errno, json, os, sys
+def attempt(path, flags):
+    try:
+        os.close(os.open(path, flags | os.O_NOCTTY))
+        return "ok"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+master, slave = os.openpty()
+result = {"own": attempt(os.ttyname(slave), os.O_RDWR)}
+for arg in sys.argv[1:]:
+    label, path = arg.split("=", 1)
+    try:
+        st = os.stat(path)
+        owner = [st.st_uid, oct(st.st_mode & 0o7777)]
+    except OSError as e:
+        owner = errno.errorcode.get(e.errno, str(e.errno))
+    result[label] = {"r": attempt(path, os.O_RDONLY), "w": attempt(path, os.O_WRONLY),
+                     "rw": attempt(path, os.O_RDWR), "owner": owner}
+print("PROBE " + json.dumps(result), flush=True)
+"#;
+
+/// The client side of `terminals_belong_to_their_spawn_and_hang_up_with_it`.
+#[allow(clippy::too_many_lines)]
+async fn pty_scenario(socket: &Path) -> Value {
+    let client = SpawnerClient::connect(socket, "test/pty").await.unwrap();
+    let caps = client.hello().capabilities.clone().unwrap();
+    let require = Requirements {
+        landlock: caps.landlock.fs,
+        seccomp: caps.seccomp.available,
+        cgroup: caps.cgroup.delegated,
+    };
+    let size = PtySize::new(24, 80).unwrap();
+    let terminal = |profile: &str, program: &str, args: &[&str]| {
+        let mut r = request(profile, program, args);
+        r.stdio = StdioPlan::pty(size);
+        r.require = require;
+        r
+    };
+
+    // LISA's terminal, waiting: the harness account's is root's as well.
+    let mut lisa = terminal(
+        "service-lisa",
+        "python3",
+        &[
+            "-c",
+            "import os, time\nn = os.ttyname(0)\nst = os.stat(n)\nprint('TTY %s %d %s' % (n, st.st_uid, oct(st.st_mode & 0o7777)), flush=True)\ntime.sleep(30)",
+        ],
+    );
+    lisa.account = Account::Harness;
+    let mut lisa_conn = client.spawn(lisa).await.unwrap();
+    let mut lisa_shown = String::new();
+    let line = until_line(&mut lisa_conn, &mut lisa_shown, "TTY ").await;
+    let parts: Vec<&str> = line.split(' ').collect();
+    let lisa_tty = parts[0].to_owned();
+    let lisa_owner = json!([parts[1].parse::<u32>().unwrap(), parts[2]]);
+
+    // The operator-style terminal: the tool account, the workspace
+    // profile. Its view first.
+    let mut conn = client
+        .spawn(terminal("workspace", "python3", &["-c", PTY_TARGET]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let facts: Value =
+        serde_json::from_str(&until_line(&mut conn, &mut shown, "FACTS ").await).unwrap();
+    until_line(&mut conn, &mut shown, "ready").await;
+
+    // A concurrent tool execution under the same profile and Landlock
+    // domain tries both terminals while they are in use.
+    let operator_tty = facts["tty"].as_str().unwrap().to_owned();
+    let mut probe = request(
+        "workspace",
+        "python3",
+        &[
+            "-c",
+            PTY_PROBE,
+            &format!("operator={operator_tty}"),
+            &format!("lisa={lisa_tty}"),
+        ],
+    );
+    probe.require = require;
+    let mut probe_conn = client.spawn(probe).await.unwrap();
+    let mut probe_landlock = None;
+    let mut probe_out = String::new();
+    let probe_exit = loop {
+        match next(&mut probe_conn).await {
+            ProcessEvent::Started(s) => {
+                probe_landlock = Some(s.applied.landlock.status != LandlockStatus::NotEnforced);
+            }
+            ProcessEvent::Stdout(b) | ProcessEvent::Stderr(b) => {
+                probe_out.push_str(&String::from_utf8_lossy(&b));
+            }
+            ProcessEvent::Exit(exit) => break json!(exit.exit_code),
+            ProcessEvent::Spawned(_) => {}
+            other => break json!(format!("{other:?}")),
+        }
+    };
+    let probe_result: Value = probe_out
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBE "))
+        .map_or_else(
+            || json!(format!("no result: {probe_out:?}, exit {probe_exit}")),
+            |l| serde_json::from_str(l).unwrap(),
+        );
+    drop(lisa_conn);
+
+    // A resize, a line of input, a line through /dev/tty, the exit code.
+    conn.control
+        .send(ProcessControl::Resize(PtySize::new(50, 132).unwrap()))
+        .await
+        .unwrap();
+    type_in(&mut conn, &mut shown, b"go\n").await;
+    let via_tty = until_line(&mut conn, &mut shown, "VIA-TTY ").await == "written";
+    type_in(&mut conn, &mut shown, b"through-tty\n").await;
+    let after: Value =
+        serde_json::from_str(&until_line(&mut conn, &mut shown, "AFTER ").await).unwrap();
+    let exit_code = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_) => {}
+            ProcessEvent::Exit(exit) => break json!(exit.exit_code),
+            other => break json!(format!("{other:?}")),
+        }
+    };
+
+    // Closing the client: SIGHUP first, then nothing is left.
+    let mut conn = client
+        .spawn(terminal(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "trap 'echo hup > /tmp/andromeda-pty-hup-$$; exit 0' HUP; echo ready; while :; do sleep 0.05; done",
+            ],
+        ))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let (pid, cgroup) = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break (s.pid, s.cgroup);
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    drop(conn);
+    let gone = gone(&client, pid, cgroup).await;
+    let hangup = json!({"pid": pid, "gone": gone});
+
+    // `hangup` on a connection that stays: the same SIGHUP, then the exit
+    // arrives on it (#204: the output budget is used up).
+    let mut conn = client
+        .spawn(terminal(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "trap 'echo hup > /tmp/andromeda-pty-hangup-$$; exit 3' HUP; echo ready; while :; do sleep 0.05; done",
+            ],
+        ))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let pid = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break s.pid;
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    conn.control.send(ProcessControl::Hangup).await.unwrap();
+    let hangup_exit = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Pty(_) => {}
+            ProcessEvent::Exit(exit) => {
+                break json!({"code": exit.exit_code, "signal": exit.signal});
+            }
+            other => break json!(format!("{other:?}")),
+        }
+    };
+    let hangup_message = json!({"pid": pid, "exit": hangup_exit});
+
+    // The wire: the first error of each exchange.
+    let first_error = |seen: Vec<String>| {
+        assert_eq!(seen.last().map(String::as_str), Some("closed"), "{seen:?}");
+        seen.iter()
+            .find_map(|s| s.strip_prefix("error:").map(str::to_owned))
+            .unwrap_or_else(|| format!("no error in {seen:?}"))
+    };
+    let spawn_frame = |r: SpawnRequest| ClientMessage::Spawn(Box::new(r)).to_frame().unwrap();
+    let hello = || hello_frame(PROTOCOL_VERSION, Role::Process);
+    // Quiet targets: the raw reader speaks pipe frames only.
+    let quiet_pty = || spawn_frame(terminal("workspace", "sleep", &["5"]));
+    let quiet_pipe = || spawn_frame(request("workspace", "sleep", &["5"]));
+    let resize = ClientMessage::Resize(size).to_frame().unwrap();
+    let mut detached = terminal("desktop", "sleep", &["5"]);
+    detached.kind = SpawnKind::Service;
+    detached.on_disconnect = OnDisconnect::Detach;
+    detached.label = "service:pty".into();
+    let wire = json!({
+        "stdin_on_pty": first_error(raw_exchange(socket, vec![hello(), quiet_pty(), Frame::Stdin(b"x".to_vec())]).await),
+        "pty_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), Frame::Pty(b"x".to_vec())]).await),
+        "resize_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), resize]).await),
+        "hangup_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), ClientMessage::Hangup {}.to_frame().unwrap()]).await),
+        "detached_pty": first_error(raw_exchange(socket, vec![hello(), spawn_frame(detached)]).await),
+    });
+
+    json!({"facts": facts, "after": after, "via_tty": via_tty, "exit_code": exit_code,
+           "seccomp": require.seccomp, "landlock": require.landlock,
+           "probe": {"landlock": probe_landlock, "result": probe_result},
+           "lisa": lisa_owner, "hangup": hangup, "hangup_message": hangup_message, "wire": wire})
+}
+
+/// Whether the spawn `pid` is gone, waiting up to 5 seconds: not listed,
+/// not alive, its cgroup removed.
+async fn gone(client: &SpawnerClient, pid: u32, cgroup: Option<PathBuf>) -> Value {
+    let mut listed = true;
+    for _ in 0..200 {
+        listed = client.list().await.unwrap().iter().any(|s| s.pid == pid);
+        if !listed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    json!({"listed": listed,
+           "alive": Path::new(&format!("/proc/{pid}")).exists(),
+           "cgroup": cgroup.is_some_and(|dir| dir.exists())})
+}
+
+/// Where the helper's `[paths] home` is, for the `ExecService` client.
+const HELPER_HOME_ENV: &str = "ANDROMEDA_TEST_HELPER_HOME";
+/// The tool account's name, for the `ExecService` client.
+const TOOL_NAME_ENV: &str = "ANDROMEDA_TEST_TOOL_NAME";
+
+/// T06-18 (#204 review), end to end: `ExecService` over `HelperBackend`
+/// over this helper. An operator's `tty: true` execution runs as the tool
+/// account, as every operator execution does; while it waits for input, a
+/// concurrent agent tool execution (an authorized harness call, workspace
+/// profile, its Landlock domain in force where Landlock is) opens a new
+/// terminal of its own by name, so Landlock lets it, and gets `EACCES` on
+/// the operator's terminal for reading, writing and both. The operator's
+/// input then arrives (`delivered: true` once written) and the execution
+/// exits normally.
+#[test]
+fn an_operator_terminal_is_closed_to_concurrent_agent_runs() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let home = helper.files.dir.join("home").display().to_string();
+    let result = run_client_env(
+        &helper,
+        &accounts,
+        0,
+        "exec_pty",
+        &[
+            (HELPER_HOME_ENV, home),
+            (TOOL_NAME_ENV, accounts[2].clone()),
+        ],
+    );
+    assert!(
+        result["tty"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("/dev/pts/"),
+        "{result}"
+    );
+    let landlock = result["probe_landlock"] == true;
+    if expected().is_some_and(|e| e.landlock) {
+        assert!(landlock, "Landlock is expected here: {result}");
+    }
+    assert_eq!(result["probe"]["own"], "ok", "{result}");
+    assert_eq!(
+        result["probe"]["operator"],
+        json!({"r": "EACCES", "w": "EACCES", "rw": "EACCES", "owner": [0, "0o600"]}),
+        "{result}"
+    );
+    // Nor through the operator process's descriptor: no mode opens it.
+    let by_fd = &result["probe"]["operator_fd"];
+    for mode in ["r", "w", "rw"] {
+        assert!(
+            matches!(by_fd[mode].as_str(), Some("EACCES" | "EPERM" | "ENOENT")),
+            "{mode}: {result}"
+        );
+    }
+    assert_eq!(result["probe_exit"], json!(["exited", 0]), "{result}");
+    assert_eq!(
+        result["input"],
+        json!({"delivered": true, "state": "running"}),
+        "{result}"
+    );
+    assert_eq!(result["operator_exit"], json!(["exited", 0]), "{result}");
+    assert_eq!(result["got"], "bye", "{result}");
+    summary(&format!(
+        "exec service terminal: a concurrent agent run gets EACCES on the operator's (landlock {landlock})"
+    ));
+}
+
+/// The operator's program: its PID and its terminal's name, then one line
+/// of input.
+const E2E_TARGET: &str = "import os, sys\nprint('PID ' + str(os.getpid()), flush=True)\nprint('TTY ' + os.ttyname(0), flush=True)\nprint('GOT ' + sys.stdin.readline().strip(), flush=True)";
+
+#[derive(Default)]
+struct E2eCalls {
+    stored: std::sync::Mutex<
+        std::collections::HashMap<
+            (SessionId, CallId),
+            andromeda_executor::store::AuthorizedExecute,
+        >,
+    >,
+}
+
+impl andromeda_executor::store::CallStore for E2eCalls {
+    fn authorized_execute(
+        &self,
+        session: SessionId,
+        call: CallId,
+    ) -> BoxFut<
+        '_,
+        Result<andromeda_executor::store::CallLookup, andromeda_executor::store::StoreError>,
+    > {
+        use andromeda_executor::store::CallLookup;
+        let found = self.stored.lock().unwrap().get(&(session, call)).cloned();
+        Box::pin(async move {
+            Ok(found.map_or(CallLookup::NotFound, |c| CallLookup::Found(Box::new(c))))
+        })
+    }
+    fn consume_execute(
+        &self,
+        _: SessionId,
+        _: CallId,
+        _: SpawnId,
+    ) -> BoxFut<'_, Result<bool, andromeda_executor::store::StoreError>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+struct E2eAudit;
+
+impl andromeda_executor::store::AuditSink for E2eAudit {
+    fn append(
+        &self,
+        _: andromeda_executor::store::AuditEvent,
+    ) -> BoxFut<'_, Result<u64, andromeda_executor::store::StoreError>> {
+        Box::pin(async { Ok(1) })
+    }
+}
+
+struct E2eContext {
+    posture: Posture,
+}
+
+fn e2e_limits() -> andromeda_executor::store::PolicyLimits {
+    andromeda_executor::store::PolicyLimits {
+        wall_seconds: 3600,
+        memory_bytes: 4 << 30,
+        max_processes: 1024,
+        output_bytes: 8 << 20,
+    }
+}
+
+impl andromeda_executor::store::ExecContext for E2eContext {
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn posture(&self) -> Posture {
+        self.posture.clone()
+    }
+    fn posture_digest(&self) -> String {
+        self.posture.digest().unwrap()
+    }
+    fn generation(&self) -> GenerationId {
+        GenerationId::new(1).unwrap()
+    }
+    fn rules(&self) -> andromeda_executor::store::ExecRules {
+        andromeda_executor::store::ExecRules {
+            default_profile: ProfileName::new("workspace").unwrap(),
+            max: e2e_limits(),
+            ceiling: e2e_limits(),
+            max_network: NetworkNeed::Full,
+        }
+    }
+}
+
+fn e2e_action(args: &[&str]) -> Action {
+    Action::Execute {
+        program: "python3".into(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        cwd: "/tmp".into(),
+        env: EnvPolicy::Minimal,
+        network: NetworkNeed::None,
+        write_roots: vec![],
+        limits: e2e_exec_limits(),
+    }
+}
+
+/// What T02 fills in for a tool execution: with a memory and a process
+/// limit, the spawn gets its cgroup, as the helper's report predicts.
+fn e2e_exec_limits() -> ExecLimits {
+    ExecLimits {
+        wall_seconds: 60,
+        cpu_seconds: None,
+        memory_bytes: Some(1 << 30),
+        max_processes: Some(64),
+        output_bytes: 1 << 20,
+    }
+}
+
+/// The next `ExecService` event that is not a keepalive.
+async fn exec_event(stream: &mut andromeda_executor::ExecStream) -> ExecEvent {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), stream.events.recv())
+            .await
+            .expect("event timeout")
+            .expect("the stream ended without an exit");
+        if !matches!(event, ExecEvent::Keepalive { .. }) {
+            return event;
+        }
+    }
+}
+
+fn exit_summary(exit: &andromeda_executor::api::ExitEvent) -> Value {
+    match &exit.error {
+        None => json!([serde_json::to_value(exit.reason).unwrap(), exit.exit_code]),
+        Some(error) => json!([
+            serde_json::to_value(exit.reason).unwrap(),
+            exit.exit_code,
+            error
+        ]),
+    }
+}
+
+/// The client side of `an_operator_terminal_is_closed_to_concurrent_agent_runs`.
+#[allow(clippy::too_many_lines)]
+async fn exec_pty_scenario(socket: &Path) -> Value {
+    let home = PathBuf::from(std::env::var(HELPER_HOME_ENV).unwrap());
+    let tool_uid: u32 = std::env::var("ANDROMEDA_TEST_TOOL_UID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let state = home.join("kernel/exec-e2e");
+    std::fs::create_dir_all(&state).unwrap();
+    let paths = Paths::resolve(
+        &InstallLayout::LinuxFhs,
+        &PathsConfig {
+            home: Some(home),
+            ..PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let profiles = ProfileSet::from_texts(
+        FACTORY,
+        &PathContext {
+            paths: paths.clone(),
+            tool_uid,
+        },
+    );
+    let client = SpawnerClient::connect(socket, "test/exec-pty")
+        .await
+        .unwrap();
+    let backend = Arc::new(HelperBackend::new(client).unwrap());
+    let ctx = Arc::new(E2eContext {
+        posture: Posture {
+            kind: PostureKind::Disposable,
+            boundary: MachineBoundary::Container,
+            principal_separation: PrincipalSeparation::Full,
+            egress_control: EgressControl::Enforced,
+            sandbox_backend: "linux-landlock".into(),
+            sandbox_features: std::collections::BTreeSet::default(),
+            personal_mounts: vec![],
+            cpu_limit_millis: None,
+            memory_limit_bytes: None,
+            degraded: vec![],
+            determined_at: chrono::Utc::now(),
+        },
+    });
+    let calls = Arc::new(E2eCalls::default());
+    let config = ExecConfig {
+        max_concurrent_exec: 8,
+        max_concurrent_exec_per_session: 4,
+        kill_grace: Duration::from_millis(500),
+        keepalive: Duration::from_secs(15),
+        authorization_ttl: chrono::Duration::seconds(300),
+        spill_max_bytes: 1 << 20,
+        spill_retention: Duration::from_secs(3600),
+        spill_gid: None,
+        client_stall: Duration::from_secs(120),
+        spawn_timeout: Duration::from_secs(30),
+        retention: Duration::from_secs(600),
+        spill_dir: state.join("spill"),
+        inflight_path: state.join("inflight.json"),
+        control_socket: paths.control_socket(),
+        tool_account: std::env::var(TOOL_NAME_ENV).unwrap(),
+        tool_home: "/tmp".into(),
+        kernel_uid: rustix::process::geteuid().as_raw(),
+        egress: None,
+    };
+    let service = ExecService::open(
+        backend,
+        profiles,
+        Arc::clone(&ctx) as Arc<dyn andromeda_executor::store::ExecContext>,
+        Arc::clone(&calls) as Arc<dyn andromeda_executor::store::CallStore>,
+        Arc::new(E2eAudit),
+        config,
+    )
+    .await
+    .unwrap();
+
+    // The operator's terminal, waiting for a line.
+    let request = |action: Action, call: Option<(SessionId, CallId)>, tty: bool| ExecRequest {
+        session: call.map(|c| c.0),
+        call: call.map(|c| c.1),
+        action,
+        profile: None,
+        stdin: StdinMode::None,
+        tty,
+        tty_size: None,
+    };
+    let mut operator = service
+        .start(
+            ExecOrigin::Operator,
+            request(e2e_action(&["-c", E2E_TARGET]), None, true),
+        )
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let (tty, pid) = loop {
+        match exec_event(&mut operator).await {
+            ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
+            ExecEvent::Exit(exit) => panic!("the operator's program ended: {exit:?} {shown:?}"),
+            _ => {}
+        }
+        let complete = shown.rsplit_once("\r\n").map_or("", |(lines, _)| lines);
+        let line = |prefix| complete.split("\r\n").find_map(|l| l.strip_prefix(prefix));
+        if let (Some(tty), Some(pid)) = (line("TTY "), line("PID ")) {
+            break (tty.to_owned(), pid.to_owned());
+        }
+    };
+
+    // A concurrent agent tool execution, authorized as the harness's
+    // calls are, tries it.
+    // Its terminal by name, and through the operator process's own
+    // descriptor (`/proc/<pid>/fd/0`, which the kernel checks as
+    // ptrace access: refused to another account).
+    let action = e2e_action(&[
+        "-c",
+        PTY_PROBE,
+        &format!("operator={tty}"),
+        &format!("operator_fd=/proc/{pid}/fd/0"),
+    ]);
+    let ids = (SessionId::default(), CallId::default());
+    calls.stored.lock().unwrap().insert(
+        ids,
+        andromeda_executor::store::AuthorizedExecute {
+            action: action.clone(),
+            constraints: ExecConstraints {
+                profile: "workspace".into(),
+                limits: e2e_exec_limits(),
+                network: NetworkNeed::None,
+                write_roots: vec![],
+            },
+            decided_at: chrono::Utc::now(),
+            envelope_valid: true,
+            generation: GenerationId::new(1).unwrap(),
+            posture_digest: ctx.posture.digest().unwrap(),
+            consumed_by: None,
+            granted_personal: vec![],
+            egress_hosts: vec![],
+        },
+    );
+    let mut probe = service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids), false),
+        )
+        .await
+        .unwrap();
+    let mut probe_out = String::new();
+    let mut probe_landlock = false;
+    let probe_exit = loop {
+        match exec_event(&mut probe).await {
+            ExecEvent::Started { attestation, .. } => {
+                probe_landlock = attestation
+                    .features
+                    .iter()
+                    .any(|f| matches!(f, SandboxFeature::Landlock { .. }));
+            }
+            ExecEvent::Stdout(out) | ExecEvent::Stderr(out) => {
+                probe_out.push_str(out.data.as_deref().unwrap_or_default());
+            }
+            ExecEvent::Exit(exit) => break exit_summary(&exit),
+            _ => {}
+        }
+    };
+    let probe_result: Value = probe_out
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBE "))
+        .map_or_else(
+            || json!(format!("no result: {probe_out:?}")),
+            |l| serde_json::from_str(l).unwrap(),
+        );
+
+    // The operator's line, answered once written; then the exit.
+    let answer = service
+        .input(operator.id, Principal::Operator, b"bye\n".to_vec())
+        .await
+        .unwrap();
+    let operator_exit = loop {
+        match exec_event(&mut operator).await {
+            ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
+            ExecEvent::Exit(exit) => break exit_summary(&exit),
+            _ => {}
+        }
+    };
+    let got = shown
+        .split("\r\n")
+        .find_map(|l| l.strip_prefix("GOT "))
+        .unwrap_or_default()
+        .to_owned();
+    json!({"tty": tty, "probe": probe_result, "probe_landlock": probe_landlock,
+           "probe_exit": probe_exit, "operator_exit": operator_exit,
+           "input": {"delivered": answer.delivered, "state": answer.state},
+           "got": got})
+}
+
+/// The target of the terminal scenario: what it sees, then a resize, a
+/// line of input, and a line written and read through `/dev/tty`. It
+/// exits 4.
+const PTY_TARGET: &str = r#"
+import ctypes, errno, fcntl, json, os, signal, struct, sys, termios
+libc = ctypes.CDLL(None, use_errno=True)
+def res(r):
+    return "ok" if r >= 0 else errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
+def size():
+    return list(struct.unpack("hh", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 4)))
+def target(fd):
+    try:
+        return os.readlink("/proc/self/fd/" + fd)
+    except OSError:
+        return None
+winch = []
+signal.signal(signal.SIGWINCH, lambda *_: winch.append(1))
+st = os.fstat(0)
+facts = {
+    "isatty": [os.isatty(fd) for fd in (0, 1, 2)],
+    "tty": os.ttyname(0),
+    "same": all(os.ttyname(fd) == os.ttyname(0) for fd in (1, 2)),
+    "sid_is_pid": libc.tcgetsid(0) == os.getpid(),
+    "foreground": os.tcgetpgrp(0) == os.getpgrp(),
+    "owner": [st.st_uid, oct(st.st_mode & 0o7777)],
+    "size": size(),
+}
+try:
+    os.close(os.open(os.ttyname(0), os.O_RDWR | os.O_NOCTTY))
+    facts["by_name"] = "ok"
+except OSError as e:
+    facts["by_name"] = errno.errorcode.get(e.errno, str(e.errno))
+fds = []
+for fd in os.listdir("/proc/self/fd"):
+    t = target(fd)
+    if t is not None and not t.startswith("/proc/"):
+        fds.append(int(fd))
+facts["fds"] = sorted(fds)
+# Without echo, so that a character TIOCSTI might inject shows nowhere.
+attrs = termios.tcgetattr(0)
+quiet = list(attrs)
+quiet[3] &= ~termios.ECHO
+termios.tcsetattr(0, termios.TCSANOW, quiet)
+ctypes.set_errno(0)
+facts["tiocsti"] = res(libc.ioctl(0, 0x5412, ctypes.c_char_p(b"\0")))
+sub = ctypes.c_char(b"\x0b")
+ctypes.set_errno(0)
+facts["tioclinux"] = res(libc.ioctl(0, 0x541C, ctypes.byref(sub)))
+n_tty = ctypes.c_int(0)
+ctypes.set_errno(0)
+facts["tiocsetd"] = res(libc.ioctl(0, 0x5423, ctypes.byref(n_tty)))
+termios.tcflush(0, termios.TCIFLUSH)
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+print("FACTS " + json.dumps(facts), flush=True)
+print("ready", flush=True)
+line = sys.stdin.readline()
+# The controlling terminal by its other name: /dev/tty is checked, the
+# root-owned slave behind it is not.
+tty = os.open("/dev/tty", os.O_RDWR)
+os.write(tty, b"VIA-TTY written\n")
+got = b""
+while not got.endswith(b"\n"):
+    got += os.read(tty, 100)
+os.close(tty)
+print("AFTER " + json.dumps({"line": line.strip(), "winch": bool(winch), "size": size(),
+                             "tty_line": got.decode().strip()}), flush=True)
+sys.exit(4)
+"#;
+
+/// T06-18, #202 review: keyboard input is never dropped. Through the helper:
+/// - A target that does not read: each frame is answered with
+///   `pty_written` only once written in full, so after the terminal's
+///   buffers fill the next frame stays unanswered while the target runs,
+///   and a signal still gets through behind it.
+/// - A client past the window of unanswered frames: the helper refuses it
+///   (`invalid_request`, H1) and hangs the terminal up instead of dropping
+///   a frame; nothing of the spawn is left.
+/// - A target that reads late: a paste of several frames, sent at the full
+///   window, arrives complete and in order.
+#[test]
+fn terminal_input_waits_and_is_never_dropped() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let result = run_client(&helper, &accounts, 0, "pty_input");
+
+    let stall = &result["stall"];
+    let acked = stall["acked"].as_u64().unwrap();
+    // The terminal takes a few KiB, then the next frame waits.
+    assert!((1..u64::from(STALL_FRAMES)).contains(&acked), "{result}");
+    assert_eq!(stall["running_while_stalled"], true, "{result}");
+    assert_eq!(stall["exit"], json!({"signal": "TERM"}), "{result}");
+
+    let overflow = &result["overflow"];
+    assert_eq!(overflow["rejected"], "invalid_request:H1", "{result}");
+    assert!(
+        overflow["message"]
+            .as_str()
+            .unwrap()
+            .contains("not answered by pty_written"),
+        "{result}"
+    );
+    assert_eq!(
+        overflow["gone"],
+        json!({"listed": false, "alive": false, "cgroup": false}),
+        "{result}"
+    );
+
+    let paste = &result["paste"];
+    assert_eq!(paste["got"], paste["sent"], "{result}");
+    assert_eq!(paste["same"], true, "{result}");
+    summary(&format!(
+        "terminal input: waits after {acked} KiB, past the window refused and hung up, {} bytes pasted intact",
+        paste["sent"]
+    ));
+}
+
+/// Frames of this size go to a target that does not read, at most this
+/// many: far more than any terminal buffers.
+const STALL_FRAME: usize = 1024;
+const STALL_FRAMES: u32 = 1024;
+
+/// A terminal target that never reads: raw mode, then sleep.
+const PTY_DEAF: &str =
+    "import sys, time, tty\ntty.setraw(0)\nprint('ready', flush=True)\ntime.sleep(60)";
+
+/// A terminal target that reads late: raw mode, a second's sleep while the
+/// input piles up, then exactly `argv[1]` bytes; it prints their length
+/// and SHA-256.
+const PTY_LATE: &str = r#"
+import hashlib, os, sys, time, tty
+tty.setraw(0)
+print("ready", flush=True)
+time.sleep(1)
+want, got = int(sys.argv[1]), b""
+while len(got) < want:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    got += chunk
+print("GOT %d %s" % (len(got), hashlib.sha256(got).hexdigest()), flush=True)
+"#;
+
+/// The client side of `terminal_input_waits_and_is_never_dropped`.
+#[allow(clippy::too_many_lines)]
+async fn pty_input_scenario(socket: &Path) -> Value {
+    use sha2::{Digest, Sha256};
+    let client = SpawnerClient::connect(socket, "test/pty-input")
+        .await
+        .unwrap();
+    let caps = client.hello().capabilities.clone().unwrap();
+    let require = Requirements {
+        landlock: caps.landlock.fs,
+        seccomp: caps.seccomp.available,
+        cgroup: caps.cgroup.delegated,
+    };
+    let terminal = |program: &str, args: &[&str]| {
+        let mut r = request("workspace", program, args);
+        r.stdio = StdioPlan::pty(PtySize::new(24, 80).unwrap());
+        r.require = require;
+        r
+    };
+    let frame = |fill: u8| vec![fill; MAX_DATA_PAYLOAD];
+
+    // A target that does not read: one frame at a time, as andromedad
+    // sends them, until one stays unanswered. Small frames, to see how many
+    // the terminal takes before it is full (a few KiB).
+    let mut conn = client
+        .spawn(terminal("python3", &["-c", PTY_DEAF]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let pid = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break s.pid;
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    let mut acked = 0_u32;
+    let stalled = loop {
+        if acked == STALL_FRAMES {
+            break false;
+        }
+        conn.control
+            .send(ProcessControl::Pty(vec![b'a'; STALL_FRAME]))
+            .await
+            .unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match conn.events.recv().await {
+                    Some(ProcessEvent::PtyWritten(n)) => return Some(n),
+                    Some(ProcessEvent::Pty(_)) => {}
+                    other => panic!("waiting for pty_written: {other:?}"),
+                }
+            }
+        })
+        .await;
+        match answered {
+            Ok(Some(n)) => {
+                assert_eq!(n as usize, STALL_FRAME);
+                acked += 1;
+            }
+            Ok(None) => unreachable!(),
+            Err(_) => break true,
+        }
+    };
+    let running = stalled && client.list().await.unwrap().iter().any(|s| s.pid == pid);
+    conn.control
+        .send(ProcessControl::Signal(Signal::Term, SignalTarget::Group))
+        .await
+        .unwrap();
+    let exit = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Exit(exit) => break json!({"signal": exit.signal}),
+            ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_) => {}
+            other => break json!(format!("{other:?}")),
+        }
+    };
+    let stall = json!({"acked": acked, "running_while_stalled": running, "exit": exit});
+
+    // Past the window: eight frames without waiting for any answer.
+    let mut conn = client
+        .spawn(terminal("python3", &["-c", PTY_DEAF]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let (pid, cgroup) = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break (s.pid, s.cgroup);
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    for fill in b'a'..b'i' {
+        if conn
+            .control
+            .send(ProcessControl::Pty(frame(fill)))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let (rejected, message) = loop {
+        match tokio::time::timeout(Duration::from_secs(20), conn.events.recv())
+            .await
+            .expect("event timeout")
+        {
+            Some(ProcessEvent::Rejected(e)) => {
+                break (
+                    format!("{}:{}", e.code.as_str(), e.rule.unwrap_or_default()),
+                    e.message,
+                );
+            }
+            Some(ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_)) => {}
+            other => break (format!("{other:?}"), String::new()),
+        }
+    };
+    let gone = gone(&client, pid, cgroup).await;
+    let overflow = json!({"rejected": rejected, "message": message, "gone": gone});
+
+    // A target that reads late: six full frames at the full window.
+    let frames: Vec<Vec<u8>> = (0..6_u8)
+        .map(|i| {
+            (0..MAX_DATA_PAYLOAD)
+                .map(|j| b"abcdefghijklmnopqrstuvwxyz0123456789"[(j * 7 + usize::from(i)) % 36])
+                .collect()
+        })
+        .collect();
+    let sent: Vec<u8> = frames.concat();
+    let want = sent.len().to_string();
+    let mut conn = client
+        .spawn(terminal("python3", &["-c", PTY_LATE, &want]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    until_line(&mut conn, &mut shown, "ready").await;
+    let mut queue = frames.into_iter();
+    let mut unanswered = 0;
+    let got = loop {
+        while unanswered < PTY_INPUT_WINDOW {
+            let Some(frame) = queue.next() else { break };
+            conn.control.send(ProcessControl::Pty(frame)).await.unwrap();
+            unanswered += 1;
+        }
+        match next(&mut conn).await {
+            ProcessEvent::PtyWritten(_) => unanswered -= 1,
+            ProcessEvent::Pty(bytes) => {
+                shown.push_str(&String::from_utf8_lossy(&bytes));
+                let complete = shown.rsplit_once('\n').map_or("", |(lines, _)| lines);
+                if let Some(line) = complete
+                    .split('\n')
+                    .find_map(|l| l.trim_end_matches('\r').strip_prefix("GOT "))
+                {
+                    break line.to_owned();
+                }
+            }
+            other => break format!("{other:?}"),
+        }
+    };
+    let expected = format!(
+        "{} {}",
+        sent.len(),
+        andromeda_core::encoding::hex::encode(&Sha256::digest(&sent))
+    );
+    let paste = json!({"sent": sent.len(),
+                       "got": got.split(' ').next().and_then(|n| n.parse::<usize>().ok()),
+                       "same": got.starts_with(&expected)});
+    drop(conn);
+
+    json!({"stall": stall, "overflow": overflow, "paste": paste})
 }
 
 /// The #146 re-review: a selfcheck that cannot join its cgroup withdraws
@@ -1060,6 +2216,9 @@ fn assert_robustness(result: &Value) {
         json!([
             ["error:protocol_mismatch", "closed"],
             ["error:invalid_request:H1", "closed"],
+            // `kernel` decodes (init's spec uses it, T06-15) and H3 refuses
+            // it; an account the protocol does not know is still H1.
+            ["hello_ok", "error:account_forbidden:H3", "closed"],
             ["hello_ok", "error:invalid_request:H1", "closed"],
             ["hello_ok", "error:invalid_request:H1", "closed"]
         ])
@@ -1388,6 +2547,9 @@ fn client_scenarios() {
         }),
         Ok("adversarial") => runtime.block_on(adversarial(socket)),
         Ok("apt") => runtime.block_on(apt_plan(socket)),
+        Ok("pty") => runtime.block_on(pty_scenario(socket)),
+        Ok("pty_input") => runtime.block_on(pty_input_scenario(socket)),
+        Ok("exec_pty") => runtime.block_on(exec_pty_scenario(socket)),
         Ok("one") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             match client
@@ -1498,6 +2660,14 @@ async fn scenarios(socket: &Path) -> Value {
     let mut detached_exec = request("workspace", "true", &[]);
     detached_exec.on_disconnect = OnDisconnect::Detach;
     bad.push(detached_exec);
+    // T06-15: the kernel account exists only in init's spec. Neither the
+    // reserved profile nor any real one gets it past H3.
+    let mut kernel = request("workspace", "true", &[]);
+    kernel.account = Account::Kernel;
+    bad.push(kernel.clone());
+    kernel.profile = ProfileName::new("kernel-daemon").unwrap();
+    kernel.kind = SpawnKind::Service;
+    bad.push(kernel);
     for r in bad {
         let mut conn = client.spawn(r).await.unwrap();
         if let ProcessEvent::Rejected(e) = next(&mut conn).await {
@@ -1617,6 +2787,20 @@ async fn scenarios(socket: &Path) -> Value {
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     };
 
+    let mut kernel_control = Vec::new();
+    for outcome in [
+        client.kill_all(&[Account::Kernel], false).await.map(drop),
+        client
+            .kill_all(&[Account::Tool, Account::Kernel], true)
+            .await
+            .map(drop),
+        client.unblock(&[Account::Kernel]).await,
+    ] {
+        kernel_control.push(match outcome {
+            Err(ClientError::Rejected(e)) => json!([e.code, e.rule]),
+            other => json!(format!("{other:?}")),
+        });
+    }
     let kill_all = kill_all_scenario(&client).await;
     let kill_all_starting = kill_all_while_starting(&client, caps.accounts.tool.uid).await;
 
@@ -1644,7 +2828,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "kernel_control": kernel_control,
            "kill_all_starting": kill_all_starting, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
@@ -1728,6 +2912,14 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
             vec![
                 hello_frame(PROTOCOL_VERSION, Role::Process),
                 tampered_spawn("account", json!("kernel"))
+            ]
+        )
+        .await,
+        raw_exchange(
+            socket,
+            vec![
+                hello_frame(PROTOCOL_VERSION, Role::Process),
+                tampered_spawn("account", json!("root"))
             ]
         )
         .await,
@@ -3325,6 +4517,51 @@ chmod 0755 {}
         Value::Null,
         "{caps:#}"
     );
+    drop(helper);
+}
+
+/// #214: in the image the socket's directory (`/run/andromeda`) is 0755
+/// and owned by the kernel account, so step 8's `rename` into it needs
+/// `CAP_DAC_OVERRIDE`. The real startup in such a directory, then `/proc`
+/// once the helper serves: SETUID, SETGID and KILL in every set, and
+/// neither `CHOWN` nor `DAC_OVERRIDE` left anywhere (T06 §4.4.1, §4.4.2).
+#[test]
+fn the_helper_places_its_socket_in_the_kernel_accounts_directory() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        eprintln!("skipped: set ANDROMEDA_TEST_ACCOUNTS or run under sudo");
+        return;
+    };
+    let files = prepare_helper(&accounts);
+    let (uid, gid) = ids(&accounts[0]);
+    std::os::unix::fs::chown(&files.run_dir, Some(uid), Some(gid)).unwrap();
+    std::fs::set_permissions(&files.run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let helper = launch_helper(files);
+    let meta = std::fs::symlink_metadata(&helper.socket).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!((meta.uid(), meta.mode() & 0o777), (uid, 0o600));
+    // Serving means step 8 and the drop after it are done.
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["caps"]["effective"],
+        json!(["kill", "setgid", "setuid"])
+    );
+    let bit = |n: u32| 1_u64 << n;
+    // CAP_KILL 5, CAP_SETGID 6, CAP_SETUID 7.
+    let resident = bit(5) | bit(6) | bit(7);
+    let pid = helper.child.id();
+    for field in ["CapPrm", "CapEff", "CapBnd"] {
+        assert_eq!(cap_mask(pid, field), resident, "helper {field}");
+    }
+    for field in ["CapInh", "CapAmb"] {
+        assert_eq!(cap_mask(pid, field), 0, "helper {field}");
+    }
     drop(helper);
 }
 

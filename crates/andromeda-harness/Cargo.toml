@@ -9,7 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 andromeda-core.workspace = true
-# T11's table of LISA_HOME paths: the one classification of the LISA domain.
+# T11's table of LISA_HOME paths: the one classification of the LISA domain
+# (also its built-in `lisa` service facts, for tests/service_manifest.rs).
 andromeda-lisa.workspace = true
 chrono.workspace = true
 fs4.workspace = true

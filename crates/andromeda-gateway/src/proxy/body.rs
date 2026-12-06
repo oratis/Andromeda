@@ -49,6 +49,27 @@ pub struct Prepared {
     /// The body to forward: the original bytes, or with only `model`
     /// rewritten.
     pub body: Vec<u8>,
+    /// What the body asks for at most, for the usage estimate.
+    pub limits: OutputLimits,
+}
+
+/// What a request body asks for at most (T05 §4.8.1): the estimate of a
+/// response whose usage is missing charges this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputLimits {
+    /// The output limit per answer, if the body names one.
+    pub max_output: Option<u64>,
+    /// How many answers it asks for (`n`, `candidateCount`); at least 1.
+    pub choices: u64,
+}
+
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self {
+            max_output: None,
+            choices: 1,
+        }
+    }
 }
 
 /// G7 for `target` and its `body` (G8's registry check included).
@@ -80,6 +101,7 @@ pub fn prepare(
             model: target.path_model.clone(),
             stream: false,
             body,
+            limits: OutputLimits::default(),
         });
     }
     let members = top_level(&body)?;
@@ -137,13 +159,116 @@ pub fn prepare(
             "a streamed request to this provider must set stream_options.include_usage: true",
         ));
     }
+    let limits = output_limits(target.family, &members)?;
     Ok(Prepared {
         provider,
         family: target.family,
         model,
         stream,
         body,
+        limits,
     })
+}
+
+/// The output limit — `max_tokens` (Anthropic), the larger of
+/// `max_completion_tokens` and `max_tokens` (`OpenAI`: a compatible
+/// provider may honour either), `generationConfig.maxOutputTokens`
+/// (Gemini, also spelled `generation_config.max_output_tokens`) — and the
+/// number of answers (`n`, `generationConfig.candidateCount`).
+///
+/// # Errors
+/// 400 `bad_request` (`output_limit`) for a limit that is not a whole
+/// number ≥ 0, for a `generationConfig` that is not an object or repeats
+/// a key, and for a Gemini field given in both spellings: the estimate
+/// could not be trusted.
+fn output_limits(
+    family: Family,
+    members: &[(String, Box<RawValue>)],
+) -> Result<OutputLimits, Refusal> {
+    fn find<'a>(members: &'a [(String, Box<RawValue>)], name: &str) -> Option<&'a RawValue> {
+        members
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| &**raw)
+    }
+    fn unreadable(name: &str) -> Refusal {
+        Refusal::bad_request("output_limit", format!("{name} must be a whole number"))
+    }
+    /// Google's JSON parser takes both spellings of a field (#196
+    /// review): read either, refuse both, which could disagree.
+    fn spelled<'a>(
+        members: &'a [(String, Box<RawValue>)],
+        camel: &str,
+        snake: &str,
+    ) -> Result<Option<&'a RawValue>, Refusal> {
+        match (find(members, camel), find(members, snake)) {
+            (Some(_), Some(_)) => Err(Refusal::bad_request(
+                "output_limit",
+                format!("{camel} is given twice, also as {snake}"),
+            )),
+            (camel, snake) => Ok(camel.or(snake)),
+        }
+    }
+    let read = |members: &[(String, Box<RawValue>)], name: &str| {
+        find(members, name)
+            .map_or(Ok(None), |raw| whole_number(raw.get()))
+            .map_err(|()| unreadable(name))
+    };
+    let (max_output, choices) = match family {
+        Family::Anthropic => (read(members, "max_tokens")?, None),
+        Family::Openai => {
+            let tokens = read(members, "max_tokens")?;
+            let completion = read(members, "max_completion_tokens")?;
+            (tokens.max(completion), read(members, "n")?)
+        }
+        Family::Gemini => match spelled(members, "generationConfig", "generation_config")? {
+            Some(raw) if raw.get().trim() != "null" => {
+                let config = top_level(raw.get().as_bytes()).map_err(|_| {
+                    Refusal::bad_request(
+                        "output_limit",
+                        "generationConfig must be an object without repeated keys",
+                    )
+                })?;
+                let max = spelled(&config, "maxOutputTokens", "max_output_tokens")?;
+                let count = spelled(&config, "candidateCount", "candidate_count")?;
+                (
+                    max.map_or(Ok(None), |raw| whole_number(raw.get()))
+                        .map_err(|()| unreadable("maxOutputTokens"))?,
+                    count
+                        .map_or(Ok(None), |raw| whole_number(raw.get()))
+                        .map_err(|()| unreadable("candidateCount"))?,
+                )
+            }
+            _ => (None, None),
+        },
+    };
+    Ok(OutputLimits {
+        max_output,
+        choices: choices.unwrap_or(1).max(1),
+    })
+}
+
+/// A JSON whole number ≥ 0 (`64000.0` too; past `u64` saturates), or
+/// `null`.
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "an exact whole-number check of a finite, non-negative float below 2^64"
+)]
+fn whole_number(raw: &str) -> Result<Option<u64>, ()> {
+    match serde_json::from_str::<serde_json::Value>(raw).map_err(|_| ())? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(number) => match number.as_u64() {
+            Some(whole) => Ok(Some(whole)),
+            None => match number.as_f64() {
+                Some(float) if float >= 18_446_744_073_709_551_615.0 => Ok(Some(u64::MAX)),
+                Some(float) if float >= 0.0 && float.trunc() == float => Ok(Some(float as u64)),
+                _ => Err(()),
+            },
+        },
+        _ => Err(()),
+    }
 }
 
 /// `_auto` (T05 §4.6.1): `@<id>/<model>` goes to `<id>` as `<model>`; a

@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
-    Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
-    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
-    TaintKind, TaintSource, TaintState, Usage,
+    Action, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope, Evidence,
+    ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus, PermissionMode,
+    Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource,
+    TaintState, Usage,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
@@ -30,14 +30,16 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
     RecordDurability, SessionLine, SessionRec, TaintedRec,
 };
-use super::state::{ClosedInfo, RECENT_CALLS, SessionState};
-use super::store::{IndexEntry, SessionDirs, SessionStoreError, log_id, op, op_after_audit};
+use super::state::{ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
+use super::store::{
+    IndexEntry, RefLink, SessionDirs, SessionStoreError, log_id, op, op_after_audit,
+};
 use crate::audit::{AuditError, AuditEvent, AuditLog};
 use crate::usage::{
     AllocatedFrom, Allocation, Reservation, SettledBy, Source, UsageError, UsageStore, UsageTicket,
@@ -55,6 +57,15 @@ pub struct SessionConfig {
     /// record for this long is closed and its share given back (T03 §4.5);
     /// zero turns it off.
     pub subagent_idle_close_seconds: u64,
+    /// `[sessions] idle_evict_seconds`: a session with no record for this
+    /// long leaves memory (checkpoint written, log released).
+    pub idle_evict_seconds: u64,
+    /// `[sessions] retain_closed_days` and `retain_closed_max_bytes`.
+    pub retain_closed_days: u32,
+    pub retain_closed_max_bytes: u64,
+    /// `[usage] raw_retain_days` and `aggregate_retain_days`.
+    pub raw_retain_days: u32,
+    pub aggregate_retain_days: u32,
 }
 
 impl Default for SessionConfig {
@@ -63,6 +74,11 @@ impl Default for SessionConfig {
             max_sessions: 64,
             call_approval_ttl_seconds: 900,
             subagent_idle_close_seconds: 900,
+            idle_evict_seconds: 600,
+            retain_closed_days: 7,
+            retain_closed_max_bytes: 512 * 1024 * 1024,
+            raw_retain_days: 14,
+            aggregate_retain_days: 400,
         }
     }
 }
@@ -157,6 +173,51 @@ pub struct CreateSession {
 /// still counts as work in flight for the idle close.
 pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
 
+/// What `maintain` did (T03 §4.9.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MaintainReport {
+    /// Closed because their envelope expired (step 1, with descendants).
+    pub expired: Vec<SessionId>,
+    /// Idle subagents (step 1a).
+    pub idle_closed: Vec<SessionId>,
+    /// Closes finished after an earlier failure (step 2).
+    pub finished: Vec<SessionId>,
+    /// Closed sessions deleted by retention (step 3).
+    pub deleted_closed: Vec<SessionId>,
+    pub audit_segments_pruned: usize,
+    pub ledger_files_folded: usize,
+    /// Sessions that left memory (step 5).
+    pub evicted: Vec<SessionId>,
+    /// Steps (or sessions within a step) that failed; every other step and
+    /// session still ran.
+    pub failed: Vec<MaintainFailure>,
+}
+
+/// One failure during `maintain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MaintainFailure {
+    /// `expire`, `idle_close`, `finish`, `evict`, `retention`,
+    /// `audit_prune` or `ledger_compact`.
+    pub step: &'static str,
+    pub session: Option<SessionId>,
+    pub error: String,
+}
+
+impl MaintainReport {
+    fn fail(
+        &mut self,
+        step: &'static str,
+        session: Option<SessionId>,
+        error: &dyn std::fmt::Display,
+    ) {
+        self.failed.push(MaintainFailure {
+            step,
+            session,
+            error: error.to_string(),
+        });
+    }
+}
+
 /// What `POST /v2/sessions` answered: a new session (201) or the open
 /// session that already has this `client_ref` (200).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +263,11 @@ pub struct FullView {
     pub parent: Option<SessionId>,
     pub children: Vec<SessionId>,
     pub client_ref: Option<String>,
+    /// The closed Web session this one continues (T03 §4.8).
+    pub predecessor: Option<SessionId>,
+    /// For a closed Web session: the session that continues it, while
+    /// its reference's link names this one.
+    pub successor: Option<SessionId>,
     pub mode: PermissionMode,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -406,6 +472,35 @@ struct Open {
     /// loading the closed state to releasing the log.
     closed_locks: HashMap<SessionId, Arc<Mutex<()>>>,
     refs: HashMap<String, RefSlot>,
+    /// Locks for the link of a `client_ref` (T03 §4.8): every change to it
+    /// is a read, a merge and a write under its lock.
+    link_locks: HashMap<String, Arc<Mutex<()>>>,
+}
+
+/// What a `client_ref` lookup found.
+enum Existing {
+    Open(SessionView),
+    /// Closed and gone: the reference no longer names it.
+    Gone,
+    /// Expired, or closed but still in memory: closed (or finished) before
+    /// the reference names anything else (T03 §4.8).
+    Stale,
+}
+
+/// A late `tainted` appended to a closed session's log.
+struct LateTaint {
+    state: SessionState,
+    audit_seq: u64,
+}
+
+/// A root session with a `client_ref`: a Web conversation, whose taint
+/// outlives its expiry (T03 §4.8).
+fn web_ref(state: &SessionState) -> Option<&str> {
+    if state.parent.is_none() {
+        state.client_ref.as_deref()
+    } else {
+        None
+    }
 }
 
 /// Who has a `client_ref`: an open session, or a creation in progress that
@@ -559,6 +654,7 @@ fn created_event(
     by: Principal,
     req: &CreateSession,
     parent: Option<&SessionState>,
+    link: Option<&RefLink>,
     issued: &super::ports::Issued,
     snap: &super::ports::ContextSnapshot,
 ) -> AuditEvent {
@@ -578,7 +674,11 @@ fn created_event(
         "rules_digest": snap.rules.digest(),
         "posture_digest": issued.envelope.posture_digest,
         "client_ref": req.client_ref,
-        "inherited_taint": parent.map_or(0, |p| p.taint.sources().len()),
+        "predecessor": link.and_then(|l| l.predecessor),
+        "inherited_taint": parent
+            .map(|p| p.taint.sources().len())
+            .or_else(|| link.map(|l| l.taint.sources().len()))
+            .unwrap_or(0),
         "allocation": issued.allocation,
     });
     event
@@ -650,6 +750,40 @@ impl SessionService {
         };
         service.reconcile_allocations(now).await?;
         Ok(service)
+    }
+
+    /// Harness text before it is stored or audited (T03 §4.13): control
+    /// characters removed, and the whole text replaced by
+    /// `[REDACTED:<names>]` when a stored secret appears in it. Never longer
+    /// than 64 characters then, so every field's limit still holds.
+    fn scrub(&self, text: &str) -> String {
+        let cleaned = clean(text);
+        let names = self.inner.ports.secrets.secrets_in(&cleaned);
+        if names.is_empty() {
+            return cleaned;
+        }
+        let marker = format!("[REDACTED:{}]", names.join(","));
+        if marker.chars().count() <= 64 {
+            marker
+        } else {
+            "[REDACTED]".into()
+        }
+    }
+
+    /// Harness input that must be stored as it is (an action, the tool, a
+    /// `client_ref`, an origin's name, an execution ID): a stored secret in
+    /// it refuses the request (400) before anything is written, since
+    /// redacting it would change what the record says was asked for or
+    /// break a lookup key. Names the secrets, never their values.
+    fn refuse_secrets(&self, what: &str, text: &str) -> Result<(), SessionError> {
+        let names = self.inner.ports.secrets.secrets_in(text);
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(SessionError::BadRequest(format!(
+            "{what} contains the stored secret {}: refused, nothing recorded; pass secrets by reference",
+            names.join(", ")
+        )))
     }
 
     fn open(&self) -> std::sync::MutexGuard<'_, Open> {
@@ -812,8 +946,19 @@ impl SessionService {
                 return Err(self.set_aside(id, &reason).await);
             }
             // Closed (and moved) while this request waited for the lock:
-            // no longer open, so it leaves the map if it is still there.
+            // no longer open, so it leaves the map if it is still there. A
+            // Web session whose directory is gone without a closed copy
+            // took its taint with it: its reference gets an `unknown`
+            // source before it is free (review blocker 2, #208).
             Err(SessionStoreError::NotFound(_)) => {
+                let web = self
+                    .slot(id)
+                    .and_then(|(_, e)| e.client_ref.filter(|_| e.parent.is_none()));
+                if let Some(r) = web
+                    && !i.dirs.closed_dir(id).exists()
+                {
+                    self.link_unreadable(&r, id).await?;
+                }
                 self.open().remove(id);
                 return Err(SessionError::NotFound(id));
             }
@@ -852,6 +997,17 @@ impl SessionService {
         });
         if let Err(e) = i.audit.append(event, Durability::Sync, Utc::now()).await {
             return e.into();
+        }
+        // A Web session whose taint can no longer be read: the next session
+        // under its reference starts tainted (`unknown`), never clean
+        // (T03 §4.8). Written before the reference is freed.
+        let web = self
+            .slot(id)
+            .and_then(|(_, e)| e.parent.is_none().then_some(e.client_ref).flatten());
+        if let Some(r) = web
+            && let Err(e) = self.link_unreadable(&r, id).await
+        {
+            return e;
         }
         if let Err(e) = i.dirs.mark_corrupt(id) {
             return e.into();
@@ -987,6 +1143,13 @@ impl SessionService {
         if !matches!(by, Principal::Harness | Principal::Kernel) {
             return Err(SessionError::Forbidden);
         }
+        if let Some(r) = &req.client_ref {
+            self.refuse_secrets("client_ref", r)?;
+        }
+        self.refuse_secrets(
+            "the session origin",
+            &serde_json::to_string(&req.origin).unwrap_or_default(),
+        )?;
         let Some(key) = req.client_ref.clone() else {
             let view = self.create_inner(by, req, now).await?;
             return Ok(Created { view, new: true });
@@ -1018,13 +1181,20 @@ impl SessionService {
                 }
             };
             match step {
-                RefStep::Found(id) => {
-                    if let Some(view) = self.existing(by, id, &req, now).await? {
-                        return Ok(Created { view, new: false });
+                RefStep::Found(id) => match self.existing(by, id, &req, now).await? {
+                    Existing::Open(view) => return Ok(Created { view, new: false }),
+                    Existing::Gone => self.open().drop_ref(&key, id),
+                    // Never answered with an expired session: closed first
+                    // (with its link, for a Web session), then the next
+                    // turn creates the successor or finds it.
+                    Existing::Stale => {
+                        match self.close_inner(Principal::Kernel, id, None, now).await {
+                            Ok(_) | Err(SessionError::NotFound(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                        self.open().drop_ref(&key, id);
                     }
-                    // Closed or gone: the reference no longer names it.
-                    self.open().drop_ref(&key, id);
-                }
+                },
                 RefStep::Wait(m) => drop(m.lock().await),
                 RefStep::Mine(claim) => {
                     // `register` puts the reference in the map with the
@@ -1037,31 +1207,31 @@ impl SessionService {
         }
     }
 
-    /// The open session a `client_ref` names, if it is still open. A hit
-    /// counts as activity in memory, so the idle close gives the caller a
-    /// full window to use it.
+    /// The open session a `client_ref` names, if it is still open and its
+    /// envelope has not expired. A hit counts as activity in memory, so the
+    /// idle close gives the caller a full window to use it.
     async fn existing(
         &self,
         by: Principal,
         id: SessionId,
         req: &CreateSession,
         now: DateTime<Utc>,
-    ) -> Result<Option<SessionView>, SessionError> {
+    ) -> Result<Existing, SessionError> {
         let Some((slot, index)) = self.slot(id) else {
-            return Ok(None);
+            return Ok(Existing::Gone);
         };
         Self::may_see(by, index.created_by)?;
         let mut guard = slot.lock().await;
         match self.ready(id, &mut guard).await {
-            Err(SessionError::NotFound(_)) => return Ok(None),
+            Err(SessionError::NotFound(_)) => return Ok(Existing::Gone),
             other => other?,
         }
         let Some(live) = guard.as_mut() else {
-            return Ok(None);
+            return Ok(Existing::Gone);
         };
         let state = &mut live.state;
-        if state.closed.is_some() {
-            return Ok(None);
+        if state.closed.is_some() || state.envelope.expires_at <= now {
+            return Ok(Existing::Stale);
         }
         if state.origin != req.origin || state.requested_mode != req.requested_mode {
             return Err(SessionError::ClientRefInUse(
@@ -1070,7 +1240,7 @@ impl SessionService {
         }
         state.active_at = state.active_at.max(now);
         self.touch(state);
-        Ok(Some(self.view(state, 20)))
+        Ok(Existing::Open(self.view(state, 20)))
     }
 
     async fn create_inner(
@@ -1103,7 +1273,10 @@ impl SessionService {
             _ => None,
         };
         let Some(parent) = parent else {
-            return self.create_with(by, &req, None, now).await;
+            if let Some(r) = req.client_ref.as_deref() {
+                return self.create_continuing(by, &req, r, now).await;
+            }
+            return self.create_with(by, &req, None, None, now).await;
         };
         let (slot, index) = self
             .slot(parent)
@@ -1128,17 +1301,61 @@ impl SessionService {
             return Err(SessionError::ParentUnavailable(parent));
         }
         let depth = self.depth(parent);
-        self.create_with(by, &req, Some((state, depth)), now).await
+        self.create_with(by, &req, Some((state, depth)), None, now)
+            .await
     }
 
+    /// A Web session (a `client_ref`, no parent) under its reference's link
+    /// lock: with a link, the new session continues the conversation under
+    /// the reference and starts with all of its taint (T03 §4.8); a link
+    /// that cannot be read refuses the creation (503), never starts it
+    /// clean. Every reference has a link from its first session's creation
+    /// on (the holder marker, written before that session's first record;
+    /// a creation that fails before it puts back what was there), so
+    /// without one no session was ever created under the reference, or an
+    /// operator deleted the link: a new conversation, clean.
+    ///
+    /// The reference is free here (no open session holds it), so a holder
+    /// the link still names that never closed cleanly was lost with its
+    /// log, however that happened: its reference gets an `unknown` source
+    /// first, and the new session continues from it (#208).
+    async fn create_continuing(
+        &self,
+        by: Principal,
+        req: &CreateSession,
+        client_ref: &str,
+        now: DateTime<Utc>,
+    ) -> Result<SessionView, SessionError> {
+        let lock = self.link_lock(client_ref);
+        let result = async {
+            let _held = lock.lock().await;
+            let dirs = &self.inner.dirs;
+            let mut link = dirs.read_link(client_ref)?;
+            if let Some(lost) = link.as_ref().and_then(RefLink::lost_holder) {
+                tracing::warn!(session = %lost, "a Web session was lost without closing; its reference starts tainted");
+                dirs.link_unknown(client_ref, lost, true, now)?;
+                link = dirs.read_link(client_ref)?;
+            }
+            self.create_with(by, req, None, Some((client_ref, link.as_ref())), now)
+                .await
+        }
+        .await;
+        self.release_link_lock(client_ref, lock);
+        result
+    }
+
+    /// `web`: a Web session's reference, under its link lock, and the link
+    /// it continues, if any.
     async fn create_with(
         &self,
         by: Principal,
         req: &CreateSession,
         parent: Option<(&SessionState, u32)>,
+        web: Option<(&str, Option<&RefLink>)>,
         now: DateTime<Utc>,
     ) -> Result<SessionView, SessionError> {
         let i = &self.inner;
+        let link = web.and_then(|(_, l)| l);
         let snap = i.ports.ctx.snapshot();
         let id = SessionId::new();
         let parent_usage = parent.map(|(p, _)| (self.usage_of(p), self.grant_usage_of(p)));
@@ -1192,11 +1409,22 @@ impl SessionService {
             rules_digest: snap.rules.digest().to_owned(),
             inherited_taint: parent
                 .map(|(p, _)| p.taint.sources().to_vec())
+                .or_else(|| link.map(|l| l.taint.sources().to_vec()))
                 .unwrap_or_default(),
+            inherited_dropped: link.map_or(0, |l| l.taint.dropped()),
+            predecessor: link.and_then(|l| l.predecessor),
             envelope: issued.envelope.clone(),
             audit_seq: 0,
         }));
-        let event = created_event(by, req, parent.map(|(p, _)| p), &issued, &snap);
+        let event = created_event(by, req, parent.map(|(p, _)| p), link, &issued, &snap);
+        // A Web session is named as its reference's holder before its first
+        // record: lost later with its log and its checkpoint, it still
+        // never frees the reference clean (#208).
+        if let Some((r, old)) = web {
+            let mut marker = old.cloned().unwrap_or_else(|| RefLink::first(r, id));
+            marker.successor = Some(id);
+            i.dirs.write_link(&marker)?;
+        }
         match self.write_opened(id, event, opened.clone(), now).await {
             Ok((audit_seq, seq)) => {
                 let state = SessionState::first(&line(seq, now, opened.with_audit_seq(audit_seq)))
@@ -1204,6 +1432,15 @@ impl SessionService {
                 Ok(self.register(state))
             }
             Err(e) => {
+                // It never existed: the link goes back as it was. If that
+                // fails, the marker makes the next session under the
+                // reference start with an `unknown` source (too strict,
+                // never too lax).
+                if let Some((r, old)) = web
+                    && let Err(e) = i.dirs.restore_link(r, old)
+                {
+                    tracing::warn!(error = %e, session = %id, "the link of a failed creation could not be restored");
+                }
                 // The child never existed: give its share back now, or the
                 // start reconciliation does.
                 for a in held {
@@ -1367,6 +1604,8 @@ impl SessionService {
             parent: state.parent,
             children: self.children(state.id),
             client_ref: state.client_ref.clone(),
+            predecessor: state.predecessor,
+            successor: None,
             mode: env.mode,
             created_at: state.created_at,
             expires_at: env.expires_at,
@@ -1429,7 +1668,19 @@ impl SessionService {
         match self.inner.dirs.load_closed(id) {
             Ok(state) => {
                 Self::may_see(by, state.created_by)?;
-                Ok(self.view(&state, calls))
+                let mut view = self.view(&state, calls);
+                if let (SessionView::Full(v), Some(r)) = (&mut view, web_ref(&state)) {
+                    // Informational: a link that cannot be read shows none.
+                    v.successor = self
+                        .inner
+                        .dirs
+                        .read_link(r)
+                        .ok()
+                        .flatten()
+                        .filter(|l| l.predecessor == Some(id))
+                        .and_then(|l| l.successor);
+                }
+                Ok(view)
             }
             Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
             Err(e) => Err(e.into()),
@@ -1464,7 +1715,7 @@ impl SessionService {
         message: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<CloseAck, SessionError> {
-        let message = message.map(|m| clean(&m));
+        let message = message.map(|m| self.scrub(&m));
         if message.as_ref().is_some_and(|m| m.chars().count() > 200) {
             return Err(SessionError::BadRequest("message".into()));
         }
@@ -1668,11 +1919,21 @@ impl SessionService {
         {
             return Ok(None);
         }
+        // A Web session, closed for whatever reason: its link (with all of
+        // its taint) is written before `closed`, so its reference is never
+        // free without it; finishing a close merges taint added since
+        // (T03 §4.8). A `client_ref` names one conversation.
+        self.link_closing(state, now).await?;
         let mut audit_seq = None;
         if state.closed.is_none() {
             let mut event = AuditEvent::new("session.closed", by, "session closed");
             event.session = Some(id);
-            event.data = serde_json::json!({"reason": reason, "by": by, "cascade": cascade});
+            event.data = serde_json::json!({
+                "reason": reason,
+                "by": by,
+                "cascade": cascade,
+                "client_ref": web_ref(state),
+            });
             let rec = SessionRec::Closed(ClosedRec {
                 reason,
                 by,
@@ -1744,7 +2005,7 @@ impl SessionService {
             .into_iter()
             .map(|s| TaintSource {
                 kind: s.kind,
-                reference: clean(&s.reference),
+                reference: self.scrub(&s.reference),
                 call: s.call,
                 at: now,
             })
@@ -1759,6 +2020,9 @@ impl SessionService {
         }
         let mut parent = None;
         let mut open_result = None;
+        // The reference of a closed Web session: its late taint goes on to
+        // the conversation's link and next session (T03 §4.8).
+        let mut closed_ref = None;
         if let Some((slot, index)) = self.slot(id) {
             Self::may_see(by, index.created_by)?;
             parent = index.parent;
@@ -1767,8 +2031,11 @@ impl SessionService {
                 Ok(()) => {
                     if let Some(live) = guard.as_mut() {
                         let seq = self
-                            .add_taint(&mut live.state, by, &sources, None, now)
+                            .add_taint(&mut live.state, by, &sources, None, None, now)
                             .await?;
+                        if live.state.closed.is_some() {
+                            closed_ref = web_ref(&live.state).map(str::to_owned);
+                        }
                         open_result = Some((live.state.taint.clone(), seq));
                     }
                 }
@@ -1780,11 +2047,43 @@ impl SessionService {
         let (taint, audit_seq) = if let Some(done) = open_result {
             done
         } else {
-            let (taint, seq, closed_parent) = self.taint_closed(by, id, &sources, now).await?;
-            parent = closed_parent;
-            (taint, seq)
+            let closed = self.taint_closed(by, id, &sources, now).await?;
+            parent = closed.state.parent;
+            closed_ref = web_ref(&closed.state).map(str::to_owned);
+            (closed.state.taint, closed.audit_seq)
         };
         let mut propagated_to = Vec::new();
+        if let Some(r) = closed_ref
+            && let Some(successor) = self.pass_on(&r, id, &sources, now).await?
+        {
+            propagated_to.push(successor);
+        }
+        self.propagate_up(id, parent, &sources, now, &mut propagated_to)
+            .await?;
+        Ok(TaintAck {
+            session: id,
+            tainted: taint.is_tainted(),
+            sources: taint.sources().len(),
+            dropped: taint.dropped(),
+            propagated_to,
+            audit_seq,
+        })
+    }
+
+    /// Append `sources` to every open ancestor of `id` (`via_child`); a
+    /// closed ancestor is skipped and the ones above it still get them.
+    async fn propagate_up(
+        &self,
+        id: SessionId,
+        parent: Option<SessionId>,
+        sources: &[TaintSource],
+        now: DateTime<Utc>,
+        propagated_to: &mut Vec<SessionId>,
+    ) -> Result<(), SessionError> {
+        // A closed Web root above: its conversation goes on in a successor,
+        // which must get this taint too (review blocker 1, #208).
+        let mut closed_root: Option<(String, SessionId)> = None;
+        let web = |index: &IndexEntry| index.client_ref.clone().filter(|_| index.parent.is_none());
         let mut at = parent;
         while let Some(ancestor) = at {
             if let Some((slot, index)) = self.slot(ancestor) {
@@ -1792,15 +2091,28 @@ impl SessionService {
                 let mut guard = slot.lock().await;
                 match self.ready(ancestor, &mut guard).await {
                     Ok(()) => {}
-                    Err(SessionError::NotFound(_)) => continue,
+                    // Closed (and moved) while this request waited.
+                    Err(SessionError::NotFound(_)) => {
+                        closed_root = closed_root.or(web(&index).map(|r| (r, ancestor)));
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 }
-                if let Some(live) = guard.as_mut()
-                    && live.state.closed.is_none()
-                {
-                    self.add_taint(&mut live.state, Principal::Kernel, &sources, Some(id), now)
+                match guard.as_mut() {
+                    Some(live) if live.state.closed.is_none() => {
+                        self.add_taint(
+                            &mut live.state,
+                            Principal::Kernel,
+                            sources,
+                            Some(id),
+                            None,
+                            now,
+                        )
                         .await?;
-                    propagated_to.push(ancestor);
+                        propagated_to.push(ancestor);
+                    }
+                    Some(_) => closed_root = closed_root.or(web(&index).map(|r| (r, ancestor))),
+                    None => {}
                 }
             } else {
                 // A closed ancestor is skipped; its own parent may be open.
@@ -1808,7 +2120,12 @@ impl SessionService {
                 // recorded again, which only repeats sources); a corrupt or
                 // deleted ancestor ends the chain, its parent is unknown.
                 at = match self.inner.dirs.load_closed(ancestor) {
-                    Ok(state) => state.parent,
+                    Ok(state) => {
+                        if let Some(r) = web_ref(&state) {
+                            closed_root = closed_root.or(Some((r.to_owned(), ancestor)));
+                        }
+                        state.parent
+                    }
                     Err(SessionStoreError::Corrupt { .. } | SessionStoreError::NotFound(_)) => {
                         tracing::warn!(
                             session = %id,
@@ -1821,14 +2138,12 @@ impl SessionService {
                 };
             }
         }
-        Ok(TaintAck {
-            session: id,
-            tainted: taint.is_tainted(),
-            sources: taint.sources().len(),
-            dropped: taint.dropped(),
-            propagated_to,
-            audit_seq,
-        })
+        if let Some((r, root)) = closed_root
+            && let Some(successor) = self.pass_on(&r, root, sources, now).await?
+        {
+            propagated_to.push(successor);
+        }
+        Ok(())
     }
 
     async fn add_taint(
@@ -1837,6 +2152,7 @@ impl SessionService {
         by: Principal,
         sources: &[TaintSource],
         via_child: Option<SessionId>,
+        via_predecessor: Option<SessionId>,
         now: DateTime<Utc>,
     ) -> Result<u64, SessionError> {
         let mut after = state.taint.clone();
@@ -1853,16 +2169,170 @@ impl SessionService {
                 .map(|s| serde_json::json!({"kind": s.kind, "reference": s.reference, "call": s.call}))
                 .collect::<Vec<_>>(),
             "via_child": via_child,
+            "via_predecessor": via_predecessor,
             "total_sources": after.sources().len(),
             "dropped": after.dropped(),
         });
         let rec = SessionRec::Tainted(TaintedRec {
             sources: sources.to_vec(),
             via_child,
+            via_predecessor,
             dropped_total: after.dropped(),
             audit_seq: 0,
         });
         self.append(state, event, rec, Durability::Sync, now).await
+    }
+
+    /// The lock for changes to the link of `client_ref`.
+    fn link_lock(&self, client_ref: &str) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.open()
+                .link_locks
+                .entry(client_ref.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// Forget a link's lock once nobody else holds it.
+    fn release_link_lock(&self, client_ref: &str, lock: Arc<Mutex<()>>) {
+        drop(lock);
+        let mut open = self.open();
+        if open
+            .link_locks
+            .get(client_ref)
+            .is_some_and(|l| Arc::strong_count(l) == 1)
+        {
+            open.link_locks.remove(client_ref);
+        }
+    }
+
+    /// Write the link of a closing Web session (T03 §4.8): its taint
+    /// merged with what the link already holds (a successor inherited it,
+    /// and late taint may have been added since), so the link never loses
+    /// a source.
+    async fn link_closing(
+        &self,
+        state: &SessionState,
+        now: DateTime<Utc>,
+    ) -> Result<(), SessionError> {
+        let Some(r) = web_ref(state) else {
+            return Ok(());
+        };
+        let lock = self.link_lock(r);
+        let result = async {
+            let _held = lock.lock().await;
+            let dirs = &self.inner.dirs;
+            let old = dirs.read_link(r)?;
+            let mut taint = state.taint.clone();
+            if let Some(old) = &old {
+                merge_taint(&mut taint, &old.taint).map_err(|reason| {
+                    SessionStoreError::Corrupt {
+                        id: old.predecessor.unwrap_or(state.id),
+                        reason,
+                    }
+                })?;
+            }
+            let successor = old
+                .filter(|o| o.predecessor == Some(state.id))
+                .and_then(|o| o.successor);
+            dirs.write_link(&RefLink {
+                v: 1,
+                client_ref: r.to_owned(),
+                predecessor: Some(state.id),
+                closed_at: Some(state.closed.as_ref().map_or(now, |c| c.at)),
+                taint,
+                successor,
+            })?;
+            Ok(())
+        }
+        .await;
+        self.release_link_lock(r, lock);
+        result
+    }
+
+    /// The link of an open Web session whose log failed a check or is
+    /// gone: an `unknown` source naming it, merged into whatever the link
+    /// held; the next session continues from it.
+    async fn link_unreadable(&self, client_ref: &str, id: SessionId) -> Result<(), SessionError> {
+        let lock = self.link_lock(client_ref);
+        let result = {
+            let _held = lock.lock().await;
+            self.inner
+                .dirs
+                .link_unknown(client_ref, id, true, Utc::now())
+        };
+        self.release_link_lock(client_ref, lock);
+        result.map_err(SessionError::from)
+    }
+
+    /// Late taint of a closed Web session `from`: added to its
+    /// reference's link (under the link's lock, so a successor being
+    /// created reads it or is registered before), then to the session that
+    /// holds the reference now, if any (`via_predecessor`). Returns that
+    /// session. The link is there from the reference's first creation on
+    /// (the holder marker) and every close writes it, so it is missing only
+    /// when an operator deleted it, which restarts the conversation clean
+    /// (T03 §4.8): then nothing is passed on and no link is made.
+    async fn pass_on(
+        &self,
+        client_ref: &str,
+        from: SessionId,
+        sources: &[TaintSource],
+        now: DateTime<Utc>,
+    ) -> Result<Option<SessionId>, SessionError> {
+        let lock = self.link_lock(client_ref);
+        let linked = async {
+            let _held = lock.lock().await;
+            let dirs = &self.inner.dirs;
+            let Some(mut link) = dirs.read_link(client_ref)? else {
+                return Ok(false);
+            };
+            let mut added = TaintState::default();
+            for s in sources {
+                added
+                    .record(s.clone())
+                    .map_err(|e| SessionError::BadRequest(e.to_string()))?;
+            }
+            merge_taint(&mut link.taint, &added).map_err(SessionError::BadRequest)?;
+            dirs.write_link(&link)?;
+            Ok::<bool, SessionError>(true)
+        }
+        .await;
+        self.release_link_lock(client_ref, lock);
+        // No link: deleted by an operator, the conversation restarted.
+        if !linked? {
+            return Ok(None);
+        }
+        let holder = match self.open().refs.get(client_ref) {
+            Some(RefSlot::Open(s)) if *s != from => Some(*s),
+            _ => None,
+        };
+        let Some((holder, (slot, _))) = holder.and_then(|h| self.slot(h).map(|s| (h, s))) else {
+            return Ok(None);
+        };
+        let mut guard = slot.lock().await;
+        match self.ready(holder, &mut guard).await {
+            Ok(()) => {}
+            Err(SessionError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let Some(live) = guard.as_mut() else {
+            return Ok(None);
+        };
+        if live.state.closed.is_some() {
+            // It closed too: its own link took the merged taint.
+            return Ok(None);
+        }
+        self.add_taint(
+            &mut live.state,
+            Principal::Kernel,
+            sources,
+            None,
+            Some(from),
+            now,
+        )
+        .await?;
+        Ok(Some(holder))
     }
 
     /// The lock for late appends to a closed session's log.
@@ -1885,15 +2355,15 @@ impl SessionService {
 
     /// A closed session's log in `closed/` takes the late record (T03 §4.8),
     /// under the session's closed-log lock from load to release, so two
-    /// late appends never write from the same head. Returns the taint, the
-    /// audit seq and the session's parent.
+    /// late appends never write from the same head. Returns the state after
+    /// it and the audit seq.
     async fn taint_closed(
         &self,
         by: Principal,
         id: SessionId,
         sources: &[TaintSource],
         now: DateTime<Utc>,
-    ) -> Result<(TaintState, u64, Option<SessionId>), SessionError> {
+    ) -> Result<LateTaint, SessionError> {
         let lock = self.closed_lock(id);
         let result = async {
             let _held = lock.lock().await;
@@ -1907,9 +2377,14 @@ impl SessionService {
             i.writer
                 .add_log(log_id(id), i.dirs.reopen_closed(id)?)
                 .await?;
-            let added = self.add_taint(&mut state, by, sources, None, now).await;
+            let added = self
+                .add_taint(&mut state, by, sources, None, None, now)
+                .await;
             i.writer.remove_log(log_id(id)).await?;
-            Ok((state.taint, added?, state.parent))
+            Ok(LateTaint {
+                audit_seq: added?,
+                state,
+            })
         }
         .await;
         self.release_closed_lock(id, lock);
@@ -1968,6 +2443,19 @@ impl SessionService {
             .await
     }
 
+    /// Whether a decision is written synced before it is answered: every
+    /// refusal or question, a call a person approved, an external side
+    /// effect, and a harness change.
+    fn synced(req: &CallRequest, verdict: &Verdict, approved: bool) -> bool {
+        verdict.effect != Effect::Allow
+            || approved
+            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
+            || req
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::HarnessChange { .. }))
+    }
+
     async fn authorize_inner(
         &self,
         by: Principal,
@@ -1976,6 +2464,11 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         check_call(by, &req)?;
+        // The call record keeps the actions whole (T03 §4.13).
+        self.refuse_secrets(
+            "the call's tool or actions",
+            &serde_json::to_string(&(&req.tool, &req.actions)).unwrap_or_default(),
+        )?;
         let Some((slot, index)) = self.slot(id) else {
             return self.deny_closed(id, &req, now).await;
         };
@@ -2033,21 +2526,16 @@ impl SessionService {
                 .any(|r| r.code == ReasonCode::Approved.as_str());
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
-        let approval =
-            self.approval_for(id, &req, &verdict, facts.as_ref(), state.taint.is_tainted())?;
+        let (verdict, approval) = self
+            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
             Self::authorized_exec(&req, &verdict, &state.envelope, &ectx)
         } else {
             None
         };
-        let sync = verdict.effect != Effect::Allow
-            || approved
-            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
-            || req
-                .actions
-                .iter()
-                .any(|a| matches!(a, Action::HarnessChange { .. }));
+        let sync = Self::synced(&req, &verdict, approved);
         let mut decision = Decision {
             call: req.call,
             effect: verdict.effect,
@@ -2057,7 +2545,7 @@ impl SessionService {
             constraints: verdict.constraints.clone(),
             audit_seq: 0,
         };
-        let mut event = Self::call_event(id, &req, &decision, &digest, state.envelope.generation);
+        let mut event = self.call_event(id, &req, &decision, &digest, state.envelope.generation);
         if let Some(a) = used {
             event.data["approval"] = serde_json::json!(a);
         }
@@ -2069,7 +2557,7 @@ impl SessionService {
         };
         decision.audit_seq = self.append(state, event, rec, durability, now).await?;
         if let Some(a) = used
-            && let Err(e) = i.ports.approvals.consume(a)
+            && let Err(e) = i.ports.approvals.consume(a).await
         {
             // The decision is on disk; T03-16 consumes it again at start.
             tracing::warn!(approval = %a, error = %e, "could not mark an approval used");
@@ -2077,16 +2565,42 @@ impl SessionService {
         Ok(decision)
     }
 
+    /// The verdict with the approval it names: an `Ask` the broker took, or
+    /// a `Deny` with the broker's reason when it would not ask (F04 §3.4).
+    async fn ask(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        verdict: Verdict,
+        facts: Option<&ApprovalFacts>,
+        tainted: bool,
+    ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
+        Ok(
+            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+                Some(Requested::Asked(a)) => (verdict, Some(a)),
+                Some(Requested::Refused { code, message }) => {
+                    let mut denied = verdict;
+                    denied.effect = Effect::Deny;
+                    denied.constraints = None;
+                    denied.approval = None;
+                    denied.reasons.push(code.reason(message));
+                    (denied, None)
+                }
+                None => (verdict, None),
+            },
+        )
+    }
+
     /// The approval an `Ask` points at: the pending one while the call is
     /// unchanged, otherwise a new request.
-    fn approval_for(
+    async fn approval_for(
         &self,
         id: SessionId,
         req: &CallRequest,
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
-    ) -> Result<Option<ApprovalId>, SessionError> {
+    ) -> Result<Option<Requested>, SessionError> {
         let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
             return Ok(None);
         };
@@ -2094,7 +2608,7 @@ impl SessionService {
             && f.digest == *want
             && f.status == ApprovalStatus::Pending
         {
-            return Ok(Some(f.id));
+            return Ok(Some(Requested::Asked(f.id)));
         }
         self.inner
             .ports
@@ -2102,25 +2616,28 @@ impl SessionService {
             .request(ApprovalRequest {
                 session: id,
                 call: req.call,
-                summary: req.summary.clone(),
+                summary: self.scrub(&req.summary),
                 subject: subject.clone(),
                 digest: want.clone(),
                 risk: verdict.risk,
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
             })
+            .await
             .map(Some)
             .map_err(SessionError::Approval)
     }
 
     fn call_event(
+        &self,
         id: SessionId,
         req: &CallRequest,
         decision: &Decision,
         digest: &str,
         generation: GenerationId,
     ) -> AuditEvent {
-        let mut event = AuditEvent::new("call.authorized", Principal::Harness, req.summary.clone());
+        let summary = self.scrub(&req.summary);
+        let mut event = AuditEvent::new("call.authorized", Principal::Harness, summary);
         event.session = Some(id);
         event.call = Some(req.call);
         event.generation = Some(generation);
@@ -2233,7 +2750,11 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         let reasons = vec![ReasonCode::EnvelopeExpired.reason("the session is closed")];
-        let mut event = AuditEvent::new("call.authorized", Principal::Harness, req.summary.clone());
+        let mut event = AuditEvent::new(
+            "call.authorized",
+            Principal::Harness,
+            self.scrub(&req.summary),
+        );
         event.session = Some(id);
         event.call = Some(req.call);
         event.data = serde_json::json!({
@@ -2286,19 +2807,22 @@ impl SessionService {
             return Err(SessionError::Forbidden);
         }
         check_outcome(&report)?;
+        if let Some(exec) = &report.exec {
+            self.refuse_secrets("the outcome's exec", exec)?;
+        }
         let keys_before: usize = report.evidence.iter().map(|e| e.attributes.len()).sum();
         let report = OutcomeReport {
-            error: report.error.map(|e| clean(&e)),
+            error: report.error.map(|e| self.scrub(&e)),
             evidence: report
                 .evidence
                 .into_iter()
                 .map(|e| Evidence {
-                    kind: clean(&e.kind),
-                    summary: clean(&e.summary),
+                    kind: self.scrub(&e.kind),
+                    summary: self.scrub(&e.summary),
                     attributes: e
                         .attributes
                         .into_iter()
-                        .map(|(k, v)| (clean(&k), clean(&v)))
+                        .map(|(k, v)| (self.scrub(&k), self.scrub(&v)))
                         .collect(),
                 })
                 .collect(),
@@ -2692,6 +3216,182 @@ impl SessionService {
             .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
         self.touch(state);
         Ok(true)
+    }
+
+    /// T03 §4.9.4, every 60 seconds from T04: close expired sessions (a
+    /// Web session's taint goes to its reference's link first, for the
+    /// session that continues it, T03 §4.8), close idle subagents, finish
+    /// closes that failed
+    /// after their record, evict idle sessions from memory, delete closed
+    /// sessions past retention, prune the audit log and fold the ledger.
+    ///
+    /// Each step, and each session within a step, runs on its own: a
+    /// failure is logged and reported in `failed`, and the rest still runs
+    /// (retention, say, while the writer is failed and the disk full).
+    ///
+    /// # Errors
+    /// Only when the request cannot run at all (the service stopped).
+    pub async fn maintain(&self, now: DateTime<Utc>) -> Result<MaintainReport, SessionError> {
+        self.detached(move |s| async move { s.maintain_inner(now).await })
+            .await
+    }
+
+    async fn maintain_inner(&self, now: DateTime<Utc>) -> Result<MaintainReport, SessionError> {
+        let mut report = MaintainReport::default();
+        // 1. Expired (a Web session writes its link first, T03 §4.8).
+        let expired: Vec<SessionId> = self
+            .open()
+            .sessions
+            .values()
+            .filter(|e| e.index.expires_at <= now)
+            .map(|e| e.index.id)
+            .collect();
+        for id in expired {
+            match self.close_inner(Principal::Kernel, id, None, now).await {
+                Ok(ack) if ack.audit_seq.is_some() => report.expired.push(id),
+                Ok(_) | Err(SessionError::NotFound(_)) => {}
+                Err(e) => report.fail("expire", Some(id), &e),
+            }
+        }
+        // 1a. Idle subagents.
+        match self.close_idle_inner(now).await {
+            Ok(acks) => report.idle_closed = acks.into_iter().map(|a| a.session).collect(),
+            Err(e) => report.fail("idle_close", None, &e),
+        }
+        // 2 and 5: finish failed closes; evict idle sessions.
+        self.finish_and_evict(now, &mut report).await;
+        // 3. Retention of closed sessions.
+        self.prune_closed(now, &mut report).await;
+        // 4. Audit retention and ledger folding (blocking I/O off the workers).
+        match self.inner.audit.prune(now).await {
+            Ok(pruned) => report.audit_segments_pruned = pruned.len(),
+            Err(e) => report.fail("audit_prune", None, &e),
+        }
+        let usage = self.inner.usage.clone();
+        let (raw, aggregate) = (
+            self.inner.cfg.raw_retain_days,
+            self.inner.cfg.aggregate_retain_days,
+        );
+        match tokio::task::spawn_blocking(move || usage.compact(now, raw, aggregate)).await {
+            Ok(Ok(folded)) => report.ledger_files_folded = folded.len(),
+            Ok(Err(e)) => report.fail("ledger_compact", None, &e),
+            Err(e) => report.fail("ledger_compact", None, &e),
+        }
+        for f in &report.failed {
+            tracing::warn!(step = f.step, session = ?f.session, error = %f.error, "maintenance step failed");
+        }
+        Ok(report)
+    }
+
+    /// Step 2 (a close that failed after its `closed` record, still in
+    /// memory) and step 5 (sessions with no record for
+    /// `idle_evict_seconds`: checkpoint, release the log, empty the slot;
+    /// the next request loads them again). Busy sessions are skipped; a
+    /// session that fails is reported and the others still run.
+    async fn finish_and_evict(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
+        let evict_before = i64::try_from(self.inner.cfg.idle_evict_seconds)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|d| now.checked_sub_signed(d));
+        let entries: Vec<(SessionId, Slot, DateTime<Utc>)> = self
+            .open()
+            .sessions
+            .values()
+            .map(|e| (e.index.id, Arc::clone(&e.slot), e.index.active_at))
+            .collect();
+        for (id, slot, active_at) in entries {
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
+            if guard.is_none() {
+                continue;
+            }
+            // After a writer failure memory may be ahead of the disk: decide
+            // on what the log holds, never on a `closed` that was not written.
+            match self.ready(id, &mut guard).await {
+                Ok(()) => {}
+                Err(SessionError::NotFound(_)) => continue,
+                Err(e) => {
+                    report.fail("finish", Some(id), &e);
+                    continue;
+                }
+            }
+            let Some(live) = guard.as_ref() else {
+                continue;
+            };
+            if live.state.closed.is_some() {
+                drop(guard);
+                match self.close_inner(Principal::Kernel, id, None, now).await {
+                    Ok(_) => report.finished.push(id),
+                    Err(SessionError::NotFound(_)) => {}
+                    Err(e) => report.fail("finish", Some(id), &e),
+                }
+                continue;
+            }
+            if evict_before.is_none_or(|t| active_at > t) {
+                continue;
+            }
+            let head = match self.inner.writer.remove_log(log_id(id)).await {
+                Ok(head) => head,
+                Err(e) => {
+                    report.fail("evict", Some(id), &e);
+                    continue;
+                }
+            };
+            // A checkpoint that cannot be written (or does not match the
+            // head) only makes the next load replay more of the log.
+            let _ = self.inner.dirs.write_checkpoint(&live.state, &head);
+            *guard = None;
+            report.evicted.push(id);
+        }
+    }
+
+    /// Step 3: delete closed sessions older than `retain_closed_days`, then
+    /// the oldest while `closed/` exceeds `retain_closed_max_bytes`. A
+    /// session is skipped (until the next run) while its closed-log lock is
+    /// held, while it is still in memory, or while the writer still holds
+    /// its log (a late append whose release failed): its directory is never
+    /// deleted under an open log.
+    async fn prune_closed(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
+        let cfg = &self.inner.cfg;
+        let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
+        let inventory = match self.inner.dirs.closed_inventory() {
+            Ok(i) => i,
+            Err(e) => return report.fail("retention", None, &e),
+        };
+        let mut total: u64 = inventory.iter().map(|e| e.bytes).sum();
+        let due =
+            |at: DateTime<Utc>, total: u64| at < cutoff || total > cfg.retain_closed_max_bytes;
+        if !inventory.iter().any(|e| due(e.at, total)) {
+            return;
+        }
+        let held = match self.inner.writer.heads().await {
+            Ok(heads) => heads,
+            Err(e) => return report.fail("retention", None, &e),
+        };
+        for entry in inventory {
+            if !due(entry.at, total) {
+                continue;
+            }
+            if held.contains_key(&log_id(entry.id)) || self.slot(entry.id).is_some() {
+                continue;
+            }
+            let lock = self.closed_lock(entry.id);
+            let removed = match lock.try_lock() {
+                Ok(_held) => Some(self.inner.dirs.delete_closed(entry.id)),
+                // A late record is being appended now: next time.
+                Err(_) => None,
+            };
+            self.release_closed_lock(entry.id, lock);
+            match removed {
+                Some(Ok(())) => {
+                    total = total.saturating_sub(entry.bytes);
+                    report.deleted_closed.push(entry.id);
+                }
+                Some(Err(e)) => report.fail("retention", Some(entry.id), &e),
+                None => {}
+            }
+        }
     }
 
     /// The ids of the open sessions, for T04 and `maintain`.

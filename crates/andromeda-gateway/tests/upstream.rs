@@ -13,9 +13,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use andromeda_core::{Principal, SecretName};
+use andromeda_gateway::audit::{AuditEntry, AuditFuture, AuditPipe, GatewayAudit};
+use andromeda_gateway::meter::{
+    Budgets, LedgerFuture, LedgerKey, Metering, ModelUsageRecord, UsageLedger,
+};
 use andromeda_gateway::proxy::{Forward, Gateway, GatewayParts, PeerUid};
 use andromeda_gateway::registry::compile_models;
-use andromeda_gateway::upstream::{Client, Outcome, Resolve, Roots, Tap, TapFactory, Upstream};
+use andromeda_gateway::upstream::{
+    Client, Outcome, Resolve, Roots, StopSwitch, Tap, TapFactory, TappedForward, Upstream,
+};
+use andromeda_gateway::usage::{Metered, Source, UsageTap};
 use andromeda_gateway::{
     FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
     TokenStore,
@@ -30,7 +37,19 @@ const ANTHROPIC_KEY: &str = "sk-ant-ANDROMEDA-CANARY-0123456789abcdef";
 const OPENAI_KEY: &str = "sk-oai-ANDROMEDA-CANARY-0123456789abcdef";
 const GEMINI_KEY: &str = "AIza-ANDROMEDA-CANARY-0123456789abcdef";
 /// Test-only scenarios: an error that echoes the key, and an oversized one.
-const EXTRA_SCENARIOS: [(&str, &str); 2] = [
+const EXTRA_SCENARIOS: [(&str, &str); 4] = [
+    (
+        "late_break.toml",
+        "schema = 1\nname = \"late_break\"\ndescription = \"the stream breaks after its first events\"\n\
+         [[turn]]\n[turn.respond]\ntext = \"one two three four five six seven eight nine ten\"\n\
+         chunk_chars = 4\nchunk_delay_ms = 20\nfault = \"disconnect_after_bytes\"\nfault_bytes = 600\n",
+    ),
+    (
+        "slow_stream.toml",
+        "schema = 1\nname = \"slow_stream\"\ndescription = \"a chunk every 100 ms\"\n\
+         [[turn]]\n[turn.respond]\ntext = \"one two three four five six seven eight nine ten\"\n\
+         chunk_chars = 4\nchunk_delay_ms = 100\n",
+    ),
     (
         "live_error_echo.toml",
         "schema = 1\nname = \"live_error_echo\"\ndescription = \"500 echoing the key\"\n\
@@ -93,6 +112,8 @@ base_url = "https://api.openai.com:{mock_port}/v1"
 network = "{network}"
 secret = "openai_api_key"
 auth = {{ header = "authorization", value = "Bearer {{secret}}" }}
+models = ["gpt-*"]
+probe = {{ kind = "chat", model = "gpt-mock-smoke" }}
 
 [[provider]]
 id = "gemini"
@@ -146,6 +167,14 @@ struct Harness {
     resolver: Arc<Loopback>,
     upstream: Arc<Upstream>,
     models: Arc<andromeda_gateway::registry::CompiledModels>,
+    /// The emergency stop the listener and the forwarder share.
+    stop: StopSwitch,
+    /// The metering layer, when the harness was started metered.
+    metering: Option<Arc<Metering>>,
+    gateway: Arc<Gateway>,
+    /// The registry the models were compiled from.
+    registry_text: String,
+    secrets: Arc<SecretStore>,
     _dir: tempfile::TempDir,
 }
 
@@ -161,6 +190,37 @@ async fn start_with(
     roots: Option<Roots>,
     config: GatewayConfig,
     taps: Option<Arc<TapFactory>>,
+) -> Harness {
+    start_inner(network, roots, config, taps, None).await
+}
+
+/// Routes for the metered gateway: the smoke model, and the other mock
+/// models by an allow entry.
+const METERED_ROUTES: &str = "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }\n\
+[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-upstream_*\", \"claude-mock-slow_*\"]\n";
+
+/// The gateway with `Metering` around `Upstream`, `ledger` and `audit`.
+async fn start_metered(ledger: Arc<dyn UsageLedger>, audit: Arc<dyn GatewayAudit>) -> Harness {
+    start_inner(
+        "local",
+        None,
+        GatewayConfig::default(),
+        None,
+        Some((ledger, audit)),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one harness: mock, keys, registry, forwarder, gateway"
+)]
+async fn start_inner(
+    network: &str,
+    roots: Option<Roots>,
+    config: GatewayConfig,
+    taps: Option<Arc<TapFactory>>,
+    metered: Option<(Arc<dyn UsageLedger>, Arc<dyn GatewayAudit>)>,
 ) -> Harness {
     let dir = tempfile::TempDir::new().unwrap();
     let pki = tls::generate(HOSTS).unwrap();
@@ -209,10 +269,11 @@ async fn start_with(
             )
             .unwrap();
     }
+    let registry_text = registry(mock_port, network, fakes);
     let models = compile_models(
-        &registry(mock_port, network, fakes),
+        &registry_text,
         None,
-        None,
+        metered.is_some().then_some(METERED_ROUTES),
         &SecretIndex::default(),
     )
     .unwrap()
@@ -224,31 +285,57 @@ async fn start_with(
         Arc::clone(&resolver) as Arc<dyn Resolve>,
         Duration::from_secs(config.connect_timeout_seconds),
     );
-    let mut forward = Upstream::new(client, Arc::clone(&secrets), config.clone());
+    let stop = StopSwitch::default();
+    let mut forward = Upstream::new(client, Arc::clone(&secrets), config.clone(), stop.clone());
     if let Some(taps) = taps {
         forward = forward.with_taps(taps);
     }
     let forward = Arc::new(forward);
     let models = Arc::new(models);
+    // One pipe for the listener and `Metering`, as `andromedad` wires it.
+    let pipe = match &metered {
+        Some((_, audit)) => AuditPipe::new(Arc::clone(audit)),
+        None => AuditPipe::new(Arc::new(Audited::default())),
+    };
+    let metering = metered.map(|(ledger, _)| {
+        Arc::new(Metering::new(
+            Arc::clone(&forward) as Arc<dyn TappedForward>,
+            ledger,
+            Arc::clone(&pipe),
+            Budgets::default(),
+            &config,
+        ))
+    });
+    let outer: Arc<dyn Forward> = match &metering {
+        Some(metering) => Arc::clone(metering) as Arc<dyn Forward>,
+        None => Arc::clone(&forward) as Arc<dyn Forward>,
+    };
     let gateway = Gateway::new(GatewayParts {
         config,
         models: Arc::clone(&models),
         tokens: Arc::new(tokens),
-        secrets,
+        secrets: Arc::clone(&secrets),
         peer: Some(Arc::new(FixedPeer)),
-        forward: Arc::clone(&forward) as Arc<dyn Forward>,
+        forward: outer,
         handoff: None,
+        stop: stop.clone(),
+        audit: pipe,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(gateway.serve(listener));
+    tokio::spawn(Arc::clone(&gateway).serve(listener));
     Harness {
+        gateway,
+        registry_text,
         address,
         token,
         mock,
         resolver,
         upstream: forward,
+        stop,
         models,
+        metering,
+        secrets,
         _dir: dir,
     }
 }
@@ -371,8 +458,11 @@ fn anthropic_body(model: &str, stream: bool) -> String {
     )
 }
 
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` (T05 §4.9).
 fn json(text: &str) -> Value {
-    serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"))
+    let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"));
+    ours(&value)
 }
 
 /// What reached the provider: the stored key through the provider's own
@@ -874,12 +964,14 @@ async fn the_forwarder_refuses_a_disabled_provider() {
     let admitted = andromeda_gateway::proxy::Admitted {
         target,
         provider,
+        models: Arc::clone(&harness.models),
         prepared: Prepared {
             provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
             family: andromeda_gateway::registry::Family::Anthropic,
             model: Some("claude-mock-smoke".into()),
             stream: false,
             body: anthropic_body("claude-mock-smoke", false).into_bytes(),
+            limits: andromeda_gateway::proxy::body::OutputLimits::default(),
         },
         token: andromeda_gateway::TokenMatch {
             id: uuid::Uuid::new_v4(),
@@ -928,4 +1020,1030 @@ async fn sent_but_unanswered_and_empty_answers_are_metered_right() {
     assert_eq!((reply.status, reply.body.as_str()), (200, ""));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(take(&seen).outcomes, [Outcome::Complete]);
+}
+
+/// Path, headers, body, and where the usage should be read from.
+type Case<'a> = (String, &'a [(&'a str, &'a str)], String, Source);
+
+/// T05-9: the usage tap reads what the providers report, through the real
+/// forwarder, for all three families, streamed and whole (the mock's
+/// `smoke` scenario reports 5 tokens in and 1 out).
+#[tokio::test]
+async fn usage_is_read_from_every_family_streamed_and_whole() {
+    let metered: Arc<std::sync::Mutex<Vec<Metered>>> = Arc::default();
+    let shared = Arc::clone(&metered);
+    let pricing = andromeda_gateway::registry::Pricing::default();
+    let taps: Arc<TapFactory> = Arc::new(move |request| {
+        let shared = Arc::clone(&shared);
+        Box::new(UsageTap::for_request(
+            request,
+            &pricing,
+            Box::new(move |m| shared.lock().unwrap().push(m)),
+        )) as Box<dyn Tap>
+    });
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let bearer = format!("Bearer {}", harness.token);
+    let anthropic = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let openai = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let gemini_key = [
+        ("x-goog-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let contents = r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"#;
+    let cases: Vec<Case<'_>> = vec![
+        ("/anthropic/v1/messages".into(), &anthropic, anthropic_body("claude-mock-smoke", false), Source::Body),
+        ("/anthropic/v1/messages".into(), &anthropic, anthropic_body("claude-mock-smoke", true), Source::Stream),
+        ("/openai/chat/completions".into(), &openai, r#"{"model":"gpt-mock-smoke","messages":[{"role":"user","content":"ping"}]}"#.into(), Source::Body),
+        (
+            "/openai/chat/completions".into(),
+            &openai,
+            r#"{"model":"gpt-mock-smoke","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"ping"}]}"#.into(),
+            Source::Stream,
+        ),
+        ("/gemini/v1beta/models/gemini-mock-smoke:generateContent".into(), &gemini_key, contents.into(), Source::Body),
+        ("/gemini/v1beta/models/gemini-mock-smoke:streamGenerateContent?alt=sse".into(), &gemini_key, contents.into(), Source::Stream),
+    ];
+    for (path, headers, body, source) in cases {
+        let reply = send(harness.address, &path, headers, &body).await;
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+        // The tap finishes when hyper drops the body, after the reply.
+        let mut m = None;
+        for _ in 0..500 {
+            m = metered.lock().unwrap().pop();
+            if m.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let m = m.unwrap_or_else(|| panic!("{path}: nothing metered"));
+        assert_eq!((m.source, m.outcome), (source, Outcome::Complete), "{path}");
+        assert_eq!(
+            (m.usage.requests, m.usage.tokens_in, m.usage.tokens_out),
+            (1, 5, 1),
+            "{path} {source:?}"
+        );
+    }
+}
+
+/// The audit log of the metered gateway: keeps its entries.
+#[derive(Default)]
+struct Audited(std::sync::Mutex<Vec<AuditEntry>>);
+
+impl GatewayAudit for Audited {
+    fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+        self.0.lock().unwrap().push(entry);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The ledger of the metered gateway: keeps its records.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Vec<ModelUsageRecord>>);
+
+impl UsageLedger for Kept {
+    fn record_model(&self, record: ModelUsageRecord) -> LedgerFuture<'_> {
+        self.0.lock().unwrap().push(record);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn totals(&self, keys: &[LedgerKey]) -> Vec<andromeda_core::Usage> {
+        vec![andromeda_core::Usage::default(); keys.len()]
+    }
+
+    fn query(
+        &self,
+        _: &andromeda_gateway::meter::UsageQuery,
+    ) -> Result<Vec<andromeda_gateway::meter::UsageRow>, andromeda_gateway::meter::LedgerError>
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// T05-10 end to end: the metering layer around the real forwarder records
+/// what the provider reported under the id the client saw, and refuses a
+/// model outside the routes before anything is sent.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one walk through ledger and audit")]
+async fn the_metered_gateway_records_what_the_provider_reported() {
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    for stream in [false, true] {
+        let reply = send(
+            harness.address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-smoke", stream),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let id = reply
+            .head
+            .lines()
+            .find_map(|line| line.strip_prefix("x-andromeda-request-id: "))
+            .unwrap()
+            .to_owned();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let record = ledger.0.lock().unwrap().pop().expect("a record");
+        assert_eq!(record.request_id.to_string(), id);
+        assert_eq!(record.model.as_deref(), Some("claude-mock-smoke"));
+        assert_eq!(
+            (
+                record.usage.requests,
+                record.usage.tokens_in,
+                record.usage.tokens_out
+            ),
+            (1, 5, 1)
+        );
+        assert_eq!(
+            record.source,
+            if stream { Source::Stream } else { Source::Body }
+        );
+    }
+    let before = harness.mock.requests().len();
+    let reply = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-other", false),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    assert_eq!(json(&reply.body)["details"]["reason"], "model_not_routed");
+    assert_eq!(
+        harness.mock.requests().len(),
+        before,
+        "nothing reached the provider"
+    );
+    assert_eq!(ledger.0.lock().unwrap().len(), 0);
+    // The gateway's own answers for the provider's are audited with their
+    // codes; every exchange carries the provider's request id.
+    for (scenario, status) in [("upstream_redirect", 502), ("upstream_auth_echo", 401)] {
+        let reply = send(
+            harness.address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body(&format!("claude-mock-{scenario}"), false),
+        )
+        .await;
+        assert_eq!(reply.status, status, "{scenario}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let entries = audit.0.lock().unwrap();
+    let requests: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.kind == "model.request")
+        .map(|entry| &entry.data)
+        .collect();
+    assert_eq!(requests.len(), 5);
+    let ok: Vec<&&Value> = requests
+        .iter()
+        .filter(|data| data["outcome"] == "ok")
+        .collect();
+    assert_eq!(ok.len(), 2);
+    for data in &ok {
+        assert!(data["upstream_request_id"].is_string(), "{data}");
+        assert!(data["latency_ms"]["first_byte"].is_u64());
+        assert!(data["response_bytes"].as_u64().unwrap() > 0);
+    }
+    let refused = |code: &str| {
+        requests
+            .iter()
+            .find(|data| data["error"] == code)
+            .unwrap_or_else(|| panic!("{code}"))
+    };
+    assert_eq!(refused("forbidden")["reason"], "model_not_routed");
+    assert_eq!(
+        refused("upstream_unavailable")["reason"],
+        "upstream_redirect"
+    );
+    assert_eq!(refused("upstream_unavailable")["status"], 502);
+    assert_eq!(refused("upstream_auth_failed")["status"], 401);
+    let all = format!("{entries:?}");
+    assert!(!all.contains(ANTHROPIC_KEY) && !all.contains(&harness.token));
+}
+
+/// T05 §4.9: the emergency stop ends exchanges in flight. An Anthropic
+/// stream ends with an `event: error` the SDK reports; one still waiting
+/// for its head gets 503 `stopped` in the provider's shape; both are
+/// metered as stopped.
+#[tokio::test]
+async fn the_emergency_stop_ends_exchanges_in_flight() {
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let token = harness.token.clone();
+    let address = harness.address;
+    let streaming = tokio::spawn(async move {
+        let headers = [
+            ("x-api-key", token.as_str()),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        send(
+            address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-slow_stream", true),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    harness.stop.set(true);
+    let reply = streaming.await.unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.contains("event: message_start"),
+        "{}",
+        reply.body
+    );
+    assert!(
+        reply.body.ends_with(
+            "event: error\ndata: {\"error\":{\"message\":\"[andromeda:stopped] Andromeda is in emergency stop\",\"type\":\"api_error\"},\"type\":\"error\"}\n\n"
+        ),
+        "{}",
+        reply.body
+    );
+    assert!(!reply.body.contains("message_stop"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(take(&seen).outcomes, vec![Outcome::Stopped]);
+    // Waiting for the head: the stop answers at once, in Anthropic's shape.
+    harness.stop.set(false);
+    let token = harness.token.clone();
+    let waiting = tokio::spawn(async move {
+        let headers = [
+            ("x-api-key", token.as_str()),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        send(
+            address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-fault_stall", false),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    harness.stop.set(true);
+    let reply = waiting.await.unwrap();
+    assert_eq!(reply.status, 503);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "api_error");
+    assert_eq!(body["andromeda"]["error"], "stopped");
+    assert!(reply.head.contains("x-should-retry: false"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(take(&seen).outcomes, vec![Outcome::Stopped]);
+}
+
+/// T05 §4.9: a provider whose Anthropic stream breaks midway: the client
+/// gets an `event: error` instead of a cut connection.
+#[tokio::test]
+async fn a_broken_anthropic_stream_ends_with_an_error_event() {
+    let harness = start("local", None, GatewayConfig::default()).await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let reply = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-late_break", true),
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.contains("event: error\ndata: {\"error\":{\"message\":\"[andromeda:upstream_unavailable] the provider's stream broke"),
+        "{}",
+        reply.body
+    );
+}
+
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` with the message in the
+/// family's own `error.message` (T05 §4.9).
+fn ours(value: &Value) -> Value {
+    let Some(mut ours) = value.get("andromeda").cloned() else {
+        return value.clone();
+    };
+    if let Some(message) = value["error"]["message"].as_str() {
+        let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+        ours["message"] = Value::String(message.to_owned());
+    }
+    ours
+}
+
+/// #207 review: a request that reaches the forwarder after the stop was
+/// set (it was queued at G13) is answered 503 and finishes `NotSent`, so it
+/// is never charged; nothing reaches the provider.
+#[tokio::test]
+async fn a_request_stopped_before_it_is_sent_is_not_charged() {
+    use andromeda_gateway::proxy::body::Prepared;
+    use andromeda_gateway::proxy::route::parse_target;
+
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let target =
+        parse_target("POST", "/anthropic/v1/messages", harness.models.providers()).unwrap();
+    let provider = harness
+        .models
+        .providers()
+        .get(&andromeda_core::ProviderId::new("anthropic").unwrap())
+        .unwrap()
+        .clone();
+    let quota = Arc::new(tokio::sync::Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .unwrap();
+    let admitted = andromeda_gateway::proxy::Admitted {
+        target,
+        provider,
+        models: Arc::clone(&harness.models),
+        prepared: Prepared {
+            provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
+            family: andromeda_gateway::registry::Family::Anthropic,
+            model: Some("claude-mock-smoke".into()),
+            stream: false,
+            body: anthropic_body("claude-mock-smoke", false).into_bytes(),
+            limits: andromeda_gateway::proxy::body::OutputLimits::default(),
+        },
+        token: andromeda_gateway::TokenMatch {
+            id: uuid::Uuid::new_v4(),
+            label: TokenLabel::Lisa,
+            uid: None,
+            budget: None,
+        },
+        headers: http::HeaderMap::new(),
+        remote: "127.0.0.1:1".parse().unwrap(),
+        quota,
+    };
+    harness.stop.set(true);
+    let response = harness.upstream.forward(admitted).await;
+    assert_eq!(response.status(), 503);
+    assert_eq!(take(&seen).outcomes, vec![Outcome::NotSent]);
+    assert!(harness.mock.requests().is_empty(), "nothing was sent");
+}
+
+/// T05-12 (T05 §4.11.3): probes through the metered gateway against the
+/// mock: a model list (listed or not, Gemini's `models/` names), a chat
+/// probe charged as an unattributed request, the 5 s cache, `last_probe`,
+/// a key that is wrong or missing, a silent provider, and the endpoint's
+/// refusals.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one walk through every probe outcome against one mock"
+)]
+async fn probes_report_what_the_provider_said() {
+    use andromeda_core::ProviderId;
+    use andromeda_gateway::meter::Attribution;
+    use andromeda_gateway::probe::Prober;
+    use andromeda_gateway::secrets::ProbeErrorKind;
+
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+    let id = |name: &str| ProviderId::new(name).unwrap();
+    let now = Utc::now();
+
+    let listed = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-mock-smoke"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(listed.ok && listed.route_ok(), "{listed:?}");
+    assert_eq!(
+        (listed.http_status, listed.model_listed),
+        (Some(200), Some(true))
+    );
+    let sample = listed.models_sample.clone().unwrap();
+    assert!(sample.contains(&"claude-mock-smoke".to_owned()));
+    assert!(sample.len() <= 50);
+    let key = SecretName::new("anthropic_api_key").unwrap();
+    let last = harness.secrets.meta(&key).unwrap().last_probe.unwrap();
+    assert!(last.ok && last.http_status == Some(200));
+
+    let unlisted = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-nope"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(unlisted.ok && !unlisted.route_ok());
+    assert_eq!(unlisted.model_listed, Some(false));
+
+    let gemini = prober
+        .probe(
+            &harness.models,
+            &id("gemini"),
+            Some("gemini-mock-smoke"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gemini.model_listed, Some(true), "{gemini:?}");
+
+    // A chat probe: one output token, charged as an unattributed request.
+    let chat = prober
+        .probe(
+            &harness.models,
+            &id("openai"),
+            None,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(chat.ok && chat.model_listed.is_none(), "{chat:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let records = ledger.0.lock().unwrap().clone();
+    assert_eq!(
+        records.len(),
+        1,
+        "the chat probe only; a list costs nothing"
+    );
+    assert_eq!(
+        records[0].attribution,
+        Attribution::Unattributed {
+            label: TokenLabel::Probe
+        }
+    );
+    assert_eq!(records[0].usage.requests, 1);
+
+    // The cache: the same probe within 5 s does not ask again.
+    let asked = harness.mock.requests().len();
+    let again = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-mock-smoke"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, listed);
+    assert_eq!(harness.mock.requests().len(), asked);
+
+    // Each exchange is audited as the probe's.
+    let audited = audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.data["token_label"] == "probe")
+        .count();
+    // One Anthropic list (for both of its models), Gemini's list, the chat.
+    assert_eq!(audited, 3);
+
+    // A wrong key: the provider refuses it, and `last_probe` says so.
+    harness
+        .secrets
+        .put(
+            key.clone(),
+            SecretValue::new(b"sk-ant-wrong-0123456789".to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let refused = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            None,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(!refused.ok);
+    assert_eq!(refused.http_status, Some(401));
+    assert_eq!(refused.error.unwrap().kind, ProbeErrorKind::AuthFailed);
+    let last = harness.secrets.meta(&key).unwrap().last_probe.unwrap();
+    assert!(!last.ok);
+
+    // No key: nothing is sent.
+    harness.secrets.delete(&key, Principal::Operator).unwrap();
+    let asked = harness.mock.requests().len();
+    let missing = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-x"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.error.unwrap().kind, ProbeErrorKind::SecretMissing);
+    assert_eq!(harness.mock.requests().len(), asked);
+
+    // A provider that never answers: the probe's own time limit.
+    let quick = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets))
+        .with_timeout(Duration::from_millis(300));
+    let silent = quick
+        .probe(
+            &harness.models,
+            &id("stall"),
+            None,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(silent.error.unwrap().kind, ProbeErrorKind::Timeout);
+
+    // The endpoint: a bad body, an unknown provider, and the sample only
+    // for the operator and the host.
+    let bad = prober
+        .handle(
+            &harness.models,
+            br#"{"provider":"gemini","x":1}"#,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((bad.status, bad.code), (400, "bad_request"));
+    let unknown = prober
+        .handle(
+            &harness.models,
+            br#"{"provider":"nobody"}"#,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!((unknown.status, unknown.code), (422, "provider_unknown"));
+    for (caller, sample) in [(Principal::Harness, false), (Principal::Operator, true)] {
+        let reply = prober
+            .handle(
+                &harness.models,
+                br#"{"provider":"gemini","model":"gemini-mock-smoke"}"#,
+                caller,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.models_sample.is_some(), sample, "{caller:?}");
+    }
+}
+
+/// #210 review: a probe is audited under its caller; the harness's probes
+/// pass route admission (G11) like its requests, the operator's do not;
+/// a replaced key is probed again at once; a `models` probe lists once for
+/// every model; a disabled provider and a key replaced mid-probe write
+/// nothing.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one walk through the review's cases")]
+async fn probes_are_the_callers_and_the_cache_follows_the_key() {
+    use andromeda_core::ProviderId;
+    use andromeda_gateway::probe::Prober;
+    use andromeda_gateway::secrets::ProbeErrorKind;
+
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+    let id = |name: &str| ProviderId::new(name).unwrap();
+    let now = Utc::now();
+
+    // The audit names the caller.
+    for caller in [Principal::Operator, Principal::Host] {
+        let reply = prober
+            .handle(
+                &harness.models,
+                br#"{"provider":"anthropic","model":"claude-mock-smoke"}"#,
+                caller,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(reply.body.ok, "{caller:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let principals: Vec<Principal> = audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.data["token_label"] == "probe")
+        .map(|entry| entry.principal)
+        .collect();
+    assert_eq!(principals, [Principal::Operator], "the second was cached");
+
+    // G11: the openai chat probe's model is in no route. The operator's
+    // probe asks anyway; the harness's is refused before anything is sent,
+    // and leaves the key's `last_probe` alone (#210 re-review): the key was
+    // not tested, so it must not show as failed.
+    let openai_key = andromeda_core::SecretName::new("openai_api_key").unwrap();
+    let last_before = harness.secrets.meta(&openai_key).unwrap().last_probe;
+    let asked = harness.mock.requests().len();
+    let refused = prober
+        .probe(
+            &harness.models,
+            &id("openai"),
+            None,
+            Principal::Harness,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(
+        harness.mock.requests().len(),
+        asked,
+        "nothing reached the provider"
+    );
+    assert_eq!(
+        harness.secrets.meta(&openai_key).unwrap().last_probe,
+        last_before,
+        "a probe the gateway refused itself is not the key's last probe"
+    );
+    // G11 is skipped for the people and the kernel only: a tool or a viewer
+    // is admitted as a route too (an allowlist, #210 re-review).
+    for caller in [Principal::Tool, Principal::Viewer] {
+        let refused = prober
+            .probe(&harness.models, &id("openai"), None, caller, now)
+            .await
+            .unwrap();
+        assert!(!refused.ok, "{caller:?}: {refused:?}");
+        assert_eq!(harness.mock.requests().len(), asked, "{caller:?}");
+    }
+    let operator = prober
+        .probe(
+            &harness.models,
+            &id("openai"),
+            None,
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(operator.ok, "{operator:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let harness_entry = audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.principal == Principal::Harness && entry.data["token_label"] == "probe")
+        .map(|entry| entry.data.clone())
+        .expect("the harness's refused probe is audited as the harness's");
+    assert_eq!(harness_entry["reason"], "model_not_routed");
+
+    // One list for every model of a `models` probe within 5 s.
+    let lists = || {
+        harness
+            .mock
+            .requests()
+            .iter()
+            .filter(|request| request.host == "generativelanguage.googleapis.com")
+            .count()
+    };
+    let before = lists();
+    let known = prober
+        .probe(
+            &harness.models,
+            &id("gemini"),
+            Some("gemini-mock-smoke"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    let other = prober
+        .probe(
+            &harness.models,
+            &id("gemini"),
+            Some("gemini-nope"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(lists(), before + 1, "one list for both models");
+    assert_eq!(
+        (known.model_listed, other.model_listed),
+        (Some(true), Some(false))
+    );
+    assert_eq!(other.model.as_deref(), Some("gemini-nope"));
+
+    // A replaced key is probed again at once, the same model too.
+    let key = SecretName::new("anthropic_api_key").unwrap();
+    let anthropic = || {
+        harness
+            .mock
+            .requests()
+            .iter()
+            .filter(|request| request.host == "api.anthropic.com")
+            .count()
+    };
+    let before = anthropic();
+    harness
+        .secrets
+        .put(
+            key.clone(),
+            SecretValue::new(b"sk-ant-wrong-0123456789".to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let replaced = prober
+        .probe(
+            &harness.models,
+            &id("anthropic"),
+            Some("claude-mock-smoke"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        anthropic(),
+        before + 1,
+        "not the cached answer of the old key"
+    );
+    assert!(!replaced.ok);
+    assert_eq!(replaced.error.unwrap().kind, ProbeErrorKind::AuthFailed);
+
+    // A disabled provider: nothing is sent, nothing is written.
+    let disabled = andromeda_gateway::registry::compile_models(
+        "schema = 1\n[[provider]]\nid = \"anthropic\"\ndisplay_name = \"Anthropic\"\nfamily = \"anthropic\"\n\
+         base_url = \"https://api.anthropic.com\"\nsecret = \"anthropic_api_key\"\n\
+         auth = { header = \"x-api-key\", value = \"{secret}\" }\nenabled = false\n",
+        None,
+        None,
+        &SecretIndex::default(),
+    )
+    .unwrap()
+    .0;
+    let asked = harness.mock.requests().len();
+    let before = harness.secrets.meta(&key).unwrap().last_probe;
+    let off = prober
+        .probe(
+            &Arc::new(disabled),
+            &id("anthropic"),
+            None,
+            Principal::Operator,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off.error.unwrap().kind, ProbeErrorKind::Disabled);
+    assert_eq!(harness.mock.requests().len(), asked);
+    assert_eq!(harness.secrets.meta(&key).unwrap().last_probe, before);
+
+    // A key replaced while the probe runs: its result is not written. The
+    // OpenAI probe is a chat; `fault_stall` answers after 300 ms.
+    let openai_key = SecretName::new("openai_api_key").unwrap();
+    let replace = || {
+        harness
+            .secrets
+            .put(
+                openai_key.clone(),
+                SecretValue::new(OPENAI_KEY.as_bytes().to_vec()).unwrap(),
+                Principal::Operator,
+                SecretSource::Stdin,
+                Utc::now(),
+            )
+            .unwrap();
+    };
+    // Control: left alone, the stalled probe writes its result.
+    replace();
+    let control = prober
+        .probe(
+            &harness.models,
+            &id("openai"),
+            Some("gpt-mock-fault_stall"),
+            Principal::Operator,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert!(control.ok, "{control:?}");
+    assert!(
+        harness
+            .secrets
+            .meta(&openai_key)
+            .unwrap()
+            .last_probe
+            .is_some()
+    );
+    replace();
+    let racing = {
+        let prober = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+        let models = Arc::clone(&harness.models);
+        tokio::spawn(async move {
+            prober
+                .probe(
+                    &models,
+                    &id("openai"),
+                    Some("gpt-mock-fault_stall"),
+                    Principal::Operator,
+                    Utc::now(),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    replace();
+    let raced = racing.await.unwrap().unwrap();
+    assert!(raced.ok, "the provider answered: {raced:?}");
+    assert_eq!(
+        harness.secrets.meta(&openai_key).unwrap().last_probe,
+        None,
+        "the key replaced mid-probe has no probe of the one before"
+    );
+}
+
+/// T05-14: a reload applies to new requests at once, while a request in
+/// flight finishes on the generation it started with; LISA's environment
+/// changes, and `lisa` is to restart, only when the routes do.
+#[tokio::test]
+async fn a_reload_applies_to_new_requests_only() {
+    use andromeda_gateway::config::SecretsConfig;
+    use andromeda_gateway::registry::LisaModelEnv;
+    use andromeda_gateway::reload::reload;
+
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let deploy = andromeda_gateway::GatewayDeploy::new(
+        "127.0.0.1:7780",
+        SecretsConfig::default(),
+        GatewayConfig::default(),
+    )
+    .unwrap();
+    let running = LisaModelEnv::build(&harness.models, &deploy);
+    let token = harness.token.clone();
+    let address = harness.address;
+    let before = harness.mock.requests().len();
+    let streaming = tokio::spawn(async move {
+        let headers = [
+            ("x-api-key", token.as_str()),
+            ("content-type", "application/json"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+        send(
+            address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body("claude-mock-slow_stream", true),
+        )
+        .await
+    });
+    // In flight once the provider has it (#213 review: not a fixed sleep).
+    for _ in 0..1000 {
+        if harness.mock.requests().len() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(harness.mock.requests().len() > before, "the stream started");
+    // The next generation has no routes.
+    let next = compile_models(
+        &harness.registry_text,
+        None,
+        Some("schema = 1\n"),
+        &SecretIndex::default(),
+    )
+    .unwrap()
+    .0;
+    let outcome = reload(
+        &harness.gateway,
+        &metering,
+        &deploy,
+        running.digest(),
+        next,
+        Budgets::default(),
+    );
+    assert!(outcome.lisa_env_changed, "LISA_MODEL is gone");
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let refused = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-smoke", false),
+    )
+    .await;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert_eq!(json(&refused.body)["details"]["reason"], "no_routes");
+    let streamed = streaming.await.unwrap();
+    assert_eq!(streamed.status, 200);
+    assert!(
+        streamed.body.contains("message_stop"),
+        "the old generation's request finished: {}",
+        streamed.body
+    );
+    // The same generation again: nothing for LISA to pick up.
+    let same = compile_models(
+        &harness.registry_text,
+        None,
+        Some("schema = 1\n"),
+        &SecretIndex::default(),
+    )
+    .unwrap()
+    .0;
+    let again = reload(
+        &harness.gateway,
+        &metering,
+        &deploy,
+        outcome.lisa_env.digest(),
+        same,
+        Budgets::default(),
+    );
+    assert!(!again.lisa_env_changed);
+}
+
+/// T05-14 (#213 review): the probe cache keys on the registry a result was
+/// made with. Within its 5 s the same generation is answered from it; a new
+/// one asks the provider again, with no `forget` to call.
+#[tokio::test]
+async fn the_probe_cache_does_not_cross_generations() {
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober =
+        andromeda_gateway::probe::Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+    let anthropic = andromeda_core::ProviderId::new("anthropic").unwrap();
+    let asked = || harness.mock.requests().len();
+    let now = Utc::now();
+    let old = Arc::clone(&harness.models);
+    prober
+        .probe(&old, &anthropic, None, Principal::Operator, now)
+        .await
+        .unwrap();
+    let after_first = asked();
+    prober
+        .probe(&old, &anthropic, None, Principal::Operator, now)
+        .await
+        .unwrap();
+    assert_eq!(asked(), after_first, "the same generation: cached");
+    let newer = Arc::new(
+        compile_models(&harness.registry_text, None, None, &SecretIndex::default())
+            .unwrap()
+            .0,
+    );
+    prober
+        .probe(&newer, &anthropic, None, Principal::Operator, now)
+        .await
+        .unwrap();
+    assert_eq!(asked(), after_first + 1, "a new generation asks again");
 }
