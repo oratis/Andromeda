@@ -3167,7 +3167,7 @@ async fn audit_get(
     by: Principal,
     query: &str,
 ) -> Result<serde_json::Value, (u16, String)> {
-    andromeda_runtime::audit_wire::query(by, query, &k.audit, &k.svc)
+    andromeda_runtime::audit_wire::query(by, query, &k.audit, Some(&k.svc))
         .await
         .map_err(|e| (e.status, e.code.to_owned()))
 }
@@ -3292,6 +3292,27 @@ async fn the_audit_shows_each_principal_only_its_share() {
         .find(|r| r["kind"] == "daemon.started")
         .unwrap();
     assert_eq!(started["data"], json!({}));
+    // Before the session service runs: the harness's scope cannot be
+    // checked (503); the operator is answered as usual.
+    let no_sessions = |by: Principal, q: String| {
+        let audit = k.audit.clone();
+        async move {
+            andromeda_runtime::audit_wire::query(by, &q, &audit, None)
+                .await
+                .map_err(|e| (e.status, e.code.to_owned()))
+        }
+    };
+    assert_eq!(
+        no_sessions(Principal::Harness, format!("session={}", SessionId::new()))
+            .await
+            .unwrap_err(),
+        (503, "storage_unavailable".into())
+    );
+    assert!(
+        no_sessions(Principal::Operator, String::new())
+            .await
+            .is_ok()
+    );
     for refused in [Principal::Kernel, Principal::Tool] {
         assert_eq!(
             audit_get(&k, refused, "").await.unwrap_err(),

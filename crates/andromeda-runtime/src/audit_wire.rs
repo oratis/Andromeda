@@ -287,16 +287,18 @@ fn shaped(by: Principal, record: &AuditRecord) -> Value {
     v
 }
 
-/// `GET /v2/audit` for `by`: the response body.
+/// `GET /v2/audit` for `by`: the response body. `sessions` is needed only
+/// for the harness's scope: without it (the session service not started
+/// yet) the harness gets 503 and everyone else is answered as usual.
 ///
 /// # Errors
 /// 400 for the query string, 403 for the scope, 503 when the store
-/// cannot be read.
+/// cannot be read or the harness asks before the session service runs.
 pub async fn query(
     by: Principal,
     raw_query: &str,
     audit: &AuditLog,
-    sessions: &SessionService,
+    sessions: Option<&SessionService>,
 ) -> Result<Value, WireError> {
     let params = AuditParams::parse(raw_query)?;
     match by {
@@ -310,6 +312,16 @@ pub async fn query(
             // Only a session it created and that can be read; anything
             // else (someone else's, none, corrupt, unreadable) is the same
             // 403, never a hint that it exists (#226 review).
+            let Some(sessions) = sessions else {
+                return Err(WireError {
+                    status: 503,
+                    code: "storage_unavailable",
+                    message: "the session service is not running yet: the harness's scope \
+                              cannot be checked"
+                        .into(),
+                    details: None,
+                });
+            };
             if !sessions.harness_owns(session) {
                 return Err(forbidden("not a session of the harness"));
             }
