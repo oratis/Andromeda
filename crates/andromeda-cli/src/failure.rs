@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use crate::client::{Client, ClientError, Method};
-use crate::messages::{Membership, Msg, Who};
+use crate::messages::{Code, Membership, Msg, Step, Who};
 use crate::output::{Output, sanitize, sanitize_line};
 
 pub(crate) mod exit {
@@ -69,20 +69,22 @@ impl CliError {
         }
     }
 
-    /// From a control-interface failure, with the documented exit code and,
-    /// for 401/403, an explanation of who the caller was taken for.
+    /// From a control-interface failure, with the documented exit code and
+    /// an explanation from the catalog (T10 §4.9): for 401/403, who the
+    /// caller was taken for; for any other daemon error, what its code
+    /// means, with the daemon's own message appended.
     pub(crate) fn from_client(error: &ClientError, client: &Client, output: Output) -> Self {
         let exit = exit_code(error);
         let code = error.code().map(str::to_owned);
-        let explanation = explain(error, client, output);
-        let message = match explanation {
+        let message = match explain(error, client) {
             Some(explanation) => {
                 let daemon = daemon_message(error)
                     .map(|message| format!(" {}", output.render(&Msg::DaemonSaid { message })))
                     .unwrap_or_default();
-                format!("{explanation}{daemon}")
+                // The explanation can carry daemon text (a code, a reason).
+                format!("{}{daemon}", sanitize(&output.render(&explanation)))
             }
-            None => sanitize(&error.to_string()),
+            None => sanitize(&output.render(&local_message(error))),
         };
         Self {
             exit,
@@ -93,14 +95,54 @@ impl CliError {
     }
 }
 
-impl From<ClientError> for CliError {
-    fn from(error: ClientError) -> Self {
-        Self {
-            exit: exit_code(&error),
-            code: error.code().map(str::to_owned),
-            message: sanitize(&error.to_string()),
-            causes: Vec::new(),
-        }
+/// A failure that has no daemon error code, as the catalog says it.
+pub(crate) fn local_message(error: &ClientError) -> Msg {
+    match error {
+        ClientError::SocketMissing { path } => Msg::SocketMissing {
+            path: path.display().to_string(),
+        },
+        ClientError::NotListening { path } => Msg::NotListening {
+            path: path.display().to_string(),
+        },
+        ClientError::Connect { target, source } => Msg::ConnectFailed {
+            target: target.clone(),
+            error: source.to_string(),
+        },
+        ClientError::Timeout { target, action } => Msg::TimedOut {
+            target: target.clone(),
+            step: Step::of(action),
+        },
+        ClientError::Transport {
+            target,
+            action,
+            source,
+        } => Msg::TransportFailed {
+            target: target.clone(),
+            step: Step::of(action),
+            error: source.to_string(),
+        },
+        ClientError::Response(detail) => Msg::UnreadableResponse {
+            detail: detail.clone(),
+        },
+        ClientError::Request(detail) => Msg::InvalidRequest {
+            detail: detail.clone(),
+        },
+        ClientError::EmptyResponse { target } => Msg::ClosedWithoutAnswer {
+            target: target.clone(),
+        },
+        ClientError::StreamInterrupted { target, reason } => Msg::StreamInterrupted {
+            target: target.clone(),
+            reason: reason.clone(),
+        },
+        ClientError::VersionMismatch { target, found } => Msg::ApiVersionMismatch {
+            target: target.clone(),
+            found: found.clone(),
+        },
+        ClientError::Http(failure) => Msg::HttpFailed {
+            request: failure.request.clone(),
+            status: failure.status,
+            code: failure.code.clone(),
+        },
     }
 }
 
@@ -145,11 +187,14 @@ fn daemon_message(error: &ClientError) -> Option<String> {
     }
 }
 
-/// For 401 and 403 `forbidden`, says who the caller was taken for and what
-/// to do (T10 §4.3): a 403 that states `details.reason` is explained by that
-/// reason; otherwise `GET /v2/whoami` tells who the daemon saw. A 401 is
-/// explained from the local identity and group files.
-fn explain(error: &ClientError, client: &Client, output: Output) -> Option<String> {
+/// Explains a daemon error. For 401 and 403 `forbidden`, says who the caller
+/// was taken for and what to do (T10 §4.3): a 403 that states
+/// `details.reason` is explained by that reason; otherwise `GET
+/// /v2/whoami` tells who the daemon saw. A 401 is explained from the local
+/// identity and group files. Every other code of 00 §4.4 has its own
+/// message; an unknown code, or none, names the request and status. `None`
+/// only for a failure with no HTTP status.
+fn explain(error: &ClientError, client: &Client) -> Option<Msg> {
     let ClientError::Http(failure) = error else {
         return None;
     };
@@ -180,8 +225,18 @@ fn explain(error: &ClientError, client: &Client, output: Output) -> Option<Strin
             evidence: detail("evidence"),
         },
         (403, Some("forbidden") | None) => {
-            let whoami = client.send(Method::Get, "/v2/whoami", None).ok()?;
-            let principal = whoami.get("principal")?.as_str()?.to_owned();
+            let Some(principal) =
+                client
+                    .send(Method::Get, "/v2/whoami", None)
+                    .ok()
+                    .and_then(|whoami| {
+                        let principal = whoami.get("principal")?.as_str()?.to_owned();
+                        Some((principal, whoami))
+                    })
+            else {
+                return Some(local_message(error));
+            };
+            let (principal, whoami) = principal;
             let uid = whoami
                 .get("uid")
                 .and_then(serde_json::Value::as_u64)
@@ -200,9 +255,10 @@ fn explain(error: &ClientError, client: &Client, output: Output) -> Option<Strin
                 },
             }
         }
-        _ => return None,
+        (_, Some(code)) if let Some(code) = Code::parse(code) => Msg::Code { code },
+        _ => local_message(error),
     };
-    Some(output.render(&message))
+    Some(message)
 }
 
 /// The calling process's identity, for a 401 the daemon cannot explain:
@@ -580,7 +636,8 @@ mod tests {
             message: Some("conflict \x1b]52;c;cHduZWQ=\x07 \u{202e}".into()),
             details: None,
         }));
-        let error = CliError::from(hostile);
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let error = CliError::from_client(&hostile, &client, Output::default());
         assert!(!error.message.contains('\x1b') && !error.message.contains('\u{202e}'));
         assert!(error.message.contains("\\x1b") && error.message.contains("\\u{202e}"));
         assert_eq!(error.exit, 6);

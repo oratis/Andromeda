@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Membership, Msg, Who};
+use super::{Code, Membership, Msg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -67,6 +67,85 @@ fn whoami_line(principal: &str, uid: Option<u32>, listener: Option<&str>) -> Str
     line
 }
 
+fn code(code: Code) -> &'static str {
+    match code {
+        Code::BadRequest => "andromedad rejected the request as malformed.",
+        Code::ExecNotAuthorized => {
+            "This execution has no allowing decision: authorize the call first."
+        }
+        Code::HostManaged => {
+            "On this platform the host app manages the keys: add or remove them there, not in \
+             the guest."
+        }
+        Code::NotFound => "No such object: check the id.",
+        Code::AlreadyExists => "It already exists.",
+        Code::RevisionConflict => {
+            "It changed meanwhile (or is no longer pending): fetch it again and retry."
+        }
+        Code::GenerationConflict => {
+            "The system moved to another generation meanwhile: review the current generation \
+             and propose again."
+        }
+        Code::ApprovalDigestMismatch => {
+            "The item changed or was replaced since you looked at it: open it again and \
+             confirm what it says now."
+        }
+        Code::InvalidTask => "The task is not valid.",
+        Code::InvalidChange => "The change did not pass validation.",
+        Code::ApprovalRequired => {
+            "This needs an approval first: decide it with `andromeda approvals`, then retry."
+        }
+        Code::SecretMissing => {
+            "The key it needs is not stored: add it with `andromeda keys add <provider>`."
+        }
+        Code::ProviderUnknown => "No such provider is registered.",
+        Code::PostureViolation => {
+            "The current isolation posture does not allow this: see `andromeda doctor`."
+        }
+        Code::ActionMismatch => {
+            "What would run differs from what was authorized, so it was not run."
+        }
+        Code::AuthorizationStale => {
+            "The authorization is too old to execute: authorize the call again."
+        }
+        Code::BudgetExhausted => "The budget is exhausted: see `andromeda usage`.",
+        Code::LimitExceeded => {
+            "A count limit was reached (sessions, pending items and the like): finish or \
+             close some first."
+        }
+        Code::SandboxUnavailable => {
+            "No sandbox backend is available and degrading is not allowed: see `andromeda \
+             doctor`."
+        }
+        Code::StorageUnavailable => {
+            "The state volume cannot be written (a full disk?), so nothing that must be \
+             audited can run: free space, then see `andromeda doctor`."
+        }
+        Code::InternalError => {
+            "andromedad failed internally: see its log, or run `andromeda doctor`."
+        }
+    }
+}
+
+fn step(step: Step) -> &'static str {
+    match step {
+        Step::Connect => "connect to",
+        Step::Configure => "configure the connection to",
+        Step::Send => "send the request to",
+        Step::Read => "read the response from",
+        Step::ReceiveWhole => "receive the whole response from",
+        Step::Resolve => "resolve",
+        Step::Other(action) => action,
+    }
+}
+
+fn http_failed(request: &str, status: u16, code: Option<&str>) -> String {
+    let code = code.map(|code| format!(" {code}")).unwrap_or_default();
+    format!("andromedad refused {request}: HTTP {status}{code}.")
+}
+
+// One arm per message: the length is the catalog itself.
+#[allow(clippy::too_many_lines)]
 pub(super) fn render(message: &Msg) -> String {
     match message {
         Msg::PrincipalUnknown {
@@ -140,5 +219,53 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::VersionDaemonFailed => {
             "andromedad: reachable, but its answer did not carry a version".to_owned()
         }
+        Msg::Code { code: which } => code(*which).to_owned(),
+        Msg::HttpFailed {
+            request,
+            status,
+            code,
+        } => http_failed(request, *status, code.as_deref()),
+        Msg::SocketMissing { path } => format!(
+            "cannot find the control interface {path}: andromedad is not running, or \
+             ANDROMEDA_SOCKET points at the wrong place. Run `andromeda doctor` first; if the \
+             daemon will not start, use `sudo andromeda rescue`"
+        ),
+        Msg::NotListening { path } => format!(
+            "the socket file {path} exists but nothing is listening: andromedad has exited. \
+             Check the andromedad log, or run `sudo andromeda rescue`"
+        ),
+        Msg::ConnectFailed { target, error } => {
+            format!("cannot connect to andromedad at {target}: {error}")
+        }
+        Msg::TimedOut {
+            target,
+            step: which,
+        } => format!(
+            "timed out trying to {} andromedad at {target}; the daemon may be overloaded or \
+             stuck. Run `andromeda doctor`",
+            step(*which)
+        ),
+        Msg::TransportFailed {
+            target,
+            step: which,
+            error,
+        } => format!("could not {} andromedad at {target}: {error}", step(*which)),
+        Msg::ClosedWithoutAnswer { target } => format!(
+            "andromedad at {target} closed the connection without answering; it may have \
+             restarted. Retry, or run `andromeda doctor`"
+        ),
+        Msg::StreamInterrupted { target, reason } => format!(
+            "the stream from andromedad at {target} was interrupted ({reason}); the outcome of \
+             the operation is unknown, check the audit log"
+        ),
+        Msg::ApiVersionMismatch { target, found } => format!(
+            "the CLI and andromedad do not match: this CLI ({}) speaks control API v{}, but \
+             {target} answered with API version {}. Install matching versions of andromeda and \
+             andromedad",
+            env!("CARGO_PKG_VERSION"),
+            crate::client::API_VERSION,
+            found.as_deref().unwrap_or("(none)")
+        ),
+        Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
     }
 }

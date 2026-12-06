@@ -161,6 +161,8 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 ### 4.4 全局约定
 
 现状（T10-3）：已实现 `--socket`、`--json`、`-q`；`--lang` 与中文目录随 T10-4，`--color`、`--yes` 随第一条用到它们的命令加入（输出目前不着色）。
+现状（T10-4）：`--lang` 只接受 `zh`、`en`（其他值是用法错误，退出 2）；没有 `--lang` 时取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中第一个已设置且非空的（POSIX 的顺序），
+以 `zh` 开头（不分大小写）取中文，否则英文。`--json` 时一律英文，包括 stderr 末行 JSON 里的 `message`：脚本读到的文字不随语言环境变化。
 `--json` 下出错时 stderr 末行的 `error` 取守护进程的错误码，CLI 自身的失败（连不上、版本不符等）记为 `cli_error`。
 退出码按 [`failure.rs`](../../../crates/andromeda-cli/src/failure.rs) 的表逐码锁定：上表未列出的码中，`exec_not_authorized`、`action_mismatch`、`authorization_stale`
 与 `ring0_immutable`、`approval_required`、`posture_violation` 一样为 5；`host_managed` 与其他 403 为 4；`limit_exceeded` 与 429 同为 9；其余 4xx、5xx 为 1。
@@ -788,6 +790,15 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - 守护进程返回的 `message` 字段是英文；CLI 对 [00 §4.4](./00-conventions.md) 里的每个错误码有自己的本地化说明，把服务端的 `message` 附在后面。
   现状（T10-3）：目前只有 401、403（按主体与按原因）、`ring0_immutable`、`stopped` 有自己的说明；其余错误码的本地化说明与中文目录一起由 T10-4 补齐。
   `Who`（“uid=…(…)”）也由各语言文件渲染，不再有目录之外的英文。
+- 现状（T10-4，[`messages/`](../../../crates/andromeda-cli/src/messages/mod.rs)）：
+  - `zh.rs` 与 `en.rs` 各对 `Msg` 穷尽匹配。00 §4.4 的其余 21 个错误码是 `Code` 枚举，各有一句说明，后附守护进程的 `message`（“andromedad 原文：…”）；
+    不认识的码或没有码时给出请求、状态码与码。测试从 00 §4.4 的表里读出全部错误码，逐个确认目录有说明，所以那张表加了码而目录没跟上会失败。
+  - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
+    `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
+  - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
+    （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。
+  - §6 的白名单测试：非测试代码里的 `print!`、`println!`、`eprint!`、`eprintln!` 只允许出现在 `output.rs`（打印渲染好的 `Msg`）、`gate/mod.rs`（`gate translate`）、
+    `main.rs`（v0.1 的 `task` 命令，T10-9 迁入目录）与 `shim/mod.rs`（`bwrap --version` 给 LISA 的固定行），各有次数上限；新加的调用点在登记或改走 `Output` 之前测试不过。
 
 ### 4.10 失败路径
 
