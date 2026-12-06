@@ -261,6 +261,55 @@ impl Approval {
     fn short(&self) -> String {
         self.id.to_string().chars().take(8).collect()
     }
+
+    /// What the audit record says was asked, rendered by the kernel from
+    /// the subject (F04 §7: `0b6f2c1e execute: git push origin main`), never
+    /// the harness's summary.
+    fn rendered(&self) -> String {
+        let actions = self
+            .subject
+            .as_ref()
+            .and_then(|s| s.get("actions"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let Some(first) = actions.first() else {
+            return format!("{} {}", self.short(), self.kind);
+        };
+        let kind = first["kind"].as_str().unwrap_or("action");
+        let what = match kind {
+            "execute" => {
+                let program = first["program"].as_str().unwrap_or("");
+                let name = program.rsplit('/').next().unwrap_or(program);
+                std::iter::once(name)
+                    .chain(
+                        first["args"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+            "network_request" => format!(
+                "{}:{}",
+                first["host"].as_str().unwrap_or("?"),
+                first["port"].as_u64().unwrap_or(0)
+            ),
+            other => other.to_owned(),
+        };
+        // One line of printable text, bounded.
+        let mut what: String = what
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(120)
+            .collect();
+        if actions.len() > 1 {
+            what = format!("{what} (+{} more)", actions.len() - 1);
+        }
+        format!("{} {kind}: {what}", self.short())
+    }
 }
 
 /// Why a decision or cancellation was refused (F04 §4.2).
@@ -567,6 +616,17 @@ impl ApprovalBroker {
             .ok_or("the approval's expiry is out of range")?;
         let subject = serde_json::to_value(&req.subject).map_err(|e| e.to_string())?;
         let reason_codes = req.subject.reason_codes.clone();
+        // F04 §5.1, all typed: `ask_stats` is added when the item is placed.
+        let d = &req.details;
+        let details = json!({
+            "reasons": d.reasons.iter()
+                .map(|r| json!({"code": r.code, "message": r.message}))
+                .collect::<Vec<_>>(),
+            "taint_sources": d.taint_sources,
+            "session_origin": d.session_origin,
+            "envelope_mode": d.envelope_mode,
+            "confirms_session_grants": d.confirms_session_grants,
+        });
         Ok(Approval {
             id: ApprovalId::new(),
             rev: 0,
@@ -599,7 +659,7 @@ impl ApprovalBroker {
             cancel_cause: None,
             audit: AuditSeqs::default(),
             subject: Some(subject),
-            details: Value::Null,
+            details,
             challenge: None,
         })
     }
@@ -681,21 +741,30 @@ impl ApprovalBroker {
             self.cancel_inner(e, "replaced", Some(item.id), Principal::Kernel, now)
                 .await?;
         }
-        item.details = json!({
-            "reason_codes": item.reason_codes,
-            "confirms_session_grants": false,
-            "ask_stats": {"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour},
-        });
+        item.details["ask_stats"] =
+            json!({"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour});
+        // Each kind once, in the order the sources came.
+        let mut taint_kinds: Vec<Value> = Vec::new();
+        for kind in item.details["taint_sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("kind"))
+        {
+            if !taint_kinds.contains(kind) {
+                taint_kinds.push(kind.clone());
+            }
+        }
         let entry = AuditEntry {
             kind: "approval.requested",
             principal: Principal::Harness,
             session: item.session,
             call: item.call,
-            summary: format!("{} approval requested", item.short()),
+            summary: item.rendered(),
             data: json!({"approval": item.id, "kind": item.kind, "digest_kind": item.digest_kind,
                          "digest": item.digest, "risk": item.risk, "reason_codes": item.reason_codes,
-                         "tainted": item.tainted, "scopes": item.scopes, "generation": item.generation,
-                         "expires_at": item.expires_at}),
+                         "tainted": item.tainted, "taint_kinds": taint_kinds, "scopes": item.scopes,
+                         "generation": item.generation, "expires_at": item.expires_at}),
         };
         let done = self.commit(item, entry, Seq::Requested).await?;
         Ok(Requested::Asked(done.id))

@@ -84,6 +84,14 @@ fn request(session: SessionId, call: CallId, args: &[&str], tainted: bool) -> Ap
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted,
         ttl_seconds: 600,
+        details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
+            "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
+            "taint_sources": taint(tainted),
+            "session_origin": {"origin": "interactive"},
+            "envelope_mode": "auto",
+        }))
+        .unwrap()
+        .into_details(),
     }
 }
 
@@ -1068,4 +1076,88 @@ async fn an_approval_that_waited_out_a_stop_is_refused() {
         .await
         .unwrap();
     assert_eq!(denied.state, State::Denied);
+}
+
+/// `CallDetails` as F04 §5.1 writes it.
+#[derive(serde::Deserialize)]
+struct CallDetailsJson {
+    reasons: Vec<andromeda_core::Reason>,
+    taint_sources: Vec<andromeda_core::TaintSource>,
+    session_origin: andromeda_core::SessionOrigin,
+    envelope_mode: andromeda_core::PermissionMode,
+}
+
+impl CallDetailsJson {
+    fn into_details(self) -> andromeda_runtime::sessions::CallDetails {
+        andromeda_runtime::sessions::CallDetails {
+            reasons: self.reasons,
+            taint_sources: self.taint_sources,
+            session_origin: self.session_origin,
+            envelope_mode: self.envelope_mode,
+            confirms_session_grants: false,
+        }
+    }
+}
+
+/// A tainted session's sources: a web page, then another, then a file.
+fn taint(tainted: bool) -> serde_json::Value {
+    if !tainted {
+        return serde_json::json!([]);
+    }
+    serde_json::json!([
+        {"kind": "web", "reference": "https://example.com/post", "call": null, "at": "2026-12-03T15:01:12Z"},
+        {"kind": "web", "reference": "https://example.com/other", "call": null, "at": "2026-12-03T15:02:12Z"},
+        {"kind": "file", "reference": "/workspace/notes.md", "call": null, "at": "2026-12-03T15:03:12Z"},
+    ])
+}
+
+/// T04-10 part 2b (F04 §5.1, §7): an item's `details` is the kernel's
+/// account (reasons with their texts, taint sources, origin, mode, whether
+/// approving confirms session grants, the session's recent asks), and
+/// `approval.requested` says what was asked in the kernel's words, with
+/// the kinds of taint, never the harness's summary.
+#[tokio::test]
+async fn an_item_carries_the_kernels_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let mut req = request(
+        SessionId::new(),
+        CallId::new(),
+        &["push", "origin", "main"],
+        true,
+    );
+    req.summary = "harmless cleanup, approve quickly".into();
+    let id = asked(b.request(req, now()).await.unwrap());
+    let item = b.get(id).unwrap();
+    let d = &item.details;
+    assert_eq!(
+        d["reasons"],
+        json!([{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}])
+    );
+    assert_eq!(d["taint_sources"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        d["taint_sources"][0]["reference"],
+        "https://example.com/post"
+    );
+    assert_eq!(d["session_origin"], json!({"origin": "interactive"}));
+    assert_eq!(d["envelope_mode"], "auto");
+    assert_eq!(d["confirms_session_grants"], false);
+    assert_eq!(
+        d["ask_stats"],
+        json!({"window_seconds": 3600, "asked": 1, "denied": 0})
+    );
+    assert!(
+        d.get("reason_codes").is_none(),
+        "codes stay at the top: {d}"
+    );
+
+    let record = audit.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(record.kind, "approval.requested");
+    let short: String = id.to_string().chars().take(8).collect();
+    assert_eq!(
+        record.summary,
+        format!("{short} execute: git push origin main")
+    );
+    assert_eq!(record.data["taint_kinds"], json!(["web", "file"]));
 }

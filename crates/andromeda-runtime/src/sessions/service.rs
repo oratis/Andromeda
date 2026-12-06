@@ -30,7 +30,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
+    ApprovalRequest, CallDetails, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+    Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -2473,6 +2474,7 @@ impl SessionService {
                 .any(|a| matches!(a, Action::HarnessChange { .. }))
     }
 
+    #[allow(clippy::too_many_lines)] // T03 §4.9.2's steps, in order
     async fn authorize_inner(
         &self,
         by: Principal,
@@ -2541,10 +2543,18 @@ impl SessionService {
                 .reasons
                 .iter()
                 .any(|r| r.code == ReasonCode::Approved.as_str());
+        let details = Self::call_details(&snap.rules, state, &req, &ectx, &verdict);
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
         let (verdict, approval) = self
-            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .ask(
+                id,
+                &req,
+                verdict,
+                facts.as_ref(),
+                state.taint.is_tainted(),
+                details,
+            )
             .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
@@ -2591,9 +2601,13 @@ impl SessionService {
         verdict: Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
+        details: Option<CallDetails>,
     ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
         Ok(
-            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+            match self
+                .approval_for(id, req, &verdict, facts, tainted, details)
+                .await?
+            {
                 Some(Requested::Asked(a)) => (verdict, Some(a)),
                 Some(Requested::Refused { code, message }) => {
                     let mut denied = verdict;
@@ -2617,8 +2631,11 @@ impl SessionService {
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
+        details: Option<CallDetails>,
     ) -> Result<Option<Requested>, SessionError> {
-        let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
+        let (Effect::Ask, Some((subject, want)), Some(details)) =
+            (verdict.effect, &verdict.approval, details)
+        else {
             return Ok(None);
         };
         if let Some(f) = facts
@@ -2639,10 +2656,44 @@ impl SessionService {
                 risk: verdict.risk,
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
+                details,
             })
             .await
             .map(Some)
             .map_err(SessionError::Approval)
+    }
+
+    /// The kernel's account a person reads for an `Ask` (F04 §5.1
+    /// `details`). Whether approving confirms `once_per_session` grants is
+    /// what T02 would add to the session's confirmed set once this exact
+    /// approval is used.
+    fn call_details(
+        rules: &andromeda_policy::RuleSet,
+        state: &SessionState,
+        req: &CallRequest,
+        ectx: &EvalContext<'_>,
+        verdict: &Verdict,
+    ) -> Option<CallDetails> {
+        let (Effect::Ask, Some((_, digest))) = (verdict.effect, &verdict.approval) else {
+            return None;
+        };
+        let approved = ApprovalFacts {
+            id: andromeda_core::ApprovalId::new(),
+            digest: digest.clone(),
+            status: ApprovalStatus::Approved,
+        };
+        let mut then = *ectx;
+        then.approval = Some(&approved);
+        let confirms_session_grants = !evaluate(rules, &state.envelope, req, &then)
+            .newly_confirmed
+            .is_empty();
+        Some(CallDetails {
+            reasons: verdict.reasons.clone(),
+            taint_sources: state.taint.sources().to_vec(),
+            session_origin: state.envelope.origin.clone(),
+            envelope_mode: state.envelope.mode,
+            confirms_session_grants,
+        })
     }
 
     fn call_event(

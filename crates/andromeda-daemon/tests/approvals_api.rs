@@ -65,6 +65,14 @@ fn request(session: SessionId, args: &[&str]) -> ApprovalRequest {
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted: false,
         ttl_seconds: 600,
+        details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
+            "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
+            "taint_sources": [],
+            "session_origin": {"origin": "interactive"},
+            "envelope_mode": "auto",
+        }))
+        .unwrap()
+        .into_details(),
     }
 }
 
@@ -765,4 +773,25 @@ async fn the_wire_shapes_are_golden() {
     }
     let expected: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(golden, expected);
+}
+
+/// `CallDetails` as F04 §5.1 writes it.
+#[derive(serde::Deserialize)]
+struct CallDetailsJson {
+    reasons: Vec<andromeda_core::Reason>,
+    taint_sources: Vec<andromeda_core::TaintSource>,
+    session_origin: andromeda_core::SessionOrigin,
+    envelope_mode: andromeda_core::PermissionMode,
+}
+
+impl CallDetailsJson {
+    fn into_details(self) -> andromeda_runtime::sessions::CallDetails {
+        andromeda_runtime::sessions::CallDetails {
+            reasons: self.reasons,
+            taint_sources: self.taint_sources,
+            session_origin: self.session_origin,
+            envelope_mode: self.envelope_mode,
+            confirms_session_grants: false,
+        }
+    }
 }
