@@ -12,6 +12,7 @@ pub mod check;
 pub mod config;
 #[cfg(unix)]
 pub mod endpoints;
+pub mod exec;
 #[cfg(unix)]
 pub mod listen;
 #[cfg(unix)]
