@@ -116,6 +116,12 @@ const fn blocked(err: Errno) -> bool {
     matches!(err, Errno::LOOP | Errno::NOTDIR | Errno::MLINK)
 }
 
+/// The kernel account may not open it: a directory or file `lisa` closed
+/// to it (0700, 0000).
+const fn denied(err: Errno) -> bool {
+    matches!(err, Errno::ACCESS | Errno::PERM)
+}
+
 /// Only protected and free content is generation content (T11 §4.12).
 fn check_tracked(path: &str) -> Result<(), LisaError> {
     let class = classify(Path::new(path)).map_err(|err| LisaError::Unsafe {
@@ -218,6 +224,22 @@ fn walk(root: &Path, path: &str, how: WalkMode) -> Result<Reach, LisaError> {
                     make_dir(parent, segment, &prefix, groups)?
                 }
             },
+            // A directory closed to the kernel account (#243 re-review: it
+            // failed every undo and recovery as an I/O error).
+            Err(err) if denied(err) => match how {
+                WalkMode::Strict => {
+                    return Err(LisaError::Unsafe {
+                        path: prefix,
+                        why: "is a directory the kernel account cannot open".into(),
+                    });
+                }
+                WalkMode::Look => return Ok(Reach::Blocked),
+                WalkMode::Checked => return Err(LisaError::Drift { path: prefix }),
+                WalkMode::Repair(groups) => {
+                    remove_entry(parent, segment, &prefix)?;
+                    make_dir(parent, segment, &prefix, groups)?
+                }
+            },
             Err(err) => return Err(io_err(&prefix)(err)),
         };
         dirs.push(opened);
@@ -278,12 +300,29 @@ fn make_dir(
 }
 
 /// Remove whatever is at `name` in `parent`, never following a link: a
-/// file or a link is unlinked, a directory emptied the same way first.
+/// file or a link is unlinked, a directory of the kernel account's emptied
+/// the same way first. What the kernel account cannot empty (a directory
+/// `lisa` owns or closed to it, or one that does not end up empty) is not
+/// recursed into but moved aside within `parent` ([`move_aside`]): the
+/// name is free either way (#243 re-review).
 fn remove_entry(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaError> {
     match rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()) {
         Ok(dir) => {
+            let owner = rustix::fs::fstat(&dir).map_err(io_err(path))?.st_uid;
+            if owner != rustix::process::geteuid().as_raw() {
+                drop(dir);
+                return move_aside(parent, name, path);
+            }
             let mut names = Vec::new();
-            for entry in rustix::fs::Dir::read_from(&dir).map_err(io_err(path))? {
+            let listing = match rustix::fs::Dir::read_from(&dir) {
+                Ok(listing) => listing,
+                Err(err) if denied(err) => {
+                    drop(dir);
+                    return move_aside(parent, name, path);
+                }
+                Err(err) => return Err(io_err(path)(err)),
+            };
+            for entry in listing {
                 let entry = entry.map_err(io_err(path))?;
                 let entry_name: &CStr = entry.file_name();
                 let entry_name = entry_name.to_string_lossy().into_owned();
@@ -294,8 +333,12 @@ fn remove_entry(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaErro
             for entry_name in names {
                 remove_entry(&dir, &entry_name, &format!("{path}/{entry_name}"))?;
             }
+            drop(dir);
             match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
+                // Something was moved aside in it, or `lisa` added an entry
+                // meanwhile: the whole directory goes aside.
+                Err(Errno::NOTEMPTY | Errno::EXIST) => move_aside(parent, name, path),
                 Err(err) => Err(io_err(path)(err)),
             }
         }
@@ -304,8 +347,42 @@ fn remove_entry(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaErro
             Ok(()) | Err(Errno::NOENT) => Ok(()),
             Err(err) => Err(io_err(path)(err)),
         },
+        Err(err) if denied(err) => move_aside(parent, name, path),
         Err(err) => Err(io_err(path)(err)),
     }
+}
+
+/// Where [`move_aside`] puts what it moves: a name T11 does not track, so
+/// the drift scan (T08-13) reports it.
+const ASIDE: &str = ".andromeda-removing-";
+
+/// Move `name` out of the way within `parent`, a directory of the kernel
+/// account's, which may rename anything in it, under a fresh [`ASIDE`]
+/// name. Nothing is replaced: a name taken is skipped.
+fn move_aside(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..64 {
+        let aside = format!(
+            "{ASIDE}{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        match rustix::fs::statat(parent, aside.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => {}
+            Ok(_) => continue,
+            Err(err) => return Err(io_err(path)(err)),
+        }
+        match rustix::fs::renameat(parent, name, parent, aside.as_str()) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            // The name was taken meanwhile.
+            Err(Errno::EXIST | Errno::NOTEMPTY | Errno::ISDIR | Errno::NOTDIR) => {}
+            Err(err) => return Err(io_err(path)(err)),
+        }
+    }
+    Err(LisaError::Unsafe {
+        path: path.to_owned(),
+        why: "could not be moved out of the way".into(),
+    })
 }
 
 /// What a path holds.
@@ -330,7 +407,7 @@ fn look(root: &Path, path: &str, how: WalkMode, want_len: Option<u64>) -> Result
     let fd = match rustix::fs::openat(walk.parent(), walk.name(), flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(Found::Absent),
-        Err(err) if blocked(err) => return Ok(Found::Other),
+        Err(err) if blocked(err) || denied(err) => return Ok(Found::Other),
         Err(err) => return Err(io_err(path)(err)),
     };
     let stat = rustix::fs::fstat(&fd).map_err(io_err(path))?;

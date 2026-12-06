@@ -383,6 +383,10 @@ struct Recording {
     during: Option<Box<dyn Fn()>>,
     seen: RefCell<Vec<(GenerationId, PackageDiff)>>,
     undone: RefCell<Vec<PackageRun>>,
+    /// What the undo leaves for the operator.
+    left: Vec<String>,
+    /// The undo fails with this.
+    undo_fails: Option<String>,
 }
 
 impl PackageStep for Recording {
@@ -412,9 +416,12 @@ impl PackageStep for Recording {
         }
     }
 
-    fn undo(&self, _: &ChangeId, _: GenerationId, run: &PackageRun) -> Result<(), String> {
+    fn undo(&self, _: &ChangeId, _: GenerationId, run: &PackageRun) -> Result<Vec<String>, String> {
         self.undone.borrow_mut().push(run.clone());
-        Ok(())
+        match &self.undo_fails {
+            Some(why) => Err(why.clone()),
+            None => Ok(self.left.clone()),
+        }
     }
 }
 
@@ -492,6 +499,18 @@ fn a_failure_while_aligning_puts_the_lisa_domain_back() {
 /// Write generation `to` (overlay `entries`) without making it current,
 /// and its journal: the state a crash in step 6 leaves.
 fn crashed(home: &Home, from: u64, to: u64, entries: Vec<Entry>, paths: &[&str]) -> ChangeId {
+    crashed_at(home, Phase::Aligning, from, to, entries, paths)
+}
+
+/// [`crashed`], at `phase`.
+fn crashed_at(
+    home: &Home,
+    phase: Phase,
+    from: u64,
+    to: u64,
+    entries: Vec<Entry>,
+    paths: &[&str],
+) -> ChangeId {
     let lock = home.store.lock().unwrap();
     let base = home.store.manifest(g(from)).unwrap();
     home.store
@@ -523,7 +542,7 @@ fn crashed(home: &Home, from: u64, to: u64, entries: Vec<Entry>, paths: &[&str])
         change,
         from: g(from),
         to: g(to),
-        phase: Phase::Aligning,
+        phase,
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
         packages_planned: Vec::new(),
         packages: None,
@@ -601,6 +620,9 @@ fn recovery_aligns_to_current_on_either_side_of_the_switch() {
     let done = recover(&home.store, &home.layout, &NoPackages).unwrap();
     assert_eq!(done[0].outcome, Recovery::Activated);
     assert_eq!(done[0].current, g(4));
+    // The journal stays until the activation is recorded.
+    assert_eq!(home.journals(), 1);
+    acknowledge(&home.layout, &done[0].journal.change).unwrap();
     assert_eq!(
         fs::read(home.lisa("skills/demo/SKILL.md")).unwrap(),
         b"three\n"
@@ -764,6 +786,203 @@ fn recovery_undoes_the_package_step_or_reports_it() {
     assert_eq!(step.undone.borrow().len(), 1);
 }
 
+/// Write a journal at `phase` for a crashed apply 2 → `to` with
+/// `packages_planned` and `packages`.
+fn crashed_packages(home: &Home, to: u64, planned: &[&str], run: Option<PackageRun>) {
+    let change = crashed(home, 2, to, home.store.manifest(g(2)).unwrap().entries, &[]);
+    let path = home.layout.changes.join(change.to_string()).join(JOURNAL);
+    let mut journal: Journal = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal.phase = Phase::Packages;
+    journal.packages_planned = planned.iter().map(|p| (*p).to_owned()).collect();
+    journal.packages = run;
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+}
+
+/// #243 re-review: an undo that fails does not stop recovery (the link and
+/// N+1 still go back, the journal goes, and the failure is reported); an
+/// undo that leaves a run for the operator (in progress or failed when the
+/// report was recorded) names its packages; a package step with nothing
+/// planned is not reported as unknown.
+#[test]
+fn recovery_goes_on_past_a_package_undo_and_names_what_it_left() {
+    let home = Home::new();
+    home.apply(&home.propose(1, &[put("lisa", "skills/demo/SKILL.md", b"one\n")]))
+        .unwrap();
+    let run = PackageRun(json!({"installed": ["left-pad"], "running": "pip:requests"}));
+    crashed_packages(&home, 3, &["install npm:left-pad"], Some(run.clone()));
+    let broken = Recording {
+        undo_fails: Some("npm uninstall left-pad: exit 1".into()),
+        ..Recording::default()
+    };
+    let done = recover(&home.store, &home.layout, &broken).unwrap();
+    assert_eq!(
+        done[0].outcome,
+        Recovery::RolledBack {
+            discarded: true,
+            relinked: false,
+            packages: PackagesBack::Failed("npm uninstall left-pad: exit 1".into()),
+        }
+    );
+    home.assert_untouched(2);
+
+    crashed_packages(&home, 4, &["install npm:left-pad"], Some(run));
+    let leaving = Recording {
+        left: vec!["Pip:requests".into()],
+        ..Recording::default()
+    };
+    let done = recover(&home.store, &home.layout, &leaving).unwrap();
+    let Recovery::RolledBack { packages, .. } = &done[0].outcome else {
+        panic!("{:?}", done[0].outcome)
+    };
+    assert_eq!(
+        packages,
+        &PackagesBack::Unknown(vec!["Pip:requests".into()])
+    );
+    home.assert_untouched(2);
+
+    // Past the package step's phase with nothing planned: nothing ran.
+    crashed_packages(&home, 5, &[], None);
+    let done = recover(&home.store, &home.layout, &NoPackages).unwrap();
+    let Recovery::RolledBack { packages, .. } = &done[0].outcome else {
+        panic!("{:?}", done[0].outcome)
+    };
+    assert_eq!(packages, &PackagesBack::NotRun);
+    home.assert_untouched(2);
+}
+
+/// #243 re-review, minor 4: a crash right after N+1 was written, and one
+/// after its view was made but before the link moved: N+1 and its view go,
+/// `current` and the link stay.
+#[test]
+fn a_crash_after_writing_or_after_the_view_is_recovered() {
+    let home = Home::new();
+    home.apply(&home.propose(
+        1,
+        &[put("andromeda", "harness.toml", b"schema = 1\n# two\n")],
+    ))
+    .unwrap();
+    let entries = home.store.manifest(g(2)).unwrap().entries;
+    crashed_at(&home, Phase::Written, 2, 3, entries.clone(), &[]);
+    let done = recover(&home.store, &home.layout, &NoPackages).unwrap();
+    assert_eq!(
+        done[0].outcome,
+        Recovery::RolledBack {
+            discarded: true,
+            relinked: false,
+            packages: PackagesBack::NotRun,
+        }
+    );
+    home.assert_untouched(2);
+
+    crashed_at(&home, Phase::Aligning, 2, 4, entries, &[]);
+    {
+        let lock = home.store.lock().unwrap();
+        andromeda_harness::view::materialize(&home.store, &lock, &home.layout.view, g(4)).unwrap();
+    }
+    assert!(home.views().iter().any(|v| v.starts_with("000004")));
+    let done = recover(&home.store, &home.layout, &NoPackages).unwrap();
+    assert!(matches!(
+        done[0].outcome,
+        Recovery::RolledBack {
+            discarded: true,
+            relinked: false,
+            ..
+        }
+    ));
+    home.assert_untouched(2);
+}
+
+/// #243 re-review, blocker 2: `lisa` moves a file the apply wrote away and
+/// puts a directory closed to the kernel account in its place (and one
+/// where a directory of the change belongs). Recovery neither recurses
+/// into them nor fails: it moves them aside in their kernel-owned parent
+/// and puts `current` back. (As root every directory opens, so the test
+/// runs as another user.)
+#[test]
+fn recovery_moves_closed_directories_aside() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root opens any directory");
+        return;
+    }
+    let home = Home::new();
+    home.apply(&home.propose(1, &[put("lisa", "skills/demo/SKILL.md", b"one\n")]))
+        .unwrap();
+    let staged = home.propose(2, &[put("lisa", "skills/demo/SKILL.md", b"three\n")]);
+    let andromeda_harness::change::Operation::Put { sha256, size, .. } =
+        staged.operations[0].clone()
+    else {
+        panic!("{:?}", staged.operations[0]);
+    };
+    let put_entry = |path: &str| Entry {
+        domain: Domain::Lisa,
+        path: path.into(),
+        op: EntryOp::Put {
+            sha256: sha256.clone(),
+            mode: 0o644,
+            size,
+        },
+    };
+    let paths = ["skills/demo/SKILL.md", "skills/new/SKILL.md"];
+    crashed(
+        &home,
+        2,
+        3,
+        vec![put_entry(paths[0]), put_entry(paths[1])],
+        &paths,
+    );
+    // What the crashed apply wrote, then what `lisa` did to it.
+    let closed = |dir: &Path| {
+        fs::create_dir_all(dir.join("inside")).unwrap();
+        fs::write(dir.join("inside/tool.js"), b"planted").unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    fs::create_dir_all(home.lisa("skills/new")).unwrap();
+    closed(&home.lisa("skills/new/SKILL.md"));
+    fs::rename(home.lisa("skills/demo"), home.lisa("skills/demo-moved")).unwrap();
+    closed(&home.lisa("skills/demo"));
+
+    let done = recover(&home.store, &home.layout, &NoPackages).unwrap();
+    assert!(
+        matches!(
+            done[0].outcome,
+            Recovery::RolledBack {
+                discarded: true,
+                ..
+            }
+        ),
+        "{:?}",
+        done[0].outcome
+    );
+    assert_eq!(
+        fs::read(home.lisa("skills/demo/SKILL.md")).unwrap(),
+        b"one\n"
+    );
+    assert!(!home.lisa("skills/new/SKILL.md").exists());
+    assert_eq!(home.journals(), 0);
+    // Moved aside, not removed: the drift scan reports them.
+    let aside = |dir: &str| -> Vec<PathBuf> {
+        fs::read_dir(home.lisa(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".andromeda-removing-")
+            })
+            .collect()
+    };
+    let moved: Vec<PathBuf> = aside("skills")
+        .into_iter()
+        .chain(aside("skills/new"))
+        .collect();
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    for dir in moved {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(dir.join("inside/tool.js")).unwrap(), b"planted");
+    }
+}
+
 /// Minor 8: a crash between switching the link and writing `current`.
 /// Recovery points the link back at `current`'s view and discards the
 /// generation that never became current.
@@ -831,7 +1050,17 @@ fn an_activation_not_acknowledged_is_reported() {
     let done = recover(&home.store, &home.layout, &NoPackages).unwrap();
     assert_eq!(done[0].outcome, Recovery::Activated);
     assert_eq!(done[0].journal.change, change);
+    // Recovery leaves the journal too (#243 re-review NOTE): a crash before
+    // the record is written reports the activation again.
+    assert_eq!(home.journals(), 1);
+    let again = recover(&home.store, &home.layout, &NoPackages).unwrap();
+    assert_eq!(again[0].outcome, Recovery::Activated);
+    acknowledge(&home.layout, &change).unwrap();
     assert_eq!(home.journals(), 0);
+    assert_eq!(
+        recover(&home.store, &home.layout, &NoPackages).unwrap(),
+        Vec::new()
+    );
 }
 
 /// Minor 5: a huge (sparse) file where a tracked one is never read whole.
@@ -922,4 +1151,31 @@ fn the_package_steps_progress_is_in_the_journal_while_it_runs() {
         Some(PackageRun(json!({ "probed": 1 }))),
         "the probes were on disk before the step went on"
     );
+}
+
+/// #243 re-review, minor 3: the views of a discarded generation are
+/// removed only from a `harness.d` that is checked like [`prune`] checks
+/// it (#215): one others can write is refused, not listed.
+#[test]
+fn views_of_a_discarded_generation_go_only_from_a_checked_directory() {
+    let home = Home::new();
+    home.apply(&home.propose(
+        1,
+        &[put("andromeda", "harness.toml", b"schema = 1\n# two\n")],
+    ))
+    .unwrap();
+    let entries = home.store.manifest(g(2)).unwrap().entries;
+    crashed(&home, 2, 3, entries, &[]);
+    {
+        let lock = home.store.lock().unwrap();
+        andromeda_harness::view::materialize(&home.store, &lock, &home.layout.view, g(3)).unwrap();
+    }
+    let views = &home.layout.view.views;
+    fs::set_permissions(views, fs::Permissions::from_mode(0o777)).unwrap();
+    let err = recover(&home.store, &home.layout, &NoPackages).unwrap_err();
+    assert!(err.to_string().contains("harness.d"), "{err}");
+    assert!(home.views().iter().any(|v| v.starts_with("000003")));
+    fs::set_permissions(views, fs::Permissions::from_mode(0o755)).unwrap();
+    recover(&home.store, &home.layout, &NoPackages).unwrap();
+    home.assert_untouched(2);
 }
