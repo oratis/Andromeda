@@ -713,6 +713,7 @@ async fn a_checkpoint_that_does_not_fit_its_log_is_never_resumed() {
         by: andromeda_core::Principal::Operator,
         at: now(),
         message: None,
+        cascade: vec![],
     });
     for (name, cp) in [
         ("lags", with(&untainted, &after)),

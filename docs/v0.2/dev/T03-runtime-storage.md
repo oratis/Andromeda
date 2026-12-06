@@ -286,7 +286,7 @@ pub struct SessionState {
 
 | 事件 | `data` |
 |---|---|
-| `session.created` | `origin`（种类名）、`parent`、`mode`、`envelope`、`grants`（条数）、`expires_at`、`rules_digest`、`posture_digest`、`client_ref`、`inherited_taint` |
+| `session.created` | `origin`（种类名）、`parent`、`mode`、`envelope`（信封 ID）、`grants`（条数）、`expires_at`、`rules_digest`、`posture_digest`、`client_ref`、`inherited_taint`（条数）、`allocation`（子代理从父会话划走的量，Q14 (b)） |
 | `session.tainted` | `sources[]`、`via_child`、`total_sources`、`dropped` |
 | `session.closed` | `reason`、`by`、`cascade[]` |
 | `session.resigned`（待注册，§10） | `reason`、`old_envelope`、`new_envelope`、`grants` |
@@ -590,6 +590,36 @@ pub enum SessionError {
 `ApprovalRequest` 的字段与 T04 `NewApproval` 一一对应：`session`、`call`、`summary`（harness 的原文，界面标为“来自 agent 的说明”）、`details = {subject, actions_rendered}`、
 `digest`（T02 `Verdict.approval` 的摘要）、`risk`、`taint`、`ttl_seconds`（默认 900，§5）。
 
+**现状（T03-7 第一部分）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs) 与 [`sessions/ports.rs`](../../../crates/andromeda-runtime/src/sessions/ports.rs)，
+测试在 [`tests/session_service.rs`](../../../crates/andromeda-runtime/tests/session_service.rs)（真实的卷、写者、审计与账本，签发器走 T02 `envelope_spec`）。
+`authorize`、`record_outcome`、`model_call`、`exec_started` 与执行器的 `CallStore` 适配随第二部分。与上文接口的差别：
+
+- `EnvelopeIssuer::issue` 返回 `Issued { envelope, allocation, lendings }`：子代理从父会话与各父授权划走的量（Q14 (b)）。`lendings` 把 T02 的 `GrantSpec.allocated_from` 对上签发器分配的子授权 ID，
+  只有签发器知道这个对应。`IssueRequest.parent` 为 `ParentUsage { envelope, usage, grant_usage, depth }`（父方用量含打开的子会话占着的划拨）。`verify_envelope` 返回 `bool`；`sign_grants` 随 T03-16。
+- `SessionService::start(dirs, writer, audit, usage, issuer, ctx, cfg, index, now)` 取代 `new(storage, …)`，在 `SessionDirs::recover` 与 `UsageStore::recover` 之后调用，
+  并按 §4.5 对账：子会话已不打开的划拨，已关闭的按其实际用量、损坏的按划拨量、从未存在的按账本里的量结算（`reconciled`）。各方法多一个 `now` 参数，便于测试。
+- **创建子代理**：父会话必须打开且由 harness 创建，请求方也必须是 harness；父会话在签发与划拨之间一直锁着，所以父方用量在两者之间不会变。
+  `allocate_if` 的检查再确认一次父会话与各父授权此刻仍够（调用计数 + 账本），不够返回 `ParentBudget`（429 `budget_exhausted`，`dimension = "parent_budget"`）。
+  划拨成功后才建目录、写 `opened`；写入失败时立即按 0 退回划拨（退不成的由下次启动对账）。子会话继承父会话的污点来源。会话上限把正在创建的会话也算进去。
+  父会话在某个它以正数限额的维度上剩不到 2（一半向下取整为 0，子会话在那里会拿到 0）时，签发前就返回 `ParentBudget`，不建零预算的子会话（Track C 的要求 (e)）；
+  父会话模板本身限为 0 的维度（如 `wall_seconds = 0`）不算。父会话或它的任一祖先正在级联关闭时返回 `ParentUnavailable`（在父会话锁内检查）。
+- **关闭**：开始时先把本会话记为“正在关闭”，此后它下面不能再建子会话；然后按深度从深到浅关闭全部打开的子孙（`parent_closed`，由 kernel 关闭），
+  每个会话只在**没有打开的子会话**时才关闭（在它的锁内检查；子会话在父会话锁内建成并登记），否则留到下一轮，直到没有子孙为止，最后关闭本会话。
+  所以关闭开始前刚建成的子会话也先于它的父会话关闭并结算，父方不会替孙会话的划拨付账。每个子代理关闭后按实际用量结算它的划拨，父方只承担用掉的部分。
+  关闭后立即写检查点、释放写者日志并把目录移到 `closed/`（§4.9.4 第 2 步只剩处理崩溃留下的目录）；之后到达的 `tainted` 经 `reopen_closed` 追加。
+  重复关闭返回原关闭信息（`cascade` 记在 `ClosedInfo` 里），`audit_seq` 为空；等在锁上时会话已被另一次关闭关掉的，同样得到原关闭信息，而不是 503。
+- **启动对账**的顺序：从最深的子会话开始（§4.5），先结算子会话本身不再出借的划拨。
+- **请求跑完为止**：`create`、`close`、`taint` 在自己的任务里运行，调用方（HTTP 连接）中途离开也不会停在写入与内存更新之间。
+- **污点**：写入全部提交的来源（同步），已关闭的会话也接受；向上追加到每个仍打开的祖先（`via_child`），中间已关闭的祖先跳过、继续向上。
+  对 `closed/` 下日志的迟到追加按会话加锁（从载入已关闭的状态到释放日志），两个并发的迟到追加不会从同一个 head 写。
+  `reference` 与关闭的 `message` 落盘前去掉控制字符（§4.13）；与已存密钥值比对替换为 `[REDACTED:<名>]` 需要 T05 的匹配器，由 T04 接入时补上。
+  向祖先的传播是每个会话一个事务：崩溃落在中间时，较高的祖先可能没有这条污点（失败方向是放宽），整体一个多日志事务留给 T03-12 的崩溃注入一起做。
+  审计 `session.tainted.data` 为 `sources[]`（`kind`、`reference`、`call`）、`via_child`、`total_sources`、`dropped`；`session.created.data` 按 §4.4.1，另加 `allocation`。
+- **载入**：首次使用或写者 epoch 变化后载入；epoch 变化时写者仍持有日志，用只校验的 `read_open` 重读。信封验签失败或授权超过 256 条时写 `session.closed{reason:"corrupt"}`、
+  `mark_corrupt`，之后 `GET` 返回 `SessionView::Corrupt { id }`。`children` 取自打开会话的索引，已关闭的子会话不列出。
+- **留给 T03-8**：重签带 `usage_carry` 时，子代理授权的新 ID 要接上它的划拨（结算时按搬移后的授权取用量）；`maintain` 的过期关闭用 `close(Principal::Kernel, …)`（原因 `expired`）；
+  `maintain` 第 3 步按保留期删除 `closed/` 下的目录时，要先取得该会话的迟到追加锁，不删除正被追加的日志。
+
 #### 4.7.3 错误到 HTTP 的映射
 
 | 错误 | HTTP | 码 |
@@ -599,7 +629,7 @@ pub enum SessionError {
 | `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`（`details.reason` 区分） |
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
-| `TooManySessions`、`TooDeep` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"` 或 `"subagent_depth"`（暂用，§10 建议专用码） |
+| `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
 | `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
 
 #### 4.7.4 离线接口（T10）
@@ -946,7 +976,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-9 | 用量账本：预留与结算、恢复、聚合、`model_call`、`exec_started`、`UsageTicket` | T03-4、T01-5 | M1 | 3 人日 |
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |
-| T03-12 | 崩溃注入套件、属性测试、并发压测 | T03-4 至 T03-9 | M1 | 4 人日 |
+| T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试 | T03-4 至 T03-9 | M1 | 4 人日 |
 | T03-13 | 基准：在 M0 测量环境跑并写回 §4.12 | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
