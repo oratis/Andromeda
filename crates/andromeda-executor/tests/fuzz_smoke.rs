@@ -311,6 +311,18 @@ fn every_golden_file_and_frame_type_is_a_seed() {
         [1, 2, 3, 4, 5, 6],
         "every frame type"
     );
+    // And the frames entry point reads each of them, the terminal's `0x06`
+    // in the terminal mode (#271 review: pipe-mode readers refused it at
+    // the header, so the terminal mode's readers had no coverage).
+    let read: std::collections::BTreeSet<u8> = seeds
+        .iter()
+        .flat_map(|seed| fuzzing::frames_read(seed))
+        .collect();
+    assert_eq!(
+        read.into_iter().collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6],
+        "every frame type read"
+    );
 }
 
 #[test]

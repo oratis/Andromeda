@@ -16,9 +16,14 @@ use crate::launcher::spec::SpawnSpec;
 use crate::package::accounts::{AccountFiles, Rules};
 use crate::package::preflight::{self, Protected};
 use crate::package::{AptSpec, launch_plan};
-use crate::proto::{ClientMessage, Direction, Frame, FrameDecoder, HelperMessage, ReadFrameError};
+use crate::proto::{
+    ClientMessage, Direction, Frame, FrameDecoder, HelperMessage, ReadFrameError, StreamMode,
+};
 
 const DIRECTIONS: [Direction; 2] = [Direction::ToHelper, Direction::ToClient];
+/// A connection's two stream modes: pipes, and a terminal (`0x06` frames,
+/// T06-18). The helper reads each with the mode its spawn chose.
+const MODES: [StreamMode; 2] = [StreamMode::Pipe, StreamMode::Pty];
 
 /// How a frame reader saw a stream: the frames up to the first error,
 /// and whether the stream then ended cleanly between frames.
@@ -28,27 +33,59 @@ struct Reading {
     clean: bool,
 }
 
-/// The three frame readers on one stream, in both directions: the
+/// The three frame readers on one stream, in both directions and both
+/// stream modes (pipes, and a terminal's, which the helper uses for a PTY
+/// connection; #271 review: the terminal mode had no coverage): the
 /// incremental decoder fed all at once and in pieces whose size the input
-/// picks, the blocking `proto::read_frame` and the helper's async
-/// `spawner::codec::read_frame`. All see the same frames and agree on a
-/// clean end, and every frame encodes back to the bytes it came from.
+/// picks, the blocking `proto::read_frame_in` and the helper's async
+/// `spawner::codec::read_frame_in`. All see the same frames and agree on a
+/// clean end, every frame is one the mode allows, and every frame encodes
+/// back to the bytes it came from.
 pub fn frames(data: &[u8]) {
-    for direction in DIRECTIONS {
-        let whole = decode(direction, &[data]);
+    let _ = frames_read(data);
+}
+
+/// [`frames`], returning the frame types it read: the smoke test checks
+/// that the seeds reach every one, `0x06` included.
+#[must_use]
+pub fn frames_read(data: &[u8]) -> BTreeSet<u8> {
+    let mut seen = BTreeSet::new();
+    for mode in MODES {
+        for direction in DIRECTIONS {
+            seen.extend(frames_in(data, direction, mode));
+        }
+    }
+    seen
+}
+
+fn frames_in(data: &[u8], direction: Direction, mode: StreamMode) -> Vec<u8> {
+    {
+        let whole = decode(direction, mode, &[data]);
         let step = usize::from(data.first().copied().unwrap_or(1)).max(1);
         let pieces: Vec<&[u8]> = data.chunks(step).collect();
         assert_eq!(
-            decode(direction, &pieces),
+            decode(direction, mode, &pieces),
             whole,
             "chunking changed the frames"
         );
-        assert_eq!(read_blocking(direction, data), whole, "proto::read_frame");
-        assert_eq!(read_async(direction, data), whole, "codec::read_frame");
+        assert_eq!(
+            read_blocking(direction, mode, data),
+            whole,
+            "proto::read_frame_in"
+        );
+        assert_eq!(
+            read_async(direction, mode, data),
+            whole,
+            "codec::read_frame_in"
+        );
         let mut offset = 0;
         for frame in &whole.frames {
+            assert!(
+                frame.frame_type().allowed_in(mode),
+                "a frame the mode does not allow was read"
+            );
             let bytes = frame
-                .encode(direction)
+                .encode_in(direction, mode)
                 .expect("a decoded frame encodes again");
             assert_eq!(
                 data.get(offset..offset + bytes.len()),
@@ -58,11 +95,12 @@ pub fn frames(data: &[u8]) {
             offset += bytes.len();
         }
         assert_eq!(whole.clean, offset == data.len(), "a clean end is the end");
+        whole.frames.iter().map(|f| f.frame_type() as u8).collect()
     }
 }
 
-fn decode(direction: Direction, pieces: &[&[u8]]) -> Reading {
-    let mut decoder = FrameDecoder::new(direction);
+fn decode(direction: Direction, mode: StreamMode, pieces: &[&[u8]]) -> Reading {
+    let mut decoder = FrameDecoder::new_in(direction, mode);
     let mut frames = Vec::new();
     for piece in pieces {
         decoder.push(piece);
@@ -83,10 +121,10 @@ fn decode(direction: Direction, pieces: &[&[u8]]) -> Reading {
     Reading { frames, clean }
 }
 
-fn read_blocking(direction: Direction, mut data: &[u8]) -> Reading {
+fn read_blocking(direction: Direction, mode: StreamMode, mut data: &[u8]) -> Reading {
     let mut frames = Vec::new();
     loop {
-        match crate::proto::read_frame(&mut data, direction) {
+        match crate::proto::read_frame_in(&mut data, direction, mode) {
             Ok(Some(frame)) => frames.push(frame),
             Ok(None) => {
                 return Reading {
@@ -107,13 +145,15 @@ fn read_blocking(direction: Direction, mut data: &[u8]) -> Reading {
 
 /// A byte slice is always ready, so the future finishes on its first poll;
 /// a `Pending` here would be a reader that waits for nothing.
-fn read_async(direction: Direction, mut data: &[u8]) -> Reading {
+fn read_async(direction: Direction, mode: StreamMode, mut data: &[u8]) -> Reading {
     let mut frames = Vec::new();
     let mut cx = Context::from_waker(Waker::noop());
     loop {
-        let read = pin!(crate::spawner::codec::read_frame(&mut data, direction));
+        let read = pin!(crate::spawner::codec::read_frame_in(
+            &mut data, direction, mode
+        ));
         let Poll::Ready(result) = read.poll(&mut cx) else {
-            panic!("codec::read_frame waited on a ready reader");
+            panic!("codec::read_frame_in waited on a ready reader");
         };
         match result {
             Ok(Some(frame)) => frames.push(frame),
