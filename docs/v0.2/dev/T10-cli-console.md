@@ -451,7 +451,7 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 
 “待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
 
-现状（T10-13 的 `gen` 与 `change`，[`cmd/generation.rs`](../../../crates/andromeda-cli/src/cmd/generation.rs)、[`cmd/change.rs`](../../../crates/andromeda-cli/src/cmd/change.rs)；`session` 另提）：
+现状（T10-13 的 `gen` 与 `change`，[`cmd/generation.rs`](../../../crates/andromeda-cli/src/cmd/generation.rs)、[`cmd/change.rs`](../../../crates/andromeda-cli/src/cmd/change.rs)；`session` 见 §4.6.6）：
 
 - 按 T08 §4.10–§4.11 的线上格式。代际的 `meta.json` 以 T08-11（#244）的 `store::generation::Meta` 为准，差异的 `files` 以 T08-12（#222）的预览格式为准，
   变更来源以 T08-7（#269）为准。`andromedad` 的路由还没有接上这些端点，对真守护进程今天得到 404（退出 7）。
@@ -526,6 +526,11 @@ $ andromeda stop --reason "可疑的外发请求"
 紧急停止已启用（15:04:05Z）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
 待确认事项在停止期间只能拒绝。恢复：andromeda resume
 ```
+
+现状（T10-13 的 `session`，[`cmd/session.rs`](../../../crates/andromeda-cli/src/cmd/session.rs)）：`session show ID [--calls N]` 读 `GET /v2/sessions/{id}?calls=N`（T03 §4.7），
+给出状态、创建者、来源、模式、创建与到期时间、`client_ref`、污点来源、各维度的用量与预算、关闭信息，以及最近的调用（时间、调用前 8 位、工具、判定与结果）；按损坏关闭的会话只给第一行。
+`session close ID [--message TEXT]`（说明至多 200 个字符，超出为用法错误且不发请求）发 `POST /v2/sessions/{id}/close`，说明一并关闭了几个子代理会话；重复关闭说“之前已关闭”。
+会话 ID 从审计或待确认事项里取（没有列表端点，§11 第 2 条）。每个字段先过 `sanitize_line`。测试：`tests/session.rs`。
 
 `stop` 不提问：它必须一条命令立即生效。`resume` 要求输入确认码。语义见 [F07 §3.9](./F07-recovery-update.md)。
 

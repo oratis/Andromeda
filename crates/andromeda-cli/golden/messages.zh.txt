@@ -204,6 +204,22 @@
 [Change::BadPath] /tmp/new/andromeda/x：路径不是 UTF-8，或长于 512 字节
 [Change::BadTitle] 标题须为 1–120 个字符
 [Change::Unreadable] 无法读取 /tmp/new/andromeda：Permission denied (os error 13)
+[Session::Head] 会话 7c3e0000-0000-4000-8000-000000000000 · open · 创建者 harness · 来源 interactive · 模式 auto
+[Session::Head] 会话 7c3e0000 · corrupt
+[Session::Times] 创建于 2026-12-03T15:04:05Z · 到期 2026-12-04T03:04:05Z · lisa:sess_8f2a
+[Session::Times] 创建于 2026-12-03T15:04:05Z
+[Session::Taint] 污点：web https://example.com
+[Session::Taint] 污点：无
+[Session::Usage] 用量/预算：uses 3/20000 · requests 12/5000
+[Session::Closed] 已于 2026-12-03T16:00:00Z 由 operator 关闭（operator）：done
+[Session::Closed] 已于 2026-12-03T16:00:00Z 由 harness 关闭（harness）
+[Session::Calls] 最近 2 次调用（共 14 次）：
+[Session::Calls] 最近 1 次调用：
+[Session::Call]   2026-12-03T15:21:07Z  7979a783  bash  allow → succeeded
+[Session::Call]   2026-12-03T15:21:07Z  8a8b0000  web_fetch  ask
+[Session::ClosedNow] 已关闭会话 7c3e0000，连同 2 个子代理会话。
+[Session::ClosedNow] 会话 7c3e0000 之前已关闭。
+[Session::MessageTooLong] 说明最多 200 个字符
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

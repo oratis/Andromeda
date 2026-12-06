@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::{
     ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg,
-    Step, Who,
+    SessionMsg, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -274,6 +274,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Keys(message) => keys(message),
         Msg::Gen(message) => generation(message),
         Msg::Change(message) => change(message),
+        Msg::Session(message) => session(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -1172,4 +1173,78 @@ fn change(message: &ChangeMsg) -> String {
 
 fn bytes_text(value: u64) -> String {
     super::bytes(value)
+}
+
+/// `andromeda session` (T10-13).
+fn session(message: &SessionMsg) -> String {
+    match message {
+        SessionMsg::Head {
+            id,
+            state,
+            created_by,
+            origin,
+            mode,
+        } => {
+            let mut line = format!("Session {id} · {state}");
+            for (label, value) in [
+                ("created by", created_by),
+                ("origin", origin),
+                ("mode", mode),
+            ] {
+                if let Some(value) = value {
+                    let _ = write!(line, " · {label} {value}");
+                }
+            }
+            line
+        }
+        SessionMsg::Times {
+            created,
+            expires,
+            client_ref,
+        } => {
+            let mut line = format!("created {created}");
+            if let Some(expires) = expires {
+                let _ = write!(line, " · expires {expires}");
+            }
+            if let Some(client_ref) = client_ref {
+                let _ = write!(line, " · {client_ref}");
+            }
+            line
+        }
+        SessionMsg::Taint { sources } if sources.is_empty() => "taint: none".to_owned(),
+        SessionMsg::Taint { sources } => format!("taint: {sources}"),
+        SessionMsg::Usage { line } => format!("use/budget: {line}"),
+        SessionMsg::Closed {
+            at,
+            by,
+            reason,
+            message,
+        } => match message {
+            Some(message) => format!("closed {at} by {by} ({reason}): {message}"),
+            None => format!("closed {at} by {by} ({reason})"),
+        },
+        SessionMsg::Calls {
+            shown,
+            total: Some(total),
+        } => format!("last {shown} of {total} calls:"),
+        SessionMsg::Calls { shown, total: None } => format!("last {shown} calls:"),
+        SessionMsg::Call {
+            at,
+            tool,
+            effect,
+            outcome,
+            call,
+        } => match outcome {
+            Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
+            None => format!("  {at}  {call}  {tool}  {effect}"),
+        },
+        SessionMsg::ClosedNow {
+            id, again: true, ..
+        } => format!("Session {id} was closed already."),
+        SessionMsg::ClosedNow { id, cascade: 0, .. } => format!("Session {id} is closed."),
+        SessionMsg::ClosedNow { id, cascade, .. } => {
+            format!("Session {id} is closed, with {cascade} subagent sessions.")
+        }
+        SessionMsg::MessageTooLong => "the message must be at most 200 characters".to_owned(),
+    }
 }

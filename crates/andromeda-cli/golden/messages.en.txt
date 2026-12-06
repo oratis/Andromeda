@@ -204,6 +204,22 @@
 [Change::BadPath] /tmp/new/andromeda/x: the path is not UTF-8 or is longer than 512 bytes
 [Change::BadTitle] the title must be 1-120 characters
 [Change::Unreadable] cannot read /tmp/new/andromeda: Permission denied (os error 13)
+[Session::Head] Session 7c3e0000-0000-4000-8000-000000000000 · open · created by harness · origin interactive · mode auto
+[Session::Head] Session 7c3e0000 · corrupt
+[Session::Times] created 2026-12-03T15:04:05Z · expires 2026-12-04T03:04:05Z · lisa:sess_8f2a
+[Session::Times] created 2026-12-03T15:04:05Z
+[Session::Taint] taint: web https://example.com
+[Session::Taint] taint: none
+[Session::Usage] use/budget: uses 3/20000 · requests 12/5000
+[Session::Closed] closed 2026-12-03T16:00:00Z by operator (operator): done
+[Session::Closed] closed 2026-12-03T16:00:00Z by harness (harness)
+[Session::Calls] last 2 of 14 calls:
+[Session::Calls] last 1 calls:
+[Session::Call]   2026-12-03T15:21:07Z  7979a783  bash  allow → succeeded
+[Session::Call]   2026-12-03T15:21:07Z  8a8b0000  web_fetch  ask
+[Session::ClosedNow] Session 7c3e0000 is closed, with 2 subagent sessions.
+[Session::ClosedNow] Session 7c3e0000 was closed already.
+[Session::MessageTooLong] the message must be at most 200 characters
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it

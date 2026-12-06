@@ -116,6 +116,11 @@ enum Command {
         #[command(subcommand)]
         command: cmd::change::ChangeCommand,
     },
+    /// One session: show it, or close it with its subagents (operator).
+    Session {
+        #[command(subcommand)]
+        command: cmd::session::SessionCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -591,6 +596,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Gen { command } => cmd::generation::run(&context, &command),
         Command::Change { command } => cmd::change::run(&context, &command),
+        Command::Session { command } => cmd::session::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
