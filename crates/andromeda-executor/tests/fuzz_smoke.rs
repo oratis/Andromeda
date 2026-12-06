@@ -192,11 +192,12 @@ fn leaf(rng: &mut Rng) -> Value {
 fn random_frames(rng: &mut Rng) -> Vec<u8> {
     let mut out = Vec::new();
     for _ in 0..=rng.below(6) {
-        let frame = match rng.below(5) {
+        let frame = match rng.below(6) {
             0 => Frame::Control(String::from_utf8_lossy(&rng.bytes(64)).into_owned()),
             1 => Frame::Stdout(rng.bytes(64)),
             2 => Frame::Stderr(rng.bytes(64)),
             3 => Frame::Stdin(rng.bytes(64)),
+            4 => Frame::Pty(rng.bytes(64)),
             _ => Frame::StdinClose,
         };
         let direction = if rng.chance(2) {
@@ -267,6 +268,49 @@ fn every_found_crash_stays_fixed() {
         target(data);
         fuzzing::all(data);
     }
+}
+
+/// A new golden file or frame type becomes a seed (#199 follow-up: the
+/// terminal's `0x06` frame and `resize` came after the seeds).
+#[test]
+fn every_golden_file_and_frame_type_is_a_seed() {
+    let seeds = fuzzing::seeds();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .expect("tests/golden")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        fuzzing::golden_names(),
+        "every golden file is a seed"
+    );
+    for name in &files {
+        let text = std::fs::read(dir.join(name)).expect("a golden file");
+        assert!(seeds.contains(&text), "{name} is not a seed");
+    }
+    // Seeds that are one encoded frame: length, type, payload.
+    let types: std::collections::BTreeSet<u8> = seeds
+        .iter()
+        .filter(|seed| {
+            seed.len() > 4
+                && u32::from_be_bytes([seed[0], seed[1], seed[2], seed[3]]) as usize
+                    == seed.len() - 4
+        })
+        .map(|seed| seed[4])
+        .collect();
+    assert_eq!(
+        types.into_iter().collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6],
+        "every frame type"
+    );
 }
 
 #[test]

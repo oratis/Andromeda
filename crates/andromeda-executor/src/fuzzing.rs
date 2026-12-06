@@ -296,18 +296,58 @@ pub fn all(data: &[u8]) {
     selfcheck_args(data);
 }
 
-const GOLDENS: [&str; 10] = [
-    include_str!("../tests/golden/apt.json"),
-    include_str!("../tests/golden/apt_done.json"),
-    include_str!("../tests/golden/apt_phase.json"),
-    include_str!("../tests/golden/exec_wire.ndjson"),
-    include_str!("../tests/golden/exit.json"),
-    include_str!("../tests/golden/hello.json"),
-    include_str!("../tests/golden/hello_ok.json"),
-    include_str!("../tests/golden/kill_all_ok.json"),
-    include_str!("../tests/golden/spawn.json"),
-    include_str!("../tests/golden/started.json"),
+/// Every golden file of `tests/golden`, by name (the smoke test checks none
+/// is missing).
+const GOLDENS: [(&str, &str); 13] = [
+    ("apt.json", include_str!("../tests/golden/apt.json")),
+    (
+        "apt_done.json",
+        include_str!("../tests/golden/apt_done.json"),
+    ),
+    (
+        "apt_phase.json",
+        include_str!("../tests/golden/apt_phase.json"),
+    ),
+    (
+        "exec_wire.ndjson",
+        include_str!("../tests/golden/exec_wire.ndjson"),
+    ),
+    ("exit.json", include_str!("../tests/golden/exit.json")),
+    ("hello.json", include_str!("../tests/golden/hello.json")),
+    (
+        "hello_ok.json",
+        include_str!("../tests/golden/hello_ok.json"),
+    ),
+    (
+        "kill_all_ok.json",
+        include_str!("../tests/golden/kill_all_ok.json"),
+    ),
+    (
+        "pty_written.json",
+        include_str!("../tests/golden/pty_written.json"),
+    ),
+    ("resize.json", include_str!("../tests/golden/resize.json")),
+    ("spawn.json", include_str!("../tests/golden/spawn.json")),
+    (
+        "spawn_pty.json",
+        include_str!("../tests/golden/spawn_pty.json"),
+    ),
+    ("started.json", include_str!("../tests/golden/started.json")),
 ];
+
+/// The names of the golden files the seeds hold.
+#[must_use]
+pub fn golden_names() -> Vec<&'static str> {
+    GOLDENS.iter().map(|(name, _)| *name).collect()
+}
+
+fn golden(name: &str) -> &'static str {
+    GOLDENS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, text)| *text)
+        .expect("a golden file the seeds hold")
+}
 
 /// A golden request without its `type`, as a spec file carries it.
 fn request(golden: &str) -> Value {
@@ -320,7 +360,7 @@ fn request(golden: &str) -> Value {
 
 fn apt_spec(phase: &str, archive: Option<&str>) -> Value {
     json!({
-        "request": request(GOLDENS[0]),
+        "request": request(golden("apt.json")),
         "phase": phase,
         "resolved": {
             "launch_id": "6c1f2b9e-0a3d-4e5f-8a7b-9c0d1e2f3a4b",
@@ -335,13 +375,14 @@ fn apt_spec(phase: &str, archive: Option<&str>) -> Value {
 }
 
 /// Valid inputs for every entry point: the golden files, each as a
-/// control frame and all of them as one stream, the data frames, a spawn
-/// and an apt spec, proxy heads, a listing, account files and selfcheck
+/// control frame and all of them as one stream, the data frames (a
+/// terminal's both ways too), a spawn spec with pipes and one with a
+/// terminal, apt specs, proxy heads, a listing, account files and selfcheck
 /// arguments. The smoke test mutates these; `examples/fuzz_seeds.rs`
 /// writes them as the cargo-fuzz corpus.
 #[must_use]
 pub fn seeds() -> Vec<Vec<u8>> {
-    let mut seeds: Vec<Vec<u8>> = GOLDENS.iter().map(|g| g.as_bytes().to_vec()).collect();
+    let mut seeds: Vec<Vec<u8>> = GOLDENS.iter().map(|(_, g)| g.as_bytes().to_vec()).collect();
     seeds.extend(frame_seeds());
     seeds.extend(spec_seeds());
     seeds.extend(text_seeds().into_iter().map(String::into_bytes));
@@ -352,7 +393,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
 /// and one stream to the helper with all of them.
 fn frame_seeds() -> Vec<Vec<u8>> {
     let mut texts: Vec<String> = Vec::new();
-    for golden in GOLDENS {
+    for (_, golden) in GOLDENS {
         if golden.starts_with("{\"event\"") {
             texts.extend(golden.lines().map(str::to_owned));
         }
@@ -375,6 +416,15 @@ fn frame_seeds() -> Vec<Vec<u8>> {
         (Frame::StdinClose, Direction::ToHelper),
         (Frame::Stdout(b"output\n".to_vec()), Direction::ToClient),
         (Frame::Stderr(Vec::new()), Direction::ToClient),
+        // A terminal's keyboard input and screen (T06-18).
+        (
+            Frame::Pty(b"ls -l\r\x03\x1b[A".to_vec()),
+            Direction::ToHelper,
+        ),
+        (
+            Frame::Pty(b"\x1b[1;32m$ \x1b[0m".to_vec()),
+            Direction::ToClient,
+        ),
     ] {
         let bytes = frame.encode(direction).expect("a data frame encodes");
         if direction == Direction::ToHelper {
@@ -386,31 +436,35 @@ fn frame_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
-/// A spawn spec and an apt spec for three phases, all valid.
+/// A spawn spec with pipes, one with a terminal, and an apt spec for three
+/// phases, all valid.
 fn spec_seeds() -> Vec<Vec<u8>> {
-    let spawn = json!({
-        "request": request(GOLDENS[8]),
-        "resolved": {
-            "uid": 1000,
-            "gid": 1000,
-            "groups": [953],
-            "cgroup_dir": "/sys/fs/cgroup/andromeda/exec/3f0c9a1e",
-            "rlimits": {"nofile": 65536, "nproc": null, "as": null},
-            "oom_score_adj": 1000,
-            "egress_tier": "deny_all",
-            "landlock": {
-                "read": ["/usr", "/etc"],
-                "write": ["/workspace/app"],
-                "devices": ["/dev/null"],
-                "exclude": ["/workspace/.git"],
-                "scopes": ["signal"],
-                "connect_ports": [7780],
+    let spawn = |golden_name| {
+        json!({
+            "request": request(golden(golden_name)),
+            "resolved": {
+                "uid": 1000,
+                "gid": 1000,
+                "groups": [953],
+                "cgroup_dir": "/sys/fs/cgroup/andromeda/exec/3f0c9a1e",
+                "rlimits": {"nofile": 65536, "nproc": null, "as": null},
+                "oom_score_adj": 1000,
+                "egress_tier": "deny_all",
+                "landlock": {
+                    "read": ["/usr", "/etc"],
+                    "write": ["/workspace/app"],
+                    "devices": ["/dev/null"],
+                    "exclude": ["/workspace/.git"],
+                    "scopes": ["signal"],
+                    "connect_ports": [7780],
+                },
             },
-        },
-    });
+        })
+    };
     let archive = "/var/cache/apt/archives/jq_1.7.1-6_arm64.deb";
     [
-        spawn,
+        spawn("spawn.json"),
+        spawn("spawn_pty.json"),
         apt_spec("download", None),
         apt_spec("preflight", Some(archive)),
         apt_spec("install", None),
