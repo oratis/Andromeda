@@ -47,7 +47,7 @@ pub(super) enum CountKey {
     Day,
     Month,
     UnattributedDay,
-    OriginDay(&'static str),
+    OriginDay(String),
     /// A token's own budget: its use lives in memory only (§4.8.2).
     Token(Uuid),
 }
@@ -74,7 +74,7 @@ pub(super) struct Scope {
     name: &'static str,
     /// `details.key`: the day, the month, or the token id.
     key: String,
-    origin: Option<&'static str>,
+    origin: Option<String>,
     count: CountKey,
     /// The ledger total it is checked against; `None` for a token.
     ledger: Option<LedgerKey>,
@@ -99,7 +99,8 @@ pub(super) fn origin_of(token: &TokenMatch) -> Option<&'static str> {
 /// origin is known, and the token's own budget if it has one.
 pub(super) fn scopes(
     budgets: &Budgets,
-    attribution: Attribution,
+    attribution: &Attribution,
+    origin: Option<&str>,
     token: &TokenMatch,
     now: DateTime<Utc>,
 ) -> Vec<Scope> {
@@ -136,6 +137,9 @@ pub(super) fn scopes(
         },
     ];
     match attribution {
+        // A session's own budget is T02's (its verdict); the unattributed
+        // day is for requests without one.
+        Attribution::Session { .. } => {}
         Attribution::Unattributed { .. } => scopes.push(Scope {
             name: "unattributed_day",
             key: day_key.clone(),
@@ -146,12 +150,12 @@ pub(super) fn scopes(
             resets_at: tomorrow,
         }),
     }
-    if let Some(origin) = origin_of(token) {
+    if let Some(origin) = origin {
         scopes.push(Scope {
             name: "origin_day",
             key: day_key,
-            origin: Some(origin),
-            count: CountKey::OriginDay(origin),
+            origin: Some(origin.to_owned()),
+            count: CountKey::OriginDay(origin.to_owned()),
             ledger: Some(LedgerKey::OriginDay(origin.to_owned(), today)),
             budget: budgets
                 .origin_daily
@@ -307,7 +311,7 @@ fn scope_details(scope: &Scope) -> Map<String, Value> {
     let mut details = Map::new();
     details.insert("scope".to_owned(), json!(scope.name));
     details.insert("key".to_owned(), json!(scope.key));
-    if let Some(origin) = scope.origin {
+    if let Some(origin) = &scope.origin {
         details.insert("origin".to_owned(), json!(origin));
     }
     details
@@ -324,7 +328,7 @@ fn exhausted(scope: &Scope, which: BudgetDimension, used: &Usage, now: DateTime<
         "day" => "daily".to_owned(),
         "month" => "monthly".to_owned(),
         "unattributed_day" => "daily unattributed".to_owned(),
-        "origin_day" => format!("daily {}", scope.origin.unwrap_or("origin")),
+        "origin_day" => format!("daily {}", scope.origin.as_deref().unwrap_or("origin")),
         _ => "this run's".to_owned(),
     };
     let mut message = format!("{whose} {name} budget exhausted ({used} / {limit})");
@@ -459,8 +463,7 @@ pub(super) fn report(
         ),
     ];
     for (origin, budget) in &budgets.origin_daily {
-        // The gateway counts in flight only the origin it can tell.
-        let in_flight = (origin == "heartbeat").then_some(CountKey::OriginDay("heartbeat"));
+        let in_flight = Some(CountKey::OriginDay(origin.clone()));
         scopes.push((
             "origin_day",
             day.clone(),
