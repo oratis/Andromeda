@@ -36,6 +36,10 @@ pub const POLICY_RC_D: &str = "/usr/sbin/policy-rc.d";
 /// The capabilities an apt phase keeps (bounding, permitted, effective,
 /// inheritable), lowercase without `CAP_`.
 pub const APT_CAPS: [&str; 5] = ["chown", "dac_override", "fowner", "fsetid", "setfcap"];
+/// [`APT_CAPS`] as the kernel's capability bits (`CAP_CHOWN` 0,
+/// `CAP_DAC_OVERRIDE` 1, `CAP_FOWNER` 3, `CAP_FSETID` 4, `CAP_SETFCAP` 31),
+/// as `/proc/self/status` shows them.
+pub const APT_CAP_BITS: u64 = 1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 31;
 /// `applied.seccomp.policy` of an apt phase: `standard` without `AF_UNIX`.
 pub const SECCOMP_POLICY: &str = "package-manager";
 /// `oom_score_adj` of an apt phase: dies before `andromedad`, after tools.

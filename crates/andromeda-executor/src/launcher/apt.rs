@@ -271,3 +271,17 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         exit: EXIT_LAUNCH_FAILED,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_kept_set_matches_the_published_bits() {
+        assert_eq!(super::KEEP.bits(), crate::package::APT_CAP_BITS);
+        let mut names: Vec<String> = super::KEEP
+            .iter_names()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        assert_eq!(names, crate::package::APT_CAPS);
+    }
+}

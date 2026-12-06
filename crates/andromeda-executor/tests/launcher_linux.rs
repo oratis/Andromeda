@@ -1554,6 +1554,7 @@ fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
         seccomp: Some(andromeda_executor::launcher::selfcheck::filter_count().unwrap_or(0)),
         egress: false,
         dns: false,
+        package_manager: None,
     };
     SelfcheckTree {
         base,
@@ -1665,6 +1666,7 @@ fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
         seccomp: None,
         egress: false,
         dns: false,
+        package_manager: None,
     };
     let output = Command::new(&tree.bin)
         .arg("selfcheck")

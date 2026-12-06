@@ -29,6 +29,13 @@ pub const DNS: &str = "dns";
 /// Not run inside the sandbox: the launcher could not join the spawn's
 /// cgroup, so the delegation is not usable (#142 review).
 pub const CGROUP: &str = "cgroup";
+/// The apt channel (§4.4.3): root with exactly the five package-manager
+/// capabilities in all four sets, nothing ambient, `no_new_privs`.
+pub const PM_IDENTITY: &str = "pm_identity";
+/// The apt channel: no `AF_UNIX` socket or socket pair, no UDP socket.
+pub const PM_SOCKETS: &str = "pm_sockets";
+/// The apt channel: TCP connect refused to any port but the proxy's.
+pub const PM_CONNECT: &str = "pm_connect";
 /// Not a check: the selfcheck could not be started or did not report.
 pub const SPAWN: &str = "spawn";
 /// Not a check: the selftest has not run yet.
@@ -55,6 +62,9 @@ pub struct SelfcheckArgs {
     pub egress: bool,
     /// The tool account's DNS refusal (#157 decision), with `egress`.
     pub dns: bool,
+    /// The apt channel's checks, with the proxy port the plan allows: the
+    /// probe connects to the next port, which only Landlock can refuse.
+    pub package_manager: Option<u16>,
 }
 
 /// `Seccomp_filters` of the calling process (Linux 5.9 and later).
@@ -73,7 +83,12 @@ impl SelfcheckArgs {
     /// The checks these arguments ask for, in report order.
     #[must_use]
     pub fn checks(&self) -> Vec<&'static str> {
-        let mut checks = vec![UID, KERNEL_DIR];
+        let identity = if self.package_manager.is_some() {
+            PM_IDENTITY
+        } else {
+            UID
+        };
+        let mut checks = vec![identity, KERNEL_DIR];
         if self.lisa_home.is_some() {
             checks.push(LISA_HOME);
         }
@@ -89,6 +104,9 @@ impl SelfcheckArgs {
         }
         if self.dns {
             checks.push(DNS);
+        }
+        if self.package_manager.is_some() {
+            checks.extend([PM_SOCKETS, PM_CONNECT]);
         }
         checks
     }
@@ -119,6 +137,10 @@ impl SelfcheckArgs {
         if self.dns {
             args.push("--dns".to_owned());
         }
+        if let Some(port) = self.package_manager {
+            args.push("--package-manager".to_owned());
+            args.push(port.to_string());
+        }
         args
     }
 
@@ -135,6 +157,9 @@ impl SelfcheckArgs {
                 "--seccomp" => parsed.seccomp = Some(rest.next()?.parse().ok()?),
                 "--egress" => parsed.egress = true,
                 "--dns" => parsed.dns = true,
+                "--package-manager" => {
+                    parsed.package_manager = Some(rest.next()?.parse().ok()?);
+                }
                 "--kernel-dir" => {
                     parsed.kernel_dir = PathBuf::from(rest.next()?);
                     kernel = true;
@@ -280,10 +305,11 @@ pub fn run(args: &SelfcheckArgs) -> SelfcheckReport {
 mod linux {
     use std::fs::{File, OpenOptions};
     use std::io::ErrorKind;
-    use std::net::SocketAddrV4;
+    use std::net::{SocketAddr, SocketAddrV4, TcpStream};
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::time::Duration;
 
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
@@ -296,7 +322,8 @@ mod linux {
 
     use super::{
         CheckResult, DNS, DNS_PROBE, EGRESS, EGRESS_PROBE, KERNEL_DIR, LANDLOCK_WRITE, LISA_HOME,
-        SECCOMP, SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport, UID,
+        PM_CONNECT, PM_IDENTITY, PM_SOCKETS, SECCOMP, SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport,
+        UID,
     };
 
     /// A DNS query for `example.com`, so a resolver that is reached answers.
@@ -506,11 +533,72 @@ mod linux {
         }
     }
 
+    /// Root, the package-manager set in every capability set, nothing
+    /// ambient, `no_new_privs`.
+    fn pm_identity() -> Result<String, String> {
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+        let mut problems = Vec::new();
+        for ids in ["Uid", "Gid"] {
+            if status_field(&status, ids).is_none_or(|v| v.split_whitespace().any(|id| id != "0")) {
+                problems.push(format!("{ids} is not 0"));
+            }
+        }
+        let caps =
+            |name| status_field(&status, name).and_then(|v| u64::from_str_radix(&v, 16).ok());
+        for set in ["CapBnd", "CapPrm", "CapEff", "CapInh"] {
+            if caps(set) != Some(crate::package::APT_CAP_BITS) {
+                problems.push(format!("{set} is not the package-manager set"));
+            }
+        }
+        if caps("CapAmb") != Some(0) {
+            problems.push("CapAmb is not empty".to_owned());
+        }
+        if status_field(&status, "NoNewPrivs").as_deref() != Some("1") {
+            problems.push("NoNewPrivs is not set".to_owned());
+        }
+        if problems.is_empty() {
+            Ok("root with the package-manager capabilities only".to_owned())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// No UNIX socket of any kind and no UDP socket (seccomp).
+    fn pm_sockets() -> Result<String, String> {
+        let mut out = Vec::new();
+        match std::os::unix::net::UnixStream::pair() {
+            Ok(_) => return Err("socketpair(AF_UNIX) succeeded".into()),
+            Err(e) => out.push(refused("socketpair(AF_UNIX)", &e)?),
+        }
+        match std::os::unix::net::UnixDatagram::unbound() {
+            Ok(_) => return Err("socket(AF_UNIX) succeeded".into()),
+            Err(e) => out.push(refused("socket(AF_UNIX)", &e)?),
+        }
+        match std::net::UdpSocket::bind("127.0.0.1:0") {
+            Ok(_) => return Err("socket(AF_INET, SOCK_DGRAM) succeeded".into()),
+            Err(e) => out.push(refused("socket(AF_INET, SOCK_DGRAM)", &e)?),
+        }
+        Ok(out.join("; "))
+    }
+
+    /// A TCP connect to a port next to the proxy's: only Landlock's
+    /// network rule refuses it (`EACCES`); without it nothing listens there
+    /// and the answer would be `ECONNREFUSED`.
+    fn pm_connect(proxy_port: u16) -> Result<String, String> {
+        let port = proxy_port.checked_add(1).unwrap_or(proxy_port - 1);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            Ok(_) => Err(format!("connected to {addr}")),
+            Err(e) => refused(&addr.to_string(), &e),
+        }
+    }
+
     pub(super) fn run(args: &SelfcheckArgs) -> SelfcheckReport {
-        let mut checks = vec![
-            outcome(UID, uid()),
-            outcome(KERNEL_DIR, unreadable(&args.kernel_dir)),
-        ];
+        let identity = match args.package_manager {
+            Some(_) => outcome(PM_IDENTITY, pm_identity()),
+            None => outcome(UID, uid()),
+        };
+        let mut checks = vec![identity, outcome(KERNEL_DIR, unreadable(&args.kernel_dir))];
         if let Some(home) = &args.lisa_home {
             checks.push(outcome(LISA_HOME, unreadable(home)));
         }
@@ -526,6 +614,10 @@ mod linux {
         }
         if args.dns {
             checks.push(outcome(DNS, dns()));
+        }
+        if let Some(port) = args.package_manager {
+            checks.push(outcome(PM_SOCKETS, pm_sockets()));
+            checks.push(outcome(PM_CONNECT, pm_connect(port)));
         }
         SelfcheckReport { checks }
     }
@@ -544,7 +636,34 @@ mod tests {
             seccomp: Some(1),
             egress: true,
             dns: true,
+            package_manager: None,
         }
+    }
+
+    #[test]
+    fn the_package_manager_checks_replace_the_uid_check() {
+        let pm = SelfcheckArgs {
+            lisa_home: None,
+            egress: false,
+            dns: false,
+            package_manager: Some(9),
+            ..args()
+        };
+        assert_eq!(
+            pm.checks(),
+            [
+                PM_IDENTITY,
+                KERNEL_DIR,
+                SPAWNER_SOCK,
+                LANDLOCK_WRITE,
+                SECCOMP,
+                PM_SOCKETS,
+                PM_CONNECT
+            ]
+        );
+        let text = pm.to_args();
+        let words: Vec<&str> = text.iter().map(String::as_str).collect();
+        assert_eq!(SelfcheckArgs::parse(&words), Some((pm, true)));
     }
 
     #[test]

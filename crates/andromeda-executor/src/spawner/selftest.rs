@@ -87,6 +87,16 @@ impl Drop for ProbeDir {
     }
 }
 
+/// The UID checks of one identity, and nothing else.
+fn uid_args(state: &HelperState, account: Account) -> SelfcheckArgs {
+    SelfcheckArgs {
+        kernel_dir: state.config.paths.kernel_dir(),
+        spawner_sock: state.config.socket.clone(),
+        lisa_home: (account == Account::Tool).then(|| state.config.paths.lisa_home()),
+        ..SelfcheckArgs::default()
+    }
+}
+
 /// One identity: require every mechanism the report claims. A launch that
 /// fails at the Landlock, seccomp or cgroup step disproves that mechanism;
 /// the selfcheck then runs again without it so that the other checks still
@@ -121,9 +131,6 @@ async fn identity(
             None
         };
         let args = SelfcheckArgs {
-            kernel_dir: state.config.paths.kernel_dir(),
-            spawner_sock: state.config.socket.clone(),
-            lisa_home: (account == Account::Tool).then(|| state.config.paths.lisa_home()),
             probe_dir: probe.as_ref().map(|p| p.0.clone()),
             // The launcher inherits the helper's filters and adds its own.
             seccomp: require
@@ -132,6 +139,7 @@ async fn identity(
             egress: base.egress_filter.in_effect(),
             // Only the tool account loses loopback DNS (#157 decision).
             dns: base.egress_filter.in_effect() && account == Account::Tool,
+            ..uid_args(state, account)
         };
         let outcome = check(state, base, account, profile, &args, require).await;
         drop(probe);
@@ -167,15 +175,7 @@ async fn identity(
         }
     }
     if require.landlock && !failed.iter().any(|f| f == SPAWN) {
-        let args = SelfcheckArgs {
-            kernel_dir: state.config.paths.kernel_dir(),
-            spawner_sock: state.config.socket.clone(),
-            lisa_home: (account == Account::Tool).then(|| state.config.paths.lisa_home()),
-            probe_dir: None,
-            seccomp: None,
-            egress: false,
-            dns: false,
-        };
+        let args = uid_args(state, account);
         let without = Requirements {
             landlock: false,
             ..require
