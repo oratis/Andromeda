@@ -2411,15 +2411,11 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
 }
 
 /// Step 13 spawns through step 7's link: with no helper connected, `lisa`
-/// waits for one (the longest backoff, not counted toward a crash loop).
-/// During an emergency stop (T04 §4.3) every service is registered
-/// `stopped` and the resume starts it; a service safe mode holds (T04-12)
-/// is registered `failed`, never started, and an operator's restart starts
-/// it (F07 §3.3, F07-A3). A service that comes after a held one keeps its
-/// place in the set.
+/// waits for one (the longest backoff, not counted toward a crash loop),
+/// and the wait is audited once, not at every backoff.
 #[tokio::test]
-async fn step_13_waits_for_a_helper_and_registers_what_a_stop_or_safe_mode_holds() {
-    use andromeda_daemon::supervisor::{HELD_DETAIL, STOPPED_DETAIL, ServiceState};
+async fn step_13_waits_for_a_helper() {
+    use andromeda_daemon::supervisor::ServiceState;
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
     assert!(kernel.helper.current().is_none());
@@ -2449,7 +2445,18 @@ async fn step_13_waits_for_a_helper_and_registers_what_a_stop_or_safe_mode_holds
     assert_eq!(waits, 1, "one record for the wait, not one per backoff");
     supervisor.stop_all().await;
     kernel.stop("test").await;
+}
 
+/// During an emergency stop (T04 §4.3) every service is registered
+/// `stopped` and the resume starts it; a service safe mode holds (T04-12)
+/// is registered `failed`, never started, and an operator's restart starts
+/// it (F07 §3.3, F07-A3). A service that comes after a held one keeps its
+/// place in the set.
+#[tokio::test]
+async fn step_13_registers_what_a_stop_or_safe_mode_holds() {
+    use andromeda_daemon::supervisor::{HELD_DETAIL, STOPPED_DETAIL, ServiceState};
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
     write_generation_files(
         &f.home(),
         2,
@@ -2919,6 +2926,7 @@ async fn personal_mounts_are_hidden_and_new_ones_restart_tool_services() {
 /// nothing it does not have.
 #[test]
 fn a_spawn_requires_what_the_helper_reports() {
+    use andromeda_daemon::start::{missing, require_reported};
     use andromeda_executor::proto::{HelloOk, Requirements};
     let mut wire: Value = serde_json::from_str(include_str!(
         "../../andromeda-executor/tests/golden/hello_ok.json"
@@ -2963,7 +2971,6 @@ fn a_spawn_requires_what_the_helper_reports() {
     handshake.landlock.fs = true;
     handshake.seccomp.available = true;
     handshake.cgroup.delegated = true;
-    use andromeda_daemon::start::{missing, require_reported};
     assert_eq!(
         require_reported(some, Some(&handshake), Some(&withdrawn)),
         all
@@ -2975,5 +2982,5 @@ fn a_spawn_requires_what_the_helper_reports() {
         ["landlock", "seccomp", "cgroup"],
         "the spawn waits for them"
     );
-    assert!(missing(all, &handshake).is_empty());
+    assert!(missing(all, &handshake).is_empty(), "all reported");
 }

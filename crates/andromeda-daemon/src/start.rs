@@ -303,7 +303,9 @@ impl ServiceRequests for KernelRequests {
             // could unhide one, so it hides them all. `lisa`'s profile
             // (`service-lisa`) does not hide them: nothing to hide there.
             if tool {
-                request.hidden_paths = (self.posture)().personal_mounts.clone();
+                request
+                    .hidden_paths
+                    .clone_from(&(self.posture)().personal_mounts);
             }
             self.hidden.record(&name, &request.hidden_paths);
             if !lisa {
@@ -365,7 +367,7 @@ pub fn restart_on_new_mounts(
         while changes.changed().await.is_ok() {
             loop {
                 tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { return },
+                    more = changes.changed() => if more.is_err() { return },
                     () = tokio::time::sleep(settle) => break,
                 }
             }
