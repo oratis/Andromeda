@@ -10,6 +10,7 @@
 //!   use, loaded once at startup and updated on every write.
 //! - [`import_dir`]: the startup import of orchestrator-mounted files.
 
+pub mod api;
 mod backend;
 mod file;
 mod import;

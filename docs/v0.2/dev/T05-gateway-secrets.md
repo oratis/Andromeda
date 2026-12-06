@@ -165,6 +165,8 @@ $ANDROMEDA_HOME/kernel/secrets/          0700 andromeda
 
 **给 T08 的扫描接口**：`SecretStore::scan(&self, haystack: &[u8]) -> Vec<SecretName>`，对每个长度 ≥ 8 的值做逐字子串查找（`memchr::memmem`），
 另查其标准 base64 与小写十六进制编码。T08 拿到的只是命中的名称，永远拿不到值。
+现状（T05-3，[`store.rs`](../../../crates/andromeda-gateway/src/secrets/store.rs)）：`SecretStore::scan` 按上面实现，另查大写十六进制；base64 查的是值的完整三字节组的编码
+（与它在更长编码里从组边界开始时的写法相同），不含受填充影响的尾部；值少于 8 字节的不查。比较用的编码放在会清零的缓冲区里。
 
 #### 4.2.2 后端抽象
 
@@ -231,6 +233,13 @@ pub trait SecretBackend: Send + Sync {
 
 `DELETE /v2/secrets/{name}` → 200 `{"deleted":"anthropic_api_key","providers_affected":["anthropic"]}`；不存在 → 404 `not_found`。
 已在途的请求不受影响（鉴权头已拼好）；之后引用它的请求得到 `secret_missing`。审计 `secret.deleted`：`{"name":…,"providers_affected":[…]}`。
+
+现状（T05-3，[`secrets/api.rs`](../../../crates/andromeda-gateway/src/secrets/api.rs)）：三个端点的逻辑不依赖 web 框架：`api::list`、`api::put`、`api::delete`
+接收调用方主体与原始请求（名称、正文字节），返回状态码、正文（`wire` 里的 DTO）与要写的审计记录（`AuditRecord { event, details }`，即上面的 `secret.set`、`secret.deleted`），
+或 00 §4.4 形状的 `ApiError`。`andromedad`（T04）按端点表的三行（`HUMAN`、`BodyLimit::Secret`）把它们接到路由上，并把审计记录与自己的记录写在同一个事务里；
+本库不直接写审计，也不记录正文。正文解析错误只给字段名（`details.field` 为 `name`、`value`、`source` 或 `body`），从不回显收到的内容——包括把密钥误放进
+`source` 或未知字段名时；`source`、`value` 缺失也按字段报 400。`host` 后端上非 host 调用方 403（`details.reason = "host_managed"`），其他无写权限的主体 403 不带原因；
+存储写失败 500 `internal_error`（错误里只有路径与原因，没有值）。`providers` 与 `providers_affected` 取调用方传入的当前代际注册表。
 
 ### 4.4 服务商注册表
 

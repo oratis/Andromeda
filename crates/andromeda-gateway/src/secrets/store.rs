@@ -201,6 +201,27 @@ impl SecretStore {
         Ok(existed)
     }
 
+    /// The names of the stored values that appear in `haystack`, literally,
+    /// in standard base64, or in lowercase or uppercase hex (T05 §4.2.1, for
+    /// T08 V7 and the gateway's error bodies). Values shorter than 8 bytes
+    /// are not looked for: they would match by chance. Only names come
+    /// back, never values.
+    #[must_use]
+    pub fn scan(&self, haystack: &[u8]) -> Vec<SecretName> {
+        let entries = self.read();
+        entries
+            .iter()
+            .filter(|(_, entry)| {
+                let value = entry.value.expose();
+                value.len() >= 8
+                    && encodings(value)
+                        .iter()
+                        .any(|needle| memchr::memmem::find(haystack, needle).is_some())
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Records a probe result; `Ok(false)` when the secret is gone or was
     /// replaced since the probe started (`expected_updated_at` is the
     /// `updated_at` the prober read), so an old key's result never lands on a
@@ -266,6 +287,42 @@ fn principal_name(principal: Principal) -> &'static str {
     }
 }
 
+/// The forms of `value` that [`SecretStore::scan`] looks for. The base64
+/// form is the whole-group prefix of its encoding, which is the same
+/// wherever the value starts on a group boundary of a larger encoding.
+fn encodings(value: &[u8]) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut base64 = Vec::with_capacity(value.len() / 3 * 4);
+    for chunk in value.as_chunks::<3>().0 {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        for shift in [18, 12, 6, 0] {
+            base64.push(ALPHABET[((n >> shift) & 63) as usize]);
+        }
+    }
+    let hex = |upper: bool| {
+        let digits: &[u8; 16] = if upper {
+            b"0123456789ABCDEF"
+        } else {
+            b"0123456789abcdef"
+        };
+        value
+            .iter()
+            .flat_map(|byte| {
+                [
+                    digits[usize::from(byte >> 4)],
+                    digits[usize::from(byte & 15)],
+                ]
+            })
+            .collect::<Vec<u8>>()
+    };
+    vec![
+        zeroize::Zeroizing::new(value.to_vec()),
+        zeroize::Zeroizing::new(base64),
+        zeroize::Zeroizing::new(hex(false)),
+        zeroize::Zeroizing::new(hex(true)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -293,6 +350,35 @@ mod tests {
 
     fn value(text: &str) -> SecretValue {
         SecretValue::new(text.as_bytes().to_vec()).unwrap()
+    }
+
+    /// T05 §8: `scan` finds a stored value as itself, in base64 and in hex,
+    /// and returns names only; short values are not looked for.
+    #[test]
+    fn scan_finds_values_in_their_common_encodings() {
+        let (_temp, store) = store();
+        for (key, secret) in [("anthropic_api_key", "sk-ant-0123456789"), ("pin", "1234")] {
+            store
+                .put(
+                    name(key),
+                    value(secret),
+                    Principal::Operator,
+                    SecretSource::Tty,
+                    at("2026-12-03T15:02:11Z"),
+                )
+                .unwrap();
+        }
+        let found = [name("anthropic_api_key")];
+        assert_eq!(store.scan(b"log: key=sk-ant-0123456789 rejected"), found);
+        // base64("sk-ant-0123456789") = c2stYW50LTAxMjM0NTY3ODk=
+        assert_eq!(store.scan(b"blob c2stYW50LTAxMjM0NTY3ODk= end"), found);
+        assert_eq!(store.scan(b"736b2d616e742d30313233343536373839"), found);
+        assert_eq!(store.scan(b"736B2D616E742D30313233343536373839"), found);
+        assert!(store.scan(b"sk-ant-012345678").is_empty(), "one byte short");
+        assert!(
+            store.scan(b"1234 1234").is_empty(),
+            "values under 8 bytes are skipped"
+        );
     }
 
     #[test]
