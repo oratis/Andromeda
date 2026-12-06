@@ -129,6 +129,48 @@
 [Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
 [Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Gen::ListColumns] 	GEN	CREATED	SOURCE	VERIFIED	MARKS
+[Gen::Verified] passed
+[Gen::Verified] failed
+[Gen::Verified] not verified
+[Gen::Marks] pending review, pinned, good
+[Gen::Marks] 
+[Gen::NoGenerations] andromedad lists no generations
+[Gen::ShowTitle] Generation 17: 新增 repo_digest 工具
+[Gen::ShowTitle] Generation 1
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source change 5d21aa07 (harness) · pending review
+[Gen::ShowFacts] parent none · created 2026-12-01 09:00 UTC · source factory · good since 2026-12-01 09:05 UTC
+[Gen::Check]   ✔ lisa.health (212 ms)
+[Gen::Check]   ✘ reload.policy
+[Gen::EntryColumns] DOMAIN	PATH	MODE	SHA256
+[Gen::File] === andromeda/tools/repo_digest/tool.toml (put)
+[Gen::DiffCut] … (the diff is cut at 64 KiB)
+[Gen::Binary] binary, 20480 bytes, sha256 9f2c41d7a0e3…
+[Gen::Binary] binary, size unknown
+[Gen::NoDifference] generations 15 and 18 have the same content
+[Gen::NoCurrent] andromedad reports no current generation
+[Gen::NoPrevious] the current generation has no parent to go back to
+[Gen::NoGood] no generation is marked good
+[Gen::AlreadyCurrent] generation 17 is the current one; nothing to roll back
+[Gen::RollbackPlan] This makes generation 18 with the content of generation 15: 2 files change. Numbers never go back; the history stays.
+[Gen::RollbackPlan] This makes generation 18 with the content of generation 15: 1 file changes. Numbers never go back; the history stays.
+[Gen::RollbackPrompt] Continue? [y/N] 
+[Gen::RollbackNeedsYes] a rollback needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::Cancelled] cancelled; nothing changed
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification passed.
+[Gen::RolledBack] A new generation is active, with the content of generation 15.
+[Gen::Pinned] Generation 9 is pinned.
+[Gen::Unpinned] Generation 9 is no longer pinned.
+[Gen::MarkedGood] Generation 17 is marked good.
+[Gen::Source] change 5d21aa07 (harness)
+[Gen::Source] change 91c04e2b
+[Gen::Source] rollback → 12
+[Gen::Source] rollback
+[Gen::Source] factory
+[Gen::Source] drift adopted
+[Gen::Source] factory update
+[Gen::Source] imported
+[Gen::Source] unknown
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it

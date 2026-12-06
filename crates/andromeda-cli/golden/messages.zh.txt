@@ -129,6 +129,48 @@
 [Keys::ProbeFailed disabled] openrouter ✘ 该服务商未启用；运行 `andromeda setup` 选择它。
 [Keys::ProbeFailed upstream_error] openrouter ✘ 服务商返回错误（HTTP 500）：could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ 服务商返回错误：could not resolve openrouter.ai
+[Gen::ListColumns] 	代际	时间	来源	验证	标记
+[Gen::Verified] 通过
+[Gen::Verified] 失败
+[Gen::Verified] 未验证
+[Gen::Marks] 待复核、已固定、良好
+[Gen::Marks] 
+[Gen::NoGenerations] andromedad 没有列出任何代际
+[Gen::ShowTitle] 代际 17：新增 repo_digest 工具
+[Gen::ShowTitle] 代际 1
+[Gen::ShowFacts] 上一代 16 · 创建于 2026-12-03 15:20 UTC · 来源 change 5d21aa07 (harness) · 待复核
+[Gen::ShowFacts] 上一代 无 · 创建于 2026-12-01 09:00 UTC · 来源 factory · 自 2026-12-01 09:05 UTC 起良好
+[Gen::Check]   ✔ lisa.health（212 毫秒）
+[Gen::Check]   ✘ reload.policy
+[Gen::EntryColumns] 域	路径	权限	SHA256
+[Gen::File] === andromeda/tools/repo_digest/tool.toml（put）
+[Gen::DiffCut] ……（差异在 64 KiB 处截断）
+[Gen::Binary] 二进制，20480 字节，sha256 9f2c41d7a0e3…
+[Gen::Binary] 二进制，大小未知
+[Gen::NoDifference] 代际 15 与 18 的内容相同
+[Gen::NoCurrent] andromedad 没有给出当前代际
+[Gen::NoPrevious] 当前代际没有上一代可以回到
+[Gen::NoGood] 没有标记为良好的代际
+[Gen::AlreadyCurrent] 代际 17 就是当前代际，无需回滚
+[Gen::RollbackPlan] 将生成代际 18，内容等于代际 15：2 个文件有变化。代际号不回退，历史保留。
+[Gen::RollbackPlan] 将生成代际 18，内容等于代际 15：1 个文件有变化。代际号不回退，历史保留。
+[Gen::RollbackPrompt] 继续？[y/N] 
+[Gen::RollbackNeedsYes] 回滚需要确认：没有终端可确认时请加 --yes
+[Gen::Cancelled] 已取消，没有任何改动
+[Gen::RolledBack] 已激活代际 18，内容等于代际 15。验证通过。
+[Gen::RolledBack] 已激活新代际，内容等于代际 15。
+[Gen::Pinned] 已固定代际 9。
+[Gen::Unpinned] 已取消固定代际 9。
+[Gen::MarkedGood] 已把代际 17 标记为良好。
+[Gen::Source] 变更 5d21aa07（harness）
+[Gen::Source] 变更 91c04e2b
+[Gen::Source] 回滚 → 12
+[Gen::Source] 回滚
+[Gen::Source] 出厂
+[Gen::Source] 采纳漂移
+[Gen::Source] 出厂层更新
+[Gen::Source] imported
+[Gen::Source] 未知
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

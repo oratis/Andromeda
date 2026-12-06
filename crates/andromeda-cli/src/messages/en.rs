@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, Step, Who};
+use super::{
+    Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -269,6 +271,7 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Gen(message) => generation(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -885,5 +888,136 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+    }
+}
+
+/// `andromeda gen` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn generation(message: &GenMsg) -> String {
+    match message {
+        GenMsg::ListColumns => "\tGEN\tCREATED\tSOURCE\tVERIFIED\tMARKS".to_owned(),
+        GenMsg::Source(source) => gen_source(source),
+        GenMsg::Verified { ok: Some(true) } => "passed".to_owned(),
+        GenMsg::Verified { ok: Some(false) } => "failed".to_owned(),
+        GenMsg::Verified { ok: None } => "not verified".to_owned(),
+        GenMsg::Marks {
+            tainted,
+            pinned,
+            good,
+        } => {
+            let mut marks = Vec::new();
+            if *tainted {
+                marks.push("pending review");
+            }
+            if *pinned {
+                marks.push("pinned");
+            }
+            if *good {
+                marks.push("good");
+            }
+            marks.join(", ")
+        }
+        GenMsg::NoGenerations => "andromedad lists no generations".to_owned(),
+        GenMsg::ShowTitle { generation, title } => match title {
+            Some(title) if !title.is_empty() => format!("Generation {generation}: {title}"),
+            _ => format!("Generation {generation}"),
+        },
+        GenMsg::ShowFacts {
+            parent,
+            created,
+            source,
+            tainted,
+            good_since,
+        } => {
+            let parent = parent.map_or_else(|| "none".to_owned(), |parent| parent.to_string());
+            let mut line = format!("parent {parent} · created {created} · source {source}");
+            if *tainted {
+                line.push_str(" · pending review");
+            }
+            if let Some(since) = good_since {
+                let _ = write!(line, " · good since {since}");
+            }
+            line
+        }
+        GenMsg::Check { name, ok, ms } => {
+            let mark = if *ok { '✔' } else { '✘' };
+            match ms {
+                Some(ms) => format!("  {mark} {name} ({ms} ms)"),
+                None => format!("  {mark} {name}"),
+            }
+        }
+        GenMsg::EntryColumns => "DOMAIN\tPATH\tMODE\tSHA256".to_owned(),
+        GenMsg::File { domain, path, op } => format!("=== {domain}/{path} ({op})"),
+        GenMsg::DiffCut => "… (the diff is cut at 64 KiB)".to_owned(),
+        GenMsg::Binary { size, sha256 } => {
+            let size =
+                size.map_or_else(|| "size unknown".to_owned(), |size| format!("{size} bytes"));
+            match sha256 {
+                Some(sha) => format!("binary, {size}, sha256 {sha}…"),
+                None => format!("binary, {size}"),
+            }
+        }
+        GenMsg::NoDifference { from, to } => {
+            format!("generations {from} and {to} have the same content")
+        }
+        GenMsg::NoCurrent => "andromedad reports no current generation".to_owned(),
+        GenMsg::NoPrevious => "the current generation has no parent to go back to".to_owned(),
+        GenMsg::NoGood => "no generation is marked good".to_owned(),
+        GenMsg::AlreadyCurrent { generation } => {
+            format!("generation {generation} is the current one; nothing to roll back")
+        }
+        GenMsg::RollbackPlan { next, to, files } => {
+            let files = if *files == 1 {
+                "1 file changes".to_owned()
+            } else {
+                format!("{files} files change")
+            };
+            format!(
+                "This makes generation {next} with the content of generation {to}: {files}. \
+                 Numbers never go back; the history stays."
+            )
+        }
+        GenMsg::RollbackPrompt => "Continue? [y/N] ".to_owned(),
+        GenMsg::RollbackNeedsYes => {
+            "a rollback needs a confirmation: pass --yes when there is no terminal to confirm on"
+                .to_owned()
+        }
+        GenMsg::Cancelled => "cancelled; nothing changed".to_owned(),
+        GenMsg::RolledBack {
+            generation,
+            to,
+            verified,
+        } => {
+            let made = generation.map_or_else(
+                || "A new generation".to_owned(),
+                |generation| format!("Generation {generation}"),
+            );
+            let verified = match verified {
+                Some(true) => " Verification passed.",
+                Some(false) => " Verification failed: see `andromeda gen show`.",
+                None => "",
+            };
+            format!("{made} is active, with the content of generation {to}.{verified}")
+        }
+        GenMsg::Pinned { generation } => format!("Generation {generation} is pinned."),
+        GenMsg::Unpinned { generation } => format!("Generation {generation} is no longer pinned."),
+        GenMsg::MarkedGood { generation } => format!("Generation {generation} is marked good."),
+    }
+}
+
+fn gen_source(source: &GenSource) -> String {
+    match source {
+        GenSource::Change {
+            change,
+            proposer: Some(proposer),
+        } => format!("change {change} ({proposer})"),
+        GenSource::Change { change, .. } => format!("change {change}"),
+        GenSource::Rollback { to: Some(to) } => format!("rollback → {to}"),
+        GenSource::Rollback { to: None } => "rollback".to_owned(),
+        GenSource::Factory => "factory".to_owned(),
+        GenSource::Drift => "drift adopted".to_owned(),
+        GenSource::FactoryUpdate => "factory update".to_owned(),
+        GenSource::Other { kind: Some(kind) } => kind.clone(),
+        GenSource::Other { kind: None } => "unknown".to_owned(),
     }
 }

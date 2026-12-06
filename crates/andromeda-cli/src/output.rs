@@ -119,6 +119,45 @@ fn stdout(bytes: &[u8]) -> Result<(), CliError> {
         .map_err(|error| CliError::runtime(format!("could not write to stdout: {error}")))
 }
 
+/// Display width: East Asian wide characters take two columns.
+pub(crate) fn width(text: &str) -> usize {
+    text.chars()
+        .map(|c| {
+            let code = u32::from(c);
+            let wide = matches!(code,
+                0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff
+                | 0xfe30..=0xfe4f | 0xff00..=0xff60 | 0xffe0..=0xffe6);
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// Lines of `rows` with each column padded to its widest cell.
+pub(crate) fn table(rows: &[Vec<String>]) -> Vec<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .filter_map(|row| row.get(column))
+                .map(|cell| width(cell))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (column, cell) in row.iter().enumerate() {
+                line.push_str(cell);
+                if column + 1 < row.len() {
+                    line.push_str(&" ".repeat(widths[column] - width(cell) + 3));
+                }
+            }
+            line
+        })
+        .collect()
+}
+
 /// Characters that hide or reorder text: bidirectional controls, zero-width
 /// and invisible formatting characters, tag characters, variation
 /// selectors, Hangul fillers and line or paragraph separators.

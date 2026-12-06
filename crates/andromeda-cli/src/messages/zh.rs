@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, Step, Who};
+use super::{
+    Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -234,6 +236,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Gen(message) => generation(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -765,5 +768,122 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("自检     andromedad --check {status}：{output}")
             }
         }
+    }
+}
+
+/// `andromeda gen`（T10-13）。
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn generation(message: &GenMsg) -> String {
+    match message {
+        GenMsg::ListColumns => "\t代际\t时间\t来源\t验证\t标记".to_owned(),
+        GenMsg::Source(source) => gen_source(source),
+        GenMsg::Verified { ok: Some(true) } => "通过".to_owned(),
+        GenMsg::Verified { ok: Some(false) } => "失败".to_owned(),
+        GenMsg::Verified { ok: None } => "未验证".to_owned(),
+        GenMsg::Marks {
+            tainted,
+            pinned,
+            good,
+        } => {
+            let mut marks = Vec::new();
+            if *tainted {
+                marks.push("待复核");
+            }
+            if *pinned {
+                marks.push("已固定");
+            }
+            if *good {
+                marks.push("良好");
+            }
+            marks.join("、")
+        }
+        GenMsg::NoGenerations => "andromedad 没有列出任何代际".to_owned(),
+        GenMsg::ShowTitle { generation, title } => match title {
+            Some(title) if !title.is_empty() => format!("代际 {generation}：{title}"),
+            _ => format!("代际 {generation}"),
+        },
+        GenMsg::ShowFacts {
+            parent,
+            created,
+            source,
+            tainted,
+            good_since,
+        } => {
+            let parent = parent.map_or_else(|| "无".to_owned(), |parent| parent.to_string());
+            let mut line = format!("上一代 {parent} · 创建于 {created} · 来源 {source}");
+            if *tainted {
+                line.push_str(" · 待复核");
+            }
+            if let Some(since) = good_since {
+                let _ = write!(line, " · 自 {since} 起良好");
+            }
+            line
+        }
+        GenMsg::Check { name, ok, ms } => {
+            let mark = if *ok { '✔' } else { '✘' };
+            match ms {
+                Some(ms) => format!("  {mark} {name}（{ms} 毫秒）"),
+                None => format!("  {mark} {name}"),
+            }
+        }
+        GenMsg::EntryColumns => "域\t路径\t权限\tSHA256".to_owned(),
+        GenMsg::File { domain, path, op } => format!("=== {domain}/{path}（{op}）"),
+        GenMsg::DiffCut => "……（差异在 64 KiB 处截断）".to_owned(),
+        GenMsg::Binary { size, sha256 } => {
+            let size = size.map_or_else(|| "大小未知".to_owned(), |size| format!("{size} 字节"));
+            match sha256 {
+                Some(sha) => format!("二进制，{size}，sha256 {sha}…"),
+                None => format!("二进制，{size}"),
+            }
+        }
+        GenMsg::NoDifference { from, to } => format!("代际 {from} 与 {to} 的内容相同"),
+        GenMsg::NoCurrent => "andromedad 没有给出当前代际".to_owned(),
+        GenMsg::NoPrevious => "当前代际没有上一代可以回到".to_owned(),
+        GenMsg::NoGood => "没有标记为良好的代际".to_owned(),
+        GenMsg::AlreadyCurrent { generation } => {
+            format!("代际 {generation} 就是当前代际，无需回滚")
+        }
+        GenMsg::RollbackPlan { next, to, files } => format!(
+            "将生成代际 {next}，内容等于代际 {to}：{files} 个文件有变化。代际号不回退，历史保留。"
+        ),
+        GenMsg::RollbackPrompt => "继续？[y/N] ".to_owned(),
+        GenMsg::RollbackNeedsYes => "回滚需要确认：没有终端可确认时请加 --yes".to_owned(),
+        GenMsg::Cancelled => "已取消，没有任何改动".to_owned(),
+        GenMsg::RolledBack {
+            generation,
+            to,
+            verified,
+        } => {
+            let made = generation.map_or_else(
+                || "新代际".to_owned(),
+                |generation| format!("代际 {generation}"),
+            );
+            let verified = match verified {
+                Some(true) => "验证通过。",
+                Some(false) => "验证失败：见 `andromeda gen show`。",
+                None => "",
+            };
+            format!("已激活{made}，内容等于代际 {to}。{verified}")
+        }
+        GenMsg::Pinned { generation } => format!("已固定代际 {generation}。"),
+        GenMsg::Unpinned { generation } => format!("已取消固定代际 {generation}。"),
+        GenMsg::MarkedGood { generation } => format!("已把代际 {generation} 标记为良好。"),
+    }
+}
+
+fn gen_source(source: &GenSource) -> String {
+    match source {
+        GenSource::Change {
+            change,
+            proposer: Some(proposer),
+        } => format!("变更 {change}（{proposer}）"),
+        GenSource::Change { change, .. } => format!("变更 {change}"),
+        GenSource::Rollback { to: Some(to) } => format!("回滚 → {to}"),
+        GenSource::Rollback { to: None } => "回滚".to_owned(),
+        GenSource::Factory => "出厂".to_owned(),
+        GenSource::Drift => "采纳漂移".to_owned(),
+        GenSource::FactoryUpdate => "出厂层更新".to_owned(),
+        GenSource::Other { kind: Some(kind) } => kind.clone(),
+        GenSource::Other { kind: None } => "未知".to_owned(),
     }
 }

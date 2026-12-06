@@ -451,6 +451,22 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 
 “待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
 
+现状（T10-13 的 `gen`，[`cmd/generation.rs`](../../../crates/andromeda-cli/src/cmd/generation.rs)；`change`、`session` 另提）：
+
+- 按 T08 §4.10–§4.11 的线上格式。代际的 `meta.json` 以 T08-11（#244）的 `store::generation::Meta` 为准，差异的 `files` 以 T08-12（#222）的预览格式为准，
+  变更来源以 T08-7（#269）为准。`andromedad` 的路由还没有接上这些端点，对真守护进程今天得到 404（退出 7）。
+- `gen list [--limit N]`：表头之后每代一行，依次为当前标记 `*`、代际号、时间（`2026-12-03 15:20 UTC`）、来源（`change <前 8 位>（提出者）`、`rollback → N`、出厂、采纳漂移、出厂层更新）、
+  验证（通过、失败、未验证）、标记（待复核、已固定、良好）。
+- `gen show N`：标题、上一代、时间、来源与待复核，每项验证检查（含耗时），以及清单条目（域、路径、权限、摘要前 12 位）。应答没有 `meta` 包装时按 `meta.json` 本身读。
+- `gen diff A B`：每个文件一行标题，文本差异逐行输出，每行先过 `sanitize`（转义序列显示为 `\x1b`），二进制只给大小与摘要；内容相同时 stdout 为空并提示。
+- `gen rollback (N | --previous | --last-good)`：`--previous` 取当前代际的 `parent`，`--last-good` 取 `good` 指针，目标就是当前代际时是用法错误（退出 2）。
+  先取当前到目标的差异，在 stderr 说明“将生成代际 N+1，内容等于代际 M：K 个文件有变化”（`--quiet` 下也说明：这是要确认的内容），再询问 `[y/N]`；
+  没有终端且没有全局 `--yes` 时退出 6，不发请求。之后 `POST /v2/generations/rollback {"to": M}`，输出新代际号与验证结果（应答里没有时省略）。
+  T10 示例里按部件归纳的说明（“移除 1 个工具……会重启 lisa”）没有做：差异里没有部件归类，只给文件数。
+- `gen pin|unpin N`、`gen mark-good [N]`（缺省为当前代际）：各发一个 `POST`。`--json` 时各子命令原样输出应答体。
+- 测试（`tests/generation.rs`，真实二进制 + 模拟 `andromedad`）：列表的标记与来源、`show` 的检查与条目以及标题里的转义序列、差异的净化与二进制、
+  回滚的说明与确认（无终端无 `--yes` 不发请求）、`--last-good` 与 `--previous` 的目标、拒绝回滚到当前代际、固定与标记良好的路径。
+
 #### 4.6.5 `usage` 与 `audit`
 
 ```text

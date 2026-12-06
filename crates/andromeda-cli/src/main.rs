@@ -106,6 +106,11 @@ enum Command {
         #[command(subcommand)]
         command: cmd::keys::KeysCommand,
     },
+    /// The harness's generations: list, compare, roll back, pin, mark good.
+    Gen {
+        #[command(subcommand)]
+        command: cmd::generation::GenCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -579,6 +584,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Gen { command } => cmd::generation::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(

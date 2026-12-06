@@ -3,6 +3,7 @@
 
 pub(crate) mod doctor;
 pub(crate) mod exec;
+pub(crate) mod generation;
 pub(crate) mod keys;
 
 use std::path::PathBuf;
