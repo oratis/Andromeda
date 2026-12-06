@@ -580,7 +580,7 @@ images/linux/vm/build-disk.sh --arch amd64|arm64 --profile cli|gui --rootfs <roo
 
 1. 以 root 把 tar 解到暂存目录（保留数字属主）；取出 `/boot/vmlinuz-*`、`/boot/initrd.img-*`；
 2. `--format disk`：组装 ESP 暂存目录，`systemd-repart --empty=create --size=<3G|5G> --definitions=images/linux/vm/repart.d --root=<暂存> --seed=<固定值> <out>.raw`，
-   再 `qemu-img convert -f raw -O qcow2 -c` 得到 `andromeda-<v>-<profile>-<arch>.qcow2`；raw 压成 `.raw.zst`（发布资产单文件上限 2 GiB，见现有 `release-beta.yml`）；
+   再 `qemu-img convert -f raw -O qcow2 -c` 得到 `andromeda-<v>-<profile>-<arch>.qcow2`；raw 压成 `.raw.zst`（发布资产单文件上限 2 GiB，见 [T17 §4.8.5](./T17-tests-ci-release.md#485-releaseyml)）；
 3. `--format direct`（microVM 平台）：`…-rootfs.ext4`（`mkfs.ext4 -L andromeda-root -d <暂存>`，稀疏）、`…-vmlinuz`、`…-initrd.img`、
    `…-cmdline.txt`（`console=ttyS0 root=LABEL=andromeda-root rw`，arm64 用 `ttyAMA0`）；amd64 另出未压缩 ELF `…-vmlinux`，供只接受 ELF 的 VMM（如 Firecracker，待核实）；
 4. `--format macos`（只用于 `gui` arm64，T14 的直接引导）：输出到 `images/out/macos-arm64/`：`Image`（arm64 未压缩内核）、`initrd.img`、
@@ -900,6 +900,8 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 - T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
 - T17-14（Q9 发布签名已决定，仓库所有者 2026-12-06：“全部按照推荐进行”）：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
 
+  现状：`release.yml` 已有（T17 §4.8.5），`sources` job 还没有，因为它要用的收集还没有实现；T12-14 的收集脚本就绪后，按上面“先源码，后镜像”的顺序接进 `release` job。
+
 ### 4.14 失败路径
 
 | 情况 | 行为 |
@@ -1147,6 +1149,7 @@ T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，
 3. **arm64 托管 runner 的可用性与费用**，决定 §4.7 用原生构建还是交叉编译退路。
 4. **快照服务不可用时的策略。** 目前是失败而不退回滚动源；若在 CI 中频繁限流，改为“滚动源 + 记录完整的 dpkg 清单”（Tier C）。
 5. **GPL 源码提供方式：已决定，OCI 制品与镜像并列，发布资产为后备**（仓库所有者授权的协调会话，2026-12-06；仓库所有者同日确认：“全部按照推荐进行”，ghcr 的包随之公开，见 T17 §4.8.2）。不采用书面提供。
+   **正式发布要等 T12-14，预发布不等（协调方，2026-12-06）**：`release.yml` 拒绝没有已发布源码制品的正式版标签；`-rc`、`-beta` 预发布可以先发，说明里写明 Debian 快照日期与 snapshot.debian.org 上对应源码的位置（T17 §4.8.5）。T12-14 因此提前。
    理由：源码按提交与发布打标签，与镜像一一对应，清单里记着镜像的摘要；同一个仓库，可见性与镜像相同，保留按 §4.13 的规则（有带标签的镜像就不删源码）。每次推送 main 的 `:sha-<短号>-sources`、`:edge-sources` 已确认（2026-12-06）。做法见 §4.13。发布那部分（`release.yml` 的 `sources` job、发布资产、签名）随 T17-14；Q9 已于 2026-12-06 决定（T17 §4.10）。
 6. `andromedad.service` 的 `ProtectProc` 取值取决于 T07、F04 是否读其他进程的 `/proc`。
 7. **镜像里的 setuid 程序：已决定，一个都不留**（仓库所有者授权的协调会话，2026-12-06，选项 A；仓库所有者同日确认：“全部按照推荐进行”）。已在 T12-5（#176）实现。T06 §10 第 9 条与本文 §4.15 由此一致。

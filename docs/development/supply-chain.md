@@ -37,10 +37,10 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 | LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 的 `package-lock.json` 固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之 | 已固定 |
 | Rust crate | `Cargo.lock` | A | 锁文件 | Dependabot 每周；Renovate 装上后由它的 cargo manager 接手（每周一组，不自动合并） | 变更都经过 `cargo audit` 与 `cargo deny`（见下） |
 | GitHub Actions | `.github/workflows/*` | A | 第三方按 SHA、一方按主版本 | Dependabot 每周 | 已固定 |
-| CI 工具（cargo-audit、cargo-deny；以后的 syft、cosign、oras） | workflow 里的版本字符串 | A | 精确版本 | Renovate 的 regex manager（装上后） | 已固定 |
+| CI 工具（cargo-audit、cargo-deny、syft；发布用的 cosign、oras） | workflow 里的版本字符串；syft 在 `tests/ci/install-syft.sh`，cosign 与 oras 在 `tests/ci/install-release-tools.sh`，各带每平台的 sha256 | A | 精确版本 + 校验和 | Renovate 的 regex manager（装上后）；校验和随版本手工更新，不一致时脚本在下载之前停下 | 已固定 |
 | 镜像构建工具（cargo-auditable；T12-6 起还有 cargo-about） | `images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本，`--locked` 用工具自带的 lock | Renovate 的同一个 regex manager（装上后，#185） | 已固定 |
 | runner 上的 qemu、ovmf、systemd-repart | VM 任务的 `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据 | M3 随 `images.yml` 的 `vm` 任务实现 |
-| 发布物 | ghcr、GitHub Releases | D | 签名 | T17 §4.10 | 签名方式已决定（Q9，仓库所有者 2026-12-06）：Sigstore 无密钥签名，证书身份固定为 `release.yml` 的 `v*` 标签；随 T17-14 实现 |
+| 发布物 | ghcr、GitHub Releases | D | 签名 | T17 §4.10 | Sigstore 无密钥签名（Q9，仓库所有者 2026-12-06），证书身份固定为 `release.yml` 的 `v*` 标签：`release.yml`（T17-14）签镜像、`SHA256SUMS` 并生成构建来源证明，发布说明给出验证命令，打标签之前在 job 里跑一遍 |
 
 ## 刷新自动化
 
@@ -80,7 +80,7 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 
 - **`ci.yml`**：`supply-chain` 作业以咨询模式运行（不加 `--fail-on`，有发现也退出 0），而且没有叠加 `continue-on-error`。咨询模式下退出 2 只表示检查本身坏了，例如用法错误、一个引用都没扫到、没有可用的 registry 客户端，这种情况应当变红。
 - **夜间**：`ci.yml` 03:30 UTC 的调度只跑 `supply-chain` 与 `audit` 两个作业（`guards`、`rust` 带 `if: github.event_name != 'schedule'`），所以“快要过期”的提醒不必等下一个 PR 出现。
-- **需要门禁的调用方**显式加 `--fail-on unresolvable`，例如计划中的 `release.yml` 的预检（T17 §4.8.5，这个 workflow 还没有）和下面手册的第 4 步。
+- **需要门禁的调用方**显式加 `--fail-on unresolvable`，例如 `release.yml` 的 `precheck`（T17 §4.8.5）和下面手册的第 4 步。
 
 ## Pin 失效时的处理
 
