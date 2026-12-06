@@ -216,8 +216,7 @@ jobs:
             label="${name%-*}/${name##*-}"
             args+=(--status "$label=$status" --image "$label=$(cat "out/dpkg/$name.digest")")
           done
-          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" \
-            --epoch "$(git log -1 --format=%ct HEAD)" --out out/sources
+          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" --out out/sources
       - name: Install oras (pinned version, checksum verified; push to main)
         if: env.PUSH_SOURCES == 'true'
         run: |

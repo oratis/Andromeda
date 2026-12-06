@@ -287,8 +287,7 @@ jobs:
             label="${name%-*}/${name##*-}"
             args+=(--status "$label=$status" --image "$label=$(cat "out/dpkg/$name.digest")")
           done
-          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" \
-            --epoch "$(git log -1 --format=%ct HEAD)" --out out/sources
+          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" --out out/sources
           sha256sum out/sources/sources.tar out/sources/manifest.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

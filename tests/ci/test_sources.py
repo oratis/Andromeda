@@ -187,12 +187,12 @@ class Fixture(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
 
-    def collect(self, out="out", statuses=None, images=None):
+    def collect(self, out="out", statuses=None, images=None, revision=REVISION):
         out = self.tmp / out
         out.mkdir(exist_ok=True)
         manifest = sources.collect(statuses or {"cli/amd64": AMD64, "cli/arm64": ARM64},
                                    images or {"cli/amd64": DIGEST_AMD64, "cli/arm64": DIGEST_ARM64},
-                                   REVISION, out, self.site, jobs=3)
+                                   revision, out, self.site, jobs=3)
         return out, manifest
 
 
@@ -369,11 +369,14 @@ class CollectTests(Fixture):
 
     def test_the_tar_is_the_same_bytes_for_the_same_inputs(self):
         first, manifest = self.collect("one")
-        second, other = self.collect("two", images={"cli/amd64": DIGEST_ARM64, "cli/arm64": DIGEST_AMD64})
+        second, other = self.collect("two", images={"cli/amd64": DIGEST_ARM64, "cli/arm64": DIGEST_AMD64},
+                                     revision="b" * 40)
         self.assertNotEqual(other["images"], manifest["images"])
+        self.assertNotEqual(other["revision"], manifest["revision"])
         # Another commit's images, the same source packages: the same bytes,
-        # so the registry keeps one blob (#267 review: the manifest is not in it).
-        a, b = sources.write_tar(first, manifest, 1764547200), sources.write_tar(second, other, 1764547200)
+        # so the registry keeps one blob (#267 review: neither the manifest nor
+        # the commit's time is in it).
+        a, b = sources.write_tar(first, manifest), sources.write_tar(second, other)
         self.assertEqual(a.read_bytes(), b.read_bytes())
         with tarfile.open(a) as tar:
             members = tar.getmembers()
@@ -386,7 +389,7 @@ class CollectTests(Fixture):
         for member in members:
             with self.subTest(member=member.name):
                 self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
-                self.assertEqual(member.mtime, 1764547200)
+                self.assertEqual(member.mtime, 0)
                 self.assertEqual(member.mode, 0o755 if member.isdir() else 0o644)
                 self.assertTrue(member.isdir() or member.isfile())
 
@@ -398,10 +401,31 @@ class CollectTests(Fixture):
         stale.mkdir(parents=True)
         (stale / "oldpkg_1.0-1.dsc").write_text("old")
         (out / "files/hello_2.10-3/extra.orig.tar.gz").write_text("not listed")
-        with tarfile.open(sources.write_tar(out, manifest, 0)) as tar:
+        with tarfile.open(sources.write_tar(out, manifest)) as tar:
             names = tar.getnames()
         self.assertFalse([n for n in names if "oldpkg" in n or "extra" in n], names)
         self.assertIn("files/hello_2.10-3/hello_2.10-3.dsc", names)
+
+    def test_a_restored_cache_keeps_only_this_runs_packages(self):
+        """#267 review: a cache restored by prefix, saved back with its old
+        packages, would only grow."""
+        out = self.tmp / "out"
+        stale = out / "files/oldpkg_1.0-1"
+        (stale / "debian").mkdir(parents=True)
+        (stale / "debian/rules").write_text("old")
+        (stale / "oldpkg_1.0-1.dsc").write_text("old")
+        (out / "files/hello_2.10-3").mkdir(parents=True)
+        (out / "files/hello_2.10-3/extra.orig.tar.gz").write_text("not listed")
+        outside = self.tmp / "outside"
+        (outside / "keep").mkdir(parents=True)
+        (outside / "keep/file").write_text("not ours")
+        (out / "files/link").symlink_to(outside / "keep")
+        (out / "files/hello_2.10-3/link.dsc").symlink_to(outside / "keep/file")
+        out, manifest = self.collect()
+        on_disk = {p.relative_to(out) for p in (out / "files").rglob("*")}
+        self.assertEqual(on_disk, sources.listed(manifest) - {Path("files")})
+        # Links went, not what they pointed at.
+        self.assertEqual((outside / "keep/file").read_text(), "not ours")
 
 
 class CommandLineTests(Fixture):
@@ -413,13 +437,18 @@ class CommandLineTests(Fixture):
         (self.tmp / "amd64").write_text(AMD64)
         (self.tmp / "arm64").write_text(ARM64)
         common = ["--status", f"cli/amd64={self.tmp / 'amd64'}", "--status", f"cli/arm64={self.tmp / 'arm64'}",
-                  "--base", self.server.base, "--retry-delay", "0", "--epoch", "1764547200",
+                  "--base", self.server.base, "--retry-delay", "0",
                   "--mirror", f"debian={self.server.base}/debian"]
         images = ["--image", f"cli/amd64={DIGEST_AMD64}", "--image", f"cli/arm64={DIGEST_ARM64}"]
         result = self.run_script("collect", *common, *images, "--revision", REVISION, "--out", str(self.tmp / "o"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("2 source packages for 2 images", result.stdout)
         self.assertTrue((self.tmp / "o/sources.tar").is_file())
+        # Another commit, later: the same tar (#267 review).
+        result = self.run_script("collect", *common, *images, "--revision", "c" * 40, "--out", str(self.tmp / "o2"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "o2/sources.tar").read_bytes(), (self.tmp / "o/sources.tar").read_bytes())
+        self.assertNotEqual((self.tmp / "o2/manifest.json").read_bytes(), (self.tmp / "o/manifest.json").read_bytes())
         self.assertIn("/debian/pool/main/h/hello/hello_2.10.orig.tar.gz", self.snapshot.requests)
         for mirror in ["debian=ftp://x", "debian", "Debian=https://x"]:
             with self.subTest(mirror=mirror):

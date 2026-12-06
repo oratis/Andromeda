@@ -909,7 +909,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 - **文件名以 `.dsc` 为准**：snapshot.debian.org 的 `srcfiles?fileinfo=1` 会把同一个文件列在多个名字下。
   例如 `less` 668-1 的上游 tarball 也叫 `less_710+really668.orig.tar.gz`，因为后来的版本复用了它。所以先按 `<源码包>_<去掉 epoch 的版本>.dsc` 找到唯一的 `.dsc`，
   按 SHA-1 下载并核对；再按 `.dsc` 的 `Checksums-Sha256` 列出的名字逐个下载，同时核对 snapshot 的 SHA-1 与 `.dsc` 给的 SHA-256 和大小。
-  任何一项不符、文件名不安全（`/`、`..`）、或所有来源都取不到，整次运行失败。已在目录里且核对通过的文件不再下载，所以 CI 缓存只省流量、不改结果。
+  任何一项不符、文件名不安全（`/`、`..`）、或所有来源都取不到，整次运行失败。已在目录里且核对通过的文件不再下载，所以 CI 缓存只省流量、不改结果；清单没有列出的文件与目录在收集结束时删除（符号链接只删链接本身），所以按前缀恢复的缓存存回去时只有本次的源码包，不会一直增长（#267 review）。
 - **文件先从归档本身取**：snapshot.debian.org 前面的 CDN 没缓存的文件来得很慢（实测一个 1.8 MB 的 tarball 用了约 90 秒，缓存过的 94 MB 文件 40 MB/s）。
   所以每个文件先按 snapshot 给的池路径从 deb.debian.org（`debian`、`debian-security`）取，那里 404 或连续失败两次再按 SHA-1 从 snapshot 取。
   核对与来源无关：镜像给的字节不符就失败，不再去 snapshot 重试。池路径只接受 `/pool/…` 且不含 `..`。
@@ -918,11 +918,11 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
   `sources` job 的 60 分钟上限因此宽裕；第一次推送 main 时再看一次推送 575 MiB 到 ghcr 的时间。
 - 产出：`files/<源码包>_<版本>/`（目录名不含 epoch，与 `dpkg-source` 一致）、`manifest.json`（提交号；按 `<profile>/<架构>` 的镜像 digest；
   每个源码包的名称、版本、`.dsc` 的 SHA-256、各文件的名称、SHA-1、SHA-256、大小，以及带着它的镜像）、`sources.tar`
-  （只有清单列出的文件，恢复的缓存里别的包不会混进来；按名称排序，属主 0:0，权限 0644/0755，mtime 为提交时间）。
-  `manifest.json` 不进 tar，它是制品的第二层：tar 里没有提交号与镜像 digest，源码包不变时 tar 的字节也不变，registry 能复用同一个 blob，不必每个提交多存约 575 MiB（#267 review）。
+  （只有清单列出的文件，恢复的缓存里别的包不会混进来；按名称排序，属主 0:0，权限 0644/0755，mtime 固定为 0）。
+  `manifest.json` 不进 tar，它是制品的第二层：tar 里没有提交号、提交时间与镜像 digest，源码包不变时 tar 的字节也不变，registry 能复用同一个 blob，不必每个提交多存约 575 MiB（#267 review）。
   实测：两次运行的 `sources.tar` 字节相同，`dpkg-source -x` 能在 trixie 里解开每个包。
   读到一半断掉（`IncompleteRead`）或 TLS 读错，与连接被拒一样重试。
-- `sources.py annotations` 写出 `oras push --annotation-file`：`org.opencontainers.image.revision`、`org.opencontainers.image.created`（提交时间，
+- `sources.py annotations` 写出 `oras push --annotation-file`：`org.opencontainers.image.revision`、`org.opencontainers.image.created`（提交时间，只用在这里，不进 tar，
   所以同样的输入推出同样的 manifest digest）、`io.andromeda.images`（镜像 digest 的 JSON）、源码包个数。清单的提交号不符、或给了 `--image` 而 digest 不完全相同，都失败。
   artifactType 为 `application/vnd.oratis.andromeda.sources.v1+tar`，两层分别是 `sources.tar` 与 `manifest.json`。用固定版本的 oras 1.4.0 对本地 registry 实测：
   本地 OCI 布局与直接推送得到同一个 digest，`oras cp` 按 digest 推送不带标签，`oras pull` 取回的文件逐字节相同。

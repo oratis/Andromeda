@@ -7,7 +7,7 @@
 
     sources.py collect --status cli/amd64=out/dpkg-cli-amd64 [--status …] \\
         --image cli/amd64=sha256:… [--image …] --revision <commit> --out out/sources \\
-        [--epoch <SOURCE_DATE_EPOCH>] [--base https://snapshot.debian.org] [--jobs 4]
+        [--base https://snapshot.debian.org] [--jobs 4]
 
     sources.py annotations out/sources/manifest.json --revision <commit> \\
         --epoch <SOURCE_DATE_EPOCH> [--image cli/amd64=sha256:… …]
@@ -44,13 +44,14 @@ It writes into --out:
                                       images that carry it
     sources.tar                       the files manifest.json lists (nothing
                                       else under files/), sorted, owner 0:0,
-                                      mode 0644 or 0755, mtime --epoch: the
-                                      same source packages give the same
-                                      bytes, whatever the commit; the
+                                      mode 0644 or 0755, mtime 0: the same
+                                      source packages give the same bytes,
+                                      whatever the commit or its time; the
                                       manifest is the artifact's own layer
 
 Files already in --out/files that match are kept, so a cache of an earlier
-run saves the downloads and is checked like one.
+run saves the downloads and is checked like one. Anything else there is
+removed, so the cache saved back holds this run's packages and no more.
 
 A file that cannot be had, or does not match its SHA-1, fails the run: an
 image must not be tagged without its sources (T12 §4.13, "sources first").
@@ -325,17 +326,12 @@ def collect(statuses, images, revision, out, site=Site(), jobs=4):
         })
     manifest = {"revision": revision, "images": dict(sorted(images.items())), "sources": packages}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    prune(out, manifest)
     return manifest
 
 
-def write_tar(out, manifest, epoch):
-    """sources.tar of the files `manifest` lists, the same bytes for the same
-    source packages: sorted, owner 0:0, modes 0644/0755, mtime `epoch`.
-
-    Only what the manifest lists goes in, so a restored cache's other files
-    stay out (#267 review). manifest.json is not in it: it is the artifact's
-    second layer, and with the revision and image digests in the tar no two
-    commits could share the tar's blob (#267 review)."""
+def listed(manifest):
+    """The paths under --out that `manifest` lists: files/, each package's directory and its files."""
     paths = set()
     for package in manifest["sources"]:
         directory = Path("files") / f"{package['name']}_{unepoch(package['version'])}"
@@ -343,15 +339,46 @@ def write_tar(out, manifest, epoch):
         paths.add(directory)
         for entry in package["files"]:
             paths.add(directory / safe_name(entry["name"]))
+    return paths
+
+
+def prune(out, manifest):
+    """Remove what files/ holds beyond `manifest`: a cache restored by prefix
+    holds an earlier run's packages, and saved back with them it would only
+    grow (#267 review). Symbolic links are removed, not followed."""
+    keep = listed(manifest)
+    for path in sorted((out / "files").rglob("*"), reverse=True):
+        if path.relative_to(out) in keep:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            path.rmdir()
+        else:
+            path.unlink()
+
+
+# Every entry's mtime: fixed, so neither the commit nor its time is in the tar
+# (#267 review: the commit time made every commit's tar a new ~575 MiB blob).
+# The commit time is the artifact's `created` annotation only.
+MTIME = 0
+
+
+def write_tar(out, manifest):
+    """sources.tar of the files `manifest` lists, the same bytes for the same
+    source packages: sorted, owner 0:0, modes 0644/0755, mtime 0.
+
+    Only what the manifest lists goes in, so a restored cache's other files
+    stay out (#267 review). manifest.json is not in it: it is the artifact's
+    second layer, and with the revision and image digests in the tar no two
+    commits could share the tar's blob (#267 review)."""
     with tarfile.open(out / "sources.tar", "w", format=tarfile.PAX_FORMAT) as tar:
-        for relative in sorted(paths):
+        for relative in sorted(listed(manifest)):
             path = out / relative
             info = tar.gettarinfo(str(path), arcname=relative.as_posix())
             if not (info.isdir() or info.isfile()):
                 raise SourcesError(f"{path} is neither a file nor a directory")
             info.uid = info.gid = 0
             info.uname = info.gname = ""
-            info.mtime = epoch
+            info.mtime = MTIME
             info.mode = 0o755 if info.isdir() else 0o644
             info.pax_headers = {}
             if info.isdir():
@@ -401,7 +428,6 @@ def main(argv=None):
     c.add_argument("--image", action="append", required=True)
     c.add_argument("--revision", required=True)
     c.add_argument("--out", required=True)
-    c.add_argument("--epoch", type=int, default=0)
     c.add_argument("--base", default=BASE)
     c.add_argument("--jobs", type=int, default=4)
     c.add_argument("--retry-delay", type=float, default=2.0)
@@ -446,7 +472,7 @@ def main(argv=None):
                     mirrors[archive] = url.rstrip("/")
         manifest = collect(statuses, images, args.revision, out,
                            Site(args.base.rstrip("/"), mirrors, args.retry_delay), args.jobs)
-        tar = write_tar(out, manifest, args.epoch)
+        tar = write_tar(out, manifest)
         print(f"{len(manifest['sources'])} source packages for {len(images)} images: {tar} "
               f"({tar.stat().st_size} bytes)")
     except (OSError, SourcesError) as error:
