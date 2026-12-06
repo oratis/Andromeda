@@ -1,0 +1,33 @@
+# Rootless Podman: a user namespace, named volumes in the user's home, no NET_ADMIN.
+landlock_abi = 6
+euid = 950
+egress_proxy_running = true
+harness_attestation_level = "sandbox"
+host_channel = "none"
+
+[helper]
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "landlock:6", "seccomp", "personal_data_hidden"]
+cgroup_delegated = false
+egress_filter = false
+selftest_failed = []
+
+[deploy]
+personal_mounts = []
+force_kind = ""
+
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+
+[expect]
+boundary = "container"
+kind = "disposable"
+principal_separation = "full"
+egress_control = "cooperative"
+sandbox_backend = "linux-landlock"
+degraded = ["cgroup_not_delegated", "egress_not_enforced"]
+cpu_limit_millis = 2000
+memory_limit_bytes = 6442450944
