@@ -54,7 +54,7 @@ profiles = ["cli"]
 
 [[gate.part]]
 name = "image-size"
-enforced = false
+enforced = true
 script = "tests/images/test-layer-budget.sh"
 workflow = "images.yml"
 job = "container"
@@ -175,7 +175,7 @@ profiles = ["cli"]
 [[gate]]
 id = "G-E1"
 milestone = "M1"
-enforced = false
+enforced = true
 title = "Pinned upstream LISA release without private patches (lisa-build stage)"
 script = "images/linux/Containerfile"
 workflow = "images.yml"
@@ -207,7 +207,7 @@ job = "container"
 [[gate]]
 id = "G-F1"
 milestone = "M1"
-enforced = false
+enforced = true
 title = "cli contains no display packages"
 script = "tests/images/test-display-packages.sh"
 workflow = "images.yml"

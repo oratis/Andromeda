@@ -274,6 +274,8 @@ pub(crate) enum Msg {
     Gen(GenMsg),
     /// `andromeda change` (T10 §4.6.4).
     Change(ChangeMsg),
+    /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
+    Ops(OpsMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
@@ -580,6 +582,56 @@ pub(crate) enum GenSource {
     Other {
         kind: Option<String>,
     },
+}
+
+/// The lines of `andromeda services`, `stop` and `resume`. Every text that
+/// came from the daemon is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpsMsg {
+    /// The `services list` header, tab-separated.
+    ServicesHeader,
+    /// After the table: how many, and the internal components.
+    ServicesFooter { count: usize, components: String },
+    /// `services restart` accepted.
+    Restarting { service: String, state: String },
+    /// Emergency stop is on, since when and by whom when known.
+    StopOn {
+        since: Option<String>,
+        by: Option<String>,
+    },
+    /// What the stop did and how to undo it.
+    StopEffects,
+    /// The stop went through without its reason: too long, or refused.
+    ReasonDropped { too_long: bool },
+    /// `resume` when nothing is stopped.
+    NotStopped,
+    /// The confirmation code prompt (no newline: the answer follows).
+    ResumePrompt { code: String },
+    /// A wrong or empty answer.
+    ResumeCancelled,
+    /// No terminal to ask on and no `--yes`.
+    ResumeNeedsYes,
+    /// The stop is lifted.
+    Resumed,
+    /// The stop is on, but steps failed (#249's `failures`).
+    StopIncomplete {
+        since: Option<String>,
+        by: Option<String>,
+        failures: Vec<String>,
+        detail: Option<String>,
+    },
+    /// The daemon says the stop is not on.
+    StopNotOn { detail: Option<String> },
+    /// `resume` left the stop on.
+    StillStopped {
+        since: Option<String>,
+        by: Option<String>,
+        detail: Option<String>,
+    },
+    /// The stop is lifted, but not every step finished.
+    ResumeIncomplete { detail: String },
+    /// `services restart` with no name, `.` or `..`.
+    BadService,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -1128,6 +1180,24 @@ mod tests {
                 GenMsg::MarkGoodNeedsYes => "Gen::MarkGoodNeedsYes",
                 GenMsg::MarkedGood { .. } => "Gen::MarkedGood",
             },
+            Msg::Ops(ops) => match ops {
+                OpsMsg::ServicesHeader => "Ops::ServicesHeader",
+                OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
+                OpsMsg::Restarting { .. } => "Ops::Restarting",
+                OpsMsg::StopOn { .. } => "Ops::StopOn",
+                OpsMsg::StopEffects => "Ops::StopEffects",
+                OpsMsg::ReasonDropped { .. } => "Ops::ReasonDropped",
+                OpsMsg::NotStopped => "Ops::NotStopped",
+                OpsMsg::ResumePrompt { .. } => "Ops::ResumePrompt",
+                OpsMsg::ResumeCancelled => "Ops::ResumeCancelled",
+                OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
+                OpsMsg::Resumed => "Ops::Resumed",
+                OpsMsg::StopIncomplete { .. } => "Ops::StopIncomplete",
+                OpsMsg::StopNotOn { .. } => "Ops::StopNotOn",
+                OpsMsg::StillStopped { .. } => "Ops::StillStopped",
+                OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
+                OpsMsg::BadService => "Ops::BadService",
+            },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
         }
@@ -1265,7 +1335,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 135] = [
+    const VARIANTS: [&str; 151] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1399,6 +1469,22 @@ mod tests {
         "Gen::MarkGoodTarget",
         "Gen::MarkGoodNeedsYes",
         "Gen::MarkedGood",
+        "Ops::ServicesHeader",
+        "Ops::ServicesFooter",
+        "Ops::Restarting",
+        "Ops::StopOn",
+        "Ops::StopEffects",
+        "Ops::ReasonDropped",
+        "Ops::NotStopped",
+        "Ops::ResumePrompt",
+        "Ops::ResumeCancelled",
+        "Ops::ResumeNeedsYes",
+        "Ops::Resumed",
+        "Ops::StopIncomplete",
+        "Ops::StopNotOn",
+        "Ops::StillStopped",
+        "Ops::ResumeIncomplete",
+        "Ops::BadService",
         "Exec",
         "Doctor",
     ];
@@ -1574,6 +1660,69 @@ mod tests {
         samples.extend(keys_samples().into_iter().map(Msg::Keys));
         samples.extend(gen_samples().into_iter().map(Msg::Gen));
         samples.extend(change_samples().into_iter().map(Msg::Change));
+        samples.extend(
+            [
+                OpsMsg::ServicesHeader,
+                OpsMsg::ServicesFooter {
+                    count: 1,
+                    components: "gateway ready · spawner ready · scheduler ready".into(),
+                },
+                OpsMsg::Restarting {
+                    service: "lisa".into(),
+                    state: "starting".into(),
+                },
+                OpsMsg::StopOn {
+                    since: Some("2026-12-03 15:04 UTC".into()),
+                    by: Some("operator".into()),
+                },
+                OpsMsg::StopOn {
+                    since: None,
+                    by: None,
+                },
+                OpsMsg::StopEffects,
+                OpsMsg::ReasonDropped { too_long: true },
+                OpsMsg::ReasonDropped { too_long: false },
+                OpsMsg::NotStopped,
+                OpsMsg::ResumePrompt {
+                    code: "K7Q2".into(),
+                },
+                OpsMsg::ResumeCancelled,
+                OpsMsg::ResumeNeedsYes,
+                OpsMsg::Resumed,
+                OpsMsg::StopIncomplete {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    failures: vec!["kill_agents: 2 processes did not end".into()],
+                    detail: Some("the stop is on, but not every step finished".into()),
+                },
+                OpsMsg::StopIncomplete {
+                    since: None,
+                    by: None,
+                    failures: Vec::new(),
+                    detail: None,
+                },
+                OpsMsg::StopNotOn {
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StopNotOn { detail: None },
+                OpsMsg::StillStopped {
+                    since: Some("2026-12-03 15:02 UTC".into()),
+                    by: Some("operator".into()),
+                    detail: Some("the state volume cannot be written".into()),
+                },
+                OpsMsg::StillStopped {
+                    since: None,
+                    by: None,
+                    detail: None,
+                },
+                OpsMsg::ResumeIncomplete {
+                    detail: "the lisa service did not start within 30 s".into(),
+                },
+                OpsMsg::BadService,
+            ]
+            .into_iter()
+            .map(Msg::Ops),
+        );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
         samples
@@ -2724,10 +2873,9 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 5] = [
+    const PLANNED: [(&str, &str); 4] = [
         ("approvals", "T10-12"),
         ("rescue", "T10-17"),
-        ("resume", "T10-11"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];

@@ -121,9 +121,10 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 #           (tests/ci/test_images.py checks that the two go together).
 WAITING_DAEMON=''
 #   GENERATION  T04 §4.3 step 8: andromedad activates the current generation
-#           and points ${home}/harness at its view (T04-4 part 3, #274).
-#           While it waits the link must not exist (the tripwire below).
-WAITING_GENERATION=T04-4
+#           and points ${home}/harness at its view. Landed (T04-4 part 3,
+#           #274): cleared, so the link is a hard check. While an entry
+#           waits the link must not exist (the tripwire below).
+WAITING_GENERATION=''
 #   GENERATIONS_ROUTE  andromedad serves GET /v2/generations (T08 §4.11,
 #           with T08-11's rollback, pin and mark-good). The CLI's `gen`
 #           (T10-13, #299) came first. While it waits, the restart's
