@@ -1,0 +1,14 @@
+# Test-only image (T17 §4.3): the image under test plus the mock upstream's
+# test CA in the system trust store, which the gateway reads through
+# rustls-native-certs (T05 §4.6.6). Built locally by andromeda_test_image in
+# tests/lib/container.sh with the CA as the only file of the build context;
+# never pushed. The image under test runs as root (its init), so the RUN
+# needs no USER switch and the derived image keeps the original user.
+#
+# The CA can only sign for the mock's host names (name constraints, path
+# length 0; T17-6), so trusting it widens nothing beyond the test.
+ARG ANDROMEDA_IMAGE
+FROM ${ANDROMEDA_IMAGE}
+COPY andromeda-mock-ca.crt /usr/local/share/ca-certificates/andromeda-mock-ca.crt
+RUN update-ca-certificates
+LABEL org.opencontainers.image.title="Andromeda (test image with the mock upstream CA; never pushed)"

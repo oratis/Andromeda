@@ -21,7 +21,7 @@ pub use result::{
     DIFF_BYTES, LIST_ITEMS, MAX_TEXT_BYTES, Output, STDERR_BYTES, STDOUT_BYTES, ToolError,
     cap_diffs, failure, redact,
 };
-pub use server::{CallContext, Config, Handler, Tool, serve};
+pub use server::{CallContext, Config, Handler, Shutdown, Tool, serve, serve_with};
 pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;
@@ -43,9 +43,12 @@ pub struct ApiError {
     /// status, the implementation sets a local code from T09 §4.4.4:
     /// `andromedad_unreachable` only when nothing was sent (no socket, or
     /// nothing listening), which the server then retries once;
-    /// `api_version_mismatch`, `timeout_local`, or none for a broken
-    /// exchange, which are not retried.
+    /// `api_version_mismatch`, `timeout_local`, or `internal_error` for a
+    /// broken exchange, which are not retried. With neither a status nor a
+    /// code the server reports `internal_error`.
     pub code: Option<String>,
+    /// Shown to the model: a reason, not advice for an operator (no
+    /// `sudo …`, no "retry").
     pub message: String,
     pub details: Option<Value>,
 }

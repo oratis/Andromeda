@@ -250,22 +250,53 @@ fn send(writer: &Writer, message: &Value) {
     let _ = out.flush();
 }
 
-/// What the read loop shares with the call threads.
-struct Shared {
-    writer: Writer,
-    config: Arc<Config>,
-    api: Arc<dyn ControlApi>,
-    harness: Arc<HarnessCheck>,
-    calls: Arc<CallTable>,
+/// Cancels the calls of a [`serve_with`] loop from outside it.
+///
+/// A process that ends on a signal never runs the loop's own end-of-input
+/// cleanup, so its signal handler calls [`Shutdown::cancel_all`] before it
+/// exits (T10 §4.6.8): execution tools then still send TERM to their
+/// process (T09-5) instead of leaving it running.
+#[derive(Clone, Default)]
+pub struct Shutdown {
     in_flight: InFlight,
-    handles: Vec<JoinHandle<()>>,
+    /// Set once shutting down: later calls are refused.
+    closed: Arc<AtomicBool>,
 }
 
-/// Runs when `serve` returns for any reason (end of input, a read error):
-/// every running call is cancelled, then given [`SHUTDOWN_GRACE`] to finish
-/// (execution tools send TERM to their process on cancellation, T09-5).
-impl Drop for Shared {
-    fn drop(&mut self) {
+impl Shutdown {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels every running call and refuses every later one, then waits
+    /// up to `grace` for the running calls to end. Returns whether they all
+    /// ended in time.
+    #[must_use]
+    pub fn cancel_all(&self, grace: Duration) -> bool {
+        self.close();
+        let deadline = Instant::now() + grace;
+        loop {
+            if self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Refuses later calls and flags every running one as cancelled.
+    fn close(&self) {
+        // Before taking the lock: `reserve` checks `closed` under it, so a
+        // call is either flagged below or refused there.
+        self.closed.store(true, Ordering::SeqCst);
         for flag in self
             .in_flight
             .lock()
@@ -274,6 +305,26 @@ impl Drop for Shared {
         {
             flag.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+/// What the read loop shares with the call threads.
+struct Shared {
+    writer: Writer,
+    config: Arc<Config>,
+    api: Arc<dyn ControlApi>,
+    harness: Arc<HarnessCheck>,
+    calls: Arc<CallTable>,
+    shutdown: Shutdown,
+    handles: Vec<JoinHandle<()>>,
+}
+
+/// Runs when `serve` returns for any reason (end of input, a read error):
+/// every running call is cancelled, then given [`SHUTDOWN_GRACE`] to finish
+/// (execution tools send TERM to their process on cancellation, T09-5).
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.shutdown.close();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while Instant::now() < deadline && self.handles.iter().any(|handle| !handle.is_finished()) {
             std::thread::sleep(Duration::from_millis(10));
@@ -296,10 +347,25 @@ impl Drop for Shared {
 /// # Errors
 /// Returns the I/O error when `input` cannot be read.
 pub fn serve(
+    input: impl BufRead,
+    output: impl Write + Send + 'static,
+    config: Config,
+    api: &Arc<dyn ControlApi>,
+) -> std::io::Result<()> {
+    serve_with(input, output, config, api, &Shutdown::new())
+}
+
+/// [`serve`], with a [`Shutdown`] handle that cancels its calls from
+/// another thread (a signal handler).
+///
+/// # Errors
+/// Returns the I/O error when `input` cannot be read.
+pub fn serve_with(
     mut input: impl BufRead,
     output: impl Write + Send + 'static,
     config: Config,
     api: &Arc<dyn ControlApi>,
+    shutdown: &Shutdown,
 ) -> std::io::Result<()> {
     let mut shared = Shared {
         writer: Arc::new(Mutex::new(Box::new(output))),
@@ -307,7 +373,7 @@ pub fn serve(
         api: Arc::clone(api),
         harness: Arc::default(),
         calls: Arc::default(),
-        in_flight: Arc::default(),
+        shutdown: shutdown.clone(),
         handles: Vec::new(),
     };
     let mut protocol: Option<&'static str> = None;
@@ -366,6 +432,7 @@ fn dispatch(shared: &mut Shared, protocol: &mut Option<&'static str>, incoming: 
             if method == "notifications/cancelled"
                 && let Some(id) = params.get("requestId")
                 && let Some(flag) = shared
+                    .shutdown
                     .in_flight
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -435,10 +502,15 @@ impl Drop for Entry {
 }
 
 /// Registers a call as in flight, or says why it cannot run: its id is
-/// already running (-32600), or too many calls are (-32603).
-fn reserve(in_flight: &InFlight, id: &Value) -> Result<Entry, Value> {
+/// already running (-32600), too many calls are, or the server is shutting
+/// down (-32603).
+fn reserve(shutdown: &Shutdown, id: &Value) -> Result<Entry, Value> {
     let key = id.to_string();
+    let in_flight = &shutdown.in_flight;
     let mut calls = in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+    if shutdown.closed.load(Ordering::SeqCst) {
+        return Err(error(id, INTERNAL_ERROR, "the server is shutting down"));
+    }
     if calls.contains_key(&key) {
         return Err(error(
             id,
@@ -491,7 +563,7 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
         );
         return;
     };
-    let entry = match reserve(&shared.in_flight, id) {
+    let entry = match reserve(&shared.shutdown, id) {
         Ok(entry) => entry,
         Err(refusal) => {
             send(writer, &refusal);
@@ -938,6 +1010,54 @@ mod tests {
         // A call that ends by itself is answered.
         let answered = messages.iter().find(|m| m["id"] == 12).unwrap();
         assert_eq!(answered["result"]["content"][0]["text"], "{\"n\":12}");
+    }
+
+    fn call_tagged(id: u32) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"slow","arguments":{{"tag":"t{id}"}}}}}}"#
+        )
+    }
+
+    /// #154 review: a signal handler cancels running calls through the
+    /// shutdown handle, waits for them, and later calls are refused.
+    #[test]
+    fn the_shutdown_handle_cancels_running_calls_and_refuses_new_ones() {
+        let shutdown = Shutdown::new();
+        let sink = Sink::default();
+        let (input, mut feed) = std::io::pipe().unwrap();
+        let server = {
+            let shutdown = shutdown.clone();
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let api = FakeApi::harness();
+                serve_with(
+                    std::io::BufReader::new(input),
+                    sink,
+                    config(vec![tool("slow", slow)]),
+                    &api,
+                    &shutdown,
+                )
+                .unwrap();
+            })
+        };
+        writeln!(feed, "{INIT}").unwrap();
+        writeln!(feed, "{}", call_tagged(20)).unwrap();
+        let started = Instant::now();
+        while shutdown.in_flight.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shutdown.cancel_all(Duration::from_secs(5)), "ended in time");
+        assert!(SAW_CANCEL.lock().unwrap().contains(&"t20".to_owned()));
+        writeln!(feed, "{}", call_tagged(21)).unwrap();
+        drop(feed);
+        server.join().unwrap();
+        let messages = sink.messages();
+        assert!(messages.iter().all(|m| m["id"] != 20), "{messages:?}");
+        let refused = messages.iter().find(|m| m["id"] == 21).unwrap();
+        assert_eq!(refused["error"]["code"], -32603);
+        assert_eq!(refused["error"]["message"], "the server is shutting down");
+        assert!(!SAW_CANCEL.lock().unwrap().contains(&"t21".to_owned()));
     }
 
     /// #137 review: framing errors are answered and the server goes on.

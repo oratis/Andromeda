@@ -265,8 +265,8 @@ impl SandboxBackend for FakeBackend {
             Ok(KillAllOk {
                 accounts,
                 killed_spawns: 0,
-                swept_pids: 0,
-                remaining: 0,
+                swept_pids: Some(0),
+                remaining: Some(0),
                 blocked: block_new,
             })
         })

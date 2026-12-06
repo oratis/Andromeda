@@ -84,6 +84,25 @@ class ContainerfileTests(unittest.TestCase):
             self.assertRegex(preamble, rf"(?m)^ARG {name}$")
 
 
+class PackageListTests(unittest.TestCase):
+    def test_every_package_has_a_reason_and_none_is_excluded_by_design(self):
+        lists = sorted((IMAGE / "packages").glob("*.txt"))
+        self.assertTrue(lists)
+        for path in lists:
+            names = []
+            for n, line in enumerate(path.read_text().splitlines(), 1):
+                package, _, reason = line.partition("#")
+                if not package.strip():
+                    continue
+                self.assertRegex(package.strip(), r"^[a-z0-9][a-z0-9+.-]+$", f"{path.name}:{n}")
+                self.assertTrue(reason.strip(), f"{path.name}:{n}: {package.strip()} has no reason")
+                names.append(package.strip())
+            self.assertEqual(len(names), len(set(names)), path.name)
+            # sudo, bubblewrap, sshd and systemd stay out of the container (T12 §4.3).
+            if path.name == "cli.txt":
+                self.assertFalse({"sudo", "bubblewrap", "openssh-server", "systemd"} & set(names))
+
+
 class BuildScriptTests(unittest.TestCase):
     def test_dry_run_passes_every_computed_argument(self):
         args, argv = dry_run("cli", "arm64")
@@ -107,6 +126,14 @@ class BuildScriptTests(unittest.TestCase):
         self.assertEqual(first["BUILD_ID"], again["BUILD_ID"])
         self.assertNotEqual(first["BUILD_ID"], other_arch["BUILD_ID"])
         self.assertNotEqual(first["BUILD_ID"], other_profile["BUILD_ID"])
+
+    def test_the_cli_config_opens_no_viewer_socket(self):
+        # T12-3 review: the viewer socket is unauthenticated (00 §4.2); the
+        # tool account must not reach it. The daemon side is
+        # crates/andromeda-daemon/tests/deploy_config.rs.
+        config = tomllib.loads((IMAGE / "config/andromedad.cli.toml").read_text())
+        self.assertEqual(config["listen"]["viewer"], "")
+        self.assertEqual(config["listen"]["legacy_tasks_tcp"], "")
 
     def test_unknown_target_or_arch_is_refused(self):
         for extra in [["--target", "gui", "--arch", "amd64"],
