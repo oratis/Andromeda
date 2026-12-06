@@ -188,13 +188,24 @@ fn each_check_refuses_what_it_is_for() {
     );
 
     // 5. The controlling terminal /dev/pts/3 belongs to the agent (here the
-    // test's own UID stands in for the agent's).
+    // test's own UID stands in for the agent's). The process itself runs,
+    // and logged in, as some other UID, so only the terminal gives it away
+    // (a CI runner's own UID may be `OPERATOR`).
     let me = rustix::process::geteuid().as_raw();
+    let other = if me == OPERATOR {
+        OPERATOR + 1
+    } else {
+        OPERATOR
+    };
+    let login = other.to_string();
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
         &Proc {
             tty: (136 << 8) | 3,
+            uid: other,
+            euid: other,
+            loginuid: Some(&login),
             ..Proc::default()
         },
     );
@@ -205,8 +216,10 @@ fn each_check_refuses_what_it_is_for() {
         evidence.contains("controlling tty /dev/pts/3 owned by uid"),
         "{evidence}"
     );
+    // Owned by someone who is not the agent: nothing gives it away.
+    let stranger = if me == 2000 { 2001 } else { 2000 };
     assert_eq!(
-        agent_surface_in(&r, Some(500), Some(START), &facts(&[AGENT])),
+        agent_surface_in(&r, Some(500), Some(START), &facts(&[stranger])),
         None
     );
 }

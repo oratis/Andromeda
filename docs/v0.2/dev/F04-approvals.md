@@ -474,9 +474,9 @@ T10 的 console 在客户端检查 `ANDROMEDA_SESSION` 与祖先进程；客户�
 | 4 | `/proc/<pid>/stat` 的控制终端是 `/dev/pts/N` 且该设备属主是 `lisa` 或 `agent`（桌面里的终端模拟器以 `agent` 身份分配 pty） | 是。`su` 之后控制终端不变，所以这一条能抓住检查 3 漏掉的重新挂接 |
 
 拒绝返回 403 `forbidden`，`details` 为 `{"reason":"agent_surface","evidence":"controlling tty /dev/pts/3 owned by agent"}`，并在 `andromedad.log` 记一条警告。
-检查在连接接入时完成，进程不退出 PID 就不会被复用。这是纵深防御：根本保证仍是 agent 无法成为操作员（§6.2 第 1–3 行）。
+连接接入时记下对端 PID 与它的启动时间，检查在决定时做，先核对 PID 仍是接入时的那个进程（启动时间不符即拒绝），所以 PID 被复用不会让另一个进程顶替。这是纵深防御：根本保证仍是 agent 无法成为操作员（§6.2 第 1–3 行）。
 FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制终端查询，**待核实**（T15）。
-现状（T04-10 第二部分）：[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。连接接入时记下对端 PID 与该进程的启动时间（`/proc/<pid>/stat` 第 22 项），决定时先核对仍是同一进程，PID 已被别的进程占用即拒绝（#287 评审）。随后依次：第 2 条按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`；握手接入启动第 7 步之前为空，这一条跳过）；**另加登录 UID**：`/proc/<pid>/loginuid`（PAM 登录时设置，`su`、`setsid`、重新挂接都不变）是 `lisa` 或 `agent` 即拒绝，内核没有这个文件时跳过；第 3 条；第 4 条按 `tty_nr` 换算 `/dev/pts/N`。**查不清一律拒绝**：读不了的 `/proc` 条目、读不了的父进程、超过 64 层的祖先、看不了的 pty 设备都拒绝。其他平台一律拒绝。只对经控制 socket 而来的 `operator` 做；`host` 与宿主通道不做。
+现状（T04-10 第二部分）：[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。连接接入时记下对端 PID 与该进程的启动时间（`/proc/<pid>/stat` 第 22 项），决定时先核对仍是同一进程，PID 已被别的进程占用即拒绝（#287 评审）。随后依次：第 2 条按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`；握手接入启动第 7 步之前为空，这一条跳过）；**另加登录 UID**：`/proc/<pid>/loginuid`（PAM 登录时设置，`su`、`setsid`、重新挂接都不变）是 `lisa` 或 `agent` 即拒绝，内核没有这个文件时跳过；例外是 root：持有 `CAP_AUDIT_CONTROL` 的进程可以改写自己的 `loginuid`（除非内核设了 `loginuid` 不可变），所以 `su` 成 root 之后这一条不再可靠；第 3 条；第 4 条按 `tty_nr` 换算 `/dev/pts/N`。**查不清一律拒绝**：读不了的 `/proc` 条目、读不了的父进程、超过 64 层的祖先、看不了的 pty 设备都拒绝。其他平台一律拒绝。只对经控制 socket 而来的 `operator` 做；`host` 与宿主通道不做。
 **残余缺口：v0.2.0 接受（协调方，2026-12-06）；gui 发布前必须关闭**（T13 §9 第 6 条，v0.3 的发布阻塞项）。`setsid -f` 使进程脱离控制终端并挂到 PID 1 下，第 3、4 条因此查不到（#287 评审）。这种情形的前提是操作员在 agent 的终端里 `su`，v0.2.0 里做不到：容器镜像里没有任何 setuid 或 setgid 程序（T12 §9 问题 7，构建时检查），助手的每个派生都带 `no_new_privs`（T06 §4.5.2），所以 agent 的进程树里不会出现操作员身份的进程，它们经控制 socket 而来只会按主体被拒（403）；桌面终端是 `gui`/T13，v0.2.0 不发布。**更正（#305，2026-12-06）**：先前写的“cgroup 与登录 UID 两条都成立”在默认容器里不对：那里 cgroup 没有委派，第 2 条给不出证据；容器里也没有 PAM 登录，`loginuid` 未设置，登录 UID 一条同样给不出证据。两条只在委派了 cgroup（VM 形态的 `Delegate=yes`、特权容器）或有 PAM 登录时起作用。仍查不到的是：有了能 `su` 的桌面终端之后，进程不在助手的 cgroup 里、桌面也没有 `pam_loginuid`，而操作员在 agent 的终端里 `su` 后被注入 `setsid -f …`。
 
 #### 6.2.3 误触与确认码
