@@ -225,13 +225,15 @@ pub struct SessionState {
     pub confirmed: BTreeSet<CapabilityId>,              // once_per_session 已确认的授权
     pub recent: RecentCalls,                            // 最近 1024 次调用：CallId → CallEntry{request_digest, decision, outcome}
     pub calls_total: u64,
-    cursor: LogCursor,                                  // next_seq、last_hash、文件偏移
+    pub seq: u64,                                       // 已折叠的最后一条记录的 seq
 }
 ```
 
 `checkpoint.json` = `{"v":1,"session":…,"through_seq":N,"through_offset":…,"through_hash":…,"state":<SessionState 的序列化>}`。
-写者线程在每 1000 条记录、关闭时、正常停机时写检查点（临时文件 → `sync_all` → rename → 目录 fsync），不阻塞任何应答。
-检查点损坏或其 `through_hash` 与日志第 N 行的哈希不符时，丢弃检查点从头重放。
+会话服务在每 1000 条记录、关闭时、正常停机时、逐出缓存时写检查点（各用一个独立的临时文件 → `sync_all` → rename → 目录 fsync），不阻塞任何应答。
+它在会话锁内取状态与写者给出的该日志 head，`state.seq ≠ head.seq` 时拒绝写入，所以检查点里的状态与 head 指的是同一条记录（原设计让写者线程写，改为这种绑定，写者不必理解会话状态）。
+只有 `v = 1`、`session` 与 `state.id` 都是本会话、`state.seq = through_seq`、`through_*` 指向日志里以该 seq 与哈希结尾的那一行时才从检查点续放；之后每行必须是下一个 seq 且能折叠进去。
+任何一条不满足（损坏、过时、状态落后或超前、续放出错），都丢弃检查点从头重放。
 
 #### 4.3.4 会话状态机
 
@@ -247,6 +249,32 @@ pub struct SessionState {
 载入会话（启动或缓存未命中）时：先确认 `envelope.grants.len() ≤ 256`，再用 `EnvelopeIssuer::verify_envelope` 验信封与每条授权的签名（T02 §4.6：信封签名由 T03 在载入时验一次）。
 验签失败或日志中段断裂 → 不再向坏日志追加：原日志改名为 `events.corrupt.jsonl` 保留作证据，目录移到 `closed/`，写 `session.closed{reason:"corrupt"}`。
 目录里只有 `events.corrupt.jsonl` 即表示“因损坏而关闭”：`GET` 返回 `state = "closed"`、`closed.reason = "corrupt"` 的最小视图，authorize 按已关闭处理（§4.8）。
+
+**现状（T03-6）**：[`sessions/`](../../../crates/andromeda-runtime/src/sessions/mod.rs)，测试在 [`tests/sessions.rs`](../../../crates/andromeda-runtime/tests/sessions.rs)。
+
+- **记录**（`record.rs`）：六种记录各是一个 `deny_unknown_fields` 的结构，`rec` 以 `type` 区分；`SessionRec::audit_seq()` 给出同一事务里审计记录的序号（`call` 取 `decision.audit_seq`）。
+  日志的 `accept` 解析整行，追加与打开时都检查。`op(id, rec, ts)` 生成写者步骤，供 T03-7 与审计记录放进同一事务；写者里的日志名是 `session/<id>`。
+- **状态**（`state.rs`）：`SessionState` 由 `opened` 起逐条折叠：`call` 记调用次数（`grant = null` 记会话，否则记授权）、`newly_confirmed`、最近调用；`outcome` 挂到对应调用上；
+  `tainted` 并入污点；`resigned` 换信封并按 `usage_carry` 把授权用量与确认搬到新授权。`closed` 之后只接受 `tainted` 与 `outcome`（§4.8：已关闭的会话也接受污点，
+  关闭前放行的调用可能稍后才上报结果），其他记录、第二条 `opened`、属于别的会话的信封都视为日志不一致；每行的 seq 必须紧接上一行，第一行必须是 seq 1 的 `opened`。
+  最近调用最多 1024 条，同一调用再次判定（先 `Ask` 后放行）移到最新。`children` 不在日志里，由索引（`children_of`）填。资源用量在账本里，由 T03-7 合并。
+- **存储**（`store.rs`）：`SessionDirs` 取 `Paths::open_sessions()`、`closed_sessions()`；新会话目录 0700、日志 0600。日志逐行流式读取，任何时候都不把整份日志放进内存；从创世起的读取是两遍：链校验（每行解析约三次：JSON、`accept`、哈希）与折叠（每行一次）。
+  `load` 按上文规则从检查点续放或整条重放；它会修复撕裂尾，所以只用于写者不持有的日志（缓存未命中）。`read_open` 只校验、不修复（从创世起验链，只读已验证的完整记录），
+  写者持有并追加时也可用（§4.9.2 的 epoch 重载）。`write_checkpoint` 原子替换（0600）。`move_to_closed`、`mark_corrupt`（日志改名 `events.corrupt.jsonl`、删检查点、移到 `closed/`）、
+  `is_corrupt`、`load_closed`（只读、先验链）。会话目录移到 `closed/` 之后到达的 `tainted` 与 `outcome`：`reopen_closed` 把 `closed/` 下的日志交给写者追加，写完释放。
+- **启动恢复**（`recover(audit_tail)`，§4.9.1）：逐个打开 `open/` 下的会话，**从创世起**验链并修尾部撕裂，再从头一遍流式折叠（检查点未经认证，不能用来建索引）；
+  第一条 `audit_seq > 审计 tail` 的记录及其后的全部截掉（会话行落盘而审计行没有）；有 `closed` 的移到 `closed/`；仍打开的在已验证的 head 处留一个检查点，第一次载入就不必重放。
+  从未对任何人存在过的会话（没有 `events.jsonl`、日志为空、只有撕裂的 `opened`、`opened` 的审计记录不在）整个删掉，按 ID 列在 `ghosts`；每个会话截掉的字节数列在 `trimmed`。
+  链断裂、行解析失败或记录接不上按损坏处理（`mark_corrupt`，启动继续）；I/O 错误（含 `Poisoned`）让启动失败，不会把一个暂时读不了的会话判成损坏。
+  `mark_corrupt` 改名后、移动前崩溃的会话在下次启动时补完移动。“存在”只按 `NotFound` 判断，其他 stat 错误是 I/O 错误；目录里有 `checkpoint.json` 却没有日志的会话按损坏处理（检查点只在有记录之后才写），不当作幽灵删除。
+  `closed/` 下的日志也检查（`reopen_closed` 会往里追加迟到的 `tainted` 与 `outcome`）：从关闭时写下的检查点（没有则从创世）起验链、修尾部撕裂，
+  第一条 `audit_seq > 审计 tail` 的记录及其后的全部截掉（列在 `closed_trimmed`），检查点之后的记录必须能折叠在已关闭的状态上，不能的就地按损坏留作证据（改名 `events.corrupt.jsonl`）。`audit_tail` 是审计日志接续的 head：隔离之后传恢复后的 head（`resume_seq - 1`），不是断裂前最后一条好记录。
+  启动开销因此与打开会话的日志总量成正比（§4.9.1 原写“从检查点头部建索引”，为了 §6 P3 改为从头校验），T03-13 的基准会量 64 个会话的启动时间。
+  返回仍打开会话的索引（ID、创建者、父会话、到期时间）与 `RecoveryReport`（`daemon.started.data.recovered` 用）。
+- **缓存**：`SessionCache` 记每个会话最后一次使用的时刻，`to_evict` 先选闲置满 `idle` 的，再按最久未用选到不超过上限；逐出时写检查点、释放写者日志由 T03-7 做。
+  内存上限暂按会话个数计，按字节估算留给 T03-13 的基准。
+- **留给 T03-7**：载入会话时验信封签名与 `grants.len() ≤ 256`（§4.3.4）；恢复只比较 `audit_seq` 与审计 tail，核对该 seq 上的审计记录确是对应的调用或会话事件由 T03-7 做；
+  污点的 `dropped` 由折叠时逐条 `record` 重新算出（`TaintedRec.dropped_total` 只作记录），所以 T03-7 写 `tainted` 时要写入全部提交的来源（含超过 64 条而被丢弃的），折叠才能还原同一个计数。
 
 ### 4.4 审计日志
 
@@ -378,6 +406,28 @@ pub struct SessionState {
 崩溃后，没有对应 `settle` 的 `reserve` 按预留量计入，并补写一条 `"by":"recovery"` 的 `settle`。因此**可能多计、不会少计**，前提是预留量确为上界。
 一次 `settle` 若大于预留量（上界失效），按实际值记并在该 `settle` 记录里置 `"exceeded_reservation": true`，由 T05 告警。
 
+**子会话的划拨（Q14，仓库所有者决定（2026-12-05）：(b)）。** 子会话的有限预算从父会话与父授权划拨（T02 §4.5），账本记 `allocate`：
+
+```json
+{"v":1,"seq":9004,"ts":"…","prev":"…","rec":{"type":"allocate","id":"<UUID>","allocation":{"child":"<SessionId>","from":{"session":"<父 SessionId>"},"usage":{…}}}}
+{"v":1,"seq":9005,"ts":"…","prev":"…","rec":{"type":"allocate","id":"<UUID>","allocation":{"child":"<SessionId>","from":{"grant":{"parent":"<父授权 ID>","child":"<子授权 ID>"}},"usage":{…}}}}
+{"v":1,"seq":9006,"ts":"…","prev":"…","rec":{"type":"settle","id":"<9004 的 id>","by":"released","usage":{…},"exceeded_reservation":false}}
+```
+
+划拨不是用量：它只计入被划拨的父会话或父授权的合计，不进按日、来源、未归属与按小时的合计（子会话自己的用量照常计入那里）。
+子会话关闭时用 `settle`（`by` = `released`）按子会话的实际用量结算：父方继续承担子会话用掉的部分，未用部分退回。
+所以父会话的合计 = 自己的用量 + 打开的子会话占着的划拨 + 已关闭的子会话的实际用量；孙会话同样从子会话的预算里划拨。
+子会话（或子授权）的实际用量 = 会话日志里的调用计数加账本里该会话（或该授权）的合计。
+
+签发顺序：T04 签好子信封（子授权 ID 由此确定）→ `allocate_if` 在账本锁内检查父方此刻仍够、把全部划拨一起计入，并在一个同步事务里落盘，写不进去就全部撤回 → 写子会话日志。
+崩溃落在后两步之间时，划拨对应的子会话不存在。启动时（`recover()` 之后）对 `allocations()` 里子会话已不打开的每条划拨补写 `settle`（`by` = `reconciled`）：
+子会话已关闭的按其实际用量，从未建成的按 0，日志损坏的按划拨量（不退回，宁可多计）。`recover()` 不碰划拨。
+对账从最深的子会话开始：先结算其子会话本身不是任何剩余划拨之出借方的划拨，再处理它们的父会话，所以孙会话的退款先回到子会话，子会话的实际用量里不再含孙会话的整笔划拨。
+同一规则也用于级联关闭（§4.8）。
+
+结算一笔划拨时，`exceeded_reservation` 只比较划拨里不为 0 的维度：父会话不限额的维度不被划拨（为 0），子会话在那里的花费不是超支。
+重签沿用原划拨、不写新的 `allocate`（T02 §4.5），换了 ID 的授权在结算时按 `usage_carry` 映射（T03-8）。
+
 `aggregates.json`（原子替换）折叠到某个 `(seq, hash)` 为止：按 UTC 日的总计、未归属、按来源，以及按小时 × 来源类型 × 服务商 × 模型 × 来源的桶，外加折叠点上仍未结算的预留表；
 快照只由上一份快照与被折叠的记录本身构建，与内存状态无关，所以在后面的文件里才结算的预留重放时照样找得到。会话与授权的合计不进快照（见下）。
 启动时载入快照、删掉快照已覆盖却还没删的文件（折叠在换快照与删文件之间中断），再重放之后的账本。原始账本保留 14 天，日聚合保留 400 天。会话预算所需的“本会话资源用量”在内存里按会话维护，
@@ -398,11 +448,17 @@ pub struct SessionState {
   `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
 - 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
   先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
+- 子会话划拨（Q14 (b)）：`allocate_if(parts, now, check) -> Option<Vec<String>>`（全部或全无）、`release(id, actual, by, now)`、`allocations()`；
+  `Allocation { child, from: AllocatedFrom::{Session(父会话), Grant { parent, child }}, usage }`，`SettledBy` 增加 `released` 与 `reconciled`。
+  `release` 只结算划拨，不结算预留，同一划拨只能结算一次。快照的 `held` 带着折叠点上仍未结算的划拨（为空时省略，旧快照照常读入），启动时重新计入父方。
+  签发、关闭与启动对账的接线随 T03-7。
 - 会话服务的 `model_call`、`exec_started` 包装（在会话锁内判定并经 `reserve_if` 预留）随 T03-7；`maintain` 里定时调用 `compact` 随 T03-8。
 - 与 T05 §4.8.4 的对应：`record_model` 对应 `record`（异步，经写者；`at` 取完成时间）；`totals` 同名；`query` 的按小时桶由 `day().hours` 提供，按会话的部分取会话记录。
   四类 token 明细与 `outcome` 不进账本，记在 `model.request` 审计事件里（T05 G16）。
 - 测试：预留与结算的替换、三种行的 golden、日/月/来源/未归属窗口与按小时桶、按完成时刻计入、跨午夜结算后折叠再重启、折叠时仍未结算的预留、折叠在删文件前中断、
-  折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改。
+  折叠参数检查、16 路并发的有上限预留只放行 3 个、写入失败的预留被撤回、午夜 16 路并发只开一个新文件、`recover` 不碰活票据、接近 `u64::MAX` 的合计、崩溃与丢弃票据、跨日文件、篡改；
+  划拨计入父方而不进日合计、结算后父方只承担实际用量、重启后仍在且 `recover` 不碰、16 路并发的子会话划拨只放行 3 个、写入失败全部撤回、检查拒绝时什么都不写、
+  折叠后仍在、`release` 不结算预留也不结算两次、两种划拨行与 `reconciled` 结算行的 golden。
 
 ### 4.6 v0.1 `FileTaskStore`
 
@@ -475,7 +531,7 @@ pub trait EnvelopeIssuer: Send + Sync + 'static {            // T04 实现：调
 pub struct IssueRequest<'a> {
     pub ctx: &'a ContextSnapshot, pub session: SessionId, pub origin: &'a SessionOrigin,
     pub requested_mode: Option<PermissionMode>,
-    pub parent: Option<(&'a Envelope, &'a Usage)>,             // 子代理：父信封与父会话已用量
+    pub parent: Option<(&'a Envelope, &'a Usage, &'a BTreeMap<CapabilityId, Usage>)>, // 子代理：父信封、父会话与父授权已用量（含子会话占着的划拨，§4.5）
     pub created_at: DateTime<Utc>, pub not_after: Option<DateTime<Utc>>, // 重签时不得晚于原到期时间
     pub carry_grants: &'a [Grant],                             // 重签时保留的 Approval / Operator 来源授权
     pub now: DateTime<Utc>,
@@ -575,7 +631,7 @@ pub enum SessionError {
 ```
 
 错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_closed" | "parent_unknown"`）；422 `posture_violation`（无模板）；
-429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，或子代理深度超过 `ceiling.subagent_depth`）。
+429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，子代理深度超过 `ceiling.subagent_depth`，或父会话剩下的预算不够划拨，`dimension = "parent_budget"`，§4.5）。
 
 #### `GET /v2/sessions/{id}?calls=<n>`（harness 仅自己创建的；operator、host 全部）
 
@@ -630,7 +686,8 @@ pub enum SessionError {
 
 #### `POST /v2/sessions/{id}/close`（harness 仅自己的；operator 全部）
 
-请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5）。
+请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
+每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
 `{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`。错误：404。
 
@@ -676,15 +733,17 @@ pub enum SessionError {
 第 6 步  Storage::open
           ├─ 审计：§4.4.3 校验 → 尾部修复 / 中段断裂处理 → tail
           ├─ 账本：载入 aggregates.json，重放其后的记录；孤儿预留记入待补 settle 列表
-          ├─ 会话：遍历 sessions/open/*：载入检查点 → 尾部修复 → 校验检查点之后的链
+          ├─ 会话：遍历 sessions/open/*：从创世起验链 → 尾部修复 → 从头折叠
           │        → 丢弃 audit_seq > 审计 tail 的尾部记录 → 发现 closed 记录则补做 rename 到 closed/
+          │        遍历 sessions/closed/*：从关闭时的检查点起验链 → 尾部修复 → 丢弃 audit_seq > 审计 tail 的迟到记录
           └─ 启动写者线程；补写孤儿预留的 settle
         T04 写 volume.migrated（若迁移过）→ daemon.started{data.recovered:{audit_truncated_bytes, sessions_recovered,
           sessions_corrupt[], session_records_dropped, ledger_reserves_settled}}
-第 9 步后 SessionService::new：对带 approved 的放行记录逐个 ApprovalPort::consume（幂等）
+第 9 步后 SessionService::new：对带 approved 的放行记录逐个 ApprovalPort::consume（幂等）；
+          对子会话已不打开的划拨补写 settle（by = reconciled，§4.5）
 ```
 
-会话在启动时只建索引（ID、`expires_at`、`created_by`、父子关系，来自检查点头部），完整状态在第一次被访问时才载入并验签。
+会话在启动时只建索引（ID、`expires_at`、`created_by`、父子关系，来自从创世起校验并折叠的日志，见 §4.3.4 现状），完整状态在第一次被访问时才从启动时留下的检查点载入并验签。
 
 #### 4.9.2 一次授权
 
@@ -722,6 +781,10 @@ LISA 钩子            T04 api            SessionService                    T02 
    记入 `usage_carry`。否则一次自动生效的 Ring 2 变更就能触发重签、清零按授权计的预算。
 3. 追加 `resigned`（同步），写 `session.resigned`。
 4. `issue` 返回 `NoTemplate`（如姿态变为 `personal` 而该来源没有模板）→ 以 `resign_failed` 关闭会话，本次判定为 `Deny envelope_stale`。
+5. **子代理的预算与划拨**（Q14 (b)，T02 §4.5）：子代理重签时新信封的会话预算与各复制授权的预算取原信封的值，不取 `envelope_spec` 重新算出的划拨量；
+   不写新的 `allocate`，也不结算原划拨。子会话或父会话的授权换了新 ID 时，划拨结算按 `usage_carry` 把原 ID 映射到新 ID（子侧取用量、父侧记退款）。
+   沿用的值再与子代理模板此刻的值取较小者（收紧生效）；重签时才出现、旧子信封里没有对应项的有限预算复制授权不复制。账本的退款记在 `allocate` 行里的原父授权 ID 上，
+   父授权的用量要沿 `usage_carry` 链把原 ID 的账本合计并进来（或给账本加 ID 映射），不能只在重签时拷快照（T02 §4.5）。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 
@@ -878,8 +941,8 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-4 | 写者线程：通道、组提交、持久性等级、失败态与探测、故障注入点 | T03-3 | M1 | 4 人日 |
 | T03-5 | 审计：分段、轮转、`head.json`、校验与隔离、锚点与清理、查询索引 | T03-4 | M1 | 4 人日 |
 | T03-6 | 会话存储：六种记录、折叠、检查点、`open/`↔`closed/`、恢复、缓存与逐出 | T03-4、T01-6 | M1 | 5 人日 |
-| T03-7 | `SessionService`：create/get/authorize/outcome/taint/close、幂等重放、三个 trait、污点向上传播 | T03-6、T02-5、T02-7 | M1 | 5 人日 |
-| T03-8 | 信封重签、用量迁移、过期与清理（`maintain`） | T03-7、T02-3 | M1 | 2 人日 |
+| T03-7 | `SessionService`：create/get/authorize/outcome/taint/close、幂等重放、三个 trait、污点向上传播；Track C 回退会话的要求 (a) 按 `client_ref` 只建一个子会话只划拨一次、(c) 闲置关闭并退款、(e) 父会话剩余不够划拨时 429 `parent_budget` | T03-6、T02-5、T02-7 | M1 | 5 人日 |
+| T03-8 | 信封重签、用量迁移（含子代理沿用原划拨、按 `usage_carry` 映射划拨的授权 ID，§4.9.3 第 5 步）、过期与清理（`maintain`，含 Track C 回退会话的闲置关闭） | T03-7、T02-3 | M1 | 2 人日 |
 | T03-9 | 用量账本：预留与结算、恢复、聚合、`model_call`、`exec_started`、`UsageTicket` | T03-4、T01-5 | M1 | 3 人日 |
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |

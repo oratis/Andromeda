@@ -3,6 +3,7 @@
 #[cfg(unix)]
 pub mod accounts;
 pub mod auth;
+pub mod boot;
 #[cfg(unix)]
 pub mod check;
 #[cfg(unix)]
