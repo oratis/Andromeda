@@ -110,6 +110,14 @@ impl UsageLedger for Kept {
     fn totals(&self, keys: &[LedgerKey]) -> Vec<andromeda_core::Usage> {
         vec![andromeda_core::Usage::default(); keys.len()]
     }
+
+    fn query(
+        &self,
+        _: &andromeda_gateway::meter::UsageQuery,
+    ) -> Result<Vec<andromeda_gateway::meter::UsageRow>, andromeda_gateway::meter::LedgerError>
+    {
+        Ok(Vec::new())
+    }
 }
 
 /// The shipped registry, plus `extra`, pointed at the mock: `port` after
