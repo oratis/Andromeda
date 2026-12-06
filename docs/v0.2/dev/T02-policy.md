@@ -595,7 +595,14 @@ T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执�
 代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
 发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
 信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
-（代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*`、`harness-*` 与 operator 的执行逐次判定。`decide_egress(rules, allowed, host, port)` 依次检查：
+（代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*` 与 operator 的执行逐次判定。
+`harness_egress_hosts(rules, posture, manifest)` 是 `harness-*` 列表里来自代际的部分（§9 第 14 条的决定）：`manifest` 是当前代际 harness 清单声明的主机
+（T08 V9：服务商上游、通道、工具的 `requires.network`、HTTP 类 MCP 服务器；它们随引入它们的变更经人批准）总在其中；
+`generation_egress_hosts` 的条目**在个人姿态下一律不加**（按姿态本身判断，不看模板：把个人模板的 `@egress` 去掉或设成 `never` 都算收紧、可以不经人同意生效，
+不能因此让 LISA 自己的流量不经确认就连上这些主机）；其他姿态下只在没有任何模板对 `@egress` 要求确认时才加入。代理连接不属于任何会话、无人能确认。
+所以个人姿态下 LISA **自己经代理的流量**到不了 `[[egress]]` 的主机，即使用户在某个会话里确认过一次指向它的 `NetworkRequest`（那次确认只记在代际来源的授权上，
+`harness-*` 列表只并入 `Approval` 来源的授权）；要用这些主机，得经工具（`NetworkRequest` 由内核代为访问，或 `allowlist` 执行的快照）。
+存活 harness 信封里 `Approval` 来源的 `Network` 授权由调用方（T04）另行并入；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
 主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
 都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
 `denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
@@ -801,9 +808,10 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
 12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
-14. **harness 自己的出网跳过个人姿态的逐会话确认。** `generation_egress_hosts` 不看模板的 `egress_confirmation`：个人会话的信封对 `@egress` 要求 `once_per_session`，
-   但 LISA 经代理的流量（`harness-*` 凭据）按当前代际 `[[egress]]` 逐次判定，不经这次确认。这与 T06 §4.9.3 的表格一致，属于 T02/T06 层面的设计问题，待定：
-   个人姿态下 `harness-*` 列表是否只取 `confirmation = never` 且模板未要求确认的条目。
+14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
+   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
+   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
+   清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
 
 ## 10. 对共享约定的修改建议
 
