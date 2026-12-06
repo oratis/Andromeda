@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use andromeda_core::NetworkNeed;
 use andromeda_daemon::supervisor::{
-    BasicRequests, ExitInfo, Launch, ServiceAudit, ServiceEvent, ServiceProcess, ServiceState,
-    ServiceStatus, Supervisor, SupervisorConfig, file_present,
+    BasicRequests, ExitInfo, Launch, OnCritical, ServiceAudit, ServiceEvent, ServiceProcess,
+    ServiceState, ServiceStatus, Supervisor, SupervisorConfig, file_present,
 };
 use andromeda_executor::proto::{OnDisconnect, Requirements, Signal, SpawnKind, SpawnRequest};
 use andromeda_harness::{ServiceManifest, ServiceSource};
@@ -242,8 +242,18 @@ struct Run {
 }
 
 fn start(services: Vec<ServiceManifest>, fake: Arc<Fake>, cfg: &SupervisorConfig) -> Run {
+    start_with(services, fake, cfg, Arc::new(Audit::default()), None)
+}
+
+/// [`start`] with this audit and safe mode's step 1.
+fn start_with(
+    services: Vec<ServiceManifest>,
+    fake: Arc<Fake>,
+    cfg: &SupervisorConfig,
+    audit: Arc<Audit>,
+    on_critical: Option<Arc<dyn OnCritical>>,
+) -> Run {
     let logs = tempfile::tempdir().unwrap();
-    let audit = Arc::new(Audit::default());
     let sup = Supervisor::start(
         services,
         "cli",
@@ -252,6 +262,7 @@ fn start(services: Vec<ServiceManifest>, fake: Arc<Fake>, cfg: &SupervisorConfig
         &(Arc::clone(&audit) as Arc<dyn ServiceAudit>),
         cfg,
         logs.path(),
+        on_critical,
     )
     .unwrap();
     Run {
@@ -581,6 +592,7 @@ async fn a_start_that_cannot_be_audited_is_stopped() {
         &(Arc::clone(&audit) as Arc<dyn ServiceAudit>),
         &cfg(),
         logs.path(),
+        None,
     )
     .unwrap();
     let status = || sup.status().into_iter().next().unwrap();
@@ -844,43 +856,42 @@ async fn restarts_leave_the_count_as_the_window_slides() {
 }
 
 /// T04-12: the supervisor's critical failures put the kernel in safe mode
-/// (`safe_mode::watch`): a critical service's crash loop writes the
-/// marker for it, and its failing exit says `safe_mode`; a non-critical
-/// service's crash loop does neither.
+/// (`safe_mode::Entry`, given to `Supervisor::start`): a critical
+/// service's crash loop writes the marker for it, and its failing exit
+/// says `safe_mode`; a non-critical service's crash loop does neither.
 #[tokio::test]
 async fn a_critical_crash_loop_enters_safe_mode() {
-    use andromeda_daemon::safe_mode::{Generations, NoRollback, OnDisk, SafeMode, load, watch};
+    use andromeda_daemon::safe_mode::{Entry, Generations, NoRollback, OnDisk, SafeMode, load};
     let fake = Fake::new(Script::Exit {
         code: 1,
         after: Duration::ZERO,
     });
-    let r = start(
-        vec![service("svc", "critical = true\n"), service("plain", "")],
-        Arc::clone(&fake),
-        &cfg(),
-    );
+    let audit = Arc::new(Audit::default());
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("safe-mode");
-    let safe = SafeMode::load(
-        marker.clone(),
-        Arc::clone(&r.audit) as Arc<dyn ServiceAudit>,
-    );
+    let safe = SafeMode::load(marker.clone(), Arc::clone(&audit) as Arc<dyn ServiceAudit>);
     let g = andromeda_core::GenerationId::new(1).unwrap();
-    let _watching = watch(
+    let entry = Entry::new(
         safe.clone(),
-        r.sup.critical_failures(),
         Arc::new(move || Generations {
             current: g,
             good: Some(g),
+            rolled_back_to: None,
         }),
         Arc::new(NoRollback),
+    );
+    let r = start_with(
+        vec![service("svc", "critical = true\n"), service("plain", "")],
+        Arc::clone(&fake),
+        &cfg(),
+        audit,
+        Some(Arc::new(entry)),
     );
     wait_for("both failed", || {
         state(&r, "svc").state == ServiceState::Failed
             && state(&r, "plain").state == ServiceState::Failed
     })
     .await;
-    wait_for("the marker", || marker.exists()).await;
     let OnDisk::Present(m) = load(&marker) else {
         panic!("no marker")
     };
@@ -902,4 +913,97 @@ async fn a_critical_crash_loop_enters_safe_mode() {
         1,
         "only the critical one"
     );
+}
+
+/// What the audit saw: for each failing `service.exited{safe_mode}`,
+/// whether the marker held that service when it was recorded.
+struct Watching {
+    marker: std::path::PathBuf,
+    seen: Mutex<Vec<(String, bool)>>,
+}
+
+impl ServiceAudit for Watching {
+    fn record(
+        &self,
+        kind: &'static str,
+        service: &str,
+        data: Value,
+    ) -> BoxFut<'_, Result<(), String>> {
+        if kind == "service.exited" && data["safe_mode"] == true {
+            let held = match andromeda_daemon::safe_mode::load(&self.marker) {
+                andromeda_daemon::safe_mode::OnDisk::Present(m) => {
+                    m.held().contains(&service.to_owned())
+                }
+                _ => false,
+            };
+            self.seen.lock().unwrap().push((service.to_owned(), held));
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// #311 review minor 4: safe mode's step 1 runs in the failing service's
+/// task before its `service.exited{safe_mode: true}` is recorded (F07
+/// §4.3 step 1), so the marker holds the service when that record is
+/// written; and no failure is lost, though nobody listens to
+/// `critical_failures()` and more critical services fail than its channel
+/// holds (16). Adversarial: calling the hook after the audit, or entering
+/// from the channel, fails here.
+#[tokio::test]
+async fn the_marker_holds_a_service_before_its_failure_is_audited() {
+    use andromeda_daemon::safe_mode::{Entry, Generations, NoRollback, OnDisk, SafeMode, load};
+    let fake = Fake::new(Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("safe-mode");
+    let audit = Arc::new(Watching {
+        marker: marker.clone(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let safe = SafeMode::load(marker.clone(), Arc::clone(&audit) as Arc<dyn ServiceAudit>);
+    let g = andromeda_core::GenerationId::new(1).unwrap();
+    let entry = Entry::new(
+        safe.clone(),
+        Arc::new(move || Generations {
+            current: g,
+            good: Some(g),
+            rolled_back_to: None,
+        }),
+        Arc::new(NoRollback),
+    );
+    let names: Vec<String> = (0..20).map(|i| format!("svc{i:02}")).collect();
+    let logs = tempfile::tempdir().unwrap();
+    let sup = Supervisor::start(
+        names
+            .iter()
+            .map(|n| service(n, "critical = true\n"))
+            .collect(),
+        "cli",
+        &(Arc::clone(&fake) as Arc<dyn Launch>),
+        &(requests() as Arc<dyn andromeda_daemon::supervisor::ServiceRequests>),
+        &(Arc::clone(&audit) as Arc<dyn ServiceAudit>),
+        &cfg(),
+        logs.path(),
+        Some(Arc::new(entry)),
+    )
+    .unwrap();
+    wait_for("all failed", || {
+        sup.status().iter().all(|s| s.state == ServiceState::Failed)
+    })
+    .await;
+    let mut seen = audit.seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        names.iter().map(|n| (n.clone(), true)).collect::<Vec<_>>()
+    );
+    let OnDisk::Present(m) = load(&marker) else {
+        panic!("no marker")
+    };
+    let mut held = m.held();
+    held.sort();
+    assert_eq!(held, names);
+    assert!(safe.health().active);
 }
