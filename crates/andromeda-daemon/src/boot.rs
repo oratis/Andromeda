@@ -124,6 +124,10 @@ pub struct Booted {
     /// start that returns; an `Option` so routes can be built in tests
     /// before it.
     pub session_service: Option<SessionService>,
+    /// The origin check of a decision (F04 §6.2.2):
+    /// [`crate::origin::agent_surface`]. Tests, whose requests carry no
+    /// peer PID, replace it.
+    pub origin_check: crate::approvals_api::OriginCheck,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
@@ -302,6 +306,7 @@ async fn boot_locked(
         approvals,
         context,
         session_service: Some(session_service),
+        origin_check: crate::origin::agent_surface,
         started_at: now,
         emergency,
         stopped,
@@ -356,6 +361,7 @@ impl SessionsStart<'_> {
             self.paths.approvals_dir(),
             usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
         )
+        .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
@@ -1180,6 +1186,21 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
+        let approvals = crate::approvals_api::ApprovalsState {
+            broker: self.approvals.clone(),
+            owns: {
+                let sessions = self.session_service.clone();
+                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+            },
+            stopped: Arc::clone(&self.stopped),
+            origin_facts: crate::origin::OriginFacts {
+                agents: vec![self.accounts.harness, self.accounts.tool],
+                // From the helper's handshake once startup step 7 holds it
+                // (T06 §4.10.1); until then check 2 has no evidence.
+                cgroup_base: None,
+            },
+            origin: self.origin_check,
+        };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -1198,6 +1219,20 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, "/v2/approvals") => {
+                        get(crate::approvals_api::list).with_state(approvals.clone())
+                    }
+                    (_, "/v2/approvals/{id}") => {
+                        get(crate::approvals_api::get).with_state(approvals.clone())
+                    }
+                    (_, "/v2/approvals/{id}/decide") => {
+                        axum::routing::post(crate::approvals_api::decide)
+                            .with_state(approvals.clone())
+                    }
+                    (_, "/v2/approvals/{id}/cancel") => {
+                        axum::routing::post(crate::approvals_api::cancel)
+                            .with_state(approvals.clone())
+                    }
                     (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
                         .with_state(Arc::clone(&self.emergency)),
                     (_, "/v2/resume") => axum::routing::post(crate::stop::resume)

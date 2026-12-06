@@ -153,6 +153,7 @@ async fn raw(
                 uid,
                 gid: uid,
                 pid: None,
+                pid_start: None,
             },
         ))));
     let response = router.clone().oneshot(request).await.unwrap();
@@ -419,6 +420,7 @@ async fn nobody_else_runs_anything_and_a_vanished_client_is_noticed() {
                     uid: f.me + 3,
                     gid: f.me + 3,
                     pid: None,
+                    pid_start: None,
                 },
             ))));
         let response = router.clone().oneshot(request).await.unwrap();

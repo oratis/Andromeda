@@ -46,6 +46,10 @@ pub struct BrokerConfig {
     /// `[approvals] call_ttl_seconds` (F04 §3.5): how long a call's item
     /// waits. `gate pre` waits this long plus 30 s.
     pub call_ttl: TimeDelta,
+    /// The emergency-stop flag, read again under the broker's write lock
+    /// so an approval that waited for it does not land after a stop began
+    /// (#287 review; T04 §4.9).
+    pub stopped: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// `[approvals] call_ttl_seconds` bounds (F04 §3.5).
@@ -62,7 +66,15 @@ impl BrokerConfig {
             retain: TimeDelta::days(7),
             retain_count: 1000,
             call_ttl: TimeDelta::seconds(600),
+            stopped: None,
         }
+    }
+
+    /// Reading the emergency stop's `flag` itself.
+    #[must_use]
+    pub fn with_stop_flag(mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stopped = Some(flag);
+        self
     }
 
     /// With `[approvals] call_ttl_seconds`.
@@ -666,7 +678,8 @@ impl ApprovalBroker {
             });
         }
         if let Some(e) = earlier {
-            self.cancel_inner(e, "replaced", Some(item.id), now).await?;
+            self.cancel_inner(e, "replaced", Some(item.id), Principal::Kernel, now)
+                .await?;
         }
         item.details = json!({
             "reason_codes": item.reason_codes,
@@ -706,7 +719,14 @@ impl ApprovalBroker {
             _ => return Err(ApprovalError::Forbidden),
         };
         let _w = self.inner.writes.lock().await;
-        if d.stopped && d.decision == Decision::Approve {
+        let stopped = d.stopped
+            || self
+                .inner
+                .cfg
+                .stopped
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+        if stopped && d.decision == Decision::Approve {
             return Err(ApprovalError::Stopped);
         }
         let old = self.get(id).ok_or(ApprovalError::NotFound(id))?;
@@ -789,6 +809,7 @@ impl ApprovalBroker {
         old: Approval,
         cause: &str,
         replaced_by: Option<ApprovalId>,
+        by: Principal,
         now: DateTime<Utc>,
     ) -> Result<Approval, String> {
         let mut new = old;
@@ -797,7 +818,7 @@ impl ApprovalBroker {
         new.decided_at = Some(now);
         let entry = AuditEntry {
             kind: "approval.cancelled",
-            principal: Principal::Kernel,
+            principal: by,
             session: new.session,
             call: new.call,
             summary: format!("{} cancelled ({cause})", new.short()),
@@ -808,7 +829,8 @@ impl ApprovalBroker {
 
     /// `POST /v2/approvals/{id}/cancel` (T04 §4.8): an item not yet decided,
     /// by the operator, the host, or the harness for its own session (the
-    /// caller checks ownership).
+    /// caller checks ownership). `by` is the audit record's principal (#287
+    /// review). An item past its time is expired, not cancelled.
     ///
     /// # Errors
     /// Not found, not pending, or not stored.
@@ -816,6 +838,7 @@ impl ApprovalBroker {
         &self,
         id: ApprovalId,
         cause: &str,
+        by: Principal,
         now: DateTime<Utc>,
     ) -> Result<Approval, ApprovalError> {
         let _w = self.inner.writes.lock().await;
@@ -823,7 +846,10 @@ impl ApprovalBroker {
         if old.state != State::Pending {
             return Err(ApprovalError::NotPending(old.state.as_str()));
         }
-        self.cancel_inner(old, cause, None, now)
+        if now >= old.expires_at {
+            return Err(ApprovalError::NotPending(State::Expired.as_str()));
+        }
+        self.cancel_inner(old, cause, None, by, now)
             .await
             .map_err(ApprovalError::Unavailable)
     }
@@ -847,7 +873,11 @@ impl ApprovalBroker {
             .collect();
         let mut out = Vec::new();
         for a in live {
-            out.push(self.cancel_inner(a, "session_closed", None, now).await?.id);
+            out.push(
+                self.cancel_inner(a, "session_closed", None, Principal::Kernel, now)
+                    .await?
+                    .id,
+            );
         }
         Ok(out)
     }
