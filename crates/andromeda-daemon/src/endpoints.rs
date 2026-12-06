@@ -230,7 +230,7 @@ table! {
     POST   "/v2/audit/export"                    HUMAN            Allow  Default;
     GET    "/v2/services"                        HUMAN_VIEWER     Allow  None;
     POST   "/v2/services/{name}/restart"         HUMAN            Reject Default;
-    POST   "/v2/stop-all"                        HUMAN            Reject Default;
+    POST   "/v2/stop-all"                        HUMAN            Allow  Default;
     POST   "/v2/resume"                          HUMAN            Allow  Default;
     GET    "/v2/events"                          HUMAN_VIEWER     Allow  None;
     ANY    "/v1/tasks"                           HARNESS_OPERATOR Reject Default;

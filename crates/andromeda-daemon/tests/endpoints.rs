@@ -144,7 +144,7 @@ fn the_table_matches_the_conventions_registry_row_by_row() {
 #[test]
 fn only_the_documented_endpoints_stay_open_during_an_emergency_stop() {
     assert!(T04.contains(
-        "紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、"
+        "紧急停止期间仍然放行的端点：全部 GET、`/v2/stop-all`（再次停止返回当前状态）、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、"
     ));
     let open_writes: BTreeSet<_> = ENDPOINTS
         .iter()
@@ -152,6 +152,7 @@ fn only_the_documented_endpoints_stay_open_during_an_emergency_stop() {
         .map(|e| (e.method().unwrap().to_string(), e.path()))
         .collect();
     let expected: BTreeSet<_> = [
+        ("POST", "/v2/stop-all"),
         ("POST", "/v2/resume"),
         ("PUT", "/v2/secrets/{name}"),
         ("DELETE", "/v2/secrets/{name}"),
