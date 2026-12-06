@@ -157,7 +157,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
   账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
 - **过渡期**：自 T04-4 起，`--config`（或 `ANDROMEDA_CONFIG`，00 §6）不带 `--check` 即执行 v2 启动序列（§4.3 现状）；两者都没有时仍按 v0.1 的命令行参数启动任务接口，
-  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。v0.1 参数随 T04-5 把任务接口挂到新端点表后删除。
+  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
+  v0.1 参数要等 VM 单元、`tests/footprint/measure-daemon.py` 与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
   开发主机（`install_layout()` 不认识的平台，如 macOS）按 Linux 布局解析，再由 `[paths]` 覆盖。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
@@ -324,6 +325,13 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 限速的令牌桶：默认每秒 200、突发 400；`tool` 每秒 20、突发 40（突发值为设计取值，§4.13 只给了速率）。同一主体的不同 UID 各自一桶。
 - 连接数上限与单连接读超时随启动序列（T04-4）的监听循环接入。
 
+**现状（T04-5）**：`/v1/tasks…` 的六条路径挂在端点表上（主体 operator、harness，紧急停止时只放行 GET），处理函数与 v0.1 监听口共用
+（`andromeda_daemon::task_routes`），wire 一字节不变；v0.1 监听口仍自带令牌与 Host 检查，控制 socket 上则由端点表先识别主体。
+`TaskService` 在启动第 6 步打开 `kernel/tasks/`（失败为 `storage_unreadable`），第 9 步按编译出的规则取 `to_v1_policy_set()`（T03 §4.6）；准入仍是 `unsigned_for_development`。
+经端点表的请求，`actor` 改写为 `"<主体>/<原值>"`（例如 `operator/runner`），存下的历史因此带真实主体；v0.1 监听口没有主体，`actor` 原样。
+测试：`the_v1_task_api_answers_on_the_endpoint_table`（operator 建、harness 读、`actor` 带主体；tool、kernel、陌生 UID 被拒；v1 没有的方法 404）与启动测试里 kernel 访问 `/v1/tasks` 的 403。
+会话服务里的密钥脱敏与拒绝见 T03 §4.13；`andromedad` 把 T05 的扫描器接给会话服务之前（T04-4 第二部分）生产中用的是 `NoSecrets`，所以 §7 里 T04-5 的“落盘前替换”一项要到那时才算完成。
+
 `GET /v2/whoami` 的响应：
 
 ```json
@@ -391,6 +399,42 @@ Stopped ──start──► Starting ──ready──► Ready
   仍失败则保持 `Failed`，守护进程继续运行，等待操作员用 console 或 rescue 处理。
 - 标准输出与标准错误经特权助手回传，写入 `logs/<服务名>.log`，按 10 MB × 5 轮转。
 - 每次状态变化写审计：`service.started`、`service.exited`（带退出码或信号）、`service.restarted`。
+
+**现状（T04-6 第一部分）**：清单类型在 [`andromeda-harness` 的 `manifest/service.rs`](../../../crates/andromeda-harness/src/manifest/service.rs)（T08 §4.2 的 `services/<name>.toml`），
+监督器在 [`supervisor.rs`](../../../crates/andromeda-daemon/src/supervisor.rs)，测试在 [`tests/supervisor.rs`](../../../crates/andromeda-daemon/tests/supervisor.rs) 与
+[`andromeda-harness/tests/service_manifest.rs`](../../../crates/andromeda-harness/tests/service_manifest.rs)。
+终端事件（`Pty`、`PtyWritten`，T06-18）在服务的连接上是协议错误：先经助手 KILL 该服务的进程组，再以 `Failed` 结束这次运行（按重启策略处理）；事件逐个命名，新增的变体不处理就编译不过。
+
+- **清单**：上面的示例按原样解析；未知键拒绝。代际里的清单名必须等于文件名（`reference_invalid`），不能用 `account = "harness"`；
+  `argv[0]` 与 `cwd` 必须是规范化的绝对路径；`account = "tool"` 必须写 `profile`（T06 档位名）；`env` 不能写 `andromedad` 自己设置的变量
+  （`ANDROMEDA_*`、`*_PROXY` 不分大小写，`LISA_*`、`LD_*`、`PATH`、`HOME`），也不能含 NUL；名字不能是 `lisa`、`andromedad`、`andromeda`、`rescue`、`init`、`startup`
+  （内置服务与守护进程自己的日志名）。`[ready]`：`none` 不带 `target`；`tcp` 为**回环 IP 字面量**加端口（`127.x.x.x:port`、`[::1]:port`）；`http` 为 `http://<回环 IP>:port/path`，
+  路径只能是可见 ASCII（2xx、3xx 算就绪）；`file` 为规范化绝对路径；`delay` 为秒数；超时与等待都在 1–600 秒内。探测以内核账户运行，包过滤不限制它，
+  所以不解析主机名（否则是一条 DNS 通道）、不连外部地址、路径里不能夹带第二个请求；`file` 探测（#197 复审）只认允许的根（`SupervisorConfig.probe_roots`，默认 `/run`、`/tmp`）之下、
+  且不在禁止的根之下的目标；默认禁止 `/proc`、`/sys`、`/dev`、状态卷、部署配置目录（`/etc/andromeda`）、工作区、运行时目录，以及助手私有目录与桌面运行时目录（`default_probe_forbidden(paths)`）。
+  不合要求的服务显示 `Failed`、从不派生，否则可读的服务状态会泄露这些地方某个路径是否存在。探测本身从 `/` 逐级以 `O_NOFOLLOW`（Linux 另加 `O_PATH`）打开目录、
+  最后一项不跟随地 `stat` 且不能是链接，所以 `/proc/self/root/…`、指进工作区的链接或路径上任何一个链接都当作不存在（与 `openat2` 的 `RESOLVE_NO_SYMLINKS` 等价，各平台一套代码）。`[stop].signal` 只能是 `TERM`、`INT`、`HUP`、`QUIT`、`USR1`、`USR2`（`KILL` 是宽限期之后的事）。
+  `start_order` 按 `after` 排序（Kahn，同层按名字），重名或指向不存在的服务为 `reference_invalid`，成环为 `manifest_invalid`。
+- **监督器**：每个服务一个任务，跑上面的状态机；只监督 `profiles` 为空或包含当前部署 profile 的服务（整套先按全部服务校验 `start_order`，再过滤；
+  依赖只在别的 profile 里的服务不等它）。服务等它 `after` 的服务都 `Ready` 后才启动，靠状态变化唤醒、不轮询，状态里写明在等谁。
+  派生经 `Launch`（生产中是 T06 的 `SpawnerClient`，适配成 `Started`/`Output`/`Exited`/`Failed` 四种事件），请求由 `ServiceRequests` 构造：
+  `BasicRequests` 给出 T06 §4.3.4 的服务请求（`kind = service`、`label = service:<名称>`、清单的程序、参数、目录与变量加 `PATH`，两路输出管道到日志），
+  启动序列第 13 步（随 T04-4 第二部分接入）会换成知道姿态、助手能力与 LISA 环境（T11）的构造器。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
+- **已实现的规则**：就绪探测在程序启动后开始，超时内未就绪则停止并按失败重试；就绪前以 0 退出且不是 `always` 的转 `Stopped`（`detail = "exited 0"`）；
+  `never` 任何退出都停；`on-failure` 退出码 0 停、其余重启；退避取 `restart_backoff_ms`，就绪满 60 秒后归零；`crash_loop_window_seconds` 内已重启
+  `crash_loop_max_restarts` 次后再失败即 `Failed`，`critical` 的服务此时经 `critical_failures()` 通知（安全模式随 T04-12）；操作员 `restart` 从 `Failed` 以新的窗口重来。
+  助手的拒绝保留错误码：`blocked`（紧急停止冻结了账户）让服务停在 `Stopped` 并写明原因，不算崩溃、不通知安全模式，`restart`（恢复，T04-8）后再启动；
+  `too_many_spawns` 与助手连不上按最长的退避重试，不计入崩溃窗口；其他拒绝算失败。
+  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。`stop_all` 按启动顺序的逆序逐个停止。派生被拒或连接断开按失败处理。
+- **日志**：输出写 `logs/<名称>.log`（0640），超过 10 MiB 轮转为 `.1`…`.5`；写不进去只告警，不影响服务。
+- **审计**：每次启动成功（`execve`）写 `service.started{pid}`，同一次运行结束时恰好一条 `service.exited{code, signal, oom_kill, ready, next}`
+  （`next` 为 `stopped`、`restart`、`failed`）；从未启动的尝试不写 `exited`，只在重试时写 `service.restarted{reason, backoff_ms, restarts_in_window}`，
+  在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
+  `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
+- **与上文的差别**：
+  - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
+  - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
+  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
 
 #### 代际激活后的重载
 
@@ -489,6 +533,32 @@ impl ApprovalBroker {
 - **上限**：待定事项超过 `max_pending_approvals` 时，新的请求直接按拒绝处理，原因码 `too_many_pending`。
 - **通知**：状态变化时唤醒在 `wait` 上的调用方；同时把事件推给宿主通道（若有）。
 
+**现状（T04-10 第一部分）**：[`approvals.rs`](../../../crates/andromeda-daemon/src/approvals.rs) 的 `ApprovalBroker`，实现 T03 的 `ApprovalPort`。
+
+- **存储**：`kernel/approvals/`（0700，已存在而对他人可读时拒绝启动，同 `auth.rs`），每项一个 `<id>.json`（0600，临时文件、fsync、改名、目录 fsync），全局修订号在 `rev`。
+  **每次变化先写审计，再写事项与计数，最后才可见**（放进内存、唤醒等待者；评审 #238 阻塞 1，F04 §6.1）：审计写不进去什么都没变，返回 503；
+  审计写成而事项文件没能放到位（改名之前失败）时事项保持原样（审计里可能多一条没生效的记录，反过来的情况不会有），也返回 503；
+  文件已改名到位、只是之后的目录 fsync 失败时，它就是新的事项，内存随之更新（只记警告）。计数器先于事项写，内存里的修订号也随之前进，所以事项写不成也不会有两个事项共用一个修订号（#238 复审次要 2）。启动时修订号取计数与各事项的最大值；
+  没有 `requested_seq` 的事项丢弃，已决定却没有 `decided_seq` 的退回待定并写回磁盘（旧版本或两步之间崩溃留下的）；停机期间过期的转 `expired`（`data.late = true`）。
+- **有效期**：`[approvals] call_ttl_seconds`（`BrokerConfig::with_call_ttl_seconds`，60–3600，部署配置同样校验，`change_ttl_seconds` 600–604 800），不看请求里的 `ttl_seconds`；
+  用检查过溢出的加法。T03 §5 暂放的 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条要求删除）随第二部分的接线去掉。
+- **请求**（F04 §3.4、§5.2）：同一 `(session, call)` 的待定事项摘要相同就返回它；摘要不同则把旧的取消（`replaced`）后新建。人拒绝之后 600 秒内，同一会话里动作指纹
+  （`{session, actions, offered_grants}` 的规范化 JSON 的 sha256）相同的请求不再询问，返回拒绝 `approval_denied` 并点名被拒的事项；每会话待定至多 16 个、全局至多
+  `[limits] max_pending_approvals`，超出返回拒绝 `too_many_pending`。范围：未污染且 `offered_grants` 非空时为 `once`、`session`，否则只有 `once`。
+- **决定**（F04 §4.2 第 3、5–10 步）：先查主体（只有 operator 与 host，其余 403，不透露事项是否存在、状态与摘要是否相符），再查紧急停止时不能批准（503 `stopped`）、事项存在、待定且未过期（409 `revision_conflict`，`details.state`）、摘要逐字节相等
+  （409 `approval_digest_mismatch`）、范围在 `scopes` 内且拒绝不带范围、`surface` 与主体相符（operator：`console`、`cli`；host：`macos`、`android`）、备注 ≤ 500 字符。
+  `consume` 只置一次 `consumed_at`（之后 `view` 给 T02 的是 `consumed`），与其他变化一样持写锁（端口的 `consume` 改为异步），修订号不会重复、取消与使用不会互相覆盖；
+  `cancel`、会话关闭（`cancel_session`，原因 `session_closed`，已批准未用的也取消）、`expire`、按 7 天与 1000 条保留（先删结束得早的；同一时刻结束的按请求顺序，不按随机的编号），冷却期内人的拒绝像活跃事项一样保留
+  （否则用大量替换把它挤掉就能让同样的动作再递到人面前）。
+  `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
+  会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
+- **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
+  变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
+  评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
+  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
+  测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
+
 ### 4.9 紧急停止
 
 `POST /v2/stop-all`（操作员、宿主）：
@@ -546,6 +616,47 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 
 第 5 步之所以不用标准库直接切 UID，是因为设置附加组在稳定版标准库里没有安全接口，
 统一交给启动器可以保持 `unsafe_code = "forbid"`。
+
+**现状（T04-7 第一部分）**：[`init/`](../../../crates/andromeda-daemon/src/init/mod.rs)，二进制 `andromeda-init` 与 `andromedad` 同在 `andromeda-daemon` crate（T12 的构建按名称找到它）；
+测试 [`tests/init.rs`](../../../crates/andromeda-daemon/tests/init.rs)（不需要 root：临时目录、替身 `dpkg-query`/`apt-get` 脚本、`sh` 子进程）。
+
+- **配置**：三种用法都先读部署配置（`ANDROMEDA_CONFIG` 或布局的 `andromedad.toml`，与 `andromedad` 同一校验），账户名、`ANDROMEDA_HOME` 与 `profile` 都取自它。
+- **第 2 步**：账户与组按名称在 `/etc/passwd`、`/etc/group` 里找（同 `accounts.rs`，不经 NSS）；三个账户必须是不同的非 root 用户。缺失或冲突以 78 退出。
+- **第 3 步**（`--prepare` 同此）：运行时目录与状态卷顶层目录缺失时按 00 §3.2、§3.3 的属主与模式创建（先建、再 `lchown`、最后设模式，所以 setgid、sticky 位不受 umask 与 `chown` 影响）；
+  已存在的一律不改；`kernel/` 不是 0700、不属内核账户时以 78 退出并给出修复命令，不替操作员修。`/run/andromeda-desktop` 只在 `profile = "gui"` 时建。
+  卷根按 T12 §4.5：缺失则建；属主不对但为空（新建的绑定挂载）则改为应有的属主与模式；属主不对且非空则拒绝。工作区（仅容器形态）：`/workspace` 是挂载点时
+  `$ANDROMEDA_HOME/workspace` 链到它；否则真实目录建在状态卷里，镜像里空的 `/workspace` 换成指向它的链接，非空则拒绝（里面的文件会被遮住）。cgroup 的移动（`/sys/fs/cgroup/init` 与助手的 `andromeda`，T06 §4.10.1）尚未实现。
+- **`--apply-apt`**：读当前代际的 `harness/packages.toml`（没有就什么都不做），名称再按 apt 通道的规则查一遍（T06 §4.4.3：Debian 名称、不以 `-` 结尾，版本只用 Debian 字符），
+  与 `dpkg-query -W` 比较（固定了版本的按版本比），缺什么才 `apt-get update` 再 `apt-get -y --no-install-recommends install -- <名称[=版本]…>`，环境固定，总时限 15 分钟，超时杀掉。
+  装完再查一遍 `dpkg-query` 决定 `installed` 与 `failed`，写运行时目录的 `packages-apply.json`（`build_id` 取 `image.json`）。包装不上不算错误（退出 0，不阻止启动）；清单不可用或 `dpkg-query` 失败以 65 退出。
+- **PID 1**（第 1、4–8 步）：不是 PID 1 以 64 退出（VM 用两个子命令）。root 时先跑第 2–3 步与 `--apply-apt`（在助手及其 apt 通道之前），再启动 `andromeda-sandbox spawner`、等它的 socket 出现（30 秒），
+  然后启动 `andromedad`。以 `wait(-1)` 回收所有子进程（含孤儿），只对两个已知进程动作；TERM、INT 转发给 `andromedad`。`andromedad` 以 65、78 退出不再重启；其余按 1、2、4、8 秒退避重启，
+  连续 5 次失败（运行满 60 秒清零）后停止重启；两种情况都保持运行。助手退出时先 TERM `andromedad`，按同一计数一起重启。收到 TERM：转发，等 30 秒，再 TERM 助手、KILL 剩余进程，以 `andromedad` 的退出码退出。
+- **第 5 步以 root 运行时尚不可用**：要经启动器的 `kernel-daemon` 档位启动 `andromedad`（T06 §4.5.2），而规格格式要等 T06-15（`oom_score_adj` 可选、内核账户的写法）。
+  在那之前真实启动器拒绝这条路径，init 记录原因并保持容器存活（不会退回到不经启动器的切换身份）；不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+- **评审 #214 之后**：
+  - **apt 通道未定时不装**：助手的 `[spawner] state_dir`（默认 `<home>-sandbox`，`DeploymentConfig::spawner_state_dir` 与助手同一算法）里有 `journal.json`、`held.json` 或 `withdrawn.json`（悬空链接也算）时，
+    `--apply-apt` 不运行 apt，每个包记失败“package channel integrity unknown”，等操作员清除（#187 的决定，T06 §4.4.3）。
+    查不了的（不是“不存在”的任何错误：状态目录不可搜索、该是目录的地方是文件）同样算未定，从不默认为安全（#214 复审）。
+  - **清单**：以 `O_NOFOLLOW | O_NONBLOCK` 打开，必须是内核账户的普通文件、不超过 1 MiB（FIFO 不会卡住 PID 1，`/dev/zero` 不会耗尽内存，root 专用文件的内容不会进日志）。
+  - **apt 的进程组**：`apt-get` 在自己的进程组里运行，超时或停止时先 TERM、两秒后 KILL 整个组（dpkg 与维护脚本一起），结束后把组里剩下的也 KILL 掉；安装时放一个 `exit 101` 的 `policy-rc.d`（原有的装完放回），
+    并加 `-o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef`。`packages-apply.json` 的临时文件用随机名，残留的先删掉（`/run` 不是 tmpfs 时）。
+  - **信号最先处理**：PID 1 一开始就装 TERM、INT 的处理（装不上即以 69 退出）；第 2–3 步与 apt 重放在阻塞线程里跑，期间收到信号就结束正在运行的 apt 组并以 128+信号退出。
+    `andromedad` 从没运行过（保持中，或在启动前就停）时同样以 128+信号退出，不再是 0。
+  - **能力集**：Linux 上 init 在启动任何东西之前清空可继承集与环境集（`capset` 与 `PR_CAP_AMBIENT_CLEAR_ALL`），预填了 CapInh 的运行时也传不过去。
+    测试先填满这两个集合（root，或新用户命名空间里的 root）再清空，许可集与有效集不变，之后启动的程序两者皆空。
+  - **助手**：带 `--config` 启动（与 `andromedad` 同一部署文件）；等待的是 `config.spawner_socket()`（尊重 `[spawner] socket`），就绪要求 `lstat` 是 socket、模式 0600、属主为内核账户
+    （T06 §4.2 第 8 步：助手把 socket `lchown` 给内核账户）。初版要求属主为 root，真实助手的 socket 因此永远不算就绪：30 秒后杀掉助手，五次后停止重启（容器启动日志，#214 评审）。
+    属主取自账户数据库（`Owners::kernel`），测试以 root 运行时替身助手把 socket 交给非 root 的内核账户；真实助手在容器启动测试（T12 §6.2）里验证。
+  - **第 8 步的 KILL 只在 PID 1 上**：`kill_others` 在进程不是 PID 1 时拒绝、什么都不发（`NotPid1`）。初版只看配置，测试在宿主机上运行时会 KILL 当前用户的全部进程。
+    `Pid1Config` 另有 `kill_remaining`（生产为真，测试为假）。测试：单元测试以记录代替信号证明非 PID 1 时拒绝；真正发信号的测试只在新的用户与 PID 命名空间里运行
+    （`unshare`；同一命名空间里非 PID 1 的进程被拒绝、旁边的进程仍在，PID 1 杀掉其余），没有非特权用户命名空间时跳过。
+    助手退出、`andromedad` 退得比助手重启还慢时，`andromedad` 退出后立即再启动（此前会永远不再启动）。
+  - **按描述符改属主与模式**：新目录在已打开的父目录里 `mkdirat`，再以 `O_NOFOLLOW | O_DIRECTORY` 打开后 `fchown`、`fchmod`；接管空卷根同样经描述符，内核账户换进来的链接不会被跟随。
+    卷根、`kernel/`、`$ANDROMEDA_HOME/workspace` 是链接时都拒绝（有测试）。
+  - **其余**：第 2 步另查 harness 与 tool 账户不在操作员组里；卷根属主不对时给的修复命令不再递归；`/workspace` 只要求属主（T12 §4.5，`-v $PWD:/workspace` 的组可以不同）；
+    只有 `lost+found` 的卷根算空（新格式化的盘）；非 root 模式也建目录（全部属于当前 UID）。
+  - **仍待 T06-15（#236）**：第 5 步以 root 运行。#236 合并后 `BinStarter::daemon` 接 `kernel-daemon` 启动器；在那之前容器启动测试按 #242 把这一步报为 pending。
 
 操作员进入容器的方式：平台的 exec 或控制台进入后是 root，即操作员，直接运行 `andromeda console`。
 
