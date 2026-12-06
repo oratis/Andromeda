@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "tests/tools",
+    "tests/mock-upstream",
     "crates/andromeda-cli",
     "crates/andromeda-core",
     "crates/andromeda-env",
@@ -8,6 +9,7 @@ members = [
     "crates/andromeda-runtime",
     "crates/andromeda-daemon",
     "crates/andromeda-gateway",
+    "crates/andromeda-mcp",
     "crates/andromeda-executor",
     "integrations/lisa",
     "crates/andromeda-harness",

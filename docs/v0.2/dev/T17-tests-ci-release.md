@@ -74,7 +74,8 @@ tests/
 ├── lib/                         # 由 os/scripts/lib 迁来（T18）：assert.sh、markers.sh、qemu.sh
 │                                # 新增：container.sh、lisa.sh、report.sh（§4.4）
 ├── mock-upstream/               # Rust crate andromeda-mock-upstream（publish = false），§4.3
-│   ├── src/                     # main.rs、scenario.rs、control.rs、families/{anthropic,openai,gemini}.rs
+│   ├── src/                     # lib.rs（路由、鉴权、请求记录、控制接口）、main.rs、scenario.rs、serve.rs、shapes.rs、tls.rs、
+│   │                            # families/{anthropic,openai,gemini}.rs
 │   ├── scenarios/*.toml
 │   └── shapes/*.json            # 各协议族事件的字段路径集合，用于漂移检测
 ├── tools/                       # Rust crate andromeda-testtools（publish = false）：footprint-sample、canary-scan
@@ -145,14 +146,14 @@ profiles = ["cli"]
 
 | 族 | 路径 | 流式 | 鉴权头（取自服务商注册表） | 覆盖的服务商 |
 |---|---|---|---|---|
-| `anthropic` | `POST /v1/messages` | SSE：`message_start`、`content_block_start`、`content_block_delta`（`text_delta`、`input_json_delta`）、`content_block_stop`、`message_delta`、`message_stop` | `x-api-key` | Anthropic |
+| `anthropic` | `POST /v1/messages`、`/v1/messages/count_tokens` | SSE：`message_start`、`ping`、`content_block_start`、`content_block_delta`（`text_delta`、`input_json_delta`）、`content_block_stop`、`message_delta`、`message_stop` | `x-api-key` | Anthropic |
 | `openai` | `POST …/chat/completions`（后缀匹配，兼容 `/api/v1/…`） | SSE `data:` 块，`choices[0].delta` 带 `content` 与分片的 `tool_calls`，以 `data: [DONE]` 结束 | `Authorization: Bearer` | OpenAI 兼容：xAI、Kimi、OpenRouter、通用兜底 |
-| `gemini` | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent?alt=sse` | SSE，每块一个响应对象，工具调用是 `functionCall` part | `x-goog-api-key` | Gemini |
+| `gemini` | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent?alt=sse`、`:countTokens` | SSE，每块一个响应对象，工具调用是 `functionCall` part | `x-goog-api-key` | Gemini |
 | 公共 | `GET /v1/models` 及各族等价路径 | — | 同上 | T05 连通性探测若使用 |
 
 T05 的 `openai` 族只代理 `/chat/completions` 与 `/models`，所以不仿真 OpenAI 的 Responses 接口；T05 扩展族时这里同步增加。
 
-鉴权：模拟上游读测试写入的 `expected-keys.toml`（服务商 → 假 key），不符返回 401，与真实服务商一致；请求里出现任何其他凭据也判失败。
+鉴权：模拟上游读测试写入的 `expected-keys.toml`（主机 → 假凭据），不符返回 401，与真实服务商一致；请求里出现任何其他凭据也判失败。
 
 **场景文件**（`tests/mock-upstream/scenarios/<name>.toml`）。脚本与协议族无关，由各族渲染器翻译：
 
@@ -188,15 +189,43 @@ usage = { input_tokens = 180, output_tokens = 9 }
 
 | 规则 | 内容 |
 |---|---|
-| 选哪个场景 | 按请求里的**模型名**：`mock-<场景名>`（Gemini 在 URL 的 `{model}` 里）。无状态，多个测试可共用一个模拟上游并发运行 |
+| 选哪个场景 | 按请求里的**模型名**：`<前缀>mock-<场景名>`，前缀取内置注册表与 LISA 都接受的 `claude-`、`gpt-`、`gemini-`（Gemini 在 URL 的 `{model}` 里）。无状态，多个测试可共用一个模拟上游并发运行 |
 | 第几轮 | 请求历史里助手消息的条数（Anthropic、OpenAI 的 `role = "assistant"`，Gemini 的 `role = "model"`）。不保存服务端状态，重试安全 |
 | 越界 | 轮次超过脚本长度返回 500 `scenario_exhausted` |
 | `stop` 的渲染 | `end_turn` → `end_turn` / `stop` / `STOP`；`tool_use` → `tool_use` / `tool_calls` / `STOP`（带 `functionCall`）；`max_tokens` → `max_tokens` / `length` / `MAX_TOKENS` |
-| 故障注入 | `status = 429` 加 `retry_after_seconds`；`status = 500`；`fault = "disconnect_after_bytes"` 加 `fault_bytes`；`fault = "stall"` 加 `stall_ms` |
+| 故障注入 | `status`（300–599）加 `retry_after_seconds`、`echo_auth`；`fault = "disconnect_after_bytes"` 加 `fault_bytes`；`fault = "stall"` 加 `stall_ms`；`fault = "error_event"`；`fail_times`。另有 `headers`、`body_bytes`、`omit_usage`（见下文“实现”） |
 | 非流式 | `stream = false` 时一次返回完整对象；请求的 `stream` 字段与脚本不符时以请求为准，并在记录里标注 |
 
-测试选场景的方式：验收脚本用 `andromeda setup --non-interactive --provider <p> --key-file - --model mock-<场景名>`
+测试选场景的方式：验收脚本用 `andromeda setup --non-interactive --provider <p> --key-file - --model claude-mock-<场景名>`（前缀随服务商）
 把默认路由指向该场景（T10 §4.6.1），或经 `tests/lib/lisa.sh` 在单轮对话里指定模型（具体方式取决于 T11）。
+
+**实现（T17-6）**：[`tests/mock-upstream/`](../../../tests/mock-upstream/src/lib.rs)。与上文的差别和补充：
+
+- 证书：覆盖的名字在 `HOSTS` 里，比上表多一个 `api.deepseek.com`（T05 内置注册表里有 DeepSeek）。TLS 用 rustls 的 `ring` 后端，只说 HTTP/1.1，ALPN 只给 `http/1.1`，与网关的上游客户端一致（T05 §4.6.6）。测试 CA 与服务器证书用 `rcgen` 在启动时生成；CA 带 `HOSTS` 的名字约束且 path length 为 0，即使泄露也签不出对其他主机名有效的证书。`--ca-out` 只把 CA 证书写出来供派生镜像信任，私钥从不落盘。`ring` 的许可为 Apache-2.0 AND ISC，均在 `deny.toml` 允许之列。
+- 模型名：场景名取第一个位于开头或紧跟非字母数字字符的 `mock-` 之后的部分，所以 `claude-mock-smoke`、`gpt-mock-smoke`、`gemini-mock-smoke` 与 `mock-smoke` 都选 `smoke`。内置注册表限定 anthropic 为 `claude-*`、gemini 为 `gemini-*`（G11），LISA 也按前缀分流（T05 §4.5.3），裸的 `mock-<场景名>` 过不了网关。`GET …/models` 按主机决定协议族，只列 `families` 允许该族的场景，名字带该族前缀；`GET …/models/{model}` 返回单个模型或 404。测试读取内置 `providers.toml`，断言列出的名字都过 `models` 通配、LISA 前缀与网关的路径字符规则，注册表一变测试即失败。
+- `expected-keys.toml`：`schema = 1`，`[keys]` 按**主机名**给出网关应注入的凭据（同一个 OpenAI 兼容端点可能被多个服务商共用路径，按主机区分才不会混淆）。值为字符串时按协议族的鉴权头（`x-api-key`、`authorization: Bearer`、`x-goog-api-key`）比对；`{ header = "x-acme-key", value = "…" }` 指定头名与完整的值（G-D3 自带鉴权头的服务商）；`{ none = true }` 要求不带任何凭据（没有 `secret` 的 `local` 服务商）。请求里出现其他凭据头（`authorization`、`x-api-key`、`x-goog-api-key`、`api-key`、`proxy-authorization`、`cookie`）、同一鉴权头出现两次、或带 `?key=` 查询参数，一律 401，并记入 `other_credentials`；表里没有的主机也是 401。
+- 协议细节：Anthropic 的端点要求 `anthropic-version` 头，`streamGenerateContent` 要求 `alt=sse`，缺了返回 400 并记 `mismatch`，免得掩盖网关漏传。Anthropic 的流在 `message_start` 后有一个 `ping`；响应带 `request-id`（Anthropic）或 `x-request-id`（`openai` 族）。`count_tokens` 与 `:countTokens` 返回该轮脚本的全部输入 token（含缓存），没有脚本用量时取请求正文字节数 ÷ 4，不套用故障与期望。
+- 用量：`usage` 的字段是 T05 §4.8.1 归一化后的量：`input_tokens`（未缓存的输入）、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`thoughts_tokens`。各族写进自己的字段，使网关按 §4.8.1 算回原值（OpenAI、Gemini 没有缓存写入，算作输入）。Anthropic 的 `message_start` 带输入与缓存字段和首个 `output_tokens = 1`，`message_delta` 带最终值。OpenAI 在 `include_usage` 下每块都有 `"usage": null`，最后一块才是用量，并带 `prompt_tokens_details.cached_tokens` 与 `completion_tokens_details.reasoning_tokens`。Gemini 每块都有 `usageMetadata`，`candidatesTokenCount` 逐块累加，只有最后一块是总数；`cachedContentTokenCount`、`thoughtsTokenCount` 非零时才出现。`omit_usage = true` 时各族都不发用量。
+- 异常响应：
+  - `status` 可取 300–599：3xx 的响应体为空；4xx、5xx 的响应体是该族的错误体，错误类型按状态取缺省值（403 即 `permission_error` / `PERMISSION_DENIED`），`error_type` 可改。`retry_after_seconds` 设 `retry-after`。
+  - `echo_auth = true` 把收到的鉴权头（头名与原值）写进错误消息，供 G-D2 与 T05 §4.6.5 检查网关是否替换了上游 401/403 的响应体。
+  - `headers` 设任意响应头，例如 `location`、`set-cookie`、`alt-svc`；数组表示重复的头，同名时替换模拟上游自己的 `request-id`。`content-length`、`transfer-encoding` 由服务器决定，不能设。
+  - `body_bytes` 用 JSON 空白或一行 SSE 注释把响应体补到该长度，不改变含义。`padding = "leading"` 补在 JSON 开头或第一个事件里，缺省的 `"trailing"` 补在 JSON 末尾或最后一个带用量的事件里，于是流式时那个事件本身就超长。
+  - `fault = "disconnect_after_bytes"` 在响应体写满 `fault_bytes` 字节后中断连接，非流式同样适用；`fault_bytes` 不小于响应体长度时在最后一个字节后中断，并写进记录的 `warnings` 与标准错误。`fault = "stall"` 在发出任何字节之前等待。`fault = "error_event"` 用该族的流内错误代替结束事件：Anthropic 发 `event: error`，`openai`、gemini 发一个 `{"error": …}` 数据块，之后没有 `message_stop` 或 `[DONE]`；非流式请求得到 500。
+  - `fail_times = N` 只让该场景这一轮的前 N 次请求失败，之后照常回答（例如“先 429 一次再 200”）。这是唯一的服务端状态，按（场景, 轮次）计数，`/_mock/reset` 清零；并发的测试应各用自己的场景。
+- 场景校验：自相矛盾或会被静默忽略的写法在加载时报错，包括 `tool_result_contains` 而无 `tool_result_for`、`status` 与 `fault` 同时出现、`retry_after_seconds` 而无 `status`、`fault_bytes` 而无断开类故障、`stall_ms` 而无 `stall`、`echo_auth` 或 `error_type` 而无 4xx/5xx、`fail_times` 而无失败、`usage` 与 `omit_usage` 同时出现、`padding` 而无 `body_bytes`、非法或由服务器决定的响应头、空的 `families`。请求的 `stream` 与脚本不符时以请求为准，记录里的 `mismatch` 以 `stream:` 开头说明。
+- 请求正文最多读 32 MiB（网关最多转发 16 MiB，见 T05 §4.6.3 的 G6）；更大的返回 413，同样记录。
+- 请求记录（`GET /_mock/requests`）：
+  - 每条记录主机、方法、路径、查询参数、**全部请求头的名字**、正文字节数、端点、协议族、模型、场景、轮次，以及鉴权判定（key 只记 sha256 前 8 个十六进制字符）、`other_credentials`、`gateway_token_hits`、`mismatch`、`warnings` 与状态码。于是 `x-andromeda-*`、`x-forwarded-*`、`via`、`openai-organization` 被转发时一眼可见。
+  - 只有 `accept`、`accept-encoding`、`anthropic-beta`、`anthropic-version`、`content-length`、`content-type`、`host`、`transfer-encoding` 这些头和 `alt`、`beta` 这两个查询参数记值，其余记 `<redacted>`；含有任何已配置的 key 或网关令牌的值，即使在这个名单里也记 `<redacted>`。路径与模型名里出现的 key 或令牌只替换该段。
+  - `gateway_token_hits` 列出路径、查询、各请求头与正文里出现网关令牌前缀 `agw_` 的位置（不分大小写，也认 `agw%5f` 与 JSON 的 `agw\u005f`；T05 §4.6.2），应恒为空。
+- 命令行：`andromeda-mock-upstream --expected-keys <文件> [--scenarios <目录>] [--listen 0.0.0.0:443] [--control 127.0.0.1:9099] [--ca-out <文件>] [--plain]`；`--plain` 用于本地调试，或作为 `local` 服务商的 `http://` 地址。单次 accept 失败（例如文件描述符耗尽）只打印一行并重试，不会停掉服务。
+- 出厂场景：`smoke`、`g_d1_stream_and_tool`（即上例）、`fault_rate_limited`、`fault_rate_limited_once`、`fault_disconnect`、`fault_stall`、`fault_error_event`、`upstream_auth_echo`（401 回显鉴权头，供 G-D2）、`upstream_forbidden`（403，回显鉴权头）、`upstream_redirect`（307，带 `location`、`set-cookie`、`alt-svc`、`strict-transport-security`）、`usage_detailed`、`usage_omitted`、`oversize_response`（17 MiB）。需要别的大小或状态时，测试用自己的场景目录。
+- `shapes/` 只记录协议结构：`input`、`args`、`response`、`input_schema`、`parameters` 这些装调用方数据的字段只记自身路径，不展开其子项，否则真实响应与模拟响应会因工具参数不同而“漂移”。任一族的错误体与流内错误都归在 `error` 之下。测试把每个出厂场景的每一轮按流式与非流式渲染，取并集与之比对；`UPDATE_SHAPES=1 cargo test -p andromeda-mock-upstream` 重新生成。
+- T17-7 部署时注意两点：
+  - 控制接口没有鉴权。绑在 `0.0.0.0` 会把 `/_mock/reset` 暴露给被测系统；而容器里缺省的 `127.0.0.1:9099` 经 `-p` 映射不出来。应给模拟上游容器另接一个被测系统不在其上的网络，把 `--control` 绑在该网络的地址上再映射到 runner 的回环；或者保持 `127.0.0.1`，经 `docker exec` 访问。
+  - T05 §4.6.6 不允许 `public` 服务商连到回环、RFC 1918、CGNAT、文档与基准测试网段，Docker 缺省分配的网段（RFC 1918）会被网关拒绝。`--internal` 网络要用 `docker network create --internal --subnet <公网单播网段>` 指定这些之外的网段；网络没有出口，不会与真实主机通信。
+- `tests/images/Containerfile.test` 与 `--internal` 网络的接线属于 T17-7（`tests/lib/container.sh`）。
 
 **漂移检测**：`shapes/<族>.json` 记录每种事件类型的字段路径集合。模拟上游的单元测试断言自己渲染出的事件与之一致；
 `providers-live` 从真实响应里提取同样的集合（只取结构，不取内容）并比对，不一致时在任务摘要里报警，由人更新 `shapes/` 与渲染器。
@@ -692,6 +721,18 @@ jobs:
 用 App 令牌而不是 `GITHUB_TOKEN` 开 PR，是因为后者创建的 PR 不会触发其他工作流（GitHub 的行为，**待核实**当前文档），
 刷新 PR 就得不到 CI 验证。
 
+实现说明（T17-4）：
+
+- `pins.yml` 只在 `oratis/Andromeda` 上运行，`persist-credentials: false`。
+- App 是否配置由一步单独判断（`if:` 里不能引用机密）：没配时跳过取令牌这一步，`open-pins-pr.sh` 拿到空的 `GH_TOKEN`。
+- [`open-pins-pr.sh`](../../../tests/ci/open-pins-pr.sh) 的三种结果：
+  - 两个文件都没变化：写“every pin is current”，成功结束；
+  - 有变化、有令牌：提交到 `pins/refresh` 分支并强推，所以始终只有一个刷新 PR。已有打开的 PR 时更新其正文，否则新开；
+  - 有变化、无令牌：把摘要与 diff 写进任务摘要，以 1 结束。
+- `update-pins.sh` 的说明见 T12 §5。
+- `actions/create-github-app-token` 按一方动作的惯例写主版本 `@v2`，版本由 Dependabot 维护。
+
+
 ### 4.9 供应链
 
 T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
@@ -715,6 +756,20 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 
 `.github/renovate.json` 的改动：删除指向 `os/scripts/build-iso.sh` 的自定义 manager（T18）；`enabledManagers` 加 `cargo`；
 为工具版本字符串加 regex manager。`lisa.lock.toml` 不交给 Renovate（它不认这种格式，且 Node 校验和需要 GPG 校验后才能写入）。
+
+实现说明（T17-4）：
+
+- **Renovate 配置**：
+  - 指向 `build-iso.sh` 的 manager 已由 T18 删除。
+  - `enabledManagers` 为 `dockerfile`、`cargo`、`custom.regex`。cargo 每周一组，不自动合并。
+  - 两个 regex manager：
+    - 一个找 workflow 里 `cargo-audit@x.y.z` 这类写法（`taiki-e/install-action` 的 `tool:` 列表，数据源 crate）；
+    - 一个找紧跟在 `# renovate: datasource=… depName=…` 注释下一行的版本，给 syft、cosign、oras 用，这三个工具引入时照此写注释。
+  - 文件模式用 Renovate 现行的 `managerFilePatterns`。
+  - App 安装前这个文件不生效，所以这些配置要到安装后的第一次运行才算真正验证。`tests/ci/test_pins_workflow.py` 只用仓库里的真实行核对两个正则。
+- **与 Dependabot 不重复**：表里“Rust crate”一行由 Renovate 接管，“Cargo 依赖”一行由 Dependabot 检查，两者同时生效会对 `Cargo.lock` 开两份 PR。所以安装 Renovate 的同一个改动里，要把仓库变量 `RENOVATE_ACTIVE` 设为 `true`（`pins.yml` 随之不再刷新 digest），并删除 `.github/dependabot.yml` 的 cargo 一项。
+- **`ci.yml` 的 `supply-chain` 作业**恢复 `check-pin-freshness.sh`，用咨询模式：每次提交与夜间都跑，只报告不阻断。`release.yml` 的预检用 `--fail-on unresolvable`（§4.8.5）。
+
 
 `deny.toml`（仓库根；配置已用 cargo-deny 0.22.3 的 bans、licenses、sources 检查验证）：
 
@@ -833,7 +888,7 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 
 | 对象 | 测试 |
 |---|---|
-| 模拟上游 | 每个协议族对每个示例场景的渲染与 `shapes/` 一致；流式切片拼回后等于非流式结果；轮次计算、越界、鉴权失败、故障注入各一条 |
+| 模拟上游 | 每个协议族对每个出厂场景的渲染与 `shapes/` 一致；每族流式切片拼回后等于非流式结果（含 Gemini 的文本）；用量按 T05 §4.8.1 归一化后等于脚本；轮次计算、越界、鉴权失败（含无 key 与自定义鉴权头的主机）、各类故障与异常响应、请求记录的脱敏与令牌扫描各有用例 |
 | `footprint-sample` | 用构造的 `/proc` 与 cgroup 目录树（测试夹具）验证分组、PSS 相加、工作集计算、超预算判定与输出格式 |
 | `canary-scan` | 标记出现在普通文件、gzip 日志、二进制文件、`environ` 中都能被找到；不可读目录记为跳过而不是报错 |
 | `check_timeout_budget.py` | 缺 `timeout-minutes`、超上限、链之和超外层、余量过大、解析不到值，各有一个反例夹具 |

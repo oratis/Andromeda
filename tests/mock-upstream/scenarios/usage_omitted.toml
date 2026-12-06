@@ -1,0 +1,8 @@
+schema = 1
+name = "usage_omitted"
+description = "Answer without any usage field, so the gateway must estimate (T05 §4.8.1)"
+
+[[turn]]
+[turn.respond]
+text = "No usage comes with this answer."
+omit_usage = true

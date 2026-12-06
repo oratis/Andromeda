@@ -13,11 +13,9 @@ use crate::DeviceInfo;
 /// pathological sysfs trees. A warning is appended when the cap is hit.
 const DEVICE_CAP: usize = 512;
 
+/// The bounded, regular-files-only [`crate::hostfs::read_trimmed`].
 pub(super) fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    crate::hostfs::read_trimmed(&crate::hostfs::RealFs, path.as_ref())
 }
 
 fn sorted_entry_names(root: &Path) -> Vec<String> {

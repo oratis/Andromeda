@@ -29,7 +29,7 @@
 | 依赖 | T08 | `harness.toml` 的 `[posture]` 段（Ring 1，§4.7） |
 | 被依赖 | T02、T03、T04、T06、T10、F06 | 姿态的使用方 |
 
-外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）；`landlock`（只用其 ABI 版本查询，与 T06 同一版本）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
+外部依赖：`serde`、`serde_json`、`chrono`、`thiserror`（已有）。原计划引入 `landlock` 只为查询 ABI 版本，核对后不可行：`landlock` 0.4.8 有意不公开版本查询（`LandlockStatus::current()` 是私有的，只在 `restrict_self` 之后经 `RestrictionStatus.landlock` 给出），而 `andromedad` 不能为了查询去限制自己。所以本 crate 不引入它（现状见 [`hostfs.rs`](../../../crates/andromeda-env/src/hostfs.rs) 的 `landlock_abi_from_files`）。本 crate 不依赖 tokio：变化监听由 `andromedad` 驱动（§4.8）。
 
 ## 3. 现状
 
@@ -44,12 +44,12 @@
 | 内存取 `/proc/meminfo` 的 `MemTotal` | `probe/linux.rs` 61–66 行 | **修正**：容器里读到的是宿主内存而不是 cgroup 限额（[01 §5](../01-design-and-tech-review.md) T4）。改为 cgroup 链上限与 `MemTotal` 取小（§4.3.2） |
 | `/dev/kvm` 是否存在 | `probe/linux.rs` 45 行 | **保留**，只表示“存在”，不表示“可用” |
 | UEFI、Secure Boot、TPM 2.0 | `probe/linux.rs` 42–44、68–88 行 | **弃用**：HCM 认证专用，与姿态无关 |
-| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-env/src/probe/sysfs.rs) 35–118 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
-| 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–21 行 | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
-| 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 125–266 行 | **复用**为本模块的夹具测试（§6） |
+| PCI、USB 设备清单 | `probe/linux.rs` 16–22 行；[`probe/sysfs.rs`](../../../crates/andromeda-env/src/probe/sysfs.rs) 33–116 行 | **弃用**：姿态不需要设备清单，少采集即少暴露 |
+| 可注入根路径的读取与 `read_trimmed` | `probe/sysfs.rs` 1–5、16–19 行（`read_trimmed` 已改为调用 `hostfs.rs` 的有上限版本） | **复用**思路：所有读取经 `HostFs`，测试用夹具目录（§4.1） |
+| 夹具式测试：临时目录里造出 sysfs 布局再断言 | `probe/sysfs.rs` 123–264 行 | **复用**为本模块的夹具测试（§6） |
 | macOS 主机探测（`sysctl`） | [`probe/macos.rs`](../../../crates/andromeda-env/src/probe/macos.rs) 50–60 行 | **弃用**：v0.2 不在 macOS 主机上直接运行 userland（[03 §3.3](../03-platforms-and-packaging.md)）；macOS guest 是 Linux |
-| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`model.rs`](../../../crates/andromeda-env/src/report.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
-| `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `model.rs` 69–104 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
+| 未知平台报告“未知”而不是“否” | [`probe/other.rs`](../../../crates/andromeda-env/src/probe/other.rs) 24–31 行；`BootInfo` 的三态注释（[`hardware.rs`](../../../crates/andromeda-env/src/hardware.rs) 33–37 行） | **保留原则**：探测不到即 `None`，不折算成 `false` |
+| `HardwareReport`、`SupportTier`、HCM 匹配、签名、诊断 | `hardware.rs` 69–86 行起；`matcher.rs`、`signing.rs`、`verify.rs`、`diagnosis.rs` | **归档**（[路线图 §2.1](../04-roadmap.md)、T18）。CLI 的 `hardware probe` 由 `doctor --probe` 取代（T10 §4.6.10） |
 
 ## 4. 设计
 
@@ -76,14 +76,22 @@ pub trait HostFs: Send + Sync {
     fn owner_uid(&self, path: &Path) -> Option<u32>;
 }
 pub trait SysQuery: Send + Sync {
-    fn landlock_abi(&self) -> Option<u8>;              // 无特权的版本查询；ENOSYS/EOPNOTSUPP → None
-    fn euid(&self) -> u32;
+    fn landlock_abi(&self) -> Option<u8>;              // 见下：由文件推断，助手报告优先
+    fn euid(&self) -> Option<u32>;                     // 读不到为 None，不用哨兵值
     fn available_parallelism(&self) -> Option<u32>;
 }
 pub struct RealFs;  pub struct RealSys;
-pub struct FixtureFs { root: PathBuf }                 // 绝对路径 /x 映射到 root/x；字符设备由 fixture.toml 声明
+pub struct FixtureFs { root: PathBuf }                 // 绝对路径 /x 映射到 root/x，不出 root；字符设备由 fixture.toml 声明
 pub struct FixtureSys { /* 由 fixture.toml 填入 */ }
 ```
+
+`RealSys::landlock_abi` 不做系统调用：`/sys/kernel/security/lsm` 列出 `landlock` 时，按 `/proc/sys/kernel/osrelease` 的主次版本查 T06 §4.9.4 的版本表（6.12+ → 6、6.10 → 5、6.7 → 4、6.2 → 3、5.19 → 2、5.13 → 1；待核实）；没有 securityfs（多数容器）或未启用时为 `None`。发行版向旧内核回移植的 ABI 会被低估，这正是 §4.3.3 规定“助手的报告优先”的原因：助手的值来自真正施加过规则的进程。
+
+`RealSys::euid` 取 `/proc/self/status` 中 `Uid:` 的第二个字段，读不到或解析不了为 `None`。不用 `u32::MAX` 之类的哨兵值：哨兵恰好能通过 §4.5 “三个 UID 两两不同且非 0”的检查，把“未知”变成“安全”（[ADR 0007](../../adr/0007-posture-evidence.md)：缺失的观测必须显式表示）。
+
+`read` 有字节上限（默认 64 KiB），超出即报错而不是截断；上限为 `usize::MAX` 时不溢出。`read` 先 stat，只打开普通文件（procfs、sysfs 的属性都是普通文件），FIFO、设备、目录一律报错：打开 FIFO 会一直阻塞，打开某些设备节点有副作用；打开后对句柄再检查一次类型。`kind` 按 glibc 的掩码拆 Linux 的 `dev_t`（主设备号 ≥ 4096 时次设备号不混入高位），macOS 按其 8 + 24 位编码，其他平台的字符设备报告为 `Other`。
+
+`FixtureFs` 不会读到夹具根目录之外：路径必须是绝对路径且不含 `.`、`..`，解析符号链接后（`exists`、`kind`、`owner_uid` 不跟随最后一段）结果必须仍在根目录之下，所以从真实主机 `cp -a` 进来的绝对符号链接读不到主机文件。它把每个被访问的路径记下来，声明的字符设备也记，供 §6 的隐私测试检查。夹具文件默认报告为属 root，`with_owner_at` 可按路径指定属主，供“非 root 属主的文件不算信号”这类对抗测试使用。
 
 **所有探测只读**：不 fork、不联网、不写任何文件、不需要特权。信号只取自 root 拥有的路径（`owner_uid == 0`，伪文件系统除外），工具进程能写的位置（工作区、`/tmp`）从不作为信号来源。
 
@@ -123,7 +131,7 @@ pub struct KernelFinding {
     pub landlock_abi: Option<u8>, pub seccomp_mode: Option<u8>, pub seccomp_filters: Option<u32>,
     pub no_new_privs: Option<bool>, pub yama_ptrace_scope: Option<u8>,
     pub userns: UsernsFinding,               // max_user_namespaces、unprivileged_userns_clone、apparmor_restrict
-    pub kvm_present: bool,
+    pub kvm_present: Option<bool>,           // None = 没有探测（平台桩）；Linux 采集器总会探测
 }
 pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCapabilities 转换
     pub backend: String, pub uid_separation: bool, pub features: BTreeSet<SandboxFeature>,
@@ -132,11 +140,13 @@ pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCap
 }
 pub enum MountClass { Personal, Ours, System, Other }
 pub struct MountFinding { pub mount_point: PathBuf, pub fstype: String, pub root: String,
-                          pub class: MountClass, pub rule: String, pub reliability: Reliability }
-pub struct IdentityFinding { pub kernel_uid: u32, pub harness_uid: Option<u32>, pub tool_uid: Option<u32> }
+                          pub class: MountClass, pub rule: String, pub reliability: Option<Reliability> /* M7 为 None */ }
+pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Option<u32>, pub tool_uid: Option<u32> }   // None = 未知
 ```
 
-`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。
+`SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。`andromedad` 把 T06 的 `HandshakeFacts`（`andromeda-executor` 的 `attest.rs`，T06-13）逐字段搬进 `SandboxFacts`，两者字段同名同义。
+
+实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
 
 ### 4.3 Linux 探测矩阵
 
@@ -151,15 +161,17 @@ pub struct IdentityFinding { pub kernel_uid: u32, pub harness_uid: Option<u32>, 
 | `userns_mapped` | `/proc/self/uid_map` 不是 `0 0 4294967295` | 容器 | 中 | 也可能是裸机上的 user namespace 沙箱 |
 | `overlay_root` | `/proc/self/mountinfo` 中 `/` 的文件系统类型为 `overlay` 或 `fuse-overlayfs` | 容器 | 中 | Live 系统也用 overlay 根 |
 | `cgroupns_root` | `/proc/self/cgroup` 为 `0::/` 且 PID 1 不是 `systemd`/`init` | 容器 | 低 | 只作佐证 |
-| `host_channel_vsock` | 部署配置 `host_channel.kind = "vsock"` | VM | 高 | 封装声明：macOS guest（T04 §4.10） |
+| `host_channel_vsock` | 部署配置 `host_channel.kind = "vsock"`，且 `/sys/bus/virtio/devices` 非空 | VM | 高 | 封装声明：macOS guest（T04 §4.10）。配置只是声明，必须有 virtio 设备佐证（vsock 本身就是 virtio 设备），否则不计并记 `notes`：Ring 0 配置只能收紧，不能凭空放宽边界 |
 | `dmi_vm_vendor` | `/sys/class/dmi/id/{sys_vendor,product_name,bios_vendor}` 匹配 VM 名单：`QEMU`、`KVM`、`VMware`、`VirtualBox`/`innotek`、`Xen`、`Microsoft Corporation`+`Virtual Machine`、`Amazon EC2`、`Google Compute Engine`、`SeaBIOS`、`EFI Development Kit II / OVMF`、`Apple Virtualization`（待核实） | VM | 高 | arm64 上常没有 DMI |
-| `xen_hypervisor` | `/sys/hypervisor/type` 存在 | VM | 高 | |
+| `xen_hypervisor` | `/sys/hypervisor/type` 存在，且不是 Xen dom0 | VM | 高 | dom0 是跑在硬件上的控制域（XCP-ng、Qubes），也有这个文件。类型为 `xen` 时按 `systemd-detect-virt` 的做法排除 dom0：`/sys/hypervisor/properties/features` 的 `XENFEAT_dom0` 位（第 11 位，待核实）或 `/proc/xen/capabilities` 含 `control_d`，任一成立即为 dom0；两者都读不到时分不清，不计并记 `notes`；只有特征位读到了，capabilities 不存在才算 domU |
 | `virtio_bus` | `/sys/bus/virtio/devices` 非空 | VM | 中 | microVM 也有 |
-| `dt_virt` | `/proc/device-tree/compatible` 含 `linux,dummy-virt`，或存在 `/proc/device-tree/hypervisor` | VM | 中 | arm64 |
+| `dt_virt` | `/proc/device-tree/compatible` 含 `linux,dummy-virt` 一项，或存在 `/proc/device-tree/hypervisor`（Xen dom0 除外） | VM | 中 | arm64。经 `hypervisor` 节点命中时 `observed` 为该节点的 `compatible` |
 | `cpuinfo_hypervisor` | x86 上 `/proc/cpuinfo` 的 `flags` 含 `hypervisor` | VM | 中 | 跑在 VM 上的容器同样为真，所以只在没有容器信号时采用 |
-| `dmi_physical` | x86 上 DMI 存在、不在 VM 名单、没有 `hypervisor` 标志与 virtio | 裸机 | 中 | |
+| `dmi_physical` | x86_64 上 DMI 存在、不在 VM 名单、没有 `hypervisor` 标志与 virtio，且没有任何容器信号 | 裸机 | 中 | 每项输入都必须真正读到：三个 DMI 字段都读到或不存在、`/proc/cpuinfo` 读到、virtio 目录列出成功或不存在；任一读取失败都保持 `unknown`（`assume_boundary` 只能覆盖 `unknown`）。容器看到的是宿主的 DMI，所以有任一容器信号（包括只有 `userns_mapped` 的非特权 LXC）时不产生 |
 
 每个信号把 `observed` 记成原始值（截断到 128 字符），便于操作员判断。
+
+实现：[`linux/boundary.rs`](../../../crates/andromeda-env/src/linux/boundary.rs)，mountinfo 解析在 [`linux/mountinfo.rs`](../../../crates/andromeda-env/src/linux/mountinfo.rs)（解码 `\040` 等八进制转义，跳过并计数格式错误的行；读取上限 4 MiB，远大于一般探测文件的 64 KiB：overlay 行带着每一层的路径，跑着很多容器的主机会列出它们全部的挂载）。实现中的取舍：`/.dockerenv`、`/run/.containerenv`、ServiceAccount 目录必须属 root（测试用按路径的属主证明：用户放下的标记不算，同时存在的 root 标记照算；物理 x86 上用户放下的 `/.dockerenv` 不改变裸机的结论），`/proc`、`/sys` 下的伪文件不查属主；`overlay_root` 取 mountinfo 中挂载点为 `/` 的最后一条；`cpuinfo_hypervisor` 只在 x86 与 x86_64 上读，在已有任一容器信号时不产生；`dmi_physical` 的条件见上表。`signals(fs, ctx, notes)`：文件不存在不是证据；存在却读不了（权限、超限、非 UTF-8、不是普通文件）同样不是证据，并在 `notes` 记一条，不当作“不存在”（§4.12）。隐私测试在 `tests/boundary.rs`：对 `FixtureFs` 的访问记录断言从不打开 `*_serial`、`product_uuid`、`machine-id`、主机名（§6）。Hyper-V 按 `sys_vendor` 含 `Microsoft Corporation` 且 `product_name` 含 `Virtual Machine` 判定，同一厂商的物理机（如 Surface）落到 `dmi_physical`。
 
 #### 4.3.2 CPU 与内存限额（v0.1 `/proc/meminfo` 问题的修正）
 
@@ -223,7 +235,7 @@ cpu_limit_millis   = min(cpu.max 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 C_high = 容器类高可靠信号个数；C_med = 容器类中可靠信号个数；V_high、V_med 同理
 if C_high ≥ 1 or C_med ≥ 2           → Container        # 容器信号优先：VM 上的容器，边界是容器
 elif V_high ≥ 1 or V_med ≥ 2         → Vm
-elif 有 dmi_physical 且 arch ∈ {x86_64}  → None           # 裸机：没有外层边界
+elif 有 dmi_physical 且 arch == x86_64    → None           # 裸机：没有外层边界（该信号也只在 x86_64 上产生）
 else                                  → Unknown
 ```
 
@@ -351,7 +363,7 @@ assume_boundary = ""       # "" | "container" | "vm"
  "report_digest":"e1d2…"}
 ```
 
-审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。
+审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。`report_digest` 不含 `collected_at`（§4.2），所以姿态摘要不变时周期性重新采集只更新内存里的报告，只要事实没变，`GET /v2/posture` 返回的报告与审计里的 `report_digest` 仍对得上。姿态摘要不变而报告里别的事实变了（例如多了一个 `Other` 类挂载、`notes` 多了一条）时，不写审计，内存里的报告就不再对应审计里的 `report_digest`：审计只证明“判定当时依据的是哪份报告”。
 
 ### 4.9 `GET /v2/posture`
 

@@ -1,0 +1,79 @@
+{
+  "content_block_delta": [
+    "delta",
+    "delta.partial_json",
+    "delta.text",
+    "delta.type",
+    "index",
+    "type"
+  ],
+  "content_block_start": [
+    "content_block",
+    "content_block.id",
+    "content_block.input",
+    "content_block.name",
+    "content_block.text",
+    "content_block.type",
+    "index",
+    "type"
+  ],
+  "content_block_stop": [
+    "index",
+    "type"
+  ],
+  "error": [
+    "error",
+    "error.message",
+    "error.type",
+    "type"
+  ],
+  "message": [
+    "content",
+    "content[].id",
+    "content[].input",
+    "content[].name",
+    "content[].text",
+    "content[].type",
+    "id",
+    "model",
+    "role",
+    "stop_reason",
+    "stop_sequence",
+    "type",
+    "usage",
+    "usage.cache_creation_input_tokens",
+    "usage.cache_read_input_tokens",
+    "usage.input_tokens",
+    "usage.output_tokens"
+  ],
+  "message_delta": [
+    "delta",
+    "delta.stop_reason",
+    "delta.stop_sequence",
+    "type",
+    "usage",
+    "usage.output_tokens"
+  ],
+  "message_start": [
+    "message",
+    "message.content",
+    "message.id",
+    "message.model",
+    "message.role",
+    "message.stop_reason",
+    "message.stop_sequence",
+    "message.type",
+    "message.usage",
+    "message.usage.cache_creation_input_tokens",
+    "message.usage.cache_read_input_tokens",
+    "message.usage.input_tokens",
+    "message.usage.output_tokens",
+    "type"
+  ],
+  "message_stop": [
+    "type"
+  ],
+  "ping": [
+    "type"
+  ]
+}
