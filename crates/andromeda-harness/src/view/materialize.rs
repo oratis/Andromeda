@@ -233,7 +233,16 @@ pub struct Started {
     /// The daemon runs the verification (§4.8, T08-9) whenever this is set,
     /// so a crash cannot leave it unverified for good.
     pub unverified_update: bool,
+    /// While `unverified_update` is set and that generation dropped the
+    /// overlay (§4.12): why. Derived from the store at every start, like
+    /// `unverified_update`, so a start that fails after dropping it cannot
+    /// lose the notice the operator must get (#219 re-review).
+    pub overlay_dropped: Option<String>,
 }
+
+/// The title of a `factory_update` generation that dropped the overlay;
+/// the reason follows.
+const DROPPED: &str = "factory layer update without the overlay: ";
 
 /// At start (T08-3, T08-4, T08-14), with the default check
 /// ([`check_view`]): write generation 1 if the store is new, handle a new
@@ -297,11 +306,17 @@ pub fn ensure_active_with(
     let meta = store.meta(current)?;
     let unverified_update =
         matches!(meta.source, Source::FactoryUpdate {}) && meta.verify.is_none();
+    let overlay_dropped = if unverified_update {
+        meta.title.strip_prefix(DROPPED).map(str::to_owned)
+    } else {
+        None
+    };
     drop(lock);
     Ok(Started {
         current,
         factory_update,
         unverified_update,
+        overlay_dropped,
     })
 }
 
@@ -378,17 +393,23 @@ fn update_factory(
         Err(ViewError::Store(err @ StoreError::Corrupt { .. })) => Err(err.to_string()),
         Err(err) => return Err(err),
     };
-    let built = first.clone().and_then(|first| {
-        materialize(store, lock, layout, first)
-            .map_err(|err| err.to_string())
-            .and_then(|name| match check(&layout.views.join(&name)) {
+    let built = match first.clone() {
+        Err(reason) => Err(reason),
+        Ok(first) => match materialize(store, lock, layout, first) {
+            // The environment (a full disk, an I/O error) is no reason to
+            // drop the overlay: this start fails, the next tries again
+            // (#219 re-review).
+            Err(err @ ViewError::Io { .. }) => return Err(err),
+            Err(err) => Err(err.to_string()),
+            Ok(name) => match check(&layout.views.join(&name)) {
                 Ok(()) => Ok((first, name)),
                 Err(reason) => {
                     let _ = remove_tree(&layout.views.join(&name));
                     Err(reason)
                 }
-            })
-    });
+            },
+        },
+    };
     match built {
         Ok((first, name)) => {
             store.set_current(lock, first)?;
@@ -407,7 +428,7 @@ fn update_factory(
                 .iter()
                 .map(|e| format!("{}:{}", label(e.domain), e.path))
                 .collect();
-            let title = format!("factory layer update without the overlay: {reason}");
+            let title = format!("{DROPPED}{reason}");
             let second = write_update(
                 store,
                 lock,

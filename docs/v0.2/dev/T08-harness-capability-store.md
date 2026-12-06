@@ -68,10 +68,12 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
   - **不通过**（§4.12），或者覆盖根本无法带过来：覆盖的对象损坏（第 N+1 代写不进去），或在新出厂层上物化失败。这时再写一代，只有新出厂层、覆盖为空，冲突项列出被丢弃的全部覆盖，标题写明原因，然后激活。覆盖仍在之前的代际里，修好后可以回滚过去。启动照常继续，不会每次启动都失败、各留下一个代际。
   - `whiteout` 的上级路径在新出厂层里变成了文件时，那里本来就没有东西可删，按不存在处理。
 - **LISA 域**：覆盖被丢弃时，LISA 域的覆盖也随之失效。磁盘上的对齐由启动时 T08-8 的 `recover` 与 `lisa_mismatches` 负责（§4.8 的"对两个域各做一次对齐检查"）。
-- **返回值**：`Started { current, factory_update, unverified_update }`。
+- **返回值**：`Started { current, factory_update, unverified_update, overlay_dropped }`。
   - `factory_update`：带新代际号、冲突项，以及覆盖被丢弃时的原因。
   - `unverified_update`：每次启动都按元数据重新计算。只要 `current` 是 `factory_update` 代际且没有验证结果就为真，所以上次启动在验证之前崩溃也不会漏掉。
-  - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`factory_update` 显示覆盖被丢弃时提示操作员。
+  - `overlay_dropped`：`unverified_update` 为真、且这一代丢弃了覆盖时给出原因，同样每次启动按元数据（这一代的标题）重新得出。丢弃覆盖的那次启动之后若再失败，下一次启动仍会给出，直到这一代有验证结果（#219 re-review）。
+  - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`overlay_dropped` 有值时提示操作员。
+  - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。
 
 ### 4.2 脚手架目录与归类表
 

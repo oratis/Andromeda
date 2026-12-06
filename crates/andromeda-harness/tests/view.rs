@@ -865,6 +865,65 @@ fn an_overlay_that_fails_on_the_new_layer_is_dropped_and_reported() {
         "schema = 1\n# new\n"
     );
     assert_eq!(linked_generation(&layout).unwrap().unwrap().0, g(4));
+    // #219 re-review: the notice is in the store, not only in this start's
+    // answer: the next start (say after one that failed) says it again
+    // until the generation is verified.
+    assert_eq!(started.overlay_dropped, update.overlay_dropped);
+    let again = ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!(again.factory_update, None);
+    assert!(again.unverified_update);
+    assert_eq!(again.overlay_dropped, update.overlay_dropped);
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(g(4)).unwrap();
+    meta.verify = Some(andromeda_harness::store::VerifyResult {
+        ok: true,
+        checks: Vec::new(),
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    assert_eq!(
+        ensure_active(&store, &layout, now())
+            .unwrap()
+            .overlay_dropped,
+        None
+    );
+}
+
+/// #219 re-review: an I/O error while the new layer's view is built (a full
+/// disk, here a `harness.d` it cannot write) fails the start and drops
+/// nothing; the next start, once it can write, keeps the overlay.
+#[test]
+fn an_io_error_on_the_new_layer_fails_the_start_and_keeps_the_overlay() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root writes regardless of mode bits");
+        return;
+    }
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let entry = put(
+        &store,
+        Domain::Andromeda,
+        "policy/extra.toml",
+        "schema = 1\n",
+        0o644,
+    );
+    generation(&store, 2, vec![entry]);
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::write(
+        layout.factory_harness.join("harness.toml"),
+        "schema = 1\n# v2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(matches!(
+        ensure_active(&store, &layout, now()),
+        Err(ViewError::Io { .. })
+    ));
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o755)).unwrap();
+    let started = ensure_active(&store, &layout, now()).unwrap();
+    let update = started.factory_update.expect("a factory update");
+    assert_eq!(update.overlay_dropped, None);
+    assert!(layout.link.join("policy/extra.toml").exists());
 }
 
 /// A store from before listings were kept has no listing of the old layer:
