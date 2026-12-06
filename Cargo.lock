@@ -62,6 +62,7 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "andromeda-executor",
+ "andromeda-gateway",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -81,6 +82,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

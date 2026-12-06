@@ -657,6 +657,20 @@ fn check_runs_the_config_then_the_volume() {
         (failure.step, failure.code),
         (Step::Accounts, "account_missing")
     );
+    // `[secrets]` is checked as the start would (#200 review).
+    fs::write(&file, "schema = 1\n[secrets]\nbackend = \"host\"\n").unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(
+        (failure.step, failure.code, failure.exit_code),
+        (Step::Gateway, "secrets_config_invalid", 78)
+    );
+    fs::write(
+        &file,
+        "schema = 1\n[secrets]\nbackend = \"file\"\nshell = 1\n",
+    )
+    .unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(failure.code, "secrets_config_invalid");
 }
 
 #[test]
@@ -726,6 +740,9 @@ fn the_failure_code_table_is_pinned() {
         ("no_usable_generation", 8, 65),
         ("builtin_policy_invalid", 9, 65),
         ("gateway_bind", 10, 69),
+        ("secrets_config_invalid", 10, 78),
+        ("secrets_unavailable", 10, 65),
+        ("builtin_providers_invalid", 10, 65),
         ("socket_in_use", 12, 75),
     ];
     let actual: Vec<_> = registered_codes()
