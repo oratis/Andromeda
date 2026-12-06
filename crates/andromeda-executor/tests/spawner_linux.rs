@@ -2138,28 +2138,9 @@ fn a_frozen_tool_account_does_not_skip_the_harness_check() {
     );
 }
 
-fn assert_sandbox_results(result: &Value) {
-    assert_egress(result);
-    // Both identities confirm every claim, Landlock is claimed exactly
-    // when the kernel has it, and a refresh changes nothing.
-    let abi = andromeda_executor::launcher::landlock::probe_abi();
-    assert_eq!(
-        result["selftest"],
-        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": true, "failed": []},
-               "landlock": abi.is_some(), "seccomp": true, "uid_separation": true,
-               "refreshed_unchanged": true})
-    );
-    assert_eq!(
-        result["kill_all"],
-        json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
-               "refused": ["blocked", "H4"], "after_unblock": 0})
-    );
-    let clean = json!({"remaining": 0, "alive_at_return": 0, "alive_later": 0, "killed": true});
-    assert_eq!(result["kill_all_starting"], json!(vec![clean; 5]));
-    assert_eq!(
-        result["landlock"],
-        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
-    );
+/// #287, #305: where spawns sit, `no_new_privs` in every factory profile,
+/// and the origin check on live spawns.
+fn assert_placement_and_origin(result: &Value) {
     // #287, #305: where spawns sit, and `no_new_privs` in every factory
     // profile. Delegated, every spawn and its `setsid` descendants are in
     // the spawn's own leaf below the base the helper reports; not
@@ -2168,7 +2149,26 @@ fn assert_sandbox_results(result: &Value) {
     let delegated = placement["delegated"] == json!(true);
     let spawns = placement["spawns"].as_array().unwrap();
     assert_eq!(spawns.len(), 6, "{placement:#}");
+    // Every pool's spawn, `lisa` included, is refused by the origin check
+    // from outside: by its cgroup where delegated, by `no_new_privs` always.
+    let evidence = if delegated {
+        "made for a spawn"
+    } else {
+        "no_new_privs"
+    };
     for spawn in spawns {
+        assert!(
+            spawn["refused"]
+                .as_str()
+                .is_some_and(|e| e.contains(evidence)),
+            "{placement:#}"
+        );
+        assert!(
+            spawn["bare"]
+                .as_str()
+                .is_some_and(|e| e.contains("no_new_privs")),
+            "{placement:#}"
+        );
         assert_eq!(spawn["nnp"], "1", "{placement:#}");
         assert_eq!(spawn["lines"], 2, "{placement:#}");
         assert_eq!(spawn["where_expected"], true, "{placement:#}");
@@ -2199,14 +2199,24 @@ fn assert_sandbox_results(result: &Value) {
         let refused = origin[who]["refused"]
             .as_str()
             .unwrap_or_else(|| panic!("{origin:#}"));
-        let expected = if delegated { "cgroup" } else { "no_new_privs" };
+        let expected = if delegated {
+            "made for a spawn"
+        } else {
+            "no_new_privs"
+        };
         assert!(refused.contains(expected), "{origin:#}");
         let bare = origin[who]["bare"]
             .as_str()
             .unwrap_or_else(|| panic!("{origin:#}"));
         assert!(bare.contains("no_new_privs"), "{origin:#}");
     }
+    // Reparented: its parent is no longer the shell that started it.
     assert_ne!(origin["orphan"]["ppid"], Value::Null, "{origin:#}");
+    assert_ne!(origin["orphan"]["started_by"], Value::Null, "{origin:#}");
+    assert_ne!(
+        origin["orphan"]["ppid"], origin["orphan"]["started_by"],
+        "{origin:#}"
+    );
     assert_eq!(origin["operator"]["refused"], Value::Null, "{origin:#}");
     assert_eq!(origin["operator"]["bare"], Value::Null, "{origin:#}");
     summary(&format!(
@@ -2218,6 +2228,31 @@ fn assert_sandbox_results(result: &Value) {
             "by no_new_privs"
         }
     ));
+}
+
+fn assert_sandbox_results(result: &Value) {
+    assert_egress(result);
+    // Both identities confirm every claim, Landlock is claimed exactly
+    // when the kernel has it, and a refresh changes nothing.
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(
+        result["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": true, "failed": []},
+               "landlock": abi.is_some(), "seccomp": true, "uid_separation": true,
+               "refreshed_unchanged": true})
+    );
+    assert_eq!(
+        result["kill_all"],
+        json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
+               "refused": ["blocked", "H4"], "after_unblock": 0})
+    );
+    let clean = json!({"remaining": 0, "alive_at_return": 0, "alive_later": 0, "killed": true});
+    assert_eq!(result["kill_all_starting"], json!(vec![clean; 5]));
+    assert_eq!(
+        result["landlock"],
+        json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
+    );
+    assert_placement_and_origin(result);
     let cgroup = &result["cgroup"];
     if let Some(not) = cgroup.get("not_delegated") {
         // CI's root run sets this, so a runner that silently lost the
@@ -2486,6 +2521,36 @@ async fn kill_all_while_starting(client: &SpawnerClient, tool_uid: u32) -> Value
     json!(outcomes)
 }
 
+/// The origin check's facts as `andromedad` feeds them (#287: the base
+/// only when delegated), and none at all: no agent UIDs, no base.
+fn origin_facts(
+    caps: &andromeda_executor::proto::HelperCapabilities,
+) -> (
+    andromeda_executor::origin::OriginFacts,
+    andromeda_executor::origin::OriginFacts,
+) {
+    let cgroup_base = caps
+        .cgroup
+        .base
+        .as_ref()
+        .filter(|_| caps.cgroup.delegated)
+        .map(|b| b.display().to_string());
+    (
+        andromeda_executor::origin::OriginFacts {
+            agents: vec![caps.accounts.harness.uid, caps.accounts.tool.uid],
+            cgroup_base,
+        },
+        andromeda_executor::origin::OriginFacts::default(),
+    )
+}
+
+/// The origin check on a live process, from outside, as `andromedad` runs
+/// it on a peer.
+fn judge(pid: i32, facts: &andromeda_executor::origin::OriginFacts) -> Option<String> {
+    use andromeda_executor::origin::{Roots, agent_surface_in, start_time};
+    agent_surface_in(&Roots::system(), Some(pid), start_time(Some(pid)), facts)
+}
+
 /// Where spawns sit in the cgroup tree (T06 §4.10.1), and that they run
 /// with `no_new_privs` (#305): a spawn of every factory profile prints its
 /// `NoNewPrivs`, its own cgroup and that of a `setsid` descendant.
@@ -2510,6 +2575,7 @@ async fn cgroup_placement(client: &SpawnerClient) -> Value {
             .ok()
             .map(|r| format!("/{}", r.display()))
     });
+    let (facts, no_facts) = origin_facts(&caps);
     let mut spawns = Vec::new();
     for (account, kind, profile, pool) in [
         (Account::Tool, SpawnKind::Exec, "workspace", "exec"),
@@ -2525,7 +2591,7 @@ async fn cgroup_placement(client: &SpawnerClient) -> Value {
             "sh",
             &[
                 "-c",
-                "sed -n 's/^NoNewPrivs:[[:space:]]*/nnp:/p' /proc/self/status; sed -n 's/^0:://p' /proc/self/cgroup; setsid sh -c \"sed -n 's/^0:://p' /proc/self/cgroup\"",
+                "sed -n 's/^NoNewPrivs:[[:space:]]*/nnp:/p' /proc/self/status; sed -n 's/^0:://p' /proc/self/cgroup; setsid sh -c \"sed -n 's/^0:://p' /proc/self/cgroup\"; echo self $$; exec sleep 30",
             ],
         );
         placed.account = account;
@@ -2533,12 +2599,29 @@ async fn cgroup_placement(client: &SpawnerClient) -> Value {
         placed.label = format!("{pool}:placement");
         let id = placed.spawn_id;
         let mut conn = client.spawn(placed).await.unwrap();
-        let c = collect(&mut conn, |_| false).await;
+        let c = collect(&mut conn, |c| {
+            c.stdout.lines().any(|l| l.starts_with("self "))
+        })
+        .await;
+        // Judged from outside while it runs, as andromedad judges a peer
+        // (#305 re-review: every pool, `lisa` the agent's own).
+        let pid = c
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("self "))
+            .and_then(|p| p.trim().parse::<i32>().ok())
+            .unwrap_or_else(|| panic!("no pid from {profile}: {:?}", c.stdout));
+        let (refused, without_facts) = (judge(pid, &facts), judge(pid, &no_facts));
+        conn.control
+            .send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group))
+            .await
+            .unwrap();
+        collect(&mut conn, |_| false).await;
         let nnp = c.stdout.lines().find_map(|l| l.strip_prefix("nnp:"));
         let lines: Vec<String> = c
             .stdout
             .lines()
-            .filter(|l| !l.starts_with("nnp:"))
+            .filter(|l| !l.starts_with("nnp:") && !l.starts_with("self "))
             .map(str::to_owned)
             .collect();
         let expected = match &base {
@@ -2551,6 +2634,7 @@ async fn cgroup_placement(client: &SpawnerClient) -> Value {
                 .all(|l| Path::new(l).starts_with(b) && Path::new(l) != Path::new(b))
         });
         spawns.push(json!({"profile": profile, "nnp": nnp, "lines": lines.len(),
+            "refused": refused, "bare": without_facts,
             "where_expected": lines.iter().all(|l| *l == expected),
             "below_base": below_base,
             "in_helper_cgroup": lines.iter().all(|l| *l == helper)}));
@@ -2567,23 +2651,8 @@ async fn cgroup_placement(client: &SpawnerClient) -> Value {
 /// spawns are still refused, for their `no_new_privs`, which they inherit
 /// and cannot clear.
 async fn origin_of_spawns(client: &SpawnerClient) -> Value {
-    use andromeda_executor::origin::{OriginFacts, Roots, agent_surface_in, start_time};
     let caps = client.hello().capabilities.clone().unwrap();
-    // As andromedad feeds it: the base only when delegated.
-    let cgroup_base = caps
-        .cgroup
-        .base
-        .as_ref()
-        .filter(|_| caps.cgroup.delegated)
-        .map(|b| b.display().to_string());
-    let agents = OriginFacts {
-        agents: vec![caps.accounts.harness.uid, caps.accounts.tool.uid],
-        cgroup_base,
-    };
-    let bare = OriginFacts::default();
-    let judge = |pid: i32, facts: &OriginFacts| {
-        agent_surface_in(&Roots::system(), Some(pid), start_time(Some(pid)), facts)
-    };
+    let (agents, bare) = origin_facts(&caps);
     let parent_of = |pid: i32| {
         std::fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()
@@ -2598,7 +2667,7 @@ async fn origin_of_spawns(client: &SpawnerClient) -> Value {
         "sh",
         &[
             "-c",
-            "setsid -f sh -c 'echo grandchild $$; exec sleep 5'; sh -c 'sleep 5 & echo orphan $!'; echo self $$; exec sleep 30",
+            "setsid -f sh -c 'echo grandchild $$; exec sleep 5'; sh -c 'sleep 5 & echo orphan $! $$'; echo self $$; exec sleep 30",
         ],
     );
     let mut conn = client.spawn(spawn).await.unwrap();
@@ -2612,17 +2681,26 @@ async fn origin_of_spawns(client: &SpawnerClient) -> Value {
     let mut out = serde_json::Map::new();
     let mut strays = Vec::new();
     for label in labels {
-        let pid = c
+        // `<label> <pid>`; the orphan also names the shell it was started
+        // by, which has exited.
+        let fields: Vec<i32> = c
             .stdout
             .lines()
             .find_map(|l| l.strip_prefix(&format!("{label} ")))
-            .and_then(|p| p.trim().parse::<i32>().ok())
+            .map(|rest| {
+                rest.split_whitespace()
+                    .filter_map(|p| p.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pid = *fields
+            .first()
             .unwrap_or_else(|| panic!("no {label} pid in {:?}", c.stdout));
         strays.push(pid);
         out.insert(
             label.to_owned(),
             json!({"refused": judge(pid, &agents), "bare": judge(pid, &bare),
-                   "ppid": parent_of(pid)}),
+                   "ppid": parent_of(pid), "started_by": fields.get(1)}),
         );
     }
     // A plain process of this client's own, not the helper's.
