@@ -7,7 +7,11 @@
 //! [`launch_plan`]. Neither side ever takes a program or argv from a
 //! request.
 
+pub mod accounts;
 pub mod preflight;
+
+#[cfg(unix)]
+pub mod integrity;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

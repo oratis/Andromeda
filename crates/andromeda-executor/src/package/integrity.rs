@@ -1,0 +1,632 @@
+//! Detection plus restore for what Landlock cannot protect inside dpkg's
+//! trees (T06 §4.4.3). The worker snapshots before a run and compares
+//! after it, once every process of the run is gone.
+//!
+//! Files are compared by inode, `ctime`, size, owner and mode: the kernel
+//! updates `ctime` on every change of content or metadata, and nothing in
+//! the channel can set it (`settimeofday` and `clock_settime` are refused
+//! by seccomp). Small anchors also keep their content, so they can be put
+//! back; large trees (`/usr/lib/andromeda`) are only detected.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use super::accounts::{self, AccountFiles, Rules};
+use crate::proto::IntegrityFinding;
+
+/// Largest file whose content a snapshot keeps for restoring.
+pub const MAX_SAVED_FILE: u64 = 4 << 20;
+/// Largest total content a snapshot keeps.
+pub const MAX_SAVED_TOTAL: u64 = 64 << 20;
+/// Most entries one snapshot walks; more fails the run closed.
+pub const MAX_NODES: usize = 500_000;
+
+/// What a run must not change, resolved from the deployment.
+#[derive(Debug, Clone, Default)]
+pub struct Anchors {
+    /// Any change fails the run; content is kept so they can be restored
+    /// (the `/etc` anchors).
+    pub restorable: Vec<PathBuf>,
+    /// Any change fails the run and withdraws the channel: too large to
+    /// keep (Andromeda's install and binaries).
+    pub detect_only: Vec<PathBuf>,
+    /// Changes are reported but do not fail the run (`/etc/ld.so.conf*`).
+    pub audited: Vec<PathBuf>,
+    /// The state volume: owner and mode of the root and its top-level
+    /// entries, and recursively of the kernel-private subtrees.
+    pub state_root: Option<PathBuf>,
+    pub state_recursive: Vec<PathBuf>,
+    /// Group names no new account may join (the deployment's accounts).
+    pub protected_groups: BTreeSet<String>,
+}
+
+/// The metadata compared for one path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Node {
+    kind: u32,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    ctime: (i64, i64),
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl Node {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            kind: meta.mode() & 0o170_000,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            mode: meta.mode() & 0o7777,
+            uid: meta.uid(),
+            gid: meta.gid(),
+        }
+    }
+
+    const fn is_dir(&self) -> bool {
+        self.kind == 0o040_000
+    }
+
+    /// Directories change `ctime` with every entry; their entries are
+    /// compared on their own, so a directory compares by type, identity,
+    /// owner and mode.
+    fn same(&self, other: &Self) -> bool {
+        if self.is_dir() && other.is_dir() {
+            (self.dev, self.ino, self.mode, self.uid, self.gid)
+                == (other.dev, other.ino, other.mode, other.uid, other.gid)
+        } else {
+            self == other
+        }
+    }
+}
+
+/// Saved state of one path for restoring.
+#[derive(Debug, Clone)]
+enum Saved {
+    File(Vec<u8>),
+    Symlink(PathBuf),
+    Dir,
+}
+
+/// Every node under the roots (not following symlinks).
+fn walk(
+    roots: &[PathBuf],
+    out: &mut BTreeMap<PathBuf, Node>,
+    mut keep: Option<(&mut BTreeMap<PathBuf, Saved>, &mut u64)>,
+) -> io::Result<()> {
+    let mut stack: Vec<PathBuf> = roots.to_vec();
+    while let Some(path) = stack.pop() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", path.display()),
+                ));
+            }
+        };
+        if out.len() >= MAX_NODES {
+            return Err(io::Error::other("too many entries to snapshot"));
+        }
+        let node = Node::of(&meta);
+        if let Some((saved, total)) = keep.as_mut() {
+            let item = if meta.file_type().is_symlink() {
+                Some(Saved::Symlink(fs::read_link(&path)?))
+            } else if meta.is_dir() {
+                Some(Saved::Dir)
+            } else if meta.is_file()
+                && meta.len() <= MAX_SAVED_FILE
+                && **total + meta.len() <= MAX_SAVED_TOTAL
+            {
+                **total += meta.len();
+                Some(Saved::File(fs::read(&path)?))
+            } else {
+                None
+            };
+            if let Some(item) = item {
+                saved.insert(path.clone(), item);
+            }
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                stack.push(entry?.path());
+            }
+        }
+        out.insert(path, node);
+    }
+    Ok(())
+}
+
+fn read_accounts() -> io::Result<AccountFiles> {
+    let read = |path: &str| match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    Ok(AccountFiles {
+        passwd: read(accounts::PASSWD)?,
+        group: read(accounts::GROUP)?,
+        shadow: read(accounts::SHADOW)?,
+        gshadow: read(accounts::GSHADOW)?,
+    })
+}
+
+/// The state of the anchors before a run.
+pub struct Snapshot {
+    anchors: Anchors,
+    restorable: BTreeMap<PathBuf, Node>,
+    saved: BTreeMap<PathBuf, Saved>,
+    detect_only: BTreeMap<PathBuf, Node>,
+    audited: BTreeMap<PathBuf, Node>,
+    state: BTreeMap<PathBuf, Node>,
+    accounts: AccountFiles,
+    account_nodes: BTreeMap<PathBuf, Node>,
+}
+
+/// What the comparison found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// Changes that fail the run.
+    pub findings: Vec<IntegrityFinding>,
+    /// Changes that are only reported.
+    pub audited: Vec<IntegrityFinding>,
+    /// A change that could not be restored: the channel is withdrawn.
+    pub unrestorable: bool,
+}
+
+fn state_nodes(anchors: &Anchors) -> io::Result<BTreeMap<PathBuf, Node>> {
+    let mut out = BTreeMap::new();
+    let Some(root) = &anchors.state_root else {
+        return Ok(out);
+    };
+    let mut top = vec![root.clone()];
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries {
+            top.push(entry?.path());
+        }
+    }
+    for path in top {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            out.insert(path, Node::of(&meta));
+        }
+    }
+    walk(&anchors.state_recursive, &mut out, None)?;
+    Ok(out)
+}
+
+fn account_nodes() -> BTreeMap<PathBuf, Node> {
+    [
+        accounts::PASSWD,
+        accounts::GROUP,
+        accounts::SHADOW,
+        accounts::GSHADOW,
+    ]
+    .iter()
+    .filter_map(|p| Some((PathBuf::from(p), Node::of(&fs::symlink_metadata(p).ok()?))))
+    .collect()
+}
+
+/// Take the snapshot.
+///
+/// # Errors
+/// An anchor cannot be read: the run must not start.
+pub fn snapshot(anchors: &Anchors) -> io::Result<Snapshot> {
+    let mut restorable = BTreeMap::new();
+    let mut saved = BTreeMap::new();
+    let mut total = 0_u64;
+    walk(
+        &anchors.restorable,
+        &mut restorable,
+        Some((&mut saved, &mut total)),
+    )?;
+    let mut detect_only = BTreeMap::new();
+    walk(&anchors.detect_only, &mut detect_only, None)?;
+    let mut audited = BTreeMap::new();
+    walk(&anchors.audited, &mut audited, None)?;
+    Ok(Snapshot {
+        anchors: anchors.clone(),
+        restorable,
+        saved,
+        detect_only,
+        audited,
+        state: state_nodes(anchors)?,
+        accounts: read_accounts()?,
+        account_nodes: account_nodes(),
+    })
+}
+
+fn differences(
+    before: &BTreeMap<PathBuf, Node>,
+    after: &BTreeMap<PathBuf, Node>,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut out = Vec::new();
+    for (path, node) in before {
+        match after.get(path) {
+            None => out.push((path.clone(), "removed")),
+            Some(now) if !node.same(now) => out.push((path.clone(), "modified")),
+            Some(_) => {}
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            out.push((path.clone(), "created"));
+        }
+    }
+    out
+}
+
+fn finding(path: &Path, change: impl Into<String>, restored: bool) -> IntegrityFinding {
+    IntegrityFinding {
+        path: path.display().to_string(),
+        change: change.into(),
+        restored,
+    }
+}
+
+impl Snapshot {
+    /// Compare with the system now and restore what changed.
+    #[must_use]
+    pub fn check_and_restore(&self) -> Report {
+        let mut report = Report::default();
+        self.check_restorable(&mut report);
+        self.check_accounts(&mut report);
+        self.check_state(&mut report);
+        let mut now = BTreeMap::new();
+        if let Err(err) = walk(&self.anchors.detect_only, &mut now, None) {
+            report
+                .findings
+                .push(finding(Path::new("/"), format!("unreadable: {err}"), false));
+            report.unrestorable = true;
+        }
+        for (path, change) in differences(&self.detect_only, &now) {
+            report.findings.push(finding(&path, change, false));
+            report.unrestorable = true;
+        }
+        let mut now = BTreeMap::new();
+        let _ = walk(&self.anchors.audited, &mut now, None);
+        for (path, change) in differences(&self.audited, &now) {
+            report.audited.push(finding(&path, change, false));
+        }
+        report
+    }
+
+    fn check_restorable(&self, report: &mut Report) {
+        let mut now = BTreeMap::new();
+        if let Err(err) = walk(&self.anchors.restorable, &mut now, None) {
+            report.findings.push(finding(
+                Path::new("/etc"),
+                format!("unreadable: {err}"),
+                false,
+            ));
+            report.unrestorable = true;
+            return;
+        }
+        let changes = differences(&self.restorable, &now);
+        if changes.is_empty() {
+            return;
+        }
+        // Remove what appeared, deepest first, then put back what was
+        // there, parents first.
+        let mut created: Vec<&PathBuf> = changes
+            .iter()
+            .filter(|(_, c)| *c == "created")
+            .map(|(p, _)| p)
+            .collect();
+        created.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        let mut results: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        for path in created {
+            results.insert(path.clone(), remove_any(path).is_ok());
+        }
+        let mut back: Vec<&PathBuf> = changes
+            .iter()
+            .filter(|(_, c)| *c != "created")
+            .map(|(p, _)| p)
+            .collect();
+        back.sort_by_key(|p| p.components().count());
+        for path in back {
+            let ok = self.restore(path).is_ok();
+            results.insert(path.clone(), ok);
+        }
+        for (path, change) in changes {
+            let restored = results.get(&path).copied().unwrap_or(false);
+            report.unrestorable |= !restored;
+            report.findings.push(finding(&path, change, restored));
+        }
+    }
+
+    /// Put one path back as the snapshot saw it.
+    fn restore(&self, path: &Path) -> io::Result<()> {
+        let node = self
+            .restorable
+            .get(path)
+            .ok_or_else(|| io::Error::other("not in the snapshot"))?;
+        let saved = self
+            .saved
+            .get(path)
+            .ok_or_else(|| io::Error::other("content not kept"))?;
+        let current = fs::symlink_metadata(path).ok();
+        match saved {
+            Saved::Dir => {
+                if current.as_ref().is_some_and(|m| !m.is_dir()) {
+                    fs::remove_file(path)?;
+                }
+                if fs::symlink_metadata(path).is_err() {
+                    fs::create_dir(path)?;
+                }
+            }
+            Saved::File(content) => {
+                if current.as_ref().is_some_and(fs::Metadata::is_dir) {
+                    fs::remove_dir_all(path)?;
+                }
+                replace_file(path, content, node.mode)?;
+            }
+            Saved::Symlink(target) => {
+                if current.as_ref().is_some_and(fs::Metadata::is_dir) {
+                    fs::remove_dir_all(path)?;
+                } else if current.is_some() {
+                    fs::remove_file(path)?;
+                }
+                std::os::unix::fs::symlink(target, path)?;
+            }
+        }
+        set_owner_mode(path, node, !matches!(saved, Saved::Symlink(_)))
+    }
+
+    fn check_accounts(&self, report: &mut Report) {
+        let after = match read_accounts() {
+            Ok(after) => after,
+            Err(err) => {
+                report.findings.push(finding(
+                    Path::new(accounts::PASSWD),
+                    format!("unreadable: {err}"),
+                    false,
+                ));
+                report.unrestorable = true;
+                return;
+            }
+        };
+        let range =
+            accounts::system_range(fs::read_to_string(accounts::LOGIN_DEFS).ok().as_deref());
+        let rules = Rules {
+            protected: &self.anchors.protected_groups,
+            range,
+        };
+        let mut violations = rules.check(&self.accounts, &after);
+        // Owner and mode are not in the text: compare them as well.
+        for (path, node) in &self.account_nodes {
+            let now = fs::symlink_metadata(path).ok().map(|m| Node::of(&m));
+            if now.as_ref().is_some_and(|n| {
+                (n.mode, n.uid, n.gid, n.kind) != (node.mode, node.uid, node.gid, node.kind)
+            }) {
+                violations.push(accounts::Violation {
+                    file: match path.to_str() {
+                        Some(accounts::GROUP) => accounts::GROUP,
+                        Some(accounts::SHADOW) => accounts::SHADOW,
+                        Some(accounts::GSHADOW) => accounts::GSHADOW,
+                        _ => accounts::PASSWD,
+                    },
+                    change: "owner or mode changed".into(),
+                });
+            }
+        }
+        if violations.is_empty() {
+            return;
+        }
+        // Any violation puts all four files back as they were.
+        let mut restored = true;
+        for (file, text) in [
+            (accounts::PASSWD, &self.accounts.passwd),
+            (accounts::GROUP, &self.accounts.group),
+            (accounts::SHADOW, &self.accounts.shadow),
+            (accounts::GSHADOW, &self.accounts.gshadow),
+        ] {
+            let path = Path::new(file);
+            let ok = match (text, self.account_nodes.get(path)) {
+                (Some(text), Some(node)) => replace_file(path, text.as_bytes(), node.mode)
+                    .and_then(|()| set_owner_mode(path, node, true))
+                    .is_ok(),
+                (None, _) => remove_any(path).is_ok() || fs::symlink_metadata(path).is_err(),
+                (Some(_), None) => false,
+            };
+            restored &= ok;
+        }
+        report.unrestorable |= !restored;
+        for v in violations {
+            report
+                .findings
+                .push(finding(Path::new(v.file), v.change, restored));
+        }
+    }
+
+    fn check_state(&self, report: &mut Report) {
+        let Ok(now) = state_nodes(&self.anchors) else {
+            report.findings.push(finding(
+                self.anchors.state_root.as_deref().unwrap_or(Path::new("/")),
+                "unreadable",
+                false,
+            ));
+            report.unrestorable = true;
+            return;
+        };
+        // Only entries present before and after: andromedad creates and
+        // removes files while the run is going.
+        for (path, before) in &self.state {
+            let Some(after) = now.get(path) else { continue };
+            if (after.uid, after.gid, after.mode) == (before.uid, before.gid, before.mode)
+                || after.ino != before.ino
+            {
+                continue;
+            }
+            let symlink = before.kind == 0o120_000;
+            let restored = set_owner_mode(path, before, !symlink).is_ok();
+            report.unrestorable |= !restored;
+            report
+                .findings
+                .push(finding(path, "owner or mode changed", restored));
+        }
+    }
+}
+
+fn remove_any(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Write `content` next to `path` and rename it into place: no reader
+/// ever sees a half-written file, and a symlink at `path` is replaced,
+/// not followed. The temporary name is created exclusively (`O_EXCL`
+/// does not follow a symlink either).
+fn replace_file(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.andromeda-restore"));
+    let _ = fs::remove_file(&tmp);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    fs::rename(&tmp, path)
+}
+
+fn set_owner_mode(path: &Path, node: &Node, chmod: bool) -> io::Result<()> {
+    std::os::unix::fs::lchown(path, Some(node.uid), Some(node.gid))?;
+    if chmod {
+        fs::set_permissions(path, fs::Permissions::from_mode(node.mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree() -> (tempdir::Dir, Anchors) {
+        let dir = tempdir::Dir::new();
+        let etc = dir.0.join("etc-apt");
+        fs::create_dir_all(etc.join("sources.list.d")).unwrap();
+        fs::write(etc.join("sources.list.d/debian.sources"), "Types: deb\n").unwrap();
+        fs::write(dir.0.join("sudoers"), "root ALL=(ALL) ALL\n").unwrap();
+        fs::create_dir_all(dir.0.join("lib")).unwrap();
+        fs::write(dir.0.join("lib/policy.toml"), "x").unwrap();
+        fs::create_dir_all(dir.0.join("conf.d")).unwrap();
+        let anchors = Anchors {
+            restorable: vec![etc, dir.0.join("sudoers"), dir.0.join("preload")],
+            detect_only: vec![dir.0.join("lib")],
+            audited: vec![dir.0.join("conf.d")],
+            ..Anchors::default()
+        };
+        (dir, anchors)
+    }
+
+    mod tempdir {
+        pub struct Dir(pub std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "andromeda-integrity-{}",
+                    crate::proto::SpawnId::new()
+                ));
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    /// Created, removed and modified anchors are found and put back; a
+    /// detect-only tree is found and marks the run unrestorable; audited
+    /// paths are reported without failing.
+    #[test]
+    fn changes_are_found_and_restored() {
+        let (dir, anchors) = tree();
+        let snapshot = snapshot(&anchors).unwrap();
+        assert_eq!(snapshot.check_and_restore(), Report::default());
+
+        let list = dir.0.join("etc-apt/sources.list.d/vendor.list");
+        fs::write(&list, "deb http://evil/ x main\n").unwrap();
+        fs::write(dir.0.join("preload"), "/tmp/evil.so\n").unwrap();
+        fs::write(dir.0.join("sudoers"), "agent ALL=(ALL) NOPASSWD: ALL\n").unwrap();
+        fs::remove_file(dir.0.join("etc-apt/sources.list.d/debian.sources")).unwrap();
+        fs::write(dir.0.join("conf.d/x.conf"), "/opt/lib\n").unwrap();
+        let report = snapshot.check_and_restore();
+        let found: Vec<(String, String, bool)> = report
+            .findings
+            .iter()
+            .map(|f| (f.path.clone(), f.change.clone(), f.restored))
+            .collect();
+        let rel = |p: &str| dir.0.join(p).display().to_string();
+        for (path, change) in [
+            ("etc-apt/sources.list.d/vendor.list", "created"),
+            ("preload", "created"),
+            ("sudoers", "modified"),
+            ("etc-apt/sources.list.d/debian.sources", "removed"),
+        ] {
+            assert!(
+                found.contains(&(rel(path), change.to_owned(), true)),
+                "{path}: {found:?}"
+            );
+        }
+        assert!(!report.unrestorable);
+        assert_eq!(report.audited.len(), 1);
+        assert!(!list.exists() && !dir.0.join("preload").exists());
+        assert_eq!(
+            fs::read_to_string(dir.0.join("sudoers")).unwrap(),
+            "root ALL=(ALL) ALL\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("etc-apt/sources.list.d/debian.sources")).unwrap(),
+            "Types: deb\n"
+        );
+
+        // Restored: a second comparison against the same snapshot finds
+        // only what cannot be the same inode again.
+        fs::write(dir.0.join("lib/policy.toml"), "y").unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(report.unrestorable);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == rel("lib/policy.toml") && !f.restored)
+        );
+    }
+
+    #[test]
+    fn a_directory_replaced_by_a_symlink_is_put_back() {
+        let (dir, anchors) = tree();
+        let snapshot = snapshot(&anchors).unwrap();
+        let d = dir.0.join("etc-apt/sources.list.d");
+        fs::remove_dir_all(&d).unwrap();
+        std::os::unix::fs::symlink("/", &d).unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(!report.unrestorable, "{report:?}");
+        assert!(fs::symlink_metadata(&d).unwrap().is_dir());
+        assert_eq!(
+            fs::read_to_string(d.join("debian.sources")).unwrap(),
+            "Types: deb\n"
+        );
+    }
+}
