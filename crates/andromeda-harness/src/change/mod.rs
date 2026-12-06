@@ -10,10 +10,15 @@
 //! machine and the policy decision are T08-7.
 
 mod base64;
+mod preview;
 mod propose;
 mod table;
 mod wire;
 
+pub use preview::{
+    DIFF_TIMEOUT, Effects, FactoryStep, FileDiff, GenerationDiff, MAX_DIFF_BYTES, PackageEffects,
+    Preview, generation_diff, preview,
+};
 pub use propose::{ChangeError, Operation, Proposal, Submitter, effective_operations, propose};
 pub use table::{Category, PathClass, PathError, classify_path};
 pub use wire::{
