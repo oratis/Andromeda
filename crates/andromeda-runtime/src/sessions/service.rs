@@ -1649,8 +1649,11 @@ impl SessionService {
     /// with the change's facts from T08 (never the request's own). Nothing
     /// is asked and nothing is recorded in the session: the change
     /// pipeline asks a person through a `change` item and keeps its own
-    /// record. A session the harness did not create, or that is closed or
-    /// unknown, is `NotFound` (one answer, no hint which).
+    /// record. A session the harness did not create, or that is closed
+    /// (still in memory or not) or unknown, is `NotFound` (one answer, no
+    /// hint which). An open session whose envelope has expired gets a Deny
+    /// verdict (`envelope_expired`), as everything does during an
+    /// emergency stop (`stopped`).
     ///
     /// # Errors
     /// `NotFound`; storage failures.

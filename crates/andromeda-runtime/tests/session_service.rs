@@ -79,11 +79,21 @@ fn posture() -> Posture {
     .unwrap()
 }
 
-struct Context(Arc<ContextSnapshot>);
+/// The kernel's context; T04 swaps the snapshot (here: the emergency stop).
+struct Context(Mutex<Arc<ContextSnapshot>>);
 
 impl KernelContext for Context {
     fn snapshot(&self) -> Arc<ContextSnapshot> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.0.lock().unwrap())
+    }
+}
+
+impl Context {
+    fn set_stopped(&self, stopped: bool) {
+        let mut snap = self.0.lock().unwrap();
+        let mut next = ContextSnapshot::clone(&snap);
+        next.stopped = stopped;
+        *snap = Arc::new(next);
     }
 }
 
@@ -93,7 +103,7 @@ fn context() -> Arc<Context> {
         json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
     )
     .unwrap();
-    Arc::new(Context(Arc::new(ContextSnapshot {
+    Arc::new(Context(Mutex::new(Arc::new(ContextSnapshot {
         rules: Arc::new(rules()),
         generation: andromeda_core::GenerationId::new(1).unwrap(),
         posture_digest: posture.digest().unwrap(),
@@ -106,7 +116,7 @@ fn context() -> Arc<Context> {
         },
         stopped: false,
         model_routes: Arc::new(vec![("local".parse().unwrap(), vec!["small".into()])]),
-    })))
+    }))))
 }
 
 /// T04's issuer in miniature: T02 `envelope_spec`, issuer IDs, signatures.
@@ -271,6 +281,7 @@ struct Kernel {
     writer: Writer,
     usage: UsageStore,
     dirs: SessionDirs,
+    ctx: Arc<Context>,
 }
 
 struct Volume {
@@ -338,6 +349,7 @@ impl Volume {
         let dirs = SessionDirs::new(&self.paths);
         let (index, _) = dirs.recover(audit_tail).unwrap();
         let approvals = Arc::new(Approvals::default());
+        let ctx = context();
         let svc = SessionService::start(
             dirs.clone(),
             writer.clone(),
@@ -346,7 +358,7 @@ impl Volume {
             Ports {
                 issuer,
                 approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
-                ctx: context(),
+                ctx: Arc::clone(&ctx) as Arc<dyn KernelContext>,
                 secrets,
             },
             cfg,
@@ -361,6 +373,7 @@ impl Volume {
             writer,
             usage,
             dirs,
+            ctx,
         }
     }
 }
@@ -3239,13 +3252,120 @@ async fn judge_one(
     base: u64,
     session: SessionId,
 ) -> Result<andromeda_runtime::sessions::ChangeJudgement, SessionError> {
+    judge_at(svc, c, digest, base, session, now()).await
+}
+
+async fn judge_at(
+    svc: &SessionService,
+    c: &andromeda_core::ChangeClassification,
+    digest: &str,
+    base: u64,
+    session: SessionId,
+    at: DateTime<Utc>,
+) -> Result<andromeda_runtime::sessions::ChangeJudgement, SessionError> {
     let facts = andromeda_policy::ChangeFacts {
         id: andromeda_core::ChangeId::new(),
         content_digest: digest,
         base_generation: andromeda_core::GenerationId::new(base).unwrap(),
         classification: c,
     };
-    svc.judge_change(session, &facts, now()).await
+    svc.judge_change(session, &facts, at).await
+}
+
+/// A clean Ring 1 tightening: allowed in an open, valid session.
+fn clean_ring1() -> andromeda_core::ChangeClassification {
+    serde_json::from_value(
+        json!({"ring":"ring1","direction":"tighten","kinds":["policy_rule"],
+        "executable":false,"adds_egress":[],"adds_secret_refs":[],"packages":[]}),
+    )
+    .unwrap()
+}
+
+/// #277 review minor 2: a change the session would allow is never judged
+/// allowed through a session that cannot decide. Its envelope expired
+/// (still open): a Deny `envelope_expired` verdict, not `NotFound`. An
+/// emergency stop: Deny `stopped`. Closed, whether it has left memory or
+/// is still there (a close that failed after its record was written):
+/// `NotFound`.
+#[tokio::test]
+async fn a_change_is_not_judged_through_an_expired_stopped_or_closed_session() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let ring1 = clean_ring1();
+    let digest = "d".repeat(64);
+    let effect_codes = |j: &andromeda_runtime::sessions::ChangeJudgement| {
+        (
+            j.verdict.effect,
+            j.verdict
+                .reasons
+                .iter()
+                .map(|r| r.code.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Allow, "the baseline");
+    // Interactive envelopes last 12 hours; nothing has closed it yet.
+    let j = judge_at(&k.svc, &ring1, &digest, 1, id, hours(13))
+        .await
+        .unwrap();
+    assert_eq!(
+        effect_codes(&j),
+        (Effect::Deny, vec!["envelope_expired".to_owned()])
+    );
+    assert!(k.svc.open_sessions().contains(&id));
+    // Emergency stop, then released.
+    k.ctx.set_stopped(true);
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(effect_codes(&j), (Effect::Deny, vec!["stopped".to_owned()]));
+    k.ctx.set_stopped(false);
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Allow);
+    // Closed: out of memory.
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    assert!(!k.svc.open_sessions().contains(&id));
+    assert!(matches!(
+        judge_one(&k.svc, &ring1, &digest, 1, id).await,
+        Err(SessionError::NotFound(_))
+    ));
+    // Closed but still in memory: its close failed after `closed` was
+    // written (as in `a_reference_to_a_closed_session_still_in_memory_is_freed`).
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let (child, _) = k.create_ref(sub(parent), "lisa:p:subagent").await.unwrap();
+    // Open, it is judged (its own verdict: a subagent has no harness grant).
+    let j = judge_one(&k.svc, &ring1, &digest, 1, child).await.unwrap();
+    assert_eq!(
+        effect_codes(&j),
+        (Effect::Deny, vec!["no_grant".to_owned()])
+    );
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        k.svc
+            .close(Principal::Harness, child, None, now())
+            .await
+            .is_err()
+    );
+    assert!(k.svc.open_sessions().contains(&child));
+    assert!(matches!(
+        judge_one(&k.svc, &ring1, &digest, 1, child).await,
+        Err(SessionError::NotFound(_))
+    ));
+    // The injected fault failed the writer on purpose; it recovers.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while k.writer.flush().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
+    k.stop().await;
 }
 
 /// T08-7: T02 judges a harness change through the proposing session's
