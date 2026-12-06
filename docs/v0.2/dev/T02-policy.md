@@ -36,7 +36,7 @@ v1 引擎保留在 [`v1.rs`](../../../crates/andromeda-policy/src/v1.rs)，路�
 | `EvaluationContext`（74–84 行） | 隔离等级、capability 列表、确认与否、主体都由调用方自报 | 留作 v1；v2 的上下文全部来自内核 |
 | `PolicyEngine::evaluate`（148–227 行） | 风险下限 → 隔离 → deny → capability 按 ID 匹配 → L3 询问；失败原因是自由文本并全部累积 | 留作 v1；v2 改为按信封匹配、稳定原因码 |
 | deny 路径（264–280、415–430 行） | 词法归一化后按路径分量前缀比较；macOS、Windows 大小写不敏感 | 抽成共用函数，v1、v2 同用 |
-| 主机匹配（379–403 行） | `host:port` 字符串拆分；端口后缀不可解析时整串当主机名，可绕过 deny（[威胁模型 §6.4](../../andromeda-threat-model.md)） | v2 用带类型的 `host` 与 `port`，该绕过不可表示；v1 补一处修复（T02-13） |
+| 主机匹配（379–403 行） | `host:port` 字符串拆分；端口后缀不可解析时整串当主机名，可绕过 deny（[威胁模型 §6.4](../../andromeda-threat-model.md)） | v2 用带类型的 `host` 与 `port`，该绕过不可表示；v1 已修（T02-13：不可归一化的目标一律拒绝） |
 | 没有的东西 | 预算、姿态、污点、权限模式、软件包、模型调用、自修改、规则文件 | 本文新增 |
 
 ## 4. 设计
@@ -752,7 +752,7 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
 **现状（T02-14，Linux）**：Linux 的内置规则文件随源码在 [`builtin/`](../../../crates/andromeda-policy/builtin)，安装到 `Paths::builtin_policy()` 与 `Paths::defaults_policy()`（由打包放置，T12）；
 FreeBSD 与 Android 的两份属 M4，不在 v0.2.0 范围内。`RuleSet::to_v1_policy_set()` 给出 `/v1/tasks` 的 v1 策略：v1 默认拒绝根 ∪ 全部 `deny_path` 根（已代入变量与别名）∪ 全部 `deny_host` 主机。
 v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒绝得更多：只拒写的根也拒读，只拒部分端口的主机全端口拒绝，`.后缀` 连域名本身也拒；IPv6 字面量同时以裸形式与方括号形式列出
-（v1 带端口的目标写成方括号形式；不带方括号、带冒号的目标随 T02-13 按不可归一化拒绝）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
+（v1 的 IPv6 目标写成方括号形式 `[addr]` 或 `[addr]:port`；T02-13 起，去掉端口与一个尾点后主机里仍有 `:`、仍以 `.` 结尾或为空的目标按不可归一化拒绝，原因写明“cannot be normalized”，也不算被任何授权覆盖。实现：`hosts.rs` 的 `normalized_target`，测试 `unnormalizable_network_targets_are_refused`）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
 
 ## 5. 配置项
 

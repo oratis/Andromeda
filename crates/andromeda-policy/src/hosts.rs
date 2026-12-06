@@ -18,6 +18,32 @@ pub(crate) fn split_host_port(target: &str) -> (String, Option<u16>) {
     (host.to_ascii_lowercase(), port)
 }
 
+/// [`split_host_port`] for a v1 `NetworkRequest` target, or `None` when the
+/// target cannot be normalized (T02-13): a host that still contains `:`
+/// after the port is split off (`evil.com:abc`, `evil.com:443:1`, an
+/// unbracketed IPv6 literal), that ends in a dot after one trailing dot is
+/// stripped (`evil.com..`), or that is empty. Such a target would not
+/// compare equal to the deny rule it names, so it is refused instead.
+/// IPv6 literals are written in brackets: `[::1]` or `[::1]:443`.
+pub(crate) fn normalized_target(target: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        let ok = !inner.is_empty()
+            && inner.contains(':')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+        return ok.then(|| (inner.to_ascii_lowercase(), port));
+    }
+    let (host, port) = split_host_port(trimmed);
+    (!host.is_empty() && !host.contains(':') && !host.ends_with('.')).then_some((host, port))
+}
+
 /// Whether `host` equals `ancestor` or is a subdomain of it. Both sides must
 /// already be normalized (see [`split_host_port`]). Used for the deny list
 /// only: denying `evil.com` also denies `sub.evil.com`.

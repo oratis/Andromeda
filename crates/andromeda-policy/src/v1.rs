@@ -5,7 +5,7 @@
 //! deny rules before an executor receives an action.
 
 use crate::{
-    hosts::{host_is_or_is_subdomain_of, split_host_port},
+    hosts::{host_is_or_is_subdomain_of, normalized_target, split_host_port},
     paths::path_starts_with,
 };
 use std::collections::HashMap;
@@ -250,9 +250,18 @@ impl PolicyEngine {
         }
 
         if action.kind == ActionKind::NetworkRequest {
-            let (target_host, _) = split_host_port(&action.target);
+            // T02-13: a target the deny rules cannot be compared with is
+            // refused, never let through as "matches no rule".
+            let Some((target_host, _)) = normalized_target(&action.target) else {
+                reasons.push(format!(
+                    "network target {} cannot be normalized (write IPv6 literals as [addr]:port)",
+                    action.target
+                ));
+                return;
+            };
             if self.policy.denied_network_hosts.iter().any(|denied| {
-                let (denied_host, _) = split_host_port(denied);
+                let (denied_host, _) =
+                    normalized_target(denied).unwrap_or_else(|| split_host_port(denied));
                 host_is_or_is_subdomain_of(&target_host, &denied_host)
             }) {
                 reasons.push(format!("network host {} is denied", action.target));
@@ -318,12 +327,15 @@ impl PolicyEngine {
             // never extend to subdomains. A port-restricted capability only
             // covers targets carrying that explicit port.
             ActionKind::NetworkRequest => {
-                let (target_host, target_port) = split_host_port(&action.target);
+                let Some((target_host, target_port)) = normalized_target(&action.target) else {
+                    return false;
+                };
                 capabilities.iter().any(|capability| {
                     let CapabilityResource::Network { host, port } = &capability.resource else {
                         return false;
                     };
-                    let (granted_host, granted_inline_port) = split_host_port(host);
+                    let (granted_host, granted_inline_port) =
+                        normalized_target(host).unwrap_or_else(|| split_host_port(host));
                     let port_covered = match ((*port).or(granted_inline_port), target_port) {
                         (None, _) => true,
                         (Some(granted), Some(requested)) => granted == requested,
@@ -696,6 +708,68 @@ mod tests {
                 &EvaluationContext::current(IsolationLevel::Brokered, &capabilities, true),
             );
             assert_eq!(decision.effect, DecisionEffect::Deny, "target {target}");
+        }
+    }
+
+    /// T02-13 (threat model §6.4): a target whose host still holds a `:`
+    /// or ends in a dot after normalization is refused, so it can never
+    /// slip past the deny rule it names; bracketed IPv6 literals work.
+    #[test]
+    fn unnormalizable_network_targets_are_refused() {
+        let engine = PolicyEngine::new(PolicySet {
+            denied_network_hosts: vec!["evil.com".into()],
+            ..PolicySet::default()
+        });
+        for target in [
+            "evil.com:abc",
+            "evil.com:443:1",
+            "evil.com..",
+            "EVIL.com..:443",
+            "::1",
+            "a:b:c",
+            ":443",
+            "",
+            "[::1",
+            "[::1]x",
+            "[::1]:99999",
+            "[evil.com]:443",
+        ] {
+            let capability = network_capability(target, None);
+            let action = action(
+                ActionKind::NetworkRequest,
+                target,
+                RiskLevel::L3ExternalSideEffect,
+                &capability,
+            );
+            let capabilities = [capability];
+            let decision = engine.evaluate(
+                &action,
+                &EvaluationContext::current(IsolationLevel::Brokered, &capabilities, true),
+            );
+            assert_eq!(decision.effect, DecisionEffect::Deny, "target {target:?}");
+        }
+        for (granted, target) in [
+            ("[::1]", "[::1]:443"),
+            ("[FE80::1]", "[fe80::1]"),
+            ("ok.test", "ok.test.:8443"),
+        ] {
+            let capability = network_capability(granted, None);
+            let action = action(
+                ActionKind::NetworkRequest,
+                target,
+                RiskLevel::L3ExternalSideEffect,
+                &capability,
+            );
+            let capabilities = [capability];
+            let decision = engine.evaluate(
+                &action,
+                &EvaluationContext::current(IsolationLevel::Brokered, &capabilities, true),
+            );
+            assert_ne!(
+                decision.effect,
+                DecisionEffect::Deny,
+                "target {target}: {decision:?}"
+            );
         }
     }
 
