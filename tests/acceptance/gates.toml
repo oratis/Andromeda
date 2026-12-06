@@ -61,7 +61,7 @@ job = "container"
 
 [[gate.part]]
 name = "container-start"
-enforced = false
+enforced = true
 script = "tests/images/test-container-boot.sh"
 workflow = "images.yml"
 job = "container"

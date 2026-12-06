@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, Membership, Msg, Step, Who};
+use super::{Code, DoctorMsg, ExecEnd, ExecMsg, Membership, Msg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -233,7 +233,87 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
+        Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+    }
+}
+
+fn exec(message: &ExecMsg) -> String {
+    let look_up = |exec: &Option<String>| match exec {
+        Some(id) => format!("可在审计日志里按 exec {id} 查找。"),
+        None => String::new(),
+    };
+    match message {
+        ExecMsg::NotRun => "命令没有运行。".to_owned(),
+        ExecMsg::Invalid { detail } => format!("命令无法交给执行器：{detail}"),
+        ExecMsg::Forwarded { signal } => {
+            format!("已向命令发送 SIG{signal}；再按一次 Ctrl-C 将其杀掉")
+        }
+        ExecMsg::KillSent => {
+            "已向命令发送 SIGKILL；再按一次 Ctrl-C 断开连接（执行器随即杀掉剩下的进程）".to_owned()
+        }
+        ExecMsg::SignalFailed { signal, detail } => {
+            format!("无法向命令发送 SIG{signal}：{detail}")
+        }
+        ExecMsg::Truncated {
+            streamed_bytes,
+            stdout,
+            stderr,
+        } => {
+            let mut text = "输出已截断".to_owned();
+            if let Some(bytes) = streamed_bytes {
+                let _ = write!(text, "（已输出 {bytes} 字节）");
+            }
+            match (stdout, stderr) {
+                (Some(stdout), Some(stderr)) => {
+                    let _ = write!(text, "；其余部分由执行器保存在 {stdout} 与 {stderr}");
+                }
+                _ => text.push_str("；其余部分由执行器保存"),
+            }
+            text
+        }
+        ExecMsg::SpillDropped { bytes } => {
+            format!("超出执行器落盘上限的 {bytes} 字节输出已丢弃")
+        }
+        ExecMsg::SpawnFailed {
+            code,
+            step,
+            message,
+        } => format!("命令未能启动（{code}，步骤 {step}）：{message}"),
+        ExecMsg::Ended { end, signal } => {
+            let what = match end {
+                ExecEnd::Signaled => "命令被信号终止".to_owned(),
+                ExecEnd::Timeout => "命令到达时间上限，已被终止".to_owned(),
+                ExecEnd::CpuLimit => "命令到达 CPU 时间上限".to_owned(),
+                ExecEnd::Oom => "命令内存耗尽，已被杀掉".to_owned(),
+                ExecEnd::Killed => "命令已按请求杀掉".to_owned(),
+                ExecEnd::Stopped => "命令因紧急停止而结束".to_owned(),
+                ExecEnd::PostureChanged => {
+                    "出现了新的个人数据挂载，沙箱随之重建，命令已被终止".to_owned()
+                }
+                ExecEnd::ClientDisconnected => {
+                    "本客户端长时间没有读取，执行器已终止命令".to_owned()
+                }
+                ExecEnd::HelperLost => "执行器与沙箱助手失去连接，命令的结果未知".to_owned(),
+                ExecEnd::Other(reason) => format!("命令已结束：{reason}"),
+            };
+            match signal {
+                Some(signal) => format!("{what}（SIG{signal}）"),
+                None => what,
+            }
+        }
+        ExecMsg::Interrupted { exec, detail } => format!(
+            "exec 的输出流中断（{detail}），命令的结果未知。{}",
+            look_up(exec)
+        ),
+        ExecMsg::NoExit { exec } => format!(
+            "exec 的输出流结束时没有 exit 事件，命令的结果未知。{}",
+            look_up(exec)
+        ),
+        ExecMsg::Undecodable { exec } => format!(
+            "执行器发来的输出无法解码，CLI 已停止读取，命令的结果未知。{}",
+            look_up(exec)
+        ),
     }
 }
 
