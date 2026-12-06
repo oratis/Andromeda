@@ -259,6 +259,14 @@ fn semantic_rules_name_the_offending_key() {
             "usage.raw_retain_days",
         ),
         (
+            "schema = 1\n[usage]\nraw_retain_days = 1",
+            "usage.raw_retain_days",
+        ),
+        (
+            "schema = 1\n[usage]\nraw_retain_days = 30\naggregate_retain_days = 20",
+            "usage.aggregate_retain_days",
+        ),
+        (
             "schema = 1\n[supervisor]\nstop_grace_seconds = 0",
             "supervisor.stop_grace_seconds",
         ),
