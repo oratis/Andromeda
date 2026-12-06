@@ -695,7 +695,15 @@ require "stop ${a}" docker stop "${a}" >/dev/null
 seconds="$(since "${t0}")"
 code="$(docker inspect --format '{{.State.ExitCode}}' "${a}")"
 at_most "${seconds}" "${STOP_SECONDS}" || fail "docker stop took ${seconds}s (limit ${STOP_SECONDS}s)"
-[[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+if waiting DAEMON; then
+    # andromedad never ran: andromeda-init exits 128 + TERM (T04 §4.11), so
+    # 143; anything else hides another failure. Exit 0 waits for step 5.
+    [[ "${code}" == 143 ]] || fail "the container exited with status ${code} on docker stop" \
+        "while andromedad never runs, andromeda-init exits 143 (128 + TERM, T04 §4.11)"
+    pending_item STOP_EXIT "$(why DAEMON no-andromedad)"
+else
+    [[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+fi
 if [[ -n "${before}" ]]; then
     require "start ${a} again" docker start "${a}" >/dev/null
     wait_ready "${a}" "$(now)"
