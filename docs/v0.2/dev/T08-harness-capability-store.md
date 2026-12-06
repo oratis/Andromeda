@@ -262,7 +262,7 @@ $ANDROMEDA_HOME/
 }
 ```
 
-`source.type` 取值：`factory`（第 1 代）、`change`、`rollback`（带 `to`）、`drift`、`factory_update`。
+`source.type` 取值：`factory`（出厂代际，通常是第 1 代）、`change`、`rollback`（带 `to`）、`drift`、`factory_update`。
 
 **实现（T08-3）**：[`store/`](../../../crates/andromeda-harness/src/store/mod.rs)，测试在 [`tests/generations.rs`](../../../crates/andromeda-harness/tests/generations.rs)。
 
@@ -271,9 +271,10 @@ $ANDROMEDA_HOME/
 - **代际号**：取 `allocated` 与所有代际目录（完整与否）中的最大值加 1。`write` 只接受这个号，并在代际目录出现之前先写 `allocated`。所以最大的代际被丢弃或清理之后，它的号也不会再发出去；崩溃只会跳过一个号，不会重复。
 - **指针**：只能指向存在且对象完好的代际；格式不对的指针视为损坏，不当作"没有"。
 - **清单条目**：解析 JSON 时与 `write` 时检查同一套规则（`Manifest::check`）：权限位不得含 setuid、setgid、sticky；路径必须是相对路径，逐段不得为空、`.` 或 `..`，不含 NUL 与反斜杠，最长 4096 字节。哪些路径允许出现在变更里由 T08-5 的归类表决定。条目按 `(domain, path)` 排序且唯一；同一个路径不能既是文件又是目录。
-- **元数据**：写入之后只有 `verify`、`tainted`、`marked_good_at` 可以改。`proposer` 取 `harness`、`operator`、`host`、`system` 之一；除第 1 代外都必须有 `parent`，且 `parent` 比本代旧。
-- **第 1 代**：首次启动时若没有 `current`，写入第 1 代（来源 `factory`，覆盖为空，`factory_digest` 为出厂层目录树的摘要），记 `marked_good_at`，先把 `good`、再把 `current` 指向它。这样启动时的回退（§4.10）总有去处。
-  - 中途崩溃时：已有第 1 代而没有指针，下次启动复用它，不另写一代；`current` 有而 `good` 没有（旧顺序留下的），补写 `good`。
+- **临时文件**：每个写入用 `.<名>.<pid>.<序号>.tmp`，同一时刻没有两个写入者共用一个名字；写之前先删掉同名文件（只可能是崩溃留下的），否则容器里每次拿到同一个 PID 的 daemon 会在每次启动时卡在同一个名字上（#211 re-review）。
+- **元数据**：写入之后只有 `verify`、`tainted`、`marked_good_at` 可以改。`proposer` 取 `harness`、`operator`、`host`、`system` 之一；除出厂代际外都必须有 `parent`，且 `parent` 比本代旧。
+- **出厂代际**：首次启动时若没有 `current`，写入出厂代际（编号取 `next_id()`，通常是第 1 代；在记下 `allocated` 之后、改名之前崩溃时是第 2 代，那个 `.000001.tmp` 成为孤儿，没有代码依赖编号为 1；来源 `factory`，覆盖为空，`factory_digest` 为出厂层目录树的摘要），记 `marked_good_at`，先把 `good`、再把 `current` 指向它。这样启动时的回退（§4.10）总有去处。
+  - 中途崩溃时：已有出厂代际而没有指针，下次启动复用它，不另写一代；`current` 有而 `good` 没有（旧顺序留下的），补写 `good`。
   - 没有 `current` 却有别的代际：按损坏失败关闭，留给操作员。
 - **`source`**：没有字段的取值（`factory`、`drift`、`factory_update`）同样拒绝多余的键。
 - **目录树摘要**：对每个普通文件记录其相对路径、权限位与内容摘要，对每个符号链接记录其目标，按路径排序后再求摘要；不存在的根目录按空目录计。
