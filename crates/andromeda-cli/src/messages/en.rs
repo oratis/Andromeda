@@ -1320,6 +1320,7 @@ fn bytes_text(value: u64) -> String {
 }
 
 /// `andromeda session` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
 fn session(message: &SessionMsg) -> String {
     match message {
         SessionMsg::Head {
@@ -1351,12 +1352,51 @@ fn session(message: &SessionMsg) -> String {
                 let _ = write!(line, " · expires {expires}");
             }
             if let Some(client_ref) = client_ref {
-                let _ = write!(line, " · {client_ref}");
+                let _ = write!(line, " · client reference {client_ref}");
             }
             line
         }
-        SessionMsg::Taint { sources } if sources.is_empty() => "taint: none".to_owned(),
-        SessionMsg::Taint { sources } => format!("taint: {sources}"),
+        SessionMsg::Lineage {
+            parent,
+            children,
+            predecessor,
+            successor,
+        } => {
+            let shown = |value: &Option<String>| match value.as_deref() {
+                None => "?".to_owned(),
+                Some("") => "none".to_owned(),
+                Some(value) => value.to_owned(),
+            };
+            format!(
+                "parent {} · children {} · continues {} · continued by {}",
+                shown(parent),
+                shown(children),
+                shown(predecessor),
+                shown(successor)
+            )
+        }
+        SessionMsg::Envelope {
+            current: Some(true),
+        } => "envelope: current".to_owned(),
+        SessionMsg::Envelope {
+            current: Some(false),
+        } => "envelope: stale (the generation or the posture changed since it was made)".to_owned(),
+        SessionMsg::Envelope { current: None } => "envelope: current?".to_owned(),
+        SessionMsg::Taint { sources, dropped } => {
+            let mut line = match sources.as_deref() {
+                None => "taint: ?".to_owned(),
+                Some("") => "taint: none".to_owned(),
+                Some(sources) => format!("taint: {sources}"),
+            };
+            match dropped {
+                Some(0) => {}
+                Some(dropped) => {
+                    let _ = write!(line, " (and {dropped} more, not kept)");
+                }
+                None => line.push_str(" (dropped: ?)"),
+            }
+            line
+        }
         SessionMsg::Usage { line } => format!("use/budget: {line}"),
         SessionMsg::Closed {
             at,
@@ -1378,17 +1418,49 @@ fn session(message: &SessionMsg) -> String {
             effect,
             outcome,
             call,
-        } => match outcome {
-            Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
-            None => format!("  {at}  {call}  {tool}  {effect}"),
-        },
+            risk,
+            approval,
+        } => {
+            let mut line = match outcome {
+                Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
+                None => format!("  {at}  {call}  {tool}  {effect}"),
+            };
+            if let Some(risk) = risk {
+                let _ = write!(line, " · risk {risk}");
+            }
+            if let Some(approval) = approval {
+                let _ = write!(line, " · approval {approval}");
+            }
+            line
+        }
         SessionMsg::ClosedNow {
-            id, again: true, ..
-        } => format!("Session {id} was closed already."),
+            id,
+            again: Some(true),
+            at,
+            by,
+            reason,
+            ..
+        } => format!(
+            "Session {id} was closed already, at {} by {} ({}).",
+            at.as_deref().unwrap_or("?"),
+            by.as_deref().unwrap_or("?"),
+            reason.as_deref().unwrap_or("?")
+        ),
+        SessionMsg::ClosedNow {
+            id, again: None, ..
+        } => format!(
+            "Session {id} is closed; andromedad does not say whether this request closed it."
+        ),
         SessionMsg::ClosedNow { id, cascade: 0, .. } => format!("Session {id} is closed."),
+        SessionMsg::ClosedNow { id, cascade: 1, .. } => {
+            format!("Session {id} is closed, with 1 subagent session.")
+        }
         SessionMsg::ClosedNow { id, cascade, .. } => {
             format!("Session {id} is closed, with {cascade} subagent sessions.")
         }
         SessionMsg::MessageTooLong => "the message must be at most 200 characters".to_owned(),
+        SessionMsg::NoSession => {
+            "cannot read andromedad's answer: it has no `session` object".to_owned()
+        }
     }
 }

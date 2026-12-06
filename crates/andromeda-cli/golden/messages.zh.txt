@@ -244,20 +244,30 @@
 [Change::Unreadable] 无法读取 /tmp/new/andromeda：Permission denied (os error 13)
 [Session::Head] 会话 7c3e0000-0000-4000-8000-000000000000 · open · 创建者 harness · 来源 interactive · 模式 auto
 [Session::Head] 会话 7c3e0000 · corrupt
-[Session::Times] 创建于 2026-12-03T15:04:05Z · 到期 2026-12-04T03:04:05Z · lisa:sess_8f2a
+[Session::Times] 创建于 2026-12-03T15:04:05Z · 到期 2026-12-04T03:04:05Z · 客户端引用 lisa:sess_8f2a
 [Session::Times] 创建于 2026-12-03T15:04:05Z
+[Session::Lineage] 父会话 7c3e0000 · 子会话 9d210000, 9d220000 · 接续自 无 · 被接续为 ?
+[Session::Lineage] 父会话 无 · 子会话 无 · 接续自 无 · 被接续为 无
+[Session::Envelope] 信封：最新
+[Session::Envelope] 信封：已过时（生成之后代际或态势有变）
+[Session::Envelope] 信封：是否最新未知
 [Session::Taint] 污点：web https://example.com
+[Session::Taint] 污点：web https://example.com（另有 3 个来源未保留）
 [Session::Taint] 污点：无
+[Session::Taint] 污点：?（丢弃数：?）
 [Session::Usage] 用量/预算：uses 3/20000 · requests 12/5000
 [Session::Closed] 已于 2026-12-03T16:00:00Z 由 operator 关闭（operator）：done
 [Session::Closed] 已于 2026-12-03T16:00:00Z 由 harness 关闭（harness）
 [Session::Calls] 最近 2 次调用（共 14 次）：
 [Session::Calls] 最近 1 次调用：
-[Session::Call]   2026-12-03T15:21:07Z  7979a783  bash  allow → succeeded
+[Session::Call]   2026-12-03T15:21:07Z  7979a783  bash  allow → succeeded · 风险 high · 批准 ap_01J
 [Session::Call]   2026-12-03T15:21:07Z  8a8b0000  web_fetch  ask
 [Session::ClosedNow] 已关闭会话 7c3e0000，连同 2 个子代理会话。
-[Session::ClosedNow] 会话 7c3e0000 之前已关闭。
+[Session::ClosedNow] 已关闭会话 7c3e0000，连同 1 个子代理会话。
+[Session::ClosedNow] 会话 7c3e0000 之前已关闭：2026-12-03T16:00:00Z 由 operator 关闭（operator）。
+[Session::ClosedNow] 会话 7c3e0000 已关闭；andromedad 没有说明是否由这次请求关闭。
 [Session::MessageTooLong] 说明最多 200 个字符
+[Session::NoSession] 无法读取 andromedad 的应答：其中没有 `session` 对象
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

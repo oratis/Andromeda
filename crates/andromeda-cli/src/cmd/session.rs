@@ -3,12 +3,18 @@
 //! list endpoint, T10 §11).
 //!
 //! - `show ID [--calls N]`: `GET /v2/sessions/{id}?calls=N`: state, who
-//!   created it, origin, mode, times, taint sources, use against budget,
-//!   the last calls, and how it was closed.
+//!   created it, origin, mode, times, client reference, lineage (parent,
+//!   children, predecessor, successor: where taint comes from and goes),
+//!   whether its envelope is current, taint sources (and how many were
+//!   dropped past T03's cap), use against budget in all eight dimensions,
+//!   the last calls (with risk and approval), and how it was closed.
 //! - `close ID [--message TEXT]`: `POST /v2/sessions/{id}/close`; open
-//!   descendants close with it (T03). Closing twice gives the first close.
+//!   descendants close with it (T03). Closing twice gives the first close:
+//!   when, by whom and why.
 //!
-//! Everything from andromedad is sanitized for one line.
+//! What the answer does not give is `?`: never 0, unlimited (`∞`, a
+//! `null` budget) or clean (ADR 0007). Everything from andromedad is
+//! sanitized for one line.
 
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -56,26 +62,48 @@ fn text(value: &Value) -> String {
     value.as_str().map_or_else(|| "—".to_owned(), sanitize_line)
 }
 
-/// `used/budget` for one dimension (`—` when unlimited).
+/// T03's budget dimensions, in the wire order (`andromeda_core::Budget`).
+const DIMENSIONS: [&str; 8] = [
+    "uses",
+    "requests",
+    "tokens_in",
+    "tokens_out",
+    "cost_usd_micros",
+    "wall_seconds",
+    "cpu_seconds",
+    "egress_bytes",
+];
+
+fn number(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_u64)
+        .map_or_else(|| "?".to_owned(), |n| n.to_string())
+}
+
+/// `used/budget` for each dimension: a `null` budget is unlimited (`∞`), a
+/// missing one or missing use is `?`.
 fn usage_line(session: &Value) -> String {
-    [
-        "uses",
-        "requests",
-        "tokens_in",
-        "tokens_out",
-        "wall_seconds",
-        "egress_bytes",
-    ]
-    .iter()
-    .map(|name| {
-        let used = session["usage"][name].as_u64().unwrap_or(0);
-        let budget = session["budget"][name]
-            .as_u64()
-            .map_or_else(|| "—".to_owned(), |budget| budget.to_string());
-        format!("{name} {used}/{budget}")
-    })
-    .collect::<Vec<_>>()
-    .join(" · ")
+    DIMENSIONS
+        .iter()
+        .map(|name| {
+            let used = number(session["usage"].get(name));
+            let budget = match session["budget"].get(name) {
+                Some(Value::Null) => "∞".to_owned(),
+                other => number(other),
+            };
+            format!("{name} {used}/{budget}")
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// A session reference: `Some("")` for `null` (none), `None` when missing.
+fn reference(session: &Value, name: &str) -> Option<String> {
+    match session.get(name) {
+        None => None,
+        Some(Value::Null) => Some(String::new()),
+        Some(value) => Some(text(value)),
+    }
 }
 
 fn show_lines(output: Output, session: &Value) -> Vec<String> {
@@ -95,20 +123,33 @@ fn show_lines(output: Output, session: &Value) -> Vec<String> {
         expires: session["expires_at"].as_str().map(sanitize_line),
         client_ref: session["client_ref"].as_str().map(sanitize_line),
     }));
-    let sources: Vec<String> = session["taint"]["sources"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|source| {
-            let kind = text(&source["kind"]);
-            match source["reference"].as_str() {
-                Some(reference) => format!("{kind} {}", sanitize_line(reference)),
-                None => kind,
-            }
-        })
-        .collect();
+    lines.push(render(SessionMsg::Lineage {
+        parent: reference(session, "parent"),
+        children: session["children"]
+            .as_array()
+            .map(|children| children.iter().map(text).collect::<Vec<_>>().join(", ")),
+        predecessor: reference(session, "predecessor"),
+        successor: reference(session, "successor"),
+    }));
+    lines.push(render(SessionMsg::Envelope {
+        current: session["envelope_current"].as_bool(),
+    }));
+    let sources = session["taint"]["sources"].as_array().map(|sources| {
+        sources
+            .iter()
+            .map(|source| {
+                let kind = text(&source["kind"]);
+                match source["reference"].as_str() {
+                    Some(reference) => format!("{kind} {}", sanitize_line(reference)),
+                    None => kind,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
     lines.push(render(SessionMsg::Taint {
-        sources: sources.join(", "),
+        sources,
+        dropped: session["taint"]["dropped"].as_u64(),
     }));
     lines.push(render(SessionMsg::Usage {
         line: usage_line(session),
@@ -141,6 +182,8 @@ fn show_lines(output: Output, session: &Value) -> Vec<String> {
                     || "—".to_owned(),
                     |id| sanitize_line(&id.chars().take(8).collect::<String>()),
                 ),
+                risk: call["risk"].as_str().map(sanitize_line),
+                approval: call["approval"].as_str().map(sanitize_line),
             }));
         }
     }
@@ -158,6 +201,14 @@ fn show(context: &Context, id: &str, calls: Option<u8>) -> Result<(), CliError> 
         return Output::raw(&body);
     }
     let answer = context.request(&client, Method::Get, &path, None)?;
+    if !answer["session"].is_object() {
+        return Err(CliError {
+            exit: exit::RUNTIME,
+            code: None,
+            message: output.render(&Msg::Session(SessionMsg::NoSession)),
+            causes: Vec::new(),
+        });
+    }
     let mut text = show_lines(output, &answer["session"]).join("\n");
     text.push('\n');
     Output::raw(text.as_bytes())
@@ -182,9 +233,19 @@ fn close(context: &Context, id: &str, message: Option<&str>) -> Result<(), CliEr
         return Output::raw(&answer);
     }
     let answer = context.request(&client, Method::Post, &path, Some(&body))?;
+    // T03's `CloseAck`: `audit_seq` is `null` when the session was closed
+    // already; missing, the answer does not say.
+    let again = match answer.get("audit_seq") {
+        None => None,
+        Some(Value::Null) => Some(true),
+        Some(_) => Some(false),
+    };
     output.line(&Msg::Session(SessionMsg::ClosedNow {
         id: sanitize_line(id),
         cascade: answer["cascade"].as_array().map_or(0, Vec::len),
-        again: answer["audit_seq"].is_null(),
+        again,
+        at: answer["closed_at"].as_str().map(sanitize_line),
+        by: answer["closed_by"].as_str().map(sanitize_line),
+        reason: answer["reason"].as_str().map(sanitize_line),
     }))
 }

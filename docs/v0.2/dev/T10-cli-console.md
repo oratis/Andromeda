@@ -574,10 +574,26 @@ $ andromeda stop --reason "可疑的外发请求"
 待确认事项在停止期间只能拒绝。恢复：andromeda resume
 ```
 
-现状（T10-13 的 `session`，[`cmd/session.rs`](../../../crates/andromeda-cli/src/cmd/session.rs)）：`session show ID [--calls N]` 读 `GET /v2/sessions/{id}?calls=N`（T03 §4.7），
-给出状态、创建者、来源、模式、创建与到期时间、`client_ref`、污点来源、各维度的用量与预算、关闭信息，以及最近的调用（时间、调用前 8 位、工具、判定与结果）；按损坏关闭的会话只给第一行。
-`session close ID [--message TEXT]`（说明至多 200 个字符，超出为用法错误且不发请求）发 `POST /v2/sessions/{id}/close`，说明一并关闭了几个子代理会话；重复关闭说“之前已关闭”。
-会话 ID 从审计或待确认事项里取（没有列表端点，§11 第 2 条）。每个字段先过 `sanitize_line`。测试：`tests/session.rs`。
+现状（T10-13 的 `session`，[`cmd/session.rs`](../../../crates/andromeda-cli/src/cmd/session.rs)）：
+
+- `session show ID [--calls N]` 读 `GET /v2/sessions/{id}?calls=N`（T03 §4.7–§4.8 的 `FullView`），依次给出：
+  - 状态、创建者、来源、模式；创建与到期时间，以及“客户端引用”（`client_ref`）；
+  - 继承关系：父会话、子会话、接续自（`predecessor`）、被接续为（`successor`），据此可以看出污点从哪里来、传到哪里；
+  - 信封（`envelope_current`）是否仍是当前代际与态势下的；
+  - 污点来源，超过上限被丢弃的来源数（`taint.dropped`）也一并给出，所以显示的来源不会被误当成完整列表；
+  - 八个预算维度（`uses`、`requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`、`wall_seconds`、`cpu_seconds`、`egress_bytes`）的用量与预算，`null` 预算显示为 `∞`（不限）；
+  - 关闭信息；
+  - 最近的调用：时间、调用前 8 位、工具、判定、结果、风险与批准编号。
+- 按损坏关闭的会话只给第一行。应答里没有 `session` 对象时退出 1。
+- 应答缺少的字段显示 `?`，不当作 0、不限或干净（ADR 0007）。例如缺 `taint` 时显示“taint: ?”，缺用量或预算的某一维度时，该维度显示 `?`。
+- `session close ID [--message TEXT]`（说明至多 200 个字符，超出为用法错误且不发请求）发 `POST /v2/sessions/{id}/close`，并说明一并关闭了几个子代理会话。
+  - 按 T03 的 `CloseAck`，`audit_seq` 为 `null` 表示之前已关闭。这时给出第一次关闭的时间、关闭者与原因。
+  - 缺少 `audit_seq` 时明说 andromedad 没有说明是否由这次请求关闭。
+- 会话 ID 从审计或待确认事项里取（没有列表端点，§11 第 2 条）。每个字段先过 `sanitize_line`。
+- 测试（`tests/session.rs`）：
+  - 完整字段的输出，`--json` 按字节比较；
+  - 缺字段显示 `?`、损坏的会话、没有 `session` 对象；
+  - 关闭时的说明与级联数（单数）、过长说明不发请求，以及重复关闭的时间、关闭者与原因。
 
 `stop` 不提问：它必须一条命令立即生效。`resume` 要求输入确认码。语义见 [F07 §3.9](./F07-recovery-update.md)。
 

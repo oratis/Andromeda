@@ -583,9 +583,23 @@ pub(crate) enum SessionMsg {
         expires: Option<String>,
         client_ref: Option<String>,
     },
-    /// Taint sources, joined; empty for none.
+    /// Parent, children, predecessor, successor: `Some("")` for none,
+    /// `None` when the answer does not give it.
+    Lineage {
+        parent: Option<String>,
+        children: Option<String>,
+        predecessor: Option<String>,
+        successor: Option<String>,
+    },
+    /// Whether the envelope's generation and posture are the current ones.
+    Envelope {
+        current: Option<bool>,
+    },
+    /// Taint sources, joined (empty for none, `None` when not given), and
+    /// how many were dropped past the cap.
     Taint {
-        sources: String,
+        sources: Option<String>,
+        dropped: Option<u64>,
     },
     /// Use against budget, preformatted per dimension.
     Usage {
@@ -608,14 +622,22 @@ pub(crate) enum SessionMsg {
         effect: String,
         outcome: Option<String>,
         call: String,
+        risk: Option<String>,
+        approval: Option<String>,
     },
-    /// `close`: done; `again` when it was closed already.
+    /// `close`: done; `again` when it was closed already (`None`: not
+    /// said), with when, by whom and why.
     ClosedNow {
         id: String,
         cascade: usize,
-        again: bool,
+        again: Option<bool>,
+        at: Option<String>,
+        by: Option<String>,
+        reason: Option<String>,
     },
     MessageTooLong,
+    /// The answer has no `session` object.
+    NoSession,
 }
 
 /// Where a generation came from (T08 §4.4 `meta.json`).
@@ -1112,6 +1134,8 @@ mod tests {
             Msg::Session(message) => match message {
                 SessionMsg::Head { .. } => "Session::Head",
                 SessionMsg::Times { .. } => "Session::Times",
+                SessionMsg::Lineage { .. } => "Session::Lineage",
+                SessionMsg::Envelope { .. } => "Session::Envelope",
                 SessionMsg::Taint { .. } => "Session::Taint",
                 SessionMsg::Usage { .. } => "Session::Usage",
                 SessionMsg::Closed { .. } => "Session::Closed",
@@ -1119,6 +1143,7 @@ mod tests {
                 SessionMsg::Call { .. } => "Session::Call",
                 SessionMsg::ClosedNow { .. } => "Session::ClosedNow",
                 SessionMsg::MessageTooLong => "Session::MessageTooLong",
+                SessionMsg::NoSession => "Session::NoSession",
             },
             Msg::Change(message) => match message {
                 ChangeMsg::ListColumns => "Change::ListColumns",
@@ -1330,7 +1355,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 144] = [
+    const VARIANTS: [&str; 147] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1397,6 +1422,8 @@ mod tests {
         "Keys::Removed",
         "Session::Head",
         "Session::Times",
+        "Session::Lineage",
+        "Session::Envelope",
         "Session::Taint",
         "Session::Usage",
         "Session::Closed",
@@ -1404,6 +1431,7 @@ mod tests {
         "Session::Call",
         "Session::ClosedNow",
         "Session::MessageTooLong",
+        "Session::NoSession",
         "Change::ListColumns",
         "Change::NoChanges",
         "Change::Head",
@@ -1674,11 +1702,40 @@ mod tests {
                     expires: None,
                     client_ref: None,
                 },
+                SessionMsg::Lineage {
+                    parent: Some("7c3e0000".into()),
+                    children: Some("9d210000, 9d220000".into()),
+                    predecessor: Some(String::new()),
+                    successor: None,
+                },
+                SessionMsg::Lineage {
+                    parent: Some(String::new()),
+                    children: Some(String::new()),
+                    predecessor: Some(String::new()),
+                    successor: Some(String::new()),
+                },
+                SessionMsg::Envelope {
+                    current: Some(true),
+                },
+                SessionMsg::Envelope {
+                    current: Some(false),
+                },
+                SessionMsg::Envelope { current: None },
                 SessionMsg::Taint {
-                    sources: "web https://example.com".into(),
+                    sources: Some("web https://example.com".into()),
+                    dropped: Some(0),
                 },
                 SessionMsg::Taint {
-                    sources: String::new(),
+                    sources: Some("web https://example.com".into()),
+                    dropped: Some(3),
+                },
+                SessionMsg::Taint {
+                    sources: Some(String::new()),
+                    dropped: Some(0),
+                },
+                SessionMsg::Taint {
+                    sources: None,
+                    dropped: None,
                 },
                 SessionMsg::Usage {
                     line: "uses 3/20000 · requests 12/5000".into(),
@@ -1709,6 +1766,8 @@ mod tests {
                     effect: "allow".into(),
                     outcome: Some("succeeded".into()),
                     call: "7979a783".into(),
+                    risk: Some("high".into()),
+                    approval: Some("ap_01J".into()),
                 },
                 SessionMsg::Call {
                     at: "2026-12-03T15:21:07Z".into(),
@@ -1716,18 +1775,43 @@ mod tests {
                     effect: "ask".into(),
                     outcome: None,
                     call: "8a8b0000".into(),
+                    risk: None,
+                    approval: None,
                 },
                 SessionMsg::ClosedNow {
                     id: "7c3e0000".into(),
                     cascade: 2,
-                    again: false,
+                    again: Some(false),
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 1,
+                    again: Some(false),
+                    at: None,
+                    by: None,
+                    reason: None,
                 },
                 SessionMsg::ClosedNow {
                     id: "7c3e0000".into(),
                     cascade: 0,
-                    again: true,
+                    again: Some(true),
+                    at: Some("2026-12-03T16:00:00Z".into()),
+                    by: Some("operator".into()),
+                    reason: Some("operator".into()),
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 0,
+                    again: None,
+                    at: None,
+                    by: None,
+                    reason: None,
                 },
                 SessionMsg::MessageTooLong,
+                SessionMsg::NoSession,
             ]
             .into_iter()
             .map(Msg::Session),
