@@ -278,8 +278,6 @@ mod tests {
         assert!(config.socket.starts_with("/run/a"), "{:?}", config.socket);
     }
 
-    /// `[posture] force_kind` is the one key of another section the helper
-    /// reads: `auto` then offers no apt channel (T06 §4.4.3).
     /// The apt channel's journal: a sibling of the state volume unless
     /// configured, and only an absolute path without `..`.
     #[test]
@@ -296,6 +294,8 @@ mod tests {
         }
     }
 
+    /// `[posture] force_kind` is the one key of another section the helper
+    /// reads: `auto` then offers no apt channel (T06 §4.4.3).
     #[test]
     fn a_forced_personal_posture_is_seen() {
         assert!(!parse("schema = 1\n").unwrap().force_personal);

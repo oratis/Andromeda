@@ -399,8 +399,14 @@ impl Snapshot {
             .map(|(p, _)| p)
             .collect();
         back.sort_by_key(|p| p.components().count());
+        let mut failed: Vec<&PathBuf> = Vec::new();
         for path in back {
-            let ok = self.restore(path).is_ok();
+            // Below a directory that could not be put back, a path may lead
+            // through whatever is there now (#187 re-review).
+            let ok = !failed.iter().any(|f| path.starts_with(f)) && self.restore(path).is_ok();
+            if !ok {
+                failed.push(path);
+            }
             results.insert(path.clone(), ok);
         }
         for (path, change) in changes {
@@ -417,11 +423,24 @@ impl Snapshot {
         let mut ok = true;
         let mut paths: Vec<&PathBuf> = self.restorable.keys().collect();
         paths.sort_by_key(|p| p.components().count());
+        let mut failed: Vec<&PathBuf> = Vec::new();
         for path in paths {
-            ok &= self.restore(path).is_ok();
+            // Below a directory that could not be put back, a path may lead
+            // through whatever is there now (#187 re-review).
+            if failed.iter().any(|f| path.starts_with(f)) || self.restore(path).is_err() {
+                failed.push(path);
+                ok = false;
+            }
         }
         for (path, saved) in &self.saved {
-            if !matches!(saved, Saved::Dir) {
+            if !matches!(saved, Saved::Dir) || failed.iter().any(|f| path.starts_with(f)) {
+                continue;
+            }
+            // A directory, not a symlink to one: `read_dir` follows links,
+            // and everything it lists that the snapshot did not is removed
+            // (#187 re-review: a link to the logs emptied them).
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                ok = false;
                 continue;
             }
             let Ok(entries) = fs::read_dir(path) else {
@@ -444,6 +463,10 @@ impl Snapshot {
 
     /// Put one path back as the snapshot saw it.
     fn restore(&self, path: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if hooks::restore_fails(path) {
+            return Err(io::Error::other("the test made this restore fail"));
+        }
         let node = self
             .restorable
             .get(path)
@@ -662,6 +685,12 @@ fn restore_state_node(root: &Path, path: &Path, before: &Node) -> io::Result<()>
     if (dev, ino) != (before.dev, before.ino) {
         return Err(io::Error::other("replaced since the snapshot"));
     }
+    // A second name for a file may lie outside the volume: with
+    // `protected_hardlinks` off, the kernel account can link a root file
+    // into it and have the restore hand it over (#187 re-review).
+    if before.kind != 0o040_000 && st.st_nlink > 1 {
+        return Err(io::Error::other("has other hard links"));
+    }
     chownat(
         &fd,
         "",
@@ -702,6 +731,15 @@ pub(crate) mod hooks {
         if let Some(hook) = BEFORE_STATE_RESTORE.with(|h| h.borrow_mut().take()) {
             hook();
         }
+    }
+
+    thread_local! {
+        /// A path whose restore fails, as one would on a read-only mount.
+        pub static FAIL_RESTORE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub fn restore_fails(path: &std::path::Path) -> bool {
+        FAIL_RESTORE.with(|f| f.borrow().as_deref() == Some(path))
     }
 }
 
@@ -897,6 +935,65 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.0.join("sudoers")).unwrap(),
             "root ALL=(ALL) ALL\n"
+        );
+    }
+
+    /// The #187 re-review, blocker 1: when a directory cannot be put back
+    /// (here it is a symlink to another tree), neither what lies below it
+    /// nor what the link points to is touched: `read_dir` would follow the
+    /// link and remove everything the snapshot did not list there.
+    #[test]
+    fn restore_all_never_lists_through_a_link_it_could_not_replace() {
+        let (dir, mut anchors) = tree();
+        anchors.max_nodes = Some(12);
+        let snapshot = snapshot(&anchors).unwrap();
+        let sources = dir.0.join("etc-apt/sources.list.d");
+        let logs = dir.0.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("audit.jsonl"), "kept").unwrap();
+        fs::remove_dir_all(&sources).unwrap();
+        std::os::unix::fs::symlink(&logs, &sources).unwrap();
+        // Enough entries elsewhere that the check takes `restore_all`.
+        for i in 0..20 {
+            fs::write(dir.0.join(format!("etc-apt/junk-{i}")), "").unwrap();
+        }
+        hooks::FAIL_RESTORE.with(|f| *f.borrow_mut() = Some(sources.clone()));
+        let report = snapshot.check_and_restore();
+        hooks::FAIL_RESTORE.with(|f| *f.borrow_mut() = None);
+        assert!(report.unrestorable, "{report:?}");
+        assert_eq!(
+            fs::read_to_string(logs.join("audit.jsonl")).unwrap(),
+            "kept"
+        );
+        // The rest was still put back.
+        assert!(!dir.0.join("etc-apt/junk-0").exists());
+    }
+
+    /// The #187 re-review's note: a state file with a second name (which
+    /// may lie outside the volume) keeps its owner and mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hard_linked_state_file_is_not_restored() {
+        let (dir, mut anchors) = tree();
+        let state = dir.0.join("state");
+        let kernel = state.join("kernel");
+        fs::create_dir_all(&kernel).unwrap();
+        fs::write(kernel.join("x"), "k").unwrap();
+        fs::set_permissions(kernel.join("x"), fs::Permissions::from_mode(0o600)).unwrap();
+        anchors.state_root = Some(state);
+        anchors.state_recursive = vec![kernel.clone()];
+        let snapshot = snapshot(&anchors).unwrap();
+        fs::hard_link(kernel.join("x"), dir.0.join("elsewhere")).unwrap();
+        fs::set_permissions(kernel.join("x"), fs::Permissions::from_mode(0o666)).unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(report.unrestorable, "{report:?}");
+        assert_eq!(
+            fs::metadata(dir.0.join("elsewhere"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o666
         );
     }
 

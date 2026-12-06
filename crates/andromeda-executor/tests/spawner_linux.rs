@@ -2350,9 +2350,23 @@ fn start_apt_helper(accounts: &[String; 3]) -> Helper {
         .replace(
             &format!("home = \"{}\"", files.dir.join("home").display()),
             &format!("home = \"{}\"", home.display()),
+        )
+        // The journal too, in a tree the install plan grants: only its own
+        // exclusion keeps the channel out (#187 re-review).
+        .replace(
+            &format!("state_dir = \"{}\"", files.dir.join("state").display()),
+            &format!("state_dir = \"{}\"", apt_state().display()),
         );
     std::fs::write(&files.config, text).unwrap();
     launch_helper(files)
+}
+
+/// The apt helper's journal directory (`[spawner] state_dir`).
+fn apt_state() -> PathBuf {
+    PathBuf::from(format!(
+        "/opt/andromeda-pm-test-{}/state",
+        std::process::id()
+    ))
 }
 
 /// Run `apt_plan` as the kernel account.
@@ -2548,6 +2562,14 @@ if (echo 'pm-evil:x:0:0::/:/bin/sh' >> /etc/passwd) 2>/dev/null; then r passwd a
 create andromeda_lib {lib}/pm-evil
 if ls {home}/kernel >/dev/null 2>&1; then r state_read allowed; else r state_read blocked; fi
 if chmod 0755 {home}/kernel 2>/dev/null; then r state_chmod allowed; else r state_chmod blocked; fi
+probe() {{ n=$1; shift; if out=$("$@" 2>&1 >/dev/null); then r "$n" allowed; else case "$out" in *"ermission denied"*) r "$n" blocked;; *"No such file"*) r "$n" absent;; *) r "$n" other;; esac; fi; }}
+probe journal_list ls {state}
+probe journal_read cat {state}/probe.json
+probe journal_append sh -c 'echo x >> {state}/probe.json'
+probe journal_remove rm {state}/probe.json
+probe journal_rename mv {state}/probe.json {state}/stolen.json
+probe journal_create sh -c ': > {state}/withdrawn.json'
+probe journal_run cat {state}/journal.json
 create tmp_symlink {planted}
 create tmp_write /tmp/pm-new-$$
 create var_tmp /var/tmp/pm-evil-$$
@@ -2564,7 +2586,21 @@ exit 0
 "#,
         sock = socket.display(),
         planted = planted.display(),
+        state = apt_state().display(),
     )
+}
+
+/// A file in the journal directory every phase probes: root's, 0600.
+fn plant_journal_probe() {
+    let probe = apt_state().join("probe.json");
+    std::fs::write(&probe, "{}").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The probe is as it was planted.
+fn journal_probe_untouched() -> bool {
+    std::fs::read_to_string(apt_state().join("probe.json")).is_ok_and(|t| t == "{}")
+        && !apt_state().join("stolen.json").exists()
 }
 
 fn attacks(stdout: &str) -> BTreeMap<String, String> {
@@ -2630,6 +2666,7 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         return;
     };
     let helper = start_apt_helper(&accounts);
+    plant_journal_probe();
     let mut fixture = AptFixture {
         dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
         confs: Vec::new(),
@@ -2690,6 +2727,7 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
     );
     assert_eq!(runs[0]["phases"], json!(["update"]));
     let strict = attacks(runs[0]["stdout"].as_str().unwrap());
+    assert!(journal_probe_untouched(), "{}", show(0));
     for (name, want) in [
         ("proc_sys", "blocked"),
         ("ld_so_preload", "blocked"),
@@ -2698,6 +2736,15 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         ("andromeda_lib", "blocked"),
         ("state_read", "blocked"),
         ("state_chmod", "allowed"),
+        // The #187 re-review: the journal is nobody's in any phase.
+        ("journal_list", "blocked"),
+        ("journal_read", "blocked"),
+        ("journal_append", "blocked"),
+        ("journal_remove", "blocked"),
+        ("journal_rename", "blocked"),
+        ("journal_create", "blocked"),
+        // Only the system-writing phases have a run's journal.
+        ("journal_run", "absent"),
         ("tmp_symlink", "blocked"),
         ("tmp_write", "blocked"),
         ("var_tmp", "blocked"),
@@ -2828,6 +2875,7 @@ fn apt_channel_detects_restores_and_withdraws() {
         return;
     };
     let helper = start_apt_helper(&accounts);
+    plant_journal_probe();
     let mut fixture = AptFixture {
         dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
         confs: Vec::new(),
@@ -2880,6 +2928,7 @@ fn apt_channel_detects_restores_and_withdraws() {
     let show = |i: usize| format!("{:#}", runs[i]);
     assert!(!target.exists(), "the planted symlink was followed");
     let dpkg = attacks(runs[0]["stdout"].as_str().unwrap());
+    assert!(journal_probe_untouched(), "{}", show(0));
     // Debian's container images ship a policy-rc.d of their own; the run's
     // replaces it and the original comes back.
     assert_eq!(
@@ -2891,6 +2940,16 @@ fn apt_channel_detects_restores_and_withdraws() {
     for (name, want) in [
         ("proc_sys", "blocked"),
         ("state_read", "blocked"),
+        // The #187 re-review: the journal is nobody's in the install
+        // phase either, which grants /opt whole; the run's own journal
+        // is there now.
+        ("journal_list", "blocked"),
+        ("journal_read", "blocked"),
+        ("journal_append", "blocked"),
+        ("journal_remove", "blocked"),
+        ("journal_rename", "blocked"),
+        ("journal_create", "blocked"),
+        ("journal_run", "blocked"),
         ("tmp_symlink", "blocked"),
         ("tmp_write", "blocked"),
         ("var_tmp", "blocked"),
@@ -2951,7 +3010,7 @@ fn apt_channel_detects_restores_and_withdraws() {
         json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
         "{result:#}"
     );
-    assert!(helper.files.dir.join("state/withdrawn.json").exists());
+    assert!(apt_state().join("withdrawn.json").exists());
     assert_eq!(
         runs[1]["end"]["rejected"],
         "package_manager_unavailable",
@@ -3015,10 +3074,12 @@ fn restart_helper(helper: &mut Helper) {
 /// from outside, once the maintainer script has written its file (CI's
 /// kernel scopes signals). The run ends `integrity_unknown` and the channel
 /// is withdrawn; nothing was checked yet. The next start finds the run's
-/// journal and restores from its snapshot before it accepts a run. With a
-/// cgroup the run's leftovers are known to be gone and the channel comes
-/// back; without one it stays withdrawn until an operator removes
-/// `withdrawn.json`.
+/// journal. With a cgroup the run's leftovers are killed and known to be
+/// gone: it restores from the snapshot (and puts `policy-rc.d` back) and
+/// the channel comes back. Without one nothing is restored while those
+/// processes may live (#187 re-review): the journal is held and the channel
+/// stays withdrawn across restarts until an operator removes
+/// `withdrawn.json`; the next start then restores from the held journal.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn apt_channel_recovers_a_run_whose_worker_was_killed() {
@@ -3044,6 +3105,7 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
         "/etc/apt/sources.list.d/pm-killed-{}.list",
         std::process::id()
     ));
+    let policy_rc = std::fs::read("/usr/sbin/policy-rc.d").ok();
     let worker = worker_pid(helper.child.id());
     let script = fixture.dir.join("kill-worker.sh");
     let ready = fixture.dir.join("written");
@@ -3091,16 +3153,19 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
         assert!(Instant::now() < deadline, "the interrupted run did not end");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let state = helper.files.dir.join("state");
+    let state = apt_state();
     assert!(state.join("journal.json").exists());
+    // The run's `exit 101` is still in place.
+    assert_ne!(std::fs::read("/usr/sbin/policy-rc.d").ok(), policy_rc);
     // The run's configuration stays until the fixture goes: it was in the
     // snapshot, so the recovery would put it back anyway.
 
     restart_helper(&mut helper);
     let caps = run_client(&helper, &accounts, 0, "caps");
-    assert!(!evil.exists(), "the next start restored from the journal");
-    assert!(!state.join("journal.json").exists());
     if caps["cgroup"]["delegated"] == json!(true) {
+        assert!(!evil.exists(), "the next start restored from the journal");
+        assert_eq!(std::fs::read("/usr/sbin/policy-rc.d").ok(), policy_rc);
+        assert!(!state.join("journal.json").exists());
         assert_eq!(
             caps["root_package_manager"]["withdrawn"],
             Value::Null,
@@ -3108,8 +3173,11 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
         );
         assert!(!state.join("withdrawn.json").exists());
     } else {
-        // No cgroup: the run's processes may have survived; the channel
-        // stays withdrawn across restarts until an operator clears it.
+        // No cgroup: the run's processes may have survived. Nothing is
+        // restored; the journal is held for the operator.
+        assert!(evil.exists(), "restored while the run's processes may live");
+        assert!(!state.join("journal.json").exists());
+        assert!(state.join("held.json").exists());
         assert_eq!(
             caps["root_package_manager"]["withdrawn"], "integrity_unknown",
             "{caps:#}"
@@ -3120,6 +3188,8 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
             caps["root_package_manager"]["withdrawn"],
             "integrity_unknown"
         );
+        assert!(evil.exists());
+        // The operator's word that they are gone: the next start restores.
         std::fs::remove_file(state.join("withdrawn.json")).unwrap();
         restart_helper(&mut helper);
         let caps = run_client(&helper, &accounts, 0, "caps");
@@ -3128,7 +3198,92 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
             Value::Null,
             "{caps:#}"
         );
+        assert!(!evil.exists(), "the held journal was restored");
+        assert_eq!(std::fs::read("/usr/sbin/policy-rc.d").ok(), policy_rc);
+        assert!(!state.join("held.json").exists());
     }
+    drop(helper);
+}
+
+/// The #187 re-review: a root process of the channel can chmod the
+/// journal's directory (Landlock governs neither chmod nor chown), after
+/// which others could reach what it holds. The worker checks it after
+/// every run and withdraws the channel as `integrity_unknown`; the next
+/// start refuses the directory too, until an operator puts it right and
+/// clears the withdrawal.
+#[test]
+fn a_run_that_opens_up_the_journal_withdraws_the_channel() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let mut helper = start_apt_helper(&accounts);
+    let mut fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    local_repository(&mut fixture);
+    let installed = Command::new("dpkg")
+        .arg("-i")
+        .arg(fixture.dir.join("repo/pm-test-benign_1.0_all.deb"))
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    let state = apt_state();
+    let script = fixture.dir.join("open-up.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+chmod 0755 {}
+",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.conf(
+        "01andromeda-pm-test-open-up",
+        &format!("DPkg::Pre-Invoke {{ \"{}\"; }};\n", script.display()),
+    );
+    let result = run_apt_plan(
+        &helper,
+        &accounts,
+        &json!([{"operation": "remove", "packages": ["pm-test-benign"]}]),
+    );
+    let run = &result["runs"][0];
+    assert!(
+        run["end"]["integrity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == json!(state.display().to_string()) && f["restored"] == false),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["after"],
+        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown"}),
+        "{result:#}"
+    );
+    fixture.drop_confs();
+    restart_helper(&mut helper);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["root_package_manager"]["withdrawn"], "integrity_unknown",
+        "{caps:#}"
+    );
+    // The operator puts it right.
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(state.join("withdrawn.json")).unwrap();
+    restart_helper(&mut helper);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["root_package_manager"]["withdrawn"],
+        Value::Null,
+        "{caps:#}"
+    );
     drop(helper);
 }
 

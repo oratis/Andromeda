@@ -484,8 +484,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 - 检测发生在运行之后：运行期间诸如 `/etc/ld.so.preload` 的改动会影响同一时刻 exec 的其他进程，直到被恢复。
 - Landlock 网络规则只按端口：维护脚本能直连任意主机上的代理端口号。
 - `auto` 的姿态判定由 `andromedad` 执行（助手看不见姿态，只看 `force_kind`）：被攻破的 `andromedad` 在个人姿态下仍能使用通道，但只能安装经代理放行主机上、带 Debian 签名的包。状态卷的属主与权限按描述符恢复（见下），它借通道拿不到 root（#187 review 阻塞 1）。
-- 工作进程被杀、而运行没有 cgroup 时，运行的进程可能还活着：恢复照样按快照放回，但通道保持撤回为 `integrity_unknown`，直到操作员检查后删除 `withdrawn.json`。
-- Landlock 管不了 chmod、chown、setxattr：清单不覆盖 `/workspace` 与状态卷，ACL（`setfacl`）的变化也不在账户文件的比较之内（#187 review NOTE，未改）。
+- 工作进程被杀、或运行结束后进程没能全部停下，而运行没有 cgroup 时，运行的进程可能还活着：这时什么都不恢复（它们能在恢复途中把路径换成符号链接），日志留给操作员，通道撤回为 `integrity_unknown`。受保护的文件（包括运行的 `policy-rc.d`）保持运行留下的样子，直到操作员确认那些进程已经没了（重启即可）、删除 `withdrawn.json`，下次启动按留下的日志恢复。
+- Landlock 管不了 chmod、chown、setxattr：清单不覆盖 `/workspace` 与状态卷，ACL（`setfacl`）的变化也不在账户文件的比较之内（#187 review NOTE，未改）。日志目录也一样：通道里的 root 进程能 chmod、chown 它，之后别人可能碰到里面的东西；工作进程每次运行后核对它，下次启动打开时也核对，不对就撤回为 `integrity_unknown`（#187 re-review）。
 
 **与原决定的差异。**
 
@@ -517,14 +517,18 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - 事件 `AptEvent`：`accepted`、`phase`、`stdout`、`stderr`、`keepalive`、`exit`（`AptExit`）。
   - 凭据在第一个离线阶段（`preflight`）开始时作废。
   - 墙钟到点先 TERM，宽限后 KILL。
-- **降级原因（交给 T07）**：`package_channel_detection_only`，条件为姿态 `personal`、`root_package_manager.mode = "on"` 且 `available`：这些文件只有检测，没有阻止，直到 T06-18。数据来源：`attest::HandshakeFacts.root_package_manager`（模式、`available`、`withdrawn`），`andromedad` 一一填进 T07 的 `SandboxFacts.package_channel`（#188）；通道自检的失败以 `package_manager:<检查>` 进 `selftest_failed`（#187 review 阻塞 2）。
+- **降级原因（交给 T07）**：`package_channel_detection_only`，条件为姿态 `personal`、`root_package_manager.mode = "on"` 且 `available`：这些文件只有检测，没有阻止，直到 T06-18。`package_channel_withdrawn`，任何姿态下通道撤回时都报，`message` 为撤回原因（`integrity` 或 `integrity_unknown`），doctor 据此显示“integrity unknown”（#187 与 #188 的决定）。数据来源：`attest::HandshakeFacts.root_package_manager`（模式、`available`、`withdrawn`），`andromedad` 一一填进 T07 的 `SandboxFacts.package_channel`（#188）；通道自检的失败以 `package_manager:<检查>` 进 `selftest_failed`（#187 review 阻塞 2）。
 - **状态卷按描述符恢复**（#187 review 阻塞 1）：状态卷属于内核账户，它能在检查与恢复之间把任一项换成指向 `/etc/passwd` 的符号链接；按路径恢复时 `chown`、`chmod` 会跟随它。现在从状态根用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 以 `O_PATH` 打开，`fstat` 核对仍是快照里的同一个 inode，再经这个描述符 `fchownat(AT_EMPTY_PATH)`，权限经它的 `/proc/self/fd` 链接修改。换过的项不动，记为未恢复并撤回通道。单元测试 `a_state_node_swapped_for_a_symlink_is_never_followed`（按路径恢复时失败）。
 - **日志与撤回**（#187 review，仓库所有者授权的协调会话决定）：
-  - `[spawner] state_dir`（缺省为状态卷的同级目录 `<home>-sandbox`，Linux 上即 `/var/lib/andromeda-sandbox`；它的上级属 root，不属内核账户；root 0700，跨重启保留）放 `journal.json` 与 `withdrawn.json`，两者 root 0600；所有计划的读写都排除这个目录。`andromedad` 的配置解析接受这个键（T04 一行改动），只有助手读它。
-  - 进入第一个写系统的阶段（`install`、`remove`）之前，工作进程把运行号、操作、cgroup 与完整快照写进 `journal.json` 并 fsync；写不进去这次运行就失败。运行正常结束、检查完成后删除。
-  - 工作进程启动时先看日志：有未完成的运行，就杀掉它的 cgroup 并等其清空，再按日志里的快照检查与恢复，然后才接受请求。没有 cgroup（运行的进程可能还活着）或日志不可信时照样恢复，但撤回为 `integrity_unknown`；有改动恢复不了时撤回为 `integrity`。
-  - 撤回写进 `withdrawn.json`，跨重启保留，能力报告的 `root_package_manager.withdrawn` 给出原因，`available` 为假；操作员检查后删除这个文件、重启助手即清除。运行期间丢失工作进程时，助手把这次运行报告为 `integrity_unknown`。
-  - 运行结束后还有进程没死（5 秒内）时同样是 `integrity_unknown`。没有 cgroup 时工作进程是 child subreaper：维护脚本 double fork 加 `setsid` 的孤儿仍在它之下，按进程树找到并杀掉（此前只按进程组，检查照样在 5 秒后进行）。
+  - `[spawner] state_dir`（缺省为状态卷的同级目录 `<home>-sandbox`，Linux 上即 `/var/lib/andromeda-sandbox`；root 0700，跨重启保留）放 `journal.json`、`held.json` 与 `withdrawn.json`，都是 root 0600；所有计划的读写都排除这个目录。打开时核对它的上级属 root（或工作进程）且别人不能写（粘滞位除外），否则别人能把日志目录换掉（#187 re-review NOTE）。`andromedad` 的配置解析接受这个键（T04 一行改动），只有助手读它。
+  - 进入第一个写系统的阶段（`install`、`remove`）之前，工作进程把运行号、操作、cgroup、完整快照与原来的 `/usr/sbin/policy-rc.d`（内容与权限，或“没有”）写进 `journal.json` 并 fsync，然后才装上运行自己的 `policy-rc.d`；写不进去这次运行就失败。原来的 `policy-rc.d` 此前只在工作进程的内存里，工作进程死掉后运行的 `exit 101` 会一直挡住主机上的服务启动（#187 re-review 次要 1）。
+  - **只在运行的进程确定已经没了之后才检查与恢复**（#187 re-review 阻塞 1）：恢复按路径进行，活着的进程能在途中把一个目录换成指向别处（比如日志目录）的符号链接。运行结束时 5 秒内停不下全部进程，就不检查、不恢复，`policy-rc.d` 也留着，日志改名为 `held.json` 留给操作员，通道撤回为 `integrity_unknown`。
+  - 工作进程启动时先看日志：有未完成的运行，有 cgroup 时杀掉它并等其清空，再按日志检查与恢复（包括 `policy-rc.d`），然后才接受请求；没有 cgroup 时不恢复，同样改名为 `held.json` 并撤回为 `integrity_unknown`。日志不可信时撤回为 `integrity_unknown`；有改动恢复不了时撤回为 `integrity`。
+  - 撤回写进 `withdrawn.json`，跨重启保留，能力报告的 `root_package_manager.withdrawn` 给出原因，`available` 为假。**撤回落盘之前日志不删**（#187 re-review 阻塞 2）：`withdrawn.json` 写不进去（比如脚本把 `/var` 写满）时日志留着，下次启动从它重新判断，而不是通道带着没恢复的改动回来。
+  - 清除：操作员检查后删除 `withdrawn.json`、重启助手。有 `held.json` 时，删除就是操作员确认那次运行的进程已经没了（重启即可），下次启动按它恢复，恢复不了再撤回为 `integrity`。运行期间丢失工作进程时，助手把这次运行报告为 `integrity_unknown`。
+  - 日志目录打不开时：目录在、但不属工作进程或不是 0700（通道里的 root 能 chmod、chown 它），里面未完成的日志或撤回与伪造的无法区分，通道撤回为 `integrity_unknown`（只在内存里）；每次运行后也核对一次，变了就记一条未恢复的发现并撤回（#187 re-review 次要 2）。
+  - 没有 cgroup 时工作进程是 child subreaper：维护脚本 double fork 加 `setsid` 的孤儿仍在它之下，按进程树找到并杀掉（此前只按进程组，检查照样在 5 秒后进行）。
+  - 全部恢复（运行后的树读不了或超过上限时）不再透过符号链接列目录：`read_dir` 会跟随它，删掉快照里没有的每一项；一个目录放不回去时，它下面的路径都跳过（#187 re-review）。状态卷里有多个硬链接的文件不恢复属主与权限：另一个名字可能在卷外（#187 re-review NOTE）。
 - **其他（#187 review 次要项）**：
   - 每条 apt 命令带 `-o APT::Cmd::Pattern-Only=true`：不是包名的名字报错，不再当作正则（批准的 `c++` 曾会变成匹配大半个源的 `c+`，已在 Docker 里确认）。
   - `remove` 带 `--no-download`，之前清空缓存的归档：预检拒绝过的归档不会被删除时的求解器装进来。
@@ -543,7 +547,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | 3 | 同上两项：工具账户在 `/tmp` 放的符号链接不被跟随，`/tmp`、`/var/tmp` 不可写，TMPDIR 为 root 0700 |
 | 4 | 同上：UDP 为 `EPERM`，连接代理以外的端口为 `EACCES`，代理 URL 不出现在任何 `/proc/*/cmdline`，安装与删除阶段没有代理变量；`tests/egress.rs` 的 `an_apt_credential_reaches_only_its_ports`；`tests/exec_service.rs` 的 `a_run_streams_is_audited_and_revokes_its_credential`；`apt_channel_installs_from_debian_through_the_proxy`（真实的 Debian 源，只经代理） |
 | 5 | 单元测试 `a_failed_selfcheck_or_a_withdrawal_clears_available`（`Channel::report`：自检不过或撤回时 `available` 为假）；`apt_channel_detects_restores_and_withdraws` 的 H13 与持久的 `withdrawn.json`；`tests/exec_service.rs` 的 `runs_follow_the_mode_and_the_posture` |
-| 6 | 严格计划的攻击里向助手发信号：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险）；`apt_channel_recovers_a_run_whose_worker_was_killed`：维护脚本在 `remove` 期间写 `/etc/apt/sources.list.d`，测试随即从外部杀掉工作进程（ABI ≥ 6 时通道里的 `kill` 被信号作用域拒绝，CI 的内核就是这样），结果为 `integrity_unknown`、通道撤回；重启助手后按日志恢复（文件被删），有 cgroup 时通道回来，没有时保持撤回、删掉 `withdrawn.json` 后才回来 |
+| 6 | 严格计划的攻击里向助手发信号：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险）；`apt_channel_recovers_a_run_whose_worker_was_killed`：维护脚本在 `remove` 期间写 `/etc/apt/sources.list.d`，测试随即从外部杀掉工作进程（ABI ≥ 6 时通道里的 `kill` 被信号作用域拒绝，CI 的内核就是这样），结果为 `integrity_unknown`、通道撤回；重启助手后：有 cgroup 时杀掉残留、按日志恢复（文件被删，`policy-rc.d` 放回），通道回来；没有 cgroup 时不恢复（文件还在，日志变成 `held.json`），跨重启保持撤回，删掉 `withdrawn.json` 后下次启动才恢复并回来。`a_run_that_opens_up_the_journal_withdraws_the_channel`：运行中 chmod 日志目录，运行后撤回为 `integrity_unknown`，下次启动仍撤回；两个攻击测试的 `journal_*` 各项：严格与安装计划下列、读、追加、删、改名、新建日志目录里的文件都被拒（日志目录放在安装计划整体授予的 `/opt` 下，只靠它自己的排除）；单元测试 `restore_all_never_lists_through_a_link_it_could_not_replace`、`a_hard_linked_state_file_is_not_restored`、`a_held_run_stays_until_released`、`a_parent_others_can_change_is_refused` |
 | 7 | 设计上接受；`apt_channel_runs_offline_and_holds_its_boundaries` 断言新的 setuid 文件与 postinst 设置的文件能力出现在结果里 |
 
 **Docker 实测补充（内核 6.8，ABI 4）。**

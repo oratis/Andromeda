@@ -236,11 +236,17 @@ impl Channel {
                 status.ready = true;
                 status.withdrawn = withdrawn;
             }
-            Ok(Event::Message(FromWorker::Ready { problems, .. })) => {
+            Ok(Event::Message(FromWorker::Ready {
+                problems,
+                withdrawn,
+            })) => {
                 eprintln!(
                     "andromeda-sandbox spawner: apt channel unavailable: {}",
                     problems.join("; ")
                 );
+                // A journal directory that cannot be trusted withdraws the
+                // channel as well (#187 re-review).
+                self.status().withdrawn = withdrawn;
             }
             _ => {
                 eprintln!("andromeda-sandbox spawner: the apt worker did not report");
