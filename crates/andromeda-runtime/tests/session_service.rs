@@ -21,7 +21,7 @@ use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
     GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
-    SessionDirs, SessionError, SessionService, SessionView, TaintInput,
+    SessionDirs, SessionError, SessionService, SessionView, TaintInput, log_id,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -2086,5 +2086,319 @@ async fn a_lost_outcome_holds_a_subagent_only_for_its_time_limit() {
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].session, child);
     assert_eq!(k.usage.allocations(), vec![]);
+    k.stop().await;
+}
+
+const NONE: [SessionId; 0] = [];
+
+fn hours(h: i64) -> DateTime<Utc> {
+    now() + TimeDelta::hours(h)
+}
+
+fn sources(view: &andromeda_runtime::sessions::FullView) -> Vec<String> {
+    view.taint
+        .sources
+        .iter()
+        .map(|s| s.reference.clone())
+        .collect()
+}
+
+/// T03 §4.9.4 step 1: an expired session is closed by the kernel
+/// (`expired`) with its descendants. A Web root session (a `client_ref`
+/// and no parent) is kept and reported instead: closing it would let the
+/// next request under its reference start a new, untainted session. Its
+/// calls are refused while its envelope is expired.
+#[tokio::test]
+async fn maintain_closes_expired_sessions_but_keeps_web_roots() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    let (web, _) = k
+        .create_ref(SessionOrigin::Interactive, "web:conv_1")
+        .await
+        .unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            web,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let report = k.svc.maintain(minutes(5)).await.unwrap();
+    assert_eq!(
+        report,
+        andromeda_runtime::sessions::MaintainReport::default()
+    );
+    // Interactive envelopes last 12 hours.
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(report.expired.contains(&root), "{report:?}");
+    assert_eq!(report.expired_kept, [web]);
+    assert_eq!(report.idle_closed, NONE);
+    // The kept session left memory (step 5) and loads again below.
+    assert_eq!(report.evicted, [web]);
+    assert_eq!(k.svc.open_sessions(), BTreeSet::from([web]));
+    let r = k.view(root).await;
+    assert_eq!(r.closed.unwrap().reason, CloseReason::Expired);
+    assert_eq!(k.view(child).await.state, "closed");
+    let decision = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            web,
+            request(CallId::new(), json!([execute(&["test"], "none")])),
+            hours(13),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.effect, Effect::Deny);
+    assert_eq!(codes(&decision), ["envelope_expired"]);
+    // The reference still names the tainted session.
+    let (again, new) = k
+        .create_ref(SessionOrigin::Interactive, "web:conv_1")
+        .await
+        .unwrap();
+    assert_eq!((again, new), (web, false));
+    assert_eq!(sources(&k.view(web).await), ["https://a.test/"]);
+    k.stop().await;
+}
+
+/// T03 §4.9.4 step 5: a session without a record for
+/// `idle_evict_seconds` leaves memory with a checkpoint at its head and
+/// loads again on its next request with nothing lost.
+#[tokio::test]
+async fn maintain_evicts_idle_sessions_and_loads_them_again() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let quiet = k.create(SessionOrigin::Interactive).await.unwrap();
+    let active = k.create(SessionOrigin::Interactive).await.unwrap();
+    for (id, at, host) in [(quiet, now(), "a"), (active, minutes(8), "b")] {
+        k.svc
+            .taint(
+                Principal::Harness,
+                id,
+                vec![web_taint(&format!("https://{host}.test/"))],
+                at,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(k.svc.maintain(minutes(9)).await.unwrap().evicted, NONE);
+    assert_eq!(k.svc.maintain(minutes(11)).await.unwrap().evicted, [quiet]);
+    assert_eq!(k.svc.maintain(minutes(12)).await.unwrap().evicted, NONE);
+    // The writer let go of the log, and the checkpoint is at its head.
+    let loaded = k.dirs.load(quiet).unwrap();
+    assert!(loaded.from_checkpoint);
+    assert_eq!(loaded.replayed, 0);
+    drop(loaded);
+    // Still open; the next request loads it and writes on the same chain.
+    assert!(k.svc.open_sessions().contains(&quiet));
+    k.svc
+        .taint(
+            Principal::Harness,
+            quiet,
+            vec![web_taint("https://c.test/")],
+            minutes(13),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sources(&k.view(quiet).await),
+        ["https://a.test/", "https://c.test/"]
+    );
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(
+        sources(&k.view(quiet).await),
+        ["https://a.test/", "https://c.test/"]
+    );
+    k.stop().await;
+}
+
+/// T03 §4.9.4 step 3: closed sessions older than `retain_closed_days` are
+/// deleted, and the oldest while `closed/` is over
+/// `retain_closed_max_bytes`.
+#[tokio::test]
+async fn maintain_deletes_closed_sessions_past_retention() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut ids = Vec::new();
+    for m in 0..3 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        k.svc
+            .close(Principal::Harness, id, None, minutes(m))
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let inventory = k.dirs.closed_inventory().unwrap();
+    assert_eq!(inventory.iter().map(|e| e.id).collect::<Vec<_>>(), ids);
+    assert_eq!(inventory[0].at, now());
+    assert!(inventory.iter().all(|e| e.bytes > 0));
+    assert_eq!(
+        k.svc.maintain(minutes(3)).await.unwrap().deleted_closed,
+        NONE
+    );
+    let cap = inventory[1].bytes + inventory[2].bytes;
+    k.stop().await;
+    let capped = SessionConfig {
+        retain_closed_max_bytes: cap,
+        ..SessionConfig::default()
+    };
+    let k = vol.run(Issuer::new(7), capped).await;
+    let report = k.svc.maintain(minutes(4)).await.unwrap();
+    assert_eq!(report.deleted_closed, [ids[0]]);
+    assert!(matches!(
+        k.svc.get(Principal::Operator, ids[0], 20).await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert_eq!(k.view(ids[1]).await.state, "closed");
+    // Seven days after its close a session goes, whatever the size.
+    let later = now() + TimeDelta::days(7) + TimeDelta::seconds(90);
+    let report = k.svc.maintain(later).await.unwrap();
+    assert_eq!(report.deleted_closed, [ids[1]]);
+    assert_eq!(k.view(ids[2]).await.state, "closed");
+    k.stop().await;
+}
+
+/// T03 §4.9.4 step 2: a close that failed after its `closed` record is
+/// finished by `maintain` (share released, directory moved); one whose
+/// `closed` never reached the disk is not: the session stays open.
+#[tokio::test]
+async fn maintain_finishes_only_closes_that_reached_the_disk() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    let retry = async || {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let r = k.svc.maintain(now()).await.unwrap();
+                if r.failed.is_empty() {
+                    break r;
+                }
+                // The writer recovers at its next probe.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the writer recovers")
+    };
+    // The first write of the close fails: nothing of it is on disk.
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        k.svc
+            .close(Principal::Harness, child, None, now())
+            .await
+            .is_err()
+    );
+    // Once the writer is back the session is read from its log: open.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while k
+            .svc
+            .taint(
+                Principal::Harness,
+                parent,
+                vec![web_taint("https://a.test/")],
+                now(),
+            )
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
+    let report = retry().await;
+    assert!(report.finished.is_empty(), "{report:?}");
+    assert_eq!(k.view(child).await.state, "open");
+    // Now `closed` and its audit record are written; the release fails.
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        k.svc
+            .close(Principal::Harness, child, None, now())
+            .await
+            .is_err()
+    );
+    assert!(k.svc.open_sessions().contains(&child));
+    let report = retry().await;
+    assert_eq!(report.finished, [child], "{report:?}");
+    assert_eq!(report.expired, NONE);
+    let c = k.view(child).await;
+    assert_eq!(c.closed.unwrap().reason, CloseReason::Harness);
+    assert_eq!(k.usage.allocations(), vec![]);
+    assert_eq!(k.svc.open_sessions(), BTreeSet::from([parent]));
+    k.stop().await;
+}
+
+/// Review (#205): every maintenance step runs on its own. With the writer
+/// failed, the expiry close fails and is reported, and retention (which
+/// needs no writer) still deletes what is due.
+#[tokio::test]
+async fn a_failing_step_does_not_stop_the_others() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let old = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, old, None, now())
+        .await
+        .unwrap();
+    let open = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let later = now() + TimeDelta::days(8);
+    let report = k.svc.maintain(later).await.unwrap();
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|f| f.step == "expire" && f.session == Some(open)),
+        "{report:?}"
+    );
+    assert_eq!(report.deleted_closed, [old]);
+    // The writer recovers at its next probe; stopping before that would
+    // end it in the failed state.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while k.writer.failure().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
+    k.stop().await;
+}
+
+/// Review (#205): retention never deletes a closed session whose log the
+/// writer still holds (a late append whose release failed).
+#[tokio::test]
+async fn retention_skips_a_log_the_writer_still_holds() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    k.writer
+        .add_log(log_id(id), k.dirs.reopen_closed(id).unwrap())
+        .await
+        .unwrap();
+    let later = now() + TimeDelta::days(8);
+    assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, NONE);
+    assert!(k.dirs.closed_dir(id).exists());
+    k.writer.remove_log(log_id(id)).await.unwrap();
+    assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [id]);
+    assert!(!k.dirs.closed_dir(id).exists());
     k.stop().await;
 }
