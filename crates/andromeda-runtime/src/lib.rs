@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod audit_export;
+pub mod audit_offline;
 pub mod audit_wire;
 pub mod chain;
 pub mod sessions;
