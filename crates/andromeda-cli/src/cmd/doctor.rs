@@ -947,7 +947,9 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
         Ok(health) => health,
-        Err(error) => return without_health(context, &client, error, args.strict),
+        Err(error) => {
+            return without_health(context, &client, error, args.strict, args.footprint);
+        }
     };
     let whoami = ask(&client, output, "/v2/whoami");
     let posture_answer = ask(&client, output, "/v2/posture");
@@ -1151,8 +1153,16 @@ fn without_health(
     client: &Client,
     error: ClientError,
     strict: bool,
+    footprint: bool,
 ) -> Result<(), CliError> {
     let output = context.output;
+    // Asked for and not measured: `footprint: null`, never a missing key
+    // (#285 review).
+    let part = if footprint {
+        Part::Unread
+    } else {
+        Part::NotAsked
+    };
     match error {
         error if error.may_be_restart() => offline(context, &error),
         ClientError::VersionMismatch { found, .. } => {
@@ -1174,14 +1184,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(
-                output,
-                &json!(null),
-                &unread(),
-                &checks,
-                strict,
-                Part::NotAsked,
-            )
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1206,14 +1209,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(
-                output,
-                &json!(null),
-                &unread(),
-                &checks,
-                strict,
-                Part::NotAsked,
-            )
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         error => {
             let mut checks = vec![check(
@@ -1224,14 +1220,7 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(
-                output,
-                &json!(null),
-                &unread(),
-                &checks,
-                strict,
-                Part::NotAsked,
-            )
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
     }
 }

@@ -189,9 +189,9 @@
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
 [Doctor::FootprintSampling] measuring the footprint for 120 s…
-[Doctor::FootprintHeader] Footprint · profile cli · container · limits 2 CPUs / 6.0 GiB · idle ✔ · window 120 s · budgets not calibrated (targets, 02 §10)
-[Doctor::FootprintHeader] Footprint · profile cli · vm · limits 1.5 CPUs / 4.0 GiB · not idle: results for reference only · one sample · budgets calibrated
-[Doctor::FootprintHeader] Footprint · profile cli · container · limits 2 CPUs / 6.0 GiB · idle ? · window 120 s · budgets calibrated
+[Doctor::FootprintHeader] Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine 2.0 GiB · idle ✔ · window 120 s · budgets not calibrated (targets, 02 §10)
+[Doctor::FootprintHeader] Footprint · profile cli · vm · budget limits 1.5 CPUs / 4.0 GiB · not idle: results for reference only · one sample · budgets calibrated
+[Doctor::FootprintHeader] Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine 6.0 GiB · idle ? · window 120 s · budgets calibrated
 [Doctor::FootprintColumns] ITEM	MEASURED	BUDGET	RESULT
 [Doctor::FootprintOver] harness PSS is 402.0 MiB, over its budget (≤ 350.0 MiB)
 [Doctor::FootprintBudgets] the footprint budgets could not be read, so nothing was measured: No such file or directory (os error 2)

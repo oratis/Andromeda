@@ -597,10 +597,15 @@ fn doctor(message: &DoctorMsg) -> String {
             form,
             cpus,
             memory,
+            machine,
             idle,
             window_seconds,
             calibrated,
         } => {
+            let machine = machine
+                .as_ref()
+                .map(|machine| format!(" · 本机 {machine}"))
+                .unwrap_or_default();
             let idle = match idle {
                 Some(true) => "空闲 ✔",
                 Some(false) => "当前不空闲，结果仅供参考",
@@ -617,7 +622,7 @@ fn doctor(message: &DoctorMsg) -> String {
                 "预算未校准（目标值，02 §10）"
             };
             format!(
-                "足迹自检 · profile {profile} · {form} · 限额 {cpus} 核 / {memory} · {idle} · {window} · {calibrated}"
+                "足迹自检 · profile {profile} · {form} · 预算限额 {cpus} 核 / {memory}{machine} · {idle} · {window} · {calibrated}"
             )
         }
         DoctorMsg::FootprintColumns => "项\t实测\t预算\t结果".to_owned(),

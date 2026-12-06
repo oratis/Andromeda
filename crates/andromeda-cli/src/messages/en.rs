@@ -679,10 +679,15 @@ fn doctor(message: &DoctorMsg) -> String {
             form,
             cpus,
             memory,
+            machine,
             idle,
             window_seconds,
             calibrated,
         } => {
+            let machine = machine
+                .as_ref()
+                .map(|machine| format!(" · this machine {machine}"))
+                .unwrap_or_default();
             let idle = match idle {
                 Some(true) => "idle ✔",
                 Some(false) => "not idle: results for reference only",
@@ -699,8 +704,8 @@ fn doctor(message: &DoctorMsg) -> String {
                 "budgets not calibrated (targets, 02 §10)"
             };
             format!(
-                "Footprint · profile {profile} · {form} · limits {cpus} CPUs / {memory} · {idle} · \
-                 {window} · {calibrated}"
+                "Footprint · profile {profile} · {form} · budget limits {cpus} CPUs / {memory}\
+                 {machine} · {idle} · {window} · {calibrated}"
             )
         }
         DoctorMsg::FootprintColumns => "ITEM\tMEASURED\tBUDGET\tRESULT".to_owned(),

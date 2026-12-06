@@ -553,7 +553,10 @@ pub(crate) enum DoctorMsg {
         profile: String,
         form: String,
         cpus: f64,
+        /// The budgets' `[limits]` memory.
         memory: String,
+        /// The machine's own memory limit, when andromedad tells it.
+        machine: Option<String>,
         /// `None`: could not be told.
         idle: Option<bool>,
         window_seconds: u64,
@@ -1420,6 +1423,7 @@ mod tests {
                 form: "container".into(),
                 cpus: 2.0,
                 memory: "6.0 GiB".into(),
+                machine: Some("2.0 GiB".into()),
                 idle: Some(true),
                 window_seconds: 120,
                 calibrated: false,
@@ -1429,6 +1433,7 @@ mod tests {
                 form: "vm".into(),
                 cpus: 1.5,
                 memory: "4.0 GiB".into(),
+                machine: None,
                 idle: Some(false),
                 window_seconds: 0,
                 calibrated: true,
@@ -1438,6 +1443,7 @@ mod tests {
                 form: "container".into(),
                 cpus: 2.0,
                 memory: "6.0 GiB".into(),
+                machine: Some("6.0 GiB".into()),
                 idle: None,
                 window_seconds: 120,
                 calibrated: true,

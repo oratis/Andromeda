@@ -189,9 +189,9 @@
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
 [Doctor::FootprintSampling] 正在测量足迹，需要 120 秒……
-[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 限额 2 核 / 6.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
-[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
-[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 限额 2 核 / 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 2.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
+[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 预算限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
 [Doctor::FootprintColumns] 项	实测	预算	结果
 [Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
 [Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)

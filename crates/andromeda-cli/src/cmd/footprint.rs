@@ -134,6 +134,13 @@ impl Budgets {
         let mut numbers = vec![("limits.cpus", self.limits.cpus)];
         for (profile, idle) in &self.idle {
             numbers.push((profile.as_str(), idle.cpu_percent_of_one_core));
+            // A window is several samples: one would judge a moment.
+            if idle.window_seconds < idle.interval_seconds.max(1) * 2 {
+                return Err(format!(
+                    "idle.{profile}: window_seconds {} is shorter than two samples",
+                    idle.window_seconds
+                ));
+            }
         }
         numbers.extend(
             self.startup
@@ -198,7 +205,9 @@ fn summarize(points: &[Point]) -> Measured {
         .filter_map(|point| point.cpu_usec.map(|usec| (point.at, usec)))
         .collect();
     let cpu_percent = match (timed.first(), timed.last()) {
-        (Some((first_at, first)), Some((last_at, last))) if last_at > first_at => {
+        // A total that went down (a process of a per-process group
+        // exited) is not a measurement, never 0 % (#285 review).
+        (Some((first_at, first)), Some((last_at, last))) if last_at > first_at && last >= first => {
             let elapsed = last_at.saturating_sub(*first_at).as_micros() as f64;
             Some(last.saturating_sub(*first) as f64 / elapsed * 100.0)
         }
@@ -303,10 +312,40 @@ impl Item {
         }
     }
 
+    /// How exactly the measured value and the budget are shown: as
+    /// rounded as they can be while two values that differ also read
+    /// differently, so a judgement never reads "1.00% ≤ 1.00% ✘" (#285
+    /// review).
+    fn precision(&self) -> Precision {
+        let (Some(measured), Some(budget)) = (self.measured, self.budget) else {
+            return Precision::Rounded(2);
+        };
+        if (measured - budget).abs() < f64::EPSILON {
+            return Precision::Rounded(2);
+        }
+        let unit = self.what.unit();
+        if unit == "bytes" {
+            return if shown(unit, measured, Precision::Rounded(2))
+                == shown(unit, budget, Precision::Rounded(2))
+            {
+                Precision::Exact
+            } else {
+                Precision::Rounded(2)
+            };
+        }
+        (2..=9)
+            .map(Precision::Rounded)
+            .find(|precision| shown(unit, measured, *precision) != shown(unit, budget, *precision))
+            .unwrap_or(Precision::Exact)
+    }
+
     /// The measured value as shown.
     pub(crate) fn shown_measured(&self) -> String {
-        self.measured
-            .map_or_else(|| "—".to_owned(), |value| shown(self.what.unit(), value))
+        let precision = self.precision();
+        self.measured.map_or_else(
+            || "—".to_owned(),
+            |value| shown(self.what.unit(), value, precision),
+        )
     }
 
     /// The budget as shown: `≤ 50.0 MiB`, `= 0`.
@@ -314,15 +353,16 @@ impl Item {
         match self.budget {
             None => "—".to_owned(),
             Some(_) if self.exact => "= 0".to_owned(),
-            Some(budget) => format!("≤ {}", shown(self.what.unit(), budget)),
+            Some(budget) => format!("≤ {}", shown(self.what.unit(), budget, self.precision())),
         }
     }
 
+    /// The JSON values are the ones judged, not rounded.
     pub(crate) fn json(&self) -> Value {
         let number = |value: Option<f64>| match (self.what.unit(), value) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             ("bytes", Some(value)) => json!(value as u64),
-            (_, Some(value)) => json!((value * 100.0).round() / 100.0),
+            (_, Some(value)) => json!(value),
             (_, None) => Value::Null,
         };
         json!({
@@ -336,16 +376,27 @@ impl Item {
     }
 }
 
+/// How a value is shown: rounded to so many decimals (bytes: in their
+/// unit), or exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Rounded(usize),
+    Exact,
+}
+
 /// `value` in `unit`, for a person.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn shown(unit: &str, value: f64) -> String {
-    match unit {
-        "bytes" if value == 0.0 => "0".to_owned(),
-        "bytes" => bytes(value as u64),
-        // Two decimals: a judgement never reads "1.0% ≤ 1.0% ✘" (#285).
-        "percent" => format!("{value:.2}%"),
-        "ms" => format!("{value:.2} ms"),
-        _ => format!("{value:.2} s"),
+fn shown(unit: &str, value: f64, precision: Precision) -> String {
+    match (unit, precision) {
+        ("bytes", _) if value == 0.0 => "0".to_owned(),
+        ("bytes", Precision::Exact) => format!("{} B", value as u64),
+        ("bytes", Precision::Rounded(_)) => bytes(value as u64),
+        ("percent", Precision::Rounded(digits)) => format!("{value:.digits$}%"),
+        ("percent", Precision::Exact) => format!("{value}%"),
+        ("ms", Precision::Rounded(digits)) => format!("{value:.digits$} ms"),
+        ("ms", Precision::Exact) => format!("{value} ms"),
+        (_, Precision::Rounded(digits)) => format!("{value:.digits$} s"),
+        (_, Precision::Exact) => format!("{value} s"),
     }
 }
 
@@ -499,6 +550,8 @@ pub(crate) struct Footprint {
     pub(crate) form: String,
     pub(crate) cpus: f64,
     pub(crate) memory_bytes: u64,
+    /// The machine's own limit (`GET /v2/services`), when told.
+    pub(crate) machine_memory: Option<u64>,
     idle: Idleness,
     pub(crate) window_seconds: u64,
     pub(crate) calibrated: bool,
@@ -510,6 +563,7 @@ impl Footprint {
         json!({
             "profile": self.profile,
             "form": self.form,
+            "machine_memory_bytes": self.machine_memory,
             "idle": self.idle.json(),
             "window_seconds": self.window_seconds,
             "calibrated": self.calibrated,
@@ -523,6 +577,7 @@ impl Footprint {
             form: self.form.clone(),
             cpus: self.cpus,
             memory: bytes(self.memory_bytes),
+            machine: self.machine_memory.map(bytes),
             idle: match self.idle {
                 Idleness::Idle => Some(true),
                 Idleness::Settling | Idleness::Busy => Some(false),
@@ -544,7 +599,20 @@ fn idleness(client: &Client, health: &Value, services: Option<&Value>, settle: u
         return Idleness::Settling;
     }
     let tools = services.and_then(tool_processes);
-    let since = (Utc::now() - chrono::TimeDelta::seconds(QUIET_SECONDS))
+    let requests = model_requests_since(client, Utc::now());
+    match (uptime, tools, requests) {
+        (_, Some(tools), _) if tools > 0 => Idleness::Busy,
+        (_, _, Some(requests)) if requests > 0 => Idleness::Busy,
+        (Some(_), Some(_), Some(_)) => Idleness::Idle,
+        _ => Idleness::Unknown,
+    }
+}
+
+/// How many `model.request` records the audit log has from
+/// [`QUIET_SECONDS`] before `from` on (at most 1); `None` when it cannot be
+/// read.
+fn model_requests_since(client: &Client, from: DateTime<Utc>) -> Option<usize> {
+    let since = (from - chrono::TimeDelta::seconds(QUIET_SECONDS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let path = with_query(
         "/v2/audit",
@@ -554,16 +622,10 @@ fn idleness(client: &Client, health: &Value, services: Option<&Value>, settle: u
             ("limit", Some("1")),
         ],
     );
-    let requests = client
+    client
         .send(Method::Get, &path, None)
         .ok()
-        .and_then(|answer| answer["records"].as_array().map(Vec::len));
-    match (uptime, tools, requests) {
-        (_, Some(tools), _) if tools > 0 => Idleness::Busy,
-        (_, _, Some(requests)) if requests > 0 => Idleness::Busy,
-        (Some(_), Some(_), Some(_)) => Idleness::Idle,
-        _ => Idleness::Unknown,
-    }
+        .and_then(|answer| answer["records"].as_array().map(Vec::len))
 }
 
 /// The `tool` group's process count in a `GET /v2/services` answer.
@@ -575,6 +637,15 @@ fn tool_processes(services: &Value) -> Option<u64> {
         .as_u64()
 }
 
+/// What the window's samples said about `tool` processes.
+#[derive(Debug, Default)]
+struct Tools {
+    /// A sample saw one.
+    busy: bool,
+    /// A sample could not tell.
+    unknown: bool,
+}
+
 /// Samples every `interval` over `window` seconds (at least once): the
 /// container's cgroup when `cgroup` (root, container form), otherwise
 /// `GET /v2/services`; and why the cgroup could not be read, if so.
@@ -583,12 +654,13 @@ fn sample_window(
     cgroup: bool,
     window: u64,
     interval: Duration,
-) -> (Vec<Point>, Option<FootprintNote>, bool) {
+) -> (Vec<Point>, Option<FootprintNote>, Tools) {
     let started = Instant::now();
     let mut points = Vec::new();
     let mut unreadable = None;
-    // A tool process during the window makes it busy (#285 review).
-    let mut busy = false;
+    // A tool process during the window makes it busy; a sample that
+    // cannot tell makes it unknown, never idle (#285 review).
+    let mut tools = Tools::default();
     loop {
         let at = started.elapsed();
         let point = if cgroup {
@@ -600,7 +672,9 @@ fn sample_window(
                 Ok(sample) => Some(Point {
                     at,
                     pss: {
-                        busy |= sample
+                        // The cgroup's processes, by account: no `tool`
+                        // entry is no tool process.
+                        tools.busy |= sample
                             .group_pss_bytes
                             .get("tool")
                             .is_some_and(|pss| *pss > 0);
@@ -621,16 +695,21 @@ fn sample_window(
         };
         let point = match point {
             Some(point) => point,
-            None => match client.send(Method::Get, "/v2/services", None) {
-                Ok(body) => {
-                    busy |= tool_processes(&body).is_some_and(|tools| tools > 0);
+            None => {
+                if let Ok(body) = client.send(Method::Get, "/v2/services", None) {
+                    match tool_processes(&body) {
+                        Some(count) => tools.busy |= count > 0,
+                        None => tools.unknown = true,
+                    }
                     services_point(&body, at)
+                } else {
+                    tools.unknown = true;
+                    Point {
+                        at,
+                        ..Point::default()
+                    }
                 }
-                Err(_) => Point {
-                    at,
-                    ..Point::default()
-                },
-            },
+            }
         };
         points.push(point);
         if at + interval > Duration::from_secs(window) {
@@ -638,7 +717,7 @@ fn sample_window(
         }
         std::thread::sleep(interval.saturating_sub(started.elapsed().saturating_sub(at)));
     }
-    (points, unreadable, busy)
+    (points, unreadable, tools)
 }
 
 /// Runs the check: budgets from `budgets_path`, facts from andromedad,
@@ -682,11 +761,19 @@ pub(crate) fn run(
             seconds: window,
         }));
     }
-    let (points, unreadable, busy) = sample_window(client, no_pss.is_none(), window, interval);
-    let idleness = if busy && idleness == Idleness::Idle {
-        Idleness::Busy
-    } else {
-        idleness
+    let window_started = Utc::now();
+    let (points, unreadable, tools) = sample_window(client, no_pss.is_none(), window, interval);
+    let idleness = match idleness {
+        Idleness::Idle if tools.busy => Idleness::Busy,
+        Idleness::Idle if tools.unknown => Idleness::Unknown,
+        // A model request during the window (one before it was seen
+        // already): asked again from a minute before the window began.
+        Idleness::Idle if window > 0 => match model_requests_since(client, window_started) {
+            Some(0) => Idleness::Idle,
+            Some(_) => Idleness::Busy,
+            None => Idleness::Unknown,
+        },
+        other => other,
     };
     let measured = summarize(&points);
     let authorize = services.and_then(|body| {
@@ -713,6 +800,7 @@ pub(crate) fn run(
         form,
         cpus: budgets.limits.cpus.get(),
         memory_bytes: budgets.limits.memory_bytes,
+        machine_memory: facts.machine_memory,
         idle: idleness,
         window_seconds: window,
         calibrated: budgets.calibrated,
@@ -771,6 +859,7 @@ authorize_p99_ms = 5
     fn the_shipped_budgets_parse() {
         let text = include_str!("../../../../tests/footprint/budgets.toml");
         let budgets: Budgets = toml::from_str(text).unwrap();
+        budgets.check().unwrap();
         assert!(budgets.idle.contains_key("cli"));
         assert!(budgets.startup.contains_key("container_cli_seconds"));
     }
@@ -979,6 +1068,9 @@ authorize_p99_ms = 5
                 "cpu_percent_of_one_core = nan",
             ),
             ("container_cli_seconds = 5", "container_cli_seconds = -1.0"),
+            // One sample is a moment, not a window.
+            ("window_seconds = 120", "window_seconds = 0"),
+            ("window_seconds = 120", "window_seconds = 5"),
             ("authorize_p99_ms = 5", "authorize_p99_ms = inf"),
             ("settle_seconds = 60\n", ""),
             (
@@ -1005,5 +1097,32 @@ authorize_p99_ms = 5
         assert_eq!(point.cpu_usec, None);
         let point = services_point(&json!({"groups": []}), Duration::from_secs(0));
         assert_eq!(point.cpu_usec, None);
+    }
+
+    /// #285 review: a value over its budget never reads as equal to it,
+    /// in any unit; the JSON has the values judged, not rounded.
+    #[test]
+    fn rounding_never_contradicts_the_verdict() {
+        let item = |what: FootprintItem, measured: f64, budget: f64| {
+            Item::judged(what, Some(measured), Some(budget), None, None)
+        };
+        let cpu = item(FootprintItem::IdleCpu, 1.004, 1.0);
+        assert_eq!(cpu.status, Status::Fail);
+        assert_ne!(cpu.shown_measured(), cpu.shown_budget().replace("≤ ", ""));
+        assert_eq!(cpu.shown_measured(), "1.004%");
+        assert_eq!(cpu.json()["measured"], 1.004);
+        let set = item(FootprintItem::WorkingSet, 629_145_601.0, 629_145_600.0);
+        assert_eq!(set.shown_measured(), "629145601 B");
+        assert_eq!(set.shown_budget(), "≤ 629145600 B");
+        let fine = item(FootprintItem::IdleCpu, 0.5, 1.0);
+        assert_eq!(fine.shown_measured(), "0.50%");
+    }
+
+    /// A CPU total that went down (a process of a per-process group
+    /// exited) is no measurement, never 0 %.
+    #[test]
+    fn a_cpu_total_that_goes_down_is_unknown() {
+        let measured = summarize(&[point(0, 30, 100, 50_000), point(5, 30, 100, 20_000)]);
+        assert_eq!(measured.cpu_percent, None);
     }
 }
