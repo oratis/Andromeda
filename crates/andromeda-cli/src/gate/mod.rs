@@ -18,7 +18,10 @@
 mod guard;
 pub(crate) mod hook;
 mod taint;
-mod translate;
+pub(crate) mod translate;
+
+/// Writes a line to stderr and exits (shared with `lisa-shim`).
+pub(crate) use guard::finish as fail;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -154,14 +157,14 @@ fn translate_command(tool: &str, input: &str, cwd: &std::path::Path) -> ! {
     }
 }
 
-fn unavailable(reason: &str) -> String {
+pub(crate) fn unavailable(reason: &str) -> String {
     format!(
         "[andromeda] UNAVAILABLE — Andromeda policy service unreachable ({}). Not executed.",
         one_line(reason, 120)
     )
 }
 
-fn denied(code: &str, message: &str) -> String {
+pub(crate) fn denied(code: &str, message: &str) -> String {
     format!(
         "[andromeda] DENIED ({}) — {}. Not executed. Do not retry or work around it; tell \
          the user what was blocked and why.",
@@ -202,7 +205,7 @@ fn session_or_exit(client: &Client, flag: Option<&str>, env: &HookEnv, code: i32
     }
 }
 
-fn client_failure(error: &ClientError) -> String {
+pub(crate) fn client_failure(error: &ClientError) -> String {
     match (error.code(), error) {
         (Some("posture_violation"), ClientError::Http(failure)) => denied(
             "posture_violation",
@@ -280,54 +283,69 @@ fn pre(
         tool,
         actions,
     };
-    let body = serde_json::to_value(&request)
-        .unwrap_or_else(|error| finish(2, &unavailable(&error.to_string())));
-    let path = format!("/v2/sessions/{session}/authorize");
     // An absurd `--wait-seconds` means "no deadline of its own", not a panic.
     let deadline =
         wait_seconds.and_then(|seconds| started.checked_add(Duration::from_secs(seconds)));
+    authorize(client, socket, session, &request, deadline).unwrap_or_else(|line| finish(2, &line));
+    // Step 8: a call that brings outside content taints the session as soon
+    // as it is allowed.
+    if let Some((kind, reference)) = &source {
+        record_taint(
+            client,
+            session,
+            &taint::body(*kind, reference, Some(&call.to_string())),
+        );
+    }
+    std::process::exit(0)
+}
+
+/// Authorizes `request` in `session` (T11 §4.5.2 steps 7–8, F04 §4.1): the
+/// request is sent, an `ask` is waited out and the same body is sent again
+/// once approved, `approval_stale` is followed at most twice. Shared by
+/// `gate pre` and the exec shim.
+///
+/// # Errors
+/// Returns the model-facing line for every outcome but an allow; the
+/// caller prints it and exits 2.
+pub(crate) fn authorize(
+    client: &Client,
+    socket: &Path,
+    session: SessionId,
+    request: &CallRequest,
+    deadline: Option<Instant>,
+) -> Result<Decision, String> {
+    let body = serde_json::to_value(request).map_err(|error| unavailable(&error.to_string()))?;
+    let path = format!("/v2/sessions/{session}/authorize");
     let mut waits = 0;
     loop {
         let answer = client
             .send(Method::Post, &path, Some(&body))
-            .unwrap_or_else(|error| finish(2, &client_failure(&error)));
-        let decision = decision_for(answer, &request)
-            .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
+            .map_err(|error| client_failure(&error))?;
+        let decision = decision_for(answer, request).map_err(|reason| unavailable(&reason))?;
         match decision.effect {
-            Effect::Allow => {
-                // Step 8: a call that brings outside content taints the
-                // session as soon as it is allowed.
-                if let Some((kind, reference)) = &source {
-                    record_taint(
-                        client,
-                        session,
-                        &taint::body(*kind, reference, Some(&call.to_string())),
-                    );
-                }
-                std::process::exit(0)
-            }
+            Effect::Allow => return Ok(decision),
             Effect::Deny => {
                 let (code, message) = first_reason(&decision);
-                finish(2, &denied(&code, &message));
+                return Err(denied(&code, &message));
             }
             Effect::Ask => {
-                let approval = decision.approval.unwrap_or_else(|| {
-                    finish(2, &unavailable("an ask decision without an approval id"))
-                });
+                let approval = decision
+                    .approval
+                    .ok_or_else(|| unavailable("an ask decision without an approval id"))?;
                 // After an approval, a second ask is only acceptable when the
                 // approval went stale (generation, posture, taint or budget
                 // changed meanwhile), and at most twice (F04 §4.1).
                 if waits > 0 && !has_reason(&decision, "approval_stale") {
                     let (code, message) = first_reason(&decision);
-                    finish(2, &denied(&code, &message));
+                    return Err(denied(&code, &message));
                 }
                 if waits > 2 {
-                    finish(
-                        2,
-                        &denied("approval_stale", "the approval no longer matched the call"),
-                    );
+                    return Err(denied(
+                        "approval_stale",
+                        "the approval no longer matched the call",
+                    ));
                 }
-                wait_for_approval(client, socket, approval, deadline);
+                wait_for_approval(client, socket, approval, deadline)?;
                 waits += 1;
             }
         }
@@ -364,15 +382,16 @@ fn record_taint(client: &Client, session: SessionId, body: &Value) {
     }
 }
 
-/// Waits until `approval` is decided (F04 §4.1). Returns only when it was
-/// approved; every other ending exits 2. While it waits, a signal withdraws
-/// the approval before exiting (guard); giving up at the deadline does too.
+/// Waits until `approval` is decided (F04 §4.1). Returns when it was
+/// approved; every other ending is the line to print before exiting 2.
+/// While it waits, a signal withdraws the approval before exiting (guard,
+/// where installed); giving up at the deadline does too.
 fn wait_for_approval(
     client: &Client,
     socket: &Path,
     approval: andromeda_core::ApprovalId,
     deadline: Option<Instant>,
-) {
+) -> Result<(), String> {
     let path = format!("/v2/approvals/{approval}");
     guard::set_pending(socket.to_path_buf(), approval.to_string());
     let mut expires: Option<Instant> = None;
@@ -385,23 +404,23 @@ fn wait_for_approval(
         let now = Instant::now();
         if limit.is_some_and(|limit| now >= limit) {
             guard::cancel_pending_within(CANCEL_AT_DEADLINE);
-            finish(
-                2,
-                &format!(
-                    "[andromeda] PENDING approval {approval} — needs confirmation in the \
-                     Andromeda console (andromeda console). Not executed."
-                ),
-            );
+            return Err(format!(
+                "[andromeda] PENDING approval {approval} — needs confirmation in the Andromeda \
+                 console (andromeda console). Not executed."
+            ));
         }
         let wait = limit.map_or(Duration::from_secs(25), |limit| {
             (limit - now).min(Duration::from_secs(25))
         });
         let answer = match client.long_poll(&path, wait) {
             Ok(answer) => answer,
-            Err(error) if error.status() == Some(404) => finish(
-                2,
-                &denied("approval_missing", "the pending approval no longer exists"),
-            ),
+            Err(error) if error.status() == Some(404) => {
+                guard::clear_pending();
+                return Err(denied(
+                    "approval_missing",
+                    "the pending approval no longer exists",
+                ));
+            }
             // Only what a daemon restart looks like is "no change": anything
             // else (a non-JSON body, a version mismatch, an HTTP error) ends
             // the wait.
@@ -409,7 +428,7 @@ fn wait_for_approval(
                 std::thread::sleep(Duration::from_secs(backoff.next().unwrap_or(5)));
                 continue;
             }
-            Err(error) => finish(2, &client_failure(&error)),
+            Err(error) => return Err(client_failure(&error)),
         };
         let item = answer.get("approval").unwrap_or(&answer);
         if expires.is_none() {
@@ -426,13 +445,13 @@ fn wait_for_approval(
             Some("pending") => {}
             Some("approved") => {
                 guard::clear_pending();
-                return;
+                return Ok(());
             }
             Some(state @ ("denied" | "expired" | "cancelled")) => {
                 guard::clear_pending();
-                finish(2, &declined(state, item));
+                return Err(declined(state, item));
             }
-            _ => finish(2, &unavailable("the approval has no state")),
+            _ => return Err(unavailable("the approval has no state")),
         }
     }
 }
