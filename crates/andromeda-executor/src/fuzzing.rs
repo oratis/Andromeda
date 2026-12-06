@@ -338,7 +338,7 @@ pub fn all(data: &[u8]) {
 
 /// Every golden file of `tests/golden`, by name (the smoke test checks none
 /// is missing).
-const GOLDENS: [(&str, &str); 13] = [
+const GOLDENS: [(&str, &str); 15] = [
     ("apt.json", include_str!("../tests/golden/apt.json")),
     (
         "apt_done.json",
@@ -353,10 +353,15 @@ const GOLDENS: [(&str, &str); 13] = [
         include_str!("../tests/golden/exec_wire.ndjson"),
     ),
     ("exit.json", include_str!("../tests/golden/exit.json")),
+    ("hangup.json", include_str!("../tests/golden/hangup.json")),
     ("hello.json", include_str!("../tests/golden/hello.json")),
     (
         "hello_ok.json",
         include_str!("../tests/golden/hello_ok.json"),
+    ),
+    (
+        "kernel_daemon_spec.json",
+        include_str!("../tests/golden/kernel_daemon_spec.json"),
     ),
     (
         "kill_all_ok.json",
@@ -374,6 +379,26 @@ const GOLDENS: [(&str, &str); 13] = [
     ),
     ("started.json", include_str!("../tests/golden/started.json")),
 ];
+
+/// The entry points whose parser takes `data` whole: `messages` (a client
+/// or a helper message) and `specs` (a spawn or an apt spec). The smoke test
+/// checks that each golden file reaches the entry point it seeds (#271
+/// review).
+#[must_use]
+pub fn read_by(data: &[u8]) -> BTreeSet<&'static str> {
+    let mut read = BTreeSet::new();
+    if let Ok(text) = std::str::from_utf8(data)
+        && (ClientMessage::decode(text).is_ok() || HelperMessage::decode(text).is_ok())
+    {
+        read.insert("messages");
+    }
+    if serde_json::from_slice::<SpawnSpec>(data).is_ok()
+        || serde_json::from_slice::<AptSpec>(data).is_ok()
+    {
+        read.insert("specs");
+    }
+    read
+}
 
 /// The names of the golden files the seeds hold.
 #[must_use]

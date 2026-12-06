@@ -325,6 +325,46 @@ fn every_golden_file_and_frame_type_is_a_seed() {
     );
 }
 
+/// The entry point each golden file seeds, by name; a new golden file
+/// needs a line here (#271 review: `hangup.json` and
+/// `kernel_daemon_spec.json` came after the seeds). `exec_wire.ndjson` is
+/// the `ExecService`'s wire, which no entry point reads yet.
+const READ_BY: [(&str, &[&str]); 15] = [
+    ("apt.json", &["messages"]),
+    ("apt_done.json", &["messages"]),
+    ("apt_phase.json", &["messages"]),
+    ("exec_wire.ndjson", &[]),
+    ("exit.json", &["messages"]),
+    ("hangup.json", &["messages"]),
+    ("hello.json", &["messages"]),
+    ("hello_ok.json", &["messages"]),
+    ("kernel_daemon_spec.json", &["specs"]),
+    ("kill_all_ok.json", &["messages"]),
+    ("pty_written.json", &["messages"]),
+    ("resize.json", &["messages"]),
+    ("spawn.json", &["messages"]),
+    ("spawn_pty.json", &["messages"]),
+    ("started.json", &["messages"]),
+];
+
+#[test]
+fn every_golden_file_reaches_the_entry_point_it_seeds() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    assert_eq!(
+        READ_BY.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        fuzzing::golden_names(),
+        "every golden file has an entry point"
+    );
+    for (name, entry_points) in READ_BY {
+        let text = std::fs::read(dir.join(name)).expect("a golden file");
+        assert_eq!(
+            fuzzing::read_by(&text).into_iter().collect::<Vec<_>>(),
+            entry_points,
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn every_seed_passes_every_entry_point() {
     for seed in fuzzing::seeds() {
