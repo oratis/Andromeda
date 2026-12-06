@@ -55,4 +55,11 @@ cat "$summary"
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
   { echo '### executor root tests (runner)'; sed 's/^/- /' "$summary"; } >>"$GITHUB_STEP_SUMMARY"
 fi
+# The runner promises every mechanism: the adversarial test must have
+# asserted all four groups and every generated probe (#159 re-review).
+expected='adversarial (full): asserted dac, seccomp, landlock, pf; 14 generated probes'
+if ! grep -qF "$expected" "$summary"; then
+  echo "the summary lacks: $expected" >&2
+  status=1
+fi
 exit "$status"

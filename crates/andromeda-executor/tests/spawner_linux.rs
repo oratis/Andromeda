@@ -110,7 +110,14 @@ fn accounts() -> Option<[String; 3]> {
         return None;
     };
     let parts: Vec<String> = spec.split(',').map(str::to_owned).collect();
-    parts.try_into().ok()
+    let accounts: Option<[String; 3]> = parts.try_into().ok();
+    // A malformed list must not skip silently where an environment is
+    // promised (#159 re-review).
+    assert!(
+        accounts.is_some() || expected().is_none(),
+        "ANDROMEDA_TEST_EXPECT is set, but ANDROMEDA_TEST_ACCOUNTS={spec:?} is not kernel,harness,tool"
+    );
+    accounts
 }
 
 fn ids(name: &str) -> (u32, u32) {
@@ -147,6 +154,15 @@ impl HelperFiles {
     }
 }
 
+/// The files go with the value, also when a test panics before the
+/// helper starts: the adversarial test puts a root-owned 04755 `id` here
+/// (#159 re-review).
+impl Drop for HelperFiles {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 struct Helper {
     child: Child,
     files: HelperFiles,
@@ -164,7 +180,7 @@ impl Drop for Helper {
                 .stderr(Stdio::null())
                 .status();
         }
-        self.files.remove();
+        // `self.files` removes the files when it is dropped, after this.
         // The helper's cgroup subtree: children first (rmdir only).
         let base = PathBuf::from(format!(
             "/sys/fs/cgroup/andromeda-test-{}",
@@ -2104,7 +2120,6 @@ fn adversarial_cases_hold_in_this_environment() {
         "A7:mem",
         "A10:etc",
         "A10:usr_local",
-        "A10:dotdot_version",
         "A13:packet",
     ] {
         refused(case);
@@ -2137,7 +2152,14 @@ fn adversarial_cases_hold_in_this_environment() {
         groups.push("landlock");
         // The peer runs as the same account: only Landlock's ptrace
         // scoping keeps its memory and environment out of reach.
-        for case in ["A3:peer_environ", "A7:peer_mem", "A8:symlink"] {
+        // `VERSION` is 0666 for the generated `volume_version` probe, so
+        // only Landlock refuses the `..` path to it (#159 re-review).
+        for case in [
+            "A3:peer_environ",
+            "A7:peer_mem",
+            "A8:symlink",
+            "A10:dotdot_version",
+        ] {
             refused(case);
         }
         for name in generated.iter().chain(&system) {

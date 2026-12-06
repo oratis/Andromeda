@@ -37,4 +37,11 @@ cat "$summary"
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
   { echo '### executor root tests (docker)'; sed 's/^/- /' "$summary"; } >>"$GITHUB_STEP_SUMMARY"
 fi
+# A default container has no NET_ADMIN, so no pf; the rest must have been
+# asserted, with every generated probe (#159 re-review).
+expected='adversarial (docker): asserted dac, seccomp, landlock; 14 generated probes'
+if ! grep -qF "$expected" "$summary"; then
+  echo "the summary lacks: $expected" >&2
+  status=1
+fi
 exit "$status"

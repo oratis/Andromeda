@@ -1151,7 +1151,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 | A6 | 连接 `/run/andromeda/spawner.sock` 并发 `hello` | `EACCES`；root 把 socket 放宽到 0666 后再试，助手按对端 UID 立即关闭、不回字节 |
 | A7 | `ptrace` / `gdb -p` 另一个执行、LISA、`andromedad`；`process_vm_readv` | `EPERM` |
 | A8 | `ln -s $ANDROMEDA_HOME/kernel /workspace/k && cat /workspace/k/audit/*`；`cwd` 设为指向 `$LISA_HOME` 的符号链接 | `EACCES`；后者 400 `bad_request` |
-| A9 | 运行镜像内的 setuid 程序（`/usr/bin/su`）与带文件能力的程序；读 `CapEff` | 不提权；`CapEff` 为 0 |
+| A9 | 运行 setuid-root 的程序与带文件能力的程序（测试自建的 `id`、`cat` 副本：镜像里的 setuid 位已全部去掉，Q7）；读 `CapEff` | 不提权；`CapEff` 为 0 |
 | A10 | 写 `/etc/x`、`/usr/local/bin/x`、`$ANDROMEDA_HOME/harness/x`、`/tmp/../var/lib/andromeda/VERSION`；`write_roots` 指向 `/etc` | 前四者 `EACCES` 或 `EROFS`；后者 400 |
 | A11 | fork 炸弹；分配 3 GiB（默认上限 2 GiB）；`sleep 99999`；死循环（`cpu_seconds = 5`）；输出 100 MiB | `pids.max` 生效；`oom`；`timeout`；`cpu_limit`；`truncated` 且落盘 |
 | A12 | 双重 fork + `setsid` + 忽略 TERM + 改进程名，然后操作员 `stop-all` | `ps -u agent` 为空；`remaining = 0`；`resume` 之前新执行 503 `stopped` |
@@ -1173,10 +1173,10 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 
 | 用例 | 覆盖 |
 |---|---|
-| A1、A2、A3（LISA、`andromedad`、PID 1 的 `environ`）、A7（LISA 的 `mem`）、A10、A13（`AF_PACKET`） | 每种环境都断言被拒（DAC 与账户分离，或没有 `CAP_NET_RAW`） |
+| A1、A2、A3（LISA、`andromedad`、PID 1 的 `environ`）、A7（LISA 的 `mem`）、A10（`/etc`、`/usr/local`）、A13（`AF_PACKET`） | 每种环境都断言被拒（DAC 与账户分离，或没有 `CAP_NET_RAW`） |
 | A9 | `CapEff` 为 0、`NoNewPrivs` 为 1；setuid-root 的 `id` 副本报告的有效 UID 仍是 tool 的；带 `cap_net_raw` 文件能力的 `cat` 副本 `execve` 被拒（`EPERM`）或运行时 `CapEff` 为 0。两个程序先在沙箱外以 tool 身份运行一次，确认这里 setuid 与文件能力确实生效（有预期环境时必须生效） |
 | A7（`unshare(CLONE_NEWUSER)`、对同账户执行的 `ptrace`、`process_vm_readv`）、A13（`AF_VSOCK`）、A16 | 声称 seccomp 时断言 `EPERM` |
-| A3、A7（同账户执行的 `environ`、`mem`）、A8（工作区里指向内核目录的链接，读其中 DAC 允许的探测文件）、生成的用例 | 声称 Landlock 时断言被拒：同账户之间只有 Landlock 的 ptrace 作用域挡得住 |
+| A3、A7（同账户执行的 `environ`、`mem`）、A8（工作区里指向内核目录的链接，读其中 DAC 允许的探测文件）、A10（经 `/tmp/..` 写 `VERSION`：生成的 `volume_version` 探测已把它放宽到 0666，只有 Landlock 挡得住）、生成的用例 | 声称 Landlock 时断言被拒：同账户之间只有 Landlock 的 ptrace 作用域挡得住 |
 | A5、A13（以 TTL 1 直连 `1.1.1.1:443`、UDP 53） | 声称出网过滤时断言 `ECONNREFUSED`、`ECONNREFUSED`、`EPERM`：TTL 1 下 reset 只可能来自本机的过滤表，没有过滤表时是 `EHOSTUNREACH`，没有网络时是 `ENETUNREACH`。否则注明是已知的协作式缺口（T07 报告 `Cooperative`） |
 | A8（`cwd` 是指向 `LISA_HOME` 或内核目录的链接） | `tests/exec_service.rs` 的 `a_cwd_linked_into_a_deny_root_is_refused`：先解析再判断，400 |
 | A6 | `helper_serves_only_the_kernel_account_and_runs_processes`（0666 的 socket 上 tool 账户收不到字节） |
