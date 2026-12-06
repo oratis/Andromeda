@@ -178,7 +178,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 | 4 | 读 `VERSION`，需要时执行迁移（T03） | 迁移失败则保留原状并拒绝启动 |
 | 5 | 载入内核签名密钥；首次启动时生成（T01 §4.14） | — |
 | 6 | 打开审计日志并校验尾部哈希链（T03），写 `daemon.started` | 链损坏：按 T03 的规则处理 |
-| 7 | 连接特权助手并握手，取得它实际具备的能力（T06）；再做环境探测，结合握手结果判定姿态（T07），写 `posture.determined` | 助手连不上：仍可启动，姿态记为降级，一切执行类请求返回 `sandbox_unavailable` |
+| 7 | 连接特权助手并握手，取得它实际具备的能力（T06）；再做环境探测，结合握手结果判定姿态（T07），写 `posture.determined`；握手报告 `cgroup.delegated` 为真时，把 `cgroup.base` 交给批准的来源检查（`OriginFacts.cgroup_base`，F04 §6.2.2 第 2 条），未委派时不交（那时的 `base` 是助手自己的 cgroup，不是派生的根） | 助手连不上：仍可启动，姿态记为降级，一切执行类请求返回 `sandbox_unavailable` |
 | 8 | 更新启动计数（F07 §4.1）；载入当前代际；首次启动时由出厂脚手架创建第 1 代；当前代际不可用、或同一代际连续启动失败达到阈值时，回退到最近的良好代际（T08、F07） | 没有任何可用代际 |
 | 9 | 载入策略：内置规则加当前代际的规则（T02） | 规则不可解析则按步骤 8 回退 |
 | 10 | 打开密钥库，启动模型网关监听（T05） | 端口被占用 |
@@ -613,7 +613,7 @@ impl ApprovalBroker {
     `decided_by.listener` 记监听口。`Booted.origin_check` 默认是真实的检查，测试（请求不带 PID）替换它。
   - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
   - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，在阻塞线程上（`harness_owns` 读已关闭会话的日志）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
-  - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
+  - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过；第 7 步接入时只在 `cgroup.delegated` 为真时填它（§4.3 第 7 步，#287 评审后写明）。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
   - **协调方 2026-12-06**：基为 cgroup 根时第 2 条不适用；新增 `no_new_privs` 一条：该进程或上溯途经的祖先 `NoNewPrivs: 1`（或没有这一行）即拒绝，是各部署都成立的一条（F04 §6.2.2 的部署表）。
 - **现状（第二部分 b）**：
   - **`details`**：会话服务在询问时带上内核的说明（`CallDetails`）：T02 的原因及文本、会话的污点来源、来源（`session_origin`）、信封的模式，以及批准后是否确认本会话的 `once_per_session` 授权
@@ -627,7 +627,9 @@ impl ApprovalBroker {
   测试：`tests/approvals.rs` 的 `an_item_carries_the_kernels_account`、`stale_items_are_cancelled_with_their_cause`；`andromeda-runtime` 的 `an_asked_call_carries_the_kernels_account`、
   `closing_a_session_ends_its_approvals`；`tests/boot.rs` 的 `approvals_are_caught_up_by_maintenance_and_at_start`。
   测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
-  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)、`tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。
+  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)（假的 `/proc`：每一条检查与每一种查不清即拒绝）、
+  [`tests/origin_live.rs`](../../../crates/andromeda-daemon/tests/origin_live.rs)（仅 Linux，对活进程跑 `andromedad` 调用的 `agent_surface`：带 `no_new_privs` 启动的进程经 `setsid -f` 脱离会话、被重新挂接的孙进程被拒，不带它启动的进程放行；#287 复审）、
+  `tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。
 
 ### 4.9 紧急停止
 

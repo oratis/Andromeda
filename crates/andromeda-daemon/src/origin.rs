@@ -217,12 +217,19 @@ fn ancestors(proc: &Path, pid: i32, status: String, agents: &[u32]) -> Option<St
 }
 
 /// Check 4's `no_new_privs` part for one process whose status is `status`: why it is refused
-/// for `no_new_privs`, or `None` when the flag is clear.
+/// for `no_new_privs`, or `None` when the flag is clear. The evidence names
+/// both sources of the flag, so an operator refused from an environment
+/// that sets it is not sent to "a container exec" that has it too (#287
+/// re-review).
 fn no_new_privs(pid: i32, status: &str) -> Option<String> {
     match field(status, "NoNewPrivs:").first() {
         Some(0) => None,
         Some(_) => Some(format!(
-            "process {pid} runs with no_new_privs, as every spawn of the privileged helper does"
+            "process {pid} runs with no_new_privs, as every spawn of the privileged helper \
+             does, and as every process does where the operator's own environment sets \
+             no-new-privileges (docker run --security-opt no-new-privileges, Kubernetes \
+             allowPrivilegeEscalation: false, systemd NoNewPrivileges=): no decision is \
+             taken from either"
         )),
         None => Some(format!("/proc/{pid}/status has no NoNewPrivs")),
     }

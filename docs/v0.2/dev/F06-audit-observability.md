@@ -46,7 +46,7 @@
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
-| `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
+| `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读，且 `NoNewPrivs: 0` | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2）；或 `NoNewPrivs: 1`：操作员自己的环境设了 no-new-privileges（`--security-opt no-new-privileges`、`allowPrivilegeEscalation: false`、`NoNewPrivileges=`），从这里来的批准一律被拒（F04 §6.2.2 第 4 条 (a)，#287 复审后加） |
 | `operator_tty` | 本地 `fstat` 当前终端 | 组不可写 | 组可写（`mesg y`），建议 `mesg n` | — |
 
 退出码沿用 T10：只有 `pass`、`warn` 为 0，有 `fail` 为 8，`--strict` 把 `warn` 也算失败；连不上为 3。`--footprint` 追加 §3.10 的各项。
