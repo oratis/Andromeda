@@ -490,13 +490,11 @@ impl Runner {
                     Some(ServiceEvent::Output { bytes, .. }) => log.write(&bytes),
                     Some(ServiceEvent::Exited(exit)) => {
                         last.exit_code = exit.code;
-                        return match killed {
-                            Some((_, why)) => last.because(Outcome::Killed, why),
-                            None => {
-                                last.outcome = Outcome::Ran;
-                                last
-                            }
-                        };
+                        if let Some((_, why)) = killed {
+                            return last.because(Outcome::Killed, why);
+                        }
+                        last.outcome = Outcome::Ran;
+                        return last;
                     }
                     Some(ServiceEvent::Refused { code, message }) if code == "blocked" => {
                         return last.because(Outcome::Skipped, format!("blocked by an emergency stop: {message}"));
@@ -644,10 +642,10 @@ impl Scheduler {
     fn record(&self, name: &str, last: LastRun) {
         match last.outcome {
             Outcome::Ran => {
-                tracing::info!(schedule = name, code = ?last.exit_code, "scheduled run ended")
+                tracing::info!(schedule = name, code = ?last.exit_code, "scheduled run ended");
             }
             _ => {
-                tracing::warn!(schedule = name, outcome = ?last.outcome, detail = ?last.detail, "scheduled run")
+                tracing::warn!(schedule = name, outcome = ?last.outcome, detail = ?last.detail, "scheduled run");
             }
         }
         let mut state = lock(&self.state);

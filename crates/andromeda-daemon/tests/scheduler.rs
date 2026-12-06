@@ -168,11 +168,14 @@ fn manifest(name: &str, top: &str, tail: &str) -> ScheduleManifest {
     ScheduleManifest::parse(&format!("harness/schedules/{name}.toml"), &text).unwrap()
 }
 
+/// One token issued: its session, budget, ttl and id.
+type Issued = (SessionId, Option<andromeda_core::Budget>, Duration, Uuid);
+
 /// Steps 10–11's run tokens, recorded; `refuse` refuses every one.
 #[derive(Default)]
 struct Runs {
     refuse: Option<String>,
-    issued: Mutex<Vec<(SessionId, Option<andromeda_core::Budget>, Duration, Uuid)>>,
+    issued: Mutex<Vec<Issued>>,
     ended: Mutex<Vec<Uuid>>,
 }
 
@@ -193,22 +196,21 @@ impl RunEnvSource for Runs {
         budget: Option<andromeda_core::Budget>,
         ttl: Duration,
     ) -> BoxFut<'_, Result<RunEnv, String>> {
-        let out = match &self.refuse {
-            Some(e) => Err(e.clone()),
-            None => {
-                let token = Uuid::new_v4();
-                self.issued
-                    .lock()
-                    .unwrap()
-                    .push((session, budget, ttl, token));
-                Ok(RunEnv {
-                    set: vec![("ANTHROPIC_API_KEY".into(), format!("run-{token}"))],
-                    unset: vec![],
-                    token,
-                })
-            }
+        if let Some(e) = &self.refuse {
+            let refused = Err(e.clone());
+            return Box::pin(async move { refused });
+        }
+        let token = Uuid::new_v4();
+        self.issued
+            .lock()
+            .unwrap()
+            .push((session, budget, ttl, token));
+        let env = RunEnv {
+            set: vec![("ANTHROPIC_API_KEY".into(), format!("run-{token}"))],
+            unset: vec![],
+            token,
         };
-        Box::pin(async move { out })
+        Box::pin(async move { Ok(env) })
     }
 
     fn end_run(&self, token: Uuid) -> BoxFut<'_, Result<(), String>> {
@@ -728,7 +730,7 @@ async fn a_due_time_runs_once_and_never_during_a_stop() {
     })
     .await;
     assert_eq!(last(&scheduler).outcome, Outcome::Skipped);
-    assert!(helper.spawned().is_empty());
+    assert!(helper.spawned().is_empty(), "nothing during the stop");
 
     kernel.stopped.store(false, Ordering::SeqCst);
     wait_for("12:03", || {

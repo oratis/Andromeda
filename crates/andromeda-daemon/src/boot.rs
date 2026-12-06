@@ -1709,10 +1709,7 @@ impl Booted {
         {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
-        // No new scheduled run; those running are killed and closed.
-        if let Some(scheduler) = &self.scheduler {
-            scheduler.stop().await;
-        }
+        self.stop_scheduler().await;
         // The gateway stops accepting with the control sockets, at once;
         // its requests in flight run on while the services stop.
         if let Some(gateway) = gateway {
@@ -1764,6 +1761,14 @@ impl Booted {
             },
             |caps| crate::start::requirements(&caps),
         )
+    }
+
+    /// Shutdown: no new scheduled run; those running are killed, their
+    /// tokens revoked and their sessions closed.
+    async fn stop_scheduler(&self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.stop().await;
+        }
     }
 
     /// Startup step 14 (T04-9): the current generation's schedules, each
