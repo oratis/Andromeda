@@ -299,6 +299,13 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 | `andromeda-packages` | `How to install system packages vs. project dependencies.` | 系统包 = `packages.toml` 变更（需确认）；项目依赖 = 在 `/workspace` 用 `bash` 运行 `npm install` 等，受出网白名单约束 |
 | `andromeda-exec` | `How commands run on this machine and what to do when one is blocked.` | `bash` 实际经执行器运行；限额、网络白名单、只读系统目录；长任务用 `andromeda_exec` 与 `andromeda_exec_wait`；单次写入与工具输入不要超过约 100 KiB（F1 的上限）；任务引擎与子代理里的命令可能被拒（§4.8） |
 
+现状（T11-13，[`integrations/lisa/skills/`](../../../integrations/lisa/skills/)、[`plugin.rs`](../../../integrations/lisa/src/plugin.rs) 的 `SYSTEM_SKILLS`、`materialize_skills`）：
+- 六个 `SKILL.md` 按上表写成英文（frontmatter 为 `name` 与上表的 `description`），编进二进制。批准只写“Andromeda console 或宿主应用”，不提登记设备（签名批准推迟到 v0.4，F04 §10 第 5 条）。
+- `materialize_skills(lisa_home, owners)` 写入 `$LISA_HOME/skills/andromeda-<名>/SKILL.md`，属主与权限取路径表（Ring 0：内核所有，目录 0755、文件 0644），
+  并回退漂移：内容不同即覆盖，技能目录里多余的文件与符号链接删除，不在这六个之内的 `andromeda-*` 目录整个删除，均计入 `reverted`；LISA 自己的技能不动。`skills/` 不是真实目录时拒绝（P2 未做）。
+- 测试：写入与权限、第二次无改动、篡改与多余文件与链接与多余目录被回退而 LISA 的技能保留、未准备时拒绝；另一项测试保证技能里点名的 `andromeda_*` 工具都已提供（T09-6 之后的全部工具）。
+- 尚未：启动序列在 P3 里调用它（与 `materialize` 一起，T04-6 的服务请求构建，Track A）；`drift.reverted` 的审计由调用方按报告写。插件里的 `skills/`（L10 落地后才会进索引）没有放。
+
 ### 4.5 `andromeda gate` 协议
 
 #### 4.5.1 输入

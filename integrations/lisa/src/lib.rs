@@ -9,7 +9,8 @@
 //! - [`prepare`]: creates and repairs the structural and Ring 0 parts of
 //!   `LISA_HOME` before LISA starts (preflight P2 and the fixed part of P3).
 //! - [`plugin`]: renders the `andromeda` LISA plugin (hooks, MCP
-//!   registration) and materializes it into `plugins/andromeda/` (P3).
+//!   registration) and materializes it into `plugins/andromeda/` (P3), and
+//!   writes the six system skills into `skills/andromeda-*/` (T11-13).
 //! - [`launch`]: the built-in `lisa` service's command line and
 //!   environment, and preflight P1 and P5 (T11 §4.2.2–§4.2.4).
 
@@ -23,6 +24,6 @@ pub use layout::{
 };
 pub use plugin::{
     HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile, PluginTemplates,
-    materialize, render,
+    SYSTEM_SKILLS, materialize, materialize_skills, render,
 };
 pub use prepare::{Owners, PrepareError, PrepareReport, prepare_lisa_home};

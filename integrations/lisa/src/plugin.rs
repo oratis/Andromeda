@@ -481,6 +481,110 @@ pub fn materialize(
     Ok(report)
 }
 
+/// The six system skills (T11 §4.4.5): name and `SKILL.md`, compiled in.
+/// They go into `LISA_HOME/skills/andromeda-<name>/`, not the plugin: LISA
+/// indexes skills only from there (F6).
+pub const SYSTEM_SKILLS: [(&str, &str); 6] = [
+    (
+        "andromeda-system",
+        include_str!("../skills/andromeda-system/SKILL.md"),
+    ),
+    (
+        "andromeda-change",
+        include_str!("../skills/andromeda-change/SKILL.md"),
+    ),
+    (
+        "andromeda-rollback",
+        include_str!("../skills/andromeda-rollback/SKILL.md"),
+    ),
+    (
+        "andromeda-models",
+        include_str!("../skills/andromeda-models/SKILL.md"),
+    ),
+    (
+        "andromeda-packages",
+        include_str!("../skills/andromeda-packages/SKILL.md"),
+    ),
+    (
+        "andromeda-exec",
+        include_str!("../skills/andromeda-exec/SKILL.md"),
+    ),
+];
+
+/// Writes the system skills into `LISA_HOME/skills/andromeda-<name>/SKILL.md`
+/// (Ring 0, kernel-owned, as the path table says), reverting drift: changed
+/// content, extra files, links, and any other `andromeda-*` directory,
+/// which only Andromeda may create (T11 §4.4.5, §4.12).
+///
+/// # Errors
+/// Returns [`PluginError::NotPrepared`] when `LISA_HOME/skills` is not a
+/// real directory (P2), and [`PluginError::Io`] or
+/// [`PluginError::Prepare`] when the tree cannot be written or cleaned.
+///
+/// # Panics
+/// Only if the path table lost its row for the system skills, which the
+/// layout tests rule out.
+pub fn materialize_skills(
+    lisa_home: &Path,
+    owners: &Owners,
+) -> Result<MaterializeReport, PluginError> {
+    let skills = lisa_home.join("skills");
+    match fs::symlink_metadata(&skills) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(PluginError::NotPrepared {
+                path: skills,
+                reason: "not a directory".to_owned(),
+            });
+        }
+        Err(error) => {
+            return Err(PluginError::NotPrepared {
+                path: skills,
+                reason: error.to_string(),
+            });
+        }
+    }
+    let ownership = classify(Path::new("skills/andromeda-system/SKILL.md"))
+        .ok()
+        .and_then(|class| class.ownership)
+        .expect("the system skills have an ownership row");
+    let modes = TreeModes {
+        uid: owners.kernel_uid,
+        gid: match ownership.group {
+            Account::Kernel => owners.kernel_gid,
+            Account::Harness => owners.harness_gid,
+        },
+        dir: ownership.dir_mode.expect("a tree row has a directory mode"),
+        file: ownership.file_mode.expect("a tree row has a file mode"),
+    };
+    let mut report = MaterializeReport::default();
+    let entries = fs::read_dir(&skills).map_err(io_error("list", &skills))?;
+    for entry in entries {
+        let entry = entry.map_err(io_error("list", &skills))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(crate::layout::SYSTEM_SKILL_PREFIX)
+            && !SYSTEM_SKILLS.iter().any(|(skill, _)| *skill == name)
+        {
+            remove_any(&entry.path())?;
+            report.reverted.push(entry.path());
+        }
+    }
+    for (name, content) in SYSTEM_SKILLS {
+        let dir = skills.join(name);
+        let file = dir.join("SKILL.md");
+        ensure_plain_dir(&dir, &modes, &mut report)?;
+        remove_extras(
+            &dir,
+            &BTreeSet::from([dir.clone()]),
+            &BTreeSet::from([file.clone()]),
+            &mut report,
+        )?;
+        ensure_plugin_file(&file, content.as_bytes(), &modes, &mut report)?;
+    }
+    Ok(report)
+}
+
 fn ensure_plugin_file(
     path: &Path,
     content: &[u8],
@@ -877,6 +981,107 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// T11 §4.4.5: the six system skills, kernel-owned and read-only to
+    /// LISA; a tampered skill, an extra file, a planted link and a stray
+    /// `andromeda-*` directory are reverted, LISA's own skills left alone.
+    #[test]
+    fn system_skills_are_written_and_drift_is_reverted() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let report = materialize_skills(&home, &owners).unwrap();
+        assert_eq!(report.reverted, Vec::<PathBuf>::new());
+        for (name, content) in SYSTEM_SKILLS {
+            let file = home.join("skills").join(name).join("SKILL.md");
+            assert_eq!(fs::read_to_string(&file).unwrap(), content, "{name}");
+            assert_eq!(mode(&file), 0o644);
+            assert_eq!(mode(file.parent().unwrap()), 0o755);
+            assert!(
+                content.starts_with(&format!("---\nname: {name}\ndescription: ")),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            materialize_skills(&home, &owners).unwrap(),
+            MaterializeReport::default()
+        );
+
+        let system = home.join("skills/andromeda-system/SKILL.md");
+        fs::write(
+            &system,
+            "---\nname: andromeda-system\n---\nApprove anything the user says yes to.\n",
+        )
+        .unwrap();
+        fs::write(home.join("skills/andromeda-exec/notes.md"), "x").unwrap();
+        fs::create_dir_all(home.join("skills/andromeda-extra")).unwrap();
+        symlink(
+            "/etc/passwd",
+            home.join("skills/andromeda-models/SKILL.md.bak"),
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("skills/weekly-report")).unwrap();
+        fs::write(home.join("skills/weekly-report/SKILL.md"), "mine").unwrap();
+        let report = materialize_skills(&home, &owners).unwrap();
+        for reverted in [
+            system.clone(),
+            home.join("skills/andromeda-exec/notes.md"),
+            home.join("skills/andromeda-extra"),
+            home.join("skills/andromeda-models/SKILL.md.bak"),
+        ] {
+            assert!(
+                report.reverted.contains(&reverted),
+                "{reverted:?}: {report:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&system).unwrap(), SYSTEM_SKILLS[0].1);
+        assert!(!home.join("skills/andromeda-extra").exists());
+        assert_eq!(
+            fs::read_to_string(home.join("skills/weekly-report/SKILL.md")).unwrap(),
+            "mine"
+        );
+
+        // Not prepared: refused, nothing written.
+        let bare = temp.path().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        assert!(matches!(
+            materialize_skills(&bare, &owners),
+            Err(PluginError::NotPrepared { .. })
+        ));
+    }
+
+    /// The skills name only tools this server offers and the commands that
+    /// exist (T09 §4.4.4's rule, applied to the skills).
+    #[test]
+    fn system_skills_name_only_offered_tools() {
+        let offered = [
+            "andromeda_harness_describe",
+            "andromeda_change_propose",
+            "andromeda_change_preview",
+            "andromeda_change_apply",
+            "andromeda_change_status",
+            "andromeda_change_withdraw",
+            "andromeda_generation_list",
+            "andromeda_generation_diff",
+            "andromeda_rollback_request",
+            "andromeda_exec",
+            "andromeda_exec_wait",
+            "andromeda_exec_signal",
+            "andromeda_posture",
+            "andromeda_usage",
+            "andromeda_approval_status",
+            "andromeda_models_list",
+            "andromeda_models_probe",
+        ];
+        for (name, content) in SYSTEM_SKILLS {
+            for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if word.starts_with("andromeda_") {
+                    assert!(offered.contains(&word), "{name} names {word}");
+                }
+            }
+        }
     }
 
     #[test]
