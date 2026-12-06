@@ -46,6 +46,10 @@ pub struct BrokerConfig {
     /// `[approvals] call_ttl_seconds` (F04 §3.5): how long a call's item
     /// waits. `gate pre` waits this long plus 30 s.
     pub call_ttl: TimeDelta,
+    /// The emergency-stop flag, read again under the broker's write lock
+    /// so an approval that waited for it does not land after a stop began
+    /// (#287 review; T04 §4.9).
+    pub stopped: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// `[approvals] call_ttl_seconds` bounds (F04 §3.5).
@@ -62,7 +66,15 @@ impl BrokerConfig {
             retain: TimeDelta::days(7),
             retain_count: 1000,
             call_ttl: TimeDelta::seconds(600),
+            stopped: None,
         }
+    }
+
+    /// Reading the emergency stop's `flag` itself.
+    #[must_use]
+    pub fn with_stop_flag(mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stopped = Some(flag);
+        self
     }
 
     /// With `[approvals] call_ttl_seconds`.
@@ -248,6 +260,55 @@ impl Approval {
 
     fn short(&self) -> String {
         self.id.to_string().chars().take(8).collect()
+    }
+
+    /// What the audit record says was asked, rendered by the kernel from
+    /// the subject (F04 §7: `0b6f2c1e execute: git push origin main`), never
+    /// the harness's summary.
+    fn rendered(&self) -> String {
+        let actions = self
+            .subject
+            .as_ref()
+            .and_then(|s| s.get("actions"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let Some(first) = actions.first() else {
+            return format!("{} {}", self.short(), self.kind);
+        };
+        let kind = first["kind"].as_str().unwrap_or("action");
+        let what = match kind {
+            "execute" => {
+                let program = first["program"].as_str().unwrap_or("");
+                let name = program.rsplit('/').next().unwrap_or(program);
+                std::iter::once(name)
+                    .chain(
+                        first["args"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+            "network_request" => format!(
+                "{}:{}",
+                first["host"].as_str().unwrap_or("?"),
+                first["port"].as_u64().unwrap_or(0)
+            ),
+            other => other.to_owned(),
+        };
+        // One line of printable text, bounded.
+        let mut what: String = what
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(120)
+            .collect();
+        if actions.len() > 1 {
+            what = format!("{what} (+{} more)", actions.len() - 1);
+        }
+        format!("{} {kind}: {what}", self.short())
     }
 }
 
@@ -555,6 +616,17 @@ impl ApprovalBroker {
             .ok_or("the approval's expiry is out of range")?;
         let subject = serde_json::to_value(&req.subject).map_err(|e| e.to_string())?;
         let reason_codes = req.subject.reason_codes.clone();
+        // F04 §5.1, all typed: `ask_stats` is added when the item is placed.
+        let d = &req.details;
+        let details = json!({
+            "reasons": d.reasons.iter()
+                .map(|r| json!({"code": r.code, "message": r.message}))
+                .collect::<Vec<_>>(),
+            "taint_sources": d.taint_sources,
+            "session_origin": d.session_origin,
+            "envelope_mode": d.envelope_mode,
+            "confirms_session_grants": d.confirms_session_grants,
+        });
         Ok(Approval {
             id: ApprovalId::new(),
             rev: 0,
@@ -587,7 +659,7 @@ impl ApprovalBroker {
             cancel_cause: None,
             audit: AuditSeqs::default(),
             subject: Some(subject),
-            details: Value::Null,
+            details,
             challenge: None,
         })
     }
@@ -666,23 +738,33 @@ impl ApprovalBroker {
             });
         }
         if let Some(e) = earlier {
-            self.cancel_inner(e, "replaced", Some(item.id), now).await?;
+            self.cancel_inner(e, "replaced", Some(item.id), Principal::Kernel, now)
+                .await?;
         }
-        item.details = json!({
-            "reason_codes": item.reason_codes,
-            "confirms_session_grants": false,
-            "ask_stats": {"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour},
-        });
+        item.details["ask_stats"] =
+            json!({"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour});
+        // Each kind once, in the order the sources came.
+        let mut taint_kinds: Vec<Value> = Vec::new();
+        for kind in item.details["taint_sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("kind"))
+        {
+            if !taint_kinds.contains(kind) {
+                taint_kinds.push(kind.clone());
+            }
+        }
         let entry = AuditEntry {
             kind: "approval.requested",
             principal: Principal::Harness,
             session: item.session,
             call: item.call,
-            summary: format!("{} approval requested", item.short()),
+            summary: item.rendered(),
             data: json!({"approval": item.id, "kind": item.kind, "digest_kind": item.digest_kind,
                          "digest": item.digest, "risk": item.risk, "reason_codes": item.reason_codes,
-                         "tainted": item.tainted, "scopes": item.scopes, "generation": item.generation,
-                         "expires_at": item.expires_at}),
+                         "tainted": item.tainted, "taint_kinds": taint_kinds, "scopes": item.scopes,
+                         "generation": item.generation, "expires_at": item.expires_at}),
         };
         let done = self.commit(item, entry, Seq::Requested).await?;
         Ok(Requested::Asked(done.id))
@@ -706,7 +788,14 @@ impl ApprovalBroker {
             _ => return Err(ApprovalError::Forbidden),
         };
         let _w = self.inner.writes.lock().await;
-        if d.stopped && d.decision == Decision::Approve {
+        let stopped = d.stopped
+            || self
+                .inner
+                .cfg
+                .stopped
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+        if stopped && d.decision == Decision::Approve {
             return Err(ApprovalError::Stopped);
         }
         let old = self.get(id).ok_or(ApprovalError::NotFound(id))?;
@@ -789,6 +878,7 @@ impl ApprovalBroker {
         old: Approval,
         cause: &str,
         replaced_by: Option<ApprovalId>,
+        by: Principal,
         now: DateTime<Utc>,
     ) -> Result<Approval, String> {
         let mut new = old;
@@ -797,7 +887,7 @@ impl ApprovalBroker {
         new.decided_at = Some(now);
         let entry = AuditEntry {
             kind: "approval.cancelled",
-            principal: Principal::Kernel,
+            principal: by,
             session: new.session,
             call: new.call,
             summary: format!("{} cancelled ({cause})", new.short()),
@@ -808,7 +898,8 @@ impl ApprovalBroker {
 
     /// `POST /v2/approvals/{id}/cancel` (T04 §4.8): an item not yet decided,
     /// by the operator, the host, or the harness for its own session (the
-    /// caller checks ownership).
+    /// caller checks ownership). `by` is the audit record's principal (#287
+    /// review). An item past its time is expired, not cancelled.
     ///
     /// # Errors
     /// Not found, not pending, or not stored.
@@ -816,6 +907,7 @@ impl ApprovalBroker {
         &self,
         id: ApprovalId,
         cause: &str,
+        by: Principal,
         now: DateTime<Utc>,
     ) -> Result<Approval, ApprovalError> {
         let _w = self.inner.writes.lock().await;
@@ -823,7 +915,10 @@ impl ApprovalBroker {
         if old.state != State::Pending {
             return Err(ApprovalError::NotPending(old.state.as_str()));
         }
-        self.cancel_inner(old, cause, None, now)
+        if now >= old.expires_at {
+            return Err(ApprovalError::NotPending(State::Expired.as_str()));
+        }
+        self.cancel_inner(old, cause, None, by, now)
             .await
             .map_err(ApprovalError::Unavailable)
     }
@@ -847,7 +942,60 @@ impl ApprovalBroker {
             .collect();
         let mut out = Vec::new();
         for a in live {
-            out.push(self.cancel_inner(a, "session_closed", None, now).await?.id);
+            out.push(
+                self.cancel_inner(a, "session_closed", None, Principal::Kernel, now)
+                    .await?
+                    .id,
+            );
+        }
+        Ok(out)
+    }
+
+    /// At start (T04-10 part 2b): the live items of sessions that closed
+    /// while the kernel was down are cancelled as `session_closed`, and
+    /// call items asked under another generation or posture than the one
+    /// now in force as `generation_changed` or `posture_changed`: their
+    /// digests can never match again (F04 §5.1). Also the reload's, once a
+    /// generation or the posture changes while running (T04-11).
+    ///
+    /// # Errors
+    /// One could not be stored or audited.
+    pub async fn cancel_stale(
+        &self,
+        is_open: impl Fn(SessionId) -> bool,
+        generation: GenerationId,
+        posture_digest: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalId>, String> {
+        let _w = self.inner.writes.lock().await;
+        let live: Vec<(Approval, &'static str)> = self
+            .book()
+            .items
+            .values()
+            .filter(|a| a.live())
+            .filter_map(|a| {
+                let subject = a.subject.as_ref();
+                let cause = if a.session.is_some_and(|s| !is_open(s)) {
+                    "session_closed"
+                } else if a.kind == "call" && a.generation != Some(generation) {
+                    "generation_changed"
+                } else if a.kind == "call"
+                    && subject.and_then(|s| s["posture_digest"].as_str()) != Some(posture_digest)
+                {
+                    "posture_changed"
+                } else {
+                    return None;
+                };
+                Some((a.clone(), cause))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (a, cause) in live {
+            out.push(
+                self.cancel_inner(a, cause, None, Principal::Kernel, now)
+                    .await?
+                    .id,
+            );
         }
         Ok(out)
     }
@@ -957,6 +1105,14 @@ impl ApprovalPort for ApprovalBroker {
     /// its own: `call.authorized` names the approval. Under `writes`, like
     /// every change: each revision is used once, and a cancellation and a
     /// consumption never overwrite each other.
+    fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            ApprovalBroker::cancel_session(self, session, Utc::now())
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let _w = self.inner.writes.lock().await;

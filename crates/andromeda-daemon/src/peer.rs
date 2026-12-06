@@ -15,6 +15,9 @@ pub struct PeerCred {
     pub uid: u32,
     pub gid: u32,
     pub pid: Option<i32>,
+    /// The process's start time at accept ([`crate::origin::start_time`]):
+    /// a later check of the PID is of the same process only if it matches.
+    pub pid_start: Option<u64>,
 }
 
 impl From<tokio::net::unix::UCred> for PeerCred {
@@ -23,6 +26,7 @@ impl From<tokio::net::unix::UCred> for PeerCred {
             uid: cred.uid(),
             gid: cred.gid(),
             pid: cred.pid(),
+            pid_start: crate::origin::start_time(cred.pid()),
         }
     }
 }

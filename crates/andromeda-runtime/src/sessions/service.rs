@@ -30,11 +30,12 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
+    ApprovalRequest, CallDetails, ContextSnapshot, IssueError, IssueRequest, ParentUsage,
+    PortFuture, Ports, Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
-    RecordDurability, SessionLine, SessionRec, TaintedRec,
+    RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec,
 };
 use super::state::{ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
 use super::store::{
@@ -460,6 +461,26 @@ fn check_outcome(r: &OutcomeReport) -> Result<(), SessionError> {
 struct Live {
     state: SessionState,
     epoch: u64,
+}
+
+/// A subagent's parent as a re-issue of the subagent needs it.
+struct ParentNow {
+    envelope: Envelope,
+    usage: Usage,
+    grant_usage: BTreeMap<CapabilityId, Usage>,
+    depth: u32,
+}
+
+/// Why an envelope was not re-issued (T03 §4.9.3 step 4): the issuer's
+/// refusal, and the session it refused, which the caller closes
+/// `resign_failed` with its descendants once it holds no session lock.
+#[derive(Debug)]
+struct Unissued {
+    /// The session itself, or the ancestor whose own re-issue was refused
+    /// (a subagent's parent goes first); `None` when an ancestor is not
+    /// open or not valid now: its own close cascades, nothing is closed.
+    close: Option<SessionId>,
+    refused: IssueError,
 }
 
 type Slot = Arc<Mutex<Option<Live>>>;
@@ -1067,10 +1088,13 @@ impl SessionService {
         Ok(audit_seq)
     }
 
-    /// Copy a session's last activity to the index the idle close reads.
+    /// Copy a session's last activity and its envelope's end to the index
+    /// the idle close and `maintain`'s expiry read: a re-issue (T03 §4.9.3)
+    /// may end the envelope earlier, never later.
     fn touch(&self, state: &SessionState) {
         if let Some(e) = self.open().sessions.get_mut(&state.id) {
             e.index.active_at = state.active_at;
+            e.index.expires_at = state.envelope.expires_at;
         }
     }
 
@@ -1395,6 +1419,7 @@ impl SessionService {
                 created_at: now,
                 not_after: None,
                 carry_grants: &[],
+                replaces: None,
                 now,
             })
             .map_err(|e| match e {
@@ -1647,6 +1672,12 @@ impl SessionService {
         }))
     }
 
+    /// Whether `id` is open (loaded or not).
+    #[must_use]
+    pub fn is_open(&self, id: SessionId) -> bool {
+        self.open().sessions.contains_key(&id)
+    }
+
     /// T02's verdict on a harness change for the session that proposes it
     /// (T08-7, T08 §4.7): the session's envelope, mode, grants and taint,
     /// with the change's facts from T08 (never the request's own). Nothing
@@ -1815,6 +1846,18 @@ impl SessionService {
         if by == Principal::Harness && index.created_by != Principal::Harness {
             return Err(SessionError::Forbidden);
         }
+        self.close_cascading(id, by, reason, message, now).await
+    }
+
+    /// Close `id` and, first, every open descendant (`parent_closed`).
+    async fn close_cascading(
+        &self,
+        id: SessionId,
+        by: Principal,
+        reason: CloseReason,
+        message: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<CloseAck, SessionError> {
         self.open().closing.insert(id);
         let _closing = Closing { service: self, id };
         let mut cascade = Vec::new();
@@ -2045,6 +2088,10 @@ impl SessionService {
         *guard = None;
         drop(guard);
         self.open().remove(id);
+        // Its approvals end with it (F04 §5.2); the close stands either way.
+        if let Err(e) = i.ports.approvals.session_closed(id).await {
+            tracing::warn!(session = %id, error = %e, "the closed session's approvals were not cancelled");
+        }
         Ok(Some(CloseAck {
             session: id,
             closed_at: closed.at,
@@ -2474,6 +2521,222 @@ impl SessionService {
         result
     }
 
+    /// Why `env` must be re-issued under `snap` (T03 §4.9.3): its
+    /// generation or posture is not the current one. An envelope not valid
+    /// now is not re-issued (a re-issue cannot extend it; T02 refuses it
+    /// as `envelope_expired`).
+    fn stale(env: &Envelope, snap: &ContextSnapshot, now: DateTime<Utc>) -> Option<ResignReason> {
+        if !(env.issued_at <= now && now < env.expires_at) {
+            return None;
+        }
+        if env.generation != snap.generation {
+            Some(ResignReason::Generation)
+        } else if env.posture_digest != snap.posture_digest {
+            Some(ResignReason::Posture)
+        } else {
+            None
+        }
+    }
+
+    /// Re-issue `state`'s envelope under `snap` (T03 §4.9.3), adding `add`:
+    /// no later expiry and no looser mode than the old one; its `Approval`
+    /// and `Operator` grants still valid are kept as signed; a grant for a
+    /// resource the old envelope held (or a narrower one, T02 `continued`)
+    /// keeps that grant's ID, so its usage, confirmation, ledger lines and
+    /// a subagent's allocations stay with it (`usage_carry` stays empty); a
+    /// subagent keeps what it was lent, its parent re-issued first. Written
+    /// synced with `session.resigned`.
+    ///
+    /// The inner error is the issuer's refusal, for this session or an
+    /// ancestor; the caller closes the session it names (`resign_failed`)
+    /// once it holds no session lock ([`Self::close_unissued`]).
+    ///
+    /// # Errors
+    /// Signing and storage failures.
+    async fn resign(
+        &self,
+        state: &mut SessionState,
+        snap: &ContextSnapshot,
+        reason: ResignReason,
+        add: &[andromeda_core::Grant],
+        now: DateTime<Utc>,
+    ) -> Result<Result<(), Unissued>, SessionError> {
+        let old = state.envelope.clone();
+        let mut carry: Vec<andromeda_core::Grant> = old
+            .grants
+            .iter()
+            .filter(|g| {
+                !matches!(g.source, GrantSource::Generation { .. })
+                    && g.expires_at.is_none_or(|end| now < end)
+            })
+            .cloned()
+            .collect();
+        carry.extend(add.iter().cloned());
+        let parent = match state.parent {
+            Some(p) => match self.current_parent(p, snap, now).await? {
+                Ok(facts) => Some(facts),
+                Err(unissued) => return Ok(Err(unissued)),
+            },
+            None => None,
+        };
+        let issued = self.inner.ports.issuer.issue(&IssueRequest {
+            ctx: snap,
+            session: state.id,
+            origin: &state.origin,
+            requested_mode: Some(old.mode),
+            parent: parent.as_ref().map(|p| ParentUsage {
+                envelope: &p.envelope,
+                usage: &p.usage,
+                grant_usage: &p.grant_usage,
+                depth: p.depth,
+            }),
+            created_at: state.created_at,
+            not_after: Some(old.expires_at),
+            carry_grants: &carry,
+            replaces: Some(&old),
+            now,
+        });
+        let issued = match issued {
+            Ok(issued) => issued,
+            Err(IssueError::Other(e)) => return Err(SessionError::Issue(e)),
+            // The parent is current (re-issued above) but not one to
+            // delegate from now (its envelope ended): its own close cascades.
+            Err(IssueError::InvalidParent) => {
+                return Ok(Err(Unissued {
+                    close: None,
+                    refused: IssueError::InvalidParent,
+                }));
+            }
+            Err(refused) => {
+                return Ok(Err(Unissued {
+                    close: Some(state.id),
+                    refused,
+                }));
+            }
+        };
+        let mut event =
+            AuditEvent::new("session.resigned", Principal::Kernel, "envelope re-issued");
+        event.session = Some(state.id);
+        event.data = serde_json::json!({
+            "reason": reason,
+            "old_envelope": old.id,
+            "new_envelope": issued.envelope.id,
+            "grants": issued.envelope.grants.len(),
+            "generation": snap.generation,
+            "posture_digest": snap.posture_digest,
+        });
+        let rec = SessionRec::Resigned(Box::new(ResignedRec {
+            reason,
+            envelope: issued.envelope,
+            usage_carry: vec![],
+            audit_seq: 0,
+        }));
+        self.append(state, event, rec, Durability::Sync, now)
+            .await?;
+        Ok(Ok(()))
+    }
+
+    /// The parent of a subagent being re-issued, current itself (re-issued
+    /// first if it is not), as the issuer needs it. When it is not open the
+    /// refusal closes nothing; when its own re-issue (or an ancestor's) is
+    /// refused, the refusal names that session, for the caller to close
+    /// after releasing every lock: the close cascades to this subagent.
+    /// Takes the parent's lock while the child's is held: locks are only
+    /// ever taken upwards like this.
+    fn current_parent<'a>(
+        &'a self,
+        id: SessionId,
+        snap: &'a ContextSnapshot,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Result<ParentNow, Unissued>, SessionError>> {
+        Box::pin(async move {
+            let gone = || {
+                Ok(Err(Unissued {
+                    close: None,
+                    refused: IssueError::InvalidParent,
+                }))
+            };
+            let Some((slot, _)) = self.slot(id) else {
+                return gone();
+            };
+            let mut guard = slot.lock().await;
+            match self.ready(id, &mut guard).await {
+                Ok(()) => {}
+                Err(SessionError::NotFound(_)) => return gone(),
+                Err(e) => return Err(e),
+            }
+            let Some(live) = guard.as_mut() else {
+                return gone();
+            };
+            let state = &mut live.state;
+            if state.closed.is_some() {
+                return gone();
+            }
+            if let Some(reason) = Self::stale(&state.envelope, snap, now)
+                && let Err(unissued) = self.resign(state, snap, reason, &[], now).await?
+            {
+                return Ok(Err(unissued));
+            }
+            Ok(Ok(ParentNow {
+                envelope: state.envelope.clone(),
+                usage: self.usage_of(state),
+                grant_usage: self.grant_usage_of(state),
+                depth: self.depth(id),
+            }))
+        })
+    }
+
+    /// A call refused because its session's envelope could not be
+    /// re-issued: `envelope_stale` (audit only), and the session the
+    /// refusal names closed `resign_failed` (T03 §4.9.3 step 4).
+    async fn resign_refused(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        unissued: Unissued,
+        now: DateTime<Utc>,
+    ) -> Result<Decision, SessionError> {
+        self.close_unissued(unissued, now).await?;
+        self.deny_audited(
+            id,
+            req,
+            ReasonCode::EnvelopeStale,
+            "the envelope predates the current generation or posture and cannot be re-issued",
+            now,
+        )
+        .await
+    }
+
+    /// Close the session whose envelope the issuer refused to re-issue
+    /// (`resign_failed`, with its descendants): the session itself, or the
+    /// ancestor that was refused first, whose close cascades to it. Nothing
+    /// when an ancestor was not open (its own close cascades). Called with
+    /// no session lock held.
+    async fn close_unissued(
+        &self,
+        unissued: Unissued,
+        now: DateTime<Utc>,
+    ) -> Result<(), SessionError> {
+        let Some(id) = unissued.close else {
+            return Ok(());
+        };
+        let refused = unissued.refused;
+        tracing::warn!(session = %id, error = %refused, "envelope not re-issued: closing the session");
+        match self
+            .close_cascading(
+                id,
+                Principal::Kernel,
+                CloseReason::ResignFailed,
+                Some(refused.to_string()),
+                now,
+            )
+            .await
+        {
+            Ok(_) | Err(SessionError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn eval_ctx<'a>(
         snap: &'a ContextSnapshot,
         state: &'a SessionState,
@@ -2539,6 +2802,7 @@ impl SessionService {
                 .any(|a| matches!(a, Action::HarnessChange { .. }))
     }
 
+    #[allow(clippy::too_many_lines)] // T03 §4.9.2's steps, in order
     async fn authorize_inner(
         &self,
         by: Principal,
@@ -2591,6 +2855,17 @@ impl SessionService {
         let i = &self.inner;
         let facts = prior_approval.and_then(|a| i.ports.approvals.view(a));
         let snap = i.ports.ctx.snapshot();
+        // ② An envelope from another generation or posture is re-issued
+        // first (T03 §4.9.3).
+        if let Some(reason) = Self::stale(&state.envelope, &snap, now) {
+            match self.resign(state, &snap, reason, &[], now).await? {
+                Ok(()) => {}
+                Err(unissued) => {
+                    drop(guard);
+                    return self.resign_refused(id, &req, unissued, now).await;
+                }
+            }
+        }
         let session_usage = self.usage_of(state);
         let grant_usage = self.grant_usage_of(state);
         let ectx = Self::eval_ctx(
@@ -2607,10 +2882,18 @@ impl SessionService {
                 .reasons
                 .iter()
                 .any(|r| r.code == ReasonCode::Approved.as_str());
+        let details = Self::call_details(&snap.rules, state, &req, &ectx, &verdict);
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
         let (verdict, approval) = self
-            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .ask(
+                id,
+                &req,
+                verdict,
+                facts.as_ref(),
+                state.taint.is_tainted(),
+                details,
+            )
             .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
@@ -2657,9 +2940,13 @@ impl SessionService {
         verdict: Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
+        details: Option<CallDetails>,
     ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
         Ok(
-            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+            match self
+                .approval_for(id, req, &verdict, facts, tainted, details)
+                .await?
+            {
                 Some(Requested::Asked(a)) => (verdict, Some(a)),
                 Some(Requested::Refused { code, message }) => {
                     let mut denied = verdict;
@@ -2683,8 +2970,11 @@ impl SessionService {
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
+        details: Option<CallDetails>,
     ) -> Result<Option<Requested>, SessionError> {
-        let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
+        let (Effect::Ask, Some((subject, want)), Some(details)) =
+            (verdict.effect, &verdict.approval, details)
+        else {
             return Ok(None);
         };
         if let Some(f) = facts
@@ -2705,10 +2995,44 @@ impl SessionService {
                 risk: verdict.risk,
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
+                details,
             })
             .await
             .map(Some)
             .map_err(SessionError::Approval)
+    }
+
+    /// The kernel's account a person reads for an `Ask` (F04 §5.1
+    /// `details`). Whether approving confirms `once_per_session` grants is
+    /// what T02 would add to the session's confirmed set once this exact
+    /// approval is used.
+    fn call_details(
+        rules: &andromeda_policy::RuleSet,
+        state: &SessionState,
+        req: &CallRequest,
+        ectx: &EvalContext<'_>,
+        verdict: &Verdict,
+    ) -> Option<CallDetails> {
+        let (Effect::Ask, Some((_, digest))) = (verdict.effect, &verdict.approval) else {
+            return None;
+        };
+        let approved = ApprovalFacts {
+            id: andromeda_core::ApprovalId::new(),
+            digest: digest.clone(),
+            status: ApprovalStatus::Approved,
+        };
+        let mut then = *ectx;
+        then.approval = Some(&approved);
+        let confirms_session_grants = !evaluate(rules, &state.envelope, req, &then)
+            .newly_confirmed
+            .is_empty();
+        Some(CallDetails {
+            reasons: verdict.reasons.clone(),
+            taint_sources: state.taint.sources().to_vec(),
+            session_origin: state.envelope.origin.clone(),
+            envelope_mode: state.envelope.mode,
+            confirms_session_grants,
+        })
     }
 
     fn call_event(
@@ -2832,7 +3156,27 @@ impl SessionService {
         req: &CallRequest,
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
-        let reasons = vec![ReasonCode::EnvelopeExpired.reason("the session is closed")];
+        self.deny_audited(
+            id,
+            req,
+            ReasonCode::EnvelopeExpired,
+            "the session is closed",
+            now,
+        )
+        .await
+    }
+
+    /// A `Deny` for `code` written to the audit log only: the session's
+    /// own log does not take it (closed, or not re-issued).
+    async fn deny_audited(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        code: ReasonCode,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Decision, SessionError> {
+        let reasons = vec![code.reason(text)];
         let mut event = AuditEvent::new(
             "call.authorized",
             Principal::Harness,
@@ -2842,7 +3186,7 @@ impl SessionService {
         event.call = Some(req.call);
         event.data = serde_json::json!({
             "tool": req.tool, "effect": "deny", "risk": null,
-            "reasons": ["envelope_expired"], "approval": null,
+            "reasons": [code.as_str()], "approval": null,
         });
         let audit_seq = self
             .inner
@@ -3074,16 +3418,28 @@ impl SessionService {
         let (slot, _) = self.slot(id).ok_or(SessionError::NotFound(id))?;
         let mut guard = slot.lock().await;
         self.ready(id, &mut guard).await?;
-        let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        let state = &mut guard.as_mut().ok_or(SessionError::NotFound(id))?.state;
         if state.closed.is_some() {
             return Err(SessionError::NotFound(id));
         }
         let i = &self.inner;
         let snap = i.ports.ctx.snapshot();
+        // As `authorize` does (T03 §4.9.3): a model call after a generation
+        // or posture change is not refused only for its envelope's age.
+        let mut unissued = None;
+        if let Some(reason) = Self::stale(&state.envelope, &snap, now) {
+            unissued = self.resign(state, &snap, reason, &[], now).await?.err();
+        }
         let session_usage = self.usage_of(state);
         let grant_usage = self.grant_usage_of(state);
         let ectx = Self::eval_ctx(&snap, state, &session_usage, &grant_usage, None, now);
         let verdict = evaluate_model_call(&snap.rules, &state.envelope, provider, model, &ectx);
+        if let Some(unissued) = unissued {
+            // Still the old envelope: `envelope_stale`.
+            drop(guard);
+            self.close_unissued(unissued, now).await?;
+            return Ok(ModelCallGrant::Denied(Box::new(verdict)));
+        }
         if verdict.effect != Effect::Allow {
             return Ok(ModelCallGrant::Denied(Box::new(verdict)));
         }
