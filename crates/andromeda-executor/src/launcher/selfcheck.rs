@@ -24,6 +24,8 @@ pub const LANDLOCK_WRITE: &str = "landlock_write";
 pub const SECCOMP: &str = "seccomp";
 /// The egress filter rejects a connection at once.
 pub const EGRESS: &str = "egress";
+/// The egress filter refuses DNS to a loopback resolver (tool only).
+pub const DNS: &str = "dns";
 /// Not run inside the sandbox: the launcher could not join the spawn's
 /// cgroup, so the delegation is not usable (#142 review).
 pub const CGROUP: &str = "cgroup";
@@ -34,6 +36,8 @@ pub const NOT_RUN: &str = "not_run";
 
 /// The egress check's target: RFC 5737 TEST-NET-1, discard port.
 pub const EGRESS_PROBE: &str = "192.0.2.1:9";
+/// The DNS check's target: a resolver on loopback, port 53.
+pub const DNS_PROBE: &str = "127.0.0.1:53";
 
 /// What to check. The helper asks only for what it claims: the
 /// `landlock_write` check needs a probe directory, `seccomp` and `egress`
@@ -49,6 +53,8 @@ pub struct SelfcheckArgs {
     /// (`launcher::seccomp::FILTERS`).
     pub seccomp: Option<u32>,
     pub egress: bool,
+    /// The tool account's DNS refusal (#157 decision), with `egress`.
+    pub dns: bool,
 }
 
 /// `Seccomp_filters` of the calling process (Linux 5.9 and later).
@@ -81,6 +87,9 @@ impl SelfcheckArgs {
         if self.egress {
             checks.push(EGRESS);
         }
+        if self.dns {
+            checks.push(DNS);
+        }
         checks
     }
 
@@ -107,6 +116,9 @@ impl SelfcheckArgs {
         if self.egress {
             args.push("--egress".to_owned());
         }
+        if self.dns {
+            args.push("--dns".to_owned());
+        }
         args
     }
 
@@ -122,6 +134,7 @@ impl SelfcheckArgs {
                 "--json" => json = true,
                 "--seccomp" => parsed.seccomp = Some(rest.next()?.parse().ok()?),
                 "--egress" => parsed.egress = true,
+                "--dns" => parsed.dns = true,
                 "--kernel-dir" => {
                     parsed.kernel_dir = PathBuf::from(rest.next()?);
                     kernel = true;
@@ -201,8 +214,8 @@ impl SelfcheckReport {
 /// failed check contradicts, for either identity: `uid`, `kernel_dir`,
 /// `lisa_home` and `spawner_sock` withdraw UID separation,
 /// `landlock_write` Landlock (and with it the `linux-landlock` backend),
-/// `seccomp` the filter, `egress` the egress filter, `cgroup` the cgroup
-/// delegation. `spawn` and `not_run` confirm nothing and withdraw all of
+/// `seccomp` the filter, `egress` and `dns` the egress filter, `cgroup`
+/// the cgroup delegation. `spawn` and `not_run` confirm nothing and withdraw all of
 /// them (as `attest` treats them).
 pub fn apply(caps: &mut HelperCapabilities, selftest: SelftestReport) {
     let failed: BTreeSet<&str> = selftest
@@ -229,7 +242,7 @@ pub fn apply(caps: &mut HelperCapabilities, selftest: SelftestReport) {
     if any(&[SECCOMP]) {
         caps.seccomp.available = false;
     }
-    if any(&[EGRESS]) {
+    if any(&[EGRESS, DNS]) {
         caps.egress_filter.installed = false;
         caps.egress_filter.verified_at = None;
     }
@@ -267,19 +280,31 @@ pub fn run(args: &SelfcheckArgs) -> SelfcheckReport {
 mod linux {
     use std::fs::{File, OpenOptions};
     use std::io::ErrorKind;
-    use std::net::{SocketAddr, TcpStream};
-    use std::os::fd::AsRawFd;
+    use std::net::SocketAddrV4;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
-    use std::time::Duration;
 
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, connect, recv, send,
+        socket_with, sockopt,
+    };
     use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
     use rustix::thread::Uid;
 
     use super::{
-        CheckResult, EGRESS, EGRESS_PROBE, KERNEL_DIR, LANDLOCK_WRITE, LISA_HOME, SECCOMP,
-        SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport, UID,
+        CheckResult, DNS, DNS_PROBE, EGRESS, EGRESS_PROBE, KERNEL_DIR, LANDLOCK_WRITE, LISA_HOME,
+        SECCOMP, SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport, UID,
+    };
+
+    /// A DNS query for `example.com`, so a resolver that is reached answers.
+    const QUERY: &[u8] =
+        b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    const ONE_SECOND: Timespec = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
     };
 
     fn outcome(name: &str, result: Result<String, String>) -> CheckResult {
@@ -397,24 +422,87 @@ mod linux {
         }
     }
 
+    fn probe_socket(kind: SocketType) -> Result<OwnedFd, String> {
+        socket_with(
+            AddressFamily::INET,
+            kind,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .map_err(|e| format!("socket: {e}"))
+    }
+
+    /// Wait up to a second for `flags` on `fd`; `false` is a timeout.
+    fn ready(fd: &OwnedFd, flags: PollFlags) -> Result<bool, Errno> {
+        let mut fds = [PollFd::new(fd, flags)];
+        poll(&mut fds, Some(&ONE_SECOND)).map(|n| n > 0)
+    }
+
+    /// Connect a non-blocking socket: `None` is no answer within a second.
+    fn connect_within(fd: &OwnedFd, addr: SocketAddrV4) -> Option<Result<(), Errno>> {
+        match connect(fd, &addr) {
+            Ok(()) => return Some(Ok(())),
+            Err(Errno::INPROGRESS) => {}
+            Err(e) => return Some(Err(e)),
+        }
+        match ready(fd, PollFlags::OUT) {
+            Ok(false) => None,
+            Ok(true) => Some(sockopt::socket_error(fd).unwrap_or_else(Err)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     /// The packet filter answers the principals' TCP with a reset, so only
     /// `ECONNREFUSED` within a second passes. The spawn runs under the
     /// startup report's tier (`allow` when the filter is claimed), so
     /// `socket()` must succeed: a refused `socket()` (a `deny_all` tier) or
-    /// an unreachable network says nothing about the filter.
+    /// an unreachable network says nothing about the filter. The SYN goes
+    /// out with TTL 1: the first router drops it with "time exceeded"
+    /// (`EHOSTUNREACH`), so no firewall upstream can send the reset that
+    /// would pass for ours (#157 review).
     fn egress() -> Result<String, String> {
-        let addr: SocketAddr = EGRESS_PROBE.parse().map_err(|e| format!("{e}"))?;
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
-            Ok(_) => Err(format!("connected to {EGRESS_PROBE}")),
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-                Ok(format!("{EGRESS_PROBE}: {e}"))
-            }
-            Err(e) if e.kind() == ErrorKind::TimedOut => {
-                Err(format!("{EGRESS_PROBE} was not rejected within 1 s"))
-            }
-            Err(e) => Err(format!(
-                "{EGRESS_PROBE}: {e}; not the packet filter's reset"
+        let addr: SocketAddrV4 = EGRESS_PROBE.parse().map_err(|e| format!("{e}"))?;
+        let fd = probe_socket(SocketType::STREAM)?;
+        sockopt::set_ip_ttl(&fd, 1).map_err(|e| format!("IP_TTL: {e}"))?;
+        match connect_within(&fd, addr) {
+            Some(Err(Errno::CONNREFUSED)) => Ok(format!("{EGRESS_PROBE} with TTL 1: reset")),
+            None => Err(format!("{EGRESS_PROBE} was not rejected within 1 s")),
+            Some(Ok(())) => Err(format!("connected to {EGRESS_PROBE}")),
+            Some(Err(e)) => Err(format!(
+                "{EGRESS_PROBE} with TTL 1: {e}; not the packet filter's reset"
             )),
+        }
+    }
+
+    /// DNS to a loopback resolver (#157 decision). The filter answers the
+    /// tool account's TCP to port 53 with "administratively prohibited"
+    /// (`EHOSTUNREACH`), which neither a port without a listener
+    /// (`ECONNREFUSED`) nor a resolver gives, and drops its UDP (`EPERM`
+    /// from `send`, or `EHOSTUNREACH` afterwards).
+    fn dns() -> Result<String, String> {
+        let addr: SocketAddrV4 = DNS_PROBE.parse().map_err(|e| format!("{e}"))?;
+        let tcp = probe_socket(SocketType::STREAM)?;
+        match connect_within(&tcp, addr) {
+            Some(Err(Errno::HOSTUNREACH)) => {}
+            None => return Err(format!("TCP to {DNS_PROBE} was not refused within 1 s")),
+            Some(Ok(())) => return Err(format!("TCP connected to {DNS_PROBE}")),
+            Some(Err(e)) => {
+                return Err(format!("TCP to {DNS_PROBE}: {e}; not the packet filter"));
+            }
+        }
+        let udp = probe_socket(SocketType::DGRAM)?;
+        connect(&udp, &addr).map_err(|e| format!("UDP connect to {DNS_PROBE}: {e}"))?;
+        match send(&udp, QUERY, SendFlags::empty()) {
+            Err(Errno::PERM) => return Ok(format!("{DNS_PROBE}: TCP prohibited, UDP dropped")),
+            Err(e) => return Err(format!("UDP send to {DNS_PROBE}: {e}")),
+            Ok(_) => {}
+        }
+        let mut buf = [0_u8; 512];
+        match ready(&udp, PollFlags::IN).map(|_| recv(&udp, &mut buf[..], RecvFlags::empty())) {
+            Ok(Err(Errno::HOSTUNREACH)) => Ok(format!("{DNS_PROBE}: TCP and UDP prohibited")),
+            Ok(Err(Errno::AGAIN)) => Err(format!("UDP to {DNS_PROBE} got no answer within 1 s")),
+            Ok(Ok(_)) => Err(format!("a resolver on {DNS_PROBE} answered")),
+            Ok(Err(e)) | Err(e) => Err(format!("UDP to {DNS_PROBE}: {e}; not the packet filter")),
         }
     }
 
@@ -436,6 +524,9 @@ mod linux {
         if args.egress {
             checks.push(outcome(EGRESS, egress()));
         }
+        if args.dns {
+            checks.push(outcome(DNS, dns()));
+        }
         SelfcheckReport { checks }
     }
 }
@@ -451,7 +542,8 @@ mod tests {
             lisa_home: Some("/var/lib/andromeda/lisa".into()),
             probe_dir: Some("/var/tmp/andromeda-probe-x".into()),
             seccomp: Some(1),
-            egress: false,
+            egress: true,
+            dns: true,
         }
     }
 
@@ -469,13 +561,17 @@ mod tests {
                 LISA_HOME,
                 SPAWNER_SOCK,
                 LANDLOCK_WRITE,
-                SECCOMP
+                SECCOMP,
+                EGRESS,
+                DNS
             ]
         );
         let bare = SelfcheckArgs {
             lisa_home: None,
             probe_dir: None,
             seccomp: None,
+            egress: false,
+            dns: false,
             ..full
         };
         assert_eq!(bare.checks(), [UID, KERNEL_DIR, SPAWNER_SOCK]);
@@ -575,6 +671,7 @@ mod tests {
             (LANDLOCK_WRITE, [true, false, true, true]),
             (SECCOMP, [true, true, false, true]),
             (EGRESS, [true, true, true, false]),
+            (DNS, [true, true, true, false]),
             (SPAWN, [false; 4]),
         ] {
             assert_eq!(claims(&after(&[failed], &[])), expected, "tool:{failed}");

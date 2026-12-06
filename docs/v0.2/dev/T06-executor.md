@@ -439,19 +439,20 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | `spawner_sock` | 连接 `/run/andromeda/spawner.sock` 失败 |
 | `landlock_write` | 在 `/var/tmp/andromeda-probe-<id>/`（助手在每次自检前新建，root 所有、0777，不在任何写授予里，自检后删除）建文件，失败且错误为 `EACCES`/`EPERM`。DAC 允许而仍然失败，才能证明 Landlock 在起作用 |
 | `seccomp` | `/proc/self/status` 的 `Seccomp` 为 2；`Seccomp_filters` 不少于助手自身的过滤器数加 2（Linux 5.9 起才有此行）；对自身 pidfd 的 `pidfd_getfd` 为 `EPERM` |
-| `egress` | 连接 `192.0.2.1:9`（RFC 5737 文档地址），1 秒超时：装了出网过滤时应被立即拒绝 |
+| `egress` | 以 TTL 1 连接 `192.0.2.1:9`（RFC 5737 文档地址），1 秒超时：装了出网过滤时应被立即拒绝 |
+| `dns` | （仅 tool）连接 `127.0.0.1:53`：TCP 得到 `EHOSTUNREACH`（过滤表的“管理性禁止”），UDP 的 `send` 得到 `EPERM` 或随后得到 `EHOSTUNREACH`（#157 决定，§4.9.4） |
 
 实现（T06-9）：检查在 [`launcher/selfcheck.rs`](../../../crates/andromeda-executor/src/launcher/selfcheck.rs)，助手一侧在 [`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)。
 
 - **派生方式**：与客户端的 `spawn` 走同一条路径（H2–H12、cgroup、启动器），`kind = exec`，`network = none`，cwd 为 `/`，环境为空，标准输入与标准错误接 null，`label = "selfcheck"`。15 秒内未退出就按组 KILL，记为 `spawn` 失败。派生按**启动时的报告**解析（seccomp 档位、Landlock 端口、是否建 cgroup），而客户端的派生按当前报告：自检检验的正是启动时的声称；若按一次刷新后已经撤回了包过滤的当前报告解析，`egress` 检查会在 `deny_all` 下运行，`socket()` 被拒也算通过，下一次刷新又把过滤器声称回来（#146 review）。
-- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp，已委派时还有 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在包过滤生效（`installed` 且 `verified_at` 非空）时检查（T06-12 起；声称生效时每 60 秒重跑一次自检，§4.9.4）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
-- **只有拒绝才算通过**：`kernel_dir`、`lisa_home`、`spawner_sock` 要求 `EACCES` 或 `EPERM`；路径不存在（`ENOENT`）、socket 没人监听（`ECONNREFUSED`）不证明任何边界，记为失败。`egress` 只看 `connect()`：包过滤以 TCP reset 拒绝，所以只有 1 秒内的 `ECONNREFUSED` 通过；`socket()` 被拒、网络不可达、超时都是失败。
+- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp，已委派时还有 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在包过滤生效（`installed` 且 `verified_at` 非空）时检查，`dns` 同条件且只对 tool（T06-12 起；声称生效时每 60 秒重跑一次自检，§4.9.4）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
+- **只有拒绝才算通过**：`kernel_dir`、`lisa_home`、`spawner_sock` 要求 `EACCES` 或 `EPERM`；路径不存在（`ENOENT`）、socket 没人监听（`ECONNREFUSED`）不证明任何边界，记为失败。`egress` 只看 `connect()`：包过滤以 TCP reset 拒绝，所以只有 1 秒内的 `ECONNREFUSED` 通过；`socket()` 被拒、网络不可达、超时都是失败。SYN 以 TTL 1 发出：第一跳路由器以“超时”丢弃它（`EHOSTUNREACH`），上游防火墙回的 reset 因此冒充不了本机过滤表的 reset（#157 review）。剩下的冒充只有两种：第一跳在 prerouting 就以 reset 拒绝发往 `192.0.2.1` 的包，或者本机另一张表恰好拒绝了这个地址。`dns` 同理只认过滤表特有的结果：没有监听的端口回 `ECONNREFUSED`，解析器会应答，都算失败。
 - **启动失败的机制**：启动器在 `landlock`、`seccomp` 或 `cgroup` 步失败，说明该机制施加不上，记为 `landlock_write`、`seccomp` 或 `cgroup` 失败，去掉这项要求再跑一次，其余检查照常进行。`cgroup` 这一项证明入组真的可行（启动器没有 `CAP_DAC_OVERRIDE`，§4.10.1）。其他任何失败（档位缺失、启动器失败、超时、报告不可信）记为 `spawn`。
 - **不让 Landlock 掩盖 DAC**：生产档位带 `@kernel_private`、`@tool_private` 拒绝集合，施加 Landlock 时 `kernel_dir`、`lisa_home` 打不开可能只是 Landlock 挡住的。UID 分离是第一道防线（§4.11），所以施加过 Landlock 的那一轮之后，再不施加 Landlock 跑一次 `uid`、`kernel_dir`、`lisa_home`、`spawner_sock`，失败一并计入。
 - **报告必须可信**：自检进程 `execve` 之后可以被同身份的进程转储，别的进程能往它的输出里写。所以只接受正常退出、退出码为 0 或 1、且 0 当且仅当报告全部通过的结果；报告里每个检查名至多出现一次，且必须是请求过的，否则整份报告作废，记为 `spawn`。
-- **撤回**：两个身份任一失败都撤回全局能力。`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 撤回 `uid_separation`；`landlock_write` 撤回 `landlock.fs/net/scopes`，`backend` 改为 `linux-uid`（`landlock.abi` 保留为内核事实）；`seccomp` 撤回 `seccomp.available`；`egress` 撤回 `egress_filter.installed` 并清空 `verified_at`；`cgroup` 撤回 `cgroup.delegated`（之后的派生不再建 cgroup）。`spawn` 与 `not_run` 什么都没有确认，以上全部撤回（与 `attest` 的处理一致）。
-- **重跑**：`{"type":"capabilities","refresh":true}` 以启动时的报告为基础重跑；结果与上次不同时，向所有控制连接推送 `capabilities_changed`。同一时刻只跑一次自检。
-- **输出**：`--json` 打印一行 `{"checks":[{"name","ok","detail"}]}`，否则逐行打印；全部通过退出 0，否则退出 1。参数：`--kernel-dir`、`--spawner-sock`（必填），`--lisa-home`、`--probe-dir`、`--seccomp <助手的过滤器数>`、`--egress`（各自开启对应检查）。`seccomp` 检查要求过滤器数至少比助手多 `FILTERS`（x86_64 为 3，其余为 2，§4.8）。
+- **撤回**：两个身份任一失败都撤回全局能力。`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 撤回 `uid_separation`；`landlock_write` 撤回 `landlock.fs/net/scopes`，`backend` 改为 `linux-uid`（`landlock.abi` 保留为内核事实）；`seccomp` 撤回 `seccomp.available`；`egress` 与 `dns` 撤回 `egress_filter.installed` 并清空 `verified_at`；`cgroup` 撤回 `cgroup.delegated`（之后的派生不再建 cgroup）。`spawn` 与 `not_run` 什么都没有确认，以上全部撤回（与 `attest` 的处理一致）。
+- **重跑**：`{"type":"capabilities","refresh":true}` 以启动时的报告为基础重跑；结果与上次不同时，向所有控制连接推送 `capabilities_changed`。同一时刻只跑一次自检。自检的派生没有被准入（`kill_all` 之后账户被冻结，H4；活跃派生数或速率到了上限，H12）时，这一轮什么也没学到，保留上一次的报告，不撤回、不推送（#157 review：之前紧急停止期间与高负载下姿态每 60 秒翻转一次）。代价是冻结或满载期间声称可能过时，最多到下一轮准入成功为止；冻结期间该账户本来也起不了新的派生。
+- **输出**：`--json` 打印一行 `{"checks":[{"name","ok","detail"}]}`，否则逐行打印；全部通过退出 0，否则退出 1。参数：`--kernel-dir`、`--spawner-sock`（必填），`--lisa-home`、`--probe-dir`、`--seccomp <助手的过滤器数>`、`--egress`、`--dns`（各自开启对应检查）。`seccomp` 检查要求过滤器数至少比助手多 `FILTERS`（x86_64 为 3，其余为 2，§4.8）。
 - **客户端**：`SpawnerClient` 在握手时就订阅推送，第一个 `subscribe()` 拿到握手以来的全部推送，`HelperBackend::new` 因此不会漏掉 `hello_ok` 之后、它订阅之前到达的 `capabilities_changed`。
 
 与原设计的两处差异：
@@ -603,6 +604,7 @@ table inet andromeda {
   chain principals {
     oifname "lo" tcp dport 7777 reject with tcp reset                   # v0.1 TCP 兼容口
     oifname "lo" meta skuid 1000 tcp dport 5757 reject with tcp reset   # 工具不可达 LISA Web（L-R1）
+    oifname "lo" meta skuid 1000 meta l4proto { tcp, udp } ct original proto-dst 53 reject with icmpx admin-prohibited  # 工具没有 DNS（#157）
     oifname "lo" accept                                                 # 回环：7780 网关与代理、本机开发服务
     meta l4proto tcp reject with tcp reset
     reject with icmpx admin-prohibited
@@ -610,18 +612,30 @@ table inet andromeda {
 }
 ```
 
+**DNS（#157 决定，仓库所有者授权的协调会话按推荐方案确定）。** `oifname "lo" accept` 原本放行回环上的任何端口，包括 Docker 用户自定义网络内置的解析器 `127.0.0.11` 与 systemd-resolved 的 `127.0.0.53`，principal 可以借 DNS 隧道把数据带出去。现在 tool 账户在回环上完全没有 DNS（TCP 与 UDP 的 53 端口），域名一律由出口代理在 `andromedad` 里解析（§4.9.3）。
+
+- **按连接打开时的端口匹配**：规则用 `ct original proto-dst 53`，不用 `th dport 53`。Docker 的内置解析器在输出钩子的 NAT 规则里（优先级 -100，早于本表的 0）把 `127.0.0.11:53` 改写到一个随机端口，按包上的端口匹配会漏掉它（已在 Docker 里确认）。
+- **拒绝方式**：`icmpx admin-prohibited`，TCP 的 `connect()` 得到 `EHOSTUNREACH`，UDP 的 `send()` 得到 `EPERM`。这两个结果都不是没有监听的端口或真实解析器能给出的，自检的 `dns` 检查（§4.5.4）因此能确认这条规则在起作用。
+- **与原决定的偏差**：决定是“`deny`（`none`、`gateway_only`）与 `allowlist` 下没有 DNS，`full` 不变”。包过滤只能按账户区分（`meta skuid`），区分不了同一账户的不同执行；按执行区分要靠每次执行的 cgroup（`socket cgroupv2`，未委派时没有）或 seccomp（看不到目标端口），都做不到在所有形态里成立。所以在有 `pf` 时，`full` 执行也没有回环 DNS。影响有限：有 `pf` 时 `full` 本来就只能经代理出网，直连被丢弃，回环 DNS 只对“先自己解析、再经代理连 IP”的程序有用；出厂模板也不授予 `full`。没有 `pf` 时 `full` 不受限制，与原决定一致。
+- **代价（写给用户）**：在 `none`、`gateway_only`、`allowlist`（有 `pf` 时还有 `full`）下，先自己解析域名、再走代理的工具会失败；经 `HTTP(S)_PROXY` 把主机名交给代理的工具（curl、git、pip、npm、cargo、apt）不受影响。
+- **harness 不变**：规则只针对 tool 账户。LISA 自身是否能完全不用 DNS 由 T11 确认后再扩展到 harness。
+- **没有 `pf` 时**：出网本来就只是协作式（§4.9.2），回环 DNS 不受限制；`none` 在只有 seccomp 时是 `deny_all`，`gateway_only` 是 `deny_dgram_raw` 加（ABI ≥ 4 时）只许连 7780，二者自然没有 DNS。
+
 装载后用 `nft -j list table inet andromeda` 回读并逐条比对；之后每 60 秒复核表是否还在。助手已丢掉 `CAP_NET_ADMIN`，表被删除时无法自行恢复，只推送 `capabilities_changed`，由 `andromedad` 让 T07 重判姿态。
 
 实现（T06-12，[`spawner/pf.rs`](../../../crates/andromeda-executor/src/spawner/pf.rs)）：
 
 - **装载**：第 5 步 `[spawner] egress_filter = "auto"` 且有效能力集含 `CAP_NET_ADMIN` 时，以固定路径 `/usr/sbin/nft`（不查 `PATH`，清空环境）执行 `nft -f -`。脚本以 `table inet andromeda; delete table inet andromeda; table inet andromeda {…}` 在一个事务里整表替换。
-- **回读**：去掉 `metainfo` 与内核分配的 `handle` 后，逐项比对表、两条链（类型、钩子、优先级、策略）与七条规则的表达式（libnftables-json，按 nftables 1.1.3 的输出锁定）。项数不同或任一项不同都算未装载。版本差异导致的不同同样按未装载处理，失败关闭。
+- **回读**：去掉 `metainfo` 与内核分配的 `handle` 后，逐项比对表、两条链（类型、钩子、优先级、策略）与八条规则的表达式（libnftables-json，按 nftables 1.1.3 的输出锁定）。项数不同或任一项不同都算未装载。版本差异导致的不同同样按未装载处理，失败关闭。
 - **报告**：成功时 `egress_filter = {installed: true, mechanism: "nftables", verified_at}`；`nft` 缺失、装载失败或比对不符时只记一行日志，报告为未装载，不影响启动。
-- **复核方式与上文的差异**：第 7 步之后没有 `CAP_NET_ADMIN`，nftables 的查询也要这项能力，所以“每 60 秒复核表”改为每 60 秒重跑自检。只在声称已装载时这样做；其中 `egress` 检查以 tool 与 harness 身份连接 `192.0.2.1:9`，表还在时立即被拒，表被删或被改时超时失败。随后按 §4.5.4 撤回 `egress_filter` 并推送 `capabilities_changed`。
+- **复核方式与上文的差异**：第 7 步之后没有 `CAP_NET_ADMIN`，nftables 的查询也要这项能力，所以“每 60 秒复核表”改为每 60 秒重跑自检。只在声称已装载时这样做；其中 `egress` 检查以 tool 与 harness 身份、TTL 1 连接 `192.0.2.1:9`，`dns` 检查以 tool 身份连接 `127.0.0.1:53`。表被删时两者都失败，随后按 §4.5.4 撤回 `egress_filter` 并推送 `capabilities_changed`；自检按启动时的报告解析，所以撤回之后的下一轮仍然失败，声称不会回来（#157 review）。
+- **复核能发现什么**（#157 review 次要 1，取代上文“逐条比对”的说法）：表被删除、输出钩子不再把 principal 跳进 `principals` 链、TCP 的兜底拒绝或 tool 的 DNS 规则被删改，都会被发现。别的改动（例如改掉 7777、5757 的规则，或只放行某个外部地址）发现不了：没有 `CAP_NET_ADMIN` 就无法回读，探测只能覆盖它所测的那两个目标。完整回读需要一个保留 `CAP_NET_ADMIN` 的常驻进程，与 §4.4.2 的能力收窄相冲突，M1 不做。
 - **镜像**：需要 T12 把 `nftables` 装进镜像（§4.6）。
-- **测试**：`pf.rs` 的单元测试锁定脚本与回读比对，覆盖缺规则、改端口、多规则、换 UID、空表、非 JSON。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 需要 root、`nft` 与 `CAP_NET_ADMIN`，否则跳过并注明；它覆盖两件事：
+- **测试**：`pf.rs` 的单元测试锁定脚本与回读比对，覆盖缺规则、改端口、多规则、换 UID、空表、非 JSON，以及 DNS 规则按包端口匹配或落到 harness 身份上。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 需要 root；有 `nft` 且有 `CAP_NET_ADMIN` 时过滤表必须装上，装不上是失败而不是跳过（#157 review 次要 3），两者缺一才跳过并注明。覆盖：
   - tool 身份连接 `192.0.2.1:80` 立即被拒，连接本机回环上的监听可以成功；
-  - 删除表后 `capabilities{refresh:true}` 报告未装载，`selftest.tool.failed` 含 `egress`。
+  - 删除表后连续两次 `capabilities{refresh:true}` 都报告未装载，`selftest.tool.failed` 含 `egress` 与 `dns`；
+  - tool 身份连 `127.0.0.1:53` 与经 NAT 改写的 `127.0.0.11:53`（模拟 Docker 的内置解析器）都被拒，harness 身份能连上同一个解析器（证明 NAT 路径确实可用）；
+  - `kill_all` 冻结 tool 账户后的刷新保留上一次的报告。
 
 **与姿态的关系**（T07 按握手结果计算）：`egress_filter.installed` 且已回读确认 → `EgressControl::Enforced`；否则出网代理在运行 → `Cooperative`；代理也不在 → `None`。
 

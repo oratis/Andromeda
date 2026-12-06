@@ -1,6 +1,9 @@
 //! The egress packet filter (T06 §4.9.4): an nftables table that lets the
 //! harness and tool accounts send packets only to loopback, so the outside
 //! world is reachable only through the egress proxy on `127.0.0.1:7780`.
+//! The tool account gets no DNS either, not even from a loopback resolver
+//! (`127.0.0.53`, Docker's `127.0.0.11`): the proxy resolves names (#157
+//! decision).
 //!
 //! The helper loads it at startup step 5 while it still holds
 //! `CAP_NET_ADMIN`, by running the image's `nft` (no netlink crate), reads
@@ -23,6 +26,8 @@ pub const TABLE: &str = "andromeda";
 pub const V01_TCP_PORT: u16 = 7777;
 /// LISA's web UI, closed to the tool account (L-R1).
 pub const LISA_WEB_PORT: u16 = 5757;
+/// DNS, closed to the tool account on loopback too.
+pub const DNS_PORT: u16 = 53;
 
 fn uids(harness_uid: u32, tool_uid: u32) -> [u32; 2] {
     let mut uids = [harness_uid, tool_uid];
@@ -31,6 +36,11 @@ fn uids(harness_uid: u32, tool_uid: u32) -> [u32; 2] {
 }
 
 /// The nftables script: one transaction that replaces the table.
+///
+/// The DNS rule matches the port the connection was opened to
+/// (`ct original proto-dst`), not the packet's: Docker's embedded resolver
+/// is `127.0.0.11:53` rewritten by a NAT rule in the output hook to a
+/// random port before this filter sees it.
 #[must_use]
 pub fn script(harness_uid: u32, tool_uid: u32) -> String {
     let [a, b] = uids(harness_uid, tool_uid);
@@ -46,6 +56,7 @@ table inet {TABLE} {{
   chain principals {{
     oifname \"lo\" tcp dport {V01_TCP_PORT} reject with tcp reset
     oifname \"lo\" meta skuid {tool_uid} tcp dport {LISA_WEB_PORT} reject with tcp reset
+    oifname \"lo\" meta skuid {tool_uid} meta l4proto {{ tcp, udp }} ct original proto-dst {DNS_PORT} reject with icmpx admin-prohibited
     oifname \"lo\" accept
     meta l4proto tcp reject with tcp reset
     reject with icmpx admin-prohibited
@@ -72,6 +83,8 @@ pub fn expected(harness_uid: u32, tool_uid: u32) -> Vec<Value> {
         )
     };
     let reset = json!({"reject": {"type": "tcp reset"}});
+    let prohibited = json!({"reject": {"type": "icmpx", "expr": "admin-prohibited"}});
+    let tool = eq(&json!({"meta": {"key": "skuid"}}), &json!(tool_uid));
     let rule = |chain: &str, expr: Vec<Value>| json!({"rule": {"family": "inet", "table": TABLE, "chain": chain, "expr": expr}});
     vec![
         json!({"table": {"family": "inet", "name": TABLE}}),
@@ -101,9 +114,25 @@ pub fn expected(harness_uid: u32, tool_uid: u32) -> Vec<Value> {
             "principals",
             vec![
                 oif_lo.clone(),
-                eq(&json!({"meta": {"key": "skuid"}}), &json!(tool_uid)),
+                tool.clone(),
                 dport(LISA_WEB_PORT),
                 reset.clone(),
+            ],
+        ),
+        rule(
+            "principals",
+            vec![
+                oif_lo.clone(),
+                tool,
+                eq(
+                    &json!({"meta": {"key": "l4proto"}}),
+                    &json!({"set": ["tcp", "udp"]}),
+                ),
+                eq(
+                    &json!({"ct": {"key": "proto-dst", "dir": "original"}}),
+                    &json!(DNS_PORT),
+                ),
+                prohibited.clone(),
             ],
         ),
         rule("principals", vec![oif_lo, json!({"accept": null})]),
@@ -114,10 +143,7 @@ pub fn expected(harness_uid: u32, tool_uid: u32) -> Vec<Value> {
                 reset,
             ],
         ),
-        rule(
-            "principals",
-            vec![json!({"reject": {"type": "icmpx", "expr": "admin-prohibited"}})],
-        ),
+        rule("principals", vec![prohibited]),
     ]
 }
 
@@ -213,9 +239,9 @@ pub fn install(harness_uid: u32, tool_uid: u32) -> Result<DateTime<Utc>, String>
 mod tests {
     use super::*;
 
-    /// `nft -j list table inet andromeda` from nftables 1.1.3 after loading
-    /// `script(951, 1000)`.
-    const LISTING: &str = r#"{"nftables": [{"metainfo": {"version": "1.1.3", "release_name": "Commodore Bullmoose #4", "json_schema_version": 1}}, {"table": {"family": "inet", "name": "andromeda", "handle": 4}}, {"chain": {"family": "inet", "table": "andromeda", "name": "output", "handle": 1, "type": "filter", "hook": "output", "prio": 0, "policy": "accept"}}, {"chain": {"family": "inet", "table": "andromeda", "name": "principals", "handle": 2}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "output", "handle": 3, "expr": [{"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "output", "handle": 5, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": {"set": [951, 1000]}}}, {"jump": {"target": "principals"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 6, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 7777}}, {"reject": {"type": "tcp reset"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 7, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": 1000}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 5757}}, {"reject": {"type": "tcp reset"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 8, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 9, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}}, {"reject": {"type": "tcp reset"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 10, "expr": [{"reject": {"type": "icmpx", "expr": "admin-prohibited"}}]}}]}"#;
+    /// `nft -j list table inet andromeda` from nftables 1.1.3 (Debian
+    /// trixie) after loading `script(951, 1000)`.
+    const LISTING: &str = r#"{"nftables": [{"metainfo": {"version": "1.1.3", "release_name": "Commodore Bullmoose #4", "json_schema_version": 1}}, {"table": {"family": "inet", "name": "andromeda", "handle": 10}}, {"chain": {"family": "inet", "table": "andromeda", "name": "output", "handle": 1, "type": "filter", "hook": "output", "prio": 0, "policy": "accept"}}, {"chain": {"family": "inet", "table": "andromeda", "name": "principals", "handle": 2}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "output", "handle": 3, "expr": [{"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "output", "handle": 5, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": {"set": [951, 1000]}}}, {"jump": {"target": "principals"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 6, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 7777}}, {"reject": {"type": "tcp reset"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 7, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": 1000}}, {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 5757}}, {"reject": {"type": "tcp reset"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 9, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": 1000}}, {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": {"set": ["tcp", "udp"]}}}, {"match": {"op": "==", "left": {"ct": {"key": "proto-dst", "dir": "original"}}, "right": 53}}, {"reject": {"type": "icmpx", "expr": "admin-prohibited"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 10, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}}, {"accept": null}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 11, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}}, {"reject": {"type": "tcp reset"}}]}}, {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 12, "expr": [{"reject": {"type": "icmpx", "expr": "admin-prohibited"}}]}}]}"#;
 
     #[test]
     fn the_script_names_the_resolved_accounts() {
@@ -224,6 +250,11 @@ mod tests {
         let text = script(1000, 951);
         assert!(text.contains("meta skuid { 951, 1000 } jump principals"));
         assert!(text.contains("meta skuid 951 tcp dport 5757 reject"));
+        assert!(
+            text.contains(
+                "meta skuid 951 meta l4proto { tcp, udp } ct original proto-dst 53 reject"
+            )
+        );
         assert!(text.starts_with("table inet andromeda\ndelete table inet andromeda\n"));
     }
 
@@ -234,11 +265,25 @@ mod tests {
         // rule: each is refused.
         assert!(verify(LISTING, 951, 1001).is_err());
         let dropped = LISTING.replace(
-            r#", {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 9, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}}, {"reject": {"type": "tcp reset"}}]}}"#,
+            r#", {"rule": {"family": "inet", "table": "andromeda", "chain": "principals", "handle": 11, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": "tcp"}}, {"reject": {"type": "tcp reset"}}]}}"#,
             "",
         );
         assert_ne!(dropped, LISTING);
         assert!(verify(&dropped, 951, 1000).is_err());
+        // The DNS rule must match the original port: a rule on the packet's
+        // port misses a resolver behind NAT (Docker's 127.0.0.11).
+        let packet_port = LISTING.replace(
+            r#"{"ct": {"key": "proto-dst", "dir": "original"}}"#,
+            r#"{"payload": {"protocol": "th", "field": "dport"}}"#,
+        );
+        assert_ne!(packet_port, LISTING);
+        assert!(verify(&packet_port, 951, 1000).is_err());
+        let harness_dns = LISTING.replace(
+            r#"{"meta": {"key": "skuid"}}, "right": 1000}}, {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}"#,
+            r#"{"meta": {"key": "skuid"}}, "right": 951}}, {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}"#,
+        );
+        assert_ne!(harness_dns, LISTING);
+        assert!(verify(&harness_dns, 951, 1000).is_err());
         let moved = LISTING.replace("\"right\": 5757", "\"right\": 5758");
         assert!(verify(&moved, 951, 1000).is_err());
         let extra = format!(

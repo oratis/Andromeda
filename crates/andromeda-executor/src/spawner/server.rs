@@ -120,10 +120,14 @@ impl HelperState {
     }
 
     /// Rerun the selfcheck (§4.5.4) against the startup report, keep the
-    /// result and push it to the control connections if it changed.
+    /// result and push it to the control connections if it changed. A
+    /// selfcheck that was not admitted (frozen account, spawn limit) keeps
+    /// the last report: nothing was learned (#157 review).
     pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
         let _one = self.selftest.lock().await;
-        let next = super::selftest::run(self, &self.base_capabilities).await;
+        let Some(next) = super::selftest::run(self, &self.base_capabilities).await else {
+            return self.capabilities();
+        };
         let changed = {
             let mut current = self
                 .capabilities
