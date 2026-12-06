@@ -17,7 +17,8 @@ use crate::package::accounts::{AccountFiles, Rules};
 use crate::package::preflight::{self, Protected};
 use crate::package::{AptSpec, launch_plan};
 use crate::proto::{
-    ClientMessage, Direction, Frame, FrameDecoder, HelperMessage, ReadFrameError, StreamMode,
+    CLIENT_TYPES, ClientMessage, Direction, Frame, FrameDecoder, HELPER_TYPES, HelperMessage,
+    ReadFrameError, StreamMode,
 };
 
 const DIRECTIONS: [Direction; 2] = [Direction::ToHelper, Direction::ToClient];
@@ -448,10 +449,77 @@ fn apt_spec(phase: &str, archive: Option<&str>) -> Value {
 #[must_use]
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut seeds: Vec<Vec<u8>> = GOLDENS.iter().map(|(_, g)| g.as_bytes().to_vec()).collect();
+    seeds.extend(message_seeds().into_iter().map(String::into_bytes));
     seeds.extend(frame_seeds());
     seeds.extend(spec_seeds());
     seeds.extend(text_seeds().into_iter().map(String::into_bytes));
     seeds
+}
+
+/// The message types no golden file shows, one message of each (#271
+/// NOTE: `list`, `attach`, `signal`, `unblock`, `ping` and most of the
+/// helper's answers had no seed). `capabilities_ok` and
+/// `capabilities_changed` carry `hello_ok.json`'s capabilities.
+fn message_seeds() -> Vec<String> {
+    let id = "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10";
+    let hello_ok: Value =
+        serde_json::from_str(golden("hello_ok.json")).expect("a golden file is JSON");
+    let capabilities = &hello_ok["capabilities"];
+    [
+        json!({"type": "capabilities", "refresh": true}),
+        json!({"type": "list"}),
+        json!({"type": "kill_all", "accounts": ["tool", "harness"], "block_new": true}),
+        json!({"type": "unblock", "accounts": ["tool"]}),
+        json!({"type": "ping"}),
+        json!({"type": "attach", "spawn_id": id}),
+        json!({"type": "signal", "signal": "WINCH", "target": "process"}),
+        json!({"type": "capabilities_ok", "capabilities": capabilities}),
+        json!({"type": "capabilities_changed", "capabilities": capabilities}),
+        json!({"type": "pong"}),
+        json!({"type": "ok"}),
+        json!({"type": "list_ok", "spawns": [{
+            "spawn_id": id, "label": "service:lisa", "kind": "service", "account": "harness",
+            "pid": 9, "state": "running", "started_at": "2026-12-03T15:00:02Z", "attached": false,
+        }]}),
+        json!({"type": "spawned", "spawn_id": id, "pid": 4242,
+               "cgroup": "/sys/fs/cgroup/andromeda/exec/x", "launch_digest": "ab"}),
+        json!({"type": "spawn_failed", "spawn_id": id, "step": "chdir", "errno": 2,
+               "message": "no such directory", "exit_code": 125}),
+        json!({"type": "attached", "spawn_id": id, "pid": 9, "state": "exited"}),
+        json!({"type": "error", "code": "profile_unknown", "rule": "H5", "message": "no profile"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect()
+}
+
+/// The protocol's message types, both ways, that no seed decodes to; the
+/// smoke test wants none (#271 NOTE).
+#[must_use]
+pub fn unseeded_message_types() -> Vec<&'static str> {
+    let mut seen = BTreeSet::new();
+    for seed in seeds() {
+        let Ok(text) = std::str::from_utf8(&seed) else {
+            continue;
+        };
+        let value = ClientMessage::decode(text)
+            .ok()
+            .and_then(|m| serde_json::to_value(m).ok())
+            .or_else(|| {
+                HelperMessage::decode(text)
+                    .ok()
+                    .and_then(|m| serde_json::to_value(m).ok())
+            });
+        if let Some(kind) = value.as_ref().and_then(|v| v["type"].as_str()) {
+            seen.insert(kind.to_owned());
+        }
+    }
+    CLIENT_TYPES
+        .iter()
+        .chain(HELPER_TYPES)
+        .copied()
+        .filter(|kind| !seen.contains(*kind))
+        .collect()
 }
 
 /// Every golden message compact and as a control frame, the data frames,
@@ -466,6 +534,7 @@ fn frame_seeds() -> Vec<Vec<u8>> {
             texts.push(value.to_string());
         }
     }
+    texts.extend(message_seeds());
     let mut seeds = Vec::new();
     let mut stream = Vec::new();
     for text in texts {
