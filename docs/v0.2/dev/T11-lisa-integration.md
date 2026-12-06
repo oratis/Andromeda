@@ -514,8 +514,8 @@ argv == ["--version"]           → 打印 "bubblewrap 0.11.0 (andromeda-lisa-sh
   `lisa:<LISA_SESSION_ID>`，并且必须带非空的 `call`；两者都没有时根本不发认领请求（认领会在服务端消耗那次调用，无从核对时发出去只会抢走别人的调用）。
   T11-9 复审后的限定：`LISA_SESSION_ID` 在 `serve --web` 里是进程级的“当前 Web 会话”指针（F14），子代理与任务引擎继承同一个值，所以只凭它核对时，
   “`call` 为 null、只给了会话”的应答（`[unclaimed cwd]`）不接受，改走兜底会话——否则子代理会在未污染的 Web 会话里自授权。只凭 hint 认领到的**具体调用**
-  仍可能属于同一进程的另一个会话（argv 与 cwd 完全相同、120 秒内）；要彻底排除，需要服务端把 hint/`client_ref` 当作硬过滤条件（§12 第 18 条），
-  同时打开两个 Web 会话时共享指针也会指错，原因相同。未核实：CLI 表面是否设置 `LISA_SESSION_ID`（F14 只提到 Web 服务）；若不设，CLI 上被钩住的 `bash` 认领不到，会以无归属会话再授权一次。
+  仍可能属于同一进程的另一个会话（argv 与 cwd 完全相同、120 秒内）。服务端把 hint/`client_ref` 当作硬过滤条件（§12 第 18 条）只能把范围收窄到同一个会话指针，
+  挡不住继承了同一个 hint 的子代理；这是接受的残余风险，范围与关闭条件见 §4.8.3 表后，只有 L9 能关闭。未核实：CLI 表面是否设置 `LISA_SESSION_ID`（F14 只提到 Web 服务）；若不设，CLI 上被钩住的 `bash` 认领不到，会以无归属会话再授权一次。
 - 兜底会话：父会话按 gate 的同一逻辑打开（`hook::resolve_session`：表面、来源与初始污点）；兜底会话本身每次打开都写 `taint-untracked:subagent` 或
   `taint-untracked:unattributed`（`hook::open_session`，返回的会话已带该来源时才跳过），不只在 201 时——写污点失败或在两次请求之间被杀，下一次运行照样补上。
 - 自授权的描述：`bwrap` 路径工具名为 `bash`、摘要 `<前缀>bash: <命令>`、摘要对象 `{"command"}`；程序垫片工具名为真实程序名、摘要 `<前缀><程序>: <按 shell 规则加引号的 argv>`、
@@ -540,13 +540,31 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
 | `bash` 以 `agent` 身份、经执行器、受限额与隔离运行 | 是，前提是会话为有界模式（新会话恒为 `workspace-write`） | 是 |
 | 实际参数与已授权动作一致 | 是（认领按 argv+cwd 精确匹配，T06 复核） | 是 |
 | 每条命令有内核判定与审计 | 是；无钩子表面经自授权 | 是 |
-| 会话归属准确 | 有钩子表面准确；子代理、任务引擎近似（全局指针） | 准确 |
+| 会话归属准确 | 有钩子表面准确；子代理、任务引擎近似（全局指针）；`serve --web` 的共用身份是接受的残余风险（见表后） | 准确 |
 | 原生 spawn 工具不以 `lisa` 运行 | 钩子表面拒绝；无钩子表面靠 Warden + 程序垫片，未垫片的程序（未安装）失败。**残余风险**：垫片只经 `PATH` 起作用，以绝对路径派生（`/usr/bin/git`）就绕过；直通需要真实的 `git`、`grep` 已安装，所以“未安装即失败”对它们不成立。建议 T11-3 的预检与 `doctor` 确认垫片目录在 `lisa` 的 `PATH` 最前面。另：没有钩子的路径上，`lisa` 进程内的 `write` 工具仍能写 `soul/.git/config` 或 `kb/.git/hooks/*`，下一次直通的 `git` 就会执行它们 | 是（禁用） |
 | 文件工具 | 不经执行器（§4.9） | 不变；可在 L2 第二阶段委托 |
 | 钩子失败即拒绝 | SIGTERM、panic、不可达：是；SIGKILL/OOM：否 | 是 |
 | 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截 | L1 edition 下不可用 |
 | 任务引擎里的 `bash` | 拒绝（cwd 在 LISA_HOME） | L9 提供宿主指定的任务工作根 |
 | 子进程拿不到模型凭据与 `LISA_WEB_TOKEN` | 是，见 §4.8.4；例外是未垫片的原生 spawn 程序（镜像里不安装） | 是（L2 改 `childEnv()`） |
+
+**接受的残余风险：`serve --web` 的共用身份**（用户授权的设计决定，2026-12-06；[dev README §8](./README.md#8-已知残余风险)）。
+`serve --web` 是一个进程里的多个 Web 会话加上它们的子代理与任务引擎，`LISA_SESSION_ID` 是进程级的“当前 Web 会话”指针（F14），钩子载荷里没有按调用区分的身份。
+钩子已放行、尚未被认领的调用（钩子与工具之间的竞态，或 LISA 在 Pre 之后放弃了这次调用）可能被钩子看不到的调用方（子代理、任务引擎）以逐字节相同的参数在 120 秒内认领走，
+后者以那次授权执行那份**已经授权过的输入**，至多一次。两条路径的范围不同：
+
+- **执行垫片**（§4.8.1“认领”）：只凭 hint 认领，服务端按 hint 过滤后（§12 第 18 条）限于同一个 Web 会话指针下的调用（argv 与 cwd 都相同）；同时打开两个 Web 会话时指针会指错。
+  父会话自己的那次 `bash` 随后认领不到（404），**不是**失败即拒绝：它走兜底会话 `lisa:<id>:subagent`，以 `[unhooked]` 重新自授权（会话已带污点，可能先等一次批准），
+  获准后同一命令**可能再执行一次**。
+- **MCP 服务器**（T09 §4.3）：`serve --web` 下既不发 hint 也不发 `session`，按工具名与输入摘要的认领可以匹配**任何** harness 会话里的那次调用，
+  包括 CLI 对话与另一个 Web 会话，不只是同一进程的会话；服务端按 hint 过滤对它不起作用（它不发 hint）。被拿走调用的那一方：没有 `ANDROMEDA_SESSION` 的进程（Web 会话、CLI 对话）
+  随后得到 `session_unresolved`（失败即拒绝）；设了 `ANDROMEDA_SESSION` 的会话（一次性提示 `lisa_prompt`，有钩子，§4.7）认领两次 404 后改在本会话里自授权
+  （`Configured`），同样的输入可能再执行一次。
+- 不受影响的：执行垫片只凭 hint 时 `call` 为 null 的应答一律不接受（子代理不会在干净的 Web 会话里自授权，测试 `a_subagent_does_not_borrow_the_web_session`）；
+  MCP 服务器在没有 `ANDROMEDA_SESSION` 时同样不接受 `call` 为 null（`an_unscoped_answer_without_a_call_is_unresolved`）；两边都无从核对时执行垫片不发认领请求（MCP 服务器总是发）；
+  授权的内容本身没有变，变的只是归属与那一次的使用权。`ANDROMEDA_LISA_SURFACE=web` 时忽略 `ANDROMEDA_SESSION` 只在 MCP 服务器里实现（T10 §4.6.8）；
+  执行垫片依赖 `serve --web` 的环境里根本没有这个变量（§4.2.3）。
+- 关闭条件：上游 L9 让钩子载荷带 `tool_use_id` 与 `parent_session_id`，认领改为按调用匹配（§4.8.2）。在那之前不再为它加客户端侧的启发式。
 
 #### 4.8.4 内置执行路径清除模型相关变量（T05 §4.14 的要求）
 

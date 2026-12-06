@@ -119,6 +119,7 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "chrono",
+ "memchr",
  "serde",
  "serde_json",
  "sha2",
