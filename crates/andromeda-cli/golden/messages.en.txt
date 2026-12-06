@@ -188,6 +188,7 @@
 [Approvals::Denied] Denied.
 [Approvals::Replaced] The approval changed after it was shown (andromedad has another digest for it); look at it again.
 [Approvals::AgentSurface] andromedad refused: this terminal belongs to the agent's desktop (controlling tty /dev/pts/3 owned by agent). Decide from an operator's own terminal.
+[Approvals::AgentSurfaceNoNewPrivs] andromedad refused: this shell runs with no_new_privs, as every process the agent starts does, so no decision is taken from it (process 4242 runs with no_new_privs, as every spawn of the privileged helper does). Usual causes: a container started with --security-opt no-new-privileges (its docker exec shells inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. Approve from a shell without it.
 [Approvals::NeedsDigest] Without a terminal, approve and deny need the whole ID and --digest (`andromeda approvals show --json <ID>` shows both); --yes does not stand in for them.
 [Approvals::HarnessContext] approve does not run where ANDROMEDA_SESSION is set: that is the harness's context, and andromedad refuses it too. Approve from an operator's terminal.
 [Approvals::ScopeNotOffered] That scope is not offered; this approval offers: once.
@@ -298,6 +299,9 @@
 [Doctor::ProcReadable] /proc shows other processes
 [Doctor::ProcHidden] /proc is mounted with hidepid, so where an approval comes from cannot be checked
 [Doctor::NoProc] no /proc here
+[Doctor::NoNewPrivsClear] this shell does not run with no_new_privs
+[Doctor::NoNewPrivsSet] this shell runs with no_new_privs, as the agent's processes do: andromedad refuses every approval decision from it (fail closed). Usual causes: a container started with --security-opt no-new-privileges (its docker exec shells inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. Approve from a shell without it
+[Doctor::NoNewPrivsUnknown] the kernel does not report NoNewPrivs for this shell: andromedad refuses every approval decision from it
 [Doctor::TerminalPrivate] this terminal is not writable by its group
 [Doctor::TerminalGroupWritable] other users may write to this terminal: run `mesg n`
 [Doctor::NoTerminal] not run from a terminal

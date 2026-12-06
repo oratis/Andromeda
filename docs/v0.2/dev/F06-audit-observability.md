@@ -47,6 +47,7 @@
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
+| `approval_no_new_privs` | 本地读 `/proc/self/status` 的 `NoNewPrivs` | 为 0 | 为 1 或没有这一行：从这个 shell 做出的每个批准决定都会被拒（F04 §6.2.2 第 5 条），说明常见原因（`--security-opt no-new-privileges` 的容器、带 `NoNewPrivileges=` 的 systemd 单元）并请换一个 shell | — |
 | `operator_tty` | 本地 `fstat` 当前终端 | 组不可写 | 组可写（`mesg y`），建议 `mesg n` | — |
 
 退出码沿用 T10：只有 `pass`、`warn` 为 0，有 `fail` 为 8，`--strict` 把 `warn` 也算失败；连不上为 3。`--footprint` 追加 §3.10 的各项。
