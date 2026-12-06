@@ -2259,6 +2259,7 @@ impl andromeda_daemon::supervisor::Launch for StepHelper {
 /// Steps 10–11 for the tests: a new token for every start, counted.
 struct Tokens {
     issued: std::sync::atomic::AtomicUsize,
+    revoked: std::sync::atomic::AtomicUsize,
     extra: Vec<(String, String)>,
 }
 
@@ -2281,11 +2282,36 @@ impl andromeda_daemon::gateway::LisaEnvSource for Tokens {
             })
         })
     }
+
+    fn revoke(&self) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        self.revoked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// T11 §4.2.4's preflight for the tests (no LISA is installed here):
+/// passes, or fails with the reason given.
+struct Preflight(Option<&'static str>);
+
+impl andromeda_daemon::start::LisaPreflight for Preflight {
+    fn check(
+        &self,
+        _paths: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        let out = self.0.map_or(Ok(()), |why| Err(why.to_owned()));
+        Box::pin(async move { out })
+    }
+}
+
+fn passes() -> std::sync::Arc<dyn andromeda_daemon::start::LisaPreflight> {
+    std::sync::Arc::new(Preflight(None))
 }
 
 fn tokens(extra: &[(&str, &str)]) -> std::sync::Arc<Tokens> {
     std::sync::Arc::new(Tokens {
         issued: std::sync::atomic::AtomicUsize::new(0),
+        revoked: std::sync::atomic::AtomicUsize::new(0),
         extra: extra
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -2313,6 +2339,7 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
     use andromeda_executor::proto::Account;
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
     let source = tokens(&[]);
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
         lisa: std::sync::Arc::clone(&source)
@@ -2338,24 +2365,66 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
     kernel.stop("test").await;
 }
 
-/// Step 13 starts nothing without a helper (step 7), during an emergency
-/// stop (T04 §4.3), and never the service safe mode holds (T04-12).
+/// Step 13 starts nothing without a helper (step 7). During an emergency
+/// stop (T04 §4.3) every service is registered `stopped` and the resume
+/// starts it; a service safe mode holds (T04-12) is registered `failed`,
+/// never started, and an operator's restart starts it (F07 §3.3, F07-A3).
+/// A service that comes after a held one keeps its place in the set.
 #[tokio::test]
-async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
+async fn step_13_registers_what_a_stop_or_safe_mode_holds() {
+    use andromeda_daemon::supervisor::{HELD_DETAIL, STOPPED_DETAIL, ServiceState};
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
     kernel.start_services();
     assert!(kernel.supervisor.is_none(), "no helper");
     kernel.stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\nafter = [\"lisa\"]\n",
+        )],
+    );
 
     fs::write(f.kernel().join("stopped"), b"{}").unwrap();
     let mut kernel = f.boot().await.unwrap();
-    let helper = StepHelper::new(50);
+    kernel.lisa_preflight = passes();
+    let helper = StepHelper::new(60_000);
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
-    assert!(kernel.supervisor.is_none(), "stopped");
+    let supervisor = kernel.supervisor.clone().expect("registered while stopped");
+    let state = |name: &str| {
+        let s = supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap();
+        (s.state, s.detail.unwrap_or_default())
+    };
+    wait_until("both stopped", || {
+        state("lisa") == (ServiceState::Stopped, STOPPED_DETAIL.into())
+            && state("web") == (ServiceState::Stopped, STOPPED_DETAIL.into())
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(helper.spawned().is_empty(), "nothing starts during a stop");
+    // Not even a restart: it waits for the resume, not counted.
+    assert!(supervisor.restart("lisa").await.is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        helper.spawned().is_empty(),
+        "a restart waits for the resume"
+    );
+    kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, chrono::Utc::now())
+        .await
+        .unwrap();
+    wait_until("the resume starts them", || helper.spawned().len() >= 1).await;
+    supervisor.stop_all().await;
     kernel.stop("test").await;
-    fs::remove_file(f.kernel().join("stopped")).unwrap();
 
     fs::write(
         f.kernel().join("safe-mode"),
@@ -2365,12 +2434,207 @@ async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
     )
     .unwrap();
     let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let helper = StepHelper::new(60_000);
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     let supervisor = kernel.supervisor.clone().unwrap();
-    assert!(supervisor.status().iter().all(|s| s.name != "lisa"), "held");
+    let state = |name: &str| {
+        let s = supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap();
+        (s.state, s.detail.unwrap_or_default())
+    };
+    wait_until("lisa held", || {
+        state("lisa") == (ServiceState::Failed, HELD_DETAIL.into())
+    })
+    .await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(helper.spawned().len(), 0);
+    assert!(helper.spawned().is_empty(), "held, and web waits for lisa");
+    // F07-A3: an operator's restart reaches the held service.
+    assert!(supervisor.restart("lisa").await.is_some());
+    wait_until("the restart starts lisa", || {
+        helper.spawned().iter().any(|s| s.label == "service:lisa")
+    })
+    .await;
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// T04-8 on step 13: a stop stops every service (and LISA's token goes);
+/// the resume starts again what the stop stopped, never a critical service
+/// safe mode holds at the time of the resume (F07 §6).
+#[tokio::test]
+async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    let source = tokens(&[]);
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: std::sync::Arc::clone(&source) as _,
+    };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let state = |name: &str| {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .state
+    };
+    let spawned = |label: &str| helper.spawned().iter().filter(|s| s.label == label).count();
+    wait_until("both started", || {
+        spawned("service:lisa") == 1 && spawned("service:web") == 1
+    })
+    .await;
+
+    let now = chrono::Utc::now();
+    kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), now)
+        .await
+        .unwrap();
+    wait_until("both stopped", || {
+        state("lisa") == ServiceState::Stopped && state("web") == ServiceState::Stopped
+    })
+    .await;
+    let revoked = || source.revoked.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(revoked() >= 1, "LISA's token goes with LISA (T11 §4.2.2)");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!((spawned("service:lisa"), spawned("service:web")), (1, 1));
+    kernel
+        .emergency
+        .resume(Principal::Operator, now)
+        .await
+        .unwrap();
+    wait_until("both again", || {
+        spawned("service:lisa") == 2 && spawned("service:web") == 2
+    })
+    .await;
+
+    // Safe mode entered for lisa while stopped: the resume leaves it.
+    kernel
+        .emergency
+        .stop(Principal::Operator, Some("again".into()), now)
+        .await
+        .unwrap();
+    wait_until("stopped again", || state("lisa") == ServiceState::Stopped).await;
+    let failure = andromeda_daemon::supervisor::CriticalFailure {
+        service: "lisa".into(),
+        restarts: 5,
+        window_seconds: 300,
+        last_exit: None,
+        reason: "test".into(),
+    };
+    let generations = andromeda_daemon::safe_mode::Generations {
+        current: kernel.generation,
+        good: Some(kernel.generation),
+    };
+    kernel
+        .safe_mode
+        .enter(
+            &failure,
+            generations,
+            &andromeda_daemon::safe_mode::NoRollback,
+            now,
+        )
+        .await
+        .unwrap();
+    kernel
+        .emergency
+        .resume(Principal::Operator, now)
+        .await
+        .unwrap();
+    wait_until("web again", || spawned("service:web") == 3).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        spawned("service:lisa"),
+        2,
+        "held by safe mode at the resume"
+    );
+    assert_eq!(state("lisa"), ServiceState::Stopped);
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// T11 §4.2.4 P1: a LISA that is not the locked version is `failed` at
+/// once with the reason, audited, never spawned and not retried (not a
+/// crash loop, so not safe mode).
+#[tokio::test]
+async fn a_lisa_that_fails_preflight_is_failed_and_not_retried() {
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = std::sync::Arc::new(Preflight(Some(
+        "preflight P1: expected LISA 0.34.0, found LISA 0.33.0",
+    )));
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    let helper = StepHelper::new(50);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let lisa = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "lisa")
+            .unwrap()
+    };
+    wait_until("lisa failed", || lisa().state == ServiceState::Failed).await;
+    assert!(lisa().detail.unwrap().contains("P1"));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(helper.spawned().is_empty());
+    assert_eq!(lisa().restarts_in_window, 0);
+    let exited: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "service.exited")
+        .collect();
+    assert_eq!(exited.len(), 1);
+    assert_eq!(exited[0]["data"]["next"], "failed");
+    assert!(
+        exited[0]["data"].get("safe_mode").is_none(),
+        "not safe mode"
+    );
+    assert!(!f.kernel().join("safe-mode").exists());
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// F07 §4.3 under step 13: a critical service's crash loop writes the
+/// safe-mode marker and `/v2/health` says `safe_mode` (#314 review).
+#[tokio::test]
+async fn a_critical_crash_loop_under_step_13_enters_safe_mode() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    kernel.config.supervisor.crash_loop_max_restarts = 2;
+    kernel.config.supervisor.restart_backoff_ms = vec![10];
+    // Every start exits (code 1) before it is ready.
+    let helper = StepHelper::new(5);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let marker = f.kernel().join("safe-mode");
+    wait_until("the marker", || marker.exists()).await;
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["safe_mode"]["service"], "lisa");
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
     kernel.stop("test").await;
 }
 
@@ -2382,6 +2646,7 @@ async fn lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment(
     use andromeda_daemon::supervisor::ServiceState;
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
     let helper = StepHelper::new(50);
     // No gateway yet (the default stub).
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
@@ -2405,6 +2670,7 @@ async fn lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment(
     kernel.stop("test").await;
 
     let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
         lisa: tokens(&[("NODE_OPTIONS", "--require /tmp/x.js")]),
     };
@@ -2448,6 +2714,7 @@ async fn step_13_starts_the_generations_services() {
         ],
     );
     let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
     assert!(f.home().join("harness/services/web.toml").exists());
     kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     let helper = StepHelper::new(60_000);

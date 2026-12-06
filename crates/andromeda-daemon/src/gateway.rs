@@ -34,6 +34,16 @@ pub trait LisaEnvSource: Send + Sync + 'static {
     /// # Errors
     /// The gateway cannot issue one now: that start waits (not a crash).
     fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>>;
+
+    /// LISA stopped, failed or is held (T11 §4.2.2): revoke the token the
+    /// last [`LisaEnvSource::for_next_start`] issued. Idempotent; called
+    /// after every attempt, also when none was issued.
+    ///
+    /// # Errors
+    /// The revocation could not be recorded.
+    fn revoke(&self) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Until steps 10–11 land: no gateway, so LISA does not start.

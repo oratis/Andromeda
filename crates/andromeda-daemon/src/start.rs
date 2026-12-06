@@ -13,12 +13,17 @@
 //!
 //! Step 13 ([`start_services`]) runs the supervisor over the built-in
 //! `lisa` (T11 §4.2.2) and the current generation's
-//! `harness/services/*.toml`, leaves out what safe mode holds (T04-12),
-//! and builds each request with [`KernelRequests`]: LISA's environment is
-//! new for every start (T11 §4.2.3, with a token rotated by step 11).
+//! `harness/services/*.toml`, registers what safe mode holds as `failed`
+//! (T04-12) and, during an emergency stop, everything as `stopped`, and
+//! builds each request with [`KernelRequests`]: LISA's environment is new
+//! for every start (T11 §4.2.3, with a token rotated by step 11), after
+//! T11 §4.2.4's preflight P1 ([`InstalledLisa`]). [`KernelStopHooks`] is
+//! what an emergency stop and its resume do to the services (T04-8).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{NetworkNeed, Paths};
 use andromeda_executor::proto::{HelperCapabilities, Requirements, SpawnId, SpawnRequest};
@@ -26,10 +31,11 @@ use andromeda_harness::{ServiceAccount, ServiceManifest, ServiceSource};
 use andromeda_lisa::launch;
 
 use crate::gateway::LisaEnvSource;
-use crate::safe_mode::AtStart;
+use crate::safe_mode::{AtStart, SafeMode};
+use crate::stop::{HookFuture, StopHooks};
 use crate::supervisor::{
-    BasicRequests, BoxFut, Launch, RequestError, ServiceAudit, ServiceRequests, Supervisor,
-    SupervisorConfig,
+    BasicRequests, BoxFut, Launch, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
+    ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
 };
 
 /// The built-in `lisa` service (T11 §4.2.2): `serve --web` from the
@@ -105,13 +111,67 @@ pub fn requirements(caps: &HelperCapabilities) -> Requirements {
     }
 }
 
+/// T11 §4.2.4's checks before each start of `lisa` that `andromedad` can
+/// make (P1 now; P2–P4 are T08's drift checks and come with them).
+pub trait LisaPreflight: Send + Sync + 'static {
+    /// # Errors
+    /// Why this start must not happen ([`RequestError::Fatal`]).
+    fn check(&self, paths: &Paths) -> BoxFut<'_, Result<(), String>>;
+}
+
+/// P1: the installed `package.json` is the locked LISA version and
+/// `node --version` the locked Node (T11 §4.2.4, `launch::check_installed`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstalledLisa;
+
+/// How long `node --version` may take.
+pub const NODE_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl LisaPreflight for InstalledLisa {
+    fn check(&self, paths: &Paths) -> BoxFut<'_, Result<(), String>> {
+        let package = launch::lisa_package(paths).join("package.json");
+        let node = launch::node_binary(paths);
+        Box::pin(async move {
+            let package_json = std::fs::read(&package)
+                .map_err(|e| format!("preflight P1: cannot read {}: {e}", package.display()))?;
+            let run = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(&node)
+                    .arg("--version")
+                    .env_clear()
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| format!("preflight P1: cannot run {}: {e}", node.display()))
+            });
+            let output = tokio::time::timeout(NODE_VERSION_TIMEOUT, run)
+                .await
+                .map_err(|_| "preflight P1: `node --version` did not answer".to_owned())?
+                .map_err(|e| format!("preflight P1: {e}"))??;
+            let version = String::from_utf8_lossy(&output.stdout);
+            launch::check_installed(&launch::Lock::shipped(), &package_json, &version)
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 /// Step 13's request builder: T06 §4.3.4's request for every service
 /// (no network for a generation's service), and for `lisa` the gateway
-/// only and T11 §4.2.3's environment, built anew for each start.
+/// only and T11 §4.2.3's environment, built anew for each start after
+/// T11 §4.2.4's preflight. While an emergency stop is in force nothing is
+/// built (a start then waits, not counted, until the resume).
 pub struct KernelRequests {
     pub basic: BasicRequests,
     pub paths: Paths,
     pub lisa: Arc<dyn LisaEnvSource>,
+    pub preflight: Arc<dyn LisaPreflight>,
+    /// The emergency stop's flag.
+    pub stopped: Arc<AtomicBool>,
+}
+
+/// The built-in `lisa`: only it may run as the harness account.
+fn is_lisa(service: &ServiceManifest) -> bool {
+    service.source == ServiceSource::Builtin
+        && service.account == ServiceAccount::Harness
+        && service.name.as_str() == launch::SERVICE
 }
 
 impl ServiceRequests for KernelRequests {
@@ -121,15 +181,19 @@ impl ServiceRequests for KernelRequests {
         spawn_id: SpawnId,
     ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
         let mut request = self.basic.plain(service, spawn_id);
-        // Only the built-in service may run as the harness account.
-        let is_lisa = service.source == ServiceSource::Builtin
-            && service.account == ServiceAccount::Harness
-            && service.name.as_str() == launch::SERVICE;
+        let lisa = is_lisa(service);
         Box::pin(async move {
-            if !is_lisa {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(RequestError::Unavailable(STOPPED_DETAIL.into()));
+            }
+            if !lisa {
                 request.network = NetworkNeed::None;
                 return Ok(request);
             }
+            self.preflight
+                .check(&self.paths)
+                .await
+                .map_err(RequestError::Fatal)?;
             let env = self
                 .lisa
                 .for_next_start()
@@ -140,6 +204,16 @@ impl ServiceRequests for KernelRequests {
                 .map_err(|e| RequestError::Refused(e.to_string()))?;
             request.network = NetworkNeed::GatewayOnly;
             Ok(request)
+        })
+    }
+
+    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held.
+    fn ended(&self, service: &ServiceManifest) -> BoxFut<'_, ()> {
+        let lisa = is_lisa(service);
+        Box::pin(async move {
+            if lisa && let Err(error) = self.lisa.revoke().await {
+                tracing::warn!(%error, "LISA's gateway token could not be revoked");
+            }
         })
     }
 }
@@ -153,21 +227,22 @@ pub struct ServicesStart<'a> {
     pub launch: Option<Arc<dyn Launch>>,
     pub requirements: Requirements,
     pub lisa: Arc<dyn LisaEnvSource>,
+    pub preflight: Arc<dyn LisaPreflight>,
     pub audit: Arc<dyn ServiceAudit>,
     /// What safe mode holds at this start (T04-12).
     pub held: &'a AtStart,
-    /// `kernel/stopped`: steps 13 and 14 are skipped (T04 §4.3).
-    pub stopped: bool,
+    /// The emergency stop's flag: while it is set, every service is
+    /// registered `stopped` and started by the resume (T04 §4.3, §4.9).
+    pub stopped: Arc<AtomicBool>,
     pub logs_dir: &'a Path,
 }
 
 /// Why step 13 started no supervisor, or the supervisor it started.
 pub enum Services {
-    Started(Arc<Supervisor>),
+    /// The supervisor, and the services it registered without starting.
+    Started(Arc<Supervisor>, BTreeMap<String, Parked>),
     /// No helper (step 7): nothing can be spawned.
     NoHelper,
-    /// The emergency stop is in force.
-    Stopped,
     /// Not even `lisa` makes a valid set (a defect of this build).
     Failed(String),
 }
@@ -175,23 +250,22 @@ pub enum Services {
 impl std::fmt::Debug for Services {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Started(_) => f.write_str("Started"),
+            Self::Started(_, parked) => write!(f, "Started({parked:?})"),
             Self::NoHelper => f.write_str("NoHelper"),
-            Self::Stopped => f.write_str("Stopped"),
             Self::Failed(e) => write!(f, "Failed({e})"),
         }
     }
 }
 
 /// Startup step 13: the supervisor over `lisa` and the generation's
-/// services, less those safe mode holds. If the generation's services do
-/// not form a valid set (a cycle, a missing dependency), they are left
-/// out and `lisa` starts alone.
+/// services. Every service is registered, so `/v2/services` lists it and
+/// a restart reaches it: a critical service safe mode holds is listed
+/// `failed` and only an operator's restart starts it (F07 §3.3); during an
+/// emergency stop every service is listed `stopped` until the resume. If
+/// the generation's services do not form a valid set (a cycle, a missing
+/// dependency), they are left out and `lisa` starts alone.
 #[must_use]
 pub fn start_services(s: &ServicesStart<'_>) -> Services {
-    if s.stopped {
-        return Services::Stopped;
-    }
     let Some(launch) = &s.launch else {
         return Services::NoHelper;
     };
@@ -209,14 +283,19 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         }
     };
     let generation = generation_services(s.paths);
-    let keep = |list: Vec<ServiceManifest>| -> Vec<ServiceManifest> {
-        list.into_iter()
-            .filter(|m| {
-                let kept_out = m.critical && held(m.name.as_str());
-                if kept_out {
-                    tracing::warn!(service = %m.name.as_str(), "held by safe mode: not started");
+    let stopped = s.stopped.load(Ordering::SeqCst);
+    let parked = |list: &[ServiceManifest]| -> BTreeMap<String, Parked> {
+        list.iter()
+            .filter_map(|m| {
+                let name = m.name.as_str();
+                if m.critical && held(name) {
+                    tracing::warn!(service = name, "held by safe mode: registered, not started");
+                    Some((name.to_owned(), Parked::Held))
+                } else if stopped {
+                    Some((name.to_owned(), Parked::Stopped))
+                } else {
+                    None
                 }
-                !kept_out
             })
             .collect()
     };
@@ -228,9 +307,12 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         },
         paths: s.paths.clone(),
         lisa: Arc::clone(&s.lisa),
+        preflight: Arc::clone(&s.preflight),
+        stopped: Arc::clone(&s.stopped),
     });
-    let start = |services| {
-        Supervisor::start(
+    let start = |services: Vec<ServiceManifest>| {
+        let parked = parked(&services);
+        Supervisor::start_parked(
             services,
             s.deployment_profile,
             launch,
@@ -238,20 +320,114 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
             &s.audit,
             &s.cfg,
             s.logs_dir,
+            &parked,
         )
+        .map(|sup| Services::Started(Arc::new(sup), parked))
     };
     let all: Vec<ServiceManifest> = lisa.iter().cloned().chain(generation).collect();
-    match start(keep(all)) {
-        Ok(sup) => Services::Started(Arc::new(sup)),
+    match start(all) {
+        Ok(started) => started,
         Err(e) => {
             tracing::error!(error = %e, "the generation's services are left out");
-            match start(keep(lisa)) {
-                Ok(sup) => Services::Started(Arc::new(sup)),
-                Err(e) => {
-                    tracing::error!(error = %e, "no service could be started");
-                    Services::Failed(e.to_string())
-                }
-            }
+            start(lisa).unwrap_or_else(|e| {
+                tracing::error!(error = %e, "no service could be started");
+                Services::Failed(e.to_string())
+            })
         }
+    }
+}
+
+/// The emergency stop's hooks in production (T04-8, T04 §4.9): what a stop
+/// and a resume do to step 13's services. The helper's `kill_all` and
+/// `unblock` come with step 7's link, and the gateway's switch with steps
+/// 10–11's gateway; until then those hooks do nothing.
+pub struct KernelStopHooks {
+    supervisor: Arc<Supervisor>,
+    safe_mode: SafeMode,
+    /// What the stop stopped, and what step 13 registered stopped during
+    /// one: what the resume starts again.
+    stopped: StdMutex<BTreeSet<String>>,
+}
+
+impl KernelStopHooks {
+    /// The hooks over `supervisor`; `parked` is what step 13 registered
+    /// without starting (only the `stopped` ones are the resume's).
+    #[must_use]
+    pub fn new(
+        supervisor: Arc<Supervisor>,
+        safe_mode: SafeMode,
+        parked: &BTreeMap<String, Parked>,
+    ) -> Self {
+        let stopped = parked
+            .iter()
+            .filter(|(_, p)| **p == Parked::Stopped)
+            .map(|(name, _)| name.clone())
+            .collect();
+        Self {
+            supervisor,
+            safe_mode,
+            stopped: StdMutex::new(stopped),
+        }
+    }
+
+    fn stopped(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl StopHooks for KernelStopHooks {
+    fn gateway(&self, _stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    /// Every service that runs or would run is stopped (TERM, then KILL
+    /// after its grace) and remembered for the resume.
+    fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let running = self
+                .supervisor
+                .status()
+                .into_iter()
+                .filter(|s| !matches!(s.state, ServiceState::Stopped | ServiceState::Failed));
+            let names: Vec<String> = running.map(|s| s.name).collect();
+            self.stopped().extend(names);
+            self.supervisor.stop_all().await;
+            Ok(())
+        })
+    }
+
+    fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    /// Step 13 again for what the stop stopped, never a critical service
+    /// safe mode holds now (F07 §6), whatever it held at the start.
+    fn resume(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let names = std::mem::take(&mut *self.stopped());
+            let critical: BTreeSet<String> = self
+                .supervisor
+                .status()
+                .into_iter()
+                .filter(|s| s.critical)
+                .map(|s| s.name)
+                .collect();
+            let safe = self.safe_mode.health();
+            for name in names {
+                let holds = safe.active
+                    && critical.contains(&name)
+                    && safe.service.as_ref().is_none_or(|s| *s == name);
+                if holds {
+                    tracing::warn!(service = %name, "held by safe mode: not started by the resume");
+                    continue;
+                }
+                self.supervisor.restart(&name).await;
+            }
+            Ok(())
+        })
     }
 }
