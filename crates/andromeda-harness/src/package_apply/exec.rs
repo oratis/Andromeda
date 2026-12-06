@@ -49,6 +49,10 @@ impl<'a> ExecRunner<'a> {
 }
 
 impl PackageRunner for ExecRunner<'_> {
+    fn home(&self) -> Option<&std::path::Path> {
+        Some(&self.config.home)
+    }
+
     async fn apt(&self, job: &AptJob) -> RunOutcome {
         match self.service.apt(&apt_run(job, &self.config)) {
             Ok(stream) => collect_apt(stream).await,

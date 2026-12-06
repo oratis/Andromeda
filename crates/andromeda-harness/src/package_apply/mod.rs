@@ -3,10 +3,20 @@
 //! (T08-10).
 //!
 //! - [`PackagePlan::new`] checks a [`PackageDiff`] again and fixes the order
-//!   of its [`Step`]s.
-//! - [`apply`] first asks what each package to install was before (the
-//!   probes), then runs the steps through a [`PackageRunner`] and stops at
-//!   the first failure. Nothing is ever retried.
+//!   of its [`Step`]s. An apt package is only ever removed if an earlier
+//!   apply installed it (the caller's owned set, [`owned_after`]): never a
+//!   package of the image or one that was there before (#225 review).
+//! - [`apply_recorded`] first asks what each package to install was before
+//!   (the probes), then runs the steps through a [`PackageRunner`] and
+//!   stops at the first failure. Nothing is ever retried. It hands the
+//!   report to the caller's recorder before the first step and after each
+//!   one, so a crash leaves a journal that says what ran; a recorder that
+//!   fails stops the apply. With the root apt channel closed (off, not
+//!   available, or the personal posture under `auto`) the apt steps are
+//!   deferred to the next start (`andromeda-init` installs `[[apt]]`, T06
+//!   §4.4.3, the V11 decision) and the rest runs; a withdrawn channel fails
+//!   the apply. [`apply`] is the same with the channel available and no
+//!   recorder.
 //! - [`undo`] removes only what that apply newly installed, in reverse
 //!   order, and goes on past every failure.
 //! - [`check_present`] is the `packages.present` verification.
@@ -22,6 +32,7 @@
 mod argv;
 mod exec;
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
@@ -44,10 +55,30 @@ pub const TAIL_BYTES: usize = 64 * 1024;
 /// The executor's code when the root apt channel is off, not available,
 /// or withdrawn after an integrity failure (T06 §4.4.3, H13).
 const CHANNEL_UNAVAILABLE: &str = "package_manager_unavailable";
+/// The executor's code for an apt run the posture forbids: the personal
+/// posture with `allow_root_package_manager = "auto"` (the channel is off).
+const POSTURE_VIOLATION: &str = "posture_violation";
+
+/// The root apt channel as the caller's capability report shows it
+/// (`PackageManagerReport`, T06 §4.4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AptChannel {
+    /// The channel runs apt now.
+    Available,
+    /// Off, not available, or off in the personal posture under `auto`:
+    /// apt steps are deferred to the next start, where `andromeda-init`
+    /// installs `[[apt]]` (the V11 decision, coordinator 2026-12-06).
+    Closed,
+    /// Withdrawn after an integrity failure: only an operator brings it
+    /// back, and the apply fails.
+    Withdrawn,
+}
 
 /// The approved change an apply carries out, and the generation it
 /// creates. Every root apt run records it (T06 §4.4.3, `AptDiff`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Approval {
     pub change: ChangeId,
     pub generation: GenerationId,
@@ -55,6 +86,7 @@ pub struct Approval {
 
 /// One package of a plan: its manager and its `packages.toml` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Package {
     pub manager: PackageManager,
     pub name: String,
@@ -102,7 +134,7 @@ impl Package {
 
 /// One step of an apply or an undo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     /// One run of the root apt channel (T06 §4.4.3).
     Apt {
@@ -186,6 +218,7 @@ pub struct ExecJob {
 
 /// The end of one output stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tail {
     pub text: String,
     /// Output was dropped: from the front past [`TAIL_BYTES`], or by the
@@ -218,7 +251,7 @@ impl From<&str> for Tail {
 
 /// How a run ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunStatus {
     /// The executor refused it before anything ran (00 §4.4 code).
     NotStarted { error: ExitError },
@@ -240,6 +273,7 @@ pub enum RunStatus {
 
 /// What a runner reports for one run: how it ended and its output's end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunOutcome {
     pub status: RunStatus,
     pub stdout: Tail,
@@ -274,6 +308,11 @@ pub trait PackageRunner: Sync {
     fn apt(&self, job: &AptJob) -> impl Future<Output = RunOutcome> + Send;
     /// One execution of `job.argv`, never through a shell.
     fn exec(&self, job: &ExecJob) -> impl Future<Output = RunOutcome> + Send;
+    /// The tool account's home the runner runs in, when it knows it: an
+    /// apply refuses a plan made for another (#225 review).
+    fn home(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Why a run did not succeed. None of them is retried.
@@ -305,10 +344,13 @@ pub enum FailureReason {
     OutOfMemory,
     /// The executor lost the run or its stream.
     Lost,
+    /// The runner runs in another home than the plan was made for.
+    HomeMismatch,
 }
 
 /// One failed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunFailure {
     pub reason: FailureReason,
     /// The executor's error, when it gave one.
@@ -329,7 +371,9 @@ pub fn classify(status: &RunStatus) -> Result<(), RunFailure> {
         })
     };
     match status {
-        RunStatus::NotStarted { error } if error.code == CHANNEL_UNAVAILABLE => {
+        RunStatus::NotStarted { error }
+            if error.code == CHANNEL_UNAVAILABLE || error.code == POSTURE_VIOLATION =>
+        {
             fail(FailureReason::ChannelUnavailable, &Some(error.clone()))
         }
         RunStatus::NotStarted { error } => fail(FailureReason::Rejected, &Some(error.clone())),
@@ -360,6 +404,14 @@ pub fn classify(status: &RunStatus) -> Result<(), RunFailure> {
         },
         RunStatus::Lost => fail(FailureReason::Lost, &None),
     }
+}
+
+/// The executor refused an apt run because the channel is not open to it
+/// (off, not available, withdrawn, or off in the personal posture): with
+/// the channel not withdrawn, the apt steps are deferred.
+fn channel_closed(status: &RunStatus) -> bool {
+    matches!(status, RunStatus::NotStarted { error }
+        if error.code == CHANNEL_UNAVAILABLE || error.code == POSTURE_VIOLATION)
 }
 
 /// Whether a package is installed, from a query run through the executor.
@@ -395,6 +447,12 @@ pub enum PlanError {
     TooManyApt(&'static str),
     #[error("the tool account's home must be an absolute UTF-8 path")]
     Home,
+    /// An apt package to remove that no apply of Andromeda installed: a
+    /// package of the image (nftables, ca-certificates, …) or one that was
+    /// there before it was declared. Removing it would take what the
+    /// system needs, and its reverse dependencies with it (#225 review).
+    #[error("[[apt]] {0}: Andromeda did not install it, so a change does not remove it")]
+    NotInstalledByAndromeda(String),
 }
 
 impl PlanError {
@@ -482,9 +540,17 @@ impl PackagePlan {
     /// An entry the T08-2 rules refuse (the diff may not come from
     /// validated manifests), a name twice, an apt install with a version
     /// (the channel installs by name), `pkg` or `other`, too many apt
-    /// names for one run, or a relative home.
-    pub fn new(diff: &PackageDiff, approval: Approval, home: &Path) -> Result<Self, PlanError> {
+    /// names for one run, a relative home, or an apt package to remove that
+    /// is not in `owned_apt`: the apt packages earlier applies installed
+    /// ([`owned_after`]), which the caller keeps with its generations.
+    pub fn new(
+        diff: &PackageDiff,
+        approval: Approval,
+        home: &Path,
+        owned_apt: &BTreeSet<String>,
+    ) -> Result<Self, PlanError> {
         Self::validate(diff)?;
+        Self::validate_removals(diff, owned_apt)?;
         if !home.is_absolute() || home.to_str().is_none() {
             return Err(PlanError::Home);
         }
@@ -534,6 +600,25 @@ impl PackagePlan {
             }
         }
         Ok(())
+    }
+
+    /// Every apt package to remove is one an earlier apply installed (in
+    /// `owned_apt`), for T08-6 as well (V11).
+    ///
+    /// # Errors
+    /// The first that is not.
+    pub fn validate_removals(
+        diff: &PackageDiff,
+        owned_apt: &BTreeSet<String>,
+    ) -> Result<(), PlanError> {
+        match diff
+            .remove
+            .iter()
+            .find(|(m, e)| *m == PackageManager::Apt && !owned_apt.contains(&e.name))
+        {
+            Some((_, e)) => Err(PlanError::NotInstalledByAndromeda(e.name.clone())),
+            None => Ok(()),
+        }
     }
 
     #[must_use]
@@ -641,6 +726,7 @@ impl PackagePlan {
 
 /// What a package was before the apply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Found {
     pub package: Package,
     pub presence: Presence,
@@ -648,14 +734,16 @@ pub struct Found {
 
 /// One step and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepRecord {
     pub step: Step,
     pub outcome: RunOutcome,
 }
 
 /// What an apply did, for the audit record, the change's result and its
-/// undo. Serializable, so T08-8 can journal it.
+/// undo. Serializable, so T08-8 can journal it (strict, with a golden).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyReport {
     /// What each package to install was before any step ran.
     pub found: Vec<Found>,
@@ -669,12 +757,31 @@ pub struct ApplyReport {
     /// The packages this apply installed that were not there before, in
     /// install order: everything an undo may remove.
     pub new: Vec<Package>,
+    /// The apt steps deferred to the next start because the channel was
+    /// closed (off, not available, or off in the personal posture):
+    /// `andromeda-init` installs the generation's `[[apt]]` then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<Step>,
+    /// The recorder failed (the journal could not be written): the apply
+    /// stopped before its next step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_recorded: Option<String>,
 }
 
 impl ApplyReport {
     #[must_use]
     pub const fn ok(&self) -> bool {
-        self.failure.is_none()
+        self.failure.is_none() && self.not_recorded.is_none()
+    }
+
+    /// The apt packages this apply installed that were not there before.
+    #[must_use]
+    pub fn installed_apt(&self) -> Vec<String> {
+        self.new
+            .iter()
+            .filter(|p| p.is_apt())
+            .map(|p| p.name.clone())
+            .collect()
     }
 
     /// The steps that succeeded.
@@ -726,12 +833,41 @@ async fn run<R: PackageRunner>(
     }
 }
 
+/// [`apply_recorded`] with the channel available and nothing recorded.
+pub async fn apply<R: PackageRunner>(plan: &PackagePlan, runner: &R) -> ApplyReport {
+    apply_recorded(plan, runner, AptChannel::Available, |_| Ok(())).await
+}
+
 /// Run a plan (T08 §4.8 step 4): probe each package to install, then run
 /// the steps in order and stop at the first failure. An empty plan runs
 /// nothing.
-pub async fn apply<R: PackageRunner>(plan: &PackagePlan, runner: &R) -> ApplyReport {
+///
+/// `record` gets the report after the probes, before any step, and again
+/// after each step (T08-8 journals it): a crash in the middle leaves what
+/// ran and what was there before, so a recovery can undo it (#225
+/// review). A recorder that fails stops the apply before its next step
+/// (`not_recorded`).
+///
+/// With `channel` closed the apt steps are not run but deferred to the
+/// next start (`deferred`), and the npm, pip and cargo steps run; the same
+/// happens when the executor turns an apt run away as closed. A withdrawn
+/// channel fails the apply at its first apt step.
+pub async fn apply_recorded<R: PackageRunner>(
+    plan: &PackagePlan,
+    runner: &R,
+    channel: AptChannel,
+    mut record: impl FnMut(&ApplyReport) -> Result<(), String>,
+) -> ApplyReport {
     let mut report = ApplyReport::default();
     if plan.is_empty() {
+        return report;
+    }
+    if runner.home().is_some_and(|home| home != plan.home) {
+        report.failure = Some(RunFailure {
+            reason: FailureReason::HomeMismatch,
+            error: None,
+        });
+        report.not_run = plan.steps();
         return report;
     }
     // Before any step: what an earlier step pulls in as a dependency was
@@ -743,9 +879,29 @@ pub async fn apply<R: PackageRunner>(plan: &PackagePlan, runner: &R) -> ApplyRep
             presence,
         });
     }
+    if let Err(why) = record(&report) {
+        report.not_recorded = Some(why);
+        report.not_run = plan.steps();
+        return report;
+    }
+    let mut closed = channel == AptChannel::Closed;
     let mut steps = plan.steps().into_iter();
     while let Some(step) = steps.next() {
+        if closed && matches!(step, Step::Apt { .. }) {
+            report.deferred.push(step);
+            continue;
+        }
         let outcome = run(runner, &step, || plan.apt_diff()).await;
+        if matches!(step, Step::Apt { .. })
+            && channel != AptChannel::Withdrawn
+            && channel_closed(&outcome.status)
+        {
+            // The executor turned it away as closed: this and every later
+            // apt step wait for the next start.
+            closed = true;
+            report.deferred.push(step);
+            continue;
+        }
         let result = classify(&outcome.status);
         let installed = if result.is_ok() && step.installs() {
             step.packages()
@@ -756,6 +912,7 @@ pub async fn apply<R: PackageRunner>(plan: &PackagePlan, runner: &R) -> ApplyRep
         if let Err(failure) = result {
             report.failure = Some(failure);
             report.not_run = steps.collect();
+            let _ = record(&report);
             break;
         }
         for p in installed {
@@ -770,12 +927,40 @@ pub async fn apply<R: PackageRunner>(plan: &PackagePlan, runner: &R) -> ApplyRep
                 report.new.push(planned.clone());
             }
         }
+        if let Err(why) = record(&report) {
+            report.not_recorded = Some(why);
+            report.not_run = steps.collect();
+            break;
+        }
     }
     report
 }
 
+/// The apt packages Andromeda owns after an apply: `owned` (from the
+/// earlier generations), with what the apply installed, without what it
+/// removed. The caller keeps the result with the new generation and hands
+/// it to the next [`PackagePlan::new`].
+#[must_use]
+pub fn owned_after(owned: &BTreeSet<String>, report: &ApplyReport) -> BTreeSet<String> {
+    let mut out = owned.clone();
+    out.extend(report.installed_apt());
+    for r in report.succeeded() {
+        if let Step::Apt {
+            operation: AptOperation::Remove,
+            packages,
+        } = &r.step
+        {
+            for name in packages {
+                out.remove(name);
+            }
+        }
+    }
+    out
+}
+
 /// One uninstall of an undo that failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UndoFailure {
     pub package: Package,
     pub step: Step,
@@ -785,6 +970,7 @@ pub struct UndoFailure {
 
 /// What an undo did, for the audit record and the operator prompt.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UndoReport {
     /// Uninstalled, in the order the undo ran.
     pub removed: Vec<Package>,
@@ -879,6 +1065,10 @@ pub async fn undo<R: PackageRunner>(
         };
         match classify(&outcome.status) {
             Ok(()) => out.removed.push(p.clone()),
+            // `cargo uninstall` of a crate that is gone exits 101; apt,
+            // npm and pip exit 0. An undo that runs again is not a failure
+            // (#225 review).
+            Err(_) if already_gone(p, &outcome) => out.removed.push(p.clone()),
             Err(failure) => out.failed.push(UndoFailure {
                 package: p.clone(),
                 step,
@@ -906,8 +1096,23 @@ pub async fn undo<R: PackageRunner>(
     out
 }
 
+/// A `cargo uninstall` that failed only because the crate is not installed.
+fn already_gone(p: &Package, outcome: &RunOutcome) -> bool {
+    p.manager == PackageManager::Cargo
+        && matches!(
+            outcome.status,
+            RunStatus::Exec {
+                reason: ExitReason::Exited,
+                exit_code: Some(101),
+                ..
+            }
+        )
+        && outcome.stderr.text.contains("is not installed")
+}
+
 /// The result of `packages.present`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PresentCheck {
     /// Every package to install that the query did not find (or could not
     /// tell).

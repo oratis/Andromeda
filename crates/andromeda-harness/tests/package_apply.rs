@@ -11,9 +11,9 @@ use andromeda_executor::api::{ExitError, ExitReason};
 use andromeda_executor::proto::{AptOperation, AptOutcome};
 use andromeda_executor::service::AptDiff;
 use andromeda_harness::package_apply::{
-    ApplyReport, Approval, AptJob, ExecJob, FailureReason, Found, Package, PackagePlan,
+    ApplyReport, Approval, AptChannel, AptJob, ExecJob, FailureReason, Found, Package, PackagePlan,
     PackageRunner, PlanError, Presence, Purpose, RunOutcome, RunStatus, Step, Tail, UndoReport,
-    apply, check_present, classify, undo,
+    apply, apply_recorded, check_present, classify, owned_after, undo,
 };
 use andromeda_harness::{PackageDiff, PackageEntry, PackagesToml};
 
@@ -214,7 +214,16 @@ fn manifest(body: &str) -> PackagesToml {
 
 fn plan(old: &str, new: &str) -> PackagePlan {
     let diff = PackagesToml::diff(&manifest(old), &manifest(new));
-    PackagePlan::new(&diff, approval(), Path::new(HOME)).unwrap()
+    PackagePlan::new(&diff, approval(), Path::new(HOME), &owned_all(&diff)).unwrap()
+}
+
+/// Every apt package the diff removes, as if earlier applies installed them.
+fn owned_all(diff: &PackageDiff) -> BTreeSet<String> {
+    diff.remove
+        .iter()
+        .filter(|(m, _)| *m == PackageManager::Apt)
+        .map(|(_, e)| e.name.clone())
+        .collect()
 }
 
 fn s(words: &[&str]) -> Vec<String> {
@@ -483,7 +492,7 @@ fn plan_one(manager: PackageManager, e: PackageEntry) -> Result<PackagePlan, Pla
         install: vec![(manager, e)],
         ..PackageDiff::default()
     };
-    PackagePlan::new(&diff, approval(), Path::new(HOME))
+    PackagePlan::new(&diff, approval(), Path::new(HOME), &BTreeSet::new())
 }
 
 /// A diff need not come from a parsed manifest: the plan checks every
@@ -551,7 +560,7 @@ fn hostile_names_and_versions_never_become_command_lines() {
         ..PackageDiff::default()
     };
     assert_eq!(
-        PackagePlan::new(&diff, approval(), Path::new("home")).unwrap_err(),
+        PackagePlan::new(&diff, approval(), Path::new("home"), &BTreeSet::new()).unwrap_err(),
         PlanError::Home
     );
     // Legal spellings that look odd stay one argument each.
@@ -658,7 +667,7 @@ async fn steps_run_in_the_documented_order() {
         ],
         ..PackageDiff::default()
     };
-    let plan = PackagePlan::new(&diff, approval(), Path::new(HOME)).unwrap();
+    let plan = PackagePlan::new(&diff, approval(), Path::new(HOME), &owned_all(&diff)).unwrap();
     assert_eq!(names(plan.installs()), ["Apt:jq", "Cargo:fd-find"]);
     assert_eq!(names(plan.removes()), ["Pip:black", "Apt:curl"]);
 }
@@ -725,7 +734,10 @@ async fn apt_outcomes_map_to_their_own_failures_and_are_never_retried() {
             refused("package_manager_unavailable"),
             FailureReason::ChannelUnavailable,
         ),
-        (refused("posture_violation"), FailureReason::Rejected),
+        (
+            refused("posture_violation"),
+            FailureReason::ChannelUnavailable,
+        ),
         (refused("budget_exhausted"), FailureReason::Rejected),
         (RunOutcome::new(RunStatus::Lost), FailureReason::Lost),
         (storage, FailureReason::Failed),
@@ -736,7 +748,9 @@ async fn apt_outcomes_map_to_their_own_failures_and_are_never_retried() {
             Call::Apt(j) if j.operation == AptOperation::Install => Some(answer.clone()),
             _ => None,
         });
-        let report = apply(&plan, &fake).await;
+        // Withdrawn: a channel that turns the run away fails it (with the
+        // channel merely closed it would be deferred, below).
+        let report = apply_recorded(&plan, &fake, AptChannel::Withdrawn, |_| Ok(())).await;
         assert_eq!(
             report.failure.as_ref().unwrap().reason,
             reason,
@@ -763,12 +777,12 @@ async fn apt_outcomes_map_to_their_own_failures_and_are_never_retried() {
         );
         assert_eq!(names(&undone.uncertain), ["Apt:jq"]);
     }
-    // A channel that is gone at `update` never reaches `install`.
+    // A withdrawn channel that is gone at `update` never reaches `install`.
     let plan = plan("", "[[apt]]\nname = \"jq\"");
     let fake = Fake::failing(&[], |call| {
         matches!(call, Call::Apt(_)).then(|| refused("package_manager_unavailable"))
     });
-    let report = apply(&plan, &fake).await;
+    let report = apply_recorded(&plan, &fake, AptChannel::Withdrawn, |_| Ok(())).await;
     assert_eq!(
         report.failure.unwrap().reason,
         FailureReason::ChannelUnavailable
@@ -956,7 +970,8 @@ async fn undo_never_removes_what_the_diff_did_not_newly_install() {
             ..pkg(PackageManager::Npm, "typescript")
         }, // declared before
     ];
-    // Even a report that says they were absent.
+    // The report's probes (`found`) say what was there before, and the undo
+    // goes by them and by the install steps that ran, not by `new`.
     for f in &mut forged.found {
         if f.package.name == "curl" || f.package.manager == PackageManager::Cargo {
             f.presence = Presence::Present;
@@ -1110,4 +1125,255 @@ fn reports_serialize_for_the_audit_record() {
     assert!(text.contains("\"reason\":\"lost\""), "{text}");
     let back: ApplyReport = serde_json::from_str(&text).unwrap();
     assert_eq!(back, report);
+}
+
+// ---------------------------------------------------------------------------
+// #225 review
+// ---------------------------------------------------------------------------
+
+/// Blocker: an apt package Andromeda did not install is never removed, so a
+/// change that once declared a package of the image (nftables) and drops it
+/// cannot take it, and its reverse dependencies, off the system.
+#[test]
+fn an_apt_package_andromeda_did_not_install_is_never_removed() {
+    let diff = PackagesToml::diff(
+        &manifest("[[apt]]\nname = \"nftables\"\n[[apt]]\nname = \"jq\""),
+        &manifest(""),
+    );
+    let owned: BTreeSet<String> = ["jq".to_owned()].into();
+    assert_eq!(
+        PackagePlan::new(&diff, approval(), Path::new(HOME), &owned).unwrap_err(),
+        PlanError::NotInstalledByAndromeda("nftables".into())
+    );
+    assert_eq!(
+        PackagePlan::validate_removals(&diff, &owned).unwrap_err(),
+        PlanError::NotInstalledByAndromeda("nftables".into())
+    );
+    assert_eq!(
+        PlanError::NotInstalledByAndromeda("x".into()).code(),
+        "manifest_invalid"
+    );
+    let all: BTreeSet<String> = ["jq".to_owned(), "nftables".to_owned()].into();
+    assert!(PackagePlan::new(&diff, approval(), Path::new(HOME), &all).is_ok());
+    // User-level removals are the tool account's own and need no owner.
+    let npm = PackagesToml::diff(&manifest("[[npm]]\nname = \"left-pad\""), &manifest(""));
+    assert!(PackagePlan::new(&npm, approval(), Path::new(HOME), &BTreeSet::new()).is_ok());
+}
+
+/// What the caller keeps with each generation: what applies installed,
+/// without what they removed.
+#[tokio::test]
+async fn the_owned_set_follows_what_applies_install_and_remove() {
+    let install = plan("", "[[apt]]\nname = \"jq\"\n[[apt]]\nname = \"curl\"");
+    let fake = Fake::new(&["apt:curl"]);
+    let report = apply(&install, &fake).await;
+    let owned = owned_after(&BTreeSet::from(["old".to_owned()]), &report);
+    // curl was there before: not Andromeda's.
+    assert_eq!(owned, BTreeSet::from(["jq".to_owned(), "old".to_owned()]));
+    let diff = PackagesToml::diff(&manifest("[[apt]]\nname = \"jq\""), &manifest(""));
+    let remove = PackagePlan::new(&diff, approval(), Path::new(HOME), &owned).unwrap();
+    let report = apply(&remove, &fake).await;
+    assert!(report.ok());
+    assert_eq!(
+        owned_after(&owned, &report),
+        BTreeSet::from(["old".to_owned()])
+    );
+}
+
+const MIXED_OLD: &str = "[[apt]]\nname = \"curl\"\n[[npm]]\nname = \"chalk\"";
+const MIXED_NEW: &str = "[[apt]]\nname = \"jq\"\n[[npm]]\nname = \"left-pad\"";
+
+fn apt_steps(report: &ApplyReport) -> Vec<AptOperation> {
+    report
+        .deferred
+        .iter()
+        .map(|s| match s {
+            Step::Apt { operation, .. } => *operation,
+            Step::Exec { .. } => panic!("a deferred step that is not apt"),
+        })
+        .collect()
+}
+
+/// The V11 decision: with the channel closed, the apt steps wait for the
+/// next start and the rest of the change goes in; a channel that turns a
+/// run away as closed (off, unavailable, the personal posture under
+/// `auto`) does the same; a withdrawn one fails.
+#[tokio::test]
+async fn a_closed_channel_defers_apt_to_the_next_start() {
+    let plan = plan(MIXED_OLD, MIXED_NEW);
+    let fake = Fake::new(&["apt:curl", "npm:chalk"]);
+    let report = apply_recorded(&plan, &fake, AptChannel::Closed, |_| Ok(())).await;
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(
+        apt_steps(&report),
+        [
+            AptOperation::Update,
+            AptOperation::Install,
+            AptOperation::Remove
+        ]
+    );
+    assert!(
+        fake.changes().iter().all(|c| matches!(c, Call::Exec(_))),
+        "no apt run"
+    );
+    assert!(fake.has("npm:left-pad") && !fake.has("npm:chalk"));
+    assert!(report.new.iter().all(|p| p.manager != PackageManager::Apt));
+
+    for code in ["package_manager_unavailable", "posture_violation"] {
+        let fake = Fake::failing(&["apt:curl", "npm:chalk"], move |call| match call {
+            Call::Apt(_) => Some(refused(code)),
+            Call::Exec(_) => None,
+        });
+        let report = apply_recorded(&plan, &fake, AptChannel::Available, |_| Ok(())).await;
+        assert!(report.ok(), "{code}: {report:?}");
+        assert_eq!(
+            apt_steps(&report),
+            [
+                AptOperation::Update,
+                AptOperation::Install,
+                AptOperation::Remove
+            ],
+            "{code}"
+        );
+        // Only the first apt run was tried; the rest waited without one.
+        let apt_runs = fake
+            .changes()
+            .iter()
+            .filter(|c| matches!(c, Call::Apt(_)))
+            .count();
+        assert_eq!(apt_runs, 1, "{code}");
+        assert!(fake.has("npm:left-pad"), "{code}");
+    }
+
+    let fake = Fake::failing(&["apt:curl"], |call| match call {
+        Call::Apt(_) => Some(refused("package_manager_unavailable")),
+        Call::Exec(_) => None,
+    });
+    let report = apply_recorded(&plan, &fake, AptChannel::Withdrawn, |_| Ok(())).await;
+    assert_eq!(
+        report.failure.unwrap().reason,
+        FailureReason::ChannelUnavailable
+    );
+    assert_eq!(report.deferred, Vec::<Step>::new());
+}
+
+/// Crash safety: the recorder sees the probes before the first step and the
+/// report after each step; one that fails stops the apply there.
+#[tokio::test]
+async fn the_recorder_sees_every_step_and_a_failing_one_stops_the_apply() {
+    let plan = plan(MIXED_OLD, MIXED_NEW);
+    let fake = Fake::new(&["apt:curl", "npm:chalk"]);
+    let mut seen: Vec<(usize, usize)> = Vec::new();
+    let report = apply_recorded(&plan, &fake, AptChannel::Available, |r| {
+        seen.push((r.found.len(), r.ran.len()));
+        Ok(())
+    })
+    .await;
+    assert!(report.ok());
+    let steps = plan.steps().len();
+    // Once before any step (the probes in), then once per step.
+    assert_eq!(seen.len(), steps + 1);
+    assert_eq!(seen[0], (plan.installs().len(), 0));
+    assert_eq!(seen.last().unwrap().1, steps);
+
+    let fake = Fake::new(&["apt:curl", "npm:chalk"]);
+    let mut calls = 0;
+    let report = apply_recorded(&plan, &fake, AptChannel::Available, |_| {
+        calls += 1;
+        if calls == 2 {
+            Err("disk full".into())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    assert!(!report.ok());
+    assert_eq!(report.not_recorded.as_deref(), Some("disk full"));
+    assert_eq!(report.ran.len(), 1, "stopped after the first step");
+    assert_eq!(report.not_run.len(), steps - 1);
+
+    // Not even the probes recorded: nothing runs.
+    let fake = Fake::new(&["apt:curl", "npm:chalk"]);
+    let report = apply_recorded(&plan, &fake, AptChannel::Available, |_| {
+        Err("no journal".into())
+    })
+    .await;
+    assert_eq!(report.ran.len(), 0);
+    assert_eq!(fake.changes().len(), 0);
+}
+
+/// A runner in another home than the plan's: nothing runs.
+#[tokio::test]
+async fn a_plan_for_another_home_runs_nothing() {
+    struct Elsewhere(Fake);
+    impl PackageRunner for Elsewhere {
+        fn apt(&self, job: &AptJob) -> impl Future<Output = RunOutcome> + Send {
+            self.0.apt(job)
+        }
+        fn exec(&self, job: &ExecJob) -> impl Future<Output = RunOutcome> + Send {
+            self.0.exec(job)
+        }
+        fn home(&self) -> Option<&Path> {
+            Some(Path::new("/home/other"))
+        }
+    }
+    let plan = plan(MIXED_OLD, MIXED_NEW);
+    let runner = Elsewhere(Fake::new(&[]));
+    let report = apply(&plan, &runner).await;
+    assert_eq!(report.failure.unwrap().reason, FailureReason::HomeMismatch);
+    assert_eq!(runner.0.calls().len(), 0);
+}
+
+/// `cargo uninstall` of a crate that is gone exits 101: an undo that runs
+/// twice is not a failure the second time.
+#[tokio::test]
+async fn a_second_undo_of_a_cargo_crate_is_no_failure() {
+    let plan = plan("", "[[cargo]]\nname = \"ripgrep\"");
+    let fake = Fake::new(&[]);
+    let report = apply(&plan, &fake).await;
+    assert!(undo(&plan, &report, &fake).await.complete());
+    let gone = Fake::failing(&[], |call| match call {
+        Call::Exec(j) if j.purpose == Purpose::Remove => Some(exited(
+            101,
+            "",
+            "error: package `ripgrep` is not installed\n",
+        )),
+        _ => None,
+    });
+    let again = undo(&plan, &report, &gone).await;
+    assert!(again.complete(), "{again:?}");
+    // Another failure of cargo still fails.
+    let broken = Fake::failing(&[], |call| match call {
+        Call::Exec(j) if j.purpose == Purpose::Remove => {
+            Some(exited(101, "", "error: permission denied\n"))
+        }
+        _ => None,
+    });
+    assert!(!undo(&plan, &report, &broken).await.complete());
+}
+
+/// The report T08-8 journals and reads back: its exact JSON, strict.
+#[tokio::test]
+async fn the_report_reads_back_as_written_and_strictly() {
+    let plan = plan(MIXED_OLD, MIXED_NEW);
+    let fake = Fake::new(&["apt:curl", "npm:chalk"]);
+    let report = apply_recorded(&plan, &fake, AptChannel::Closed, |_| Ok(())).await;
+    let text = serde_json::to_string_pretty(&report).unwrap();
+    let golden =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/package_apply_report.json");
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&golden, format!("{text}\n")).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&golden).unwrap(),
+        format!("{text}\n")
+    );
+    let back: ApplyReport = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, report);
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["surprise"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<ApplyReport>(value.clone()).is_err());
+    value.as_object_mut().unwrap().remove("surprise");
+    value["found"][0]["extra"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<ApplyReport>(value).is_err());
 }

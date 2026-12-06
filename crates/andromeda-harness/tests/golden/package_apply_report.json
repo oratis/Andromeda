@@ -1,0 +1,125 @@
+{
+  "found": [
+    {
+      "package": {
+        "manager": "apt",
+        "name": "jq"
+      },
+      "presence": "absent"
+    },
+    {
+      "package": {
+        "manager": "npm",
+        "name": "left-pad"
+      },
+      "presence": "absent"
+    }
+  ],
+  "ran": [
+    {
+      "step": {
+        "kind": "exec",
+        "operation": "install",
+        "package": {
+          "manager": "npm",
+          "name": "left-pad"
+        },
+        "argv": [
+          "npm",
+          "install",
+          "--prefix",
+          "/workspace/.home",
+          "--no-audit",
+          "--no-fund",
+          "--no-update-notifier",
+          "--",
+          "left-pad"
+        ]
+      },
+      "outcome": {
+        "status": {
+          "kind": "exec",
+          "reason": "exited",
+          "exit_code": 0,
+          "error": null
+        },
+        "stdout": {
+          "text": "",
+          "truncated": false
+        },
+        "stderr": {
+          "text": "",
+          "truncated": false
+        },
+        "audit_seq": null
+      }
+    },
+    {
+      "step": {
+        "kind": "exec",
+        "operation": "remove",
+        "package": {
+          "manager": "npm",
+          "name": "chalk"
+        },
+        "argv": [
+          "npm",
+          "uninstall",
+          "--prefix",
+          "/workspace/.home",
+          "--no-audit",
+          "--no-fund",
+          "--no-update-notifier",
+          "--",
+          "chalk"
+        ]
+      },
+      "outcome": {
+        "status": {
+          "kind": "exec",
+          "reason": "exited",
+          "exit_code": 0,
+          "error": null
+        },
+        "stdout": {
+          "text": "",
+          "truncated": false
+        },
+        "stderr": {
+          "text": "",
+          "truncated": false
+        },
+        "audit_seq": null
+      }
+    }
+  ],
+  "failure": null,
+  "not_run": [],
+  "new": [
+    {
+      "manager": "npm",
+      "name": "left-pad"
+    }
+  ],
+  "deferred": [
+    {
+      "kind": "apt",
+      "operation": "update",
+      "packages": []
+    },
+    {
+      "kind": "apt",
+      "operation": "install",
+      "packages": [
+        "jq"
+      ]
+    },
+    {
+      "kind": "apt",
+      "operation": "remove",
+      "packages": [
+        "curl"
+      ]
+    }
+  ]
+}
