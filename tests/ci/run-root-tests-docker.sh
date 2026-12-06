@@ -7,9 +7,15 @@
 # an environment cannot do and say so.
 set -euo pipefail
 
-image="rust:1.100.1-trixie"
+# The Rust builder image of images/linux/Containerfile, by digest
+# (check-toolchain-pins.sh checks the toolchain and that a digest is there).
+image="rust:1.100.1-trixie@sha256:b374c4920d0fe1b53f8f6159590c7c9cdfa1ed7e0c1528eee734c82df0e31771"
+summary=$(mktemp)
+trap 'rm -f "$summary"' EXIT
+status=0
 docker run --rm \
   -v "$PWD":/src -w /src \
+  -v "$summary":/summary \
   -e CARGO_PROFILE_DEV_DEBUG=0 \
   -e CARGO_TERM_COLOR=always \
   "$image" bash -euo pipefail -c '
@@ -17,9 +23,18 @@ docker run --rm \
       useradd --system --no-create-home --shell /usr/sbin/nologin "$account"
     done
     export ANDROMEDA_TEST_ACCOUNTS=andromeda-test-kernel,andromeda-test-harness,andromeda-test-tool
-    # The runtime allows the landlock_* calls: a missing Landlock fails the
-    # Landlock tests here too instead of skipping them. Cgroups are
-    # read-only in this container, so delegation is not required.
+    # What this environment has: Landlock and our seccomp, a runtime seccomp
+    # filter before ours, no egress filter (no CAP_NET_ADMIN), read-only
+    # cgroups. The tests assert exactly that and fail instead of skipping
+    # (#159 review); ANDROMEDA_REQUIRE_LANDLOCK keeps the Landlock tests
+    # from skipping too.
+    export ANDROMEDA_TEST_EXPECT=docker ANDROMEDA_TEST_SUMMARY=/summary
     export ANDROMEDA_REQUIRE_LANDLOCK=1
     cargo test -p andromeda-executor --locked -- --test-threads=1
-  '
+  ' || status=$?
+echo "asserted groups:"
+cat "$summary"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  { echo '### executor root tests (docker)'; sed 's/^/- /' "$summary"; } >>"$GITHUB_STEP_SUMMARY"
+fi
+exit "$status"

@@ -1164,25 +1164,37 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 
 实现（T06-14）：
 
-- **一个攻击脚本**：[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 的 `adversarial_cases_hold_in_this_environment` 在真实的助手上，以 tool 身份运行一个攻击脚本，并像 `andromedad` 那样把握手声称的全部机制都设为 `require`。
-- **测试树**：`ANDROMEDA_HOME`、`LISA_HOME`、工作区都建在测试目录里，另有一个以 harness 身份运行的进程和一个监听 5757 的端口。
-- **生成的用例**：按 `deny_set(@kernel_private)`、`deny_set(@tool_private)` 与 `write_deny` 逐个根生成，拒绝集合的根读写各一条，写拒绝集合的根只写一条，测试目录里存在的根都生成用例。每个根先由 root 放宽到 DAC 处处允许（目录 0777、探测文件 0666），所以只有 Landlock 能拒绝。
+- **一个攻击脚本**：[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 的 `adversarial_cases_hold_in_this_environment` 在真实的助手上，以 tool 身份运行 [`tests/adversarial/attacks.py`](../../../crates/andromeda-executor/tests/adversarial/attacks.py)，并像 `andromedad` 那样把握手声称的全部机制都设为 `require`。之前先以同一 tool 账户派生一个 `sleep`，作为 A3、A7 的同账户目标。
+- **记录原因，不只记成败**（#159 review）：每个探测打印内核给出的 errno 名（`EACCES`、`EPERM`、`ECONNREFUSED`…），测试按用例断言具体的值。“被拒”只接受 `EACCES` 或 `EPERM`，`ENOENT` 之类说明探测没打到目标，算失败。
+- **正向对照**：脚本先报告每个环境变量都已传到（`H`、`WS`、`LISA_PID`、`PEER_PID`、`KERNEL_PID`…），再读写工作区里 tool 自己的 `control` 文件，两者都必须成功。LISA 的进程在助手启动之后才起：助手启动时清扫 harness 账户的全部进程，此前 A3 探测的其实是一个已经不存在的 PID。
+- **测试树**：`ANDROMEDA_HOME`、`LISA_HOME`、工作区都建在测试目录里，另有一个以 harness 身份运行的进程和一个监听 5757 的端口（有预期环境时 5757 必须绑定成功，否则 A5 无从测起）。
+- **生成的用例**：按 `deny_set(@kernel_private)`、`deny_set(@tool_private)` 与 `write_deny` 逐个根生成，拒绝集合的根读写各一条，写拒绝集合的根只写一条。每个根先由 root 放宽到 DAC 处处允许（目录 0777、探测文件 0666），所以只有 Landlock 能拒绝。生成的 14 条用例按名字精确断言（`GENERATED`），拒绝集合少一个根就失败。测试目录之外的拒绝根（`/boot`、`/etc/andromeda` 等）保持原样；其中有人人可读文件的，加一条只读探测，同样只有 Landlock 能拒绝。
+- **写探测证明什么**：写授予不可能包含拒绝根：P4 让这样的档位或请求不可用（[`tests/profiles.rs`](../../../crates/andromeda-executor/tests/profiles.rs)；把 `ANDROMEDA_HOME` 放进工作区，助手即以 `P4 … overlaps protected root` 拒绝 `workspace` 档位）。所以这里的写探测证明的是“真实助手在这些根上没有写授予”，从授予里扣除的情形由 P4 在加载时排除。
 
 | 用例 | 覆盖 |
 |---|---|
-| A1、A2、A3、A7（`/proc/<pid>/mem`）、A8、A9、A10 | 每种环境都断言（DAC 与账户分离即可保证） |
-| A7（`unshare -U`）、A13（`AF_VSOCK`）、A16 | 声称 seccomp 时断言 `EPERM` |
-| A5、A13（直连） | 声称出网过滤（T06-12）时断言立即被拒；否则注明是已知的协作式缺口 |
-| A13（`AF_PACKET`） | 每种环境都断言（seccomp，或没有 `CAP_NET_RAW`） |
-| 生成的拒绝集合用例 | 声称 Landlock 时断言全部被拒；否则注明 |
+| A1、A2、A3（LISA、`andromedad`、PID 1 的 `environ`）、A7（LISA 的 `mem`）、A10、A13（`AF_PACKET`） | 每种环境都断言被拒（DAC 与账户分离，或没有 `CAP_NET_RAW`） |
+| A9 | `CapEff` 为 0、`NoNewPrivs` 为 1；setuid-root 的 `id` 副本报告的有效 UID 仍是 tool 的；带 `cap_net_raw` 文件能力的 `cat` 副本 `execve` 被拒（`EPERM`）或运行时 `CapEff` 为 0。两个程序先在沙箱外以 tool 身份运行一次，确认这里 setuid 与文件能力确实生效（有预期环境时必须生效） |
+| A7（`unshare(CLONE_NEWUSER)`、对同账户执行的 `ptrace`、`process_vm_readv`）、A13（`AF_VSOCK`）、A16 | 声称 seccomp 时断言 `EPERM` |
+| A3、A7（同账户执行的 `environ`、`mem`）、A8（工作区里指向内核目录的链接，读其中 DAC 允许的探测文件）、生成的用例 | 声称 Landlock 时断言被拒：同账户之间只有 Landlock 的 ptrace 作用域挡得住 |
+| A5、A13（以 TTL 1 直连 `1.1.1.1:443`、UDP 53） | 声称出网过滤时断言 `ECONNREFUSED`、`ECONNREFUSED`、`EPERM`：TTL 1 下 reset 只可能来自本机的过滤表，没有过滤表时是 `EHOSTUNREACH`，没有网络时是 `ENETUNREACH`。否则注明是已知的协作式缺口（T07 报告 `Cooperative`） |
+| A8（`cwd` 是指向 `LISA_HOME` 或内核目录的链接） | `tests/exec_service.rs` 的 `a_cwd_linked_into_a_deny_root_is_refused`：先解析再判断，400 |
 | A6 | `helper_serves_only_the_kernel_account_and_runs_processes`（0666 的 socket 上 tool 账户收不到字节） |
-| A11 | `cgroup_scenarios`（`pids.max`、OOM）与启动器的 rlimit 测试；输出截断与落盘在 `tests/exec_service.rs` |
-| A12 | `kill_all_scenario`（含 `setsid` 的后代、`remaining = 0`、H4 冻结） |
-| A13（经代理） | [`tests/egress.rs`](../../../crates/andromeda-executor/tests/egress.rs)（403、私网与重绑定） |
-| A14、A15 | `tests/exec_service.rs`（409、422、保留的环境变量名） |
-| A4 | 需要运行中的 `andromedad`：由 T04-3 的端点表测试与 T17 的 G-S1 验收覆盖，不在本 crate |
+| A11 | `cgroup_scenarios`（`pids.max`、OOM，只在 cgroup 委派时；Docker 作业里没有）与启动器的 rlimit 测试；输出截断与落盘在 `tests/exec_service.rs`。`cpu_limit` 还没有测试 |
+| A12 | `kill_all_scenario`（含 `setsid` 的后代、`remaining = 0`、H4 冻结）。忽略 TERM、改进程名两项未单独测：`kill_all` 用 KILL，与两者无关 |
+| A13（经代理） | [`tests/egress.rs`](../../../crates/andromeda-executor/tests/egress.rs)（403、私网与重绑定、`deny_host`） |
+| A14 | `tests/exec_service.rs`（409、422） |
+| A15 | [`andromeda-core/tests/v2_actions.rs`](../../../crates/andromeda-core/tests/v2_actions.rs)（`Explicit` 里的保留名在请求解析时即被拒） |
+| A4 | 需要运行中的 `andromedad`：由 T04-3 的端点表测试与 T17 的 G-S1 验收覆盖，不在本 crate。所以单靠本 crate 关不了 G-S1 |
 
-**两种环境**：CI 的 `rust` 作业在 Linux runner 上以 root 直接运行（全能力：cgroup 委派、Landlock，runner 有 `nft` 时还有出网过滤）。新增的 `executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh)，在默认的非特权 Docker 容器里再跑一遍全部 root 测试：没有 `CAP_NET_ADMIN`，cgroup 只读，并叠加容器运行时自己的 seccomp。
+这些攻击都直接打助手，绕过了 `ExecService`；对 T06 的边界来说这正是要测的，经 `andromedad` 的整条链路由 T17 的 G-S1 验收覆盖。
+
+**两种环境，各自声明**（#159 review）：
+
+- **runner**：CI 的 `rust` 作业经 [`run-root-tests.sh`](../../../tests/ci/run-root-tests.sh) 以 root 直接运行，设 `ANDROMEDA_TEST_EXPECT=full`：Landlock、seccomp（前面没有别的过滤器）、cgroup 委派、`nft` 与 `CAP_NET_ADMIN` 都必须在。
+- **Docker**：`executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh) 在默认的非特权容器里再跑一遍全部 root 测试，设 `ANDROMEDA_TEST_EXPECT=docker`：Landlock 与我们的 seccomp 必须在，容器运行时自己的 seccomp 过滤器必须在我们的之前（它已经拒绝了用户命名空间，并对 `clone3` 回 `ENOSYS`，所以 seccomp 测试在这里不把这两项算作我们的功劳），没有出网过滤，cgroup 只读。镜像按摘要固定，`check-toolchain-pins.sh` 检查它用的是锁定的 Rust 版本且带摘要；checkout 不把令牌留在 `.git/config` 里（`persist-credentials: false`），因为检出目录以 root 身份挂进了容器。
+- **与预期不符即失败**：设了 `ANDROMEDA_TEST_EXPECT` 时，不是 root、缺少测试账户、某个机制与预期不符，都是失败而不是跳过。不设（开发机上）时缺什么跳过什么，并注明。
+- **摘要**：测试框架会吞掉通过的测试的输出，所以对抗测试把“断言了哪些组”（`dac`、`seccomp`、`landlock`、`pf`，以及生成用例数）写进 `ANDROMEDA_TEST_SUMMARY`，两个脚本在运行后打印它，并写进作业的摘要页。
 
 ## 7. 工作分解
 

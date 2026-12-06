@@ -22,6 +22,10 @@ if [[ -z ${ANDROMEDA_TEST_ACCOUNTS:-} ]]; then
   ANDROMEDA_TEST_ACCOUNTS="$(id -un),andromeda-test-harness,andromeda-test-tool"
 fi
 
+summary=$(mktemp)
+chmod 0666 "$summary"
+trap 'rm -f "$summary"' EXIT
+status=0
 for spec in "$@"; do
   package=${spec%%:*}
   test_name=${spec#*:}
@@ -39,8 +43,16 @@ print(paths[0])
 ' "$test_name"
   )
   echo "running $package/$test_name as root: $binary"
-  # A runner without Landlock or cgroup delegation fails those tests
-  # instead of skipping them (T06 §6): the runner is root on cgroup v2.
+  # The runner has every mechanism: Landlock, seccomp with no filter
+  # before ours, cgroup v2 delegation, nft with CAP_NET_ADMIN. The tests
+  # assert exactly that and fail instead of skipping (T06 §6, #159 review).
   sudo -n env ANDROMEDA_REQUIRE_LANDLOCK=1 ANDROMEDA_REQUIRE_CGROUP=1 \
-    ANDROMEDA_TEST_ACCOUNTS="$ANDROMEDA_TEST_ACCOUNTS" "$binary" --test-threads=1
+    ANDROMEDA_TEST_EXPECT=full ANDROMEDA_TEST_SUMMARY="$summary" \
+    ANDROMEDA_TEST_ACCOUNTS="$ANDROMEDA_TEST_ACCOUNTS" "$binary" --test-threads=1 || status=$?
 done
+echo "asserted groups:"
+cat "$summary"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  { echo '### executor root tests (runner)'; sed 's/^/- /' "$summary"; } >>"$GITHUB_STEP_SUMMARY"
+fi
+exit "$status"

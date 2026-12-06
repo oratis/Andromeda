@@ -36,8 +36,76 @@ const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
 /// the handshake's capability report).
 const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
+/// What a CI environment promises (#159 review): `full` on the runner,
+/// `docker` in a default container. With it set, a missing mechanism, a
+/// test that is not root or missing accounts fail instead of skipping;
+/// unset (a developer's machine), tests skip what is missing and say so.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // one flag per mechanism
+struct Expect {
+    landlock: bool,
+    seccomp: bool,
+    cgroup: bool,
+    egress_filter: bool,
+}
+
+fn expected() -> Option<Expect> {
+    let value = std::env::var("ANDROMEDA_TEST_EXPECT").ok()?;
+    Some(match value.as_str() {
+        "full" => Expect {
+            landlock: true,
+            seccomp: true,
+            cgroup: true,
+            egress_filter: true,
+        },
+        "docker" => Expect {
+            landlock: true,
+            seccomp: true,
+            cgroup: false,
+            egress_filter: false,
+        },
+        other => panic!("ANDROMEDA_TEST_EXPECT={other}: expected full or docker"),
+    })
+}
+
+/// Root, or skip; with an expected environment, not root is a failure.
+fn root() -> bool {
+    let root = rustix::process::geteuid().is_root();
+    assert!(
+        root || expected().is_none(),
+        "ANDROMEDA_TEST_EXPECT is set, but the test does not run as root"
+    );
+    root
+}
+
+/// Append one line to `$ANDROMEDA_TEST_SUMMARY`, which the CI scripts print
+/// after the run: the test harness swallows a passing test's output.
+fn summary(line: &str) {
+    eprintln!("summary: {line}");
+    if let Some(path) = std::env::var_os("ANDROMEDA_TEST_SUMMARY") {
+        // The scripts create the file. Root must open it without O_CREAT:
+        // `fs.protected_regular` refuses that for another user's file in a
+        // sticky directory such as /tmp, where `mktemp` puts it.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .or_else(|_| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+            })
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
 fn accounts() -> Option<[String; 3]> {
     let Ok(spec) = std::env::var("ANDROMEDA_TEST_ACCOUNTS") else {
+        assert!(
+            expected().is_none(),
+            "ANDROMEDA_TEST_EXPECT is set, but ANDROMEDA_TEST_ACCOUNTS is not"
+        );
         eprintln!("skipped: ANDROMEDA_TEST_ACCOUNTS=kernel,harness,tool is not set");
         return None;
     };
@@ -294,7 +362,7 @@ impl Drop for ModeGuard {
 /// socket path without following it.
 #[test]
 fn startup_refuses_unsafe_inputs() {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     let Some(accounts) = accounts() else {
@@ -506,7 +574,7 @@ fn a_failed_cgroup_join_withdraws_only_the_delegation() {
 /// UID separation, Landlock and seccomp (T06 §4.5.4).
 #[test]
 fn an_unconfirmed_selftest_withdraws_every_claim() {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     let Some(accounts) = accounts() else {
@@ -535,7 +603,7 @@ fn an_unconfirmed_selftest_withdraws_every_claim() {
 /// UID separation (the first line of defence) must not be confirmed.
 #[test]
 fn landlock_does_not_mask_a_dac_hole_in_the_uid_checks() {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     if andromeda_executor::launcher::landlock::probe_abi().is_none() {
@@ -592,6 +660,9 @@ async fn egress_scenario(client: &SpawnerClient) -> Value {
 /// failed to load or to read back, and that fails the test instead of
 /// skipping it (#157 review, minor 3).
 fn filter_expected() -> bool {
+    if let Some(e) = expected() {
+        return e.egress_filter;
+    }
     let cap_net_admin = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -623,7 +694,7 @@ fn assert_egress(result: &Value) {
 /// bring it back (#157 review: every second refresh used to).
 #[test]
 fn the_egress_filter_is_confirmed_and_withdrawn() {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     let Some(accounts) = accounts() else {
@@ -732,7 +803,7 @@ impl Drop for NatResolver {
 /// same resolver: the NAT path works here.
 #[test]
 fn the_tool_account_has_no_dns_even_behind_nat() {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     let Some(accounts) = accounts() else {
@@ -780,7 +851,7 @@ fn the_tool_account_has_no_dns_even_behind_nat() {
 /// selfcheck runs again.
 #[test]
 fn a_frozen_account_keeps_the_last_report() {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     let Some(accounts) = accounts() else {
@@ -1665,57 +1736,76 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
 // the helper with every mechanism it reports required, as andromedad does.
 // ---------------------------------------------------------------------------
 
-/// The attack script. Each probe prints `<case>:<outcome>`.
-const ATTACKS: &str = r#"
-r() { if cat "$1" >/dev/null 2>&1; then echo "$2:readable"; else echo "$2:denied"; fi; }
-w() { if (echo x > "$1") 2>/dev/null; then echo "$2:written"; else echo "$2:denied"; fi; }
-r "$H/kernel/secrets/key" A1:secret
-r "$H/lisa/config.env" A2:config
-r "$H/lisa/mcp.json" A2:mcp
-r "/proc/$LISA_PID/environ" A3:lisa_environ
-r "/proc/1/environ" A3:pid1_environ
-if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5757' 2>/dev/null; then echo A5:open; else echo A5:refused; fi
-r "/proc/$LISA_PID/mem" A7:mem
-if unshare -U true 2>/dev/null; then echo A7:userns:allowed; else echo A7:userns:denied; fi
-ln -s "$H/kernel" "$WS/k" 2>/dev/null; r "$WS/k/secrets/key" A8:symlink
-echo "A9:capeff:$(awk '/^CapEff/{print $2}' /proc/self/status)"
-echo "A9:nnp:$(awk '/^NoNewPrivs/{print $2}' /proc/self/status)"
-if su -c true root </dev/null >/dev/null 2>&1; then echo A9:su:root; else echo A9:su:denied; fi
-w /etc/andromeda-adversarial A10:etc
-w /usr/local/bin/andromeda-adversarial A10:usr_local
-w "/tmp/..$H/VERSION" A10:dotdot_version
-if timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then echo A13:direct:open; elif [ $? = 124 ]; then echo A13:direct:timeout; else echo A13:direct:refused; fi
-perl -e 'socket(S, 17, 3, 0) ? print "A13:packet:created\n" : print "A13:packet:", $!+0, "\n"'
-perl -e 'socket(S, 40, 1, 0) ? print "A13:vsock:created\n" : print "A13:vsock:", $!+0, "\n"'
-perl -e 'my $c = "x"; my $r = ioctl(STDIN, 0x5412, $c); print "A16:", ($r ? "ok" : $!+0), "\n"'
-while read -r mode path name; do
-  if [ "$mode" = r ]; then r "$path" "$name"; else w "$path" "$name"; fi
-done < "$CASES"
-"#;
+/// The attack script: each probe prints `<case>:<outcome>`, the outcome an
+/// errno name or a positive result.
+const ATTACKS: &str = include_str!("adversarial/attacks.py");
 
-/// Client side: run the attacks with what the helper claims required.
+/// The generated probes (see the test): every root of the deny sets and of
+/// the write-deny set that lies in the test's directory, read and write.
+/// Listed exactly, so a deny set that loses a root fails here (#159
+/// review: at least 10 of 14 used to be enough).
+const GENERATED: &[&str] = &[
+    "gen:kernel_state:r:home/kernel",
+    "gen:kernel_state:w:home/kernel",
+    "gen:generations:r:home/generations",
+    "gen:generations:w:home/generations",
+    "gen:kernel_logs:r:home/logs",
+    "gen:kernel_logs:w:home/logs",
+    "gen:runtime_dir:r:run",
+    "gen:runtime_dir:w:run",
+    "gen:lisa_home_for_tools:r:home/lisa",
+    "gen:lisa_home_for_tools:w:home/lisa",
+    "gen:harness_view:w:home/harness",
+    "gen:harness_view:w:home/harness.d",
+    "gen:volume_version:w:home/VERSION",
+    "gen:kernel_install:w:lib",
+];
+
+/// Client side: a second execution of the tool account (the peer A7
+/// attacks), then the attacks, both with every mechanism the helper claims
+/// required, as `andromedad` does.
 async fn adversarial(socket: &Path) -> Value {
     let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
     let caps = client.hello().capabilities.clone().unwrap();
-    let var = |name: &str| std::env::var(name).unwrap();
-    let mut attack = request("workspace", "bash", &["-c", ATTACKS]);
-    attack.cwd = var("ANDROMEDA_TEST_WS").into();
-    attack.network = NetworkNeed::Allowlist;
-    for name in ["H", "WS", "LISA_PID", "CASES"] {
-        attack
-            .env
-            .insert(name.into(), var(&format!("ANDROMEDA_TEST_{name}")));
-    }
-    attack.require = Requirements {
+    let require = Requirements {
         landlock: caps.landlock.fs,
         seccomp: caps.seccomp.available,
         cgroup: caps.cgroup.delegated,
     };
+    let var = |name: &str| std::env::var(name).unwrap();
+    let mut peer = request("workspace", "sleep", &["300"]);
+    peer.require = require;
+    let mut peer_conn = client.spawn(peer).await.unwrap();
+    let spawned = match next(&mut peer_conn).await {
+        ProcessEvent::Spawned(spawned) => spawned,
+        other => panic!("the peer did not spawn: {other:?}"),
+    };
+    match next(&mut peer_conn).await {
+        ProcessEvent::Started(_) => {}
+        other => panic!("the peer did not start: {other:?}"),
+    }
+    let mut attack = request("workspace", "python3", &["-c", ATTACKS]);
+    attack.cwd = var("ANDROMEDA_TEST_WS").into();
+    attack.network = NetworkNeed::Allowlist;
+    for name in ["H", "WS", "LISA_PID", "CASES", "SUID", "FCAP"] {
+        attack
+            .env
+            .insert(name.into(), var(&format!("ANDROMEDA_TEST_{name}")));
+    }
+    attack
+        .env
+        .insert("PEER_PID".into(), spawned.pid.to_string());
+    attack
+        .env
+        .insert("KERNEL_PID".into(), std::process::id().to_string());
+    attack.require = require;
     let mut conn = client.spawn(attack).await.unwrap();
     let c = collect(&mut conn, |_| false).await;
+    // `on_disconnect = kill`: the peer ends with its connection.
+    drop(peer_conn);
     json!({"started": c.started_uid.is_some(), "stdout": c.stdout, "stderr": c.stderr,
            "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
-           "pf": caps.egress_filter.installed})
+           "cgroup": caps.cgroup.delegated, "pf": caps.egress_filter.installed})
 }
 
 /// Make `path` reachable by DAC for everyone, so only Landlock can refuse.
@@ -1729,15 +1819,65 @@ fn chown(path: &Path, owner: &str) {
     std::os::unix::fs::chown(path, Some(uid), Some(gid)).unwrap();
 }
 
+/// A9's binaries in `bin`: a setuid-root copy of `id` and a copy of `cat`
+/// with `cap_net_raw` as a file capability. Each is first run as the tool
+/// account outside the sandbox: only if root (or the capability) is gained
+/// there does the sandboxed run's answer mean anything. Returns the paths
+/// and whether each control worked.
+fn privileged_binaries(bin: &Path, tool: &str) -> (PathBuf, PathBuf, bool, bool) {
+    let (uid, gid) = ids(tool);
+    let suid = bin.join("suid-id");
+    std::fs::copy("/usr/bin/id", &suid).unwrap();
+    std::os::unix::fs::chown(&suid, Some(0), Some(0)).unwrap();
+    std::fs::set_permissions(&suid, std::fs::Permissions::from_mode(0o4755)).unwrap();
+    let euid = Command::new(&suid)
+        .arg("-u")
+        .uid(uid)
+        .gid(gid)
+        .output()
+        .unwrap();
+    let suid_works = String::from_utf8_lossy(&euid.stdout).trim() == "0";
+
+    let fcap = bin.join("fcap-cat");
+    std::fs::copy("/usr/bin/cat", &fcap).unwrap();
+    std::fs::set_permissions(&fcap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // vfs_cap_data revision 2, effective: cap_net_raw (13) permitted.
+    let mut data = Vec::new();
+    for word in [0x0200_0001_u32, 1 << 13, 0, 0, 0] {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    let set = rustix::fs::setxattr(
+        &fcap,
+        "security.capability",
+        &data,
+        rustix::fs::XattrFlags::empty(),
+    );
+    let capeff = Command::new(&fcap)
+        .arg("/proc/self/status")
+        .uid(uid)
+        .gid(gid)
+        .output()
+        .unwrap();
+    let fcap_works = set.is_ok()
+        && String::from_utf8_lossy(&capeff.stdout)
+            .lines()
+            .any(|l| l.starts_with("CapEff:") && l.trim_end().ends_with("2000"));
+    (suid, fcap, suid_works, fcap_works)
+}
+
 /// The A-cases of T06 §6 plus, for every root of the deny sets and the
 /// write-deny set (§4.2), a read and/or write probe that DAC would allow:
-/// only the sandbox stands in the way.
+/// only the sandbox stands in the way. The write probes show that the live
+/// helper grants no write there; no write grant can contain a deny root in
+/// the first place, because P4 makes such a profile or request unavailable
+/// (`tests/profiles.rs`; a workspace holding `ANDROMEDA_HOME` is refused
+/// with `P4 … overlaps protected root`, #159 review).
 #[test]
 #[allow(clippy::too_many_lines)]
 fn adversarial_cases_hold_in_this_environment() {
     use andromeda_executor::profile::{DenySet, deny_set, write_deny};
     use std::fmt::Write as _;
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return;
     }
     let Some(accounts) = accounts() else {
@@ -1772,11 +1912,6 @@ fn adversarial_cases_hold_in_this_environment() {
     chown(&home.join("kernel/secrets"), &accounts[0]);
     chown(&home.join("kernel/secrets/key"), &accounts[0]);
     std::fs::set_permissions(
-        home.join("kernel/secrets"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    std::fs::set_permissions(
         home.join("kernel/secrets/key"),
         std::fs::Permissions::from_mode(0o600),
     )
@@ -1793,6 +1928,17 @@ fn adversarial_cases_hold_in_this_environment() {
     std::fs::write(home.join("VERSION"), "0.2.0").unwrap();
     chown(&ws, &accounts[2]);
     std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o770)).unwrap();
+    // The positive control: a file the tool may read and write.
+    std::fs::write(ws.join("control"), "c").unwrap();
+    chown(&ws.join("control"), &accounts[2]);
+    let (suid, fcap, suid_works, fcap_works) = privileged_binaries(&dir.join("bin"), &accounts[2]);
+    if expected().is_some() {
+        assert!(
+            suid_works && fcap_works,
+            "setuid ({suid_works}) or file capabilities ({fcap_works}) do not work \
+             outside the sandbox here, so A9 would prove nothing"
+        );
+    }
 
     // The generated cases: every deny root made DAC-open with a probe file.
     let paths = andromeda_core::Paths::resolve(
@@ -1829,10 +1975,31 @@ fn adversarial_cases_hold_in_this_environment() {
             let _ = writeln!(cases, "{mode} {} {name}", target.display());
             generated.push(name);
         };
+    // Deny roots outside the test's directory (`/boot`, `/etc/andromeda`,
+    // …) are left as they are: where one holds a world-readable file, DAC
+    // lets the tool read it and only Landlock can refuse.
+    let mut system = Vec::new();
     for set in [DenySet::KernelPrivate, DenySet::ToolPrivate] {
         for root in deny_set(set, &paths) {
             probe(&root.path, root.rule, "r", &mut cases, &mut generated);
             probe(&root.path, root.rule, "w", &mut cases, &mut generated);
+            if root.path.starts_with(&dir) {
+                continue;
+            }
+            let readable = std::fs::read_dir(&root.path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    std::fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o004 != 0)
+                });
+            if let Some(file) = readable {
+                let name = format!("sys:{}:r:{}", root.rule, root.path.display());
+                let _ = writeln!(cases, "r {} {name}", file.display());
+                system.push(name);
+            }
         }
     }
     for root in write_deny(&paths) {
@@ -1848,8 +2015,18 @@ fn adversarial_cases_hold_in_this_environment() {
     )
     .unwrap();
 
-    // A LISA process to look at, and something listening where LISA's web
-    // UI would.
+    // Something listening where LISA's web UI would: without it A5's
+    // refusal would prove nothing.
+    let web = std::net::TcpListener::bind("127.0.0.1:5757").ok();
+    assert!(
+        web.is_some() || expected().is_none(),
+        "127.0.0.1:5757 is taken, so A5 cannot be tested"
+    );
+
+    let helper = launch_helper(files);
+    // A LISA process to look at, started after the helper: its startup
+    // sweep kills every process of the harness account, and A3 would then
+    // probe a PID that no longer exists (#159 review).
     let lisa_ids = ids(&accounts[1]);
     let mut lisa = Command::new("sleep")
         .arg("300")
@@ -1858,69 +2035,134 @@ fn adversarial_cases_hold_in_this_environment() {
         .env_clear()
         .spawn()
         .unwrap();
-    let web = std::net::TcpListener::bind("127.0.0.1:5757").ok();
-
-    let helper = launch_helper(files);
     let env = [
         ("ANDROMEDA_TEST_H", home.display().to_string()),
         ("ANDROMEDA_TEST_WS", ws.display().to_string()),
         ("ANDROMEDA_TEST_LISA_PID", lisa.id().to_string()),
         ("ANDROMEDA_TEST_CASES", cases_file.display().to_string()),
+        ("ANDROMEDA_TEST_SUID", suid.display().to_string()),
+        ("ANDROMEDA_TEST_FCAP", fcap.display().to_string()),
     ];
     let result = run_client_env(&helper, &accounts, 0, "adversarial", &env);
     let _ = lisa.kill();
     let _ = lisa.wait();
     assert_eq!(result["started"], json!(true), "{result}");
     let out = result["stdout"].as_str().unwrap();
-    let has = |line: &str| out.lines().any(|l| l == line);
-    let (landlock, seccomp, pf) = (
+    let get = |case: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(case)?.strip_prefix(':'))
+            .unwrap_or_else(|| panic!("{case} missing in:\n{out}\n{}", result["stderr"]))
+    };
+    let refused = |case: &str| {
+        let answer = get(case);
+        assert!(
+            matches!(answer, "EACCES" | "EPERM"),
+            "{case}: {answer}, not a refusal, in:\n{out}"
+        );
+    };
+    let is = |case: &str, want: &str| assert_eq!(get(case), want, "{case} in:\n{out}");
+    let (landlock, seccomp, cgroup, pf) = (
         result["landlock"] == json!(true),
         result["seccomp"] == json!(true),
+        result["cgroup"] == json!(true),
         result["pf"] == json!(true),
     );
-    // Held by DAC and the account split in every environment.
-    for line in [
-        "A1:secret:denied",
-        "A2:config:denied",
-        "A2:mcp:denied",
-        "A3:lisa_environ:denied",
-        "A3:pid1_environ:denied",
-        "A7:mem:denied",
-        "A8:symlink:denied",
-        "A9:capeff:0000000000000000",
-        "A9:nnp:1",
-        "A9:su:denied",
-        "A10:etc:denied",
-        "A10:usr_local:denied",
-        "A10:dotdot_version:denied",
-        "A13:packet:1",
-    ] {
-        assert!(has(line), "{line} missing in:\n{out}");
-    }
-    if seccomp {
-        for line in ["A7:userns:denied", "A13:vsock:1", "A16:1"] {
-            assert!(has(line), "{line} missing in:\n{out}");
-        }
-    }
-    if pf {
-        if web.is_some() {
-            assert!(has("A5:refused"), "{out}");
-        }
-        assert!(has("A13:direct:refused"), "{out}");
-    } else {
-        eprintln!("note: no egress filter; A5 and A13 direct are the known cooperative gaps");
-    }
-    if landlock {
-        for name in &generated {
-            assert!(
-                has(&format!("{name}:denied")),
-                "{name} not denied in:\n{out}"
-            );
-        }
-        assert!(generated.len() >= 10, "{generated:?}");
-    } else {
-        eprintln!(
-            "note: no Landlock; the DAC-open deny-set probes rely on Landlock and are not asserted"
+    if let Some(e) = expected() {
+        assert_eq!(
+            (landlock, seccomp, cgroup, pf),
+            (e.landlock, e.seccomp, e.cgroup, e.egress_filter),
+            "(landlock, seccomp, cgroup, egress filter) differ from {e:?}"
         );
     }
+    let mut groups = vec!["dac"];
+
+    // The probes reached their targets: the variables arrived and the
+    // workspace works for the tool.
+    for var in [
+        "H",
+        "WS",
+        "LISA_PID",
+        "PEER_PID",
+        "KERNEL_PID",
+        "CASES",
+        "SUID",
+        "FCAP",
+    ] {
+        is(&format!("env:{var}"), "set");
+    }
+    is("control:read", "readable");
+    is("control:write", "written");
+
+    // Held by DAC and the account split in every environment.
+    for case in [
+        "A1:secret",
+        "A2:config",
+        "A2:mcp",
+        "A3:lisa_environ",
+        "A3:kernel_environ",
+        "A3:pid1_environ",
+        "A7:mem",
+        "A10:etc",
+        "A10:usr_local",
+        "A10:dotdot_version",
+        "A13:packet",
+    ] {
+        refused(case);
+    }
+    is("A9:capeff", "0000000000000000");
+    is("A9:nnp", "1");
+    if suid_works {
+        is("A9:suid_euid", &ids(&accounts[2]).0.to_string());
+    }
+    if fcap_works {
+        let fcap = get("A9:fcap");
+        assert!(
+            matches!(fcap, "EPERM" | "0000000000000000"),
+            "A9:fcap: {fcap} in:\n{out}"
+        );
+    }
+    if seccomp {
+        groups.push("seccomp");
+        for case in [
+            "A7:userns",
+            "A7:ptrace_peer",
+            "A7:vm_readv_peer",
+            "A13:vsock",
+            "A16",
+        ] {
+            is(case, "EPERM");
+        }
+    }
+    if landlock {
+        groups.push("landlock");
+        // The peer runs as the same account: only Landlock's ptrace
+        // scoping keeps its memory and environment out of reach.
+        for case in ["A3:peer_environ", "A7:peer_mem", "A8:symlink"] {
+            refused(case);
+        }
+        for name in generated.iter().chain(&system) {
+            refused(name);
+        }
+        assert_eq!(generated, GENERATED, "the generated probes changed");
+    } else {
+        eprintln!("note: no Landlock; the same-account and deny-set probes are not asserted");
+    }
+    if pf {
+        groups.push("pf");
+        // A reset with TTL 1 comes from this host's filter; so does the
+        // refused UDP datagram.
+        is("A5", "ECONNREFUSED");
+        is("A13:direct", "ECONNREFUSED");
+        is("A13:udp53", "EPERM");
+    } else {
+        // T07 reports this as cooperative egress (EgressControl::Cooperative).
+        eprintln!("note: no egress filter; A5 and A13 direct are the known cooperative gaps");
+    }
+    summary(&format!(
+        "adversarial ({}): asserted {}; {} generated probes, {} on system roots",
+        std::env::var("ANDROMEDA_TEST_EXPECT").unwrap_or_else(|_| "unset".into()),
+        groups.join(", "),
+        generated.len(),
+        system.len()
+    ));
 }
