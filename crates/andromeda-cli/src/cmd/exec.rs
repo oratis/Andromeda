@@ -121,10 +121,17 @@ fn leave(code: i32) -> ! {
 
 /// Terminal replies to queries in the command's output would otherwise be
 /// read by the operator's shell once the CLI exits (#257 review; the PTY
-/// client's rule, T06-18). Only on a terminal.
+/// client's rule, T06-18). Only on a terminal, and never from a background
+/// job of it (`andromeda exec … &`): there SIGTTOU would stop the CLI
+/// instead of letting it exit, and the flush would empty what was typed to
+/// the foreground shell (#257 re-review). A terminal that is not the
+/// controlling one sends no SIGTTOU (`tcgetpgrp` fails), and is flushed.
+/// Best effort: a reply still on its way is not waited for.
 fn flush_typed_input() {
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
+    let background =
+        rustix::termios::tcgetpgrp(&stdin).is_ok_and(|group| group != rustix::process::getpgrp());
+    if stdin.is_terminal() && !background {
         let _ = rustix::termios::tcflush(&stdin, rustix::termios::QueueSelector::IFlush);
     }
 }

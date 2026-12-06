@@ -483,6 +483,7 @@ andromeda exec [--cwd <DIR>] [--env <K=V|NAME>]… [--network none|gateway_only|
   解不开的 `data_b64` 是协议错误，退出 125，不悄悄丢掉（#257 评审后）。
   原样输出意味着命令的输出能向终端发查询（DECRQSS、标题查询），终端的回答会进输入队列；CLI 从不读 stdin，所以 stdin 是终端时，CLI 在每条退出路径上先 `tcflush(TCIFLUSH)` 丢掉没读的输入，
   回答不会在 CLI 退出后被 shell 当成按键（#257 评审后，与 T06-18 的 PTY 客户端同一条规则；代价是命令运行期间提前敲的字也会被丢掉）。
+  后台作业（`andromeda exec … &`）不冲刷：从后台进程组冲刷控制终端会收到 SIGTTOU 而停住，还会清掉前台 shell 已敲的字（#257 复审后）。这只是尽力而为：最后时刻发出的查询，其回答可能在冲刷之后才到。
   CLI 自己说的话（截断与落盘位置、非正常结束的原因、启动失败、信号已发出）走消息目录，其中来自守护进程的字段先过 `sanitize_line`。
   `--json` 时 stdout 逐行原样输出事件（`NdjsonStream::next_line` 交出收到的字节，不重新序列化），stderr 不加人读文字。
   截断提示受 `-q` 压制；非正常结束（`timeout`、`oom`、`stopped` 等）与启动失败的说明不受 `-q` 影响。
