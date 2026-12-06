@@ -231,7 +231,7 @@ global = true
   一个安装的身份是“管理器 + 按该管理器比较的名字（pip 按 PEP 503 归一；npm 区分大小写，因为 `JSONStream` 这类旧的大小写混合包与小写名是两个包；apt、pkg、cargo 不分大小写）+ npm 的 `global`”，同一身份只能声明一次。
   `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
-- **留给 T08-6**：档位名是否属于 harness 可用的档位；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；`diff` 目前是 O(n·m) 的比较，清单数量与大小的上限随 T08-6 一起定。
+- **留给 T08-6**（已在 T08-6 完成，见 §4.7）：档位名是否属于 harness 可用的档位（接缝 `tool_profiles`）；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；清单数量的上限（`packages.toml` 至多 1024 项，工具、服务、日程各至多 256、64、64 个）。`diff` 按身份建表比较，单文件 2 MiB 的上限也限住了它的规模。
 
 ### 4.4 磁盘布局
 
@@ -469,6 +469,62 @@ proposed … approved ─提出者撤回─► withdrawn
 - **暂存的内容**：提出时就存进对象库。等待批准超过清理宽限期的变更，由 T08-7 把仍有效的变更的摘要作为根传给 `prune`（§4.10 的 T08-15），否则内容会在批准前被回收。待定变更的数量上限（§4.12，64 个）同样由 T08-7 执行。
 - **线上格式**：请求与提案见 [`tests/golden/change_request.json`](../../../crates/andromeda-harness/tests/golden/change_request.json) 与 [`tests/golden/proposal.json`](../../../crates/andromeda-harness/tests/golden/proposal.json)；每一层（包括每个操作内部）都拒绝未知字段。
 - **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。出厂层里读不出的文件或符号链接是错误，不当作"不存在"去生成删除。
+
+**实现（T08-6，V5–V12）**：[`change/validate/`](../../../crates/andromeda-harness/src/change/validate/mod.rs)，测试在 [`tests/validate.rs`](../../../crates/andromeda-harness/tests/validate.rs)。
+
+- **`validate(store, layout, &mut proposal, &validators)`**：对提案生效后的内容按序跑 V5–V12。
+  - **看的是树，不是操作**：旧树是基础代际；新树是基础代际的覆盖按应用（T08-8）的规则叠上各操作，再按物化（T08-4）的规则展开。被检查的文件 = 提案 put 的路径 ∪ 两棵树里内容或权限位不同的路径（删除一个覆盖文件可能让出厂目录重新出现）。
+  - **结果**：`Validation { ok, findings }`，即 §4.5 的 `validation`。遇到第一个 error 级发现即停，`ok = false`，提案原样不动，由 T08-7 转 `rejected`；全部通过时补全归类并调用 `seal()`。警告（`secret_missing`、`cost_budget_without_pricing`、T05 的发现）不影响 `ok`。
+- **V5**：
+  - `harness.toml`、`packages.toml`、`tools/<name>/tool.toml` 用本模块的解析器；`entry.argv`、`selftest.argv` 各自合计不超过 core 的 `MAX_ARGV_BYTES`；`packages.toml` 至多 1024 项。
+  - `models/*`、`policy/*.toml`、`services/*.toml` 任一文件变化时，整层交给接缝检查。
+  - `schedules/*.toml`、`ui/**/*.toml` 先查 TOML 语法（`ui/` 的其余规则属 T08-16）。
+  - LISA 域：`mcp.json` 与插件的 `.mcp.json` 必须是服务器表；带 `url` 的服务器必须能唯一读出主机，HTTP 类却没有 `url` 的拒绝。`channels.json` 的每个通道必须能说出所到的主机。`heartbeat.json` 必须有 `tasks` 数组。三者的 `${VAR}` 不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`（T11 §4.12）。
+  - **URL 的主机**（`url_host`）：协议只能是 `http`、`https`、`ws`、`wss` 且后接 `//`，端口只能是数字，主机须通过 `HostPattern::exact`（字母、数字、`-`、`.` 或 IP 地址）。所以带用户信息、反斜杠、百分号、空白或控制字符的读不出主机，一律拒绝（不同解析器会读出不同主机，例如 WHATWG 会去掉换行）；`https:host` 这类省略 `//` 的写法也拒绝。读不准的主机不猜。
+  - 清单必须是 UTF-8。
+- **V6**：
+  - **工具**：受影响的每个工具目录，有文件就必须有 `tool.toml`；清单引用的文件（入口、`input.schema`、自检程序）在新树里存在；`requires.profile` 是 harness 工具可用的档位（接缝）。名称与目录不符由 `ToolManifest::parse` 报出。
+  - **服务**：经接缝检查，见下。
+  - **日程**：`name` 等于文件名，`action.kind` 只能是 `lisa_heartbeat`、`lisa_prompt`。
+  - **数量**：工具、服务、日程各至多 256、64、64 个；只在变更使数量增加且超限时拒绝（`manifest_invalid`）。
+- **V7**：被检查的每个文件的内容与路径，以及提案的标题与理由。
+  - **私钥头**：PEM、OpenSSH、PKCS#8、PGP、SSH2、PuTTY。
+  - **常见 key 前缀**：`sk-ant-`、`sk-proj-`、`ghp_`、`github_pat_`、`AKIA`、`AIza`、`xoxb-` 等；前缀须在词首，且后接足够长的 key 字符，所以 `sk-learn`、`task-…` 不算。
+  - **已存密钥值**：T05 `SecretStore::scan`（原文、base64、hex）。
+  - 发现只写密钥名或 key 的种类，从不写值。回滚同样检查，之后才录入的密钥也挡得住。
+- **V8**：重新计算 `executable`，不沿用 T08-5 的值。以下任一即为真：
+  - 路径本身可执行（归类表映射不了的路径也算）；
+  - 权限位含执行位；
+  - 内容以 `#!` 开头（含 UTF-8 BOM 之后）；
+  - `ui/` 下的 TOML 含 `command` 或 `html`（任意子表的 `type`），或出现 `argv`、`command` 键；
+  - 面板资源随所属面板，面板清单缺失或无法解析时算可执行；`ui/` 下其他文件也算可执行。
+- **V9**：
+  - **`generation_hosts(store, layout, generation, models, channels)`**（公开）：一个代际的服务商上游（接缝）、通道（接缝）、工具的 `requires.network` 与 `mcp_http` 服务器、`mcp.json` 与插件 `.mcp.json` 里的 HTTP 服务器，排序去重。解析不了的清单不贡献主机（少给是关闭的一侧）。Track A 把当前代际的这份列表作为 T02 `harness_egress_hosts` 的 `manifest`。
+  - **`adds_egress`**：新树的主机中旧树没有覆盖的，文本形式（`host` 或 `.后缀`）。后缀覆盖其下的主机与更窄的后缀，不覆盖裸域名（T02 §4.11）。
+- **V10**：新树中工具 `requires.secrets` 与服务商（接缝）引用的密钥，减去旧树的；尚未录入的给 `secret_missing` 警告。
+- **V11**：`packages.toml` 变化时，为 `PackagesToml::diff` 的安装项与删除项的名称，安装在前，各名称一次。旧清单解析不了时按空处理。
+- **V12**：各 Ring 1 部件的方向用 `ChangeDirection::combine` 合并；只涉及 Ring 2 时为 `neutral`。
+  - **`harness.toml`**：本模块按 T02 §4.10 计算（`harness_direction`）。默认权限模式、会话有效期、预算按 `template` 行；姿态覆盖用 `PostureOverrides::direction`；`[loop]` 中性。以下算放宽：保留的代际数与天数减少，自动标记良好提前，漂移扫描间隔加长，验证超时加长。任一侧解析不了按放宽。
+  - **策略层、模型文件**：来自接缝。
+- **接缝（`Validators`，andromedad 在 T08-7 接线）**：
+  - `secrets: SecretValues`：T05 `SecretStore::scan` 与按名查询。
+  - `models: ModelRegistry`：
+    - `compile`：T05 `compile_models`、`upstream_hosts` 与服务商的密钥名；
+    - `direction`：T05-14 的 `models_direction`。未接线时有差异即放宽。
+  - `policy: PolicyRules`：
+    - `check`：T02 `RuleSet::compile`；
+    - `direction`：T02-11 的 `rules_direction`（#241）。未接线时有差异即放宽。
+    - `andromeda-policy` 不依赖本 crate，但编译规则需要 Ring 0 的内置文件与路径变量，只有 andromedad 有，所以经接缝。
+  - `tool_profiles: ToolProfiles`：T06 档位表里 harness 工具可用的档位。
+  - `services: ServiceManifests`：默认 `AfterOrder`，只做 V5、V6 点名的部分：`schema = 1`，名称等于文件名且不是保留名，`account = "tool"`，`after` 只指向本代际的服务或 `lisa`，不成环。#197 合入后换成 `ServiceManifest::parse` 加 `start_order`。
+  - `channels: ChannelHosts`：默认 `ChannelUrls`，取通道配置里每个 URL 的主机；没有 URL 的通道拒绝，因为新增通道必须记入 `adds_egress`，而 T02 对没有任何标记的 Ring 2 变更直接放行。T11 给出通道表后替换。
+  - `pricing_enabled`：成本预算的警告用。
+- **留给后续**：
+  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15）；
+  - `ui/` 的完整校验（T08-16）；
+  - V11 调用 T08-10 的 `PackagePlan::validate`（两者都合入后）；
+  - `tree.rs` 的 `next_entries` 与 T08-8 的同名函数合为一份。
+
 operator 直接提交的变更按“无污点、人已在场”处理，但 Ring 0 照样拒绝。
 
 ### 4.8 应用、激活与验证
