@@ -913,7 +913,11 @@ jobs:
 | `freebsd` | T15 |
 | `android`：APK 与其签名密钥 | T16 |
 
-在 T12-14 接入之前，发布的镜像没有对应的 GPL 源码制品，与 `images.yml` 的 `sha-` 标签现状相同；正式发布前是否必须先有源码，需要仓库所有者确认。
+**正式发布要等 T12-14，预发布不等（协调方，2026-12-06）**，由工作流强制，不靠约定：
+- `precheck` 遇到正式版标签（没有预发布部分，例如 `v0.2.0`）直接失败：T12-14 接入之前本工作流不构建源码制品。接入后去掉这一步。
+- `release` 在生成说明、打标签、建发布之前再查一次：正式版必须有 `out/sources.json`（已推送的源码制品的引用与摘要），并且 `oras manifest fetch` 取得到它，否则失败。这一步在 T12-14 之后仍是正式的门。
+- 预发布（`-rc`、`-beta`）可以在 T12-14 之前发出。说明里写明镜像安装软件包所用的 Debian 快照（`images/linux/Containerfile` 的 `ARG DEBIAN_SNAPSHOT`），以及对应源码在 snapshot.debian.org 上该日期的位置（`release_notes.py` 生成，没有快照或格式不对就不生成）。
+- 测试：`test_a_final_tag_is_refused_without_its_gpl_sources`、`test_a_final_release_carries_its_gpl_sources`、`test_a_prerelease_names_the_debian_snapshot`；去掉任一处，对应测试失败。
 
 测试：[`tests/ci/test_release_workflow.py`](../../../tests/ci/test_release_workflow.py) 用标准库读工作流（[`workflow_yaml.py`](../../../tests/ci/workflow_yaml.py)，只认仓库里用到的 YAML 子集，其余一律报错），检查：
 只有 `release` 有写权限，且恰好是上面四项；任何其他工作流都不申请 `id-token: write`、`attestations: write`；`release` 只在 push `v*` 标签时运行，推送、签名与发布命令只出现在它里面，且先签名后打标签；

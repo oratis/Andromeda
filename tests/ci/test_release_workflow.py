@@ -174,6 +174,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(len(provenance), 1)
         self.assertEqual(provenance[0]["with"], {"subject-checksums": "assets/SHA256SUMS"})
 
+    def test_a_final_tag_is_refused_without_its_gpl_sources(self):
+        """Coordinator, 2026-12-06: refused in the workflow, not by convention."""
+        early = [s for s in steps(self.jobs["precheck"])
+                 if s.get("if") == "steps.tag.outputs.prerelease == 'false'"]
+        self.assertEqual(len(early), 1)
+        self.assertIn("exit 1", early[0]["run"])
+        names = [s.get("name", "") for s in steps(self.jobs["precheck"])]
+        self.assertLess(names.index(early[0]["name"]), names.index("Every image pin still resolves (blocking on UNRESOLVABLE)"))
+        release = steps(self.jobs["release"])
+        gate = [i for i, s in enumerate(release) if s.get("if") == "env.PRERELEASE != 'true'"]
+        self.assertEqual(len(gate), 1)
+        self.assertIn("out/sources.json", release[gate[0]]["run"])
+        self.assertIn("exit 1", release[gate[0]]["run"])
+        self.assertIn("oras manifest fetch", release[gate[0]]["run"])
+        later = [i for i, s in enumerate(release) if re.search(r"\boras tag\b|gh release create|release_notes\.py render",
+                                                              s.get("run", ""))]
+        self.assertTrue(later and all(gate[0] < i for i in later))
+
     def test_every_action_is_pinned_to_a_commit(self):
         for path in [RELEASE, ACTION]:
             for n, line in enumerate(path.read_text().splitlines(), 1):
@@ -442,6 +460,7 @@ class OciArchiveTests(unittest.TestCase):
 
 SUMS = ("a" * 64 + "  andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz\n"
         + "b" * 64 + "  andromeda-v0.2.0-image-cli-amd64.spdx.json\n")
+SOURCES = {"ref": "ghcr.io/oratis/andromeda:0.2.0-sources", "digest": "sha256:" + "4" * 64}
 IMAGES = {"cli": {"index": "sha256:" + "1" * 64, "tags": ["0.2.0-cli", "0.2-cli"],
                   "platforms": {"amd64": "sha256:" + "2" * 64, "arm64": "sha256:" + "3" * 64}}}
 
@@ -452,7 +471,8 @@ class ReleaseNotesTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.sums = Path(tmp.name) / "SHA256SUMS"
         self.sums.write_text(SUMS)
-        self.notes = release_notes.render("v0.2.0", False, release_notes.read_sums(self.sums), IMAGES)
+        self.notes = release_notes.render("v0.2.0", False, release_notes.read_sums(self.sums), IMAGES,
+                                          sources=SOURCES)
 
     def commands(self, text):
         """Each verification command, its continuation lines joined."""
@@ -520,7 +540,31 @@ class ReleaseNotesTests(unittest.TestCase):
         for what, task in release_notes.PENDING:
             self.assertIn(f"- {what}: {task}\n", self.notes)
         self.assertIn("This is a pre-release.",
-                      release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES))
+                      release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
+                                           snapshot="20261201T000000Z"))
+
+    def test_a_final_release_carries_its_gpl_sources(self):
+        """Coordinator, 2026-12-06: final releases wait for T12-14."""
+        sums = release_notes.read_sums(self.sums)
+        with self.assertRaisesRegex(ValueError, "T12-14"):
+            release_notes.render("v0.2.0", False, sums, IMAGES, snapshot="20261201T000000Z")
+        self.assertIn(f"oras pull {SOURCES['ref']}@{SOURCES['digest']}", self.notes)
+        for bad in [{"ref": SOURCES["ref"]}, {"ref": "", "digest": SOURCES["digest"]},
+                    {"ref": SOURCES["ref"], "digest": "sha256:short"}]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release_notes.render("v0.2.0", False, sums, IMAGES, sources=bad)
+
+    def test_a_prerelease_names_the_debian_snapshot(self):
+        containerfile = (ROOT / "images/linux/Containerfile").read_text()
+        pinned = re.search(r"^ARG DEBIAN_SNAPSHOT=(\S+)$", containerfile, re.M)[1]
+        self.assertEqual(release_notes.debian_snapshot(), pinned)
+        notes = release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
+                                     snapshot=pinned)
+        self.assertIn(f"snapshot `{pinned}`", notes)
+        self.assertIn(f"https://snapshot.debian.org/archive/debian/{pinned}/", notes)
+        with self.assertRaises(ValueError):
+            release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
+                                 snapshot="2026-12-01")
 
 
 if __name__ == "__main__":
