@@ -665,13 +665,14 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
 - **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
-  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `DAEMON`：init 第 5 步，等 T06-15；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
+  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `GENERATION`：第 8 步的 `harness` 链接，等 T04-4 第三部分；`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
   `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过；其余各项照常判定，任一失败就以 1 退出。全部通过而有 pending 项时，最后一行是 `ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL`
   （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不算一项，不重复报告。
   脚本保证这些条目不会比步骤活得更久，也不会掩盖别的失败，见 T12 §6.2 的现状。
   **PARTIAL 不会让任务失败**（#242 review）：`G-A3/container-start` 直接接在 `images.yml#container` 上，不经 `run.sh`，所以 `STARTUP` 还是 pending 时把它设为 `enforced = true`，
   得到的是一个从没测过启动时间、却是绿色的强制 gate（与下文 `G-D1/live` 的问题相同）。因此 `tests/ci/test_images.py` 检查：脚本里的 `WAITING_DAEMON` 不为空时，这一部分不能是 enforced。
-  它应当在清掉 `WAITING_DAEMON` 的那个 PR 里改为 enforced。
+  它应当在清掉 `WAITING_DAEMON` 的那个 PR 里改为 enforced。T04-7 后续（init 经启动器启动 `andromedad`）就是那个 PR：`WAITING_DAEMON` 已清空，这一部分已是 enforced；
+  `test_a_waiting_step_that_has_landed_fails` 改在一份恢复了 `WAITING_DAEMON=T06-15` 的脚本副本上跑，等待机制仍有测试，留给下一个要等的步骤。
 - **触发路径**：在大纲的列表上补了实际进入镜像或影响判定的文件：`rust-toolchain.toml`、`.dockerignore`、`tests/mock-upstream/**`、`tests/tools/**`
   （workspace 成员，构建要用）、`tests/footprint/budgets.toml`、`tests/footprint/image_size.py`。`pull_request` 与 `push` 各写一遍完整列表，不用 YAML 锚点。
   `workflow_dispatch` 暂不带 `vm` 输入，因为还没有 `vm` job。

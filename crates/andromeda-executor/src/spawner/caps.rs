@@ -94,16 +94,35 @@ pub const APT_WORKER_RAISED: CapabilitySet = CapabilitySet::CHOWN
     .union(CapabilitySet::DAC_OVERRIDE)
     .union(CapabilitySet::FOWNER);
 
+/// What the worker also keeps when the environment grants it (T06-18 D1
+/// (a)): `SYS_ADMIN`, in its permitted and bounding sets only, never
+/// effective. The root-mode launcher it starts holds it effective just for
+/// the mount namespace's setup; the narrowing to the five removes it there.
+pub const APT_WORKER_NAMESPACE: CapabilitySet = CapabilitySet::SYS_ADMIN;
+
 /// The worker's narrowing, before anything else it does: the bounding set
 /// to [`APT_WORKER`] (`SETPCAP` is kept, so it goes last only in the
-/// launcher), permitted to [`APT_WORKER`], effective and inheritable empty,
-/// ambient cleared.
+/// launcher) and, when held, [`APT_WORKER_NAMESPACE`]; permitted the same,
+/// effective and inheritable empty, ambient cleared. Returns whether
+/// `SYS_ADMIN` was held and kept.
 ///
 /// # Errors
 /// Any failing `prctl` or `capset`; the worker then exits.
-pub fn narrow_apt_worker() -> io::Result<()> {
+pub fn narrow_apt_worker() -> io::Result<bool> {
+    let held = capabilities(None)?;
+    if !held.permitted.contains(APT_WORKER) {
+        return Err(io::Error::other(
+            "the apt worker started without the package-manager capabilities",
+        ));
+    }
+    let namespace = held.permitted.contains(APT_WORKER_NAMESPACE);
+    let keep = if namespace {
+        APT_WORKER | APT_WORKER_NAMESPACE
+    } else {
+        APT_WORKER
+    };
     for (_, cap) in CapabilitySet::all().iter_names() {
-        if APT_WORKER.contains(cap) {
+        if keep.contains(cap) {
             continue;
         }
         if capability_is_in_bounding_set(cap)? {
@@ -111,25 +130,69 @@ pub fn narrow_apt_worker() -> io::Result<()> {
         }
     }
     rustix::thread::clear_ambient_capability_set()?;
-    let held = capabilities(None)?;
-    if !held.permitted.contains(APT_WORKER) {
-        return Err(io::Error::other(
-            "the apt worker started without the package-manager capabilities",
-        ));
-    }
-    set_effective(CapabilitySet::empty())
+    set_effective(CapabilitySet::empty())?;
+    Ok(namespace)
 }
 
-/// Set the effective set (within [`APT_WORKER`]) of this thread.
+/// The worker drops `SYS_ADMIN` for good: the anchors stay detection only
+/// (the namespace selfcheck failed, e.g. Docker's default `AppArmor` profile
+/// denies `mount`), so nothing it starts may hold it.
+///
+/// `PR_CAPBSET_DROP` needs `SETPCAP` in the effective set, which the worker
+/// keeps empty: it raises `SETPCAP` for the drop alone (#262 review), then
+/// settles on effective empty and permitted [`APT_WORKER`], whatever
+/// happened, and checks that `SYS_ADMIN` is in neither set.
+///
+/// # Errors
+/// `prctl` or `capset` failed, or `SYS_ADMIN` is still held.
+pub fn drop_namespace() -> io::Result<()> {
+    let held = capabilities(None)?.permitted;
+    let dropped = set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::SETPCAP,
+            permitted: held,
+            inheritable: CapabilitySet::empty(),
+        },
+    )
+    .map_err(io::Error::from)
+    .and_then(|()| {
+        if capability_is_in_bounding_set(APT_WORKER_NAMESPACE)? {
+            remove_capability_from_bounding_set(APT_WORKER_NAMESPACE)?;
+        }
+        Ok(())
+    });
+    set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: APT_WORKER,
+            inheritable: CapabilitySet::empty(),
+        },
+    )?;
+    dropped?;
+    let now = capabilities(None)?;
+    if capability_is_in_bounding_set(APT_WORKER_NAMESPACE)?
+        || now.permitted.contains(APT_WORKER_NAMESPACE)
+        || !now.effective.is_empty()
+    {
+        return Err(io::Error::other("CAP_SYS_ADMIN is still held"));
+    }
+    Ok(())
+}
+
+/// Set the effective set (within [`APT_WORKER`]) of this thread; the
+/// permitted set keeps what the worker kept.
 ///
 /// # Errors
 /// `capset` failed.
 pub fn set_effective(effective: CapabilitySet) -> io::Result<()> {
+    let kept = capabilities(None)?.permitted & APT_WORKER_NAMESPACE;
     set_capabilities(
         None,
         CapabilitySets {
             effective: effective & APT_WORKER,
-            permitted: APT_WORKER,
+            permitted: APT_WORKER | kept,
             inheritable: CapabilitySet::empty(),
         },
     )?;
@@ -152,4 +215,43 @@ pub fn drop_startup_only() -> io::Result<CapabilitySet> {
         },
     )?;
     Ok(keep)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// The fallback of T06-18 (#262 review, blocker 1): a worker that kept
+    /// `SYS_ADMIN` can drop it from its bounding and permitted sets after
+    /// its own narrowing has emptied its effective set. Needs root with
+    /// `SYS_ADMIN` (the CI jobs that grant it); capability sets are per
+    /// thread, so the test narrows a thread of its own.
+    #[test]
+    fn a_narrowed_worker_drops_sys_admin_for_the_fallback() {
+        let held = capabilities(None).unwrap();
+        if !rustix::process::geteuid().is_root()
+            || !held.permitted.contains(APT_WORKER | APT_WORKER_NAMESPACE)
+        {
+            eprintln!("skipped: needs root with CAP_SYS_ADMIN");
+            return;
+        }
+        std::thread::spawn(|| {
+            assert!(narrow_apt_worker().unwrap(), "SYS_ADMIN was kept");
+            let narrowed = capabilities(None).unwrap();
+            assert_eq!(narrowed.effective, CapabilitySet::empty());
+            assert!(capability_is_in_bounding_set(CapabilitySet::SYS_ADMIN).unwrap());
+            drop_namespace().unwrap();
+            let after = capabilities(None).unwrap();
+            assert_eq!(after.effective, CapabilitySet::empty());
+            assert_eq!(after.permitted, APT_WORKER);
+            assert!(!capability_is_in_bounding_set(CapabilitySet::SYS_ADMIN).unwrap());
+            // The launcher still gets SETPCAP to narrow itself.
+            assert!(capability_is_in_bounding_set(CapabilitySet::SETPCAP).unwrap());
+            // And the worker still raises what a check needs.
+            set_effective(APT_WORKER_RAISED).unwrap();
+            set_effective(CapabilitySet::empty()).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
 }
