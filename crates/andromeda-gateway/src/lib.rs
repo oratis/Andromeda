@@ -33,6 +33,7 @@
 //!   connections, header rewriting and the streamed response
 //!   ([`upstream`], T05-8).
 
+pub mod audit;
 pub mod config;
 pub mod meter;
 pub mod proxy;

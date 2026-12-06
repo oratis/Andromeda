@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::*;
+use crate::audit::{AuditEntry, AuditError, AuditFuture, GatewayAudit};
 use crate::proxy::body::prepare;
 use crate::proxy::route::parse_target;
 use crate::registry::{BUILTIN_PROVIDERS, CompiledModels, compile_models};
@@ -75,7 +76,12 @@ fn chat(model: &str) -> Ask<'_> {
 fn admitted(models: &Arc<CompiledModels>, ask: &Ask<'_>) -> Admitted {
     let providers = models.providers();
     let target = parse_target("POST", ask.path, providers).unwrap();
-    let body = json!({"model": ask.model, "max_tokens": 100, "messages": []}).to_string();
+    let body = json!({
+        "model": ask.model,
+        "max_tokens": 100,
+        "messages": [{"role": "user", "content": PROMPT_CANARY}],
+    })
+    .to_string();
     let prepared = prepare(&target, body.into_bytes(), providers).unwrap();
     let provider = providers.get(&prepared.provider).unwrap().clone();
     let mut headers = http::HeaderMap::new();
@@ -133,7 +139,8 @@ impl Drop for Held {
     }
 }
 
-const ANSWER: &str = r#"{"content":[],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+const ANSWER: &str = r#"{"content":[{"type":"text","text":"canary-answer-91be"}],"usage":{"input_tokens":10,"output_tokens":5}}"#;
+const PROMPT_CANARY: &str = "canary-prompt-7f3a";
 
 fn answer() -> Script {
     Script {
@@ -285,24 +292,68 @@ impl UsageLedger for FakeLedger {
     }
 }
 
+/// The audit log: keeps its entries, or fails, or hangs.
+#[derive(Default)]
+struct Kept {
+    entries: Mutex<Vec<AuditEntry>>,
+    fail: AtomicBool,
+    hang: AtomicBool,
+}
+
+impl Kept {
+    fn of(&self, kind: &str) -> Vec<AuditEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.kind == kind)
+            .cloned()
+            .collect()
+    }
+}
+
+impl GatewayAudit for Kept {
+    fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+        Box::pin(async move {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(AuditError("audit volume full".to_owned()));
+            }
+            self.entries.lock().unwrap().push(entry);
+            Ok(())
+        })
+    }
+}
+
 struct Rig {
     metering: Arc<Metering>,
     upstream: Arc<FakeUpstream>,
     ledger: Arc<FakeLedger>,
+    audit: Arc<Kept>,
     /// The clock; starts at [`new_years_eve`].
     now: Arc<Mutex<DateTime<Utc>>>,
 }
 
 fn rig(budgets: Budgets, config: &GatewayConfig) -> Rig {
+    rig_timed(budgets, config, crate::audit::WRITE_TIMEOUT)
+}
+
+/// The rig with `limit` for audit and ledger writes.
+fn rig_timed(budgets: Budgets, config: &GatewayConfig, limit: Duration) -> Rig {
     let upstream = FakeUpstream::new();
     let ledger = Arc::new(FakeLedger::default());
     let now = Arc::new(Mutex::new(new_years_eve()));
+    let audit = Arc::new(Kept::default());
     let metering = Metering::new(
         Arc::clone(&upstream) as Arc<dyn TappedForward>,
         Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        AuditPipe::with_write_timeout(Arc::clone(&audit) as Arc<dyn GatewayAudit>, limit),
         budgets,
         config,
     )
+    .with_write_timeout(limit)
     .with_clock({
         let now = Arc::clone(&now);
         Arc::new(move || *now.lock().unwrap())
@@ -312,6 +363,7 @@ fn rig(budgets: Budgets, config: &GatewayConfig) -> Rig {
         upstream,
         ledger,
         now,
+        audit,
     }
 }
 
@@ -337,7 +389,20 @@ async fn ask(metering: &Metering, admitted: Admitted) -> Answer {
     let body = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        // The gateway's own part: a provider-shaped refusal carries the
+        // 00 shape as `andromeda` (T05 §4.9).
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        match value.get("andromeda").cloned() {
+            // The message lives once, in the family's `error.message`.
+            Some(mut ours) => {
+                if let Some(message) = value["error"]["message"].as_str() {
+                    let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+                    ours["message"] = Value::String(message.to_owned());
+                }
+                ours
+            }
+            None => value,
+        }
     };
     // The ledger's task runs on this runtime.
     for _ in 0..10 {
@@ -456,6 +521,14 @@ async fn a_used_up_budget_is_refused_with_its_scope() {
         assert_eq!(details["dimension"], dimension);
         assert_eq!(details["resets_at"], resets_at);
         assert_eq!(answer.retry_after.as_deref(), Some("30"), "{scope}");
+        if scope == "day" {
+            // F05 §3.5's wording.
+            assert_eq!(
+                answer.body["message"],
+                "daily requests budget exhausted (3 / 3); resets at 2027-01-01T00:00:00Z.\n\
+                 Operator: \"andromeda usage\" shows details; raising the budget needs confirmation in the console."
+            );
+        }
         assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
     }
     // Heartbeat requests also count in their origin's day.
@@ -805,7 +878,8 @@ async fn a_failed_ledger_closes_the_gateway() {
     assert!(rig.metering.ledger_failed());
     assert_eq!(rig.metering.ledger_failure().as_deref(), Some("disk full"));
     let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
-    assert_eq!(answer.status, 500);
+    assert_eq!(answer.status, 503, "as every audited operation, T04 §4.12");
+    assert_eq!(answer.body["error"], "storage_unavailable", "00 §4.4");
     assert_eq!(answer.body["details"]["reason"], "ledger_unavailable");
     assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 1);
 }
@@ -1049,4 +1123,323 @@ async fn a_provider_at_its_limit_holds_no_global_permit_while_it_waits() {
     hold.notify_one();
     assert_eq!(first.await.unwrap(), 200);
     assert_eq!(second.await.unwrap(), 200);
+}
+
+/// T05 §4.10: every request that reaches `Metering` is audited once, as
+/// answered or as refused, without any request or response content.
+#[tokio::test]
+async fn every_request_is_audited_once_without_content() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let served = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    let refused = ask(&rig.metering, admitted(&models, &chat("claude-b"))).await;
+    rig.upstream.play(Script {
+        outcome: Outcome::NotSent,
+        ..answer()
+    });
+    ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let records = rig.audit.of("model.request");
+    assert_eq!(records.len(), 3);
+    let ok = records
+        .iter()
+        .find(|entry| entry.data["request_id"] == served.id.as_str())
+        .unwrap();
+    assert_eq!(ok.principal, andromeda_core::Principal::Harness);
+    assert_eq!(ok.summary, "anthropic claude-a 200 in=10 out=5");
+    let data = &ok.data;
+    assert_eq!(data["outcome"], "ok");
+    assert_eq!(data["status"], 200);
+    assert_eq!(data["path"], "/v1/messages");
+    assert_eq!(data["token_label"], "lisa");
+    assert_eq!(data["attribution"], "unattributed");
+    assert_eq!(data["usage"]["source"], "body");
+    assert_eq!(data["usage"]["input"], 10);
+    assert_eq!(data["cost_usd_micros"], Value::Null, "no price row");
+    assert_eq!(data["response_bytes"], ANSWER.len());
+    assert!(data["latency_ms"]["total"].is_u64());
+    let no = records
+        .iter()
+        .find(|entry| entry.data["request_id"] == refused.id.as_str())
+        .unwrap();
+    assert_eq!(
+        (
+            &no.data["outcome"],
+            &no.data["status"],
+            &no.data["error"],
+            &no.data["reason"]
+        ),
+        (
+            &json!("refused"),
+            &json!(403),
+            &json!("forbidden"),
+            &json!("model_not_routed")
+        )
+    );
+    assert!(
+        records
+            .iter()
+            .any(|entry| entry.data["outcome"] == "not_sent" && entry.data["usage"].is_null())
+    );
+    // Adversarial: neither the prompt nor the answer is in any record.
+    let all = format!("{:?}", rig.audit.entries.lock().unwrap());
+    assert!(!all.contains(PROMPT_CANARY));
+    assert!(!all.contains("canary-answer-91be"));
+}
+
+/// T05 §4.10: `budget.exceeded` once per scope, key and dimension; every
+/// refusal still has its `model.request`; a new window writes it again.
+#[tokio::test]
+async fn budget_exceeded_is_audited_once_per_window() {
+    let rig = rig(
+        Budgets {
+            daily: requests(1),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    let models = models(ROUTES, None);
+    let today = new_years_eve().date_naive();
+    rig.ledger.seed(
+        LedgerKey::Day(today),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            ask(&rig.metering, admitted(&models, &chat("claude-a")))
+                .await
+                .status,
+            429
+        );
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.audit.of("model.request").len(), 3);
+    let exceeded = rig.audit.of("budget.exceeded");
+    assert_eq!(exceeded.len(), 1);
+    let data = &exceeded[0].data;
+    assert_eq!(data["scope"], "day");
+    assert_eq!(data["key"], "2026-12-31");
+    assert_eq!(data["dimension"], "requests");
+    assert_eq!(data["limit"], 1);
+    assert_eq!(data["used"], 1);
+    assert_eq!(data["provider"], "anthropic");
+    assert_eq!(data["model"], "claude-a");
+    assert_eq!(data["session"], Value::Null);
+    // The next day is a new window.
+    let tomorrow = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 10).unwrap();
+    *rig.now.lock().unwrap() = tomorrow;
+    rig.ledger.seed(
+        LedgerKey::Day(tomorrow.date_naive()),
+        Usage {
+            requests: 1,
+            ..Usage::default()
+        },
+    );
+    ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.audit.of("budget.exceeded").len(), 2);
+}
+
+/// T05 §4.12: an audit log that fails closes the gateway rather than let
+/// it serve unaudited requests.
+#[tokio::test]
+async fn a_failed_audit_closes_the_gateway() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    rig.audit.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 503, "as every audited operation, T04 §4.12");
+    assert_eq!(answer.body["error"], "storage_unavailable", "00 §4.4");
+    assert_eq!(answer.body["details"]["reason"], "audit_unavailable");
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+/// #203 review (blocking): a client that leaves while queued at G13 still
+/// has its `model.request`, as `client_aborted` with nothing sent.
+#[tokio::test]
+async fn a_client_that_leaves_while_queued_is_audited() {
+    let config = GatewayConfig {
+        max_upstream_concurrency: 1,
+        queue_timeout_seconds: 30,
+        ..GatewayConfig::default()
+    };
+    let rig = Arc::new(rig(Budgets::default(), &config));
+    let models = models(ROUTES, None);
+    let hold = Arc::new(Notify::new());
+    let first = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let queued = {
+        let rig = Arc::clone(&rig);
+        let admitted = admitted(&models, &chat("claude-a"));
+        tokio::spawn(async move { ask(&rig.metering, admitted).await.status })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    queued.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let records = rig.audit.of("model.request");
+    assert_eq!(records.len(), 1, "the queued one, before the held one ends");
+    let data = &records[0].data;
+    assert_eq!(data["outcome"], "client_aborted");
+    assert_eq!(data["usage"], Value::Null);
+    assert_eq!(data["model"], "claude-a");
+    hold.notify_one();
+    assert_eq!(first.await.unwrap(), 200);
+}
+
+/// #203 review: an unpriced model is not a used-up budget, so it neither
+/// writes `budget.exceeded` nor takes the place of a real one that day.
+#[tokio::test]
+async fn an_unpriced_refusal_is_not_budget_exceeded() {
+    let rig = rig(
+        Budgets {
+            daily: Budget {
+                cost_usd_micros: Some(10),
+                ..Budget::default()
+            },
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    let unpriced = models(ROUTES, None);
+    let answer = ask(&rig.metering, admitted(&unpriced, &chat("claude-a"))).await;
+    assert_eq!(answer.body["details"]["reason"], "unpriced_model");
+    rig.ledger.seed(
+        LedgerKey::Day(new_years_eve().date_naive()),
+        Usage {
+            cost_usd_micros: 10,
+            ..Usage::default()
+        },
+    );
+    let priced = models(
+        ROUTES,
+        Some(
+            "schema = 1\n[pricing]\nenabled = true\n[[price]]\nprovider = \"anthropic\"\n\
+             models = [\"claude-*\"]\ninput_usd_micros_per_mtok = 1\noutput_usd_micros_per_mtok = 1\n",
+        ),
+    );
+    let answer = ask(&rig.metering, admitted(&priced, &chat("claude-a"))).await;
+    assert_eq!(answer.status, 429);
+    assert_eq!(answer.body["details"]["dimension"], "cost_usd_micros");
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let exceeded = rig.audit.of("budget.exceeded");
+    assert_eq!(exceeded.len(), 1, "only the real one");
+    assert_eq!(exceeded[0].data["limit"], 10);
+}
+
+/// #203 review: a client-chosen model name is cut in the audit, so a
+/// record stays small and carries no smuggled text.
+#[tokio::test]
+async fn client_text_is_clipped_in_the_audit() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let long = format!("claude-{}", "x".repeat(5000));
+    ask(&rig.metering, admitted(&models, &chat(&long))).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let record = rig.audit.of("model.request").pop().unwrap();
+    let model = record.data["model"].as_str().unwrap();
+    assert!(
+        model.len() <= crate::audit::TEXT_BYTES + 3,
+        "{}",
+        model.len()
+    );
+    assert!(model.ends_with('…'));
+    assert!(record.summary.len() < 400);
+    assert_eq!(record.data["tokens_in"], Value::Null);
+}
+
+/// #203 review: an audit log or a ledger that hangs closes the gateway
+/// like one that fails, rather than let records pile up.
+#[tokio::test]
+async fn a_hanging_audit_or_ledger_closes_the_gateway() {
+    let models = models(ROUTES, None);
+    let rig = rig_timed(
+        Budgets::default(),
+        &GatewayConfig::default(),
+        Duration::from_millis(50),
+    );
+    rig.audit.hang.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(
+        (
+            answer.status,
+            &answer.body["error"],
+            &answer.body["details"]["reason"]
+        ),
+        (
+            503,
+            &json!("storage_unavailable"),
+            &json!("audit_unavailable")
+        )
+    );
+    let rig = rig_timed(
+        Budgets::default(),
+        &GatewayConfig::default(),
+        Duration::from_millis(50),
+    );
+    *rig.ledger.gate.lock().unwrap() = Some(Arc::new(Notify::new()));
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &chat("claude-a")))
+            .await
+            .status,
+        200
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(rig.metering.ledger_failed());
+    assert!(
+        rig.metering
+            .ledger_failure()
+            .unwrap()
+            .contains("took longer")
+    );
+}
+
+/// #203 review: a planned shutdown can wait for the records still on
+/// their way to the ledger and the audit log.
+#[tokio::test]
+async fn drain_waits_for_records_on_their_way() {
+    let rig = rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let gate = Arc::new(Notify::new());
+    *rig.ledger.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert!(
+        !rig.metering.drain(Duration::from_millis(50)).await,
+        "the ledger has not taken it"
+    );
+    gate.notify_one();
+    assert!(rig.metering.drain(Duration::from_secs(1)).await);
+    assert_eq!(rig.ledger.records().len(), 1);
+    assert!(rig.metering.audit.drain(Duration::from_secs(1)).await);
+    assert_eq!(rig.audit.of("model.request").len(), 1);
 }

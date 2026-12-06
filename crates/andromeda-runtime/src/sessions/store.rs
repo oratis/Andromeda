@@ -166,6 +166,14 @@ pub struct IndexEntry {
     pub active_at: DateTime<Utc>,
 }
 
+/// One directory in `closed/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedEntry {
+    pub id: SessionId,
+    pub at: DateTime<Utc>,
+    pub bytes: u64,
+}
+
 /// A session's state with its log, ready to hand to the writer.
 #[derive(Debug)]
 pub struct LoadedSession {
@@ -470,6 +478,49 @@ impl SessionDirs {
     pub fn mark_corrupt(&self, id: SessionId) -> Result<(), SessionStoreError> {
         set_aside(&self.open_dir(id))?;
         self.move_to_closed(id)
+    }
+
+    /// Every directory in `closed/`, with when it closed (the checkpoint
+    /// written at close; the directory's modification time without one)
+    /// and its size, oldest first, for `maintain`'s retention (T03 §4.9.4).
+    ///
+    /// # Errors
+    /// The directory cannot be listed.
+    pub fn closed_inventory(&self) -> Result<Vec<ClosedEntry>, SessionStoreError> {
+        let mut out = Vec::new();
+        for id in session_ids(&self.closed)? {
+            let dir = self.closed_dir(id);
+            let at = read_checkpoint(&dir)
+                .and_then(|cp| cp.state.closed.map(|c| c.at))
+                .or_else(|| {
+                    fs::metadata(&dir)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .map(DateTime::<Utc>::from)
+                })
+                .unwrap_or_default();
+            let bytes = fs::read_dir(&dir).map_or(0, |entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            });
+            out.push(ClosedEntry { id, at, bytes });
+        }
+        out.sort_by_key(|e| (e.at, e.id));
+        Ok(out)
+    }
+
+    /// Delete a closed session's directory (retention). The caller holds
+    /// the session's closed-log lock, so no late record is being appended.
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn delete_closed(&self, id: SessionId) -> Result<(), SessionStoreError> {
+        let dir = self.closed_dir(id);
+        fs::remove_dir_all(&dir).map_err(io(&dir))?;
+        sync_dir(&self.closed)
     }
 
     /// A closed session marked corrupt: its directory holds only the

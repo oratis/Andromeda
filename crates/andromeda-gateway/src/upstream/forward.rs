@@ -16,7 +16,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use tokio::time::Instant;
 
-use super::body::{NoTap, Outcome, Streamed, Tap};
+use super::body::{NoTap, Outcome, StopFuture, StopSwitch, Streamed, Tap};
 use super::client::{Client, ConnectError};
 use super::headers::{request_headers, response_headers};
 use super::resolve::NoAddress;
@@ -24,8 +24,8 @@ use crate::config::GatewayConfig;
 use crate::proxy::refusal::Refusal;
 use crate::proxy::route::{Method, RouteKind, Target};
 use crate::proxy::{Admitted, Forward, GatewayBody, refusal_response};
-use crate::registry::Provider;
 use crate::registry::url::Scheme;
+use crate::registry::{Family, Provider};
 use crate::secrets::SecretStore;
 use crate::token::TokenMatch;
 use crate::usage::RequestFacts;
@@ -74,13 +74,21 @@ struct Pending {
 }
 
 impl Pending {
-    fn finish(mut self, outcome: Outcome) {
+    fn finish(&mut self, outcome: Outcome) {
         if let Some(mut tap) = self.tap.take() {
             tap.finish(outcome);
         }
     }
 
-    fn into_tap(mut self) -> Box<dyn Tap> {
+    /// Tells the tap what the gateway answered instead, then finishes it.
+    fn refuse(&mut self, refusal: &Refusal, outcome: Outcome) {
+        if let Some(tap) = self.tap.as_mut() {
+            tap.refused(refusal.status, refusal.code, refusal.reason);
+        }
+        self.finish(outcome);
+    }
+
+    fn take_tap(&mut self) -> Box<dyn Tap> {
         self.tap.take().unwrap_or_else(|| Box::new(NoTap))
     }
 }
@@ -99,16 +107,28 @@ pub struct Upstream {
     secrets: Arc<SecretStore>,
     config: GatewayConfig,
     taps: Arc<TapFactory>,
+    /// The emergency stop (T05 §4.9): ends every exchange in flight.
+    stop: StopSwitch,
 }
 
 impl Upstream {
+    /// `stop` is the listener's [`StopSwitch`] (`GatewayParts.stop`): when
+    /// it is set, an exchange still waiting for its head gets 503
+    /// `stopped` and a stream ends at once (T05 §4.9). Required, so no
+    /// wiring can leave streams running through a stop (#207 review).
     #[must_use]
-    pub fn new(client: Client, secrets: Arc<SecretStore>, config: GatewayConfig) -> Self {
+    pub fn new(
+        client: Client,
+        secrets: Arc<SecretStore>,
+        config: GatewayConfig,
+        stop: StopSwitch,
+    ) -> Self {
         Self {
             client,
             secrets,
             config,
             taps: Arc::new(|_: &TapRequest<'_>| Box::new(NoTap) as Box<dyn Tap>),
+            stop,
         }
     }
 
@@ -126,9 +146,10 @@ impl Upstream {
         request_id: &str,
         make_tap: impl FnOnce(&TapRequest<'_>) -> Box<dyn Tap> + Send,
     ) -> Response<GatewayBody> {
+        let family = admitted.provider.family;
         let mut response = match self.exchange(admitted, make_tap).await {
             Ok(response) => response,
-            Err(refusal) => refusal_response(&refusal),
+            Err(refusal) => refusal_response(&refusal, Some(family)),
         };
         if let Ok(value) = HeaderValue::from_str(request_id) {
             response
@@ -140,7 +161,7 @@ impl Upstream {
 
     async fn exchange(
         &self,
-        mut admitted: Admitted,
+        admitted: Admitted,
         make_tap: impl FnOnce(&TapRequest<'_>) -> Box<dyn Tap>,
     ) -> Result<Response<GatewayBody>, Refusal> {
         let mut pending = Pending {
@@ -157,87 +178,160 @@ impl Upstream {
             })),
             on_drop: Outcome::NotSent,
         };
+        match self.answer(admitted, &mut pending).await {
+            Ok(response) => Ok(response),
+            Err((refusal, outcome)) => {
+                pending.refuse(&refusal, outcome);
+                Err(refusal)
+            }
+        }
+    }
+
+    /// G14 and the response head; a refusal comes back with the outcome
+    /// its tap finishes with.
+    async fn answer(
+        &self,
+        mut admitted: Admitted,
+        pending: &mut Pending,
+    ) -> Result<Response<GatewayBody>, (Refusal, Outcome)> {
         let provider = admitted.provider.clone();
-        let request = self.request_for(&mut admitted)?;
+        let request = self
+            .request_for(&mut admitted)
+            .map_err(|refusal| (refusal, Outcome::NotSent))?;
         let deadline = Instant::now() + self.total_time(&provider);
-        let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
-        // From here the request may have reached the provider.
-        pending.on_drop = Outcome::ClientAborted;
-        let sent = tokio::time::timeout_at(
-            deadline.min(Instant::now() + first_byte),
-            self.client.send(&provider, request),
-        )
-        .await;
-        let response = match sent {
-            Err(_) => {
-                pending.finish(Outcome::TimedOut);
-                return Err(Refusal::new(
-                    504,
-                    "upstream_timeout",
-                    format!("{} did not answer in time", provider.id),
-                ));
-            }
-            Ok(Err(error)) => {
-                // Only a failure before sending is `NotSent`: a request that
-                // may have been written may also have been billed.
-                pending.finish(if matches!(error, ConnectError::Broken(_)) {
-                    Outcome::UpstreamError
-                } else {
-                    Outcome::NotSent
-                });
-                return Err(connect_refusal(&error, provider.id.as_str()));
-            }
-            Ok(Ok(response)) => response,
-        };
+        let response = self.send(&provider, request, deadline, pending).await?;
         // The request body has been written: its memory share goes back.
         drop(admitted);
 
         let status = response.status();
         if let Some(tap) = pending.tap.as_mut() {
             tap.status(status.as_u16());
+            tap.headers(response.headers());
         }
         if status.is_redirection() {
-            pending.finish(Outcome::Complete);
             // Never followed, never passed on: the client would carry its
             // token to wherever `location` points (T05 §4.6.5).
-            return Err(unavailable(
-                "upstream_redirect",
-                format!("{} answered with a redirect", provider.id),
+            return Err((
+                unavailable(
+                    "upstream_redirect",
+                    format!("{} answered with a redirect", provider.id),
+                ),
+                Outcome::Complete,
             ));
         }
         let (parts, body) = response.into_parts();
         let headers = self.response_headers(&parts.headers);
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            pending.finish(Outcome::Complete);
             // The provider's text may echo part of the key (T05 §4.9).
-            return Err(Refusal::new(
-                status.as_u16(),
-                "upstream_auth_failed",
-                format!(
-                    "{} refused the stored API key; check it with `andromeda keys test {}`",
-                    provider.id, provider.id
+            return Err((
+                Refusal::new(
+                    status.as_u16(),
+                    "upstream_auth_failed",
+                    format!(
+                        "{} refused the stored API key; check it with `andromeda keys test {}`",
+                        provider.id, provider.id
+                    ),
                 ),
+                Outcome::Complete,
             ));
         }
         let idle = Duration::from_secs(self.config.idle_timeout_seconds);
         if !status.is_success() {
             let longest = self.secrets.longest_value();
             let (bytes, outcome) = read_error_body(body, idle, deadline, longest).await;
-            pending.finish(outcome);
             if outcome == Outcome::TimedOut {
-                return Err(Refusal::new(
-                    504,
-                    "upstream_timeout",
-                    format!("{} stopped sending its error", provider.id),
+                return Err((
+                    Refusal::new(
+                        504,
+                        "upstream_timeout",
+                        format!("{} stopped sending its error", provider.id),
+                    ),
+                    outcome,
                 ));
             }
+            pending.finish(outcome);
             return Ok(self.error_reply(&provider, status, headers, &bytes));
         }
-        let mut reply =
-            Response::new(Streamed::new(body, pending.into_tap(), idle, deadline).boxed());
+        let streamed = self.streamed(
+            Streamed::new(body, pending.take_tap(), idle, deadline),
+            provider.family,
+            &headers,
+        );
+        let mut reply = Response::new(streamed.boxed());
         *reply.status_mut() = status;
         *reply.headers_mut() = headers;
         Ok(reply)
+    }
+
+    /// Sends `request`, within the first-byte time and unless the stop
+    /// comes first; a refusal comes back with the outcome its tap
+    /// finishes with.
+    async fn send(
+        &self,
+        provider: &Provider,
+        request: Request<Full<Bytes>>,
+        deadline: Instant,
+        pending: &mut Pending,
+    ) -> Result<Response<Incoming>, (Refusal, Outcome)> {
+        let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
+        // Stopped before anything was sent: nothing to charge (#207 review).
+        if self.stop.is_stopped() {
+            return Err((
+                Refusal::new(503, "stopped", "Andromeda is in emergency stop"),
+                Outcome::NotSent,
+            ));
+        }
+        // From here the request may have reached the provider.
+        pending.on_drop = Outcome::ClientAborted;
+        let sent = unless_stopped(
+            tokio::time::timeout_at(
+                deadline.min(Instant::now() + first_byte),
+                self.client.send(provider, request),
+            ),
+            Some(self.stop.stopped()),
+        )
+        .await;
+        let Some(sent) = sent else {
+            return Err((
+                Refusal::new(503, "stopped", "Andromeda is in emergency stop"),
+                Outcome::Stopped,
+            ));
+        };
+        match sent {
+            Err(_) => Err((
+                Refusal::new(
+                    504,
+                    "upstream_timeout",
+                    format!("{} did not answer in time", provider.id),
+                ),
+                Outcome::TimedOut,
+            )),
+            Ok(Err(error)) => {
+                // Only a failure before sending is `NotSent`: a request that
+                // may have been written may also have been billed.
+                let outcome = if matches!(error, ConnectError::Broken(_)) {
+                    Outcome::UpstreamError
+                } else {
+                    Outcome::NotSent
+                };
+                Err((connect_refusal(&error, provider.id.as_str()), outcome))
+            }
+            Ok(Ok(response)) => Ok(response),
+        }
+    }
+
+    /// A response body that ends at the emergency stop and, for an
+    /// Anthropic event stream, ends a failure with an `event: error`.
+    fn streamed(&self, mut streamed: Streamed, family: Family, headers: &HeaderMap) -> Streamed {
+        streamed = streamed.with_stop(self.stop.stopped());
+        let event_stream = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if family == Family::Anthropic && event_stream {
+            streamed = streamed.with_error_event();
+        }
+        streamed
     }
 
     /// The upstream request, after the checks that guard the key: the
@@ -257,7 +351,10 @@ impl Upstream {
                 Refusal::new(
                     422,
                     "secret_missing",
-                    format!("no API key for {}", provider.id),
+                    format!(
+                        "provider \"{}\" has no API key configured. Operator: run \"andromeda keys add {}\" or \"andromeda setup\".",
+                        provider.id, provider.id
+                    ),
                 )
             })?),
             None => None,
@@ -310,12 +407,21 @@ impl Upstream {
             scanned_and_cut(bytes, &self.secrets)
         };
         let Some(bytes) = kept else {
-            let mut reply = refusal_response(&Refusal::new(
-                status.as_u16(),
-                "upstream_error",
-                format!("{} answered HTTP {}", provider.id, status.as_u16()),
-            ));
+            let mut reply = refusal_response(
+                &Refusal::new(
+                    status.as_u16(),
+                    "upstream_error",
+                    format!("{} answered HTTP {}", provider.id, status.as_u16()),
+                ),
+                Some(provider.family),
+            );
             *reply.status_mut() = status;
+            // The provider's own back-off (a 429's) still reaches the SDK.
+            if let Some(after) = headers.get(header::RETRY_AFTER) {
+                reply
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, after.clone());
+            }
             return reply;
         };
         headers.remove(header::CONTENT_LENGTH);
@@ -457,6 +563,18 @@ fn connect_refusal(error: &ConnectError, provider: &str) -> Refusal {
 #[must_use]
 pub fn needs_tls(scheme: Scheme) -> bool {
     scheme == Scheme::Https
+}
+
+/// `future`, unless the stop comes first (`None`).
+async fn unless_stopped<F: Future>(future: F, stop: Option<StopFuture>) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|context| {
+        if stop.as_ref().is_some_and(|stop| stop.poll_stopped(context)) {
+            return std::task::Poll::Ready(None);
+        }
+        future.as_mut().poll(context).map(Some)
+    })
+    .await
 }
 
 #[cfg(test)]
