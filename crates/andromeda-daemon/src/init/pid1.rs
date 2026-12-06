@@ -19,6 +19,10 @@ use tokio::time::Instant;
 
 use super::restart::{Ended, Next, RestartPolicy};
 
+/// How a failed start of `andromedad` counts for the restart policy: as
+/// an exit with the launcher's own failure status (T06 §4.5.1).
+pub const START_FAILED: i32 = 125;
+
 #[derive(Debug, Clone)]
 pub struct Pid1Config {
     /// Root: the helper is started first (step 4). Without root the helper
@@ -267,10 +271,14 @@ impl Loop<'_> {
                     });
                 }
                 Err(e) => {
-                    // A program that cannot be started will not start on a
-                    // retry either.
+                    // Counted as an exit with the launcher's failure status
+                    // (T06 §4.5.1): a launch that timed out under load, or
+                    // whose spec a stray helper removed, starts on a later
+                    // try; one that never can is held after five in a row,
+                    // like any andromedad that keeps failing (#278 review).
                     (self.log)(Event::StartFailed("andromedad", e.to_string()));
-                    self.schedule(Next::Hold(format!("cannot start andromedad: {e}")));
+                    let next = self.policy.after(Ended::Code(START_FAILED), Duration::ZERO);
+                    self.schedule(next);
                 }
             }
         }
