@@ -174,9 +174,15 @@ RUN groupadd --system --gid "$UID_ANDROMEDA" andromeda \
  && install -d -m 0755 -o root -g root /usr/lib/andromeda \
  && install -d -m 0750 -o root -g andromeda /etc/andromeda \
  && install -d -m 0755 -o andromeda -g andromeda /var/lib/andromeda \
+ && install -d -m 0700 -o root -g root /var/lib/andromeda-sandbox \
  && install -d -m 2775 -o agent -g andromeda-ws /workspace
 # The state volume and the workspace stay empty mount points: the image never
 # writes into either (00 §3.3); andromeda-init and andromedad initialize them.
+# /var/lib/andromeda-sandbox is the helper's [spawner] state_dir (T06
+# §4.4.3): the apt channel's journal and withdrawal. It belongs to the
+# container's own filesystem, like the packages apt installs there, so it is
+# not on a volume. It ships empty so that a fresh start changes nothing
+# outside /run, /tmp and the volumes (T12 §6.2 item 7).
 # No VOLUME: orchestrators ignore it and Docker would create anonymous volumes.
 # LISA_VERSION is declared only here, so a LISA bump keeps the apt layer cached.
 ARG LISA_VERSION

@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
-    Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
-    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
-    TaintKind, TaintSource, TaintState, Usage,
+    Action, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope, Evidence,
+    ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus, PermissionMode,
+    Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource,
+    TaintState, Usage,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -752,6 +752,40 @@ impl SessionService {
         Ok(service)
     }
 
+    /// Harness text before it is stored or audited (T03 §4.13): control
+    /// characters removed, and the whole text replaced by
+    /// `[REDACTED:<names>]` when a stored secret appears in it. Never longer
+    /// than 64 characters then, so every field's limit still holds.
+    fn scrub(&self, text: &str) -> String {
+        let cleaned = clean(text);
+        let names = self.inner.ports.secrets.secrets_in(&cleaned);
+        if names.is_empty() {
+            return cleaned;
+        }
+        let marker = format!("[REDACTED:{}]", names.join(","));
+        if marker.chars().count() <= 64 {
+            marker
+        } else {
+            "[REDACTED]".into()
+        }
+    }
+
+    /// Harness input that must be stored as it is (an action, the tool, a
+    /// `client_ref`, an origin's name, an execution ID): a stored secret in
+    /// it refuses the request (400) before anything is written, since
+    /// redacting it would change what the record says was asked for or
+    /// break a lookup key. Names the secrets, never their values.
+    fn refuse_secrets(&self, what: &str, text: &str) -> Result<(), SessionError> {
+        let names = self.inner.ports.secrets.secrets_in(text);
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(SessionError::BadRequest(format!(
+            "{what} contains the stored secret {}: refused, nothing recorded; pass secrets by reference",
+            names.join(", ")
+        )))
+    }
+
     fn open(&self) -> std::sync::MutexGuard<'_, Open> {
         self.inner
             .open
@@ -1109,6 +1143,13 @@ impl SessionService {
         if !matches!(by, Principal::Harness | Principal::Kernel) {
             return Err(SessionError::Forbidden);
         }
+        if let Some(r) = &req.client_ref {
+            self.refuse_secrets("client_ref", r)?;
+        }
+        self.refuse_secrets(
+            "the session origin",
+            &serde_json::to_string(&req.origin).unwrap_or_default(),
+        )?;
         let Some(key) = req.client_ref.clone() else {
             let view = self.create_inner(by, req, now).await?;
             return Ok(Created { view, new: true });
@@ -1265,11 +1306,14 @@ impl SessionService {
     }
 
     /// A Web session (a `client_ref`, no parent) under its reference's link
-    /// lock: with a link, the new session continues the conversation whose
-    /// session closed (for whatever reason) and starts with all of its
-    /// taint (T03 §4.8); a link that cannot be read refuses the creation
-    /// (503), never starts it clean. Without a link nothing was ever closed
-    /// under the reference: a new conversation.
+    /// lock: with a link, the new session continues the conversation under
+    /// the reference and starts with all of its taint (T03 §4.8); a link
+    /// that cannot be read refuses the creation (503), never starts it
+    /// clean. Every reference has a link from its first session's creation
+    /// on (the holder marker, written before that session's first record;
+    /// a creation that fails before it puts back what was there), so
+    /// without one no session was ever created under the reference, or an
+    /// operator deleted the link: a new conversation, clean.
     ///
     /// The reference is free here (no open session holds it), so a holder
     /// the link still names that never closed cleanly was lost with its
@@ -1671,7 +1715,7 @@ impl SessionService {
         message: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<CloseAck, SessionError> {
-        let message = message.map(|m| clean(&m));
+        let message = message.map(|m| self.scrub(&m));
         if message.as_ref().is_some_and(|m| m.chars().count() > 200) {
             return Err(SessionError::BadRequest("message".into()));
         }
@@ -1961,7 +2005,7 @@ impl SessionService {
             .into_iter()
             .map(|s| TaintSource {
                 kind: s.kind,
-                reference: clean(&s.reference),
+                reference: self.scrub(&s.reference),
                 call: s.call,
                 at: now,
             })
@@ -2225,7 +2269,10 @@ impl SessionService {
     /// reference's link (under the link's lock, so a successor being
     /// created reads it or is registered before), then to the session that
     /// holds the reference now, if any (`via_predecessor`). Returns that
-    /// session. Without a link nothing is passed on.
+    /// session. The link is there from the reference's first creation on
+    /// (the holder marker) and every close writes it, so it is missing only
+    /// when an operator deleted it, which restarts the conversation clean
+    /// (T03 §4.8): then nothing is passed on and no link is made.
     async fn pass_on(
         &self,
         client_ref: &str,
@@ -2252,7 +2299,7 @@ impl SessionService {
         }
         .await;
         self.release_link_lock(client_ref, lock);
-        // No link: nothing was ever closed under this reference.
+        // No link: deleted by an operator, the conversation restarted.
         if !linked? {
             return Ok(None);
         }
@@ -2396,6 +2443,19 @@ impl SessionService {
             .await
     }
 
+    /// Whether a decision is written synced before it is answered: every
+    /// refusal or question, a call a person approved, an external side
+    /// effect, and a harness change.
+    fn synced(req: &CallRequest, verdict: &Verdict, approved: bool) -> bool {
+        verdict.effect != Effect::Allow
+            || approved
+            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
+            || req
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::HarnessChange { .. }))
+    }
+
     async fn authorize_inner(
         &self,
         by: Principal,
@@ -2404,6 +2464,11 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         check_call(by, &req)?;
+        // The call record keeps the actions whole (T03 §4.13).
+        self.refuse_secrets(
+            "the call's tool or actions",
+            &serde_json::to_string(&(&req.tool, &req.actions)).unwrap_or_default(),
+        )?;
         let Some((slot, index)) = self.slot(id) else {
             return self.deny_closed(id, &req, now).await;
         };
@@ -2461,21 +2526,16 @@ impl SessionService {
                 .any(|r| r.code == ReasonCode::Approved.as_str());
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
-        let approval =
-            self.approval_for(id, &req, &verdict, facts.as_ref(), state.taint.is_tainted())?;
+        let (verdict, approval) = self
+            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
             Self::authorized_exec(&req, &verdict, &state.envelope, &ectx)
         } else {
             None
         };
-        let sync = verdict.effect != Effect::Allow
-            || approved
-            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
-            || req
-                .actions
-                .iter()
-                .any(|a| matches!(a, Action::HarnessChange { .. }));
+        let sync = Self::synced(&req, &verdict, approved);
         let mut decision = Decision {
             call: req.call,
             effect: verdict.effect,
@@ -2485,7 +2545,7 @@ impl SessionService {
             constraints: verdict.constraints.clone(),
             audit_seq: 0,
         };
-        let mut event = Self::call_event(id, &req, &decision, &digest, state.envelope.generation);
+        let mut event = self.call_event(id, &req, &decision, &digest, state.envelope.generation);
         if let Some(a) = used {
             event.data["approval"] = serde_json::json!(a);
         }
@@ -2497,7 +2557,7 @@ impl SessionService {
         };
         decision.audit_seq = self.append(state, event, rec, durability, now).await?;
         if let Some(a) = used
-            && let Err(e) = i.ports.approvals.consume(a)
+            && let Err(e) = i.ports.approvals.consume(a).await
         {
             // The decision is on disk; T03-16 consumes it again at start.
             tracing::warn!(approval = %a, error = %e, "could not mark an approval used");
@@ -2505,16 +2565,42 @@ impl SessionService {
         Ok(decision)
     }
 
+    /// The verdict with the approval it names: an `Ask` the broker took, or
+    /// a `Deny` with the broker's reason when it would not ask (F04 §3.4).
+    async fn ask(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        verdict: Verdict,
+        facts: Option<&ApprovalFacts>,
+        tainted: bool,
+    ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
+        Ok(
+            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+                Some(Requested::Asked(a)) => (verdict, Some(a)),
+                Some(Requested::Refused { code, message }) => {
+                    let mut denied = verdict;
+                    denied.effect = Effect::Deny;
+                    denied.constraints = None;
+                    denied.approval = None;
+                    denied.reasons.push(code.reason(message));
+                    (denied, None)
+                }
+                None => (verdict, None),
+            },
+        )
+    }
+
     /// The approval an `Ask` points at: the pending one while the call is
     /// unchanged, otherwise a new request.
-    fn approval_for(
+    async fn approval_for(
         &self,
         id: SessionId,
         req: &CallRequest,
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
-    ) -> Result<Option<ApprovalId>, SessionError> {
+    ) -> Result<Option<Requested>, SessionError> {
         let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
             return Ok(None);
         };
@@ -2522,7 +2608,7 @@ impl SessionService {
             && f.digest == *want
             && f.status == ApprovalStatus::Pending
         {
-            return Ok(Some(f.id));
+            return Ok(Some(Requested::Asked(f.id)));
         }
         self.inner
             .ports
@@ -2530,25 +2616,28 @@ impl SessionService {
             .request(ApprovalRequest {
                 session: id,
                 call: req.call,
-                summary: req.summary.clone(),
+                summary: self.scrub(&req.summary),
                 subject: subject.clone(),
                 digest: want.clone(),
                 risk: verdict.risk,
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
             })
+            .await
             .map(Some)
             .map_err(SessionError::Approval)
     }
 
     fn call_event(
+        &self,
         id: SessionId,
         req: &CallRequest,
         decision: &Decision,
         digest: &str,
         generation: GenerationId,
     ) -> AuditEvent {
-        let mut event = AuditEvent::new("call.authorized", Principal::Harness, req.summary.clone());
+        let summary = self.scrub(&req.summary);
+        let mut event = AuditEvent::new("call.authorized", Principal::Harness, summary);
         event.session = Some(id);
         event.call = Some(req.call);
         event.generation = Some(generation);
@@ -2661,7 +2750,11 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         let reasons = vec![ReasonCode::EnvelopeExpired.reason("the session is closed")];
-        let mut event = AuditEvent::new("call.authorized", Principal::Harness, req.summary.clone());
+        let mut event = AuditEvent::new(
+            "call.authorized",
+            Principal::Harness,
+            self.scrub(&req.summary),
+        );
         event.session = Some(id);
         event.call = Some(req.call);
         event.data = serde_json::json!({
@@ -2714,19 +2807,22 @@ impl SessionService {
             return Err(SessionError::Forbidden);
         }
         check_outcome(&report)?;
+        if let Some(exec) = &report.exec {
+            self.refuse_secrets("the outcome's exec", exec)?;
+        }
         let keys_before: usize = report.evidence.iter().map(|e| e.attributes.len()).sum();
         let report = OutcomeReport {
-            error: report.error.map(|e| clean(&e)),
+            error: report.error.map(|e| self.scrub(&e)),
             evidence: report
                 .evidence
                 .into_iter()
                 .map(|e| Evidence {
-                    kind: clean(&e.kind),
-                    summary: clean(&e.summary),
+                    kind: self.scrub(&e.kind),
+                    summary: self.scrub(&e.summary),
                     attributes: e
                         .attributes
                         .into_iter()
-                        .map(|(k, v)| (clean(&k), clean(&v)))
+                        .map(|(k, v)| (self.scrub(&k), self.scrub(&v)))
                         .collect(),
                 })
                 .collect(),

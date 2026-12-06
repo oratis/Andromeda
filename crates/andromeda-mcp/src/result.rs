@@ -134,6 +134,13 @@ fn hint(error: &ToolError) -> String {
                                  from a sub-agent), so it has no session. Run it from the main \
                                  conversation."
             .into(),
+        "denied" => "Andromeda's policy does not allow this. Do not retry it; tell the user if \
+                     it is needed."
+            .into(),
+        "too_many_execs" => "Too many processes are running. Wait for one with \
+                             andromeda_exec_wait or stop one with andromeda_exec_signal, then \
+                             try again."
+            .into(),
         // `andromedad_unreachable`, `api_version_mismatch`, `internal_error`,
         // `timeout_local`, and any code this version does not know.
         _ => format!(
@@ -549,6 +556,7 @@ mod tests {
             session: None,
             tokens: vec![TOKEN.to_owned(), WEB_TOKEN.to_owned(), "short".to_owned()],
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(false);
         let calls = crate::session::CallTable::default();
@@ -837,6 +845,16 @@ mod tests {
                 "session_unresolved",
                 "This call did not pass the Andromeda policy gate (for example from a \
                  sub-agent), so it has no session. Run it from the main conversation.",
+            ),
+            (
+                "denied",
+                "Andromeda's policy does not allow this. Do not retry it; tell the user if it is \
+                 needed.",
+            ),
+            (
+                "too_many_execs",
+                "Too many processes are running. Wait for one with andromeda_exec_wait or stop \
+                 one with andromeda_exec_signal, then try again.",
             ),
             ("andromedad_unreachable", UNAVAILABLE),
             ("api_version_mismatch", UNAVAILABLE),

@@ -172,6 +172,8 @@ LISA 把它当作抛出的错误交给模型（§3）。
 | `budget_exhausted` | `Budget exhausted (<dimension>, resets <resets_at>). Stop and tell the user.` |
 | `stopped` | `Andromeda is in emergency stop. Nothing can run until an operator resumes it.` |
 | `session_unresolved` | `This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.` |
+| `denied`（T09-5，自授权得到 `deny`） | `Andromeda's policy does not allow this. Do not retry it; tell the user if it is needed.` |
+| `too_many_execs`（T09-5，执行表已有 8 个在运行） | `Too many processes are running. Wait for one with andromeda_exec_wait or stop one with andromeda_exec_signal, then try again.` |
 | `andromedad_unreachable`、`api_version_mismatch`、`internal_error`、`timeout_local` | `Andromeda is unavailable (<reason>). Do not retry in a loop; tell the user.` |
 
 现状（T09-2）：`failure()` 按上表逐码生成文本（测试 `every_error_code_gets_its_hint` 逐行锁定）；不认识的码按最后一行处理。
@@ -325,6 +327,33 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 输入：`{"required":["exec_id","signal"],"properties":{"exec_id":UUID,"signal":{"type":"string","enum":["TERM","INT","KILL"]}}}`
 - 端点：`POST /v2/exec/{id}/signal {"signal":"TERM"}`（以 T06 为准）；输出：`{"exec_id":"…","sent":"TERM","state":"running|exited"}`。
 
+**现状（T09-5，[`exec/`](../../../crates/andromeda-mcp/src/exec/mod.rs)）**：三个工具由 `andromeda_mcp::exec::tools()` 给出，`andromeda mcp serve` 按 §4.5.1 的顺序注册在查询类之前。与上文不同或补充之处：
+- **请求体**按 T06 定稿：`POST /v2/exec {"session","call","action","stdin":"none","tty":false}`。`action` 是二进制自己的 gate 翻译（`Config.exec` 的 `ExecSupport::action`，即 `translate::actions`），
+  与钩子授权的动作逐字节相同。为此 `cwd` 只收绝对路径：相对路径钩子按 LISA 的目录解析、本进程按自己的，可能不同，本地回 `invalid_arguments`。
+- **`stdin` 暂不支持**（T06 的 `/v2/exec` 还没有输入）：给了就回 `invalid_arguments`，提示写成文件再传路径。schema 仍按上文保留该字段。
+- **自授权**（`ANDROMEDA_SESSION`，§4.3 第 2 步）：`CallRequest` 的 `tool` 为 `mcp__andromeda__andromeda_exec`，`summary` 为 `andromeda_exec: <命令>`（一行、≤ 200 字符），
+  `input_digest` 与认领相同。`ask` → 记住该调用，回 `approval_required`，`details.approval` 为批准 id；`deny` → 新码 `denied`，`details.reason` 为内核的原因码（§4.4.4 新增一行）；
+  决定与请求对不上（`Decision::validate_for` 失败）→ `internal_error`，不执行。允许后若 gate 的启发式认为该命令带入外部内容（`ExecSupport::taint`，与钩子同一函数，T11 §4.10），
+  先 `POST /v2/sessions/{id}/taint`，失败则不执行。`/v2/exec` 发出后忘掉该调用（只有“什么都没发出去”时保留），同样的输入再来是新调用，不会重放旧的 Allow。
+- **输出**比上文多两个字段：`reason`（T06 `exit.reason`，如 `timeout`、`oom`）与 `error`（`spawn_failed` 时为 T06 的 `{code, step, message}`；流中断时为 `{"code":"stream_interrupted"}`）。
+  `isolation.features` 只留特性名。环形缓冲在被读取前丢掉的字节也使 `truncated` 为 `true`。非 UTF-8 的输出按读取时的字节有损解码。
+- **期限**：等待时间从调用开始算，至多 45 秒（`CALL_BUDGET`，§4.4.4）；`wait_seconds` 缺省 30。
+- **执行表**：同时 8 个在运行时第 9 个回新码 `too_many_execs`（§4.4.4），不发任何请求；结束的保留 10 分钟。`exec_wait`、`exec_signal` 的 `exec_id` 必须是小写 UUID，
+  不在本进程表里的回 `not_found`，也不向内核发信号。`exec_signal` 的 `sent` 在内核回 `delivered: false`（已退出）时为 `null`，`state` 取内核的应答。
+  #227 评审后：
+  - 名额在表锁内先预留再发请求，16 个并发调用也至多启动 8 个（`concurrent_calls_start_at_most_eight`）。
+  - 输出读过即丢，内存一并释放；结束的进程至多保留 8 个（`MAX_FINISHED`，最早的先走），查找时也清理，超过 10 分钟的查不到。
+  - 认领或自授权期间调用被取消（用户取消，或服务器停止）时不发 `/v2/exec`，回 `timeout_local`，调用保持未用（`a_call_cancelled_while_authorizing_starts_nothing`）。
+  - 服务器按 §4.5.1 把 schema 的长度与取值上限再查一遍（`argv` 1–256 项、每项至多 32768 字符，`command` 1–65536，`cwd`、`env` 值至多 4096，`timeout_seconds` 1–3600，`network` 两个取值），
+    超大的输入不会进入授权、审计与审批；`env` 另拒绝 `*_PROXY`（执行器本来也拒绝，T06 §4.12.4）。
+  - 审批摘要去掉控制字符、行分隔符与双向覆盖字符（U+202A–202E、U+2066–2069 等）。
+  - `stdout_bytes_total`、`stderr_bytes_total` 优先取 `exit` 事件的计数，执行器截断流之后流式字节会偏少。
+- **`serve --web` 下执行表跨会话共享**（已接受的残余风险，见 dev README §8）：表是进程级的，条目不记会话，所以同一个 `serve --web` 进程里的各会话共用 8 个名额，
+  知道 `exec_id`（v4 UUID）的另一个会话也能读它的输出或发信号，输出到达那个会话时不带原会话的污点。
+- **停止**：`andromeda_exec` 或 `andromeda_exec_wait` 被取消时向该进程发一次 TERM；输入结束（`serve` 返回前）与 `mcp serve` 收到信号时，向仍在运行、尚未发过 TERM 的进程各发一次（§4.8）。
+  本服务器退出时流也随之断开，T06 会按 `client_disconnected` 结束进程，TERM 是在此之前的正常停止。
+- **已知局限**：首行 `accepted` 在调用线程上读取，期间察觉不到取消（客户端的 30 秒应答期限兜底；T06 在接受后立即写出该行）。输出中的终端控制字符原样进入围栏。
+
 #### 4.5.4 查询
 
 **`andromeda_posture`**
@@ -353,6 +382,19 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 输入：`{"required":["provider"],"properties":{"provider":{"type":"string","pattern":"^[a-z][a-z0-9-]{0,31}$"},"model":{"type":"string","minLength":1,"maxLength":200}}}`
 - 端点：`POST /v2/models/probe`；输出：T05 §4.11.3 的对象（harness 拿不到 `models_sample`），`error.message` 外置。
 
+**现状（T09-4，[`query/`](../../../crates/andromeda-mcp/src/query/mod.rs)）**：五个查询工具由 `andromeda_mcp::query::tools()` 给出，`andromeda mcp serve` 已注册。补充：
+
+- **输入校验**：服务器按上面的 schema 自己完整校验一遍：未知键、类型、枚举、RFC 3339 时间、UUID、范围、服务商 ID 与模型长度。校验不过回 `invalid_arguments`，不发请求。
+- **“会话可确定时”**：用与执行工具相同的会话确定（§4.3：认领，或 `ANDROMEDA_SESSION`）。确定不了就不加 `session=`，不报错。
+  `andromeda_usage` 带 `this_session_only: true` 时，输出另有布尔字段 `this_session_only` 表示是否真按本会话过滤；没能过滤时摘要写明“未限于本会话”，不会把全部会话的用量说成本会话的（#220 评审）。
+- **`andromeda_usage`**：时间参数按百分号编码发出，RFC 3339 偏移里的 `+` 写作 `%2B`（T05 §4.11.4 现状）。
+- **`andromeda_approval_status`**：
+  - 单个事项取应答的 `approval` 成员；
+  - 列表取 `approvals` 数组（F04 §5.4 的外层键），请求带 `limit=50`；输出另有 `pending_total`（取自 `counts.pending`）与 `truncated`（总数多于本页，或 `next_before_rev` 不为空），
+    摘要写“共 N 项，列出最新的 M 项”；应答里没有 `approvals` 数组时回 `internal_error`，不说成“没有待确认”（#220 评审）；
+  - `summary` 与 `note` 外置，其余按上面的白名单保留，`details` 只留 `reasons` 与 `taint_sources`。
+- **`andromeda_models_list`**：服务商去掉 `secret` 名称、只留 `secret_present`；`model_grants` 与 `lisa_env_digest` 不给 LISA。
+- **`andromeda_models_probe`**：`error.message` 外置；摘要写“可达”或“不可达”。
 ### 4.6 代际工具的暴露（M2）
 
 - `tools/list` = §4.5 的 17 个静态工具 + 当前代际 `$ANDROMEDA_HOME/harness/tools/<name>/tool.toml` 中 `expose_to_harness = true` 且 `entry.type = "command"` 的工具（T08 §4.3）。
@@ -402,6 +444,9 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   - 消息按宽松的 `Value` 读取，不像 00 §8 那样 `deny_unknown_fields`：MCP 允许客户端加 `_meta` 之类的字段；参数是否符合 `inputSchema` 由各工具检查。
   - 已知局限：参数里含孤立代理项的转义（如 `"\ud83d"`，JS 拆开 emoji 时可能产生）会让 serde_json 解析失败，回复的是 `id` 为 null 的 `-32700`，该调用会一直挂到 SDK 超时。
   - `Config` 的 `Debug` 只打印令牌个数。`ControlApi` 目前只有“请求 → 应答体”，T09-5 需要扩展：`/v2/exec` 的 NDJSON 流与 §4.4.4 的 50 秒期限。
+    现状（T09-5）：`ControlApi::stream` 返回逐行的迭代器（缺省实现拒绝，没有流的接口就没有执行工具）；CLI 用 T10-2 的 NDJSON 读取器（120 秒无数据即断开）。
+    `CallContext::stream` 与 `request` 同一条重试规则：只有什么都没发出去时 1 秒后重试一次。每个执行一个读线程，调用本身只等执行表，所以等待期间能察觉取消；
+    50 秒期限对执行类按 45 秒处理（§4.5.3 现状），单个请求仍由客户端的连接 5 秒、应答 30 秒兜底。
 - `notifications/cancelled{requestId}`：中止对应任务；执行类同时 `POST /v2/exec/{id}/signal TERM`；应用类只放弃等待，内核侧继续（T08 须保证客户端断开不打断应用，§10）。
 - stdin 关闭（LISA 退出）：对仍在运行的执行发 TERM，然后以 0 退出。
   现状（T10-10 评审后）：进程收到 SIGTERM、SIGINT 或 SIGHUP 时走同一条取消路径：信号线程调用 `Shutdown::cancel_all`（标记所有在途调用、拒绝之后的调用并回 `-32603`，
@@ -416,7 +461,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | andromedad 不可达 | 1 s 后重试一次，仍失败 → `andromedad_unreachable` |
 | `whoami` 不是 harness | 全部工具 `principal_mismatch` |
 | 认领 404 且无 `ANDROMEDA_SESSION` | `session_unresolved` |
-| 执行的 NDJSON 流中途断开 | 状态记为 `exited`、`exit_code: null`，附 `[stream interrupted]`；`exec_wait` 返回同样结果 |
+| 执行的 NDJSON 流中途断开 | 状态记为 `exited`、`exit_code: null`，附 `[stream interrupted]`；`exec_wait` 返回同样结果（现状（T09-5）：摘要以 `[stream interrupted]` 开头，`error.code` 为 `stream_interrupted`；没有 `exit` 行就干净结束的流同样处理） |
 | 结果超过 96 KiB | 按 §4.4.3 截断 |
 | 收到非法 JSON-RPC | `-32700`，进程不退出 |
 

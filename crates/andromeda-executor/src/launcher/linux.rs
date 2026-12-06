@@ -21,7 +21,8 @@ use super::spec::{
     StatusFailure, StatusLine, spec_paths,
 };
 use crate::proto::{
-    Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId, SpawnRequest,
+    Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, LandlockStatus, SpawnId,
+    SpawnRequest,
 };
 
 /// A step that failed before `execve`.
@@ -134,8 +135,13 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
     // P4: make the target an early OOM victim. Raising needs no privilege;
     // lowering does (CAP_SYS_RESOURCE, which a container may lack), so a
-    // higher inherited score is kept.
-    raise_oom_score(resolved.oom_score_adj)?;
+    // higher inherited score is kept. `validate` lets only the kernel-daemon
+    // spec go without a score or ask for a lower one.
+    match (request.account, resolved.oom_score_adj) {
+        (_, None) => {}
+        (Account::Kernel, Some(score)) => protect_from_oom(score)?,
+        (_, Some(score)) => raise_oom_score(score)?,
+    }
 
     // Steps 1–3: identity. There is no degraded mode for these steps.
     drop_identity(resolved)?;
@@ -302,6 +308,21 @@ pub(super) fn raise_oom_score(requested: i32) -> Result<(), Failure> {
         .unwrap_or(i32::MIN);
     std::fs::write(PATH, requested.max(current).to_string())
         .map_err(|err| Failure::io("oom_score_adj", PATH, &err))
+}
+
+/// P4 for `andromedad` (kernel-daemon): write `score` as asked, best-effort
+/// (T06 §4.10): without `CAP_SYS_RESOURCE` the kernel refuses a lower score
+/// with EACCES, and the inherited score stays. Any other error fails.
+fn protect_from_oom(score: i32) -> Result<(), Failure> {
+    const PATH: &str = "/proc/self/oom_score_adj";
+    std::fs::write(PATH, score.to_string()).or_else(|err| {
+        let refused = Errno::from_io_error(&err);
+        if refused == Some(Errno::ACCESS) || refused == Some(Errno::PERM) {
+            Ok(())
+        } else {
+            Err(Failure::io("oom_score_adj", PATH, &err))
+        }
+    })
 }
 
 /// Step 6: applied only when required, and then it must be fully
@@ -599,7 +620,7 @@ pub fn killall(uid: u32, gid: u32) -> ExitCode {
             nproc: None,
             address_space: None,
         },
-        oom_score_adj: 1000,
+        oom_score_adj: Some(1000),
         egress_tier: crate::proto::InetRule::Allow,
         landlock: None,
     };
