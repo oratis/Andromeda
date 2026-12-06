@@ -353,6 +353,17 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 输入：`{"required":["provider"],"properties":{"provider":{"type":"string","pattern":"^[a-z][a-z0-9-]{0,31}$"},"model":{"type":"string","minLength":1,"maxLength":200}}}`
 - 端点：`POST /v2/models/probe`；输出：T05 §4.11.3 的对象（harness 拿不到 `models_sample`），`error.message` 外置。
 
+**现状（T09-4，[`query/`](../../../crates/andromeda-mcp/src/query/mod.rs)）**：五个查询工具由 `andromeda_mcp::query::tools()` 给出，`andromeda mcp serve` 已注册。补充：
+
+- **输入校验**：服务器按上面的 schema 自己完整校验一遍：未知键、类型、枚举、RFC 3339 时间、UUID、范围、服务商 ID 与模型长度。校验不过回 `invalid_arguments`，不发请求。
+- **“会话可确定时”**：用与执行工具相同的会话确定（§4.3：认领，或 `ANDROMEDA_SESSION`）。确定不了就不加 `session=`，不报错。
+- **`andromeda_usage`**：时间参数按百分号编码发出，RFC 3339 偏移里的 `+` 写作 `%2B`（T05 §4.11.4 现状）。
+- **`andromeda_approval_status`**：
+  - 单个事项取应答的 `approval` 成员；
+  - 列表取 `approvals` 数组（F04 未写列表的外层键，以此为准，若不同再改）；
+  - `summary` 与 `note` 外置，其余按上面的白名单保留，`details` 只留 `reasons` 与 `taint_sources`。
+- **`andromeda_models_list`**：服务商去掉 `secret` 名称、只留 `secret_present`；`model_grants` 与 `lisa_env_digest` 不给 LISA。
+- **`andromeda_models_probe`**：`error.message` 外置；摘要写“可达”或“不可达”。
 ### 4.6 代际工具的暴露（M2）
 
 - `tools/list` = §4.5 的 17 个静态工具 + 当前代际 `$ANDROMEDA_HOME/harness/tools/<name>/tool.toml` 中 `expose_to_harness = true` 且 `entry.type = "command"` 的工具（T08 §4.3）。
