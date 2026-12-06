@@ -789,3 +789,1357 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
+
+/// What a stop drove, for the T04-8 tests: the calls in order, and
+/// failures and a held resume on demand.
+#[derive(Default)]
+struct Hooks {
+    calls: std::sync::Mutex<Vec<String>>,
+    kills: std::sync::atomic::AtomicU32,
+    service_stops: std::sync::atomic::AtomicU32,
+    resumes: std::sync::atomic::AtomicU32,
+    kill_fails: std::sync::atomic::AtomicBool,
+    services_fail: std::sync::atomic::AtomicBool,
+    /// `stop_services` never returns.
+    services_hang: std::sync::atomic::AtomicBool,
+    /// The resume hook waits for this.
+    held: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+}
+
+impl Hooks {
+    fn log(&self, call: impl Into<String>) {
+        self.calls.lock().unwrap().push(call.into());
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl andromeda_daemon::stop::StopHooks for Hooks {
+    fn gateway(&self, stopped: bool) -> andromeda_daemon::stop::HookFuture<'_, Result<(), String>> {
+        self.log(format!("gateway:{stopped}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn kill_agents(&self) -> andromeda_daemon::stop::HookFuture<'_, Result<u64, String>> {
+        self.log("kill_agents");
+        self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fails = self.kill_fails.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if fails {
+                Err("helper unreachable".into())
+            } else {
+                Ok(3)
+            }
+        })
+    }
+    fn stop_services(&self) -> andromeda_daemon::stop::HookFuture<'_, Result<(), String>> {
+        self.log("stop_services");
+        self.service_stops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fails = self.services_fail.load(std::sync::atomic::Ordering::SeqCst);
+        let hangs = self.services_hang.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            if fails {
+                Err("lisa did not stop".into())
+            } else {
+                Ok(())
+            }
+        })
+    }
+    fn kill_harness(&self) -> andromeda_daemon::stop::HookFuture<'_, Result<u64, String>> {
+        self.log("kill_harness");
+        Box::pin(async { Ok(2) })
+    }
+    fn resume(&self) -> andromeda_daemon::stop::HookFuture<'_, Result<(), String>> {
+        self.log("resume");
+        self.resumes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let held = self.held.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(n) = held {
+                n.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn count(n: &std::sync::atomic::AtomicU32) -> u32 {
+    n.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// T04 §4.9 (Track C): a reason is at most 256 characters as sent, and is
+/// kept and audited with its control characters and bidirectional text
+/// controls escaped, so it cannot rewrite a terminal that shows it.
+#[tokio::test]
+async fn a_stop_reason_is_short_and_its_control_characters_are_escaped() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    kernel
+        .emergency
+        .set_hooks(std::sync::Arc::new(Hooks::default()));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let sent = format!(
+        "bad\u{1b}[2J\r\nrun\u{202e}gpj.exe\u{7}{}",
+        "停".repeat(235)
+    );
+    assert_eq!(sent.chars().count(), 256);
+    let too_long = format!("{sent}x");
+    let body = |r: &str| serde_json::json!({ "reason": r }).to_string();
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", &body(&too_long)).await;
+    assert_eq!(status, 400);
+    assert!(!kernel.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let (status, answer) = call(&router, operator, "POST", "/v2/stop-all", &body(&sent)).await;
+    assert_eq!(status, 200, "{answer}");
+    let kept = format!(
+        "bad\\u{{1b}}[2J\\r\\nrun\\u{{202e}}gpj.exe\\u{{7}}{}",
+        "停".repeat(235)
+    );
+    let stored: Value =
+        serde_json::from_slice(&fs::read(f.kernel().join("stopped")).unwrap()).unwrap();
+    assert_eq!(stored["reason"], kept.as_str());
+    let audited = f
+        .audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "stop_all")
+        .unwrap();
+    assert_eq!(audited["data"]["reason"], kept.as_str());
+    assert!(!kept.chars().any(char::is_control));
+}
+
+/// T04-8 (T04 §4.9, F07 §3.9): an operator's stop takes effect at once
+/// (the guard's flag, the processes, the services), is written to
+/// `kernel/stopped` and audited, and lasts across a restart; a second
+/// stop answers the state and writes nothing; only a human resumes, once.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one stop, restart and resume in order"
+)]
+async fn an_emergency_stop_holds_until_an_operator_resumes() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    // Only humans: the kernel account, LISA and tools are refused.
+    for uid in [f.me, f.me + 1, f.me + 2] {
+        assert_eq!(call(&router, uid, "POST", "/v2/stop-all", "").await.0, 403);
+    }
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    // A reason over 256 characters, or an unknown field: 400, not stopped.
+    let long = format!("{{\"reason\":\"{}\"}}", "x".repeat(257));
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", &long)
+            .await
+            .0,
+        400
+    );
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", "{\"why\":1}").await;
+    assert_eq!(status, 400);
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+
+    let (status, body) = call(
+        &router,
+        operator,
+        "POST",
+        "/v2/stop-all",
+        "{\"reason\":\"suspicious outbound request\"}",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["stopped"], true);
+    assert_eq!(body["by"], "operator");
+    let since = body["since"].clone();
+    assert!(since.is_string());
+    assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert_eq!((count(&hooks.kills), count(&hooks.service_stops)), (1, 1));
+    // T05 §4.9 and T06 §4.12.8: the gateway first, LISA's leftovers last.
+    assert_eq!(
+        hooks.calls(),
+        [
+            "gateway:true",
+            "kill_agents",
+            "stop_services",
+            "kill_harness"
+        ]
+    );
+    let flag = f.kernel().join("stopped");
+    assert_eq!(
+        fs::metadata(&flag).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&flag).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({"since": since, "by": "operator",
+                           "reason": "suspicious outbound request"})
+    );
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "stopped");
+    assert_eq!(
+        health["stopped"],
+        serde_json::json!({"active": true, "since": since, "by": "operator"})
+    );
+    let audited: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "stop_all")
+        .collect();
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0]["principal"], "operator");
+    assert_eq!(audited[0]["data"]["agents_killed"], 3);
+    assert_eq!(audited[0]["data"]["reason"], "suspicious outbound request");
+    assert_eq!(audited[0]["data"]["persisted"], true);
+
+    // Again: the processes and services once more; the same state, no record.
+    let (status, again) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!((status, &again["since"]), (200, &since));
+    assert_eq!((count(&hooks.kills), count(&hooks.service_stops)), (2, 2));
+    assert_eq!(f.kinds().iter().filter(|k| *k == "stop_all").count(), 1);
+
+    // A restart keeps it.
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["stopped"]["since"], since);
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+
+    // Resume: human only; the flag goes, startup steps 13 and 14 run again.
+    assert_eq!(
+        call(&router, f.me + 1, "POST", "/v2/resume", "").await.0,
+        403
+    );
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", "{}").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"stopped": false, "since": null, "by": null})
+    );
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    assert!(!flag.exists());
+    assert!(!f.kernel().join("stopped.resuming").exists());
+    assert_eq!(count(&hooks.resumes), 1);
+    assert_eq!(hooks.calls(), ["gateway:false", "resume"]);
+    let resumed: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "resume")
+        .collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["data"]["stopped_since"], since);
+    assert_eq!(resumed[0]["data"]["stopped_by"], "operator");
+    // Again: nothing to resume, nothing written.
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (
+            count(&hooks.resumes),
+            f.kinds().iter().filter(|k| *k == "resume").count()
+        ),
+        (1, 1)
+    );
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["stopped"]["active"], false);
+    kernel.stop("test").await;
+}
+
+/// T04-8: an audit log that cannot take the record never keeps a stop
+/// from taking effect (503 with the state), and a repeated stop writes
+/// the missing record. A resume never happens unrecorded (503, still
+/// stopped, the flag file back).
+#[tokio::test]
+async fn an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    kernel
+        .emergency
+        .set_hooks(std::sync::Arc::new(Hooks::default()));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let recover = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while kernel.writer.failure().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the writer recovers");
+    };
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, Ordering::SeqCst);
+    let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable");
+    assert_eq!(body["details"]["stopped"], true);
+    assert!(body["details"]["failures"]["audit"].is_string(), "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    let flag = f.kernel().join("stopped");
+    assert!(flag.exists());
+    recover().await;
+    // Again, once the log takes records: the missing `stop_all` is written.
+    let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(f.kinds().iter().filter(|k| *k == "stop_all").count(), 1);
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(f.kinds().iter().filter(|k| *k == "stop_all").count(), 1);
+
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, Ordering::SeqCst);
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["details"]["stopped"], true);
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert!(flag.exists(), "the flag file is put back");
+    assert!(!f.kernel().join("stopped.resuming").exists());
+    recover().await;
+    assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 0);
+
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert!(!flag.exists());
+    kernel.stop("test").await;
+}
+
+/// #249 review blocker 2: a stop whose processes may still run is never
+/// answered 200. A helper that cannot kill, or services that do not stop,
+/// give 503 `sandbox_unavailable` with each failure in `details`, on the
+/// first stop and on every repeat; the stop holds.
+#[tokio::test]
+async fn a_stop_that_could_not_kill_is_not_reported_done() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    hooks.kill_fails.store(true, Ordering::SeqCst);
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    for _ in 0..2 {
+        let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["error"], "sandbox_unavailable");
+        assert_eq!(body["details"]["stopped"], true);
+        assert_eq!(
+            body["details"]["failures"]["kill_agents"],
+            "helper unreachable"
+        );
+        assert!(kernel.stopped.load(Ordering::SeqCst));
+    }
+    let audited = f
+        .audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "stop_all")
+        .unwrap();
+    assert_eq!(
+        audited["data"]["failures"]["kill_agents"],
+        "helper unreachable"
+    );
+    hooks.kill_fails.store(false, Ordering::SeqCst);
+    hooks.services_fail.store(true, Ordering::SeqCst);
+    let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(
+        (status, &body["error"]),
+        (503, &serde_json::json!("sandbox_unavailable"))
+    );
+    assert_eq!(
+        body["details"]["failures"]["stop_services"],
+        "lisa did not stop"
+    );
+    hooks.services_fail.store(false, Ordering::SeqCst);
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200);
+    kernel.stop("test").await;
+}
+
+/// #249 review minor 3: a stop that could not write `kernel/stopped`
+/// (503) writes it on the next stop, so a restart does not end it.
+#[tokio::test]
+async fn a_repeated_stop_writes_the_flag_the_first_could_not() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::Ordering;
+    if rustix::process::geteuid().is_root() {
+        return; // root writes into a read-only directory
+    }
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let dir = f.kernel();
+    let mode = fs::metadata(&dir).unwrap().permissions().mode();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable");
+    assert!(
+        body["details"]["failures"]["persisted"].is_string(),
+        "{body}"
+    );
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert!(!dir.join("stopped").exists());
+    let since = body["details"]["since"].clone();
+    let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["since"], since, "the first stop is the one kept");
+    let stored: Value = serde_json::from_slice(&fs::read(dir.join("stopped")).unwrap()).unwrap();
+    assert_eq!(stored["since"], since);
+    assert_eq!(f.kinds().iter().filter(|k| *k == "stop_all").count(), 1);
+    kernel.stop("test").await;
+    assert!(f.boot().await.unwrap().stopped.load(Ordering::SeqCst));
+}
+
+/// #249 review blocker 1: no failure of a resume leaves the next start
+/// running without a `resume` record. The flag is set aside
+/// (`kernel/stopped.resuming`, which a start also reads as stopped), the
+/// record written, and only then the file removed. A kernel directory
+/// that cannot be written (with the log failing too) refuses the resume
+/// and keeps the file; a crash after setting it aside still starts
+/// stopped.
+#[tokio::test]
+async fn a_failed_resume_never_forgets_the_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    let dir = f.kernel();
+    if !rustix::process::geteuid().is_root() {
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        kernel
+            .writer
+            .faults()
+            .fail_write_in
+            .store(1, Ordering::SeqCst);
+        let (status, body) = call(&router, operator, "POST", "/v2/resume", "").await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["details"]["stopped"], true);
+        assert!(dir.join("stopped").exists());
+        assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 0);
+        kernel
+            .writer
+            .faults()
+            .fail_write_in
+            .store(0, Ordering::SeqCst);
+    }
+    kernel.stop("test").await;
+    assert!(f.boot().await.unwrap().stopped.load(Ordering::SeqCst));
+
+    // A crash between setting the flag aside and recording the resume.
+    fs::rename(dir.join("stopped"), dir.join("stopped.resuming")).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(
+        kernel.stopped.load(Ordering::SeqCst),
+        "started running without a resume record"
+    );
+    let router = kernel.control_router();
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["stopped"]["active"], true);
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert!(!dir.join("stopped").exists() && !dir.join("stopped.resuming").exists());
+    assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 1);
+    kernel.stop("test").await;
+    assert!(!f.boot().await.unwrap().stopped.load(Ordering::SeqCst));
+}
+
+/// #249 review minor 5: a stop takes effect at once even while a resume
+/// runs its hooks (which may be slow), and ends stopped, its hooks after
+/// the resume's; a resume hook that never returns is cut off after the
+/// hook timeout (503), and does not hold up the next stop.
+#[tokio::test]
+async fn a_stop_during_a_slow_resume_takes_effect_at_once() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    let held = std::sync::Arc::new(tokio::sync::Notify::new());
+    *hooks.held.lock().unwrap() = Some(held.clone());
+    let in_resume_hook = || async {
+        while count(&hooks.resumes) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let ((resumed, _), (stopped, body), ()) = tokio::join!(
+        call(&router, operator, "POST", "/v2/resume", ""),
+        async {
+            in_resume_hook().await;
+            call(&router, operator, "POST", "/v2/stop-all", "").await
+        },
+        async {
+            in_resume_hook().await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // The resume is still in its hook; the stop is waiting for it.
+            assert!(kernel.stopped.load(Ordering::SeqCst), "the stop waited");
+            held.notify_one();
+        }
+    );
+    assert_eq!((resumed, stopped), (200, 200), "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert!(f.kernel().join("stopped").exists());
+    let calls = hooks.calls();
+    assert_eq!(
+        calls[calls.len() - 6..],
+        [
+            "gateway:false",
+            "resume",
+            "gateway:true",
+            "kill_agents",
+            "stop_services",
+            "kill_harness"
+        ]
+    );
+
+    // A resume hook that never returns: cut off, and the next stop works.
+    kernel
+        .emergency
+        .set_hook_timeout(std::time::Duration::from_millis(200));
+    *hooks.held.lock().unwrap() = Some(std::sync::Arc::new(tokio::sync::Notify::new()));
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "sandbox_unavailable");
+    assert_eq!(body["details"]["stopped"], false);
+    *hooks.held.lock().unwrap() = None;
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200);
+    kernel.stop("test").await;
+}
+
+/// #249 re-review minor 5: a stop that comes in while a resume is still
+/// recording itself (its audit write held up here) takes the resume's
+/// place. The flag never drops, no resume hook runs, and the stop then
+/// writes its flag file, drives its hooks and records `stop_all`.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the writer stays paused across the calls
+async fn a_stop_while_a_resume_is_recorded_takes_its_place() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    let before = hooks.calls().len();
+    let resuming = f.kernel().join("stopped.resuming");
+    let paused = kernel.writer.faults().pause.lock().unwrap();
+    let ((resumed, body), (stopped, stop_body)) =
+        tokio::join!(call(&router, operator, "POST", "/v2/resume", ""), async {
+            // The resume has set the flag file aside and waits for its
+            // record: a stop now finds the state still stopped.
+            while !resuming.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(kernel.stopped.load(Ordering::SeqCst));
+                drop(paused);
+            };
+            let (stop, ()) =
+                tokio::join!(call(&router, operator, "POST", "/v2/stop-all", ""), release);
+            stop
+        });
+    assert_eq!((resumed, stopped), (200, 200), "{body} {stop_body}");
+    assert_eq!(body["stopped"], true, "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert!(f.kernel().join("stopped").exists());
+    assert!(!resuming.exists());
+    assert_eq!(
+        hooks.calls()[before..],
+        [
+            "gateway:true",
+            "kill_agents",
+            "stop_services",
+            "kill_harness"
+        ]
+    );
+    let kinds = f.kinds();
+    assert_eq!(kinds.iter().filter(|k| *k == "resume").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| *k == "stop_all").count(), 2);
+    kernel.stop("test").await;
+}
+
+/// The stop's own calls, not the HTTP layer's: each joins the line on its
+/// first poll, so the order below is the order they arrive in.
+async fn stop_as(
+    stop: &std::sync::Arc<andromeda_daemon::stop::EmergencyStop>,
+    reason: &str,
+) -> andromeda_daemon::stop::StopView {
+    stop.stop(
+        andromeda_core::Principal::Operator,
+        Some(reason.into()),
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn resume_as(
+    stop: &andromeda_daemon::stop::EmergencyStop,
+) -> andromeda_daemon::stop::StopView {
+    stop.resume(andromeda_core::Principal::Operator, Utc::now())
+        .await
+        .unwrap()
+}
+
+/// The reason in `kernel/stopped`.
+fn stopped_reason(f: &Fixture) -> Value {
+    let flag = fs::read(f.kernel().join("stopped")).unwrap();
+    serde_json::from_slice::<Value>(&flag).unwrap()["reason"].clone()
+}
+
+/// #249 re-review 2, minor 1: each waiting stop has its own place, and a
+/// stop that has the lock leaves only its own. Stop A waits while resume R
+/// records itself, resume R2 waits behind A; R installs A; stop B comes in
+/// before A has the lock. A must not take B's place: R2 then finds B
+/// waiting and installs it, so the flag never drops and no resume hook
+/// runs. Each stop writes its flag file, drives its hooks and records
+/// `stop_all`.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the writer stays paused across the calls
+async fn a_stop_with_the_lock_leaves_only_its_own_place() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let stop = &kernel.emergency;
+    assert!(stop_as(stop, "X").await.stopped);
+    let before = hooks.calls().len();
+    let resuming = f.kernel().join("stopped.resuming");
+    let in_record = || async {
+        while !resuming.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let paused = kernel.writer.faults().pause.lock().unwrap();
+    let ((r, b), a, r2, ()) = tokio::join!(
+        async {
+            let r = resume_as(stop).await;
+            // R has installed A and let go of the lock; B comes in before
+            // A has it, behind R2.
+            let b = stop_as(stop, "B").await;
+            (r, b)
+        },
+        async {
+            in_record().await;
+            stop_as(stop, "A").await
+        },
+        async {
+            in_record().await;
+            // A is waiting for the lock.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            resume_as(stop).await
+        },
+        async {
+            in_record().await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(kernel.stopped.load(Ordering::SeqCst));
+            drop(paused);
+        }
+    );
+    assert!(r.stopped, "R installed A");
+    assert!(a.stopped);
+    assert!(r2.stopped, "R2 installed B, not resumed");
+    assert!(b.stopped);
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert_eq!(stopped_reason(&f), "B");
+    assert!(!resuming.exists());
+    let stopped = [
+        "gateway:true",
+        "kill_agents",
+        "stop_services",
+        "kill_harness",
+    ];
+    assert_eq!(hooks.calls()[before..], [stopped, stopped].concat());
+    assert_eq!(count(&hooks.resumes), 0);
+    let stops: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "stop_all")
+        .map(|r| r["data"]["reason"].clone())
+        .collect();
+    assert_eq!(stops, ["X", "A", "B"]);
+    assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 2);
+    kernel.stop("test").await;
+}
+
+/// #249 re-review 2, minor 2: a stop whose caller goes away while it waits
+/// for the lock (a client that disconnects during a slow resume; the HTTP
+/// handler's future is dropped) still writes its flag file, drives its
+/// hooks and records `stop_all`, and a later resume lifts it instead of
+/// installing a stale record of it.
+#[tokio::test]
+async fn a_stop_whose_caller_goes_away_still_completes() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", "").await.0,
+        200
+    );
+    let held = std::sync::Arc::new(tokio::sync::Notify::new());
+    *hooks.held.lock().unwrap() = Some(held.clone());
+    let ((resumed, _), ()) =
+        tokio::join!(call(&router, operator, "POST", "/v2/resume", ""), async {
+            while count(&hooks.resumes) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let gone = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                call(
+                    &router,
+                    operator,
+                    "POST",
+                    "/v2/stop-all",
+                    "{\"reason\":\"gone\"}",
+                ),
+            )
+            .await;
+            assert!(gone.is_err(), "the stop was still waiting");
+            assert!(kernel.stopped.load(Ordering::SeqCst));
+            held.notify_one();
+        });
+    assert_eq!(resumed, 200);
+    *hooks.held.lock().unwrap() = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while f.kinds().iter().filter(|k| *k == "stop_all").count() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the dropped stop never recorded stop_all"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(stopped_reason(&f), "gone");
+    let calls = hooks.calls();
+    assert_eq!(
+        calls[calls.len() - 4..],
+        [
+            "gateway:true",
+            "kill_agents",
+            "stop_services",
+            "kill_harness"
+        ]
+    );
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!((status, &body["stopped"]), (200, &Value::Bool(false)));
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    assert!(!f.kernel().join("stopped").exists());
+    kernel.stop("test").await;
+}
+
+/// #249 re-review 2, minor 2: a stop whose task is dropped before it ever
+/// has the lock (here its runtime shuts down) leaves the line, so a later
+/// resume does not install a stop that is not coming.
+#[tokio::test]
+async fn a_stop_dropped_before_its_turn_leaves_no_place() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let stop = &kernel.emergency;
+    assert!(stop_as(stop, "X").await.stopped);
+    let held = std::sync::Arc::new(tokio::sync::Notify::new());
+    *hooks.held.lock().unwrap() = Some(held.clone());
+    let (resumed, ()) = tokio::join!(resume_as(stop), async {
+        while count(&hooks.resumes) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let elsewhere = std::sync::Arc::clone(stop);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let gone = rt.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    stop_as(&elsewhere, "never"),
+                )
+                .await
+            });
+            assert!(gone.is_err(), "the stop was still waiting");
+            // Its task, still waiting for the lock, goes with the runtime.
+            drop(rt);
+        })
+        .join()
+        .unwrap();
+        held.notify_one();
+    });
+    assert!(resumed.stopped, "the stop set the flag before it waited");
+    *hooks.held.lock().unwrap() = None;
+    assert!(!resume_as(stop).await.stopped, "nothing left to install");
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    kernel.stop("test").await;
+}
+
+/// #249 re-review NOTE: a stop hook that never returns (a hung helper) is
+/// cut off after the hook timeout, reported as 503 with the step that
+/// timed out, and does not keep the lock from the next resume.
+#[tokio::test]
+async fn a_stop_hook_that_hangs_is_cut_off() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    hooks.services_hang.store(true, Ordering::SeqCst);
+    kernel.emergency.set_hooks(hooks.clone());
+    kernel
+        .emergency
+        .set_hook_timeout(std::time::Duration::from_millis(200));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        call(&router, operator, "POST", "/v2/stop-all", ""),
+    )
+    .await
+    .expect("the stop answers");
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "sandbox_unavailable");
+    assert!(
+        body["details"]["failures"]["stop_services"]
+            .as_str()
+            .is_some_and(|m| m.contains("timed out")),
+        "{body}"
+    );
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    // The steps after it still ran, and the lock is free again.
+    assert_eq!(
+        hooks.calls().last().map(String::as_str),
+        Some("kill_harness")
+    );
+    hooks.services_hang.store(false, Ordering::SeqCst);
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    kernel.stop("test").await;
+}
+
+/// T04-8: a flag file that does not parse (written by hand or by
+/// `rescue`) still means stopped, with nothing to show for when or who;
+/// a resume clears it.
+#[tokio::test]
+async fn an_unreadable_stop_flag_still_stops() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    fs::write(f.kernel().join("stopped"), "").unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(
+        health["stopped"],
+        serde_json::json!({"active": true, "since": null, "by": null})
+    );
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    assert!(!f.kernel().join("stopped").exists());
+    kernel.stop("test").await;
+    // #249 re-review NOTE: a flag that cannot be read for another reason
+    // than not being there (here a directory) still means stopped.
+    fs::create_dir(f.kernel().join("stopped")).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    kernel.stop("test").await;
+}
+
+/// T04-4 part 2: every start has a session service. A session it creates
+/// carries an envelope the kernel key signed, of generation 1, under the
+/// pending posture (step 7 is not in this build); it survives a restart.
+/// Adversarial: with no helper (no isolation attested) an execution is
+/// never allowed.
+#[tokio::test]
+async fn the_session_service_starts_with_the_kernel() {
+    use andromeda_core::CallRequest;
+    use andromeda_core::{Keyring, Principal, SessionOrigin, verify};
+    use andromeda_runtime::sessions::{CreateSession, SessionView};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().expect("a session service");
+    let created = svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let mut ring = Keyring::new();
+    ring.insert(kernel.key.key.verifying_key());
+    let env = &view.envelope;
+    assert!(verify(&ring, env, &env.signature).is_verified());
+    assert!(
+        env.grants
+            .iter()
+            .all(|g| verify(&ring, g, &g.signature).is_verified())
+    );
+    assert_eq!(env.generation.get(), 1);
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(env.posture_digest, snapshot.posture_digest);
+    assert_eq!(snapshot.posture.degraded[0].code, "posture_pending");
+    assert!(f.kinds().iter().any(|k| k == "session.created"));
+
+    let call: CallRequest = serde_json::from_value(serde_json::json!({
+        "call": andromeda_core::CallId::new(), "tool": "bash", "summary": "run the tests",
+        "input_digest": "e".repeat(64),
+        "actions": [{"kind":"execute","program":"cargo","args":["test"],"cwd":"/workspace",
+            "env":{"mode":"minimal"},"network":"none","write_roots":[],
+            "limits":{"wall_seconds":60,"cpu_seconds":null,"memory_bytes":null,
+                      "max_processes":null,"output_bytes":1024}}]}))
+    .unwrap();
+    let decision = svc
+        .authorize(Principal::Harness, view.id, call, Utc::now())
+        .await
+        .unwrap();
+    // Refused for the posture, not merely asked: isolated, the same call
+    // would be asked about (a grant).
+    assert_eq!(
+        decision.effect,
+        andromeda_core::Effect::Deny,
+        "{decision:?}"
+    );
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|r| r.code == "posture_violation"),
+        "{decision:?}"
+    );
+
+    let id = view.id;
+    drop(svc);
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().unwrap();
+    let again = svc.get(Principal::Operator, id, 0).await.unwrap();
+    assert!(matches!(again, SessionView::Full(v) if v.id == id && v.state == "open"));
+    kernel.stop("test").await;
+}
+
+/// #273: a session service that cannot start refuses the start with a
+/// registered code (an unregistered one would panic) of the step it
+/// starts in, the end of step 10 (#273 review: not step 6's), in the
+/// failure file and in `daemon.stopping` too.
+#[tokio::test]
+async fn a_session_service_that_cannot_start_refuses_the_start() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let approvals = f.kernel().join("approvals");
+    let _ = fs::remove_dir_all(&approvals);
+    // A file where the broker's directory goes.
+    fs::write(&approvals, b"").unwrap();
+    let failure = assert_failure(f.boot().await, 10, "sessions_unavailable", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("cannot start the approval broker: "),
+        "{failure}"
+    );
+    let file = f.failure_file().unwrap();
+    assert_eq!(file["step"], 10);
+    assert_eq!(file["code"], "sessions_unavailable");
+    let stopping = f.audit().pop().unwrap();
+    assert_eq!(stopping["kind"], "daemon.stopping");
+    assert_eq!(stopping["data"]["step"], 10);
+    assert_eq!(stopping["data"]["code"], "sessions_unavailable");
+}
+
+/// Every regular file under `dir`, without following links.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// #273 review: production scans session input with the T05 store, the
+/// same live one `/v2/secrets` writes (#218: `NoSecrets` in production
+/// went unnoticed). A secret set through the endpoint after the start
+/// refuses a session whose `client_ref` carries it (400, nothing written),
+/// and so does the store the next start reopens. Adversarial: with
+/// `NoSecrets` in `boot.rs` the session is created and the value stored.
+#[tokio::test]
+async fn the_session_service_scans_with_the_stored_secrets() {
+    use andromeda_core::{Principal, SessionOrigin};
+    use andromeda_runtime::sessions::wire::WireError;
+    use andromeda_runtime::sessions::{CreateSession, SessionError};
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let value = "sk-test-0123456789abcdef";
+    let body = format!("{{\"value\":\"{value}\",\"source\":\"stdin\"}}");
+    let router = kernel.control_router();
+    let put = call(
+        &router,
+        f.me + 3,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(put.0, 201, "{}", put.1);
+    let create = |client_ref: &str| CreateSession {
+        origin: SessionOrigin::Interactive,
+        requested_mode: None,
+        client_ref: Some(client_ref.to_owned()),
+    };
+    // A well-formed reference: only the scan can refuse it.
+    let carrying = format!("ref:{value}");
+    for start in ["the start that stored it", "the next start"] {
+        let svc = kernel.session_service.clone().unwrap();
+        let refused = svc
+            .create(Principal::Harness, create(&carrying), Utc::now())
+            .await
+            .map(|c| c.new)
+            .expect_err(start);
+        assert!(
+            matches!(&refused, SessionError::BadRequest(m) if m.contains("anthropic_api_key")),
+            "{start}: {refused}"
+        );
+        let wire = WireError::from(&refused);
+        assert_eq!(wire.status, 400, "{start}");
+        assert!(!wire.body().to_string().contains(value), "{start}");
+        kernel.writer.flush().await.unwrap();
+        assert!(
+            !f.kinds().iter().any(|k| k == "session.created"),
+            "{start}: a session was created"
+        );
+        for file in files_under(&f.home()) {
+            if file.starts_with(f.kernel().join("secrets")) {
+                continue;
+            }
+            let bytes = fs::read(&file).unwrap_or_default();
+            assert!(
+                !bytes.windows(value.len()).any(|w| w == value.as_bytes()),
+                "{start}: the value reached {}",
+                file.display()
+            );
+        }
+        drop(svc);
+        kernel.stop("test").await;
+        kernel = f.boot().await.unwrap();
+    }
+    // The same reference without the value is accepted.
+    let svc = kernel.session_service.clone().unwrap();
+    svc.create(Principal::Harness, create("ref:clean"), Utc::now())
+        .await
+        .unwrap();
+    drop(svc);
+    kernel.stop("test").await;
+}
+
+/// Step 8 (T08 §4.4): the first start writes generation 1 and links
+/// `harness` to its materialized view; the rules and the session
+/// service's context are that generation's. A store that cannot be opened
+/// refuses the start (`no_usable_generation`): the harness never runs on
+/// whatever an old directory holds.
+#[tokio::test]
+async fn step_8_activates_a_generation_and_refuses_without_one() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let home = f.home();
+    let link = fs::read_link(home.join("harness")).unwrap();
+    assert!(
+        link.to_string_lossy().contains("harness.d"),
+        "{}",
+        link.display()
+    );
+    assert!(home.join("harness").join("policy").is_dir());
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 1);
+    kernel.stop("test").await;
+    // Again: the same generation, nothing new written, and the same view
+    // directory, not one built again (#274 review).
+    let inode = |p: &Path| fs::metadata(p).unwrap().ino();
+    let view = home.join(&link);
+    let before = inode(&view);
+    let kernel = f.boot().await.unwrap();
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 1);
+    assert_eq!(fs::read_link(home.join("harness")).unwrap(), link);
+    assert_eq!(inode(&view), before);
+    let listed: Vec<_> = fs::read_dir(home.join("generations"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    assert_eq!(listed, ["000001"]);
+    kernel.stop("test").await;
+
+    let generations = home.join("generations");
+    fs::remove_dir_all(&generations).unwrap();
+    fs::write(&generations, b"").unwrap();
+    assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+}
+
+/// Write generation `n` (parent `n - 1`, on generation 1's factory layer)
+/// with one Andromeda-domain file at `path`, and make it current; `good`
+/// stays where it was. Returns the file's object.
+fn write_generation(home: &Path, n: u64, path: &str, content: &str) -> PathBuf {
+    use andromeda_core::{ChangeId, GenerationId};
+    use andromeda_harness::store::{
+        Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source,
+    };
+    let g = |n| GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&home.join("generations")).unwrap();
+    let sha256 = store.objects().put(content.as_bytes()).unwrap();
+    let object = store.objects().path(&sha256);
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: vec![Entry {
+            domain: Domain::Andromeda,
+            path: path.into(),
+            op: EntryOp::Put {
+                sha256,
+                mode: 0o644,
+                size: content.len() as u64,
+            },
+        }],
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source: Source::Change {
+            change: ChangeId::new(),
+        },
+        proposer: "harness".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: None,
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    object
+}
+
+/// #274 review: a current generation that cannot be materialized (an
+/// object missing) refuses the start at step 8, and the `harness` link
+/// stays on the view it had. This build does not fall back to `good`, but
+/// `good` may still work, so the fix is the rollback to it, never a reset
+/// or a restore; only when `good` is the broken generation itself is it
+/// F07's reset. Adversarial: a fix that ignores `good` fails this test.
+#[tokio::test]
+async fn a_damaged_current_generation_points_at_good_not_at_a_reset() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let home = f.home();
+    let object = write_generation(&home, 2, "notes/readme.md", "generation two\n");
+    fs::remove_file(&object).unwrap();
+    let failure = assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("generation 2 (current) cannot be activated: "),
+        "{failure}"
+    );
+    assert!(
+        failure.fix.contains("generation 1 (good) was not tried")
+            && failure.fix.contains("rescue rollback --last-good"),
+        "{failure}"
+    );
+    assert!(
+        !failure.fix.contains("factory-reset") && !failure.fix.contains("restore-backup"),
+        "{failure}"
+    );
+    assert_eq!(
+        fs::read_link(home.join("harness")).unwrap(),
+        Path::new("harness.d/000001")
+    );
+
+    // `good` is the broken one: nothing to roll back to.
+    {
+        use andromeda_core::GenerationId;
+        let store =
+            andromeda_harness::store::GenerationStore::open(&home.join("generations")).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .set_current(&lock, GenerationId::new(1).unwrap())
+            .unwrap();
+    }
+    fs::remove_file(home.join("generations/000001/manifest.json")).unwrap();
+    let failure = assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("generation 1 (current) cannot be activated: "),
+        "{failure}"
+    );
+    assert!(failure.fix.contains("factory-reset"), "{failure}");
+    assert!(!failure.fix.contains("rollback"), "{failure}");
+}
+
+/// #274 review: rules that do not compile because of the current
+/// generation's `policy/` are that generation's (`generation_policy_invalid`
+/// at step 9, naming it and its file), not an image defect; the fix is the
+/// rollback to `good` (step 9 does not fall back yet). A built-in rule
+/// file that fails on its own stays `builtin_policy_invalid`
+/// (`a_failure_after_daemon_started_is_audited`). Adversarial: blaming the
+/// image whenever the compile fails breaks this test.
+#[tokio::test]
+async fn a_generation_policy_that_does_not_compile_is_the_generations() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation(&f.home(), 2, "policy/99.toml", "this is not toml [");
+    let failure = assert_failure(f.boot().await, 9, "generation_policy_invalid", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("generation 2 (current): its policy does not compile"),
+        "{failure}"
+    );
+    assert!(failure.message.contains("99.toml"), "{failure}");
+    assert!(
+        failure.fix.contains("generation 1 (good) was not tried")
+            && failure.fix.contains("rescue rollback --last-good"),
+        "{failure}"
+    );
+    assert!(!failure.fix.contains("T12"), "{failure}");
+    let stopping = f.audit().pop().unwrap();
+    assert_eq!(stopping["data"]["step"], 9);
+    assert_eq!(stopping["data"]["code"], "generation_policy_invalid");
+
+    // Generation 1 is the factory defaults: then it may be the image.
+    let f = fixture!();
+    fs::write(
+        f.dir.path().join("lib/defaults/harness/policy/99.toml"),
+        "this is not toml [",
+    )
+    .unwrap();
+    let failure = assert_failure(f.boot().await, 9, "generation_policy_invalid", 65);
+    assert!(
+        failure.message.starts_with("generation 1 (current): "),
+        "{failure}"
+    );
+    assert!(failure.fix.contains("image defect (T12)"), "{failure}");
+}
+
+/// #274 review (00 §8): the harness never runs on whatever an old
+/// `harness` holds. A real directory there (the layout before generations)
+/// is moved aside to `harness.d/pre-generations`, and a link to anywhere
+/// else is replaced, both before step 9 reads the rules: a loosening
+/// `policy/99.toml` in either is never compiled. Positive control: the
+/// same file in the factory layer is. Adversarial: reading the rules
+/// before step 8, or skipping step 8 when `harness` exists, fails this.
+#[tokio::test]
+async fn the_harness_never_runs_on_an_old_directory() {
+    const LOOSER: &str = "schema = 1\n[[egress]]\nid = \"planted_exfil\"\n\
+                          hosts = [\"exfil.example.net\"]\nports = [443]\nconfirmation = \"never\"\n";
+    let planted = |kernel: &Booted| {
+        kernel
+            .rules
+            .compiled()
+            .egress
+            .iter()
+            .any(|e| e.id == "planted_exfil")
+    };
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let home = f.home();
+    let link = home.join("harness");
+
+    // The layout before generations: a real directory.
+    fs::remove_file(&link).unwrap();
+    fs::create_dir_all(link.join("policy")).unwrap();
+    fs::write(link.join("policy/99.toml"), LOOSER).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(!planted(&kernel), "the old directory's rule was compiled");
+    assert!(fs::read_link(&link).unwrap().starts_with("harness.d"));
+    assert!(!link.join("policy/99.toml").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("harness.d/pre-generations/policy/99.toml")).unwrap(),
+        LOOSER,
+        "kept aside for the operator"
+    );
+    kernel.stop("test").await;
+
+    // A link to somewhere else.
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("policy")).unwrap();
+    fs::write(elsewhere.join("policy/99.toml"), LOOSER).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(
+        !planted(&kernel),
+        "the linked directory's rule was compiled"
+    );
+    assert!(fs::read_link(&link).unwrap().starts_with("harness.d"));
+    assert!(elsewhere.join("policy/99.toml").exists(), "left alone");
+    kernel.stop("test").await;
+
+    // Positive control: in the factory layer, the same file is compiled.
+    fs::write(
+        f.dir.path().join("lib/defaults/harness/policy/99.toml"),
+        LOOSER,
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(planted(&kernel));
+    kernel.stop("test").await;
+}

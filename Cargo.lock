@@ -50,6 +50,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -170,6 +171,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "similar",
  "thiserror",
  "toml",
 ]
@@ -1629,6 +1631,12 @@ name = "signature"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "slab"

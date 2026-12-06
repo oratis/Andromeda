@@ -256,9 +256,9 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 
 ```text
 andromeda setup [--non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]]
-andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe]
+andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe] [--yes]
 andromeda keys list
-andromeda keys rm <SECRET_NAME>
+andromeda keys rm <SECRET_NAME> [--yes]
 andromeda keys test [<PROVIDER>]
 ```
 
@@ -266,6 +266,26 @@ andromeda keys test [<PROVIDER>]
 - 交互式读入时关闭终端回显。实现用 `rustix::termios`（安全接口；`rustix` 已在锁文件里，是现有依赖的传递依赖）。
 - `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
+
+现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm` 已实现；`keys test` 与 `setup` 仍待做（`keys test` 等 `POST /v2/models/probe` 接入 `andromedad`）。与上文不同或补充之处：
+- **`--yes`**：按 T10 §4.4 是全局参数（`andromeda --yes keys rm x` 与 `keys rm x --yes` 等价，#235 评审后改）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
+- **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
+- **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
+  服务商列表不可用时，参数必须是出厂注册表（编译进二进制的 `builtin/providers.toml`）里的 ID，否则要用 `--name` 给出名称，退出码 2：未经核实的参数不会成为 secret 名称。
+  #235 复审后：短的小写 key 也能通过服务商 ID 与密钥名的格式校验，所以照常使用但不显示。服务商只在 `andromedad` 列出它或它是出厂 ID 时才显示（否则说明与终端提示里写“这个服务商”）；
+  密钥名只在 `andromedad` 已知道时显示（已存储，或是服务商引用的那个），否则写“--name 给出的名称”；`keys rm` 找不到时不引用参数，改为列出已存储的名称。
+  `--json` 仍原样输出 `andromedad` 的应答体，其中有存入的名称。
+- **内存与转储**（#235 评审后）：`keys add` 一开始就把 core 大小上限设为 0，Linux 上再设为不可转储；key 直接从文件描述符 0（或打开的文件）读进用完即擦除的缓冲（`zeroize`），
+  不经 std 的 stdin 缓冲；`PUT` 的请求体在同样的缓冲里拼成 JSON 字节，原样写进 socket（`Client::send_bytes`），不经 `serde_json::Value`。
+- **主机管理的平台**：`GET /v2/secrets` 的 `backend` 为 `host` 时，在读 key 之前就以 `host_managed` 拒绝（退出码 4）。`--stdin` 遇到终端时拒绝（退出码 2，否则输入会回显）；`--from-file` 以非阻塞方式打开，FIFO 立即拒绝。
+- **探测跳过**：key 存在服务商不引用的名称下（`--name` 与引用不同，或列表不可用而给了 `--name`）时不探测，并说明原因：探测检验的是服务商引用的那个 key。
+- **读 key**：交互时先关回显（保留 `ECHONL`）再显示提示，读完恢复；读的过程中收到 SIGINT、SIGTERM、SIGHUP 先恢复终端再以 128 + 信号编号退出。超过 8192 字节的一行整行丢弃后重新提示，余下部分不会被当成下一个 key。
+  `--stdin` 读到结束，去掉末尾一个换行（`\n` 或 `\r\n`）。`--from-file` 在打开的文件上检查：不是普通文件 → 退出码 1；属组或其他用户可读（`mode & 077`）→ 退出码 2；存好后提示删除该文件。
+  本地预检不合格只报字节位置；`--stdin`、`--from-file` 时退出码 2，交互时重新提示。参数里多出的值（疑似 key）一律拒绝、不回显，退出码 2，什么都不发送。`source` 依次为 `tty`、`stdin`、`file`。
+- **服务商列表与探测尚未接入时**（`andromedad` 对 `GET /v2/models/providers`、`POST /v2/models/probe` 回 404）：在 stderr 说明“未核对是否注册”“已保存但未验证”，不算失败。
+  列表可用时，未注册的服务商退出码 7 并列出已注册的；服务商未启用、`--name` 与服务商引用的名称不同时给出提示。探测失败 key 保留，按 T05 §4.11.3 的失败类别给出说明，退出码 8。
+- **`--json`**：`keys list` 原样输出 `GET /v2/secrets` 的应答体；`keys rm` 原样输出 `DELETE` 的应答体；`keys add` 输出 `{"stored": <PUT 应答体>, "probe": <探测应答体或 null>}`，探测失败时照样输出，再以退出码 8 结束。
+- 测试（`tests/keys.rs`，真实二进制 + UNIX socket 上的模拟 `andromedad`）：参数里的 key 拒绝且不出现在任何输出（F01-A4）；在伪终端里输入的 key 不回显、之后回显恢复；名称先校验再进路径；替换与删除的确认；`--from-file` 的权限；探测失败退出码 8。
 
 ```console
 $ andromeda keys add anthropic
@@ -515,6 +535,26 @@ $ andromeda stop --reason "可疑的外发请求"
 ```
 
 `stop` 不提问：它必须一条命令立即生效。`resume` 要求输入确认码。语义见 [F07 §3.9](./F07-recovery-update.md)。
+
+现状（T10-11 的 `services`、`stop`、`resume`，[`cmd/control.rs`](../../../crates/andromeda-cli/src/cmd/control.rs)）：
+
+- `services list` 按 F06 §3.3 的响应体列出名称、账户、状态、PID、已运行、窗口内重启与内存（`uptime_seconds` 写成 `2h12m`，`memory_bytes` 取整到 MiB，缺的值写 `—`），
+  末行是被管进程数与内部组件的 `名称 状态`。来自守护进程的每个单元格先过 `sanitize_line`。`--json` 原样输出响应体。
+- `services restart <NAME>` 把名字百分号编码成一个路径段：`../../stop-all` 只会变成 `/v2/services/..%2F..%2Fstop-all/restart`（对抗测试）。
+- `stop` 不读标准输入、不提问，即使在终端上；结果写 stdout，“待确认事项在停止期间只能拒绝。恢复：`andromeda resume`”是提示，`-q` 压制。
+  `--reason` 作为请求体 `{"reason": …}` 发出：可选，至多 256 个字符，记进审计的停止事件（协调会话 2026-12-06 的决定，T04 §4.9 由 Track A 补上）。
+  超过 256 个字符的理由不发送，停止照常生效并提示理由未记录；守护进程以 400 拒绝带理由的请求时，CLI 去掉理由再发一次并同样提示。
+  这个回退是永久的：停止绝不因为一个可选字段而失败。其他错误照常报告。
+- `resume` 先读 `GET /v2/health` 的 `stopped.active`：为 `false` 时说明没有停止、不提问、不发请求（`--json` 输出 `{"stopped":false,"since":null,"by":null}`，与恢复的响应同形）。
+  否则在终端上要求输入 4 位确认码：取自 `/dev/urandom`，字符表与 F04 §6.2.3 相同（拒绝采样，没有取模偏差），不区分大小写；提示之前用 `tcflush(TCIFLUSH)` 丢掉已经输入的内容，
+  提前敲下的行（或终端应答的字节）不会被当作答案（对抗测试 `input_typed_ahead_is_discarded`，去掉冲刷后该测试失败）。输错或直接回车即取消，退出 1，不重试（§4.10）。
+  `--yes` 跳过确认码（§4.4：它对批准无效，`resume` 不是批准）；没有终端又没有 `--yes` 时退出 6，与 `keys rm` 相同。
+- 应答按内容判断，不只看状态码（#259 评审后，对齐 #249 的 `details`）：
+  - `stop` 收到 200 但 `stopped` 不是 `true` 时退出 1（停止没有生效）；`resume` 收到 200 但 `stopped` 仍为 `true` 时退出 9。
+  - 503 时按 `details.stopped` 说明，与错误码无关：`stop` 已生效但有步骤失败时写出何时、由谁、哪些步骤（`details.failures`），退出 1；没有生效时说“没有生效”，退出 1；
+    `resume` 没有恢复（仍在停止）退出 9，已恢复但没做完退出 1，原因取应答的 `message`。`--json` 时把错误体（含 `details`）写到 stdout。
+  - `services restart` 的名字为空、`.` 或 `..` 时是用法错误，不发请求（百分号编码不处理点号）。`--yes` 的帮助写明它也跳过 `resume` 的确认码。
+- 尚未：`andromedad` 的路由还没有接上 `/v2/services`、`/v2/stop-all`、`/v2/resume`，对真守护进程今天得到 404（退出 7）；`/v2/health` 已接上，所以没有停止时 `resume` 照常回答。`session show|close` 属于 T10-13。
 
 #### 4.6.7 `exec`
 
@@ -863,18 +903,20 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 
 | 命令 | 直接模式 | 在线模式 | 改动状态 |
 |---|---|---|---|
-| `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped`、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
+| `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
 | `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用 | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对属主与权限，先列出将要做的修改，确认后执行 | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
-| `rescue clear-stop` | 删除 `kernel/stopped` | `POST /v2/resume` | 是 |
+| `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
 | `rescue clear-safe-mode` | 删除安全模式标记（F07 §5.1） | `POST /v2/services/lisa/restart` | 是 |
 | `rescue restore-backup [<NAME>]` | 见 F07 §4.5 | 不适用 | 是 |
 | `rescue factory-reset --level harness\|lisa\|all [--keep-workspace]` | 见 F07 §3.8 | `harness` 级可在线；其余要求先停守护进程 | 是 |
 
 规则：
 
+- 紧急停止的标志有两个文件：`resume` 先把 `kernel/stopped` 改名为 `kernel/stopped.resuming`，写完 `resume` 审计记录后再删掉它（T04-8，`andromeda-daemon` 的 `stop::resuming_path`）。
+  恢复被打断时只剩 `.resuming`，下次启动仍按停止处理，所以 `rescue status` 把任一文件存在都报告为“紧急停止：是”，`rescue clear-stop` 两个都删。
 - 每个会改动状态的步骤开始前，先向审计追加一条 `rescue.invoked`
   （`principal` 记 `operator`，`data` 为 `{"mode":"direct","action":"rollback","args":{…},"uid":0,"sudo_user":"alice"}`），
   用 T03 的离线追加接口，保持哈希链连续。审计写不进去时该步骤不执行；`--without-audit` 可强制继续，
@@ -897,7 +939,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`keys` T10-5、`rescue` T10-17、`resume` 与 `usage` T10-11），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

@@ -72,6 +72,84 @@
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
+[Keys::OnCommandLine] 不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。去掉这个参数后按提示输入，或使用 --stdin / --from-file。建议清理这条 shell 历史。
+[Keys::NeedsInput] 没有可以输入 key 的终端：请用 --stdin 或 --from-file <PATH> 提供。
+[Keys::Prompt] Anthropic API key（输入不回显）: 
+[Keys::Prompt] API key（输入不回显）: 
+[Keys::Empty] key 为空。
+[Keys::TooLong] key 超过 8192 字节。
+[Keys::BadByte] key 含空格或不可见字符（第 41 个字节）。请重新复制后再输入。
+[Keys::FileExposed] key 文件的属组或其他用户可读：请改为只有属主可读（chmod 600）后重试。
+[Keys::FileUnreadable] 无法读取 key 文件：No such file or directory (os error 2)
+[Keys::DeleteFile] key 已保存；key 文件不再需要，请现在删除。
+[Keys::BadProvider] 服务商参数不是服务商 ID（小写字母、数字与 -，以字母开头，至多 32 个字符）。如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。
+[Keys::BadName] 名称不是 key 名称（小写字母、数字与 _，以字母开头，至多 64 个字符）。如果你把 key 写在了这里：它没有被发送或显示，请清理这条 shell 历史。
+[Keys::ProviderUnverified] andromedad 还不能列出服务商，而这不是 Andromeda 出厂的服务商：要照样存储，请用 --name 给出 key 的名称。
+[Keys::StdinIsTerminal] --stdin 读取经管道或重定向给出的 key；在终端上会显示你输入的内容。去掉 --stdin，按提示无回显输入。
+[Keys::ProviderNotRegistered] 这个服务商未注册。已注册：anthropic、openai。
+[Keys::ProviderNotRegistered] 这个服务商未注册。目前没有已注册的服务商。
+[Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对 anthropic 是否已注册。
+[Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对这个服务商是否已注册。
+[Keys::ProviderDisabled] 服务商 local 未启用。运行 `andromeda setup` 选择它即可一并启用。
+[Keys::NameNotReferenced] anthropic 当前引用 anthropic_api_key；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。
+[Keys::ProbeSkipped] 未探测：探测 anthropic 检验的是它引用的 key，不是刚存入的这个。
+[Keys::ProbeSkipped] 未探测：探测服务商检验的是它引用的 key，不是刚存入的这个。
+[Keys::ReplacePrompt] anthropic_api_key 已存在（录入于 2026-12-03 15:02 UTC），替换？[y/N] 
+[Keys::ReplacePrompt] anthropic_api_key 已存在，替换？[y/N] 
+[Keys::ExistsNeedsYes] anthropic_api_key 已存在。没有可以确认的终端时，替换需要带 --yes。
+[Keys::Cancelled] 已取消，没有任何改动。
+[Keys::Stored] 已保存为 anthropic_api_key。
+[Keys::Stored] 已替换 anthropic_api_key。
+[Keys::Stored] 已按 --name 给出的名称保存。
+[Keys::Stored] 已替换 --name 给出的名称下的 key。
+[Keys::ProbePassed] 正在探测 anthropic … 通过（HTTP 200，212 ms）
+[Keys::ProbePassed] 正在探测 anthropic … 通过
+[Keys::ProbeUnavailable] andromedad 还不能探测服务商：anthropic 的 key 已保存，但没有验证。
+[Keys::Header] 名称	服务商	录入时间	最近探测
+[Keys::CellPassed] 通过
+[Keys::CellFailed] 失败：HTTP 401
+[Keys::CellFailed] 失败：network
+[Keys::CellNotProbed] 未探测
+[Keys::CellUnreferenced] —（未引用）
+[Keys::Footer] 共 2 个。密钥的值在任何地方都不会显示。
+[Keys::NotFound] 没有这个名称的 key。已存储：anthropic_api_key、old_api_key。
+[Keys::NotFound] 没有这个名称的 key；目前没有存储任何 key。
+[Keys::RemoveImpact] 将删除 anthropic_api_key。影响：服务商 anthropic 将没有 key，对它们的请求会得到 secret_missing。
+[Keys::RemoveImpact] 将删除 old_api_key。没有服务商引用它。
+[Keys::RemovePrompt] 删除不可撤销（代际回滚也不会恢复 key）。继续？[y/N] 
+[Keys::RemoveNeedsYes] 删除 anthropic_api_key 需要确认：没有可以确认的终端时请带 --yes。
+[Keys::Removed] 已删除 anthropic_api_key。
+[Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败（HTTP 401）：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
+[Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
+[Keys::ProbeFailed network] openrouter ✘ 网络错误：could not resolve openrouter.ai。检查本机 DNS 与出网；key 本身未被验证。
+[Keys::ProbeFailed timeout] openrouter ✘ 未在时限内应答：could not resolve openrouter.ai。key 本身未被验证。
+[Keys::ProbeFailed rate_limited] openrouter ✘ 被限流（HTTP 429）：服务商接受了 key，但目前在限制它的请求。
+[Keys::ProbeFailed not_found] openrouter ✘ 服务商找不到探测请求的对象（HTTP 404）：could not resolve openrouter.ai
+[Keys::ProbeFailed secret_missing] openrouter ✘ 还没有为它录入 key。
+[Keys::ProbeFailed disabled] openrouter ✘ 该服务商未启用；运行 `andromeda setup` 选择它。
+[Keys::ProbeFailed upstream_error] openrouter ✘ 服务商返回错误（HTTP 500）：could not resolve openrouter.ai
+[Keys::ProbeFailed something_new] openrouter ✘ 服务商返回错误：could not resolve openrouter.ai
+[Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
+[Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
+[Ops::Restarting] 正在重启 lisa（starting）
+[Ops::StopOn] 紧急停止已启用（自 2026-12-03 15:04 UTC，由 operator 触发）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopOn] 紧急停止已启用。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopEffects] 待确认事项在停止期间只能拒绝。恢复：`andromeda resume`
+[Ops::ReasonDropped] 理由超过 256 个字符，没有记录；停止已照常生效
+[Ops::ReasonDropped] andromedad 没有接受理由；停止已照常生效，理由未记录
+[Ops::NotStopped] 系统不在紧急停止状态，无需恢复。
+[Ops::ResumePrompt] 输入确认码 K7Q2 解除紧急停止，直接回车取消: 
+[Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
+[Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
+[Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
+[Ops::StopIncomplete] 紧急停止已生效（自 2026-12-03 15:02 UTC 起，由 operator 发起），但有步骤没有完成：kill_agents: 2 processes did not end。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopIncomplete] 紧急停止已生效，但有步骤没有完成。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopNotOn] 紧急停止没有生效：the state volume cannot be written
+[Ops::StopNotOn] andromedad 已应答，但说紧急停止没有生效。
+[Ops::StillStopped] 仍处于紧急停止（自 2026-12-03 15:02 UTC 起，由 operator 发起）：the state volume cannot be written。
+[Ops::StillStopped] 仍处于紧急停止。
+[Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
+[Ops::BadService] 这不是服务名；参见 `andromeda services list`。
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
