@@ -879,8 +879,28 @@ pub enum SessionError {
  "next":{"after_seq":48236},"scanned_limit_hit":false,"tail_seq":48260}
 ```
 
-`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0、游标互斥、`wait_seconds` 越界）；
+`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0 或超过 1000、`kind` 超过 32 个、游标互斥、`wait_seconds` 越界）；
 403 `forbidden`（harness 未带或带了不属于它的 `session`）。
+
+**现状（T03-11 与 T03-10 第二部分）**：[`audit_wire.rs`](../../../crates/andromeda-runtime/src/audit_wire.rs) 的 `query(by, raw_query, &AuditLog, &SessionService)` 给出整个响应体；
+T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串（`kind` 可重复，其余键至多一次，百分号解码），上表的每个 400 都带 `details.reason`
+（`unknown_parameter`、`repeated_parameter`、`invalid_value`、`invalid_encoding`、`since_after_until`、`invalid_limit`、`cursors_exclusive`、`invalid_wait`）；
+`kind` 只收小写的事件名或 `前缀.*`，前缀只匹配以 `前缀.` 开头的名字（`call.*` 不含 `callback.sent`）。
+`AuditQuery` 增加 `before_seq`、`principal`、`call`、`change`、`generation`、`since`、`until`；`AuditPage` 另带 `next_before_seq` 与 `tail_seq`（写者已确认的链尾）。
+扫描在阻塞线程池里执行，不占异步线程（#226 评审）。
+- **新→旧的页**：从最新的分段往回读。序号是连续的，所以每段只考虑 `before` 以下、扫描上限还允许的那些最新记录，更旧的行只读序号就跳过；扫描上限在段内同样生效。
+  因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
+- **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
+- **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
+  别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
+- viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
+- **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
+  等待方被它唤醒后再看链尾。别的事务里写的审计记录（`AuditLog::op`，与会话记录同一事务）也会唤醒。有新记录就从上次的游标 `after_seq` 继续查，最长 `wait_seconds`：游标之前的整段跳过，活动段仍从头读，但游标之前的行只读出 `seq` 就跳过、不完整解析（#226 复审次要 2）。
+  扫描上限截断的页立即返回游标，不等待。同时等待的长轮询至多 16 个，超出时按 `wait_seconds = 0` 立即作答。
+测试：`queries_filter_by_every_field_and_page_newest_first`（`tests/audit.rs`）与 `tests/session_service.rs` 的 `the_audit_answers_each_principal_in_its_scope`、
+`the_audit_follows_with_after_seq_and_a_long_poll`、`the_audit_query_string_is_strict`。
 
 #### `POST /v2/audit/export`（operator、host；紧急停止期间仍可用）
 
@@ -891,7 +911,28 @@ pub enum SessionError {
 `format` 为 `ndjson` 或 `csv`。先同步写一条 `audit.exported`，再流式返回（`application/x-ndjson` 或 `text/csv`）。NDJSON：首行
 `{"export":{"v":1,"generated_at":"…","filters":{…},"first_seq":…,"anchor_prev":"<首条记录的 prev>","chain_verifiable":true}}`，
 中间是**原始记录行逐字节照抄**（未按 `kinds` 过滤时可离线验链），末行 `{"export_end":{"records":N,"last_seq":…,"last_hash":…,"sha256":"<前面所有行的 sha256>"}}`。
-按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`。错误：400。
+按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`，
+末行是 `kind = export_end` 的结束行（`seq` 为空，`data_json` 与 NDJSON 的 `export_end` 相同；#272 评审次要 2）。两种格式都是没有结束行即不完整。错误：400。
+
+**现状（T03-14）**：[`audit_export.rs`](../../../crates/andromeda-runtime/src/audit_export.rs) 的 `export(by, body, &AuditLog, now)` 返回内容类型与按块的流（`mpsc` 接收端）；T04 只把它接成响应体（随 `/v2/audit` 的接线）。
+- **请求与范围**：只有 operator、host（其余 403）。请求体逐层拒绝未知字段；`kinds` 与 `GET` 同一规则、至多 32 个；`since > until`、`from_seq > to_seq` 为 400。
+- **先审计**：`audit.exported`（`data` 为 `format`、`filters`、`by`）同步写成之后才开始读；写不成返回 503，不导出（不会有未记录的导出）。导出包含这条记录本身。
+- **读取**：读写者已发布的部分，在阻塞线程池里逐行读，按 64 KiB 一块经通道送出，接收端走掉就停。中途读错时先送出已读的部分，再送出错误，不写结束行：没有 `export_end` 的导出是不完整的（CSV 同样，见下）。
+- **读不出的行不跳过**（#272 评审次要 1）：范围内的每一行要么导出，要么让导出失败。不是合法记录（解析不出 `seq`，或解析、校验不过 `AuditRecord`）、没有 LF、或超过 `MAX_RECORD_BYTES` 的行
+  （只读到这个长度为止）都按 `ChainBroken`（序号、分段）结束导出，`kinds`、`since` 也遮不住它。`Published::each_record` 不验链：能读出的记录逐字节照抄，断链留给 `audit verify`（F06 §3.5）去报。
+  代价：一行损坏后，它之后的记录不能经在线导出取得，只能离线读（`rescue audit-verify` 或直接复制段文件）。
+- **时间范围是连续的一段**：从第一条 `ts >= since` 的记录起，到第一条 `ts >= until` 的记录为止（不含），中间时钟回拨的记录也在内，所以只按时间筛选仍可验链；`from_seq`、`to_seq` 同样截出连续的一段。
+  反过来，一条时钟被调快的记录会让 `until` 在它那里提前结束。
+- **NDJSON**：记录行逐字节照抄存储的行；`last_hash` 是最后一行的哈希（下一条记录的 `prev` 应有的值）；`sha256` 覆盖末行之前的全部字节。没有选中任何记录时只有首末两行，`first_seq`、`anchor_prev` 为 `null`。
+  范围可能跨过隔离（§4.4.3，在首条记录之后、`to_seq` 之内有隔离的 `resume_seq`）时 `chain_verifiable = false`：那里序号跳过，在线 `audit verify` 会把它当成断链。带 `until` 时不预先知道会不会停在它之前，按跨过算。
+- **CSV**：RFC 4180 引号规则，CRLF 换行。以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前加 `'`，防止电子表格把单元格当公式执行：`summary` 虽由内核渲染，
+  内容却来自动作，命令与路径都是 harness 选的（§4.4.1）。最后一行是结束行：`seq` 为空，`ts` 为导出时间，`kind` 为 `export_end`，`data_json` 为与 NDJSON 末行相同的
+  `{"records","last_seq","last_hash","sha256"}`（`sha256` 覆盖结束行之前的全部字节）。截断的 CSV 没有这一行（#272 评审次要 2：此前 CSV 没有末行，截断后看起来是完整的）。
+- 测试（`tests/audit.rs`）：`an_ndjson_export_copies_the_chain_and_verifies_offline`（逐字节与段文件一致、离线验链、`sha256`）、`export_filters_select_runs_and_kinds`、
+  `a_csv_export_quotes_and_defuses_formulas`（含结束行及其 `sha256`）、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）、
+  `an_unreadable_line_ends_the_export_without_its_end_line`（已封存段末行换成非 JSON、只有 `seq`、校验不过、缺 LF、超长五种情形，NDJSON、CSV、带 `kinds` 都以错误结束、没有结束行）、
+  `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
+  并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
 
 ### 4.9 关键流程
 

@@ -521,6 +521,20 @@ impl DeploymentConfig {
             .unwrap_or_else(|| paths.spawner_socket())
     }
 
+    /// The privileged helper's state directory (`[spawner] state_dir`, its
+    /// apt journal): by default `<home>-sandbox`, beside the state volume,
+    /// as the helper computes it (T06 §4.4.3).
+    #[must_use]
+    pub fn spawner_state_dir(&self, paths: &Paths) -> PathBuf {
+        self.spawner.state_dir.clone().unwrap_or_else(|| {
+            let home = paths.home();
+            let name = home
+                .file_name()
+                .map_or_else(|| "andromeda".into(), |n| n.to_string_lossy().into_owned());
+            home.with_file_name(format!("{name}-sandbox"))
+        })
+    }
+
     /// Model gateway listener.
     ///
     /// # Errors

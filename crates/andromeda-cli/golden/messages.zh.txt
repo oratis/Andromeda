@@ -150,47 +150,31 @@
 [Ops::StillStopped] 仍处于紧急停止。
 [Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
 [Ops::BadService] 这不是服务名；参见 `andromeda services list`。
-[Approvals::BadId] 需要待确认事项的 ID，或至少它的前 8 个字符。
-[Approvals::NoSuchItem] 最近 200 个待确认事项里没有以此开头的 ID。
-[Approvals::Ambiguous] 有 2 个事项以此开头；请多给几位。
-[Approvals::NoneListed] 没有待确认事项（pending）。
-[Approvals::ListHeader] ID	种类	风险	污点	剩余	会话	摘要
-[Approvals::Yes] 是
-[Approvals::No] 否
-[Approvals::ListFooter] 2 项待确认。详情：andromeda approvals show <ID>
-[Approvals::ListFooter] 0 项待确认。详情：andromeda approvals show <ID>
-[Approvals::WatchHeader] — 更新于 15:13:30 UTC —
-[Approvals::Title] 待确认事项 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11  状态 pending · 剩余 08:41
-[Approvals::Title] 待确认事项 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11  状态 approved
-[Approvals::Facts] 种类 call · 风险 L3 · 会话 7979a783（interactive） · 代际 17
-[Approvals::Facts] 种类 change · 风险 L2
-[Approvals::Tainted] 污点：该会话读入过不可信内容 —— web https://example.com/post (15:01:12Z)
-[Approvals::Tainted] 污点：该会话读入过不可信内容
-[Approvals::Untrusted] harness 自述（不可信）  git push origin main
-[Approvals::OperationsTitle] 变更涉及的文件：
-[Approvals::ActionsTitle] 内核解析出的动作：
-[Approvals::Reasons] 需要确认的原因  needs_confirmation: github.com:443 is not on the allowlist
-[Approvals::Scopes] 可选范围        once | session
-[Approvals::Digest] 摘要            sha256 9f2c41d7a0e35b1c…b7e1
-[Approvals::AskStats] 本会话最近 60 分钟内被询问 3 次，拒绝 1 次。
-[Approvals::NotPending] 该事项已不是待确认状态（现在是 expired）；没有发出任何决定。
-[Approvals::NotThisDigest] 给出的摘要不是该事项的；没有发出任何决定。
-[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。
-[Approvals::CannotVerify] 本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。
-[Approvals::Approved] 已批准（once）。审计序号 48231。
-[Approvals::Approved] 已批准（session）。
-[Approvals::Denied] 已拒绝。审计序号 48232。
-[Approvals::Denied] 已拒绝。
-[Approvals::Replaced] 该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。
-[Approvals::AgentSurface] andromedad 拒绝了：这个终端属于 agent 的桌面（controlling tty /dev/pts/3 owned by agent）。请在操作员自己的终端里决定。
-[Approvals::NeedsDigest] 没有终端时，approve 与 deny 必须给出完整 ID 与 --digest（`andromeda approvals show --json <ID>` 里都有）；--yes 不能代替。
-[Approvals::HarnessContext] 设置了 ANDROMEDA_SESSION 的环境里不运行 approve：那是 harness 的上下文，andromedad 同样会拒绝。请在操作员的终端里批准。
-[Approvals::ScopeNotOffered] 没有提供这个范围；该事项提供：once。
-[Approvals::CodePrompt] 该会话读入过不可信内容。输入确认码 K7Q2 批准，直接回车取消: 
-[Approvals::CodePrompt] 输入确认码 K7Q2 批准，直接回车取消: 
-[Approvals::Cancelled] 没有做出任何决定。
-[Approvals::ReasonTooLong] 原因超过 500 个字符。
-[Approvals::DenyPrompt] 按回车拒绝，Ctrl-D 取消: 
+[Exec::NotRun] 命令没有运行。
+[Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
+[Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
+[Exec::KillSent] 已向命令发送 SIGKILL；再按一次 Ctrl-C 断开连接（执行器随即杀掉剩下的进程）
+[Exec::SignalFailed] 无法向命令发送 SIGKILL：connection refused
+[Exec::Truncated] 输出已截断（已输出 1048576 字节）；其余部分由执行器保存在 /state/cache/exec/3f0c9a1e/stdout 与 /state/cache/exec/3f0c9a1e/stderr
+[Exec::Truncated] 输出已截断；其余部分由执行器保存
+[Exec::SpillDropped] 超出执行器落盘上限的 4096 字节输出已丢弃
+[Exec::SpawnFailed] 命令未能启动（not_found，步骤 execve）：no such program: carg
+[Exec::Interrupted] exec 的输出流中断（no data for 120 s），命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::Interrupted] exec 的输出流中断（connection reset by peer），命令的结果未知。
+[Exec::NoExit] exec 的输出流结束时没有 exit 事件，命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::NoExit] exec 的输出流结束时没有 exit 事件，命令的结果未知。
+[Exec::Undecodable] 执行器发来的输出无法解码，CLI 已停止读取，命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::Ended] 命令被信号终止（SIGSEGV）
+[Exec::Ended] 命令到达时间上限，已被终止（SIGTERM）
+[Exec::Ended] 命令到达 CPU 时间上限（SIGTERM）
+[Exec::Ended] 命令内存耗尽，已被杀掉（SIGKILL）
+[Exec::Ended] 命令已按请求杀掉（SIGKILL）
+[Exec::Ended] 命令因紧急停止而结束（SIGTERM）
+[Exec::Ended] 出现了新的个人数据挂载，沙箱随之重建，命令已被终止（SIGTERM）
+[Exec::Ended] 本客户端长时间没有读取，执行器已终止命令（SIGTERM）
+[Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
+[Exec::Ended] 命令已结束：rebooted（SIGTERM）
+[Exec::Ended] 命令被信号终止
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
