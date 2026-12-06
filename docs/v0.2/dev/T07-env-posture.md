@@ -719,7 +719,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | T07-10 | `GET /v2/posture` 与主体视图 | T07-7、T04-3 | M1 | 1 人日 |
 | T07-11 | `doctor` 姿态块与 `posture.*` 检查（与 T10-6 联调） | T07-10 | M1 | 1 人日 |
 | T07-12 | 21 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
-| T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4 | 1 人日 |
+| T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4（推迟到 v0.3、v0.4，README §4 方案 A） | 1 人日 |
 
 合计约 20 人日。
 
