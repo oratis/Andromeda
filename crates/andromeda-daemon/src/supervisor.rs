@@ -219,7 +219,12 @@ impl Launch for SpawnerClient {
                                     message: m.message,
                                 },
                                 Some(ProcessEvent::Lost(m)) => ServiceEvent::Failed(format!("lost: {m}")),
-                                Some(ProcessEvent::Attached(_)) => continue,
+                                // Not for a service: only the apt channel (T06 §4.4.3) sends these.
+                                Some(
+                                    ProcessEvent::Attached(_)
+                                    | ProcessEvent::AptPhase(_)
+                                    | ProcessEvent::AptDone(_),
+                                ) => continue,
                                 None => ServiceEvent::Failed("the helper connection closed".into()),
                             };
                             let terminal = matches!(
