@@ -1,9 +1,13 @@
 name: Providers (live)
 
 # Weekly check of each model provider with a real test key (T17 §4.8.4).
-# Keys live only in the `providers-live` environment, which is limited to
-# main. A provider without a key is reported "未配置" and skipped (Q13: no
-# keys are configured yet). Never runs on pull requests.
+# Keys live only in the `providers-live` environment, which the repository
+# owner creates by hand with deployment branches limited to main. Until it
+# exists nothing runs: a job that names a missing environment would create it
+# without branch rules, and `workflow_dispatch` runs the selected branch's own
+# script, so any branch could then print a key. A provider without a key is
+# reported "未配置" and skipped (Q13: no keys are configured yet). Never runs
+# on pull requests.
 
 on:
   workflow_dispatch:
@@ -23,8 +27,44 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  live:
+  environment:
     if: github.repository == 'oratis/Andromeda'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Require the providers-live environment, limited to main
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! policy=$(gh api "repos/${REPOSITORY}/environments/providers-live" --jq '.deployment_branch_policy' 2>/dev/null); then
+            echo "::notice title=providers-live::the providers-live environment does not exist yet; the owner creates it (deployment branches: main only) before adding test keys. Nothing ran."
+            echo "providers-live: environment not set up; nothing ran" >>"$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          branches=''
+          if [[ "$(jq -r '.custom_branch_policies // false' <<<"${policy:-null}")" == true ]]; then
+            branches=$(gh api "repos/${REPOSITORY}/environments/providers-live/deployment-branch-policies" \
+              --jq '[.branch_policies[] | "\(.type // "branch"):\(.name)"] | sort | join(",")')
+          fi
+          if [[ "$branches" != "branch:main" ]]; then
+            echo "::error title=providers-live::the providers-live environment must allow deployments from the main branch only (found: ${branches:-no branch rule}); fix it before any key is added"
+            echo "ready=false" >>"$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "ready=true" >>"$GITHUB_OUTPUT"
+
+  live:
+    needs: environment
+    if: github.repository == 'oratis/Andromeda' && needs.environment.outputs.ready == 'true'
     environment: providers-live
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -45,14 +85,17 @@ jobs:
         env:
           PROVIDER: ${{ matrix.provider }}
           SECRET_NAME: ${{ matrix.secret }}
-          PROVIDER_KEY: ${{ secrets[matrix.secret] }}
+          # Only whether the key is set: the key itself stays in the step
+          # that uses it.
+          HAS_KEY: ${{ secrets[matrix.secret] != '' }}
           SELECTED: ${{ github.event.inputs.providers || 'anthropic,openai,xai,gemini,moonshot,openrouter' }}
         run: |
           if [[ ",${SELECTED// /}," != *",${PROVIDER},"* ]]; then
             echo "providers-live ${PROVIDER}: not selected" >>"$GITHUB_STEP_SUMMARY"
             echo "run=false" >>"$GITHUB_OUTPUT"
-          elif [[ -z "$PROVIDER_KEY" ]]; then
+          elif [[ "$HAS_KEY" != true ]]; then
             echo "providers-live ${PROVIDER}: 未配置 (no ${SECRET_NAME} in the providers-live environment)" >>"$GITHUB_STEP_SUMMARY"
+            echo "::notice title=providers-live ${PROVIDER}::未配置: no ${SECRET_NAME} in the providers-live environment"
             echo "run=false" >>"$GITHUB_OUTPUT"
           else
             echo "run=true" >>"$GITHUB_OUTPUT"

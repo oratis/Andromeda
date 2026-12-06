@@ -16,8 +16,11 @@
 #    stay in a private temporary directory that is removed on exit.
 # 2. With --image: the key is entered into a fresh container through
 #    `andromeda keys add <p> --stdin` and forgotten, and one LISA turn is
-#    run through the gateway. `lisa_turn` is not defined until T11, so this
-#    phase reports "pending" until then.
+#    run through the gateway. This needs `andromeda keys add` in the image
+#    (T10-5, with the T05-3 secret endpoints) and a real `lisa_turn` (T11,
+#    which also defines `lisa_turn_ready`). Until both exist the phase is
+#    reported "pending": a `pending` record (not `ok`), a `::warning`, exit 0,
+#    and the key is never entered anywhere.
 #
 # Test-only options run the probe against the mock upstream: --connect-to
 # ADDR:PORT (curl --connect-to for the provider's host), --cacert FILE,
@@ -26,6 +29,9 @@
 # Never run with `set -x`: the key would be printed.
 set -euo pipefail
 umask 077
+# Out of the environment before anything else runs.
+key=${PROVIDER_KEY:-}
+unset PROVIDER_KEY
 
 readonly DEADLINE_SECONDS=1200
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -66,13 +72,12 @@ summary() {
     printf '%s\n' "$*"
 }
 
-if [[ -z "${PROVIDER_KEY:-}" ]]; then
+if [[ -z "$key" ]]; then
     summary "providers-live ${provider}: 未配置 (no test key in the providers-live environment)"
+    echo "::notice title=providers-live ${provider}::未配置: no test key in the providers-live environment; nothing was sent"
     report_ok "$GATE" "provider=${provider}" result=not_configured
     exit 0
 fi
-key=$PROVIDER_KEY
-unset PROVIDER_KEY
 # The key goes into a curl config line in double quotes, and into a bash
 # replacement where `&` is special: refuse anything unusual.
 key_shape='^[A-Za-z0-9._~+/=:-]+$'
@@ -138,6 +143,14 @@ status="$(post "$url_stream" "${work}/stream.json" "${work}/stream.out")" || fai
 status="$(post "$url_plain" "${work}/plain.json" "${work}/plain.out")" || fail "plain-request-failed"
 [[ "$status" == 2?? ]] || fail "plain-status-${status}"
 grep -Eq '"name" *: *"bash"' "${work}/stream.out" || fail "no-tool-call"
+# A streamed answer must end the way the family ends a complete one.
+case "$family" in
+    anthropic) end_marker='"type" *: *"message_stop"' ;;
+    openai) end_marker='^data: \[DONE\]' ;;
+    gemini) end_marker='"finishReason" *: *"[A-Z_]+"' ;;
+    *) fail "unknown-family" ;;
+esac
+grep -Eq "$end_marker" "${work}/stream.out" || fail "stream-not-finished"
 
 shapes=ok
 compare_status=0
@@ -151,30 +164,50 @@ case "$compare_status" in
         ;;
     *) fail "shape-compare" ;;
 esac
+# A 2xx answer can still carry an error (OpenRouter-style bodies, in-stream
+# error events); `error` is a known kind, so it is not drift: fail on it.
+python3 - "${out}/shapes-${provider}.json" <<'PY' || fail "error-in-response"
+import json, sys
+kinds = json.load(open(sys.argv[1]))["diff"]["kinds"]
+sys.exit(1 if "error" in kinds else 0)
+PY
 
 ((SECONDS < DEADLINE_SECONDS)) || fail deadline
 
 # Phase 2: through Andromeda.
 andromeda=skipped
 if [[ -n "$image" ]]; then
-    # shellcheck source=tests/lib/container.sh
-    . "${ROOT}/tests/lib/container.sh"
     # shellcheck source=tests/lib/lisa.sh
     . "${ROOT}/tests/lib/lisa.sh"
+    missing=()
+    # Only the CLI's own argument parser runs: no daemon, no key.
+    if ! docker run --rm --entrypoint /usr/bin/andromeda "$image" keys add --help >/dev/null 2>&1; then
+        missing+=(keys-add)
+    fi
+    if ! declare -F lisa_turn_ready >/dev/null || ! lisa_turn_ready; then
+        missing+=(lisa-turn)
+    fi
+    if ((${#missing[@]} > 0)); then
+        key=''
+        pending=$(IFS=,; printf '%s' "${missing[*]}")
+        summary "providers-live ${provider}: probe ok, shapes ${shapes}, andromeda pending (not in this build yet: ${pending})"
+        echo "::warning title=providers-live ${provider}::phase 2 (through Andromeda) did not run: ${pending} not available yet (T10-5, T11); the key was not entered"
+        report_record "$GATE" pending "provider=${provider}" probe=ok "shapes=${shapes}" \
+            andromeda=pending "missing=${pending}"
+        exit 0
+    fi
+    # shellcheck source=tests/lib/container.sh
+    . "${ROOT}/tests/lib/container.sh"
     container="andromeda-live-${provider}-$$"
     andromeda_start "$container" "$image" || fail "container-start"
     printf '%s' "$key" | docker exec -i "$container" /usr/bin/andromeda keys add "$provider" --stdin >/dev/null ||
         fail "keys-add"
     key=''
-    turn_status=0
-    lisa_turn "$container" "List the files in the current directory with the bash tool." || turn_status=$?
-    case "$turn_status" in
-        0) andromeda=ok ;;
-        2) andromeda=pending ;;
-        # No andromeda_collect: logs and the audit hold conversation
-        # content, and the report directory is uploaded.
-        *) fail "lisa-turn" ;;
-    esac
+    # No andromeda_collect: logs and the audit hold conversation content,
+    # and the report directory is uploaded.
+    lisa_turn "$container" "List the files in the current directory with the bash tool." ||
+        fail "lisa-turn"
+    andromeda=ok
 fi
 key=''
 ((SECONDS < DEADLINE_SECONDS)) || fail deadline

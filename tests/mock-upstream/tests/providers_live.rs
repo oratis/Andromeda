@@ -44,21 +44,36 @@ impl Drop for Server {
 }
 
 async fn server(name: &str) -> Server {
+    server_with(name, &[]).await
+}
+
+/// The mock with the shipped scenarios plus `extra` (file name, TOML), which
+/// live in the test's own directory (T17: tests that need other scenarios
+/// bring their own).
+async fn server_with(name: &str, extra: &[(&str, &str)]) -> Server {
     let pki = tls::generate(HOSTS).unwrap();
     let keys = Mock::parse_keys(&format!(
         "schema = 1\n[keys]\n\"api.anthropic.com\" = \"{KEY}\"\n\"api.openai.com\" = \"{KEY}\"\n\"generativelanguage.googleapis.com\" = \"{KEY}\"\n"
     ))
     .unwrap();
-    let scenarios = scenario::load_dir(&root().join("tests/mock-upstream/scenarios")).unwrap();
+    let dir = std::env::temp_dir().join(format!("providers-live-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scenarios = scenario::load_dir(&root().join("tests/mock-upstream/scenarios")).unwrap();
+    if !extra.is_empty() {
+        let own = dir.join("scenarios");
+        std::fs::create_dir_all(&own).unwrap();
+        for (file, text) in extra {
+            std::fs::write(own.join(file), text).unwrap();
+        }
+        scenarios.extend(scenario::load_dir(&own).unwrap());
+    }
     let mock = Mock::new(scenarios, keys);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = upstream(mock.clone());
     let acceptor = tokio_rustls::TlsAcceptor::from(pki.server.clone());
     let task = tokio::spawn(async move { match serve::tls(listener, app, acceptor).await {} });
-    let dir = std::env::temp_dir().join(format!("providers-live-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ca.pem"), &pki.ca_pem).unwrap();
     Server {
         mock,
@@ -75,7 +90,29 @@ async fn run(
     prefix: &str,
     key: Option<&str>,
 ) -> (Output, PathBuf) {
+    run_with(server, provider, prefix, key, Options::default()).await
+}
+
+/// What a run changes from the plain probe.
+#[derive(Default)]
+struct Options<'a> {
+    /// The scenario of the streamed request (default `g_d1_stream_and_tool`).
+    stream_scenario: Option<&'a str>,
+    /// `--image` and a directory with a fake `docker` put first on `PATH`.
+    image: Option<(&'a str, &'a Path)>,
+    env: Vec<(&'a str, String)>,
+}
+
+async fn run_with(
+    server: &Server,
+    provider: &str,
+    prefix: &str,
+    key: Option<&str>,
+    options: Options<'_>,
+) -> (Output, PathBuf) {
     let out = server.dir.join(provider);
+    let _ = std::fs::remove_dir_all(&out);
+    let stream = options.stream_scenario.unwrap_or("g_d1_stream_and_tool");
     let mut command = Command::new("bash");
     command
         .arg(root().join("tests/acceptance/providers-live.sh"))
@@ -88,10 +125,7 @@ async fn run(
         .arg(server.addr.to_string())
         .arg("--cacert")
         .arg(server.dir.join("ca.pem"))
-        .args([
-            "--model-stream",
-            &format!("{prefix}mock-g_d1_stream_and_tool"),
-        ])
+        .args(["--model-stream", &format!("{prefix}mock-{stream}")])
         .args(["--model-plain", &format!("{prefix}mock-smoke")])
         .env(
             "GITHUB_STEP_SUMMARY",
@@ -100,6 +134,14 @@ async fn run(
         .env_remove("PROVIDER_KEY");
     if let Some(key) = key {
         command.env("PROVIDER_KEY", key);
+    }
+    if let Some((image, bin)) = options.image {
+        command.args(["--image", image]);
+        let path = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{path}", bin.display()));
+    }
+    for (name, value) in options.env {
+        command.env(name, value);
     }
     let output = tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
@@ -275,6 +317,9 @@ async fn a_configured_key_without_a_model_fails() {
         .arg(&out)
         .arg("--shapes-bin")
         .arg(env!("CARGO_BIN_EXE_andromeda-provider-shapes"))
+        // Should `plan` ever pick a model, the key still never leaves
+        // this machine.
+        .args(["--connect-to", "127.0.0.1:9"])
         .env("PROVIDER_KEY", KEY)
         .env_remove("GITHUB_STEP_SUMMARY")
         .output()
@@ -283,6 +328,116 @@ async fn a_configured_key_without_a_model_fails() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no model for xai"));
     assert_eq!(report(&out)[0]["fields"]["reason"], json!("plan"));
     assert_eq!(server.mock.requests().len(), 0);
+}
+
+/// A fake `docker` that logs each call and answers `keys add --help` with
+/// `KEYS_EXIT` (2 is clap's "no such subcommand").
+fn fake_docker(dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(
+        &docker,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$DOCKER_LOG\"\n\
+         case \"$*\" in\n  *' keys add --help') exit \"$KEYS_EXIT\" ;;\nesac\nexit 99\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&docker).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&docker, permissions).unwrap();
+    bin
+}
+
+/// #168 review: until the image has `andromeda keys add` (T10-5) and T11
+/// defines `lisa_turn`, phase 2 is `pending`: not an `ok` record, a
+/// warning, exit 0, and the key is never handed to docker.
+#[tokio::test(flavor = "multi_thread")]
+async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
+    if !tools_present() {
+        return;
+    }
+    let server = server("pending").await;
+    let bin = fake_docker(&server.dir);
+    for (keys_exit, missing) in [("2", "keys-add,lisa-turn"), ("0", "lisa-turn")] {
+        let log = server.dir.join(format!("docker-{keys_exit}.log"));
+        let options = Options {
+            image: Some(("andromeda:test", &bin)),
+            env: vec![
+                ("DOCKER_LOG", log.display().to_string()),
+                ("KEYS_EXIT", keys_exit.to_owned()),
+            ],
+            ..Options::default()
+        };
+        let (output, out) = run_with(&server, "anthropic", "claude-", Some(KEY), options).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("::warning title=providers-live anthropic::phase 2"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("andromeda pending"), "{stdout}");
+        assert_eq!(
+            report(&out),
+            [
+                json!({"gate": "PROVIDERS-LIVE", "result": "pending", "fields": {
+                "provider": "anthropic", "probe": "ok", "shapes": "ok",
+                "andromeda": "pending", "missing": missing}})
+            ]
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls, "run --rm --entrypoint /usr/bin/andromeda andromeda:test keys add --help\n",
+            "only the CLI's parser ran: no container, no `keys add`"
+        );
+        assert_nowhere(KEY, &output, &[&out, &server.dir]);
+    }
+}
+
+/// #168 review: a 2xx answer that ends in an error event, or a stream that
+/// never finishes, fails the run even though it called the tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_stream_or_an_error_answer_fails() {
+    if !tools_present() {
+        return;
+    }
+    let scenario = r#"schema = 1
+name = "live_tool_then_error"
+description = "Call bash, then end the stream with the family's in-stream error"
+
+[[turn]]
+[turn.respond]
+stream = true
+tool_calls = [{ id = "call_1", name = "bash", input = { command = "ls" } }]
+stop = "tool_use"
+fault = "error_event"
+"#;
+    let server = server_with("errors", &[("live_tool_then_error.toml", scenario)]).await;
+    // Gemini is left out: the mock sends its function call in the last
+    // chunk, which the error replaces, so that run already fails earlier
+    // with `no-tool-call`.
+    for (provider, prefix) in [("anthropic", "claude-"), ("openai", "gpt-")] {
+        let options = Options {
+            stream_scenario: Some("live_tool_then_error"),
+            ..Options::default()
+        };
+        let (output, out) = run_with(&server, provider, prefix, Some(KEY), options).await;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{provider}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let record = &report(&out)[0];
+        assert_eq!(record["result"], json!("fail"), "{provider}");
+        assert!(
+            matches!(
+                record["fields"]["reason"].as_str(),
+                Some("stream-not-finished" | "error-in-response")
+            ),
+            "{provider}: {record}"
+        );
+        assert_nowhere(KEY, &output, &[&out]);
+    }
 }
 
 #[test]
