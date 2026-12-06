@@ -1340,8 +1340,9 @@ fn the_daemon_starts_as_the_kernel_account_through_the_launcher_spec() {
 /// identity, program or limit, or no report by the deadline is not, and
 /// the launcher is killed. The status FIFO is removed either way, and the
 /// spec (it carries the environment) whenever the launcher did not take
-/// it. The launcher gets a cleared environment and only fds 0, 1 and 2
-/// (#278 review).
+/// it. The launcher gets a cleared environment and none of init's own
+/// descriptors: only 0, 1, 2 and what this process itself inherited
+/// without close-on-exec (#278 review and CI).
 #[cfg(target_os = "linux")]
 #[test]
 #[allow(clippy::too_many_lines)] // one case after another
@@ -1424,6 +1425,21 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
         write_line(&applied(|_| {})),
         d = dir.display()
     ));
+    // What this process holds without close-on-exec, it hands to every
+    // child: CI runners leave such pipes open. Under Docker, PID 1 starts
+    // with 0, 1 and 2 only. What init must not add is its own: the FIFO, the
+    // spec, anything it opened (#278 CI).
+    let before: std::collections::BTreeMap<String, String> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let target = std::fs::read_link(e.path()).ok()?;
+            Some((
+                e.file_name().to_string_lossy().into_owned(),
+                target.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
     let pid = launch_with(ok.clone(), Duration::from_secs(10))
         .run()
         .unwrap();
@@ -1432,14 +1448,22 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     assert_eq!(seen["request"]["account"], "kernel");
     assert_eq!(std::fs::read_to_string(dir.join("env.txt")).unwrap(), "");
     let fds = std::fs::read_to_string(dir.join("fds.txt")).unwrap();
-    let mut held: Vec<&str> = fds
+    let held: Vec<(&str, &str)> = fds
         .lines()
         .filter_map(|l| l.split_once(" -> "))
         .filter(|(_, target)| !target.starts_with("/proc/") && Path::new(target) != ok)
-        .filter_map(|(fd, _)| fd.split_whitespace().last())
+        .filter_map(|(fd, target)| Some((fd.split_whitespace().last()?, target)))
         .collect();
-    held.sort_unstable();
-    assert_eq!(held, ["0", "1", "2"], "{fds}");
+    let ours: Vec<_> = held
+        .iter()
+        .filter(|(fd, target)| {
+            !["0", "1", "2"].contains(fd) && before.get(*fd).map(String::as_str) != Some(*target)
+        })
+        .collect();
+    assert_eq!(ours, Vec::<&(&str, &str)>::new(), "{fds}");
+    for fd in ["0", "1", "2"] {
+        assert!(held.iter().any(|(f, _)| *f == fd), "no fd {fd}: {fds}");
+    }
     assert_eq!(leftovers(), Vec::<String>::new());
     let _ = rustix::process::kill_process(
         rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),

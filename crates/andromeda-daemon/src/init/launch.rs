@@ -10,9 +10,10 @@
 //!    (non-blocking) before the launcher starts: with no reader it fails
 //!    at once;
 //! 2. write `<dir>/<id>.spec.json` (0600, a temporary file renamed);
-//! 3. run the launcher with a cleared environment and only fds 0, 1, 2 (ours
-//!    are close-on-exec); its process becomes `andromedad`, so its PID is
-//!    the daemon's;
+//! 3. run the launcher with a cleared environment and none of our own
+//!    descriptors (all close-on-exec; as PID 1 we start with 0, 1 and 2,
+//!    and the launcher refuses any other it inherits); its process becomes
+//!    `andromedad`, so its PID is the daemon's;
 //! 4. read status lines: `applied` followed by EOF (the launcher's end
 //!    closed by `execve`) means `andromedad` runs; `failed`, an early exit
 //!    or the deadline means it does not (the launcher is killed);

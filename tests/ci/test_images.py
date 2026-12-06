@@ -578,6 +578,7 @@ class SbomTests(unittest.TestCase):
 #       on each start: andromedad started (the default with FAKE_DAEMON=present),
 #       #214's refusal (the default with FAKE_DAEMON=absent), that refusal on
 #       the first start only and another failure after it, another failure
+#   FAKE_GENERATION=present  andromedad makes step 8's harness link (#274)
 #   FAKE_LATE_DAEMON=process|socket  after the first restart, andromedad runs,
 #       or its socket is there
 #   FAKE_PS_SEQUENCE='["lines", ...]'  the n-th `ps` in a container adds the
@@ -658,6 +659,10 @@ if not DAEMON:
     PS = "".join(line + "\n" for line in PS.splitlines() if line.split()[3] not in gone)
     for path in [HOME + "/VERSION", HOME + "/harness", "/run/andromeda/andromedad.sock"]:
         del STAT[path]
+# Step 8's link: only once andromedad activates generations (T04-4, #274).
+GENERATION = DAEMON and env("FAKE_GENERATION", "absent") == "present"
+if DAEMON and not GENERATION:
+    del STAT[HOME + "/harness"]
 HELPER = env("FAKE_HELPER", "present") == "present"
 LATE = env("FAKE_LATE_DAEMON") if stops else None
 if LATE == "process":
@@ -761,6 +766,8 @@ if command == "exec":
         say("", 0 if DAEMON else 1)
     if cmd[:2] == ["test", "-S"]:
         say("", 0 if HELPER and cmd[2] == "/run/andromeda/spawner.sock" else 1)
+    if cmd[:2] == ["test", "-L"] and cmd[2] == HOME + "/harness":
+        say("", 0 if GENERATION else 1)
     if cmd == ["test", "-e", "/run/andromeda/andromedad.sock"]:
         say("", 0 if DAEMON or LATE == "socket" else 1)
     if cmd[0] == "andromeda" and cmd[-1] == "--help":
@@ -869,7 +876,7 @@ class ScriptTests(unittest.TestCase):
                         FAKE_LISA_VERSION=lock["lisa"]["version"], ANDROMEDA_TEST_PREFIX="unit",
                         ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="present")
         # The image once every boot step has landed, checked as hard as it will be.
-        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present"}
+        self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present", "FAKE_GENERATION": "present"}
 
     def run_script(self, name, *args, **env):
         return subprocess.run([str(IMAGES / name), *args], capture_output=True, text=True,
@@ -951,8 +958,9 @@ class ScriptTests(unittest.TestCase):
                                         r"budget_seconds=5$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertNotIn("_PENDING reason=T06-15", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=RESTART_GENERATION,"
-                      "AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
+        self.assertIn("ANDROMEDA_TEST_STATE_LAYOUT_HARNESS_PENDING reason=T04-4:no-generation-step\n", result.stdout)
+        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=STATE_LAYOUT_HARNESS,"
+                      "RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING + ",STOP_AUDIT\n", result.stdout)
         calls = self.calls()
         # The socket T04 §4.4 names, checked as a 0666 socket.
         self.assertTrue(any("/run/andromeda/andromedad.sock" in c and " stat " in f" {c} " for c in calls),
@@ -964,6 +972,12 @@ class ScriptTests(unittest.TestCase):
         self.forget()
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="absent")
         self.assertEqual(result.returncode, 1, result.stdout)
+        # Step 8 waits for #274; once andromedad makes the harness link the
+        # entry has outlived its step and the run fails.
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_GENERATION="present")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("/var/lib/andromeda/harness exists, yet WAITING_GENERATION is set (T04-4)", result.stderr)
 
     def test_boot_while_step_5_waited(self):
         # The image before T04-7 (#214): init steps 1-4 and the helper, no

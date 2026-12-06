@@ -635,7 +635,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 - **第 5 步以 root 运行**（T04-7 后续，T06-15 合并之后）：经启动器以 `kernel-daemon` 规格启动 `andromedad`（[`init/launch.rs`](../../../crates/andromeda-daemon/src/init/launch.rs)），从不在 init 里直接切换身份。
   内核账户及其附加组从账户数据库取（组文件里成员列有它的组，`initgroups` 的口径：`lisa`、`andromeda-ws`），root 或缺失即不启动。
   按 T06 §4.5.1 的协议：先在 `/run/andromeda-sandbox` 建 0600 的状态 FIFO 并以非阻塞方式打开读端，再写 0600 的规格（临时文件改名），
-  然后以清空的环境、只有 0/1/2 三个描述符运行 `andromeda-sandbox run --spawn <id>`（启动器进程 `execve` 成为 `andromedad`，PID 即守护进程的）。
+  然后以清空的环境运行 `andromeda-sandbox run --spawn <id>`（启动器进程 `execve` 成为 `andromedad`，PID 即守护进程的）。init 自己的描述符一律 close-on-exec，不会传下去；init 继承来、没有 close-on-exec 的描述符会照传（容器里 PID 1 只有 0–2，CI 的测试进程则另有管道），启动器见到 0–2 以外的就拒绝（T06 的 `inherited_fds`），失败即关闭。工作区禁止 unsafe，init 不在进程内关闭继承来的描述符。
   读到 `applied` 并随后 EOF 才算启动，而且 `applied` 必须是这次启动、内核账户的 UID/GID/附加组、`no_new_privs`、没有任何能力，否则视为“启动器做了别的事”，杀掉它。
   账户几项是启动器从规格抄来的，主要证明它读的是这份规格；所以还要比对它自己做的事：解析出的程序就是 `andromedad` 的路径、core 为 0、nofile 为 65536 与 init 自己的硬上限中较小者（#278 评审）。
   `andromedad` 的路径或参数（配置文件路径）不是 UTF-8 时不启动：规格是 JSON，有损的副本会指向别的文件。
@@ -644,7 +644,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
   这依赖于只有 init 自己（重）启动助手：init 先等助手的 socket 就绪（在它清场之后）再同步地启动 `andromedad`，两者不会重叠。
   若有带外启动助手删掉了进行中的规格或 FIFO，启动器以 125 退出、没有 `applied`，init 按失败重试（失败即关闭）。不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
   测试：`the_daemon_starts_as_the_kernel_account_through_the_launcher_spec`（账户、附加组、规格通过启动器自己的校验），
-  `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、附加组、程序、core 或 nofile、failed、提前退出、超时；每种结果之后都不留 FIFO、规格或临时规格；启动器拿到的环境为空、只有 fd 0–2，由替身从 `/proc` 记下），`a_failed_start_is_retried_then_held`（两次失败后启动；一直失败时恰在第 5 次后保持）。
+  `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、附加组、程序、core 或 nofile、failed、提前退出、超时；每种结果之后都不留 FIFO、规格或临时规格；启动器拿到的环境为空、没有 init 自己的描述符，由替身从 `/proc` 记下），`a_failed_start_is_retried_then_held`（两次失败后启动；一直失败时恰在第 5 次后保持）。
   容器启动测试另从 `/proc/<pid>/status` 与 `limits` 断言运行中的 `andromedad` 没有任何能力、`no_new_privs`、附加组、core 0、nofile 65536（T12 §6.2）。
   容器启动测试随之清掉 `WAITING_DAEMON`，`G-A3/container-start` 改为强制（T17 §4.11）。
 - **评审 #214 之后**：

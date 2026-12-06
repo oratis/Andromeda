@@ -47,6 +47,7 @@
 #           name the task (#214: StartFailed("andromedad", "… needs T06-15 …"));
 #           and neither an andromedad process nor andromedad.sock may show up,
 #           checked after the first boot and again just before the stop.
+#   GENERATION  ${home}/harness (step 8's link) may not exist.
 # Any of these failing fails the test, whatever the reason: a step that
 # runs, or that fails some other way, is no longer what the entry says.
 #
@@ -117,11 +118,15 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 #           G-A3/container-start in tests/acceptance/gates.toml is enforced
 #           (tests/ci/test_images.py checks that the two go together).
 WAITING_DAEMON=''
+#   GENERATION  T04 §4.3 step 8: andromedad activates the current generation
+#           and points ${home}/harness at its view (T04-4 part 3, #274).
+#           While it waits the link must not exist (the tripwire below).
+WAITING_GENERATION=T04-4
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' ;;
+    none) WAITING_DAEMON='' WAITING_GENERATION='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -614,9 +619,23 @@ if waiting DAEMON; then
 else
     expect_paths "${a}" <<EOF
 ${home}/VERSION             regular_file   -    -          -
-${home}/harness             symbolic_link  -    -          -
 ${run}/andromedad.sock      socket         666  -          -
 EOF
+    if waiting GENERATION; then
+        # The entry cannot outlive step 8: once andromedad makes the link,
+        # this fails until the entry is cleared.
+        status=0
+        in_container test -L "${home}/harness" -o -e "${home}/harness" || status=$?
+        case "${status}" in
+            0) fail "${home}/harness exists, yet WAITING_GENERATION is set (${WAITING_GENERATION})" \
+                "step 8 has landed: clear WAITING_GENERATION in tests/images/test-container-boot.sh" ;;
+            1) ;;
+            *) fail "cannot look for ${home}/harness in ${a} (docker exec exited ${status})" ;;
+        esac
+        pending_item STATE_LAYOUT_HARNESS "$(why GENERATION no-generation-step)"
+    else
+        expect_paths "${a}" <<<"${home}/harness             symbolic_link  -    -          -"
+    fi
 fi
 ok STATE_LAYOUT
 
