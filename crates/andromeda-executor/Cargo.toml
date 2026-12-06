@@ -14,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 uuid.workspace = true
 
@@ -22,7 +22,7 @@ uuid.workspace = true
 landlock = "0.4.8"
 libc = "0.2.189"
 seccompiler = "0.5.0"
-rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "thread"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "pty", "termios", "thread"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }

@@ -345,6 +345,15 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 随 T11-8；第 6 步的翻译在 T11-7 之前按 §4.6 最后一行（未知工具 → `ExternalCall{service:"lisa", operation:<工具名>}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
 
+现状（T11 client_ref 重试，§12 第 3 条的客户端一侧）：服务端改为**继任会话**而不是重签（T03-8，#208）：到期的 Web 根会话由 `maintain` 关闭，同一 `client_ref` 的下一次 `POST /v2/sessions` 建继任会话，
+继承污点（同一 `client_ref` 下任何关闭之后都继承），不继承批准、授予与预算；对“已到期、尚未关闭”的根会话，这次 `POST` 一并关闭并建继任（服务端由 Track A 实现）。
+客户端（[`gate/mod.rs`](../../../crates/andromeda-cli/src/gate/mod.rs) 的 `authorize_renewing`）：授权得到 `deny` 且原因含 `envelope_expired` 或 `session_closed` 时，
+只有由 `SESSION_ID` 经 `client_ref` 映射来的会话（`gate pre`），以及垫片的兜底会话（子代理、未归属）才再解析一次会话（同一请求、同一 `client_ref`，表面的初始污点与 Warden 记录照样写给继任），
+并以**新的 `call`** 在继任里授权一次。护栏：`--session`、`ANDROMEDA_SESSION` 与认领到的会话从不替换；每次调用至多续一次（继任也到期即拒绝）；返回的仍是同一会话 → 失败即拒绝，
+提示 `DENIED (envelope_expired) — this conversation's Andromeda session expired and was not renewed. … Try again in a minute`。服务端尚未实现继任时，到期会话被原样返回，结果即这条拒绝。
+测试：`tests/gate.rs` 的 `an_expired_mapped_session_is_renewed_once`、`an_unrenewed_session_fails_closed`、`a_session_is_renewed_at_most_once`、`a_named_session_is_never_renewed`，
+`tests/shim.rs` 的 `an_expired_fallback_session_is_renewed_once`、`a_named_fallback_session_is_never_renewed`。
+
 现状（T11-6 评审后）：
 - 判定：应答反序列化为 T01 `Decision` 并调用 `validate_for(&request)`：缺字段、多字段、`audit_seq` 为 0、`call` 不是本次请求的、风险与动作的最高风险不符，都按 UNAVAILABLE 退出 2；只有通过校验的 `allow` 以 0 退出。
 - 污点：每次解析会话都确保初始污点，返回的 `session.taint.sources` 已含 `taint-untracked:<表面>` 时才跳过；T11-8 的 Warden 导入落地之后，只有 Web 会话以无污点开始。
@@ -722,7 +731,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 ## 5. 上游改动（issue 正文的要点，全文在 `integrations/lisa/upstream/`）
 
 [L1–L10 上游跟踪与 Improve 发布包验证记录](../../../integrations/lisa/upstream/README.md)。
-现状（T11-17）：L1–L10 已在上游立项（LISA #554–#563）；M1 实现中新发现的问题写成了跟进评论草稿 [addenda.md](../../../integrations/lisa/upstream/addenda.md)，**未发布**，等用户确认。
+现状（T11-17）：L1–L10 已在上游立项（LISA #554–#563）；M1 实现中新发现的问题写成跟进评论（底稿 [addenda.md](../../../integrations/lisa/upstream/addenda.md)），经用户确认于 2026-12-06 发布：L9 与 Warden 在 [#562](https://github.com/oratis/LISA/issues/562#issuecomment-7457830004)（[Warden](https://github.com/oratis/LISA/issues/562#issuecomment-7457830240)）、L2 在 [#555](https://github.com/oratis/LISA/issues/555#issuecomment-7457830491)、L10 在 [#563](https://github.com/oratis/LISA/issues/563#issuecomment-7457830770)、L5 在 [#558](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003)。上游回复在 [upstream/README.md](../../../integrations/lisa/upstream/README.md) 跟踪。
 
 | # | 动机 | 接口 | 验收 | 没有它时的退路 |
 |---|---|---|---|---|

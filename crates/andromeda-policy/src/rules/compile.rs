@@ -244,6 +244,13 @@ impl Compiler {
             if r.origins.as_ref().is_some_and(Vec::is_empty) {
                 return Err("empty confirmation origin list".into());
             }
+            // A model call never asks (§4.11): such a rule would deny every
+            // model call without asking anyone (§9 item 9).
+            if r.actions.contains(&super::schema::ActionKind::ModelCall) {
+                return Err(
+                    "a model call cannot ask: no confirmation rule applies to model_call".into(),
+                );
+            }
             if let Some(roots) = &mut r.path_roots {
                 paths(vars, roots)?;
             }
@@ -303,8 +310,21 @@ impl Compiler {
                 .resources
                 .into_iter()
                 .map(|v| check_resource(v, &self.policy.paths, &self.policy.ceiling))
-                .collect::<Result<_, _>>()
+                .collect::<Result<Vec<Resource>, _>>()
                 .map_err(|e| src.error("grant_set", Some(&name), e))?;
+            // A model call never asks (§4.11): a model grant that needs
+            // confirmation would deny every model call (§9 item 9).
+            if set.confirmation != ConfirmationPolicy::Never
+                && resources
+                    .iter()
+                    .any(|r| matches!(r, Resource::Model { .. }))
+            {
+                return Err(src.error(
+                    "grant_set",
+                    Some(&name),
+                    "a model grant cannot ask: its confirmation must be never",
+                ));
+            }
             self.policy.grant_set.insert(
                 name,
                 GrantSet {

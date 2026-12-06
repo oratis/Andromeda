@@ -45,6 +45,7 @@ fn to_lookup(found: ExecLookup) -> CallLookup {
                 .consumed_by
                 .map(|e| e.parse::<ExecId>().unwrap_or_default()),
             granted_personal: c.granted_personal,
+            egress_hosts: c.egress_hosts,
         })),
     }
 }
@@ -105,13 +106,16 @@ mod tests {
                 posture_digest: "a".repeat(64),
                 consumed_by,
                 granted_personal: vec![],
-                egress_hosts: vec![],
+                egress_hosts: vec!["pypi.org".into()],
             }))
         };
         let CallLookup::Found(f) = to_lookup(found(Some(id.to_string()))) else {
             panic!("not found");
         };
         assert_eq!(f.consumed_by, Some(id));
+        // The proxy credential of an `allowlist` execution reaches these
+        // hosts only (T06 §4.9.3).
+        assert_eq!(f.egress_hosts, ["pypi.org"]);
         let CallLookup::Found(f) = to_lookup(found(Some("not an id".into()))) else {
             panic!("not found");
         };

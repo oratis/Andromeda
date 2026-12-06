@@ -24,12 +24,24 @@
 //! - gateway tokens: issue, rotate, revoke, hash-only persistence and
 //!   constant-time verification ([`token`]).
 //!
-//! The proxy itself lands in later work items (T05-7 onwards).
+//! - the listener and G1–G9 of the request pipeline: routing, the token,
+//!   the body, and the hand-off of `CONNECT`/absolute-URI requests to the
+//!   egress proxy ([`proxy`], T05-7). The upstream side (G10–G16) is a
+//!   [`proxy::Forward`] supplied by `andromedad` (T05-8 onwards).
+//!
+//! - the upstream side: trust roots, the address filter, pooled
+//!   connections, header rewriting and the streamed response
+//!   ([`upstream`], T05-8).
 
+pub mod audit;
 pub mod config;
+pub mod meter;
+pub mod proxy;
 pub mod registry;
 pub mod secrets;
 pub mod token;
+pub mod upstream;
+pub mod usage;
 pub mod wire;
 
 #[cfg(test)]

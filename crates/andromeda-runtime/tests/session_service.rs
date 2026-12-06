@@ -20,8 +20,9 @@ use andromeda_policy::{
 use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
-    GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
-    SessionDirs, SessionError, SessionService, SessionView, TaintAck, TaintInput, log_id,
+    GrantLending, IssueError, IssueRequest, Issued, KernelContext, NoSecrets, Ports, Requested,
+    SecretScan, SessionConfig, SessionDirs, SessionError, SessionService, SessionView, TaintAck,
+    TaintInput, log_id,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -205,8 +206,10 @@ struct Approvals {
     asked: Mutex<Vec<(andromeda_core::ApprovalId, ApprovalRequest)>>,
     status: Mutex<BTreeMap<andromeda_core::ApprovalId, ApprovalStatus>>,
     consumed: Mutex<Vec<andromeda_core::ApprovalId>>,
-    /// The broker refuses new requests (T04's `too_many_pending`).
+    /// The broker cannot take new requests (storage): 503.
     refuse: std::sync::atomic::AtomicBool,
+    /// The broker refuses to ask (F04 §3.4 cooldown): a Deny.
+    cooldown: std::sync::atomic::AtomicBool,
 }
 
 impl Approvals {
@@ -220,14 +223,25 @@ impl Approvals {
 }
 
 impl ApprovalPort for Approvals {
-    fn request(&self, req: ApprovalRequest) -> Result<andromeda_core::ApprovalId, String> {
-        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("too_many_pending".into());
-        }
-        let id = andromeda_core::ApprovalId::new();
-        self.asked.lock().unwrap().push((id, req));
-        self.decide(id, ApprovalStatus::Pending);
-        Ok(id)
+    fn request(
+        &self,
+        req: ApprovalRequest,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<Requested, String>> {
+        Box::pin(async move {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the broker is down".into());
+            }
+            if self.cooldown.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Requested::Refused {
+                    code: andromeda_policy::ReasonCode::ApprovalDenied,
+                    message: "denied a moment ago".into(),
+                });
+            }
+            let id = andromeda_core::ApprovalId::new();
+            self.asked.lock().unwrap().push((id, req));
+            self.decide(id, ApprovalStatus::Pending);
+            Ok(Requested::Asked(id))
+        })
     }
 
     fn view(&self, id: andromeda_core::ApprovalId) -> Option<ApprovalFacts> {
@@ -240,10 +254,13 @@ impl ApprovalPort for Approvals {
         })
     }
 
-    fn consume(&self, id: andromeda_core::ApprovalId) -> Result<(), String> {
+    fn consume(
+        &self,
+        id: andromeda_core::ApprovalId,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<(), String>> {
         self.consumed.lock().unwrap().push(id);
         self.decide(id, ApprovalStatus::Consumed);
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -283,6 +300,15 @@ impl Volume {
     }
 
     async fn run(&self, issuer: Arc<Issuer>, cfg: SessionConfig) -> Kernel {
+        self.run_with(issuer, cfg, Arc::new(NoSecrets)).await
+    }
+
+    async fn run_with(
+        &self,
+        issuer: Arc<Issuer>,
+        cfg: SessionConfig,
+        secrets: Arc<dyn SecretScan>,
+    ) -> Kernel {
         let settings = AuditSettings::default();
         std::fs::create_dir_all(self.audit_dir()).unwrap();
         let audit = open_audit(&self.audit_dir(), &settings, now()).unwrap();
@@ -321,6 +347,7 @@ impl Volume {
                 issuer,
                 approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
                 ctx: context(),
+                secrets,
             },
             cfg,
             index,
@@ -2765,6 +2792,266 @@ async fn retention_skips_a_log_the_writer_still_holds() {
     assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [id]);
     assert!(!k.dirs.closed_dir(id).exists());
     k.stop().await;
+}
+
+/// T04-10: a broker that will not ask (F04 §3.4: the cooldown after a
+/// person refused the same actions, or the caps) makes the call a Deny
+/// with its reason, not a 503, and no approval is named.
+#[tokio::test]
+async fn a_refused_approval_request_denies_the_call() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.approvals
+        .cooldown
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let decision = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([execute(&["test"], "full")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.effect, Effect::Deny);
+    assert!(
+        codes(&decision).contains(&"approval_denied".to_owned()),
+        "{decision:?}"
+    );
+    assert_eq!(decision.approval, None);
+    assert_eq!(decision.constraints, None);
+    k.stop().await;
+}
+
+fn taint_refs(view: &andromeda_runtime::sessions::FullView) -> Vec<String> {
+    view.taint
+        .sources
+        .iter()
+        .map(|s| s.reference.clone())
+        .collect()
+}
+
+/// Pretends one secret is stored: `openai_api_key`.
+struct OneSecret;
+
+const LEAKED: &str = "sk-live-0123456789abcdef";
+
+impl SecretScan for OneSecret {
+    fn secrets_in(&self, text: &str) -> Vec<String> {
+        if text.contains(LEAKED) {
+            vec!["openai_api_key".into()]
+        } else {
+            vec![]
+        }
+    }
+}
+
+/// T04-5, T03 §4.13: harness text that contains a stored secret (taint
+/// reference, call summary, outcome error and evidence, close message) is
+/// replaced by `[REDACTED:<name>]` before it reaches a session log, the
+/// audit chain or an approval request; the value is nowhere on disk.
+#[tokio::test]
+async fn stored_secrets_never_reach_the_logs_or_the_audit() {
+    let vol = Volume::new();
+    let k = vol
+        .run_with(
+            Issuer::new(7),
+            SessionConfig::default(),
+            Arc::new(OneSecret),
+        )
+        .await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            id,
+            vec![web_taint(&format!("https://x.test/?key={LEAKED}"))],
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(taint_refs(&k.view(id).await), ["[REDACTED:openai_api_key]"]);
+    let call = CallId::new();
+    let mut req = request(call, json!([execute(&["test"], "full")]));
+    req.summary = format!("export KEY={LEAKED}");
+    k.svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    let asked = k.approvals.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|(_, a)| !a.summary.contains(LEAKED)));
+    let mut out = report(call, OutcomeStatus::Failed);
+    out.error = Some(format!("401 for key {LEAKED}"));
+    out.evidence = vec![andromeda_core::Evidence {
+        kind: "log".into(),
+        summary: format!("token={LEAKED}"),
+        attributes: BTreeMap::from([("header".into(), format!("Bearer {LEAKED}"))]),
+    }];
+    k.svc
+        .record_outcome(Principal::Harness, id, out, now())
+        .await
+        .unwrap();
+    k.svc
+        .close(
+            Principal::Harness,
+            id,
+            Some(format!("leaked {LEAKED}")),
+            now(),
+        )
+        .await
+        .unwrap();
+    let v = k.view(id).await;
+    assert_eq!(
+        v.closed.unwrap().message.as_deref(),
+        Some("[REDACTED:openai_api_key]")
+    );
+    k.stop().await;
+    let mut seen = 0;
+    for entry in walk(vol.dir.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).into_owned();
+        assert!(
+            !text.contains(LEAKED),
+            "{} holds the secret",
+            entry.display()
+        );
+        seen += text.matches("[REDACTED:openai_api_key]").count();
+    }
+    assert!(seen >= 6, "{seen}");
+}
+
+/// Review (#218): input stored as it is (a call's actions and tool, a
+/// `client_ref`, an origin's name, an outcome's execution ID) is refused
+/// with 400 when it carries a stored secret, before anything is written;
+/// the value is nowhere on disk afterwards.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "each refused field in turn")]
+async fn stored_secrets_in_actions_and_identifiers_are_refused() {
+    let vol = Volume::new();
+    let k = vol
+        .run_with(
+            Issuer::new(7),
+            SessionConfig::default(),
+            Arc::new(OneSecret),
+        )
+        .await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let refused = |r: Result<_, SessionError>| {
+        let message = match r {
+            Err(SessionError::BadRequest(m)) => m,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert!(
+            message.contains("openai_api_key") && !message.contains(LEAKED),
+            "{message}"
+        );
+    };
+    // An execution with the secret in its arguments, in its environment,
+    // or in the tool's name.
+    let mut args = request(
+        CallId::new(),
+        json!([execute(&["--token", LEAKED], "none")]),
+    );
+    args.summary = "run".into();
+    refused(
+        k.svc
+            .authorize(Principal::Harness, id, args, now())
+            .await
+            .map(|_| ()),
+    );
+    let mut env = execute(&["test"], "none");
+    env["env"] = json!({"mode":"explicit","vars":{"OPENAI_API_KEY": LEAKED}});
+    refused(
+        k.svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(CallId::new(), json!([env])),
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    let mut tool = request(CallId::new(), json!([execute(&["test"], "none")]));
+    tool.tool = format!("bash-{LEAKED}");
+    refused(
+        k.svc
+            .authorize(Principal::Harness, id, tool, now())
+            .await
+            .map(|_| ()),
+    );
+    // A client_ref, and a task origin's reference.
+    refused(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: Some(format!("web:{LEAKED}")),
+                },
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: serde_json::from_value(json!({"origin":"task","external_ref": LEAKED}))
+                        .unwrap(),
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    // An outcome's execution ID.
+    let call = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let mut out = report(call, OutcomeStatus::Succeeded);
+    out.exec = Some(format!("x-{LEAKED}"));
+    refused(
+        k.svc
+            .record_outcome(Principal::Harness, id, out, now())
+            .await
+            .map(|_| ()),
+    );
+    k.stop().await;
+    for entry in walk(vol.dir.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).into_owned();
+        assert!(
+            !text.contains(LEAKED),
+            "{} holds the secret",
+            entry.display()
+        );
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// Review blocker 1 (#208): a subagent closed with its expired Web root
