@@ -557,7 +557,9 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
   父会话自己的那次 `bash` 随后认领不到（404），**不是**失败即拒绝：它走兜底会话 `lisa:<id>:subagent`，以 `[unhooked]` 重新自授权（会话已带污点，可能先等一次批准），
   获准后同一命令**可能再执行一次**。
 - **MCP 服务器**（T09 §4.3）：`serve --web` 下既不发 hint 也不发 `session`，按工具名与输入摘要的认领可以匹配**任何** harness 会话里的那次调用，
-  包括 CLI 对话与另一个 Web 会话，不只是同一进程的会话；服务端按 hint 过滤对它不起作用（它不发 hint）。父会话那次 MCP 调用随后得到 `session_unresolved`（失败即拒绝）。
+  包括 CLI 对话与另一个 Web 会话，不只是同一进程的会话；服务端按 hint 过滤对它不起作用（它不发 hint）。被拿走调用的那一方：没有 `ANDROMEDA_SESSION` 的进程（Web 会话、CLI 对话）
+  随后得到 `session_unresolved`（失败即拒绝）；设了 `ANDROMEDA_SESSION` 的会话（一次性提示 `lisa_prompt`，有钩子，§4.7）认领两次 404 后改在本会话里自授权
+  （`Configured`），同样的输入可能再执行一次。
 - 不受影响的：执行垫片只凭 hint 时 `call` 为 null 的应答一律不接受（子代理不会在干净的 Web 会话里自授权，测试 `a_subagent_does_not_borrow_the_web_session`）；
   MCP 服务器在没有 `ANDROMEDA_SESSION` 时同样不接受 `call` 为 null（`an_unscoped_answer_without_a_call_is_unresolved`）；两边都无从核对时执行垫片不发认领请求（MCP 服务器总是发）；
   授权的内容本身没有变，变的只是归属与那一次的使用权。`ANDROMEDA_LISA_SURFACE=web` 时忽略 `ANDROMEDA_SESSION` 只在 MCP 服务器里实现（T10 §4.6.8）；
