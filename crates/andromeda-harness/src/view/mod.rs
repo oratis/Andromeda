@@ -14,3 +14,4 @@ pub use materialize::{
     FactoryUpdate, Layout, Started, ViewError, check_view, ensure_active, ensure_active_with,
     linked_generation, materialize, switch_to,
 };
+pub(crate) use materialize::{activate, prune, remove_view, remove_views_of};

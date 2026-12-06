@@ -582,6 +582,51 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
 
+**实现（T08-8）**：[`apply/`](../../../crates/andromeda-harness/src/apply/mod.rs)，测试在 [`tests/apply.rs`](../../../crates/andromeda-harness/tests/apply.rs)。
+
+- **`apply`** 执行第 1 步的摘要核对、第 2–7 步，返回新代际与"受影响部件"（`Affected`：变化的部件种类；新增、删除、改动的服务；是否重启 `lisa`、是否重启通道服务），供第 8 步使用。
+  - 变更状态归 T08-7，第 9 步的验证归 T08-9。
+  - 调用方（T08-7）负责核对变更处于 `approved`、批准记录绑定的摘要等于 `expected_digest`；`apply` 再用重新计算的摘要把内容绑定到它。
+  - 有未完成的日志时拒绝（`recovery_pending`）：先跑 `recover`。
+  - **预检**：写第 N+1 代之前，每条 LISA 路径必须是 T11 表里的受保护或自由内容；沿途只经 kernel 账户自己的目录、不经符号链接；磁盘内容等于第 N 代。内容不一致时报 `drift_pending`，什么也不写。先比较大小再读，读取也有上限（与单个变更文件的上限相同），所以 `lisa` 放一个巨大的稀疏文件也不会耗尽内存。
+  - "受影响部件"在切换之前就算好。
+- **日志**：`kernel/changes/<id>/apply.journal` 在第 N+1 代写入后（第 3 步）立即写出，早于任何对存储之外的改动，并随进度更新 `phase`：
+  - `written`；
+  - `packages`：记录计划的软件包，以及第 4 步返回后 T08-10 的报告；
+  - `aligning`；
+  - `switched`。
+  - 格式见 [`tests/golden/apply_journal.json`](../../../crates/andromeda-harness/tests/golden/apply_journal.json)。
+  - 切换成功后日志保留，直到调用方写完审计 `generation.activated` 并调用 `acknowledge`。这样切换后、审计前崩溃，启动时仍能补写审计。
+- **第 4 步**：经 `PackageStep` 接口调用 T08-10。
+  - `run(change, generation, diff)` 返回 T08-10 的报告（失败时带上已做部分的报告）。
+  - `undo(change, generation, report)` 只卸掉这次新装的。
+  - T08-10 的执行是异步的，守护进程用阻塞调用桥接；整个应用期间持有存储锁，这是 §4.8 本来的要求。
+  - 没有软件包通道的部署用 `NoPackages`。
+- **对齐**（`apply/lisa.rs`）全程经以 `O_NOFOLLOW` 打开的目录句柄进行，从不跟随链接。`lisa` 在应用期间一直在运行，所以分三种访问：
+  - **严格**（预检、`lisa_mismatches`）：路径上出现链接、文件挡在目录的位置、或不属于 kernel 账户的目录，都拒绝（`lisa_tree_unsafe`）。
+  - **逐条复核**（第 6 步正向写入）：每条路径在写入前再核对一次是否仍等于第 N 代；不等就停（`drift_pending`），所以预检之后 `lisa` 的改动不会被覆盖。剩下的窗口只是这次核对与 `renameat` 之间。
+  - **修复式**（撤销与恢复）：受跟踪路径上的目录都归 kernel 账户，所以 `lisa` 放在那里挡路的东西（链接、文件、它自己的目录）被不跟随地删掉，再建正确的条目。走不到的路径视为已经不存在。撤销和恢复因此不会被 `lisa` 卡住。
+  - 写入：同目录临时文件，`fchown` 组、`fchmod`，再 `renameat`。属组与模式取 T11 §4.12 的表。新建的目录会回读模式，`setgid` 被丢掉时报错。
+  - 顺序：先删除（由深到浅），再写入，所以同一个变更里文件与目录互换也能落到位。
+  - 删除后，`skills/`、`plugins/` 以下变空的目录一并删除。
+- **第 7 步之前任何一步失败**，按相反顺序撤销：
+  1. 只把这次写过的 LISA 路径还原到第 N 代；
+  2. 用报告撤销软件包；
+  3. 删除物化目录与第 N+1 代；
+  4. 最后删除日志。
+  - 撤销本身也有失败时报 `internal`（`Unrecovered`），日志保留给下次启动。
+  - 第 7 步出错时先重新读 `current`：指针其实已经写成第 N+1 代，就按已应用处理；链接改不回去时报 `Unrecovered`。
+  - 切换之后的问题（清理旧视图失败）放进 `Applied.warnings`，不影响"已应用"。
+- **`recover(store, layout, packages)`** 在启动时处理每份未完成的日志：
+  - `current` 已是第 N+1 代：把路径对齐到它，报告 `Activated`，由调用方补写审计。
+  - 否则：
+    1. 把路径对齐到 `current`；
+    2. 有报告就撤销软件包；软件包步骤已开始但没有报告时，列出计划的软件包交给操作员；
+    3. 链接指向第 N+1 代的视图时切回 `current`；
+    4. 丢弃第 N+1 代及其视图。
+  - 最后删除日志。
+- **`lisa_mismatches`** 严格地列出 LISA 域里与某一代不符的路径，供启动检查与 T08-13 使用。
+
 ### 4.9 漂移处理
 
 漂移 = 受跟踪的内容与当前代际的清单不一致，但不是经管线造成的。
