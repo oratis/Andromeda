@@ -30,6 +30,7 @@ andromeda-policy = { version = "0.1.0", path = "crates/andromeda-policy" }
 andromeda-runtime = { version = "0.1.0", path = "crates/andromeda-runtime" }
 andromeda-daemon = { version = "0.1.0", path = "crates/andromeda-daemon" }
 andromeda-executor = { version = "0.1.0", path = "crates/andromeda-executor" }
+andromeda-harness = { version = "0.1.0", path = "crates/andromeda-harness" }
 andromeda-gateway = { version = "0.1.0", path = "crates/andromeda-gateway" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
