@@ -155,14 +155,36 @@ fn token_warning(config: &Config, vars: &[(OsString, OsString)]) -> Option<&'sta
     }
 }
 
+/// Whether this is LISA's multi-session web service.
+fn web_surface(vars: &[(OsString, OsString)]) -> bool {
+    vars.iter()
+        .any(|(key, value)| key == "ANDROMEDA_LISA_SURFACE" && value == "web")
+}
+
+/// The stderr warning when `ANDROMEDA_SESSION` is ignored on the web surface.
+fn session_warning(vars: &[(OsString, OsString)]) -> Option<&'static str> {
+    let named = vars
+        .iter()
+        .any(|(key, value)| key == "ANDROMEDA_SESSION" && !value.is_empty());
+    (named && web_surface(vars)).then_some(
+        "andromeda mcp serve: warning: ANDROMEDA_SESSION is ignored with \
+         ANDROMEDA_LISA_SURFACE=web; calls the hook did not authorize stay unresolved",
+    )
+}
+
 /// The server configuration for this LISA process.
+///
+/// `ANDROMEDA_SESSION` is ignored under `ANDROMEDA_LISA_SURFACE=web`: `serve
+/// --web` is a multi-session process and never gets one (T11 §4.2.3), and a
+/// sub-agent there must not authorize itself in a configured session (#162
+/// review).
 fn config(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Config {
     let vars: Vec<(OsString, OsString)> = vars.into_iter().collect();
     let session = vars
         .iter()
         .find(|(key, _)| key == "ANDROMEDA_SESSION")
         .and_then(|(_, value)| value.to_str())
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && !web_surface(&vars))
         .map(str::to_owned);
     Config {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -223,7 +245,10 @@ pub(crate) fn run(command: &McpCommand, socket: &Path) -> Result<(), CliError> {
             })?;
             let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
             let config = config(vars.iter().cloned());
-            if let Some(warning) = token_warning(&config, &vars) {
+            for warning in [token_warning(&config, &vars), session_warning(&vars)]
+                .into_iter()
+                .flatten()
+            {
                 let _ = writeln!(std::io::stderr(), "{warning}");
             }
             let api: Arc<dyn ControlApi> = Arc::new(SocketApi {
@@ -359,6 +384,27 @@ mod tests {
         }));
         assert_ne!(empty.code, "andromedad_unreachable");
         assert!(empty.message.contains("outcome is unknown"));
+    }
+
+    /// Adversarial (#162 review): on the web surface a stray
+    /// `ANDROMEDA_SESSION` never becomes the configured session, so no
+    /// sub-agent call authorizes itself in it.
+    #[test]
+    fn the_web_surface_never_has_a_configured_session() {
+        let pair = |key: &str, value: &str| (OsString::from(key), OsString::from(value));
+        let session = pair("ANDROMEDA_SESSION", "7979a783-3202-4c37-81e0-5504bb5f6049");
+        let web = vec![session.clone(), pair("ANDROMEDA_LISA_SURFACE", "web")];
+        assert_eq!(config(web.clone()).session, None);
+        assert!(session_warning(&web).unwrap().contains("ignored"));
+        for surface in ["heartbeat", "prompt", "channel"] {
+            let single = vec![session.clone(), pair("ANDROMEDA_LISA_SURFACE", surface)];
+            assert!(config(single.clone()).session.is_some(), "{surface}");
+            assert_eq!(session_warning(&single), None);
+        }
+        assert_eq!(
+            session_warning(&[pair("ANDROMEDA_LISA_SURFACE", "web")]),
+            None
+        );
     }
 
     /// #154 review: an empty or web-token-less list is warned about.

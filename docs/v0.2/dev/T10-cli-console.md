@@ -504,7 +504,7 @@ andromeda mcp serve                                             # stdio 上的 M
   非 2xx 保留守护进程的状态码、错误码、说明与 `details`。本地失败的说明是写给模型的固定短句（“结果未知，先查状态再决定是否重来”之类），
   不用客户端给操作员的那段文字（其中有 `sudo andromeda rescue`、“Retry”）。
 - `Config.tokens` 取本进程的四个网关令牌变量与 `LISA_WEB_TOKEN`（≥ 16 字节）；缺 `LISA_WEB_TOKEN`（或列表为空）时在 stderr 写一条告警，服务照常运行。
-  `Config.session` 取非空的 `ANDROMEDA_SESSION`。
+  `Config.session` 取非空的 `ANDROMEDA_SESSION`；`ANDROMEDA_LISA_SURFACE=web` 时忽略它并告警（`serve --web` 是多会话进程，不应有它，T11 §4.2.3；#162 评审后）。
 - panic hook 只打印 `andromeda mcp serve: internal error at <文件>:<行>; details withheld`，不打印消息：消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志。
 - SIGTERM、SIGINT、SIGHUP：信号线程调用 `Shutdown::cancel_all`（取消在途调用、拒绝新调用，至多等 5 秒），然后以 128 + 信号编号退出；处理器装不上时以 1 退出。
 - 工具列表目前为空，随 T09-3 至 T09-5 加入。

@@ -442,7 +442,7 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
   请求可能已经发出的失败（`EmptyResponse` 等）映射成 `internal_error`，读写超时映射成 `timeout_local`，本地拼不出请求（`Request`）映射成 `internal_error`；
   每种都配一句写给模型的说明，不用客户端自己那段给操作员的文字。
 - `Config.tokens`：从上面五个变量取值（至少 16 字节）；没有 `LISA_WEB_TOKEN` 时在 stderr 告警（上游 L2 改动会让 LISA 的 `childEnv()` 去掉它，届时只剩 `agw_` 模式兜底）。
-- `Config.session`（`ANDROMEDA_SESSION`）与版本号。
+- `Config.session`（`ANDROMEDA_SESSION`；`ANDROMEDA_LISA_SURFACE=web` 时忽略并告警，`serve --web` 里的子代理因此不会在某个配置的会话里自授权）与版本号。
 - panic hook：只打印位置，不打印消息（消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志，不经脱敏）。
 - 信号：SIGTERM、SIGINT、SIGHUP 经 `Shutdown::cancel_all` 取消在途调用（§4.8）。
 
