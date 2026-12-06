@@ -246,6 +246,27 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// A fuzz target: one entry point of `fuzzing`.
+type Target = fn(&[u8]);
+
+/// What cargo-fuzz found, minimized, with the target that found it.
+const FOUND: &[(Target, &[u8])] = &[
+    // A form feed in the authority: the host reached the policy and the
+    // resolver with it, and the forwarded `Host` header carried it.
+    (
+        fuzzing::proxy_head,
+        b"GET http://debian\x0c/e HTTP/1.1\r\nHost: deb.debian.org\r\n\r\n",
+    ),
+];
+
+#[test]
+fn every_found_crash_stays_fixed() {
+    for (target, data) in FOUND {
+        target(data);
+        fuzzing::all(data);
+    }
+}
+
 #[test]
 fn every_seed_passes_every_entry_point() {
     for seed in fuzzing::seeds() {

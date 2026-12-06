@@ -186,13 +186,25 @@ fn parse_head(bytes: &[u8]) -> Option<Head> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.split("\r\n");
     // A lone CR or LF inside a line would be forwarded as is and read as a
-    // line break upstream (#158 review).
-    if text.split("\r\n").any(|line| line.contains(['\r', '\n'])) {
+    // line break upstream (#158 review); NUL, form feed and the other
+    // controls are no better (RFC 9110 §5.5). A value may hold a tab.
+    if text
+        .split("\r\n")
+        .any(|line| line.chars().any(|c| c.is_ascii_control() && c != '\t'))
+    {
         return None;
     }
     let mut first = lines.next()?.split(' ');
     let (method, target, version) = (first.next()?, first.next()?, first.next()?);
-    if first.next().is_some() || !version.starts_with("HTTP/1.") {
+    // The request line is visible ASCII around its two spaces (RFC 9112
+    // §3): a tab or a non-ASCII space in the target is a word break to a
+    // lenient upstream, and a host the policy would see with it (T06-19
+    // fuzzing).
+    let visible = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_graphic());
+    if first.next().is_some()
+        || !version.starts_with("HTTP/1.")
+        || ![method, target, version].into_iter().all(visible)
+    {
         return None;
     }
     let mut headers = Vec::new();
@@ -260,22 +272,25 @@ fn credentials(head: &Head) -> Option<(String, String)> {
     Some((user.to_owned(), password.to_owned()))
 }
 
-/// `host:port`, with brackets around an IPv6 literal.
+/// `host:port`, with brackets around an IPv6 literal. The host is never
+/// empty (RFC 9110 §4.2.1).
 fn split_authority(authority: &str, default_port: Option<u16>) -> Option<(String, u16)> {
-    if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, after) = rest.split_once(']')?;
         let port = match after.strip_prefix(':') {
             Some(port) => port.parse().ok()?,
             None if after.is_empty() => default_port?,
             None => return None,
         };
-        return Some((host.to_owned(), port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') => Some((host.to_owned(), port.parse().ok()?)),
-        Some(_) => None,
-        None => Some((authority.to_owned(), default_port?)),
-    }
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (host, port.parse().ok()?),
+            Some(_) => return None,
+            None => (authority, default_port?),
+        }
+    };
+    (!host.is_empty()).then(|| (host.to_owned(), port))
 }
 
 /// The destination and, for an absolute URI, the origin-form target.
@@ -863,6 +878,31 @@ mod tests {
         assert!(parse_head(b"GET / HTTP/1.1\nX: y\r\n\r\n").is_none());
         assert!(parse_head(b"GET / HTTP/1.1\r\nX: a\nInjected: b\r\n\r\n").is_none());
         assert!(parse_head(b"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n").is_none());
+    }
+
+    /// Found by the `proxy_head` fuzz target (T06-19): a form feed in the
+    /// authority reached the policy, the resolver and the forwarded `Host`
+    /// header, and a NUL in a value was forwarded upstream.
+    #[test]
+    fn controls_spaces_and_empty_hosts_are_refused() {
+        let found = b"GET http://debian\x0c/e HTTP/1.1\r\nHost: deb.debian.org\r\n\r\n";
+        assert!(parse_head(found).is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\nX: a\0b\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\nX: a\x7fb\r\n\r\n").is_none());
+        assert!(parse_head(b"GET http://a\t/ HTTP/1.1\r\n\r\n").is_none());
+        assert!(parse_head("GET http://a\u{a0}b/ HTTP/1.1\r\n\r\n".as_bytes()).is_none());
+        assert!(parse_head(b"GET  http://a/ HTTP/1.1\r\n\r\n").is_none());
+        // A tab inside a value is allowed (RFC 9110 §5.5).
+        let head = parse_head(b"GET http://a/ HTTP/1.1\r\nX: a\tb\r\n\r\n").unwrap();
+        assert_eq!(head.header("x"), Some("a\tb"));
+        for target in ["http://:80/", "http://[]/", "http:///x"] {
+            let line = format!("GET {target} HTTP/1.1\r\n\r\n");
+            let head = parse_head(line.as_bytes()).unwrap();
+            assert_eq!(destination(&head), None, "{target}");
+        }
+        let connect = parse_head(b"CONNECT :443 HTTP/1.1\r\n\r\n").unwrap();
+        assert_eq!(destination(&connect), None);
+        crate::fuzzing::proxy_head(found);
     }
 
     #[test]
