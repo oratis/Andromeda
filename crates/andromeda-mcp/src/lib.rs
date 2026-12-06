@@ -12,11 +12,15 @@
 //! runtime, and the server never handles more than a few calls at once.
 
 pub mod exec;
+#[cfg(test)]
+mod golden;
 mod protocol;
 pub mod query;
 mod result;
 mod server;
 mod session;
+#[cfg(test)]
+mod tests;
 
 pub use protocol::{PROTOCOL_VERSIONS, negotiate};
 pub use result::{
@@ -27,6 +31,17 @@ pub use server::{CallContext, Config, Handler, Shutdown, Tool, serve, serve_with
 pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;
+
+/// Every tool this server offers, in T09 §4.5.1's order: execution (T09-5)
+/// and the queries (T09-4). Changes and generations (T09-6, T09-7) join at
+/// M2. Their names, descriptions and schemas are what the model reads, so
+/// `golden/tools-list.json` locks them (T09 §6).
+#[must_use]
+pub fn tools() -> Vec<Tool> {
+    let mut tools = exec::tools();
+    tools.extend(query::tools());
+    tools
+}
 
 /// HTTP methods of the control interface the tools use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

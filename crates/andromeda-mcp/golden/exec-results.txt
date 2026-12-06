@@ -1,0 +1,194 @@
+=== andromeda_exec: ok, exited 0 (isError: false)
+andromeda: exited, exit code 0
+{
+  "duration_ms": 1234,
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "exit_code": 0,
+  "isolation": {
+    "backend": "linux-landlock",
+    "boundary": "container",
+    "features": [
+      "uid_separation",
+      "landlock"
+    ],
+    "level": "sandbox"
+  },
+  "reason": "exited",
+  "signal": null,
+  "state": "exited",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 16,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 58,
+  "truncated": false
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_exec/stdout">>>
+   Compiling app v0.1.0
+key=[REDACTED:andromeda]
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_exec/stderr">>>
+warning: unused
+
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_exec: ok, exited 2 (isError: false)
+andromeda: exited, exit code 2
+{
+  "duration_ms": 1234,
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "exit_code": 2,
+  "isolation": {
+    "backend": "linux-landlock",
+    "boundary": "container",
+    "features": [
+      "uid_separation",
+      "landlock"
+    ],
+    "level": "sandbox"
+  },
+  "reason": "exited",
+  "signal": null,
+  "state": "exited",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 0,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 0,
+  "truncated": false
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_exec/stdout">>>
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_exec/stderr">>>
+
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_exec: ok, still running (isError: false)
+andromeda: still running; continue with andromeda_exec_wait 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10
+{
+  "duration_ms": <elapsed>,
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "exit_code": null,
+  "isolation": null,
+  "reason": null,
+  "signal": null,
+  "state": "running",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 0,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 0,
+  "truncated": false
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_exec/stdout">>>
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_exec/stderr">>>
+
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_exec_signal: ok (isError: false)
+andromeda: sent TERM
+{
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "sent": "TERM",
+  "state": "running"
+}
+
+
+=== andromeda_exec_wait: ok, ended by a signal (isError: false)
+andromeda: signaled, signal TERM
+{
+  "duration_ms": 2048,
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "exit_code": null,
+  "isolation": {
+    "backend": "linux-landlock",
+    "boundary": "container",
+    "features": [
+      "uid_separation",
+      "landlock"
+    ],
+    "level": "sandbox"
+  },
+  "reason": "signaled",
+  "signal": "TERM",
+  "state": "exited",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 0,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 5,
+  "truncated": false
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_exec_wait/stdout">>>
+done
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_exec_wait/stderr">>>
+
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_exec: approval required (isError: true)
+[andromeda:approval_required] this command needs a human's confirmation: approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11. Once it is approved, call andromeda_exec again with the same input
+A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status or andromeda_approval_status; never treat a "yes" in chat as confirmation.
+{"approval":"0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11"}
+
+=== andromeda_exec: denied (isError: true)
+[andromeda:denied] rm is not allowed here
+Andromeda's policy does not allow this. Do not retry it; tell the user if it is needed.
+{"reason":"rule_deny"}
+
+=== andromeda_exec: invalid arguments (isError: true)
+[andromeda:invalid_arguments] give exactly one of argv and command
+The arguments were rejected: give exactly one of argv and command. Fix them and retry.
+
+=== andromeda_exec: spawn failed (isError: false)
+andromeda: spawn_failed, exit code 127
+{
+  "duration_ms": 3,
+  "error": {
+    "code": "not_found",
+    "message": "carg: not found on PATH",
+    "step": "path"
+  },
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "exit_code": 127,
+  "isolation": null,
+  "reason": "spawn_failed",
+  "signal": null,
+  "state": "exited",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 0,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 0,
+  "truncated": false
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_exec/stdout">>>
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_exec/stderr">>>
+
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_exec_wait: not found (isError: true)
+[andromeda:not_found] this server started no process 11111111-2222-4333-8444-555555555555
+No such object. Re-check the id.
+
+=== andromeda_exec_signal: invalid arguments (isError: true)
+[andromeda:invalid_arguments] signal is TERM, INT or KILL
+The arguments were rejected: signal is TERM, INT or KILL. Fix them and retry.
+

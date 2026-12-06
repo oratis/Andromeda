@@ -497,6 +497,21 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 | 一致性（真实 LISA 客户端） | 用固定版本 LISA 的 `node_modules` 里的 SDK 写一个 Node 脚本：连接、列工具、逐个调用；断言 LISA 看到的名字是 `mcp__andromeda__*`、没有输出 schema 校验失败、协议版本协商成功、错误以抛出的 `Error` 文本出现 |
 | 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；`serve --web` 里子代理的调用（没有可认领的同参数调用时）得到 `session_unresolved`（§4.3 的已知局限） |
 
+现状（T09-8 的 M1 部分，[`src/tests.rs`](../../../crates/andromeda-mcp/src/tests.rs)、[`golden/`](../../../crates/andromeda-mcp/golden/tools-list.json)）：
+
+- `tools/list` 的全文锁定在 `crates/andromeda-mcp/golden/tools-list.json`（两个协议版本的应答逐字节相同）；改描述或 schema 要以 `UPDATE_GOLDEN=1` 重写并经评审。
+  `initialize` 两个版本的应答已由 T09-2 的 `exact_output_lines_are_locked` 逐行锁定。
+- 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，11 种情形）与 `golden/exec-results.txt`（3 个执行工具，11 种情形）。
+  围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中进程的 `duration_ms` 记作 `<elapsed>`。
+  守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字里有一次关闭围栏的企图，标记被中和。
+- 一致性：`andromeda_mcp::tools()` 是提供的工具表，CLI 的 `mcp serve` 直接用它。测试从本文 §4.5.1 读出总表：M1 的行按顺序与提供的工具（名字与 `readOnlyHint`）逐一相等，
+  M2 的工具在 T09-6、T09-7 之前不提供；每个 schema 在列出 `properties` 的每一层都是 `additionalProperties: false`，不用 `$ref`；工具描述里提到的工具必须已经提供。
+- 发现：§4.5.4 给定的 `andromeda_models_list` 描述提到 `andromeda_change_propose`，§4.4.4 的 `approval_required` 提示提到 `andromeda_change_status`，
+  两者都到 M2 才提供，M1 的模型照做会调用不存在的工具。代码照本文原文；描述里的那一处列在测试的 `NAMED_BEFORE_OFFERED` 里，工具提供之后测试要求删掉这一条。是否在 M1 改这两句由本文决定。
+- 尚未：与真实 LISA 客户端的一致性测试（需要固定版本 LISA 的 `node_modules`，随 T11-2）。协议、集成与其余安全项已有 T09-2 至 T09-5 的测试
+  （`exact_output_lines_are_locked`、`tokens_never_leave_the_server`、`approval_secrets_are_filtered_from_details`、会话确定的 `session_unresolved` 各例）。
+  T09-6、T09-7 的工具落地时，把各自成功与出错的 `TEXT` 加进 golden。
+
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
