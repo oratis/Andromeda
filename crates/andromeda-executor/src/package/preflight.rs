@@ -27,6 +27,73 @@ pub struct Protected {
     pub andromeda: Vec<PathBuf>,
     /// Directories whose `andromeda*` entries are Andromeda's binaries.
     pub bin_dirs: Vec<PathBuf>,
+    /// Merged-`/usr` links on this system (`/bin` → `/usr/bin`, …): an
+    /// entry under the link lands in the target (#187 review: `./bin/`
+    /// and `./lib/` slipped past checks written for `/usr`).
+    pub merged: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Protected {
+    /// `path` as it lands on this system.
+    fn landing(&self, path: &Path) -> PathBuf {
+        for (link, target) in &self.merged {
+            if let Ok(rest) = path.strip_prefix(link) {
+                return target.join(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+}
+
+/// The merged-`/usr` links of this system: each of `/bin`, `/sbin`,
+/// `/lib*` that is a symlink to `usr/<name>`.
+#[must_use]
+pub fn merged_usr() -> Vec<(PathBuf, PathBuf)> {
+    ["bin", "sbin", "lib", "lib32", "lib64", "libx32"]
+        .iter()
+        .filter_map(|name| {
+            let link = Path::new("/").join(name);
+            let target = std::fs::read_link(&link).ok()?;
+            let target = if target.is_absolute() {
+                target
+            } else {
+                Path::new("/").join(target)
+            };
+            (target == Path::new("/usr").join(name)).then_some((link, target))
+        })
+        .collect()
+}
+
+/// Where the path starts in a `tar -tv` line: after the date and time
+/// (`YYYY-MM-DD HH:MM[:SS] `). Owner and group names are not split on
+/// whitespace, so a name with a space cannot shift the path (#187 review).
+fn path_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let at = |i: usize, c: u8| bytes.get(i) == Some(&c);
+    (0..bytes.len()).find_map(|i| {
+        let date = (0..4).all(|k| digit(i + k))
+            && at(i + 4, b'-')
+            && digit(i + 5)
+            && digit(i + 6)
+            && at(i + 7, b'-')
+            && digit(i + 8)
+            && digit(i + 9)
+            && at(i + 10, b' ')
+            && digit(i + 11)
+            && digit(i + 12)
+            && at(i + 13, b':')
+            && digit(i + 14)
+            && digit(i + 15);
+        if !date || (i > 0 && !at(i - 1, b' ')) {
+            return None;
+        }
+        let mut end = i + 16;
+        if at(end, b':') && digit(end + 1) && digit(end + 2) {
+            end += 3;
+        }
+        at(end, b' ').then_some(end + 1)
+    })
 }
 
 /// One entry of a listing.
@@ -44,19 +111,9 @@ pub struct Entry {
 pub fn parse(listing: &str) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for line in listing.lines().filter(|l| !l.trim().is_empty()) {
-        let mut rest = line;
-        let mut fields = Vec::with_capacity(5);
-        for _ in 0..5 {
-            let trimmed = rest.trim_start();
-            let end = trimmed
-                .find(char::is_whitespace)
-                .ok_or_else(|| format!("short line {line:?}"))?;
-            fields.push(&trimmed[..end]);
-            rest = &trimmed[end..];
-        }
-        let mode = fields[0];
-        let kind = mode.chars().next().ok_or("empty mode")?;
-        let mut name = rest.strip_prefix(' ').unwrap_or(rest);
+        let kind = line.chars().next().ok_or("empty mode")?;
+        let start = path_start(line).ok_or_else(|| format!("no date in {line:?}"))?;
+        let mut name = &line[start..];
         name = match kind {
             'l' => name.split_once(" -> ").map_or(name, |(n, _)| n),
             'h' => name.split_once(" link to ").map_or(name, |(n, _)| n),
@@ -100,7 +157,7 @@ pub fn check(
         });
     };
     for entry in entries {
-        let path = &entry.path;
+        let path = &protected.landing(&entry.path);
         let existing_dir = entry.directory && exists(path);
         if path
             .parent()
@@ -143,6 +200,10 @@ hrwxr-xr-x root/root         0 2025-05-24 12:00 ./usr/bin/jq2 link to ./usr/bin/
 
     fn protected() -> Protected {
         Protected {
+            merged: vec![
+                (PathBuf::from("/bin"), PathBuf::from("/usr/bin")),
+                (PathBuf::from("/lib"), PathBuf::from("/usr/lib")),
+            ],
             anchors: [
                 "/etc/apt",
                 "/etc/pam.d",
@@ -208,6 +269,32 @@ hrwxr-xr-x root/root         0 2025-05-24 12:00 ./usr/bin/jq2 link to ./usr/bin/
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The #187 review, NOTE: an owner name with a space no longer shifts
+    /// the path, and entries under the merged-`/usr` links are judged where
+    /// they land.
+    #[test]
+    fn owners_with_spaces_and_merged_usr_paths() {
+        let listing = "\
+-rwxr-xr-x some user/root 1 2025-05-24 12:00 ./usr/bin/andromeda-evil
+-rwxr-xr-x root/root 1 2025-05-24 12:00:07 ./bin/andromeda-also
+-rw-r--r-- root/root 1 2025-05-24 12:00 ./lib/x-andromeda/policy.toml
+-rw-r--r-- root/root 1 2025-05-24 12:00 ./bin/jq
+";
+        let entries = parse(listing).unwrap();
+        assert_eq!(entries[0].path, Path::new("/usr/bin/andromeda-evil"));
+        let findings = check("x.deb", &entries, &protected(), &existing);
+        let paths: Vec<&str> = findings.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/usr/bin/andromeda-evil",
+                "/usr/bin/andromeda-also",
+                "/usr/lib/x-andromeda/policy.toml"
+            ]
+        );
+        assert!(parse("-rw-r--r-- root/root 1 ./no-date\n").is_err());
     }
 
     #[test]

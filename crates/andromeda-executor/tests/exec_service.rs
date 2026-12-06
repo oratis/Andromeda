@@ -2325,6 +2325,7 @@ mod apt {
                         integrity: vec![],
                         audited: vec![],
                         new_privileged: vec![],
+                        inventory_truncated: false,
                         error: None,
                     })))
                     .await;
@@ -2379,7 +2380,11 @@ mod apt {
         })
         .await;
         let backend = Arc::new(AptBackend {
-            report: PackageManagerReport { mode, available },
+            report: PackageManagerReport {
+                mode,
+                available,
+                withdrawn: None,
+            },
             weak,
             requests: Mutex::new(vec![]),
             live_at_install: Arc::new(Mutex::new(None)),
@@ -2410,6 +2415,8 @@ mod apt {
         AptDiff {
             install: install.iter().map(|p| (*p).to_owned()).collect(),
             remove: remove.iter().map(|p| (*p).to_owned()).collect(),
+            change: "chg-0007".into(),
+            generation: 7,
         }
     }
 
@@ -2557,7 +2564,13 @@ mod apt {
         for record in [started, finished] {
             assert_eq!(record.principal, Principal::Kernel);
             assert_eq!(record.data["kind"], "apt");
+            assert_eq!(record.data["origin"], "kernel");
             assert_eq!(record.data["exec"], serde_json::json!(id));
+            // The approval the run carries out (#187 review).
+            assert_eq!(
+                record.data["approval"],
+                serde_json::json!({"change": "chg-0007", "generation": 7})
+            );
         }
         assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
         assert_eq!(finished.data["outcome"], "succeeded");
@@ -2570,6 +2583,22 @@ mod apt {
             a.w.service
                 .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])));
         assert!(again.is_ok(), "the first run has ended");
+    }
+
+    /// The #187 review, minor 8: an install or remove that names no
+    /// approved change is refused before anything runs.
+    #[tokio::test]
+    async fn an_install_without_its_approval_is_refused() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        let mut approved = diff(&["jq"], &[]);
+        approved.change.clear();
+        let refused =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], approved))
+                .map(|_| ())
+                .unwrap_err();
+        assert!(matches!(refused, ExecError::BadRequest(_)), "{refused:?}");
+        assert!(a.backend.requests.lock().unwrap().is_empty());
     }
 
     /// A phase that did not run as the channel promises ends the run.

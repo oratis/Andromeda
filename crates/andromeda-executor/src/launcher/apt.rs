@@ -203,6 +203,12 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
         .transpose()?;
     rustix::thread::set_no_new_privs(true)
         .map_err(|e| Failure::errno("no_new_privs", "PR_SET_NO_NEW_PRIVS", e))?;
+    // Checked as well, as the specification lists it (#187 review).
+    let proc_status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|err| Failure::io("no_new_privs", "/proc/self/status", &err))?;
+    if status_field(&proc_status, "NoNewPrivs") != Some("1") {
+        return Err(Failure::new("no_new_privs", "NoNewPrivs is not set"));
+    }
 
     let plan = package::launch_plan(&spec);
     let hidden_found = super::landlock::hidden_paths_resolve(&request.hidden_paths);

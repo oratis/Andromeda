@@ -52,6 +52,21 @@ string_enum! {
         Integrity => "integrity",
         /// Killed on request (`signal`, `kill_all`, disconnect, backstop).
         Killed => "killed",
+        /// Whether protected files changed is not known: the worker was
+        /// lost during the run, or the run's processes could not all be
+        /// stopped before the check. The channel stays withdrawn; the next
+        /// start checks the journal (§4.4.3, #187 review).
+        IntegrityUnknown => "integrity_unknown",
+    }
+}
+
+string_enum! {
+    /// Why the channel is withdrawn until an operator clears it.
+    pub enum ChannelWithdrawn {
+        /// A protected path changed and could not be restored.
+        Integrity => "integrity",
+        /// A run ended without a complete check (§4.4.3).
+        IntegrityUnknown => "integrity_unknown",
     }
 }
 
@@ -69,6 +84,10 @@ pub struct PackageManagerReport {
     /// The worker runs, every mechanism is present and the channel's
     /// selfcheck passed. `andromedad` still applies the posture to `auto`.
     pub available: bool,
+    /// Withdrawn across restarts until an operator clears it (removes the
+    /// worker's `withdrawn.json`); `available` is then false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<ChannelWithdrawn>,
 }
 
 impl PackageManagerReport {
@@ -78,12 +97,13 @@ impl PackageManagerReport {
         Self {
             mode: PackageManagerMode::Off,
             available: false,
+            withdrawn: None,
         }
     }
 }
 
 /// `apt` (T06 §4.4.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AptRequest {
     pub spawn_id: SpawnId,
@@ -99,6 +119,22 @@ pub struct AptRequest {
     pub hidden_paths: Vec<PathBuf>,
     pub limits: SpawnLimits,
     pub label: String,
+}
+
+impl std::fmt::Debug for AptRequest {
+    /// The proxy URL carries the run's credential: never printed (#187
+    /// review).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AptRequest")
+            .field("spawn_id", &self.spawn_id)
+            .field("operation", &self.operation)
+            .field("packages", &self.packages)
+            .field("proxy", &self.proxy.as_ref().map(|_| "<redacted>"))
+            .field("hidden_paths", &self.hidden_paths)
+            .field("limits", &self.limits)
+            .field("label", &self.label)
+            .finish()
+    }
 }
 
 /// Debian policy for package names (§5.6.1): at least two characters of
@@ -133,9 +169,8 @@ pub fn proxy_port(url: &str) -> Option<u16> {
     if !safe(user, 128) || !safe(password, 256) {
         return None;
     }
-    let port = address
-        .strip_prefix("127.0.0.1:")
-        .or_else(|| address.strip_prefix("[::1]:"))?;
+    // H14 allows the proxy on 127.0.0.1 only (#187 review: `[::1]` passed).
+    let port = address.strip_prefix("127.0.0.1:")?;
     if port.is_empty() || port.len() > 5 || port.starts_with('0') {
         return None;
     }
@@ -327,6 +362,9 @@ pub struct AptDone {
     pub audited: Vec<IntegrityFinding>,
     /// New setuid, setgid and file-capability files.
     pub new_privileged: Vec<PrivilegedFile>,
+    /// The inventory hit its limit: `new_privileged` may be incomplete
+    /// (#187 review: the limit was silent).
+    pub inventory_truncated: bool,
     pub error: Option<String>,
 }
 
@@ -356,7 +394,7 @@ mod tests {
     #[test]
     fn proxy_urls_are_loopback_with_safe_credentials_only() {
         assert_eq!(proxy_port("http://apt-x:abc123@127.0.0.1:7780"), Some(7780));
-        assert_eq!(proxy_port("http://u:p@[::1]:1"), Some(1));
+        assert_eq!(proxy_port("http://u:p@[::1]:1"), None);
         for bad in [
             "https://u:p@127.0.0.1:7780",
             "http://u:p@127.0.0.2:7780",

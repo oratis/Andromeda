@@ -34,6 +34,11 @@ use crate::store::AuditEvent;
 pub struct AptDiff {
     pub install: Vec<String>,
     pub remove: Vec<String>,
+    /// The T08 change a human approved, and the generation it belongs to:
+    /// recorded with the run, so every root install traces back to that
+    /// approval (#187 review). Required for `install` and `remove`.
+    pub change: String,
+    pub generation: u64,
 }
 
 /// T02's `os_packages` entry of the current generation.
@@ -160,16 +165,7 @@ impl super::ExecService {
         if !privileged_executor(caps.as_ref(), posture.kind) {
             return Err(ExecError::PackageManagerUnavailable);
         }
-        let wanted = match run.operation {
-            AptOperation::Update => BTreeSet::new(),
-            AptOperation::Install => names(&run.approved.install),
-            AptOperation::Remove => names(&run.approved.remove),
-        };
-        if names(&run.packages) != wanted || run.packages.len() != wanted.len() {
-            return Err(ExecError::BadRequest(
-                "the package names are not exactly the approved packages.toml change".into(),
-            ));
-        }
+        check_approval(run)?;
         let network = run.operation != AptOperation::Remove;
         let egress = match (&inner.config.egress, network) {
             (Some(egress), true) => Some(egress),
@@ -238,7 +234,10 @@ impl super::ExecService {
         if let Some(entry) = lock(&inner.running).get_mut(&id) {
             entry.control = Some(signal_tx);
         }
-        tokio::spawn(drive(Arc::clone(inner), request, tx, signal_rx));
+        let approval = serde_json::json!({
+            "change": run.approved.change, "generation": run.approved.generation,
+        });
+        tokio::spawn(drive(Arc::clone(inner), request, approval, tx, signal_rx));
         Ok(AptStream { id, events: rx })
     }
 
@@ -248,6 +247,27 @@ impl super::ExecService {
             egress.credentials.revoke(CredentialKind::Apt, id);
         }
     }
+}
+
+/// The names are exactly the approved change's, and an install or remove
+/// names that change.
+fn check_approval(run: &AptRun) -> Result<(), ExecError> {
+    let wanted = match run.operation {
+        AptOperation::Update => BTreeSet::new(),
+        AptOperation::Install => names(&run.approved.install),
+        AptOperation::Remove => names(&run.approved.remove),
+    };
+    if run.operation != AptOperation::Update && run.approved.change.is_empty() {
+        return Err(ExecError::BadRequest(
+            "an install or remove names the approved change it carries out".into(),
+        ));
+    }
+    if names(&run.packages) != wanted || run.packages.len() != wanted.len() {
+        return Err(ExecError::BadRequest(
+            "the package names are not exactly the approved packages.toml change".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// What ends a run before the helper's `apt_done`.
@@ -270,6 +290,7 @@ fn failed(request: &AptRequest, code: &str, message: &str) -> AptDone {
         integrity: Vec::new(),
         audited: Vec::new(),
         new_privileged: Vec::new(),
+        inventory_truncated: false,
         error: Some(format!("{code}: {message}")),
     }
 }
@@ -279,6 +300,7 @@ fn failed(request: &AptRequest, code: &str, message: &str) -> AptDone {
 async fn drive(
     inner: Arc<Inner>,
     request: AptRequest,
+    approval: serde_json::Value,
     tx: mpsc::Sender<AptEvent>,
     mut signals: mpsc::Receiver<(Signal, SignalTarget)>,
 ) {
@@ -362,6 +384,7 @@ async fn drive(
                                         "caps": phase.applied.caps, "landlock_abi": phase.applied.landlock.abi,
                                         "seccomp": phase.applied.seccomp,
                                         "hidden_paths": request.hidden_paths,
+                                        "approval": approval,
                                     }),
                                 }).await;
                                 match recorded {
@@ -475,6 +498,8 @@ async fn drive(
     if let Some(map) = data.as_object_mut() {
         map.remove("audit_seq");
         map.insert("kind".into(), "apt".into());
+        map.insert("origin".into(), "kernel".into());
+        map.insert("approval".into(), approval.clone());
         map.insert("session".into(), serde_json::Value::Null);
         map.insert("call".into(), serde_json::Value::Null);
         map.insert("operation".into(), serde_json::json!(request.operation));
@@ -539,7 +564,11 @@ mod tests {
             panic!("hello_ok");
         };
         let mut caps = *ok.capabilities.unwrap();
-        caps.root_package_manager = crate::proto::PackageManagerReport { mode, available };
+        caps.root_package_manager = crate::proto::PackageManagerReport {
+            mode,
+            available,
+            withdrawn: None,
+        };
         caps
     }
 

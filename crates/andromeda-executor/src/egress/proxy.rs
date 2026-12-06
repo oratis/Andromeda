@@ -84,6 +84,9 @@ pub enum Decision {
 /// (`EgressGrant::Hosts` against the snapshot, `Live` against the current
 /// generation and envelopes).
 pub trait EgressPolicy: Send + Sync {
+    /// The proxy checks an `EgressGrant::HostsOnPorts` grant's ports and
+    /// hosts itself before asking; for it, `decide` adds `deny_host` and
+    /// may refuse further.
     fn decide(&self, holder: &Holder, host: &str, port: u16) -> Decision;
     /// The `deny_host` rule (Ring 0 or Ring 1) one resolved address hits
     /// on `port`, if any: T02's `denied_address`. Called for every address
@@ -519,6 +522,10 @@ impl EgressProxy {
         // here, before the policy: a port outside it is never reached.
         if !holder.grant.port_allowed(port) {
             let body = refuse("port_not_granted", "the destination port is not granted");
+            return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
+        }
+        if !holder.grant.host_allowed(&host) {
+            let body = refuse("host_not_granted", "the destination host is not granted");
             return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
         }
         let literal = match self.policy.decide(&holder, &host, port) {

@@ -81,9 +81,9 @@ macro_rules! string_enum {
 mod apt;
 
 pub use apt::{
-    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, IntegrityFinding,
-    MAX_APT_PACKAGES, PackageManagerMode, PackageManagerReport, PreflightFinding, PrivilegedFile,
-    debian_package_name, proxy_port,
+    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
+    IntegrityFinding, MAX_APT_PACKAGES, PackageManagerMode, PackageManagerReport, PreflightFinding,
+    PrivilegedFile, debian_package_name, proxy_port,
 };
 
 string_enum! {

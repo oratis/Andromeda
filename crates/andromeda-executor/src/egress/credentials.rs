@@ -77,6 +77,18 @@ impl EgressGrant {
             Self::Hosts(_) | Self::Any | Self::Live => true,
         }
     }
+
+    /// Whether `host` (as the proxy canonicalized it) may be reached:
+    /// `HostsOnPorts` names its hosts exactly, ASCII case aside, and the
+    /// proxy checks that itself, not only `andromedad`'s policy (#187
+    /// review). The other grants leave hosts to the policy.
+    #[must_use]
+    pub fn host_allowed(&self, host: &str) -> bool {
+        match self {
+            Self::HostsOnPorts { hosts, .. } => hosts.iter().any(|h| h.eq_ignore_ascii_case(host)),
+            Self::Hosts(_) | Self::Any | Self::Live => true,
+        }
+    }
 }
 
 /// Counters written to `exec.finished.egress`.

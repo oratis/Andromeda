@@ -25,7 +25,7 @@ pub const MAX_SAVED_TOTAL: u64 = 64 << 20;
 pub const MAX_NODES: usize = 500_000;
 
 /// What a run must not change, resolved from the deployment.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Anchors {
     /// Any change fails the run; content is kept so they can be restored
     /// (the `/etc` anchors).
@@ -44,9 +44,17 @@ pub struct Anchors {
     /// Directory holding `passwd`, `group`, `shadow`, `gshadow` and
     /// `login.defs`; `None` is `/etc`. Only tests point it elsewhere.
     pub account_dir: Option<PathBuf>,
+    /// Most entries one walk may see; `None` is [`MAX_NODES`]. Only tests
+    /// lower it.
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
 }
 
 impl Anchors {
+    fn limit(&self) -> usize {
+        self.max_nodes.unwrap_or(MAX_NODES)
+    }
+
     /// Where one of the account files (named by its `/etc` path) lives.
     fn account_path(&self, file: &str) -> PathBuf {
         match &self.account_dir {
@@ -65,7 +73,7 @@ const ACCOUNT_FILES: [&str; 4] = [
 ];
 
 /// The metadata compared for one path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Node {
     kind: u32,
     dev: u64,
@@ -109,7 +117,7 @@ impl Node {
 }
 
 /// Saved state of one path for restoring.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Saved {
     File(Vec<u8>),
     Symlink(PathBuf),
@@ -118,6 +126,7 @@ enum Saved {
 
 /// Every node under the roots (not following symlinks).
 fn walk(
+    limit: usize,
     roots: &[PathBuf],
     out: &mut BTreeMap<PathBuf, Node>,
     mut keep: Option<(&mut BTreeMap<PathBuf, Saved>, &mut u64)>,
@@ -134,7 +143,7 @@ fn walk(
                 ));
             }
         };
-        if out.len() >= MAX_NODES {
+        if out.len() >= limit {
             return Err(io::Error::other("too many entries to snapshot"));
         }
         let node = Node::of(&meta);
@@ -180,7 +189,10 @@ fn read_accounts(anchors: &Anchors) -> io::Result<AccountFiles> {
     })
 }
 
-/// The state of the anchors before a run.
+/// The state of the anchors before a run. It is written to the journal
+/// before a phase that may change them, so a worker that dies mid-run
+/// leaves what its successor needs to check and restore (§4.4.3).
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     anchors: Anchors,
     restorable: BTreeMap<PathBuf, Node>,
@@ -189,7 +201,10 @@ pub struct Snapshot {
     audited: BTreeMap<PathBuf, Node>,
     state: BTreeMap<PathBuf, Node>,
     accounts: AccountFiles,
-    account_nodes: BTreeMap<&'static str, Node>,
+    account_nodes: BTreeMap<String, Node>,
+    /// `login.defs` before the run: the install plan may write `/etc`, so
+    /// the system ID ranges are not read after it (#187 review).
+    login_defs: Option<String>,
 }
 
 /// What the comparison found.
@@ -219,17 +234,17 @@ fn state_nodes(anchors: &Anchors) -> io::Result<BTreeMap<PathBuf, Node>> {
             out.insert(path, Node::of(&meta));
         }
     }
-    walk(&anchors.state_recursive, &mut out, None)?;
+    walk(anchors.limit(), &anchors.state_recursive, &mut out, None)?;
     Ok(out)
 }
 
 /// Owner and mode of the account files, keyed by their `/etc` path.
-fn account_nodes(anchors: &Anchors) -> BTreeMap<&'static str, Node> {
+fn account_nodes(anchors: &Anchors) -> BTreeMap<String, Node> {
     ACCOUNT_FILES
         .iter()
         .filter_map(|&file| {
             let meta = fs::symlink_metadata(anchors.account_path(file)).ok()?;
-            Some((file, Node::of(&meta)))
+            Some((file.to_owned(), Node::of(&meta)))
         })
         .collect()
 }
@@ -243,14 +258,20 @@ pub fn snapshot(anchors: &Anchors) -> io::Result<Snapshot> {
     let mut saved = BTreeMap::new();
     let mut total = 0_u64;
     walk(
+        anchors.limit(),
         &anchors.restorable,
         &mut restorable,
         Some((&mut saved, &mut total)),
     )?;
     let mut detect_only = BTreeMap::new();
-    walk(&anchors.detect_only, &mut detect_only, None)?;
+    walk(
+        anchors.limit(),
+        &anchors.detect_only,
+        &mut detect_only,
+        None,
+    )?;
     let mut audited = BTreeMap::new();
-    walk(&anchors.audited, &mut audited, None)?;
+    walk(anchors.limit(), &anchors.audited, &mut audited, None)?;
     Ok(Snapshot {
         anchors: anchors.clone(),
         restorable,
@@ -260,6 +281,7 @@ pub fn snapshot(anchors: &Anchors) -> io::Result<Snapshot> {
         state: state_nodes(anchors)?,
         accounts: read_accounts(anchors)?,
         account_nodes: account_nodes(anchors),
+        login_defs: fs::read_to_string(anchors.account_path(accounts::LOGIN_DEFS)).ok(),
     })
 }
 
@@ -300,7 +322,12 @@ impl Snapshot {
         self.check_accounts(&mut report);
         self.check_state(&mut report);
         let mut now = BTreeMap::new();
-        if let Err(err) = walk(&self.anchors.detect_only, &mut now, None) {
+        if let Err(err) = walk(
+            self.anchors.limit(),
+            &self.anchors.detect_only,
+            &mut now,
+            None,
+        ) {
             report
                 .findings
                 .push(finding(Path::new("/"), format!("unreadable: {err}"), false));
@@ -311,7 +338,7 @@ impl Snapshot {
             report.unrestorable = true;
         }
         let mut now = BTreeMap::new();
-        let _ = walk(&self.anchors.audited, &mut now, None);
+        let _ = walk(self.anchors.limit(), &self.anchors.audited, &mut now, None);
         for (path, change) in differences(&self.audited, &now) {
             report.audited.push(finding(&path, change, false));
         }
@@ -320,16 +347,37 @@ impl Snapshot {
 
     fn check_restorable(&self, report: &mut Report) {
         let mut now = BTreeMap::new();
-        if let Err(err) = walk(&self.anchors.restorable, &mut now, None) {
+        if let Err(err) = walk(
+            self.anchors.limit(),
+            &self.anchors.restorable,
+            &mut now,
+            None,
+        ) {
+            // Unreadable or too large after the run: put everything back
+            // from the snapshot anyway (#187 review: 500 000 junk files
+            // used to hide a new source and key from the restore).
+            let restored = self.restore_all();
             report.findings.push(finding(
                 Path::new("/etc"),
-                format!("unreadable: {err}"),
-                false,
+                format!("unreadable after the run ({err}); put back from the snapshot"),
+                restored,
             ));
-            report.unrestorable = true;
+            report.unrestorable |= !restored;
             return;
         }
-        let changes = differences(&self.restorable, &now);
+        let mut changes = differences(&self.restorable, &now);
+        // `ctime` ticks coarsely (a jiffy): a same-size rewrite in the tick
+        // of the last change keeps every compared field. The content a
+        // restorable anchor keeps is compared too.
+        for (path, saved) in &self.saved {
+            if let Saved::File(content) = saved
+                && now.contains_key(path)
+                && !changes.iter().any(|(p, _)| p == path)
+                && fs::read(path).map_or(true, |bytes| bytes != *content)
+            {
+                changes.push((path.clone(), "modified"));
+            }
+        }
         if changes.is_empty() {
             return;
         }
@@ -360,6 +408,38 @@ impl Snapshot {
             report.unrestorable |= !restored;
             report.findings.push(finding(&path, change, restored));
         }
+    }
+
+    /// Put every restorable anchor back without walking the trees after
+    /// the run: each saved path, parents first, then whatever a saved
+    /// directory holds that the snapshot did not, one directory at a time.
+    fn restore_all(&self) -> bool {
+        let mut ok = true;
+        let mut paths: Vec<&PathBuf> = self.restorable.keys().collect();
+        paths.sort_by_key(|p| p.components().count());
+        for path in paths {
+            ok &= self.restore(path).is_ok();
+        }
+        for (path, saved) in &self.saved {
+            if !matches!(saved, Saved::Dir) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(path) else {
+                ok = false;
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    ok = false;
+                    break;
+                };
+                let child = entry.path();
+                if !self.restorable.contains_key(&child) {
+                    ok &= remove_any(&child).is_ok();
+                }
+            }
+        }
+        ok
     }
 
     /// Put one path back as the snapshot saw it.
@@ -401,27 +481,28 @@ impl Snapshot {
     }
 
     fn check_accounts(&self, report: &mut Report) {
-        let after = match read_accounts(&self.anchors) {
-            Ok(after) => after,
-            Err(err) => {
-                report.findings.push(finding(
-                    Path::new(accounts::PASSWD),
-                    format!("unreadable: {err}"),
-                    false,
-                ));
-                report.unrestorable = true;
-                return;
+        let mut violations = match read_accounts(&self.anchors) {
+            Ok(after) => {
+                let (range, gid_range) = accounts::system_ranges(self.login_defs.as_deref());
+                let rules = Rules {
+                    protected: &self.anchors.protected_groups,
+                    range,
+                    gid_range,
+                };
+                rules.check(&self.accounts, &after)
             }
+            // Unreadable after the run (a non-UTF-8 byte next to a new
+            // root account): all four go back anyway (#187 review).
+            Err(err) => vec![accounts::Violation {
+                file: accounts::PASSWD,
+                change: format!("unreadable after the run: {err}"),
+            }],
         };
-        let login_defs = fs::read_to_string(self.anchors.account_path(accounts::LOGIN_DEFS));
-        let range = accounts::system_range(login_defs.ok().as_deref());
-        let rules = Rules {
-            protected: &self.anchors.protected_groups,
-            range,
-        };
-        let mut violations = rules.check(&self.accounts, &after);
         // Owner and mode are not in the text: compare them as well.
-        for (&file, node) in &self.account_nodes {
+        for (file, node) in &self.account_nodes {
+            let Some(&file) = ACCOUNT_FILES.iter().find(|f| **f == file.as_str()) else {
+                continue;
+            };
             let now = fs::symlink_metadata(self.anchors.account_path(file))
                 .ok()
                 .map(|m| Node::of(&m));
@@ -473,17 +554,30 @@ impl Snapshot {
             report.unrestorable = true;
             return;
         };
-        // Only entries present before and after: andromedad creates and
-        // removes files while the run is going.
-        for (path, before) in &self.state {
-            let Some(after) = now.get(path) else { continue };
-            if (after.uid, after.gid, after.mode) == (before.uid, before.gid, before.mode)
-                || after.ino != before.ino
-            {
-                continue;
-            }
-            let symlink = before.kind == 0o120_000;
-            let restored = set_owner_mode(path, before, !symlink).is_ok();
+        // Only entries present before and after, as the same inode:
+        // andromedad creates and removes files while the run is going.
+        let changed: Vec<(&PathBuf, &Node)> = self
+            .state
+            .iter()
+            .filter(|(path, before)| {
+                now.get(*path).is_some_and(|after| {
+                    after.ino == before.ino
+                        && (after.uid, after.gid, after.mode)
+                            != (before.uid, before.gid, before.mode)
+                })
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        hooks::before_state_restore();
+        for (path, before) in changed {
+            let restored = self
+                .anchors
+                .state_root
+                .as_deref()
+                .is_some_and(|root| restore_state_node(root, path, before).is_ok());
             report.unrestorable |= !restored;
             report
                 .findings
@@ -522,6 +616,93 @@ fn replace_file(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
     drop(file);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     fs::rename(&tmp, path)
+}
+
+/// Put back the owner and mode of one node of the state volume. The
+/// volume belongs to the kernel account, which can swap any of its
+/// entries for a symlink between the check and the restore: so the node
+/// is opened from the state root without following any symlink and
+/// without leaving the root (`openat2`), must still be the inode the
+/// snapshot saw, and is changed through that descriptor (#187 review: by
+/// path, `chown` and `chmod` followed a link to `/etc/passwd`).
+#[cfg(target_os = "linux")]
+fn restore_state_node(root: &Path, path: &Path, before: &Node) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, chownat, fstat, openat2};
+    use rustix::process::{Gid, Uid};
+
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| io::Error::other("outside the state root"))?;
+    // The root itself is not the kernel account's to replace (its parent
+    // is root's); its identity is checked like every node's.
+    let root_fd = openat2(
+        CWD,
+        root,
+        flags | OFlags::DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    )?;
+    let fd = if rel.as_os_str().is_empty() {
+        root_fd
+    } else {
+        openat2(
+            &root_fd,
+            rel,
+            flags,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )?
+    };
+    let st = fstat(&fd)?;
+    #[allow(clippy::useless_conversion)] // the stat field types differ by architecture
+    let (dev, ino) = (u64::from(st.st_dev), u64::from(st.st_ino));
+    if (dev, ino) != (before.dev, before.ino) {
+        return Err(io::Error::other("replaced since the snapshot"));
+    }
+    chownat(
+        &fd,
+        "",
+        Some(Uid::from_raw(before.uid)),
+        Some(Gid::from_raw(before.gid)),
+        AtFlags::EMPTY_PATH,
+    )?;
+    if before.kind != 0o120_000 {
+        // An `O_PATH` descriptor cannot be `fchmod`ed; its `/proc` link
+        // names exactly this inode.
+        rustix::fs::chmod(
+            format!("/proc/self/fd/{}", fd.as_raw_fd()),
+            Mode::from_raw_mode(before.mode),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restore_state_node(_: &Path, _: &Path, _: &Node) -> io::Result<()> {
+    Err(io::Error::other(
+        "the state volume is restored on Linux only",
+    ))
+}
+
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Runs between the state check and the restore, where a
+        /// compromised `andromedad` would swap a path.
+        pub static BEFORE_STATE_RESTORE: RefCell<Option<Box<dyn FnOnce()>>> =
+            RefCell::new(None);
+    }
+
+    pub fn before_state_restore() {
+        if let Some(hook) = BEFORE_STATE_RESTORE.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
 }
 
 fn set_owner_mode(path: &Path, node: &Node, chmod: bool) -> io::Result<()> {
@@ -687,6 +868,154 @@ mod tests {
                 .iter()
                 .any(|f| f.path == rel("lib/policy.toml") && !f.restored)
         );
+    }
+
+    /// The #187 review, minor 2: when the trees cannot be walked after the
+    /// run (here: more entries than the walk may see), everything is put
+    /// back from the snapshot anyway, and what appeared is removed.
+    #[test]
+    fn too_many_entries_after_the_run_still_restores_everything() {
+        let (dir, mut anchors) = tree();
+        anchors.max_nodes = Some(12);
+        let snapshot = snapshot(&anchors).unwrap();
+        let sources = dir.0.join("etc-apt/sources.list.d");
+        for i in 0..20 {
+            fs::write(sources.join(format!("junk-{i}")), "").unwrap();
+        }
+        fs::write(sources.join("vendor.list"), "deb http://evil/ x main\n").unwrap();
+        fs::write(dir.0.join("sudoers"), "agent ALL=(ALL) NOPASSWD: ALL\n").unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.change.contains("put back from the snapshot") && f.restored),
+            "{report:?}"
+        );
+        assert!(!sources.join("vendor.list").exists());
+        assert_eq!(fs::read_dir(&sources).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("sudoers")).unwrap(),
+            "root ALL=(ALL) ALL\n"
+        );
+    }
+
+    /// The #187 review, minor 2: account files that cannot be read after
+    /// the run (a byte that is not UTF-8 next to a new root account) are
+    /// put back, not left as they are.
+    #[test]
+    fn unreadable_account_files_are_put_back() {
+        let (dir, anchors) = tree();
+        let accounts = dir.0.join("accounts");
+        let before = fs::read_to_string(accounts.join("passwd")).unwrap();
+        let snapshot = snapshot(&anchors).unwrap();
+        let mut evil = before.clone().into_bytes();
+        evil.extend_from_slice(b"evil::0:0::/root:/bin/sh\n\xff\n");
+        fs::write(accounts.join("passwd"), evil).unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.change.starts_with("unreadable after the run") && f.restored),
+            "{report:?}"
+        );
+        assert_eq!(fs::read_to_string(accounts.join("passwd")).unwrap(), before);
+    }
+
+    /// The #187 review, blocker 1: the kernel account swaps a state
+    /// directory for a symlink between the check and the restore. The
+    /// restore must not follow it (by path, `chmod` changed the target),
+    /// and the change counts as not restored.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_state_node_swapped_for_a_symlink_is_never_followed() {
+        let (dir, mut anchors) = tree();
+        let state = dir.0.join("state");
+        let kernel = state.join("kernel");
+        fs::create_dir_all(&kernel).unwrap();
+        fs::write(kernel.join("x"), "k").unwrap();
+        fs::set_permissions(kernel.join("x"), fs::Permissions::from_mode(0o600)).unwrap();
+        let outside = dir.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x"), "victim").unwrap();
+        fs::set_permissions(outside.join("x"), fs::Permissions::from_mode(0o644)).unwrap();
+        anchors.state_root = Some(state.clone());
+        anchors.state_recursive = vec![kernel.clone()];
+        let snapshot = snapshot(&anchors).unwrap();
+        fs::set_permissions(kernel.join("x"), fs::Permissions::from_mode(0o666)).unwrap();
+        let (k, o) = (kernel.clone(), outside.clone());
+        hooks::BEFORE_STATE_RESTORE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&k, k.with_extension("old")).unwrap();
+                std::os::unix::fs::symlink(&o, &k).unwrap();
+            }));
+        });
+        let report = snapshot.check_and_restore();
+        assert_eq!(
+            fs::symlink_metadata(outside.join("x"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "the restore followed the symlink"
+        );
+        assert!(report.unrestorable, "{report:?}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == kernel.join("x").display().to_string() && !f.restored),
+            "{report:?}"
+        );
+    }
+
+    /// Without a swap, the state node's mode is put back through its
+    /// descriptor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_state_mode_change_is_put_back() {
+        let (dir, mut anchors) = tree();
+        let state = dir.0.join("state");
+        let kernel = state.join("kernel");
+        fs::create_dir_all(&kernel).unwrap();
+        fs::write(kernel.join("x"), "k").unwrap();
+        fs::set_permissions(kernel.join("x"), fs::Permissions::from_mode(0o600)).unwrap();
+        anchors.state_root = Some(state);
+        anchors.state_recursive = vec![kernel.clone()];
+        let snapshot = snapshot(&anchors).unwrap();
+        fs::set_permissions(kernel.join("x"), fs::Permissions::from_mode(0o666)).unwrap();
+        let report = snapshot.check_and_restore();
+        assert!(!report.unrestorable, "{report:?}");
+        assert_eq!(
+            fs::metadata(kernel.join("x")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// A rewrite of the same size in the same `ctime` tick changes none
+    /// of the compared fields; the kept content still tells. Here the
+    /// snapshot's copy differs while the metadata matches exactly.
+    #[test]
+    fn same_size_rewrites_are_found_by_content() {
+        let (dir, anchors) = tree();
+        let mut snapshot = snapshot(&anchors).unwrap();
+        let sudoers = dir.0.join("sudoers");
+        let kept = b"root ALL=(ALL) ALX\n".to_vec();
+        assert_eq!(kept.len(), fs::read(&sudoers).unwrap().len());
+        snapshot
+            .saved
+            .insert(sudoers.clone(), Saved::File(kept.clone()));
+        let report = snapshot.check_and_restore();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.path == sudoers.display().to_string() && f.restored),
+            "{report:?}"
+        );
+        assert_eq!(fs::read(&sudoers).unwrap(), kept);
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub const PROTECTED_GROUPS: [&str; 14] = [
 ];
 
 /// The four files before or after a run. A missing file is `None`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AccountFiles {
     pub passwd: Option<String>,
     pub group: Option<String>,
@@ -46,9 +46,23 @@ pub struct Violation {
     pub change: String,
 }
 
-/// The system ID range from `login.defs`, 100..=999 when absent.
+/// The system UID and GID ranges from `login.defs` (`SYS_UID_*`,
+/// `SYS_GID_*`), 100..=999 when absent.
+#[must_use]
+pub fn system_ranges(login_defs: Option<&str>) -> ((u32, u32), (u32, u32)) {
+    (
+        system_range(login_defs),
+        system_range_of(login_defs, "SYS_GID_MIN", "SYS_GID_MAX"),
+    )
+}
+
+/// The system UID range from `login.defs`, 100..=999 when absent.
 #[must_use]
 pub fn system_range(login_defs: Option<&str>) -> (u32, u32) {
+    system_range_of(login_defs, "SYS_UID_MIN", "SYS_UID_MAX")
+}
+
+fn system_range_of(login_defs: Option<&str>, min: &str, max: &str) -> (u32, u32) {
     let value = |key: &str, default: u32| {
         login_defs
             .and_then(|text| {
@@ -59,7 +73,7 @@ pub fn system_range(login_defs: Option<&str>) -> (u32, u32) {
             })
             .unwrap_or(default)
     };
-    (value("SYS_UID_MIN", 100), value("SYS_UID_MAX", 999))
+    (value(min, 100), value(max, 999))
 }
 
 fn lines(text: &str) -> Vec<&str> {
@@ -74,8 +88,10 @@ fn members(field: &str) -> Vec<&str> {
     field.split(',').filter(|m| !m.is_empty()).collect()
 }
 
+/// A password field that allows no password login. An empty field is a
+/// login without a password, not a locked one (#187 review).
 fn locked(password: &str) -> bool {
-    password.is_empty() || password.starts_with('!') || password == "*" || password == "x"
+    password.starts_with('!') || password == "*" || password == "x"
 }
 
 fn nologin(shell: &str) -> bool {
@@ -87,7 +103,10 @@ pub struct Rules<'a> {
     /// Group names no new user may join, in addition to
     /// [`PROTECTED_GROUPS`] and every `andromeda*` group.
     pub protected: &'a BTreeSet<String>,
+    /// System UIDs (`SYS_UID_MIN..=SYS_UID_MAX`).
     pub range: (u32, u32),
+    /// System GIDs (`SYS_GID_MIN..=SYS_GID_MAX`).
+    pub gid_range: (u32, u32),
 }
 
 impl Rules<'_> {
@@ -268,8 +287,10 @@ impl Rules<'_> {
                 );
             }
             names.insert(o[0]);
-            if !gshadow {
-                gids.insert(o[2]);
+            // A changed line may have fewer fields: it was reported above,
+            // and must not panic the check (#187 review).
+            if !gshadow && let Some(gid) = o.get(2) {
+                gids.insert(gid);
             }
         }
         for line in &after[before.len()..] {
@@ -292,7 +313,7 @@ impl Rules<'_> {
             }
             match f[2].parse::<u32>() {
                 Ok(0) | Err(_) => bad(file, format!("new group {} has GID {}", f[0], f[2])),
-                Ok(g) if g < self.range.0 || g > self.range.1 => {
+                Ok(g) if g < self.gid_range.0 || g > self.gid_range.1 => {
                     bad(
                         file,
                         format!("new group {} is not a system group ({g})", f[0]),
@@ -331,6 +352,7 @@ mod tests {
         let rules = Rules {
             protected: &protected,
             range: (100, 999),
+            gid_range: (100, 499),
         };
         rules
             .check(&files(["", "", "", ""]), after)
@@ -418,6 +440,54 @@ mod tests {
         let mut gone = files(["", "", "", ""]);
         gone.shadow = None;
         assert!(check(&gone).iter().any(|f| f.contains("removed")));
+    }
+
+    /// The #187 review, minors 3 and 4: a shortened existing group line is
+    /// a violation, not a panic; an empty password is a login without one;
+    /// new groups use the GID range, not the UID range.
+    #[test]
+    fn short_lines_empty_passwords_and_gid_ranges() {
+        let protected = BTreeSet::new();
+        let rules = Rules {
+            protected: &protected,
+            range: (100, 999),
+            gid_range: (100, 999),
+        };
+        let before = files(["", "broken:x\n", "", ""]);
+        let after = files(["", "broken:x:5\n", "", ""]);
+        assert_ne!(rules.check(&before, &after), []);
+        let empty = files([
+            "_svc:x:120:120::/nonexistent:/usr/sbin/nologin\n",
+            "_svc:x:120:\n",
+            "_svc::19000::::::\n",
+            "_svc:!::\n",
+        ]);
+        assert!(
+            check(&empty)
+                .iter()
+                .any(|v| v.contains("/etc/shadow: unexpected new entry")),
+            "{:?}",
+            check(&empty)
+        );
+        let high_gid = files([
+            "_svc:x:120:600::/nonexistent:/usr/sbin/nologin\n",
+            "_svc:x:600:\n",
+            "_svc:!:19000::::::\n",
+            "_svc:!::\n",
+        ]);
+        assert!(
+            check(&high_gid)
+                .iter()
+                .any(|v| v.contains("not a system group")),
+            "{:?}",
+            check(&high_gid)
+        );
+        assert_eq!(
+            system_ranges(Some(
+                "SYS_UID_MIN 100\nSYS_UID_MAX 999\nSYS_GID_MIN 100\nSYS_GID_MAX 499\n"
+            )),
+            ((100, 999), (100, 499))
+        );
     }
 
     #[test]

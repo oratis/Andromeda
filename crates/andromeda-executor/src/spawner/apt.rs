@@ -15,9 +15,9 @@ use tokio::sync::{mpsc, watch};
 use super::codec::{read_frame, write_frame};
 use super::server::{HelperState, Received, receive, reply};
 use crate::proto::{
-    AptDone, AptOutcome, AptPhaseStarted, AptRequest, ClientMessage, Direction, ErrorCode,
-    ExitUsage, Frame, HelperCapabilities, HelperMessage, PackageManagerMode, PackageManagerReport,
-    SelftestResult, ShapeError, Signal,
+    AptDone, AptOutcome, AptPhaseStarted, AptRequest, ChannelWithdrawn, ClientMessage, Direction,
+    ErrorCode, ExitUsage, Frame, HelperCapabilities, HelperMessage, PackageManagerMode,
+    PackageManagerReport, SelftestResult, ShapeError, Signal,
 };
 
 /// How long the worker may take to report that it is ready.
@@ -44,18 +44,21 @@ pub(super) enum ToWorker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum FromWorker {
-    /// Startup: why the channel cannot run, if it cannot.
+    /// Startup: why the channel cannot run, if it cannot, and a standing
+    /// withdrawal (`withdrawn.json`, §4.4.3).
     Ready {
         problems: Vec<String>,
+        withdrawn: Option<(ChannelWithdrawn, String)>,
     },
     Phase(AptPhaseStarted),
     Done(Box<AptDone>),
     Selfcheck {
         result: Result<SelftestResult, String>,
     },
-    /// A protected path could not be restored: no more runs.
+    /// No more runs until an operator clears the withdrawal.
     Withdrawn {
-        reason: String,
+        reason: ChannelWithdrawn,
+        detail: String,
     },
 }
 
@@ -180,7 +183,7 @@ impl Drop for Link {
 struct Status {
     /// The worker reported no problem.
     ready: bool,
-    withdrawn: Option<String>,
+    withdrawn: Option<(ChannelWithdrawn, String)>,
     selftest: Option<SelftestResult>,
 }
 
@@ -225,10 +228,15 @@ impl Channel {
             }
         };
         match tokio::time::timeout(READY_TIMEOUT, link.next()).await {
-            Ok(Event::Message(FromWorker::Ready { problems })) if problems.is_empty() => {
-                self.status().ready = true;
+            Ok(Event::Message(FromWorker::Ready {
+                problems,
+                withdrawn,
+            })) if problems.is_empty() => {
+                let mut status = self.status();
+                status.ready = true;
+                status.withdrawn = withdrawn;
             }
-            Ok(Event::Message(FromWorker::Ready { problems })) => {
+            Ok(Event::Message(FromWorker::Ready { problems, .. })) => {
                 eprintln!(
                     "andromeda-sandbox spawner: apt channel unavailable: {}",
                     problems.join("; ")
@@ -251,12 +259,13 @@ impl Channel {
                 && status.ready
                 && status.withdrawn.is_none()
                 && status.selftest.as_ref().is_some_and(|s| s.ok),
+            withdrawn: status.withdrawn.as_ref().map(|w| w.0),
         }
     }
 
-    fn withdraw(&self, reason: String) {
-        eprintln!("andromeda-sandbox spawner: apt channel withdrawn: {reason}");
-        self.status().withdrawn = Some(reason);
+    fn withdraw(&self, reason: ChannelWithdrawn, detail: String) {
+        eprintln!("andromeda-sandbox spawner: apt channel withdrawn ({reason}): {detail}");
+        self.status().withdrawn = Some((reason, detail));
     }
 }
 
@@ -335,6 +344,7 @@ fn done(request: &AptRequest, outcome: AptOutcome, error: &str) -> AptDone {
         integrity: Vec::new(),
         audited: Vec::new(),
         new_privileged: Vec::new(),
+        inventory_truncated: false,
         error: Some(error.to_owned()),
     }
 }
@@ -400,7 +410,21 @@ pub(super) async fn serve(
         Err("the apt worker is gone".to_owned())
     };
     let lost = result.is_err();
-    let done = result.unwrap_or_else(|err| Box::new(done(&request, AptOutcome::Failed, &err)));
+    // A worker lost during a run took the check with it: whether protected
+    // files changed is unknown until the next start checks its journal
+    // (§4.4.3; the run's own root processes can kill the worker).
+    let done = result.unwrap_or_else(|err| {
+        let outcome = if sent {
+            state.apt.withdraw(
+                ChannelWithdrawn::IntegrityUnknown,
+                format!("the apt worker was lost during run {id}"),
+            );
+            AptOutcome::IntegrityUnknown
+        } else {
+            AptOutcome::Failed
+        };
+        Box::new(done(&request, outcome, &err))
+    });
     if lost {
         *guard = None;
         state.apt.status().ready = false;
@@ -441,7 +465,9 @@ async fn relay(
                             client = false;
                         }
                     }
-                    Event::Message(FromWorker::Withdrawn { reason }) => state.apt.withdraw(reason),
+                    Event::Message(FromWorker::Withdrawn { reason, detail }) => {
+                        state.apt.withdraw(reason, detail);
+                    }
                     Event::Data(frame) => {
                         if client && out.send(frame).await.is_err() {
                             client = false;
@@ -495,5 +521,40 @@ async fn relay(
             })
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The #187 review, minor 11: the channel is available only while its
+    /// selfcheck passes, and never while withdrawn.
+    #[test]
+    fn a_failed_selfcheck_or_a_withdrawal_clears_available() {
+        let channel = Channel::new(PackageManagerMode::On, None);
+        let passed = SelftestResult {
+            ok: true,
+            failed: Vec::new(),
+        };
+        assert!(!channel.report().available, "not ready yet");
+        channel.status().ready = true;
+        assert!(!channel.report().available, "no selfcheck yet");
+        channel.status().selftest = Some(passed.clone());
+        assert!(channel.report().available);
+        channel.status().selftest = Some(SelftestResult {
+            ok: false,
+            failed: vec!["pm_sockets".into()],
+        });
+        assert!(!channel.report().available, "a failed selfcheck");
+        channel.status().selftest = Some(passed);
+        assert!(channel.report().available);
+        channel.withdraw(ChannelWithdrawn::IntegrityUnknown, "lost".into());
+        let report = channel.report();
+        assert!(!report.available);
+        assert_eq!(report.withdrawn, Some(ChannelWithdrawn::IntegrityUnknown));
+        let off = Channel::new(PackageManagerMode::Off, None);
+        off.status().ready = true;
+        assert!(!off.report().available);
     }
 }

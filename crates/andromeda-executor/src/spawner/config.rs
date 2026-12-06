@@ -55,6 +55,11 @@ pub struct SpawnerConfig {
     pub egress_filter: EgressFilterMode,
     pub root_package_manager: RootPackageManager,
     pub cgroup_base: CgroupBase,
+    /// `[spawner] state_dir`: the apt channel's journal and standing
+    /// withdrawal, root's, kept across restarts (§4.4.3). By default a
+    /// sibling of the state volume, `<home>-sandbox`: its parent is root's,
+    /// not the kernel account's.
+    pub state_dir: PathBuf,
     /// `[posture] force_kind = "personal"`: `auto` then offers no apt
     /// channel (§4.4.3). The section belongs to `andromedad`; only this key
     /// is read here.
@@ -112,6 +117,7 @@ struct SpawnerSection {
     egress_filter: Option<String>,
     allow_root_package_manager: Option<toml::Value>,
     cgroup_base: Option<String>,
+    state_dir: Option<PathBuf>,
 }
 
 /// The shape of `andromeda_core::PathsConfig`, as `andromedad` reads it
@@ -197,6 +203,23 @@ impl SpawnerConfig {
             }
             other => return Err(invalid(format!("spawner.cgroup_base {other:?}"))),
         };
+        let state_dir = s.state_dir.unwrap_or_else(|| {
+            let home = paths.home();
+            let name = home
+                .file_name()
+                .map_or_else(|| "andromeda".into(), |n| n.to_string_lossy().into_owned());
+            home.with_file_name(format!("{name}-sandbox"))
+        });
+        if !state_dir.is_absolute()
+            || state_dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(invalid(format!(
+                "spawner.state_dir {} must be absolute, without ..",
+                state_dir.display()
+            )));
+        }
         let force_personal = view
             .rest
             .get("posture")
@@ -217,6 +240,7 @@ impl SpawnerConfig {
             egress_filter,
             root_package_manager,
             cgroup_base,
+            state_dir,
             force_personal,
         })
     }
@@ -256,6 +280,22 @@ mod tests {
 
     /// `[posture] force_kind` is the one key of another section the helper
     /// reads: `auto` then offers no apt channel (T06 §4.4.3).
+    /// The apt channel's journal: a sibling of the state volume unless
+    /// configured, and only an absolute path without `..`.
+    #[test]
+    fn the_state_dir_is_the_volumes_sibling_or_absolute() {
+        let config = parse("schema = 1\n[paths]\nhome = \"/srv/a\"\n").unwrap();
+        assert_eq!(config.state_dir, Path::new("/srv/a-sandbox"));
+        let config = parse("schema = 1\n[spawner]\nstate_dir = \"/x/j\"\n").unwrap();
+        assert_eq!(config.state_dir, Path::new("/x/j"));
+        for bad in ["j", "/x/../j"] {
+            assert!(
+                parse(&format!("schema = 1\n[spawner]\nstate_dir = \"{bad}\"\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn a_forced_personal_posture_is_seen() {
         assert!(!parse("schema = 1\n").unwrap().force_personal);

@@ -739,6 +739,16 @@ async fn an_apt_credential_reaches_only_its_ports() {
     );
     let out = exchange(s.proxy, &head, b"").await;
     assert!(out.contains(r#""rule":"port_not_granted""#), "{out}");
-    assert_eq!(s.table.revoke(CredentialKind::Apt, id).denied, 2);
+    // A host the policy would allow but the grant does not name: the
+    // proxy refuses it itself (#187 review).
+    let head = format!(
+        "CONNECT evil.test:{} HTTP/1.1\r\n{}\r\n",
+        s.origin.port(),
+        auth(&user, password)
+    );
+    let out = exchange(s.proxy, &head, b"").await;
+    assert!(out.contains(r#""rule":"host_not_granted""#), "{out}");
+    assert_eq!(s.table.revoke(CredentialKind::Apt, id).denied, 3);
     assert!(EgressGrant::Any.port_allowed(22));
+    assert!(EgressGrant::Any.host_allowed("anything.test"));
 }

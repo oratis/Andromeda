@@ -14,6 +14,8 @@ pub mod preflight;
 pub mod integrity;
 #[cfg(unix)]
 pub mod inventory;
+#[cfg(target_os = "linux")]
+pub mod journal;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -238,7 +240,15 @@ pub struct AptLaunch {
 }
 
 fn apt_args(phase: AptPhase, packages: &[String]) -> Vec<String> {
-    let mut args: Vec<String> = vec!["-o".into(), "APT::Sandbox::User=root".into()];
+    // Pattern-Only: a name that is not a package is an error, never a
+    // regular expression (#187 review: an approved `c++` would have been
+    // the regex `c+`, matching most of the archive).
+    let mut args: Vec<String> = vec![
+        "-o".into(),
+        "APT::Sandbox::User=root".into(),
+        "-o".into(),
+        "APT::Cmd::Pattern-Only=true".into(),
+    ];
     if networked(phase) {
         args.extend(["-o".into(), "Acquire::http::Pipeline-Depth=0".into()]);
     } else {
@@ -259,7 +269,12 @@ fn apt_args(phase: AptPhase, packages: &[String]) -> Vec<String> {
             );
             args.push("install".into());
         }
-        AptPhase::Remove => args.push("remove".into()),
+        // Nothing is fetched during a remove, so a replacement the solver
+        // picks cannot come in without a preflight (#187 review).
+        AptPhase::Remove => {
+            args.push("--no-download".into());
+            args.push("remove".into());
+        }
         AptPhase::Preflight => {}
     }
     if matches!(
@@ -413,11 +428,11 @@ mod tests {
         let cases = [
             (
                 spec(AptOperation::Update, AptPhase::Update, &[]),
-                "/usr/bin/apt-get -o APT::Sandbox::User=root -o Acquire::http::Pipeline-Depth=0 -y update",
+                "/usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Cmd::Pattern-Only=true -o Acquire::http::Pipeline-Depth=0 -y update",
             ),
             (
                 spec(AptOperation::Install, AptPhase::Download, &["jq", "g++"]),
-                "/usr/bin/apt-get -o APT::Sandbox::User=root -o Acquire::http::Pipeline-Depth=0 -y --no-install-recommends --download-only install -- jq g++",
+                "/usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Cmd::Pattern-Only=true -o Acquire::http::Pipeline-Depth=0 -y --no-install-recommends --download-only install -- jq g++",
             ),
             (
                 spec(AptOperation::Install, AptPhase::Preflight, &["jq"]),
@@ -425,11 +440,11 @@ mod tests {
             ),
             (
                 spec(AptOperation::Install, AptPhase::Install, &["jq"]),
-                "/usr/bin/apt-get -o APT::Sandbox::User=root -o Dpkg::Options::=--force-confold -y --no-install-recommends --no-download install -- jq",
+                "/usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Cmd::Pattern-Only=true -o Dpkg::Options::=--force-confold -y --no-install-recommends --no-download install -- jq",
             ),
             (
                 spec(AptOperation::Remove, AptPhase::Remove, &["jq"]),
-                "/usr/bin/apt-get -o APT::Sandbox::User=root -o Dpkg::Options::=--force-confold -y remove -- jq",
+                "/usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Cmd::Pattern-Only=true -o Dpkg::Options::=--force-confold -y --no-download remove -- jq",
             ),
         ];
         for (spec, line) in cases {

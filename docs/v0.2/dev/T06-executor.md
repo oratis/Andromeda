@@ -467,7 +467,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | 3 | 工具账户在 `/tmp` 放符号链接攻击 root | 私有 root 0700 TMPDIR；`/tmp`、`/var/tmp` 不可写 |
 | 4 | 网络 | seccomp 只留 TCP；Landlock 只能连代理端口；代理只放行 `os_packages` 的主机与端口；凭据只在环境里，安装阶段之前作废 |
 | 5 | 不可用时悄悄降级 | `available` 的全部条件；不可用时 `package_manager_unavailable` |
-| 6 | 没有 `CAP_KILL` 的 root 仍能向 root 进程发信号 | 每次运行一个 cgroup；ABI ≥ 6 加 Landlock 信号作用域；ABI < 6 的残余风险只是拒绝服务 |
+| 6 | 没有 `CAP_KILL` 的 root 仍能向 root 进程发信号，包括杀掉工作进程，让检查与恢复随它一起消失 | 每次运行一个 cgroup；ABI ≥ 6 加 Landlock 信号作用域；ABI < 6 时：写系统之前先落盘日志与快照，工作进程丢失的运行结果为 `integrity_unknown`、通道撤回，下次启动先按日志检查与恢复（见下文“日志与撤回”，仓库所有者授权的协调会话按 #187 review 决定）。原先“只是拒绝服务”的说法不对：快照随工作进程一起没了，运行中对 `/etc/sudoers.d`、`/etc/ld.so.preload`、`/etc/apt` 的改动不会被检查 |
 | 7 | 包内容（签名的 Debian 包、它带的 setuid 程序、经 `SETFCAP` 设置的文件能力） | 设计上接受：每个包都经人批准、带 Debian 签名；工具派生都带 `no_new_privs`；审计清单列出新的 setuid 与文件能力 |
 
 **代价。**
@@ -476,14 +476,16 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 - 带 PAM、apt 或 sudoers 文件的包同样，例如 `openssh-server`、`cron`、`sudo`、`login`、`unattended-upgrades`、`apt-listchanges`；
 - 维护脚本需要下载、或 debconf 问题需要网络的包，安装失败；
 - 包内容的信任来自人批准与 Debian 签名（威胁 7）；
-- ABI < 6 时通道里的 root 进程仍能向其他 root 进程（包括助手）发信号，只是拒绝服务。
+- ABI < 6 时通道里的 root 进程仍能向其他 root 进程（包括助手与工作进程）发信号。杀掉工作进程不再能绕过检查（日志），但会让通道撤回，直到下次启动完成恢复；没有 cgroup 时直到操作员清除撤回。
 
 **残余风险。**
 
 - 安装阶段里 `/etc`、`/usr` 整体可写：锚点之外的文件没有检测，例如 `/usr/lib/<三元组>/libc.so.6`，而助手每次 exec 启动器都会加载它。恶意或被篡改的包因此能持久化，这属于威胁 7 接受的范围。
 - 检测发生在运行之后：运行期间诸如 `/etc/ld.so.preload` 的改动会影响同一时刻 exec 的其他进程，直到被恢复。
 - Landlock 网络规则只按端口：维护脚本能直连任意主机上的代理端口号。
-- `auto` 的姿态判定由 `andromedad` 执行（助手看不见姿态，只看 `force_kind`）：被攻破的 `andromedad` 在个人姿态下仍能使用通道，但只能安装经代理放行主机上、带 Debian 签名的包。
+- `auto` 的姿态判定由 `andromedad` 执行（助手看不见姿态，只看 `force_kind`）：被攻破的 `andromedad` 在个人姿态下仍能使用通道，但只能安装经代理放行主机上、带 Debian 签名的包。状态卷的属主与权限按描述符恢复（见下），它借通道拿不到 root（#187 review 阻塞 1）。
+- 工作进程被杀、而运行没有 cgroup 时，运行的进程可能还活着：恢复照样按快照放回，但通道保持撤回为 `integrity_unknown`，直到操作员检查后删除 `withdrawn.json`。
+- Landlock 管不了 chmod、chown、setxattr：清单不覆盖 `/workspace` 与状态卷，ACL（`setfacl`）的变化也不在账户文件的比较之内（#187 review NOTE，未改）。
 
 **与原决定的差异。**
 
@@ -493,7 +495,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 4. 能力由单独的工作进程持有，主助手的收窄不变。
 5. `true` 对个人姿态也生效，带降级原因；能力报告的 `root_package_manager` 从布尔值改为 `{mode, available}`。
 6. 增加 `/var/tmp` 与 `/tmp` 的写禁止（威胁 3），比 2026-12-05 的计划多扣除 `/var/tmp`：它是 `/var` 的子项，按计划本会可写。
-7. 测试用本地 `copy:` 源跑下载、预检与安装，不依赖网络；真实源的测试在能连到 `deb.debian.org` 时运行，否则跳过。apt 通道的测试只在 Debian 上运行（镜像的发行版，即 CI 的 `executor-docker` 作业）：它们会改动系统的 apt 配置与软件包，别的发行版的 apt 钩子（例如 Ubuntu runner 上 command-not-found 的更新钩子要写 `/var/lib/command-not-found`）不属于通道的约定。在特权容器（cgroup 委派）与默认的非特权容器（rlimit 回退、Docker 自己的 seccomp）里都已通过。
+7. 测试用本地 `copy:` 源跑下载、预检与安装，不依赖网络；真实源的测试在能连到 `deb.debian.org` 时运行，否则跳过。apt 通道的测试只在 Debian 上运行（镜像的发行版，即 CI 的 `executor-docker` 作业）：它们会改动系统的 apt 配置与软件包，别的发行版的 apt 钩子（例如 Ubuntu runner 上 command-not-found 的更新钩子要写 `/var/lib/command-not-found`）不属于通道的约定。在特权容器（cgroup 委派）与默认的非特权容器（rlimit 回退、Docker 自己的 seccomp）里都已通过。`executor-docker` 作业设 `ANDROMEDA_REQUIRE_APT=1`：那里每一个跳过的理由都是失败（#187 review：跳过曾显示为通过）。
 
 **实现（T06-17）。**
 
@@ -505,9 +507,9 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - 结果里的变化写作 `created`、`removed`、`modified`、`owner or mode changed`。
   - 保存内容的上限是每个文件 4 MiB、总共 64 MiB，超过的锚点只能检测。
   - 账户文件任一违规时，四个文件一起恢复。
-- **出网**：凭据 `apt-<id>`，授权 `EgressGrant::HostsOnPorts`。代理先查端口（不符即 403 `port_not_granted`，计入 `denied`），再由 `andromedad` 的 `EgressPolicy` 按主机判定。
+- **出网**：凭据 `apt-<id>`，授权 `EgressGrant::HostsOnPorts`。代理自己先查端口与主机（不符即 403 `port_not_granted` 或 `host_not_granted`，计入 `denied`；#187 review：主机此前只交给 `andromedad`），再由 `andromedad` 的 `EgressPolicy` 判定（`deny_host` 等）。代理 URL 只接受 `127.0.0.1`（H14；此前也接受 `[::1]`）。`AptRequest` 的 `Debug` 不打印代理凭据。
 - **`ExecService::apt(&AptRun) -> AptStream`**（[`service/apt.rs`](../../../crates/andromeda-executor/src/service/apt.rs)）：
-  - 参数：`AptRun { operation, packages, approved: AptDiff { install, remove }, egress: PackageEgress { hosts, ports }, wall_seconds }`。
+  - 参数：`AptRun { operation, packages, approved: AptDiff { install, remove, change, generation }, egress: PackageEgress { hosts, ports }, wall_seconds }`。`change` 是人批准的 T08 变更、`generation` 是它所属的代际；`install`、`remove` 不带 `change` 是 400，两条审计记录都带 `approval: {change, generation}`，每次 root 安装都能追溯到批准（#187 review）。
   - 门控按 `privileged_executor` 的规则：`auto` 在个人姿态下是 422 `posture_violation`，通道不可用（或需要网络而没有代理）是 503 `package_manager_unavailable`；名称不恰好等于批准的同一操作的名称是 400。同一时刻只有一个 apt 运行。
   - 隐藏路径取姿态的个人数据挂载。
   - 每个阶段的 `applied` 都要核对：请求的摘要、UID 0、五个能力、`no_new_privs`、Landlock 完全施加且带网络规则、`package-manager` 策略；不符即结束运行（`attestation_mismatch`）。
@@ -515,7 +517,22 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - 事件 `AptEvent`：`accepted`、`phase`、`stdout`、`stderr`、`keepalive`、`exit`（`AptExit`）。
   - 凭据在第一个离线阶段（`preflight`）开始时作废。
   - 墙钟到点先 TERM，宽限后 KILL。
-- **降级原因（交给 T07）**：`package_channel_detection_only`，条件为姿态 `personal`、`root_package_manager.mode = "on"` 且 `available`：这些文件只有检测，没有阻止，直到 T06-18。
+- **降级原因（交给 T07）**：`package_channel_detection_only`，条件为姿态 `personal`、`root_package_manager.mode = "on"` 且 `available`：这些文件只有检测，没有阻止，直到 T06-18。数据来源：`attest::HandshakeFacts.root_package_manager`（模式、`available`、`withdrawn`），`andromedad` 一一填进 T07 的 `SandboxFacts.package_channel`（#188）；通道自检的失败以 `package_manager:<检查>` 进 `selftest_failed`（#187 review 阻塞 2）。
+- **状态卷按描述符恢复**（#187 review 阻塞 1）：状态卷属于内核账户，它能在检查与恢复之间把任一项换成指向 `/etc/passwd` 的符号链接；按路径恢复时 `chown`、`chmod` 会跟随它。现在从状态根用 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 以 `O_PATH` 打开，`fstat` 核对仍是快照里的同一个 inode，再经这个描述符 `fchownat(AT_EMPTY_PATH)`，权限经它的 `/proc/self/fd` 链接修改。换过的项不动，记为未恢复并撤回通道。单元测试 `a_state_node_swapped_for_a_symlink_is_never_followed`（按路径恢复时失败）。
+- **日志与撤回**（#187 review，仓库所有者授权的协调会话决定）：
+  - `[spawner] state_dir`（缺省为状态卷的同级目录 `<home>-sandbox`，Linux 上即 `/var/lib/andromeda-sandbox`；它的上级属 root，不属内核账户；root 0700，跨重启保留）放 `journal.json` 与 `withdrawn.json`，两者 root 0600；所有计划的读写都排除这个目录。`andromedad` 的配置解析接受这个键（T04 一行改动），只有助手读它。
+  - 进入第一个写系统的阶段（`install`、`remove`）之前，工作进程把运行号、操作、cgroup 与完整快照写进 `journal.json` 并 fsync；写不进去这次运行就失败。运行正常结束、检查完成后删除。
+  - 工作进程启动时先看日志：有未完成的运行，就杀掉它的 cgroup 并等其清空，再按日志里的快照检查与恢复，然后才接受请求。没有 cgroup（运行的进程可能还活着）或日志不可信时照样恢复，但撤回为 `integrity_unknown`；有改动恢复不了时撤回为 `integrity`。
+  - 撤回写进 `withdrawn.json`，跨重启保留，能力报告的 `root_package_manager.withdrawn` 给出原因，`available` 为假；操作员检查后删除这个文件、重启助手即清除。运行期间丢失工作进程时，助手把这次运行报告为 `integrity_unknown`。
+  - 运行结束后还有进程没死（5 秒内）时同样是 `integrity_unknown`。没有 cgroup 时工作进程是 child subreaper：维护脚本 double fork 加 `setsid` 的孤儿仍在它之下，按进程树找到并杀掉（此前只按进程组，检查照样在 5 秒后进行）。
+- **其他（#187 review 次要项）**：
+  - 每条 apt 命令带 `-o APT::Cmd::Pattern-Only=true`：不是包名的名字报错，不再当作正则（批准的 `c++` 曾会变成匹配大半个源的 `c+`，已在 Docker 里确认）。
+  - `remove` 带 `--no-download`，之前清空缓存的归档：预检拒绝过的归档不会被删除时的求解器装进来。
+  - 预检的列表超过 16 MiB 时失败（此前截断后只查前一段）；路径从日期时间之后取，属主名带空格不会错位；合并 `/usr` 的 `./bin/`、`./lib/` 按落地位置判断。
+  - 清单截断写进结果（`inventory_truncated`）。
+  - 运行后的树读不了（或超过节点上限）时按快照整体放回，并删除快照里没有的项；账户文件读不了时四个文件照样放回。保存了内容的锚点另按内容比较：`ctime` 按 jiffy 计，同一刻同样大小的改写不改变比较的字段。
+  - 账户规则：空密码是无密码登录而不是锁定；新组按 `SYS_GID_*` 判断；`login.defs` 在运行之前读；改短的旧行不再让检查 panic。
+  - 启动器在设置 `no_new_privs` 之后从 `/proc/self/status` 核对它。
 
 **威胁到测试**（需要 root 的测试在 [`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs)；每项都在去掉对应措施后重跑过，测试随之失败）：
 
@@ -525,8 +542,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | 2 | 同上两项：严格计划下写 `/proc/sys`、`/etc/ld.so.preload`、`/etc/apt/sources.list.d/x`、`/etc/passwd`、库目录被拒，读状态卷被拒；安装计划下 `/proc/sys`、状态卷仍被拒，`/etc` 与库目录的改动被检测并恢复或撤回通道；单元测试 `plans_are_allowlists_per_phase` |
 | 3 | 同上两项：工具账户在 `/tmp` 放的符号链接不被跟随，`/tmp`、`/var/tmp` 不可写，TMPDIR 为 root 0700 |
 | 4 | 同上：UDP 为 `EPERM`，连接代理以外的端口为 `EACCES`，代理 URL 不出现在任何 `/proc/*/cmdline`，安装与删除阶段没有代理变量；`tests/egress.rs` 的 `an_apt_credential_reaches_only_its_ports`；`tests/exec_service.rs` 的 `a_run_streams_is_audited_and_revokes_its_credential`；`apt_channel_installs_from_debian_through_the_proxy`（真实的 Debian 源，只经代理） |
-| 5 | 通道自检（`pm_identity`、`pm_connect` 等）不过时 `available` 为假；`apt_channel_detects_restores_and_withdraws` 的 H13；`tests/exec_service.rs` 的 `runs_follow_the_mode_and_the_posture` |
-| 6 | 严格计划的攻击里向助手发信号：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险） |
+| 5 | 单元测试 `a_failed_selfcheck_or_a_withdrawal_clears_available`（`Channel::report`：自检不过或撤回时 `available` 为假）；`apt_channel_detects_restores_and_withdraws` 的 H13 与持久的 `withdrawn.json`；`tests/exec_service.rs` 的 `runs_follow_the_mode_and_the_posture` |
+| 6 | 严格计划的攻击里向助手发信号：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险）；`apt_channel_recovers_a_run_whose_worker_was_killed`：维护脚本在 `remove` 期间写 `/etc/apt/sources.list.d` 后杀掉工作进程，结果为 `integrity_unknown`、通道撤回；重启助手后按日志恢复（文件被删），有 cgroup 时通道回来，没有时保持撤回、删掉 `withdrawn.json` 后才回来 |
 | 7 | 设计上接受；`apt_channel_runs_offline_and_holds_its_boundaries` 断言新的 setuid 文件与 postinst 设置的文件能力出现在结果里 |
 
 **Docker 实测补充（内核 6.8，ABI 4）。**
@@ -1287,6 +1304,7 @@ socket = "/run/andromeda/spawner.sock"     # T04 已有
 egress_filter = "auto"                     # auto | off：auto = 有 CAP_NET_ADMIN 就装载
 allow_root_package_manager = "auto"        # §4.4.3："auto" | true | false；报告为 off | auto | on
 cgroup_base = "auto"                       # auto | 绝对路径
+# state_dir = "/var/lib/andromeda-sandbox" # apt 通道的日志与撤回（§4.4.3），root 0700；缺省为状态卷的同级目录 <home>-sandbox
 
 [executor]                                 # andromedad 读取
 max_concurrent_exec_per_session = 4

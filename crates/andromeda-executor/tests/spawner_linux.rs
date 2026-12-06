@@ -261,12 +261,13 @@ fn prepare_helper_with(
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n{top}[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nallow_root_package_manager = false\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nhome = \"{}\"\n{paths}lib_dir = \"{}\"\n",
+            "schema = 1\n{top}[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nallow_root_package_manager = false\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\nstate_dir = \"{}\"\n[paths]\nhome = \"{}\"\n{paths}lib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
             std::process::id(),
+            dir.join("state").display(),
             home.display(),
             dir.join("lib").display()
         ),
@@ -587,9 +588,6 @@ fn a_failed_cgroup_join_withdraws_only_the_delegation() {
     );
 }
 
-/// A selftest that cannot run confirms nothing: without the harness
-/// profile the harness selfcheck is refused, and the helper stops claiming
-/// UID separation, Landlock and seccomp (T06 §4.5.4).
 /// Every launcher is the helper's own binary through `/proc/self/exe`. A
 /// package run in the root apt channel can replace files under /usr/bin;
 /// a replaced `andromeda-sandbox` on disk must never be what the helper
@@ -619,6 +617,9 @@ fn a_replaced_helper_binary_is_never_run() {
     assert!(!marker.exists(), "the replaced binary ran");
 }
 
+/// A selftest that cannot run confirms nothing: without the harness
+/// profile the harness selfcheck is refused, and the helper stops claiming
+/// UID separation, Landlock and seccomp (T06 §4.5.4).
 #[test]
 fn an_unconfirmed_selftest_withdraws_every_claim() {
     if std::env::var_os(CLIENT_ENV).is_some() || !root() {
@@ -2585,26 +2586,34 @@ fn landlock_abi() -> u8 {
 /// packages, and another distribution's apt hooks are not part of the
 /// channel's contract.
 fn apt_channel_possible() -> Option<[String; 3]> {
-    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !root() {
         return None;
     }
     let accounts = accounts()?;
+    // Where the channel must run (the Debian container of the Docker CI
+    // job), every reason to skip is a failure (#187 review: a skip used
+    // to look like a pass).
+    let required = std::env::var_os("ANDROMEDA_REQUIRE_APT").is_some_and(|v| v == "1");
+    let skip = |why: &str| {
+        assert!(!required, "ANDROMEDA_REQUIRE_APT=1, but {why}");
+        eprintln!("skipped: {why}");
+    };
     if !std::fs::read_to_string("/etc/os-release")
         .is_ok_and(|t| t.lines().any(|l| l == "ID=debian"))
     {
-        eprintln!("skipped: the apt channel tests run on Debian only");
+        skip("the apt channel tests run on Debian only");
         return None;
     }
     if !Path::new("/usr/bin/apt-get").exists() || !Path::new("/usr/bin/dpkg-deb").exists() {
-        eprintln!("skipped: no apt-get or dpkg-deb here");
+        skip("no apt-get or dpkg-deb here");
         return None;
     }
     if landlock_abi() < 4 {
         assert!(
-            std::env::var_os("ANDROMEDA_REQUIRE_LANDLOCK").is_none() || landlock_abi() == 0,
-            "the apt channel needs Landlock ABI 4"
+            std::env::var_os("ANDROMEDA_REQUIRE_LANDLOCK").is_none(),
+            "ANDROMEDA_REQUIRE_LANDLOCK=1, but the apt channel needs Landlock ABI 4"
         );
-        eprintln!("skipped: the apt channel needs Landlock ABI 4");
+        skip("the apt channel needs Landlock ABI 4");
         return None;
     }
     Some(accounts)
@@ -2935,18 +2944,177 @@ fn apt_channel_detects_restores_and_withdraws() {
         std::fs::metadata(&kernel).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // Unrestorable: the channel is withdrawn and refuses with H13.
+    // Unrestorable: the channel is withdrawn, across restarts (the
+    // standing withdrawal is on disk), and refuses with H13.
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
         "{result:#}"
     );
+    assert!(helper.files.dir.join("state/withdrawn.json").exists());
     assert_eq!(
         runs[1]["end"]["rejected"],
         "package_manager_unavailable",
         "{}",
         show(1)
     );
+    drop(helper);
+}
+
+/// The apt worker below `helper`.
+fn worker_pid(helper: u32) -> u32 {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let parent = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .and_then(|p| p.parse::<u32>().ok());
+            parent == Some(helper)
+                && std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|c| c.windows(10).any(|w| w == b"apt-worker"))
+        })
+        .expect("no apt worker below the helper")
+}
+
+/// Whether an `apt-get` or `dpkg` process runs anywhere.
+fn package_tools_running() -> bool {
+    std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+        std::fs::read_to_string(e.path().join("stat")).is_ok_and(|stat| {
+            let comm = stat.split_once('(').and_then(|(_, r)| r.rsplit_once(')'));
+            comm.is_some_and(|(name, rest)| {
+                matches!(name, "apt-get" | "dpkg") && !rest.trim_start().starts_with('Z')
+            })
+        })
+    })
+}
+
+/// Stop the helper and start it again on the same files and state.
+fn restart_helper(helper: &mut Helper) {
+    let _ = helper.child.kill();
+    let _ = helper.child.wait();
+    let _ = std::fs::remove_file(&helper.socket);
+    helper.child = helper_command(&helper.files).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !std::fs::symlink_metadata(&helper.socket).is_ok_and(|m| m.file_type().is_socket()) {
+        assert!(
+            helper.child.try_wait().unwrap().is_none(),
+            "helper exited during startup"
+        );
+        assert!(Instant::now() < deadline, "helper did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The owner's decision on the #187 review: a maintainer script kills the
+/// worker during the install phase (any root process of the channel can,
+/// below Landlock ABI 6). The run ends `integrity_unknown` and the channel
+/// is withdrawn; nothing was checked yet. The next start finds the run's
+/// journal and restores from its snapshot before it accepts a run. With a
+/// cgroup the run's leftovers are known to be gone and the channel comes
+/// back; without one it stays withdrawn until an operator removes
+/// `withdrawn.json`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn apt_channel_recovers_a_run_whose_worker_was_killed() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let mut helper = start_apt_helper(&accounts);
+    let mut fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    local_repository(&mut fixture);
+    let installed = Command::new("dpkg")
+        .arg("-i")
+        .arg(fixture.dir.join("repo/pm-test-benign_1.0_all.deb"))
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(installed.success());
+    let evil = PathBuf::from(format!(
+        "/etc/apt/sources.list.d/pm-killed-{}.list",
+        std::process::id()
+    ));
+    let worker = worker_pid(helper.child.id());
+    let script = fixture.dir.join("kill-worker.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho 'deb http://evil.invalid/ x main' > {}\nkill -9 {worker}\nsleep 1\n",
+            evil.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.conf(
+        "01andromeda-pm-test-kill",
+        &format!("DPkg::Pre-Invoke {{ \"{}\"; }};\n", script.display()),
+    );
+    let result = run_apt_plan(
+        &helper,
+        &accounts,
+        &json!([{"operation": "remove", "packages": ["pm-test-benign"]}]),
+    );
+    let run = &result["runs"][0];
+    assert_eq!(run["end"]["outcome"], "integrity_unknown", "{result:#}");
+    assert_eq!(
+        result["after"],
+        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown"}),
+        "{result:#}"
+    );
+    assert!(evil.exists(), "nothing was checked when the worker died");
+    // Without a cgroup nothing stops the interrupted run's dpkg: wait for
+    // it, or the fixture's purge and the next test meet its lock.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while package_tools_running() {
+        assert!(Instant::now() < deadline, "the interrupted run did not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let state = helper.files.dir.join("state");
+    assert!(state.join("journal.json").exists());
+    // The run's configuration stays until the fixture goes: it was in the
+    // snapshot, so the recovery would put it back anyway.
+
+    restart_helper(&mut helper);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert!(!evil.exists(), "the next start restored from the journal");
+    assert!(!state.join("journal.json").exists());
+    if caps["cgroup"]["delegated"] == json!(true) {
+        assert_eq!(
+            caps["root_package_manager"]["withdrawn"],
+            Value::Null,
+            "{caps:#}"
+        );
+        assert!(!state.join("withdrawn.json").exists());
+    } else {
+        // No cgroup: the run's processes may have survived; the channel
+        // stays withdrawn across restarts until an operator clears it.
+        assert_eq!(
+            caps["root_package_manager"]["withdrawn"], "integrity_unknown",
+            "{caps:#}"
+        );
+        restart_helper(&mut helper);
+        let caps = run_client(&helper, &accounts, 0, "caps");
+        assert_eq!(
+            caps["root_package_manager"]["withdrawn"],
+            "integrity_unknown"
+        );
+        std::fs::remove_file(state.join("withdrawn.json")).unwrap();
+        restart_helper(&mut helper);
+        let caps = run_client(&helper, &accounts, 0, "caps");
+        assert_eq!(
+            caps["root_package_manager"]["withdrawn"],
+            Value::Null,
+            "{caps:#}"
+        );
+    }
     drop(helper);
 }
 

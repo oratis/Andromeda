@@ -28,14 +28,16 @@ use super::config::SpawnerConfig;
 use super::process::{self, Launch, Placement};
 use crate::launcher::selfcheck::{self, SelfcheckArgs, SelfcheckReport};
 use crate::package::integrity::{self, Anchors};
+use crate::package::journal::{self, Journal, Withdrawal};
 use crate::package::preflight::{self, Protected};
 use crate::package::{
     self, APT_CAPS, APT_GET, ARCHIVES, AptResolved, AptSpec, DPKG_DEB, POLICY_RC_D, inventory,
 };
 use crate::profile::{DenySet, deny_set};
 use crate::proto::{
-    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, Direction, ExitUsage,
-    Frame, IntegrityFinding, PreflightFinding, Signal, SignalTarget, SpawnId, SpawnLimits,
+    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
+    Direction, ExitUsage, Frame, IntegrityFinding, PreflightFinding, Signal, SignalTarget, SpawnId,
+    SpawnLimits,
 };
 
 /// The `/etc` anchors whose content a snapshot keeps (T06 §4.4.3).
@@ -68,8 +70,11 @@ struct Ctx {
     exclude: Vec<PathBuf>,
     exclude_strict: Vec<PathBuf>,
     inventory_skip: Vec<PathBuf>,
-    /// A change that could not be restored: no more runs until restart.
-    withdrawn: Option<String>,
+    /// `[spawner] state_dir`: the journal (§4.4.3).
+    state_dir: PathBuf,
+    journal: Option<Journal>,
+    /// No more runs until an operator clears `withdrawn.json`.
+    withdrawn: Option<Withdrawal>,
 }
 
 /// The TMPDIR root of the apt channel: a sibling of the helper's private
@@ -133,10 +138,12 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
         ],
         protected_groups,
         account_dir: None,
+        max_nodes: None,
     };
     let mut andromeda = vec![paths.lib_dir().to_owned(), home.clone()];
     andromeda.extend(workspaces.iter().cloned());
-    let mut exclude = vec![home.clone()];
+    // The journal is root's alone: no plan may read or write it.
+    let mut exclude = vec![home.clone(), config.state_dir.clone()];
     exclude.extend(workspaces.iter().cloned());
     exclude.extend(
         deny_set(DenySet::KernelPrivate, &paths)
@@ -157,11 +164,14 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
             anchors: restorable,
             andromeda,
             bin_dirs,
+            merged: preflight::merged_usr(),
         },
         exclude,
         exclude_strict: vec![config_dir],
         inventory_skip,
         paths,
+        state_dir: config.state_dir.clone(),
+        journal: None,
         withdrawn: None,
     })
 }
@@ -253,6 +263,16 @@ pub fn main(config_path: &Path) -> ExitCode {
     if let Err(err) = private_directory(&ctx.apt_root) {
         problems.push(err);
     }
+    match Journal::open(&ctx.state_dir) {
+        Ok(journal) => ctx.journal = Some(journal),
+        Err(err) => problems.push(format!("journal {}: {err}", ctx.state_dir.display())),
+    }
+    // A maintainer script's orphans (double fork, `setsid`) stay below the
+    // worker, which can then find and kill them without a cgroup (#187).
+    if let Err(err) = rustix::process::set_child_subreaper(Some(rustix::process::getpid())) {
+        problems.push(format!("child subreaper: {err}"));
+    }
+    recover(&mut ctx);
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -298,6 +318,7 @@ async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String
     });
     let ready = FromWorker::Ready {
         problems: problems.clone(),
+        withdrawn: ctx.withdrawn.as_ref().map(|w| (w.reason, w.detail.clone())),
     };
     send(&out, &ready).await;
     while let Some(message) = inbox.recv().await {
@@ -311,11 +332,12 @@ async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String
                 } else {
                     failed_before_start(&request, problems.join("; "))
                 };
-                if let Some(reason) = &ctx.withdrawn {
+                if let Some(w) = &ctx.withdrawn {
                     send(
                         &out,
                         &FromWorker::Withdrawn {
-                            reason: reason.clone(),
+                            reason: w.reason,
+                            detail: w.detail.clone(),
                         },
                     )
                     .await;
@@ -366,6 +388,7 @@ fn failed_before_start(request: &AptRequest, error: String) -> AptDone {
         integrity: Vec::new(),
         audited: Vec::new(),
         new_privileged: Vec::new(),
+        inventory_truncated: false,
         error: Some(error),
     }
 }
@@ -378,8 +401,165 @@ fn raised<T>(f: impl FnOnce() -> T) -> T {
     value
 }
 
+/// Withdraw the channel until an operator clears it, across restarts.
+fn withdraw(ctx: &mut Ctx, reason: ChannelWithdrawn, run: Option<SpawnId>, detail: String) {
+    eprintln!("andromeda-sandbox apt-worker: the channel is withdrawn ({reason}): {detail}");
+    let withdrawal = Withdrawal {
+        reason,
+        run,
+        detail,
+        at: chrono::Utc::now(),
+    };
+    match &ctx.journal {
+        Some(j) => {
+            if let Err(err) = j.withdraw(&withdrawal) {
+                eprintln!("andromeda-sandbox apt-worker: cannot keep the withdrawal: {err}");
+            } else {
+                eprintln!(
+                    "andromeda-sandbox apt-worker: an operator clears it by removing {}",
+                    j.withdrawn_path().display()
+                );
+            }
+        }
+        None => eprintln!("andromeda-sandbox apt-worker: no journal to keep the withdrawal in"),
+    }
+    ctx.withdrawn = Some(withdrawal);
+}
+
+/// A run a previous worker did not finish (§4.4.3, the owner's decision
+/// on the #187 review): stop what may be left of it, then check and
+/// restore from its snapshot before anything else. If that cannot be
+/// done, the channel stays withdrawn as `integrity_unknown`.
+fn recover(ctx: &mut Ctx) {
+    let Some(j) = &ctx.journal else { return };
+    ctx.withdrawn = j.withdrawn();
+    let Some(pending) = j.pending() else { return };
+    let finding = match pending {
+        Err(err) => Some((
+            ChannelWithdrawn::IntegrityUnknown,
+            None,
+            format!("the journal of an interrupted run cannot be used: {err}"),
+        )),
+        Ok(p) => {
+            // Restore in any case; whether that is final depends on
+            // whether the run's processes are known to be gone.
+            let stopped = stop_leftovers(p.cgroup_dir.as_deref());
+            let report = raised(|| p.snapshot.check_and_restore());
+            for f in &report.findings {
+                eprintln!(
+                    "andromeda-sandbox apt-worker: interrupted run {}: {} {} (restored: {})",
+                    p.run, f.path, f.change, f.restored
+                );
+            }
+            if !stopped {
+                Some((
+                    ChannelWithdrawn::IntegrityUnknown,
+                    Some(p.run),
+                    format!(
+                        "processes of the interrupted run {} may still run (no cgroup to stop them)",
+                        p.run
+                    ),
+                ))
+            } else if report.unrestorable {
+                Some((
+                    ChannelWithdrawn::Integrity,
+                    Some(p.run),
+                    format!(
+                        "a protected path changed in the interrupted run {} and could not be restored",
+                        p.run
+                    ),
+                ))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some((reason, run, detail)) = finding {
+        withdraw(ctx, reason, run, detail);
+    }
+    if let Some(j) = &ctx.journal
+        && let Err(err) = j.finish()
+    {
+        eprintln!("andromeda-sandbox apt-worker: journal: {err}");
+    }
+}
+
+/// Kill what is left in an interrupted run's cgroup and wait for it to
+/// empty. A cgroup the helper already removed was emptied first; without
+/// one, nothing can be known.
+fn stop_leftovers(cgroup_dir: Option<&Path>) -> bool {
+    let Some(dir) = cgroup_dir else { return false };
+    if !dir.exists() {
+        return true;
+    }
+    let _ = std::fs::write(dir.join("cgroup.kill"), "1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while super::cgroup::populated(dir) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Every process below the worker, zombies included. With the worker as
+/// child subreaper, orphans stay below it (#187 review: a double fork and
+/// `setsid` escaped the process-group sweep).
+fn descendants() -> Vec<u32> {
+    let mut parent = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
+        let Some(up) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        parent.insert(pid, up);
+    }
+    let mut out = Vec::new();
+    let mut frontier = vec![std::process::id()];
+    while let Some(p) = frontier.pop() {
+        for (&child, _) in parent.iter().filter(|&(_, &pp)| pp == p) {
+            out.push(child);
+            frontier.push(child);
+        }
+    }
+    out
+}
+
+/// Kill every descendant and reap the ones that became the worker's.
+fn sweep_descendants() {
+    for pid in descendants() {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+    // `wait`, not `waitpid(None)`: that is `wait4(0)`, the caller's own
+    // process group only, and a maintainer script's orphans are in apt's.
+    while let Ok(Some(_)) = rustix::process::wait(rustix::process::WaitOptions::NOHANG) {}
+}
+
 /// What one run has to remember between phases.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one run
 struct RunState {
+    /// Processes of a phase survived it: the check cannot be trusted.
+    unsettled: bool,
     killed: bool,
     backstop: bool,
     failed: bool,
@@ -400,8 +580,11 @@ async fn run(
     inbox: &mut mpsc::Receiver<ToWorker>,
     out: &mpsc::Sender<Frame>,
 ) -> AptDone {
-    if let Some(reason) = &ctx.withdrawn {
-        return failed_before_start(request, format!("the channel is withdrawn: {reason}"));
+    if let Some(w) = &ctx.withdrawn {
+        return failed_before_start(
+            request,
+            format!("the channel is withdrawn ({}): {}", w.reason, w.detail),
+        );
     }
     if let Err(err) = request.validate_shape() {
         return failed_before_start(request, err.to_string());
@@ -423,7 +606,9 @@ async fn run(
     };
     let roots = inventory::roots();
     let before = raised(|| inventory::take(&roots, &ctx.inventory_skip));
+    let mut journaled = false;
     let mut st = RunState {
+        unsettled: false,
         killed: false,
         backstop: false,
         failed: false,
@@ -458,14 +643,45 @@ async fn run(
                 preflight_all(&launcher, &mut st, inbox, out).await;
                 continue;
             }
-            AptPhase::Install | AptPhase::Remove => match PolicyRcD::install() {
-                Ok(installed) => policy = Some(installed),
-                Err(err) => {
-                    st.failed = true;
-                    st.error = Some(format!("{POLICY_RC_D}: {err}"));
-                    break;
+            AptPhase::Install | AptPhase::Remove => {
+                // Archives of earlier runs go before a remove: one that
+                // preflight refused must not come in through its solver.
+                if *phase == AptPhase::Remove {
+                    clear_archives();
                 }
-            },
+                // From here on protected files may change: the journal
+                // first, so that a worker that dies leaves what the next
+                // one needs to check and restore (§4.4.3).
+                let begun = launcher.ctx.journal.as_ref().map(|j| {
+                    j.begin(&journal::Begin {
+                        run: request.spawn_id,
+                        operation: request.operation,
+                        cgroup_dir: cgroup_dir.as_deref(),
+                        snapshot: &snapshot,
+                    })
+                });
+                match begun {
+                    Some(Ok(())) => journaled = true,
+                    Some(Err(err)) => {
+                        st.failed = true;
+                        st.error = Some(format!("journal: {err}"));
+                        break;
+                    }
+                    None => {
+                        st.failed = true;
+                        st.error = Some("no journal".into());
+                        break;
+                    }
+                }
+                match PolicyRcD::install() {
+                    Ok(installed) => policy = Some(installed),
+                    Err(err) => {
+                        st.failed = true;
+                        st.error = Some(format!("{POLICY_RC_D}: {err}"));
+                        break;
+                    }
+                }
+            }
             _ => {}
         }
         let result = launcher
@@ -483,16 +699,40 @@ async fn run(
     let _ = std::fs::remove_dir_all(&tmpdir);
     let mut integrity = report.findings;
     integrity.extend(extra_findings);
-    if report.unrestorable {
-        ctx.withdrawn = Some(format!(
-            "a protected path changed and could not be restored in run {}",
-            request.spawn_id
-        ));
+    let withdrawal = if st.unsettled {
+        Some((
+            ChannelWithdrawn::IntegrityUnknown,
+            "processes of the run could not all be stopped before the check",
+        ))
+    } else if report.unrestorable {
+        Some((
+            ChannelWithdrawn::Integrity,
+            "a protected path changed and could not be restored",
+        ))
+    } else {
+        None
+    };
+    if let Some((reason, detail)) = withdrawal {
+        withdraw(
+            ctx,
+            reason,
+            Some(request.spawn_id),
+            format!("{detail} in run {}", request.spawn_id),
+        );
+    }
+    if journaled
+        && let Some(j) = &ctx.journal
+        && let Err(err) = j.finish()
+    {
+        // The next start checks the run again; nothing is lost.
+        eprintln!("andromeda-sandbox apt-worker: journal: {err}");
     }
     let (usage, oom_kill) = cgroup_dir
         .as_deref()
         .map_or_else(|| (empty_usage(), false), super::cgroup::usage);
-    let outcome = if !integrity.is_empty() {
+    let outcome = if st.unsettled {
+        AptOutcome::IntegrityUnknown
+    } else if !integrity.is_empty() {
         AptOutcome::Integrity
     } else if st.killed {
         AptOutcome::Killed
@@ -517,6 +757,7 @@ async fn run(
         integrity,
         audited: report.audited,
         new_privileged: after.new_since(&before),
+        inventory_truncated: before.truncated || after.truncated,
         error: st.error,
     }
 }
@@ -602,6 +843,16 @@ async fn preflight_all(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // A listing cut at the limit would leave its tail unchecked: an
+        // anchor named there would pass (#187 review). Fail closed.
+        if listing.len() >= MAX_LISTING {
+            st.failed = true;
+            st.error = Some(format!(
+                "preflight of {name}: the listing exceeds {} MiB",
+                MAX_LISTING >> 20
+            ));
+            return;
+        }
         let entries = match preflight::parse(&String::from_utf8_lossy(&listing)) {
             Ok(entries) => entries,
             Err(err) => {
@@ -849,11 +1100,15 @@ impl Launcher<'_> {
     }
 
     /// Kill whatever of the phase is left and wait until it is gone: the
-    /// check must not run while anything of the run can still write.
+    /// check must not run while anything of the run can still write. With
+    /// a cgroup, everything in it; without, every process below the worker
+    /// (its child subreaper keeps orphans there). What does not die in
+    /// time leaves the run `unsettled` (#187 review: the check used to run
+    /// regardless after 5 s).
     async fn settle(&self, at: &Placement, child: &mut tokio::process::Child, st: &mut RunState) {
         let left = |at: &Placement| match &at.cgroup {
             Some(dir) => super::cgroup::members(dir).len(),
-            None => process::group_members(at.pid).len(),
+            None => descendants().len(),
         };
         let _ = child.start_kill();
         let _ = child.wait().await;
@@ -865,12 +1120,31 @@ impl Launcher<'_> {
         loop {
             let busy = match &at.cgroup {
                 Some(dir) => super::cgroup::populated(dir),
-                None => left(at) > 0,
+                None => !descendants().is_empty(),
             };
-            if !busy || tokio::time::Instant::now() >= deadline {
-                break;
+            if !busy {
+                return;
             }
-            process::deliver(at, Signal::Kill, SignalTarget::Group);
+            if tokio::time::Instant::now() >= deadline {
+                let left: Vec<String> = descendants()
+                    .iter()
+                    .map(|pid| {
+                        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                            .unwrap_or_default();
+                        format!("{pid}: {}", stat.trim())
+                    })
+                    .collect();
+                eprintln!(
+                    "andromeda-sandbox apt-worker: processes of the run survived its end: {}",
+                    left.join("; ")
+                );
+                st.unsettled = true;
+                return;
+            }
+            match &at.cgroup {
+                Some(_) => process::deliver(at, Signal::Kill, SignalTarget::Group),
+                None => sweep_descendants(),
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1007,6 +1281,7 @@ async fn run_selfcheck(
     let spec = launcher.spec(AptPhase::Selfcheck, None, args.to_args());
     let mut stdout = Vec::new();
     let mut st = RunState {
+        unsettled: false,
         killed: false,
         backstop: false,
         failed: false,
