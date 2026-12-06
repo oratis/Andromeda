@@ -163,6 +163,12 @@ impl<'de> Deserialize<'de> for StdioMode {
 /// Largest terminal dimension, in rows or columns (T06 §4.3.4).
 pub const MAX_PTY_CELLS: u16 = 4096;
 
+/// Keyboard input frames (`0x06` to the helper) a client may have sent and
+/// not yet seen answered by `pty_written` (T06 §4.3.6). The helper refuses
+/// one more (`invalid_request`, H1) after hanging the terminal up; it
+/// never drops input.
+pub const PTY_INPUT_WINDOW: usize = 4;
+
 /// A terminal size in character cells: the `pty` of a stdio plan and the
 /// `resize` message. Both values are in `1..=`[`MAX_PTY_CELLS`]; anything
 /// else fails to decode (`invalid_request`, H1).
@@ -506,31 +512,57 @@ impl Serialize for StdioPlan {
 
 impl<'de> Deserialize<'de> for StdioPlan {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(StdioPlanVisitor)
+    }
+}
+
+/// The keys of a stdio plan, in either form.
+const STDIO_KEYS: &[&str] = &["stdin", "stdout", "stderr", "pty"];
+
+/// Decodes a stdio plan key by key, as the derived decoders do: a repeated
+/// key is refused (`duplicate field`) instead of the last one winning, and
+/// each value is decoded straight into its type, so the same holds inside
+/// `pty`.
+struct StdioPlanVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StdioPlanVisitor {
+    type Value = StdioPlan;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stdio as {\"stdin\",\"stdout\",\"stderr\"} or {\"pty\"}")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<StdioPlan, A::Error> {
         use serde::de::Error as _;
+        let mut pty: Option<PtySize> = None;
+        let mut modes: [Option<StdioMode>; 3] = [None, None, None];
+        while let Some(key) = map.next_key::<String>()? {
+            let Some(index) = STDIO_KEYS.iter().position(|name| *name == key.as_str()) else {
+                return Err(A::Error::unknown_field(&key, STDIO_KEYS));
+            };
+            let name = STDIO_KEYS[index];
+            if index == 3 {
+                if pty.is_some() {
+                    return Err(A::Error::duplicate_field(name));
+                }
+                pty = Some(map.next_value()?);
+            } else {
+                if modes[index].is_some() {
+                    return Err(A::Error::duplicate_field(name));
+                }
+                modes[index] = Some(map.next_value()?);
+            }
+        }
         // Exactly one of the two key sets, nothing else: `{"pty":…,
-        // "stdin":null}` is as malformed as an unknown key.
-        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        let field = |map: &mut serde_json::Map<String, serde_json::Value>, name: &str| {
-            map.remove(name).unwrap_or(serde_json::Value::Null)
-        };
-        match keys.as_slice() {
-            ["pty"] => {
-                let size =
-                    PtySize::deserialize(field(&mut map, "pty")).map_err(D::Error::custom)?;
-                Ok(Self::pty(size))
-            }
-            ["stderr", "stdin", "stdout"] => {
-                let mut mode =
-                    |name| StdioMode::deserialize(field(&mut map, name)).map_err(D::Error::custom);
-                Ok(Self {
-                    stdin: mode("stdin")?,
-                    stdout: mode("stdout")?,
-                    stderr: mode("stderr")?,
-                })
-            }
-            _ => Err(D::Error::custom(
+        // "stdin":"null"}` is as malformed as an unknown key.
+        match (pty, modes) {
+            (Some(size), [None, None, None]) => Ok(StdioPlan::pty(size)),
+            (None, [Some(stdin), Some(stdout), Some(stderr)]) => Ok(StdioPlan {
+                stdin,
+                stdout,
+                stderr,
+            }),
+            _ => Err(A::Error::custom(
                 "stdio is {\"stdin\",\"stdout\",\"stderr\"} or {\"pty\"}",
             )),
         }
@@ -986,6 +1018,16 @@ pub struct ErrorMessage {
     pub message: String,
 }
 
+/// `pty_written` (T06-18): one keyboard input frame of `bytes` bytes was
+/// written to the terminal in full, in the order sent. Only on a process
+/// connection with a terminal; the client keeps at most
+/// [`PTY_INPUT_WINDOW`] frames unanswered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyWritten {
+    pub bytes: u32,
+}
+
 /// Control messages from the helper to `andromedad`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -1004,6 +1046,7 @@ pub enum HelperMessage {
     Attached(Attached),
     AptPhase(AptPhaseStarted),
     AptDone(Box<AptDone>),
+    PtyWritten(PtyWritten),
     Error(ErrorMessage),
 }
 
@@ -1039,6 +1082,7 @@ const HELPER_TYPES: &[&str] = &[
     "attached",
     "apt_phase",
     "apt_done",
+    "pty_written",
     "error",
 ];
 

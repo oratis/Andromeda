@@ -746,6 +746,83 @@ fn a_stdio_plan_is_streams_or_one_terminal() {
     }
 }
 
+/// A key repeated in the plan, or inside its `pty`, is refused as the
+/// derived decoders refuse it, instead of the last value winning (#202
+/// review). `serde_json::Value` cannot hold a duplicate, so these are
+/// spliced into the golden's text.
+#[test]
+fn a_stdio_plan_refuses_duplicate_keys() {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/golden/spawn_pty.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let plan = r#""stdio":{"pty":{"rows":24,"cols":80}}"#;
+    assert!(text.contains(plan));
+    ClientMessage::decode(&text).unwrap();
+    for (stdio, why) in [
+        (
+            r#""stdio":{"pty":{"rows":24,"cols":80},"pty":{"rows":50,"cols":132}}"#,
+            "duplicate field `pty`",
+        ),
+        (
+            r#""stdio":{"pty":{"rows":24,"rows":50,"cols":80}}"#,
+            "duplicate field `rows`",
+        ),
+        (
+            r#""stdio":{"stdin":"null","stdout":"pipe","stderr":"pipe","stdin":"pipe"}"#,
+            "duplicate field `stdin`",
+        ),
+        (
+            r#""stdio":{"stdin":"null","stdout":"pipe","stdout":"null","stderr":"pipe"}"#,
+            "duplicate field `stdout`",
+        ),
+    ] {
+        let err = ClientMessage::decode(&text.replace(plan, stdio)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{stdio}");
+        assert!(err.message.contains(why), "{stdio}: {}", err.message);
+    }
+    // The derived structs around it refuse a repeated key the same way.
+    let err = ClientMessage::decode(
+        &text.replace(r#""kind":"exec","#, r#""kind":"exec","kind":"exec","#),
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("duplicate field `kind`"),
+        "{}",
+        err.message
+    );
+}
+
+/// `pty_written` answers one keyboard input frame: its golden, it travels
+/// to the client only, and its shape is closed.
+#[test]
+fn pty_written_matches_golden() {
+    let HelperMessage::PtyWritten(written) = assert_helper_golden("pty_written") else {
+        panic!("pty_written");
+    };
+    assert_eq!(written.bytes, 3);
+    assert_eq!(
+        ClientMessage::decode(&golden("pty_written").to_string())
+            .unwrap_err()
+            .code,
+        ErrorCode::BadFrame
+    );
+    for bad in [
+        json!({"type":"pty_written"}),
+        json!({"type":"pty_written","bytes":-1}),
+        json!({"type":"pty_written","bytes":"3"}),
+        json!({"type":"pty_written","bytes":3,"x":1}),
+    ] {
+        assert_eq!(
+            HelperMessage::decode(&bad.to_string()).unwrap_err().code,
+            ErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+    assert_eq!(andromeda_executor::proto::PTY_INPUT_WINDOW, 4);
+}
+
 /// H11 and the plan's shape, for requests built in Rust (the launcher
 /// reruns these on the spec): a terminal is never detached, and it is the
 /// same terminal on all three streams with a bounded size. Such a plan

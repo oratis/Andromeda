@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 use andromeda_core::NetworkNeed;
 use andromeda_executor::profile::builtin::FACTORY;
 use andromeda_executor::proto::{
-    Account, ClientMessage, Direction, ErrorCode, Frame, Hello, OnDisconnect, PROTOCOL_VERSION,
-    ProfileName, PtySize, Requirements, Role, Signal, SignalTarget, SpawnId, SpawnKind,
-    SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
+    Account, ClientMessage, Direction, ErrorCode, Frame, Hello, LandlockStatus, MAX_DATA_PAYLOAD,
+    OnDisconnect, PROTOCOL_VERSION, PTY_INPUT_WINDOW, ProfileName, PtySize, Requirements, Role,
+    Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
 };
 use andromeda_executor::spawner::codec::{read_frame, write_frame};
 use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient};
@@ -535,38 +535,27 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     assert_eq!(result["after"], json!([]));
 }
 
-/// The #146 re-review: a selfcheck that cannot join its cgroup withdraws
-/// the delegation and nothing else. After startup the base's
-/// `cgroup.procs` is made read-only; the launcher, without
-/// `CAP_DAC_OVERRIDE`, can no longer move into a spawn's cgroup.
-/// The gid of `name` in /etc/group, if the group exists.
-fn group_gid(name: &str) -> Option<u32> {
-    std::fs::read_to_string("/etc/group")
-        .unwrap()
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split(':');
-            (fields.next() == Some(name))
-                .then(|| fields.nth(1)?.parse().ok())
-                .flatten()
-        })
-}
-
 /// T06-18: a spawn with a terminal, end to end through the helper.
 /// - The target's 0, 1 and 2 are one `/dev/pts` terminal that is its
 ///   session's controlling terminal, nothing else is open, and the slave
-///   belongs to the target: its UID, group `tty`, `0620` (as `login`
-///   leaves one).
+///   is root's with mode `0600` whatever the devpts mount's `mode=`.
 /// - `resize` reaches it as `SIGWINCH` with the new size, keyboard input
 ///   arrives as typed, and the exit code comes back.
+/// - The target reopens its terminal through `/dev/tty` (under its
+///   profile's Landlock domain) and writes and reads through it; by its
+///   `/dev/pts/N` name it cannot (`EACCES`), the known cost.
 /// - The policy refuses `TIOCSETD`, `TIOCSTI` and `TIOCLINUX` on it.
-/// - The tool account cannot open LISA's terminal (DAC alone: no
-///   Landlock), which LISA itself can.
+/// - A concurrent tool execution, as an agent's runs next to an
+///   operator's (both `agent`), under the workspace profile's Landlock
+///   domain, which grants `/dev/pts`: it opens a terminal of its own by
+///   name, so Landlock lets it, and gets `EACCES` on the operator-style
+///   terminal and on LISA's for reading, writing and both: DAC refuses it
+///   (#202 review).
 /// - Closing the client hangs the terminal up: the session leader gets
 ///   `SIGHUP` (its trap writes a marker), and nothing of the spawn is left.
 /// - The wire refuses pipe frames on a terminal connection, `pty` frames
 ///   and `resize` on a pipe one, and a detached terminal (H11).
-/// - No thread of the helper keeps the target's credentials.
+/// - Every thread of the helper stays root on all four ID slots.
 #[test]
 fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
     if std::env::var_os(CLIENT_ENV).is_some() {
@@ -581,13 +570,10 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
     };
     let helper = start_helper(&accounts);
     let result = run_client(&helper, &accounts, 0, "pty");
-    let tool = ids(&accounts[2]);
-    let (lisa_uid, _) = ids(&accounts[1]);
-    let tool_uid = tool.0;
-    let (group, mode) = match group_gid("tty") {
-        Some(gid) => (gid, "0o620"),
-        None => (tool.1, "0o600"),
-    };
+    let landlock = result["landlock"] == true;
+    if expected().is_some_and(|e| e.landlock) {
+        assert!(landlock, "Landlock is expected here: {result}");
+    }
 
     let facts = &result["facts"];
     assert_eq!(facts["isatty"], json!([true, true, true]), "{result}");
@@ -599,7 +585,9 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
     assert_eq!(facts["sid_is_pid"], true);
     assert_eq!(facts["foreground"], true);
     assert_eq!(facts["fds"], json!([0, 1, 2]));
-    assert_eq!(facts["owner"], json!([tool_uid, group, mode]), "{result}");
+    // Root's and 0600, never the target's: devpts here is `mode=620`.
+    assert_eq!(facts["owner"], json!([0, "0o600"]), "{result}");
+    assert_eq!(facts["by_name"], "EACCES", "{result}");
     assert_eq!(facts["size"], json!([24, 80]));
     if result["seccomp"] == true {
         for name in ["tiocsetd", "tiocsti", "tioclinux"] {
@@ -608,17 +596,26 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
     }
     assert_eq!(
         result["after"],
-        json!({"line": "go", "winch": true, "size": [50, 132]}),
+        json!({"line": "go", "winch": true, "size": [50, 132], "tty_line": "through-tty"}),
         "{result}"
     );
+    assert!(result["via_tty"] == true, "{result}");
     assert_eq!(result["exit_code"], 4, "{result}");
 
-    // Another identity's terminal: open for its owner, EACCES for agent.
-    let cross = &result["cross"];
-    assert_eq!(cross["lisa_self"], "ok", "{result}");
-    assert_eq!(cross["owner"], json!([lisa_uid, mode]), "{result}");
-    assert_eq!(cross["agent_rw"], "EACCES", "{result}");
-    assert_eq!(cross["agent_w"], "EACCES", "{result}");
+    // The concurrent tool execution: Landlock grants /dev/pts (its own
+    // terminal opens by name under the same domain), DAC refuses the
+    // others' for reading, writing and both.
+    let probe = &result["probe"];
+    assert_eq!(probe["landlock"], json!(landlock), "{result}");
+    assert_eq!(probe["result"]["own"], "ok", "{result}");
+    for victim in ["operator", "lisa"] {
+        assert_eq!(
+            probe["result"][victim],
+            json!({"r": "EACCES", "w": "EACCES", "rw": "EACCES", "owner": [0, "0o600"]}),
+            "{victim}: {result}"
+        );
+    }
+    assert_eq!(result["lisa"], json!([0, "0o600"]), "{result}");
 
     // The hangup reached the session leader before the kill.
     let hangup = &result["hangup"];
@@ -643,7 +640,7 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
     );
 
     // Every thread of the helper is still root on all four UID and GID
-    // slots: the terminal's thread did not outlive its work.
+    // slots: the terminal is opened without changing any credentials.
     let tasks = format!("/proc/{}/task", helper.child.id());
     for task in std::fs::read_dir(&tasks).unwrap() {
         let status = std::fs::read_to_string(task.unwrap().path().join("status")).unwrap();
@@ -656,7 +653,7 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
         }
     }
     summary(&format!(
-        "terminals: owner {tool_uid}:{group} {mode}, SIGHUP on hangup, wire modes enforced"
+        "terminals: root 0600, /dev/tty reopens, a concurrent tool run gets EACCES (landlock {landlock}), SIGHUP on hangup, wire modes enforced"
     ));
 }
 
@@ -675,11 +672,51 @@ async fn until_line(conn: &mut ProcessConnection, shown: &mut String, prefix: &s
         }
         match next(conn).await {
             ProcessEvent::Pty(bytes) => shown.push_str(&String::from_utf8_lossy(&bytes)),
-            ProcessEvent::Spawned(_) | ProcessEvent::Started(_) => {}
+            ProcessEvent::Spawned(_) | ProcessEvent::Started(_) | ProcessEvent::PtyWritten(_) => {}
             other => panic!("waiting for {prefix:?} in {shown:?}: {other:?}"),
         }
     }
 }
+
+/// Send keyboard input and wait for its `pty_written`, as `andromedad`
+/// does (one frame unanswered at a time).
+async fn type_in(conn: &mut ProcessConnection, shown: &mut String, bytes: &[u8]) {
+    conn.control
+        .send(ProcessControl::Pty(bytes.to_vec()))
+        .await
+        .unwrap();
+    loop {
+        match next(conn).await {
+            ProcessEvent::PtyWritten(n) => {
+                assert_eq!(n as usize, bytes.len());
+                return;
+            }
+            ProcessEvent::Pty(out) => shown.push_str(&String::from_utf8_lossy(&out)),
+            other => panic!("waiting for pty_written: {other:?}"),
+        }
+    }
+}
+
+/// Opens the terminals named in its arguments (`label=path`) by name for
+/// reading, writing and both, after opening a terminal of its own by name:
+/// what a concurrent tool execution could do to someone else's.
+const PTY_PROBE: &str = r#"
+import errno, json, os, sys
+def attempt(path, flags):
+    try:
+        os.close(os.open(path, flags | os.O_NOCTTY))
+        return "ok"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e.errno))
+master, slave = os.openpty()
+result = {"own": attempt(os.ttyname(slave), os.O_RDWR)}
+for arg in sys.argv[1:]:
+    label, path = arg.split("=", 1)
+    st = os.stat(path)
+    result[label] = {"r": attempt(path, os.O_RDONLY), "w": attempt(path, os.O_WRONLY),
+                     "rw": attempt(path, os.O_RDWR), "owner": [st.st_uid, oct(st.st_mode & 0o7777)]}
+print("PROBE " + json.dumps(result), flush=True)
+"#;
 
 /// The client side of `terminals_belong_to_their_spawn_and_hang_up_with_it`.
 #[allow(clippy::too_many_lines)]
@@ -699,7 +736,25 @@ async fn pty_scenario(socket: &Path) -> Value {
         r
     };
 
-    // The target's view, a resize, input, the exit code.
+    // LISA's terminal, waiting: the harness account's is root's as well.
+    let mut lisa = terminal(
+        "service-lisa",
+        "python3",
+        &[
+            "-c",
+            "import os, time\nn = os.ttyname(0)\nst = os.stat(n)\nprint('TTY %s %d %s' % (n, st.st_uid, oct(st.st_mode & 0o7777)), flush=True)\ntime.sleep(30)",
+        ],
+    );
+    lisa.account = Account::Harness;
+    let mut lisa_conn = client.spawn(lisa).await.unwrap();
+    let mut lisa_shown = String::new();
+    let line = until_line(&mut lisa_conn, &mut lisa_shown, "TTY ").await;
+    let parts: Vec<&str> = line.split(' ').collect();
+    let lisa_tty = parts[0].to_owned();
+    let lisa_owner = json!([parts[1].parse::<u32>().unwrap(), parts[2]]);
+
+    // The operator-style terminal: the tool account, the workspace
+    // profile. Its view first.
     let mut conn = client
         .spawn(terminal("workspace", "python3", &["-c", PTY_TARGET]))
         .await
@@ -708,67 +763,63 @@ async fn pty_scenario(socket: &Path) -> Value {
     let facts: Value =
         serde_json::from_str(&until_line(&mut conn, &mut shown, "FACTS ").await).unwrap();
     until_line(&mut conn, &mut shown, "ready").await;
-    conn.control
-        .send(ProcessControl::Resize(PtySize::new(50, 132).unwrap()))
-        .await
-        .unwrap();
-    conn.control
-        .send(ProcessControl::Pty(b"go\n".to_vec()))
-        .await
-        .unwrap();
-    let after: Value =
-        serde_json::from_str(&until_line(&mut conn, &mut shown, "AFTER ").await).unwrap();
-    let exit_code = loop {
-        match next(&mut conn).await {
-            ProcessEvent::Pty(_) => {}
-            ProcessEvent::Exit(exit) => break json!(exit.exit_code),
-            other => break json!(format!("{other:?}")),
-        }
-    };
 
-    // LISA's terminal, and the tool account trying to open it. Without
-    // Landlock, so DAC is the only barrier being tested.
-    let mut lisa = terminal(
-        "service-lisa",
-        "python3",
-        &[
-            "-c",
-            "import os, time\nn = os.ttyname(0)\ntry:\n    os.close(os.open(n, os.O_RDWR | os.O_NOCTTY)); r = 'ok'\nexcept OSError as e:\n    r = os.strerror(e.errno)\nst = os.stat(n)\nprint('TTY %s %s %d %s' % (n, r, st.st_uid, oct(st.st_mode & 0o7777)), flush=True)\ntime.sleep(30)",
-        ],
-    );
-    lisa.account = Account::Harness;
-    lisa.require.landlock = false;
-    let mut lisa_conn = client.spawn(lisa).await.unwrap();
-    let mut lisa_shown = String::new();
-    let line = until_line(&mut lisa_conn, &mut lisa_shown, "TTY ").await;
-    let parts: Vec<&str> = line.split(' ').collect();
-    let (lisa_tty, lisa_self) = (parts[0].to_owned(), parts[1]);
-    let lisa_self = if lisa_self == "ok" { "ok" } else { "refused" };
-    let mut agent = request(
+    // A concurrent tool execution under the same profile and Landlock
+    // domain tries both terminals while they are in use.
+    let operator_tty = facts["tty"].as_str().unwrap().to_owned();
+    let mut probe = request(
         "workspace",
         "python3",
         &[
             "-c",
-            "import errno, os, sys\nfor name, flags in (('rw', os.O_RDWR), ('w', os.O_WRONLY)):\n    try:\n        os.close(os.open(sys.argv[1], flags | os.O_NOCTTY)); print(name + ':ok')\n    except OSError as e:\n        print(name + ':' + errno.errorcode[e.errno])",
-            &lisa_tty,
+            PTY_PROBE,
+            &format!("operator={operator_tty}"),
+            &format!("lisa={lisa_tty}"),
         ],
     );
-    agent.require = Requirements {
-        landlock: false,
-        ..require
+    probe.require = require;
+    let mut probe_conn = client.spawn(probe).await.unwrap();
+    let mut probe_landlock = None;
+    let mut probe_out = String::new();
+    let probe_exit = loop {
+        match next(&mut probe_conn).await {
+            ProcessEvent::Started(s) => {
+                probe_landlock = Some(s.applied.landlock.status != LandlockStatus::NotEnforced);
+            }
+            ProcessEvent::Stdout(b) | ProcessEvent::Stderr(b) => {
+                probe_out.push_str(&String::from_utf8_lossy(&b));
+            }
+            ProcessEvent::Exit(exit) => break json!(exit.exit_code),
+            ProcessEvent::Spawned(_) => {}
+            other => break json!(format!("{other:?}")),
+        }
     };
-    let mut agent_conn = client.spawn(agent).await.unwrap();
-    let c = collect(&mut agent_conn, |_| false).await;
-    let field = |name: &str| {
-        c.stdout
-            .lines()
-            .find_map(|l| l.strip_prefix(&format!("{name}:")).map(str::to_owned))
-            .unwrap_or_else(|| format!("missing in {:?} {:?}", c.stdout, c.terminal))
-    };
-    let cross = json!({"lisa_self": lisa_self,
-                       "owner": [parts[2].parse::<u32>().unwrap(), parts[3]],
-                       "agent_rw": field("rw"), "agent_w": field("w")});
+    let probe_result: Value = probe_out
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBE "))
+        .map_or_else(
+            || json!(format!("no result: {probe_out:?}, exit {probe_exit}")),
+            |l| serde_json::from_str(l).unwrap(),
+        );
     drop(lisa_conn);
+
+    // A resize, a line of input, a line through /dev/tty, the exit code.
+    conn.control
+        .send(ProcessControl::Resize(PtySize::new(50, 132).unwrap()))
+        .await
+        .unwrap();
+    type_in(&mut conn, &mut shown, b"go\n").await;
+    let via_tty = until_line(&mut conn, &mut shown, "VIA-TTY ").await == "written";
+    type_in(&mut conn, &mut shown, b"through-tty\n").await;
+    let after: Value =
+        serde_json::from_str(&until_line(&mut conn, &mut shown, "AFTER ").await).unwrap();
+    let exit_code = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_) => {}
+            ProcessEvent::Exit(exit) => break json!(exit.exit_code),
+            other => break json!(format!("{other:?}")),
+        }
+    };
 
     // Closing the client: SIGHUP first, then nothing is left.
     let mut conn = client
@@ -790,17 +841,7 @@ async fn pty_scenario(socket: &Path) -> Value {
     };
     until_line(&mut conn, &mut shown, "ready").await;
     drop(conn);
-    let mut listed = true;
-    for _ in 0..200 {
-        listed = client.list().await.unwrap().iter().any(|s| s.pid == pid);
-        if !listed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let gone = json!({"listed": listed,
-                      "alive": Path::new(&format!("/proc/{pid}")).exists(),
-                      "cgroup": cgroup.is_some_and(|dir| dir.exists())});
+    let gone = gone(&client, pid, cgroup).await;
     let hangup = json!({"pid": pid, "gone": gone});
 
     // The wire: the first error of each exchange.
@@ -827,12 +868,31 @@ async fn pty_scenario(socket: &Path) -> Value {
         "detached_pty": first_error(raw_exchange(socket, vec![hello(), spawn_frame(detached)]).await),
     });
 
-    json!({"facts": facts, "after": after, "exit_code": exit_code, "seccomp": require.seccomp,
-           "cross": cross, "hangup": hangup, "wire": wire})
+    json!({"facts": facts, "after": after, "via_tty": via_tty, "exit_code": exit_code,
+           "seccomp": require.seccomp, "landlock": require.landlock,
+           "probe": {"landlock": probe_landlock, "result": probe_result},
+           "lisa": lisa_owner, "hangup": hangup, "wire": wire})
 }
 
-/// The target of the terminal scenario: what it sees, then a resize and a
-/// line of input. It exits 4.
+/// Whether the spawn `pid` is gone, waiting up to 5 seconds: not listed,
+/// not alive, its cgroup removed.
+async fn gone(client: &SpawnerClient, pid: u32, cgroup: Option<PathBuf>) -> Value {
+    let mut listed = true;
+    for _ in 0..200 {
+        listed = client.list().await.unwrap().iter().any(|s| s.pid == pid);
+        if !listed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    json!({"listed": listed,
+           "alive": Path::new(&format!("/proc/{pid}")).exists(),
+           "cgroup": cgroup.is_some_and(|dir| dir.exists())})
+}
+
+/// The target of the terminal scenario: what it sees, then a resize, a
+/// line of input, and a line written and read through `/dev/tty`. It
+/// exits 4.
 const PTY_TARGET: &str = r#"
 import ctypes, errno, fcntl, json, os, signal, struct, sys, termios
 libc = ctypes.CDLL(None, use_errno=True)
@@ -854,9 +914,14 @@ facts = {
     "same": all(os.ttyname(fd) == os.ttyname(0) for fd in (1, 2)),
     "sid_is_pid": libc.tcgetsid(0) == os.getpid(),
     "foreground": os.tcgetpgrp(0) == os.getpgrp(),
-    "owner": [st.st_uid, st.st_gid, oct(st.st_mode & 0o7777)],
+    "owner": [st.st_uid, oct(st.st_mode & 0o7777)],
     "size": size(),
 }
+try:
+    os.close(os.open(os.ttyname(0), os.O_RDWR | os.O_NOCTTY))
+    facts["by_name"] = "ok"
+except OSError as e:
+    facts["by_name"] = errno.errorcode.get(e.errno, str(e.errno))
 fds = []
 for fd in os.listdir("/proc/self/fd"):
     t = target(fd)
@@ -881,10 +946,274 @@ termios.tcsetattr(0, termios.TCSANOW, attrs)
 print("FACTS " + json.dumps(facts), flush=True)
 print("ready", flush=True)
 line = sys.stdin.readline()
-print("AFTER " + json.dumps({"line": line.strip(), "winch": bool(winch), "size": size()}), flush=True)
+# The controlling terminal by its other name: /dev/tty is checked, the
+# root-owned slave behind it is not.
+tty = os.open("/dev/tty", os.O_RDWR)
+os.write(tty, b"VIA-TTY written\n")
+got = b""
+while not got.endswith(b"\n"):
+    got += os.read(tty, 100)
+os.close(tty)
+print("AFTER " + json.dumps({"line": line.strip(), "winch": bool(winch), "size": size(),
+                             "tty_line": got.decode().strip()}), flush=True)
 sys.exit(4)
 "#;
 
+/// T06-18, #202 review: keyboard input is never dropped. Through the helper:
+/// - A target that does not read: each frame is answered with
+///   `pty_written` only once written in full, so after the terminal's
+///   buffers fill the next frame stays unanswered while the target runs,
+///   and a signal still gets through behind it.
+/// - A client past the window of unanswered frames: the helper refuses it
+///   (`invalid_request`, H1) and hangs the terminal up instead of dropping
+///   a frame; nothing of the spawn is left.
+/// - A target that reads late: a paste of several frames, sent at the full
+///   window, arrives complete and in order.
+#[test]
+fn terminal_input_waits_and_is_never_dropped() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let result = run_client(&helper, &accounts, 0, "pty_input");
+
+    let stall = &result["stall"];
+    let acked = stall["acked"].as_u64().unwrap();
+    // The terminal takes a few KiB, then the next frame waits.
+    assert!((1..u64::from(STALL_FRAMES)).contains(&acked), "{result}");
+    assert_eq!(stall["running_while_stalled"], true, "{result}");
+    assert_eq!(stall["exit"], json!({"signal": "TERM"}), "{result}");
+
+    let overflow = &result["overflow"];
+    assert_eq!(overflow["rejected"], "invalid_request:H1", "{result}");
+    assert!(
+        overflow["message"]
+            .as_str()
+            .unwrap()
+            .contains("not answered by pty_written"),
+        "{result}"
+    );
+    assert_eq!(
+        overflow["gone"],
+        json!({"listed": false, "alive": false, "cgroup": false}),
+        "{result}"
+    );
+
+    let paste = &result["paste"];
+    assert_eq!(paste["got"], paste["sent"], "{result}");
+    assert_eq!(paste["same"], true, "{result}");
+    summary(&format!(
+        "terminal input: waits after {acked} KiB, past the window refused and hung up, {} bytes pasted intact",
+        paste["sent"]
+    ));
+}
+
+/// Frames of this size go to a target that does not read, at most this
+/// many: far more than any terminal buffers.
+const STALL_FRAME: usize = 1024;
+const STALL_FRAMES: u32 = 1024;
+
+/// A terminal target that never reads: raw mode, then sleep.
+const PTY_DEAF: &str =
+    "import sys, time, tty\ntty.setraw(0)\nprint('ready', flush=True)\ntime.sleep(60)";
+
+/// A terminal target that reads late: raw mode, a second's sleep while the
+/// input piles up, then exactly `argv[1]` bytes; it prints their length
+/// and SHA-256.
+const PTY_LATE: &str = r#"
+import hashlib, os, sys, time, tty
+tty.setraw(0)
+print("ready", flush=True)
+time.sleep(1)
+want, got = int(sys.argv[1]), b""
+while len(got) < want:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    got += chunk
+print("GOT %d %s" % (len(got), hashlib.sha256(got).hexdigest()), flush=True)
+"#;
+
+/// The client side of `terminal_input_waits_and_is_never_dropped`.
+#[allow(clippy::too_many_lines)]
+async fn pty_input_scenario(socket: &Path) -> Value {
+    use sha2::{Digest, Sha256};
+    let client = SpawnerClient::connect(socket, "test/pty-input")
+        .await
+        .unwrap();
+    let caps = client.hello().capabilities.clone().unwrap();
+    let require = Requirements {
+        landlock: caps.landlock.fs,
+        seccomp: caps.seccomp.available,
+        cgroup: caps.cgroup.delegated,
+    };
+    let terminal = |program: &str, args: &[&str]| {
+        let mut r = request("workspace", program, args);
+        r.stdio = StdioPlan::pty(PtySize::new(24, 80).unwrap());
+        r.require = require;
+        r
+    };
+    let frame = |fill: u8| vec![fill; MAX_DATA_PAYLOAD];
+
+    // A target that does not read: one frame at a time, as andromedad
+    // sends them, until one stays unanswered. Small frames, to see how many
+    // the terminal takes before it is full (a few KiB).
+    let mut conn = client
+        .spawn(terminal("python3", &["-c", PTY_DEAF]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let pid = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break s.pid;
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    let mut acked = 0_u32;
+    let stalled = loop {
+        if acked == STALL_FRAMES {
+            break false;
+        }
+        conn.control
+            .send(ProcessControl::Pty(vec![b'a'; STALL_FRAME]))
+            .await
+            .unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match conn.events.recv().await {
+                    Some(ProcessEvent::PtyWritten(n)) => return Some(n),
+                    Some(ProcessEvent::Pty(_)) => {}
+                    other => panic!("waiting for pty_written: {other:?}"),
+                }
+            }
+        })
+        .await;
+        match answered {
+            Ok(Some(n)) => {
+                assert_eq!(n as usize, STALL_FRAME);
+                acked += 1;
+            }
+            Ok(None) => unreachable!(),
+            Err(_) => break true,
+        }
+    };
+    let running = stalled && client.list().await.unwrap().iter().any(|s| s.pid == pid);
+    conn.control
+        .send(ProcessControl::Signal(Signal::Term, SignalTarget::Group))
+        .await
+        .unwrap();
+    let exit = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Exit(exit) => break json!({"signal": exit.signal}),
+            ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_) => {}
+            other => break json!(format!("{other:?}")),
+        }
+    };
+    let stall = json!({"acked": acked, "running_while_stalled": running, "exit": exit});
+
+    // Past the window: eight frames without waiting for any answer.
+    let mut conn = client
+        .spawn(terminal("python3", &["-c", PTY_DEAF]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let (pid, cgroup) = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break (s.pid, s.cgroup);
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    for fill in b'a'..b'i' {
+        if conn
+            .control
+            .send(ProcessControl::Pty(frame(fill)))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let (rejected, message) = loop {
+        match tokio::time::timeout(Duration::from_secs(20), conn.events.recv())
+            .await
+            .expect("event timeout")
+        {
+            Some(ProcessEvent::Rejected(e)) => {
+                break (
+                    format!("{}:{}", e.code.as_str(), e.rule.unwrap_or_default()),
+                    e.message,
+                );
+            }
+            Some(ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_)) => {}
+            other => break (format!("{other:?}"), String::new()),
+        }
+    };
+    let gone = gone(&client, pid, cgroup).await;
+    let overflow = json!({"rejected": rejected, "message": message, "gone": gone});
+
+    // A target that reads late: six full frames at the full window.
+    let frames: Vec<Vec<u8>> = (0..6_u8)
+        .map(|i| {
+            (0..MAX_DATA_PAYLOAD)
+                .map(|j| b"abcdefghijklmnopqrstuvwxyz0123456789"[(j * 7 + usize::from(i)) % 36])
+                .collect()
+        })
+        .collect();
+    let sent: Vec<u8> = frames.concat();
+    let want = sent.len().to_string();
+    let mut conn = client
+        .spawn(terminal("python3", &["-c", PTY_LATE, &want]))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    until_line(&mut conn, &mut shown, "ready").await;
+    let mut queue = frames.into_iter();
+    let mut unanswered = 0;
+    let got = loop {
+        while unanswered < PTY_INPUT_WINDOW {
+            let Some(frame) = queue.next() else { break };
+            conn.control.send(ProcessControl::Pty(frame)).await.unwrap();
+            unanswered += 1;
+        }
+        match next(&mut conn).await {
+            ProcessEvent::PtyWritten(_) => unanswered -= 1,
+            ProcessEvent::Pty(bytes) => {
+                shown.push_str(&String::from_utf8_lossy(&bytes));
+                let complete = shown.rsplit_once('\n').map_or("", |(lines, _)| lines);
+                if let Some(line) = complete
+                    .split('\n')
+                    .find_map(|l| l.trim_end_matches('\r').strip_prefix("GOT "))
+                {
+                    break line.to_owned();
+                }
+            }
+            other => break format!("{other:?}"),
+        }
+    };
+    let expected = format!(
+        "{} {}",
+        sent.len(),
+        andromeda_core::encoding::hex::encode(&Sha256::digest(&sent))
+    );
+    let paste = json!({"sent": sent.len(),
+                       "got": got.split(' ').next().and_then(|n| n.parse::<usize>().ok()),
+                       "same": got.starts_with(&expected)});
+    drop(conn);
+
+    json!({"stall": stall, "overflow": overflow, "paste": paste})
+}
+
+/// The #146 re-review: a selfcheck that cannot join its cgroup withdraws
+/// the delegation and nothing else. After startup the base's
+/// `cgroup.procs` is made read-only; the launcher, without
+/// `CAP_DAC_OVERRIDE`, can no longer move into a spawn's cgroup.
 #[test]
 fn a_failed_cgroup_join_withdraws_only_the_delegation() {
     if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
@@ -1735,6 +2064,7 @@ fn client_scenarios() {
         Ok("adversarial") => runtime.block_on(adversarial(socket)),
         Ok("apt") => runtime.block_on(apt_plan(socket)),
         Ok("pty") => runtime.block_on(pty_scenario(socket)),
+        Ok("pty_input") => runtime.block_on(pty_input_scenario(socket)),
         Ok("one") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             match client

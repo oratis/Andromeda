@@ -315,6 +315,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `apt_done` | ← | apt 运行的最后一条消息：`{spawn_id, outcome, phase, exit_code, signal, …}`，字段见 §4.4.3 |
 | `signal` | → | `{signal, target}`：`signal` ∈ TERM INT HUP QUIT KILL USR1 USR2 STOP CONT WINCH；`target` ∈ `group`（默认：cgroup 内全部进程，无 cgroup 时为进程组）、`process`（只发给主进程） |
 | `resize` | → | `{rows, cols}`，都在 1–4096（越界按 H1 报 `invalid_request`）：只在终端模式的进程连接上，助手对主端 `TIOCSWINSZ`，内核向终端的前台进程组发 `SIGWINCH`；管道模式的连接上按 H1 报 `invalid_request` 并关闭（T06-18） |
+| `pty_written` | ← | `{bytes}`：只在终端模式的进程连接上，按发送顺序答复每个键盘输入帧（`0x06`），表示这一帧的 `bytes` 个字节已经完整写进终端（T06-18）。客户端未得到答复的输入帧至多 4 个（`PTY_INPUT_WINDOW`）；再多一个按 H1 报 `invalid_request`：助手先挂断终端（与客户端断开相同，§4.12.10），再回 `error` 并关闭。目标不读输入时终端的缓冲写满，答复就不来，客户端随之等待；助手从不丢弃输入，信号与 `resize` 不排在输入后面 |
 | `attach` / `attached` | → / ← | `{spawn_id}`：领回 `detach` 的进程，成功时回 `{spawn_id, pid, state}`，进程已退出时随后补发保留的 `exit`；已有连接附着时回 `already_attached`，不存在时回 `not_found`（这两种 `error` 之后不关闭连接） |
 | `list` / `list_ok` | → / ← | `{spawns:[{spawn_id, label, kind, account, pid, state, started_at, attached}]}`，供 T04 对账 |
 | `kill_all` / `kill_all_ok` | → / ← | 见 §4.12.8 |
@@ -1124,30 +1125,36 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 
 #### 4.12.10 PTY（T06-18）
 
-`/v2/exec` 对 `tty: true` 仍返回 400，直到 `ExecService` 接入终端（只给 operator，harness 保持 `false`）。助手与启动器一侧（不改变任何能力集）：
+`/v2/exec` 对 `tty: true` 仍返回 400，直到 `ExecService` 接入终端（只给 operator，harness 保持 `false`）。“只给 operator”由 `andromedad` 强制：助手按它的信任模型（请求只来自 `andromedad`，§4.3.5 末段）对任何账户、任何档位都接受终端请求，不检查是谁要的终端；它保证的是下面的属主与转发，与请求方是谁无关。助手与启动器一侧（不改变任何能力集）：
 
-- **协议**：`spawn` 的 `stdio` 写成 `{"pty":{"rows","cols"}}`（§4.3.4），这条进程连接进入终端模式，只用 `0x06` 帧（§4.3.1）；`resize{rows, cols}` 调整大小（§4.3.6）。终端只与 `on_disconnect = "kill"` 组合（H11）。客户端一侧是 `ProcessControl::Pty`、`ProcessControl::Resize` 与 `ProcessEvent::Pty`；发错模式的帧时客户端自己关闭连接，与助手的处理一样。
+- **协议**：`spawn` 的 `stdio` 写成 `{"pty":{"rows","cols"}}`（§4.3.4），这条进程连接进入终端模式，只用 `0x06` 帧（§4.3.1）；`resize{rows, cols}` 调整大小（§4.3.6）。终端只与 `on_disconnect = "kill"` 组合（H11）。客户端一侧是 `ProcessControl::Pty`、`ProcessControl::Resize`、`ProcessEvent::Pty` 与 `ProcessEvent::PtyWritten`（`pty_written`）；发错模式的帧时客户端自己关闭连接，与助手的处理一样。
 - **分配**：助手自己打开 `/dev/ptmx`（`O_RDWR|O_NOCTTY|O_CLOEXEC`）、`unlockpt`，再用 `ioctl(master, TIOCGPTPEER, O_RDWR|O_NOCTTY|O_CLOEXEC)`（Linux ≥ 4.13）取从端：不按 `/dev/pts/N` 的名字查找，没有名字上的竞态；初始大小经主端 `TIOCSWINSZ` 设置。从端复制成启动器的 0、1、2，助手自己的副本随 `Command` 一起关闭，只留主端；P1 照样只允许 0、1、2。分配失败以 `spawn_failed`、`step = "pty"` 结束。
-- **属主**：从端归目标所有，与 `login` 一样：属主是目标 UID，组 `tty`，模式 `0620`。助手第 7 步之后没有 `CAP_CHOWN`、`CAP_FOWNER`，但有 `CAP_SETUID`、`CAP_SETGID`：它在一个专用线程上把有效（因而也是文件系统）GID、UID 设成 `tty` 与目标，再打开 `/dev/ptmx`；devpts 按打开者的文件系统 UID（挂载没有 `gid=` 时还有 GID）给新从端定属主，作为属主，线程可以 `fchmod`，也可以 `fchown` 到自己所在的组。真实 UID 与保存的 UID 一直是 0，线程做完即结束，没有别的代码以这组身份运行。rustix 没有 `setfsuid`，工作区又禁止 `unsafe`，所以改的是有效 ID 而不是文件系统 ID（实测：Docker 的 devpts `gid=5,mode=620`，属主随打开者）。之后 `fstat` 复核从端是字符设备、属主、组、模式都恰为预期，否则失败关闭（例如 devpts 以 `uid=` 挂载，或模式设不上）。`tty` 组只在存在、且 `harness` 与 `tool` 都不在其中（按 GID 算，别名同样算）时使用；否则从端是目标主组、`0600`（`Accounts::terminal_group`）。
+- **属主**：从端归 root，模式 `0600`，从不交给目标账户（#202 review）。operator 的执行以 `agent` 运行，与每个 agent 工具执行同一个账户，而每个档位的 Landlock 都授予 `/dev/pts`（读、写、设备 `ioctl`）：从端若归目标所有，一个并发的工具执行就能按名字打开 operator 的 `/dev/pts/N`，与 shell 抢读按键（git、ssh 口令），往屏幕写假提示或转义序列，或用 `TCSETS` 打开回显；seccomp 对 `TIOCSTI` 的拒绝只挡住注入输入。助手是 root（文件系统 UID 0），第 7 步之后没有 `CAP_FOWNER`：devpts 按打开者的文件系统 UID 给新从端定属主，所以从端归 root；模式随 devpts 的挂载参数（Docker 与 Debian 是 `mode=620,gid=5`，组 `tty` 可写），所以助手作为属主显式 `fchmod 0600`，不 `fchown`，不切换任何身份。之后 `fstat` 复核从端是字符设备、属主 UID 0、模式恰为 `0600`，否则以 `step = "pty"` 失败关闭（例如 devpts 以 `uid=` 挂载）；组不检查：`0600` 下组没有任何权限。目标只以两种方式拿到终端：继承的 fd 0、1、2（`TIOCGPTPEER` 取得），以及 P2a 设成的控制终端。打开 `/dev/tty` 只检查 `/dev/tty` 自己（`0666`）的权限，内核直接给出调用者的控制终端，不检查背后从端的属主，所以目标仍能经 `/dev/tty` 重新打开自己的终端；每个档位的 Landlock 都授予 `/dev/tty`（读、写、设备 `ioctl`，`profiles/*.toml`），实测在 workspace 档位的 Landlock 域内可经它读写。
 - **启动器**：P2a（§4.5.2）让从端成为目标会话的控制终端，参数 0 不抢占。
-- **转发**：主端设为非阻塞，读出的输出与管道输出一样以 16 KiB 一块、至多一块等客户端的方式成为 `0x06` 帧；键盘输入由单独的任务写入，队列 4 帧，写满时丢弃这一帧（终端的输入不能像管道那样单独关闭），不阻塞监管循环；`resize` 直接 `TIOCSWINSZ`。主进程退出后照常 KILL 残留成员，再把主端读到 `EIO`（最后一个从端已关闭）为止，至多 2 秒。
+- **转发**：主端设为非阻塞，读出的输出与管道输出一样以 16 KiB 一块、至多一块等客户端的方式成为 `0x06` 帧；`resize` 直接 `TIOCSWINSZ`。键盘输入从不丢弃（#202 review）：连接读到一个输入帧时先给它占客户端窗口的一格（`PTY_INPUT_WINDOW` = 4 格），占不到就按 H1 拒绝并挂断（§4.3.6 `pty_written`）；队列容得下整个窗口；单独的写任务把一帧完整写进主端后先还格、再经监管循环发 `pty_written{bytes}`。目标不读时内核的终端缓冲写满（实测原始模式下约 20 KiB），写任务等在主端上，答复不来，客户端停止发送：等待的是输入本身，监管循环、信号、`resize` 与回收照常运行。写主端失败（最后一个从端已关闭，执行正在结束）的帧不答复。主进程退出后照常 KILL 残留成员，再把主端读到 `EIO`（最后一个从端已关闭）为止，至多 2 秒。
 - **客户端断开**：先关闭主端的全部描述符，内核挂断从端，向会话首进程发 `SIGHUP`（与真实终端消失时一样，`trap … HUP` 有机会收尾）；`HANGUP_GRACE`（250 ms）后按组 KILL，与管道模式一样不留下任何进程。
 - **seccomp**：所有策略拒绝 `TIOCSTI`、`TIOCLINUX`、`TIOCSETD`（§4.8）。`TIOCCONS`、参数 1 的 `TIOCSCTTY`（抢占）与 `vhangup` 都要 `CAP_SYS_ADMIN`，目标从不持有，不另加规则。
+- **已知代价：按名字重新打开终端的程序**。`ttyname()`、`tty` 照常给出 `/dev/pts/N`（只 `stat`，不打开），但按这个名字 `open` 得到 `EACCES`，改终端自己的属主或模式得到 `EPERM`。在 Debian trixie 上以 `agent` 身份、root 所有 `0600` 的控制终端实测（2026-12-06）：
+  - **坏**：`gpg-agent` 的 pinentry（`pinentry-curses`、`pinentry-tty`）按 `GPG_TTY` 打开终端，`gpg --symmetric` 报 `problem with the agent: Permission denied` 后失败；绕过办法是 `gpg --pinentry-mode loopback`（口令经 gpg 自己的 `/dev/tty` 读入，实测可用）。`stty -F "$(tty)"`、`exec 3<>"$(tty)"` 之类按名字打开的写法失败。`mesg y` 一类改终端模式的操作（`chmod g+w "$(tty)"`、`fchmod(0, …)`）是 `EPERM`。
+  - **照常**：经 `/dev/tty` 读口令的程序（Python `getpass`、`ssh-keygen` 的口令提示、git 的凭据提示、`gpg --pinentry-mode loopback`）、`less`、`script`、`screen`、`tmux`，以及只用 fd 0、1、2 的程序。
+  - 未逐一核实的同类：把 `ttyname` 交给另一个进程去打开的程序（例如 `emacsclient -t` 让 Emacs 服务器打开终端）同样会坏。
+  - F04 §6.2.2 第 4 条按控制终端的属主识别 agent 的终端；助手分配的终端归 root，不靠这一条：其中的进程在助手的 cgroup 里、祖先是 `agent`，由第 2、3 条拒绝。
 
 | 威胁 | 对策 |
 |---|---|
 | `TIOCSTI` 向另一身份的输入注入 | seccomp 拒绝；每次执行一个新终端；目标从不持有 LISA 或操作员终端的描述符，字节由助手转发 |
 | 劫持控制终端 | 每个目标在 P2 新建会话，P2a 只取自己的从端；抢占别的会话的终端要 `CAP_SYS_ADMIN`；助手与 `andromedad` 以 `O_NOCTTY` 打开主端，没有控制终端 |
-| 打开另一身份的 `/dev/pts/N` | workspace 档位的 Landlock 授予 `/dev/pts`，所以唯一的屏障是 DAC：`0620`、组 `tty`，`lisa` 与 `agent` 都不在 `tty` 组（T12 的 `useradd` 只给 `andromeda-ws`），在组里时退回 `0600` |
+| 并发的执行按名字打开别人的 `/dev/pts/N`（同一账户也算：operator 的执行与 agent 的工具执行都是 `agent`） | 每个档位的 Landlock 都授予 `/dev/pts`，所以屏障是 DAC：从端归 root、`0600`，从不交给目标账户；`fstat` 复核属主与模式，不符即失败关闭。目标只经继承的 fd 与控制终端（`/dev/tty`）用它。代价是按名字重新打开终端的程序会坏（见上） |
 | 换行规程走到少用的内核代码 | `TIOCSETD` 被拒 |
 | 客户端离开后的残留 | 关闭主端（`SIGHUP`），宽限后按 cgroup 或进程组 KILL |
-| 助手线程带着目标身份 | 专用线程做完即结束；真实与保存的 UID 始终为 0 |
+| 键盘输入在途中丢失（粘贴的一大段中间缺一块，shell 执行的命令行与粘贴的不同） | 不丢：客户端窗口 4 帧，每帧完整写进终端后才答复 `pty_written`，目标不读时客户端等待；超出窗口的客户端被拒绝并挂断，而不是丢帧 |
 
 测试：
 
-- 单元：解码器与编码器的方向、模式检查与 64 KiB 上限（`tests/proto.rs`、`spawner/codec.rs`）；`spawn_pty`、`resize` 的 golden 与摘要锁定，大小 0、4097、负数、字符串、多余键都拒绝，`stdio` 两种写法混用、`stdin` 写成 `pty` 都拒绝，H11 与不一致的 `StdioPlan`；`tty` 组的取舍；seccomp 解释器覆盖两类策略的三个请求；助手的分配函数为自己开一个终端：属主、模式、大小、`O_NOCTTY`、输入输出往返、从端关闭后主端读到结束。
+- 单元：解码器与编码器的方向、模式检查与 64 KiB 上限（`tests/proto.rs`、`spawner/codec.rs`）；`spawn_pty`、`resize` 的 golden 与摘要锁定，大小 0、4097、负数、字符串、多余键都拒绝，`stdio` 两种写法混用、`stdin` 写成 `pty` 都拒绝，`stdio` 与其中 `pty` 的重复键都拒绝（与 derive 的结构体一样报 `duplicate field`），H11 与不一致的 `StdioPlan`；`pty_written` 的 golden、方向与形状；seccomp 解释器覆盖两类策略的三个请求；助手的分配函数为自己开一个终端：devpts 为 `mode=620` 时也是 `0600`、大小、`O_NOCTTY`、输入输出往返、输入占格并在写完后还格与答复、从端关闭后主端读到结束；属主与模式的复核拒绝 `0620`、`0640`、`0604`、`0700`、`0400`、别的 UID 与普通文件；没人读的原始模式终端上，答复停止时每个已答复的帧都完整在终端里。
 - 启动器（需要 root）：`a_terminal_becomes_the_targets_controlling_terminal`：0、1、2 是同一个 `/dev/pts` 终端，是本会话的控制终端且在前台，`/proc/self/fd` 只有 0、1、2，大小与请求一致，三个 `ioctl` 的基线与施加后的结果；`a_terminal_that_is_not_the_spawns_own_fails_closed`：fd 0 不是终端、或终端已是另一个会话（`setsid --ctty`）的控制终端时以 125、`controlling_tty` 失败，持有者的终端不受影响。
-- 助手（需要 root）：`terminals_belong_to_their_spawn_and_hang_up_with_it`：上述事实经助手再查一遍，另有从端属主为目标 UID、组 `tty`、`0620`；`resize` 到达时是 `SIGWINCH` 与新大小；键盘输入按原样到达；退出码返回；`agent` 以 `O_RDWR`、`O_WRONLY` 打开 LISA 的终端都是 `EACCES`（不施加 Landlock，只看 DAC），LISA 自己能打开；断开后会话首进程的 `HUP` 陷阱写下标记，进程、cgroup 都不在；终端模式下的 stdin 帧、管道模式下的 pty 帧是 `bad_frame`，管道模式下的 `resize` 与带终端的 `detach` 是 `invalid_request`；结束后助手的每个线程四个 UID、GID 槽位都是 0。
+- 助手（需要 root）：`terminals_belong_to_their_spawn_and_hang_up_with_it`：上述事实经助手再查一遍，另有从端属主 UID 0、`0600`（这里的 devpts 是 `mode=620`），按名字打开自己的终端是 `EACCES`；`resize` 到达时是 `SIGWINCH` 与新大小；键盘输入按原样到达；目标经 `/dev/tty` 写出一行、再读入一行；退出码返回；operator 式的终端（`tool` 账户、workspace 档位）与 LISA 的终端都在用时，一个并发的 `tool` 执行在 workspace 档位的 Landlock 域内（要求 Landlock 的环境里断言它已施加）先按名字打开自己新开的终端成功（Landlock 放行 `/dev/pts`），再以 `O_RDONLY`、`O_WRONLY`、`O_RDWR` 打开两者都是 `EACCES`：拒绝来自 DAC；断开后会话首进程的 `HUP` 陷阱写下标记，进程、cgroup 都不在；终端模式下的 stdin 帧、管道模式下的 pty 帧是 `bad_frame`，管道模式下的 `resize` 与带终端的 `detach` 是 `invalid_request`；结束后助手的每个线程四个 UID、GID 槽位都是 0。`terminal_input_waits_and_is_never_dropped`：不读输入的原始模式目标上，逐帧等答复时若干 KiB 之后答复停止，目标仍在运行，此时的 `TERM` 照常送达；不等答复连发 8 个 64 KiB 的帧时第 5 个被拒（`invalid_request:H1`），终端被挂断，进程、cgroup 都不在；晚读的目标收到按满窗口发出的 384 KiB，长度与 SHA-256 一致。
+- 变异核对（Linux 容器）：去掉 `fchmod` 时派生在 `pty` 步失败关闭；同时去掉复核时属主断言失败（`0o620`）；去掉窗口检查时超窗的帧被丢弃、测试等不到拒绝；先答复再写时单元测试发现已答复的字节不在终端里。
 
 模糊测试（T06-19）落地后，把 `0x06` 帧与 `resize` 加进它的语料。
 

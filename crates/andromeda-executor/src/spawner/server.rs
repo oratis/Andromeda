@@ -18,7 +18,7 @@ use rustix::thread::{CapabilitySet, Gid, Uid};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
@@ -33,7 +33,7 @@ use crate::proto::{
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
-use crate::proto::{Direction, StreamMode};
+use crate::proto::{Direction, PTY_INPUT_WINDOW, StreamMode};
 
 /// This process's own executable, resolved by the kernel at each exec.
 const SELF_EXE: &str = "/proc/self/exe";
@@ -1320,7 +1320,21 @@ async fn process_loop(
             }
         }
     };
-    let mut done = done;
+    relay(reader, out, &control, done, mode).await;
+}
+
+/// After `spawn` or `attach`: hand what the client sends to the process
+/// task until either side is done.
+async fn relay(
+    reader: &mut OwnedReadHalf,
+    out: &mpsc::Sender<Frame>,
+    control: &mpsc::Sender<ProcControl>,
+    mut done: oneshot::Receiver<()>,
+    mode: StreamMode,
+) {
+    // The client's window of unanswered keyboard input (T06 §4.3.6): a
+    // slot per `pty` frame, back once the frame is written in full.
+    let window = Arc::new(Semaphore::new(PTY_INPUT_WINDOW));
     loop {
         let received = tokio::select! {
             received = receive_in(reader, mode) => received,
@@ -1337,7 +1351,21 @@ async fn process_loop(
             }
             Ok(Received::Frame(Frame::Stdin(bytes))) => ProcControl::Stdin(bytes),
             Ok(Received::Frame(Frame::StdinClose)) => ProcControl::CloseStdin,
-            Ok(Received::Frame(Frame::Pty(bytes))) => ProcControl::Pty(bytes),
+            Ok(Received::Frame(Frame::Pty(bytes))) => {
+                let Ok(slot) = Arc::clone(&window).try_acquire_owned() else {
+                    // Past the window the frame could only be dropped or
+                    // block the signals behind it. The terminal is hung up
+                    // first, as for a client that left: telling a client
+                    // that stopped reading must not keep it open.
+                    let _ = control.send(ProcControl::Disconnected).await;
+                    let message = format!(
+                        "more than {PTY_INPUT_WINDOW} pty frames are not answered by pty_written"
+                    );
+                    reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
+                    return;
+                };
+                ProcControl::Pty((bytes, slot))
+            }
             Ok(Received::Closed) => {
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;

@@ -7,20 +7,24 @@
 //! relays bytes, so a target never holds a descriptor of another
 //! identity's terminal.
 //!
-//! The slave belongs to the target, as `login` leaves a terminal: owner
-//! the target's UID, group `tty`, mode `0620` (or the target's own group
-//! and `0600`, see [`Accounts::terminal_group`]). The helper holds no
-//! `CAP_CHOWN` or `CAP_FOWNER` after startup; it keeps `CAP_SETUID` and
-//! `CAP_SETGID`, so it opens the terminal on a thread of its own whose
-//! effective (and with it file-system) UID and GID are the target's and
-//! `tty`: devpts gives a new slave the opener's file-system UID (and GID,
-//! unless mounted with `gid=`), and as the owner the thread may `fchmod`
-//! the slave and `fchown` it to a group it is in. Real and saved IDs stay
-//! 0 and the thread ends right after, so nothing else ever runs with these
-//! credentials. rustix has no `setfsuid`, and the workspace forbids
-//! `unsafe`, hence the effective IDs rather than the file-system ones.
+//! The slave belongs to root, mode `0600`, and is never given to the
+//! target's account. Operator executions run as the tool account, the
+//! account of every agent tool execution, and every profile grants
+//! `/dev/pts` to Landlock: a slave owned by the target would let a
+//! concurrent tool execution open the operator's terminal by its name,
+//! read the keystrokes and write to the screen (#202 review). The target
+//! has it only as its inherited fds 0, 1 and 2 and as its controlling
+//! terminal; opening `/dev/tty` checks only `/dev/tty` itself, so the
+//! target can still reopen its terminal that way, but not by its
+//! `/dev/pts/N` name (`ttyname`).
 //!
-//! [`Accounts::terminal_group`]: super::accounts::Accounts::terminal_group
+//! The helper is root (file-system UID 0) and holds no `CAP_FOWNER`: devpts
+//! gives the new slave the opener's file-system UID, and as its owner the
+//! helper may `fchmod` it. The mode comes from the devpts mount otherwise
+//! (`mode=620,gid=5` in Docker and on Debian), hence the explicit
+//! `fchmod`, and the `fstat` check after it fails the spawn closed if the
+//! slave is not exactly root's and `0600` (for example devpts mounted with
+//! `uid=`).
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -28,40 +32,18 @@ use std::os::fd::OwnedFd;
 use rustix::fs::{FileType, Mode};
 use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
-use rustix::thread::{Gid, Uid};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::proto::PtySize;
+use crate::proto::{PTY_INPUT_WINDOW, PtySize};
 
-/// Who a slave belongs to and its permission bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Owner {
-    pub(super) uid: u32,
-    pub(super) gid: u32,
-    pub(super) mode: u32,
-}
+/// The slave's owner: root, whose file-system UID the helper opens it with.
+const SLAVE_OWNER: u32 = 0;
 
-impl Owner {
-    /// The target `uid` with group `tty` and `0620` when `terminal_group`
-    /// is known, else the target's primary group and `0600`.
-    pub(super) const fn of(uid: u32, primary_gid: u32, terminal_group: Option<u32>) -> Self {
-        match terminal_group {
-            Some(gid) => Self {
-                uid,
-                gid,
-                mode: 0o620,
-            },
-            None => Self {
-                uid,
-                gid: primary_gid,
-                mode: 0o600,
-            },
-        }
-    }
-}
+/// The slave's permission bits: its owner only.
+const SLAVE_MODE: u32 = 0o600;
 
 /// A new terminal: the helper's master and the target's slave.
 #[derive(Debug)]
@@ -74,62 +56,41 @@ fn context(step: &'static str) -> impl Fn(rustix::io::Errno) -> io::Error {
     move |err| io::Error::new(io::Error::from(err).kind(), format!("{step}: {err}"))
 }
 
-/// Open a terminal of `size` owned by `owner`, on a thread that ends right
-/// after (credentials are per thread).
+/// Open a terminal of `size` whose slave is root's, `0600`.
 ///
 /// # Errors
-/// Any step failed, or the slave did not come out with exactly `owner`'s
-/// UID, GID and mode (for example devpts mounted with `uid=`, or a mode the
-/// owner could not set): the spawn then fails closed at step `pty`.
-pub(super) async fn allocate(owner: Owner, size: PtySize) -> io::Result<Terminal> {
-    let (tx, rx) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("andromeda-pty".into())
-        .spawn(move || {
-            let _ = tx.send(allocate_here(owner, size));
-        })?;
-    rx.await.unwrap_or_else(|_| {
-        Err(io::Error::other(
-            "the terminal thread ended without an answer",
-        ))
-    })
+/// Any step failed, or the slave did not come out as a character device of
+/// root with mode `0600` (for example devpts mounted with `uid=`): the
+/// spawn then fails closed at step `pty`.
+pub(super) fn allocate(size: PtySize) -> io::Result<Terminal> {
+    allocate_owned_by(SLAVE_OWNER, size)
 }
 
-/// The body of [`allocate`]. It changes this thread's effective IDs and
-/// must run on a thread that ends right after.
-fn allocate_here(owner: Owner, size: PtySize) -> io::Result<Terminal> {
-    // GID first: after the UID change the thread has no effective
-    // capability left (its permitted set stays, real and saved UID are 0).
-    rustix::thread::set_thread_res_gid(None, Gid::from_raw(owner.gid), None)
-        .map_err(context("setresgid"))?;
-    rustix::thread::set_thread_res_uid(None, Uid::from_raw(owner.uid), None)
-        .map_err(context("setresuid"))?;
+/// [`allocate`] for a caller whose file-system UID is `owner`: the unit
+/// tests run it unprivileged for themselves.
+fn allocate_owned_by(owner: u32, size: PtySize) -> io::Result<Terminal> {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let master = rustix::pty::openpt(flags).map_err(context("open /dev/ptmx"))?;
     rustix::pty::unlockpt(&master).map_err(context("unlockpt"))?;
     let slave = rustix::pty::ioctl_tiocgptpeer(&master, flags).map_err(context("TIOCGPTPEER"))?;
-    // As the owner: the group may be changed to one the thread is in (its
-    // effective GID), and the mode set, without CAP_CHOWN or CAP_FOWNER.
-    rustix::fs::fchown(&slave, None, Some(Gid::from_raw(owner.gid))).map_err(context("fchown"))?;
-    rustix::fs::fchmod(&slave, Mode::from_raw_mode(owner.mode)).map_err(context("fchmod"))?;
+    // devpts's `mode=` would leave 0620 (group tty may write): only the
+    // owner, who is the caller, keeps any access.
+    rustix::fs::fchmod(&slave, Mode::from_raw_mode(SLAVE_MODE)).map_err(context("fchmod"))?;
     check_slave(&slave, owner)?;
     resize(&master, size)?;
     Ok(Terminal { master, slave })
 }
 
-/// The slave is a character device with exactly `owner`'s IDs and mode.
-fn check_slave(slave: &OwnedFd, owner: Owner) -> io::Result<()> {
+/// The slave is a character device of `owner` with mode `0600`. Its group
+/// is whatever devpts gave it: with `0600` the group has no access.
+fn check_slave(slave: &OwnedFd, owner: u32) -> io::Result<()> {
     let stat = rustix::fs::fstat(slave).map_err(context("fstat"))?;
     let kind = FileType::from_raw_mode(stat.st_mode);
     let mode = stat.st_mode & 0o7777;
-    if kind != FileType::CharacterDevice
-        || stat.st_uid != owner.uid
-        || stat.st_gid != owner.gid
-        || mode != owner.mode
-    {
+    if kind != FileType::CharacterDevice || stat.st_uid != owner || mode != SLAVE_MODE {
         return Err(io::Error::other(format!(
-            "the terminal is {kind:?} {}:{} {mode:o}, not {}:{} {:o}",
-            stat.st_uid, stat.st_gid, owner.uid, owner.gid, owner.mode
+            "the terminal is {kind:?} of UID {} with mode {mode:o}, not a character device of UID {owner} with mode {SLAVE_MODE:o}",
+            stat.st_uid
         )));
     }
     Ok(())
@@ -150,30 +111,51 @@ pub(super) fn resize(master: &impl std::os::fd::AsFd, size: PtySize) -> io::Resu
     .map_err(context("TIOCSWINSZ"))
 }
 
-/// Keyboard input frames queued for a target that is slow to read them.
-/// A terminal's input cannot be closed on its own, so more than this is
-/// dropped rather than blocking the supervision loop.
-const INPUT_QUEUE: usize = 4;
+/// One keyboard input frame and its slot in the client's window of
+/// [`PTY_INPUT_WINDOW`] unanswered frames: the slot is released once the
+/// frame is written in full, before its `pty_written` goes out.
+pub(super) type Input = (Vec<u8>, OwnedSemaphorePermit);
 
 /// The helper's end of a running terminal. Output is read here; input is
 /// written by its own task, so a target that does not read cannot stall
-/// the loop that delivers signals. Dropping every descriptor of the master
-/// ([`Master::hang_up`]) hangs the terminal up: the kernel sends `SIGHUP`
-/// to the session leader.
+/// the loop that delivers signals. Input is never dropped: each frame
+/// holds a window slot (the connection refuses a frame past the window),
+/// the queue has room for the whole window, and each frame written in full
+/// is answered with its length ([`Written`] → `pty_written`), so the
+/// client sends the next one only when there is room. Dropping every
+/// descriptor of the master ([`Master::hang_up`]) hangs the terminal up:
+/// the kernel sends `SIGHUP` to the session leader.
 pub(super) struct Master {
     reader: pipe::Receiver,
     /// Output can still be read (no `EIO` yet: some slave is open).
     readable: bool,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<Input>,
     writer: JoinHandle<()>,
 }
 
+/// The answers to a terminal's keyboard input: the length of each frame
+/// written in full, in order. Apart from the [`Master`] so that both can be
+/// awaited in one `select!`; it ends with the master's writer.
+pub(super) struct Written(mpsc::Receiver<u32>);
+
+impl Written {
+    /// The length of the next input frame written in full; pending while
+    /// there is none, and forever once the writer is gone.
+    pub(super) async fn next(&mut self) -> u32 {
+        match self.0.recv().await {
+            Some(len) => len,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 impl Master {
-    /// Take over `master` (made non-blocking).
+    /// Take over `master` (made non-blocking); the answers to its input
+    /// come out of the [`Written`].
     ///
     /// # Errors
     /// `fcntl`, `dup` or the runtime registration failed.
-    pub(super) fn new(master: OwnedFd) -> io::Result<Self> {
+    pub(super) fn new(master: OwnedFd) -> io::Result<(Self, Written)> {
         let flags = rustix::fs::fcntl_getfl(&master).map_err(context("F_GETFL"))?;
         rustix::fs::fcntl_setfl(&master, flags | rustix::fs::OFlags::NONBLOCK)
             .map_err(context("F_SETFL"))?;
@@ -182,20 +164,31 @@ impl Master {
         let write_end = master.try_clone()?;
         let reader = pipe::Receiver::from_owned_fd_unchecked(master)?;
         let mut sender = pipe::Sender::from_owned_fd_unchecked(write_end)?;
-        let (input, mut queued) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
+        let (input, mut queued) = mpsc::channel::<Input>(PTY_INPUT_WINDOW);
+        let (done, written) = mpsc::channel::<u32>(PTY_INPUT_WINDOW);
         let writer = tokio::spawn(async move {
-            while let Some(bytes) = queued.recv().await {
+            while let Some((bytes, slot)) = queued.recv().await {
+                // Waits while the terminal's input buffer is full: the
+                // target is not reading.
                 if sender.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                // The slot first: the helper never counts more frames
+                // than the client, which frees its slot on the answer.
+                drop(slot);
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                if done.send(len).await.is_err() {
                     break;
                 }
             }
         });
-        Ok(Self {
+        let master = Self {
             reader,
             readable: true,
             input,
             writer,
-        })
+        };
+        Ok((master, Written(written)))
     }
 
     /// Read output. `Ok(0)` once every slave is closed: Linux answers a
@@ -227,10 +220,13 @@ impl Master {
         self.readable
     }
 
-    /// Queue keyboard input; `false` when it was dropped (queue full or the
-    /// writer gone).
-    pub(super) fn input(&self, bytes: Vec<u8>) -> bool {
-        self.input.try_send(bytes).is_ok()
+    /// Queue keyboard input. The queue holds the whole window, so with the
+    /// frame's slot it always has room; `false` only once the writer is
+    /// gone (a write failed: no slave is open any more, the spawn is
+    /// ending). Such a frame is never answered, so the client knows it
+    /// was not written.
+    pub(super) fn input(&self, input: Input) -> bool {
+        self.input.try_send(input).is_ok()
     }
 
     /// Set a new size.
@@ -260,54 +256,44 @@ pub(super) async fn read_some(master: &mut Option<Master>, buf: &mut [u8]) -> io
     }
 }
 
+/// [`Written::next`] if there is a terminal; pending forever otherwise.
+pub(super) async fn written(written: &mut Option<Written>) -> u32 {
+    match written {
+        Some(written) => written.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
 
-    #[test]
-    fn the_terminal_group_decides_the_mode() {
-        assert_eq!(
-            Owner::of(1000, 1000, Some(5)),
-            Owner {
-                uid: 1000,
-                gid: 5,
-                mode: 0o620
-            }
-        );
-        assert_eq!(
-            Owner::of(1000, 1000, None),
-            Owner {
-                uid: 1000,
-                gid: 1000,
-                mode: 0o600
-            }
-        );
+    /// No devpts here (some build sandboxes): nothing to test.
+    fn no_devpts(err: &io::Error) -> bool {
+        if std::path::Path::new("/dev/ptmx").exists() {
+            return false;
+        }
+        eprintln!("skipped: {err}");
+        true
     }
 
     /// Without root this can only open a terminal for oneself: the slave
-    /// then carries the caller's IDs, the requested mode and size, and the
-    /// master sees `EIO` (read as end-of-file) once the slave is closed.
+    /// then carries the caller's UID, mode `0600` whatever the devpts
+    /// mount's `mode=`, and the requested size; the master sees `EIO`
+    /// (read as end-of-file) once the slave is closed.
     #[tokio::test]
     async fn a_terminal_for_oneself_round_trips() {
         let uid = rustix::process::geteuid().as_raw();
-        let gid = rustix::process::getegid().as_raw();
-        let owner = Owner {
-            uid,
-            gid,
-            mode: 0o600,
-        };
         let size = PtySize::new(33, 101).unwrap();
-        let terminal = match allocate(owner, size).await {
+        let terminal = match allocate_owned_by(uid, size) {
             Ok(terminal) => terminal,
-            // No devpts here (some build sandboxes): nothing to test.
-            Err(err) if !std::path::Path::new("/dev/ptmx").exists() => {
-                eprintln!("skipped: {err}");
-                return;
-            }
+            Err(err) if no_devpts(&err) => return,
             Err(err) => panic!("{err}"),
         };
         let stat = rustix::fs::fstat(&terminal.slave).unwrap();
-        assert_eq!((stat.st_uid, stat.st_gid), (uid, gid));
+        assert_eq!(stat.st_uid, uid);
         assert_eq!(stat.st_mode & 0o7777, 0o600);
         let size_seen = rustix::termios::tcgetwinsize(&terminal.slave).unwrap();
         assert_eq!((size_seen.ws_row, size_seen.ws_col), (33, 101));
@@ -318,7 +304,7 @@ mod tests {
             rustix::termios::tcgetsid(&terminal.master),
             Err(rustix::io::Errno::NOTTY)
         );
-        let mut master = Master::new(terminal.master).unwrap();
+        let (mut master, mut written) = Master::new(terminal.master).unwrap();
         master.resize(PtySize::new(40, 120).unwrap());
         let size_seen = rustix::termios::tcgetwinsize(&terminal.slave).unwrap();
         assert_eq!((size_seen.ws_row, size_seen.ws_col), (40, 120));
@@ -327,7 +313,13 @@ mod tests {
         let n = master.read(&mut buf).await.unwrap();
         // The line discipline turns "\n" into "\r\n" on output.
         assert_eq!(&buf[..n], b"hi\r\n");
-        assert!(master.input(b"typed\n".to_vec()));
+        // Input takes a window slot, which comes back once it is written,
+        // and is answered with its length.
+        let window = Arc::new(Semaphore::new(PTY_INPUT_WINDOW));
+        let slot = Arc::clone(&window).try_acquire_owned().unwrap();
+        assert!(master.input((b"typed\n".to_vec(), slot)));
+        assert_eq!(written.next().await, 6);
+        assert_eq!(window.available_permits(), PTY_INPUT_WINDOW);
         let mut got = [0_u8; 64];
         let n = tokio::task::spawn_blocking(move || {
             let n = rustix::io::read(&terminal.slave, &mut got).unwrap();
@@ -350,5 +342,96 @@ mod tests {
         .expect("no end of output after the slave closed");
         assert_eq!(n, 0);
         assert!(!master.readable());
+    }
+
+    /// An answer means the frame is in the terminal in full: against a
+    /// slave nobody reads, the answers stop once its buffers are full, and
+    /// every byte of every answered frame is then there to read.
+    #[tokio::test]
+    async fn an_answer_means_the_frame_was_written() {
+        const FRAME: usize = 1024;
+        let uid = rustix::process::geteuid().as_raw();
+        let terminal = match allocate_owned_by(uid, PtySize::new(24, 80).unwrap()) {
+            Ok(terminal) => terminal,
+            Err(err) if no_devpts(&err) => return,
+            Err(err) => panic!("{err}"),
+        };
+        // Raw: a canonical terminal discards input past a full line
+        // instead of filling up.
+        let mut attrs = rustix::termios::tcgetattr(&terminal.slave).unwrap();
+        attrs.make_raw();
+        rustix::termios::tcsetattr(
+            &terminal.slave,
+            rustix::termios::OptionalActions::Now,
+            &attrs,
+        )
+        .unwrap();
+        // Keeps the master open once the writer is gone, so that what was
+        // written stays readable.
+        let keep = terminal.master.try_clone().unwrap();
+        let (master, mut written) = Master::new(terminal.master).unwrap();
+        let window = Arc::new(Semaphore::new(PTY_INPUT_WINDOW));
+        let mut answered = 0;
+        loop {
+            assert!(answered < 1024, "the terminal never filled up");
+            let slot = Arc::clone(&window).try_acquire_owned().unwrap();
+            assert!(master.input((vec![b'x'; FRAME], slot)));
+            let next = written.next();
+            match tokio::time::timeout(std::time::Duration::from_millis(300), next).await {
+                Ok(n) => {
+                    assert_eq!(n as usize, FRAME);
+                    answered += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(answered > 0);
+        // The writer stops here: nothing awaits from now on, so it never
+        // runs again on this single-threaded runtime.
+        master.hang_up();
+        let flags = rustix::fs::fcntl_getfl(&terminal.slave).unwrap();
+        rustix::fs::fcntl_setfl(&terminal.slave, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+        let mut total = 0;
+        let mut buf = [0_u8; 4096];
+        loop {
+            match rustix::io::read(&terminal.slave, &mut buf) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN) => break,
+                Ok(n) => total += n,
+                Err(err) => panic!("{err}"),
+            }
+        }
+        assert!(
+            total >= answered * FRAME,
+            "{answered} frames answered, {total} bytes in the terminal"
+        );
+        drop(keep);
+    }
+
+    /// The check refuses a slave that is not exactly the owner's and
+    /// `0600`: group-writable as devpts's `mode=620` leaves it, readable
+    /// by others, or another UID's.
+    #[test]
+    fn only_an_owner_only_slave_passes() {
+        let uid = rustix::process::geteuid().as_raw();
+        let size = PtySize::new(24, 80).unwrap();
+        let terminal = match allocate_owned_by(uid, size) {
+            Ok(terminal) => terminal,
+            Err(err) if no_devpts(&err) => return,
+            Err(err) => panic!("{err}"),
+        };
+        check_slave(&terminal.slave, uid).unwrap();
+        assert!(check_slave(&terminal.slave, uid.wrapping_add(1)).is_err());
+        for mode in [0o620, 0o640, 0o604, 0o700, 0o400] {
+            rustix::fs::fchmod(&terminal.slave, Mode::from_raw_mode(mode)).unwrap();
+            let err = check_slave(&terminal.slave, uid).unwrap_err();
+            assert!(err.to_string().contains("with mode"), "{mode:o}: {err}");
+        }
+        // The owner's 0600 regular file is not a terminal.
+        let path = std::env::temp_dir().join(format!("andromeda-pty-check-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        rustix::fs::fchmod(&file, Mode::from_raw_mode(0o600)).unwrap();
+        let file = OwnedFd::from(file);
+        assert!(check_slave(&file, uid).is_err());
     }
 }

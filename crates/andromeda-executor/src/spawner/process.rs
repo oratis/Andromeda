@@ -15,16 +15,16 @@ use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::pty::{self, Master, Terminal};
+use super::pty::{self, Master, Terminal, Written};
 use super::server::HelperState;
 use crate::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusFailure, StatusLine, spec_paths,
 };
 use crate::profile::{MemoryFallback, Profile};
 use crate::proto::{
-    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, PtySize, Signal,
-    SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned, Started,
-    StdioMode,
+    Attached, Exit, ExitUsage, Frame, HelperMessage, InetRule, OnDisconnect, PtySize, PtyWritten,
+    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnKind, SpawnRequest, SpawnState, Spawned,
+    Started, StdioMode,
 };
 use andromeda_core::NetworkNeed;
 
@@ -53,8 +53,9 @@ pub(super) enum ProcControl {
     Signal(Signal, SignalTarget),
     Stdin(Vec<u8>),
     CloseStdin,
-    /// Keyboard input for the terminal.
-    Pty(Vec<u8>),
+    /// Keyboard input for the terminal, with its slot in the client's
+    /// window (`pty::Input`).
+    Pty(pty::Input),
     /// A new terminal size.
     Resize(PtySize),
     /// The connection closed.
@@ -410,29 +411,21 @@ pub(super) async fn supervise(
         resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
         request,
     };
-    // A terminal (T06-18), owned by the target, before anything else of
-    // the launch exists: a failure leaves nothing to clean up but the
-    // cgroup.
+    // A terminal (T06-18), root's and 0600, before anything else of the
+    // launch exists: a failure leaves nothing to clean up but the cgroup.
     let terminal = match spec.request.stdio.terminal() {
-        Some(size) => {
-            let owner = pty::Owner::of(
-                spec.resolved.uid,
-                spec.resolved.gid,
-                state.accounts.terminal_group,
-            );
-            match pty::allocate(owner, size).await {
-                Ok(terminal) => Some(terminal),
-                Err(err) => {
-                    if let Some(dir) = &cgroup {
-                        super::cgroup::remove(dir).await;
-                    }
-                    state.finish(id, &dummy_exit(id), false);
-                    let failed = failed("pty", err.to_string());
-                    finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
-                    return;
+        Some(size) => match pty::allocate(size) {
+            Ok(terminal) => Some(terminal),
+            Err(err) => {
+                if let Some(dir) = &cgroup {
+                    super::cgroup::remove(dir).await;
                 }
+                state.finish(id, &dummy_exit(id), false);
+                let failed = failed("pty", err.to_string());
+                finish_sink(sink, HelperMessage::SpawnFailed(failed)).await;
+                return;
             }
-        }
+        },
         None => None,
     };
     let launched = start_launcher(&state, &spec, &spec_path, &status_path, terminal);
@@ -504,17 +497,19 @@ pub(super) async fn supervise(
         }
     }
 
-    let master = match master.map(Master::new).transpose() {
-        Ok(master) => master,
+    let (master, written) = match master.map(Master::new).transpose() {
+        Ok(Some((master, written))) => (Some(master), Some(written)),
+        Ok(None) => (None, None),
         Err(err) => {
             // Without its master the terminal cannot be relayed: end the
             // spawn as if its client had left.
             eprintln!("andromeda-sandbox spawner: terminal of {id}: {err}");
             deliver(&at, Signal::Kill, SignalTarget::Group);
-            None
+            (None, None)
         }
     };
-    run(state, &request, child, at, sink, control, killed, master).await;
+    let terminal = (master, written);
+    run(state, &request, child, at, sink, control, killed, terminal).await;
 }
 
 /// The `spawn_failed` for a launch that never reached `execve` (or ran a
@@ -789,7 +784,7 @@ async fn run(
     mut sink: Option<Sink>,
     mut control: mpsc::Receiver<ProcControl>,
     mut killed: watch::Receiver<bool>,
-    mut master: Option<Master>,
+    (mut master, mut written): (Option<Master>, Option<Written>),
 ) {
     let id = request.spawn_id;
     let pid = at.pid;
@@ -853,6 +848,13 @@ async fn run(
                     pending = Some(Frame::Pty(pty_buf[..n].to_vec()));
                 }
             }
+            // Each input frame written in full is answered, so the client
+            // may send the next (T06 §4.3.6 `pty_written`).
+            bytes = pty::written(&mut written), if pending.is_none() => {
+                if sink.is_some() {
+                    pending = HelperMessage::PtyWritten(PtyWritten { bytes }).to_frame().ok();
+                }
+            }
             message = control.recv(), if control_open => match message {
                 Some(ProcControl::Signal(signal, target)) => deliver(&at, signal, target),
                 Some(ProcControl::Stdin(bytes)) => {
@@ -863,11 +865,14 @@ async fn run(
                     }
                 }
                 Some(ProcControl::CloseStdin) => stdin = None,
-                // A terminal's input cannot be closed on its own: a full
-                // queue drops the frame instead (`Master::input`).
-                Some(ProcControl::Pty(bytes)) => {
+                // The connection admitted the frame into the client's
+                // window, for which the queue has room: it waits there
+                // until the target reads (`Master::input`). Without a
+                // terminal (hung up) or a writer (no slave open any more)
+                // it is never answered with `pty_written`.
+                Some(ProcControl::Pty(input)) => {
                     if let Some(master) = &master {
-                        master.input(bytes);
+                        master.input(input);
                     }
                 }
                 Some(ProcControl::Resize(size)) => {

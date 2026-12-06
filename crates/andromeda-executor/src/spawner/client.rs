@@ -431,6 +431,9 @@ impl SpawnerClient {
                         Ok(HelperMessage::Attached(m)) => ProcessEvent::Attached(m),
                         Ok(HelperMessage::AptPhase(m)) => ProcessEvent::AptPhase(m),
                         Ok(HelperMessage::AptDone(m)) => ProcessEvent::AptDone(m),
+                        Ok(HelperMessage::PtyWritten(m)) if mode == StreamMode::Pty => {
+                            ProcessEvent::PtyWritten(m.bytes)
+                        }
                         Ok(HelperMessage::Error(m)) => ProcessEvent::Rejected(m),
                         Ok(other) => ProcessEvent::Lost(format!("unexpected {other:?}")),
                         Err(err) => ProcessEvent::Lost(err.to_string()),
@@ -468,6 +471,9 @@ pub enum ProcessEvent {
     Stderr(Vec<u8>),
     /// Output of the spawn's terminal (`stdio` = `pty`).
     Pty(Vec<u8>),
+    /// The oldest unanswered [`ProcessControl::Pty`] frame, of this many
+    /// bytes, was written to the terminal in full (`pty_written`).
+    PtyWritten(u32),
     SpawnFailed(SpawnFailed),
     Exit(Exit),
     Attached(Attached),
@@ -500,7 +506,11 @@ pub enum ProcessControl {
     Signal(Signal, SignalTarget),
     Stdin(Vec<u8>),
     CloseStdin,
-    /// Keyboard input for the terminal.
+    /// Keyboard input for the terminal. At most
+    /// [`PTY_INPUT_WINDOW`](crate::proto::PTY_INPUT_WINDOW) of these may be
+    /// unanswered by [`ProcessEvent::PtyWritten`]: the helper hangs the
+    /// terminal up and closes the connection on one more, rather than drop
+    /// input or hold up the signals behind it.
     Pty(Vec<u8>),
     /// A new terminal size: the target gets `SIGWINCH`.
     Resize(PtySize),
