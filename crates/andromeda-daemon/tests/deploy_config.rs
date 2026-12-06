@@ -81,6 +81,15 @@ fn the_reference_file_spells_out_exactly_the_defaults() {
     assert_eq!(minimal.approvals.call_ttl_seconds, 600);
     assert_eq!(minimal.audit.on_broken_chain, OnBrokenChain::Refuse);
     assert_eq!(minimal.sessions.call_approval_ttl_seconds, 900);
+    assert_eq!(minimal.sessions.subagent_idle_close_seconds, 900);
+    // 0 is valid: it turns the idle close off.
+    assert_eq!(
+        parse("schema = 1\n[sessions]\nsubagent_idle_close_seconds = 0")
+            .unwrap()
+            .sessions
+            .subagent_idle_close_seconds,
+        0
+    );
     assert_eq!(
         full.executor
             .get("max_concurrent_exec_per_session")

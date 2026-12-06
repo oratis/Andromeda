@@ -1111,6 +1111,17 @@ impl UsageStore {
         self.settle_id(id, by, actual, now, true).await
     }
 
+    /// Whether a reservation for this session is still open: a model
+    /// request or an execution in flight.
+    #[must_use]
+    pub fn has_open_reservation(&self, session: SessionId) -> bool {
+        self.lock()
+            .totals
+            .open
+            .values()
+            .any(|o| o.reservation.session == Some(session))
+    }
+
     /// The allocations still held, by id.
     #[must_use]
     pub fn allocations(&self) -> Vec<(String, Allocation)> {

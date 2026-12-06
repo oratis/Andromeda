@@ -2,9 +2,11 @@
 //! `{"v":1,"seq","ts","prev","rec":{"type":…}}`; every record struct rejects
 //! unknown fields, and the log's owner check parses the whole line.
 
+use std::path::PathBuf;
+
 use andromeda_core::{
-    CallId, CapabilityId, Decision, Envelope, Evidence, OutcomeStatus, PermissionMode, Principal,
-    SessionId, SessionOrigin, TaintSource, Usage,
+    Action, CallId, CapabilityId, Decision, Envelope, Evidence, OutcomeStatus, PermissionMode,
+    Principal, SessionId, SessionOrigin, TaintSource, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,18 @@ pub struct OpenedRec {
     pub audit_seq: u64,
 }
 
+/// What the executor runs for an allowed call with an `Execute` action
+/// (T06 §4.12.3): the allowed action itself, not the harness's later copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizedExec {
+    pub action: Action,
+    /// T02 `egress_hosts` at decision time (an `allowlist` execution only).
+    pub egress_hosts: Vec<String>,
+    /// Paths of the `Approval` and `Operator` file grants the call used.
+    pub granted_personal: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallRec {
@@ -52,6 +66,18 @@ pub struct CallRec {
     pub newly_confirmed: Vec<CapabilityId>,
     /// The full T01 decision, with its `audit_seq`.
     pub decision: Decision,
+    /// Set for an allowed call with an `Execute` action.
+    pub execute: Option<AuthorizedExec>,
+}
+
+/// The executor started an allowed call's `Execute` (`consume_execute`):
+/// at most once per call. It has no audit record of its own; the executor
+/// writes `exec.started`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutedRec {
+    pub call: CallId,
+    pub exec: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +141,9 @@ pub enum CloseReason {
     Expired,
     ParentClosed,
     ResignFailed,
+    /// A subagent session without a record for
+    /// `[sessions] subagent_idle_close_seconds` (T03 §4.5).
+    Idle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,14 +165,17 @@ pub enum SessionRec {
     Tainted(TaintedRec),
     Resigned(Box<ResignedRec>),
     Closed(ClosedRec),
+    Executed(ExecutedRec),
 }
 
 impl SessionRec {
     /// The audit record written with this one (T03 §4.9.1 drops session
-    /// records whose audit record never reached the disk).
+    /// records whose audit record never reached the disk); 0 for `executed`,
+    /// which has none.
     #[must_use]
     pub fn audit_seq(&self) -> u64 {
         match self {
+            Self::Executed(_) => 0,
             Self::Opened(r) => r.audit_seq,
             Self::Call(r) => r.decision.audit_seq,
             Self::Outcome(r) => r.audit_seq,
@@ -151,6 +183,21 @@ impl SessionRec {
             Self::Resigned(r) => r.audit_seq,
             Self::Closed(r) => r.audit_seq,
         }
+    }
+
+    /// The same record carrying `seq` as its audit record's sequence.
+    #[must_use]
+    pub fn with_audit_seq(mut self, seq: u64) -> Self {
+        match &mut self {
+            Self::Opened(r) => r.audit_seq = seq,
+            Self::Call(r) => r.decision.audit_seq = seq,
+            Self::Outcome(r) => r.audit_seq = seq,
+            Self::Tainted(r) => r.audit_seq = seq,
+            Self::Resigned(r) => r.audit_seq = seq,
+            Self::Closed(r) => r.audit_seq = seq,
+            Self::Executed(_) => {}
+        }
+        self
     }
 }
 

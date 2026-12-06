@@ -1,18 +1,30 @@
-//! Session storage (T03 §4.3): the six record types, the state folded from
+//! Session storage (T03 §4.3): the record types, the state folded from
 //! them, checkpoints, the `open/` and `closed/` directories, startup
-//! recovery and the in-memory cache. The session service (T03-7) builds on
-//! these.
+//! recovery and the in-memory cache; and the session service (T03-7) over
+//! them.
 
+pub mod ports;
 pub mod record;
+mod service;
 pub mod state;
 pub mod store;
 
+pub use ports::{
+    ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,
+    IssueRequest, Issued, KernelContext, ParentUsage, Ports,
+};
 pub use record::{
-    CallRec, ChargeRec, CloseReason, ClosedRec, OpenedRec, OutcomeRec, RecordDurability,
-    ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
+    AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
+    RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
+};
+pub use service::{
+    AuthorizedCall, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS, ExecLookup,
+    FullView, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
+    SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
+    request_digest,
 };
 pub use state::{CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState};
 pub use store::{
     IndexEntry, LoadedSession, RecoveryReport, SessionCache, SessionDirs, SessionStoreError,
-    children_of, log_id, op,
+    children_of, log_id, op, op_after_audit,
 };
