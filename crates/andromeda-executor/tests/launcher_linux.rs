@@ -1520,6 +1520,7 @@ fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
         probe_dir: landlock.then(|| base.join("probe")),
         seccomp: Some(andromeda_executor::launcher::selfcheck::filter_count().unwrap_or(0)),
         egress: false,
+        dns: false,
     };
     SelfcheckTree {
         base,
@@ -1630,6 +1631,7 @@ fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
         probe_dir: None,
         seccomp: None,
         egress: false,
+        dns: false,
     };
     let output = Command::new(&tree.bin)
         .arg("selfcheck")
@@ -1655,7 +1657,8 @@ fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
 
 /// The #146 review, minor 1: the egress check judges `connect()` only. A
 /// `socket()` refused by a `deny_all` tier (what a refresh after a failed
-/// check used to run under) is not the packet filter's reset and fails.
+/// check used to run under) is not the packet filter's reset and fails;
+/// neither is it the filter's DNS refusal (#157).
 #[test]
 fn a_refused_socket_does_not_confirm_the_egress_filter() {
     if !as_root() {
@@ -1664,6 +1667,7 @@ fn a_refused_socket_does_not_confirm_the_egress_filter() {
     let tree = selfcheck_tree("egress", false, false);
     let args = SelfcheckArgs {
         egress: true,
+        dns: true,
         seccomp: None,
         probe_dir: None,
         ..tree.args.clone()
@@ -1677,7 +1681,9 @@ fn a_refused_socket_does_not_confirm_the_egress_filter() {
     spec.resolved.egress_tier = InetRule::DenyAll;
     let launch = run_launcher(&spec);
     let report = selfcheck_report(&launch.output.stdout);
-    let egress = report.checks.iter().find(|c| c.name == "egress").unwrap();
-    assert!(!egress.ok, "{egress:?}");
+    for name in ["egress", "dns"] {
+        let check = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert!(!check.ok, "{check:?}");
+    }
     assert_eq!(launch.output.status.code(), Some(1));
 }
