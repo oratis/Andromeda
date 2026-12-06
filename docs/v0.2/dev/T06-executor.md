@@ -1164,6 +1164,12 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 - harness 只能对 harness 主体发起的执行发信号，对其他执行或不存在的执行一律 404 `not_found`（不泄露存在性）；operator 可对任何执行发信号。
 - 已退出且记录仍在（保留 10 分钟）：`200 {"exec":…,"delivered":false,"state":"exited"}`；更早的：404。
 
+现状（Track C 接线，[`andromedad` 的 `exec.rs`](../../../crates/andromeda-daemon/src/exec.rs)）：两条路由已挂上端点表的两行。`ExecService` 需要启动序列第 7 步的助手连接，`Booted` 里还没有，
+所以 `Booted.exec` 在此之前为 `None`，两个端点都答 503 `sandbox_unavailable`。处理函数经 `ExecPort`（`ExecService` 实现它）调用服务：
+harness 必须带 `session` 与 `call`（`ExecOrigin::Authorized`，由服务经 `SessionCalls` 核对），operator 两者都不能带（`ExecOrigin::Operator`），否则 400，请求不交给服务；
+接受后按服务给出的顺序逐行输出 `ExecEvent`（`application/x-ndjson`，`X-Andromeda-Exec-Id`），客户端断开即丢弃接收端，服务据此以 `client_disconnected` 结束；
+服务的拒绝原样保留状态码、错误码与 `details`。`/signal` 的请求体为 `{"signal","target"?}`（缺省 `group`），不是执行 ID 的路径段与未知的执行一样答 404。
+
 #### 4.12.10 PTY（T06-18）
 
 `/v2/exec` 对 `tty: true` 仍返回 400，直到 `ExecService` 接入终端（只给 operator，harness 保持 `false`）。“只给 operator”由 `andromedad` 强制：助手按它的信任模型（请求只来自 `andromedad`，§4.3.5 末段）对任何账户、任何档位都接受终端请求，不检查是谁要的终端；它保证的是下面的属主与转发，与请求方是谁无关。助手与启动器一侧（不改变任何能力集）：

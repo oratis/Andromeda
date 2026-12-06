@@ -70,6 +70,7 @@ dependencies = [
  "chrono",
  "clap",
  "fs4",
+ "http-body",
  "http-body-util",
  "rustix",
  "serde",
