@@ -108,6 +108,12 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
     // P2: own session and process group; no controlling terminal.
     rustix::process::setsid().map_err(|e| Failure::errno("setsid", "setsid", e))?;
 
+    // P2a (T06-18): a spawn with a terminal makes the slave the helper put
+    // on 0, 1 and 2 its controlling terminal.
+    if request.stdio.terminal().is_some() {
+        take_terminal()?;
+    }
+
     // P3: join the cgroup before any child can be forked. A spawn the
     // helper placed in a cgroup is limited, measured and killed through it
     // and has no RLIMIT_NPROC, so a failed join is fatal whether or not the
@@ -218,6 +224,29 @@ fn launch(spec_path: &Path, id: &SpawnId, status: &mut File) -> Result<Never, Fa
 
 /// The umask the target starts with.
 pub const TARGET_UMASK: u32 = 0o007;
+
+/// P2a: `ioctl(0, TIOCSCTTY, 0)`, then check that fd 0 is now the
+/// controlling terminal of this session. Argument 0 never steals a
+/// terminal that is another session's (stealing needs `CAP_SYS_ADMIN`
+/// besides). Anything else than our own new session behind fd 0 fails
+/// closed with 125: no target runs on a terminal that is not its own.
+pub(super) fn take_terminal() -> Result<(), Failure> {
+    let stdin = io::stdin();
+    rustix::process::ioctl_tiocsctty(&stdin)
+        .map_err(|e| Failure::errno("controlling_tty", "TIOCSCTTY", e))?;
+    let session = rustix::termios::tcgetsid(&stdin)
+        .map_err(|e| Failure::errno("controlling_tty", "tcgetsid", e))?;
+    if session != rustix::process::getpid() {
+        return Err(Failure::new(
+            "controlling_tty",
+            format!(
+                "the terminal on fd 0 belongs to session {}, not this one",
+                session.as_raw_nonzero()
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// The kernel's view of this process's cgroup, as a path under the
 /// cgroup2 mount.

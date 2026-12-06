@@ -1391,6 +1391,18 @@ async fn on_process_event(
         }
         ProcessEvent::Stdout(bytes) => flow.output(Stream::Stdout, &bytes, id),
         ProcessEvent::Stderr(bytes) => flow.output(Stream::Stderr, &bytes, id),
+        // No execution asks for a terminal yet, so its connection is a
+        // pipe one: the codec refuses terminal frames, and the client
+        // answers `pty_written` there as a lost connection.
+        ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_) => {
+            return Some(Outcome::failed(
+                ExitReason::HelperLost,
+                None,
+                "helper_lost",
+                None,
+                "terminal output on a connection without a terminal".into(),
+            ));
+        }
         ProcessEvent::Exit(exit) => {
             return Some(Outcome {
                 reason: exit_reason(inner, id, flow.timed_out, &exit),

@@ -1,0 +1,1190 @@
+{
+  "bad_request 400": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "bad_request"
+        },
+        "error": {
+          "message": "[andromeda:bad_request] a message",
+          "type": "invalid_request_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "bad_request",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "bad_request"
+        },
+        "error": {
+          "code": 400,
+          "message": "[andromeda:bad_request] a message",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "bad_request",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "bad_request",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "bad_request",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "bad_request"
+        },
+        "error": {
+          "code": "bad_request",
+          "message": "[andromeda:bad_request] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "bad_request",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "budget_exhausted 429": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "budget_exhausted"
+        },
+        "error": {
+          "message": "[andromeda:budget_exhausted] a message",
+          "type": "rate_limit_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "budget_exhausted",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "budget_exhausted"
+        },
+        "error": {
+          "code": 429,
+          "message": "[andromeda:budget_exhausted] a message",
+          "status": "RESOURCE_EXHAUSTED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "budget_exhausted",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "budget_exhausted",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "budget_exhausted",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "budget_exhausted"
+        },
+        "error": {
+          "code": "budget_exhausted",
+          "message": "[andromeda:budget_exhausted] a message",
+          "param": null,
+          "type": "insufficient_quota"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "budget_exhausted",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "forbidden 403": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "forbidden"
+        },
+        "error": {
+          "message": "[andromeda:forbidden] a message",
+          "type": "permission_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "forbidden",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "forbidden"
+        },
+        "error": {
+          "code": 403,
+          "message": "[andromeda:forbidden] a message",
+          "status": "PERMISSION_DENIED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "forbidden",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "forbidden",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "forbidden",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "forbidden"
+        },
+        "error": {
+          "code": "forbidden",
+          "message": "[andromeda:forbidden] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "forbidden",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "gateway_busy 503": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "gateway_busy"
+        },
+        "error": {
+          "message": "[andromeda:gateway_busy] a message",
+          "type": "overloaded_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "gateway_busy"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "gateway_busy"
+        },
+        "error": {
+          "code": 503,
+          "message": "[andromeda:gateway_busy] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "gateway_busy"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "gateway_busy",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "gateway_busy"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "gateway_busy"
+        },
+        "error": {
+          "code": "gateway_busy",
+          "message": "[andromeda:gateway_busy] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "gateway_busy"
+      }
+    }
+  },
+  "internal_error 500": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "internal_error"
+        },
+        "error": {
+          "message": "[andromeda:internal_error] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "internal_error",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "internal_error"
+        },
+        "error": {
+          "code": 500,
+          "message": "[andromeda:internal_error] a message",
+          "status": "INTERNAL"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "internal_error",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "internal_error",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "internal_error",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "internal_error"
+        },
+        "error": {
+          "code": "internal_error",
+          "message": "[andromeda:internal_error] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "internal_error",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "not_found 404": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "not_found"
+        },
+        "error": {
+          "message": "[andromeda:not_found] a message",
+          "type": "not_found_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "not_found",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "not_found"
+        },
+        "error": {
+          "code": 404,
+          "message": "[andromeda:not_found] a message",
+          "status": "NOT_FOUND"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "not_found",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "not_found",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "not_found",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "not_found"
+        },
+        "error": {
+          "code": "not_found",
+          "message": "[andromeda:not_found] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "not_found",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "principal_unknown 401": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "principal_unknown"
+        },
+        "error": {
+          "message": "[andromeda:principal_unknown] a message",
+          "type": "authentication_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "principal_unknown",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "principal_unknown"
+        },
+        "error": {
+          "code": 401,
+          "message": "[andromeda:principal_unknown] a message",
+          "status": "UNAUTHENTICATED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "principal_unknown",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "principal_unknown",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "principal_unknown",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "principal_unknown"
+        },
+        "error": {
+          "code": "principal_unknown",
+          "message": "[andromeda:principal_unknown] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "principal_unknown",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "provider_unknown 422": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "provider_unknown"
+        },
+        "error": {
+          "message": "[andromeda:provider_unknown] a message",
+          "type": "not_found_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "provider_unknown",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "provider_unknown"
+        },
+        "error": {
+          "code": 422,
+          "message": "[andromeda:provider_unknown] a message",
+          "status": "NOT_FOUND"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "provider_unknown",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "provider_unknown",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "provider_unknown",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "provider_unknown"
+        },
+        "error": {
+          "code": "provider_unknown",
+          "message": "[andromeda:provider_unknown] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "provider_unknown",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "secret_missing 422": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "secret_missing"
+        },
+        "error": {
+          "message": "[andromeda:secret_missing] a message",
+          "type": "invalid_request_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "secret_missing",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "secret_missing"
+        },
+        "error": {
+          "code": 422,
+          "message": "[andromeda:secret_missing] a message",
+          "status": "FAILED_PRECONDITION"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "secret_missing",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "secret_missing",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "secret_missing",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "secret_missing"
+        },
+        "error": {
+          "code": "secret_missing",
+          "message": "[andromeda:secret_missing] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "secret_missing",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "stopped 503": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "stopped"
+        },
+        "error": {
+          "message": "[andromeda:stopped] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "stopped",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "stopped"
+        },
+        "error": {
+          "code": 503,
+          "message": "[andromeda:stopped] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "stopped",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "stopped",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "stopped",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "stopped"
+        },
+        "error": {
+          "code": "stopped",
+          "message": "[andromeda:stopped] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "stopped",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "storage_unavailable 503": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "storage_unavailable"
+        },
+        "error": {
+          "message": "[andromeda:storage_unavailable] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "storage_unavailable"
+        },
+        "error": {
+          "code": 503,
+          "message": "[andromeda:storage_unavailable] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "storage_unavailable",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "storage_unavailable"
+        },
+        "error": {
+          "code": "storage_unavailable",
+          "message": "[andromeda:storage_unavailable] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "storage_unavailable",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "upstream_auth_failed 401": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_auth_failed"
+        },
+        "error": {
+          "message": "[andromeda:upstream_auth_failed] a message",
+          "type": "authentication_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_auth_failed"
+        },
+        "error": {
+          "code": 401,
+          "message": "[andromeda:upstream_auth_failed] a message",
+          "status": "UNAUTHENTICATED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_auth_failed",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_auth_failed"
+        },
+        "error": {
+          "code": "upstream_auth_failed",
+          "message": "[andromeda:upstream_auth_failed] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "upstream_auth_failed 403": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_auth_failed"
+        },
+        "error": {
+          "message": "[andromeda:upstream_auth_failed] a message",
+          "type": "permission_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_auth_failed"
+        },
+        "error": {
+          "code": 403,
+          "message": "[andromeda:upstream_auth_failed] a message",
+          "status": "PERMISSION_DENIED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_auth_failed",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_auth_failed"
+        },
+        "error": {
+          "code": "upstream_auth_failed",
+          "message": "[andromeda:upstream_auth_failed] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_auth_failed",
+        "x-should-retry": "false"
+      }
+    }
+  },
+  "upstream_error 404": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "message": "[andromeda:upstream_error] a message",
+          "type": "invalid_request_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": 404,
+          "message": "[andromeda:upstream_error] a message",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_error",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": "upstream_error",
+          "message": "[andromeda:upstream_error] a message",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    }
+  },
+  "upstream_error 429": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "message": "[andromeda:upstream_error] a message",
+          "type": "rate_limit_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": 429,
+          "message": "[andromeda:upstream_error] a message",
+          "status": "RESOURCE_EXHAUSTED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_error",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": "upstream_error",
+          "message": "[andromeda:upstream_error] a message",
+          "param": null,
+          "type": "rate_limit_exceeded"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    }
+  },
+  "upstream_error 500": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "message": "[andromeda:upstream_error] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": 500,
+          "message": "[andromeda:upstream_error] a message",
+          "status": "INTERNAL"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_error",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": "upstream_error",
+          "message": "[andromeda:upstream_error] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    }
+  },
+  "upstream_error 503": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "message": "[andromeda:upstream_error] a message",
+          "type": "overloaded_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": 503,
+          "message": "[andromeda:upstream_error] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_error",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": "upstream_error",
+          "message": "[andromeda:upstream_error] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    }
+  },
+  "upstream_error 529": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "message": "[andromeda:upstream_error] a message",
+          "type": "overloaded_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": 529,
+          "message": "[andromeda:upstream_error] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_error",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_error"
+        },
+        "error": {
+          "code": "upstream_error",
+          "message": "[andromeda:upstream_error] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_error"
+      }
+    }
+  },
+  "upstream_timeout 504": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_timeout"
+        },
+        "error": {
+          "message": "[andromeda:upstream_timeout] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_timeout"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_timeout"
+        },
+        "error": {
+          "code": 504,
+          "message": "[andromeda:upstream_timeout] a message",
+          "status": "DEADLINE_EXCEEDED"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_timeout"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_timeout",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_timeout"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_timeout"
+        },
+        "error": {
+          "code": "upstream_timeout",
+          "message": "[andromeda:upstream_timeout] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_timeout"
+      }
+    }
+  },
+  "upstream_unavailable 502": {
+    "anthropic": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_unavailable"
+        },
+        "error": {
+          "message": "[andromeda:upstream_unavailable] a message",
+          "type": "api_error"
+        },
+        "type": "error"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_unavailable"
+      }
+    },
+    "gemini": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_unavailable"
+        },
+        "error": {
+          "code": 502,
+          "message": "[andromeda:upstream_unavailable] a message",
+          "status": "UNAVAILABLE"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_unavailable"
+      }
+    },
+    "none": {
+      "body": {
+        "error": "upstream_unavailable",
+        "message": "a message"
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_unavailable"
+      }
+    },
+    "openai": {
+      "body": {
+        "andromeda": {
+          "error": "upstream_unavailable"
+        },
+        "error": {
+          "code": "upstream_unavailable",
+          "message": "[andromeda:upstream_unavailable] a message",
+          "param": null,
+          "type": "server_error"
+        }
+      },
+      "headers": {
+        "x-andromeda-error": "upstream_unavailable"
+      }
+    }
+  }
+}

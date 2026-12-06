@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod accounts;
+pub mod approvals;
 pub mod auth;
 pub mod boot;
 pub mod calls;
@@ -15,7 +16,9 @@ pub mod endpoints;
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;
+pub mod secrets;
 pub mod startup;
+pub mod supervisor;
 mod wire;
 
 use std::net::SocketAddr;
