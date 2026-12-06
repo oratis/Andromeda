@@ -580,6 +580,27 @@ fn harness_d_must_be_a_private_directory() {
     switch_to(&store, &store.lock().unwrap(), &layout, g(2)).unwrap();
 }
 
+/// #215 re-review: a start that keeps its view prunes `harness.d` too, so
+/// it checks it first: a `harness.d` that is a link to a directory
+/// elsewhere (holding the view the `harness` link names) is refused, and
+/// nothing there is removed.
+#[test]
+fn a_start_that_keeps_its_view_never_prunes_through_a_linked_harness_d() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let elsewhere = dir.0.join("elsewhere");
+    fs::rename(&layout.views, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &layout.views).unwrap();
+    fs::create_dir_all(elsewhere.join(".ssh")).unwrap();
+    fs::create_dir_all(elsewhere.join("000009")).unwrap();
+    assert!(matches!(
+        ensure_active(&store, &layout, now()),
+        Err(ViewError::Invalid(_))
+    ));
+    assert!(elsewhere.join(".ssh").is_dir());
+    assert!(elsewhere.join("000009").is_dir());
+}
+
 /// #215 review: `GET /v2/harness`'s wire format, pinned. Generation 2
 /// comes from a drift (no random change id in it).
 #[test]

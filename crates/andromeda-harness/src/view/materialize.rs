@@ -245,10 +245,15 @@ pub fn ensure_active(
 /// Remove every materialized directory but `keep` (and leftovers of
 /// interrupted runs). A moved-aside legacy tree is kept.
 fn prune(layout: &Layout, keep: &[Option<&str>]) -> Result<(), ViewError> {
-    let entries = match fs::read_dir(&layout.views) {
+    match fs::symlink_metadata(&layout.views) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other.map_err(io_at(&layout.views))?,
-    };
+        _ => {}
+    }
+    // Never list, let alone remove, through a link or in a directory others
+    // can write: every caller, the start that keeps its view too (#215
+    // re-review).
+    check_owned(&layout.views)?;
+    let entries = fs::read_dir(&layout.views).map_err(io_at(&layout.views))?;
     for entry in entries {
         let entry = entry.map_err(io_at(&layout.views))?;
         let name = entry.file_name().to_string_lossy().into_owned();
