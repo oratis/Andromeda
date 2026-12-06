@@ -129,6 +129,119 @@
 [Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
 [Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Gen::ListColumns] 	GEN	CREATED	SOURCE	VERIFIED	MARKS
+[Gen::Verified] passed
+[Gen::Verified] failed
+[Gen::Verified] not verified
+[Gen::Marks] pending review, pinned, good
+[Gen::Marks] 
+[Gen::Marks] pending review: ?, good
+[Gen::NoGenerations] andromedad lists no generations
+[Gen::Unreadable] cannot read andromedad's answer: it has no `files` list
+[Gen::ShowTitle] Generation 17: 新增 repo_digest 工具
+[Gen::ShowTitle] Generation 1
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source change 5d21aa07 (harness) · pending review
+[Gen::ShowFacts] parent none · created 2026-12-01 09:00 UTC · source factory · good since 2026-12-01 09:05 UTC
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source drift · pending review: ?
+[Gen::Classification] ring2 · tool · executable content · new egress: api.github.com
+[Gen::Classification] ring2 · none · no executable content · new egress: none
+[Gen::FactoryConflicts] factory files changed under this overlay: policy/base.toml
+[Gen::Check]   ✔ lisa.health (212 ms)
+[Gen::Check]   ✘ reload.policy
+[Gen::EntryColumns] DOMAIN	PATH	OP	MODE	SHA256
+[Gen::File] === andromeda/tools/repo_digest/tool.toml (put)
+[Gen::DiffCut] … (the diff is cut at 64 KiB)
+[Gen::Binary] binary, 20480 bytes, sha256 9f2c41d7a0e3…
+[Gen::Binary] binary, size unknown
+[Gen::BinaryDeleted] binary, deleted
+[Gen::NoDifference] generations 15 and 18 have the same content
+[Gen::NoCurrent] andromedad reports no current generation
+[Gen::NoPrevious] the current generation has no parent to go back to
+[Gen::NoGood] no generation is marked good
+[Gen::AlreadyCurrent] generation 17 is the current one; nothing to roll back
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, 2 files change:
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, 1 file changes:
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, no file's content changes.
+[Gen::PlanFile]   andromeda/policy/base.toml (delete)
+[Gen::RollbackPackages] packages.toml changes: the rollback installs or removes packages.
+[Gen::RollbackTarget] Generation 15 is pending review, and the new generation will be too. Its verification failed.
+[Gen::RollbackTarget] Generation 15 is not pending review. Its verification passed.
+[Gen::RollbackTarget] andromedad does not say whether generation 15 is pending review; the new generation takes its mark. It was not verified.
+[Gen::RollbackUnassessed] Whether this loosens the policy is not assessed here: read `andromeda gen diff 17 15` first.
+[Gen::CurrentMoved] the current generation moved from 17 to 18 after the plan was shown; nothing was sent: run the rollback again
+[Gen::Prompt] Continue? [y/N] 
+[Gen::RollbackNeedsYes] a rollback needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::Cancelled] cancelled; nothing changed
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification passed.
+[Gen::RolledBack] A new generation is active, with the content of generation 15.
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification failed: see `andromeda gen show`.
+[Gen::Pinned] Generation 9 is pinned.
+[Gen::Unpinned] Generation 9 is no longer pinned.
+[Gen::MarkGoodTarget] This marks the current generation 17 good and clears its "pending review" mark: read `andromeda gen show 17` first.
+[Gen::MarkGoodTarget] This marks the current generation 17 good.
+[Gen::MarkGoodTarget] This marks the current generation 17 good and clears its "pending review" mark if it has one: andromedad does not say.
+[Gen::MarkGoodNeedsYes] marking good a generation that may be pending review needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::MarkedGood] Generation 17 is marked good and is no longer pending review.
+[Gen::MarkedGood] Generation 12 is marked good and is no longer pending review. The good pointer stays at generation 17, which `rollback --last-good` goes to.
+[Gen::Source] change 5d21aa07 (harness)
+[Gen::Source] change 91c04e2b
+[Gen::Source] rollback → 12
+[Gen::Source] rollback
+[Gen::Source] factory
+[Gen::Source] drift adopted
+[Gen::Source] factory update
+[Gen::Source] imported
+[Gen::Source] unknown
+[Change::ListColumns] ID	STATE	BASE	PROPOSER	TITLE
+[Change::NoChanges] no changes match
+[Change::Head] Change 5d21aa07-0000-4000-8000-000000000000 · awaiting_approval · 新增 repo_digest 工具
+[Change::Head] Change 5d21aa07 · applied
+[Change::Facts] on generation 17 · proposed by harness in session ses_01J · from a tainted session
+[Change::Facts] on generation ? · proposed by ?
+[Change::Facts] on generation 17 · proposed by operator · tainted: ?
+[Change::Rationale] rationale: 用户要求能快速了解陌生仓库
+[Change::Classification] ring2 · neither loosens nor tightens · tool · executable content · new egress: api.github.com · new secret references: github_token · packages: apt:ripgrep
+[Change::Classification] ring1 · loosens · policy_rule · no executable content · new egress: none · new secret references: none · packages: none
+[Change::Classification] ring1 · tightens · ? · executable content: ? · new egress: ? · new secret references: ? · packages: ?
+[Change::Classification] ? · sideways · policy_rule · no executable content · new egress: none · new secret references: none · packages: none
+[Change::NoClassification] classification: not in andromedad's answer
+[Change::Finding]   warning secret_missing tools/x/tool.toml: the secret github_token is not stored yet
+[Change::Finding]   error invalid_change
+[Change::Decision] policy: ask (executable_content: the change has executable content)
+[Change::Decision] policy: allow
+[Change::Operation]   put andromeda/tools/repo_digest/repo-digest 0755 (executable)
+[Change::Operation]   delete lisa/skills/old/SKILL.md
+[Change::Digest] digest 0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e
+[Change::Outcome] result: generation 18
+[Change::Outcome] result: failed: verify_failed: lisa.health
+[Change::Outcome] result: not readable
+[Change::Effects] Effects: restarts lisa · new egress api.github.com · new secret references github_token · installs ripgrep · removes none
+[Change::Effects] Effects: restarts none · new egress none · new secret references none · installs none · removes none
+[Change::Effects] Effects: restarts ? · new egress ? · new secret references ? · installs ? · removes ?
+[Change::Confirmation] A person must approve it before it can be applied: executable_content: the change has executable content
+[Change::Confirmation] No approval needed; `andromeda change apply` applies it.
+[Change::Confirmation] andromedad does not say whether a person must approve it.
+[Change::ApplyTitle] This applies the change below; the digest sent back is the one shown.
+[Change::ApplyNeedsYes] applying a change needs a confirmation: pass --yes when there is no terminal to confirm on
+[Change::ProposePlan] This proposes 3 operations on generation 17:
+[Change::ProposePlan] This proposes 1 operation on generation 17:
+[Change::ProposeNeedsYes] proposing a change needs a confirmation: pass --yes when there is no terminal to confirm on
+[Change::BadEntry] cannot read andromedad's answer: a manifest entry has no path, op, digest or mode
+[Change::BadRationale] the rationale must be at most 2000 characters
+[Change::Withdrawn] Change 5d21aa07 is withdrawn.
+[Change::Applied] Change 5d21aa07 is applied as generation 18.
+[Change::Applied] Change 5d21aa07 was sent for applying.
+[Change::NoDigest] andromedad gave no digest for this change, so it cannot be applied safely
+[Change::NoCurrent] andromedad reports no current generation
+[Change::NoDomain] the directory has neither andromeda/ nor lisa/ (the scaffold's two domains)
+[Change::NothingChanged] the directory has the content of the current generation: nothing to propose
+[Change::TooManyOperations] 300 operations; a change has at most 256
+[Change::TooLarge] the request would be 8.6 MiB; a change request has at most 8 MiB
+[Change::FileTooLarge] /tmp/new/andromeda/tools/x/big is over 2 MiB, the limit for one file
+[Change::NotAFile] /tmp/new/lisa/skills/x/link is not a regular file (symlinks are not followed)
+[Change::BadPath] /tmp/new/andromeda/x: the path is not UTF-8 or is longer than 512 bytes
+[Change::BadTitle] the title must be 1-120 characters
+[Change::Unreadable] cannot read /tmp/new/andromeda: Permission denied (os error 13)
 [Ops::ServicesHeader] NAME	ACCOUNT	STATE	PID	UPTIME	RESTARTS	MEMORY
 [Ops::ServicesFooter] 1 supervised process. Internal components: gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] restarting lisa (starting)

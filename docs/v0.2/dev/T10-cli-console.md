@@ -440,9 +440,13 @@ $ andromeda gen list
   14    2026-12-02 09:10 UTC   rollback → 12                通过
 
 $ andromeda gen rollback --last-good
-将生成代际 18，内容等于代际 15：移除 1 个工具（repo_digest），还原 1 个策略文件；会重启 lisa。
+将生成一个新代际，内容等于代际 15；代际号不回退，历史保留。相对当前代际 17，2 个文件有变化：
+  andromeda/tools/repo_digest/tool.toml（delete）
+  andromeda/policy/base.toml（put）
+代际 15 不在待复核状态。它当时的验证通过。
+这里不评估策略是否变宽松：确认之前请看 `andromeda gen diff 17 15`。
 继续？[y/N] y
-已激活代际 18。验证：lisa.health 通过。审计序号 48240。
+已激活代际 18，内容等于代际 15。验证通过。
 
 $ andromeda harness describe --component tools
 部件    名称          环      域          自代际   来源     说明
@@ -450,6 +454,75 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 ```
 
 “待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
+
+现状（T10-13 的 `gen` 与 `change`，[`cmd/generation.rs`](../../../crates/andromeda-cli/src/cmd/generation.rs)、[`cmd/change.rs`](../../../crates/andromeda-cli/src/cmd/change.rs)；`session` 另提）：
+
+- 按 T08 §4.10–§4.11 的线上格式。代际的 `meta.json` 以 T08-11（#244）的 `store::generation::Meta` 为准，差异的 `files` 以 T08-12（#222）的 `FileDiff` 为准，
+  变更来源以 T08-7（#269）为准。`andromedad` 的路由还没有接上这些端点，对真守护进程今天得到 404（退出 7）；
+  镜像启动测试为此有 `WAITING_GENERATIONS_ROUTE` 条目（T08-11），路由一旦应答，测试就失败，提醒清除该条目。
+- 应答的包装：列表读 `generations`（T08 §4.11 的示例），`show` 读 `entries`（`meta` 包装或与 `meta.json` 字段并列），差异读裸数组（T08-12 的
+  `generation_diff` 返回 `Vec<FileDiff>`）或对象的 `files`。缺少这些键、或者类型不对，都按“无法读取 andromedad 的应答”退出 1，
+  不当作空列表（ADR 0007）。路由落地时要按它的实际包装核对一次。
+- `gen list [--limit N]`：表头之后每代一行，依次为当前标记 `*`、代际号、时间（`2026-12-03 15:20 UTC`）、来源（`change <前 8 位>（提出者）`、`rollback → N`、出厂、采纳漂移、出厂层更新）、
+  验证（通过、失败、未验证）、标记（待复核、已固定、良好）。应答没给 `tainted` 时标记显示“待复核：?”，不当作干净。
+- `gen show N`：标题、上一代、时间、来源与待复核（缺失时同样显示“?”）、变更归类（环、种类、是否含可执行内容、新增出网）、
+  出厂冲突（`factory_conflicts`），每项验证检查（含耗时），以及清单条目（域、路径、`op`（`put` 或 `whiteout`）、权限、摘要前 12 位）。
+- `gen diff A B`：每个文件一行 `=== 域/路径（op）` 标题；文本差异只按 `\n` 分行（`\r` 显示为 `\x0d`，只改了换行符的行看得出来），每行先过 `sanitize`，
+  再缩进两格，所以守护进程给的任何文字都不会出现在标题所在的第 0 列（路径里的换行在标题里转义为 `\x0a`）。截断按应答的 `truncated` 字段另起一行说明；
+  守护进程自己的截断行是差异正文的一部分，照样缩进显示。删除的二进制文件显示“已删除”，其余二进制只给大小与摘要；内容相同时 stdout 为空并提示。
+- `gen rollback (N | --previous | --last-good)`：`--previous` 取当前代际的 `parent`，`--last-good` 取 `good` 指针，目标就是当前代际时是用法错误（退出 2）。
+  先取目标的 `meta` 和当前到目标的差异，在 stderr 依次给出：新代际的内容来自哪一代、相对当前代际有几个文件变化，每个文件一行（域、路径、`op`）；
+  `packages.toml` 在其中时说明回滚会安装或卸载软件包（T08-11 的回滚会跑软件包步骤）；目标是否待复核（新代际继承这个标记，T08-11 的 `history.rs`）
+  以及它当时的验证结果；最后说明这里不评估策略是否变宽松，指向 `andromeda gen diff 当前 目标`。`--quiet`、`--json` 和 `--yes` 下也都给出。
+  新代际号不在提示里预言：守护进程按 `max(已列出, 已分配) + 1` 取号，激活失败之后它可能大于当前代际加一。
+  然后询问 `[y/N]`；没有终端且没有全局 `--yes` 时退出 6，不发请求。确认之后再读一次当前代际，与做计划时不同就退出 6、不发请求，提示重新运行；
+  这次读取到 `POST` 之间的变化仍然覆盖不到：T08 的回滚请求没有可以携带的“预期当前代际”字段，要在 T08/T04 那边加上（基准不同时返回 409）。
+  之后 `POST /v2/generations/rollback {"to": M}`，输出新代际号与验证结果（应答里没有时省略）。
+  T10 示例里按部件归纳的说明（“移除 1 个工具……会重启 lisa”）没有做：差异里没有部件归类，改为逐个列出文件。
+  内容相同的目标仍然会提示：守护进程拒绝的条件是覆盖层条目相同（`nothing_to_roll_back`），而差异比较的是生效内容，两者不总一致。
+- `gen pin|unpin N`、`gen mark-good N`：各发一个 `POST`。`mark-good` 的成功提示说明“不再待复核”；对比 `good` 指针更旧的代际，`good` 指针不动（T08-11 只向前移），
+  提示里说明 `rollback --last-good` 仍去哪一代。
+- `gen mark-good`（不带编号）：先读当前代际和它的 `meta`，在 stderr 说出是哪一代、是否待复核；待复核或应答没说时要确认（或 `--yes`），
+  没有终端且没有 `--yes` 时退出 6、不发请求。`POST` 发给显示的那一代，所以之间新应用的代际不会被顺带签认。
+- `--json` 时各子命令原样输出应答体。
+- `change list [--state S]`：每行给出完整的变更 ID（`show`、`apply`、`withdraw` 都要用它）。应答既可以是 `{"changes": […]}`，也可以是裸数组；
+  缺少列表时退出 1。
+- `change show ID [--diff]`：同时认 §4.5 的线上 `change` 对象与 T08-7（#269）存下的记录（`proposal` 嵌在里面）。
+  依次给出：状态与标题；基于的代际、提出者、会话与污点；理由（`rationale`）；归类（环、放宽/收紧/中性、类别、是否可执行、新增出网、新引用的密钥、软件包）；
+  校验发现；策略判定与原因；每个操作（`0755` 标为可执行）；摘要；终态时的结果（生成的代际，或失败的代码与说明）。
+  `--diff` 另取预览的 `files`，同 `gen diff` 缩进显示。
+- 应答缺少字段时显示为未知（`?`），不当作“干净”或“无”（ADR 0007）：缺 `tainted` 显示“tainted: ?”，缺 `classification` 显示“classification: not in andromedad's answer”，
+  归类里缺的列表与 `executable` 显示 `?`，空列表才显示 none。
+- `change preview ID`：文件差异（同 `gen diff`）、归类、影响（重启、新增出网、新引用的密钥、安装与移除的软件包，缺失为 `?`）。
+  是否需要人批准：预览里有 `requires_confirmation` 时按它说；T08-12 的 `Preview` 没有这一部分（策略的判定在变更记录里），
+  这时再 `GET` 变更，按它的 `decision` 说；两处都没有时明说 andromedad 没有给出。`change withdraw ID` 发一个 `POST`。
+- `change apply ID`：先 `GET` 变更，在 stderr 给出完整的变更（同 `show`，含操作、方向与摘要），再询问 `[y/N]`；
+  没有终端且没有 `--yes` 时退出 6，不发请求；之后把显示的那个 `digest` 作为 `expected_digest` 发回（T10 §4.6.4）。取不到摘要时退出 1，不发请求。
+  andromedad 的拒绝保持各自的退出码（409 为 6，422 为 1）。
+- `change propose --from DIR --title T [--rationale R]`：`DIR/andromeda/…`、`DIR/lisa/…` 是这两个域的目标内容（脚手架的布局），
+  与当前代际的**生效内容**比较（T08 §4.1）：`andromeda` 域是镜像的出厂层（`defaults/harness`，按安装布局）加上当前代际的覆盖（`put` 替换，`whiteout` 删除），
+  `lisa` 域只有覆盖（与 T08-12 的 `effective` 一致）。新增或内容、可执行位不同的文件为 `put`（有可执行位为 `0755`，否则 `0644`，内容以标准 base64 编码，
+  CLI 自带编码器，不引入依赖），`DIR` 给出的域里生效内容有而 `DIR` 没有的文件为 `delete`，没给出的域不动。
+  于是：放完整内容时，与出厂相同的文件不发；覆盖过的文件放回出厂版本时发出厂内容的 `put`；出厂文件可以删除；已经 whiteout 的文件不会再发 `delete`。
+  清单条目缺少路径、`op`、摘要或权限时退出 1。发送前在 stderr 列出每个操作（`0755` 标为可执行），询问 `[y/N]`，没有终端且没有 `--yes` 时退出 6，不发请求。
+  DIR 下的隐藏文件（`.git` 等）同样作为文件处理，会出现在这个列表里。
+- 读取 `DIR`（以及出厂层）时逐级用 `openat(O_NOFOLLOW | O_NONBLOCK)` 打开，类型和大小取自打开后的 `fstat`，最多读到上限加一个字节：
+  符号链接（包括 `DIR/andromeda`、`DIR/lisa` 本身）、FIFO、套接字、设备一律拒绝，不跟随、不读取，检查之后再替换也不会被跟随。
+- 发送前按 T08 §4.5 检查：操作数 1–256、单文件 2 MiB、请求体（编码后的 JSON，即 andromedad 的 `change_body_bytes`）8 MiB、路径 512 字节、
+  标题 1–120 字符、理由不超过 2000 字符；任一不符为用法错误，不发请求。基于的代际取 `GET /v2/generations` 的 `current`；operator 提交时不带 `session`。
+- 测试（`tests/change.rs`）：
+  - 列表给出完整 ID，`--json` 按字节比较；`show --diff` 的各项（会话、理由、方向、密钥、软件包、可执行标记、结果、缩进的差异）以及标题里的转义序列被显示而不执行；
+  - 缺失的 taint、归类、影响显示为未知，预览按变更记录的判定说明是否需要批准；
+  - `apply`：无终端无 `--yes` 时先在 stderr 显示变更，再退出 6，不发请求；`--yes` 发回显示的摘要；伪终端上答 `n` 不发、答 `y` 才发，且摘要在提示之前；
+    没有摘要时不发；409、422 的退出码；
+  - `propose`：与生效内容比较（出厂未变的不发、放回出厂版本、删除出厂文件、不重复删除 whiteout、删除覆盖层自己的文件），发送前列出全部操作，
+    无终端无 `--yes` 不发请求；带上理由；拒绝的情形（没有域目录、没有差异、标题或理由过长、编码后超过 8 MiB），拒绝时不发请求；
+  - 对抗性：指向密钥文件的符号链接、FIFO、本身是符号链接的域目录都被拒绝，不卡住，也不泄露内容。
+- 测试（`tests/generation.rs`，真实二进制 + 模拟 `andromedad`）：列表的标记与来源（含缺失的 `tainted`），`--json` 按字节比较；缺少列表键时退出 1；
+  `show` 的归类、出厂冲突、检查与条目（含 whiteout）以及标题里的转义序列；差异的净化、缩进与裸数组；对抗性测试：路径里的换行和差异里的 `===` 伪造不出标题，
+  CRLF 可见；回滚的计划（文件、软件包、目标的待复核与验证、不评估的说明，`--yes` 下也有）、无终端无 `--yes` 不发请求；
+  伪终端上文件列表出现在提示之前，答 `n` 不发请求、答 `y` 才发；当前代际在计划之后变化时不发请求；`--last-good` 与 `--previous` 的目标；拒绝回滚到当前代际；
+  不带编号的 `mark-good` 先说明并要求确认（无终端无 `--yes`、或在终端上答“no”都不发请求），不待复核时直接标记；固定、取消固定、标记旧代际。
 
 #### 4.6.5 `usage` 与 `audit`
 

@@ -270,12 +270,318 @@ pub(crate) enum Msg {
     InvalidRequest { detail: String },
     /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
     Keys(KeysMsg),
+    /// `andromeda gen` (T10 §4.6.4).
+    Gen(GenMsg),
+    /// `andromeda change` (T10 §4.6.4).
+    Change(ChangeMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
     Ops(OpsMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
+}
+
+/// The lines of `andromeda gen` (T10 §4.6.4). Text from the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GenMsg {
+    /// The `gen list` column names, tab-separated.
+    ListColumns,
+    /// Where a generation came from.
+    Source(GenSource),
+    /// Its verification: passed, failed, or not run (`None`).
+    Verified {
+        ok: Option<bool>,
+    },
+    /// Its marks: pending review (tainted; `None` when the answer does not
+    /// say), pinned, good.
+    Marks {
+        tainted: Option<bool>,
+        pinned: bool,
+        good: bool,
+    },
+    /// `gen list` found none.
+    NoGenerations,
+    /// The answer has no list `key`, or not as a list.
+    Unreadable {
+        key: &'static str,
+    },
+    /// `gen show`: the first line.
+    ShowTitle {
+        generation: u64,
+        title: Option<String>,
+    },
+    /// `gen show`: parent, time, source and marks.
+    ShowFacts {
+        parent: Option<u64>,
+        created: String,
+        source: String,
+        tainted: Option<bool>,
+        good_since: Option<String>,
+    },
+    /// `gen show`: the change classification of a generation (T01 §4.5).
+    Classification {
+        ring: String,
+        kinds: String,
+        executable: bool,
+        egress: String,
+    },
+    /// `gen show`: factory files that changed under the overlay (T08 §4.4).
+    FactoryConflicts {
+        paths: String,
+    },
+    /// One verification check.
+    Check {
+        name: String,
+        ok: bool,
+        ms: Option<u64>,
+    },
+    /// The manifest entries' column names, tab-separated.
+    EntryColumns,
+    /// A file in a diff: its header.
+    File {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The daemon cut a long text diff.
+    DiffCut,
+    /// A binary file in a diff.
+    Binary {
+        size: Option<u64>,
+        sha256: Option<String>,
+    },
+    /// A binary file a diff deletes.
+    BinaryDeleted,
+    /// Two generations with the same content.
+    NoDifference {
+        from: u64,
+        to: u64,
+    },
+    /// No current generation.
+    NoCurrent,
+    /// `rollback --previous`: the current generation has no parent.
+    NoPrevious,
+    /// `rollback --last-good`: none is marked good.
+    NoGood,
+    /// A rollback to the current generation.
+    AlreadyCurrent {
+        generation: u64,
+    },
+    /// What a rollback will do (on stderr, before asking): the files that
+    /// change from the current generation `from`.
+    RollbackPlan {
+        from: u64,
+        to: u64,
+        files: usize,
+    },
+    /// One file of the plan.
+    PlanFile {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The plan changes `packages.toml`.
+    RollbackPackages,
+    /// The target's review mark, which the new generation inherits, and
+    /// its verification.
+    RollbackTarget {
+        generation: u64,
+        tainted: Option<bool>,
+        verified: Option<bool>,
+    },
+    /// The plan does not judge the policy: `gen diff` shows the content.
+    RollbackUnassessed {
+        from: u64,
+        to: u64,
+    },
+    /// The current generation is not the one the plan was made from.
+    CurrentMoved {
+        was: u64,
+        now: u64,
+    },
+    /// The confirmation prompt (no newline: the answer follows).
+    Prompt,
+    /// No terminal to ask on and no `--yes`.
+    RollbackNeedsYes,
+    /// The answer was not yes.
+    Cancelled,
+    /// The rollback is done.
+    RolledBack {
+        generation: Option<u64>,
+        to: u64,
+        verified: Option<bool>,
+    },
+    Pinned {
+        generation: u64,
+    },
+    Unpinned {
+        generation: u64,
+    },
+    /// `mark-good` without a number: which generation, and whether it is
+    /// pending review.
+    MarkGoodTarget {
+        generation: u64,
+        tainted: Option<bool>,
+    },
+    /// No terminal to ask on and no `--yes`.
+    MarkGoodNeedsYes,
+    /// Marked good; `good` is the good pointer when it stays elsewhere.
+    MarkedGood {
+        generation: u64,
+        good: Option<u64>,
+    },
+}
+
+/// The lines of `andromeda change` (T10 §4.6.4). Text from the daemon and
+/// file names are sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChangeMsg {
+    /// The `change list` column names, tab-separated.
+    ListColumns,
+    NoChanges,
+    /// A change's first line.
+    Head {
+        id: String,
+        state: String,
+        title: Option<String>,
+    },
+    /// Its base generation, proposer, session and taint (`None`: the
+    /// answer does not say).
+    Facts {
+        base: Option<u64>,
+        proposer: Option<String>,
+        tainted: Option<bool>,
+        session: Option<String>,
+    },
+    /// Why, as the proposer says.
+    Rationale {
+        text: String,
+    },
+    /// T08 §4.7's classification. A list the answer does not give is
+    /// `None` (shown as `?`); an empty one is "none".
+    Classification {
+        ring: String,
+        direction: String,
+        kinds: Option<String>,
+        executable: Option<bool>,
+        egress: Option<String>,
+        secrets: Option<String>,
+        packages: Option<String>,
+    },
+    /// The answer has no classification.
+    NoClassification,
+    /// A validation finding.
+    Finding {
+        severity: String,
+        code: String,
+        path: Option<String>,
+        message: Option<String>,
+    },
+    /// The policy decision and its reasons.
+    Decision {
+        effect: String,
+        reasons: String,
+    },
+    /// One operation.
+    Operation {
+        op: String,
+        domain: String,
+        path: String,
+        mode: Option<String>,
+    },
+    /// The digest a person approves and `apply` sends back.
+    Digest {
+        digest: String,
+    },
+    /// In a final state: the generation made, or why not.
+    Outcome {
+        generation: Option<u64>,
+        failure: Option<String>,
+    },
+    /// The preview's effects (`None`: not in the answer).
+    Effects {
+        restarts: Option<String>,
+        egress: Option<String>,
+        secrets: Option<String>,
+        install: Option<String>,
+        remove: Option<String>,
+    },
+    /// Whether a person must confirm, and why (`None`: not said).
+    Confirmation {
+        needed: Option<bool>,
+        why: String,
+    },
+    /// `apply`: the change follows, on stderr, before the question.
+    ApplyTitle,
+    /// `apply`: no terminal to ask on and no `--yes`.
+    ApplyNeedsYes,
+    /// `propose`: the operations follow, on stderr, before the question.
+    ProposePlan {
+        generation: u64,
+        count: usize,
+    },
+    /// `propose`: no terminal to ask on and no `--yes`.
+    ProposeNeedsYes,
+    /// A manifest entry without its path, op, digest or mode.
+    BadEntry,
+    /// `propose --rationale` over 2000 characters.
+    BadRationale,
+    Withdrawn {
+        id: String,
+    },
+    /// `apply` done.
+    Applied {
+        id: String,
+        state: Option<String>,
+        generation: Option<u64>,
+    },
+    /// The change has no digest to send back.
+    NoDigest,
+    NoCurrent,
+    /// `propose --from`: neither `andromeda/` nor `lisa/` in DIR.
+    NoDomain,
+    /// `propose --from`: DIR equals the current generation.
+    NothingChanged,
+    TooManyOperations {
+        count: usize,
+    },
+    TooLarge {
+        bytes: u64,
+    },
+    FileTooLarge {
+        path: String,
+    },
+    NotAFile {
+        path: String,
+    },
+    BadPath {
+        path: String,
+    },
+    BadTitle,
+    Unreadable {
+        path: String,
+        error: String,
+    },
+}
+
+/// Where a generation came from (T08 §4.4 `meta.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GenSource {
+    Change {
+        change: String,
+        proposer: Option<String>,
+    },
+    Rollback {
+        to: Option<u64>,
+    },
+    Factory,
+    Drift,
+    FactoryUpdate,
+    Other {
+        kind: Option<String>,
+    },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -769,6 +1075,7 @@ mod tests {
     /// The variant's name. Exhaustive on purpose: a new variant does not
     /// compile until it is named here, and the coverage test then asks for
     /// a sample of it.
+    #[allow(clippy::too_many_lines)] // One arm per variant.
     fn variant(message: &Msg) -> &'static str {
         match message {
             Msg::PrincipalUnknown { .. } => "PrincipalUnknown",
@@ -800,6 +1107,79 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Change(message) => match message {
+                ChangeMsg::ListColumns => "Change::ListColumns",
+                ChangeMsg::NoChanges => "Change::NoChanges",
+                ChangeMsg::Head { .. } => "Change::Head",
+                ChangeMsg::Facts { .. } => "Change::Facts",
+                ChangeMsg::Rationale { .. } => "Change::Rationale",
+                ChangeMsg::Classification { .. } => "Change::Classification",
+                ChangeMsg::NoClassification => "Change::NoClassification",
+                ChangeMsg::Finding { .. } => "Change::Finding",
+                ChangeMsg::Decision { .. } => "Change::Decision",
+                ChangeMsg::Operation { .. } => "Change::Operation",
+                ChangeMsg::Digest { .. } => "Change::Digest",
+                ChangeMsg::Outcome { .. } => "Change::Outcome",
+                ChangeMsg::Effects { .. } => "Change::Effects",
+                ChangeMsg::Confirmation { .. } => "Change::Confirmation",
+                ChangeMsg::ApplyTitle => "Change::ApplyTitle",
+                ChangeMsg::ApplyNeedsYes => "Change::ApplyNeedsYes",
+                ChangeMsg::ProposePlan { .. } => "Change::ProposePlan",
+                ChangeMsg::ProposeNeedsYes => "Change::ProposeNeedsYes",
+                ChangeMsg::BadEntry => "Change::BadEntry",
+                ChangeMsg::BadRationale => "Change::BadRationale",
+                ChangeMsg::Withdrawn { .. } => "Change::Withdrawn",
+                ChangeMsg::Applied { .. } => "Change::Applied",
+                ChangeMsg::NoDigest => "Change::NoDigest",
+                ChangeMsg::NoCurrent => "Change::NoCurrent",
+                ChangeMsg::NoDomain => "Change::NoDomain",
+                ChangeMsg::NothingChanged => "Change::NothingChanged",
+                ChangeMsg::TooManyOperations { .. } => "Change::TooManyOperations",
+                ChangeMsg::TooLarge { .. } => "Change::TooLarge",
+                ChangeMsg::FileTooLarge { .. } => "Change::FileTooLarge",
+                ChangeMsg::NotAFile { .. } => "Change::NotAFile",
+                ChangeMsg::BadPath { .. } => "Change::BadPath",
+                ChangeMsg::BadTitle => "Change::BadTitle",
+                ChangeMsg::Unreadable { .. } => "Change::Unreadable",
+            },
+            Msg::Gen(message) => match message {
+                GenMsg::ListColumns => "Gen::ListColumns",
+                GenMsg::Source(_) => "Gen::Source",
+                GenMsg::Verified { .. } => "Gen::Verified",
+                GenMsg::Marks { .. } => "Gen::Marks",
+                GenMsg::NoGenerations => "Gen::NoGenerations",
+                GenMsg::Unreadable { .. } => "Gen::Unreadable",
+                GenMsg::ShowTitle { .. } => "Gen::ShowTitle",
+                GenMsg::ShowFacts { .. } => "Gen::ShowFacts",
+                GenMsg::Classification { .. } => "Gen::Classification",
+                GenMsg::FactoryConflicts { .. } => "Gen::FactoryConflicts",
+                GenMsg::Check { .. } => "Gen::Check",
+                GenMsg::EntryColumns => "Gen::EntryColumns",
+                GenMsg::File { .. } => "Gen::File",
+                GenMsg::DiffCut => "Gen::DiffCut",
+                GenMsg::Binary { .. } => "Gen::Binary",
+                GenMsg::BinaryDeleted => "Gen::BinaryDeleted",
+                GenMsg::NoDifference { .. } => "Gen::NoDifference",
+                GenMsg::NoCurrent => "Gen::NoCurrent",
+                GenMsg::NoPrevious => "Gen::NoPrevious",
+                GenMsg::NoGood => "Gen::NoGood",
+                GenMsg::AlreadyCurrent { .. } => "Gen::AlreadyCurrent",
+                GenMsg::RollbackPlan { .. } => "Gen::RollbackPlan",
+                GenMsg::PlanFile { .. } => "Gen::PlanFile",
+                GenMsg::RollbackPackages => "Gen::RollbackPackages",
+                GenMsg::RollbackTarget { .. } => "Gen::RollbackTarget",
+                GenMsg::RollbackUnassessed { .. } => "Gen::RollbackUnassessed",
+                GenMsg::CurrentMoved { .. } => "Gen::CurrentMoved",
+                GenMsg::Prompt => "Gen::Prompt",
+                GenMsg::RollbackNeedsYes => "Gen::RollbackNeedsYes",
+                GenMsg::Cancelled => "Gen::Cancelled",
+                GenMsg::RolledBack { .. } => "Gen::RolledBack",
+                GenMsg::Pinned { .. } => "Gen::Pinned",
+                GenMsg::Unpinned { .. } => "Gen::Unpinned",
+                GenMsg::MarkGoodTarget { .. } => "Gen::MarkGoodTarget",
+                GenMsg::MarkGoodNeedsYes => "Gen::MarkGoodNeedsYes",
+                GenMsg::MarkedGood { .. } => "Gen::MarkedGood",
+            },
             Msg::Ops(ops) => match ops {
                 OpsMsg::ServicesHeader => "Ops::ServicesHeader",
                 OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
@@ -955,7 +1335,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 82] = [
+    const VARIANTS: [&str; 151] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1020,6 +1400,75 @@ mod tests {
         "Keys::RemovePrompt",
         "Keys::RemoveNeedsYes",
         "Keys::Removed",
+        "Change::ListColumns",
+        "Change::NoChanges",
+        "Change::Head",
+        "Change::Facts",
+        "Change::Rationale",
+        "Change::Classification",
+        "Change::NoClassification",
+        "Change::Finding",
+        "Change::Decision",
+        "Change::Operation",
+        "Change::Digest",
+        "Change::Outcome",
+        "Change::Effects",
+        "Change::Confirmation",
+        "Change::ApplyTitle",
+        "Change::ApplyNeedsYes",
+        "Change::ProposePlan",
+        "Change::ProposeNeedsYes",
+        "Change::BadEntry",
+        "Change::BadRationale",
+        "Change::Withdrawn",
+        "Change::Applied",
+        "Change::NoDigest",
+        "Change::NoCurrent",
+        "Change::NoDomain",
+        "Change::NothingChanged",
+        "Change::TooManyOperations",
+        "Change::TooLarge",
+        "Change::FileTooLarge",
+        "Change::NotAFile",
+        "Change::BadPath",
+        "Change::BadTitle",
+        "Change::Unreadable",
+        "Gen::ListColumns",
+        "Gen::Source",
+        "Gen::Verified",
+        "Gen::Marks",
+        "Gen::NoGenerations",
+        "Gen::Unreadable",
+        "Gen::ShowTitle",
+        "Gen::ShowFacts",
+        "Gen::Classification",
+        "Gen::FactoryConflicts",
+        "Gen::Check",
+        "Gen::EntryColumns",
+        "Gen::File",
+        "Gen::DiffCut",
+        "Gen::Binary",
+        "Gen::BinaryDeleted",
+        "Gen::NoDifference",
+        "Gen::NoCurrent",
+        "Gen::NoPrevious",
+        "Gen::NoGood",
+        "Gen::AlreadyCurrent",
+        "Gen::RollbackPlan",
+        "Gen::PlanFile",
+        "Gen::RollbackPackages",
+        "Gen::RollbackTarget",
+        "Gen::RollbackUnassessed",
+        "Gen::CurrentMoved",
+        "Gen::Prompt",
+        "Gen::RollbackNeedsYes",
+        "Gen::Cancelled",
+        "Gen::RolledBack",
+        "Gen::Pinned",
+        "Gen::Unpinned",
+        "Gen::MarkGoodTarget",
+        "Gen::MarkGoodNeedsYes",
+        "Gen::MarkedGood",
         "Ops::ServicesHeader",
         "Ops::ServicesFooter",
         "Ops::Restarting",
@@ -1209,6 +1658,8 @@ mod tests {
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
         samples.extend(keys_samples().into_iter().map(Msg::Keys));
+        samples.extend(gen_samples().into_iter().map(Msg::Gen));
+        samples.extend(change_samples().into_iter().map(Msg::Change));
         samples.extend(
             [
                 OpsMsg::ServicesHeader,
@@ -1274,6 +1725,412 @@ mod tests {
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn change_samples() -> Vec<ChangeMsg> {
+        vec![
+            ChangeMsg::ListColumns,
+            ChangeMsg::NoChanges,
+            ChangeMsg::Head {
+                id: "5d21aa07-0000-4000-8000-000000000000".into(),
+                state: "awaiting_approval".into(),
+                title: Some("新增 repo_digest 工具".into()),
+            },
+            ChangeMsg::Head {
+                id: "5d21aa07".into(),
+                state: "applied".into(),
+                title: None,
+            },
+            ChangeMsg::Facts {
+                base: Some(17),
+                proposer: Some("harness".into()),
+                tainted: Some(true),
+                session: Some("ses_01J".into()),
+            },
+            ChangeMsg::Facts {
+                base: None,
+                proposer: None,
+                tainted: Some(false),
+                session: None,
+            },
+            ChangeMsg::Facts {
+                base: Some(17),
+                proposer: Some("operator".into()),
+                tainted: None,
+                session: None,
+            },
+            ChangeMsg::Rationale {
+                text: "用户要求能快速了解陌生仓库".into(),
+            },
+            ChangeMsg::Classification {
+                ring: "ring2".into(),
+                direction: "neutral".into(),
+                kinds: Some("tool".into()),
+                executable: Some(true),
+                egress: Some("api.github.com".into()),
+                secrets: Some("github_token".into()),
+                packages: Some("apt:ripgrep".into()),
+            },
+            ChangeMsg::Classification {
+                ring: "ring1".into(),
+                direction: "loosen".into(),
+                kinds: Some("policy_rule".into()),
+                executable: Some(false),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                packages: Some(String::new()),
+            },
+            ChangeMsg::Classification {
+                ring: "ring1".into(),
+                direction: "tighten".into(),
+                kinds: None,
+                executable: None,
+                egress: None,
+                secrets: None,
+                packages: None,
+            },
+            ChangeMsg::Classification {
+                ring: "?".into(),
+                direction: "sideways".into(),
+                kinds: Some("policy_rule".into()),
+                executable: Some(false),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                packages: Some(String::new()),
+            },
+            ChangeMsg::NoClassification,
+            ChangeMsg::Finding {
+                severity: "warning".into(),
+                code: "secret_missing".into(),
+                path: Some("tools/x/tool.toml".into()),
+                message: Some("the secret github_token is not stored yet".into()),
+            },
+            ChangeMsg::Finding {
+                severity: "error".into(),
+                code: "invalid_change".into(),
+                path: None,
+                message: None,
+            },
+            ChangeMsg::Decision {
+                effect: "ask".into(),
+                reasons: "executable_content: the change has executable content".into(),
+            },
+            ChangeMsg::Decision {
+                effect: "allow".into(),
+                reasons: String::new(),
+            },
+            ChangeMsg::Operation {
+                op: "put".into(),
+                domain: "andromeda".into(),
+                path: "tools/repo_digest/repo-digest".into(),
+                mode: Some("0755".into()),
+            },
+            ChangeMsg::Operation {
+                op: "delete".into(),
+                domain: "lisa".into(),
+                path: "skills/old/SKILL.md".into(),
+                mode: None,
+            },
+            ChangeMsg::Digest {
+                digest: "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e".into(),
+            },
+            ChangeMsg::Outcome {
+                generation: Some(18),
+                failure: None,
+            },
+            ChangeMsg::Outcome {
+                generation: None,
+                failure: Some("verify_failed: lisa.health".into()),
+            },
+            ChangeMsg::Outcome {
+                generation: None,
+                failure: None,
+            },
+            ChangeMsg::Effects {
+                restarts: Some("lisa".into()),
+                egress: Some("api.github.com".into()),
+                secrets: Some("github_token".into()),
+                install: Some("ripgrep".into()),
+                remove: Some(String::new()),
+            },
+            ChangeMsg::Effects {
+                restarts: Some(String::new()),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                install: Some(String::new()),
+                remove: Some(String::new()),
+            },
+            ChangeMsg::Effects {
+                restarts: None,
+                egress: None,
+                secrets: None,
+                install: None,
+                remove: None,
+            },
+            ChangeMsg::Confirmation {
+                needed: Some(true),
+                why: "executable_content: the change has executable content".into(),
+            },
+            ChangeMsg::Confirmation {
+                needed: Some(false),
+                why: String::new(),
+            },
+            ChangeMsg::Confirmation {
+                needed: None,
+                why: String::new(),
+            },
+            ChangeMsg::ApplyTitle,
+            ChangeMsg::ApplyNeedsYes,
+            ChangeMsg::ProposePlan {
+                generation: 17,
+                count: 3,
+            },
+            ChangeMsg::ProposePlan {
+                generation: 17,
+                count: 1,
+            },
+            ChangeMsg::ProposeNeedsYes,
+            ChangeMsg::BadEntry,
+            ChangeMsg::BadRationale,
+            ChangeMsg::Withdrawn {
+                id: "5d21aa07".into(),
+            },
+            ChangeMsg::Applied {
+                id: "5d21aa07".into(),
+                state: Some("applied".into()),
+                generation: Some(18),
+            },
+            ChangeMsg::Applied {
+                id: "5d21aa07".into(),
+                state: None,
+                generation: None,
+            },
+            ChangeMsg::NoDigest,
+            ChangeMsg::NoCurrent,
+            ChangeMsg::NoDomain,
+            ChangeMsg::NothingChanged,
+            ChangeMsg::TooManyOperations { count: 300 },
+            ChangeMsg::TooLarge { bytes: 9_000_000 },
+            ChangeMsg::FileTooLarge {
+                path: "/tmp/new/andromeda/tools/x/big".into(),
+            },
+            ChangeMsg::NotAFile {
+                path: "/tmp/new/lisa/skills/x/link".into(),
+            },
+            ChangeMsg::BadPath {
+                path: "/tmp/new/andromeda/x".into(),
+            },
+            ChangeMsg::BadTitle,
+            ChangeMsg::Unreadable {
+                path: "/tmp/new/andromeda".into(),
+                error: "Permission denied (os error 13)".into(),
+            },
+        ]
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn gen_samples() -> Vec<GenMsg> {
+        let mut samples = vec![
+            GenMsg::ListColumns,
+            GenMsg::Verified { ok: Some(true) },
+            GenMsg::Verified { ok: Some(false) },
+            GenMsg::Verified { ok: None },
+            GenMsg::Marks {
+                tainted: Some(true),
+                pinned: true,
+                good: true,
+            },
+            GenMsg::Marks {
+                tainted: Some(false),
+                pinned: false,
+                good: false,
+            },
+            GenMsg::Marks {
+                tainted: None,
+                pinned: false,
+                good: true,
+            },
+            GenMsg::NoGenerations,
+            GenMsg::Unreadable { key: "files" },
+            GenMsg::ShowTitle {
+                generation: 17,
+                title: Some("新增 repo_digest 工具".into()),
+            },
+            GenMsg::ShowTitle {
+                generation: 1,
+                title: None,
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "change 5d21aa07 (harness)".into(),
+                tainted: Some(true),
+                good_since: None,
+            },
+            GenMsg::ShowFacts {
+                parent: None,
+                created: "2026-12-01 09:00 UTC".into(),
+                source: "factory".into(),
+                tainted: Some(false),
+                good_since: Some("2026-12-01 09:05 UTC".into()),
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "drift".into(),
+                tainted: None,
+                good_since: None,
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: "tool".into(),
+                executable: true,
+                egress: "api.github.com".into(),
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: String::new(),
+                executable: false,
+                egress: String::new(),
+            },
+            GenMsg::FactoryConflicts {
+                paths: "policy/base.toml".into(),
+            },
+            GenMsg::Check {
+                name: "lisa.health".into(),
+                ok: true,
+                ms: Some(212),
+            },
+            GenMsg::Check {
+                name: "reload.policy".into(),
+                ok: false,
+                ms: None,
+            },
+            GenMsg::EntryColumns,
+            GenMsg::File {
+                domain: "andromeda".into(),
+                path: "tools/repo_digest/tool.toml".into(),
+                op: "put".into(),
+            },
+            GenMsg::DiffCut,
+            GenMsg::Binary {
+                size: Some(20480),
+                sha256: Some("9f2c41d7a0e3".into()),
+            },
+            GenMsg::Binary {
+                size: None,
+                sha256: None,
+            },
+            GenMsg::BinaryDeleted,
+            GenMsg::NoDifference { from: 15, to: 18 },
+            GenMsg::NoCurrent,
+            GenMsg::NoPrevious,
+            GenMsg::NoGood,
+            GenMsg::AlreadyCurrent { generation: 17 },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 2,
+            },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 1,
+            },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 0,
+            },
+            GenMsg::PlanFile {
+                domain: "andromeda".into(),
+                path: "policy/base.toml".into(),
+                op: "delete".into(),
+            },
+            GenMsg::RollbackPackages,
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(true),
+                verified: Some(false),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(false),
+                verified: Some(true),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: None,
+                verified: None,
+            },
+            GenMsg::RollbackUnassessed { from: 17, to: 15 },
+            GenMsg::CurrentMoved { was: 17, now: 18 },
+            GenMsg::Prompt,
+            GenMsg::RollbackNeedsYes,
+            GenMsg::Cancelled,
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(true),
+            },
+            GenMsg::RolledBack {
+                generation: None,
+                to: 15,
+                verified: None,
+            },
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(false),
+            },
+            GenMsg::Pinned { generation: 9 },
+            GenMsg::Unpinned { generation: 9 },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(true),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(false),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: None,
+            },
+            GenMsg::MarkGoodNeedsYes,
+            GenMsg::MarkedGood {
+                generation: 17,
+                good: None,
+            },
+            GenMsg::MarkedGood {
+                generation: 12,
+                good: Some(17),
+            },
+        ];
+        samples.extend(
+            [
+                GenSource::Change {
+                    change: "5d21aa07".into(),
+                    proposer: Some("harness".into()),
+                },
+                GenSource::Change {
+                    change: "91c04e2b".into(),
+                    proposer: None,
+                },
+                GenSource::Rollback { to: Some(12) },
+                GenSource::Rollback { to: None },
+                GenSource::Factory,
+                GenSource::Drift,
+                GenSource::FactoryUpdate,
+                GenSource::Other {
+                    kind: Some("imported".into()),
+                },
+                GenSource::Other { kind: None },
+            ]
+            .map(GenMsg::Source),
+        );
         samples
     }
 
@@ -1804,7 +2661,19 @@ mod tests {
             // Only names and numbers in both languages.
             let same_in_both = matches!(
                 message,
-                Msg::VersionDaemon { .. } | Msg::WhoamiLine { listener: None, .. }
+                Msg::VersionDaemon { .. }
+                    | Msg::WhoamiLine { listener: None, .. }
+                    | Msg::Gen(
+                        GenMsg::Marks {
+                            tainted: Some(false),
+                            pinned: false,
+                            good: false,
+                        } | GenMsg::Check { ms: None, .. }
+                            | GenMsg::File { .. }
+                            | GenMsg::PlanFile { .. }
+                            | GenMsg::Source(GenSource::Other { .. })
+                    )
+                    | Msg::Change(ChangeMsg::Operation { .. } | ChangeMsg::Digest { .. })
             );
             assert!(cjk(&zh) || same_in_both, "untranslated: {zh}");
             assert!(!zh.contains('\n'), "one line: {zh:?}");
