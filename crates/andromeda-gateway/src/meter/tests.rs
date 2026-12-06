@@ -246,10 +246,13 @@ fn keys_of(record: &ModelUsageRecord) -> Vec<LedgerKey> {
             year: chrono::Datelike::year(&day),
             month: chrono::Datelike::month(&day),
         },
-        LedgerKey::UnattributedDay(day),
     ];
-    if let Some(origin) = record.origin {
-        keys.push(LedgerKey::OriginDay(origin.to_owned(), day));
+    // A session's requests are not the unattributed day's (#216 review).
+    if !matches!(record.attribution, Attribution::Session { .. }) {
+        keys.push(LedgerKey::UnattributedDay(day));
+    }
+    if let Some(origin) = &record.origin {
+        keys.push(LedgerKey::OriginDay(origin.clone(), day));
     }
     keys
 }
@@ -359,6 +362,16 @@ fn rig(budgets: Budgets, config: &GatewayConfig) -> Rig {
 
 /// The rig with `limit` for audit and ledger writes.
 fn rig_timed(budgets: Budgets, config: &GatewayConfig, limit: Duration) -> Rig {
+    rig_full(budgets, config, limit, None)
+}
+
+/// The rig, with mode A's sessions if given.
+fn rig_full(
+    budgets: Budgets,
+    config: &GatewayConfig,
+    limit: Duration,
+    sessions: Option<Arc<dyn SessionLookup>>,
+) -> Rig {
     let upstream = FakeUpstream::new();
     let ledger = Arc::new(FakeLedger::default());
     let now = Arc::new(Mutex::new(new_years_eve()));
@@ -370,7 +383,11 @@ fn rig_timed(budgets: Budgets, config: &GatewayConfig, limit: Duration) -> Rig {
         budgets,
         config,
     )
-    .with_write_timeout(limit)
+    .with_write_timeout(limit);
+    let metering = match sessions {
+        Some(sessions) => metering.with_sessions(sessions),
+        None => metering,
+    }
     .with_clock({
         let now = Arc::clone(&now);
         Arc::new(move || *now.lock().unwrap())
@@ -584,7 +601,7 @@ async fn a_token_budget_counts_its_own_requests() {
     beat.token = token.clone();
     let first = ask(&rig.metering, admitted(&models, &beat)).await;
     assert_eq!(first.status, 200);
-    assert_eq!(rig.ledger.records()[0].origin, Some("heartbeat"));
+    assert_eq!(rig.ledger.records()[0].origin.as_deref(), Some("heartbeat"));
     let second = ask(&rig.metering, admitted(&models, &beat)).await;
     assert_eq!(second.status, 429);
     assert_eq!(second.body["details"]["scope"], "token");
@@ -1461,6 +1478,275 @@ async fn drain_waits_for_records_on_their_way() {
     assert_eq!(rig.audit.of("model.request").len(), 1);
 }
 
+/// `andromedad`'s sessions, as T02 would judge them.
+#[derive(Default)]
+struct FakeSessions {
+    verdicts: Mutex<HashMap<andromeda_core::SessionId, SessionVerdict>>,
+    calls: AtomicUsize,
+    /// Who named each session asked about.
+    named_by: Mutex<Vec<NamedBy>>,
+    /// The store cannot answer.
+    unavailable: AtomicBool,
+}
+
+impl SessionLookup for FakeSessions {
+    fn model_call(
+        &self,
+        session: andromeda_core::SessionId,
+        by: NamedBy,
+        _: &ProviderId,
+        _: Option<&str>,
+        _: Option<andromeda_core::ModelPurpose>,
+        _: DateTime<Utc>,
+    ) -> Result<SessionVerdict, LookupError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.named_by.lock().unwrap().push(by);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(LookupError::Unavailable(
+                "the session store is unreadable".to_owned(),
+            ));
+        }
+        self.verdicts
+            .lock()
+            .unwrap()
+            .get(&session)
+            .cloned()
+            .ok_or_else(|| LookupError::Refused("no such open session".to_owned()))
+    }
+}
+
+fn session_rig(budgets: Budgets, config: &GatewayConfig) -> (Rig, Arc<FakeSessions>) {
+    let sessions = Arc::new(FakeSessions::default());
+    let rig = rig_full(
+        budgets,
+        config,
+        crate::audit::WRITE_TIMEOUT,
+        Some(Arc::clone(&sessions) as Arc<dyn SessionLookup>),
+    );
+    (rig, sessions)
+}
+
+/// T05-16 (§4.7 mode A): a request that names its session is judged by
+/// T02 for that session and counted for it, with its origin's day budget
+/// and its grants, but not the budget of requests without a session.
+#[tokio::test]
+async fn a_session_request_is_judged_and_counted_for_its_session() {
+    let (rig, sessions) = session_rig(
+        Budgets {
+            unattributed_daily: requests(0),
+            origin_daily: [("channel".to_owned(), requests(1))].into(),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    let session = andromeda_core::SessionId::new();
+    let grant = andromeda_core::CapabilityId::new();
+    sessions.verdicts.lock().unwrap().insert(
+        session,
+        SessionVerdict::Allow {
+            origin: Some("channel".to_owned()),
+            grants: vec![grant],
+        },
+    );
+    let models = models(ROUTES, None);
+    let text = session.to_string();
+    let headers = [
+        ("x-andromeda-session", text.as_str()),
+        ("x-andromeda-purpose", "plan"),
+    ];
+    // Not a routed model: in a session T02 decides, not the routes.
+    let ask_session = Ask {
+        headers: &headers,
+        ..chat("claude-unrouted")
+    };
+    let answer = ask(&rig.metering, admitted(&models, &ask_session)).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let record = rig.ledger.records().pop().unwrap();
+    assert_eq!(
+        record.attribution,
+        Attribution::Session {
+            session,
+            origin: Some("channel".to_owned()),
+            grants: vec![grant],
+        }
+    );
+    assert_eq!(record.origin.as_deref(), Some("channel"));
+    let audited = rig.audit.of("model.request").pop().unwrap();
+    assert_eq!(audited.session, Some(session));
+    assert_eq!(audited.data["attribution"], "session");
+    assert_eq!(audited.data["session"], text);
+    assert_eq!(audited.data["purpose"], "plan");
+    // The origin's day budget (1) now refuses the next one.
+    let second = ask(&rig.metering, admitted(&models, &ask_session)).await;
+    assert_eq!(second.status, 429);
+    assert_eq!(second.body["details"]["scope"], "origin_day");
+    assert_eq!(second.body["details"]["origin"], "channel");
+}
+
+/// Adversarial (§4.7): a header that names no valid session is refused,
+/// never taken as "no session", so a wrong header cannot slip a request
+/// past its session's budget; nothing is forwarded or charged.
+#[tokio::test]
+async fn a_wrong_session_header_is_refused_never_dropped() {
+    let (rig, _sessions) = session_rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let unknown = andromeda_core::SessionId::new().to_string();
+    for value in [unknown.as_str(), "not-a-session", ""] {
+        let headers = [("x-andromeda-session", value)];
+        let request = Ask {
+            headers: &headers,
+            ..chat("claude-a")
+        };
+        let answer = ask(&rig.metering, admitted(&models, &request)).await;
+        assert_eq!(
+            (answer.status, &answer.body["details"]["reason"]),
+            (403, &json!("session_invalid")),
+            "{value:?}"
+        );
+    }
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.ledger.records().len(), 0);
+    let headers = [
+        ("x-andromeda-session", unknown.as_str()),
+        ("x-andromeda-purpose", "dreaming"),
+    ];
+    let request = Ask {
+        headers: &headers,
+        ..chat("claude-a")
+    };
+    let answer = ask(&rig.metering, admitted(&models, &request)).await;
+    assert_eq!(
+        (answer.status, &answer.body["details"]["reason"]),
+        (400, &json!("purpose"))
+    );
+}
+
+/// T02's refusals keep its reason: a session budget used up is a 429 with
+/// T02's details and one `budget.exceeded` for the session; anything else
+/// is a 403. The provider's own whitelist holds before T02 is asked.
+#[tokio::test]
+async fn t02_refusals_keep_their_reason() {
+    let (rig, sessions) = session_rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let spent = andromeda_core::SessionId::new();
+    let barred = andromeda_core::SessionId::new();
+    let details: serde_json::Map<String, Value> = [
+        ("scope".to_owned(), json!("session")),
+        ("key".to_owned(), json!(spent.to_string())),
+        ("dimension".to_owned(), json!("tokens_out")),
+        ("limit".to_owned(), json!(5_000_000)),
+        ("used".to_owned(), json!(5_000_001)),
+    ]
+    .into_iter()
+    .collect();
+    sessions.verdicts.lock().unwrap().extend([
+        (
+            spent,
+            SessionVerdict::Deny {
+                code: "budget_exhausted".to_owned(),
+                message: "the session's tokens_out budget is used up".to_owned(),
+                details: Some(details),
+            },
+        ),
+        (
+            barred,
+            SessionVerdict::Deny {
+                code: "model_not_granted".to_owned(),
+                message: "the envelope does not allow this model".to_owned(),
+                details: None,
+            },
+        ),
+    ]);
+    // `admitted` copies the headers, so they need only live for the call.
+    let ask_as = |session: &andromeda_core::SessionId, model: &str| {
+        let text = session.to_string();
+        let headers = [("x-andromeda-session", text.as_str())];
+        admitted(
+            &models,
+            &Ask {
+                headers: &headers,
+                ..chat(model)
+            },
+        )
+    };
+    for _ in 0..2 {
+        let answer = ask(&rig.metering, ask_as(&spent, "claude-a")).await;
+        assert_eq!(answer.status, 429);
+        assert_eq!(answer.body["error"], "budget_exhausted");
+        assert_eq!(answer.body["details"]["reason"], "budget_exhausted");
+        assert_eq!(answer.body["details"]["scope"], "session");
+    }
+    let answer = ask(&rig.metering, ask_as(&barred, "claude-a")).await;
+    assert_eq!(
+        (answer.status, &answer.body["details"]["reason"]),
+        (403, &json!("model_not_granted"))
+    );
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let exceeded = rig.audit.of("budget.exceeded");
+    assert_eq!(exceeded.len(), 1, "once per scope, key and dimension");
+    assert_eq!(exceeded[0].session, Some(spent));
+    assert_eq!(exceeded[0].data["scope"], "session");
+    let refused = rig.audit.of("model.request");
+    assert!(
+        refused
+            .iter()
+            .any(|entry| entry.data["reason"] == "model_not_granted")
+    );
+    // The provider's own whitelist first: T02 is not asked.
+    let asked = sessions.calls.load(Ordering::SeqCst);
+    let answer = ask(&rig.metering, ask_as(&spent, "gpt-elsewhere")).await;
+    assert_eq!(
+        (answer.status, &answer.body["details"]["reason"]),
+        (403, &json!("model_not_allowed"))
+    );
+    assert_eq!(sessions.calls.load(Ordering::SeqCst), asked);
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
+}
+
+/// `[gateway] require_session` (after L8): a request without a session is
+/// refused; the gateway's own probes are not requests of a session.
+#[tokio::test]
+async fn require_session_refuses_requests_without_one() {
+    let config = GatewayConfig {
+        require_session: true,
+        ..GatewayConfig::default()
+    };
+    let (rig, sessions) = session_rig(Budgets::default(), &config);
+    let models = models(ROUTES, None);
+    let answer = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(
+        (answer.status, &answer.body["details"]["reason"]),
+        (403, &json!("session_required"))
+    );
+    let session = andromeda_core::SessionId::new();
+    sessions.verdicts.lock().unwrap().insert(
+        session,
+        SessionVerdict::Allow {
+            origin: None,
+            grants: Vec::new(),
+        },
+    );
+    let text = session.to_string();
+    let headers = [("x-andromeda-session", text.as_str())];
+    let named = Ask {
+        headers: &headers,
+        ..chat("claude-a")
+    };
+    assert_eq!(
+        ask(&rig.metering, admitted(&models, &named)).await.status,
+        200
+    );
+    let mut probe = chat("claude-a");
+    probe.token.label = TokenLabel::Probe;
+    let response = rig
+        .metering
+        .probe(admitted(&models, &probe), Principal::Operator)
+        .await;
+    assert_eq!(response.status().as_u16(), 200);
+}
+
 /// T05-14 (#213 review): a reload's budgets apply to the next request at
 /// once, and the requests in flight still count against them; the counts
 /// are not reset with the limits.
@@ -1495,4 +1781,223 @@ async fn new_budgets_apply_at_once_and_in_flight_requests_still_count() {
     hold.notify_waiters();
     assert_eq!(first.await.unwrap(), 200);
     assert_eq!(second.await.unwrap(), 200);
+}
+
+/// Adversarial (#216 review): a heartbeat run's token cannot name a session
+/// of another origin (or none) to escape the heartbeat day budget; naming a
+/// heartbeat session keeps it. andromedad is told which token named the
+/// session, to refuse one it may not name.
+#[tokio::test]
+async fn a_heartbeat_token_keeps_its_origin_whatever_session_it_names() {
+    let (rig, sessions) = session_rig(
+        Budgets {
+            origin_daily: [("heartbeat".to_owned(), requests(1))].into(),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    );
+    let models = models(ROUTES, None);
+    let chat_session = andromeda_core::SessionId::new();
+    let bare_session = andromeda_core::SessionId::new();
+    let beat_session = andromeda_core::SessionId::new();
+    sessions.verdicts.lock().unwrap().extend([
+        (
+            chat_session,
+            SessionVerdict::Allow {
+                origin: Some("channel".to_owned()),
+                grants: Vec::new(),
+            },
+        ),
+        (
+            bare_session,
+            SessionVerdict::Allow {
+                origin: None,
+                grants: Vec::new(),
+            },
+        ),
+        (
+            beat_session,
+            SessionVerdict::Allow {
+                origin: Some("heartbeat".to_owned()),
+                grants: Vec::new(),
+            },
+        ),
+    ]);
+    let token = heartbeat(None);
+    let as_beat = |session: &andromeda_core::SessionId| {
+        let text = session.to_string();
+        let headers = [("x-andromeda-session", text.as_str())];
+        admitted(
+            &models,
+            &Ask {
+                headers: &headers,
+                token: token.clone(),
+                ..chat("claude-a")
+            },
+        )
+    };
+    for session in [chat_session, bare_session] {
+        let answer = ask(&rig.metering, as_beat(&session)).await;
+        assert_eq!(
+            (answer.status, &answer.body["details"]["reason"]),
+            (403, &json!("session_invalid")),
+            "{session}"
+        );
+    }
+    assert_eq!(rig.upstream.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.ledger.records().len(), 0);
+    let first = ask(&rig.metering, as_beat(&beat_session)).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let second = ask(&rig.metering, as_beat(&beat_session)).await;
+    assert_eq!(second.status, 429);
+    assert_eq!(second.body["details"]["scope"], "origin_day");
+    assert_eq!(second.body["details"]["origin"], "heartbeat");
+    // Allowed by andromedad, refused by the gateway's own budget: still the
+    // session's, in both records (#216 re-review).
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let refused = rig
+        .audit
+        .of("model.request")
+        .into_iter()
+        .find(|entry| entry.data["status"] == 429)
+        .unwrap();
+    assert_eq!(refused.session, Some(beat_session));
+    assert_eq!(refused.data["attribution"], "session");
+    let exceeded = rig.audit.of("budget.exceeded");
+    assert_eq!(exceeded.len(), 1);
+    assert_eq!(exceeded[0].session, Some(beat_session));
+    let named = sessions.named_by.lock().unwrap().clone();
+    assert!(
+        named
+            .iter()
+            .all(|by| by.label == TokenLabel::Heartbeat && by.token == token.id),
+        "{named:?}"
+    );
+}
+
+/// #216 review: a refusal is audited as a session's only once andromedad
+/// confirmed it (T02's verdict); before that the header is only what was
+/// claimed. A lookup andromedad cannot answer is 503, not a refusal of the
+/// session.
+#[tokio::test]
+async fn only_a_confirmed_session_is_audited_as_one() {
+    let (rig, sessions) = session_rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let someone_elses = andromeda_core::SessionId::new();
+    let barred = andromeda_core::SessionId::new();
+    sessions.verdicts.lock().unwrap().insert(
+        barred,
+        SessionVerdict::Deny {
+            code: "model_not_granted".to_owned(),
+            message: "the envelope does not allow this model".to_owned(),
+            details: None,
+        },
+    );
+    let ask_as = |session: &andromeda_core::SessionId| {
+        let text = session.to_string();
+        let headers = [
+            ("x-andromeda-session", text.as_str()),
+            ("x-andromeda-purpose", "<script>"),
+        ];
+        admitted(
+            &models,
+            &Ask {
+                headers: &headers,
+                ..chat("claude-a")
+            },
+        )
+    };
+    let refused = ask(&rig.metering, ask_as(&someone_elses)).await;
+    assert_eq!(
+        refused.status, 400,
+        "an unreadable purpose is refused first"
+    );
+    let text = someone_elses.to_string();
+    let headers = [("x-andromeda-session", text.as_str())];
+    let claimed = Ask {
+        headers: &headers,
+        ..chat("claude-a")
+    };
+    let refused = ask(&rig.metering, admitted(&models, &claimed)).await;
+    assert_eq!(refused.body["details"]["reason"], "session_invalid");
+    let barred_text = barred.to_string();
+    let headers = [("x-andromeda-session", barred_text.as_str())];
+    let denied = Ask {
+        headers: &headers,
+        ..chat("claude-a")
+    };
+    let answer = ask(&rig.metering, admitted(&models, &denied)).await;
+    assert_eq!(answer.body["details"]["reason"], "model_not_granted");
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let entries = rig.audit.of("model.request");
+    let invalid = entries
+        .iter()
+        .find(|entry| entry.data["reason"] == "session_invalid")
+        .unwrap();
+    assert_eq!(invalid.session, None);
+    assert_eq!(invalid.data["attribution"], "unattributed");
+    assert_eq!(invalid.data["claimed_session"], text);
+    let confirmed = entries
+        .iter()
+        .find(|entry| entry.data["reason"] == "model_not_granted")
+        .unwrap();
+    assert_eq!(confirmed.session, Some(barred));
+    assert_eq!(confirmed.data["claimed_session"], Value::Null);
+    assert!(
+        entries.iter().all(|entry| entry.data["purpose"].is_null()),
+        "a purpose that is not T02's name is not written"
+    );
+
+    sessions.unavailable.store(true, Ordering::SeqCst);
+    let answer = ask(&rig.metering, admitted(&models, &denied)).await;
+    assert_eq!(
+        (answer.status, &answer.body["details"]["reason"]),
+        (503, &json!("session_lookup"))
+    );
+}
+
+/// #216 review: T02's `budget_exhausted` may carry no details; each
+/// session's is still audited once, not only the first session's.
+#[tokio::test]
+async fn each_sessions_used_up_budget_is_audited() {
+    let (rig, sessions) = session_rig(Budgets::default(), &GatewayConfig::default());
+    let models = models(ROUTES, None);
+    let first = andromeda_core::SessionId::new();
+    let second = andromeda_core::SessionId::new();
+    for session in [first, second] {
+        sessions.verdicts.lock().unwrap().insert(
+            session,
+            SessionVerdict::Deny {
+                code: "budget_exhausted".to_owned(),
+                message: "the session's budget is used up".to_owned(),
+                details: None,
+            },
+        );
+    }
+    for session in [first, second, first] {
+        let text = session.to_string();
+        let headers = [("x-andromeda-session", text.as_str())];
+        let request = Ask {
+            headers: &headers,
+            ..chat("claude-a")
+        };
+        assert_eq!(
+            ask(&rig.metering, admitted(&models, &request)).await.status,
+            429
+        );
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let exceeded: Vec<Option<andromeda_core::SessionId>> = rig
+        .audit
+        .of("budget.exceeded")
+        .iter()
+        .map(|entry| entry.session)
+        .collect();
+    assert_eq!(exceeded, [Some(first), Some(second)]);
 }

@@ -25,6 +25,6 @@ pub use reason::ReasonCode;
 pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
 pub use template::{
     EnvelopeRequest, EnvelopeSpec, GrantAllocation, GrantSpec, ParentFacts, TemplateError,
-    envelope_spec,
+    envelope_spec, template_budget,
 };
 pub use v1::{DecisionEffect, EvaluationContext, PolicyDecision, PolicyEngine, PolicySet};
