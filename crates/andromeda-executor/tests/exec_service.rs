@@ -492,6 +492,7 @@ async fn world_custom(
         tool_account: "agent".into(),
         tool_home: root.join("ws/.home"),
         kernel_uid: 950,
+        egress: None,
     };
     let mut config = config;
     edit(&mut config);
@@ -575,6 +576,7 @@ fn authorize(w: &World, action: &Action, decided_at: DateTime<Utc>) -> (SessionI
             posture_digest: w.ctx.posture_digest(),
             consumed_by: None,
             granted_personal: vec![],
+            egress_hosts: vec!["registry.npmjs.org".into()],
         },
     );
     ids
@@ -922,6 +924,7 @@ fn config_like(w: &World) -> ExecConfig {
         tool_account: "agent".into(),
         tool_home: w.root.join("ws/.home"),
         kernel_uid: 950,
+        egress: None,
     }
 }
 
@@ -1966,4 +1969,185 @@ async fn a_personal_posture_without_mounts_starts_without_hiding() {
         assert!(!attestation.features.contains(&hidden));
         assert_eq!(last_exit(&events).exit_code, Some(0));
     }
+}
+
+/// `allowlist` and `full` executions get a proxy credential of their own:
+/// the envelope's hosts for an authorized `allowlist`, any host for
+/// `full`; it is void once the process ends (T06 §4.9.3).
+#[tokio::test]
+async fn proxied_executions_get_a_credential_that_dies_with_them() {
+    use andromeda_executor::egress::{CredentialTable, EgressGrant};
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+    })
+    .await;
+    let mut action = execute(&w, "sleep", &[]);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let ids = authorize(&w, &action, Utc::now());
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await
+        .unwrap();
+    while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    let url = spawned.env["HTTPS_PROXY"].clone();
+    assert_eq!(spawned.env["http_proxy"], url);
+    let rest = url.strip_prefix("http://").unwrap();
+    let (user, rest) = rest.split_once(':').unwrap();
+    let (password, listen) = rest.split_once('@').unwrap();
+    assert_eq!(
+        (user, listen),
+        (
+            format!("exec-{}", spawned.spawn_id).as_str(),
+            "127.0.0.1:7780"
+        )
+    );
+    let holder = table.authenticate(user, password).unwrap();
+    assert_eq!(
+        holder.grant,
+        EgressGrant::Hosts(vec!["registry.npmjs.org".into()])
+    );
+    w.service
+        .signal(
+            spawned.spawn_id,
+            Principal::Harness,
+            Signal::Term,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    assert!(table.authenticate(user, password).is_none());
+    let finished = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == "exec.finished")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        finished.data["egress"],
+        serde_json::json!({"connections": 0, "bytes": 0, "denied": 0})
+    );
+    // `exec.started` counts the snapshot's hosts (#158 review: always 0).
+    let started = w.audit.events.lock().unwrap()[0].clone();
+    assert_eq!(started.data["network"]["allow_hosts"], serde_json::json!(1));
+
+    // `none` gets no proxy variables; `full` gets a credential for any host.
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &[]), None),
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    assert!(!spawned.env.contains_key("HTTPS_PROXY"));
+}
+
+/// The #158 review, minor 3: `full` gets a credential for any host and an
+/// operator's `allowlist` one decided live; a start refused after its
+/// credential was issued (the call was consumed in the meantime) leaves no
+/// live credential behind.
+#[tokio::test]
+async fn credentials_follow_the_need_and_die_with_a_refused_start() {
+    use andromeda_executor::egress::{CredentialTable, EgressGrant};
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+    })
+    .await;
+    for (need, grant, allow_hosts) in [
+        (NetworkNeed::Full, EgressGrant::Any, serde_json::Value::Null),
+        (
+            NetworkNeed::Allowlist,
+            EgressGrant::Live,
+            serde_json::Value::Null,
+        ),
+    ] {
+        let mut action = execute(&w, "sleep", &[]);
+        if let Action::Execute { network, .. } = &mut action {
+            *network = need;
+        }
+        let mut stream = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .unwrap();
+        while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+        let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+        let url = spawned.env["HTTPS_PROXY"].clone();
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        assert_eq!(table.authenticate(user, password).unwrap().grant, grant);
+        let started = w
+            .audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e.kind == "exec.started")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            started.data["network"]["allow_hosts"], allow_hosts,
+            "{need:?}"
+        );
+        w.service
+            .signal(
+                spawned.spawn_id,
+                Principal::Operator,
+                Signal::Term,
+                SignalTarget::Group,
+            )
+            .await
+            .unwrap();
+        collect(&mut stream).await;
+        assert!(table.authenticate(user, password).is_none(), "{need:?}");
+    }
+    assert_eq!(table.live_count(), 0);
+
+    let mut action = execute(&w, "sleep", &[]);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let ids = authorize(&w, &action, Utc::now());
+    w.calls.steal.store(true, Ordering::SeqCst);
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await;
+    w.calls.steal.store(false, Ordering::SeqCst);
+    assert!(refused.is_err());
+    assert_eq!(table.live_count(), 0, "the issued credential was revoked");
 }
