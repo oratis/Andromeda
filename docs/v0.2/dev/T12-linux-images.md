@@ -579,7 +579,7 @@ images/linux/vm/build-disk.sh --arch amd64|arm64 --profile cli|gui --rootfs <roo
 
 1. 以 root 把 tar 解到暂存目录（保留数字属主）；取出 `/boot/vmlinuz-*`、`/boot/initrd.img-*`；
 2. `--format disk`：组装 ESP 暂存目录，`systemd-repart --empty=create --size=<3G|5G> --definitions=images/linux/vm/repart.d --root=<暂存> --seed=<固定值> <out>.raw`，
-   再 `qemu-img convert -f raw -O qcow2 -c` 得到 `andromeda-<v>-<profile>-<arch>.qcow2`；raw 压成 `.raw.zst`（发布资产单文件上限 2 GiB，见现有 `release-beta.yml`）；
+   再 `qemu-img convert -f raw -O qcow2 -c` 得到 `andromeda-<v>-<profile>-<arch>.qcow2`；raw 压成 `.raw.zst`（发布资产单文件上限 2 GiB，见 [T17 §4.8.5](./T17-tests-ci-release.md#485-releaseyml)）；
 3. `--format direct`（microVM 平台）：`…-rootfs.ext4`（`mkfs.ext4 -L andromeda-root -d <暂存>`，稀疏）、`…-vmlinuz`、`…-initrd.img`、
    `…-cmdline.txt`（`console=ttyS0 root=LABEL=andromeda-root rw`，arm64 用 `ttyAMA0`）；amd64 另出未压缩 ELF `…-vmlinux`，供只接受 ELF 的 VMM（如 Firecracker，待核实）；
 4. `--format macos`（只用于 `gui` arm64，T14 的直接引导）：输出到 `images/out/macos-arm64/`：`Image`（arm64 未压缩内核）、`initrd.img`、
@@ -896,6 +896,8 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 **分工。**
 - T12-14，现在就能做：收集、清单、注解，以及 `images.yml` 里每次提交的 `:sha-<短号>-sources` 和 `:edge-sources`。
 - T17-14（Q9 发布签名已决定，仓库所有者 2026-12-06：“全部按照推荐进行”）：发布流程里的 `release.yml` `sources` job、`:<版本>-sources`、VM 的源码、发布资产后备与签名。
+
+  现状：`release.yml` 已有（T17 §4.8.5），`sources` job 还没有，因为它要用的收集还没有实现；T12-14 的收集脚本就绪后，按上面“先源码，后镜像”的顺序接进 `release` job。
 
 ### 4.14 失败路径
 

@@ -1,0 +1,95 @@
+name: Image checks
+description: >-
+  The checks a built Linux image passes before anything publishes it (T17 §4.8.2, T12 §6):
+  size and layer budget, no display packages (cli), the setuid/setgid and secret scans,
+  the SBOM and its content checks, and the container boot test. images.yml and
+  release.yml both run this action, so a release runs exactly the checks every commit does.
+  Reports go to out/reports/, the SBOM to out/sbom/andromeda-<profile>-<arch>.spdx.json.
+
+inputs:
+  image:
+    description: The image, loaded in the local Docker engine (a tag or an image@digest reference)
+    required: true
+  profile:
+    description: cli or gui
+    required: true
+  arch:
+    description: amd64 or arm64
+    required: true
+  test-prefix:
+    description: Prefix of the containers and volumes the tests create (ANDROMEDA_TEST_PREFIX)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Size and layer budget (G-A3)
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PROFILE: ${{ inputs.profile }}
+        ARCH: ${{ inputs.arch }}
+      run: |
+        mkdir -p out/reports out/sbom
+        tests/images/test-layer-budget.sh image "$IMAGE" --profile "$PROFILE" --arch "$ARCH" \
+          --report out/reports/layer-budget.json | tee out/reports/layer-budget.txt
+    - name: No display packages (G-F1)
+      if: inputs.profile == 'cli'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        ANDROMEDA_TEST_PREFIX: ${{ inputs.test-prefix }}
+      run: tests/images/test-display-packages.sh "$IMAGE" | tee out/reports/display-packages.txt
+    - name: setuid and setgid allowlist
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        ANDROMEDA_TEST_PREFIX: ${{ inputs.test-prefix }}
+      run: tests/images/test-setuid.sh "$IMAGE" | tee out/reports/setuid.txt
+    - name: Secret scan
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        ANDROMEDA_TEST_PREFIX: ${{ inputs.test-prefix }}
+      run: tests/images/test-secrets.sh "$IMAGE" | tee out/reports/secrets.txt
+    - name: Install syft (pinned version, checksum verified)
+      shell: bash
+      run: tests/ci/install-syft.sh "$RUNNER_TEMP/syft"
+    - name: SBOM (SPDX JSON, T12 §4.13)
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PROFILE: ${{ inputs.profile }}
+        ARCH: ${{ inputs.arch }}
+        SYFT_CHECK_FOR_APP_UPDATE: "false"
+      run: |
+        "$RUNNER_TEMP/syft/syft" scan "docker:$IMAGE" --quiet \
+          --output "spdx-json=out/sbom/andromeda-$PROFILE-$ARCH.spdx.json"
+    - name: SBOM content and licence notices
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PROFILE: ${{ inputs.profile }}
+        ARCH: ${{ inputs.arch }}
+        ANDROMEDA_TEST_PREFIX: ${{ inputs.test-prefix }}
+      run: |
+        tests/images/test-sbom.sh "$IMAGE" "out/sbom/andromeda-$PROFILE-$ARCH.spdx.json" \
+          | tee out/reports/sbom.txt
+    # Not yet here (T17 §4.8.2 lists it): the G-E2 LISA-side conformance run
+    # needs integrations/lisa/conformance/run.mjs and tests/policy-mapping.toml (T17-10).
+    - name: Container boot (pending until the image has andromeda-init, T04-7)
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        PROFILE: ${{ inputs.profile }}
+        ARCH: ${{ inputs.arch }}
+        ANDROMEDA_TEST_PREFIX: ${{ inputs.test-prefix }}
+      run: |
+        status=0
+        sudo --preserve-env=ANDROMEDA_TEST_PREFIX tests/images/test-container-boot.sh "$IMAGE" 2>&1 \
+          | tee out/reports/container-boot.txt || status=$?
+        if [[ $status == 77 ]]; then
+          echo "::notice title=Container boot test pending::The $PROFILE/$ARCH image has no andromeda-init yet (T04-7); test-container-boot.sh runs once it does."
+        elif [[ $status != 0 ]]; then
+          exit "$status"
+        fi
