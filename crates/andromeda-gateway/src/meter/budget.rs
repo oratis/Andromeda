@@ -373,8 +373,8 @@ pub struct BudgetReport {
     pub origin: Option<String>,
     /// The finite limits only.
     pub limit: BTreeMap<&'static str, u64>,
-    /// `requests`, `tokens_in`, `tokens_out`, `cost_usd_micros`; requests
-    /// in flight count in `requests`.
+    /// Every dimension of T01 `Usage`; requests in flight count in
+    /// `requests`.
     pub used: BTreeMap<&'static str, u64>,
     /// The first dimension used up, if any.
     pub exhausted: Option<&'static str>,
@@ -399,12 +399,23 @@ fn finite(budget: &Budget) -> BTreeMap<&'static str, u64> {
 }
 
 /// The global budgets that have a limit, with their use at `now`.
+/// The ledger gave fewer totals than were asked for (#201's rule: fail
+/// closed, never "nothing used").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortTotals;
+
+/// The budgets' state for `GET /v2/usage`. The in-flight counts are locked
+/// before the ledger is read, as `precheck` does: a request settling in
+/// between is then counted (perhaps twice), never missed (#212 review).
+///
+/// # Errors
+/// [`ShortTotals`] when the ledger answers fewer totals than asked.
 pub(super) fn report(
     budgets: &Budgets,
     counts: &Arc<Mutex<Counts>>,
     ledger: &dyn UsageLedger,
     now: DateTime<Utc>,
-) -> Vec<BudgetReport> {
+) -> Result<Vec<BudgetReport>, ShortTotals> {
     let today = now.date_naive();
     let day = today.format("%Y-%m-%d").to_string();
     let (year, month) = (today.year(), today.month());
@@ -462,18 +473,21 @@ pub(super) fn report(
     }
     scopes.retain(|scope| *scope.5 != Budget::default());
     let keys: Vec<LedgerKey> = scopes.iter().map(|scope| scope.4.clone()).collect();
+    let guard = counts.lock().unwrap_or_else(PoisonError::into_inner);
     let totals = if keys.is_empty() {
         Vec::new()
     } else {
         ledger.totals(&keys)
     };
-    let guard = counts.lock().unwrap_or_else(PoisonError::into_inner);
-    scopes
+    if totals.len() < keys.len() {
+        return Err(ShortTotals);
+    }
+    Ok(scopes
         .into_iter()
         .enumerate()
         .map(
             |(index, (scope, key, origin, count, _, budget, resets_at))| {
-                let mut used = totals.get(index).cloned().unwrap_or_default();
+                let mut used = totals[index].clone();
                 if let Some(count) = count {
                     used.requests = used
                         .requests
@@ -487,16 +501,22 @@ pub(super) fn report(
                     exhausted: budget
                         .exhausted_by(&used)
                         .map(|which| dimension(which, budget, &used).0),
+                    // Every dimension a limit can name, so `exhausted`
+                    // always points at one of these.
                     used: [
+                        ("uses", used.uses),
                         ("requests", used.requests),
                         ("tokens_in", used.tokens_in),
                         ("tokens_out", used.tokens_out),
                         ("cost_usd_micros", used.cost_usd_micros),
+                        ("wall_seconds", used.wall_seconds),
+                        ("cpu_seconds", used.cpu_seconds),
+                        ("egress_bytes", used.egress_bytes),
                     ]
                     .into(),
                     resets_at: resets_at.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
                 }
             },
         )
-        .collect()
+        .collect())
 }

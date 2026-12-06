@@ -50,7 +50,7 @@ use crate::token::TokenLabel;
 use crate::upstream::{MakeTap, Outcome, Tap, TappedForward};
 use crate::usage::{Metered, Source, Tokens, UsageTap};
 
-pub use budget::{BudgetReport, Budgets, LedgerKey};
+pub use budget::{BudgetReport, Budgets, LedgerKey, ShortTotals};
 use budget::{Counts, InFlight};
 
 /// Mode A's header (§4.7); T05-16 reads it.
@@ -138,14 +138,17 @@ pub struct UsageRow {
     /// `{"session": …}` or `{"day": …}`.
     pub key: std::collections::BTreeMap<String, String>,
     pub requests: u64,
-    /// Requests that ended in an error status or another failure.
-    pub failed: u64,
+    /// Requests that ended in an error status or another failure. The
+    /// fields below are `None` when the ledger does not record them (T03's
+    /// hourly buckets hold `Usage` only): `null`, never a made-up 0
+    /// (#212 review).
+    pub failed: Option<u64>,
     pub tokens_in: u64,
     pub tokens_out: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
     /// Requests whose usage was estimated (§4.8.1).
-    pub estimated_requests: u64,
+    pub estimated_requests: Option<u64>,
     pub cost_usd_micros: u64,
 }
 
@@ -350,16 +353,21 @@ impl Metering {
     /// The global budgets with a limit, their use (the ledger's totals and
     /// the requests in flight) and when they reset: `GET /v2/usage`'s
     /// `budgets` (§4.11.4).
-    #[must_use]
-    pub fn budget_report(&self, now: DateTime<Utc>) -> Vec<BudgetReport> {
+    ///
+    /// # Errors
+    /// [`ShortTotals`] when the ledger answers fewer totals than
+    /// asked.
+    pub fn budget_report(&self, now: DateTime<Utc>) -> Result<Vec<BudgetReport>, ShortTotals> {
         let budgets = Arc::clone(&self.budgets.read().unwrap_or_else(PoisonError::into_inner));
         budget::report(&budgets, &self.counts, self.ledger.as_ref(), now)
     }
 
-    /// The ledger, for `GET /v2/usage`'s rows.
-    #[must_use]
-    pub fn ledger(&self) -> &dyn UsageLedger {
-        self.ledger.as_ref()
+    /// `GET /v2/usage`'s rows; only the ledger's reading side is shown.
+    ///
+    /// # Errors
+    /// When the ledger cannot be read.
+    pub fn usage_rows(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+        self.ledger.query(query)
     }
 
     /// Whether a ledger failure has closed the gateway.

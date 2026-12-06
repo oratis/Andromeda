@@ -106,6 +106,7 @@ fn the_provider_view_says_what_is_stored_never_the_key() {
     assert_eq!(find("openai")["secret_present"], false);
     assert_eq!(find("openai")["last_probe"], Value::Null);
     assert!(!view.to_string().contains(KEY), "no key in the view");
+    crate::golden::assert_golden("view_providers", &view);
     let degraded = providers(
         &models(ROUTES, None),
         &secrets,
@@ -149,6 +150,7 @@ fn the_route_view_checks_keys_now() {
         )
         .unwrap();
     let view = routes(&models, &findings, &secrets, &env, 17);
+    crate::golden::assert_golden("view_routes", &view);
     let codes: Vec<(String, String)> = view["warnings"]
         .as_array()
         .unwrap()
@@ -217,6 +219,8 @@ impl GatewayAudit for NoAudit {
 struct Rows {
     asked: Mutex<Vec<UsageQuery>>,
     broken: bool,
+    /// Answer one total fewer than asked.
+    short: bool,
 }
 
 impl UsageLedger for Rows {
@@ -225,6 +229,7 @@ impl UsageLedger for Rows {
     }
 
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
+        let keys = if self.short { &keys[1..] } else { keys };
         keys.iter()
             .map(|key| match key {
                 LedgerKey::Day(_) => Usage {
@@ -254,7 +259,7 @@ impl UsageLedger for Rows {
             UsageRow {
                 key: [("provider".to_owned(), "openai".to_owned())].into(),
                 requests: 14,
-                failed: 14,
+                failed: Some(14),
                 ..UsageRow::default()
             },
         ])
@@ -294,6 +299,11 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     assert_eq!(view["by"], "provider");
     assert_eq!(view["attribution"], "unattributed");
     assert_eq!(view["rows"][0]["cost_usd_micros"], Value::Null);
+    // What the ledger does not record is null, never 0 (#212 review).
+    assert_eq!(view["rows"][0]["failed"], Value::Null);
+    assert_eq!(view["rows"][0]["cache_read_tokens"], Value::Null);
+    assert_eq!(view["rows"][1]["failed"], 14);
+    crate::golden::assert_golden("view_usage", &view);
     assert_eq!(
         view["totals"],
         json!({"requests": 212, "failed": 14, "tokens_in": 1_800_000, "tokens_out": 92_000,
@@ -307,6 +317,10 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
         json!({"requests": 2000, "tokens_out": 1_000_000})
     );
     assert_eq!(day["used"]["requests"], 212);
+    // Every dimension a limit may name is in `used` (#212 review).
+    for dimension in ["uses", "wall_seconds", "cpu_seconds", "egress_bytes"] {
+        assert_eq!(day["used"][dimension], 0, "{dimension}");
+    }
     assert_eq!(day["exhausted"], Value::Null);
     assert_eq!(day["resets_at"], "2026-12-04T00:00:00Z");
     assert_eq!(
@@ -363,11 +377,16 @@ fn usage_questions_are_checked() {
         assert_eq!((error.status, error.code), (400, "bad_request"), "{query}");
     }
     let session = "session=7979a783-3202-4c37-81e0-5504bb5f6049";
+    // An allowlist (#212 review): the tool and the kernel are refused too.
     for (caller, query) in [
         (Principal::Viewer, "by=session"),
         (Principal::Viewer, session),
         (Principal::Harness, "by=session"),
         (Principal::Harness, session),
+        (Principal::Tool, "by=session"),
+        (Principal::Tool, session),
+        (Principal::Kernel, "by=session"),
+        (Principal::Kernel, session),
     ] {
         let error = usage(&rig, &models, Some(query), caller, now()).unwrap_err();
         assert_eq!(
@@ -393,4 +412,80 @@ fn usage_questions_are_checked() {
     }));
     let error = usage(&broken, &models, None, Principal::Operator, now()).unwrap_err();
     assert_eq!((error.status, error.code), (503, "storage_unavailable"));
+    // Fewer totals than asked: an error, never "nothing used" (#201's rule).
+    let short = metering(Arc::new(Rows {
+        short: true,
+        ..Rows::default()
+    }));
+    let error = usage(&short, &models, None, Principal::Operator, now()).unwrap_err();
+    assert_eq!((error.status, error.code), (500, "internal_error"));
+    assert_eq!(error.details.unwrap()["reason"], "ledger_totals");
+    // `until` alone: the window starts at that day's midnight.
+    let earlier = usage(
+        &rig,
+        &models,
+        Some("until=2026-12-01T12:00:00Z"),
+        Principal::Operator,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        earlier["window"],
+        json!({"since": "2026-12-01T00:00:00Z", "until": "2026-12-01T12:00:00Z"})
+    );
+    // A literal `+` in an offset is read as it is.
+    let plus = usage(
+        &rig,
+        &models,
+        Some("since=2026-12-03T10:00:00+01:00"),
+        Principal::Operator,
+        now(),
+    );
+    assert!(plus.is_ok());
+}
+
+/// #212 review: a probe recorded under the secret by another provider (an
+/// overlay provider sharing the name) is not this provider's; a provider
+/// that needs no key has no `secret_present`.
+#[test]
+fn a_probe_is_shown_only_for_its_provider() {
+    let (_temp, secrets) = store();
+    let name = SecretName::new("anthropic_api_key").unwrap();
+    secrets
+        .put(
+            name.clone(),
+            SecretValue::new(KEY.as_bytes().to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Tty,
+            now(),
+        )
+        .unwrap();
+    let updated = secrets.meta(&name).unwrap().updated_at;
+    secrets
+        .record_probe(
+            &name,
+            ProbeRecord {
+                at: now(),
+                provider: ProviderId::new("other").unwrap(),
+                ok: true,
+                http_status: Some(200),
+                latency_ms: Some(5),
+                error: None,
+            },
+            updated,
+        )
+        .unwrap();
+    let view = providers(&models(ROUTES, None), &secrets, 17, None);
+    let find = |id: &str| {
+        view["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find("anthropic")["secret_present"], true);
+    assert_eq!(find("anthropic")["last_probe"], Value::Null);
+    assert_eq!(find("local")["secret_present"], Value::Null);
 }
