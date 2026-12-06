@@ -815,8 +815,11 @@ fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliE
             let evidence = sanitize_line(details["evidence"].as_str().unwrap_or(""));
             // F04 §6.2.2 check 5: this shell has the flag every agent
             // process has, so the cause is its own environment.
-            let no_new_privs =
-                crate::privs::own() == Some(true) || evidence.contains("no_new_privs");
+            let no_new_privs = matches!(
+                crate::privs::chain(),
+                crate::privs::Chain::Set | crate::privs::Chain::Unknown
+            ) || evidence.contains("no_new_privs")
+                || evidence.contains("NoNewPrivs");
             Some((
                 exit::PRINCIPAL,
                 if no_new_privs {

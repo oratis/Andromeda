@@ -301,7 +301,7 @@
 [Doctor::NoProc] no /proc here
 [Doctor::NoNewPrivsClear] this shell does not run with no_new_privs
 [Doctor::NoNewPrivsSet] this shell runs with no_new_privs, as the agent's processes do: andromedad refuses every approval decision from it (fail closed). Usual causes: a container started with --security-opt no-new-privileges (its docker exec shells inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. Approve from a shell without it
-[Doctor::NoNewPrivsUnknown] the kernel does not report NoNewPrivs for this shell: andromedad refuses every approval decision from it
+[Doctor::NoNewPrivsUnknown] NoNewPrivs cannot be read for this shell or one of its parents: andromedad refuses every approval decision from it
 [Doctor::TerminalPrivate] this terminal is not writable by its group
 [Doctor::TerminalGroupWritable] other users may write to this terminal: run `mesg n`
 [Doctor::NoTerminal] not run from a terminal

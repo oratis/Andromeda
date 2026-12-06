@@ -938,8 +938,8 @@ fn doctor(message: &DoctorMsg) -> String {
                                      会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。\
                                      请换一个不带它的 shell 来批准"
             .to_owned(),
-        DoctorMsg::NoNewPrivsUnknown => "内核没有给出当前 shell 的 NoNewPrivs：andromedad 会拒绝从这里\
-                                         做出的每个批准决定"
+        DoctorMsg::NoNewPrivsUnknown => "读不到当前 shell 或其某个上级进程的 NoNewPrivs：andromedad 会拒绝\
+                                         从这里做出的每个批准决定"
             .to_owned(),
         DoctorMsg::TerminalPrivate => "当前终端的属组不可写".to_owned(),
         DoctorMsg::TerminalGroupWritable => "其他用户可以写入当前终端：运行 `mesg n`".to_owned(),

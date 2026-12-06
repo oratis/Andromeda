@@ -357,9 +357,9 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   在线程里读，孙进程占着管道也不会让 doctor 超时）并转述。`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty` 在两个分支都做。
 - **判定细节**：`approvals` 在最早的待定事项等了 300 秒（默认 10 分钟有效期的一半；不读部署配置里的实际有效期）以上时警告；`providers` 只看已启用且已录入 key 的服务商：没有 → `fail`，全部最近一次探测通过 → `pass`，
   全部失败 → `fail`，部分失败或尚未探测 → `warn`（F06 写“没有任何 ok 的服务商”为 `fail`；全都尚未探测时这里是 `warn`）；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
-  `approval_no_new_privs` 读本进程 `/proc/self/status` 的 `NoNewPrivs`（F04 §6.2.2 第 5 条：andromedad 拒绝来自带 `no_new_privs` 的进程的每个批准决定，agent 起的每个进程都带它）：
+  `approval_no_new_privs` 按 andromedad 的来源检查（#287）那样读本进程与沿 `PPid` 上溯的各级上级进程（至多 64 层，PID 1 与命名空间外的不读）的 `NoNewPrivs`（F04 §6.2.2 第 5 条：andromedad 拒绝来自带 `no_new_privs` 的进程的每个批准决定，agent 起的每个进程都带它）：
   为 0 时 `pass`；为 1 时 `warn`（不是 `fail`，其他功能照常），说明从这个 shell 做出的每个批准决定都会被拒（失败关闭），点名常见原因（以 `--security-opt no-new-privileges` 启动的容器，`docker exec` 进来的 shell 会继承；
-  从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；没有这一行时也是 `warn`（andromedad 同样拒绝）；没有 `/proc` 时 `skip`。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
+  从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
 - **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），

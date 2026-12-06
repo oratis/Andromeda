@@ -699,6 +699,14 @@ fn refusals_say_what_happened() {
              a systemd unit with NoNewPrivileges=. Approve from a shell without it.",
         ),
         (
+            403,
+            json!({"error": "forbidden", "message": "x",
+                   "details": {"reason": "agent_surface",
+                               "evidence": "/proc/77/status has no NoNewPrivs"}}),
+            4,
+            "this shell runs with no_new_privs",
+        ),
+        (
             409,
             json!({"error": "approval_digest_mismatch", "message": "x"}),
             6,

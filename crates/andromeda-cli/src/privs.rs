@@ -21,21 +21,112 @@ pub(crate) fn in_status(status: &str) -> Option<bool> {
         .map(|value| value != 0)
 }
 
-/// This process's `/proc/self/status`; `None` where there is no `/proc`
-/// (not Linux).
-pub(crate) fn own_status() -> Option<String> {
-    std::fs::read_to_string("/proc/self/status").ok()
+/// What the chain from this process up to PID 1 says, walked as
+/// andromedad's origin check walks it (#287): this process, then each
+/// parent by `PPid`, at most [`MAX_ANCESTORS`] of them; PID 1 and a
+/// parent outside this PID namespace (`PPid: 0`) end the walk unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chain {
+    /// No `/proc` here (not Linux): nothing can be told.
+    NoProc,
+    /// Every process read has the flag clear.
+    Clear,
+    /// One of them has it: every decision from here is refused.
+    Set,
+    /// A status that cannot be read, has no `NoNewPrivs` line, or an
+    /// ancestry too deep: andromedad refuses then too.
+    Unknown,
 }
 
-/// Whether this process runs with `no_new_privs`: `None` when it cannot
-/// be told.
-pub(crate) fn own() -> Option<bool> {
-    own_status().as_deref().and_then(in_status)
+/// How many ancestors are read, as #287 reads them.
+const MAX_ANCESTORS: usize = 64;
+
+/// [`Chain`] for this process.
+pub(crate) fn chain() -> Chain {
+    chain_in(std::path::Path::new("/proc"))
+}
+
+/// [`Chain`] read under `proc` (tests give a directory of their own).
+pub(crate) fn chain_in(proc: &std::path::Path) -> Chain {
+    if !proc.join("self").exists() {
+        return Chain::NoProc;
+    }
+    let mut pid = "self".to_owned();
+    for _ in 0..=MAX_ANCESTORS {
+        let Ok(status) = std::fs::read_to_string(proc.join(&pid).join("status")) else {
+            return Chain::Unknown;
+        };
+        match in_status(&status) {
+            None => return Chain::Unknown,
+            Some(true) => return Chain::Set,
+            Some(false) => {}
+        }
+        let parent = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        match parent {
+            None => return Chain::Unknown,
+            Some(0 | 1) => return Chain::Clear,
+            Some(parent) => pid = parent.to_string(),
+        }
+    }
+    Chain::Unknown
 }
 
 #[cfg(test)]
 mod tests {
-    use super::in_status;
+    use super::{Chain, chain_in, in_status};
+
+    /// A `/proc` of `(pid, NoNewPrivs, PPid)`; `self` is the first.
+    fn proc(entries: &[(&str, Option<u8>, u32)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (pid, flag, parent) in entries {
+            let path = dir.path().join(pid);
+            std::fs::create_dir_all(&path).unwrap();
+            let flag = flag.map_or_else(String::new, |f| format!("NoNewPrivs:\t{f}\n"));
+            std::fs::write(
+                path.join("status"),
+                format!("Name:\tx\n{flag}PPid:\t{parent}\n"),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_whole_chain_is_read_as_andromedad_reads_it() {
+        let clear = proc(&[("self", Some(0), 40), ("40", Some(0), 1)]);
+        assert_eq!(chain_in(clear.path()), Chain::Clear);
+        let parent = proc(&[("self", Some(0), 40), ("40", Some(1), 1)]);
+        assert_eq!(
+            chain_in(parent.path()),
+            Chain::Set,
+            "an ancestor with the flag"
+        );
+        let missing = proc(&[("self", Some(0), 40), ("40", None, 1)]);
+        assert_eq!(
+            chain_in(missing.path()),
+            Chain::Unknown,
+            "no NoNewPrivs line"
+        );
+        let gone = proc(&[("self", Some(0), 40)]);
+        assert_eq!(
+            chain_in(gone.path()),
+            Chain::Unknown,
+            "a parent that cannot be read"
+        );
+        let outside = proc(&[("self", Some(0), 0)]);
+        assert_eq!(
+            chain_in(outside.path()),
+            Chain::Clear,
+            "outside the namespace: unread"
+        );
+        let looping = proc(&[("self", Some(0), 40), ("40", Some(0), 40)]);
+        assert_eq!(chain_in(looping.path()), Chain::Unknown, "too deep");
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(chain_in(none.path()), Chain::NoProc);
+    }
 
     #[test]
     fn reads_the_flag_and_only_the_flag() {

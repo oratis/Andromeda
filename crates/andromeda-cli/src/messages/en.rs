@@ -1083,8 +1083,9 @@ fn doctor(message: &DoctorMsg) -> String {
                                      shells inherit it), or a terminal launched from a systemd \
                                      unit with NoNewPrivileges=. Approve from a shell without it"
             .to_owned(),
-        DoctorMsg::NoNewPrivsUnknown => "the kernel does not report NoNewPrivs for this shell: \
-                                         andromedad refuses every approval decision from it"
+        DoctorMsg::NoNewPrivsUnknown => "NoNewPrivs cannot be read for this shell or one of its \
+                                         parents: andromedad refuses every approval decision \
+                                         from it"
             .to_owned(),
         DoctorMsg::TerminalPrivate => "this terminal is not writable by its group".to_owned(),
         DoctorMsg::TerminalGroupWritable => {

@@ -678,14 +678,16 @@ fn approval_provenance(mountinfo: Option<&str>) -> Check {
 /// approval decision from a process with `no_new_privs`, the flag every
 /// process the agent starts has. This shell has it only when its own
 /// environment sets it; a warning, since everything else still works.
-/// `status` is this process's `/proc/self/status` (`None`: no `/proc`).
-fn approval_no_new_privs(status: Option<&str>) -> Check {
+/// `chain` is this process and its ancestors, as andromedad reads them;
+/// what cannot be read is unknown, a warning (only no `/proc` skips).
+fn approval_no_new_privs(chain: crate::privs::Chain) -> Check {
+    use crate::privs::Chain;
     let name = "approval_no_new_privs";
-    match status.map(crate::privs::in_status) {
-        None => check(name, Status::Skip, DoctorMsg::NoProc),
-        Some(Some(false)) => check(name, Status::Pass, DoctorMsg::NoNewPrivsClear),
-        Some(Some(true)) => check(name, Status::Warn, DoctorMsg::NoNewPrivsSet),
-        Some(None) => check(name, Status::Warn, DoctorMsg::NoNewPrivsUnknown),
+    match chain {
+        Chain::NoProc => check(name, Status::Skip, DoctorMsg::NoProc),
+        Chain::Clear => check(name, Status::Pass, DoctorMsg::NoNewPrivsClear),
+        Chain::Set => check(name, Status::Warn, DoctorMsg::NoNewPrivsSet),
+        Chain::Unknown => check(name, Status::Warn, DoctorMsg::NoNewPrivsUnknown),
     }
 }
 
@@ -734,7 +736,7 @@ fn local_checks() -> Vec<Check> {
     vec![
         cli_path(std::env::var_os("PATH").as_deref(), &expected),
         approval_provenance(mountinfo.as_deref()),
-        approval_no_new_privs(crate::privs::own_status().as_deref()),
+        approval_no_new_privs(crate::privs::chain()),
         operator_tty(terminal_mode()),
     ]
 }
@@ -1356,11 +1358,15 @@ mod tests {
         );
         assert_eq!(approval_provenance(None).status, Status::Skip);
         // F04 §6.2.2 check 5: warn, never fail; unknown warns too.
-        let nnp = |status| approval_no_new_privs(status).status;
-        assert_eq!(nnp(Some("Name:\tsh\nNoNewPrivs:\t1\n")), Status::Warn);
-        assert_eq!(nnp(Some("Name:\tsh\nNoNewPrivs:\t0\n")), Status::Pass);
-        assert_eq!(nnp(Some("Name:\tsh\n")), Status::Warn);
-        assert_eq!(nnp(None), Status::Skip);
+        let nnp = |chain| approval_no_new_privs(chain).status;
+        assert_eq!(nnp(crate::privs::Chain::Set), Status::Warn);
+        assert_eq!(nnp(crate::privs::Chain::Clear), Status::Pass);
+        assert_eq!(
+            nnp(crate::privs::Chain::Unknown),
+            Status::Warn,
+            "unknown is not a skip"
+        );
+        assert_eq!(nnp(crate::privs::Chain::NoProc), Status::Skip);
         assert_eq!(operator_tty(Some(0o620)).status, Status::Warn);
         assert_eq!(operator_tty(Some(0o600)).status, Status::Pass);
         assert_eq!(operator_tty(None).status, Status::Skip);

@@ -301,7 +301,7 @@
 [Doctor::NoProc] 这里没有 /proc
 [Doctor::NoNewPrivsClear] 当前 shell 没有 no_new_privs
 [Doctor::NoNewPrivsSet] 当前 shell 带着 no_new_privs，与 agent 的进程一样：andromedad 会拒绝从这里做出的每个批准决定（失败关闭）。常见原因：容器以 --security-opt no-new-privileges 启动（docker exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个不带它的 shell 来批准
-[Doctor::NoNewPrivsUnknown] 内核没有给出当前 shell 的 NoNewPrivs：andromedad 会拒绝从这里做出的每个批准决定
+[Doctor::NoNewPrivsUnknown] 读不到当前 shell 或其某个上级进程的 NoNewPrivs：andromedad 会拒绝从这里做出的每个批准决定
 [Doctor::TerminalPrivate] 当前终端的属组不可写
 [Doctor::TerminalGroupWritable] 其他用户可以写入当前终端：运行 `mesg n`
 [Doctor::NoTerminal] 不是在终端里运行
