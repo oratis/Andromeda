@@ -562,7 +562,7 @@ pub fn probe_for_current_platform() -> Box<dyn EnvProbe>;
 
 `determine` 对所有平台相同；平台差异只在 `collect`。
 
-实现（T07-7）：[`collect.rs`](../../../crates/andromeda-env/src/collect.rs)。`ProbeContext` 按实现收敛为：`fs`、`sys`、`sandbox`、`harness_attestation`、`egress_proxy_running`、`host_channel_vsock`（部署配置声明的边界信号）、`deploy`（M1 声明）、`identity`（T04 启动第 2 步解析出的三个 UID，即 `IdentityFinding`；报告里的 `kernel_uid` 只在 `SysQuery::euid()` 读到且等于它时保留，否则为 `null` 并记一条 `notes`）、`ours`（M5 的路径）、`workspace`（M5h 要看进去的工作区拼写，也都在 `ours` 里）、`arch`、`now`。`HostFacts` 随 T07-13（M3）加入。v0.2.0 只有 `LinuxProbe`，`probe_for_current_platform()` 在任何构建上都返回它，读不到的项按“未知”报告。`collect` 在助手报告的 Landlock ABI 与从文件推断的不同时记一条 `notes`，以助手为准。
+实现（T07-7）：[`collect.rs`](../../../crates/andromeda-env/src/collect.rs)。`ProbeContext` 按实现收敛为：`fs`、`sys`、`sandbox`、`harness_attestation`、`egress_proxy_running`、`host_channel_vsock`（部署配置声明的边界信号）、`deploy`（M1 声明）、`identity`（T04 启动第 2 步解析出的三个 UID，即 `IdentityFinding`；报告里的 `kernel_uid` 只在 `SysQuery::euid()` 读到且等于它时保留，否则为 `null` 并记一条 `notes`）、`ours`（M5 的路径）、`workspace`（M5h 要看进去的工作区拼写，也都在 `ours` 里；`collect` 由它得出 agent 账户的家目录 `<工作区>/.home`（00 §2）的每种写法，作为 `MountContext.tool_home`，M5h 不看进去）、`arch`、`now`。`HostFacts` 随 T07-13（M3）加入。v0.2.0 只有 `LinuxProbe`，`probe_for_current_platform()` 在任何构建上都返回它，读不到的项按“未知”报告。`collect` 在助手报告的 Landlock ABI 与从文件推断的不同时记一条 `notes`，以助手为准。
 
 ### 4.12 失败路径、性能、安全与隐私
 

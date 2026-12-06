@@ -93,6 +93,9 @@ impl EnvProbe for LinuxProbe {
                 declared_personal: declared.clone(),
                 ours: ctx.ours.clone(),
                 workspace: ctx.workspace.clone(),
+                // The agent account's home is `.home` in the workspace
+                // (00 §2), in every spelling of it.
+                tool_home: ctx.workspace.iter().map(|w| w.join(".home")).collect(),
             },
             &mut notes,
         );

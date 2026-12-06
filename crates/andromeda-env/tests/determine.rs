@@ -1127,13 +1127,23 @@ fn a_workspace_that_holds_a_home_is_personal_and_says_so() {
     assert_eq!(d.explain.overrides_applied, ["not_personal"]);
 
     // The same disk holding a project: ours, disposable, nothing to say.
+    // The agent's own home in it (`/workspace/.home`, where tools leave
+    // `.ssh` and `.gnupg`) changes nothing (#127 re-review); `collect`
+    // passes it in every workspace spelling.
     let project = container(Some(WORKSPACE_DISK_MOUNTS))
         .file("/workspace/app/.docker/Dockerfile", "FROM x")
-        .file("/workspace/app/src/main.rs", "x");
+        .file("/workspace/app/src/main.rs", "x")
+        .file("/workspace/.home/.ssh/known_hosts", "github.com x")
+        .dir("/workspace/.home/.gnupg");
     let report = collect_on(&project, Some(950));
     let d = determine(&report, &PostureConfig::default(), now());
     assert_eq!(d.posture.kind, PostureKind::Disposable);
     assert_eq!(d.posture.degraded, Vec::new());
+    assert!(
+        !report.notes.iter().any(|n| n.contains("looks like a home")),
+        "{:?}",
+        report.notes
+    );
 }
 
 /// T04 accepts `/srv/photos/` and `/./srv`; the executor accepts only the
