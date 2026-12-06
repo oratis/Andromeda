@@ -13,11 +13,13 @@
 //! kind = "lisa_heartbeat"     # lisa_heartbeat (optional `task`) | lisa_prompt (`prompt`)
 //!
 //! [budget]                    # optional, on top of the session's
-//! requests = 20
+//! requests = 20               # requests, tokens_in, tokens_out, cost_usd_micros, wall_seconds
 //! ```
 //!
 //! Refused when loaded (#297 review), never skipped at each trigger:
-//! unknown keys (an `origin` among them: runs are always `Heartbeat`),
+//! unknown keys, at the top or in `[action]` (an `origin` among them: runs
+//! are always `Heartbeat`), a `[budget]` dimension nothing counts for a
+//! run (`uses`, `cpu_seconds`, `egress_bytes`),
 //! both or neither of `cron` and `every`, an `every` below
 //! [`MIN_INTERVAL_SECONDS`] (a cron cannot fire more often than once a
 //! minute either), a jitter larger than the interval (for a cron, the
@@ -66,7 +68,10 @@ pub struct ScheduleManifest {
     pub jitter_seconds: u64,
     pub skip_if_running: bool,
     pub action: ScheduleAction,
-    /// On top of the session's budget (T04 §4.7).
+    /// On top of the session's budget (T04 §4.7): `requests`, `tokens_in`,
+    /// `tokens_out` and `cost_usd_micros` (F05 §3.3), counted on the run's
+    /// token, and `wall_seconds`, the run's wall time. No other dimension
+    /// is set (see [`ScheduleManifest::parse`]).
     pub budget: Option<Budget>,
 }
 
@@ -155,6 +160,9 @@ impl ScheduleManifest {
             RawAction::LisaHeartbeat { task } => ScheduleAction::Heartbeat { task },
             RawAction::LisaPrompt { prompt } => ScheduleAction::Prompt { prompt },
         };
+        if let Some(budget) = &raw.budget {
+            run_budget(file, budget)?;
+        }
         Ok(Self {
             name: raw.name,
             enabled: raw.enabled,
@@ -182,6 +190,39 @@ impl ScheduleManifest {
     }
 }
 
+/// A run's `[budget]` may limit what the gateway counts on its token
+/// (F05 §3.3) and its wall time; `uses`, `cpu_seconds` and `egress_bytes`
+/// are refused, so a limit is never accepted and then not applied.
+fn run_budget(file: &str, budget: &Budget) -> Result<(), ManifestError> {
+    // Every dimension named: one added to `Budget` is decided here first.
+    let Budget {
+        uses,
+        cpu_seconds,
+        egress_bytes,
+        requests: _,
+        tokens_in: _,
+        tokens_out: _,
+        cost_usd_micros: _,
+        wall_seconds: _,
+    } = budget;
+    for (key, limit) in [
+        ("uses", uses),
+        ("cpu_seconds", cpu_seconds),
+        ("egress_bytes", egress_bytes),
+    ] {
+        if limit.is_some() {
+            return Err(ManifestError::new(
+                file,
+                format!(
+                    "budget.{key}: nothing counts it for a scheduled run; [budget] takes \
+                     requests, tokens_in, tokens_out, cost_usd_micros and wall_seconds"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `30s`, `45m`, `2h`, `1d`: one number and one unit.
 fn interval(text: &str) -> Option<u64> {
     let unit = text.chars().last()?;
@@ -199,8 +240,13 @@ fn interval(text: &str) -> Option<u64> {
 /// A five-field cron (minute, hour, day of month, month, day of week),
 /// in UTC: `*`, a number, a range `a-b`, a step `*/n` or `a-b/n`, and
 /// lists of these. Days of week are 0–6 (Sunday 0; 7 also means Sunday).
-/// No names. As in cron, when both day fields are restricted a day
-/// matches either.
+/// No names.
+///
+/// When both day fields are restricted a day matches either; when one is
+/// not, the other alone decides. A day field is unrestricted only when it
+/// is exactly `*`: `*/2` is restricted. Vixie cron differs here: it counts
+/// any field starting with `*` as unrestricted, so `0 0 */2 * 1` there
+/// runs on odd days that are Mondays, and here on odd days and on Mondays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cron {
     minutes: BTreeSet<u32>,
@@ -274,35 +320,68 @@ impl Cron {
         None
     }
 
-    /// The shortest gap between two consecutive runs, over the runs of
-    /// four years from 2000 (a bounded sample: enough for every pattern
-    /// of minutes, hours, days and weekdays); a year if it fires once.
+    /// The shortest gap between two consecutive runs, at most a year.
+    ///
+    /// The minutes and hours are the same on every matching day, so it is
+    /// the smaller of the shortest gap within a day and the shortest from
+    /// the last run of one matching day to the first of the next. Matching
+    /// days repeat every 400 years (146,097 days, a whole number of
+    /// weeks), so one cycle, scanned day by day, holds every gap between
+    /// them; a shorter sample can miss one (`0 0 29 2 6` first runs a day
+    /// apart on Saturday 28 and Sunday 29 February 2004).
     #[must_use]
     pub fn shortest_gap(&self) -> u64 {
-        let mut at = DateTime::from_timestamp(946_684_800, 0).unwrap_or_default();
-        let end = at + TimeDelta::days(4 * 366);
-        let mut shortest = MAX_INTERVAL_SECONDS;
-        let mut previous: Option<DateTime<Utc>> = None;
-        for _ in 0..200_000 {
-            let Some(next) = self.next_after(at) else {
-                break;
-            };
-            if next > end {
-                break;
-            }
-            if let Some(p) = previous {
-                let gap = u64::try_from((next - p).num_seconds()).unwrap_or(0);
-                shortest = shortest.min(gap);
-                if shortest == MIN_INTERVAL_SECONDS {
+        let times: Vec<u64> = self
+            .hours
+            .iter()
+            .flat_map(|h| {
+                self.minutes
+                    .iter()
+                    .map(move |m| u64::from(h * 3600 + m * 60))
+            })
+            .collect();
+        let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
+            return MAX_INTERVAL_SECONDS;
+        };
+        let mut shortest = times
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .min()
+            .unwrap_or(MAX_INTERVAL_SECONDS);
+        if shortest == MIN_INTERVAL_SECONDS {
+            return shortest;
+        }
+        let mut date = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
+        let (mut first_day, mut previous_day, mut days_apart) = (None, None, u64::MAX);
+        for day in 0..CYCLE_DAYS {
+            if self.months.contains(&date.month()) && self.day_matches(date) {
+                if let Some(previous) = previous_day {
+                    days_apart = days_apart.min(day - previous);
+                }
+                first_day.get_or_insert(day);
+                previous_day = Some(day);
+                if days_apart == 1 {
                     break;
                 }
             }
-            previous = Some(next);
-            at = next;
+            let Some(next) = date.succ_opt() else { break };
+            date = next;
+        }
+        if let (Some(first_day), Some(last_day)) = (first_day, previous_day) {
+            if days_apart > 1 {
+                // The whole cycle was scanned: from its last matching day
+                // to the next cycle's first.
+                days_apart = days_apart.min(first_day + CYCLE_DAYS - last_day);
+            }
+            let between = days_apart.saturating_mul(86_400) - (last - first);
+            shortest = shortest.min(between);
         }
         shortest
     }
 }
+
+/// The Gregorian calendar repeats, weekdays included, every 400 years.
+const CYCLE_DAYS: u64 = 146_097;
 
 /// One cron field: `*`, numbers, ranges, steps, lists, within `lo..=hi`.
 fn field(text: &str, lo: u32, hi: u32, what: &str) -> Result<BTreeSet<u32>, String> {
