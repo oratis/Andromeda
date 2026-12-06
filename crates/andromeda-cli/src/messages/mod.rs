@@ -283,7 +283,10 @@ pub(crate) enum AuditMsg {
     NoRecords,
     /// More records match than were shown: ascending pages go on with
     /// `--after-seq`, a newest-first page has older records behind it.
-    More { after_seq: Option<u64> },
+    More {
+        after_seq: Option<u64>,
+        before_seq: Option<u64>,
+    },
     /// The daemon stopped scanning at its limit (F06 §3.4).
     ScanLimitHit,
     /// `tail -f`: andromedad did not answer; the next try is after this.
@@ -900,8 +903,16 @@ mod tests {
                 AuditMsg::NoRecords,
                 AuditMsg::More {
                     after_seq: Some(48236),
+                    before_seq: None,
                 },
-                AuditMsg::More { after_seq: None },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: Some(48_236),
+                },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: None,
+                },
                 AuditMsg::ScanLimitHit,
                 AuditMsg::Reconnecting { seconds: 5 },
             ]

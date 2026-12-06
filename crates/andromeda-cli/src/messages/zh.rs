@@ -510,9 +510,14 @@ fn audit(message: &AuditMsg) -> String {
         AuditMsg::NoRecords => "没有匹配的审计记录".to_owned(),
         AuditMsg::More {
             after_seq: Some(seq),
-        } => format!("还有更多匹配的记录；用 --after-seq {seq} 继续"),
-        AuditMsg::More { after_seq: None } => {
-            "还有更早的匹配记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
+            ..
+        } => format!("可能还有匹配的记录；保持同样的过滤条件，用 --after-seq {seq} 继续"),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!("可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq {seq} 继续"),
+        AuditMsg::More { .. } => {
+            "可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
                 .to_owned()
         }
         AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),

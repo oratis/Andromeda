@@ -7,9 +7,13 @@
 //!   connection closed without an answer) is "no change", retried after
 //!   1, 2, 5, then every 10 seconds with the same `after_seq`, so nothing
 //!   is missed (F06 §3.4, T10 §4.10).
-//! - `query`: newest first unless `--after-seq N` (ascending from N) or
-//!   `--reverse` (ascending from the oldest). One page; when more match,
-//!   a note says how to go on.
+//! - `query`: newest first (`--before-seq N` goes on below N) unless
+//!   `--after-seq N` (ascending from N) or `--reverse` (ascending from the
+//!   oldest). One page; when more may match, a note says how to go on with
+//!   the cursor `next` gives (#226: `before_seq` newest first, `after_seq`
+//!   oldest first, shown only for a full page or a scan cut short).
+//! - IDs are matched exactly (F06 §3.4): `--session`, `--call` and
+//!   `--change` take the whole UUID, not the 8 characters lists show.
 //! - `--since`/`--until` take RFC 3339 or `30s`, `15m`, `2h`, `3d` before
 //!   now, sent as RFC 3339 UTC.
 //! - Records are the harness's and the model's words as much as the
@@ -59,17 +63,23 @@ pub(crate) struct QueryArgs {
     /// Only this principal's records (operator, harness, kernel, host, …).
     #[arg(long, value_name = "P")]
     principal: Option<String>,
-    #[arg(long, value_name = "ID")]
+    /// The whole session ID (matched exactly).
+    #[arg(long, value_name = "ID", value_parser = whole_id)]
     session: Option<String>,
-    #[arg(long, value_name = "ID")]
+    /// The whole call ID (matched exactly).
+    #[arg(long, value_name = "ID", value_parser = whole_id)]
     call: Option<String>,
-    #[arg(long, value_name = "ID")]
+    /// The whole change ID (matched exactly).
+    #[arg(long, value_name = "ID", value_parser = whole_id)]
     change: Option<String>,
     #[arg(long, value_name = "N")]
     generation: Option<u64>,
     /// Records after this sequence number, oldest first.
     #[arg(long, value_name = "N", conflicts_with = "reverse")]
     after_seq: Option<u64>,
+    /// Records before this sequence number, newest first (the next page).
+    #[arg(long, value_name = "N", conflicts_with_all = ["reverse", "after_seq"])]
+    before_seq: Option<u64>,
     /// At most this many records (1–1000; the daemon's default is 100).
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=1000))]
     limit: Option<u16>,
@@ -85,6 +95,28 @@ pub(crate) fn run(context: &Context, command: &AuditCommand) -> Result<(), CliEr
     }
 }
 
+/// A whole ID (`8-4-4-4-12` hex): F06 §3.4 matches IDs exactly, so the 8
+/// characters a list shows would match nothing (#261 review).
+fn whole_id(text: &str) -> Result<String, String> {
+    let shaped = text.len() == 36
+        && text.char_indices().all(|(index, c)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    if shaped {
+        Ok(text.to_ascii_lowercase())
+    } else {
+        Err(
+            "IDs are matched exactly: give the whole 36-character ID (lists show its first \
+             8; `--json` shows all of it)"
+                .to_owned(),
+        )
+    }
+}
+
 /// `30s`, `15m`, `2h`, `3d` ago, or an RFC 3339 time; as RFC 3339 UTC.
 fn time(text: &str) -> Result<String, String> {
     time_at(text, Utc::now())
@@ -93,11 +125,14 @@ fn time(text: &str) -> Result<String, String> {
 fn time_at(text: &str, now: DateTime<Utc>) -> Result<String, String> {
     let invalid = || "expected RFC 3339 (2026-12-03T15:00:00Z) or 30s, 15m, 2h, 3d".to_owned();
     if let Ok(at) = DateTime::parse_from_rfc3339(text) {
+        // Fractions kept: `until` is exclusive, and a dropped half second
+        // would leave its records out (#261 review).
         return Ok(at
             .with_timezone(&Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
     }
-    let split = text.len().checked_sub(1).ok_or_else(invalid)?;
+    // By character: `15分` must be a usage error, not a panic (#261 review).
+    let (split, _) = text.char_indices().last().ok_or_else(invalid)?;
     let (number, unit) = text.split_at(split);
     let amount: i64 = number
         .parse()
@@ -117,6 +152,12 @@ fn time_at(text: &str, now: DateTime<Utc>) -> Result<String, String> {
         .ok_or_else(invalid)?;
     Ok(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
+
+/// The least time between two polls of `tail -f` that found nothing.
+const MIN_POLL: Duration = Duration::from_secs(1);
+
+/// The daemon's page size when `--limit` is not given (F06 §3.4).
+const DEFAULT_LIMIT: usize = 100;
 
 /// `andromeda audit tail [-n N] [-f]`.
 fn tail(context: &Context, count: u16, follow: bool) -> Result<(), CliError> {
@@ -148,11 +189,17 @@ fn tail(context: &Context, count: u16, follow: bool) -> Result<(), CliError> {
     loop {
         let after_text = after.to_string();
         let path = with_query("/v2/audit", &[("after_seq", Some(after_text.as_str()))]);
+        let asked = std::time::Instant::now();
         match client.long_poll(&path, Duration::from_secs(25)) {
             Ok(answer) => {
                 failures = 0;
                 let new = records(&answer);
                 print(output, &new)?;
+                // A daemon that answers an empty poll at once must not be
+                // asked again in a tight loop (#261 review).
+                if new.is_empty() {
+                    std::thread::sleep(MIN_POLL.saturating_sub(asked.elapsed()));
+                }
                 after = answer["next"]["after_seq"]
                     .as_u64()
                     .or_else(|| new.iter().filter_map(|record| record["seq"].as_u64()).max())
@@ -179,6 +226,7 @@ fn query(context: &Context, args: &QueryArgs) -> Result<(), CliError> {
     } else {
         args.after_seq.map(|n| n.to_string())
     };
+    let before = args.before_seq.map(|n| n.to_string());
     let limit = args.limit.map(|n| n.to_string());
     let mut pairs: Vec<(&str, Option<&str>)> = vec![
         ("since", args.since.as_deref()),
@@ -192,6 +240,7 @@ fn query(context: &Context, args: &QueryArgs) -> Result<(), CliError> {
         ("change", args.change.as_deref()),
         ("generation", generation.as_deref()),
         ("after_seq", after.as_deref()),
+        ("before_seq", before.as_deref()),
         ("limit", limit.as_deref()),
     ]);
     let path = with_query("/v2/audit", &pairs);
@@ -208,11 +257,26 @@ fn query(context: &Context, args: &QueryArgs) -> Result<(), CliError> {
     if answer["scanned_limit_hit"] == Value::Bool(true) {
         output.note(&Msg::Audit(AuditMsg::ScanLimitHit));
     }
+    // #226: oldest first, `next.after_seq` is the last record read, even
+    // when nothing more matches, so it is offered only for a full page or
+    // a scan cut short; newest first, `next.before_seq` is there only when
+    // more may follow.
     let next = &answer["next"];
-    if !next.is_null() {
-        output.note(&Msg::Audit(AuditMsg::More {
-            after_seq: next["after_seq"].as_u64(),
-        }));
+    let full = found.len() >= args.limit.map_or(DEFAULT_LIMIT, usize::from);
+    let cut = answer["scanned_limit_hit"] == Value::Bool(true);
+    let more = match (next["after_seq"].as_u64(), next["before_seq"].as_u64()) {
+        (Some(after_seq), _) if full || cut => Some(AuditMsg::More {
+            after_seq: Some(after_seq),
+            before_seq: None,
+        }),
+        (None, Some(before_seq)) => Some(AuditMsg::More {
+            after_seq: None,
+            before_seq: Some(before_seq),
+        }),
+        _ => None,
+    };
+    if let Some(more) = more {
+        output.note(&Msg::Audit(more));
     }
     Ok(())
 }
@@ -289,7 +353,7 @@ mod tests {
             ("30s", "2026-12-03T15:21:14Z"),
             ("0m", "2026-12-03T15:21:44Z"),
             ("2026-12-03T16:00:00+01:00", "2026-12-03T15:00:00Z"),
-            ("2026-12-03T15:00:00.5Z", "2026-12-03T15:00:00Z"),
+            ("2026-12-03T15:00:00.5Z", "2026-12-03T15:00:00.500Z"),
         ] {
             assert_eq!(time_at(text, now).as_deref(), Ok(expected), "{text}");
         }
@@ -304,6 +368,9 @@ mod tests {
             "2026-12-03",
             "15 m",
             "99999999999999d",
+            "15分",
+            "5é",
+            "時",
         ] {
             assert!(time_at(text, now).is_err(), "{text}");
         }

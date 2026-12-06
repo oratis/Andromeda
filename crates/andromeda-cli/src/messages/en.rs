@@ -597,12 +597,19 @@ fn audit(message: &AuditMsg) -> String {
         AuditMsg::NoRecords => "no audit records match".to_owned(),
         AuditMsg::More {
             after_seq: Some(seq),
-        } => format!("more records match; continue with --after-seq {seq}"),
-        AuditMsg::More { after_seq: None } => {
-            "older records match too; narrow with --since and --until, or page oldest first \
-             with --after-seq or --reverse"
-                .to_owned()
-        }
+            ..
+        } => format!(
+            "more records may match; continue with --after-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!(
+            "older records may match; continue with --before-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More { .. } => "more records may match; narrow with --since and --until, or \
+                                  page oldest first with --after-seq or --reverse"
+            .to_owned(),
         AuditMsg::ScanLimitHit => {
             "andromedad stopped at its scan limit; the records shown may not be all that match"
                 .to_owned()

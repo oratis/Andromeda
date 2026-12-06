@@ -151,7 +151,8 @@
 [Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
 [Ops::BadService] 这不是服务名；参见 `andromeda services list`。
 [Audit::NoRecords] 没有匹配的审计记录
-[Audit::More] 还有更多匹配的记录；用 --after-seq 48236 继续
-[Audit::More] 还有更早的匹配记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
+[Audit::More] 可能还有匹配的记录；保持同样的过滤条件，用 --after-seq 48236 继续
+[Audit::More] 可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq 48236 继续
+[Audit::More] 可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
