@@ -1,0 +1,477 @@
+//! Fuzzing entry points (T06-19). Each takes arbitrary bytes, must neither
+//! panic nor hang, and asserts the properties that are cheap to check. The
+//! cargo-fuzz targets in `fuzz/` and the stable smoke test
+//! `tests/fuzz_smoke.rs` call the same functions. Not an API.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use serde_json::{Value, json};
+
+use crate::launcher::selfcheck::SelfcheckArgs;
+use crate::launcher::spec::SpawnSpec;
+use crate::package::accounts::{AccountFiles, Rules};
+use crate::package::preflight::{self, Protected};
+use crate::package::{AptSpec, launch_plan};
+use crate::proto::{ClientMessage, Direction, Frame, FrameDecoder, HelperMessage, ReadFrameError};
+
+const DIRECTIONS: [Direction; 2] = [Direction::ToHelper, Direction::ToClient];
+
+/// How a frame reader saw a stream: the frames up to the first error,
+/// and whether the stream then ended cleanly between frames.
+#[derive(Debug, PartialEq, Eq)]
+struct Reading {
+    frames: Vec<Frame>,
+    clean: bool,
+}
+
+/// The three frame readers on one stream, in both directions: the
+/// incremental decoder fed all at once and in pieces whose size the input
+/// picks, the blocking `proto::read_frame` and the helper's async
+/// `spawner::codec::read_frame`. All see the same frames and agree on a
+/// clean end, and every frame encodes back to the bytes it came from.
+pub fn frames(data: &[u8]) {
+    for direction in DIRECTIONS {
+        let whole = decode(direction, &[data]);
+        let step = usize::from(data.first().copied().unwrap_or(1)).max(1);
+        let pieces: Vec<&[u8]> = data.chunks(step).collect();
+        assert_eq!(
+            decode(direction, &pieces),
+            whole,
+            "chunking changed the frames"
+        );
+        assert_eq!(read_blocking(direction, data), whole, "proto::read_frame");
+        assert_eq!(read_async(direction, data), whole, "codec::read_frame");
+        let mut offset = 0;
+        for frame in &whole.frames {
+            let bytes = frame
+                .encode(direction)
+                .expect("a decoded frame encodes again");
+            assert_eq!(
+                data.get(offset..offset + bytes.len()),
+                Some(bytes.as_slice()),
+                "a frame does not re-encode to its own bytes"
+            );
+            offset += bytes.len();
+        }
+        assert_eq!(whole.clean, offset == data.len(), "a clean end is the end");
+    }
+}
+
+fn decode(direction: Direction, pieces: &[&[u8]]) -> Reading {
+    let mut decoder = FrameDecoder::new(direction);
+    let mut frames = Vec::new();
+    for piece in pieces {
+        decoder.push(piece);
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => break,
+                Err(_) => {
+                    return Reading {
+                        frames,
+                        clean: false,
+                    };
+                }
+            }
+        }
+    }
+    let clean = decoder.finish().is_ok();
+    Reading { frames, clean }
+}
+
+fn read_blocking(direction: Direction, mut data: &[u8]) -> Reading {
+    let mut frames = Vec::new();
+    loop {
+        match crate::proto::read_frame(&mut data, direction) {
+            Ok(Some(frame)) => frames.push(frame),
+            Ok(None) => {
+                return Reading {
+                    frames,
+                    clean: true,
+                };
+            }
+            Err(err) => {
+                assert_io_free(&err);
+                return Reading {
+                    frames,
+                    clean: false,
+                };
+            }
+        }
+    }
+}
+
+/// A byte slice is always ready, so the future finishes on its first poll;
+/// a `Pending` here would be a reader that waits for nothing.
+fn read_async(direction: Direction, mut data: &[u8]) -> Reading {
+    let mut frames = Vec::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        let read = pin!(crate::spawner::codec::read_frame(&mut data, direction));
+        let Poll::Ready(result) = read.poll(&mut cx) else {
+            panic!("codec::read_frame waited on a ready reader");
+        };
+        match result {
+            Ok(Some(frame)) => frames.push(frame),
+            Ok(None) => {
+                return Reading {
+                    frames,
+                    clean: true,
+                };
+            }
+            Err(err) => {
+                assert_io_free(&err);
+                return Reading {
+                    frames,
+                    clean: false,
+                };
+            }
+        }
+    }
+}
+
+/// A slice never fails a read, so every error is a framing error.
+fn assert_io_free(err: &ReadFrameError) {
+    assert!(
+        matches!(err, ReadFrameError::Frame(_)),
+        "an in-memory read failed with {err:?}"
+    );
+}
+
+/// A control payload as either end decodes it. A message that decodes
+/// encodes again and decodes to the same message; a request in it can be
+/// checked and digested without panicking.
+pub fn messages(data: &[u8]) {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    if let Ok(message) = ClientMessage::decode(text) {
+        if let Ok(Frame::Control(again)) = message.to_frame() {
+            assert_eq!(
+                ClientMessage::decode(&again).ok().as_ref(),
+                Some(&message),
+                "a client message does not survive encoding"
+            );
+        }
+        match &message {
+            ClientMessage::Spawn(request) => {
+                let _ = request.validate_shape();
+                let _ = request.launch_digest();
+            }
+            ClientMessage::Apt(request) => {
+                let _ = request.validate_shape();
+                let _ = request.launch_digest();
+                let _ = request.proxy_port();
+            }
+            _ => {}
+        }
+    }
+    if let Ok(message) = HelperMessage::decode(text)
+        && let Ok(Frame::Control(again)) = message.to_frame()
+    {
+        assert_eq!(
+            HelperMessage::decode(&again).ok().as_ref(),
+            Some(&message),
+            "a helper message does not survive encoding"
+        );
+    }
+}
+
+/// The launcher's spec files: a tool spawn's and an apt phase's. A spec
+/// survives a write and a read, and one that validates against its own id
+/// yields an apt launch plan.
+pub fn specs(data: &[u8]) {
+    if let Ok(spec) = serde_json::from_slice::<SpawnSpec>(data) {
+        let again = serde_json::to_vec(&spec).expect("a spec serializes");
+        let again: SpawnSpec = serde_json::from_slice(&again).expect("a spec reads back");
+        assert_eq!(again, spec, "a spawn spec does not survive a write");
+        let _ = spec.validate(&spec.request.spawn_id);
+    }
+    if let Ok(spec) = serde_json::from_slice::<AptSpec>(data) {
+        let again = serde_json::to_vec(&spec).expect("a spec serializes");
+        let again: AptSpec = serde_json::from_slice(&again).expect("a spec reads back");
+        assert_eq!(again, spec, "an apt spec does not survive a write");
+        if spec.validate(&spec.resolved.launch_id).is_ok() {
+            let _ = launch_plan(&spec);
+        }
+    }
+}
+
+/// The egress proxy's request head: parsing, the credential, the
+/// destination, the canonical host and the head forwarded upstream.
+pub fn proxy_head(data: &[u8]) {
+    crate::egress::proxy::fuzz_head(data);
+}
+
+/// `dpkg-deb --contents` listings and the preflight rules on them.
+pub fn preflight(data: &[u8]) {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    let Ok(entries) = preflight::parse(text) else {
+        return;
+    };
+    for entry in &entries {
+        assert!(entry.path.is_absolute(), "a listed path is relative");
+        assert!(
+            !entry
+                .path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "a listed path climbs: {}",
+            entry.path.display()
+        );
+    }
+    let protected = Protected {
+        anchors: ["/etc/apt", "/etc/pam.d", "/etc/sudoers", "/etc/sudoers.d"]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        andromeda: vec!["/usr/lib/kernel".into(), "/var/lib/kernel".into()],
+        bin_dirs: vec!["/usr/bin".into(), "/usr/sbin".into()],
+        merged: vec![
+            (PathBuf::from("/bin"), PathBuf::from("/usr/bin")),
+            (PathBuf::from("/lib"), PathBuf::from("/usr/lib")),
+        ],
+    };
+    // Half the paths exist, so both sides of every rule run.
+    let exists = |p: &Path| p.as_os_str().len().is_multiple_of(2);
+    let _ = preflight::check("x.deb", &entries, &protected, &exists);
+}
+
+/// The account-file rules on arbitrary before and after files (eight
+/// NUL-separated parts): never a panic.
+pub fn accounts(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let mut parts = text.split('\0').map(str::to_owned);
+    let mut files = || AccountFiles {
+        passwd: parts.next(),
+        group: parts.next(),
+        shadow: parts.next(),
+        gshadow: parts.next(),
+    };
+    let (before, after) = (files(), files());
+    let protected = BTreeSet::from(["agent".to_owned()]);
+    let rules = Rules {
+        protected: &protected,
+        range: (100, 999),
+        gid_range: (100, 499),
+    };
+    assert!(
+        rules.check(&before, &before).is_empty(),
+        "unchanged account files are a violation"
+    );
+    let _ = rules.check(&before, &after);
+    let _ = rules.check(&after, &before);
+}
+
+/// `andromeda-sandbox selfcheck` arguments (NUL-separated words): what
+/// parses prints back to the same arguments.
+pub fn selfcheck_args(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let words: Vec<&str> = text.split('\0').collect();
+    if let Some((args, _)) = SelfcheckArgs::parse(&words) {
+        let printed = args.to_args();
+        let again: Vec<&str> = printed.iter().map(String::as_str).collect();
+        assert_eq!(
+            SelfcheckArgs::parse(&again),
+            Some((args, true)),
+            "selfcheck arguments do not round-trip"
+        );
+    }
+}
+
+/// Every entry point, for one input: the smoke test's driver.
+pub fn all(data: &[u8]) {
+    frames(data);
+    messages(data);
+    specs(data);
+    proxy_head(data);
+    preflight(data);
+    accounts(data);
+    selfcheck_args(data);
+}
+
+const GOLDENS: [&str; 10] = [
+    include_str!("../tests/golden/apt.json"),
+    include_str!("../tests/golden/apt_done.json"),
+    include_str!("../tests/golden/apt_phase.json"),
+    include_str!("../tests/golden/exec_wire.ndjson"),
+    include_str!("../tests/golden/exit.json"),
+    include_str!("../tests/golden/hello.json"),
+    include_str!("../tests/golden/hello_ok.json"),
+    include_str!("../tests/golden/kill_all_ok.json"),
+    include_str!("../tests/golden/spawn.json"),
+    include_str!("../tests/golden/started.json"),
+];
+
+/// A golden request without its `type`, as a spec file carries it.
+fn request(golden: &str) -> Value {
+    let mut value: Value = serde_json::from_str(golden).expect("a golden file is JSON");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("type");
+    }
+    value
+}
+
+fn apt_spec(phase: &str, archive: Option<&str>) -> Value {
+    json!({
+        "request": request(GOLDENS[0]),
+        "phase": phase,
+        "resolved": {
+            "launch_id": "6c1f2b9e-0a3d-4e5f-8a7b-9c0d1e2f3a4b",
+            "cgroup_dir": "/sys/fs/cgroup/andromeda/apt/6c1f2b9e",
+            "tmpdir": "/run/kernel-apt/tmp-1",
+            "exclude": ["/var/lib/kernel", "/workspace"],
+            "exclude_strict": ["/etc/kernel"],
+            "archive": archive,
+            "selfcheck": [],
+        },
+    })
+}
+
+/// Valid inputs for every entry point: the golden files, each as a
+/// control frame and all of them as one stream, the data frames, a spawn
+/// and an apt spec, proxy heads, a listing, account files and selfcheck
+/// arguments. The smoke test mutates these; `examples/fuzz_seeds.rs`
+/// writes them as the cargo-fuzz corpus.
+#[must_use]
+pub fn seeds() -> Vec<Vec<u8>> {
+    let mut seeds: Vec<Vec<u8>> = GOLDENS.iter().map(|g| g.as_bytes().to_vec()).collect();
+    seeds.extend(frame_seeds());
+    seeds.extend(spec_seeds());
+    seeds.extend(text_seeds().into_iter().map(String::into_bytes));
+    seeds
+}
+
+/// Every golden message compact and as a control frame, the data frames,
+/// and one stream to the helper with all of them.
+fn frame_seeds() -> Vec<Vec<u8>> {
+    let mut texts: Vec<String> = Vec::new();
+    for golden in GOLDENS {
+        if golden.starts_with("{\"event\"") {
+            texts.extend(golden.lines().map(str::to_owned));
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(golden) {
+            texts.push(value.to_string());
+        }
+    }
+    let mut seeds = Vec::new();
+    let mut stream = Vec::new();
+    for text in texts {
+        let bytes = Frame::Control(text.clone())
+            .encode(Direction::ToHelper)
+            .expect("a golden frames");
+        stream.extend_from_slice(&bytes);
+        seeds.push(text.into_bytes());
+        seeds.push(bytes);
+    }
+    for (frame, direction) in [
+        (Frame::Stdin(b"input\n".to_vec()), Direction::ToHelper),
+        (Frame::StdinClose, Direction::ToHelper),
+        (Frame::Stdout(b"output\n".to_vec()), Direction::ToClient),
+        (Frame::Stderr(Vec::new()), Direction::ToClient),
+    ] {
+        let bytes = frame.encode(direction).expect("a data frame encodes");
+        if direction == Direction::ToHelper {
+            stream.extend_from_slice(&bytes);
+        }
+        seeds.push(bytes);
+    }
+    seeds.push(stream);
+    seeds
+}
+
+/// A spawn spec and an apt spec for three phases, all valid.
+fn spec_seeds() -> Vec<Vec<u8>> {
+    let spawn = json!({
+        "request": request(GOLDENS[8]),
+        "resolved": {
+            "uid": 1000,
+            "gid": 1000,
+            "groups": [953],
+            "cgroup_dir": "/sys/fs/cgroup/andromeda/exec/3f0c9a1e",
+            "rlimits": {"nofile": 65536, "nproc": null, "as": null},
+            "oom_score_adj": 1000,
+            "egress_tier": "deny_all",
+            "landlock": {
+                "read": ["/usr", "/etc"],
+                "write": ["/workspace/app"],
+                "devices": ["/dev/null"],
+                "exclude": ["/workspace/.git"],
+                "scopes": ["signal"],
+                "connect_ports": [7780],
+            },
+        },
+    });
+    let archive = "/var/cache/apt/archives/jq_1.7.1-6_arm64.deb";
+    [
+        spawn,
+        apt_spec("download", None),
+        apt_spec("preflight", Some(archive)),
+        apt_spec("install", None),
+    ]
+    .iter()
+    .map(|spec| spec.to_string().into_bytes())
+    .collect()
+}
+
+/// Proxy heads, a listing, account files and selfcheck arguments.
+fn text_seeds() -> Vec<String> {
+    let mut seeds: Vec<String> = [
+        "CONNECT deb.debian.org:443 HTTP/1.1\r\nHost: deb.debian.org:443\r\n\
+         Proxy-Authorization: Basic YXB0LXg6MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n",
+        "GET http://deb.debian.org/debian/dists/trixie/InRelease HTTP/1.1\r\n\
+         Host: deb.debian.org\r\nProxy-Authorization: Basic YXB0LXg6c2VjcmV0\r\n\
+         Proxy-Connection: keep-alive\r\nUser-Agent: Debian APT-HTTP/1.3\r\n\r\n",
+        "GET http://[::ffff:127.0.0.1]:8080?q HTTP/1.0\r\nX-A:b\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "drwxr-xr-x root/root         0 2025-05-24 12:00 ./\n\
+         drwxr-xr-x root/root         0 2025-05-24 12:00 ./usr/bin/\n\
+         -rwxr-xr-x root/root     31352 2025-05-24 12:00:07 ./usr/bin/jq\n\
+         lrwxrwxrwx root/root         0 2025-05-24 12:00 ./bin/jq -> /usr/bin/jq\n\
+         hrw-r--r-- root/root         0 2025-05-24 12:00 ./etc/apt/x link to ./etc/y\n",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nagent:x:1000:1000::/home/agent:/bin/bash\n";
+    let shadow = "root:*:19000:0:99999:7:::\nagent:!:19000:0:99999:7:::\n";
+    seeds.push(
+        [
+            passwd,
+            "root:x:0:\nsudo:x:27:\nagent:x:1000:\n",
+            shadow,
+            "root:*::\nsudo:*::\nagent:!::\n",
+            &format!("{passwd}_apt:x:105:65534::/nonexistent:/usr/sbin/nologin\n"),
+            "root:x:0:\nsudo:x:27:agent\nagent:x:1000:\n",
+            &format!("{shadow}_apt:*:19000::::::\n"),
+            "root:*::\nsudo:*::agent\nagent:!::\n",
+        ]
+        .join("\0"),
+    );
+    seeds.push(
+        [
+            "--json",
+            "--kernel-dir",
+            "/run/kernel",
+            "--spawner-sock",
+            "/run/kernel/spawner.sock",
+            "--lisa-home",
+            "/home/lisa",
+            "--probe-dir",
+            "/workspace/.probe",
+            "--seccomp",
+            "2",
+            "--egress",
+            "--dns",
+            "--package-manager",
+            "7780",
+        ]
+        .join("\0"),
+    );
+    seeds
+}

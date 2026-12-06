@@ -15,7 +15,9 @@ pub mod endpoints;
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;
+pub mod secrets;
 pub mod startup;
+pub mod supervisor;
 mod wire;
 
 use std::net::SocketAddr;

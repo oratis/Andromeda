@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -30,12 +30,13 @@ use super::handoff::{
     ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
 };
 use super::refusal::Refusal;
-use super::route::{ProviderRef, RouteKind, Target, parse_target, provider};
+use super::route::{ProviderRef, RouteKind, Target, family_of, parse_target, provider};
 use crate::audit::{AuditPipe, RequestAudit};
 use crate::config::GatewayConfig;
-use crate::registry::{CompiledModels, Provider};
-use crate::secrets::SecretStore;
+use crate::registry::{CompiledModels, Family, Provider};
+use crate::secrets::{SecretError, SecretStore};
 use crate::token::{TokenMatch, TokenStore};
+use crate::upstream::StopSwitch;
 
 /// G1: how long a client may take to send the request line and headers.
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -115,6 +116,9 @@ pub struct GatewayParts {
     /// The egress proxy sharing the listener; `None` answers every
     /// non-origin-form request 400.
     pub handoff: Option<Arc<dyn Handoff>>,
+    /// The emergency stop, shared with `Upstream::with_stop` so that
+    /// exchanges in flight end too (T05 §4.9).
+    pub stop: StopSwitch,
     /// Where refusals are audited (T05 §4.10): a `model.request` for each
     /// after G4, a per-minute count for those before. The same pipe
     /// `Metering` has; required, so no wiring can leave it out.
@@ -131,7 +135,7 @@ pub struct Gateway {
     forward: Arc<dyn Forward>,
     handoff: Option<Arc<dyn Handoff>>,
     audit: Arc<AuditPipe>,
-    stopped: AtomicBool,
+    stop: StopSwitch,
     failures: FailureLimiter,
     connections: Arc<Semaphore>,
     body_memory: Arc<Semaphore>,
@@ -155,7 +159,7 @@ impl Gateway {
             forward: parts.forward,
             handoff: parts.handoff,
             audit: parts.audit,
-            stopped: AtomicBool::new(false),
+            stop: parts.stop,
             failures: FailureLimiter::default(),
             connections: Arc::new(Semaphore::new(connections)),
             body_timeout_ms: std::sync::atomic::AtomicU64::new(
@@ -174,9 +178,20 @@ impl Gateway {
         );
     }
 
-    /// G3: emergency stop (T04-8 sets it; requests get 503 `stopped`).
-    pub fn set_stopped(&self, stopped: bool) {
-        self.stopped.store(stopped, Ordering::SeqCst);
+    /// The emergency stop (T04 §4.9 step 4, T05 §4.9). Setting it refuses
+    /// new requests at G3 (503 `stopped`), ends every exchange in flight
+    /// through the shared [`StopSwitch`], and revokes every gateway token;
+    /// LISA gets new ones when it restarts. Clearing it clears only the
+    /// flag.
+    ///
+    /// # Errors
+    /// When the revocation cannot be written; the stop applies anyway.
+    pub fn set_stopped(&self, stopped: bool) -> Result<(), SecretError> {
+        self.stop.set(stopped);
+        if stopped {
+            self.tokens.revoke_all()?;
+        }
+        Ok(())
     }
 
     /// Installs the registry of a new generation (T05-14); requests in
@@ -300,12 +315,15 @@ impl Gateway {
             audit: Arc::clone(&self.audit),
             seen: None,
         };
-        let admitted = self.admit(request, remote, peer, &mut abandoned.seen).await;
+        let mut family = None;
+        let admitted = self
+            .admit(request, remote, peer, &mut abandoned.seen, &mut family)
+            .await;
         let seen = abandoned.seen.take();
         match admitted {
             Ok(admitted) => self.forward.forward(admitted).await,
             Err(refusal) => {
-                let mut response = refusal_response(&refusal);
+                let mut response = refusal_response(&refusal, family);
                 let audit = &self.audit;
                 match seen {
                     // G5–G9: refused after the token was accepted.
@@ -331,13 +349,15 @@ impl Gateway {
     }
 
     /// G2–G9. `seen` is filled once G4 has accepted the token, with what
-    /// the audit may know of the request (never the token).
+    /// the audit may know of the request (never the token); `family` once
+    /// the route is known, for the shape of a refusal.
     async fn admit(
         &self,
         request: Request<Incoming>,
         remote: SocketAddr,
         peer: Peer,
         seen: &mut Option<RequestAudit>,
+        family: &mut Option<Family>,
     ) -> Result<Admitted, Refusal> {
         let (mut parts, body) = request.into_parts();
         // A later request on a kept-alive connection is parsed by hyper:
@@ -349,9 +369,11 @@ impl Gateway {
         let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
         // G2 and G5 together: the route whitelist is public (T05 §4.6.4),
         // and the token's place (Gemini's `key`) depends on the query.
+        *family = family_of(path_and_query);
         let mut target = parse_target(parts.method.as_str(), path_and_query, models.providers())?;
+        *family = Some(target.family);
         // G3.
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.stop.is_stopped() {
             return Err(Refusal::new(
                 503,
                 "stopped",
@@ -426,7 +448,7 @@ impl Gateway {
                 422,
                 "secret_missing",
                 format!(
-                    "no API key for {}: add it with `andromeda keys add {}`",
+                    "provider \"{}\" has no API key configured. Operator: run \"andromeda keys add {}\" or \"andromeda setup\".",
                     registered.id, registered.id
                 ),
             ));
@@ -556,10 +578,12 @@ fn audit_after_g4(target: &Target, token: &TokenMatch) -> RequestAudit {
     }
 }
 
-/// The gateway's own answer for a refusal.
+/// The gateway's own answer for a refusal, in `family`'s error shape when
+/// it is known (T05 §4.9), with `x-andromeda-error`, `x-should-retry` and,
+/// for a budget, `retry-after`.
 #[must_use]
-pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
-    let body = Full::new(Bytes::from(refusal.body().to_string()))
+pub fn refusal_response(refusal: &Refusal, family: Option<Family>) -> Response<GatewayBody> {
+    let body = Full::new(Bytes::from(refusal.body_for(family).to_string()))
         .map_err(|never| match never {})
         .boxed();
     let mut response = Response::new(body);
@@ -569,10 +593,16 @@ pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    let headers = response.headers_mut();
     if let Some(seconds) = refusal.retry_after {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+        headers.insert(header::RETRY_AFTER, header::HeaderValue::from(seconds));
+    }
+    headers.insert(
+        "x-andromeda-error",
+        header::HeaderValue::from_static(refusal.code),
+    );
+    if refusal.should_retry() == Some(false) {
+        headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
     }
     response
 }

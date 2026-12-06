@@ -254,8 +254,8 @@ pub struct RequestAudit {
     pub token_label: Option<TokenLabel>,
     /// The status the client got.
     pub status: Option<u16>,
-    /// `ok`, `client_aborted`, `upstream_error`, `timeout`, `not_sent`,
-    /// `refused`.
+    /// `ok`, `client_aborted`, `upstream_error`, `timeout`, `stopped`,
+    /// `not_sent`, `refused`.
     pub outcome: &'static str,
     pub error: Option<&'static str>,
     pub reason: Option<&'static str>,
@@ -278,6 +278,7 @@ pub fn outcome_name(outcome: Outcome) -> &'static str {
         Outcome::ClientAborted => "client_aborted",
         Outcome::UpstreamError => "upstream_error",
         Outcome::TimedOut => "timeout",
+        Outcome::Stopped => "stopped",
     }
 }
 
