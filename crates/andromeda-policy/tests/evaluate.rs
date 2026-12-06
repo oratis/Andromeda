@@ -921,6 +921,82 @@ fn harness_changes_follow_the_three_ring_table() {
     assert_eq!(v.newly_confirmed, vec![]);
 }
 
+/// Review (#248), G-S3: row 6 (Ring 1 tighten or neutral) allows only a
+/// change without row 7–8 content. A tightening Ring 1 change (a drift
+/// interval) that also adds a tool with executable content, egress, a
+/// secret reference and an npm package asks; so does each content alone.
+#[test]
+fn a_tightening_ring1_change_with_content_still_asks() {
+    let h = Principal::Harness;
+    let change = |kinds: &[&str],
+                  executable: bool,
+                  egress: &[&str],
+                  secrets: &[&str],
+                  packages: &[&str],
+                  direction: &str| {
+        json!({"ring":"ring1","direction":direction,"kinds":kinds,"executable":executable,
+               "adds_egress":egress,"adds_secret_refs":secrets,"packages":packages})
+    };
+    let all = change(
+        &["policy_rule", "tool", "package"],
+        true,
+        &["api.example.com"],
+        &["github_token"],
+        &["left-pad"],
+        "tighten",
+    );
+    let v = change_fixture(&all, h, false, "full").one(change_action(&all));
+    assert_eq!(v.effect, Effect::Ask, "{v:?}");
+    assert!(codes(&v).contains(&"executable_content"), "{v:?}");
+    for (class, code) in [
+        (
+            change(
+                &["policy_rule", "tool"],
+                false,
+                &["api.example.com"],
+                &[],
+                &[],
+                "tighten",
+            ),
+            "adds_egress",
+        ),
+        (
+            change(
+                &["policy_rule", "tool"],
+                false,
+                &[],
+                &["github_token"],
+                &[],
+                "neutral",
+            ),
+            "adds_secret_ref",
+        ),
+        (
+            change(
+                &["policy_rule", "package"],
+                false,
+                &[],
+                &[],
+                &["left-pad"],
+                "tighten",
+            ),
+            "adds_package",
+        ),
+        (
+            change(&["policy_rule", "tool"], true, &[], &[], &[], "neutral"),
+            "executable_content",
+        ),
+    ] {
+        let v = change_fixture(&class, h, false, "full").one(change_action(&class));
+        assert_eq!(v.effect, Effect::Ask, "{class}: {v:?}");
+        assert!(codes(&v).contains(&code), "{class}: {v:?}");
+    }
+    // A plain tightening is still row 6.
+    let plain = change(&["policy_rule"], false, &[], &[], &[], "tighten");
+    let v = change_fixture(&plain, h, false, "full").one(change_action(&plain));
+    assert_eq!(v.effect, Effect::Allow, "{v:?}");
+}
+
 /// Review (#240): a change is never confirmed once for the session.
 /// Whatever would ask once (an `ask_mutating` mode, a `once_per_session`
 /// harness grant, a `[[confirm]]` rule) asks every time, even with the

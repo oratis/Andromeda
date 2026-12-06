@@ -136,15 +136,31 @@ jobs:
             | tee out/reports/sbom.txt
       # Not yet here (T17 §4.8.2 lists it): the G-E2 LISA-side conformance run
       # needs integrations/lisa/conformance/run.mjs and tests/policy-mapping.toml (T17-10).
-      - name: Container boot (pending until the image has andromeda-init, T04-7)
+      # What the image cannot do yet (test-container-boot.sh WAITING_*:
+      # andromedad until T06-15, doctor until T10) is reported pending with
+      # its reason, one warning per item and a line in the step summary, and
+      # never as passed. The whole-run CONTAINER_BOOT_PENDING of exit 77 has
+      # its own notice and is not an item.
+      - name: Container boot
         run: |
           status=0
           sudo --preserve-env=ANDROMEDA_TEST_PREFIX tests/images/test-container-boot.sh "$IMAGE" 2>&1 \
             | tee out/reports/container-boot.txt || status=$?
           if [[ $status == 77 ]]; then
             echo "::notice title=Container boot test pending::The $PROFILE/$ARCH image has no andromeda-init yet (T04-7); test-container-boot.sh runs once it does."
+            echo "Container boot ($PROFILE/$ARCH): pending, the image has no andromeda-init yet (T04-7)." >>"$GITHUB_STEP_SUMMARY"
           elif [[ $status != 0 ]]; then
             exit "$status"
+          fi
+          pending="$(sed -n -e '/^ANDROMEDA_TEST_CONTAINER_BOOT_PENDING /d' \
+            -e 's/^ANDROMEDA_TEST_\([A-Z_]*\)_PENDING reason=\([^ ]*\).*/\1: \2/p' out/reports/container-boot.txt)"
+          if [[ -n $pending ]]; then
+            printf 'Container boot (%s/%s): PARTIAL, %s items pending, not passed:\n\n' \
+              "$PROFILE" "$ARCH" "$(wc -l <<<"$pending")" >>"$GITHUB_STEP_SUMMARY"
+            while read -r item; do
+              echo "::warning title=Container boot item pending ($PROFILE/$ARCH)::$item"
+              echo "- $item" >>"$GITHUB_STEP_SUMMARY"
+            done <<<"$pending"
           fi
       - name: Save the image for the acceptance workflow (pull request)
         if: github.event_name == 'pull_request'

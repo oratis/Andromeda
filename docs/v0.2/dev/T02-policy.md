@@ -36,7 +36,7 @@ v1 引擎保留在 [`v1.rs`](../../../crates/andromeda-policy/src/v1.rs)，路�
 | `EvaluationContext`（74–84 行） | 隔离等级、capability 列表、确认与否、主体都由调用方自报 | 留作 v1；v2 的上下文全部来自内核 |
 | `PolicyEngine::evaluate`（148–227 行） | 风险下限 → 隔离 → deny → capability 按 ID 匹配 → L3 询问；失败原因是自由文本并全部累积 | 留作 v1；v2 改为按信封匹配、稳定原因码 |
 | deny 路径（264–280、415–430 行） | 词法归一化后按路径分量前缀比较；macOS、Windows 大小写不敏感 | 抽成共用函数，v1、v2 同用 |
-| 主机匹配（379–403 行） | `host:port` 字符串拆分；端口后缀不可解析时整串当主机名，可绕过 deny（[威胁模型 §6.4](../../andromeda-threat-model.md)） | v2 用带类型的 `host` 与 `port`，该绕过不可表示；v1 补一处修复（T02-13） |
+| 主机匹配（379–403 行） | `host:port` 字符串拆分；端口后缀不可解析时整串当主机名，可绕过 deny（[威胁模型 §6.4](../../andromeda-threat-model.md)） | v2 用带类型的 `host` 与 `port`，该绕过不可表示；v1 已修（T02-13：不可归一化的目标一律拒绝） |
 | 没有的东西 | 预算、姿态、污点、权限模式、软件包、模型调用、自修改、规则文件 | 本文新增 |
 
 ## 4. 设计
@@ -545,9 +545,9 @@ evaluate(rules, env, req, ctx):
 | 3 | 提出者是 `operator`，且 `posture.principal_separation == full` | Allow | `operator_proposed` |
 | 4 | Ring 1 且会话有污点（不论方向） | Ask | `tainted_session` |
 | 5 | Ring 1 且 `direction == loosen` | Ask | `ring1_loosen` |
-| 6 | Ring 1 且 `tighten` 或 `neutral` | Allow | — |
-| 7 | Ring 2 且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
-| 8 | Ring 2 且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
+| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包） | Allow | — |
+| 7 | Ring 1（未污染、未放宽）或 Ring 2，且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
+| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
 | 9 | Ring 2 其余 | Allow（L1） | — |
 
 第 4、7 行就是验收门 G-S3，第 1 行是 G-S4。凡判为 Ask 的，确认策略恒为 `always`，`once_per_session` 对变更不适用。
@@ -567,6 +567,26 @@ evaluate(rules, env, req, ctx):
 | `template` | 模式调严；去掉授权集合；预算维度下降或从不限变为有限；有效期缩短；询问 → 拒绝 | 相反方向的任何改动；新增一个原先不存在的模板 |
 | `confirm` | 新增；策略升级；匹配范围变大 | 删除；策略降级；匹配范围变小 |
 
+**现状（T02-11）**：[`direction.rs`](../../../crates/andromeda-policy/src/direction.rs) 的 `rules_direction(old, new) -> DirectionReport { direction, loosened, tightened }`，
+逐类给出“不变 / 收紧 / 放宽”，列出各自的种类名。`Compiled` 按字段逐个解构（不带 `..`），新增一类规则不给出方向就编译不过。三种形状：
+- **限制**（`deny_path`、`deny_host`、`exec_rule`、`confirm`、`human_only`）：每条旧条目都被某条新条目蕴含时不放宽（根相同或上移、`any` 覆盖 `write`、`principals`/`ports`
+  去掉限定或变多；`deny` 覆盖 `ask`、`args_prefix` 变短；确认的匹配范围不变小、策略不降级）。
+- **许可**（`egress`、`package`、`grant_set`、`template`）：每条新条目都落在某条旧条目之内时不放宽。主机 ⊆，后缀条目只覆盖子域、不覆盖裸域名；端口 ⊆；确认策略不降级；
+  包名不出现新的 `*`、操作 ⊆。授权集合按名对应，新增集合即放宽：资源与旧资源相同，或文件根下移且访问只从 `read_write` 收窄（`write` 不含 `read`，`write` → `read` 是放宽）；
+  带预算的集合里每条新资源须对应**不同的**旧资源（二分匹配），重复资源或把一个根拆成两个都算放宽，否则预算被授予两次；预算各维不升。
+  模板按 `(origin, posture)` 对应，集合名按次数计（同一集合列两次即授予两次），模式不放宽、预算不升、有效期不延长、`ask` → `deny` 算收紧，新增模板即放宽。
+- **数值**（`[exec]`）：任一值上升或 `default_profile` 改变即放宽。
+
+`ceiling` 与路径变量属 Ring 0：不等即放宽。两边互相蕴含（例如只改了规则 id）算不变。一项跨类的检查 `harness_egress`：
+LISA 自己的出网不经确认可达的主机（`harness_egress_hosts`，两种姿态）取决于模板与出网条目的组合，去掉询问 `@egress` 的模板会让它变多；新列表的每一项都须落在旧列表某项之内（主机或后缀、端口）。
+证明不了的一律放宽；序列化失败不会被当成相同。
+
+测试 [`tests/direction.rs`](../../../crates/andromeda-policy/tests/direction.rs)：P9 前半（同一规则恒为 `neutral`）；各类两个方向的改动，含评审补的
+`grant_set` 的访问与预算、模板的重复与 `@egress`、`package`、`confirm`、`deny_host` 端口、`deny_path` 主体、后缀与裸域名、只改名；混合时放宽优先；
+P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 种编辑与 7 份附加规则），凡判为收紧或不变的，两边各自用 `envelope_spec` 为 8 种来源与姿态签发信封，
+约 30 个请求在新规则下的判定不比旧规则宽：效果，询问的种类（批准后同一调用再来一次是否放行），以及执行约束。
+编译期另拒绝两种会让模型调用全部被拒的配置（§9 第 9 条）：作用于 `model_call` 的确认规则、`confirmation` 不是 `never` 的含模型资源的授权集合。
+
 其余 Ring 1 种类的方向由 T08 按同一原则计算，约定如下：`HarnessParam` 里的默认权限模式、预算、有效期按上表 `template` 行；
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
 姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；循环与压缩参数 = 中性。
@@ -580,6 +600,9 @@ evaluate(rules, env, req, ctx):
 所以对变更，查表与确认规则之后的 `once_per_session` 一律提升为 `always`。第 3 行放行时去掉它覆盖掉的 `mode_ask_mutating`、`tainted_session` 说明，不留 Ask 类原因。
 测试 `changes_ask_every_time_and_the_rows_keep_their_order` 覆盖这三个来源与行序（operator 也不能改 Ring 0、没有授权时 operator 也被拒、第 6 行的 `neutral`、
 第 4 行先于第 5 行、污点会话里的第 8 行）。
+评审（#248，G-S3）：第 6 行原先不看内容，一次“收紧”的 Ring 1 变更就能顺带加入可执行内容、新出网、密钥引用与软件包而无人确认；现在第 6 行只放行不含这些内容的变更，
+其余落到第 7、8 行（`content_policy`，与 Ring 2 共用）。测试 `a_tightening_ring1_change_with_content_still_asks`：收紧的漂移间隔加一个带出网与密钥的工具和一个 npm 包要询问，
+各项单独出现也要询问，纯粹的收紧仍是第 6 行。T08 的 V12 另有同样的检查（纵深防御）。
 
 ### 4.11 `PackageChange`、`ModelCall` 与出网
 
@@ -762,7 +785,11 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
 **现状（T02-14，Linux）**：Linux 的内置规则文件随源码在 [`builtin/`](../../../crates/andromeda-policy/builtin)，安装到 `Paths::builtin_policy()` 与 `Paths::defaults_policy()`（由打包放置，T12）；
 FreeBSD 与 Android 的两份属 M4，不在 v0.2.0 范围内。`RuleSet::to_v1_policy_set()` 给出 `/v1/tasks` 的 v1 策略：v1 默认拒绝根 ∪ 全部 `deny_path` 根（已代入变量与别名）∪ 全部 `deny_host` 主机。
 v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒绝得更多：只拒写的根也拒读，只拒部分端口的主机全端口拒绝，`.后缀` 连域名本身也拒；IPv6 字面量同时以裸形式与方括号形式列出
-（v1 带端口的目标写成方括号形式；不带方括号、带冒号的目标随 T02-13 按不可归一化拒绝）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
+（v1 的 IPv6 目标写成方括号形式 `[addr]` 或 `[addr]:port`；T02-13 起，去掉端口与一个尾点后主机里仍有 `:`、仍以 `.` 结尾或为空的目标按不可归一化拒绝，原因写明“cannot be normalized”，也不算被任何授权覆盖。评审（#229）后与 v2 一致：方括号里的 IPv6 按 `Ipv6Addr` 解析并取规范形式（`[::ffff:169.254.169.254]` 即 `169.254.169.254`）；
+不带方括号的主机须是 T01 接受的主机名或 IP（`HostPattern::exact`：只有 ASCII 字母、数字、`-`、`.`，最后一段不能全是数字或以 `0x` 开头），
+`127.1`、`2852039166`、`0xa9fea9fe`、`user@evil.com`、`evil%2ecom`、带空白或全角字符的目标都按不可归一化拒绝；拒绝条目与授权条目同样规范化（裸写的 `::1` 也认）；
+拒绝列表里的回环地址或 `localhost` 覆盖整个回环段与未指定地址，与 v2 的 `deny_host` 相同。
+实现：`hosts.rs` 的 `normalized_target`、`normalized_entry`、`denied_host_matches`，测试 `unnormalizable_network_targets_are_refused`、`every_spelling_of_a_denied_address_is_denied`）。守护进程在启动时编译规则后用它替换 `/v1/tasks` 的 `PolicyEngine::default()`，随 T04-4 接入。
 
 ## 5. 配置项
 
@@ -838,7 +865,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    `envelope_spec` 不再拒绝有限预算：子会话预算取父剩余量的一半与父模板取小，复制过去的有限预算授权取该父授权剩余量的一半，
    `EnvelopeSpec.allocation`（父会话）与各 `GrantSpec.allocated_from`（父授权）给出要划走的量（§4.5），由 T03 在签发时以账本预留、子会话关闭时按实际用量结算（退回未用部分），
    崩溃恢复时退回已不存在的子会话的划拨（T03 §4.5）。孙会话从其父会话（即子会话）的预算里再划拨；子会话用完后，父会话可以再派生，没有共享计数。
-9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
+9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。已做（T02-11，#241）：两者编译时拒绝。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
 11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
 12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
