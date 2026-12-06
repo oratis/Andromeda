@@ -872,20 +872,26 @@ impl ApprovalBroker {
     pub async fn retain(&self, now: DateTime<Utc>) -> Result<Vec<ApprovalId>, String> {
         let _w = self.inner.writes.lock().await;
         let cfg = &self.inner.cfg;
-        let mut done: Vec<(DateTime<Utc>, ApprovalId)> = self
+        // Oldest first: by when it finished, then (the same instant, a
+        // clock that did not move) by request order. The id is random and
+        // would order a tie by chance (#238 CI).
+        let mut done: Vec<(DateTime<Utc>, Option<u64>, ApprovalId)> = self
             .book()
             .items
             .values()
             .filter(|a| !a.live() && !a.cooling(now, cfg.cooldown))
-            .map(|a| (a.decided_at.unwrap_or(a.expires_at), a.id))
+            .map(|a| {
+                let finished = a.decided_at.unwrap_or(a.expires_at);
+                (finished, a.audit.requested_seq, a.id)
+            })
             .collect();
         done.sort();
         let excess = done.len().saturating_sub(cfg.retain_count);
         let gone: Vec<ApprovalId> = done
             .iter()
             .enumerate()
-            .filter(|(i, (at, _))| *i < excess || now - *at > cfg.retain)
-            .map(|(_, (_, id))| *id)
+            .filter(|(i, (at, _, _))| *i < excess || now - *at > cfg.retain)
+            .map(|(_, (_, _, id))| *id)
             .collect();
         for id in &gone {
             let path = cfg.dir.join(format!("{id}.json"));

@@ -758,6 +758,37 @@ async fn a_refusal_in_its_cooldown_outlives_retention() {
     assert!(b.get(refused).is_none());
 }
 
+/// #238 CI: items that finish at the same instant (a clock that did not
+/// move; here every step uses one) leave in request order. Ordered by
+/// their random ids, the newest could go first and the refusal above
+/// could outlive its cooldown.
+#[tokio::test]
+async fn finished_items_of_one_instant_leave_in_request_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let mut cfg = BrokerConfig::new(tmp.path().join("approvals"), 256);
+    cfg.retain_count = 2;
+    let b = ApprovalBroker::open(cfg, Arc::clone(&audit) as Arc<dyn ApprovalAudit>, now())
+        .await
+        .unwrap();
+    let s = SessionId::new();
+    let call = CallId::new();
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        ids.push(asked(
+            b.request(request(s, call, &[&format!("step{i}")], false), now())
+                .await
+                .unwrap(),
+        ));
+    }
+    // The last one is pending; the seven before it were replaced.
+    let gone = b.retain(now()).await.unwrap();
+    assert_eq!(gone.len(), 5);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(b.get(*id).is_some(), i >= 5, "item {i}");
+    }
+}
+
 /// Review minor 4 (#238): a call's item waits `[approvals]
 /// call_ttl_seconds` (60–3600), whatever the request says; an out-of-range
 /// value is refused, never a panic.
