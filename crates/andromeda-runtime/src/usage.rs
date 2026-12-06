@@ -211,6 +211,13 @@ macro_rules! accumulator {
         fn exceeds(actual: &Usage, reserved: &Usage) -> bool {
             false $(|| actual.$field > reserved.$field)+
         }
+
+        /// Over an allocation only in the dimensions it holds: a child's
+        /// usage in a dimension its parent does not limit is not held, and
+        /// spending there is not an overrun.
+        fn exceeds_held(actual: &Usage, held: &Usage) -> bool {
+            false $(|| (held.$field > 0 && actual.$field > held.$field))+
+        }
     };
 }
 
@@ -960,7 +967,11 @@ impl UsageStore {
             id: id.to_owned(),
             by,
             usage: actual.clone(),
-            exceeded_reservation: exceeds(actual, &reserved),
+            exceeded_reservation: if allocation {
+                exceeds_held(actual, &reserved)
+            } else {
+                exceeds(actual, &reserved)
+            },
         };
         let written = match self.roll_day(now).await {
             Ok(()) => self
