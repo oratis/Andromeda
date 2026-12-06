@@ -515,15 +515,19 @@ impl Metering {
         let request_id = Uuid::new_v4();
         // A client that leaves while queued (G13) is audited too (#203
         // review): every request past G4 has its `model.request`.
+        // The session andromedad confirmed, allowed or refused: only that
+        // one is audited as the request's session, also when the gateway
+        // refuses it afterwards (G12, G13) or the client leaves while
+        // queued (#216 review).
+        let confirming = Arc::new(Mutex::new(None));
         let mut abandoned = Abandoned {
             audit: Arc::clone(&self.audit),
             request: Some(audit_of(&admitted, request_id, probe)),
+            confirmed: Arc::clone(&confirming),
         };
-        // The session andromedad confirmed, also when it then refused: only
-        // that one is audited as the request's session (#216 review).
-        let mut confirmed = None;
-        let admitted_now = self.admit(&admitted, probe, &mut confirmed).await;
+        let admitted_now = self.admit(&admitted, probe, &confirming).await;
         abandoned.request = None;
+        let confirmed = *confirming.lock().unwrap_or_else(PoisonError::into_inner);
         match admitted_now {
             Ok(charge) => self.send(admitted, request_id, charge, probe).await,
             Err(refusal) => {
@@ -619,7 +623,7 @@ impl Metering {
         &self,
         admitted: &Admitted,
         probe: Option<Principal>,
-        confirmed: &mut Option<SessionId>,
+        confirmed: &Mutex<Option<SessionId>>,
     ) -> Result<Charge, Refusal> {
         if self.audit.failed() {
             // 503 as for every audited operation (T04 §4.12).
@@ -862,12 +866,18 @@ impl Settle {
 struct Abandoned {
     audit: Arc<AuditPipe>,
     request: Option<RequestAudit>,
+    /// The session andromedad confirmed before the client left, if any.
+    confirmed: Arc<Mutex<Option<SessionId>>>,
 }
 
 impl Drop for Abandoned {
     fn drop(&mut self) {
         if let Some(mut request) = self.request.take() {
             request.outcome = "client_aborted";
+            request.session = *self
+                .confirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.audit.send(request.entry());
         }
     }
@@ -914,7 +924,7 @@ impl Metering {
     fn attribute(
         &self,
         admitted: &Admitted,
-        confirmed: &mut Option<SessionId>,
+        confirmed: &Mutex<Option<SessionId>>,
     ) -> Result<Attribution, Refusal> {
         let Some(header) = admitted.headers.get(SESSION_HEADER) else {
             if self.require_session {
@@ -987,13 +997,14 @@ impl Metering {
 }
 
 /// T02's answer for `session` (G10–G11, mode A): the attribution, or the
-/// refusal. A session T02 judged is `confirmed`, refused or not.
+/// refusal. A session T02 judged is `confirmed`, allowed or refused.
 fn judged(
     admitted: &Admitted,
     session: SessionId,
     answer: Result<SessionVerdict, LookupError>,
-    confirmed: &mut Option<SessionId>,
+    confirmed: &Mutex<Option<SessionId>>,
 ) -> Result<Attribution, Refusal> {
+    let confirm = || *confirmed.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
     let invalid =
         |message: String| Refusal::new(403, "forbidden", message).with_reason("session_invalid");
     match answer {
@@ -1020,11 +1031,14 @@ fn judged(
                 budget::origin_of(&admitted.token).unwrap_or_default()
             )))
         }
-        Ok(SessionVerdict::Allow { origin, grants }) => Ok(Attribution::Session {
-            session,
-            origin,
-            grants,
-        }),
+        Ok(SessionVerdict::Allow { origin, grants }) => {
+            confirm();
+            Ok(Attribution::Session {
+                session,
+                origin,
+                grants,
+            })
+        }
         Ok(SessionVerdict::Deny {
             code,
             message,
@@ -1037,7 +1051,7 @@ fn judged(
                 Refusal::new(403, "forbidden", message)
             };
             details.insert("reason".to_owned(), Value::String(code));
-            *confirmed = Some(session);
+            confirm();
             Err(refused.with_details(details))
         }
     }

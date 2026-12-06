@@ -813,7 +813,8 @@ pub enum LookupError { Refused(String), Unavailable(String) }
   - 账本记录的 `attribution` 为 `Session { session, origin, grants }`，`origin` 为会话的来源；
   - 审计 `model.request` 带 `attribution: "session"`、`session` 与 `purpose`，`AuditEntry.session` 给 T03 的 `AuditEvent.session`；
   - 只有 `andromedad` 认过的会话（允许，或 T02 给了判决的拒绝）才写进 `AuditEntry.session` 与 `attribution: "session"`；`session_invalid` 等之前的拒绝只在 `data.claimed_session` 里记下头的原文，
-    任何令牌都不能往别人会话的记录里写被拒事件（#216 评审后，`only_a_confirmed_session_is_audited_as_one`）。`purpose` 只记 T02 认得的名字。
+    任何令牌都不能往别人会话的记录里写被拒事件（#216 评审后，`only_a_confirmed_session_is_audited_as_one`）。
+    认过的会话之后又被网关自己拒绝（G12 的日、月、来源预算或 `unpriced_model`，G13 的 `gateway_busy`）或客户端在排队时离开，记录仍归这个会话，`budget.exceeded` 也带它（#216 复审后）。`purpose` 只记 T02 认得的名字。
   - `/v2/usage` 的 `attribution` 按当前模式给出：有 `SessionLookup` 时为 `session`，否则 `unattributed`（局限第 2 条）。
 - **探测**（T05-12）不属于任何会话，不受 `require_session` 约束。
 

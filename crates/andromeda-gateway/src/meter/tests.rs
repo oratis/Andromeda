@@ -1852,6 +1852,22 @@ async fn a_heartbeat_token_keeps_its_origin_whatever_session_it_names() {
     assert_eq!(second.status, 429);
     assert_eq!(second.body["details"]["scope"], "origin_day");
     assert_eq!(second.body["details"]["origin"], "heartbeat");
+    // Allowed by andromedad, refused by the gateway's own budget: still the
+    // session's, in both records (#216 re-review).
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let refused = rig
+        .audit
+        .of("model.request")
+        .into_iter()
+        .find(|entry| entry.data["status"] == 429)
+        .unwrap();
+    assert_eq!(refused.session, Some(beat_session));
+    assert_eq!(refused.data["attribution"], "session");
+    let exceeded = rig.audit.of("budget.exceeded");
+    assert_eq!(exceeded.len(), 1);
+    assert_eq!(exceeded[0].session, Some(beat_session));
     let named = sessions.named_by.lock().unwrap().clone();
     assert!(
         named
