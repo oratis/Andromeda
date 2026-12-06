@@ -39,6 +39,7 @@ use andromeda_harness::package_apply::{
     ApplyReport, Approval, AptChannel, ExecRunner, FailureReason, PACKAGE_PROFILE, PackagePlan,
     RunStatus, RunnerConfig, Step, apply, apply_recorded, undo,
 };
+use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
 // ---------------------------------------------------------------------------
@@ -659,7 +660,16 @@ async fn an_apply_and_its_undo_run_through_the_exec_service() {
     }
 
     check_requests(&w, &plan);
-    check_audit(&w, &report);
+    assert_eq!(
+        apt_runs(&w),
+        [
+            (AptOperation::Update, vec![], true),
+            (AptOperation::Install, vec!["ripgrep".to_owned()], true),
+            (AptOperation::Remove, vec!["jq".to_owned()], false),
+        ]
+    );
+    check_audit(&w);
+    check_records(&w, &report);
 
     // The undo takes out what the apply installed, through the same service.
     let before = w.helper.spawned.lock().unwrap().len();
@@ -675,17 +685,30 @@ async fn an_apply_and_its_undo_run_through_the_exec_service() {
         assert!(!present.contains(key), "{key} still installed: {present:?}");
     }
     assert!(w.helper.spawned.lock().unwrap().len() > before);
-    let apt = w.helper.apt.lock().unwrap().clone();
-    let last = apt.last().unwrap();
+    // Its command lines and its runs are checked like the apply's (#290
+    // review): the profile, the home, no network, the kernel's, audited.
+    check_requests(&w, &plan);
     assert_eq!(
-        (last.operation, last.packages.clone()),
-        (AptOperation::Remove, vec!["ripgrep".to_owned()])
+        apt_runs(&w).last().unwrap(),
+        &(AptOperation::Remove, vec!["ripgrep".to_owned()], false)
     );
+    check_audit(&w);
 }
 
-/// Every command line: the profile, the home, and the network by purpose
-/// (installs reach the registries, the rest nothing); the apt runs in
-/// order, a proxy credential for those that download.
+/// The apt runs in order: operation, names, and whether a proxy credential
+/// came with it (only the runs that download).
+fn apt_runs(w: &World) -> Vec<(AptOperation, Vec<String>, bool)> {
+    w.helper
+        .apt
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.operation, r.packages.clone(), r.proxy.is_some()))
+        .collect()
+}
+
+/// Every command line so far: the profile, the home, and the network by
+/// purpose (installs reach the registries, the rest nothing).
 fn check_requests(w: &World, plan: &PackagePlan) {
     let spawned = w.helper.spawned.lock().unwrap().clone();
     assert_ne!(spawned, []);
@@ -721,39 +744,14 @@ fn check_requests(w: &World, plan: &PackagePlan) {
             .count(),
         installs.len()
     );
-    // The apt runs: update, install, remove.
-    let apt = w.helper.apt.lock().unwrap().clone();
-    let runs: Vec<(AptOperation, Vec<String>)> = apt
-        .iter()
-        .map(|r| (r.operation, r.packages.clone()))
-        .collect();
-    assert_eq!(
-        runs,
-        [
-            (AptOperation::Update, vec![]),
-            (AptOperation::Install, vec!["ripgrep".to_owned()]),
-            (AptOperation::Remove, vec!["jq".to_owned()]),
-        ]
-    );
-    // A proxy credential for the runs that download, none for the removal.
-    assert_eq!(
-        apt.iter().map(|r| r.proxy.is_some()).collect::<Vec<_>>(),
-        [true, true, false]
-    );
 }
 
-/// Each run is the kernel's, in the audit, as the tool account in the
-/// `package-install` profile or with the approval (apt); the report's
-/// records point at their `exec.finished`.
-fn check_audit(w: &World, report: &ApplyReport) {
+/// Each run so far is the kernel's, in the audit (started and finished), as
+/// the tool account in the `package-install` profile, or with the approval
+/// (apt).
+fn check_audit(w: &World) {
     let spawned = w.helper.spawned.lock().unwrap().len();
     let audit = w.audit.events.lock().unwrap().clone();
-    // The report's records point at their `exec.finished` (the sink
-    // numbers records from 1); the probes before them are audited too.
-    for record in &report.ran {
-        let seq = usize::try_from(record.outcome.audit_seq.unwrap()).unwrap();
-        assert_eq!(audit[seq - 1].kind, "exec.finished", "{record:#?}");
-    }
     let finished: Vec<&AuditEvent> = audit.iter().filter(|e| e.kind == "exec.finished").collect();
     assert_eq!(
         finished.len(),
@@ -775,6 +773,43 @@ fn check_audit(w: &World, report: &ApplyReport) {
         } else {
             assert_eq!(record.data["account"], "tool", "{record:#?}");
             assert_eq!(record.data["profile"], PACKAGE_PROFILE, "{record:#?}");
+        }
+    }
+}
+
+/// Each record of the report points at the `exec.finished` of that very run
+/// (the sink numbers records from 1): its `exec.started` has the step's
+/// command line, or its apt operation and names, and it ended the way the
+/// report says (#290 review: only the record's kind was checked).
+fn check_records(w: &World, report: &ApplyReport) {
+    let audit = w.audit.events.lock().unwrap().clone();
+    for record in &report.ran {
+        let seq = usize::try_from(record.outcome.audit_seq.unwrap()).unwrap();
+        let finished = &audit[seq - 1];
+        assert_eq!(finished.kind, "exec.finished", "{record:#?}");
+        let exec = &finished.data["exec"];
+        assert!(exec.is_string(), "{finished:#?}");
+        let started = audit
+            .iter()
+            .find(|e| e.kind == "exec.started" && &e.data["exec"] == exec)
+            .unwrap_or_else(|| panic!("no exec.started for {exec}"));
+        match &record.step {
+            Step::Exec { argv, .. } => {
+                assert_eq!(started.data["argv_preview"], argv.join(" "), "{started:#?}");
+                assert_eq!(finished.data["reason"], "exited", "{finished:#?}");
+                assert_eq!(finished.data["exit_code"], 0, "{finished:#?}");
+            }
+            Step::Apt {
+                operation,
+                packages,
+            } => {
+                for data in [&started.data, &finished.data] {
+                    assert_eq!(data["kind"], "apt", "{data:#?}");
+                    assert_eq!(data["operation"], json!(operation), "{data:#?}");
+                    assert_eq!(data["packages"], json!(packages), "{data:#?}");
+                }
+                assert_eq!(finished.data["outcome"], "succeeded", "{finished:#?}");
+            }
         }
     }
 }
