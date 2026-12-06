@@ -858,7 +858,8 @@ async fn queries_filter_page_and_stop_at_the_scan_bound() {
         page.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
         (15..=20).collect::<Vec<_>>()
     );
-    assert_eq!(page.next_after_seq, None);
+    // At the end: continue after the last record read (#226 review).
+    assert_eq!(page.next_after_seq, Some(20));
     let page = audit
         .query(&AuditQuery {
             after_seq: 0,
@@ -892,5 +893,293 @@ async fn queries_filter_page_and_stop_at_the_scan_bound() {
         .await
         .unwrap();
     assert_eq!(page.records.len(), 0);
+    writer.shutdown().unwrap();
+}
+
+/// T03-11: every filter of `GET /v2/audit`, kind prefixes, and the
+/// newest-first pages (`before_seq`), across several segments.
+#[tokio::test]
+async fn queries_filter_by_every_field_and_page_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &small());
+    let session = andromeda_core::SessionId::default();
+    for i in 0..30_usize {
+        let kind = [
+            "call.authorized",
+            "call.outcome",
+            "exec.started",
+            "session.created",
+        ][i % 4];
+        let mut e = event(kind, i);
+        if i % 3 == 0 {
+            e.session = Some(session);
+            e.principal = Principal::Harness;
+        }
+        let at = now() + chrono::TimeDelta::minutes(i64::try_from(i).unwrap());
+        audit.append(e, Durability::Batched, at).await.unwrap();
+    }
+    assert!(list_segments(dir.path()).unwrap().len() > 2);
+    let q = |f: &dyn Fn(&mut AuditQuery)| {
+        let mut q = AuditQuery {
+            limit: 1000,
+            ..Default::default()
+        };
+        f(&mut q);
+        q
+    };
+    let seqs =
+        |p: &andromeda_runtime::AuditPage| p.records.iter().map(|r| r.seq).collect::<Vec<_>>();
+    let page = audit
+        .query(&q(&|q| q.kinds = vec!["call.*".into()]))
+        .await
+        .unwrap();
+    assert!(page.records.iter().all(|r| r.kind.starts_with("call.")));
+    assert_eq!(page.records.len(), 16);
+    // `call.*` is a prefix of a dotted name: never `callback.sent`.
+    let mut other = page.records[0].clone();
+    other.kind = "callback.sent".into();
+    assert!(!q(&|q| q.kinds = vec!["call.*".into()]).matches(&other));
+    other.kind = "call".into();
+    assert!(!q(&|q| q.kinds = vec!["call.*".into()]).matches(&other));
+    let page = audit
+        .query(&q(&|q| {
+            q.principal = Some(Principal::Harness);
+            q.session = Some(session);
+        }))
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 10);
+    // `since` included, `until` excluded.
+    let page = audit
+        .query(&q(&|q| {
+            q.since = Some(now() + chrono::TimeDelta::minutes(5));
+            q.until = Some(now() + chrono::TimeDelta::minutes(8));
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&page), [6, 7, 8]);
+    assert_eq!(page.tail_seq, 30);
+    // Newest first, five at a time, to the start.
+    let mut before = Some(u64::MAX);
+    let mut all = Vec::new();
+    while let Some(b) = before {
+        let page = audit
+            .query(&q(&|q| {
+                q.before_seq = Some(b);
+                q.limit = 5;
+            }))
+            .await
+            .unwrap();
+        assert!(page.records.len() <= 5);
+        all.extend(seqs(&page));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=30).rev().collect::<Vec<_>>());
+    // Newest first with a filter: the newest matches only.
+    let page = audit
+        .query(&q(&|q| {
+            q.before_seq = Some(u64::MAX);
+            q.kinds = vec!["session.created".into()];
+            q.limit = 2;
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&page), [28, 24]);
+    writer.shutdown().unwrap();
+}
+
+/// #226 review blocker 1: newest first with a filter, where the scan
+/// bound stops inside one segment: every page, an empty one included,
+/// gives a cursor, and paging reaches the old matches. Each page
+/// considers at most the bound.
+#[tokio::test]
+async fn newest_first_pages_never_dead_end_at_the_scan_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    // Two old matches, then 40 that do not match, in one segment.
+    for i in 0..42_usize {
+        let kind = if i < 2 {
+            "call.outcome"
+        } else {
+            "service.started"
+        };
+        audit
+            .append(event(kind, i), Durability::Batched, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(list_segments(dir.path()).unwrap().len(), 1);
+    let mut before = Some(u64::MAX);
+    let mut found = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                kinds: vec!["call.outcome".into()],
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 20, "no progress");
+        if page.records.is_empty() && page.scan_limit_hit {
+            let next = page.next_before_seq.expect("an empty page still continues");
+            assert!(
+                b == u64::MAX || b - next <= 8,
+                "{b} → {next}: more than the bound"
+            );
+        }
+        found.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(found, [2, 1]);
+    assert!(pages >= 42 / 8, "the bound was not applied: {pages} pages");
+    writer.shutdown().unwrap();
+}
+
+/// #226 re-review minor 1: a `before_seq` past the tail pages from the
+/// tail. Uncapped, the scan window sat above every record, nothing counted
+/// against the bound, and the walk passed the segment by as if it had been
+/// scanned: every record was skipped and paging ended at once.
+#[tokio::test]
+async fn a_cursor_past_the_tail_pages_from_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    fill(&audit, 42).await;
+    let tail = audit.tail_seq().await.unwrap();
+    assert_eq!(tail, 42);
+    let mut before = Some(tail + 30);
+    let mut all = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 30, "no progress");
+        all.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=42).rev().collect::<Vec<_>>());
+    writer.shutdown().unwrap();
+}
+
+/// #226 review blocker 2: an ascending page that reaches the end without a
+/// match still continues after the last record read, so a filtered
+/// follower never reads the same unmatched records again.
+#[tokio::test]
+async fn an_ascending_follower_moves_past_unmatched_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 5).await;
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            kinds: vec!["call.outcome".into()],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 0);
+    assert_eq!(page.next_after_seq, Some(5));
+    audit
+        .append(event("call.outcome", 6), Durability::Batched, now())
+        .await
+        .unwrap();
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 5,
+            kinds: vec!["call.outcome".into()],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.iter().map(|r| r.seq).collect::<Vec<_>>(), [6]);
+    // Nothing after the tail: no cursor to move to.
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 6,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.next_after_seq, None);
+    writer.shutdown().unwrap();
+}
+
+/// Track C's request (the `/v2/audit` long poll): `wait_after` wakes when
+/// a record after the given sequence is published, through `append` or
+/// written inside another transaction (`AuditLog::op`), and gives up at
+/// its deadline; it answers at once when the tail is already past.
+#[tokio::test]
+async fn wait_after_wakes_on_a_new_record_without_polling() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 3).await;
+    assert!(audit.wait_after(2, Instant::now()).await.unwrap());
+    let at = Instant::now();
+    assert!(
+        !audit
+            .wait_after(3, at + Duration::from_millis(300))
+            .await
+            .unwrap()
+    );
+    assert!(at.elapsed() >= Duration::from_millis(300));
+    // Through append.
+    let (a, b) = (audit.clone(), Instant::now());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        a.append(event("service.started", 9), Durability::Batched, now())
+            .await
+            .unwrap();
+    });
+    assert!(
+        audit
+            .wait_after(3, b + Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(b.elapsed() < Duration::from_secs(5));
+    late.await.unwrap();
+    // Inside another transaction.
+    let (w, b) = (writer.clone(), Instant::now());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let op = AuditLog::op(event("service.started", 10), now()).unwrap();
+        w.write(andromeda_runtime::Txn {
+            appends: vec![op],
+            durability: Durability::Batched,
+        })
+        .await
+        .unwrap();
+    });
+    assert!(
+        audit
+            .wait_after(4, b + Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(b.elapsed() < Duration::from_secs(5));
+    late.await.unwrap();
     writer.shutdown().unwrap();
 }
