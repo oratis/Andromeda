@@ -1416,12 +1416,41 @@ fn only_a_human_clears_the_review_flag() {
     assert!(!home.store.meta(g(2)).unwrap().tainted);
 }
 
+/// The daemon's gate in these tests: T02's answer for the `system`,
+/// recording what it was asked.
+#[derive(Default)]
+struct Gate {
+    allow: bool,
+    asked: RefCell<Vec<Proposal>>,
+}
+
+impl andromeda_harness::apply::FallbackGate for Gate {
+    fn auto_allowed(&self, proposal: &mut Proposal) -> bool {
+        self.asked.borrow_mut().push(proposal.clone());
+        self.allow
+    }
+}
+
+fn allowing() -> Gate {
+    Gate {
+        allow: true,
+        ..Gate::default()
+    }
+}
+
 #[test]
 fn the_fallback_at_start_goes_back_to_good_once() {
     use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
     let home = two_changes();
+    let gate = allowing();
     let fallback = |safe_mode: Option<SafeMode>| {
-        fallback_at_start(&home.store, &home.layout, safe_mode.as_ref(), Utc::now())
+        fallback_at_start(
+            &home.store,
+            &home.layout,
+            safe_mode.as_ref(),
+            Utc::now(),
+            &gate,
+        )
     };
     let failing = Some(SafeMode::default());
     assert_eq!(fallback(None).unwrap(), Fallback::NotNeeded);
@@ -1447,6 +1476,12 @@ fn the_fallback_at_start_goes_back_to_good_once() {
     };
     acknowledge(&home.layout, &applied.change).unwrap();
     assert_eq!((applied.previous, applied.generation), (g(3), g(4)));
+    // T02 was asked about the change back, from the system.
+    let asked = gate.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].rollback_to, Some(g(2)));
+    assert_eq!(asked[0].proposer, Submitter::System);
+    drop(asked);
     let meta = home.store.meta(g(4)).unwrap();
     assert_eq!(
         (meta.source, meta.proposer.as_str()),
@@ -1459,6 +1494,70 @@ fn the_fallback_at_start_goes_back_to_good_once() {
     // A current generation marked good is not replaced.
     andromeda_harness::apply::mark_good(&home.store, g(4), Utc::now()).unwrap();
     assert_eq!(fallback(failing).unwrap(), Fallback::CurrentIsGood);
+}
+
+/// #244 review, item 3 (owner's decision via the coordinator, 2026-12-06):
+/// the fallback never undoes what a person did, and never makes a change
+/// T02 would not let the system make unasked. It stays in safe mode for a
+/// person instead, and nothing changes.
+#[test]
+fn a_fallback_that_needs_a_person_changes_nothing() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    // An operator tightened something after `good`.
+    let home = Home::new();
+    let request: ChangeRequest = serde_json::from_value(json!({
+        "base_generation": 1,
+        "title": "an operator's change",
+        "operations": [put("andromeda", "harness.toml", b"schema = 1\n# operator\n")],
+    }))
+    .unwrap();
+    let by_operator = propose(
+        &home.store,
+        &home.layout.view,
+        &request,
+        Submitter::Operator,
+    )
+    .unwrap();
+    home.apply(&by_operator).unwrap();
+    home.apply(&home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"a\n")]))
+        .unwrap();
+    let gate = allowing();
+    let outcome = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &gate,
+    )
+    .unwrap();
+    let Fallback::NeedsPerson { good, why } = outcome else {
+        panic!("fell back over an operator's change: {outcome:?}");
+    };
+    assert_eq!(good, g(1));
+    assert!(
+        why.contains("generation 2") && why.contains("operator"),
+        "{why}"
+    );
+    assert!(gate.asked.borrow().is_empty());
+    assert_eq!(home.current(), g(3));
+
+    // Only harness changes, but T02 would ask about the change back.
+    let home = two_changes();
+    let refusing = Gate::default();
+    let outcome = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &refusing,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, Fallback::NeedsPerson { good, .. } if good == g(1)),
+        "{outcome:?}"
+    );
+    assert_eq!(refusing.asked.borrow().len(), 1);
+    assert_eq!(home.current(), g(3));
 }
 
 /// #244 review, minor 7: a fallback leaves packages alone (T10, F07 §4.4):
@@ -1480,6 +1579,7 @@ fn a_fallback_leaves_packages_alone() {
         &home.layout,
         Some(&SafeMode::default()),
         Utc::now(),
+        &allowing(),
     )
     .unwrap() else {
         panic!("no rollback");

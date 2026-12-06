@@ -30,8 +30,8 @@ use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
 pub use history::{
-    Fallback, Observation, Rollback, SafeMode, fallback_at_start, mark_good, mark_observed,
-    observation, rollback, set_pin,
+    Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
+    mark_observed, observation, rollback, set_pin,
 };
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};

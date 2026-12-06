@@ -15,6 +15,7 @@ use super::{
     activate_new,
 };
 use crate::PackageDiff;
+use crate::change::{ChangeRequest, Proposal, Submitter, propose};
 use crate::store::{GenerationStore, Manifest, Meta, Source, StoreError, StoreLock};
 
 /// `POST /v2/generations/rollback` (operator, host) and the fallback at
@@ -267,6 +268,20 @@ pub enum Fallback {
     /// `auto_rollback.attempted_for = previous` in `kernel/safe-mode`, then
     /// verifies.
     RolledBack(Box<Applied>),
+    /// Going back to `good` needs a person (§4.10, owner's decision via the
+    /// coordinator, 2026-12-06): a generation it would undo was proposed
+    /// by an operator or the host, or the change back is not one T02 lets
+    /// the `system` make unasked. The daemon stays in safe mode and raises
+    /// a pending item saying `why`.
+    NeedsPerson { good: GenerationId, why: String },
+}
+
+/// Whether T02 would let the `system` make a change unasked (§4.10): the
+/// daemon runs V5–V12 on `proposal` (a `rollback_to` from the `system`,
+/// staged and classified by T08-5) and asks the policy engine. Anything
+/// but an outright allow is `false`.
+pub trait FallbackGate {
+    fn auto_allowed(&self, proposal: &mut Proposal) -> bool;
 }
 
 /// A fallback does not touch packages (T10: a rescue rollback leaves them;
@@ -299,6 +314,12 @@ impl PackageStep for LeavePackages {
 /// `system` that leaves packages alone. Once per generation: not again for
 /// one a fallback was already made for, nor after a fallback failed.
 ///
+/// Only without a person (owner's decision via the coordinator,
+/// 2026-12-06): every generation it would undo (those after `good` on
+/// `current`'s line) was proposed by the harness (LISA, drift) or the
+/// system, and `gate` says T02 would let the `system` make the change back
+/// unasked. Otherwise nothing changes: [`Fallback::NeedsPerson`].
+///
 /// # Errors
 /// As [`rollback`]. `drift_pending` means LISA wrote tracked content the
 /// drift scan (T08-13) has not handled: the daemon runs it, then tries
@@ -308,6 +329,7 @@ pub fn fallback_at_start(
     layout: &ApplyLayout,
     safe_mode: Option<&SafeMode>,
     now: DateTime<Utc>,
+    gate: &dyn FallbackGate,
 ) -> Result<Fallback, ApplyError> {
     let Some(safe_mode) = safe_mode else {
         return Ok(Fallback::NotNeeded);
@@ -328,6 +350,36 @@ pub fn fallback_at_start(
         || meta.source == (Source::Rollback { to: good })
     {
         return Ok(Fallback::AlreadyFellBack);
+    }
+    let needs_person = |why: String| Ok(Fallback::NeedsPerson { good, why });
+    // The generations the fallback undoes: `current`'s line back to `good`.
+    let mut at = Some(current);
+    while let Some(generation) = at.filter(|g| *g > good) {
+        let undone = store.meta(generation)?;
+        if !matches!(undone.proposer.as_str(), "harness" | "system") {
+            return needs_person(format!(
+                "generation {generation} was proposed by the {}, and only a person undoes that",
+                undone.proposer
+            ));
+        }
+        at = undone.parent;
+    }
+    let request = ChangeRequest {
+        base_generation: current,
+        title: format!("fall back to generation {good}"),
+        rationale: "a critical service failed at start (F07)".into(),
+        session: None,
+        operations: None,
+        rollback_to: Some(good),
+    };
+    let mut back = match propose(store, &layout.view, &request, Submitter::System) {
+        Ok(proposal) => proposal,
+        Err(err) => return needs_person(format!("the change back could not be classified: {err}")),
+    };
+    if !gate.auto_allowed(&mut back) {
+        return needs_person(
+            "the change back is not one the system may make without asking (T02)".into(),
+        );
     }
     let applied = rollback(
         store,

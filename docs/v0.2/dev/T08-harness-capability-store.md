@@ -610,15 +610,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
 - **`set_pin`** 用于 `pin` 与 `unpin`。
 - **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
-- **`fallback_at_start(store, layout, safe_mode, now)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
+- **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
   - 当前代际未标记良好时，回滚到 `good`，提出者记为 `system`。
+  - **只在不需要人的时候自动回退**（#244 review 第 3 条；owner 决定，协调方 2026-12-06）：要撤销的每一代（`current` 一线上 `good` 之后的各代）都由 LISA、漂移或系统提出（`proposer` 为 `harness` 或 `system`），**并且**回到 `good` 的那个变更（以 `system` 提出的 `rollback_to`，经 T08-5 暂存与分类）是 T02 允许 `system` 不经询问就做的（接缝 `FallbackGate`：守护进程跑 V5–V12 并问策略引擎，除了直接允许都算否）。否则什么都不改，返回 `NeedsPerson { good, why }`：守护进程留在安全模式，并为人生成一个待处理项。这样自动回退不会撤销人做的收紧，也不会在没人看的情况下放宽策略。
   - 不再回退的情况（`AlreadyFellBack`）：已经为当前代际回退过，上一次回退失败（F07 §4.3 第 3 步：停在安全模式），或当前代际本身就是回退到 `good` 的结果。守护进程在回退后记下 `attempted_for` 并跑验证。
   - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。
   - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
   - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
 - **还没有覆盖的**：
   - F07 §4.1 的"当前代际不可物化"（对象缺失、摘要不符）需要一种不读当前代际内容的回退：目前 `rollback` 要读当前代际来做 LISA 预检与差异。
-  - 自动回退可能在没有人参与时放宽策略：回退到的 `good` 比当前的规则更宽时，是否应改为停在安全模式，需要 owner 决定（#244 review 第 3 条）。
 
 ### 4.11 其余端点
 
