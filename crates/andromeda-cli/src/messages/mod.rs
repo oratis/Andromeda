@@ -294,14 +294,19 @@ pub(crate) enum GenMsg {
     Verified {
         ok: Option<bool>,
     },
-    /// Its marks: pending review (tainted), pinned, good.
+    /// Its marks: pending review (tainted; `None` when the answer does not
+    /// say), pinned, good.
     Marks {
-        tainted: bool,
+        tainted: Option<bool>,
         pinned: bool,
         good: bool,
     },
     /// `gen list` found none.
     NoGenerations,
+    /// The answer has no list `key`, or not as a list.
+    Unreadable {
+        key: &'static str,
+    },
     /// `gen show`: the first line.
     ShowTitle {
         generation: u64,
@@ -312,8 +317,19 @@ pub(crate) enum GenMsg {
         parent: Option<u64>,
         created: String,
         source: String,
-        tainted: bool,
+        tainted: Option<bool>,
         good_since: Option<String>,
+    },
+    /// `gen show`: the change classification of a generation (T01 §4.5).
+    Classification {
+        ring: String,
+        kinds: String,
+        executable: bool,
+        egress: String,
+    },
+    /// `gen show`: factory files that changed under the overlay (T08 §4.4).
+    FactoryConflicts {
+        paths: String,
     },
     /// One verification check.
     Check {
@@ -336,6 +352,8 @@ pub(crate) enum GenMsg {
         size: Option<u64>,
         sha256: Option<String>,
     },
+    /// A binary file a diff deletes.
+    BinaryDeleted,
     /// Two generations with the same content.
     NoDifference {
         from: u64,
@@ -351,14 +369,40 @@ pub(crate) enum GenMsg {
     AlreadyCurrent {
         generation: u64,
     },
-    /// What a rollback will do (on stderr, before asking).
+    /// What a rollback will do (on stderr, before asking): the files that
+    /// change from the current generation `from`.
     RollbackPlan {
-        next: u64,
+        from: u64,
         to: u64,
         files: usize,
     },
+    /// One file of the plan.
+    PlanFile {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The plan changes `packages.toml`.
+    RollbackPackages,
+    /// The target's review mark, which the new generation inherits, and
+    /// its verification.
+    RollbackTarget {
+        generation: u64,
+        tainted: Option<bool>,
+        verified: Option<bool>,
+    },
+    /// The plan does not judge the policy: `gen diff` shows the content.
+    RollbackUnassessed {
+        from: u64,
+        to: u64,
+    },
+    /// The current generation is not the one the plan was made from.
+    CurrentMoved {
+        was: u64,
+        now: u64,
+    },
     /// The confirmation prompt (no newline: the answer follows).
-    RollbackPrompt,
+    Prompt,
     /// No terminal to ask on and no `--yes`.
     RollbackNeedsYes,
     /// The answer was not yes.
@@ -375,8 +419,18 @@ pub(crate) enum GenMsg {
     Unpinned {
         generation: u64,
     },
+    /// `mark-good` without a number: which generation, and whether it is
+    /// pending review.
+    MarkGoodTarget {
+        generation: u64,
+        tainted: Option<bool>,
+    },
+    /// No terminal to ask on and no `--yes`.
+    MarkGoodNeedsYes,
+    /// Marked good; `good` is the good pointer when it stays elsewhere.
     MarkedGood {
         generation: u64,
+        good: Option<u64>,
     },
 }
 
@@ -991,6 +1045,7 @@ mod tests {
     /// The variant's name. Exhaustive on purpose: a new variant does not
     /// compile until it is named here, and the coverage test then asks for
     /// a sample of it.
+    #[allow(clippy::too_many_lines)] // One arm per variant.
     fn variant(message: &Msg) -> &'static str {
         match message {
             Msg::PrincipalUnknown { .. } => "PrincipalUnknown",
@@ -1065,25 +1120,36 @@ mod tests {
                 GenMsg::Verified { .. } => "Gen::Verified",
                 GenMsg::Marks { .. } => "Gen::Marks",
                 GenMsg::NoGenerations => "Gen::NoGenerations",
+                GenMsg::Unreadable { .. } => "Gen::Unreadable",
                 GenMsg::ShowTitle { .. } => "Gen::ShowTitle",
                 GenMsg::ShowFacts { .. } => "Gen::ShowFacts",
+                GenMsg::Classification { .. } => "Gen::Classification",
+                GenMsg::FactoryConflicts { .. } => "Gen::FactoryConflicts",
                 GenMsg::Check { .. } => "Gen::Check",
                 GenMsg::EntryColumns => "Gen::EntryColumns",
                 GenMsg::File { .. } => "Gen::File",
                 GenMsg::DiffCut => "Gen::DiffCut",
                 GenMsg::Binary { .. } => "Gen::Binary",
+                GenMsg::BinaryDeleted => "Gen::BinaryDeleted",
                 GenMsg::NoDifference { .. } => "Gen::NoDifference",
                 GenMsg::NoCurrent => "Gen::NoCurrent",
                 GenMsg::NoPrevious => "Gen::NoPrevious",
                 GenMsg::NoGood => "Gen::NoGood",
                 GenMsg::AlreadyCurrent { .. } => "Gen::AlreadyCurrent",
                 GenMsg::RollbackPlan { .. } => "Gen::RollbackPlan",
-                GenMsg::RollbackPrompt => "Gen::RollbackPrompt",
+                GenMsg::PlanFile { .. } => "Gen::PlanFile",
+                GenMsg::RollbackPackages => "Gen::RollbackPackages",
+                GenMsg::RollbackTarget { .. } => "Gen::RollbackTarget",
+                GenMsg::RollbackUnassessed { .. } => "Gen::RollbackUnassessed",
+                GenMsg::CurrentMoved { .. } => "Gen::CurrentMoved",
+                GenMsg::Prompt => "Gen::Prompt",
                 GenMsg::RollbackNeedsYes => "Gen::RollbackNeedsYes",
                 GenMsg::Cancelled => "Gen::Cancelled",
                 GenMsg::RolledBack { .. } => "Gen::RolledBack",
                 GenMsg::Pinned { .. } => "Gen::Pinned",
                 GenMsg::Unpinned { .. } => "Gen::Unpinned",
+                GenMsg::MarkGoodTarget { .. } => "Gen::MarkGoodTarget",
+                GenMsg::MarkGoodNeedsYes => "Gen::MarkGoodNeedsYes",
                 GenMsg::MarkedGood { .. } => "Gen::MarkedGood",
             },
             Msg::Exec(_) => "Exec",
@@ -1223,7 +1289,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 124] = [
+    const VARIANTS: [&str; 135] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1326,25 +1392,36 @@ mod tests {
         "Gen::Verified",
         "Gen::Marks",
         "Gen::NoGenerations",
+        "Gen::Unreadable",
         "Gen::ShowTitle",
         "Gen::ShowFacts",
+        "Gen::Classification",
+        "Gen::FactoryConflicts",
         "Gen::Check",
         "Gen::EntryColumns",
         "Gen::File",
         "Gen::DiffCut",
         "Gen::Binary",
+        "Gen::BinaryDeleted",
         "Gen::NoDifference",
         "Gen::NoCurrent",
         "Gen::NoPrevious",
         "Gen::NoGood",
         "Gen::AlreadyCurrent",
         "Gen::RollbackPlan",
-        "Gen::RollbackPrompt",
+        "Gen::PlanFile",
+        "Gen::RollbackPackages",
+        "Gen::RollbackTarget",
+        "Gen::RollbackUnassessed",
+        "Gen::CurrentMoved",
+        "Gen::Prompt",
         "Gen::RollbackNeedsYes",
         "Gen::Cancelled",
         "Gen::RolledBack",
         "Gen::Pinned",
         "Gen::Unpinned",
+        "Gen::MarkGoodTarget",
+        "Gen::MarkGoodNeedsYes",
         "Gen::MarkedGood",
         "Exec",
         "Doctor",
@@ -1748,16 +1825,22 @@ mod tests {
             GenMsg::Verified { ok: Some(false) },
             GenMsg::Verified { ok: None },
             GenMsg::Marks {
-                tainted: true,
+                tainted: Some(true),
                 pinned: true,
                 good: true,
             },
             GenMsg::Marks {
-                tainted: false,
+                tainted: Some(false),
                 pinned: false,
                 good: false,
             },
+            GenMsg::Marks {
+                tainted: None,
+                pinned: false,
+                good: true,
+            },
             GenMsg::NoGenerations,
+            GenMsg::Unreadable { key: "files" },
             GenMsg::ShowTitle {
                 generation: 17,
                 title: Some("新增 repo_digest 工具".into()),
@@ -1770,15 +1853,37 @@ mod tests {
                 parent: Some(16),
                 created: "2026-12-03 15:20 UTC".into(),
                 source: "change 5d21aa07 (harness)".into(),
-                tainted: true,
+                tainted: Some(true),
                 good_since: None,
             },
             GenMsg::ShowFacts {
                 parent: None,
                 created: "2026-12-01 09:00 UTC".into(),
                 source: "factory".into(),
-                tainted: false,
+                tainted: Some(false),
                 good_since: Some("2026-12-01 09:05 UTC".into()),
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "drift".into(),
+                tainted: None,
+                good_since: None,
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: "tool".into(),
+                executable: true,
+                egress: "api.github.com".into(),
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: String::new(),
+                executable: false,
+                egress: String::new(),
+            },
+            GenMsg::FactoryConflicts {
+                paths: "policy/base.toml".into(),
             },
             GenMsg::Check {
                 name: "lisa.health".into(),
@@ -1805,22 +1910,51 @@ mod tests {
                 size: None,
                 sha256: None,
             },
+            GenMsg::BinaryDeleted,
             GenMsg::NoDifference { from: 15, to: 18 },
             GenMsg::NoCurrent,
             GenMsg::NoPrevious,
             GenMsg::NoGood,
             GenMsg::AlreadyCurrent { generation: 17 },
             GenMsg::RollbackPlan {
-                next: 18,
+                from: 17,
                 to: 15,
                 files: 2,
             },
             GenMsg::RollbackPlan {
-                next: 18,
+                from: 17,
                 to: 15,
                 files: 1,
             },
-            GenMsg::RollbackPrompt,
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 0,
+            },
+            GenMsg::PlanFile {
+                domain: "andromeda".into(),
+                path: "policy/base.toml".into(),
+                op: "delete".into(),
+            },
+            GenMsg::RollbackPackages,
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(true),
+                verified: Some(false),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(false),
+                verified: Some(true),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: None,
+                verified: None,
+            },
+            GenMsg::RollbackUnassessed { from: 17, to: 15 },
+            GenMsg::CurrentMoved { was: 17, now: 18 },
+            GenMsg::Prompt,
             GenMsg::RollbackNeedsYes,
             GenMsg::Cancelled,
             GenMsg::RolledBack {
@@ -1833,9 +1967,34 @@ mod tests {
                 to: 15,
                 verified: None,
             },
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(false),
+            },
             GenMsg::Pinned { generation: 9 },
             GenMsg::Unpinned { generation: 9 },
-            GenMsg::MarkedGood { generation: 17 },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(true),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(false),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: None,
+            },
+            GenMsg::MarkGoodNeedsYes,
+            GenMsg::MarkedGood {
+                generation: 17,
+                good: None,
+            },
+            GenMsg::MarkedGood {
+                generation: 12,
+                good: Some(17),
+            },
         ];
         samples.extend(
             [
@@ -2393,11 +2552,12 @@ mod tests {
                     | Msg::WhoamiLine { listener: None, .. }
                     | Msg::Gen(
                         GenMsg::Marks {
-                            tainted: false,
+                            tainted: Some(false),
                             pinned: false,
                             good: false,
                         } | GenMsg::Check { ms: None, .. }
                             | GenMsg::File { .. }
+                            | GenMsg::PlanFile { .. }
                             | GenMsg::Source(GenSource::Other { .. })
                     )
                     | Msg::Change(ChangeMsg::Operation { .. } | ChangeMsg::Digest { .. })
