@@ -21,5 +21,10 @@ thiserror.workspace = true
 # Same version and features as andromeda-policy and the daemon: no new lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 
+[dev-dependencies]
+# T11's built-in `lisa` service facts, checked against this crate's manifest
+# rules (tests/service_manifest.rs).
+andromeda-lisa = { version = "0.1.0", path = "../../integrations/lisa" }
+
 [lints]
 workspace = true

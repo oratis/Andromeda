@@ -8,10 +8,12 @@ pub mod record;
 mod service;
 pub mod state;
 pub mod store;
+pub mod wire;
 
 pub use ports::{
     ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,
-    IssueRequest, Issued, KernelContext, ParentUsage, Ports,
+    IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports, Requested,
+    SecretScan,
 };
 pub use record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -19,12 +21,14 @@ pub use record::{
 };
 pub use service::{
     AuthorizedCall, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS, ExecLookup,
-    FullView, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
-    SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
-    request_digest,
+    FullView, MaintainFailure, MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport,
+    RecentCallView, SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck,
+    TaintInput, TaintView, request_digest,
 };
-pub use state::{CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState};
+pub use state::{
+    CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
+};
 pub use store::{
-    IndexEntry, LoadedSession, RecoveryReport, SessionCache, SessionDirs, SessionStoreError,
-    children_of, log_id, op, op_after_audit,
+    ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,
+    SessionStoreError, children_of, log_id, op, op_after_audit,
 };

@@ -7,4 +7,5 @@
  "audited":[{"path":"/etc/ld.so.conf.d/x.conf","change":"created","restored":false}],
  "new_privileged":[{"path":"/usr/bin/ping","setuid":false,"setgid":false,"capabilities":true}],
  "inventory_truncated":false,
+ "read_only_anchor":["/etc/apt"],
  "error":null}

@@ -30,6 +30,8 @@ andromeda-policy = { version = "0.1.0", path = "crates/andromeda-policy" }
 andromeda-runtime = { version = "0.1.0", path = "crates/andromeda-runtime" }
 andromeda-daemon = { version = "0.1.0", path = "crates/andromeda-daemon" }
 andromeda-executor = { version = "0.1.0", path = "crates/andromeda-executor" }
+andromeda-harness = { version = "0.1.0", path = "crates/andromeda-harness" }
+andromeda-gateway = { version = "0.1.0", path = "crates/andromeda-gateway" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
 clap = { version = "4.5.38", features = ["derive", "env"] }
@@ -45,6 +47,8 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 uuid = { version = "1.16.0", features = ["serde", "v4"] }
 andromeda-mcp = { version = "0.1.0", path = "crates/andromeda-mcp" }
 andromeda-lisa = { version = "0.1.0", path = "integrations/lisa" }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
