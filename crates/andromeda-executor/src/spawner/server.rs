@@ -1368,6 +1368,9 @@ async fn relay(
             Ok(Received::Message(ClientMessage::Resize(size))) if mode == StreamMode::Pty => {
                 ProcControl::Resize(size)
             }
+            Ok(Received::Message(ClientMessage::Hangup {})) if mode == StreamMode::Pty => {
+                ProcControl::Hangup
+            }
             Ok(Received::Frame(Frame::Stdin(bytes))) => ProcControl::Stdin(bytes),
             Ok(Received::Frame(Frame::StdinClose)) => ProcControl::CloseStdin,
             Ok(Received::Frame(Frame::Pty(bytes))) => {
@@ -1392,7 +1395,7 @@ async fn relay(
             Ok(_) => {
                 let message = match mode {
                     StreamMode::Pipe => "only signal and stdin may follow spawn",
-                    StreamMode::Pty => "only signal, resize and pty input may follow spawn",
+                    StreamMode::Pty => "only signal, resize, hangup and pty input may follow spawn",
                 };
                 reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
                 let _ = control.send(ProcControl::Disconnected).await;

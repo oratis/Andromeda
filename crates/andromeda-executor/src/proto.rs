@@ -686,6 +686,9 @@ pub enum ClientMessage {
     /// New size of the terminal of a process connection whose `spawn`
     /// asked for one (T06-18): `{"type":"resize","rows":…,"cols":…}`.
     Resize(PtySize),
+    /// Hang that terminal up, as when the client leaves, but keep the
+    /// connection for the `exit` (T06-18: the output budget is used up).
+    Hangup {},
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1076,7 @@ const CLIENT_TYPES: &[&str] = &[
     "apt",
     "signal",
     "resize",
+    "hangup",
 ];
 const HELPER_TYPES: &[&str] = &[
     "hello_ok",
@@ -1169,6 +1173,7 @@ impl ClientMessage {
             Self::Apt(_) => "apt",
             Self::Signal(_) => "signal",
             Self::Resize(_) => "resize",
+            Self::Hangup {} => "hangup",
         }
     }
 }

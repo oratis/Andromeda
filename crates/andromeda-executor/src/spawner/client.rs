@@ -401,6 +401,7 @@ impl SpawnerClient {
                         message(ClientMessage::Signal(SignalRequest { signal, target }))
                     }
                     ProcessControl::Resize(size) => message(ClientMessage::Resize(size)),
+                    ProcessControl::Hangup => message(ClientMessage::Hangup {}),
                     ProcessControl::Stdin(bytes) => Some(Frame::Stdin(bytes)),
                     ProcessControl::CloseStdin => Some(Frame::StdinClose),
                     ProcessControl::Pty(bytes) => Some(Frame::Pty(bytes)),
@@ -514,6 +515,9 @@ pub enum ProcessControl {
     Pty(Vec<u8>),
     /// A new terminal size: the target gets `SIGWINCH`.
     Resize(PtySize),
+    /// Hang the terminal up (`SIGHUP` to its session leader, the spawn is
+    /// killed after a short grace); the `exit` still arrives.
+    Hangup,
 }
 
 /// One process connection. Dropping it closes the connection, which kills
