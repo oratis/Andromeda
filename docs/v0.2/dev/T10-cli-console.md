@@ -479,7 +479,7 @@ $ andromeda audit verify
 通过
 ```
 
-现状（T10-11 的 `audit tail|query`，[`cmd/audit.rs`](../../../crates/andromeda-cli/src/cmd/audit.rs)；`verify`、`export` 属于 T10-14，`usage` 另提）：
+现状（T10-11 的 `audit tail|query` 与 T10-14 的 `audit verify|export`，[`cmd/audit.rs`](../../../crates/andromeda-cli/src/cmd/audit.rs)、[`cmd/chain.rs`](../../../crates/andromeda-cli/src/cmd/chain.rs)；`usage` 另提）：
 
 - 请求按 F06 §3.4 的对照表：`tail -n N`（默认 20，1–1000）不带游标、`limit=N`，倒过来打印，最新的在最后；`tail -f` 从应答的 `tail_seq` 起循环 `after_seq=n`，
   长轮询 25 秒，`n` 取 `next.after_seq`（没有时取本批最大的 `seq`）。连不上或连接在应答前关闭（守护进程重启）当作无变化，按 1、2、5、此后每 10 秒退避重试，`after_seq` 不变，
@@ -495,7 +495,29 @@ $ andromeda audit verify
 - 每条一行：序号、时间、主体、事件、调用（没有时为会话，再没有为变更）的前 8 位、摘要；有 `data.effect` 时接在摘要后面（`→ allow`）。时间写成 `2026-12-03 15:21:07Z`：
   比上面示例多了日期（审计跨天，§4.4 第 5 条），比 §4.4 的 `HH:MM UTC` 多了秒。每个字段先过 `sanitize_line`，摘要里的转义序列显示为 `\x1b`。
 - `--json`：`query` 与不跟随的 `tail` 原样输出响应体；`tail -f` 输出 NDJSON，每行一条记录。
-- 尚未：`andromedad` 的路由还没有接上 `/v2/audit`，对真守护进程今天得到 404（退出 7）。
+- **`audit verify`**（T10-14，F06 §3.5 的在线与文件两种模式；直接模式是 `rescue audit-verify`，属于 T10-17）：
+  在线时对 `POST /v2/audit/export` 发 `{"format":"ndjson"}`（不带 `kinds`），按收到的原始字节逐行校验，内存里只留上一行的哈希。
+  每条记录要能解析为 `AuditRecord` v1，序号接续，`prev` 等于上一行（不含 `\n`）的 sha256；seq 1 必须接 64 个 `0`，起点大于 1 时 `anchored` 为真（清理锚点之前的内容导出里看不到）。
+  时间倒退、本版本不认识的事件类型只计为警告。导出本身也要完整：首行是版本 1 且 `chain_verifiable` 为真，末行的 `records`、`last_seq`、`last_hash`、`sha256` 与读到的一致，末行之后没有内容。
+  读完后核对链尾：`GET /v2/audit?after_seq=<last_seq>&limit=1` 有下一条时，它必须是 `last_seq + 1` 且 `prev` 等于 `last_hash`；没有时 `GET /v2/health` 的 `audit.tail_seq`、`tail_hash` 必须等于它们。
+  其间又写了新记录（健康检查的链尾更靠后）时重查下一条，最多 3 次。健康检查没有给链尾时提示并不核对（`tail_matches_daemon: null`）。导出本身有问题时不核对链尾。
+  `--from-seq N` 发 `from_seq: N-1`，第 N-1 条只提供起点哈希，不计数、不查它自己的 `prev`；N-1 不在（被清理或隔离）时按导出自己的起点校验。`--from-seq` 大于 `--to-seq` 是用法错误，不发请求。
+  `--file` 读磁盘上的导出（必须是普通文件；以非阻塞方式打开，FIFO 被拒），不发任何请求，不核对链尾。
+  人读输出照上面的示例，另外逐条列出问题（最多 100 条，其余计数）和警告，最后给出链尾的 `seq` 与完整哈希，提醒存到机器之外（F06 §3.5 的缓解办法）。
+  有问题时退出码 8，stderr 说明问题数。导出中途断开（分块不完整、连接中断）是错误而不是结论：照 `ClientError` 退出（通常 1），不输出“通过”。
+  `--json` 输出 F06 §3.5 的形状：`ok`、`records`、`first_seq`、`last_seq`、`anchored`、`checks`、`problems[{code, seq, line, expected, actual}]`、`warnings[{code, count}]`。
+  与 F06 不同或补充之处：没有 `segments`（导出看不到分段，只有直接模式才有）；多了 `last_hash` 与 `more_problems`；
+  问题码在 F06 的 `parse_error`、`seq_duplicate`、`seq_gap`、`chain_broken`、`tail_mismatch` 之外多了导出本身的 `bad_header`、`not_verifiable`、`header_mismatch`、`incomplete`、`end_mismatch`、`trailing_data`。
+- **`audit export <PATH|->`**（T10-14，F06 §3.6）：请求体为 `{"format", "kinds", "since", "until"}`（`--since`、`--until` 的写法同 `query`）。写到 `-`（stdout）或一个新文件。
+  新文件以 0600 新建，已存在时退出码 2，并且不发请求（不为一次失败的导出留下 `audit.exported`）。数据按到达顺序写出，不在内存里攒整份；写完 `fsync`。
+  NDJSON 必须以末行结束，末行要与收到的内容一致；CSV 要求分块完整。任何失败（中断、缺末行、末行不符、守护进程拒绝、写盘失败）都删掉已写的部分文件并说明，所以留下的文件都是完整的。
+  stdout 是终端时拒绝写出（退出码 2）：记录里是 harness 与模型的原话，JSON 只转义 C0 控制字符，C1 与双向控制字符照原样输出，CSV 什么都不转义。写到 `-` 时 stdout 只有导出内容，其余提示在 stderr。
+  带 `--kind` 时提示这只是部分记录，无法校验链。写到文件时 stdout 给出条数与序号范围（CSV 给字节数）；`--json` 给 `{path, format, bytes, records, first_seq, last_seq, last_hash}`。
+- 测试：`chain.rs` 的单元测试覆盖完整的链、清理后的起点、seq 1 不接 64 个 `0`、改动一条（包括重新封装末行后仍然断链）、删掉一条、重复一条、缺末行、末行之后还有内容、部分记录导出、不是导出的文件、
+  不能解析的行、`--from-seq` 的起点、时钟回拨与新事件类型只计为警告、问题数上限。`tests/audit_verify.rs` 用分块发送导出的模拟 `andromedad` 跑真实二进制：在线校验与链尾核对、改动后退出 8 并点名、
+  链尾与守护进程不符（健康检查的哈希不同，或下一条接不上）、`--from-seq`/`--to-seq` 的请求体、导出断开不算通过、`--file` 不发请求、
+  导出文件 0600 且逐字节一致、已存在的文件不覆盖也不发请求、四种失败都不留文件、写到 stdout 与拒绝写到终端（伪终端）。
+- 尚未：`andromedad` 的路由还没有接上 `/v2/audit` 与 `/v2/audit/export`（#268，叠在 #226、#272 上），对真守护进程今天得到 404（退出 7）。`doctor --footprint` 是 T10-14 的另一部分，另提。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`
 

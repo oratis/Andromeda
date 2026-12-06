@@ -293,6 +293,136 @@ pub(crate) enum AuditMsg {
     ScanLimitHit,
     /// `tail -f`: andromedad did not answer; the next try is after this.
     Reconnecting { seconds: u64 },
+    /// `audit verify`: how many records were checked, from which to which
+    /// sequence number, and whether the chain starts at a pruning anchor.
+    VerifyRecords {
+        records: u64,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        anchored: bool,
+    },
+    /// The F06 §3.5 checks; `tail` is `None` when not compared.
+    VerifyChecks {
+        seq_continuous: bool,
+        chain_intact: bool,
+        tail: Option<bool>,
+    },
+    /// One problem; hashes already shortened by the caller.
+    VerifyProblem {
+        problem: ChainProblem,
+        seq: Option<u64>,
+        line: Option<u64>,
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    /// Problems found beyond those listed.
+    VerifyMore { count: u64 },
+    /// Warning: records earlier than the one before them.
+    TimeWentBack { count: u64 },
+    /// Warning: records of kinds this CLI does not know.
+    UnknownKinds { count: u64 },
+    /// The chain's tail, to keep off the machine (F06 §3.5).
+    VerifyTail { seq: u64, hash: String },
+    /// The chain verified.
+    VerifyPassed,
+    /// The exit-8 error: the chain did not verify.
+    VerifyFailed { problems: u64 },
+    /// andromedad's health has no audit tail: not compared.
+    TailUnknown,
+    /// `--from-seq` after `--to-seq`.
+    FromAfterTo,
+    /// `--file` could not be read.
+    FileUnreadable { error: String },
+    /// `audit export` (NDJSON) is written.
+    ExportedRecords {
+        records: u64,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        path: String,
+    },
+    /// `audit export --format csv` is written.
+    ExportedBytes { bytes: u64, path: String },
+    /// `audit export --kind`: a selection, whose chain cannot be checked.
+    ExportSelection,
+    /// `audit export`: the target exists already.
+    ExportExists { path: String },
+    /// `audit export`: writing failed.
+    ExportWriteFailed { error: String },
+    /// `audit export`: what andromedad sent is incomplete or altered.
+    ExportIncomplete { problem: ChainProblem },
+    /// After a failed export: the partial file is gone.
+    PartialRemoved,
+    /// `audit export -` with stdout on a terminal.
+    ExportToTerminal,
+}
+
+/// What `audit verify` can find wrong (F06 §3.5, plus what an export can
+/// get wrong). The code is the `--json` `problems[].code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChainProblem {
+    /// The first line is not an export header of version 1.
+    BadHeader,
+    /// The export is a selection (`kinds`): its chain cannot be checked.
+    NotVerifiable,
+    /// The header names another first record than the one that follows.
+    HeaderMismatch,
+    /// A line is not an `AuditRecord` v1.
+    ParseError,
+    SeqDuplicate,
+    SeqGap,
+    ChainBroken,
+    /// The end line never came.
+    Incomplete,
+    /// The end line disagrees with what was read.
+    EndMismatch,
+    /// Lines after the end line.
+    TrailingData,
+    /// The chain's end is not andromedad's tail (online only).
+    TailMismatch,
+}
+
+impl ChainProblem {
+    /// A problem of the export rather than of the chain in it: what is
+    /// read is not a whole, verifiable export.
+    pub(crate) fn of_export(self) -> bool {
+        matches!(
+            self,
+            Self::BadHeader
+                | Self::NotVerifiable
+                | Self::Incomplete
+                | Self::EndMismatch
+                | Self::TrailingData
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 11] = [
+        Self::BadHeader,
+        Self::NotVerifiable,
+        Self::HeaderMismatch,
+        Self::ParseError,
+        Self::SeqDuplicate,
+        Self::SeqGap,
+        Self::ChainBroken,
+        Self::Incomplete,
+        Self::EndMismatch,
+        Self::TrailingData,
+        Self::TailMismatch,
+    ];
+}
+
+/// `48239` as `48,239`.
+pub(crate) fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -759,6 +889,26 @@ mod tests {
                 AuditMsg::More { .. } => "Audit::More",
                 AuditMsg::ScanLimitHit => "Audit::ScanLimitHit",
                 AuditMsg::Reconnecting { .. } => "Audit::Reconnecting",
+                AuditMsg::VerifyRecords { .. } => "Audit::VerifyRecords",
+                AuditMsg::VerifyChecks { .. } => "Audit::VerifyChecks",
+                AuditMsg::VerifyProblem { .. } => "Audit::VerifyProblem",
+                AuditMsg::VerifyMore { .. } => "Audit::VerifyMore",
+                AuditMsg::TimeWentBack { .. } => "Audit::TimeWentBack",
+                AuditMsg::UnknownKinds { .. } => "Audit::UnknownKinds",
+                AuditMsg::VerifyTail { .. } => "Audit::VerifyTail",
+                AuditMsg::VerifyPassed => "Audit::VerifyPassed",
+                AuditMsg::VerifyFailed { .. } => "Audit::VerifyFailed",
+                AuditMsg::TailUnknown => "Audit::TailUnknown",
+                AuditMsg::FromAfterTo => "Audit::FromAfterTo",
+                AuditMsg::FileUnreadable { .. } => "Audit::FileUnreadable",
+                AuditMsg::ExportedRecords { .. } => "Audit::ExportedRecords",
+                AuditMsg::ExportedBytes { .. } => "Audit::ExportedBytes",
+                AuditMsg::ExportSelection => "Audit::ExportSelection",
+                AuditMsg::ExportExists { .. } => "Audit::ExportExists",
+                AuditMsg::ExportWriteFailed { .. } => "Audit::ExportWriteFailed",
+                AuditMsg::ExportIncomplete { .. } => "Audit::ExportIncomplete",
+                AuditMsg::PartialRemoved => "Audit::PartialRemoved",
+                AuditMsg::ExportToTerminal => "Audit::ExportToTerminal",
             },
             Msg::Doctor(_) => "Doctor",
         }
@@ -806,7 +956,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 85] = [
+    const VARIANTS: [&str; 105] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -891,6 +1041,26 @@ mod tests {
         "Audit::More",
         "Audit::ScanLimitHit",
         "Audit::Reconnecting",
+        "Audit::VerifyRecords",
+        "Audit::VerifyChecks",
+        "Audit::VerifyProblem",
+        "Audit::VerifyMore",
+        "Audit::TimeWentBack",
+        "Audit::UnknownKinds",
+        "Audit::VerifyTail",
+        "Audit::VerifyPassed",
+        "Audit::VerifyFailed",
+        "Audit::TailUnknown",
+        "Audit::FromAfterTo",
+        "Audit::FileUnreadable",
+        "Audit::ExportedRecords",
+        "Audit::ExportedBytes",
+        "Audit::ExportSelection",
+        "Audit::ExportExists",
+        "Audit::ExportWriteFailed",
+        "Audit::ExportIncomplete",
+        "Audit::PartialRemoved",
+        "Audit::ExportToTerminal",
         "Doctor",
     ];
 
@@ -1143,10 +1313,101 @@ mod tests {
                 },
                 AuditMsg::ScanLimitHit,
                 AuditMsg::Reconnecting { seconds: 5 },
+                AuditMsg::VerifyRecords {
+                    records: 48_239,
+                    first_seq: Some(1),
+                    last_seq: Some(48_239),
+                    anchored: false,
+                },
+                AuditMsg::VerifyRecords {
+                    records: 3,
+                    first_seq: Some(1001),
+                    last_seq: Some(1003),
+                    anchored: true,
+                },
+                AuditMsg::VerifyRecords {
+                    records: 0,
+                    first_seq: None,
+                    last_seq: None,
+                    anchored: false,
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: true,
+                    chain_intact: true,
+                    tail: Some(true),
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: false,
+                    chain_intact: false,
+                    tail: None,
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: true,
+                    chain_intact: true,
+                    tail: Some(false),
+                },
+                AuditMsg::VerifyProblem {
+                    problem: ChainProblem::Incomplete,
+                    seq: None,
+                    line: None,
+                    expected: None,
+                    actual: None,
+                },
+                AuditMsg::VerifyMore { count: 12 },
+                AuditMsg::TimeWentBack { count: 2 },
+                AuditMsg::UnknownKinds { count: 1 },
+                AuditMsg::VerifyTail {
+                    seq: 48_239,
+                    hash: "4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a".into(),
+                },
+                AuditMsg::VerifyPassed,
+                AuditMsg::VerifyFailed { problems: 1 },
+                AuditMsg::TailUnknown,
+                AuditMsg::FromAfterTo,
+                AuditMsg::FileUnreadable {
+                    error: "No such file or directory (os error 2)".into(),
+                },
+                AuditMsg::ExportedRecords {
+                    records: 48_239,
+                    first_seq: Some(1),
+                    last_seq: Some(48_239),
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportedRecords {
+                    records: 0,
+                    first_seq: None,
+                    last_seq: None,
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportedBytes {
+                    bytes: 1_048_576,
+                    path: "/safe/place.csv".into(),
+                },
+                AuditMsg::ExportSelection,
+                AuditMsg::ExportExists {
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportWriteFailed {
+                    error: "No space left on device (os error 28)".into(),
+                },
+                AuditMsg::ExportIncomplete {
+                    problem: ChainProblem::EndMismatch,
+                },
+                AuditMsg::PartialRemoved,
+                AuditMsg::ExportToTerminal,
             ]
             .into_iter()
             .map(Msg::Audit),
         );
+        samples.extend(ChainProblem::ALL.into_iter().map(|problem| {
+            Msg::Audit(AuditMsg::VerifyProblem {
+                problem,
+                seq: Some(31_877),
+                line: Some(31_878),
+                expected: Some("4e0a5c2e9b1d…".into()),
+                actual: Some("77c2d1f0a3b5…".into()),
+            })
+        }));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
         samples
     }

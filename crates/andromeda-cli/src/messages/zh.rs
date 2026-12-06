@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{AuditMsg, Code, DoctorMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    AuditMsg, ChainProblem, Code, DoctorMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who, grouped,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -527,6 +529,148 @@ fn audit(message: &AuditMsg) -> String {
         }
         AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),
         AuditMsg::Reconnecting { seconds } => format!("andromedad 没有应答；{seconds} 秒后重试"),
+        _ => audit_check(message),
+    }
+}
+
+fn mark(passed: bool) -> char {
+    if passed { '✔' } else { '✘' }
+}
+
+fn span(first_seq: Option<u64>, last_seq: Option<u64>) -> String {
+    match (first_seq, last_seq) {
+        (Some(first), Some(last)) => format!("（seq {first} → {last}）"),
+        _ => String::new(),
+    }
+}
+
+/// `audit verify` 与 `audit export`（T10-14）。
+#[allow(clippy::too_many_lines)]
+fn audit_check(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::VerifyRecords { records: 0, .. } => "审计链：没有记录".to_owned(),
+        AuditMsg::VerifyRecords {
+            records,
+            first_seq,
+            last_seq,
+            anchored,
+        } => {
+            let anchor = if *anchored {
+                "，起点是清理锚点"
+            } else {
+                ""
+            };
+            format!(
+                "审计链：{} 条{}{anchor}",
+                grouped(*records),
+                span(*first_seq, *last_seq)
+            )
+        }
+        AuditMsg::VerifyChecks {
+            seq_continuous,
+            chain_intact,
+            tail,
+        } => {
+            let tail = match tail {
+                Some(matches) => format!("{} 链尾与守护进程一致", mark(*matches)),
+                None => "– 未核对链尾".to_owned(),
+            };
+            format!(
+                "  {} 序号连续   {} 哈希链完整   {tail}",
+                mark(*seq_continuous),
+                mark(*chain_intact)
+            )
+        }
+        AuditMsg::VerifyProblem {
+            problem,
+            seq,
+            line,
+            expected,
+            actual,
+        } => {
+            let at = match (seq, line) {
+                (Some(seq), Some(line)) => format!("seq {seq}（第 {line} 行）："),
+                (Some(seq), None) => format!("seq {seq}："),
+                (None, Some(line)) => format!("第 {line} 行："),
+                (None, None) => String::new(),
+            };
+            let diff = match (expected, actual) {
+                (Some(expected), Some(actual)) => format!("；应为 {expected}，实为 {actual}"),
+                _ => String::new(),
+            };
+            format!("  ✘ {at}{}{diff}", chain_problem(*problem))
+        }
+        AuditMsg::VerifyMore { count } => format!("  ……另有 {} 个未列出", grouped(*count)),
+        AuditMsg::TimeWentBack { count } => {
+            format!(
+                "  ! {} 条记录的时间早于前一条（时钟被回拨）",
+                grouped(*count)
+            )
+        }
+        AuditMsg::UnknownKinds { count } => format!(
+            "  ! {} 条记录的事件类型本版本不认识（较新版本写入）",
+            grouped(*count)
+        ),
+        AuditMsg::VerifyTail { seq, hash } => format!(
+            "链尾：seq {seq}，哈希 {hash}。把两者存到这台机器之外，之后可以核对它们仍在链上。"
+        ),
+        AuditMsg::VerifyPassed => "通过".to_owned(),
+        AuditMsg::VerifyFailed { problems } => {
+            format!("审计链未通过校验：{} 个问题", grouped(*problems))
+        }
+        AuditMsg::TailUnknown => "andromedad 没有给出审计链尾，未核对链尾".to_owned(),
+        AuditMsg::FromAfterTo => "--from-seq 在 --to-seq 之后".to_owned(),
+        AuditMsg::FileUnreadable { error } => format!("无法读取导出文件：{error}"),
+        AuditMsg::ExportedRecords {
+            records: 0, path, ..
+        } => format!("没有记录可导出；已写入 {path}。"),
+        AuditMsg::ExportedRecords {
+            records,
+            first_seq,
+            last_seq,
+            path,
+        } => format!(
+            "已导出 {} 条记录{}到 {path}。",
+            grouped(*records),
+            span(*first_seq, *last_seq)
+        ),
+        AuditMsg::ExportedBytes { bytes, path } => {
+            format!("已导出 CSV（{} 字节）到 {path}。", grouped(*bytes))
+        }
+        AuditMsg::ExportSelection => "带 --kind 的导出只是部分记录，无法校验它的链。".to_owned(),
+        AuditMsg::ExportExists { path } => format!("{path} 已存在；请导出到一个新文件"),
+        AuditMsg::ExportWriteFailed { error } => format!("无法写入导出：{error}"),
+        AuditMsg::ExportIncomplete { problem } => {
+            format!(
+                "andromedad 给出的导出不完整或被改动：{}",
+                chain_problem(*problem)
+            )
+        }
+        AuditMsg::ExportToTerminal => {
+            "不会把审计日志写到终端：其中有 harness 与模型的原话。请给一个文件，或者用管道。"
+                .to_owned()
+        }
+        AuditMsg::PartialRemoved => "已删除不完整的文件。".to_owned(),
+        AuditMsg::NoRecords
+        | AuditMsg::More { .. }
+        | AuditMsg::ScanLimitHit
+        | AuditMsg::Reconnecting { .. } => audit(message),
+    }
+}
+
+fn chain_problem(problem: ChainProblem) -> &'static str {
+    match problem {
+        ChainProblem::BadHeader => "不是审计导出（没有版本 1 的导出首行）",
+        ChainProblem::NotVerifiable => "导出只含部分记录（--kind），无法校验链",
+        ChainProblem::HeaderMismatch => "导出首行说的第一条记录与实际不符",
+        ChainProblem::ParseError => "不是审计记录",
+        ChainProblem::SeqDuplicate => "序号重复",
+        ChainProblem::SeqGap => "序号有缺口",
+        ChainProblem::ChainBroken => "哈希链断裂",
+        ChainProblem::Incomplete => "导出在末行之前就结束了",
+        ChainProblem::EndMismatch => "末行与读到的内容不符",
+        ChainProblem::TrailingData => "末行之后还有内容",
+        ChainProblem::TailMismatch => "链的末端与 andromedad 的日志末端不一致",
     }
 }
 

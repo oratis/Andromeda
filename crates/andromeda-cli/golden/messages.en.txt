@@ -156,6 +156,42 @@
 [Audit::More] more records may match; narrow with --since and --until, or page oldest first with --after-seq or --reverse
 [Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
 [Audit::Reconnecting] andromedad did not answer; trying again in 5 s
+[Audit::VerifyRecords] Audit chain: 48,239 records (seq 1 → 48239)
+[Audit::VerifyRecords] Audit chain: 3 records (seq 1001 → 1003), starting after a pruning anchor
+[Audit::VerifyRecords] Audit chain: no records
+[Audit::VerifyChecks]   ✔ sequence continuous   ✔ hash chain intact   ✔ tail matches andromedad
+[Audit::VerifyChecks]   ✘ sequence continuous   ✘ hash chain intact   – tail not compared
+[Audit::VerifyChecks]   ✔ sequence continuous   ✔ hash chain intact   ✘ tail matches andromedad
+[Audit::VerifyProblem]   ✘ the export ends before its end line
+[Audit::VerifyMore]   … and 12 more not listed
+[Audit::TimeWentBack]   ! 2 records earlier than the record before (the clock was set back)
+[Audit::UnknownKinds]   ! 1 record of kinds this andromeda does not know (written by a newer version)
+[Audit::VerifyTail] Tail: seq 48239, hash 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a. Keep both off this machine: a later check can show they are still on the chain.
+[Audit::VerifyPassed] passed
+[Audit::VerifyFailed] the audit chain did not verify: 1 problem
+[Audit::TailUnknown] andromedad did not report its audit tail, so the tail was not compared
+[Audit::FromAfterTo] --from-seq is after --to-seq
+[Audit::FileUnreadable] could not read the export: No such file or directory (os error 2)
+[Audit::ExportedRecords] Exported 48,239 records (seq 1 → 48239) to /safe/place.ndjson.
+[Audit::ExportedRecords] Exported no records to /safe/place.ndjson.
+[Audit::ExportedBytes] Exported 1,048,576 bytes of CSV to /safe/place.csv.
+[Audit::ExportSelection] With --kind the export is a selection: its chain cannot be verified.
+[Audit::ExportExists] /safe/place.ndjson exists already; export to a new file
+[Audit::ExportWriteFailed] could not write the export: No space left on device (os error 28)
+[Audit::ExportIncomplete] the export andromedad sent is incomplete or altered: the end line does not match what was read
+[Audit::PartialRemoved] The partial file was removed.
+[Audit::ExportToTerminal] will not write the audit log to a terminal: it holds the harness's and the model's words as written. Give a file, or pipe it.
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): not an audit export (no export header of version 1); expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export is a selection (--kind), so its chain cannot be checked; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export header names another first record; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): not an audit record; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): a sequence number comes again; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): sequence numbers are missing; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the hash chain is broken; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the export ends before its end line; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the end line does not match what was read; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): lines follow the end line; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877 (line 31878): the chain does not end where andromedad's log does; expected 4e0a5c2e9b1d…, found 77c2d1f0a3b5…
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable

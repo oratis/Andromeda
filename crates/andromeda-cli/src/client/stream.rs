@@ -100,6 +100,21 @@ impl Client {
         self.stream_with(method, path, body, STREAM_IDLE_TIMEOUT, IO_TIMEOUT)
     }
 
+    /// [`Client::stream`], but the body is handed out as the bytes sent:
+    /// lines exactly as they arrived (the audit export, whose lines are
+    /// hashed, T10-14), or copied whole.
+    ///
+    /// # Errors
+    /// As [`Client::stream`].
+    pub(crate) fn stream_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<RawStream, ClientError> {
+        self.raw_with(method, path, body, STREAM_IDLE_TIMEOUT, IO_TIMEOUT)
+    }
+
     /// [`Client::stream`] with its timeouts: `idle` between reads of the
     /// body, `head` for the header block (and an error body) in all.
     fn stream_with(
@@ -110,6 +125,19 @@ impl Client {
         idle: Duration,
         head: Duration,
     ) -> Result<NdjsonStream, ClientError> {
+        Ok(NdjsonStream {
+            raw: self.raw_with(method, path, body, idle, head)?,
+        })
+    }
+
+    fn raw_with(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        idle: Duration,
+        head: Duration,
+    ) -> Result<RawStream, ClientError> {
         let connection = self.open_request(method, path, body, Some(idle.min(IO_TIMEOUT)))?;
         let mut reader = BufReader::new(Timed {
             stream: connection,
@@ -174,7 +202,7 @@ impl Client {
         } else {
             BodyMode::UntilClose
         };
-        Ok(NdjsonStream {
+        Ok(RawStream {
             lines: BufReader::new(BodyReader {
                 inner: reader,
                 mode,
@@ -350,78 +378,141 @@ impl<R: Read> Read for BodyReader<R> {
     }
 }
 
-/// One JSON value per NDJSON line, as the lines arrive. The first error
-/// ends the iteration: after a broken line nothing later can be trusted to
-/// be in step.
-pub(crate) struct NdjsonStream {
+/// A streamed response body as the bytes sent. The first error ends it:
+/// after a broken line nothing later can be trusted to be in step.
+pub(crate) struct RawStream {
     lines: BufReader<BodyReader<Timed>>,
     target: String,
     idle: Duration,
     finished: bool,
 }
 
-impl NdjsonStream {
-    /// Ends the iteration with `error`.
-    fn fail(&mut self, error: ClientError) -> Result<Value, ClientError> {
+impl RawStream {
+    /// Ends the stream with `error`.
+    fn fail<T>(&mut self, error: ClientError) -> Result<T, ClientError> {
         self.finished = true;
         Err(error)
     }
 
-    fn interrupted(&mut self, reason: String) -> Result<Value, ClientError> {
+    fn interrupted<T>(&mut self, reason: String) -> Result<T, ClientError> {
         let target = self.target.clone();
         self.fail(ClientError::StreamInterrupted { target, reason })
     }
+
+    fn read_failed(&self, source: &std::io::Error) -> String {
+        if matches!(
+            source.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            // The daemon kills the child of a client that went silent this
+            // long (`client_disconnected`): the outcome is unknown, not
+            // merely late.
+            format!("no data for {} s", self.idle.as_secs())
+        } else {
+            source.to_string()
+        }
+    }
+
+    /// The next line without its `\n`, byte for byte (a `\r` before it is
+    /// kept), at most 8 MiB; `None` at a clean end. A body that ends
+    /// inside a line is interrupted.
+    pub(crate) fn next_line(&mut self) -> Option<Result<Vec<u8>, ClientError>> {
+        if self.finished {
+            return None;
+        }
+        let mut line = Vec::new();
+        // Room for the longest line plus CRLF.
+        let read = (&mut self.lines)
+            .take(MAX_LINE_BYTES as u64 + 2)
+            .read_until(b'\n', &mut line);
+        match read {
+            Ok(0) => {
+                self.finished = true;
+                return None;
+            }
+            Ok(_) => {}
+            Err(source) => {
+                let reason = self.read_failed(&source);
+                return Some(self.interrupted(reason));
+            }
+        }
+        let terminated = line.ends_with(b"\n");
+        if terminated {
+            line.pop();
+        }
+        let content = line.strip_suffix(b"\r").unwrap_or(&line);
+        if content.len() > MAX_LINE_BYTES {
+            let error = ClientError::Response(format!(
+                "{} sent an NDJSON line longer than {} MiB",
+                self.target,
+                MAX_LINE_BYTES / (1024 * 1024)
+            ));
+            return Some(self.fail(error));
+        }
+        if !terminated {
+            let reason = format!(
+                "the stream ended inside a line: {}",
+                super::printable_prefix(content)
+            );
+            return Some(self.interrupted(reason));
+        }
+        Some(Ok(line))
+    }
+
+    /// Copies the rest of the body to `out` as it arrives; the number of
+    /// bytes.
+    pub(crate) fn copy_to(&mut self, out: &mut dyn std::io::Write) -> Result<u64, CopyError> {
+        let mut total = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while !self.finished {
+            let read = match self.lines.read(&mut buffer) {
+                Ok(0) => {
+                    self.finished = true;
+                    break;
+                }
+                Ok(read) => read,
+                Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    let reason = self.read_failed(&source);
+                    self.finished = true;
+                    return Err(CopyError::Stream(ClientError::StreamInterrupted {
+                        target: self.target.clone(),
+                        reason,
+                    }));
+                }
+            };
+            out.write_all(&buffer[..read]).map_err(CopyError::Write)?;
+            total += read as u64;
+        }
+        Ok(total)
+    }
+}
+
+/// Why [`RawStream::copy_to`] stopped.
+#[derive(Debug)]
+pub(crate) enum CopyError {
+    /// Writing to `out` failed.
+    Write(std::io::Error),
+    /// The stream broke off.
+    Stream(ClientError),
+}
+
+/// One JSON value per NDJSON line, as the lines arrive. The first error
+/// ends the iteration.
+pub(crate) struct NdjsonStream {
+    raw: RawStream,
 }
 
 impl Iterator for NdjsonStream {
     type Item = Result<Value, ClientError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while !self.finished {
-            let mut line = Vec::new();
-            // Room for the longest line plus CRLF.
-            let read = (&mut self.lines)
-                .take(MAX_LINE_BYTES as u64 + 2)
-                .read_until(b'\n', &mut line);
-            match read {
-                Ok(0) => {
-                    self.finished = true;
-                    return None;
-                }
-                Ok(_) => {}
-                Err(source) => {
-                    let reason = if matches!(
-                        source.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) {
-                        // The daemon kills the child of a client that went
-                        // silent this long (`client_disconnected`): the
-                        // outcome is unknown, not merely late.
-                        format!("no data for {} s", self.idle.as_secs())
-                    } else {
-                        source.to_string()
-                    };
-                    return Some(self.interrupted(reason));
-                }
-            }
-            let terminated = line.ends_with(b"\n");
-            let text = line.strip_suffix(b"\n").unwrap_or(&line);
-            let text = text.strip_suffix(b"\r").unwrap_or(text);
-            if text.len() > MAX_LINE_BYTES {
-                let error = ClientError::Response(format!(
-                    "{} sent an NDJSON line longer than {} MiB",
-                    self.target,
-                    MAX_LINE_BYTES / (1024 * 1024)
-                ));
-                return Some(self.fail(error));
-            }
-            if !terminated {
-                let reason = format!(
-                    "the stream ended inside a line: {}",
-                    super::printable_prefix(text)
-                );
-                return Some(self.interrupted(reason));
-            }
+        loop {
+            let line = match self.raw.next_line()? {
+                Ok(line) => line,
+                Err(error) => return Some(Err(error)),
+            };
+            let text = line.strip_suffix(b"\r").unwrap_or(&line);
             if text.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
@@ -430,14 +521,13 @@ impl Iterator for NdjsonStream {
                 Err(error) => {
                     let error = ClientError::Response(format!(
                         "{} sent an NDJSON line that is not JSON ({error}): {}",
-                        self.target,
+                        self.raw.target,
                         super::printable_prefix(text)
                     ));
-                    self.fail(error)
+                    self.raw.fail(error)
                 }
             });
         }
-        None
     }
 }
 
