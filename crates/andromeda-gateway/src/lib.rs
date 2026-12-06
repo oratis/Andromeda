@@ -43,6 +43,7 @@ pub mod secrets;
 pub mod token;
 pub mod upstream;
 pub mod usage;
+pub mod views;
 pub mod wire;
 
 #[cfg(test)]

@@ -864,6 +864,7 @@ pub trait UsageLedger: Send + Sync {
     /// 热路径：只读内存，不做 I/O。
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
     /// GET /v2/usage：按小时桶（provider × model × origin）聚合；会话维度取 T03 会话记录。
+    /// 现状（T05-13）：`fn query(&self, q: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>`，见 §4.11.4 现状。
     fn query(&self, q: &UsageQuery) -> Result<UsageReport, LedgerError>;
 }
 ```
@@ -1122,6 +1123,19 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 ```
 
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
+
+**现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，`andromedad` 按角色路由并给出代际号。与上文的出入与补充：
+
+- **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），`degraded` 由 `andromedad` 传入。
+- **`/v2/models/routes`**：
+  - `warnings` 用代际编译时的 `Finding`；其中的 `secret_missing` 按此刻存着的 key 重新算，因为编译之后录入或删除了 key，旧结论就不对了。
+  - `lisa_env` 是 `LisaModelEnv::model_vars()`，只有模型名类变量。
+- **`/v2/usage`**：
+  - 行由 `UsageLedger::query(&UsageQuery)` 给出。这是 §4.8.4 的 `query`，由 T03 的按小时桶实现，`andromedad` 的适配器负责；`UsageRow` 里 `failed`、`estimated_requests` 与缓存 token 有就填，没有填 0。
+  - `budgets` 来自 `Metering::budget_report`：日、月、未归属日，以及部署配置里每个来源的日预算，只列有上限的作用域；`used` 含在途请求。来源日预算的在途数只算网关认得出的 `heartbeat`。
+  - 窗口：`since` 缺省为当天 00:00Z，向下取整到小时；`until` 缺省为现在，向上取整到小时；`since` 不早于 `until` 时 400。查询参数按 `%XX` 解码，所以 RFC 3339 偏移里的 `+` 要写成 `%2B`。
+  - 未知、重复或读不了的参数一律 400；账本读不了时 503 `storage_unavailable`。
+  - **mode B 下网关不认识会话**：viewer 与 harness 问 `by=session` 或 `session=` 一律 403。harness 查看自己会话的部分随 T05-16 到来。
 
 ### 4.12 失败路径
 
