@@ -9,7 +9,8 @@
 //! ahead of the disk, so a session loaded at an earlier writer epoch is
 //! read again from its log before use (T03 §4.9.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
@@ -214,6 +215,48 @@ struct Open {
     sessions: BTreeMap<SessionId, Entry>,
     /// Creations in progress, counted against the session limit.
     creating: usize,
+    /// Sessions whose close is cascading: no child may be created below
+    /// them from the moment the close starts.
+    closing: BTreeSet<SessionId>,
+    /// Locks for late appends to logs in `closed/` (T03 §4.8), held from
+    /// loading the closed state to releasing the log.
+    closed_locks: HashMap<SessionId, Arc<Mutex<()>>>,
+}
+
+/// `used` leaves less than 2 in a dimension `cap` limits with a positive
+/// value: half of what is left rounds to nothing, so a child would get a
+/// zero budget there (T02 §4.5). A dimension limited to 0 by the parent's
+/// own template (such as `wall_seconds = 0`) does not count.
+fn starved(cap: &Budget, used: &Usage) -> bool {
+    let low =
+        |cap: Option<u64>, used: u64| cap.is_some_and(|c| c > 0 && c.saturating_sub(used) < 2);
+    low(cap.uses, used.uses)
+        || low(cap.requests, used.requests)
+        || low(cap.tokens_in, used.tokens_in)
+        || low(cap.tokens_out, used.tokens_out)
+        || low(cap.cost_usd_micros, used.cost_usd_micros)
+        || low(cap.wall_seconds, used.wall_seconds)
+        || low(cap.cpu_seconds, used.cpu_seconds)
+        || low(cap.egress_bytes, used.egress_bytes)
+}
+
+/// Harness text before it is stored (T03 §4.13): control characters
+/// removed. Matching stored secret values is T05's matcher, wired by T04.
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Removes a cascading close from [`Open::closing`], also when the request
+/// is dropped.
+struct Closing<'a> {
+    service: &'a SessionService,
+    id: SessionId,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.service.open().closing.remove(&self.id);
+    }
 }
 
 struct Inner {
@@ -275,6 +318,36 @@ fn line(seq: u64, ts: DateTime<Utc>, rec: SessionRec) -> SessionLine {
     }
 }
 
+/// `session.created` (T03 §4.4.1).
+fn created_event(
+    by: Principal,
+    req: &CreateSession,
+    parent: Option<&SessionState>,
+    issued: &super::ports::Issued,
+    snap: &super::ports::ContextSnapshot,
+) -> AuditEvent {
+    let mut event = AuditEvent::new("session.created", by, "session created");
+    event.session = Some(issued.envelope.session);
+    event.generation = Some(snap.generation);
+    let origin_kind = serde_json::to_value(&req.origin)
+        .ok()
+        .and_then(|v| v.get("origin").cloned());
+    event.data = serde_json::json!({
+        "origin": origin_kind,
+        "parent": parent.map(|p| p.id),
+        "mode": issued.envelope.mode,
+        "envelope": issued.envelope.id,
+        "grants": issued.envelope.grants.len(),
+        "expires_at": issued.envelope.expires_at,
+        "rules_digest": snap.rules.digest(),
+        "posture_digest": issued.envelope.posture_digest,
+        "client_ref": req.client_ref,
+        "inherited_taint": parent.map_or(0, |p| p.taint.sources().len()),
+        "allocation": issued.allocation,
+    });
+    event
+}
+
 impl SessionService {
     /// The service over a started writer, after startup recovery
     /// (`SessionDirs::recover`, `UsageStore::recover`). It releases the
@@ -319,7 +392,7 @@ impl SessionService {
                 cfg,
                 open: StdMutex::new(Open {
                     sessions,
-                    creating: 0,
+                    ..Open::default()
                 }),
             }),
         };
@@ -334,27 +407,90 @@ impl SessionService {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Deepest children first (T03 §4.5): an allocation is settled once
+    /// its child lends nothing that is still held, so a grandchild's refund
+    /// reaches its parent before that parent's own usage is taken.
     async fn reconcile_allocations(&self, now: DateTime<Utc>) -> Result<(), SessionError> {
         let i = &self.inner;
-        for (id, a) in i.usage.allocations() {
-            if self.open().sessions.contains_key(&a.child) {
-                continue;
+        let mut pending: Vec<(String, Allocation)> = i
+            .usage
+            .allocations()
+            .into_iter()
+            .filter(|(_, a)| !self.open().sessions.contains_key(&a.child))
+            .collect();
+        // Which session each lent grant copy belongs to.
+        let owner: HashMap<CapabilityId, SessionId> = pending
+            .iter()
+            .filter_map(|(_, a)| match a.from {
+                AllocatedFrom::Grant { child, .. } => Some((child, a.child)),
+                AllocatedFrom::Session(_) => None,
+            })
+            .collect();
+        let lender = |a: &Allocation| match a.from {
+            AllocatedFrom::Session(p) => Some(p),
+            AllocatedFrom::Grant { parent, .. } => owner.get(&parent).copied(),
+        };
+        while !pending.is_empty() {
+            let lenders: BTreeSet<SessionId> =
+                pending.iter().filter_map(|(_, a)| lender(a)).collect();
+            let (ready, rest): (Vec<_>, Vec<_>) = pending
+                .into_iter()
+                .partition(|(_, a)| !lenders.contains(&a.child));
+            // A cycle cannot happen (a child is created after its parent);
+            // should it, settle the rest rather than loop.
+            let (ready, rest) = if ready.is_empty() {
+                (rest, Vec::new())
+            } else {
+                (ready, rest)
+            };
+            for (id, a) in ready {
+                self.reconcile_one(&id, &a, now).await?;
             }
+            pending = rest;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_one(
+        &self,
+        id: &str,
+        a: &Allocation,
+        now: DateTime<Utc>,
+    ) -> Result<(), SessionError> {
+        let i = &self.inner;
+        {
             let actual = if i.dirs.is_corrupt(a.child) {
                 a.usage.clone()
             } else {
                 match i.dirs.load_closed(a.child) {
-                    Ok(state) => self.spent_from(&state, &a),
-                    Err(SessionStoreError::NotFound(_)) => self.ledger_part(&a),
+                    Ok(state) => self.spent_from(&state, a),
+                    Err(SessionStoreError::NotFound(_)) => self.ledger_part(a),
                     Err(SessionStoreError::Corrupt { .. }) => a.usage.clone(),
                     Err(e) => return Err(e.into()),
                 }
             };
             i.usage
-                .release(&id, &actual, SettledBy::Reconciled, now)
+                .release(id, &actual, SettledBy::Reconciled, now)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Run a request to completion on its own task: a caller that goes away
+    /// (a closed HTTP connection) cannot stop it between a write and the
+    /// memory update that follows it.
+    async fn detached<T, F>(&self, f: impl FnOnce(Self) -> F) -> Result<T, SessionError>
+    where
+        F: Future<Output = Result<T, SessionError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        match tokio::spawn(f(self.clone())).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => Err(SessionError::Store(StoreError::Writer(
+                WriterError::Stopped,
+            ))),
+        }
     }
 
     /// What a child used of one allocation: its own counts and ledger usage
@@ -422,6 +558,12 @@ impl SessionService {
         let loaded = match i.dirs.load(id) {
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 return Err(self.set_aside(id, &reason).await);
+            }
+            // Closed (and moved) while this request waited for the lock:
+            // no longer open, so it leaves the map if it is still there.
+            Err(SessionStoreError::NotFound(_)) => {
+                self.open().sessions.remove(&id);
+                return Err(SessionError::NotFound(id));
             }
             other => other?,
         };
@@ -511,6 +653,20 @@ impl SessionService {
         depth
     }
 
+    /// `id` or one of its ancestors is closing.
+    fn closing_above(&self, mut id: SessionId) -> bool {
+        let open = self.open();
+        loop {
+            if open.closing.contains(&id) {
+                return true;
+            }
+            match open.sessions.get(&id).and_then(|e| e.index.parent) {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// Open sessions below `id`, deepest first.
     fn descendants(&self, id: SessionId) -> Vec<SessionId> {
         let open = self.open();
@@ -544,6 +700,16 @@ impl SessionService {
     /// `BadRequest`, `Forbidden`, `ParentUnavailable`, `TooManySessions`,
     /// `TooDeep`, `NoTemplate`, `ParentBudget`, storage failures.
     pub async fn create(
+        &self,
+        by: Principal,
+        req: CreateSession,
+        now: DateTime<Utc>,
+    ) -> Result<SessionView, SessionError> {
+        self.detached(move |s| async move { s.create_inner(by, req, now).await })
+            .await
+    }
+
+    async fn create_inner(
         &self,
         by: Principal,
         req: CreateSession,
@@ -594,12 +760,17 @@ impl SessionService {
         // The parent stays locked until its share is taken, so its usage
         // cannot change between the envelope and the allocation.
         let mut guard = slot.lock().await;
-        self.ready(parent, &mut guard).await?;
+        self.ready(parent, &mut guard).await.map_err(|e| match e {
+            SessionError::NotFound(_) => SessionError::ParentUnavailable(parent),
+            e => e,
+        })?;
         let state = &guard
             .as_ref()
             .ok_or(SessionError::ParentUnavailable(parent))?
             .state;
-        if state.closed.is_some() {
+        // Checked under the parent's lock: a close that started cascading
+        // above it lets no new child in.
+        if state.closed.is_some() || self.closing_above(parent) {
             return Err(SessionError::ParentUnavailable(parent));
         }
         let depth = self.depth(parent);
@@ -617,6 +788,13 @@ impl SessionService {
         let snap = i.ctx.snapshot();
         let id = SessionId::new();
         let parent_usage = parent.map(|(p, _)| (self.usage_of(p), self.grant_usage_of(p)));
+        // A parent with (almost) nothing left would lend a zero budget: the
+        // caller gets 429 `parent_budget` instead (Track C requirement (e)).
+        if let Some(((p, _), (used, _))) = parent.zip(parent_usage.as_ref())
+            && starved(&p.envelope.budget, used)
+        {
+            return Err(SessionError::ParentBudget(p.id));
+        }
         let issued = i
             .issuer
             .issue(&IssueRequest {
@@ -663,16 +841,7 @@ impl SessionService {
             envelope: issued.envelope.clone(),
             audit_seq: 0,
         }));
-        let mut event = AuditEvent::new("session.created", by, "session created");
-        event.session = Some(id);
-        event.generation = Some(snap.generation);
-        event.data = serde_json::json!({
-            "origin": req.origin,
-            "parent": parent.map(|(p, _)| p.id),
-            "mode": issued.envelope.mode,
-            "rules_digest": snap.rules.digest(),
-            "allocation": issued.allocation,
-        });
+        let event = created_event(by, req, parent.map(|(p, _)| p), &issued, &snap);
         match self.write_opened(id, event, opened.clone(), now).await {
             Ok((audit_seq, seq)) => {
                 let state = SessionState::first(&line(seq, now, opened.with_audit_seq(audit_seq)))
@@ -876,9 +1045,16 @@ impl SessionService {
         if let Some((slot, index)) = self.slot(id) {
             Self::may_see(by, index.created_by)?;
             let mut guard = slot.lock().await;
-            self.ready(id, &mut guard).await?;
-            let live = guard.as_ref().ok_or(SessionError::NotFound(id))?;
-            return Ok(self.view(&live.state, calls));
+            match self.ready(id, &mut guard).await {
+                Ok(()) => {
+                    if let Some(live) = guard.as_ref() {
+                        return Ok(self.view(&live.state, calls));
+                    }
+                }
+                // Closed while this request waited: read it from `closed/`.
+                Err(SessionError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         if self.inner.dirs.is_corrupt(id) {
             return Ok(SessionView::Corrupt { id });
@@ -897,6 +1073,10 @@ impl SessionService {
     /// descendant (deepest first, `parent_closed`), and gives each subagent's
     /// unused share back to its parent. Idempotent.
     ///
+    /// From the moment it starts, no child can be created below the
+    /// session; each descendant closes only once it has no open child, so
+    /// a child created just before is closed (and settled) first.
+    ///
     /// # Errors
     /// `NotFound`, `Forbidden`, `BadRequest`, storage failures.
     pub async fn close(
@@ -906,6 +1086,18 @@ impl SessionService {
         message: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<CloseAck, SessionError> {
+        self.detached(move |s| async move { s.close_inner(by, id, message, now).await })
+            .await
+    }
+
+    async fn close_inner(
+        &self,
+        by: Principal,
+        id: SessionId,
+        message: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<CloseAck, SessionError> {
+        let message = message.map(|m| clean(&m));
         if message.as_ref().is_some_and(|m| m.chars().count() > 200) {
             return Err(SessionError::BadRequest("message".into()));
         }
@@ -916,42 +1108,90 @@ impl SessionService {
             _ => return Err(SessionError::Forbidden),
         };
         let Some((_, index)) = self.slot(id) else {
-            return match self.inner.dirs.load_closed(id) {
-                Ok(state) => {
-                    Self::may_see(by, state.created_by)?;
-                    let c = state.closed.ok_or(SessionError::NotFound(id))?;
-                    Ok(CloseAck {
-                        session: id,
-                        closed_at: c.at,
-                        closed_by: c.by,
-                        reason: c.reason,
-                        cascade: c.cascade,
-                        audit_seq: None,
-                    })
-                }
-                Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
-                Err(e) => Err(e.into()),
-            };
+            return self.closed_ack(by, id);
         };
         Self::may_see(by, index.created_by)?;
         if by == Principal::Harness && index.created_by != Principal::Harness {
             return Err(SessionError::Forbidden);
         }
-        let cascade = self.descendants(id);
-        for child in &cascade {
-            self.close_one(
-                *child,
-                Principal::Kernel,
-                CloseReason::ParentClosed,
-                None,
-                vec![],
-                now,
-            )
-            .await?;
+        self.open().closing.insert(id);
+        let _closing = Closing { service: self, id };
+        let mut cascade = Vec::new();
+        loop {
+            self.close_below(id, &mut cascade, now).await?;
+            match self
+                .close_one(id, by, reason, message.clone(), cascade.clone(), now)
+                .await
+            {
+                Ok(Some(ack)) => return Ok(ack),
+                // A child registered after the last pass: close it first.
+                Ok(None) => {}
+                Err(SessionError::NotFound(_)) => return self.closed_ack(by, id),
+                Err(e) => return Err(e),
+            }
         }
-        self.close_one(id, by, reason, message, cascade, now).await
     }
 
+    /// Close every open descendant of `id`, deepest first, until none is
+    /// left; each closes only without open children of its own.
+    async fn close_below(
+        &self,
+        id: SessionId,
+        cascade: &mut Vec<SessionId>,
+        now: DateTime<Utc>,
+    ) -> Result<(), SessionError> {
+        loop {
+            let below = self.descendants(id);
+            if below.is_empty() {
+                return Ok(());
+            }
+            for child in below {
+                match self
+                    .close_one(
+                        child,
+                        Principal::Kernel,
+                        CloseReason::ParentClosed,
+                        None,
+                        vec![],
+                        now,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        if !cascade.contains(&child) {
+                            cascade.push(child);
+                        }
+                    }
+                    Ok(None) | Err(SessionError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    /// The answer for a session that is already closed.
+    fn closed_ack(&self, by: Principal, id: SessionId) -> Result<CloseAck, SessionError> {
+        match self.inner.dirs.load_closed(id) {
+            Ok(state) => {
+                Self::may_see(by, state.created_by)?;
+                let c = state.closed.ok_or(SessionError::NotFound(id))?;
+                Ok(CloseAck {
+                    session: id,
+                    closed_at: c.at,
+                    closed_by: c.by,
+                    reason: c.reason,
+                    cascade: c.cascade,
+                    audit_seq: None,
+                })
+            }
+            Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Close one session that has no open child, checked under its lock
+    /// (children are created under their parent's lock); `None` when it
+    /// still has one.
     async fn close_one(
         &self,
         id: SessionId,
@@ -960,20 +1200,23 @@ impl SessionService {
         message: Option<String>,
         cascade: Vec<SessionId>,
         now: DateTime<Utc>,
-    ) -> Result<CloseAck, SessionError> {
+    ) -> Result<Option<CloseAck>, SessionError> {
         let i = &self.inner;
         let Some((slot, _)) = self.slot(id) else {
             return Err(SessionError::NotFound(id));
         };
         let mut guard = slot.lock().await;
         self.ready(id, &mut guard).await?;
+        if !self.children(id).is_empty() {
+            return Ok(None);
+        }
         let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
         let state = &mut live.state;
         let mut audit_seq = None;
         if state.closed.is_none() {
             let mut event = AuditEvent::new("session.closed", by, "session closed");
             event.session = Some(id);
-            event.data = serde_json::json!({"reason": reason, "cascade": cascade});
+            event.data = serde_json::json!({"reason": reason, "by": by, "cascade": cascade});
             let rec = SessionRec::Closed(ClosedRec {
                 reason,
                 by,
@@ -1002,19 +1245,20 @@ impl SessionService {
         *guard = None;
         drop(guard);
         self.open().sessions.remove(&id);
-        Ok(CloseAck {
+        Ok(Some(CloseAck {
             session: id,
             closed_at: closed.at,
             closed_by: closed.by,
             reason: closed.reason,
             cascade: closed.cascade,
             audit_seq,
-        })
+        }))
     }
 
     /// `POST /v2/sessions/{id}/taint`: record the sources (all of them,
     /// so the fold reproduces the dropped count), also on a closed
-    /// session, and append them to every open ancestor with `via_child`.
+    /// session, and append them to every open ancestor with `via_child`
+    /// (a closed ancestor is skipped, the ones above it still get them).
     ///
     /// # Errors
     /// `BadRequest` (1–16 sources, references of 1–256 characters),
@@ -1026,10 +1270,30 @@ impl SessionService {
         inputs: Vec<TaintInput>,
         now: DateTime<Utc>,
     ) -> Result<TaintAck, SessionError> {
+        self.detached(move |s| async move { s.taint_inner(by, id, inputs, now).await })
+            .await
+    }
+
+    async fn taint_inner(
+        &self,
+        by: Principal,
+        id: SessionId,
+        inputs: Vec<TaintInput>,
+        now: DateTime<Utc>,
+    ) -> Result<TaintAck, SessionError> {
         if !(1..=16).contains(&inputs.len()) {
             return Err(SessionError::BadRequest("sources: 1 to 16".into()));
         }
-        if inputs
+        let sources: Vec<TaintSource> = inputs
+            .into_iter()
+            .map(|s| TaintSource {
+                kind: s.kind,
+                reference: clean(&s.reference),
+                call: s.call,
+                at: now,
+            })
+            .collect();
+        if sources
             .iter()
             .any(|s| s.reference.is_empty() || s.reference.chars().count() > 256)
         {
@@ -1037,47 +1301,60 @@ impl SessionService {
                 "reference: 1 to 256 characters".into(),
             ));
         }
-        let sources: Vec<TaintSource> = inputs
-            .into_iter()
-            .map(|s| TaintSource {
-                kind: s.kind,
-                reference: s.reference,
-                call: s.call,
-                at: now,
-            })
-            .collect();
-        let (taint, audit_seq) = match self.slot(id) {
-            Some((slot, index)) => {
-                Self::may_see(by, index.created_by)?;
-                let mut guard = slot.lock().await;
-                self.ready(id, &mut guard).await?;
-                let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
-                let seq = self
-                    .add_taint(&mut live.state, by, &sources, None, now)
-                    .await?;
-                (live.state.taint.clone(), seq)
+        let mut parent = None;
+        let mut open_result = None;
+        if let Some((slot, index)) = self.slot(id) {
+            Self::may_see(by, index.created_by)?;
+            parent = index.parent;
+            let mut guard = slot.lock().await;
+            match self.ready(id, &mut guard).await {
+                Ok(()) => {
+                    if let Some(live) = guard.as_mut() {
+                        let seq = self
+                            .add_taint(&mut live.state, by, &sources, None, now)
+                            .await?;
+                        open_result = Some((live.state.taint.clone(), seq));
+                    }
+                }
+                // Closed while this request waited: the closed log takes it.
+                Err(SessionError::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
-            None => self.taint_closed(by, id, &sources, now).await?,
+        }
+        let (taint, audit_seq) = if let Some(done) = open_result {
+            done
+        } else {
+            let (taint, seq, closed_parent) = self.taint_closed(by, id, &sources, now).await?;
+            parent = closed_parent;
+            (taint, seq)
         };
         let mut propagated_to = Vec::new();
-        let mut at = self.open().sessions.get(&id).and_then(|e| e.index.parent);
-        if at.is_none() {
-            at = self.inner.dirs.load_closed(id).ok().and_then(|s| s.parent);
-        }
+        let mut at = parent;
         while let Some(ancestor) = at {
-            let Some((slot, index)) = self.slot(ancestor) else {
-                break;
-            };
-            let mut guard = slot.lock().await;
-            self.ready(ancestor, &mut guard).await?;
-            if let Some(live) = guard.as_mut()
-                && live.state.closed.is_none()
-            {
-                self.add_taint(&mut live.state, Principal::Kernel, &sources, Some(id), now)
-                    .await?;
-                propagated_to.push(ancestor);
+            if let Some((slot, index)) = self.slot(ancestor) {
+                at = index.parent;
+                let mut guard = slot.lock().await;
+                match self.ready(ancestor, &mut guard).await {
+                    Ok(()) => {}
+                    Err(SessionError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+                if let Some(live) = guard.as_mut()
+                    && live.state.closed.is_none()
+                {
+                    self.add_taint(&mut live.state, Principal::Kernel, &sources, Some(id), now)
+                        .await?;
+                    propagated_to.push(ancestor);
+                }
+            } else {
+                // A closed ancestor is skipped; its own parent may be open.
+                at = self
+                    .inner
+                    .dirs
+                    .load_closed(ancestor)
+                    .ok()
+                    .and_then(|s| s.parent);
             }
-            at = index.parent;
         }
         Ok(TaintAck {
             session: id,
@@ -1105,7 +1382,15 @@ impl SessionService {
         }
         let mut event = AuditEvent::new("session.tainted", by, "session read untrusted content");
         event.session = Some(state.id);
-        event.data = serde_json::json!({"sources": sources.len(), "via_child": via_child});
+        event.data = serde_json::json!({
+            "sources": sources
+                .iter()
+                .map(|s| serde_json::json!({"kind": s.kind, "reference": s.reference, "call": s.call}))
+                .collect::<Vec<_>>(),
+            "via_child": via_child,
+            "total_sources": after.sources().len(),
+            "dropped": after.dropped(),
+        });
         let rec = SessionRec::Tainted(TaintedRec {
             sources: sources.to_vec(),
             via_child,
@@ -1115,27 +1400,55 @@ impl SessionService {
         self.append(state, event, rec, Durability::Sync, now).await
     }
 
-    /// A closed session's log in `closed/` takes the late record (T03 §4.8).
+    /// The lock for late appends to a closed session's log.
+    fn closed_lock(&self, id: SessionId) -> Arc<Mutex<()>> {
+        Arc::clone(self.open().closed_locks.entry(id).or_default())
+    }
+
+    /// Forget a closed session's lock once nobody else holds it.
+    fn release_closed_lock(&self, id: SessionId, lock: Arc<Mutex<()>>) {
+        drop(lock);
+        let mut open = self.open();
+        if open
+            .closed_locks
+            .get(&id)
+            .is_some_and(|l| Arc::strong_count(l) == 1)
+        {
+            open.closed_locks.remove(&id);
+        }
+    }
+
+    /// A closed session's log in `closed/` takes the late record (T03 §4.8),
+    /// under the session's closed-log lock from load to release, so two
+    /// late appends never write from the same head. Returns the taint, the
+    /// audit seq and the session's parent.
     async fn taint_closed(
         &self,
         by: Principal,
         id: SessionId,
         sources: &[TaintSource],
         now: DateTime<Utc>,
-    ) -> Result<(TaintState, u64), SessionError> {
-        let i = &self.inner;
-        let mut state = match i.dirs.load_closed(id) {
-            Ok(state) => state,
-            Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
-            Err(e) => return Err(e.into()),
-        };
-        Self::may_see(by, state.created_by)?;
-        i.writer
-            .add_log(log_id(id), i.dirs.reopen_closed(id)?)
-            .await?;
-        let added = self.add_taint(&mut state, by, sources, None, now).await;
-        i.writer.remove_log(log_id(id)).await?;
-        Ok((state.taint, added?))
+    ) -> Result<(TaintState, u64, Option<SessionId>), SessionError> {
+        let lock = self.closed_lock(id);
+        let result = async {
+            let _held = lock.lock().await;
+            let i = &self.inner;
+            let mut state = match i.dirs.load_closed(id) {
+                Ok(state) => state,
+                Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
+                Err(e) => return Err(e.into()),
+            };
+            Self::may_see(by, state.created_by)?;
+            i.writer
+                .add_log(log_id(id), i.dirs.reopen_closed(id)?)
+                .await?;
+            let added = self.add_taint(&mut state, by, sources, None, now).await;
+            i.writer.remove_log(log_id(id)).await?;
+            Ok((state.taint, added?, state.parent))
+        }
+        .await;
+        self.release_closed_lock(id, lock);
+        result
     }
 
     /// The ids of the open sessions, for T04 and `maintain`.

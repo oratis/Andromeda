@@ -688,10 +688,12 @@ async fn an_envelope_that_does_not_verify_closes_the_session_as_corrupt() {
     let id = k.create(SessionOrigin::Interactive).await.unwrap();
     k.stop().await;
     let k = vol.run(Issuer::new(8), SessionConfig::default()).await;
-    assert!(matches!(
-        k.svc.get(Principal::Operator, id, 5).await,
-        Err(SessionError::NotFound(_))
-    ));
+    // The load that finds it answers `Corrupt` at once (#182 NOTE), and so
+    // does every later read.
+    assert_eq!(
+        k.svc.get(Principal::Operator, id, 5).await.unwrap(),
+        SessionView::Corrupt { id }
+    );
     assert_eq!(
         k.svc.get(Principal::Operator, id, 5).await.unwrap(),
         SessionView::Corrupt { id }
@@ -743,5 +745,134 @@ async fn records_carry_their_audit_sequence_and_survive_a_restart() {
         "{}",
         after.expires_at
     );
+    k.stop().await;
+}
+
+fn web(reference: &str) -> TaintInput {
+    TaintInput {
+        kind: TaintKind::Web,
+        reference: reference.into(),
+        call: None,
+    }
+}
+
+/// Review blocker 2 (#182): a parent with (almost) nothing left gets 429
+/// `parent_budget` instead of a zero-budget child, and nothing is lent.
+#[tokio::test]
+async fn a_parent_with_nothing_left_to_lend_is_refused() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let poor = k.create(SessionOrigin::Interactive).await.unwrap();
+    let cap = k.view(poor).await.budget.tokens_out.unwrap();
+    k.spend(poor, cap - 1).await;
+    assert!(matches!(
+        k.create(sub(poor)).await,
+        Err(SessionError::ParentBudget(p)) if p == poor
+    ));
+    assert_eq!(k.usage.allocations(), vec![]);
+    assert_eq!(k.view(poor).await.children, vec![]);
+    // Two left: the child gets one.
+    let other = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.spend(other, cap - 2).await;
+    let child = k.create(sub(other)).await.unwrap();
+    assert_eq!(k.view(child).await.budget.tokens_out, Some(1));
+    k.stop().await;
+}
+
+/// Review blocker 1 (#182): children created while an ancestor closes
+/// never outlive it, and every share is settled at what was used, so the
+/// root is not charged for a grandchild's share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn children_created_during_a_close_never_outlive_it() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    for _ in 0..5 {
+        let root = k.create(SessionOrigin::Interactive).await.unwrap();
+        let child = k.create(sub(root)).await.unwrap();
+        let mut racers = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let svc = k.svc.clone();
+            racers.spawn(async move {
+                let req = CreateSession {
+                    origin: sub(child),
+                    requested_mode: None,
+                    client_ref: None,
+                };
+                svc.create(Principal::Harness, req, now()).await.map(|_| ())
+            });
+        }
+        let svc = k.svc.clone();
+        racers.spawn(async move {
+            svc.close(Principal::Harness, root, None, now())
+                .await
+                .map(|_| ())
+        });
+        while let Some(r) = racers.join_next().await {
+            match r.unwrap() {
+                Ok(()) | Err(SessionError::ParentUnavailable(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(k.svc.open_sessions(), std::collections::BTreeSet::new());
+        assert_eq!(k.usage.allocations(), vec![]);
+        assert_eq!(k.view(root).await.usage, Usage::default());
+        assert_eq!(k.view(root).await.state, "closed");
+    }
+    k.stop().await;
+}
+
+/// Review blocker 3 and minor 3 (#182): two closes at once give the same
+/// answer; late taints on a closed session, also at once, are all kept and
+/// its log still loads; a late taint skips a closed parent and still
+/// reaches the open root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_closes_and_late_taints_agree() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let mid = k.create(sub(root)).await.unwrap();
+    let leaf = k.create(sub(mid)).await.unwrap();
+    let (a, b) = tokio::join!(
+        k.svc.close(Principal::Harness, mid, None, now()),
+        k.svc.close(Principal::Operator, mid, None, now()),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!((a.closed_at, a.reason), (b.closed_at, b.reason));
+    assert_eq!(a.cascade, [leaf]);
+    let mut racers = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let svc = k.svc.clone();
+        racers.spawn(async move {
+            svc.taint(
+                Principal::Harness,
+                leaf,
+                vec![web(&format!("https://{n}.test/"))],
+                now(),
+            )
+            .await
+        });
+    }
+    while let Some(r) = racers.join_next().await {
+        let ack = r.unwrap().unwrap();
+        assert_eq!(ack.propagated_to, [root]);
+    }
+    assert_eq!(k.view(leaf).await.taint.sources.len(), 8);
+    assert_eq!(k.view(root).await.taint.sources.len(), 8);
+    // Control characters are stripped before anything is stored.
+    k.svc
+        .taint(
+            Principal::Harness,
+            root,
+            vec![web("https://x.test/\u{1b}[31m")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let sources = k.view(root).await.taint.sources;
+    assert!(sources.iter().any(|s| s.reference == "https://x.test/[31m"));
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(k.view(leaf).await.taint.sources.len(), 8);
+    assert_eq!(k.view(mid).await.state, "closed");
     k.stop().await;
 }
