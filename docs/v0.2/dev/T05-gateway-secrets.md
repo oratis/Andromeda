@@ -525,10 +525,13 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 其他任何路径 → 404 `not_found`（00 的通用错误形状）。只监听 `127.0.0.1:7780`（`ensure_loopback_bind`），只说 HTTP/1.1。
 
 **与出网代理共用监听口（T06 §4.9.3，计划，T05-7）**：同一个 `127.0.0.1:7780` 也是 T06 的受控出网代理。监听器先读请求行（上限 8 KiB，超出 400），
-调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 `EgressProxy::handle(连接, 已读字节)`；
+调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 T06 的 `EgressProxy::handle`；
 origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-gateway` 依赖 `andromeda-executor`，网关的服务入口接收一个注入的分派钩子
-（`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>); }`），由 `andromedad`（T04）用 T06 的两个函数实现；
-未注入时非 origin-form 一律 400。代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
+（`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>, slot: ConnectionSlot); }`）。
+**`andromedad` 的适配器实现 `Handoff`**：`claims` 调 T06 的 `egress::route`，`handle` 把连接、已读字节和 `ConnectionSlot` 原样传进 `EgressProxy::handle(stream, read, slot)`；
+代理拿到隧道租约（`lease()` 成功）之后丢弃 `slot`，名额随之放回（§4.6.3 现状“出网隧道不占网关的连接名额”；T06 §4.9.3“与 T05 监听器的关系”）。
+`EgressProxy::handle` 对 `slot` 只要求“丢弃即放回”（泛型 `Slot: Send`），所以 `andromeda-executor` 也不依赖网关。未注入时非 origin-form 一律 400。
+代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
 
 #### 4.6.2 网关令牌
 
@@ -594,6 +597,47 @@ LISA ─► accept ─► G1..G13 ─► 上游 ─► 流式回传（G15 抽用
 
 G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA 用它的默认模型发出的第一条请求得到的是“没有配置 key”，
 这比“模型不在白名单”更能指向正确的修复动作（F01）。正文超过 256 KiB 时，G7 的解析放进阻塞线程池，不占用 2 个工作线程。
+
+现状（T05-7，[`proxy/`](../../../crates/andromeda-gateway/src/proxy/mod.rs)）：监听器与 G1–G9 已实现，G10–G16 是 `andromedad` 注入的 `Forward`（T05-8、T05-10 实现），网关本身不连上游。
+- 监听器：超过 `max_connections` 的新连接立即关闭；先在 10 秒内读出请求行（上限 8 KiB，按行本身计，与它是否和后续字节一起到达无关，超出回 400），
+  注入的 `Handoff` 认领的（`CONNECT`、绝对 URI）连同已读字节与连接名额（`ConnectionSlot`）交给它；其余非 origin-form 回 400；origin-form 交给 hyper（HTTP/1.1，头部同样 10 秒超时），
+  已读字节经 `Rewind` 重放。同一连接上之后的请求若不是 origin-form，同样 400。
+- G2 与 G5 一起做（`route::parse_target`），在 G3、G4 之前：路由白名单是公开的，而 Gemini 的令牌位置（查询参数 `key`）要先解析查询串。
+  非规范路径（`..`、`//`、`\`、`%2f`、`%2e`、`%5c`、非 ASCII、控制字符）→ 400 `bad_request`（`reason = "path"`）；未知前缀与白名单外的路由 → 404；
+  路由存在但方法不符、方法不是 GET/POST → 400；`/compat/<id>/` 的服务商不存在 → 422 `provider_unknown`，不是 OpenAI 族 → 404。
+  查询参数：白名单外或重复 → 400（`reason = "query"`，上表“查询参数”一列；重复也拒绝，免得网关与上游读到不同的值）；Gemini 的 `key` 取出后不转发。
+- G4（`auth`）：按族读令牌位置；同一请求里两个位置的值不同、同一个头出现两次、`authorization` 不是 Bearer → 401。令牌绑定的 UID 与对端 UID 不同 → 401；
+  需要检查却查不到对端 UID 也 → 401（失败即拒绝）。对端 UID 在 Linux 上读 `/proc/net/tcp`（客户端那一端的行：本地地址为对端、远端地址为网关，`uid` 列），
+  与 `sock_diag` 查的是同一张内核表，但不需要 netlink 代码或 `unsafe`；不支持的平台不注入 `PeerUid`，跳过这一项。全局失败计数每分钟超过 20 次后，每次失败延迟 1 秒再回应。
+- G6：POST 的 `content-type` 本体须为 `application/json`（允许 `charset` 等参数）；`content-length` 超限直接 400 `body_too_large`；
+  正文内存配额以 KiB 为单位的信号量实现，有长度按长度申请、分块按上限申请，`queue_timeout_seconds` 内申请不到回 503 `gateway_busy`；读入时按上限截断计数。
+  配额许可随 `Admitted` 交给转发方，G16 结束时释放。
+- G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；`model` 须为字符串，`stream` 须为布尔或 null；
+  `_auto`：`@<id>/<m>` 发往 `<id>`、模型改为 `<m>`，没有 `@` 发往 `openai`，只能到 OpenAI 族服务商；改写只替换 `model` 的值，其余成员的字节与顺序不变，模型不变时正文原样。
+  OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
+- G9：服务商声明了 `secret` 而密钥库里没有 → 422 `secret_missing`，消息里给出 `andromeda keys add <服务商>`。
+- 网关自己的拒绝用 00 的通用错误形状（`{"error","message","details":{"reason"}}`），服务商形状的错误体随 T05-11。
+- T05-7 评审后：
+  - **G8 查启用**：服务商存在但 `enabled = false` 一律 422 `provider_unknown`（固定前缀、`/compat/<id>`、`_auto` 三处），即使 key 仍在库里；内置 `local` 默认关闭且没有 key，也因此到不了转发器。
+  - **令牌不出 G4**：认证通过后立即删掉 `authorization`、`x-api-key`、`x-goog-api-key` 与 Gemini 的 `key`，转发器与之后的任何日志都拿不到令牌；`Admitted`、`Target` 的 `Debug`
+    手写，只印头名与正文长度，`query_key` 印为 `<redacted>`。
+  - **UID 绑定不开放失败**：检查对端 UID 的平台上，记录里没有 `uid` 的令牌也 401。所有令牌失败（未知、过期、别的账户、查不到对端）用同一句话，不泄露令牌是否有效。
+    对端 UID 每条连接在接受后查一次（阻塞线程池里），不在每个请求上读 `/proc`；IPv4 读 `/proc/net/tcp`，IPv6 读 `/proc/net/tcp6`，所以 `[::1]:7780` 也能用。
+    监听 IPv4 映射地址（`[::ffff:127.0.0.1]`，部署配置接受）时，IPv4 客户端的套接字是 IPv4 的，先按规范化后的 IPv4 地址读 `tcp`，找不到再读 `tcp6`；`serve` 的回环检查同样先规范化。
+    被禁用的服务商与未注册的给出完全相同的回答（G8 在 G4 之前，区别会把配置泄露给没有令牌的调用方）。
+    `GatewayParts.peer` 为 `None` 时用平台自己的查法（Linux 为 procfs），没有查法的平台不绑定。
+  - **正文配额按实际占用**：长度已知（hyper 的 `size_hint`，GET 为 0）按长度申请，分块按上限申请、读完后缩到实际字节数；整个正文须在 60 秒内收完（`reason = "body_timeout"`）。
+    非 identity 的 `content-encoding` 与重复的 `content-type` 一律 400。
+  - **出网隧道不占网关的连接名额**：名额在接受连接时取；请求行判定为出网代理的请求后，名额随连接以 `ConnectionSlot` 交给 `Handoff::handle`，
+    代理在自己计数之后（读完请求头、核对凭据、拿到隧道租约）释放它，此后隧道的数量由 T06 按凭据限制，一次并行的 `npm install` 占不满 `max_connections`。
+    没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。
+    分工同 §4.6.1：`andromedad` 的适配器实现 `Handoff`，把 `ConnectionSlot` 原样传进 T06 的 `EgressProxy::handle(stream, read, slot)`，代理拿到隧道租约之后丢弃它（#158）。
+  - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
+  - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
+  - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
+    它给 `GatewayParts` 加一个审计接收端，监听器在拒绝处调用；本模块现在不写审计。
+- 测试：`proxy::route`、`proxy::body`、`proxy::auth`、`proxy::handoff` 的单元测试，以及 [`tests/proxy.rs`](../../../crates/andromeda-gateway/tests/proxy.rs) 在真实回环监听上的端到端测试
+  （令牌与对端 UID、紧急停止、缺 key、正文上限与分块、`_auto` 改写、出网代理的交接与长连接上的绝对 URI）。
 
 #### 4.6.4 各族的校验
 
@@ -1013,7 +1057,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto`；按请求行把 `CONNECT`/绝对 URI 交给 T06 出网代理的分派钩子（§4.6.1） | T05-5、T05-6、T06-11 | M1 | 4 人日 |
 | T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
 | T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
-| T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重 | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
+| T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重；监听器的审计接收端（未认证请求的 60 秒聚合记录、G6–G9 被拒的已认证请求的 `model.request`，§4.6.3 现状） | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
 | T05-11 | 服务商形状的错误、紧急停止对接、上游鉴权错误体替换 | T05-8、T04-8 | M1 | 1.5 人日 |
 | T05-12 | 探测端点、`last_probe`、`model.route` 验证钩子 | T05-8 | M1 | 1.5 人日 |
 | T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |

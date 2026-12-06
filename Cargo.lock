@@ -120,7 +120,12 @@ name = "andromeda-gateway"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "bytes",
  "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "memchr",
  "serde",
  "serde_json",
@@ -128,6 +133,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "uuid",
  "zeroize",

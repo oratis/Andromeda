@@ -9,9 +9,18 @@ rust-version.workspace = true
 
 [dependencies]
 andromeda-core.workspace = true
+# The gateway's HTTP/1.1 server (T05 §4.6, §10); all already locked through
+# axum and tests/mock-upstream, so no package is added.
+bytes = "1.12.1"
 chrono.workspace = true
+http = "1.4.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.11.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", features = ["http1", "server", "service", "tokio"] }
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`: the top level of a request body is read as raw members, so an
+# `_auto` rewrite changes only `model` (T05 §4.6.4).
+serde_json = { workspace = true, features = ["raw_value"] }
 # LisaModelEnv digest (T05 §4.5.4); already a workspace dependency.
 sha2.workspace = true
 # Substring search for SecretStore::scan (T05 §4.2.1); already locked.
@@ -19,6 +28,7 @@ memchr = "2.8.3"
 # Constant-time comparison of gateway token digests (T05 §4.6.2); already locked.
 subtle = "2.6.1"
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 # Parses providers.toml and routes.toml. Same version and features as
 # andromeda-policy, so this adds no lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
@@ -30,6 +40,7 @@ zeroize = "1.9.0"
 
 [dev-dependencies]
 tempfile = "3.20.0"
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true
