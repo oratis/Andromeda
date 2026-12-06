@@ -730,6 +730,10 @@ if command == "inspect":
         say(env("FAKE_HEALTH", "healthy") + "\n")
     if "Running" in fmt:
         say("true\n" if HELPER else "false\n")
+    if "ExitCode" in fmt:
+        # andromeda-init's status on docker stop (T04 §4.11): andromedad's,
+        # or 143 (128 + TERM) when it never ran.
+        say(env("FAKE_STOP_EXIT", "0" if DAEMON else "143") + "\n")
     say("0\n")
 if command == "diff":
     if env("FAKE_DIFF_FAIL"):
@@ -848,6 +852,31 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("T04-7", result.stderr)
         self.assertFalse([call for call in self.calls() if call.startswith(("volume create", "run --detach"))])
 
+    def test_the_stop_status_matches_whether_andromedad_ran(self):
+        # #214 re-review: init exits with andromedad's status, or 128 + TERM
+        # (143) when andromedad never ran (T04 §4.11). While DAEMON waited,
+        # 143 was expected and exit 0 pending, so 0 then hid a failure. Now
+        # that step 5 has landed, only 0 passes.
+        result = self.run_waiting("andromeda:cli-amd64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_STOP_EXIT_PENDING reason=T06-15:no-andromedad", result.stdout)
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_STOP_OK")
+        self.assertNotIn("STOP_EXIT_PENDING", result.stdout)
+        runs = [
+            ("waiting", "0", lambda **env: self.run_waiting("andromeda:cli-amd64", **env)),
+            ("landed", "143", lambda **env: self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env)),
+            ("complete", "143", lambda **env: self.run_script("test-container-boot.sh", "andromeda:cli-amd64",
+                                                               **self.complete, **env)),
+        ]
+        for name, code, run in runs:
+            with self.subTest(run=name, code=code):
+                self.forget()
+                result = run(FAKE_STOP_EXIT=code)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"exited with status {code} on docker stop", result.stderr)
+
     def test_boot_asserts_the_daemon_now_that_step_5_has_landed(self):
         # T04-7: andromeda-init starts andromedad through the launcher, so the
         # image's boot is checked hard: whoami within the start budget
@@ -889,7 +918,8 @@ class ScriptTests(unittest.TestCase):
             "STARTUP": "T06-15:no-andromedad", "HEALTH": "T06-15:health-check-asks-andromedad",
             "DAEMON": "T06-15:init-step-5", "STATE_LAYOUT_DAEMON": "T06-15:no-andromedad",
             "RESTART_GENERATION": "T06-15:no-andromedad", "AUDIT_VERIFY": "T06-15:no-andromedad",
-            "DOCTOR": "T10:no-doctor-command", "STOP_AUDIT": "T06-15:no-andromedad",
+            "DOCTOR": "T10:no-doctor-command", "STOP_EXIT": "T06-15:no-andromedad",
+            "STOP_AUDIT": "T06-15:no-andromedad",
         }
         for item, reason in pending.items():
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_PENDING reason={reason}$")
@@ -898,7 +928,7 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
                                         r"pending=STARTUP,HEALTH,DAEMON,STATE_LAYOUT_DAEMON,RESTART_GENERATION,"
-                                        r"AUDIT_VERIFY,DOCTOR,STOP_AUDIT$")
+                                        r"AUDIT_VERIFY,DOCTOR,STOP_EXIT,STOP_AUDIT$")
         calls = self.calls()
         # Nothing asks andromedad while it waits; the CLI is asked only
         # whether it has `doctor` yet.

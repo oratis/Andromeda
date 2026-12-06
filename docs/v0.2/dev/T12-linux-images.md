@@ -1013,7 +1013,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | 7 | 无状态：同一镜像、全新的卷再起一个容器，首次初始化成功；助手的启动自检结束后，`docker diff` 的改动只落在 `/run`、`/tmp` 与两个卷 |
 | 8 | setuid 白名单；镜像内密钥特征扫描为空；`/usr/lib/andromeda/lisa/current/package.json` 的版本等于 lock |
 | 9 | `docker restart` 后当前代际不变；`andromeda audit verify`（M2 起）通过 |
-| 10 | `docker stop` 在 45 秒内结束，退出码 0，审计里有 `daemon.stopping` |
+| 10 | `docker stop` 在 45 秒内结束，退出码 0，审计里有 `daemon.stopping`。第 5 步已由 T04-7 落地，所以要求 0。`DAEMON` 等待期间 `andromedad` 从没运行，`andromeda-init` 以 128 + TERM 即 143 退出（T04 §4.11），那时要求 143、把退出码 0 记为 pending（`STOP_EXIT`） |
 | 11 | （M2）`packages.toml` 含一个 `[[apt]]` 包：重启容器后已安装；换成 `BUILD_ID` 不同的镜像、挂同一组卷再启动后仍已安装 |
 
 足迹（G-A1、G-A2）由 T17 的足迹门负责，本脚本不测。
