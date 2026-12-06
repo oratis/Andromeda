@@ -69,6 +69,7 @@ fn call(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
         decision: serde_json::from_value(json!({"call":call_id(n),"effect":effect,
             "risk":"l1_sandboxed","reasons":[],"approval":null,"constraints":null,"audit_seq":audit_seq}))
         .unwrap(),
+        execute: None,
     }))
 }
 
@@ -197,6 +198,7 @@ fn the_call_record_has_the_documented_shape() {
             "charges",
             "decision",
             "durability",
+            "execute",
             "input_digest",
             "newly_confirmed",
             "request_digest",
@@ -944,7 +946,7 @@ async fn records_lines_and_checkpoints_are_golden() {
             json!({"type":"call","tool":"bash","request_digest":format!("{:064x}", 1),
                    "input_digest":"e".repeat(64),"durability":"batched",
                    "charges":[{"grant":grant_id(1),"usage":uses_json(1)},{"grant":null,"usage":uses_json(1)}],
-                   "newly_confirmed":[grant_id(1)],"decision":decision}),
+                   "newly_confirmed":[grant_id(1)],"decision":decision,"execute":null}),
         ),
         (
             outcome(1, 3),

@@ -1,16 +1,16 @@
 //! What the session service needs from the rest of `andromedad` (T03
-//! §4.7.2): the envelope issuer (T04, over T02 `envelope_spec`) and the
-//! current kernel context. They are traits so this crate does not depend on
-//! the daemon; T04 implements them.
+//! §4.7.2): the envelope issuer (T04, over T02 `envelope_spec`), the
+//! approval broker (T04) and the current kernel context. They are traits so
+//! this crate does not depend on the daemon; T04 implements them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use andromeda_core::{
-    CapabilityId, Envelope, GenerationId, Grant, IsolationAttestation, PermissionMode, Posture,
-    ProviderId, SessionId, SessionOrigin, Usage,
+    ApprovalId, CallId, CapabilityId, Envelope, GenerationId, Grant, IsolationAttestation,
+    PermissionMode, Posture, ProviderId, RiskLevel, SessionId, SessionOrigin, Usage,
 };
-use andromeda_policy::{BrokerFacts, RuleSet};
+use andromeda_policy::{ApprovalFacts, ApprovalSubject, BrokerFacts, RuleSet};
 use chrono::{DateTime, Utc};
 
 /// One consistent view of the kernel's policy, posture and brokers; T04
@@ -95,4 +95,45 @@ pub trait EnvelopeIssuer: Send + Sync + 'static {
     /// The envelope and each of its grants carry this kernel's signature
     /// (T02 §4.6: T03 checks once when it loads a session).
     fn verify_envelope(&self, envelope: &Envelope) -> bool;
+}
+
+/// What a person is asked to confirm (T04 `NewApproval{kind: Call, …}`).
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    pub session: SessionId,
+    pub call: CallId,
+    /// The harness's own words; the interface marks them as such.
+    pub summary: String,
+    pub subject: ApprovalSubject,
+    /// T02 `approval_digest(subject)`.
+    pub digest: String,
+    pub risk: Option<RiskLevel>,
+    pub tainted: bool,
+    pub ttl_seconds: u64,
+}
+
+/// T04's approval broker, as far as calls need it.
+pub trait ApprovalPort: Send + Sync + 'static {
+    /// Record a new request (T04 writes it before answering).
+    ///
+    /// # Errors
+    /// The broker cannot take it.
+    fn request(&self, req: ApprovalRequest) -> Result<ApprovalId, String>;
+
+    /// The current facts of an earlier request, if it is known.
+    fn view(&self, id: ApprovalId) -> Option<ApprovalFacts>;
+
+    /// Mark an approval used. Idempotent.
+    ///
+    /// # Errors
+    /// The broker cannot record it now.
+    fn consume(&self, id: ApprovalId) -> Result<(), String>;
+}
+
+/// The service's collaborators.
+#[derive(Clone)]
+pub struct Ports {
+    pub issuer: Arc<dyn EnvelopeIssuer>,
+    pub approvals: Arc<dyn ApprovalPort>,
+    pub ctx: Arc<dyn KernelContext>,
 }

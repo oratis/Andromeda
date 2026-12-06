@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 andromeda-core.workspace = true
+# The executor's call store over the session service (`src/calls.rs`).
+andromeda-executor.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 axum.workspace = true

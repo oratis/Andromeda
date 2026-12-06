@@ -1,7 +1,7 @@
 //! The session service (T03 §4.7.2, T03-7): create, get, taint and close,
 //! with the subagent budget allocations of Q14 (b) and upward taint
-//! propagation. `authorize`, `record_outcome`, `model_call` and
-//! `exec_started` build on this in the second part of T03-7.
+//! propagation; authorize with idempotent replay and approvals, outcomes,
+//! the model and execution reservations, and the executor's call lookups.
 //!
 //! Every open session has a lock of its own, held while its state changes
 //! and across the write of its records; the map of open sessions is only
@@ -10,22 +10,37 @@
 //! read again from its log before use (T03 §4.9.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Budget, CallId, CapabilityId, Effect, Envelope, OutcomeStatus, PermissionMode, Principal,
-    RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource, TaintState, Usage,
+    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
+    Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
+    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
+    TaintKind, TaintSource, TaintState, Usage,
+};
+use andromeda_policy::{
+    ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
+    evaluate, evaluate_model_call,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 
-use super::ports::{EnvelopeIssuer, IssueError, IssueRequest, KernelContext, ParentUsage};
-use super::record::{CloseReason, ClosedRec, OpenedRec, SessionLine, SessionRec, TaintedRec};
+use super::ports::{
+    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+};
+use super::record::{
+    AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
+    RecordDurability, SessionLine, SessionRec, TaintedRec,
+};
 use super::state::{ClosedInfo, SessionState};
-use super::store::{IndexEntry, SessionDirs, SessionStoreError, log_id, op_after_audit};
+use super::store::{IndexEntry, SessionDirs, SessionStoreError, log_id, op, op_after_audit};
 use crate::audit::{AuditError, AuditEvent, AuditLog};
-use crate::usage::{AllocatedFrom, Allocation, SettledBy, UsageError, UsageStore};
+use crate::usage::{
+    AllocatedFrom, Allocation, Reservation, SettledBy, Source, UsageError, UsageStore, UsageTicket,
+};
 use crate::writer::{Durability, Txn, Writer, WriterError};
 
 /// `[sessions]` and T04 `limits` settings the service uses.
@@ -33,11 +48,16 @@ use crate::writer::{Durability, Txn, Writer, WriterError};
 pub struct SessionConfig {
     /// T04 `limits.max_sessions`.
     pub max_sessions: usize,
+    /// `[sessions] call_approval_ttl_seconds`.
+    pub call_approval_ttl_seconds: u64,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { max_sessions: 64 }
+        Self {
+            max_sessions: 64,
+            call_approval_ttl_seconds: 900,
+        }
     }
 }
 
@@ -77,6 +97,14 @@ pub enum SessionError {
     Store(#[from] StoreError),
     #[error("envelope issuer: {0}")]
     Issue(String),
+    #[error("call {0} not found in this session")]
+    CallNotFound(CallId),
+    #[error("call {0} was already allowed with different content")]
+    CallConflict(CallId),
+    #[error("outcome for call {0} already recorded with different content")]
+    OutcomeConflict(CallId),
+    #[error("approval broker: {0}")]
+    Approval(String),
 }
 
 impl From<WriterError> for SessionError {
@@ -194,6 +222,127 @@ pub struct CloseAck {
     pub audit_seq: Option<u64>,
 }
 
+/// `POST /v2/sessions/{id}/outcomes` (T03 §4.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeReport {
+    pub call: CallId,
+    pub status: OutcomeStatus,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub exec: Option<String>,
+    pub exit_code: Option<i32>,
+    pub output_bytes: Option<u64>,
+    pub output_digest: Option<String>,
+    pub evidence: Vec<Evidence>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutcomeAck {
+    pub call: CallId,
+    pub recorded: bool,
+    pub authorized: bool,
+    pub audit_seq: u64,
+}
+
+/// `model_call` (T05): an allowed request comes with its ledger ticket.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // returned once per request, never stored
+pub enum ModelCallGrant {
+    Allowed {
+        verdict: Box<Verdict>,
+        ticket: UsageTicket,
+    },
+    Denied(Box<Verdict>),
+}
+
+/// An allowed `Execute` as the executor needs it (T06 §4.12.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedCall {
+    pub action: Action,
+    pub constraints: ExecConstraints,
+    pub decided_at: DateTime<Utc>,
+    /// The session is open and its envelope valid now.
+    pub envelope_valid: bool,
+    pub generation: GenerationId,
+    pub posture_digest: String,
+    pub consumed_by: Option<String>,
+    pub granted_personal: Vec<PathBuf>,
+    pub egress_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecLookup {
+    NotFound,
+    NotAllowed,
+    NoExecute,
+    Found(Box<AuthorizedCall>),
+}
+
+/// `sha256_hex("andromeda.call.v2\n" + canonical_json(CallRequest))`, the
+/// key of idempotent replay (T03 §4.3.2).
+///
+/// # Panics
+/// Never: a call request always serializes to JSON.
+#[must_use]
+pub fn request_digest(req: &CallRequest) -> String {
+    let value = serde_json::to_value(req).expect("a call request serializes to JSON");
+    let mut hash = Sha256::new();
+    hash.update(b"andromeda.call.v2\n");
+    hash.update(andromeda_core::encoding::canonical_json::to_string(&value).as_bytes());
+    andromeda_core::encoding::hex::encode(&hash.finalize())
+}
+
+fn origin_kind(origin: &SessionOrigin) -> Option<String> {
+    serde_json::to_value(origin)
+        .ok()?
+        .get("origin")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn check_call(by: Principal, req: &CallRequest) -> Result<(), SessionError> {
+    if by != Principal::Harness {
+        return Err(SessionError::Forbidden);
+    }
+    if req.summary.chars().count() > 200 {
+        return Err(SessionError::BadRequest(
+            "summary: at most 200 characters".into(),
+        ));
+    }
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if req.input_digest.len() != 64 || !req.input_digest.bytes().all(hex) {
+        return Err(SessionError::BadRequest(
+            "input_digest: 64 lowercase hex".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_outcome(r: &OutcomeReport) -> Result<(), SessionError> {
+    let bad = |what: &str| Err(SessionError::BadRequest(what.into()));
+    if let (Some(start), Some(end)) = (r.started_at, r.finished_at)
+        && end < start
+    {
+        return bad("finished_at before started_at");
+    }
+    if r.evidence.len() > 16 {
+        return bad("evidence: at most 16");
+    }
+    for e in &r.evidence {
+        if e.summary.chars().count() > 200
+            || e.attributes.len() > 16
+            || e.attributes.values().any(|v| v.chars().count() > 256)
+        {
+            return bad("evidence: summary 200, 16 attributes of 256 characters");
+        }
+    }
+    if r.error.as_ref().is_some_and(|e| e.chars().count() > 2000) {
+        return bad("error: at most 2000 characters");
+    }
+    Ok(())
+}
+
 /// A loaded session and the writer epoch its state was read at.
 #[derive(Debug)]
 struct Live {
@@ -221,8 +370,7 @@ struct Inner {
     writer: Writer,
     audit: AuditLog,
     usage: UsageStore,
-    issuer: Arc<dyn EnvelopeIssuer>,
-    ctx: Arc<dyn KernelContext>,
+    ports: Ports,
     cfg: SessionConfig,
     open: StdMutex<Open>,
 }
@@ -290,8 +438,7 @@ impl SessionService {
         writer: Writer,
         audit: AuditLog,
         usage: UsageStore,
-        issuer: Arc<dyn EnvelopeIssuer>,
-        ctx: Arc<dyn KernelContext>,
+        ports: Ports,
         cfg: SessionConfig,
         index: Vec<IndexEntry>,
         now: DateTime<Utc>,
@@ -314,8 +461,7 @@ impl SessionService {
                 writer,
                 audit,
                 usage,
-                issuer,
-                ctx,
+                ports,
                 cfg,
                 open: StdMutex::new(Open {
                     sessions,
@@ -426,7 +572,7 @@ impl SessionService {
             other => other?,
         };
         if loaded.state.envelope.grants.len() > 256
-            || !i.issuer.verify_envelope(&loaded.state.envelope)
+            || !i.ports.issuer.verify_envelope(&loaded.state.envelope)
         {
             drop(loaded.log);
             return Err(self
@@ -614,10 +760,11 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<SessionView, SessionError> {
         let i = &self.inner;
-        let snap = i.ctx.snapshot();
+        let snap = i.ports.ctx.snapshot();
         let id = SessionId::new();
         let parent_usage = parent.map(|(p, _)| (self.usage_of(p), self.grant_usage_of(p)));
         let issued = i
+            .ports
             .issuer
             .issue(&IssueRequest {
                 ctx: &snap,
@@ -817,7 +964,7 @@ impl SessionService {
     }
 
     fn view(&self, state: &SessionState, calls: usize) -> SessionView {
-        let snap = self.inner.ctx.snapshot();
+        let snap = self.inner.ports.ctx.snapshot();
         let env = &state.envelope;
         SessionView::Full(Box::new(FullView {
             id: state.id,
@@ -1136,6 +1283,611 @@ impl SessionService {
         let added = self.add_taint(&mut state, by, sources, None, now).await;
         i.writer.remove_log(log_id(id)).await?;
         Ok((state.taint, added?))
+    }
+
+    fn eval_ctx<'a>(
+        snap: &'a ContextSnapshot,
+        state: &'a SessionState,
+        session_usage: &'a Usage,
+        grant_usage: &'a BTreeMap<CapabilityId, Usage>,
+        approval: Option<&'a ApprovalFacts>,
+        now: DateTime<Utc>,
+    ) -> EvalContext<'a> {
+        EvalContext {
+            now,
+            principal: Principal::Harness,
+            stopped: snap.stopped,
+            generation: snap.generation,
+            posture: &snap.posture,
+            isolation: IsolationFacts {
+                executor: &snap.executor,
+                harness: &snap.harness,
+            },
+            brokers: snap.brokers,
+            taint: &state.taint,
+            session_usage,
+            grant_usage,
+            confirmed_grants: &state.confirmed,
+            approval,
+            // T08's capability store and T06's program resolver are not
+            // wired yet: a harness change is refused (classification
+            // mismatch) and a bare program name is not resolved.
+            change: None,
+            tool_profile: None,
+            resolve_program: None,
+        }
+    }
+
+    /// `POST /v2/sessions/{id}/authorize` (T03 §4.9.2). A call already
+    /// allowed with the same request digest returns the stored decision
+    /// without writing or charging; with another digest it is a conflict.
+    /// An `Ask` reuses its pending approval while the call is unchanged.
+    ///
+    /// # Errors
+    /// `Forbidden`, `BadRequest`, `NotFound`, `CallConflict`, `Approval`,
+    /// storage failures. Policy refusals are `Deny` decisions, not errors.
+    pub async fn authorize(
+        &self,
+        by: Principal,
+        id: SessionId,
+        req: CallRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Decision, SessionError> {
+        check_call(by, &req)?;
+        let Some((slot, index)) = self.slot(id) else {
+            return self.deny_closed(id, &req, now).await;
+        };
+        if index.created_by != Principal::Harness {
+            return Err(SessionError::NotFound(id));
+        }
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
+        let state = &mut live.state;
+        let digest = request_digest(&req);
+        let mut prior_approval = None;
+        if let Some(prior) = state.recent.get(req.call) {
+            match prior.decision.effect {
+                Effect::Allow if prior.request_digest == digest => {
+                    return Ok(prior.decision.clone());
+                }
+                Effect::Allow => return Err(SessionError::CallConflict(req.call)),
+                Effect::Ask => prior_approval = prior.decision.approval,
+                Effect::Deny => {}
+            }
+        }
+        let i = &self.inner;
+        let facts = prior_approval.and_then(|a| i.ports.approvals.view(a));
+        let snap = i.ports.ctx.snapshot();
+        let session_usage = self.usage_of(state);
+        let grant_usage = self.grant_usage_of(state);
+        let ectx = Self::eval_ctx(
+            &snap,
+            state,
+            &session_usage,
+            &grant_usage,
+            facts.as_ref(),
+            now,
+        );
+        let verdict = evaluate(&snap.rules, &state.envelope, &req, &ectx);
+        let approved = verdict.effect == Effect::Allow
+            && verdict
+                .reasons
+                .iter()
+                .any(|r| r.code == ReasonCode::Approved.as_str());
+        // T01: only an `Ask` names an approval; the one an approved call
+        // used goes to its audit record.
+        let approval =
+            self.approval_for(id, &req, &verdict, facts.as_ref(), state.taint.is_tainted())?;
+        let used = if approved { prior_approval } else { None };
+        let execute = if verdict.effect == Effect::Allow {
+            Self::authorized_exec(&req, &verdict, &state.envelope, &ectx)
+        } else {
+            None
+        };
+        let sync = verdict.effect != Effect::Allow
+            || approved
+            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
+            || req
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::HarnessChange { .. }));
+        let mut decision = Decision {
+            call: req.call,
+            effect: verdict.effect,
+            risk: verdict.risk,
+            reasons: verdict.reasons.clone(),
+            approval,
+            constraints: verdict.constraints.clone(),
+            audit_seq: 0,
+        };
+        let mut event = Self::call_event(id, &req, &decision, &digest, state.envelope.generation);
+        if let Some(a) = used {
+            event.data["approval"] = serde_json::json!(a);
+        }
+        let rec = Self::call_record(&req, digest, &verdict, &decision, execute, sync);
+        let durability = if sync {
+            Durability::Sync
+        } else {
+            Durability::Batched
+        };
+        decision.audit_seq = self.append(state, event, rec, durability, now).await?;
+        if let Some(a) = used
+            && let Err(e) = i.ports.approvals.consume(a)
+        {
+            // The decision is on disk; T03-16 consumes it again at start.
+            tracing::warn!(approval = %a, error = %e, "could not mark an approval used");
+        }
+        Ok(decision)
+    }
+
+    /// The approval an `Ask` points at: the pending one while the call is
+    /// unchanged, otherwise a new request.
+    fn approval_for(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        verdict: &Verdict,
+        facts: Option<&ApprovalFacts>,
+        tainted: bool,
+    ) -> Result<Option<ApprovalId>, SessionError> {
+        let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
+            return Ok(None);
+        };
+        if let Some(f) = facts
+            && f.digest == *want
+            && f.status == ApprovalStatus::Pending
+        {
+            return Ok(Some(f.id));
+        }
+        self.inner
+            .ports
+            .approvals
+            .request(ApprovalRequest {
+                session: id,
+                call: req.call,
+                summary: req.summary.clone(),
+                subject: subject.clone(),
+                digest: want.clone(),
+                risk: verdict.risk,
+                tainted,
+                ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
+            })
+            .map(Some)
+            .map_err(SessionError::Approval)
+    }
+
+    fn call_event(
+        id: SessionId,
+        req: &CallRequest,
+        decision: &Decision,
+        digest: &str,
+        generation: GenerationId,
+    ) -> AuditEvent {
+        let mut event = AuditEvent::new("call.authorized", Principal::Harness, req.summary.clone());
+        event.session = Some(id);
+        event.call = Some(req.call);
+        event.generation = Some(generation);
+        event.data = serde_json::json!({
+            "tool": req.tool,
+            "effect": decision.effect,
+            "risk": decision.risk,
+            "reasons": decision.reasons.iter().map(|r| r.code.clone()).collect::<Vec<_>>(),
+            "approval": decision.approval,
+            "request_digest": digest,
+        });
+        event
+    }
+
+    fn call_record(
+        req: &CallRequest,
+        digest: String,
+        verdict: &Verdict,
+        decision: &Decision,
+        execute: Option<AuthorizedExec>,
+        sync: bool,
+    ) -> SessionRec {
+        SessionRec::Call(Box::new(CallRec {
+            tool: req.tool.clone(),
+            request_digest: digest,
+            input_digest: req.input_digest.clone(),
+            durability: if sync {
+                RecordDurability::Sync
+            } else {
+                RecordDurability::Batched
+            },
+            charges: verdict
+                .charges
+                .iter()
+                .map(|c| ChargeRec {
+                    grant: c.grant,
+                    usage: c.usage.clone(),
+                })
+                .collect(),
+            newly_confirmed: verdict.newly_confirmed.clone(),
+            decision: decision.clone(),
+            execute,
+        }))
+    }
+
+    /// The allowed `Execute` of a call, what it may reach and which
+    /// personal paths a person granted for it.
+    fn authorized_exec(
+        req: &CallRequest,
+        verdict: &Verdict,
+        env: &Envelope,
+        ectx: &EvalContext<'_>,
+    ) -> Option<AuthorizedExec> {
+        let action = req
+            .actions
+            .iter()
+            .find(|a| matches!(a, Action::Execute { .. }))?
+            .clone();
+        let allowlist = verdict
+            .constraints
+            .as_ref()
+            .is_some_and(|c| c.network == NetworkNeed::Allowlist);
+        let charged: BTreeSet<CapabilityId> =
+            verdict.charges.iter().filter_map(|c| c.grant).collect();
+        let granted_personal = env
+            .grants
+            .iter()
+            .filter(|g| {
+                charged.contains(&g.id) && !matches!(g.source, GrantSource::Generation { .. })
+            })
+            .filter_map(|g| match &g.resource {
+                Resource::Files { root, .. } => Some(root.clone()),
+                _ => None,
+            })
+            .collect();
+        Some(AuthorizedExec {
+            action,
+            egress_hosts: if allowlist {
+                egress_hosts(env, ectx)
+            } else {
+                vec![]
+            },
+            granted_personal,
+        })
+    }
+
+    /// A call on a closed session is a `Deny` (`envelope_expired`, T03
+    /// §4.8), audited but not written to the closed log.
+    async fn deny_closed(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Decision, SessionError> {
+        let state = match self.inner.dirs.load_closed(id) {
+            Ok(state) => state,
+            Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
+            Err(e) => return Err(e.into()),
+        };
+        if state.created_by != Principal::Harness {
+            return Err(SessionError::NotFound(id));
+        }
+        let reasons = vec![ReasonCode::EnvelopeExpired.reason("the session is closed")];
+        let mut event = AuditEvent::new("call.authorized", Principal::Harness, req.summary.clone());
+        event.session = Some(id);
+        event.call = Some(req.call);
+        event.data = serde_json::json!({
+            "tool": req.tool, "effect": "deny", "risk": null,
+            "reasons": ["envelope_expired"], "approval": null,
+        });
+        let audit_seq = self
+            .inner
+            .audit
+            .append(event, Durability::Sync, now)
+            .await?;
+        Ok(Decision {
+            call: req.call,
+            effect: Effect::Deny,
+            risk: None,
+            reasons,
+            approval: None,
+            constraints: None,
+            audit_seq,
+        })
+    }
+
+    /// `POST /v2/sessions/{id}/outcomes`: one outcome per call; the same
+    /// report again gets the same answer, a different one a conflict. An
+    /// outcome for a call that was not allowed is kept as evidence
+    /// (`authorized = false`, synced). A closed session still takes it.
+    ///
+    /// # Errors
+    /// `Forbidden`, `BadRequest`, `NotFound`, `CallNotFound` (calls older
+    /// than the ones kept in memory too), `OutcomeConflict`, storage failures.
+    pub async fn record_outcome(
+        &self,
+        by: Principal,
+        id: SessionId,
+        report: OutcomeReport,
+        now: DateTime<Utc>,
+    ) -> Result<OutcomeAck, SessionError> {
+        if by != Principal::Harness {
+            return Err(SessionError::Forbidden);
+        }
+        check_outcome(&report)?;
+        if let Some((slot, index)) = self.slot(id) {
+            if index.created_by != Principal::Harness {
+                return Err(SessionError::NotFound(id));
+            }
+            let mut guard = slot.lock().await;
+            self.ready(id, &mut guard).await?;
+            let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
+            return self.outcome_into(&mut live.state, report, now).await;
+        }
+        let i = &self.inner;
+        let mut state = match i.dirs.load_closed(id) {
+            Ok(state) => state,
+            Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
+            Err(e) => return Err(e.into()),
+        };
+        if state.created_by != Principal::Harness {
+            return Err(SessionError::NotFound(id));
+        }
+        i.writer
+            .add_log(log_id(id), i.dirs.reopen_closed(id)?)
+            .await?;
+        let recorded = self.outcome_into(&mut state, report, now).await;
+        i.writer.remove_log(log_id(id)).await?;
+        recorded
+    }
+
+    async fn outcome_into(
+        &self,
+        state: &mut SessionState,
+        report: OutcomeReport,
+        now: DateTime<Utc>,
+    ) -> Result<OutcomeAck, SessionError> {
+        let call = report.call;
+        let entry = state
+            .recent
+            .get(call)
+            .cloned()
+            .ok_or(SessionError::CallNotFound(call))?;
+        let rec = OutcomeRec {
+            call,
+            status: report.status,
+            authorized: entry.decision.effect == Effect::Allow,
+            started_at: report.started_at,
+            finished_at: report.finished_at,
+            exec: report.exec,
+            exit_code: report.exit_code,
+            output_bytes: report.output_bytes,
+            output_digest: report.output_digest,
+            evidence: report.evidence,
+            error: report.error.map(|e| e.chars().take(512).collect()),
+            audit_seq: 0,
+        };
+        if let Some(existing) = entry.outcome {
+            let same = OutcomeRec {
+                audit_seq: existing.audit_seq,
+                ..rec
+            } == existing;
+            return if same {
+                Ok(OutcomeAck {
+                    call,
+                    recorded: true,
+                    authorized: existing.authorized,
+                    audit_seq: existing.audit_seq,
+                })
+            } else {
+                Err(SessionError::OutcomeConflict(call))
+            };
+        }
+        let authorized = rec.authorized;
+        let sync = !authorized || entry.decision.risk >= Some(RiskLevel::L3ExternalSideEffect);
+        let mut event = AuditEvent::new("call.outcome", Principal::Harness, "call outcome");
+        event.session = Some(state.id);
+        event.call = Some(call);
+        event.data = serde_json::json!({
+            "status": rec.status,
+            "authorized": authorized,
+            "exec": rec.exec,
+            "exit_code": rec.exit_code,
+            "evidence": rec.evidence.len(),
+        });
+        let durability = if sync {
+            Durability::Sync
+        } else {
+            Durability::Batched
+        };
+        let audit_seq = self
+            .append(
+                state,
+                event,
+                SessionRec::Outcome(Box::new(rec)),
+                durability,
+                now,
+            )
+            .await?;
+        Ok(OutcomeAck {
+            call,
+            recorded: true,
+            authorized,
+            audit_seq,
+        })
+    }
+
+    /// T05's hot path: decide one model request under the session lock and,
+    /// if allowed, hold its upper bound in the ledger (synced) before the
+    /// request goes out.
+    ///
+    /// # Errors
+    /// `NotFound` (unknown or closed session), storage failures.
+    pub async fn model_call(
+        &self,
+        id: SessionId,
+        provider: &ProviderId,
+        model: &str,
+        reserve: Usage,
+        now: DateTime<Utc>,
+    ) -> Result<ModelCallGrant, SessionError> {
+        let (slot, _) = self.slot(id).ok_or(SessionError::NotFound(id))?;
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        let i = &self.inner;
+        let snap = i.ports.ctx.snapshot();
+        let session_usage = self.usage_of(state);
+        let grant_usage = self.grant_usage_of(state);
+        let ectx = Self::eval_ctx(&snap, state, &session_usage, &grant_usage, None, now);
+        let verdict = evaluate_model_call(&snap.rules, &state.envelope, provider, model, &ectx);
+        if verdict.effect != Effect::Allow {
+            return Ok(ModelCallGrant::Denied(Box::new(verdict)));
+        }
+        let ticket = i
+            .usage
+            .reserve(
+                Reservation {
+                    session: Some(id),
+                    grant: verdict.charges.iter().find_map(|c| c.grant),
+                    principal: Principal::Harness,
+                    source: Source::Model,
+                    origin: origin_kind(&state.origin),
+                    provider: Some(provider.clone()),
+                    model: Some(model.to_owned()),
+                    usage: reserve,
+                },
+                now,
+            )
+            .await?;
+        Ok(ModelCallGrant::Allowed {
+            verdict: Box::new(verdict),
+            ticket,
+        })
+    }
+
+    /// T06: hold an execution's upper bound (wall and CPU seconds) for the
+    /// session before it starts; the executor settles the ticket at
+    /// `exec.finished`.
+    ///
+    /// # Errors
+    /// `NotFound`, `CallNotFound`, storage failures.
+    pub async fn exec_started(
+        &self,
+        id: SessionId,
+        call: CallId,
+        reserve: Usage,
+        now: DateTime<Utc>,
+    ) -> Result<UsageTicket, SessionError> {
+        let (slot, _) = self.slot(id).ok_or(SessionError::NotFound(id))?;
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        if state.recent.get(call).is_none_or(|c| c.execute.is_none()) {
+            return Err(SessionError::CallNotFound(call));
+        }
+        Ok(self
+            .inner
+            .usage
+            .reserve(
+                Reservation {
+                    session: Some(id),
+                    grant: None,
+                    principal: Principal::Harness,
+                    source: Source::Exec,
+                    origin: origin_kind(&state.origin),
+                    provider: None,
+                    model: None,
+                    usage: reserve,
+                },
+                now,
+            )
+            .await?)
+    }
+
+    fn lookup(state: &SessionState, call: CallId, open: bool, now: DateTime<Utc>) -> ExecLookup {
+        let Some(entry) = state.recent.get(call) else {
+            return ExecLookup::NotFound;
+        };
+        if entry.decision.effect != Effect::Allow {
+            return ExecLookup::NotAllowed;
+        }
+        let (Some(exec), Some(constraints)) = (&entry.execute, &entry.decision.constraints) else {
+            return ExecLookup::NoExecute;
+        };
+        let env = &state.envelope;
+        ExecLookup::Found(Box::new(AuthorizedCall {
+            action: exec.action.clone(),
+            constraints: constraints.clone(),
+            decided_at: entry.at,
+            envelope_valid: open
+                && state.closed.is_none()
+                && env.issued_at <= now
+                && now < env.expires_at,
+            generation: entry.generation,
+            posture_digest: entry.posture_digest.clone(),
+            consumed_by: entry.consumed_by.clone(),
+            granted_personal: exec.granted_personal.clone(),
+            egress_hosts: exec.egress_hosts.clone(),
+        }))
+    }
+
+    /// The executor's lookup of an authorized call (T06 §4.12.3).
+    ///
+    /// # Errors
+    /// Storage failures.
+    pub async fn authorized_execute(
+        &self,
+        id: SessionId,
+        call: CallId,
+        now: DateTime<Utc>,
+    ) -> Result<ExecLookup, SessionError> {
+        let Some((slot, _)) = self.slot(id) else {
+            return match self.inner.dirs.load_closed(id) {
+                Ok(state) => Ok(Self::lookup(&state, call, false, now)),
+                Err(SessionStoreError::NotFound(_)) => Ok(ExecLookup::NotFound),
+                Err(e) => Err(e.into()),
+            };
+        };
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        Ok(Self::lookup(state, call, true, now))
+    }
+
+    /// Mark an allowed `Execute` started, at most once (synced before the
+    /// answer). `false` when it was already started, or the call cannot run.
+    ///
+    /// # Errors
+    /// Storage failures.
+    pub async fn consume_execute(
+        &self,
+        id: SessionId,
+        call: CallId,
+        exec: String,
+        now: DateTime<Utc>,
+    ) -> Result<bool, SessionError> {
+        let Some((slot, _)) = self.slot(id) else {
+            return Ok(false);
+        };
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let state = &mut guard.as_mut().ok_or(SessionError::NotFound(id))?.state;
+        let runnable = state.closed.is_none()
+            && state.recent.get(call).is_some_and(|c| {
+                c.decision.effect == Effect::Allow && c.execute.is_some() && c.consumed_by.is_none()
+            });
+        if !runnable {
+            return Ok(false);
+        }
+        let rec = SessionRec::Executed(ExecutedRec { call, exec });
+        let ack = self
+            .inner
+            .writer
+            .write(Txn {
+                appends: vec![op(id, rec.clone(), now)],
+                durability: Durability::Sync,
+            })
+            .await?;
+        state
+            .apply(&line(ack.assigned[0].seq, now, rec))
+            .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
+        Ok(true)
     }
 
     /// The ids of the open sessions, for T04 and `maintain`.

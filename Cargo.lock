@@ -60,6 +60,7 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-executor",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -185,6 +186,7 @@ dependencies = [
  "fs4",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",

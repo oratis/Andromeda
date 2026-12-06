@@ -2,9 +2,11 @@
 //! with subagent budget allocations (Q14 (b)) over a real volume, writer,
 //! audit log and ledger, and an issuer over T02 `envelope_spec`.
 #![cfg(unix)]
+#![allow(clippy::needless_pass_by_value)] // JSON fixtures read better by value
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use andromeda_core::{
@@ -12,14 +14,14 @@ use andromeda_core::{
     Posture, Principal, SessionId, SessionOrigin, SigningKey, TaintKind, Usage, sign, verify,
 };
 use andromeda_policy::{
-    BrokerFacts, EnvelopeRequest, ParentFacts, PathVars, RuleSet, RuleSource, TemplateError,
-    envelope_spec,
+    ApprovalFacts, ApprovalStatus, BrokerFacts, EnvelopeRequest, ParentFacts, PathVars, RuleSet,
+    RuleSource, TemplateError, envelope_spec,
 };
 use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
-    CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer, GrantLending, IssueError,
-    IssueRequest, Issued, KernelContext, SessionConfig, SessionDirs, SessionError, SessionService,
-    SessionView, TaintInput,
+    ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
+    GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
+    SessionDirs, SessionError, SessionService, SessionView, TaintInput,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -196,9 +198,54 @@ impl EnvelopeIssuer for Issuer {
     }
 }
 
+/// T04's approval broker in miniature: every request is pending until a
+/// test decides it.
+#[derive(Default)]
+struct Approvals {
+    asked: Mutex<Vec<(andromeda_core::ApprovalId, ApprovalRequest)>>,
+    status: Mutex<BTreeMap<andromeda_core::ApprovalId, ApprovalStatus>>,
+    consumed: Mutex<Vec<andromeda_core::ApprovalId>>,
+}
+
+impl Approvals {
+    fn decide(&self, id: andromeda_core::ApprovalId, status: ApprovalStatus) {
+        self.status.lock().unwrap().insert(id, status);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+impl ApprovalPort for Approvals {
+    fn request(&self, req: ApprovalRequest) -> Result<andromeda_core::ApprovalId, String> {
+        let id = andromeda_core::ApprovalId::new();
+        self.asked.lock().unwrap().push((id, req));
+        self.decide(id, ApprovalStatus::Pending);
+        Ok(id)
+    }
+
+    fn view(&self, id: andromeda_core::ApprovalId) -> Option<ApprovalFacts> {
+        let asked = self.asked.lock().unwrap();
+        let (_, req) = asked.iter().find(|(a, _)| *a == id)?;
+        Some(ApprovalFacts {
+            id,
+            digest: req.digest.clone(),
+            status: self.status.lock().unwrap()[&id],
+        })
+    }
+
+    fn consume(&self, id: andromeda_core::ApprovalId) -> Result<(), String> {
+        self.consumed.lock().unwrap().push(id);
+        self.decide(id, ApprovalStatus::Consumed);
+        Ok(())
+    }
+}
+
 /// A running kernel over one volume; `stop` and `run` again restart it.
 struct Kernel {
     svc: SessionService,
+    approvals: Arc<Approvals>,
     writer: Writer,
     usage: UsageStore,
     dirs: SessionDirs,
@@ -258,13 +305,17 @@ impl Volume {
         usage.recover(now()).await.unwrap();
         let dirs = SessionDirs::new(&self.paths);
         let (index, _) = dirs.recover(audit_tail).unwrap();
+        let approvals = Arc::new(Approvals::default());
         let svc = SessionService::start(
             dirs.clone(),
             writer.clone(),
             log,
             usage.clone(),
-            issuer,
-            context(),
+            Ports {
+                issuer,
+                approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
+                ctx: context(),
+            },
             cfg,
             index,
             now(),
@@ -273,6 +324,7 @@ impl Volume {
         .unwrap();
         Kernel {
             svc,
+            approvals,
             writer,
             usage,
             dirs,
@@ -612,7 +664,13 @@ async fn a_restart_gives_back_the_shares_of_children_that_are_gone() {
 async fn the_session_limit_applies() {
     let vol = Volume::new();
     let k = vol
-        .run(Issuer::new(7), SessionConfig { max_sessions: 2 })
+        .run(
+            Issuer::new(7),
+            SessionConfig {
+                max_sessions: 2,
+                ..SessionConfig::default()
+            },
+        )
         .await;
     k.create(SessionOrigin::Interactive).await.unwrap();
     k.create(SessionOrigin::Interactive).await.unwrap();
@@ -743,5 +801,421 @@ async fn records_carry_their_audit_sequence_and_survive_a_restart() {
         "{}",
         after.expires_at
     );
+    k.stop().await;
+}
+
+// The second part of T03-7: authorize, outcomes, reservations and the
+// executor's lookups.
+
+use andromeda_core::{CallId, CallRequest, Effect, OutcomeStatus};
+use andromeda_runtime::SettledBy;
+use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeReport};
+
+fn request(call: CallId, actions: serde_json::Value) -> CallRequest {
+    serde_json::from_value(
+        json!({"call": call, "tool": "bash", "summary": "run the tests",
+        "input_digest": "e".repeat(64), "actions": actions}),
+    )
+    .unwrap()
+}
+
+fn execute(args: &[&str], network: &str) -> serde_json::Value {
+    json!({"kind":"execute","program":"cargo","args":args,"cwd":"/workspace","env":{"mode":"minimal"},
+      "network":network,"write_roots":[],"limits":{"wall_seconds":60,"cpu_seconds":null,
+      "memory_bytes":null,"max_processes":null,"output_bytes":1024}})
+}
+
+fn network(host: &str) -> serde_json::Value {
+    json!({"kind":"network_request","host":host,"port":443})
+}
+
+fn codes(d: &andromeda_core::Decision) -> Vec<String> {
+    d.reasons.iter().map(|r| r.code.clone()).collect()
+}
+
+fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
+    OutcomeReport {
+        call,
+        status,
+        started_at: Some(now()),
+        finished_at: Some(now()),
+        exec: None,
+        exit_code: Some(0),
+        output_bytes: Some(12),
+        output_digest: None,
+        evidence: vec![],
+        error: None,
+    }
+}
+
+/// An allowed call asked again with the same content gets the stored
+/// decision without a second record or charge; changed content under the
+/// same call ID is a conflict.
+#[tokio::test]
+async fn an_allowed_call_replays_without_writing_and_conflicts_when_changed() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([execute(&["test"], "none")]));
+    let first = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Allow, "{:?}", first.reasons);
+    let first_view = k.view(id).await;
+    assert_eq!(first_view.calls_total, 1);
+    let again = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+    let after = k.view(id).await;
+    assert_eq!((after.calls_total, after.usage), (1, first_view.usage));
+    let changed = request(call, json!([execute(&["build"], "none")]));
+    assert!(matches!(
+        k.svc.authorize(Principal::Harness, id, changed, now()).await,
+        Err(SessionError::CallConflict(c)) if c == call
+    ));
+    // Only the harness authorizes; the request is checked.
+    assert!(matches!(
+        k.svc
+            .authorize(Principal::Operator, id, req.clone(), now())
+            .await,
+        Err(SessionError::Forbidden)
+    ));
+    let mut bad = req;
+    bad.input_digest = "E".repeat(64);
+    assert!(matches!(
+        k.svc.authorize(Principal::Harness, id, bad, now()).await,
+        Err(SessionError::BadRequest(_))
+    ));
+    k.stop().await;
+}
+
+/// An `Ask` keeps its pending approval while the call is unchanged; once a
+/// person approves, the same call is allowed and the approval is used up.
+/// A changed call needs a new approval; a denied one is refused.
+#[tokio::test]
+async fn an_ask_waits_for_its_approval_and_then_runs_once() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([network("api.example.com")]));
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
+    let first = ask(req.clone()).await.unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    let approval = first.approval.unwrap();
+    assert_eq!(k.approvals.asked(), 1);
+    let pending = ask(req.clone()).await.unwrap();
+    assert_eq!(
+        (pending.effect, pending.approval),
+        (Effect::Ask, Some(approval))
+    );
+    assert_eq!(k.approvals.asked(), 1, "a pending approval is reused");
+    k.approvals.decide(approval, ApprovalStatus::Approved);
+    let allowed = ask(req.clone()).await.unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    assert_eq!(codes(&allowed), ["approved"]);
+    assert_eq!(allowed.approval, None, "T01: only an ask names an approval");
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    assert_eq!(
+        ask(req).await.unwrap(),
+        allowed,
+        "replayed, not re-approved"
+    );
+
+    // Approved, then changed before use: the approval does not carry over.
+    let other = CallId::new();
+    let asked = ask(request(other, json!([network("one.example.com")])))
+        .await
+        .unwrap();
+    k.approvals
+        .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
+    let changed = ask(request(other, json!([network("two.example.com")])))
+        .await
+        .unwrap();
+    assert_eq!(changed.effect, Effect::Ask);
+    assert!(
+        codes(&changed).contains(&"approval_stale".to_owned()),
+        "{:?}",
+        codes(&changed)
+    );
+    assert_ne!(changed.approval, asked.approval);
+    assert_eq!(k.approvals.asked(), 3);
+
+    let refused = CallId::new();
+    let asked = ask(request(refused, json!([network("three.example.com")])))
+        .await
+        .unwrap();
+    k.approvals
+        .decide(asked.approval.unwrap(), ApprovalStatus::Denied);
+    let denied = ask(request(refused, json!([network("three.example.com")])))
+        .await
+        .unwrap();
+    assert_eq!(
+        (denied.effect, codes(&denied)),
+        (Effect::Deny, vec!["approval_denied".to_owned()])
+    );
+    k.stop().await;
+}
+
+/// A call on a closed session is refused, and audited; an unknown session
+/// is not found.
+#[tokio::test]
+async fn a_closed_session_refuses_calls() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let req = request(CallId::new(), json!([execute(&["test"], "none")]));
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.effect, codes(&d)),
+        (Effect::Deny, vec!["envelope_expired".to_owned()])
+    );
+    assert!(d.audit_seq > 0);
+    assert!(matches!(
+        k.svc
+            .authorize(Principal::Harness, SessionId::new(), req, now())
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    k.stop().await;
+}
+
+/// One outcome per call: the same report again gets the same answer, a
+/// different one a conflict. An outcome for a call that was not allowed is
+/// kept as evidence, and a closed session still takes a late outcome.
+#[tokio::test]
+async fn outcomes_are_recorded_once_and_kept_for_calls_that_were_not_allowed() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let allowed = CallId::new();
+    let asked = CallId::new();
+    let late = CallId::new();
+    for (call, action) in [
+        (allowed, execute(&["test"], "none")),
+        (asked, network("api.example.com")),
+        (late, execute(&["build"], "none")),
+    ] {
+        k.svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(call, json!([action])),
+                now(),
+            )
+            .await
+            .unwrap();
+    }
+    let outcome = |r: OutcomeReport| k.svc.record_outcome(Principal::Harness, id, r, now());
+    let ack = outcome(report(allowed, OutcomeStatus::Succeeded))
+        .await
+        .unwrap();
+    assert!(ack.recorded && ack.authorized);
+    assert_eq!(
+        outcome(report(allowed, OutcomeStatus::Succeeded))
+            .await
+            .unwrap(),
+        ack
+    );
+    assert!(matches!(
+        outcome(report(allowed, OutcomeStatus::Failed)).await,
+        Err(SessionError::OutcomeConflict(c)) if c == allowed
+    ));
+    let ran_anyway = outcome(report(asked, OutcomeStatus::Succeeded))
+        .await
+        .unwrap();
+    assert!(!ran_anyway.authorized);
+    assert!(matches!(
+        outcome(report(CallId::new(), OutcomeStatus::Succeeded)).await,
+        Err(SessionError::CallNotFound(_))
+    ));
+    let mut too_much = report(late, OutcomeStatus::Succeeded);
+    too_much.evidence = vec![
+        andromeda_core::Evidence {
+            kind: "test_report".into(),
+            summary: "ok".into(),
+            attributes: BTreeMap::new(),
+        };
+        17
+    ];
+    assert!(matches!(
+        outcome(too_much).await,
+        Err(SessionError::BadRequest(_))
+    ));
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let mut long = report(late, OutcomeStatus::Failed);
+    long.error = Some("x".repeat(2000));
+    assert!(outcome(long).await.unwrap().authorized);
+    let view = k.view(id).await;
+    let kept = view.recent_calls.iter().find(|c| c.call == late).unwrap();
+    assert_eq!(kept.outcome, Some(OutcomeStatus::Failed));
+    k.stop().await;
+}
+
+/// The executor finds the allowed `Execute` as it was decided, with the
+/// egress snapshot for an `allowlist` run, and can start it only once,
+/// also after a restart.
+#[tokio::test]
+async fn an_authorized_execute_runs_once_even_across_a_restart() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let run = CallId::new();
+    let read = CallId::new();
+    let asked = CallId::new();
+    let action = execute(&["fetch"], "allowlist");
+    for (call, a) in [
+        (run, action.clone()),
+        (read, json!({"kind":"read_file","path":"/workspace/README"})),
+        (asked, network("api.example.com")),
+    ] {
+        k.svc
+            .authorize(Principal::Harness, id, request(call, json!([a])), now())
+            .await
+            .unwrap();
+    }
+    let lookup = |k: &Kernel, call| {
+        let svc = k.svc.clone();
+        async move { svc.authorized_execute(id, call, now()).await.unwrap() }
+    };
+    let ExecLookup::Found(found) = lookup(&k, run).await else {
+        panic!("the call is not runnable");
+    };
+    assert_eq!(serde_json::to_value(&found.action).unwrap(), action);
+    assert_eq!(
+        found.constraints.network,
+        andromeda_core::NetworkNeed::Allowlist
+    );
+    assert!(found.envelope_valid);
+    assert_eq!(found.consumed_by, None);
+    assert!(
+        found.egress_hosts.iter().any(|h| h == "github.com:443"),
+        "{:?}",
+        found.egress_hosts
+    );
+    assert_eq!(lookup(&k, read).await, ExecLookup::NoExecute);
+    assert_eq!(lookup(&k, asked).await, ExecLookup::NotAllowed);
+    assert_eq!(lookup(&k, CallId::new()).await, ExecLookup::NotFound);
+    assert!(
+        k.svc
+            .consume_execute(id, run, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !k.svc
+            .consume_execute(id, run, "exec-2".into(), now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !k.svc
+            .consume_execute(id, read, "exec-3".into(), now())
+            .await
+            .unwrap()
+    );
+    k.stop().await;
+
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(
+        !k.svc
+            .consume_execute(id, run, "exec-4".into(), now())
+            .await
+            .unwrap()
+    );
+    let ExecLookup::Found(found) = lookup(&k, run).await else {
+        panic!("the call is gone");
+    };
+    assert_eq!(found.consumed_by.as_deref(), Some("exec-1"));
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let ExecLookup::Found(found) = lookup(&k, run).await else {
+        panic!("the closed session lost the call");
+    };
+    assert!(!found.envelope_valid);
+    k.stop().await;
+}
+
+/// A model request on a route the envelope grants holds its upper bound in
+/// the ledger before it goes out; an execution holds its bound when it starts.
+#[tokio::test]
+async fn model_calls_and_executions_reserve_before_they_run() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let bound = Usage {
+        requests: 1,
+        tokens_out: 4096,
+        ..Usage::default()
+    };
+    let local = "local".parse().unwrap();
+    let ModelCallGrant::Allowed { ticket, .. } = k
+        .svc
+        .model_call(id, &local, "small", bound.clone(), now())
+        .await
+        .unwrap()
+    else {
+        panic!("the routed model was refused");
+    };
+    assert_eq!(k.view(id).await.usage, bound);
+    ticket
+        .settle(tokens(10), SettledBy::Gateway, now())
+        .await
+        .unwrap();
+    assert_eq!(k.view(id).await.usage, tokens(10));
+    assert!(matches!(
+        k.svc
+            .model_call(id, &local, "unrouted", bound, now())
+            .await
+            .unwrap(),
+        ModelCallGrant::Denied(_)
+    ));
+    let call = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let wall = Usage {
+        wall_seconds: 60,
+        ..Usage::default()
+    };
+    let ticket = k
+        .svc
+        .exec_started(id, call, wall.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(k.view(id).await.usage.wall_seconds, 60);
+    ticket
+        .settle(Usage::default(), SettledBy::Executor, now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        k.svc.exec_started(id, CallId::new(), wall, now()).await,
+        Err(SessionError::CallNotFound(_))
+    ));
     k.stop().await;
 }
