@@ -84,6 +84,22 @@
    （T03 §4.8：同一 `call`、相同请求体不报冲突）。
 3. 以上都没有 → `session_unresolved`。典型情形是子代理（钩子不触发，T11 F3）。
 
+现状（T09-3，[`session.rs`](../../../crates/andromeda-mcp/src/session.rs)）：`CallContext::resolve_session(工具名, 参数)` 按上面三步返回 `Resolution::Claimed{session, call}`、
+`Resolution::Configured{session}` 或 `session_unresolved`。`input_digest` 与 gate 是同一算法（`sha256(canonical_json)`，`{}` 的摘要由测试锁定）。
+设置了 `ANDROMEDA_SESSION` 时认领请求带 `"session"`（T11 §12 第 18 条的提议，随 #134 加入 T11），应答若是别的会话就不接受、改用本会话自授权；应答里 `call` 为 null 视为没有认领
+（没有 `ANDROMEDA_SESSION` 时即 `session_unresolved`，测试 `an_unscoped_answer_without_a_call_is_unresolved`）；格式不对为 `internal_error`。
+**依赖**：内核的认领端点必须接受 `"session"`；若照 §4.5.4 现有的请求体实现并按 00 §8 `deny_unknown_fields`，心跳、提示、通道进程的每次认领都会得到 400，
+这些表面上的 `andromeda_exec` 都不可用（失败即拒绝）。T03 的认领处理落地之前须先登记这个字段。在那之前未知路由也回 `not_found`，每次调用多一次往返与 200 ms 等待（同样失败即拒绝）。
+复用表（T09-3 评审后）：只有得到 `ask` 的调用才记住——工具先用 `CallContext::call_for(会话, 参数)` 取 `call`（15 分钟内记住的同一会话、同一输入的 `call`，否则新的），
+得到 `ask` 时调用 `remember_call`，执行完成后 `forget_call`；至多记 256 条，满了先丢最旧的。被放行的调用从不记住：内核对已知 `call` 直接返回存着的决定、不重新评估
+（T03 §4.9.2 第 ① 步），记住它会在下一次相同输入时重放过时的 Allow（测试 `an_allowed_call_is_never_reused`）。
+已知局限（T09-3 评审后改写）：未设 `ANDROMEDA_SESSION` 的多会话进程（`serve --web`）里，认领不带作用域，应答里的会话原样采纳。钩子已放行、尚未被认领的调用
+（钩子与工具之间的毫秒级竞态，或 LISA 在 Pre 之后放弃了这次调用），可能在 120 秒内被另一个会话以逐字节相同的参数认领走——包括钩子看不到的调用方：
+子代理、任务引擎（T11 F3）。后果是那份已授权的输入以父会话的授权执行至多一次，父会话那次调用随后 404、以 `session_unresolved` 失败。
+所以“子代理的调用得到 `session_unresolved`”（§6）只对没有可认领的同参数调用时成立。根因与 T11-9 执行垫片的 hint 认领相同（T11 §4.8.1）：
+在 L9 让钩子载荷带 `tool_use_id`/`parent_session_id` 之前，没有按调用区分的身份；服务端把认领限定在调用方会话（T11 §12 第 18 条）也只能用于设了会话的进程。
+另：心跳、提示、通道这类单会话进程里的子代理继承 `ANDROMEDA_SESSION`，归到 `Configured`、可以用该会话的授权；这些会话从创建起就带污点（T11 §4.7），可以接受。
+
 ### 4.4 通用约定
 
 #### 4.4.1 结果格式
@@ -157,8 +173,10 @@ LISA 把它当作抛出的错误交给模型（§3）。
 | `andromedad_unreachable`、`api_version_mismatch`、`internal_error`、`timeout_local` | `Andromeda is unavailable (<reason>). Do not retry in a loop; tell the user.` |
 
 现状（T09-2）：`failure()` 按上表逐码生成文本（测试 `every_error_code_gets_its_hint` 逐行锁定）；不认识的码按最后一行处理。
-`details` 在提示和附加 JSON 里都去掉 `digest`、`subject`、`challenge`、`decided_by`（任意层级，§4.7）。`ApiError` 无状态码且无错误码时记为 `andromedad_unreachable`，
-5xx 无错误码记为 `internal_error`，其余无错误码记为 `bad_request`。
+`details` 在提示和附加 JSON 里都去掉 `digest`、`subject`、`challenge`、`decided_by`（任意层级，§4.7）。`ApiError` 无状态码且无错误码时记为 `internal_error`
+（T10-10 评审后改：原为 `andromedad_unreachable`，但没有码就说明不了“什么都没发出去”，可能已经执行的请求不能告诉模型“不可达”），
+5xx 无错误码记为 `internal_error`，其余无错误码记为 `bad_request`。`<reason>` 是 `ApiError.message`，按约定写给模型看：只写原因，不含给操作员的建议
+（`sudo …`、“Retry”、`andromeda doctor`）；CLI 的适配器为本地失败各配一句专门的说明（§5、T10 §4.6.8）。
 
 JSON-RPC 层错误只用于协议问题：解析失败 `-32700`；未知工具名或参数不是对象 `-32602`。
 每次 `tools/call` 至多 50 s：可续的操作（执行、应用）在 45 s 时返回中间状态；不可续的到 50 s 返回 `timeout_local`。
@@ -384,6 +402,9 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   - `Config` 的 `Debug` 只打印令牌个数。`ControlApi` 目前只有“请求 → 应答体”，T09-5 需要扩展：`/v2/exec` 的 NDJSON 流与 §4.4.4 的 50 秒期限。
 - `notifications/cancelled{requestId}`：中止对应任务；执行类同时 `POST /v2/exec/{id}/signal TERM`；应用类只放弃等待，内核侧继续（T08 须保证客户端断开不打断应用，§10）。
 - stdin 关闭（LISA 退出）：对仍在运行的执行发 TERM，然后以 0 退出。
+  现状（T10-10 评审后）：进程收到 SIGTERM、SIGINT 或 SIGHUP 时走同一条取消路径：信号线程调用 `Shutdown::cancel_all`（标记所有在途调用、拒绝之后的调用并回 `-32603`，
+  至多等 5 秒），然后以 128 + 信号编号退出。LISA 的 SDK 关闭 stdin 后约 2 秒发 SIGTERM（未对照 SDK 源码核实），`systemctl stop` 向整个 cgroup 发信号；
+  没有这一步，进程直接被杀，执行类工具来不及发 TERM。`serve` 不变，`serve_with` 多收一个 `Shutdown` 句柄。
 - 目标值（M1 实测）：空闲常驻 ≤ 16 MiB；除端点本身外每次调用的额外开销 p99 ≤ 5 ms。
 
 ### 4.9 失败路径
@@ -397,8 +418,10 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | 结果超过 96 KiB | 按 §4.4.3 截断 |
 | 收到非法 JSON-RPC | `-32700`，进程不退出 |
 
-现状（T09-2）：只有“什么都没发出去”的失败（socket 不存在、没有监听者）才重试：`ControlApi` 的实现只在这种情况下报 `andromedad_unreachable`；
+现状（T09-2）：只有“什么都没发出去”的失败（socket 不存在、没有监听者、连接失败或超时）才重试：`ControlApi` 的实现只在这种情况下报 `andromedad_unreachable`；
 交换中途断开、超时、版本不符都不重试，避免同一个请求（例如执行）被内核收到两次（测试 `other_failures_are_not_retried`）。
+T10-10 评审后：交换中途断开（连接关闭、应答不完整、流中断）报 `internal_error`，读写超时报 `timeout_local`，两者的说明都是“结果未知，先查状态再决定是否重来”，
+不说 unreachable，也不叫模型重试（测试 `the_model_reads_reasons_not_operator_advice`）。
 等待重试期间调用被取消则立即返回、不再重试。
 
 ### 4.10 平台差异
@@ -408,11 +431,23 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 ## 5. 配置项
 
 无配置文件。读取的环境变量：`ANDROMEDA_SOCKET`、`ANDROMEDA_SESSION`、`ANDROMEDA_LOG`（00 §6）。上限类数值是编译期常量。
+现状：`ANDROMEDA_LOG` 尚未读取，服务器目前不写日志，只在 stderr 写下文的告警与 panic 位置。
 
 另读取（只用来脱敏，T09-2 评审后补记）：四个网关令牌变量（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`LISA_API_KEY`）与 `LISA_WEB_TOKEN`（T11 §4.2.3）。
-由 `andromeda mcp serve`（T10-10）读进 `Config.tokens`；列表为空时 Web 令牌不会被脱敏，所以 T10-10 负责并有测试锁定。
-同样由 T10-10 负责的 `ControlApi` 适配器（复用 T10 的 UDS 客户端）只能把 `ClientError::is_unreachable()`（什么都没发出去）映射成 `andromedad_unreachable`；
-`EmptyResponse`（请求可能已经发出）不能映射成它，否则执行类请求会被重试。
+
+**分工（T10-10 评审后定案）**：`andromeda-mcp`（T09）是不含传输、HTTP 与异步运行时的库（依赖 `serde_json`、`andromeda-core`、`sha2`）：协议、`ControlApi` 接口、结果格式、错误映射与各工具；
+T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp serve`（T10-10，`crates/andromeda-cli/src/mcp.rs`）：
+
+- `ControlApi` 适配器：在 T10 的 UDS 客户端上实现。只有 `ClientError::is_unreachable()`（什么都没发出去）映射成 `andromedad_unreachable`；
+  请求可能已经发出的失败（`EmptyResponse` 等）映射成 `internal_error`，读写超时映射成 `timeout_local`，本地拼不出请求（`Request`）映射成 `internal_error`；
+  每种都配一句写给模型的说明，不用客户端自己那段给操作员的文字。
+- `Config.tokens`：从上面五个变量取值（至少 16 字节）；没有 `LISA_WEB_TOKEN` 时在 stderr 告警（上游 L2 改动会让 LISA 的 `childEnv()` 去掉它，届时只剩 `agw_` 模式兜底）。
+- `Config.session`（`ANDROMEDA_SESSION`；`ANDROMEDA_LISA_SURFACE=web` 时忽略并告警，`serve --web` 里的子代理因此不会在某个配置的会话里自授权）与版本号。
+- panic hook：只打印位置，不打印消息（消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志，不经脱敏）。
+- 信号：SIGTERM、SIGINT、SIGHUP 经 `Shutdown::cancel_all` 取消在途调用（§4.8）。
+
+现状（T10-10）：以上均已实现，测试 `only_failures_before_sending_are_unreachable`、`the_model_reads_reasons_not_operator_advice`、
+`the_token_list_comes_from_the_five_variables`、`a_missing_web_token_is_warned_about`、`a_panic_reports_only_its_location`、`mcp_serve_ends_on_a_signal_after_cancelling` 锁定。
 
 ## 6. 测试计划
 
@@ -423,17 +458,17 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | 协议 | 未知版本回应 `2025-06-18`；批量请求被拒；`ping`；取消正在等待的执行与应用 |
 | 集成（桩 andromedad） | 认领三条路径（钩子已授权、`ANDROMEDA_SESSION`、无法确定）；执行的流式、`exec_wait` 游标、`exec_signal`、超过 45 s；应用超过 45 s 后用 `change_status` 取得结果；`whoami` 为 operator 时拒绝 |
 | 一致性（真实 LISA 客户端） | 用固定版本 LISA 的 `node_modules` 里的 SDK 写一个 Node 脚本：连接、列工具、逐个调用；断言 LISA 看到的名字是 `mcp__andromeda__*`、没有输出 schema 校验失败、协议版本协商成功、错误以抛出的 `Error` 文本出现 |
-| 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；子代理里的调用得到 `session_unresolved` |
+| 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；`serve --web` 里子代理的调用（没有可认领的同参数调用时）得到 `session_unresolved`（§4.3 的已知局限） |
 
 ## 7. 工作分解
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
-| T09-1 | crate 骨架；stdio JSON-RPC；`initialize`、版本协商、`tools/list`、`ping`、取消 | T10-10 | M1 | 3 人日 |
-| T09-2 | 复用 T10 的 UDS 客户端；`whoami` 自检；错误映射；围栏外置；截断；令牌扫描 | T09-1、T10-2 | M1 | 2 人日 |
+| T09-1 | crate 骨架；stdio JSON-RPC；`initialize`、版本协商、`tools/list`、`ping`、取消 | — | M1 | 3 人日 |
+| T09-2 | `ControlApi` 接口；`whoami` 自检；错误映射；围栏外置；截断；令牌扫描（UDS 适配器与令牌列表归 T10-10，§5） | T09-1 | M1 | 2 人日 |
 | T09-3 | 会话确定（认领、`ANDROMEDA_SESSION`、复用表） | T03 认领端点、T11-6 | M1 | 1.5 人日 |
 | T09-4 | 查询类：`posture`、`usage`、`approval_status`、`models_list`、`models_probe` | T05-13、T07、F04 | M1 | 2 人日 |
-| T09-5 | `exec`、`exec_wait`、`exec_signal`、执行表 | T06 `/v2/exec` | M1 | 3 人日 |
+| T09-5 | `exec`、`exec_wait`、`exec_signal`、执行表；`ControlApi` 扩展：NDJSON 流与按调用计的截止时间（§4.4.4 的 50 秒；现在只有客户端按请求的上限：连接 5 秒、应答 30 秒，阻塞的请求期间也察觉不到取消） | T06 `/v2/exec` | M1 | 3 人日 |
 | T09-6 | 变更与代际：`describe`、`change_*`、`generation_*`、`rollback_request` | T08-5 至 T08-12 | M2 | 3 人日 |
 | T09-7 | 代际工具暴露 | T08-2、T02/T08 的授权生成 | M2 | 3 人日 |
 | T09-8 | Golden、一致性与安全测试 | T09-1 至 T09-7 | M1–M2 | 3 人日 |

@@ -1,22 +1,82 @@
-FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS debian-base
+# images/linux/Containerfile: the Linux images (T12). Build it through
+# images/linux/build.sh; the context is the repository root, filtered by the
+# root .dockerignore.
+#
+# Pins (docs/development/supply-chain.md): both FROM images are pinned by
+# digest. Docker Hub keeps superseded digests, so the risk is staleness (missed
+# security updates), not the fedora-bootc "manifest unknown" failure. Refresh
+# them through the pin automation (T12-7), not by hand.
+
+# snapshot.debian.org timestamp for every apt install below (Tier B, weekly).
 ARG DEBIAN_SNAPSHOT=20261201T000000Z
+# The Node and LISA pins come only from integrations/lisa/lisa.lock.toml (via
+# scripts/read-lock.py). They have no defaults: a build without them fails.
+ARG NODE_VERSION
+ARG NODE_SHA256_AMD64
+ARG NODE_SHA256_ARM64
+ARG LISA_REPO
+ARG LISA_TAG
+ARG LISA_COMMIT
+ARG LISA_VERSION
+# Computed by build.sh (T12 §4.6).
+ARG ANDROMEDA_VERSION=0.0.0-unknown
+ARG GIT_SHA=unknown
+ARG BUILD_ID=unknown
+ARG SOURCE_DATE_EPOCH=0
+
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS debian-base
+ARG DEBIAN_SNAPSHOT
+SHELL ["/bin/bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c"]
 ENV LANG=C.UTF-8
-RUN rm /etc/apt/sources.list.d/debian.sources \
- && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/%s/ trixie main\n' "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list
+COPY --chmod=0755 images/linux/scripts/apt-sources.sh /usr/local/sbin/andromeda-apt-sources
+# Build-time apt reads the snapshot; the shipped image switches back to the
+# rolling mirrors in its last step.
+RUN andromeda-apt-sources snapshot "$DEBIAN_SNAPSHOT"
+
+FROM docker.io/library/rust:1.100.1-trixie@sha256:b374c4920d0fe1b53f8f6159590c7c9cdfa1ed7e0c1528eee734c82df0e31771 AS rust-builder
+ARG TARGETARCH
+SHELL ["/bin/bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c"]
+# cargo-auditable embeds each binary's dependency list for the SBOM (T12 §4.13).
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    cargo install --locked cargo-auditable@0.7.8
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY integrations/lisa ./integrations/lisa
+COPY tests/mock-upstream ./tests/mock-upstream
+COPY tests/tools ./tests/tools
+# The base image carries exactly the toolchain rust-toolchain.toml names;
+# RUSTUP_TOOLCHAIN stops rustup from downloading the clippy and rustfmt
+# components that file also lists. andromeda-init (T04-7) is built as soon as
+# the workspace has a binary of that name.
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=andromeda-target-${TARGETARCH},target=/src/target,sharing=locked \
+    channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) \
+ && test "$channel" = "$RUST_VERSION" \
+ && export RUSTUP_TOOLCHAIN="$channel" \
+ && bins=(andromeda andromedad andromeda-sandbox) \
+ && metadata=$(cargo metadata --no-deps --format-version 1 --locked) \
+ && if grep -q '"kind":\["bin"\],"crate_types":\["bin"\],"name":"andromeda-init"' <<<"$metadata"; then \
+      bins+=(andromeda-init); \
+    fi \
+ && cargo auditable build --release --locked "${bins[@]/#/--bin=}" \
+ && install -d -m 0755 /out \
+ && for bin in "${bins[@]}"; do install -m 0755 "target/release/$bin" /out/; done
 
 FROM debian-base AS node
 ARG TARGETARCH
 ARG NODE_VERSION
 ARG NODE_SHA256_AMD64
 ARG NODE_SHA256_ARM64
-RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates curl git xz-utils \
- && case "$TARGETARCH" in amd64) arch=x64; digest="$NODE_SHA256_AMD64";; arm64) arch=arm64; digest="$NODE_SHA256_ARM64";; *) exit 2;; esac \
- && curl --fail --location --retry 3 --output /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.xz" \
- && printf '%s  /tmp/node.tar.xz\n' "$digest" | sha256sum --check --strict \
- && mkdir /opt/node && tar xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node \
- && test "$(/opt/node/bin/node --version)" = "v${NODE_VERSION}" && rm /tmp/node.tar.xz
+RUN apt-get update \
+ && apt-get install --no-install-recommends -y ca-certificates curl git xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=bind,source=images/linux/scripts/fetch-node.sh,target=/tmp/fetch-node.sh \
+    sh /tmp/fetch-node.sh "$NODE_VERSION" "$TARGETARCH" "$NODE_SHA256_AMD64" "$NODE_SHA256_ARM64" /opt/node
 ENV PATH=/opt/node/bin:$PATH
 
+# T11 §4.2.1 build stage. The G-E1 checks (T11-2) run here: the tag must name
+# the pinned commit and the build must not modify tracked sources.
 FROM node AS lisa-build
 ARG LISA_REPO
 ARG LISA_TAG
@@ -27,6 +87,7 @@ RUN git clone --depth 1 --branch "$LISA_TAG" "$LISA_REPO" . \
  && npm ci --no-audit --no-fund && npm run build \
  && git diff --exit-code HEAD
 
+# Runtime stage: production dependencies only, no install scripts.
 FROM node AS lisa
 WORKDIR /opt/lisa
 COPY --from=lisa-build /src/lisa/package.json /src/lisa/package-lock.json ./
@@ -35,7 +96,9 @@ COPY --from=lisa-build /src/lisa/dist ./dist
 COPY --from=lisa-build /src/lisa/contracts ./contracts
 COPY --from=lisa-build /src/lisa/src/web/assets ./src/web/assets
 
-FROM debian-base AS os-cli
+# The M0 measurement base (T12-1), kept minimal so the footprint calibration
+# in tests/footprint/budgets.toml stays comparable. Not a shipped image.
+FROM debian-base AS measure-base
 ARG LISA_VERSION
 RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
@@ -47,9 +110,111 @@ COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
 RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
  && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current
 
-FROM os-cli AS measure-lisa
+FROM measure-base AS measure-lisa
 USER lisa
 WORKDIR /workspace
 ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production PATH=/usr/lib/andromeda/node/bin:$PATH
 ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]
+
+# The cli operating-system layers (packages, accounts, Node, LISA). They hold
+# no Andromeda file, so a code change never invalidates them (T12 §4.2).
+FROM debian-base AS os-cli
+RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
+    apt-get update \
+ && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/cli.txt | xargs apt-get install --no-install-recommends -y \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+# Accounts (00 §2.2, T12 §4.4). The numbers are defaults a build may move; the
+# code looks accounts up by name only. Every account is created locked (no
+# password); only agent has a shell, the one the executor runs commands with.
+ARG UID_ANDROMEDA=950
+ARG UID_LISA=951
+ARG GID_OPERATORS=952
+ARG GID_WS=953
+ARG UID_AGENT=1000
+RUN groupadd --system --gid "$UID_ANDROMEDA" andromeda \
+ && groupadd --system --gid "$UID_LISA" lisa \
+ && groupadd --system --gid "$GID_OPERATORS" andromeda-operators \
+ && groupadd --system --gid "$GID_WS" andromeda-ws \
+ && groupadd --gid "$UID_AGENT" agent \
+ && useradd --system --no-log-init --uid "$UID_ANDROMEDA" --gid andromeda --groups lisa,andromeda-ws \
+      --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin andromeda \
+ && useradd --system --no-log-init --uid "$UID_LISA" --gid lisa --groups andromeda-ws \
+      --home-dir /var/lib/andromeda/lisa/.home --no-create-home --shell /usr/sbin/nologin lisa \
+ && useradd --no-log-init --uid "$UID_AGENT" --gid agent --groups andromeda-ws \
+      --home-dir /workspace/.home --no-create-home --shell /bin/bash agent \
+ && install -d -m 0755 -o root -g root /usr/lib/andromeda \
+ && install -d -m 0750 -o root -g andromeda /etc/andromeda \
+ && install -d -m 0755 -o andromeda -g andromeda /var/lib/andromeda \
+ && install -d -m 2775 -o agent -g andromeda-ws /workspace
+# The state volume and the workspace stay empty mount points: the image never
+# writes into either (00 §3.3); andromeda-init and andromedad initialize them.
+# No VOLUME: orchestrators ignore it and Docker would create anonymous volumes.
+# LISA_VERSION is declared only here, so a LISA bump keeps the apt layer cached.
+ARG LISA_VERSION
+COPY --from=node /opt/node /usr/lib/andromeda/node
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
+# T11's npm shims exec /usr/bin/npm; the bundled npm keeps its global prefix
+# under the read-only /usr/lib/andromeda/node.
+RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
+ && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current \
+ && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
+ && ln -s /usr/lib/andromeda/node/bin/npm /usr/bin/npm \
+ && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx
+
+# Every Andromeda file, staged in the 00 §3.1 layout so the final image adds
+# them with one COPY: a code change rebuilds one layer. The filtered context is
+# mounted as the repository root; stage-andromeda.sh reports by name every
+# source that does not exist yet instead of failing.
+FROM debian-base AS payload-cli
+ARG ANDROMEDA_VERSION
+ARG GIT_SHA
+ARG BUILD_ID
+ARG SOURCE_DATE_EPOCH
+ARG DEBIAN_SNAPSHOT
+ARG NODE_VERSION
+ARG LISA_TAG
+ARG TARGETARCH
+COPY --from=rust-builder /out/ /stage/
+RUN --mount=type=bind,target=/src \
+    sh /src/images/linux/scripts/stage-andromeda.sh --profile cli --arch "$TARGETARCH" \
+      --stage /stage --src /src --dest /out
+
+FROM os-cli AS cli
+ARG ANDROMEDA_VERSION
+ARG GIT_SHA
+ARG BUILD_ID
+ARG DEBIAN_SNAPSHOT
+ARG NODE_VERSION
+ARG LISA_TAG
+COPY --from=payload-cli /out/ /
+# The payload stage has no accounts, so the configuration directory gets its
+# group here (00 §3.1: 0750 root:andromeda). `andromedad --check` then
+# validates the deployment file, the accounts and the empty state volume, and
+# a broken configuration fails the build (T04 §4.2, T12 §4.14). Last, apt goes
+# back to the rolling mirrors for boot-time [[apt]] installs (T12 §4.12).
+RUN chown root:andromeda /etc/andromeda && chmod 0750 /etc/andromeda \
+ && /usr/bin/andromedad --check --config /etc/andromeda/andromedad.toml \
+ && andromeda-apt-sources rolling && rm /usr/local/sbin/andromeda-apt-sources
+LABEL org.opencontainers.image.title="Andromeda (cli)" \
+      org.opencontainers.image.version="${ANDROMEDA_VERSION}" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.source="https://github.com/oratis/Andromeda" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.base.name="docker.io/library/debian:trixie-slim" \
+      io.andromeda.profile="cli" \
+      io.andromeda.build-id="${BUILD_ID}" \
+      io.andromeda.debian-snapshot="${DEBIAN_SNAPSHOT}" \
+      io.andromeda.node-version="${NODE_VERSION}" \
+      io.andromeda.lisa-version="${LISA_TAG}" \
+      io.andromeda.state-volume="/var/lib/andromeda" \
+      io.andromeda.workspace-volume="/workspace"
+# Proves only that the control interface answers. Not `doctor` (it probes
+# providers: egress and cost), and an emergency stop is not unhealthy (T12 §4.6).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["/usr/bin/andromeda", "--quiet", "whoami"]
+STOPSIGNAL SIGTERM
+# PID 1 runs as root and drops to the andromeda account for andromedad (T04
+# §4.11). No CMD, no EXPOSE: every listener is on loopback (00 §4.2).
+ENTRYPOINT ["/usr/bin/andromeda-init"]

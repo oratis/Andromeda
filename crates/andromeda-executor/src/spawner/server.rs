@@ -17,7 +17,8 @@ use rustix::process::{DumpableBehavior, umask};
 use rustix::thread::{CapabilitySet, Gid, Uid};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
@@ -29,9 +30,9 @@ use crate::proto::Direction;
 use crate::proto::{
     Account, Attached, CapabilitiesUpdate, CapsReport, CgroupReport, ClientMessage,
     EgressFilterReport, ErrorCode, ErrorMessage, Exit, Frame, HelloOk, HelperCapabilities,
-    HelperInfo, HelperLimits, HelperMessage, LandlockReport, ListOk, LiveSpawn, NamespacesReport,
-    PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult, ShapeError, SpawnId,
-    SpawnKind, SpawnRequest, SpawnState,
+    HelperInfo, HelperLimits, HelperMessage, KillAllOk, LandlockReport, ListOk, LiveSpawn,
+    NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
+    ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
 
 /// H12: live processes.
@@ -48,7 +49,15 @@ pub struct HelperState {
     pub(super) profiles: ProfileSet,
     pub(super) private_dir: PathBuf,
     pub(super) launcher: PathBuf,
-    pub(super) capabilities: HelperCapabilities,
+    /// The report before the selftest: what startup found.
+    base_capabilities: HelperCapabilities,
+    /// The report with the latest selftest applied.
+    capabilities: Mutex<HelperCapabilities>,
+    /// Pushed to every control connection as `capabilities_changed`.
+    changes: broadcast::Sender<HelperCapabilities>,
+    /// One selftest at a time.
+    selftest: tokio::sync::Mutex<()>,
+    pub(super) cgroups: Option<super::cgroup::Cgroups>,
     info: HelperInfo,
     registry: Mutex<Registry>,
 }
@@ -67,6 +76,10 @@ pub(super) struct Entry {
     pub(super) pid: u32,
     started_at: DateTime<Utc>,
     pub(super) attached: bool,
+    /// Set by `kill_all`. The supervision watches it before and after
+    /// `execve`, so the flag reaches the spawn without the control channel
+    /// (which standard input can fill).
+    pub(super) kill: watch::Sender<bool>,
     pub(super) control: Option<mpsc::Sender<ProcControl>>,
     pub(super) exit: Option<Exit>,
 }
@@ -93,6 +106,34 @@ impl HelperState {
             });
         }
         Ok(())
+    }
+
+    /// The current capability report (T06 §4.3.3).
+    pub(super) fn capabilities(&self) -> HelperCapabilities {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Rerun the selfcheck (§4.5.4) against the startup report, keep the
+    /// result and push it to the control connections if it changed.
+    pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
+        let _one = self.selftest.lock().await;
+        let next = super::selftest::run(self, &self.base_capabilities).await;
+        let changed = {
+            let mut current = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = *current != next;
+            current.clone_from(&next);
+            changed
+        };
+        if changed {
+            let _ = self.changes.send(next.clone());
+        }
+        next
     }
 
     /// Run H2–H12 and reserve the spawn id. On success the entry exists
@@ -168,6 +209,7 @@ impl HelperState {
                 pid: 0,
                 started_at: Utc::now(),
                 attached: true,
+                kill: watch::Sender::new(false),
                 control: Some(control),
                 exit: None,
             },
@@ -201,6 +243,104 @@ impl HelperState {
         } else {
             registry.entries.remove(&id);
         }
+    }
+
+    /// `kill_all` (T06 §4.12.8): freeze new spawns if asked, kill every
+    /// live spawn of `accounts` through its cgroup or process group, wait
+    /// until each of them has exited or failed to start, then sweep each
+    /// account with `killall` (at least once, whatever `/proc` shows) until
+    /// nothing of it is left or two seconds have passed.
+    ///
+    /// A spawn still starting is killed too: before its launcher starts,
+    /// or while the helper waits for its status, by killing the launcher,
+    /// which has not been reaped yet, so its PID is still its own. The
+    /// counts are `None` when `/proc` cannot show the account's processes.
+    pub(super) async fn kill_all(&self, accounts: &[Account], block_new: bool) -> KillAllOk {
+        let marked: Vec<SpawnId> = {
+            let mut registry = self.registry();
+            if block_new {
+                registry.blocked.extend(accounts.iter().copied());
+            }
+            registry
+                .entries
+                .iter()
+                .filter(|(_, e)| accounts.contains(&e.account) && e.exit.is_none())
+                .map(|(id, e)| {
+                    e.kill.send_replace(true);
+                    *id
+                })
+                .collect()
+        };
+        let killed_spawns = u32::try_from(marked.len()).unwrap_or(u32::MAX);
+        self.settle(&marked, KILL_SETTLE).await;
+        let (mut swept, mut remaining) = (Some(0_usize), Some(0_usize));
+        for account in accounts {
+            let target = self.accounts.spawnable(*account);
+            let first = processes_of(target.uid);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let left = loop {
+                self.killall(target.uid, target.gid).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                match processes_of(target.uid) {
+                    Ok(alive) if alive.is_empty() => break Ok(0),
+                    Ok(alive) if Instant::now() >= deadline => break Ok(alive.len()),
+                    Ok(alive) => kill_by_pidfd(target.uid, &alive),
+                    Err(err) => break Err(err),
+                }
+            };
+            swept = swept.zip(first.ok()).map(|(s, f)| s + f.len());
+            remaining = remaining.zip(left.ok()).map(|(r, l)| r + l);
+        }
+        let count = |n: Option<usize>| n.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        KillAllOk {
+            accounts: accounts.to_vec(),
+            killed_spawns,
+            swept_pids: count(swept),
+            remaining: count(remaining),
+            blocked: block_new,
+        }
+    }
+
+    /// Wait until every spawn in `ids` has exited or failed to start (its
+    /// entry is gone or holds an exit), at most `limit`.
+    async fn settle(&self, ids: &[SpawnId], limit: Duration) {
+        let deadline = Instant::now() + limit;
+        loop {
+            let pending = {
+                let registry = self.registry();
+                ids.iter()
+                    .any(|id| registry.entries.get(id).is_some_and(|e| e.exit.is_none()))
+            };
+            if !pending || Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// One `andromeda-sandbox killall` run as `uid`.
+    async fn killall(&self, uid: u32, gid: u32) {
+        let _ = tokio::process::Command::new(&self.launcher)
+            .arg("killall")
+            .arg(uid.to_string())
+            .arg(gid.to_string())
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+
+    /// A receiver of the spawn's kill flag. Without an entry nothing can
+    /// mark the spawn any more, and the receiver never fires.
+    pub(super) fn kill_watch(&self, id: &SpawnId) -> watch::Receiver<bool> {
+        self.registry().entries.get(id).map_or_else(
+            || watch::Sender::new(false).subscribe(),
+            |e| e.kill.subscribe(),
+        )
+    }
+
+    pub(super) fn unblock(&self, accounts: &[Account]) {
+        self.registry().blocked.retain(|a| !accounts.contains(a));
     }
 
     fn list(&self) -> Vec<LiveSpawn> {
@@ -256,8 +396,12 @@ pub fn main(config_path: &Path) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        notify_ready();
         let state = Arc::new(state);
+        // Step 6: the selfcheck needs the spawn path and so the runtime. It
+        // runs before the first connection is accepted, under the narrowed
+        // capability sets every later spawn inherits.
+        state.refresh_capabilities().await;
+        notify_ready();
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -270,6 +414,148 @@ pub fn main(config_path: &Path) -> ExitCode {
             }
         }
     })
+}
+
+/// How long `kill_all` waits for the spawns it marked to end. A starting
+/// one ends as soon as its launcher is killed; a running one after its
+/// pipes drain and its cgroup is removed (two seconds each at most).
+const KILL_SETTLE: Duration = Duration::from_secs(10);
+
+/// The real UID of `pid` and whether it is a zombie; `Ok(None)` when the
+/// process is gone.
+fn process_uid(pid: u32) -> std::io::Result<Option<(u32, bool)>> {
+    let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(str::trim)
+    };
+    let zombie = field("State:").is_some_and(|s| s.starts_with('Z'));
+    let real = field("Uid:")
+        .and_then(|ids| ids.split_whitespace().next()?.parse::<u32>().ok())
+        .ok_or_else(|| std::io::Error::other(format!("/proc/{pid}/status has no Uid")))?;
+    Ok(Some((real, zombie)))
+}
+
+/// Whether `/proc` hides other users' processes from this one (`hidepid`
+/// other than 0): the helper has no `CAP_SYS_PTRACE` after step 7, so a
+/// listing would silently miss the tool account's processes.
+fn proc_hides_processes() -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    mounts.lines().any(|line| {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let Some(sep) = fields.iter().position(|f| *f == "-") else {
+            return false;
+        };
+        fields.get(4) == Some(&"/proc")
+            && fields.get(sep + 1) == Some(&"proc")
+            && fields.get(sep + 3).is_some_and(|opts| {
+                opts.split(',').any(|o| {
+                    o.strip_prefix("hidepid=")
+                        .is_some_and(|v| v != "0" && v != "off")
+                })
+            })
+    })
+}
+
+/// Live (non-zombie) processes whose real UID is `uid`.
+///
+/// # Errors
+/// `/proc` cannot be listed, hides processes (`hidepid`), or a process's
+/// status cannot be read: the count would be a guess, so there is none.
+pub fn processes_of(uid: u32) -> std::io::Result<Vec<u32>> {
+    if proc_hides_processes() {
+        return Err(std::io::Error::other("/proc is mounted with hidepid"));
+    }
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some((real, zombie)) = process_uid(pid)?
+            && real == uid
+            && !zombie
+        {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
+}
+
+/// Root's own fallback for what `killall` missed (the `killall` process
+/// runs as the target and can be killed by it): open a pidfd, confirm the
+/// UID of the process it pins, and signal through the pidfd. A PID reused
+/// before `pidfd_open` fails the UID check; one reused after it is not
+/// what the pidfd names, and the signal goes nowhere.
+fn kill_by_pidfd(uid: u32, pids: &[u32]) {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    for pid in pids {
+        let Some(raw) = Pid::from_raw(i32::try_from(*pid).unwrap_or(0)) else {
+            continue;
+        };
+        let Ok(fd) = pidfd_open(raw, PidfdFlags::empty()) else {
+            continue;
+        };
+        if matches!(process_uid(*pid), Ok(Some((real, _))) if real == uid) {
+            let _ = pidfd_send_signal(&fd, Signal::KILL);
+        }
+    }
+}
+
+/// Startup step 4: clear processes a previous helper left behind, and
+/// log what was found, killed and left.
+fn sweep_at_startup(launcher: &Path, accounts: &Accounts) {
+    for account in [&accounts.tool, &accounts.harness] {
+        let found = processes_of(account.uid);
+        for round in 0..3 {
+            let _ = std::process::Command::new(launcher)
+                .arg("killall")
+                .arg(account.uid.to_string())
+                .arg(account.gid.to_string())
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .status();
+            std::thread::sleep(Duration::from_millis(20));
+            match processes_of(account.uid) {
+                Ok(alive) if alive.is_empty() => break,
+                Ok(alive) if round < 2 => kill_by_pidfd(account.uid, &alive),
+                _ => break,
+            }
+        }
+        match (found, processes_of(account.uid)) {
+            (Ok(found), Ok(left)) => {
+                if !found.is_empty() || !left.is_empty() {
+                    eprintln!(
+                        "andromeda-sandbox spawner: startup sweep of {}: {} processes found {:?}, {} left {:?}",
+                        account.name,
+                        found.len(),
+                        found,
+                        left.len(),
+                        left
+                    );
+                }
+            }
+            (found, left) => eprintln!(
+                "andromeda-sandbox spawner: startup sweep of {}: /proc cannot show its processes ({}), killall ran regardless",
+                account.name,
+                found
+                    .err()
+                    .or(left.err())
+                    .map_or_else(String::new, |e| e.to_string())
+            ),
+        }
+    }
 }
 
 fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixListener), String> {
@@ -315,7 +601,9 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         },
     );
 
-    // Step 4 (sweep of a previous instance's processes) arrives with T06-8.
+    // Step 4: clear what a previous instance left.
+    let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    sweep_at_startup(&launcher, &accounts);
 
     // Step 5: the private directory.
     let private_dir = config
@@ -337,7 +625,14 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     for (name, err) in profiles.failures() {
         eprintln!("andromeda-sandbox spawner: profile {name} unavailable: {err}");
     }
-    let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    // Step 5 (cgroups), while every capability is still held.
+    let cgroups = match super::cgroup::Cgroups::prepare(&config.cgroup_base) {
+        Ok(cgroups) => Some(cgroups),
+        Err(reason) => {
+            eprintln!("andromeda-sandbox spawner: cgroups are not delegated: {reason}");
+            None
+        }
+    };
 
     // Step 7: narrow the capability sets.
     let initial = caps::current().map_err(|err| format!("capget: {err}"))?;
@@ -347,8 +642,12 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     let listener = listen(&config.socket, &private_dir, &accounts)?;
     let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
 
-    // Step 6: the capability report (selfcheck arrives with T06-9).
-    let capabilities = report(&accounts, initial.permitted, resident);
+    // The capability report before the selfcheck (step 6, which runs once
+    // the runtime is up).
+    let mut capabilities = report(&accounts, initial.permitted, resident);
+    if let Some(cgroups) = &cgroups {
+        capabilities.cgroup = cgroups.report();
+    }
     let info = HelperInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         pid: std::process::id(),
@@ -361,7 +660,11 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
             profiles,
             private_dir,
             launcher,
-            capabilities,
+            capabilities: Mutex::new(capabilities.clone()),
+            base_capabilities: capabilities,
+            changes: broadcast::channel(8).0,
+            selftest: tokio::sync::Mutex::new(()),
+            cgroups,
             info,
             registry: Mutex::new(Registry::default()),
         },
@@ -473,10 +776,16 @@ fn report(
         .unwrap_or(0);
     let not_run = SelftestResult {
         ok: false,
-        failed: vec!["not_run".to_owned()],
+        failed: vec![crate::launcher::selfcheck::NOT_RUN.to_owned()],
     };
+    let abi = crate::launcher::landlock::probe_abi();
     HelperCapabilities {
-        backend: "linux-uid".to_owned(),
+        backend: if abi.is_some() {
+            "linux-landlock"
+        } else {
+            "linux-uid"
+        }
+        .to_owned(),
         kernel_release: std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .ok()
             .map(|s| s.trim().to_owned()),
@@ -493,13 +802,17 @@ fn report(
         },
         no_new_privs: true,
         landlock: LandlockReport {
-            abi: None,
-            fs: false,
-            net: false,
-            scopes: false,
+            abi,
+            fs: abi.is_some(),
+            net: abi.is_some_and(|n| n >= 4),
+            scopes: abi.is_some_and(|n| n >= 6),
         },
         seccomp: SeccompReport {
-            available: false,
+            // The kernel supports filters (`Seccomp_filters:` exists only
+            // with CONFIG_SECCOMP_FILTER; `Seccomp:` only needs strict
+            // mode); the selfcheck (T06-9) confirms that this environment
+            // lets the launcher add them.
+            available: status.lines().any(|l| l.starts_with("Seccomp_filters:")),
             preexisting_filters: filters,
         },
         cgroup: CgroupReport {
@@ -592,6 +905,8 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         Ok(cred) if cred.uid() == state.accounts.kernel.uid => {}
         _ => return,
     }
+    // Subscribe before `hello_ok` carries the report, so no change is lost.
+    let changes = state.changes.subscribe();
     let (mut reader, mut writer) = stream.into_split();
     // Small on purpose: every frame is up to 64 KiB, and the helper serves
     // up to 256 processes within the budget of T06 §4.16.
@@ -623,7 +938,7 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         }
         Ok(Received::Message(ClientMessage::Hello(hello))) => {
             let capabilities =
-                (hello.role == Role::Control).then(|| Box::new(state.capabilities.clone()));
+                (hello.role == Role::Control).then(|| Box::new(state.capabilities()));
             let ok = HelperMessage::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
                 helper: state.info.clone(),
@@ -650,7 +965,12 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         }
     };
     match role {
-        Some(Role::Control) => control_loop(&state, &mut reader, &out).await,
+        Some(Role::Control) => {
+            let push = tokio::spawn(push_changes(changes, out.clone()));
+            control_loop(&state, &mut reader, &out).await;
+            push.abort();
+            let _ = push.await;
+        }
         Some(Role::Process) => process_loop(&state, &mut reader, &out).await,
         None => {}
     }
@@ -658,7 +978,32 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
     let _ = writer_task.await;
 }
 
-async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mpsc::Sender<Frame>) {
+/// Forward capability changes to one control connection.
+async fn push_changes(
+    mut changes: broadcast::Receiver<HelperCapabilities>,
+    out: mpsc::Sender<Frame>,
+) {
+    loop {
+        match changes.recv().await {
+            Ok(capabilities) => {
+                let update = CapabilitiesUpdate {
+                    capabilities: Box::new(capabilities),
+                };
+                if !reply(&out, HelperMessage::CapabilitiesChanged(update)).await {
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn control_loop(
+    state: &Arc<HelperState>,
+    reader: &mut OwnedReadHalf,
+    out: &mpsc::Sender<Frame>,
+) {
     loop {
         let answer = match receive(reader).await {
             Ok(Received::Message(message)) => match message {
@@ -666,16 +1011,23 @@ async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mps
                 ClientMessage::List {} => HelperMessage::ListOk(ListOk {
                     spawns: state.list(),
                 }),
-                ClientMessage::Capabilities(_) => {
+                ClientMessage::Capabilities(query) => {
+                    let capabilities = if query.refresh {
+                        state.refresh_capabilities().await
+                    } else {
+                        state.capabilities()
+                    };
                     HelperMessage::CapabilitiesOk(CapabilitiesUpdate {
-                        capabilities: Box::new(state.capabilities.clone()),
+                        capabilities: Box::new(capabilities),
                     })
                 }
-                ClientMessage::KillAll(_) | ClientMessage::Unblock(_) => error(
-                    ErrorCode::Internal,
-                    None,
-                    "kill_all and unblock are not available in this helper build",
+                ClientMessage::KillAll(request) => HelperMessage::KillAllOk(
+                    state.kill_all(&request.accounts, request.block_new).await,
                 ),
+                ClientMessage::Unblock(request) => {
+                    state.unblock(&request.accounts);
+                    HelperMessage::Ok {}
+                }
                 other => {
                     reply(
                         out,
@@ -733,12 +1085,14 @@ async fn process_loop(
                 };
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
+                let basis = process::Basis::of(&state.capabilities());
                 tokio::spawn(process::supervise(
                     Arc::clone(state),
                     *request,
                     profile,
                     sink,
                     control_rx,
+                    basis,
                 ));
                 break (control, done);
             }

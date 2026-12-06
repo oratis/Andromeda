@@ -446,7 +446,7 @@ evaluate(rules, env, req, ctx):
 | `ModelCall` | 模型网关 | `ctx.brokers.gateway` 为真时合成 `level = Brokered`，否则 `None` |
 | `NetworkRequest` | 受控出网 | `egress_control` 为 `Enforced` 或 `Cooperative` 时合成 `Brokered`；`None` 时不满足 |
 | `PackageChange`、`SystemChange` | 执行器的特权通道 | `ctx.brokers.privileged_executor` 为真时合成 `Brokered` |
-| `HarnessChange` | 能力仓 | 恒为 `Brokered` |
+| `HarnessChange` | 能力仓（由内核应用，没有 agent 进程执行它） | 不检查；变更本身由下面的“变更核对”约束 |
 | `ExternalCall` | 确认代理（第 9 步必然询问） | 恒为 `Brokered` |
 
 两条性质由算法直接保证，并各有属性测试：**批准只能把 Ask 变成 Allow，不能把 Deny 变成 Allow**；**拒绝规则在授权匹配之前，任何授权都盖不过它**。
@@ -474,11 +474,12 @@ evaluate(rules, env, req, ctx):
 - **执行主体**：`Execute` 与 `ParseUntrustedContent` 都在执行器里以 `tool` 身份运行，`principals = ["tool"]` 的拒绝根对二者都生效。
 - **拒绝主机的等价写法**：IP 一律规范化（IPv4 映射的 IPv6 还原为 IPv4）；列出的是回环地址或 `localhost` 时，整个回环段与未指定地址（`0.0.0.0`、`::`）都算命中。macOS 上 `exec_rule` 的程序名不区分大小写。
 - **没有出网控制时**（`egress_control = none`），网络为 `allowlist`、`full` 的 `Execute` 判 `posture_violation`：白名单根本无法施加。
-- **变更摘要**：`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`（T08 存储里的内容），请求里的 `content_digest` 与它不一致或没有 `ctx.change` 时判 `classification_mismatch`。
+- **变更核对**：请求里的 `change`、`content_digest` 与 `classification` 必须与 `ctx.change`（T08 存储里的变更与 T08 算出的分类）逐项相同，否则（或没有 `ctx.change`）判 `classification_mismatch`；
+  `ctx.change.base_generation` 不是当前代际时判 `generation_conflict`。风险、授权覆盖与污点下限都读请求里的分类，所以这里不一致就必须拒绝：harness 不能把存着的 Ring 1 变更报成 Ring 2
+  换来一个范围很窄的确认（`a_self_reported_ring_is_never_trusted`）。`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`。
 - **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
 - `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
-- 尚未实现、由后续工作项补上：`ctx.approval` 的批准复核（T02-7，目前 Ask 恒为 Ask）；
-  `HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
+- 尚未实现、由后续工作项补上：`HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
 
 ### 4.8 原因码注册表
 
@@ -613,6 +614,26 @@ evaluate(rules, env, req, ctx):
 软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
 `manager = other` 只有操作员签发的授权能覆盖。
 
+**现状（出网代理的判定，T06 §4.9.3）**：[`egress.rs`](../../../crates/andromeda-policy/src/egress.rs) 供 `andromedad` 实现执行器的 `EgressPolicy`（执行器因此不依赖本 crate）。
+允许列表统一写成字符串：`host` 或 `.后缀`，只允许某端口时带 `:端口`，带端口的 IPv6 字面量写在方括号里。`egress_hosts(envelope, ctx)` 给出 `Network` 授权的快照，
+T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定。`ctx` 是批准这次执行时的同一个 `EvalContext`；
+代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
+发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
+信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+（代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*` 与 operator 的执行逐次判定。
+`harness_egress_hosts(rules, posture, manifest)` 是 `harness-*` 列表里来自代际的部分（§9 第 14 条的决定）：`manifest` 是当前代际 harness 清单声明的主机
+（T08 V9：服务商上游、通道、工具的 `requires.network`、HTTP 类 MCP 服务器；它们随引入它们的变更经人批准）总在其中；
+`generation_egress_hosts` 的条目**在个人姿态下一律不加**（按姿态本身判断，不看模板：把个人模板的 `@egress` 去掉或设成 `never` 都算收紧、可以不经人同意生效，
+不能因此让 LISA 自己的流量不经确认就连上这些主机）；其他姿态下只在没有任何模板对 `@egress` 要求确认时才加入。代理连接不属于任何会话、无人能确认。
+所以个人姿态下 LISA **自己经代理的流量**到不了 `[[egress]]` 的主机，即使用户在某个会话里确认过一次指向它的 `NetworkRequest`（那次确认只记在代际来源的授权上，
+`harness-*` 列表只并入 `Approval` 来源的授权）；要用这些主机，得经工具（`NetworkRequest` 由内核代为访问，或 `allowlist` 执行的快照）。
+存活 harness 信封里 `Approval` 来源的 `Network` 授权由调用方（T04）另行并入；T04 必须传入实际生效的姿态（含降级）与当前已批准代际的清单主机。`decide_egress(rules, allowed, host, port)` 依次检查：
+主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
+都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
+`denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
+判定本身不写审计，`Allow` 也不带授权 ID；接线（T03-7、T04-4）给每个判定写审计。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)：
+快照里没有需要确认的、被污染会话里非代际来源的、其他主体或会话的、预算用完的授权，解析出的地址也查 `deny_host`。
+
 ### 4.12 L3 确认摘要
 
 确认对象是下面这个结构，摘要 = `sha256_hex("andromeda.approval.v2\n" + canonical_json(subject))`：
@@ -642,6 +663,20 @@ pub struct ApprovalSubject {
 - 一次批准只放行一次：T04 在放行落盘后把它标记为已用。`offered_grants` 非空时，批准人在 `decide` 里另选范围：
   “仅此一次”不追加任何授权，批准本身就是这一次的授权；“本会话”则在这次放行落盘后把 `offered_grants` 签成 `source = Approval` 的授权追加进信封。
   范围不进摘要（它由批准人选择，不由请求方决定），资源本身在摘要里。
+
+**现状（T02-7）**：复核在 `evaluate` 第 10 步（[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `compose`）。摘要先按本次请求与上下文算出，只在本会是 `Ask` 时才看 `ctx.approval`：
+摘要相等时 `Approved` → `Allow`（原因 `approved`），`Denied` → `approval_denied`，`Expired`、`Cancelled`、`Consumed` → `approval_expired`，`Pending` → 保持 `Ask` 并加 `approval_pending`；
+摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
+经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
+“仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束；没有执行授权可记，只记会话用量与覆盖默认可写根的文件授权。
+[`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定两组规范化字节与摘要（其一含中文参数、控制字符、显式环境变量、限额、非空 `change_digest` 与污点），与 Python 独立核对。
+自行重算摘要的实现（CLI、console、审批设备，F04 §3.2、§5.3）须写成 `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`：
+`serde_json` 原样输出非 ASCII 字符，Python 默认的 `ensure_ascii=True` 会把它转义成 `\uXXXX`，算出的摘要就不同（结果是批准失败，不是绕过）。
+对抗用例覆盖批准后改参数、改工作目录、加动作、改入参摘要、换调用 ID、加污点、所需授权集变化（移动文件的目标变为已覆盖）、信封重签（新 ID、新代际、新姿态摘要）、
+批准后替换变更内容（主体里的 `change_digest` 取存储值）；批准匹配的摘要后由摘要之外的因素（会话预算耗尽、新增执行拒绝规则）判为拒绝；获批的执行仍受姿态的网络上限约束。
+另：本 PR 修了 T02-5 的一个缺陷——`HarnessChange` 由能力存储应用、没有 agent 进程执行它，原先却按“经代理通道”套用隔离检查，而代理通道永远满足不了 L1，
+所以 Ring 2 的普通变更（§4.10 第 9 行，风险 L1）一律被判 `posture_violation` 拒绝；现在变更不做该检查（`a_plain_ring2_change_is_not_refused_for_isolation`）。
+§4.10 的判定表随 T02-10 实现，在那之前每个变更都按 `always` 询问。
 
 ### 4.13 LISA Warden 映射与共用测试
 
@@ -795,6 +830,13 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    崩溃恢复时退回已不存在的子会话的划拨（T03 §4.5）。孙会话从其父会话（即子会话）的预算里再划拨；子会话用完后，父会话可以再派生，没有共享计数。
 9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
+11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
+12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
+13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
+14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
+   **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
+   个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
+   清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
 
 ## 10. 对共享约定的修改建议
 

@@ -14,6 +14,7 @@ use crate::protocol::{
     UNREACHABLE, error, negotiate, parse, result,
 };
 use crate::result::{ToolError, failure, redact_value};
+use crate::session::CallTable;
 use crate::{ControlApi, Method};
 
 /// What one tool call can see.
@@ -27,6 +28,8 @@ pub struct CallContext<'a> {
     pub protocol: &'static str,
     /// Set when the client cancelled the call; long-running tools poll it.
     pub cancelled: &'a AtomicBool,
+    /// Calls remembered per input, shared by every call of this server.
+    calls: &'a CallTable,
 }
 
 /// Wait before the one retry of a daemon that could not be reached (T09
@@ -39,13 +42,52 @@ impl<'a> CallContext<'a> {
         config: &'a Config,
         protocol: &'static str,
         cancelled: &'a AtomicBool,
+        calls: &'a CallTable,
     ) -> Self {
         Self {
             api,
             config,
             protocol,
             cancelled,
+            calls,
         }
+    }
+
+    /// The call a self-authorizing tool uses for `arguments` in `session`:
+    /// the remembered one if the same input got `ask` within
+    /// [`crate::CALL_REUSE`], so a retry finds its approval (T09 §4.3);
+    /// otherwise a new one.
+    #[must_use]
+    pub fn call_for(
+        &self,
+        session: andromeda_core::SessionId,
+        arguments: &Value,
+    ) -> andromeda_core::CallId {
+        self.calls
+            .call_for(session, &crate::input_digest(arguments), Instant::now())
+    }
+
+    /// Remembers `call` for `arguments` in `session`: the kernel answered
+    /// `ask`, so the model's retry of the same input must send it again.
+    /// Never for an allowed call, whose stored Allow would be replayed.
+    pub fn remember_call(
+        &self,
+        session: andromeda_core::SessionId,
+        arguments: &Value,
+        call: andromeda_core::CallId,
+    ) {
+        self.calls.remember(
+            session,
+            &crate::input_digest(arguments),
+            call,
+            Instant::now(),
+        );
+    }
+
+    /// Forgets the call for `arguments` in `session` once it has run: the
+    /// next identical input is a new call.
+    pub fn forget_call(&self, session: andromeda_core::SessionId, arguments: &Value) {
+        self.calls.forget(session, &crate::input_digest(arguments));
     }
 
     /// Sends one control request for a tool. A daemon that could not be
@@ -208,21 +250,53 @@ fn send(writer: &Writer, message: &Value) {
     let _ = out.flush();
 }
 
-/// What the read loop shares with the call threads.
-struct Shared {
-    writer: Writer,
-    config: Arc<Config>,
-    api: Arc<dyn ControlApi>,
-    harness: Arc<HarnessCheck>,
+/// Cancels the calls of a [`serve_with`] loop from outside it.
+///
+/// A process that ends on a signal never runs the loop's own end-of-input
+/// cleanup, so its signal handler calls [`Shutdown::cancel_all`] before it
+/// exits (T10 §4.6.8): execution tools then still send TERM to their
+/// process (T09-5) instead of leaving it running.
+#[derive(Clone, Default)]
+pub struct Shutdown {
     in_flight: InFlight,
-    handles: Vec<JoinHandle<()>>,
+    /// Set once shutting down: later calls are refused.
+    closed: Arc<AtomicBool>,
 }
 
-/// Runs when `serve` returns for any reason (end of input, a read error):
-/// every running call is cancelled, then given [`SHUTDOWN_GRACE`] to finish
-/// (execution tools send TERM to their process on cancellation, T09-5).
-impl Drop for Shared {
-    fn drop(&mut self) {
+impl Shutdown {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels every running call and refuses every later one, then waits
+    /// up to `grace` for the running calls to end. Returns whether they all
+    /// ended in time.
+    #[must_use]
+    pub fn cancel_all(&self, grace: Duration) -> bool {
+        self.close();
+        let deadline = Instant::now() + grace;
+        loop {
+            if self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Refuses later calls and flags every running one as cancelled.
+    fn close(&self) {
+        // Before taking the lock: `reserve` checks `closed` under it, so a
+        // call is either flagged below or refused there.
+        self.closed.store(true, Ordering::SeqCst);
         for flag in self
             .in_flight
             .lock()
@@ -231,6 +305,26 @@ impl Drop for Shared {
         {
             flag.store(true, Ordering::SeqCst);
         }
+    }
+}
+
+/// What the read loop shares with the call threads.
+struct Shared {
+    writer: Writer,
+    config: Arc<Config>,
+    api: Arc<dyn ControlApi>,
+    harness: Arc<HarnessCheck>,
+    calls: Arc<CallTable>,
+    shutdown: Shutdown,
+    handles: Vec<JoinHandle<()>>,
+}
+
+/// Runs when `serve` returns for any reason (end of input, a read error):
+/// every running call is cancelled, then given [`SHUTDOWN_GRACE`] to finish
+/// (execution tools send TERM to their process on cancellation, T09-5).
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.shutdown.close();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         while Instant::now() < deadline && self.handles.iter().any(|handle| !handle.is_finished()) {
             std::thread::sleep(Duration::from_millis(10));
@@ -253,17 +347,33 @@ impl Drop for Shared {
 /// # Errors
 /// Returns the I/O error when `input` cannot be read.
 pub fn serve(
+    input: impl BufRead,
+    output: impl Write + Send + 'static,
+    config: Config,
+    api: &Arc<dyn ControlApi>,
+) -> std::io::Result<()> {
+    serve_with(input, output, config, api, &Shutdown::new())
+}
+
+/// [`serve`], with a [`Shutdown`] handle that cancels its calls from
+/// another thread (a signal handler).
+///
+/// # Errors
+/// Returns the I/O error when `input` cannot be read.
+pub fn serve_with(
     mut input: impl BufRead,
     output: impl Write + Send + 'static,
     config: Config,
     api: &Arc<dyn ControlApi>,
+    shutdown: &Shutdown,
 ) -> std::io::Result<()> {
     let mut shared = Shared {
         writer: Arc::new(Mutex::new(Box::new(output))),
         config: Arc::new(config),
         api: Arc::clone(api),
         harness: Arc::default(),
-        in_flight: Arc::default(),
+        calls: Arc::default(),
+        shutdown: shutdown.clone(),
         handles: Vec::new(),
     };
     let mut protocol: Option<&'static str> = None;
@@ -322,6 +432,7 @@ fn dispatch(shared: &mut Shared, protocol: &mut Option<&'static str>, incoming: 
             if method == "notifications/cancelled"
                 && let Some(id) = params.get("requestId")
                 && let Some(flag) = shared
+                    .shutdown
                     .in_flight
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -391,10 +502,15 @@ impl Drop for Entry {
 }
 
 /// Registers a call as in flight, or says why it cannot run: its id is
-/// already running (-32600), or too many calls are (-32603).
-fn reserve(in_flight: &InFlight, id: &Value) -> Result<Entry, Value> {
+/// already running (-32600), too many calls are, or the server is shutting
+/// down (-32603).
+fn reserve(shutdown: &Shutdown, id: &Value) -> Result<Entry, Value> {
     let key = id.to_string();
+    let in_flight = &shutdown.in_flight;
     let mut calls = in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+    if shutdown.closed.load(Ordering::SeqCst) {
+        return Err(error(id, INTERNAL_ERROR, "the server is shutting down"));
+    }
     if calls.contains_key(&key) {
         return Err(error(
             id,
@@ -447,7 +563,7 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
         );
         return;
     };
-    let entry = match reserve(&shared.in_flight, id) {
+    let entry = match reserve(&shared.shutdown, id) {
         Ok(entry) => entry,
         Err(refusal) => {
             send(writer, &refusal);
@@ -459,12 +575,13 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
     let config = Arc::clone(&shared.config);
     let api = Arc::clone(&shared.api);
     let harness = Arc::clone(&shared.harness);
+    let calls = Arc::clone(&shared.calls);
     let thread_id = id.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("mcp-call-{}", tool.name))
         .spawn(move || {
             let _entry = entry;
-            let context = CallContext::new(api.as_ref(), &config, protocol, &flag);
+            let context = CallContext::new(api.as_ref(), &config, protocol, &flag, &calls);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Every tool, whatever it does, runs only as the harness.
                 match harness.verify(&context) {
@@ -617,8 +734,13 @@ mod tests {
 
     /// Tags of the calls that saw their cancellation, recorded by `slow`.
     static SAW_CANCEL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Tags of the `slow` calls whose handler has started.
+    static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     fn slow(context: &CallContext<'_>, arguments: &Value) -> Value {
+        if let Some(tag) = arguments.get("tag").and_then(Value::as_str) {
+            STARTED.lock().unwrap().push(tag.to_owned());
+        }
         while !context.cancelled.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -821,16 +943,60 @@ mod tests {
 
     #[test]
     fn a_cancelled_call_gets_no_response_and_eof_cancels_the_rest() {
-        let messages = run(
-            &[
-                INIT,
-                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t10"}}}"#,
-                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#,
-                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t11"}}}"#,
-                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"echo","arguments":{"n":12}}}"#,
-            ],
-            vec![tool("slow", slow), tool("echo", echo)],
+        // Each step waits for the previous one through a pipe: with all the
+        // input at once, call 11's thread could run the harness check while
+        // call 10 waited for it, and call 10 would then stop before its tool
+        // started (correct, but not what this test is about).
+        let started = |tag: &str| {
+            let since = Instant::now();
+            while !STARTED.lock().unwrap().iter().any(|seen| seen == tag) {
+                assert!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "{tag} never started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let sink = Sink::default();
+        let (input, mut feed) = std::io::pipe().unwrap();
+        let server = {
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let api = FakeApi::harness();
+                serve(
+                    std::io::BufReader::new(input),
+                    sink,
+                    config(vec![tool("slow", slow), tool("echo", echo)]),
+                    &api,
+                )
+                .unwrap();
+            })
+        };
+        let mut send = |line: &str| writeln!(feed, "{line}").unwrap();
+        send(INIT);
+        send(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t10"}}}"#,
         );
+        started("t10");
+        send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#);
+        send(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t11"}}}"#,
+        );
+        send(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"echo","arguments":{"n":12}}}"#,
+        );
+        started("t11");
+        let since = Instant::now();
+        while !sink.messages().iter().any(|m| m["id"] == 12) {
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "12 never answered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(feed);
+        server.join().unwrap();
+        let messages = sink.messages();
         assert!(
             messages.iter().all(|m| m["id"] != 10 && m["id"] != 11),
             "{messages:?}"
@@ -844,6 +1010,54 @@ mod tests {
         // A call that ends by itself is answered.
         let answered = messages.iter().find(|m| m["id"] == 12).unwrap();
         assert_eq!(answered["result"]["content"][0]["text"], "{\"n\":12}");
+    }
+
+    fn call_tagged(id: u32) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"slow","arguments":{{"tag":"t{id}"}}}}}}"#
+        )
+    }
+
+    /// #154 review: a signal handler cancels running calls through the
+    /// shutdown handle, waits for them, and later calls are refused.
+    #[test]
+    fn the_shutdown_handle_cancels_running_calls_and_refuses_new_ones() {
+        let shutdown = Shutdown::new();
+        let sink = Sink::default();
+        let (input, mut feed) = std::io::pipe().unwrap();
+        let server = {
+            let shutdown = shutdown.clone();
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let api = FakeApi::harness();
+                serve_with(
+                    std::io::BufReader::new(input),
+                    sink,
+                    config(vec![tool("slow", slow)]),
+                    &api,
+                    &shutdown,
+                )
+                .unwrap();
+            })
+        };
+        writeln!(feed, "{INIT}").unwrap();
+        writeln!(feed, "{}", call_tagged(20)).unwrap();
+        let started = Instant::now();
+        while shutdown.in_flight.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shutdown.cancel_all(Duration::from_secs(5)), "ended in time");
+        assert!(SAW_CANCEL.lock().unwrap().contains(&"t20".to_owned()));
+        writeln!(feed, "{}", call_tagged(21)).unwrap();
+        drop(feed);
+        server.join().unwrap();
+        let messages = sink.messages();
+        assert!(messages.iter().all(|m| m["id"] != 20), "{messages:?}");
+        let refused = messages.iter().find(|m| m["id"] == 21).unwrap();
+        assert_eq!(refused["error"]["code"], -32603);
+        assert_eq!(refused["error"]["message"], "the server is shutting down");
+        assert!(!SAW_CANCEL.lock().unwrap().contains(&"t21".to_owned()));
     }
 
     /// #137 review: framing errors are answered and the server goes on.
@@ -1084,7 +1298,8 @@ mod tests {
         );
         let config = config(Vec::new());
         let cancelled = AtomicBool::new(true);
-        let context = CallContext::new(api.as_ref(), &config, "2025-06-18", &cancelled);
+        let calls = CallTable::default();
+        let context = CallContext::new(api.as_ref(), &config, "2025-06-18", &cancelled, &calls);
         let started = Instant::now();
         let error = context.request(Method::Post, "/v2/exec", None).unwrap_err();
         assert_eq!(error.code, "andromedad_unreachable");
