@@ -845,19 +845,25 @@ jobs:
 ```yaml
 name: Pins
 on:
-  schedule: [{ cron: "0 2 * * 1" }]
+  # schedule: [{ cron: "0 2 * * 1" }]             # App 与机密就绪前注释掉，见下面的实现说明
   workflow_dispatch:
 permissions: { contents: read }
+concurrency: { group: pins, cancel-in-progress: false }
 jobs:
   refresh:
+    if: github.repository == 'oratis/Andromeda'
+    environment: pins                              # App 的机密只放在这个环境里，环境限定 main 分支
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - run: images/linux/scripts/update-pins.sh --node --snapshot ${{ vars.RENOVATE_ACTIVE != 'true' && '--digests' || '' }}   # 改写 lisa.lock.toml 的 [node] 与 Containerfile
-      - uses: actions/create-github-app-token@v1        # 机密 ANDROMEDA_BOT_APP_ID、ANDROMEDA_BOT_PRIVATE_KEY
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: images/linux/scripts/update-pins.sh --node --snapshot ${{ vars.RENOVATE_ACTIVE != 'true' && '--digests' || '' }} --summary "$RUNNER_TEMP/pins.md"   # 改写 lisa.lock.toml 的 [node] 与 Containerfile
+      - id: bot                                    # App 是否配置：ANDROMEDA_BOT_APP_ID 非空时 configured=true
+      - uses: actions/create-github-app-token@v2   # 机密 ANDROMEDA_BOT_APP_ID、ANDROMEDA_BOT_PRIVATE_KEY
+        if: steps.bot.outputs.configured == 'true'
         id: app
-      - run: tests/ci/open-pins-pr.sh                    # 有差异则用 App 令牌开 PR；没有 App 机密则把差异写进摘要并以失败结束
+      - run: tests/ci/open-pins-pr.sh "$RUNNER_TEMP/pins.md"   # 有差异则用 App 令牌开 PR；没有 App 机密则把差异写进摘要并以失败结束
         env: { GH_TOKEN: "${{ steps.app.outputs.token }}" }
 ```
 
@@ -866,6 +872,8 @@ jobs:
 
 实现说明（T17-4）：
 
+- **App 就绪前只手动触发**（协调会话按仓库所有者授权决定，2026-12-06）：选定 GitHub App，但 App 只能由仓库所有者创建。在它与机密就绪之前，`pins.yml` 只有 `workflow_dispatch`，上面的每周 `schedule` 注释掉了，免得每周都以失败结束；机密放进 Environment `pins` 之后恢复。
+- 作业声明 `environment: pins`：App 的两个机密在这个 Environment 里（§4.12），不是仓库级机密。存入 secret 之前，把 `pins` environment 的部署分支限制为 `main`：第一次引用它的手动运行会让 GitHub 创建这个 Environment，且不带任何保护规则，不限制的话任何分支上的工作流都能读到 App 的私钥（与 §4.8.4 的 `providers-live` 一样只限 main）。
 - `pins.yml` 只在 `oratis/Andromeda` 上运行，`persist-credentials: false`。
 - App 是否配置由一步单独判断（`if:` 里不能引用机密）：没配时跳过取令牌这一步，`open-pins-pr.sh` 拿到空的 `GH_TOKEN`。
 - [`open-pins-pr.sh`](../../../tests/ci/open-pins-pr.sh) 的三种结果：
@@ -887,7 +895,7 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 |---|---|---|---|---|
 | `debian:trixie-slim`、`rust:<版本>-trixie` | `images/linux/Containerfile` | A | digest | Renovate（dockerfile manager，已有配置）；`RENOVATE_ACTIVE` 未置真时由 `pins.yml --digests` 代劳 |
 | Rust 工具链 | `rust-toolchain.toml`、Containerfile 标签、workflow 注释 | A | 版本号 | 手动 PR，三处一起改，`check-toolchain-pins.sh` 核对 |
-| Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml` 每周 |
+| Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml`（bot App 就绪前手动触发，之后每周） |
 | Node 运行时 | `integrations/lisa/lisa.lock.toml` 的 `[node]`（版本 + 每架构 sha256，T11 §4.2.1） | A | 校验和 | `pins.yml`：取 24.x 最新补丁，用 Node 发布者的 GPG 公钥校验 `SHASUMS256.txt.sig` 后写入 |
 | LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
