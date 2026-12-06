@@ -380,6 +380,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 > **仓库所有者批准（2026-12-05）**：建一个窄的 root 通道，只运行固定程序与固定参数模板，不构成任意 root 派生。`[spawner] allow_root_package_manager` 为三态：`"auto"`（默认）在姿态为 `disposable` 时开启、为 `personal` 时关闭；`true` 强制开启（个人姿态也开，T06-18 落地前带降级原因）；`false` 关闭。开启时 apt 包即时安装（满足 G-C1），仍然每次需要人批准（T02 `20-packages.toml` 出厂 `confirmation = "always"`）。
 > 关闭或不可用时，`packages.toml` 的 `[[apt]]` 由 `andromeda-init`（容器）或镜像内的一次性 systemd 单元（VM）在**下次启动时**应用；npm、pip、cargo 始终走 `package-install` 档位，以 `agent` 身份装到 `${agent_home}`。
+>
+> 校验时（T08-6 的 V11，协调方 2026-12-06）：通道不能运行（`privileged_executor()` 不成立）时 apt 变更照常接受，审批详情写明“下次启动时生效”；npm、pip、cargo 只在运行中的镜像里没有该程序时拒绝（`manager_unavailable`）。v0.2 的 `cli` 镜像只带 npm，pip、cargo 要先经 apt 装上 `python3-pip`、`cargo`（T12）。
 > 本节取代 2026-12-03 架构师决定里的“备选”方案，差异见本节末。
 
 **为什么不是“Landlock 禁写这些文件”。** Landlock 只能授予，不能在已授予的树里拒绝单个文件，而创建、删除、改名只看父目录的权限：dpkg 要在 `/etc`、`/usr/bin` 里建文件，这些目录就必须有目录级写权，其下的每个名字随之可写。Docker 实测（内核 6.8，ABI 4）：`/etc` 按子项展开、扣除 `passwd`、`apt`、`ld.so.*` 等之后，`apt-get install jq` 在 libc-bin 的触发器里失败（`ldconfig` 写 `/etc/ld.so.cache~` 再改名，`EACCES`），dpkg 留下半配置的 libc-bin；给 `/etc` 目录级写权后安装成功。所以原方案里 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers*`、`/etc/apt/*`、`/usr/bin/andromeda*` 的“禁写”改为**检测加恢复**（下文“完整性检查”）。环境授予 `CAP_SYS_ADMIN` 时，T06-18 的挂载命名空间（只读绑定）在此之上阻止，见下一段。
