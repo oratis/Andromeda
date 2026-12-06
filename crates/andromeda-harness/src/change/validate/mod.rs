@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 
 use andromeda_core::action::MAX_ARGV_BYTES;
 use andromeda_core::{
-    ChangeClassification, ChangeDirection, GenerationId, HostPattern, SecretName,
+    ChangeClassification, ChangeDirection, GenerationId, HostPattern, PackageManager, SecretName,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -164,6 +164,54 @@ pub trait PolicyRules {
     }
 }
 
+/// Which package managers this deployment can run (T08-10 through the
+/// executor): `None` when `manager` is available, else why not. V11 refuses
+/// a change that installs or removes a package nobody can apply, so no one
+/// is asked to approve a change that cannot be applied.
+pub trait PackageManagers {
+    fn unavailable(&self, manager: PackageManager) -> Option<String>;
+}
+
+/// `apt`, `npm`, … as `packages.toml` spells them.
+fn manager_name(manager: PackageManager) -> String {
+    serde_json::to_value(manager)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The v0.2 Linux images: npm is there; apt only while the root package
+/// channel is on (T06 §4.4.3, `allow_root_package_manager`); pip and cargo
+/// are not in the image (decided 2026-12-06); `pkg` and `other` have no
+/// channel at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePackageManagers {
+    /// The helper reports the root package channel available.
+    pub apt_channel: bool,
+}
+
+impl PackageManagers for ImagePackageManagers {
+    fn unavailable(&self, manager: PackageManager) -> Option<String> {
+        match manager {
+            PackageManager::Npm => None,
+            PackageManager::Apt if self.apt_channel => None,
+            PackageManager::Apt => Some(
+                "the root package channel is off (allow_root_package_manager), so apt \
+                 packages can be neither installed nor removed"
+                    .into(),
+            ),
+            PackageManager::Pip => {
+                Some("the image has no pip (python3-pip is not installed)".into())
+            }
+            PackageManager::Cargo => Some("the image has no cargo".into()),
+            PackageManager::Pkg | PackageManager::Other => Some(format!(
+                "there is no package channel for {}",
+                manager_name(manager)
+            )),
+        }
+    }
+}
+
 /// T06's profile table: whether a harness tool may name a sandbox profile
 /// in `requires.profile` (not `service-lisa` or `package-install`, for
 /// example).
@@ -203,6 +251,8 @@ pub struct Validators<'a> {
     pub tool_profiles: &'a dyn ToolProfiles,
     pub services: &'a dyn ServiceManifests,
     pub channels: &'a dyn ChannelHosts,
+    /// Which package managers can run here (V11).
+    pub package_managers: &'a dyn PackageManagers,
     /// Whether T05's price table is on (`harness.toml`'s cost budgets warn
     /// otherwise, F05 §3.2).
     pub pricing_enabled: bool,
@@ -868,7 +918,8 @@ impl Check<'_, '_, '_> {
     }
 
     /// V11: the packages `packages.toml`'s difference installs or removes,
-    /// installs first, each name once.
+    /// installs first, each name once. A package whose manager cannot run
+    /// here is refused (`package_unavailable`).
     fn v11(&self) -> Result<Vec<String>, Stop> {
         if !self.touched(Domain::Andromeda, |p| p == "packages.toml") {
             return Ok(Vec::new());
@@ -881,6 +932,16 @@ impl Check<'_, '_, '_> {
                 .unwrap_or_default())
         };
         let diff = PackagesToml::diff(&parse(self.old)?, &parse(self.new)?);
+        for (manager, entry) in diff.install.iter().chain(&diff.remove) {
+            if let Some(why) = self.v.package_managers.unavailable(*manager) {
+                return Err(error(
+                    "package_unavailable",
+                    Domain::Andromeda,
+                    "packages.toml",
+                    format!("{}: {}: {why}", manager_name(*manager), entry.name),
+                ));
+            }
+        }
         let mut names: Vec<String> = Vec::new();
         for (_, entry) in diff.install.iter().chain(&diff.remove) {
             if !names.contains(&entry.name) {

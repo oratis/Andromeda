@@ -10,9 +10,9 @@ use andromeda_core::{
     ChangeDirection, ChangeId, GenerationId, HarnessKind, HostPattern, Ring, SecretName, SessionId,
 };
 use andromeda_harness::change::{
-    AfterOrder, ChannelUrls, ModelFacts, ModelRegistry, ModelsText, PolicyRules, Proposal,
-    SecretValues, Severity, Submitter, TextFile, Validation, Validators, generation_hosts,
-    host_text, propose, validate,
+    AfterOrder, ChannelUrls, ImagePackageManagers, ModelFacts, ModelRegistry, ModelsText,
+    PolicyRules, Proposal, SecretValues, Severity, Submitter, TextFile, Validation, Validators,
+    generation_hosts, host_text, propose, validate,
 };
 use andromeda_harness::store::{Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source};
 use andromeda_harness::view::{Layout, ensure_active};
@@ -247,6 +247,7 @@ fn profiles(profile: &str) -> bool {
 struct World {
     secrets: Secrets,
     policy: Box<dyn PolicyRules>,
+    packages: ImagePackageManagers,
 }
 
 impl Default for World {
@@ -254,6 +255,7 @@ impl Default for World {
         Self {
             secrets: Secrets::default(),
             policy: Box::new(Rules(ChangeDirection::Tighten)),
+            packages: ImagePackageManagers { apt_channel: true },
         }
     }
 }
@@ -267,6 +269,7 @@ impl World {
             tool_profiles: &profiles,
             services: &AfterOrder,
             channels: &ChannelUrls,
+            package_managers: &self.packages,
             pricing_enabled: false,
         }
     }
@@ -1131,5 +1134,71 @@ fn v12_gives_the_ring1_direction() {
     assert_eq!(
         (p.classification.ring, p.classification.direction),
         (Ring::Ring2, ChangeDirection::Neutral)
+    );
+}
+
+/// Decided 2026-12-06: nobody is asked to approve a package change that
+/// cannot be applied. With the root package channel off, apt packages can
+/// be neither installed nor removed (`channel_unavailable` would follow at
+/// apply time); the v0.2 image has no pip and no cargo.
+#[test]
+fn v11_refuses_packages_no_channel_can_apply() {
+    let (_dir, layout, store) = home();
+    let mut w = World::default();
+    let manifest = |extra: &str| format!("schema = 1\n[[apt]]\nname = \"jq\"\n{extra}");
+    for (extra, name) in [
+        (
+            "[[pip]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
+            "requests",
+        ),
+        (
+            "[[cargo]]\nname = \"ripgrep\"\nversion = \"14.1.1\"\n",
+            "ripgrep",
+        ),
+    ] {
+        let (code, message) = rejected(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", manifest(extra).as_bytes())],
+        );
+        assert_eq!(code, "package_unavailable", "{message}");
+        assert!(message.contains(name), "{message}");
+    }
+    // npm is there.
+    ok(
+        &store,
+        &layout,
+        &w,
+        vec![put(
+            "packages.toml",
+            "0644",
+            manifest("[[npm]]\nname = \"typescript\"\nversion = \"5.6.3\"\n").as_bytes(),
+        )],
+    );
+    // The root channel off: neither adding nor removing an apt package.
+    w.packages = ImagePackageManagers { apt_channel: false };
+    for ops in [
+        vec![put(
+            "packages.toml",
+            "0644",
+            manifest("[[apt]]\nname = \"ripgrep\"\n").as_bytes(),
+        )],
+        vec![delete("andromeda", "packages.toml")],
+    ] {
+        let (code, message) = rejected(&store, &layout, &w, ops);
+        assert_eq!(code, "package_unavailable", "{message}");
+        assert!(message.contains("root package channel"), "{message}");
+    }
+    // A change that leaves the packages alone is not affected.
+    ok(
+        &store,
+        &layout,
+        &w,
+        vec![put(
+            "schedules/a.toml",
+            "0644",
+            b"schema = 1\nname = \"a\"\n[action]\nkind = \"lisa_heartbeat\"\n",
+        )],
     );
 }
