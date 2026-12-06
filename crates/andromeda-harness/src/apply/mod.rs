@@ -18,7 +18,11 @@
 //! and discards N+1. [`recover`] finishes the job after a crash: it aligns
 //! the paths of an unfinished journal to `current`, whichever side of the
 //! switch the crash fell on.
+//!
+//! The drift scan (§4.9, T08-13) is here too: [`scan`], then [`adopt`],
+//! [`revert`] and [`repair_view`] for what it finds.
 
+mod drift;
 mod history;
 mod journal;
 mod lisa;
@@ -29,6 +33,9 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
+pub use drift::{
+    Adopted, Drift, Found, Reverted, Reverts, SkipReason, Skipped, adopt, repair_view, revert, scan,
+};
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
     mark_observed, observation, rollback, set_pin,
@@ -367,7 +374,6 @@ pub(crate) fn activate_new(
     packages: Packages<'_>,
 ) -> Result<Applied, ApplyError> {
     let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
-    let generation = manifest.generation;
     let changes = lisa_changes(store, &layout.view, base, manifest)?;
     let drifted = lisa::preflight(&layout.lisa_home, &changes)?;
     if !drifted.is_empty() {
@@ -376,6 +382,23 @@ pub(crate) fn activate_new(
             paths: drifted,
         });
     }
+    finish(from, change, manifest, meta, &changes, packages)
+}
+
+/// Steps 3–7 once the LISA paths to align are known: `changes`, or none
+/// when the LISA domain holds the new content already (adopted drift).
+/// The package diff and the affected parts come first, before anything is
+/// written.
+pub(crate) fn finish(
+    from: &Current<'_>,
+    change: &ChangeId,
+    manifest: &Manifest,
+    meta: &Meta,
+    changes: &[lisa::Change],
+    packages: Packages<'_>,
+) -> Result<Applied, ApplyError> {
+    let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
+    let generation = manifest.generation;
     let (package_diff, packages) = match packages {
         Packages::Run(step) => (package_diff(store, &layout.view, base, manifest)?, step),
         Packages::Leave => (None, &NoPackages as &dyn PackageStep),
@@ -391,7 +414,7 @@ pub(crate) fn activate_new(
         lock: from.lock,
         layout,
         packages,
-        changes: &changes,
+        changes,
         journal: journal::Journal {
             change: *change,
             from: previous,

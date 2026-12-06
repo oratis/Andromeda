@@ -587,6 +587,26 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 （内核无法把一次文件写入归到具体会话，所以从严）。标记不阻止生效，只保证人能看到并一键撤销。
 `POST /v2/generations/{n}/mark-good` 同时清除该标记。
 
+**实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计与待定变更由守护进程与 T08-7 负责（`track-b-executor-interfaces.md` 的“T08-13”）。
+
+- **`scan`**：持锁、只读，与 `current` 的清单比对，返回 `Drift { free, protected, view, skipped }`。
+  - 从 `LISA_HOME` 的根列目录，逐项用 T11 的表归类，只进入 `skills/`、`plugins/` 和三个根文件。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
+  - **自由**：`skills/<slug>/SKILL.md` 是普通文件或不存在，且内容与清单不同（含新建与删除）。
+  - **受保护**：其余受跟踪内容与清单不同、是新建的或被删了；或者内核写的文件属主、权限位不对。
+  - **整体上报为受保护**：任何受跟踪路径上（自由路径也算）出现符号链接、有第二个名字的文件（硬链接）、特殊文件、该放文件处的目录，或该放目录处的其他东西，都按那一项整体上报，不看其下。
+  - **`skipped`**：拒收的路径（`tool.js`、`approved.json`、T11 不接受的技能名或插件名）附 T11 的理由上报，从不读取、收编或删除。超过 2 MiB 的技能正文、读不了的目录也列在这里；读不了的目录下的文件不算被删。
+  - **不看**：不跟踪的路径（`memory/`、`soul/` 等）、Ring 0 固定路径（`.home/`、`config.env`）与不可修改的路径（`plugins/andromeda/**`、`skills/andromeda-*/**`）既不读，也不报。
+  - **视图**：`harness` 链接的目标须正是切换时写下的 `harness.d/<名字>`（别处同名的目录不算），指向当前代际已物化的目录；其中每个文件的内容与权限位须等于出厂层 ⊕ 覆盖封存后的结果。
+- **`adopt(store, layout, paths, tainted, now)`**：只接受自由路径，否则整批拒绝。
+  - 持锁逐项重读，只收编仍有不同的：经普通目录到达、只有一个名字、不超过 2 MiB 的普通文件，或它的缺失。权限位记 0644。
+  - 新代际来源 `drift`、提出者 `harness`，`tainted` 由守护进程给出。它走与应用相同的第 3、5、7 步，LISA 侧不写，不重启，不验证。应用日志同样留到调用方记下激活、以 `applied.change` 调 `acknowledge` 为止。
+- **`revert(store, layout, paths)`**：只接受受保护路径、自由路径与 `skills/<slug>` 本身；Ring 0、拒收、不跟踪的路径和 `skills/`、`plugins/` 本身整批拒绝。持锁逐项重看，只处理仍有不同的。
+  - 文件或链接用同目录改名换回清单内容，或者删除（删的是链接本身）。目录，以及该放目录处的东西，先整体删除（逐层不跟随链接），再写回清单内容。是普通文件的自由正文归收编，这里不碰。
+  - 返回 `Reverted { found, restored, metadata_only }`。`operation()` 把找到的内容转成待定变更的一项操作（put 或 delete）；链接、目录、未读取的内容和只差属主或权限位的不给。
+  - 某项失败时记入 `failed`，其余照做；下一轮扫描会再发现它。
+- **`repair_view`**：视图受损时重新物化当前代际并切换链接，删掉受损的副本，保留上一代际的视图。
+- **未完成的应用日志**：`scan`、`adopt`、`revert` 都拒绝（`RecoveryPending`），先调 `recover`。
+
 ### 4.10 回滚、固定与清理
 
 - `POST /v2/generations/rollback`（operator、host），请求体 `{"to": 15}`：生成第 N+1 代，其清单等于第 15 代的清单，
