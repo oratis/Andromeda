@@ -93,8 +93,10 @@ pub async fn export(
     }
 }
 
-/// The export body: the runtime's chunks until it closes the channel or a
-/// chunk failed.
+/// The export body: the runtime's chunks until it closes the channel. A
+/// chunk that failed ends the body with an error, so hyper drops the
+/// connection without the final chunk and every client sees the export
+/// cut short, never a complete 200 (#268 review).
 struct Chunks(mpsc::Receiver<Result<Vec<u8>, String>>);
 
 impl http_body::Body for Chunks {
@@ -107,9 +109,39 @@ impl http_body::Body for Chunks {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         match self.0.poll_recv(cx) {
             Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(Bytes::from(bytes))))),
-            // The end line is missing: the client knows the export is cut.
-            Poll::Ready(Some(Err(_)) | None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(message))) => {
+                Poll::Ready(Some(Err(std::io::Error::other(message))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt as _;
+
+    use super::*;
+
+    /// #268 review: a chunk that failed is an error of the body, not its
+    /// end: the client must not get a complete 200.
+    #[tokio::test]
+    async fn a_failed_chunk_is_an_error_not_the_end() {
+        let (sender, receiver) = mpsc::channel(4);
+        sender.send(Ok(b"{\"seq\":1}\n".to_vec())).await.unwrap();
+        sender
+            .send(Err("the segment could not be read".to_owned()))
+            .await
+            .unwrap();
+        drop(sender);
+        let error = Chunks(receiver).collect().await.unwrap_err();
+        assert_eq!(error.to_string(), "the segment could not be read");
+
+        let (sender, receiver) = mpsc::channel(4);
+        sender.send(Ok(b"done\n".to_vec())).await.unwrap();
+        drop(sender);
+        let whole = Chunks(receiver).collect().await.unwrap().to_bytes();
+        assert_eq!(&whole[..], b"done\n");
     }
 }

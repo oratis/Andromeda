@@ -117,8 +117,8 @@ pub struct Booted {
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
     /// The session service (T03-7), for the harness's audit scope. `None`
-    /// until boot builds it: `GET /v2/audit` then answers 503
-    /// `sandbox_unavailable`.
+    /// until boot builds it: `GET /v2/audit` then refuses only the harness
+    /// (503 `storage_unavailable`); the other callers query as usual.
     pub session_service: Option<andromeda_runtime::sessions::SessionService>,
     /// Held until the process exits: the single-instance lock (step 3).
     _lock: File,
