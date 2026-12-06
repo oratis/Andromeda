@@ -525,10 +525,12 @@ T04 据此重启 `lisa`（T08 §4.8 重载通知表）。**只改密钥不会改
 其他任何路径 → 404 `not_found`（00 的通用错误形状）。只监听 `127.0.0.1:7780`（`ensure_loopback_bind`），只说 HTTP/1.1。
 
 **与出网代理共用监听口（T06 §4.9.3，计划，T05-7）**：同一个 `127.0.0.1:7780` 也是 T06 的受控出网代理。监听器先读请求行（上限 8 KiB，超出 400），
-调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 `EgressProxy::handle(连接, 已读字节)`；
+调用 T06 的 `egress::route(请求行)`：`CONNECT`（authority-form）与绝对 URI（absolute-form）属于出网代理，连同已经读出的字节交给 T06 的 `EgressProxy::handle`；
 origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-gateway` 依赖 `andromeda-executor`，网关的服务入口接收一个注入的分派钩子
-（`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>); }`），由 `andromedad`（T04）用 T06 的两个函数实现；
-未注入时非 origin-form 一律 400。代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
+（`trait Handoff { fn claims(&self, request_line: &[u8]) -> bool; fn handle(&self, stream, already_read: Vec<u8>, slot: ConnectionSlot); }`）。
+**`andromedad` 的适配器实现 `Handoff`**：`claims` 调 T06 的 `egress::route`，`handle` 把连接、已读字节和 `ConnectionSlot` 原样传进 `EgressProxy::handle`；
+T06 在 `lease()` 成功之后释放 `slot`（§4.6.3 现状“出网隧道不占网关的连接名额”）。未注入时非 origin-form 一律 400。
+代理请求不经网关令牌校验（T06 用自己的 `Proxy-Authorization` 凭据），也不计入模型用量。
 
 #### 4.6.2 网关令牌
 
@@ -597,7 +599,7 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
 
 现状（T05-7，[`proxy/`](../../../crates/andromeda-gateway/src/proxy/mod.rs)）：监听器与 G1–G9 已实现，G10–G16 是 `andromedad` 注入的 `Forward`（T05-8、T05-10 实现），网关本身不连上游。
 - 监听器：超过 `max_connections` 的新连接立即关闭；先在 10 秒内读出请求行（上限 8 KiB，按行本身计，与它是否和后续字节一起到达无关，超出回 400），
-  注入的 `Handoff` 认领的（`CONNECT`、绝对 URI）连同已读字节交给它；其余非 origin-form 回 400；origin-form 交给 hyper（HTTP/1.1，头部同样 10 秒超时），
+  注入的 `Handoff` 认领的（`CONNECT`、绝对 URI）连同已读字节与连接名额（`ConnectionSlot`）交给它；其余非 origin-form 回 400；origin-form 交给 hyper（HTTP/1.1，头部同样 10 秒超时），
   已读字节经 `Rewind` 重放。同一连接上之后的请求若不是 origin-form，同样 400。
 - G2 与 G5 一起做（`route::parse_target`），在 G3、G4 之前：路由白名单是公开的，而 Gemini 的令牌位置（查询参数 `key`）要先解析查询串。
   非规范路径（`..`、`//`、`\`、`%2f`、`%2e`、`%5c`、非 ASCII、控制字符）→ 400 `bad_request`（`reason = "path"`）；未知前缀与白名单外的路由 → 404；
@@ -627,7 +629,8 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
     非 identity 的 `content-encoding` 与重复的 `content-type` 一律 400。
   - **出网隧道不占网关的连接名额**：名额在接受连接时取；请求行判定为出网代理的请求后，名额随连接以 `ConnectionSlot` 交给 `Handoff::handle`，
     代理在自己计数之后（读完请求头、核对凭据、拿到隧道租约）释放它，此后隧道的数量由 T06 按凭据限制，一次并行的 `npm install` 占不满 `max_connections`。
-    没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。T06 实现 `Handoff` 时须遵守这一点。
+    没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。
+    分工同 §4.6.1：`andromedad` 的适配器实现 `Handoff`，把 `ConnectionSlot` 原样传进 T06 的 `EgressProxy::handle`，T06 在 `lease()` 成功之后释放它。
   - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
   - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
   - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：

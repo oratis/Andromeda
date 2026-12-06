@@ -178,9 +178,11 @@ impl Gateway {
     }
 
     /// Accepts connections until the task is dropped. G1: past
-    /// `max_connections` a new connection is closed at once; a connection
-    /// handed to the egress proxy gives its place back, since its tunnel can
-    /// live long and the proxy limits tunnels itself (T06 §4.9.3).
+    /// `max_connections` a new connection is closed at once. A connection
+    /// handed to the egress proxy takes its place along ([`ConnectionSlot`])
+    /// and gives it back only after the proxy has counted it (head read,
+    /// credentials checked, tunnel lease taken), since its tunnel can live
+    /// long and from then on the proxy limits tunnels itself (T06 §4.9.3).
     ///
     /// # Errors
     /// When `listener` is not on a loopback address (the gateway is never
