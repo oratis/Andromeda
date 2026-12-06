@@ -32,6 +32,13 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const API_VERSION: &str = "2";
 const API_VERSION_HEADER: &str = "x-andromeda-api-version";
 
+/// A JSON request body as bytes.
+fn encode(body: Option<&Value>) -> Result<Option<Vec<u8>>, ClientError> {
+    body.map(serde_json::to_vec).transpose().map_err(|error| {
+        ClientError::Request(format!("could not encode the request body: {error}"))
+    })
+}
+
 /// The control socket: `--socket`, else `ANDROMEDA_SOCKET` (both handled by
 /// clap), else the platform layout's default. There is never a fallback to
 /// TCP, nor to a relative path (which could name a socket an agent planted in
@@ -238,7 +245,24 @@ impl Client {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<Value, ClientError> {
-        let response = self.exchange_idle(method, path, body, deadline, deadline)?;
+        let body = encode(body)?;
+        let response = self.exchange_bytes(method, path, body.as_deref(), deadline, deadline)?;
+        self.interpret(method, path, &response)
+    }
+
+    /// [`Client::send`] with a body already encoded as JSON bytes: the
+    /// bytes go to the socket as they are, without a copy the caller cannot
+    /// wipe (`keys add` sends a key this way, T10-5).
+    ///
+    /// # Errors
+    /// As [`Client::send`].
+    pub(crate) fn send_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Value, ClientError> {
+        let response = self.exchange_bytes(method, path, Some(body), IO_TIMEOUT, IO_TIMEOUT)?;
         self.interpret(method, path, &response)
     }
 
@@ -275,20 +299,23 @@ impl Client {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<HttpResponse, ClientError> {
-        self.exchange_idle(method, path, body, deadline, IO_TIMEOUT)
+        let body = encode(body)?;
+        self.exchange_bytes(method, path, body.as_deref(), deadline, IO_TIMEOUT)
     }
 
-    /// [`Client::exchange`], waiting at most `idle` for any one read.
-    fn exchange_idle(
+    /// [`Client::exchange`] with the body as JSON bytes, waiting at most
+    /// `idle` for any one read.
+    fn exchange_bytes(
         &self,
         method: Method,
         path: &str,
-        body: Option<&Value>,
+        body: Option<&[u8]>,
         deadline: Duration,
         idle: Duration,
     ) -> Result<HttpResponse, ClientError> {
         let started = Instant::now();
-        let mut stream = self.open_request(method, path, body, Some(deadline.min(IO_TIMEOUT)))?;
+        let mut stream =
+            self.open_request_bytes(method, path, body, Some(deadline.min(IO_TIMEOUT)))?;
         let mut raw = Vec::new();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -341,17 +368,26 @@ impl Client {
         body: Option<&Value>,
         read_timeout: Option<Duration>,
     ) -> Result<Stream, ClientError> {
+        let body = encode(body)?;
+        self.open_request_bytes(method, path, body.as_deref(), read_timeout)
+    }
+
+    /// [`Client::open_request`] with the body as JSON bytes.
+    fn open_request_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&[u8]>,
+        read_timeout: Option<Duration>,
+    ) -> Result<Stream, ClientError> {
         validate_path(path).map_err(ClientError::Request)?;
-        let body = body.map(serde_json::to_vec).transpose().map_err(|error| {
-            ClientError::Request(format!("could not encode the request body: {error}"))
-        })?;
         let head = match &self.transport {
             Transport::Unix { .. } => request_head(
                 method.as_str(),
                 path,
                 "localhost",
                 None,
-                body.as_ref().map(Vec::len),
+                body.map(<[u8]>::len),
             ),
             Transport::Tcp {
                 authority, token, ..
@@ -360,7 +396,7 @@ impl Client {
                 path,
                 authority,
                 Some(token),
-                body.as_ref().map(Vec::len),
+                body.map(<[u8]>::len),
             ),
         };
         let mut stream = self.connect()?;
@@ -369,7 +405,7 @@ impl Client {
             .map_err(|source| self.io_error("configure the connection to", source))?;
         stream
             .write_all(head.as_bytes())
-            .and_then(|()| match &body {
+            .and_then(|()| match body {
                 Some(body) => stream.write_all(body),
                 None => Ok(()),
             })
@@ -1081,7 +1117,7 @@ mod tests {
         });
         let client = Client::unix(&path);
         let error = client
-            .exchange_idle(
+            .exchange_bytes(
                 Method::Post,
                 "/v2/x",
                 None,

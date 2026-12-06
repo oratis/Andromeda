@@ -15,6 +15,16 @@ use crate::{ApiError, Config, ControlApi, Method, serve, tools};
 struct Daemon(&'static str);
 
 impl ControlApi for Daemon {
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        _: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        self.request(method, path, body)
+    }
+
     fn request(&self, _: Method, path: &str, _: Option<&Value>) -> Result<Value, ApiError> {
         match path {
             "/v2/whoami" => Ok(json!({"principal": self.0, "uid": 950, "listener": "control"})),
