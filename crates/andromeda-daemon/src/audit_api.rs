@@ -6,8 +6,9 @@
 //! long poll, the `audit.exported` record and the export format.
 //!
 //! - The query's harness scope needs the session service, which `Booted`
-//!   does not hold yet: until boot sets `Booted.session_service`,
-//!   `GET /v2/audit` answers 503 `sandbox_unavailable` (T04 §4.12 row 1).
+//!   does not hold yet (`Booted.session_service` is `None` until boot
+//!   wires it). Without it `audit_wire::query` refuses only the harness
+//!   (503 `storage_unavailable`); operator, host and viewer are answered.
 //! - The export is streamed as the runtime produces it; a chunk that
 //!   failed ends the body there, and the missing end line tells the client
 //!   the export is incomplete.
@@ -60,19 +61,11 @@ pub async fn query(
     Extension(caller): Extension<Caller>,
     uri: Uri,
 ) -> Response {
-    let Some(sessions) = s.sessions else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sandbox_unavailable",
-            "the session service is not running",
-            None,
-        );
-    };
     match audit_wire::query(
         caller.principal,
         uri.query().unwrap_or_default(),
         &s.audit,
-        &sessions,
+        s.sessions.as_ref(),
     )
     .await
     {

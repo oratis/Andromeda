@@ -2,9 +2,9 @@
 //! `GET /v2/audit` and `POST /v2/audit/export` (T03 §4.8) as routed by
 //! `andromedad`. The query, scope, pages, long poll and export format are
 //! `andromeda_runtime::audit_wire` and `audit_export`'s, tested there;
-//! here: both routes are mounted, the query answers 503 until boot holds
-//! the session service, the export streams and is recorded, and the table
-//! keeps other principals out.
+//! here: both routes are mounted, an operator's query is answered while
+//! the harness waits for the session service, the export streams and is
+//! recorded, and the table keeps other principals out.
 
 #[macro_use]
 mod support;
@@ -52,26 +52,57 @@ async fn raw(
     (status, kind, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// T04 §4.12 row 1: without the session service the harness's scope
-/// cannot be checked, so nobody queries yet; the route is there (not 404).
+/// T03 §4.8: an operator's query is answered now, newest first with the
+/// tail; without the session service in `Booted` the harness's scope
+/// cannot be checked, so the harness alone is refused, and reads nothing.
 #[tokio::test]
-async fn without_the_session_service_the_query_answers_sandbox_unavailable() {
+async fn operators_query_and_the_harness_waits_for_the_session_service() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     assert!(kernel.session_service.is_none());
     let router = kernel.control_router();
-    for uid in [f.me + 3, f.me + 1] {
-        for path in ["/v2/audit", "/v2/audit?limit=5&kind=call.*"] {
-            let (status, body) = call(&router, uid, "GET", path, "").await;
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (503, Some("sandbox_unavailable")),
-                "uid +{} {path}: {body}",
-                uid - f.me
-            );
-            assert!(body.get("records").is_none());
-        }
-    }
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/audit?limit=2", "").await;
+    assert_eq!(status, 200, "{body}");
+    let records = body["records"].as_array().unwrap();
+    assert!(!records.is_empty() && records.len() <= 2, "{body}");
+    assert_eq!(records[0]["seq"], body["tail_seq"], "newest first");
+    let (status, body) = call(
+        &router,
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=daemon.*&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["records"][0]["kind"]
+            .as_str()
+            .unwrap()
+            .starts_with("daemon.")
+    );
+    let lisa = f.me + 1;
+    let (status, body) = call(&router, lisa, "GET", "/v2/audit", "").await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("forbidden")),
+        "{body}"
+    );
+    let session = andromeda_core::SessionId::default();
+    let (status, body) = call(
+        &router,
+        lisa,
+        "GET",
+        &format!("/v2/audit?session={session}"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("storage_unavailable")),
+        "{body}"
+    );
+    assert!(body.get("records").is_none());
 }
 
 /// T03 §4.8: an operator's export streams the runtime's NDJSON, from the
