@@ -49,7 +49,7 @@ fn stopped(since: Option<&str>, by: Option<&str>) -> String {
         (None, Some(by)) => format!(" (triggered by {by})"),
         (None, None) => String::new(),
     };
-    format!("The system is in emergency stop{when}. Resume it with: andromeda resume")
+    format!("The system is in emergency stop{when}. Resume it with `andromeda resume`.")
 }
 
 fn whoami_line(principal: &str, uid: Option<u32>, listener: Option<&str>) -> String {
@@ -93,7 +93,8 @@ fn code(code: Code) -> &'static str {
         Code::InvalidTask => "The task is not valid.",
         Code::InvalidChange => "The change did not pass validation.",
         Code::ApprovalRequired => {
-            "This needs an approval first: decide it with `andromeda approvals`, then retry."
+            "This needs an approval first: find it with `andromeda approvals list`, decide \
+             it, then retry."
         }
         Code::SecretMissing => {
             "The key it needs is not stored: add it with `andromeda keys add <provider>`."

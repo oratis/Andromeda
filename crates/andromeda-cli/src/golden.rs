@@ -2,7 +2,8 @@
 //!
 //! [`assert_golden`] compares a rendered text with
 //! `crates/andromeda-cli/golden/<name>`, byte for byte. To update the files
-//! deliberately, run the tests with `UPDATE_GOLDEN=1` and review the diff;
+//! deliberately, run the tests with `UPDATE_GOLDEN=1` (exactly `1`) and
+//! review the diff;
 //! the variable is read only here, in test code. A changed English or
 //! Chinese text is a change of what users read, so it goes through review
 //! like code.
@@ -22,7 +23,7 @@ fn golden_path(name: &str) -> PathBuf {
 /// regenerate it.
 pub(crate) fn assert_golden(name: &str, rendered: &str) {
     let path = golden_path(name);
-    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+    if std::env::var_os("UPDATE_GOLDEN").is_some_and(|value| value == "1") {
         std::fs::write(&path, rendered)
             .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
         return;

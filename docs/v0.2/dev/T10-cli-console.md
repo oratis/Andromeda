@@ -795,6 +795,9 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     不认识的码或没有码时给出请求、状态码与码。测试从 00 §4.4 的表里读出全部错误码，逐个确认目录有说明，所以那张表加了码而目录没跟上会失败。
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
+  - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`doctor` T10-6、`keys` T10-5、`rescue` T10-17、`resume` 与 `usage` T10-11），
+    命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。
   - §6 的白名单测试：非测试代码里的 `print!`、`println!`、`eprint!`、`eprintln!` 只允许出现在 `output.rs`（打印渲染好的 `Msg`）、`gate/mod.rs`（`gate translate`）、
@@ -857,7 +860,7 @@ CLI 没有配置文件。影响它的只有 §4.4 的全局参数与 [00 §6](./
 | 传输 | 对真实的 `andromedad` 路由与真实 UNIX socket：四种方法、chunked、长轮询、流式、版本头不符、连接被拒、socket 不存在。现状（T10-1、T10-2）：守护进程的 `/v2` 路由尚未在 socket 上提供，这些用例目前对真实 UNIX socket 上的脚本化服务端运行（逐字节写出、可控的停顿与断开）；`andromedad` 提供路由后（T04）改为对真实路由再跑一遍 |
 | 传输（保留） | `taskd.rs` 的 4 条解析器测试迁入 `client/http.rs`，其余 taskd 测试留在原处、改走共享客户端的 TCP 传输。TCP 模式的变化：连接超时由 10 秒改为 5 秒，传输类错误文案改为共享客户端的措辞（令牌相关的文案不变） |
 | 解析 | 每条命令的参数解析正反例；被移除的命令给出归档提示 |
-| Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份，存 `tests/golden/<命令>.<语言>.txt`；非 TTY、宽度固定为 100 列、时钟与 ID 固定 |
+| Golden（人读） | 每条命令在固定数据下的 stdout 与 stderr，`zh` 与 `en` 各一份；非 TTY、宽度固定为 100 列、时钟与 ID 固定。现状（T10-4）：文件在 `crates/andromeda-cli/golden/<名>.txt`，比对函数是二进制 crate 里的 `src/golden.rs`（`cfg(test)`），只给单元测试用；第一条在 `tests/` 下做按命令 golden 的工作项把它移到共享的测试辅助模块。`UPDATE_GOLDEN=1`（必须正好是 `1`）时重写 |
 | Golden（JSON） | `--json` 输出逐字节等于守护进程的响应体（证明 CLI 没有改写） |
 | 主体说明 | 分别以 root、操作员组成员、`lisa`、`agent`、陌生 UID 运行一条操作员命令，核对退出码与说明文案（容器内，多 UID） |
 | 退出码 | [00 §4.4](./00-conventions.md) 的每个错误码映射到 §4.4 的退出码，表驱动 |

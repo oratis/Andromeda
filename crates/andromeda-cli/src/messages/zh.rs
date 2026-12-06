@@ -42,7 +42,7 @@ fn stopped(since: Option<&str>, by: Option<&str>) -> String {
         (None, Some(by)) => format!("（由 {by} 触发）"),
         (None, None) => String::new(),
     };
-    format!("系统处于紧急停止状态{when}。恢复：andromeda resume")
+    format!("系统处于紧急停止状态{when}。恢复：`andromeda resume`")
 }
 
 fn whoami_line(principal: &str, uid: Option<u32>, listener: Option<&str>) -> String {
@@ -76,7 +76,9 @@ fn code(code: Code) -> &'static str {
         }
         Code::InvalidTask => "任务不合法。",
         Code::InvalidChange => "变更未通过校验。",
-        Code::ApprovalRequired => "该操作需要先获批准：用 `andromeda approvals` 处理后再试。",
+        Code::ApprovalRequired => {
+            "该操作需要先获批准：用 `andromeda approvals list` 找到它，作出决定后再试。"
+        }
         Code::SecretMissing => "所需的密钥没有录入：用 `andromeda keys add <服务商>` 添加。",
         Code::ProviderUnknown => "没有注册这个服务商。",
         Code::PostureViolation => "当前的隔离姿态不允许该操作：参见 `andromeda doctor`。",

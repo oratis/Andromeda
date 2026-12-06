@@ -7,17 +7,23 @@
 [OperatorNotAllowed] Operators cannot call this endpoint: it belongs to another principal (the harness, or the host app).
 [Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app. Evidence: pty /dev/pts/3 belongs to uid 1000.
 [Refused] andromedad refused this request (reason: quota).
+[Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app.
 [NeedsOperatorOther] This command is not available to the host_app principal (uid=1000(ada)). Run it as an operator.
 [Ring0Immutable] This change touches the trust kernel itself and cannot go through the change pipeline; it is only updated with a release.
-[Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z, triggered by operator). Resume it with: andromeda resume
-[Stopped] The system is in emergency stop. Resume it with: andromeda resume
+[Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z, triggered by operator). Resume it with `andromeda resume`.
+[Stopped] The system is in emergency stop. Resume it with `andromeda resume`.
+[Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z). Resume it with `andromeda resume`.
+[Stopped] The system is in emergency stop (triggered by host). Resume it with `andromeda resume`.
 [DaemonSaid] andromedad said: the call is gone
 [WhoamiLine] operator (uid 0, listener unix)
 [WhoamiLine] tool
-[VersionCli] andromeda 0.2.0 (commit abc1234, aarch64-apple-darwin)
-[VersionDaemon] andromedad 0.2.0
+[WhoamiLine] harness (uid 951)
+[WhoamiLine] viewer (listener viewer)
+[VersionCli] andromeda 9.9.9 (commit abc1234, aarch64-apple-darwin)
+[VersionDaemon] andromedad 9.9.9
 [VersionDaemonUnreachable] andromedad: not reachable
 [VersionDaemonMismatch] andromedad: answers with control API version (none), this CLI speaks version 2; install matching versions
+[VersionDaemonMismatch] andromedad: answers with control API version 1, this CLI speaks version 2; install matching versions
 [VersionDaemonRefused] andromedad: reachable, but refused to tell its version (HTTP 403)
 [VersionDaemonFailed] andromedad: reachable, but its answer did not carry a version
 [HttpFailed] andromedad refused POST /v2/exec: HTTP 418 teapot.
@@ -28,6 +34,7 @@
 [ClosedWithoutAnswer] andromedad at /tmp/t/andromedad.sock closed the connection without answering; it may have restarted. Retry, or run `andromeda doctor`
 [StreamInterrupted] the stream from andromedad at /tmp/t/andromedad.sock was interrupted (connection reset); the outcome of the operation is unknown, check the audit log
 [ApiVersionMismatch] the CLI and andromedad do not match: this CLI (<version>) speaks control API v2, but /tmp/t/andromedad.sock answered with API version 1. Install matching versions of andromeda and andromedad
+[ApiVersionMismatch] the CLI and andromedad do not match: this CLI (<version>) speaks control API v2, but /tmp/t/andromedad.sock answered with API version (none). Install matching versions of andromeda and andromedad
 [UnreadableResponse] andromedad answered with something that is not JSON
 [InvalidRequest] the path must start with /v2/
 [TimedOut] timed out trying to connect to andromedad at /tmp/t/andromedad.sock; the daemon may be overloaded or stuck. Run `andromeda doctor`
@@ -54,7 +61,7 @@
 [Code approval_digest_mismatch] The item changed or was replaced since you looked at it: open it again and confirm what it says now.
 [Code invalid_task] The task is not valid.
 [Code invalid_change] The change did not pass validation.
-[Code approval_required] This needs an approval first: decide it with `andromeda approvals`, then retry.
+[Code approval_required] This needs an approval first: find it with `andromeda approvals list`, decide it, then retry.
 [Code secret_missing] The key it needs is not stored: add it with `andromeda keys add <provider>`.
 [Code provider_unknown] No such provider is registered.
 [Code posture_violation] The current isolation posture does not allow this: see `andromeda doctor`.

@@ -402,6 +402,10 @@ mod tests {
                 reason: "quota".into(),
                 evidence: None,
             },
+            Msg::Refused {
+                reason: "agent_surface".into(),
+                evidence: None,
+            },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
@@ -414,6 +418,14 @@ mod tests {
             Msg::Stopped {
                 since: None,
                 by: None,
+            },
+            Msg::Stopped {
+                since: Some("2026-12-04T10:00:00Z".into()),
+                by: None,
+            },
+            Msg::Stopped {
+                since: None,
+                by: Some("host".into()),
             },
             Msg::DaemonSaid {
                 message: "the call is gone".into(),
@@ -428,16 +440,31 @@ mod tests {
                 uid: None,
                 listener: None,
             },
+            Msg::WhoamiLine {
+                principal: "harness".into(),
+                uid: Some(951),
+                listener: None,
+            },
+            Msg::WhoamiLine {
+                principal: "viewer".into(),
+                uid: None,
+                listener: Some("viewer".into()),
+            },
             Msg::VersionCli {
-                version: "0.2.0",
+                // Never the package's version, which the catalog writes as
+                // `<version>`.
+                version: "9.9.9",
                 commit: "abc1234",
                 target: "aarch64-apple-darwin",
             },
             Msg::VersionDaemon {
-                version: "0.2.0".into(),
+                version: "9.9.9".into(),
             },
             Msg::VersionDaemonUnreachable,
             Msg::VersionDaemonMismatch { found: None },
+            Msg::VersionDaemonMismatch {
+                found: Some("1".into()),
+            },
             Msg::VersionDaemonRefused { status: 403 },
             Msg::VersionDaemonFailed,
             Msg::HttpFailed {
@@ -464,6 +491,10 @@ mod tests {
             Msg::ApiVersionMismatch {
                 target: target(),
                 found: Some("1".into()),
+            },
+            Msg::ApiVersionMismatch {
+                target: target(),
+                found: None,
             },
             Msg::UnreadableResponse {
                 detail: "andromedad answered with something that is not JSON".into(),
@@ -529,14 +560,10 @@ mod tests {
         let cjk = |text: &str| text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
         for message in samples() {
             let zh = message.render(Lang::Zh);
+            // Only names and numbers in both languages.
             let same_in_both = matches!(
                 message,
-                Msg::VersionDaemon { .. }
-                    | Msg::WhoamiLine {
-                        uid: None,
-                        listener: None,
-                        ..
-                    }
+                Msg::VersionDaemon { .. } | Msg::WhoamiLine { listener: None, .. }
             );
             assert!(cjk(&zh) || same_in_both, "untranslated: {zh}");
             assert!(!zh.contains('\n'), "one line: {zh:?}");
@@ -731,6 +758,59 @@ mod tests {
                     .count()
             })
             .sum()
+    }
+
+    /// Commands the catalog names that are not built yet, with the work item
+    /// that adds each. A command leaves this list in the PR that builds it.
+    const PLANNED: [(&str, &str); 6] = [
+        ("approvals", "T10-12"),
+        ("doctor", "T10-6"),
+        ("keys", "T10-5"),
+        ("rescue", "T10-17"),
+        ("resume", "T10-11"),
+        ("usage", "T10-11"),
+    ];
+
+    /// #179 review: every `andromeda <command>` a message tells the user to
+    /// run (always in backticks) exists in the CLI, or is listed in
+    /// [`PLANNED`]; and no planned command is listed once it exists.
+    #[test]
+    fn messages_name_only_commands_that_exist_or_are_planned() {
+        use clap::CommandFactory as _;
+
+        let cli = crate::Cli::command();
+        let existing: BTreeSet<String> = cli
+            .get_subcommands()
+            .map(|command| command.get_name().to_owned())
+            .collect();
+        let mut named = BTreeSet::new();
+        for lang in [Lang::En, Lang::Zh] {
+            for message in samples() {
+                let text = message.render(lang);
+                // The odd-numbered pieces are inside backticks.
+                for quoted in text.split('`').skip(1).step_by(2) {
+                    let command = quoted.strip_prefix("sudo ").unwrap_or(quoted);
+                    if let Some(rest) = command.strip_prefix("andromeda ") {
+                        let word = rest.split(' ').next().unwrap_or_default();
+                        named.insert(word.to_owned());
+                    }
+                }
+            }
+        }
+        assert!(named.contains("keys"), "the scan finds commands: {named:?}");
+        for command in &named {
+            let planned = PLANNED.iter().any(|(name, _)| name == command);
+            assert!(
+                existing.contains(command) || planned,
+                "a message names `andromeda {command}`, which neither exists nor is planned"
+            );
+        }
+        for (command, item) in PLANNED {
+            assert!(
+                !existing.contains(command),
+                "`andromeda {command}` exists now: remove it from PLANNED ({item})"
+            );
+        }
     }
 
     #[test]

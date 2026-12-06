@@ -255,7 +255,12 @@ fn explain(error: &ClientError, client: &Client) -> Option<Msg> {
                 },
             }
         }
-        (_, Some(code)) if let Some(code) = Code::parse(code) => Msg::Code { code },
+        // A plain nested match: `if let` guards need a newer Rust than the
+        // declared rust-version (1.88).
+        (_, Some(code)) => match Code::parse(code) {
+            Some(code) => Msg::Code { code },
+            None => local_message(error),
+        },
         _ => local_message(error),
     };
     Some(message)
@@ -517,7 +522,7 @@ mod tests {
         assert_eq!(error.exit, 9);
         assert_eq!(
             error.message,
-            "The system is in emergency stop (since 2026-12-03T15:04:05Z, triggered by operator). Resume it with: andromeda resume"
+            "The system is in emergency stop (since 2026-12-03T15:04:05Z, triggered by operator). Resume it with `andromeda resume`."
         );
     }
 

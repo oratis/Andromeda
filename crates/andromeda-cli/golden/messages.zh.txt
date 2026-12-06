@@ -7,17 +7,23 @@
 [OperatorNotAllowed] 操作员不能调用这个端点：它属于别的主体（harness 或宿主应用）。
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。依据：pty /dev/pts/3 belongs to uid 1000。
 [Refused] andromedad 拒绝了这个请求（原因：quota）。
+[Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。
 [NeedsOperatorOther] host_app 主体（uid=1000(ada)）不能使用本命令。请以操作员身份运行。
 [Ring0Immutable] 这项变更触及信任内核本身，不能走变更流水线；它只随版本发布更新。
-[Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：andromeda resume
-[Stopped] 系统处于紧急停止状态。恢复：andromeda resume
+[Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
+[Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
+[Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起）。恢复：`andromeda resume`
+[Stopped] 系统处于紧急停止状态（由 host 触发）。恢复：`andromeda resume`
 [DaemonSaid] andromedad 原文：the call is gone
 [WhoamiLine] operator（uid 0，监听 unix）
 [WhoamiLine] tool
-[VersionCli] andromeda 0.2.0（提交 abc1234，aarch64-apple-darwin）
-[VersionDaemon] andromedad 0.2.0
+[WhoamiLine] harness（uid 951）
+[WhoamiLine] viewer（监听 viewer）
+[VersionCli] andromeda 9.9.9（提交 abc1234，aarch64-apple-darwin）
+[VersionDaemon] andromedad 9.9.9
 [VersionDaemonUnreachable] andromedad：连不上
 [VersionDaemonMismatch] andromedad：应答的控制接口版本未知（应答没有版本头），本 CLI 使用版本 2；请安装相互匹配的版本
+[VersionDaemonMismatch] andromedad：应答的控制接口版本为 1，本 CLI 使用版本 2；请安装相互匹配的版本
 [VersionDaemonRefused] andromedad：连得上，但拒绝告知版本（HTTP 403）
 [VersionDaemonFailed] andromedad：连得上，但应答里没有版本
 [HttpFailed] andromedad 拒绝了 POST /v2/exec：HTTP 418 teapot。
@@ -28,6 +34,7 @@
 [ClosedWithoutAnswer] /tmp/t/andromedad.sock 上的 andromedad 没有应答就关闭了连接，可能刚刚重启。请重试，或运行 `andromeda doctor`
 [StreamInterrupted] 来自 /tmp/t/andromedad.sock 上 andromedad 的流中断了（connection reset）；操作的结果未知，请查审计日志
 [ApiVersionMismatch] CLI 与 andromedad 不匹配：本 CLI（<version>）使用控制接口 v2，而 /tmp/t/andromedad.sock 应答的接口版本为 1。请安装相互匹配的 andromeda 与 andromedad
+[ApiVersionMismatch] CLI 与 andromedad 不匹配：本 CLI（<version>）使用控制接口 v2，而 /tmp/t/andromedad.sock 应答的接口版本未知（应答没有版本头）。请安装相互匹配的 andromeda 与 andromedad
 [UnreadableResponse] andromedad 的应答无法读取：andromedad answered with something that is not JSON
 [InvalidRequest] 请求无法构造：the path must start with /v2/
 [TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：连接）；守护进程可能过载或卡住了。运行 `andromeda doctor`
@@ -54,7 +61,7 @@
 [Code approval_digest_mismatch] 该事项在你查看之后已被修改或替换：请重新打开，按它现在的内容确认。
 [Code invalid_task] 任务不合法。
 [Code invalid_change] 变更未通过校验。
-[Code approval_required] 该操作需要先获批准：用 `andromeda approvals` 处理后再试。
+[Code approval_required] 该操作需要先获批准：用 `andromeda approvals list` 找到它，作出决定后再试。
 [Code secret_missing] 所需的密钥没有录入：用 `andromeda keys add <服务商>` 添加。
 [Code provider_unknown] 没有注册这个服务商。
 [Code posture_violation] 当前的隔离姿态不允许该操作：参见 `andromeda doctor`。
