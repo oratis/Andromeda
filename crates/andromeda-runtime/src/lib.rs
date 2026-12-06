@@ -5,6 +5,7 @@
 //! behind separately attested isolation and broker interfaces.
 
 pub mod audit;
+pub mod audit_wire;
 pub mod chain;
 pub mod sessions;
 mod tasks;

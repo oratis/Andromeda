@@ -894,3 +894,95 @@ async fn queries_filter_page_and_stop_at_the_scan_bound() {
     assert_eq!(page.records.len(), 0);
     writer.shutdown().unwrap();
 }
+
+/// T03-11: every filter of `GET /v2/audit`, kind prefixes, and the
+/// newest-first pages (`before_seq`), across several segments.
+#[tokio::test]
+async fn queries_filter_by_every_field_and_page_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &small());
+    let session = andromeda_core::SessionId::default();
+    for i in 0..30_usize {
+        let kind = [
+            "call.authorized",
+            "call.outcome",
+            "exec.started",
+            "session.created",
+        ][i % 4];
+        let mut e = event(kind, i);
+        if i % 3 == 0 {
+            e.session = Some(session);
+            e.principal = Principal::Harness;
+        }
+        let at = now() + chrono::TimeDelta::minutes(i64::try_from(i).unwrap());
+        audit.append(e, Durability::Batched, at).await.unwrap();
+    }
+    assert!(list_segments(dir.path()).unwrap().len() > 2);
+    let q = |f: &dyn Fn(&mut AuditQuery)| {
+        let mut q = AuditQuery {
+            limit: 1000,
+            ..Default::default()
+        };
+        f(&mut q);
+        q
+    };
+    let seqs =
+        |p: &andromeda_runtime::AuditPage| p.records.iter().map(|r| r.seq).collect::<Vec<_>>();
+    let page = audit
+        .query(&q(&|q| q.kinds = vec!["call.*".into()]))
+        .await
+        .unwrap();
+    assert!(page.records.iter().all(|r| r.kind.starts_with("call.")));
+    assert_eq!(page.records.len(), 16);
+    // `call.*` is a prefix of a dotted name: never `callback.sent`.
+    let mut other = page.records[0].clone();
+    other.kind = "callback.sent".into();
+    assert!(!q(&|q| q.kinds = vec!["call.*".into()]).matches(&other));
+    other.kind = "call".into();
+    assert!(!q(&|q| q.kinds = vec!["call.*".into()]).matches(&other));
+    let page = audit
+        .query(&q(&|q| {
+            q.principal = Some(Principal::Harness);
+            q.session = Some(session);
+        }))
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 10);
+    // `since` included, `until` excluded.
+    let page = audit
+        .query(&q(&|q| {
+            q.since = Some(now() + chrono::TimeDelta::minutes(5));
+            q.until = Some(now() + chrono::TimeDelta::minutes(8));
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&page), [6, 7, 8]);
+    assert_eq!(page.tail_seq, 30);
+    // Newest first, five at a time, to the start.
+    let mut before = Some(u64::MAX);
+    let mut all = Vec::new();
+    while let Some(b) = before {
+        let page = audit
+            .query(&q(&|q| {
+                q.before_seq = Some(b);
+                q.limit = 5;
+            }))
+            .await
+            .unwrap();
+        assert!(page.records.len() <= 5);
+        all.extend(seqs(&page));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=30).rev().collect::<Vec<_>>());
+    // Newest first with a filter: the newest matches only.
+    let page = audit
+        .query(&q(&|q| {
+            q.before_seq = Some(u64::MAX);
+            q.kinds = vec!["session.created".into()];
+            q.limit = 2;
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&page), [28, 24]);
+    writer.shutdown().unwrap();
+}
