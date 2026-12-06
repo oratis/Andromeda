@@ -222,10 +222,28 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **紧急停止的钩子**（T04-8）：第 13 步建好监督器后装上 `KernelStopHooks`。
     - 停止时停下所有在跑或待跑的服务，并记住它们。
     - 恢复时只重新拉起这些服务，以及启动时因停止而登记的服务，绝不拉起恢复那一刻安全模式扣住的关键服务（F07 §6）。
-    - 助手的 `kill_all`、`unblock` 随第 7 步的链接接上，网关的开关随第 10–11 步接上；在那之前这两个钩子什么都不做。
-  - **要求**（`Requirements`）：取助手报告具备的全部隔离机制（`start::requirements`，随第 7 步的链接接入；在那之前要求 Landlock 与 seccomp）。某个机制失效时派生失败，而不是在没有它的情况下运行。
+    - 经第 7 步的链接：`kill_agents` 是 `kill_all{tool, block_new}`（代理的执行以 tool 账户运行，00 §2.2），`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`（T06 §4.12.8）。
+      没有连着的助手时这些钩子报错，停止记为不完整（`Incomplete`），而不是声称杀掉了。
+    - 网关的开关随第 10–11 步接上；在那之前它什么都不做。
+  - **要求**（`Requirements`，fail closed，T06 §4.14，#320 评审）：经链接的每次派生要求三者之并（`start::require_reported`）：
+    - 请求建好时的要求，即第 13 步的下限：助手当时的报告，没有报告时是 Landlock 与 seccomp；
+    - 本次连接握手时报告的全部机制；
+    - 助手现在报告的全部机制。
+    推送或被破坏的自检只能加、不能减。助手不再报告其中某个机制时，派生不发出，服务带着缺的机制名等待（`start::missing`；最长退避，不计入崩溃窗口），而不是在没有它的情况下运行。
+    回来时少了机制的助手，同样让服务等到它重新报告该机制或 `andromedad` 重启（新的第 13 步以新的报告为下限）。
+    服务**没有**固定的 Landlock + seccomp 下限（协调方决定，2026-12-06，#320 评审）：没有 Landlock 的主机按 T07 的设计降级运行并说明，
+    姿态报 `landlock_unavailable`（T07 §4.6），doctor 的 `posture.sandbox` 一行警告“只有 UID 分离、NNP、rlimit”（T07 §4.10），只有 `sandbox_backend = none` 才失败，T02 再按姿态让相应动作询问。
+    固定下限会让 LISA 恰好在这些主机上起不来；要守住的是服务永远不以比它启动时更少的机制运行，上面的并集与等待就是这个保证。
+  - **个人数据**（T06 §4.11、§4.14）：tool 服务每次派生都把当前姿态的全部个人挂载放进 `hidden_paths`。
+    tool 档位都隐藏个人挂载（执行器拒绝不隐藏的 tool 档位），服务也没有能解除隐藏的授权。`lisa` 的 `service-lisa` 档位不隐藏，所以它没有要隐藏的。
+    每次派生隐藏了什么记在 `HiddenAtSpawn`（`Booted.hidden_at_spawn`）。
+  - **新的个人挂载**：`start::restart_on_new_mounts` 在姿态变化稳定 2 秒（`MOUNT_SETTLE`）之后，对照姿态里实际的个人挂载与每个在跑的 tool 服务上次派生时隐藏的集合。
+    有没隐藏的挂载就重启该服务，审计 `service.restarted{reason: "posture_changed"}`，新的派生会隐藏它。
+    看的是实际的挂载，不是变化里的 `new_personal_mounts`，所以：审计失败后评估器把全部挂载列为新的，不会引起重启；一个反复挂上又卸下的挂载，至多让服务重启一次。
+    `lisa`、已停止或失败的服务不动。
+  - **等待的审计**：同一原因的等待只写一条 `service.restarted`，原因变了或服务启动过之后才再写，不再是每次退避一条（#320 评审：网关没接上时每分钟一条）。
   - **关闭**：在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
-  - **测试**：在 `tests/boot.rs`（`step_13_*`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`）。
+  - **测试**：在 `tests/boot.rs`（`step_13_*`、`personal_mounts_are_hidden_and_new_ones_restart_tool_services`、`a_spawn_requires_what_the_helper_reports`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`）。
   - **没有做**：
     - T11 §4.2.4 的 P2–P4（结构目录、Ring 0 重新物化、漂移检查），随 T08 的漂移检查；
     - P5（就绪后的 API 版本），随 Track C 的 T11 接线；

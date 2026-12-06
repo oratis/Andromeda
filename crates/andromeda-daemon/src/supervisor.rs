@@ -558,6 +558,9 @@ struct Service {
     refused: Option<String>,
     /// Registered but not started until a restart.
     parked: Option<Parked>,
+    /// The reason of the uncounted wait in progress: a wait audits
+    /// `service.restarted` once per reason, not every backoff (#320 review).
+    last_wait: Option<String>,
 }
 
 /// A run in which the program started.
@@ -721,6 +724,7 @@ impl Supervisor {
                 shared: Arc::clone(&shared),
                 refused,
                 parked: parked.get(name.as_str()).copied(),
+                last_wait: None,
             };
             tokio::spawn(service.run());
         }
@@ -1066,6 +1070,7 @@ impl Service {
             tokio::select! {
                 event = process.events.recv() => match event {
                     Some(ServiceEvent::Started { pid }) => {
+                        self.last_wait = None;
                         started = true;
                         self.set(ServiceState::Starting, |s| s.pid = pid);
                         if self.audit("service.started", json!({"pid": pid})).await.is_err() {
@@ -1372,7 +1377,8 @@ impl Service {
         self.publish(window);
         let delay = self.cfg.backoff(*step);
         *step += 1;
-        self.backoff(delay, reason, window.len()).await
+        self.last_wait = None;
+        self.backoff(delay, reason, window.len(), true).await
     }
 
     /// The helper is unreachable or busy: retry at the longest backoff,
@@ -1384,23 +1390,32 @@ impl Service {
             .status()
             .get(&self.name)
             .map_or(0, |s| s.restarts_in_window);
-        self.backoff(delay, reason, restarts).await
+        let audit = self.last_wait.as_deref() != Some(reason.as_str());
+        self.last_wait = Some(reason.clone());
+        self.backoff(delay, reason, restarts, audit).await
     }
 
-    async fn backoff(&mut self, delay: Duration, reason: String, restarts: usize) -> Next {
+    async fn backoff(
+        &mut self,
+        delay: Duration,
+        reason: String,
+        restarts: usize,
+        audit: bool,
+    ) -> Next {
         let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.set(ServiceState::Backoff, |s| {
             s.restarts_in_window = restarts;
             s.next_restart_in_ms = Some(ms);
             s.detail = Some(reason.clone());
         });
-        if self
-            .audit(
-                "service.restarted",
-                json!({"reason": reason, "backoff_ms": ms, "restarts_in_window": restarts}),
-            )
-            .await
-            .is_err()
+        if audit
+            && self
+                .audit(
+                    "service.restarted",
+                    json!({"reason": reason, "backoff_ms": ms, "restarts_in_window": restarts}),
+                )
+                .await
+                .is_err()
         {
             return self.audit_down();
         }

@@ -159,6 +159,8 @@ pub struct Booted {
     /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
     /// have no LISA installed put their own).
     pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
+    /// What each of step 13's spawns hid (T06 §4.14).
+    pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
     /// with no helper or during an emergency stop (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
@@ -351,6 +353,7 @@ async fn boot_locked(
         held,
         gateway_start: crate::gateway::GatewayStart::unavailable(),
         lisa_preflight: Arc::new(crate::start::InstalledLisa),
+        hidden_at_spawn: Arc::default(),
         supervisor: None,
         generation,
         exec: None,
@@ -1561,6 +1564,7 @@ impl Booted {
         // Every mechanism the helper reports it has; without a helper yet,
         // Landlock and seccomp. Through the link, each spawn requires what
         // the helper connected at that moment reports instead.
+        let hidden = Arc::clone(&self.hidden_at_spawn);
         let reqs = self.helper.capabilities().map_or(
             andromeda_executor::proto::Requirements {
                 landlock: true,
@@ -1584,6 +1588,12 @@ impl Booted {
             requirements: reqs,
             lisa: Arc::clone(&self.gateway_start.lisa),
             preflight: Arc::clone(&self.lisa_preflight),
+            posture: {
+                use andromeda_runtime::sessions::KernelContext as _;
+                let context = Arc::clone(&self.context);
+                Arc::new(move || Arc::clone(&context.snapshot().posture))
+            },
+            hidden: Arc::clone(&hidden),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
             held: &self.held,
             stopped: Arc::clone(&self.stopped),
@@ -1592,12 +1602,14 @@ impl Booted {
         match started {
             Services::Started(supervisor, parked) => {
                 // An emergency stop and its resume reach the services now.
-                self.emergency
-                    .set_hooks(Arc::new(crate::start::KernelStopHooks::new(
+                self.emergency.set_hooks(Arc::new(
+                    crate::start::KernelStopHooks::new(
                         Arc::clone(&supervisor),
                         self.safe_mode.clone(),
                         &parked,
-                    )));
+                    )
+                    .with_helper(self.helper.clone()),
+                ));
                 let paths = self.paths.clone();
                 let fallback = self.generation;
                 crate::safe_mode::watch(
@@ -1610,6 +1622,8 @@ impl Booted {
                 drop(crate::start::restart_on_new_mounts(
                     self.posture.changes(),
                     Arc::clone(&supervisor),
+                    hidden,
+                    crate::start::MOUNT_SETTLE,
                 ));
                 self.supervisor = Some(supervisor);
             }
