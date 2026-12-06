@@ -39,8 +39,21 @@ pub struct OpenedRec {
     pub client_ref: Option<String>,
     pub rules_digest: String,
     pub inherited_taint: Vec<TaintSource>,
+    /// The `dropped` count of the taint inherited from a predecessor
+    /// (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub inherited_dropped: u64,
+    /// The Web session that closed last under the same `client_ref`, whose
+    /// taint this session continues (T03 §4.8; omitted when none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<SessionId>,
     pub envelope: Envelope,
     pub audit_seq: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What the executor runs for an allowed call with an `Execute` action
@@ -104,6 +117,10 @@ pub struct OutcomeRec {
 pub struct TaintedRec {
     pub sources: Vec<TaintSource>,
     pub via_child: Option<SessionId>,
+    /// Late taint of a closed predecessor, passed on to the session that
+    /// continues its `client_ref` (T03 §4.8; omitted when none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_predecessor: Option<SessionId>,
     pub dropped_total: u64,
     pub audit_seq: u64,
 }
