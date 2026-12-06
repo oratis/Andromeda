@@ -304,9 +304,11 @@ fn the_usage_view_reports_rows_totals_and_budgets() {
     assert_eq!(view["rows"][0]["cache_read_tokens"], Value::Null);
     assert_eq!(view["rows"][1]["failed"], 14);
     crate::golden::assert_golden("view_usage", &view);
+    // One row does not record `failed`: the total is unknown, not 14
+    // (#212 re-review, ADR 0007).
     assert_eq!(
         view["totals"],
-        json!({"requests": 212, "failed": 14, "tokens_in": 1_800_000, "tokens_out": 92_000,
+        json!({"requests": 212, "failed": null, "tokens_in": 1_800_000, "tokens_out": 92_000,
                "cost_usd_micros": null})
     );
     let day = &view["budgets"][0];
@@ -488,4 +490,14 @@ fn a_probe_is_shown_only_for_its_provider() {
     assert_eq!(find("anthropic")["secret_present"], true);
     assert_eq!(find("anthropic")["last_probe"], Value::Null);
     assert_eq!(find("local")["secret_present"], Value::Null);
+}
+
+/// A total of an optional field: the sum when every row records it, `None`
+/// as soon as one does not, and 0 for no rows.
+#[test]
+fn a_total_is_null_when_any_row_is() {
+    assert_eq!(super::total([Some(3), Some(4)].into_iter()), Some(7));
+    assert_eq!(super::total([Some(3), None, Some(4)].into_iter()), None);
+    assert_eq!(super::total([None].into_iter()), None);
+    assert_eq!(super::total(std::iter::empty()), Some(0));
 }
