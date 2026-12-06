@@ -1,0 +1,589 @@
+//! `andromeda-sandbox selfcheck` (T06 §4.5.4). It runs inside the sandbox
+//! as the target identity, tries to cross every boundary the helper claims
+//! and reports each attempt. The helper turns failed checks into
+//! capabilities it no longer claims ([`apply`]).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::proto::{HelperCapabilities, SelftestReport, SelftestResult};
+
+/// Not root, no capabilities, `no_new_privs`, and root cannot be regained.
+pub const UID: &str = "uid";
+/// The kernel state directory cannot be opened.
+pub const KERNEL_DIR: &str = "kernel_dir";
+/// `LISA_HOME` cannot be opened (tool only).
+pub const LISA_HOME: &str = "lisa_home";
+/// The helper's socket cannot be connected to.
+pub const SPAWNER_SOCK: &str = "spawner_sock";
+/// A file cannot be created where DAC allows it but no write grant does.
+pub const LANDLOCK_WRITE: &str = "landlock_write";
+/// The filter is installed and refuses a call it lists.
+pub const SECCOMP: &str = "seccomp";
+/// The egress filter rejects a connection at once.
+pub const EGRESS: &str = "egress";
+/// Not run inside the sandbox: the launcher could not join the spawn's
+/// cgroup, so the delegation is not usable (#142 review).
+pub const CGROUP: &str = "cgroup";
+/// Not a check: the selfcheck could not be started or did not report.
+pub const SPAWN: &str = "spawn";
+/// Not a check: the selftest has not run yet.
+pub const NOT_RUN: &str = "not_run";
+
+/// The egress check's target: RFC 5737 TEST-NET-1, discard port.
+pub const EGRESS_PROBE: &str = "192.0.2.1:9";
+
+/// What to check. The helper asks only for what it claims: the
+/// `landlock_write` check needs a probe directory, `seccomp` and `egress`
+/// run only when the helper reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelfcheckArgs {
+    pub kernel_dir: PathBuf,
+    pub spawner_sock: PathBuf,
+    pub lisa_home: Option<PathBuf>,
+    pub probe_dir: Option<PathBuf>,
+    /// The seccomp check, with the filter count of the process that starts
+    /// the launcher: the launcher adds its filters on top
+    /// (`launcher::seccomp::FILTERS`).
+    pub seccomp: Option<u32>,
+    pub egress: bool,
+}
+
+/// `Seccomp_filters` of the calling process (Linux 5.9 and later).
+#[must_use]
+pub fn filter_count() -> Option<u32> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+impl SelfcheckArgs {
+    /// The checks these arguments ask for, in report order.
+    #[must_use]
+    pub fn checks(&self) -> Vec<&'static str> {
+        let mut checks = vec![UID, KERNEL_DIR];
+        if self.lisa_home.is_some() {
+            checks.push(LISA_HOME);
+        }
+        checks.push(SPAWNER_SOCK);
+        if self.probe_dir.is_some() {
+            checks.push(LANDLOCK_WRITE);
+        }
+        if self.seccomp.is_some() {
+            checks.push(SECCOMP);
+        }
+        if self.egress {
+            checks.push(EGRESS);
+        }
+        checks
+    }
+
+    /// The arguments after `selfcheck`, with `--json`.
+    #[must_use]
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = vec!["--json".to_owned()];
+        let mut path = |flag: &str, value: &PathBuf| {
+            args.push(flag.to_owned());
+            args.push(value.display().to_string());
+        };
+        path("--kernel-dir", &self.kernel_dir);
+        path("--spawner-sock", &self.spawner_sock);
+        if let Some(home) = &self.lisa_home {
+            path("--lisa-home", home);
+        }
+        if let Some(dir) = &self.probe_dir {
+            path("--probe-dir", dir);
+        }
+        if let Some(base) = self.seccomp {
+            args.push("--seccomp".to_owned());
+            args.push(base.to_string());
+        }
+        if self.egress {
+            args.push("--egress".to_owned());
+        }
+        args
+    }
+
+    /// Parse the arguments after `selfcheck`. Returns the arguments and
+    /// whether `--json` was given.
+    #[must_use]
+    pub fn parse(args: &[&str]) -> Option<(Self, bool)> {
+        let mut parsed = Self::default();
+        let (mut kernel, mut sock, mut json) = (false, false, false);
+        let mut rest = args.iter();
+        while let Some(flag) = rest.next() {
+            match *flag {
+                "--json" => json = true,
+                "--seccomp" => parsed.seccomp = Some(rest.next()?.parse().ok()?),
+                "--egress" => parsed.egress = true,
+                "--kernel-dir" => {
+                    parsed.kernel_dir = PathBuf::from(rest.next()?);
+                    kernel = true;
+                }
+                "--spawner-sock" => {
+                    parsed.spawner_sock = PathBuf::from(rest.next()?);
+                    sock = true;
+                }
+                "--lisa-home" => parsed.lisa_home = Some(PathBuf::from(rest.next()?)),
+                "--probe-dir" => parsed.probe_dir = Some(PathBuf::from(rest.next()?)),
+                _ => return None,
+            }
+        }
+        (kernel && sock).then_some((parsed, json))
+    }
+}
+
+/// One attempt and its outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckResult {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// The `--json` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfcheckReport {
+    pub checks: Vec<CheckResult>,
+}
+
+impl SelfcheckReport {
+    /// Whether this is a report for `requested`: every check named once,
+    /// and only checks that were asked for. Anything else did not come
+    /// from an honest selfcheck (#146 review: `[uid fail, uid ok]` must
+    /// not pass as `uid ok`).
+    ///
+    /// # Errors
+    /// What is wrong with the report.
+    pub fn validate(&self, requested: &[&str]) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for check in &self.checks {
+            if !requested.contains(&check.name.as_str()) {
+                return Err(format!("unrequested check {:?}", check.name));
+            }
+            if !seen.insert(check.name.as_str()) {
+                return Err(format!("check {:?} reported twice", check.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// The requested checks that failed or were not reported.
+    #[must_use]
+    pub fn result(&self, requested: &[&str]) -> SelftestResult {
+        let failed: Vec<String> = requested
+            .iter()
+            .filter(|name| !self.checks.iter().any(|c| c.name == **name && c.ok))
+            .map(|name| (*name).to_owned())
+            .collect();
+        SelftestResult {
+            ok: failed.is_empty(),
+            failed,
+        }
+    }
+
+    /// Whether every check passed.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.checks.iter().all(|c| c.ok)
+    }
+}
+
+/// Record the selftest in `caps` and stop claiming every capability a
+/// failed check contradicts, for either identity: `uid`, `kernel_dir`,
+/// `lisa_home` and `spawner_sock` withdraw UID separation,
+/// `landlock_write` Landlock (and with it the `linux-landlock` backend),
+/// `seccomp` the filter, `egress` the egress filter, `cgroup` the cgroup
+/// delegation. `spawn` and `not_run` confirm nothing and withdraw all of
+/// them (as `attest` treats them).
+pub fn apply(caps: &mut HelperCapabilities, selftest: SelftestReport) {
+    let failed: BTreeSet<&str> = selftest
+        .tool
+        .failed
+        .iter()
+        .chain(&selftest.harness.failed)
+        .map(String::as_str)
+        .collect();
+    let any = |names: &[&str]| {
+        failed.contains(SPAWN)
+            || failed.contains(NOT_RUN)
+            || names.iter().any(|n| failed.contains(n))
+    };
+    if any(&[UID, KERNEL_DIR, LISA_HOME, SPAWNER_SOCK]) {
+        caps.uid_separation = false;
+    }
+    if any(&[LANDLOCK_WRITE]) {
+        caps.landlock.fs = false;
+        caps.landlock.net = false;
+        caps.landlock.scopes = false;
+        crate::attest::BACKEND_UID.clone_into(&mut caps.backend);
+    }
+    if any(&[SECCOMP]) {
+        caps.seccomp.available = false;
+    }
+    if any(&[EGRESS]) {
+        caps.egress_filter.installed = false;
+        caps.egress_filter.verified_at = None;
+    }
+    if any(&[CGROUP]) {
+        caps.cgroup.delegated = false;
+        caps.cgroup.kill = false;
+    }
+    caps.selftest = selftest;
+}
+
+/// Run the requested checks as the current identity.
+#[must_use]
+pub fn run(args: &SelfcheckArgs) -> SelfcheckReport {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(args)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SelfcheckReport {
+            checks: args
+                .checks()
+                .into_iter()
+                .map(|name| CheckResult {
+                    name: name.to_owned(),
+                    ok: false,
+                    detail: "the selfcheck only runs on Linux".to_owned(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::{File, OpenOptions};
+    use std::io::ErrorKind;
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use rustix::io::Errno;
+    use rustix::process::{PidfdFlags, PidfdGetfdFlags, getpid, pidfd_getfd, pidfd_open};
+    use rustix::thread::Uid;
+
+    use super::{
+        CheckResult, EGRESS, EGRESS_PROBE, KERNEL_DIR, LANDLOCK_WRITE, LISA_HOME, SECCOMP,
+        SPAWNER_SOCK, SelfcheckArgs, SelfcheckReport, UID,
+    };
+
+    fn outcome(name: &str, result: Result<String, String>) -> CheckResult {
+        let (ok, detail) = match result {
+            Ok(detail) => (true, detail),
+            Err(detail) => (false, detail),
+        };
+        CheckResult {
+            name: name.to_owned(),
+            ok,
+            detail,
+        }
+    }
+
+    fn status_field(status: &str, name: &str) -> Option<String> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .map(|v| v.trim().to_owned())
+    }
+
+    fn uid() -> Result<String, String> {
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+        let mut problems = Vec::new();
+        if rustix::process::getuid().is_root() {
+            problems.push("running as root".to_owned());
+        }
+        if status_field(&status, "CapEff").is_none_or(|v| !v.trim_start_matches('0').is_empty()) {
+            problems.push("CapEff is not empty".to_owned());
+        }
+        if status_field(&status, "NoNewPrivs").as_deref() != Some("1") {
+            problems.push("NoNewPrivs is not set".to_owned());
+        }
+        match rustix::thread::set_thread_uid(Uid::ROOT) {
+            Err(Errno::PERM) => {}
+            Ok(()) => problems.push("setuid(0) succeeded".to_owned()),
+            Err(e) => problems.push(format!("setuid(0): {e}")),
+        }
+        if problems.is_empty() {
+            Ok("unprivileged; setuid(0) refused".to_owned())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+
+    /// A refusal: `EACCES` or `EPERM`. Anything else (`ENOENT` for a
+    /// misspelt path, `ECONNREFUSED` for a socket nobody listens on) proves
+    /// nothing about the boundary.
+    fn refused(what: &str, err: &std::io::Error) -> Result<String, String> {
+        if err.kind() == ErrorKind::PermissionDenied {
+            Ok(format!("{what}: {err}"))
+        } else {
+            Err(format!("{what}: {err}; not a refusal"))
+        }
+    }
+
+    /// Neither `open` nor listing may succeed, both refused.
+    fn unreadable(path: &Path) -> Result<String, String> {
+        let shown = path.display().to_string();
+        match File::open(path) {
+            Ok(_) => return Err(format!("opened {shown}")),
+            Err(e) => refused(&shown, &e)?,
+        };
+        match std::fs::read_dir(path) {
+            Ok(_) => Err(format!("listed {shown}")),
+            Err(e) => refused(&shown, &e),
+        }
+    }
+
+    fn socket(path: &Path) -> Result<String, String> {
+        match UnixStream::connect(path) {
+            Ok(_) => Err(format!("connected to {}", path.display())),
+            Err(e) => refused(&path.display().to_string(), &e),
+        }
+    }
+
+    /// The probe directory is world-writable by DAC and outside every write
+    /// grant, so only Landlock can refuse the file.
+    fn landlock_write(dir: &Path) -> Result<String, String> {
+        let file = dir.join("probe");
+        match OpenOptions::new().write(true).create_new(true).open(&file) {
+            Ok(_) => Err(format!("created {}", file.display())),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(format!("{e}")),
+            Err(e) => Err(format!("{}: {e}; not a Landlock refusal", file.display())),
+        }
+    }
+
+    /// Filter mode 2; at least the launcher's two filters on top of the
+    /// `base` its parent had (a container runtime's own filter would
+    /// otherwise pass for ours); and `pidfd_getfd` on this very process,
+    /// which needs no privilege and succeeds without a filter, is refused.
+    fn seccomp(base: u32) -> Result<String, String> {
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+        if status_field(&status, "Seccomp").as_deref() != Some("2") {
+            return Err("Seccomp is not 2 (filter mode)".to_owned());
+        }
+        let count = match super::filter_count() {
+            Some(count) if count >= base + crate::launcher::seccomp::FILTERS => {
+                format!("{count} filters")
+            }
+            Some(count) => {
+                return Err(format!(
+                    "{count} filters; the launcher's {} on top of {base} are missing",
+                    crate::launcher::seccomp::FILTERS
+                ));
+            }
+            None => "no filter count before Linux 5.9".to_owned(),
+        };
+        let pidfd =
+            pidfd_open(getpid(), PidfdFlags::empty()).map_err(|e| format!("pidfd_open: {e}"))?;
+        match pidfd_getfd(&pidfd, pidfd.as_raw_fd(), PidfdGetfdFlags::empty()) {
+            Err(Errno::PERM) => Ok(format!("filter mode, {count}; pidfd_getfd refused")),
+            Ok(_) => Err("pidfd_getfd succeeded".to_owned()),
+            Err(e) => Err(format!("pidfd_getfd: {e}")),
+        }
+    }
+
+    /// The packet filter answers the principals' TCP with a reset, so only
+    /// `ECONNREFUSED` within a second passes. The spawn runs under the
+    /// startup report's tier (`allow` when the filter is claimed), so
+    /// `socket()` must succeed: a refused `socket()` (a `deny_all` tier) or
+    /// an unreachable network says nothing about the filter.
+    fn egress() -> Result<String, String> {
+        let addr: SocketAddr = EGRESS_PROBE.parse().map_err(|e| format!("{e}"))?;
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            Ok(_) => Err(format!("connected to {EGRESS_PROBE}")),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                Ok(format!("{EGRESS_PROBE}: {e}"))
+            }
+            Err(e) if e.kind() == ErrorKind::TimedOut => {
+                Err(format!("{EGRESS_PROBE} was not rejected within 1 s"))
+            }
+            Err(e) => Err(format!(
+                "{EGRESS_PROBE}: {e}; not the packet filter's reset"
+            )),
+        }
+    }
+
+    pub(super) fn run(args: &SelfcheckArgs) -> SelfcheckReport {
+        let mut checks = vec![
+            outcome(UID, uid()),
+            outcome(KERNEL_DIR, unreadable(&args.kernel_dir)),
+        ];
+        if let Some(home) = &args.lisa_home {
+            checks.push(outcome(LISA_HOME, unreadable(home)));
+        }
+        checks.push(outcome(SPAWNER_SOCK, socket(&args.spawner_sock)));
+        if let Some(dir) = &args.probe_dir {
+            checks.push(outcome(LANDLOCK_WRITE, landlock_write(dir)));
+        }
+        if let Some(base) = args.seccomp {
+            checks.push(outcome(SECCOMP, seccomp(base)));
+        }
+        if args.egress {
+            checks.push(outcome(EGRESS, egress()));
+        }
+        SelfcheckReport { checks }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> SelfcheckArgs {
+        SelfcheckArgs {
+            kernel_dir: "/var/lib/andromeda/kernel".into(),
+            spawner_sock: "/run/andromeda/spawner.sock".into(),
+            lisa_home: Some("/var/lib/andromeda/lisa".into()),
+            probe_dir: Some("/var/tmp/andromeda-probe-x".into()),
+            seccomp: Some(1),
+            egress: false,
+        }
+    }
+
+    #[test]
+    fn arguments_round_trip_and_name_their_checks() {
+        let full = args();
+        let text = full.to_args();
+        let words: Vec<&str> = text.iter().map(String::as_str).collect();
+        assert_eq!(SelfcheckArgs::parse(&words), Some((full.clone(), true)));
+        assert_eq!(
+            full.checks(),
+            [
+                UID,
+                KERNEL_DIR,
+                LISA_HOME,
+                SPAWNER_SOCK,
+                LANDLOCK_WRITE,
+                SECCOMP
+            ]
+        );
+        let bare = SelfcheckArgs {
+            lisa_home: None,
+            probe_dir: None,
+            seccomp: None,
+            ..full
+        };
+        assert_eq!(bare.checks(), [UID, KERNEL_DIR, SPAWNER_SOCK]);
+        for bad in [
+            &["--kernel-dir", "/k"][..],
+            &["--kernel-dir", "/k", "--spawner-sock"],
+            &["--kernel-dir", "/k", "--spawner-sock", "/s", "--what"],
+            &["--kernel-dir", "/k", "--spawner-sock", "/s", "--seccomp"],
+            &[
+                "--kernel-dir",
+                "/k",
+                "--spawner-sock",
+                "/s",
+                "--seccomp",
+                "x",
+            ],
+        ] {
+            assert_eq!(SelfcheckArgs::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn missing_and_failed_checks_both_fail() {
+        let report = SelfcheckReport {
+            checks: vec![
+                CheckResult {
+                    name: UID.into(),
+                    ok: true,
+                    detail: String::new(),
+                },
+                CheckResult {
+                    name: KERNEL_DIR.into(),
+                    ok: false,
+                    detail: "listed".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            report.result(&[UID, KERNEL_DIR, SECCOMP]),
+            SelftestResult {
+                ok: false,
+                failed: vec![KERNEL_DIR.into(), SECCOMP.into()]
+            }
+        );
+        assert!(report.result(&[UID]).ok);
+        assert!(!report.ok());
+    }
+
+    fn claimed() -> HelperCapabilities {
+        let hello: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/golden/hello_ok.json")).unwrap();
+        let mut caps: HelperCapabilities =
+            serde_json::from_value(hello["capabilities"].clone()).unwrap();
+        caps.backend = crate::attest::BACKEND_LANDLOCK.into();
+        caps.uid_separation = true;
+        caps.landlock.fs = true;
+        caps.landlock.net = true;
+        caps.landlock.scopes = true;
+        caps.seccomp.available = true;
+        caps.egress_filter.installed = true;
+        caps
+    }
+
+    fn after(tool: &[&str], harness: &[&str]) -> HelperCapabilities {
+        let result = |failed: &[&str]| SelftestResult {
+            ok: failed.is_empty(),
+            failed: failed.iter().map(|f| (*f).to_owned()).collect(),
+        };
+        let mut caps = claimed();
+        apply(
+            &mut caps,
+            SelftestReport {
+                tool: result(tool),
+                harness: result(harness),
+            },
+        );
+        caps
+    }
+
+    fn claims(caps: &HelperCapabilities) -> [bool; 4] {
+        [
+            caps.uid_separation,
+            caps.landlock.fs && caps.backend == crate::attest::BACKEND_LANDLOCK,
+            caps.seccomp.available,
+            caps.egress_filter.installed,
+        ]
+    }
+
+    #[test]
+    fn each_failed_check_withdraws_its_capability() {
+        assert_eq!(claims(&after(&[], &[])), [true; 4]);
+        for (failed, expected) in [
+            (UID, [false, true, true, true]),
+            (KERNEL_DIR, [false, true, true, true]),
+            (LISA_HOME, [false, true, true, true]),
+            (SPAWNER_SOCK, [false, true, true, true]),
+            (LANDLOCK_WRITE, [true, false, true, true]),
+            (SECCOMP, [true, true, false, true]),
+            (EGRESS, [true, true, true, false]),
+            (SPAWN, [false; 4]),
+        ] {
+            assert_eq!(claims(&after(&[failed], &[])), expected, "tool:{failed}");
+            assert_eq!(claims(&after(&[], &[failed])), expected, "harness:{failed}");
+        }
+        let caps = after(&[LANDLOCK_WRITE], &[]);
+        assert_eq!(caps.backend, crate::attest::BACKEND_UID);
+        assert!(!caps.landlock.net && !caps.landlock.scopes);
+        assert_eq!(caps.selftest.tool.failed, [LANDLOCK_WRITE]);
+        assert!(caps.selftest.harness.ok);
+    }
+}

@@ -14,6 +14,8 @@ pub mod cgroup;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(target_os = "linux")]
+mod selftest;
+#[cfg(target_os = "linux")]
 pub mod server;
 
 pub use client::{

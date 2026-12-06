@@ -17,7 +17,8 @@ use rustix::process::{DumpableBehavior, umask};
 use rustix::thread::{CapabilitySet, Gid, Uid};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
@@ -48,7 +49,14 @@ pub struct HelperState {
     pub(super) profiles: ProfileSet,
     pub(super) private_dir: PathBuf,
     pub(super) launcher: PathBuf,
-    pub(super) capabilities: HelperCapabilities,
+    /// The report before the selftest: what startup found.
+    base_capabilities: HelperCapabilities,
+    /// The report with the latest selftest applied.
+    capabilities: Mutex<HelperCapabilities>,
+    /// Pushed to every control connection as `capabilities_changed`.
+    changes: broadcast::Sender<HelperCapabilities>,
+    /// One selftest at a time.
+    selftest: tokio::sync::Mutex<()>,
     pub(super) cgroups: Option<super::cgroup::Cgroups>,
     info: HelperInfo,
     registry: Mutex<Registry>,
@@ -98,6 +106,34 @@ impl HelperState {
             });
         }
         Ok(())
+    }
+
+    /// The current capability report (T06 §4.3.3).
+    pub(super) fn capabilities(&self) -> HelperCapabilities {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Rerun the selfcheck (§4.5.4) against the startup report, keep the
+    /// result and push it to the control connections if it changed.
+    pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
+        let _one = self.selftest.lock().await;
+        let next = super::selftest::run(self, &self.base_capabilities).await;
+        let changed = {
+            let mut current = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = *current != next;
+            current.clone_from(&next);
+            changed
+        };
+        if changed {
+            let _ = self.changes.send(next.clone());
+        }
+        next
     }
 
     /// Run H2–H12 and reserve the spawn id. On success the entry exists
@@ -360,8 +396,12 @@ pub fn main(config_path: &Path) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        notify_ready();
         let state = Arc::new(state);
+        // Step 6: the selfcheck needs the spawn path and so the runtime. It
+        // runs before the first connection is accepted, under the narrowed
+        // capability sets every later spawn inherits.
+        state.refresh_capabilities().await;
+        notify_ready();
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -602,7 +642,8 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     let listener = listen(&config.socket, &private_dir, &accounts)?;
     let resident = caps::drop_startup_only().map_err(|err| format!("dropping CAP_CHOWN: {err}"))?;
 
-    // Step 6: the capability report (selfcheck arrives with T06-9).
+    // The capability report before the selfcheck (step 6, which runs once
+    // the runtime is up).
     let mut capabilities = report(&accounts, initial.permitted, resident);
     if let Some(cgroups) = &cgroups {
         capabilities.cgroup = cgroups.report();
@@ -619,7 +660,10 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
             profiles,
             private_dir,
             launcher,
-            capabilities,
+            capabilities: Mutex::new(capabilities.clone()),
+            base_capabilities: capabilities,
+            changes: broadcast::channel(8).0,
+            selftest: tokio::sync::Mutex::new(()),
             cgroups,
             info,
             registry: Mutex::new(Registry::default()),
@@ -732,7 +776,7 @@ fn report(
         .unwrap_or(0);
     let not_run = SelftestResult {
         ok: false,
-        failed: vec!["not_run".to_owned()],
+        failed: vec![crate::launcher::selfcheck::NOT_RUN.to_owned()],
     };
     let abi = crate::launcher::landlock::probe_abi();
     HelperCapabilities {
@@ -861,6 +905,8 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         Ok(cred) if cred.uid() == state.accounts.kernel.uid => {}
         _ => return,
     }
+    // Subscribe before `hello_ok` carries the report, so no change is lost.
+    let changes = state.changes.subscribe();
     let (mut reader, mut writer) = stream.into_split();
     // Small on purpose: every frame is up to 64 KiB, and the helper serves
     // up to 256 processes within the budget of T06 §4.16.
@@ -892,7 +938,7 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         }
         Ok(Received::Message(ClientMessage::Hello(hello))) => {
             let capabilities =
-                (hello.role == Role::Control).then(|| Box::new(state.capabilities.clone()));
+                (hello.role == Role::Control).then(|| Box::new(state.capabilities()));
             let ok = HelperMessage::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
                 helper: state.info.clone(),
@@ -919,7 +965,12 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
         }
     };
     match role {
-        Some(Role::Control) => control_loop(&state, &mut reader, &out).await,
+        Some(Role::Control) => {
+            let push = tokio::spawn(push_changes(changes, out.clone()));
+            control_loop(&state, &mut reader, &out).await;
+            push.abort();
+            let _ = push.await;
+        }
         Some(Role::Process) => process_loop(&state, &mut reader, &out).await,
         None => {}
     }
@@ -927,7 +978,32 @@ async fn connection(state: Arc<HelperState>, stream: UnixStream) {
     let _ = writer_task.await;
 }
 
-async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mpsc::Sender<Frame>) {
+/// Forward capability changes to one control connection.
+async fn push_changes(
+    mut changes: broadcast::Receiver<HelperCapabilities>,
+    out: mpsc::Sender<Frame>,
+) {
+    loop {
+        match changes.recv().await {
+            Ok(capabilities) => {
+                let update = CapabilitiesUpdate {
+                    capabilities: Box::new(capabilities),
+                };
+                if !reply(&out, HelperMessage::CapabilitiesChanged(update)).await {
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn control_loop(
+    state: &Arc<HelperState>,
+    reader: &mut OwnedReadHalf,
+    out: &mpsc::Sender<Frame>,
+) {
     loop {
         let answer = match receive(reader).await {
             Ok(Received::Message(message)) => match message {
@@ -935,9 +1011,14 @@ async fn control_loop(state: &HelperState, reader: &mut OwnedReadHalf, out: &mps
                 ClientMessage::List {} => HelperMessage::ListOk(ListOk {
                     spawns: state.list(),
                 }),
-                ClientMessage::Capabilities(_) => {
+                ClientMessage::Capabilities(query) => {
+                    let capabilities = if query.refresh {
+                        state.refresh_capabilities().await
+                    } else {
+                        state.capabilities()
+                    };
                     HelperMessage::CapabilitiesOk(CapabilitiesUpdate {
-                        capabilities: Box::new(state.capabilities.clone()),
+                        capabilities: Box::new(capabilities),
                     })
                 }
                 ClientMessage::KillAll(request) => HelperMessage::KillAllOk(
@@ -1004,12 +1085,14 @@ async fn process_loop(
                 };
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
+                let basis = process::Basis::of(&state.capabilities());
                 tokio::spawn(process::supervise(
                     Arc::clone(state),
                     *request,
                     profile,
                     sink,
                     control_rx,
+                    basis,
                 ));
                 break (control, done);
             }

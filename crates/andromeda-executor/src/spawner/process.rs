@@ -111,16 +111,40 @@ pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
 /// The model gateway and egress proxy port (00 §4.2).
 pub const GATEWAY_PORT: u16 = 7780;
 
+/// The claims a spawn is resolved against. Clients get the current report
+/// (after the selftest); the selfcheck gets the startup report, because it
+/// tests those claims: resolved against a report a previous refresh
+/// already withdrew from, the `egress` check would run under `deny_all`
+/// and pass vacuously (#146 review).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Basis {
+    /// The packet filter counts (the seccomp tier and Landlock ports).
+    pub(super) packet_filter: bool,
+    /// Spawns get a cgroup.
+    pub(super) cgroups: bool,
+}
+
+impl Basis {
+    pub(super) const fn of(caps: &crate::proto::HelperCapabilities) -> Self {
+        Self {
+            packet_filter: caps.egress_filter.in_effect(),
+            cgroups: caps.cgroup.delegated,
+        }
+    }
+}
+
 fn resolve(
     state: &HelperState,
     request: &SpawnRequest,
     profile: &Profile,
     cgroup_dir: Option<PathBuf>,
+    basis: Basis,
 ) -> Resolved {
     let account = state.accounts.spawnable(request.account);
-    // The same predicate as `andromedad`'s claim: an installed filter that
-    // was not read back does not stand in for the seccomp tier or ports.
-    let packet_filter = state.capabilities.egress_filter.in_effect();
+    // The same predicate as `andromedad`'s claim (`in_effect`): an
+    // installed filter that was not read back does not stand in for the
+    // seccomp tier or ports.
+    let packet_filter = basis.packet_filter;
     Resolved {
         uid: account.uid,
         gid: account.gid,
@@ -304,13 +328,16 @@ async fn read_some<R: AsyncRead + Unpin>(
 fn digest_and_cgroup(
     state: &HelperState,
     request: &SpawnRequest,
+    basis: Basis,
 ) -> Result<(String, Option<PathBuf>), (&'static str, String)> {
     let digest = request
         .launch_digest()
         .map_err(|e| ("spec", e.to_string()))?;
+    // A delegation the selftest withdrew is not used: the join would fail.
     let cgroup = state
         .cgroups
         .as_ref()
+        .filter(|_| basis.cgroups)
         .and_then(|c| match c.create(request) {
             Ok(dir) => Some(dir),
             Err(err) => {
@@ -339,6 +366,7 @@ pub(super) async fn supervise(
     profile: Arc<Profile>,
     sink: Sink,
     control: mpsc::Receiver<ProcControl>,
+    basis: Basis,
 ) {
     let id = request.spawn_id;
     let mut sink = Some(sink);
@@ -351,7 +379,7 @@ pub(super) async fn supervise(
         exit_code: crate::launcher::spec::EXIT_LAUNCH_FAILED,
     };
     let mut killed = state.kill_watch(&id);
-    let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request) {
+    let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request, basis) {
         Ok(prepared) => prepared,
         Err((step, message)) => {
             state.finish(id, &dummy_exit(id), false);
@@ -369,7 +397,7 @@ pub(super) async fn supervise(
         return;
     }
     let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile, cgroup.clone()),
+        resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
         request,
     };
     let (mut child, status) = match start_launcher(&state, &spec, &spec_path, &status_path) {
