@@ -165,6 +165,18 @@ const MEMORY_WARN_BYTES: u64 = 11 << 29;
 /// CPU below which `posture.resources` warns.
 const CPU_WARN_MILLIS: u64 = 2000;
 
+/// #187/#188: whether a withdrawn channel's cause is known (`integrity`:
+/// a run changed a protected file that could not be put back) rather
+/// than unknown. The operator's `report` says it outright; otherwise T07's
+/// reason ends with its detail, `(integrity)` or `(integrity_unknown)`
+/// (the registry text plus the detail). Anything else counts as unknown.
+fn integrity_known(report: &Value, message: Option<&str>) -> bool {
+    match report["sandbox"]["package_channel"]["withdrawn"].as_str() {
+        Some(cause) => cause == "integrity",
+        None => message.is_some_and(|message| message.trim_end().ends_with("(integrity)")),
+    }
+}
+
 /// T07 §4.10's `posture.*` checks from `GET /v2/posture` (T07 §4.9). A
 /// security property that is missing or degraded fails: no boundary, no
 /// separation of principals, no sandbox, no egress control, personal data
@@ -194,6 +206,9 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
                 .collect()
         })
         .unwrap_or_default();
+    // No list at all is not "nothing degraded": the checks that read it
+    // fail closed (#245 review).
+    let listed = posture["degraded"].is_array();
     let reason = |code: &str| degraded.iter().find(|(found, _)| found == code);
     let field = |key: &str| text(&posture[key]).unwrap_or_else(|| "unknown".to_owned());
     let features: Vec<String> = posture["sandbox_features"]
@@ -283,7 +298,13 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
             memory_bytes: memory,
         },
     ));
-    checks.push(if reason("personal_data_unhidden").is_some() {
+    checks.push(if !listed {
+        check(
+            "posture.personal_data",
+            Status::Fail,
+            DoctorMsg::DegradedMissing,
+        )
+    } else if reason("personal_data_unhidden").is_some() {
         check(
             "posture.personal_data",
             Status::Fail,
@@ -309,14 +330,22 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
         check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
     });
     // T11 §4.11: tools can reach LISA's loopback-trusting web server.
-    checks.push(if reason("lisa_web_loopback_trusted").is_some() {
+    checks.push(if !listed {
+        check("posture.lisa_web", Status::Fail, DoctorMsg::DegradedMissing)
+    } else if reason("lisa_web_loopback_trusted").is_some() {
         check(
             "posture.lisa_web",
             Status::Fail,
             DoctorMsg::LisaWebReachable,
         )
     } else {
-        check("posture.lisa_web", Status::Pass, DoctorMsg::LisaWebShielded)
+        // Nothing reports the code yet (T07 gains it with T11-10): its
+        // absence proves nothing, so this is not a pass (#245 review).
+        check(
+            "posture.lisa_web",
+            Status::Skip,
+            DoctorMsg::LisaWebNotReported,
+        )
     });
     checks.push(
         if let Some((_, message)) = reason("package_channel_withdrawn") {
@@ -326,7 +355,7 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
                 "posture.package_channel",
                 Status::Fail,
                 DoctorMsg::ChannelWithdrawn {
-                    integrity_unknown: message.as_deref() != Some("integrity"),
+                    integrity_unknown: !integrity_known(report, message.as_deref()),
                     path: withdrawn.to_owned(),
                 },
             )
@@ -1357,7 +1386,8 @@ mod tests {
         let all = posture_of(&healthy());
         assert_eq!(all.len(), 10);
         assert!(
-            all.iter().all(|(_, status)| *status == Status::Pass),
+            all.iter()
+                .all(|(name, status)| *status == Status::Pass || *name == "posture.lisa_web"),
             "{all:?}"
         );
         let with = |path: &[&str], value: Value| {
@@ -1491,6 +1521,80 @@ mod tests {
         assert_eq!(
             statuses(&posture(&Answer::NotServed, "operator", "/w")),
             [("posture", Status::Skip)]
+        );
+    }
+
+    /// The withdrawn channel's cause (#187/#188) as T07 really reports it:
+    /// the registry text plus `(integrity)` or `(integrity_unknown)`, or
+    /// the operator's `report` (#245 re-review: a bare "integrity" never
+    /// comes, so a real `integrity` showed as unknown).
+    #[test]
+    fn a_withdrawn_channel_says_which_cause() {
+        const REGISTRY: &str = "The root package channel is withdrawn: a run changed a protected \
+                                system file that could not be put back, or what it did is \
+                                unknown; check the system before an operator clears it";
+        let unknown = |degraded: Value, report: Value| {
+            let mut body = healthy();
+            body["posture"]["degraded"] = degraded;
+            body["report"] = report;
+            let checks = posture(&Answer::Body(body), "operator", "/w");
+            match &checks
+                .iter()
+                .find(|c| c.name == "posture.package_channel")
+                .unwrap()
+                .message
+            {
+                DoctorMsg::ChannelWithdrawn {
+                    integrity_unknown, ..
+                } => *integrity_unknown,
+                other => panic!("{other:?}"),
+            }
+        };
+        let with = |detail: &str| json!([{"code": "package_channel_withdrawn", "message": format!("{REGISTRY} ({detail})")}]);
+        assert!(!unknown(with("integrity"), Value::Null));
+        assert!(unknown(with("integrity_unknown"), Value::Null));
+        // Without a detail it is not known.
+        assert!(unknown(
+            json!([{"code": "package_channel_withdrawn", "message": REGISTRY}]),
+            Value::Null
+        ));
+        // The report decides when the operator sees it.
+        let report = |cause: &str| json!({"sandbox": {"package_channel": {"mode": "on", "available": false, "withdrawn": cause}}});
+        assert!(!unknown(with("integrity_unknown"), report("integrity")));
+        assert!(unknown(with("integrity"), report("integrity_unknown")));
+    }
+
+    /// #245 re-review: nothing produces `lisa_web_loopback_trusted` yet,
+    /// so its absence is a skip, not a pass; a posture without a
+    /// `degraded` list fails the checks that read it.
+    #[test]
+    fn unobserved_and_unlisted_degradations_do_not_pass() {
+        let checks = posture_of(&healthy());
+        assert_eq!(status_in(&checks, "posture.lisa_web"), Status::Skip);
+        let mut body = healthy();
+        body["posture"]["degraded"] =
+            json!([{"code": "lisa_web_loopback_trusted", "message": "x"}]);
+        assert_eq!(
+            status_in(&posture_of(&body), "posture.lisa_web"),
+            Status::Fail
+        );
+        for missing in [Value::Null, json!("none"), json!({})] {
+            let mut body = healthy();
+            body["posture"]["degraded"] = missing.clone();
+            let checks = posture_of(&body);
+            for name in ["posture.personal_data", "posture.lisa_web"] {
+                assert_eq!(
+                    status_in(&checks, name),
+                    Status::Fail,
+                    "{name} with {missing}"
+                );
+            }
+        }
+        let mut body = healthy();
+        body["posture"].as_object_mut().unwrap().remove("degraded");
+        assert_eq!(
+            status_in(&posture_of(&body), "posture.personal_data"),
+            Status::Fail
         );
     }
 

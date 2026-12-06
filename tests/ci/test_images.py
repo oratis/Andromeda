@@ -587,6 +587,11 @@ class SbomTests(unittest.TestCase):
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
 #   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
 #       goes wrong (it answers its T10-6 report otherwise)
+# The doctor checks a running container still skips, in the order the run
+# reports them (sorted), each a pending step with its reason (#245).
+DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
+                          ["APPROVALS", "DISK", "GENERATION", "POSTURE", "PROVIDERS", "SANDBOX", "SERVICES"])
+
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
 
@@ -914,9 +919,10 @@ class ScriptTests(unittest.TestCase):
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
                                         r"budget_seconds=5$")
-        # The M1 CLI has no gen list or audit commands: still pending, so PARTIAL.
-        self.assertIn("PARTIAL image=andromeda:cli-amd64 pending=RESTART_GENERATION,AUDIT_VERIFY,STOP_AUDIT",
-                      result.stdout)
+        # The M1 CLI has no gen list or audit commands, and doctor still skips
+        # what andromedad does not serve yet: all pending, so PARTIAL.
+        self.assertIn("PARTIAL image=andromeda:cli-amd64 pending=RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING
+                      + ",STOP_AUDIT", result.stdout)
         calls = self.calls()
         started = {call.split("--name ")[1].split()[0] for call in calls if call.startswith("run --detach")}
         volumes = {call.split()[-1] for call in calls if call.startswith("volume create")}
@@ -931,7 +937,14 @@ class ScriptTests(unittest.TestCase):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1", **self.complete)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ANDROMEDA_TEST_RESTART_OK generation=1", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_OK image=andromeda:cli-amd64 pending=none", result.stdout)
+        # #245 re-review: doctor's pending checks go through pending_item, so a
+        # run with any of them is PARTIAL, never OK; operator_tty (no terminal
+        # under docker exec) is an allowed skip, not a pending step.
+        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=" + DOCTOR_PENDING,
+                      result.stdout)
+        self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_PENDING reason=T07-10:posture-not-served$")
+        self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
 
     def test_boot_failures_name_the_item(self):

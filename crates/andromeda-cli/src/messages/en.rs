@@ -402,8 +402,11 @@ fn doctor(message: &DoctorMsg) -> String {
                                          which LISA trusts as its owner: a tool could approve \
                                          its own requests (give the container CAP_NET_ADMIN)"
             .to_owned(),
-        DoctorMsg::LisaWebShielded => {
-            "tools cannot reach LISA's web server on the loopback".to_owned()
+        DoctorMsg::LisaWebNotReported => "not reported yet: andromedad does not say whether \
+                                           tools can reach LISA's web server on the loopback"
+            .to_owned(),
+        DoctorMsg::DegradedMissing => {
+            "the posture lists no degradations at all, so this cannot be confirmed".to_owned()
         }
         DoctorMsg::HarnessUnknown => {
             "LISA's isolation is not reported (not running, or not shown to this principal)"

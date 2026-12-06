@@ -31,7 +31,9 @@
 #                   `andromedad --check` passes, no startup failure); once it runs,
 #                   exit 0 or 8 with `daemon`, `api_version` and `identity` passed, no
 #                   failure but `providers` (a fresh container has no key yet), and a
-#                   skip only where PENDING_SKIPS names the step that lands it
+#                   skip only where PENDING_SKIPS names the step that lands it (each
+#                   then reported pending, so the run says PARTIAL) or of operator_tty
+#                   (docker exec gives no terminal)
 #
 # WAITING_* below lists the boot steps the image cannot do yet, each with the
 # task that lands it. Every check that needs such a step prints
@@ -668,11 +670,15 @@ if waiting DAEMON; then
 else
     doctor_mode=online
 fi
-problem="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
+# The verdict, one line each: `problem: <text>` fails the item; `pending:
+# <NAME> <reason>` goes through pending_item like every other pending check
+# (#245 re-review), so a run with a pending doctor check is never OK.
+verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
 import json, sys
 # Checks doctor may skip in a running container, each with what lands it
 # (#245 review): a skip of anything else fails, and so does an entry that
-# no longer skips, so no entry outlives its step.
+# no longer skips, so no entry outlives its step. When posture is served
+# (T07-10), posture.lisa_web skips until T07 reports its code (T11-10).
 PENDING_SKIPS = {
     "posture": "T07-10:posture-not-served",
     "sandbox": "T04-6:services-not-served",
@@ -681,49 +687,57 @@ PENDING_SKIPS = {
     "generation": "T04-3:health-generation-null",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
-    # docker exec gives doctor no terminal to check: not a pending step.
-    "operator_tty": "no-terminal-under-docker-exec",
 }
+# Skips that are not a pending step: docker exec gives doctor no terminal.
+ALLOWED_SKIPS = {"operator_tty"}
+def problem(text):
+    print("problem: " + text)
+    sys.exit()
 try:
     report = json.loads(sys.argv[1])
     checks = {check["name"]: check["status"] for check in report["checks"]}
 except (ValueError, KeyError, TypeError):
-    print("the answer is not doctor's JSON report")
-    sys.exit()
+    problem("the answer is not doctor's JSON report")
 status, mode = int(sys.argv[2]), sys.argv[3]
 if mode == "offline":
     # No andromedad yet: the offline branch, with what it found locally.
     offline = report.get("offline") or {}
     if status != 3 or checks.get("daemon") != "fail" or "offline" not in report:
-        print(f"without andromedad, expected exit 3 and the offline report; got exit {status}")
+        problem(f"without andromedad, expected exit 3 and the offline report; got exit {status}")
     elif offline.get("socket_exists") is not False:
-        print("the offline report says the control socket exists")
+        problem("the offline report says the control socket exists")
     elif (offline.get("andromedad_check") or {}).get("exit_code") != 0:
-        print("andromedad --check did not pass: " + json.dumps(offline.get("andromedad_check")))
+        problem("andromedad --check did not pass: " + json.dumps(offline.get("andromedad_check")))
     elif offline.get("startup_failure") is not None:
-        print("a start failed: " + json.dumps(offline.get("startup_failure")))
+        problem("a start failed: " + json.dumps(offline.get("startup_failure")))
 else:
     passed = [name for name in ("daemon", "api_version", "identity") if checks.get(name) != "pass"]
     failed = sorted(name for name, state in checks.items() if state == "fail")
     skipped = sorted(name for name, state in checks.items() if state == "skip")
-    unexplained = [name for name in skipped if name not in PENDING_SKIPS]
+    unexplained = [name for name in skipped if name not in PENDING_SKIPS and name not in ALLOWED_SKIPS]
     outlived = sorted(name for name in PENDING_SKIPS if checks.get(name) != "skip")
     if status not in (0, 8):
-        print(f"exit {status}, not 0 or 8")
+        problem(f"exit {status}, not 0 or 8")
     elif passed:
-        print("not passed: " + ", ".join(passed))
+        problem("not passed: " + ", ".join(passed))
     elif failed not in ([], ["providers"]):
-        print("failed: " + ", ".join(failed))
+        problem("failed: " + ", ".join(failed))
     elif unexplained:
-        print("skipped without a pending step: " + ", ".join(unexplained))
+        problem("skipped without a pending step: " + ", ".join(unexplained))
     elif outlived:
-        print("no longer skipped, clear PENDING_SKIPS: " + ", ".join(outlived))
-    else:
-        for name in skipped:
-            print(f"ANDROMEDA_TEST_DOCTOR_{name.upper()}_PENDING reason={PENDING_SKIPS[name]}", file=sys.stderr)
+        problem("no longer skipped, clear PENDING_SKIPS: " + ", ".join(outlived))
+    for name in skipped:
+        if name in PENDING_SKIPS:
+            print(f"pending: DOCTOR_{name.upper()} {PENDING_SKIPS[name]}")
 PY
 )"
+problem="$(sed -n 's/^problem: //p' <<<"${verdict}")"
 [[ -z "${problem}" ]] || fail "andromeda --json doctor: ${problem}" "exit ${doctor_status}" "${report}"
+while read -r kind name reason; do
+    if [[ "${kind}" == pending: ]]; then
+        pending_item "${name}" "${reason}"
+    fi
+done <<<"${verdict}"
 ok DOCTOR "status=${doctor_status}"
 
 # --- 10. stop ---------------------------------------------------------------------------

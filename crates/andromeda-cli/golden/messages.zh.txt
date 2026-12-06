@@ -108,7 +108,8 @@
 [Doctor::HarnessUnsandboxed] LISA 没有在沙箱中运行
 [Doctor::HarnessUnknown] 没有报告 LISA 的隔离（未运行，或不向当前主体显示）
 [Doctor::LisaWebReachable] 工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）
-[Doctor::LisaWebShielded] 工具进程连不到回环上的 LISA Web 服务
+[Doctor::LisaWebNotReported] 尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务
+[Doctor::DegradedMissing] 姿态里没有降级列表，无法确认这一项
 [Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity unknown）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
 [Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
 [Doctor::ChannelDetectionOnly] root 包管理通道已开启，受保护文件只检测与恢复，不阻止

@@ -346,7 +346,10 @@ pub(crate) enum DoctorMsg {
     HarnessUnknown,
     /// T11 §4.11: tools can reach LISA's loopback-trusting web server.
     LisaWebReachable,
-    LisaWebShielded,
+    /// Nothing reports whether tools can reach it yet (T11-10).
+    LisaWebNotReported,
+    /// The posture has no `degraded` list: what it would say is unknown.
+    DegradedMissing,
     /// #187/#188: "integrity unknown" or "integrity", and where to clear it.
     ChannelWithdrawn {
         integrity_unknown: bool,
@@ -782,7 +785,8 @@ mod tests {
             DoctorMsg::HarnessUnsandboxed => "HarnessUnsandboxed",
             DoctorMsg::HarnessUnknown => "HarnessUnknown",
             DoctorMsg::LisaWebReachable => "LisaWebReachable",
-            DoctorMsg::LisaWebShielded => "LisaWebShielded",
+            DoctorMsg::LisaWebNotReported => "LisaWebNotReported",
+            DoctorMsg::DegradedMissing => "DegradedMissing",
             DoctorMsg::ChannelWithdrawn { .. } => "ChannelWithdrawn",
             DoctorMsg::ChannelDetectionOnly => "ChannelDetectionOnly",
             DoctorMsg::ChannelReported => "ChannelReported",
@@ -826,7 +830,7 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 68;
+    const DOCTOR_VARIANTS: usize = 69;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -929,7 +933,8 @@ mod tests {
             DoctorMsg::HarnessUnsandboxed,
             DoctorMsg::HarnessUnknown,
             DoctorMsg::LisaWebReachable,
-            DoctorMsg::LisaWebShielded,
+            DoctorMsg::LisaWebNotReported,
+            DoctorMsg::DegradedMissing,
             DoctorMsg::ChannelWithdrawn {
                 integrity_unknown: true,
                 path: "/tmp/t-sandbox/withdrawn.json".into(),

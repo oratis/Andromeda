@@ -209,7 +209,8 @@ fn a_healthy_system_passes_and_reports_json() {
     for (name, status) in &checks {
         let expected = match name.as_str() {
             "cli_path" => "warn",
-            "operator_tty" => "skip",
+            // Nothing reports it yet (T11-10): not a pass.
+            "operator_tty" | "posture.lisa_web" => "skip",
             // Linux reads /proc; elsewhere there is none.
             "approval_provenance" if !Path::new("/proc/self/mountinfo").exists() => "skip",
             _ => "pass",

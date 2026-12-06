@@ -352,7 +352,10 @@ fn doctor(message: &DoctorMsg) -> String {
             "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）"
                 .to_owned()
         }
-        DoctorMsg::LisaWebShielded => "工具进程连不到回环上的 LISA Web 服务".to_owned(),
+        DoctorMsg::LisaWebNotReported => {
+            "尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务".to_owned()
+        }
+        DoctorMsg::DegradedMissing => "姿态里没有降级列表，无法确认这一项".to_owned(),
         DoctorMsg::HarnessUnknown => {
             "没有报告 LISA 的隔离（未运行，或不向当前主体显示）".to_owned()
         }

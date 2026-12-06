@@ -108,7 +108,8 @@
 [Doctor::HarnessUnsandboxed] LISA runs without a sandbox
 [Doctor::HarnessUnknown] LISA's isolation is not reported (not running, or not shown to this principal)
 [Doctor::LisaWebReachable] tools can reach LISA's web server on the loopback, which LISA trusts as its owner: a tool could approve its own requests (give the container CAP_NET_ADMIN)
-[Doctor::LisaWebShielded] tools cannot reach LISA's web server on the loopback
+[Doctor::LisaWebNotReported] not reported yet: andromedad does not say whether tools can reach LISA's web server on the loopback
+[Doctor::DegradedMissing] the posture lists no degradations at all, so this cannot be confirmed
 [Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity unknown): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
 [Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
 [Doctor::ChannelDetectionOnly] the root package channel is on, with protected files only detected and restored, not blocked
