@@ -51,11 +51,13 @@ pub fn paths(value: &Value) -> BTreeSet<String> {
 }
 
 /// The event type a shape is filed under: `error` for an error body or
-/// in-stream error of any family, else `type` (`anthropic`), `object`
-/// (`openai`), or `response` (`gemini` and non-streamed bodies).
+/// in-stream error of any family (an `error` object, or a bare message
+/// string as some OpenAI-compatible providers send), else `type`
+/// (`anthropic`), `object` (`openai`), or `response` (`gemini` and
+/// non-streamed bodies).
 #[must_use]
 pub fn kind(value: &Value) -> String {
-    if value["error"].is_object() {
+    if value["error"].is_object() || value["error"].is_string() {
         return "error".to_owned();
     }
     value["type"]
@@ -184,4 +186,24 @@ pub fn diff(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::kind;
+
+    /// #168 re-review: a 2xx body with `"error": "…"` is an error too.
+    #[test]
+    fn errors_are_found_as_objects_or_strings() {
+        assert_eq!(kind(&json!({"error": {"message": "overloaded"}})), "error");
+        assert_eq!(kind(&json!({"error": "rate limited"})), "error");
+        assert_eq!(
+            kind(&json!({"error": null, "object": "chat.completion"})),
+            "chat.completion"
+        );
+        assert_eq!(kind(&json!({"type": "message_stop"})), "message_stop");
+        assert_eq!(kind(&json!({"candidates": []})), "response");
+    }
 }

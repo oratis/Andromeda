@@ -213,7 +213,7 @@ async fn each_family_completes_without_drift_and_the_key_stays_in_headers() {
         assert_ne!(shapes["diff"]["kinds"].as_array().unwrap().len(), 0);
         assert_eq!(
             report(&out),
-            [json!({"gate": "PROVIDERS-LIVE", "result": "ok", "fields": {
+            [json!({"gate": "G-D1/live", "result": "ok", "fields": {
                 "provider": provider, "probe": "ok", "shapes": "ok", "andromeda": "skipped"}})]
         );
         assert_nowhere(KEY, &output, &[&out, &server.dir]);
@@ -262,7 +262,12 @@ async fn without_a_key_the_provider_is_reported_not_configured() {
         summary.contains("providers-live anthropic: 未配置"),
         "{summary}"
     );
-    assert_eq!(report(&out)[0]["fields"]["result"], json!("not_configured"));
+    assert_eq!(
+        report(&out),
+        [json!({"gate": "G-D1/live", "result": "skip",
+                "fields": {"reason": "not_configured", "provider": "anthropic"}})]
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("::notice"));
     assert_eq!(server.mock.requests().len(), 0);
 }
 
@@ -331,7 +336,8 @@ async fn a_configured_key_without_a_model_fails() {
 }
 
 /// A fake `docker` that logs each call and answers `keys add --help` with
-/// `KEYS_EXIT` (2 is clap's "no such subcommand").
+/// `KEYS_EXIT`, saying `KEYS_SAYS` on stderr (clap's "no such subcommand"
+/// is exit 2 with "unrecognized subcommand").
 fn fake_docker(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -339,7 +345,7 @@ fn fake_docker(dir: &Path) -> PathBuf {
     std::fs::write(
         &docker,
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$DOCKER_LOG\"\n\
-         case \"$*\" in\n  *' keys add --help') exit \"$KEYS_EXIT\" ;;\nesac\nexit 99\n",
+         case \"$*\" in\n  *' keys add --help') printf '%s\\n' \"$KEYS_SAYS\" >&2; exit \"$KEYS_EXIT\" ;;\nesac\nexit 99\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(&docker).unwrap().permissions();
@@ -348,9 +354,10 @@ fn fake_docker(dir: &Path) -> PathBuf {
     bin
 }
 
-/// #168 review: until the image has `andromeda keys add` (T10-5) and T11
-/// defines `lisa_turn`, phase 2 is `pending`: not an `ok` record, a
-/// warning, exit 0, and the key is never handed to docker.
+/// #168 review: until the image has `andromeda keys add` (T10-5), T11
+/// defines `lisa_turn` and the live egress relay exists, phase 2 is a
+/// `skip` (reason `pending`, which never satisfies the gate), with a
+/// warning and exit 0, and the key is never handed to docker.
 #[tokio::test(flavor = "multi_thread")]
 async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
     if !tools_present() {
@@ -358,13 +365,20 @@ async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
     }
     let server = server("pending").await;
     let bin = fake_docker(&server.dir);
-    for (keys_exit, missing) in [("2", "keys-add,lisa-turn"), ("0", "lisa-turn")] {
+    for (keys_exit, missing) in [
+        ("2", "keys-add,lisa-turn,live-egress"),
+        ("0", "lisa-turn,live-egress"),
+    ] {
         let log = server.dir.join(format!("docker-{keys_exit}.log"));
         let options = Options {
             image: Some(("andromeda:test", &bin)),
             env: vec![
                 ("DOCKER_LOG", log.display().to_string()),
                 ("KEYS_EXIT", keys_exit.to_owned()),
+                (
+                    "KEYS_SAYS",
+                    "error: unrecognized subcommand 'keys'".to_owned(),
+                ),
             ],
             ..Options::default()
         };
@@ -378,18 +392,54 @@ async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
         assert!(stdout.contains("andromeda pending"), "{stdout}");
         assert_eq!(
             report(&out),
-            [
-                json!({"gate": "PROVIDERS-LIVE", "result": "pending", "fields": {
-                "provider": "anthropic", "probe": "ok", "shapes": "ok",
-                "andromeda": "pending", "missing": missing}})
-            ]
+            [json!({"gate": "G-D1/live", "result": "skip", "fields": {
+                "reason": "pending", "provider": "anthropic", "probe": "ok", "shapes": "ok",
+                "missing": missing}})]
         );
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
-            calls, "run --rm --entrypoint /usr/bin/andromeda andromeda:test keys add --help\n",
+            calls,
+            "run --rm --network none --entrypoint /usr/bin/andromeda andromeda:test keys add --help\n",
             "only the CLI's parser ran: no container, no `keys add`"
         );
         assert_nowhere(KEY, &output, &[&out, &server.dir]);
+    }
+}
+
+/// #168 re-review: only clap's "unrecognized subcommand" (exit 2) means
+/// `keys add` is not built yet; any other failure of the probe (a broken
+/// binary, a failed pull, a usage error of another kind) fails the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_image_is_not_pending() {
+    if !tools_present() {
+        return;
+    }
+    let server = server("broken").await;
+    let bin = fake_docker(&server.dir);
+    for (exit, says) in [
+        ("125", "Unable to find image"),
+        ("127", "exec: no such file"),
+        ("2", "error: unexpected argument '--stdin'"),
+    ] {
+        let log = server.dir.join(format!("docker-{exit}.log"));
+        let options = Options {
+            image: Some(("andromeda:test", &bin)),
+            env: vec![
+                ("DOCKER_LOG", log.display().to_string()),
+                ("KEYS_EXIT", exit.to_owned()),
+                ("KEYS_SAYS", says.to_owned()),
+            ],
+            ..Options::default()
+        };
+        let (output, out) = run_with(&server, "anthropic", "claude-", Some(KEY), options).await;
+        assert_eq!(output.status.code(), Some(1), "{exit}");
+        let record = &report(&out)[0];
+        assert_eq!(record["result"], json!("fail"));
+        assert_eq!(
+            record["fields"]["reason"],
+            json!(format!("keys-probe-{exit}"))
+        );
+        assert_nowhere(KEY, &output, &[&out]);
     }
 }
 

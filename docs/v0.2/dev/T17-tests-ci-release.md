@@ -720,7 +720,7 @@ jobs:
 - **环境必须先由 owner 建好（T17-9 评审后）**：`environment` 任务（不进 `providers-live` 环境）先用 `GITHUB_TOKEN` 查这个环境。
   不存在 → 写一条 `::notice`，`live` 任务整个跳过：引用一个不存在的环境会让 GitHub 自动建出一个没有分支规则的环境，而 `workflow_dispatch` 跑的是所选分支自己的脚本，
   任何分支都可能借此打印 key。存在但部署分支规则不是“只允许 `main`”（自定义规则恰好一条 `main`）→ `::error`，任务失败，等 owner 改好。
-  环境、分支规则与测试 key 只能由 owner 在仓库设置里添加。
+  环境、分支规则与测试 key 只能由 owner 在仓库设置里添加。查询环境时只有 404 算“不存在”；其他错误（权限、API 故障）一律 `::error` 失败，免得检查坏了却永远显示为“还没建”。
 - **没有 key 时（Q13）**：每个服务商在第一步就判断。`providers` 输入没选中的写“not selected”，没有机密的写“未配置”并加一条 `::notice`，两种情况都跳过后续步骤，不 checkout、不构建。
   判断只用 `secrets[…] != ''` 这个布尔值，key 只进使用它的那一步。脚本自己也在最开始读出 key 并 `unset PROVIDER_KEY`。
 - **脚本分两段**：
@@ -733,13 +733,23 @@ jobs:
      - 2xx 的应答里只要出现 `error` 类事件（OpenRouter 式的 `{"error":…}` 正文、流内错误事件）就失败：`error` 是已登记的事件类型，不算漂移，所以单独检查。
      - 两份原始响应放在 `umask 077` 的临时目录里，`andromeda-provider-shapes compare` 只从中取字段路径，与 `shapes/<族>.json` 比对，退出时整个目录删除。
   2. **经 Andromeda**（给了 `--image` 才跑）：`andromeda_start`，然后 `keys add <p> --stdin` 录入 key，随后清掉变量，再用 `lisa_turn` 跑一轮。审计 `model.request` 的断言等 `lisa_turn` 可用后在 T17-8 补上。这一段不调用 `andromeda_collect`：日志与审计里有对话内容，而报告目录会被上传。
-     现状（T17-9 评审后）：先检查前提，任何一项不满足就报告 pending，不启动容器、不录入 key：镜像里的 CLI 有 `keys add`（`docker run --rm --entrypoint /usr/bin/andromeda <镜像> keys add --help` 退出 0，只跑参数解析，T10-5），
-     以及 `tests/lib/lisa.sh` 定义了 `lisa_turn_ready` 且返回 0（T11 与真正的 `lisa_turn` 一起定义它）。pending 记为结果 `pending` 的记录（不是 `ok`），`missing` 字段列出缺的项，
-     另写一条 `::warning`，脚本退出 0。不再用 `lisa_turn` 的退出码 2 表示“未实现”：它与 clap 的用法错误相同。前提满足后 `lisa_turn` 失败一律算失败。
+     现状（T17-9 评审后）：先检查三个前提，任何一项不满足就跳过，不启动容器、不录入 key：
+     - 镜像里的 CLI 有 `keys add`：`docker run --rm --network none --entrypoint /usr/bin/andromeda <镜像> keys add --help`，只跑参数解析（T10-5）。只有 clap 的退出 2
+       且输出含 `unrecognized subcommand` 算“还没有”；其他非零退出（拉取失败 125、二进制坏了 126/127/139、`keys` 的别的用法错误）都算失败（`reason = keys-probe-<码>`）；
+     - `tests/lib/lisa.sh` 定义了 `lisa_turn_ready` 且返回 0（T11 与真正的 `lisa_turn` 一起定义它）；
+     - 下面的出网例外 `andromeda_live_egress` 已经实现。
+     跳过用 #164 的 `report_skip`（`reason = pending`，`missing` 列出缺的项），另写一条 `::warning`，脚本退出 0；`run.sh` 与注册表把 skip 当作未通过，
+     所以 G-D1/live 强制执行后，pending 的运行不会满足 gate。不再用 `lisa_turn` 的退出码 2 表示“未实现”：它与 clap 的用法错误相同。前提满足后 `lisa_turn` 失败一律算失败。
+     没有 key 时同样是 `report_skip`（`reason = not_configured`）加一条 `::notice`。记录里的 gate 是注册表里的 `G-D1/live`（可用 `ANDROMEDA_GATE` 覆盖）。
+     **隔离网络的唯一例外**（用户授权的决定，2026-12-06）：验收容器只接在 `--internal` 网络上（上文 §4.3）；providers-live 的第二段是唯一的、有文档的例外，
+     只在 `providers-live.yml` 的 `live` 任务里，永远不进验收 gate（`acceptance.yml`）。被测容器仍接在 `--internal` 的测试网络上；另起一个中继，同时接在该网络与一个有出口的网络上，
+     只把 TCP 443 转发到这次运行的服务商 API 主机（在 runner 上按注册表解析，`providers.toml` 的 `base_url` 主机），并在被测容器里把该主机名指向中继；
+     其他主机既解析不到、也到不了。TLS 仍是被测网关与服务商之间端到端的，中继看不到内容。中继（`andromeda_live_egress <容器> <镜像> <服务商>`）随第一次能真正跑通的第二段实现；
+     在那之前第二段因上面的前提而跳过。
 - **漂移判定**：
   - 真实响应里有、记录里没有的路径（`extra`），或者记录里没有的事件类型（`unknown_kinds`），算漂移：写一条 `::warning`，摘要里标 `shapes drift`，任务本身不失败，由人更新 `shapes/` 与渲染器。
   - 记录里有、这次没看到的路径（`missing`）只作参考：记录是所有场景渲染结果的并集，一次运行覆盖不全。
-  - 请求失败、非 2xx、没有工具调用、流没有正常结束、应答里有 `error`、配置了 key 却没配模型，则任务失败。
+  - 请求失败、非 2xx、没有工具调用、流没有正常结束、应答里有 `error`（对象，或 OpenAI 兼容服务商有时给的字符串）、配置了 key 却没配模型，则任务失败。
 - **`providers-live.toml`**：除 `anthropic` 外的模型都留空，配置该服务商 key 的同一个改动里填上。OpenAI 兼容服务商可用 `max_tokens_field` 改上限字段名，OpenAI 本身是 `max_completion_tokens`，待有 key 时核实。
 - **用模拟上游自测**：`tests/mock-upstream/tests/providers_live.rs` 随 `cargo test` 运行，用的是真脚本、真 curl 与真 TLS。
   - 用 `--connect-to` 把三个协议族的主机指到进程内的模拟上游，并信任其测试 CA。

@@ -44,11 +44,20 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if ! policy=$(gh api "repos/${REPOSITORY}/environments/providers-live" --jq '.deployment_branch_policy' 2>/dev/null); then
-            echo "::notice title=providers-live::the providers-live environment does not exist yet; the owner creates it (deployment branches: main only) before adding test keys. Nothing ran."
-            echo "providers-live: environment not set up; nothing ran" >>"$GITHUB_STEP_SUMMARY"
+          errors=$(mktemp)
+          if ! policy=$(gh api "repos/${REPOSITORY}/environments/providers-live" --jq '.deployment_branch_policy' 2>"$errors"); then
+            # Only "not found" means the owner has not created it yet; any
+            # other failure (permissions, an API outage) is an error, so a
+            # broken check cannot pass for an absent environment for ever.
+            if grep -q 'HTTP 404' "$errors"; then
+              echo "::notice title=providers-live::the providers-live environment does not exist yet; the owner creates it (deployment branches: main only) before adding test keys. Nothing ran."
+              echo "providers-live: environment not set up; nothing ran" >>"$GITHUB_STEP_SUMMARY"
+              echo "ready=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error title=providers-live::cannot read the providers-live environment: $(tr '\n' ' ' <"$errors")"
             echo "ready=false" >>"$GITHUB_OUTPUT"
-            exit 0
+            exit 1
           fi
           branches=''
           if [[ "$(jq -r '.custom_branch_policies // false' <<<"${policy:-null}")" == true ]]; then

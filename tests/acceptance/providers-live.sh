@@ -38,7 +38,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly ROOT
 # shellcheck source=tests/lib/report.sh
 . "${ROOT}/tests/lib/report.sh"
-readonly GATE=PROVIDERS-LIVE
+# The part of G-D1 this script is (tests/acceptance/gates.toml).
+readonly GATE=${ANDROMEDA_GATE:-G-D1/live}
 
 provider='' image='' connect_to='' cacert='' model_stream='' model_plain=''
 shapes_bin="${ANDROMEDA_SHAPES_BIN:-${ROOT}/target/debug/andromeda-provider-shapes}"
@@ -75,7 +76,7 @@ summary() {
 if [[ -z "$key" ]]; then
     summary "providers-live ${provider}: 未配置 (no test key in the providers-live environment)"
     echo "::notice title=providers-live ${provider}::未配置: no test key in the providers-live environment; nothing was sent"
-    report_ok "$GATE" "provider=${provider}" result=not_configured
+    report_skip "$GATE" reason=not_configured "provider=${provider}"
     exit 0
 fi
 # The key goes into a curl config line in double quotes, and into a bash
@@ -175,31 +176,48 @@ PY
 ((SECONDS < DEADLINE_SECONDS)) || fail deadline
 
 # Phase 2: through Andromeda.
+#
+# The one exception to the isolated test network (T17 §4.8.4, decided
+# 2026-12-06): this job's container may reach the provider's API host,
+# and nothing else, through a host-pinned relay; never in an acceptance
+# gate. The relay (`andromeda_live_egress`) lands with the first runnable
+# phase 2; until it, `keys add` (T10-5) and `lisa_turn` (T11) exist, the
+# phase is skipped as pending without entering the key.
 andromeda=skipped
 if [[ -n "$image" ]]; then
     # shellcheck source=tests/lib/lisa.sh
     . "${ROOT}/tests/lib/lisa.sh"
     missing=()
-    # Only the CLI's own argument parser runs: no daemon, no key.
-    if ! docker run --rm --entrypoint /usr/bin/andromeda "$image" keys add --help >/dev/null 2>&1; then
+    # Only the CLI's own argument parser runs: no network, no daemon, no
+    # key. Exit 2 with clap's "unrecognized subcommand" is the one answer
+    # that means "not built yet"; anything else is a broken image.
+    probe_status=0
+    probe_output=$(docker run --rm --network none --entrypoint /usr/bin/andromeda "$image" \
+        keys add --help 2>&1) || probe_status=$?
+    if ((probe_status == 2)) && [[ "$probe_output" == *"unrecognized subcommand"* ]]; then
         missing+=(keys-add)
+    elif ((probe_status != 0)); then
+        fail "keys-probe-${probe_status}"
     fi
     if ! declare -F lisa_turn_ready >/dev/null || ! lisa_turn_ready; then
         missing+=(lisa-turn)
+    fi
+    if ! declare -F andromeda_live_egress >/dev/null; then
+        missing+=(live-egress)
     fi
     if ((${#missing[@]} > 0)); then
         key=''
         pending=$(IFS=,; printf '%s' "${missing[*]}")
         summary "providers-live ${provider}: probe ok, shapes ${shapes}, andromeda pending (not in this build yet: ${pending})"
-        echo "::warning title=providers-live ${provider}::phase 2 (through Andromeda) did not run: ${pending} not available yet (T10-5, T11); the key was not entered"
-        report_record "$GATE" pending "provider=${provider}" probe=ok "shapes=${shapes}" \
-            andromeda=pending "missing=${pending}"
+        echo "::warning title=providers-live ${provider}::phase 2 (through Andromeda) did not run: ${pending} not available yet (T10-5, T11, T17); the key was not entered"
+        report_skip "$GATE" reason=pending "provider=${provider}" probe=ok "shapes=${shapes}" \
+            "missing=${pending}"
         exit 0
     fi
     # shellcheck source=tests/lib/container.sh
     . "${ROOT}/tests/lib/container.sh"
     container="andromeda-live-${provider}-$$"
-    andromeda_start "$container" "$image" || fail "container-start"
+    andromeda_live_egress "$container" "$image" "$provider" || fail "container-start"
     printf '%s' "$key" | docker exec -i "$container" /usr/bin/andromeda keys add "$provider" --stdin >/dev/null ||
         fail "keys-add"
     key=''
