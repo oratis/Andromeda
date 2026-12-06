@@ -51,6 +51,7 @@ async fn startup_determines_the_posture_and_serves_it_by_principal() {
     assert_eq!(snapshot.posture.sandbox_backend, "none");
     // Step 7's outputs: no helper here, and the posture put in force.
     assert!(booted.helper.current().is_none());
+    assert!(booted.helper.capabilities().is_none());
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(50),

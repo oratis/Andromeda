@@ -58,12 +58,16 @@ use crate::listen::Caller;
 #[derive(Clone)]
 pub struct HelperLink {
     tx: Arc<tokio::sync::watch::Sender<Option<Arc<SpawnerClient>>>>,
+    /// The connected helper's capabilities: its handshake's, then each
+    /// `capabilities_changed` it pushes; `None` without a helper.
+    caps: Arc<tokio::sync::watch::Sender<Option<Arc<HelperCapabilities>>>>,
 }
 
 impl std::fmt::Debug for HelperLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HelperLink")
             .field("connected", &self.tx.borrow().is_some())
+            .field("capabilities", &self.caps.borrow().is_some())
             .finish()
     }
 }
@@ -71,9 +75,29 @@ impl std::fmt::Debug for HelperLink {
 impl HelperLink {
     #[must_use]
     pub fn new(client: Option<SpawnerClient>) -> Self {
+        let caps = client
+            .as_ref()
+            .and_then(handshake_capabilities)
+            .map(Arc::new);
         Self {
             tx: Arc::new(tokio::sync::watch::channel(client.map(Arc::new)).0),
+            caps: Arc::new(tokio::sync::watch::channel(caps).0),
         }
+    }
+
+    /// The connected helper's current capabilities (what its handshake
+    /// reported, or what it pushed since); `None` without a helper.
+    #[must_use]
+    pub fn capabilities(&self) -> Option<Arc<HelperCapabilities>> {
+        self.caps.borrow().clone()
+    }
+
+    /// Every change of the capabilities: a push, a reconnect, a loss.
+    #[must_use]
+    pub fn subscribe_capabilities(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<Arc<HelperCapabilities>>> {
+        self.caps.subscribe()
     }
 
     /// The connected client, if any.
@@ -104,8 +128,21 @@ impl HelperLink {
         }
     }
 
+    /// A new connection (with its handshake's capabilities) or none.
+    /// The capabilities go first, so whoever sees the new client also sees
+    /// what it reported.
     fn set(&self, client: Option<SpawnerClient>) {
+        self.caps.send_replace(
+            client
+                .as_ref()
+                .and_then(handshake_capabilities)
+                .map(Arc::new),
+        );
         self.tx.send_replace(client.map(Arc::new));
+    }
+
+    fn set_capabilities(&self, caps: HelperCapabilities) {
+        self.caps.send_replace(Some(Arc::new(caps)));
     }
 }
 
@@ -479,6 +516,7 @@ pub async fn maintain(
             _ = periodic.tick() => (Trigger::Periodic, None),
             event = next_event(events.as_mut()) => match event {
                 Some(ControlEvent::CapabilitiesChanged(caps)) => {
+                    helper.set_capabilities((*caps).clone());
                     (Trigger::HelperChanged, Some(Some(*caps)))
                 }
                 Some(ControlEvent::Disconnected) | None => {
