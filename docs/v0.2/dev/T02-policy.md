@@ -744,6 +744,12 @@ expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_ex
 - **性能（目标值，未实测）**：`evaluate` 在内存中 p99 ≤ 1 ms，条件是 16 个动作、256 条授权、64 条拒绝根、256 条白名单。
   手段：规则在编译时归一化并展开；每次判定不做正则、不做 I/O、不验签；授权按资源类型分桶后线性扫描。`evaluate_model_call` 目标 p99 ≤ 100 µs。
   用 `criterion` 基准在 M0 搭的 2 CPU / 6 GiB 测量环境里测，结果写回本节。
+
+  **现状（T02-8）**：基准在 [`benches/evaluate.rs`](../../../crates/andromeda-policy/benches/evaluate.rs)（`cargo bench -p andromeda-policy`），按上面的条件构造：
+  出厂规则补足到 64 条拒绝根、256 条白名单，信封 256 条授权，16 个放行的动作（1 个执行、读写与出网各 5 个；一次调用至多一个执行）。
+  除 `criterion` 的均值外，另逐次计时给出 p50 / p99。开发机（Apple M4，10 核，测量时有其他构建在跑，负载约 12）的结果：
+  `evaluate` p50 ≈ 0.66 ms、p99 ≈ 1.4 ms，**p99 未达 1 ms 的目标**；`evaluate_model_call` p50 ≈ 3.5 µs、p99 ≈ 10 µs，达标。
+  2 CPU / 6 GiB 环境里的测量尚未做；若 p99 仍超标，优化覆盖扫描（按资源类型分桶、每个动作只归一化一次路径）另立工作项。
 - **安全**：拒绝优先；Ring 1 不能削弱 Ring 0（合并是并集且上限取更严）；证明不了是收紧的按放宽；批准与内容绑定；原因码稳定便于审计检索。
   本模块的结论都是“声明层面”的：harness 进程内完成的动作内核无法强制（T01 §4.8），强制点在 T05、T06 与文件权限。
 - **平台差异**：路径前缀比较在 macOS、Windows 上按分量 ASCII 大小写不敏感（沿用现有实现），其余平台敏感。内置规则文件按平台各发一份
@@ -777,6 +783,35 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | 对抗测试 | `/var/lib/andromeda/workspace/../kernel/secrets/x`；别名路径；`.com` 后缀；后缀条目不匹配裸域名；`127.1` 与十进制 IP；带尾点与大写的拒绝主机；批准后改一个参数字节；批准后换变更内容；同一 `call` 换动作重放；自报 `ring2` 实为 `ring1`；Ring 1 文件里写 `[ceiling]`；模板授予 `kernel/` 下的路径；子代理请求比父会话宽的模式 |
 | 兼容 | v1 的 26 个测试原样通过；`to_v1_policy_set` 的结果包含 v1 默认根 |
 | 基准 | `evaluate` 与 `evaluate_model_call` 的 p50 / p99（§4.14 的条件） |
+
+**现状（T02-8 第一部分）**：属性测试在 [`tests/properties.rs`](../../../crates/andromeda-policy/tests/properties.rs)（`proptest`，P9 在 T02-11 的 `tests/direction.rs`）。
+生成器抽取会话（三种模式、两种姿态、污点、主体、四种来源、从 16 条授权的池里取子集、已确认的授权、停止、已用次数）与调用（1–3 个动作，覆盖全部动作种类；
+路径、主机、程序、模型取自会碰到拒绝根、拒绝主机与出厂白名单的池）。每条性质默认 256–1024 例，`PROPTEST_CASES` 可调大（发布前用 4000 跑过）。
+- P2 追加的拒绝规则有路径、主机、执行三种（执行含 `ask`）；编译期拒绝的（拒绝根盖住模板的授权）不生效，旧规则保留，跳过。
+- P3 只在“本会话尚无确认、授权都来自代际、出网受控”的范围内成立；范围之外多一条授权可能让判定**更严**（去掉它就变宽），见 §9 第 15 条，
+  三个反例由 `extra_grants_can_make_a_decision_stricter` 锁定。
+- P6 的批准事实取自另一组动作的询问（同一 `call`，摘要相同、状态任意）或随机摘要。
+- P8 的写法变换：`a/..`、`.`、重复分隔符、从别处 `..` 爬回、别名前缀（测试另加 `/volume` → `/vol`），macOS 与 Windows 上再加 ASCII 大小写。
+- P10 把一组企图削弱 Ring 0 的 Ring 1 片段（重声明 Ring 0 的表、沿用其规则 id、放行拒绝主机与路径、把拒绝改成询问、`[ceiling]`）随机组合；
+  能编译的，Ring 0 拒绝的调用在一个拥有一切授权的会话里仍被拒，Ring 0 要确认的外部副作用仍不放行。
+
+对抗测试逐项对应：
+
+| 对抗输入 | 测试 |
+|---|---|
+| `…/workspace/../kernel/secrets/x` | `evaluate.rs` `step4_deny_rules_win_over_any_grant`；P8 |
+| 别名路径 | `evaluate.rs` `coverage_sees_alias_spellings_as_their_canonical_path`；`compiled_rules.rs` `alias_topology_preserves_protected_subtrees_at_every_boundary`；P8 |
+| `.com` 后缀；`127.1` 与十进制 IP | `compiled_rules.rs` `schema_layer_collisions_and_malformed_records_fail_atomically`；`egress_package_model.rs` `hosts_are_normalized_and_malformed_ones_are_invalid` |
+| 后缀条目不匹配裸域名 | `egress_package_model.rs` `exact_suffix_and_port_entries_match_as_specified` |
+| 带尾点与大写的拒绝主机 | `evaluate.rs` `every_spelling_of_a_denied_host_is_denied` |
+| 批准后改一个参数字节；同一 `call` 换动作重放 | `approvals.rs` `any_change_after_approval_makes_it_stale`、`an_approval_never_turns_a_denial_into_an_allow`；P6 |
+| 批准后换变更内容 | `approvals.rs` `replacing_a_change_after_approval_makes_it_stale` |
+| 自报 `ring2` 实为 `ring1` | `approvals.rs` `a_self_reported_ring_is_never_trusted` |
+| Ring 1 文件里写 `[ceiling]` | `compiled_rules.rs` `generation_cannot_redeclare_ring_zero_even_with_an_empty_or_malformed_table`；P10 |
+| 模板授予 `kernel/` 下的路径 | `compiled_rules.rs` `denied_roots_apply_after_variables_and_aliases_are_normalized`；P10 |
+| 子代理请求比父会话宽的模式 | `templates.rs` `child_follows_the_verified_parent_scope_and_borrows_finite_allowances`、`child_grants_are_a_narrowed_subset_of_live_parent_grants` |
+
+第二部分（待协调会话决定）：§9 第 12 条“同类调用”的确认键，与第 15 条的授权选择一起改。
 
 对应验收门：G-E2（映射表）、G-S3（污点规则）、G-S4（Ring 0）。
 
@@ -832,11 +867,19 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
 11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
 12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
+   T02-8 第一部分未改；“同类调用”的键（倾向 `(授权或确认规则, 动作种类, 目标)`）已提交协调会话决定，随第 15 条在第二部分做。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
    **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
    个人姿态下代际 `[[egress]]` 的条目一律不进 `harness-*` 列表（按姿态判断，不看模板，见 §4.11），LISA 只能经工具询问后使用这些主机。
    清单主机在 T08 的 V9 接入之前为空，即个人姿态下 LISA 经代理什么也连不上（fail closed）。T06 §4.9.3 的表格同步修改。
+15. **多一条授权可能让判定更严（P3 不完全成立，T02-8 发现）**：第 5 步对每个覆盖单元独立地按 `(confirmation, issued_at, id)` 选授权，
+   不看本会话已确认了哪些授权、授权的来源，也不看其他单元。三类反例（`tests/properties.rs` `extra_grants_can_make_a_decision_stricter`）：
+   (a) `ask_mutating` 下，已确认的 `once_per_session` 授权本可放行，却选中了未确认的 `never` 授权，于是询问；
+   (b) 污点会话里，同一主机既有代际授权又有人签发的授权，选中后者（id 更小）触发 `taint_floor`；
+   (c) 协作式出网下，信封里任何人签发的网络授权都让带网络的执行询问（有意为之，T06）。都只会**更严**，不会更宽。
+   修正 (a)(b) 要按整次动作的最终结果在各单元间选授权（满足 `once` 的已确认授权、来源合适的授权优先），这会让这些情形从询问变为放行；
+   与第 12 条的确认键一起在 T02-8 第二部分做。(c) 保留，P3 的陈述随之限定。
 
 ## 10. 对共享约定的修改建议
 
