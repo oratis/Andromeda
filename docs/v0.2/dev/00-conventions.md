@@ -383,6 +383,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `packages.replayed` | 换镜像后按 `packages.toml` 重装软件包 | T12 / F07 |
 | `model.request` | 每次模型请求的元数据（服务商、模型、用量、状态），**不含内容** | T05 |
 | `budget.exceeded` | 预算拦截 | T05 |
+| `token.revoke_failed` | 网关令牌的吊销重试后仍没能持久化（`data`：`what` 为 `lisa`、`run` 或 `all`，`error`；主体 `kernel`）：令牌在内存里已吊销，按有效期作废（T05 §4.6.2） | T05 |
 | `service.started`、`service.exited`、`service.restarted` | 被监督进程 | T04 |
 | `stop_all`、`resume` | 紧急停止与恢复 | T04 |
 | `rescue.invoked` | 使用了救援入口 | T10 |

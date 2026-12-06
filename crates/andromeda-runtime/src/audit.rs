@@ -76,6 +76,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "state.imported",
     "packages.replayed",
     "model.request",
+    "token.revoke_failed",
     "budget.exceeded",
     "service.started",
     "service.exited",
