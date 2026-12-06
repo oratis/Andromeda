@@ -9,7 +9,7 @@ pub mod route;
 pub mod server;
 
 pub use auth::{PeerUid, ProcNetTcp};
-pub use handoff::Handoff;
+pub use handoff::{ConnectionSlot, Handoff};
 pub use refusal::Refusal;
 pub use route::{ProviderRef, RouteKind, Target};
 pub use server::{Admitted, Forward, Gateway, GatewayBody, GatewayParts, refusal_response};

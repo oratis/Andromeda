@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// Longest request line the listener reads before deciding.
 pub const MAX_REQUEST_LINE: usize = 8 * 1024;
@@ -23,15 +24,43 @@ pub trait Handoff: Send + Sync + 'static {
 
     /// Serves the connection; `already_read` are the bytes the listener
     /// read, request line included.
+    ///
+    /// `slot` is the connection's place under the listener's
+    /// `max_connections`. The proxy must hold it until the connection is
+    /// counted by the proxy's own limits (its head read, credentials
+    /// checked and tunnel lease taken), then release it, so a long tunnel
+    /// does not occupy the gateway's places. A connection that never gets
+    /// that far (a bare `CONNECT` line, a stalled head) must keep it until
+    /// it ends: otherwise any local process could open unbounded
+    /// connections past both limits (#180 review).
     fn handle(
         &self,
         stream: TcpStream,
         already_read: Vec<u8>,
+        slot: ConnectionSlot,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// What the first line of a connection says.
-#[derive(Debug, PartialEq, Eq)]
+/// A connection's place under the listener's `max_connections`, freed when
+/// dropped or [`released`](ConnectionSlot::release).
+#[derive(Debug)]
+pub struct ConnectionSlot {
+    /// Held only to be dropped.
+    _permit: OwnedSemaphorePermit,
+}
+
+impl ConnectionSlot {
+    pub(crate) fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self { _permit: permit }
+    }
+
+    /// Frees the place now (the proxy counts the connection itself).
+    pub fn release(self) {}
+}
+
+/// What the first line of a connection says. `Debug` shows lengths only:
+/// a request line can carry a token in its query.
+#[derive(PartialEq, Eq)]
 pub enum FirstLine {
     /// Bytes read so far, ending after the request line's LF.
     Line(Vec<u8>),
@@ -39,6 +68,16 @@ pub enum FirstLine {
     Closed,
     /// More than [`MAX_REQUEST_LINE`] bytes without LF.
     TooLong,
+}
+
+impl std::fmt::Debug for FirstLine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Line(line) => write!(formatter, "Line({} bytes)", line.len()),
+            Self::Closed => formatter.write_str("Closed"),
+            Self::TooLong => formatter.write_str("TooLong"),
+        }
+    }
 }
 
 /// Reads up to the end of the first line. May read past it (whatever one

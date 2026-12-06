@@ -338,7 +338,9 @@ fn filter_query(
 }
 
 /// G8: the provider, registered **and enabled**. A disabled provider is
-/// unknown to clients, even with its key still stored (T05 §4.6.3).
+/// unknown to clients, even with its key still stored (T05 §4.6.3), and
+/// reads exactly like an unregistered one: this runs before G4, so the
+/// difference would tell anyone without a token what is configured.
 ///
 /// # Errors
 /// 422 `provider_unknown`.
@@ -348,12 +350,7 @@ pub(crate) fn provider<'p>(
 ) -> Result<&'p Provider, Refusal> {
     match providers.get(id) {
         Some(provider) if provider.enabled => Ok(provider),
-        Some(_) => Err(Refusal::new(
-            422,
-            "provider_unknown",
-            format!("provider {id} is disabled"),
-        )),
-        None => Err(unknown_provider(id.as_str())),
+        Some(_) | None => Err(unknown_provider(id.as_str())),
     }
 }
 
@@ -497,17 +494,13 @@ pub(crate) mod tests {
         )
         .unwrap()
         .0;
-        for path in [
-            "/anthropic/v1/messages",
-            "/compat/openrouter/chat/completions",
+        for (path, id) in [
+            ("/anthropic/v1/messages", "anthropic"),
+            ("/compat/openrouter/chat/completions", "openrouter"),
         ] {
             let refusal = parse_target("POST", path, models.providers()).unwrap_err();
-            assert_eq!(
-                (refusal.status, refusal.code),
-                (422, "provider_unknown"),
-                "{path}"
-            );
-            assert!(refusal.message.contains("disabled"));
+            // Exactly an unregistered provider's answer: nothing tells them apart.
+            assert_eq!(refusal, unknown_provider(id), "{path}");
         }
         let auto =
             parse_target("POST", "/compat/_auto/chat/completions", models.providers()).unwrap();

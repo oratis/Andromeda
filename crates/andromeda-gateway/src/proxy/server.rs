@@ -26,7 +26,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::auth::{FailureLimiter, Peer, PeerUid, authenticate, presented};
 use super::body::{Prepared, check_content_type, prepare};
-use super::handoff::{FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line};
+use super::handoff::{
+    ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
+};
 use super::refusal::Refusal;
 use super::route::{Target, parse_target, provider};
 use crate::config::GatewayConfig;
@@ -122,6 +124,8 @@ pub struct Gateway {
     failures: FailureLimiter,
     connections: Arc<Semaphore>,
     body_memory: Arc<Semaphore>,
+    /// [`BODY_TIMEOUT`], in milliseconds; tests shorten it.
+    body_timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Gateway {
@@ -142,8 +146,20 @@ impl Gateway {
             stopped: AtomicBool::new(false),
             failures: FailureLimiter::default(),
             connections: Arc::new(Semaphore::new(connections)),
+            body_timeout_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(BODY_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ),
             body_memory: Arc::new(Semaphore::new(memory)),
         })
+    }
+
+    /// Shortens [`BODY_TIMEOUT`], for tests only.
+    #[doc(hidden)]
+    pub fn set_body_timeout(&self, timeout: Duration) {
+        self.body_timeout_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     /// G3: emergency stop (T04-8 sets it; requests get 503 `stopped`).
@@ -171,7 +187,7 @@ impl Gateway {
     /// reachable from outside the machine, T05 §4.6.1), or its address
     /// cannot be read.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
-        if !listener.local_addr()?.ip().is_loopback() {
+        if !listener.local_addr()?.ip().to_canonical().is_loopback() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "the model gateway listens on loopback only",
@@ -216,8 +232,10 @@ impl Gateway {
         if let Some(handoff) = &self.handoff
             && handoff.claims(line)
         {
-            drop(permit);
-            handoff.handle(stream, read).await;
+            // The proxy frees the place once it counts the connection itself.
+            handoff
+                .handle(stream, read, ConnectionSlot::new(permit))
+                .await;
             return;
         }
         if !origin_form(line) {
@@ -421,7 +439,8 @@ impl Gateway {
         .and_then(Result::ok)
         .ok_or_else(|| Refusal::new(503, "gateway_busy", "too many request bodies in memory"))?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let collected = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect())
+        let body_timeout = Duration::from_millis(self.body_timeout_ms.load(Ordering::SeqCst));
+        let collected = tokio::time::timeout(body_timeout, Limited::new(body, limit).collect())
             .await
             .map_err(|_| {
                 Refusal::bad_request("body_timeout", "the request body did not arrive in time")

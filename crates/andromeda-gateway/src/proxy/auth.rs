@@ -86,11 +86,10 @@ pub trait PeerUid: Send + Sync {
     fn peer_uid(&self, local: SocketAddr, remote: SocketAddr) -> Option<u32>;
 }
 
-/// Linux: the client socket's owner from `/proc/net/tcp` (IPv4) or
-/// `/proc/net/tcp6` (IPv6, including IPv4-mapped peers of a `[::]`
-/// listener). The client end of a loopback connection is listed with its
-/// own address as local and the gateway's as remote, and its `uid` column
-/// is the uid that created it.
+/// Linux: the client socket's owner from `/proc/net/tcp` or
+/// `/proc/net/tcp6`. The client end of a loopback connection is listed with
+/// its own address as local and the gateway's as remote, and its `uid`
+/// column is the uid that created it.
 ///
 /// T05 §4.6.2 names `sock_diag`; this reads the same kernel table through
 /// procfs, which needs no netlink code and no `unsafe`.
@@ -99,15 +98,33 @@ pub struct ProcNetTcp;
 
 impl PeerUid for ProcNetTcp {
     fn peer_uid(&self, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
-        let v4 = local.is_ipv4() && remote.is_ipv4();
-        let table = std::fs::read_to_string(if v4 {
-            "/proc/net/tcp"
-        } else {
-            "/proc/net/tcp6"
-        })
-        .ok()?;
-        uid_in_table(&table, local, remote)
+        peer_in_tables(|path| std::fs::read_to_string(path).ok(), local, remote)
     }
+}
+
+/// The peer's uid from the kernel's tables, read through `read`. An IPv4
+/// client of an IPv4-mapped listener (`[::ffff:127.0.0.1]`) has an IPv4
+/// socket, listed in `tcp` with plain IPv4 addresses; a client that is
+/// itself IPv6 is in `tcp6`.
+fn peer_in_tables(
+    read: impl Fn(&str) -> Option<String>,
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> Option<u32> {
+    let canonical =
+        |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
+    let (plain_local, plain_remote) = (canonical(local), canonical(remote));
+    if plain_local.is_ipv4()
+        && plain_remote.is_ipv4()
+        && let Some(uid) =
+            read("/proc/net/tcp").and_then(|table| uid_in_table(&table, plain_local, plain_remote))
+    {
+        return Some(uid);
+    }
+    if local.is_ipv4() && remote.is_ipv4() {
+        return None;
+    }
+    read("/proc/net/tcp6").and_then(|table| uid_in_table(&table, local, remote))
 }
 
 /// An address as the kernel prints it in `/proc/net/tcp*`: each 32-bit word
@@ -330,8 +347,8 @@ mod tests {
         assert_eq!(uid_in_table(table, local, other), None);
     }
 
-    /// #180 review: a `[::1]` or `[::]` listener is looked up in `tcp6`,
-    /// IPv4-mapped peers included.
+    /// #180 review: a `[::1]` listener is looked up in `tcp6`, as is a
+    /// client whose own socket is IPv6 with an IPv4-mapped address.
     #[test]
     fn ipv6_and_mapped_peers_are_read_from_tcp6() {
         if !cfg!(target_endian = "little") {
@@ -346,6 +363,24 @@ mod tests {
         let local: SocketAddr = "[::ffff:127.0.0.1]:7780".parse().unwrap();
         let remote: SocketAddr = "[::ffff:127.0.0.1]:50001".parse().unwrap();
         assert_eq!(uid_in_table(table, local, remote), Some(1003));
+    }
+
+    /// #180 re-review: an IPv4 client of an IPv4-mapped listener has an
+    /// IPv4 socket, listed in `tcp`; a plain IPv4 pair never reads `tcp6`.
+    #[test]
+    fn mapped_listeners_find_ipv4_clients_in_tcp() {
+        if !cfg!(target_endian = "little") {
+            return;
+        }
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n\
+   0: 0100007F:C352 0100007F:1E64 01 00000000:00000000 00:00000000 00000000  1004        0 3 1\n";
+        let read = |path: &str| (path == "/proc/net/tcp").then(|| tcp.to_owned());
+        let local: SocketAddr = "[::ffff:127.0.0.1]:7780".parse().unwrap();
+        let remote: SocketAddr = "[::ffff:127.0.0.1]:50002".parse().unwrap();
+        assert_eq!(peer_in_tables(read, local, remote), Some(1004));
+        let none = |path: &str| (path == "/proc/net/tcp6").then(String::new);
+        let v4: SocketAddr = "127.0.0.1:7780".parse().unwrap();
+        assert_eq!(peer_in_tables(none, v4, v4), None);
     }
 
     fn store_with(uid: Option<u32>) -> (tempfile::TempDir, TokenStore, String) {

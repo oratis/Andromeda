@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use andromeda_core::{Principal, SecretName};
 use andromeda_gateway::proxy::{
-    Admitted, Forward, Gateway, GatewayBody, GatewayParts, Handoff, PeerUid,
+    Admitted, ConnectionSlot, Forward, Gateway, GatewayBody, GatewayParts, Handoff, PeerUid,
 };
 use andromeda_gateway::registry::{BUILTIN_PROVIDERS, compile_models};
 use andromeda_gateway::{
@@ -28,7 +28,9 @@ use tokio::net::{TcpListener, TcpStream};
 const PEER: u32 = 1001;
 
 /// Answers 200 with what it was given.
-struct Echo(Mutex<Vec<Value>>);
+/// Answers 200 with what it was given, after holding the request (and so its
+/// body quota) for `hold_ms`.
+struct Echo(Mutex<Vec<Value>>, std::sync::atomic::AtomicU64);
 
 impl Forward for Echo {
     fn forward(
@@ -53,7 +55,10 @@ impl Forward for Echo {
             "label": request.token.label.as_str(),
         });
         self.0.lock().unwrap().push(seen.clone());
+        let hold = Duration::from_millis(self.1.load(std::sync::atomic::Ordering::SeqCst));
         Box::pin(async move {
+            tokio::time::sleep(hold).await;
+            drop(request);
             Response::new(
                 Full::new(Bytes::from(seen.to_string()))
                     .map_err(|never| match never {})
@@ -75,12 +80,25 @@ impl Handoff for Proxy {
                 .is_some_and(|t| t.starts_with(b"http://"))
     }
 
+    /// Like T06's proxy: the gateway's place is kept until the whole head
+    /// has arrived (where the real proxy checks credentials and takes its
+    /// lease), then released.
     fn handle(
         &self,
         mut stream: TcpStream,
         already_read: Vec<u8>,
+        slot: ConnectionSlot,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
+            let mut head = already_read.clone();
+            let mut chunk = [0_u8; 256];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                    _ => return,
+                }
+            }
+            slot.release();
             let body = format!("proxy got {} bytes", already_read.len());
             let _ = stream
                 .write_all(
@@ -146,7 +164,16 @@ async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
     let models = compile_models(BUILTIN_PROVIDERS, None, None, &SecretIndex::default())
         .unwrap()
         .0;
-    let seen = Arc::new(Echo(Mutex::default()));
+    secrets
+        .put(
+            SecretName::new("gemini_api_key").unwrap(),
+            SecretValue::new(b"AIza-real-key".to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let seen = Arc::new(Echo(Mutex::default(), std::sync::atomic::AtomicU64::new(0)));
     let gateway = Gateway::new(GatewayParts {
         config,
         models: Arc::new(models),
@@ -489,11 +516,24 @@ async fn the_token_does_not_reach_the_forwarder() {
             ],
             r#"{"model":"claude-x","messages":[]}"#,
         ),
+        (
+            // Gemini: the header and the `key` query parameter.
+            format!(
+                "/gemini/v1beta/models/gemini-x:generateContent?alt=sse&key={}",
+                harness.token
+            ),
+            vec![
+                ("x-goog-api-key", harness.token.as_str()),
+                ("content-type", "application/json"),
+            ],
+            r#"{"contents":[]}"#,
+        ),
     ] {
         let (status, answer) = exchange(harness.address, &post(&path, &headers, body)).await;
         assert_eq!(status, 200, "{path}: {answer}");
         let seen = json_body(&answer);
         assert!(!seen["debug"].as_str().unwrap().contains("agw_"), "{seen}");
+        assert_eq!(seen["query_key"], Value::Null, "{seen}");
         for name in ["authorization", "x-api-key", "x-goog-api-key"] {
             assert!(
                 !seen["headers"].as_array().unwrap().contains(&json!(name)),
@@ -641,4 +681,153 @@ async fn the_gateway_serves_only_on_loopback() {
         refused.unwrap_err().kind(),
         std::io::ErrorKind::InvalidInput
     );
+}
+
+/// Adversarial (#180 re-review): a connection that only sends a `CONNECT`
+/// line keeps its place under `max_connections` (the proxy frees it only
+/// once the head is in), so bare lines cannot pile up past both limits.
+#[tokio::test]
+async fn a_bare_connect_line_keeps_its_place() {
+    let config = GatewayConfig {
+        max_connections: 1,
+        ..GatewayConfig::default()
+    };
+    let harness = start(Some(PEER), config).await;
+    let mut bare = TcpStream::connect(harness.address).await.unwrap();
+    bare.write_all(b"CONNECT x:1 HTTP/1.1\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut next = TcpStream::connect(harness.address).await.unwrap();
+    let mut buf = [0_u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(2), next.read(&mut buf))
+        .await
+        .expect("closed at once");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    drop(bare);
+}
+
+/// G6 (#180 re-review): a compressed body and a repeated `content-type` are
+/// refused.
+#[tokio::test]
+async fn compressed_or_ambiguous_bodies_are_refused() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let key = ("x-api-key", harness.token.as_str());
+    let json = ("content-type", "application/json");
+    let body = r#"{"model":"claude-x","messages":[]}"#;
+    for (headers, reason) in [
+        (
+            vec![key, json, ("content-encoding", "gzip")],
+            "content_encoding",
+        ),
+        (
+            vec![key, json, ("content-type", "application/json")],
+            "content_type",
+        ),
+    ] {
+        let (status, answer) = exchange(
+            harness.address,
+            &post("/anthropic/v1/messages", &headers, body),
+        )
+        .await;
+        assert_eq!(status, 400, "{answer}");
+        assert_eq!(json_body(&answer)["details"]["reason"], reason);
+    }
+    let (status, _) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[key, json, ("content-encoding", "identity")],
+            body,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(harness.seen.0.lock().unwrap().len(), 1);
+}
+
+/// G6 (#180 re-review): a body that does not arrive in time is refused and
+/// gives its quota back.
+#[tokio::test]
+async fn a_slow_body_times_out() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    harness.gateway.set_body_timeout(Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let (status, answer) = exchange(
+        harness.address,
+        format!(
+            "POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\nx-api-key: {}\r\n\
+             content-type: application/json\r\ncontent-length: 100\r\n\r\n{{\"model\":",
+            harness.token
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(json_body(&answer)["details"]["reason"], "body_timeout");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// G1 (#180 re-review): after the request line, headers that stop coming
+/// are cut by hyper's header timeout too.
+#[tokio::test]
+async fn slow_headers_are_closed() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let mut slow = TcpStream::connect(harness.address).await.unwrap();
+    slow.write_all(b"POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\n")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), slow.read_to_end(&mut answer))
+        .await
+        .expect("closed by the gateway")
+        .ok();
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(9) && waited < Duration::from_secs(15),
+        "{waited:?}"
+    );
+    assert!(harness.seen.0.lock().unwrap().is_empty());
+}
+
+/// G6 (#180 re-review): a chunked body takes the limit while it is read,
+/// then only what it used, so a second request fits beside it.
+#[tokio::test]
+async fn a_chunked_body_gives_back_what_it_did_not_use() {
+    let config = GatewayConfig {
+        request_body_bytes: 2048,
+        body_memory_bytes: 2048,
+        queue_timeout_seconds: 1,
+        ..GatewayConfig::default()
+    };
+    let harness = start(Some(PEER), config).await;
+    // The forwarder holds each request (and its share) for three seconds.
+    harness
+        .seen
+        .1
+        .store(3000, std::sync::atomic::Ordering::SeqCst);
+    let body = r#"{"model":"claude-x","messages":[]}"#;
+    let chunked = format!(
+        "POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\nconnection: close\r\nx-api-key: {}\r\n\
+         content-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        harness.token,
+        body.len()
+    );
+    let address = harness.address;
+    let first = tokio::spawn(async move { exchange(address, chunked.as_bytes()).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = format!(r#"{{"model":"claude-x","pad":"{}"}}"#, "x".repeat(900));
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[
+                ("x-api-key", harness.token.as_str()),
+                ("content-type", "application/json"),
+            ],
+            &second,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "1 KiB fits beside the shrunk share: {answer}");
+    assert_eq!(first.await.unwrap().0, 200);
 }

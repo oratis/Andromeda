@@ -619,11 +619,15 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   - **令牌不出 G4**：认证通过后立即删掉 `authorization`、`x-api-key`、`x-goog-api-key` 与 Gemini 的 `key`，转发器与之后的任何日志都拿不到令牌；`Admitted`、`Target` 的 `Debug`
     手写，只印头名与正文长度，`query_key` 印为 `<redacted>`。
   - **UID 绑定不开放失败**：检查对端 UID 的平台上，记录里没有 `uid` 的令牌也 401。所有令牌失败（未知、过期、别的账户、查不到对端）用同一句话，不泄露令牌是否有效。
-    对端 UID 每条连接在接受后查一次（阻塞线程池里），不在每个请求上读 `/proc`；IPv4 读 `/proc/net/tcp`，IPv6 与 IPv4 映射地址读 `/proc/net/tcp6`，所以 `[::1]:7780` 也能用。
+    对端 UID 每条连接在接受后查一次（阻塞线程池里），不在每个请求上读 `/proc`；IPv4 读 `/proc/net/tcp`，IPv6 读 `/proc/net/tcp6`，所以 `[::1]:7780` 也能用。
+    监听 IPv4 映射地址（`[::ffff:127.0.0.1]`，部署配置接受）时，IPv4 客户端的套接字是 IPv4 的，先按规范化后的 IPv4 地址读 `tcp`，找不到再读 `tcp6`；`serve` 的回环检查同样先规范化。
+    被禁用的服务商与未注册的给出完全相同的回答（G8 在 G4 之前，区别会把配置泄露给没有令牌的调用方）。
     `GatewayParts.peer` 为 `None` 时用平台自己的查法（Linux 为 procfs），没有查法的平台不绑定。
   - **正文配额按实际占用**：长度已知（hyper 的 `size_hint`，GET 为 0）按长度申请，分块按上限申请、读完后缩到实际字节数；整个正文须在 60 秒内收完（`reason = "body_timeout"`）。
     非 identity 的 `content-encoding` 与重复的 `content-type` 一律 400。
-  - **出网隧道不占网关的连接名额**：名额在接受连接时取，请求行判定为出网代理的请求后立即归还，隧道的数量由 T06 按凭据限制；否则一次并行的 `npm install` 就能占满 `max_connections`。
+  - **出网隧道不占网关的连接名额**：名额在接受连接时取；请求行判定为出网代理的请求后，名额随连接以 `ConnectionSlot` 交给 `Handoff::handle`，
+    代理在自己计数之后（读完请求头、核对凭据、拿到隧道租约）释放它，此后隧道的数量由 T06 按凭据限制，一次并行的 `npm install` 占不满 `max_connections`。
+    没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。T06 实现 `Handoff` 时须遵守这一点。
   - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
   - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
   - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
@@ -1049,7 +1053,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-7 | 服务端：路径、鉴权、族白名单、正文上限与内存配额、顶层 JSON 解析、`_auto`；按请求行把 `CONNECT`/绝对 URI 交给 T06 出网代理的分派钩子（§4.6.1） | T05-5、T05-6、T06-11 | M1 | 4 人日 |
 | T05-8 | 上游：rustls 与系统根、地址过滤解析器、头改写、超时、禁止重定向、流式直通 | T05-7 | M1 | 4 人日 |
 | T05-9 | 三族用量抽取（SSE 旁路）、估算、金额计算 | T05-8 | M1 | 3 人日 |
-| T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重 | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
+| T05-10 | 归属（B 模式）、`evaluate_model_call` 接入、预检与在途计数、`UsageLedger` 接入、`budget.exceeded` 去重；监听器的审计接收端（未认证请求的 60 秒聚合记录、G6–G9 被拒的已认证请求的 `model.request`，§4.6.3 现状） | T05-9、T02-6、T03 账本 | M1 | 3 人日 |
 | T05-11 | 服务商形状的错误、紧急停止对接、上游鉴权错误体替换 | T05-8、T04-8 | M1 | 1.5 人日 |
 | T05-12 | 探测端点、`last_probe`、`model.route` 验证钩子 | T05-8 | M1 | 1.5 人日 |
 | T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |
