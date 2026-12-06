@@ -48,6 +48,9 @@ struct Cli {
     /// Do not print notes on stderr; errors are still printed.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Answer yes to confirmations: replace or delete without asking.
+    #[arg(long, global = true)]
+    yes: bool,
     /// Language of human-readable text: `zh` or `en`. Defaults to the
     /// locale (`LC_ALL`, `LC_MESSAGES`, `LANG`): Chinese when it starts with
     /// `zh`, English otherwise. JSON, error codes, commands and flags are
@@ -98,6 +101,11 @@ enum Command {
     Whoami,
     /// Show the CLI version, build commit and target, and the daemon's version.
     Version,
+    /// Store, list and delete the providers' API keys (operator).
+    Keys {
+        #[command(subcommand)]
+        command: cmd::keys::KeysCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -562,6 +570,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     let context = cmd::Context {
         output,
         socket: cli.socket.clone().unwrap_or_else(client::default_socket),
+        yes: cli.yes,
     };
     match cli.command {
         Command::Gate { command } => gate::run(command, &context.socket),
@@ -569,6 +578,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
+        Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
@@ -1125,6 +1135,7 @@ mod tests {
         let context = cmd::Context {
             output: Output::default(),
             socket: PathBuf::from("/nonexistent/andromedad.sock"),
+            yes: false,
         };
         let local = TaskTarget::open(
             TaskTargetChoice::Local(
