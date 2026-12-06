@@ -433,3 +433,70 @@ fn on_a_disposable_posture_the_harness_list_adds_the_generation_entries() {
         ALLOW
     );
 }
+
+/// Review blocker (#191): the personal posture decides, not the templates.
+/// A rule set whose personal templates no longer ask for `@egress` (set to
+/// `never`, or `@egress` removed: both count as tightening) still keeps
+/// every `[[egress]]` host out of the harness list.
+#[test]
+fn personal_templates_that_stop_asking_do_not_open_the_harness_list() {
+    let templates = include_str!("../builtin/defaults/40-templates.toml");
+    let never = templates.replace(
+        "egress_confirmation = \"once_per_session\"",
+        "egress_confirmation = \"never\"",
+    );
+    let removed = templates.replace("\"@egress\", ", "");
+    assert_ne!(never, templates);
+    assert_ne!(removed, templates);
+    for text in [never, removed] {
+        let rules = rules_with_templates(&text);
+        let list = harness_egress_hosts(&rules, PostureKind::Personal, &manifest());
+        assert_eq!(list, allowed(&["api.telegram.org", ".discord.gg"]));
+        assert_eq!(
+            decide_egress(&rules, Some(&list), "pypi.org", 443),
+            deny("not_granted")
+        );
+    }
+}
+
+/// The factory rules with the templates file replaced.
+fn rules_with_templates(templates: &str) -> andromeda_policy::RuleSet {
+    use andromeda_policy::{PathVars, RuleSet, RuleSource};
+    let vars = PathVars {
+        andromeda_home: "/vol".into(),
+        workspace: "/workspace".into(),
+        lisa_home: "/vol/lisa".into(),
+        aliases: vec![("/vol/workspace".into(), "/workspace".into())],
+    };
+    let sources = [
+        RuleSource {
+            name: "10",
+            text: include_str!("../builtin/defaults/10-egress.toml"),
+        },
+        RuleSource {
+            name: "20",
+            text: include_str!("../builtin/defaults/20-packages.toml"),
+        },
+        RuleSource {
+            name: "30",
+            text: include_str!("../builtin/defaults/30-exec.toml"),
+        },
+        RuleSource {
+            name: "40",
+            text: templates,
+        },
+        RuleSource {
+            name: "50",
+            text: include_str!("../builtin/defaults/50-confirm.toml"),
+        },
+    ];
+    RuleSet::compile(
+        RuleSource {
+            name: "builtin",
+            text: include_str!("../builtin/builtin.toml"),
+        },
+        &sources,
+        &vars,
+    )
+    .unwrap()
+}

@@ -166,11 +166,14 @@ pub fn generation_egress_hosts(rules: &RuleSet) -> Vec<String> {
 ///   `requires.network`, HTTP MCP servers). A person approved them with
 ///   the change that added them, so they are always in.
 /// - The generation's `[[egress]]` entries ([`generation_egress_hosts`])
-///   only when no template of this posture asks for `@egress`. On a
-///   personal posture the session templates ask once per session, and a
-///   proxied connection belongs to no session and cannot be confirmed, so
-///   those hosts are reached the way tools reach them: through a
-///   `NetworkRequest` that asks.
+///   never on a personal posture, and on another posture only when no
+///   template of it asks for `@egress`. A proxied connection belongs to no
+///   session and nobody can confirm it; on a personal posture LISA reaches
+///   those hosts only through tools that ask (`NetworkRequest`, an
+///   `allowlist` execution), not through its own proxied traffic.
+///
+/// The caller passes the posture in effect (degraded included) and the
+/// hosts of the current, approved generation.
 ///
 /// The `Approval` grants of live harness envelopes are added by the caller.
 #[must_use]
@@ -186,6 +189,13 @@ pub fn harness_egress_hosts(
         {
             hosts.push(text);
         }
+    }
+    // Decided by the posture itself: on a personal posture nothing but the
+    // manifest goes in, whatever the templates say, so a change that drops
+    // `@egress` from them (or sets it to `never`, both counted as tightening)
+    // cannot open the generation's hosts to LISA's own traffic.
+    if posture == PostureKind::Personal {
+        return hosts;
     }
     let asks = rules.compiled().template.iter().any(|t| {
         t.posture == posture
