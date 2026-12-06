@@ -799,7 +799,7 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
 | Cargo 依赖 | `Cargo.toml`、`Cargo.lock` | A | 锁文件 | Dependabot 每周检查，变更经过 T17-1 审计 |
 | GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Dependabot 每周检查 |
-| CI 工具（cargo-audit、cargo-deny、syft、cosign、oras） | workflow 里的版本字符串 | A | 精确版本 | Renovate 自定义 regex manager |
+| CI 工具（cargo-audit、cargo-deny、syft、cosign、oras）与镜像构建工具（cargo-auditable、cargo-about） | workflow 里的版本字符串；`images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本 | Renovate 自定义 regex manager |
 | runner 上的 qemu、ovmf、systemd-repart | `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据（补上 supply-chain.md 记录的 Tier C 缺口） |
 | 发布物 | ghcr、GitHub Releases | D | 签名 | §4.10 |
 
@@ -812,10 +812,15 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
   - 指向 `build-iso.sh` 的 manager 已由 T18 删除。
   - `enabledManagers` 为 `dockerfile`、`cargo`、`custom.regex`。cargo 每周一组，不自动合并。
   - 两个 regex manager：
-    - 一个找 workflow 里 `cargo-audit@x.y.z` 这类写法（`taiki-e/install-action` 的 `tool:` 列表，数据源 crate）；
+    - 一个找 `cargo-audit@x.y.z` 这类写法（数据源 crate）：workflow 里 `taiki-e/install-action` 的 `tool:` 列表，以及
+      `images/linux/Containerfile` 里 `cargo install --locked` 的 cargo-auditable 与（T12-6 起）cargo-about；
     - 一个找紧跟在 `# renovate: datasource=… depName=…` 注释下一行的版本，给 syft、cosign、oras 用，这三个工具引入时照此写注释。
   - 文件模式用 Renovate 现行的 `managerFilePatterns`。
-  - App 安装前这个文件不生效，所以这些配置要到安装后的第一次运行才算真正验证。`tests/ci/test_pins_workflow.py` 只用仓库里的真实行核对两个正则。
+  - 两个 regex manager 都设 `versioningTemplate: "semver"`（#185 review）：这些都是精确版本，而 crate 数据源默认的 cargo 版本规则会把 `0.7.8`
+    读成 `^0.7.8`，自定义 manager 的默认策略又是 `replace`，结果只会提议 0.8.0，永远不提议补丁版本 0.7.9，而安全修复常常只发补丁版本。
+  - App 安装前这个文件不生效，所以这些配置要到安装后的第一次运行才算真正验证。`tests/ci/test_pins_workflow.py` 只用仓库里的真实行核对两个正则：
+    它读 `ci.yml` 与 `images/linux/Containerfile`，要求 Containerfile 里每一行 `cargo install … <名>@x.y.z` 都被 manager 匹配到，
+    以后加一个不在名字列表里的工具（比如 `cargo-cyclonedx`）就会失败。
 - **与 Dependabot 不重复**：表里“Rust crate”一行由 Renovate 接管，“Cargo 依赖”一行由 Dependabot 检查，两者同时生效会对 `Cargo.lock` 开两份 PR。所以安装 Renovate 的同一个改动里，要把仓库变量 `RENOVATE_ACTIVE` 设为 `true`（`pins.yml` 随之不再刷新 digest），并删除 `.github/dependabot.yml` 的 cargo 一项。
 - **`ci.yml` 的 `supply-chain` 作业**恢复 `check-pin-freshness.sh`，用咨询模式：每次提交与夜间都跑，只报告不阻断。`release.yml` 的预检用 `--fail-on unresolvable`（§4.8.5）。
 

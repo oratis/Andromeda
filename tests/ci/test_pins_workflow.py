@@ -42,6 +42,26 @@ class RenovateTests(unittest.TestCase):
             [("cargo-auditable", "0.7.8"), ("cargo-audit", "0.23.0")],
         )
 
+    def test_every_cargo_install_in_the_containerfile_is_found(self):
+        # #185 review: read the real lines, so a tool added to the Containerfile
+        # but not to the manager's list (cargo-cyclonedx, say) fails here.
+        pattern = python_regex(self.managers["Cargo-installed"]["matchStrings"][0])
+        installs = re.findall(r"cargo install\b[^\n&]*?\s([A-Za-z0-9_-]+)@(\d+\.\d+\.\d+)",
+                              (ROOT / "images/linux/Containerfile").read_text())
+        self.assertTrue(installs)
+        found = {(m["depName"], m["currentValue"])
+                 for m in pattern.finditer((ROOT / "images/linux/Containerfile").read_text())}
+        for install in installs:
+            self.assertIn(install, found)
+
+    def test_exact_pins_get_patch_updates(self):
+        # #185 review: without semver versioning the crate datasource reads
+        # `0.7.8` as `^0.7.8` and never proposes 0.7.9, yet `cargo install
+        # x@0.7.8` installs exactly 0.7.8 and security fixes are often patches.
+        for name in ["Cargo-installed", "Tools"]:
+            with self.subTest(manager=name):
+                self.assertEqual(self.managers[name].get("versioningTemplate"), "semver")
+
     def test_annotated_pins_are_found(self):
         manager = self.managers["Tools"]
         pattern = python_regex(manager["matchStrings"][0])
