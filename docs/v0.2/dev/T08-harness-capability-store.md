@@ -579,9 +579,9 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   "classification": { … },
   "files": [
     {"domain":"andromeda","path":"tools/repo_digest/tool.toml","op":"put","is_text":true,
-     "diff":"--- /dev/null\n+++ b/tools/repo_digest/tool.toml\n@@ …"},
+     "diff":"new file mode 0644\n--- /dev/null\n+++ b/tools/repo_digest/tool.toml\n@@ …","mode":"0644"},
     {"domain":"andromeda","path":"tools/repo_digest/repo-digest","op":"put","is_text":false,
-     "size":20480,"sha256":"…"}
+     "size":20480,"sha256":"…","mode":"0755"}
   ],
   "effects": {"restarts":["lisa"],"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove":[]}},
   "requires_confirmation": true,
@@ -589,19 +589,21 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 }
 ```
 
-文本文件给统一差异格式，单文件差异超过 64 KiB 时截断并标注；二进制只给大小与摘要。
+文本文件给统一差异格式，单文件差异超过 64 KiB 时截断并标注；二进制只给大小与摘要。每个文件都给出 `mode`（`put` 之后的权限位），权限位改变时再给 `old_mode`。
 
 **实现（T08-12）**：[`change/preview.rs`](../../../crates/andromeda-harness/src/change/preview.rs)，测试在 [`tests/preview.rs`](../../../crates/andromeda-harness/tests/preview.rs)。差异由 `similar` crate 生成。
 
-- **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。
-- **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位变化时在差异前加 `old mode` / `new mode` 两行；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要。
+- **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。先核对 `proposal.digest` 与按操作重算的摘要一致，展示的就是审批绑定的内容；`mode` 不是八进制时报 `invalid_change`，不回落到 0644；对象内容与摘要不符（被改过）时报错（#222 review）。
+- **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位像 git 那样写在差异前：变化时 `old mode` / `new mode` 两行，新建文件 `new file mode`，删除文件 `deleted file mode`；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要；权限位另有 `mode`、`old_mode` 两个字段，二进制只改权限位时也看得出来（#222 review）。
+- **路径**：头部里的路径含控制字符、引号或反斜杠时像 git 那样加引号转义，路径里的换行写不出自己的差异行（伪造 hunk）（#222 review）。
+- **耗时**：每个文件的差异最多搜索 500 毫秒（`DIFF_TIMEOUT`），超时后 `similar` 给出更粗但仍然正确的差异。两个 2 MiB、毫无共同之处的文本否则要算上几个小时，而能读差异的主体都能触发（#222 review）。
 - **截断**：单文件差异超过 64 KiB 时在行边界截断，标注 `truncated: true` 并在末尾写明。
 - **`effects`**：
   - `restarts` 按 §4.8 的重载表：钩子、LISA 配置、通道改动重启 `lisa`；每个改动的服务记为 `service:<名>`。
   - `new_egress`、`new_secret_refs` 取自归类（由 T08-6 填）。
   - `packages` 按 T08-2 的 `PackagesToml::diff` 给出 `<管理器>:<名>`。
 - **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。
-- **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容，格式与预览相同。
+- **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容与权限位，返回 `{"factory": {"from","to"}?, "files": [...]}`，`files` 的格式与预览相同。两代基于不同的出厂层时给出 `factory`：只能读到现在装着的出厂层，`files` 只是覆盖那部分，出厂层也变了要明说（ADR 0007）。代际不存在时错误码为 `not_found`（404），不是 `internal`（#222 review）。
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
 `GET /v2/changes/{id}`：返回 §4.5 的 `change` 对象，终态时附 `result`（生成的代际号或失败项）。
