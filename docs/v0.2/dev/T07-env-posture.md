@@ -153,7 +153,7 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 
 `SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。`andromedad` 把 T06 的 `HandshakeFacts`（`andromeda-executor` 的 `attest.rs`，T06-13）逐字段搬进 `SandboxFacts`，两者字段同名同义。
 
-`package_channel` 例外，依赖 T06-17（#187）：`HandshakeFacts` 必须带 `root_package_manager`（`PackageManagerReport`，`{mode, available, withdrawn}`），`andromedad` 取其中的 `mode`、`available` 与 `withdrawn` 填 `SandboxFacts.package_channel`（`withdrawn` 与 #187 一致，见下面的 `package_channel_withdrawn`）。通道配置为关闭时报告为 `{mode: off}`，所以带这个字段的助手总能给出值。
+`package_channel` 例外，依赖 T06-17（#187）：`HandshakeFacts` 必须带 `root_package_manager`（`PackageManagerReport`，`{mode, available, withdrawn, anchors}`），`andromedad` 取其中的 `mode`、`available`、`withdrawn` 与 `anchors`（T06-18：`read_only` 或 `detection`，缺省为 `detection`）填 `SandboxFacts.package_channel`（`withdrawn` 与 #187 一致，见下面的 `package_channel_withdrawn`）。通道配置为关闭时报告为 `{mode: off}`，所以带这个字段的助手总能给出值。
 `None` 只表示**没有报告**（#187 之前的助手）：无法判断 `package_channel_detection_only`，T07 不报这个原因，但缺失必须可见（ADR 0007）。doctor 的 `posture.package_channel` 行此时是 warn `unknown`，不是通过（§4.10）。
 
 实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
@@ -353,7 +353,7 @@ determined_at = now
 | `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
 | `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
-| `package_channel_detection_only` | 安全 | `kind = personal`，且 root 包管理通道被强制开启（`package_channel.mode = on`）并且可用 | 只是提示：在 T06-18 的挂载命名空间之前，`/etc/passwd` 等锚点只能检测并恢复，不能阻止（T06 §4.4.3）；`auto` 在 personal 姿态下本来就关闭 |
+| `package_channel_detection_only` | 安全 | `kind = personal`，且 root 包管理通道被强制开启（`package_channel.mode = on`）并且可用，且 `package_channel.anchors = detection` | 只是提示：没有 T06-18 的挂载命名空间时，`/etc/sudoers.d`、`/etc/apt` 等锚点只能检测并恢复，不能阻止（T06 §4.4.3）。命名空间之下（`anchors = read_only`）不报：仍只检测的账户文件与新名字在运行返回之前已恢复，不是策略锚点；`auto` 在 personal 姿态下本来就关闭 |
 | `package_channel_withdrawn` | 安全 | `package_channel.withdrawn` 有值，任何姿态 | `message` 是注册表的说明后接撤回原因，`(integrity)`（一次运行改了受保护的文件，没能恢复）或 `(integrity_unknown)`（不知道运行做了什么：工作进程中途死掉而残留进程可能还在，或 journal 不可信；什么都没有恢复）；同一原因也在 `report.sandbox.package_channel.withdrawn` 里。通道在操作员检查系统、删除 `withdrawn.json` 并重启助手之前不可用（T06 §4.4.3） |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
@@ -389,6 +389,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 方向判定（供 T08 计算 `ChangeClassification.direction`）：`force_kind` 由 `""` 改为 `"personal"` = 收紧，反之 = 放宽；`not_personal` 增加条目 = 放宽，删除 = 收紧；`assume_boundary` 由空改为有值 = 放宽，反之 = 收紧。与 T02 §4.10 “姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽”一致。
 
+实现（T07-8）：[`overrides.rs`](../../../crates/andromeda-env/src/overrides.rs) 的 `DeployPosture::from_config(personal_mounts, force_kind)` 与 `HarnessPosture::from_manifest(force_kind, not_personal, assume_boundary)` 把两张 `[posture]` 表变成 `determine` 的输入：`force_kind` 只能是 `""` 或 `"personal"`，路径必须是绝对路径，`assume_boundary` 只能是 `""`、`"container"` 或 `"vm"`，其余一律报错（`OverrideError`），不悄悄当作缺省。只接受普通值，`andromeda-env` 不依赖守护进程或 harness 的类型；守护进程在第 7 步与代际激活时调用它们（T07-9 的接线）。
+
 `principal_separation`、`egress_control`、`sandbox_features`、限额是事实，**没有任何覆盖入口**。T10 §9 第 4 问（`setup` 里“选姿态”）的答案：`setup` 以 operator 身份提交一个把 `harness.toml` 的 `force_kind` 设为 `"personal"` 的变更，属于 Ring 1 收紧，自动生效，不需要新端点。
 
 ### 4.8 重新评估、审计与信封失效
@@ -423,6 +425,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 ```
 
 审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。`report_digest` 不含 `collected_at`（§4.2），所以姿态摘要不变时周期性重新采集只更新内存里的报告，只要事实没变，`GET /v2/posture` 返回的报告与审计里的 `report_digest` 仍对得上。姿态摘要不变而报告里别的事实变了（例如多了一个 `Other` 类挂载、`notes` 多了一条）时，不写审计，内存里的报告就不再对应审计里的 `report_digest`：审计只证明“判定当时依据的是哪份报告”。
+
+实现（T07-9 的库部分）：[`evaluate.rs`](../../../crates/andromeda-env/src/evaluate.rs)。`Evaluator::evaluate(trigger, report, cfg, now)` 判定并比较摘要：相同时只换掉内存里的报告与 `explain`（`explain` 不进摘要，可能单独变化；姿态保留原来的 `determined_at`），返回 `Unchanged`，`startup` 例外；不同时返回 `Determined`：`record` 即上面 `posture.determined` 的 `data`（`PostureDetermined`，`deny_unknown_fields`；`changed` 是与上一份姿态不同的字段，按字母排序（显式排序，不依赖 serde_json 的键序），不含 `determined_at`，启动时为全部字段；`boundary_signals` 只记信号的 `id`；golden 为 [`tests/golden/posture_determined.json`](../../../crates/andromeda-env/tests/golden/posture_determined.json)），`summary` 形如 `disposable · container · full · enforced`（线上的名字），`new_personal_mounts` 是新增的个人数据挂载，交给 T06 重建沙箱。`MountWatch::changed(fs)` 比较两次读到的 `/proc/self/mountinfo`（上限与采集相同），变了才返回真；读不了算一次变化，恢复可读时再算一次。`MountWatch::new` 要在启动采集之前建，这样两者之间新加的挂载会在下一次比对时被发现，而不是进了基线、等 300 秒的复查。`Trigger` 是上表的 `trigger`。守护进程一侧（T04 启动第 7 步：何时采集、写审计、原子替换姿态、通知 T03 与 T06、60 秒的挂载比对与 300 秒的复查）在 T04-4（#274）合并后接入；在那之前守护进程用 `pending_posture`（最严的姿态，带 `posture_pending`）。
 
 ### 4.9 `GET /v2/posture`
 
@@ -460,6 +464,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 响应 DTO 有 golden 测试；`posture` 部分逐字节等于 T01 `Posture` 的序列化。示例数字只是示意。
 
+实现（T07-10 的库部分）：`evaluate::view(evaluated, principal)` 给出 `PostureView`（`deny_unknown_fields`）；`report` 只对 `operator`、`host` 给出，其他主体的响应里没有这个键。golden 为 [`tests/golden/posture_views.json`](../../../crates/andromeda-env/tests/golden/posture_views.json)：六种主体各自的响应体（由测试报告的 golden 判定而来）。路由（`endpoints.rs` 里已登记为全部主体可读）的处理函数随第 7 步一起接入。
+
 ### 4.10 `andromeda doctor` 的姿态部分
 
 T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `posture.*` 检查。人读姿态块固定 6 行：
@@ -486,7 +492,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
 | `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
-| `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
+| `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，且没有 T06-18 的命名空间，受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
 
 现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。上面的 6 行姿态块排版还没有（T07-11 余下部分）。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
 
@@ -719,7 +725,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | T07-10 | `GET /v2/posture` 与主体视图 | T07-7、T04-3 | M1 | 1 人日 |
 | T07-11 | `doctor` 姿态块与 `posture.*` 检查（与 T10-6 联调） | T07-10 | M1 | 1 人日 |
 | T07-12 | 21 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
-| T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4 | 1 人日 |
+| T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4（推迟到 v0.3、v0.4，README §4 方案 A） | 1 人日 |
 
 合计约 20 人日。
 

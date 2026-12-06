@@ -73,7 +73,7 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
   - `unverified_update`：每次启动都按元数据重新计算。只要 `current` 是 `factory_update` 代际且没有验证结果就为真，所以上次启动在验证之前崩溃也不会漏掉。
   - `overlay_dropped`：`unverified_update` 为真、且这一代丢弃了覆盖时给出原因，同样每次启动按元数据（这一代的标题）重新得出。丢弃覆盖的那次启动之后若再失败，下一次启动仍会给出，直到这一代有验证结果（#219 re-review）。
   - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`overlay_dropped` 有值时提示操作员。
-  - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。
+  - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。下次再试时复用上次已经写好、但没能成为 `current` 的那一代（父代际是 `current`、出厂 digest、覆盖条目与标题都相同、没有验证结果），不再新写一代：反复失败的启动不会每次多留一代，修剪时也就不会把这些孤儿算作最新的几代、挤掉真正的回滚目标（#219 re-review）。
 
 **实现（T08-1）**：出厂层的内容在 [`crates/andromeda-harness/defaults/`](../../../crates/andromeda-harness/defaults)，构建镜像时装到 `/usr/lib/andromeda/defaults/harness/`（T12 §4.4）。测试在 [`tests/defaults.rs`](../../../crates/andromeda-harness/tests/defaults.rs)。
 
@@ -492,13 +492,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 | 受影响的类别 | 通知谁 | 动作 |
 |---|---|---|
-| `PolicyRule`、`HarnessParam` | T02、T04 | 重新载入规则；新会话用新模板，既有信封在下次授权时按新规则判定 |
+| `PolicyRule`、`HarnessParam` | T02、T04 | 重新载入规则；新会话用新模板，既有信封在下次授权时按新规则判定；`[loop]` 变了则重启 `lisa` |
+| `HarnessParam` | T05 | 重新载入预算（F05 §3.6），不重启 `lisa` |
 | `ModelProvider`、`ModelRoute` | T05 | 重新载入；路由变化若影响 LISA 的启动参数则重启 `lisa` |
 | `Service` | T04 监督器 | 按差异启停 |
 | `Schedule` | T04 调度器 | 重新载入 |
-| `Tool` | T09 | MCP 服务器发出工具列表变更通知 |
+| `Tool` | T09、T04 监督器 | MCP 服务器发出工具列表变更通知；并重启 `lisa`（客户端不处理 `list_changed`，T11 F7、§12 #10，直到 L10） |
 | `UiPanel` | T13 | 重新载入面板 |
-| `Hook`、`LisaConfig`、`Channel` | T04 监督器 | 重启 `lisa`（LISA 是否需要重启才能读到这些变化，以 T11 的结论为准） |
+| `Hook`、`LisaConfig` | T04 监督器 | 重启 `lisa`（T11 §12 #10） |
+| `Channel` | T04 监督器 | 只重启对应的通道服务（T11 §12 #10） |
 | `Skill` | — | LISA 自己热重载 |
 
 **验证项**（只跑与本次变更有关的）：
@@ -513,6 +515,22 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `packages.present` | 软件包变了 | 新增的包可被查询到 |
 
 软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
+
+**现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
+- **输入** `Activation`：T08-8 的 `Affected`（受影响的类别、新增/删除/改变的服务清单、是否重启 `lisa` 与渠道），加上目录有变化的工具（`changed_tools`，比较两代在同一出厂层上的覆盖层，只改模式也算；出厂层不同则返回 `None`，由调用方视为全部工具都变了）
+  与本次装上的软件包（连同包管理器；推迟到下次启动的 apt 包不算，#248 V11 已接受这种变更）。
+- **重载**（`ReloadPlan::of`）按上表，表已按 T11 §12 #10 改过（#282 评审）：`Tool` 除通知外还重启 `lisa`（LISA 不处理 `tools/list_changed`，T11 F7，直到 L10）；`Hook`、`LisaConfig` 重启 `lisa`；
+  `Channel` 只重启通道服务；`HarnessParam` 同时通知 T05（预算只经 `reload` 装载，F05 §3.6）。每个类别一个分支（穷尽的 `match`），新加的类别不写明重载什么就编译不过。T08-8 的两个标志另外叠加。
+  顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
+- **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
+  路由或服务商变了、且默认路由的密钥已录入才跑 `model.route`（只改预算不探测）；第 8 步要重启 `lisa` 就跑 `lisa.health`，重启失败也跑。
+- **时限**：第 8、9 步共用一个期限，`verify.total_timeout_seconds` 从开始算；`lisa.health` 另受 `lisa_health_timeout_seconds` 限制。期限已到时，后面的重载与检查**不再启动**，记为“未运行”的失败
+  （启动了再丢弃的重启可能停下了部件却没有再起来）；在途被截断的端口须让部件保持在旧或新代际之一。整个过程持有 `generations/.lock`（`reload_and_verify` 要求传入 `StoreLock`）。
+- **记录**：`meta.json` 的 `verify` 记每项检查（名称、是否通过、毫秒；golden `tests/golden/verify_result.json`），失败的重载也记一项 `reload.<部件>`（“记入验证结果”），所以重载失败同样回滚；成功的重载不记。失败的原因随变更的 `rolled_back` 记录（`Verification.failures`）。
+- **待接线**：各端口的实现随各部件（T02 规则重载、T05 网关、T04 监督器与调度器、T09、T13），在 `/v2/changes/{id}/apply`（T08-7 第二部分与 T08-8）里调用；`Activation` 由 T08-8 的 `Affected` 填
+  （#243 合并后可直接包一层 `Affected`，工具变化改用它按路径的 `effective_content`，出厂层更新后也有确切结果）。
+  测试：`tests/reload.rs`（harness：重载表逐类、只跑有关的检查、只改预算不探测路由、结果汇总与 golden、工具比较含只改模式）与 `andromeda-daemon` 的 `tests/reload.rs`
+  （顺序、失败的重载、启动参数或 `[loop]` 变化重启 `lisa`、重启失败仍查健康、自检、共用期限、期限后的重载不启动）。
 
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
@@ -753,7 +771,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | T08-13 | 漂移扫描、收编与还原 | T08-8 | M2 | 3 人日 |
 | T08-14 | 出厂层升级处理 | T08-4 | M2 | 3 人日 |
 | T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
-| T08-16 | 界面清单接入归类与重载 | T13 | M3 | 1.5 人日 |
+| T08-16 | 界面清单接入归类与重载 | T13 | M3（推迟到 v0.3，README §4 方案 A） | 1.5 人日 |
 
 ## 8. 完成定义
 
