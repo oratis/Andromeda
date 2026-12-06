@@ -2422,7 +2422,7 @@ async fn step_13_registers_what_a_stop_or_safe_mode_holds() {
         .resume(andromeda_core::Principal::Operator, chrono::Utc::now())
         .await
         .unwrap();
-    wait_until("the resume starts them", || helper.spawned().len() >= 1).await;
+    wait_until("the resume starts them", || !helper.spawned().is_empty()).await;
     supervisor.stop_all().await;
     kernel.stop("test").await;
 
@@ -2598,7 +2598,7 @@ async fn a_lisa_that_fails_preflight_is_failed_and_not_retried() {
     wait_until("lisa failed", || lisa().state == ServiceState::Failed).await;
     assert!(lisa().detail.unwrap().contains("P1"));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert!(helper.spawned().is_empty());
+    assert!(helper.spawned().is_empty(), "never spawned");
     assert_eq!(lisa().restarts_in_window, 0);
     let exited: Vec<Value> = f
         .audit()
