@@ -57,9 +57,7 @@
 # A check that needs a CLI command of a later milestone (`gen list`, `audit
 # verify`, `audit query`) prints ANDROMEDA_TEST_<ITEM>_PENDING when the image's
 # CLI does not have it yet (the CLI answers `--help` with clap's "unrecognized
-# subcommand" usage error); any other failure of the CLI fails the item. The
-# audit checks are also pending while andromedad does not serve GET /v2/audit
-# and POST /v2/audit/export (T03's route; the CLI exits 7 on its 404).
+# subcommand" usage error); any other failure of the CLI fails the item.
 #
 #   sudo tests/images/test-container-boot.sh <image>
 #
@@ -189,17 +187,6 @@ has_cli() {
         return 1
     fi
     fail "andromeda $* --help failed with status ${status}" "${err}"
-}
-
-# audit_served: 0 when andromedad answers GET /v2/audit (T03's route, which
-# also adds POST /v2/audit/export); 1 when it does not yet (404: the CLI exits
-# 7, pending). Anything else fails.
-audit_served() {
-    local status=0
-    in_container andromeda --json audit query --limit 1 >/dev/null 2>&1 || status=$?
-    ((status == 0)) && return 0
-    ((status == 7)) && return 1
-    fail "andromeda --json audit query --limit 1 failed with status ${status}"
 }
 
 # start <container> <docker run options...>: the §4.6 run parameters, detached.
@@ -727,11 +714,7 @@ else
         pending_item RESTART_GENERATION "no-gen-list-command"
     fi
     if has_cli audit verify; then
-        if audit_served; then
-            in_container andromeda audit verify >/dev/null || fail "andromeda audit verify failed after the restart"
-        else
-            pending_item AUDIT_VERIFY "T03:no-audit-route"
-        fi
+        in_container andromeda audit verify >/dev/null || fail "andromeda audit verify failed after the restart"
     else
         pending_item AUDIT_VERIFY "no-audit-verify-command"
     fi
@@ -826,16 +809,11 @@ stops() { # how often daemon.stopping occurs in the audit query's answer
     "${PYTHON}" -c 'import sys; print(sys.argv[1].count("daemon.stopping"))' "${out}"
 }
 before=''
-stop_audit=no-audit-query-command
 if waiting DAEMON; then
     # Still no andromedad after the restart and everything above.
     daemon_absent "${a}" "before the stop"
 elif has_cli audit query; then
-    if audit_served; then
-        before="$(stops)"
-    else
-        stop_audit=T03:no-audit-route
-    fi
+    before="$(stops)"
 fi
 t0="$(now)"
 require "stop ${a}" docker stop "${a}" >/dev/null
@@ -859,7 +837,7 @@ if [[ -n "${before}" ]]; then
 elif waiting DAEMON; then
     pending_item STOP_AUDIT "$(why DAEMON no-andromedad)"
 else
-    pending_item STOP_AUDIT "${stop_audit}"
+    pending_item STOP_AUDIT "no-audit-query-command"
 fi
 ok STOP "seconds=${seconds}"
 
