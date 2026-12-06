@@ -137,6 +137,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "andromeda-mock-upstream"
 version = "0.1.0"
 dependencies = [

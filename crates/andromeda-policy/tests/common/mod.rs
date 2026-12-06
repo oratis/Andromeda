@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use andromeda_core::{
-    CallRequest, CapabilityId, Decision, Effect, Envelope, Grant, IsolationAttestation, Posture,
-    Principal, TaintState, Usage,
+    CallRequest, CapabilityId, ChangeClassification, ChangeId, Decision, Effect, Envelope,
+    GenerationId, Grant, IsolationAttestation, Posture, Principal, TaintState, Usage,
 };
 use andromeda_policy::{
-    ApprovalFacts, BrokerFacts, EvalContext, IsolationFacts, PathVars, RuleSet, RuleSource,
-    Verdict, evaluate,
+    ApprovalFacts, BrokerFacts, ChangeFacts, EvalContext, IsolationFacts, PathVars, RuleSet,
+    RuleSource, Verdict, evaluate,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -137,6 +137,22 @@ pub fn factory_grants() -> Vec<Grant> {
 
 pub type Resolver = dyn Fn(&str) -> Option<std::path::PathBuf> + Sync;
 
+/// A change as the store holds it (`ctx.change`). Leaked so the fixture
+/// can lend it for any context lifetime; tests only.
+pub fn stored_change(
+    id: ChangeId,
+    digest: &str,
+    base: GenerationId,
+    classification: ChangeClassification,
+) -> ChangeFacts<'static> {
+    ChangeFacts {
+        id,
+        content_digest: Box::leak(digest.to_owned().into_boxed_str()),
+        base_generation: base,
+        classification: Box::leak(Box::new(classification)),
+    }
+}
+
 pub struct Fixture {
     pub rules: RuleSet,
     pub env: Envelope,
@@ -153,6 +169,9 @@ pub struct Fixture {
     pub tool_profile: Option<&'static str>,
     pub resolve: Option<&'static Resolver>,
     pub approval: Option<ApprovalFacts>,
+    pub change: Option<ChangeFacts<'static>>,
+    /// The current generation (`ctx.generation`).
+    pub generation: u64,
 }
 
 pub fn envelope(
@@ -196,6 +215,8 @@ pub fn fixture() -> Fixture {
         tool_profile: None,
         resolve: None,
         approval: None,
+        change: None,
+        generation: 1,
     }
 }
 
@@ -218,7 +239,7 @@ impl Fixture {
             now: now(),
             principal: self.principal,
             stopped: self.stopped,
-            generation: andromeda_core::GenerationId::new(1).unwrap(),
+            generation: GenerationId::new(self.generation).unwrap(),
             posture: &self.posture,
             isolation: IsolationFacts {
                 executor: &self.executor,
@@ -230,7 +251,7 @@ impl Fixture {
             grant_usage: &self.grant_usage,
             confirmed_grants: &self.confirmed,
             approval: self.approval.as_ref(),
-            change: None,
+            change: self.change.as_ref(),
             tool_profile: self.tool_profile,
             resolve_program: self.resolve.map(andromeda_policy::ProgramResolver),
         }
