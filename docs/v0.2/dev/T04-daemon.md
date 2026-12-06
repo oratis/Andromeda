@@ -346,7 +346,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 只读接口用另一张表，只含 GET，处理函数返回脱敏后的 DTO。
 - “仅自己的会话”“仅提出者”这类资源级限制在处理函数里检查，不在表里表达。
 
-紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
+紧急停止期间仍然放行的端点：全部 GET、`/v2/stop-all`（再次停止返回当前状态）、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
 `/v2/approvals/{id}/decide`（只允许拒绝）、`/v2/approvals/{id}/cancel`、`/v2/sessions/{id}/close`、`/v2/audit/export`。
 
 **现状（T04-3）**：端点表与中间件在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs)。
@@ -635,17 +635,63 @@ impl ApprovalBroker {
 
 `POST /v2/stop-all`（操作员、宿主）：
 
-1. 写入 `kernel/stopped`（内容为时间与主体），置内存标志；
-2. 经特权助手终止全部 `agent` 身份的进程（T06 的进程组或 cgroup 终止）；
-3. 停止 `lisa` 服务与全部代际里声明的服务；
-4. 模型网关开始对所有请求返回 `stopped`（形状见 T05）；
+1. 置内存标志，写入 `kernel/stopped`（内容为时间、主体与原因）；
+2. 模型网关开始对所有请求返回 `stopped`，切断进行中的流（形状见 T05 §4.9）；
+3. 经特权助手终止全部 `agent` 身份的进程并冻结新派生（T06 的进程组或 cgroup 终止）；
+4. 停止 `lisa` 服务与全部代际里声明的服务，再终止 `harness` 账户剩下的进程；
 5. 调度器暂停；所有非放行端点返回 503 `stopped`；
 6. 写审计 `stop_all`。
 
-`POST /v2/resume`：删除标志文件，重新执行启动序列的第 13、14 步，写审计 `resume`。
+`POST /v2/resume`：把标志文件改名搁置，写审计 `resume`，再删掉它，然后重新执行启动序列的第 13、14 步。
 
 `stop-all` 的响应体：`{"stopped":true,"since":"2026-12-03T15:04:05Z","by":"operator"}`；`resume` 的响应体见 F07 §3.9。
 停止状态跨重启保持，直到显式恢复。停止不关闭会话：会话与信封保留，恢复后继续可用；操作员可单独关闭会话。
+
+**现状（T04-8）**：[`stop.rs`](../../../crates/andromeda-daemon/src/stop.rs) 的 `EmergencyStop`（`Booted.emergency`）与两个端点。
+
+- **请求体**：`stop-all` 为空或 `{"reason": "<≤256 字符>"}`（按收到的字符计）；`resume` 为空或 `{}`。其余字段与过长的原因为 400。
+  原因写入 `kernel/stopped` 与审计 `stop_all` 之前，控制字符与双向文字控制符一律转义（`\n`、`\u{1b}`、`\u{202e}`），在终端或日志查看器里显示时移不了光标、改不了颜色、颠倒不了后文。
+  上限原为 500，Track C 的 CLI 要求 256（CLI 收到 400 时去掉原因重发）。
+- **`kernel/stopped`**：0600，`{since, by, reason?}`，整体写入（临时文件、fsync、rename、目录 fsync）。启动时读它设内存标志；读不出的文件（手写或 `rescue` 留下）
+  照样算停止，`since`、`by` 显示为 `null`。`GET /v2/health` 的 `stopped` 带上 `since` 与 `by`。
+- **停止先生效、后审计**：先置内存标志（守卫与调度器读它）。这一步在等待串行锁之前完成，所以即使恢复正在执行它的钩子，停止也立即生效（#249 评审次要 5）。
+  恢复还没清标志时（改名、写 `resume` 期间）置标志什么也不做，所以停止在等锁之前还按到达顺序排进一个等待队列，每个停止占自己的一格（带各自的令牌）；
+  恢复要清标志时若队列里有停止，就取出最早的一个装上、不跑恢复的钩子（仍答 200，`stopped: true`），这次停止拿到锁后照常写文件、驱动钩子、写 `stop_all`。两者之间系统从不运行（#249 复审次要 5）。
+  拿到锁的停止只移除自己那一格：恢复可能已经把它取走了，而之后进来的停止的格子留给下一次恢复。否则（第二次复审次要 1）停止 A 拿到锁时会删掉后来的停止 B 的格子，排在 A 后面的恢复就找不到 B，把系统恢复运行。
+  置标志之后的工作（等锁、写文件、驱动钩子、写 `stop_all`）在独立的任务里运行，调用方只等它的结果（第二次复审次要 2）：客户端在等锁时断开（CLI 的 IO 超时 30 秒，短于 `HOOK_TIMEOUT`），处理函数的 future 被丢弃，
+  这次停止照样写文件、驱动钩子、写 `stop_all`，不会只置了标志却什么都没做（9fdf0aa7 以来的缺口），也不会留下一格让之后的恢复装上一条从没写进磁盘、也没有审计的停止。
+  格子随一个守卫释放：拿到锁时，或者任务根本没拿到锁就被丢弃（关停时运行时丢弃任务、或 panic），都会移除自己那一格。
+  之后依次写文件、驱动钩子、写 `stop_all`（`data` 含原因、终止数、各项失败、文件是否写成）。
+  - **钩子的顺序**：先推送网关（T05 §4.9：拒绝新的模型请求、切断进行中的流、吊销全部网关令牌），再终止全部 `agent` 进程并冻结新派生，
+    再停 `lisa` 与代际服务，最后在 `lisa` 停下后对 `harness` 账户 `kill_all`，清掉 LISA 的 hook 与 MCP 子进程（T06 §4.12.8）。
+    网关必须由停止主动推送：只读标志的一方切不断已经在进行的流。启动时读到停止标志，网关也必须以停止状态起来（随接线）。
+  - **没完成就不报成功**（#249 评审阻塞 2）：任何一个钩子失败（进程可能还在运行），返回 503 `sandbox_unavailable`；文件或审计写不成，返回 503 `storage_unavailable`。
+    两种情况下停止都照样生效，`details` 为当前状态加 `failures`（逐项写明）。审计写不进不能挡住紧急停止。停止的任务没有跑完（panic）同样返回 503 `sandbox_unavailable`，`failures.stop` 写明。
+    每个钩子同样以 `HOOK_TIMEOUT` 为时限，超时算该步失败：挂住的助手不会一直占着锁，挡住之后所有的停止与恢复（#249 复审）。
+- **再次停止**：本表改为停止期间放行 `stop-all`（原为 503）。F07 §3.9 要求重复的 `stop` 返回当前状态、不写审计。
+  重复的停止会再驱动一遍全部钩子（前一次可能失败了），并补上第一次没写成的东西：标志文件不在就写，`stop_all` 没写成就补写（#249 评审次要 3）。
+  仍有失败就仍返回 503，保留的是第一次停止的时间与主体。
+- **恢复先审计**（#249 评审阻塞 1）：
+  1. 把 `kernel/stopped` 改名为 `kernel/stopped.resuming`。改名不需要新的磁盘块，启动时两个文件任一存在都算停止；
+  2. 写 `resume`（`data.stopped_since`、`stopped_by`）；
+  3. 删掉改名后的文件；
+  4. 清标志；
+  5. 推送网关、解除助手的派生冻结、重跑第 13、14 步，时限 `HOOK_TIMEOUT`（60 秒）。
+  - 审计写不成时改名回去，仍处于停止，返回 503。即使改名回去也失败（或在两步之间崩溃），`stopped.resuming` 仍让下次启动处于停止。所以没有一种失败能让下次启动以运行状态起来而没有 `resume` 记录。
+  - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
+  - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
+  - 未处于停止时 `resume` 返回当前状态，不写审计。
+- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`（助手 `kill_all{account: agent, block_new: true}`）、`stop_services`（监督器）、
+  `kill_harness`（助手 `kill_all{account: harness}`）、`resume`（`unblock` 与第 13、14 步）。它们随 T04-4 第二部分接入 `andromedad`；在此之前是什么也不做的 `NoHooks`。
+  **在接上之前，T04-8 不算完成**：T04 §8 的“停止后不剩 `agent` 进程、恢复后服务回来”与 F07-A16 都还达不到。
+  在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
+  以及审批的决定与使用、变更的应用、调度器，它们合入时各自接上。
+- **阻塞 I/O**：标志文件的写、改名与目录 fsync 在 `spawn_blocking` 里执行。
+- 测试：`tests/boot.rs` 的 `an_emergency_stop_holds_until_an_operator_resumes`（含钩子顺序）、`an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through`（含补写 `stop_all`）、
+  `a_stop_that_could_not_kill_is_not_reported_done`、`a_repeated_stop_writes_the_flag_the_first_could_not`、`a_failed_resume_never_forgets_the_stop`
+  （kernel 目录不可写加审计失败；改名后崩溃再启动仍为停止）、`a_stop_during_a_slow_resume_takes_effect_at_once`（含钩子超时）、`an_unreadable_stop_flag_still_stops`，
+  以及等待队列与独立任务：`a_stop_while_a_resume_is_recorded_takes_its_place`、`a_stop_with_the_lock_leaves_only_its_own_place`（A、B、R2 的交错）、
+  `a_stop_whose_caller_goes_away_still_completes`、`a_stop_dropped_before_its_turn_leaves_no_place`（运行时关停时丢弃的停止不留格子）。
 
 ### 4.10 宿主通道
 

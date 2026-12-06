@@ -669,6 +669,13 @@ pub enum SessionError {
   `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
   `andromedad` 的 [`calls.rs`](../../../crates/andromeda-daemon/src/calls.rs) 用它们实现执行器的 `CallStore`（T06 §4.12.3）；执行器的 `AuthorizedExecute` 加上 `egress_hosts`（T06 #158）后由适配器一并传过去。
 
+**变更的判定（T08-7 第二部分 a）**：`SessionService::judge_change(session, &ChangeFacts, now) -> ChangeJudgement { verdict, tainted, taint_sources }`。
+以提出变更的会话的信封、模式、授权与污点，带上 T08 给的变更事实（从不取请求自报的），调用 T02 `evaluate` 判定 `HarnessChange`。
+不发起确认、不在会话里记任何东西：变更管线经 `change` 类事项问人，并有自己的记录。不是 harness 自己的会话、已关闭（无论已移出内存，还是关闭写下 `closed` 后失败、仍在内存里）或不存在，一律 `NotFound`。
+仍打开但信封已过期的会话不是 `NotFound`，而是得到 Deny 判定（`envelope_expired`）；紧急停止期间同样是 Deny（`stopped`）。两者都失败关闭，只是形式不同（#277 评审 NOTE）。
+测试 `a_change_is_judged_through_the_proposing_session`（可执行内容询问、干净的 Ring 1 收紧放行、基础代际不同则拒、污点询问、不问人不记录）、
+`a_change_is_not_judged_through_an_expired_stopped_or_closed_session`（#277 评审次要 2：过期、紧急停止、关闭后移出内存、关闭失败仍在内存四种情形）。
+
 **现状（T03-7 后续：`client_ref` 与闲置关闭）**：同一文件，测试同上。
 
 - **`create` 按 `client_ref` 幂等**（§4.8，T11 §12 第 3 条）：返回 `Created { view, new }`（`new = false` 时 T04 答 200）。打开会话的 `client_ref` 记在内存表里，启动时由索引（`IndexEntry.client_ref`）重建；
