@@ -1,4 +1,32 @@
 {
+  "plan": {
+    "approval": {
+      "change": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+      "generation": 18
+    },
+    "home": "/workspace/.home",
+    "installs": [
+      {
+        "manager": "apt",
+        "name": "jq"
+      },
+      {
+        "manager": "npm",
+        "name": "left-pad"
+      }
+    ],
+    "removes": [
+      {
+        "manager": "npm",
+        "name": "chalk"
+      },
+      {
+        "manager": "apt",
+        "name": "curl"
+      }
+    ],
+    "replaced": []
+  },
   "found": [
     {
       "package": {

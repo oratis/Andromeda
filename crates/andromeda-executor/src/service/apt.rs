@@ -24,7 +24,7 @@ use crate::output::{Chunk, Utf8Splitter};
 use crate::package::{APT_CAPS, SECCOMP_POLICY};
 use crate::proto::{
     AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, HelperCapabilities,
-    LandlockStatus, PackageManagerMode, Signal, SignalTarget, SpawnLimits,
+    LandlockStatus, PackageManagerMode, PackageManagerReport, Signal, SignalTarget, SpawnLimits,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::AuditEvent;
@@ -127,6 +127,17 @@ fn output(exec: ExecId, seq: u64, chunk: Chunk) -> OutputEvent {
 }
 
 impl super::ExecService {
+    /// The helper's report on the root apt channel, while it is connected:
+    /// a caller tells a withdrawn channel from a closed one by it (both are
+    /// `PackageManagerUnavailable` to [`apt`](Self::apt)).
+    #[must_use]
+    pub fn package_channel(&self) -> Option<PackageManagerReport> {
+        self.inner
+            .backend()
+            .capabilities()
+            .map(|c| c.root_package_manager)
+    }
+
     /// T02's `BrokerFacts.privileged_executor` (T06 §4.4.3).
     #[must_use]
     pub fn privileged_executor(&self) -> bool {

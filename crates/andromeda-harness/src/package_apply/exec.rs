@@ -13,7 +13,9 @@ use andromeda_executor::proto::ProfileName;
 use andromeda_executor::service::{AptRun, AptStream, PackageEgress};
 use andromeda_executor::{ExecError, ExecOrigin, ExecService, ExecStream};
 
-use super::{AptJob, ExecJob, PackageRunner, Purpose, RunOutcome, RunStatus, Tail};
+use super::{
+    AptJob, CHANNEL_WITHDRAWN, ExecJob, PackageRunner, Purpose, RunOutcome, RunStatus, Tail,
+};
 
 /// The sandbox profile of npm, pip and cargo (T06 §4.2).
 pub const PACKAGE_PROFILE: &str = "package-install";
@@ -56,6 +58,24 @@ impl PackageRunner for ExecRunner<'_> {
     async fn apt(&self, job: &AptJob) -> RunOutcome {
         match self.service.apt(&apt_run(job, &self.config)) {
             Ok(stream) => collect_apt(stream).await,
+            // Closed and withdrawn look the same here; the helper's report
+            // tells them apart, and a withdrawn channel fails the apply
+            // instead of deferring it (#225 re-review NOTE).
+            Err(ExecError::PackageManagerUnavailable)
+                if self
+                    .service
+                    .package_channel()
+                    .is_some_and(|r| r.withdrawn.is_some()) =>
+            {
+                RunOutcome::new(RunStatus::NotStarted {
+                    error: ExitError {
+                        code: CHANNEL_WITHDRAWN.into(),
+                        step: None,
+                        message: "the root apt channel is withdrawn until an operator clears it"
+                            .into(),
+                    },
+                })
+            }
             Err(err) => not_started(&err),
         }
     }
@@ -116,6 +136,7 @@ fn exec_request(job: &ExecJob, config: &RunnerConfig) -> Result<ExecRequest, Str
         profile: Some(ProfileName::new(PACKAGE_PROFILE).map_err(|e| e.to_string())?),
         stdin: StdinMode::None,
         tty: false,
+        tty_size: None,
     })
 }
 
@@ -243,8 +264,8 @@ mod tests {
         fn send<T: Send>(_: &T) {}
         let _ = |plan: &PackagePlan, runner: &ExecRunner<'_>, report: &ApplyReport| {
             send(&apply(plan, runner));
-            send(&undo(plan, report, runner));
-            send(&check_present(plan, runner));
+            send(&undo(report, runner));
+            send(&check_present(report, runner));
         };
     }
 
@@ -340,6 +361,7 @@ mod tests {
             leftovers_killed: 0,
             stdout_bytes: 0,
             stderr_bytes: 0,
+            pty_bytes: None,
             truncated: false,
             spill_bytes: 0,
             spill_dropped_bytes: 0,
