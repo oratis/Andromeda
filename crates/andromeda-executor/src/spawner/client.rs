@@ -9,13 +9,13 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use super::codec::{read_frame, write_frame};
+use super::codec::{read_frame, read_frame_in, write_frame, write_frame_in};
 use crate::proto::{
     Account, Applied, AptDone, AptPhaseStarted, AptRequest, Attach, Attached, CapabilitiesQuery,
     ClientMessage, DecodeError, Direction, ErrorMessage, Exit, Frame, Hello, HelloOk,
-    HelperCapabilities, HelperMessage, KillAll, KillAllOk, LiveSpawn, PROTOCOL_VERSION,
+    HelperCapabilities, HelperMessage, KillAll, KillAllOk, LiveSpawn, PROTOCOL_VERSION, PtySize,
     ReadFrameError, Role, Signal, SignalRequest, SignalTarget, SpawnFailed, SpawnId, SpawnRequest,
-    Spawned, Started, Unblock,
+    Spawned, Started, StreamMode, Unblock,
 };
 
 /// Interval of the control connection keepalive (T06 §4.3.2).
@@ -382,6 +382,12 @@ impl SpawnerClient {
     }
 
     async fn process(&self, first: ClientMessage) -> Result<ProcessConnection, ClientError> {
+        // A spawn with a terminal carries `pty` frames; everything else,
+        // `attach` included (a terminal is never detached), pipe frames.
+        let mode = match &first {
+            ClientMessage::Spawn(request) => request.stdio.stream_mode(),
+            _ => StreamMode::Pipe,
+        };
         let (mut reader, mut writer, _) =
             handshake(&self.socket, &self.client, Role::Process).await?;
         send(&mut writer, &first).await?;
@@ -389,17 +395,20 @@ impl SpawnerClient {
         let (control, mut control_rx) = mpsc::channel::<ProcessControl>(8);
         tokio::spawn(async move {
             while let Some(control) = control_rx.recv().await {
+                let message = |message: ClientMessage| message.to_frame().ok();
                 let frame = match control {
                     ProcessControl::Signal(signal, target) => {
-                        match ClientMessage::Signal(SignalRequest { signal, target }).to_frame() {
-                            Ok(frame) => frame,
-                            Err(_) => break,
-                        }
+                        message(ClientMessage::Signal(SignalRequest { signal, target }))
                     }
-                    ProcessControl::Stdin(bytes) => Frame::Stdin(bytes),
-                    ProcessControl::CloseStdin => Frame::StdinClose,
+                    ProcessControl::Resize(size) => message(ClientMessage::Resize(size)),
+                    ProcessControl::Stdin(bytes) => Some(Frame::Stdin(bytes)),
+                    ProcessControl::CloseStdin => Some(Frame::StdinClose),
+                    ProcessControl::Pty(bytes) => Some(Frame::Pty(bytes)),
                 };
-                if write_frame(&mut writer, &frame, Direction::ToHelper)
+                // A frame of the other mode is refused here, as the helper
+                // would refuse it: the connection closes.
+                let Some(frame) = frame else { break };
+                if write_frame_in(&mut writer, &frame, Direction::ToHelper, mode)
                     .await
                     .is_err()
                 {
@@ -410,9 +419,10 @@ impl SpawnerClient {
         });
         tokio::spawn(async move {
             loop {
-                let event = match read_frame(&mut reader, Direction::ToClient).await {
+                let event = match read_frame_in(&mut reader, Direction::ToClient, mode).await {
                     Ok(Some(Frame::Stdout(bytes))) => ProcessEvent::Stdout(bytes),
                     Ok(Some(Frame::Stderr(bytes))) => ProcessEvent::Stderr(bytes),
+                    Ok(Some(Frame::Pty(bytes))) => ProcessEvent::Pty(bytes),
                     Ok(Some(Frame::Control(text))) => match HelperMessage::decode(&text) {
                         Ok(HelperMessage::Spawned(m)) => ProcessEvent::Spawned(m),
                         Ok(HelperMessage::Started(m)) => ProcessEvent::Started(m),
@@ -421,6 +431,9 @@ impl SpawnerClient {
                         Ok(HelperMessage::Attached(m)) => ProcessEvent::Attached(m),
                         Ok(HelperMessage::AptPhase(m)) => ProcessEvent::AptPhase(m),
                         Ok(HelperMessage::AptDone(m)) => ProcessEvent::AptDone(m),
+                        Ok(HelperMessage::PtyWritten(m)) if mode == StreamMode::Pty => {
+                            ProcessEvent::PtyWritten(m.bytes)
+                        }
                         Ok(HelperMessage::Error(m)) => ProcessEvent::Rejected(m),
                         Ok(other) => ProcessEvent::Lost(format!("unexpected {other:?}")),
                         Err(err) => ProcessEvent::Lost(err.to_string()),
@@ -456,6 +469,11 @@ pub enum ProcessEvent {
     Started(Started),
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    /// Output of the spawn's terminal (`stdio` = `pty`).
+    Pty(Vec<u8>),
+    /// The oldest unanswered [`ProcessControl::Pty`] frame, of this many
+    /// bytes, was written to the terminal in full (`pty_written`).
+    PtyWritten(u32),
     SpawnFailed(SpawnFailed),
     Exit(Exit),
     Attached(Attached),
@@ -480,12 +498,22 @@ impl ProcessEvent {
     }
 }
 
-/// Input to a running process.
+/// Input to a running process. `Stdin` and `CloseStdin` need a pipe
+/// connection, `Pty` and `Resize` a terminal one: the other kind closes
+/// the connection, which kills the process.
 #[derive(Debug, Clone)]
 pub enum ProcessControl {
     Signal(Signal, SignalTarget),
     Stdin(Vec<u8>),
     CloseStdin,
+    /// Keyboard input for the terminal. At most
+    /// [`PTY_INPUT_WINDOW`](crate::proto::PTY_INPUT_WINDOW) of these may be
+    /// unanswered by [`ProcessEvent::PtyWritten`]: the helper hangs the
+    /// terminal up and closes the connection on one more, rather than drop
+    /// input or hold up the signals behind it.
+    Pty(Vec<u8>),
+    /// A new terminal size: the target gets `SIGWINCH`.
+    Resize(PtySize),
 }
 
 /// One process connection. Dropping it closes the connection, which kills
