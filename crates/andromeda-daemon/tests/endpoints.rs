@@ -305,6 +305,7 @@ async fn send(
             uid,
             gid: uid,
             pid: None,
+            pid_start: None,
         }))));
     let response = f.router.clone().oneshot(request).await.unwrap();
     let status = response.status();
@@ -527,6 +528,7 @@ async fn bodies_over_the_limit_never_reach_the_handler() {
             uid: HARNESS,
             gid: HARNESS,
             pid: None,
+            pid_start: None,
         }))));
     let response = f.router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -644,6 +646,8 @@ fn buckets_refill_at_their_rate_and_cap_at_their_burst() {
         principal,
         uid: Some(uid),
         listener: ListenerKind::Control,
+        pid: None,
+        pid_start: None,
     };
     let tool = caller(Principal::Tool, TOOL);
     let t0 = Instant::now();
@@ -955,6 +959,7 @@ async fn send_json(
             uid,
             gid: uid,
             pid: None,
+            pid_start: None,
         }))));
     let response = f.router.clone().oneshot(request).await.unwrap();
     let status = response.status();

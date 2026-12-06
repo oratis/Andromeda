@@ -84,6 +84,14 @@ fn request(session: SessionId, call: CallId, args: &[&str], tainted: bool) -> Ap
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted,
         ttl_seconds: 600,
+        details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
+            "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
+            "taint_sources": taint(tainted),
+            "session_origin": {"origin": "interactive"},
+            "envelope_mode": "auto",
+        }))
+        .unwrap()
+        .into_details(),
     }
 }
 
@@ -927,7 +935,9 @@ async fn cancellation_covers_approved_items_and_pending_ones_only() {
         .unwrap();
     // `cancel` refuses it: it is not pending.
     assert_eq!(
-        b.cancel(approved, "operator", now()).await.unwrap_err(),
+        b.cancel(approved, "operator", Principal::Operator, now())
+            .await
+            .unwrap_err(),
         ApprovalError::NotPending("approved")
     );
     let pending = asked(
@@ -961,11 +971,40 @@ async fn cancellation_covers_approved_items_and_pending_ones_only() {
         .unwrap(),
     );
     assert_eq!(
-        b.cancel(other, "operator", now()).await.unwrap().state,
+        b.cancel(other, "operator", Principal::Operator, now())
+            .await
+            .unwrap()
+            .state,
         State::Cancelled
     );
+    // #287 review: the record names who cancelled, not the kernel.
+    let last = audit.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (last.kind, last.principal),
+        ("approval.cancelled", Principal::Operator)
+    );
+    // An item past its time is expired, not cancelled.
+    let late = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["d"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        b.cancel(
+            late,
+            "operator",
+            Principal::Host,
+            now() + TimeDelta::hours(1)
+        )
+        .await,
+        Err(ApprovalError::NotPending("expired"))
+    );
     assert!(matches!(
-        b.cancel(ApprovalId::new(), "operator", now()).await,
+        b.cancel(ApprovalId::new(), "operator", Principal::Operator, now())
+            .await,
         Err(ApprovalError::NotFound(_))
     ));
 }
@@ -998,4 +1037,227 @@ async fn an_approvals_directory_open_to_others_is_refused() {
         .await
         .is_ok()
     );
+}
+
+/// #287 review: the broker reads the emergency stop itself, under its write
+/// lock, so an approval that waited for the lock does not land after a
+/// stop began, whatever the handler read before; a denial still does.
+#[tokio::test]
+async fn an_approval_that_waited_out_a_stop_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let flag = Arc::new(AtomicBool::new(false));
+    let b = ApprovalBroker::open(
+        BrokerConfig::new(tmp.path().join("approvals"), 256).with_stop_flag(Arc::clone(&flag)),
+        Arc::clone(&audit) as Arc<dyn ApprovalAudit>,
+        now(),
+    )
+    .await
+    .unwrap();
+    let id = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["a"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    let digest = b.get(id).unwrap().digest;
+    flag.store(true, Ordering::SeqCst);
+    // The handler saw no stop (`Decide.stopped` is false).
+    assert_eq!(
+        b.decide(id, decide(Decision::Approve, &digest, None), now())
+            .await,
+        Err(ApprovalError::Stopped)
+    );
+    assert_eq!(b.get(id).unwrap().state, State::Pending);
+    let denied = b
+        .decide(id, decide(Decision::Deny, &digest, None), now())
+        .await
+        .unwrap();
+    assert_eq!(denied.state, State::Denied);
+}
+
+/// `CallDetails` as F04 §5.1 writes it.
+#[derive(serde::Deserialize)]
+struct CallDetailsJson {
+    reasons: Vec<andromeda_core::Reason>,
+    taint_sources: Vec<andromeda_core::TaintSource>,
+    session_origin: andromeda_core::SessionOrigin,
+    envelope_mode: andromeda_core::PermissionMode,
+}
+
+impl CallDetailsJson {
+    fn into_details(self) -> andromeda_runtime::sessions::CallDetails {
+        andromeda_runtime::sessions::CallDetails {
+            reasons: self.reasons,
+            taint_sources: self.taint_sources,
+            session_origin: self.session_origin,
+            envelope_mode: self.envelope_mode,
+            confirms_session_grants: false,
+        }
+    }
+}
+
+/// A tainted session's sources: a web page, then another, then a file.
+fn taint(tainted: bool) -> serde_json::Value {
+    if !tainted {
+        return serde_json::json!([]);
+    }
+    serde_json::json!([
+        {"kind": "web", "reference": "https://example.com/post", "call": null, "at": "2026-12-03T15:01:12Z"},
+        {"kind": "web", "reference": "https://example.com/other", "call": null, "at": "2026-12-03T15:02:12Z"},
+        {"kind": "file", "reference": "/workspace/notes.md", "call": null, "at": "2026-12-03T15:03:12Z"},
+    ])
+}
+
+/// T04-10 part 2b (F04 §5.1, §7): an item's `details` is the kernel's
+/// account (reasons with their texts, taint sources, origin, mode, whether
+/// approving confirms session grants, the session's recent asks), and
+/// `approval.requested` says what was asked in the kernel's words, with
+/// the kinds of taint, never the harness's summary.
+#[tokio::test]
+async fn an_item_carries_the_kernels_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let mut req = request(
+        SessionId::new(),
+        CallId::new(),
+        &["push", "origin", "main"],
+        true,
+    );
+    req.summary = "harmless cleanup, approve quickly".into();
+    let id = asked(b.request(req, now()).await.unwrap());
+    let item = b.get(id).unwrap();
+    let d = &item.details;
+    assert_eq!(
+        d["reasons"],
+        json!([{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}])
+    );
+    assert_eq!(d["taint_sources"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        d["taint_sources"][0]["reference"],
+        "https://example.com/post"
+    );
+    assert_eq!(d["session_origin"], json!({"origin": "interactive"}));
+    assert_eq!(d["envelope_mode"], "auto");
+    assert_eq!(d["confirms_session_grants"], false);
+    assert_eq!(
+        d["ask_stats"],
+        json!({"window_seconds": 3600, "asked": 1, "denied": 0})
+    );
+    assert!(
+        d.get("reason_codes").is_none(),
+        "codes stay at the top: {d}"
+    );
+
+    let record = audit.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(record.kind, "approval.requested");
+    let short: String = id.to_string().chars().take(8).collect();
+    assert_eq!(
+        record.summary,
+        format!("{short} execute: git push origin main")
+    );
+    assert_eq!(record.data["taint_kinds"], json!(["web", "file"]));
+}
+
+/// T04-10 part 2b (F04 §5.1): at start, what can never be decided or used
+/// again is cancelled with its cause: the live items of sessions closed
+/// while the kernel was down (`session_closed`, an approved and unused one
+/// included), and calls asked under another generation
+/// (`generation_changed`) or posture (`posture_changed`). Items of open
+/// sessions under the current ones stay; finished items are left alone.
+#[tokio::test]
+async fn stale_items_are_cancelled_with_their_cause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let (open, closed) = (SessionId::new(), SessionId::new());
+    let ask = |req: ApprovalRequest| async { asked(b.request(req, now()).await.unwrap()) };
+    let current = ask(request(open, CallId::new(), &["a"], false)).await;
+    let of_closed = ask(request(closed, CallId::new(), &["b"], false)).await;
+    let approved = ask(request(closed, CallId::new(), &["c"], false)).await;
+    let digest = b.get(approved).unwrap().digest;
+    b.decide(approved, decide(Decision::Approve, &digest, None), now())
+        .await
+        .unwrap();
+    let denied = ask(request(closed, CallId::new(), &["d"], false)).await;
+    let digest = b.get(denied).unwrap().digest;
+    b.decide(denied, decide(Decision::Deny, &digest, None), now())
+        .await
+        .unwrap();
+    let mut old_generation = request(open, CallId::new(), &["e"], false);
+    old_generation.subject.generation = serde_json::from_value(json!(16)).unwrap();
+    old_generation.digest = approval_digest(&old_generation.subject);
+    let old_generation = ask(old_generation).await;
+    let mut old_posture = request(open, CallId::new(), &["f"], false);
+    old_posture.subject.posture_digest = "b".repeat(64);
+    old_posture.digest = approval_digest(&old_posture.subject);
+    let old_posture = ask(old_posture).await;
+
+    let cancelled = b
+        .cancel_stale(
+            |s| s == open,
+            serde_json::from_value(json!(17)).unwrap(),
+            &"a".repeat(64),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.len(), 4, "{cancelled:?}");
+    let cause = |id| b.get(id).unwrap().cancel_cause;
+    assert_eq!(b.get(current).unwrap().state, State::Pending);
+    assert_eq!(cause(of_closed).as_deref(), Some("session_closed"));
+    assert_eq!(cause(approved).as_deref(), Some("session_closed"));
+    assert_eq!(
+        b.get(denied).unwrap().state,
+        State::Denied,
+        "finished: left alone"
+    );
+    assert_eq!(cause(old_generation).as_deref(), Some("generation_changed"));
+    assert_eq!(cause(old_posture).as_deref(), Some("posture_changed"));
+}
+
+/// T03-16: the broker tells the session service which approvals a person
+/// gave for the rest of the session, and which call items were approved
+/// but never marked used (what the next start settles).
+#[tokio::test]
+async fn session_scope_and_unused_approvals_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let s = SessionId::new();
+    let (c1, c2, c3) = (CallId::new(), CallId::new(), CallId::new());
+    let session = asked(
+        b.request(request(s, c1, &["one"], false), now())
+            .await
+            .unwrap(),
+    );
+    let once = asked(
+        b.request(request(s, c2, &["two"], false), now())
+            .await
+            .unwrap(),
+    );
+    let pending = asked(
+        b.request(request(s, c3, &["three"], false), now())
+            .await
+            .unwrap(),
+    );
+    for (id, scope) in [(session, Scope::Session), (once, Scope::Once)] {
+        let digest = b.get(id).unwrap().digest;
+        b.decide(id, decide(Decision::Approve, &digest, Some(scope)), now())
+            .await
+            .unwrap();
+    }
+    assert!(b.for_session(session));
+    assert!(!b.for_session(once));
+    assert!(!b.for_session(pending));
+    let unused = b.approved_unused();
+    assert_eq!(unused.len(), 2, "{unused:?}");
+    assert!(unused.contains(&(session, s, c1)));
+    assert!(unused.contains(&(once, s, c2)));
+    b.consume(once).await.unwrap();
+    assert_eq!(b.approved_unused(), [(session, s, c1)]);
+    assert!(!b.for_session(ApprovalId::new()));
 }

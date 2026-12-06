@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use andromeda_core::{
-    Action, CallId, CapabilityId, Decision, Envelope, Evidence, OutcomeStatus, PermissionMode,
-    Principal, SessionId, SessionOrigin, TaintSource, Usage,
+    Action, ApprovalId, CallId, CapabilityId, Decision, Envelope, Evidence, OutcomeStatus,
+    PermissionMode, Principal, Resource, SessionId, SessionOrigin, TaintSource, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,16 @@ pub struct CallRec {
     pub decision: Decision,
     /// Set for an allowed call with an `Execute` action.
     pub execute: Option<AuthorizedExec>,
+    /// The approval that allowed this call (T01 keeps it out of the
+    /// decision): marked used after this record, or at the next start
+    /// (T03-16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_approval: Option<ApprovalId>,
+    /// What that approval gave for the rest of the session (`scope =
+    /// session`, F04 §3.3): its `offered_grants`, signed and added to the
+    /// envelope after this record (§4.9.2 step ⑨).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_grants: Vec<Resource>,
 }
 
 /// The executor started an allowed call's `Execute` (`consume_execute`):

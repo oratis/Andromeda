@@ -72,6 +72,8 @@ fn call(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
             "risk":"l1_sandboxed","reasons":[],"approval":null,"constraints":null,"audit_seq":audit_seq}))
         .unwrap(),
         execute: None,
+        used_approval: None,
+        session_grants: vec![],
     }))
 }
 
