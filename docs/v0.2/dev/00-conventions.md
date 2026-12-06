@@ -223,7 +223,7 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 |---|---|---|---|---|
 | GET | `/v2/health` | 全部 | 存活、版本、是否处于紧急停止 | T04 |
 | GET | `/v2/whoami` | 全部 | 返回被识别成的主体 | T04 |
-| GET | `/v2/posture` | 全部 | 姿态报告 | T07 |
+| GET | `/v2/posture` | operator、host、harness、tool、kernel | 姿态报告 | T07 |
 | POST | `/v2/sessions` | harness | 创建会话并签发信封；按 `client_ref` 幂等 | T04 / T03 |
 | GET | `/v2/sessions` | operator、host | 列出会话 | T03 |
 | POST | `/v2/sessions/claim` | harness | 按工具入参摘要或 argv 认领一次调用（钩子与垫片拿不到调用 ID 时用） | T11 / T03 |
@@ -270,7 +270,8 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 补充约定：
 
 - 长轮询参数 `wait_seconds` 上限 25（守护进程单连接读超时为 30 秒）。
-- `GET /v2/posture` 的 `report` 字段（原始探测细节）只返回给 operator 与 host。
+- `GET /v2/posture` 的 `report` 字段（原始探测细节）只返回给 operator 与 host。viewer 暂不能读 `/v2/posture`（403）：
+  viewer 监听口不认证，按协调方对 viewer 的决定，没有脱敏器（#300）就不给它端点；精简视图里也有挂载点与边界信号的观测值（#313 评审）。
 - 状态卷的导出与导入只能离线进行（`andromeda state export|import`，需要 root），没有对应端点（T10、F07）。
 
 模型网关在 `127.0.0.1:7780` 上的路径（`/anthropic/…`、`/openai/…`、`/gemini/…`、`/compat/<provider>/…`，

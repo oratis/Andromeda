@@ -15,6 +15,16 @@ use crate::{ApiError, Config, ControlApi, Method, serve, tools};
 struct Daemon(&'static str);
 
 impl ControlApi for Daemon {
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        _: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        self.request(method, path, body)
+    }
+
     fn request(&self, _: Method, path: &str, _: Option<&Value>) -> Result<Value, ApiError> {
         match path {
             "/v2/whoami" => Ok(json!({"principal": self.0, "uid": 950, "listener": "control"})),
@@ -200,9 +210,9 @@ fn table() -> Vec<(String, String, bool)> {
         .collect()
 }
 
-/// T09 §4.5.1 against the tools offered: every M1 tool, in the table's
-/// order, with its read-only hint; no M2 tool before T09-6 and T09-7 land.
-/// A row added or changed there fails here until the code follows.
+/// T09 §4.5.1 against the tools offered: every M1 and M2 tool (T09-6), in
+/// the table's order, with its read-only hint. A row added or changed there
+/// fails here until the code follows.
 #[test]
 fn the_tools_are_those_of_the_t09_table() {
     let rows = table();
@@ -211,12 +221,11 @@ fn the_tools_are_those_of_the_t09_table() {
         .iter()
         .map(|tool| (tool.name.to_owned(), tool.read_only))
         .collect();
-    let m1: Vec<(String, bool)> = rows
+    let listed: Vec<(String, bool)> = rows
         .iter()
-        .filter(|(_, milestone, _)| milestone == "M1")
         .map(|(name, _, read_only)| (name.clone(), *read_only))
         .collect();
-    assert_eq!(offered, m1);
+    assert_eq!(offered, listed);
     for (name, milestone, _) in &rows {
         assert!(
             milestone == "M1" || milestone == "M2",
@@ -298,7 +307,11 @@ fn named(text: &str) -> Vec<String> {
 /// name a tool.
 fn references(offered: &[&str]) -> String {
     let mut text = String::new();
-    for tool in tools() {
+    // A server shows the descriptions of the tools it offers only.
+    for tool in tools()
+        .into_iter()
+        .filter(|tool| offered.contains(&tool.name))
+    {
         let _ = write!(
             text,
             "=== description {}\n{}\n\n",
@@ -328,8 +341,13 @@ fn references(offered: &[&str]) -> String {
 /// (every tool of T09 §4.5.1).
 #[test]
 fn references_follow_the_offered_tools() {
-    let m1: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
     let rows = table();
+    // A server offering M1's tools only still renders its texts right.
+    let m1: Vec<&str> = rows
+        .iter()
+        .filter(|(_, milestone, _)| milestone == "M1")
+        .map(|(name, _, _)| name.as_str())
+        .collect();
     let m2: Vec<&str> = rows.iter().map(|(name, _, _)| name.as_str()).collect();
     for (offered, golden) in [(&m1, "references.m1.txt"), (&m2, "references.m2.txt")] {
         let text = references(offered);
@@ -342,10 +360,11 @@ fn references_follow_the_offered_tools() {
     assert!(references(&m2).contains("andromeda_change_propose"));
 }
 
-/// The rule holds for everything the model reads at M1: the `tools/list`
-/// answer and every result text the goldens lock.
+/// The rule holds for everything the model reads: the `tools/list` answer
+/// and every result text the goldens lock (M2: the change tools are
+/// offered, T09-6).
 #[test]
-fn m1_texts_name_only_offered_tools() {
+fn texts_name_only_offered_tools() {
     let offered: Vec<&str> = tools().iter().map(|tool| tool.name).collect();
     let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/golden/");
     for file in ["tools-list.json", "query-results.txt", "exec-results.txt"] {
@@ -354,7 +373,7 @@ fn m1_texts_name_only_offered_tools() {
             assert!(offered.contains(&name.as_str()), "{file} names {name}");
         }
     }
-    assert!(!listed("2025-06-18").contains("andromeda_change_"));
+    assert!(listed("2025-06-18").contains("andromeda_change_propose"));
 }
 
 #[test]
@@ -396,25 +415,36 @@ fn descriptions_are_those_of_t09() {
             .unwrap_or_else(|| panic!("T09 has no description for {}", tool.name));
         let line = doc[at + 1..].lines().nth(1).unwrap();
         let (described, end) = quoted(line, "- 描述：`").unwrap();
-        assert_eq!(
-            crate::refer(tool.description, &offered),
-            described,
-            "{}: T09 and the code differ",
-            tool.name
-        );
         let rest = &line[end..];
+        // Where T09 adds a sentence when an M2 tool is offered, the text
+        // shown has it exactly when that tool is offered; without the tool
+        // it is T09's text as given.
+        let mut expected = described.clone();
         if let Some((with, _)) = quoted(rest, "提供 `") {
             let (anchor, _) = quoted(rest, "时，在 `").unwrap();
             let (sentence, _) = quoted(rest, "之后加一句 `").unwrap();
-            let mut more = offered.clone();
-            more.push(&with);
+            let with_sentence = described.replacen(&anchor, &format!("{anchor} {sentence}"), 1);
+            let without: Vec<&str> = offered
+                .iter()
+                .copied()
+                .filter(|name| *name != with)
+                .collect();
             assert_eq!(
-                crate::refer(tool.description, &more),
-                described.replacen(&anchor, &format!("{anchor} {sentence}"), 1),
-                "{} with {with} offered",
+                crate::refer(tool.description, &without),
+                described,
+                "{} without {with} offered",
                 tool.name
             );
+            if offered.contains(&with.as_str()) {
+                expected = with_sentence;
+            }
         }
+        assert_eq!(
+            crate::refer(tool.description, &offered),
+            expected,
+            "{}: T09 and the code differ",
+            tool.name
+        );
         checked += 1;
     }
     assert_eq!(checked, offered.len());

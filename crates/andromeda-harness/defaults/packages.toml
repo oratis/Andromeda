@@ -1,0 +1,12 @@
+# Packages this harness installs on top of the image (T08 §4.3). Each change
+# runs only the difference; apt packages need the root package channel
+# (T06 §4.4.3) and every change here needs confirmation.
+schema = 1
+
+# [[apt]]
+# name = "ripgrep"
+#
+# [[npm]]
+# name = "typescript"
+# version = "5.6.3"
+# global = true

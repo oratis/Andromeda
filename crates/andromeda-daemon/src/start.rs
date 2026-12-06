@@ -14,23 +14,29 @@
 //!
 //! Step 13 ([`start_services`]) runs the supervisor over the built-in
 //! `lisa` (T11 §4.2.2) and the current generation's
-//! `harness/services/*.toml`, leaves out what safe mode holds (T04-12),
-//! and builds each request with [`KernelRequests`]: LISA's environment is
-//! new for every start (T11 §4.2.3, with a token rotated by step 11).
+//! `harness/services/*.toml`, registers what safe mode holds as `failed`
+//! (T04-12) and, during an emergency stop, everything as `stopped`, and
+//! builds each request with [`KernelRequests`]: LISA's environment is new
+//! for every start (T11 §4.2.3, with a token rotated by step 11), after
+//! T11 §4.2.4's preflight P1 ([`InstalledLisa`]). [`KernelStopHooks`] is
+//! what an emergency stop and its resume do to the services (T04-8).
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{NetworkNeed, Paths};
-use andromeda_executor::proto::{HelperCapabilities, Requirements, SpawnId, SpawnRequest};
+use andromeda_executor::proto::{Account, HelperCapabilities, Requirements, SpawnId, SpawnRequest};
 use andromeda_harness::{ServiceAccount, ServiceManifest, ServiceSource};
 use andromeda_lisa::launch;
 
 use crate::gateway::LisaEnvSource;
-use crate::safe_mode::AtStart;
+use crate::safe_mode::{AtStart, SafeMode};
+use crate::stop::{HookFuture, StopHooks};
 use crate::supervisor::{
-    BasicRequests, BoxFut, Launch, RequestError, ServiceAudit, ServiceRequests, Supervisor,
-    SupervisorConfig,
+    BasicRequests, BoxFut, Launch, OnCritical, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
+    ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
 };
 
 /// Step 13 spawns through step 7's link: whichever helper client is
@@ -39,21 +45,35 @@ use crate::supervisor::{
 /// backoff, not a crash), so the services come up when the helper
 /// connects or comes back.
 ///
-/// Each spawn requires what that helper reports it has ([`requirements`]
-/// over the link's capabilities, which the link publishes before the
-/// client they belong to), so a helper that connects after step 13, or
-/// comes back with less, is held to its own report.
+/// Fail closed (T06 §4.14; #320 review): a spawn requires everything the
+/// request was built with (step 13's floor), everything this connection's
+/// handshake reported and everything the helper reports now
+/// ([`require_reported`]). A push, or a selftest a process broke, can
+/// only add to that. When the helper no longer reports one of them, the
+/// spawn waits, with the mechanisms named ([`missing`]), instead of
+/// running without it.
 impl Launch for crate::posture::HelperLink {
     fn spawn(
         &self,
-        request: SpawnRequest,
+        mut request: SpawnRequest,
     ) -> BoxFut<'_, Result<crate::supervisor::ServiceProcess, String>> {
         let client = self.current();
-        let request = require_reported(request, self.capabilities().as_deref());
+        // The connection's own handshake is its floor; the latest report
+        // (pushes included) only adds, and says what is missing now.
+        let handshake = self.handshake();
+        let now = self.reported();
+        request.require = require_reported(request.require, handshake.as_deref(), now.as_deref());
+        let lacking = now.as_deref().map(|caps| missing(request.require, caps));
         Box::pin(async move {
             let Some(client) = client else {
                 return Err("no privileged helper is connected".into());
             };
+            if let Some(lacking) = lacking.filter(|l| !l.is_empty()) {
+                return Err(format!(
+                    "the helper no longer reports {} (required): waiting for it",
+                    lacking.join(", ")
+                ));
+            }
             Launch::spawn(&*client, request).await
         })
     }
@@ -132,27 +152,135 @@ pub fn requirements(caps: &HelperCapabilities) -> Requirements {
     }
 }
 
-/// A request held to what the connected helper reports (`caps`): it
-/// requires every mechanism there and no other. Without a report it is
-/// left as built.
+/// What a spawn through the link requires: `built` (what the request was
+/// built with: step 13's floor) and every mechanism the connection's
+/// `handshake` or its `current` report has. Never less than any of them.
 #[must_use]
 pub fn require_reported(
-    mut request: SpawnRequest,
-    caps: Option<&HelperCapabilities>,
-) -> SpawnRequest {
-    if let Some(caps) = caps {
-        request.require = requirements(caps);
+    built: Requirements,
+    handshake: Option<&HelperCapabilities>,
+    current: Option<&HelperCapabilities>,
+) -> Requirements {
+    [handshake, current]
+        .into_iter()
+        .flatten()
+        .map(requirements)
+        .fold(built, |a, b| Requirements {
+            landlock: a.landlock || b.landlock,
+            seccomp: a.seccomp || b.seccomp,
+            cgroup: a.cgroup || b.cgroup,
+        })
+}
+
+/// The mechanisms `require` needs that the helper's report `caps` lacks.
+#[must_use]
+pub fn missing(require: Requirements, caps: &HelperCapabilities) -> Vec<&'static str> {
+    let have = requirements(caps);
+    [
+        (require.landlock && !have.landlock, "landlock"),
+        (require.seccomp && !have.seccomp, "seccomp"),
+        (require.cgroup && !have.cgroup, "cgroup"),
+    ]
+    .into_iter()
+    .filter_map(|(lacks, name)| lacks.then_some(name))
+    .collect()
+}
+
+/// What each service's last spawn hid (T06 §4.14): the personal mounts in
+/// its `hidden_paths`. [`restart_on_new_mounts`] restarts a running
+/// service whose last spawn did not hide every personal mount there is
+/// now.
+#[derive(Debug, Default)]
+pub struct HiddenAtSpawn(StdMutex<BTreeMap<String, BTreeSet<PathBuf>>>);
+
+impl HiddenAtSpawn {
+    fn record(&self, service: &str, hidden: &[PathBuf]) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(service.to_owned(), hidden.iter().cloned().collect());
     }
-    request
+
+    /// What `service`'s last spawn hid; nothing before its first.
+    #[must_use]
+    pub fn of(&self, service: &str) -> BTreeSet<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(service)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The posture in force, as the kernel context has it.
+pub type CurrentPosture = Arc<dyn Fn() -> Arc<andromeda_core::Posture> + Send + Sync>;
+
+/// T11 §4.2.4's checks before each start of `lisa` that `andromedad` can
+/// make (P1 now; P2–P4 are T08's drift checks and come with them).
+pub trait LisaPreflight: Send + Sync + 'static {
+    /// # Errors
+    /// Why this start must not happen ([`RequestError::Fatal`]).
+    fn check(&self, paths: &Paths) -> BoxFut<'_, Result<(), String>>;
+}
+
+/// P1: the installed `package.json` is the locked LISA version and
+/// `node --version` the locked Node (T11 §4.2.4, `launch::check_installed`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstalledLisa;
+
+/// How long `node --version` may take.
+pub const NODE_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl LisaPreflight for InstalledLisa {
+    fn check(&self, paths: &Paths) -> BoxFut<'_, Result<(), String>> {
+        let package = launch::lisa_package(paths).join("package.json");
+        let node = launch::node_binary(paths);
+        Box::pin(async move {
+            let package_json = std::fs::read(&package)
+                .map_err(|e| format!("preflight P1: cannot read {}: {e}", package.display()))?;
+            let run = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(&node)
+                    .arg("--version")
+                    .env_clear()
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| format!("preflight P1: cannot run {}: {e}", node.display()))
+            });
+            let output = tokio::time::timeout(NODE_VERSION_TIMEOUT, run)
+                .await
+                .map_err(|_| "preflight P1: `node --version` did not answer".to_owned())?
+                .map_err(|e| format!("preflight P1: {e}"))??;
+            let version = String::from_utf8_lossy(&output.stdout);
+            launch::check_installed(&launch::Lock::shipped(), &package_json, &version)
+                .map_err(|e| e.to_string())
+        })
+    }
 }
 
 /// Step 13's request builder: T06 §4.3.4's request for every service
 /// (no network for a generation's service), and for `lisa` the gateway
-/// only and T11 §4.2.3's environment, built anew for each start.
+/// only and T11 §4.2.3's environment, built anew for each start after
+/// T11 §4.2.4's preflight. While an emergency stop is in force nothing is
+/// built (a start then waits, not counted, until the resume).
 pub struct KernelRequests {
     pub basic: BasicRequests,
     pub paths: Paths,
     pub lisa: Arc<dyn LisaEnvSource>,
+    pub preflight: Arc<dyn LisaPreflight>,
+    /// The emergency stop's flag.
+    pub stopped: Arc<AtomicBool>,
+    /// The posture each request is built under.
+    pub posture: CurrentPosture,
+    /// What each spawn hid, for [`restart_on_new_mounts`].
+    pub hidden: Arc<HiddenAtSpawn>,
+}
+
+/// The built-in `lisa`: only it may run as the harness account.
+fn is_lisa(service: &ServiceManifest) -> bool {
+    service.source == ServiceSource::Builtin
+        && service.account == ServiceAccount::Harness
+        && service.name.as_str() == launch::SERVICE
 }
 
 impl ServiceRequests for KernelRequests {
@@ -162,15 +290,32 @@ impl ServiceRequests for KernelRequests {
         spawn_id: SpawnId,
     ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
         let mut request = self.basic.plain(service, spawn_id);
-        // Only the built-in service may run as the harness account.
-        let is_lisa = service.source == ServiceSource::Builtin
-            && service.account == ServiceAccount::Harness
-            && service.name.as_str() == launch::SERVICE;
+        let lisa = is_lisa(service);
+        let name = service.name.as_str().to_owned();
+        let tool = service.account == ServiceAccount::Tool;
         Box::pin(async move {
-            if !is_lisa {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(RequestError::Unavailable(STOPPED_DETAIL.into()));
+            }
+            // T06 §4.11, §4.14: a tool service never sees personal data.
+            // Every tool profile hides personal mounts (the executor
+            // refuses one that does not), and a service has no grant that
+            // could unhide one, so it hides them all. `lisa`'s profile
+            // (`service-lisa`) does not hide them: nothing to hide there.
+            if tool {
+                request
+                    .hidden_paths
+                    .clone_from(&(self.posture)().personal_mounts);
+            }
+            self.hidden.record(&name, &request.hidden_paths);
+            if !lisa {
                 request.network = NetworkNeed::None;
                 return Ok(request);
             }
+            self.preflight
+                .check(&self.paths)
+                .await
+                .map_err(RequestError::Fatal)?;
             let env = self
                 .lisa
                 .for_next_start()
@@ -183,33 +328,62 @@ impl ServiceRequests for KernelRequests {
             Ok(request)
         })
     }
+
+    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held.
+    fn ended(&self, service: &ServiceManifest) -> BoxFut<'_, ()> {
+        let lisa = is_lisa(service);
+        Box::pin(async move {
+            if lisa && let Err(error) = self.lisa.revoke().await {
+                tracing::warn!(%error, "LISA's gateway token could not be revoked");
+            }
+        })
+    }
 }
 
-/// T06 §4.14 (step 13): a posture that brings personal mounts the one before did not
-/// have restarts the running services, so none keeps a view of the file
-/// system from before (step 7's `PostureState::changes`). Services that are
-/// failed or stopped stay so.
+/// How long the mount watcher lets a burst of posture changes settle
+/// before it restarts anything.
+pub const MOUNT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// T06 §4.14 (step 13): when the posture has personal mounts that a
+/// running tool service's last spawn did not hide ([`HiddenAtSpawn`]), that
+/// service is restarted, its new spawn hiding them, audited
+/// `service.restarted{reason: "posture_changed"}`. What counts is the
+/// mounts there are, not the change's `new_personal_mounts`, so a
+/// re-evaluation that lists every mount as new (after an audit failure)
+/// restarts nothing, and a mount that comes and goes restarts a service at
+/// most once. Changes are let `settle` before acting. `lisa` (whose
+/// profile does not hide personal mounts) and services that are failed
+/// or stopped are left as they are.
 #[must_use = "the watcher runs until the posture's sender is dropped; abort it to stop it sooner"]
 pub fn restart_on_new_mounts(
     mut changes: tokio::sync::watch::Receiver<Option<crate::posture::PostureChange>>,
     supervisor: Arc<Supervisor>,
+    hidden: Arc<HiddenAtSpawn>,
+    settle: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
-    use crate::supervisor::ServiceState;
-    // The posture in force at the start is not a change for the services
-    // that start under it.
+    // The posture in force at the start is what the first spawns hide.
     changes.borrow_and_update();
     tokio::spawn(async move {
         while changes.changed().await.is_ok() {
-            let mounts = changes
+            loop {
+                tokio::select! {
+                    more = changes.changed() => if more.is_err() { return },
+                    () = tokio::time::sleep(settle) => break,
+                }
+            }
+            let mounts: BTreeSet<PathBuf> = changes
                 .borrow_and_update()
                 .as_ref()
-                .map_or(0, |c| c.new_personal_mounts.len());
-            if mounts == 0 {
-                continue;
-            }
+                .map(|c| c.posture.personal_mounts.iter().cloned().collect())
+                .unwrap_or_default();
             for service in supervisor.status() {
-                if matches!(service.state, ServiceState::Ready | ServiceState::Starting) {
-                    tracing::info!(service = %service.name, mounts, "new personal mounts: restarting");
+                let running = matches!(service.state, ServiceState::Ready | ServiceState::Starting);
+                if service.account != "tool" || !running {
+                    continue;
+                }
+                let unhidden = mounts.difference(&hidden.of(&service.name)).count();
+                if unhidden > 0 {
+                    tracing::info!(service = %service.name, unhidden, "personal mounts it does not hide: restarting");
                     let _ = supervisor
                         .restart_because(&service.name, "posture_changed")
                         .await;
@@ -228,21 +402,29 @@ pub struct ServicesStart<'a> {
     pub launch: Option<Arc<dyn Launch>>,
     pub requirements: Requirements,
     pub lisa: Arc<dyn LisaEnvSource>,
+    pub preflight: Arc<dyn LisaPreflight>,
+    /// The posture each request is built under.
+    pub posture: CurrentPosture,
+    /// What each spawn hid.
+    pub hidden: Arc<HiddenAtSpawn>,
     pub audit: Arc<dyn ServiceAudit>,
+    /// Safe mode's step 1, run by a failing critical service's own task
+    /// before its failure is audited (T04-12, F07 §4.3).
+    pub on_critical: Option<Arc<dyn OnCritical>>,
     /// What safe mode holds at this start (T04-12).
     pub held: &'a AtStart,
-    /// `kernel/stopped`: steps 13 and 14 are skipped (T04 §4.3).
-    pub stopped: bool,
+    /// The emergency stop's flag: while it is set, every service is
+    /// registered `stopped` and started by the resume (T04 §4.3, §4.9).
+    pub stopped: Arc<AtomicBool>,
     pub logs_dir: &'a Path,
 }
 
 /// Why step 13 started no supervisor, or the supervisor it started.
 pub enum Services {
-    Started(Arc<Supervisor>),
+    /// The supervisor, and the services it registered without starting.
+    Started(Arc<Supervisor>, BTreeMap<String, Parked>),
     /// No helper (step 7): nothing can be spawned.
     NoHelper,
-    /// The emergency stop is in force.
-    Stopped,
     /// Not even `lisa` makes a valid set (a defect of this build).
     Failed(String),
 }
@@ -250,23 +432,22 @@ pub enum Services {
 impl std::fmt::Debug for Services {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Started(_) => f.write_str("Started"),
+            Self::Started(_, parked) => write!(f, "Started({parked:?})"),
             Self::NoHelper => f.write_str("NoHelper"),
-            Self::Stopped => f.write_str("Stopped"),
             Self::Failed(e) => write!(f, "Failed({e})"),
         }
     }
 }
 
 /// Startup step 13: the supervisor over `lisa` and the generation's
-/// services, less those safe mode holds. If the generation's services do
-/// not form a valid set (a cycle, a missing dependency), they are left
-/// out and `lisa` starts alone.
+/// services. Every service is registered, so `/v2/services` lists it and
+/// a restart reaches it: a critical service safe mode holds is listed
+/// `failed` and only an operator's restart starts it (F07 §3.3); during an
+/// emergency stop every service is listed `stopped` until the resume. If
+/// the generation's services do not form a valid set (a cycle, a missing
+/// dependency), they are left out and `lisa` starts alone.
 #[must_use]
 pub fn start_services(s: &ServicesStart<'_>) -> Services {
-    if s.stopped {
-        return Services::Stopped;
-    }
     let Some(launch) = &s.launch else {
         return Services::NoHelper;
     };
@@ -284,14 +465,19 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         }
     };
     let generation = generation_services(s.paths);
-    let keep = |list: Vec<ServiceManifest>| -> Vec<ServiceManifest> {
-        list.into_iter()
-            .filter(|m| {
-                let kept_out = m.critical && held(m.name.as_str());
-                if kept_out {
-                    tracing::warn!(service = %m.name.as_str(), "held by safe mode: not started");
+    let stopped = s.stopped.load(Ordering::SeqCst);
+    let parked = |list: &[ServiceManifest]| -> BTreeMap<String, Parked> {
+        list.iter()
+            .filter_map(|m| {
+                let name = m.name.as_str();
+                if m.critical && held(name) {
+                    tracing::warn!(service = name, "held by safe mode: registered, not started");
+                    Some((name.to_owned(), Parked::Held))
+                } else if stopped {
+                    Some((name.to_owned(), Parked::Stopped))
+                } else {
+                    None
                 }
-                !kept_out
             })
             .collect()
     };
@@ -303,9 +489,14 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         },
         paths: s.paths.clone(),
         lisa: Arc::clone(&s.lisa),
+        preflight: Arc::clone(&s.preflight),
+        stopped: Arc::clone(&s.stopped),
+        posture: Arc::clone(&s.posture),
+        hidden: Arc::clone(&s.hidden),
     });
-    let start = |services| {
-        Supervisor::start(
+    let start = |services: Vec<ServiceManifest>| {
+        let parked = parked(&services);
+        Supervisor::start_parked(
             services,
             s.deployment_profile,
             launch,
@@ -313,20 +504,172 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
             &s.audit,
             &s.cfg,
             s.logs_dir,
+            &parked,
+            s.on_critical.clone(),
         )
+        .map(|sup| Services::Started(Arc::new(sup), parked))
     };
     let all: Vec<ServiceManifest> = lisa.iter().cloned().chain(generation).collect();
-    match start(keep(all)) {
-        Ok(sup) => Services::Started(Arc::new(sup)),
+    match start(all) {
+        Ok(started) => started,
         Err(e) => {
             tracing::error!(error = %e, "the generation's services are left out");
-            match start(keep(lisa)) {
-                Ok(sup) => Services::Started(Arc::new(sup)),
-                Err(e) => {
-                    tracing::error!(error = %e, "no service could be started");
-                    Services::Failed(e.to_string())
-                }
-            }
+            start(lisa).unwrap_or_else(|e| {
+                tracing::error!(error = %e, "no service could be started");
+                Services::Failed(e.to_string())
+            })
         }
+    }
+}
+
+/// The emergency stop's hooks in production (T04-8, T04 §4.9): what a stop
+/// and a resume do to step 13's services. The helper's `kill_all` and
+/// `unblock` come with step 7's link, and the gateway's switch with steps
+/// 10–11's gateway; until then those hooks do nothing.
+pub struct KernelStopHooks {
+    supervisor: Arc<Supervisor>,
+    safe_mode: SafeMode,
+    /// Step 7's link: `kill_all` and `unblock` (T06 §4.12.8).
+    helper: Option<crate::posture::HelperLink>,
+    /// What the stop stopped, and what step 13 registered stopped during
+    /// one: what the resume starts again.
+    stopped: StdMutex<BTreeSet<String>>,
+}
+
+impl KernelStopHooks {
+    /// The hooks over `supervisor`; `parked` is what step 13 registered
+    /// without starting (only the `stopped` ones are the resume's).
+    #[must_use]
+    pub fn new(
+        supervisor: Arc<Supervisor>,
+        safe_mode: SafeMode,
+        parked: &BTreeMap<String, Parked>,
+    ) -> Self {
+        let stopped = parked
+            .iter()
+            .filter(|(_, p)| **p == Parked::Stopped)
+            .map(|(name, _)| name.clone())
+            .collect();
+        Self {
+            supervisor,
+            safe_mode,
+            helper: None,
+            stopped: StdMutex::new(stopped),
+        }
+    }
+
+    /// The helper's `kill_all` and `unblock` go through `link`.
+    #[must_use]
+    pub fn with_helper(mut self, link: crate::posture::HelperLink) -> Self {
+        self.helper = Some(link);
+        self
+    }
+
+    /// `kill_all` of `accounts` through the helper connected now. With no
+    /// link, nothing was ever spawned through one here: 0.
+    async fn kill(&self, accounts: &[Account], block_new: bool) -> Result<u64, String> {
+        let Some(link) = &self.helper else {
+            return Ok(0);
+        };
+        let client = link
+            .current()
+            .ok_or("no privileged helper is connected: nothing could be killed")?;
+        let ok = client
+            .kill_all(accounts, block_new)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(u64::from(ok.killed_spawns) + u64::from(ok.swept_pids.unwrap_or(0)))
+    }
+
+    fn stopped(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl StopHooks for KernelStopHooks {
+    fn gateway(&self, _stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// `kill_all{account: tool, block_new: true}` (T06 §4.12.8): agent
+    /// executions run as the tool account (00 §2.2), and so do the
+    /// generation's tool services, which the next hook stops anyway.
+    fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(self.kill(&[Account::Tool], true))
+    }
+
+    /// Every service that runs or would run is stopped (TERM, then KILL
+    /// after its grace) and remembered for the resume.
+    fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let running = self
+                .supervisor
+                .status()
+                .into_iter()
+                .filter(|s| !matches!(s.state, ServiceState::Stopped | ServiceState::Failed));
+            let names: Vec<String> = running.map(|s| s.name).collect();
+            self.stopped().extend(names);
+            self.supervisor.stop_all().await;
+            Ok(())
+        })
+    }
+
+    /// Once `lisa` stopped: `kill_all{account: harness}`, for LISA's hooks
+    /// and MCP children (T06 §4.12.8). New harness spawns wait for the
+    /// resume anyway (step 13's requests and the scheduler check the flag).
+    fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(self.kill(&[Account::Harness], false))
+    }
+
+    /// Step 13 again for what the stop stopped, never a critical service
+    /// safe mode holds now (F07 §6), whatever it held at the start.
+    fn resume(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            // Lift the spawn block first (T06 §4.12.8).
+            let unblocked = match self
+                .helper
+                .as_ref()
+                .map(crate::posture::HelperLink::current)
+            {
+                None => Ok(()),
+                Some(None) => {
+                    Err("no privileged helper is connected: agents stay blocked".to_owned())
+                }
+                Some(Some(client)) => client
+                    .unblock(&[Account::Tool])
+                    .await
+                    .map_err(|e| e.to_string()),
+            };
+            let names = std::mem::take(&mut *self.stopped());
+            let critical: BTreeSet<String> = self
+                .supervisor
+                .status()
+                .into_iter()
+                .filter(|s| s.critical)
+                .map(|s| s.name)
+                .collect();
+            let active = self.safe_mode.health().active;
+            // Every service the marker holds; an unreadable marker holds
+            // every critical one. A rollback that awaits `lisa_ready`
+            // holds nothing.
+            let held: Option<Vec<String>> = self.safe_mode.marker().map(|m| {
+                let rolled_back = m
+                    .auto_rollback
+                    .as_ref()
+                    .is_some_and(|a| a.result == crate::safe_mode::RollbackResult::RolledBack);
+                if rolled_back { Vec::new() } else { m.held() }
+            });
+            for name in names {
+                let holds = active
+                    && critical.contains(&name)
+                    && held.as_ref().is_none_or(|list| list.contains(&name));
+                if holds {
+                    tracing::warn!(service = %name, "held by safe mode: not started by the resume");
+                    continue;
+                }
+                self.supervisor.restart_because(&name, "resumed").await;
+            }
+            unblocked
+        })
     }
 }

@@ -113,8 +113,9 @@ pub enum Outcome {
 #[error("posture: {0}")]
 pub struct EvaluateError(#[from] serde_json::Error);
 
-/// Keeps the posture in force (§4.8).
-#[derive(Debug, Default)]
+/// Keeps the posture in force (§4.8). Cloned to decide on a copy that
+/// is kept only once its record is written (#313 review).
+#[derive(Debug, Clone, Default)]
 pub struct Evaluator {
     current: Option<Evaluated>,
 }

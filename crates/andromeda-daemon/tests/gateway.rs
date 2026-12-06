@@ -478,6 +478,8 @@ impl andromeda_daemon::supervisor::Launch for Recorder {
 async fn step_13_starts_lisa_with_step_11s_environment() {
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
+    // No LISA is installed here: T11 §4.2.4's P1 (#314) would fail it.
+    kernel.lisa_preflight = std::sync::Arc::new(PassingPreflight);
     let launch = std::sync::Arc::new(Recorder::default());
     kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
     let supervisor = kernel.supervisor.clone().unwrap();
@@ -586,4 +588,16 @@ async fn each_scheduled_run_gets_a_heartbeat_token_of_its_own() {
         .unwrap_err();
     assert!(refusal.contains("emergency stop"), "{refusal}");
     kernel.stop("test").await;
+}
+
+/// T11 §4.2.4's preflight that passes (no LISA is installed in the tests).
+struct PassingPreflight;
+
+impl andromeda_daemon::start::LisaPreflight for PassingPreflight {
+    fn check(
+        &self,
+        _paths: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }

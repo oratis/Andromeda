@@ -124,6 +124,9 @@ use Principal::{Harness, Host, Kernel, Operator, Tool, Viewer};
 
 const ALL: &[Principal] = &[Operator, Host, Harness, Tool, Kernel, Viewer];
 const NOT_TOOL: &[Principal] = &[Operator, Host, Harness, Kernel, Viewer];
+/// Not the viewer, which is unauthenticated and has no redactor yet (00
+/// §4.3; #313 review, the coordinator's viewer decision).
+const NOT_VIEWER: &[Principal] = &[Operator, Host, Harness, Tool, Kernel];
 const HARNESS: &[Principal] = &[Harness];
 const HOST: &[Principal] = &[Host];
 const HUMAN: &[Principal] = &[Operator, Host];
@@ -150,7 +153,7 @@ macro_rules! table {
 table! {
     GET    "/v2/health"                          ALL              Allow  None;
     GET    "/v2/whoami"                          ALL              Allow  None;
-    GET    "/v2/posture"                         ALL              Allow  None;
+    GET    "/v2/posture"                         NOT_VIEWER       Allow  None;
     POST   "/v2/sessions"                        HARNESS          Reject Default;
     GET    "/v2/sessions"                        HUMAN            Allow  None;
     POST   "/v2/sessions/claim"                  HARNESS          Reject Default;

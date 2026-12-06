@@ -125,6 +125,8 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 6 | `audit_unwritable` | 65 | `cannot append to the audit log: No space left on device` | 腾出空间 |
 | 6 | `audit_chain_broken` | 65 | `audit chain broken at seq 31877 (segment kernel/audit/00000000000000000001.jsonl)` | `sudo andromeda rescue audit-verify` 定位；隔离按 T03 §4.4.3（`[audit] on_broken_chain = "quarantine"` 时不会失败，而是隔离后以降级姿态继续） |
 | 6 | `storage_unreadable` | 65 | `cannot open the session logs: <错误>`（或 `the usage ledger`、`the migration journal`、`the storage writer`） | `andromeda rescue status`；腾出空间或修好权限后再启动 |
+| 7 | `posture_config_invalid` | 78 | `[posture] force_kind: only "" or "personal" (an override can only tighten the kind), found "disposable"`（第 1 步的配置校验已拒绝这种值，这里只是兜底） | 改部署配置的 `[posture]` |
+| 7 | `posture_unrecordable` | 65 | `cannot record the posture: the audit log refused posture.determined: <错误>`（或环境报告收集不了、摘要算不出）。第 7 步在会话服务之后执行（T04 §4.3） | 腾出空间；`andromeda doctor` 看姿态 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup`（回退到 `good` 接上之前，`good` 不是当前代际时 `good` 没有试过，提示的是 `rescue rollback --last-good`，T04 §4.3 现状） |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 9 | `generation_policy_invalid` | 65 | `generation 17 (current): its policy does not compile with the built-in rules: <文件与错误>`（内置规则单独能编译，加上当前代际的 `policy/*.toml` 才失败；读不了这个目录也是）。T04 §4.3 要求此时按第 8 步回退，回退接上之前拒绝启动 | `good` 不是当前代际时：`rescue rollback --last-good`；否则出厂默认有误是镜像缺陷，overlay 有误用 `rescue factory-reset --level harness` |
@@ -250,8 +252,20 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 退出：services restart <名> → 删除标记并拉起 │ 回滚后的代际验证通过 → 删除标记 │ rescue clear-safe-mode → 删除文件
 ```
 
-现状（T04-12 第一部分，T04 §4.6）：标记、进入、启动时的决定、退出与健康状态已实现；标记读不了时按处于安全模式处理，所有关键服务都不拉起。自动回滚要等 T08-11 的 `rollback`（在此之前不尝试、也不记为尝试过），
-关键服务的崩溃循环要等启动序列第 13 步运行监督器后才会触发进入。
+现状（T04-12 第一部分，T04 §4.6）：标记、进入、启动时的决定、退出与健康状态已实现；标记读不了时按处于安全模式处理，所有关键服务都不拉起，只有关键服务的重启能清除它。
+关键服务的崩溃循环要等启动序列第 13 步运行监督器后才会触发进入。与上面流程的差别与补充（#311 review）：
+
+- **第 1 步**在失败服务自己的任务里做（监督器的 `OnCritical`）：先写标记，再审计这条 `service.exited{safe_mode: true}`，不经可能丢消息的通道。标记写不进去时内存里照样处于安全模式（`health.status = safe_mode`）。
+  第二个关键服务失败时加入同一个标记（§5.1 的 `services`），不覆盖前一个；`services restart <名>` 只放开它自己，最后一个放开时删除标记。
+- **第 2 步的条件**另加一条：`current` 本身就是回滚到 `good` 的代际（来源 `rollback`、`to = good`）时不回滚。否则 LISA 因与代际无关的原因（磁盘满）崩溃时，每次 `lisa.health` 通过、标记删除后又会回滚一次，每次生成一个新代际。
+- **回滚**是 T08-11 的 `fallback_at_start`（#244，未合并；在此之前生产中不尝试，也不记为尝试过）。它自己的条件（T08 §4.10）：
+  - 只在不需要人时回退：要撤销的每一代都由 harness 或 system 提出，且回到 `good` 的变更是 T02 允许 `system` 不经询问就做的。否则什么都不改，回答 `NeedsPerson {good, why}`：
+    停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项（控制台的待处理列表与 `doctor` 显示）。
+  - 不再回退（`AlreadyFellBack`）：已为 `current` 回退过、上一次回退失败，或 `current` 本身就是回退到 `good` 的结果。回退不动软件包。
+- **这次尝试**在回滚之前写进标记（`result = started`），中途崩溃也只算一次；交给 #244 的却是写入之前的 `auto_rollback`（`attempted_for`、`result == failed`），否则它会对这次尝试本身回答 `AlreadyFellBack`。
+- **启动时的回滚**在第 9 步之前：规则是回滚后代际的。此时 LISA 还没运行，`lisa.health` 不可能通过，所以回滚做成后标记保留（`result = rolled_back`），不拉住任何服务，
+  第 13 步在 `lisa` 就绪后调用 `SafeMode::lisa_ready` 才删除标记；LISA 先崩溃循环则记为 `failed`，按第 3 步停住。运行中的回滚，验证里有 `lisa.health` 通过就直接删除。
+- **进入与退出串行**：回滚期间到来的 `services restart` 等回滚结束再清除，回滚的最后一次写入不会把标记写回来。
 
 ### 4.4 镜像升级后的首次启动
 
@@ -404,6 +418,14 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 ```
 
 `auto_rollback` 为 `null` 表示没有尝试（当前已是良好代际，或没有 `good`）；`result` 取 `recovered`、`failed`。`attempted_for` 防止对同一代际重复回滚。
+
+现状（T04-12，#311 review）：格式由 `crates/andromeda-daemon/tests/golden/safe_mode.json` 锁定，比上面多两个字段，上面的写法仍能读：
+
+- `services`：标记拉住的全部关键服务，按失败先后，第一个就是 `service`（`service` 及其后各字段描述进入安全模式的那次失败）。没有这个字段时只拉住 `service`。
+- `auto_rollback.why`：`result = needs_person` 时给人的说明（T08-11 的 `NeedsPerson.why`，原样）。
+- `result` 取 `started`（回滚前写入；启动时发现它说明回滚中途停了，记为 `failed`、`failed_checks = ["interrupted"]`）、`rolled_back`（已回滚，等 `lisa.health`）、`failed`、`needs_person`。
+  没有 `recovered`：`lisa.health` 通过时标记即被删除。回滚后、`lisa.health` 通过前又有关键服务崩溃循环，记为 `failed`，`failed_checks` 为 `<服务>.crash_loop`。
+- 未知字段使标记读不了：按处于安全模式处理，拉住所有关键服务（fail closed）。
 `rescue status` 的“最近一次故障”一行（T10 §4.8）由它与 `logs/startup-failure.json` 生成。
 
 ### 5.2 启动计数、软件包重放记录与迁移清单

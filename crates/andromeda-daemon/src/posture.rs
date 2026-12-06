@@ -10,13 +10,17 @@
 //! and the explanation kept are replaced); startup always records. When
 //! the digest changes, the new posture goes into the kernel context whole,
 //! so envelopes and approvals of the old one go stale by themselves
-//! (T02 step 0, T03 §4.12).
+//! (T02 step 0, T03 §4.12). A posture is put in force only once its record
+//! is written, and what the helper link publishes (a reconnected client,
+//! a lowered report) only once the posture it leads to is recorded.
 //!
 //! Not here yet: ending tool executions and restarting services for new
 //! personal mounts (T06 §4.14) waits for the executor service in this
 //! process; the pending approvals of an old digest are cancelled once the
-//! broker can (#298); `generation_activated`, `host_shares_changed` and
-//! `harness_restarted` wait for T08-7, T14 and T11.
+//! broker can (#298); envelopes of the old digest are re-signed once T03
+//! can (#308), until then they are refused as `envelope_stale`;
+//! `generation_activated`, `host_shares_changed` and `harness_restarted`
+//! wait for T08-7, T14 and T11.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +30,7 @@ use andromeda_core::{IsolationAttestation, Posture, Principal};
 use andromeda_env::hostfs::{HostFs, SysQuery};
 use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::report::{
-    IdentityFinding, NamespaceFacts, PackageChannelAnchors, PackageChannelFacts,
+    EnvReport, IdentityFinding, NamespaceFacts, PackageChannelAnchors, PackageChannelFacts,
     PackageChannelMode, PackageChannelWithdrawn, SandboxFacts,
 };
 use andromeda_env::{
@@ -45,81 +49,119 @@ use andromeda_runtime::{AuditError, AuditEvent, AuditLog, Durability};
 use axum::extract::State;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::kernel::BootContext;
 use crate::listen::Caller;
+
+/// A connected helper: its control client and what its handshake reported.
+#[derive(Clone)]
+struct Linked {
+    client: Arc<SpawnerClient>,
+    handshake: Arc<HelperCapabilities>,
+}
 
 /// Step 7's link to the privileged helper (T04 §4.3): the connected
 /// control client, or none. [`maintain`] replaces it when the helper goes
 /// away and when it can be reached again, so later steps (the supervisor,
 /// T04-6; the executor service, T06-10) take the current one each time
 /// instead of keeping their own. Cloning shares the link.
+///
+/// Two capability reports, for two uses (#313 review):
+/// - [`HelperLink::handshake`]: what the connection's handshake reported,
+///   fixed for that connection. It is the floor for spawn requirements: a
+///   mechanism available at the handshake must stay required (fail
+///   closed, T06 §4.14), whatever the helper pushes later.
+/// - [`HelperLink::reported`]: the latest report, pushes included, for the
+///   posture only. A push can lower the posture, never the requirements.
+///
+/// [`maintain`] must be the first to subscribe to a new client's control
+/// events: `SpawnerClient::subscribe` hands the pushes received since the
+/// handshake to its first caller only.
 #[derive(Clone)]
 pub struct HelperLink {
-    tx: Arc<tokio::sync::watch::Sender<Option<Arc<SpawnerClient>>>>,
-    /// The connected helper's capabilities: its handshake's, then each
-    /// `capabilities_changed` it pushes; `None` without a helper.
-    caps: Arc<tokio::sync::watch::Sender<Option<Arc<HelperCapabilities>>>>,
+    linked: Arc<watch::Sender<Option<Linked>>>,
+    reported: Arc<watch::Sender<Option<Arc<HelperCapabilities>>>>,
 }
 
 impl std::fmt::Debug for HelperLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HelperLink")
-            .field("connected", &self.tx.borrow().is_some())
-            .field("capabilities", &self.caps.borrow().is_some())
+            .field("connected", &self.linked.borrow().is_some())
+            .field("reported", &self.reported.borrow().is_some())
             .finish()
     }
 }
 
 impl HelperLink {
+    /// A link to `client` (with what its handshake reported), or to none.
     #[must_use]
     pub fn new(client: Option<SpawnerClient>) -> Self {
-        let caps = client
-            .as_ref()
-            .and_then(handshake_capabilities)
-            .map(Arc::new);
-        Self {
-            tx: Arc::new(tokio::sync::watch::channel(client.map(Arc::new)).0),
-            caps: Arc::new(tokio::sync::watch::channel(caps).0),
-        }
-    }
-
-    /// The connected helper's current capabilities (what its handshake
-    /// reported, or what it pushed since); `None` without a helper.
-    #[must_use]
-    pub fn capabilities(&self) -> Option<Arc<HelperCapabilities>> {
-        self.caps.borrow().clone()
-    }
-
-    /// Every change of the capabilities: a push, a reconnect, a loss.
-    #[must_use]
-    pub fn subscribe_capabilities(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<Arc<HelperCapabilities>>> {
-        self.caps.subscribe()
+        let link = Self {
+            linked: Arc::new(watch::channel(None).0),
+            reported: Arc::new(watch::channel(None).0),
+        };
+        link.set(client);
+        link
     }
 
     /// The connected client, if any.
     #[must_use]
     pub fn current(&self) -> Option<Arc<SpawnerClient>> {
-        self.tx.borrow().clone()
+        self.linked.borrow().as_ref().map(|l| Arc::clone(&l.client))
     }
 
-    /// Every change of the link: a new client after a reconnect, `None`
-    /// when the helper went away.
+    /// What the current connection's handshake reported: the floor for
+    /// spawn requirements, unchanged by later pushes. `None` without a
+    /// helper.
     #[must_use]
-    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<Arc<SpawnerClient>>> {
-        self.tx.subscribe()
+    pub fn handshake(&self) -> Option<Arc<HelperCapabilities>> {
+        self.linked
+            .borrow()
+            .as_ref()
+            .map(|l| Arc::clone(&l.handshake))
+    }
+
+    /// The latest report (the handshake's, or a later push), for the
+    /// posture. `None` without a helper.
+    #[must_use]
+    pub fn reported(&self) -> Option<Arc<HelperCapabilities>> {
+        self.reported.borrow().clone()
+    }
+
+    /// Every change of the connected client: a new one after a reconnect,
+    /// `None` when the helper went away.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<Option<Arc<SpawnerClient>>> {
+        let (tx, rx) = watch::channel(self.current());
+        let mut linked = self.linked.subscribe();
+        tokio::spawn(async move {
+            while linked.changed().await.is_ok() {
+                let client = linked
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(|l| Arc::clone(&l.client));
+                if tx.send(client).is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    /// Every change of the latest report.
+    #[must_use]
+    pub fn subscribe_reported(&self) -> watch::Receiver<Option<Arc<HelperCapabilities>>> {
+        self.reported.subscribe()
     }
 
     /// The readiness signal: resolves with a connected client, at once if
     /// there is one.
     pub async fn connected(&self) -> Arc<SpawnerClient> {
-        let mut rx = self.subscribe();
+        let mut rx = self.linked.subscribe();
         loop {
-            if let Some(client) = rx.borrow_and_update().clone() {
-                return client;
+            if let Some(linked) = rx.borrow_and_update().as_ref() {
+                return Arc::clone(&linked.client);
             }
             // The sender lives as long as any link, `self` included.
             if rx.changed().await.is_err() {
@@ -128,21 +170,24 @@ impl HelperLink {
         }
     }
 
-    /// A new connection (with its handshake's capabilities) or none.
-    /// The capabilities go first, so whoever sees the new client also sees
-    /// what it reported.
+    /// A new connection (with its handshake's report) or none. The report
+    /// goes first, so whoever sees the new client also sees what it
+    /// reported.
     fn set(&self, client: Option<SpawnerClient>) {
-        self.caps.send_replace(
-            client
-                .as_ref()
-                .and_then(handshake_capabilities)
-                .map(Arc::new),
-        );
-        self.tx.send_replace(client.map(Arc::new));
+        let linked = client.and_then(|client| {
+            let handshake = Arc::new(handshake_capabilities(&client)?);
+            Some(Linked {
+                client: Arc::new(client),
+                handshake,
+            })
+        });
+        self.reported
+            .send_replace(linked.as_ref().map(|l| Arc::clone(&l.handshake)));
+        self.linked.send_replace(linked);
     }
 
-    fn set_capabilities(&self, caps: HelperCapabilities) {
-        self.caps.send_replace(Some(Arc::new(caps)));
+    fn set_reported(&self, caps: HelperCapabilities) {
+        self.reported.send_replace(Some(Arc::new(caps)));
     }
 }
 
@@ -157,11 +202,26 @@ pub struct PostureChange {
     pub new_personal_mounts: Vec<PathBuf>,
 }
 
-/// How often the mount table is compared with the last look (T07 §4.8:
-/// where `POLLPRI` on `/proc/self/mountinfo` is not used).
-pub const MOUNT_INTERVAL: Duration = Duration::from_secs(60);
-/// How often the posture is determined again regardless (cgroup limits).
-pub const PERIODIC_INTERVAL: Duration = Duration::from_secs(300);
+/// How often [`maintain`] looks again (T07 §4.8).
+#[derive(Clone, Copy, Debug)]
+pub struct Intervals {
+    /// The mount table compared with the last look, and the helper tried
+    /// again while it is away: 60 s (where `POLLPRI` on
+    /// `/proc/self/mountinfo` is not used).
+    pub mounts: Duration,
+    /// The posture determined again regardless (cgroup limits): 300 s.
+    pub periodic: Duration,
+}
+
+impl Default for Intervals {
+    fn default() -> Self {
+        Self {
+            mounts: Duration::from_secs(60),
+            periodic: Duration::from_secs(300),
+        }
+    }
+}
+
 /// How long startup waits for the helper's handshake.
 pub const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -199,7 +259,7 @@ pub struct PostureState {
     inputs: Inputs,
     context: Arc<BootContext>,
     audit: AuditLog,
-    changes: tokio::sync::watch::Sender<Option<PostureChange>>,
+    changes: watch::Sender<Option<PostureChange>>,
 }
 
 impl std::fmt::Debug for PostureState {
@@ -208,13 +268,16 @@ impl std::fmt::Debug for PostureState {
     }
 }
 
-/// Why the posture could not be determined or recorded.
+/// Why the posture could not be determined or recorded. Either way the
+/// posture in force does not change.
 #[derive(Debug, thiserror::Error)]
 pub enum PostureError {
     #[error(transparent)]
     Evaluate(#[from] andromeda_env::evaluate::EvaluateError),
     #[error("the audit log refused posture.determined: {0}")]
     Audit(#[from] AuditError),
+    #[error("the environment report could not be collected: {0}")]
+    Collect(String),
 }
 
 impl PostureState {
@@ -232,13 +295,13 @@ impl PostureState {
             inputs,
             context,
             audit,
-            changes: tokio::sync::watch::channel(None).0,
+            changes: watch::channel(None).0,
         }
     }
 
     /// Every posture put in force, startup's first; `None` before it.
     #[must_use]
-    pub fn changes(&self) -> tokio::sync::watch::Receiver<Option<PostureChange>> {
+    pub fn changes(&self) -> watch::Receiver<Option<PostureChange>> {
         self.changes.subscribe()
     }
 
@@ -246,9 +309,14 @@ impl PostureState {
     /// as last seen (`helper`, when given, replaces them first). Returns
     /// whether a new posture was recorded and put in force.
     ///
+    /// The decision is made on a copy, kept only once its record is
+    /// written: a refused record leaves the posture in force, the
+    /// evaluator, the helper's capabilities and the kernel context as they
+    /// were (#313 review).
+    ///
     /// # Errors
-    /// The posture or the report cannot be digested, or the audit log
-    /// refuses the record: the posture in force does not change.
+    /// The report cannot be collected, the posture or the report cannot be
+    /// digested, or the audit log refuses the record.
     pub async fn evaluate(
         &self,
         trigger: Trigger,
@@ -256,45 +324,25 @@ impl PostureState {
         now: DateTime<Utc>,
     ) -> Result<bool, PostureError> {
         let mut inner = self.inner.lock().await;
-        if let Some(helper) = helper {
-            inner.helper = helper;
-        }
-        let mut notes = Vec::new();
-        let facts = match (&inner.helper, &self.inputs.profile) {
-            (Some(caps), Ok(profile)) => Some(sandbox_facts(handshake_facts(caps, profile))),
-            (Some(_), Err(why)) => {
-                notes.push(format!(
-                    "the helper answered, but the default sandbox profile is unavailable ({why}): its handshake cannot be used"
-                ));
-                None
-            }
-            (None, _) => None,
+        let caps = match helper {
+            Some(helper) => helper,
+            None => inner.helper.clone(),
         };
-        let harness = harness_posture(&self.inputs.harness_toml, &mut notes);
-        let mut report = andromeda_env::LinuxProbe.collect(&ProbeContext {
-            fs: &*self.inputs.fs,
-            sys: &*self.inputs.sys,
-            sandbox: facts.as_ref(),
-            // LISA is not started by this process yet (T11).
-            harness_attestation: None,
-            egress_proxy_running: false,
-            host_channel_vsock: self.inputs.host_channel_vsock,
-            deploy: &self.inputs.deploy,
-            identity: self.inputs.identity.clone(),
-            ours: self.inputs.ours.clone(),
-            workspace: self.inputs.workspace.clone(),
-            arch: std::env::consts::ARCH,
-            now,
-        });
-        report.notes.extend(notes);
+        let report = self.collect(caps.clone(), now).await?;
         let cfg = PostureConfig {
             deploy: self.inputs.deploy.clone(),
-            harness,
+            harness: report.1,
             ..PostureConfig::default()
         };
-        let Outcome::Determined(determined) =
-            inner.evaluator.evaluate(trigger, report, &cfg, now)?
-        else {
+        let mut next = inner.evaluator.clone();
+        let outcome = next.evaluate(trigger, report.0, &cfg, now)?;
+        let Outcome::Determined(determined) = outcome else {
+            inner.evaluator = next;
+            inner.helper = caps;
+            // The digest stays, but what the executor can vouch for may
+            // not (#313 review): a push that keeps the posture can still
+            // change the prediction.
+            self.refresh_attestation(inner.helper.as_ref());
             return Ok(false);
         };
         let record = &determined.record;
@@ -305,12 +353,10 @@ impl PostureState {
         );
         event.data =
             serde_json::to_value(record).map_err(andromeda_env::evaluate::EvaluateError::from)?;
-        if let Err(err) = self.audit.append(event, Durability::Sync, now).await {
-            // Not recorded, so not in force: the next evaluation decides
-            // again from scratch.
-            inner.evaluator = Evaluator::new();
-            return Err(err.into());
-        }
+        self.audit.append(event, Durability::Sync, now).await?;
+        // Recorded: now in force.
+        inner.evaluator = next;
+        inner.helper = caps;
         let executor = executor_attestation(
             inner.helper.as_ref(),
             self.inputs.profile.as_deref().ok(),
@@ -339,6 +385,69 @@ impl PostureState {
             new_personal_mounts: determined.new_personal_mounts.clone(),
         }));
         Ok(true)
+    }
+
+    /// The executor's attestation for the posture in force, again: put in
+    /// the context when it differs.
+    fn refresh_attestation(&self, helper: Option<&HelperCapabilities>) {
+        let snapshot = self.context.snapshot();
+        let executor = executor_attestation(
+            helper,
+            self.inputs.profile.as_deref().ok(),
+            &snapshot.posture,
+        );
+        if *snapshot.executor != executor {
+            self.context
+                .replace(andromeda_runtime::sessions::ContextSnapshot {
+                    executor: Arc::new(executor),
+                    ..(*snapshot).clone()
+                });
+        }
+    }
+
+    /// Collect the report and read the generation's `[posture]`, off the
+    /// async runtime (both read files).
+    async fn collect(
+        &self,
+        caps: Option<HelperCapabilities>,
+        now: DateTime<Utc>,
+    ) -> Result<(EnvReport, HarnessPosture), PostureError> {
+        let inputs = self.inputs.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut notes = Vec::new();
+            let facts = match (&caps, &inputs.profile) {
+                (Some(caps), Ok(profile)) => {
+                    Some(sandbox_facts(handshake_facts(caps, profile)))
+                }
+                (Some(_), Err(why)) => {
+                    notes.push(format!(
+                        "the helper answered, but the default sandbox profile is unavailable ({why}): its handshake cannot be used"
+                    ));
+                    None
+                }
+                (None, _) => None,
+            };
+            let harness = harness_posture(&inputs.harness_toml, &mut notes);
+            let mut report = andromeda_env::LinuxProbe.collect(&ProbeContext {
+                fs: &*inputs.fs,
+                sys: &*inputs.sys,
+                sandbox: facts.as_ref(),
+                // LISA is not started by this process yet (T11).
+                harness_attestation: None,
+                egress_proxy_running: false,
+                host_channel_vsock: inputs.host_channel_vsock,
+                deploy: &inputs.deploy,
+                identity: inputs.identity.clone(),
+                ours: inputs.ours.clone(),
+                workspace: inputs.workspace.clone(),
+                arch: std::env::consts::ARCH,
+                now,
+            });
+            report.notes.extend(notes);
+            (report, harness)
+        })
+        .await
+        .map_err(|e| PostureError::Collect(e.to_string()))
     }
 
     /// Whether the mount table differs from the last look.
@@ -477,18 +586,26 @@ pub fn handshake_capabilities(client: &SpawnerClient) -> Option<HelperCapabiliti
     client.hello().capabilities.as_deref().cloned()
 }
 
-/// Runs until `stop` resolves: the 60 s mount comparison, the 300 s
-/// re-evaluation, and the helper's connection (`helper_changed` when it
-/// reports other capabilities, `helper_lost` when it goes away,
-/// `helper_connected` when it can be reached again).
+/// Runs until `stop` resolves: the mount comparison (`intervals.mounts`),
+/// the periodic re-evaluation (`intervals.periodic`), and the helper's
+/// connection: `helper_changed` when it reports other capabilities,
+/// `helper_lost` when it goes away, `helper_connected` when it can be
+/// reached again (tried at the mount interval).
+///
+/// The posture is recorded before the link publishes what led to it
+/// (#313 review, #320 review): a reconnected client, or a lowered report,
+/// becomes visible to spawners only once the posture it brings is in
+/// force. A client whose posture cannot be recorded is not published; the
+/// next look tries again. A lost helper is unpublished first.
 pub async fn maintain(
     state: Arc<PostureState>,
     socket: PathBuf,
     helper: HelperLink,
+    intervals: Intervals,
     stop: impl std::future::Future<Output = ()> + Send,
 ) {
-    let mut mounts = tokio::time::interval(MOUNT_INTERVAL);
-    let mut periodic = tokio::time::interval(PERIODIC_INTERVAL);
+    let mut mounts = tokio::time::interval(intervals.mounts);
+    let mut periodic = tokio::time::interval(intervals.periodic);
     mounts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Both fire at once first; startup has just evaluated.
@@ -500,26 +617,55 @@ pub async fn maintain(
         let (trigger, caps) = tokio::select! {
             () = &mut stop => return,
             _ = mounts.tick() => {
-                if helper.current().is_none()
-                    && let Some(client) = connect_helper(&socket).await
-                {
-                    let caps = handshake_capabilities(&client);
-                    events = Some(client.subscribe());
-                    helper.set(Some(client));
-                    (Trigger::HelperConnected, Some(caps))
-                } else if state.mounts_changed().await {
-                    (Trigger::MountsChanged, None)
-                } else {
+                if helper.current().is_none() {
+                    let client = tokio::select! {
+                        () = &mut stop => return,
+                        client = connect_helper(&socket) => client,
+                    };
+                    if let Some(client) = client {
+                        let caps = handshake_capabilities(&client);
+                        let subscribed = client.subscribe();
+                        match state.evaluate(Trigger::HelperConnected, Some(caps), Utc::now()).await {
+                            Ok(_) => {
+                                events = Some(subscribed);
+                                helper.set(Some(client));
+                            }
+                            Err(err) => tracing::error!(
+                                %err,
+                                "the reconnected helper's posture could not be recorded; not using it yet"
+                            ),
+                        }
+                        continue;
+                    }
+                }
+                if !state.mounts_changed().await {
                     continue;
                 }
+                (Trigger::MountsChanged, None)
             }
             _ = periodic.tick() => (Trigger::Periodic, None),
             event = next_event(events.as_mut()) => match event {
-                Some(ControlEvent::CapabilitiesChanged(caps)) => {
-                    helper.set_capabilities((*caps).clone());
-                    (Trigger::HelperChanged, Some(Some(*caps)))
+                Event::Pushed(caps) => {
+                    if state.evaluate(Trigger::HelperChanged, Some(Some((*caps).clone())), Utc::now()).await.is_ok() {
+                        helper.set_reported(*caps);
+                    } else {
+                        tracing::error!("the helper's new capabilities could not be recorded");
+                    }
+                    continue;
                 }
-                Some(ControlEvent::Disconnected) | None => {
+                Event::Missed => {
+                    // Pushes were dropped: ask for the capabilities again.
+                    let fresh = match helper.current() {
+                        Some(client) => client.capabilities(true).await.ok(),
+                        None => None,
+                    };
+                    let Some(caps) = fresh else { continue };
+                    if state.evaluate(Trigger::HelperChanged, Some(Some(caps.clone())), Utc::now()).await.is_ok() {
+                        helper.set_reported(caps);
+                    }
+                    continue;
+                }
+                Event::Lost => {
                     events = None;
                     helper.set(None);
                     (Trigger::HelperLost, Some(None))
@@ -532,21 +678,24 @@ pub async fn maintain(
     }
 }
 
+enum Event {
+    Pushed(Box<HelperCapabilities>),
+    /// The receiver lagged: some pushes were dropped.
+    Missed,
+    Lost,
+}
+
 /// The next control event, or never without a connection.
-async fn next_event(
-    events: Option<&mut tokio::sync::broadcast::Receiver<ControlEvent>>,
-) -> Option<ControlEvent> {
+async fn next_event(events: Option<&mut tokio::sync::broadcast::Receiver<ControlEvent>>) -> Event {
     let Some(events) = events else {
         return std::future::pending().await;
     };
-    loop {
-        match events.recv().await {
-            Ok(event) => return Some(event),
-            // Missed some: the latest capabilities are asked for again by
-            // the next `capabilities_changed`; keep listening.
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+    match events.recv().await {
+        Ok(ControlEvent::CapabilitiesChanged(caps)) => Event::Pushed(caps),
+        Ok(ControlEvent::Disconnected) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+            Event::Lost
         }
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Event::Missed,
     }
 }
 
