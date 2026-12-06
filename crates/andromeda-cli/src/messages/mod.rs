@@ -291,6 +291,8 @@ pub(crate) enum OpsMsg {
     },
     /// What the stop did and how to undo it.
     StopEffects,
+    /// The stop went through without its reason: too long, or refused.
+    ReasonDropped { too_long: bool },
     /// `resume` when nothing is stopped.
     NotStopped,
     /// The confirmation code prompt (no newline: the answer follows).
@@ -472,6 +474,7 @@ mod tests {
                 OpsMsg::Restarting { .. } => "Ops::Restarting",
                 OpsMsg::StopOn { .. } => "Ops::StopOn",
                 OpsMsg::StopEffects => "Ops::StopEffects",
+                OpsMsg::ReasonDropped { .. } => "Ops::ReasonDropped",
                 OpsMsg::NotStopped => "Ops::NotStopped",
                 OpsMsg::ResumePrompt { .. } => "Ops::ResumePrompt",
                 OpsMsg::ResumeCancelled => "Ops::ResumeCancelled",
@@ -523,7 +526,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 74] = [
+    const VARIANTS: [&str; 75] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -593,6 +596,7 @@ mod tests {
         "Ops::Restarting",
         "Ops::StopOn",
         "Ops::StopEffects",
+        "Ops::ReasonDropped",
         "Ops::NotStopped",
         "Ops::ResumePrompt",
         "Ops::ResumeCancelled",
@@ -789,6 +793,8 @@ mod tests {
                     by: None,
                 },
                 OpsMsg::StopEffects,
+                OpsMsg::ReasonDropped { too_long: true },
+                OpsMsg::ReasonDropped { too_long: false },
                 OpsMsg::NotStopped,
                 OpsMsg::ResumePrompt {
                     code: "K7Q2".into(),

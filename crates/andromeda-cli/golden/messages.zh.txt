@@ -129,6 +129,8 @@
 [Ops::StopOn] 紧急停止已启用（自 2026-12-03 15:04 UTC，由 operator 触发）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
 [Ops::StopOn] 紧急停止已启用。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
 [Ops::StopEffects] 待确认事项在停止期间只能拒绝。恢复：`andromeda resume`
+[Ops::ReasonDropped] 理由超过 256 个字符，没有记录；停止已照常生效
+[Ops::ReasonDropped] andromedad 没有接受理由；停止已照常生效，理由未记录
 [Ops::NotStopped] 系统不在紧急停止状态，无需恢复。
 [Ops::ResumePrompt] 输入确认码 K7Q2 解除紧急停止，直接回车取消: 
 [Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。

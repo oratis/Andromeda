@@ -279,6 +279,11 @@ fn a_refused_reason_does_not_hold_up_the_stop() {
         server.daemon.bodies("POST /v2/stop-all"),
         [Some(json!({"reason": "x"})), None]
     );
+    assert!(
+        text(&output.stderr).contains("did not take the reason; the stop went through"),
+        "{}",
+        text(&output.stderr)
+    );
     // Another refusal is reported as it is.
     let server = serve(Daemon::default().answer(
         "POST /v2/stop-all",
@@ -492,5 +497,25 @@ fn nothing_stopped_is_nothing_to_confirm() {
     assert_eq!(
         server.daemon.requests(),
         ["GET /v2/health", "GET /v2/health"]
+    );
+}
+
+/// T04 §4.9: a reason is at most 256 characters. A longer one is left out
+/// and said so; it never holds up the stop. 256 (multi-byte) characters
+/// are sent as given.
+#[test]
+fn a_reason_longer_than_256_characters_is_left_out() {
+    let server = serve(Daemon::default().answer("POST /v2/stop-all", 200, &stopped_answer()));
+    let long = "x".repeat(257);
+    let output = andromeda(&server.path, &["stop", "--reason", &long]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("longer than 256 characters"));
+    let fits = "é".repeat(256);
+    let output = andromeda(&server.path, &["stop", "--reason", &fits]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!text(&output.stderr).contains("not recorded"));
+    assert_eq!(
+        server.daemon.bodies("POST /v2/stop-all"),
+        [None, Some(json!({"reason": fits}))]
     );
 }

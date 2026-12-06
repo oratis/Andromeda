@@ -129,6 +129,8 @@
 [Ops::StopOn] Emergency stop is on (since 2026-12-03 15:04 UTC, by operator). Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
 [Ops::StopOn] Emergency stop is on. Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
 [Ops::StopEffects] Pending approvals can only be denied while stopped. To resume: `andromeda resume`
+[Ops::ReasonDropped] the reason is longer than 256 characters and was not recorded; the stop went through without it
+[Ops::ReasonDropped] andromedad did not take the reason; the stop went through without it
 [Ops::NotStopped] Andromeda is not in emergency stop; nothing to resume.
 [Ops::ResumePrompt] Type K7Q2 to lift the emergency stop, or press Enter to cancel: 
 [Ops::ResumeCancelled] Not resumed; the emergency stop stays on.

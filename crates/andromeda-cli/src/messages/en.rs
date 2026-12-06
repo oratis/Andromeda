@@ -491,6 +491,13 @@ fn ops(message: &OpsMsg) -> String {
             "Pending approvals can only be denied while stopped. To resume: `andromeda resume`"
                 .to_owned()
         }
+        OpsMsg::ReasonDropped { too_long: true } => "the reason is longer than 256 characters \
+                                                     and was not recorded; the stop went \
+                                                     through without it"
+            .to_owned(),
+        OpsMsg::ReasonDropped { too_long: false } => {
+            "andromedad did not take the reason; the stop went through without it".to_owned()
+        }
         OpsMsg::NotStopped => "Andromeda is not in emergency stop; nothing to resume.".to_owned(),
         OpsMsg::ResumePrompt { code } => {
             format!("Type {code} to lift the emergency stop, or press Enter to cancel: ")

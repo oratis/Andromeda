@@ -418,6 +418,12 @@ fn ops(message: &OpsMsg) -> String {
             text
         }
         OpsMsg::StopEffects => "待确认事项在停止期间只能拒绝。恢复：`andromeda resume`".to_owned(),
+        OpsMsg::ReasonDropped { too_long: true } => {
+            "理由超过 256 个字符，没有记录；停止已照常生效".to_owned()
+        }
+        OpsMsg::ReasonDropped { too_long: false } => {
+            "andromedad 没有接受理由；停止已照常生效，理由未记录".to_owned()
+        }
         OpsMsg::NotStopped => "系统不在紧急停止状态，无需恢复。".to_owned(),
         OpsMsg::ResumePrompt { code } => format!("输入确认码 {code} 解除紧急停止，直接回车取消: "),
         OpsMsg::ResumeCancelled => "未恢复，紧急停止仍然有效。".to_owned(),

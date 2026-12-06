@@ -129,21 +129,35 @@ fn restart(context: &Context, name: &str) -> Result<(), CliError> {
     }))
 }
 
+/// The longest reason T04 §4.9 takes, in characters.
+const REASON_CHARS: usize = 256;
+
 /// `andromeda stop [--reason <TEXT>]` (`POST /v2/stop-all`).
 pub(crate) fn stop(context: &Context, reason: Option<&str>) -> Result<(), CliError> {
     let output = context.output;
     let client = context.client();
-    let with_reason = reason.map(|reason| json!({"reason": reason}));
+    // T04 §4.9: an optional reason of at most 256 characters. A longer one
+    // is not sent rather than refused: the stop goes through regardless.
+    let too_long = reason.is_some_and(|reason| reason.chars().count() > REASON_CHARS);
+    let with_reason = reason
+        .filter(|_| !too_long)
+        .map(|reason| json!({"reason": reason}));
     let mut answer = client.send_raw(Method::Post, "/v2/stop-all", with_reason.as_ref());
     // The stop matters more than its reason: a daemon that does not take
-    // one (400) gets the bare stop.
+    // it (400) gets the bare stop. Kept for good, not only until T04's
+    // body is routed: stop never fails over an optional field.
+    let mut refused = false;
     if with_reason.is_some()
         && let Err(error) = &answer
         && error.status() == Some(400)
     {
+        refused = true;
         answer = client.send_raw(Method::Post, "/v2/stop-all", None);
     }
     let body = answer.map_err(|error| CliError::from_client(&error, &client, output))?;
+    if too_long || refused {
+        output.note(&Msg::Ops(OpsMsg::ReasonDropped { too_long }));
+    }
     if output.json {
         return Output::raw(&body);
     }
