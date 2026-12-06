@@ -1085,12 +1085,14 @@ async fn process_loop(
                 };
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
+                let basis = process::Basis::of(&state.capabilities());
                 tokio::spawn(process::supervise(
                     Arc::clone(state),
                     *request,
                     profile,
                     sink,
                     control_rx,
+                    basis,
                 ));
                 break (control, done);
             }

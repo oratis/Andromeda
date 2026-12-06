@@ -172,6 +172,7 @@ const UID_CHECKS: [&str; 4] = [
 ];
 const LANDLOCK_CHECK: &str = selfcheck::LANDLOCK_WRITE;
 const SECCOMP_CHECK: &str = selfcheck::SECCOMP;
+const CGROUP_CHECK: &str = selfcheck::CGROUP;
 /// Nothing was confirmed: the selftest did not run or could not report.
 const UNCONFIRMED: [&str; 2] = [selfcheck::NOT_RUN, selfcheck::SPAWN];
 
@@ -237,6 +238,9 @@ pub fn predicted_features(
     }
     if any(&[SECCOMP_CHECK]) {
         features.remove(&SandboxFeature::Seccomp);
+    }
+    if any(&[CGROUP_CHECK]) {
+        features.remove(&SandboxFeature::CgroupLimits);
     }
     features
 }

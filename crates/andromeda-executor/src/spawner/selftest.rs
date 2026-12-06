@@ -15,12 +15,12 @@ use tokio::sync::{mpsc, oneshot};
 use super::process::{self, ProcControl, Sink};
 use super::server::HelperState;
 use crate::launcher::selfcheck::{
-    self, LANDLOCK_WRITE, SECCOMP, SPAWN, SelfcheckArgs, SelfcheckReport,
+    self, CGROUP, LANDLOCK_WRITE, SECCOMP, SPAWN, SelfcheckArgs, SelfcheckReport,
 };
 use crate::proto::{
-    Account, Frame, HelperCapabilities, HelperMessage, OnDisconnect, ProfileName, Requirements,
-    SelftestReport, SelftestResult, Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits,
-    SpawnRequest, StdioMode, StdioPlan,
+    Account, Exit, Frame, HelperCapabilities, HelperMessage, OnDisconnect, ProfileName,
+    Requirements, SelftestReport, SelftestResult, Signal, SignalTarget, SpawnId, SpawnKind,
+    SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
 };
 
 /// The profile each identity's selfcheck runs under.
@@ -63,9 +63,11 @@ impl Drop for ProbeDir {
 }
 
 /// One identity: require every mechanism the report claims. A launch that
-/// fails at the Landlock or seccomp step disproves that mechanism; the
-/// selfcheck then runs again without it so that the other checks still
-/// happen.
+/// fails at the Landlock, seccomp or cgroup step disproves that mechanism;
+/// the selfcheck then runs again without it so that the other checks still
+/// happen. When Landlock was applied, the UID checks run once more without
+/// it: they test DAC, the first line of defence (§4.11), and a Landlock
+/// deny set would otherwise refuse `kernel_dir` for them (#146 review).
 async fn identity(
     state: &Arc<HelperState>,
     base: &HelperCapabilities,
@@ -75,7 +77,8 @@ async fn identity(
     let mut require = Requirements {
         landlock: base.landlock.fs,
         seccomp: base.seccomp.available,
-        cgroup: false,
+        // The join is only proven by joining (#142 review).
+        cgroup: base.cgroup.delegated,
     };
     let mut failed = Vec::new();
     loop {
@@ -100,30 +103,13 @@ async fn identity(
             seccomp: require
                 .seccomp
                 .then(|| selfcheck::filter_count().unwrap_or(0)),
-            egress: base.egress_filter.installed,
+            egress: base.egress_filter.in_effect(),
         };
-        let outcome = match request(&state.launcher, account, profile, &args, require) {
-            Some(request) => spawn(state, request).await,
-            None => Err(("spec".to_owned(), "the helper path is not UTF-8".to_owned())),
-        };
+        let outcome = check(state, base, account, profile, &args, require).await;
         drop(probe);
         match outcome {
-            Ok(stdout) => {
-                match serde_json::from_slice::<SelfcheckReport>(&stdout) {
-                    Ok(report) => {
-                        for check in report.checks.iter().filter(|c| !c.ok) {
-                            eprintln!(
-                                "andromeda-sandbox spawner: selfcheck {account} {}: {}",
-                                check.name, check.detail
-                            );
-                        }
-                        failed.extend(report.result(&args.checks()).failed);
-                    }
-                    Err(err) => {
-                        eprintln!("andromeda-sandbox spawner: selfcheck {account}: {err}");
-                        failed.push(SPAWN.to_owned());
-                    }
-                }
+            Ok(report) => {
+                failed.extend(report.result(&args.checks()).failed);
                 break;
             }
             Err((step, message)) if step == "landlock" && require.landlock => {
@@ -136,10 +122,38 @@ async fn identity(
                 failed.push(SECCOMP.to_owned());
                 require.seccomp = false;
             }
+            Err((step, message)) if step == "cgroup" && require.cgroup => {
+                eprintln!("andromeda-sandbox spawner: selfcheck {account}: {message}");
+                failed.push(CGROUP.to_owned());
+                require.cgroup = false;
+            }
             Err((step, message)) => {
                 eprintln!("andromeda-sandbox spawner: selfcheck {account} at {step}: {message}");
                 failed.push(SPAWN.to_owned());
                 break;
+            }
+        }
+    }
+    if require.landlock && !failed.iter().any(|f| f == SPAWN) {
+        let args = SelfcheckArgs {
+            kernel_dir: state.config.paths.kernel_dir(),
+            spawner_sock: state.config.socket.clone(),
+            lisa_home: (account == Account::Tool).then(|| state.config.paths.lisa_home()),
+            probe_dir: None,
+            seccomp: None,
+            egress: false,
+        };
+        let without = Requirements {
+            landlock: false,
+            ..require
+        };
+        match check(state, base, account, profile, &args, without).await {
+            Ok(report) => failed.extend(report.result(&args.checks()).failed),
+            Err((step, message)) => {
+                eprintln!(
+                    "andromeda-sandbox spawner: selfcheck {account} without Landlock at {step}: {message}"
+                );
+                failed.push(SPAWN.to_owned());
             }
         }
     }
@@ -149,6 +163,55 @@ async fn identity(
         ok: failed.is_empty(),
         failed,
     }
+}
+
+/// One selfcheck run. The report counts only if the selfcheck exited
+/// normally with 0 or 1, 0 exactly when every check passed, and the report
+/// names each requested check at most once and nothing else: the process
+/// can be dumped after `execve`, so another process of its identity could
+/// write to its output (#146 review). Anything else is an `Err` with step
+/// `report`, which the caller records as `spawn`.
+async fn check(
+    state: &Arc<HelperState>,
+    base: &HelperCapabilities,
+    account: Account,
+    profile: &str,
+    args: &SelfcheckArgs,
+    require: Requirements,
+) -> Result<SelfcheckReport, (String, String)> {
+    let Some(request) = request(&state.launcher, account, profile, args, require) else {
+        return Err(("spec".to_owned(), "the helper path is not UTF-8".to_owned()));
+    };
+    let (stdout, exit) = spawn(state, base, request).await?;
+    let report = judge(&stdout, &exit, &args.checks()).map_err(|why| ("report".to_owned(), why))?;
+    for check in report.checks.iter().filter(|c| !c.ok) {
+        eprintln!(
+            "andromeda-sandbox spawner: selfcheck {account} {}: {}",
+            check.name, check.detail
+        );
+    }
+    Ok(report)
+}
+
+/// See [`check`].
+fn judge(stdout: &[u8], exit: &Exit, requested: &[&str]) -> Result<SelfcheckReport, String> {
+    if let Some(signal) = &exit.signal {
+        return Err(format!("the selfcheck was killed by {signal}"));
+    }
+    let code = exit.exit_code;
+    if !matches!(code, Some(0 | 1)) {
+        return Err(format!("the selfcheck exited with {code:?}"));
+    }
+    let report: SelfcheckReport =
+        serde_json::from_slice(stdout).map_err(|e| format!("unreadable report: {e}"))?;
+    report.validate(requested)?;
+    if (code == Some(0)) != report.ok() {
+        return Err(format!(
+            "exit code {code:?} contradicts the report (all passed: {})",
+            report.ok()
+        ));
+    }
+    Ok(report)
 }
 
 fn request(
@@ -189,12 +252,14 @@ fn request(
     })
 }
 
-/// Spawn like a client would and collect standard output until `exit`.
-/// Errors carry the failing step and a message.
+/// Spawn like a client would, but against the startup report `base`, and
+/// collect standard output until `exit`. Errors carry the failing step and
+/// a message.
 async fn spawn(
     state: &Arc<HelperState>,
+    base: &HelperCapabilities,
     request: SpawnRequest,
-) -> Result<Vec<u8>, (String, String)> {
+) -> Result<(Vec<u8>, Exit), (String, String)> {
     let (control, control_rx) = mpsc::channel(4);
     let profile = state
         .admit(&request, control.clone())
@@ -207,6 +272,7 @@ async fn spawn(
         profile,
         Sink::new(out, done),
         control_rx,
+        process::Basis::of(base),
     ));
     let mut deadline = tokio::time::Instant::now() + TIMEOUT;
     let mut killed = false;
@@ -234,10 +300,80 @@ async fn spawn(
                 Ok(HelperMessage::Exit(_)) if killed => {
                     return Err(("timeout".into(), "the selfcheck was killed".into()));
                 }
-                Ok(HelperMessage::Exit(_)) => return Ok(stdout),
+                Ok(HelperMessage::Exit(exit)) => return Ok((stdout, exit)),
                 _ => {}
             },
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::selfcheck::{CheckResult, KERNEL_DIR, UID};
+    use crate::proto::ExitUsage;
+
+    fn exit(code: Option<i32>, signal: Option<&str>) -> Exit {
+        Exit {
+            spawn_id: SpawnId::new(),
+            exit_code: code,
+            signal: signal.map(str::to_owned),
+            usage: ExitUsage {
+                cpu_user_ms: None,
+                cpu_sys_ms: None,
+                memory_peak_bytes: None,
+            },
+            oom_kill: false,
+            leftovers_killed: 0,
+            backstop: false,
+        }
+    }
+
+    fn report(checks: &[(&str, bool)]) -> Vec<u8> {
+        serde_json::to_vec(&SelfcheckReport {
+            checks: checks
+                .iter()
+                .map(|(name, ok)| CheckResult {
+                    name: (*name).to_owned(),
+                    ok: *ok,
+                    detail: String::new(),
+                })
+                .collect(),
+        })
+        .unwrap()
+    }
+
+    /// The #146 review, minor 2: a forged or garbled report confirms
+    /// nothing.
+    #[test]
+    fn only_an_honest_report_counts() {
+        let requested = [UID, KERNEL_DIR];
+        let passing = report(&[(UID, true), (KERNEL_DIR, true)]);
+        assert!(judge(&passing, &exit(Some(0), None), &requested).is_ok());
+        let failing = report(&[(UID, true), (KERNEL_DIR, false)]);
+        assert!(judge(&failing, &exit(Some(1), None), &requested).is_ok());
+        for (stdout, exit, why) in [
+            // Killed after writing (the forgery of the review).
+            (passing.clone(), exit(None, Some("KILL")), "signal"),
+            // Exit codes that do not match the report, or are not 0/1.
+            (passing.clone(), exit(Some(1), None), "code 1 for a pass"),
+            (failing.clone(), exit(Some(0), None), "code 0 for a failure"),
+            (passing.clone(), exit(Some(2), None), "code 2"),
+            // `[uid fail, uid ok]`.
+            (
+                report(&[(UID, false), (UID, true), (KERNEL_DIR, true)]),
+                exit(Some(1), None),
+                "duplicate",
+            ),
+            (
+                report(&[(UID, true), (KERNEL_DIR, true), (SECCOMP, true)]),
+                exit(Some(0), None),
+                "unrequested",
+            ),
+            (b"not json".to_vec(), exit(Some(0), None), "garbage"),
+        ] {
+            assert!(judge(&stdout, &exit, &requested).is_err(), "{why}");
         }
     }
 }

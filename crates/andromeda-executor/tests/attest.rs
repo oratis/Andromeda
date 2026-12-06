@@ -457,11 +457,19 @@ fn selftest_failures_remove_what_they_disproved() {
             vec![],
             vec![SandboxFeature::UidSeparation],
         ),
+        // The launcher could not join the cgroup (#142 review).
+        (
+            vec!["cgroup"],
+            vec![],
+            vec![SandboxFeature::CgroupLimits],
+            vec![],
+        ),
         (
             vec!["not_run"],
             vec![],
             vec![
                 SandboxFeature::UidSeparation,
+                SandboxFeature::CgroupLimits,
                 SandboxFeature::Landlock { abi: 6 },
                 SandboxFeature::PersonalDataHidden,
                 SandboxFeature::Seccomp,

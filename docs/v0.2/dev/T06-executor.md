@@ -443,19 +443,25 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 实现（T06-9）：检查在 [`launcher/selfcheck.rs`](../../../crates/andromeda-executor/src/launcher/selfcheck.rs)，助手一侧在 [`spawner/selftest.rs`](../../../crates/andromeda-executor/src/spawner/selftest.rs)。
 
-- **派生方式**：与客户端的 `spawn` 走同一条路径（H2–H12、cgroup、启动器），`kind = exec`，`network = none`，cwd 为 `/`，环境为空，标准输入与标准错误接 null，`label = "selfcheck"`。15 秒内未退出就按组 KILL，记为 `spawn` 失败。
-- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp；不要求 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在 `egress_filter.installed` 时检查（T06-12 之前不会出现）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
-- **启动失败的机制**：启动器在 `landlock` 或 `seccomp` 步失败，说明该机制施加不上，记为 `landlock_write` 或 `seccomp` 失败，去掉这项要求再跑一次，其余检查照常进行。其他任何失败（档位缺失、启动器失败、输出无法解析、超时）记为 `spawn`。
-- **撤回**：两个身份任一失败都撤回全局能力。`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 撤回 `uid_separation`；`landlock_write` 撤回 `landlock.fs/net/scopes`，`backend` 改为 `linux-uid`（`landlock.abi` 保留为内核事实）；`seccomp` 撤回 `seccomp.available`；`egress` 撤回 `egress_filter.installed` 并清空 `verified_at`。`spawn` 什么都没有确认，以上全部撤回。
+- **派生方式**：与客户端的 `spawn` 走同一条路径（H2–H12、cgroup、启动器），`kind = exec`，`network = none`，cwd 为 `/`，环境为空，标准输入与标准错误接 null，`label = "selfcheck"`。15 秒内未退出就按组 KILL，记为 `spawn` 失败。派生按**启动时的报告**解析（seccomp 档位、Landlock 端口、是否建 cgroup），而客户端的派生按当前报告：自检检验的正是启动时的声称；若按一次刷新后已经撤回了包过滤的当前报告解析，`egress` 检查会在 `deny_all` 下运行，`socket()` 被拒也算通过，下一次刷新又把过滤器声称回来（#146 review）。
+- **只查声称的能力**：`require` 取报告里声称的全部机制（Landlock 文件规则、seccomp，已委派时还有 cgroup）。`landlock_write` 只在声称 Landlock 时检查，`seccomp` 只在 `seccomp.available` 时检查，`egress` 只在包过滤生效（`installed` 且 `verified_at` 非空）时检查（T06-12 之前不会出现）。内核本就没有的机制不算自检失败，由 T07 按缺失特征处理，不重复计入 `sandbox_selftest_failed`。
+- **只有拒绝才算通过**：`kernel_dir`、`lisa_home`、`spawner_sock` 要求 `EACCES` 或 `EPERM`；路径不存在（`ENOENT`）、socket 没人监听（`ECONNREFUSED`）不证明任何边界，记为失败。`egress` 只看 `connect()`：包过滤以 TCP reset 拒绝，所以只有 1 秒内的 `ECONNREFUSED` 通过；`socket()` 被拒、网络不可达、超时都是失败。
+- **启动失败的机制**：启动器在 `landlock`、`seccomp` 或 `cgroup` 步失败，说明该机制施加不上，记为 `landlock_write`、`seccomp` 或 `cgroup` 失败，去掉这项要求再跑一次，其余检查照常进行。`cgroup` 这一项证明入组真的可行（启动器没有 `CAP_DAC_OVERRIDE`，§4.10.1）。其他任何失败（档位缺失、启动器失败、超时、报告不可信）记为 `spawn`。
+- **不让 Landlock 掩盖 DAC**：生产档位带 `@kernel_private`、`@tool_private` 拒绝集合，施加 Landlock 时 `kernel_dir`、`lisa_home` 打不开可能只是 Landlock 挡住的。UID 分离是第一道防线（§4.11），所以施加过 Landlock 的那一轮之后，再不施加 Landlock 跑一次 `uid`、`kernel_dir`、`lisa_home`、`spawner_sock`，失败一并计入。
+- **报告必须可信**：自检进程 `execve` 之后可以被同身份的进程转储，别的进程能往它的输出里写。所以只接受正常退出、退出码为 0 或 1、且 0 当且仅当报告全部通过的结果；报告里每个检查名至多出现一次，且必须是请求过的，否则整份报告作废，记为 `spawn`。
+- **撤回**：两个身份任一失败都撤回全局能力。`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 撤回 `uid_separation`；`landlock_write` 撤回 `landlock.fs/net/scopes`，`backend` 改为 `linux-uid`（`landlock.abi` 保留为内核事实）；`seccomp` 撤回 `seccomp.available`；`egress` 撤回 `egress_filter.installed` 并清空 `verified_at`；`cgroup` 撤回 `cgroup.delegated`（之后的派生不再建 cgroup）。`spawn` 与 `not_run` 什么都没有确认，以上全部撤回（与 `attest` 的处理一致）。
 - **重跑**：`{"type":"capabilities","refresh":true}` 以启动时的报告为基础重跑；结果与上次不同时，向所有控制连接推送 `capabilities_changed`。同一时刻只跑一次自检。
-- **输出**：`--json` 打印一行 `{"checks":[{"name","ok","detail"}]}`，否则逐行打印；全部通过退出 0，否则退出 1。参数：`--kernel-dir`、`--spawner-sock`（必填），`--lisa-home`、`--probe-dir`、`--seccomp <助手的过滤器数>`、`--egress`（各自开启对应检查）。
+- **输出**：`--json` 打印一行 `{"checks":[{"name","ok","detail"}]}`，否则逐行打印；全部通过退出 0，否则退出 1。参数：`--kernel-dir`、`--spawner-sock`（必填），`--lisa-home`、`--probe-dir`、`--seccomp <助手的过滤器数>`、`--egress`（各自开启对应检查）。`seccomp` 检查要求过滤器数至少比助手多 `FILTERS`（x86_64 为 3，其余为 2，§4.8）。
+- **客户端**：`SpawnerClient` 在握手时就订阅推送，第一个 `subscribe()` 拿到握手以来的全部推送，`HelperBackend::new` 因此不会漏掉 `hello_ok` 之后、它订阅之前到达的 `capabilities_changed`。
 
 与原设计的两处差异：
 
 1. 探测目录原定“属主为目标身份、0700”。自检在第 8 步之后运行，助手已经没有 `CAP_CHOWN`；而属主为目标身份的目录放在粘滞位的 `/var/tmp` 下，没有 `CAP_FOWNER` 的 root 也删不掉。改为 root 所有、0777：DAC 仍然允许写，助手作为属主可以删除，目录无粘滞位，所以里面任何人建的文件也能删除。
 2. `seccomp` 原定以 `ptrace(PTRACE_TRACEME)` 为 `EPERM` 为准。`ptrace` 没有安全封装，而工作区禁止 `unsafe`，所以改用同属“窥视其他进程”一组、rustix 有安全接口的 `pidfd_getfd`：对自身无需任何特权，没有过滤器时一定成功。容器运行时自己的过滤器（如 Docker 默认档）也会拒绝 `pidfd_getfd`，只看行为会把容器的过滤器当成我们的，所以再比对过滤器数。
 
-对抗测试（[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root）：在 DAC 处处放行（内核目录可读、socket 可连、探测目录可写）的目录树上，不经沙箱以 `nobody` 运行，每一项检查都必须失败；以 root 运行时 `uid` 写明“running as root”；经启动器施加 Landlock 与 seccomp 后，同样的检查全部通过。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 断言两个身份的自检都通过、重跑不改变报告；缺少 `service-lisa` 档位时 harness 的自检记为 `spawn`，`uid_separation`、Landlock、seccomp 全部撤回，`backend` 为 `linux-uid`。
+对抗测试（[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)，需要 root）：在 DAC 处处放行（内核目录可读、socket 可连、探测目录可写）的目录树上，不经沙箱以 `nobody` 运行，每一项检查都必须失败；以 root 运行时 `uid` 写明“running as root”；经启动器施加 Landlock 与 seccomp 后，同样的检查全部通过。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 断言两个身份的自检都通过、重跑不改变报告；缺少 `service-lisa` 档位时 harness 的自检记为 `spawn`，`uid_separation`、Landlock、seccomp 全部撤回，`backend` 为 `linux-uid`；内核目录对所有人可读时，即使 Landlock 的拒绝集合挡住了它，不施加 Landlock 的那一轮仍让两个身份记 `kernel_dir` 失败、撤回 `uid_separation`（`landlock_does_not_mask_a_dac_hole_in_the_uid_checks`）。不存在的路径与没人监听的 socket 不算拒绝（`a_missing_path_or_a_dead_socket_is_not_a_refusal`）；`deny_all` 下 `socket()` 被拒时 `egress` 失败（`a_refused_socket_does_not_confirm_the_egress_filter`）。单元测试：被杀、退出码与报告矛盾、重复或未请求的检查名、无法解析的输出都作废（`only_an_honest_report_counts`）；握手后立刻到达的推送不丢（`a_push_right_after_the_handshake_is_not_lost`）。
+
+未做：在启动器路径里单独弄坏一个机制、看是否只撤回那一项的助手级测试（需要专门的档位），以及启动器某一步失败后的重试路径的端到端测试；撤回本身由 `apply` 的单元测试与上面的端到端测试覆盖。最坏情况下 `READY=1` 之前的自检时间是 2 个身份 ×（至多 4 次尝试 + 1 次不施加 Landlock 的 UID 检查）×（15 秒 + 5 秒宽限），超过 systemd 默认的 `TimeoutStartSec`（90 秒），T12 的单元文件需要设置它。
 
 ### 4.6 crate 选型（提案）
 

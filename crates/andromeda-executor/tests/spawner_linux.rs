@@ -115,6 +115,12 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
 }
 
 fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFiles {
+    prepare_helper_with(accounts, missing, 0o700)
+}
+
+/// `kernel_mode` is the mode of the kernel state directory, which the
+/// selfcheck must find refused by DAC (0700, the kernel account's).
+fn prepare_helper_with(accounts: &[String; 3], missing: &[&str], kernel_mode: u32) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
@@ -133,12 +139,30 @@ fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFil
         std::fs::write(&file, text).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
+    // The state directories the selfcheck probes: the kernel's and LISA's,
+    // private to their accounts as in the image. A missing one would not
+    // be a refusal.
+    let home = dir.join("home");
+    for (sub, owner, mode) in [
+        ("", None, 0o755),
+        ("kernel", Some(&accounts[0]), kernel_mode),
+        ("lisa", Some(&accounts[1]), 0o700),
+    ] {
+        let path = home.join(sub);
+        std::fs::create_dir_all(&path).unwrap();
+        if let Some(owner) = owner {
+            let (uid, gid) = ids(owner);
+            std::os::unix::fs::chown(&path, Some(uid), Some(gid)).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
     let socket = run_dir.join("spawner.sock");
     let config = dir.join("andromedad.toml");
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\nhome = \"{}\"\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            home.display(),
             accounts[0],
             accounts[1],
             accounts[2],
@@ -436,6 +460,37 @@ fn an_unconfirmed_selftest_withdraws_every_claim() {
         ]),
         json!(["linux-uid", false, false, false])
     );
+}
+
+/// The #146 review, minor 3: the UID checks run once more without
+/// Landlock. Here the kernel directory is world-readable, a DAC hole that
+/// the workspace profile's deny set would hide from a Landlocked selfcheck;
+/// UID separation (the first line of defence) must not be confirmed.
+#[test]
+fn landlock_does_not_mask_a_dac_hole_in_the_uid_checks() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    if andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        eprintln!("skipped: without Landlock nothing masks the DAC hole");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = launch_helper(prepare_helper_with(&accounts, &[], 0o755));
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(caps["uid_separation"], json!(false), "{caps}");
+    for who in ["tool", "harness"] {
+        assert!(
+            caps["selftest"][who]["failed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("kernel_dir")),
+            "{who}: {}",
+            caps["selftest"]
+        );
+    }
 }
 
 fn assert_sandbox_results(result: &Value) {

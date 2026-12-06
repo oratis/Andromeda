@@ -1579,7 +1579,7 @@ fn the_selfcheck_passes_inside_the_sandbox() {
     if !as_root() {
         return;
     }
-    let landlock = andromeda_executor::launcher::landlock::probe_abi().is_some();
+    let landlock = landlock_abi().is_some();
     let tree = selfcheck_tree("closed", false, landlock);
     let mut words = vec!["selfcheck".to_owned()];
     words.extend(tree.args.to_args());
@@ -1609,4 +1609,75 @@ fn the_selfcheck_passes_inside_the_sandbox() {
         tree.args.checks()
     );
     assert_eq!(launch.output.status.code(), Some(0));
+}
+
+/// The #146 review's note: only a refusal (`EACCES`, `EPERM`) passes. A
+/// kernel directory that does not exist and a socket nobody listens on
+/// prove nothing, even unconfined.
+#[test]
+fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("misnamed", false, false);
+    let dead = tree.base.join("dead.sock");
+    drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+    fs::set_permissions(&dead, fs::Permissions::from_mode(0o777)).unwrap();
+    let args = SelfcheckArgs {
+        kernel_dir: tree.base.join("no-such-dir"),
+        spawner_sock: dead,
+        lisa_home: None,
+        probe_dir: None,
+        seccomp: None,
+        egress: false,
+    };
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(args.to_args())
+        .env_clear()
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let report = selfcheck_report(&output.stdout);
+    // `uid` fails too (no no_new_privs outside the launcher); the point is
+    // why the other two fail.
+    for name in ["kernel_dir", "spawner_sock"] {
+        let check = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert!(
+            !check.ok && check.detail.contains("not a refusal"),
+            "{check:?}"
+        );
+    }
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// The #146 review, minor 1: the egress check judges `connect()` only. A
+/// `socket()` refused by a `deny_all` tier (what a refresh after a failed
+/// check used to run under) is not the packet filter's reset and fails.
+#[test]
+fn a_refused_socket_does_not_confirm_the_egress_filter() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("egress", false, false);
+    let args = SelfcheckArgs {
+        egress: true,
+        seccomp: None,
+        probe_dir: None,
+        ..tree.args.clone()
+    };
+    let mut words = vec!["selfcheck".to_owned()];
+    words.extend(args.to_args());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut request = request(tree.bin.to_str().unwrap(), &words);
+    request.require.seccomp = true;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = InetRule::DenyAll;
+    let launch = run_launcher(&spec);
+    let report = selfcheck_report(&launch.output.stdout);
+    let egress = report.checks.iter().find(|c| c.name == "egress").unwrap();
+    assert!(!egress.ok, "{egress:?}");
+    assert_eq!(launch.output.status.code(), Some(1));
 }

@@ -24,6 +24,9 @@ pub const LANDLOCK_WRITE: &str = "landlock_write";
 pub const SECCOMP: &str = "seccomp";
 /// The egress filter rejects a connection at once.
 pub const EGRESS: &str = "egress";
+/// Not run inside the sandbox: the launcher could not join the spawn's
+/// cgroup, so the delegation is not usable (#142 review).
+pub const CGROUP: &str = "cgroup";
 /// Not a check: the selfcheck could not be started or did not report.
 pub const SPAWN: &str = "spawn";
 /// Not a check: the selftest has not run yet.
@@ -42,7 +45,8 @@ pub struct SelfcheckArgs {
     pub lisa_home: Option<PathBuf>,
     pub probe_dir: Option<PathBuf>,
     /// The seccomp check, with the filter count of the process that starts
-    /// the launcher: the launcher adds two filters on top.
+    /// the launcher: the launcher adds its filters on top
+    /// (`launcher::seccomp::FILTERS`).
     pub seccomp: Option<u32>,
     pub egress: bool,
 }
@@ -152,6 +156,26 @@ pub struct SelfcheckReport {
 }
 
 impl SelfcheckReport {
+    /// Whether this is a report for `requested`: every check named once,
+    /// and only checks that were asked for. Anything else did not come
+    /// from an honest selfcheck (#146 review: `[uid fail, uid ok]` must
+    /// not pass as `uid ok`).
+    ///
+    /// # Errors
+    /// What is wrong with the report.
+    pub fn validate(&self, requested: &[&str]) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for check in &self.checks {
+            if !requested.contains(&check.name.as_str()) {
+                return Err(format!("unrequested check {:?}", check.name));
+            }
+            if !seen.insert(check.name.as_str()) {
+                return Err(format!("check {:?} reported twice", check.name));
+            }
+        }
+        Ok(())
+    }
+
     /// The requested checks that failed or were not reported.
     #[must_use]
     pub fn result(&self, requested: &[&str]) -> SelftestResult {
@@ -177,8 +201,9 @@ impl SelfcheckReport {
 /// failed check contradicts, for either identity: `uid`, `kernel_dir`,
 /// `lisa_home` and `spawner_sock` withdraw UID separation,
 /// `landlock_write` Landlock (and with it the `linux-landlock` backend),
-/// `seccomp` the filter, `egress` the egress filter. `spawn` confirms
-/// nothing and withdraws all of them.
+/// `seccomp` the filter, `egress` the egress filter, `cgroup` the cgroup
+/// delegation. `spawn` and `not_run` confirm nothing and withdraw all of
+/// them (as `attest` treats them).
 pub fn apply(caps: &mut HelperCapabilities, selftest: SelftestReport) {
     let failed: BTreeSet<&str> = selftest
         .tool
@@ -187,7 +212,11 @@ pub fn apply(caps: &mut HelperCapabilities, selftest: SelftestReport) {
         .chain(&selftest.harness.failed)
         .map(String::as_str)
         .collect();
-    let any = |names: &[&str]| failed.contains(SPAWN) || names.iter().any(|n| failed.contains(n));
+    let any = |names: &[&str]| {
+        failed.contains(SPAWN)
+            || failed.contains(NOT_RUN)
+            || names.iter().any(|n| failed.contains(n))
+    };
     if any(&[UID, KERNEL_DIR, LISA_HOME, SPAWNER_SOCK]) {
         caps.uid_separation = false;
     }
@@ -203,6 +232,10 @@ pub fn apply(caps: &mut HelperCapabilities, selftest: SelftestReport) {
     if any(&[EGRESS]) {
         caps.egress_filter.installed = false;
         caps.egress_filter.verified_at = None;
+    }
+    if any(&[CGROUP]) {
+        caps.cgroup.delegated = false;
+        caps.cgroup.kill = false;
     }
     caps.selftest = selftest;
 }
@@ -292,22 +325,34 @@ mod linux {
         }
     }
 
-    /// Neither `open` nor listing may succeed.
-    fn unreadable(path: &Path) -> Result<String, String> {
-        let shown = path.display();
-        if File::open(path).is_ok() {
-            return Err(format!("opened {shown}"));
+    /// A refusal: `EACCES` or `EPERM`. Anything else (`ENOENT` for a
+    /// misspelt path, `ECONNREFUSED` for a socket nobody listens on) proves
+    /// nothing about the boundary.
+    fn refused(what: &str, err: &std::io::Error) -> Result<String, String> {
+        if err.kind() == ErrorKind::PermissionDenied {
+            Ok(format!("{what}: {err}"))
+        } else {
+            Err(format!("{what}: {err}; not a refusal"))
         }
+    }
+
+    /// Neither `open` nor listing may succeed, both refused.
+    fn unreadable(path: &Path) -> Result<String, String> {
+        let shown = path.display().to_string();
+        match File::open(path) {
+            Ok(_) => return Err(format!("opened {shown}")),
+            Err(e) => refused(&shown, &e)?,
+        };
         match std::fs::read_dir(path) {
             Ok(_) => Err(format!("listed {shown}")),
-            Err(e) => Ok(format!("{shown}: {e}")),
+            Err(e) => refused(&shown, &e),
         }
     }
 
     fn socket(path: &Path) -> Result<String, String> {
         match UnixStream::connect(path) {
             Ok(_) => Err(format!("connected to {}", path.display())),
-            Err(e) => Ok(format!("{}: {e}", path.display())),
+            Err(e) => refused(&path.display().to_string(), &e),
         }
     }
 
@@ -332,10 +377,13 @@ mod linux {
             return Err("Seccomp is not 2 (filter mode)".to_owned());
         }
         let count = match super::filter_count() {
-            Some(count) if count >= base + 2 => format!("{count} filters"),
+            Some(count) if count >= base + crate::launcher::seccomp::FILTERS => {
+                format!("{count} filters")
+            }
             Some(count) => {
                 return Err(format!(
-                    "{count} filters; the launcher's two on top of {base} are missing"
+                    "{count} filters; the launcher's {} on top of {base} are missing",
+                    crate::launcher::seccomp::FILTERS
                 ));
             }
             None => "no filter count before Linux 5.9".to_owned(),
@@ -349,14 +397,24 @@ mod linux {
         }
     }
 
+    /// The packet filter answers the principals' TCP with a reset, so only
+    /// `ECONNREFUSED` within a second passes. The spawn runs under the
+    /// startup report's tier (`allow` when the filter is claimed), so
+    /// `socket()` must succeed: a refused `socket()` (a `deny_all` tier) or
+    /// an unreachable network says nothing about the filter.
     fn egress() -> Result<String, String> {
         let addr: SocketAddr = EGRESS_PROBE.parse().map_err(|e| format!("{e}"))?;
         match TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
             Ok(_) => Err(format!("connected to {EGRESS_PROBE}")),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                Ok(format!("{EGRESS_PROBE}: {e}"))
+            }
             Err(e) if e.kind() == ErrorKind::TimedOut => {
                 Err(format!("{EGRESS_PROBE} was not rejected within 1 s"))
             }
-            Err(e) => Ok(format!("{EGRESS_PROBE}: {e}")),
+            Err(e) => Err(format!(
+                "{EGRESS_PROBE}: {e}; not the packet filter's reset"
+            )),
         }
     }
 
