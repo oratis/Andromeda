@@ -770,6 +770,22 @@ impl SessionService {
         }
     }
 
+    /// Harness input that must be stored as it is (an action, the tool, a
+    /// `client_ref`, an origin's name, an execution ID): a stored secret in
+    /// it refuses the request (400) before anything is written, since
+    /// redacting it would change what the record says was asked for or
+    /// break a lookup key. Names the secrets, never their values.
+    fn refuse_secrets(&self, what: &str, text: &str) -> Result<(), SessionError> {
+        let names = self.inner.ports.secrets.secrets_in(text);
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(SessionError::BadRequest(format!(
+            "{what} contains the stored secret {}: refused, nothing recorded; pass secrets by reference",
+            names.join(", ")
+        )))
+    }
+
     fn open(&self) -> std::sync::MutexGuard<'_, Open> {
         self.inner
             .open
@@ -1127,6 +1143,13 @@ impl SessionService {
         if !matches!(by, Principal::Harness | Principal::Kernel) {
             return Err(SessionError::Forbidden);
         }
+        if let Some(r) = &req.client_ref {
+            self.refuse_secrets("client_ref", r)?;
+        }
+        self.refuse_secrets(
+            "the session origin",
+            &serde_json::to_string(&req.origin).unwrap_or_default(),
+        )?;
         let Some(key) = req.client_ref.clone() else {
             let view = self.create_inner(by, req, now).await?;
             return Ok(Created { view, new: true });
@@ -2422,6 +2445,11 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
         check_call(by, &req)?;
+        // The call record keeps the actions whole (T03 §4.13).
+        self.refuse_secrets(
+            "the call's tool or actions",
+            &serde_json::to_string(&(&req.tool, &req.actions)).unwrap_or_default(),
+        )?;
         let Some((slot, index)) = self.slot(id) else {
             return self.deny_closed(id, &req, now).await;
         };
@@ -2738,6 +2766,9 @@ impl SessionService {
             return Err(SessionError::Forbidden);
         }
         check_outcome(&report)?;
+        if let Some(exec) = &report.exec {
+            self.refuse_secrets("the outcome's exec", exec)?;
+        }
         let keys_before: usize = report.evidence.iter().map(|e| e.attributes.len()).sum();
         let report = OutcomeReport {
             error: report.error.map(|e| self.scrub(&e)),

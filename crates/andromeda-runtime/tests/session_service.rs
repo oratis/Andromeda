@@ -2837,6 +2837,126 @@ async fn stored_secrets_never_reach_the_logs_or_the_audit() {
     assert!(seen >= 6, "{seen}");
 }
 
+/// Review (#218): input stored as it is (a call's actions and tool, a
+/// `client_ref`, an origin's name, an outcome's execution ID) is refused
+/// with 400 when it carries a stored secret, before anything is written;
+/// the value is nowhere on disk afterwards.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "each refused field in turn")]
+async fn stored_secrets_in_actions_and_identifiers_are_refused() {
+    let vol = Volume::new();
+    let k = vol
+        .run_with(
+            Issuer::new(7),
+            SessionConfig::default(),
+            Arc::new(OneSecret),
+        )
+        .await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let refused = |r: Result<_, SessionError>| {
+        let message = match r {
+            Err(SessionError::BadRequest(m)) => m,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert!(
+            message.contains("openai_api_key") && !message.contains(LEAKED),
+            "{message}"
+        );
+    };
+    // An execution with the secret in its arguments, in its environment,
+    // or in the tool's name.
+    let mut args = request(
+        CallId::new(),
+        json!([execute(&["--token", LEAKED], "none")]),
+    );
+    args.summary = "run".into();
+    refused(
+        k.svc
+            .authorize(Principal::Harness, id, args, now())
+            .await
+            .map(|_| ()),
+    );
+    let mut env = execute(&["test"], "none");
+    env["env"] = json!({"mode":"explicit","vars":{"OPENAI_API_KEY": LEAKED}});
+    refused(
+        k.svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(CallId::new(), json!([env])),
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    let mut tool = request(CallId::new(), json!([execute(&["test"], "none")]));
+    tool.tool = format!("bash-{LEAKED}");
+    refused(
+        k.svc
+            .authorize(Principal::Harness, id, tool, now())
+            .await
+            .map(|_| ()),
+    );
+    // A client_ref, and a task origin's reference.
+    refused(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: Some(format!("web:{LEAKED}")),
+                },
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: serde_json::from_value(json!({"origin":"task","external_ref": LEAKED}))
+                        .unwrap(),
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    // An outcome's execution ID.
+    let call = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let mut out = report(call, OutcomeStatus::Succeeded);
+    out.exec = Some(format!("x-{LEAKED}"));
+    refused(
+        k.svc
+            .record_outcome(Principal::Harness, id, out, now())
+            .await
+            .map(|_| ()),
+    );
+    k.stop().await;
+    for entry in walk(vol.dir.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).into_owned();
+        assert!(
+            !text.contains(LEAKED),
+            "{} holds the secret",
+            entry.display()
+        );
+    }
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).unwrap() {

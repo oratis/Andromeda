@@ -1036,12 +1036,19 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 
 ### 4.13 安全考量
 
-- **落盘前清洗来自 harness 的文本**（`client_ref`、`reference`、`error`、证据摘要）：去掉控制字符、截断到上限，并用 T05 提供的已存密钥值匹配器把命中替换为 `[REDACTED:<密钥名>]`。
+- **落盘前清洗来自 harness 的文本**（`reference`、`error`、证据摘要；`client_ref` 等必须原样存下的输入见下文，命中即拒绝）：去掉控制字符、截断到上限，并用 T05 提供的已存密钥值匹配器把命中替换为 `[REDACTED:<密钥名>]`。
   这是 G-D2（假 key 不得出现在会话与审计中）的纵深防线；主防线仍是 LISA 拿不到 key。
   **现状（T04-5）**：会话服务的端口 `Ports.secrets: Arc<dyn SecretScan>`（`secrets_in(text) -> 名称`，`NoSecrets` 为空实现），对应 T05 `SecretStore::scan`
   （字面、base64、十六进制，8 字节以上的值）。去掉控制字符后有命中时**整段**换成 `[REDACTED:<名,…>]`（超过 64 字符时为 `[REDACTED]`，因而不超过任何字段的上限），
   不做局部替换：编码后的值的边界不可靠，宁可丢掉整段。覆盖污点 `reference`、调用的 `summary`（`call.authorized` 审计与确认请求）、结果的 `error` 与证据的每段文本、关闭的 `message`。
-  测试 `stored_secrets_never_reach_the_logs_or_the_audit` 走遍卷上的每个文件断言值不出现。`andromedad` 在接入会话服务时把 `SecretStore::scan` 的适配器交给它（随 T04-4 第二部分，依赖 #200 的密钥库）。
+  测试 `stored_secrets_never_reach_the_logs_or_the_audit` 走遍卷上的每个文件断言值不出现。
+  **必须原样存下的输入不做替换而是拒绝**（评审 #218）：调用的动作（`program`、`args`、`env` 的值……整条存进调用记录）与 `tool`、`client_ref`（查找用的键）、
+  来源里的名称（任务的 `external_ref`、通道名）、结果的 `exec`（执行的 ID）——其中出现已存密钥时请求以 400 拒绝，什么都不写，错误只点名密钥、不含值。
+  替换会改掉记录里“请求的是什么”或弄坏查找键；拒绝之后由 LISA 改用按引用传密钥。测试 `stored_secrets_in_actions_and_identifiers_are_refused`
+  逐项试过并走遍卷上的文件。
+  **局限**：整段替换只认得 T05 扫描器认得的写法，密钥被拆进两个字段或做了 URL 编码时发现不了（T05 扫描器的局限）。v1 `/v1/tasks` 已存的任务记录（计划里的动作与 `env`）
+  不在本项范围内，既不脱敏也不迁移。**生产中尚未生效**：`andromedad` 接入会话服务时才把 `SecretStore::scan` 的适配器交给它（随 T04-4 第二部分，依赖 #200 的密钥库）；
+  在此之前会话服务用的是 `NoSecrets`。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
 - 哈希链不防 root 与 `andromeda` 账户；导出带 `anchor_prev` 与末行 sha256，可在机外存档比对（v0.2 不做远程锚定）。
 - 其余已在正文：输入上界（§4.8）、验签前查条数（§4.3.4）、文件权限（§4.2）、默认拒绝的脱敏（§4.4.4）、重签不放宽（§4.9.3）、未放行调用的结果照样留证（§4.8）。
