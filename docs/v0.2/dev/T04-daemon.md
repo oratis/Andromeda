@@ -487,6 +487,7 @@ requests = 20
 - 上次运行时间存 `kernel/scheduler/state.json`。
 - 尚未规定（T04-9 落地时要补上，#297 review）：`every` 的最小间隔与 cron 的最高频率（`every = "0s"` 或过小的间隔要在加载清单时拒绝），
   以及 jitter 不得大于间隔。清单里 T11-12 的 `schedule::validate` 拒绝的任务名、日程名与提示，也在加载时拒绝，而不是每次触发都跳过。
+  清单写了 `origin`（`lisa_prompt` 的 `origin = "task"` 或别的值）时同样在加载时拒绝（00 §8 的 `deny_unknown_fields`），而不是接受后静默按 `Heartbeat` 运行；`validate(&Action)` 看不到这个字段，所以由 T04-9 的清单解析检查（#297 re-review）。
 
 ### 4.8 确认代理（内部机制）
 
