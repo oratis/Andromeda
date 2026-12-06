@@ -150,6 +150,39 @@
 [Ops::StillStopped] Still in emergency stop.
 [Ops::ResumeIncomplete] The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s. Check with `andromeda services list`.
 [Ops::BadService] That is not a service name; see `andromeda services list`.
+[Audit::NoRecords] no audit records match
+[Audit::More] more records may match; continue with --after-seq 48236, keeping the same filters
+[Audit::More] older records may match; continue with --before-seq 48236, keeping the same filters
+[Audit::More] more records may match; narrow with --since and --until, or page oldest first with --after-seq or --reverse
+[Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
+[Audit::Reconnecting] andromedad did not answer; trying again in 5 s
+[View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: unattributed (LISA has not declared sessions) · pricing: off
+[View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per session · pricing: on
+[View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per_hook · pricing: off
+[View::BudgetsHeader] BUDGET	REQUESTS	INPUT TOKENS	OUTPUT TOKENS	COST
+[View::BudgetToday] today
+[View::BudgetMonth] this month
+[View::BudgetUnattributedToday] unattributed today
+[View::BudgetOriginToday] heartbeat today
+[View::BudgetSession] session 7979a783
+[View::BudgetOther] run r1
+[View::Exhausted] exhausted: tokens_out
+[View::Total] total
+[View::NoRows] no model requests in this window
+[View::Resets] Resets: today 2026-12-04 00:00 UTC
+[View::HarnessHeader] COMPONENT	NAME	RING	DOMAIN	SINCE	SOURCE	SUMMARY
+[View::NoComponent] this generation has no component tool; it has: tools, skills
+[View::Generation] generation 17
+[View::RowsTitle] By provider
+[View::RowsHeader] PROVIDER	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By model
+[View::RowsHeader] MODEL	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By session
+[View::RowsHeader] SESSION	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By day
+[View::RowsHeader] DATE	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
+[View::RowsTitle] By week
+[View::RowsHeader] WEEK	REQUESTS	FAILED	INPUT TOKENS	CACHED	OUTPUT TOKENS	ESTIMATED	COST
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it

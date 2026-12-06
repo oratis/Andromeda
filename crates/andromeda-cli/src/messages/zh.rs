@@ -3,7 +3,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    AuditMsg, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, ViewMsg,
+    Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -235,6 +238,8 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Audit(message) => audit(message),
+        Msg::View(message) => view(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -586,6 +591,79 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!("（自 {since} 起）"),
         (None, Some(by)) => format!("（由 {by} 发起）"),
         (None, None) => String::new(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "没有匹配的审计记录".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!("可能还有匹配的记录；保持同样的过滤条件，用 --after-seq {seq} 继续"),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!("可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq {seq} 继续"),
+        AuditMsg::More { .. } => {
+            "可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
+                .to_owned()
+        }
+        AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),
+        AuditMsg::Reconnecting { seconds } => format!("andromedad 没有应答；{seconds} 秒后重试"),
+    }
+}
+
+fn view(message: &ViewMsg) -> String {
+    match message {
+        ViewMsg::UsageHeader {
+            since,
+            attribution,
+            pricing,
+        } => {
+            let attribution = match attribution.as_str() {
+                "unattributed" => "未归属（LISA 尚未声明会话）".to_owned(),
+                "session" => "按会话".to_owned(),
+                other => other.to_owned(),
+            };
+            format!(
+                "用量 · {since} 起 · 会话归属：{attribution} · 价格表：{}",
+                if *pricing { "已启用" } else { "未启用" }
+            )
+        }
+        ViewMsg::BudgetsHeader => "预算\t请求\t输入 token\t输出 token\t花费".to_owned(),
+        ViewMsg::BudgetToday => "今日".to_owned(),
+        ViewMsg::BudgetMonth => "本月".to_owned(),
+        ViewMsg::BudgetUnattributedToday => "未归属 今日".to_owned(),
+        ViewMsg::BudgetOriginToday { origin } => format!("{origin} 今日"),
+        ViewMsg::BudgetSession { id } => format!("会话 {id}"),
+        ViewMsg::BudgetOther { scope, key } => format!("{scope} {key}（预算）"),
+        ViewMsg::Exhausted { dimension } => format!("已用尽：{dimension}"),
+        ViewMsg::RowsTitle { by } => match by.as_str() {
+            "provider" => "按服务商".to_owned(),
+            "model" => "按模型".to_owned(),
+            "session" => "按会话".to_owned(),
+            "day" => "按日期".to_owned(),
+            other => format!("按 {other}"),
+        },
+        ViewMsg::RowsHeader { by } => format!(
+            "{}\t请求\t失败\t输入 token\t其中缓存\t输出 token\t估算\t花费",
+            match by.as_str() {
+                "provider" => "服务商".to_owned(),
+                "model" => "模型".to_owned(),
+                "session" => "会话".to_owned(),
+                "day" => "日期".to_owned(),
+                other => other.to_owned(),
+            }
+        ),
+        ViewMsg::Total => "合计".to_owned(),
+        ViewMsg::NoRows => "这段时间没有模型请求".to_owned(),
+        ViewMsg::Resets { list } => format!("重置：{list}"),
+        ViewMsg::HarnessHeader => "部件\t名称\t环\t域\t自代际\t来源\t说明".to_owned(),
+        ViewMsg::NoComponent { name, known } => {
+            format!("这个代际没有部件 {name}；现有：{known}")
+        }
+        ViewMsg::Generation { generation } => format!("当前代际 {generation}"),
     }
 }
 

@@ -96,6 +96,17 @@ struct Cli {
     command: Command,
 }
 
+/// `andromeda harness …`
+#[derive(Debug, Subcommand)]
+enum HarnessCommand {
+    /// What the current generation gives the harness, by component.
+    Describe {
+        /// Only this component (tools, skills, models, policy, …).
+        #[arg(long, value_name = "NAME")]
+        component: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show the principal andromedad identifies you as.
@@ -121,6 +132,30 @@ enum Command {
     },
     /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
     Resume,
+    /// Read the audit log: the newest records, or a filtered query.
+    Audit {
+        #[command(subcommand)]
+        command: cmd::audit::AuditCommand,
+    },
+    /// Model usage and budgets (operator, host and viewer; the harness sees
+    /// its own sessions).
+    Usage {
+        /// Group the rows by provider, model, session or day.
+        #[arg(long, value_enum, default_value = "provider")]
+        by: cmd::usage::By,
+        /// From this time on: RFC 3339, or `15m`, `2h`, `3d` ago [default:
+        /// today 00:00 UTC].
+        #[arg(long, value_name = "TIME", value_parser = cmd::audit::time)]
+        since: Option<String>,
+        /// Only this session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// The current harness: its capabilities by component.
+    Harness {
+        #[command(subcommand)]
+        command: HarnessCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -597,6 +632,13 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Resume => cmd::control::resume(&context),
+        Command::Audit { command } => cmd::audit::run(&context, &command),
+        Command::Usage { by, since, session } => {
+            cmd::usage::usage(&context, by, since.as_deref(), session.as_deref())
+        }
+        Command::Harness {
+            command: HarnessCommand::Describe { component },
+        } => cmd::usage::describe(&context, component.as_deref()),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(

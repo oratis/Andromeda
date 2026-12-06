@@ -235,7 +235,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | `gen list\|show\|diff\|rollback\|pin\|unpin\|mark-good` | `/v2/generations…` | 读：operator、harness；写：operator | M2 |
 | `harness describe` | `GET /v2/harness` | operator、harness | M1 |
 | `change list\|show\|withdraw\|propose\|preview\|apply` | `/v2/changes…` | operator | M2 |
-| `usage` | `GET /v2/usage` | operator | M1 |
+| `usage` | `GET /v2/usage` | operator、host、viewer、harness（按 T05 §4.11.4：harness 只看全局预算与自己的会话，viewer 不能 `--by session`） | M1 |
 | `audit tail\|query\|verify\|export` | `GET /v2/audit`、`POST /v2/audit/export` | operator | M1（tail、query）、M2 |
 | `services list\|restart` | `GET /v2/services`、`POST /v2/services/{name}/restart` | operator | M1 |
 | `stop`、`resume` | `POST /v2/stop-all`、`POST /v2/resume` | operator | M1 |
@@ -451,6 +451,10 @@ tools   repo_digest   ring2   andromeda   17       change   汇总一个 git 仓
 
 “待复核”对应 T08 §4.9 的 `tainted` 标记；`gen mark-good` 同时清除它。
 
+现状（T10-11 的 `harness describe`，[`cmd/usage.rs`](../../../crates/andromeda-cli/src/cmd/usage.rs)；其余命令属于 T10-13）：按 T08 §4.11 的 `GET /v2/harness` 每项一行（部件、名称、环、域、自代际、来源、说明），
+每个单元格先过 `sanitize_line`（说明由 harness 写成）；当前代际作为提示写到 stderr。`--component` 在 CLI 一侧筛选（T08 没有这个查询参数），代际里没有该部件时退出 7 并列出现有部件。
+`--json` 原样输出响应体。`andromedad` 还没有接上 `/v2/harness`（T08-4），对真守护进程今天得到 404。
+
 #### 4.6.5 `usage` 与 `audit`
 
 ```text
@@ -458,7 +462,7 @@ andromeda usage [--by provider|model|session|day] [--since <TIME>] [--session <I
 andromeda audit tail [-n <N>] [-f]
 andromeda audit query [--since <TIME>] [--until <TIME>] [--kind <GLOB>]… [--principal <P>]
                       [--session <ID>] [--call <ID>] [--change <ID>] [--generation <N>]
-                      [--after-seq <N>] [--limit <N>] [--reverse]
+                      [--after-seq <N> | --before-seq <N>] [--limit <N>] [--reverse]
 andromeda audit verify [--from-seq <N>] [--to-seq <N>] [--file <PATH>]
 andromeda audit export <PATH|-> [--format ndjson|csv] [--since <TIME>] [--until <TIME>] [--kind <GLOB>]…
 ```
@@ -478,6 +482,35 @@ $ andromeda audit verify
   ✔ 序号连续   ✔ 哈希链完整   ✔ 链尾与守护进程一致
 通过
 ```
+
+现状（T10-11 的 `audit tail|query`，[`cmd/audit.rs`](../../../crates/andromeda-cli/src/cmd/audit.rs)；`verify`、`export` 属于 T10-14，`usage` 另提）：
+
+- 请求按 F06 §3.4 的对照表：`tail -n N`（默认 20，1–1000）不带游标、`limit=N`，倒过来打印，最新的在最后；`tail -f` 从应答的 `tail_seq` 起循环 `after_seq=n`，
+  长轮询 25 秒，`n` 取 `next.after_seq`（没有时取本批最大的 `seq`）。连不上或连接在应答前关闭（守护进程重启）当作无变化，按 1、2、5、此后每 10 秒退避重试，`after_seq` 不变，
+  所以不漏记录（测试里守护进程丢掉一次长轮询，重试仍带原来的 `after_seq`）；其他错误照常退出。
+- `query` 不带游标时按守护进程的降序打印；`--before-seq N` 接着降序翻页（#261 评审后新增）；`--after-seq N` 升序；`--reverse` 发 `after_seq=0`；三者两两互斥。
+  每个过滤值都百分号编码进查询串（`--principal 'x&limit=1000'` 加不出参数）。`--session`、`--call`、`--change` 按 F06 §3.4 精确匹配，所以只收完整的 36 字符 ID（大小写不限，发送小写）；
+  列表里显示的 8 个字符是用法错误并说明要完整 ID（`--json` 里有），不会悄悄查不到（#261 评审后）。
+  `--since`、`--until` 接受 RFC 3339 或 `30s`、`15m`、`2h`、`3d`（多了秒），一律换算成 UTC 的 RFC 3339 再发；RFC 3339 的小数秒保留（`until` 不含端点，丢掉会漏记录）；
+  单位按字符切分，`15分` 是用法错误而不是崩溃（#261 评审后）。只取一页，翻页按 #226 定稿的 `next`：
+  升序时 `next.after_seq` 是读到的最后一条（不论是否匹配），所以只在整页（`--limit`，缺省 100）或 `scanned_limit_hit` 时提示用它继续；
+  降序时 `next.before_seq` 只在可能还有更多时出现，提示用 `--before-seq` 继续；提示都写“可能还有”并提醒保持同样的过滤条件。`scanned_limit_hit` 另有提示；`next` 为 `null` 时不给游标。
+  没有匹配时 stdout 为空并提示。提示受 `-q` 压制。`tail -f` 的一次轮询立即返回且没有记录时，至少隔 1 秒再问（守护进程不理 `wait_seconds` 时不至于空转）。
+- 每条一行：序号、时间、主体、事件、调用（没有时为会话，再没有为变更）的前 8 位、摘要；有 `data.effect` 时接在摘要后面（`→ allow`）。时间写成 `2026-12-03 15:21:07Z`：
+  比上面示例多了日期（审计跨天，§4.4 第 5 条），比 §4.4 的 `HH:MM UTC` 多了秒。每个字段先过 `sanitize_line`，摘要里的转义序列显示为 `\x1b`。
+- `--json`：`query` 与不跟随的 `tail` 原样输出响应体；`tail -f` 输出 NDJSON，每行一条记录。
+- 尚未：`andromedad` 的路由还没有接上 `/v2/audit`，对真守护进程今天得到 404（退出 7）。
+
+现状（T10-11 的 `usage`，[`cmd/usage.rs`](../../../crates/andromeda-cli/src/cmd/usage.rs)）：
+
+- 按 F05 §3.7：缺省 `--by provider`、`--since` 为今日 00:00 UTC（CLI 自己算好再发），`--since` 与 `audit` 一样接受相对值；`--session` 原样作为查询参数。`--json` 原样输出响应体。
+- 人读：首行是窗口起点、会话归属（`unattributed` 写成“未归属（LISA 尚未声明会话）”，`session` 写成“按会话”）与价格表开关；然后是预算表：`day`、`month`、`unattributed_day`、
+  `origin_day`（取 `origin`）、`session`（ID 前 8 位）各一行，请求、输入与输出 token、花费写成“已用/上限”，token 有上限时加 8 格的条，用尽的维度另起一列；
+  然后是按 `by` 分组的行与合计（列：请求、失败、输入、其中缓存、输出、估算、花费，账本没记的值写 `—`）；末行是各预算的重置时间。数字：请求用千分位，token 取三位有效数字（`1.84M`、`96k`）。
+- 与 F05 的示例不同的地方：按会话分组时没有调用、执行墙钟与出网三列（T05 §4.11.4 的行里没有这些维度，它们在会话预算的 `used` 里）；各种分组共用一套列。
+- #263 评审后：价格表关闭时预算表的花费一栏写 `—`（与行、合计一致；没人记录过的值不写成 `$0.00`，ADR 0007）；进度条在 `u128` 里算，上限接近 `u64::MAX` 也不溢出；
+  `harness describe --component` 在 `--json` 时同样生效（只输出该组件的条目，未知组件退出 7）。谁能调用以守护进程为准（见上表）。
+- 尚未：`andromedad` 还没有接上 `/v2/usage`，对真守护进程今天得到 404（退出 7）。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`
 
@@ -904,7 +937,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

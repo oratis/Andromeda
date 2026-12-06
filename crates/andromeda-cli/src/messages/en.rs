@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    AuditMsg, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, ViewMsg,
+    Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -270,6 +273,8 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Audit(message) => audit(message),
+        Msg::View(message) => view(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
     }
@@ -682,6 +687,89 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!(" (since {since})"),
         (None, Some(by)) => format!(" (by {by})"),
         (None, None) => String::new(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "no audit records match".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!(
+            "more records may match; continue with --after-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!(
+            "older records may match; continue with --before-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More { .. } => "more records may match; narrow with --since and --until, or \
+                                  page oldest first with --after-seq or --reverse"
+            .to_owned(),
+        AuditMsg::ScanLimitHit => {
+            "andromedad stopped at its scan limit; the records shown may not be all that match"
+                .to_owned()
+        }
+        AuditMsg::Reconnecting { seconds } => {
+            format!("andromedad did not answer; trying again in {seconds} s")
+        }
+    }
+}
+
+fn view(message: &ViewMsg) -> String {
+    match message {
+        ViewMsg::UsageHeader {
+            since,
+            attribution,
+            pricing,
+        } => {
+            let attribution = match attribution.as_str() {
+                "unattributed" => "unattributed (LISA has not declared sessions)".to_owned(),
+                "session" => "per session".to_owned(),
+                other => other.to_owned(),
+            };
+            format!(
+                "Usage since {since} · session attribution: {attribution} · pricing: {}",
+                if *pricing { "on" } else { "off" }
+            )
+        }
+        ViewMsg::BudgetsHeader => "BUDGET\tREQUESTS\tINPUT TOKENS\tOUTPUT TOKENS\tCOST".to_owned(),
+        ViewMsg::BudgetToday => "today".to_owned(),
+        ViewMsg::BudgetMonth => "this month".to_owned(),
+        ViewMsg::BudgetUnattributedToday => "unattributed today".to_owned(),
+        ViewMsg::BudgetOriginToday { origin } => format!("{origin} today"),
+        ViewMsg::BudgetSession { id } => format!("session {id}"),
+        ViewMsg::BudgetOther { scope, key } => format!("{scope} {key}"),
+        ViewMsg::Exhausted { dimension } => format!("exhausted: {dimension}"),
+        ViewMsg::RowsTitle { by } => match by.as_str() {
+            "provider" => "By provider".to_owned(),
+            "model" => "By model".to_owned(),
+            "session" => "By session".to_owned(),
+            "day" => "By day".to_owned(),
+            other => format!("By {other}"),
+        },
+        ViewMsg::RowsHeader { by } => format!(
+            "{}\tREQUESTS\tFAILED\tINPUT TOKENS\tCACHED\tOUTPUT TOKENS\tESTIMATED\tCOST",
+            match by.as_str() {
+                "provider" => "PROVIDER".to_owned(),
+                "model" => "MODEL".to_owned(),
+                "session" => "SESSION".to_owned(),
+                "day" => "DATE".to_owned(),
+                other => other.to_ascii_uppercase(),
+            }
+        ),
+        ViewMsg::Total => "total".to_owned(),
+        ViewMsg::NoRows => "no model requests in this window".to_owned(),
+        ViewMsg::Resets { list } => format!("Resets: {list}"),
+        ViewMsg::HarnessHeader => {
+            "COMPONENT\tNAME\tRING\tDOMAIN\tSINCE\tSOURCE\tSUMMARY".to_owned()
+        }
+        ViewMsg::NoComponent { name, known } => {
+            format!("this generation has no component {name}; it has: {known}")
+        }
+        ViewMsg::Generation { generation } => format!("generation {generation}"),
     }
 }
 
