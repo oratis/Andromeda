@@ -738,6 +738,17 @@ pub enum SessionError {
 `AuditLog::open_offline(home)`、`OfflineAudit::append(ev)`（每条同步 fsync）、`verify`、`quarantine_from(seq)`；`SessionStore::list_offline(home)`。
 `open_offline` 以非阻塞方式取 `kernel/.lock`，取不到（守护进程在运行）即返回 `StoreError::Io`（`WouldBlock`）。T10 rescue 写 `rescue.invoked` 用的就是 `OfflineAudit::append`，链保持连续。
 
+**现状（T03-15）**：[`audit_offline.rs`](../../../crates/andromeda-runtime/src/audit_offline.rs)。与上文的出入：入口是 `OfflineAudit::open(paths, settings, now)`（取 `Paths`，不是只取 home，锁与审计目录都从它来），
+错误是 `AuditError::Io`（`WouldBlock`，消息里带持锁者的 PID）；会话清单是函数 `audit_offline::list_sessions(paths)`，不是 `SessionStore` 的方法。
+- **打开**：以非阻塞方式取 `kernel/.lock`（与守护进程启动第 3 步同一把锁；是符号链接即拒绝），持有到句柄释放；再按启动第 6 步打开审计（补完中断的隔离或清理、修复残尾）。
+  链断裂时按 `settings.on_broken_chain`：默认 `refuse` 返回 `ChainBroken`、不改任何文件，`rescue audit-verify` 由此只读定位。
+- **追加**：`append(event, ts)` 与在线写同一份记录（共用 `record_line`），每条同步 fsync，链保持连续；首次追加前删掉 `head.json`，下次启动走到真正的链尾。守护进程之后的启动照常续号。
+- **校验**：`verify()` 即 `verify_all`（只读）。
+- **隔离**：`quarantine_from(seq)`（`rescue audit-verify --quarantine`，§10 第 8 条）：从坏记录所在分段起隔离；`seq` 恰是某段首条时连前一段一起（交界两侧都不可信，§4.4.3）；
+  写隔离锚点、移入 `audit/quarantine/<ts>/`、在最后一条合格记录之后以不复用的序号开新段，与 `on_broken_chain = "quarantine"` 走同一段代码。`seq` 不在日志里时拒绝、什么都不移。
+- **会话清单**：`list_sessions(paths)` 只读目录名，给出每个会话是打开、关闭还是已作为损坏隔开。
+  测试：`tests/audit_offline.rs`（锁挡住守护进程运行时的离线工具；离线追加接续链、守护进程随后启动链完整并续号；段内与交界处的隔离、不复用序号、跨隔离验链；会话清单）。
+
 ### 4.8 HTTP 接口
 
 主体与路径以 [00 §4.3](./00-conventions.md) 为准；中间件（识别主体、403、紧急停止 503、请求体 1 MiB 上限）在 T04。下面只写请求体、响应体和本模块产生的错误。
