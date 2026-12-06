@@ -473,7 +473,7 @@ requests = 20
 | `action.kind` | 做什么 | 产生的会话来源 |
 |---|---|---|
 | `lisa_heartbeat` | 经特权助手以 `lisa` 身份运行一次 LISA 的心跳命令（命令行见 T11 §4.3） | `Heartbeat` |
-| `lisa_prompt` | 向 LISA 提交一条固定提示（`prompt` 字段；提交方式见 T11 §4.3） | `Task` 或 `Heartbeat`，由清单的 `origin` 字段指定 |
+| `lisa_prompt` | 向 LISA 提交一条固定提示（`prompt` 字段；提交方式见 T11 §4.3） | `Heartbeat`。清单的 `origin` 字段暂不生效：日程运行是自驱的，用的是 heartbeat 令牌（只能绑定 `Heartbeat` 会话，#216）；`Task` 还需要任务引用与 T01 的改动（T11 §4.3、§12）。库里由 T11-12 的 `Action::origin` 固定 |
 
 **调度器本身不派生命令。** 早期草稿里的 `exec` 动作已删除：它要求信封签给 `kernel` 主体，与 T01“信封只签给 harness”的不变量冲突，
 也会多出一条绕过 LISA 会话的执行路径。需要定时运行命令时，让 LISA 在定时触发的会话里去做（照常经授权与审计），或者声明为常驻服务。
@@ -485,6 +485,8 @@ requests = 20
 - 同名日程上一轮还在跑且 `skip_if_running = true` 时跳过，并记一条日志。
 - 自驱类会话的授权模板比交互式更窄（T02 §4.5）。日程清单不含可执行内容，新增日程是不需确认的 Ring 2 变更（T08 §4.2）。
 - 上次运行时间存 `kernel/scheduler/state.json`。
+- 尚未规定（T04-9 落地时要补上，#297 review）：`every` 的最小间隔与 cron 的最高频率（`every = "0s"` 或过小的间隔要在加载清单时拒绝），
+  以及 jitter 不得大于间隔。清单里 T11-12 的 `schedule::validate` 拒绝的任务名、日程名与提示，也在加载时拒绝，而不是每次触发都跳过。
 
 ### 4.8 确认代理（内部机制）
 

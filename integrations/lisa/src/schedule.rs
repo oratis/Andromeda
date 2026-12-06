@@ -18,14 +18,20 @@
 //! - [`born`]: whether LISA has been born (`$LISA_HOME/soul/seed.json`,
 //!   LISA `src/soul/store.ts:53`). If not, the scheduler skips the run and
 //!   logs it, so that a timer never runs LISA's birth ritual (`src/cli.ts:601`).
-//! - [`Action::surface`], [`Action::taint_reference`] and [`TOKEN_LABEL`]:
-//!   the names the scheduler writes into the session, its taint and the
+//! - [`Action::origin`], [`Action::surface`], [`Action::taint_reference`]
+//!   and [`TOKEN_LABEL`]: the session's origin (always `Heartbeat`: a
+//!   scheduled run is autonomous, and its token is a heartbeat token, #216),
+//!   and the names the scheduler writes into the session, its taint and the
 //!   gateway token.
+//! - [`validate`]: the checks [`argv`] makes, for whoever loads the
+//!   manifest (T04-9, T08) to refuse a schedule there rather than skip it at
+//!   every run.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use andromeda_core::paths::Paths;
+use andromeda_core::{SessionId, SessionOrigin};
 use thiserror::Error;
 
 use crate::launch::{self, LaunchError, NODE_HEAP_MIB};
@@ -52,6 +58,16 @@ pub enum Action<'a> {
 }
 
 impl Action<'_> {
+    /// The session's origin: `Heartbeat` for both kinds. A scheduled run
+    /// is autonomous whatever the manifest's `origin` says (T11 §4.3; T02
+    /// §4.5 gives it the autonomous template), and the run's gateway token
+    /// is a heartbeat token, which binds only to a `Heartbeat` session
+    /// (#216).
+    #[must_use]
+    pub fn origin(&self) -> SessionOrigin {
+        SessionOrigin::Heartbeat
+    }
+
     /// `ANDROMEDA_LISA_SURFACE` for this run, as `gate` reads it (T11 §4.5).
     #[must_use]
     pub fn surface(&self) -> &'static str {
@@ -106,11 +122,44 @@ fn valid_schedule(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// The prompt argument: the fixed prefix, a newline, the prompt.
+fn prompt_argument(schedule: &str, prompt: &str) -> String {
+    format!("{}\n{prompt}", prompt_prefix(schedule))
+}
+
+/// Whether `action` can be run: the checks [`argv`] makes, for whoever
+/// loads the manifest (T04-9, T08) to refuse it there, once, rather than
+/// skip it at every run.
+///
+/// # Errors
+/// The [`ScheduleError`] [`argv`] would give.
+pub fn validate(action: &Action<'_>) -> Result<(), ScheduleError> {
+    match action {
+        Action::Heartbeat { task: Some(task) } if !valid_task(task) => Err(ScheduleError::BadTask),
+        Action::Heartbeat { .. } => Ok(()),
+        Action::Prompt { schedule, .. } if !valid_schedule(schedule) => {
+            Err(ScheduleError::BadSchedule)
+        }
+        Action::Prompt { prompt, .. } if prompt.trim().is_empty() || prompt.contains('\0') => {
+            Err(ScheduleError::BadPrompt)
+        }
+        Action::Prompt { schedule, prompt } => {
+            let length = prompt_argument(schedule, prompt).len();
+            if length > MAX_ARGUMENT_BYTES {
+                Err(ScheduleError::PromptTooLong(length))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// T11 §4.3's command line for `action`.
 ///
 /// # Errors
-/// A [`ScheduleError`]: the run is skipped.
+/// A [`ScheduleError`] ([`validate`]): the run is skipped.
 pub fn argv(paths: &Paths, action: &Action<'_>) -> Result<Vec<String>, ScheduleError> {
+    validate(action)?;
     let path = |path: PathBuf| path.to_string_lossy().into_owned();
     let mut out = vec![
         path(launch::node_binary(paths)),
@@ -121,23 +170,11 @@ pub fn argv(paths: &Paths, action: &Action<'_>) -> Result<Vec<String>, ScheduleE
         Action::Heartbeat { task } => {
             out.extend(["heartbeat".to_owned(), "run".to_owned()]);
             if let Some(task) = task {
-                if !valid_task(task) {
-                    return Err(ScheduleError::BadTask);
-                }
                 out.push((*task).to_owned());
             }
         }
         Action::Prompt { schedule, prompt } => {
-            if !valid_schedule(schedule) {
-                return Err(ScheduleError::BadSchedule);
-            }
-            if prompt.trim().is_empty() || prompt.contains('\0') {
-                return Err(ScheduleError::BadPrompt);
-            }
-            let text = format!("{}\n{prompt}", prompt_prefix(schedule));
-            if text.len() > MAX_ARGUMENT_BYTES {
-                return Err(ScheduleError::PromptTooLong(text.len()));
-            }
+            let text = prompt_argument(schedule, prompt);
             out.extend([
                 "--approval".to_owned(),
                 "auto".to_owned(),
@@ -156,19 +193,14 @@ pub fn cwd(paths: &Paths) -> PathBuf {
     launch::cwd(paths)
 }
 
-/// Variables a scheduled run must never get: the service's list, less
-/// `ANDROMEDA_SESSION`, which a one-session process does need (T11 §4.2.3).
-const NEVER: [&str; 5] = [
-    "LISA_AUTONOMOUS_FULL_TOOLS",
-    "LISA_SOURCE_ROOT",
-    "LISA_SUPERVISED",
-    "LISA_SANDBOX_NETWORK",
-    "NODE_OPTIONS",
-];
-
 /// T11 §4.3's environment for one run: §4.2.3's fixed variables, the
 /// session and surface, then the run's model variables (`LisaModelEnv`
 /// resolved with the run's own token, T05 §4.8.2).
+///
+/// What the run may never get is the service's list ([`launch::NEVER`]),
+/// less `ANDROMEDA_SESSION`, which a one-session process does need (it is
+/// set here), plus the web server's variables, which are the service's
+/// alone.
 ///
 /// # Errors
 /// A [`LaunchError`] as for the service: the run is skipped.
@@ -176,17 +208,17 @@ pub fn environment(
     paths: &Paths,
     model_set: &[(String, String)],
     model_unset: &[&str],
-    session: &str,
+    session: &SessionId,
     action: &Action<'_>,
 ) -> Result<BTreeMap<String, String>, LaunchError> {
     let own = [
-        ("ANDROMEDA_SESSION", session.to_owned()),
+        ("ANDROMEDA_SESSION", session.to_string()),
         ("ANDROMEDA_LISA_SURFACE", action.surface().to_owned()),
     ];
-    // The web server's variables are the service's alone.
-    let never: Vec<&str> = NEVER
+    let never: Vec<&str> = launch::NEVER
         .iter()
         .copied()
+        .filter(|name| *name != "ANDROMEDA_SESSION")
         .chain(["LISA_WEB_TOKEN", "LISA_PORT"])
         .collect();
     launch::assemble(paths, &own, model_set, model_unset, &never)
@@ -217,6 +249,10 @@ mod tests {
     }
 
     const SESSION: &str = "7c3e0000-0000-4000-8000-000000000000";
+
+    fn session() -> SessionId {
+        SESSION.parse().unwrap()
+    }
 
     fn model() -> Vec<(String, String)> {
         [
@@ -317,17 +353,97 @@ mod tests {
                 Err(ScheduleError::BadPrompt)
             );
         }
-        let long = "x".repeat(MAX_ARGUMENT_BYTES);
-        assert!(matches!(
+        // Exactly at Linux's per-argument limit with the prefix: accepted;
+        // one byte more: refused.
+        let room = MAX_ARGUMENT_BYTES - prompt_argument("daily", "").len();
+        let fits = "x".repeat(room);
+        let argv_fits = argv(
+            &paths,
+            &Action::Prompt {
+                schedule: "daily",
+                prompt: &fits,
+            },
+        )
+        .unwrap();
+        assert_eq!(argv_fits[7].len(), MAX_ARGUMENT_BYTES);
+        let over = "x".repeat(room + 1);
+        assert_eq!(
             argv(
                 &paths,
                 &Action::Prompt {
                     schedule: "daily",
-                    prompt: &long
+                    prompt: &over
                 }
             ),
-            Err(ScheduleError::PromptTooLong(_))
-        ));
+            Err(ScheduleError::PromptTooLong(MAX_ARGUMENT_BYTES + 1))
+        );
+    }
+
+    /// `validate` refuses what `argv` would, so a manifest can be refused
+    /// when it is loaded rather than skipped at every run.
+    #[test]
+    fn validate_is_what_argv_checks() {
+        let paths = paths();
+        let long = "x".repeat(MAX_ARGUMENT_BYTES);
+        for action in [
+            Action::Heartbeat { task: None },
+            Action::Heartbeat {
+                task: Some("morning-review"),
+            },
+            Action::Heartbeat { task: Some("-x") },
+            Action::Heartbeat { task: Some("") },
+            Action::Prompt {
+                schedule: "daily",
+                prompt: "x",
+            },
+            Action::Prompt {
+                schedule: "日程",
+                prompt: "x",
+            },
+            Action::Prompt {
+                schedule: "daily",
+                prompt: " ",
+            },
+            Action::Prompt {
+                schedule: "daily",
+                prompt: &long,
+            },
+        ] {
+            assert_eq!(
+                validate(&action),
+                argv(&paths, &action).map(|_| ()),
+                "{action:?}"
+            );
+        }
+    }
+
+    /// #216: a heartbeat token binds only to a `Heartbeat` session, and a
+    /// scheduled prompt is autonomous: both kinds are `Heartbeat`.
+    #[test]
+    fn every_scheduled_run_is_a_heartbeat_session() {
+        for action in [
+            Action::Heartbeat { task: None },
+            Action::Prompt {
+                schedule: "daily",
+                prompt: "x",
+            },
+        ] {
+            assert_eq!(action.origin(), SessionOrigin::Heartbeat);
+        }
+    }
+
+    /// The run's never-list follows the service's: everything the service
+    /// may never get, but `ANDROMEDA_SESSION` (set here).
+    #[test]
+    fn the_never_list_follows_the_services() {
+        let paths = paths();
+        let action = Action::Heartbeat { task: None };
+        for name in launch::NEVER {
+            let mut model = model();
+            model.push((name.to_owned(), "x".to_owned()));
+            let refused = environment(&paths, &model, &[], &session(), &action);
+            assert!(refused.is_err(), "{name}");
+        }
     }
 
     /// The service's fixed variables, the session and surface, the run's
@@ -336,7 +452,7 @@ mod tests {
     fn the_environment_names_the_session_and_surface() {
         let paths = paths();
         let action = Action::Heartbeat { task: None };
-        let env = environment(&paths, &model(), &["OPENAI_API_KEY"], SESSION, &action).unwrap();
+        let env = environment(&paths, &model(), &["OPENAI_API_KEY"], &session(), &action).unwrap();
         assert_eq!(env["ANDROMEDA_SESSION"], SESSION);
         assert_eq!(env["ANDROMEDA_LISA_SURFACE"], "heartbeat");
         assert_eq!(env["ANTHROPIC_API_KEY"], "agw_run_token");
@@ -359,7 +475,7 @@ mod tests {
             schedule: "daily",
             prompt: "x",
         };
-        let env = environment(&paths, &model(), &[], SESSION, &prompt).unwrap();
+        let env = environment(&paths, &model(), &[], &session(), &prompt).unwrap();
         assert_eq!(env["ANDROMEDA_LISA_SURFACE"], "prompt");
     }
 
@@ -391,7 +507,7 @@ mod tests {
             let mut model = model();
             model.push((key.to_owned(), "x".to_owned()));
             assert_eq!(
-                environment(&paths, &model, &[], SESSION, &action),
+                environment(&paths, &model, &[], &session(), &action),
                 Err(expected),
                 "{key}"
             );
