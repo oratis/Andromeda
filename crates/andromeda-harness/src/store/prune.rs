@@ -119,6 +119,26 @@ impl GenerationStore {
         Ok(pruned)
     }
 
+    /// Remove a generation that was written but never became current: an
+    /// apply that stopped before its switch (T08 §4.8 steps 3–6). Refuses
+    /// the current, good and pinned generations and any not newer than
+    /// `current`.
+    ///
+    /// # Errors
+    /// The generation is protected or the removal failed.
+    pub fn discard(&self, _lock: &StoreLock, generation: GenerationId) -> Result<(), StoreError> {
+        let pointers = self.pointers()?;
+        if pointers.current.is_some_and(|c| generation <= c)
+            || pointers.good == Some(generation)
+            || pointers.pinned.contains(&generation)
+        {
+            return Err(StoreError::Invalid(format!(
+                "generation {generation} is not an unused new generation"
+            )));
+        }
+        self.remove_generation(generation)
+    }
+
     /// Rename the generation away (it is gone from then on), then remove
     /// it. A removal that fails here is retried and reported by
     /// [`Self::remove_leftovers`] in the same cleanup.
