@@ -682,8 +682,8 @@ fn a_change_digest_must_match_the_stored_change() {
 
 /// A plain Ring 2 change is rated L1 and applied by the capability store,
 /// so the isolation check does not apply to it. It used to be refused with
-/// `posture_violation`, because a brokered channel never meets L1. Until
-/// T02-10 implements the §4.10 table every change asks (row 9 will allow).
+/// `posture_violation`, because a brokered channel never meets L1. With
+/// the §4.10 table (T02-10) row 9 allows it.
 #[test]
 fn a_plain_ring2_change_is_not_refused_for_isolation() {
     let classification = json!({"ring":"ring2","direction":"neutral","kinds":["memory"],
@@ -706,12 +706,208 @@ fn a_plain_ring2_change_is_not_refused_for_isolation() {
     assert_eq!(
         (v.effect, v.risk, codes(&v)),
         (
-            Effect::Ask,
+            Effect::Allow,
             Some(andromeda_core::RiskLevel::L1Sandboxed),
-            vec!["needs_confirmation"]
+            vec![]
         ),
         "{v:?}"
     );
+}
+
+/// T02-10: the §4.10 table, row by row, for a change T08 stored with this
+/// classification (rows 1 and 2 are the risk floor and grant coverage).
+#[test]
+#[allow(clippy::too_many_lines)] // the §4.10 table, one row per line
+fn harness_changes_follow_the_three_ring_table() {
+    let run = |class: Value, principal: Principal, tainted: bool, separation: &str| {
+        let mut f = fixture();
+        f.principal = principal;
+        f.env.issued_to = principal;
+        let mut posture = posture_json("disposable", "enforced", &[]);
+        posture.principal_separation = serde_json::from_value(json!(separation)).unwrap();
+        f = f.with_posture(posture);
+        if tainted {
+            f.taint
+                .record(
+                    serde_json::from_value(
+                        json!({"kind":"web","reference":"https://x","call":null,"at":now()}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let mut harness = grant(
+            210,
+            json!({"type":"harness","max_ring":"ring1","kinds":["memory","policy_rule","tool","package"],
+                   "allow_executable":true}),
+        );
+        harness.issued_to = principal;
+        f.env.grants.push(harness);
+        f.change = Some(stored_change(
+            SESSION.parse().unwrap(),
+            &"1".repeat(64),
+            andromeda_core::GenerationId::new(1).unwrap(),
+            serde_json::from_value(class.clone()).unwrap(),
+        ));
+        f.one(
+            json!({"kind":"harness_change","change":SESSION,"content_digest":"1".repeat(64),
+                     "classification":class}),
+        )
+    };
+    let class = |ring: &str,
+                 direction: &str,
+                 kind: &str,
+                 executable: bool,
+                 egress: &[&str],
+                 secrets: &[&str],
+                 packages: &[&str]| {
+        json!({"ring":ring,"direction":direction,"kinds":[kind],"executable":executable,
+               "adds_egress":egress,"adds_secret_refs":secrets,"packages":packages})
+    };
+    let h = Principal::Harness;
+    let plain2 = class("ring2", "neutral", "memory", false, &[], &[], &[]);
+    let loosen1 = class("ring1", "loosen", "policy_rule", false, &[], &[], &[]);
+    let tighten1 = class("ring1", "tighten", "policy_rule", false, &[], &[], &[]);
+    let exec2 = class("ring2", "neutral", "tool", true, &[], &[], &[]);
+    for (name, v, effect, want) in [
+        // Row 1.
+        (
+            "ring 0",
+            run(
+                class("ring0", "neutral", "memory", false, &[], &[], &[]),
+                h,
+                false,
+                "full",
+            ),
+            Effect::Deny,
+            "ring0_immutable",
+        ),
+        // Row 3: the operator's proposal, separated principals, even tainted and loosening.
+        (
+            "operator",
+            run(loosen1.clone(), Principal::Operator, true, "full"),
+            Effect::Allow,
+            "operator_proposed",
+        ),
+        // ... but not when principals share a uid.
+        (
+            "operator degraded",
+            run(loosen1.clone(), Principal::Operator, false, "degraded"),
+            Effect::Ask,
+            "ring1_loosen",
+        ),
+        // Row 4: Ring 1 in a tainted session, whatever the direction.
+        (
+            "ring 1 tainted",
+            run(tighten1.clone(), h, true, "full"),
+            Effect::Ask,
+            "tainted_session",
+        ),
+        // Row 5.
+        (
+            "ring 1 loosen",
+            run(loosen1, h, false, "full"),
+            Effect::Ask,
+            "ring1_loosen",
+        ),
+        // Row 6.
+        (
+            "ring 1 tighten",
+            run(tighten1, h, false, "full"),
+            Effect::Allow,
+            "",
+        ),
+        // Row 7, with `tainted_session` beside it when tainted.
+        (
+            "ring 2 executable",
+            run(exec2.clone(), h, false, "full"),
+            Effect::Ask,
+            "executable_content",
+        ),
+        (
+            "ring 2 executable tainted",
+            run(exec2, h, true, "full"),
+            Effect::Ask,
+            "tainted_session",
+        ),
+        // Row 8.
+        (
+            "adds egress",
+            run(
+                class(
+                    "ring2",
+                    "neutral",
+                    "memory",
+                    false,
+                    &["api.example.com"],
+                    &[],
+                    &[],
+                ),
+                h,
+                false,
+                "full",
+            ),
+            Effect::Ask,
+            "adds_egress",
+        ),
+        (
+            "adds secret",
+            run(
+                class(
+                    "ring2",
+                    "neutral",
+                    "memory",
+                    false,
+                    &[],
+                    &["github_token"],
+                    &[],
+                ),
+                h,
+                false,
+                "full",
+            ),
+            Effect::Ask,
+            "adds_secret_ref",
+        ),
+        (
+            "adds package",
+            run(
+                class("ring2", "neutral", "package", false, &[], &[], &["jq"]),
+                h,
+                false,
+                "full",
+            ),
+            Effect::Ask,
+            "adds_package",
+        ),
+        // Row 9, tainted or not.
+        (
+            "ring 2 plain",
+            run(plain2.clone(), h, false, "full"),
+            Effect::Allow,
+            "",
+        ),
+        (
+            "ring 2 plain tainted",
+            run(plain2, h, true, "full"),
+            Effect::Allow,
+            "",
+        ),
+    ] {
+        assert_eq!(v.effect, effect, "{name}: {v:?}");
+        if !want.is_empty() {
+            assert!(codes(&v).contains(&want), "{name}: {v:?}");
+        }
+    }
+    // An Ask on a change is always `always`: approving it never confirms
+    // anything for the session.
+    let v = run(
+        class("ring2", "neutral", "tool", true, &[], &[], &[]),
+        h,
+        false,
+        "full",
+    );
+    assert_eq!(v.newly_confirmed, vec![]);
 }
 
 #[test]
