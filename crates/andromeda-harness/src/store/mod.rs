@@ -17,13 +17,14 @@
 //!   generation whose objects do not match is corrupt and cannot be used.
 
 mod digest;
+mod factory;
 mod fsutil;
 mod generation;
 mod generations;
 mod objects;
 mod prune;
 
-pub use digest::{Digest, InvalidDigest, tree_digest};
+pub use digest::{Digest, InvalidDigest, TreeIndex, tree_digest};
 pub use generation::{
     Domain, Entry, EntryOp, MAX_PATH, Manifest, Meta, Source, VerifyCheck, VerifyResult, check_path,
 };
