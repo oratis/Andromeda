@@ -20,8 +20,9 @@ use andromeda_policy::{
 use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
-    GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
-    SessionDirs, SessionError, SessionService, SessionView, TaintInput, log_id,
+    GrantLending, IssueError, IssueRequest, Issued, KernelContext, NoSecrets, Ports, Requested,
+    SecretScan, SessionConfig, SessionDirs, SessionError, SessionService, SessionView, TaintAck,
+    TaintInput, log_id,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -205,8 +206,10 @@ struct Approvals {
     asked: Mutex<Vec<(andromeda_core::ApprovalId, ApprovalRequest)>>,
     status: Mutex<BTreeMap<andromeda_core::ApprovalId, ApprovalStatus>>,
     consumed: Mutex<Vec<andromeda_core::ApprovalId>>,
-    /// The broker refuses new requests (T04's `too_many_pending`).
+    /// The broker cannot take new requests (storage): 503.
     refuse: std::sync::atomic::AtomicBool,
+    /// The broker refuses to ask (F04 §3.4 cooldown): a Deny.
+    cooldown: std::sync::atomic::AtomicBool,
 }
 
 impl Approvals {
@@ -220,14 +223,25 @@ impl Approvals {
 }
 
 impl ApprovalPort for Approvals {
-    fn request(&self, req: ApprovalRequest) -> Result<andromeda_core::ApprovalId, String> {
-        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("too_many_pending".into());
-        }
-        let id = andromeda_core::ApprovalId::new();
-        self.asked.lock().unwrap().push((id, req));
-        self.decide(id, ApprovalStatus::Pending);
-        Ok(id)
+    fn request(
+        &self,
+        req: ApprovalRequest,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<Requested, String>> {
+        Box::pin(async move {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the broker is down".into());
+            }
+            if self.cooldown.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Requested::Refused {
+                    code: andromeda_policy::ReasonCode::ApprovalDenied,
+                    message: "denied a moment ago".into(),
+                });
+            }
+            let id = andromeda_core::ApprovalId::new();
+            self.asked.lock().unwrap().push((id, req));
+            self.decide(id, ApprovalStatus::Pending);
+            Ok(Requested::Asked(id))
+        })
     }
 
     fn view(&self, id: andromeda_core::ApprovalId) -> Option<ApprovalFacts> {
@@ -240,10 +254,13 @@ impl ApprovalPort for Approvals {
         })
     }
 
-    fn consume(&self, id: andromeda_core::ApprovalId) -> Result<(), String> {
+    fn consume(
+        &self,
+        id: andromeda_core::ApprovalId,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<(), String>> {
         self.consumed.lock().unwrap().push(id);
         self.decide(id, ApprovalStatus::Consumed);
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -283,6 +300,15 @@ impl Volume {
     }
 
     async fn run(&self, issuer: Arc<Issuer>, cfg: SessionConfig) -> Kernel {
+        self.run_with(issuer, cfg, Arc::new(NoSecrets)).await
+    }
+
+    async fn run_with(
+        &self,
+        issuer: Arc<Issuer>,
+        cfg: SessionConfig,
+        secrets: Arc<dyn SecretScan>,
+    ) -> Kernel {
         let settings = AuditSettings::default();
         std::fs::create_dir_all(self.audit_dir()).unwrap();
         let audit = open_audit(&self.audit_dir(), &settings, now()).unwrap();
@@ -321,6 +347,7 @@ impl Volume {
                 issuer,
                 approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
                 ctx: context(),
+                secrets,
             },
             cfg,
             index,
@@ -2090,6 +2117,7 @@ async fn a_lost_outcome_holds_a_subagent_only_for_its_time_limit() {
 }
 
 const NONE: [SessionId; 0] = [];
+const NO_SOURCES: [&str; 0] = [];
 
 fn hours(h: i64) -> DateTime<Utc> {
     now() + TimeDelta::hours(h)
@@ -2103,65 +2131,428 @@ fn sources(view: &andromeda_runtime::sessions::FullView) -> Vec<String> {
         .collect()
 }
 
-/// T03 §4.9.4 step 1: an expired session is closed by the kernel
-/// (`expired`) with its descendants. A Web root session (a `client_ref`
-/// and no parent) is kept and reported instead: closing it would let the
-/// next request under its reference start a new, untainted session. Its
-/// calls are refused while its envelope is expired.
+async fn create_ref_at(
+    k: &Kernel,
+    client_ref: &str,
+    at: DateTime<Utc>,
+) -> Result<(SessionId, bool), SessionError> {
+    let created = k
+        .svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: Some(client_ref.into()),
+            },
+            at,
+        )
+        .await?;
+    Ok((full(&created.view).id, created.new))
+}
+
+async fn taint_at(k: &Kernel, id: SessionId, reference: &str, at: DateTime<Utc>) -> TaintAck {
+    k.svc
+        .taint(Principal::Harness, id, vec![web_taint(reference)], at)
+        .await
+        .unwrap()
+}
+
+fn audit_records(vol: &Volume) -> Vec<serde_json::Value> {
+    std::fs::read_dir(vol.audit_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && !p.ends_with("anchors.jsonl"))
+        .flat_map(|p| {
+            fs_read(&p)
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn links_dir(vol: &Volume) -> PathBuf {
+    vol.paths.open_sessions().parent().unwrap().join("links")
+}
+
+/// Option B (T03 §4.8, §4.9.4 step 1): an expired Web session (a
+/// `client_ref`, no parent) is closed by the kernel with its subagents
+/// first; the next `POST /v2/sessions` under the same reference creates a
+/// successor that starts with all of its taint, names it, and inherits no
+/// budget, grants or children. Both sides are in the audit.
 #[tokio::test]
-async fn maintain_closes_expired_sessions_but_keeps_web_roots() {
+async fn an_expired_web_session_is_continued_with_all_its_taint() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
-    let root = k.create(SessionOrigin::Interactive).await.unwrap();
-    let child = k.create(sub(root)).await.unwrap();
-    let (web, _) = k
-        .create_ref(SessionOrigin::Interactive, "web:conv_1")
-        .await
-        .unwrap();
-    k.svc
-        .taint(
-            Principal::Harness,
-            web,
-            vec![web_taint("https://a.test/")],
-            now(),
-        )
-        .await
-        .unwrap();
+    let (web, _) = create_ref_at(&k, "web:conv_1", now()).await.unwrap();
+    let child = k.create(sub(web)).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    taint_at(&k, web, "https://b.test/", now()).await;
+    // Reaches `web` through upward propagation.
+    taint_at(&k, child, "https://c.test/", now()).await;
     let report = k.svc.maintain(minutes(5)).await.unwrap();
-    assert_eq!(
-        report,
-        andromeda_runtime::sessions::MaintainReport::default()
-    );
+    assert_eq!(report.expired, NONE);
     // Interactive envelopes last 12 hours.
     let report = k.svc.maintain(hours(13)).await.unwrap();
-    assert!(report.expired.contains(&root), "{report:?}");
-    assert_eq!(report.expired_kept, [web]);
-    assert_eq!(report.idle_closed, NONE);
-    // The kept session left memory (step 5) and loads again below.
-    assert_eq!(report.evicted, [web]);
-    assert_eq!(k.svc.open_sessions(), BTreeSet::from([web]));
-    let r = k.view(root).await;
-    assert_eq!(r.closed.unwrap().reason, CloseReason::Expired);
+    assert!(report.expired.contains(&web), "{report:?}");
+    assert_eq!(k.svc.open_sessions(), BTreeSet::new());
     assert_eq!(k.view(child).await.state, "closed");
-    let decision = k
-        .svc
-        .authorize(
-            Principal::Harness,
-            web,
-            request(CallId::new(), json!([execute(&["test"], "none")])),
-            hours(13),
-        )
+    assert_eq!(
+        k.view(web).await.closed.unwrap().reason,
+        CloseReason::Expired
+    );
+    let (next, new) = create_ref_at(&k, "web:conv_1", hours(13)).await.unwrap();
+    assert!(new);
+    assert_ne!(next, web);
+    let (fresh, _) = create_ref_at(&k, "web:other", hours(13)).await.unwrap();
+    let n = k.view(next).await;
+    let f = k.view(fresh).await;
+    assert_eq!(
+        sources(&n),
+        ["https://a.test/", "https://b.test/", "https://c.test/"]
+    );
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.children, NONE);
+    // A new conversation's budget and grants, nothing carried over.
+    assert_eq!(n.budget, f.budget);
+    assert_eq!(n.envelope.grants.len(), f.envelope.grants.len());
+    assert_eq!((n.usage.clone(), n.calls_total), (Usage::default(), 0));
+    assert_eq!(f.predecessor, None);
+    assert_eq!(sources(&f), NO_SOURCES);
+    assert_eq!(k.view(web).await.successor, Some(next));
+    // The reference names the successor now.
+    assert_eq!(
+        create_ref_at(&k, "web:conv_1", hours(13)).await.unwrap(),
+        (next, false)
+    );
+    k.stop().await;
+    let audit = audit_records(&vol);
+    let created = audit
+        .iter()
+        .find(|r| r["kind"] == "session.created" && r["session"] == json!(next))
+        .unwrap();
+    assert_eq!(created["data"]["predecessor"], json!(web));
+    assert_eq!(created["data"]["inherited_taint"], 3);
+    let closed = audit
+        .iter()
+        .find(|r| r["kind"] == "session.closed" && r["session"] == json!(web))
+        .unwrap();
+    assert_eq!(closed["data"]["reason"], "expired");
+    assert_eq!(closed["data"]["client_ref"], "web:conv_1");
+    // Everything is read back from the logs after a restart.
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(sources(&n).len(), 3);
+    k.stop().await;
+}
+
+/// The link is written before the predecessor's `closed` record and
+/// outlives its log: a restart, and the retention that deletes the closed
+/// session, change nothing; the successor still starts tainted.
+#[tokio::test]
+async fn the_link_is_written_first_and_outlives_the_closed_log() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_2", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    // The `closed` write fails: the link is already there, the session
+    // is still open (and still holds its reference).
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|f| f.step == "expire" && f.session == Some(web)),
+        "{report:?}"
+    );
+    let link = k.dirs.read_link("web:conv_2").unwrap().unwrap();
+    assert_eq!(link.predecessor, Some(web));
+    assert!(k.svc.open_sessions().contains(&web));
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let r = k.svc.maintain(hours(13)).await.unwrap();
+            if r.failed.is_empty() {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
+    assert_eq!(report.expired, [web]);
+    k.stop().await;
+    // Eight days later the closed session is gone; its link is not.
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let later = hours(13) + TimeDelta::days(8);
+    assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [web]);
+    let (next, new) = create_ref_at(&k, "web:conv_2", later).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(sources(&n), ["https://a.test/"]);
+    assert_eq!(n.predecessor, Some(web));
+    k.stop().await;
+}
+
+/// Fail closed: a link that cannot be read (garbage, or no permission)
+/// refuses the successor with a storage error (503) and creates nothing;
+/// a reference with no link at all is a new conversation and starts clean.
+#[tokio::test]
+async fn a_link_that_cannot_be_read_refuses_the_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_3", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc.maintain(hours(13)).await.unwrap();
+    let link = std::fs::read_dir(links_dir(&vol))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let good = std::fs::read(&link).unwrap();
+    std::fs::write(&link, b"{\"v\":1,").unwrap();
+    assert!(matches!(
+        create_ref_at(&k, "web:conv_3", hours(13)).await,
+        Err(SessionError::Store(_))
+    ));
+    assert_eq!(k.svc.open_sessions(), BTreeSet::new());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&link, &good).unwrap();
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway; everyone else gets an I/O error.
+        if std::fs::read(&link).is_err() {
+            assert!(matches!(
+                create_ref_at(&k, "web:conv_3", hours(13)).await,
+                Err(SessionError::Store(_))
+            ));
+            assert_eq!(k.svc.open_sessions(), BTreeSet::new());
+        }
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(&link, &good).unwrap();
+    let (next, _) = create_ref_at(&k, "web:conv_3", hours(13)).await.unwrap();
+    assert_eq!(sources(&k.view(next).await), ["https://a.test/"]);
+    let (other, _) = create_ref_at(&k, "web:conv_4", hours(13)).await.unwrap();
+    let o = k.view(other).await;
+    assert_eq!(sources(&o), NO_SOURCES);
+    assert_eq!(o.predecessor, None);
+    k.stop().await;
+}
+
+/// Every Web reference has a link from its first session's creation on,
+/// so a missing one was deleted by an operator, which restarts the
+/// conversation clean (T03 §4.8): late taint of the closed session stays
+/// in its own log, passes nothing on and makes no link; the next session
+/// under the reference starts clean.
+#[tokio::test]
+async fn a_deleted_link_restarts_the_conversation_clean() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_16", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc
+        .close(Principal::Harness, web, None, now())
         .await
         .unwrap();
-    assert_eq!(decision.effect, Effect::Deny);
-    assert_eq!(codes(&decision), ["envelope_expired"]);
-    // The reference still names the tainted session.
-    let (again, new) = k
-        .create_ref(SessionOrigin::Interactive, "web:conv_1")
+    assert!(k.dirs.read_link("web:conv_16").unwrap().is_some());
+    for link in std::fs::read_dir(links_dir(&vol)).unwrap() {
+        std::fs::remove_file(link.unwrap().path()).unwrap();
+    }
+    let late = taint_at(&k, web, "https://late.test/", now()).await;
+    assert_eq!(late.propagated_to, NONE);
+    assert_eq!(k.dirs.read_link("web:conv_16").unwrap(), None);
+    assert_eq!(
+        sources(&k.view(web).await),
+        ["https://a.test/", "https://late.test/"]
+    );
+    let (next, new) = create_ref_at(&k, "web:conv_16", now()).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(sources(&n), NO_SOURCES);
+    assert_eq!(n.predecessor, None);
+    // It is the reference's first session again: the link is its marker.
+    let marker = k.dirs.read_link("web:conv_16").unwrap().unwrap();
+    assert_eq!((marker.predecessor, marker.successor), (None, Some(next)));
+    k.stop().await;
+}
+
+/// Late taint of an expired session is never dropped: before a successor
+/// exists the link takes it, after that the successor gets it too
+/// (`via_predecessor`); when the successor expires in turn, the next one
+/// starts with everything.
+#[tokio::test]
+async fn late_taint_of_an_expired_session_reaches_its_successors() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_5", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc.maintain(hours(13)).await.unwrap();
+    taint_at(&k, web, "https://late1.test/", hours(13)).await;
+    let (next, _) = create_ref_at(&k, "web:conv_5", hours(13)).await.unwrap();
+    assert_eq!(
+        sources(&k.view(next).await),
+        ["https://a.test/", "https://late1.test/"]
+    );
+    let ack = taint_at(&k, web, "https://late2.test/", hours(14)).await;
+    assert_eq!(ack.propagated_to, [next]);
+    assert_eq!(
+        sources(&k.view(next).await),
+        [
+            "https://a.test/",
+            "https://late1.test/",
+            "https://late2.test/"
+        ]
+    );
+    let log = fs_read(&k.dirs.open_dir(next).join("events.jsonl"));
+    assert!(
+        log.contains(&format!("\"via_predecessor\":\"{web}\"")),
+        "{log}"
+    );
+    // The successor expires too; its own successor gets the whole chain.
+    let report = k.svc.maintain(hours(26)).await.unwrap();
+    assert_eq!(report.expired, [next]);
+    taint_at(&k, web, "https://late3.test/", hours(26)).await;
+    let (third, _) = create_ref_at(&k, "web:conv_5", hours(26)).await.unwrap();
+    let t = k.view(third).await;
+    assert_eq!(t.predecessor, Some(next));
+    assert_eq!(
+        sources(&t),
+        [
+            "https://a.test/",
+            "https://late1.test/",
+            "https://late2.test/",
+            "https://late3.test/"
+        ]
+    );
+    k.stop().await;
+}
+
+/// Coordinator (review of option B): a `client_ref` names one
+/// conversation, so whatever closed its session (the harness, the
+/// operator, expiry), the next session under it inherits all of the
+/// taint. Only a new reference starts clean.
+#[tokio::test]
+async fn any_close_hands_the_taint_on() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _) = create_ref_at(&k, "web:conv_6", now()).await.unwrap();
+    taint_at(&k, first, "https://a.test/", now()).await;
+    k.svc
+        .close(Principal::Harness, first, None, now())
         .await
         .unwrap();
-    assert_eq!((again, new), (web, false));
-    assert_eq!(sources(&k.view(web).await), ["https://a.test/"]);
+    let (second, new) = create_ref_at(&k, "web:conv_6", now()).await.unwrap();
+    assert!(new);
+    let s2 = k.view(second).await;
+    assert_eq!(s2.predecessor, Some(first));
+    assert_eq!(sources(&s2), ["https://a.test/"]);
+    taint_at(&k, second, "https://b.test/", now()).await;
+    k.svc
+        .close(Principal::Operator, second, None, now())
+        .await
+        .unwrap();
+    // Late taint after a harness close still reaches the conversation.
+    taint_at(&k, first, "https://late.test/", now()).await;
+    let (third, _) = create_ref_at(&k, "web:conv_6", now()).await.unwrap();
+    let s3 = k.view(third).await;
+    assert_eq!(s3.predecessor, Some(second));
+    assert_eq!(
+        sources(&s3),
+        ["https://a.test/", "https://b.test/", "https://late.test/"]
+    );
+    assert_eq!(
+        k.view(first).await.closed.unwrap().reason,
+        CloseReason::Harness
+    );
+    let (other, _) = create_ref_at(&k, "web:conv_6b", now()).await.unwrap();
+    assert_eq!(sources(&k.view(other).await), NO_SOURCES);
+    k.stop().await;
+}
+
+/// Fail closed: a Web session whose log fails a check cannot hand on its
+/// taint, so the next session under its reference starts with an
+/// `unknown` source naming it, never clean.
+#[tokio::test]
+async fn a_corrupt_web_session_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_7", now()).await.unwrap();
+    k.stop().await;
+    // Another key: the envelope no longer verifies, the session is corrupt.
+    let k = vol.run(Issuer::new(8), SessionConfig::default()).await;
+    let (next, new) = create_ref_at(&k, "web:conv_7", now()).await.unwrap();
+    assert!(new);
+    assert!(matches!(
+        k.svc.get(Principal::Operator, web, 20).await.unwrap(),
+        SessionView::Corrupt { .. }
+    ));
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.taint.sources.len(), 1);
+    assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown);
+    assert!(n.taint.sources[0].reference.contains(&web.to_string()));
+    k.stop().await;
+}
+
+/// A create under the reference of an expired session never gets that
+/// session back: it closes it (with its link) and creates the successor.
+/// Creates racing each other and `maintain` make exactly one successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creates_racing_an_expiry_make_one_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    for round in 0..4 {
+        let r = format!("web:race{round}");
+        let (web, _) = create_ref_at(&k, &r, now()).await.unwrap();
+        let child = k.create(sub(web)).await.unwrap();
+        taint_at(&k, child, "https://a.test/", now()).await;
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let svc = k.svc.clone();
+            let r = r.clone();
+            tasks.push(tokio::spawn(async move {
+                let created = svc
+                    .create(
+                        Principal::Harness,
+                        CreateSession {
+                            origin: SessionOrigin::Interactive,
+                            requested_mode: None,
+                            client_ref: Some(r),
+                        },
+                        hours(13),
+                    )
+                    .await
+                    .unwrap();
+                (full(&created.view).id, created.new)
+            }));
+        }
+        if round % 2 == 0 {
+            k.svc.maintain(hours(13)).await.unwrap();
+        }
+        let mut got = Vec::new();
+        for t in tasks {
+            got.push(t.await.unwrap());
+        }
+        let ids: BTreeSet<SessionId> = got.iter().map(|g| g.0).collect();
+        assert_eq!(ids.len(), 1, "round {round}: {got:?}");
+        let next = *ids.first().unwrap();
+        assert_ne!(next, web);
+        assert_eq!(got.iter().filter(|g| g.1).count(), 1, "round {round}");
+        assert_eq!(
+            k.view(web).await.closed.unwrap().reason,
+            CloseReason::Expired
+        );
+        assert_eq!(k.view(child).await.state, "closed");
+        assert_eq!(sources(&k.view(next).await), ["https://a.test/"]);
+        assert!(!k.svc.open_sessions().contains(&web));
+    }
     k.stop().await;
 }
 
@@ -2400,5 +2791,1022 @@ async fn retention_skips_a_log_the_writer_still_holds() {
     k.writer.remove_log(log_id(id)).await.unwrap();
     assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [id]);
     assert!(!k.dirs.closed_dir(id).exists());
+    k.stop().await;
+}
+
+/// T04-10: a broker that will not ask (F04 §3.4: the cooldown after a
+/// person refused the same actions, or the caps) makes the call a Deny
+/// with its reason, not a 503, and no approval is named.
+#[tokio::test]
+async fn a_refused_approval_request_denies_the_call() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.approvals
+        .cooldown
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let decision = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([execute(&["test"], "full")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decision.effect, Effect::Deny);
+    assert!(
+        codes(&decision).contains(&"approval_denied".to_owned()),
+        "{decision:?}"
+    );
+    assert_eq!(decision.approval, None);
+    assert_eq!(decision.constraints, None);
+    k.stop().await;
+}
+
+fn taint_refs(view: &andromeda_runtime::sessions::FullView) -> Vec<String> {
+    view.taint
+        .sources
+        .iter()
+        .map(|s| s.reference.clone())
+        .collect()
+}
+
+/// Pretends one secret is stored: `openai_api_key`.
+struct OneSecret;
+
+const LEAKED: &str = "sk-live-0123456789abcdef";
+
+impl SecretScan for OneSecret {
+    fn secrets_in(&self, text: &str) -> Vec<String> {
+        if text.contains(LEAKED) {
+            vec!["openai_api_key".into()]
+        } else {
+            vec![]
+        }
+    }
+}
+
+/// T04-5, T03 §4.13: harness text that contains a stored secret (taint
+/// reference, call summary, outcome error and evidence, close message) is
+/// replaced by `[REDACTED:<name>]` before it reaches a session log, the
+/// audit chain or an approval request; the value is nowhere on disk.
+#[tokio::test]
+async fn stored_secrets_never_reach_the_logs_or_the_audit() {
+    let vol = Volume::new();
+    let k = vol
+        .run_with(
+            Issuer::new(7),
+            SessionConfig::default(),
+            Arc::new(OneSecret),
+        )
+        .await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            id,
+            vec![web_taint(&format!("https://x.test/?key={LEAKED}"))],
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(taint_refs(&k.view(id).await), ["[REDACTED:openai_api_key]"]);
+    let call = CallId::new();
+    let mut req = request(call, json!([execute(&["test"], "full")]));
+    req.summary = format!("export KEY={LEAKED}");
+    k.svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    let asked = k.approvals.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|(_, a)| !a.summary.contains(LEAKED)));
+    let mut out = report(call, OutcomeStatus::Failed);
+    out.error = Some(format!("401 for key {LEAKED}"));
+    out.evidence = vec![andromeda_core::Evidence {
+        kind: "log".into(),
+        summary: format!("token={LEAKED}"),
+        attributes: BTreeMap::from([("header".into(), format!("Bearer {LEAKED}"))]),
+    }];
+    k.svc
+        .record_outcome(Principal::Harness, id, out, now())
+        .await
+        .unwrap();
+    k.svc
+        .close(
+            Principal::Harness,
+            id,
+            Some(format!("leaked {LEAKED}")),
+            now(),
+        )
+        .await
+        .unwrap();
+    let v = k.view(id).await;
+    assert_eq!(
+        v.closed.unwrap().message.as_deref(),
+        Some("[REDACTED:openai_api_key]")
+    );
+    k.stop().await;
+    let mut seen = 0;
+    for entry in walk(vol.dir.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).into_owned();
+        assert!(
+            !text.contains(LEAKED),
+            "{} holds the secret",
+            entry.display()
+        );
+        seen += text.matches("[REDACTED:openai_api_key]").count();
+    }
+    assert!(seen >= 6, "{seen}");
+}
+
+/// Review (#218): input stored as it is (a call's actions and tool, a
+/// `client_ref`, an origin's name, an outcome's execution ID) is refused
+/// with 400 when it carries a stored secret, before anything is written;
+/// the value is nowhere on disk afterwards.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "each refused field in turn")]
+async fn stored_secrets_in_actions_and_identifiers_are_refused() {
+    let vol = Volume::new();
+    let k = vol
+        .run_with(
+            Issuer::new(7),
+            SessionConfig::default(),
+            Arc::new(OneSecret),
+        )
+        .await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let refused = |r: Result<_, SessionError>| {
+        let message = match r {
+            Err(SessionError::BadRequest(m)) => m,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert!(
+            message.contains("openai_api_key") && !message.contains(LEAKED),
+            "{message}"
+        );
+    };
+    // An execution with the secret in its arguments, in its environment,
+    // or in the tool's name.
+    let mut args = request(
+        CallId::new(),
+        json!([execute(&["--token", LEAKED], "none")]),
+    );
+    args.summary = "run".into();
+    refused(
+        k.svc
+            .authorize(Principal::Harness, id, args, now())
+            .await
+            .map(|_| ()),
+    );
+    let mut env = execute(&["test"], "none");
+    env["env"] = json!({"mode":"explicit","vars":{"OPENAI_API_KEY": LEAKED}});
+    refused(
+        k.svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(CallId::new(), json!([env])),
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    let mut tool = request(CallId::new(), json!([execute(&["test"], "none")]));
+    tool.tool = format!("bash-{LEAKED}");
+    refused(
+        k.svc
+            .authorize(Principal::Harness, id, tool, now())
+            .await
+            .map(|_| ()),
+    );
+    // A client_ref, and a task origin's reference.
+    refused(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: Some(format!("web:{LEAKED}")),
+                },
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    refused(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: serde_json::from_value(json!({"origin":"task","external_ref": LEAKED}))
+                        .unwrap(),
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .map(|_| ()),
+    );
+    // An outcome's execution ID.
+    let call = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let mut out = report(call, OutcomeStatus::Succeeded);
+    out.exec = Some(format!("x-{LEAKED}"));
+    refused(
+        k.svc
+            .record_outcome(Principal::Harness, id, out, now())
+            .await
+            .map(|_| ()),
+    );
+    k.stop().await;
+    for entry in walk(vol.dir.path()) {
+        let text = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).into_owned();
+        assert!(
+            !text.contains(LEAKED),
+            "{} holds the secret",
+            entry.display()
+        );
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Review blocker 1 (#208): a subagent closed with its expired Web root
+/// still receives late taint (a tool result after the close); it reaches
+/// the link before a successor exists and the successor afterwards.
+#[tokio::test]
+async fn late_taint_on_a_closed_child_reaches_the_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    let child = k.create(sub(web)).await.unwrap();
+    k.svc.maintain(hours(13)).await.unwrap();
+    assert_eq!(k.view(child).await.state, "closed");
+    taint_at(&k, child, "https://late-child.test/", hours(13)).await;
+    let (next, _) = create_ref_at(&k, "web:conv_9", hours(13)).await.unwrap();
+    assert_eq!(sources(&k.view(next).await), ["https://late-child.test/"]);
+    let ack = taint_at(&k, child, "https://late-child2.test/", hours(14)).await;
+    assert!(ack.propagated_to.contains(&next), "{ack:?}");
+    assert_eq!(
+        sources(&k.view(next).await),
+        ["https://late-child.test/", "https://late-child2.test/"]
+    );
+    k.stop().await;
+}
+
+/// Review blocker 2 (#208): a Web session whose log fails its chain at
+/// startup, or whose directory is gone without a closed copy, gives its
+/// reference an `unknown` source before the reference is free: the next
+/// session there never starts clean.
+#[tokio::test]
+async fn a_web_session_lost_at_startup_or_at_load_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_10", now()).await.unwrap();
+    for host in ["a", "b", "c"] {
+        taint_at(&k, web, &format!("https://{host}.test/"), now()).await;
+    }
+    let log = k.dirs.open_dir(web).join("events.jsonl");
+    k.stop().await;
+    // A changed record in the middle: the chain fails from there on.
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("https://b.test/", "https://x.test/", 1)).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(!k.svc.open_sessions().contains(&web));
+    let (next, new) = create_ref_at(&k, "web:conv_10", now()).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown, "{:?}", n.taint);
+
+    // At load: the directory of an evicted Web session vanished.
+    let (gone, _) = create_ref_at(&k, "web:conv_11", now()).await.unwrap();
+    assert_eq!(k.svc.maintain(minutes(11)).await.unwrap().evicted.len(), 2);
+    std::fs::remove_dir_all(k.dirs.open_dir(gone)).unwrap();
+    let (after, new) = create_ref_at(&k, "web:conv_11", minutes(12)).await.unwrap();
+    assert!(new);
+    let a = k.view(after).await;
+    assert_eq!(a.predecessor, Some(gone));
+    assert_eq!(a.taint.sources[0].kind, TaintKind::Unknown);
+    // The view names both sides (T03-10 locks the whole DTO).
+    let shown = serde_json::to_value(&a).unwrap();
+    assert!(shown.get("predecessor").is_some() && shown.get("successor").is_some());
+    k.stop().await;
+}
+
+// --- T03-10: the wire of the six session endpoints -----------------------
+
+/// A fixed call ID (T03 §4.8's example), so the goldens need no name for it.
+const CALL: &str = "7979a783-3202-4c37-81e0-5504bb5f6049";
+/// The call a child's taint source names.
+const READ_CALL: &str = "0b6c5a1e-2f3d-4e5f-9a7b-8c9d0e1f2a3b";
+
+/// What a run draws at random, named in the goldens: an ID (or a chain
+/// hash) as `"<name>"`; an envelope (T01, pinned in core) as `"<name>"`
+/// where a body holds exactly its own serialization's bytes.
+#[derive(Default)]
+struct Names {
+    envelopes: Vec<(String, String)>,
+    ids: Vec<(String, String)>,
+}
+
+impl Names {
+    fn id(&mut self, id: &impl std::fmt::Display, name: &str) {
+        self.ids
+            .push((format!("\"{id}\""), format!("\"<{name}>\"")));
+    }
+
+    fn envelope(&mut self, envelope: &Envelope, name: &str) {
+        self.envelopes.push((
+            serde_json::to_string(envelope).unwrap(),
+            format!("\"<{name}>\""),
+        ));
+    }
+
+    /// The exact bytes `value` serializes to (the type itself, never a
+    /// `Value`, which would sort the keys), with the names put in.
+    fn body(&self, value: &impl serde::Serialize) -> String {
+        self.text(serde_json::to_string(value).unwrap())
+    }
+
+    fn text(&self, mut text: String) -> String {
+        // Envelopes first: they hold IDs of their own.
+        for (actual, name) in self.envelopes.iter().chain(&self.ids) {
+            text = text.replace(actual.as_str(), name);
+        }
+        text
+    }
+
+    /// A handwritten request with the names taken out again.
+    fn fill(&self, request: &str) -> Vec<u8> {
+        let mut text = request.to_owned();
+        for (actual, name) in &self.ids {
+            text = text.replace(name.as_str(), actual);
+        }
+        text.into_bytes()
+    }
+}
+
+/// T03 §8: the wire goldens in `tests/golden/<file>`, one shape per line:
+/// `{"shape":"<what>","body":<body>}`, where `body` is verbatim what
+/// [`Names::body`] gives, so field names, order, nesting and every value
+/// are locked. To change them deliberately, run with `UPDATE_GOLDEN=1`,
+/// review the diff and update T03 §4.8 with it.
+fn assert_wire_golden(file: &str, shapes: &[(&str, String)]) {
+    use std::fmt::Write as _;
+    let mut rendered = String::new();
+    for (shape, body) in shapes {
+        let shape = serde_json::to_string(shape).unwrap();
+        writeln!(rendered, "{{\"shape\":{shape},\"body\":{body}}}").unwrap();
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(file);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &rendered).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "golden file {} is missing ({e}); run with UPDATE_GOLDEN=1 and review it",
+            path.display()
+        )
+    });
+    // Line by line first, so a failure names its shape.
+    let mut want = expected.lines();
+    for ((shape, _), got) in shapes.iter().zip(rendered.lines()) {
+        assert_eq!(
+            Some(got),
+            want.next(),
+            "{shape}: differs from {} (if intended, run with UPDATE_GOLDEN=1, review the diff \
+             and update T03 §4.8)",
+            path.display()
+        );
+    }
+    assert_eq!(rendered, expected, "{}", path.display());
+}
+
+/// T03 §4.8, §8: every response body of the six session endpoints from a
+/// real run, byte for byte against `tests/golden/session_endpoints.ndjson`,
+/// driven by handwritten request bodies that parse strictly. Also the
+/// verbatim `call` record of an allowed `Execute` (its `execute` set).
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one golden per endpoint reads better in one place
+async fn the_session_endpoints_answer_in_their_golden_shapes() {
+    use andromeda_runtime::sessions::wire::{
+        CloseBody, CloseResponse, CreateBody, EvidenceBody, OutcomeBody, SessionQuery,
+        SessionResponse, TaintBody, TaintSourceBody, parse,
+    };
+    let call: CallId = CALL.parse().unwrap();
+    let read_call: CallId = READ_CALL.parse().unwrap();
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut names = Names::default();
+    let mut shapes: Vec<(&str, String)> = Vec::new();
+
+    // POST /v2/sessions: 201, then 200 for the same `client_ref`.
+    let body: CreateBody = parse(
+        br#"{"origin":{"origin":"interactive"},"requested_mode":null,"client_ref":"lisa:sess_g"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        CreateBody {
+            origin: SessionOrigin::Interactive,
+            requested_mode: None,
+            client_ref: Some("lisa:sess_g".into()),
+        }
+    );
+    let created = k
+        .svc
+        .create(Principal::Harness, body.clone().into(), now())
+        .await
+        .unwrap();
+    assert!(created.new);
+    let view = full(&created.view);
+    let id = view.id;
+    names.envelope(&view.envelope, "envelope");
+    names.id(&id, "session");
+    for (i, grant) in view.envelope.grants.iter().enumerate() {
+        names.id(&grant.id, &format!("grant {i}"));
+    }
+    shapes.push((
+        "POST /v2/sessions 201",
+        names.body(&SessionResponse::from(&created.view)),
+    ));
+    let found = k
+        .svc
+        .create(Principal::Harness, body.into(), now())
+        .await
+        .unwrap();
+    assert!(!found.new);
+    assert_eq!(
+        names.body(&SessionResponse::from(&found.view)),
+        shapes[0].1,
+        "200 answers with the same session"
+    );
+
+    // POST /v2/sessions: a subagent of it.
+    let body: CreateBody =
+        parse(&names.fill(r#"{"origin":{"origin":"subagent","parent":"<session>"}}"#)).unwrap();
+    assert_eq!(body.origin, sub(id));
+    let child = k
+        .svc
+        .create(Principal::Harness, body.into(), now())
+        .await
+        .unwrap();
+    let child_view = full(&child.view);
+    names.envelope(&child_view.envelope, "child envelope");
+    names.id(&child_view.id, "child");
+    shapes.push((
+        "POST /v2/sessions 201 (subagent)",
+        names.body(&SessionResponse::from(&child.view)),
+    ));
+
+    // POST /v2/sessions/{id}/authorize: the T01 `Decision`.
+    let body: CallRequest = parse(
+        br#"{"call":"7979a783-3202-4c37-81e0-5504bb5f6049","tool":"bash","summary":"run the tests",
+        "input_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "actions":[{"kind":"execute","program":"cargo","args":["test"],"cwd":"/workspace",
+        "env":{"mode":"minimal"},"network":"none","write_roots":[],"limits":{"wall_seconds":60,
+        "cpu_seconds":null,"memory_bytes":null,"max_processes":null,"output_bytes":1024}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(body, request(call, json!([execute(&["test"], "none")])));
+    let decision = k
+        .svc
+        .authorize(Principal::Harness, id, body, now())
+        .await
+        .unwrap();
+    assert_eq!(decision.effect, Effect::Allow);
+    shapes.push((
+        "POST /v2/sessions/{id}/authorize 200 (allow)",
+        names.body(&decision),
+    ));
+    // Its `call` record, verbatim as on disk, `execute` set (T03 §4.3.2).
+    k.writer.flush().await.unwrap();
+    let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    let line = log
+        .lines()
+        .find(|l| l.contains(r#""rec":{"type":"call""#))
+        .unwrap();
+    let prev = serde_json::from_str::<serde_json::Value>(line).unwrap()["prev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    names.id(&prev, "prev");
+    shapes.push(("session log: call record", names.text(line.to_owned())));
+
+    // POST /v2/sessions/{id}/outcomes
+    let body: OutcomeBody = parse(
+        br#"{"call":"7979a783-3202-4c37-81e0-5504bb5f6049","status":"succeeded",
+        "started_at":"2026-12-03T01:00:00Z","finished_at":"2026-12-03T01:00:32Z","exec":"5be1c0de",
+        "exit_code":0,"output_bytes":5120,"output_digest":"9f86d081","error":null,
+        "evidence":[{"kind":"test_report","summary":"212 passed","attributes":{"runner":"cargo"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        OutcomeBody {
+            call,
+            status: OutcomeStatus::Succeeded,
+            started_at: Some(now()),
+            finished_at: Some(now() + TimeDelta::seconds(32)),
+            exec: Some("5be1c0de".into()),
+            exit_code: Some(0),
+            output_bytes: Some(5120),
+            output_digest: Some("9f86d081".into()),
+            error: None,
+            evidence: vec![EvidenceBody {
+                kind: "test_report".into(),
+                summary: "212 passed".into(),
+                attributes: [("runner".to_owned(), "cargo".to_owned())].into(),
+            }],
+        }
+    );
+    let ack = k
+        .svc
+        .record_outcome(Principal::Harness, id, body.into(), now())
+        .await
+        .unwrap();
+    shapes.push(("POST /v2/sessions/{id}/outcomes 200", names.body(&ack)));
+
+    // POST /v2/sessions/{id}/taint, on the child: passed up to its parent.
+    let body: TaintBody = parse(
+        br#"{"sources":[{"kind":"web","reference":"https://example.com/post/1",
+        "call":"0b6c5a1e-2f3d-4e5f-9a7b-8c9d0e1f2a3b"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        TaintBody {
+            sources: vec![TaintSourceBody {
+                kind: TaintKind::Web,
+                reference: "https://example.com/post/1".into(),
+                call: Some(read_call),
+            }],
+        }
+    );
+    let ack = k
+        .svc
+        .taint(Principal::Harness, child_view.id, body.into(), now())
+        .await
+        .unwrap();
+    shapes.push(("POST /v2/sessions/{id}/taint 200", names.body(&ack)));
+
+    // GET /v2/sessions/{id}?calls=1
+    let query = SessionQuery { calls: Some(1) };
+    let got = k
+        .svc
+        .get(Principal::Harness, id, query.calls())
+        .await
+        .unwrap();
+    shapes.push((
+        "GET /v2/sessions/{id}?calls=1 200",
+        names.body(&SessionResponse::from(&got)),
+    ));
+
+    // POST /v2/sessions/{id}/authorize: an `Ask` names its approval.
+    let body: CallRequest = parse(
+        br#"{"call":"c4a1b2c3-d4e5-4f60-8a7b-9c0d1e2f3a4b","tool":"web_fetch",
+        "summary":"fetch the page",
+        "input_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "actions":[{"kind":"network_request","host":"api.example.com","port":443}]}"#,
+    )
+    .unwrap();
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, body, now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    names.id(&asked.approval.unwrap(), "approval");
+    shapes.push((
+        "POST /v2/sessions/{id}/authorize 200 (ask)",
+        names.body(&asked),
+    ));
+
+    // POST /v2/sessions/{id}/close, twice (idempotent: no audit_seq).
+    let body: CloseBody = parse(br#"{"message":"done"}"#).unwrap();
+    assert_eq!(body.message.as_deref(), Some("done"));
+    for shape in [
+        "POST /v2/sessions/{id}/close 200",
+        "POST /v2/sessions/{id}/close 200 (again)",
+    ] {
+        let ack = k
+            .svc
+            .close(Principal::Harness, id, body.message.clone(), now())
+            .await
+            .unwrap();
+        shapes.push((shape, names.body(&CloseResponse::from(ack))));
+    }
+    let closed = k.svc.get(Principal::Operator, id, 20).await.unwrap();
+    shapes.push((
+        "GET /v2/sessions/{id} 200 (closed)",
+        names.body(&SessionResponse::from(&closed)),
+    ));
+    // A session closed as corrupt is its id only (T03 §4.3.4): one whose
+    // envelope this kernel did not sign, found at the next start.
+    let lost = k.create(SessionOrigin::Interactive).await.unwrap();
+    names.id(&lost, "corrupt");
+    k.stop().await;
+    let k = vol.run(Issuer::new(8), SessionConfig::default()).await;
+    let corrupt = k.svc.get(Principal::Operator, lost, 20).await.unwrap();
+    assert_eq!(corrupt, SessionView::Corrupt { id: lost });
+    shapes.push((
+        "GET /v2/sessions/{id} 200 (corrupt)",
+        names.body(&SessionResponse::from(&corrupt)),
+    ));
+    k.stop().await;
+    assert_wire_golden("session_endpoints.ndjson", &shapes);
+}
+
+/// T03 §4.8: request bodies reject unknown fields at every level (and the
+/// kernel's own fields, such as a taint source's `at`) with 400
+/// `bad_request`; `calls` is clamped.
+#[test]
+#[allow(clippy::too_many_lines)] // every request type in one place
+fn the_session_requests_parse_strictly() {
+    use andromeda_runtime::sessions::wire::{
+        CloseBody, CreateBody, OutcomeBody, SessionQuery, TaintBody, parse,
+    };
+    fn refused<T: serde::de::DeserializeOwned + std::fmt::Debug>(body: &serde_json::Value) {
+        let e = parse::<T>(&serde_json::to_vec(body).unwrap()).unwrap_err();
+        assert_eq!((e.status, e.code), (400, "bad_request"), "{body}");
+        assert!(e.message.starts_with("bad request: "), "{}", e.message);
+    }
+    let create: CreateBody = serde_json::from_value(json!({"origin":{"origin":"interactive"},
+        "requested_mode":"auto","client_ref":"lisa:sess_8f2a"}))
+    .unwrap();
+    assert_eq!(create.client_ref.as_deref(), Some("lisa:sess_8f2a"));
+    let create: CreateBody =
+        serde_json::from_value(json!({"origin":{"origin":"interactive"}})).unwrap();
+    assert_eq!((create.requested_mode, create.client_ref), (None, None));
+    refused::<CreateBody>(&json!({"origin":{"origin":"interactive"},"budget":{}}));
+    // Nested: the origin, either kind.
+    refused::<CreateBody>(&json!({"origin":{"origin":"interactive","x":1}}));
+    refused::<CreateBody>(&json!({"origin":{"origin":"subagent","parent":SessionId::new(),"x":1}}));
+
+    let taint = json!({"sources":[{"kind":"web","reference":"https://example.com/post/1"}]});
+    assert_eq!(
+        serde_json::from_value::<TaintBody>(taint)
+            .unwrap()
+            .sources
+            .len(),
+        1
+    );
+    refused::<TaintBody>(&json!({"sources":[{"kind":"web",
+        "reference":"x","at":"2026-12-03T01:00:00Z"}]}));
+    refused::<TaintBody>(&json!({"sources":[],"x":1}));
+
+    let outcome = json!({"call":CallId::new(),"status":"succeeded","started_at":"2026-12-03T15:21:07Z",
+        "finished_at":"2026-12-03T15:21:39Z","exec":"5be1","exit_code":0,"output_bytes":5120,
+        "output_digest":"9f86","error":null,
+        "evidence":[{"kind":"test_report","summary":"212 passed","attributes":{"runner":"cargo"}}]});
+    let parsed: OutcomeBody = serde_json::from_value(outcome.clone()).unwrap();
+    assert_eq!(parsed.evidence.len(), 1);
+    let mut extra = outcome.clone();
+    extra["authorized"] = json!(true);
+    refused::<OutcomeBody>(&extra);
+    // Nested: an evidence item (v1 `Evidence` itself would take it).
+    let mut extra = outcome;
+    extra["evidence"][0]["x"] = json!(1);
+    assert!(
+        serde_json::from_value::<andromeda_core::Evidence>(extra["evidence"][0].clone()).is_ok()
+    );
+    refused::<OutcomeBody>(&extra);
+
+    // The authorize body is T01 `CallRequest`: strict at the top and in
+    // its actions.
+    let call = json!({"call":CallId::new(),"tool":"bash","summary":"s","input_digest":"e".repeat(64),
+        "actions":[execute(&["test"], "none")]});
+    assert!(serde_json::from_value::<CallRequest>(call.clone()).is_ok());
+    for at in ["", "/actions/0", "/actions/0/limits", "/actions/0/env"] {
+        let mut extra = call.clone();
+        extra.pointer_mut(at).unwrap()["x"] = json!(1);
+        refused::<CallRequest>(&extra);
+    }
+
+    assert_eq!(
+        serde_json::from_value::<CloseBody>(json!({})).unwrap(),
+        CloseBody::default()
+    );
+    refused::<CloseBody>(&json!({"reason":"x"}));
+    refused::<CloseBody>(&json!({"message":"x","reason":"x"}));
+    // Not JSON at all.
+    let not_json = parse::<CloseBody>(b"{").unwrap_err();
+    assert_eq!((not_json.status, not_json.code), (400, "bad_request"));
+
+    for (calls, want) in [(None, 20), (Some(0), 0), (Some(5), 5), (Some(10_000), 200)] {
+        assert_eq!(SessionQuery { calls }.calls(), want);
+    }
+    assert!(serde_json::from_value::<SessionQuery>(json!({"events":3})).is_err());
+}
+
+/// T03 §4.7.3: every service error's status and body (code, message and
+/// details), byte for byte against `tests/golden/session_errors.ndjson`.
+/// No message carries the issuer's text.
+#[test]
+#[allow(clippy::too_many_lines)] // the §4.7.3 table, one row per error
+fn session_errors_map_to_their_wire_codes() {
+    use andromeda_runtime::sessions::StoreError;
+    use andromeda_runtime::sessions::wire::WireError;
+    let sid: SessionId = "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10".parse().unwrap();
+    let call: CallId = CALL.parse().unwrap();
+    let store = |e: StoreError| SessionError::Store(e);
+    let cases: Vec<(&str, SessionError, u16, &str)> = vec![
+        (
+            "BadRequest",
+            SessionError::BadRequest("x".into()),
+            400,
+            "bad_request",
+        ),
+        ("Forbidden", SessionError::Forbidden, 403, "forbidden"),
+        ("NotFound", SessionError::NotFound(sid), 404, "not_found"),
+        (
+            "CallNotFound",
+            SessionError::CallNotFound(call),
+            404,
+            "not_found",
+        ),
+        (
+            "ParentUnavailable",
+            SessionError::ParentUnavailable(sid),
+            404,
+            "not_found",
+        ),
+        (
+            "CallConflict",
+            SessionError::CallConflict(call),
+            409,
+            "already_exists",
+        ),
+        (
+            "OutcomeConflict",
+            SessionError::OutcomeConflict(call),
+            409,
+            "already_exists",
+        ),
+        (
+            "ClientRefInUse",
+            SessionError::ClientRefInUse("lisa:sess_g".into()),
+            409,
+            "already_exists",
+        ),
+        (
+            "NoTemplate",
+            SessionError::NoTemplate,
+            422,
+            "posture_violation",
+        ),
+        (
+            "OverBudget",
+            SessionError::OverBudget(sid),
+            429,
+            "budget_exhausted",
+        ),
+        (
+            "ParentBudget",
+            SessionError::ParentBudget(sid),
+            429,
+            "budget_exhausted",
+        ),
+        (
+            "TooManySessions",
+            SessionError::TooManySessions(64),
+            429,
+            "limit_exceeded",
+        ),
+        ("TooDeep", SessionError::TooDeep, 429, "limit_exceeded"),
+        (
+            "Approval",
+            SessionError::Approval("too_many_pending".into()),
+            503,
+            "storage_unavailable",
+        ),
+        (
+            "Store(Writer)",
+            store(StoreError::Writer(andromeda_runtime::WriterError::Stopped)),
+            503,
+            "storage_unavailable",
+        ),
+        (
+            "Store(Session)",
+            store(StoreError::Session(
+                andromeda_runtime::sessions::SessionStoreError::NotFound(sid),
+            )),
+            503,
+            "storage_unavailable",
+        ),
+        (
+            "Store(Usage)",
+            store(StoreError::Usage(andromeda_runtime::UsageError::Corrupt(
+                "x".into(),
+            ))),
+            503,
+            "storage_unavailable",
+        ),
+        (
+            "Store(Audit)",
+            store(StoreError::Audit(
+                andromeda_runtime::AuditError::AnchorUnconfirmed { through_seq: 1 },
+            )),
+            503,
+            "storage_unavailable",
+        ),
+        (
+            "Issue",
+            SessionError::Issue("secret detail".into()),
+            500,
+            "internal_error",
+        ),
+    ];
+    let mut shapes = Vec::new();
+    for (label, error, status, code) in &cases {
+        let w = WireError::from(error);
+        assert_eq!((w.status, w.code), (*status, *code), "{error}");
+        let body = serde_json::to_string(&w.body()).unwrap();
+        assert!(!body.contains("secret detail"), "{body}");
+        shapes.push((format!("{status} {label}"), body));
+    }
+    let shapes: Vec<(&str, String)> = shapes
+        .iter()
+        .map(|(label, body)| (label.as_str(), body.clone()))
+        .collect();
+    assert_wire_golden("session_errors.ndjson", &shapes);
+}
+
+/// Re-review (#208): a Web session lost without any record left to name
+/// its reference still never frees it clean. With its log gone and its
+/// checkpoint left, startup reads the reference from the checkpoint; with
+/// its whole directory gone, the holder marker its link got before its
+/// first record catches it at the next creation.
+#[tokio::test]
+async fn a_web_session_lost_with_its_log_or_its_directory_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (logless, _) = create_ref_at(&k, "web:conv_12", now()).await.unwrap();
+    let (traceless, _) = create_ref_at(&k, "web:conv_13", now()).await.unwrap();
+    // The first session under a reference is its link's holder already.
+    let marker = k.dirs.read_link("web:conv_13").unwrap().unwrap();
+    assert_eq!(
+        (marker.predecessor, marker.successor),
+        (None, Some(traceless))
+    );
+    assert_eq!(marker.taint, andromeda_core::TaintState::default());
+    let dir = k.dirs.open_dir(logless);
+    let gone = k.dirs.open_dir(traceless);
+    k.stop().await;
+    // A start leaves a checkpoint at each open session's head.
+    vol.run(Issuer::new(7), SessionConfig::default())
+        .await
+        .stop()
+        .await;
+    assert!(dir.join("checkpoint.json").exists());
+    std::fs::remove_file(dir.join("events.jsonl")).unwrap();
+    std::fs::remove_dir_all(gone).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // The checkpoint named the reference: tainted at startup already.
+    let link = k.dirs.read_link("web:conv_12").unwrap().unwrap();
+    assert_eq!((link.predecessor, link.successor), (Some(logless), None));
+    for (r, lost) in [("web:conv_12", logless), ("web:conv_13", traceless)] {
+        let (next, new) = create_ref_at(&k, r, now()).await.unwrap();
+        assert!(new);
+        let n = k.view(next).await;
+        assert_eq!(n.predecessor, Some(lost), "{r}");
+        assert_eq!(n.taint.sources.len(), 1, "{r}: {:?}", n.taint);
+        assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown, "{r}");
+        assert!(n.taint.sources[0].reference.contains(&lost.to_string()));
+    }
+    k.stop().await;
+}
+
+/// Re-review (#208): a creation that fails before its first record puts
+/// the link back as it was, so a failed attempt taints nothing.
+#[tokio::test]
+async fn a_failed_creation_leaves_its_reference_as_it_was() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let wait_for_writer = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while k.writer.failure().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the writer recovers");
+    };
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(create_ref_at(&k, "web:conv_14", now()).await.is_err());
+    assert_eq!(k.dirs.read_link("web:conv_14").unwrap(), None);
+    wait_for_writer().await;
+    // And with a link: it keeps its holder and its taint.
+    let (web, _) = create_ref_at(&k, "web:conv_14", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc
+        .close(Principal::Harness, web, None, now())
+        .await
+        .unwrap();
+    let before = k.dirs.read_link("web:conv_14").unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(create_ref_at(&k, "web:conv_14", now()).await.is_err());
+    assert_eq!(k.dirs.read_link("web:conv_14").unwrap(), before);
+    wait_for_writer().await;
+    let (next, _) = create_ref_at(&k, "web:conv_14", now()).await.unwrap();
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(sources(&n), ["https://a.test/"]);
+    k.stop().await;
+}
+
+/// Re-review (#208): a closed Web session whose log fails at startup (its
+/// chain broken, or the log lost with its checkpoint left) adds an
+/// `unknown` source to its reference's link, which keeps naming the real
+/// last session and its successor: the lineage is not rewritten.
+#[tokio::test]
+async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    for host in ["a", "b", "c"] {
+        taint_at(&k, first, &format!("https://{host}.test/"), now()).await;
+    }
+    k.svc
+        .close(Principal::Harness, first, None, now())
+        .await
+        .unwrap();
+    let (second, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    k.svc
+        .close(Principal::Harness, second, None, now())
+        .await
+        .unwrap();
+    let (third, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    let (broken, lost) = (k.dirs.closed_dir(first), k.dirs.closed_dir(second));
+    k.stop().await;
+    // Startup checks a closed log after its checkpoint: without one, from
+    // genesis, where a changed record breaks the chain.
+    std::fs::remove_file(broken.join("checkpoint.json")).unwrap();
+    let log = broken.join("events.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("https://b.test/", "https://x.test/", 1)).unwrap();
+    assert!(lost.join("checkpoint.json").exists());
+    std::fs::remove_file(lost.join("events.jsonl")).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(k.dirs.is_corrupt(first) && k.dirs.is_corrupt(second));
+    let link = k.dirs.read_link("web:conv_15").unwrap().unwrap();
+    assert_eq!(
+        (link.predecessor, link.successor),
+        (Some(second), Some(third))
+    );
+    let unknown: Vec<_> = link
+        .taint
+        .sources()
+        .iter()
+        .filter(|s| s.kind == TaintKind::Unknown)
+        .map(|s| s.reference.clone())
+        .collect();
+    assert_eq!(unknown.len(), 2, "{:?}", link.taint);
+    for id in [first, second] {
+        assert!(
+            unknown.iter().any(|r| r.contains(&id.to_string())),
+            "{unknown:?}"
+        );
+    }
+    // The third session holds the reference still.
+    assert!(k.svc.open_sessions().contains(&third));
+    // Another start does not add the source again.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(k.dirs.read_link("web:conv_15").unwrap().unwrap(), link);
     k.stop().await;
 }

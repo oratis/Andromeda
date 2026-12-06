@@ -214,8 +214,10 @@ pub fn predicted_features(
         .accounts
         .iter()
         .flat_map(|account| match account {
-            Account::Tool => &caps.selftest.tool.failed,
-            Account::Harness => &caps.selftest.harness.failed,
+            Account::Tool => caps.selftest.tool.failed.as_slice(),
+            Account::Harness => caps.selftest.harness.failed.as_slice(),
+            // Profiles never list it (their loader refuses `kernel`).
+            Account::Kernel => &[],
         })
         .map(String::as_str)
         .collect();

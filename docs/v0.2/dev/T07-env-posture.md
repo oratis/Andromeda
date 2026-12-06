@@ -354,13 +354,14 @@ determined_at = now
 | `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
 | `package_channel_detection_only` | 安全 | `kind = personal`，且 root 包管理通道被强制开启（`package_channel.mode = on`）并且可用 | 只是提示：在 T06-18 的挂载命名空间之前，`/etc/passwd` 等锚点只能检测并恢复，不能阻止（T06 §4.4.3）；`auto` 在 personal 姿态下本来就关闭 |
-| `package_channel_withdrawn` | 安全 | `package_channel.withdrawn` 有值，任何姿态 | `message` 是撤回原因：`integrity`（一次运行改了受保护的文件，没能恢复）或 `integrity_unknown`（不知道运行做了什么：工作进程中途死掉而残留进程可能还在，或 journal 不可信；什么都没有恢复）。通道在操作员检查系统、删除 `withdrawn.json` 并重启助手之前不可用（T06 §4.4.3） |
+| `package_channel_withdrawn` | 安全 | `package_channel.withdrawn` 有值，任何姿态 | `message` 是注册表的说明后接撤回原因，`(integrity)`（一次运行改了受保护的文件，没能恢复）或 `(integrity_unknown)`（不知道运行做了什么：工作进程中途死掉而残留进程可能还在，或 journal 不可信；什么都没有恢复）；同一原因也在 `report.sandbox.package_channel.withdrawn` 里。通道在操作员检查系统、删除 `withdrawn.json` 并重启助手之前不可用（T06 §4.4.3） |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
 | `personal_data_unhidden` | 安全 | `kind = personal`，且特征集合里没有 `PersonalDataHidden`（挂载表读不到、有 M0 挂载或 `personal_mounts` 为空时 §4.5 已去掉它） | 个人数据对工具可见；T01 规则下 L2 不满足 |
 | `workspace_looks_like_home` | 安全 | 有未被豁免的 M5h 挂载（工作区里是家目录、一组家目录或宿主根目录，§4.3.5） | `kind = personal`；`message` 提示改为挂载项目目录 |
 | `egress_not_enforced` | 安全 | `egress_control = cooperative` | 出网只是协作式；T02 第 7 步对白名单外出网逐次确认 |
 | `egress_uncontrolled` | 安全 | `egress_control = none` | 没有任何出网控制 |
+| `lisa_web_loopback_trusted` | 安全 | `egress_control` 不是 `enforced`，且固定的 LISA 把回环上的任何客户端当作机主（`LISA_TRUSTS_LOOPBACK`，v0.34.0 为真，T11 §4.11、F15） | 工具进程可能连到 `127.0.0.1:5757` 批准自己的 Warden 询问；`doctor` 标红（T11-10）。L1 或 L4 落地的版本没有此项 |
 | `no_machine_boundary` | 安全 | 边界为 `none` | `kind = personal`；L2 不满足 |
 | `boundary_unknown` | 安全 | 边界为 `unknown` 且未被 `assume_boundary` 覆盖 | 同上 |
 | `harness_unsandboxed` | 安全 | `report.harness_attestation` 存在且 `level = none` | T02 对 harness 进程内 L1 动作的隔离检查不满足 |
@@ -484,7 +485,10 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
-| `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回，`message` 为 `integrity` 或 `integrity_unknown`，doctor 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置 |
+| `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
+| `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
+
+现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。上面的 6 行姿态块排版还没有（T07-11 余下部分）。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 
@@ -662,10 +666,10 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | 夹具 | 关键输入 | 边界 | 姿态 | 主体分离 | 出网 | 降级（码） |
 |---|---|---|---|---|---|---|
 | `docker-capable` | `.dockerenv`、overlay 根、cgroup v2 6 GiB / 2 核、助手：委派 + `pf` + ABI 6 | container | disposable | full | enforced | — |
-| `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited` |
-| `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable` |
-| `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`no_privileged_helper` |
-| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
+| `docker-default` | 同上，但助手：未委派、无 `pf`、ABI 2 | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_abi_limited`、`lisa_web_loopback_trusted` |
+| `docker-no-landlock` | 助手特征无 `landlock` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`landlock_unavailable`、`lisa_web_loopback_trusted` |
+| `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`lisa_web_loopback_trusted`、`no_privileged_helper` |
+| `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced`、`lisa_web_loopback_trusted` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-workspace-home-direct` | `/workspace` 是 root 为 `/alice` 的绑定（M6），顶层有 `.ssh`：宿主 `/home` 是独立分区时的 `-v ~:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |

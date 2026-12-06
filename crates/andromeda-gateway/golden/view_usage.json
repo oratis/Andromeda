@@ -1,0 +1,67 @@
+{
+  "attribution": "unattributed",
+  "budgets": [
+    {
+      "exhausted": null,
+      "key": "2026-12-03",
+      "limit": {
+        "requests": 2000,
+        "tokens_out": 1000000
+      },
+      "resets_at": "2026-12-04T00:00:00Z",
+      "scope": "day",
+      "used": {
+        "cost_usd_micros": 0,
+        "cpu_seconds": 0,
+        "egress_bytes": 0,
+        "requests": 212,
+        "tokens_in": 0,
+        "tokens_out": 96000,
+        "uses": 0,
+        "wall_seconds": 0
+      }
+    }
+  ],
+  "by": "provider",
+  "generated_at": "2026-12-03T15:21:44Z",
+  "pricing_enabled": false,
+  "rows": [
+    {
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "cost_usd_micros": null,
+      "estimated_requests": null,
+      "failed": null,
+      "key": {
+        "provider": "anthropic"
+      },
+      "requests": 198,
+      "tokens_in": 1800000,
+      "tokens_out": 92000
+    },
+    {
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "cost_usd_micros": null,
+      "estimated_requests": null,
+      "failed": 14,
+      "key": {
+        "provider": "openai"
+      },
+      "requests": 14,
+      "tokens_in": 0,
+      "tokens_out": 0
+    }
+  ],
+  "totals": {
+    "cost_usd_micros": null,
+    "failed": null,
+    "requests": 212,
+    "tokens_in": 1800000,
+    "tokens_out": 92000
+  },
+  "window": {
+    "since": "2026-12-03T00:00:00Z",
+    "until": "2026-12-03T16:00:00Z"
+  }
+}

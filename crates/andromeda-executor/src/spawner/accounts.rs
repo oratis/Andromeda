@@ -228,12 +228,15 @@ pub fn resolve(
 }
 
 impl Accounts {
-    /// The account a request's role resolves to.
+    /// The account a request's role resolves to; `None` for `kernel`,
+    /// which only `andromeda-init` starts and the helper never spawns,
+    /// kills or blocks (H3).
     #[must_use]
-    pub const fn spawnable(&self, account: Account) -> &ResolvedAccount {
+    pub const fn spawnable(&self, account: Account) -> Option<&ResolvedAccount> {
         match account {
-            Account::Tool => &self.tool,
-            Account::Harness => &self.harness,
+            Account::Tool => Some(&self.tool),
+            Account::Harness => Some(&self.harness),
+            Account::Kernel => None,
         }
     }
 
@@ -291,13 +294,14 @@ agent:x:1000:
         assert_eq!(accounts.kernel.groups, [951, 953]);
         assert_eq!(
             accounts.spawnable(Account::Tool),
-            &ResolvedAccount {
+            Some(&ResolvedAccount {
                 name: "agent".into(),
                 uid: 1000,
                 gid: 1000,
                 groups: vec![953],
-            }
+            })
         );
+        assert_eq!(accounts.spawnable(Account::Kernel), None);
         assert_eq!(accounts.report().harness.groups, [953]);
     }
 

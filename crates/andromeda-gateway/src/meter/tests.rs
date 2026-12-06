@@ -269,6 +269,23 @@ impl UsageLedger for FakeLedger {
         })
     }
 
+    fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+        let mut rows: std::collections::BTreeMap<String, UsageRow> =
+            std::collections::BTreeMap::new();
+        for record in self.records.lock().unwrap().iter() {
+            if record.at < query.since || record.at >= query.until {
+                continue;
+            }
+            let row = rows.entry(record.provider.to_string()).or_default();
+            row.key
+                .insert("provider".to_owned(), record.provider.to_string());
+            row.requests += record.usage.requests;
+            row.tokens_in += record.usage.tokens_in;
+            row.tokens_out += record.usage.tokens_out;
+        }
+        Ok(rows.into_values().collect())
+    }
+
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
         let seeded = self.seeded.lock().unwrap();
         let records = self.records.lock().unwrap();

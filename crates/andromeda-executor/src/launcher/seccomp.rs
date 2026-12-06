@@ -112,6 +112,15 @@ pub const CLONE_NEW: &[u64] = &[
 
 const TIOCSTI: u64 = 0x5412;
 const TIOCLINUX: u64 = 0x541C;
+/// Sets a terminal's line discipline (T06-18). Its argument is a pointer,
+/// so the filter cannot let `N_TTY` through alone: the whole request is
+/// refused. Other disciplines reach rarely used kernel code (`n_gsm` has
+/// had CVEs) that is autoloaded as a module while
+/// `dev.tty.ldisc_autoload = 1`, and the workspace profile grants
+/// `/dev/ptmx`, so any target could open a terminal of its own and try.
+const TIOCSETD: u64 = 0x5423;
+/// The terminal `ioctl` requests every policy refuses.
+pub const DENIED_IOCTLS: &[u64] = &[TIOCSTI, TIOCLINUX, TIOCSETD];
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
@@ -209,7 +218,7 @@ fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2]
     );
     rules.insert(
         libc::SYS_ioctl,
-        [TIOCSTI, TIOCLINUX]
+        DENIED_IOCTLS
             .iter()
             .map(|request| {
                 rule(vec![cond(
@@ -479,18 +488,46 @@ mod tests {
         }
     }
 
+    /// A16 and T06-18: `TIOCSTI`, `TIOCLINUX` and `TIOCSETD` are refused
+    /// by every policy (the standard tiers and the apt channel's), whatever
+    /// the high half of the request word; the terminal requests a terminal
+    /// program needs pass.
     #[test]
     fn terminal_injection_ioctls_are_refused() {
-        for request in [TIOCSTI, TIOCLINUX, TIOCSTI | 0xffff_ffff_0000_0000] {
-            assert_eq!(
-                verdict(InetRule::Allow, libc::SYS_ioctl, [0, request, 0, 0, 0, 0]),
-                EPERM
-            );
+        const TCGETS: u64 = 0x5401;
+        const TIOCGWINSZ: u64 = 0x5413;
+        const TIOCSWINSZ: u64 = 0x5414;
+        const TIOCGETD: u64 = 0x5424;
+        const TIOCSCTTY: u64 = 0x540E;
+        let policies: Vec<[BpfProgram; 2]> = TIERS
+            .iter()
+            .flat_map(|inet| [build(*inet).unwrap(), build_package_manager(*inet).unwrap()])
+            .collect();
+        let verdict = |programs: &[BpfProgram; 2], request: u64| {
+            programs
+                .iter()
+                .map(|p| {
+                    run(
+                        p,
+                        u32::try_from(libc::SYS_ioctl).unwrap(),
+                        native_arch(),
+                        [0, request, 0, 0, 0, 0],
+                    )
+                })
+                .min_by_key(|ret| (ret & 0xffff_0000).cast_signed())
+                .unwrap()
+        };
+        assert_eq!(DENIED_IOCTLS, [TIOCSTI, TIOCLINUX, TIOCSETD]);
+        for programs in &policies {
+            for request in DENIED_IOCTLS {
+                for high in [0, 0xffff_ffff_0000_0000] {
+                    assert_eq!(verdict(programs, request | high), EPERM, "{request:#x}");
+                }
+            }
+            for request in [TCGETS, TIOCGWINSZ, TIOCSWINSZ, TIOCGETD, TIOCSCTTY] {
+                assert_eq!(verdict(programs, request), ALLOW, "{request:#x}");
+            }
         }
-        assert_eq!(
-            verdict(InetRule::Allow, libc::SYS_ioctl, [0, 0x5401, 0, 0, 0, 0]),
-            ALLOW
-        );
     }
 
     /// The #139 review, blocker 2 and A13: `deny_all` allows only `AF_UNIX`
