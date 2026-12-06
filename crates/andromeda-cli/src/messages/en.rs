@@ -320,7 +320,10 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::NeedsInput => "No terminal to type the key on: pass it with --stdin or \
                                 --from-file <PATH>."
             .to_owned(),
-        KeysMsg::Prompt { provider } => format!("{provider} API key (input is not echoed): "),
+        KeysMsg::Prompt {
+            provider: Some(provider),
+        } => format!("{provider} API key (input is not echoed): "),
+        KeysMsg::Prompt { provider: None } => "API key (input is not echoed): ".to_owned(),
         KeysMsg::Empty => "The key is empty.".to_owned(),
         KeysMsg::TooLong => "The key is longer than 8192 bytes.".to_owned(),
         KeysMsg::BadByte { position } => format!(
@@ -361,10 +364,17 @@ fn keys(message: &KeysMsg) -> String {
                 )
             }
         }
-        KeysMsg::ProvidersUnchecked { provider } => format!(
+        KeysMsg::ProvidersUnchecked {
+            provider: Some(provider),
+        } => format!(
             "andromedad does not list its providers yet, so whether {provider} is registered \
              was not checked."
         ),
+        KeysMsg::ProvidersUnchecked { provider: None } => "andromedad does not list its \
+                                                           providers yet, so whether this \
+                                                           provider is registered was not \
+                                                           checked."
+            .to_owned(),
         KeysMsg::ProviderDisabled { provider } => format!(
             "Provider {provider} is not enabled. Run `andromeda setup` and choose it to enable \
              it."
@@ -376,10 +386,16 @@ fn keys(message: &KeysMsg) -> String {
             "{provider} references {referenced}; --name only stores the key under the name given \
              and does not change the reference (that takes a change to providers.toml)."
         ),
-        KeysMsg::ProbeSkipped { provider } => format!(
+        KeysMsg::ProbeSkipped {
+            provider: Some(provider),
+        } => format!(
             "Not probed: a probe of {provider} tests the key it references, not the one just \
              stored."
         ),
+        KeysMsg::ProbeSkipped { provider: None } => "Not probed: a probe of the provider tests \
+                                                     the key it references, not the one just \
+                                                     stored."
+            .to_owned(),
         KeysMsg::ReplacePrompt { name, set_at } => match set_at {
             Some(at) => format!("{name} already exists (set {at}). Replace it? [y/N] "),
             None => format!("{name} already exists. Replace it? [y/N] "),
@@ -389,13 +405,21 @@ fn keys(message: &KeysMsg) -> String {
         ),
         KeysMsg::Cancelled => "Cancelled; nothing was changed.".to_owned(),
         KeysMsg::Stored {
-            name,
+            name: Some(name),
             created: true,
         } => format!("Stored as {name}."),
         KeysMsg::Stored {
-            name,
+            name: Some(name),
             created: false,
         } => format!("Replaced {name}."),
+        KeysMsg::Stored {
+            name: None,
+            created: true,
+        } => "Stored under the name given with --name.".to_owned(),
+        KeysMsg::Stored {
+            name: None,
+            created: false,
+        } => "Replaced the key under the name given with --name.".to_owned(),
         KeysMsg::ProbePassed {
             provider,
             status,
@@ -436,7 +460,13 @@ fn keys(message: &KeysMsg) -> String {
             "{count} {}. Key values are never shown anywhere.",
             if *count == 1 { "key" } else { "keys" }
         ),
-        KeysMsg::NotFound { name } => format!("No key named {name} is stored."),
+        KeysMsg::NotFound { stored } => {
+            if stored.is_empty() {
+                "No key has that name; no key is stored.".to_owned()
+            } else {
+                format!("No key has that name. Stored: {}.", stored.join(", "))
+            }
+        }
         KeysMsg::RemoveImpact { name, providers } => {
             if providers.is_empty() {
                 format!("Will delete {name}. No provider uses it.")

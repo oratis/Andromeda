@@ -334,8 +334,10 @@ pub(crate) enum KeysMsg {
     /// `--from-file`.
     NeedsInput,
     /// The prompt for the key (no newline).
+    /// `None`: the provider is not confirmed (it may be a key typed in the
+    /// wrong place), so it is not shown.
     Prompt {
-        provider: String,
+        provider: Option<String>,
     },
     Empty,
     TooLong,
@@ -364,7 +366,7 @@ pub(crate) enum KeysMsg {
     },
     /// andromedad does not list providers (yet): nothing was checked.
     ProvidersUnchecked {
-        provider: String,
+        provider: Option<String>,
     },
     ProviderDisabled {
         provider: String,
@@ -376,7 +378,7 @@ pub(crate) enum KeysMsg {
     },
     /// The probe would test the provider's own key, not the one stored.
     ProbeSkipped {
-        provider: String,
+        provider: Option<String>,
     },
     /// Replace an existing key? (no newline)
     ReplacePrompt {
@@ -387,8 +389,9 @@ pub(crate) enum KeysMsg {
         name: String,
     },
     Cancelled,
+    /// `name` is `None` for a `--name` andromedad did not already know.
     Stored {
-        name: String,
+        name: Option<String>,
         created: bool,
     },
     ProbePassed {
@@ -419,8 +422,9 @@ pub(crate) enum KeysMsg {
     Footer {
         count: usize,
     },
+    /// No key has the name given (not repeated); the stored names.
     NotFound {
-        name: String,
+        stored: Vec<String>,
     },
     RemoveImpact {
         name: String,
@@ -874,8 +878,9 @@ mod tests {
             KeysMsg::OnCommandLine,
             KeysMsg::NeedsInput,
             KeysMsg::Prompt {
-                provider: "Anthropic".into(),
+                provider: Some("Anthropic".into()),
             },
+            KeysMsg::Prompt { provider: None },
             KeysMsg::Empty,
             KeysMsg::TooLong,
             KeysMsg::BadByte { position: 41 },
@@ -895,8 +900,9 @@ mod tests {
                 registered: Vec::new(),
             },
             KeysMsg::ProvidersUnchecked {
-                provider: "anthropic".into(),
+                provider: Some("anthropic".into()),
             },
+            KeysMsg::ProvidersUnchecked { provider: None },
             KeysMsg::ProviderDisabled {
                 provider: "local".into(),
             },
@@ -905,8 +911,9 @@ mod tests {
                 referenced: "anthropic_api_key".into(),
             },
             KeysMsg::ProbeSkipped {
-                provider: "anthropic".into(),
+                provider: Some("anthropic".into()),
             },
+            KeysMsg::ProbeSkipped { provider: None },
             KeysMsg::ReplacePrompt {
                 name: "anthropic_api_key".into(),
                 set_at: Some("2026-12-03 15:02 UTC".into()),
@@ -920,11 +927,19 @@ mod tests {
             },
             KeysMsg::Cancelled,
             KeysMsg::Stored {
-                name: "anthropic_api_key".into(),
+                name: Some("anthropic_api_key".into()),
                 created: true,
             },
             KeysMsg::Stored {
-                name: "anthropic_api_key".into(),
+                name: Some("anthropic_api_key".into()),
+                created: false,
+            },
+            KeysMsg::Stored {
+                name: None,
+                created: true,
+            },
+            KeysMsg::Stored {
+                name: None,
                 created: false,
             },
             KeysMsg::ProbePassed {
@@ -954,8 +969,9 @@ mod tests {
             KeysMsg::CellUnreferenced,
             KeysMsg::Footer { count: 2 },
             KeysMsg::NotFound {
-                name: "old_api_key".into(),
+                stored: vec!["anthropic_api_key".into(), "old_api_key".into()],
             },
+            KeysMsg::NotFound { stored: vec![] },
             KeysMsg::RemoveImpact {
                 name: "anthropic_api_key".into(),
                 providers: vec!["anthropic".into()],

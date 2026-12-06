@@ -75,6 +75,7 @@
 [Keys::OnCommandLine] 不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。去掉这个参数后按提示输入，或使用 --stdin / --from-file。建议清理这条 shell 历史。
 [Keys::NeedsInput] 没有可以输入 key 的终端：请用 --stdin 或 --from-file <PATH> 提供。
 [Keys::Prompt] Anthropic API key（输入不回显）: 
+[Keys::Prompt] API key（输入不回显）: 
 [Keys::Empty] key 为空。
 [Keys::TooLong] key 超过 8192 字节。
 [Keys::BadByte] key 含空格或不可见字符（第 41 个字节）。请重新复制后再输入。
@@ -88,15 +89,19 @@
 [Keys::ProviderNotRegistered] 这个服务商未注册。已注册：anthropic、openai。
 [Keys::ProviderNotRegistered] 这个服务商未注册。目前没有已注册的服务商。
 [Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对 anthropic 是否已注册。
+[Keys::ProvidersUnchecked] andromedad 还不能列出服务商，因此没有核对这个服务商是否已注册。
 [Keys::ProviderDisabled] 服务商 local 未启用。运行 `andromeda setup` 选择它即可一并启用。
 [Keys::NameNotReferenced] anthropic 当前引用 anthropic_api_key；--name 只按给出的名称存储，不改变引用（改引用需要修改 providers.toml）。
 [Keys::ProbeSkipped] 未探测：探测 anthropic 检验的是它引用的 key，不是刚存入的这个。
+[Keys::ProbeSkipped] 未探测：探测服务商检验的是它引用的 key，不是刚存入的这个。
 [Keys::ReplacePrompt] anthropic_api_key 已存在（录入于 2026-12-03 15:02 UTC），替换？[y/N] 
 [Keys::ReplacePrompt] anthropic_api_key 已存在，替换？[y/N] 
 [Keys::ExistsNeedsYes] anthropic_api_key 已存在。没有可以确认的终端时，替换需要带 --yes。
 [Keys::Cancelled] 已取消，没有任何改动。
 [Keys::Stored] 已保存为 anthropic_api_key。
 [Keys::Stored] 已替换 anthropic_api_key。
+[Keys::Stored] 已按 --name 给出的名称保存。
+[Keys::Stored] 已替换 --name 给出的名称下的 key。
 [Keys::ProbePassed] 正在探测 anthropic … 通过（HTTP 200，212 ms）
 [Keys::ProbePassed] 正在探测 anthropic … 通过
 [Keys::ProbeUnavailable] andromedad 还不能探测服务商：anthropic 的 key 已保存，但没有验证。
@@ -107,7 +112,8 @@
 [Keys::CellNotProbed] 未探测
 [Keys::CellUnreferenced] —（未引用）
 [Keys::Footer] 共 2 个。密钥的值在任何地方都不会显示。
-[Keys::NotFound] 没有名为 old_api_key 的 key。
+[Keys::NotFound] 没有这个名称的 key。已存储：anthropic_api_key、old_api_key。
+[Keys::NotFound] 没有这个名称的 key；目前没有存储任何 key。
 [Keys::RemoveImpact] 将删除 anthropic_api_key。影响：服务商 anthropic 将没有 key，对它们的请求会得到 secret_missing。
 [Keys::RemoveImpact] 将删除 old_api_key。没有服务商引用它。
 [Keys::RemovePrompt] 删除不可撤销（代际回滚也不会恢复 key）。继续？[y/N] 
