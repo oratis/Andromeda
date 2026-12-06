@@ -36,6 +36,7 @@ fn ctx(declared: &[&str]) -> MountContext {
         .map(PathBuf::from)
         .collect(),
         workspace: paths(&["/workspace", "/var/lib/andromeda/workspace"]),
+        tool_home: paths(&["/workspace/.home", "/var/lib/andromeda/workspace/.home"]),
     }
 }
 
@@ -769,7 +770,14 @@ fn assert_home_like(fs: &dyn andromeda_env::hostfs::HostFs, marker: &str) {
 }
 
 /// The markers that are directories; the rest are files.
-const DIR_MARKERS: &[&str] = &[".ssh", ".gnupg", ".password-store", ".config/gcloud"];
+const DIR_MARKERS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".password-store",
+    ".config/gcloud",
+    ".local/share/keyrings",
+    ".mozilla",
+];
 
 /// `-v ~:/workspace` with the home its own filesystem (systemd-homed, a
 /// per-user ZFS dataset): each credential at the top level makes the
@@ -828,9 +836,75 @@ fn a_workspace_that_is_a_tree_of_homes_is_personal() {
         path: PathBuf::from("/workspace"),
     };
     assert_eq!(
-        home_markers(&fs, Path::new("/workspace")),
+        home_markers(&fs, Path::new("/workspace"), &[]),
         ["a workspace that cannot be listed"]
     );
+}
+
+/// The #127 re-review: the agent account's home is `/workspace/.home`
+/// (00 §2), where `ssh`, `gpg` and `gcloud` leave their files. In the
+/// recommended deployment (`-v andromeda-ws:/workspace`) the workspace
+/// stays ours, whether `andromedad` can list `.home` or not and whether
+/// `.home` is a mount of its own; so does the single-volume spelling. A
+/// real home at the workspace is still found next to it.
+#[test]
+fn the_agents_own_home_is_not_a_home_like_workspace() {
+    let agent_home = |tree: Tree| {
+        tree.file(
+            "/workspace/.home/.ssh/known_hosts",
+            "github.com ssh-ed25519 x",
+        )
+        .dir("/workspace/.home/.gnupg")
+        .file("/workspace/.home/.config/gcloud/credentials.db", "x")
+        .file("/workspace/.home/.aws/config", "x")
+        .file("/workspace/.home/.bash_history", "ls")
+        .file("/workspace/app/src/main.rs", "x")
+    };
+    let tree = agent_home(Tree::new().file("/proc/self/mountinfo", WORKSPACE_DISK));
+    let (ws, notes) = workspace_finding(&tree.fs());
+    assert_eq!((ws.class, ws.rule.as_str()), (MountClass::Ours, OURS_RULE));
+    assert_eq!(notes, Vec::<String>::new());
+    // 0700 and owned by the agent: andromedad cannot list it.
+    let fs = Unlistable {
+        inner: tree.fs(),
+        path: PathBuf::from("/workspace/.home"),
+    };
+    let (ws, notes) = workspace_finding(&fs);
+    assert_eq!((ws.rule.as_str(), notes.len()), (OURS_RULE, 0), "{notes:?}");
+    // `.home` a mount of its own, and the single-volume spelling.
+    let tree = agent_home(Tree::new().file(
+        "/proc/self/mountinfo",
+        "36 35 0:30 / / rw - overlay overlay rw\n\
+         40 36 8:17 / /workspace rw - ext4 /dev/sdb1 rw\n\
+         41 40 8:33 / /workspace/.home rw - ext4 /dev/sdc1 rw\n",
+    ));
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).unwrap();
+    assert!(
+        found.iter().all(|f| f.rule != WORKSPACE_HOME_RULE),
+        "{found:?}"
+    );
+    assert_eq!(notes, Vec::<String>::new());
+    let single = Tree::new()
+        .file("/var/lib/andromeda/workspace/.home/.ssh/id_ed25519", "x")
+        .dir("/var/lib/andromeda/workspace/.home/.gnupg");
+    let skip = paths(&["/workspace/.home", "/var/lib/andromeda/workspace/.home"]);
+    assert_eq!(
+        home_markers(
+            &single.fs(),
+            Path::new("/var/lib/andromeda/workspace"),
+            &skip
+        ),
+        Vec::<String>::new()
+    );
+
+    // A real home at the workspace is still found next to `.home`.
+    let tree =
+        agent_home(Tree::new().file("/proc/self/mountinfo", WORKSPACE_DISK)).dir("/workspace/.ssh");
+    assert_home_like(&tree.fs(), ".ssh");
+    let tree = agent_home(Tree::new().file("/proc/self/mountinfo", WORKSPACE_DISK))
+        .file("/workspace/alice/.zsh_history", "x");
+    assert_home_like(&tree.fs(), "*/.zsh_history");
 }
 
 /// A named volume at the workspace and a whole filesystem under it are

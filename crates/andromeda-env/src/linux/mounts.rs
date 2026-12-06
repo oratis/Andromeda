@@ -163,9 +163,11 @@ pub const HOST_DATA_POINTS: &[&str] = &[
     "/mnt",
 ];
 /// What a home directory holds and a project does not (M5h): keys,
-/// credential stores and cloud logins. A directory where its name is
-/// telling, otherwise the credential file itself, so that a project's
-/// `.docker/` build files or `azd`'s `.azure/` do not count.
+/// credential stores, cloud logins, shell histories, a browser profile and
+/// a keyring. A directory where its name is telling, otherwise the file
+/// itself, so that a project's `.docker/` build files or `azd`'s `.azure/`
+/// do not count. A heuristic: a home with none of these (only
+/// `Documents/`, say) that `andromedad` can list is not found.
 pub const HOME_MARKERS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -178,6 +180,10 @@ pub const HOME_MARKERS: &[&str] = &[
     ".config/gcloud",
     ".kube/config",
     ".docker/config.json",
+    ".bash_history",
+    ".zsh_history",
+    ".local/share/keyrings",
+    ".mozilla",
 ];
 /// What a host's root filesystem holds (M5h: `-v /:/workspace`).
 pub const HOST_ROOT_MARKERS: &[&str] = &["etc/passwd"];
@@ -214,6 +220,11 @@ pub struct MountContext {
     /// Every spelling of the workspace, also in `ours`: mounts at or under
     /// it are looked into for a home or a host root (M5h).
     pub workspace: Vec<PathBuf>,
+    /// Every spelling of the agent account's home, `.home` in the
+    /// workspace (00 §2): the workspace's own data, where tools leave
+    /// `.ssh/known_hosts` and `.gnupg`. M5h never looks into it, nor into a
+    /// mount at or under it.
+    pub tool_home: Vec<PathBuf>,
 }
 
 /// `path` is one of `prefixes` or under one, by path components.
@@ -365,7 +376,11 @@ pub fn classify_one(
 /// of homes or a host root (M5h); empty when it does not. Looks at the top
 /// level for [`HOME_MARKERS`] and [`HOST_ROOT_MARKERS`], and one level down
 /// for [`HOME_MARKERS`] (`-v /home:/workspace` with `/home` on its own
-/// partition). Never follows a symlink to a child. What cannot be checked
+/// partition), skipping the agent account's home (`skip`, the spellings of
+/// [`MountContext::tool_home`]): nothing at or under it counts. A
+/// top-level entry that is a symlink is not looked into; a symlinked
+/// directory on the way to a marker (`.aws -> elsewhere`) is followed,
+/// which can only add a hit. What cannot be checked
 /// is not shown harmless: a workspace that cannot be listed, or a top-level
 /// directory that cannot be (the home of another account usually is not
 /// readable by `andromedad`), counts too, unless it does not exist (gone
@@ -374,7 +389,11 @@ pub fn classify_one(
 /// has one. The result names markers, never the entries they were found
 /// in (user names).
 #[must_use]
-pub fn home_markers(fs: &dyn HostFs, point: &Path) -> Vec<String> {
+pub fn home_markers(fs: &dyn HostFs, point: &Path, skip: &[PathBuf]) -> Vec<String> {
+    let skipped = |path: &Path| skip.iter().any(|s| path.starts_with(s));
+    if skipped(point) {
+        return Vec::new();
+    }
     let mut found: Vec<String> = HOME_MARKERS
         .iter()
         .chain(HOST_ROOT_MARKERS)
@@ -396,7 +415,7 @@ pub fn home_markers(fs: &dyn HostFs, point: &Path) -> Vec<String> {
     };
     for name in names.iter().take(MAX_WORKSPACE_ENTRIES) {
         let child = point.join(name);
-        if name == "lost+found" || fs.kind(&child) != Some(FileKind::Dir) {
+        if name == "lost+found" || skipped(&child) || fs.kind(&child) != Some(FileKind::Dir) {
             continue;
         }
         match fs.list(&child) {
@@ -504,7 +523,7 @@ pub fn mounts(
         if !at_workspace || ![OURS_RULE, OTHER_RULE].contains(&finding.rule.as_str()) {
             continue;
         }
-        let markers = home_markers(fs, &finding.mount_point);
+        let markers = home_markers(fs, &finding.mount_point, &ctx.tool_home);
         if markers.is_empty() {
             continue;
         }

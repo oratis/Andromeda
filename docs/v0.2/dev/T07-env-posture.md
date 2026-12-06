@@ -243,12 +243,13 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 
 - M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
 - M5 不替来源担保：挂载点是我们的路径，说明不了挂进来的是什么。所以只有整盘（如 PVC）或容器卷才是 `Ours`，其他绑定先按 M6 判成个人数据。M3 认不出的家目录绑定因此仍是 `Personal`（M6，中）：宿主 `/home` 是独立分区（root 为 `/alice/code`）、Ubuntu btrfs 的 `@home` 子卷（`/@home/alice/code`）、root 用户的 `-v ~:/workspace`（root 为 `/root`）、`-v /home:/workspace`（root 为 `/home`）。同一个 `/workspace`，root 是命名卷时才是 `Ours`。
-- M5h 补上 mountinfo 分不出来的情况：整个文件系统挂在工作区上时 root 也是 `/`，专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主数据看起来一样。例如宿主 `/home` 是独立分区时的 `-v /home:/workspace`、home 自成文件系统时（systemd-homed、zsys 的每用户 ZFS dataset）的 `-v ~:/workspace`、`-v /:/workspace`。所以 M5 或 M7 归类之后，`mounts()` 经 `HostFs` 看一眼工作区里的每个这类挂载（工作区本身与其下的整盘，如 `/workspace/old-laptop`；`ANDROMEDA_HOME` 不看，LISA 的家目录在里面）：
-  - 顶层有家目录才有的凭据（`mounts::HOME_MARKERS`）：`.ssh`、`.gnupg`、`.password-store`、`.netrc`、`.git-credentials`、`.aws/credentials`、`.aws/config`、`.azure/azureProfile.json`、`.config/gcloud`、`.kube/config`、`.docker/config.json`。名字本身说明问题的看目录，否则看凭据文件本身：项目里放构建文件的 `.docker/`、`azd` 的 `.azure/` 不算。
+- M5h 补上 mountinfo 分不出来的情况：整个文件系统挂在工作区上时 root 也是 `/`，专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主数据看起来一样。例如宿主 `/home` 是独立分区时的 `-v /home:/workspace`、home 自成文件系统时（systemd-homed、zsys 的每用户 ZFS dataset）的 `-v ~:/workspace`、`-v /:/workspace`。所以 M5 或 M7 归类之后，`mounts()` 经 `HostFs` 看一眼工作区里的每个这类挂载（工作区本身与其下的整盘，如 `/workspace/old-laptop`；`ANDROMEDA_HOME` 不看，LISA 的家目录在里面；agent 账户自己的家目录 `/workspace/.home`（00 §2）及其下的挂载也不看，工具跑过 `ssh`、`gpg` 之后那里就有 `.ssh/known_hosts`、`.gnupg`，按 `MountContext.tool_home` 的每种写法跳过）：
+  - 顶层有家目录才有的东西（`mounts::HOME_MARKERS`）：凭据 `.ssh`、`.gnupg`、`.password-store`、`.netrc`、`.git-credentials`、`.aws/credentials`、`.aws/config`、`.azure/azureProfile.json`、`.config/gcloud`、`.kube/config`、`.docker/config.json`，以及 shell 历史 `.bash_history`、`.zsh_history`、钥匙环 `.local/share/keyrings`、浏览器配置 `.mozilla`。名字本身说明问题的看目录，否则看文件本身：项目里放构建文件的 `.docker/`、`azd` 的 `.azure/` 不算。
   - 顶层有 `etc/passwd`（宿主根目录）。
   - 下一层的某个目录里有上面的凭据（一组家目录）。
   - 工作区本身或顶层某个目录列不出来：别的账户的家目录通常是 0700 或 0750，`andromedad` 读不了；查不了的不算无害。`lost+found` 跳过（ext4 的每个文件系统根都有），不存在的不算。
-  - 只看到下一层，不跟随符号链接；最多看前 1024 个顶层条目，超过时也算命中。
+  - 只看到下一层；顶层条目是符号链接时不看进去，但通往标志的路径中间的符号链接（`.aws -> 别处`）会被跟随，这只可能多一次命中。最多看前 1024 个顶层条目，超过时也算命中。
+  - **这是启发式**（#127 re-review）：一个没有上面任何标志、`andromedad` 又能列出来的家目录（只有 `Documents/`、几张照片）不会被发现，仍是 `Ours`/高，也没有 `notes`。真正的保证仍是部署要求（下一条）与 M3、M6 能认出的绑定。
   命中时归为 M5h，记一条 `notes`，列出命中的标志（不写目录名，避免带出用户名），并提示改为挂载项目目录。M5h 可以用 Ring 1 的 `not_personal` 豁免（误判时，例如工作区里克隆了带 `.ssh/` 的 dotfiles 仓库）。§4.5 据此把姿态判为 `personal`，并报 `workspace_looks_like_home`（§4.6）。工作区照常可用：与 `-v ~/code:/workspace`（M3）一样，执行时由授权覆盖的个人挂载不隐藏（T06 §4.11）。
 - **部署要求**：工作区应当挂载项目目录或专用卷，不要挂整个家目录、整个 `/home` 或宿主根目录。挂了的话，M3、M6 或 M5h 会把它判为个人数据，姿态因此是 `personal`。
 - M4 对能装数据的文件系统只认整盘。从 tmpfs 的 `$XDG_RUNTIME_DIR` 或 `/tmp` 绑定出来的东西（`-v $SSH_AUTH_SOCK:/ssh-agent`、`-v /run/user/1000/gnupg:…`、tmpfs `/tmp` 上的 `-v /tmp/data:/data`）与 ext4 上同样的绑定一样落到 M6。固定挂载点 `/dev`、`/run`、`/tmp` 同样只认整盘，绑到 `/tmp` 的宿主目录也落到 M6。运行时自己注入的东西另有覆盖：podman 从 `/run` 的 tmpfs 绑进来的 `/run/.containerenv`、`/etc/hosts` 等属于运行时绑定；运行时用 `/dev/null` 或空 tmpfs 遮住的 `/proc/kcore`、`/sys/firmware` 等位于 `/proc`、`/sys` 之下（runc 不允许把别的目录绑进 `/proc`）。
