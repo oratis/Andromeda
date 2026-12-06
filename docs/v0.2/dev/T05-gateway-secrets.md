@@ -975,6 +975,30 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 
 `secret.set`、`secret.deleted` 见 §4.3。
 
+**现状（T05-10 审计，[`audit.rs`](../../../crates/andromeda-gateway/src/audit.rs)）**：
+- **接口**：`andromedad` 用 T03 的 `AuditLog::append` 实现 `GatewayAudit::record(AuditEntry { kind, principal, summary, data })`，交给网关一个 `AuditPipe`。
+  `Gateway`（`GatewayParts.audit`）与 `Metering` 共用这个 `AuditPipe`。
+- **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在 `serve` 或第一个计量请求时启动，每条记录各开一个任务写。
+- **写入失败**：`Metering` 从此回 500 `internal_error`（`reason = "audit_unavailable"`），直到 `andromedad` 重启；第一条错误文本由 `AuditPipe::failure()` 给 `doctor`。
+- **`model.request` 由三处写**：
+  - 监听器在 G4 之后、G5–G9 的拒绝。这时还没有转发，监听器自己生成 `x-andromeda-request-id` 写进响应与记录；
+  - `Metering` 在 G10–G13 的拒绝；
+  - 走到上游一侧的每个请求，在响应结束时由用量旁路写。
+- **G4 之前的拒绝**（包括 G2、G3）只计数，每 60 秒合成一条 `{"outcome":"unauthenticated","count":…,"window_seconds":60}`；`andromedad` 退出时最后不足一分钟的计数会丢失。
+- **字段**：
+  - `outcome` 取 `ok`、`client_aborted`、`upstream_error`、`timeout`、`not_sent`、`refused`、`unauthenticated`。上游答了但网关改用自己的错误回复的（`upstream_auth_failed`、`upstream_redirect`）记 `refused`，`error` 与 `reason` 是网关的码；
+  - `usage.source` 取 `stream`、`body`、`estimated`、`error_status`、`error_event`。没发出的请求 `usage` 为 `null`；
+  - 没有价格时 `cost_usd_micros` 为 `null`；
+  - `latency_ms.first_byte` 从发出前一刻算到响应头；
+  - `upstream_request_id` 取上游的 `request-id` 或 `x-request-id`，只收可见 ASCII，不超过 128 字节；
+  - mode B 下 `attribution` 恒为 `"unattributed"`，`purpose` 为 `null`。
+
+  为此 T05-8 的 `Tap` 多了两个默认空实现的方法：`headers`（上游响应头）与 `refused`（网关的状态与码，在 `finish` 之前调用）。
+- **`budget.exceeded`**：同一（作用域, 键, 维度）只写第一次；每一次拒绝仍各有一条 `model.request`。键里带窗口，换窗口自然再写一次。
+  记过的键超过 4096 个时整体清空，所以极少情况下同一窗口会再写一次，宁可重复，不可漏记。
+- **对抗测试**：记录里没有提示词、回答、密钥或令牌（`every_request_is_audited_once_without_content`、`refusals_are_audited_after_the_token_and_counted_before_it`，以及 `tests/upstream.rs` 里经过真实转发的一遍）。
+- **未覆盖**：上游的错误体因命中密钥扫描而被换掉时（§4.6.5），记录照上游的状态码写，没有网关的码；预算拒绝的措辞与 F05 对齐，随 T05-11 一起做。
+
 ### 4.11 其余控制端点
 
 #### 4.11.1 `GET /v2/models/providers`（harness、operator、host、viewer）
@@ -1058,8 +1082,9 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
 | 账本少返回了合计（适配器的缺陷） | 500 `internal_error`（`details.reason = "ledger_totals"`），不把那个预算当作没用过（§4.8.4 现状） |
 
-**接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录）合并之前，
+**接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录，§4.10 现状）合并之前，
 `andromedad` 不得把 `meter::Metering` 接进运行中的网关——宁可不可用，不可无审计。在那之前 T05-10 保持未完成。
+接入时 `Metering` 与 `GatewayParts.audit` 必须是同一个 `AuditPipe`，`GatewayParts.audit` 不得为 `None`。
 
 ### 4.13 并发、持久化、性能预算与依赖
 

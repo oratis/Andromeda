@@ -24,7 +24,7 @@ mod budget;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,11 +34,13 @@ use std::time::Duration;
 use andromeda_core::{ProviderId, Usage};
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Response};
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use crate::audit::{AuditEntry, AuditPipe, RequestAudit, outcome_name};
 use crate::config::GatewayConfig;
 use crate::proxy::route::RouteKind;
 use crate::proxy::{Admitted, Forward, GatewayBody, Refusal, refusal_response};
@@ -109,6 +111,10 @@ pub type Clock = dyn Fn() -> DateTime<Utc> + Send + Sync;
 pub struct Metering {
     inner: Arc<dyn TappedForward>,
     ledger: Arc<dyn UsageLedger>,
+    audit: Arc<AuditPipe>,
+    /// The (scope, key, dimension) whose first refusal has been audited
+    /// (§4.10: `budget.exceeded` once per window).
+    exceeded: Mutex<HashSet<String>>,
     budgets: RwLock<Arc<Budgets>>,
     counts: Arc<Mutex<Counts>>,
     /// Set when the ledger fails a record: from then on new requests are
@@ -171,6 +177,7 @@ impl Metering {
     pub fn new(
         inner: Arc<dyn TappedForward>,
         ledger: Arc<dyn UsageLedger>,
+        audit: Arc<AuditPipe>,
         budgets: Budgets,
         config: &GatewayConfig,
     ) -> Self {
@@ -178,6 +185,8 @@ impl Metering {
         Self {
             inner,
             ledger,
+            audit,
+            exceeded: Mutex::default(),
             budgets: RwLock::new(Arc::new(budgets)),
             counts: Arc::default(),
             ledger_failed: Arc::default(),
@@ -263,10 +272,20 @@ impl Metering {
 
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
         self.start_settling();
+        self.audit.start();
         let request_id = Uuid::new_v4();
         match self.admit(&admitted).await {
             Ok(charge) => self.send(admitted, request_id, charge).await,
             Err(refusal) => {
+                let mut audit = audit_of(&admitted, request_id);
+                audit.status = Some(refusal.status);
+                audit.outcome = "refused";
+                audit.error = Some(refusal.code);
+                audit.reason = refusal.reason;
+                self.audit.send(audit.entry());
+                if refusal.code == "budget_exhausted" {
+                    self.budget_exceeded(&admitted, &refusal);
+                }
                 let mut response = refusal_response(&refusal);
                 if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
                     response
@@ -278,8 +297,51 @@ impl Metering {
         }
     }
 
+    /// `budget.exceeded` (§4.10), the first time a (scope, key, dimension)
+    /// refuses a request.
+    fn budget_exceeded(&self, admitted: &Admitted, refusal: &Refusal) {
+        let Some(details) = &refusal.details else {
+            return;
+        };
+        let text = |name: &str| details.get(name).and_then(Value::as_str).unwrap_or("");
+        let seen = format!("{}/{}/{}", text("scope"), text("key"), text("dimension"));
+        {
+            let mut exceeded = self.exceeded.lock().unwrap_or_else(PoisonError::into_inner);
+            // Keys name their window, so old ones only take room.
+            if exceeded.len() >= 4096 {
+                exceeded.clear();
+            }
+            if !exceeded.insert(seen) {
+                return;
+            }
+        }
+        let mut data = details.clone();
+        data.insert("provider".to_owned(), json!(admitted.provider.id.as_str()));
+        data.insert("model".to_owned(), json!(admitted.prepared.model));
+        data.insert("session".to_owned(), Value::Null);
+        self.audit.send(AuditEntry {
+            kind: "budget.exceeded",
+            principal: andromeda_core::Principal::Harness,
+            summary: format!(
+                "{} {} {} used up",
+                text("scope"),
+                text("key"),
+                text("dimension")
+            ),
+            data: Value::Object(data),
+        });
+    }
+
     /// G10–G13.
     async fn admit(&self, admitted: &Admitted) -> Result<Charge, Refusal> {
+        if self.audit.failed() {
+            return Err(Refusal::new(
+                500,
+                "internal_error",
+                "the audit log failed; the gateway takes no requests until andromedad restarts",
+            )
+            .with_reason("audit_unavailable"));
+        }
         if self.ledger_failed() {
             return Err(Refusal::new(
                 500,
@@ -382,6 +444,8 @@ impl Metering {
             settled: self.settled.clone(),
             ledger_failed: Arc::clone(&self.ledger_failed),
             clock: Arc::clone(&self.clock),
+            audit: Arc::clone(&self.audit),
+            request: audit_of(&admitted, request_id),
         };
         let make_tap: MakeTap = Box::new(move |request| {
             Box::new(UsageTap::for_request(
@@ -414,6 +478,9 @@ struct Settle {
     settled: UnboundedSender<Settled>,
     ledger_failed: Arc<LedgerHealth>,
     clock: Arc<Clock>,
+    audit: Arc<AuditPipe>,
+    /// What the audit knows from the request.
+    request: RequestAudit,
 }
 
 impl Settle {
@@ -426,6 +493,29 @@ impl Settle {
         } = self.charge;
         // The upstream is done with: its permits go back at once.
         drop(permits);
+        let mut audit = self.request;
+        let exchange = &metered.exchange;
+        audit.status = exchange.gateway_status.or(metered.status);
+        // The provider answered, but the client got the gateway's error.
+        audit.outcome = if exchange.error.is_some() && metered.outcome == Outcome::Complete {
+            "refused"
+        } else {
+            outcome_name(metered.outcome)
+        };
+        audit.error = exchange.error;
+        audit.reason = exchange.reason;
+        audit.usage = metered
+            .chargeable()
+            .then_some((metered.tokens, metered.source));
+        audit.cost_usd_micros = exchange.priced.then_some(metered.usage.cost_usd_micros);
+        audit.response_bytes = exchange.response_bytes;
+        audit.first_byte_ms = exchange.first_byte_ms;
+        audit.total_ms = Some(exchange.total_ms);
+        audit
+            .upstream_request_id
+            .clone_from(&exchange.upstream_request_id);
+        // Never blocks, never spawns: this may run in a `Drop`.
+        self.audit.send(audit.entry());
         // Nothing sent, or auxiliary: nothing to charge (§4.8.3, §4.6.4).
         let Some(in_flight) = in_flight else { return };
         if !metered.chargeable() {
@@ -451,6 +541,22 @@ impl Settle {
             self.ledger_failed
                 .fail("the settling task has stopped".to_owned());
         }
+    }
+}
+
+/// What the audit knows of a request before it is answered.
+fn audit_of(admitted: &Admitted, request_id: Uuid) -> RequestAudit {
+    RequestAudit {
+        request_id: Some(request_id.to_string()),
+        provider: Some(admitted.provider.id.to_string()),
+        model: admitted.prepared.model.clone(),
+        family: Some(admitted.provider.family.as_str()),
+        path: Some(admitted.target.suffix.clone()),
+        aux: admitted.target.kind == RouteKind::Auxiliary,
+        stream: admitted.prepared.stream,
+        token_label: Some(admitted.token.label),
+        request_bytes: admitted.prepared.body.len() as u64,
+        ..RequestAudit::default()
     }
 }
 

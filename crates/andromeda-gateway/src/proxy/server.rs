@@ -30,7 +30,8 @@ use super::handoff::{
     ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
 };
 use super::refusal::Refusal;
-use super::route::{Target, parse_target, provider};
+use super::route::{ProviderRef, RouteKind, Target, parse_target, provider};
+use crate::audit::{AuditPipe, RequestAudit};
 use crate::config::GatewayConfig;
 use crate::registry::{CompiledModels, Provider};
 use crate::secrets::SecretStore;
@@ -114,6 +115,10 @@ pub struct GatewayParts {
     /// The egress proxy sharing the listener; `None` answers every
     /// non-origin-form request 400.
     pub handoff: Option<Arc<dyn Handoff>>,
+    /// Where refusals are audited (T05 §4.10): a `model.request` for each
+    /// after G4, a per-minute count for those before. `None` audits
+    /// nothing (tests; `andromedad` always gives the pipe `Metering` has).
+    pub audit: Option<Arc<AuditPipe>>,
 }
 
 /// The model gateway on its listener.
@@ -125,6 +130,7 @@ pub struct Gateway {
     peer: Option<Arc<dyn PeerUid>>,
     forward: Arc<dyn Forward>,
     handoff: Option<Arc<dyn Handoff>>,
+    audit: Option<Arc<AuditPipe>>,
     stopped: AtomicBool,
     failures: FailureLimiter,
     connections: Arc<Semaphore>,
@@ -148,6 +154,7 @@ impl Gateway {
             peer: parts.peer.or_else(platform_peer),
             forward: parts.forward,
             handoff: parts.handoff,
+            audit: parts.audit,
             stopped: AtomicBool::new(false),
             failures: FailureLimiter::default(),
             connections: Arc::new(Semaphore::new(connections)),
@@ -199,6 +206,9 @@ impl Gateway {
                 std::io::ErrorKind::InvalidInput,
                 "the model gateway listens on loopback only",
             ));
+        }
+        if let Some(audit) = &self.audit {
+            audit.start();
         }
         loop {
             let Ok((stream, remote)) = listener.accept().await else {
@@ -282,18 +292,45 @@ impl Gateway {
         remote: SocketAddr,
         peer: Peer,
     ) -> Response<GatewayBody> {
-        match self.admit(request, remote, peer).await {
+        let mut seen = None;
+        match self.admit(request, remote, peer, &mut seen).await {
             Ok(admitted) => self.forward.forward(admitted).await,
-            Err(refusal) => refusal_response(&refusal),
+            Err(refusal) => {
+                let mut response = refusal_response(&refusal);
+                let Some(audit) = &self.audit else {
+                    return response;
+                };
+                match seen {
+                    // G5–G9: refused after the token was accepted.
+                    Some(mut request) => {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        if let Ok(value) = header::HeaderValue::from_str(&id) {
+                            response
+                                .headers_mut()
+                                .insert("x-andromeda-request-id", value);
+                        }
+                        request.request_id = Some(id);
+                        request.status = Some(refusal.status);
+                        request.outcome = "refused";
+                        request.error = Some(refusal.code);
+                        request.reason = refusal.reason;
+                        audit.send(request.entry());
+                    }
+                    None => audit.unauthenticated(),
+                }
+                response
+            }
         }
     }
 
-    /// G2–G9.
+    /// G2–G9. `seen` is filled once G4 has accepted the token, with what
+    /// the audit may know of the request (never the token).
     async fn admit(
         &self,
         request: Request<Incoming>,
         remote: SocketAddr,
         peer: Peer,
+        seen: &mut Option<RequestAudit>,
     ) -> Result<Admitted, Refusal> {
         let (mut parts, body) = request.into_parts();
         // A later request on a kept-alive connection is parsed by hyper:
@@ -331,6 +368,7 @@ impl Gateway {
             parts.headers.remove(name);
         }
         target.query_key = None;
+        *seen = Some(audit_after_g4(&target, &token));
         // G6.
         let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
         let content_type = content_types.next().and_then(|value| value.to_str().ok());
@@ -367,6 +405,11 @@ impl Gateway {
         } else {
             prepare(&target, bytes, models.providers())?
         };
+        if let Some(seen) = seen.as_mut() {
+            seen.provider = Some(prepared.provider.to_string());
+            seen.model.clone_from(&prepared.model);
+            (seen.stream, seen.request_bytes) = (prepared.stream, prepared.body.len() as u64);
+        }
         // G8, G9.
         let registered = provider(models.providers(), &prepared.provider)?;
         if let Some(secret) = &registered.secret
@@ -469,6 +512,23 @@ impl Gateway {
             drop(quota.split(quota.num_permits() - used));
         }
         Ok((bytes, quota))
+    }
+}
+
+/// What the audit may know of a request once G4 has accepted its token
+/// (never the token itself).
+fn audit_after_g4(target: &Target, token: &TokenMatch) -> RequestAudit {
+    RequestAudit {
+        provider: match &target.provider {
+            ProviderRef::Fixed(id) => Some(id.to_string()),
+            ProviderRef::Auto => None,
+        },
+        model: target.path_model.clone(),
+        family: Some(target.family.as_str()),
+        path: Some(target.suffix.clone()),
+        aux: target.kind == RouteKind::Auxiliary,
+        token_label: Some(token.label),
+        ..RequestAudit::default()
     }
 }
 

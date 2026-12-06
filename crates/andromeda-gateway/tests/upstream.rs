@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use andromeda_core::{Principal, SecretName};
+use andromeda_gateway::audit::{AuditEntry, AuditFuture, AuditPipe, GatewayAudit};
 use andromeda_gateway::meter::{
     Budgets, LedgerFuture, LedgerKey, Metering, ModelUsageRecord, UsageLedger,
 };
@@ -173,22 +174,31 @@ async fn start_with(
 
 /// Routes for the metered gateway: the smoke model, and the other mock
 /// models by an allow entry.
-const METERED_ROUTES: &str = "schema = 1
-[routes]
-chat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }
-";
+const METERED_ROUTES: &str = "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }\n\
+[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-upstream_*\"]\n";
 
-/// The gateway with `Metering` around `Upstream` and `ledger`.
-async fn start_metered(ledger: Arc<dyn UsageLedger>) -> Harness {
-    start_inner("local", None, GatewayConfig::default(), None, Some(ledger)).await
+/// The gateway with `Metering` around `Upstream`, `ledger` and `audit`.
+async fn start_metered(ledger: Arc<dyn UsageLedger>, audit: Arc<dyn GatewayAudit>) -> Harness {
+    start_inner(
+        "local",
+        None,
+        GatewayConfig::default(),
+        None,
+        Some((ledger, audit)),
+    )
+    .await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one harness: mock, keys, registry, forwarder, gateway"
+)]
 async fn start_inner(
     network: &str,
     roots: Option<Roots>,
     config: GatewayConfig,
     taps: Option<Arc<TapFactory>>,
-    ledger: Option<Arc<dyn UsageLedger>>,
+    metered: Option<(Arc<dyn UsageLedger>, Arc<dyn GatewayAudit>)>,
 ) -> Harness {
     let dir = tempfile::TempDir::new().unwrap();
     let pki = tls::generate(HOSTS).unwrap();
@@ -240,7 +250,7 @@ async fn start_inner(
     let models = compile_models(
         &registry(mock_port, network, fakes),
         None,
-        ledger.is_some().then_some(METERED_ROUTES),
+        metered.is_some().then_some(METERED_ROUTES),
         &SecretIndex::default(),
     )
     .unwrap()
@@ -258,10 +268,11 @@ async fn start_inner(
     }
     let forward = Arc::new(forward);
     let models = Arc::new(models);
-    let outer: Arc<dyn Forward> = match ledger {
-        Some(ledger) => Arc::new(Metering::new(
+    let outer: Arc<dyn Forward> = match metered {
+        Some((ledger, audit)) => Arc::new(Metering::new(
             Arc::clone(&forward) as Arc<dyn TappedForward>,
             ledger,
+            AuditPipe::new(audit),
             Budgets::default(),
             &config,
         )),
@@ -275,6 +286,7 @@ async fn start_inner(
         peer: Some(Arc::new(FixedPeer)),
         forward: outer,
         handoff: None,
+        audit: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -1039,6 +1051,17 @@ async fn usage_is_read_from_every_family_streamed_and_whole() {
     }
 }
 
+/// The audit log of the metered gateway: keeps its entries.
+#[derive(Default)]
+struct Audited(std::sync::Mutex<Vec<AuditEntry>>);
+
+impl GatewayAudit for Audited {
+    fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+        self.0.lock().unwrap().push(entry);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// The ledger of the metered gateway: keeps its records.
 #[derive(Default)]
 struct Kept(std::sync::Mutex<Vec<ModelUsageRecord>>);
@@ -1058,9 +1081,15 @@ impl UsageLedger for Kept {
 /// what the provider reported under the id the client saw, and refuses a
 /// model outside the routes before anything is sent.
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one walk through ledger and audit")]
 async fn the_metered_gateway_records_what_the_provider_reported() {
     let ledger = Arc::new(Kept::default());
-    let harness = start_metered(Arc::clone(&ledger) as Arc<dyn UsageLedger>).await;
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
     let headers = [
         ("x-api-key", harness.token.as_str()),
         ("content-type", "application/json"),
@@ -1114,4 +1143,49 @@ async fn the_metered_gateway_records_what_the_provider_reported() {
         "nothing reached the provider"
     );
     assert_eq!(ledger.0.lock().unwrap().len(), 0);
+    // The gateway's own answers for the provider's are audited with their
+    // codes; every exchange carries the provider's request id.
+    for (scenario, status) in [("upstream_redirect", 502), ("upstream_auth_echo", 401)] {
+        let reply = send(
+            harness.address,
+            "/anthropic/v1/messages",
+            &headers,
+            &anthropic_body(&format!("claude-mock-{scenario}"), false),
+        )
+        .await;
+        assert_eq!(reply.status, status, "{scenario}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let entries = audit.0.lock().unwrap();
+    let requests: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.kind == "model.request")
+        .map(|entry| &entry.data)
+        .collect();
+    assert_eq!(requests.len(), 5);
+    let ok: Vec<&&Value> = requests
+        .iter()
+        .filter(|data| data["outcome"] == "ok")
+        .collect();
+    assert_eq!(ok.len(), 2);
+    for data in &ok {
+        assert!(data["upstream_request_id"].is_string(), "{data}");
+        assert!(data["latency_ms"]["first_byte"].is_u64());
+        assert!(data["response_bytes"].as_u64().unwrap() > 0);
+    }
+    let refused = |code: &str| {
+        requests
+            .iter()
+            .find(|data| data["error"] == code)
+            .unwrap_or_else(|| panic!("{code}"))
+    };
+    assert_eq!(refused("forbidden")["reason"], "model_not_routed");
+    assert_eq!(
+        refused("upstream_unavailable")["reason"],
+        "upstream_redirect"
+    );
+    assert_eq!(refused("upstream_unavailable")["status"], 502);
+    assert_eq!(refused("upstream_auth_failed")["status"], 401);
+    let all = format!("{entries:?}");
+    assert!(!all.contains(ANTHROPIC_KEY) && !all.contains(&harness.token));
 }
