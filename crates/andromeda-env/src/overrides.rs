@@ -76,7 +76,7 @@ fn absolute(key: &'static str, paths: &[PathBuf]) -> Result<Vec<PathBuf>, Overri
 }
 
 impl DeployPosture {
-    /// From `/etc/andromeda/andromedad.toml` `[posture]` (T04 §4.2):
+    /// From the deployment configuration's `[posture]` (T04 §4.2):
     /// `personal_mounts` and `force_kind`.
     ///
     /// # Errors
