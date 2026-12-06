@@ -539,6 +539,24 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 第 5 步之所以不用标准库直接切 UID，是因为设置附加组在稳定版标准库里没有安全接口，
 统一交给启动器可以保持 `unsafe_code = "forbid"`。
 
+**现状（T04-7 第一部分）**：[`init/`](../../../crates/andromeda-daemon/src/init/mod.rs)，二进制 `andromeda-init` 与 `andromedad` 同在 `andromeda-daemon` crate（T12 的构建按名称找到它）；
+测试 [`tests/init.rs`](../../../crates/andromeda-daemon/tests/init.rs)（不需要 root：临时目录、替身 `dpkg-query`/`apt-get` 脚本、`sh` 子进程）。
+
+- **配置**：三种用法都先读部署配置（`ANDROMEDA_CONFIG` 或布局的 `andromedad.toml`，与 `andromedad` 同一校验），账户名、`ANDROMEDA_HOME` 与 `profile` 都取自它。
+- **第 2 步**：账户与组按名称在 `/etc/passwd`、`/etc/group` 里找（同 `accounts.rs`，不经 NSS）；三个账户必须是不同的非 root 用户。缺失或冲突以 78 退出。
+- **第 3 步**（`--prepare` 同此）：运行时目录与状态卷顶层目录缺失时按 00 §3.2、§3.3 的属主与模式创建（先建、再 `lchown`、最后设模式，所以 setgid、sticky 位不受 umask 与 `chown` 影响）；
+  已存在的一律不改；`kernel/` 不是 0700、不属内核账户时以 78 退出并给出修复命令，不替操作员修。`/run/andromeda-desktop` 只在 `profile = "gui"` 时建。
+  卷根按 T12 §4.5：缺失则建；属主不对但为空（新建的绑定挂载）则改为应有的属主与模式；属主不对且非空则拒绝。工作区（仅容器形态）：`/workspace` 是挂载点时
+  `$ANDROMEDA_HOME/workspace` 链到它；否则真实目录建在状态卷里，镜像里空的 `/workspace` 换成指向它的链接，非空则拒绝（里面的文件会被遮住）。cgroup 的移动（`/sys/fs/cgroup/init` 与助手的 `andromeda`，T06 §4.10.1）尚未实现。
+- **`--apply-apt`**：读当前代际的 `harness/packages.toml`（没有就什么都不做），名称再按 apt 通道的规则查一遍（T06 §4.4.3：Debian 名称、不以 `-` 结尾，版本只用 Debian 字符），
+  与 `dpkg-query -W` 比较（固定了版本的按版本比），缺什么才 `apt-get update` 再 `apt-get -y --no-install-recommends install -- <名称[=版本]…>`，环境固定，总时限 15 分钟，超时杀掉。
+  装完再查一遍 `dpkg-query` 决定 `installed` 与 `failed`，写运行时目录的 `packages-apply.json`（`build_id` 取 `image.json`）。包装不上不算错误（退出 0，不阻止启动）；清单不可用或 `dpkg-query` 失败以 65 退出。
+- **PID 1**（第 1、4–8 步）：不是 PID 1 以 64 退出（VM 用两个子命令）。root 时先跑第 2–3 步与 `--apply-apt`（在助手及其 apt 通道之前），再启动 `andromeda-sandbox spawner`、等它的 socket 出现（30 秒），
+  然后启动 `andromedad`。以 `wait(-1)` 回收所有子进程（含孤儿），只对两个已知进程动作；TERM、INT 转发给 `andromedad`。`andromedad` 以 65、78 退出不再重启；其余按 1、2、4、8 秒退避重启，
+  连续 5 次失败（运行满 60 秒清零）后停止重启；两种情况都保持运行。助手退出时先 TERM `andromedad`，按同一计数一起重启。收到 TERM：转发，等 30 秒，再 TERM 助手、KILL 剩余进程，以 `andromedad` 的退出码退出。
+- **第 5 步以 root 运行时尚不可用**：要经启动器的 `kernel-daemon` 档位启动 `andromedad`（T06 §4.5.2），而规格格式要等 T06-15（`oom_score_adj` 可选、内核账户的写法）。
+  在那之前真实启动器拒绝这条路径，init 记录原因并保持容器存活（不会退回到不经启动器的切换身份）；不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+
 操作员进入容器的方式：平台的 exec 或控制台进入后是 root，即操作员，直接运行 `andromeda console`。
 
 ### 4.12 失败路径

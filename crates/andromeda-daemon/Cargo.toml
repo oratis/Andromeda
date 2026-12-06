@@ -11,10 +11,17 @@ rust-version.workspace = true
 name = "andromedad"
 path = "src/main.rs"
 
+# PID 1 of the container form, and `--prepare` / `--apply-apt` (T04 §4.11).
+[[bin]]
+name = "andromeda-init"
+path = "src/bin/andromeda-init.rs"
+
 [dependencies]
 andromeda-core.workspace = true
 # The executor's call store over the session service (`src/calls.rs`).
 andromeda-executor.workspace = true
+# `packages.toml` for `andromeda-init --apply-apt` (T04 §4.11).
+andromeda-harness.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 axum.workspace = true
