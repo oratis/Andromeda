@@ -3,13 +3,16 @@
 //! kernel (T04-11) runs the plan through its own ports and records the
 //! outcome in `meta.json`'s `verify` ([`VerifyResult`]).
 //!
-//! - **Step 8** ([`ReloadPlan::of`]) follows the reload table of §4.8:
-//!   rules and parameters go to the policy engine, providers and routes to
-//!   the gateway, services to the supervisor (T04 §4.6: start, stop,
-//!   restart), schedules to the scheduler, tools to the MCP server's
-//!   `tools/list_changed`, interface panels to T13. Whether `lisa` restarts
-//!   is T11's conclusion, which T08-8 already drew ([`Activation`]'s
-//!   `restart_lisa`); skills reload in LISA itself.
+//! - **Step 8** ([`ReloadPlan::of`]) follows the reload table of §4.8 as
+//!   T11 §12 #10 settled it, one arm per kind so a new kind cannot slip
+//!   through: rules and parameters go to the policy engine, parameters
+//!   (the budgets, F05 §3.6), providers and routes to the gateway, services
+//!   to the supervisor (T04 §4.6: start, stop, restart), schedules to the
+//!   scheduler, interface panels to T13. Tools restart `lisa` (its MCP
+//!   client ignores `tools/list_changed`, T11 F7, until L10) besides the
+//!   notification; hooks and LISA's configuration restart `lisa`; channels
+//!   restart only the channel services. T08-8's flags add what its LISA
+//!   paths need. Skills reload in LISA itself.
 //! - **Step 9** ([`checks`]) runs only the checks the change touches, in
 //!   the order of the verification table. A reload that failed is a failed
 //!   check of its own (`reload.<part>`), so it rolls the change back like
@@ -17,7 +20,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use andromeda_core::HarnessKind;
+use andromeda_core::{HarnessKind, PackageManager};
+
+use crate::manifest::packages::PackageEntry;
 
 use crate::store::{Domain, EntryOp, Manifest, VerifyCheck, VerifyResult};
 
@@ -37,8 +42,10 @@ pub struct Activation {
     pub restart_channels: bool,
     /// `tools/<name>/` whose content changed ([`changed_tools`]).
     pub tools_changed: BTreeSet<String>,
-    /// Packages the change added (T08-10's diff).
-    pub packages_added: Vec<String>,
+    /// Packages the change installed (T08-10's diff), with their manager,
+    /// without the apt packages deferred to the next start (#248 V11):
+    /// those are not there yet, and the change stands.
+    pub packages_added: Vec<(PackageManager, PackageEntry)>,
 }
 
 /// What the supervisor does with the service manifests (T04 §4.6).
@@ -62,21 +69,25 @@ impl ServiceActions {
 pub struct ReloadPlan {
     /// `PolicyRule`, `HarnessParam`: rules and the session template reload
     /// (T02, T04); envelopes already issued are judged by the new rules at
-    /// their next authorization.
+    /// their next authorization. It says whether LISA's launch arguments
+    /// (`[loop]`) changed; `lisa` then restarts.
     pub policy: bool,
-    /// `ModelProvider`, `ModelRoute`: the gateway reloads (T05). It says
-    /// whether LISA's launch arguments changed; `lisa` then restarts.
+    /// `ModelProvider`, `ModelRoute`, and `HarnessParam` for the budgets:
+    /// the gateway reloads (T05 `reload`, F05 §3.6). It says whether LISA's
+    /// launch arguments changed; `lisa` then restarts.
     pub gateway: bool,
     /// `Service`.
     pub services: ServiceActions,
     /// `Schedule`.
     pub schedules: bool,
-    /// `Tool`: the MCP server sends `notifications/tools/list_changed` (T09).
+    /// `Tool`: the MCP server sends `notifications/tools/list_changed` (T09);
+    /// LISA only sees it after its restart (below) until L10.
     pub tools: bool,
     /// `UiPanel` (T13).
     pub ui_panels: bool,
-    /// `Hook`, `LisaConfig`, `Channel` as T11 decides (T08-8).
+    /// `Tool`, `Hook`, `LisaConfig` (T11 §12 #10), or T08-8's flag.
     pub restart_lisa: bool,
+    /// `Channel`, or T08-8's flag.
     pub restart_channels: bool,
 }
 
@@ -84,21 +95,45 @@ impl ReloadPlan {
     /// The plan for `a`, following §4.8's reload table.
     #[must_use]
     pub fn of(a: &Activation) -> Self {
-        let any = |kinds: &[HarnessKind]| kinds.iter().any(|k| a.kinds.contains(k));
-        Self {
-            policy: any(&[HarnessKind::PolicyRule, HarnessKind::HarnessParam]),
-            gateway: any(&[HarnessKind::ModelProvider, HarnessKind::ModelRoute]),
+        let mut plan = Self {
             services: ServiceActions {
                 start: a.services_added.clone(),
                 stop: a.services_removed.clone(),
                 restart: a.services_changed.clone(),
             },
-            schedules: any(&[HarnessKind::Schedule]),
-            tools: any(&[HarnessKind::Tool]),
-            ui_panels: any(&[HarnessKind::UiPanel]),
             restart_lisa: a.restart_lisa,
             restart_channels: a.restart_channels,
+            ..Self::default()
+        };
+        // Every kind has its arm: a new one does not compile until it says
+        // what it reloads (#282 review).
+        for kind in &a.kinds {
+            match kind {
+                HarnessKind::PolicyRule => plan.policy = true,
+                HarnessKind::HarnessParam => {
+                    plan.policy = true;
+                    plan.gateway = true;
+                }
+                HarnessKind::ModelProvider | HarnessKind::ModelRoute => plan.gateway = true,
+                HarnessKind::Schedule => plan.schedules = true,
+                HarnessKind::Tool => {
+                    plan.tools = true;
+                    plan.restart_lisa = true;
+                }
+                HarnessKind::UiPanel => plan.ui_panels = true,
+                HarnessKind::Hook | HarnessKind::LisaConfig => plan.restart_lisa = true,
+                HarnessKind::Channel => plan.restart_channels = true,
+                // Services act by the lists above. The rest are read when
+                // used, or reloaded by LISA itself; packages are step 4's
+                // and checked by `packages.present`.
+                HarnessKind::Service
+                | HarnessKind::Skill
+                | HarnessKind::Agent
+                | HarnessKind::Memory
+                | HarnessKind::Package => {}
+            }
         }
+        plan
     }
 
     /// Nothing to tell anyone (a change of skills, memory or agents only).
@@ -121,8 +156,9 @@ pub enum Check {
     ModelRoute,
     /// `lisa.health`: LISA's health endpoint answers in its time.
     LisaHealth,
-    /// `packages.present`: every added package can be queried.
-    PackagesPresent(Vec<String>),
+    /// `packages.present`: every added package can be queried, by its
+    /// manager.
+    PackagesPresent(Vec<(PackageManager, PackageEntry)>),
 }
 
 impl Check {
@@ -142,7 +178,8 @@ impl Check {
 /// What step 9 checks after `plan` ran, in the order of §4.8's table.
 /// `selftests`: the changed tools that declare a selftest (in the new
 /// generation's `tool.toml`). `route_key_stored`: the default route's key
-/// is in the secret store (without it there is nothing to probe).
+/// is in the secret store (without it there is nothing to probe); the
+/// route is probed only when routes or providers changed, not for a budget.
 /// `lisa_restarted`: step 8 restarted `lisa`, by the plan or because the
 /// gateway reported new launch arguments.
 #[must_use]
@@ -172,7 +209,10 @@ pub fn checks(
     ready.sort();
     ready.dedup();
     out.extend(ready.into_iter().map(|s| Check::ServiceReady(s.clone())));
-    if plan.gateway && route_key_stored {
+    let routes = [HarnessKind::ModelProvider, HarnessKind::ModelRoute]
+        .iter()
+        .any(|k| a.kinds.contains(k));
+    if routes && route_key_stored {
         out.push(Check::ModelRoute);
     }
     if lisa_restarted {

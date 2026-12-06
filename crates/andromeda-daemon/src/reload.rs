@@ -8,13 +8,15 @@
 //!   services (stop the removed ones, restart the changed ones, start the
 //!   new ones), the scheduler, the MCP tool list, the interface panels,
 //!   the channels, and last `lisa`, once everything it reads is reloaded.
-//!   `lisa` restarts when T08-8 says so, or when the gateway reports that
-//!   LISA's launch arguments changed. Each reload has the total limit; one
+//!   `lisa` restarts when the plan says so, or when the policy engine or
+//!   the gateway reports that LISA's launch arguments changed. A reload
 //!   that fails or runs out is recorded as a failed `reload.<part>`, which
 //!   fails the verification ("记入验证结果").
-//! - **Step 9** runs the checks one after another within the total limit;
-//!   `lisa.health` also within its own. A check the total limit left no
-//!   time for fails as not run. The caller rolls back on `ok: false`.
+//! - **Step 9** runs the checks one after another; `lisa.health` also
+//!   within its own limit, and even when the restart failed.
+//! - **One deadline** for both steps: `total_timeout_seconds` from the
+//!   start. A reload or check it leaves no time for is not started and
+//!   fails as not run. The caller rolls back on `ok: false`.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -22,7 +24,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use andromeda_harness::reload::{Activation, Check, Outcome, ReloadPlan, checks, verify_result};
-use andromeda_harness::store::VerifyResult;
+use andromeda_harness::store::{StoreLock, VerifyResult};
 use tokio::time::Instant;
 
 /// A port's answer.
@@ -35,12 +37,22 @@ pub struct GatewayReloaded {
     pub lisa_args_changed: bool,
 }
 
+/// What the policy reload found (T02, T04).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyReloaded {
+    /// `harness.toml`'s `[loop]`, which goes into LISA's start parameters
+    /// (T08 §4.3), changed: `lisa` restarts.
+    pub lisa_args_changed: bool,
+}
+
 /// Step 8's parts. Each answers once its part has taken the new
-/// generation, or why it could not.
+/// generation, or why it could not. A reload cut off at the deadline is
+/// dropped: a port must leave its part running (the old or the new
+/// generation) when its future is dropped.
 pub trait ReloadPorts: Send + Sync {
-    /// Rules and the session template (T02, T04).
-    fn policy(&self) -> PortFuture<'_, Result<(), String>>;
-    /// Providers and routes (T05).
+    /// Rules, the session template and `[loop]` (T02, T04).
+    fn policy(&self) -> PortFuture<'_, Result<PolicyReloaded, String>>;
+    /// Providers, routes and budgets (T05).
     fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>>;
     /// The supervisor (T04 §4.6).
     fn stop_service(&self, name: String) -> PortFuture<'_, Result<(), String>>;
@@ -57,7 +69,9 @@ pub trait ReloadPorts: Send + Sync {
     fn restart_lisa(&self) -> PortFuture<'_, Result<(), String>>;
 }
 
-/// Step 9's checks.
+/// Step 9's checks. `service.ready` passes for a service this deployment's
+/// profile does not run, and for one that exits 0 to say it does not apply
+/// here: the change is not rolled back for those.
 pub trait CheckPorts: Send + Sync {
     /// The default route's key is in the secret store: `model.route` has
     /// something to probe.
@@ -69,7 +83,7 @@ pub trait CheckPorts: Send + Sync {
 /// `harness.toml`'s `[verify]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// `total_timeout_seconds`: step 8, and again step 9.
+    /// `total_timeout_seconds`: steps 8 and 9 together.
     pub total: Duration,
     /// `lisa_health_timeout_seconds`.
     pub lisa_health: Duration,
@@ -97,9 +111,12 @@ pub struct Verification {
     pub lisa_restarted: bool,
 }
 
-/// Steps 8 and 9 for `a`. `selftests`: the changed tools that declare a
-/// selftest in the new generation.
+/// Steps 8 and 9 for `a`, under the store's lock (§4.8: the whole apply
+/// holds `generations/.lock`). `selftests`: the changed tools that declare
+/// a selftest in the new generation. Both steps share one deadline,
+/// `limits.total` from now.
 pub async fn reload_and_verify(
+    _lock: &StoreLock,
     a: &Activation,
     selftests: &BTreeSet<String>,
     reloads: &dyn ReloadPorts,
@@ -107,9 +124,12 @@ pub async fn reload_and_verify(
     limits: Limits,
 ) -> Verification {
     let plan = ReloadPlan::of(a);
-    let mut outcomes = Vec::new();
-    let lisa_restarted = reload(&plan, reloads, limits.total, &mut outcomes).await;
-    let deadline = Instant::now() + limits.total;
+    let mut run = Run {
+        deadline: Instant::now() + limits.total,
+        total: limits.total,
+        outcomes: Vec::new(),
+    };
+    let lisa_restarted = reload(&plan, reloads, &mut run).await;
     for check in checks(
         &plan,
         a,
@@ -117,31 +137,11 @@ pub async fn reload_and_verify(
         ports.route_key_stored(),
         lisa_restarted,
     ) {
+        let own = (check == Check::LisaHealth).then_some(limits.lisa_health);
         let name = check.name();
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            outcomes.push(Outcome {
-                name,
-                failure: Some(format!(
-                    "not run: the verification limit of {:?} had passed",
-                    limits.total
-                )),
-                ms: 0,
-            });
-            continue;
-        }
-        let limit = if check == Check::LisaHealth {
-            left.min(limits.lisa_health)
-        } else {
-            left
-        };
-        let (failure, ms) = timed(limit, ports.run(check, limit)).await;
-        outcomes.push(Outcome {
-            name,
-            failure: failure.err(),
-            ms,
-        });
+        run.step(name, own, |limit| ports.run(check, limit)).await;
     }
+    let outcomes = run.outcomes;
     Verification {
         result: verify_result(&outcomes),
         failures: outcomes
@@ -152,73 +152,115 @@ pub async fn reload_and_verify(
     }
 }
 
-/// Step 8. Failed reloads go into `outcomes`; returns whether `lisa` was
-/// restarted.
-async fn reload(
-    plan: &ReloadPlan,
-    ports: &dyn ReloadPorts,
+/// One deadline for steps 8 and 9, and what they recorded.
+struct Run {
+    deadline: Instant,
     total: Duration,
-    outcomes: &mut Vec<Outcome>,
-) -> bool {
-    let deadline = Instant::now() + total;
-    let mut step = async |name: String, hook: PortFuture<'_, Result<(), String>>| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let (result, ms) = timed(left, hook).await;
-        if let Err(failure) = result {
-            outcomes.push(Outcome {
+    outcomes: Vec<Outcome>,
+}
+
+impl Run {
+    /// `hook` (given its limit) if time is left, within the time left and
+    /// `own`. One the deadline left no time for is not started at all: a
+    /// started reload could stop a part and be dropped half done (#282
+    /// review). Failures are recorded; a success returns its value.
+    async fn step<'p, T>(
+        &mut self,
+        name: String,
+        own: Option<Duration>,
+        hook: impl FnOnce(Duration) -> PortFuture<'p, Result<T, String>>,
+    ) -> Option<T> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.outcomes.push(Outcome {
                 name,
-                failure: Some(failure),
-                ms,
+                failure: Some(format!(
+                    "not run: the limit of {:?} for reloading and verifying had passed",
+                    self.total
+                )),
+                ms: 0,
             });
+            return None;
         }
-    };
-    if plan.policy {
-        step("reload.policy".into(), ports.policy()).await;
+        let limit = own.map_or(left, |own| own.min(left));
+        let (result, ms) = timed(limit, hook(limit)).await;
+        let recorded = name.starts_with("reload.");
+        match result {
+            Ok(value) => {
+                // Checks are recorded passed or failed; reloads only failed.
+                if !recorded {
+                    self.outcomes.push(Outcome {
+                        name,
+                        failure: None,
+                        ms,
+                    });
+                }
+                Some(value)
+            }
+            Err(failure) => {
+                self.outcomes.push(Outcome {
+                    name,
+                    failure: Some(failure),
+                    ms,
+                });
+                None
+            }
+        }
     }
+}
+
+/// Step 8. Failed reloads go into `run`; returns whether `lisa` was to be
+/// restarted (its health is checked even when the restart failed).
+async fn reload(plan: &ReloadPlan, ports: &dyn ReloadPorts, run: &mut Run) -> bool {
     let mut lisa = plan.restart_lisa;
-    if plan.gateway {
-        let gateway = Box::pin(async {
-            let reloaded = ports.gateway().await?;
-            lisa |= reloaded.lisa_args_changed;
-            Ok(())
-        });
-        step("reload.gateway".into(), gateway).await;
+    if plan.policy
+        && let Some(reloaded) = run
+            .step("reload.policy".into(), None, |_| ports.policy())
+            .await
+    {
+        lisa |= reloaded.lisa_args_changed;
+    }
+    if plan.gateway
+        && let Some(reloaded) = run
+            .step("reload.gateway".into(), None, |_| ports.gateway())
+            .await
+    {
+        lisa |= reloaded.lisa_args_changed;
     }
     for name in &plan.services.stop {
-        step(
-            format!("reload.service.stop:{name}"),
-            ports.stop_service(name.clone()),
-        )
-        .await;
+        let label = format!("reload.service.stop:{name}");
+        run.step(label, None, |_| ports.stop_service(name.clone()))
+            .await;
     }
     for name in &plan.services.restart {
-        step(
-            format!("reload.service.restart:{name}"),
-            ports.restart_service(name.clone()),
-        )
-        .await;
+        let label = format!("reload.service.restart:{name}");
+        run.step(label, None, |_| ports.restart_service(name.clone()))
+            .await;
     }
     for name in &plan.services.start {
-        step(
-            format!("reload.service.start:{name}"),
-            ports.start_service(name.clone()),
-        )
-        .await;
+        let label = format!("reload.service.start:{name}");
+        run.step(label, None, |_| ports.start_service(name.clone()))
+            .await;
     }
     if plan.schedules {
-        step("reload.schedules".into(), ports.schedules()).await;
+        run.step("reload.schedules".into(), None, |_| ports.schedules())
+            .await;
     }
     if plan.tools {
-        step("reload.tools".into(), ports.tools()).await;
+        run.step("reload.tools".into(), None, |_| ports.tools())
+            .await;
     }
     if plan.ui_panels {
-        step("reload.ui_panels".into(), ports.ui_panels()).await;
+        run.step("reload.ui_panels".into(), None, |_| ports.ui_panels())
+            .await;
     }
     if plan.restart_channels {
-        step("reload.channels".into(), ports.restart_channels()).await;
+        run.step("reload.channels".into(), None, |_| ports.restart_channels())
+            .await;
     }
     if lisa {
-        step("reload.lisa".into(), ports.restart_lisa()).await;
+        run.step("reload.lisa".into(), None, |_| ports.restart_lisa())
+            .await;
     }
     lisa
 }

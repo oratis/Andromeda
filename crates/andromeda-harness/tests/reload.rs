@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use andromeda_core::{GenerationId, HarnessKind};
+use andromeda_core::{GenerationId, HarnessKind, PackageManager};
+use andromeda_harness::PackageEntry;
 use andromeda_harness::reload::{
     Activation, Check, Outcome, ReloadPlan, ServiceActions, changed_tools, checks, verify_result,
 };
@@ -17,9 +18,12 @@ fn names(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// §4.8's reload table, one kind at a time: each kind tells exactly the
-/// part its row names, and a kind without a row tells nobody. Whether
-/// `lisa` restarts is T11's conclusion (T08-8's flag), never a kind alone.
+/// §4.8's reload table as T11 §12 #10 settled it, one kind at a time: each
+/// kind tells exactly the parts its row names, and a kind without a row
+/// tells nobody. Tools restart `lisa` (it ignores `tools/list_changed`
+/// until L10), and so do hooks and LISA's configuration; channels restart
+/// only their services; budgets (`HarnessParam`) reach the gateway (#282
+/// review).
 #[test]
 fn each_kind_reloads_what_its_row_names() {
     let only = |f: fn(&mut ReloadPlan)| {
@@ -29,19 +33,31 @@ fn each_kind_reloads_what_its_row_names() {
     };
     let rows: Vec<(HarnessKind, ReloadPlan)> = vec![
         (HarnessKind::PolicyRule, only(|p| p.policy = true)),
-        (HarnessKind::HarnessParam, only(|p| p.policy = true)),
+        (
+            HarnessKind::HarnessParam,
+            only(|p| {
+                p.policy = true;
+                p.gateway = true;
+            }),
+        ),
         (HarnessKind::ModelProvider, only(|p| p.gateway = true)),
         (HarnessKind::ModelRoute, only(|p| p.gateway = true)),
         (HarnessKind::Schedule, only(|p| p.schedules = true)),
-        (HarnessKind::Tool, only(|p| p.tools = true)),
+        (
+            HarnessKind::Tool,
+            only(|p| {
+                p.tools = true;
+                p.restart_lisa = true;
+            }),
+        ),
         (HarnessKind::UiPanel, only(|p| p.ui_panels = true)),
         (HarnessKind::Skill, ReloadPlan::default()),
         (HarnessKind::Agent, ReloadPlan::default()),
         (HarnessKind::Memory, ReloadPlan::default()),
         (HarnessKind::Package, ReloadPlan::default()),
-        (HarnessKind::Hook, ReloadPlan::default()),
-        (HarnessKind::LisaConfig, ReloadPlan::default()),
-        (HarnessKind::Channel, ReloadPlan::default()),
+        (HarnessKind::Hook, only(|p| p.restart_lisa = true)),
+        (HarnessKind::LisaConfig, only(|p| p.restart_lisa = true)),
+        (HarnessKind::Channel, only(|p| p.restart_channels = true)),
         // Services act through the lists below, not the kind.
         (HarnessKind::Service, ReloadPlan::default()),
     ];
@@ -59,9 +75,9 @@ fn each_kind_reloads_what_its_row_names() {
         })
         .is_empty()
     );
-    // T08-8 says when LISA and the channels restart.
+    // T08-8's flags add what its LISA paths need, whatever the kinds.
     let plan = ReloadPlan::of(&Activation {
-        kinds: kinds(&[HarnessKind::Hook, HarnessKind::Channel]),
+        kinds: kinds(&[HarnessKind::Skill]),
         restart_lisa: true,
         restart_channels: true,
         ..Activation::default()
@@ -110,7 +126,7 @@ fn only_the_checks_a_change_touches_run() {
         services_removed: vec!["gone".into()],
         services_changed: vec!["api".into(), "web".into()],
         tools_changed: names(&["fmt", "repo_digest"]),
-        packages_added: vec!["jq".into()],
+        packages_added: vec![(PackageManager::Apt, jq())],
         ..Activation::default()
     };
     let plan = ReloadPlan::of(&a);
@@ -129,12 +145,62 @@ fn only_the_checks_a_change_touches_run() {
             "packages.present",
         ]
     );
-    assert_eq!(all[6], Check::PackagesPresent(vec!["jq".into()]));
+    assert_eq!(
+        all[6],
+        Check::PackagesPresent(vec![(PackageManager::Apt, jq())])
+    );
     // No key for the default route: nothing to probe. LISA not restarted:
     // no health check.
     let fewer = checks(&plan, &a, &names(&["repo_digest"]), false, false);
     assert!(!fewer.contains(&Check::ModelRoute));
     assert!(!fewer.contains(&Check::LisaHealth));
+    // A budget change reloads the gateway, but there is no route to probe.
+    let budgets = Activation {
+        kinds: kinds(&[HarnessKind::HarnessParam]),
+        ..Activation::default()
+    };
+    let plan = ReloadPlan::of(&budgets);
+    assert!(plan.gateway);
+    assert_eq!(
+        checks(&plan, &budgets, &BTreeSet::new(), true, false),
+        [Check::PolicyLoad]
+    );
+}
+
+fn jq() -> PackageEntry {
+    PackageEntry {
+        name: "jq".into(),
+        version: Some("1.7.1-3".into()),
+        global: false,
+    }
+}
+
+/// `meta.json`'s `verify` with a failed reload among the checks, as
+/// written (00 §8: every wire format has its golden).
+#[test]
+fn the_verify_record_is_golden() {
+    let outcome = |name: &str, failure: Option<&str>, ms| Outcome {
+        name: name.into(),
+        failure: failure.map(str::to_owned),
+        ms,
+    };
+    let result = verify_result(&[
+        outcome("reload.gateway", Some("the gateway did not answer"), 30_000),
+        outcome("policy.load", None, 3),
+        outcome("tool.selftest:repo_digest", None, 412),
+        outcome("lisa.health", Some("timed out after 30s"), 30_000),
+    ]);
+    let value = serde_json::to_value(&result).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/verify_result.json"
+    );
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        std::fs::write(path, serde_json::to_string_pretty(&value).unwrap() + "\n").unwrap();
+    }
+    let golden: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(value, golden);
 }
 
 /// `meta.json`'s `verify`: every outcome with its time, and `ok` only when
@@ -216,6 +282,25 @@ fn changed_tools_compares_the_overlays() {
         Some(names(&["fmt", "gone", "new", "whited"]))
     );
     assert_eq!(changed_tools(&old, &old), Some(BTreeSet::new()));
+    // Only the mode changes (made executable): the tool changed.
+    let executable = manifest(
+        3,
+        b"factory",
+        vec![
+            Entry {
+                op: EntryOp::Put {
+                    sha256: Digest::of(b"a"),
+                    mode: 0o755,
+                    size: 1,
+                },
+                ..put(Domain::Andromeda, "tools/fmt/tool.toml", b"a")
+            },
+            put(Domain::Andromeda, "tools/same/tool.toml", b"s"),
+            put(Domain::Andromeda, "tools/gone/run.sh", b"g"),
+            put(Domain::Andromeda, "skills/x/SKILL.md", b"x"),
+        ],
+    );
+    assert_eq!(changed_tools(&old, &executable), Some(names(&["fmt"])));
     let other = manifest(2, b"another factory", new.entries.clone());
     assert_eq!(changed_tools(&old, &other), None);
 }
