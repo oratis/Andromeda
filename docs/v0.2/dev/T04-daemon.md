@@ -610,6 +610,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 - **评审 #214 之后**：
   - **apt 通道未定时不装**：助手的 `[spawner] state_dir`（默认 `<home>-sandbox`，`DeploymentConfig::spawner_state_dir` 与助手同一算法）里有 `journal.json`、`held.json` 或 `withdrawn.json`（悬空链接也算）时，
     `--apply-apt` 不运行 apt，每个包记失败“package channel integrity unknown”，等操作员清除（#187 的决定，T06 §4.4.3）。
+    查不了的（不是“不存在”的任何错误：状态目录不可搜索、该是目录的地方是文件）同样算未定，从不默认为安全（#214 复审）。
   - **清单**：以 `O_NOFOLLOW | O_NONBLOCK` 打开，必须是内核账户的普通文件、不超过 1 MiB（FIFO 不会卡住 PID 1，`/dev/zero` 不会耗尽内存，root 专用文件的内容不会进日志）。
   - **apt 的进程组**：`apt-get` 在自己的进程组里运行，超时或停止时先 TERM、两秒后 KILL 整个组（dpkg 与维护脚本一起），结束后把组里剩下的也 KILL 掉；安装时放一个 `exit 101` 的 `policy-rc.d`（原有的装完放回），
     并加 `-o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef`。`packages-apply.json` 的临时文件用随机名，残留的先删掉（`/run` 不是 tmpfs 时）。

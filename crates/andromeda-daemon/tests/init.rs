@@ -655,6 +655,30 @@ fn apply_apt_waits_for_an_unsettled_channel() {
     env.channel_state = Some(state);
     assert_eq!(apt::apply(&env).unwrap().failed.len(), 1);
     assert_eq!(calls(&f), "");
+    // #214 re-review: a state that cannot be looked up is unknown, not
+    // settled. A file where the state directory should be (ENOTDIR, also
+    // as root), and, without root, a directory that cannot be searched.
+    let f = apt_fixture("", Some("schema = 1\n[[apt]]\nname = \"jq\"\n"));
+    let blocker = f.dir.join("state");
+    std::fs::write(&blocker, b"").unwrap();
+    assert!(apt::unsettled_channel(&blocker.join("sub")).is_some());
+    let mut env = f.env.clone();
+    env.channel_state = Some(blocker.join("sub"));
+    assert_eq!(apt::apply(&env).unwrap().failed.len(), 1);
+    assert_eq!(calls(&f), "", "apt-get ran on an unknown channel");
+    if !rustix::process::geteuid().is_root() {
+        let state = f.dir.join("locked");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unknown = apt::unsettled_channel(&state);
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            unknown.is_some(),
+            "an unsearchable state directory counted as settled"
+        );
+    }
+    // No state directory at all (a fresh container): settled.
+    assert_eq!(apt::unsettled_channel(&f.dir.join("absent")), None);
 }
 
 /// Minor 7: root reads the manifest through a view the kernel account

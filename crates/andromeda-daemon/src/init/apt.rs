@@ -100,13 +100,19 @@ impl AptEnv {
 }
 
 /// The apt channel's files that leave its integrity unknown (T06 §4.4.3):
-/// the first one there, if any. A dangling link counts.
+/// the first one there, if any. A dangling link counts, and so does one
+/// that cannot be looked up for any reason but "not there" (a state
+/// directory that cannot be searched, a file where a directory should
+/// be): fail closed, never "settled" by default (#214 re-review).
 #[must_use]
 pub fn unsettled_channel(state_dir: &Path) -> Option<PathBuf> {
     ["journal.json", "held.json", "withdrawn.json"]
         .iter()
         .map(|f| state_dir.join(f))
-        .find(|p| std::fs::symlink_metadata(p).is_ok())
+        .find(|p| match std::fs::symlink_metadata(p) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
