@@ -115,8 +115,9 @@ pub struct Booted {
     secrets: Arc<andromeda_gateway::SecretStore>,
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
-    /// The emergency-stop flag the guard reads (and the gateway and the
-    /// scheduler, once wired).
+    /// The emergency-stop flag the guard reads (and the scheduler, once
+    /// wired). The gateway is told by the stop's hooks instead, and starts
+    /// stopped when this is set at start (T05 §4.9).
     pub stopped: Arc<AtomicBool>,
     /// T04-8: `stop-all` and `resume`, over `kernel/stopped`.
     pub emergency: Arc<crate::stop::EmergencyStop>,

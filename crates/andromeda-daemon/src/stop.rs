@@ -1,21 +1,29 @@
 //! T04-8: emergency stop and resume (T04 §4.9, F07 §3.9).
 //!
-//! `POST /v2/stop-all` sets the in-memory flag the endpoint guard, the
-//! gateway and the scheduler read, writes `kernel/stopped`, kills every
-//! `agent` process through the helper (new spawns blocked), stops `lisa`
-//! and the generation services, then writes `stop_all`. The stop acts
-//! before it is audited: an audit log that cannot take the record never
-//! keeps a stop from taking effect (the caller then gets 503 with the
-//! state in `details`). A repeated stop runs the kill and the service stop
-//! again (a first attempt may have failed), writes nothing and answers the
-//! state as it is.
+//! `POST /v2/stop-all` sets the in-memory flag the endpoint guard and the
+//! scheduler read, at once and before it waits for anything (a resume
+//! running its hooks included). Then it writes `kernel/stopped` and drives
+//! the hooks: the gateway is told (streams cut, its tokens revoked), every
+//! `agent` process is killed with new spawns blocked, `lisa` and the
+//! generation services stop, and the `harness` account's leftovers (LISA's
+//! hooks and MCP children) are killed. Last it writes `stop_all`. The stop
+//! acts before it is audited: an audit log that cannot take the record
+//! never keeps a stop from taking effect. Anything that did not complete
+//! is answered with 503 and the state in `details`, never 200: a helper
+//! that could not kill (`sandbox_unavailable`), a flag file or record not
+//! written (`storage_unavailable`). A repeated stop runs the hooks again
+//! and writes what the first one could not: the flag file, the record.
 //!
-//! `POST /v2/resume` is audited first: `kernel/stopped` is removed, then
-//! `resume` is written, and if that fails the file goes back and the
-//! system stays stopped. Then the flag is cleared, the helper's spawn
-//! block lifted, and startup steps 13 and 14 run again.
+//! `POST /v2/resume` is audited before it takes effect, and no failure can
+//! leave a stop forgotten at the next start without a `resume` record:
+//! `kernel/stopped` is renamed to `kernel/stopped.resuming` (a rename needs
+//! no new blocks on a full disk), `resume` is written, and only then is the
+//! renamed file removed. Startup reads either file as stopped. If the
+//! record cannot be written, the file is renamed back; if even that fails,
+//! the `.resuming` file still keeps the next start stopped. Then the flag
+//! is cleared, the gateway told, the helper's spawn block lifted and
+//! startup steps 13 and 14 run again, within [`HOOK_TIMEOUT`].
 //!
-//! The stop lasts across restarts until resumed: startup reads the file.
 //! A file that does not parse (written by hand, or by `rescue`) still
 //! means stopped, with no time or principal to show.
 
@@ -44,35 +52,66 @@ use crate::listen::Caller;
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What a stop reaches outside the kernel's own state. `andromedad`
-/// wires the helper's `kill_all{block_new: true}` and `unblock` (T06
-/// §4.12.8) and the supervisor (T04-6) here; until it does, [`NoHooks`]
-/// stands in.
+/// wires the gateway (T05 §4.9), the helper's `kill_all` and `unblock`
+/// (T06 §4.12.8) and the supervisor (T04-6) here (T04-4 part 2); until it
+/// does, [`NoHooks`] stands in. A stop calls them in this order:
+/// [`gateway`](Self::gateway), [`kill_agents`](Self::kill_agents),
+/// [`stop_services`](Self::stop_services),
+/// [`kill_harness`](Self::kill_harness).
 pub trait StopHooks: Send + Sync {
-    /// Kill every `agent` process and block new spawns. Returns how many
+    /// Push the state to the gateway (T05 §4.9): `true` refuses new model
+    /// calls, cuts the streams in flight and revokes every gateway token;
+    /// `false` (after a resume) lifts that. A flag it only reads could not
+    /// cut a stream already running.
+    fn gateway(&self, stopped: bool) -> HookFuture<'_, Result<(), String>>;
+    /// Kill every `agent` process and block new spawns
+    /// (`kill_all{account: agent, block_new: true}`). Returns how many
     /// were killed.
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>>;
     /// Stop `lisa` and every generation service (each with its stop
     /// signal, then `KILL` after its grace).
-    fn stop_services(&self) -> HookFuture<'_, ()>;
+    fn stop_services(&self) -> HookFuture<'_, Result<(), String>>;
+    /// Once `lisa` has stopped: `kill_all{account: harness}`, for LISA's
+    /// hooks and MCP children (T06 §4.12.8). Returns how many were killed.
+    fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>>;
     /// After a resume: lift the spawn block, then startup steps 13 and 14
     /// (the supervised services, the scheduler).
     fn resume(&self) -> HookFuture<'_, Result<(), String>>;
 }
 
-/// Nothing to stop yet: no helper connection and no supervisor wired.
+/// Nothing to stop yet: no gateway, helper connection or supervisor
+/// wired. Until they are, T04 §8's "no agent process left after a stop,
+/// the services back after a resume" (and F07-A16) is not met.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoHooks;
 
 impl StopHooks for NoHooks {
+    fn gateway(&self, _stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
         Box::pin(async { Ok(0) })
     }
-    fn stop_services(&self) -> HookFuture<'_, ()> {
-        Box::pin(async {})
+    fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(async { Ok(0) })
     }
     fn resume(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+/// How long a resume waits for its hooks (a stop waits for the resume).
+pub const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `kernel/stopped` while a resume is being recorded.
+#[must_use]
+pub fn resuming_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".resuming");
+    path.with_file_name(name)
 }
 
 /// `kernel/stopped`.
@@ -119,14 +158,31 @@ pub fn escape_reason(reason: &str) -> String {
 /// Why a stop or resume did not complete.
 #[derive(Debug, thiserror::Error)]
 pub enum StopError {
-    /// The stop is in effect, but `kernel/stopped` or its audit record
-    /// could not be written (a restart may then forget it).
-    #[error("the stop is in effect, but {0}")]
-    Incomplete(String, StopView),
-    /// Not resumed: the flag file or the audit record could not be
-    /// written. Still stopped.
+    /// The stop is in effect, but something it drives failed (`code`
+    /// `sandbox_unavailable`: processes may still run), or `kernel/stopped`
+    /// or its audit record could not be written (`storage_unavailable`: a
+    /// restart may forget it). `failures` names each.
+    #[error("the stop is in effect, but {message}")]
+    Incomplete {
+        code: &'static str,
+        message: String,
+        view: StopView,
+        failures: serde_json::Value,
+    },
+    /// Not resumed: the flag file could not be set aside or the audit
+    /// record written. Still stopped.
     #[error("not resumed: {0}")]
     NotResumed(String, StopView),
+    /// Resumed and recorded, but not all of it completed: a hook failed or
+    /// timed out (`sandbox_unavailable`), or `kernel/stopped.resuming`
+    /// could not be removed, so a restart comes up stopped
+    /// (`storage_unavailable`).
+    #[error("resumed, but {message}")]
+    ResumedIncomplete {
+        code: &'static str,
+        message: String,
+        view: StopView,
+    },
     #[error("{0}")]
     BadRequest(String),
 }
@@ -136,12 +192,25 @@ impl StopError {
     #[must_use]
     pub fn wire(&self) -> (u16, &'static str, String, Option<serde_json::Value>) {
         match self {
-            Self::Incomplete(_, view) | Self::NotResumed(_, view) => (
+            Self::Incomplete {
+                code,
+                view,
+                failures,
+                ..
+            } => {
+                let mut details = serde_json::to_value(view).unwrap_or_default();
+                details["failures"] = failures.clone();
+                (503, code, self.to_string(), Some(details))
+            }
+            Self::NotResumed(_, view) => (
                 503,
                 "storage_unavailable",
                 self.to_string(),
                 serde_json::to_value(view).ok(),
             ),
+            Self::ResumedIncomplete { code, view, .. } => {
+                (503, code, self.to_string(), serde_json::to_value(view).ok())
+            }
             Self::BadRequest(m) => (400, "bad_request", m.clone(), None),
         }
     }
@@ -155,6 +224,9 @@ enum State {
         since: Option<DateTime<Utc>>,
         by: Option<Principal>,
         record: Option<StopRecord>,
+        /// Its `stop_all` record is written (a stop read at startup
+        /// counts as audited: its record was written, or is lost).
+        audited: bool,
     },
 }
 
@@ -164,46 +236,57 @@ pub struct EmergencyStop {
     path: PathBuf,
     flag: Arc<AtomicBool>,
     state: RwLock<State>,
-    /// One stop or resume at a time.
+    /// One stop or resume at a time; a stop sets the flag before it waits.
     serial: tokio::sync::Mutex<()>,
     audit: AuditLog,
     hooks: RwLock<Arc<dyn StopHooks>>,
+    /// [`HOOK_TIMEOUT`], in milliseconds.
+    hook_timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for EmergencyStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmergencyStop")
             .field("path", &self.path)
-            .field("state", &*self.state())
+            .field("state", &self.snapshot())
             .finish_non_exhaustive()
     }
 }
 
+/// What `path` says, if anything: the record, or `None` for a file that
+/// does not parse. `Err` for a file that is not there.
+fn read_flag(path: &Path) -> Result<Option<StopRecord>, ()> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<StopRecord>(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(()),
+        // Unreadable for another reason: stopped, failing closed.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Run blocking file work off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
 impl EmergencyStop {
-    /// The stop as `path` (`kernel/stopped`) says at startup; `flag` is
-    /// set to match.
+    /// The stop as `path` (`kernel/stopped`) and `kernel/stopped.resuming`
+    /// say at startup: either one means stopped. `flag` is set to match.
     #[must_use]
     pub fn load(path: &Path, flag: Arc<AtomicBool>, audit: AuditLog) -> Self {
-        let state = match fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<StopRecord>(&bytes) {
-                Ok(r) => State::Stopped {
-                    since: Some(r.since),
-                    by: Some(r.by),
-                    record: Some(r),
-                },
-                Err(_) => State::Stopped {
-                    since: None,
-                    by: None,
-                    record: None,
-                },
+        let found = read_flag(path).or_else(|()| read_flag(&resuming_path(path)));
+        let state = match found {
+            Ok(record) => State::Stopped {
+                since: record.as_ref().map(|r| r.since),
+                by: record.as_ref().map(|r| r.by),
+                record,
+                audited: true,
             },
-            // Unreadable for another reason: stopped, failing closed.
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => State::Stopped {
-                since: None,
-                by: None,
-                record: None,
-            },
-            Err(_) => State::Running,
+            Err(()) => State::Running,
         };
         flag.store(state != State::Running, Ordering::SeqCst);
         Self {
@@ -213,31 +296,62 @@ impl EmergencyStop {
             serial: tokio::sync::Mutex::new(()),
             audit,
             hooks: RwLock::new(Arc::new(NoHooks)),
+            hook_timeout_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(HOOK_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ),
         }
     }
 
-    /// Wire what the stop drives (the helper and the supervisor).
+    /// Wire what the stop drives (the gateway, the helper, the supervisor).
     pub fn set_hooks(&self, hooks: Arc<dyn StopHooks>) {
         *self.hooks.write().unwrap_or_else(PoisonError::into_inner) = hooks;
+    }
+
+    /// How long a resume waits for its hooks (tests shorten it).
+    pub fn set_hook_timeout(&self, timeout: std::time::Duration) {
+        self.hook_timeout_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    fn hook_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.hook_timeout_ms.load(Ordering::SeqCst))
     }
 
     fn hooks(&self) -> Arc<dyn StopHooks> {
         Arc::clone(&self.hooks.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn state(&self) -> std::sync::RwLockReadGuard<'_, State> {
-        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    /// A copy of the state (no lock held afterwards).
+    fn snapshot(&self) -> State {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    fn set_state(&self, state: State) {
-        self.flag.store(state != State::Running, Ordering::SeqCst);
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = state;
+    /// Running → stopped by `record`, in one step under the state lock;
+    /// `false` when already stopped.
+    fn mark(&self, record: &StopRecord) -> bool {
+        let mut s = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if *s != State::Running {
+            return false;
+        }
+        self.flag.store(true, Ordering::SeqCst);
+        *s = State::Stopped {
+            since: Some(record.since),
+            by: Some(record.by),
+            record: Some(record.clone()),
+            audited: false,
+        };
+        true
     }
 
     /// The current state.
     #[must_use]
     pub fn view(&self) -> StopView {
-        match &*self.state() {
+        match self.snapshot() {
             State::Running => StopView {
                 stopped: false,
                 since: None,
@@ -245,8 +359,8 @@ impl EmergencyStop {
             },
             State::Stopped { since, by, .. } => StopView {
                 stopped: true,
-                since: *since,
-                by: *by,
+                since,
+                by,
             },
         }
     }
@@ -254,10 +368,11 @@ impl EmergencyStop {
     /// `POST /v2/stop-all` by `by`.
     ///
     /// # Errors
-    /// [`StopError::Incomplete`] when the flag file or the audit record
-    /// could not be written: the stop is in effect all the same.
-    /// [`StopError::BadRequest`] for a reason over [`MAX_REASON_CHARS`]
-    /// characters. A reason is kept as [`escape_reason`] leaves it.
+    /// [`StopError::Incomplete`] when a hook failed or the flag file or
+    /// the audit record could not be written: the stop is in effect all
+    /// the same. [`StopError::BadRequest`] for a reason over
+    /// [`MAX_REASON_CHARS`] characters. A reason is kept as
+    /// [`escape_reason`] leaves it.
     pub async fn stop(
         &self,
         by: Principal,
@@ -272,99 +387,246 @@ impl EmergencyStop {
                 "the reason exceeds {MAX_REASON_CHARS} characters"
             )));
         }
-        let reason = reason.map(|r| escape_reason(&r));
-        let _one = self.serial.lock().await;
-        let hooks = self.hooks();
-        if *self.state() != State::Running {
-            // Again: the processes and services once more, nothing written.
-            let _ = hooks.kill_agents().await;
-            hooks.stop_services().await;
-            return Ok(self.view());
-        }
         let record = StopRecord {
             since: now,
             by,
-            reason,
+            reason: reason.map(|r| escape_reason(&r)),
         };
-        // In effect at once: the guard, the gateway and the scheduler
-        // read the flag.
-        self.set_state(State::Stopped {
-            since: Some(now),
-            by: Some(by),
-            record: Some(record.clone()),
-        });
-        let persisted = write_record(&self.path, &record);
-        let killed = hooks.kill_agents().await;
-        hooks.stop_services().await;
-        let mut event = AuditEvent::new("stop_all", by, "emergency stop");
-        event.data = json!({
-            "since": now,
-            "reason": record.reason,
-            "agents_killed": killed.as_ref().ok(),
-            "kill_error": killed.as_ref().err(),
-            "persisted": persisted.is_ok(),
-        });
-        let audited = self.audit.append(event, Durability::Sync, now).await;
-        let view = self.view();
-        if let Err(e) = persisted {
-            tracing::error!(error = %e, "the emergency stop could not be written to its flag file");
-            return Err(StopError::Incomplete(
-                format!(
-                    "{} could not be written ({e}); a restart ends it",
+        // In effect before waiting: a resume may hold the lock while its
+        // hooks run (it then leaves this stop in place).
+        self.mark(&record);
+        let _one = self.serial.lock().await;
+        // A resume that held the lock first may have lifted it again.
+        self.mark(&record);
+        let (current, audited) = match self.snapshot() {
+            State::Stopped {
+                record, audited, ..
+            } => (record, audited),
+            // Not reached: marked under the lock, which every resume holds.
+            State::Running => (Some(record.clone()), false),
+        };
+        let mut failures = serde_json::Map::new();
+        let persisted = self
+            .persist(current.clone().unwrap_or_else(|| record.clone()))
+            .await;
+        if let Err(e) = &persisted {
+            failures.insert(
+                "persisted".into(),
+                json!(format!(
+                    "{} could not be written ({e}); a restart ends the stop",
                     self.path.display()
-                ),
-                view,
-            ));
+                )),
+            );
         }
-        if let Err(e) = audited {
-            tracing::error!(error = %e, "the emergency stop could not be audited");
-            return Err(StopError::Incomplete(
-                format!("its audit record could not be written ({e})"),
-                view,
-            ));
+        let (killed, harness) = drive(&*self.hooks(), &mut failures).await;
+        if !audited {
+            let stop = current.unwrap_or(record);
+            let mut event = AuditEvent::new("stop_all", stop.by, "emergency stop");
+            event.data = json!({
+                "since": stop.since,
+                "reason": stop.reason,
+                "agents_killed": killed,
+                "harness_killed": harness,
+                "failures": failures,
+                "persisted": persisted.is_ok(),
+            });
+            match self.audit.append(event, Durability::Sync, now).await {
+                Ok(_) => {
+                    let mut s = self.state.write().unwrap_or_else(PoisonError::into_inner);
+                    if let State::Stopped { audited, .. } = &mut *s {
+                        *audited = true;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "the emergency stop could not be audited");
+                    failures.insert(
+                        "audit".into(),
+                        json!(format!("its audit record could not be written ({e})")),
+                    );
+                }
+            }
         }
-        Ok(view)
+        if failures.is_empty() {
+            Ok(self.view())
+        } else {
+            Err(self.incomplete(failures))
+        }
+    }
+
+    /// `kernel/stopped`, unless it (or the set-aside file of a resume that
+    /// did not finish) is already there.
+    async fn persist(&self, record: StopRecord) -> std::io::Result<()> {
+        let (path, resuming) = (self.path.clone(), resuming_path(&self.path));
+        blocking(move || {
+            if path.exists() || resuming.exists() {
+                return Ok(());
+            }
+            write_record(&path, &record)
+        })
+        .await
+    }
+
+    /// 503 with every failure: `sandbox_unavailable` when processes may
+    /// still run, else `storage_unavailable`.
+    fn incomplete(&self, failures: serde_json::Map<String, serde_json::Value>) -> StopError {
+        tracing::error!(?failures, "the emergency stop did not complete");
+        let processes = ["gateway", "kill_agents", "stop_services", "kill_harness"]
+            .iter()
+            .any(|k| failures.contains_key(*k));
+        StopError::Incomplete {
+            code: if processes {
+                "sandbox_unavailable"
+            } else {
+                "storage_unavailable"
+            },
+            message: failures
+                .values()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join("; "),
+            view: self.view(),
+            failures: serde_json::Value::Object(failures),
+        }
     }
 
     /// `POST /v2/resume` by `by`.
     ///
     /// # Errors
-    /// [`StopError::NotResumed`] when the flag file could not be removed
+    /// [`StopError::NotResumed`] when the flag file could not be set aside
     /// or the audit record written: still stopped.
+    /// [`StopError::ResumedIncomplete`] when it is resumed and recorded
+    /// but a hook failed, or the set-aside file could not be removed.
     pub async fn resume(&self, by: Principal, now: DateTime<Utc>) -> Result<StopView, StopError> {
         let _one = self.serial.lock().await;
-        let (since, stopped_by, record) = match &*self.state() {
-            State::Running => return Ok(self.view()),
-            State::Stopped { since, by, record } => (*since, *by, record.clone()),
+        let before = self.snapshot();
+        let State::Stopped {
+            since,
+            by: stopped_by,
+            ..
+        } = before.clone()
+        else {
+            return Ok(self.view());
         };
         let not_resumed = |why: String| StopError::NotResumed(why, self.view());
-        remove_record(&self.path).map_err(|e| {
-            not_resumed(format!(
-                "{} could not be removed ({e})",
-                self.path.display()
-            ))
-        })?;
+        // Set aside, not removed: until `resume` is recorded, a restart
+        // still finds the stop.
+        let (path, resuming) = (self.path.clone(), resuming_path(&self.path));
+        blocking(move || set_aside(&path, &resuming))
+            .await
+            .map_err(|e| {
+                not_resumed(format!(
+                    "{} could not be set aside ({e})",
+                    self.path.display()
+                ))
+            })?;
         let mut event = AuditEvent::new("resume", by, "emergency stop lifted");
         event.data = json!({"stopped_since": since, "stopped_by": stopped_by});
         if let Err(e) = self.audit.append(event, Durability::Sync, now).await {
-            // Put the flag back as it was: no resume without its record.
-            let restored = match &record {
-                Some(r) => write_record(&self.path, r),
-                None => write_bytes(&self.path, b""),
-            };
-            if let Err(re) = restored {
+            let (path, resuming) = (self.path.clone(), resuming_path(&self.path));
+            if let Err(re) = blocking(move || put_back(&resuming, &path)).await {
+                // `kernel/stopped.resuming` still means stopped at start.
                 tracing::error!(error = %re, "the stop flag could not be put back after a failed resume");
             }
             return Err(not_resumed(format!(
                 "its audit record could not be written ({e})"
             )));
         }
-        self.set_state(State::Running);
-        if let Err(e) = self.hooks().resume().await {
+        let resuming = resuming_path(&self.path);
+        let removed = blocking(move || remove_flag(&resuming)).await;
+        // Only the stop this resume read: one that came in meanwhile stays.
+        {
+            let mut s = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if *s == before {
+                self.flag.store(false, Ordering::SeqCst);
+                *s = State::Running;
+            }
+        }
+        if self.snapshot() != State::Running {
+            return Ok(self.view());
+        }
+        let hooks = self.hooks();
+        let limit = self.hook_timeout();
+        let lifted = tokio::time::timeout(limit, async {
+            hooks.gateway(false).await?;
+            hooks.resume().await
+        })
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {limit:?}")));
+        if let Err(e) = lifted {
             tracing::error!(error = %e, "startup steps 13 and 14 did not complete after a resume");
+            return Err(StopError::ResumedIncomplete {
+                code: "sandbox_unavailable",
+                message: format!("the services did not come back ({e})"),
+                view: self.view(),
+            });
+        }
+        if let Err(e) = removed {
+            return Err(StopError::ResumedIncomplete {
+                code: "storage_unavailable",
+                message: format!(
+                    "{} could not be removed ({e}); a restart comes up stopped",
+                    resuming_path(&self.path).display()
+                ),
+                view: self.view(),
+            });
         }
         Ok(self.view())
     }
+}
+
+/// A stop's hooks in order: the gateway, the agents, the services, then
+/// LISA's leftovers. Each failure goes into `failures` under its name;
+/// returns how many agent and harness processes were killed.
+async fn drive(
+    hooks: &dyn StopHooks,
+    failures: &mut serde_json::Map<String, serde_json::Value>,
+) -> (serde_json::Value, serde_json::Value) {
+    let (mut killed, mut harness) = (json!(null), json!(null));
+    if let Err(e) = hooks.gateway(true).await {
+        failures.insert("gateway".into(), json!(e));
+    }
+    match hooks.kill_agents().await {
+        Ok(n) => killed = json!(n),
+        Err(e) => {
+            failures.insert("kill_agents".into(), json!(e));
+        }
+    }
+    if let Err(e) = hooks.stop_services().await {
+        failures.insert("stop_services".into(), json!(e));
+    }
+    match hooks.kill_harness().await {
+        Ok(n) => harness = json!(n),
+        Err(e) => {
+            failures.insert("kill_harness".into(), json!(e));
+        }
+    }
+    (killed, harness)
+}
+
+/// `kernel/stopped` → `kernel/stopped.resuming` (nothing to set aside when
+/// the stop was never written), the directory synced.
+fn set_aside(path: &Path, resuming: &Path) -> std::io::Result<()> {
+    match fs::rename(path, resuming) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    sync_parent(path)
+}
+
+/// Back again, after a resume that could not be recorded.
+fn put_back(resuming: &Path, path: &Path) -> std::io::Result<()> {
+    match fs::rename(resuming, path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    sync_parent(path)
+}
+
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::File::open(dir)?.sync_all()
 }
 
 fn write_record(path: &Path, record: &StopRecord) -> std::io::Result<()> {
@@ -392,14 +654,13 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
-fn remove_record(path: &Path) -> std::io::Result<()> {
+fn remove_flag(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::File::open(dir)?.sync_all()
+    sync_parent(path)
 }
 
 /// The body of `stop-all`: empty, or a reason.
