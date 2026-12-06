@@ -649,6 +649,20 @@ fn check_runs_the_config_then_the_volume() {
         (failure.step, failure.code),
         (Step::Accounts, "account_missing")
     );
+    // `[secrets]` is checked as the start would (#200 review).
+    fs::write(&file, "schema = 1\n[secrets]\nbackend = \"host\"\n").unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(
+        (failure.step, failure.code, failure.exit_code),
+        (Step::Gateway, "secrets_config_invalid", 78)
+    );
+    fs::write(
+        &file,
+        "schema = 1\n[secrets]\nbackend = \"file\"\nshell = 1\n",
+    )
+    .unwrap();
+    let failure = check::run(&file, owner, &LINUX, accounts_db(dir.path())).unwrap_err();
+    assert_eq!(failure.code, "secrets_config_invalid");
 }
 
 #[test]

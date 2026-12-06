@@ -5,7 +5,9 @@
 //! `put` and `delete` write their audit record (synced) under the store's
 //! writer lock **before** anything changes; when the audit log cannot take
 //! it the answer is 503 and nothing changes (T04 §4.12). No layer logs a
-//! body, and a `PUT` body is held in memory that is zeroed when dropped.
+//! body. Zeroing the `PUT` body is best effort: the handler's own copy is
+//! zeroed, but the access layer's and hyper's buffers are not; the control
+//! that matters is step 1's non-dumpable process without core dumps.
 
 use std::sync::Arc;
 
@@ -42,18 +44,13 @@ impl std::fmt::Debug for SecretsState {
     }
 }
 
-/// Step 10, first part: the `[secrets]` backend (only `file` in this
-/// build), the store under `kernel/secrets/`, and the built-in providers
-/// registry the endpoints name users from (a generation's overlay and
-/// routes come with T08).
+/// `[secrets]` of the deployment configuration, checked: `--check` and
+/// step 10 both use it.
 ///
 /// # Errors
-/// `secrets_config_invalid` (78), `secrets_unavailable` (65) or
-/// `builtin_providers_invalid` (65).
-pub fn open(
-    paths: &Paths,
-    config: &DeploymentConfig,
-) -> Result<(SecretStore, CompiledModels), StartupFailure> {
+/// `secrets_config_invalid` (78): unknown keys, or a backend this build
+/// does not have.
+pub fn settings(config: &DeploymentConfig) -> Result<SecretsConfig, StartupFailure> {
     let settings: SecretsConfig = toml::Value::Table(config.secrets.clone())
         .try_into()
         .map_err(|e: toml::de::Error| {
@@ -75,16 +72,48 @@ pub fn open(
             "use backend = \"file\"",
         ));
     }
+    Ok(settings)
+}
+
+/// Step 10, first part: the `[secrets]` backend (only `file` in this
+/// build), the store under `kernel/secrets/`, and the built-in providers
+/// registry the endpoints name users from (a generation's overlay and
+/// routes come with T08).
+///
+/// # Errors
+/// `secrets_config_invalid` (78), `secrets_unavailable` (65) or
+/// `builtin_providers_invalid` (65).
+pub fn open(
+    paths: &Paths,
+    config: &DeploymentConfig,
+) -> Result<(SecretStore, CompiledModels), StartupFailure> {
+    let settings = settings(config)?;
+    if let Some(dir) = &settings.import_dir {
+        tracing::warn!(
+            dir = %dir.display(),
+            "[secrets] import_dir is not imported yet: that comes with the gateway wiring (T05)"
+        );
+    }
     let root = paths.secrets_dir();
     let unavailable = |e: &dyn std::fmt::Display| {
         StartupFailure::new(
             Step::Gateway,
             "secrets_unavailable",
             format!("cannot open the secret store {}: {e}", root.display()),
-            "sudo andromeda rescue fix-perms; restore kernel/secrets/ from a backup if a file is damaged",
+            "sudo andromeda rescue fix-perms; for a damaged key, delete values/<name> and meta/<name>.json and enter it again (`andromeda keys add`)",
         )
     };
-    let (backend, _recovered) = FileBackend::open(&root).map_err(|e| unavailable(&e))?;
+    let (backend, recovered) = FileBackend::open(&root).map_err(|e| unavailable(&e))?;
+    // T05 §4.2.1: what recovery changed is logged (names and paths only).
+    if !recovered.is_empty() {
+        tracing::warn!(
+            removed_temporary = ?recovered.removed_temporary,
+            orphan_values = ?recovered.orphan_values,
+            orphan_meta = ?recovered.orphan_meta,
+            ignored = ?recovered.ignored,
+            "the secret store recovered from an interrupted write or found stray files"
+        );
+    }
     let store = SecretStore::open(Box::new(backend)).map_err(|e| unavailable(&e))?;
     let builtin = paths.builtin_providers();
     let invalid = |message: String| {

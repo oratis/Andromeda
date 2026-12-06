@@ -193,7 +193,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
 **现状（T04-4 第一部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步与关闭；第 7、8、10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
+`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步、第 10 步的密钥库部分与关闭；第 7、8、10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
 在那之前 `daemon.started.data.pending_steps` 列出它们，`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
@@ -216,9 +216,11 @@ change_ttl_seconds = 86400              # 变更类（F04）
   （`secrets_unavailable`，65），再以内置的服务商注册表（`lib/providers/builtin.toml`，代际的覆盖与路由随 T08）编译出 `CompiledModels`（`builtin_providers_invalid`，65）。
   三个端点挂在控制口上（[`secrets.rs`](../../../crates/andromeda-daemon/src/secrets.rs)，逻辑在 T05 的 `secrets::api`）：`GET /v2/secrets`、`PUT`/`DELETE /v2/secrets/{name}`，
   只允许 operator 与 host（端点表）。`PUT`、`DELETE` 在阻塞线程里运行，审计回调同步写入 `secret.set` / `secret.deleted`，**先于**改动、在密钥库的写锁内；
-  审计写不进去即 503 `storage_unavailable`，什么都不改。`PUT` 的请求体放在用后清零的内存里，任何层都不记请求体。
+  审计写不进去即 503 `storage_unavailable`，什么都不改。任何层都不记请求体。`PUT` 请求体的清零只是尽力而为：处理函数自己的副本用后清零，
+  访问层与 hyper 的缓冲没有；真正的控制是第 1 步设的不可转储与无核心转储。密钥库的恢复报告（删掉的临时文件、孤立的值与元数据、被忽略的文件）只记名字与路径。
+  `--check` 也检查 `[secrets]`；设了 `import_dir` 时启动告警一次（导入还没接）。
   `[secrets] import_dir` 的导入与网关监听（同属第 10 步）随网关接线（T05），所以 `pending_steps` 仍含 10。
-- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`），其余端点为 404。
+- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami` 与第 10 步的三个密钥端点），其余端点为 404。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
   （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求

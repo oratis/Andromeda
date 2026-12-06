@@ -74,6 +74,8 @@ pub fn run(
         config,
     } = config::load(config_path, owner, layout)?;
     let resolved = accounts::resolve(&config.accounts, db)?;
+    // Step 10's configuration, so `--check` refuses what the start would.
+    crate::secrets::settings(&config)?;
     let home = paths.home().to_owned();
     let volume = state_volume(
         &home,

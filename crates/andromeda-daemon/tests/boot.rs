@@ -626,6 +626,19 @@ async fn secrets_are_managed_by_operators_and_audited_first() {
     .await;
     assert_eq!(status, 201, "{created}");
     assert_eq!(created["created"], true);
+    assert!(!created.to_string().contains(value), "{created}");
+    // A value under an unknown field: 400, and the answer does not echo it.
+    let wrong = format!("{{\"secret\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, bad) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &wrong,
+    )
+    .await;
+    assert_eq!(status, 400, "{bad}");
+    assert!(!bad.to_string().contains(value), "{bad}");
     let (status, _) = call(
         &router,
         operator,
@@ -701,6 +714,55 @@ async fn secrets_are_managed_by_operators_and_audited_first() {
     let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
     assert!(!listed.to_string().contains("openai_api_key"), "{listed}");
     kernel.stop("test").await;
+}
+
+/// Re-review (#200): a DELETE the audit log cannot record does not happen;
+/// a damaged key file stops step 10 with `secrets_unavailable` (65),
+/// `daemon.stopping` and the failure file.
+#[tokio::test]
+async fn an_unaudited_delete_and_a_damaged_store_are_refused() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let body = "{\"value\":\"sk-test-kept\",\"source\":\"stdin\"}";
+    let put = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        body,
+    )
+    .await;
+    assert_eq!(put.0, 201);
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    kernel.stop("test").await;
+
+    // A key file emptied on disk.
+    let value = f.kernel().join("secrets/values/anthropic_api_key");
+    assert!(value.exists());
+    fs::write(&value, b"").unwrap();
+    assert_failure(f.boot().await, 10, "secrets_unavailable", 65);
+    assert_eq!(f.failure_file().unwrap()["code"], "secrets_unavailable");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
 }
 
 /// Step 10 refuses a secrets backend this build does not have and a

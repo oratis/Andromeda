@@ -105,9 +105,11 @@ pub struct Booted {
     pub index: Vec<IndexEntry>,
     pub recovered: Recovered,
     pub rules: Arc<RuleSet>,
-    /// Step 10: the secret store and the providers registry (T05).
-    pub secrets: Arc<andromeda_gateway::SecretStore>,
-    pub models: Arc<andromeda_gateway::registry::CompiledModels>,
+    /// Step 10: the secret store and the providers registry (T05). Not
+    /// public: the store's unaudited `put`/`delete` are reached only
+    /// through the audited endpoints.
+    secrets: Arc<andromeda_gateway::SecretStore>,
+    models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
     /// Held until the process exits: the single-instance lock (step 3).
