@@ -83,8 +83,10 @@ pub trait ControlApi: Send + Sync {
 
     /// [`ControlApi::request`] for a request the daemon may take long to
     /// answer (a change's apply, T09 §4.5.2): the whole exchange may last
-    /// `deadline`, silent in between. The default is
-    /// [`ControlApi::request`].
+    /// `deadline`, silent in between. Required, with no default: a client
+    /// that fell back to [`ControlApi::request`] would give up on a long
+    /// apply after the ordinary limit, and every test would stay green
+    /// (#306 re-review).
     ///
     /// # Errors
     /// As [`ControlApi::request`].
@@ -94,10 +96,7 @@ pub trait ControlApi: Send + Sync {
         path: &str,
         body: Option<&Value>,
         deadline: std::time::Duration,
-    ) -> Result<Value, ApiError> {
-        let _ = deadline;
-        self.request(method, path, body)
-    }
+    ) -> Result<Value, ApiError>;
 
     /// Sends one request whose 2xx answer is NDJSON (`POST /v2/exec`, T06
     /// §4.12.6) and returns its lines as they arrive. A stream that breaks

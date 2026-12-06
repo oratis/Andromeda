@@ -797,6 +797,16 @@ mod tests {
     }
 
     impl ControlApi for FakeApi {
+        fn request_within(
+            &self,
+            method: Method,
+            path: &str,
+            body: Option<&Value>,
+            _: std::time::Duration,
+        ) -> Result<Value, ApiError> {
+            self.request(method, path, body)
+        }
+
         fn request(
             &self,
             method: Method,

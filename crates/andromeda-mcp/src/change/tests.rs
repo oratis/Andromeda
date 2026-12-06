@@ -19,6 +19,16 @@ struct Daemon {
 }
 
 impl ControlApi for Daemon {
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        _: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        self.request(method, path, body)
+    }
+
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         self.asked
             .lock()
@@ -319,11 +329,17 @@ impl SlowApply {
 }
 
 impl ControlApi for SlowApply {
+    /// The change is `applying` until the apply request has finished.
     fn request(&self, _: Method, path: &str, _: Option<&Value>) -> Result<Value, ApiError> {
         if path.starts_with("/v2/sessions/claim") {
             return Ok(json!({"session": SESSION, "call": null}));
         }
-        Ok(json!({"change": {"id": CHANGE, "state": "applied"}}))
+        let state = if self.finished.load(Ordering::SeqCst) || self.took.is_zero() {
+            "applied"
+        } else {
+            "applying"
+        };
+        Ok(json!({"change": {"id": CHANGE, "state": state}}))
     }
 
     fn request_within(
@@ -374,11 +390,23 @@ fn an_apply_past_the_wait_answers_applying_and_goes_on() {
         text(&result)
     );
     assert!(!api.finished.load(Ordering::SeqCst));
+    // T09 §6: `andromeda_change_status` then follows it to its result.
+    let status = |api: &Arc<SlowApply>| {
+        let config = config(Some(SESSION));
+        let calls = CallTable::default();
+        let cancelled = AtomicBool::new(false);
+        let context = CallContext::new(&**api, &config, "2025-06-18", &cancelled, &calls);
+        text(&change_status(&context, &json!({"change": CHANGE})))
+    };
+    let meanwhile = status(&api);
+    assert!(meanwhile.contains("\"state\": \"applying\""), "{meanwhile}");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !api.finished.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(api.finished.load(Ordering::SeqCst), "the request went on");
+    let after = status(&api);
+    assert!(after.contains("\"state\": \"applied\""), "{after}");
     assert_eq!(*api.deadlines.lock().unwrap(), [APPLY_DEADLINE]);
     assert!(APPLY_DEADLINE > Duration::from_secs(45));
 
