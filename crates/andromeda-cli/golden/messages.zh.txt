@@ -150,6 +150,31 @@
 [Ops::StillStopped] 仍处于紧急停止。
 [Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
 [Ops::BadService] 这不是服务名；参见 `andromeda services list`。
+[Exec::NotRun] 命令没有运行。
+[Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
+[Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
+[Exec::KillSent] 已向命令发送 SIGKILL；再按一次 Ctrl-C 断开连接（执行器随即杀掉剩下的进程）
+[Exec::SignalFailed] 无法向命令发送 SIGKILL：connection refused
+[Exec::Truncated] 输出已截断（已输出 1048576 字节）；其余部分由执行器保存在 /state/cache/exec/3f0c9a1e/stdout 与 /state/cache/exec/3f0c9a1e/stderr
+[Exec::Truncated] 输出已截断；其余部分由执行器保存
+[Exec::SpillDropped] 超出执行器落盘上限的 4096 字节输出已丢弃
+[Exec::SpawnFailed] 命令未能启动（not_found，步骤 execve）：no such program: carg
+[Exec::Interrupted] exec 的输出流中断（no data for 120 s），命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::Interrupted] exec 的输出流中断（connection reset by peer），命令的结果未知。
+[Exec::NoExit] exec 的输出流结束时没有 exit 事件，命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::NoExit] exec 的输出流结束时没有 exit 事件，命令的结果未知。
+[Exec::Undecodable] 执行器发来的输出无法解码，CLI 已停止读取，命令的结果未知。可在审计日志里按 exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 查找。
+[Exec::Ended] 命令被信号终止（SIGSEGV）
+[Exec::Ended] 命令到达时间上限，已被终止（SIGTERM）
+[Exec::Ended] 命令到达 CPU 时间上限（SIGTERM）
+[Exec::Ended] 命令内存耗尽，已被杀掉（SIGKILL）
+[Exec::Ended] 命令已按请求杀掉（SIGKILL）
+[Exec::Ended] 命令因紧急停止而结束（SIGTERM）
+[Exec::Ended] 出现了新的个人数据挂载，沙箱随之重建，命令已被终止（SIGTERM）
+[Exec::Ended] 本客户端长时间没有读取，执行器已终止命令（SIGTERM）
+[Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
+[Exec::Ended] 命令已结束：rebooted（SIGTERM）
+[Exec::Ended] 命令被信号终止
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad

@@ -409,7 +409,13 @@ pub fn usage(
             until: time(until),
         },
         by: asked.by,
-        attribution: "unattributed",
+        // §4.7 limitation 2: the mode in force, not a fixed answer (#216
+        // review).
+        attribution: if metering.attributes_sessions() {
+            "session"
+        } else {
+            "unattributed"
+        },
         pricing_enabled: priced,
         budgets,
         rows,

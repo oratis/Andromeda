@@ -41,6 +41,16 @@ pub(crate) struct CliError {
     pub(crate) causes: Vec<String>,
 }
 
+/// So an explained failure can travel through `Box<dyn Error>` (the `task`
+/// paths) and be recovered whole by downcasting.
+impl std::fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
 impl CliError {
     pub(crate) fn runtime(message: impl Into<String>) -> Self {
         Self {
