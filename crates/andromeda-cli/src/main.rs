@@ -54,14 +54,12 @@ struct Cli {
     /// never translated.
     #[arg(long, value_name = "zh|en", value_parser = ["zh", "en"], global = true)]
     lang: Option<String>,
-    /// Read and drive the tasks of a running andromedad over its HTTP
-    /// API, for example `http://127.0.0.1:7777`.
+    /// The v0.1 loopback TCP listener, for example `http://127.0.0.1:7777`,
+    /// instead of andromedad's control socket (the default).
     ///
-    /// This is the mode that matches an installed system: the daemon owns
-    /// its state directory under a systemd `DynamicUser`, so its
-    /// records are not merely elsewhere, they are unreadable to anyone else.
-    /// Only loopback endpoints are accepted, because the request carries the
-    /// local bearer token.
+    /// It answers only where the deployment turned on `legacy_tasks_tcp`
+    /// (T10 §4.6.10). Only loopback endpoints are accepted, because the
+    /// request carries the local bearer token.
     ///
     /// Not a clap `conflicts_with = "state_dir"`: clap counts an
     /// environment-supplied value as present, so a developer who exports
@@ -594,7 +592,15 @@ fn run_task(
     command: TaskCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let quiet = context.output.quiet;
-    let choice = resolve_task_target(connect, state_dir, auth_token_file)?;
+    // A contradiction in the flags is a usage error: exit 2 (T10 §4.4).
+    let choice = resolve_task_target(connect, state_dir, auth_token_file).map_err(|message| {
+        Box::new(CliError {
+            exit: 2,
+            code: Some("usage".to_owned()),
+            message,
+            causes: Vec::new(),
+        }) as Box<dyn std::error::Error>
+    })?;
     let target = TaskTarget::open(choice, context)?;
     if !quiet {
         eprintln!("andromeda task: {}", target_banner(&target));

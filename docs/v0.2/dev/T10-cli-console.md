@@ -546,6 +546,7 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 现状（T10-9，[`main.rs`](../../../crates/andromeda-cli/src/main.rs)）：两个参数都没给时连 `--socket`（`ANDROMEDA_SOCKET`，缺省为控制 socket）。先问一次 `GET /v2/whoami`，
 横幅写成 `andromeda task: reading andromedad at <socket> as <主体>`；随后的请求与 `--connect` 完全相同（同一个 `TaskApi`：同样的路径、请求体与 `?events=`），
 失败沿用 §4.4 的退出码与说明（拒绝 4、连不上 3）。`--auth-token-file` 只对 `--connect` 有意义：没给 `--connect` 时报错且不发任何请求（socket 按 UID 识别调用者，不用令牌）。
+目标参数自相矛盾（同时给 `--connect` 与 `--state-dir`，或单给 `--auth-token-file`）是用法错误，退出 2（#276 评审后；v0.1 是 1）。`--connect` 的帮助写明它是 v0.1 的回环 TCP 监听口、只在打开 `legacy_tasks_tcp` 时可连。
 `--events` 对守护进程（socket 或 `--connect`）都可用，只有本地 store 拒绝。`hardware probe` 暂留：它的接替者 `doctor --probe` 还没有实现（T10-6 的后续），实现后再变成占位。
 测试：`tests/task.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`）覆盖默认目标与横幅、`show --events` 与 `transition` 的请求、退出码 4 与 3、令牌文件被拒。
 

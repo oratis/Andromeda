@@ -201,6 +201,11 @@ fn socket_failures_keep_their_exit_codes() {
     let dir = tempfile::TempDir::new().unwrap();
     let output = andromeda(&dir.path().join("absent.sock"), &["task", "list"]);
     assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("absent.sock"),
+        "the message names the socket: {}",
+        text(&output.stderr)
+    );
 
     let server = serve(Daemon {
         tasks: Some(json!([])),
@@ -210,7 +215,8 @@ fn socket_failures_keep_their_exit_codes() {
         &server.path,
         &["--auth-token-file", "/run/token", "task", "list"],
     );
-    assert_eq!(output.status.code(), Some(1));
+    // A usage error (T10 §4.4), as clap's are.
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         text(&output.stderr).contains("only applies to --connect"),
         "{}",
