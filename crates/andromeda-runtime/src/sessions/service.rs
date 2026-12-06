@@ -2498,7 +2498,7 @@ impl SessionService {
         };
         decision.audit_seq = self.append(state, event, rec, durability, now).await?;
         if let Some(a) = used
-            && let Err(e) = i.ports.approvals.consume(a)
+            && let Err(e) = i.ports.approvals.consume(a).await
         {
             // The decision is on disk; T03-16 consumes it again at start.
             tracing::warn!(approval = %a, error = %e, "could not mark an approval used");

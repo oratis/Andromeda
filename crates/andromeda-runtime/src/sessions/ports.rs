@@ -143,7 +143,7 @@ pub trait ApprovalPort: Send + Sync + 'static {
     ///
     /// # Errors
     /// The broker cannot record it now.
-    fn consume(&self, id: ApprovalId) -> Result<(), String>;
+    fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>>;
 }
 
 /// The service's collaborators.

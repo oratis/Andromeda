@@ -43,7 +43,13 @@ pub struct BrokerConfig {
     /// Finished items are kept this long, and at most `retain_count` of them.
     pub retain: TimeDelta,
     pub retain_count: usize,
+    /// `[approvals] call_ttl_seconds` (F04 §3.5): how long a call's item
+    /// waits. `gate pre` waits this long plus 30 s.
+    pub call_ttl: TimeDelta,
 }
+
+/// `[approvals] call_ttl_seconds` bounds (F04 §3.5).
+pub const CALL_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=3600;
 
 impl BrokerConfig {
     #[must_use]
@@ -55,7 +61,22 @@ impl BrokerConfig {
             cooldown: TimeDelta::seconds(600),
             retain: TimeDelta::days(7),
             retain_count: 1000,
+            call_ttl: TimeDelta::seconds(600),
         }
+    }
+
+    /// With `[approvals] call_ttl_seconds`.
+    ///
+    /// # Errors
+    /// Outside 60–3600 seconds.
+    pub fn with_call_ttl_seconds(mut self, seconds: u64) -> Result<Self, String> {
+        if !CALL_TTL_SECONDS.contains(&seconds) {
+            return Err(format!(
+                "approvals.call_ttl_seconds must be within 60–3600, not {seconds}"
+            ));
+        }
+        self.call_ttl = TimeDelta::seconds(i64::try_from(seconds).map_err(|e| e.to_string())?);
+        Ok(self)
     }
 }
 
@@ -191,6 +212,14 @@ impl Approval {
             || (self.state == State::Approved && self.consumed_at.is_none())
     }
 
+    /// A person's refusal still in its cooldown (F04 §3.4 item 5): kept as
+    /// long as it refuses the same actions.
+    fn cooling(&self, now: DateTime<Utc>, cooldown: TimeDelta) -> bool {
+        self.state == State::Denied
+            && self.decision == Some(Decision::Deny)
+            && self.decided_at.is_some_and(|t| now - t < cooldown)
+    }
+
     fn facts(&self) -> ApprovalFacts {
         ApprovalFacts {
             id: self.id,
@@ -275,6 +304,14 @@ struct Book {
     rev: u64,
 }
 
+/// Which audit sequence a change records on the item.
+#[derive(Clone, Copy)]
+enum Seq {
+    Requested,
+    Decided,
+    None,
+}
+
 struct Inner {
     cfg: BrokerConfig,
     audit: Arc<dyn ApprovalAudit>,
@@ -340,6 +377,19 @@ impl ApprovalBroker {
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             b.create(&cfg.dir).map_err(|e| io_err(&cfg.dir, &e))?;
         }
+        // As `auth.rs` treats its directory: nobody else may read it.
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &fs::symlink_metadata(&cfg.dir)
+                .map_err(|e| io_err(&cfg.dir, &e))?
+                .permissions(),
+        );
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{} is open to other users (mode {:o}); it must be 0700",
+                cfg.dir.display(),
+                mode & 0o777
+            ));
+        }
         let mut items = BTreeMap::new();
         let mut rev = fs::read_to_string(cfg.dir.join("rev"))
             .ok()
@@ -359,11 +409,32 @@ impl ApprovalBroker {
             if !ext("json") {
                 continue;
             }
-            if let Some(a) = fs::read(&path)
+            if let Some(mut a) = fs::read(&path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Approval>(&b).ok())
             {
                 rev = rev.max(a.rev);
+                // Only what was audited counts (F04 §6.1). An item stored
+                // before its record (an older build, or a crash between the
+                // two) is taken back: never asked, it is dropped; decided
+                // without a record, it is pending again.
+                if a.audit.requested_seq.is_none() {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if matches!(a.state, State::Approved | State::Denied)
+                    && a.audit.decided_seq.is_none()
+                {
+                    a.state = State::Pending;
+                    a.decision = None;
+                    a.scope = None;
+                    a.note = None;
+                    a.decided_at = None;
+                    a.decided_by = None;
+                    a.consumed_at = None;
+                    let bytes = serde_json::to_vec(&a).map_err(|e| e.to_string())?;
+                    write_atomic(&cfg.dir, &format!("{}.json", a.id), &bytes)?;
+                }
                 items.insert(a.id, a);
             } else {
                 // An unreadable item asks nobody: the call asks again.
@@ -381,7 +452,7 @@ impl ApprovalBroker {
             }),
         };
         broker.expire(now, true).await?;
-        broker.retain(now)?;
+        broker.retain(now).await?;
         Ok(broker)
     }
 
@@ -392,8 +463,9 @@ impl ApprovalBroker {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Store `item` with the next revision (file, then counter); returns it
-    /// as stored.
+    /// Store `item` with the next revision (file, then counter), then make
+    /// it visible and wake the waiters; returns it as stored. Called with
+    /// `writes` held.
     fn store(&self, mut item: Approval) -> Result<Approval, String> {
         let dir = &self.inner.cfg.dir;
         let rev = self.book().rev + 1;
@@ -409,36 +481,25 @@ impl ApprovalBroker {
         Ok(item)
     }
 
-    /// Put `old` back after its change could not be audited (another
-    /// revision, so waiters look again).
-    fn restore(&self, old: Option<Approval>, id: ApprovalId) {
-        let result = if let Some(a) = old {
-            self.store(a).map(|_| ())
-        } else {
-            let path = self.inner.cfg.dir.join(format!("{id}.json"));
-            self.book().items.remove(&id);
-            fs::remove_file(&path)
-                .map_err(|e| io_err(&path, &e))
-                .and_then(|()| sync_dir(&self.inner.cfg.dir))
-        };
-        if let Err(e) = result {
-            tracing::error!(approval = %id, error = %e, "could not undo an unaudited approval change");
-        }
-    }
-
-    async fn audited(
+    /// Make `new` the item (F04 §6.1): its audit record first, then the
+    /// file and the counter, then visible. A record that cannot be written
+    /// changes nothing, so a decision never takes effect unrecorded. A file
+    /// that cannot be written after its record leaves the item as it was:
+    /// the log may then name a change that did not happen, never the other
+    /// way round. Called with `writes` held.
+    async fn commit(
         &self,
-        old: Option<Approval>,
-        new: Approval,
+        mut new: Approval,
         entry: AuditEntry,
-    ) -> Result<u64, String> {
-        match self.inner.audit.record(entry).await {
-            Ok(seq) => Ok(seq),
-            Err(e) => {
-                self.restore(old, new.id);
-                Err(e)
-            }
+        seq: Seq,
+    ) -> Result<Approval, String> {
+        let at = self.inner.audit.record(entry).await?;
+        match seq {
+            Seq::Requested => new.audit.requested_seq = Some(at),
+            Seq::Decided => new.audit.decided_seq = Some(at),
+            Seq::None => {}
         }
+        self.store(new)
     }
 
     /// The global revision, and a receiver that sees it change.
@@ -461,8 +522,16 @@ impl ApprovalBroker {
         v
     }
 
-    /// The new item for a call's request (not stored yet).
-    fn new_item(req: ApprovalRequest, now: DateTime<Utc>) -> Result<Approval, String> {
+    /// The new item for a call's request (not stored yet). It waits
+    /// `[approvals] call_ttl_seconds`, whatever the request carries.
+    fn new_item(
+        req: ApprovalRequest,
+        ttl: TimeDelta,
+        now: DateTime<Utc>,
+    ) -> Result<Approval, String> {
+        let expires_at = now
+            .checked_add_signed(ttl)
+            .ok_or("the approval's expiry is out of range")?;
         let subject = serde_json::to_value(&req.subject).map_err(|e| e.to_string())?;
         let reason_codes = req.subject.reason_codes.clone();
         Ok(Approval {
@@ -487,7 +556,7 @@ impl ApprovalBroker {
             digest_kind: "call_subject".into(),
             digest: req.digest,
             created_at: now,
-            expires_at: now + TimeDelta::seconds(i64::try_from(req.ttl_seconds).unwrap_or(600)),
+            expires_at,
             decided_at: None,
             decided_by: None,
             decision: None,
@@ -514,7 +583,7 @@ impl ApprovalBroker {
         now: DateTime<Utc>,
     ) -> Result<Requested, String> {
         let _w = self.inner.writes.lock().await;
-        let mut item = Self::new_item(req, now)?;
+        let mut item = Self::new_item(req, self.inner.cfg.call_ttl, now)?;
         let fingerprint = item.fingerprint();
         let (earlier, cooled, pending_here, pending_all, asked_hour, denied_hour) = {
             let book = self.book();
@@ -527,11 +596,8 @@ impl ApprovalBroker {
                 .items
                 .values()
                 .find(|a| {
-                    a.state == State::Denied
-                        && a.decision == Some(Decision::Deny)
+                    a.cooling(now, self.inner.cfg.cooldown)
                         && a.session == item.session
-                        && a.decided_at
-                            .is_some_and(|t| now - t < self.inner.cfg.cooldown)
                         && a.fingerprint() == fingerprint
                 })
                 .map(|a| a.id);
@@ -586,22 +652,18 @@ impl ApprovalBroker {
             "confirms_session_grants": false,
             "ask_stats": {"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour},
         });
-        let stored = self.store(item)?;
         let entry = AuditEntry {
             kind: "approval.requested",
             principal: Principal::Harness,
-            session: stored.session,
-            call: stored.call,
-            summary: format!("{} approval requested", stored.short()),
-            data: json!({"approval": stored.id, "kind": stored.kind, "digest_kind": stored.digest_kind,
-                         "digest": stored.digest, "risk": stored.risk, "reason_codes": stored.reason_codes,
-                         "tainted": stored.tainted, "scopes": stored.scopes, "generation": stored.generation,
-                         "expires_at": stored.expires_at}),
+            session: item.session,
+            call: item.call,
+            summary: format!("{} approval requested", item.short()),
+            data: json!({"approval": item.id, "kind": item.kind, "digest_kind": item.digest_kind,
+                         "digest": item.digest, "risk": item.risk, "reason_codes": item.reason_codes,
+                         "tainted": item.tainted, "scopes": item.scopes, "generation": item.generation,
+                         "expires_at": item.expires_at}),
         };
-        let seq = self.audited(None, stored.clone(), entry).await?;
-        let mut done = stored;
-        done.audit.requested_seq = Some(seq);
-        let done = self.store(done)?;
+        let done = self.commit(item, entry, Seq::Requested).await?;
         Ok(Requested::Asked(done.id))
     }
 
@@ -615,6 +677,13 @@ impl ApprovalBroker {
         d: Decide,
         now: DateTime<Utc>,
     ) -> Result<Approval, ApprovalError> {
+        // Who first: a caller who may not decide learns nothing about the
+        // item (whether it exists, its state, its digest).
+        let surfaces: &[&str] = match d.by.principal {
+            Principal::Operator => &["console", "cli"],
+            Principal::Host => &["macos", "android"],
+            _ => return Err(ApprovalError::Forbidden),
+        };
         let _w = self.inner.writes.lock().await;
         if d.stopped && d.decision == Decision::Approve {
             return Err(ApprovalError::Stopped);
@@ -646,11 +715,6 @@ impl ApprovalBroker {
                 Some(s)
             }
         };
-        let surfaces: &[&str] = match d.by.principal {
-            Principal::Operator => &["console", "cli"],
-            Principal::Host => &["macos", "android"],
-            _ => return Err(ApprovalError::Forbidden),
-        };
         if !surfaces.contains(&d.by.surface.as_str()) {
             return Err(ApprovalError::BadRequest(
                 "the surface does not match the principal".into(),
@@ -661,7 +725,7 @@ impl ApprovalBroker {
                 "note: at most 500 characters".into(),
             ));
         }
-        let mut new = old.clone();
+        let mut new = old;
         new.state = if d.decision == Decision::Approve {
             State::Approved
         } else {
@@ -672,15 +736,14 @@ impl ApprovalBroker {
         new.note = d.note.clone();
         new.decided_at = Some(now);
         new.decided_by = Some(d.by.clone());
-        let stored = self.store(new).map_err(ApprovalError::Unavailable)?;
         let entry = AuditEntry {
             kind: "approval.decided",
             principal: d.by.principal,
-            session: stored.session,
-            call: stored.call,
+            session: new.session,
+            call: new.call,
             summary: format!(
                 "{} {}{}",
-                stored.short(),
+                new.short(),
                 if d.decision == Decision::Approve {
                     "approve"
                 } else {
@@ -691,17 +754,13 @@ impl ApprovalBroker {
                     if s == Scope::Once { "once" } else { "session" }
                 )),
             ),
-            data: json!({"approval": stored.id, "decision": d.decision, "scope": scope, "digest": stored.digest,
+            data: json!({"approval": new.id, "decision": d.decision, "scope": scope, "digest": new.digest,
                          "surface": d.by.surface, "uid": d.by.uid, "listener": d.by.listener,
                          "signed": null, "note": d.note}),
         };
-        let seq = self
-            .audited(Some(old), stored.clone(), entry)
+        self.commit(new, entry, Seq::Decided)
             .await
-            .map_err(ApprovalError::Unavailable)?;
-        let mut done = stored;
-        done.audit.decided_seq = Some(seq);
-        self.store(done).map_err(ApprovalError::Unavailable)
+            .map_err(ApprovalError::Unavailable)
     }
 
     async fn cancel_inner(
@@ -711,21 +770,19 @@ impl ApprovalBroker {
         replaced_by: Option<ApprovalId>,
         now: DateTime<Utc>,
     ) -> Result<Approval, String> {
-        let mut new = old.clone();
+        let mut new = old;
         new.state = State::Cancelled;
         new.cancel_cause = Some(cause.into());
         new.decided_at = Some(now);
-        let stored = self.store(new)?;
         let entry = AuditEntry {
             kind: "approval.cancelled",
             principal: Principal::Kernel,
-            session: stored.session,
-            call: stored.call,
-            summary: format!("{} cancelled ({cause})", stored.short()),
-            data: json!({"approval": stored.id, "cause": cause, "replaced_by": replaced_by}),
+            session: new.session,
+            call: new.call,
+            summary: format!("{} cancelled ({cause})", new.short()),
+            data: json!({"approval": new.id, "cause": cause, "replaced_by": replaced_by}),
         };
-        self.audited(Some(old), stored.clone(), entry).await?;
-        Ok(stored)
+        self.commit(new, entry, Seq::None).await
     }
 
     /// `POST /v2/approvals/{id}/cancel` (T04 §4.8): an item not yet decided,
@@ -789,37 +846,37 @@ impl ApprovalBroker {
             .cloned()
             .collect();
         let mut out = Vec::new();
-        for old in due {
-            let mut new = old.clone();
+        for mut new in due {
             new.state = State::Expired;
-            let stored = self.store(new)?;
             let entry = AuditEntry {
                 kind: "approval.expired",
                 principal: Principal::Kernel,
-                session: stored.session,
-                call: stored.call,
-                summary: format!("{} expired", stored.short()),
-                data: json!({"approval": stored.id, "created_at": stored.created_at,
-                             "expires_at": stored.expires_at, "late": late}),
+                session: new.session,
+                call: new.call,
+                summary: format!("{} expired", new.short()),
+                data: json!({"approval": new.id, "created_at": new.created_at,
+                             "expires_at": new.expires_at, "late": late}),
             };
-            self.audited(Some(old), stored.clone(), entry).await?;
-            out.push(stored.id);
+            out.push(self.commit(new, entry, Seq::None).await?.id);
         }
         Ok(out)
     }
 
     /// Finished items older than the retention, or beyond the newest
-    /// `retain_count`, are deleted (F04 §5.2). Live ones always stay.
+    /// `retain_count`, are deleted (F04 §5.2). Live ones always stay, and so
+    /// does a person's refusal in its cooldown: flooding the book with
+    /// finished items must not clear it (F04 §3.4 item 5, §6.2 item 16).
     ///
     /// # Errors
     /// A file cannot be removed.
-    pub fn retain(&self, now: DateTime<Utc>) -> Result<Vec<ApprovalId>, String> {
+    pub async fn retain(&self, now: DateTime<Utc>) -> Result<Vec<ApprovalId>, String> {
+        let _w = self.inner.writes.lock().await;
         let cfg = &self.inner.cfg;
         let mut done: Vec<(DateTime<Utc>, ApprovalId)> = self
             .book()
             .items
             .values()
-            .filter(|a| !a.live())
+            .filter(|a| !a.live() && !a.cooling(now, cfg.cooldown))
             .map(|a| (a.decided_at.unwrap_or(a.expires_at), a.id))
             .collect();
         done.sort();
@@ -870,16 +927,21 @@ impl ApprovalPort for ApprovalBroker {
     }
 
     /// Set `consumed_at` once (F04 §5.2); idempotent. No audit record of
-    /// its own: `call.authorized` names the approval.
-    fn consume(&self, id: ApprovalId) -> Result<(), String> {
-        let Some(item) = self.get(id) else {
-            return Err(format!("approval {id} not found"));
-        };
-        if item.state != State::Approved || item.consumed_at.is_some() {
-            return Ok(());
-        }
-        let mut new = item;
-        new.consumed_at = Some(Utc::now());
-        self.store(new).map(|_| ())
+    /// its own: `call.authorized` names the approval. Under `writes`, like
+    /// every change: each revision is used once, and a cancellation and a
+    /// consumption never overwrite each other.
+    fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let _w = self.inner.writes.lock().await;
+            let Some(item) = self.get(id) else {
+                return Err(format!("approval {id} not found"));
+            };
+            if item.state != State::Approved || item.consumed_at.is_some() {
+                return Ok(());
+            }
+            let mut new = item;
+            new.consumed_at = Some(Utc::now());
+            self.store(new).map(|_| ())
+        })
     }
 }

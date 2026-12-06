@@ -264,9 +264,9 @@ async fn decisions_check_digest_scope_surface_and_state() {
     );
     // Used once: consumed, and never `approved` again for T02.
     assert_eq!(b.view(id).unwrap().status, ApprovalStatus::Approved);
-    b.consume(id).unwrap();
+    b.consume(id).await.unwrap();
     assert_eq!(b.view(id).unwrap().status, ApprovalStatus::Consumed);
-    b.consume(id).unwrap();
+    b.consume(id).await.unwrap();
     assert_eq!(
         ApprovalError::DigestMismatch.wire().1,
         "approval_digest_mismatch"
@@ -526,4 +526,409 @@ async fn waiting_ends_with_the_decision() {
     let done = b.wait(id, Duration::from_secs(10)).await.unwrap();
     assert_eq!(done.state, State::Denied);
     assert!(at.elapsed() < Duration::from_secs(5));
+}
+
+/// An audit log that holds each record until released.
+#[derive(Default)]
+struct Held {
+    hold: AtomicBool,
+    gate: tokio::sync::Notify,
+    entered: tokio::sync::Notify,
+    n: Mutex<u64>,
+}
+
+impl ApprovalAudit for Held {
+    fn record(&self, _e: AuditEntry) -> PortFuture<'_, Result<u64, String>> {
+        Box::pin(async move {
+            if self.hold.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.gate.notified().await;
+            }
+            let mut n = self.n.lock().unwrap();
+            *n += 1;
+            Ok(*n)
+        })
+    }
+}
+
+/// Review blocker 1 (#238): a decision is visible to T03 only once its
+/// record is written: while the audit log holds it, the item is pending to
+/// `view` and to waiters.
+#[tokio::test]
+async fn a_decision_is_visible_only_after_its_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Held::default());
+    let b = ApprovalBroker::open(
+        BrokerConfig::new(tmp.path().join("approvals"), 256),
+        Arc::clone(&audit) as Arc<dyn ApprovalAudit>,
+        now(),
+    )
+    .await
+    .unwrap();
+    let id = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["push"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    let digest = b.get(id).unwrap().digest;
+    audit.hold.store(true, Ordering::SeqCst);
+    let deciding = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            b.decide(id, decide(Decision::Approve, &digest, None), now())
+                .await
+        })
+    };
+    audit.entered.notified().await;
+    // The record is being written: nothing is visible yet.
+    assert_eq!(b.get(id).unwrap().state, State::Pending);
+    assert_eq!(
+        ApprovalPort::view(&b, id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+    assert_eq!(
+        b.wait(id, Duration::from_millis(50)).await.unwrap().state,
+        State::Pending
+    );
+    audit.gate.notify_one();
+    let done = deciding.await.unwrap().unwrap();
+    assert_eq!(done.state, State::Approved);
+    assert!(done.audit.decided_seq.is_some());
+    assert_eq!(
+        ApprovalPort::view(&b, id).unwrap().status,
+        ApprovalStatus::Approved
+    );
+}
+
+/// Review blocker 1 (#238): what is on disk without its record (an older
+/// build, or a crash between the two) is taken back at start: never
+/// asked, it is gone; decided without a record, it is pending again.
+#[tokio::test]
+async fn items_stored_without_their_record_are_taken_back_at_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let s = SessionId::new();
+    let asked_id = asked(
+        b.request(request(s, CallId::new(), &["a"], false), now())
+            .await
+            .unwrap(),
+    );
+    let decided_id = asked(
+        b.request(request(s, CallId::new(), &["b"], false), now())
+            .await
+            .unwrap(),
+    );
+    let digest = b.get(decided_id).unwrap().digest;
+    b.decide(decided_id, decide(Decision::Approve, &digest, None), now())
+        .await
+        .unwrap();
+    drop(b);
+    let dir = tmp.path().join("approvals");
+    let strip = |id: ApprovalId, field: &str| {
+        let path = dir.join(format!("{id}.json"));
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        v["audit"][field] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    };
+    strip(asked_id, "requested_seq");
+    strip(decided_id, "decided_seq");
+    let b = broker(tmp.path(), &audit).await;
+    assert!(b.get(asked_id).is_none());
+    assert!(!dir.join(format!("{asked_id}.json")).exists());
+    let back = b.get(decided_id).unwrap();
+    assert_eq!(
+        (back.state, back.decision, back.decided_by),
+        (State::Pending, None, None)
+    );
+    assert_eq!(
+        ApprovalPort::view(&b, decided_id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+    // And on disk, for the next start.
+    drop(b);
+    let b = broker(tmp.path(), &audit).await;
+    assert_eq!(b.get(decided_id).unwrap().state, State::Pending);
+}
+
+/// Review minor 2 (#238): `consume` takes the write lock like every other
+/// change: concurrent consumptions and cancellations never share a
+/// revision or overwrite each other.
+#[tokio::test]
+async fn concurrent_changes_never_share_a_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let s = SessionId::new();
+        let id = asked(
+            b.request(request(s, CallId::new(), &[&format!("x{i}")], false), now())
+                .await
+                .unwrap(),
+        );
+        let digest = b.get(id).unwrap().digest;
+        b.decide(id, decide(Decision::Approve, &digest, None), now())
+            .await
+            .unwrap();
+        ids.push((s, id));
+    }
+    let mut tasks = Vec::new();
+    for (i, (s, id)) in ids.iter().copied().enumerate() {
+        let b = b.clone();
+        tasks.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                ApprovalPort::consume(&b, id).await.unwrap();
+            } else {
+                b.cancel_session(s, now()).await.unwrap();
+            }
+            let b2 = b.clone();
+            ApprovalPort::consume(&b2, id).await.unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let all = b.all();
+    let mut revs: Vec<u64> = all.iter().map(|a| a.rev).collect();
+    revs.sort_unstable();
+    revs.dedup();
+    assert_eq!(revs.len(), all.len(), "a revision was used twice");
+    for (i, (_, id)) in ids.iter().enumerate() {
+        let a = b.get(*id).unwrap();
+        if i % 2 == 0 {
+            assert!(a.consumed_at.is_some(), "{a:?}");
+            assert_eq!(a.state, State::Approved);
+        } else {
+            // Cancelled first: never consumed afterwards.
+            assert_eq!((a.state, a.consumed_at), (State::Cancelled, None), "{a:?}");
+        }
+    }
+}
+
+/// Review minor 3 (#238): a person's refusal in its cooldown is kept
+/// however many finished items pile up, so flooding the book with
+/// replaced items cannot bring the same actions back to the person.
+#[tokio::test]
+async fn a_refusal_in_its_cooldown_outlives_retention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let mut cfg = BrokerConfig::new(tmp.path().join("approvals"), 256);
+    cfg.retain_count = 1;
+    let b = ApprovalBroker::open(cfg, Arc::clone(&audit) as Arc<dyn ApprovalAudit>, now())
+        .await
+        .unwrap();
+    let s = SessionId::new();
+    let refused = asked(
+        b.request(request(s, CallId::new(), &["push"], false), now())
+            .await
+            .unwrap(),
+    );
+    let digest = b.get(refused).unwrap().digest;
+    b.decide(refused, decide(Decision::Deny, &digest, None), now())
+        .await
+        .unwrap();
+    // Replacements: each request on the same call cancels the one before.
+    let call = CallId::new();
+    for i in 0..5 {
+        asked(
+            b.request(request(s, call, &[&format!("other{i}")], false), now())
+                .await
+                .unwrap(),
+        );
+    }
+    b.retain(now()).await.unwrap();
+    assert!(b.get(refused).is_some(), "the refusal was pruned");
+    assert!(matches!(
+        b.request(request(s, CallId::new(), &["push"], false), now())
+            .await
+            .unwrap(),
+        Requested::Refused {
+            code: ReasonCode::ApprovalDenied,
+            ..
+        }
+    ));
+    // After its cooldown it goes like any other.
+    let later = now() + TimeDelta::minutes(11);
+    b.retain(later).await.unwrap();
+    assert!(b.get(refused).is_none());
+}
+
+/// Review minor 4 (#238): a call's item waits `[approvals]
+/// call_ttl_seconds` (60–3600), whatever the request says; an out-of-range
+/// value is refused, never a panic.
+#[tokio::test]
+async fn items_wait_the_configured_ttl() {
+    let dir = std::path::PathBuf::from("/nonexistent");
+    for bad in [0, 59, 3601, u64::MAX] {
+        assert!(
+            BrokerConfig::new(dir.clone(), 1)
+                .with_call_ttl_seconds(bad)
+                .is_err(),
+            "{bad}"
+        );
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let cfg = BrokerConfig::new(tmp.path().join("approvals"), 256)
+        .with_call_ttl_seconds(120)
+        .unwrap();
+    let b = ApprovalBroker::open(cfg, Arc::clone(&audit) as Arc<dyn ApprovalAudit>, now())
+        .await
+        .unwrap();
+    let mut req = request(SessionId::new(), CallId::new(), &["push"], false);
+    req.ttl_seconds = 900;
+    let id = asked(b.request(req, now()).await.unwrap());
+    assert_eq!(
+        b.get(id).unwrap().expires_at,
+        now() + TimeDelta::seconds(120)
+    );
+}
+
+/// Review minor 5 (#238): only the operator and the host decide, and a
+/// caller who may not decide learns nothing: not whether the item exists,
+/// its state, or whether a digest matches.
+#[tokio::test]
+async fn only_humans_decide_and_others_learn_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let id = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["push"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    let digest = b.get(id).unwrap().digest;
+    for principal in [
+        Principal::Harness,
+        Principal::Tool,
+        Principal::Kernel,
+        Principal::Viewer,
+    ] {
+        for (target, digest) in [(id, digest.as_str()), (id, "0"), (ApprovalId::new(), "0")] {
+            let mut d = decide(Decision::Approve, digest, None);
+            d.by.principal = principal;
+            assert_eq!(
+                b.decide(target, d, now()).await.unwrap_err(),
+                ApprovalError::Forbidden,
+                "{principal:?}"
+            );
+        }
+    }
+    assert_eq!(b.get(id).unwrap().state, State::Pending);
+    assert_eq!(audit.kinds(), ["approval.requested"]);
+}
+
+/// Review minor 5 (#238): the stored item is F04 §5.1's object, field for
+/// field: the example in F04 reads into `Approval` (unknown fields are
+/// refused) and writes back the same.
+#[test]
+fn the_stored_item_is_the_documented_object() {
+    let doc = include_str!("../../../docs/v0.2/dev/F04-approvals.md");
+    let start = doc.find("```json\n{\"approval\": {").unwrap() + "```json\n".len();
+    let end = start + doc[start..].find("\n```").unwrap();
+    let example: serde_json::Value = serde_json::from_str(&doc[start..end]).unwrap();
+    let item: andromeda_daemon::approvals::Approval =
+        serde_json::from_value(example["approval"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(&item).unwrap(), example["approval"]);
+}
+
+/// Review minor 5 (#238): closing a session cancels its approved items
+/// not used yet, as well as pending ones; `cancel` takes a pending item
+/// only.
+#[tokio::test]
+async fn cancellation_covers_approved_items_and_pending_ones_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let s = SessionId::new();
+    let approved = asked(
+        b.request(request(s, CallId::new(), &["a"], false), now())
+            .await
+            .unwrap(),
+    );
+    let digest = b.get(approved).unwrap().digest;
+    b.decide(approved, decide(Decision::Approve, &digest, None), now())
+        .await
+        .unwrap();
+    // `cancel` refuses it: it is not pending.
+    assert_eq!(
+        b.cancel(approved, "operator", now()).await.unwrap_err(),
+        ApprovalError::NotPending("approved")
+    );
+    let pending = asked(
+        b.request(request(s, CallId::new(), &["b"], false), now())
+            .await
+            .unwrap(),
+    );
+    let mut cancelled = b.cancel_session(s, now()).await.unwrap();
+    cancelled.sort();
+    let mut both = vec![approved, pending];
+    both.sort();
+    assert_eq!(cancelled, both);
+    for id in [approved, pending] {
+        let a = b.get(id).unwrap();
+        assert_eq!(
+            (a.state, a.cancel_cause.as_deref()),
+            (State::Cancelled, Some("session_closed"))
+        );
+        assert_eq!(
+            ApprovalPort::view(&b, id).unwrap().status,
+            ApprovalStatus::Cancelled
+        );
+    }
+    // `cancel` on a pending item, and on one gone.
+    let other = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["c"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        b.cancel(other, "operator", now()).await.unwrap().state,
+        State::Cancelled
+    );
+    assert!(matches!(
+        b.cancel(ApprovalId::new(), "operator", now()).await,
+        Err(ApprovalError::NotFound(_))
+    ));
+}
+
+/// NOTE (#238): like `auth.rs`, the broker refuses a directory others can
+/// read.
+#[tokio::test]
+async fn an_approvals_directory_open_to_others_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("approvals");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let audit = Arc::new(Audit::default());
+    assert!(
+        ApprovalBroker::open(
+            BrokerConfig::new(dir.clone(), 256),
+            Arc::clone(&audit) as Arc<dyn ApprovalAudit>,
+            now(),
+        )
+        .await
+        .is_err()
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        ApprovalBroker::open(
+            BrokerConfig::new(dir, 256),
+            Arc::clone(&audit) as Arc<dyn ApprovalAudit>,
+            now(),
+        )
+        .await
+        .is_ok()
+    );
 }

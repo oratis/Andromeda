@@ -253,10 +253,13 @@ impl ApprovalPort for Approvals {
         })
     }
 
-    fn consume(&self, id: andromeda_core::ApprovalId) -> Result<(), String> {
+    fn consume(
+        &self,
+        id: andromeda_core::ApprovalId,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<(), String>> {
         self.consumed.lock().unwrap().push(id);
         self.decide(id, ApprovalStatus::Consumed);
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 }
 
