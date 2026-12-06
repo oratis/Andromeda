@@ -354,7 +354,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 4 | 清场：以 `tool`、`harness` 身份各执行一次 `killall`（§4.12.8），清除上一个实例遗留的进程 | 记录后继续 |
 | 5 | 建 `/run/andromeda-sandbox/`（0700 root；已存在则校验属主与权限），删除上一个实例留下的规格文件、状态 FIFO 与临时 socket（规格里有环境变量）；cgroup 准备（§4.10.1）；若持有 `CAP_NET_ADMIN` 且 `[spawner] egress_filter != "off"`，装载并回读出网过滤规则（§4.9.4） | 各项失败只让对应能力不可用 |
 | 6 | 自检（§4.5.4），生成能力报告 | 同上 |
-| 7 | 收窄能力集（§4.4.2），之后不再改变 | 退出 1 |
+| 7 | 收窄能力集（§4.4.2）。`CAP_CHOWN`、`CAP_DAC_OVERRIDE` 仍留在 effective 与 permitted 里，第 8 步完成后才丢掉，此后只剩常驻集、不再改变 | 退出 1 |
 | 8 | 监听 `spawner.sock`：在 umask 0177 下 `bind` 到私有目录里的临时名 `spawner-<uuid>.sock`；`lchown` 给 kernel 账户；`lstat` 复核“是 socket、属主正确、模式 0600”；再 `rename(2)` 到 `[spawner].socket`，复核目标的设备号与 inode 就是刚建的 socket。`/run/andromeda` 属 `andromeda`，它能在那里放符号链接或在 `bind` 与 `lchown` 之间换掉名字；私有目录只有 root 能进，`rename` 替换目标处的任何东西（符号链接也只替换链接本身）而不跟随。两者必须在同一文件系统（都在 `/run` 下） | 退出 1 |
 | 9 | 就绪：容器形态由 `andromeda-init` 等待 socket 出现；VM 形态向 `NOTIFY_SOCKET` 发 `READY=1` | — |
 
@@ -370,7 +370,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 常驻 | `CAP_KILL` | 向 `lisa`、`agent` 的进程发信号 |
 | 仅启动期 | `CAP_CHOWN`（socket 与自检目录的属主）、`CAP_NET_ADMIN`（装载出网规则）、`CAP_DAC_OVERRIDE`（cgroupfs 属主不是 0 时建子树；第 8 步把 socket 改名进 kernel 账户拥有的目录） | `CHOWN`、`DAC_OVERRIDE` 第 7 步移出 bounding 与 inheritable，第 8 步之后移出 effective 与 permitted；其余第 7 步即从全部集合移除 |
 | apt 工作进程（§4.4.3，仅 `allow_root_package_manager` 不为 `false` 时存在） | `CAP_CHOWN`、`CAP_DAC_OVERRIDE`、`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`、`CAP_SETPCAP`：在工作进程的 permitted 与 bounding 集里，effective 只在快照、复核与恢复时提升 | 助手在第 7 步之前派生的独立进程，主助手自己不持有；它启动的 apt 子进程只剩前五个，`SETPCAP` 在设置 securebits 之后、exec 之前丢掉 |
-| 永不 | 其余全部：`CAP_SYS_ADMIN`、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_DAC_READ_SEARCH`、`CAP_MKNOD`、`CAP_BPF` 等，以及主助手的 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`（只有 apt 工作进程持有）；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
+| 永不 | 其余全部：`CAP_SYS_ADMIN`（T06-18 落地后只有 apt 工作进程例外，见 §9 第 1 条）、`CAP_SYS_PTRACE`、`CAP_SYS_MODULE`、`CAP_NET_RAW`、`CAP_DAC_READ_SEARCH`、`CAP_MKNOD`、`CAP_BPF` 等，以及主助手的 `CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP`（只有 apt 工作进程持有）；`CAP_SETPCAP` 最后移除 | 环境没授予的本来就没有；授予了也在第 7 步丢掉 |
 
 bounding 集收窄后，助手 exec 启动器时 root 获得的 permitted 也只剩常驻集。启动器切到非 0 UID 时内核清空其 permitted、effective、ambient，目标程序没有任何能力（启动器第 3 步复核）。助手本身不加 seccomp，评估与理由见 §4.4.4（T06-19）。
 
@@ -591,7 +591,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 **代价。**
 
-- **继承且撤不掉。** 过滤器跨 `fork`/`execve` 继承，每个启动器、工具与 apt 阶段都会带着它。T06-18（M5）的命名空间层正好需要 `standard` 拒绝列表的核心：每次执行一个网络命名空间（`unshare(CLONE_NEWNET)`/`setns`，或非特权 user namespace，§4.9.1 的 `netns` 行），apt 通道的只读绑定挂载（`unshare(CLONE_NEWNS)`、`mount`/`open_tree`/`move_mount`/`mount_setattr`，§4.4.3；等待仓库所有者对 T06-18 的决定）。§4.8 设想的 `debug` 策略（`gdb`、`strace`）又需要 `ptrace`、`process_vm_readv`、`perf_event_open`。所以助手过滤器最多只能是 `keyctl` 系列、`io_uring_*`、`userfaultfd`、`bpf`、`AF_VSOCK`/`AF_BLUETOOTH` 与 x32，这些对第 1 条的路径毫无作用。
+- **继承且撤不掉。** 过滤器跨 `fork`/`execve` 继承，每个启动器、工具与 apt 阶段都会带着它。T06-18（M5）的命名空间层正好需要 `standard` 拒绝列表的核心：每次执行一个网络命名空间（`unshare(CLONE_NEWNET)`/`setns`，或非特权 user namespace，§4.9.1 的 `netns` 行），apt 通道的只读绑定挂载与 PID 命名空间（`unshare(CLONE_NEWNS | CLONE_NEWPID)`、`mount`/`open_tree`/`move_mount`/`mount_setattr`，§4.4.3；T06-18 的做法已决定，仓库所有者 2026-12-06：“全部按照推荐进行”，见 §9 第 1 条）。§4.8 设想的 `debug` 策略（`gdb`、`strace`）又需要 `ptrace`、`process_vm_readv`、`perf_event_open`。所以助手过滤器最多只能是 `keyctl` 系列、`io_uring_*`、`userfaultfd`、`bpf`、`AF_VSOCK`/`AF_BLUETOOTH` 与 x32，这些对第 1 条的路径毫无作用。
 - **证明的语义。** `require.seccomp = false` 的派生会在一个过滤器下运行而 `applied.seccomp` 为空；证明要另报“继承的过滤器”（自检已经拿 `--seccomp <base>` 记基数，§4.5.4）。
 - **时机。** 要覆盖 apt 工作进程，必须在第 3 步（`no_new_privs` 之后、派生工作进程之前）装；之后的第 4 步清场、第 5 步的 `nft`（netlink）与 cgroup 准备都在它之下运行，它们用不到上面任何一项。工作进程的 `capset` 与恢复用的调用也不在其中。`clone3` 若列入只能回 `ENOSYS`（与 §4.8 相同），tokio 的线程与 `posix_spawn` 由 glibc 回退到 `clone`，这条路每次工具派生都已走过。
 - **开销。** 每个后代的每次系统调用多过一个经典 BPF 程序，几十纳秒，可以忽略；维护上多一张要与 `standard` 保持一致的表和一组 root 测试。
@@ -1549,6 +1549,11 @@ M1 合计约 50.5 人日。
 ## 9. 未决问题
 
 1. ~~**apt 与“永不以 root 派生”的冲突**~~。**已决定（仓库所有者批准，2026-12-05）**：§4.4.3 的 apt 通道，`allow_root_package_manager = "auto"`。仍未解决的部分：`/etc`、`/usr/bin` 里的单个文件只有检测加恢复，阻止要等 T06-18 的挂载命名空间；`auto` 的姿态门控只在 `andromedad`（助手只认 `[posture] force_kind`）。
+   T06-18 挂载命名空间的做法**已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）**，代码尚未落地，落地前以上仍是现状：
+   - **D1 选 (a)**：`CAP_SYS_ADMIN` 只给 apt 工作进程，放在它的 permitted 与 bounding 集里；它为每个阶段 exec 的 root 模式启动器只在建命名空间时提升这项能力，建好后连同 `CAP_SETPCAP` 从全部集合丢掉（“恰为五个”的复核照旧），apt-get 与维护脚本拿不到。主助手与其他任何进程从不持有。不采用 (b) 启动时建模板命名空间后丢掉能力（以改名替换的文件会留下过时的绑定），也不采用 (c) 只检测不阻止。容器形态不推荐 `--cap-add SYS_ADMIN`，那里的通道仍只检测加恢复。
+   - **D2 选 (b)**：挂载命名空间（锚点只读绑定、`/run` 换成空的 tmpfs、硬链接数检查）之外，再加 PID 命名空间与私有的 `/proc`，堵住 `/proc/<pid>/root` 这条别名。
+   - **pid 1 是一个最小的回收进程，不是 apt-get**：它不持有能力，把 SIGTERM、SIGINT、SIGHUP 转发给 apt-get，随时回收孤儿；apt-get 退出后 KILL 命名空间里其余的进程，等它清空，再以 apt-get 的退出码退出。apt-get 若是 pid 1，没有处理函数的信号会被忽略，墙钟到点时的 TERM 就不起作用。
+   - 落地时一并修改：§4.4.2 的能力表、§4.4.3，以及 T12 §4.10 VM 单元的 `CapabilityBoundingSet`（加 `CAP_SYS_ADMIN`）。
 2. **无 root 的受限平台**（例如 Kubernetes 的 restricted Pod Security：非 root、丢弃全部能力）。助手跑不起来，M1 无法执行命令。可选的“同 UID + Landlock + seccomp”降级后端会让对端凭据无法区分 harness 与工具，必须同时引入 T16 的令牌式主体识别。倾向：v0.2 不做，在部署文档里写明最低权限要求（root，`SETUID`/`SETGID`/`KILL`）。
 3. **`gateway_only` 对工具有什么用**。工具拿不到网关令牌，能连 7780 本身没有意义。若要让工具经代理使用 `Secret` 授权，需要 T05 为单次执行签发限定范围的令牌，本文没有设计。
 4. **没有 `pf` 时工具可达 LISA 的 5757**。只能依赖 LISA 上游改动 L4（强制令牌或 UNIX socket 监听）；L4 落地前，默认 Docker 环境下 L-R1 没有完全关闭。
@@ -1570,7 +1575,7 @@ M1 合计约 50.5 人日。
 | 6 | 00 §2.2 | 登记 `agent` 的 HOME 为 `/workspace/.home`（在状态卷内，随工作区保留） | 按此写 |
 | 7 | 00 §3.1–§3.3、§5 | 登记 `/usr/lib/andromeda/sandbox/profiles/`（Ring 0 档位）；`/run/andromeda-sandbox/`（0700 root，助手私有）；`kernel/exec/inflight.json`；`cache/exec/<id>/`；档位名格式 `^[a-z][a-z0-9-]{0,31}$`；执行 ID 为 UUID v4 | 按此写 |
 | 8 | T04 §4.3、§4.11 | 启动第 7 步只采集环境，姿态在第 11 步握手之后判定并写 `posture.determined`（否则启动时写两次、刚签的信封立即失效）；`andromeda-init` 增加：建 `/run/andromeda-sandbox`、cgroup 预置（§4.10.1）、建 `/run/user/<agent UID>`、以 `kernel-daemon` 档位经启动器启动 `andromedad` | 按此写 |
-| 9 | T04 §4.2、T12 | `/etc/andromeda` 设为 0750 root:andromeda（T02 `deploy_config` 拒绝根的 DAC 落点）；镜像带 `nftables`；镜像内不留 setuid 程序 | 不留 setuid 程序：**已决定**（仓库所有者授权的协调会话，2026-12-06）。`cli` 镜像去掉 13 个 setuid/setgid 文件的权限位，白名单为空（T12 §4.15、§9 问题 7） |
+| 9 | T04 §4.2、T12 | `/etc/andromeda` 设为 0750 root:andromeda（T02 `deploy_config` 拒绝根的 DAC 落点）；镜像带 `nftables`；镜像内不留 setuid 程序 | 不留 setuid 程序：**已决定**（仓库所有者授权的协调会话，2026-12-06；仓库所有者同日确认：“全部按照推荐进行”）。`cli` 镜像去掉 13 个 setuid/setgid 文件的权限位，白名单为空（T12 §4.15、§9 问题 7） |
 | 10 | T01 §4.4 | `EnvPolicy::Explicit` 的不变量增加：不得含保留名 `ANDROMEDA_*`、`*_PROXY`（大小写不敏感） | 执行器在 §4.12.4 拒绝 |
 | 11 | T03 | 提供 `authorized_execute(session, call)` 与原子的 `consume_execute(session, call, exec_id)` | 按 §4.12.3 |
 | 12 | T01 §4.9 | `PersonalDataHidden` 的定义补一句：“人经批准或操作员直接授予的个人数据路径除外”；否则批准访问共享目录的执行会因此不满足 L2 | 按 §4.11 |
