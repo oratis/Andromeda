@@ -288,19 +288,25 @@ $ANDROMEDA_HOME/
   - 先写在临时名下，再改名为 `harness.d/<代际号>`。同一代际已有目录（可能正在使用）时取名 `<代际号>.1`、`.2`……，从不就地改写正在使用的目录。
   - 出厂层里只能有文件与目录：符号链接可能把视图引到树外，直接拒绝。
   - LISA 域不在这里物化，由应用（T08-8）对齐到 `$LISA_HOME`。
+- **锁**：`materialize`、`activate`、`switch_to` 与 T08-3 的写操作一样要传入 `&StoreLock`。否则两个写视图的操作（应用与漂移修复）会互相清掉对方的视图。
+- **目录**：写入与切换之前，`harness.d/` 和 `harness` 链接所在的目录都必须是真正的目录（不是符号链接），属于本进程的有效 uid，组与其他用户没有写位；否则失败关闭。之后的操作都按路径进行，这一步保证路径不会被别人换掉。
 - **切换**：`activate` 先建一个新的符号链接，再改名覆盖 `harness`，读者看到的不是旧树就是新树。
   - 链接目标是相对的 `harness.d/<名字>`。
+  - `linked_generation` 只承认这一种写法。指向别处的链接即使最后一段像视图名（`/x/000017`、`../../y/000017`），也当作不是本存储的视图，启动时替换掉。以 root 读树的一方（`andromeda-init`，#214）先用它校验链接。
   - `harness` 还是普通目录时（代际之前的布局），先把它移到 `harness.d/pre-generations` 留给操作员。
 - **`switch_to`**：物化、切换，然后只保留新的与切换前的两个视图（另保留 `pre-generations`）。
 - **`ensure_active`**：启动时调用。
   - 持锁计算出厂层两个域的摘要，必要时写第 1 代（T08-3）。
-  - 链接已指向 `current` 且目录在，就保持不动；否则物化并切换。
+  - 链接已指向 `current`、目录在、且 `current` 的 `factory_digest` 等于本镜像出厂层的摘要，就保持不动；否则物化并切换。所以换了镜像、状态卷不变时，视图按新出厂层重建，不会沿用旧出厂层的文件（§4.1）。T08-14 把这种情况记成一个代际。
 - **`harness_view`**：`GET /v2/harness` 的内容。11 个部件按 §4.11 的顺序给出。
   - **Andromeda 域**：从生效的树里读，工具的 `summary` 取自 `tool.toml` 的 `description`。
   - **LISA 域**：从当前代际的覆盖里读，另把出厂插件列为 Ring 0 的 `plugins/andromeda`。`mcp.json` 归在 tools 部件，`heartbeat.json` 归在 schedules 部件。
-  - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。
+  - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。祖先代际已被清理（T08-15）时，历史从仍在的最老一代算起。
   - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
-- **路由**：`GET /v2/harness` 已在 andromedad 的端点表里，处理函数与启动时调用 `ensure_active` 由 Track A 接线（`track-b-executor-interfaces.md` 的“T08-4”）。
+- **接线（Track A，T04）**：
+  - 启动第 8 步打开存储后调用 `ensure_active(&store, &Layout::of(&paths), now)`，错误映射到启动失败码。
+  - `GET /v2/harness` 已在 andromedad 的端点表里，处理函数返回 `harness_view(&store, &layout)`（不依赖 axum）。
+  - 线上格式见 [`tests/golden/harness_view.json`](../../../crates/andromeda-harness/tests/golden/harness_view.json)。
 
 ### 4.5 变更的线上格式
 

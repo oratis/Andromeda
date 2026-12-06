@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::materialize::{Layout, ViewError};
 use crate::manifest::packages::PackagesToml;
 use crate::manifest::tool::ToolManifest;
-use crate::store::{Domain, Entry, GenerationStore, Manifest, Meta, Source};
+use crate::store::{Domain, Entry, GenerationStore, Manifest, Meta, Source, StoreError};
 
 /// The components in the order §4.11 lists them.
 const COMPONENTS: [&str; 11] = [
@@ -364,7 +364,12 @@ impl History {
             if chain.len() >= MAX_CHAIN {
                 break;
             }
-            let meta = store.meta(generation)?;
+            // Cleanup (T08-15) removes old generations: the history then
+            // starts at the oldest one still there (#215 review).
+            let meta = match store.meta(generation) {
+                Err(StoreError::NotFound(_)) if !chain.is_empty() => break,
+                other => other?,
+            };
             next = meta.parent;
             chain.push((meta, store.manifest(generation)?));
         }
@@ -402,11 +407,11 @@ impl History {
             "factory"
         } else {
             match meta.source {
-                Source::Factory => "factory",
+                Source::Factory {} => "factory",
                 Source::Change { .. } => "change",
                 Source::Rollback { .. } => "rollback",
-                Source::Drift => "drift",
-                Source::FactoryUpdate => "factory_update",
+                Source::Drift {} => "drift",
+                Source::FactoryUpdate {} => "factory_update",
             }
         };
         (meta.generation, source)

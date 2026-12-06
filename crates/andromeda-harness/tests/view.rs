@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Ring};
 use andromeda_harness::store::{
-    Digest, Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source, StoreError,
+    Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source, StoreError,
 };
 use andromeda_harness::view::{
     Layout, ViewError, ensure_active, harness_view, linked_generation, materialize, switch_to,
@@ -187,7 +187,7 @@ fn a_view_is_the_factory_layer_with_the_overlay_sealed() {
             put(&store, Domain::Lisa, "skills/x/SKILL.md", "skill", 0o644),
         ],
     );
-    let name = materialize(&store, &layout, g(2)).unwrap();
+    let name = materialize(&store, &store.lock().unwrap(), &layout, g(2)).unwrap();
     assert_eq!(name, "000002");
     let view = layout.views.join(&name);
     assert_eq!(
@@ -244,13 +244,19 @@ fn the_link_switches_atomically_and_old_views_go() {
         2,
         vec![put(&store, Domain::Andromeda, "a.txt", "2", 0o644)],
     );
-    assert_eq!(switch_to(&store, &layout, g(2)).unwrap(), "000002");
+    assert_eq!(
+        switch_to(&store, &store.lock().unwrap(), &layout, g(2)).unwrap(),
+        "000002"
+    );
     generation(
         &store,
         3,
         vec![put(&store, Domain::Andromeda, "a.txt", "3", 0o644)],
     );
-    assert_eq!(switch_to(&store, &layout, g(3)).unwrap(), "000003");
+    assert_eq!(
+        switch_to(&store, &store.lock().unwrap(), &layout, g(3)).unwrap(),
+        "000003"
+    );
     assert_eq!(fs::read_to_string(layout.link.join("a.txt")).unwrap(), "3");
     let mut names: Vec<String> = fs::read_dir(&layout.views)
         .unwrap()
@@ -259,7 +265,10 @@ fn the_link_switches_atomically_and_old_views_go() {
     names.sort();
     assert_eq!(names, ["000002", "000003", "pre-generations"]);
     // Rematerializing the live generation never writes over it.
-    assert_eq!(switch_to(&store, &layout, g(3)).unwrap(), "000003.1");
+    assert_eq!(
+        switch_to(&store, &store.lock().unwrap(), &layout, g(3)).unwrap(),
+        "000003.1"
+    );
     assert_eq!(
         linked_generation(&layout).unwrap(),
         Some((g(3), "000003.1".into()))
@@ -313,16 +322,15 @@ fn corrupt_generations_and_factory_links_are_refused() {
     fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&object, "CONTENT").unwrap();
     assert!(matches!(
-        materialize(&store, &layout, g(2)),
+        materialize(&store, &store.lock().unwrap(), &layout, g(2)),
         Err(ViewError::Store(StoreError::Corrupt { .. }))
     ));
     store.objects().put(b"content").unwrap();
     std::os::unix::fs::symlink("/etc", layout.factory_harness.join("escape")).unwrap();
     assert!(matches!(
-        materialize(&store, &layout, g(2)),
+        materialize(&store, &store.lock().unwrap(), &layout, g(2)),
         Err(ViewError::Invalid(_))
     ));
-    let _ = Digest::of(b"");
 }
 
 /// `GET /v2/harness`: every component in §4.11's order; factory items
@@ -451,4 +459,208 @@ fn the_view_groups_items_by_component_with_their_history() {
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["components"][0]["items"][0]["kind"], "tool");
     assert_eq!(json["components"][0]["items"][0]["domain"], "andromeda");
+}
+
+/// #215 review, blocker: a new image on the same state volume. The view
+/// is rebuilt from the image's factory layer, not kept from the old one.
+#[test]
+fn a_new_factory_layer_replaces_the_view_built_from_the_old_one() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!(
+        fs::read_to_string(layout.link.join("policy/base.toml")).unwrap(),
+        "schema = 1\n"
+    );
+    fs::write(
+        layout.factory_harness.join("policy/base.toml"),
+        "schema = 1\n# new image\n",
+    )
+    .unwrap();
+    ensure_active(&store, &layout, now()).unwrap();
+    assert_eq!(
+        fs::read_to_string(layout.link.join("policy/base.toml")).unwrap(),
+        "schema = 1\n# new image\n"
+    );
+}
+
+/// #215 review: never a setuid, setgid or sticky bit in a view, whatever
+/// the factory layer carries.
+#[test]
+fn special_bits_of_the_factory_layer_never_reach_a_view() {
+    let (_dir, layout, store) = home();
+    for (name, bits) in [("suid", 0o4755), ("sgid", 0o2755), ("sticky", 0o1777)] {
+        let path = layout.factory_harness.join(name);
+        fs::write(&path, "x").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+    }
+    ensure_active(&store, &layout, now()).unwrap();
+    for name in ["suid", "sgid"] {
+        assert_eq!(mode(&layout.link.join(name)), 0o555, "{name}");
+    }
+    assert_eq!(mode(&layout.link.join("sticky")), 0o555);
+}
+
+/// #215 review: leftovers of interrupted runs are removed, links among
+/// them are removed, not followed, and the link counts only in the form
+/// `activate` writes.
+#[test]
+fn leftovers_and_links_in_harness_d_are_removed_not_followed() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let outside = dir.0.join("outside");
+    fs::create_dir_all(outside.join("000002")).unwrap();
+    fs::write(outside.join("000002/keep"), "mine").unwrap();
+    // A half-built view, a temporary one, and links in their places.
+    fs::create_dir_all(layout.views.join(".000002.tmp/tools")).unwrap();
+    fs::create_dir_all(layout.views.join("000009/policy")).unwrap();
+    std::os::unix::fs::symlink(outside.join("000002"), layout.views.join("000002")).unwrap();
+    std::os::unix::fs::symlink(&outside, layout.views.join(".000003.tmp")).unwrap();
+    generation(&store, 2, vec![whiteout("harness.toml")]);
+    ensure_active(&store, &layout, now()).unwrap();
+    // `000002` was taken by a link: the view got another name.
+    let (linked, name) = linked_generation(&layout).unwrap().unwrap();
+    assert_eq!((linked, name.as_str()), (g(2), "000002.1"));
+    for gone in [".000002.tmp", "000009", "000002", ".000003.tmp"] {
+        assert!(
+            fs::symlink_metadata(layout.views.join(gone)).is_err(),
+            "{gone} is still there"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(outside.join("000002/keep")).unwrap(),
+        "mine"
+    );
+
+    // A link whose last segment names a view but which points elsewhere is
+    // not this store's view: it is replaced, and nothing is read there.
+    for target in [outside.join("000002"), PathBuf::from("../outside/000002")] {
+        fs::remove_file(&layout.link).unwrap();
+        std::os::unix::fs::symlink(&target, &layout.link).unwrap();
+        assert_eq!(linked_generation(&layout).unwrap(), None, "{target:?}");
+        ensure_active(&store, &layout, now()).unwrap();
+        let written = fs::read_link(&layout.link).unwrap();
+        assert!(written.starts_with("harness.d"), "{written:?}");
+        assert!(!layout.link.join("keep").exists());
+    }
+}
+
+/// #215 review: `harness.d/` and the link's directory must be this user's
+/// alone; a link or a directory others can write is refused, not used.
+#[test]
+fn harness_d_must_be_a_private_directory() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(&store, 2, vec![whiteout("harness.toml")]);
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        switch_to(&store, &store.lock().unwrap(), &layout, g(2)),
+        Err(ViewError::Invalid(_))
+    ));
+    fs::set_permissions(&layout.views, fs::Permissions::from_mode(0o755)).unwrap();
+    // `harness.d` replaced by a link to a directory elsewhere.
+    let elsewhere = dir.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::rename(&layout.views, dir.0.join("views-aside")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &layout.views).unwrap();
+    assert!(matches!(
+        switch_to(&store, &store.lock().unwrap(), &layout, g(2)),
+        Err(ViewError::Invalid(_))
+    ));
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    // The link's own directory open to others.
+    fs::remove_file(&layout.views).unwrap();
+    fs::rename(dir.0.join("views-aside"), &layout.views).unwrap();
+    let home = layout.link.parent().unwrap();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        switch_to(&store, &store.lock().unwrap(), &layout, g(2)),
+        Err(ViewError::Invalid(_))
+    ));
+    fs::set_permissions(home, fs::Permissions::from_mode(0o755)).unwrap();
+    switch_to(&store, &store.lock().unwrap(), &layout, g(2)).unwrap();
+}
+
+/// #215 review: `GET /v2/harness`'s wire format, pinned. Generation 2
+/// comes from a drift (no random change id in it).
+#[test]
+fn the_harness_view_matches_its_golden() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    let lock = store.lock().unwrap();
+    let factory = store.manifest(g(1)).unwrap().factory_digest;
+    let mut entries = vec![
+        put(
+            &store,
+            Domain::Andromeda,
+            "policy/extra.toml",
+            "schema = 1\n",
+            0o644,
+        ),
+        put(
+            &store,
+            Domain::Lisa,
+            "skills/demo/SKILL.md",
+            "# demo\n",
+            0o644,
+        ),
+        whiteout("ui/old/panel.toml"),
+    ];
+    entries.sort_by(|a, b| (a.domain, &a.path).cmp(&(b.domain, &b.path)));
+    store
+        .write(
+            &lock,
+            &Manifest {
+                generation: g(2),
+                factory_digest: factory,
+                entries,
+            },
+            &Meta {
+                generation: g(2),
+                parent: Some(g(1)),
+                created_at: now(),
+                source: Source::Drift {},
+                proposer: "harness".into(),
+                session: None,
+                tainted: false,
+                classification: None,
+                title: "adopted".into(),
+                verify: None,
+                factory_conflicts: Vec::new(),
+                marked_good_at: None,
+            },
+        )
+        .unwrap();
+    store.set_current(&lock, g(2)).unwrap();
+    switch_to(&store, &lock, &layout, g(2)).unwrap();
+    drop(lock);
+    let view = serde_json::to_value(harness_view(&store, &layout).unwrap()).unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/harness_view.json"
+    );
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_string_pretty(&view).unwrap() + "\n").unwrap();
+    }
+    let golden: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(view, golden);
+}
+
+/// #215 review: once cleanup (T08-15) has removed an ancestor, the history
+/// starts at the oldest generation still there; the view still answers.
+#[test]
+fn the_view_survives_a_removed_ancestor() {
+    let (dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    generation(&store, 2, vec![whiteout("harness.toml")]);
+    generation(
+        &store,
+        3,
+        vec![whiteout("harness.toml"), whiteout("ui/old/panel.toml")],
+    );
+    ensure_active(&store, &layout, now()).unwrap();
+    fs::remove_dir_all(dir.0.join("home/generations/000002")).unwrap();
+    let view = harness_view(&store, &layout).unwrap();
+    assert_eq!(view.generation, g(3));
 }
