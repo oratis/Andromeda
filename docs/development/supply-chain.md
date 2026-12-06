@@ -118,7 +118,15 @@ apt 层的缓存随这个值失效，不需要另做周期性的缓存失效。
 - 这是本文档记录的已知残余风险，构建阶段的写法见 [T12 §4.2](../v0.2/dev/T12-linux-images.md#42-containerfile注释草图) 的 `lisa-build`。依赖由 LISA 的 `package-lock.json` 按 integrity 固定，被攻陷的依赖仍可能在构建容器里执行任意代码。
 - 后续二选一：在构建阶段也加 `--ignore-scripts`（要先让 LISA 的构建不再依赖安装脚本），或者由 owner 明确接受这项风险。
 - 影响范围：最终镜像只从构建阶段拷 `package.json`、`package-lock.json`（决定运行阶段的 `npm ci` 装什么）和 `dist`、`contracts`、`src/web/assets`。安装脚本能改这些文件，但碰不到别的阶段；Containerfile 没有任何 secret 挂载，脚本也拿不到 secret。
-- G-E1 的 `git diff --exit-code HEAD` 能发现对受跟踪文件的改动，`package.json`、`package-lock.json` 是受跟踪的，所以被它覆盖；它发现不了对 `dist` 的改动。
+- G-E1 只能发现意外的改动，挡不住有意规避的安装脚本。
+  - **它是什么**：同一个 `RUN` 末尾的 `git diff --exit-code HEAD`，只在那一刻把工作区与 `HEAD` 比较。
+  - **能发现的**：`npm ci` 和构建留下的、对受跟踪文件（包括 `package.json`、`package-lock.json`）的普通改动。
+  - **挡不住的**：安装脚本和检查在同一个容器里运行，`.git` 也可写，所以脚本可以：
+    - 先改、后复原；
+    - 改完再改写 `HEAD`（`git rev-parse HEAD` 与 `LISA_COMMIT` 的核对只在 `npm ci` 之前做一次）；
+    - 留下后台进程，在检查之后再改。
+  - **发现不了的**：新增的未跟踪文件，以及对 `dist` 的改动（`dist` 不受跟踪）。
+  - 所以对一个被攻陷的依赖，它不是防线，上面的残余风险仍然存在。在检查之后再核对一次 `HEAD`，能挡住改写 `HEAD` 那一种，但挡不住另外两种。
 
 **信任根的变更需要专门审查。** [`node-release-keys.txt`](../../images/linux/scripts/node-release-keys.txt)（Node 发布者公钥指纹）、`apt-sources.sh` 写入的 `Signed-By` keyring 路径，以及 `lisa.lock.toml` 的 commit，决定了哪些上游产物会被信任。
 改动它们的 PR 要在描述里写明来源，并由维护者单独审查，不能随刷新 PR 一起顺带合并。仓库目前没有 CODEOWNERS；以后加上时，这些路径应列入。
