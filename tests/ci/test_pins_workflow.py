@@ -145,6 +145,8 @@ class OpenPinsPrTests(unittest.TestCase):
         self.assertIn("Debian snapshot 20261201T000000Z → 20261207T000000Z", summary)
         self.assertIn("+ARG DEBIAN_SNAPSHOT=20261207T000000Z", summary)
         self.assertIn("no PR was opened", summary)
+        # Whoever runs it by hand learns where the secrets go.
+        self.assertIn("in the `pins` environment", summary)
         # Nothing was committed or switched.
         head = subprocess.run(["git", "-C", str(self.repo), "branch", "--show-current"],
                               capture_output=True, text=True, check=True).stdout.strip()

@@ -25,7 +25,10 @@ jobs:
   refresh:
     if: github.repository == 'oratis/Andromeda'
     # The App's secrets live in this environment (T17 §4.12), not in the
-    # repository's secrets.
+    # repository's secrets. Before storing them, limit the `pins`
+    # environment's deployment branches to `main`: the first manual run
+    # creates the environment with no protection rules, and a workflow on
+    # any branch could then read the App's private key.
     environment: pins
     runs-on: ubuntu-24.04
     timeout-minutes: 15
