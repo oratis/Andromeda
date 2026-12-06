@@ -75,26 +75,32 @@ pub fn settings(config: &DeploymentConfig) -> Result<SecretsConfig, StartupFailu
     Ok(settings)
 }
 
+/// The active generation's model layer (`harness/models/`, T08 §4.2):
+/// the providers overlay and the routes, each `None` when absent, and how
+/// a layer that does not compile is refused.
+pub struct ModelLayer<'a> {
+    pub overlay: Option<String>,
+    pub routes: Option<String>,
+    pub invalid: &'a dyn Fn(String) -> StartupFailure,
+}
+
 /// Step 10, first part: the `[secrets]` backend (only `file` in this
 /// build), the store under `kernel/secrets/` with the gateway tokens'
-/// hashes beside it, and the built-in providers registry the endpoints
-/// name users from (a generation's overlay and routes come with T08).
+/// hashes beside it, and the models: the built-in providers registry with
+/// the active generation's overlay and routes (without routes every model
+/// request is refused `no_routes`, T05 §4.5).
 ///
 /// # Errors
-/// `secrets_config_invalid` (78), `secrets_unavailable` (65) or
-/// `builtin_providers_invalid` (65).
+/// `secrets_config_invalid` (78), `secrets_unavailable` (65),
+/// `builtin_providers_invalid` (65) when the built-in registry alone does
+/// not compile, else `layer.invalid` when the generation's layer does not.
 pub fn open(
     paths: &Paths,
     config: &DeploymentConfig,
     now: chrono::DateTime<Utc>,
+    layer: &ModelLayer<'_>,
 ) -> Result<(SecretStore, CompiledModels, TokenStore), StartupFailure> {
-    let settings = settings(config)?;
-    if let Some(dir) = &settings.import_dir {
-        tracing::warn!(
-            dir = %dir.display(),
-            "[secrets] import_dir is not imported yet: that comes with the gateway wiring (T05)"
-        );
-    }
+    settings(config)?;
     let root = paths.secrets_dir();
     let unavailable = |e: &dyn std::fmt::Display| {
         StartupFailure::new(
@@ -134,9 +140,93 @@ pub fn open(
     };
     let text = std::fs::read_to_string(&builtin)
         .map_err(|e| invalid(format!("cannot read {}: {e}", builtin.display())))?;
-    let (models, _findings) = compile_models(&text, None, None, &store.index())
+    let index = store.index();
+    compile_models(&text, None, None, &index)
         .map_err(|e| invalid(format!("{} does not compile: {e}", builtin.display())))?;
+    let (models, findings) = compile_models(
+        &text,
+        layer.overlay.as_deref(),
+        layer.routes.as_deref(),
+        &index,
+    )
+    .map_err(|e| (layer.invalid)(format!("models/: {e}")))?;
+    for finding in &findings {
+        tracing::warn!(?finding, "model routes");
+    }
     Ok((store, models, tokens))
+}
+
+/// Step 10, after the store opened: `[secrets] import_dir` (T05 §4.2.2,
+/// orchestrator-injected keys). Every imported secret gets its
+/// `secret.set` record (`source = "import"`, set by the kernel), synced;
+/// unusable entries and write failures are logged by name and path only.
+///
+/// # Errors
+/// `secrets_unavailable` (65) when the directory cannot be listed, or an
+/// imported secret's record cannot be written: nothing is imported
+/// unaudited and left running.
+pub async fn import(
+    config: &DeploymentConfig,
+    store: &Arc<SecretStore>,
+    audit: &AuditLog,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), StartupFailure> {
+    let settings = settings(config)?;
+    let Some(dir) = settings.import_dir.clone() else {
+        return Ok(());
+    };
+    let failed = |message: String, fix: &str| {
+        StartupFailure::new(Step::Gateway, "secrets_unavailable", message, fix)
+    };
+    let shown = dir.display().to_string();
+    let store_for_import = Arc::clone(store);
+    let report = tokio::task::spawn_blocking(move || {
+        andromeda_gateway::import_dir(&store_for_import, &dir, now)
+    })
+    .await
+    .map_err(|e| failed(format!("cannot import {shown}: {e}"), "start again"))?
+    .map_err(|e| {
+        failed(
+            format!("cannot import [secrets] import_dir {shown}: {e}"),
+            "mount the directory, readable by the kernel account, or empty [secrets] import_dir",
+        )
+    })?;
+    for (path, reason) in &report.skipped {
+        tracing::warn!(path = %path.display(), %reason, "[secrets] import_dir: entry skipped");
+    }
+    for (name, error) in &report.failed {
+        tracing::error!(name = %name.as_str(), %error, "[secrets] import_dir: not stored");
+    }
+    for (name, created) in &report.imported {
+        let mut event = AuditEvent::new(
+            "secret.set",
+            andromeda_core::Principal::Kernel,
+            "secret set",
+        );
+        event.data = serde_json::json!({
+            "name": name.as_str(),
+            "created": created,
+            "source": "import",
+            "backend": settings.backend.as_str(),
+            "set_by": "kernel",
+        });
+        audit
+            .append(event, Durability::Sync, Utc::now())
+            .await
+            .map_err(|e| {
+                failed(
+                    format!("cannot audit the import of {}: {e}", name.as_str()),
+                    "free space or fix the audit log, then start again",
+                )
+            })?;
+    }
+    if !report.imported.is_empty() {
+        tracing::info!(
+            count = report.imported.len(),
+            "[secrets] import_dir imported"
+        );
+    }
+    Ok(())
 }
 
 fn api_error(error: &ApiError) -> Response {
