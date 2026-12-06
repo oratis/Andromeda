@@ -11,8 +11,11 @@
 //!    calls no hook sees (T11 F3).
 //!
 //! With `ANDROMEDA_SESSION` set the claim is scoped to that session, and an
-//! answer naming another session is not taken (T11 §12 item 17): a call
-//! never borrows another session's authorization.
+//! answer naming another session is not taken (T11 §12 item 18): a call
+//! never borrows another session's authorization. Without it (`serve
+//! --web`) the claim is not scoped: until hook payloads carry a per-call
+//! identity (L9), an unhooked caller sending byte-identical arguments within
+//! 120 s can take a hooked call's authorization (T09 §4.3).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -143,24 +146,35 @@ fn claimed(answer: &Value, configured: Option<SessionId>) -> Result<Option<Resol
     Ok(Some(Resolution::Claimed { session, call }))
 }
 
-/// Calls of self-authorized tools, remembered per session and input for
-/// [`CALL_REUSE`]: when the model retries the same input (for example after
-/// a pending confirmation), the same `call` is sent again, so the kernel
+/// Calls of self-authorized tools that are waiting for a confirmation,
+/// remembered per session and input for [`CALL_REUSE`]: when the model
+/// retries the same input, the same `call` is sent again, so the kernel
 /// finds the approval and does not report a conflict (T03 §4.8).
+///
+/// Only a call that got `ask` is remembered (T09 §4.3 step 2): the kernel
+/// answers a known `call` with its stored decision without evaluating it
+/// again (T03 §4.9.2 ①), so remembering an allowed call would replay a stale
+/// Allow for the next identical input (#162 review).
 #[derive(Debug, Default)]
 pub(crate) struct CallTable(Mutex<HashMap<String, (CallId, Instant)>>);
 
 impl CallTable {
     /// The call for `digest` in `session`: the remembered one if it is
-    /// fresh, else a new one, remembered from `now`.
+    /// fresh, else a new one, which is not remembered.
     pub(crate) fn call_for(&self, session: SessionId, digest: &str, now: Instant) -> CallId {
         let key = format!("{session}/{digest}");
         let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         table.retain(|_, (_, at)| now.saturating_duration_since(*at) < CALL_REUSE);
-        if let Some((call, _)) = table.get(&key) {
-            return *call;
-        }
-        if table.len() >= MAX_REMEMBERED_CALLS
+        table.get(&key).map_or_else(CallId::new, |(call, _)| *call)
+    }
+
+    /// Remembers `call` for `digest` in `session` from `now`: it got `ask`.
+    pub(crate) fn remember(&self, session: SessionId, digest: &str, call: CallId, now: Instant) {
+        let key = format!("{session}/{digest}");
+        let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        table.retain(|_, (_, at)| now.saturating_duration_since(*at) < CALL_REUSE);
+        if !table.contains_key(&key)
+            && table.len() >= MAX_REMEMBERED_CALLS
             && let Some(oldest) = table
                 .iter()
                 .min_by_key(|(_, (_, at))| *at)
@@ -168,9 +182,7 @@ impl CallTable {
         {
             table.remove(&oldest);
         }
-        let call = CallId::new();
         table.insert(key, (call, now));
-        call
     }
 
     /// Forgets the call for `digest` in `session` (it ran; the next identical
@@ -360,9 +372,63 @@ mod tests {
         let session: SessionId = SESSION.parse().unwrap();
         let input = json!({"argv": ["make"]});
         let first = context.call_for(session, &input);
+        assert_ne!(context.call_for(session, &input), first, "not asked yet");
+        context.remember_call(session, &input, first);
         assert_eq!(context.call_for(session, &input), first);
         context.forget_call(session, &input);
         assert_ne!(context.call_for(session, &input), first);
+    }
+
+    /// Adversarial (#162 review): a call that was allowed (never remembered)
+    /// is never handed out again, so its stored Allow cannot be replayed for
+    /// the next identical input, whether or not the tool forgot it.
+    #[test]
+    fn an_allowed_call_is_never_reused() {
+        let table = CallTable::default();
+        let session: SessionId = SESSION.parse().unwrap();
+        let start = Instant::now();
+        let allowed = table.call_for(session, "d1", start);
+        // The tool ran (or failed, or panicked) without forgetting it.
+        for later in [Duration::ZERO, Duration::from_secs(1), CALL_REUSE / 2] {
+            assert_ne!(table.call_for(session, "d1", start + later), allowed);
+        }
+        assert!(table.0.lock().unwrap().is_empty());
+    }
+
+    /// Adversarial (#162 review): in `serve --web` (no `ANDROMEDA_SESSION`)
+    /// an unscoped claim answer with `call: null` never lets the call
+    /// authorize itself in the session the answer names.
+    #[test]
+    fn an_unscoped_answer_without_a_call_is_unresolved() {
+        let (outcome, bodies) = resolve(None, vec![Ok(json!({"session": SESSION, "call": null}))]);
+        assert_eq!(outcome.unwrap_err().code, "session_unresolved");
+        assert_eq!(bodies.len(), 1, "a null call is final, not retried");
+        assert!(bodies[0].get("session").is_none(), "not scoped: {bodies:?}");
+    }
+
+    /// A call cancelled while it waits to retry a claim stops at once.
+    #[test]
+    fn a_cancelled_call_does_not_wait_to_retry_the_claim() {
+        let api = Claims {
+            answers: Mutex::new(vec![not_found(), not_found()].into()),
+            bodies: Mutex::default(),
+        };
+        let config = Config {
+            version: "0.2.0".into(),
+            session: Some(SESSION.to_owned()),
+            tokens: Vec::new(),
+            tools: Vec::new(),
+        };
+        let cancelled = AtomicBool::new(true);
+        let calls = CallTable::default();
+        let context = CallContext::new(&api, &config, "2025-06-18", &cancelled, &calls);
+        let started = Instant::now();
+        let error = context
+            .resolve_session("andromeda_exec", &json!({}))
+            .unwrap_err();
+        assert_eq!(error.code, "timeout_local");
+        assert!(started.elapsed() < CLAIM_RETRY, "did not wait");
+        assert_eq!(api.bodies.into_inner().unwrap().len(), 1, "no retry");
     }
 
     /// T09 §4.3: the same input in the same session reuses its call for 15
@@ -374,6 +440,7 @@ mod tests {
         let other: SessionId = OTHER.parse().unwrap();
         let start = Instant::now();
         let first = table.call_for(session, "d1", start);
+        table.remember(session, "d1", first, start);
         assert_eq!(
             table.call_for(session, "d1", start + Duration::from_secs(60)),
             first
@@ -386,15 +453,14 @@ mod tests {
             "expired"
         );
         let again = table.call_for(session, "d3", start);
+        table.remember(session, "d3", again, start);
         table.forget(session, "d3");
         assert_ne!(table.call_for(session, "d3", start), again);
         // Bounded: the oldest entries go first.
         for n in 0..MAX_REMEMBERED_CALLS + 10 {
-            table.call_for(
-                session,
-                &format!("n{n}"),
-                start + Duration::from_millis(n as u64),
-            );
+            let at = start + Duration::from_millis(n as u64);
+            let digest = format!("n{n}");
+            table.remember(session, &digest, CallId::new(), at);
         }
         assert!(table.0.lock().unwrap().len() <= MAX_REMEMBERED_CALLS);
     }

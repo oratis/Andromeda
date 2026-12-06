@@ -54,8 +54,9 @@ impl<'a> CallContext<'a> {
     }
 
     /// The call a self-authorizing tool uses for `arguments` in `session`:
-    /// the same one as for the same input within [`crate::CALL_REUSE`], so a
-    /// retry after a pending confirmation finds its approval (T09 §4.3).
+    /// the remembered one if the same input got `ask` within
+    /// [`crate::CALL_REUSE`], so a retry finds its approval (T09 §4.3);
+    /// otherwise a new one.
     #[must_use]
     pub fn call_for(
         &self,
@@ -64,6 +65,23 @@ impl<'a> CallContext<'a> {
     ) -> andromeda_core::CallId {
         self.calls
             .call_for(session, &crate::input_digest(arguments), Instant::now())
+    }
+
+    /// Remembers `call` for `arguments` in `session`: the kernel answered
+    /// `ask`, so the model's retry of the same input must send it again.
+    /// Never for an allowed call, whose stored Allow would be replayed.
+    pub fn remember_call(
+        &self,
+        session: andromeda_core::SessionId,
+        arguments: &Value,
+        call: andromeda_core::CallId,
+    ) {
+        self.calls.remember(
+            session,
+            &crate::input_digest(arguments),
+            call,
+            Instant::now(),
+        );
     }
 
     /// Forgets the call for `arguments` in `session` once it has run: the
