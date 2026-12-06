@@ -2192,6 +2192,26 @@ mod tests {
                 "{links:?}: {found:?}, not {why}"
             );
         }
+        // An anchor that is itself a link, and a hard link, are refused as
+        // before.
+        std::os::unix::fs::symlink(base.join("b"), base.join("c")).unwrap();
+        let found = anchor_alias_in(&[base.join("c")]);
+        assert!(
+            found.is_some_and(|f| f.contains("the anchor") && f.contains("is a symbolic link"))
+        );
+        std::fs::hard_link(base.join("a/file"), base.join("other/alias")).unwrap();
+        let found = anchor_alias_in(&anchors);
+        assert!(found.is_some_and(|f| f.contains("has another name (a hard link)")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #291 review: a link passes through a directory above an anchor that
+    /// a run could rename only from below it; a link above an anchor is
+    /// refused; 40 links at most, the first one counted.
+    #[test]
+    fn links_cross_renameable_directories_only_from_below_and_end_at_40() {
+        let (base, anchors) = link_fixture();
+        let at = |p: &str| base.join(p).display().to_string();
         // A link below such a directory may pass through it: it shares that
         // weakness already. Unless the directory is a link itself.
         std::os::unix::fs::symlink(base.join("deep/c/x"), base.join("deep/c/y")).unwrap();
@@ -2223,16 +2243,6 @@ mod tests {
         };
         assert_eq!(chain(40), None);
         assert!(chain(41).is_some_and(|f| f.contains("too many links")));
-        // An anchor that is itself a link, and a hard link, are refused as
-        // before.
-        std::os::unix::fs::symlink(base.join("b"), base.join("c")).unwrap();
-        let found = anchor_alias_in(&[base.join("c")]);
-        assert!(
-            found.is_some_and(|f| f.contains("the anchor") && f.contains("is a symbolic link"))
-        );
-        std::fs::hard_link(base.join("a/file"), base.join("other/alias")).unwrap();
-        let found = anchor_alias_in(&anchors);
-        assert!(found.is_some_and(|f| f.contains("has another name (a hard link)")));
         let _ = std::fs::remove_dir_all(base);
     }
 }
