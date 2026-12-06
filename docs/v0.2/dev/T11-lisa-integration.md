@@ -219,6 +219,20 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 `lisa heartbeat run` 自带运行锁与“主动模式”开关（`src/heartbeat/runner.ts:79-101`），重复触发会被 LISA 自己跳过。
 通道（M2 起）：每个启用的通道一个被监督服务 `N serve --channels <name>`，`ANDROMEDA_LISA_SURFACE=channel`，会话来源 `channel{name}`，由 andromedad 在服务启动时创建并经 `ANDROMEDA_SESSION` 传入。
 
+现状（T11-12 的库部分，[`integrations/lisa/src/schedule.rs`](../../../integrations/lisa/src/schedule.rs)）：与 T11-3 一样只给出决定，不派生进程。
+- 接口：`schedule::Action::{Heartbeat{task}, Prompt{schedule, prompt}}`；`argv`、`cwd`、`environment(paths, 模型变量, unset, 会话, 动作)`、`born(paths)`；
+  `Action::surface()`（`heartbeat`、`prompt`）、`Action::taint_reference()`（`taint-untracked:<表面>`）、`TOKEN_LABEL = "heartbeat"`。
+- 何时触发、建会话并写初始污点、签发与吊销每次运行的令牌、经特权助手派生、墙钟上限、关闭会话、`state.json` 都归 T04-9；分工见共享笔记里与 Track A 商定的接口。
+- 环境与服务共用 §4.2.3 的固定变量（`launch::assemble`），另加 `ANDROMEDA_SESSION` 与 `ANDROMEDA_LISA_SURFACE`；没有 `LISA_WEB_TOKEN`、`LISA_PORT`（这些运行不提供 Web 服务），
+  模型变量设置它们即拒绝。服务的禁止列表里的 `ANDROMEDA_SESSION` 在这里是必需的（单会话进程）。
+- 拒绝而跳过本次运行的情况：
+  - 心跳任务名为空、超过 128 个字符、以 `-` 开头或含控制字符；
+  - 日程名超出 1–64 个字符或含字母、数字、`-`、`_`、`.` 以外的字符（前缀要能装下它）；
+  - 提示为空或含 NUL；
+  - 提示连同前缀超过单个参数的上限 131071 字节（Linux 的 `MAX_ARG_STRLEN`，T11-1 测得）。
+- `born`：`soul/seed.json` 是普通文件才算已出生（符号链接不算）；读不到时返回错误，调度器按未出生处理并记日志。
+- 测试（`schedule.rs`）：两种命令行、提示的前缀使任何提示都不会被当成子命令或参数、各种拒绝、环境与服务的固定变量一致且不含 Web 变量、模型变量改不了会话与表面、出生判定（缺失、符号链接、普通文件）。
+
 ### 4.4 `andromeda` 插件
 
 #### 4.4.1 布局（`$LISA_HOME/plugins/andromeda/`，真实目录）
