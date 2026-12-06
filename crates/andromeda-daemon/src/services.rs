@@ -12,10 +12,11 @@
 //!   `latency` come with the cgroup reader and the other components'
 //!   status, and are `null` or empty until then.
 //! - A restart is a person's act: the request is written to the audit log
-//!   (synced, `service.restarted{reason:"requested"}` under the caller's
-//!   principal) before the supervisor is asked; the supervisor's own
-//!   `service.restarted{reason:"operator"}` follows when it restarts. An
-//!   unknown name is 404 and writes nothing.
+//!   (synced, `service.restart_requested{service}` under the caller's
+//!   principal, 00 §7) before the supervisor is asked; the restart itself
+//!   is the supervisor's one `service.restarted{reason:"operator"}`. An
+//!   unknown name is 404 and writes nothing; a supervisor that no longer
+//!   takes commands (it is stopping) is 503 after the request was recorded.
 
 use std::sync::Arc;
 
@@ -132,11 +133,11 @@ pub async fn restart(
         );
     }
     let mut event = AuditEvent::new(
-        "service.restarted",
+        "service.restart_requested",
         caller.principal,
         format!("restart {name} requested"),
     );
-    event.data = json!({"service": name, "reason": "requested"});
+    event.data = json!({"service": name});
     if let Err(e) = s.audit.append(event, Durability::Sync, Utc::now()).await {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -145,12 +146,14 @@ pub async fn restart(
             None,
         );
     }
+    // The name was checked above, so `None` means the supervisor's task for
+    // it has ended: the supervisor is stopping.
     match supervisor.restart(&name).await {
         Some(state) => Json(json!({"service": name, "state": state})).into_response(),
         None => error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "no supervised service has this name",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sandbox_unavailable",
+            "the service supervisor is not taking commands",
             None,
         ),
     }

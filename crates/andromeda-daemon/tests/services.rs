@@ -16,7 +16,7 @@ use andromeda_daemon::supervisor::{
 };
 use andromeda_executor::proto::{Requirements, SpawnRequest};
 use andromeda_harness::{ServiceManifest, ServiceSource};
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::{Fixture, call};
 use tokio::sync::mpsc;
 
@@ -50,6 +50,60 @@ impl Launch for Runs {
             })
         })
     }
+}
+
+/// 00 §8: the full answer, locked in `tests/golden/<name>` (rewrite with
+/// `UPDATE_GOLDEN=1`, never under CI).
+fn assert_golden(name: &str, value: &Value) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    let mut text = serde_json::to_string_pretty(value).unwrap();
+    text.push('\n');
+    if std::env::var_os("UPDATE_GOLDEN").is_some_and(|value| value == "1") {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "UPDATE_GOLDEN=1 is refused under CI"
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}; run with UPDATE_GOLDEN=1", path.display()));
+    assert_eq!(
+        text, expected,
+        "{name} differs; rerun with UPDATE_GOLDEN=1 and review"
+    );
+}
+
+/// The list with what changes from run to run replaced: times, the uptime
+/// and the log directory.
+fn stable(mut listed: Value, logs: &std::path::Path) -> Value {
+    listed["sampled_at"] = json!("<now>");
+    for service in listed["services"].as_array_mut().unwrap() {
+        for key in ["started_at", "ready_at"] {
+            if !service[key].is_null() {
+                service[key] = json!("<time>");
+            }
+        }
+        if service["uptime_seconds"].is_u64() {
+            service["uptime_seconds"] = json!("<seconds>");
+        }
+        let log = service["log"]
+            .as_str()
+            .unwrap()
+            .replace(logs.to_str().unwrap(), "<logs>");
+        service["log"] = json!(log);
+    }
+    listed
+}
+
+fn requests(f: &Fixture) -> Vec<Value> {
+    f.audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "service.restart_requested")
+        .collect()
 }
 
 /// A supervisor of one service, `web`, auditing into the kernel's log.
@@ -124,12 +178,13 @@ async fn an_operator_lists_and_restarts_services() {
     kernel.supervisor = Some(supervisor(&kernel, logs.path()));
     let router = kernel.control_router();
     let operator = f.me + 3;
-    // Wait for `web` to start.
+    // Wait for `web` to be ready (its pid comes earlier, while it starts),
+    // so the golden sees one state only.
     let mut listed = Value::Null;
     for _ in 0..200 {
         let (status, body) = call(&router, operator, "GET", "/v2/services", "").await;
         assert_eq!(status, 200, "{body}");
-        if body["services"][0]["pid"] == 42 {
+        if body["services"][0]["state"] == "ready" {
             listed = body;
             break;
         }
@@ -143,22 +198,32 @@ async fn an_operator_lists_and_restarts_services() {
     for key in ["memory_bytes", "memory_source", "cpu_seconds", "cpu_millis"] {
         assert!(web[key].is_null(), "{key}");
     }
-    assert_eq!(listed["components"], serde_json::json!([]));
+    assert_eq!(listed["components"], json!([]));
     assert!(listed["sampled_at"].as_str().unwrap().ends_with('Z'));
+    assert_golden("services-list.json", &stable(listed, logs.path()));
 
     let (status, body) = call(&router, operator, "POST", "/v2/services/web/restart", "").await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        body,
-        serde_json::json!({"service": "web", "state": "starting"})
-    );
-    let requested = f
-        .audit()
-        .into_iter()
-        .find(|r| r["kind"] == "service.restarted" && r["data"]["reason"] == "requested")
-        .expect("the request is audited");
-    assert_eq!(requested["principal"], "operator");
-    assert_eq!(requested["data"]["service"], "web");
+    assert_golden("services-restart.json", &body);
+    let requested = requests(&f);
+    assert_eq!(requested.len(), 1, "{requested:?}");
+    assert_eq!(requested[0]["principal"], "operator");
+    assert_eq!(requested[0]["data"], json!({"service": "web"}));
+    // #266 review: the restart itself is recorded once, by the supervisor.
+    let mut restarted = Vec::new();
+    for _ in 0..200 {
+        restarted = f
+            .audit()
+            .into_iter()
+            .filter(|r| r["kind"] == "service.restarted")
+            .collect();
+        if !restarted.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(restarted.len(), 1, "{restarted:?}");
+    assert_eq!(restarted[0]["data"]["reason"], "operator");
     // `{}` is an empty body too; anything else is refused.
     let (status, _) = call(&router, operator, "POST", "/v2/services/web/restart", "{}").await;
     assert_eq!(status, 200);
@@ -196,11 +261,7 @@ async fn an_unknown_service_is_not_found_and_not_audited() {
             "{name}"
         );
     }
-    assert!(
-        !f.audit()
-            .iter()
-            .any(|r| r["kind"] == "service.restarted" && r["data"]["reason"] == "requested")
-    );
+    assert_eq!(requests(&f), Vec::<Value>::new());
 }
 
 /// Adversarial (T04 §4.5, the endpoint table): LISA, a tool and the
@@ -226,11 +287,7 @@ async fn only_humans_reach_services_and_a_stop_blocks_restarts() {
             );
         }
     }
-    assert!(
-        !f.audit()
-            .iter()
-            .any(|r| r["kind"] == "service.restarted" && r["data"]["reason"] == "requested")
-    );
+    assert_eq!(requests(&f), Vec::<Value>::new());
     kernel.stopped.store(true, Ordering::SeqCst);
     let (status, body) = call(&router, f.me + 3, "POST", "/v2/services/web/restart", "").await;
     assert_eq!((status, body["error"].as_str()), (503, Some("stopped")));

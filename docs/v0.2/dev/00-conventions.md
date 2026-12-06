@@ -384,6 +384,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `model.request` | 每次模型请求的元数据（服务商、模型、用量、状态），**不含内容** | T05 |
 | `budget.exceeded` | 预算拦截 | T05 |
 | `service.started`、`service.exited`、`service.restarted` | 被监督进程 | T04 |
+| `service.restart_requested` | 人经 `POST /v2/services/{name}/restart` 请求重启：以调用者的主体同步写入，`data = {"service"}`；真正的重启仍由监督器记 `service.restarted` | T04 |
 | `stop_all`、`resume` | 紧急停止与恢复 | T04 |
 | `rescue.invoked` | 使用了救援入口 | T10 |
 | `volume.migrated` | 状态卷 schema 迁移 | T03 |

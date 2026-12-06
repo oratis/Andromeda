@@ -437,8 +437,10 @@ Stopped ──start──► Starting ──ready──► Ready
   - 现状（Track C，[`services.rs`](../../../crates/andromeda-daemon/src/services.rs)）：`GET /v2/services` 与 `POST /v2/services/{name}/restart` 已挂上端点表的两行。
     监督器由启动序列第 13 步启动（尚未接入），`Booted.supervisor` 在此之前为 `None`，两个端点都答 503 `sandbox_unavailable`。
     列表按 F06 §3.3 的形状给出监督器知道的字段，运行中的服务另给 `uptime_seconds`；`memory_bytes`、`memory_source`、`cpu_seconds`、`cpu_millis`、`cpu_interval_ms`、`limits`、`latency` 暂为 `null`，
-    `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上。重启是人的操作：请求先以调用者的主体同步写一条 `service.restarted{reason:"requested"}`，再交给监督器，
-    监督器真正重启时照常写它自己的 `service.restarted{reason:"operator"}`；写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；请求体只能为空或 `{}`。
+    `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上。重启是人的操作：请求先以调用者的主体同步写一条 `service.restart_requested{service}`（00 §7，#266 评审后新增的事件类型），再交给监督器；
+    重启本身只有监督器写的那一条 `service.restarted{reason:"operator"}`（评审前路由另写一条 `service.restarted{reason:"requested"}`，每次重启出现两条，已改）。
+    写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
+    列表另有监督器的 `detail`（F06 §3.3）。两种应答的完整形状锁在 `crates/andromeda-daemon/tests/golden/services-*.json`。
 
 #### 代际激活后的重载
 
