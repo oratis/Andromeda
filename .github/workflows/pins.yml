@@ -1,0 +1,58 @@
+name: Pins
+
+# Weekly refresh of the Linux image pins (T17 §4.8.6): the Node runtime in
+# integrations/lisa/lisa.lock.toml (GPG-verified), the Debian snapshot and,
+# while Renovate is not active, the base image digests. Changes go to one PR
+# opened with the bot App's token (a PR opened with GITHUB_TOKEN would not run
+# CI); without the App the diff lands in the job summary and the job fails.
+
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pins
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'oratis/Andromeda'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Refresh the pins
+        env:
+          RENOVATE_ACTIVE: ${{ vars.RENOVATE_ACTIVE }}
+        run: |
+          args=(--node --snapshot --summary "$RUNNER_TEMP/pins.md")
+          if [[ "$RENOVATE_ACTIVE" != true ]]; then
+            args+=(--digests)
+          fi
+          images/linux/scripts/update-pins.sh "${args[@]}"
+      - name: Is the bot App configured?
+        id: bot
+        env:
+          APP_ID: ${{ secrets.ANDROMEDA_BOT_APP_ID }}
+        run: |
+          if [[ -n "$APP_ID" ]]; then
+            echo "configured=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/create-github-app-token@v2
+        if: steps.bot.outputs.configured == 'true'
+        id: app
+        with:
+          app-id: ${{ secrets.ANDROMEDA_BOT_APP_ID }}
+          private-key: ${{ secrets.ANDROMEDA_BOT_PRIVATE_KEY }}
+      - name: Open or refresh the pins PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: tests/ci/open-pins-pr.sh "$RUNNER_TEMP/pins.md"
