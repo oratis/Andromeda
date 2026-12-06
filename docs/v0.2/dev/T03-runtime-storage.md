@@ -71,7 +71,7 @@ $ANDROMEDA_HOME/kernel/
 ├── migrations/journal.json               进行中或待补审计的迁移；work/<to>/、backup/<from>/ 为迁移暂存
 ├── sessions/open/<session-id>/           events.jsonl（权威）、checkpoint.json（可重建）
 ├── sessions/closed/<session-id>/         关闭后整目录 rename 过来；保留期满删除
-├── sessions/links/<sha256(client_ref)>.json  Web 会话关闭后该引用的链接（前任与污点，§4.8）；不随保留期删除
+├── sessions/links/<sha256(client_ref)>.json  Web 引用的链接（占用者、前任与污点，§4.8）；不随保留期删除
 ├── audit/<first_seq:020>.jsonl           审计分段，文件名是该段首条记录的序号（20 位补零）
 ├── audit/head.json                       最近一次落定的链尾 {seq, hash, segment, offset}，仅用于加速启动校验
 ├── audit/anchors.jsonl                   清理锚点 {pruned_through_seq, last_hash, ts}；隔离与全量校验的标记行（§4.4.2）
@@ -749,10 +749,12 @@ pub enum SessionError {
 重签不能延长会话（§4.9.3），到期后对话靠继任会话继续：
 
 - **链接**：`kernel/sessions/links/<sha256(client_ref)>.json` 为 `{v, client_ref, predecessor, closed_at, taint, successor}`，`taint` 是 T01 `TaintState`（全部来源与 `dropped`）。
+  `successor` 是此刻占用该引用的会话：**在它的第一条记录之前**写入（该引用下的第一个会话也写，这时 `predecessor`、`closed_at` 为 `null`、污点为空）；
+  创建失败（第一条记录没写成）时把链接恢复原样，恢复不了则下一个会话带 `unknown` 开始（只会更严）。
   Web 会话关闭时（任何原因），**在写 `closed` 之前**把它的污点并入链接（与已有链接取并集，链接里的污点只增不减），
   临时文件 + fsync + rename + 目录 fsync。所以引用空出之前链接一定已落盘；写不成则关闭失败（503），会话仍占着引用，下次重试。链接不随 `closed/` 的保留期删除。
 - **接续**：在该引用的链接锁内创建。有链接 → 新会话（继任）的 `opened` 带 `predecessor` 与链接里的全部污点（`inherited_taint`、`inherited_dropped`），
-  `session.created.data` 带 `predecessor` 与继承的来源数；之后把继任者写进链接的 `successor`（尽力而为，`opened` 已记下前任）。
+  `session.created.data` 带 `predecessor` 与继承的来源数；链接的 `successor` 在 `opened` 之前已写成它（见上）。
   **链接读不出**（I/O 错误、内容不合法）→ 503，不建会话，绝不建干净的。没有链接 → 新的对话，干净开始（同以前）。
 - **不继承**：确认与授权（重新询问）、会话预算（按模板重新签发，日、月上限照旧约束）、子会话（到期关闭时先级联关闭子代理，继任者没有子会话）。
 - **迟到的污点**：已关闭前任的日志照收 `tainted`；若链接存在，同时在链接锁内并入链接，再追加给此刻占用该引用的会话（`via_predecessor` 为前任，计入 `propagated_to`）。
@@ -762,8 +764,12 @@ pub enum SessionError {
 - **审计**：前任的 `session.closed.data` 带关闭原因（到期为 `expired`）与 `client_ref`；继任者的 `session.created.data.predecessor` 指向前任；`GET` 前任时，链接仍指向它就显示 `successor`，
   继任者显示 `predecessor`。审计记录只追加，前任的关闭记录写在继任者出现之前，所以继任关系记在继任者的创建记录与链接里。
 - **迟到污点经子代理**（#208 评审阻塞 1）：已关闭 Web 根的子代理收到的迟到污点，在向上传播时遇到已关闭的 Web 根也按上一条传给链接与继任者。
-- **启动或载入时丢失的 Web 会话**（#208 评审阻塞 2）：启动恢复发现日志链断裂、要把 Web 会话移到一边时，先从日志第一行读出它的 `client_ref`，在链接里并入 `unknown` 来源，
-  再移开（已关闭的同样处理，它关闭后的迟到污点可能读不到了）；运行中载入时发现目录既不在 `open/` 也不在 `closed/`，同样先写 `unknown` 再放开引用。
+- **启动或载入时丢失的 Web 会话**（#208 评审阻塞 2）：启动恢复发现日志链断裂或日志丢失（检查点还在）、要把 Web 会话移到一边时，先从日志第一行、读不出则从检查点读出它的 `client_ref`，
+  在链接里并入 `unknown` 来源，再移开（已关闭的同样处理，它关闭后的迟到污点可能读不到了）；运行中载入时发现目录既不在 `open/` 也不在 `closed/`，同样先写 `unknown` 再放开引用。
+  **什么都没留下的**（目录整个没了，或日志第一行与检查点都读不出）由占用标记兜底：引用空着而链接的 `successor` 不是 `predecessor`（它从没正常关闭），
+  说明它丢了；创建下一个会话前先为它并入 `unknown`，新会话以它为前任。
+  并入 `unknown` 时，**打开着的**会话是该引用下最新的，链接改为以它为 `predecessor`、`successor` 置空；**已关闭的**比链接里的 `predecessor` 旧（或就是它），
+  链接保留原来的 `predecessor` 与 `successor`，只并入污点，谱系不被改写。来源按会话 ID 去重，重启不会重复添加。
 - **增长与恢复**：链接从不删除，也不计入 `closed/` 的保留上限，每个曾关闭过会话的 Web 引用一个（几百字节到几十 KiB，取决于来源数），随引用数无界增长；
   崩溃留下的 `.link.*.tmp` 在启动恢复时删除。**读不出的链接**挡住该引用下的创建（503）与关闭（关闭也要先写链接），`maintain` 每轮报错：
   操作员检查 `kernel/sessions/links/<sha256(client_ref)>.json`，能修就修；删除它等于让这段对话干净重来，只应在确认对话可以丢弃污点时做；

@@ -2245,7 +2245,7 @@ async fn the_link_is_written_first_and_outlives_the_closed_log() {
         "{report:?}"
     );
     let link = k.dirs.read_link("web:conv_2").unwrap().unwrap();
-    assert_eq!(link.predecessor, web);
+    assert_eq!(link.predecessor, Some(web));
     assert!(k.svc.open_sessions().contains(&web));
     let report = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -3155,4 +3155,155 @@ fn session_errors_map_to_their_wire_codes() {
         );
         assert!(!body["message"].as_str().unwrap().contains("secret detail"));
     }
+}
+
+/// Re-review (#208): a Web session lost without any record left to name
+/// its reference still never frees it clean. With its log gone and its
+/// checkpoint left, startup reads the reference from the checkpoint; with
+/// its whole directory gone, the holder marker its link got before its
+/// first record catches it at the next creation.
+#[tokio::test]
+async fn a_web_session_lost_with_its_log_or_its_directory_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (logless, _) = create_ref_at(&k, "web:conv_12", now()).await.unwrap();
+    let (traceless, _) = create_ref_at(&k, "web:conv_13", now()).await.unwrap();
+    // The first session under a reference is its link's holder already.
+    let marker = k.dirs.read_link("web:conv_13").unwrap().unwrap();
+    assert_eq!(
+        (marker.predecessor, marker.successor),
+        (None, Some(traceless))
+    );
+    assert_eq!(marker.taint, andromeda_core::TaintState::default());
+    let dir = k.dirs.open_dir(logless);
+    let gone = k.dirs.open_dir(traceless);
+    k.stop().await;
+    // A start leaves a checkpoint at each open session's head.
+    vol.run(Issuer::new(7), SessionConfig::default())
+        .await
+        .stop()
+        .await;
+    assert!(dir.join("checkpoint.json").exists());
+    std::fs::remove_file(dir.join("events.jsonl")).unwrap();
+    std::fs::remove_dir_all(gone).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // The checkpoint named the reference: tainted at startup already.
+    let link = k.dirs.read_link("web:conv_12").unwrap().unwrap();
+    assert_eq!((link.predecessor, link.successor), (Some(logless), None));
+    for (r, lost) in [("web:conv_12", logless), ("web:conv_13", traceless)] {
+        let (next, new) = create_ref_at(&k, r, now()).await.unwrap();
+        assert!(new);
+        let n = k.view(next).await;
+        assert_eq!(n.predecessor, Some(lost), "{r}");
+        assert_eq!(n.taint.sources.len(), 1, "{r}: {:?}", n.taint);
+        assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown, "{r}");
+        assert!(n.taint.sources[0].reference.contains(&lost.to_string()));
+    }
+    k.stop().await;
+}
+
+/// Re-review (#208): a creation that fails before its first record puts
+/// the link back as it was, so a failed attempt taints nothing.
+#[tokio::test]
+async fn a_failed_creation_leaves_its_reference_as_it_was() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let wait_for_writer = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while k.writer.failure().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the writer recovers");
+    };
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(create_ref_at(&k, "web:conv_14", now()).await.is_err());
+    assert_eq!(k.dirs.read_link("web:conv_14").unwrap(), None);
+    wait_for_writer().await;
+    // And with a link: it keeps its holder and its taint.
+    let (web, _) = create_ref_at(&k, "web:conv_14", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc
+        .close(Principal::Harness, web, None, now())
+        .await
+        .unwrap();
+    let before = k.dirs.read_link("web:conv_14").unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(create_ref_at(&k, "web:conv_14", now()).await.is_err());
+    assert_eq!(k.dirs.read_link("web:conv_14").unwrap(), before);
+    wait_for_writer().await;
+    let (next, _) = create_ref_at(&k, "web:conv_14", now()).await.unwrap();
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(sources(&n), ["https://a.test/"]);
+    k.stop().await;
+}
+
+/// Re-review (#208): a closed Web session whose log fails at startup (its
+/// chain broken, or the log lost with its checkpoint left) adds an
+/// `unknown` source to its reference's link, which keeps naming the real
+/// last session and its successor: the lineage is not rewritten.
+#[tokio::test]
+async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    for host in ["a", "b", "c"] {
+        taint_at(&k, first, &format!("https://{host}.test/"), now()).await;
+    }
+    k.svc
+        .close(Principal::Harness, first, None, now())
+        .await
+        .unwrap();
+    let (second, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    k.svc
+        .close(Principal::Harness, second, None, now())
+        .await
+        .unwrap();
+    let (third, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    let (broken, lost) = (k.dirs.closed_dir(first), k.dirs.closed_dir(second));
+    k.stop().await;
+    // Startup checks a closed log after its checkpoint: without one, from
+    // genesis, where a changed record breaks the chain.
+    std::fs::remove_file(broken.join("checkpoint.json")).unwrap();
+    let log = broken.join("events.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("https://b.test/", "https://x.test/", 1)).unwrap();
+    assert!(lost.join("checkpoint.json").exists());
+    std::fs::remove_file(lost.join("events.jsonl")).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(k.dirs.is_corrupt(first) && k.dirs.is_corrupt(second));
+    let link = k.dirs.read_link("web:conv_15").unwrap().unwrap();
+    assert_eq!(
+        (link.predecessor, link.successor),
+        (Some(second), Some(third))
+    );
+    let unknown: Vec<_> = link
+        .taint
+        .sources()
+        .iter()
+        .filter(|s| s.kind == TaintKind::Unknown)
+        .map(|s| s.reference.clone())
+        .collect();
+    assert_eq!(unknown.len(), 2, "{:?}", link.taint);
+    for id in [first, second] {
+        assert!(
+            unknown.iter().any(|r| r.contains(&id.to_string())),
+            "{unknown:?}"
+        );
+    }
+    // The third session holds the reference still.
+    assert!(k.svc.open_sessions().contains(&third));
+    // Another start does not add the source again.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(k.dirs.read_link("web:conv_15").unwrap().unwrap(), link);
+    k.stop().await;
 }

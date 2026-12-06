@@ -1288,8 +1288,8 @@ fn the_link_file_is_golden() {
     let link = RefLink {
         v: 1,
         client_ref: "lisa:sess_1".into(),
-        predecessor: SESSION.parse().unwrap(),
-        closed_at: "2026-12-03T16:00:00Z".parse().unwrap(),
+        predecessor: Some(SESSION.parse().unwrap()),
+        closed_at: Some("2026-12-03T16:00:00Z".parse().unwrap()),
         taint,
         successor: Some(CHILD.parse().unwrap()),
     };
@@ -1316,6 +1316,17 @@ fn the_link_file_is_golden() {
                "successor":CHILD})
     );
     assert_eq!(v.dirs.read_link("lisa:sess_1").unwrap(), Some(link));
+    // The holder marker before the first close under a reference.
+    let marker = RefLink::first("lisa:sess_2", CHILD.parse().unwrap());
+    v.dirs.write_link(&marker).unwrap();
+    let path2 = dir.join(format!("{}.json", hex(b"lisa:sess_2")));
+    let stored: Value = serde_json::from_slice(&fs::read(&path2).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({"v":1,"client_ref":"lisa:sess_2","predecessor":null,"closed_at":null,
+               "taint":{"sources":[],"dropped":0},"successor":CHILD})
+    );
+    assert_eq!(marker.lost_holder(), Some(CHILD.parse().unwrap()));
     // Another reference's link under this name is refused (fail closed).
     fs::rename(&path, dir.join(format!("{}.json", hex(b"other")))).unwrap();
     assert!(v.dirs.read_link("other").is_err());
