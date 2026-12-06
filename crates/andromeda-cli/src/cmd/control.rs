@@ -8,6 +8,11 @@
 //!   (F04 §6.2.3's alphabet, from `/dev/urandom`, typed-ahead input flushed
 //!   first); `--yes` skips it, and without a terminal it is required. When
 //!   the daemon says nothing is stopped there is nothing to confirm.
+//! - The answer is read, not only its status (#259 review): a stop that
+//!   is not on, or a resume that left it on, does not exit 0; a 503 says
+//!   from its `details.stopped` (#249) whether the stop is in effect, since
+//!   when and by whom, and which steps failed. With `--json` that error
+//!   body goes to stdout.
 
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::os::fd::AsFd as _;
@@ -16,8 +21,8 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use super::Context;
-use crate::client::Method;
 use crate::client::http::percent_encode;
+use crate::client::{Client, ClientError, Method};
 use crate::failure::{CliError, exit};
 use crate::messages::{Msg, OpsMsg};
 use crate::output::{Output, sanitize_line, table, when};
@@ -115,6 +120,10 @@ fn mebibytes(bytes: u64) -> String {
 
 /// `andromeda services restart <NAME>`.
 fn restart(context: &Context, name: &str) -> Result<(), CliError> {
+    // `.` and `..` would pass percent-encoding as path steps.
+    if name.is_empty() || name.chars().all(|c| c == '.') {
+        return Err(failed(context.output, exit::USAGE, OpsMsg::BadService));
+    }
     let client = context.client();
     let path = format!("/v2/services/{}/restart", percent_encode(name));
     if context.output.json {
@@ -154,15 +163,102 @@ pub(crate) fn stop(context: &Context, reason: Option<&str>) -> Result<(), CliErr
         refused = true;
         answer = client.send_raw(Method::Post, "/v2/stop-all", None);
     }
-    let body = answer.map_err(|error| CliError::from_client(&error, &client, output))?;
+    let body = answer.map_err(|error| state_failure(output, &client, &error, false))?;
     if too_long || refused {
         output.note(&Msg::Ops(OpsMsg::ReasonDropped { too_long }));
     }
-    if output.json {
-        return Output::raw(&body);
-    }
     let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if output.json {
+        Output::raw(&body)?;
+    }
+    // A 200 that says the stop is not on is no success (#259 review).
+    if answer["stopped"] != Value::Bool(true) {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            OpsMsg::StopNotOn { detail: None },
+        ));
+    }
+    if output.json {
+        return Ok(());
+    }
     stopped(output, &answer)
+}
+
+/// When and by whom, from a stop's state.
+fn since_by(state: &Value) -> (Option<String>, Option<String>) {
+    (
+        when(&state["since"]).or_else(|| state["since"].as_str().map(sanitize_line)),
+        state["by"].as_str().map(sanitize_line),
+    )
+}
+
+/// A stop or resume andromedad answered with an error. Its `details`
+/// (#249) say whether the stop is in effect: that is what the message
+/// says, whatever the code; with `--json` the error body goes to stdout.
+/// Any other failure is explained as usual.
+fn state_failure(output: Output, client: &Client, error: &ClientError, resuming: bool) -> CliError {
+    let ClientError::Http(failure) = error else {
+        return CliError::from_client(error, client, output);
+    };
+    let Some(details) = failure
+        .details
+        .as_ref()
+        .filter(|details| details["stopped"].is_boolean())
+    else {
+        return CliError::from_client(error, client, output);
+    };
+    if output.json {
+        let _ = Output::data(&json!({
+            "error": failure.code,
+            "message": failure.message,
+            "details": details,
+        }));
+    }
+    let (since, by) = since_by(details);
+    let detail = failure.message.as_deref().map(sanitize_line);
+    let (exit, message) = match (resuming, details["stopped"] == Value::Bool(true)) {
+        (false, true) => {
+            let failures = details["failures"]
+                .as_object()
+                .map(|failures| {
+                    failures
+                        .iter()
+                        .map(|(step, why)| {
+                            format!(
+                                "{}: {}",
+                                sanitize_line(step),
+                                sanitize_line(why.as_str().unwrap_or("failed"))
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                exit::RUNTIME,
+                OpsMsg::StopIncomplete {
+                    since,
+                    by,
+                    failures,
+                    detail,
+                },
+            )
+        }
+        (false, false) => (exit::RUNTIME, OpsMsg::StopNotOn { detail }),
+        (true, true) => (exit::STOPPED, OpsMsg::StillStopped { since, by, detail }),
+        (true, false) => (
+            exit::RUNTIME,
+            OpsMsg::ResumeIncomplete {
+                detail: detail.unwrap_or_default(),
+            },
+        ),
+    };
+    CliError {
+        exit,
+        code: failure.code.clone(),
+        message: output.render(&Msg::Ops(message)),
+        causes: Vec::new(),
+    }
 }
 
 /// The stop's state as the daemon reported it.
@@ -196,13 +292,28 @@ pub(crate) fn resume(context: &Context) -> Result<(), CliError> {
             return Err(failed(output, exit::RUNTIME, OpsMsg::ResumeCancelled));
         }
     }
+    let body = client
+        .send_raw(Method::Post, "/v2/resume", None)
+        .map_err(|error| state_failure(output, &client, &error, true))?;
+    let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if output.json {
-        let body = context.request_raw(&client, Method::Post, "/v2/resume", None)?;
-        return Output::raw(&body);
+        Output::raw(&body)?;
     }
-    let answer = context.request(&client, Method::Post, "/v2/resume", None)?;
+    // Still stopped after a 200: not resumed, and not a success.
     if answer["stopped"] == Value::Bool(true) {
-        return stopped(output, &answer);
+        let (since, by) = since_by(&answer);
+        return Err(failed(
+            output,
+            exit::STOPPED,
+            OpsMsg::StillStopped {
+                since,
+                by,
+                detail: None,
+            },
+        ));
+    }
+    if output.json {
+        return Ok(());
     }
     output.line(&Msg::Ops(OpsMsg::Resumed))
 }

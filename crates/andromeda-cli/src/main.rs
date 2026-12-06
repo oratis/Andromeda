@@ -50,7 +50,8 @@ struct Cli {
     /// Do not print notes on stderr; errors are still printed.
     #[arg(short, long, global = true)]
     quiet: bool,
-    /// Answer yes to confirmations: replace or delete without asking.
+    /// Answer yes to confirmations: replace or delete keys, and lift an
+    /// emergency stop (`resume`), without asking.
     #[arg(long, global = true)]
     yes: bool,
     /// Language of human-readable text: `zh` or `en`. Defaults to the
