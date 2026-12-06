@@ -527,10 +527,15 @@ enum Existing {
     Stale,
 }
 
-/// A late `tainted` appended to a closed session's log.
-struct LateTaint {
-    state: SessionState,
-    audit_seq: u64,
+/// What `taint_up` wrote: the open session's own result, the last audit
+/// sequence of its transaction (the reported session's, when written),
+/// the open ancestors written (nearest first) and the first closed Web
+/// root met.
+struct Up {
+    own: Option<Own>,
+    last_seq: Option<u64>,
+    ancestors: Vec<SessionId>,
+    closed_root: Option<(String, SessionId)>,
 }
 
 /// A root session with a `client_ref`: a Web conversation, whose taint
@@ -2218,24 +2223,18 @@ impl SessionService {
                 Err(e) => return Err(e),
             }
         }
-        // The session and its open ancestors in one transaction (T03-12).
-        let (own, ancestors, closed_root) = if let Some(guard) = open {
-            self.taint_up(id, Some(guard), parent, by, &sources, now)
+        // The session and its open ancestors in one transaction (T03-12),
+        // a closed session's log in `closed/` too.
+        let Up {
+            own,
+            ancestors,
+            closed_root,
+            ..
+        } = if let Some(guard) = open {
+            self.taint_up(id, Some(guard), None, parent, by, &sources, now)
                 .await?
         } else {
-            let closed = self.taint_closed(by, id, &sources, now).await?;
-            parent = closed.state.parent;
-            let (_, ancestors, closed_root) =
-                self.taint_up(id, None, parent, by, &sources, now).await?;
-            (
-                Some(Own {
-                    taint: closed.state.taint.clone(),
-                    audit_seq: closed.audit_seq,
-                    closed_ref: web_ref(&closed.state).map(str::to_owned),
-                }),
-                ancestors,
-                closed_root,
-            )
+            self.taint_closed(by, id, &sources, now).await?
         };
         let own = own.ok_or(SessionError::NotFound(id))?;
         let (taint, audit_seq) = (own.taint, own.audit_seq);
@@ -2261,25 +2260,27 @@ impl SessionService {
         })
     }
 
-    /// Record `sources` on `id` (when its locked state is given, as `by`)
-    /// and on every open ancestor (`via_child`, by the kernel) in one
-    /// synced transaction (T03-12): a write or sync failure leaves none of
-    /// them changed. Its records go highest ancestor first, the session
-    /// itself last, and the writer syncs logs in the order it first wrote
-    /// them: whatever part a crash keeps, a session never keeps the taint
-    /// an ancestor of it lost. Locks are taken upwards from `id`. A closed
-    /// ancestor is skipped and the ones above it still get them; the first
-    /// closed Web root met is returned, its successor gets them through its
-    /// link (`pass_on`). Also the ancestors written, nearest first.
+    /// Record `sources` on `id` (when its locked state is given, as `by`;
+    /// or its closed state, whose log the writer holds) and on every open
+    /// ancestor (`via_child`, by the kernel) in one synced transaction
+    /// (T03-12): a write or sync failure leaves none of them changed. Its
+    /// records go highest ancestor first, the session itself last, and the
+    /// writer syncs logs in the order it first wrote them: whatever part a
+    /// crash keeps, a session never keeps the taint an ancestor of it lost.
+    /// Locks are taken upwards from `id`. A closed ancestor is skipped and
+    /// the ones above it still get them; the first closed Web root met is
+    /// returned, its successor gets them through its link (`pass_on`).
+    #[allow(clippy::too_many_arguments)] // the reported session, open or closed
     async fn taint_up(
         &self,
         id: SessionId,
         own: Option<OwnedMutexGuard<Option<Live>>>,
+        closed: Option<&mut SessionState>,
         parent: Option<SessionId>,
         by: Principal,
         sources: &[TaintSource],
         now: DateTime<Utc>,
-    ) -> Result<(Option<Own>, Vec<SessionId>, Option<(String, SessionId)>), SessionError> {
+    ) -> Result<Up, SessionError> {
         // A closed Web root above: its conversation goes on in a successor,
         // which must get this taint too (review blocker 1, #208).
         let mut closed_root: Option<(String, SessionId)> = None;
@@ -2310,9 +2311,10 @@ impl SessionService {
                 }
             } else {
                 // A closed ancestor is skipped; its own parent may be open.
-                // An I/O error is a 503 (the harness retries; the taint is
-                // recorded again, which only repeats sources); a corrupt or
-                // deleted ancestor ends the chain, its parent is unknown.
+                // An I/O error is a 503 and nothing is recorded, the
+                // session's own taint neither (one transaction): the harness
+                // retries. A corrupt or deleted ancestor ends the chain, its
+                // parent is unknown.
                 at = match self.inner.dirs.load_closed(ancestor) {
                     Ok(state) => {
                         if let Some(r) = web_ref(&state) {
@@ -2332,7 +2334,7 @@ impl SessionService {
                 };
             }
         }
-        let mut parts = Vec::with_capacity(held.len());
+        let mut parts = Vec::with_capacity(held.len() + 1);
         for guard in held.iter_mut().rev() {
             let state = &mut guard.as_mut().ok_or(SessionError::NotFound(id))?.state;
             let (who, via_child) = if state.id == id {
@@ -2343,8 +2345,17 @@ impl SessionService {
             let (event, rec) = Self::taint_parts(state, who, sources, via_child, None)?;
             parts.push((state, event, rec));
         }
+        if let Some(state) = closed {
+            let (event, rec) = Self::taint_parts(state, by, sources, None, None)?;
+            parts.push((state, event, rec));
+        }
         if parts.is_empty() {
-            return Ok((None, ancestors, closed_root));
+            return Ok(Up {
+                own: None,
+                last_seq: None,
+                ancestors,
+                closed_root,
+            });
         }
         let seqs = self.append_many(parts, Durability::Sync, now).await?;
         let own = held
@@ -2362,7 +2373,12 @@ impl SessionService {
                     .then(|| web_ref(&live.state).map(str::to_owned))
                     .flatten(),
             });
-        Ok((own, ancestors, closed_root))
+        Ok(Up {
+            own,
+            last_seq: seqs.last().copied(),
+            ancestors,
+            closed_root,
+        })
     }
 
     /// The `session.tainted` audit record and `tainted` session record that
@@ -2585,17 +2601,21 @@ impl SessionService {
         }
     }
 
-    /// A closed session's log in `closed/` takes the late record (T03 §4.8),
-    /// under the session's closed-log lock from load to release, so two
-    /// late appends never write from the same head. Returns the state after
-    /// it and the audit seq.
+    /// A late taint of the closed session `id` (T03 §4.8): its log in
+    /// `closed/` takes it in the same transaction as its open ancestors
+    /// (`taint_up`, T03-12), its record last, under the session's
+    /// closed-log lock from load to release, so two late appends never
+    /// write from the same head. No session lock is held while the
+    /// closed-log lock is awaited, and nothing waits for a closed-log lock
+    /// while holding a session lock, so taking the ancestors' locks under
+    /// it cannot deadlock.
     async fn taint_closed(
         &self,
         by: Principal,
         id: SessionId,
         sources: &[TaintSource],
         now: DateTime<Utc>,
-    ) -> Result<LateTaint, SessionError> {
+    ) -> Result<Up, SessionError> {
         let lock = self.closed_lock(id);
         let result = async {
             let _held = lock.lock().await;
@@ -2606,21 +2626,49 @@ impl SessionService {
                 Err(e) => return Err(e.into()),
             };
             Self::may_see(by, state.created_by)?;
-            i.writer
-                .add_log(log_id(id), i.dirs.reopen_closed(id)?)
-                .await?;
-            let added = self
-                .add_taint(&mut state, by, sources, None, None, now)
+            self.add_closed_log(id).await?;
+            let parent = state.parent;
+            let up = self
+                .taint_up(id, None, Some(&mut state), parent, by, sources, now)
                 .await;
-            i.writer.remove_log(log_id(id)).await?;
-            Ok(LateTaint {
-                audit_seq: added?,
-                state,
+            let removed = i.writer.remove_log(log_id(id)).await;
+            let up = up?;
+            removed?;
+            Ok(Up {
+                own: Some(Own {
+                    taint: state.taint.clone(),
+                    audit_seq: up.last_seq.unwrap_or_default(),
+                    closed_ref: web_ref(&state).map(str::to_owned),
+                }),
+                ..up
             })
         }
         .await;
         self.release_closed_lock(id, lock);
         result
+    }
+
+    /// Give the writer the log of the closed session `id` for a late
+    /// append, under its closed-log lock. One an earlier late append could
+    /// not take back (the writer was failed then, so its removal failed)
+    /// is taken back first and added again from disk.
+    async fn add_closed_log(&self, id: SessionId) -> Result<(), SessionError> {
+        let i = &self.inner;
+        match i
+            .writer
+            .add_log(log_id(id), i.dirs.reopen_closed(id)?)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(WriterError::Rejected(_)) if i.writer.heads().await?.contains_key(&log_id(id)) => {
+                i.writer.remove_log(log_id(id)).await?;
+                i.writer
+                    .add_log(log_id(id), i.dirs.reopen_closed(id)?)
+                    .await?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Why `env` must be re-issued under `snap` (T03 §4.9.3): its
@@ -3620,9 +3668,7 @@ impl SessionService {
             if state.created_by != Principal::Harness {
                 return Err(SessionError::NotFound(id));
             }
-            i.writer
-                .add_log(log_id(id), i.dirs.reopen_closed(id)?)
-                .await?;
+            self.add_closed_log(id).await?;
             let recorded = self.outcome_into(&mut state, report, now).await;
             i.writer.remove_log(log_id(id)).await?;
             recorded

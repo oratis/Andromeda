@@ -5431,6 +5431,107 @@ async fn a_kill_never_leaves_a_taint_below_an_untainted_ancestor() {
     }
 }
 
+/// Report `reference` on `id` until the writer is back; the ack.
+async fn taint_when_back(k: &Kernel, id: SessionId, reference: &str) -> TaintAck {
+    let mut tries = 0;
+    loop {
+        match k
+            .svc
+            .taint(Principal::Harness, id, vec![web(reference)], now())
+            .await
+        {
+            Ok(ack) => return ack,
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
+        }
+    }
+}
+
+/// A root and its subagent, closed.
+async fn closed_child(k: &Kernel) -> [SessionId; 2] {
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    k.svc
+        .close(Principal::Harness, child, None, now())
+        .await
+        .unwrap();
+    assert_eq!(k.view(child).await.state, "closed");
+    [root, child]
+}
+
+/// Review of #310 (T03 §4.7.2): a late taint of a closed subagent is one
+/// transaction with its open ancestors too, its closed log written last.
+/// Whichever of the four record writes fails, neither keeps the source,
+/// and once the writer recovers the next report reaches both; killed
+/// after any of them, a restart never finds the closed subagent with a
+/// source its open parent lost.
+#[tokio::test]
+async fn a_late_taint_of_a_closed_session_reaches_its_ancestors_or_none() {
+    for k_th in 1..=4 {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let pair = closed_child(&k).await;
+        k.writer
+            .faults()
+            .fail_write_in
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    pair[1],
+                    vec![web("https://lost.test/")],
+                    now()
+                )
+                .await
+                .is_err(),
+            "write {k_th}"
+        );
+        let ack = taint_when_back(&k, pair[1], "https://kept.test/").await;
+        assert_eq!(ack.propagated_to, [pair[0]]);
+        assert_eq!(
+            holds(&k, &pair, "https://lost.test/").await,
+            [false; 2],
+            "write {k_th}"
+        );
+        assert_eq!(holds(&k, &pair, "https://kept.test/").await, [true; 2]);
+        k.stop().await;
+    }
+    // Records: the root, then the closed subagent, each its audit line first.
+    let kept = [[false, false], [true, false], [true, false], [true, true]];
+    for (k_th, want) in (1..=4).zip(kept) {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let pair = closed_child(&k).await;
+        k.writer
+            .faults()
+            .kill_after_writes
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    pair[1],
+                    vec![web("https://read.test/")],
+                    now()
+                )
+                .await
+                .is_err()
+        );
+        drop(k);
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        assert_eq!(
+            holds(&k, &pair, "https://read.test/").await,
+            want,
+            "killed after write {k_th}"
+        );
+        k.stop().await;
+    }
+}
+
 /// T03-12 (T03 §4.9.2): an allow written `Batched` and answered, then lost
 /// with the audit record it follows when the next sync fails, is not
 /// replayed from memory: once the writer is back, the same call is decided
@@ -5453,14 +5554,11 @@ async fn a_batched_allow_lost_to_a_writer_failure_is_decided_again() {
         .await
         .unwrap();
     assert_eq!(first.effect, Effect::Allow, "{:?}", first.reasons);
-    // The batch's sync fails (the writer syncs within its max_delay).
-    for _ in 0..500 {
-        if k.writer.epoch() > epoch {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(k.writer.epoch() > epoch, "the sync did not fail");
+    // The batch's sync fails (within the writer's max_delay, or for this
+    // flush). The flush goes through the writer thread, so it answers only
+    // once the failure has cut the logs (the epoch moves before that).
+    assert!(k.writer.flush().await.is_err(), "the sync did not fail");
+    assert!(k.writer.epoch() > epoch);
     let log = k.dirs.open_dir(id).join("events.jsonl");
     assert!(
         !fs_read(&log).contains(&call.to_string()),

@@ -897,37 +897,26 @@ impl State {
                 lower(&mut cut, id, head);
             }
         }
-        self.after_lost_audit(&mut cut);
+        // The audit log first: where it really stops (cut back, or to its
+        // last sync when it is damaged, perhaps only now, by a sync that
+        // fails here) decides which records that follow a lost audit
+        // record go too (T03-12).
+        let audit = LogId::new(crate::audit::AUDIT_LOG);
         let mut damaged = BTreeMap::new();
-        for (id, log) in &mut self.logs {
-            let synced = self
-                .synced
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| log.head().clone());
-            let target = cut.remove(id);
-            if log.poisoned().is_none() {
-                // Healthy: cut now, then sync what stays (acknowledged
-                // `Batched` records) without waiting for `max_delay`.
-                let cut_ok = match &target {
-                    Some(to) if log.head() != to => log.truncate_to(to).is_ok(),
-                    _ => true,
-                };
-                if cut_ok && !log.is_durable() {
-                    self.stats.syncs.fetch_add(1, Ordering::Relaxed);
-                }
-                if cut_ok && log.sync().is_ok() {
-                    self.synced.insert(id.clone(), log.head().clone());
-                    continue;
-                }
-            }
-            // Damaged: only what was synced, and nothing of a failed transaction.
-            let mut to = BTreeMap::new();
-            lower(&mut to, id, &synced);
-            if let Some(target) = &target {
-                lower(&mut to, id, target);
-            }
-            damaged.extend(to);
+        if self.logs.contains_key(&audit) {
+            let target = cut.remove(&audit);
+            let kept = self.settle(&audit, target.as_ref(), &mut damaged);
+            self.after_lost_audit(&kept, &mut cut);
+        }
+        let others: Vec<LogId> = self
+            .logs
+            .keys()
+            .filter(|id| **id != audit)
+            .cloned()
+            .collect();
+        for id in others {
+            let target = cut.remove(&id);
+            self.settle(&id, target.as_ref(), &mut damaged);
         }
         self.cut = damaged;
         self.journal.clear();
@@ -945,6 +934,53 @@ impl State {
         }
     }
 
+    /// One log in `fail`: a healthy log is cut to `target` (if any) and
+    /// syncs what stays (acknowledged `Batched` records) without waiting
+    /// for `max_delay`; a poisoned one, or one whose cut or sync fails, is
+    /// damaged: reopened at its last sync, and before `target`. Where the
+    /// log stops.
+    fn settle(
+        &mut self,
+        id: &LogId,
+        target: Option<&ChainHead>,
+        damaged: &mut BTreeMap<LogId, ChainHead>,
+    ) -> ChainHead {
+        let log = self.logs.get_mut(id).expect("a log of the writer");
+        let synced = self
+            .synced
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| log.head().clone());
+        if log.poisoned().is_none() {
+            let cut_ok = match target {
+                Some(to) if log.head() != to => log.truncate_to(to).is_ok(),
+                _ => true,
+            };
+            if cut_ok && !log.is_durable() {
+                self.stats.syncs.fetch_add(1, Ordering::Relaxed);
+                // `fail_sync` is the next sync of a log with unsynced
+                // records, this one too.
+                if self.faults.fail_sync.swap(false, Ordering::SeqCst) {
+                    log.inject_sync_failure();
+                }
+            }
+            if cut_ok && log.sync().is_ok() {
+                let head = log.head().clone();
+                self.synced.insert(id.clone(), head.clone());
+                return head;
+            }
+        }
+        // Damaged: only what was synced, and nothing of a failed transaction.
+        let mut to = BTreeMap::new();
+        lower(&mut to, id, &synced);
+        if let Some(target) = target {
+            lower(&mut to, id, target);
+        }
+        let head = to.remove(id).expect("just set");
+        damaged.insert(id.clone(), head.clone());
+        head
+    }
+
     /// No record outlives the audit record it follows (T03-12): where the
     /// audit log loses records (cut back for a failed transaction, or to
     /// its last sync when it is damaged), a record written after the first
@@ -954,21 +990,9 @@ impl State {
     /// reloads what it held from its log, §4.9.2). Otherwise a session
     /// record would name an audit sequence number the next audit record
     /// reuses. Records of transactions without an audit record stay.
-    fn after_lost_audit(&self, cut: &mut BTreeMap<LogId, ChainHead>) {
+    /// `keep` is where the audit log stops, already settled.
+    fn after_lost_audit(&self, keep: &ChainHead, cut: &mut BTreeMap<LogId, ChainHead>) {
         let audit = LogId::new(crate::audit::AUDIT_LOG);
-        let Some(log) = self.logs.get(&audit) else {
-            return;
-        };
-        let mut keep = cut.get(&audit).cloned();
-        if log.poisoned().is_some()
-            && let Some(synced) = self.synced.get(&audit)
-            && keep.as_ref().is_none_or(|k| synced.seq < k.seq)
-        {
-            keep = Some(synced.clone());
-        }
-        let Some(keep) = keep else {
-            return;
-        };
         let Some(first_lost) = self
             .journal
             .iter()
