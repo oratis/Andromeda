@@ -960,11 +960,11 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |
 | T10-14 | `audit verify|export`、`doctor --footprint` | T03、F06 | M2 | 2.5 人日 |
 | T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情 | T10-12 | M2 | 5 人日 |
-| T10-16 | console 其余各屏与 `--viewer` 模式 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
+| T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
 | T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |
 | T10-19 | `completions` 与镜像安装钩子 | T12 | M2 | 1 人日 |
-| T10-20 | G-F2 核对测试 | 全部命令 | M3 | 1 人日 |
+| T10-20 | G-F2 核对测试。现状：方案 A 下属 v0.3（G-F2 是 M3 的验收门），不在 v0.2.0 | 全部命令 | M3 | 1 人日 |
 | T10-21 | 已登记设备的管理命令 `approvers add|list|revoke`（取决于 F04 §11 的建议是否被接受） | F04 | M5 | 1.5 人日 |
 
 ## 8. 完成定义
