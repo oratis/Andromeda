@@ -521,6 +521,20 @@ impl DeploymentConfig {
             .unwrap_or_else(|| paths.spawner_socket())
     }
 
+    /// The privileged helper's state directory (`[spawner] state_dir`, its
+    /// apt journal): by default `<home>-sandbox`, beside the state volume,
+    /// as the helper computes it (T06 §4.4.3).
+    #[must_use]
+    pub fn spawner_state_dir(&self, paths: &Paths) -> PathBuf {
+        self.spawner.state_dir.clone().unwrap_or_else(|| {
+            let home = paths.home();
+            let name = home
+                .file_name()
+                .map_or_else(|| "andromeda".into(), |n| n.to_string_lossy().into_owned());
+            home.with_file_name(format!("{name}-sandbox"))
+        })
+    }
+
     /// Model gateway listener.
     ///
     /// # Errors
@@ -558,7 +572,22 @@ impl DeploymentConfig {
         self.validate_listeners(&paths)?;
         self.validate_posture()?;
         self.validate_numbers()?;
+        self.validate_retention()?;
         Ok(paths)
+    }
+
+    /// `UsageStore::compact` refuses these, and `maintain` would then fail
+    /// every minute (T03 §4.5).
+    fn validate_retention(&self) -> Result<(), String> {
+        if self.usage.raw_retain_days < 2 {
+            return Err("usage.raw_retain_days must be at least 2".into());
+        }
+        if self.usage.aggregate_retain_days < self.usage.raw_retain_days {
+            return Err(
+                "usage.aggregate_retain_days must not be less than usage.raw_retain_days".into(),
+            );
+        }
+        Ok(())
     }
 
     fn validate_accounts(&self) -> Result<(), String> {
@@ -647,7 +676,33 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// F04 §3.5: the ranges the approval broker accepts.
+    fn validate_approval_ttls(&self) -> Result<(), String> {
+        for (field, value, range) in [
+            (
+                "approvals.call_ttl_seconds",
+                self.approvals.call_ttl_seconds,
+                60..=3600,
+            ),
+            (
+                "approvals.change_ttl_seconds",
+                self.approvals.change_ttl_seconds,
+                600..=604_800,
+            ),
+        ] {
+            if !range.contains(&value) {
+                return Err(format!(
+                    "{field} must be within {}–{}, not {value}",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_numbers(&self) -> Result<(), String> {
+        self.validate_approval_ttls()?;
         let sup = &self.supervisor;
         if sup.restart_backoff_ms.is_empty() || sup.restart_backoff_ms.contains(&0) {
             return Err(

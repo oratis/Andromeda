@@ -18,6 +18,10 @@ use chrono::Utc;
 use serde_json::Value;
 
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
+const PROVIDERS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../andromeda-gateway/builtin/providers.toml"
+);
 
 struct Db {
     me: u32,
@@ -31,6 +35,7 @@ impl AccountDb for Db {
             ("andromeda", me),
             ("lisa", me + 1),
             ("agent", me + 2),
+            ("alice", me + 3),
         ]
         .map(|(n, u)| User {
             name: n.into(),
@@ -45,7 +50,7 @@ impl AccountDb for Db {
             Group {
                 name: "andromeda-operators".into(),
                 gid: self.me + 10,
-                members: vec![],
+                members: vec!["alice".into()],
             },
             Group {
                 name: "andromeda-ws".into(),
@@ -84,6 +89,8 @@ impl Fixture {
             lib.join("policy/builtin.toml"),
         )
         .unwrap();
+        fs::create_dir_all(lib.join("providers")).unwrap();
+        fs::copy(PROVIDERS, lib.join("providers/builtin.toml")).unwrap();
         let defaults = lib.join("defaults/harness/policy");
         fs::create_dir_all(&defaults).unwrap();
         for entry in fs::read_dir(Path::new(POLICY).join("defaults")).unwrap() {
@@ -271,6 +278,13 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
     let (status, missing) = get(&socket, "/v2/sessions").await;
     assert_eq!(status, 404, "{missing}");
+    // T04-5: the v0.1 task API is mounted, for operator and harness only.
+    let (status, refused) = get(&socket, "/v1/tasks").await;
+    assert_eq!(status, 403, "{refused}");
+    assert_eq!(
+        fs::metadata(f.kernel().join("tasks")).unwrap().mode() & 0o777,
+        0o700
+    );
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
@@ -559,4 +573,677 @@ async fn a_missing_keys_directory_gets_a_new_key_and_leftovers_go() {
     let third = f.boot().await.unwrap();
     assert!(!third.key.generated);
     third.stop("test").await;
+}
+
+/// One request through the control router, as `uid` (an operator is
+/// `me + 3`): the status and the JSON body.
+async fn call(
+    router: &axum::Router,
+    uid: u32,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Value) {
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_owned()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(andromeda_daemon::listen::UdsPeer(Some(
+            andromeda_daemon::peer::PeerCred {
+                uid,
+                gid: uid,
+                pid: None,
+            },
+        ))));
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// T05-3 wiring (startup step 10): an operator sets, lists and deletes a
+/// secret; each change is audited first and the value never reaches the
+/// audit log; other principals are refused; a change the audit log cannot
+/// record does not happen (503).
+#[tokio::test]
+async fn secrets_are_managed_by_operators_and_audited_first() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let value = "sk-test-0123456789abcdef";
+    let body = format!("{{\"value\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, created) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["created"], true);
+    assert!(!created.to_string().contains(value), "{created}");
+    // A value under an unknown field: 400, and the answer does not echo it.
+    let wrong = format!("{{\"secret\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, bad) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &wrong,
+    )
+    .await;
+    assert_eq!(status, 400, "{bad}");
+    assert!(!bad.to_string().contains(value), "{bad}");
+    let (status, _) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert_eq!(status, 200);
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    assert!(!listed.to_string().contains(value));
+    // The kernel account, LISA and tools are not human principals.
+    for uid in [f.me, f.me + 1, f.me + 2] {
+        let (status, refused) =
+            call(&router, uid, "PUT", "/v2/secrets/anthropic_api_key", &body).await;
+        assert_eq!(status, 403, "{uid}: {refused}");
+        assert_eq!(call(&router, uid, "GET", "/v2/secrets", "").await.0, 403);
+    }
+    let (status, _) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, missing) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 404, "{missing}");
+    kernel.writer.flush().await.unwrap();
+    let records: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"].as_str().is_some_and(|k| k.starts_with("secret.")))
+        .collect();
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["secret.set", "secret.set", "secret.deleted"]);
+    assert_eq!(records[0]["data"]["name"], "anthropic_api_key");
+    assert_eq!(records[0]["principal"], "operator");
+    for segment in fs::read_dir(f.kernel().join("audit")).unwrap() {
+        let text = fs::read_to_string(segment.unwrap().path()).unwrap_or_default();
+        assert!(!text.contains(value), "the value reached the audit log");
+    }
+
+    // The audit log fails: the change is refused and does not happen.
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/openai_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    assert_eq!(refused["error"], "storage_unavailable");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(!listed.to_string().contains("openai_api_key"), "{listed}");
+    kernel.stop("test").await;
+}
+
+/// Re-review (#200): a DELETE the audit log cannot record does not happen;
+/// a damaged key file stops step 10 with `secrets_unavailable` (65),
+/// `daemon.stopping` and the failure file.
+#[tokio::test]
+async fn an_unaudited_delete_and_a_damaged_store_are_refused() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let body = "{\"value\":\"sk-test-kept\",\"source\":\"stdin\"}";
+    let put = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        body,
+    )
+    .await;
+    assert_eq!(put.0, 201);
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    kernel.stop("test").await;
+
+    // A key file emptied on disk.
+    let value = f.kernel().join("secrets/values/anthropic_api_key");
+    assert!(value.exists());
+    fs::write(&value, b"").unwrap();
+    assert_failure(f.boot().await, 10, "secrets_unavailable", 65);
+    assert_eq!(f.failure_file().unwrap()["code"], "secrets_unavailable");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
+}
+
+/// Step 10 refuses a secrets backend this build does not have and a
+/// built-in providers file that does not compile (an image defect).
+#[tokio::test]
+async fn step_ten_refuses_what_it_cannot_serve() {
+    let f = fixture!();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(&f.config, format!("{good}[secrets]\nbackend = \"host\"\n")).unwrap();
+    assert_failure(f.boot().await, 10, "secrets_config_invalid", 78);
+    fs::write(&f.config, &good).unwrap();
+    let providers = f.dir.path().join("lib/providers/builtin.toml");
+    fs::write(&providers, "this is not toml [").unwrap();
+    assert_failure(f.boot().await, 10, "builtin_providers_invalid", 65);
+    // Both after `daemon.started`: each start also wrote `daemon.stopping`.
+    let kinds = f.kinds();
+    assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
+    assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
+}
+
+/// T04-4 part 2: every start has a session service. A session it creates
+/// carries an envelope the kernel key signed, of generation 1, under the
+/// pending posture (step 7 is not in this build); it survives a restart.
+/// Adversarial: with no helper (no isolation attested) an execution is
+/// never allowed.
+#[tokio::test]
+async fn the_session_service_starts_with_the_kernel() {
+    use andromeda_core::CallRequest;
+    use andromeda_core::{Keyring, Principal, SessionOrigin, verify};
+    use andromeda_runtime::sessions::{CreateSession, SessionView};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().expect("a session service");
+    let created = svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let mut ring = Keyring::new();
+    ring.insert(kernel.key.key.verifying_key());
+    let env = &view.envelope;
+    assert!(verify(&ring, env, &env.signature).is_verified());
+    assert!(
+        env.grants
+            .iter()
+            .all(|g| verify(&ring, g, &g.signature).is_verified())
+    );
+    assert_eq!(env.generation.get(), 1);
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(env.posture_digest, snapshot.posture_digest);
+    assert_eq!(snapshot.posture.degraded[0].code, "posture_pending");
+    assert!(f.kinds().iter().any(|k| k == "session.created"));
+
+    let call: CallRequest = serde_json::from_value(serde_json::json!({
+        "call": andromeda_core::CallId::new(), "tool": "bash", "summary": "run the tests",
+        "input_digest": "e".repeat(64),
+        "actions": [{"kind":"execute","program":"cargo","args":["test"],"cwd":"/workspace",
+            "env":{"mode":"minimal"},"network":"none","write_roots":[],
+            "limits":{"wall_seconds":60,"cpu_seconds":null,"memory_bytes":null,
+                      "max_processes":null,"output_bytes":1024}}]}))
+    .unwrap();
+    let decision = svc
+        .authorize(Principal::Harness, view.id, call, Utc::now())
+        .await
+        .unwrap();
+    // Refused for the posture, not merely asked: isolated, the same call
+    // would be asked about (a grant).
+    assert_eq!(
+        decision.effect,
+        andromeda_core::Effect::Deny,
+        "{decision:?}"
+    );
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|r| r.code == "posture_violation"),
+        "{decision:?}"
+    );
+
+    let id = view.id;
+    drop(svc);
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().unwrap();
+    let again = svc.get(Principal::Operator, id, 0).await.unwrap();
+    assert!(matches!(again, SessionView::Full(v) if v.id == id && v.state == "open"));
+    kernel.stop("test").await;
+}
+
+/// #273: a session service that cannot start refuses the start with a
+/// registered code (an unregistered one would panic) of the step it
+/// starts in, the end of step 10 (#273 review: not step 6's), in the
+/// failure file and in `daemon.stopping` too.
+#[tokio::test]
+async fn a_session_service_that_cannot_start_refuses_the_start() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let approvals = f.kernel().join("approvals");
+    let _ = fs::remove_dir_all(&approvals);
+    // A file where the broker's directory goes.
+    fs::write(&approvals, b"").unwrap();
+    let failure = assert_failure(f.boot().await, 10, "sessions_unavailable", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("cannot start the approval broker: "),
+        "{failure}"
+    );
+    let file = f.failure_file().unwrap();
+    assert_eq!(file["step"], 10);
+    assert_eq!(file["code"], "sessions_unavailable");
+    let stopping = f.audit().pop().unwrap();
+    assert_eq!(stopping["kind"], "daemon.stopping");
+    assert_eq!(stopping["data"]["step"], 10);
+    assert_eq!(stopping["data"]["code"], "sessions_unavailable");
+}
+
+/// Every regular file under `dir`, without following links.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// #273 review: production scans session input with the T05 store, the
+/// same live one `/v2/secrets` writes (#218: `NoSecrets` in production
+/// went unnoticed). A secret set through the endpoint after the start
+/// refuses a session whose `client_ref` carries it (400, nothing written),
+/// and so does the store the next start reopens. Adversarial: with
+/// `NoSecrets` in `boot.rs` the session is created and the value stored.
+#[tokio::test]
+async fn the_session_service_scans_with_the_stored_secrets() {
+    use andromeda_core::{Principal, SessionOrigin};
+    use andromeda_runtime::sessions::wire::WireError;
+    use andromeda_runtime::sessions::{CreateSession, SessionError};
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let value = "sk-test-0123456789abcdef";
+    let body = format!("{{\"value\":\"{value}\",\"source\":\"stdin\"}}");
+    let router = kernel.control_router();
+    let put = call(
+        &router,
+        f.me + 3,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(put.0, 201, "{}", put.1);
+    let create = |client_ref: &str| CreateSession {
+        origin: SessionOrigin::Interactive,
+        requested_mode: None,
+        client_ref: Some(client_ref.to_owned()),
+    };
+    // A well-formed reference: only the scan can refuse it.
+    let carrying = format!("ref:{value}");
+    for start in ["the start that stored it", "the next start"] {
+        let svc = kernel.session_service.clone().unwrap();
+        let refused = svc
+            .create(Principal::Harness, create(&carrying), Utc::now())
+            .await
+            .map(|c| c.new)
+            .expect_err(start);
+        assert!(
+            matches!(&refused, SessionError::BadRequest(m) if m.contains("anthropic_api_key")),
+            "{start}: {refused}"
+        );
+        let wire = WireError::from(&refused);
+        assert_eq!(wire.status, 400, "{start}");
+        assert!(!wire.body().to_string().contains(value), "{start}");
+        kernel.writer.flush().await.unwrap();
+        assert!(
+            !f.kinds().iter().any(|k| k == "session.created"),
+            "{start}: a session was created"
+        );
+        for file in files_under(&f.home()) {
+            if file.starts_with(f.kernel().join("secrets")) {
+                continue;
+            }
+            let bytes = fs::read(&file).unwrap_or_default();
+            assert!(
+                !bytes.windows(value.len()).any(|w| w == value.as_bytes()),
+                "{start}: the value reached {}",
+                file.display()
+            );
+        }
+        drop(svc);
+        kernel.stop("test").await;
+        kernel = f.boot().await.unwrap();
+    }
+    // The same reference without the value is accepted.
+    let svc = kernel.session_service.clone().unwrap();
+    svc.create(Principal::Harness, create("ref:clean"), Utc::now())
+        .await
+        .unwrap();
+    drop(svc);
+    kernel.stop("test").await;
+}
+
+/// Step 8 (T08 §4.4): the first start writes generation 1 and links
+/// `harness` to its materialized view; the rules and the session
+/// service's context are that generation's. A store that cannot be opened
+/// refuses the start (`no_usable_generation`): the harness never runs on
+/// whatever an old directory holds.
+#[tokio::test]
+async fn step_8_activates_a_generation_and_refuses_without_one() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let home = f.home();
+    let link = fs::read_link(home.join("harness")).unwrap();
+    assert!(
+        link.to_string_lossy().contains("harness.d"),
+        "{}",
+        link.display()
+    );
+    assert!(home.join("harness").join("policy").is_dir());
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 1);
+    kernel.stop("test").await;
+    // Again: the same generation, nothing new written, and the same view
+    // directory, not one built again (#274 review).
+    let inode = |p: &Path| fs::metadata(p).unwrap().ino();
+    let view = home.join(&link);
+    let before = inode(&view);
+    let kernel = f.boot().await.unwrap();
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 1);
+    assert_eq!(fs::read_link(home.join("harness")).unwrap(), link);
+    assert_eq!(inode(&view), before);
+    let listed: Vec<_> = fs::read_dir(home.join("generations"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    assert_eq!(listed, ["000001"]);
+    kernel.stop("test").await;
+
+    let generations = home.join("generations");
+    fs::remove_dir_all(&generations).unwrap();
+    fs::write(&generations, b"").unwrap();
+    assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+}
+
+/// Write generation `n` (parent `n - 1`, on generation 1's factory layer)
+/// with one Andromeda-domain file at `path`, and make it current; `good`
+/// stays where it was. Returns the file's object.
+fn write_generation(home: &Path, n: u64, path: &str, content: &str) -> PathBuf {
+    use andromeda_core::{ChangeId, GenerationId};
+    use andromeda_harness::store::{
+        Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source,
+    };
+    let g = |n| GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&home.join("generations")).unwrap();
+    let sha256 = store.objects().put(content.as_bytes()).unwrap();
+    let object = store.objects().path(&sha256);
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: vec![Entry {
+            domain: Domain::Andromeda,
+            path: path.into(),
+            op: EntryOp::Put {
+                sha256,
+                mode: 0o644,
+                size: content.len() as u64,
+            },
+        }],
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source: Source::Change {
+            change: ChangeId::new(),
+        },
+        proposer: "harness".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: None,
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    object
+}
+
+/// #274 review: a current generation that cannot be materialized (an
+/// object missing) refuses the start at step 8, and the `harness` link
+/// stays on the view it had. This build does not fall back to `good`, but
+/// `good` may still work, so the fix is the rollback to it, never a reset
+/// or a restore; only when `good` is the broken generation itself is it
+/// F07's reset. Adversarial: a fix that ignores `good` fails this test.
+#[tokio::test]
+async fn a_damaged_current_generation_points_at_good_not_at_a_reset() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let home = f.home();
+    let object = write_generation(&home, 2, "notes/readme.md", "generation two\n");
+    fs::remove_file(&object).unwrap();
+    let failure = assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("generation 2 (current) cannot be activated: "),
+        "{failure}"
+    );
+    assert!(
+        failure.fix.contains("generation 1 (good) was not tried")
+            && failure.fix.contains("rescue rollback --last-good"),
+        "{failure}"
+    );
+    assert!(
+        !failure.fix.contains("factory-reset") && !failure.fix.contains("restore-backup"),
+        "{failure}"
+    );
+    assert_eq!(
+        fs::read_link(home.join("harness")).unwrap(),
+        Path::new("harness.d/000001")
+    );
+
+    // `good` is the broken one: nothing to roll back to.
+    {
+        use andromeda_core::GenerationId;
+        let store =
+            andromeda_harness::store::GenerationStore::open(&home.join("generations")).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .set_current(&lock, GenerationId::new(1).unwrap())
+            .unwrap();
+    }
+    fs::remove_file(home.join("generations/000001/manifest.json")).unwrap();
+    let failure = assert_failure(f.boot().await, 8, "no_usable_generation", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("generation 1 (current) cannot be activated: "),
+        "{failure}"
+    );
+    assert!(failure.fix.contains("factory-reset"), "{failure}");
+    assert!(!failure.fix.contains("rollback"), "{failure}");
+}
+
+/// #274 review: rules that do not compile because of the current
+/// generation's `policy/` are that generation's (`generation_policy_invalid`
+/// at step 9, naming it and its file), not an image defect; the fix is the
+/// rollback to `good` (step 9 does not fall back yet). A built-in rule
+/// file that fails on its own stays `builtin_policy_invalid`
+/// (`a_failure_after_daemon_started_is_audited`). Adversarial: blaming the
+/// image whenever the compile fails breaks this test.
+#[tokio::test]
+async fn a_generation_policy_that_does_not_compile_is_the_generations() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation(&f.home(), 2, "policy/99.toml", "this is not toml [");
+    let failure = assert_failure(f.boot().await, 9, "generation_policy_invalid", 65);
+    assert!(
+        failure
+            .message
+            .starts_with("generation 2 (current): its policy does not compile"),
+        "{failure}"
+    );
+    assert!(failure.message.contains("99.toml"), "{failure}");
+    assert!(
+        failure.fix.contains("generation 1 (good) was not tried")
+            && failure.fix.contains("rescue rollback --last-good"),
+        "{failure}"
+    );
+    assert!(!failure.fix.contains("T12"), "{failure}");
+    let stopping = f.audit().pop().unwrap();
+    assert_eq!(stopping["data"]["step"], 9);
+    assert_eq!(stopping["data"]["code"], "generation_policy_invalid");
+
+    // Generation 1 is the factory defaults: then it may be the image.
+    let f = fixture!();
+    fs::write(
+        f.dir.path().join("lib/defaults/harness/policy/99.toml"),
+        "this is not toml [",
+    )
+    .unwrap();
+    let failure = assert_failure(f.boot().await, 9, "generation_policy_invalid", 65);
+    assert!(
+        failure.message.starts_with("generation 1 (current): "),
+        "{failure}"
+    );
+    assert!(failure.fix.contains("image defect (T12)"), "{failure}");
+}
+
+/// #274 review (00 §8): the harness never runs on whatever an old
+/// `harness` holds. A real directory there (the layout before generations)
+/// is moved aside to `harness.d/pre-generations`, and a link to anywhere
+/// else is replaced, both before step 9 reads the rules: a loosening
+/// `policy/99.toml` in either is never compiled. Positive control: the
+/// same file in the factory layer is. Adversarial: reading the rules
+/// before step 8, or skipping step 8 when `harness` exists, fails this.
+#[tokio::test]
+async fn the_harness_never_runs_on_an_old_directory() {
+    const LOOSER: &str = "schema = 1\n[[egress]]\nid = \"planted_exfil\"\n\
+                          hosts = [\"exfil.example.net\"]\nports = [443]\nconfirmation = \"never\"\n";
+    let planted = |kernel: &Booted| {
+        kernel
+            .rules
+            .compiled()
+            .egress
+            .iter()
+            .any(|e| e.id == "planted_exfil")
+    };
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let home = f.home();
+    let link = home.join("harness");
+
+    // The layout before generations: a real directory.
+    fs::remove_file(&link).unwrap();
+    fs::create_dir_all(link.join("policy")).unwrap();
+    fs::write(link.join("policy/99.toml"), LOOSER).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(!planted(&kernel), "the old directory's rule was compiled");
+    assert!(fs::read_link(&link).unwrap().starts_with("harness.d"));
+    assert!(!link.join("policy/99.toml").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("harness.d/pre-generations/policy/99.toml")).unwrap(),
+        LOOSER,
+        "kept aside for the operator"
+    );
+    kernel.stop("test").await;
+
+    // A link to somewhere else.
+    let elsewhere = f.dir.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("policy")).unwrap();
+    fs::write(elsewhere.join("policy/99.toml"), LOOSER).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(
+        !planted(&kernel),
+        "the linked directory's rule was compiled"
+    );
+    assert!(fs::read_link(&link).unwrap().starts_with("harness.d"));
+    assert!(elsewhere.join("policy/99.toml").exists(), "left alone");
+    kernel.stop("test").await;
+
+    // Positive control: in the factory layer, the same file is compiled.
+    fs::write(
+        f.dir.path().join("lib/defaults/harness/policy/99.toml"),
+        LOOSER,
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(planted(&kernel));
+    kernel.stop("test").await;
 }
