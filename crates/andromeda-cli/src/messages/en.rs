@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, Membership, Msg, Step, Who};
+use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -268,8 +268,44 @@ pub(super) fn render(message: &Msg) -> String {
             found.as_deref().unwrap_or("(none)")
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
+        Msg::Keys(message) => keys(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+    }
+}
+
+fn http(status: Option<u16>) -> String {
+    status
+        .map(|status| format!(" (HTTP {status})"))
+        .unwrap_or_default()
+}
+
+fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) -> String {
+    let http = http(status);
+    match kind {
+        "auth_failed" => format!(
+            "{provider} ✘ authentication failed{http}: the key is invalid or revoked. Enter it \
+             again with `andromeda keys add {provider}`."
+        ),
+        "network" => format!(
+            "{provider} ✘ network error: {message}. Check this machine's DNS and outbound \
+             network; the key itself was not checked."
+        ),
+        "timeout" => {
+            format!("{provider} ✘ no answer in time: {message}. The key itself was not checked.")
+        }
+        "rate_limited" => format!(
+            "{provider} ✘ rate limited{http}: the provider accepted the key but is throttling \
+             it now."
+        ),
+        "not_found" => format!(
+            "{provider} ✘ the provider did not find what the probe asked for{http}: {message}"
+        ),
+        "secret_missing" => format!("{provider} ✘ no key is stored for it."),
+        "disabled" => {
+            format!("{provider} ✘ the provider is not enabled; run `andromeda setup` to choose it.")
+        }
+        _ => format!("{provider} ✘ the provider answered with an error{http}: {message}"),
     }
 }
 
@@ -363,6 +399,187 @@ fn exec(message: &ExecMsg) -> String {
 
 fn list(items: &[String]) -> String {
     items.join(", ")
+}
+
+// One arm per message.
+#[allow(clippy::too_many_lines)]
+fn keys(message: &KeysMsg) -> String {
+    match message {
+        KeysMsg::OnCommandLine => "A key is not accepted on the command line: it would stay in \
+                                   the shell history and the process list. Drop that argument \
+                                   and type the key when asked, or use --stdin or --from-file. \
+                                   Consider removing that line from your shell history."
+            .to_owned(),
+        KeysMsg::NeedsInput => "No terminal to type the key on: pass it with --stdin or \
+                                --from-file <PATH>."
+            .to_owned(),
+        KeysMsg::Prompt {
+            provider: Some(provider),
+        } => format!("{provider} API key (input is not echoed): "),
+        KeysMsg::Prompt { provider: None } => "API key (input is not echoed): ".to_owned(),
+        KeysMsg::Empty => "The key is empty.".to_owned(),
+        KeysMsg::TooLong => "The key is longer than 8192 bytes.".to_owned(),
+        KeysMsg::BadByte { position } => format!(
+            "The key contains a space or an invisible character (byte {position}). Copy it \
+             again and retry."
+        ),
+        KeysMsg::FileExposed => "The key file can be read by its group or by others: make it \
+                                 readable by its owner only (chmod 600) and retry."
+            .to_owned(),
+        KeysMsg::FileUnreadable { error } => format!("cannot read the key file: {error}"),
+        KeysMsg::DeleteFile => {
+            "The key is stored; delete the key file now, it is no longer needed.".to_owned()
+        }
+        KeysMsg::BadProvider => "The provider argument is not a provider id (lowercase letters, \
+                                 digits and -, starting with a letter, at most 32). If you typed \
+                                 the key there, it was not sent or shown: remove it from your \
+                                 shell history."
+            .to_owned(),
+        KeysMsg::BadName => "The name is not a key name (lowercase letters, digits and _, \
+                             starting with a letter, at most 64). If you typed the key there, it \
+                             was not sent or shown: remove it from your shell history."
+            .to_owned(),
+        KeysMsg::ProviderUnverified => "andromedad does not list its providers yet, and this is \
+                                        not a provider Andromeda ships: give the key's name \
+                                        with --name to store it anyway."
+            .to_owned(),
+        KeysMsg::StdinIsTerminal => "--stdin reads a key that is piped or redirected; on a \
+                                     terminal it would show what you type. Leave --stdin out to \
+                                     be asked without echo."
+            .to_owned(),
+        KeysMsg::ProviderNotRegistered { registered } => {
+            if registered.is_empty() {
+                "This provider is not registered. No provider is registered.".to_owned()
+            } else {
+                format!(
+                    "This provider is not registered. Registered: {}.",
+                    registered.join(", ")
+                )
+            }
+        }
+        KeysMsg::ProvidersUnchecked {
+            provider: Some(provider),
+        } => format!(
+            "andromedad does not list its providers yet, so whether {provider} is registered \
+             was not checked."
+        ),
+        KeysMsg::ProvidersUnchecked { provider: None } => "andromedad does not list its \
+                                                           providers yet, so whether this \
+                                                           provider is registered was not \
+                                                           checked."
+            .to_owned(),
+        KeysMsg::ProviderDisabled { provider } => format!(
+            "Provider {provider} is not enabled. Run `andromeda setup` and choose it to enable \
+             it."
+        ),
+        KeysMsg::NameNotReferenced {
+            provider,
+            referenced,
+        } => format!(
+            "{provider} references {referenced}; --name only stores the key under the name given \
+             and does not change the reference (that takes a change to providers.toml)."
+        ),
+        KeysMsg::ProbeSkipped {
+            provider: Some(provider),
+        } => format!(
+            "Not probed: a probe of {provider} tests the key it references, not the one just \
+             stored."
+        ),
+        KeysMsg::ProbeSkipped { provider: None } => "Not probed: a probe of the provider tests \
+                                                     the key it references, not the one just \
+                                                     stored."
+            .to_owned(),
+        KeysMsg::ReplacePrompt { name, set_at } => match set_at {
+            Some(at) => format!("{name} already exists (set {at}). Replace it? [y/N] "),
+            None => format!("{name} already exists. Replace it? [y/N] "),
+        },
+        KeysMsg::ExistsNeedsYes { name } => format!(
+            "{name} already exists. To replace it without a terminal to confirm on, pass --yes."
+        ),
+        KeysMsg::Cancelled => "Cancelled; nothing was changed.".to_owned(),
+        KeysMsg::Stored {
+            name: Some(name),
+            created: true,
+        } => format!("Stored as {name}."),
+        KeysMsg::Stored {
+            name: Some(name),
+            created: false,
+        } => format!("Replaced {name}."),
+        KeysMsg::Stored {
+            name: None,
+            created: true,
+        } => "Stored under the name given with --name.".to_owned(),
+        KeysMsg::Stored {
+            name: None,
+            created: false,
+        } => "Replaced the key under the name given with --name.".to_owned(),
+        KeysMsg::ProbePassed {
+            provider,
+            status,
+            latency_ms,
+        } => {
+            let mut details = Vec::new();
+            if let Some(status) = status {
+                details.push(format!("HTTP {status}"));
+            }
+            if let Some(latency) = latency_ms {
+                details.push(format!("{latency} ms"));
+            }
+            if details.is_empty() {
+                format!("Probing {provider} … passed")
+            } else {
+                format!("Probing {provider} … passed ({})", details.join(", "))
+            }
+        }
+        KeysMsg::ProbeFailed {
+            provider,
+            kind,
+            status,
+            message,
+        } => probe_failed(provider, kind, *status, message),
+        KeysMsg::ProbeUnavailable { provider } => format!(
+            "andromedad cannot probe providers yet, so the key for {provider} was stored but \
+             not checked."
+        ),
+        KeysMsg::Header => "NAME\tPROVIDERS\tUPDATED\tLAST PROBE".to_owned(),
+        KeysMsg::CellPassed => "passed".to_owned(),
+        KeysMsg::CellFailed { status, kind } => match status {
+            Some(status) => format!("failed: HTTP {status}"),
+            None => format!("failed: {kind}"),
+        },
+        KeysMsg::CellNotProbed => "not probed".to_owned(),
+        KeysMsg::CellUnreferenced => "— (unreferenced)".to_owned(),
+        KeysMsg::Footer { count } => format!(
+            "{count} {}. Key values are never shown anywhere.",
+            if *count == 1 { "key" } else { "keys" }
+        ),
+        KeysMsg::NotFound { stored } => {
+            if stored.is_empty() {
+                "No key has that name; no key is stored.".to_owned()
+            } else {
+                format!("No key has that name. Stored: {}.", stored.join(", "))
+            }
+        }
+        KeysMsg::RemoveImpact { name, providers } => {
+            if providers.is_empty() {
+                format!("Will delete {name}. No provider uses it.")
+            } else {
+                format!(
+                    "Will delete {name}. Providers left without a key: {}; requests to them \
+                     will fail with secret_missing.",
+                    providers.join(", ")
+                )
+            }
+        }
+        KeysMsg::RemovePrompt => "Deleting cannot be undone (rolling back a generation does not \
+                                  restore keys). Continue? [y/N] "
+            .to_owned(),
+        KeysMsg::RemoveNeedsYes { name } => format!(
+            "Deleting {name} needs a confirmation: pass --yes when there is no terminal to \
+             confirm on."
+        ),
+        KeysMsg::Removed { name } => format!("Deleted {name}."),
+    }
 }
 
 // One arm per message.

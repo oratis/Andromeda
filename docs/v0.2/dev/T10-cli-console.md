@@ -256,9 +256,9 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 
 ```text
 andromeda setup [--non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]]
-andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe]
+andromeda keys add <PROVIDER> [--name <SECRET_NAME>] [--stdin | --from-file <PATH>] [--no-probe] [--yes]
 andromeda keys list
-andromeda keys rm <SECRET_NAME>
+andromeda keys rm <SECRET_NAME> [--yes]
 andromeda keys test [<PROVIDER>]
 ```
 
@@ -266,6 +266,26 @@ andromeda keys test [<PROVIDER>]
 - 交互式读入时关闭终端回显。实现用 `rustix::termios`（安全接口；`rustix` 已在锁文件里，是现有依赖的传递依赖）。
 - `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
+
+现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm` 已实现；`keys test` 与 `setup` 仍待做（`keys test` 等 `POST /v2/models/probe` 接入 `andromedad`）。与上文不同或补充之处：
+- **`--yes`**：按 T10 §4.4 是全局参数（`andromeda --yes keys rm x` 与 `keys rm x --yes` 等价，#235 评审后改）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
+- **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
+- **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
+  服务商列表不可用时，参数必须是出厂注册表（编译进二进制的 `builtin/providers.toml`）里的 ID，否则要用 `--name` 给出名称，退出码 2：未经核实的参数不会成为 secret 名称。
+  #235 复审后：短的小写 key 也能通过服务商 ID 与密钥名的格式校验，所以照常使用但不显示。服务商只在 `andromedad` 列出它或它是出厂 ID 时才显示（否则说明与终端提示里写“这个服务商”）；
+  密钥名只在 `andromedad` 已知道时显示（已存储，或是服务商引用的那个），否则写“--name 给出的名称”；`keys rm` 找不到时不引用参数，改为列出已存储的名称。
+  `--json` 仍原样输出 `andromedad` 的应答体，其中有存入的名称。
+- **内存与转储**（#235 评审后）：`keys add` 一开始就把 core 大小上限设为 0，Linux 上再设为不可转储；key 直接从文件描述符 0（或打开的文件）读进用完即擦除的缓冲（`zeroize`），
+  不经 std 的 stdin 缓冲；`PUT` 的请求体在同样的缓冲里拼成 JSON 字节，原样写进 socket（`Client::send_bytes`），不经 `serde_json::Value`。
+- **主机管理的平台**：`GET /v2/secrets` 的 `backend` 为 `host` 时，在读 key 之前就以 `host_managed` 拒绝（退出码 4）。`--stdin` 遇到终端时拒绝（退出码 2，否则输入会回显）；`--from-file` 以非阻塞方式打开，FIFO 立即拒绝。
+- **探测跳过**：key 存在服务商不引用的名称下（`--name` 与引用不同，或列表不可用而给了 `--name`）时不探测，并说明原因：探测检验的是服务商引用的那个 key。
+- **读 key**：交互时先关回显（保留 `ECHONL`）再显示提示，读完恢复；读的过程中收到 SIGINT、SIGTERM、SIGHUP 先恢复终端再以 128 + 信号编号退出。超过 8192 字节的一行整行丢弃后重新提示，余下部分不会被当成下一个 key。
+  `--stdin` 读到结束，去掉末尾一个换行（`\n` 或 `\r\n`）。`--from-file` 在打开的文件上检查：不是普通文件 → 退出码 1；属组或其他用户可读（`mode & 077`）→ 退出码 2；存好后提示删除该文件。
+  本地预检不合格只报字节位置；`--stdin`、`--from-file` 时退出码 2，交互时重新提示。参数里多出的值（疑似 key）一律拒绝、不回显，退出码 2，什么都不发送。`source` 依次为 `tty`、`stdin`、`file`。
+- **服务商列表与探测尚未接入时**（`andromedad` 对 `GET /v2/models/providers`、`POST /v2/models/probe` 回 404）：在 stderr 说明“未核对是否注册”“已保存但未验证”，不算失败。
+  列表可用时，未注册的服务商退出码 7 并列出已注册的；服务商未启用、`--name` 与服务商引用的名称不同时给出提示。探测失败 key 保留，按 T05 §4.11.3 的失败类别给出说明，退出码 8。
+- **`--json`**：`keys list` 原样输出 `GET /v2/secrets` 的应答体；`keys rm` 原样输出 `DELETE` 的应答体；`keys add` 输出 `{"stored": <PUT 应答体>, "probe": <探测应答体或 null>}`，探测失败时照样输出，再以退出码 8 结束。
+- 测试（`tests/keys.rs`，真实二进制 + UNIX socket 上的模拟 `andromedad`）：参数里的 key 拒绝且不出现在任何输出（F01-A4）；在伪终端里输入的 key 不回显、之后回显恢复；名称先校验再进路径；替换与删除的确认；`--from-file` 的权限；探测失败退出码 8。
 
 ```console
 $ andromeda keys add anthropic
@@ -864,7 +884,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`keys` T10-5、`rescue` T10-17、`resume` 与 `usage` T10-11），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`resume` 与 `usage` T10-11、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。
