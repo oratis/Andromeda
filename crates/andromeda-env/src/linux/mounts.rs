@@ -31,7 +31,8 @@ pub const SYSTEM_RULE: &str = "M4 system mount";
 pub const OURS_RULE: &str = "M5 Andromeda volume";
 /// A workspace mount that holds a home directory, a tree of homes or a
 /// host root (M5h): our path, someone's personal data. Applied by
-/// [`mounts`], which can look inside, to the workspace's M5 and M7 mounts.
+/// [`mounts`], which can look inside, to the workspace's M3, M5, M6 and M7
+/// mounts (an M3 or M6 one keeps its reliability).
 pub const WORKSPACE_HOME_RULE: &str = "M5h workspace holds a home or a host root";
 /// A bind whose source is neither a whole filesystem nor a container
 /// volume (M6).
@@ -520,7 +521,11 @@ pub fn mounts(
             .workspace
             .iter()
             .any(|w| finding.mount_point.starts_with(w));
-        if !at_workspace || ![OURS_RULE, OTHER_RULE].contains(&finding.rule.as_str()) {
+        // M3 and M6 are personal already, but a home or a host root there
+        // gets M5h's reason and advice too (#174 review): `-v ~:/workspace`
+        // with `/home` on its own partition is an M6 bind (root `/alice`).
+        let looked_into = [OURS_RULE, OTHER_RULE, UNKNOWN_BIND_RULE, HOME_BIND_RULE];
+        if !at_workspace || !looked_into.contains(&finding.rule.as_str()) {
             continue;
         }
         let markers = home_markers(fs, &finding.mount_point, &ctx.tool_home);
@@ -532,9 +537,11 @@ pub fn mounts(
             finding.mount_point.display(),
             markers.join(", ")
         ));
+        if finding.class != MountClass::Personal {
+            finding.reliability = Some(Reliability::Medium);
+        }
         finding.class = MountClass::Personal;
         WORKSPACE_HOME_RULE.clone_into(&mut finding.rule);
-        finding.reliability = Some(Reliability::Medium);
     }
     Some(findings)
 }

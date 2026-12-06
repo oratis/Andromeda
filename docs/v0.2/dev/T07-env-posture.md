@@ -237,13 +237,13 @@ cpu_limit_millis   = min(cpu 链, cpuset 个数 × 1000, 在线 CPU × 1000)
 | M3b | 整盘，且挂载点等于或位于 `/home`、`/Users`、`/root`、`/host`、`/hostfs`、`/rootfs`、`/run/host`、`/media`、`/run/media`、`/mnt` 之下 | `Personal`（宿主数据目录） | 中 |
 | M4 | 以下任一：挂载点为 `/`（root 不限：btrfs 子卷、ostree 部署）；挂载点等于或位于 `/proc`、`/sys` 之下；伪文件系统 `proc sysfs devtmpfs devpts mqueue cgroup cgroup2 securityfs debugfs tracefs bpf hugetlbfs nsfs fusectl fuse.lxcfs`（root 不限）；整盘且挂载点为 `/dev`、`/run`、`/tmp`；整盘且类型为能装数据的 `tmpfs overlay fuse.fuse-overlayfs autofs`；挂载点等于或位于运行时绑定 `/etc/hosts`、`/etc/hostname`、`/etc/resolv.conf`、`/run/.containerenv`、`/run/secrets`、`/var/run/secrets/kubernetes.io/serviceaccount` 之下 | `System` | 高 |
 | M5 | 挂载点是 `ANDROMEDA_HOME` 或工作区，且不满足 M6（整盘或容器卷） | `Ours` | 高 |
-| M5h | 挂载点等于或位于工作区之下、按 M5 或 M7 归类（整盘或容器卷），且里面看起来是家目录、一组家目录或宿主根目录（见下） | `Personal`（工作区里是家目录或宿主根） | 中 |
+| M5h | 挂载点等于或位于工作区之下、按 M3、M5、M6 或 M7 归类，且里面看起来是家目录、一组家目录或宿主根目录（见下） | `Personal`（工作区里是家目录或宿主根） | 中（由 M3、M6 改判时保留原来的高或中） |
 | M6 | 绑定挂载（root ≠ `/`），且 root 不是容器卷：不以 `/var/lib/docker/volumes/`、`/var/lib/containers/storage/volumes/`、`/var/lib/kubelet/` 开头，也不是 rootless 命名卷；root 含 `..` 时不算容器卷 | `Personal`（未知来源的绑定） | 中 |
 | M7 | 其他（如挂在别处的整盘、PVC、容器卷） | `Other`，只报告 | — |
 
 - M3 排在 M5 之前：`-v ~/code:/workspace` 这样把宿主家目录绑成工作区，结果是 `Personal`，这是有意的。
 - M5 不替来源担保：挂载点是我们的路径，说明不了挂进来的是什么。所以只有整盘（如 PVC）或容器卷才是 `Ours`，其他绑定先按 M6 判成个人数据。M3 认不出的家目录绑定因此仍是 `Personal`（M6，中）：宿主 `/home` 是独立分区（root 为 `/alice/code`）、Ubuntu btrfs 的 `@home` 子卷（`/@home/alice/code`）、root 用户的 `-v ~:/workspace`（root 为 `/root`）、`-v /home:/workspace`（root 为 `/home`）。同一个 `/workspace`，root 是命名卷时才是 `Ours`。
-- M5h 补上 mountinfo 分不出来的情况：整个文件系统挂在工作区上时 root 也是 `/`，专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主数据看起来一样。例如宿主 `/home` 是独立分区时的 `-v /home:/workspace`、home 自成文件系统时（systemd-homed、zsys 的每用户 ZFS dataset）的 `-v ~:/workspace`、`-v /:/workspace`。所以 M5 或 M7 归类之后，`mounts()` 经 `HostFs` 看一眼工作区里的每个这类挂载（工作区本身与其下的整盘，如 `/workspace/old-laptop`；`ANDROMEDA_HOME` 不看，LISA 的家目录在里面；agent 账户自己的家目录 `/workspace/.home`（00 §2）及其下的挂载也不看，工具跑过 `ssh`、`gpg` 之后那里就有 `.ssh/known_hosts`、`.gnupg`，按 `MountContext.tool_home` 的每种写法跳过）：
+- M5h 补上 mountinfo 分不出来的情况：整个文件系统挂在工作区上时 root 也是 `/`，专用卷（VM 的工作区盘、Kubernetes PVC）与整块绑进来的宿主数据看起来一样。例如宿主 `/home` 是独立分区时的 `-v /home:/workspace`、home 自成文件系统时（systemd-homed、zsys 的每用户 ZFS dataset）的 `-v ~:/workspace`、`-v /:/workspace`。所以 M5 或 M7 归类之后，`mounts()` 经 `HostFs` 看一眼工作区里的每个这类挂载（工作区本身与其下的整盘，如 `/workspace/old-laptop`；`ANDROMEDA_HOME` 不看，LISA 的家目录在里面；agent 账户自己的家目录 `/workspace/.home`（00 §2）及其下的挂载也不看，工具跑过 `ssh`、`gpg` 之后那里就有 `.ssh/known_hosts`、`.gnupg`，按 `MountContext.tool_home` 的每种写法跳过）。M3、M6 的工作区挂载本来就是个人数据，也看一眼，命中时改判为 M5h，好让原因与“改挂项目目录”的提示出现：`/home` 是独立分区时的 `-v ~:/workspace` 是 root 为 `/alice` 的 M6 绑定；`-v ~/code:/workspace` 里没有标志，仍是 M3。看的是：
   - 顶层有家目录才有的东西（`mounts::HOME_MARKERS`）：凭据 `.ssh`、`.gnupg`、`.password-store`、`.netrc`、`.git-credentials`、`.aws/credentials`、`.aws/config`、`.azure/azureProfile.json`、`.config/gcloud`、`.kube/config`、`.docker/config.json`，以及 shell 历史 `.bash_history`、`.zsh_history`、钥匙环 `.local/share/keyrings`、浏览器配置 `.mozilla`。名字本身说明问题的看目录，否则看文件本身：项目里放构建文件的 `.docker/`、`azd` 的 `.azure/` 不算。
   - 顶层有 `etc/passwd`（宿主根目录）。
   - 下一层的某个目录里有上面的凭据（一组家目录）。

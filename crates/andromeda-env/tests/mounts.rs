@@ -973,6 +973,42 @@ fn a_project_workspace_stays_ours() {
     assert_eq!((ws.rule.as_str(), notes.len()), (OURS_RULE, 0));
 }
 
+/// The #174 review: `-v ~:/workspace` with `/home` on its own partition is
+/// a bind (root `/alice`, M6) and `-v ~:/workspace` with the home on the
+/// root filesystem a host home bind (root `/home/alice`, M3). Personal
+/// either way, and now with M5h's reason and advice when the workspace
+/// holds a home; the reliability stays the bind rule's. A project bound
+/// from a home (`-v ~/code:/workspace`) stays M3.
+#[test]
+fn a_home_bound_at_the_workspace_says_so() {
+    let at = |root: &str| {
+        format!(
+            "36 35 0:30 / / rw - overlay overlay rw\n40 36 8:17 {root} /workspace rw - ext4 /dev/sdb1 rw\n"
+        )
+    };
+    for (root, reliability) in [
+        ("/alice", Reliability::Medium),
+        ("/home/alice", Reliability::High),
+    ] {
+        let tree = Tree::new()
+            .file("/proc/self/mountinfo", &at(root))
+            .file("/workspace/.ssh/id_ed25519", "k")
+            .file("/workspace/.home/.ssh/known_hosts", "x");
+        let (ws, notes) = workspace_finding(&tree.fs());
+        assert_eq!(
+            (ws.class, ws.rule.as_str(), ws.reliability),
+            (MountClass::Personal, WORKSPACE_HOME_RULE, Some(reliability)),
+            "{root}"
+        );
+        assert_eq!(notes.len(), 1, "{root}: {notes:?}");
+    }
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", &at("/home/alice/code"))
+        .file("/workspace/src/main.rs", "x");
+    let (ws, notes) = workspace_finding(&tree.fs());
+    assert_eq!((ws.rule.as_str(), notes.len()), (HOME_BIND_RULE, 0));
+}
+
 /// The operator can waive it (Ring 1 `not_personal`), as the other
 /// detected rules.
 #[test]
