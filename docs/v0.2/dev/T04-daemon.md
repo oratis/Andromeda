@@ -157,7 +157,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
   账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
 - **过渡期**：自 T04-4 起，`--config`（或 `ANDROMEDA_CONFIG`，00 §6）不带 `--check` 即执行 v2 启动序列（§4.3 现状）；两者都没有时仍按 v0.1 的命令行参数启动任务接口，
-  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。v0.1 参数随 T04-5 把任务接口挂到新端点表后删除。
+  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
+  v0.1 参数要等 VM 单元、`tests/footprint/measure-daemon.py` 与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
   开发主机（`install_layout()` 不认识的平台，如 macOS）按 Linux 布局解析，再由 `[paths]` 覆盖。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
@@ -324,6 +325,13 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 限速的令牌桶：默认每秒 200、突发 400；`tool` 每秒 20、突发 40（突发值为设计取值，§4.13 只给了速率）。同一主体的不同 UID 各自一桶。
 - 连接数上限与单连接读超时随启动序列（T04-4）的监听循环接入。
 
+**现状（T04-5）**：`/v1/tasks…` 的六条路径挂在端点表上（主体 operator、harness，紧急停止时只放行 GET），处理函数与 v0.1 监听口共用
+（`andromeda_daemon::task_routes`），wire 一字节不变；v0.1 监听口仍自带令牌与 Host 检查，控制 socket 上则由端点表先识别主体。
+`TaskService` 在启动第 6 步打开 `kernel/tasks/`（失败为 `storage_unreadable`），第 9 步按编译出的规则取 `to_v1_policy_set()`（T03 §4.6）；准入仍是 `unsigned_for_development`。
+经端点表的请求，`actor` 改写为 `"<主体>/<原值>"`（例如 `operator/runner`），存下的历史因此带真实主体；v0.1 监听口没有主体，`actor` 原样。
+测试：`the_v1_task_api_answers_on_the_endpoint_table`（operator 建、harness 读、`actor` 带主体；tool、kernel、陌生 UID 被拒；v1 没有的方法 404）与启动测试里 kernel 访问 `/v1/tasks` 的 403。
+会话服务里的密钥脱敏与拒绝见 T03 §4.13；`andromedad` 把 T05 的扫描器接给会话服务之前（T04-4 第二部分）生产中用的是 `NoSecrets`，所以 §7 里 T04-5 的“落盘前替换”一项要到那时才算完成。
+
 `GET /v2/whoami` 的响应：
 
 ```json
@@ -391,6 +399,42 @@ Stopped ──start──► Starting ──ready──► Ready
   仍失败则保持 `Failed`，守护进程继续运行，等待操作员用 console 或 rescue 处理。
 - 标准输出与标准错误经特权助手回传，写入 `logs/<服务名>.log`，按 10 MB × 5 轮转。
 - 每次状态变化写审计：`service.started`、`service.exited`（带退出码或信号）、`service.restarted`。
+
+**现状（T04-6 第一部分）**：清单类型在 [`andromeda-harness` 的 `manifest/service.rs`](../../../crates/andromeda-harness/src/manifest/service.rs)（T08 §4.2 的 `services/<name>.toml`），
+监督器在 [`supervisor.rs`](../../../crates/andromeda-daemon/src/supervisor.rs)，测试在 [`tests/supervisor.rs`](../../../crates/andromeda-daemon/tests/supervisor.rs) 与
+[`andromeda-harness/tests/service_manifest.rs`](../../../crates/andromeda-harness/tests/service_manifest.rs)。
+终端事件（`Pty`、`PtyWritten`，T06-18）在服务的连接上是协议错误：先经助手 KILL 该服务的进程组，再以 `Failed` 结束这次运行（按重启策略处理）；事件逐个命名，新增的变体不处理就编译不过。
+
+- **清单**：上面的示例按原样解析；未知键拒绝。代际里的清单名必须等于文件名（`reference_invalid`），不能用 `account = "harness"`；
+  `argv[0]` 与 `cwd` 必须是规范化的绝对路径；`account = "tool"` 必须写 `profile`（T06 档位名）；`env` 不能写 `andromedad` 自己设置的变量
+  （`ANDROMEDA_*`、`*_PROXY` 不分大小写，`LISA_*`、`LD_*`、`PATH`、`HOME`），也不能含 NUL；名字不能是 `lisa`、`andromedad`、`andromeda`、`rescue`、`init`、`startup`
+  （内置服务与守护进程自己的日志名）。`[ready]`：`none` 不带 `target`；`tcp` 为**回环 IP 字面量**加端口（`127.x.x.x:port`、`[::1]:port`）；`http` 为 `http://<回环 IP>:port/path`，
+  路径只能是可见 ASCII（2xx、3xx 算就绪）；`file` 为规范化绝对路径；`delay` 为秒数；超时与等待都在 1–600 秒内。探测以内核账户运行，包过滤不限制它，
+  所以不解析主机名（否则是一条 DNS 通道）、不连外部地址、路径里不能夹带第二个请求；`file` 探测（#197 复审）只认允许的根（`SupervisorConfig.probe_roots`，默认 `/run`、`/tmp`）之下、
+  且不在禁止的根之下的目标；默认禁止 `/proc`、`/sys`、`/dev`、状态卷、部署配置目录（`/etc/andromeda`）、工作区、运行时目录，以及助手私有目录与桌面运行时目录（`default_probe_forbidden(paths)`）。
+  不合要求的服务显示 `Failed`、从不派生，否则可读的服务状态会泄露这些地方某个路径是否存在。探测本身从 `/` 逐级以 `O_NOFOLLOW`（Linux 另加 `O_PATH`）打开目录、
+  最后一项不跟随地 `stat` 且不能是链接，所以 `/proc/self/root/…`、指进工作区的链接或路径上任何一个链接都当作不存在（与 `openat2` 的 `RESOLVE_NO_SYMLINKS` 等价，各平台一套代码）。`[stop].signal` 只能是 `TERM`、`INT`、`HUP`、`QUIT`、`USR1`、`USR2`（`KILL` 是宽限期之后的事）。
+  `start_order` 按 `after` 排序（Kahn，同层按名字），重名或指向不存在的服务为 `reference_invalid`，成环为 `manifest_invalid`。
+- **监督器**：每个服务一个任务，跑上面的状态机；只监督 `profiles` 为空或包含当前部署 profile 的服务（整套先按全部服务校验 `start_order`，再过滤；
+  依赖只在别的 profile 里的服务不等它）。服务等它 `after` 的服务都 `Ready` 后才启动，靠状态变化唤醒、不轮询，状态里写明在等谁。
+  派生经 `Launch`（生产中是 T06 的 `SpawnerClient`，适配成 `Started`/`Output`/`Exited`/`Failed` 四种事件），请求由 `ServiceRequests` 构造：
+  `BasicRequests` 给出 T06 §4.3.4 的服务请求（`kind = service`、`label = service:<名称>`、清单的程序、参数、目录与变量加 `PATH`，两路输出管道到日志），
+  启动序列第 13 步（随 T04-4 第二部分接入）会换成知道姿态、助手能力与 LISA 环境（T11）的构造器。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
+- **已实现的规则**：就绪探测在程序启动后开始，超时内未就绪则停止并按失败重试；就绪前以 0 退出且不是 `always` 的转 `Stopped`（`detail = "exited 0"`）；
+  `never` 任何退出都停；`on-failure` 退出码 0 停、其余重启；退避取 `restart_backoff_ms`，就绪满 60 秒后归零；`crash_loop_window_seconds` 内已重启
+  `crash_loop_max_restarts` 次后再失败即 `Failed`，`critical` 的服务此时经 `critical_failures()` 通知（安全模式随 T04-12）；操作员 `restart` 从 `Failed` 以新的窗口重来。
+  助手的拒绝保留错误码：`blocked`（紧急停止冻结了账户）让服务停在 `Stopped` 并写明原因，不算崩溃、不通知安全模式，`restart`（恢复，T04-8）后再启动；
+  `too_many_spawns` 与助手连不上按最长的退避重试，不计入崩溃窗口；其他拒绝算失败。
+  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。`stop_all` 按启动顺序的逆序逐个停止。派生被拒或连接断开按失败处理。
+- **日志**：输出写 `logs/<名称>.log`（0640），超过 10 MiB 轮转为 `.1`…`.5`；写不进去只告警，不影响服务。
+- **审计**：每次启动成功（`execve`）写 `service.started{pid}`，同一次运行结束时恰好一条 `service.exited{code, signal, oom_kill, ready, next}`
+  （`next` 为 `stopped`、`restart`、`failed`）；从未启动的尝试不写 `exited`，只在重试时写 `service.restarted{reason, backoff_ms, restarts_in_window}`，
+  在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
+  `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
+- **与上文的差别**：
+  - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
+  - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
+  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
 
 #### 代际激活后的重载
 
@@ -488,6 +532,32 @@ impl ApprovalBroker {
   `gate pre` 在等待超时或回合被取消时调用它，免得人去批一个已无人等待的请求（F04）。
 - **上限**：待定事项超过 `max_pending_approvals` 时，新的请求直接按拒绝处理，原因码 `too_many_pending`。
 - **通知**：状态变化时唤醒在 `wait` 上的调用方；同时把事件推给宿主通道（若有）。
+
+**现状（T04-10 第一部分）**：[`approvals.rs`](../../../crates/andromeda-daemon/src/approvals.rs) 的 `ApprovalBroker`，实现 T03 的 `ApprovalPort`。
+
+- **存储**：`kernel/approvals/`（0700，已存在而对他人可读时拒绝启动，同 `auth.rs`），每项一个 `<id>.json`（0600，临时文件、fsync、改名、目录 fsync），全局修订号在 `rev`。
+  **每次变化先写审计，再写事项与计数，最后才可见**（放进内存、唤醒等待者；评审 #238 阻塞 1，F04 §6.1）：审计写不进去什么都没变，返回 503；
+  审计写成而事项文件没能放到位（改名之前失败）时事项保持原样（审计里可能多一条没生效的记录，反过来的情况不会有），也返回 503；
+  文件已改名到位、只是之后的目录 fsync 失败时，它就是新的事项，内存随之更新（只记警告）。计数器先于事项写，内存里的修订号也随之前进，所以事项写不成也不会有两个事项共用一个修订号（#238 复审次要 2）。启动时修订号取计数与各事项的最大值；
+  没有 `requested_seq` 的事项丢弃，已决定却没有 `decided_seq` 的退回待定并写回磁盘（旧版本或两步之间崩溃留下的）；停机期间过期的转 `expired`（`data.late = true`）。
+- **有效期**：`[approvals] call_ttl_seconds`（`BrokerConfig::with_call_ttl_seconds`，60–3600，部署配置同样校验，`change_ttl_seconds` 600–604 800），不看请求里的 `ttl_seconds`；
+  用检查过溢出的加法。T03 §5 暂放的 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条要求删除）随第二部分的接线去掉。
+- **请求**（F04 §3.4、§5.2）：同一 `(session, call)` 的待定事项摘要相同就返回它；摘要不同则把旧的取消（`replaced`）后新建。人拒绝之后 600 秒内，同一会话里动作指纹
+  （`{session, actions, offered_grants}` 的规范化 JSON 的 sha256）相同的请求不再询问，返回拒绝 `approval_denied` 并点名被拒的事项；每会话待定至多 16 个、全局至多
+  `[limits] max_pending_approvals`，超出返回拒绝 `too_many_pending`。范围：未污染且 `offered_grants` 非空时为 `once`、`session`，否则只有 `once`。
+- **决定**（F04 §4.2 第 3、5–10 步）：先查主体（只有 operator 与 host，其余 403，不透露事项是否存在、状态与摘要是否相符），再查紧急停止时不能批准（503 `stopped`）、事项存在、待定且未过期（409 `revision_conflict`，`details.state`）、摘要逐字节相等
+  （409 `approval_digest_mismatch`）、范围在 `scopes` 内且拒绝不带范围、`surface` 与主体相符（operator：`console`、`cli`；host：`macos`、`android`）、备注 ≤ 500 字符。
+  `consume` 只置一次 `consumed_at`（之后 `view` 给 T02 的是 `consumed`），与其他变化一样持写锁（端口的 `consume` 改为异步），修订号不会重复、取消与使用不会互相覆盖；
+  `cancel`、会话关闭（`cancel_session`，原因 `session_closed`，已批准未用的也取消）、`expire`、按 7 天与 1000 条保留（先删结束得早的；同一时刻结束的按请求顺序，不按随机的编号），冷却期内人的拒绝像活跃事项一样保留
+  （否则用大量替换把它挤掉就能让同样的动作再递到人面前）。
+  `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
+  会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
+- **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
+  变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
+  评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
+  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
+  测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
 
 ### 4.9 紧急停止
 

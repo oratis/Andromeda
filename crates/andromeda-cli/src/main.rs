@@ -102,6 +102,9 @@ enum Command {
     Whoami,
     /// Show the CLI version, build commit and target, and the daemon's version.
     Version,
+    /// Check andromedad, the posture, services, providers and this machine;
+    /// the first stop when something is wrong.
+    Doctor(cmd::doctor::DoctorArgs),
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
     Gate {
@@ -532,6 +535,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
+        Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Task { command } => run_task(
             cli.connect,
             cli.state_dir,
