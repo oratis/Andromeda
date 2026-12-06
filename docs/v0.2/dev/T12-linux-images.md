@@ -362,6 +362,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/etc/andromeda/desktop.toml`（仅 `gui`） | 0644 | `config/desktop.gui.toml`；`lisa_view` 取 `lisa.lock.toml` 的 `[capabilities] desktop_view`（T11、T13） |
 | `/etc/fonts/conf.d/60-andromeda-cjk.conf`（仅 `gui`） | 0644 | T13 |
 | `/usr/share/doc/andromeda/LICENSE`、`third-party/**` | 0644 | §4.13 |
+| `/etc/ld.so.preload`（空） | 0644 | `os-cli` 阶段建账户的那一层。ld.so 为每个程序读它；apt 通道的只读锚点只绑定已存在的路径（T06 §4.4.3，T06-18），所以镜像自带一个空的，从第一次运行起就被绑定。2026-12-06 对同一基础镜像加 `cli.txt` 的包核对过：锚点（`/etc/apt`、`/etc/pam.d`、`/usr/sbin/policy-rc.d`）里没有符号链接，也没有硬链接 |
 | 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
