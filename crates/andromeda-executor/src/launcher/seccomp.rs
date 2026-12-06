@@ -1,13 +1,14 @@
 //! The `standard` seccomp policy (T06 §4.8): allow by default, refuse the
 //! listed calls with `EPERM`, answer `clone3` with `ENOSYS` so libc falls
 //! back to `clone`, whose flags can be checked. A foreign architecture is
-//! killed by the filter's arch check.
+//! killed by the filter's arch check, and on `x86_64` so is every x32 call
+//! (a third, hand-written filter).
 
 use std::collections::BTreeMap;
 
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-    SeccompRule, TargetArch,
+    SeccompRule, TargetArch, sock_filter,
 };
 
 use crate::proto::InetRule;
@@ -21,9 +22,21 @@ const ARCH: TargetArch = TargetArch::x86_64;
 const ARCH: TargetArch = TargetArch::aarch64;
 #[cfg(target_arch = "riscv64")]
 const ARCH: TargetArch = TargetArch::riscv64;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+)))]
+compile_error!(
+    "the standard seccomp policy knows the system call numbers of x86_64, aarch64 and riscv64 only"
+);
+
+/// How many filters [`apply`] installs: `EPERM`, `clone3`, and on `x86_64`
+/// the x32 filter.
+pub const FILTERS: u32 = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
 
 /// Calls refused outright.
-const DENIED: &[i64] = &[
+pub const DENIED: &[i64] = &[
     // Kernel and system.
     libc::SYS_init_module,
     libc::SYS_finit_module,
@@ -87,7 +100,7 @@ const DENIED: &[i64] = &[
 /// `clone` flags that create namespaces. `CLONE_NEWTIME` shares its value
 /// with the exit-signal byte of `clone` and is reachable only through
 /// `clone3` and `unshare`, both refused.
-const CLONE_NEW: &[u64] = &[
+pub const CLONE_NEW: &[u64] = &[
     0x0002_0000, // CLONE_NEWNS
     0x0200_0000, // CLONE_NEWCGROUP
     0x0400_0000, // CLONE_NEWUTS
@@ -99,14 +112,31 @@ const CLONE_NEW: &[u64] = &[
 
 const TIOCSTI: u64 = 0x5412;
 const TIOCLINUX: u64 = 0x541C;
+const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
 const AF_KEY: u64 = 15;
+const AF_NETLINK: u64 = 16;
 const AF_PACKET: u64 = 17;
 const AF_BLUETOOTH: u64 = 31;
 const AF_VSOCK: u64 = 40;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_RAW: u64 = 3;
+
+/// The address families `socket` and `socketpair` may use, by tier.
+/// `deny_all` and `deny_dgram_raw` are allowlists: a family that opens its
+/// own transport inside the kernel (`AF_SMC` falls back to TCP on a socket
+/// seccomp never sees, `AF_RXRPC` and `AF_RDS` carry UDP or TCP) would
+/// otherwise bypass a rule written per family. `allow` keeps the denylist
+/// of §4.8: those spawns have the packet filter or no network restriction.
+#[must_use]
+pub fn allowed_families(inet: InetRule) -> Option<&'static [u64]> {
+    match inet {
+        InetRule::Allow => None,
+        InetRule::DenyAll => Some(&[AF_UNIX, AF_NETLINK]),
+        InetRule::DenyDgramRaw => Some(&[AF_UNIX, AF_NETLINK, AF_INET, AF_INET6]),
+    }
+}
 
 fn cond(
     arg: u8,
@@ -130,7 +160,9 @@ fn socket_family(family: u64) -> Result<SeccompRule, String> {
     )?])
 }
 
-/// The `EPERM` filter and the `ENOSYS` filter for `clone3`.
+/// The `EPERM` filter and the `ENOSYS` filter for `clone3`. `seccompiler`
+/// gives a filter one action for every match, hence two filters; seccomp
+/// itself has no such limit (the x32 filter returns two actions).
 ///
 /// # Errors
 /// The rules do not compile (a programming error caught by the unit test).
@@ -165,32 +197,35 @@ pub fn build(inet: InetRule) -> Result<[BpfProgram; 2], String> {
             })
             .collect::<Result<_, _>>()?,
     );
-    let mut socket: Vec<SeccompRule> = [AF_PACKET, AF_KEY, AF_VSOCK, AF_BLUETOOTH]
-        .iter()
-        .map(|f| socket_family(*f))
-        .collect::<Result<_, _>>()?;
-    match inet {
-        InetRule::Allow => {}
-        InetRule::DenyAll => {
-            socket.push(socket_family(AF_INET)?);
-            socket.push(socket_family(AF_INET6)?);
-        }
-        InetRule::DenyDgramRaw => {
-            for family in [AF_INET, AF_INET6] {
-                for kind in [SOCK_DGRAM, SOCK_RAW] {
-                    socket.push(rule(vec![
-                        cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?,
-                        cond(
-                            1,
-                            SeccompCmpArgLen::Dword,
-                            SeccompCmpOp::MaskedEq(0xf),
-                            kind,
-                        )?,
-                    ])?);
-                }
+    let mut socket: Vec<SeccompRule> = match allowed_families(inet) {
+        // One rule: the family is none of the allowed ones.
+        Some(allowed) => vec![rule(
+            allowed
+                .iter()
+                .map(|f| cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, *f))
+                .collect::<Result<_, _>>()?,
+        )?],
+        None => [AF_PACKET, AF_KEY, AF_VSOCK, AF_BLUETOOTH]
+            .iter()
+            .map(|f| socket_family(*f))
+            .collect::<Result<_, _>>()?,
+    };
+    if inet == InetRule::DenyDgramRaw {
+        for family in [AF_INET, AF_INET6] {
+            for kind in [SOCK_DGRAM, SOCK_RAW] {
+                socket.push(rule(vec![
+                    cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, family)?,
+                    cond(
+                        1,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::MaskedEq(0xf),
+                        kind,
+                    )?,
+                ])?);
             }
         }
     }
+    rules.insert(libc::SYS_socketpair, socket.clone());
     rules.insert(libc::SYS_socket, socket);
     let eperm = SeccompFilter::new(
         rules,
@@ -210,13 +245,65 @@ pub fn build(inet: InetRule) -> Result<[BpfProgram; 2], String> {
     Ok([compile(eperm)?, compile(enosys)?])
 }
 
-/// Install both filters on this thread. `no_new_privs` must already be set.
+/// `EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
+const AUDIT_ARCH_X86_64: u32 = 0x3e | 0x8000_0000 | 0x4000_0000;
+/// The x32 ABI's bit in the system call number.
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+const fn stmt(code: u16, k: u32) -> sock_filter {
+    sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
+    sock_filter { code, jt, jf, k }
+}
+
+/// The x32 filter for `x86_64` (#139 review). x32 calls carry the same
+/// `AUDIT_ARCH_X86_64` as native ones and differ only by bit 30 of the
+/// number, so no rule keyed on a native number matches them and the
+/// default `allow` would apply: `syscall(0x40000000 | 272, CLONE_NEWUSER)`
+/// is `unshare`. This filter kills the process for any number at or above
+/// the bit (as libseccomp does, `-1` excepted: it is no call), and for a
+/// foreign architecture. It is built on every target so its logic is
+/// tested everywhere, and installed only on `x86_64`.
+#[must_use]
+pub fn x32_filter() -> BpfProgram {
+    // BPF_LD | BPF_W | BPF_ABS, BPF_JMP | BPF_JEQ | BPF_K, …
+    const LD_W_ABS: u16 = 0x20;
+    const JEQ_K: u16 = 0x05 | 0x10;
+    const JGE_K: u16 = 0x05 | 0x30;
+    const RET_K: u16 = 0x06;
+    vec![
+        // seccomp_data.arch
+        stmt(LD_W_ABS, 4),
+        jump(JEQ_K, AUDIT_ARCH_X86_64, 1, 0),
+        stmt(RET_K, SECCOMP_RET_KILL_PROCESS),
+        // seccomp_data.nr
+        stmt(LD_W_ABS, 0),
+        jump(JGE_K, X32_SYSCALL_BIT, 0, 2),
+        jump(JEQ_K, u32::MAX, 1, 0),
+        stmt(RET_K, SECCOMP_RET_KILL_PROCESS),
+        stmt(RET_K, SECCOMP_RET_ALLOW),
+    ]
+}
+
+/// Install every filter on this thread. `no_new_privs` must already be set.
 ///
 /// # Errors
 /// Compilation or `seccomp(2)` failed.
 pub fn apply(inet: InetRule) -> Result<(), String> {
     for program in build(inet)? {
         seccompiler::apply_filter(&program).map_err(|e| e.to_string())?;
+    }
+    if cfg!(target_arch = "x86_64") {
+        seccompiler::apply_filter(&x32_filter()).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -234,5 +321,244 @@ mod tests {
         }
         let longer = build(InetRule::DenyDgramRaw).unwrap()[0].len();
         assert!(longer > build(InetRule::Allow).unwrap()[0].len());
+    }
+
+    /// A classic BPF interpreter for the instructions the filters use, so
+    /// every rule can be checked without a kernel: `struct seccomp_data` is
+    /// `nr`, `arch`, the instruction pointer and six 64-bit arguments, in
+    /// native (little) endianness.
+    fn run(program: &[sock_filter], nr: u32, arch: u32, args: [u64; 6]) -> u32 {
+        let mut data = Vec::with_capacity(64);
+        data.extend_from_slice(&nr.to_le_bytes());
+        data.extend_from_slice(&arch.to_le_bytes());
+        data.extend_from_slice(&0_u64.to_le_bytes());
+        for arg in args {
+            data.extend_from_slice(&arg.to_le_bytes());
+        }
+        let (mut acc, mut pc) = (0_u32, 0_usize);
+        loop {
+            let ins = &program[pc];
+            pc += 1;
+            let k = ins.k;
+            match ins.code {
+                0x20 => {
+                    let at = k as usize;
+                    acc = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                }
+                0x54 => acc &= k,
+                0x05 => pc += k as usize,
+                0x15 | 0x25 | 0x35 => {
+                    let taken = match ins.code {
+                        0x15 => acc == k,
+                        0x25 => acc > k,
+                        _ => acc >= k,
+                    };
+                    pc += usize::from(if taken { ins.jt } else { ins.jf });
+                }
+                0x06 => return k,
+                other => panic!("unexpected BPF instruction {other:#x}"),
+            }
+        }
+    }
+
+    const ERRNO: u32 = 0x0005_0000;
+    const EPERM: u32 = ERRNO | libc::EPERM.unsigned_abs();
+    const ENOSYS: u32 = ERRNO | libc::ENOSYS.unsigned_abs();
+    const ALLOW: u32 = SECCOMP_RET_ALLOW;
+    const KILL: u32 = SECCOMP_RET_KILL_PROCESS;
+
+    fn native_arch() -> u32 {
+        match ARCH {
+            TargetArch::x86_64 => AUDIT_ARCH_X86_64,
+            TargetArch::aarch64 => 0xb7 | 0x8000_0000 | 0x4000_0000,
+            TargetArch::riscv64 => 0xf3 | 0x8000_0000 | 0x4000_0000,
+        }
+    }
+
+    /// The verdict of all installed filters: the kernel takes the action
+    /// of highest precedence, the lowest as a signed number.
+    fn verdict(inet: InetRule, nr: i64, args: [u64; 6]) -> u32 {
+        let mut programs = build(inet).unwrap().to_vec();
+        if cfg!(target_arch = "x86_64") {
+            programs.push(x32_filter());
+        }
+        let nr = u32::try_from(nr).unwrap();
+        programs
+            .iter()
+            .map(|p| run(p, nr, native_arch(), args))
+            .min_by_key(|ret| (ret & 0xffff_0000).cast_signed())
+            .unwrap()
+    }
+
+    const TIERS: [InetRule; 3] = [InetRule::Allow, InetRule::DenyAll, InetRule::DenyDgramRaw];
+
+    #[test]
+    fn every_denied_call_gets_eperm_and_others_pass() {
+        for inet in TIERS {
+            for nr in DENIED {
+                assert_eq!(verdict(inet, *nr, [0; 6]), EPERM, "{nr} under {inet:?}");
+            }
+            for nr in [
+                libc::SYS_read,
+                libc::SYS_write,
+                libc::SYS_execve,
+                libc::SYS_openat,
+            ] {
+                assert_eq!(verdict(inet, nr, [0; 6]), ALLOW, "{nr}");
+            }
+            assert_eq!(verdict(inet, libc::SYS_clone3, [0; 6]), ENOSYS);
+        }
+    }
+
+    /// The #139 review, minor (a): each namespace flag of `clone` is
+    /// refused, with or without other flags and high bits; fork and thread
+    /// flags pass.
+    #[test]
+    fn clone_is_refused_exactly_for_namespace_flags() {
+        const SIGCHLD: u64 = 17;
+        const FORK: u64 = 0x0120_0000 | SIGCHLD; // CHILD_SETTID | CHILD_CLEARTID
+        const THREAD: u64 = 0x003d_0f00; // what pthread_create passes
+        for inet in TIERS {
+            for flag in CLONE_NEW {
+                for flags in [
+                    *flag,
+                    flag | FORK,
+                    flag | THREAD,
+                    flag | 0xffff_ffff_0000_0000,
+                ] {
+                    assert_eq!(
+                        verdict(inet, libc::SYS_clone, [flags, 0, 0, 0, 0, 0]),
+                        EPERM,
+                        "{flags:#x}"
+                    );
+                }
+            }
+            for flags in [FORK, THREAD, SIGCHLD, 0x80 | SIGCHLD] {
+                assert_eq!(
+                    verdict(inet, libc::SYS_clone, [flags, 0, 0, 0, 0, 0]),
+                    ALLOW,
+                    "{flags:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_injection_ioctls_are_refused() {
+        for request in [TIOCSTI, TIOCLINUX, TIOCSTI | 0xffff_ffff_0000_0000] {
+            assert_eq!(
+                verdict(InetRule::Allow, libc::SYS_ioctl, [0, request, 0, 0, 0, 0]),
+                EPERM
+            );
+        }
+        assert_eq!(
+            verdict(InetRule::Allow, libc::SYS_ioctl, [0, 0x5401, 0, 0, 0, 0]),
+            ALLOW
+        );
+    }
+
+    /// The #139 review, blocker 2 and A13: `deny_all` allows only `AF_UNIX`
+    /// and `AF_NETLINK`, so `AF_SMC` (43), whose TCP fallback seccomp never
+    /// sees, is refused with every other family.
+    #[test]
+    fn socket_families_follow_the_tier() {
+        const AF_SMC: u64 = 43;
+        const AF_RDS: u64 = 21;
+        const AF_RXRPC: u64 = 33;
+        const SOCK_STREAM: u64 = 1;
+        let socket = |inet, family, kind| {
+            let a = [family, kind, 0, 0, 0, 0];
+            let pair = verdict(inet, libc::SYS_socketpair, a);
+            let one = verdict(inet, libc::SYS_socket, a);
+            assert_eq!(one, pair, "socket and socketpair differ for {family}");
+            one
+        };
+        for family in 0..64 {
+            let want = if family == AF_UNIX || family == AF_NETLINK {
+                ALLOW
+            } else {
+                EPERM
+            };
+            assert_eq!(
+                socket(InetRule::DenyAll, family, SOCK_STREAM),
+                want,
+                "{family}"
+            );
+        }
+        for family in [AF_SMC, AF_RDS, AF_RXRPC, AF_PACKET, AF_VSOCK, 0xffff_ffff] {
+            assert_eq!(socket(InetRule::DenyDgramRaw, family, SOCK_STREAM), EPERM);
+        }
+        for family in [AF_INET, AF_INET6] {
+            assert_eq!(socket(InetRule::DenyDgramRaw, family, SOCK_STREAM), ALLOW);
+            // SOCK_NONBLOCK | SOCK_CLOEXEC do not hide the type.
+            for kind in [SOCK_DGRAM, SOCK_RAW, SOCK_DGRAM | 0o4_000 | 0o2_000_000] {
+                assert_eq!(socket(InetRule::DenyDgramRaw, family, kind), EPERM);
+            }
+            assert_eq!(socket(InetRule::Allow, family, SOCK_DGRAM), ALLOW);
+        }
+        for family in [AF_PACKET, AF_KEY, AF_VSOCK, AF_BLUETOOTH] {
+            assert_eq!(socket(InetRule::Allow, family, SOCK_RAW), EPERM);
+        }
+        // The high half of the family argument is not looked at by the
+        // kernel either.
+        assert_eq!(
+            socket(
+                InetRule::DenyAll,
+                AF_UNIX | 0xffff_ffff_0000_0000,
+                SOCK_STREAM
+            ),
+            ALLOW
+        );
+    }
+
+    /// The #139 review, blocker 1: on `x86_64` every x32 number (bit 30)
+    /// kills the process; native numbers, `-1` and nothing else pass. The
+    /// filter is pure data, so this runs on every architecture.
+    #[test]
+    fn the_x32_filter_kills_every_x32_call() {
+        let x32 = x32_filter();
+        let unshare_x32 = X32_SYSCALL_BIT + 272;
+        assert_eq!(
+            run(
+                &x32,
+                unshare_x32,
+                AUDIT_ARCH_X86_64,
+                [0x1000_0000, 0, 0, 0, 0, 0]
+            ),
+            KILL
+        );
+        for nr in [
+            X32_SYSCALL_BIT,
+            X32_SYSCALL_BIT + 41,
+            0x7fff_ffff,
+            0x8000_0000,
+        ] {
+            assert_eq!(run(&x32, nr, AUDIT_ARCH_X86_64, [0; 6]), KILL, "{nr:#x}");
+        }
+        for nr in [0, 272, 435, X32_SYSCALL_BIT - 1, u32::MAX] {
+            assert_eq!(run(&x32, nr, AUDIT_ARCH_X86_64, [0; 6]), ALLOW, "{nr:#x}");
+        }
+        // i386 (int 0x80) and anything else foreign.
+        assert_eq!(run(&x32, 1, 3 | 0x4000_0000, [0; 6]), KILL);
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(
+                verdict(
+                    InetRule::Allow,
+                    i64::from(unshare_x32),
+                    [0x1000_0000, 0, 0, 0, 0, 0]
+                ),
+                KILL
+            );
+            assert_eq!(FILTERS, 3);
+        } else {
+            assert_eq!(FILTERS, 2);
+        }
+    }
+
+    #[test]
+    fn a_foreign_architecture_is_killed() {
+        for program in build(InetRule::Allow).unwrap() {
+            assert_eq!(run(&program, 0, 3 | 0x4000_0000, [0; 6]), KILL);
+        }
     }
 }

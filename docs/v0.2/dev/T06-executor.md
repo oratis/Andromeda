@@ -500,7 +500,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 
 ### 4.8 seccomp 策略
 
-默认放行、显式拒绝：白名单在多架构和任意工具链下太脆弱。架构不符 → `KILL_PROCESS`；命中 → `ERRNO(EPERM)`；`clone3` → `ERRNO(ENOSYS)`，让 libc 回退到可以检查标志参数的 `clone`。v0.2 只有一个内置策略 `standard`，全部档位共用；按网络需求追加的规则见最后两行。
+默认放行、显式拒绝：白名单在多架构和任意工具链下太脆弱（例外是下面按网络需求追加的 socket 族规则，见实现说明）。架构不符或 x86_64 上的 x32 调用 → `KILL_PROCESS`；命中 → `ERRNO(EPERM)`；`clone3` → `ERRNO(ENOSYS)`，让 libc 回退到可以检查标志参数的 `clone`。v0.2 只有一个内置策略 `standard`，全部档位共用；按网络需求追加的规则见最后两行。
 
 | 组 | 拒绝的调用 |
 |---|---|
@@ -512,14 +512,19 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | 句柄 | `open_by_handle_at name_to_handle_at` |
 | 终端注入 | `ioctl(*, TIOCSTI)`、`ioctl(*, TIOCLINUX)` |
 | socket 族 | `socket(AF_PACKET / AF_KEY / AF_VSOCK / AF_BLUETOOTH, …)`。拒绝 `AF_VSOCK` 是为了在 macOS guest 里防止直连宿主 |
-| 追加：`none` 且无包过滤 | `socket(AF_INET / AF_INET6, …)`（`seccomp.inet = "deny_all"`） |
-| 追加：`gateway_only` 且无包过滤 | `socket(AF_INET*, SOCK_DGRAM / SOCK_RAW)`，类型参数按 `0xf` 掩码比较（`deny_dgram_raw`） |
+| 追加：`none` 且无包过滤 | `socket`/`socketpair` 只放行 `AF_UNIX`、`AF_NETLINK`，其余族一律拒绝（`seccomp.inet = "deny_all"`） |
+| 追加：`gateway_only` 且无包过滤 | `socket`/`socketpair` 只放行 `AF_UNIX`、`AF_NETLINK`、`AF_INET*`，且拒绝 `socket(AF_INET*, SOCK_DGRAM / SOCK_RAW)`，类型参数按 `0xf` 掩码比较（`deny_dgram_raw`） |
 
-实现（T06-5）：[`launcher/seccomp.rs`](../../../crates/andromeda-executor/src/launcher/seccomp.rs)，用 `seccompiler` 0.5（Apache-2.0 OR BSD-3-Clause）编译 BPF，系统调用号取自 `libc` 的 `SYS_*` 常量（按编译目标架构，`iopl`、`ioperm` 只在 x86_64）。实现为两个叠加的过滤器：一个对上表命中返回 `EPERM`，另一个只对 `clone3` 返回 `ENOSYS`（seccomp 过滤器只有一个命中动作）。架构校验由 `seccompiler` 嵌入，不符即 `KILL_PROCESS`。`clone` 按 `CLONE_NEWNS`、`NEWCGROUP`、`NEWUTS`、`NEWIPC`、`NEWUSER`、`NEWPID`、`NEWNET` 各一条掩码规则检查第一个参数；`CLONE_NEWTIME`（0x80）与 `clone` 的退出信号字节重叠，只能经 `clone3` 与 `unshare` 使用，而这两者都已拒绝。`ioctl` 比较第二个参数的低 32 位。容器运行时自带的过滤器照常生效，本策略叠加在其上。
+实现（T06-5）：[`launcher/seccomp.rs`](../../../crates/andromeda-executor/src/launcher/seccomp.rs)，用 `seccompiler` 0.5（Apache-2.0 OR BSD-3-Clause）编译 BPF，系统调用号取自 `libc` 的 `SYS_*` 常量（按编译目标架构，`iopl`、`ioperm` 只在 x86_64；x86_64、aarch64、riscv64 以外的目标以 `compile_error!` 拒绝编译）。实现为叠加的过滤器：一个对上表命中返回 `EPERM`，另一个只对 `clone3` 返回 `ENOSYS`。分成两个是 `seccompiler` 接口的限制（一个 `SeccompFilter` 只有一个命中动作），不是 seccomp 本身的限制。架构校验由 `seccompiler` 嵌入，不符即 `KILL_PROCESS`。`clone` 按 `CLONE_NEWNS`、`NEWCGROUP`、`NEWUTS`、`NEWIPC`、`NEWUSER`、`NEWPID`、`NEWNET` 各一条掩码规则检查第一个参数；`CLONE_NEWTIME`（0x80）与 `clone` 的退出信号字节重叠，只能经 `clone3` 与 `unshare` 使用，而这两者都已拒绝。`ioctl` 比较第二个参数的低 32 位。容器运行时自带的过滤器照常生效，本策略叠加在其上。
 
-残余风险：x86_64 的 x32 ABI（系统调用号带 `0x40000000` 位）不在按号匹配的规则之内。Debian 与 Ubuntu 的发行内核默认关闭 x32（`CONFIG_X86_X32_ABI` 或 `syscall.x32=n`，待核实），开启时这些调用可绕过本策略；Docker 的默认配置同样受此影响。
+- **x32（#139 review）。** x86_64 的 x32 ABI 用同一个 `AUDIT_ARCH_X86_64`，只在调用号上多一个 `0x40000000` 位，所以按调用号匹配的规则一条也匹配不上，最后落到默认的放行：内核开着 x32 时 `syscall(0x40000000|272, CLONE_NEWUSER)` 就是 `unshare`，`socket`、`mount`、`bpf` 等同理。x86_64 上因此再装第三个手写的过滤器（`seccompiler::sock_filter` 的字段是公开的，不需要 `unsafe`）：架构不符或调用号 ≥ `0x40000000`（`-1` 除外，它不是调用，与 libseccomp 一致）即 `KILL_PROCESS`。过滤器在调用分派之前执行，所以内核没有 x32 时同样杀进程。
+- **socket 族按白名单（#139 review）。** `deny_all` 只放行 `AF_UNIX` 与 `AF_NETLINK`（`socket` 与 `socketpair` 同一条规则：族不等于其中任何一个即 `EPERM`）。按族拒绝挡不住在内核里自己开传输的族：`AF_SMC` 在对端不支持 SMC 时退回普通 TCP，那个 TCP socket 由内核创建，seccomp 看不到；`AF_RXRPC`、`AF_RDS` 同理带 UDP 或 TCP。`deny_dgram_raw` 也改为白名单（`AF_UNIX`、`AF_NETLINK`、`AF_INET`、`AF_INET6`，后两者再拒绝 `SOCK_DGRAM`、`SOCK_RAW`），因为同一类绕过会让 `gateway_only` 的 `partial` 声称落空。`allow` 档位保留上表的按族拒绝：用它的派生要么有包过滤，要么没有网络限制。
 
-能力报告里的 `seccomp.available` 在 T06-5 取 `/proc/self/status` 有无 `Seccomp:` 行，T06-9 的自检确认能否真正加过滤器。对抗测试（需要 root）：施加后 `Seccomp: 2`、过滤器数加 2；`unshare -U` 被拒；`deny_all` 下 TCP 与 UDP 的 `socket` 都被拒；`deny_dgram_raw` 下 TCP 可用、UDP 被拒；bash 等程序照常 fork（`clone3` 的 `ENOSYS` 回退生效）。
+能力报告里的 `seccomp.available` 取 `/proc/self/status` 有无 `Seccomp_filters:` 行（只有 `CONFIG_SECCOMP_FILTER` 才有；`Seccomp:` 行在只支持 strict 模式时也有），T06-9 的自检确认能否真正加过滤器。
+
+测试：单元测试用一个小的 BPF 解释器逐条执行编译出的过滤器，覆盖拒绝列表的每一项、每个 `CLONE_NEW*` 掩码（含与 fork、线程标志及高位的组合）、`TIOCSTI`/`TIOCLINUX`、各档位的 socket 族（`deny_all` 下 0–63 每个族）、x32 过滤器（任何架构上都运行）与外来架构。对抗测试（需要 root，[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)）以原始系统调用探测：基线（不施加）下目标能建 user namespace，施加后 `unshare(CLONE_NEWUSER)` 与 `clone(CLONE_NEWUSER)` 为 `EPERM`、`clone3` 为 `ENOSYS` 而多线程的 python3 照常启动、过滤器数加 `FILTERS`（x86_64 为 3，其余为 2）、x86_64 上 x32 的 `unshare` 被 `SIGSYS` 杀掉；A13：`deny_all` 下 `AF_SMC`、`AF_PACKET`、`AF_VSOCK`、`AF_INET` 都被拒；拒绝列表逐项为 `EPERM`，`TIOCSTI` 为 `EPERM`（A7、A16）；外层过滤器让 `seccomp(2)` 失败时启动器以 125 退出。x32 的端到端检查只在 x86_64 runner 上跑（arm64 没有 x32）。
+
+残余风险：拒绝列表会随新系统调用过时，例如 Linux 6.15 的 `open_tree_attr` 未列入（`libc` 0.2.189 也还没有它的常量）；`AF_INET` 加 `SOCK_PACKET`（类型 10）会被内核转成 packet socket，绕过 `allow` 档位的 `AF_PACKET` 规则，目标没有 `CAP_NET_RAW`，目前无害。
 
 代价：工作区里的 `gdb`、`strace` 不可用（需要时以后加 `debug` 策略，不在 v0.2）；沙箱内的 bubblewrap、rootless 容器不可用，这是有意的，user namespace 是很大的内核攻击面。
 
