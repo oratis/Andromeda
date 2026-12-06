@@ -34,6 +34,7 @@ const FIXTURES: &[&str] = &[
     "podman-rootless",
     "docker-bind-home",
     "docker-workspace-home",
+    "docker-workspace-home-direct",
     "docker-bind-unknown",
     "docker-bind-unknown-waived",
     "kvm-vm",
@@ -532,9 +533,16 @@ fn the_fixture_directory_is_the_table() {
     assert_eq!(on_disk, listed);
 }
 
-/// The rows of the §6 expectation table:
-/// `name -> (boundary, kind, separation, egress, degraded codes)`.
+/// The rows of the §6 expectation table, the only 9-column rows of T07:
+/// `name -> (boundary, kind, separation, egress, degraded codes)`. Every
+/// row counts, whether a fixture exists for it or not (#174 review), and a
+/// name listed twice fails. In the degraded column, a backticked fragment
+/// is a registry code, or a comment: one with `=` or a space
+/// (`memory_source = meminfo`), or a report field named in it (`notes`).
+/// Anything else fails, so a code not yet registered cannot pass
+/// unexpected.
 fn doc_table() -> BTreeMap<String, (String, String, String, String, Vec<String>)> {
+    const COMMENT_WORDS: &[&str] = &["notes"];
     let doc =
         std::fs::read_to_string(manifest().join("../../docs/v0.2/dev/T07-env-posture.md")).unwrap();
     let codes: BTreeSet<&str> = REGISTRY.iter().map(|(code, _, _)| *code).collect();
@@ -548,17 +556,18 @@ fn doc_table() -> BTreeMap<String, (String, String, String, String, Vec<String>)
         let Some(name) = cells[1].strip_prefix('`').and_then(|c| c.strip_suffix('`')) else {
             continue;
         };
-        if !FIXTURES.contains(&name) {
-            continue;
+        let mut degraded = Vec::new();
+        for fragment in cells[7].split('`').skip(1).step_by(2) {
+            if codes.contains(fragment) {
+                degraded.push(fragment.to_owned());
+            } else {
+                assert!(
+                    fragment.contains(['=', ' ']) || COMMENT_WORDS.contains(&fragment),
+                    "{name}: `{fragment}` in the degraded column is not a registry code"
+                );
+            }
         }
-        let degraded: Vec<String> = cells[7]
-            .split('`')
-            .skip(1)
-            .step_by(2)
-            .filter(|c| codes.contains(c))
-            .map(str::to_owned)
-            .collect();
-        rows.insert(
+        let duplicate = rows.insert(
             name.to_owned(),
             (
                 cells[3].to_owned(),
@@ -568,8 +577,18 @@ fn doc_table() -> BTreeMap<String, (String, String, String, String, Vec<String>)
                 degraded,
             ),
         );
+        assert!(duplicate.is_none(), "{name} has two rows in T07 §6");
     }
     rows
+}
+
+/// Every row has a fixture and every fixture a row (#174 review: a row
+/// without a fixture used to pass).
+#[test]
+fn the_doc_table_lists_exactly_the_fixtures() {
+    let documented: BTreeSet<String> = doc_table().into_keys().collect();
+    let fixtures: BTreeSet<String> = FIXTURES.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(documented, fixtures);
 }
 
 #[test]

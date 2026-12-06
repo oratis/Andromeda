@@ -656,6 +656,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
 | `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
+| `docker-workspace-home-direct` | `/workspace` 是 root 为 `/alice` 的绑定（M6），顶层有 `.ssh`：宿主 `/home` 是独立分区时的 `-v ~:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-bind-unknown` | `/data` 的 root 为 `/srv/data` | container | personal | full | enforced | — |
 | `docker-bind-unknown-waived` | 同上 + `not_personal = ["/data"]` | container | disposable | full | enforced | — |
 | `kvm-vm` | DMI `QEMU`、virtio、PID 1 systemd、`/boot/efi`（vfat）与状态盘；助手全能力 | vm | disposable | full | enforced | — |
@@ -678,7 +679,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | 锁定 | `DegradedReason` 码表逐项锁定（做法同 T02 原因码）；`determine` 的属性测试：加任何个人数据挂载或 `force_personal` 都不会让 `kind` 变宽；`not_personal` 不能去掉部署配置声明的挂载或路径（包括位于被豁免挂载之内的声明路径） |
 | Golden | `GET /v2/posture` 的三种主体视图；`posture.determined` 的 `data`；`doctor` 姿态块的 (a)(b)(c) 三个示例 |
 | 真实环境（T17 CI） | 在默认 Docker、加了 `NET_ADMIN` 的 Docker、QEMU VM 里运行 `andromeda doctor --json`，断言边界、主体分离、出网控制与预期一致 |
-| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径与主机名（对 `HostFs` 的调用记录做检查）：`tests/boundary.rs` 只查边界探测，`tests/determine.rs` 查一次完整采集，`tests/fixtures.rs` 对全部 19 个夹具查完整采集 |
+| 隐私 | 断言探测代码不打开任何 `*_serial`、`product_uuid`、`/etc/machine-id` 路径与主机名（对 `HostFs` 的调用记录做检查）：`tests/boundary.rs` 只查边界探测，`tests/determine.rs` 查一次完整采集，`tests/fixtures.rs` 对全部 21 个夹具查完整采集 |
 
 与最初的表相比：`bare-metal-x86`、`unknown-arm64` 与 `forced-personal` 多了 `personal_data_unhidden`，因为 `personal` 姿态而 `personal_mounts` 为空时不给 `PersonalDataHidden`（§4.5，与 T06 §4.11 同一条规则）；`podman-rootless` 的 `disposable` 要靠 rootless 命名卷不算 M3（§4.3.5）才成立；`meminfo-only` 的输入写成了实际情形（容器不设上限，内存只剩 `MemTotal` 可用），期望不变：它与 T07-4 一致，内存来源为 `meminfo` 并记 `notes`，`resources_below_minimum` 不触发，因为宿主的 64 GiB 高于门槛（容器里把宿主总量当上限的问题见 §4.3.2 的可靠度一条）。
 
@@ -701,7 +702,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | T07-9 | 重新评估循环、挂载表监听、`posture.determined`、通知 T03 与 T06 | T07-7、T04-4 | M1 | 2 人日 |
 | T07-10 | `GET /v2/posture` 与主体视图 | T07-7、T04-3 | M1 | 1 人日 |
 | T07-11 | `doctor` 姿态块与 `posture.*` 检查（与 T10-6 联调） | T07-10 | M1 | 1 人日 |
-| T07-12 | 19 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
+| T07-12 | 21 个夹具、期望表测试、真实环境 CI 检查（后者待 cli 镜像与 `doctor --json`，见 §6） | T07-7、T17 | M1 | 3 人日 |
 | T07-13 | macOS guest（`HostFacts`）、FreeBSD、Android 桩 | T07-7 | M3、M4 | 1 人日 |
 
 合计约 20 人日。
