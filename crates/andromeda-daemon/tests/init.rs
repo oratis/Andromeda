@@ -741,11 +741,20 @@ fn a_timeout_or_a_stop_ends_the_whole_apt_group() {
         )
         .unwrap();
         let mut env = f.env.clone();
-        env.timeout = Duration::from_secs(if stop { 60 } else { 1 });
+        // Long enough for the stand-in to start its grandchild under load:
+        // a stop or timeout before the pid file exists tests nothing.
+        env.timeout = Duration::from_secs(if stop { 60 } else { 3 });
         if stop {
             let flag = Arc::clone(&env.stop);
+            let started = pidfile.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(700));
+                for _ in 0..500 {
+                    if started.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(200));
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             });
         }
