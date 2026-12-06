@@ -320,6 +320,55 @@ pub fn ensure_active_with(
     })
 }
 
+/// The overlay entries (`<domain>:<path>`) a factory change touches: a
+/// changed factory path at the entry, below it (a whiteout or put over a
+/// directory the image changed), or above it (a directory of the overlay
+/// the image turned into a file, §9 #2).
+fn conflicting(
+    entries: &[Entry],
+    changed: &std::collections::BTreeSet<(String, String)>,
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| {
+            let domain = label(e.domain);
+            changed.iter().any(|(l, path)| {
+                l == domain
+                    && (*path == e.path
+                        || path.starts_with(&format!("{}/", e.path))
+                        || e.path.starts_with(&format!("{path}/")))
+            })
+        })
+        .map(|e| format!("{}:{}", label(e.domain), e.path))
+        .collect()
+}
+
+/// The conflicts of carrying `entries`, made against factory layer `old`,
+/// over to factory layer `new` (a rollback to a generation of an earlier
+/// image, T08-11). Without the listings to compare, every entry counts.
+pub(crate) fn conflicts_between(
+    store: &GenerationStore,
+    entries: &[Entry],
+    old: &crate::store::Digest,
+    new: &crate::store::Digest,
+) -> Vec<String> {
+    if old == new {
+        return Vec::new();
+    }
+    let listing = |d| store.factory_index(d).ok().flatten();
+    let changed = match (listing(old), listing(new)) {
+        (Some(old), Some(new)) => old.changed(&new),
+        (None, Some(new)) => new.paths(),
+        (_, None) => {
+            return entries
+                .iter()
+                .map(|e| format!("{}:{}", label(e.domain), e.path))
+                .collect();
+        }
+    };
+    conflicting(entries, &changed)
+}
+
 const ANDROMEDA: &str = "andromeda";
 const LISA: &str = "lisa";
 
@@ -351,23 +400,7 @@ fn update_factory(
         Ok(Some(old)) => old.changed(index),
         Ok(None) | Err(_) => index.paths(),
     };
-    // An entry conflicts with a changed factory path at it, below it (a
-    // whiteout or put over a directory the image changed), or above it (a
-    // directory of the overlay the image turned into a file, §9 #2).
-    let conflicts: Vec<String> = manifest
-        .entries
-        .iter()
-        .filter(|e| {
-            let domain = label(e.domain);
-            changed.iter().any(|(l, path)| {
-                l == domain
-                    && (*path == e.path
-                        || path.starts_with(&format!("{}/", e.path))
-                        || e.path.starts_with(&format!("{path}/")))
-            })
-        })
-        .map(|e| format!("{}:{}", label(e.domain), e.path))
-        .collect();
+    let conflicts = conflicting(&manifest.entries, &changed);
     let digest = index.digest();
     // The overlay is carried over unchanged, and so is its review flag
     // (§4.9): content from a tainted session stays on the review list.

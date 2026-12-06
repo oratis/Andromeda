@@ -1345,7 +1345,7 @@ fn the_observation_period_ends_in_due_unless_marked() {
     home.apply(&p).unwrap();
     let written = home.store.meta(g(2)).unwrap().created_at;
     assert_eq!(
-        observation(&home.store, written, 30).unwrap(),
+        observation(&home.store, written, 30, written).unwrap(),
         Observation::Watching {
             generation: g(2),
             until: written + chrono::Duration::minutes(30),
@@ -1353,31 +1353,100 @@ fn the_observation_period_ends_in_due_unless_marked() {
     );
     let later = written + chrono::Duration::minutes(30);
     assert_eq!(
-        observation(&home.store, later, 30).unwrap(),
+        observation(&home.store, later, 30, written).unwrap(),
         Observation::Due(g(2))
     );
-    andromeda_harness::apply::mark_good(&home.store, g(2), later).unwrap();
+    // #244 review, minor 5: time switched off does not count. A daemon
+    // that started two hours after the generation was written watches it
+    // for the whole period from its own start.
+    let restarted = written + chrono::Duration::hours(2);
     assert_eq!(
-        observation(&home.store, later, 30).unwrap(),
+        observation(
+            &home.store,
+            restarted + chrono::Duration::minutes(5),
+            30,
+            restarted
+        )
+        .unwrap(),
+        Observation::Watching {
+            generation: g(2),
+            until: restarted + chrono::Duration::minutes(30),
+        }
+    );
+    andromeda_harness::apply::mark_observed(&home.store, g(2), later).unwrap();
+    assert_eq!(
+        observation(&home.store, later, 30, written).unwrap(),
         Observation::Good
     );
 }
 
+/// #244 review, blocker: the end of an observation period marks good but
+/// keeps the review flag; only a human (`mark_good`) clears it. A rollback
+/// to a generation still under review keeps its flag too (minor 2).
+#[test]
+fn only_a_human_clears_the_review_flag() {
+    let home = Home::new();
+    let p = home.propose(1, &[put("lisa", "skills/a/SKILL.md", b"a\n")]);
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: true,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    acknowledge(&home.layout, &change).unwrap();
+    andromeda_harness::apply::mark_observed(&home.store, g(2), Utc::now()).unwrap();
+    let meta = home.store.meta(g(2)).unwrap();
+    assert!(meta.marked_good_at.is_some() && meta.tainted);
+    assert_eq!(home.store.pointers().unwrap().good, Some(g(2)));
+    // A rollback back to it, from a later change, keeps the flag.
+    home.apply(&home.propose(2, &[put("lisa", "skills/a/SKILL.md", b"b\n")]))
+        .unwrap();
+    rollback_to(&home, 2).unwrap();
+    assert!(home.store.meta(g(4)).unwrap().tainted);
+    // A human looks and clears it.
+    andromeda_harness::apply::mark_good(&home.store, g(2), Utc::now()).unwrap();
+    assert!(!home.store.meta(g(2)).unwrap().tainted);
+}
+
 #[test]
 fn the_fallback_at_start_goes_back_to_good_once() {
-    use andromeda_harness::apply::{Fallback, fallback_at_start};
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
     let home = two_changes();
-    let fallback =
-        |crash| fallback_at_start(&home.store, &home.layout, crash, Utc::now(), &NoPackages);
-    assert_eq!(fallback(false).unwrap(), Fallback::NotNeeded);
+    let fallback = |safe_mode: Option<SafeMode>| {
+        fallback_at_start(&home.store, &home.layout, safe_mode.as_ref(), Utc::now())
+    };
+    let failing = Some(SafeMode::default());
+    assert_eq!(fallback(None).unwrap(), Fallback::NotNeeded);
     // The factory generation is good from the start.
     assert_eq!(home.store.pointers().unwrap().good, Some(g(1)));
     andromeda_harness::apply::mark_good(&home.store, g(2), Utc::now()).unwrap();
-    let Fallback::RolledBack(applied) = fallback(true).unwrap() else {
+    // F07: not again for a generation a fallback was made for, nor after
+    // one failed.
+    for done in [
+        SafeMode {
+            attempted_for: Some(g(3)),
+            failed: false,
+        },
+        SafeMode {
+            attempted_for: Some(g(1)),
+            failed: true,
+        },
+    ] {
+        assert_eq!(fallback(Some(done)).unwrap(), Fallback::AlreadyFellBack);
+    }
+    let Fallback::RolledBack(applied) = fallback(failing).unwrap() else {
         panic!("no rollback");
     };
     acknowledge(&home.layout, &applied.change).unwrap();
-    assert_eq!(applied.generation, g(4));
+    assert_eq!((applied.previous, applied.generation), (g(3), g(4)));
     let meta = home.store.meta(g(4)).unwrap();
     assert_eq!(
         (meta.source, meta.proposer.as_str()),
@@ -1385,9 +1454,78 @@ fn the_fallback_at_start_goes_back_to_good_once() {
     );
     assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
     // Still crashing: F07 tries once, then leaves it to the operator.
-    assert_eq!(fallback(true).unwrap(), Fallback::AlreadyFellBack);
+    assert_eq!(fallback(failing).unwrap(), Fallback::AlreadyFellBack);
     assert_eq!(home.current(), g(4));
     // A current generation marked good is not replaced.
     andromeda_harness::apply::mark_good(&home.store, g(4), Utc::now()).unwrap();
-    assert_eq!(fallback(true).unwrap(), Fallback::CurrentIsGood);
+    assert_eq!(fallback(failing).unwrap(), Fallback::CurrentIsGood);
+}
+
+/// #244 review, minor 7: a fallback leaves packages alone (T10, F07 §4.4):
+/// `good` declaring other packages than `current` does not stop it, even
+/// on a deployment without a package channel.
+#[test]
+fn a_fallback_leaves_packages_alone() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    let home = Home::new();
+    let packages = b"schema = 1\n\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let step = Recording::default();
+    home.apply_with(
+        &home.propose(1, &[put("andromeda", "packages.toml", packages)]),
+        &step,
+    )
+    .unwrap();
+    let Fallback::RolledBack(applied) = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+    )
+    .unwrap() else {
+        panic!("no rollback");
+    };
+    acknowledge(&home.layout, &applied.change).unwrap();
+    assert_eq!(applied.generation, g(3));
+    assert_eq!(
+        step.seen.borrow().len(),
+        1,
+        "only the change ran the package step"
+    );
+}
+
+/// #244 review, minor 8 and NOTEs: a rollback to a generation made on an
+/// earlier factory layer carries its overlay onto the layer installed now
+/// and lists the conflicts; content equal to the current is nothing to roll
+/// back to.
+#[test]
+fn a_rollback_lands_on_the_factory_layer_installed_now() {
+    let home = Home::new();
+    home.apply(&home.propose(
+        1,
+        &[put("andromeda", "harness.toml", b"schema = 1\n# two\n")],
+    ))
+    .unwrap();
+    home.apply(&home.propose(2, &[delete("andromeda", "harness.toml")]))
+        .unwrap();
+    // A new image changes harness.toml under generation 2's overlay.
+    fs::write(
+        home.layout.view.factory_harness.join("harness.toml"),
+        "schema = 1\n# new image\n",
+    )
+    .unwrap();
+    let started = ensure_active(&home.store, &home.layout.view, Utc::now()).unwrap();
+    let now_layer = home.store.manifest(started.current).unwrap().factory_digest;
+    let applied = rollback_to(&home, 2).unwrap();
+    let manifest = home.store.manifest(applied.generation).unwrap();
+    assert_eq!(manifest.factory_digest, now_layer);
+    assert_eq!(
+        home.store
+            .meta(applied.generation)
+            .unwrap()
+            .factory_conflicts,
+        ["andromeda:harness.toml"]
+    );
+    // Generation 2's overlay again: the current one has it already.
+    let err = rollback_to(&home, 2).unwrap_err();
+    assert_eq!(err.code(), "nothing_to_roll_back", "{err}");
 }

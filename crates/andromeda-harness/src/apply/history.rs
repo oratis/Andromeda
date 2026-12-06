@@ -3,14 +3,19 @@
 //!
 //! A rollback never moves `current` backwards: it writes generation N+1
 //! whose overlay is that of the target, with the factory layer installed
-//! now, and activates it like any change (§4.8 steps 4–7; verification is
+//! now, and activates it like any change (§4.8 steps 3–7; verification is
 //! T08-9's). Generation numbers only grow, so history stays complete.
 
 use andromeda_core::{ChangeId, GenerationId};
 use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
 
-use super::{Applied, ApplyError, ApplyLayout, Current, PackageStep, activate_new};
-use crate::store::{GenerationStore, Manifest, Meta, Source, StoreError};
+use super::{
+    Applied, ApplyError, ApplyLayout, Current, PackageFailure, PackageRun, PackageStep,
+    activate_new,
+};
+use crate::PackageDiff;
+use crate::store::{GenerationStore, Manifest, Meta, Source, StoreError, StoreLock};
 
 /// `POST /v2/generations/rollback` (operator, host) and the fallback at
 /// start.
@@ -22,41 +27,58 @@ pub struct Rollback<'a> {
     pub now: DateTime<Utc>,
 }
 
-fn known(store: &GenerationStore, generation: GenerationId) -> Result<(), ApplyError> {
+/// With the lock held: the generation exists.
+fn known(
+    store: &GenerationStore,
+    _lock: &StoreLock,
+    generation: GenerationId,
+) -> Result<Meta, ApplyError> {
     match store.meta(generation) {
-        Ok(_) => Ok(()),
+        Ok(meta) => Ok(meta),
         Err(StoreError::NotFound(_)) => Err(ApplyError::UnknownGeneration(generation)),
         Err(err) => Err(err.into()),
     }
 }
 
 /// Make the content of `rollback.to` current again as generation N+1.
+/// The new generation keeps the target's review flag (§4.9: content from a
+/// tainted session stays on the review list until a human clears it), and
+/// lists as factory conflicts what the factory layer changed under the
+/// target's overlay since it was made.
 ///
 /// # Errors
 /// `generation_unknown` when the target does not exist (or was pruned),
-/// `nothing_to_roll_back` when it is current, a corrupt target, and the
-/// errors of an activation ([`super::apply`]).
+/// `nothing_to_roll_back` when it is current or has the same overlay on
+/// the same factory layer, a corrupt target, and the errors of an
+/// activation ([`super::apply`]).
 pub fn rollback(
     store: &GenerationStore,
     layout: &ApplyLayout,
     rollback: &Rollback<'_>,
     packages: &dyn PackageStep,
 ) -> Result<Applied, ApplyError> {
-    known(store, rollback.to)?;
     let lock = store.lock()?;
+    super::no_journal(layout)?;
+    let target_meta = known(store, &lock, rollback.to)?;
     let current = store
         .pointers()?
         .current
         .ok_or_else(|| StoreError::Invalid("no current generation".into()))?;
-    if current == rollback.to {
-        return Err(ApplyError::NothingToRollBack(current));
-    }
     // A target whose objects do not match is corrupt and cannot be used
     // (§4.12).
     store.check(rollback.to)?;
     let base = store.manifest(current)?;
     let target = store.manifest(rollback.to)?;
+    if current == rollback.to || target.entries == base.entries {
+        return Err(ApplyError::NothingToRollBack(current));
+    }
     let generation = store.next_id()?;
+    let factory_conflicts = crate::view::conflicts_between(
+        store,
+        &target.entries,
+        &target.factory_digest,
+        &base.factory_digest,
+    );
     let manifest = Manifest {
         generation,
         // The overlay of the target on the factory layer installed now.
@@ -70,11 +92,11 @@ pub fn rollback(
         source: Source::Rollback { to: rollback.to },
         proposer: rollback.proposer.to_owned(),
         session: None,
-        tainted: false,
+        tainted: target_meta.tainted,
         classification: None,
         title: format!("roll back to generation {}", rollback.to),
         verify: None,
-        factory_conflicts: Vec::new(),
+        factory_conflicts,
         marked_good_at: None,
     };
     activate_new(
@@ -92,9 +114,9 @@ pub fn rollback(
     )
 }
 
-/// `POST /v2/generations/{n}/mark-good`, and the end of an observation
-/// period: record when, clear the review flag (§4.9), and move `good` to
-/// `generation` unless a newer one is good already.
+/// `POST /v2/generations/{n}/mark-good`, by a human: record when, clear the
+/// review flag (§4.9; only a human may), and move `good` to `generation`
+/// unless a newer one is good already.
 ///
 /// # Errors
 /// `generation_unknown`, or the store cannot be written.
@@ -103,11 +125,36 @@ pub fn mark_good(
     generation: GenerationId,
     now: DateTime<Utc>,
 ) -> Result<(), ApplyError> {
-    known(store, generation)?;
+    mark(store, generation, now, true)
+}
+
+/// The end of an observation period without a critical service in
+/// `Failed` (§4.10): as [`mark_good`], but the review flag stays. Only a
+/// human clears it: a tainted generation that ran quietly for half an hour
+/// is still for a human to look at.
+///
+/// # Errors
+/// As [`mark_good`].
+pub fn mark_observed(
+    store: &GenerationStore,
+    generation: GenerationId,
+    now: DateTime<Utc>,
+) -> Result<(), ApplyError> {
+    mark(store, generation, now, false)
+}
+
+fn mark(
+    store: &GenerationStore,
+    generation: GenerationId,
+    now: DateTime<Utc>,
+    reviewed: bool,
+) -> Result<(), ApplyError> {
     let lock = store.lock()?;
-    let mut meta = store.meta(generation)?;
+    let mut meta = known(store, &lock, generation)?;
     meta.marked_good_at = Some(meta.marked_good_at.unwrap_or(now));
-    meta.tainted = false;
+    if reviewed {
+        meta.tainted = false;
+    }
     store.update_meta(&lock, &meta)?;
     if store.pointers()?.good.is_none_or(|good| good < generation) {
         store.set_good(&lock, generation)?;
@@ -125,10 +172,10 @@ pub fn set_pin(
     generation: GenerationId,
     pinned: bool,
 ) -> Result<(), ApplyError> {
-    if pinned {
-        known(store, generation)?;
-    }
     let lock = store.lock()?;
+    if pinned {
+        known(store, &lock, generation)?;
+    }
     let mut set = store.pointers()?.pinned;
     let changed = if pinned {
         set.insert(generation)
@@ -147,18 +194,21 @@ pub enum Observation {
     /// Marked good already, by hand or earlier.
     Good,
     /// Watched until `until`; then, without a critical service in `Failed`
-    /// meanwhile, the daemon calls [`mark_good`].
+    /// meanwhile, the daemon calls [`mark_observed`].
     Watching {
         generation: GenerationId,
         until: DateTime<Utc>,
     },
-    /// The period is over: mark it good unless a critical service failed.
+    /// The period is over: mark it observed unless a critical service
+    /// failed.
     Due(GenerationId),
 }
 
 /// The observation state of `current`, with `harness.toml`'s
-/// `[generations] auto_mark_good_after_minutes`. The period starts when the
-/// generation was written (it becomes current moments later).
+/// `[generations] auto_mark_good_after_minutes`. The period counts only
+/// time the daemon ran: it starts when the generation was written, or when
+/// this daemon started (`started_at`), whichever is later, so time switched
+/// off does not count as time without failures.
 ///
 /// # Errors
 /// The store cannot be read or has no current generation.
@@ -166,6 +216,7 @@ pub fn observation(
     store: &GenerationStore,
     now: DateTime<Utc>,
     after_minutes: u32,
+    started_at: DateTime<Utc>,
 ) -> Result<Observation, ApplyError> {
     let current = store
         .pointers()?
@@ -175,7 +226,7 @@ pub fn observation(
     if meta.marked_good_at.is_some() {
         return Ok(Observation::Good);
     }
-    let until = meta.created_at + Duration::minutes(i64::from(after_minutes));
+    let until = meta.created_at.max(started_at) + Duration::minutes(i64::from(after_minutes));
     Ok(if now >= until {
         Observation::Due(current)
     } else {
@@ -186,41 +237,81 @@ pub fn observation(
     })
 }
 
+/// What `kernel/safe-mode` (F07 §5.1, written by the daemon) says about a
+/// fallback already tried.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SafeMode {
+    /// `auto_rollback.attempted_for`: the generation a fallback was made
+    /// for.
+    pub attempted_for: Option<GenerationId>,
+    /// `auto_rollback.result == "failed"`: the fallback did not help (its
+    /// verification failed). F07 §4.3 step 3: stay in safe mode.
+    pub failed: bool,
+}
+
 /// What the fallback at start did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fallback {
-    /// The last run did not end in a crash loop of a critical service.
+    /// The last run did not end with a critical service failing.
     NotNeeded,
     /// `current` is marked good: falling back would not help (F07's safe
     /// mode takes over).
     CurrentIsGood,
     /// No generation was ever marked good.
     NoGood,
-    /// `current` is already a rollback to `good`: F07 tries once, then the
-    /// service stays `Failed` for the operator. Falling back again at every
-    /// start would only pile up generations.
+    /// A fallback was already tried for `current`, or it failed, or
+    /// `current` is itself a fallback to `good`: F07 tries once, then the
+    /// service stays `Failed` for the operator.
     AlreadyFellBack,
-    /// `good` was activated again as a new generation.
+    /// `good` was activated again as a new generation. The daemon records
+    /// `auto_rollback.attempted_for = previous` in `kernel/safe-mode`, then
+    /// verifies.
     RolledBack(Box<Applied>),
 }
 
-/// At start (§4.10): when the last run left a critical service in a crash
-/// loop (`crash_loop`, T04's marker) and `current` is not marked good,
-/// activate the `good` generation again (a rollback with proposer
-/// `system`).
+/// A fallback does not touch packages (T10: a rescue rollback leaves them;
+/// F07 §4.4: packages never stop a start). The new generation's
+/// `packages.toml` is the good one's; what is installed stays until the
+/// next change or `--apply-apt`.
+struct LeavePackages;
+
+impl PackageStep for LeavePackages {
+    fn run(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &PackageDiff,
+    ) -> Result<PackageRun, PackageFailure> {
+        Ok(PackageRun(
+            json!({"skipped": "a fallback leaves the packages as they are"}),
+        ))
+    }
+
+    fn undo(&self, _: &ChangeId, _: GenerationId, _: &PackageRun) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// At start (§4.10, F07 §4.1, §4.3): when the daemon found a critical
+/// service failing (`safe_mode`: the safe-mode marker, or three starts of
+/// the same generation that did not finish) and `current` is not marked
+/// good, activate the `good` generation again: a rollback with proposer
+/// `system` that leaves packages alone. Once per generation: not again for
+/// one a fallback was already made for, nor after a fallback failed.
 ///
 /// # Errors
-/// As [`rollback`].
+/// As [`rollback`]. `drift_pending` means LISA wrote tracked content the
+/// drift scan (T08-13) has not handled: the daemon runs it, then tries
+/// again.
 pub fn fallback_at_start(
     store: &GenerationStore,
     layout: &ApplyLayout,
-    crash_loop: bool,
+    safe_mode: Option<&SafeMode>,
     now: DateTime<Utc>,
-    packages: &dyn PackageStep,
 ) -> Result<Fallback, ApplyError> {
-    if !crash_loop {
+    let Some(safe_mode) = safe_mode else {
         return Ok(Fallback::NotNeeded);
-    }
+    };
     let pointers = store.pointers()?;
     let current = pointers
         .current
@@ -232,7 +323,10 @@ pub fn fallback_at_start(
     let Some(good) = pointers.good.filter(|g| *g != current) else {
         return Ok(Fallback::NoGood);
     };
-    if meta.source == (Source::Rollback { to: good }) {
+    if safe_mode.failed
+        || safe_mode.attempted_for == Some(current)
+        || meta.source == (Source::Rollback { to: good })
+    {
         return Ok(Fallback::AlreadyFellBack);
     }
     let applied = rollback(
@@ -243,7 +337,7 @@ pub fn fallback_at_start(
             proposer: "system",
             now,
         },
-        packages,
+        &LeavePackages,
     )?;
     Ok(Fallback::RolledBack(Box::new(applied)))
 }
