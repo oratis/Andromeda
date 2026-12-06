@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError, RwLock};
 use std::time::Duration;
 
-use andromeda_core::{ProviderId, Usage};
+use andromeda_core::{Principal, ProviderId, Usage};
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Response};
 use serde_json::{Value, json};
@@ -187,6 +187,17 @@ struct Charge {
     permits: [OwnedSemaphorePermit; 2],
 }
 
+/// Whether a probe by `caller` must pass G11 as a route would. Only the
+/// people and the kernel skip it (T05 §4.11.3): an allowlist, so any other
+/// caller is admitted as a route (#210 re-review).
+#[must_use]
+pub fn probe_admits_as_route(caller: Principal) -> bool {
+    !matches!(
+        caller,
+        Principal::Operator | Principal::Host | Principal::Kernel
+    )
+}
+
 impl Metering {
     #[must_use]
     pub fn new(
@@ -319,7 +330,24 @@ impl Metering {
             .clone()
     }
 
+    /// A provider probe (T05 §4.11.3, T05-12), metered as an unattributed
+    /// request: budgets (G12), permits (G13), the ledger and the audit as
+    /// for any request, but no route admission (G11), since `keys add`
+    /// and T08's route check probe models no route names yet.
+    pub async fn probe(&self, admitted: Admitted, caller: Principal) -> Response<GatewayBody> {
+        self.meter_as(admitted, Some(caller)).await
+    }
+
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
+        self.meter_as(admitted, None).await
+    }
+
+    /// `probe` is the caller of a probe; `None` for LISA's requests.
+    async fn meter_as(
+        &self,
+        admitted: Admitted,
+        probe: Option<Principal>,
+    ) -> Response<GatewayBody> {
         self.start_settling();
         self.audit.start();
         let request_id = Uuid::new_v4();
@@ -327,14 +355,14 @@ impl Metering {
         // review): every request past G4 has its `model.request`.
         let mut abandoned = Abandoned {
             audit: Arc::clone(&self.audit),
-            request: Some(audit_of(&admitted, request_id)),
+            request: Some(audit_of(&admitted, request_id, probe)),
         };
-        let admitted_now = self.admit(&admitted).await;
+        let admitted_now = self.admit(&admitted, probe).await;
         abandoned.request = None;
         match admitted_now {
-            Ok(charge) => self.send(admitted, request_id, charge).await,
+            Ok(charge) => self.send(admitted, request_id, charge, probe).await,
             Err(refusal) => {
-                let mut audit = audit_of(&admitted, request_id);
+                let mut audit = audit_of(&admitted, request_id, probe);
                 audit.status = Some(refusal.status);
                 audit.outcome = "refused";
                 audit.error = Some(refusal.code);
@@ -399,8 +427,16 @@ impl Metering {
         });
     }
 
-    /// G10–G13.
-    async fn admit(&self, admitted: &Admitted) -> Result<Charge, Refusal> {
+    /// G10–G13. A probe skips G10 (it is unattributed); G11 (route
+    /// admission) only for the operator, the host and the kernel, whose
+    /// probes (`keys add`, T08's `model.route` check) ask about models no
+    /// route names yet. The harness's probes are admitted like its requests
+    /// (#210 review).
+    async fn admit(
+        &self,
+        admitted: &Admitted,
+        probe: Option<Principal>,
+    ) -> Result<Charge, Refusal> {
         if self.audit.failed() {
             // 503 as for every audited operation (T04 §4.12).
             return Err(Refusal::new(
@@ -418,8 +454,18 @@ impl Metering {
             )
             .with_reason("ledger_unavailable"));
         }
-        let attribution = attribute(admitted)?;
-        admit_model(admitted)?;
+        let attribution = if let Some(caller) = probe {
+            if probe_admits_as_route(caller) {
+                admit_model(admitted)?;
+            }
+            Attribution::Unattributed {
+                label: admitted.token.label,
+            }
+        } else {
+            let attribution = attribute(admitted)?;
+            admit_model(admitted)?;
+            attribution
+        };
         let origin = budget::origin_of(&admitted.token);
         let in_flight = if admitted.target.kind == RouteKind::Auxiliary {
             None
@@ -502,6 +548,7 @@ impl Metering {
         admitted: Admitted,
         request_id: Uuid,
         charge: Charge,
+        probe: Option<Principal>,
     ) -> Response<GatewayBody> {
         let models = Arc::clone(&admitted.models);
         let settle = Settle {
@@ -513,7 +560,7 @@ impl Metering {
             ledger_failed: Arc::clone(&self.ledger_failed),
             clock: Arc::clone(&self.clock),
             audit: Arc::clone(&self.audit),
-            request: audit_of(&admitted, request_id),
+            request: audit_of(&admitted, request_id, probe),
         };
         let make_tap: MakeTap = Box::new(move |request| {
             Box::new(UsageTap::for_request(
@@ -631,8 +678,9 @@ impl Drop for Abandoned {
 }
 
 /// What the audit knows of a request before it is answered.
-fn audit_of(admitted: &Admitted, request_id: Uuid) -> RequestAudit {
+fn audit_of(admitted: &Admitted, request_id: Uuid, probe: Option<Principal>) -> RequestAudit {
     RequestAudit {
+        principal: probe,
         request_id: Some(request_id.to_string()),
         provider: Some(admitted.provider.id.to_string()),
         model: admitted.prepared.model.clone(),

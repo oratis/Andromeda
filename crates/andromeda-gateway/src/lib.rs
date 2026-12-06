@@ -36,6 +36,7 @@
 pub mod audit;
 pub mod config;
 pub mod meter;
+pub mod probe;
 pub mod proxy;
 pub mod registry;
 pub mod secrets;

@@ -90,7 +90,7 @@ pub(super) struct Scope {
 pub(super) fn origin_of(token: &TokenMatch) -> Option<&'static str> {
     match token.label {
         TokenLabel::Heartbeat => Some("heartbeat"),
-        TokenLabel::Lisa => None,
+        TokenLabel::Lisa | TokenLabel::Probe => None,
     }
 }
 
