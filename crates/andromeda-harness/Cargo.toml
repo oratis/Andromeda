@@ -17,6 +17,7 @@ rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 # Same version and features as andromeda-policy and the daemon: no new lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }

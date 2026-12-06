@@ -46,6 +46,9 @@ uuid = { version = "1.16.0", features = ["serde", "v4"] }
 andromeda-mcp = { version = "0.1.0", path = "crates/andromeda-mcp" }
 andromeda-lisa = { version = "0.1.0", path = "integrations/lisa" }
 
+# Unified diffs for harness change previews (T08-12).
+similar = { version = "2.7.0", default-features = false, features = ["text"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

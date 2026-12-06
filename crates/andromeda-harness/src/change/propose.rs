@@ -403,7 +403,7 @@ pub fn effective_operations(
     Ok(out)
 }
 
-fn effective(
+pub(crate) fn effective(
     store: &GenerationStore,
     layout: &Layout,
     manifest: &Manifest,

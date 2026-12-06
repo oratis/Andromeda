@@ -565,6 +565,18 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 文本文件给统一差异格式，单文件差异超过 64 KiB 时截断并标注；二进制只给大小与摘要。
 
+**实现（T08-12）**：[`change/preview.rs`](../../../crates/andromeda-harness/src/change/preview.rs)，测试在 [`tests/preview.rs`](../../../crates/andromeda-harness/tests/preview.rs)。差异由 `similar` crate 生成。
+
+- **`preview(store, layout, proposal)`**：以基础代际的生效内容为“旧”。
+- **文本与二进制**：不含 NUL 且是合法 UTF-8 的才算文本，给统一差异。新建文件的旧端写作 `/dev/null`，删除文件的新端写作 `/dev/null`。权限位变化时在差异前加 `old mode` / `new mode` 两行；没有内容变化的操作也给出头部，仍然看得到。二进制给新内容的大小与摘要。
+- **截断**：单文件差异超过 64 KiB 时在行边界截断，标注 `truncated: true` 并在末尾写明。
+- **`effects`**：
+  - `restarts` 按 §4.8 的重载表：钩子、LISA 配置、通道改动重启 `lisa`；每个改动的服务记为 `service:<名>`。
+  - `new_egress`、`new_secret_refs` 取自归类（由 T08-6 填）。
+  - `packages` 按 T08-2 的 `PackagesToml::diff` 给出 `<管理器>:<名>`。
+- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。
+- **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容，格式与预览相同。
+
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
 `GET /v2/changes/{id}`：返回 §4.5 的 `change` 对象，终态时附 `result`（生成的代际号或失败项）。
 `POST /v2/changes/{id}/withdraw`：仅提出者或 operator；终态返回 409。
