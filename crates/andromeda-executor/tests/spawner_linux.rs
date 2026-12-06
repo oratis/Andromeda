@@ -2160,6 +2160,25 @@ fn assert_sandbox_results(result: &Value) {
         result["landlock"],
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     );
+    // #287: where spawns sit. Delegated, every spawn and its `setsid`
+    // descendants are in the spawn's own leaf below the base the helper
+    // reports; not delegated, in the helper's own cgroup.
+    let placement = &result["placement"];
+    let delegated = placement["delegated"] == json!(true);
+    for spawn in placement["spawns"].as_array().unwrap() {
+        assert_eq!(spawn["lines"], 2, "{placement:#}");
+        assert_eq!(spawn["where_expected"], true, "{placement:#}");
+        assert_eq!(spawn["below_base"], delegated, "{placement:#}");
+        assert_eq!(spawn["in_helper_cgroup"], !delegated, "{placement:#}");
+    }
+    summary(&format!(
+        "cgroup placement: {}",
+        if delegated {
+            "every spawn and its setsid descendants in <base>/<pool>/<spawn_id>"
+        } else {
+            "not delegated: spawns stay in the helper's own cgroup"
+        }
+    ));
     let cgroup = &result["cgroup"];
     if let Some(not) = cgroup.get("not_delegated") {
         // CI's root run sets this, so a runner that silently lost the
@@ -2426,6 +2445,66 @@ async fn kill_all_while_starting(client: &SpawnerClient, tool_uid: u32) -> Value
         );
     }
     json!(outcomes)
+}
+
+/// Where spawns sit in the cgroup tree (T06 §4.10.1), which the approval
+/// origin check relies on (#287, F04 §6.2.2). A tool execution and a tool
+/// service each print their own cgroup and that of a `setsid` descendant.
+/// Delegated: both are the spawn's leaf `<base>/<pool>/<spawn_id>`, below
+/// the base the helper reports (`cgroup.base`, as a path under the cgroup2
+/// mount). Not delegated: both are the helper's own cgroup, the same as
+/// anything else started where the helper runs.
+async fn cgroup_placement(client: &SpawnerClient) -> Value {
+    let own = |text: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let caps = client.hello().capabilities.clone().unwrap();
+    let helper_pid = client.hello().helper.pid;
+    let helper =
+        own(&std::fs::read_to_string(format!("/proc/{helper_pid}/cgroup")).unwrap_or_default());
+    let base = caps.cgroup.base.as_ref().and_then(|b| {
+        b.strip_prefix("/sys/fs/cgroup")
+            .ok()
+            .map(|r| format!("/{}", r.display()))
+    });
+    let mut spawns = Vec::new();
+    // Services need a profile that allows them (H5).
+    for (kind, profile, pool) in [
+        (SpawnKind::Exec, "workspace", "exec"),
+        (SpawnKind::Service, "desktop", "services"),
+    ] {
+        let mut placed = request(
+            profile,
+            "sh",
+            &[
+                "-c",
+                "sed -n 's/^0:://p' /proc/self/cgroup; setsid sh -c \"sed -n 's/^0:://p' /proc/self/cgroup\"",
+            ],
+        );
+        placed.kind = kind;
+        placed.label = format!("{pool}:placement");
+        let id = placed.spawn_id;
+        let mut conn = client.spawn(placed).await.unwrap();
+        let c = collect(&mut conn, |_| false).await;
+        let lines: Vec<String> = c.stdout.lines().map(str::to_owned).collect();
+        let expected = match &base {
+            Some(b) if caps.cgroup.delegated => format!("{}/{pool}/{id}", b.trim_end_matches('/')),
+            _ => helper.clone(),
+        };
+        let below_base = base.as_ref().is_some_and(|b| {
+            lines
+                .iter()
+                .all(|l| Path::new(l).starts_with(b) && Path::new(l) != Path::new(b))
+        });
+        spawns.push(json!({"pool": pool, "lines": lines.len(),
+            "where_expected": lines.iter().all(|l| *l == expected),
+            "below_base": below_base,
+            "in_helper_cgroup": lines.iter().all(|l| *l == helper)}));
+    }
+    json!({"delegated": caps.cgroup.delegated, "spawns": spawns})
 }
 
 /// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
@@ -2827,6 +2906,7 @@ async fn scenarios(socket: &Path) -> Value {
     let kill_all = kill_all_scenario(&client).await;
     let kill_all_starting = kill_all_while_starting(&client, caps.accounts.tool.uid).await;
 
+    let placement = cgroup_placement(&client).await;
     let cgroup = if caps.cgroup.delegated {
         cgroup_scenarios(&client).await
     } else {
@@ -2851,7 +2931,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "kernel_control": kernel_control,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "placement": placement, "kill_all": kill_all, "kernel_control": kernel_control,
            "kill_all_starting": kill_all_starting, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
