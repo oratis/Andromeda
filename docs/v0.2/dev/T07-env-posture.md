@@ -139,7 +139,12 @@ pub struct SandboxFacts {                    // andromedad 由 T06 的 HelperCap
     pub backend: String, pub uid_separation: bool, pub features: BTreeSet<SandboxFeature>,
     pub landlock_abi: Option<u8>, pub cgroup_delegated: bool, pub egress_filter: bool,
     pub caps: Vec<String>, pub selftest_failed: Vec<String>, pub namespaces: NamespaceFacts,
+    pub package_channel: Option<PackageChannelFacts>,   // T06 §4.4.3；未报告时缺省，序列化时省略
 }
+pub enum PackageChannelMode { Off, Auto, On }           // `[spawner] allow_root_package_manager`
+pub struct PackageChannelFacts { pub mode: PackageChannelMode, pub available: bool,
+                                 pub withdrawn: Option<PackageChannelWithdrawn> /* 未撤回时省略 */ }
+pub enum PackageChannelWithdrawn { Integrity, IntegrityUnknown }   // T06 的 `ChannelWithdrawn`
 pub enum MountClass { Personal, Ours, System, Other }
 pub struct MountFinding { pub mount_point: PathBuf, pub fstype: String, pub root: String,
                           pub class: MountClass, pub rule: String, pub reliability: Option<Reliability> /* M7 为 None */ }
@@ -147,6 +152,9 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 ```
 
 `SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。`andromedad` 把 T06 的 `HandshakeFacts`（`andromeda-executor` 的 `attest.rs`，T06-13）逐字段搬进 `SandboxFacts`，两者字段同名同义。
+
+`package_channel` 例外，依赖 T06-17（#187）：`HandshakeFacts` 必须带 `root_package_manager`（`PackageManagerReport`，`{mode, available, withdrawn}`），`andromedad` 取其中的 `mode`、`available` 与 `withdrawn` 填 `SandboxFacts.package_channel`（`withdrawn` 与 #187 一致，见下面的 `package_channel_withdrawn`）。通道配置为关闭时报告为 `{mode: off}`，所以带这个字段的助手总能给出值。
+`None` 只表示**没有报告**（#187 之前的助手）：无法判断 `package_channel_detection_only`，T07 不报这个原因，但缺失必须可见（ADR 0007）。doctor 的 `posture.package_channel` 行此时是 warn `unknown`，不是通过（§4.10）。
 
 实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
 
@@ -345,6 +353,8 @@ determined_at = now
 | `no_privileged_helper` | 安全 | 特权助手未连接或握手失败 | `principal_separation = degraded`；`sandbox_backend = none`；执行类请求 503 `sandbox_unavailable` |
 | `uid_separation_unavailable` | 安全 | 助手在线但 `uid_separation = false` 或特征集合里没有 `UidSeparation`，或三个 UID 不满足都已知、两两不同且非 0 | `principal_separation = degraded` |
 | `sandbox_selftest_failed` | 安全 | 助手自检有失败项 | 对应特征缺失；`message` 列出检查名 |
+| `package_channel_detection_only` | 安全 | `kind = personal`，且 root 包管理通道被强制开启（`package_channel.mode = on`）并且可用 | 只是提示：在 T06-18 的挂载命名空间之前，`/etc/passwd` 等锚点只能检测并恢复，不能阻止（T06 §4.4.3）；`auto` 在 personal 姿态下本来就关闭 |
+| `package_channel_withdrawn` | 安全 | `package_channel.withdrawn` 有值，任何姿态 | `message` 是撤回原因：`integrity`（一次运行改了受保护的文件，没能恢复）或 `integrity_unknown`（不知道运行做了什么：工作进程中途死掉而残留进程可能还在，或 journal 不可信；什么都没有恢复）。通道在操作员检查系统、删除 `withdrawn.json` 并重启助手之前不可用（T06 §4.4.3） |
 | `landlock_unavailable` | 安全 | 助手在线而特征集合里没有 `Landlock` | 没有文件系统纵深防御；也没有 `PersonalDataHidden` |
 | `seccomp_unavailable` | 安全 | 助手在线而特征集合里没有 `Seccomp` | 没有系统调用过滤 |
 | `personal_data_unhidden` | 安全 | `kind = personal`，且特征集合里没有 `PersonalDataHidden`（挂载表读不到、有 M0 挂载或 `personal_mounts` 为空时 §4.5 已去掉它） | 个人数据对工具可见；T01 规则下 L2 不满足 |
@@ -474,6 +484,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
+| `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回，`message` 为 `integrity` 或 `integrity_unknown`，doctor 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置 |
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 
@@ -484,7 +495,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 31.3 GiB）
 个人数据   无
 降级       无
-姿态检查 8 项：8 通过
+姿态检查 9 项：9 通过
 ```
 
 **(b) 受限的容器平台**（Docker 默认能力：有 `SETUID`/`SETGID`/`KILL`，没有 `NET_ADMIN`；cgroup 只读；宿主内核 6.1）：
@@ -496,7 +507,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）
 个人数据   无
 降级       egress_not_enforced、cgroup_not_delegated、landlock_abi_limited
-姿态检查 8 项：6 通过，2 警告
+姿态检查 9 项：7 通过，2 警告
   ! posture.egress：出网只是协作式。给容器加 CAP_NET_ADMIN 后重启可改为内核级强制
   ! posture.limits：cgroup 未委派，单次执行的内存上限不生效（只有进程数的账户级上限）
 ```
@@ -512,7 +523,8 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
   {"name":"posture.limits","status":"warn","message":"cgroup_not_delegated"},
   {"name":"posture.resources","status":"pass","message":"2000m / 6.0 GiB"},
   {"name":"posture.personal_data","status":"pass","message":"none"},
-  {"name":"posture.harness","status":"pass","message":"sandbox"}]
+  {"name":"posture.harness","status":"pass","message":"sandbox"},
+  {"name":"posture.package_channel","status":"pass","message":"auto"}]
 ```
 
 **(c) macOS guest，用户共享了一个目录**（Virtualization.framework VM、systemd、virtiofs 共享挂在 `/mnt/host/Projects`；挂载点约定待 T14 确定）：
@@ -524,7 +536,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 限额       CPU 2000m（在线 CPU）· 内存 5.8 GiB（MemTotal）
 个人数据   /mnt/host/Projects（virtiofs，共享目录）· 已对工具隐藏
 降级       无
-姿态检查 8 项：8 通过
+姿态检查 9 项：9 通过
 ```
 
 (c) 里 `kind = personal` 不是降级而是事实，原因在 `explain.kind_reasons = ["personal_mounts_present"]`。工具执行因 `PersonalDataHidden` 仍满足 L2（T01 §4.9 规则 2）；要让 agent 访问共享目录，需要人批准或操作员直接授予（T02 §4.9 第 3 条）。

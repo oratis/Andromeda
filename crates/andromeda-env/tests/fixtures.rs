@@ -285,6 +285,7 @@ fn sandbox(helper: &Helper) -> SandboxFacts {
             mount: false,
             network: false,
         },
+        package_channel: None,
     }
 }
 

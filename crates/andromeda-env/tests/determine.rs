@@ -18,7 +18,8 @@ use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
     EnvReport, IdentityFinding, KernelFinding, LimitSource, MountClass, MountFinding, OsInfo,
-    Platform, Reliability, UsernsFinding,
+    PackageChannelFacts, PackageChannelMode, PackageChannelWithdrawn, Platform, Reliability,
+    UsernsFinding,
 };
 use andromeda_env::{EnvProbe, LinuxProbe, ProbeContext, determine};
 use chrono::{DateTime, Utc};
@@ -69,6 +70,8 @@ fn the_registry_is_locked() {
         ("landlock_unavailable", Severity::Security),
         ("no_machine_boundary", Severity::Security),
         ("no_privileged_helper", Severity::Security),
+        ("package_channel_detection_only", Severity::Security),
+        ("package_channel_withdrawn", Severity::Security),
         ("personal_data_unhidden", Severity::Security),
         ("resources_below_minimum", Severity::Resource),
         ("sandbox_selftest_failed", Severity::Security),
@@ -1242,4 +1245,135 @@ fn a_declared_path_that_cannot_be_hidden_withholds_personal_data_hidden() {
             "{path}"
         );
     }
+}
+
+/// `allow_root_package_manager = true` forces the root package channel on
+/// even in a personal posture. Until T06-18, files like /etc/passwd are
+/// then only detected and restored, so the posture says so (T06 §4.4.3).
+/// `auto` is off in a personal posture, and a disposable one has nothing
+/// personal to protect.
+#[test]
+fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
+    let personal = PostureConfig {
+        deploy: DeployPosture {
+            force_personal: true,
+            ..DeployPosture::default()
+        },
+        ..PostureConfig::default()
+    };
+    let with = |mode, available| {
+        let mut report = capable();
+        report.sandbox.as_mut().unwrap().package_channel = Some(PackageChannelFacts {
+            mode,
+            available,
+            withdrawn: None,
+        });
+        report
+    };
+    let flagged = |report: &EnvReport, cfg: &PostureConfig| {
+        codes(report, cfg).contains(&"package_channel_detection_only".to_owned())
+    };
+    assert!(flagged(&with(PackageChannelMode::On, true), &personal));
+    for (mode, available) in [
+        (PackageChannelMode::On, false),
+        (PackageChannelMode::Auto, true),
+        (PackageChannelMode::Off, false),
+    ] {
+        assert!(
+            !flagged(&with(mode, available), &personal),
+            "{mode:?} {available}"
+        );
+    }
+    assert!(!flagged(
+        &with(PackageChannelMode::On, true),
+        &PostureConfig::default()
+    ));
+    assert!(!flagged(&capable(), &personal));
+    // The facts are optional on the wire: absent stays absent.
+    let json = serde_json::to_value(&capable().sandbox).unwrap();
+    assert!(json.get("package_channel").is_none());
+    // Present, they have the shape of T06-17's `root_package_manager`
+    // report (`PackageManagerReport`), both ways (#188 review).
+    let on = with(PackageChannelMode::On, true);
+    let json = serde_json::to_value(&on.sandbox).unwrap();
+    assert_eq!(
+        json["package_channel"],
+        serde_json::json!({"mode": "on", "available": true})
+    );
+    for (wire, mode) in [
+        ("off", PackageChannelMode::Off),
+        ("auto", PackageChannelMode::Auto),
+        ("on", PackageChannelMode::On),
+    ] {
+        let facts: PackageChannelFacts =
+            serde_json::from_value(serde_json::json!({"mode": wire, "available": false})).unwrap();
+        assert_eq!(
+            facts,
+            PackageChannelFacts {
+                mode,
+                available: false,
+                withdrawn: None,
+            }
+        );
+    }
+    assert!(
+        serde_json::from_value::<PackageChannelFacts>(
+            serde_json::json!({"mode": "on", "available": true, "extra": 1})
+        )
+        .is_err()
+    );
+}
+
+/// #188 and #187 agree: a withdrawn channel reaches the facts, and the
+/// posture names why in any posture, so `doctor` can show "integrity
+/// unknown" (T06 §4.4.3).
+#[test]
+fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
+    let with = |withdrawn| {
+        let mut report = capable();
+        report.sandbox.as_mut().unwrap().package_channel = Some(PackageChannelFacts {
+            mode: PackageChannelMode::Auto,
+            available: false,
+            withdrawn,
+        });
+        report
+    };
+    for (withdrawn, detail) in [
+        (PackageChannelWithdrawn::Integrity, "integrity"),
+        (
+            PackageChannelWithdrawn::IntegrityUnknown,
+            "integrity_unknown",
+        ),
+    ] {
+        let decision = determine(&with(Some(withdrawn)), &PostureConfig::default(), now());
+        let found = decision
+            .posture
+            .degraded
+            .iter()
+            .find(|r| r.code == "package_channel_withdrawn")
+            .unwrap_or_else(|| panic!("{withdrawn:?}: {:?}", decision.posture.degraded));
+        assert_eq!(found, &reason("package_channel_withdrawn", Some(detail)));
+    }
+    assert!(
+        !codes(&with(None), &PostureConfig::default())
+            .contains(&"package_channel_withdrawn".to_owned())
+    );
+    // The wire shape of T06's `root_package_manager`, both ways; absent
+    // when not withdrawn.
+    let json = serde_json::to_value(&with(Some(PackageChannelWithdrawn::IntegrityUnknown)).sandbox)
+        .unwrap();
+    assert_eq!(
+        json["package_channel"],
+        serde_json::json!({"mode": "auto", "available": false, "withdrawn": "integrity_unknown"})
+    );
+    let json = serde_json::to_value(&with(None).sandbox).unwrap();
+    assert_eq!(
+        json["package_channel"],
+        serde_json::json!({"mode": "auto", "available": false})
+    );
+    let facts: PackageChannelFacts = serde_json::from_value(
+        serde_json::json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
+    )
+    .unwrap();
+    assert_eq!(facts.withdrawn, Some(PackageChannelWithdrawn::Integrity));
 }
