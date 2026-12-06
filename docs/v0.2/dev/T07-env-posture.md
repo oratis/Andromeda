@@ -484,9 +484,10 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
+| `posture.lisa_web` | 没有 `lisa_web_loopback_trusted` | — | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
 | `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回，`message` 为 `integrity` 或 `integrity_unknown`，doctor 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置 |
 
-现状（T10-6，#245 评审后）：九项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。上面的 6 行姿态块排版还没有（T07-11 余下部分）。
+现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。上面的 6 行姿态块排版还没有（T07-11 余下部分）。
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 

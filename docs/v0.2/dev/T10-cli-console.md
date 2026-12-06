@@ -318,11 +318,11 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 - `--json` 的形状：`{"cli_version","health":{…},"whoami":{…},"posture":{…},"services":{…},"providers":[…],"checks":[{"name","status","message"}]}`，
   其中各子对象就是对应端点的响应体。
 
-现状（T10-6，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs)）：`doctor [--strict]` 已实现，检查项与判定按 F06 §3.1 的表，姿态部分按 T07 §4.10 拆成九项 `posture.*`
-（`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.package_channel`、
+现状（T10-6，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs)）：`doctor [--strict]` 已实现，检查项与判定按 F06 §3.1 的表，姿态部分按 T07 §4.10 拆成十项 `posture.*`（第十项 `posture.lisa_web` 随 T11-10）
+（`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
 `sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`cli_path`、`approval_provenance`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
 - **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明），最后一行是各状态的计数，
-  不是上面示例里的分节排版，也不是 T07 §4.10 的 6 行姿态块（姿态以九项检查的说明呈现，T07-11 的块式排版留待以后）；名称不翻译，说明随 `--lang`。
+  不是上面示例里的分节排版，也不是 T07 §4.10 的 6 行姿态块（姿态以十项检查的说明呈现，T07-11 的块式排版留待以后）；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
   harness 未在沙箱中（`harness_unsandboxed`）、包管理通道撤回（`package_channel_withdrawn`）都是 `fail`；撤回按 #187/#188 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置
   （状态卷的同级目录 `<home>-sandbox`）。`GET /v2/posture` 应答了却没有 `posture` 对象时是一项 `posture` 的 `fail`，不是通过。没有报告（另一主体看不到 `report`）时 `posture.harness` 与 `posture.package_channel` 为 `warn`（未知）。

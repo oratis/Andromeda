@@ -344,6 +344,9 @@ pub(crate) enum DoctorMsg {
     HarnessSandboxed,
     HarnessUnsandboxed,
     HarnessUnknown,
+    /// T11 §4.11: tools can reach LISA's loopback-trusting web server.
+    LisaWebReachable,
+    LisaWebShielded,
     /// #187/#188: "integrity unknown" or "integrity", and where to clear it.
     ChannelWithdrawn {
         integrity_unknown: bool,
@@ -778,6 +781,8 @@ mod tests {
             DoctorMsg::HarnessSandboxed => "HarnessSandboxed",
             DoctorMsg::HarnessUnsandboxed => "HarnessUnsandboxed",
             DoctorMsg::HarnessUnknown => "HarnessUnknown",
+            DoctorMsg::LisaWebReachable => "LisaWebReachable",
+            DoctorMsg::LisaWebShielded => "LisaWebShielded",
             DoctorMsg::ChannelWithdrawn { .. } => "ChannelWithdrawn",
             DoctorMsg::ChannelDetectionOnly => "ChannelDetectionOnly",
             DoctorMsg::ChannelReported => "ChannelReported",
@@ -821,7 +826,7 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 66;
+    const DOCTOR_VARIANTS: usize = 68;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -923,6 +928,8 @@ mod tests {
             DoctorMsg::HarnessSandboxed,
             DoctorMsg::HarnessUnsandboxed,
             DoctorMsg::HarnessUnknown,
+            DoctorMsg::LisaWebReachable,
+            DoctorMsg::LisaWebShielded,
             DoctorMsg::ChannelWithdrawn {
                 integrity_unknown: true,
                 path: "/tmp/t-sandbox/withdrawn.json".into(),

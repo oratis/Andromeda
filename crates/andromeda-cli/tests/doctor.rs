@@ -191,6 +191,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "posture.resources",
             "posture.personal_data",
             "posture.harness",
+            "posture.lisa_web",
             "posture.package_channel",
             "sandbox",
             "services",

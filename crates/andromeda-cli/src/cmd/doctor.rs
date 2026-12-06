@@ -308,6 +308,16 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     } else {
         check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
     });
+    // T11 §4.11: tools can reach LISA's loopback-trusting web server.
+    checks.push(if reason("lisa_web_loopback_trusted").is_some() {
+        check(
+            "posture.lisa_web",
+            Status::Fail,
+            DoctorMsg::LisaWebReachable,
+        )
+    } else {
+        check("posture.lisa_web", Status::Pass, DoctorMsg::LisaWebShielded)
+    });
     checks.push(
         if let Some((_, message)) = reason("package_channel_withdrawn") {
             // #187/#188: shown as "integrity unknown" or "integrity", with
@@ -1345,7 +1355,7 @@ mod tests {
     #[allow(clippy::too_many_lines, reason = "one case per row of T07 §4.10")]
     fn posture_failures_follow_t07() {
         let all = posture_of(&healthy());
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
         assert!(
             all.iter().all(|(_, status)| *status == Status::Pass),
             "{all:?}"
@@ -1427,6 +1437,11 @@ mod tests {
             (
                 degraded("personal_data_unhidden", None),
                 "posture.personal_data",
+                Status::Fail,
+            ),
+            (
+                degraded("lisa_web_loopback_trusted", None),
+                "posture.lisa_web",
                 Status::Fail,
             ),
             (

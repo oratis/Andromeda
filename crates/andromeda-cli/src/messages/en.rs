@@ -398,6 +398,13 @@ fn doctor(message: &DoctorMsg) -> String {
         }
         DoctorMsg::HarnessSandboxed => "LISA runs sandboxed".to_owned(),
         DoctorMsg::HarnessUnsandboxed => "LISA runs without a sandbox".to_owned(),
+        DoctorMsg::LisaWebReachable => "tools can reach LISA's web server on the loopback, \
+                                         which LISA trusts as its owner: a tool could approve \
+                                         its own requests (give the container CAP_NET_ADMIN)"
+            .to_owned(),
+        DoctorMsg::LisaWebShielded => {
+            "tools cannot reach LISA's web server on the loopback".to_owned()
+        }
         DoctorMsg::HarnessUnknown => {
             "LISA's isolation is not reported (not running, or not shown to this principal)"
                 .to_owned()
