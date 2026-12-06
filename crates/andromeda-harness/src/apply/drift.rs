@@ -11,7 +11,10 @@
 //!   content, and anything but a plain file of its own on a tracked path:
 //!   [`revert`] puts the generation's content back at once and hands back
 //!   what it found, for a pending change; the audit records
-//!   `drift.reverted`;
+//!   `drift.reverted`. What T11 refuses (`tool.js`, `approved.json`, a
+//!   refused name) and what is under `skills/andromeda-*` without being
+//!   the factory's go the same way, removed, with nothing to propose (T11
+//!   §4.12, P4: LISA never loads what was planted);
 //! - a damaged **view** in `harness.d/`: [`repair_view`] materializes it
 //!   again at once.
 //!
@@ -25,35 +28,54 @@
 //! link, symbolic or hard: a link on a tracked path is protected drift and
 //! is removed itself; a file with a second name is never read.
 //!
-//! What the scan leaves alone:
-//! - untracked paths (`memory/`, `soul/`, `sessions/` and the rest of
-//!   LISA's own state) and Ring 0 fixed ones (`.home/`, `config.env`): not
-//!   looked at, not reported;
-//! - immutable paths (`plugins/andromeda/**`, `skills/andromeda-*/**`):
-//!   not looked at, not reported, never touched;
-//! - denied paths (`skills/<slug>/tool.js`, `approved.json`, a skill or
-//!   plugin name T11 refuses): reported in [`Drift::skipped`] with T11's
-//!   reason, never read, adopted or removed.
+//! The generation's absence of a kept root file (`mcp.json`,
+//! `channels.json`, `heartbeat.json`) is T11's placeholder there, which
+//! always exists; the factory's system skills are expected under
+//! `skills/andromeda-*` as P3 writes them.
+//!
+//! What the scan leaves alone: untracked paths (`memory/`, `soul/`,
+//! `sessions/` and the rest of LISA's own state) and the Ring 0 paths only
+//! the kernel can write (`.home/`, `config.env`, `plugins/andromeda/**`;
+//! T11's P2 and P3 put them right at each start). Not looked at, not
+//! reported.
+//!
+//! The scan is bounded: it looks at the five root entries T11 tracks, at
+//! most [`lisa::MAX_SCAN_ENTRIES`] entries below them on top of the
+//! generation's files, and reads only what may equal the generation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use andromeda_core::{ChangeId, GenerationId};
-use andromeda_lisa::layout::{Category, classify};
+use andromeda_lisa::layout::{Category, SYSTEM_SKILL_PREFIX, classify};
+use andromeda_lisa::prepare::PLACEHOLDERS;
 use chrono::{DateTime, Utc};
 
 use super::lisa::{self, Content, FileStat, LisaError, Node, Parent};
-use super::{Applied, ApplyError, ApplyLayout, Current, Packages, finish};
-use crate::change::{MAX_FILE_BYTES, MAX_TOTAL_BYTES, WireOp, encode_base64};
+use super::{Applied, ApplyError, ApplyLayout, Current, Packages, finish, io_at};
+use crate::change::{MAX_FILE_BYTES, MAX_OPERATIONS, MAX_TOTAL_BYTES, WireOp, encode_base64};
 use crate::store::{
     Digest, Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source, StoreError,
 };
 use crate::view::ViewDamage;
 
-/// Skill text over this size is neither adopted nor reverted; the same
-/// limit as one file of a change.
+/// Skill text over this size is not adopted but reverted, as protected
+/// content; the same limit as one file of a change.
 const FILE_LIMIT: u64 = MAX_FILE_BYTES as u64;
+
+/// The root entries T11 tracks: the scan looks at nothing else there.
+const ROOT: [&str; 5] = [
+    "channels.json",
+    "heartbeat.json",
+    "mcp.json",
+    "plugins",
+    "skills",
+];
+
+/// Why what is under `skills/andromeda-*` may not stay there.
+const NOT_FACTORY: &str = "only the factory's system skills may be under skills/andromeda-*";
 
 /// What one scan found against the current generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,15 +85,26 @@ pub struct Drift {
     pub free: Vec<String>,
     /// For [`revert`]: protected content that differs, is new or was
     /// deleted, or holds a file of the kernel's with the wrong owner or
-    /// mode; and any tracked path, free ones too, holding a link, a file
-    /// with a second name, a special file, a directory where a file
-    /// belongs or something else where a directory belongs. Such a
-    /// directory is reported itself, not what is below it.
+    /// mode; skill text over 2 MiB; what T11 refuses and what is under
+    /// `skills/andromeda-*` without being the factory's; and any tracked
+    /// path, free ones too, holding a link, a file with a second name, a
+    /// special file, a directory where a file belongs, something else
+    /// where a directory belongs, or a directory the kernel cannot list
+    /// (closed to it, or with more than [`lisa::MAX_SCAN_ENTRIES`]
+    /// entries). Such a directory is reported itself, not what is below
+    /// it.
     pub protected: Vec<String>,
     /// The materialized view, when it is not the generation's.
     pub view: Option<ViewDamage>,
-    /// What the scan found and leaves alone.
-    pub skipped: Vec<Skipped>,
+    /// Names that are not UTF-8, shown lossily: no path T11 classifies,
+    /// and LISA (Node) cannot open them by name. For the audit only.
+    pub unnamed: Vec<String>,
+    /// `skills/` or `plugins/` when the scan's budget ran out in them
+    /// ([`lisa::MAX_SCAN_ENTRIES`] entries on top of the generation's
+    /// files): what lies past it was not looked at, and nothing there
+    /// counts as deleted. What was reported is acted on as usual, so the
+    /// next scans get further; the daemon alerts the operator meanwhile.
+    pub truncated: Vec<String>,
 }
 
 impl Drift {
@@ -80,25 +113,6 @@ impl Drift {
     pub fn is_empty(&self) -> bool {
         self.free.is_empty() && self.protected.is_empty() && self.view.is_none()
     }
-}
-
-/// A path the scan neither adopts nor reverts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Skipped {
-    pub path: String,
-    pub why: SkipReason,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SkipReason {
-    /// T11 never accepts this path (executable skills, a refused name):
-    /// never read, adopted or removed. The reason is T11's.
-    Denied(&'static str),
-    /// Skill text over the size of one file of a change: not adopted.
-    TooLarge(u64),
-    /// It could not be read, for example a directory `lisa` closed to the
-    /// kernel. Nothing below it counts as deleted.
-    Unreadable(String),
 }
 
 /// What [`adopt`] made current.
@@ -112,7 +126,7 @@ pub struct Adopted {
 }
 
 /// What sat on a reverted path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Found {
     /// Deleted.
     Absent,
@@ -134,6 +148,30 @@ pub enum Found {
     Other,
 }
 
+/// Content `lisa` planted is never printed: only its size.
+impl fmt::Debug for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::File {
+                mode,
+                size,
+                links,
+                content,
+            } => f
+                .debug_struct("File")
+                .field("mode", &format_args!("{mode:o}"))
+                .field("size", size)
+                .field("links", links)
+                .field("read", &content.as_ref().map(Vec::len))
+                .finish(),
+            Self::Link { target } => f.debug_struct("Link").field("target", target).finish(),
+            Self::Directory => f.write_str("Directory"),
+            Self::Other => f.write_str("Other"),
+        }
+    }
+}
+
 /// One path [`revert`] put back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reverted {
@@ -145,6 +183,10 @@ pub struct Reverted {
     /// The content was the generation's; only the owner or mode bits
     /// differed. There is nothing to propose.
     pub metadata_only: bool,
+    /// Why nothing found here may stay: T11's reason for a path it
+    /// refuses, or that only the factory ships system skills. `None` for
+    /// generation content.
+    pub reason: Option<&'static str>,
 }
 
 impl Reverted {
@@ -156,12 +198,21 @@ impl Reverted {
     /// not name (`skills/<slug>` itself).
     #[must_use]
     pub fn operation(&self) -> Option<WireOp> {
-        if self.metadata_only {
+        if self.metadata_only || self.reason.is_some() {
             return None;
         }
         crate::change::classify_path(Domain::Lisa, &self.path).ok()?;
+        let placeholder = lisa::placeholder(&self.path);
         match &self.found {
+            // A kept root file holding its placeholder is one deleted.
             Found::Absent => Some(WireOp::Delete {
+                domain: Domain::Lisa,
+                path: self.path.clone(),
+            }),
+            Found::File {
+                content: Some(bytes),
+                ..
+            } if placeholder == Some(bytes.as_slice()) => Some(WireOp::Delete {
                 domain: Domain::Lisa,
                 path: self.path.clone(),
             }),
@@ -188,18 +239,36 @@ pub struct Reverts {
     pub failed: Vec<(String, ApplyError)>,
 }
 
-/// A tracked file of the generation: LISA-domain puts that T11 counts as
-/// generation content (the LISA domain has no factory layer of tracked
-/// files, so the overlay is all of it).
+/// A file expected on disk: a LISA-domain put of the generation that T11
+/// counts as generation content (the LISA domain has no factory layer of
+/// tracked files, so the overlay is all of it), a kept root file's
+/// placeholder, or a file of the factory's system skills.
 #[derive(Debug, Clone)]
 struct Want {
     sha256: Digest,
     mode: u32,
     size: u64,
+    /// Content not in the object store: a placeholder or a factory file.
+    inline: Option<Vec<u8>>,
+    /// The generation has no file here: finding the placeholder, or
+    /// nothing, leaves nothing to propose.
+    placeholder: bool,
 }
 
-fn tracked(manifest: &Manifest) -> BTreeMap<String, Want> {
-    manifest
+impl Want {
+    fn inline(bytes: &[u8], placeholder: bool) -> Self {
+        Self {
+            sha256: Digest::of(bytes),
+            mode: 0o644,
+            size: bytes.len() as u64,
+            inline: Some(bytes.to_vec()),
+            placeholder,
+        }
+    }
+}
+
+fn tracked(manifest: &Manifest, system: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Want> {
+    let mut want: BTreeMap<String, Want> = manifest
         .entries
         .iter()
         .filter(|e| e.domain == Domain::Lisa)
@@ -214,11 +283,76 @@ fn tracked(manifest: &Manifest) -> BTreeMap<String, Want> {
                     sha256: sha256.clone(),
                     mode: *mode,
                     size: *size,
+                    inline: None,
+                    placeholder: false,
                 },
             )),
             EntryOp::Whiteout => None,
         })
-        .collect()
+        .collect();
+    for (path, text) in PLACEHOLDERS {
+        want.entry(path.to_owned())
+            .or_insert_with(|| Want::inline(text.as_bytes(), true));
+    }
+    for (path, bytes) in system {
+        want.insert(path.clone(), Want::inline(bytes, false));
+    }
+    want
+}
+
+/// The factory's system skills (T11 §4.4.5: `system-skills/andromeda-*/`
+/// in the LISA plugin's factory directory, read-only and the kernel's),
+/// by the paths P3 gives them under `skills/`.
+fn system_skills(factory_lisa: &Path) -> Result<BTreeMap<String, Vec<u8>>, ApplyError> {
+    let mut out = BTreeMap::new();
+    let top = factory_lisa.join("system-skills");
+    let entries = match std::fs::read_dir(&top) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        other => other.map_err(io_at(&top))?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_at(&top))?;
+        let kind = entry.file_type().map_err(io_at(&top))?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with(SYSTEM_SKILL_PREFIX)
+            && kind.is_dir()
+        {
+            collect_factory(&entry.path(), &format!("skills/{name}"), &mut out, 0)?;
+        }
+    }
+    Ok(out)
+}
+
+fn collect_factory(
+    dir: &Path,
+    prefix: &str,
+    out: &mut BTreeMap<String, Vec<u8>>,
+    depth: usize,
+) -> Result<(), ApplyError> {
+    if depth >= lisa::MAX_DEPTH {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir).map_err(io_at(dir))? {
+        let entry = entry.map_err(io_at(dir))?;
+        let kind = entry.file_type().map_err(io_at(dir))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = format!("{prefix}/{name}");
+        if kind.is_dir() {
+            collect_factory(&entry.path(), &path, out, depth + 1)?;
+        } else if kind.is_file() {
+            let file = entry.path();
+            out.insert(path, std::fs::read(&file).map_err(io_at(&file))?);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is under the Ring 0 skill prefix without being the
+/// factory's, file or directory.
+fn not_factory(want: &BTreeMap<String, Want>, path: &str) -> bool {
+    lisa::system_skill(path) && !want.contains_key(path) && below(want, path).is_empty()
 }
 
 fn below<'a>(want: &'a BTreeMap<String, Want>, path: &str) -> Vec<(&'a String, &'a Want)> {
@@ -255,63 +389,91 @@ pub fn scan(store: &GenerationStore, layout: &ApplyLayout) -> Result<Drift, Appl
     unfinished(layout)?;
     let generation = current(store)?;
     let manifest = store.manifest(generation)?;
-    let want = tracked(&manifest);
+    let want = tracked(&manifest, &system_skills(&layout.view.factory_lisa)?);
     let mut walker = Walker {
         want: &want,
         uid: rustix::process::geteuid().as_raw(),
+        budget: lisa::MAX_SCAN_ENTRIES + want.len(),
         free: BTreeSet::new(),
         protected: BTreeSet::new(),
-        skipped: Vec::new(),
+        unnamed: Vec::new(),
+        truncated: Vec::new(),
         seen: BTreeSet::new(),
         whole: Vec::new(),
     };
     let root = lisa::open_root(&layout.lisa_home)?;
-    walker.children(&root, "", 0)?;
-    let (free, protected, skipped) = walker.finish();
+    for name in ROOT {
+        walker.visit(&root, name, name, 1)?;
+    }
+    let report = walker.finish();
     let view = crate::view::damage(store, &layout.view, generation)?;
     Ok(Drift {
         generation,
-        free,
-        protected,
+        free: report.free,
+        protected: report.protected,
         view,
-        skipped,
+        unnamed: report.unnamed,
+        truncated: report.truncated,
     })
+}
+
+/// What a walk found, for [`Drift`].
+struct Walked {
+    free: Vec<String>,
+    protected: Vec<String>,
+    unnamed: Vec<String>,
+    truncated: Vec<String>,
 }
 
 struct Walker<'a> {
     want: &'a BTreeMap<String, Want>,
     /// The kernel's uid: the owner of every protected file it writes.
     uid: u32,
+    /// Directory entries the scan may still look at.
+    budget: usize,
     free: BTreeSet<String>,
     protected: BTreeSet<String>,
-    skipped: Vec<Skipped>,
+    unnamed: Vec<String>,
+    truncated: Vec<String>,
     /// Tracked files found on disk.
     seen: BTreeSet<String>,
-    /// Paths accounted for with all below them: reported whole, skipped.
+    /// Paths accounted for with all below them: reported whole, or past
+    /// the budget.
     whole: Vec<String>,
 }
 
 impl Walker<'_> {
     fn children(&mut self, dir: &OwnedFd, path: &str, depth: usize) -> Result<(), LisaError> {
-        let names = match lisa::names(dir, path) {
-            Ok(names) => names,
-            Err(err) if depth > 0 => {
-                self.skip(path, SkipReason::Unreadable(err.to_string()));
+        let limit = lisa::MAX_SCAN_ENTRIES.min(self.budget);
+        let (names, more) = match lisa::names(dir, path, limit) {
+            Ok(listed) => listed,
+            // `skills/` or `plugins/` themselves: T04's preflight keeps
+            // them.
+            Err(err) if depth <= 1 => return Err(err),
+            // A directory `lisa` closed to the kernel would hide what is
+            // below it for good: it is replaced whole.
+            Err(_) => {
+                self.report_whole(path);
                 return Ok(());
             }
-            Err(err) => return Err(err),
         };
+        if more {
+            if depth >= 2 && limit == lisa::MAX_SCAN_ENTRIES {
+                // No skill has that many entries: it is replaced whole.
+                self.report_whole(path);
+                return Ok(());
+            }
+            // The budget ran out: what was listed is looked at, the rest
+            // not, and nothing below counts as deleted.
+            self.truncated.push(path.to_owned());
+            self.whole.push(path.to_owned());
+        }
+        self.budget -= names.len();
         for name in names {
             match name {
-                Ok(name) if depth == 0 => self.visit(dir, &name, &name, 1)?,
                 Ok(name) => self.visit(dir, &format!("{path}/{name}"), &name, depth + 1)?,
-                // Not UTF-8: no path T11 tracks. Below `skills/` and
-                // `plugins/` it is reported; at the root it is LISA's own.
-                Err(lossy) if depth > 0 => self.skip(
-                    &format!("{path}/{lossy}"),
-                    SkipReason::Unreadable("the name is not UTF-8".into()),
-                ),
-                Err(_) => {}
+                // Not UTF-8: no path T11 tracks, and none LISA can open.
+                Err(lossy) => self.unnamed.push(format!("{path}/{lossy}")),
             }
         }
         Ok(())
@@ -328,13 +490,18 @@ impl Walker<'_> {
             return Ok(());
         };
         match class.category {
-            // Never looked at: Ring 0, and LISA's own state.
-            Category::Immutable | Category::Ring0Fixed | Category::Untracked => return Ok(()),
+            // LISA's own state, and Ring 0 only the kernel can write (T11's
+            // P2 and P3 put it right at each start).
+            Category::Ring0Fixed | Category::Untracked => return Ok(()),
+            Category::Immutable if !lisa::system_skill(path) => return Ok(()),
+            // Refused by T11, or under the system skill prefix without
+            // being the factory's: removed whole, never read.
             Category::Denied => {
-                self.skip(
-                    path,
-                    SkipReason::Denied(class.reason.unwrap_or("not accepted")),
-                );
+                self.foreign(dir, name, path);
+                return Ok(());
+            }
+            Category::Immutable if not_factory(self.want, path) => {
+                self.foreign(dir, name, path);
                 return Ok(());
             }
             // `skills/` and `plugins/` are T04's: anything but a directory
@@ -345,14 +512,11 @@ impl Walker<'_> {
                     None => Ok(()),
                 };
             }
-            Category::Structural | Category::Protected | Category::Free => {}
+            Category::Structural | Category::Protected | Category::Free | Category::Immutable => {}
         }
-        let node = match lisa::stat_at(dir, name, path) {
-            Ok(node) => node,
-            Err(err) => {
-                self.skip(path, SkipReason::Unreadable(err.to_string()));
-                return Ok(());
-            }
+        let Ok(node) = lisa::stat_at(dir, name, path) else {
+            self.report_whole(path);
+            return Ok(());
         };
         // T11 gives no directory mode where only a file belongs (the root
         // files, `SKILL.md`).
@@ -365,9 +529,9 @@ impl Walker<'_> {
             Node::Directory => match lisa::open_dir_at(dir, name, path) {
                 Ok(Some(sub)) => self.children(&sub, path, depth)?,
                 Ok(None) => {}
-                // Replaced by a link since it was seen.
-                Err(LisaError::Unsafe { .. }) => self.report_whole(path),
-                Err(err) => self.skip(path, SkipReason::Unreadable(err.to_string())),
+                // Replaced by a link since it was seen, or closed to the
+                // kernel.
+                Err(_) => self.report_whole(path),
             },
             Node::File(_) if dir_only => self.report_whole(path),
             Node::File(stat) => self.file(dir, path, name, class.category, stat),
@@ -387,31 +551,46 @@ impl Walker<'_> {
             }
             return;
         }
-        match lisa::read_at(dir, name, path, FILE_LIMIT) {
+        // Skill text: a plain file of its own within the limit is free,
+        // anything else protected. Only what may equal the generation's
+        // is read: new text, or text of another size, differs.
+        if stat.links != 1 || stat.size > FILE_LIMIT {
+            self.protected.insert(path.to_owned());
+            return;
+        }
+        let Some(want) = want.filter(|w| w.size == stat.size) else {
+            self.free.insert(path.to_owned());
+            return;
+        };
+        match lisa::read_at(dir, name, path, want.size) {
             Ok(Content::Bytes(_, bytes)) => {
-                if want.is_none_or(|w| w.sha256 != Digest::of(&bytes)) {
+                if Digest::of(&bytes) != want.sha256 {
                     self.free.insert(path.to_owned());
                 }
             }
-            Ok(Content::TooLarge(stat)) => self.skip(path, SkipReason::TooLarge(stat.size)),
+            // Grown since it was seen.
+            Ok(Content::TooLarge(_)) => {
+                self.free.insert(path.to_owned());
+            }
             // A second name, or replaced since it was seen.
             Ok(Content::Not(_)) => {
                 self.protected.insert(path.to_owned());
             }
-            Err(err) => self.skip(path, SkipReason::Unreadable(err.to_string())),
+            // Closed to the kernel: replaced.
+            Err(_) => self.report_whole(path),
+        }
+    }
+
+    /// Whatever is at `path`, even what cannot be looked at, is reported
+    /// whole: [`revert`] removes it.
+    fn foreign(&mut self, dir: &OwnedFd, name: &str, path: &str) {
+        if !matches!(lisa::stat_at(dir, name, path), Ok(Node::Absent)) {
+            self.report_whole(path);
         }
     }
 
     fn report_whole(&mut self, path: &str) {
         self.protected.insert(path.to_owned());
-        self.whole.push(path.to_owned());
-    }
-
-    fn skip(&mut self, path: &str, why: SkipReason) {
-        self.skipped.push(Skipped {
-            path: path.to_owned(),
-            why,
-        });
         self.whole.push(path.to_owned());
     }
 
@@ -424,7 +603,7 @@ impl Walker<'_> {
     }
 
     /// The generation's files not found: deleted.
-    fn finish(mut self) -> (Vec<String>, Vec<String>, Vec<Skipped>) {
+    fn finish(mut self) -> Walked {
         for path in self.want.keys() {
             if self.accounted(path) {
                 continue;
@@ -436,11 +615,12 @@ impl Walker<'_> {
                 self.protected.insert(path.clone());
             }
         }
-        (
-            self.free.into_iter().collect(),
-            self.protected.into_iter().collect(),
-            self.skipped,
-        )
+        Walked {
+            free: self.free.into_iter().collect(),
+            protected: self.protected.into_iter().collect(),
+            unnamed: self.unnamed,
+            truncated: self.truncated,
+        }
     }
 }
 
@@ -470,13 +650,21 @@ fn holds(
 }
 
 /// Make the skill text at `paths` (from [`Drift::free`]) generation N+1,
-/// source `drift`, proposer `harness`, `tainted` as given (§4.9: any
-/// tainted harness session at the time). Each path is read again under
-/// the lock; only a plain file of its own, reached through plain
-/// directories, of at most 2 MiB, or its absence, is taken in, with mode
-/// 0644. A path that no longer differs, or that holds anything else, is
-/// left to the next scan. The LISA side already holds the content: nothing
-/// is written there, nothing is restarted or verified.
+/// source `drift`, proposer `harness`. `tainted` is the daemon's: whether
+/// any harness session was tainted at any time since the last scan that
+/// found no free drift (§4.9: a write cannot be traced to a session, and
+/// one that wrote and ended within the 10 s of coalescing still counts).
+/// Each path is read again under the lock; only a plain file of its own,
+/// reached through plain directories, of at most 2 MiB, or its absence,
+/// is taken in, with mode 0644. A path that no longer differs, or that
+/// holds anything else, is left to the next scan, and so is what goes past
+/// the limits of one change ([`MAX_OPERATIONS`] paths, 8 MiB). The LISA
+/// side already holds the content: nothing is written there, nothing is
+/// restarted or verified.
+///
+/// The checks of a change (T08-6) do not run: skill text is free content
+/// (T11), not executable, and taken in as LISA wrote it, an embedded secret
+/// included (V7); the review flag is what puts it before a human.
 ///
 /// Returns `None` when nothing was left to adopt.
 ///
@@ -503,7 +691,11 @@ pub fn adopt(
         .map(|e| ((e.domain, e.path.clone()), e.op.clone()))
         .collect();
     let mut adopted = Vec::new();
+    let mut total = 0_u64;
     for path in paths.iter().collect::<BTreeSet<_>>() {
+        if adopted.len() == MAX_OPERATIONS {
+            break;
+        }
         let key = (Domain::Lisa, path.clone());
         let had = match entries.get(&key) {
             Some(EntryOp::Put { sha256, .. }) => Some(sha256.clone()),
@@ -518,6 +710,10 @@ pub fn adopt(
             }
             FreeNow::Bytes(bytes) if had.as_ref() != Some(&Digest::of(&bytes)) => {
                 let size = bytes.len() as u64;
+                if total + size > MAX_TOTAL_BYTES as u64 {
+                    continue;
+                }
+                total += size;
                 let sha256 = store.objects().put(&bytes)?;
                 entries.insert(
                     key,
@@ -620,22 +816,31 @@ fn adopt_title(paths: &[String]) -> String {
 /// lock and handled only if it still differs:
 /// - a file is replaced by the generation's (a rename in its directory) or
 ///   removed; a symbolic link is replaced or removed itself, never what it
-///   names; a file with a second name likewise, without being read;
-/// - a directory where a file belongs, and anything where a directory
-///   belongs, is removed whole, then the generation's files there are
-///   written again;
+///   names; a file with a second name likewise, without being read. A kept
+///   root file the generation has not gets its placeholder back;
+/// - a directory where a file belongs, anything where a directory belongs,
+///   and a directory the kernel cannot list, is removed whole, then the
+///   generation's files there are written again;
+/// - what T11 refuses, and what is under `skills/andromeda-*` without
+///   being the factory's, is removed whole without being read
+///   ([`Reverted::reason`] says why); a factory system skill file is put
+///   back as the factory has it;
 /// - a path below a directory that is a link is left to that directory's
 ///   own entry.
 ///
-/// Free skill text that is a plain file of its own is not touched here:
-/// it is [`adopt`]'s.
+/// Free skill text that is a readable plain file of its own of at most
+/// 2 MiB is not touched here: it is [`adopt`]'s.
+///
+/// What fails is listed in [`Reverts::failed`] and the others go on. A
+/// failure here is what `lisa` keeps the kernel from: a directory it
+/// closed to the kernel, say. The daemon escalates it (§4.9): at a start
+/// (T11 P4) LISA does not start; while it runs, the operator is alerted.
 ///
 /// # Errors
-/// A path is not one a revert may touch (immutable, Ring 0, denied,
-/// untracked, `skills/` or `plugins/` themselves: nothing is done then);
-/// an apply's journal is pending; the store cannot be read. A path that
-/// cannot be put back is listed in [`Reverts::failed`] and the others go
-/// on.
+/// A path is not one a revert may touch (`plugins/andromeda/**`, a Ring 0
+/// fixed path, an untracked one, `skills/` or `plugins/` themselves:
+/// nothing is done then); an apply's journal is pending; the store or the
+/// factory cannot be read.
 pub fn revert(
     store: &GenerationStore,
     layout: &ApplyLayout,
@@ -647,7 +852,7 @@ pub fn revert(
     let _lock = store.lock()?;
     unfinished(layout)?;
     let manifest = store.manifest(current(store)?)?;
-    let want = tracked(&manifest);
+    let want = tracked(&manifest, &system_skills(&layout.view.factory_lisa)?);
     let mut job = Revert {
         store,
         layout,
@@ -684,6 +889,14 @@ impl Revert<'_> {
         })?;
         let here = self.want.get(path);
         let under = below(self.want, path);
+        let reason = match class.category {
+            Category::Denied => Some(class.reason.unwrap_or("not accepted by T11")),
+            _ if not_factory(self.want, path) => Some(NOT_FACTORY),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return Self::remove_foreign(root, path, reason);
+        }
         let dir_only = class.category == Category::Structural || !under.is_empty();
         let free = class.category == Category::Free;
         let (dir, name) = match lisa::parent(root, path)? {
@@ -698,20 +911,42 @@ impl Revert<'_> {
                     path: path.to_owned(),
                     found: Found::Absent,
                     restored: true,
-                    metadata_only: false,
+                    metadata_only: here.is_some_and(|w| w.placeholder),
+                    reason: None,
                 }));
             }
             Parent::Open(dir, name) => (dir, name),
         };
         let mut same = false;
         let found = match (dir_only, lisa::stat_at(&dir, &name, path)?) {
-            // A deleted directory's files are entries of their own, and a
-            // deletion of skill text is adopted.
-            (true, Node::Absent | Node::Directory) => return Ok(None),
+            // A deleted directory's files are entries of their own, and so
+            // are those of one the kernel can list.
+            (true, Node::Absent) => return Ok(None),
+            (true, Node::Directory)
+                if lisa::listable(&dir, &name, path, lisa::MAX_SCAN_ENTRIES) =>
+            {
+                return Ok(None);
+            }
+            // A deletion of skill text is adopted.
             (false, Node::Absent) if free || here.is_none() => return Ok(None),
-            (false, Node::Absent) => Found::Absent,
+            (false, Node::Absent) => {
+                same = here.is_some_and(|w| w.placeholder);
+                Found::Absent
+            }
+            // Skill text [`adopt`] can take in is its.
             (false, Node::File(stat))
-                if stat.links == 1 && (free || holds(self.uid, &dir, &name, path, stat, here)) =>
+                if free
+                    && stat.links == 1
+                    && stat.size <= FILE_LIMIT
+                    && matches!(
+                        lisa::read_at(&dir, &name, path, FILE_LIMIT),
+                        Ok(Content::Bytes(..))
+                    ) =>
+            {
+                return Ok(None);
+            }
+            (false, Node::File(stat))
+                if !free && stat.links == 1 && holds(self.uid, &dir, &name, path, stat, here) =>
             {
                 return Ok(None);
             }
@@ -742,6 +977,32 @@ impl Revert<'_> {
                 here.is_some()
             },
             metadata_only: same,
+            reason: None,
+        }))
+    }
+
+    /// What T11 refuses, or what is under `skills/andromeda-*` without
+    /// being the factory's: removed whole, never read.
+    fn remove_foreign(
+        root: &Path,
+        path: &str,
+        reason: &'static str,
+    ) -> Result<Option<Reverted>, ApplyError> {
+        let Parent::Open(dir, name) = lisa::parent(root, path)? else {
+            return Ok(None);
+        };
+        let found = match lisa::stat_at(&dir, &name, path)? {
+            Node::Absent => return Ok(None),
+            node => unread(&dir, &name, node),
+        };
+        drop(dir);
+        lisa::remove_any(root, path)?;
+        Ok(Some(Reverted {
+            path: path.to_owned(),
+            found,
+            restored: false,
+            metadata_only: false,
+            reason: Some(reason),
         }))
     }
 
@@ -792,7 +1053,11 @@ impl Revert<'_> {
         under: &[(&String, &Want)],
     ) -> Result<(), ApplyError> {
         let content = |want: &Want| -> Result<Option<(u32, Vec<u8>)>, ApplyError> {
-            Ok(Some((want.mode, self.store.objects().get(&want.sha256)?)))
+            let bytes = match &want.inline {
+                Some(bytes) => bytes.clone(),
+                None => self.store.objects().get(&want.sha256)?,
+            };
+            Ok(Some((want.mode, bytes)))
         };
         let mut targets = Vec::new();
         if under.is_empty() {
@@ -804,11 +1069,30 @@ impl Revert<'_> {
         // `skills/<slug>` itself is no file: nothing to write there.
         targets.retain(|(p, want)| {
             want.is_some()
+                || lisa::system_skill(p)
                 || classify(Path::new(p))
                     .is_ok_and(|c| matches!(c.category, Category::Protected | Category::Free))
         });
-        lisa::align(&self.layout.lisa_home, self.layout.groups, &targets)?;
+        lisa::restore(&self.layout.lisa_home, self.layout.groups, &targets)?;
         Ok(())
+    }
+}
+
+/// What sits at a path, without reading a file.
+fn unread(dir: &OwnedFd, name: &str, node: Node) -> Found {
+    match node {
+        Node::Absent => Found::Absent,
+        Node::File(stat) => Found::File {
+            mode: stat.mode,
+            size: stat.size,
+            links: stat.links,
+            content: None,
+        },
+        Node::Link => Found::Link {
+            target: lisa::link_target(dir, name),
+        },
+        Node::Directory => Found::Directory,
+        Node::Other => Found::Other,
     }
 }
 
@@ -817,9 +1101,12 @@ impl Revert<'_> {
 /// removed. Returns whether a repair was needed.
 ///
 /// # Errors
-/// The store or the view cannot be read or written.
+/// An apply's journal is pending (`RecoveryPending`: the view may be the
+/// one an interrupted apply made; [`super::recover`] first); the store or
+/// the view cannot be read or written.
 pub fn repair_view(store: &GenerationStore, layout: &ApplyLayout) -> Result<bool, ApplyError> {
     let lock = store.lock()?;
+    unfinished(layout)?;
     let generation = current(store)?;
     if crate::view::damage(store, &layout.view, generation)?.is_none() {
         return Ok(false);

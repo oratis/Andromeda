@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, SessionId};
 use andromeda_harness::apply::{
     ApplyError, ApplyLayout, Found, Groups, JOURNAL, NoPackages, Request, Reverted, Reverts,
-    SkipReason, acknowledge, adopt, apply, lisa_mismatches, recover, repair_view, revert, scan,
+    acknowledge, adopt, apply, lisa_mismatches, recover, repair_view, revert, scan,
 };
 use andromeda_harness::change::{ChangeRequest, Proposal, Submitter, WireOp, propose};
 use andromeda_harness::store::{Digest, Domain, EntryOp, GenerationStore, Source};
 use andromeda_harness::view::{Layout, ensure_active, linked_generation};
+use andromeda_lisa::prepare::PLACEHOLDERS;
+use andromeda_lisa::{Owners, prepare_lisa_home};
 use chrono::Utc;
 use serde_json::{Value, json};
 
@@ -94,13 +96,23 @@ impl Home {
             views: dir.0.join("home/harness.d"),
             link: dir.0.join("home/harness"),
         };
+        // `LISA_HOME` as T11's preflight leaves it before LISA starts:
+        // `skills/`, `plugins/`, `.home/`, `config.env` and the three kept
+        // root files with their placeholders.
         let lisa = dir.0.join("home/lisa");
-        for sub in ["skills", "plugins"] {
-            fs::create_dir_all(lisa.join(sub)).unwrap();
-        }
+        fs::create_dir_all(&lisa).unwrap();
+        let gid = fs::metadata(&lisa).unwrap().gid();
+        prepare_lisa_home(
+            &lisa,
+            &Owners {
+                kernel_uid: rustix::process::geteuid().as_raw(),
+                kernel_gid: gid,
+                harness_gid: gid,
+            },
+        )
+        .unwrap();
         fs::create_dir_all(dir.0.join("home/kernel")).unwrap();
         fs::create_dir_all(dir.0.join("outside")).unwrap();
-        let gid = fs::metadata(&lisa).unwrap().gid();
         let store = GenerationStore::open(&dir.0.join("home/generations")).unwrap();
         ensure_active(&store, &view, Utc::now()).unwrap();
         let layout = ApplyLayout {
@@ -393,9 +405,12 @@ fn protected_drift_is_put_back_and_handed_back_for_a_pending_change() {
             path: "heartbeat.json".into(),
         })
     );
+    // The generation has no `channels.json`: its placeholder goes back,
+    // and the edit is what a change would carry.
     let channels = reverted(&reverts, "channels.json");
-    assert!(!channels.restored);
+    assert!(channels.restored && !channels.metadata_only);
     assert_eq!(file_content(&channels.found), Some(&b"{\"new\":1}\n"[..]));
+    assert!(matches!(channels.operation(), Some(WireOp::Put { .. })));
     let helper = reverted(&reverts, "skills/a/helper.sh");
     assert!(
         matches!(helper.operation(), Some(WireOp::Put { ref mode, .. }) if mode == "0755"),
@@ -408,7 +423,10 @@ fn protected_drift_is_put_back_and_handed_back_for_a_pending_change() {
         fs::read(home.lisa("heartbeat.json")).unwrap(),
         b"{\"every\":60}\n"
     );
-    assert!(!exists(&home.lisa("channels.json")));
+    assert_eq!(
+        fs::read(home.lisa("channels.json")).unwrap(),
+        PLACEHOLDERS[1].1.as_bytes()
+    );
     assert!(!exists(&home.lisa("skills/a/helper.sh")));
     assert_eq!(
         fs::read(home.lisa("skills/a/templates/t.md")).unwrap(),
@@ -638,70 +656,32 @@ fn a_hard_link_is_never_read_or_adopted() {
 }
 
 #[test]
-fn denied_untracked_and_ring0_content_is_left_alone() {
+fn untracked_and_kernel_only_ring0_content_is_left_alone() {
     let home = Home::new();
     let outside = home.dir.0.join("outside");
     let files = [
-        ("skills/x/SKILL.md", &b"x\n"[..]),
-        ("skills/x/tool.js", b"module.exports = () => {}\n"),
-        ("skills/x/approved.json", b"{}\n"),
-        ("skills/Bad Name/SKILL.md", b"bad\n"),
-        ("memory/notes.md", b"remember\n"),
+        ("memory/notes.md", &b"remember\n"[..]),
         ("soul/seed.json", b"{}\n"),
         ("config.env", b"A=1\n"),
         (".home/.bashrc", b"# rc\n"),
         ("plugins/andromeda/hooks/hooks.json", b"{}\n"),
-        ("skills/andromeda-system/SKILL.md", b"system\n"),
     ];
     for (path, content) in files {
         home.write(path, content);
     }
-    symlink(&outside, home.lisa("skills/andromeda-evil")).unwrap();
     symlink(&outside, home.lisa("memory/link")).unwrap();
 
+    // LISA's own state, and Ring 0 only the kernel can write: T11's P2 and
+    // P3 put that right at each start.
     let drift = home.scan();
-    assert_eq!(drift.free, ["skills/x/SKILL.md"]);
-    assert!(drift.protected.is_empty(), "{drift:?}");
-    let mut skipped: Vec<(&str, bool)> = drift
-        .skipped
-        .iter()
-        .map(|s| (s.path.as_str(), matches!(s.why, SkipReason::Denied(_))))
-        .collect();
-    skipped.sort_unstable();
-    assert_eq!(
-        skipped,
-        [
-            ("skills/Bad Name", true),
-            ("skills/x/approved.json", true),
-            ("skills/x/tool.js", true),
-        ]
-    );
-    // Denied executable content is never adopted, not even with the text.
-    for paths in [
-        &["skills/x/tool.js"][..],
-        &["skills/x/approved.json"],
-        &["skills/x/SKILL.md", "skills/x/tool.js"],
-        &["skills/Bad Name/SKILL.md"],
-        &["skills/andromeda-system/SKILL.md"],
-        &["mcp.json"],
-    ] {
-        let err = home.adopt(&strings(paths)).unwrap_err();
-        assert_eq!(err.code(), "lisa_tree_unsafe", "{paths:?}: {err}");
-    }
-    assert_eq!(home.current(), g(1));
-    // Nor reverted: these are not the scan's to touch.
+    assert!(drift.is_empty() && drift.unnamed.is_empty(), "{drift:?}");
     for path in [
-        "skills/x/tool.js",
-        "skills/x/approved.json",
-        "skills/Bad Name",
         "memory/notes.md",
         "memory/link",
         "config.env",
         ".home/.bashrc",
         "plugins/andromeda/hooks/hooks.json",
         "plugins/andromeda",
-        "skills/andromeda-system/SKILL.md",
-        "skills/andromeda-evil",
         "skills",
         "plugins",
         "skills/",
@@ -712,21 +692,176 @@ fn denied_untracked_and_ring0_content_is_left_alone() {
     for (path, content) in files {
         assert_eq!(fs::read(home.lisa(path)).unwrap(), content, "{path}");
     }
-    assert!(exists(&home.lisa("skills/andromeda-evil")));
     assert!(exists(&home.lisa("memory/link")));
+}
 
-    let adopted = home.adopt(&drift.free).unwrap().unwrap();
+/// Blocker 2 (#250), T11 §4.12 and P4: what T11 refuses, and what is under
+/// `skills/andromeda-*` without being the factory's, is reported and
+/// removed, never read, adopted or proposed; a factory system skill `lisa`
+/// changed is put back as the factory has it.
+#[test]
+fn refused_and_planted_content_is_removed_and_system_skills_put_back() {
+    let home = Home::new();
+    let outside = home.dir.0.join("outside");
+    // The factory ships one system skill, and P3 put it in place.
+    let system = b"# andromeda-system\n";
+    let factory = home
+        .layout
+        .view
+        .factory_lisa
+        .join("system-skills/andromeda-system");
+    fs::create_dir_all(&factory).unwrap();
+    fs::write(factory.join("SKILL.md"), system).unwrap();
+    home.write("skills/andromeda-system/SKILL.md", system);
+    fs::set_permissions(
+        home.lisa("skills/andromeda-system/SKILL.md"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let drift = home.scan();
+    assert!(drift.is_empty(), "{drift:?}");
+
+    let tool = b"module.exports = () => {}\n";
+    home.write("skills/x/SKILL.md", b"x\n");
+    home.write("skills/x/tool.js", tool);
+    home.write("skills/x/approved.json", b"{}\n");
+    home.write("skills/Bad Name/SKILL.md", b"bad\n");
+    home.write("skills/andromeda-x/SKILL.md", b"spoofed\n");
+    home.write("skills/andromeda-system/helper.js", tool);
+    fs::write(home.lisa("skills/andromeda-system/SKILL.md"), b"changed\n").unwrap();
+    symlink(&outside, home.lisa("skills/andromeda-evil")).unwrap();
+
+    let drift = home.scan();
+    assert_eq!(drift.free, ["skills/x/SKILL.md"]);
+    assert_eq!(
+        drift.protected,
+        [
+            "skills/Bad Name",
+            "skills/andromeda-evil",
+            "skills/andromeda-system/SKILL.md",
+            "skills/andromeda-system/helper.js",
+            "skills/andromeda-x",
+            "skills/x/approved.json",
+            "skills/x/tool.js",
+        ]
+    );
+    // None of it is adopted, not even with the text.
+    for paths in [
+        &["skills/x/tool.js"][..],
+        &["skills/x/approved.json"],
+        &["skills/x/SKILL.md", "skills/x/tool.js"],
+        &["skills/Bad Name/SKILL.md"],
+        &["skills/andromeda-system/SKILL.md"],
+        &["skills/andromeda-x/SKILL.md"],
+        &["mcp.json"],
+    ] {
+        let err = home.adopt(&strings(paths)).unwrap_err();
+        assert_eq!(err.code(), "lisa_tree_unsafe", "{paths:?}: {err}");
+    }
+    assert_eq!(home.current(), g(1));
+
+    let reverts = home.revert(&drift.protected).unwrap();
+    assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+    for path in [
+        "skills/Bad Name",
+        "skills/andromeda-evil",
+        "skills/andromeda-system/helper.js",
+        "skills/andromeda-x",
+        "skills/x/approved.json",
+        "skills/x/tool.js",
+    ] {
+        assert!(!exists(&home.lisa(path)), "{path}");
+        let r = reverted(&reverts, path);
+        assert!(
+            r.reason.is_some() && !r.restored && r.operation().is_none(),
+            "{r:?}"
+        );
+    }
+    // Never read, never followed.
+    assert!(matches!(
+        reverted(&reverts, "skills/x/tool.js").found,
+        Found::File { content: None, .. }
+    ));
+    assert!(matches!(
+        reverted(&reverts, "skills/andromeda-evil").found,
+        Found::Link { .. }
+    ));
+    assert!(outside.is_dir());
+    // The factory's text is back, and there is nothing to propose.
+    assert_eq!(
+        fs::read(home.lisa("skills/andromeda-system/SKILL.md")).unwrap(),
+        system
+    );
+    let back = reverted(&reverts, "skills/andromeda-system/SKILL.md");
+    assert!(back.restored && back.reason.is_none() && back.operation().is_none());
+
+    // The free text stays for adopt.
+    let after = home.scan();
+    assert_eq!(after.free, ["skills/x/SKILL.md"]);
+    assert!(after.protected.is_empty(), "{after:?}");
+    let adopted = home.adopt(&after.free).unwrap().unwrap();
     assert_eq!(adopted.paths, ["skills/x/SKILL.md"]);
-    let lisa: Vec<String> = home
-        .store
-        .manifest(g(2))
-        .unwrap()
-        .entries
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    assert_eq!(lisa, ["skills/x/SKILL.md"]);
-    assert!(!home.stored(b"module.exports = () => {}\n"));
+    assert!(!home.stored(tool));
+}
+
+/// Blocker 1 (#250), T11 §4.12: the three kept root files always exist,
+/// and a generation without one holds its placeholder there. A fresh home
+/// has nothing to report, a deletion leaves the placeholder, and a
+/// placeholder removed or replaced is put back, never unlinked.
+#[test]
+fn placeholders_are_what_a_generation_without_the_file_holds() {
+    let home = Home::new();
+    for (name, text) in PLACEHOLDERS {
+        assert_eq!(fs::read(home.lisa(name)).unwrap(), text.as_bytes());
+    }
+    assert!(home.scan().is_empty(), "{:?}", home.scan());
+    let mismatches = lisa_mismatches(&home.store, &home.layout, g(1)).unwrap();
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    // An apply over the placeholder, then a deletion: the placeholder is
+    // back, not a missing file `lisa` could create.
+    home.apply(&[put("mcp.json", b"{\"mcpServers\":{\"a\":{}}}\n")])
+        .unwrap();
+    home.apply(&[json!({"op": "delete", "domain": "lisa", "path": "mcp.json"})])
+        .unwrap();
+    assert_eq!(
+        fs::read(home.lisa("mcp.json")).unwrap(),
+        PLACEHOLDERS[0].1.as_bytes()
+    );
+    assert_eq!(mode(&home.lisa("mcp.json")), 0o640);
+    assert!(home.scan().is_empty());
+
+    fs::remove_file(home.lisa("heartbeat.json")).unwrap();
+    let edit = b"{\"channels\":{\"x\":{}}}\n";
+    fs::write(home.lisa("channels.json"), edit).unwrap();
+    let drift = home.scan();
+    assert_eq!(drift.protected, ["channels.json", "heartbeat.json"]);
+    assert_eq!(
+        lisa_mismatches(&home.store, &home.layout, home.current()).unwrap(),
+        ["channels.json", "heartbeat.json"]
+    );
+    let reverts = home.revert(&drift.protected).unwrap();
+    for (name, text) in PLACEHOLDERS {
+        assert_eq!(
+            fs::read(home.lisa(name)).unwrap(),
+            text.as_bytes(),
+            "{name}"
+        );
+    }
+    // A missing placeholder is the generation's absence: nothing to
+    // propose. An edit is.
+    let gone = reverted(&reverts, "heartbeat.json");
+    assert!(gone.restored && gone.metadata_only && gone.operation().is_none());
+    let edited = reverted(&reverts, "channels.json");
+    assert!(matches!(edited.operation(), Some(WireOp::Put { .. })));
+    // What was found is never printed, only its size.
+    assert_eq!(
+        format!("{:?}", edited.found),
+        format!(
+            "File {{ mode: 640, size: {0}, links: 1, read: Some({0}) }}",
+            edit.len()
+        )
+    );
+    assert!(home.scan().is_empty());
 }
 
 #[test]
@@ -903,34 +1038,128 @@ fn a_pending_journal_stops_the_drift_scan_until_recovery() {
     assert!(pending(
         home.adopt(&strings(&["skills/a/SKILL.md"])).unwrap_err()
     ));
+    assert!(pending(repair_view(&home.store, &home.layout).unwrap_err()));
     assert_eq!(fs::read(home.lisa("mcp.json")).unwrap(), b"{\"half\":1}\n");
     recover(&home.store, &home.layout, &NoPackages).unwrap();
     assert!(home.scan().is_empty());
     assert_eq!(fs::read(home.lisa("mcp.json")).unwrap(), b"{}\n");
 }
 
+/// Minor 4 (#250): skill text over 2 MiB cannot be adopted, so it is
+/// reverted, unread: otherwise disk and generation would never agree, and
+/// every rollback would fail with `drift_pending`.
 #[test]
-fn oversized_skill_text_is_skipped() {
+fn oversized_skill_text_is_reverted_unread() {
     let home = Home::new();
-    home.write(
-        "skills/big/SKILL.md",
-        &vec![b'x'; andromeda_harness::change::MAX_FILE_BYTES + 1],
+    home.apply(&[put("skills/big/SKILL.md", b"small\n")])
+        .unwrap();
+    let big = vec![b'x'; andromeda_harness::change::MAX_FILE_BYTES + 1];
+    home.write("skills/big/SKILL.md", &big);
+    home.write("skills/new/SKILL.md", &big);
+    let drift = home.scan();
+    assert!(drift.free.is_empty(), "{drift:?}");
+    assert_eq!(
+        drift.protected,
+        ["skills/big/SKILL.md", "skills/new/SKILL.md"]
     );
+    assert_eq!(
+        home.adopt(&strings(&["skills/big/SKILL.md", "skills/new/SKILL.md"]))
+            .unwrap(),
+        None
+    );
+    let reverts = home.revert(&drift.protected).unwrap();
+    assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+    assert_eq!(
+        fs::read(home.lisa("skills/big/SKILL.md")).unwrap(),
+        b"small\n"
+    );
+    assert!(!exists(&home.lisa("skills/new")));
+    for path in ["skills/big/SKILL.md", "skills/new/SKILL.md"] {
+        let r = reverted(&reverts, path);
+        assert!(
+            matches!(r.found, Found::File { content: None, .. }) && r.operation().is_none(),
+            "{r:?}"
+        );
+    }
+    assert!(home.scan().is_empty());
+}
+
+/// Minor 3 (#250): nesting deeper than the scan looks, and deeper than a
+/// removal holds at once, is still removed whole.
+#[test]
+fn deep_nesting_is_removed_whole() {
+    let home = Home::new();
+    home.apply(&[put("skills/a/SKILL.md", b"a\n")]).unwrap();
+    let mut deep = home.lisa("skills/a");
+    for _ in 0..100 {
+        deep = deep.join("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("t.md"), b"t\n").unwrap();
+    let drift = home.scan();
+    assert_eq!(drift.protected.len(), 1, "{drift:?}");
+    assert!(drift.protected[0].starts_with("skills/a/d/d/"));
+    let reverts = home.revert(&drift.protected).unwrap();
+    assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+    assert!(!exists(&home.lisa("skills/a/d")));
+    let left: Vec<String> = fs::read_dir(home.lisa("skills/a"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["SKILL.md"]);
+    assert!(home.scan().is_empty());
+}
+
+/// Minor 5 (#250): the scan is bounded. A directory of a skill with more
+/// entries than the scan looks at is replaced whole; past the budget,
+/// `skills/` and `plugins/` are reported truncated, and nothing that was
+/// not looked at counts as deleted.
+#[test]
+fn the_scan_is_bounded() {
+    let home = Home::new();
+    home.apply(&[put("skills/a/SKILL.md", b"a\n")]).unwrap();
+    let many = home.lisa("skills/a/many");
+    fs::create_dir_all(&many).unwrap();
+    for i in 0..=16_384 {
+        fs::File::create(many.join(format!("f{i}"))).unwrap();
+    }
+    let drift = home.scan();
+    assert_eq!(drift.protected, ["skills/a/many"]);
+    assert!(drift.truncated.is_empty(), "{drift:?}");
+    let reverts = home.revert(&drift.protected).unwrap();
+    assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+    assert!(!exists(&many));
+    assert!(home.scan().is_empty());
+
+    // `plugins/` takes all but 4 of the budget (16_384 entries on top of
+    // the 4 files expected); `skills/` then holds 5 directories, so the
+    // budget ends there or in `skills/a`. `skills/a/SKILL.md` is never
+    // reported deleted.
+    for i in 0..=16_384 {
+        fs::create_dir(home.lisa(&format!("plugins/p{i:05}"))).unwrap();
+    }
+    for slug in ["b", "c", "d", "e"] {
+        fs::create_dir(home.lisa(&format!("skills/{slug}"))).unwrap();
+    }
     let drift = home.scan();
     assert!(
         drift.free.is_empty() && drift.protected.is_empty(),
         "{drift:?}"
     );
-    assert_eq!(drift.skipped.len(), 1);
-    assert!(matches!(drift.skipped[0].why, SkipReason::TooLarge(_)));
-    assert_eq!(
-        home.adopt(&strings(&["skills/big/SKILL.md"])).unwrap(),
-        None
+    assert!(
+        drift
+            .truncated
+            .starts_with(&strings(&["plugins", "skills"])),
+        "{:?}",
+        drift.truncated
     );
 }
 
+/// Minor 3 (#250): a directory closed to the kernel would hide what is
+/// below it for good, so it is reported, not skipped; its removal fails,
+/// for the daemon to escalate.
 #[test]
-fn what_the_kernel_cannot_read_is_skipped_and_failures_do_not_stop_the_rest() {
+fn what_the_kernel_cannot_read_is_reported_and_failures_do_not_stop_the_rest() {
     if is_root() {
         eprintln!("skipped: root reads and writes regardless of mode bits");
         return;
@@ -938,17 +1167,23 @@ fn what_the_kernel_cannot_read_is_skipped_and_failures_do_not_stop_the_rest() {
     let home = Home::new();
     home.apply(&[put("skills/a/SKILL.md", b"a\n"), put("mcp.json", b"{}\n")])
         .unwrap();
-    // A skill directory closed to the kernel: its text is not "deleted".
+    // A skill directory closed to the kernel: its text is not "deleted",
+    // and the directory is replaced whole, which fails here.
     fs::set_permissions(home.lisa("skills/a"), fs::Permissions::from_mode(0o000)).unwrap();
     let drift = home.scan();
-    assert!(
-        drift.free.is_empty() && drift.protected.is_empty(),
-        "{drift:?}"
-    );
-    assert_eq!(drift.skipped.len(), 1, "{drift:?}");
-    assert_eq!(drift.skipped[0].path, "skills/a");
-    assert!(matches!(drift.skipped[0].why, SkipReason::Unreadable(_)));
+    assert!(drift.free.is_empty(), "{drift:?}");
+    assert_eq!(drift.protected, ["skills/a"]);
+    let reverts = home.revert(&drift.protected).unwrap();
+    assert!(reverts.reverted.is_empty(), "{reverts:?}");
+    assert_eq!(reverts.failed.len(), 1);
+    assert_eq!(reverts.failed[0].0, "skills/a");
+    // One the kernel can open but not list (no search permission): the
+    // same.
+    fs::set_permissions(home.lisa("skills/a"), fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(home.scan().protected, ["skills/a"]);
     fs::set_permissions(home.lisa("skills/a"), fs::Permissions::from_mode(0o770)).unwrap();
+    // Listable again: nothing left to do there.
+    assert!(home.scan().is_empty());
 
     // A file the kernel cannot remove, next to one it can put back.
     home.write("skills/a/sub/x.md", b"x\n");

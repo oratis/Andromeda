@@ -587,25 +587,51 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 （内核无法把一次文件写入归到具体会话，所以从严）。标记不阻止生效，只保证人能看到并一键撤销。
 `POST /v2/generations/{n}/mark-good` 同时清除该标记。
 
-**实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计与待定变更由守护进程与 T08-7 负责（`track-b-executor-interfaces.md` 的“T08-13”）。
+**实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计、升级与待定变更由守护进程（T04-11）与 T08-7 负责，接法见本节末尾。
 
-- **`scan`**：持锁、只读，与 `current` 的清单比对，返回 `Drift { free, protected, view, skipped }`。
-  - 从 `LISA_HOME` 的根列目录，逐项用 T11 的表归类，只进入 `skills/`、`plugins/` 和三个根文件。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
-  - **自由**：`skills/<slug>/SKILL.md` 是普通文件或不存在，且内容与清单不同（含新建与删除）。
-  - **受保护**：其余受跟踪内容与清单不同、是新建的或被删了；或者内核写的文件属主、权限位不对。
-  - **整体上报为受保护**：任何受跟踪路径上（自由路径也算）出现符号链接、有第二个名字的文件（硬链接）、特殊文件、该放文件处的目录，或该放目录处的其他东西，都按那一项整体上报，不看其下。
-  - **`skipped`**：拒收的路径（`tool.js`、`approved.json`、T11 不接受的技能名或插件名）附 T11 的理由上报，从不读取、收编或删除。超过 2 MiB 的技能正文、读不了的目录也列在这里；读不了的目录下的文件不算被删。
-  - **不看**：不跟踪的路径（`memory/`、`soul/` 等）、Ring 0 固定路径（`.home/`、`config.env`）与不可修改的路径（`plugins/andromeda/**`、`skills/andromeda-*/**`）既不读，也不报。
+- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`，P3 按此物化）。
+  - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
+- **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
+  - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
+  - **自由**：`skills/<slug>/SKILL.md` 是只有一个名字、不超过 2 MiB 的普通文件或不存在，且内容与清单不同（含新建与删除）。新建的、大小不同的不读，只有可能相同的才读来比对。
+  - **受保护**：其余受跟踪内容与期望不同、是新建的或被删了；内核写的文件属主、权限位不对；超过 2 MiB 的技能正文（收编不了，留着会让磁盘与代际永远对不上，回滚与回退一直 `drift_pending`）。
+  - **受保护，整体上报、删除且不读**：T11 拒收的路径（`tool.js`、`approved.json`、不合规的技能名或插件名），以及 `skills/andromeda-*` 下不是出厂的内容（含 `lisa` 自建的 `skills/andromeda-x` 和指向别处的链接）。T11 §4.12 与 P4：LISA 不会加载被植入的东西。
+  - **受保护，整体上报**：任何受跟踪路径上（自由路径也算）出现符号链接、有第二个名字的文件（硬链接）、特殊文件、该放文件处的目录、该放目录处的其他东西，或内核列不出的目录（`lisa` 关掉了权限，或条目超过 `MAX_SCAN_ENTRIES`）。按那一项整体上报，不看其下；其下的代际文件不算被删。
+  - **不看**：不跟踪的路径（`memory/`、`soul/` 等），以及只有内核能写的 Ring 0 路径（`.home/`、`config.env`、`plugins/andromeda/**`，每次启动由 T11 的 P2、P3 修正）。
+  - **`unnamed`**：不是 UTF-8 的名字（按有损形式列出），T11 不归类，LISA（Node）也按名字打不开；只供审计。
+  - **规模上限**：每次扫描最多看 `MAX_SCAN_ENTRIES`（16384）个目录条目，另加代际文件数。`skills/<slug>` 之下条目更多的目录整体上报；预算用完时，`skills/` 或 `plugins/` 列入 `truncated`，未看到的部分不算被删。已上报的照常处理，后续扫描逐步推进。
   - **视图**：`harness` 链接的目标须正是切换时写下的 `harness.d/<名字>`（别处同名的目录不算），指向当前代际已物化的目录；其中每个文件的内容与权限位须等于出厂层 ⊕ 覆盖封存后的结果。
 - **`adopt(store, layout, paths, tainted, now)`**：只接受自由路径，否则整批拒绝。
-  - 持锁逐项重读，只收编仍有不同的：经普通目录到达、只有一个名字、不超过 2 MiB 的普通文件，或它的缺失。权限位记 0644。
-  - 新代际来源 `drift`、提出者 `harness`，`tainted` 由守护进程给出。它走与应用相同的第 3、5、7 步，LISA 侧不写，不重启，不验证。应用日志同样留到调用方记下激活、以 `applied.change` 调 `acknowledge` 为止。
-- **`revert(store, layout, paths)`**：只接受受保护路径、自由路径与 `skills/<slug>` 本身；Ring 0、拒收、不跟踪的路径和 `skills/`、`plugins/` 本身整批拒绝。持锁逐项重看，只处理仍有不同的。
-  - 文件或链接用同目录改名换回清单内容，或者删除（删的是链接本身）。目录，以及该放目录处的东西，先整体删除（逐层不跟随链接），再写回清单内容。是普通文件的自由正文归收编，这里不碰。
-  - 返回 `Reverted { found, restored, metadata_only }`。`operation()` 把找到的内容转成待定变更的一项操作（put 或 delete）；链接、目录、未读取的内容和只差属主或权限位的不给。
-  - 某项失败时记入 `failed`，其余照做；下一轮扫描会再发现它。
+  - 持锁逐项重读，只收编仍有不同的：经普通目录到达、只有一个名字、不超过 2 MiB 的普通文件，或它的缺失。权限位记 0644。一次最多收编一个变更的量（256 个路径、8 MiB），其余留给下一轮。
+  - 新代际来源 `drift`、提出者 `harness`。它走与应用相同的第 3、5、7 步，LISA 侧不写，不重启，不验证。应用日志同样留到调用方记下激活、以 `applied.change` 调 `acknowledge` 为止。
+  - `tainted`：自上一次没有自由漂移的扫描以来，**任何时刻**存在过带污点的 harness 会话即为真。只看收编那一刻不够：在 10 秒合并窗口内写完并结束的会话也要算。
+  - 不跑变更检查（T08-6）：技能正文是自由内容、不可执行，按 LISA 写下的原样收编，内嵌的密钥（V7）也照收；待复核标记负责让人看到。
+- **`revert(store, layout, paths)`**：接受受保护路径、自由路径、`skills/<slug>` 本身、T11 拒收的路径和 `skills/andromeda-*` 下的路径；`plugins/andromeda/**`、Ring 0 固定路径、不跟踪的路径和 `skills/`、`plugins/` 本身整批拒绝。持锁逐项重看，只处理仍有不同的。
+  - 文件或链接用同目录改名换回期望内容（常在根文件换回占位内容，出厂系统技能换回出厂内容），或者删除（删的是链接本身）。目录、该放目录处的东西、内核列不出的目录，先整体删除（逐层不跟随链接），再写回期望内容。是可读普通文件、不超过 2 MiB 的自由正文归收编，这里不碰。
+  - 拒收的与非出厂的整体删除、不读，`Reverted.reason` 记原因（T11 的理由，或"只有出厂的系统技能能在 `skills/andromeda-*` 下"）。
+  - 删除不受嵌套深度与条目数限制：深于 `MAX_DEPTH` 的子目录先移到上层再删，名字分批读取，文件描述符与内存都有上限。崩溃留下的 `.andromeda-removing-*` 由下一轮扫描当漂移删掉。
+  - 返回 `Reverted { found, restored, metadata_only, reason }`。`operation()` 把找到的内容转成待定变更的一项操作（put，或 delete：文件缺失或只剩占位内容）；链接、目录、未读取的内容、只差属主或权限位的、拒收的与非出厂的都不给。`found` 的 `Debug` 只显示大小，不打印内容。
+  - 某项失败时记入 `failed`，其余照做。
 - **`repair_view`**：视图受损时重新物化当前代际并切换链接，删掉受损的副本，保留上一代际的视图。
-- **未完成的应用日志**：`scan`、`adopt`、`revert` 都拒绝（`RecoveryPending`），先调 `recover`。
+- **未完成的应用日志**：`scan`、`adopt`、`revert`、`repair_view` 都拒绝（`RecoveryPending`），先调 `recover`。
+
+**守护进程接线（T04-11）**：
+
+- **启动（T04 第 8 步）**：先 `recover`，再 `ensure_active`；T11 的 P2、P3 之后做 P4：`scan`，处理 `view`、`protected`，然后按下面的规则处理 `free`。
+  - P4 的 `revert` 有 `failed`（例如 `lisa` 关掉权限的目录），或 `scan` 本身报 `lisa_tree_unsafe`：不启动 `lisa`，服务 `Failed`，原因 `drift_unreverted`，提示 `andromeda rescue fix-perms`。
+- **定时器**：每 `drift.scan_interval_seconds` 秒（默认 30 秒，Android 5 秒，§4.15）调 `scan`。
+  - `RecoveryPending`：调 `recover`（审计同启动时），再扫。
+  - `lisa_tree_unsafe`：`skills/` 或 `plugins/` 不是真实目录，属 T04 预检；告警。
+  - 同一轮按顺序：
+    1. `view` 非空：立即 `repair_view`，审计 `drift.reverted`（视图路径或 `link: true`）。
+    2. `protected` 非空：立即 `revert`。
+       - 每个 `Reverted` 审计 `drift.reverted`（`found`、`restored`、`metadata_only`、`reason`）。
+       - `failed`：审计并告警，姿态降级；下一次启动的 P4 不放行，直到修好。
+       - 收集各项 `operation()`，有则以 `drift.generation` 为基、提出者 `system`、带污点提交一个待定变更（T08-7）。revert 不产生代际。
+    3. `free` 非空：记下首次发现时间，满 10 秒再扫一次，然后 `adopt`，`tainted` 按上文的时间窗口。成功则审计 `drift.adopted`（`applied.generation`、`applied.previous`、`paths`、`tainted`），再 `acknowledge`。`Ok(None)`：已无可收编的。
+    4. `unnamed`：每个路径审计一次。`truncated` 非空：告警并写进姿态。
+- 收编或还原之后，之前以 `drift_pending` 失败的应用可以重试。
+- **Android**：单一 UID，`plugins/andromeda/**` 在两次启动之间只靠权限之外的检查；本期只在启动时由 P3 修正，运行中的检查随 T11 的 M4 工作补上。
 
 ### 4.10 回滚、固定与清理
 
