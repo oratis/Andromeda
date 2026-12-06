@@ -224,6 +224,8 @@ section!(
         retain_closed_days: u32 = 7,
         retain_closed_max_bytes: u64 = 536_870_912,
         call_approval_ttl_seconds: u64 = 900,
+        /// 0 turns the idle close of subagent sessions off (T03 §4.5).
+        subagent_idle_close_seconds: u64 = 900,
     }
 );
 

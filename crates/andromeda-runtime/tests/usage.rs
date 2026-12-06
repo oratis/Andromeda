@@ -758,6 +758,19 @@ async fn an_allocation_holds_the_parent_budget_and_is_not_usage() {
     assert_eq!(store.allocations(), vec![]);
     writer.flush().await.unwrap();
     writer.shutdown().unwrap();
+    // Review minor (#178): the child used dimensions the parent does not
+    // limit (requests, tokens_in), which the allocation does not hold;
+    // that is not an overrun.
+    let settles: Vec<Value> = lines(dir.path(), "2026-12-04.jsonl")
+        .into_iter()
+        .filter(|l| l["rec"]["type"] == "settle")
+        .collect();
+    assert_eq!(settles.len(), 2);
+    assert!(
+        settles
+            .iter()
+            .all(|l| l["rec"]["exceeded_reservation"] == false)
+    );
     let s = start(dir.path(), day(0));
     assert_eq!(s.store.session(f.parent), usage(1, 1000, 120));
     assert_eq!(s.store.grant(f.grant), uses(1));
