@@ -1219,7 +1219,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 上游 4xx/5xx | 原样透传状态码与响应体；401/403 换成 `upstream_auth_failed`，命中密钥扫描的换成网关错误体（§4.6.5） |
 | 账本或审计写入失败或卡住超过 10 秒 | 503 `storage_unavailable`（`reason` 为 `ledger_unavailable` 或 `audit_unavailable`，与 T04 §4.12 一致），拒绝新请求直到 `andromedad` 重启 |
 | 令牌文件损坏 | 视为空列表并告警；LISA 下次重启拿新令牌，期间其请求 401 |
-| `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
+| `andromedad` 重启 | 读回 `gateway_tokens.json` 的哈希，随即作废全部 LISA 与心跳令牌（现状，T04-4：被管进程随特权助手的连接一起被杀，LISA 与定时运行都活不过重启；作废在内存里立即生效，写盘失败也不会让旧令牌复活，#315 评审）；LISA 下次启动拿新令牌 |
 | 账本少返回了合计（适配器的缺陷） | 500 `internal_error`（`details.reason = "ledger_totals"`），不把那个预算当作没用过（§4.8.4 现状） |
 
 **接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录，§4.10 现状）合并之前，

@@ -701,7 +701,10 @@ async fn the_generations_routes_reach_the_gateway() {
 /// upstream (the mock, trusted through `[gateway] ca_bundle`), the answer
 /// relayed, the use in T03's ledger and a `model.request` in the audit log.
 #[tokio::test]
-#[allow(clippy::too_many_lines, reason = "one request: mock, registry, key, kernel, checks")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one request: mock, registry, key, kernel, checks"
+)]
 async fn a_model_request_reaches_the_provider_with_its_key() {
     use andromeda_mock_upstream::{Mock, scenario, serve, tls, upstream};
     let f = fixture!();
@@ -857,5 +860,45 @@ async fn an_unwritable_revocation_is_reported_and_holds_in_memory() {
         tokens.verify(token.as_bytes(), Utc::now()).is_none(),
         "in memory"
     );
+    kernel.stop("test").await;
+}
+
+/// A restart revokes every LISA and run token (nothing holding one survives
+/// it), even without a planned shutdown: a revocation that was never
+/// written cannot come back.
+#[tokio::test]
+async fn a_restart_revokes_every_lisa_and_run_token() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let lisa = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"]
+        .clone();
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let ran = run
+        .set
+        .iter()
+        .find(|(k, _)| k == "ANTHROPIC_API_KEY")
+        .unwrap()
+        .1
+        .clone();
+    // No serve, so no shutdown revocation: as after a crash.
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(
+        tokens.verify(lisa.as_bytes(), Utc::now()).is_none(),
+        "LISA's"
+    );
+    assert!(
+        tokens.verify(ran.as_bytes(), Utc::now()).is_none(),
+        "the run's"
+    );
+    assert_eq!(tokens.live(Utc::now()), 0);
     kernel.stop("test").await;
 }

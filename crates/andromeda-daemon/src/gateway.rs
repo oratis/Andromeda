@@ -815,6 +815,19 @@ impl ModelGateway {
             Arc::new(andromeda_executor::egress::SystemResolver),
         );
         let tokens = Arc::new(step.tokens);
+        // Nothing that held a LISA or run token survives a restart (the
+        // services die with the helper's connection, T04-6): every such
+        // token goes now, in memory at once even when the write fails, so
+        // a revocation that was never persisted cannot come back (#315
+        // review, for #321).
+        let revoked = Arc::clone(&tokens);
+        let _ = tokio::task::spawn_blocking(move || {
+            revoke_persisted("LISA's and the runs' tokens, at start", || {
+                revoked.revoke_label(TokenLabel::Lisa)?;
+                revoked.revoke_label(TokenLabel::Heartbeat)
+            })
+        })
+        .await;
         let gateway = Gateway::new(GatewayParts {
             config,
             models: Arc::clone(step.models),
