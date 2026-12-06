@@ -88,8 +88,35 @@
 [Doctor::NotReported] andromedad did not report it
 [Doctor::Identity] operator (uid 1001)
 [Doctor::Identity] harness: an operator sees more of this report
-[Doctor::Posture] disposable · boundary container
-[Doctor::Posture] personal · boundary none · degraded: no_landlock, egress_unenforced
+[Doctor::PostureMissing] andromedad answered without a posture: nothing about isolation can be vouched for
+[Doctor::Boundary] disposable · boundary container
+[Doctor::Boundary] personal · boundary none: no machine boundary, so commands are refused
+[Doctor::Separation] principals separated (full)
+[Doctor::Separation] principal separation degraded: the agent's processes are not kept apart
+[Doctor::NoSandbox] no sandbox backend: commands cannot be confined
+[Doctor::Sandbox] linux-landlock: uid_separation, landlock, seccomp
+[Doctor::Egress] outbound network enforced
+[Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
+[Doctor::Egress] outbound network none: nothing controls outbound traffic
+[Doctor::LimitsDelegated] cgroup limits delegated
+[Doctor::LimitsNotDelegated] cgroups not delegated: limits fall back to rlimits
+[Doctor::Resources] CPU 2000m · memory 6.0 GiB (2000m and 5.5 GiB recommended)
+[Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
+[Doctor::PersonalDataHidden] no personal data visible to tools
+[Doctor::PersonalDataUnhidden] personal data is visible to the agent's tools
+[Doctor::HarnessSandboxed] LISA runs sandboxed
+[Doctor::HarnessUnsandboxed] LISA runs without a sandbox
+[Doctor::HarnessUnknown] LISA's isolation is not reported (not running, or not shown to this principal)
+[Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity unknown): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
+[Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
+[Doctor::ChannelDetectionOnly] the root package channel is on, with protected files only detected and restored, not blocked
+[Doctor::ChannelReported] the package channel reports normally
+[Doctor::ChannelUnknown] the package channel is not reported (unknown)
+[Doctor::ServicesUnlisted] andromedad lists no services, not even LISA
+[Doctor::NotRecognized] andromedad does not recognize the current identity
+[Doctor::OfflineIdentity] caller   uid 1000 (ada), not in the andromeda-operators group
+[Doctor::OfflineIdentity] caller   uid 1000, added to andromeda-operators; log in again to use it
+[Doctor::OfflineIdentity] caller   uid 0 (root), in the andromeda-operators group
 [Doctor::SandboxReady] linux-landlock ready
 [Doctor::SandboxReady] ready
 [Doctor::SandboxUnavailable] the sandbox is not ready (unknown): commands get sandbox_unavailable

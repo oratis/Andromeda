@@ -316,10 +316,54 @@ pub(crate) enum DoctorMsg {
         principal: String,
         uid: Option<u64>,
     },
-    Posture {
-        kind: String,
+    /// `GET /v2/posture` answered without a posture.
+    PostureMissing,
+    Boundary {
         boundary: String,
-        degraded: Vec<String>,
+        kind: String,
+    },
+    Separation {
+        value: String,
+    },
+    NoSandbox,
+    Sandbox {
+        backend: String,
+        features: Vec<String>,
+    },
+    Egress {
+        value: String,
+    },
+    LimitsDelegated,
+    LimitsNotDelegated,
+    Resources {
+        cpu_millis: Option<u64>,
+        memory_bytes: Option<u64>,
+    },
+    PersonalDataHidden,
+    PersonalDataUnhidden,
+    HarnessSandboxed,
+    HarnessUnsandboxed,
+    HarnessUnknown,
+    /// #187/#188: "integrity unknown" or "integrity", and where to clear it.
+    ChannelWithdrawn {
+        integrity_unknown: bool,
+        path: String,
+    },
+    ChannelDetectionOnly,
+    ChannelReported,
+    ChannelUnknown,
+    /// `GET /v2/services` lists no service (LISA is a built-in one).
+    ServicesUnlisted,
+    /// `/v2/health` answered 401: the catalog's explanation of who the
+    /// caller is (T10 §4.3).
+    NotRecognized {
+        explanation: String,
+    },
+    OfflineIdentity {
+        uid: u32,
+        user: Option<String>,
+        /// `member`, `needs_relogin` or `not_member`.
+        operator_group: &'static str,
     },
     SandboxReady {
         backend: Option<String>,
@@ -720,7 +764,27 @@ mod tests {
             DoctorMsg::RequestFailed { .. } => "RequestFailed",
             DoctorMsg::NotReported => "NotReported",
             DoctorMsg::Identity { .. } => "Identity",
-            DoctorMsg::Posture { .. } => "Posture",
+            DoctorMsg::PostureMissing => "PostureMissing",
+            DoctorMsg::Boundary { .. } => "Boundary",
+            DoctorMsg::Separation { .. } => "Separation",
+            DoctorMsg::NoSandbox => "NoSandbox",
+            DoctorMsg::Sandbox { .. } => "Sandbox",
+            DoctorMsg::Egress { .. } => "Egress",
+            DoctorMsg::LimitsDelegated => "LimitsDelegated",
+            DoctorMsg::LimitsNotDelegated => "LimitsNotDelegated",
+            DoctorMsg::Resources { .. } => "Resources",
+            DoctorMsg::PersonalDataHidden => "PersonalDataHidden",
+            DoctorMsg::PersonalDataUnhidden => "PersonalDataUnhidden",
+            DoctorMsg::HarnessSandboxed => "HarnessSandboxed",
+            DoctorMsg::HarnessUnsandboxed => "HarnessUnsandboxed",
+            DoctorMsg::HarnessUnknown => "HarnessUnknown",
+            DoctorMsg::ChannelWithdrawn { .. } => "ChannelWithdrawn",
+            DoctorMsg::ChannelDetectionOnly => "ChannelDetectionOnly",
+            DoctorMsg::ChannelReported => "ChannelReported",
+            DoctorMsg::ChannelUnknown => "ChannelUnknown",
+            DoctorMsg::ServicesUnlisted => "ServicesUnlisted",
+            DoctorMsg::NotRecognized { .. } => "NotRecognized",
+            DoctorMsg::OfflineIdentity { .. } => "OfflineIdentity",
             DoctorMsg::SandboxReady { .. } => "SandboxReady",
             DoctorMsg::SandboxUnavailable { .. } => "SandboxUnavailable",
             DoctorMsg::ServicesReady { .. } => "ServicesReady",
@@ -757,7 +821,7 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 46;
+    const DOCTOR_VARIANTS: usize = 66;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -815,15 +879,79 @@ mod tests {
                 principal: "harness".into(),
                 uid: None,
             },
-            DoctorMsg::Posture {
-                kind: "disposable".into(),
+            DoctorMsg::PostureMissing,
+            DoctorMsg::Boundary {
                 boundary: "container".into(),
-                degraded: Vec::new(),
+                kind: "disposable".into(),
             },
-            DoctorMsg::Posture {
-                kind: "personal".into(),
+            DoctorMsg::Boundary {
                 boundary: "none".into(),
-                degraded: names(&["no_landlock", "egress_unenforced"]),
+                kind: "personal".into(),
+            },
+            DoctorMsg::Separation {
+                value: "full".into(),
+            },
+            DoctorMsg::Separation {
+                value: "degraded".into(),
+            },
+            DoctorMsg::NoSandbox,
+            DoctorMsg::Sandbox {
+                backend: "linux-landlock".into(),
+                features: names(&["uid_separation", "landlock", "seccomp"]),
+            },
+            DoctorMsg::Egress {
+                value: "enforced".into(),
+            },
+            DoctorMsg::Egress {
+                value: "cooperative".into(),
+            },
+            DoctorMsg::Egress {
+                value: "none".into(),
+            },
+            DoctorMsg::LimitsDelegated,
+            DoctorMsg::LimitsNotDelegated,
+            DoctorMsg::Resources {
+                cpu_millis: Some(2000),
+                memory_bytes: Some(6_442_450_944),
+            },
+            DoctorMsg::Resources {
+                cpu_millis: None,
+                memory_bytes: None,
+            },
+            DoctorMsg::PersonalDataHidden,
+            DoctorMsg::PersonalDataUnhidden,
+            DoctorMsg::HarnessSandboxed,
+            DoctorMsg::HarnessUnsandboxed,
+            DoctorMsg::HarnessUnknown,
+            DoctorMsg::ChannelWithdrawn {
+                integrity_unknown: true,
+                path: "/tmp/t-sandbox/withdrawn.json".into(),
+            },
+            DoctorMsg::ChannelWithdrawn {
+                integrity_unknown: false,
+                path: "/tmp/t-sandbox/withdrawn.json".into(),
+            },
+            DoctorMsg::ChannelDetectionOnly,
+            DoctorMsg::ChannelReported,
+            DoctorMsg::ChannelUnknown,
+            DoctorMsg::ServicesUnlisted,
+            DoctorMsg::NotRecognized {
+                explanation: "andromedad does not recognize the current identity".into(),
+            },
+            DoctorMsg::OfflineIdentity {
+                uid: 1000,
+                user: Some("ada".into()),
+                operator_group: "not_member",
+            },
+            DoctorMsg::OfflineIdentity {
+                uid: 1000,
+                user: None,
+                operator_group: "needs_relogin",
+            },
+            DoctorMsg::OfflineIdentity {
+                uid: 0,
+                user: Some("root".into()),
+                operator_group: "member",
             },
             DoctorMsg::SandboxReady {
                 backend: Some("linux-landlock".into()),

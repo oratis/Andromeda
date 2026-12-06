@@ -91,6 +91,18 @@ fn today() -> Vec<(&'static str, StatusCode, Value)> {
     ]
 }
 
+/// A healthy posture (T07 §4.9), with the operator's report.
+fn posture() -> Value {
+    json!({"posture": {
+        "kind": "disposable", "boundary": "container", "principal_separation": "full",
+        "egress_control": "enforced", "sandbox_backend": "linux-landlock",
+        "sandbox_features": [{"feature": "uid_separation"}, {"feature": "cgroup_limits"},
+                             {"feature": "landlock", "abi": 6}, {"feature": "seccomp"}],
+        "cpu_limit_millis": 2000, "memory_limit_bytes": 6_442_450_944_u64, "degraded": []},
+      "report": {"harness_attestation": {"level": "sandbox"},
+                 "sandbox": {"package_channel": {"mode": "off", "available": false}}}})
+}
+
 /// Everything F06 §3.1 reads, healthy.
 fn complete() -> Vec<(&'static str, StatusCode, Value)> {
     let mut routes = today();
@@ -101,11 +113,7 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
         "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
         "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64}});
     routes.extend([
-        (
-            "/v2/posture",
-            StatusCode::OK,
-            json!({"posture": {"kind": "disposable", "boundary": "container", "degraded": []}}),
-        ),
+        ("/v2/posture", StatusCode::OK, posture()),
         (
             "/v2/services",
             StatusCode::OK,
@@ -175,7 +183,15 @@ fn a_healthy_system_passes_and_reports_json() {
             "daemon",
             "api_version",
             "identity",
-            "posture",
+            "posture.boundary",
+            "posture.principal_separation",
+            "posture.sandbox",
+            "posture.egress",
+            "posture.limits",
+            "posture.resources",
+            "posture.personal_data",
+            "posture.harness",
+            "posture.package_channel",
             "sandbox",
             "services",
             "providers",
@@ -211,11 +227,18 @@ fn a_healthy_system_passes_and_reports_json() {
         )),
         "{stdout}"
     );
+    let line = |start: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start:?} in {stdout}"))
+            .to_owned()
+    };
     assert!(
-        stdout.contains("\n✔ daemon               andromedad 0.2.0 answers (up 1m 0s)\n"),
+        line("✔ daemon ").ends_with("  andromedad 0.2.0 answers (up 1m 0s)"),
         "{stdout}"
     );
-    assert!(stdout.contains("\n! cli_path             "), "{stdout}");
+    line("! cli_path ");
     assert!(stdout.ends_with("skipped\n"), "{stdout}");
 }
 
@@ -335,7 +358,106 @@ fn an_unreachable_daemon_exits_3_with_local_facts() {
     let report: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(report["health"], Value::Null);
     assert_eq!(report["offline"]["socket_exists"], false);
+    // Every key of the shape, null (#245 review), and who is asking.
+    for key in ["whoami", "posture", "services", "providers"] {
+        assert_eq!(report.get(key), Some(&Value::Null), "{key}");
+    }
+    assert!(report["offline"]["uid"].is_u64());
+    assert!(report["offline"]["operator_group"].is_string());
     assert_eq!(status_of(&checks(&report), "daemon"), "fail");
     let line: Value = serde_json::from_str(text(&json.stderr).lines().last().unwrap()).unwrap();
     assert_eq!(line["exit_code"], 3);
+}
+
+/// #245 review blocker: a withdrawn package channel fails, as "integrity
+/// unknown", with where to clear it; so does a posture-less answer.
+#[test]
+fn a_degraded_posture_fails() {
+    let mut routes = complete();
+    let index = routes
+        .iter()
+        .position(|(path, _, _)| *path == "/v2/posture")
+        .unwrap();
+    routes[index].2["posture"]["degraded"] =
+        json!([{"code": "package_channel_withdrawn", "message": "integrity_unknown"}]);
+    routes[index].2["posture"]["boundary"] = json!("none");
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("✘ posture.boundary"), "{stdout}");
+    assert!(stdout.contains("✘ posture.package_channel"), "{stdout}");
+    assert!(stdout.contains("integrity unknown"), "{stdout}");
+    assert!(stdout.contains("-sandbox/withdrawn.json"), "{stdout}");
+
+    let mut bare = complete();
+    let index = bare
+        .iter()
+        .position(|(path, _, _)| *path == "/v2/posture")
+        .unwrap();
+    bare[index].2 = json!({"digest": "x"});
+    let server = serve(bare);
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "posture"), "fail");
+}
+
+/// #245 review: a 401 from /v2/health is the caller's identity, explained
+/// as for any command (T10 §4.3); the daemon did answer. The JSON keeps
+/// every key, null.
+#[test]
+fn an_unknown_caller_is_explained() {
+    let server = serve(vec![(
+        "/v2/health",
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "principal_unknown", "message": "no principal for this uid"}),
+    )]);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("✔ daemon"), "{stdout}");
+    assert!(stdout.contains("✘ identity"), "{stdout}");
+    assert!(
+        stdout.contains("does not recognize the current identity"),
+        "{stdout}"
+    );
+    let json = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    for key in ["health", "whoami", "posture", "services", "providers"] {
+        assert_eq!(report.get(key), Some(&Value::Null), "{key}");
+    }
+}
+
+/// #245 review: every string andromedad sends is sanitized: principals,
+/// degraded codes, service names, provider ids.
+#[test]
+fn every_daemon_string_is_sanitized() {
+    let mut routes = complete();
+    let evil = "x\u{1b}[2Jy";
+    for (path, _, body) in &mut routes {
+        match *path {
+            "/v2/whoami" => body["principal"] = json!(evil),
+            "/v2/posture" => {
+                body["posture"]["boundary"] = json!(evil);
+                body["posture"]["degraded"] = json!([{"code": evil, "message": evil}]);
+            }
+            "/v2/services" => {
+                body["services"] = json!([{"name": evil, "critical": false, "state": evil}]);
+            }
+            "/v2/models/providers" => {
+                body["providers"] = json!([{"id": evil, "enabled": true, "secret_present": true,
+                    "last_probe": {"ok": false}}]);
+            }
+            _ => {}
+        }
+    }
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    let stdout = text(&output.stdout);
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains("x\\x1b[2Jy"), "{stdout}");
 }

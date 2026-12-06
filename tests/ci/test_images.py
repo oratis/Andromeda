@@ -774,12 +774,26 @@ if command == "exec":
                   for name in ("daemon", "api_version", "identity", "audit")]
         if not DAEMON:
             checks[0]["status"] = "fail"
-            say(json.dumps({"health": None, "offline": {"socket_exists": False}, "checks": checks[:1]}) + "\n", 3)
-        checks.append({"name": "providers", "status": "fail", "message": ""})
+            offline = {"socket_exists": False, "andromedad_check": {"exit_code": 0, "output": ""},
+                       "startup_failure": None}
+            if doctor == "check_failed":
+                offline["andromedad_check"]["exit_code"] = 78
+            if doctor == "started_and_failed":
+                offline["startup_failure"] = {"step": 5, "code": "x"}
+            say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
+        pending = ["posture", "sandbox", "services", "generation", "approvals", "disk", "operator_tty"]
+        if doctor == "providers_served":
+            # Served: a fresh container has no key, so it fails.
+            checks.append({"name": "providers", "status": "fail", "message": ""})
+        else:
+            pending.append("providers")
+        checks += [{"name": name, "status": "skip", "message": ""} for name in pending]
         if doctor == "audit":
             checks[3]["status"] = "fail"
         if doctor == "identity":
             checks[2]["status"] = "warn"
+        if doctor == "unexplained_skip":
+            checks.append({"name": "stopped", "status": "skip", "message": ""})
         say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
     if cmd[:2] == ["andromeda", "--json"]:
         say("{}\n")
@@ -981,8 +995,13 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_DOCTOR": "crash"}, {}, "andromeda --json doctor: the answer is not doctor's JSON report"),
             ({"FAKE_DOCTOR": "garbage"}, {}, "the answer is not doctor's JSON report"),
             ({"FAKE_DOCTOR": "garbage"}, self.complete, "the answer is not doctor's JSON report"),
-            ({"FAKE_DOCTOR": "audit"}, self.complete, "failed: audit, providers"),
+            ({"FAKE_DOCTOR": "audit"}, self.complete, "failed: audit"),
             ({"FAKE_DOCTOR": "identity"}, self.complete, "not passed: identity"),
+            # #245 review: the offline facts, and skips only with a named step.
+            ({"FAKE_DOCTOR": "check_failed"}, {}, "andromedad --check did not pass"),
+            ({"FAKE_DOCTOR": "started_and_failed"}, {}, "a start failed"),
+            ({"FAKE_DOCTOR": "unexplained_skip"}, self.complete, "skipped without a pending step: stopped"),
+            ({"FAKE_DOCTOR": "providers_served"}, self.complete, "no longer skipped, clear PENDING_SKIPS: providers"),
         ]
         for env, mode, message in cases:
             with self.subTest(env=env, complete=bool(mode)):

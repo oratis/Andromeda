@@ -303,16 +303,87 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("主体 {principal}{uid}：operator 能看到本报告的更多内容")
             }
         }
-        DoctorMsg::Posture {
-            kind,
-            boundary,
-            degraded,
-        } => {
-            if degraded.is_empty() {
+        DoctorMsg::PostureMissing => "andromedad 的应答里没有姿态：无法为隔离作任何担保".to_owned(),
+        DoctorMsg::Boundary { boundary, kind } => {
+            if matches!(boundary.as_str(), "container" | "vm" | "jail") {
                 format!("{kind} · 边界 {boundary}")
             } else {
-                format!("{kind} · 边界 {boundary} · 降级：{}", list(degraded))
+                format!("{kind} · 边界 {boundary}：没有机器边界，命令执行会被拒绝")
             }
+        }
+        DoctorMsg::Separation { value } => {
+            if value == "full" {
+                "主体分离（full）".to_owned()
+            } else {
+                format!("主体分离 {value}：agent 的进程没有被隔开")
+            }
+        }
+        DoctorMsg::NoSandbox => "没有沙箱后端：命令无法被约束".to_owned(),
+        DoctorMsg::Sandbox { backend, features } => {
+            if features.is_empty() {
+                format!("{backend}（无特性）")
+            } else {
+                format!("{backend}，特性：{}", list(features))
+            }
+        }
+        DoctorMsg::Egress { value } => match value.as_str() {
+            "enforced" => "出网控制 enforced".to_owned(),
+            "cooperative" => "出网控制 cooperative：允许清单不由内核强制".to_owned(),
+            other => format!("出网控制 {other}：出站流量不受控制"),
+        },
+        DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
+        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：限额退回 rlimit".to_owned(),
+        DoctorMsg::Resources {
+            cpu_millis,
+            memory_bytes,
+        } => {
+            let cpu = cpu_millis.map_or_else(|| "CPU 未知".to_owned(), |cpu| format!("CPU {cpu}m"));
+            let memory = memory_bytes.map_or_else(
+                || "内存未知".to_owned(),
+                |memory| format!("内存 {}", super::bytes(memory)),
+            );
+            format!("{cpu} · {memory}（建议 2000m 与 5.5 GiB）")
+        }
+        DoctorMsg::PersonalDataHidden => "没有对工具可见的个人数据".to_owned(),
+        DoctorMsg::PersonalDataUnhidden => "个人数据对 agent 的工具可见".to_owned(),
+        DoctorMsg::HarnessSandboxed => "LISA 在沙箱中运行".to_owned(),
+        DoctorMsg::HarnessUnsandboxed => "LISA 没有在沙箱中运行".to_owned(),
+        DoctorMsg::HarnessUnknown => {
+            "没有报告 LISA 的隔离（未运行，或不向当前主体显示）".to_owned()
+        }
+        DoctorMsg::ChannelWithdrawn {
+            integrity_unknown,
+            path,
+        } => format!(
+            "包管理通道已撤回（{}）：系统文件可能被改动。检查之后删除 {path} 并重启特权助手",
+            if *integrity_unknown {
+                "integrity unknown"
+            } else {
+                "integrity"
+            }
+        ),
+        DoctorMsg::ChannelDetectionOnly => {
+            "root 包管理通道已开启，受保护文件只检测与恢复，不阻止".to_owned()
+        }
+        DoctorMsg::ChannelReported => "包管理通道报告正常".to_owned(),
+        DoctorMsg::ChannelUnknown => "没有包管理通道的报告（未知）".to_owned(),
+        DoctorMsg::ServicesUnlisted => "andromedad 没有列出任何服务，连 LISA 也没有".to_owned(),
+        DoctorMsg::NotRecognized { explanation } => format!("身份未被识别：{explanation}"),
+        DoctorMsg::OfflineIdentity {
+            uid,
+            user,
+            operator_group,
+        } => {
+            let user = user
+                .as_deref()
+                .map(|user| format!("（{user}）"))
+                .unwrap_or_default();
+            let group = match *operator_group {
+                "member" => "在 andromeda-operators 组里",
+                "needs_relogin" => "已加入 andromeda-operators，需重新登录才生效",
+                _ => "不在 andromeda-operators 组里",
+            };
+            format!("调用者   uid {uid}{user}，{group}")
         }
         DoctorMsg::SandboxReady { backend } => match backend {
             Some(backend) => format!("{backend} 就绪"),

@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use super::{COMMIT, Context, VERSION};
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
-use crate::messages::{DoctorMsg, Msg};
+use crate::messages::{DoctorMsg, Membership, Msg};
 use crate::output::{Output, sanitize_line};
 
 #[derive(Debug, clap::Args)]
@@ -160,38 +160,187 @@ fn identity(whoami: &Answer) -> (Check, String) {
     }
 }
 
-/// `posture` from `GET /v2/posture` (T07 §4.9).
-fn posture(answer: &Answer, principal: &str) -> Check {
+/// Memory below which `posture.resources` warns (T07 §4.10): 5.5 GiB.
+const MEMORY_WARN_BYTES: u64 = 11 << 29;
+/// CPU below which `posture.resources` warns.
+const CPU_WARN_MILLIS: u64 = 2000;
+
+/// T07 §4.10's `posture.*` checks from `GET /v2/posture` (T07 §4.9). A
+/// security property that is missing or degraded fails: no boundary, no
+/// separation of principals, no sandbox, no egress control, personal data
+/// visible to tools, an unsandboxed harness, a withdrawn package channel.
+/// An answer without a `posture` object fails too. `withdrawn` is where
+/// the helper keeps `withdrawn.json`.
+#[allow(clippy::too_many_lines, reason = "one arm per row of T07 §4.10")]
+fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     if let Some(check) = unanswered("posture", answer, principal) {
-        return check;
+        return vec![check];
     }
     let Answer::Body(body) = answer else {
         unreachable!("unanswered handles the rest")
     };
     let posture = &body["posture"];
-    let degraded: Vec<String> = posture["degraded"]
+    if !posture.is_object() {
+        return vec![check("posture", Status::Fail, DoctorMsg::PostureMissing)];
+    }
+    let degraded: Vec<(String, Option<String>)> = posture["degraded"]
         .as_array()
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| text(&item["code"]))
+                .filter_map(|item| {
+                    Some((item["code"].as_str()?.to_owned(), text(&item["message"])))
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let summary = DoctorMsg::Posture {
-        kind: text(&posture["kind"]).unwrap_or_else(|| "?".to_owned()),
-        boundary: text(&posture["boundary"]).unwrap_or_else(|| "?".to_owned()),
-        degraded: degraded.clone(),
-    };
-    check(
-        "posture",
-        if degraded.is_empty() {
+    let reason = |code: &str| degraded.iter().find(|(found, _)| found == code);
+    let field = |key: &str| text(&posture[key]).unwrap_or_else(|| "unknown".to_owned());
+    let features: Vec<String> = posture["sandbox_features"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| text(&item["feature"]).or_else(|| text(item)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has = |feature: &str| features.iter().any(|found| found == feature);
+    let mut checks = Vec::new();
+
+    let boundary = field("boundary");
+    checks.push(check(
+        "posture.boundary",
+        if matches!(boundary.as_str(), "container" | "vm" | "jail") {
+            Status::Pass
+        } else {
+            Status::Fail
+        },
+        DoctorMsg::Boundary {
+            boundary,
+            kind: field("kind"),
+        },
+    ));
+    let separation = field("principal_separation");
+    checks.push(check(
+        "posture.principal_separation",
+        if separation == "full" {
+            Status::Pass
+        } else {
+            Status::Fail
+        },
+        DoctorMsg::Separation { value: separation },
+    ));
+    let backend = field("sandbox_backend");
+    checks.push(if matches!(backend.as_str(), "none" | "unknown") {
+        check("posture.sandbox", Status::Fail, DoctorMsg::NoSandbox)
+    } else {
+        check(
+            "posture.sandbox",
+            if has("landlock") && has("seccomp") {
+                Status::Pass
+            } else {
+                Status::Warn
+            },
+            DoctorMsg::Sandbox {
+                backend,
+                features: features.clone(),
+            },
+        )
+    });
+    let egress = field("egress_control");
+    checks.push(check(
+        "posture.egress",
+        match egress.as_str() {
+            "enforced" => Status::Pass,
+            "cooperative" => Status::Warn,
+            _ => Status::Fail,
+        },
+        DoctorMsg::Egress { value: egress },
+    ));
+    checks.push(if has("cgroup_limits") {
+        check("posture.limits", Status::Pass, DoctorMsg::LimitsDelegated)
+    } else {
+        check(
+            "posture.limits",
+            Status::Warn,
+            DoctorMsg::LimitsNotDelegated,
+        )
+    });
+    let cpu = posture["cpu_limit_millis"].as_u64();
+    let memory = posture["memory_limit_bytes"].as_u64();
+    checks.push(check(
+        "posture.resources",
+        if cpu.is_some_and(|cpu| cpu >= CPU_WARN_MILLIS)
+            && memory.is_some_and(|memory| memory >= MEMORY_WARN_BYTES)
+        {
             Status::Pass
         } else {
             Status::Warn
         },
-        summary,
-    )
+        DoctorMsg::Resources {
+            cpu_millis: cpu,
+            memory_bytes: memory,
+        },
+    ));
+    checks.push(if reason("personal_data_unhidden").is_some() {
+        check(
+            "posture.personal_data",
+            Status::Fail,
+            DoctorMsg::PersonalDataUnhidden,
+        )
+    } else {
+        check(
+            "posture.personal_data",
+            Status::Pass,
+            DoctorMsg::PersonalDataHidden,
+        )
+    });
+    let report = &body["report"];
+    checks.push(if reason("harness_unsandboxed").is_some() {
+        check(
+            "posture.harness",
+            Status::Fail,
+            DoctorMsg::HarnessUnsandboxed,
+        )
+    } else if report["harness_attestation"]["level"] == "sandbox" {
+        check("posture.harness", Status::Pass, DoctorMsg::HarnessSandboxed)
+    } else {
+        check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
+    });
+    checks.push(
+        if let Some((_, message)) = reason("package_channel_withdrawn") {
+            // #187/#188: shown as "integrity unknown" or "integrity", with
+            // where an operator clears it.
+            check(
+                "posture.package_channel",
+                Status::Fail,
+                DoctorMsg::ChannelWithdrawn {
+                    integrity_unknown: message.as_deref() != Some("integrity"),
+                    path: withdrawn.to_owned(),
+                },
+            )
+        } else if reason("package_channel_detection_only").is_some() {
+            check(
+                "posture.package_channel",
+                Status::Warn,
+                DoctorMsg::ChannelDetectionOnly,
+            )
+        } else if report["sandbox"]["package_channel"].is_object() {
+            check(
+                "posture.package_channel",
+                Status::Pass,
+                DoctorMsg::ChannelReported,
+            )
+        } else {
+            check(
+                "posture.package_channel",
+                Status::Warn,
+                DoctorMsg::ChannelUnknown,
+            )
+        },
+    );
+    checks
 }
 
 /// `sandbox` and `services` from `GET /v2/services` (F06 §3.3), and the
@@ -236,7 +385,12 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
         ),
         None => check("sandbox", Status::Skip, DoctorMsg::NotReported),
     };
-    let list = body["services"].as_array().cloned().unwrap_or_default();
+    let Some(list) = body["services"].as_array().cloned() else {
+        return [
+            sandbox,
+            check("services", Status::Warn, DoctorMsg::ServicesUnlisted),
+        ];
+    };
     let not_ready = |critical: bool| -> Vec<String> {
         list.iter()
             .filter(|service| (service["critical"] == true) == critical)
@@ -274,7 +428,10 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
     } else {
         let mut waiting = not_ready(true);
         waiting.extend(not_ready(false));
-        if waiting.is_empty() {
+        if list.is_empty() {
+            // LISA is a built-in service: no service at all is not "ready".
+            check("services", Status::Warn, DoctorMsg::ServicesUnlisted)
+        } else if waiting.is_empty() {
             check(
                 "services",
                 Status::Pass,
@@ -535,6 +692,11 @@ fn paths() -> Paths {
 /// What the offline branch can find without andromedad (F06-A13).
 #[derive(Debug, Serialize)]
 struct Offline {
+    /// This process's effective UID and name, and where it stands with
+    /// `andromeda-operators` (T10 §4.6.2).
+    uid: u32,
+    user: Option<String>,
+    operator_group: &'static str,
     socket: String,
     socket_exists: bool,
     /// The state volume's `VERSION`, or why it could not be read.
@@ -562,7 +724,17 @@ fn offline_facts(socket: &Path) -> Offline {
         .flatten()
         .filter(|binary| binary.is_file())
         .map(|binary| run_check(&binary));
+    let who = crate::failure::local_who();
+    let uid = who.uid.unwrap_or(u32::MAX);
+    let membership = crate::failure::operator_membership(uid, who.user.as_deref());
     Offline {
+        uid,
+        user: who.user.as_deref().map(sanitize_line),
+        operator_group: match membership {
+            Membership::Active => "member",
+            Membership::NeedsRelogin => "needs_relogin",
+            Membership::NotMember => "not_member",
+        },
         socket: sanitize_line(&socket.display().to_string()),
         socket_exists: socket.exists(),
         volume_version,
@@ -572,7 +744,13 @@ fn offline_facts(socket: &Path) -> Offline {
     }
 }
 
-/// `andromedad --check` (T04 §4.2), bounded in time and output.
+/// Most bytes of `andromedad --check`'s output kept, stdout and stderr
+/// together.
+const CHECK_OUTPUT_BYTES: usize = 4096;
+
+/// `andromedad --check` (T04 §4.2), bounded in time and output. The pipes
+/// are read on threads: a grandchild that keeps them open cannot hold
+/// doctor past the time limit.
 fn run_check(binary: &Path) -> Value {
     let spawned = std::process::Command::new(binary)
         .arg("--check")
@@ -586,6 +764,30 @@ fn run_check(binary: &Path) -> Value {
             return json!({"exit_code": null, "output": sanitize_line(&error.to_string())});
         }
     };
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let streams: [Option<Box<dyn std::io::Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+    ];
+    for stream in streams.into_iter().flatten() {
+        let sender = sender.clone();
+        let _ = std::thread::Builder::new()
+            .name("doctor-check".to_owned())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stream
+                    .take(CHECK_OUTPUT_BYTES as u64)
+                    .read_to_end(&mut bytes);
+                let _ = sender.send(bytes);
+            });
+    }
+    drop(sender);
     let deadline = Instant::now() + Duration::from_secs(CHECK_SECONDS);
     let status = loop {
         match child.try_wait() {
@@ -599,32 +801,25 @@ fn run_check(binary: &Path) -> Value {
         }
     };
     let mut output = Vec::new();
-    for stream in [
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn std::io::Read>),
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn std::io::Read>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = stream.take(4096).read_to_end(&mut output);
+    let grace = Instant::now() + Duration::from_secs(1);
+    while let Ok(bytes) = receiver.recv_timeout(grace.saturating_duration_since(Instant::now())) {
+        output.extend(bytes);
     }
+    output.truncate(CHECK_OUTPUT_BYTES);
     json!({
         "exit_code": status,
         "output": crate::output::sanitize(&String::from_utf8_lossy(&output)),
     })
 }
 
-/// The exit status for `checks` (F06 §3.1).
+/// The exit status for `checks` (F06 §3.1). `--strict` counts a warning
+/// and a skip (something that could not be checked) as a failure.
 fn exit_status(checks: &[Check], strict: bool) -> u8 {
-    let failed = checks
-        .iter()
-        .any(|check| check.status == Status::Fail || (strict && check.status == Status::Warn));
+    let failed = checks.iter().any(|check| match check.status {
+        Status::Fail => true,
+        Status::Warn | Status::Skip => strict,
+        Status::Pass => false,
+    });
     if failed { exit::CHECK_FAILED } else { 0 }
 }
 
@@ -698,41 +893,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
         Ok(health) => health,
-        Err(error) if error.may_be_restart() => {
-            return offline(context, &error);
-        }
-        Err(ClientError::VersionMismatch { found, .. }) => {
-            let mut checks = vec![
-                check(
-                    "daemon",
-                    Status::Pass,
-                    DoctorMsg::DaemonAnswers {
-                        version: None,
-                        uptime_seconds: None,
-                    },
-                ),
-                check(
-                    "api_version",
-                    Status::Fail,
-                    DoctorMsg::ApiVersionMismatch {
-                        found: found.as_deref().map(sanitize_line),
-                    },
-                ),
-            ];
-            checks.extend(local_checks());
-            return report(output, &json!(null), &Map::new(), &checks, args.strict);
-        }
-        Err(error) => {
-            let mut checks = vec![check(
-                "daemon",
-                Status::Fail,
-                DoctorMsg::DaemonFailed {
-                    detail: sanitize_line(&output.render(&local_or_http(&error))),
-                },
-            )];
-            checks.extend(local_checks());
-            return report(output, &json!(null), &Map::new(), &checks, args.strict);
-        }
+        Err(error) => return without_health(context, &client, error, args.strict),
     };
     let whoami = ask(&client, output, "/v2/whoami");
     let posture_answer = ask(&client, output, "/v2/posture");
@@ -756,8 +917,8 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
             },
         ),
         identity,
-        posture(&posture_answer, &principal),
     ];
+    checks.extend(posture(&posture_answer, &principal, &withdrawn_file()));
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
@@ -784,6 +945,93 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
         },
     );
     report(output, &health, &bodies, &checks, args.strict)
+}
+
+/// The endpoint bodies of a report none of which could be read: every key
+/// is there, `null` (T10 §4.6.2's shape on every path).
+fn unread() -> Map<String, Value> {
+    ["whoami", "posture", "services", "providers"]
+        .into_iter()
+        .map(|key| (key.to_owned(), Value::Null))
+        .collect()
+}
+
+/// Where the privileged helper keeps `withdrawn.json`: its state directory,
+/// the state volume's sibling `<home>-sandbox` (T06 §4.4.3).
+fn withdrawn_file() -> String {
+    format!("{}-sandbox/withdrawn.json", paths().home().display())
+}
+
+/// `GET /v2/health` failed: the offline branch when nothing answers; a
+/// report with what the failure says otherwise (a 401 is the caller's
+/// identity, not the daemon, F06 §3.1, T10 §4.3).
+fn without_health(
+    context: &Context,
+    client: &Client,
+    error: ClientError,
+    strict: bool,
+) -> Result<(), CliError> {
+    let output = context.output;
+    match error {
+        error if error.may_be_restart() => offline(context, &error),
+        ClientError::VersionMismatch { found, .. } => {
+            let mut checks = vec![
+                check(
+                    "daemon",
+                    Status::Pass,
+                    DoctorMsg::DaemonAnswers {
+                        version: None,
+                        uptime_seconds: None,
+                    },
+                ),
+                check(
+                    "api_version",
+                    Status::Fail,
+                    DoctorMsg::ApiVersionMismatch {
+                        found: found.as_deref().map(sanitize_line),
+                    },
+                ),
+            ];
+            checks.extend(local_checks());
+            report(output, &json!(null), &unread(), &checks, strict)
+        }
+        // It answered, but not to this caller: the daemon is up (F06 §3.1)
+        // and the identity is the problem, explained as for any command
+        // (T10 §4.3: the `usermod` advice).
+        error if error.status() == Some(401) => {
+            let explained = CliError::from_client(&error, client, output).message;
+            let mut checks = vec![
+                check(
+                    "daemon",
+                    Status::Pass,
+                    DoctorMsg::DaemonAnswers {
+                        version: None,
+                        uptime_seconds: None,
+                    },
+                ),
+                check(
+                    "identity",
+                    Status::Fail,
+                    DoctorMsg::NotRecognized {
+                        explanation: explained,
+                    },
+                ),
+            ];
+            checks.extend(local_checks());
+            report(output, &json!(null), &unread(), &checks, strict)
+        }
+        error => {
+            let mut checks = vec![check(
+                "daemon",
+                Status::Fail,
+                DoctorMsg::DaemonFailed {
+                    detail: sanitize_line(&output.render(&local_or_http(&error))),
+                },
+            )];
+            checks.extend(local_checks());
+            report(output, &json!(null), &unread(), &checks, strict)
+        }
+    }
 }
 
 /// Prints the report of a reachable andromedad and ends with its status.
@@ -831,23 +1079,46 @@ fn offline(context: &Context, error: &ClientError) -> Result<(), CliError> {
     )];
     checks.extend(local_checks());
     if output.json {
-        Output::data(&json!({
+        let mut document = json!({
             "cli_version": VERSION,
             "build_commit": COMMIT,
             "health": null,
             "offline": facts,
-            "checks": render_checks(output, &checks),
-        }))?;
+        });
+        for (key, value) in unread() {
+            document[key] = value;
+        }
+        document["checks"] = Value::Array(render_checks(output, &checks));
+        Output::data(&document)?;
         return finish(exit::UNREACHABLE, output);
     }
     output.line(&Msg::Doctor(DoctorMsg::HeaderOffline {
         cli: VERSION.to_owned(),
     }))?;
     print_checks(output, &checks)?;
-    let mut lines = vec![DoctorMsg::OfflineSocket {
-        path: facts.socket.clone(),
-        exists: facts.socket_exists,
-    }];
+    let mut lines = offline_lines(&facts);
+    let mut text = String::new();
+    for line in lines.drain(..) {
+        text.push_str(&output.render(&Msg::Doctor(line)));
+        text.push('\n');
+    }
+    Output::raw(text.trim_end().as_bytes())?;
+    finish(exit::UNREACHABLE, output)
+}
+
+/// The offline facts as lines; daemon-written text is sanitized here.
+fn offline_lines(facts: &Offline) -> Vec<DoctorMsg> {
+    let mut lines = vec![
+        DoctorMsg::OfflineIdentity {
+            uid: facts.uid,
+            user: facts.user.clone(),
+            operator_group: facts.operator_group,
+        },
+        DoctorMsg::OfflineSocket {
+            path: facts.socket.clone(),
+            exists: facts.socket_exists,
+        },
+    ];
     lines.push(match (&facts.volume_version, &facts.volume_error) {
         (Some(version), _) => DoctorMsg::OfflineVolume {
             version: Some(version.clone()),
@@ -872,13 +1143,7 @@ fn offline(context: &Context, error: &ClientError) -> Result<(), CliError> {
             output: text(&check["output"]).unwrap_or_default(),
         });
     }
-    let mut text = String::new();
-    for line in lines {
-        text.push_str(&output.render(&Msg::Doctor(line)));
-        text.push('\n');
-    }
-    Output::raw(text.trim_end().as_bytes())?;
-    finish(exit::UNREACHABLE, output)
+    lines
 }
 
 #[cfg(test)]
@@ -1045,7 +1310,209 @@ mod tests {
         let warn = [check("x", Status::Warn, DoctorMsg::NotReported)];
         assert_eq!(exit_status(&warn, false), 0);
         assert_eq!(exit_status(&warn, true), exit::CHECK_FAILED);
+        // #245 review: what could not be checked fails under --strict too.
         let skip = [check("x", Status::Skip, DoctorMsg::NotReported)];
-        assert_eq!(exit_status(&skip, true), 0);
+        assert_eq!(exit_status(&skip, false), 0);
+        assert_eq!(exit_status(&skip, true), exit::CHECK_FAILED);
+    }
+
+    /// A healthy posture body (T07 §4.9), with the operator's `report`.
+    fn healthy() -> Value {
+        json!({"posture": {
+            "kind": "disposable", "boundary": "container", "principal_separation": "full",
+            "egress_control": "enforced", "sandbox_backend": "linux-landlock",
+            "sandbox_features": [{"feature": "uid_separation"}, {"feature": "cgroup_limits"},
+                                 {"feature": "landlock", "abi": 6}, {"feature": "seccomp"}],
+            "cpu_limit_millis": 2000, "memory_limit_bytes": 6_442_450_944_u64, "degraded": []},
+          "report": {"harness_attestation": {"level": "sandbox"},
+                     "sandbox": {"package_channel": {"mode": "off", "available": false}}}})
+    }
+
+    fn posture_of(body: &Value) -> Vec<(&'static str, Status)> {
+        statuses(&posture(
+            &Answer::Body(body.clone()),
+            "operator",
+            "/x-sandbox/withdrawn.json",
+        ))
+    }
+
+    fn status_in(checks: &[(&'static str, Status)], name: &str) -> Status {
+        checks.iter().find(|(found, _)| *found == name).unwrap().1
+    }
+
+    /// #245 review blocker: T07 §4.10's failure rows fail.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one case per row of T07 §4.10")]
+    fn posture_failures_follow_t07() {
+        let all = posture_of(&healthy());
+        assert_eq!(all.len(), 9);
+        assert!(
+            all.iter().all(|(_, status)| *status == Status::Pass),
+            "{all:?}"
+        );
+        let with = |path: &[&str], value: Value| {
+            let mut body = healthy();
+            let mut target = &mut body["posture"];
+            for key in path {
+                target = &mut target[*key];
+            }
+            *target = value;
+            posture_of(&body)
+        };
+        let degraded = |code: &str, message: Option<&str>| {
+            with(&["degraded"], json!([{"code": code, "message": message}]))
+        };
+        for (checks, name, expected) in [
+            (
+                with(&["boundary"], json!("none")),
+                "posture.boundary",
+                Status::Fail,
+            ),
+            (
+                with(&["boundary"], json!("unknown")),
+                "posture.boundary",
+                Status::Fail,
+            ),
+            (
+                with(&["boundary"], json!("vm")),
+                "posture.boundary",
+                Status::Pass,
+            ),
+            (
+                with(&["principal_separation"], json!("degraded")),
+                "posture.principal_separation",
+                Status::Fail,
+            ),
+            (
+                with(&["sandbox_backend"], json!("none")),
+                "posture.sandbox",
+                Status::Fail,
+            ),
+            (
+                with(
+                    &["sandbox_features"],
+                    json!([{"feature": "uid_separation"}]),
+                ),
+                "posture.sandbox",
+                Status::Warn,
+            ),
+            (
+                with(&["egress_control"], json!("none")),
+                "posture.egress",
+                Status::Fail,
+            ),
+            (
+                with(&["egress_control"], json!("cooperative")),
+                "posture.egress",
+                Status::Warn,
+            ),
+            (
+                with(
+                    &["sandbox_features"],
+                    json!([{"feature": "landlock"}, {"feature": "seccomp"}]),
+                ),
+                "posture.limits",
+                Status::Warn,
+            ),
+            (
+                with(&["memory_limit_bytes"], json!(1_073_741_824)),
+                "posture.resources",
+                Status::Warn,
+            ),
+            (
+                with(&["cpu_limit_millis"], Value::Null),
+                "posture.resources",
+                Status::Warn,
+            ),
+            (
+                degraded("personal_data_unhidden", None),
+                "posture.personal_data",
+                Status::Fail,
+            ),
+            (
+                degraded("harness_unsandboxed", None),
+                "posture.harness",
+                Status::Fail,
+            ),
+            (
+                degraded("package_channel_withdrawn", Some("integrity_unknown")),
+                "posture.package_channel",
+                Status::Fail,
+            ),
+            (
+                degraded("package_channel_detection_only", None),
+                "posture.package_channel",
+                Status::Warn,
+            ),
+        ] {
+            assert_eq!(status_in(&checks, name), expected, "{name}: {checks:?}");
+        }
+        // Withdrawn: "integrity unknown" (#187/#188) and where to clear it.
+        let mut body = healthy();
+        body["posture"]["degraded"] =
+            json!([{"code": "package_channel_withdrawn", "message": "integrity_unknown"}]);
+        let checks = posture(&Answer::Body(body), "operator", "/x-sandbox/withdrawn.json");
+        let channel = checks
+            .iter()
+            .find(|c| c.name == "posture.package_channel")
+            .unwrap();
+        assert_eq!(
+            channel.message,
+            DoctorMsg::ChannelWithdrawn {
+                integrity_unknown: true,
+                path: "/x-sandbox/withdrawn.json".into()
+            }
+        );
+        // Unknown without the report (another principal) or a channel.
+        let mut bare = healthy();
+        bare["report"] = Value::Null;
+        let checks = posture_of(&bare);
+        assert_eq!(status_in(&checks, "posture.harness"), Status::Warn);
+        assert_eq!(status_in(&checks, "posture.package_channel"), Status::Warn);
+        // No posture in the answer: a failure, never a pass.
+        for body in [json!({}), json!({"posture": null}), json!({"posture": "x"})] {
+            assert_eq!(posture_of(&body), [("posture", Status::Fail)], "{body}");
+        }
+        assert_eq!(
+            statuses(&posture(&Answer::NotServed, "operator", "/w")),
+            [("posture", Status::Skip)]
+        );
+    }
+
+    #[test]
+    fn a_missing_or_empty_service_list_is_not_ready() {
+        let healthy = json!({"safe_mode": {"active": false}});
+        for body in [
+            json!({"components": []}),
+            json!({"services": [], "components": []}),
+        ] {
+            let [_, services] = services(&Answer::Body(body.clone()), "operator", &healthy);
+            assert_eq!(services.status, Status::Warn, "{body}");
+        }
+    }
+
+    /// #245 review: daemon text in the offline lines is sanitized.
+    #[test]
+    fn offline_lines_are_sanitized() {
+        let facts = Offline {
+            uid: 1000,
+            user: Some("ada".into()),
+            operator_group: "not_member",
+            socket: "/tmp/s".into(),
+            socket_exists: false,
+            volume_version: Some("1".into()),
+            volume_error: None,
+            startup_failure: Some(
+                json!({"step": 7, "code": "x\u{1b}[2J", "message": "bad\u{1b}]0;t\u{7}", "fix": "run\u{1b}[31m"}),
+            ),
+            andromedad_check: Some(json!({"exit_code": 78, "output": "line\u{1b}[2Jtwo"})),
+        };
+        for line in offline_lines(&facts) {
+            let text = Output::default().render(&Msg::Doctor(line));
+            assert!(
+                !text.contains('\u{1b}') && !text.contains('\u{7}'),
+                "{text:?}"
+            );
+        }
     }
 }

@@ -340,19 +340,102 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("{principal}{uid}: an operator sees more of this report")
             }
         }
-        DoctorMsg::Posture {
-            kind,
-            boundary,
-            degraded,
-        } => {
-            if degraded.is_empty() {
+        DoctorMsg::PostureMissing => {
+            "andromedad answered without a posture: nothing about isolation can be vouched for"
+                .to_owned()
+        }
+        DoctorMsg::Boundary { boundary, kind } => {
+            if matches!(boundary.as_str(), "container" | "vm" | "jail") {
                 format!("{kind} · boundary {boundary}")
             } else {
                 format!(
-                    "{kind} · boundary {boundary} · degraded: {}",
-                    list(degraded)
+                    "{kind} · boundary {boundary}: no machine boundary, so commands are refused"
                 )
             }
+        }
+        DoctorMsg::Separation { value } => {
+            if value == "full" {
+                "principals separated (full)".to_owned()
+            } else {
+                format!("principal separation {value}: the agent's processes are not kept apart")
+            }
+        }
+        DoctorMsg::NoSandbox => "no sandbox backend: commands cannot be confined".to_owned(),
+        DoctorMsg::Sandbox { backend, features } => {
+            if features.is_empty() {
+                format!("{backend} (no features)")
+            } else {
+                format!("{backend}: {}", list(features))
+            }
+        }
+        DoctorMsg::Egress { value } => match value.as_str() {
+            "enforced" => "outbound network enforced".to_owned(),
+            "cooperative" => {
+                "outbound network cooperative: the allowlist is not enforced by the kernel"
+                    .to_owned()
+            }
+            other => format!("outbound network {other}: nothing controls outbound traffic"),
+        },
+        DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
+        DoctorMsg::LimitsNotDelegated => {
+            "cgroups not delegated: limits fall back to rlimits".to_owned()
+        }
+        DoctorMsg::Resources {
+            cpu_millis,
+            memory_bytes,
+        } => {
+            let cpu =
+                cpu_millis.map_or_else(|| "CPU unknown".to_owned(), |cpu| format!("CPU {cpu}m"));
+            let memory = memory_bytes.map_or_else(
+                || "memory unknown".to_owned(),
+                |memory| format!("memory {}", super::bytes(memory)),
+            );
+            format!("{cpu} · {memory} (2000m and 5.5 GiB recommended)")
+        }
+        DoctorMsg::PersonalDataHidden => "no personal data visible to tools".to_owned(),
+        DoctorMsg::PersonalDataUnhidden => {
+            "personal data is visible to the agent's tools".to_owned()
+        }
+        DoctorMsg::HarnessSandboxed => "LISA runs sandboxed".to_owned(),
+        DoctorMsg::HarnessUnsandboxed => "LISA runs without a sandbox".to_owned(),
+        DoctorMsg::HarnessUnknown => {
+            "LISA's isolation is not reported (not running, or not shown to this principal)"
+                .to_owned()
+        }
+        DoctorMsg::ChannelWithdrawn {
+            integrity_unknown,
+            path,
+        } => format!(
+            "the package channel is withdrawn ({}): system files may have changed. Check them, \
+             then delete {path} and restart the helper",
+            if *integrity_unknown {
+                "integrity unknown"
+            } else {
+                "integrity"
+            }
+        ),
+        DoctorMsg::ChannelDetectionOnly => "the root package channel is on, with protected \
+                                            files only detected and restored, not blocked"
+            .to_owned(),
+        DoctorMsg::ChannelReported => "the package channel reports normally".to_owned(),
+        DoctorMsg::ChannelUnknown => "the package channel is not reported (unknown)".to_owned(),
+        DoctorMsg::ServicesUnlisted => "andromedad lists no services, not even LISA".to_owned(),
+        DoctorMsg::NotRecognized { explanation } => explanation.clone(),
+        DoctorMsg::OfflineIdentity {
+            uid,
+            user,
+            operator_group,
+        } => {
+            let user = user
+                .as_deref()
+                .map(|user| format!(" ({user})"))
+                .unwrap_or_default();
+            let group = match *operator_group {
+                "member" => "in the andromeda-operators group",
+                "needs_relogin" => "added to andromeda-operators; log in again to use it",
+                _ => "not in the andromeda-operators group",
+            };
+            format!("caller   uid {uid}{user}, {group}")
         }
         DoctorMsg::SandboxReady { backend } => match backend {
             Some(backend) => format!("{backend} ready"),

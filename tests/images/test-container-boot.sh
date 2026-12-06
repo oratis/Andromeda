@@ -27,9 +27,11 @@
 #  10 STOP          `docker stop` ends within 45 s with status 0; the audit log has
 #                   a daemon.stopping record
 #     DOCTOR        `andromeda --json doctor` answers its report (T10-6): while andromedad
-#                   waits, the offline branch (exit 3, `daemon` failed); once it runs,
-#                   exit 0 or 8 with `daemon`, `api_version` and `identity` passed and no
-#                   failure but `providers` (a fresh container has no key yet)
+#                   waits, the offline branch (exit 3, `daemon` failed, no socket,
+#                   `andromedad --check` passes, no startup failure); once it runs,
+#                   exit 0 or 8 with `daemon`, `api_version` and `identity` passed, no
+#                   failure but `providers` (a fresh container has no key yet), and a
+#                   skip only where PENDING_SKIPS names the step that lands it
 #
 # WAITING_* below lists the boot steps the image cannot do yet, each with the
 # task that lands it. Every check that needs such a step prints
@@ -668,6 +670,20 @@ else
 fi
 problem="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
 import json, sys
+# Checks doctor may skip in a running container, each with what lands it
+# (#245 review): a skip of anything else fails, and so does an entry that
+# no longer skips, so no entry outlives its step.
+PENDING_SKIPS = {
+    "posture": "T07-10:posture-not-served",
+    "sandbox": "T04-6:services-not-served",
+    "services": "T04-6:services-not-served",
+    "providers": "T05-13:providers-not-served",
+    "generation": "T04-3:health-generation-null",
+    "approvals": "T04-3:health-approvals-null",
+    "disk": "T04-3:health-disk-null",
+    # docker exec gives doctor no terminal to check: not a pending step.
+    "operator_tty": "no-terminal-under-docker-exec",
+}
 try:
     report = json.loads(sys.argv[1])
     checks = {check["name"]: check["status"] for check in report["checks"]}
@@ -677,17 +693,34 @@ except (ValueError, KeyError, TypeError):
 status, mode = int(sys.argv[2]), sys.argv[3]
 if mode == "offline":
     # No andromedad yet: the offline branch, with what it found locally.
+    offline = report.get("offline") or {}
     if status != 3 or checks.get("daemon") != "fail" or "offline" not in report:
         print(f"without andromedad, expected exit 3 and the offline report; got exit {status}")
+    elif offline.get("socket_exists") is not False:
+        print("the offline report says the control socket exists")
+    elif (offline.get("andromedad_check") or {}).get("exit_code") != 0:
+        print("andromedad --check did not pass: " + json.dumps(offline.get("andromedad_check")))
+    elif offline.get("startup_failure") is not None:
+        print("a start failed: " + json.dumps(offline.get("startup_failure")))
 else:
     passed = [name for name in ("daemon", "api_version", "identity") if checks.get(name) != "pass"]
     failed = sorted(name for name, state in checks.items() if state == "fail")
+    skipped = sorted(name for name, state in checks.items() if state == "skip")
+    unexplained = [name for name in skipped if name not in PENDING_SKIPS]
+    outlived = sorted(name for name in PENDING_SKIPS if checks.get(name) != "skip")
     if status not in (0, 8):
         print(f"exit {status}, not 0 or 8")
     elif passed:
         print("not passed: " + ", ".join(passed))
     elif failed not in ([], ["providers"]):
         print("failed: " + ", ".join(failed))
+    elif unexplained:
+        print("skipped without a pending step: " + ", ".join(unexplained))
+    elif outlived:
+        print("no longer skipped, clear PENDING_SKIPS: " + ", ".join(outlived))
+    else:
+        for name in skipped:
+            print(f"ANDROMEDA_TEST_DOCTOR_{name.upper()}_PENDING reason={PENDING_SKIPS[name]}", file=sys.stderr)
 PY
 )"
 [[ -z "${problem}" ]] || fail "andromeda --json doctor: ${problem}" "exit ${doctor_status}" "${report}"

@@ -88,8 +88,35 @@
 [Doctor::NotReported] andromedad 没有报告这一项
 [Doctor::Identity] 主体 operator（uid 1001）
 [Doctor::Identity] 主体 harness：operator 能看到本报告的更多内容
-[Doctor::Posture] disposable · 边界 container
-[Doctor::Posture] personal · 边界 none · 降级：no_landlock、egress_unenforced
+[Doctor::PostureMissing] andromedad 的应答里没有姿态：无法为隔离作任何担保
+[Doctor::Boundary] disposable · 边界 container
+[Doctor::Boundary] personal · 边界 none：没有机器边界，命令执行会被拒绝
+[Doctor::Separation] 主体分离（full）
+[Doctor::Separation] 主体分离 degraded：agent 的进程没有被隔开
+[Doctor::NoSandbox] 没有沙箱后端：命令无法被约束
+[Doctor::Sandbox] linux-landlock，特性：uid_separation、landlock、seccomp
+[Doctor::Egress] 出网控制 enforced
+[Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
+[Doctor::Egress] 出网控制 none：出站流量不受控制
+[Doctor::LimitsDelegated] cgroup 限额已委派
+[Doctor::LimitsNotDelegated] cgroup 未委派：限额退回 rlimit
+[Doctor::Resources] CPU 2000m · 内存 6.0 GiB（建议 2000m 与 5.5 GiB）
+[Doctor::Resources] CPU 未知 · 内存未知（建议 2000m 与 5.5 GiB）
+[Doctor::PersonalDataHidden] 没有对工具可见的个人数据
+[Doctor::PersonalDataUnhidden] 个人数据对 agent 的工具可见
+[Doctor::HarnessSandboxed] LISA 在沙箱中运行
+[Doctor::HarnessUnsandboxed] LISA 没有在沙箱中运行
+[Doctor::HarnessUnknown] 没有报告 LISA 的隔离（未运行，或不向当前主体显示）
+[Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity unknown）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
+[Doctor::ChannelWithdrawn] 包管理通道已撤回（integrity）：系统文件可能被改动。检查之后删除 /tmp/t-sandbox/withdrawn.json 并重启特权助手
+[Doctor::ChannelDetectionOnly] root 包管理通道已开启，受保护文件只检测与恢复，不阻止
+[Doctor::ChannelReported] 包管理通道报告正常
+[Doctor::ChannelUnknown] 没有包管理通道的报告（未知）
+[Doctor::ServicesUnlisted] andromedad 没有列出任何服务，连 LISA 也没有
+[Doctor::NotRecognized] 身份未被识别：andromedad does not recognize the current identity
+[Doctor::OfflineIdentity] 调用者   uid 1000（ada），不在 andromeda-operators 组里
+[Doctor::OfflineIdentity] 调用者   uid 1000，已加入 andromeda-operators，需重新登录才生效
+[Doctor::OfflineIdentity] 调用者   uid 0（root），在 andromeda-operators 组里
 [Doctor::SandboxReady] linux-landlock 就绪
 [Doctor::SandboxReady] 就绪
 [Doctor::SandboxUnavailable] 沙箱未就绪（unknown）：执行类请求会得到 sandbox_unavailable
