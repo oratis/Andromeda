@@ -399,7 +399,7 @@ async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
             calls,
-            "run --rm --network none --entrypoint /usr/bin/andromeda andromeda:test keys add --help\n",
+            "run --rm --pull never --network none --entrypoint /usr/bin/andromeda andromeda:test keys add --help\n",
             "only the CLI's parser ran: no container, no `keys add`"
         );
         assert_nowhere(KEY, &output, &[&out, &server.dir]);

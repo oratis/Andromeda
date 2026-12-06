@@ -187,13 +187,16 @@ andromeda=skipped
 if [[ -n "$image" ]]; then
     # shellcheck source=tests/lib/lisa.sh
     . "${ROOT}/tests/lib/lisa.sh"
+    # Before the checks: the relay will most likely live in container.sh.
+    # shellcheck source=tests/lib/container.sh
+    . "${ROOT}/tests/lib/container.sh"
     missing=()
     # Only the CLI's own argument parser runs: no network, no daemon, no
     # key. Exit 2 with clap's "unrecognized subcommand" is the one answer
     # that means "not built yet"; anything else is a broken image.
     probe_status=0
-    probe_output=$(docker run --rm --network none --entrypoint /usr/bin/andromeda "$image" \
-        keys add --help 2>&1) || probe_status=$?
+    probe_output=$(docker run --rm --pull never --network none --entrypoint /usr/bin/andromeda \
+        "$image" keys add --help 2>&1) || probe_status=$?
     if ((probe_status == 2)) && [[ "$probe_output" == *"unrecognized subcommand"* ]]; then
         missing+=(keys-add)
     elif ((probe_status != 0)); then
@@ -214,8 +217,6 @@ if [[ -n "$image" ]]; then
             "missing=${pending}"
         exit 0
     fi
-    # shellcheck source=tests/lib/container.sh
-    . "${ROOT}/tests/lib/container.sh"
     container="andromeda-live-${provider}-$$"
     andromeda_live_egress "$container" "$image" "$provider" || fail "container-start"
     printf '%s' "$key" | docker exec -i "$container" /usr/bin/andromeda keys add "$provider" --stdin >/dev/null ||

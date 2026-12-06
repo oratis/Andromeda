@@ -738,14 +738,22 @@ jobs:
        且输出含 `unrecognized subcommand` 算“还没有”；其他非零退出（拉取失败 125、二进制坏了 126/127/139、`keys` 的别的用法错误）都算失败（`reason = keys-probe-<码>`）；
      - `tests/lib/lisa.sh` 定义了 `lisa_turn_ready` 且返回 0（T11 与真正的 `lisa_turn` 一起定义它）；
      - 下面的出网例外 `andromeda_live_egress` 已经实现。
-     跳过用 #164 的 `report_skip`（`reason = pending`，`missing` 列出缺的项），另写一条 `::warning`，脚本退出 0；`run.sh` 与注册表把 skip 当作未通过，
-     所以 G-D1/live 强制执行后，pending 的运行不会满足 gate。不再用 `lisa_turn` 的退出码 2 表示“未实现”：它与 clap 的用法错误相同。前提满足后 `lisa_turn` 失败一律算失败。
-     没有 key 时同样是 `report_skip`（`reason = not_configured`）加一条 `::notice`。记录里的 gate 是注册表里的 `G-D1/live`（可用 `ANDROMEDA_GATE` 覆盖）。
+     跳过用 #164 的 `report_skip`（`reason = pending`，`missing` 列出缺的项），另写一条 `::warning`，脚本退出 0。不再用 `lisa_turn` 的退出码 2 表示“未实现”：
+     它与 clap 的用法错误相同。前提满足后 `lisa_turn` 失败一律算失败。没有 key 时同样是 `report_skip`（`reason = not_configured`）加一条 `::notice`；
+     workflow 在没有 key 时根本不跑脚本，一条记录也不写。记录里的 gate 是注册表里的 `G-D1/live`（可用 `ANDROMEDA_GATE` 覆盖）。
+     **现在跳过不会让任务失败**（T17-9 复审后订正）：`live` 任务直接跑脚本，不经 `run.sh`，脚本在跳过时退出 0，所以即使把 `G-D1/live` 设为 `enforced = true`，
+     全是 pending 的每周运行仍是绿的。把这一部分改为强制执行的那个改动必须同时让跳过使任务失败：要么脚本在 `enforced` 时像 `run.sh` 那样以 3 退出，
+     要么 `live` 任务改经 `run.sh` 运行。
      **隔离网络的唯一例外**（用户授权的决定，2026-12-06）：验收容器只接在 `--internal` 网络上（上文 §4.3）；providers-live 的第二段是唯一的、有文档的例外，
      只在 `providers-live.yml` 的 `live` 任务里，永远不进验收 gate（`acceptance.yml`）。被测容器仍接在 `--internal` 的测试网络上；另起一个中继，同时接在该网络与一个有出口的网络上，
      只把 TCP 443 转发到这次运行的服务商 API 主机（在 runner 上按注册表解析，`providers.toml` 的 `base_url` 主机），并在被测容器里把该主机名指向中继；
      其他主机既解析不到、也到不了。TLS 仍是被测网关与服务商之间端到端的，中继看不到内容。中继（`andromeda_live_egress <容器> <镜像> <服务商>`）随第一次能真正跑通的第二段实现；
-     在那之前第二段因上面的前提而跳过。
+     在那之前第二段因上面的前提而跳过。实现中继的那个改动必须同时带上（00 §8：每条“永不”都要有防护与对抗测试）：
+     - `andromeda_live_egress` 只在 `GITHUB_WORKFLOW_REF` 指向 `providers-live.yml` 且 `GITHUB_JOB` 是 `live` 时运行，否则拒绝并失败；
+     - `check_gates_registry.py` 拒绝任何调用中继、却挂在别的 workflow 或任务上的 gate 部分；
+     - 中继核对 TLS ClientHello 的 SNI 等于服务商的主机名（服务商在共享 CDN 前端时，固定 IP 不足以限定租户）；
+     - 两条防护各有一条对抗测试。
+     前提检查之前先 source `container.sh`（中继最可能放在那里），探测加 `--pull never`，永远不联系镜像仓库。
 - **漂移判定**：
   - 真实响应里有、记录里没有的路径（`extra`），或者记录里没有的事件类型（`unknown_kinds`），算漂移：写一条 `::warning`，摘要里标 `shapes drift`，任务本身不失败，由人更新 `shapes/` 与渲染器。
   - 记录里有、这次没看到的路径（`missing`）只作参考：记录是所有场景渲染结果的并集，一次运行覆盖不全。
