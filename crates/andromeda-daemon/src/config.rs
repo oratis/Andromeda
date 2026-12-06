@@ -118,6 +118,8 @@ section!(
         egress_filter: String = "auto".into(),
         allow_root_package_manager: RootPackageManager = RootPackageManager::Auto,
         cgroup_base: String = "auto".into(),
+        // The helper's apt journal (T06 §4.4.3); only the helper reads it.
+        state_dir: Option<PathBuf> = None,
     }
 );
 

@@ -1,0 +1,10 @@
+{"type":"apt_done","spawn_id":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+ "outcome":"integrity","phase":"install","exit_code":0,"signal":null,
+ "usage":{"cpu_user_ms":5120,"cpu_sys_ms":980,"memory_peak_bytes":104857600},
+ "oom_kill":false,"leftovers_killed":0,"backstop":false,
+ "refused":[],
+ "integrity":[{"path":"/etc/ld.so.preload","change":"created","restored":true}],
+ "audited":[{"path":"/etc/ld.so.conf.d/x.conf","change":"created","restored":false}],
+ "new_privileged":[{"path":"/usr/bin/ping","setuid":false,"setgid":false,"capabilities":true}],
+ "inventory_truncated":false,
+ "error":null}

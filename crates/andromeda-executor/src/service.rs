@@ -38,6 +38,10 @@ use crate::store::{
     AuditEvent, AuditSink, CallLookup, CallStore, ExecContext, PolicyLimits, StoreError,
 };
 
+mod apt;
+
+pub use apt::{AptDiff, AptRun, AptStream, PackageEgress, privileged_executor};
+
 /// Domain separator of the action digest (T06 §4.12.3).
 pub const ACTION_DIGEST_DOMAIN: &str = "andromeda.exec.v2";
 
@@ -121,6 +125,10 @@ pub enum ExecError {
     Storage(#[from] StoreError),
     #[error("no such execution")]
     NotFound,
+    /// The root apt channel is off, not available, or has no proxy
+    /// (T06 §4.4.3).
+    #[error("the root apt channel is not available")]
+    PackageManagerUnavailable,
 }
 
 impl ExecError {
@@ -128,7 +136,10 @@ impl ExecError {
     #[must_use]
     pub const fn status(&self) -> u16 {
         match self {
-            Self::Stopped | Self::SandboxUnavailable { .. } | Self::Storage(_) => 503,
+            Self::Stopped
+            | Self::SandboxUnavailable { .. }
+            | Self::Storage(_)
+            | Self::PackageManagerUnavailable => 503,
             Self::BadRequest(_) => 400,
             Self::NotAuthorized { .. } => 403,
             Self::NotFound => 404,
@@ -163,6 +174,7 @@ impl ExecError {
             Self::PostureViolation(_) => ("posture_violation", vec![]),
             Self::Storage(_) => ("storage_unavailable", vec![]),
             Self::NotFound => ("not_found", vec![]),
+            Self::PackageManagerUnavailable => ("package_manager_unavailable", vec![]),
         };
         ErrorBody {
             error: code.to_owned(),
@@ -235,6 +247,7 @@ struct InflightFile {
     execs: Vec<InflightEntry>,
 }
 
+#[allow(clippy::struct_excessive_bools)] // independent flags of one execution's life
 struct Running {
     principal: Principal,
     session: Option<SessionId>,
@@ -243,6 +256,8 @@ struct Running {
     exited: bool,
     killed: bool,
     stopped: bool,
+    /// A run of the root apt channel (`ExecService::apt`).
+    apt: bool,
 }
 
 struct Inner {
@@ -494,15 +509,6 @@ impl ExecService {
                 )
             })
             .unwrap_or_else(|| attest::none_attestation(posture.boundary))
-    }
-
-    /// T02's `BrokerFacts.privileged_executor`.
-    #[must_use]
-    pub fn privileged_executor(&self) -> bool {
-        self.inner
-            .backend()
-            .capabilities()
-            .is_some_and(|c| c.root_package_manager)
     }
 
     /// Start an execution (T06 §4.12.2).
@@ -771,6 +777,7 @@ impl ExecService {
                     exited: false,
                     killed: false,
                     stopped: false,
+                    apt: false,
                 },
             );
             Reservation {
@@ -1426,6 +1433,16 @@ async fn on_process_event(
                 message,
             ));
         }
+        // An execution's connection never carries apt messages.
+        ProcessEvent::AptPhase(_) | ProcessEvent::AptDone(_) => {
+            return Some(Outcome::failed(
+                ExitReason::SpawnFailed,
+                None,
+                "launch_digest_mismatch",
+                None,
+                "the helper answered a spawn with an apt message".into(),
+            ));
+        }
     }
     None
 }
@@ -1791,6 +1808,7 @@ mod tests {
             }),
             cgroup: false,
             hidden_ok: true,
+            caps: Vec::new(),
         }
     }
 

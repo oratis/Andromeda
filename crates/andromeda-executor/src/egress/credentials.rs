@@ -34,6 +34,8 @@ pub enum CredentialKind {
     Service,
     /// `harness-<spawn_id>`: LISA.
     Harness,
+    /// `apt-<spawn_id>`: one run of the root apt channel (T06 §4.4.3).
+    Apt,
 }
 
 impl CredentialKind {
@@ -42,6 +44,7 @@ impl CredentialKind {
             Self::Exec => "exec",
             Self::Service => "svc",
             Self::Harness => "harness",
+            Self::Apt => "apt",
         }
     }
 }
@@ -58,6 +61,34 @@ pub enum EgressGrant {
     /// Decided at every request from the current generation and envelopes
     /// (`harness-*`, `svc-*`, and operator `allowlist` executions).
     Live,
+    /// The apt channel's grant: T02's `os_packages` entry (hosts, matched
+    /// by the policy like [`Self::Hosts`], and ports, checked by the proxy
+    /// itself before the policy is asked).
+    HostsOnPorts { hosts: Vec<String>, ports: Vec<u16> },
+}
+
+impl EgressGrant {
+    /// Whether `port` may be reached at all: only `HostsOnPorts` limits
+    /// ports here; the others leave ports to the policy.
+    #[must_use]
+    pub fn port_allowed(&self, port: u16) -> bool {
+        match self {
+            Self::HostsOnPorts { ports, .. } => ports.contains(&port),
+            Self::Hosts(_) | Self::Any | Self::Live => true,
+        }
+    }
+
+    /// Whether `host` (as the proxy canonicalized it) may be reached:
+    /// `HostsOnPorts` names its hosts exactly, ASCII case aside, and the
+    /// proxy checks that itself, not only `andromedad`'s policy (#187
+    /// review). The other grants leave hosts to the policy.
+    #[must_use]
+    pub fn host_allowed(&self, host: &str) -> bool {
+        match self {
+            Self::HostsOnPorts { hosts, .. } => hosts.iter().any(|h| h.eq_ignore_ascii_case(host)),
+            Self::Hosts(_) | Self::Any | Self::Live => true,
+        }
+    }
 }
 
 /// Counters written to `exec.finished.egress`.
