@@ -17,7 +17,7 @@
 
 mod guard;
 pub(crate) mod hook;
-mod taint;
+pub(crate) mod taint;
 pub(crate) mod translate;
 
 /// Writes a line to stderr and exits (shared with `lisa-shim`).
@@ -242,6 +242,9 @@ fn pre(
         .and_then(|dir| hook::physical(&dir))
         .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
     let session = session_or_exit(client, flag, env, 2);
+    // Only a session mapped from LISA's SESSION_ID may be renewed (T03-8);
+    // one named by --session or ANDROMEDA_SESSION is never swapped.
+    let renewable = hook::mapped(flag, env);
 
     // Local checks that need no kernel (step 4).
     if tool == "bash"
@@ -262,22 +265,24 @@ fn pre(
     }
 
     // Step 5: import Warden's taint record (Web chat; T11 §4.10).
-    if env.surface() == hook::Surface::Web
-        && taint::warden_tainted(&hook::lisa_home(), env.session_id.as_deref())
-    {
-        record_taint(
-            client,
-            session,
-            &taint::body(andromeda_core::TaintKind::Unknown, "lisa-warden", None),
-        );
-    }
+    let import_warden = |session: SessionId| {
+        if env.surface() == hook::Surface::Web
+            && taint::warden_tainted(&hook::lisa_home(), env.session_id.as_deref())
+        {
+            record_taint(
+                client,
+                session,
+                &taint::body(andromeda_core::TaintKind::Unknown, "lisa-warden", None),
+            );
+        }
+    };
+    import_warden(session);
 
     let actions = translate::actions(&tool, &input, &cwd)
         .unwrap_or_else(|(code, message)| finish(2, &denied(&code, &message)));
-    let call = CallId::new();
     let source = taint::hook_source(&tool, &input);
     let request = CallRequest {
-        call,
+        call: CallId::new(),
         summary: summary(&tool, &input),
         input_digest: input_digest(&input),
         tool,
@@ -286,34 +291,127 @@ fn pre(
     // An absurd `--wait-seconds` means "no deadline of its own", not a panic.
     let deadline =
         wait_seconds.and_then(|seconds| started.checked_add(Duration::from_secs(seconds)));
-    authorize(client, socket, session, &request, deadline).unwrap_or_else(|line| finish(2, &line));
+    // The successor gets the same start: the surface's taint (in
+    // `resolve_session`) and Warden's record.
+    let renew = || {
+        let successor = resolve_session(client, flag, env).map_err(|failure| match failure {
+            SessionFailure::Missing => unavailable("no session"),
+            SessionFailure::Invalid(reason) => unavailable(&reason),
+            SessionFailure::Daemon(error) => client_failure(&error),
+        })?;
+        import_warden(successor);
+        Ok(successor)
+    };
+    let (session, request, _) = authorize_renewing(
+        client,
+        socket,
+        session,
+        renewable.then_some(&renew as &dyn Fn() -> Result<SessionId, String>),
+        request,
+        deadline,
+    )
+    .unwrap_or_else(|line| finish(2, &line));
     // Step 8: a call that brings outside content taints the session as soon
     // as it is allowed.
     if let Some((kind, reference)) = &source {
         record_taint(
             client,
             session,
-            &taint::body(*kind, reference, Some(&call.to_string())),
+            &taint::body(*kind, reference, Some(&request.call.to_string())),
         );
     }
     std::process::exit(0)
 }
 
-/// Authorizes `request` in `session` (T11 §4.5.2 steps 7–8, F04 §4.1): the
-/// request is sent, an `ask` is waited out and the same body is sent again
-/// once approved, `approval_stale` is followed at most twice. Shared by
-/// `gate pre` and the exec shim.
+/// Why [`authorize_in`] did not allow: the model-facing line, and whether
+/// the refusal was the session's own expiry (T03-8), which a session mapped
+/// from a `client_ref` may get past once with its successor.
+enum Refused {
+    Expired(String),
+    Other(String),
+}
+
+impl From<String> for Refused {
+    fn from(line: String) -> Self {
+        Self::Other(line)
+    }
+}
+
+/// Reasons that mean the session itself can no longer authorize: its
+/// envelope expired, or it was closed (T03 §4.9.4, T03-8).
+const EXPIRED: [&str; 2] = ["envelope_expired", "session_closed"];
+
+/// The line for a session that expired again right after it was renewed,
+/// or came back unrenewed: nothing ran, and trying again later may work.
+fn not_renewed() -> String {
+    "[andromeda] DENIED (envelope_expired) — this conversation's Andromeda session expired and \
+     was not renewed. Not executed. Try again in a minute; if it is refused again, tell the \
+     user to start a new conversation."
+        .to_owned()
+}
+
+/// Authorizes `request` in `session` (T11 §4.5.2 steps 7–8, F04 §4.1),
+/// renewing the session once when it may be (T03-8). Shared by `gate pre`
+/// and the exec shim. When `session`
+/// has expired or was closed and `renew` is given, the session is resolved
+/// again (the same `POST /v2/sessions` with the same `client_ref`), which
+/// gives its successor: the same taint, none of its approvals, grants or
+/// budget. The call is then authorized there, as a new call. Guards:
+///
+/// - `renew` is `None` for a session named explicitly (`--session`,
+///   `ANDROMEDA_SESSION`): it is never swapped for another;
+/// - at most one renewal per call;
+/// - the same session coming back is not a successor: refused (fail
+///   closed), with a line that says trying later may work.
+///
+/// Returns the session and request that were allowed.
 ///
 /// # Errors
-/// Returns the model-facing line for every outcome but an allow; the
-/// caller prints it and exits 2.
-pub(crate) fn authorize(
+/// The model-facing line for every outcome but an allow; the caller
+/// prints it and exits 2.
+pub(crate) fn authorize_renewing(
+    client: &Client,
+    socket: &Path,
+    session: SessionId,
+    renew: Option<&dyn Fn() -> Result<SessionId, String>>,
+    request: CallRequest,
+    deadline: Option<Instant>,
+) -> Result<(SessionId, CallRequest, Decision), String> {
+    match authorize_in(client, socket, session, &request, deadline) {
+        Ok(decision) => Ok((session, request, decision)),
+        Err(Refused::Expired(line)) => {
+            let Some(renew) = renew else {
+                return Err(line);
+            };
+            let successor = renew()?;
+            if successor == session {
+                return Err(not_renewed());
+            }
+            let request = CallRequest {
+                call: CallId::new(),
+                ..request
+            };
+            match authorize_in(client, socket, successor, &request, deadline) {
+                Ok(decision) => Ok((successor, request, decision)),
+                Err(Refused::Expired(_)) => Err(not_renewed()),
+                Err(Refused::Other(line)) => Err(line),
+            }
+        }
+        Err(Refused::Other(line)) => Err(line),
+    }
+}
+
+/// One session's authorization: the request is sent, an `ask` is waited
+/// out and the same body is sent again once approved, `approval_stale` is
+/// followed at most twice (F04 §4.1). The session's own expiry is told
+/// apart from every other refusal.
+fn authorize_in(
     client: &Client,
     socket: &Path,
     session: SessionId,
     request: &CallRequest,
     deadline: Option<Instant>,
-) -> Result<Decision, String> {
+) -> Result<Decision, Refused> {
     let body = serde_json::to_value(request).map_err(|error| unavailable(&error.to_string()))?;
     let path = format!("/v2/sessions/{session}/authorize");
     let mut waits = 0;
@@ -326,7 +424,11 @@ pub(crate) fn authorize(
             Effect::Allow => return Ok(decision),
             Effect::Deny => {
                 let (code, message) = first_reason(&decision);
-                return Err(denied(&code, &message));
+                let line = denied(&code, &message);
+                if EXPIRED.iter().any(|code| has_reason(&decision, code)) {
+                    return Err(Refused::Expired(line));
+                }
+                return Err(Refused::Other(line));
             }
             Effect::Ask => {
                 let approval = decision
@@ -337,13 +439,14 @@ pub(crate) fn authorize(
                 // changed meanwhile), and at most twice (F04 §4.1).
                 if waits > 0 && !has_reason(&decision, "approval_stale") {
                     let (code, message) = first_reason(&decision);
-                    return Err(denied(&code, &message));
+                    return Err(denied(&code, &message).into());
                 }
                 if waits > 2 {
                     return Err(denied(
                         "approval_stale",
                         "the approval no longer matched the call",
-                    ));
+                    )
+                    .into());
                 }
                 wait_for_approval(client, socket, approval, deadline)?;
                 waits += 1;

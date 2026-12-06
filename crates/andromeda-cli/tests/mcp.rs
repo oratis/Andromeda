@@ -60,9 +60,25 @@ fn mcp_serve_speaks_json_rpc_on_stdout_and_ends_with_stdin() {
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+    // Execution (T09-5) and the query tools (T09-4), in T09 §4.5.1's order.
+    let names: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        lines[1],
-        json!({"jsonrpc":"2.0","id":2,"result":{"tools":[]}})
+        names,
+        [
+            "andromeda_exec",
+            "andromeda_exec_wait",
+            "andromeda_exec_signal",
+            "andromeda_posture",
+            "andromeda_usage",
+            "andromeda_approval_status",
+            "andromeda_models_list",
+            "andromeda_models_probe"
+        ]
     );
     assert_eq!(lines[2], json!({"jsonrpc":"2.0","id":3,"result":{}}));
 }

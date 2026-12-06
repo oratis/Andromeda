@@ -16,5 +16,8 @@ equivalent    1     # indexmap, behind toml's preserve_order feature, not enable
 hashbrown     0.17  # indexmap, behind toml's preserve_order feature, not enabled
 indexmap      2     # toml's preserve_order feature, not enabled
 pkcs8         0.11  # ed25519's pkcs8 feature, not enabled
+rand_core     0.10  # getrandom's sys_rng feature, enabled only by rand 0.10 through proptest, a dev-dependency (T02-8)
 spki          0.8   # pkcs8, behind ed25519's pkcs8 feature, not enabled
 toml_writer   1     # toml's display feature, not enabled (parse only)
+try-lock      0.2   # hyper's client feature, enabled only by andromeda-gateway, which no image binary links yet
+want          0.3   # hyper's client feature, enabled only by andromeda-gateway, which no image binary links yet
