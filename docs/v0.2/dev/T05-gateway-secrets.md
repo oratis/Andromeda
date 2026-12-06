@@ -690,6 +690,39 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
 响应体是对上游帧的直通流：每帧先交给 `UsageTap::observe(&[u8])`（§4.8.1），再立即写给 LISA，不聚合、不重排。
 背压沿用 hyper 的自然背压，网关在途只保留一帧。LISA 断开 → 上游连接随之丢弃，按已观察到的用量记账，`outcome = client_aborted`。
 
+现状（T05-8，[`upstream/`](../../../crates/andromeda-gateway/src/upstream/mod.rs)）：`Upstream` 是 T05-7 监听器的 `Forward`（G14、G15）；G10–G13 由 T05-10 包在它外面。
+- **信任根**：部署配置给了 `ca_bundle` 就只读它；否则按顺序读平台 PEM 文件 `/etc/ssl/certs/ca-certificates.crt`（Debian/Ubuntu）、`/etc/pki/tls/certs/ca-bundle.crt`、
+  `/etc/ssl/cert.pem`、`/usr/local/share/certs/ca-root-nss.crt`，取第一个能读出证书的。`rustls-native-certs` 在 Linux 与 FreeBSD 上读的就是这些文件，所以不引入它与它的平台依赖。
+  读不到时网关照常启动，`https` 服务商回 502（`reason = "no_ca_roots"`），`Roots.problem` 给 `doctor`。TLS 1.2/1.3、`ring`、ALPN `http/1.1`、SNI 为注册表里的主机名；
+  `ring` 的提供者显式指定，不取进程默认值（rustls 0.23.48 因 ring 没有后量子密钥交换而把 `ring::default_provider` 标为弃用，`aws-lc-rs` 有意不用）。
+- **地址**：主机、端口、协议只来自注册表；名字经解析器（生产为系统 `getaddrinfo`，测试可注入）解析后，按类别过滤每个地址，只连接留下的地址：`public` 只留公网单播，
+  `local` 只留回环、RFC 1918、ULA，并去掉元数据地址与本地控制端口。全部被滤掉 → 502（`reason = "address_not_allowed"`）；解析失败 → 502（`reason = "dns"`）；
+  每个地址都连不上（含 TLS 失败、证书不受信任）→ 502（`reason = "connect_failed"`）。连接含握手受 `connect_timeout_seconds` 限制，逐个地址尝试。
+- **连接池**：按（协议, 主机, 端口, 类别）各至多 4 条空闲连接，空闲 90 秒丢弃；响应体读完后连接才回池，中途放弃的连接关闭。池里的连接已经断开、而请求**还没写出**
+  （hyper 的 `try_send_request` 把请求交还）时换一条新连接重发一次；请求可能已写出时从不重发。
+- **头**（T05-8 评审后补充：上游 `connection` 头点名的头也删；值里出现已存密钥的响应头整条删掉）：按 §4.6.5 的白名单转发；`host` 设为注册表里的主机（非默认端口时带端口）；`accept-encoding: identity`；`extra_headers`；按 `auth` 模板注入真实凭据，
+  模板拼出的值必须全是可见 ASCII（否则 502 `reason = "bad_header"`，不会出现 CR/LF 注入），头值标为敏感。响应删去逐跳头、`set-cookie`、`alt-svc`、`strict-transport-security`、`location`，
+  并加 `x-andromeda-request-id`。
+- **状态码**：3xx → 502（`reason = "upstream_redirect"`），不跟随、不透传；401/403 保留状态码，正文换成网关的 `upstream_auth_failed`（提示 `andromeda keys test <p>`）；
+  其余非 2xx 只读前 64 KiB（更长的截断，不丢弃；读取同样受帧间与总时限约束，超时为 504），其中出现任何已存密钥值（8 字节以上）、或正文被压缩（`content-encoding`
+  不是 identity，无法检查）就换成网关的 `upstream_error`，否则原样转回。
+- **启用检查的第二道**：转发器自己再查一次 `enabled`，被禁用的服务商即使绕过了 G8，key 也不会发出。
+- **超时**：首字节按 `first_byte_timeout_seconds` 计（504 `upstream_timeout`）；之后相邻两帧间隔按 `idle_timeout_seconds`，整个响应按 `total_timeout_seconds`
+  （服务商 `limits.total_timeout_seconds` 只能更紧）。帧间或总时长超时时流以错误结束，客户端看到被截断的响应。
+- **用量旁路**：每帧先交给 `Tap::observe`；收到响应头时 `Tap::status`；每个请求恰好一次 `Tap::finish(Outcome)`，任何路径都不例外：
+  `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒或连不上）、
+  `ClientAborted`（请求可能已发出后客户端离开）、`UpstreamError`、`TimedOut`。T05-9 提供抽取用量的 `Tap`；工厂只拿到 `TapRequest`（服务商、路由、模型、是否流式、令牌记录），
+  拿不到请求头与正文。请求正文从 `Admitted` 里移出（不复制），内存配额在请求写出后（拿到响应头时）归还。
+- **已知局限**：帧间与总时限都只在 hyper 取下一帧时检查，也就是客户端在读的时候；客户端停止读取（不断开）时，上游连接可能一直开着，直到客户端断开。
+- T05-8 复审后：请求可能已经写出、却没等到响应头就断了的失败是 `UpstreamError`（502 `reason = "upstream_reset"`，服务商可能已经计费），只有发出之前的失败才是 `NotSent`；
+  空正文的 2xx（204、`content-length: 0`）在 hyper 来取之前就已结束，记 `Complete`；错误正文读取时上游出错记 `UpstreamError`。
+  错误正文多读“最长的已存 key 减一”字节，整段扫描之后才截到 64 KiB，所以跨在截断处的 key 连开头也不会转出。
+- 测试：[`tests/upstream.rs`](../../../crates/andromeda-gateway/tests/upstream.rs) 经真实监听器与 TLS 打到模拟上游（`tests/mock-upstream`），由模拟上游核对收到的是注入的 key、
+  没有网关令牌与客户端凭据；另有重定向与 401/403、公网类别解析到回环被拒、没有信任根与证书不受信任、首字节超时、流中途停止被切断、连接复用、用量旁路的用例；
+  评审后补充：每条路径恰好一次 `finish`（非流式、重定向、401、超时、客户端中途离开、发出前被拒）、回显 key 的 500 被替换、超长错误正文截断到 64 KiB、
+  Gemini 的 `?key=` 不到上游、转发器拒绝被禁用的服务商；
+  `upstream::resolve`、`upstream::headers` 与密钥扫描各有单元测试。
+
 ### 4.7 会话归属
 
 网关需要知道一个请求属于哪个会话，才能用该会话的信封做准入、记到会话预算上。LISA 的模型 SDK 调用里没有任何会话信息（§3），
@@ -957,7 +990,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 |---|---|---|
 | `hyper`、`hyper-util`、`http-body-util`、`bytes` | 服务端与客户端 | 锁文件已有 |
 | `rustls` 0.23（关闭默认特性，启用 `ring`、`tls12`、`std`） | TLS | 新增。不用默认的 `aws-lc-rs`：它需要 C 工具链与 cmake |
-| `tokio-rustls`、`rustls-native-certs` | 连接器、系统根 | 新增 |
+| `tokio-rustls`、`rustls-native-certs` | 连接器、系统根 | 现状（T05-8）：`rustls`、`tokio-rustls` 与 `tests/mock-upstream` 同版本同特性，锁文件已有；`rustls-native-certs` 不引入（系统根直接读平台 PEM 文件，§4.6.6 现状）；hyper 的 `client` 特性新增 `want`、`try-lock` 两个小 crate（MIT，hyper 作者维护）。镜像里的二进制还都不链接网关，所以这两个列在 `images/linux/scripts/rust-unlinked.txt`（cargo auditable 记了、cargo-about 不列）；`andromedad` 链接网关后删掉这两行 |
 | `subtle`、`zeroize`、`memchr`、`sha2` | 常量时间比较、清零、子串查找、摘要 | 已有 |
 | `toml` | 解析注册表与路由 | 新增（T02 同样引入） |
 
@@ -994,7 +1027,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 平台 | 差异 |
 |---|---|
 | Linux 容器、VM | 基准：`file` 后端 |
-| FreeBSD | 同 Linux；系统根的位置由 `rustls-native-certs` 处理（待核实） |
+| FreeBSD | 同 Linux；系统根读 `/usr/local/share/certs/ca-root-nss.crt`（`ca_root_nss` 包，§4.6.6 现状；待在 T15 上核实） |
 | macOS guest | `host` 后端：值来自宿主 Keychain，经 vsock 宿主通道注入（[T14](./T14-macos-app.md)、[03 §5](../03-platforms-and-packaging.md)） |
 | Android | 单 UID：任何同 UID 进程都能读 LISA 的环境，令牌无法与工具隔离，姿态报告为降级；`android_keystore` 后端（[T16](./T16-android.md)） |
 
@@ -1091,7 +1124,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 
 | # | 涉及 | 建议 | 目前按什么写 |
 |---|---|---|---|
-| 1 | 00 §4.4 | 新增错误码：503 `gateway_busy`、502 `upstream_unavailable`、504 `upstream_timeout`、`upstream_auth_failed`（沿用上游的 401/403）。它们只出现在 7780 上，不出现在控制接口 | §4.9 |
+| 1 | 00 §4.4 | 新增错误码：503 `gateway_busy`、502 `upstream_unavailable`、504 `upstream_timeout`、`upstream_auth_failed`（沿用上游的 401/403）、`upstream_error`（上游错误正文里出现已存密钥时的替换，沿用上游状态码，T05-8）。它们只出现在 7780 上，不出现在控制接口 | §4.9 |
 | 2 | 00 §4.3 末段 | 登记网关保留路径 `/compat/_auto/…` 与模型别名约定 `@<provider>/<model>` | §4.5.3、§4.6.1 |
 | 3 | 00 §3.3 | `kernel/usage/` 的模块改为“T03 实现，接口见 T05 §4.8.4”；`kernel/secrets/` 注明内部布局（`meta/`、`values/`、`gateway_tokens.json`） | §4.2.1、§4.8.4 |
 | 4 | T04 §4.2 | 部署配置增加 `[secrets]`、`[gateway]` 两段（§5）；`BodyLimit::Secret` 定为 16 KiB 且不记录请求体 | §4.3、§5 |

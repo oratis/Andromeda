@@ -32,7 +32,7 @@ use super::handoff::{
 use super::refusal::Refusal;
 use super::route::{Target, parse_target, provider};
 use crate::config::GatewayConfig;
-use crate::registry::CompiledModels;
+use crate::registry::{CompiledModels, Provider};
 use crate::secrets::SecretStore;
 use crate::token::{TokenMatch, TokenStore};
 
@@ -58,6 +58,8 @@ pub type GatewayBody = BoxBody<Bytes, std::io::Error>;
 /// header names and the body's size only.
 pub struct Admitted {
     pub target: Target,
+    /// The provider as the request's registry generation has it.
+    pub provider: Provider,
     pub prepared: Prepared,
     pub token: TokenMatch,
     /// The client's headers without the token headers. The upstream request
@@ -377,6 +379,7 @@ impl Gateway {
             ));
         }
         Ok(Admitted {
+            provider: registered.clone(),
             target,
             prepared,
             token,
