@@ -17,5 +17,9 @@ docker run --rm \
       useradd --system --no-create-home --shell /usr/sbin/nologin "$account"
     done
     export ANDROMEDA_TEST_ACCOUNTS=andromeda-test-kernel,andromeda-test-harness,andromeda-test-tool
+    # The runtime allows the landlock_* calls: a missing Landlock fails the
+    # Landlock tests here too instead of skipping them. Cgroups are
+    # read-only in this container, so delegation is not required.
+    export ANDROMEDA_REQUIRE_LANDLOCK=1
     cargo test -p andromeda-executor --locked -- --test-threads=1
   '
