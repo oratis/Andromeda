@@ -124,6 +124,7 @@ name = "andromeda-gateway"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-lisa",
  "andromeda-mock-upstream",
  "bytes",
  "chrono",
@@ -152,6 +153,7 @@ name = "andromeda-harness"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-lisa",
  "chrono",
  "fs4",
  "rustix",
@@ -172,6 +174,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "toml",
  "uuid",
 ]
 
