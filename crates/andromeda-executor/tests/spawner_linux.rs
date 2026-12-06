@@ -161,13 +161,13 @@ fn prepare_helper_with(accounts: &[String; 3], missing: &[&str], kernel_mode: u3
     std::fs::write(
         &config,
         format!(
-            "schema = 1\nhome = \"{}\"\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
-            home.display(),
+            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nhome = \"{}\"\nlib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
             std::process::id(),
+            home.display(),
             dir.join("lib").display()
         ),
     )
