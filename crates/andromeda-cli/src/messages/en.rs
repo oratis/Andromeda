@@ -1116,12 +1116,11 @@ fn gen_source(source: &GenSource) -> String {
 /// `andromeda change` (T10-13).
 #[allow(clippy::too_many_lines)] // One arm per message.
 fn change(message: &ChangeMsg) -> String {
-    let or_none = |text: &str| {
-        if text.is_empty() {
-            "none".to_owned()
-        } else {
-            text.to_owned()
-        }
+    // A list the answer does not give is unknown, never "none".
+    let or_none = |text: &Option<String>| match text.as_deref() {
+        None => "?".to_owned(),
+        Some("") => "none".to_owned(),
+        Some(text) => text.to_owned(),
     };
     match message {
         ChangeMsg::ListColumns => "ID\tSTATE\tBASE\tPROPOSER\tTITLE".to_owned(),
@@ -1134,33 +1133,52 @@ fn change(message: &ChangeMsg) -> String {
             base,
             proposer,
             tainted,
+            session,
         } => {
-            let base = base.map_or_else(|| "—".to_owned(), |base| base.to_string());
-            let proposer = proposer.as_deref().unwrap_or("—");
-            let taint = if *tainted {
-                " · from a tainted session"
-            } else {
-                ""
+            let base = base.map_or_else(|| "?".to_owned(), |base| base.to_string());
+            let proposer = proposer.as_deref().unwrap_or("?");
+            let session = session
+                .as_deref()
+                .map(|session| format!(" in session {session}"))
+                .unwrap_or_default();
+            let taint = match tainted {
+                Some(true) => " · from a tainted session",
+                Some(false) => "",
+                None => " · tainted: ?",
             };
-            format!("on generation {base} · proposed by {proposer}{taint}")
+            format!("on generation {base} · proposed by {proposer}{session}{taint}")
         }
+        ChangeMsg::Rationale { text } => format!("rationale: {text}"),
         ChangeMsg::Classification {
             ring,
+            direction,
             kinds,
             executable,
             egress,
+            secrets,
+            packages,
         } => {
-            let executable = if *executable {
-                "executable content"
-            } else {
-                "no executable content"
+            let direction = match direction.as_str() {
+                "loosen" => "loosens",
+                "tighten" => "tightens",
+                "neutral" => "neither loosens nor tightens",
+                other => other,
+            };
+            let executable = match executable {
+                Some(true) => "executable content",
+                Some(false) => "no executable content",
+                None => "executable content: ?",
             };
             format!(
-                "{ring} · {} · {executable} · new egress: {}",
+                "{ring} · {direction} · {} · {executable} · new egress: {} · new secret \
+                 references: {} · packages: {}",
                 or_none(kinds),
-                or_none(egress)
+                or_none(egress),
+                or_none(secrets),
+                or_none(packages)
             )
         }
+        ChangeMsg::NoClassification => "classification: not in andromedad's answer".to_owned(),
         ChangeMsg::Finding {
             severity,
             code,
@@ -1189,11 +1207,20 @@ fn change(message: &ChangeMsg) -> String {
             domain,
             path,
             mode,
-        } => match mode {
+        } => match mode.as_deref() {
+            Some("0755") => format!("  {op} {domain}/{path} 0755 (executable)"),
             Some(mode) => format!("  {op} {domain}/{path} {mode}"),
             None => format!("  {op} {domain}/{path}"),
         },
         ChangeMsg::Digest { digest } => format!("digest {digest}"),
+        ChangeMsg::Outcome {
+            generation,
+            failure,
+        } => match (generation, failure) {
+            (Some(generation), _) => format!("result: generation {generation}"),
+            (None, Some(failure)) => format!("result: failed: {failure}"),
+            (None, None) => "result: not readable".to_owned(),
+        },
         ChangeMsg::Effects {
             restarts,
             egress,
@@ -1208,16 +1235,44 @@ fn change(message: &ChangeMsg) -> String {
             or_none(install),
             or_none(remove)
         ),
-        ChangeMsg::Confirmation { needed: true, why } => {
+        ChangeMsg::Confirmation {
+            needed: Some(true),
+            why,
+        } => {
             if why.is_empty() {
                 "A person must approve it before it can be applied.".to_owned()
             } else {
                 format!("A person must approve it before it can be applied: {why}")
             }
         }
-        ChangeMsg::Confirmation { needed: false, .. } => {
-            "No approval needed; `andromeda change apply` applies it.".to_owned()
+        ChangeMsg::Confirmation {
+            needed: Some(false),
+            ..
+        } => "No approval needed; `andromeda change apply` applies it.".to_owned(),
+        ChangeMsg::Confirmation { needed: None, .. } => {
+            "andromedad does not say whether a person must approve it.".to_owned()
         }
+        ChangeMsg::ApplyTitle => {
+            "This applies the change below; the digest sent back is the one shown.".to_owned()
+        }
+        ChangeMsg::ApplyNeedsYes => "applying a change needs a confirmation: pass --yes when \
+                                     there is no terminal to confirm on"
+            .to_owned(),
+        ChangeMsg::ProposePlan { generation, count } => {
+            let count = if *count == 1 {
+                "1 operation".to_owned()
+            } else {
+                format!("{count} operations")
+            };
+            format!("This proposes {count} on generation {generation}:")
+        }
+        ChangeMsg::ProposeNeedsYes => "proposing a change needs a confirmation: pass --yes when \
+                                       there is no terminal to confirm on"
+            .to_owned(),
+        ChangeMsg::BadEntry => "cannot read andromedad's answer: a manifest entry has no path, \
+                                op, digest or mode"
+            .to_owned(),
+        ChangeMsg::BadRationale => "the rationale must be at most 2000 characters".to_owned(),
         ChangeMsg::Withdrawn { id } => format!("Change {id} is withdrawn."),
         ChangeMsg::Applied {
             id,
@@ -1243,7 +1298,7 @@ fn change(message: &ChangeMsg) -> String {
         }
         ChangeMsg::TooLarge { bytes } => {
             format!(
-                "{} of new content; a change has at most 8 MiB",
+                "the request would be {}; a change request has at most 8 MiB",
                 bytes_text(*bytes)
             )
         }

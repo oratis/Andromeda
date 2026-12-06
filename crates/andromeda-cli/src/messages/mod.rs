@@ -445,19 +445,31 @@ pub(crate) enum ChangeMsg {
         state: String,
         title: Option<String>,
     },
-    /// Its base generation, proposer and taint.
+    /// Its base generation, proposer, session and taint (`None`: the
+    /// answer does not say).
     Facts {
         base: Option<u64>,
         proposer: Option<String>,
-        tainted: bool,
+        tainted: Option<bool>,
+        session: Option<String>,
     },
-    /// T08 §4.7's classification.
+    /// Why, as the proposer says.
+    Rationale {
+        text: String,
+    },
+    /// T08 §4.7's classification. A list the answer does not give is
+    /// `None` (shown as `?`); an empty one is "none".
     Classification {
         ring: String,
-        kinds: String,
-        executable: bool,
-        egress: String,
+        direction: String,
+        kinds: Option<String>,
+        executable: Option<bool>,
+        egress: Option<String>,
+        secrets: Option<String>,
+        packages: Option<String>,
     },
+    /// The answer has no classification.
+    NoClassification,
     /// A validation finding.
     Finding {
         severity: String,
@@ -481,19 +493,39 @@ pub(crate) enum ChangeMsg {
     Digest {
         digest: String,
     },
-    /// The preview's effects.
-    Effects {
-        restarts: String,
-        egress: String,
-        secrets: String,
-        install: String,
-        remove: String,
+    /// In a final state: the generation made, or why not.
+    Outcome {
+        generation: Option<u64>,
+        failure: Option<String>,
     },
-    /// Whether a person must confirm, and why.
+    /// The preview's effects (`None`: not in the answer).
+    Effects {
+        restarts: Option<String>,
+        egress: Option<String>,
+        secrets: Option<String>,
+        install: Option<String>,
+        remove: Option<String>,
+    },
+    /// Whether a person must confirm, and why (`None`: not said).
     Confirmation {
-        needed: bool,
+        needed: Option<bool>,
         why: String,
     },
+    /// `apply`: the change follows, on stderr, before the question.
+    ApplyTitle,
+    /// `apply`: no terminal to ask on and no `--yes`.
+    ApplyNeedsYes,
+    /// `propose`: the operations follow, on stderr, before the question.
+    ProposePlan {
+        generation: u64,
+        count: usize,
+    },
+    /// `propose`: no terminal to ask on and no `--yes`.
+    ProposeNeedsYes,
+    /// A manifest entry without its path, op, digest or mode.
+    BadEntry,
+    /// `propose --rationale` over 2000 characters.
+    BadRationale,
     Withdrawn {
         id: String,
     },
@@ -991,6 +1023,7 @@ mod tests {
     /// The variant's name. Exhaustive on purpose: a new variant does not
     /// compile until it is named here, and the coverage test then asks for
     /// a sample of it.
+    #[allow(clippy::too_many_lines)] // One arm per variant.
     fn variant(message: &Msg) -> &'static str {
         match message {
             Msg::PrincipalUnknown { .. } => "PrincipalUnknown",
@@ -1027,13 +1060,22 @@ mod tests {
                 ChangeMsg::NoChanges => "Change::NoChanges",
                 ChangeMsg::Head { .. } => "Change::Head",
                 ChangeMsg::Facts { .. } => "Change::Facts",
+                ChangeMsg::Rationale { .. } => "Change::Rationale",
                 ChangeMsg::Classification { .. } => "Change::Classification",
+                ChangeMsg::NoClassification => "Change::NoClassification",
                 ChangeMsg::Finding { .. } => "Change::Finding",
                 ChangeMsg::Decision { .. } => "Change::Decision",
                 ChangeMsg::Operation { .. } => "Change::Operation",
                 ChangeMsg::Digest { .. } => "Change::Digest",
+                ChangeMsg::Outcome { .. } => "Change::Outcome",
                 ChangeMsg::Effects { .. } => "Change::Effects",
                 ChangeMsg::Confirmation { .. } => "Change::Confirmation",
+                ChangeMsg::ApplyTitle => "Change::ApplyTitle",
+                ChangeMsg::ApplyNeedsYes => "Change::ApplyNeedsYes",
+                ChangeMsg::ProposePlan { .. } => "Change::ProposePlan",
+                ChangeMsg::ProposeNeedsYes => "Change::ProposeNeedsYes",
+                ChangeMsg::BadEntry => "Change::BadEntry",
+                ChangeMsg::BadRationale => "Change::BadRationale",
                 ChangeMsg::Withdrawn { .. } => "Change::Withdrawn",
                 ChangeMsg::Applied { .. } => "Change::Applied",
                 ChangeMsg::NoDigest => "Change::NoDigest",
@@ -1223,7 +1265,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 126] = [
+    const VARIANTS: [&str; 135] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1292,13 +1334,22 @@ mod tests {
         "Change::NoChanges",
         "Change::Head",
         "Change::Facts",
+        "Change::Rationale",
         "Change::Classification",
+        "Change::NoClassification",
         "Change::Finding",
         "Change::Decision",
         "Change::Operation",
         "Change::Digest",
+        "Change::Outcome",
         "Change::Effects",
         "Change::Confirmation",
+        "Change::ApplyTitle",
+        "Change::ApplyNeedsYes",
+        "Change::ProposePlan",
+        "Change::ProposeNeedsYes",
+        "Change::BadEntry",
+        "Change::BadRationale",
         "Change::Withdrawn",
         "Change::Applied",
         "Change::NoDigest",
@@ -1546,25 +1597,61 @@ mod tests {
             ChangeMsg::Facts {
                 base: Some(17),
                 proposer: Some("harness".into()),
-                tainted: true,
+                tainted: Some(true),
+                session: Some("ses_01J".into()),
             },
             ChangeMsg::Facts {
                 base: None,
                 proposer: None,
-                tainted: false,
+                tainted: Some(false),
+                session: None,
+            },
+            ChangeMsg::Facts {
+                base: Some(17),
+                proposer: Some("operator".into()),
+                tainted: None,
+                session: None,
+            },
+            ChangeMsg::Rationale {
+                text: "用户要求能快速了解陌生仓库".into(),
             },
             ChangeMsg::Classification {
                 ring: "ring2".into(),
-                kinds: "tool".into(),
-                executable: true,
-                egress: "api.github.com".into(),
+                direction: "neutral".into(),
+                kinds: Some("tool".into()),
+                executable: Some(true),
+                egress: Some("api.github.com".into()),
+                secrets: Some("github_token".into()),
+                packages: Some("apt:ripgrep".into()),
             },
             ChangeMsg::Classification {
                 ring: "ring1".into(),
-                kinds: "policy_rule".into(),
-                executable: false,
-                egress: String::new(),
+                direction: "loosen".into(),
+                kinds: Some("policy_rule".into()),
+                executable: Some(false),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                packages: Some(String::new()),
             },
+            ChangeMsg::Classification {
+                ring: "ring1".into(),
+                direction: "tighten".into(),
+                kinds: None,
+                executable: None,
+                egress: None,
+                secrets: None,
+                packages: None,
+            },
+            ChangeMsg::Classification {
+                ring: "?".into(),
+                direction: "sideways".into(),
+                kinds: Some("policy_rule".into()),
+                executable: Some(false),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                packages: Some(String::new()),
+            },
+            ChangeMsg::NoClassification,
             ChangeMsg::Finding {
                 severity: "warning".into(),
                 code: "secret_missing".into(),
@@ -1600,28 +1687,64 @@ mod tests {
             ChangeMsg::Digest {
                 digest: "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e".into(),
             },
-            ChangeMsg::Effects {
-                restarts: "lisa".into(),
-                egress: "api.github.com".into(),
-                secrets: "github_token".into(),
-                install: "ripgrep".into(),
-                remove: String::new(),
+            ChangeMsg::Outcome {
+                generation: Some(18),
+                failure: None,
+            },
+            ChangeMsg::Outcome {
+                generation: None,
+                failure: Some("verify_failed: lisa.health".into()),
+            },
+            ChangeMsg::Outcome {
+                generation: None,
+                failure: None,
             },
             ChangeMsg::Effects {
-                restarts: String::new(),
-                egress: String::new(),
-                secrets: String::new(),
-                install: String::new(),
-                remove: String::new(),
+                restarts: Some("lisa".into()),
+                egress: Some("api.github.com".into()),
+                secrets: Some("github_token".into()),
+                install: Some("ripgrep".into()),
+                remove: Some(String::new()),
+            },
+            ChangeMsg::Effects {
+                restarts: Some(String::new()),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                install: Some(String::new()),
+                remove: Some(String::new()),
+            },
+            ChangeMsg::Effects {
+                restarts: None,
+                egress: None,
+                secrets: None,
+                install: None,
+                remove: None,
             },
             ChangeMsg::Confirmation {
-                needed: true,
+                needed: Some(true),
                 why: "executable_content: the change has executable content".into(),
             },
             ChangeMsg::Confirmation {
-                needed: false,
+                needed: Some(false),
                 why: String::new(),
             },
+            ChangeMsg::Confirmation {
+                needed: None,
+                why: String::new(),
+            },
+            ChangeMsg::ApplyTitle,
+            ChangeMsg::ApplyNeedsYes,
+            ChangeMsg::ProposePlan {
+                generation: 17,
+                count: 3,
+            },
+            ChangeMsg::ProposePlan {
+                generation: 17,
+                count: 1,
+            },
+            ChangeMsg::ProposeNeedsYes,
+            ChangeMsg::BadEntry,
+            ChangeMsg::BadRationale,
             ChangeMsg::Withdrawn {
                 id: "5d21aa07".into(),
             },
