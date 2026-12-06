@@ -86,6 +86,9 @@ const CODES: &[(&str, Step, u8)] = &[
     ("no_usable_generation", Step::Generation, exit::DATA),
     ("builtin_policy_invalid", Step::Policy, exit::DATA),
     ("gateway_bind", Step::Gateway, exit::UNAVAILABLE),
+    ("secrets_config_invalid", Step::Gateway, exit::CONFIG),
+    ("secrets_unavailable", Step::Gateway, exit::DATA),
+    ("builtin_providers_invalid", Step::Gateway, exit::DATA),
     ("socket_in_use", Step::Listeners, exit::TEMPFAIL),
 ];
 
