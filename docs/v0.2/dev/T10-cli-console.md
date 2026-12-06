@@ -566,13 +566,49 @@ $ andromeda stop --reason "可疑的外发请求"
 #### 4.6.7 `exec`
 
 ```text
-andromeda exec [--cwd <DIR>] [--env <K=V>]… [--network none|gateway_only|allowlist|full]
+andromeda exec [--cwd <DIR>] [--env <K=V|NAME>]… [--network none|gateway_only|allowlist|full]
                [--timeout <SECONDS>] [--profile <NAME>] -- <PROGRAM> [ARGS…]
 ```
 
 以 `agent` 身份经执行器运行一条命令，子进程的 stdout、stderr 原样透传，退出码透传（§4.4）。
 请求体与 NDJSON 事件的定义在 [T06](./T06-executor.md)。`--json` 时把事件流原样输出。
 按下 Ctrl-C 时 CLI 发 `POST /v2/exec/{id}/signal`，第二次 Ctrl-C 发 KILL。v0.2 不转发 stdin。
+
+现状（T10-8，[`cmd/exec.rs`](../../../crates/andromeda-cli/src/cmd/exec.rs)）：
+
+- 请求体按 T06 §4.12.1 的 operator 一栏：没有 `session`、`call`，`stdin: "none"`、`tty: false`，没有 `--profile` 时不带 `profile`（取 `[exec].default_profile`）。
+  `--cwd` 缺省取当前目录，相对路径按当前目录补全（`andromedad` 再规范化）；程序名带 `/` 又不以 `/` 开头（`./build.sh`）时接在 `cwd` 后面，因为执行器只接受 `PATH` 上的名字或绝对路径，`..` 留给内核解析，与本地一样。
+  没有 `--env` 时环境为 `minimal`，有时为 `explicit`，同名取最后一个。`--network` 缺省 `none`。
+  `--env NAME`（不带 `=`）从 CLI 自己的环境取值（同 `docker -e NAME`），没设置时是用法错误；`--env K=V` 的值在 CLI 的 argv 里，没有 `hidepid` 时 `/proc/<pid>/cmdline` 谁都能读，
+  所以秘密值请用 `--env NAME`（#257 评审后，依 00 §4.4 第 8 条）。审计一侧只记 `env_names`。
+  没给的限额按策略的上限去要：`wall_seconds` 为 `u32::MAX`（给了 `--timeout` 就取它，至少 1），`output_bytes` 为 `u64::MAX`，内存、进程数、CPU 时间为 `null`，
+  执行器逐项与 `[exec].max`、`[ceiling]` 取小（T06 §4.12.2 第 5 步）。发出之前用 `andromeda_core` 的同一个校验器检查动作（保留的环境变量名、程序名、路径），不合格是用法错误，什么都不发。
+- 输出：`stdout`、`stderr` 的块（`data` 或 `data_b64`）按字节原样写出，不转义：这是操作员自己的命令的输出，与在本地运行一样。
+  解不开的 `data_b64` 是协议错误，退出 125，不悄悄丢掉（#257 评审后）。
+  原样输出意味着命令的输出能向终端发查询（DECRQSS、标题查询），终端的回答会进输入队列；CLI 从不读 stdin，所以 stdin 是终端时，CLI 在每条退出路径上先 `tcflush(TCIFLUSH)` 丢掉没读的输入，
+  回答不会在 CLI 退出后被 shell 当成按键（#257 评审后，与 T06-18 的 PTY 客户端同一条规则；代价是命令运行期间提前敲的字也会被丢掉）。
+  后台作业（`andromeda exec … &`）不冲刷：从后台进程组冲刷控制终端会收到 SIGTTOU 而停住，还会清掉前台 shell 已敲的字（#257 复审后）。这只是尽力而为：最后时刻发出的查询，其回答可能在冲刷之后才到。
+  CLI 自己说的话（截断与落盘位置、非正常结束的原因、启动失败、信号已发出）走消息目录，其中来自守护进程的字段先过 `sanitize_line`。
+  `--json` 时 stdout 逐行原样输出事件（`NdjsonStream::next_line` 交出收到的字节，不重新序列化），stderr 不加人读文字。
+  截断提示受 `-q` 压制；非正常结束（`timeout`、`oom`、`stopped` 等）与启动失败的说明不受 `-q` 影响。
+- 退出码：命令自己的退出码；被信号 n 结束时 128+n（`exit.signal` 按本机的编号）；`spawn_failed` 透传它的 125、126、127。CLI 自己的失败：
+  用法错误照 §4.4 退出 2（clap 与上面的本地校验，命令没有发出）；守护进程拒绝（任何非 2xx）退出 126，说明末尾加“命令没有运行”；
+  连不上、API 版本不符、应答之前连接关闭退出 125，同样说明没有运行；已被接受之后流中断，或流正常结束却没有 `exit` 事件，退出 125，说明结果未知并给出 exec ID 供查审计（§4.10）；
+  stdout 被关闭（接到 `head`）时退出 141，即被 SIGPIPE 杀死的程序的退出码，断开连接让执行器按 `client_disconnected` 杀掉命令。
+- 信号：第一次 SIGINT（Ctrl-C）、SIGTERM、SIGHUP 按原名转发（`INT`、`TERM`、`HUP`，`target: "group"`），第二次发 `KILL`，之后继续读到 `exit` 事件，退出码反映实际结局；
+  第三次直接断开并以 128+n 退出，执行器杀掉剩下的进程。`accepted` 之前没有可发信号的对象，第一次就断开。
+  信号线程只计数，转发由另一个线程发出（#257 评审后）：守护进程卡住、转发要等到应答期限时，第三次 Ctrl-C 仍立即退出；stderr 被关闭（`2>&1 | head -1`）时说明照样不写，信号处理不受影响。
+  exec ID 来自守护进程的应答，只有 UUID 的字符（字母、数字、`-`，至多 64 字节）才会被放进 `/v2/exec/{id}/signal` 的路径，`..` 或带 `/`、`%` 的 ID 不会被送回去。
+- 测试：[`tests/exec.rs`](../../../crates/andromeda-cli/tests/exec.rs) 对着脚本化的守护进程覆盖：整个请求体逐字段比对、各选项、按字节透传与退出码、`--json` 逐字节、三种信号的转发与 `KILL`、第三次断开、接受之前的信号、
+  敌意的 exec ID 不被送回（对抗测试）、五种拒绝（人读与 `--json`）、连不上、三种流中断、启动失败及其文字的转义、各种非正常结束、截断与 `-q`、关闭的 stdout、十种用法错误都不发出请求。
+- 测试另有（#257 评审后）：转发被拒时的说明、转发卡住时第三次立即退出、stderr 关闭后信号照常、`--env NAME`、解不开的输出、伪终端上退出时丢掉未读输入。
+- 尚未：
+  - `andromedad` 的路由由 #270（Track C，T06 的路由）接上；它已有对抗测试 `the_origin_follows_the_caller`：harness 发来的、不带 `session` 与 `call` 的请求（即 `andromeda exec` 的请求体）回 400，
+    所以 LISA 运行 `andromeda exec` 不能绕过 T02。合并之前对着真的守护进程得到 404，退出 126。镜像里的端到端测试（操作员身份运行一条命令、harness 身份被拒）归 T17-8 的启动测试，随 #270 合并后补上。
+  - `andromeda exec -t`（PTY，带 `/stdin`、`/resize`，退出时恢复终端并 flush）：执行器一侧在 T06-18，客户端在本节之后另开工作项（T10-8 的后续）；v0.2 当前不转发 stdin。
+  - `accepted` 之前流就断开时 exec ID 会丢（应答头 `X-Andromeda-Exec-Id` 里其实有）；“去审计里找 exec X”的提示随之没有。读出这个头随客户端的头部接口一起做。
+- 约定：用法错误退出 2（与其他命令一致，`--json` 时 `"error":"usage"`），而不是 `env(1)` 的 125，所以与以 2 表示出错的子进程（`grep`、`diff`）撞码；脚本要区分时用 `--json`。
+  读得慢的分页（`| less` 停在一页上超过 120 秒）会让执行器按 `client_stall` 断开并结束命令（T06 的策略）。
 
 #### 4.6.8 `gate` 与 `mcp serve`
 
@@ -613,7 +649,8 @@ andromeda mcp serve                                             # stdio 上的 M
   `Config.session` 取非空的 `ANDROMEDA_SESSION`；`ANDROMEDA_LISA_SURFACE=web` 时忽略它并告警（`serve --web` 是多会话进程，不应有它，T11 §4.2.3；#162 评审后）。
 - panic hook 只打印 `andromeda mcp serve: internal error at <文件>:<行>; details withheld`，不打印消息：消息可能引用命令输出或令牌，而 stderr 进 `lisa` 的服务日志。
 - SIGTERM、SIGINT、SIGHUP：信号线程调用 `Shutdown::cancel_all`（取消在途调用、拒绝新调用，至多等 5 秒），然后以 128 + 信号编号退出；处理器装不上时以 1 退出。
-- 工具列表目前为空，随 T09-3 至 T09-5 加入。
+  现状（T09-5）：退出前再调用 `ExecTable::terminate_all`，向执行工具仍在运行、尚未发过 TERM 的进程各发一次 TERM（T09 §4.8）。
+- 工具列表即 `andromeda_mcp::tools()`：执行（T09-5）与查询（T09-4）工具；变更与代际工具随 T09-6、T09-7 加入。
 
 #### 4.6.9 `state export` 与 `state import`
 
@@ -646,6 +683,13 @@ andromedad 未运行，已取得状态卷锁。
 
 v0.1 “没有默认”的规则是为了防止 CLI 悄悄打开一个不是守护进程那份的 store；v0.2 的默认就是守护进程，这个顾虑不再成立。
 stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪个主体。
+
+现状（T10-9，[`main.rs`](../../../crates/andromeda-cli/src/main.rs)）：两个参数都没给时连 `--socket`（`ANDROMEDA_SOCKET`，缺省为控制 socket）。先问一次 `GET /v2/whoami`，
+横幅写成 `andromeda task: reading andromedad at <socket> as <主体>`；随后的请求与 `--connect` 完全相同（同一个 `TaskApi`：同样的路径、请求体与 `?events=`），
+失败沿用 §4.4 的退出码与说明（拒绝 4、连不上 3）。`--auth-token-file` 只对 `--connect` 有意义：没给 `--connect` 时报错且不发任何请求（socket 按 UID 识别调用者，不用令牌）。
+目标参数自相矛盾（同时给 `--connect` 与 `--state-dir`，或单给 `--auth-token-file`）是用法错误，退出 2（#276 评审后；v0.1 是 1）。`--connect` 的帮助写明它是 v0.1 的回环 TCP 监听口、只在打开 `legacy_tasks_tcp` 时可连。
+`--events` 对守护进程（socket 或 `--connect`）都可用，只有本地 store 拒绝。`hardware probe` 暂留：它的接替者 `doctor --probe` 还没有实现（T10-6 的后续），实现后再变成占位。
+测试：`tests/task.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`）覆盖默认目标与横幅、`show --events` 与 `transition` 的请求、退出码 4 与 3、令牌文件被拒。
 
 | v0.1 命令 | v0.2 | 原因 |
 |---|---|---|
@@ -904,7 +948,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。
-  - §6 的白名单测试：非测试代码里的 `print!`、`println!`、`eprint!`、`eprintln!` 只允许出现在 `output.rs`（打印渲染好的 `Msg`）、`gate/mod.rs`（`gate translate`）、
+  - §6 的白名单测试：非测试代码里的 `print!`、`println!`、`eprint!`、`eprintln!` 只允许出现在 `gate/mod.rs`（`gate translate`）、
     `main.rs`（v0.1 的 `task` 命令，T10-9 迁入目录）与 `shim/mod.rs`（`bwrap --version` 给 LISA 的固定行），各有次数上限；新加的调用点在登记或改走 `Output` 之前测试不过。
 
 ### 4.10 失败路径

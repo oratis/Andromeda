@@ -184,7 +184,7 @@ for 每一行 L（去掉结尾 \n 的字节）:
 | 直接 | `sudo andromeda rescue audit-verify` | 经 T03 的离线接口（`AuditLog::open_offline`、`verify`）直接读 `kernel/audit/` | 无（守护进程不在） |
 | 文件 | `andromeda audit verify --file <PATH>` | 一份导出的 NDJSON | 用首行的 `anchor_prev` 与末行的 `last_hash`、`sha256` |
 
-在线模式的额外检查：导出首行 `chain_verifiable` 必须为真；首条记录的 `prev` 等于首行的 `anchor_prev`；末行的 `records`、`last_seq`、`last_hash` 与读到的一致，`sha256` 等于此前全部行的 sha256；
+在线模式的额外检查：导出首行 `chain_verifiable` 必须为真（范围可能跨过隔离时为假，§3.6：隔离点两侧分开校验，或用认得隔离桥接的直接模式）；首条记录的 `prev` 等于首行的 `anchor_prev`；末行的 `records`、`last_seq`、`last_hash` 与读到的一致，`sha256` 等于此前全部行的 sha256；
 最后用 `GET /v2/audit?after_seq=<last_seq>&limit=1` 取下一条：若有，它的 `prev` 必须等于 `last_hash`；若没有，`GET /v2/health` 的 `audit.tail_seq`、`tail_hash` 必须等于 `last_seq`、`last_hash`。
 不等记问题 `tail_mismatch`。`--from-seq N` 时导出从 `N-1` 起，用第 `N-1` 条的哈希作 `expected_prev`，不校验它自己的 `prev`。JSON 输出：
 
@@ -212,9 +212,11 @@ for 每一行 L（去掉结尾 \n 的字节）:
 
 | 格式 | `Content-Type` | 内容 | 可校验 |
 |---|---|---|---|
-| `ndjson` | `application/x-ndjson` | 首行 `{"export":{"v":1,"generated_at","filters","first_seq","anchor_prev","chain_verifiable"}}`；中间是**原始记录行逐字节照抄**；末行 `{"export_end":{"records","last_seq","last_hash","sha256"}}` | 不带 `kinds` 时可以；带 `kinds` 时 `chain_verifiable = false`，只能逐条看 |
-| `csv` | `text/csv` | 列 `seq,ts,kind,principal,session,call,change,generation,summary,data_json` | 否 |
+| `ndjson` | `application/x-ndjson` | 首行 `{"export":{"v":1,"generated_at","filters","first_seq","anchor_prev","chain_verifiable"}}`；中间是**原始记录行逐字节照抄**；末行 `{"export_end":{"records","last_seq","last_hash","sha256"}}` | 不带 `kinds` 时可以；带 `kinds` 或范围可能跨过隔离（序号跳过）时 `chain_verifiable = false`，只能逐条看 |
+| `csv` | `text/csv` | 列 `seq,ts,kind,principal,session,call,change,generation,summary,data_json`；末行是结束行：`seq` 为空，`kind` 为 `export_end`，`data_json` 与 NDJSON 末行的对象相同 | 否 |
 
+两种格式都是**没有结束行即不完整**：读取中途出错时守护进程送出已读的部分后中止，不写结束行；范围内读不出的记录行不会被跳过，而是让导出这样中止（T03 §4.8）。
+`since`、`until` 截出的是连续的一段：从第一条 `ts >= since` 的记录到第一条 `ts >= until` 的记录（不含）。因此一条时钟被调快的记录会让 `until` 在它那里提前结束，之后时间更早的记录不在导出里；要按序号截取，用 `from_seq`、`to_seq`。
 CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开头的单元格前加一个 `'`，防止公式注入（§11 第 4 条请 T03 写进导出实现）。
 审计本身不含密钥值与模型内容（00 §7；T03 把已存密钥值从 `reference` 等字段里替换掉），所以导出也不含。
 

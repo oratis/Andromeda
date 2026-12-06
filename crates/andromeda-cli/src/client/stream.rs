@@ -503,31 +503,42 @@ pub(crate) struct NdjsonStream {
     raw: RawStream,
 }
 
-impl Iterator for NdjsonStream {
-    type Item = Result<Value, ClientError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl NdjsonStream {
+    /// The next line, parsed and as it arrived (without its line ending),
+    /// for a caller that passes the stream on byte for byte (`exec --json`,
+    /// T10 §4.6.7). The same checks and errors as the iterator.
+    pub(crate) fn next_line(&mut self) -> Option<Result<(Value, Vec<u8>), ClientError>> {
         loop {
-            let line = match self.raw.next_line()? {
+            let mut line = match self.raw.next_line()? {
                 Ok(line) => line,
                 Err(error) => return Some(Err(error)),
             };
-            let text = line.strip_suffix(b"\r").unwrap_or(&line);
-            if text.iter().all(u8::is_ascii_whitespace) {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            return Some(match serde_json::from_slice(text) {
-                Ok(value) => Ok(value),
+            return Some(match serde_json::from_slice(&line) {
+                Ok(value) => Ok((value, line)),
                 Err(error) => {
                     let error = ClientError::Response(format!(
                         "{} sent an NDJSON line that is not JSON ({error}): {}",
                         self.raw.target,
-                        super::printable_prefix(text)
+                        super::printable_prefix(&line)
                     ));
                     self.raw.fail(error)
                 }
             });
         }
+    }
+}
+
+impl Iterator for NdjsonStream {
+    type Item = Result<Value, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_line().map(|line| line.map(|(value, _)| value))
     }
 }
 

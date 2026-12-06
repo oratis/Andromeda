@@ -253,6 +253,8 @@ pub struct Writer {
     enqueue_wait: Duration,
     max_txn_appends: usize,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Counts the batches that wrote records ([`Writer::written`]).
+    written: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl std::fmt::Debug for Writer {
@@ -293,7 +295,9 @@ impl Writer {
             failed: Arc::clone(&failed),
             epoch: Arc::clone(&epoch),
         };
+        let written = Arc::new(tokio::sync::watch::channel(0_u64).0);
         let mut writer = State {
+            written: Arc::clone(&written),
             logs: owned,
             synced,
             cut: BTreeMap::new(),
@@ -326,7 +330,17 @@ impl Writer {
             enqueue_wait,
             max_txn_appends,
             thread: Arc::new(Mutex::new(Some(thread))),
+            written,
         })
+    }
+
+    /// Changes after every batch that wrote records to any log (not
+    /// necessarily synced yet): a waiter re-reads [`Writer::heads`] then,
+    /// instead of polling them. Records written inside another
+    /// transaction (an audit record beside a session record) count too.
+    #[must_use]
+    pub fn written(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.written.subscribe()
     }
 
     #[must_use]
@@ -513,6 +527,8 @@ fn fires(counter: &AtomicU64) -> bool {
 }
 
 struct State {
+    /// Bumped after each batch that wrote records.
+    written: Arc<tokio::sync::watch::Sender<u64>>,
     logs: BTreeMap<LogId, ChainedLog>,
     /// The last head of each log known to be on disk.
     synced: BTreeMap<LogId, ChainHead>,
@@ -581,6 +597,9 @@ impl State {
                 }
             }
             self.stats.batches.fetch_add(1, Ordering::Relaxed);
+            if self.batch_records > 0 {
+                self.written.send_modify(|n| *n = n.wrapping_add(1));
+            }
             if stop {
                 // Commands still queued get `Stopped` when the receiver drops.
                 break;

@@ -54,7 +54,8 @@ signal-hook = "0.4"
 # Every entry below is already in the lockfile, so this adds no package.
 andromeda-daemon.workspace = true
 axum.workspace = true
-# A pseudo-terminal for the `keys add` echo test (T10-5).
+# A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
+# exit-time input flush (T10-8).
 rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
 tempfile = "3.20.0"
 tokio.workspace = true
