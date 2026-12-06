@@ -8,6 +8,7 @@ pub mod record;
 mod service;
 pub mod state;
 pub mod store;
+pub mod wire;
 
 pub use ports::{
     ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,

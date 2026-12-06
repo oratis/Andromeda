@@ -1,0 +1,311 @@
+//! The wire of the six session endpoints (T03 §4.8, T03-10): request
+//! bodies and queries as they arrive, the responses as they leave, and the
+//! error mapping of §4.7.3. `andromedad` (T04) mounts handlers that parse
+//! with these types, call [`SessionService`](super::SessionService) and
+//! answer with these shapes; the goldens in `tests/session_service.rs`
+//! lock every one of them.
+//!
+//! Every request type rejects unknown fields (00 §4.1). Times the caller
+//! cannot set (a taint source's `at`) are not fields at all, so sending
+//! them is an unknown field.
+
+use andromeda_core::{
+    CallId, Evidence, OutcomeStatus, PermissionMode, SessionId, SessionOrigin, TaintKind,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::record::CloseReason;
+use super::service::{
+    CloseAck, CreateSession, FullView, OutcomeReport, SessionError, SessionView, StoreError,
+    TaintInput,
+};
+use andromeda_core::Principal;
+
+/// `GET /v2/sessions/{id}?calls=<n>`: 20 by default, at most 200.
+pub const DEFAULT_CALLS: usize = 20;
+pub const MAX_CALLS: usize = 200;
+
+/// `POST /v2/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBody {
+    pub origin: SessionOrigin,
+    #[serde(default)]
+    pub requested_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub client_ref: Option<String>,
+}
+
+impl From<CreateBody> for CreateSession {
+    fn from(b: CreateBody) -> Self {
+        Self {
+            origin: b.origin,
+            requested_mode: b.requested_mode,
+            client_ref: b.client_ref,
+        }
+    }
+}
+
+/// The query of `GET /v2/sessions/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionQuery {
+    #[serde(default)]
+    pub calls: Option<usize>,
+}
+
+impl SessionQuery {
+    /// How many recent calls to show: clamped, never an error.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.unwrap_or(DEFAULT_CALLS).min(MAX_CALLS)
+    }
+}
+
+/// `POST /v2/sessions/{id}/outcomes`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeBody {
+    pub call: CallId,
+    pub status: OutcomeStatus,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub exec: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub output_bytes: Option<u64>,
+    #[serde(default)]
+    pub output_digest: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+}
+
+impl From<OutcomeBody> for OutcomeReport {
+    fn from(b: OutcomeBody) -> Self {
+        Self {
+            call: b.call,
+            status: b.status,
+            started_at: b.started_at,
+            finished_at: b.finished_at,
+            exec: b.exec,
+            exit_code: b.exit_code,
+            output_bytes: b.output_bytes,
+            output_digest: b.output_digest,
+            evidence: b.evidence,
+            error: b.error,
+        }
+    }
+}
+
+/// One source of `POST /v2/sessions/{id}/taint`; `at` is the kernel's.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaintSourceBody {
+    pub kind: TaintKind,
+    pub reference: String,
+    #[serde(default)]
+    pub call: Option<CallId>,
+}
+
+/// `POST /v2/sessions/{id}/taint`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaintBody {
+    pub sources: Vec<TaintSourceBody>,
+}
+
+impl From<TaintBody> for Vec<TaintInput> {
+    fn from(b: TaintBody) -> Self {
+        b.sources
+            .into_iter()
+            .map(|s| TaintInput {
+                kind: s.kind,
+                reference: s.reference,
+                call: s.call,
+            })
+            .collect()
+    }
+}
+
+/// `POST /v2/sessions/{id}/close`; an empty body is `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBody {
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// `POST /v2/sessions` (201 new, 200 found by `client_ref`) and
+/// `GET /v2/sessions/{id}`: `{"session": …}`. A session closed as corrupt
+/// is only its id (T03 §4.3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionResponse<'a> {
+    pub session: SessionBody<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SessionBody<'a> {
+    Full(&'a FullView),
+    Corrupt { id: SessionId, state: &'static str },
+}
+
+impl<'a> From<&'a SessionView> for SessionResponse<'a> {
+    fn from(view: &'a SessionView) -> Self {
+        Self {
+            session: match view {
+                SessionView::Full(v) => SessionBody::Full(v),
+                SessionView::Corrupt { id } => SessionBody::Corrupt {
+                    id: *id,
+                    state: "corrupt",
+                },
+            },
+        }
+    }
+}
+
+/// `POST /v2/sessions/{id}/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloseResponse {
+    pub session: SessionId,
+    pub state: &'static str,
+    pub closed_at: DateTime<Utc>,
+    pub closed_by: Principal,
+    pub reason: CloseReason,
+    pub cascade: Vec<SessionId>,
+    /// `null` when the session was already closed (idempotent).
+    pub audit_seq: Option<u64>,
+}
+
+impl From<CloseAck> for CloseResponse {
+    fn from(a: CloseAck) -> Self {
+        Self {
+            session: a.session,
+            state: "closed",
+            closed_at: a.closed_at,
+            closed_by: a.closed_by,
+            reason: a.reason,
+            cascade: a.cascade,
+            audit_seq: a.audit_seq,
+        }
+    }
+}
+
+/// An error as the wire carries it (00 §4.4):
+/// `{"error": <code>, "message": …, "details": {…}}`, `details` omitted
+/// when empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl WireError {
+    #[must_use]
+    pub fn body(&self) -> Value {
+        let mut body = json!({"error": self.code, "message": self.message});
+        if let Some(d) = &self.details {
+            body["details"] = d.clone();
+        }
+        body
+    }
+
+    fn new(status: u16, code: &'static str, message: String, details: Option<Value>) -> Self {
+        Self {
+            status,
+            code,
+            message,
+            details,
+        }
+    }
+}
+
+/// T03 §4.7.3.
+impl From<&SessionError> for WireError {
+    fn from(e: &SessionError) -> Self {
+        let m = e.to_string();
+        let reason = |r: &str| Some(json!({"reason": r}));
+        match e {
+            SessionError::BadRequest(_) => Self::new(400, "bad_request", m, None),
+            SessionError::Forbidden => Self::new(403, "forbidden", m, None),
+            SessionError::NotFound(_) => Self::new(404, "not_found", m, reason("session")),
+            SessionError::CallNotFound(_) => Self::new(404, "not_found", m, reason("call")),
+            // One reason, whether closed or never seen: telling the two
+            // apart would say whether someone else's session exists.
+            SessionError::ParentUnavailable(_) => {
+                Self::new(404, "not_found", m, reason("parent_unavailable"))
+            }
+            SessionError::CallConflict(_) => {
+                Self::new(409, "already_exists", m, reason("call_conflict"))
+            }
+            SessionError::OutcomeConflict(_) => {
+                Self::new(409, "already_exists", m, reason("outcome_conflict"))
+            }
+            SessionError::ClientRefInUse(_) => {
+                Self::new(409, "already_exists", m, reason("client_ref_in_use"))
+            }
+            SessionError::NoTemplate => Self::new(422, "posture_violation", m, None),
+            SessionError::OverBudget(_) => Self::new(
+                429,
+                "budget_exhausted",
+                m,
+                Some(json!({"dimension": "session"})),
+            ),
+            SessionError::ParentBudget(_) => Self::new(
+                429,
+                "budget_exhausted",
+                m,
+                Some(json!({"dimension": "parent_budget"})),
+            ),
+            // Counts, not budgets: 00 §4.4 `limit_exceeded`.
+            SessionError::TooManySessions(max) => Self::new(
+                429,
+                "limit_exceeded",
+                m,
+                Some(json!({"dimension": "sessions", "limit": max})),
+            ),
+            SessionError::TooDeep => Self::new(
+                429,
+                "limit_exceeded",
+                m,
+                Some(json!({"dimension": "subagent_depth"})),
+            ),
+            // A confirmation that cannot be recorded cannot be asked for:
+            // storage, as far as the caller is concerned.
+            SessionError::Approval(_) => Self::new(
+                503,
+                "storage_unavailable",
+                "the approval broker did not take the request".into(),
+                reason("approval_broker"),
+            ),
+            SessionError::Store(s) => Self::new(
+                503,
+                "storage_unavailable",
+                "the state volume cannot take this record now".into(),
+                reason(match s {
+                    StoreError::Writer(_) => "writer",
+                    StoreError::Session(_) => "session_log",
+                    StoreError::Usage(_) => "ledger",
+                    StoreError::Audit(_) => "audit",
+                }),
+            ),
+            // The issuer's text is the kernel's, not the caller's business.
+            SessionError::Issue(_) => Self::new(
+                500,
+                "internal_error",
+                "the envelope could not be issued".into(),
+                None,
+            ),
+        }
+    }
+}

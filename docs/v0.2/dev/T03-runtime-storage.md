@@ -705,14 +705,24 @@ pub enum SessionError {
 |---|---|---|
 | `BadRequest`、反序列化失败、未知字段、非法 ID | 400 | `bad_request` |
 | `Forbidden`（主体对、但资源不属于它） | 403 | `forbidden` |
-| `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`（`details.reason` 区分） |
-| `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
+| `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`，`details.reason` 为 `session`、`call`、`parent_unavailable` |
+| `CallConflict`、`OutcomeConflict` | 409 | `already_exists`，`details.reason` 为 `call_conflict`、`outcome_conflict` |
 | `ClientRefInUse`（同一 `client_ref` 的打开会话 `origin` 或模式不同） | 409 | `already_exists`（`details.reason = "client_ref_in_use"`） |
-| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`（确认事项写不进去时调用不能放行，按存储不可用处理） |
+| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`，`details.reason = "approval_broker"`（确认事项写不进去时调用不能放行，按存储不可用处理） |
 | `OverBudget`（预留容不下上界） | 429 | `budget_exhausted`，`details.dimension = "session"`（放不下的也可能是所计授权的预算；`model_call` 在策略已看到预算用完时返回 `Denied`，T05 两种都按预算用完处理） |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
-| `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
-| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
+| `TooManySessions`、`TooDeep` | 429 | `limit_exceeded`（00 §4.4 已为数量上限登记），`details = {"dimension":"sessions","limit":64}` 或 `{"dimension":"subagent_depth"}` |
+| `ParentBudget` | 429 | `budget_exhausted`，`details.dimension = "parent_budget"` |
+| `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12），`details.reason` 为 `writer`、`session_log`、`ledger`、`audit` |
+| `Issue`（签发器内部错误） | 500 | `internal_error`，文案固定，不带签发器的原文 |
+
+**现状（T03-10 第一部分）**：[`sessions/wire.rs`](../../../crates/andromeda-runtime/src/sessions/wire.rs) 给出六个会话端点的请求类型（`CreateBody`、`SessionQuery`、`OutcomeBody`、`TaintBody`、
+`CloseBody`，全部拒绝未知字段；污点来源没有 `at` 字段，送来即未知字段）、响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化。
+与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，§10 的专用码已有）；父会话不可用只有一个原因
+`parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。golden 在 `tests/session_service.rs`：
+`the_session_endpoints_answer_in_their_golden_shapes`（真实运行下六个端点响应体的字段集合与值）、`the_session_requests_parse_strictly`、`session_errors_map_to_their_wire_codes`。
+两个审计端点（`GET /v2/audit` 的全部过滤参数、长轮询，`POST /v2/audit/export`）的 DTO 随 T03-10 第二部分与 T03-11。
 
 #### 4.7.4 离线接口（T10）
 
@@ -777,14 +787,15 @@ pub enum SessionError {
  "calls_total":0,"recent_calls":[]}}
 ```
 
-错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_closed" | "parent_unknown"`）；422 `posture_violation`（无模板）；
+错误：400（`client_ref` 非法、未知字段）；404 `not_found`（`details.reason = "parent_unavailable"`，已关闭与不存在不区分，§4.7.3）；422 `posture_violation`（无模板）；
 409 `already_exists`（`client_ref` 被另一种会话占用）；429 `budget_exhausted`（打开的会话达到 T04 `limits.max_sessions = 64`，子代理深度超过 `ceiling.subagent_depth`，或父会话剩下的预算不够划拨，`dimension = "parent_budget"`，§4.5）。
 
 #### `GET /v2/sessions/{id}?calls=<n>`（harness 仅自己创建的；operator、host 全部）
 
 响应 200，形状同上；`calls` 默认 20、上限 200（与 v0.1 `?events=` 同一思路：超出钳制，`calls_total` 给出真实总数）。`recent_calls` 的元素：
 `{"call":"…","at":"…","tool":"bash","effect":"allow","risk":"l2_strong_isolation","approval":null,"audit_seq":48236,"outcome":"succeeded"}`。
-`closed` 非空时为 `{"at":"…","by":"harness","reason":"harness","message":"…"}`。错误：400（`calls` 不是整数、未知参数）；404。
+`closed` 非空时为 `{"at":"…","by":"harness","reason":"harness","message":"…","cascade":[…]}`。按损坏关闭的会话为 `{"session":{"id":"…","state":"corrupt"}}`。
+错误：400（`calls` 不是整数、未知参数）；404。
 
 #### `POST /v2/sessions/{id}/authorize`（harness）
 
@@ -836,7 +847,7 @@ pub enum SessionError {
 请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
 每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
-`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`。错误：404。
+`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。错误：404。
 
 #### `GET /v2/audit`（operator、host、harness 仅自己的会话、viewer 脱敏）
 
@@ -857,8 +868,25 @@ pub enum SessionError {
  "next":{"after_seq":48236},"scanned_limit_hit":false,"tail_seq":48260}
 ```
 
-`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0、游标互斥、`wait_seconds` 越界）；
+`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0 或超过 1000、`kind` 超过 32 个、游标互斥、`wait_seconds` 越界）；
 403 `forbidden`（harness 未带或带了不属于它的 `session`）。
+
+**现状（T03-11 与 T03-10 第二部分）**：[`audit_wire.rs`](../../../crates/andromeda-runtime/src/audit_wire.rs) 的 `query(by, raw_query, &AuditLog, &SessionService)` 给出整个响应体；
+T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串（`kind` 可重复，其余键至多一次，百分号解码），上表的每个 400 都带 `details.reason`
+（`unknown_parameter`、`repeated_parameter`、`invalid_value`、`invalid_encoding`、`since_after_until`、`invalid_limit`、`cursors_exclusive`、`invalid_wait`）；
+`kind` 只收小写的事件名或 `前缀.*`，前缀只匹配以 `前缀.` 开头的名字（`call.*` 不含 `callback.sent`）。
+`AuditQuery` 增加 `before_seq`、`principal`、`call`、`change`、`generation`、`since`、`until`；`AuditPage` 另带 `next_before_seq` 与 `tail_seq`（写者已确认的链尾）。
+扫描在阻塞线程池里执行，不占异步线程（#226 评审）。
+- **新→旧的页**：从最新的分段往回读。序号是连续的，所以每段只考虑 `before` 以下、扫描上限还允许的那些最新记录，更旧的行只读序号就跳过；扫描上限在段内同样生效。
+  因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
+- **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。
+  别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
+- viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
+- **长轮询**：每 200 毫秒看一次链尾，有新记录就从上次读到的位置继续查（不从头重扫），最长 `wait_seconds`。
+  扫描上限截断的页立即返回游标，不等待。同时等待的长轮询至多 16 个，超出时按 `wait_seconds = 0` 立即作答。
+测试：`queries_filter_by_every_field_and_page_newest_first`（`tests/audit.rs`）与 `tests/session_service.rs` 的 `the_audit_answers_each_principal_in_its_scope`、
+`the_audit_follows_with_after_seq_and_a_long_poll`、`the_audit_query_string_is_strict`。
 
 #### `POST /v2/audit/export`（operator、host；紧急停止期间仍可用）
 
@@ -870,6 +898,16 @@ pub enum SessionError {
 `{"export":{"v":1,"generated_at":"…","filters":{…},"first_seq":…,"anchor_prev":"<首条记录的 prev>","chain_verifiable":true}}`，
 中间是**原始记录行逐字节照抄**（未按 `kinds` 过滤时可离线验链），末行 `{"export_end":{"records":N,"last_seq":…,"last_hash":…,"sha256":"<前面所有行的 sha256>"}}`。
 按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`。错误：400。
+
+**现状（T03-14）**：[`audit_export.rs`](../../../crates/andromeda-runtime/src/audit_export.rs) 的 `export(by, body, &AuditLog, now)` 返回内容类型与按块的流（`mpsc` 接收端）；T04 只把它接成响应体（随 `/v2/audit` 的接线）。
+- **请求与范围**：只有 operator、host（其余 403）。请求体逐层拒绝未知字段；`kinds` 与 `GET` 同一规则、至多 32 个；`since > until`、`from_seq > to_seq` 为 400。
+- **先审计**：`audit.exported`（`data` 为 `format`、`filters`、`by`）同步写成之后才开始读；写不成返回 503，不导出（不会有未记录的导出）。导出包含这条记录本身。
+- **读取**：读写者已发布的部分，在阻塞线程池里逐行读，按 64 KiB 一块经通道送出，接收端走掉就停。中途读错只送出错误、不写末行：没有 `export_end` 的导出是不完整的。
+- **时间范围是连续的一段**：从第一条 `ts >= since` 的记录起，到第一条 `ts >= until` 的记录为止（不含），中间时钟回拨的记录也在内，所以只按时间筛选仍可验链；`from_seq`、`to_seq` 同样截出连续的一段。
+- **NDJSON**：记录行逐字节照抄存储的行；`last_hash` 是最后一行的哈希（下一条记录的 `prev` 应有的值）；`sha256` 覆盖末行之前的全部字节。没有选中任何记录时只有首末两行，`first_seq`、`anchor_prev` 为 `null`。
+- **CSV**：RFC 4180 引号规则，CRLF 换行。以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前加 `'`，防止电子表格把 harness 写的 `summary` 当公式执行。
+- 测试（`tests/audit.rs`）：`an_ndjson_export_copies_the_chain_and_verifies_offline`（逐字节与段文件一致、离线验链、`sha256`）、`export_filters_select_runs_and_kinds`、
+  `a_csv_export_quotes_and_defuses_formulas`、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）。
 
 ### 4.9 关键流程
 
