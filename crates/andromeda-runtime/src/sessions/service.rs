@@ -1306,11 +1306,14 @@ impl SessionService {
     }
 
     /// A Web session (a `client_ref`, no parent) under its reference's link
-    /// lock: with a link, the new session continues the conversation whose
-    /// session closed (for whatever reason) and starts with all of its
-    /// taint (T03 §4.8); a link that cannot be read refuses the creation
-    /// (503), never starts it clean. Without a link nothing was ever closed
-    /// under the reference: a new conversation.
+    /// lock: with a link, the new session continues the conversation under
+    /// the reference and starts with all of its taint (T03 §4.8); a link
+    /// that cannot be read refuses the creation (503), never starts it
+    /// clean. Every reference has a link from its first session's creation
+    /// on (the holder marker, written before that session's first record;
+    /// a creation that fails before it puts back what was there), so
+    /// without one no session was ever created under the reference, or an
+    /// operator deleted the link: a new conversation, clean.
     ///
     /// The reference is free here (no open session holds it), so a holder
     /// the link still names that never closed cleanly was lost with its
@@ -2266,7 +2269,10 @@ impl SessionService {
     /// reference's link (under the link's lock, so a successor being
     /// created reads it or is registered before), then to the session that
     /// holds the reference now, if any (`via_predecessor`). Returns that
-    /// session. Without a link nothing is passed on.
+    /// session. The link is there from the reference's first creation on
+    /// (the holder marker) and every close writes it, so it is missing only
+    /// when an operator deleted it, which restarts the conversation clean
+    /// (T03 §4.8): then nothing is passed on and no link is made.
     async fn pass_on(
         &self,
         client_ref: &str,
@@ -2293,7 +2299,7 @@ impl SessionService {
         }
         .await;
         self.release_link_lock(client_ref, lock);
-        // No link: nothing was ever closed under this reference.
+        // No link: deleted by an operator, the conversation restarted.
         if !linked? {
             return Ok(None);
         }

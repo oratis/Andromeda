@@ -182,6 +182,63 @@ pub trait Launch: Send + Sync + 'static {
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ServiceProcess, String>>;
 }
 
+/// What one helper event means for a service.
+#[derive(Debug)]
+enum Step {
+    /// Nothing to report (the PID, the apt channel's events).
+    Skip,
+    Emit(ServiceEvent),
+    /// An event a service connection never carries: the service is
+    /// stopped and fails.
+    ProtocolError(String),
+}
+
+/// The helper's event as the supervisor sees it. Every variant is named:
+/// a new one fails to compile here until it has a meaning.
+fn translate(event: Option<ProcessEvent>, pid: &mut Option<u32>) -> Step {
+    Step::Emit(match event {
+        Some(ProcessEvent::Spawned(s)) => {
+            *pid = Some(s.pid);
+            return Step::Skip;
+        }
+        Some(ProcessEvent::Started(_)) => ServiceEvent::Started { pid: *pid },
+        Some(ProcessEvent::Stdout(bytes)) => ServiceEvent::Output {
+            stderr: false,
+            bytes,
+        },
+        Some(ProcessEvent::Stderr(bytes)) => ServiceEvent::Output {
+            stderr: true,
+            bytes,
+        },
+        Some(ProcessEvent::Exit(e)) => ServiceEvent::Exited(ExitInfo {
+            code: e.exit_code,
+            signal: e.signal,
+            oom_kill: e.oom_kill,
+        }),
+        Some(ProcessEvent::SpawnFailed(f)) => {
+            ServiceEvent::Failed(format!("{}: {}", f.step, f.message))
+        }
+        Some(ProcessEvent::Rejected(m)) => ServiceEvent::Refused {
+            code: m.code.as_str().to_owned(),
+            message: m.message,
+        },
+        Some(ProcessEvent::Lost(m)) => ServiceEvent::Failed(format!("lost: {m}")),
+        // Not for a service: only the apt channel (T06 §4.4.3) sends these.
+        Some(ProcessEvent::Attached(_) | ProcessEvent::AptPhase(_) | ProcessEvent::AptDone(_)) => {
+            return Step::Skip;
+        }
+        // A service never asks for a terminal (T06-18): a terminal event on
+        // its connection is a protocol error.
+        Some(ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_)) => {
+            return Step::ProtocolError(
+                "protocol error: the helper sent a terminal event for a service, which never asks for one"
+                    .into(),
+            );
+        }
+        None => ServiceEvent::Failed("the helper connection closed".into()),
+    })
+}
+
 impl Launch for SpawnerClient {
     fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ServiceProcess, String>> {
         Box::pin(async move {
@@ -198,40 +255,17 @@ impl Launch for SpawnerClient {
                 loop {
                     tokio::select! {
                         event = events.recv() => {
-                            let out = match event {
-                                Some(ProcessEvent::Spawned(s)) => {
-                                    pid = Some(s.pid);
-                                    continue;
+                            let out = match translate(event, &mut pid) {
+                                Step::Skip => continue,
+                                Step::Emit(out) => out,
+                                Step::ProtocolError(why) => {
+                                    // Still running: it goes before the service fails,
+                                    // so a restart never meets the old process.
+                                    let _ = control
+                                        .send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group))
+                                        .await;
+                                    ServiceEvent::Failed(why)
                                 }
-                                Some(ProcessEvent::Started(_)) => ServiceEvent::Started { pid },
-                                Some(ProcessEvent::Stdout(bytes)) => ServiceEvent::Output { stderr: false, bytes },
-                                Some(ProcessEvent::Stderr(bytes)) => ServiceEvent::Output { stderr: true, bytes },
-                                Some(ProcessEvent::Exit(e)) => ServiceEvent::Exited(ExitInfo {
-                                    code: e.exit_code,
-                                    signal: e.signal,
-                                    oom_kill: e.oom_kill,
-                                }),
-                                Some(ProcessEvent::SpawnFailed(f)) => {
-                                    ServiceEvent::Failed(format!("{}: {}", f.step, f.message))
-                                }
-                                Some(ProcessEvent::Rejected(m)) => ServiceEvent::Refused {
-                                    code: m.code.as_str().to_owned(),
-                                    message: m.message,
-                                },
-                                Some(ProcessEvent::Lost(m)) => ServiceEvent::Failed(format!("lost: {m}")),
-                                // Not for a service: only the apt channel (T06 §4.4.3) sends these.
-                                Some(
-                                    ProcessEvent::Attached(_)
-                                    | ProcessEvent::AptPhase(_)
-                                    | ProcessEvent::AptDone(_),
-                                ) => continue,
-                                // Not for a service either: a service never asks for a
-                                // terminal (T06-18), so these never come; ignored if they do.
-                                Some(ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_)) => {
-                                    tracing::warn!("a terminal event on a service connection, ignored");
-                                    continue;
-                                }
-                                None => ServiceEvent::Failed("the helper connection closed".into()),
                             };
                             let terminal = matches!(
                                 out,
@@ -1335,5 +1369,35 @@ impl LogFile {
         if let Err(error) = result {
             tracing::warn!(%error, path = %self.path.display(), "could not write a service log");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ServiceEvent, Step, translate};
+    use andromeda_executor::spawner::ProcessEvent;
+
+    /// A terminal event on a service's connection fails the service; the
+    /// apt channel's events are skipped; the end of the connection fails it.
+    #[test]
+    fn a_terminal_event_is_a_protocol_error() {
+        let mut pid = None;
+        for event in [
+            ProcessEvent::Pty(b"x".to_vec()),
+            ProcessEvent::PtyWritten(1),
+        ] {
+            assert!(matches!(
+                translate(Some(event), &mut pid),
+                Step::ProtocolError(why) if why.starts_with("protocol error")
+            ));
+        }
+        assert!(matches!(
+            translate(None, &mut pid),
+            Step::Emit(ServiceEvent::Failed(_))
+        ));
+        assert!(matches!(
+            translate(Some(ProcessEvent::Stdout(b"hi".to_vec())), &mut pid),
+            Step::Emit(ServiceEvent::Output { stderr: false, bytes }) if bytes == b"hi"
+        ));
     }
 }

@@ -128,6 +128,10 @@ pub struct Booted {
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
+    /// The executor service (T06), once boot step 7 has connected the
+    /// helper. `None` until then: `/v2/exec` answers 503
+    /// `sandbox_unavailable`.
+    pub exec: Option<Arc<dyn crate::exec::ExecPort>>,
     /// Held until the process exits: the single-instance lock (step 3).
     _lock: File,
 }
@@ -232,6 +236,8 @@ async fn boot_locked(
     let secrets = Arc::new(secrets);
     let models = Arc::new(models);
     let stopped = Arc::new(AtomicBool::new(paths.stopped_file().exists()));
+    // The end of step 10: the session service, whose secret scan is the
+    // store step 10 just opened.
     let sessions = SessionsStart {
         paths,
         config: &config,
@@ -284,6 +290,7 @@ async fn boot_locked(
         session_service: Some(session_service),
         started_at: now,
         stopped,
+        exec: None,
         _lock: lock,
     })
 }
@@ -317,14 +324,16 @@ impl SessionsStart<'_> {
     > {
         use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
         use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
-        // The broker's and the sessions' storage: step 6's code (a code
-        // must be registered, F07 §3.5).
+        // Started at the end of step 10, after the secret store its scan
+        // reads: a code of its own there, so the failure file and
+        // `daemon.stopping` name the step it happened in (#273 review).
         let fail = |what: &str, e: String| {
             StartupFailure::new(
-                Step::Audit,
-                "storage_unreadable",
-                format!("{what}: {e}"),
-                "check the state volume (kernel/approvals, kernel/sessions)",
+                Step::Gateway,
+                "sessions_unavailable",
+                format!("cannot start {what}: {e}"),
+                "run `andromeda rescue status`; free space or fix the permissions of \
+                 kernel/approvals and kernel/sessions, then start again",
             )
         };
         let c = self.config;
@@ -1066,6 +1075,9 @@ impl Booted {
             models: Arc::clone(&self.models),
             audit: self.audit.clone(),
         };
+        let exec = crate::exec::ExecState {
+            exec: self.exec.clone(),
+        };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -1073,6 +1085,12 @@ impl Booted {
                 let route: MethodRouter = match (method, e.path()) {
                     (_, "/v2/health") => get(health).with_state(health_state.clone()),
                     (_, "/v2/whoami") => get(endpoints::whoami),
+                    (_, "/v2/exec") => {
+                        axum::routing::post(crate::exec::exec).with_state(exec.clone())
+                    }
+                    (_, "/v2/exec/{id}/signal") => {
+                        axum::routing::post(crate::exec::signal).with_state(exec.clone())
+                    }
                     (_, path) if path.starts_with("/v1/tasks") => tasks
                         .iter()
                         .find(|(p, _)| *p == path)
