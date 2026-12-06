@@ -20,15 +20,25 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use andromeda_core::NetworkNeed;
+use andromeda_core::{
+    Action, CallId, EgressControl, EnvPolicy, ExecConstraints, ExecLimits, GenerationId,
+    InstallLayout, MachineBoundary, NetworkNeed, Paths, PathsConfig, Posture, PostureKind,
+    Principal, PrincipalSeparation, SandboxFeature, SessionId,
+};
+use andromeda_executor::api::{ExecEvent, ExecRequest, StdinMode};
+use andromeda_executor::backend::{BoxFut, HelperBackend};
 use andromeda_executor::profile::builtin::FACTORY;
+use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
     Account, ClientMessage, Direction, ErrorCode, Frame, Hello, LandlockStatus, MAX_DATA_PAYLOAD,
     OnDisconnect, PROTOCOL_VERSION, PTY_INPUT_WINDOW, ProfileName, PtySize, Requirements, Role,
     Signal, SignalTarget, SpawnId, SpawnKind, SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
 };
 use andromeda_executor::spawner::codec::{read_frame, write_frame};
-use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient};
+use andromeda_executor::spawner::{
+    ClientError, ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient,
+};
+use andromeda_executor::{ExecConfig, ExecOrigin, ExecService};
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
@@ -504,7 +514,18 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
             ["profile_mismatch", "H5"],
             ["limit_exceeded", "H9"],
             ["invalid_request", "H11"],
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"],
             ["spawn_id_in_use", "H2"]
+        ])
+    );
+    // Nor can the control connection kill, freeze or thaw it.
+    assert_eq!(
+        result["kernel_control"],
+        json!([
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"],
+            ["account_forbidden", "H3"]
         ])
     );
     assert_eq!(
@@ -553,8 +574,9 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
 ///   (#202 review).
 /// - Closing the client hangs the terminal up: the session leader gets
 ///   `SIGHUP` (its trap writes a marker), and nothing of the spawn is left.
-/// - The wire refuses pipe frames on a terminal connection, `pty` frames
-///   and `resize` on a pipe one, and a detached terminal (H11).
+///   So does `hangup`, after which the exit arrives on the connection.
+/// - The wire refuses pipe frames on a terminal connection, `pty` frames,
+///   `resize` and `hangup` on a pipe one, and a detached terminal (H11).
 /// - Every thread of the helper stays root on all four ID slots.
 #[test]
 fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
@@ -632,10 +654,26 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
         "{result}"
     );
 
+    // `hangup` keeps the connection: the trap ran, the exit came back.
+    let message = &result["hangup_message"];
+    let marker = PathBuf::from(format!(
+        "/tmp/andromeda-pty-hangup-{}",
+        message["pid"].as_u64().unwrap()
+    ));
+    let trapped = std::fs::read_to_string(&marker);
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(trapped.ok().as_deref(), Some("hup\n"), "{result}");
+    assert_eq!(
+        message["exit"],
+        json!({"code": 3, "signal": null}),
+        "{result}"
+    );
+
     assert_eq!(
         result["wire"],
         json!({"stdin_on_pty": "bad_frame:H1", "pty_on_pipe": "bad_frame:H1",
-               "resize_on_pipe": "invalid_request:H1", "detached_pty": "invalid_request:H11"}),
+               "resize_on_pipe": "invalid_request:H1", "hangup_on_pipe": "invalid_request:H1",
+               "detached_pty": "invalid_request:H11"}),
         "{result}"
     );
 
@@ -712,9 +750,13 @@ master, slave = os.openpty()
 result = {"own": attempt(os.ttyname(slave), os.O_RDWR)}
 for arg in sys.argv[1:]:
     label, path = arg.split("=", 1)
-    st = os.stat(path)
+    try:
+        st = os.stat(path)
+        owner = [st.st_uid, oct(st.st_mode & 0o7777)]
+    except OSError as e:
+        owner = errno.errorcode.get(e.errno, str(e.errno))
     result[label] = {"r": attempt(path, os.O_RDONLY), "w": attempt(path, os.O_WRONLY),
-                     "rw": attempt(path, os.O_RDWR), "owner": [st.st_uid, oct(st.st_mode & 0o7777)]}
+                     "rw": attempt(path, os.O_RDWR), "owner": owner}
 print("PROBE " + json.dumps(result), flush=True)
 "#;
 
@@ -844,6 +886,38 @@ async fn pty_scenario(socket: &Path) -> Value {
     let gone = gone(&client, pid, cgroup).await;
     let hangup = json!({"pid": pid, "gone": gone});
 
+    // `hangup` on a connection that stays: the same SIGHUP, then the exit
+    // arrives on it (#204: the output budget is used up).
+    let mut conn = client
+        .spawn(terminal(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "trap 'echo hup > /tmp/andromeda-pty-hangup-$$; exit 3' HUP; echo ready; while :; do sleep 0.05; done",
+            ],
+        ))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let pid = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break s.pid;
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    conn.control.send(ProcessControl::Hangup).await.unwrap();
+    let hangup_exit = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Pty(_) => {}
+            ProcessEvent::Exit(exit) => {
+                break json!({"code": exit.exit_code, "signal": exit.signal});
+            }
+            other => break json!(format!("{other:?}")),
+        }
+    };
+    let hangup_message = json!({"pid": pid, "exit": hangup_exit});
+
     // The wire: the first error of each exchange.
     let first_error = |seen: Vec<String>| {
         assert_eq!(seen.last().map(String::as_str), Some("closed"), "{seen:?}");
@@ -865,13 +939,14 @@ async fn pty_scenario(socket: &Path) -> Value {
         "stdin_on_pty": first_error(raw_exchange(socket, vec![hello(), quiet_pty(), Frame::Stdin(b"x".to_vec())]).await),
         "pty_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), Frame::Pty(b"x".to_vec())]).await),
         "resize_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), resize]).await),
+        "hangup_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), ClientMessage::Hangup {}.to_frame().unwrap()]).await),
         "detached_pty": first_error(raw_exchange(socket, vec![hello(), spawn_frame(detached)]).await),
     });
 
     json!({"facts": facts, "after": after, "via_tty": via_tty, "exit_code": exit_code,
            "seccomp": require.seccomp, "landlock": require.landlock,
            "probe": {"landlock": probe_landlock, "result": probe_result},
-           "lisa": lisa_owner, "hangup": hangup, "wire": wire})
+           "lisa": lisa_owner, "hangup": hangup, "hangup_message": hangup_message, "wire": wire})
 }
 
 /// Whether the spawn `pid` is gone, waiting up to 5 seconds: not listed,
@@ -888,6 +963,412 @@ async fn gone(client: &SpawnerClient, pid: u32, cgroup: Option<PathBuf>) -> Valu
     json!({"listed": listed,
            "alive": Path::new(&format!("/proc/{pid}")).exists(),
            "cgroup": cgroup.is_some_and(|dir| dir.exists())})
+}
+
+/// Where the helper's `[paths] home` is, for the `ExecService` client.
+const HELPER_HOME_ENV: &str = "ANDROMEDA_TEST_HELPER_HOME";
+/// The tool account's name, for the `ExecService` client.
+const TOOL_NAME_ENV: &str = "ANDROMEDA_TEST_TOOL_NAME";
+
+/// T06-18 (#204 review), end to end: `ExecService` over `HelperBackend`
+/// over this helper. An operator's `tty: true` execution runs as the tool
+/// account, as every operator execution does; while it waits for input, a
+/// concurrent agent tool execution (an authorized harness call, workspace
+/// profile, its Landlock domain in force where Landlock is) opens a new
+/// terminal of its own by name, so Landlock lets it, and gets `EACCES` on
+/// the operator's terminal for reading, writing and both. The operator's
+/// input then arrives (`delivered: true` once written) and the execution
+/// exits normally.
+#[test]
+fn an_operator_terminal_is_closed_to_concurrent_agent_runs() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let home = helper.files.dir.join("home").display().to_string();
+    let result = run_client_env(
+        &helper,
+        &accounts,
+        0,
+        "exec_pty",
+        &[
+            (HELPER_HOME_ENV, home),
+            (TOOL_NAME_ENV, accounts[2].clone()),
+        ],
+    );
+    assert!(
+        result["tty"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("/dev/pts/"),
+        "{result}"
+    );
+    let landlock = result["probe_landlock"] == true;
+    if expected().is_some_and(|e| e.landlock) {
+        assert!(landlock, "Landlock is expected here: {result}");
+    }
+    assert_eq!(result["probe"]["own"], "ok", "{result}");
+    assert_eq!(
+        result["probe"]["operator"],
+        json!({"r": "EACCES", "w": "EACCES", "rw": "EACCES", "owner": [0, "0o600"]}),
+        "{result}"
+    );
+    // Nor through the operator process's descriptor: no mode opens it.
+    let by_fd = &result["probe"]["operator_fd"];
+    for mode in ["r", "w", "rw"] {
+        assert!(
+            matches!(by_fd[mode].as_str(), Some("EACCES" | "EPERM" | "ENOENT")),
+            "{mode}: {result}"
+        );
+    }
+    assert_eq!(result["probe_exit"], json!(["exited", 0]), "{result}");
+    assert_eq!(
+        result["input"],
+        json!({"delivered": true, "state": "running"}),
+        "{result}"
+    );
+    assert_eq!(result["operator_exit"], json!(["exited", 0]), "{result}");
+    assert_eq!(result["got"], "bye", "{result}");
+    summary(&format!(
+        "exec service terminal: a concurrent agent run gets EACCES on the operator's (landlock {landlock})"
+    ));
+}
+
+/// The operator's program: its PID and its terminal's name, then one line
+/// of input.
+const E2E_TARGET: &str = "import os, sys\nprint('PID ' + str(os.getpid()), flush=True)\nprint('TTY ' + os.ttyname(0), flush=True)\nprint('GOT ' + sys.stdin.readline().strip(), flush=True)";
+
+#[derive(Default)]
+struct E2eCalls {
+    stored: std::sync::Mutex<
+        std::collections::HashMap<
+            (SessionId, CallId),
+            andromeda_executor::store::AuthorizedExecute,
+        >,
+    >,
+}
+
+impl andromeda_executor::store::CallStore for E2eCalls {
+    fn authorized_execute(
+        &self,
+        session: SessionId,
+        call: CallId,
+    ) -> BoxFut<
+        '_,
+        Result<andromeda_executor::store::CallLookup, andromeda_executor::store::StoreError>,
+    > {
+        use andromeda_executor::store::CallLookup;
+        let found = self.stored.lock().unwrap().get(&(session, call)).cloned();
+        Box::pin(async move {
+            Ok(found.map_or(CallLookup::NotFound, |c| CallLookup::Found(Box::new(c))))
+        })
+    }
+    fn consume_execute(
+        &self,
+        _: SessionId,
+        _: CallId,
+        _: SpawnId,
+    ) -> BoxFut<'_, Result<bool, andromeda_executor::store::StoreError>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+struct E2eAudit;
+
+impl andromeda_executor::store::AuditSink for E2eAudit {
+    fn append(
+        &self,
+        _: andromeda_executor::store::AuditEvent,
+    ) -> BoxFut<'_, Result<u64, andromeda_executor::store::StoreError>> {
+        Box::pin(async { Ok(1) })
+    }
+}
+
+struct E2eContext {
+    posture: Posture,
+}
+
+fn e2e_limits() -> andromeda_executor::store::PolicyLimits {
+    andromeda_executor::store::PolicyLimits {
+        wall_seconds: 3600,
+        memory_bytes: 4 << 30,
+        max_processes: 1024,
+        output_bytes: 8 << 20,
+    }
+}
+
+impl andromeda_executor::store::ExecContext for E2eContext {
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn posture(&self) -> Posture {
+        self.posture.clone()
+    }
+    fn posture_digest(&self) -> String {
+        self.posture.digest().unwrap()
+    }
+    fn generation(&self) -> GenerationId {
+        GenerationId::new(1).unwrap()
+    }
+    fn rules(&self) -> andromeda_executor::store::ExecRules {
+        andromeda_executor::store::ExecRules {
+            default_profile: ProfileName::new("workspace").unwrap(),
+            max: e2e_limits(),
+            ceiling: e2e_limits(),
+            max_network: NetworkNeed::Full,
+        }
+    }
+}
+
+fn e2e_action(args: &[&str]) -> Action {
+    Action::Execute {
+        program: "python3".into(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        cwd: "/tmp".into(),
+        env: EnvPolicy::Minimal,
+        network: NetworkNeed::None,
+        write_roots: vec![],
+        limits: e2e_exec_limits(),
+    }
+}
+
+/// What T02 fills in for a tool execution: with a memory and a process
+/// limit, the spawn gets its cgroup, as the helper's report predicts.
+fn e2e_exec_limits() -> ExecLimits {
+    ExecLimits {
+        wall_seconds: 60,
+        cpu_seconds: None,
+        memory_bytes: Some(1 << 30),
+        max_processes: Some(64),
+        output_bytes: 1 << 20,
+    }
+}
+
+/// The next `ExecService` event that is not a keepalive.
+async fn exec_event(stream: &mut andromeda_executor::ExecStream) -> ExecEvent {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), stream.events.recv())
+            .await
+            .expect("event timeout")
+            .expect("the stream ended without an exit");
+        if !matches!(event, ExecEvent::Keepalive { .. }) {
+            return event;
+        }
+    }
+}
+
+fn exit_summary(exit: &andromeda_executor::api::ExitEvent) -> Value {
+    match &exit.error {
+        None => json!([serde_json::to_value(exit.reason).unwrap(), exit.exit_code]),
+        Some(error) => json!([
+            serde_json::to_value(exit.reason).unwrap(),
+            exit.exit_code,
+            error
+        ]),
+    }
+}
+
+/// The client side of `an_operator_terminal_is_closed_to_concurrent_agent_runs`.
+#[allow(clippy::too_many_lines)]
+async fn exec_pty_scenario(socket: &Path) -> Value {
+    let home = PathBuf::from(std::env::var(HELPER_HOME_ENV).unwrap());
+    let tool_uid: u32 = std::env::var("ANDROMEDA_TEST_TOOL_UID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let state = home.join("kernel/exec-e2e");
+    std::fs::create_dir_all(&state).unwrap();
+    let paths = Paths::resolve(
+        &InstallLayout::LinuxFhs,
+        &PathsConfig {
+            home: Some(home),
+            ..PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let profiles = ProfileSet::from_texts(
+        FACTORY,
+        &PathContext {
+            paths: paths.clone(),
+            tool_uid,
+        },
+    );
+    let client = SpawnerClient::connect(socket, "test/exec-pty")
+        .await
+        .unwrap();
+    let backend = Arc::new(HelperBackend::new(client).unwrap());
+    let ctx = Arc::new(E2eContext {
+        posture: Posture {
+            kind: PostureKind::Disposable,
+            boundary: MachineBoundary::Container,
+            principal_separation: PrincipalSeparation::Full,
+            egress_control: EgressControl::Enforced,
+            sandbox_backend: "linux-landlock".into(),
+            sandbox_features: std::collections::BTreeSet::default(),
+            personal_mounts: vec![],
+            cpu_limit_millis: None,
+            memory_limit_bytes: None,
+            degraded: vec![],
+            determined_at: chrono::Utc::now(),
+        },
+    });
+    let calls = Arc::new(E2eCalls::default());
+    let config = ExecConfig {
+        max_concurrent_exec: 8,
+        max_concurrent_exec_per_session: 4,
+        kill_grace: Duration::from_millis(500),
+        keepalive: Duration::from_secs(15),
+        authorization_ttl: chrono::Duration::seconds(300),
+        spill_max_bytes: 1 << 20,
+        spill_retention: Duration::from_secs(3600),
+        spill_gid: None,
+        client_stall: Duration::from_secs(120),
+        spawn_timeout: Duration::from_secs(30),
+        retention: Duration::from_secs(600),
+        spill_dir: state.join("spill"),
+        inflight_path: state.join("inflight.json"),
+        control_socket: paths.control_socket(),
+        tool_account: std::env::var(TOOL_NAME_ENV).unwrap(),
+        tool_home: "/tmp".into(),
+        kernel_uid: rustix::process::geteuid().as_raw(),
+        egress: None,
+    };
+    let service = ExecService::open(
+        backend,
+        profiles,
+        Arc::clone(&ctx) as Arc<dyn andromeda_executor::store::ExecContext>,
+        Arc::clone(&calls) as Arc<dyn andromeda_executor::store::CallStore>,
+        Arc::new(E2eAudit),
+        config,
+    )
+    .await
+    .unwrap();
+
+    // The operator's terminal, waiting for a line.
+    let request = |action: Action, call: Option<(SessionId, CallId)>, tty: bool| ExecRequest {
+        session: call.map(|c| c.0),
+        call: call.map(|c| c.1),
+        action,
+        profile: None,
+        stdin: StdinMode::None,
+        tty,
+        tty_size: None,
+    };
+    let mut operator = service
+        .start(
+            ExecOrigin::Operator,
+            request(e2e_action(&["-c", E2E_TARGET]), None, true),
+        )
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let (tty, pid) = loop {
+        match exec_event(&mut operator).await {
+            ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
+            ExecEvent::Exit(exit) => panic!("the operator's program ended: {exit:?} {shown:?}"),
+            _ => {}
+        }
+        let complete = shown.rsplit_once("\r\n").map_or("", |(lines, _)| lines);
+        let line = |prefix| complete.split("\r\n").find_map(|l| l.strip_prefix(prefix));
+        if let (Some(tty), Some(pid)) = (line("TTY "), line("PID ")) {
+            break (tty.to_owned(), pid.to_owned());
+        }
+    };
+
+    // A concurrent agent tool execution, authorized as the harness's
+    // calls are, tries it.
+    // Its terminal by name, and through the operator process's own
+    // descriptor (`/proc/<pid>/fd/0`, which the kernel checks as
+    // ptrace access: refused to another account).
+    let action = e2e_action(&[
+        "-c",
+        PTY_PROBE,
+        &format!("operator={tty}"),
+        &format!("operator_fd=/proc/{pid}/fd/0"),
+    ]);
+    let ids = (SessionId::default(), CallId::default());
+    calls.stored.lock().unwrap().insert(
+        ids,
+        andromeda_executor::store::AuthorizedExecute {
+            action: action.clone(),
+            constraints: ExecConstraints {
+                profile: "workspace".into(),
+                limits: e2e_exec_limits(),
+                network: NetworkNeed::None,
+                write_roots: vec![],
+            },
+            decided_at: chrono::Utc::now(),
+            envelope_valid: true,
+            generation: GenerationId::new(1).unwrap(),
+            posture_digest: ctx.posture.digest().unwrap(),
+            consumed_by: None,
+            granted_personal: vec![],
+            egress_hosts: vec![],
+        },
+    );
+    let mut probe = service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids), false),
+        )
+        .await
+        .unwrap();
+    let mut probe_out = String::new();
+    let mut probe_landlock = false;
+    let probe_exit = loop {
+        match exec_event(&mut probe).await {
+            ExecEvent::Started { attestation, .. } => {
+                probe_landlock = attestation
+                    .features
+                    .iter()
+                    .any(|f| matches!(f, SandboxFeature::Landlock { .. }));
+            }
+            ExecEvent::Stdout(out) | ExecEvent::Stderr(out) => {
+                probe_out.push_str(out.data.as_deref().unwrap_or_default());
+            }
+            ExecEvent::Exit(exit) => break exit_summary(&exit),
+            _ => {}
+        }
+    };
+    let probe_result: Value = probe_out
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBE "))
+        .map_or_else(
+            || json!(format!("no result: {probe_out:?}")),
+            |l| serde_json::from_str(l).unwrap(),
+        );
+
+    // The operator's line, answered once written; then the exit.
+    let answer = service
+        .input(operator.id, Principal::Operator, b"bye\n".to_vec())
+        .await
+        .unwrap();
+    let operator_exit = loop {
+        match exec_event(&mut operator).await {
+            ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
+            ExecEvent::Exit(exit) => break exit_summary(&exit),
+            _ => {}
+        }
+    };
+    let got = shown
+        .split("\r\n")
+        .find_map(|l| l.strip_prefix("GOT "))
+        .unwrap_or_default()
+        .to_owned();
+    json!({"tty": tty, "probe": probe_result, "probe_landlock": probe_landlock,
+           "probe_exit": probe_exit, "operator_exit": operator_exit,
+           "input": {"delivered": answer.delivered, "state": answer.state},
+           "got": got})
 }
 
 /// The target of the terminal scenario: what it sees, then a resize, a
@@ -1735,6 +2216,9 @@ fn assert_robustness(result: &Value) {
         json!([
             ["error:protocol_mismatch", "closed"],
             ["error:invalid_request:H1", "closed"],
+            // `kernel` decodes (init's spec uses it, T06-15) and H3 refuses
+            // it; an account the protocol does not know is still H1.
+            ["hello_ok", "error:account_forbidden:H3", "closed"],
             ["hello_ok", "error:invalid_request:H1", "closed"],
             ["hello_ok", "error:invalid_request:H1", "closed"]
         ])
@@ -2065,6 +2549,7 @@ fn client_scenarios() {
         Ok("apt") => runtime.block_on(apt_plan(socket)),
         Ok("pty") => runtime.block_on(pty_scenario(socket)),
         Ok("pty_input") => runtime.block_on(pty_input_scenario(socket)),
+        Ok("exec_pty") => runtime.block_on(exec_pty_scenario(socket)),
         Ok("one") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             match client
@@ -2175,6 +2660,14 @@ async fn scenarios(socket: &Path) -> Value {
     let mut detached_exec = request("workspace", "true", &[]);
     detached_exec.on_disconnect = OnDisconnect::Detach;
     bad.push(detached_exec);
+    // T06-15: the kernel account exists only in init's spec. Neither the
+    // reserved profile nor any real one gets it past H3.
+    let mut kernel = request("workspace", "true", &[]);
+    kernel.account = Account::Kernel;
+    bad.push(kernel.clone());
+    kernel.profile = ProfileName::new("kernel-daemon").unwrap();
+    kernel.kind = SpawnKind::Service;
+    bad.push(kernel);
     for r in bad {
         let mut conn = client.spawn(r).await.unwrap();
         if let ProcessEvent::Rejected(e) = next(&mut conn).await {
@@ -2294,6 +2787,20 @@ async fn scenarios(socket: &Path) -> Value {
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     };
 
+    let mut kernel_control = Vec::new();
+    for outcome in [
+        client.kill_all(&[Account::Kernel], false).await.map(drop),
+        client
+            .kill_all(&[Account::Tool, Account::Kernel], true)
+            .await
+            .map(drop),
+        client.unblock(&[Account::Kernel]).await,
+    ] {
+        kernel_control.push(match outcome {
+            Err(ClientError::Rejected(e)) => json!([e.code, e.rule]),
+            other => json!(format!("{other:?}")),
+        });
+    }
     let kill_all = kill_all_scenario(&client).await;
     let kill_all_starting = kill_all_while_starting(&client, caps.accounts.tool.uid).await;
 
@@ -2321,7 +2828,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "kernel_control": kernel_control,
            "kill_all_starting": kill_all_starting, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
@@ -2405,6 +2912,14 @@ async fn robustness(client: &SpawnerClient, socket: &Path) -> (Value, Value, Val
             vec![
                 hello_frame(PROTOCOL_VERSION, Role::Process),
                 tampered_spawn("account", json!("kernel"))
+            ]
+        )
+        .await,
+        raw_exchange(
+            socket,
+            vec![
+                hello_frame(PROTOCOL_VERSION, Role::Process),
+                tampered_spawn("account", json!("root"))
             ]
         )
         .await,
