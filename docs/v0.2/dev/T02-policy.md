@@ -545,9 +545,9 @@ evaluate(rules, env, req, ctx):
 | 3 | 提出者是 `operator`，且 `posture.principal_separation == full` | Allow | `operator_proposed` |
 | 4 | Ring 1 且会话有污点（不论方向） | Ask | `tainted_session` |
 | 5 | Ring 1 且 `direction == loosen` | Ask | `ring1_loosen` |
-| 6 | Ring 1 且 `tighten` 或 `neutral` | Allow | — |
-| 7 | Ring 2 且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
-| 8 | Ring 2 且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
+| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包） | Allow | — |
+| 7 | Ring 1（未污染、未放宽）或 Ring 2，且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
+| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
 | 9 | Ring 2 其余 | Allow（L1） | — |
 
 第 4、7 行就是验收门 G-S3，第 1 行是 G-S4。凡判为 Ask 的，确认策略恒为 `always`，`once_per_session` 对变更不适用。
@@ -600,6 +600,9 @@ P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 
 所以对变更，查表与确认规则之后的 `once_per_session` 一律提升为 `always`。第 3 行放行时去掉它覆盖掉的 `mode_ask_mutating`、`tainted_session` 说明，不留 Ask 类原因。
 测试 `changes_ask_every_time_and_the_rows_keep_their_order` 覆盖这三个来源与行序（operator 也不能改 Ring 0、没有授权时 operator 也被拒、第 6 行的 `neutral`、
 第 4 行先于第 5 行、污点会话里的第 8 行）。
+评审（#248，G-S3）：第 6 行原先不看内容，一次“收紧”的 Ring 1 变更就能顺带加入可执行内容、新出网、密钥引用与软件包而无人确认；现在第 6 行只放行不含这些内容的变更，
+其余落到第 7、8 行（`content_policy`，与 Ring 2 共用）。测试 `a_tightening_ring1_change_with_content_still_asks`：收紧的漂移间隔加一个带出网与密钥的工具和一个 npm 包要询问，
+各项单独出现也要询问，纯粹的收紧仍是第 6 行。T08 的 V12 另有同样的检查（纵深防御）。
 
 ### 4.11 `PackageChange`、`ModelCall` 与出网
 

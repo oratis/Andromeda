@@ -283,6 +283,8 @@ const REJECTED: &[(&str, &str, &str)] = &[
     ),
     ("schema = 1", "schema = 2", "schema"),
     ("accounts = [\"tool\"]", "accounts = [\"root\"]", "schema"),
+    // T06-15: `kernel` is a wire value for init's spec only.
+    ("accounts = [\"tool\"]", "accounts = [\"kernel\"]", "schema"),
     ("accounts = [\"tool\"]", "accounts = []", "schema"),
     (
         "kinds = [\"exec\"]",
