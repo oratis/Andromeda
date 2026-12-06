@@ -75,6 +75,14 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
   - 守护进程在 `unverified_update` 为真时跑该代际的验证（§4.8）；`overlay_dropped` 有值时提示操作员。
   - 建新出厂层的视图时遇到 I/O 错误（磁盘满等）不丢弃覆盖：这次启动失败，下次再试；只有覆盖本身的问题（对象损坏、在新出厂层上建不出来、检查不过）才丢弃。下次再试时复用上次已经写好、但没能成为 `current` 的那一代（父代际是 `current`、出厂 digest、覆盖条目与标题都相同、没有验证结果），不再新写一代：反复失败的启动不会每次多留一代，修剪时也就不会把这些孤儿算作最新的几代、挤掉真正的回滚目标（#219 re-review）。
 
+**实现（T08-1）**：出厂层的内容在 [`crates/andromeda-harness/defaults/`](../../../crates/andromeda-harness/defaults)，构建镜像时装到 `/usr/lib/andromeda/defaults/harness/`（T12 §4.4）。测试在 [`tests/defaults.rs`](../../../crates/andromeda-harness/tests/defaults.rs)。
+
+- **`harness.toml`**：逐项写明内置默认值，测试要求解析结果与只写 `schema = 1` 时完全相同。
+- **`packages.toml`**：空表，附示例注释。
+- **`models/providers.toml`、`models/routes.toml`**：只有 `schema = 1` 和注释的占位文件，T05 编译出来没有额外的服务商，也没有路由。
+- **策略**：不在这里。T02 的五个出厂策略文件由构建从 `andromeda-policy` 装进 `policy/`，构建会拒绝这里出现 `policy/`。
+- **测试**：每个文件都必须能被归类表映射，并通过启动时的检查（T08-14）。
+
 ### 4.2 脚手架目录与归类表
 
 变更里每个文件的路径决定它属于哪类能力、在哪一环、是否算可执行内容。**归类只看路径与内容，不采信提案方的说法。**
