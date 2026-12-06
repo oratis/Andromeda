@@ -925,9 +925,11 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 锁被占（报出 pid）；
   - 锁文件缺失时不创建；
   - 非 root 只能经守护进程看 `status`。
-- **已知缺口（随后续部分）**：
-  - 以 root 写入时新建的文件（审计在打开时可能新建分段、`logs/rescue.log`）属主是 root；`fix-perms` 能纠正，更稳的做法是写入时降为内核账户，留待与 T03 一起定。
-  - 直接模式的审计设置除 `on_broken_chain` 外用缺省值（分段大小、时长），不读部署配置的 `[audit]`。
+- **属主与链接**：
+  - 以 root 运行时，`audit/` 下新建或改动的文件由 T03-15 的 `OfflineAudit` 交还给 `kernel/` 的属主（#302）；
+    `logs/rescue.log` 由 rescue 以 `O_NOFOLLOW` 打开、只写普通文件，并 `fchown` 给 `kernel/` 的属主，所以 rescue 之后 `andromedad` 不会碰到打不开的文件。
+  - 读取状态卷里的小文件（`VERSION`、代际指针、标记、`startup-failure.json`）同样不跟随链接：rescue 是 root，而这些目录归内核账户。测试 `links_in_the_volume_are_not_followed`。
+- **已知缺口**：直接模式的审计设置除 `on_broken_chain` 外用缺省值（分段大小、时长），不读部署配置的 `[audit]`。
 
 ### 4.9 消息目录
 

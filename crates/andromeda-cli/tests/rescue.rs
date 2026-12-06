@@ -344,3 +344,34 @@ fn without_root_only_status_through_andromedad() {
     let output = rescue_on(&socket, &v.config, &["clear-stop"], false);
     assert_eq!(output.status.code(), Some(4), "still root only");
 }
+
+/// Rescue runs as root in directories the kernel account controls: a link
+/// planted as `logs/rescue.log` is not written through (the step is not
+/// taken), and a linked `VERSION` is not read.
+#[test]
+fn links_in_the_volume_are_not_followed() {
+    let v = volume();
+    v.stop();
+    let outside = v.dir.path().join("outside");
+    fs::write(&outside, "untouched\n").unwrap();
+    std::os::unix::fs::symlink(&outside, v.paths.version_file()).unwrap();
+    let status = v.rescue(&["status"], true);
+    assert!(
+        !text(&status.stdout).contains("untouched"),
+        "{}",
+        text(&status.stdout)
+    );
+    assert!(text(&status.stdout).contains("State volume schema unknown"));
+
+    let segments = list_segments(&v.paths.audit_dir()).unwrap();
+    fs::set_permissions(
+        &segments.last().unwrap().1,
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, v.paths.logs_dir().join("rescue.log")).unwrap();
+    let output = v.rescue(&["clear-stop", "--without-audit"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched\n");
+    assert!(v.paths.stopped_file().exists(), "not taken");
+}

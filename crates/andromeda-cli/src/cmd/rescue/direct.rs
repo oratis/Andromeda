@@ -97,8 +97,32 @@ fn stopped_files(paths: &Paths) -> [PathBuf; 2] {
     [stopped, resuming]
 }
 
+/// A small file of the volume, never through a link (rescue runs as root
+/// in directories the kernel account controls), at most 64 KiB.
+fn read_small(path: &Path) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 fn number(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    String::from_utf8(read_small(path)?)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The last `TAIL` audit records as `(seq, ts, kind)`, from the newest
@@ -135,9 +159,8 @@ fn audit_tail(dir: &Path) -> Result<Vec<(u64, String, String)>, String> {
 /// `rescue status` in direct mode (T10 §4.8's table): read only.
 pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
     let home = sanitize_line(&paths.home().display().to_string());
-    let version = std::fs::read_to_string(paths.version_file())
-        .ok()
-        .map(|text| sanitize_line(text.trim()));
+    let version = read_small(&paths.version_file())
+        .map(|bytes| sanitize_line(String::from_utf8_lossy(&bytes).trim()));
     let free = rustix::fs::statvfs(paths.home())
         .ok()
         .map(|s| s.f_bavail.saturating_mul(s.f_frsize));
@@ -146,8 +169,10 @@ pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
         number(&generations.join("current")),
         number(&generations.join("good")),
     );
-    let stopped = stopped_files(paths).iter().any(|path| path.exists());
-    let marker = std::fs::read(paths.safe_mode_file()).ok();
+    let stopped = stopped_files(paths)
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok());
+    let marker = read_small(&paths.safe_mode_file());
     let held = marker.as_ref().map(|bytes| {
         serde_json::from_slice::<Value>(bytes)
             .ok()
@@ -158,8 +183,7 @@ pub(super) fn status(output: Output, paths: &Paths) -> Result<(), CliError> {
         kernel.as_ref().map(MetadataExt::uid),
         kernel.as_ref().map(|m| m.mode() & 0o7777),
     );
-    let failure = std::fs::read(paths.logs_dir().join("startup-failure.json"))
-        .ok()
+    let failure = read_small(&paths.logs_dir().join("startup-failure.json"))
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object);
     let tail = audit_tail(&paths.audit_dir());
@@ -269,7 +293,10 @@ pub(super) fn clear(
         Target::Stop => ("clear-stop", RescueTarget::Stop),
         Target::SafeMode => ("clear-safe-mode", RescueTarget::SafeMode),
     };
-    if !files.iter().any(|path| path.exists()) {
+    if !files
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok())
+    {
         return output.line(&Msg::Rescue(RescueMsg::NothingToClear { target: shown }));
     }
     let _held = audited(output, paths, action, without_audit)?;
@@ -291,6 +318,34 @@ pub(super) fn clear(
     }
     output.line(&Msg::Rescue(RescueMsg::Cleared { target: shown }))?;
     output.line(&Msg::Rescue(RescueMsg::NextStep))
+}
+
+/// Appends `line` to `logs/rescue.log`: never through a link or into
+/// anything but a regular file (rescue is root in a directory the kernel
+/// account controls), and handed back to `kernel/`'s owner, as the
+/// offline audit log hands back what it writes (T03-15).
+fn write_log(paths: &Paths, log: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(log)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let kernel = std::fs::symlink_metadata(paths.kernel_dir())?;
+    rustix::fs::fchown(
+        &file,
+        Some(rustix::fs::Uid::from_raw(kernel.uid())),
+        Some(rustix::fs::Gid::from_raw(kernel.gid())),
+    )?;
+    file.write_all(line.as_bytes())?;
+    file.sync_all()
 }
 
 /// What holds the volume while a step runs: the offline audit log (the
@@ -351,6 +406,16 @@ fn audited(
         Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {
             return Err(hung(output, &source.to_string()));
         }
+        // Gone since the check above: never created (T03-15).
+        Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::NoLockFile {
+                    path: sanitize_line(&lock_path.display().to_string()),
+                },
+            ));
+        }
         Err(error) => error,
     };
     if !without_audit {
@@ -388,25 +453,16 @@ fn audited(
     let log = paths.logs_dir().join("rescue.log");
     let line = json!({"ts": now, "kind": "rescue.invoked", "principal": "operator",
                       "data": data, "audit_error": error.to_string()});
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o640)
-        .open(&log)
-        .and_then(|mut file| {
-            file.write_all(format!("{line}\n").as_bytes())?;
-            file.sync_all()
-        })
-        .map_err(|e| {
-            failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::FileFailed {
-                    path: sanitize_line(&log.display().to_string()),
-                    error: sanitize_line(&e.to_string()),
-                },
-            )
-        })?;
+    write_log(paths, &log, &format!("{line}\n")).map_err(|e| {
+        failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::FileFailed {
+                path: sanitize_line(&log.display().to_string()),
+                error: sanitize_line(&e.to_string()),
+            },
+        )
+    })?;
     output.note(&Msg::Rescue(RescueMsg::WithoutAudit {
         log: sanitize_line(&log.display().to_string()),
     }));
