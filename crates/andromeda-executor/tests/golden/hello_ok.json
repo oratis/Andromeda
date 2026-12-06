@@ -14,6 +14,6 @@
             "kill":true,"exec_pool_memory_max_bytes":4831838208},
   "egress_filter":{"installed":true,"mechanism":"nftables","verified_at":"2026-12-03T15:00:01Z"},
   "namespaces":{"user":false,"mount":false,"network":false},
-  "root_package_manager":false,
+  "root_package_manager":{"mode":"off","available":false},
   "selftest":{"tool":{"ok":true,"failed":[]},"harness":{"ok":true,"failed":[]}},
   "limits":{"max_live_spawns":256,"spawn_rate_per_second":50}}}
