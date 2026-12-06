@@ -615,6 +615,7 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
 - G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；`model` 须为字符串，`stream` 须为布尔或 null；
   `_auto`：`@<id>/<m>` 发往 `<id>`、模型改为 `<m>`，没有 `@` 发往 `openai`，只能到 OpenAI 族服务商；改写只替换 `model` 的值，其余成员的字节与顺序不变，模型不变时正文原样。
   OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
+  T05-9 起 G7 还读出输出上限与回答数（`Prepared.limits`），读不出时 400（`reason = "output_limit"`，§4.8.1 现状）。
 - G9：服务商声明了 `secret` 而密钥库里没有 → 422 `secret_missing`，消息里给出 `andromeda keys add <服务商>`。
 - 网关自己的拒绝用 00 的通用错误形状（`{"error","message","details":{"reason"}}`），服务商形状的错误体随 T05-11。
 - T05-7 评审后：
@@ -775,19 +776,38 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 映射到 T01 `Usage`：`requests = 1`（辅助请求为 0）；`tokens_in = input + cache_read + cache_write`；`tokens_out = output`；
 `cost_usd_micros` 仅在 `pricing.enabled` 且有价格行时计算：⌈Σ 各类 token × 对应费率 / 1 000 000⌉（u128 运算）。其余维度为 0。明细（四类 token 与 `source`）另存。
 
-**现状（T05-9）**：`andromeda-gateway` 的 `usage` 模块。`UsageTap` 实现 T05-8 的 `Tap`，由 `UsageTap::for_request(&TapRequest, &Pricing, sink)` 创建，
-转发器在 G14 之前把 `RequestFacts`（族、是否辅助请求、发出的正文字节数、请求自己的输出上限、要几个回答）放进 `TapRequest.facts`。
+**现状（T05-9）**：`andromeda-gateway` 的 `usage` 模块。`UsageTap` 实现 T05-8 的 `Tap`，由 `UsageTap::for_request(&TapRequest, &Pricing, sink)` 创建。
+转发器在 G14 之前把 `RequestFacts` 放进 `TapRequest.facts`：族、是否辅助请求、发出的正文字节数，以及 G7 读出的输出上限与回答数。
 响应结束时（无论怎样结束）它把一个 `Metered { usage, tokens, source, outcome, status }` 交给 `sink`，恰好一次；T05-10 再把它写进账本与审计。
 `Extractor` 是解析器本身。与上文的出入：
 
-- 流式还是整体，看响应正文第一个非空白字节：`{` 或 `[` 是整体 JSON，否则按 SSE 读。所以 Gemini 不带 `alt=sse` 的 `streamGenerateContent`（一个 JSON 数组）按整体读，取最后一个带 `usageMetadata` 的元素，`source = Body`。
-- 找 `"usage"` / `usageMetadata` 用普通字节搜索，没有引入 `memchr`。
-- **流在最终用量之前断开时**（客户端挂断、上游出错、超时），已读到的计数只是一部分：Anthropic 的 `message_start`、Gemini 的累计计数。
-  只有读到收尾事件——Anthropic 的 `message_delta`、OpenAI 的用量 chunk、Gemini 带 `finishReason` 的 chunk——用量才算完整。
-  不完整时，输入侧按服务商报的数记（一个都没报则用估算），输出取 max(已报, 估算)，`source = "estimated"`。
-  这样，客户端在 `message_start` 之后挂断，也只能按估算的输出记账，躲不掉（对抗测试 `a_stream_cut_before_its_final_usage_pays_the_estimated_output`）。
-- 估算的输出乘以请求要的回答数：OpenAI 的 `n`、Gemini 的 `generationConfig.candidateCount`（缺省或 0 按 1 算）。
-- **上游返回错误状态（≥ 300）**时记 `requests = 1`、token 为 0，`source = "error_status"`，不按“抽不到用量”去估算。错误响应不会生成输出；如果按估算记，一个 429 就要扣掉 `max_tokens` 那么多。这与 §4.8.3 “发出后失败的请求记 `requests = 1` 与已知 token”一致。
+- **形状**：流式还是整体，看响应正文第一个非空白字节：`{` 或 `[` 是整体 JSON，否则按 SSE 读。所以 Gemini 不带 `alt=sse` 的 `streamGenerateContent`（一个 JSON 数组）按整体读，取最后一个带 `usageMetadata` 的元素，`source = Body`。
+- **内存与 CPU（#196 复审）**：
+  - 每行、每个事件最多保留 32 KiB（不是 1 MiB），超出即跳过该事件，照常转发。
+  - 整体响应不缓存：一个只跟踪嵌套层次的扫描器只保留顶层（数组则为每个元素的顶层）`usage` / `usageMetadata` 的值，最多 32 KiB，最后只解析这一小段。
+    所以每路响应的解析内存约 64 KiB，与正文大小无关，不再有 16 MiB 的缓冲与整体解析。
+    正文里嵌套的 `usage`（工具参数里的、文本里的）不会被当成用量（对抗测试 `whole_bodies_count_only_their_top_level_usage`）。
+    正文没有完整结束，或结束后还有别的内容时，按估算。
+  - 请求一侧的输出上限由 G7 从它已经拆好的顶层成员里读（大正文本来就在阻塞池里），不再整体解析一遍正文。
+  - 找 `"usage"` / `usageMetadata` 用普通字节搜索，没有引入 `memchr`。
+- **计数必须读得出（#196 复审）**：计数是 ≥ 0 的整数（`64000.0` 这样的整数浮点也算；超出 `u64` 的取 `u64::MAX`）；`null` 与缺失都算“没给”。
+  负数、小数、字符串等读不出的值让整份用量作废，按估算记，绝不当 0（对抗测试 `unreadable_counts_are_never_zero`）。
+  Anthropic 的 `input_tokens` 与 `output_tokens`、OpenAI 的 `prompt_tokens` 与 `completion_tokens` 必须给出；Gemini 省略为 0 的字段，缺失按 0。
+  Gemini 的 `toolUsePromptTokenCount` 计入输入（上表没有它）。Anthropic 的 `message_delta` 若带输入侧计数也照读，`null` 不覆盖 `message_start` 的值。
+- **流在最终用量之前断开时**（客户端挂断、上游出错、超时），已读到的计数只是一部分。只有读到收尾事件，用量才算完整：
+  - Anthropic：`message_delta`，并且之前的 `message_start` 给出了 `input_tokens`；
+  - OpenAI：带 `usage` 的 chunk，并且其中每个 choice 都有 `finish_reason`（`choices` 为空也算）。所以每块都带累计用量的服务商（vLLM 的 `continuous_usage_stats`），只有最后一块才算完整；
+  - Gemini：要求的每个回答（按 `index`）都出现过 `finishReason`，之后再来的用量块照样采纳。
+
+  不完整时，输入侧按服务商报的数记（一个都没报则用估算），输出取 max(已报, 估算)，`source = "estimated"`（对抗测试 `a_stream_cut_before_its_final_usage_pays_the_estimated_output`、`a_stream_is_final_only_when_every_answer_is`）。
+  估算对输出是不是上界，取决于请求有没有写输出上限，界限见 §4.8.3。
+- **估算的输出上限（#196 复审）**：
+  - OpenAI 取 `max_completion_tokens` 与 `max_tokens` 中较大的一个，因为兼容服务商可能只认其中一个；
+  - 乘以请求要的回答数：OpenAI 的 `n`、Gemini 的 `generationConfig.candidateCount`，缺省或 0 按 1 算；
+  - 上限写成负数、小数、字符串，或 `generationConfig` 不是对象、有重复键时，G7 以 400 `bad_request`（`reason = "output_limit"`）拒绝，不让请求换个写法就落到默认的 4096。
+- **上游返回错误状态（≥ 300）**时记 `requests = 1`、token 为 0，`source = "error_status"`，不按“抽不到用量”去估算。
+  错误响应不会生成输出；如果按估算记，一个 429 就要扣掉 `max_tokens` 那么多，SDK 重试还会翻倍。这与 §4.8.3“发出后失败的请求记 `requests = 1` 与已知 token”一致。
+  200 的流里，在任何用量之前先来一个错误事件（Anthropic 的 `event: error`，如 `overloaded_error`；OpenAI、Gemini 的 `{"error":…}`），同样处理，`source = "error_event"`；有用量之后才出错的，按上面“断开”处理。
 - 什么都没发出（`Outcome::NotSent`，例如 G14 之前密钥被删）时 `source = "not_sent"`，`Metered::chargeable()` 为 false，账本不记。
 - 辅助请求的 `usage` 全为 0（明细照样读出）。估算的用量同样按价格行计费。
 
@@ -811,6 +831,11 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 token 与金额是事后计量（T02 §4.11）。代价是可能超支，界限：**并发在途请求数 × 单次请求的最大输出**，加上估算误差。
 `requests` 维度因计入在途数而是精确的。被拦截的请求、在 G14 之前失败的请求不记账；发出后失败的请求记 `requests = 1` 与已知 token。
 
+**估算的界（现状，#196 复审）**：网关只在客户端读取时才从上游取帧。所以客户端读到最后一个内容块就关闭连接时，网关拿不到之后的用量块，按估算记账（§4.8.1 现状）。
+写了输出上限的请求（Anthropic 的 `max_tokens` 是必填的），估算就是这个上限乘以回答数，是真实输出的上界。
+没写上限的 OpenAI、Gemini 请求，估算是每个回答 4096，而真实输出可以到模型自己的上限，所以这种请求每次最多可能少计“模型输出上限 − 4096”个输出 token。
+这个差额由日、月预算的余量兜底。若要消除它，可以在路由或服务商上设一个默认的输出上限，由 G7 写进请求，留给以后的工作项。
+
 #### 4.8.4 账本接口（T03 实现）
 
 `kernel/usage/` 的存储格式归 T03；本文只规定接口与语义。
@@ -824,7 +849,7 @@ pub struct ModelUsageRecord {
     pub attribution: Attribution,
     pub charges: Vec<Charge>,              // T02 Verdict.charges（A 模式），B 模式为空
     pub usage: Usage,                      // §4.8.1 的映射结果
-    pub detail: TokenDetail,               // { input, output, cache_read, cache_write, source: Stream|Body|Estimated }
+    pub detail: TokenDetail,               // { input, output, cache_read, cache_write, source: Stream|Body|Estimated|ErrorStatus|ErrorEvent }
     pub outcome: Outcome,                  // Ok | UpstreamError | ClientAborted | Timeout | Stopped
 }
 pub enum LedgerKey { Day(NaiveDate), Month { year: i32, month: u32 }, UnattributedDay(NaiveDate), OriginDay(OriginKind, NaiveDate) }

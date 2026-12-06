@@ -108,10 +108,9 @@ impl Upstream {
                 model: admitted.prepared.model.as_deref(),
                 stream: admitted.prepared.stream,
                 token: &admitted.token,
-                facts: RequestFacts::read(
-                    admitted.provider.family,
+                facts: RequestFacts::of(
+                    &admitted.prepared,
                     admitted.target.kind == RouteKind::Auxiliary,
-                    &admitted.prepared.body,
                 ),
             })),
             on_drop: Outcome::NotSent,

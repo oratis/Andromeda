@@ -9,10 +9,10 @@
 mod parse;
 
 use andromeda_core::Usage;
-use serde::Deserialize;
 
 pub use parse::{Extractor, Found};
 
+use crate::proxy::body::Prepared;
 use crate::registry::{Family, PriceRow, Pricing};
 use crate::upstream::{Outcome, Tap, TapRequest};
 
@@ -31,6 +31,10 @@ pub enum Source {
     /// The provider answered with an error status: no tokens are charged
     /// (T05 §4.8.1 现状).
     ErrorStatus,
+    /// A 200 stream whose first word was an error event (Anthropic's
+    /// `overloaded_error`, say): nothing was generated, as for an error
+    /// status.
+    ErrorEvent,
     /// Nothing reached the provider.
     NotSent,
 }
@@ -59,16 +63,16 @@ pub struct RequestFacts {
 }
 
 impl RequestFacts {
-    /// The facts of the request body the forwarder sends.
+    /// The facts of the request the forwarder sends: its body's size and
+    /// the limits G7 read from it.
     #[must_use]
-    pub fn read(family: Family, auxiliary: bool, body: &[u8]) -> Self {
-        let (max_output, choices) = limits(family, body);
+    pub fn of(prepared: &Prepared, auxiliary: bool) -> Self {
         Self {
-            family,
+            family: prepared.family,
             auxiliary,
-            body_bytes: body.len(),
-            max_output,
-            choices,
+            body_bytes: prepared.body.len(),
+            max_output: prepared.limits.max_output,
+            choices: prepared.limits.choices,
         }
     }
 
@@ -105,39 +109,6 @@ impl RequestFacts {
             }
         }
     }
-}
-
-/// The output limit a request body names — `max_tokens` (Anthropic),
-/// `max_completion_tokens` or `max_tokens` (`OpenAI`),
-/// `generationConfig.maxOutputTokens` (Gemini) — and how many answers it
-/// asks for.
-fn limits(family: Family, body: &[u8]) -> (Option<u64>, u64) {
-    #[derive(Deserialize)]
-    struct Generation {
-        #[serde(rename = "maxOutputTokens")]
-        max_output_tokens: Option<u64>,
-        #[serde(rename = "candidateCount")]
-        candidate_count: Option<u64>,
-    }
-    #[derive(Deserialize)]
-    struct Limits {
-        max_tokens: Option<u64>,
-        max_completion_tokens: Option<u64>,
-        n: Option<u64>,
-        #[serde(rename = "generationConfig")]
-        generation_config: Option<Generation>,
-    }
-    let Ok(limits) = serde_json::from_slice::<Limits>(body) else {
-        return (None, 1);
-    };
-    let (max_output, choices) = match family {
-        Family::Anthropic => (limits.max_tokens, None),
-        Family::Openai => (limits.max_completion_tokens.or(limits.max_tokens), limits.n),
-        Family::Gemini => limits
-            .generation_config
-            .map_or((None, None), |g| (g.max_output_tokens, g.candidate_count)),
-    };
-    (max_output, choices.unwrap_or(1).max(1))
 }
 
 /// One response, metered.
@@ -197,7 +168,7 @@ impl UsageTap {
             facts,
             price,
             status: None,
-            extractor: Extractor::new(facts.family),
+            extractor: Extractor::new(facts.family, facts.choices),
             sink: Some(sink),
         }
     }

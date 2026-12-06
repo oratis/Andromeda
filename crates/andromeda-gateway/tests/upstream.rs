@@ -881,6 +881,7 @@ async fn the_forwarder_refuses_a_disabled_provider() {
             model: Some("claude-mock-smoke".into()),
             stream: false,
             body: anthropic_body("claude-mock-smoke", false).into_bytes(),
+            limits: andromeda_gateway::proxy::body::OutputLimits::default(),
         },
         token: andromeda_gateway::TokenMatch {
             id: uuid::Uuid::new_v4(),
@@ -982,12 +983,16 @@ async fn usage_is_read_from_every_family_streamed_and_whole() {
     for (path, headers, body, source) in cases {
         let reply = send(harness.address, &path, headers, &body).await;
         assert_eq!(reply.status, 200, "{path}: {}", reply.body);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let m = metered
-            .lock()
-            .unwrap()
-            .pop()
-            .unwrap_or_else(|| panic!("{path}: nothing metered"));
+        // The tap finishes when hyper drops the body, after the reply.
+        let mut m = None;
+        for _ in 0..500 {
+            m = metered.lock().unwrap().pop();
+            if m.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let m = m.unwrap_or_else(|| panic!("{path}: nothing metered"));
         assert_eq!((m.source, m.outcome), (source, Outcome::Complete), "{path}");
         assert_eq!(
             (m.usage.requests, m.usage.tokens_in, m.usage.tokens_out),
