@@ -296,6 +296,7 @@ impl PackageStep for LeavePackages {
         _: &ChangeId,
         _: GenerationId,
         _: &PackageDiff,
+        _: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
     ) -> Result<PackageRun, PackageFailure> {
         Ok(PackageRun(
             json!({"skipped": "a fallback leaves the packages as they are"}),
