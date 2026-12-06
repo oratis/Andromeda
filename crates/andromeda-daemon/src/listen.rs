@@ -242,6 +242,12 @@ pub struct Caller {
     pub principal: Principal,
     pub uid: Option<u32>,
     pub listener: ListenerKind,
+    /// The peer's PID at accept, for the origin check of a decision
+    /// (F04 §6.2.2); never part of the rate limiter's key.
+    pub pid: Option<i32>,
+    /// That process's start time at accept: the origin check refuses a PID
+    /// another process has taken since.
+    pub pid_start: Option<u64>,
 }
 
 /// Shared state of the identification layer for one listener.
@@ -270,6 +276,8 @@ pub async fn identify_caller(
                 principal,
                 uid: cred.map(|c| c.uid),
                 listener: identifier.listener,
+                pid: cred.and_then(|c| c.pid),
+                pid_start: cred.and_then(|c| c.pid_start),
             });
             next.run(request).await
         }

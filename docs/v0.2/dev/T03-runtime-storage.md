@@ -684,8 +684,8 @@ pub enum SessionError {
 - **`close_idle(now)`**：按 §4.5 关闭闲置的子代理会话，返回各自的 `CloseAck`。`SessionState.active_at` 是最后一条记录的时刻（检查点里也有），
   `IndexEntry.active_at` 由启动恢复填入、之后每次追加记录时更新，所以选候选不必载入会话；真正关闭前在会话锁内复查（新记录、进行中的工作、打开的子会话）。
   进行中的工作取自内存里的最近调用（`executed` 而无结果）与账本里该会话未结的预留（`UsageStore::has_open_reservation`）。
-  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用。T04-4 第二部分已把会话服务接进 `andromedad`，但没有接定时调用（随 T04-10 第二部分，T04 §4.8），
-  所以 `maintain` 至今仍没有调用方，Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
+  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用：T04-10 第二部分 b 起 `andromedad` 在服务期间每分钟跑一次 `Booted::maintain`（会话的 `maintain`，再是确认事项的过期与保留），
+  Track C 的要求 (c) 随之在运行时生效。
   部署配置 `[sessions] subagent_idle_close_seconds`（0 关闭）已加进 `andromedad` 的配置解析。
 
 **现状（T03-8 第一部分：`maintain`）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs)、

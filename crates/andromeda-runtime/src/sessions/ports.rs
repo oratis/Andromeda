@@ -110,6 +110,23 @@ pub struct ApprovalRequest {
     pub risk: Option<RiskLevel>,
     pub tainted: bool,
     pub ttl_seconds: u64,
+    /// The kernel's account of why (F04 §5.1 `details`).
+    pub details: CallDetails,
+}
+
+/// Why a call is asked, all from typed kernel data (F04 §5.1 `details`):
+/// nothing here is the harness's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallDetails {
+    /// T02's reasons, codes and texts, in order.
+    pub reasons: Vec<andromeda_core::Reason>,
+    /// Where the session's taint came from.
+    pub taint_sources: Vec<andromeda_core::TaintSource>,
+    pub session_origin: andromeda_core::SessionOrigin,
+    pub envelope_mode: andromeda_core::PermissionMode,
+    /// Approving also confirms the `once_per_session` grants that asked, for
+    /// the rest of the session (F04 §3.3).
+    pub confirms_session_grants: bool,
 }
 
 /// A boxed future, for the async methods of the ports.
@@ -144,6 +161,17 @@ pub trait ApprovalPort: Send + Sync + 'static {
     /// # Errors
     /// The broker cannot record it now.
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>>;
+
+    /// `session` is closed: its items still waiting or approved and unused
+    /// are cancelled (F04 §5.2 `session_closed`). Called after the close is
+    /// on record; a failure is logged, and the next start catches up.
+    ///
+    /// # Errors
+    /// The broker cannot record it now.
+    fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>> {
+        let _ = session;
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The stored secret values (T05 `SecretStore::scan`): the harness's text
