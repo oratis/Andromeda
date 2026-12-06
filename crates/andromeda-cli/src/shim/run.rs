@@ -93,14 +93,21 @@ pub(super) fn through_executor(
             (session, call, action)
         }
         Some(value) => {
-            // The gate authorized the same argv in another directory.
+            // The gate authorized the same argv in another directory. The
+            // session is the claim's: never swapped here.
             let session = parse::<SessionId>(&value, "session");
-            self_authorize(client, session, command, cwd, "[unclaimed cwd] ")
+            self_authorize(client, session, None, command, cwd, "[unclaimed cwd] ")
         }
         None => {
             let session =
                 fallback_session(client).unwrap_or_else(|line| gate::fail(REFUSED, &line));
-            self_authorize(client, session, command, cwd, "[unhooked] ")
+            // A fallback session mapped from a client_ref is renewed once
+            // when it expired (T03-8); ANDROMEDA_SESSION is never swapped.
+            let renew = || fallback_session(client);
+            let renew = andromeda_session()
+                .is_none()
+                .then_some(&renew as &dyn Fn() -> Result<SessionId, String>);
+            self_authorize(client, session, renew, command, cwd, "[unhooked] ")
         }
     };
     run(client, session, call, &action)
@@ -170,12 +177,12 @@ fn to_value(action: &Action) -> Value {
 fn self_authorize(
     client: &Client,
     session: SessionId,
+    renew: Option<&dyn Fn() -> Result<SessionId, String>>,
     command: &Command,
     cwd: &Path,
     prefix: &str,
 ) -> (SessionId, CallId, Value) {
     let action = command.action(cwd).unwrap_or_else(|reason| refuse(&reason));
-    let call = CallId::new();
     // A bash command is described by its text; a program shim by its real
     // program and its argv, quoted as a shell would need it, so the human
     // sees exactly which words run and the digest cannot be shared by two
@@ -207,16 +214,17 @@ fn self_authorize(
         .take(200)
         .collect();
     let request = CallRequest {
-        call,
+        call: CallId::new(),
         tool,
         actions: vec![action.clone()],
         summary,
         input_digest: gate::input_digest(&input),
     };
     let socket = std::path::PathBuf::from(client.target());
-    gate::authorize(client, &socket, session, &request, None)
-        .unwrap_or_else(|line| gate::fail(REFUSED, &line));
-    (session, call, to_value(&action))
+    let (session, request, _) =
+        gate::authorize_renewing(client, &socket, session, renew, request, None)
+            .unwrap_or_else(|line| gate::fail(REFUSED, &line));
+    (session, request.call, to_value(&action))
 }
 
 /// Streams the execution, forwarding output; exits with the command's code.

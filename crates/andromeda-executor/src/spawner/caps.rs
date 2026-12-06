@@ -16,8 +16,12 @@ pub const RESIDENT: CapabilitySet = CapabilitySet::SETUID
     .union(CapabilitySet::SETGID)
     .union(CapabilitySet::KILL);
 
-/// Kept in the effective set only until the socket is bound and chowned.
-pub const UNTIL_LISTEN: CapabilitySet = CapabilitySet::CHOWN;
+/// Kept in the effective set only until step 8 has placed the socket:
+/// `CHOWN` hands it to the kernel account, `DAC_OVERRIDE` renames it into
+/// the socket directory, which the kernel account owns (0755 in the
+/// image; #214). Neither is in the bounding or
+/// inheritable set after step 7, so no launcher can inherit them.
+pub const UNTIL_LISTEN: CapabilitySet = CapabilitySet::CHOWN.union(CapabilitySet::DAC_OVERRIDE);
 
 /// Lowercase names without the `CAP_` prefix, sorted.
 #[must_use]
@@ -132,7 +136,7 @@ pub fn set_effective(effective: CapabilitySet) -> io::Result<()> {
     Ok(())
 }
 
-/// After step 8: keep only [`RESIDENT`].
+/// After step 8: keep only [`RESIDENT`], dropping [`UNTIL_LISTEN`].
 ///
 /// # Errors
 /// `capset` failed.

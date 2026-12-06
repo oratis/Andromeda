@@ -479,7 +479,7 @@ evaluate(rules, env, req, ctx):
   换来一个范围很窄的确认（`a_self_reported_ring_is_never_trusted`）。`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`。
 - **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
 - `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
-- 尚未实现、由后续工作项补上：`HarnessChange` 判定表（T02-10，在此之前覆盖后一律询问）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
+- `HarnessChange` 判定表已由 T02-10 实现（§4.10 现状）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
 
 ### 4.8 原因码注册表
 
@@ -591,6 +591,16 @@ P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
 姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；循环与压缩参数 = 中性。
 
+**现状（T02-10）**：[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `ring_table`，在第 8 步核对 `ChangeFacts` 之后。第 1 行是风险下限（Ring 0 没有风险等级，
+`ring0_immutable`），第 2 行是授权覆盖（变更不可询问，未覆盖即 `no_grant`）。第 3 行（`operator` 提出且主体分离为 `full`）覆盖此前的一切确认要求，包括污点下限；
+第 4–9 行只与此前的要求取更严者（例如 `Resource::Harness` 授权自身的 `confirmation`）。原因码用 `note` 记下，Ask 由第 9 步的 `needs_confirmation` 给出；
+变更的确认恒为 `always`，所以批准从不把任何授权记入本会话已确认的集合。测试 `harness_changes_follow_the_three_ring_table` 逐行走一遍（含主体分离降级时第 3 行不成立、
+第 7 行有污点时并列 `tainted_session`、第 9 行在污点会话里也放行）。
+评审（#240）：第 6、9 行返回 `never` 时，此前来自 `ask_mutating` 模式、授权自身或之后 `[[confirm]]` 规则的 `once_per_session` 会留下来，已确认的授权便会让之后的变更不再询问；
+所以对变更，查表与确认规则之后的 `once_per_session` 一律提升为 `always`。第 3 行放行时去掉它覆盖掉的 `mode_ask_mutating`、`tainted_session` 说明，不留 Ask 类原因。
+测试 `changes_ask_every_time_and_the_rows_keep_their_order` 覆盖这三个来源与行序（operator 也不能改 Ring 0、没有授权时 operator 也被拒、第 6 行的 `neutral`、
+第 4 行先于第 5 行、污点会话里的第 8 行）。
+
 ### 4.11 `PackageChange`、`ModelCall` 与出网
 
 **`PackageChange`**：表示经执行器特权通道做的系统级软件包变更。项目内的依赖安装（如工作区里的 `npm install`）是带 `network = allowlist` 的 `Execute`，不是 `PackageChange`。
@@ -696,7 +706,7 @@ pub struct ApprovalSubject {
 批准后替换变更内容（主体里的 `change_digest` 取存储值）；批准匹配的摘要后由摘要之外的因素（会话预算耗尽、新增执行拒绝规则）判为拒绝；获批的执行仍受姿态的网络上限约束。
 另：本 PR 修了 T02-5 的一个缺陷——`HarnessChange` 由能力存储应用、没有 agent 进程执行它，原先却按“经代理通道”套用隔离检查，而代理通道永远满足不了 L1，
 所以 Ring 2 的普通变更（§4.10 第 9 行，风险 L1）一律被判 `posture_violation` 拒绝；现在变更不做该检查（`a_plain_ring2_change_is_not_refused_for_isolation`）。
-§4.10 的判定表随 T02-10 实现，在那之前每个变更都按 `always` 询问。
+§4.10 的判定表已由 T02-10 实现（见 §4.10 现状）。
 
 ### 4.13 LISA Warden 映射与共用测试
 
