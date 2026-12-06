@@ -57,9 +57,9 @@ pub const MAX_NOTE_CHARS: usize = 500;
 pub const CANCEL_CAUSE: &str = "abandoned";
 
 /// The origin check: why a decision from this peer (its PID and that
-/// process's start time at accept) is refused, given the UIDs of `lisa`
-/// and `agent`.
-pub type OriginCheck = fn(Option<i32>, Option<u64>, &[u32]) -> Option<String>;
+/// process's start time at accept) is refused, given the agents' UIDs and
+/// the helper's cgroup base.
+pub type OriginCheck = fn(Option<i32>, Option<u64>, &crate::origin::OriginFacts) -> Option<String>;
 
 /// Whether the harness created a session (`SessionService::harness_owns`;
 /// nothing before the session service runs).
@@ -71,8 +71,8 @@ pub struct ApprovalsState {
     pub broker: ApprovalBroker,
     pub owns: Owns,
     pub stopped: Arc<AtomicBool>,
-    /// `lisa`'s and `agent`'s UIDs.
-    pub agents: Vec<u32>,
+    /// `lisa`'s and `agent`'s UIDs, and the helper's cgroup base.
+    pub origin_facts: crate::origin::OriginFacts,
     pub origin: OriginCheck,
 }
 
@@ -518,7 +518,7 @@ pub async fn decide(
     // Step 4.
     if caller.principal == Principal::Operator
         && caller.listener == ListenerKind::Control
-        && let Some(evidence) = (s.origin)(caller.pid, caller.pid_start, &s.agents)
+        && let Some(evidence) = (s.origin)(caller.pid, caller.pid_start, &s.origin_facts)
     {
         tracing::warn!(pid = ?caller.pid, %evidence, "a decision from the agent's surface was refused");
         return error(

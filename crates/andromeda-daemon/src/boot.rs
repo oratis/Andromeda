@@ -1164,7 +1164,12 @@ impl Booted {
                 Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
             },
             stopped: Arc::clone(&self.stopped),
-            agents: vec![self.accounts.harness, self.accounts.tool],
+            origin_facts: crate::origin::OriginFacts {
+                agents: vec![self.accounts.harness, self.accounts.tool],
+                // From the helper's handshake once startup step 7 holds it
+                // (T06 §4.10.1); until then check 2 has no evidence.
+                cgroup_base: None,
+            },
             origin: self.origin_check,
         };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
