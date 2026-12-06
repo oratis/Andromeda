@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
-pub use journal::{JOURNAL, Journal};
+pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
 
 use crate::change::{ChangeError, Operation, Proposal, classify_path};
@@ -63,13 +63,42 @@ impl ApplyLayout {
     }
 }
 
-/// Step 4: install and remove what the change does to `packages.toml`
-/// (T08-10 runs it through the executor's package channel).
+/// Step 4: install and remove what the change does to `packages.toml`.
+/// T08-10 implements it over the executor's package channel; its runner is
+/// async, and the daemon bridges it with a blocking call (the store lock is
+/// held throughout an apply by design, §4.8).
 pub trait PackageStep {
+    /// Run `diff` for `change`, which becomes generation `generation`.
+    ///
     /// # Errors
-    /// Why the packages could not be installed or removed: the apply stops,
-    /// generation `generation` is discarded and the change is rolled back.
-    fn run(&self, generation: GenerationId, diff: &PackageDiff) -> Result<(), String>;
+    /// Why it failed, with T08-10's report of what it did before failing,
+    /// so the apply can undo that before it stops.
+    fn run(
+        &self,
+        change: &ChangeId,
+        generation: GenerationId,
+        diff: &PackageDiff,
+    ) -> Result<PackageRun, PackageFailure>;
+
+    /// Undo what `run` reported, best-effort (T08-10: removes only the
+    /// packages that run newly installed).
+    ///
+    /// # Errors
+    /// What could not be undone; the caller reports it.
+    fn undo(
+        &self,
+        change: &ChangeId,
+        generation: GenerationId,
+        run: &PackageRun,
+    ) -> Result<(), String>;
+}
+
+/// A package step that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageFailure {
+    pub why: String,
+    /// What the step did before it failed, for [`PackageStep::undo`].
+    pub partial: Option<PackageRun>,
 }
 
 /// For a deployment without a package channel: any package change fails.
@@ -77,12 +106,26 @@ pub trait PackageStep {
 pub struct NoPackages;
 
 impl PackageStep for NoPackages {
-    fn run(&self, _: GenerationId, _: &PackageDiff) -> Result<(), String> {
-        Err("this deployment has no package channel".into())
+    fn run(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &PackageDiff,
+    ) -> Result<PackageRun, PackageFailure> {
+        Err(PackageFailure {
+            why: "this deployment has no package channel".into(),
+            partial: None,
+        })
+    }
+
+    fn undo(&self, _: &ChangeId, _: GenerationId, _: &PackageRun) -> Result<(), String> {
+        Ok(())
     }
 }
 
-/// An approved change to apply.
+/// An approved change to apply. The caller (T08-7) has checked that the
+/// change is `approved` and that the approval record names
+/// `expected_digest`; `apply` binds the content to it.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
     pub change: &'a ChangeId,
@@ -109,7 +152,9 @@ pub struct Affected {
     pub restart_channels: bool,
 }
 
-/// A change that is now current.
+/// A change that is now current. The caller records the activation
+/// (`generation.activated`), then calls [`acknowledge`]; until then the
+/// journal stays, and [`recover`] reports an activation not acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     pub generation: GenerationId,
@@ -117,8 +162,11 @@ pub struct Applied {
     /// The `harness.d/` directory the link names.
     pub view: String,
     pub affected: Affected,
-    /// What step 4 ran, when `packages.toml` changed.
-    pub packages: Option<PackageDiff>,
+    /// What step 4 ran, when `packages.toml` changed, and its report.
+    pub packages: Option<(PackageDiff, PackageRun)>,
+    /// Problems after the switch (pruning old views): the change is
+    /// applied regardless; they go into the audit record.
+    pub warnings: Vec<String>,
 }
 
 /// Why an apply did not happen. Up to step 7 nothing of it remains.
@@ -138,13 +186,16 @@ pub enum ApplyError {
         generation: GenerationId,
         paths: Vec<String>,
     },
+    /// An apply was interrupted: [`recover`] runs first.
+    #[error("an interrupted apply is not recovered yet: {0}")]
+    RecoveryPending(String),
     #[error("packages: {0}")]
     Packages(String),
     #[error(transparent)]
     Lisa(#[from] LisaError),
     /// Undoing a failed step failed too. The journal stays, and
     /// [`recover`] finishes at the next start.
-    #[error("{failed}; putting the LISA domain back failed as well: {undo}")]
+    #[error("{failed}; undoing it failed as well: {undo}")]
     Unrecovered { failed: String, undo: String },
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -167,13 +218,14 @@ impl ApplyError {
         match self {
             Self::DigestMismatch { .. } => "approval_digest_mismatch",
             Self::GenerationConflict { .. } => "generation_conflict",
-            Self::Drift { .. } => "drift_pending",
+            Self::Drift { .. } | Self::Lisa(LisaError::Drift { .. }) => "drift_pending",
+            Self::RecoveryPending(_) => "recovery_pending",
             Self::Packages(_) => "package_failed",
             Self::Lisa(LisaError::Unsafe { .. } | LisaError::NotTracked { .. }) => {
                 "lisa_tree_unsafe"
             }
             Self::Change(err) => err.code(),
-            Self::Lisa(LisaError::Io { .. })
+            Self::Lisa(LisaError::Io { .. } | LisaError::ModeNotApplied { .. })
             | Self::Unrecovered { .. }
             | Self::Store(_)
             | Self::View(_)
@@ -186,6 +238,19 @@ fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> ApplyError + '_ {
     move |source| ApplyError::Io {
         path: path.to_owned(),
         source,
+    }
+}
+
+/// Refuse while an interrupted apply waits for [`recover`]: the invariant
+/// (disk = `current`) does not hold until it ran.
+pub(crate) fn no_journal(layout: &ApplyLayout) -> Result<(), ApplyError> {
+    let pending = journal::pending(&layout.changes).map_err(io_at(&layout.changes))?;
+    match pending.first() {
+        None => Ok(()),
+        Some((_, j)) => Err(ApplyError::RecoveryPending(format!(
+            "change {} from generation {} to {}",
+            j.change, j.from, j.to
+        ))),
     }
 }
 
@@ -210,6 +275,7 @@ pub fn apply(
         });
     }
     let lock = store.lock()?;
+    no_journal(layout)?;
     // Step 2.
     let current = store.pointers()?.current;
     if current != Some(proposal.base_generation) {
@@ -224,11 +290,46 @@ pub fn apply(
     let manifest = Manifest {
         generation,
         factory_digest: base.factory_digest.clone(),
-        entries: next_entries(&layout.view, &base, &proposal.operations),
+        entries: next_entries(&layout.view, &base, &proposal.operations)?,
     };
-    // Before anything is written: the LISA side must be reachable and hold
-    // what generation N says.
-    let changes = lisa_changes(store, &layout.view, &base, &manifest)?;
+    let meta = meta_of(request, previous, generation);
+    activate_new(
+        &Current {
+            store,
+            lock: &lock,
+            layout,
+            generation: previous,
+            manifest: &base,
+        },
+        request.change,
+        &manifest,
+        &meta,
+        packages,
+    )
+}
+
+/// The generation an activation starts from, with the lock held.
+pub(crate) struct Current<'a> {
+    pub store: &'a GenerationStore,
+    pub lock: &'a StoreLock,
+    pub layout: &'a ApplyLayout,
+    pub generation: GenerationId,
+    pub manifest: &'a Manifest,
+}
+
+/// Steps 3–7 for a new generation whose manifest and meta are made. The
+/// LISA preflight, the package diff and the affected parts come first,
+/// before anything is written; `change` names the journal.
+pub(crate) fn activate_new(
+    from: &Current<'_>,
+    change: &ChangeId,
+    manifest: &Manifest,
+    meta: &Meta,
+    packages: &dyn PackageStep,
+) -> Result<Applied, ApplyError> {
+    let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
+    let generation = manifest.generation;
+    let changes = lisa_changes(store, &layout.view, base, manifest)?;
     let drifted = lisa::preflight(&layout.lisa_home, &changes)?;
     if !drifted.is_empty() {
         return Err(ApplyError::Drift {
@@ -236,154 +337,232 @@ pub fn apply(
             paths: drifted,
         });
     }
-    let package_diff = package_diff(store, &layout.view, &base, &manifest)?;
-    // Step 3.
-    store.write(&lock, &manifest, &meta_of(request, previous, generation))?;
-    let name = write_and_switch(
-        &Pending {
-            store,
-            lock: &lock,
-            layout,
-            change: request.change,
-            previous,
-            generation,
-            changes: &changes,
-        },
-        package_diff.as_ref(),
+    let package_diff = package_diff(store, &layout.view, base, manifest)?;
+    // Computed before the switch: after it, only the switch itself may fail
+    // the apply.
+    let affected = affected(store, &layout.view, base, manifest)?;
+    // Step 3, and the journal from here on: from now on things change
+    // outside the store.
+    store.write(from.lock, manifest, meta)?;
+    let mut run = Run {
+        store,
+        lock: from.lock,
+        layout,
         packages,
-    )?;
-    let affected = affected(store, &layout.view, &base, &manifest)?;
-    drop(lock);
+        changes: &changes,
+        journal: journal::Journal {
+            change: *change,
+            from: previous,
+            to: generation,
+            phase: Phase::Written,
+            paths: changes.iter().map(|c| c.path.clone()).collect(),
+            packages_planned: package_diff.as_ref().map(planned).unwrap_or_default(),
+            packages: None,
+        },
+        journal_path: PathBuf::new(),
+        view: None,
+        written: Vec::new(),
+    };
+    match run.journal(Phase::Written) {
+        Ok(()) => {}
+        Err(err) => {
+            store.discard(from.lock, generation)?;
+            return Err(err);
+        }
+    }
+    let package_run = match run.steps(package_diff.as_ref()) {
+        Ok(package_run) => package_run,
+        Err(failed) => return Err(run.undo(failed)),
+    };
+    // Step 7.
+    let before_link = linked_generation(&layout.view)?.map(|(_, n)| n);
+    let name = run.view.clone().unwrap_or_default();
+    let switched = activate(from.lock, &layout.view, &name)
+        .map_err(ApplyError::from)
+        .and_then(|()| {
+            store
+                .set_current(from.lock, generation)
+                .map_err(ApplyError::from)
+        });
+    if let Err(err) = switched {
+        // The pointer may have been written before the error: then the
+        // change is applied after all.
+        if store.pointers()?.current != Some(generation) {
+            if let Some(old) = &before_link
+                && let Err(relink) = activate(from.lock, &layout.view, old)
+            {
+                return Err(ApplyError::Unrecovered {
+                    failed: err.to_string(),
+                    undo: format!("the link could not be put back: {relink}"),
+                });
+            }
+            return Err(run.undo(err));
+        }
+    }
+    let mut warnings = Vec::new();
+    if let Err(err) = run.journal(Phase::Switched) {
+        warnings.push(format!("journal: {err}"));
+    }
+    if let Err(err) =
+        crate::view::prune(&layout.view, &[Some(name.as_str()), before_link.as_deref()])
+    {
+        warnings.push(format!("old views: {err}"));
+    }
     Ok(Applied {
         generation,
         previous,
         view: name,
         affected,
-        packages: package_diff,
+        packages: package_diff.zip(package_run),
+        warnings,
     })
 }
 
-/// Generation N+1, written and not yet current.
-struct Pending<'a> {
+/// `<install|remove> <manager>:<name>`.
+fn planned(diff: &PackageDiff) -> Vec<String> {
+    let name = |manager: &andromeda_core::PackageManager| {
+        serde_json::to_value(manager)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    diff.install
+        .iter()
+        .map(|(m, e)| format!("install {}:{}", name(m), e.name))
+        .chain(
+            diff.remove
+                .iter()
+                .map(|(m, e)| format!("remove {}:{}", name(m), e.name)),
+        )
+        .collect()
+}
+
+/// An activation from step 3 on, with what to undo.
+struct Run<'a> {
     store: &'a GenerationStore,
     lock: &'a StoreLock,
     layout: &'a ApplyLayout,
-    change: &'a ChangeId,
-    previous: GenerationId,
-    generation: GenerationId,
+    packages: &'a dyn PackageStep,
     changes: &'a [lisa::Change],
+    journal: journal::Journal,
+    journal_path: PathBuf,
+    /// The view made in step 5.
+    view: Option<String>,
+    /// LISA changes the forward pass wrote.
+    written: Vec<usize>,
 }
 
-impl Pending<'_> {
-    /// Drop the view (if made) and N+1.
-    fn discard(&self, view: Option<&str>) -> Result<(), ApplyError> {
-        if let Some(name) = view {
-            crate::view::remove_view(&self.layout.view, name)?;
-        }
-        self.store.discard(self.lock, self.generation)?;
+impl Run<'_> {
+    fn journal(&mut self, phase: Phase) -> Result<(), ApplyError> {
+        self.journal.phase = phase;
+        self.journal_path = journal::write(&self.layout.changes, &self.journal)
+            .map_err(io_at(&self.layout.changes))?;
         Ok(())
     }
 
-    fn targets(&self, after: bool) -> Vec<lisa::Target> {
-        self.changes
-            .iter()
-            .map(|c| {
-                (
-                    c.path.clone(),
-                    if after { &c.after } else { &c.before }.clone(),
-                )
-            })
-            .collect()
+    /// Steps 4–6. Returns the package report, if a package step ran.
+    fn steps(
+        &mut self,
+        package_diff: Option<&PackageDiff>,
+    ) -> Result<Option<PackageRun>, ApplyError> {
+        let (store, layout) = (self.store, self.layout);
+        let generation = self.journal.to;
+        // Step 4.
+        let mut package_run = None;
+        if let Some(diff) = package_diff.filter(|d| !d.is_empty()) {
+            self.journal(Phase::Packages)?;
+            match self.packages.run(&self.journal.change, generation, diff) {
+                Ok(report) => {
+                    self.journal.packages = Some(report.clone());
+                    self.journal(Phase::Packages)?;
+                    package_run = Some(report);
+                }
+                Err(failure) => {
+                    self.journal.packages = failure.partial;
+                    return Err(ApplyError::Packages(failure.why));
+                }
+            }
+        }
+        // Step 5.
+        self.view = Some(materialize(store, self.lock, &layout.view, generation)?);
+        // Step 6.
+        self.journal(Phase::Aligning)?;
+        match lisa::forward(&layout.lisa_home, layout.groups, self.changes) {
+            Ok(written) => self.written = written,
+            Err((err, written)) => {
+                self.written = written;
+                return Err(err.into());
+            }
+        }
+        Ok(package_run)
     }
 
-    /// After a failure in step 6 or 7: put the LISA domain back, then drop
-    /// the journal, the view and N+1. `None` when all of that worked;
-    /// otherwise what to report instead of `failed`.
-    fn undo(
-        &self,
-        journal: &Path,
-        view: &str,
-        failed: &dyn std::fmt::Display,
-    ) -> Option<ApplyError> {
+    /// Put back what this apply did, newest first: the LISA paths it wrote,
+    /// the packages it installed or removed, the view, generation N+1, and
+    /// last the journal. Returns what to report: `failed`, or
+    /// [`ApplyError::Unrecovered`] (the journal stays for [`recover`]).
+    fn undo(&mut self, failed: ApplyError) -> ApplyError {
         let layout = self.layout;
-        if let Err(undo) = lisa::align(&layout.lisa_home, layout.groups, &self.targets(false)) {
-            return Some(ApplyError::Unrecovered {
-                failed: failed.to_string(),
-                undo: undo.to_string(),
-            });
+        let mut problems = Vec::new();
+        if let Err(err) = lisa::undo(
+            &layout.lisa_home,
+            layout.groups,
+            self.changes,
+            &self.written,
+        ) {
+            problems.push(format!("LISA domain: {err}"));
         }
-        journal::remove(journal)
-            .map_err(io_at(journal))
-            .and_then(|()| self.discard(Some(view)))
-            .err()
+        if let Some(run) = &self.journal.packages
+            && let Err(err) = self
+                .packages
+                .undo(&self.journal.change, self.journal.to, run)
+        {
+            problems.push(format!("packages: {err}"));
+        }
+        if let Some(name) = &self.view
+            && let Err(err) = crate::view::remove_view(&layout.view, name)
+        {
+            problems.push(format!("view: {err}"));
+        }
+        if let Err(err) = self.store.discard(self.lock, self.journal.to) {
+            problems.push(format!("generation {}: {err}", self.journal.to));
+        }
+        if !problems.is_empty() {
+            return ApplyError::Unrecovered {
+                failed: failed.to_string(),
+                undo: problems.join("; "),
+            };
+        }
+        if !self.journal_path.as_os_str().is_empty()
+            && let Err(err) = journal::remove(&self.journal_path)
+        {
+            return ApplyError::Unrecovered {
+                failed: failed.to_string(),
+                undo: format!("journal: {err}"),
+            };
+        }
+        failed
     }
 }
 
-/// Steps 4–7 for a written N+1; returns the view's name.
-fn write_and_switch(
-    pending: &Pending<'_>,
-    package_diff: Option<&PackageDiff>,
-    packages: &dyn PackageStep,
-) -> Result<String, ApplyError> {
-    let (store, layout, generation) = (pending.store, pending.layout, pending.generation);
-    // Step 4.
-    if let Some(diff) = package_diff.filter(|d| !d.is_empty())
-        && let Err(why) = packages.run(generation, diff)
-    {
-        pending.discard(None)?;
-        return Err(ApplyError::Packages(why));
-    }
-    // Step 5.
-    let name = match materialize(store, pending.lock, &layout.view, generation) {
-        Ok(name) => name,
-        Err(err) => {
-            pending.discard(None)?;
-            return Err(err.into());
-        }
-    };
-    // Step 6.
-    let journal = journal::Journal {
-        change: *pending.change,
-        from: pending.previous,
-        to: generation,
-        paths: pending.changes.iter().map(|c| c.path.clone()).collect(),
-    };
-    let journal_path = match journal::write(&layout.changes, &journal) {
-        Ok(path) => path,
-        Err(err) => {
-            pending.discard(Some(&name))?;
-            return Err(io_at(&layout.changes)(err));
-        }
-    };
-    if let Err(err) = lisa::align(&layout.lisa_home, layout.groups, &pending.targets(true)) {
-        return Err(pending
-            .undo(&journal_path, &name, &err)
-            .unwrap_or_else(|| err.into()));
-    }
-    // Step 7.
-    let before_link = linked_generation(&layout.view)?.map(|(_, n)| n);
-    let switched = activate(pending.lock, &layout.view, &name)
-        .map_err(ApplyError::from)
-        .and_then(|()| {
-            store
-                .set_current(pending.lock, generation)
-                .map_err(ApplyError::from)
-        });
-    if let Err(err) = switched {
-        if let Some(old) = &before_link {
-            let _ = activate(pending.lock, &layout.view, old);
-        }
-        return Err(pending.undo(&journal_path, &name, &err).unwrap_or(err));
-    }
-    journal::remove(&journal_path).map_err(io_at(&journal_path))?;
-    crate::view::prune(&layout.view, &[Some(name.as_str()), before_link.as_deref()])?;
-    Ok(name)
+/// The caller recorded the activation of `change` (`generation.activated`):
+/// the journal goes.
+///
+/// # Errors
+/// The journal cannot be removed.
+pub fn acknowledge(layout: &ApplyLayout, change: &ChangeId) -> Result<(), ApplyError> {
+    let path = journal::path_of(&layout.changes, change);
+    journal::remove(&path).map_err(io_at(&path))
 }
 
 /// Generation N+1's overlay: N's, with each operation applied. A delete
 /// of an Andromeda-domain path the factory layer has is a whiteout;
 /// otherwise it drops the overlay's entry.
-fn next_entries(layout: &Layout, base: &Manifest, operations: &[Operation]) -> Vec<Entry> {
+fn next_entries(
+    layout: &Layout,
+    base: &Manifest,
+    operations: &[Operation],
+) -> Result<Vec<Entry>, ApplyError> {
     let mut entries: BTreeMap<(Domain, String), EntryOp> = base
         .entries
         .iter()
@@ -395,7 +574,12 @@ fn next_entries(layout: &Layout, base: &Manifest, operations: &[Operation]) -> V
             Operation::Put {
                 mode, sha256, size, ..
             } => {
-                let mode = u32::from_str_radix(mode, 8).unwrap_or(0o644);
+                let mode = u32::from_str_radix(mode, 8)
+                    .ok()
+                    .filter(|m| *m & !0o777 == 0)
+                    .ok_or_else(|| {
+                        ChangeError::Invalid(format!("mode {mode:?} of {}", op.path()))
+                    })?;
                 entries.insert(
                     key,
                     EntryOp::Put {
@@ -417,10 +601,10 @@ fn next_entries(layout: &Layout, base: &Manifest, operations: &[Operation]) -> V
             }
         }
     }
-    entries
+    Ok(entries
         .into_iter()
         .map(|((domain, path), op)| Entry { domain, path, op })
-        .collect()
+        .collect())
 }
 
 fn meta_of(request: &Request<'_>, parent: GenerationId, generation: GenerationId) -> Meta {
@@ -568,21 +752,53 @@ pub struct Recovered {
     pub journal: Journal,
     /// The generation the paths now hold: `current`.
     pub current: GenerationId,
-    /// `to` never became current and was discarded.
-    pub discarded: bool,
+    pub outcome: Recovery,
 }
 
-/// At start, before anything reads the LISA domain: for every unfinished
-/// journal, align its paths to the generation `current` names (the old
-/// one if the crash came before step 7, the new one after), discard a
-/// generation that never became current, and remove the journal.
+/// Which side of the switch an interrupted apply was on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// `to` became current: the apply finished, but its activation may not
+    /// be recorded (`generation.activated`); the caller records it now.
+    Activated,
+    /// `to` never became current: the disk is back at `current`.
+    RolledBack {
+        /// `to` was discarded.
+        discarded: bool,
+        /// The `harness` link named `to`'s view and was switched back.
+        relinked: bool,
+        packages: PackagesBack,
+    },
+}
+
+/// What recovery did about the package step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackagesBack {
+    /// It had not started.
+    NotRun,
+    /// Its report was undone.
+    Undone,
+    /// It started but its report was never recorded: these may be partly
+    /// installed or removed, and are left for the operator.
+    Unknown(Vec<String>),
+}
+
+/// At start, before anything reads the LISA domain or the view: for every
+/// unfinished journal, make the disk hold `current` again.
+/// - `current` is `to` (the switch happened): align the paths to it; the
+///   activation is reported, for its audit record.
+/// - Otherwise: align the paths to `current`, undo the package step from
+///   its report, point the link back at `current`'s view, and discard `to`.
+///
+/// The journal goes last; a failure leaves it for the next attempt.
 ///
 /// # Errors
-/// The store, a journal or the LISA domain cannot be read or written. The
-/// journal then stays for the next attempt.
+/// The store, a journal, the view or the LISA domain cannot be read or
+/// written.
 pub fn recover(
     store: &GenerationStore,
     layout: &ApplyLayout,
+    packages: &dyn PackageStep,
 ) -> Result<Vec<Recovered>, ApplyError> {
     let lock = store.lock()?;
     let mut done = Vec::new();
@@ -599,12 +815,40 @@ pub fn recover(
             targets.push((p.clone(), want));
         }
         lisa::align(&layout.lisa_home, layout.groups, &targets)?;
-        let discarded = discard_unused(store, &lock, &journal, current)?;
+        let outcome = if current == journal.to {
+            Recovery::Activated
+        } else {
+            let packages_back = match &journal.packages {
+                Some(run) => {
+                    packages
+                        .undo(&journal.change, journal.to, run)
+                        .map_err(ApplyError::Packages)?;
+                    PackagesBack::Undone
+                }
+                None if journal.phase >= Phase::Packages => {
+                    PackagesBack::Unknown(journal.packages_planned.clone())
+                }
+                None => PackagesBack::NotRun,
+            };
+            let relinked = linked_generation(&layout.view)?.is_some_and(|(g, _)| g == journal.to);
+            if relinked {
+                crate::view::switch_to(store, &lock, &layout.view, current)?;
+            }
+            let discarded = discard_unused(store, &lock, &journal, current)?;
+            if discarded {
+                crate::view::remove_views_of(&layout.view, journal.to)?;
+            }
+            Recovery::RolledBack {
+                discarded,
+                relinked,
+                packages: packages_back,
+            }
+        };
         journal::remove(&path).map_err(io_at(&path))?;
         done.push(Recovered {
             journal,
             current,
-            discarded,
+            outcome,
         });
     }
     Ok(done)
@@ -645,8 +889,8 @@ pub fn lisa_mismatches(
             Domain::Lisa,
             &entry.path,
         )?;
-        let have = lisa::read(&layout.lisa_home, &entry.path)?;
-        if have.as_deref() != want.as_ref().map(|(_, b)| b.as_slice()) {
+        let want = want.as_ref().map(|(_, b)| b.as_slice());
+        if !lisa::strict_holds(&layout.lisa_home, &entry.path, want)? {
             out.push(entry.path.clone());
         }
     }

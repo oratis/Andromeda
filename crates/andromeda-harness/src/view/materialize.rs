@@ -531,6 +531,23 @@ pub fn check_view(view: &Path) -> Result<(), String> {
 
 /// Remove every materialized directory but `keep` (and leftovers of
 /// interrupted runs). A moved-aside legacy tree is kept.
+/// Remove every view of `generation` (`000017`, `000017.1`, …): a
+/// generation that was discarded (T08-8 recovery).
+pub(crate) fn remove_views_of(layout: &Layout, generation: GenerationId) -> Result<(), ViewError> {
+    let entries = match fs::read_dir(&layout.views) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other.map_err(io_at(&layout.views))?,
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_at(&layout.views))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if parse_view_name(&name) == Some(generation) {
+            remove_tree(&entry.path())?;
+        }
+    }
+    sync_dir(&layout.views)
+}
+
 /// Remove `harness.d/<name>` (a view that never became live).
 pub(crate) fn remove_view(layout: &Layout, name: &str) -> Result<(), ViewError> {
     check_owned(&layout.views)?;

@@ -1,7 +1,10 @@
-//! `kernel/changes/<id>/apply.journal` (T08 §4.8 step 6): written before
-//! the LISA domain is touched, removed once `current` names the new
-//! generation. Every state it can stand for is rebuilt from the store, so
-//! it records only the two generations and the paths.
+//! `kernel/changes/<id>/apply.journal` (T08 §4.8): written as soon as
+//! generation N+1 exists (step 3), before anything outside the store
+//! changes; updated as the apply goes on; removed once the caller has
+//! recorded the activation ([`super::acknowledge`]) or recovery is done.
+//! Every state it stands for is rebuilt from the store, so it records only
+//! the two generations, where the apply got to, the paths it may change and
+//! what the package step reported.
 
 use std::fs;
 use std::io;
@@ -15,15 +18,43 @@ use crate::store::fsutil::{ensure_dir, sync_dir, write_atomic};
 /// The file name inside the change's directory.
 pub const JOURNAL: &str = "apply.journal";
 
-/// An alignment of the LISA domain that has started.
+/// How far an apply got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Generation N+1 is written; nothing outside the store changed yet.
+    Written,
+    /// The package step (§4.8 step 4) started: `packages` holds its report
+    /// once it returned; without one, what it did is unknown.
+    Packages,
+    /// The LISA domain is being aligned to N+1 (step 6).
+    Aligning,
+    /// N+1 is current (step 7). Only the caller's audit record of the
+    /// activation is outstanding.
+    Switched,
+}
+
+/// T08-10's report of a package step, kept as it gave it, so its undo
+/// removes only what this apply installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PackageRun(pub serde_json::Value);
+
+/// An apply under way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Journal {
     pub change: ChangeId,
     pub from: GenerationId,
     pub to: GenerationId,
+    pub phase: Phase,
     /// LISA-domain paths that may differ from `from`.
     pub paths: Vec<String>,
+    /// `<install|remove> <manager>:<name>` for each package step entry,
+    /// recorded before the step runs.
+    pub packages_planned: Vec<String>,
+    /// What the package step reported, once it returned.
+    pub packages: Option<PackageRun>,
 }
 
 pub(crate) fn path_of(changes: &Path, change: &ChangeId) -> PathBuf {
@@ -52,7 +83,7 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Every journal under `changes`, oldest change first by name.
+/// Every journal under `changes`, in name order.
 pub(crate) fn pending(changes: &Path) -> io::Result<Vec<(PathBuf, Journal)>> {
     let entries = match fs::read_dir(changes) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
