@@ -125,6 +125,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-harness"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "andromeda-lisa"
 version = "0.1.0"
 dependencies = [
@@ -141,7 +152,9 @@ dependencies = [
 name = "andromeda-mcp"
 version = "0.1.0"
 dependencies = [
+ "andromeda-core",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
