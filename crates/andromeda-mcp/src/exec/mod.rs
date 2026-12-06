@@ -19,6 +19,10 @@
 //!   server for every process still running ([`ExecTable::terminate_all`]).
 //! - **A call lasts at most 45 s** (T09 §4.4.4): the wait is cut so the
 //!   result comes back in time, with `state: "running"`.
+//! - **Bounded** (#227 review): a place among [`MAX_RUNNING`] is reserved
+//!   under the table's lock before anything is sent; output is dropped once
+//!   read; at most [`MAX_FINISHED`] finished processes are kept, and a
+//!   lookup prunes too. A call cancelled before `/v2/exec` sends nothing.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -37,6 +41,9 @@ use crate::{ApiError, ControlApi, Frames, Method};
 pub const MAX_RUNNING: usize = 8;
 /// How long a finished process stays in the table.
 pub const KEEP: Duration = Duration::from_secs(10 * 60);
+/// Most finished processes kept; the oldest go first (#227 review: each
+/// may hold up to 1.25 MiB of unread output).
+pub const MAX_FINISHED: usize = 8;
 /// The stdout ring buffer.
 pub const STDOUT_RING: usize = 1024 * 1024;
 /// The stderr ring buffer.
@@ -89,6 +96,35 @@ impl std::fmt::Debug for ExecSupport {
 #[derive(Default)]
 pub struct ExecTable {
     entries: Mutex<HashMap<String, Arc<Entry>>>,
+    /// Places held by calls that have not opened their stream yet. Changed
+    /// only under the `entries` lock, so a check and a reservation are one
+    /// step (#227 review: 16 concurrent calls could pass a bare count).
+    reserved: std::sync::atomic::AtomicUsize,
+}
+
+/// A place among [`MAX_RUNNING`], held from before `/v2/exec` until the
+/// process is in the table; given back if dropped unfilled.
+struct Place<'a> {
+    table: &'a ExecTable,
+    filled: bool,
+}
+
+impl Place<'_> {
+    fn fill(mut self, id: String, entry: Arc<Entry>) {
+        let mut entries = self.table.entries();
+        entries.insert(id, entry);
+        self.table.reserved.fetch_sub(1, Ordering::SeqCst);
+        self.filled = true;
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if !self.filled {
+            let _entries = self.table.entries();
+            self.table.reserved.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ExecTable {
@@ -96,10 +132,40 @@ impl ExecTable {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Drops the processes that finished more than [`KEEP`] ago.
+    /// A place among [`MAX_RUNNING`], or `None` when they are all running
+    /// or held.
+    fn reserve(&self) -> Option<Place<'_>> {
+        let entries = self.entries();
+        let running = entries
+            .values()
+            .filter(|entry| entry.run().finished_at.is_none())
+            .count();
+        if running + self.reserved.load(Ordering::SeqCst) >= MAX_RUNNING {
+            return None;
+        }
+        self.reserved.fetch_add(1, Ordering::SeqCst);
+        drop(entries);
+        Some(Place {
+            table: self,
+            filled: false,
+        })
+    }
+
+    /// Drops the processes that finished more than [`KEEP`] ago, and the
+    /// oldest finished ones beyond [`MAX_FINISHED`].
     fn prune(&self) {
-        self.entries()
-            .retain(|_, entry| entry.run().finished_at.is_none_or(|at| at.elapsed() < KEEP));
+        let mut entries = self.entries();
+        entries.retain(|_, entry| entry.run().finished_at.is_none_or(|at| at.elapsed() < KEEP));
+        let mut finished: Vec<(Instant, String)> = entries
+            .iter()
+            .filter_map(|(id, entry)| entry.run().finished_at.map(|at| (at, id.clone())))
+            .collect();
+        if finished.len() > MAX_FINISHED {
+            finished.sort();
+            for (_, id) in &finished[..finished.len() - MAX_FINISHED] {
+                entries.remove(id);
+            }
+        }
     }
 
     fn running(&self) -> Vec<(String, Arc<Entry>)> {
@@ -111,6 +177,7 @@ impl ExecTable {
     }
 
     fn get(&self, id: &str) -> Option<Arc<Entry>> {
+        self.prune();
         self.entries().get(id).cloned()
     }
 
@@ -251,12 +318,16 @@ impl Ring {
     }
 
     /// What was written since the last read, and whether some of it was
-    /// lost to the ring's size meanwhile.
+    /// lost to the ring's size meanwhile. What is read is dropped, memory
+    /// included (#227 review).
     fn take(&mut self) -> (Vec<u8>, bool) {
         let first = self.written - self.data.len() as u64;
         let lost = self.read < first;
         let skip = usize::try_from(self.read.max(first) - first).unwrap_or(usize::MAX);
-        let bytes = self.data.iter().skip(skip).copied().collect();
+        let bytes = std::mem::take(&mut self.data)
+            .into_iter()
+            .skip(skip)
+            .collect();
         self.read = self.written;
         (bytes, lost)
     }
@@ -353,8 +424,10 @@ fn view(id: &str, entry: &Entry, output: &mut Output) -> Value {
         "duration_ms": duration_ms,
         "stdout": output.untrusted_limited("stdout", &stdout, STDOUT_BYTES),
         "stderr": output.untrusted_limited("stderr", &stderr, STDERR_BYTES),
-        "stdout_bytes_total": run.stdout.written,
-        "stderr_bytes_total": run.stderr.written,
+        // The exit event's counts are exact; the streamed bytes fall short
+        // once the executor cut the stream (#227 review).
+        "stdout_bytes_total": exit["stdout_bytes"].as_u64().unwrap_or(run.stdout.written),
+        "stderr_bytes_total": exit["stderr_bytes"].as_u64().unwrap_or(run.stderr.written),
         "truncated": truncated,
         "isolation": run.isolation,
     });
@@ -508,7 +581,10 @@ fn settable(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    // `*_PROXY` too: the executor refuses them (T06 §4.12.4), better here
+    // than after a round trip (#227 review).
     let reserved = ["PATH", "HOME", "BASH_ENV", "ENV"].contains(&name)
+        || name.ends_with("_PROXY")
         || ["LD_", "ANDROMEDA_", "LISA_"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -537,6 +613,7 @@ fn check_exec(input: &Value) -> Result<&Map<String, Value>, ToolError> {
     if object.contains_key("argv") == object.contains_key("command") {
         return Err(ToolError::arguments("give exactly one of argv and command"));
     }
+    check_lengths(object)?;
     // Absolute only: the hook resolves a relative one against LISA's
     // directory, this process against its own, and both must build the
     // same action.
@@ -573,6 +650,57 @@ fn check_exec(input: &Value) -> Result<&Map<String, Value>, ToolError> {
     Ok(object)
 }
 
+/// The schema's limits (T09 §4.5.1: the server checks the whole schema
+/// again, #227 review), so nothing oversized reaches the authorization,
+/// the audit or an approval.
+fn check_lengths(object: &Map<String, Value>) -> Result<(), ToolError> {
+    let string_of = |value: &Value, min: usize, max: usize| {
+        value
+            .as_str()
+            .is_some_and(|text| (min..=max).contains(&text.chars().count()))
+    };
+    if let Some(argv) = object.get("argv") {
+        let ok = argv.as_array().is_some_and(|argv| {
+            (1..=256).contains(&argv.len()) && argv.iter().all(|word| string_of(word, 0, 32_768))
+        });
+        if !ok {
+            return Err(ToolError::arguments(
+                "argv is 1 to 256 strings of at most 32768 characters",
+            ));
+        }
+    }
+    if let Some(command) = object.get("command")
+        && !string_of(command, 1, 65_536)
+    {
+        return Err(ToolError::arguments("command is 1 to 65536 characters"));
+    }
+    if let Some(cwd) = object.get("cwd")
+        && !string_of(cwd, 1, 4096)
+    {
+        return Err(ToolError::arguments("cwd is at most 4096 characters"));
+    }
+    if let Some(values) = object.get("env").and_then(Value::as_object)
+        && !values.values().all(|value| string_of(value, 0, 4096))
+    {
+        return Err(ToolError::arguments(
+            "env values are strings of at most 4096 characters",
+        ));
+    }
+    if let Some(timeout) = object.get("timeout_seconds")
+        && !timeout
+            .as_u64()
+            .is_some_and(|seconds| (1..=3600).contains(&seconds))
+    {
+        return Err(ToolError::arguments("timeout_seconds is 1 to 3600"));
+    }
+    if let Some(network) = object.get("network")
+        && !matches!(network.as_str(), Some("none" | "allowlist"))
+    {
+        return Err(ToolError::arguments("network is none or allowlist"));
+    }
+    Ok(())
+}
+
 /// The approval's one-line summary: `andromeda_exec: <command>`.
 fn summary(input: &Value) -> String {
     let command = match input.get("argv").and_then(Value::as_array) {
@@ -590,7 +718,17 @@ fn summary(input: &Value) -> String {
     format!("andromeda_exec: {command}")
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            // Controls, line separators and the bidirectional overrides
+            // that could make an approval read as another command (#227
+            // review).
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+                )
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c)
+            {
                 ' '
             } else {
                 c
@@ -697,12 +835,12 @@ fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
     let wait = wait_seconds(object)?;
     let support = support(context)?;
     support.table.prune();
-    if support.table.running().len() >= MAX_RUNNING {
-        return Err(ToolError::new(
+    let place = support.table.reserve().ok_or_else(|| {
+        ToolError::new(
             "too_many_execs",
             format!("{MAX_RUNNING} processes started by this server are still running"),
-        ));
-    }
+        )
+    })?;
     let action = (support.action)(input).map_err(ToolError::arguments)?;
     let (session, call, own) = match context.resolve_session("andromeda_exec", input)? {
         Resolution::Claimed { session, call } => (session, call, false),
@@ -712,6 +850,11 @@ fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
             (session, call, true)
         }
     };
+    // Cancelled while authorizing (the user, or the server stopping):
+    // nothing is started (#227 review). The call stays unused.
+    if context.cancelled.load(Ordering::SeqCst) {
+        return Err(ToolError::new("timeout_local", "cancelled"));
+    }
     let body = json!({
         "session": session,
         "call": call,
@@ -739,13 +882,22 @@ fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
         .ok_or_else(|| ToolError::new("internal_error", "the executor named no execution"))?;
     let entry = Arc::new(Entry::default());
     entry.apply(&first);
-    support
-        .table
-        .entries()
-        .insert(id.clone(), Arc::clone(&entry));
+    place.fill(id.clone(), Arc::clone(&entry));
     read_on(frames, &entry);
-    let wait = wait.min(CALL_BUDGET.saturating_sub(began.elapsed()));
-    Ok(answer(context, "andromeda_exec", &id, &entry, wait))
+    Ok(answer(
+        context,
+        "andromeda_exec",
+        &id,
+        &entry,
+        budgeted(wait, began.elapsed()),
+    ))
+}
+
+/// The wait left of `wait` when the call began `elapsed` ago: a call
+/// answers within [`CALL_BUDGET`] of its start, whatever it waited for
+/// before (claim, authorization, taint).
+fn budgeted(wait: Duration, elapsed: Duration) -> Duration {
+    wait.min(CALL_BUDGET.saturating_sub(elapsed))
 }
 
 /// Reads the rest of the stream into `entry`, on a thread of its own.
