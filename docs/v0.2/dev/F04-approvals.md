@@ -68,7 +68,10 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | `session` | 放行这一次，并在放行落盘后把 `offered_grants` 签成 `source = Approval` 的授权追加进本会话信封（T04 §4.8），之后同一资源上的调用不再因为“没有授权”而询问 | 同时满足：`kind = call`；`offered_grants` 非空；会话**没有**污点 |
 
 另有一种“本会话确认一次”的效果，与范围无关：若询问的原因是 `confirmation = once_per_session` 的授权或确认规则（例如 `mode_ask_mutating`、出厂示例 `git_hooks`），
-批准任一范围后，T02 把这些授权记入 `confirmed_grants`，本会话内同一授权下的同类调用不再询问。界面据 `details.confirms_session_grants` 提示这一点。
+批准任一范围后，T02 把这次需要的键记入本会话的已确认集合，本会话内**同类调用**不再询问。“同类调用”指 **(来源, 动作种类, 目标)** 相同（T02 §9 第 12 条）：
+来源是使需要成为 `once_per_session` 的授权或规则（几个都适用时都要有）；目标是解析后的程序路径、规范化的路径、移动的两端、小写主机加端口、`管理器 操作 名称`（每个包）。
+所以确认一次 `.git/hooks` 下的写入只覆盖那个文件，不覆盖工作区里的其他写入。界面据 `details.confirms_for_session`（人能读懂的说法的列表，
+例如 `"program /usr/bin/cargo (rule mode_ask_mutating)"`，只会再询问的为空）告诉人之后哪些不再询问。
 
 污点会话只提供 `once`：一个读过网页的会话拿到的会话级授权，正是提示注入想要的东西。T02 的 `taint_floor` 在不少情况下本来也会把它压回逐次确认。
 
@@ -265,7 +268,7 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
   "details": {
     "reasons": [{"code":"needs_confirmation","message":"出网目标 github.com:443 不在白名单内"}],
     "taint_sources": [{"kind":"web","reference":"https://example.com/post","call":"…","at":"2026-12-03T15:01:12Z"}],
-    "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_session_grants": false,
+    "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_for_session": [],
     "ask_stats": {"window_seconds": 3600, "asked": 3, "denied": 1}},
   "challenge": null
 }}

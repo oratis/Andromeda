@@ -732,13 +732,13 @@ fn requests() -> Vec<Value> {
 /// making the same call again with what the approval recorded: allowed
 /// then, it was asked once.
 fn width(f: &Fixture, action: &Value, v: &Verdict) -> u8 {
-    let again = |approval: Option<ApprovalFacts>, confirmed: &[andromeda_core::CapabilityId]| {
+    let again = |approval: Option<ApprovalFacts>, confirmed: &[andromeda_policy::ConfirmKey]| {
         let mut g = fixture().with_posture(f.posture.clone());
         g.rules = f.rules.clone();
         g.env = f.env.clone();
         g.principal = f.principal;
         g.approval = approval;
-        g.confirmed.extend(confirmed.iter().copied());
+        g.confirmed.extend(confirmed.iter().cloned());
         g.one(action.clone())
     };
     match v.effect {

@@ -959,6 +959,77 @@ async fn an_allowed_call_replays_without_writing_and_conflicts_when_changed() {
     k.stop().await;
 }
 
+/// T02 §9 item 12: in `ask_mutating` mode the approval request names, in
+/// a person's words, what approving confirms for the session; afterwards
+/// that write passes without asking (the session records the key) and any
+/// other write still asks.
+#[tokio::test]
+async fn a_session_confirmation_covers_the_confirmed_write_only() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: Some(andromeda_core::PermissionMode::AskMutating),
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    let write = |path: &str| json!([{"kind":"write_file","path":path}]);
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
+    let call = CallId::new();
+    let first = ask(request(call, write("/workspace/a"))).await.unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    let asked = k.approvals.asked.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(
+        asked.confirms,
+        ["write file /workspace/a (rule mode_ask_mutating)"]
+    );
+    k.approvals
+        .decide(first.approval.unwrap(), ApprovalStatus::Approved);
+    assert_eq!(
+        ask(request(call, write("/workspace/a")))
+            .await
+            .unwrap()
+            .effect,
+        Effect::Allow
+    );
+    let again = ask(request(CallId::new(), write("/workspace/a")))
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.effect, codes(&again)),
+        (Effect::Allow, vec!["confirmed_this_session".to_owned()])
+    );
+    let elsewhere = ask(request(CallId::new(), write("/workspace/b")))
+        .await
+        .unwrap();
+    assert_eq!(elsewhere.effect, Effect::Ask);
+    // The key survives a restart: it is in the session log.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let again = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), write("/workspace/a")),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.effect, Effect::Allow, "{:?}", again.reasons);
+    k.stop().await;
+}
+
 /// An `Ask` keeps its pending approval while the call is unchanged; once a
 /// person approves, the same call is allowed and the approval is used up.
 /// A changed call needs a new approval; a denied one is refused.

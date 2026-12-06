@@ -8,6 +8,7 @@ mod hosts;
 mod paths;
 pub mod reason;
 pub mod rules;
+pub mod session_confirm;
 pub mod template;
 pub mod v1;
 
@@ -23,6 +24,7 @@ pub use evaluate::{
 };
 pub use reason::ReasonCode;
 pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
+pub use session_confirm::{ConfirmKey, ConfirmOrigin, kept_confirm_rules};
 pub use template::{
     EnvelopeRequest, EnvelopeSpec, GrantAllocation, GrantSpec, ParentFacts, TemplateError,
     envelope_spec,

@@ -191,10 +191,10 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 | `type` | 何时写 | 字段（全部必填，可空的写 `null`） | 持久性 |
 |---|---|---|---|
 | `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq`；接续已关闭 Web 会话（任何关闭原因）的另有 `predecessor` 与 `inherited_dropped`（§4.8，没有时省略） | 同步 |
-| `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[]`、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`） | 见 §4.11 |
+| `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[{origin,kind,target}]`（T02 `ConfirmKey`，§9 第 12 条）、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`） | 见 §4.11 |
 | `outcome` | 结果上报 | `call`、`status`、`authorized`、`started_at`、`finished_at`、`exec`、`exit_code`、`output_bytes`、`output_digest`、`evidence[]`（v1 `Evidence`，清洗后）、`error`、`audit_seq` | 见 §4.11 |
 | `tainted` | 标记污点 | `sources[]`（T01 `TaintSource`）、`via_child`、`dropped_total`、`audit_seq`；由已关闭前任（或其子代理）的迟到污点转来的另有 `via_predecessor`（§4.8，没有时省略） | 同步 |
-| `resigned` | 重签 | `reason`（`generation` / `posture` / `approval_grants`）、`envelope`、`usage_carry[{from,to}]`、`audit_seq` | 同步 |
+| `resigned` | 重签 | `reason`（`generation` / `posture` / `approval_grants`）、`envelope`、`usage_carry[{from,to}]`、`kept_rules[]`（确认键保留的规则，T02 `kept_confirm_rules`）、`audit_seq` | 同步 |
 | `closed` | 关闭 | `reason`（`harness` / `operator` / `expired` / `parent_closed` / `resign_failed` / `idle`（子代理闲置，§4.5）；`corrupt` 只出现在审计里，见 §4.3.4）、`by`、`message`、`cascade[]`、`audit_seq` | 同步 |
 | `executed` | 执行器开始运行放行的 `Execute`（`consume_execute`） | `call`、`exec`；没有自己的审计记录（执行器写 `exec.started`），恢复按审计截断时视为 0 | 同步 |
 
@@ -224,7 +224,7 @@ pub struct SessionState {
     pub taint: TaintState,
     pub usage: Usage,                                   // 调用计数 + 账本里本会话的资源用量
     pub grant_usage: BTreeMap<CapabilityId, Usage>,
-    pub confirmed: BTreeSet<CapabilityId>,              // once_per_session 已确认的授权
+    pub confirmed: BTreeSet<ConfirmKey>,                // once_per_session 已确认的 (来源, 动作种类, 目标)
     pub recent: RecentCalls,                            // 最近 1024 次调用：CallId → CallEntry{request_digest, decision, outcome}
     pub calls_total: u64,
     pub seq: u64,                                       // 已折叠的最后一条记录的 seq
@@ -257,7 +257,7 @@ pub struct SessionState {
 - **记录**（`record.rs`）：六种记录各是一个 `deny_unknown_fields` 的结构，`rec` 以 `type` 区分；`SessionRec::audit_seq()` 给出同一事务里审计记录的序号（`call` 取 `decision.audit_seq`）。
   日志的 `accept` 解析整行，追加与打开时都检查。`op(id, rec, ts)` 生成写者步骤，供 T03-7 与审计记录放进同一事务；写者里的日志名是 `session/<id>`。
 - **状态**（`state.rs`）：`SessionState` 由 `opened` 起逐条折叠：`call` 记调用次数（`grant = null` 记会话，否则记授权）、`newly_confirmed`、最近调用；`outcome` 挂到对应调用上；
-  `tainted` 并入污点；`resigned` 换信封并按 `usage_carry` 把授权用量与确认搬到新授权。`closed` 之后只接受 `tainted` 与 `outcome`（§4.8：已关闭的会话也接受污点，
+  `tainted` 并入污点；`resigned` 换信封，按 `usage_carry` 把授权用量与 `Grant` 来源的确认键搬到新授权，`Rule` 来源的键只留 `kept_rules` 里的。`closed` 之后只接受 `tainted` 与 `outcome`（§4.8：已关闭的会话也接受污点，
   关闭前放行的调用可能稍后才上报结果），其他记录、第二条 `opened`、属于别的会话的信封都视为日志不一致；每行的 seq 必须紧接上一行，第一行必须是 seq 1 的 `opened`。
   最近调用最多 1024 条，同一调用再次判定（先 `Ask` 后放行）移到最新。`children` 不在日志里，由索引（`children_of`）填。资源用量在账本里，由 T03-7 合并。
 - **存储**（`store.rs`）：`SessionDirs` 取 `Paths::open_sessions()`、`closed_sessions()`；新会话目录 0700、日志 0600。日志逐行流式读取，任何时候都不把整份日志放进内存；从创世起的读取是两遍：链校验（每行解析约三次：JSON、`accept`、哈希）与折叠（每行一次）。
@@ -924,8 +924,8 @@ LISA 钩子            T04 api            SessionService                    T02 
 
 1. `issuer.issue(IssueRequest{ requested_mode: 当前生效模式, not_after: 旧 expires_at, carry_grants: 旧信封里 source 为 Approval / Operator 且未过期的授权 })`。
    新信封的模式不宽于旧信封，到期时间不晚于旧信封——重签不能延长会话或放宽模式。到期的 Web 会话由继任会话接续（§4.8），不靠重签。
-2. **用量随授权迁移**：对每条新的 `Generation` 来源授权，若旧信封里有 `resource` 规范化 JSON 相同的授权，则把其 `grant_usage` 与 `confirmed` 转过去，
-   记入 `usage_carry`。否则一次自动生效的 Ring 2 变更就能触发重签、清零按授权计的预算。
+2. **用量随授权迁移**：对每条新的 `Generation` 来源授权，若旧信封里有 `resource` 规范化 JSON 相同的授权，则把其 `grant_usage` 与 `Grant` 来源的确认键转过去；
+   `Rule` 来源的键只保留 `kept_confirm_rules(旧规则, 新规则)` 列出的规则（模式的键，与编译后定义不变的 `once_per_session` 确认规则），记入 `kept_rules`；授权 ID 的对应记入 `usage_carry`。否则一次自动生效的 Ring 2 变更就能触发重签、清零按授权计的预算。
 3. 追加 `resigned`（同步），写 `session.resigned`。
 4. `issue` 返回 `NoTemplate`（如姿态变为 `personal` 而该来源没有模板）→ 以 `resign_failed` 关闭会话，本次判定为 `Deny envelope_stale`。
 5. **子代理的预算与划拨**（Q14 (b)，T02 §4.5）：子代理重签时新信封的会话预算与各复制授权的预算取原信封的值，不取 `envelope_spec` 重新算出的划拨量；
