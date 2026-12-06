@@ -1146,3 +1146,80 @@ async fn concurrent_checkpoints_do_not_collide() {
     assert_eq!(leftovers, 0);
     assert!(v.dirs.load(id).unwrap().from_checkpoint);
 }
+
+/// Re-review (#165): the closed-log check from the checkpoint written at
+/// close (the session service's path) cuts a late record past the audit
+/// tail and repairs a torn tail; without the checkpoint it starts from
+/// genesis.
+#[tokio::test]
+async fn a_closed_log_is_checked_from_its_checkpoint() {
+    let v = volume();
+    let w = writer(&v);
+    let id: SessionId = SESSION.parse().unwrap();
+    written(
+        &v,
+        &w,
+        SESSION,
+        vec![opened(SESSION, None, 1), call(1, "allow", 2), closed(3)],
+    )
+    .await;
+    // As the service closes: release the log, checkpoint at its head, move.
+    let head = w.remove_log(log_id(id)).await.unwrap();
+    let (state, _) = v.dirs.read_open(id).unwrap();
+    v.dirs.write_checkpoint(&state, &head).unwrap();
+    v.dirs.move_to_closed(id).unwrap();
+    w.add_log(log_id(id), v.dirs.reopen_closed(id).unwrap())
+        .await
+        .unwrap();
+    w.write(Txn {
+        appends: vec![op(id, tainted(5), now())],
+        durability: Durability::Sync,
+    })
+    .await
+    .unwrap();
+    w.remove_log(log_id(id)).await.unwrap();
+    w.shutdown().unwrap();
+    // A torn tail after the late record.
+    let log = v.dirs.closed_dir(id).join("events.jsonl");
+    let mut bytes = fs::read(&log).unwrap();
+    bytes.extend_from_slice(b"{\"v\":1,\"seq\":5");
+    fs::write(&log, bytes).unwrap();
+    let (_, report) = v.dirs.recover(4).unwrap();
+    assert_eq!(report.torn_tails, 1);
+    assert_eq!(report.session_records_dropped, 1);
+    assert_eq!(report.closed_trimmed.len(), 1);
+    let state = v.dirs.load_closed(id).unwrap();
+    assert_eq!(state.seq, 3);
+    assert!(!state.taint.is_tainted());
+    // A closed directory whose log is gone but whose checkpoint is not.
+    fs::remove_file(&log).unwrap();
+    let (_, report) = v.dirs.recover(100).unwrap();
+    assert_eq!(report.sessions_corrupt, [id]);
+    assert!(v.dirs.is_corrupt(id));
+}
+
+/// Re-review (#165): a session directory that cannot be inspected stops the
+/// start; it is never taken for a ghost and deleted.
+#[tokio::test]
+async fn an_unreadable_session_directory_stops_the_start() {
+    let v = volume();
+    let w = writer(&v);
+    written(&v, &w, SESSION, vec![opened(SESSION, None, 1)]).await;
+    w.shutdown().unwrap();
+    let dir = v.dirs.open_dir(SESSION.parse().unwrap());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::symlink_metadata(dir.join("events.jsonl")).is_ok() {
+        // Running as root: permissions do not stop it.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    assert!(matches!(
+        v.dirs.recover(100),
+        Err(SessionStoreError::Io { .. } | SessionStoreError::Chain(_))
+    ));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(dir.join("events.jsonl").exists());
+    let (index, report) = v.dirs.recover(100).unwrap();
+    assert_eq!(index.len(), 1);
+    assert_eq!(report.ghosts, vec![]);
+}
