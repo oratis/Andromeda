@@ -13,7 +13,7 @@ use rustix::process::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::server::HelperState;
 use crate::launcher::spec::{
@@ -332,6 +332,7 @@ fn digest_and_cgroup(
 
 /// Run one spawn to completion. The connection hears `spawned`, then
 /// `started` or `spawn_failed`, then output and finally `exit`.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn supervise(
     state: Arc<HelperState>,
     request: SpawnRequest,
@@ -349,6 +350,7 @@ pub(super) async fn supervise(
         message,
         exit_code: crate::launcher::spec::EXIT_LAUNCH_FAILED,
     };
+    let mut killed = state.kill_watch(&id);
     let (launch_digest, cgroup) = match digest_and_cgroup(&state, &request) {
         Ok(prepared) => prepared,
         Err((step, message)) => {
@@ -357,6 +359,15 @@ pub(super) async fn supervise(
             return;
         }
     };
+    if *killed.borrow() {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "kill_all reached the spawn before its launcher started".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
+        return;
+    }
     let spec = SpawnSpec {
         resolved: resolve(&state, &request, &profile, cgroup.clone()),
         request,
@@ -388,7 +399,7 @@ pub(super) async fn supervise(
     )
     .await;
 
-    let outcome = read_status(&status, &mut child).await;
+    let outcome = read_status(&status, &mut child, &mut killed).await;
     drop(status);
     cleanup(&spec_path, &status_path);
     let outcome = match outcome {
@@ -429,7 +440,7 @@ pub(super) async fn supervise(
         }
     }
 
-    run(state, &request, child, at, sink, control).await;
+    run(state, &request, child, at, sink, control, killed).await;
 }
 
 /// The `spawn_failed` for a launch that never reached `execve` (or ran a
@@ -523,15 +534,45 @@ enum Launch {
     Failed(StatusFailure, Option<ExitStatus>),
 }
 
+/// Resolves when `kill_all` marks the spawn; never once nothing can.
+async fn until_killed(killed: &mut watch::Receiver<bool>) {
+    if killed.wait_for(|k| *k).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Read the status FIFO until the launcher's write end closes. A FIFO with
 /// no writer reads as end-of-file, so until the first byte arrives an empty
 /// read means "not opened yet" unless the launcher has already exited.
-async fn read_status(status: &pipe::Receiver, child: &mut Child) -> Launch {
+///
+/// `kill_all` can reach the spawn here, while the launcher still runs as
+/// root before `execve` and no `/proc` sweep of the target account can see
+/// it (#145 review): every wait also watches the kill flag, and a marked
+/// spawn fails at step `killed`, so the caller kills the launcher (not yet
+/// reaped: its PID cannot have been reused) before it can exec.
+async fn read_status(
+    status: &pipe::Receiver,
+    child: &mut Child,
+    killed: &mut watch::Receiver<bool>,
+) -> Launch {
     let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
     let mut text = Vec::new();
     let mut buf = [0_u8; 4096];
     let mut exited = None;
+    let killed_failure = || {
+        Launch::Failed(
+            StatusFailure {
+                step: "killed".into(),
+                errno: None,
+                message: "kill_all reached the spawn before it started".into(),
+            },
+            None,
+        )
+    };
     loop {
+        if *killed.borrow() {
+            return killed_failure();
+        }
         if tokio::time::Instant::now() >= deadline {
             return Launch::Failed(
                 StatusFailure {
@@ -550,11 +591,17 @@ async fn read_status(status: &pipe::Receiver, child: &mut Child) -> Launch {
                     exited = Some(status);
                     continue;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(2)) => {}
+                    () = until_killed(killed) => return killed_failure(),
+                }
             }
             Ok(n) => text.extend_from_slice(&buf[..n]),
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                let _ = tokio::time::timeout_at(deadline, status.readable()).await;
+                tokio::select! {
+                    _ = tokio::time::timeout_at(deadline, status.readable()) => {}
+                    () = until_killed(killed) => return killed_failure(),
+                }
             }
             Err(err) => {
                 return Launch::Failed(
@@ -635,6 +682,7 @@ async fn run(
     at: Placement,
     mut sink: Option<Sink>,
     mut control: mpsc::Receiver<ProcControl>,
+    mut killed: watch::Receiver<bool>,
 ) {
     let id = request.spawn_id;
     let pid = at.pid;
@@ -655,6 +703,7 @@ async fn run(
     };
     tokio::pin!(backstop);
     let mut backstop_fired = false;
+    let mut kill_delivered = false;
     let mut detached = false;
     let mut control_open = true;
     // At most one frame waits for the client.
@@ -719,6 +768,12 @@ async fn run(
             status = child.wait() => break status,
             () = &mut backstop, if !backstop_fired => {
                 backstop_fired = true;
+                deliver(&at, Signal::Kill, SignalTarget::Group);
+            }
+            // `kill_all`: delivered here, in the task that reaps the child,
+            // so the group is signalled before its PID can be reused.
+            () = until_killed(&mut killed), if !kill_delivered => {
+                kill_delivered = true;
                 deliver(&at, Signal::Kill, SignalTarget::Group);
             }
         }
@@ -801,4 +856,72 @@ async fn run(
     let keep = detached && sink.is_none() && request.on_disconnect == OnDisconnect::Detach;
     state.finish(id, &exit, keep);
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, finish_sink(sink, HelperMessage::Exit(exit))).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for a launcher still at work before `execve`: it holds
+    /// the status FIFO's write end open and never reports.
+    fn stuck_launcher(dir: &Path) -> (pipe::Receiver, Child) {
+        let fifo = dir.join("stuck.status");
+        rustix::fs::mkfifoat(CWD, &fifo, Mode::from_raw_mode(0o600)).unwrap();
+        let status = pipe::OpenOptions::new().open_receiver(&fifo).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "exec 3>\"$1\"; exec sleep 60", "sh"])
+            .arg(&fifo)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        (status, child)
+    }
+
+    /// The #145 review: `kill_all` reaches a spawn whose launcher has not
+    /// reported yet, both when the flag is already set and when it is set
+    /// while the helper waits for the status. The spawn fails at step
+    /// `killed` at once (not after `LAUNCH_TIMEOUT`, not after `execve`),
+    /// and the launcher, still unreaped, is killed through `launch_failed`
+    /// as `supervise` does.
+    #[tokio::test]
+    async fn kill_all_reaches_a_launcher_that_has_not_reported() {
+        let dir = std::env::temp_dir().join(format!("andromeda-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for set_before in [true, false] {
+            let (status, mut child) = stuck_launcher(&dir);
+            let kill = watch::Sender::new(set_before);
+            let mut killed = kill.subscribe();
+            let marker = tokio::spawn(async move {
+                // Mark it while `read_status` waits (the stand-in never
+                // writes, so the wait would otherwise last 10 s).
+                tokio::task::yield_now().await;
+                kill.send_replace(true);
+                kill
+            });
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_status(&status, &mut child, &mut killed),
+            )
+            .await
+            .expect("read_status did not watch the kill flag");
+            let _kill = marker.await.unwrap();
+            let Launch::Failed(failure, None) = outcome else {
+                panic!("the launch did not fail before reporting");
+            };
+            assert_eq!(failure.step, "killed");
+            let pid = child.id().unwrap();
+            let at = Placement { pid, cgroup: None };
+            let failed = launch_failed(&mut child, SpawnId::new(), &at, failure, None).await;
+            assert_eq!(failed.step, "killed");
+            assert_eq!(failed.exit_code, 125);
+            let status = child
+                .try_wait()
+                .unwrap()
+                .expect("the launcher was not reaped");
+            assert_eq!(status.signal(), Some(9));
+            std::fs::remove_file(dir.join("stuck.status")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

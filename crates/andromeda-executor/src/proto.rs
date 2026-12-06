@@ -718,8 +718,11 @@ pub struct ListOk {
 pub struct KillAllOk {
     pub accounts: Vec<Account>,
     pub killed_spawns: u32,
-    pub swept_pids: u32,
-    pub remaining: u32,
+    /// `None` when `/proc` cannot show the accounts' processes (not
+    /// readable, or mounted with `hidepid`): unknown, not zero.
+    pub swept_pids: Option<u32>,
+    /// `None` as for `swept_pids`.
+    pub remaining: Option<u32>,
     pub blocked: bool,
 }
 
