@@ -266,13 +266,21 @@ async fn spawn(
         .map_err(|err| (err.rule.to_owned(), err.message))?;
     let (out, mut frames) = mpsc::channel(32);
     let (done, _closed) = oneshot::channel();
+    // The retry after a failed join runs without a cgroup: it must not be
+    // given one again, or it fails at `cgroup` once more and is recorded
+    // as `spawn`, withdrawing everything instead of the delegation alone
+    // (#146 re-review).
+    let basis = process::Basis {
+        cgroups: base.cgroup.delegated && request.require.cgroup,
+        ..process::Basis::of(base)
+    };
     tokio::spawn(process::supervise(
         Arc::clone(state),
         request,
         profile,
         Sink::new(out, done),
         control_rx,
-        process::Basis::of(base),
+        basis,
     ));
     let mut deadline = tokio::time::Instant::now() + TIMEOUT;
     let mut killed = false;

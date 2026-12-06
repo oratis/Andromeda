@@ -434,6 +434,59 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     assert_eq!(result["after"], json!([]));
 }
 
+/// The #146 re-review: a selfcheck that cannot join its cgroup withdraws
+/// the delegation and nothing else. After startup the base's
+/// `cgroup.procs` is made read-only; the launcher, without
+/// `CAP_DAC_OVERRIDE`, can no longer move into a spawn's cgroup.
+#[test]
+fn a_failed_cgroup_join_withdraws_only_the_delegation() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    if caps["cgroup"]["delegated"] != json!(true) {
+        assert!(
+            std::env::var_os("ANDROMEDA_REQUIRE_CGROUP").is_none_or(|v| v != "1"),
+            "ANDROMEDA_REQUIRE_CGROUP=1 but the helper reports cgroups not delegated"
+        );
+        eprintln!("skipped: cgroups are not delegated here");
+        return;
+    }
+    let procs = PathBuf::from(format!(
+        "/sys/fs/cgroup/andromeda-test-{}/cgroup.procs",
+        std::process::id()
+    ));
+    std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for who in ["tool", "harness"] {
+        assert_eq!(
+            refreshed["selftest"][who]["failed"],
+            json!(["cgroup"]),
+            "{who}: {}",
+            refreshed["selftest"]
+        );
+    }
+    assert_eq!(refreshed["cgroup"]["delegated"], json!(false));
+    assert_eq!(
+        json!([
+            refreshed["uid_separation"],
+            refreshed["landlock"]["fs"],
+            refreshed["seccomp"]["available"]
+        ]),
+        json!([
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        "{refreshed}"
+    );
+}
+
 /// A selftest that cannot run confirms nothing: without the harness
 /// profile the harness selfcheck is refused, and the helper stops claiming
 /// UID separation, Landlock and seccomp (T06 §4.5.4).
@@ -878,6 +931,10 @@ fn client_scenarios() {
         Ok("caps") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             json!(client.hello().capabilities.clone().unwrap())
+        }),
+        Ok("refresh") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.capabilities(true).await.unwrap())
         }),
         _ => runtime.block_on(scenarios(socket)),
     };
