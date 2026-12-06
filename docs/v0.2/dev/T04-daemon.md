@@ -223,9 +223,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 的检查（F07 §4.3）、
     启动时的应用日志恢复（T08-8，#243 的 `recover()` 必须插在 `ensure_active` 之前：在任何东西读 LISA 域或视图之前）、出厂层更新（T08-14）。
     激活也还没有审计记录：`daemon.started` 写在第 8 步之前，首次启动写第 1 代、出厂层变了重新物化视图，审计里都看不到。
-  - **与 #219（T08-14，未合并）的接口冲突**：#219 把 `ensure_active` 的返回值改成 `Started {current, factory_update, unverified_update, overlay_dropped}`，
-    本节与 #219 后合并的那个在 `activate_generation` 处编译不过，由它改接。改接时第 8 步不能只取 `.current`：`unverified_update` 为真时要跑验证（T08 §4.8、T08-9），
-    `overlay_dropped` 有值时要通知 operator；否则一次丢掉了用户 overlay 的出厂层更新会在没人知道的情况下照常运行。代码在调用处留了同样的注释。
+  - **#219（T08-14）的 `Started`**：第 8 步取 `.current`。`unverified_update` 为真时应跑验证（T08 §4.8、T08-9），`overlay_dropped` 有值时应通知 operator。
+    验证要等重载端口接上（T04-11 第二部分），在那之前两者只在每次启动时写警告日志（`Started` 每次都从存储重新得出，所以不会因一次失败的启动而漏掉）；
+    验证与审计记录仍是第 8 步的待办，所以 `pending_steps` 仍含 8。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
   第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
   编译失败时先单独编译内置规则：单独也失败才是 `builtin_policy_invalid`（镜像缺陷）；否则是当前代际的 `generation_policy_invalid`（65，F07 §3.5），说明点名代际与文件，
