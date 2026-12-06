@@ -703,6 +703,9 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     if !rustix::process::geteuid().is_root() {
         return Err("must run as root".into());
     }
+    // CAP_SYS_ADMIN, where granted, is the apt worker's: out of the
+    // helper's effective set before it does anything (T06-18).
+    caps::lower_namespace().map_err(|err| format!("lowering CAP_SYS_ADMIN: {err}"))?;
     let meta = std::fs::metadata(config_path)
         .map_err(|err| format!("{}: {err}", config_path.display()))?;
     if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
@@ -802,6 +805,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     capabilities.root_package_manager = crate::proto::PackageManagerReport {
         mode,
         available: false,
+        anchors: crate::proto::AnchorMode::Detection,
         withdrawn: None,
     };
     if let Some(cgroups) = &cgroups {

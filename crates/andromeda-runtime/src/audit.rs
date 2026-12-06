@@ -1255,39 +1255,265 @@ impl AuditLog {
         Ok(chosen)
     }
 
-    /// Records with `seq > after_seq`, optionally of some kinds or one
-    /// session, at most `limit`, scanning at most `query_scan_max_records`.
-    /// Reads only up to the writer's published head, taken together with
-    /// the active segment so a rotation cannot split them. Blocking I/O:
-    /// run it on the blocking pool.
+    /// Records matching `q` (T03 §4.4.4): with `before_seq`, the newest
+    /// ones below it, newest first; otherwise those after `after_seq`,
+    /// oldest first. At most `limit`, scanning at most
+    /// `query_scan_max_records`. Reads only up to the writer's published
+    /// head, taken together with the active segment so a rotation cannot
+    /// split them. Blocking I/O: run it on the blocking pool.
     ///
     /// # Errors
     /// I/O errors or writer failures.
     pub async fn query(&self, q: &AuditQuery) -> Result<AuditPage, AuditError> {
-        let (active, limit_offset) = {
+        let (active, limit_offset, tail_seq) = {
             let r = self.rotation.lock().await;
             let heads = self.writer.heads().await?;
+            let head = heads.get(&LogId::new(AUDIT_LOG));
             (
                 r.active_first_seq,
-                heads.get(&LogId::new(AUDIT_LOG)).map_or(0, |h| h.offset),
+                head.map_or(0, |h| h.offset),
+                head.map_or(0, |h| h.seq),
             )
         };
-        scan_segments(
-            &self.dir,
-            q,
-            active,
-            limit_offset,
-            self.settings.query_scan_max_records,
-        )
+        let max = self.settings.query_scan_max_records;
+        let (dir, q) = (self.dir.clone(), q.clone());
+        // Up to `max` records read and parsed: never on the async threads
+        // (#226 review).
+        let mut page = tokio::task::spawn_blocking(move || {
+            if q.before_seq.is_some() {
+                scan_newest(&dir, &q, active, limit_offset, tail_seq, max)
+            } else {
+                scan_segments(&dir, &q, active, limit_offset, max)
+            }
+        })
+        .await
+        .map_err(|e| AuditError::Io {
+            path: self.dir.clone(),
+            source: std::io::Error::other(e),
+        })??;
+        page.tail_seq = tail_seq;
+        Ok(page)
+    }
+
+    /// What an export reads (T03-14): the directory, the active segment's
+    /// first sequence and how far into it the writer has published, taken
+    /// together as for [`AuditLog::query`].
+    ///
+    /// # Errors
+    /// Writer failures.
+    pub async fn published(&self) -> Result<Published, AuditError> {
+        let r = self.rotation.lock().await;
+        let heads = self.writer.heads().await?;
+        let head = heads.get(&LogId::new(AUDIT_LOG));
+        Ok(Published {
+            dir: self.dir.clone(),
+            active: r.active_first_seq,
+            active_end: head.map_or(0, |h| h.offset),
+        })
+    }
+
+    /// Wait until a record after `seq` is published, or `deadline`.
+    /// `true` when one is (also at once, when it already is); `false` at
+    /// the deadline or when the writer stops. Woken by the writer after
+    /// each batch it writes ([`Writer::written`]), never by polling.
+    ///
+    /// # Errors
+    /// Writer failures.
+    pub async fn wait_after(
+        &self,
+        seq: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, AuditError> {
+        // Subscribe before the first look: a write in between still wakes.
+        let mut written = self.writer.written();
+        loop {
+            written.borrow_and_update();
+            if self.tail_seq().await? > seq {
+                return Ok(true);
+            }
+            match tokio::time::timeout_at(deadline, written.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Ok(false),
+            }
+        }
+    }
+
+    /// The sequence of the last record the writer has acknowledged.
+    ///
+    /// # Errors
+    /// The writer stopped.
+    pub async fn tail_seq(&self) -> Result<u64, AuditError> {
+        Ok(self
+            .writer
+            .heads()
+            .await?
+            .get(&LogId::new(AUDIT_LOG))
+            .map_or(0, |h| h.seq))
     }
 }
 
+/// The published part of the audit log at one moment ([`AuditLog::published`]).
+#[derive(Debug, Clone)]
+pub struct Published {
+    dir: PathBuf,
+    active: u64,
+    active_end: u64,
+}
+
+impl Published {
+    /// Every published record from `from_seq` on, in order, with its line
+    /// as stored (without its LF): `f(record, line)` says whether to go on.
+    /// Blocking I/O.
+    ///
+    /// Nothing is skipped (#272 review): a line that is not a valid record,
+    /// is longer than [`chain::MAX_RECORD_BYTES`] (read no further than
+    /// that) or lacks its LF ends the walk with [`AuditError::ChainBroken`],
+    /// so an export never leaves a stored line out unnoticed. The chain
+    /// itself is not checked here: copied byte for byte, a break stays for
+    /// `audit verify` to find (F06 §3.5).
+    ///
+    /// # Errors
+    /// [`AuditError::ChainBroken`] as above; the segments cannot be read.
+    pub fn each_record(
+        &self,
+        from_seq: u64,
+        mut f: impl FnMut(&AuditRecord, &[u8]) -> bool,
+    ) -> Result<(), AuditError> {
+        let segments = list_segments(&self.dir)?;
+        for (i, (first, path)) in segments.iter().enumerate() {
+            if *first > self.active {
+                break;
+            }
+            if segments
+                .get(i + 1)
+                .is_some_and(|(next, _)| *next <= from_seq && *next <= self.active)
+            {
+                continue;
+            }
+            let readable = if *first == self.active {
+                self.active_end
+            } else {
+                u64::MAX
+            };
+            if !each_stored_record(path, *first, readable, from_seq, &mut f)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where quarantines resumed the chain (`resume_seq`, T03 §4.4.3): the
+    /// record there does not follow the one before it in sequence.
+    ///
+    /// # Errors
+    /// `anchors.jsonl` cannot be read.
+    pub fn quarantine_resumes(&self) -> Result<Vec<u64>, AuditError> {
+        Ok(read_anchors(&self.dir, false)?
+            .iter()
+            .filter_map(|a| match a {
+                Anchor::Marker(Marker::Quarantined { resume_seq, .. }) => Some(*resume_seq),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+/// One segment's records from `from_seq` for [`Published::each_record`],
+/// nothing skipped; `false` when `f` stopped the walk.
+fn each_stored_record(
+    path: &Path,
+    first: u64,
+    readable: u64,
+    from_seq: u64,
+    f: &mut impl FnMut(&AuditRecord, &[u8]) -> bool,
+) -> Result<bool, AuditError> {
+    #[derive(serde::Deserialize)]
+    struct Seq {
+        seq: u64,
+    }
+    let file = File::open(path).map_err(io(path))?;
+    let mut reader = BufReader::new(file.take(readable));
+    let mut line = Vec::new();
+    // The sequence the next line should carry, for the error.
+    let mut next = first;
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(record_window())
+            .read_until(b'\n', &mut line)
+            .map_err(io(path))?;
+        if n == 0 {
+            return Ok(true);
+        }
+        let broken = |seq: u64| AuditError::ChainBroken {
+            first_bad_seq: seq,
+            segment: path.to_owned(),
+        };
+        // Over-long, or cut short.
+        let Some(body) = line.strip_suffix(b"\n") else {
+            return Err(broken(next));
+        };
+        let Ok(Seq { seq }) = serde_json::from_slice::<Seq>(body) else {
+            return Err(broken(next));
+        };
+        next = seq.saturating_add(1);
+        if seq < from_seq {
+            continue;
+        }
+        // Parsing validates the record too.
+        let Ok(record) = serde_json::from_slice::<AuditRecord>(body) else {
+            return Err(broken(seq));
+        };
+        if !f(&record, body) {
+            return Ok(false);
+        }
+    }
+}
+
+/// What `GET /v2/audit` filters on (T03 §4.8); every field narrows.
 #[derive(Debug, Clone, Default)]
 pub struct AuditQuery {
+    /// Oldest first, after this sequence (ignored with `before_seq`).
     pub after_seq: u64,
+    /// Newest first, below this sequence (`u64::MAX`: from the tail).
+    pub before_seq: Option<u64>,
+    /// Exact kinds, or prefixes written `call.*`.
     pub kinds: Vec<String>,
     pub session: Option<SessionId>,
+    pub principal: Option<Principal>,
+    pub call: Option<CallId>,
+    pub change: Option<ChangeId>,
+    pub generation: Option<GenerationId>,
+    /// `ts >= since`.
+    pub since: Option<DateTime<Utc>>,
+    /// `ts < until`.
+    pub until: Option<DateTime<Utc>>,
     pub limit: usize,
+}
+
+impl AuditQuery {
+    fn kind_matches(&self, kind: &str) -> bool {
+        self.kinds.is_empty()
+            || self.kinds.iter().any(|k| match k.strip_suffix(".*") {
+                Some(prefix) => kind
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('.')),
+                None => k == kind,
+            })
+    }
+
+    /// Whether `r` passes every filter.
+    #[must_use]
+    pub fn matches(&self, r: &AuditRecord) -> bool {
+        self.kind_matches(&r.kind)
+            && self.session.is_none_or(|s| r.session == Some(s))
+            && self.principal.is_none_or(|p| r.principal == p)
+            && self.call.is_none_or(|c| r.call == Some(c))
+            && self.change.is_none_or(|c| r.change == Some(c))
+            && self.generation.is_none_or(|g| r.generation == Some(g))
+            && self.since.is_none_or(|t| r.ts >= t)
+            && self.until.is_none_or(|t| r.ts < t)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1295,8 +1521,135 @@ pub struct AuditPage {
     pub records: Vec<AuditRecord>,
     /// Continue from here when the page was cut short by the scan bound or the limit.
     pub next_after_seq: Option<u64>,
+    /// The same for a newest-first page.
+    pub next_before_seq: Option<u64>,
+    /// The page ended because the scan bound was reached, not the limit.
+    pub scan_limit_hit: bool,
+    /// The last acknowledged record when the page was read.
+    pub tail_seq: u64,
 }
 
+/// One segment's complete lines, up to `readable` bytes: `f` sees each
+/// line's sequence (read without parsing the rest) and the line, and says
+/// whether to go on.
+fn each_line(
+    path: &Path,
+    readable: u64,
+    mut f: impl FnMut(u64, &[u8]) -> bool,
+) -> Result<(), AuditError> {
+    #[derive(serde::Deserialize)]
+    struct Seq {
+        seq: u64,
+    }
+    let file = File::open(path).map_err(io(path))?;
+    let mut reader = BufReader::new(file.take(readable));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).map_err(io(path))?;
+        if n == 0 || line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        let body = &line[..line.len() - 1];
+        let Ok(Seq { seq }) = serde_json::from_slice::<Seq>(body) else {
+            continue;
+        };
+        if !f(seq, body) {
+            return Ok(());
+        }
+    }
+}
+
+/// Newest first below `q.before_seq`: segments from the newest back.
+/// Within a segment only the newest records the scan bound still allows
+/// are considered (sequences are dense, so the window below `before` is
+/// known before reading); older lines are skipped on their sequence alone.
+/// When the bound stops the walk, the cursor is the lowest sequence
+/// considered, so a page that found nothing still continues (#226 review).
+/// `before` is capped just above `tail`, the newest published record: a
+/// cursor past it would put the window above every record, and the walk
+/// would skip the segment as if it were scanned (#226 re-review).
+fn scan_newest(
+    dir: &Path,
+    q: &AuditQuery,
+    active: u64,
+    active_end: u64,
+    tail: u64,
+    max_scan: u64,
+) -> Result<AuditPage, AuditError> {
+    let mut before = q.before_seq.unwrap_or(u64::MAX).min(tail.saturating_add(1));
+    let limit = q.limit.max(1);
+    let segments = list_segments(dir)?;
+    let mut out: Vec<AuditRecord> = Vec::new();
+    let mut scanned = 0_u64;
+    let mut lowest = None;
+    let mut hit = false;
+    for (first, path) in segments.iter().rev() {
+        if *first > active || *first >= before {
+            continue;
+        }
+        let readable = if *first == active {
+            active_end
+        } else {
+            u64::MAX
+        };
+        let budget = max_scan - scanned;
+        // `before` is at most one past the newest record, so it is where
+        // this segment's records end.
+        let end = before;
+        let window = end.saturating_sub(budget).max(*first);
+        let mut found: std::collections::VecDeque<AuditRecord> = std::collections::VecDeque::new();
+        each_line(path, readable, |seq, line| {
+            if seq >= end {
+                return false;
+            }
+            if seq < window {
+                return true;
+            }
+            let Ok(r) = serde_json::from_slice::<AuditRecord>(line) else {
+                return true;
+            };
+            scanned += 1;
+            lowest = Some(lowest.map_or(seq, |l: u64| l.min(seq)));
+            if q.matches(&r) {
+                found.push_back(r);
+                if found.len() > limit - out.len() {
+                    found.pop_front();
+                }
+            }
+            true
+        })?;
+        out.extend(found.into_iter().rev());
+        if out.len() >= limit {
+            break;
+        }
+        if scanned >= max_scan {
+            hit = window > *first || segments.iter().any(|(f, _)| f < first);
+            break;
+        }
+        before = *first;
+    }
+    let next_before_seq = if out.len() >= limit {
+        out.last().map(|r| r.seq)
+    } else if hit {
+        lowest
+    } else {
+        None
+    };
+    Ok(AuditPage {
+        records: out,
+        next_after_seq: None,
+        next_before_seq,
+        scan_limit_hit: hit,
+        tail_seq: 0,
+    })
+}
+
+/// Oldest first after `q.after_seq`. Whole segments before the cursor are
+/// skipped; within one, lines up to the cursor are passed over on their
+/// sequence alone, so a filtered follower woken by each batch parses only
+/// what is new (#226 re-review), though it still reads the segment from
+/// its start.
 fn scan_segments(
     dir: &Path,
     q: &AuditQuery,
@@ -1305,9 +1658,11 @@ fn scan_segments(
     max_scan: u64,
 ) -> Result<AuditPage, AuditError> {
     let segments = list_segments(dir)?;
+    let limit = q.limit.max(1);
     let mut records = Vec::new();
     let mut scanned = 0_u64;
-    let mut last_seq;
+    let mut last_seq = q.after_seq;
+    let mut stopped = false;
     for (i, (first, path)) in segments.iter().enumerate() {
         if *first > active {
             break;
@@ -1318,43 +1673,43 @@ fn scan_segments(
         {
             continue;
         }
-        let file = File::open(path).map_err(io(path))?;
         let readable = if *first == active {
             active_end
         } else {
             u64::MAX
         };
-        let mut reader = BufReader::new(file.take(readable));
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line).map_err(io(path))?;
-            if n == 0 || line.last() != Some(&b'\n') {
-                break;
+        each_line(path, readable, |seq, line| {
+            if seq <= q.after_seq {
+                return true;
             }
-            let Ok(record) = serde_json::from_slice::<AuditRecord>(&line[..line.len() - 1]) else {
-                continue;
+            let Ok(record) = serde_json::from_slice::<AuditRecord>(line) else {
+                return true;
             };
-            if record.seq <= q.after_seq {
-                continue;
-            }
             scanned += 1;
             last_seq = record.seq;
-            let kind_ok = q.kinds.is_empty() || q.kinds.contains(&record.kind);
-            let session_ok = q.session.is_none_or(|s| record.session == Some(s));
-            if kind_ok && session_ok {
+            if q.matches(&record) {
                 records.push(record);
             }
-            if records.len() >= q.limit.max(1) || scanned >= max_scan {
-                return Ok(AuditPage {
-                    records,
-                    next_after_seq: Some(last_seq),
-                });
-            }
+            stopped = records.len() >= limit || scanned >= max_scan;
+            !stopped
+        })?;
+        if stopped {
+            return Ok(AuditPage {
+                scan_limit_hit: records.len() < limit,
+                records,
+                next_after_seq: Some(last_seq),
+                next_before_seq: None,
+                tail_seq: 0,
+            });
         }
     }
+    // The end: a follower continues after the last record read, matching
+    // or not, so it never reads the same unmatched records again.
     Ok(AuditPage {
         records,
-        next_after_seq: None,
+        next_after_seq: (last_seq > q.after_seq).then_some(last_seq),
+        next_before_seq: None,
+        scan_limit_hit: false,
+        tail_seq: 0,
     })
 }
