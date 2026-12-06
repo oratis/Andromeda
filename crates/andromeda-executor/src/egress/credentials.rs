@@ -10,6 +10,8 @@ use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::envbuild::ProxyUrl;
@@ -17,6 +19,9 @@ use crate::proto::SpawnId;
 
 /// Most concurrent tunnels one credential may hold.
 pub const MAX_TUNNELS: u32 = 64;
+/// Most concurrent tunnels of all credentials together, so a few
+/// executions cannot exhaust `andromedad`'s descriptors (#158 review).
+pub const MAX_TUNNELS_TOTAL: u32 = 256;
 
 /// Whose credential it is; the user name's prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +80,11 @@ struct Entry {
     holder: Holder,
     active: u32,
     stats: EgressStats,
+    /// Bytes this credential may still carry (`Budget.egress_bytes`);
+    /// `None` is unlimited.
+    byte_limit: Option<u64>,
+    /// Dropped with the entry: every open tunnel of the credential ends.
+    alive: watch::Sender<()>,
 }
 
 /// Every live credential.
@@ -92,19 +102,16 @@ impl fmt::Debug for CredentialTable {
     }
 }
 
-/// 32 random bytes, hex: the workspace's CSPRNG is `uuid`'s v4 generator.
+/// 32 bytes, hex. The workspace's CSPRNG is `uuid`'s v4 generator, which
+/// fills 122 of a UUID's 128 bits from the OS; three of them (366 random
+/// bits) through SHA-256 give the 256 bits §4.9.3 states (#158 review: two
+/// UUIDs gave 244).
 fn password() -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = Vec::with_capacity(48);
-    while bytes.len() < 48 {
-        bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+    let mut hasher = Sha256::new();
+    for _ in 0..3 {
+        hasher.update(Uuid::new_v4().as_bytes());
     }
-    bytes
-        .iter()
-        .take(32)
-        .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 0x0f)]])
-        .map(char::from)
-        .collect()
+    andromeda_core::encoding::hex::encode(&hasher.finalize())
 }
 
 /// Equal in time independent of where the inputs first differ.
@@ -121,14 +128,29 @@ fn same(a: &str, b: &str) -> bool {
 pub struct Lease<'a> {
     table: &'a CredentialTable,
     user: String,
+    alive: watch::Receiver<()>,
 }
 
 impl Lease<'_> {
-    /// Count bytes carried for this credential.
-    pub fn add_bytes(&self, bytes: u64) {
-        if let Some(entry) = self.table.lock().get_mut(&self.user) {
-            entry.stats.bytes = entry.stats.bytes.saturating_add(bytes);
+    /// Count bytes as they are carried, so a tunnel that ends in an error
+    /// keeps what it carried (#158 review). `false` when the tunnel must
+    /// end: the credential was revoked or its byte limit is used up.
+    #[must_use]
+    pub fn add_bytes(&self, bytes: u64) -> bool {
+        match self.table.lock().get_mut(&self.user) {
+            Some(entry) => {
+                entry.stats.bytes = entry.stats.bytes.saturating_add(bytes);
+                entry
+                    .byte_limit
+                    .is_none_or(|limit| entry.stats.bytes < limit)
+            }
+            None => false,
         }
+    }
+
+    /// Resolves when the credential is revoked.
+    pub async fn revoked(&mut self) {
+        while self.alive.changed().await.is_ok() {}
     }
 }
 
@@ -169,13 +191,37 @@ impl CredentialTable {
                 },
                 active: 0,
                 stats: EgressStats::default(),
+                byte_limit: None,
+                alive: watch::Sender::new(()),
             },
         );
         url
     }
 
-    /// Void the credential of `spawn_id` and return its counters. Open
-    /// tunnels are not cut: they end with the process.
+    /// Limit the bytes the credential of `spawn_id` may carry, for the
+    /// session's `Budget.egress_bytes` (§4.9.3): once reached, its tunnels
+    /// end and new requests get `403` (`egress_budget`).
+    pub fn set_byte_limit(&self, kind: CredentialKind, spawn_id: SpawnId, limit: Option<u64>) {
+        let user = format!("{}-{spawn_id}", kind.prefix());
+        if let Some(entry) = self.lock().get_mut(&user) {
+            entry.byte_limit = limit;
+        }
+    }
+
+    /// Whether the credential of `user` has used up its byte limit.
+    #[must_use]
+    pub fn over_budget(&self, user: &str) -> bool {
+        self.lock().get(user).is_some_and(|entry| {
+            entry
+                .byte_limit
+                .is_some_and(|limit| entry.stats.bytes >= limit)
+        })
+    }
+
+    /// Void the credential of `spawn_id` and return its counters. Its open
+    /// tunnels end too (#158 review: they used to run on after the process
+    /// was gone, uncounted); bytes in flight at that moment, at most one
+    /// buffer per direction, are not counted.
     pub fn revoke(&self, kind: CredentialKind, spawn_id: SpawnId) -> EgressStats {
         let user = format!("{}-{spawn_id}", kind.prefix());
         self.lock()
@@ -192,12 +238,14 @@ impl CredentialTable {
         same(&entry.password, password).then(|| entry.holder.clone())
     }
 
-    /// Take a tunnel slot, at most [`MAX_TUNNELS`] per credential.
+    /// Take a tunnel slot, at most [`MAX_TUNNELS`] per credential and
+    /// [`MAX_TUNNELS_TOTAL`] in all.
     #[must_use]
     pub fn lease(&self, user: &str) -> Option<Lease<'_>> {
         let mut entries = self.lock();
+        let total: u32 = entries.values().map(|e| e.active).sum();
         let entry = entries.get_mut(user)?;
-        if entry.active >= MAX_TUNNELS {
+        if entry.active >= MAX_TUNNELS || total >= MAX_TUNNELS_TOTAL {
             return None;
         }
         entry.active += 1;
@@ -205,7 +253,14 @@ impl CredentialTable {
         Some(Lease {
             table: self,
             user: user.to_owned(),
+            alive: entry.alive.subscribe(),
         })
+    }
+
+    /// How many credentials are live.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.lock().len()
     }
 
     /// The counters of a live credential.
@@ -244,7 +299,7 @@ mod tests {
         assert!(table.authenticate(&user, "").is_none());
         assert!(table.authenticate(&format!("svc-{id}"), password).is_none());
         let lease = table.lease(&user).unwrap();
-        lease.add_bytes(10);
+        assert!(lease.add_bytes(10));
         table.denied(&user);
         drop(lease);
         assert_eq!(
@@ -279,7 +334,57 @@ mod tests {
     }
 
     #[test]
+    fn all_credentials_together_hold_at_most_256_tunnels() {
+        let table = CredentialTable::default();
+        let listen = "127.0.0.1:7780".parse().unwrap();
+        let mut leases = Vec::new();
+        let mut users = Vec::new();
+        for _ in 0..(MAX_TUNNELS_TOTAL / MAX_TUNNELS) {
+            let id = SpawnId::new();
+            table.issue(CredentialKind::Exec, id, EgressGrant::Any, listen);
+            users.push(format!("exec-{id}"));
+        }
+        for user in &users {
+            leases.extend((0..MAX_TUNNELS).map(|_| table.lease(user).unwrap()));
+        }
+        let id = SpawnId::new();
+        table.issue(CredentialKind::Exec, id, EgressGrant::Any, listen);
+        assert!(table.lease(&format!("exec-{id}")).is_none());
+        leases.pop();
+        assert!(table.lease(&format!("exec-{id}")).is_some());
+    }
+
+    /// Bytes count as they flow and stop the tunnel at the byte limit; a
+    /// revoked credential ends its tunnels.
+    #[tokio::test]
+    async fn byte_limits_and_revocation_end_tunnels() {
+        let table = CredentialTable::default();
+        let id = SpawnId::new();
+        table.issue(
+            CredentialKind::Exec,
+            id,
+            EgressGrant::Any,
+            "127.0.0.1:7780".parse().unwrap(),
+        );
+        let user = format!("exec-{id}");
+        table.set_byte_limit(CredentialKind::Exec, id, Some(100));
+        let mut lease = table.lease(&user).unwrap();
+        assert!(lease.add_bytes(60));
+        assert!(!table.over_budget(&user));
+        assert!(!lease.add_bytes(60));
+        assert!(table.over_budget(&user));
+        let revoked = tokio::time::timeout(std::time::Duration::from_millis(50), lease.revoked());
+        assert!(revoked.await.is_err(), "not revoked yet");
+        assert_eq!(table.revoke(CredentialKind::Exec, id).bytes, 120);
+        tokio::time::timeout(std::time::Duration::from_secs(1), lease.revoked())
+            .await
+            .unwrap();
+        assert!(!lease.add_bytes(1));
+    }
+
+    #[test]
     fn passwords_differ() {
         assert_ne!(password(), password());
+        assert_eq!(password().len(), 64);
     }
 }

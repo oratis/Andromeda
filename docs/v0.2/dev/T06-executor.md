@@ -587,25 +587,32 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | `harness-*` | T02 `harness_egress_hosts`：当前代际 harness 清单声明的主机（T08 V9，含 T11 的通道主机），加上该姿态下没有模板对 `@egress` 要求确认时的当前代际 `[[egress]]`（个人姿态不加，T02 §9 第 14 条）∪ 存活 harness 信封里来源为 `Approval` 的 `Network` 授权；随代际与信封变化刷新 |
 | `svc-*` | 当前代际 `[[egress]]` |
 
-- **检查顺序**：主机按 T02 `hosts.rs` 归一化 → `deny_host`（Ring 0 + Ring 1）→ 授权匹配（精确 / 后缀；代理请求的端口总是显式的：`CONNECT` 自带，绝对 URI 缺省 80）→ 在 `andromedad` 内解析 DNS → 任一解析结果命中 `deny_host`（T02 `denied_address`）即拒绝 → 任一解析结果落在回环、链路本地、`169.254.169.254`、`fd00:ec2::254`、RFC 1918、ULA、组播、`0.0.0.0/8` 即拒绝（授权条目本身就是该 IP 字面量时除外）→ 只连接已检查过的地址（防 DNS 重绑定）。拒绝时返回 `403`，响应体 `{"error":"forbidden","message":"…","details":{"host":"…","rule":"…"}}`。
-- **限额**：每个凭据并发隧道 ≤ 64；字节数按会话计入 `Budget.egress_bytes`（T03、T05）；拒绝次数写进 `exec.finished.egress`。
+- **检查顺序**：主机按 T02 `hosts.rs` 归一化 → `deny_host`（Ring 0 + Ring 1）→ 授权匹配（精确 / 后缀；代理请求的端口总是显式的：`CONNECT` 自带，绝对 URI 缺省 80）→ 在 `andromedad` 内解析 DNS → 每个解析结果再对 `deny_host` 判一次（T02 的 `denied_address`）→ 任一解析结果不是公网单播地址（与 T05 的 `is_public_unicast` 同一判断：回环、链路本地、RFC 1918、ULA、组播、`0.0.0.0/8`、文档与基准网段、保留网段，以及 NAT64、6to4、SIIT、Teredo 等内嵌 IPv4 的形式）即拒绝，授权条目本身就是该 IP 字面量时除外；云元数据地址（T05 的 `METADATA_ADDRESSES`）连这个例外也没有 → 只连接已检查过的地址（防 DNS 重绑定）。拒绝时返回 `403`，响应体 `{"error":"forbidden","message":"…","details":{"host":"…","rule":"…"}}`。
+- **限额**：每个凭据并发隧道 ≤ 64，所有凭据合计 ≤ 256；字节数按会话计入 `Budget.egress_bytes`（T03、T05）；拒绝次数写进 `exec.finished.egress`。
 
 实现（T06-11，[`egress/`](../../../crates/andromeda-executor/src/egress/mod.rs)）：
 
 - **共用监听口**：本 crate 不开监听。T05 的监听器读到请求行后调用 `egress::route(line)`：`CONNECT` 或带 `http://`、`https://` 的绝对 URI 归出网代理，其余归模型网关。归代理的连接连同已读到的字节交给 `EgressProxy::handle(stream, read)`。
-- **凭据**：`CredentialTable` 只在内存里，口令为 32 字节随机数的十六进制，比较与时间无关，`Debug` 输出不含口令。`ExecService` 为 `allowlist` 与 `full` 的执行签发 `exec-<id>`：授权的 `allowlist` 取 `AuthorizedExecute.egress_hosts`（T03 存下的信封 `Network` 授权快照）；operator 的 `allowlist` 每次请求按当前代际判定（`EgressGrant::Live`）；`full` 放行任意主机。凭据在启动失败与执行结束时作废，计数写进 `exec.finished.egress`。`svc-*` 与 `harness-*` 由 T04 在派生服务与 LISA 时以同一个表签发。
-- **判定**：主机归一化、`deny_host` 与授权匹配由 `andromedad` 实现的 `EgressPolicy` 完成（用 T02 的 `hosts.rs`），本 crate 不依赖 T02。授权条目本身是 IP 字面量时，`Decision::Allow { literal }` 带上它，只有这个地址可以落在禁止的网段里。
-- **地址与 DNS**：解析在 `andromedad` 内完成，任一结果落在禁止网段即拒绝（`rule = "forbidden_address"`），只连接检查过的地址。禁止网段是回环、RFC 1918、链路本地（含 `169.254.169.254`）、`100.64.0.0/10`、ULA（含 `fd00:ec2::254`）、组播、广播、`0.0.0.0/8`；IPv4 映射与兼容的 IPv6 地址按其中的 IPv4 判断。
-- **转发**：`CONNECT` 回 `200 Connection Established` 后双向转发。绝对 URI 改写为 origin-form 转发，去掉 `Proxy-*` 与逐跳头，并加 `Connection: close`，每个连接只处理一个请求。`https://` 的绝对 URI 回 400：HTTPS 走 `CONNECT`。
-- **状态码**：凭据缺失或不符回 407；策略拒绝或地址禁止回 403（响应体如上）；超过 64 条隧道回 429；解析或连接失败回 502；请求头畸形或超过 16 KiB 回 400。
+- **凭据**：`CredentialTable` 只在内存里，口令为 32 字节的十六进制：三个 v4 UUID（各 122 位来自操作系统的随机数）经 SHA-256 得到，确实是 256 位（#158 review：此前两个 UUID 只有 244 位）。比较与时间无关，`CredentialTable` 与 `ProxyUrl` 的 `Debug` 输出都不含口令。`ExecService` 为 `allowlist` 与 `full` 的执行签发 `exec-<id>`：授权的 `allowlist` 取 `AuthorizedExecute.egress_hosts`（T03 存下的信封 `Network` 授权快照）；operator 的 `allowlist` 每次请求按当前代际判定（`EgressGrant::Live`）；`full` 放行任意主机。凭据在启动失败与执行结束时作废，计数写进 `exec.finished.egress`；执行的凭据由 `Job` 持有，`Job` 被丢弃（包括 panic 展开）时同样作废（#158 review）。`exec.started.network.allow_hosts` 是快照里的主机数，`full` 与按当前代际判定时为 `null`，没有凭据时为 0。`svc-*` 与 `harness-*` 由 T04 在派生服务与 LISA 时以同一个表签发。
+- **判定**：主机归一化、`deny_host` 与授权匹配由 `andromedad` 实现的 `EgressPolicy` 完成（用 T02 的 `hosts.rs`），本 crate 不依赖 T02。代理先把 IP 字面量换成规范写法（`::ffff:a.b.c.d` → `a.b.c.d`）再交给 `decide`。授权条目本身是 IP 字面量时，`Decision::Allow { literal }` 带上它，只有这个地址可以落在禁止的网段里。`EgressPolicy::deny_address(addr, port)` 对每个解析结果（同样规范化）判 `deny_host`，`andromedad` 用 T02 的 `denied_address` 实现（#158 review：此前解析结果从不对照 `deny_host`，`evil.example` 的 A 记录、`CONNECT 3405803783:443` 这种 `getaddrinfo` 认而 Rust 不认的数字写法、`[::ffff:a.b.c.d]` 都能绕过）。
+- **地址与 DNS**：解析在 `andromedad` 内完成，先判 `deny_host`（`rule` 为命中的规则），再判禁止网段（`rule = "forbidden_address"`），只连接检查过的地址。禁止网段与 T05 的 `is_public_unicast` 相同，[`egress/addr.rs`](../../../crates/andromeda-executor/src/egress/addr.rs) 是一份拷贝（本 crate 不依赖网关），[`tests/egress_addr_parity.rs`](../../../crates/andromeda-executor/tests/egress_addr_parity.rs) 把网关的源文件编进测试、逐个样本比对两边。云元数据地址即使授权条目是这个字面量也拒绝。
+- **超时**：请求头 10 秒（它在认证之前读）；解析 10 秒，超时回 504；隧道两个方向都 300 秒没有数据即关闭。
+- **计数与作废**：隧道每转发一块（16 KiB 以内）就计入字节数，连接以错误结束也不丢已转发的部分。凭据作废时它的隧道随即关闭（之前任其运行到进程结束、且不再计数）；作废那一刻每个方向至多一块在途数据不计入。`CredentialTable::set_byte_limit` 给凭据设字节上限，供 `Budget.egress_bytes` 使用：用完后隧道关闭，新请求回 403（`egress_budget`）。由 T03/T05 在签发后按会话剩余预算设置（尚未接入）。
+- **转发**：`CONNECT` 回 `200 Connection Established` 后双向转发。绝对 URI 改写为 origin-form 转发，`Host` 换成 URI 里的主机（RFC 9112 §3.2.2），去掉 `Proxy-*` 与逐跳头，并加 `Connection: close`，每个连接只处理一个请求。请求行或头里出现单独的 CR 或 LF 回 400，否则它们会被原样转发、在上游被当作换行。`https://` 的绝对 URI 回 400：HTTPS 走 `CONNECT`。
+- **状态码**：凭据缺失或不符回 407；策略拒绝、地址禁止或字节预算用完回 403（响应体如上）；超过 64 条隧道（或合计 256 条）回 429；解析或连接失败回 502，解析超时回 504；请求头 10 秒内没读完回 408；请求头畸形或超过 16 KiB 回 400。
+- **与 T05 监听器的关系**：T05 的监听器上限是 64 个连接。交给出网代理的连接若仍计入这 64 个，一次执行就能占满 7780，模型网关随之饿死。交接之后应不再计入（或代理另有上限，即上面的 256），由 T05 在接入时处理。
 - **测试**：[`tests/egress.rs`](../../../crates/andromeda-executor/tests/egress.rs) 在回环上跑真实的 TCP，覆盖：
   - 407：没有凭据、凭据不符、凭据已作废；
   - 隧道到达源站并计数；
   - 绝对 URI 的转发不带代理头；
   - 403：策略拒绝、解析到私网、解析结果里混入私网地址（防重绑定）、未授予的私网 IP 字面量；
-  - 400：畸形请求。
+  - 403 `deny_host`：名字解析到被拒的公网地址、`getaddrinfo` 的数字写法、IPv4 映射字面量；
+  - 403 `forbidden_address`：NAT64 指向私网、经字面量授权的元数据地址；
+  - 502（解析出错）、429（隧道满）、403（字节预算用完）、400（请求头超过 16 KiB）；
+  - 作废凭据会关闭它正在运行的隧道，已转发的字节已经计入；
+  - 400 与 407 分开断言：畸形请求带凭据是 400，不带凭据先是 407。
 
-  [`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs) 覆盖凭据的签发、注入与作废。
+  [`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs) 覆盖凭据的签发、注入与作废，`full` 得到 `Any`、operator 的 `allowlist` 得到 `Live`，以及凭据签发之后启动被拒（调用已被消费）时凭据随即作废。
 
 #### 4.9.4 包过滤规则（`pf`）
 

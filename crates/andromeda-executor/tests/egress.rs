@@ -16,21 +16,31 @@ use andromeda_executor::proto::SpawnId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Allows `allowed.test` and the loopback literal (as a deliberate grant of
-/// that IP); refuses everything else as `not_granted`.
+/// A public address a `deny_host` rule names.
+const DENIED: &str = "198.41.0.4";
+
+/// Allows the test names, the public denied address and the loopback and
+/// metadata literals (as deliberate grants of those IPs); refuses
+/// everything else as `not_granted`. `deny_host` (`ring0_deny`) names
+/// [`DENIED`].
 struct Policy;
 
 impl EgressPolicy for Policy {
     fn decide(&self, _: &Holder, host: &str, _: u16) -> Decision {
         match host {
-            "127.0.0.1" => Decision::Allow {
-                literal: Some("127.0.0.1".parse().unwrap()),
+            "127.0.0.1" | "169.254.169.254" => Decision::Allow {
+                literal: Some(host.parse().unwrap()),
             },
-            "allowed.test" | "rebind.test" | "private.test" => Decision::Allow { literal: None },
+            "allowed.test" | "rebind.test" | "private.test" | "evil.test" | "nat64.test"
+            | "error.test" | "3324575748" | DENIED => Decision::Allow { literal: None },
             _ => Decision::Deny {
                 rule: "not_granted".into(),
             },
         }
+    }
+
+    fn deny_address(&self, addr: IpAddr, _: u16) -> Option<String> {
+        (addr == DENIED.parse::<IpAddr>().unwrap()).then(|| "ring0_deny".to_owned())
     }
 }
 
@@ -41,12 +51,18 @@ struct Fake;
 
 impl Resolver for Fake {
     fn resolve(&self, host: &str, port: u16) -> BoxFut<'_, io::Result<Vec<SocketAddr>>> {
+        let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), port);
         let answer: Vec<SocketAddr> = match host {
-            "private.test" => vec![SocketAddr::new("10.0.0.1".parse().unwrap(), port)],
-            "rebind.test" => vec![
-                SocketAddr::new("93.184.216.34".parse().unwrap(), port),
-                SocketAddr::new("127.0.0.1".parse().unwrap(), port),
-            ],
+            "private.test" => vec![at("10.0.0.1")],
+            "rebind.test" => vec![at("93.184.216.34"), at("127.0.0.1")],
+            // A name whose A record is a denied public address, and the
+            // numeric spelling getaddrinfo turns into it.
+            "evil.test" | "3324575748" => vec![at(DENIED)],
+            // NAT64 on an IPv6-only host reaches 10.0.0.5.
+            "nat64.test" => vec![at("64:ff9b::a00:5")],
+            "error.test" => {
+                return Box::pin(async { Err(io::Error::other("SERVFAIL")) });
+            }
             _ => vec![],
         };
         Box::pin(async move { Ok(answer) })
@@ -210,13 +226,22 @@ async fn absolute_uris_are_forwarded_without_proxy_headers() {
         s.origin,
         auth(&s.user, &s.password)
     );
-    let out = exchange(s.proxy, &head, b"").await;
+    let out = exchange(
+        s.proxy,
+        &head.replace(&format!("Host: {}", s.origin), "Host: elsewhere.test"),
+        b"",
+    )
+    .await;
     assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
     let seen = s.seen.lock().unwrap().clone();
     let request = &seen[0];
     assert!(
-        request.starts_with("GET /path?q=1 HTTP/1.1\r\n"),
+        request.starts_with(&format!("GET /path?q=1 HTTP/1.1\r\nHost: {}\r\n", s.origin)),
         "{request}"
+    );
+    assert!(
+        !request.contains("elsewhere.test"),
+        "the URI's authority wins: {request}"
     );
     assert!(
         !request.to_ascii_lowercase().contains("proxy-"),
@@ -252,18 +277,127 @@ async fn refusals_are_403_with_the_rule_and_are_counted() {
     let _: IpAddr = s.origin.ip();
 }
 
+/// The #158 review, blocker 1: `deny_host` applies to what a name resolves
+/// to, to the numeric spelling `getaddrinfo` accepts, and to an
+/// IPv4-mapped literal. Blocker 2: NAT64 to a private address. And no
+/// grant reaches the cloud metadata address.
+#[tokio::test]
+async fn resolved_and_literal_addresses_meet_deny_host_and_the_ranges() {
+    let s = setup().await;
+    let ask = |host: &str| {
+        format!(
+            "CONNECT {host}:443 HTTP/1.1\r\n{}\r\n",
+            auth(&s.user, &s.password)
+        )
+    };
+    for host in ["evil.test", "3324575748", "[::ffff:198.41.0.4]", DENIED] {
+        let out = exchange(s.proxy, &ask(host), b"").await;
+        assert!(out.starts_with("HTTP/1.1 403"), "{host}: {out}");
+        assert!(out.contains(r#""rule":"ring0_deny""#), "{host}: {out}");
+    }
+    for host in ["nat64.test", "169.254.169.254", "[::ffff:169.254.169.254]"] {
+        let out = exchange(s.proxy, &ask(host), b"").await;
+        assert!(out.starts_with("HTTP/1.1 403"), "{host}: {out}");
+        assert!(
+            out.contains(r#""rule":"forbidden_address""#),
+            "{host}: {out}"
+        );
+    }
+}
+
+/// The #158 review, minor 3: a resolver error is `502`, a full tunnel
+/// table `429`, a used-up byte budget `403`, a head over 16 KiB `400`.
+#[tokio::test]
+async fn resolver_errors_slots_budgets_and_large_heads() {
+    let s = setup().await;
+    let ask = |host: &str| {
+        format!(
+            "CONNECT {host}:443 HTTP/1.1\r\n{}\r\n",
+            auth(&s.user, &s.password)
+        )
+    };
+    let out = exchange(s.proxy, &ask("error.test"), b"").await;
+    assert!(out.starts_with("HTTP/1.1 502"), "{out}");
+
+    let leases: Vec<_> = (0..andromeda_executor::egress::credentials::MAX_TUNNELS)
+        .map(|_| s.table.lease(&s.user).unwrap())
+        .collect();
+    let out = exchange(s.proxy, &ask("allowed.test"), b"").await;
+    assert!(out.starts_with("HTTP/1.1 429"), "{out}");
+    drop(leases);
+
+    let id: SpawnId = s.user.strip_prefix("exec-").unwrap().parse().unwrap();
+    s.table.set_byte_limit(CredentialKind::Exec, id, Some(0));
+    let out = exchange(s.proxy, &ask("allowed.test"), b"").await;
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+    assert!(out.contains(r#""rule":"egress_budget""#), "{out}");
+    s.table.set_byte_limit(CredentialKind::Exec, id, None);
+
+    let big = format!(
+        "CONNECT allowed.test:443 HTTP/1.1\r\n{}X-Pad: {}\r\n\r\n",
+        auth(&s.user, &s.password),
+        "a".repeat(20 * 1024)
+    );
+    let out = exchange(s.proxy, &big, b"").await;
+    assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+}
+
+/// The #158 review, minor 2: revoking a credential ends its open tunnels,
+/// and the bytes they carried are already counted.
+#[tokio::test]
+async fn revoking_a_credential_ends_its_tunnels() {
+    let s = setup().await;
+    // An origin that echoes and never closes.
+    let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_addr = hold.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = hold.accept().await.unwrap();
+        let mut buf = [0_u8; 64];
+        while let Ok(n) = socket.read(&mut buf).await {
+            if n == 0 || socket.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending::<()>().await;
+    });
+    let mut socket = TcpStream::connect(s.proxy).await.unwrap();
+    let head = format!(
+        "CONNECT {hold_addr} HTTP/1.1\r\n{}\r\n",
+        auth(&s.user, &s.password)
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0_u8; 256];
+    while !seen.ends_with(b"ping") {
+        let n = socket.read(&mut buf).await.unwrap();
+        assert_ne!(n, 0, "{}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&buf[..n]);
+    }
+    let id: SpawnId = s.user.strip_prefix("exec-").unwrap().parse().unwrap();
+    let stats = s.table.revoke(CredentialKind::Exec, id);
+    assert_eq!(stats.bytes, 8, "4 bytes each way, counted before the end");
+    let end = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut buf));
+    assert_eq!(end.await.unwrap().unwrap(), 0, "the tunnel was closed");
+}
+
+/// Each malformed request gets exactly `400`; without a credential the
+/// same request is `407` first (#158 review: both used to be accepted).
 #[tokio::test]
 async fn malformed_requests_get_400() {
     let s = setup().await;
-    for head in [
-        "CONNECT nohostport HTTP/1.1\r\n".to_owned(),
-        format!("GET https://x/ HTTP/1.1\r\n{}", auth(&s.user, &s.password)),
-        "GARBAGE\r\n".to_owned(),
+    let with = auth(&s.user, &s.password);
+    for line in [
+        "CONNECT nohostport HTTP/1.1",
+        "CONNECT a:b:443 HTTP/1.1",
+        "GET https://x/ HTTP/1.1",
+        "GET http://user@x/ HTTP/1.1",
     ] {
-        let out = exchange(s.proxy, &format!("{head}\r\n"), b"").await;
-        assert!(
-            out.starts_with("HTTP/1.1 400") || out.starts_with("HTTP/1.1 407"),
-            "{head}: {out}"
-        );
+        let out = exchange(s.proxy, &format!("{line}\r\n{with}\r\n"), b"").await;
+        assert!(out.starts_with("HTTP/1.1 400"), "{line}: {out}");
+        let out = exchange(s.proxy, &format!("{line}\r\n\r\n"), b"").await;
+        assert!(out.starts_with("HTTP/1.1 407"), "{line}: {out}");
     }
+    let out = exchange(s.proxy, "GARBAGE\r\n\r\n", b"").await;
+    assert!(out.starts_with("HTTP/1.1 400"), "{out}");
 }

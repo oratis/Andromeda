@@ -5,10 +5,12 @@
 //! bytes already read, origin-form requests (`/…`) stay with the gateway.
 //!
 //! Order of checks: credentials (`407`) → the policy (host normalization,
-//! `deny_host`, the credential's grant; `403`) → a tunnel slot (`429`) →
-//! DNS inside `andromedad` → every resolved address outside the forbidden
-//! ranges unless the grant names that IP literal (`403`) → connect only to
-//! the checked addresses (no second resolution: no DNS rebinding).
+//! `deny_host`, the credential's grant; `403`) → the byte budget (`403`) →
+//! a tunnel slot (`429`) → DNS inside `andromedad` → every resolved address
+//! against `deny_host` and outside the forbidden ranges, the latter unless
+//! the grant names that IP literal (`403`; the cloud metadata addresses
+//! even then) → connect only to the checked addresses (no second
+//! resolution: no DNS rebinding).
 
 use std::fmt::Write as _;
 use std::io;
@@ -20,14 +22,24 @@ use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::addr::is_forbidden;
-use super::credentials::{CredentialTable, Holder};
+use super::addr::{is_forbidden, is_metadata};
+use super::credentials::{CredentialTable, Holder, Lease};
 use crate::backend::BoxFut;
 
 /// Largest request head (request line and headers).
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// How long connecting to the destination may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the request head may take to arrive; it is read before the
+/// credential is checked (#158 review).
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long name resolution may take.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A tunnel with no traffic either way for this long is closed.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bytes copied per read in a tunnel, and so the most a revocation can
+/// leave uncounted per direction.
+const CHUNK: usize = 16 * 1024;
 
 /// Who handles a request on the shared listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +85,11 @@ pub enum Decision {
 /// generation and envelopes).
 pub trait EgressPolicy: Send + Sync {
     fn decide(&self, holder: &Holder, host: &str, port: u16) -> Decision;
+    /// The `deny_host` rule (Ring 0 or Ring 1) one resolved address hits
+    /// on `port`, if any: T02's `denied_address`. Called for every address
+    /// before connecting, so a granted name, or any name under `full`,
+    /// cannot reach an address a rule denies (#158 review).
+    fn deny_address(&self, addr: IpAddr, port: u16) -> Option<String>;
 }
 
 /// Name resolution, replaceable in tests.
@@ -143,6 +160,11 @@ async fn read_head<S: AsyncRead + Unpin>(
 fn parse_head(bytes: &[u8]) -> Option<Head> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.split("\r\n");
+    // A lone CR or LF inside a line would be forwarded as is and read as a
+    // line break upstream (#158 review).
+    if text.split("\r\n").any(|line| line.contains(['\r', '\n'])) {
+        return None;
+    }
     let mut first = lines.next()?.split(' ');
     let (method, target, version) = (first.next()?, first.next()?, first.next()?);
     if first.next().is_some() || !version.starts_with("HTTP/1.") {
@@ -281,12 +303,75 @@ async fn respond<S: AsyncWrite + Unpin>(
     stream.shutdown().await
 }
 
+/// An IP literal host in its canonical form (`::ffff:a.b.c.d` becomes
+/// `a.b.c.d`), so the policy sees one spelling; names are left alone.
+fn canonical_host(host: &str) -> String {
+    host.parse::<IpAddr>()
+        .map_or_else(|_| host.to_owned(), |ip| ip.to_canonical().to_string())
+}
+
+/// The `Host` header for an absolute URI's authority: a proxy replaces
+/// whatever the client sent (RFC 9112 §3.2.2).
+fn host_header(host: &str, port: u16) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == 80 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Copy both ways, counting bytes as they pass, until both sides close,
+/// either side fails, nothing moves for [`IDLE_TIMEOUT`], the credential is
+/// revoked or its byte limit is used up (#158 review).
+async fn tunnel<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
+    upstream: &mut TcpStream,
+    lease: &mut Lease<'_>,
+) {
+    let mut up = vec![0_u8; CHUNK];
+    let mut down = vec![0_u8; CHUNK];
+    let (mut client_open, mut upstream_open) = (true, true);
+    while client_open || upstream_open {
+        let carried = tokio::select! {
+            read = client.read(&mut up), if client_open => match read {
+                Ok(0) => {
+                    client_open = false;
+                    upstream.shutdown().await.map(|()| 0)
+                }
+                Ok(n) => upstream.write_all(&up[..n]).await.map(|()| n),
+                Err(err) => Err(err),
+            },
+            read = upstream.read(&mut down), if upstream_open => match read {
+                Ok(0) => {
+                    upstream_open = false;
+                    client.shutdown().await.map(|()| 0)
+                }
+                Ok(n) => client.write_all(&down[..n]).await.map(|()| n),
+                Err(err) => Err(err),
+            },
+            () = tokio::time::sleep(IDLE_TIMEOUT) => return,
+            () = lease.revoked() => return,
+        };
+        match carried {
+            Ok(n) if lease.add_bytes(n as u64) => {}
+            _ => return,
+        }
+    }
+}
+
 fn forbidden(host: &str, rule: &str, message: &str) -> serde_json::Value {
     json!({"error": "forbidden", "message": message, "details": {"host": host, "rule": rule}})
 }
 
-/// Hop-by-hop and proxy headers are not forwarded.
+/// Hop-by-hop and proxy headers are not forwarded; `Host` is replaced by
+/// the URI's authority.
 const DROPPED: &[&str] = &[
+    "host",
     "proxy-authorization",
     "proxy-connection",
     "connection",
@@ -320,7 +405,11 @@ impl EgressProxy {
         mut stream: S,
         read: Vec<u8>,
     ) -> io::Result<()> {
-        let Some((head_bytes, rest)) = read_head(&mut stream, read).await? else {
+        let head = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut stream, read)).await;
+        let Ok(head) = head else {
+            return respond(&mut stream, "408 Request Timeout", &[], None).await;
+        };
+        let Some((head_bytes, rest)) = head? else {
             return respond(&mut stream, "400 Bad Request", &[], None).await;
         };
         let Some(head) = parse_head(&head_bytes) else {
@@ -340,6 +429,7 @@ impl EgressProxy {
         let Some((host, port, path)) = destination(&head) else {
             return respond(&mut stream, "400 Bad Request", &[], None).await;
         };
+        let host = canonical_host(&host);
         let refuse = |rule: &str, message: &str| {
             self.credentials.denied(&holder.user);
             forbidden(&host, rule, message)
@@ -351,28 +441,21 @@ impl EgressProxy {
                 return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
             }
         };
-        let Some(lease) = self.credentials.lease(&holder.user) else {
-            return respond(&mut stream, "429 Too Many Requests", &[], None).await;
-        };
-        let addresses = match host.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => match self.resolver.resolve(&host, port).await {
-                Ok(addresses) if !addresses.is_empty() => addresses,
-                _ => return respond(&mut stream, "502 Bad Gateway", &[], None).await,
-            },
-        };
-        // Every answer must pass: one private address among public ones is
-        // how rebinding attacks start.
-        if addresses
-            .iter()
-            .any(|a| is_forbidden(a.ip()) && literal != Some(a.ip()))
-        {
-            let body = refuse(
-                "forbidden_address",
-                "the destination resolves to a forbidden address",
-            );
+        if self.credentials.over_budget(&holder.user) {
+            let body = refuse("egress_budget", "the egress byte budget is used up");
             return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
         }
+        let Some(mut lease) = self.credentials.lease(&holder.user) else {
+            return respond(&mut stream, "429 Too Many Requests", &[], None).await;
+        };
+        let addresses = match self.checked_addresses(&host, port, literal).await {
+            Ok(addresses) => addresses,
+            Err(Refused::Status(status)) => return respond(&mut stream, status, &[], None).await,
+            Err(Refused::Rule(rule, message)) => {
+                let body = refuse(&rule, message);
+                return respond(&mut stream, "403 Forbidden", &[], Some(body)).await;
+            }
+        };
         let mut upstream = None;
         for address in &addresses {
             if let Ok(Ok(connected)) =
@@ -392,23 +475,86 @@ impl EgressProxy {
                     .await?;
             }
             Some(path) => {
-                let mut forwarded = format!("{} {path} {}\r\n", head.method, head.version);
-                for (name, value) in &head.headers {
-                    if !DROPPED.iter().any(|d| name.eq_ignore_ascii_case(d)) {
-                        let _ = write!(forwarded, "{name}: {value}\r\n");
-                    }
-                }
-                forwarded.push_str("Connection: close\r\n\r\n");
+                let forwarded = forwarded_head(&head, &path, &host, port);
                 upstream.write_all(forwarded.as_bytes()).await?;
             }
         }
         upstream.write_all(&rest).await?;
-        let carried = tokio::io::copy_bidirectional(&mut stream, &mut upstream)
-            .await
-            .map_or(0, |(up, down)| up.saturating_add(down));
-        lease.add_bytes(carried.saturating_add(rest.len() as u64));
+        if lease.add_bytes(rest.len() as u64) {
+            tunnel(&mut stream, &mut upstream, &mut lease).await;
+        }
         Ok(())
     }
+
+    /// Resolve `host` (an IP literal stands for itself) and check every
+    /// answer: `deny_host` first, so a name that resolves to a denied
+    /// address, or a numeric spelling the resolver turns into one, is
+    /// refused by that rule; then the forbidden ranges, unless the grant
+    /// names that literal, and the metadata addresses always. One bad
+    /// answer among good ones is how rebinding attacks start, so every
+    /// answer must pass.
+    async fn checked_addresses(
+        &self,
+        host: &str,
+        port: u16,
+        literal: Option<IpAddr>,
+    ) -> Result<Vec<SocketAddr>, Refused> {
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => {
+                match tokio::time::timeout(RESOLVE_TIMEOUT, self.resolver.resolve(host, port)).await
+                {
+                    Ok(Ok(addresses)) if !addresses.is_empty() => addresses,
+                    Ok(_) => return Err(Refused::Status("502 Bad Gateway")),
+                    Err(_) => return Err(Refused::Status("504 Gateway Timeout")),
+                }
+            }
+        };
+        let addresses: Vec<SocketAddr> = addresses
+            .into_iter()
+            .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()))
+            .collect();
+        if let Some(rule) = addresses
+            .iter()
+            .find_map(|a| self.policy.deny_address(a.ip(), port))
+        {
+            return Err(Refused::Rule(
+                rule,
+                "the destination resolves to a denied address",
+            ));
+        }
+        if addresses
+            .iter()
+            .any(|a| is_metadata(a.ip()) || (is_forbidden(a.ip()) && literal != Some(a.ip())))
+        {
+            return Err(Refused::Rule(
+                "forbidden_address".to_owned(),
+                "the destination resolves to a forbidden address",
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+/// Why [`EgressProxy::checked_addresses`] refused.
+enum Refused {
+    /// Answer with this status and no body.
+    Status(&'static str),
+    /// `403` with the rule and message.
+    Rule(String, &'static str),
+}
+
+/// An absolute-form request rewritten to origin-form for the upstream.
+fn forwarded_head(head: &Head, path: &str, host: &str, port: u16) -> String {
+    let mut forwarded = format!("{} {path} {}\r\n", head.method, head.version);
+    let _ = write!(forwarded, "Host: {}\r\n", host_header(host, port));
+    for (name, value) in &head.headers {
+        if !DROPPED.iter().any(|d| name.eq_ignore_ascii_case(d)) {
+            let _ = write!(forwarded, "{name}: {value}\r\n");
+        }
+    }
+    forwarded.push_str("Connection: close\r\n\r\n");
+    forwarded
 }
 
 #[cfg(test)]
@@ -462,5 +608,18 @@ mod tests {
         assert_eq!(d("GET https://example.com/ HTTP/1.1"), None);
         assert!(parse_head(b"GET / HTTP/2\r\n\r\n").is_none());
         assert!(parse_head(b"GET / HTTP/1.1\r\nBad Header: x\r\n\r\n").is_none());
+        // A lone LF or CR inside the request line or a value.
+        assert!(parse_head(b"GET / HTTP/1.1\nX: y\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\nX: a\nInjected: b\r\n\r\n").is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn literal_hosts_have_one_spelling() {
+        assert_eq!(canonical_host("::ffff:93.184.216.34"), "93.184.216.34");
+        assert_eq!(canonical_host("2001:DB8::1"), "2001:db8::1");
+        assert_eq!(canonical_host("Example.com"), "Example.com");
+        assert_eq!(host_header("2001:db8::1", 8080), "[2001:db8::1]:8080");
+        assert_eq!(host_header("example.com", 80), "example.com");
     }
 }
