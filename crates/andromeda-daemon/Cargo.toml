@@ -23,6 +23,7 @@ andromeda-core.workspace = true
 andromeda-executor.workspace = true
 # Service manifests (T04 §4.6); `packages.toml` for `andromeda-init --apply-apt` (T04 §4.11).
 andromeda-harness.workspace = true
+andromeda-lisa.workspace = true
 # The secret store and its endpoints at startup step 10 (T05-3).
 andromeda-gateway.workspace = true
 andromeda-policy.workspace = true

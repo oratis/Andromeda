@@ -51,7 +51,7 @@ use tokio::time::Instant;
 
 use crate::config;
 
-type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Ready this long, the backoff starts again from its first step.
 pub const READY_RESET: Duration = Duration::from_secs(60);
@@ -323,12 +323,58 @@ impl ServiceAudit for AuditLog {
     }
 }
 
-/// Builds the spawn request for a service (the boot sequence supplies one
-/// that knows the posture, the helper's capabilities and LISA's
-/// environment, T11).
-pub trait ServiceRequests: Send + Sync + 'static {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest;
+/// Why a spawn request could not be built for one attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// Something the request needs is not there yet (the model gateway for
+    /// LISA's environment): retried at the longest backoff, not counted as
+    /// a crash, like an unreachable helper.
+    Unavailable(String),
+    /// The request would be wrong (an environment T11 refuses): a failed
+    /// attempt, counted toward the crash loop.
+    Refused(String),
+    /// It cannot succeed as things are installed (T11 §4.2.4 P1: not the
+    /// locked LISA or Node): `failed` at once with the reason, no retries,
+    /// until an operator restarts it. Not a crash loop, so not safe mode.
+    Fatal(String),
 }
+
+/// Builds the spawn request for each start of a service (the boot sequence
+/// supplies one that knows the posture and LISA's environment, T11, which
+/// is new for every start).
+pub trait ServiceRequests: Send + Sync + 'static {
+    /// # Errors
+    /// The request cannot be built for this attempt.
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>>;
+
+    /// An attempt of `service` ended, however (exited, stopped, failed, or
+    /// never spawned after its request was built): what the request issued
+    /// for it can go (T11 §4.2.2: LISA's gateway token is revoked when LISA
+    /// stops). Best effort, and called when nothing was issued too.
+    fn ended(&self, _service: &ServiceManifest) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Why step 13 registers a service without starting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parked {
+    /// Safe mode holds it (F07 §3.3): listed `failed`, started only by an
+    /// operator's restart.
+    Held,
+    /// An emergency stop is in force (T04 §4.9): listed `stopped`, started
+    /// by the resume.
+    Stopped,
+}
+
+/// [`ServiceStatus::detail`] of a service safe mode holds.
+pub const HELD_DETAIL: &str = "held by safe mode: an operator's restart starts it";
+/// [`ServiceStatus::detail`] of a service parked by an emergency stop.
+pub const STOPPED_DETAIL: &str = "an emergency stop is in force";
 
 /// The plain request of T06 §4.3.4 for a service: `kind = service`,
 /// `label = service:<name>`, the manifest's program, arguments, directory
@@ -348,7 +394,20 @@ pub struct BasicRequests {
 const SERVICE_WALL_SECONDS: u32 = 14_400;
 
 impl ServiceRequests for BasicRequests {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
+        let request = self.plain(service, spawn_id);
+        Box::pin(async move { Ok(request) })
+    }
+}
+
+impl BasicRequests {
+    /// The request T06 §4.3.4 describes for `service`.
+    #[must_use]
+    pub fn plain(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
         let (account, default_profile) = match service.account {
             ServiceAccount::Harness => (Account::Harness, "service-lisa"),
             ServiceAccount::Tool => (Account::Tool, "desktop"),
@@ -409,6 +468,21 @@ pub struct LastExit {
     pub signal: Option<String>,
 }
 
+/// A critical service that reached `Failed` (F07 §3.3): what safe mode
+/// records in its marker (F07 §5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriticalFailure {
+    pub service: String,
+    /// Restarts counted in the crash window.
+    pub restarts: usize,
+    pub window_seconds: u64,
+    /// The last run's exit code or signal, when it started and the helper
+    /// reported its end.
+    pub last_exit: Option<(Option<i32>, Option<String>)>,
+    /// Why the last attempt failed.
+    pub reason: String,
+}
+
 /// One service as `GET /v2/services` shows it (the fields F06 §3.3 has
 /// that the supervisor knows; CPU and memory come with the cgroup reader).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -443,7 +517,10 @@ struct Shared {
     crash_window: Duration,
     commands: BTreeMap<String, mpsc::Sender<Command>>,
     order: Vec<String>,
-    critical: broadcast::Sender<String>,
+    critical: broadcast::Sender<CriticalFailure>,
+    /// Made before any service task runs, so the first listener misses
+    /// nothing (#314 review).
+    first_critical: StdMutex<Option<broadcast::Receiver<CriticalFailure>>>,
 }
 
 impl Shared {
@@ -478,6 +555,8 @@ struct Service {
     /// Why this service is never started (a probe that would read a
     /// kernel directory).
     refused: Option<String>,
+    /// Registered but not started until a restart.
+    parked: Option<Parked>,
 }
 
 /// A run in which the program started.
@@ -511,6 +590,8 @@ enum End {
     Restart(Option<Ran>),
     /// An audit record could not be written; the program was stopped.
     AuditFailed(Option<Ran>),
+    /// The request can never succeed as installed ([`RequestError::Fatal`]).
+    Fatal(String),
 }
 
 /// What to do after an attempt.
@@ -545,6 +626,35 @@ impl Supervisor {
         cfg: &SupervisorConfig,
         logs_dir: &Path,
     ) -> Result<Self, ManifestError> {
+        Self::start_parked(
+            services,
+            deployment_profile,
+            launch,
+            requests,
+            audit,
+            cfg,
+            logs_dir,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// [`Supervisor::start`], with the services in `parked` registered but
+    /// not started (step 13: safe mode's held services, everything during
+    /// an emergency stop). A restart starts one.
+    ///
+    /// # Errors
+    /// As [`Supervisor::start`].
+    #[allow(clippy::too_many_arguments)] // `start`'s, and what is parked
+    pub fn start_parked(
+        services: Vec<ServiceManifest>,
+        deployment_profile: &str,
+        launch: &Arc<dyn Launch>,
+        requests: &Arc<dyn ServiceRequests>,
+        audit: &Arc<dyn ServiceAudit>,
+        cfg: &SupervisorConfig,
+        logs_dir: &Path,
+        parked: &BTreeMap<String, Parked>,
+    ) -> Result<Self, ManifestError> {
         // Validated as a whole, then filtered, so a dependency that only
         // exists under another profile is not an error here.
         start_order(&services)?;
@@ -560,7 +670,7 @@ impl Supervisor {
             .into_iter()
             .map(|s| (s.name.as_str().to_owned(), s))
             .collect();
-        let (critical, _) = broadcast::channel(16);
+        let (critical, first_critical) = broadcast::channel(16);
         let mut commands = BTreeMap::new();
         let mut receivers = BTreeMap::new();
         let mut states = BTreeMap::new();
@@ -582,6 +692,7 @@ impl Supervisor {
             commands,
             order: order.clone(),
             critical,
+            first_critical: StdMutex::new(Some(first_critical)),
         });
         for name in &order {
             let spec = by_name.remove(name).unwrap_or_else(|| unreachable!());
@@ -608,6 +719,7 @@ impl Supervisor {
                 commands: receivers.remove(name).unwrap_or_else(|| unreachable!()),
                 shared: Arc::clone(&shared),
                 refused,
+                parked: parked.get(name.as_str()).copied(),
             };
             tokio::spawn(service.run());
         }
@@ -662,10 +774,16 @@ impl Supervisor {
         }
     }
 
-    /// Names of critical services that reached `Failed` (safe mode, T04-12).
+    /// Critical services that reached `Failed`, for safe mode (T04-12).
     #[must_use]
-    pub fn critical_failures(&self) -> broadcast::Receiver<String> {
-        self.shared.critical.subscribe()
+    pub fn critical_failures(&self) -> broadcast::Receiver<CriticalFailure> {
+        // The first listener gets the receiver made before any task ran.
+        self.shared
+            .first_critical
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| self.shared.critical.subscribe())
     }
 }
 
@@ -821,7 +939,21 @@ impl Service {
         }
         let mut window: VecDeque<Instant> = VecDeque::new();
         let mut step = 0usize;
-        let mut next = Next::Start;
+        let mut next = match self.parked.take() {
+            None => Next::Start,
+            Some(Parked::Held) => {
+                self.set(ServiceState::Failed, |s| {
+                    s.detail = Some(HELD_DETAIL.into());
+                });
+                Next::Park
+            }
+            Some(Parked::Stopped) => {
+                self.set(ServiceState::Stopped, |s| {
+                    s.detail = Some(STOPPED_DETAIL.into());
+                });
+                Next::Park
+            }
+        };
         loop {
             if matches!(next, Next::Park) {
                 match self.commands.recv().await {
@@ -897,10 +1029,20 @@ impl Service {
             s.next_restart_in_ms = None;
             s.detail = None;
         });
-        let request = self.requests.request(&self.spec, SpawnId::new());
+        let request = match self.requests.request(&self.spec, SpawnId::new()).await {
+            Ok(request) => request,
+            Err(RequestError::Unavailable(why)) => return End::Unavailable(why),
+            Err(RequestError::Refused(why)) => {
+                return End::Failed {
+                    ran: None,
+                    error: format!("the request was refused: {why}"),
+                };
+            }
+            Err(RequestError::Fatal(why)) => return End::Fatal(why),
+        };
         let mut process = match self.launch.spawn(request).await {
             Ok(p) => p,
-            Err(e) => return End::Unavailable(e),
+            Err(e) => return End::Unavailable(format!("the helper is unavailable: {e}")),
         };
         let timeout = Duration::from_secs(u64::from(self.spec.ready.timeout_seconds));
         let start_deadline = Instant::now() + timeout;
@@ -1017,17 +1159,34 @@ impl Service {
                 s.detail = Some("the helper did not report the exit".into());
             }
         });
-        self.audit(
-            "service.exited",
-            json!({
-                "code": exit.and_then(|e| e.code),
-                "signal": exit.and_then(|e| e.signal.clone()),
-                "oom_kill": exit.is_some_and(|e| e.oom_kill),
-                "ready": ran.ready_for.is_some(),
-                "next": next,
-            }),
-        )
-        .await
+        let mut data = json!({
+            "code": exit.and_then(|e| e.code),
+            "signal": exit.and_then(|e| e.signal.clone()),
+            "oom_kill": exit.is_some_and(|e| e.oom_kill),
+            "ready": ran.ready_for.is_some(),
+            "next": next,
+        });
+        if next == "failed" && self.spec.critical {
+            // F07 §4.3 step 1: this failure puts the kernel in safe mode.
+            data["safe_mode"] = json!(true);
+        }
+        self.audit("service.exited", data).await
+    }
+
+    /// [`RequestError::Fatal`]: `failed` at once, audited, not retried.
+    async fn fatal(&mut self, reason: String) -> Next {
+        let audited = self
+            .audit(
+                "service.exited",
+                json!({"started": false, "next": "failed", "detail": reason}),
+            )
+            .await;
+        self.set(ServiceState::Failed, |s| s.detail = Some(reason));
+        if audited.is_ok() {
+            Next::Park
+        } else {
+            self.audit_down()
+        }
     }
 
     /// Park after an audit failure: never run unaudited.
@@ -1042,7 +1201,9 @@ impl Service {
     /// Decide what follows an attempt (T04 §4.6), writing exactly one
     /// `service.exited` for a run that started.
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
+        self.requests.ended(&self.spec).await;
         let (ran, reason) = match end {
+            End::Fatal(reason) => return self.fatal(reason).await,
             End::Stopped { ran, ack } => {
                 let audited = match &ran {
                     Some(r) => self.exited(r, "stopped").await,
@@ -1094,9 +1255,7 @@ impl Service {
                     .await;
             }
             End::Unavailable(error) => {
-                return self
-                    .retry_uncounted(format!("the helper is unavailable: {error}"))
-                    .await;
+                return self.retry_uncounted(error).await;
             }
             End::Refused { code, message } => (None, format!("refused ({code}): {message}")),
             End::Failed { ran, error } => (ran, error),
@@ -1162,16 +1321,15 @@ impl Service {
         }
         if window.len() >= self.cfg.crash_max as usize {
             self.set(ServiceState::Exited, |_| {});
-            let audited = match &ran {
-                Some(r) => self.exited(r, "failed").await,
+            let audited = if let Some(r) = &ran {
+                self.exited(r, "failed").await
+            } else {
                 // Never started: the transition itself is the record.
-                None => {
-                    self.audit(
-                        "service.exited",
-                        json!({"started": false, "next": "failed", "detail": reason}),
-                    )
-                    .await
+                let mut data = json!({"started": false, "next": "failed", "detail": reason});
+                if self.spec.critical {
+                    data["safe_mode"] = json!(true);
                 }
+                self.audit("service.exited", data).await
             };
             let restarts = window.len();
             self.set(ServiceState::Failed, |s| {
@@ -1179,7 +1337,16 @@ impl Service {
                 s.detail = Some(format!("crash loop: {reason}"));
             });
             if self.spec.critical {
-                let _ = self.shared.critical.send(self.name.clone());
+                let _ = self.shared.critical.send(CriticalFailure {
+                    service: self.name.clone(),
+                    restarts,
+                    window_seconds: self.cfg.crash_window.as_secs(),
+                    last_exit: ran
+                        .as_ref()
+                        .and_then(|r| r.exit.as_ref())
+                        .map(|e| (e.code, e.signal.clone())),
+                    reason,
+                });
             }
             return if audited.is_ok() {
                 Next::Park

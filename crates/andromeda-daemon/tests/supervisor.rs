@@ -313,6 +313,26 @@ async fn a_service_starts_logs_and_stops() {
     assert_eq!(r.audit.0.lock().unwrap()[1].1["next"], "stopped");
 }
 
+/// The first listener of `critical_failures` hears a failure that came
+/// before it listened: its receiver was made before any service task ran
+/// (#314 review: safe mode's `watch` subscribes after `start`).
+#[tokio::test]
+async fn the_first_critical_listener_misses_nothing() {
+    let fake = Fake::new(Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    });
+    let r = start(
+        vec![service("svc", "critical = true\n")],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("failed", || state(&r, "svc").state == ServiceState::Failed).await;
+    let mut critical = r.sup.critical_failures();
+    let failure = critical.try_recv().expect("the failure before listening");
+    assert_eq!(failure.service, "svc");
+}
+
 /// A crashing service backs off; reaching the restart limit within the
 /// window makes it `Failed`, and a critical one is reported for safe mode.
 /// An operator restart starts it again with a fresh window.
@@ -350,7 +370,24 @@ async fn a_crash_loop_fails_and_an_operator_restart_recovers() {
     let s = state(&r, "svc");
     assert_eq!(s.restarts_in_window, 3);
     assert!(s.detail.unwrap().contains("crash loop"));
-    assert_eq!(critical.recv().await.unwrap(), "svc");
+    let failure = critical.recv().await.unwrap();
+    assert_eq!(failure.service, "svc");
+    assert_eq!(
+        (failure.restarts, failure.window_seconds, failure.last_exit),
+        (3, 60, Some((Some(1), None)))
+    );
+    // T04-12 (F07 §4.3 step 1): the failing exit says it enters safe mode;
+    // the restarts before it do not.
+    let flags: Vec<bool> = r
+        .audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k == "service.exited")
+        .map(|(_, d)| d["safe_mode"] == true)
+        .collect();
+    assert_eq!(flags, [false, false, false, true]);
     // The log rotated (8 bytes) and kept two old files, never three.
     let log = r.logs.path().join("svc.log");
     assert!(Path::new(&format!("{}.1", log.display())).exists());
@@ -824,4 +861,65 @@ async fn restarts_leave_the_count_as_the_window_slides() {
     assert_eq!(s.state, ServiceState::Ready);
     assert_eq!(s.restarts_in_window, 0);
     r.sup.stop_all().await;
+}
+
+/// T04-12: the supervisor's critical failures put the kernel in safe mode
+/// (`safe_mode::watch`): a critical service's crash loop writes the
+/// marker for it, and its failing exit says `safe_mode`; a non-critical
+/// service's crash loop does neither.
+#[tokio::test]
+async fn a_critical_crash_loop_enters_safe_mode() {
+    use andromeda_daemon::safe_mode::{Generations, NoRollback, OnDisk, SafeMode, load, watch};
+    let fake = Fake::new(Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    });
+    let r = start(
+        vec![service("svc", "critical = true\n"), service("plain", "")],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("safe-mode");
+    let safe = SafeMode::load(
+        marker.clone(),
+        Arc::clone(&r.audit) as Arc<dyn ServiceAudit>,
+    );
+    let g = andromeda_core::GenerationId::new(1).unwrap();
+    let _watching = watch(
+        safe.clone(),
+        r.sup.critical_failures(),
+        Arc::new(move || Generations {
+            current: g,
+            good: Some(g),
+        }),
+        Arc::new(NoRollback),
+    );
+    wait_for("both failed", || {
+        state(&r, "svc").state == ServiceState::Failed
+            && state(&r, "plain").state == ServiceState::Failed
+    })
+    .await;
+    wait_for("the marker", || marker.exists()).await;
+    let OnDisk::Present(m) = load(&marker) else {
+        panic!("no marker")
+    };
+    assert_eq!((m.service.as_str(), m.restarts), ("svc", 3));
+    assert!(safe.health().active);
+    assert_eq!(r.audit.count("safe_mode.entered"), 1);
+    let failing: Vec<bool> = r
+        .audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, d)| k == "service.exited" && d["next"] == "failed")
+        .map(|(_, d)| d["safe_mode"] == true)
+        .collect();
+    assert_eq!(failing.len(), 2, "one failing exit each");
+    assert_eq!(
+        failing.iter().filter(|f| **f).count(),
+        1,
+        "only the critical one"
+    );
 }
