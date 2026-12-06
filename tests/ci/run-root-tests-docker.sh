@@ -30,6 +30,8 @@ docker run --rm \
     # from skipping too.
     export ANDROMEDA_TEST_EXPECT=docker ANDROMEDA_TEST_SUMMARY=/summary
     export ANDROMEDA_REQUIRE_LANDLOCK=1
+    # Debian with apt: the root apt channel tests (T06-17) must run here.
+    export ANDROMEDA_REQUIRE_APT=1
     cargo test -p andromeda-executor --locked -- --test-threads=1
   ' || status=$?
 echo "asserted groups:"

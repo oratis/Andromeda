@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 pub use frame::{
     Direction, Frame, FrameDecoder, FrameError, FrameType, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD,
-    MAX_FRAME_LEN, ReadFrameError, read_frame, write_frame,
+    MAX_FRAME_LEN, ReadFrameError, StreamMode, read_frame, read_frame_in, write_frame,
 };
 pub use validate::{
     HARD_MAX_MEMORY_BYTES, HARD_MAX_PROCESSES, HARD_MAX_SECONDS, MAX_ENV_BYTES, MAX_ENV_ENTRIES,
@@ -70,13 +70,21 @@ macro_rules! string_enum {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(self.as_str())
             }
         }
     };
 }
+
+mod apt;
+
+pub use apt::{
+    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
+    IntegrityFinding, MAX_APT_PACKAGES, PackageManagerMode, PackageManagerReport, PreflightFinding,
+    PrivilegedFile, debian_package_name, proxy_port,
+};
 
 string_enum! {
     /// Role a connection declares in its `hello`.
@@ -100,9 +108,107 @@ string_enum! {
     pub enum OnDisconnect { Kill => "kill", Detach => "detach" }
 }
 
-string_enum! {
-    /// How a standard stream is connected.
-    pub enum StdioMode { Null => "null", Pipe => "pipe" }
+/// How a standard stream is connected.
+///
+/// `Pty` is the spawn's terminal, not a choice per stream: a plan that
+/// names it names the same terminal for all three streams, and its wire
+/// form `{"pty":{"rows":…,"cols":…}}` replaces the three stream modes
+/// (T06 §4.3.4). On the wire a stream mode is only `"null"` or `"pipe"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StdioMode {
+    Null,
+    Pipe,
+    /// A new pseudo-terminal of this size in character cells; both in
+    /// `1..=`[`MAX_PTY_CELLS`].
+    Pty {
+        rows: u16,
+        cols: u16,
+    },
+}
+
+impl StdioMode {
+    /// The wire spelling of a stream mode; `None` for `Pty`, which only
+    /// exists as a whole plan.
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Null => Some("null"),
+            Self::Pipe => Some("pipe"),
+            Self::Pty { .. } => None,
+        }
+    }
+}
+
+impl Serialize for StdioMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.as_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => Err(serde::ser::Error::custom(
+                "a terminal is a stdio plan, not the mode of one stream",
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StdioMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "null" => Ok(Self::Null),
+            "pipe" => Ok(Self::Pipe),
+            other => Err(serde::de::Error::unknown_variant(other, &["null", "pipe"])),
+        }
+    }
+}
+
+/// Largest terminal dimension, in rows or columns (T06 §4.3.4).
+pub const MAX_PTY_CELLS: u16 = 4096;
+
+/// Keyboard input frames (`0x06` to the helper) a client may have sent and
+/// not yet seen answered by `pty_written` (T06 §4.3.6). The helper refuses
+/// one more (`invalid_request`, H1) after hanging the terminal up; it
+/// never drops input.
+pub const PTY_INPUT_WINDOW: usize = 4;
+
+/// A terminal size in character cells: the `pty` of a stdio plan and the
+/// `resize` message. Both values are in `1..=`[`MAX_PTY_CELLS`]; anything
+/// else fails to decode (`invalid_request`, H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawPtySize")]
+pub struct PtySize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPtySize {
+    rows: u16,
+    cols: u16,
+}
+
+/// A terminal size outside `1..=4096`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("terminal rows and cols must be within 1..={MAX_PTY_CELLS}")]
+pub struct InvalidPtySize;
+
+impl PtySize {
+    /// # Errors
+    /// [`InvalidPtySize`] unless both values are in `1..=4096`.
+    pub const fn new(rows: u16, cols: u16) -> Result<Self, InvalidPtySize> {
+        if rows == 0 || rows > MAX_PTY_CELLS || cols == 0 || cols > MAX_PTY_CELLS {
+            Err(InvalidPtySize)
+        } else {
+            Ok(Self { rows, cols })
+        }
+    }
+}
+
+impl TryFrom<RawPtySize> for PtySize {
+    type Error = InvalidPtySize;
+
+    fn try_from(raw: RawPtySize) -> Result<Self, Self::Error> {
+        Self::new(raw.rows, raw.cols)
+    }
 }
 
 string_enum! {
@@ -158,6 +264,8 @@ string_enum! {
         TooManySpawns => "too_many_spawns",
         AlreadyAttached => "already_attached",
         NotFound => "not_found",
+        /// The root apt channel is off or not available (H13, §4.4.3).
+        PackageManagerUnavailable => "package_manager_unavailable",
         Internal => "internal",
     }
 }
@@ -310,13 +418,155 @@ pub struct SpawnLimits {
     pub max_processes: Option<u32>,
 }
 
-/// How the three standard streams are connected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// How the three standard streams are connected: one mode per stream,
+/// `{"stdin":…,"stdout":…,"stderr":…}`, or one terminal for all three,
+/// `{"pty":{"rows":…,"cols":…}}` (T06 §4.3.4, T06-18). In Rust a terminal
+/// is [`StdioMode::Pty`] with the same size in all three fields
+/// ([`StdioPlan::pty`]); any other use of `Pty` cannot be serialized and
+/// fails `validate_shape`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdioPlan {
     pub stdin: StdioMode,
     pub stdout: StdioMode,
     pub stderr: StdioMode,
+}
+
+impl StdioPlan {
+    /// One new terminal of `size` as standard input, output and error.
+    #[must_use]
+    pub const fn pty(size: PtySize) -> Self {
+        let mode = StdioMode::Pty {
+            rows: size.rows,
+            cols: size.cols,
+        };
+        Self {
+            stdin: mode,
+            stdout: mode,
+            stderr: mode,
+        }
+    }
+
+    /// The terminal's size when the plan is a terminal: the same `Pty` on
+    /// all three streams. `None` for a plan without one, and for an
+    /// inconsistent plan (see [`StdioPlan::is_consistent`]).
+    #[must_use]
+    pub fn terminal(&self) -> Option<PtySize> {
+        match (self.stdin, self.stdout, self.stderr) {
+            (StdioMode::Pty { rows, cols }, out, err) if out == self.stdin && err == self.stdin => {
+                Some(PtySize { rows, cols })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether any stream names a terminal (consistently or not).
+    #[must_use]
+    pub const fn names_pty(&self) -> bool {
+        matches!(self.stdin, StdioMode::Pty { .. })
+            || matches!(self.stdout, StdioMode::Pty { .. })
+            || matches!(self.stderr, StdioMode::Pty { .. })
+    }
+
+    /// Either no stream is a terminal, or all three are the same terminal
+    /// with a size in `1..=4096`.
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        if !self.names_pty() {
+            return true;
+        }
+        self.terminal()
+            .is_some_and(|size| PtySize::new(size.rows, size.cols).is_ok())
+    }
+
+    /// The data frames this plan's process connection carries.
+    #[must_use]
+    pub fn stream_mode(&self) -> StreamMode {
+        if self.names_pty() {
+            StreamMode::Pty
+        } else {
+            StreamMode::Pipe
+        }
+    }
+}
+
+impl Serialize for StdioPlan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if let Some(size) = self.terminal() {
+            let mut plan = serializer.serialize_struct("StdioPlan", 1)?;
+            plan.serialize_field("pty", &size)?;
+            return plan.end();
+        }
+        if self.names_pty() {
+            return Err(serde::ser::Error::custom(
+                "a terminal must be standard input, output and error alike",
+            ));
+        }
+        let mut plan = serializer.serialize_struct("StdioPlan", 3)?;
+        plan.serialize_field("stdin", &self.stdin)?;
+        plan.serialize_field("stdout", &self.stdout)?;
+        plan.serialize_field("stderr", &self.stderr)?;
+        plan.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StdioPlan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(StdioPlanVisitor)
+    }
+}
+
+/// The keys of a stdio plan, in either form.
+const STDIO_KEYS: &[&str] = &["stdin", "stdout", "stderr", "pty"];
+
+/// Decodes a stdio plan key by key, as the derived decoders do: a repeated
+/// key is refused (`duplicate field`) instead of the last one winning, and
+/// each value is decoded straight into its type, so the same holds inside
+/// `pty`.
+struct StdioPlanVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StdioPlanVisitor {
+    type Value = StdioPlan;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stdio as {\"stdin\",\"stdout\",\"stderr\"} or {\"pty\"}")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<StdioPlan, A::Error> {
+        use serde::de::Error as _;
+        let mut pty: Option<PtySize> = None;
+        let mut modes: [Option<StdioMode>; 3] = [None, None, None];
+        while let Some(key) = map.next_key::<String>()? {
+            let Some(index) = STDIO_KEYS.iter().position(|name| *name == key.as_str()) else {
+                return Err(A::Error::unknown_field(&key, STDIO_KEYS));
+            };
+            let name = STDIO_KEYS[index];
+            if index == 3 {
+                if pty.is_some() {
+                    return Err(A::Error::duplicate_field(name));
+                }
+                pty = Some(map.next_value()?);
+            } else {
+                if modes[index].is_some() {
+                    return Err(A::Error::duplicate_field(name));
+                }
+                modes[index] = Some(map.next_value()?);
+            }
+        }
+        // Exactly one of the two key sets, nothing else: `{"pty":…,
+        // "stdin":"null"}` is as malformed as an unknown key.
+        match (pty, modes) {
+            (Some(size), [None, None, None]) => Ok(StdioPlan::pty(size)),
+            (None, [Some(stdin), Some(stdout), Some(stderr)]) => Ok(StdioPlan {
+                stdin,
+                stdout,
+                stderr,
+            }),
+            _ => Err(A::Error::custom(
+                "stdio is {\"stdin\",\"stdout\",\"stderr\"} or {\"pty\"}",
+            )),
+        }
+    }
 }
 
 /// Mechanisms that must be enforced. `andromedad` sets every mechanism the
@@ -423,7 +673,12 @@ pub enum ClientMessage {
     Ping {},
     Spawn(Box<SpawnRequest>),
     Attach(Attach),
+    /// The root apt channel (§4.4.3), in place of `spawn`.
+    Apt(Box<AptRequest>),
     Signal(SignalRequest),
+    /// New size of the terminal of a process connection whose `spawn`
+    /// asked for one (T06-18): `{"type":"resize","rows":…,"cols":…}`.
+    Resize(PtySize),
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +809,9 @@ pub struct SelftestResult {
 pub struct SelftestReport {
     pub tool: SelftestResult,
     pub harness: SelftestResult,
+    /// The root apt channel's selfcheck; absent while it is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<SelftestResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,7 +838,9 @@ pub struct HelperCapabilities {
     pub cgroup: CgroupReport,
     pub egress_filter: EgressFilterReport,
     pub namespaces: NamespacesReport,
-    pub root_package_manager: bool,
+    /// The root apt channel: its configured mode and whether it can run
+    /// (§4.4.3).
+    pub root_package_manager: PackageManagerReport,
     pub selftest: SelftestReport,
     pub limits: HelperLimits,
 }
@@ -634,6 +894,10 @@ pub struct Applied {
     pub seccomp: Option<AppliedSeccomp>,
     pub cgroup: bool,
     pub hidden_ok: bool,
+    /// Capabilities the target holds, lowercase without `CAP_`: empty for
+    /// every spawn, the package-manager set for an apt phase (§4.4.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
 }
 
 /// `spawned`: the launcher process exists.
@@ -754,6 +1018,16 @@ pub struct ErrorMessage {
     pub message: String,
 }
 
+/// `pty_written` (T06-18): one keyboard input frame of `bytes` bytes was
+/// written to the terminal in full, in the order sent. Only on a process
+/// connection with a terminal; the client keeps at most
+/// [`PTY_INPUT_WINDOW`] frames unanswered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyWritten {
+    pub bytes: u32,
+}
+
 /// Control messages from the helper to `andromedad`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -770,6 +1044,9 @@ pub enum HelperMessage {
     SpawnFailed(SpawnFailed),
     Exit(Exit),
     Attached(Attached),
+    AptPhase(AptPhaseStarted),
+    AptDone(Box<AptDone>),
+    PtyWritten(PtyWritten),
     Error(ErrorMessage),
 }
 
@@ -786,7 +1063,9 @@ const CLIENT_TYPES: &[&str] = &[
     "ping",
     "spawn",
     "attach",
+    "apt",
     "signal",
+    "resize",
 ];
 const HELPER_TYPES: &[&str] = &[
     "hello_ok",
@@ -801,6 +1080,9 @@ const HELPER_TYPES: &[&str] = &[
     "spawn_failed",
     "exit",
     "attached",
+    "apt_phase",
+    "apt_done",
+    "pty_written",
     "error",
 ];
 
@@ -877,7 +1159,9 @@ impl ClientMessage {
             Self::Ping {} => "ping",
             Self::Spawn(_) => "spawn",
             Self::Attach(_) => "attach",
+            Self::Apt(_) => "apt",
             Self::Signal(_) => "signal",
+            Self::Resize(_) => "resize",
         }
     }
 }

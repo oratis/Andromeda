@@ -692,3 +692,63 @@ async fn refused_and_stalled_connections_keep_the_listeners_place() {
         assert!(h.freed.load(Ordering::SeqCst), "{status}: never given back");
     }
 }
+
+/// T06-17: the apt channel's credential reaches the `os_packages` hosts
+/// on their ports only. The proxy checks the port before the policy, so
+/// even a host the policy allows is refused on another port, and the
+/// refusal is counted.
+#[tokio::test]
+async fn an_apt_credential_reaches_only_its_ports() {
+    let s = setup().await;
+    let id = SpawnId::new();
+    let ProxyUrl(url) = s.table.issue(
+        CredentialKind::Apt,
+        id,
+        EgressGrant::HostsOnPorts {
+            hosts: vec!["allowed.test".into(), "127.0.0.1".into()],
+            ports: vec![s.origin.port()],
+        },
+        s.proxy,
+    );
+    let rest = url.strip_prefix(&format!("http://apt-{id}:")).unwrap();
+    let (password, _) = rest.split_once('@').unwrap();
+    let user = format!("apt-{id}");
+    // The granted port reaches the origin.
+    let head = format!(
+        "CONNECT {} HTTP/1.1\r\n{}\r\n",
+        s.origin,
+        auth(&user, password)
+    );
+    let out = exchange(s.proxy, &head, b"GET /x HTTP/1.1\r\nHost: o\r\n\r\n").await;
+    assert!(
+        out.starts_with("HTTP/1.1 200 Connection Established"),
+        "{out}"
+    );
+    // Another port of an allowed host is refused with its own rule.
+    let other = s.origin.port().wrapping_add(1).max(1);
+    let head = format!(
+        "CONNECT 127.0.0.1:{other} HTTP/1.1\r\n{}\r\n",
+        auth(&user, password)
+    );
+    let out = exchange(s.proxy, &head, b"").await;
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+    assert!(out.contains(r#""rule":"port_not_granted""#), "{out}");
+    let head = format!(
+        "GET http://allowed.test:{other}/ HTTP/1.1\r\nHost: allowed.test\r\n{}\r\n",
+        auth(&user, password)
+    );
+    let out = exchange(s.proxy, &head, b"").await;
+    assert!(out.contains(r#""rule":"port_not_granted""#), "{out}");
+    // A host the policy would allow but the grant does not name: the
+    // proxy refuses it itself (#187 review).
+    let head = format!(
+        "CONNECT evil.test:{} HTTP/1.1\r\n{}\r\n",
+        s.origin.port(),
+        auth(&user, password)
+    );
+    let out = exchange(s.proxy, &head, b"").await;
+    assert!(out.contains(r#""rule":"host_not_granted""#), "{out}");
+    assert_eq!(s.table.revoke(CredentialKind::Apt, id).denied, 3);
+    assert!(EgressGrant::Any.port_allowed(22));
+    assert!(EgressGrant::Any.host_allowed("anything.test"));
+}

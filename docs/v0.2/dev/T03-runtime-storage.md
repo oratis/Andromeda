@@ -632,8 +632,7 @@ pub enum SessionError {
   审计 `session.tainted.data` 为 `sources[]`（`kind`、`reference`、`call`）、`via_child`、`total_sources`、`dropped`；`session.created.data` 按 §4.4.1，另加 `allocation`。
 - **载入**：首次使用或写者 epoch 变化后载入；epoch 变化时写者仍持有日志，用只校验的 `read_open` 重读。信封验签失败或授权超过 256 条时写 `session.closed{reason:"corrupt"}`、
   `mark_corrupt`，之后 `GET` 返回 `SessionView::Corrupt { id }`。`children` 取自打开会话的索引，已关闭的子会话不列出。
-- **留给 T03-8**：重签带 `usage_carry` 时，子代理授权的新 ID 要接上它的划拨（结算时按搬移后的授权取用量）；`maintain` 的过期关闭用 `close(Principal::Kernel, …)`（原因 `expired`）；
-  `maintain` 第 3 步按保留期删除 `closed/` 下的目录时，要先取得该会话的迟到追加锁，不删除正被追加的日志。
+- **留给 T03-8 第二部分**：重签带 `usage_carry` 时，子代理授权的新 ID 要接上它的划拨（结算时按搬移后的授权取用量）。`maintain` 的过期关闭与按保留期删除见下面 T03-8 第一部分的现状。
 
 **现状（T03-7 第二部分）**：同一文件，测试同上。
 
@@ -675,8 +674,30 @@ pub enum SessionError {
 - **`close_idle(now)`**：按 §4.5 关闭闲置的子代理会话，返回各自的 `CloseAck`。`SessionState.active_at` 是最后一条记录的时刻（检查点里也有），
   `IndexEntry.active_at` 由启动恢复填入、之后每次追加记录时更新，所以选候选不必载入会话；真正关闭前在会话锁内复查（新记录、进行中的工作、打开的子会话）。
   进行中的工作取自内存里的最近调用（`executed` 而无结果）与账本里该会话未结的预留（`UsageStore::has_open_reservation`）。
-  **在 T03-8 的 `maintain` 接上之前没有任何地方调用它**，所以 Track C 的要求 (c) 在运行时还不生效（Web 父会话从不关闭，它的子会话的划拨要等 `maintain` 才能退回）。
+  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用，在 T04-4 第二部分把会话服务接进 `andromedad` 之前没有调用方，
+  所以 Track C 的要求 (c) 到那时才在运行时生效（Web 父会话到期也不关闭，见下文，它的子会话的划拨靠闲置关闭退回）。
   部署配置 `[sessions] subagent_idle_close_seconds`（0 关闭）已加进 `andromedad` 的配置解析。
+
+**现状（T03-8 第一部分：`maintain`）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs)、
+[`sessions/store.rs`](../../../crates/andromeda-runtime/src/sessions/store.rs)，测试同上（`maintain_*`）。
+
+- **`maintain(now) -> MaintainReport`** 按 §4.9.4 的顺序执行，在自己的任务里跑完。**各步、步内的各会话互不牵连**（#205 评审）：失败记进 `failed[{step, session, error}]`
+  并打警告日志，其余照做（写者失败、磁盘满时保留期照样删）；只有服务已停时整个调用返回错误。`MaintainReport` 列出 `expired`、`expired_kept`、`idle_closed`、`finished`、`deleted_closed`、`evicted` 的会话与 `audit_segments_pruned`、`ledger_files_folded` 的个数，供 T04 写日志。
+- **到期的 Web 根会话不关闭**（与本节初稿的偏离）：带 `client_ref` 且没有父会话的会话到期时只列进 `expired_kept`，不关闭。原因：关闭后该引用空出（T03-7），
+  下一次 `POST /v2/sessions` 就会以同一引用建一个**没有污点**的新会话，Web 对话的污点就此丢掉（放宽）。留着它，引用照旧指向它，调用以 `envelope_expired` 拒绝，污点不丢。
+  代价是这样的对话到期后只能由 harness 或 operator 关闭再重开；到期后的去留（例如关闭并让同一引用的下一个会话继承前任的污点）待协调方定夺，定下后改这里与 §4.9.4 第 1 步。
+  它的子代理会话有自己的 `parent`，照常到期关闭。
+- **完成留在内存里的关闭**（第 2 步）：先在会话锁内按写者 epoch 重读（§4.11），只依据日志里真有的 `closed` 记录完成关闭（结算划拨、写检查点、移到 `closed/`），
+  `closed` 没有落盘的会话保持打开；完成的列进 `finished`。崩溃留在 `open/` 下的已关闭目录由启动恢复移走（§4.9.1）。
+- **逐出**（第 5 步）：`IndexEntry.active_at` 早于 `now - idle_evict_seconds` 且没有请求持锁的会话，取得锁后由写者释放日志、写检查点（写不成只是下次载入多重放一些），清空槽位；
+  会话仍在打开表里，下一次请求重新载入（§4.7.2 的“载入”）。正在用的（锁被占）这一轮跳过。按 `cache_bytes` 的总量逐出尚未实现，只按闲置时间。
+- **保留期**（第 3 步）：`SessionDirs::closed_inventory()` 列出 `closed/` 下每个会话的关闭时刻（取检查点里的 `closed.at`，没有检查点时取目录的修改时间）与字节数，按时间排序；
+  先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
+  写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
+  `delete_closed` 删目录后同步 `closed/`。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
+- **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
+- **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；
+  `andromedad` 的配置校验另外要求 `raw_retain_days ≥ 2` 且 `aggregate_retain_days ≥ raw_retain_days`（`compact` 拒绝这样的值，否则 `maintain` 每轮都在第 4 步失败）。
 
 #### 4.7.3 错误到 HTTP 的映射
 
@@ -883,9 +904,9 @@ LISA 钩子            T04 api            SessionService                    T02 
 
 | 步 | 动作 |
 |---|---|
-| 1 | `expires_at ≤ now` 的打开会话：写 `closed{reason:"expired", by:"kernel"}` 与 `session.closed`；级联子孙 |
+| 1 | `expires_at ≤ now` 的打开会话：写 `closed{reason:"expired", by:"kernel"}` 与 `session.closed`；级联子孙。带 `client_ref` 的根会话除外：保留并报告（§4.7.2 T03-8 现状） |
 | 1a | 闲置超过 `subagent_idle_close_seconds` 的子代理会话：`close_idle`，写 `closed{reason:"idle", by:"kernel"}`，按实际用量结算划拨（§4.5） |
-| 2 | 已有 `closed` 记录且仍在 `open/` 下的：写检查点后整目录 rename 到 `closed/` |
+| 2 | 已有 `closed` 记录（按日志重读确认）、关闭在落盘之后失败而仍在内存里的：完成关闭（结算划拨、写检查点、整目录 rename 到 `closed/`）；崩溃留下的由启动恢复处理 |
 | 3 | `closed/` 下关闭超过 7 天的、或总量超过 512 MiB 时最旧的：删除目录（审计里的 `call.*` 记录不受影响） |
 | 4 | 审计按 §4.4.2 清理；账本折叠早于 14 天的原始文件进日聚合后删除 |
 | 5 | 闲置超过 600 秒的会话状态从缓存逐出（先写检查点） |
@@ -1006,7 +1027,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | `[storage]` | `group_commit_max_delay_ms = 10`（`Batched` 最长未落盘时间）、`group_commit_max_records = 64`、`writer_queue = 1024` |
 | `[sessions]` | `checkpoint_every_records = 1000`、`cache_bytes = 16777216`、`recent_calls_in_memory = 1024`、`idle_evict_seconds = 600`、`retain_closed_days = 7`、`retain_closed_max_bytes = 536870912`、`call_approval_ttl_seconds = 900`（F04 定稿后以其为准）、`subagent_idle_close_seconds = 900`（0 为不按闲置关闭） |
 | `[audit]` | `segment_max_bytes = 67108864`、`segment_max_age_hours = 24`、`head_every_records = 10000`、`retain_days = 90`、`retain_max_bytes = 1073741824`、`on_broken_chain = "refuse"`（或 `"quarantine"`）、`query_scan_max_records = 50000` |
-| `[usage]` | `raw_retain_days = 14`、`aggregate_retain_days = 400`、`egress_reserve_chunk_bytes = 1048576` |
+| `[usage]` | `raw_retain_days = 14`（≥ 2）、`aggregate_retain_days = 400`（≥ `raw_retain_days`）、`egress_reserve_chunk_bytes = 1048576` |
 
 ## 6. 测试计划
 

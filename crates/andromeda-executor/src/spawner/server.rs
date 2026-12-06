@@ -18,15 +18,14 @@ use rustix::thread::{CapabilitySet, Gid, Uid};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
-use super::codec::{read_frame, write_frame};
+use super::codec::{read_frame_in, write_frame};
 use super::config::{EgressFilterMode, SpawnerConfig};
 use super::process::{self, ProcControl, Sink};
 use crate::profile::{PathContext, ProfileSet};
-use crate::proto::Direction;
 use crate::proto::{
     Account, Attached, CapabilitiesUpdate, CapsReport, CgroupReport, ClientMessage,
     EgressFilterReport, ErrorCode, ErrorMessage, Exit, Frame, HelloOk, HelperCapabilities,
@@ -34,6 +33,10 @@ use crate::proto::{
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
+use crate::proto::{Direction, PTY_INPUT_WINDOW, StreamMode};
+
+/// This process's own executable, resolved by the kernel at each exec.
+const SELF_EXE: &str = "/proc/self/exe";
 
 /// How often the egress filter is confirmed while it is claimed.
 pub const EGRESS_RECHECK: Duration = Duration::from_secs(60);
@@ -63,6 +66,8 @@ pub struct HelperState {
     pub(super) cgroups: Option<super::cgroup::Cgroups>,
     info: HelperInfo,
     registry: Mutex<Registry>,
+    /// The root apt channel (T06 §4.4.3).
+    pub(super) apt: super::apt::Channel,
 }
 
 #[derive(Default)]
@@ -85,6 +90,8 @@ pub(super) struct Entry {
     pub(super) kill: watch::Sender<bool>,
     pub(super) control: Option<mpsc::Sender<ProcControl>>,
     pub(super) exit: Option<Exit>,
+    /// An apt run (§4.4.3): every `kill_all` kills it, `list` omits it.
+    apt: bool,
 }
 
 impl HelperState {
@@ -126,10 +133,11 @@ impl HelperState {
     pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
         let _one = self.selftest.lock().await;
         let previous = self.capabilities().selftest;
-        let Some(next) = super::selftest::run(self, &self.base_capabilities, &previous).await
+        let Some(mut next) = super::selftest::run(self, &self.base_capabilities, &previous).await
         else {
             return self.capabilities();
         };
+        super::apt::selftest(self, &mut next).await;
         let changed = {
             let mut current = self
                 .capabilities
@@ -143,6 +151,103 @@ impl HelperState {
             let _ = self.changes.send(next.clone());
         }
         next
+    }
+
+    /// Push the apt channel's current state if it changed the report (the
+    /// channel was withdrawn or its worker lost).
+    pub(super) fn push_capabilities(&self) {
+        let next = {
+            let mut current = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let report = self.apt.report();
+            if current.root_package_manager == report {
+                return;
+            }
+            current.root_package_manager = report;
+            current.clone()
+        };
+        let _ = self.changes.send(next);
+    }
+
+    /// Admit an `apt` request (§4.4.3) and reserve its id: H2, H4 (any
+    /// frozen account refuses it), H13 (`available`), H14 with H8, H10 and
+    /// the label (`validate_shape`), and H12 (`free`: no other apt run).
+    /// Returns the entry's kill flag.
+    pub(super) fn admit_apt(
+        &self,
+        request: &crate::proto::AptRequest,
+        available: bool,
+        free: bool,
+    ) -> Result<watch::Receiver<bool>, ShapeError> {
+        let shape = |rule, code, message: String| ShapeError {
+            rule,
+            code,
+            message,
+        };
+        let check = |registry: &Registry| {
+            if registry.entries.contains_key(&request.spawn_id) {
+                return Err(shape(
+                    "H2",
+                    ErrorCode::SpawnIdInUse,
+                    format!("spawn {} is in use", request.spawn_id),
+                ));
+            }
+            if !registry.blocked.is_empty() {
+                return Err(shape(
+                    "H4",
+                    ErrorCode::Blocked,
+                    "new spawns are frozen".into(),
+                ));
+            }
+            Ok(())
+        };
+        check(&self.registry())?;
+        if !available {
+            return Err(shape(
+                "H13",
+                ErrorCode::PackageManagerUnavailable,
+                format!(
+                    "the root apt channel is not available (mode {})",
+                    self.apt.mode
+                ),
+            ));
+        }
+        request.validate_shape()?;
+        let mut registry = self.registry();
+        check(&registry)?;
+        let busy = registry.entries.values().any(|e| e.apt && e.exit.is_none());
+        if !free || busy {
+            return Err(shape(
+                "H12",
+                ErrorCode::TooManySpawns,
+                "another apt run is in progress".into(),
+            ));
+        }
+        let kill = watch::Sender::new(false);
+        let receiver = kill.subscribe();
+        registry.entries.insert(
+            request.spawn_id,
+            Entry {
+                label: request.label.clone(),
+                kind: SpawnKind::Exec,
+                account: Account::Tool,
+                pid: 0,
+                started_at: Utc::now(),
+                attached: true,
+                kill,
+                control: None,
+                exit: None,
+                apt: true,
+            },
+        );
+        Ok(receiver)
+    }
+
+    /// Drop an entry that ended without an `exit` to keep.
+    pub(super) fn forget(&self, id: &SpawnId) {
+        self.registry().entries.remove(id);
     }
 
     /// Run H2–H12 and reserve the spawn id. On success the entry exists
@@ -221,6 +326,7 @@ impl HelperState {
                 kill: watch::Sender::new(false),
                 control: Some(control),
                 exit: None,
+                apt: false,
             },
         );
         Ok(profile)
@@ -273,7 +379,7 @@ impl HelperState {
             registry
                 .entries
                 .iter()
-                .filter(|(_, e)| accounts.contains(&e.account) && e.exit.is_none())
+                .filter(|(_, e)| (e.apt || accounts.contains(&e.account)) && e.exit.is_none())
                 .map(|(id, e)| {
                     e.kill.send_replace(true);
                     *id
@@ -357,7 +463,7 @@ impl HelperState {
         let mut spawns: Vec<LiveSpawn> = registry
             .entries
             .iter()
-            .filter(|(_, e)| e.pid != 0)
+            .filter(|(_, e)| e.pid != 0 && !e.apt)
             .map(|(id, e)| LiveSpawn {
                 spawn_id: *id,
                 label: e.label.clone(),
@@ -406,6 +512,7 @@ pub fn main(config_path: &Path) -> ExitCode {
             }
         };
         let state = Arc::new(state);
+        state.apt.open().await;
         // Step 6: the selfcheck needs the spawn path and so the runtime. It
         // runs before the first connection is accepted, under the narrowed
         // capability sets every later spawn inherits.
@@ -581,6 +688,7 @@ fn sweep_at_startup(launcher: &Path, accounts: &Accounts) {
     }
 }
 
+#[allow(clippy::too_many_lines)] // the steps of §4.4.1, one after another
 fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixListener), String> {
     // Step 1: root, and a root-owned configuration nobody else can write.
     if !rustix::process::geteuid().is_root() {
@@ -625,7 +733,12 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     );
 
     // Step 4: clear what a previous instance left.
-    let launcher = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    // Every launcher is this very binary through `/proc/self/exe`, not its
+    // path: the root apt channel can change files under /usr/bin, and a
+    // replaced `andromeda-sandbox` must never be what the helper runs as
+    // root. The path is resolved in each child, which is a copy of this
+    // process (T06 §4.4.3).
+    let launcher = PathBuf::from(SELF_EXE);
     sweep_at_startup(&launcher, &accounts);
 
     // Step 5: the private directory.
@@ -661,6 +774,11 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     let initial = caps::current().map_err(|err| format!("capget: {err}"))?;
     let egress = install_egress_filter(&config, &accounts, initial.effective);
 
+    // Before step 7: the apt worker takes its capabilities with it
+    // (§4.4.3); the helper narrows exactly as without it.
+    let mode = config.root_package_manager.mode();
+    let apt_worker = super::apt::start(&launcher, config_path, mode, config.force_personal);
+
     // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
@@ -671,6 +789,11 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     // The capability report before the selfcheck (step 6, which runs once
     // the runtime is up).
     let mut capabilities = report(&accounts, initial.permitted, resident);
+    capabilities.root_package_manager = crate::proto::PackageManagerReport {
+        mode,
+        available: false,
+        withdrawn: None,
+    };
     if let Some(cgroups) = &cgroups {
         capabilities.cgroup = cgroups.report();
     }
@@ -700,6 +823,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
             cgroups,
             info,
             registry: Mutex::new(Registry::default()),
+            apt: super::apt::Channel::new(mode, apt_worker),
         },
         listener,
     ))
@@ -753,7 +877,7 @@ fn remove_leftovers(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if [".spec.json", ".json.tmp", ".status", ".sock"]
+        if [".spec.json", ".apt.json", ".json.tmp", ".status", ".sock"]
             .iter()
             .any(|suffix| name.ends_with(suffix))
         {
@@ -887,10 +1011,11 @@ fn report(
             mount: false,
             network: false,
         },
-        root_package_manager: false,
+        root_package_manager: crate::proto::PackageManagerReport::off(),
         selftest: SelftestReport {
             tool: not_run.clone(),
             harness: not_run,
+            package_manager: None,
         },
         limits: HelperLimits {
             max_live_spawns: u32::try_from(MAX_LIVE_SPAWNS).unwrap_or(u32::MAX),
@@ -920,14 +1045,23 @@ fn notify_ready() {
 // Connections
 // ---------------------------------------------------------------------------
 
-enum Received {
+pub(super) enum Received {
     Message(ClientMessage),
     Frame(Frame),
     Closed,
 }
 
-async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
-    match read_frame(reader, Direction::ToHelper).await {
+pub(super) async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
+    receive_in(reader, StreamMode::Pipe).await
+}
+
+/// [`receive`] on a connection in `mode`: after a `spawn` with a terminal,
+/// `pty` frames instead of the pipe frames (T06 §4.3.1).
+pub(super) async fn receive_in(
+    reader: &mut OwnedReadHalf,
+    mode: StreamMode,
+) -> Result<Received, ErrorMessage> {
+    match read_frame_in(reader, Direction::ToHelper, mode).await {
         Ok(Some(Frame::Control(text))) => ClientMessage::decode(&text)
             .map(Received::Message)
             .map_err(|err| err.to_message()),
@@ -941,7 +1075,7 @@ async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
     }
 }
 
-async fn reply(out: &mpsc::Sender<Frame>, message: HelperMessage) -> bool {
+pub(super) async fn reply(out: &mpsc::Sender<Frame>, message: HelperMessage) -> bool {
     match message.to_frame() {
         Ok(frame) => out.send(frame).await.is_ok(),
         Err(_) => false,
@@ -1126,7 +1260,7 @@ async fn process_loop(
 ) {
     // Second frame: spawn, or attach (which may be retried after
     // `not_found` or `already_attached`).
-    let (control, done) = loop {
+    let (control, done, mode) = loop {
         match receive(reader).await {
             Ok(Received::Message(ClientMessage::Spawn(request))) => {
                 let (control, control_rx) = mpsc::channel(8);
@@ -1137,6 +1271,8 @@ async fn process_loop(
                         return;
                     }
                 };
+                // A terminal decides the data frames from here on.
+                let mode = request.stdio.stream_mode();
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
                 let basis = process::Basis::of(&state.capabilities());
@@ -1148,11 +1284,19 @@ async fn process_loop(
                     control_rx,
                     basis,
                 ));
-                break (control, done);
+                break (control, done, mode);
             }
+            Ok(Received::Message(ClientMessage::Apt(request))) => {
+                super::apt::serve(state, *request, reader, out).await;
+                return;
+            }
+            // Only detached services can be attached, and a terminal is
+            // never detached (H11): an attached connection is a pipe one.
             Ok(Received::Message(ClientMessage::Attach(attach))) => {
                 match attach_to(state, attach.spawn_id, out).await {
-                    AttachOutcome::Attached(control, done) => break (control, done),
+                    AttachOutcome::Attached(control, done) => {
+                        break (control, done, StreamMode::Pipe);
+                    }
                     AttachOutcome::Finished => return,
                     AttachOutcome::Retry => {}
                 }
@@ -1176,32 +1320,62 @@ async fn process_loop(
             }
         }
     };
-    let mut done = done;
+    relay(reader, out, &control, done, mode).await;
+}
+
+/// After `spawn` or `attach`: hand what the client sends to the process
+/// task until either side is done.
+async fn relay(
+    reader: &mut OwnedReadHalf,
+    out: &mpsc::Sender<Frame>,
+    control: &mpsc::Sender<ProcControl>,
+    mut done: oneshot::Receiver<()>,
+    mode: StreamMode,
+) {
+    // The client's window of unanswered keyboard input (T06 §4.3.6): a
+    // slot per `pty` frame, back once the frame is written in full.
+    let window = Arc::new(Semaphore::new(PTY_INPUT_WINDOW));
     loop {
         let received = tokio::select! {
-            received = receive(reader) => received,
+            received = receive_in(reader, mode) => received,
             _ = &mut done => return,
         };
+        // The decoder already refused data frames of the other mode
+        // (`bad_frame`); `resize` needs a terminal too.
         let message = match received {
             Ok(Received::Message(ClientMessage::Signal(signal))) => {
                 ProcControl::Signal(signal.signal, signal.target)
             }
+            Ok(Received::Message(ClientMessage::Resize(size))) if mode == StreamMode::Pty => {
+                ProcControl::Resize(size)
+            }
             Ok(Received::Frame(Frame::Stdin(bytes))) => ProcControl::Stdin(bytes),
             Ok(Received::Frame(Frame::StdinClose)) => ProcControl::CloseStdin,
+            Ok(Received::Frame(Frame::Pty(bytes))) => {
+                let Ok(slot) = Arc::clone(&window).try_acquire_owned() else {
+                    // Past the window the frame could only be dropped or
+                    // block the signals behind it. The terminal is hung up
+                    // first, as for a client that left: telling a client
+                    // that stopped reading must not keep it open.
+                    let _ = control.send(ProcControl::Disconnected).await;
+                    let message = format!(
+                        "more than {PTY_INPUT_WINDOW} pty frames are not answered by pty_written"
+                    );
+                    reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
+                    return;
+                };
+                ProcControl::Pty((bytes, slot))
+            }
             Ok(Received::Closed) => {
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;
             }
             Ok(_) => {
-                reply(
-                    out,
-                    error(
-                        ErrorCode::InvalidRequest,
-                        Some("H1"),
-                        "only signal and stdin may follow spawn",
-                    ),
-                )
-                .await;
+                let message = match mode {
+                    StreamMode::Pipe => "only signal and stdin may follow spawn",
+                    StreamMode::Pty => "only signal, resize and pty input may follow spawn",
+                };
+                reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;
             }
