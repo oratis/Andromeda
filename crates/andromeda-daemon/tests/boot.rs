@@ -288,13 +288,18 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
+    // Step 7 records the posture it determined (T07 §4.8).
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "posture.determined", "daemon.stopping"]
+    );
     let started = &f.audit()[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(f.audit()[1]["data"]["reason"], "signal");
+    assert_eq!(f.audit()[1]["data"]["trigger"], "startup");
+    assert_eq!(f.audit()[2]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -307,8 +312,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         f.kinds(),
         [
             "daemon.started",
+            "posture.determined",
             "daemon.stopping",
             "daemon.started",
+            "posture.determined",
             "daemon.stopping"
         ]
     );
@@ -830,7 +837,24 @@ async fn the_session_service_starts_with_the_kernel() {
     assert_eq!(env.generation.get(), 1);
     let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
     assert_eq!(env.posture_digest, snapshot.posture_digest);
-    assert_eq!(snapshot.posture.degraded[0].code, "posture_pending");
+    // Step 7 put the posture it determined in force: the one its
+    // `posture.determined` record names.
+    assert!(
+        snapshot
+            .posture
+            .degraded
+            .iter()
+            .all(|d| d.code != "posture_pending"),
+        "{:?}",
+        snapshot.posture.degraded
+    );
+    let determined = f
+        .audit()
+        .into_iter()
+        .find(|r| r["kind"] == "posture.determined")
+        .unwrap();
+    assert_eq!(determined["data"]["digest"], snapshot.posture_digest);
+    assert_eq!(determined["data"]["trigger"], "startup");
     assert!(f.kinds().iter().any(|k| k == "session.created"));
 
     let call: CallRequest = serde_json::from_value(serde_json::json!({

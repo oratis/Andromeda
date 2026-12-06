@@ -389,6 +389,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 方向判定（供 T08 计算 `ChangeClassification.direction`）：`force_kind` 由 `""` 改为 `"personal"` = 收紧，反之 = 放宽；`not_personal` 增加条目 = 放宽，删除 = 收紧；`assume_boundary` 由空改为有值 = 放宽，反之 = 收紧。与 T02 §4.10 “姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽”一致。
 
+实现（T07-8）：[`overrides.rs`](../../../crates/andromeda-env/src/overrides.rs) 的 `DeployPosture::from_config(personal_mounts, force_kind)` 与 `HarnessPosture::from_manifest(force_kind, not_personal, assume_boundary)` 把两张 `[posture]` 表变成 `determine` 的输入：`force_kind` 只能是 `""` 或 `"personal"`，路径必须是绝对路径，`assume_boundary` 只能是 `""`、`"container"` 或 `"vm"`，其余一律报错（`OverrideError`），不悄悄当作缺省。只接受普通值，`andromeda-env` 不依赖守护进程或 harness 的类型；守护进程在第 7 步与代际激活时调用它们（T07-9 的接线）。
+
 `principal_separation`、`egress_control`、`sandbox_features`、限额是事实，**没有任何覆盖入口**。T10 §9 第 4 问（`setup` 里“选姿态”）的答案：`setup` 以 operator 身份提交一个把 `harness.toml` 的 `force_kind` 设为 `"personal"` 的变更，属于 Ring 1 收紧，自动生效，不需要新端点。
 
 ### 4.8 重新评估、审计与信封失效
@@ -423,6 +425,19 @@ assume_boundary = ""       # "" | "container" | "vm"
 ```
 
 审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。`report_digest` 不含 `collected_at`（§4.2），所以姿态摘要不变时周期性重新采集只更新内存里的报告，只要事实没变，`GET /v2/posture` 返回的报告与审计里的 `report_digest` 仍对得上。姿态摘要不变而报告里别的事实变了（例如多了一个 `Other` 类挂载、`notes` 多了一条）时，不写审计，内存里的报告就不再对应审计里的 `report_digest`：审计只证明“判定当时依据的是哪份报告”。
+
+实现（T07-9 的库部分）：[`evaluate.rs`](../../../crates/andromeda-env/src/evaluate.rs)。`Evaluator::evaluate(trigger, report, cfg, now)` 判定并比较摘要：相同时只换掉内存里的报告与 `explain`（`explain` 不进摘要，可能单独变化；姿态保留原来的 `determined_at`），返回 `Unchanged`，`startup` 例外；不同时返回 `Determined`：`record` 即上面 `posture.determined` 的 `data`（`PostureDetermined`，`deny_unknown_fields`；`changed` 是与上一份姿态不同的字段，按字母排序（显式排序，不依赖 serde_json 的键序），不含 `determined_at`，启动时为全部字段；`boundary_signals` 只记信号的 `id`；golden 为 [`tests/golden/posture_determined.json`](../../../crates/andromeda-env/tests/golden/posture_determined.json)），`summary` 形如 `disposable · container · full · enforced`（线上的名字），`new_personal_mounts` 是新增的个人数据挂载，交给 T06 重建沙箱。`MountWatch::changed(fs)` 比较两次读到的 `/proc/self/mountinfo`（上限与采集相同），变了才返回真；读不了算一次变化，恢复可读时再算一次。`MountWatch::new` 要在启动采集之前建，这样两者之间新加的挂载会在下一次比对时被发现，而不是进了基线、等 300 秒的复查。`Trigger` 是上表的 `trigger`。守护进程一侧在 [`andromeda-daemon/src/posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)：
+- 启动在会话服务起来之后做第 7 步（它要放进会话服务判定所用的内核上下文）：
+  - 先连特权助手取握手（5 秒内连不上就当作没有沙箱，`exec` 仍是 `sandbox_unavailable`），把握手按字段搬进 `SandboxFacts`；
+  - `MountWatch` 先于第一次采集建立；
+  - 采集报告，按部署配置与当前代际 `harness.toml` 的 `[posture]` 判定（`harness.toml` 读不了、解析不了或取值被拒时按最严处理，即 `force_kind = "personal"`，原因写进报告的 `notes`）；
+  - 写 `posture.determined`；
+  - 把姿态、摘要和按默认档位预测的执行器证明整体换进内核上下文。审计写不进去时启动失败。
+- 运行中 60 秒比一次挂载表，变了按 `mounts_changed` 重判；每 300 秒按 `periodic` 重判；助手推送新能力时为 `helper_changed`，断开时为 `helper_lost`，重新连上时为 `helper_connected`。摘要变了才写审计、换上下文。
+- 还没接的：
+  - 新增个人数据挂载时结束工具执行、重启服务（T06 §4.14），等执行器服务在本进程里接入；
+  - 旧摘要下待批事项的取消，等 `ApprovalBroker::cancel_stale`（#298）；
+  - `generation_activated`、`host_shares_changed`、`harness_restarted` 三个触发，分别等 T08-7、T14、T11。
 
 ### 4.9 `GET /v2/posture`
 
@@ -459,6 +474,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 ```
 
 响应 DTO 有 golden 测试；`posture` 部分逐字节等于 T01 `Posture` 的序列化。示例数字只是示意。
+
+实现（T07-10 的库部分）：`evaluate::view(evaluated, principal)` 给出 `PostureView`（`deny_unknown_fields`）；`report` 只对 `operator`、`host` 给出，其他主体的响应里没有这个键。golden 为 [`tests/golden/posture_views.json`](../../../crates/andromeda-env/tests/golden/posture_views.json)：六种主体各自的响应体（由测试报告的 golden 判定而来）。路由（`endpoints.rs` 里已登记为全部主体可读）由 `posture::get` 处理，按调用方的主体给出视图。
 
 ### 4.10 `andromeda doctor` 的姿态部分
 
