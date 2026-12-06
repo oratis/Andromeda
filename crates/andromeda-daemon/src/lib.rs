@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod accounts;
+pub mod audit_api;
 pub mod auth;
 pub mod boot;
 pub mod calls;

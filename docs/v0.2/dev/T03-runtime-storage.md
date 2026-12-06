@@ -909,6 +909,10 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - 测试（`tests/audit.rs`）：`an_ndjson_export_copies_the_chain_and_verifies_offline`（逐字节与段文件一致、离线验链、`sha256`）、`export_filters_select_runs_and_kinds`、
   `a_csv_export_quotes_and_defuses_formulas`、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）。
 
+**现状（`andromedad` 接线，Track C，[`audit_api.rs`](../../../crates/andromeda-daemon/src/audit_api.rs)）**：两条路由已挂上端点表的两行，分别把调用者的主体与原始查询串、请求体交给上面的
+`audit_wire::query` 与 `audit_export::export`，按 `WireError` 的状态码、错误码、说明与 `details` 回答。导出按块流式输出，某块出错就在那里结束响应体（没有末行，客户端知道导出不完整）。
+查询要核对 harness 的会话归属，需要会话服务，`Booted` 里还没有：`Booted.session_service` 在启动序列接入它之前为 `None`，`GET /v2/audit` 答 503 `sandbox_unavailable`；导出不需要它，已经可用。
+
 ### 4.9 关键流程
 
 #### 4.9.1 启动（T04 第 4、6、9 步）

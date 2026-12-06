@@ -116,6 +116,10 @@ pub struct Booted {
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
+    /// The session service (T03-7), for the harness's audit scope. `None`
+    /// until boot builds it: `GET /v2/audit` then answers 503
+    /// `sandbox_unavailable`.
+    pub session_service: Option<andromeda_runtime::sessions::SessionService>,
     /// Held until the process exits: the single-instance lock (step 3).
     _lock: File,
 }
@@ -238,6 +242,7 @@ async fn boot_locked(
         models: Arc::new(models),
         started_at: now,
         stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
+        session_service: None,
         _lock: lock,
     })
 }
@@ -895,6 +900,10 @@ impl Booted {
             models: Arc::clone(&self.models),
             audit: self.audit.clone(),
         };
+        let audit = crate::audit_api::AuditState {
+            audit: self.audit.clone(),
+            sessions: self.session_service.clone(),
+        };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -907,6 +916,10 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
+                    (_, "/v2/audit/export") => {
+                        axum::routing::post(crate::audit_api::export).with_state(audit.clone())
+                    }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
