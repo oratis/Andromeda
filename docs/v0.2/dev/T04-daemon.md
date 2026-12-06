@@ -615,6 +615,7 @@ impl ApprovalBroker {
   - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
   - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，在阻塞线程上（`harness_owns` 读已关闭会话的日志）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
   - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
+  - **协调方 2026-12-06**：基为 cgroup 根时第 2 条不适用；新增 `no_new_privs` 一条：该进程或上溯途经的祖先 `NoNewPrivs: 1`（或没有这一行）即拒绝，是各部署都成立的一条（F04 §6.2.2 的部署表）。
   - 未做（第二部分 b）：`details` 的完整内容、变更类事项的决定推进变更（T08-7 第二部分）、关闭会话的钩子与 `maintain` 的定时器、上面评审 #238 列下的其余项。
   测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
   [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)、`tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。

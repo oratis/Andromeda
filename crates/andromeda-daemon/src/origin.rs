@@ -16,18 +16,28 @@
 //!    process is never spawned by the helper, and cgroups survive `setsid`
 //!    and reparenting. Without delegated cgroups (the default container,
 //!    where spawns stay in the helper's, and the container's, own cgroup)
-//!    there is no such evidence and this check is skipped (#305);
+//!    there is no such evidence and this check is skipped (#305); a base
+//!    that is the cgroup root (`/`) is no evidence either: every process
+//!    but those in the root itself is below it;
 //! 3. its login UID (`/proc/<pid>/loginuid`, set by PAM at login and kept
 //!    across `su`, `setsid` and reparenting) is `lisa`'s or `agent`'s: a
 //!    desktop the agent logged into. A kernel without it skips this one;
-//! 4. walking `PPid` up to PID 1, an ancestor whose real or effective UID is
-//!    `lisa` or `agent`; an ancestry deeper than [`MAX_ANCESTORS`] refuses;
+//! 4. walking `PPid` up to PID 1, the process itself or an ancestor runs
+//!    with `no_new_privs` (`NoNewPrivs: 1` in its status; a status without
+//!    the field refuses), or has `lisa`'s or `agent`'s UID, real or
+//!    effective. Every spawn of the privileged helper runs with
+//!    `no_new_privs` (T06 §4.5.2); the flag is inherited and can never be
+//!    cleared, so it survives `setsid -f` and reparenting to init. An
+//!    operator's shell does not have it, unless the operator's own
+//!    environment sets it (`--security-opt no-new-privileges`, a systemd
+//!    unit's `NoNewPrivileges=`): then every decision from it is refused
+//!    (fail closed, coordinator 2026-12-06). An ancestry deeper than
+//!    [`MAX_ANCESTORS`] refuses; PID 1 and processes outside this PID
+//!    namespace end the walk unread;
 //! 5. the controlling terminal is `/dev/pts/N` owned by `lisa` or `agent`.
 //!
-//! What remains (F04 §6.2.2): a process the agent started with `setsid`
-//! after an operator's `su` in the agent's terminal, on a desktop without
-//! a login UID and without delegated cgroups. Agent processes spawned by
-//! the helper run with `no_new_privs`, so `su` does not work in them.
+//! Which of these hold in each v0.2.0 deployment: F04 §6.2.2. The
+//! `no_new_privs` part of check 4 is the one that holds in every one.
 //!
 //! Elsewhere than Linux the check cannot be made, and so refuses.
 
@@ -177,6 +187,9 @@ fn ancestors(proc: &Path, pid: i32, status: String, agents: &[u32]) -> Option<St
     let mut current = (pid, status);
     for _ in 0..=MAX_ANCESTORS {
         let (at, text) = &current;
+        if let Some(refusal) = no_new_privs(*at, text) {
+            return Some(refusal);
+        }
         if let Some(uid) = field(text, "Uid:")
             .into_iter()
             .take(2)
@@ -203,10 +216,24 @@ fn ancestors(proc: &Path, pid: i32, status: String, agents: &[u32]) -> Option<St
     ))
 }
 
+/// Check 4's `no_new_privs` part for one process whose status is `status`: why it is refused
+/// for `no_new_privs`, or `None` when the flag is clear.
+fn no_new_privs(pid: i32, status: &str) -> Option<String> {
+    match field(status, "NoNewPrivs:").first() {
+        Some(0) => None,
+        Some(_) => Some(format!(
+            "process {pid} runs with no_new_privs, as every spawn of the privileged helper does"
+        )),
+        None => Some(format!("/proc/{pid}/status has no NoNewPrivs")),
+    }
+}
+
 /// Whether the cgroup `path` (as `/proc/<pid>/cgroup` shows it) is
 /// strictly below the helper's `base` and not its `supervisor` cgroup,
-/// component by component (`/andromeda-x` is not below `/andromeda`).
-fn spawned_below(path: &str, base: &str) -> bool {
+/// component by component (`/andromeda-x` is not below `/andromeda`). A
+/// base that is the cgroup root is below nothing: not applicable.
+#[must_use]
+pub fn spawned_below(path: &str, base: &str) -> bool {
     let parts = |p: &str| -> Vec<String> {
         p.split('/')
             .filter(|c| !c.is_empty())
@@ -217,6 +244,9 @@ fn spawned_below(path: &str, base: &str) -> bool {
     // The handshake may name it under the cgroup mount.
     if base.starts_with(&["sys".to_owned(), "fs".to_owned(), "cgroup".to_owned()]) {
         base.drain(..3);
+    }
+    if base.is_empty() {
+        return false;
     }
     let path = parts(path);
     path.len() > base.len() && path.starts_with(&base) && path[base.len()] != "supervisor"
