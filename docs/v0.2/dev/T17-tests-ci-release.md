@@ -122,7 +122,7 @@ profiles = ["cli"]
 `tests/ci/check_gates_registry.py`（每次提交运行）：
 
 1. 从 [04 §4](../04-roadmap.md) 的表里抽出全部 `G-xx` 编号，断言每个恰好在 `gates.toml` 出现一次；
-2. `enforced = true` 的门：脚本存在且可执行；`workflow` 文件里能找到对它的调用（直接或经 `run.sh` 的矩阵生成）；
+2. `enforced = true` 的门：脚本存在且可执行；`workflow` 文件的那个 job 里能找到对它的调用：直接写在步骤里，经该 job 用到的本仓库组合 action（`uses: ./.github/actions/<名>`，读它 `action.yml` 里注释之外的内容；T17-14 起 `images.yml` 与 `release.yml` 经 `image-checks` 共用镜像检查），或经 `run.sh` 的矩阵生成；
 3. 对比 `origin/main` 的版本，`enforced` 不允许从 `true` 变回 `false`（要放宽必须改本脚本，PR 里一眼可见）。
 
 `acceptance.yml` 的矩阵由 `python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml` 生成，不在 YAML 里手写门列表。
