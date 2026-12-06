@@ -84,6 +84,22 @@
    （T03 §4.8：同一 `call`、相同请求体不报冲突）。
 3. 以上都没有 → `session_unresolved`。典型情形是子代理（钩子不触发，T11 F3）。
 
+现状（T09-3，[`session.rs`](../../../crates/andromeda-mcp/src/session.rs)）：`CallContext::resolve_session(工具名, 参数)` 按上面三步返回 `Resolution::Claimed{session, call}`、
+`Resolution::Configured{session}` 或 `session_unresolved`。`input_digest` 与 gate 是同一算法（`sha256(canonical_json)`，`{}` 的摘要由测试锁定）。
+设置了 `ANDROMEDA_SESSION` 时认领请求带 `"session"`（T11 §12 第 18 条的提议，随 #134 加入 T11），应答若是别的会话就不接受、改用本会话自授权；应答里 `call` 为 null 视为没有认领
+（没有 `ANDROMEDA_SESSION` 时即 `session_unresolved`，测试 `an_unscoped_answer_without_a_call_is_unresolved`）；格式不对为 `internal_error`。
+**依赖**：内核的认领端点必须接受 `"session"`；若照 §4.5.4 现有的请求体实现并按 00 §8 `deny_unknown_fields`，心跳、提示、通道进程的每次认领都会得到 400，
+这些表面上的 `andromeda_exec` 都不可用（失败即拒绝）。T03 的认领处理落地之前须先登记这个字段。在那之前未知路由也回 `not_found`，每次调用多一次往返与 200 ms 等待（同样失败即拒绝）。
+复用表（T09-3 评审后）：只有得到 `ask` 的调用才记住——工具先用 `CallContext::call_for(会话, 参数)` 取 `call`（15 分钟内记住的同一会话、同一输入的 `call`，否则新的），
+得到 `ask` 时调用 `remember_call`，执行完成后 `forget_call`；至多记 256 条，满了先丢最旧的。被放行的调用从不记住：内核对已知 `call` 直接返回存着的决定、不重新评估
+（T03 §4.9.2 第 ① 步），记住它会在下一次相同输入时重放过时的 Allow（测试 `an_allowed_call_is_never_reused`）。
+已知局限（T09-3 评审后改写）：未设 `ANDROMEDA_SESSION` 的多会话进程（`serve --web`）里，认领不带作用域，应答里的会话原样采纳。钩子已放行、尚未被认领的调用
+（钩子与工具之间的毫秒级竞态，或 LISA 在 Pre 之后放弃了这次调用），可能在 120 秒内被另一个会话以逐字节相同的参数认领走——包括钩子看不到的调用方：
+子代理、任务引擎（T11 F3）。后果是那份已授权的输入以父会话的授权执行至多一次，父会话那次调用随后 404、以 `session_unresolved` 失败。
+所以“子代理的调用得到 `session_unresolved`”（§6）只对没有可认领的同参数调用时成立。根因与 T11-9 执行垫片的 hint 认领相同（T11 §4.8.1）：
+在 L9 让钩子载荷带 `tool_use_id`/`parent_session_id` 之前，没有按调用区分的身份；服务端把认领限定在调用方会话（T11 §12 第 18 条）也只能用于设了会话的进程。
+另：心跳、提示、通道这类单会话进程里的子代理继承 `ANDROMEDA_SESSION`，归到 `Configured`、可以用该会话的授权；这些会话从创建起就带污点（T11 §4.7），可以接受。
+
 ### 4.4 通用约定
 
 #### 4.4.1 结果格式
@@ -423,7 +439,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | 协议 | 未知版本回应 `2025-06-18`；批量请求被拒；`ping`；取消正在等待的执行与应用 |
 | 集成（桩 andromedad） | 认领三条路径（钩子已授权、`ANDROMEDA_SESSION`、无法确定）；执行的流式、`exec_wait` 游标、`exec_signal`、超过 45 s；应用超过 45 s 后用 `change_status` 取得结果；`whoami` 为 operator 时拒绝 |
 | 一致性（真实 LISA 客户端） | 用固定版本 LISA 的 `node_modules` 里的 SDK 写一个 Node 脚本：连接、列工具、逐个调用；断言 LISA 看到的名字是 `mcp__andromeda__*`、没有输出 schema 校验失败、协议版本协商成功、错误以抛出的 `Error` 文本出现 |
-| 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；子代理里的调用得到 `session_unresolved` |
+| 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；`serve --web` 里子代理的调用（没有可认领的同参数调用时）得到 `session_unresolved`（§4.3 的已知局限） |
 
 ## 7. 工作分解
 

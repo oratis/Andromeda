@@ -24,6 +24,8 @@ pub struct MountEntry {
     pub root: String,
     pub fstype: String,
     pub source: String,
+    /// Per-superblock options; for cgroup v1 they name the controllers.
+    pub super_options: String,
 }
 
 /// Decode the `\040`-style octal escapes the kernel writes for space, tab,
@@ -95,6 +97,7 @@ pub fn parse(text: &str) -> (Vec<MountEntry>, usize) {
             root: String::from_utf8_lossy(&unescape(fields[3])).into_owned(),
             fstype: fields[dash + 1].to_owned(),
             source: String::from_utf8_lossy(&unescape(fields[dash + 2])).into_owned(),
+            super_options: fields.get(dash + 3).copied().unwrap_or_default().to_owned(),
         });
     }
     (entries, malformed)
@@ -121,5 +124,6 @@ garbage line
         assert_eq!(entries[2].root, "/home/alice/my code");
         assert_eq!(entries[2].mount_point, PathBuf::from("/workspace"));
         assert_eq!(entries[2].source, "/dev/sda1");
+        assert_eq!(entries[2].super_options, "rw");
     }
 }
