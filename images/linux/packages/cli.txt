@@ -1,0 +1,22 @@
+# Debian trixie packages of the cli image (T12 §4.3), installed with
+# --no-install-recommends from the pinned snapshot. One package per line; the
+# comment after it is the reason and is required. Not here on purpose: sudo
+# (agent has no sudo, 00 §2.2), bubblewrap (would be confused with the LISA
+# bwrap shim, T11), openssh-server and systemd (VM layer only) and any display
+# package (G-F1).
+ca-certificates   # gateway TLS uses the system roots (00 §8); HTTPS for git, npm and apt
+git               # LISA calls git directly (SOUL history); agent clones; the T11 git shim execs /usr/bin/git
+openssh-client    # ssh remotes for git
+curl              # the agent's most used network tool; troubleshooting
+procps            # LISA calls ps (src/integrations/dispatch-ledger.ts); troubleshooting
+nftables          # the privileged helper's egress filter runs /usr/sbin/nft (T06 §4.6, §4.9)
+xz-utils          # agent unpacks common archives
+unzip             # agent unpacks common archives
+less              # operators page through logs inside the container
+python3           # node-gyp needs Python; common agent tool
+python3-venv      # lets agent install Python packages without root
+gcc               # native npm modules and Python sdists (largest group; T12 §9 question 1)
+g++               # native npm modules (node-gyp)
+make              # native npm modules and Python sdists
+libc6-dev         # headers and crt files for the compilers above
+pkgconf           # pkg-config for native modules; trixie's pkg-config is a transitional package for it

@@ -68,7 +68,7 @@ Andromeda 域：
 | `models/providers.toml` | `ModelProvider` | 1 | 否；新增上游主机记入 `adds_egress` | T05 |
 | `models/routes.toml` | `ModelRoute` | 1 | 否 | T05 |
 | `policy/*.toml` | `PolicyRule` | 1 | 否 | T02 |
-| `tools/<name>/tool.toml` | `Tool` | 2 | 入口是命令或新增 `requires` 时为是 | §4.3 |
+| `tools/<name>/tool.toml` | `Tool` | 2 | 是：每个工具都是可执行内容（本地程序、远端 MCP 服务器或自检） | §4.3 |
 | `tools/<name>/**`（其余文件） | `Tool` | 2 | 是 | — |
 | `services/<name>.toml` | `Service` | 2 | 是 | T04 §4.6 |
 | `schedules/<name>.toml` | `Schedule` | 2 | 否（调度器只触发 LISA，不派生命令） | T04 §4.7 |
@@ -179,6 +179,32 @@ global = true
 ```
 
 支持的管理器取自 T01 的 `PackageManager`。每次变更只执行**差异**（新增的装、删除的卸），顺序与清单一致。
+
+#### 现状（T08-2）
+
+新 crate [`andromeda-harness`](../../../crates/andromeda-harness)，清单类型在 [`src/manifest/`](../../../crates/andromeda-harness/src/manifest)，测试在 [`tests/manifests.rs`](../../../crates/andromeda-harness/tests/manifests.rs)。
+全部表 `deny_unknown_fields`，语法与未知键的错误带行号；解析后再跑语义规则，规则错误点名键。`ManifestError::code()` 给出稳定的结论码：
+工具名与目录不符为 `reference_invalid`（§4.7 V6），其余为 `manifest_invalid`（V5）；警告也有码（`Warning::code()`）。
+
+- **`harness.toml`**：除上面的段外，还解析 F05 §3.2 的 `[budget]`（`daily`、`monthly`、`origin_daily.<来源>`、`unattributed_daily`，每段只允许 `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`；
+  来源只能是 `interactive`、`task`、`channel`、`heartbeat`、`subagent`；0 表示该维度完全禁止）与 T07 §4.7 的 `[posture]`（`force_kind` 只能是 `""` 或 `"personal"`，`not_personal` 是绝对路径，`assume_boundary` 只能是 `""`、`"container"`、`"vm"`）。
+  每段都有出厂默认值（只写 `schema = 1` 也合法）；各计数与超时必须为正（含 `generations.auto_mark_good_after_minutes`），`not_personal` 不得含 NUL，LISA 健康检查超时不能超过验证总超时。设了 `cost_usd_micros` 而价格表未启用时返回警告 `cost_budget_without_pricing`，不拒绝。
+  `PostureOverrides::direction(old, new)` 按 T07 §4.7 给出方向（`force_kind` 置为 `personal` = 收紧；增加 `not_personal`、设 `assume_boundary` = 放宽；混合改动按放宽），供 T07-8 与 T08-6 使用。
+- **`tool.toml`**：`name` 是 `ItemName`（解析时即检查）、等于目录名，且不得以 `andromeda_` 开头（T09 静态工具的保留前缀，T09 §4.6、§10 第 3 条）；
+  `command`、`mcp_stdio` 的 `argv[0]`、`input.schema`、`selftest.argv[0]` 必须是工具目录内的相对路径（不得为绝对路径、不得含 `..`）；参数不得含 NUL；
+  `mcp_http` 的地址必须是 `https://<主机>[:<端口>]/…`，不带用户信息，主机须通过 `HostPattern::exact`，且不带 `argv`；`requires.files` 的根是绝对路径或以 `${workspace}` 开头（唯一允许的变量，只能在开头，后面不能有 `..`、其他变量或 NUL）；
+  `requires.network` 的每项能构成精确或后缀主机模式；`requires.secrets` 是 `SecretName`（解析时即检查）；`profile` 是合法档位名；限额为正。
+  `facts()` 给出归类与变更比较需要的事实：`executable` 对每个工具都为真（本地程序、远端 MCP 服务器与自检都是可执行内容，所以改任何工具都至少是可执行内容的变更，§4.7 V8）；
+  `adds_egress` 是归一化的全部主机模式，含 `mcp_http` 的服务器；另有 `adds_secret_refs`、清单引用的工具目录内文件（是否存在由 T08-5 检查）、`files`、`profile`、`limits`、`taint_output`、`selftest`，由 T08-6 对新旧两份做比较。
+  档位名是否属于 harness 可用的档位（例如不得是 `service-lisa`、`package-install`）留给 T08-6 对照 T06 的档位表。
+- **`packages.toml`**：表名为 `apt`、`pkg`、`npm`、`pip`、`cargo`（`other` 不能声明）；包名用 T01 的规则，另加各管理器会另作解释的写法：apt 包名只能是小写字母、数字与 `+-.` 且不得以 `-`、`+` 结尾（apt 会当成删除或安装）；
+  pip 包名必须是 PEP 508 项目名（字母数字开头结尾，中间只有 `._-`；`/`、`@` 会被当成路径或直接引用），且不得以 `.whl`、`.tar.gz` 等归档后缀结尾（本地有同名文件时会装本地归档）；
+  npm 包名只能是 `name` 或 `@scope/name`（其余的 `/` 是 GitHub 简写，开头以外的 `@` 会夹带别的 spec，归档后缀会被当成文件），`version` 不得含 `:`、不得以 `.` 开头、不得以归档后缀结尾
+  （`npm:别名`、`file:..`、`..`、`x.tgz` 都会装别的东西）。`version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符；`global` 只用于 npm。
+  一个安装的身份是“管理器 + 按该管理器比较的名字（pip 按 PEP 503 归一；npm 区分大小写，因为 `JSONStream` 这类旧的大小写混合包与小写名是两个包；apt、pkg、cargo 不分大小写）+ npm 的 `global`”，同一身份只能声明一次。
+  `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
+  这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
+- **留给 T08-6**：档位名是否属于 harness 可用的档位；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；`diff` 目前是 O(n·m) 的比较，清单数量与大小的上限随 T08-6 一起定。
 
 ### 4.4 磁盘布局
 

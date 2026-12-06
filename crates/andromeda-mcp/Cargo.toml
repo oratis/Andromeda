@@ -1,0 +1,18 @@
+[package]
+name = "andromeda-mcp"
+description = "The andromeda MCP server for LISA: system tools over stdio JSON-RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Ids, and `canonical_json` + `hex` for the input digest the gate computes too
+# (T09 §4.3, T11 §4.5.2).
+andromeda-core.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

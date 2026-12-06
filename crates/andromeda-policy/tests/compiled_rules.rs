@@ -433,3 +433,40 @@ fn named_grant_sets_and_confirmation_filters_require_the_declared_shapes() {
         assert_eq!(RuleSet::compile(BUILTIN, &files, &vars()).is_ok(), valid);
     }
 }
+
+/// T02-14: `/v1/tasks` keeps its own defaults and inherits every deny root
+/// and deny host of the compiled rules (T02 §4.6, §6 compatibility row).
+#[test]
+fn the_v1_policy_set_adds_every_deny_rule_to_the_v1_defaults() {
+    let rules = RuleSet::compile(BUILTIN, &FACTORY, &vars()).unwrap();
+    let set = rules.to_v1_policy_set();
+    let defaults = andromeda_policy::PolicySet::default();
+    for root in &defaults.denied_path_roots {
+        assert!(set.denied_path_roots.contains(root), "v1 default {root}");
+    }
+    for rule in &rules.compiled().deny_path {
+        for root in &rule.roots {
+            let root = root.to_string_lossy();
+            assert!(
+                set.denied_path_roots.iter().any(|r| *r == root),
+                "{}: {root}",
+                rule.id
+            );
+        }
+    }
+    for host in [
+        "169.254.169.254",
+        "metadata.google.internal",
+        "fd00:ec2::254",
+        "[fd00:ec2::254]",
+        "localhost",
+        "[::1]",
+    ] {
+        assert!(set.denied_network_hosts.iter().any(|h| h == host), "{host}");
+    }
+    assert!(set.require_confirmation_for_external_side_effects);
+    // Listing an entry twice changes nothing.
+    let mut unique = set.denied_path_roots.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), set.denied_path_roots.len());
+}

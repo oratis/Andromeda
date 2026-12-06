@@ -1,0 +1,67 @@
+# Display packages (G-F1; T12 §4.3, §6.2 item 6): the cli image contains none.
+# One Debian package name or shell glob per line, matched against every package
+# in the image's dpkg database by test-display-packages.sh. The comment after
+# the pattern is the reason and is required. Names checked against trixie on
+# 2026-12-05 unless the reason says otherwise.
+
+# Display servers and the protocol libraries every client pulls in.
+xserver-*              # X servers, including xserver-xorg-core (T13 candidate B on a VM)
+xvfb                   # virtual framebuffer X server
+xwayland               # X11 server inside a Wayland compositor
+x11-*                  # x11-common and the X11 utility collections (x11-apps has xwd)
+xauth                  # X11 authorization for a display
+xinit                  # starts an X session
+libx11-6               # Xlib: any X11 program in the image pulls it in
+libxcb1                # X protocol binding under Xlib and every X11 client
+libwayland-*           # Wayland client, server, cursor and EGL libraries
+libwlroots*            # compositor library under labwc and sway
+weston                 # Wayland reference compositor
+sway                   # wlroots compositor
+
+# The T13 desktop candidates (T13 §4.2, §4.3).
+labwc                  # candidate A compositor
+wayvnc                 # candidate A remote viewing
+sfwbar                 # candidate A panel (not packaged in trixie today)
+waybar                 # candidate A panel
+fuzzel                 # candidate A launcher
+foot                   # candidate A terminal
+grim                   # candidate A screenshots
+wtype                  # candidate A input injection
+wlrctl                 # candidate A input injection
+wl-clipboard           # candidate A clipboard
+tigervnc-*             # candidate B display and VNC server (Xvnc)
+x11vnc                 # candidate B remote viewing on a VM
+openbox                # candidate B window manager
+tint2                  # candidate B panel
+rofi                   # candidate B launcher
+xterm                  # candidate B terminal
+maim                   # candidate B screenshots
+xdotool                # candidate B input injection
+xclip                  # candidate B clipboard
+pcmanfm                # file manager of both candidates
+
+# Toolkits, rendering and fonts: only something that draws needs them.
+libgtk-3-0*            # GTK 3 (libgtk-3-0t64 in trixie)
+libgtk-4-1             # GTK 4, the Console's toolkit (T13 §4.6)
+libgtk2.0-0*           # GTK 2
+libwebkit*             # WebKitGTK, the Console's web view (T13 §4.6)
+libqt5gui5*            # Qt 5 GUI module
+libqt6gui6*            # Qt 6 GUI module
+libgl1*                # OpenGL dispatch (libglvnd) and the Mesa DRI drivers
+libegl1*               # EGL dispatch
+libgles2*              # OpenGL ES dispatch
+libglx-mesa0           # Mesa GLX
+libegl-mesa0           # Mesa EGL
+libgbm1                # buffer allocation for DRM and Wayland compositors
+libdrm2                # kernel display (DRM) interface
+mesa-*                 # Mesa drivers and utilities
+fontconfig             # font configuration tools; text rendering only
+fonts-*                # fonts (T13 adds the CJK fonts to gui)
+
+# Desktop services, browsers and web VNC.
+dbus-x11               # D-Bus session launch for X sessions
+at-spi2-*              # desktop accessibility bus
+xdg-desktop-portal*    # desktop portals
+firefox*               # browser (firefox-esr)
+chromium*              # browser
+novnc                  # VNC client in a browser
