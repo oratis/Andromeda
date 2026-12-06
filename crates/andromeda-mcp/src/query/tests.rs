@@ -441,6 +441,50 @@ fn not_found() -> ApiError {
     }
 }
 
+/// T09 §4.4.3: a list longer than `LIST_ITEMS` is cut and says so.
+#[test]
+fn models_list_cuts_long_lists() {
+    let providers: Vec<Value> = (0..=LIST_ITEMS)
+        .map(|n| json!({"id": format!("p{n}"), "secret": format!("p{n}_key"), "key": "configured"}))
+        .collect();
+    let daemon = Daemon {
+        answers: vec![
+            (
+                "/v2/models/providers",
+                Ok(json!({"generation": 2, "providers": providers})),
+            ),
+            (
+                "/v2/models/routes",
+                Ok(
+                    json!({"generation": 2, "routes": [{"purpose": "chat", "model": "p0/m"}],
+                          "fallback": [], "allow": [], "lisa_env": {}, "warnings": []}),
+                ),
+            ),
+        ],
+        ..Daemon::default()
+    };
+    let result = call(&daemon, None, "andromeda_models_list", &json!({}));
+    let object = &result["structuredContent"];
+    assert_eq!(object["providers"].as_array().unwrap().len(), LIST_ITEMS);
+    assert_eq!(object["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(object["truncated"], true);
+    assert!(
+        text_of(&result).starts_with(&format!(
+            "andromeda: 201 providers, 1 route; each list shows only its first {LIST_ITEMS}\n"
+        )),
+        "{result}"
+    );
+    assert!(!text_of(&result).contains("_key"), "no secret names");
+}
+
+/// Counted wrong once (#258 review): one is singular, zero plural.
+#[test]
+fn counts_agree_with_their_number() {
+    assert_eq!(super::count(0, "route"), "0 routes");
+    assert_eq!(super::count(1, "route"), "1 route");
+    assert_eq!(super::count(2, "pending approval"), "2 pending approvals");
+}
+
 /// T09 §6, T09-8: what the model reads from each query tool, success and
 /// error, locked in `golden/query-results.txt`. The daemon's free text
 /// carries a token the server was given, and an attempt to close a fence:
@@ -561,6 +605,87 @@ fn query_results_are_locked() {
         ],
         ..Daemon::default()
     };
+    // One pending approval; nothing configured: the counts in the
+    // singular and at zero.
+    let single = Daemon {
+        answers: vec![
+            (
+                "/v2/approvals?",
+                Ok(json!({
+                    "approvals": [{"id": APPROVAL, "kind": "call", "state": "pending", "risk": "medium",
+                                   "summary": "bash: make install", "created_at": "2026-12-06T10:00:00Z",
+                                   "digest": "9f2c41d7"}],
+                    "counts": {"pending": 1},
+                    "next_before_rev": null,
+                })),
+            ),
+            (
+                "/v2/models/providers",
+                Ok(json!({"generation": 1, "providers": []})),
+            ),
+            (
+                "/v2/models/routes",
+                Ok(
+                    json!({"generation": 1, "routes": [], "fallback": [], "allow": [],
+                          "lisa_env": {}, "warnings": []}),
+                ),
+            ),
+        ],
+        ..Daemon::default()
+    };
+    // Each remaining error an offered query tool can meet (T09 §4.4.4).
+    let failing = |error: ApiError| Daemon {
+        answers: vec![("/", Err(error))],
+        ..Daemon::default()
+    };
+    let local = |code: &str, message: &str| ApiError {
+        status: None,
+        code: Some(code.to_owned()),
+        message: message.to_owned(),
+        details: None,
+    };
+    let unreachable = failing(local(
+        "andromedad_unreachable",
+        "connect to the control socket: no such file or directory",
+    ));
+    let timeout = failing(local("timeout_local", "no answer within 45 s"));
+    let version = failing(local(
+        "api_version_mismatch",
+        "andromedad speaks /v3, this client /v2",
+    ));
+    let not_harness = failing(refused(
+        403,
+        "principal_mismatch",
+        "this tool is for the harness; the caller is uid 1003",
+        None,
+    ));
+    let no_key = failing(refused(
+        409,
+        "secret_missing",
+        "provider openai has no key",
+        Some(json!({"provider": "openai"})),
+    ));
+    let unknown = failing(refused(
+        404,
+        "provider_unknown",
+        "no provider named mistral",
+        None,
+    ));
+    let budget = failing(refused(
+        429,
+        "budget_exhausted",
+        "the daily budget is spent",
+        Some(json!({"dimension": "daily_usd", "resets_at": "2026-12-07T00:00:00Z"})),
+    ));
+    let uncoded = |status: u16| {
+        failing(ApiError {
+            status: Some(status),
+            code: None,
+            message: format!("HTTP {status}"),
+            details: None,
+        })
+    };
+    let (bad, broken) = (uncoded(400), uncoded(500));
     let cases: Vec<(&str, &Daemon, Option<&str>, &str, Value)> = vec![
         ("ok", &daemon, None, "andromeda_posture", json!({})),
         ("refused", &refusing, None, "andromeda_posture", json!({})),
@@ -620,6 +745,111 @@ fn query_results_are_locked() {
             None,
             "andromeda_models_probe",
             json!({"provider": "Anthropic!"}),
+        ),
+        (
+            "ok, one pending approval",
+            &single,
+            None,
+            "andromeda_approval_status",
+            json!({}),
+        ),
+        (
+            "ok, nothing configured",
+            &single,
+            None,
+            "andromeda_models_list",
+            json!({}),
+        ),
+        (
+            "andromedad unreachable",
+            &unreachable,
+            None,
+            "andromeda_posture",
+            json!({}),
+        ),
+        (
+            "andromedad unreachable",
+            &unreachable,
+            Some(SESSION),
+            "andromeda_usage",
+            json!({"by": "model"}),
+        ),
+        (
+            "andromedad unreachable",
+            &unreachable,
+            None,
+            "andromeda_approval_status",
+            json!({}),
+        ),
+        (
+            "andromedad unreachable",
+            &unreachable,
+            None,
+            "andromeda_models_list",
+            json!({}),
+        ),
+        (
+            "andromedad unreachable",
+            &unreachable,
+            None,
+            "andromeda_models_probe",
+            json!({"provider": "anthropic"}),
+        ),
+        (
+            "timed out",
+            &timeout,
+            None,
+            "andromeda_models_list",
+            json!({}),
+        ),
+        (
+            "API version mismatch",
+            &version,
+            None,
+            "andromeda_posture",
+            json!({}),
+        ),
+        (
+            "not the harness",
+            &not_harness,
+            None,
+            "andromeda_posture",
+            json!({}),
+        ),
+        (
+            "no key",
+            &no_key,
+            None,
+            "andromeda_models_probe",
+            json!({"provider": "openai"}),
+        ),
+        (
+            "unknown provider",
+            &unknown,
+            None,
+            "andromeda_models_probe",
+            json!({"provider": "mistral"}),
+        ),
+        (
+            "budget exhausted",
+            &budget,
+            None,
+            "andromeda_models_probe",
+            json!({"provider": "anthropic"}),
+        ),
+        (
+            "HTTP 400 without a code",
+            &bad,
+            None,
+            "andromeda_usage",
+            json!({"by": "model"}),
+        ),
+        (
+            "HTTP 500 without a code",
+            &broken,
+            None,
+            "andromeda_approval_status",
+            json!({"approval": APPROVAL}),
         ),
     ];
     let mut rendered = String::new();

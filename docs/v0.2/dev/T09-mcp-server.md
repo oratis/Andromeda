@@ -338,7 +338,8 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   决定与请求对不上（`Decision::validate_for` 失败）→ `internal_error`，不执行。允许后若 gate 的启发式认为该命令带入外部内容（`ExecSupport::taint`，与钩子同一函数，T11 §4.10），
   先 `POST /v2/sessions/{id}/taint`，失败则不执行。`/v2/exec` 发出后忘掉该调用（只有“什么都没发出去”时保留），同样的输入再来是新调用，不会重放旧的 Allow。
 - **输出**比上文多两个字段：`reason`（T06 `exit.reason`，如 `timeout`、`oom`）与 `error`（`spawn_failed` 时为 T06 的 `{code, step, message}`；流中断时为 `{"code":"stream_interrupted"}`）。
-  `isolation.features` 只留特性名。环形缓冲在被读取前丢掉的字节也使 `truncated` 为 `true`。非 UTF-8 的输出按读取时的字节有损解码。
+  `isolation.features` 只留特性名。环形缓冲在被读取前丢掉的字节也使 `truncated` 为 `true`；某个流的围栏只保留开头和结尾时（脱敏、中和标记之后超过 48 KiB / 16 KiB）同样为 `true`（T09-8 评审后，
+  此前文字已截断而 `truncated` 仍为 `false`）。非 UTF-8 的输出按读取时的字节有损解码。
 - **期限**：等待时间从调用开始算，至多 45 秒（`CALL_BUDGET`，§4.4.4）；`wait_seconds` 缺省 30。
 - **执行表**：同时 8 个在运行时第 9 个回新码 `too_many_execs`（§4.4.4），不发任何请求；结束的保留 10 分钟。`exec_wait`、`exec_signal` 的 `exec_id` 必须是小写 UUID，
   不在本进程表里的回 `not_found`，也不向内核发信号。`exec_signal` 的 `sent` 在内核回 `delivered: false`（已退出）时为 `null`，`state` 取内核的应答。
@@ -367,7 +368,8 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 
 **`andromeda_models_list`**
 - 描述：`List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Only a human can enter an API key, with "andromeda keys add <provider>"; never ask for a key in chat. Read-only.` 提供 `andromeda_change_propose`（M2）时，在 `small (triage, summarize).` 之后加一句 `Changing them is a change to models/routes.toml through andromeda_change_propose.`（代码里写作 `{andromeda_change_propose| …}`，由 `refer` 按提供的工具展开）。
-- 输入：`{}`；输出：`{"generation", "providers":[T05 §4.11.1 每项去掉 secret 名称，保留 secret_present], "routes", "fallback", "allow", "lisa_env", "warnings"}`（T05 §4.11.2）。
+- 输入：`{}`；输出：`{"generation", "providers":[T05 §4.11.1 每项去掉 secret 名称，保留 secret_present], "routes", "fallback", "allow", "lisa_env", "warnings", "truncated"}`（T05 §4.11.2）。
+  现状（T09-8 评审后）：每个列表至多 200 项（§4.4.3），多出的截掉，`truncated` 为 `true`，摘要末尾加 `; each list shows only its first 200`。
 
 **`andromeda_models_probe`**
 - 描述：`Check whether a provider is reachable with its stored key, and optionally whether a model is listed. Providers that probe with a 1-token request may cost a tiny amount.`
@@ -503,11 +505,25 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 
 - `tools/list` 的全文锁定在 `crates/andromeda-mcp/golden/tools-list.json`（两个协议版本的应答逐字节相同）；改描述或 schema 要以 `UPDATE_GOLDEN=1` 重写并经评审。
   `initialize` 两个版本的应答已由 T09-2 的 `exact_output_lines_are_locked` 逐行锁定。
-- 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，11 种情形）与 `golden/exec-results.txt`（3 个执行工具，11 种情形）。
+- 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，26 种情形）与 `golden/exec-results.txt`（3 个执行工具，20 种情形）。
   围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中进程的 `duration_ms` 记作 `<elapsed>`。
-  守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字里有一次关闭围栏的企图，标记被中和。
+  守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字和一次命令的 stdout 里各有一次关闭围栏的企图，标记被中和。
+  T09-8 评审后补上的情形：
+  - 每个查询工具连不上 andromedad；`timeout_local`、`api_version_mismatch`、`principal_mismatch`、`secret_missing`、`provider_unknown`、带 `details` 的 `budget_exhausted`、
+    没有错误码的 HTTP 400 与 500；恰好一条待处理审批（`1 pending approval`）；什么都没配置时的 `0 providers, 0 routes`（单复数由 `count` 统一处理）。
+    待处理审批的列表被截断而本页一条都没有时，摘要写 `none could be listed`，不再是 `the 0 newest are listed`。
+  - 执行：`too_many_execs`、两种 `session_unresolved`（没有认领也没有会话；`ANDROMEDA_SESSION` 不是会话 id）、`sandbox_unavailable`、连不上 andromedad、
+    流中断（`exec` 与随后的 `exec_wait`）。超过 48 KiB 的输出单独锁在 `golden/exec-truncated.txt`：开头、截断点前后各 160 字节、结尾逐字保留，
+    中间注明省略的字节数，并给出全文长度与 SHA-256，所以任何一处改动都会被发现。
+  - “仍在运行”这一例只先发 `accepted`，`started` 在信号之后才发：读线程不再与调用竞争，`isolation` 的取值是确定的。
+  - `golden/served-results.txt` 经真实的 `serve()` 走完整条路径（`whoami`、处理函数、最后一次令牌扫描、JSON-RPC 应答）：harness 得到姿态，operator 得到 `principal_mismatch`。
+    测试的输入在全部应答写出之后才结束，因为输入结束会取消仍在运行的调用（§4.8）。配置与 CLI 的 `mcp serve` 相同（带执行支持）。
+  - 设了 `CI` 时拒绝 `UPDATE_GOLDEN=1`：重写 golden 只能在本地做并经评审。
 - 一致性：`andromeda_mcp::tools()` 是提供的工具表，CLI 的 `mcp serve` 直接用它。测试从本文 §4.5.1 读出总表：M1 的行按顺序与提供的工具（名字与 `readOnlyHint`）逐一相等，
   M2 的工具在 T09-6、T09-7 之前不提供；每个 schema 在列出 `properties` 的每一层都是 `additionalProperties: false`，不用 `$ref`；工具描述里提到的工具必须已经提供。
+  T09-8 评审后，描述也要一致：§4.5 每个提供的工具 `- 描述：` 后引号里的文字，必须等于 `tools/list` 现在给出的描述；写明“提供某个 M2 工具时加一句”的，
+  提供那个工具时渲染出的描述必须在指定位置多出那一句（`descriptions_are_those_of_t09`）。执行工具的文字互相点名而不经过 `refer`，
+  测试保证三者同时提供或都不提供、属于同一个里程碑，且 `exec/mod.rs` 不点名它们之外的工具（`the_exec_tools_are_offered_together`）。
 - 提到其他工具的文字只提到提供的工具（协调会话 2026-12-06 的决定，见 §4.4.4）：工具描述写作 `{andromeda_x|有它时的文字|没有时的文字}`，`tools/list` 用 `refer` 按本服务器提供的工具展开；
   提示（`hint`）按同一集合生成。`golden/references.m1.txt` 锁定 M1（现在提供的工具，没有任何 `andromeda_change_*`）下全部描述与会提到工具的提示，`references.m2.txt` 锁定本文 §4.5.1 全部工具都提供时的样子；
   另一个测试读三份 golden（`tools-list.json` 与两份结果文字），其中出现的每个工具名都必须已经提供。列表摘要的单复数也改了：`3 pending approvals; only the newest is listed`，一条时为 `1 pending approval`。

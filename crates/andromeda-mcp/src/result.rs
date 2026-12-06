@@ -421,6 +421,14 @@ fn fence_id() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// Whether [`Output::untrusted_limited`] cuts `text` at `limit`: the same
+/// redaction and marker replacement come first, so a result can say
+/// `truncated: true` exactly when its fence lost bytes.
+#[must_use]
+pub(crate) fn cut_at(text: &str, limit: usize, tokens: &[String]) -> bool {
+    neutralize(&redact(text, tokens)).len() > limit
+}
+
 /// Takes the `<<<` from anything that would open or close a fence (T09
 /// §4.4.2), wherever it appears in the text.
 fn neutralize(text: &str) -> String {

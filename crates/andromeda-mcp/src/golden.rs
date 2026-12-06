@@ -24,6 +24,11 @@ fn golden_path(name: &str) -> PathBuf {
 pub(crate) fn assert_golden(name: &str, rendered: &str) {
     let path = golden_path(name);
     if std::env::var_os("UPDATE_GOLDEN").is_some_and(|value| value == "1") {
+        // A rewrite is for a person to review, never for CI to accept.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "UPDATE_GOLDEN=1 is refused under CI; rewrite {name} locally and review it"
+        );
         std::fs::write(&path, rendered)
             .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
         return;
@@ -88,4 +93,60 @@ pub(crate) fn stable(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// A long result as the golden files show it: the start, each cut the
+/// result made (`… bytes omitted …]` with 160 bytes on either side) and the
+/// end, exactly; what lies between is elided with its length, and the
+/// length and SHA-256 of the whole stable text are given, so a change
+/// anywhere shows.
+pub(crate) fn compact_section(title: &str, result: &serde_json::Value) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let text = stable(result["content"][0]["text"].as_str().unwrap_or("<no text>"));
+    let floor = |mut at: usize| {
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let ceil = |mut at: usize| {
+        at = at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at += 1;
+        }
+        at
+    };
+    let mut windows = vec![(0, ceil(900))];
+    for (at, marker) in text.match_indices(" bytes omitted …]") {
+        let open = text[..at].rfind("[…").unwrap_or(at);
+        windows.push((
+            floor(open.saturating_sub(160)),
+            ceil(at + marker.len() + 160),
+        ));
+    }
+    windows.push((floor(text.len().saturating_sub(600)), text.len()));
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    let hex = digest.iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    });
+    let mut shown = format!(
+        "=== {title} (isError: {}; {} bytes, sha256 {hex})\n",
+        result["isError"],
+        text.len()
+    );
+    let mut at = 0;
+    for (start, end) in windows {
+        if start > at {
+            let _ = write!(shown, "\n[golden: {} bytes elided]\n", start - at);
+            at = start;
+        }
+        if end > at {
+            shown.push_str(&text[at..end]);
+            at = end;
+        }
+    }
+    shown.push('\n');
+    shown
 }
