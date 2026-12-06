@@ -163,3 +163,27 @@
 [Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
+[Doctor::FootprintSampling] 正在测量足迹，需要 120 秒……
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 限额 2 核 / 6.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
+[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 限额 2 核 / 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
+[Doctor::FootprintColumns] 项	实测	预算	结果
+[Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
+[Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)
+[Doctor::FootprintItemName] kernel 组 PSS
+[Doctor::FootprintItemName] 工作集
+[Doctor::FootprintItemName] 空闲 CPU
+[Doctor::FootprintItemName] 授权判定 p99
+[Doctor::FootprintItemName] 启动到可对话
+[Doctor::FootprintNoteText] 需要 root
+[Doctor::FootprintNoteText] 虚拟机形态暂不测量
+[Doctor::FootprintNoteText] 当前不空闲
+[Doctor::FootprintNoteText] 启动后尚未稳定
+[Doctor::FootprintNoteText] andromedad 没有给出
+[Doctor::FootprintNoteText] budgets.toml 里没有预算
+[Doctor::FootprintNoteText] 只有 12 次
+[Doctor::FootprintNoteText] 9,822 次
+[Doctor::FootprintNoteText] 余量 5.7 GiB
+[Doctor::FootprintNoteText] 不含容器运行时
+[Doctor::FootprintNoteText] lisa 之后重启过
+[Doctor::FootprintNoteText] 无法读取：/sys/fs/cgroup/memory.peak: No such file or directory

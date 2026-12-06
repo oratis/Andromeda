@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, Membership, Msg, Step, Who};
+use super::{
+    Code, DoctorMsg, FootprintItem, FootprintNote, Membership, Msg, Step, Who, bytes, grouped,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -579,5 +581,78 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+        DoctorMsg::FootprintSampling { seconds } => {
+            format!("measuring the footprint for {seconds} s…")
+        }
+        DoctorMsg::FootprintHeader {
+            profile,
+            form,
+            cpus,
+            memory,
+            idle,
+            window_seconds,
+            calibrated,
+        } => {
+            let idle = match idle {
+                Some(true) => "idle ✔",
+                Some(false) => "not idle: results for reference only",
+                None => "idle ?",
+            };
+            let window = if *window_seconds == 0 {
+                "one sample".to_owned()
+            } else {
+                format!("window {window_seconds} s")
+            };
+            let calibrated = if *calibrated {
+                "budgets calibrated"
+            } else {
+                "budgets not calibrated (targets, 02 §10)"
+            };
+            format!(
+                "Footprint · profile {profile} · {form} · limits {cpus} CPUs / {memory} · {idle} · \
+                 {window} · {calibrated}"
+            )
+        }
+        DoctorMsg::FootprintColumns => "ITEM\tMEASURED\tBUDGET\tRESULT".to_owned(),
+        DoctorMsg::FootprintItemName { item } => footprint_item(item),
+        DoctorMsg::FootprintNoteText { note } => footprint_note(note),
+        DoctorMsg::FootprintOver {
+            item,
+            measured,
+            budget,
+        } => format!(
+            "{} is {measured}, over its budget ({budget})",
+            footprint_item(item)
+        ),
+        DoctorMsg::FootprintBudgets { error } => {
+            format!("the footprint budgets could not be read, so nothing was measured: {error}")
+        }
+    }
+}
+
+fn footprint_item(item: &FootprintItem) -> String {
+    match item {
+        FootprintItem::Pss(group) => format!("{group} PSS"),
+        FootprintItem::WorkingSet => "working set".to_owned(),
+        FootprintItem::IdleCpu => "idle CPU".to_owned(),
+        FootprintItem::AuthorizeP99 => "authorization p99".to_owned(),
+        FootprintItem::Startup => "start to chat".to_owned(),
+    }
+}
+
+fn footprint_note(note: &FootprintNote) -> String {
+    match note {
+        FootprintNote::NeedsRoot => "needs root".to_owned(),
+        FootprintNote::VmNotMeasured => "not measured in a VM yet".to_owned(),
+        FootprintNote::NotIdle => "not idle".to_owned(),
+        FootprintNote::Settling => "still settling after start".to_owned(),
+        FootprintNote::NotReported => "andromedad does not report it".to_owned(),
+        FootprintNote::NoBudget => "no budget in budgets.toml".to_owned(),
+        FootprintNote::FewSamples { count } => format!("only {count} samples"),
+        FootprintNote::Samples { count } => format!("{} samples", grouped(*count)),
+        FootprintNote::Headroom { bytes: left } => format!("{} left", bytes(*left)),
+        FootprintNote::ExcludesRuntime => "without the container runtime".to_owned(),
+        FootprintNote::Restarted => "lisa restarted since".to_owned(),
+        FootprintNote::Unreadable { error } => format!("could not read: {error}"),
     }
 }

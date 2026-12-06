@@ -463,3 +463,257 @@ fn every_daemon_string_is_sanitized() {
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
     assert!(stdout.contains("x\\x1b[2Jy"), "{stdout}");
 }
+
+/// Budgets as T17 writes them, with a 2-second window so the test is quick.
+const BUDGETS: &str = r#"
+schema = 1
+calibrated = false
+
+[limits]
+cpus = 2
+memory_bytes = 6442450944
+
+[idle.cli]
+settle_seconds = 60
+window_seconds = 2
+interval_seconds = 1
+cpu_percent_of_one_core = 1.0
+working_set_bytes = 629145600
+groups = [
+  { name = "kernel", pss_bytes = 52428800 },
+  { name = "tool", pss_bytes = 0 },
+]
+
+[startup]
+container_cli_seconds = 5
+
+[latency]
+authorize_p99_ms = 5
+"#;
+
+/// A healthy, idle andromedad for `--footprint`: up for long enough, no
+/// tool process, no recent model request, and the services' numbers.
+fn measurable(working_set: u64, tools: u64) -> Vec<(&'static str, StatusCode, Value)> {
+    let mut routes = complete();
+    routes[0].2["uptime_seconds"] = json!(7980);
+    routes[0].2["started_at"] = json!("2026-12-03T13:08:02Z");
+    routes[0].2["image"] = json!({"profile": "cli", "form": "container"});
+    let services = routes
+        .iter_mut()
+        .find(|(path, ..)| *path == "/v2/services")
+        .unwrap();
+    services.2 = json!({
+        "services": [{"name": "lisa", "critical": true, "state": "ready",
+            "started_at": "2026-12-03T13:08:03Z", "ready_at": "2026-12-03T13:08:05.400Z"}],
+        "components": [{"name": "spawner", "state": "ready", "backend": "linux-landlock"}],
+        "groups": [{"group": "kernel", "processes": 1, "memory_bytes": 38_797_312, "cpu_seconds": 21.7},
+                   {"group": "tool", "processes": tools, "memory_bytes": 0, "cpu_seconds": 0.0}],
+        "limits": {"memory_limit_bytes": 6_442_450_944_u64, "cpu_limit_millis": 2000,
+                   "working_set_bytes": working_set},
+        "latency": {"since_start": {"authorize": {"count": 9822, "p99_ms": 3.1}}}});
+    routes.push((
+        "/v2/audit",
+        StatusCode::OK,
+        json!({"records": [], "next": null, "scanned_limit_hit": false, "tail_seq": 3}),
+    ));
+    routes
+}
+
+fn budgets_file(dir: &Path) -> PathBuf {
+    let path = dir.join("budgets.toml");
+    std::fs::write(&path, BUDGETS).unwrap();
+    path
+}
+
+fn items(report: &Value) -> Vec<(String, String, Option<String>)> {
+    report["footprint"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap().to_owned(),
+                item["status"].as_str().unwrap().to_owned(),
+                item["note"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+/// F06 §3.10 without root: PSS is skipped ("needs root"), never passed;
+/// the working set, CPU, authorization p99 and startup are judged from
+/// andromedad's numbers over the window.
+#[test]
+fn footprint_without_root_judges_what_andromedad_reports() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = serve(measurable(288 << 20, 0));
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let budgets = budgets.to_str().unwrap();
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["--json", "doctor", "--footprint", "--budgets", budgets],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["footprint"]["idle"], true);
+    assert_eq!(report["footprint"]["window_seconds"], 2);
+    assert_eq!(
+        items(&report),
+        [
+            (
+                "kernel_pss".into(),
+                "skip".into(),
+                Some("needs_root".into())
+            ),
+            ("tool_pss".into(), "skip".into(), Some("needs_root".into())),
+            ("working_set".into(), "pass".into(), Some("headroom".into())),
+            ("idle_cpu".into(), "pass".into(), None),
+            (
+                "authorize_p99".into(),
+                "pass".into(),
+                Some("samples".into())
+            ),
+            (
+                "startup".into(),
+                "pass".into(),
+                Some("excludes_runtime".into())
+            ),
+        ]
+    );
+    assert_eq!(report["footprint"]["items"][2]["measured"], 288 << 20);
+    assert_eq!(report["footprint"]["items"][5]["measured"], 3.4);
+    assert!(
+        !checks(&report)
+            .iter()
+            .any(|(name, _)| name.starts_with("footprint"))
+    );
+
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["doctor", "--footprint", "--budgets", budgets],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains(
+            "Footprint · profile cli · container · limits 2 CPUs / 6.0 GiB · idle ✔ · window 2 s"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("kernel PSS"), "{stdout}");
+    assert!(stdout.contains("- (needs root)"), "{stdout}");
+    assert!(stdout.contains("288.0 MiB"), "{stdout}");
+    assert!(text(&output.stderr).contains("measuring the footprint for 2 s"));
+}
+
+/// Over budget: a failed `footprint.<name>` check, exit 8.
+#[test]
+fn a_footprint_over_budget_fails() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = serve(measurable(700 << 20, 0));
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            budgets.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "footprint.working_set"), "fail");
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "footprint.working_set")
+        .unwrap();
+    assert_eq!(
+        check["message"],
+        "working set is 700.0 MiB, over its budget (≤ 600.0 MiB)"
+    );
+}
+
+/// Not idle (a tool process): one sample, every item that needs idle
+/// skipped, never failed.
+#[test]
+fn a_busy_machine_is_not_judged() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = serve(measurable(900 << 20, 1));
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            budgets.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["footprint"]["idle"], false);
+    assert_eq!(report["footprint"]["window_seconds"], 0);
+    let items = items(&report);
+    assert_eq!(
+        items[2],
+        ("working_set".into(), "skip".into(), Some("not_idle".into()))
+    );
+    assert_eq!(items[3].2.as_deref(), Some("not_idle"));
+    assert_eq!(report["footprint"]["items"][2]["measured"], 900 << 20);
+    assert!(!text(&output.stderr).contains("measuring the footprint"));
+}
+
+/// Budgets that cannot be read: a warning (8 under `--strict`), nothing
+/// measured. `--budgets` needs `--footprint`.
+#[test]
+fn unreadable_budgets_are_a_warning() {
+    let server = serve(measurable(288 << 20, 0));
+    let bin = bin();
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            "/nonexistent/budgets.toml",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "footprint"), "warn");
+    assert!(report.get("footprint").is_none());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "doctor",
+            "--strict",
+            "--footprint",
+            "--budgets",
+            "/nonexistent/budgets.toml",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(8));
+    let output = doctor(&server.path, bin.path(), &["doctor", "--budgets", "/x"]);
+    assert_eq!(output.status.code(), Some(2));
+}

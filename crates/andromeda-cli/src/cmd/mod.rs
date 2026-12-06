@@ -2,6 +2,7 @@
 //! [`CliError`] carrying its exit code.
 
 pub(crate) mod doctor;
+mod footprint;
 
 use std::path::PathBuf;
 

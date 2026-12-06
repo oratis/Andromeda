@@ -338,7 +338,19 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 - **判定细节**：`approvals` 在最早的待定事项等了 300 秒（默认 10 分钟有效期的一半；不读部署配置里的实际有效期）以上时警告；`providers` 只看已启用且已录入 key 的服务商：没有 → `fail`，全部最近一次探测通过 → `pass`，
   全部失败 → `fail`，部分失败或尚未探测 → `warn`（F06 写“没有任何 ok 的服务商”为 `fail`；全都尚未探测时这里是 `warn`）；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
-- **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
+- **`--footprint`**（T10-14，F06 §3.10，[`cmd/footprint.rs`](../../../crates/andromeda-cli/src/cmd/footprint.rs)）：预算读镜像里的 `budgets.toml`（`Paths::footprint_budgets`），`--budgets <PATH>` 可以换一份（须与 `--footprint` 同用；F06 没有这个参数，测试和开发时用）。
+  profile 与形态取 `health.image`（没有时按 `cli`、`container`）。先判断空闲：运行时间不到 `settle_seconds`、`GET /v2/services` 的 `tool` 组有进程、`GET /v2/audit` 最近 60 秒有 `model.request`，
+  都算不空闲；不空闲时只采一次样，依赖空闲的项记 `skip`（`not_idle`、`settling`），数值照样给出供参考。正在应用的变更 CLI 还看不到（T08），没有算进去。
+  空闲时按 `interval_seconds` 采样 `window_seconds`（含首尾），PSS 与工作集取最大值，CPU 取首尾之差的平均。以 root 且为容器形态时调用 `andromeda-env` 的 `footprint::sample`（与 CI 足迹门同一份实现），
+  读容器 cgroup（cgroup 命名空间的根 `/sys/fs/cgroup`）、`/proc` 与账户表；否则每次采样取 `GET /v2/services` 的 `limits.working_set_bytes` 与各组 `cpu_seconds` 之和，PSS 各项记 `skip`（`needs_root`）。
+  VM 形态的 PSS（`base` = `MemTotal − MemAvailable` − 其余各组）还没有测量，记 `skip`（`vm_not_measured`），工作集与 CPU 照常判定。
+  授权 p99 取 `latency.since_start.authorize`，少于 100 次记 `skip`；预算读 `budgets.toml` 的 `[latency] authorize_p99_ms`（本 PR 按 02 §10 补上 5 ms；没有这一项时记 `skip`）。
+  启动时间 = `lisa` 的 `ready_at` − 守护进程的 `started_at`，对照 `[startup] <形态>_<profile>_seconds`；`lisa` 的 `started_at` 比守护进程晚出这个预算以上时说明它重启过，首次 `ready_at` 已不可知，记 `skip`（`restarted`）。
+  人读输出在检查列表之后给出一行概况和一张表（项、实测、预算、结果与说明）；`--json` 增加 `footprint`（`profile`、`form`、`idle`、`window_seconds`、`calibrated`、`items[{name, measured, budget, unit, status, note}]`，`note` 是代码）。
+  超预算的项以 `footprint.<名称>` 的 `fail` 进入检查列表，退出码因此为 8；预算读不到时是一项 `footprint` 的 `warn`，不做测量。采样期间在 stderr 提示要等多久。
+  测试：`footprint.rs` 的单元测试（随仓库的 `budgets.toml` 能解析、窗口取最大与平均、预算内通过与超出失败、各种 `skip`、启动时间与重启、`services` 的采样）；
+  `tests/doctor.rs`（非 root：PSS 记 `skip` 而不是通过，其余各项判定；超预算退出 8 并给出检查；不空闲只采一次且不判定；预算读不到为警告，`--strict` 下退出 8，`--budgets` 离开 `--footprint` 是用法错误）。
+- **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续），`hardware probe` 暂留。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。
 

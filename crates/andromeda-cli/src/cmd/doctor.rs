@@ -11,7 +11,13 @@
 //!
 //! `--json` prints the report (T10 §4.6.2's shape) even when the exit
 //! status is 8 or 3: the report is the answer, not an error.
+//!
+//! `--footprint` (T10-14, F06 §3.10) adds the footprint check of
+//! [`super::footprint`]: a table after the checks, `footprint` in
+//! `--json`, and every item over its budget as a failed `footprint.<name>`
+//! check.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -22,17 +28,25 @@ use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::footprint::{self, Footprint};
 use super::{COMMIT, Context, VERSION};
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
 use crate::messages::{DoctorMsg, Membership, Msg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Also measure memory, CPU, authorization latency and startup against
+    /// the image's footprint budgets (PSS needs root).
+    #[arg(long)]
+    footprint: bool,
+    /// Budgets to judge against instead of the image's (with --footprint).
+    #[arg(long, value_name = "PATH", requires = "footprint")]
+    budgets: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,14 +61,14 @@ pub(crate) enum Status {
 /// One check: its F06 §3.1 name, status and message.
 #[derive(Debug, Clone)]
 struct Check {
-    name: &'static str,
+    name: Cow<'static, str>,
     status: Status,
     message: DoctorMsg,
 }
 
 fn check(name: &'static str, status: Status, message: DoctorMsg) -> Check {
     Check {
-        name,
+        name: Cow::Borrowed(name),
         status,
         message,
     }
@@ -879,7 +893,7 @@ fn render_checks(output: Output, checks: &[Check]) -> Vec<Value> {
 fn print_checks(output: Output, checks: &[Check]) -> Result<(), CliError> {
     let width = checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
@@ -983,7 +997,115 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
             _ => Value::Null,
         },
     );
-    report(output, &health, &bodies, &checks, args.strict)
+    let footprint = args
+        .footprint
+        .then(|| {
+            footprint_checks(
+                context,
+                &client,
+                args,
+                &health,
+                &services_answer,
+                &mut checks,
+            )
+        })
+        .flatten();
+    report(
+        output,
+        &health,
+        &bodies,
+        &checks,
+        args.strict,
+        footprint.as_ref(),
+    )
+}
+
+/// `--footprint`: the check, and a failed `footprint.<name>` check for
+/// every item over its budget; unreadable budgets are a warning.
+fn footprint_checks(
+    context: &Context,
+    client: &Client,
+    args: &DoctorArgs,
+    health: &Value,
+    services: &Answer,
+    checks: &mut Vec<Check>,
+) -> Option<Footprint> {
+    let services = match services {
+        Answer::Body(body) => Some(body),
+        _ => None,
+    };
+    let path = args
+        .budgets
+        .clone()
+        .unwrap_or_else(|| paths().footprint_budgets());
+    match footprint::run(context.output, client, health, services, &path) {
+        Ok(result) => {
+            for item in result
+                .items
+                .iter()
+                .filter(|item| item.status == Status::Fail)
+            {
+                checks.push(Check {
+                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
+                    status: Status::Fail,
+                    message: DoctorMsg::FootprintOver {
+                        item: item.what.clone(),
+                        measured: item.shown_measured(),
+                        budget: item.shown_budget(),
+                    },
+                });
+            }
+            Some(result)
+        }
+        Err(error) => {
+            checks.push(check(
+                "footprint",
+                Status::Warn,
+                DoctorMsg::FootprintBudgets {
+                    error: sanitize_line(&error),
+                },
+            ));
+            None
+        }
+    }
+}
+
+/// The footprint section: its header and table (F06 §3.10).
+fn print_footprint(output: Output, footprint: &Footprint) -> Result<(), CliError> {
+    let render = |message: DoctorMsg| output.render(&Msg::Doctor(message));
+    let mut rows = vec![
+        render(DoctorMsg::FootprintColumns)
+            .split('\t')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ];
+    for item in &footprint.items {
+        let mark = match item.status {
+            Status::Pass => "✔",
+            Status::Warn => "!",
+            Status::Fail => "✘",
+            Status::Skip => "-",
+        };
+        let result = match &item.note {
+            Some(note) => format!(
+                "{mark} ({})",
+                render(DoctorMsg::FootprintNoteText { note: note.clone() })
+            ),
+            None => mark.to_owned(),
+        };
+        rows.push(vec![
+            render(DoctorMsg::FootprintItemName {
+                item: item.what.clone(),
+            }),
+            item.shown_measured(),
+            item.shown_budget(),
+            result,
+        ]);
+    }
+    let mut text = format!("\n{}\n", render(footprint.header()));
+    text.push_str(&table(&rows).join("\n"));
+    text.push('\n');
+    Output::raw(text.as_bytes())
 }
 
 /// The endpoint bodies of a report none of which could be read: every key
@@ -1032,7 +1154,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, None)
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1057,7 +1179,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, None)
         }
         error => {
             let mut checks = vec![check(
@@ -1068,7 +1190,7 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, None)
         }
     }
 }
@@ -1080,6 +1202,7 @@ fn report(
     bodies: &Map<String, Value>,
     checks: &[Check],
     strict: bool,
+    footprint: Option<&Footprint>,
 ) -> Result<(), CliError> {
     let status = exit_status(checks, strict);
     if output.json {
@@ -1092,6 +1215,9 @@ fn report(
             document[key] = value.clone();
         }
         document["checks"] = Value::Array(render_checks(output, checks));
+        if let Some(footprint) = footprint {
+            document["footprint"] = footprint.json();
+        }
         Output::data(&document)?;
         return finish(status, output);
     }
@@ -1102,6 +1228,9 @@ fn report(
         profile: text(&health["image"]["profile"]),
     }))?;
     print_checks(output, checks)?;
+    if let Some(footprint) = footprint {
+        print_footprint(output, footprint)?;
+    }
     finish(status, output)
 }
 
@@ -1192,7 +1321,10 @@ mod tests {
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks
             .iter()
-            .map(|check| (check.name, check.status))
+            .map(|check| match check.name {
+                Cow::Borrowed(name) => (name, check.status),
+                Cow::Owned(ref name) => panic!("a footprint check here: {name}"),
+            })
             .collect()
     }
 
