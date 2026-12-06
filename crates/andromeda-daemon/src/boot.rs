@@ -10,12 +10,12 @@
 //! The steps still pending, and who brings each (coordinator,
 //! 2026-12-06); `daemon.started.data.pending_steps` lists them, so the
 //! audit says what this start did not do:
-//! - 7, the helper and the posture: Track B (T07). Until then
-//!   `start::helper_unavailable` stands in, and step 13 starts nothing;
+//! - 7, the helper and the posture: Track B (T07). Until then step 13
+//!   has no helper to spawn through, and starts nothing;
 //! - the rest of 8, the boot counter, the fallback to `good`, recovery
 //!   and factory updates: Track B (the T08 stack);
 //! - 10–11, the model gateway and LISA's token: Track C (T05). Until
-//!   then `start::NoGateway` stands in, and `lisa` waits for it;
+//!   then `gateway::NoGateway` stands in, and `lisa` waits for it;
 //! - 13 runs (T04-6 part 2, Track A) but spawns nothing until step 7
 //!   gives it a helper, so it stays listed until then;
 //! - 14, the scheduler: Track A (T04-9).
@@ -147,12 +147,9 @@ pub struct Booted {
     /// What step 13 must do about the marker found at this start: the
     /// services it must not start (T04-12).
     pub held: crate::safe_mode::AtStart,
-    /// Step 7's result (Track B, T07): until it lands, no helper and the
-    /// pending posture (`start::helper_unavailable`).
-    pub helper: crate::start::HelperStart,
     /// Steps 10–11's part for step 13 (Track C, T05): until they land,
-    /// `start::NoGateway`.
-    pub gateway: crate::start::GatewayStart,
+    /// `gateway::NoGateway`.
+    pub gateway_start: crate::gateway::GatewayStart,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
     /// with no helper or during an emergency stop (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
@@ -243,9 +240,6 @@ async fn boot_locked(
         storage: &storage,
     };
     write_started(&started, now).await?;
-    // Step 7 (Track B, T07): the helper and the posture. Until it lands,
-    // no helper and the pending posture.
-    let helper = crate::start::helper_unavailable(now);
     // Step 8 (the active generation), step 9 (its rules), then step 10's
     // secret store.
     let loaded = activate_generation(paths, now).and_then(|active| {
@@ -283,7 +277,6 @@ async fn boot_locked(
         models: &models,
         stopped: &stopped,
         generation,
-        helper: &helper,
     };
     let (approvals, context, session_service) = match sessions.start(now).await {
         Ok(started) => started,
@@ -328,8 +321,7 @@ async fn boot_locked(
         stopped,
         safe_mode,
         held,
-        helper,
-        gateway: crate::start::GatewayStart::unavailable(),
+        gateway_start: crate::gateway::GatewayStart::unavailable(),
         supervisor: None,
         generation,
         exec: None,
@@ -350,7 +342,6 @@ struct SessionsStart<'a> {
     models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
     stopped: &'a Arc<AtomicBool>,
     generation: GenerationId,
-    helper: &'a crate::start::HelperStart,
 }
 
 impl SessionsStart<'_> {
@@ -390,13 +381,16 @@ impl SessionsStart<'_> {
         let broker = ApprovalBroker::open(broker_cfg, audit, now)
             .await
             .map_err(|e| fail("the approval broker", e))?;
-        let context = Arc::new(BootContext::from_helper(
-            Arc::clone(self.rules),
-            self.generation,
-            Arc::clone(self.stopped),
-            self.models.model_routes(),
-            self.helper,
-        ));
+        let context = Arc::new(
+            BootContext::new(
+                Arc::clone(self.rules),
+                self.generation,
+                Arc::clone(self.stopped),
+                self.models.model_routes(),
+                now,
+            )
+            .map_err(|e| fail("the kernel context", e))?,
+        );
         let ports = Ports {
             issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
             approvals: Arc::new(broker.clone()),
@@ -1386,26 +1380,22 @@ impl Booted {
     /// failures. Nothing starts without a helper (step 7) or during an
     /// emergency stop.
     pub fn start_services(&mut self) {
-        let launch = self
-            .helper
-            .helper
-            .as_ref()
-            .map(|h| Arc::clone(&h.client) as Arc<dyn crate::supervisor::Launch>);
-        self.start_services_with(launch);
+        // Step 7 (Track B) brings the helper link this spawns through;
+        // until then there is nothing to spawn with.
+        self.start_services_with(None);
     }
 
     /// [`Booted::start_services`] spawning through `launch` (tests give a
     /// helper of their own).
     pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
-        use crate::start::{Services, ServicesStart, requirements, start_services};
-        let reqs = self.helper.helper.as_ref().map_or(
-            andromeda_executor::proto::Requirements {
-                landlock: true,
-                seccomp: true,
-                cgroup: false,
-            },
-            |h| requirements(&h.capabilities),
-        );
+        use crate::start::{Services, ServicesStart, start_services};
+        // What the helper reports it has comes with step 7's link; until
+        // then Landlock and seccomp, which every supported kernel has.
+        let reqs = andromeda_executor::proto::Requirements {
+            landlock: true,
+            seccomp: true,
+            cgroup: false,
+        };
         let logs = self.paths.logs_dir();
         let started = start_services(&ServicesStart {
             paths: &self.paths,
@@ -1419,7 +1409,7 @@ impl Booted {
             ),
             launch,
             requirements: reqs,
-            lisa: Arc::clone(&self.gateway.lisa),
+            lisa: Arc::clone(&self.gateway_start.lisa),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
             held: &self.held,
             stopped: self.stopped.load(Ordering::SeqCst),

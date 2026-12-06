@@ -83,43 +83,15 @@ impl BootContext {
         model_routes: Vec<(ProviderId, Vec<String>)>,
         now: DateTime<Utc>,
     ) -> Result<Self, String> {
-        let helper = crate::start::helper_unavailable(now);
-        Ok(Self::from_helper(
-            rules,
-            generation,
-            stopped,
-            model_routes,
-            &helper,
-        ))
-    }
-
-    /// As [`Self::new`], with what startup step 7 found (T04 §4.3): its
-    /// posture, and what the helper attests; with no helper, `none`
-    /// attestations, so T02 denies what needs isolation.
-    #[must_use]
-    pub fn from_helper(
-        rules: Arc<RuleSet>,
-        generation: GenerationId,
-        stopped: Arc<AtomicBool>,
-        model_routes: Vec<(ProviderId, Vec<String>)>,
-        helper: &crate::start::HelperStart,
-    ) -> Self {
-        let (executor, harness) = helper.helper.as_ref().map_or_else(
-            || {
-                let none = Arc::new(andromeda_executor::attest::none_attestation(
-                    helper.posture.boundary,
-                ));
-                (Arc::clone(&none), none)
-            },
-            |h| (Arc::clone(&h.executor), Arc::clone(&h.harness)),
-        );
+        let posture = pending_posture(now);
+        let none = andromeda_executor::attest::none_attestation(posture.boundary);
         let snapshot = ContextSnapshot {
             rules,
             generation,
-            posture_digest: helper.posture_digest.clone(),
-            posture: Arc::clone(&helper.posture),
-            executor,
-            harness,
+            posture_digest: posture.digest().map_err(|e| e.to_string())?,
+            posture: Arc::new(posture),
+            executor: Arc::new(none.clone()),
+            harness: Arc::new(none),
             brokers: BrokerFacts {
                 gateway: false,
                 privileged_executor: false,
@@ -127,10 +99,10 @@ impl BootContext {
             stopped: stopped.load(Ordering::SeqCst),
             model_routes: Arc::new(model_routes),
         };
-        Self {
+        Ok(Self {
             base: RwLock::new(Arc::new(snapshot)),
             stopped,
-        }
+        })
     }
 
     /// A new snapshot (a generation activated, the posture changed).

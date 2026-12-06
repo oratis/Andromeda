@@ -1,18 +1,15 @@
-//! Startup step 13, and what it takes from steps 7 and 10–11 (T04 §4.3;
-//! T04-6 part 2).
+//! Startup step 13 (T04 §4.3; T04-6 part 2).
 //!
 //! Owners of the startup steps still pending (coordinator, 2026-12-06):
-//! - step 7 (the helper and the posture): Track B, T07;
+//! - step 7 (the helper and the posture): Track B, T07. Its helper link
+//!   (`posture::HelperLink`, which reconnects) is what step 13 spawns
+//!   through; until it lands, step 13 has nothing to spawn with;
 //! - the rest of step 8 (the boot counter, the fallback, recovery,
 //!   factory updates): Track B's T08 stack;
-//! - steps 10–11 (the model gateway and LISA's token): Track C, T05;
+//! - steps 10–11 (the model gateway and LISA's token): Track C, T05,
+//!   through [`crate::gateway::LisaEnvSource`]; until they land,
+//!   `gateway::NoGateway` stands in and `lisa` waits;
 //! - step 13 (this module) and step 14 (the scheduler, T04-9): Track A.
-//!
-//! [`HelperStart`] and [`GatewayStart`] are the contract between those
-//! steps and step 13. Until steps 7 and 10–11 land, [`helper_unavailable`]
-//! and [`NoGateway`] stand in. With no helper, step 13 starts nothing, as
-//! T04 §4.3 row 7 says: the kernel runs, every execution answers
-//! `sandbox_unavailable`.
 //!
 //! Step 13 ([`start_services`]) runs the supervisor over the built-in
 //! `lisa` (T11 §4.2.2) and the current generation's
@@ -23,115 +20,17 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use andromeda_core::{IsolationAttestation, NetworkNeed, Paths, Posture};
+use andromeda_core::{NetworkNeed, Paths};
 use andromeda_executor::proto::{HelperCapabilities, Requirements, SpawnId, SpawnRequest};
-use andromeda_executor::spawner::SpawnerClient;
 use andromeda_harness::{ServiceAccount, ServiceManifest, ServiceSource};
 use andromeda_lisa::launch;
-use chrono::{DateTime, Utc};
 
+use crate::gateway::LisaEnvSource;
 use crate::safe_mode::AtStart;
 use crate::supervisor::{
     BasicRequests, BoxFut, Launch, RequestError, ServiceAudit, ServiceRequests, Supervisor,
     SupervisorConfig,
 };
-
-/// Startup step 7's result (T04 §4.3). It never fails the start: a helper
-/// that cannot be reached means a degraded posture, and every execution
-/// answers `sandbox_unavailable`.
-pub struct HelperStart {
-    /// `None` when the helper could not be reached or the handshake failed.
-    pub helper: Option<HelperHandle>,
-    /// Determined after the handshake; `posture.determined` is written.
-    pub posture: Arc<Posture>,
-    pub posture_digest: String,
-}
-
-impl std::fmt::Debug for HelperStart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HelperStart")
-            .field("helper", &self.helper.is_some())
-            .field("posture_digest", &self.posture_digest)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The handshaken helper.
-pub struct HelperHandle {
-    /// The supervisor's `Launch`, and `/v2/exec`'s `ExecService` client.
-    pub client: Arc<SpawnerClient>,
-    /// `HelloOk.capabilities`.
-    pub capabilities: Arc<HelperCapabilities>,
-    /// What T02 is told it may rely on (`IsolationFacts`).
-    pub executor: Arc<IsolationAttestation>,
-    pub harness: Arc<IsolationAttestation>,
-}
-
-/// Until step 7 lands: no helper, and the pending posture (the strictest
-/// one, `kernel::pending_posture`). Its digest cannot fail (a fixed
-/// value); if it ever did, the empty digest matches no envelope, and
-/// every decision is refused as stale (fail closed).
-#[must_use]
-pub fn helper_unavailable(now: DateTime<Utc>) -> HelperStart {
-    let posture = crate::kernel::pending_posture(now);
-    let posture_digest = posture.digest().unwrap_or_default();
-    HelperStart {
-        helper: None,
-        posture: Arc::new(posture),
-        posture_digest,
-    }
-}
-
-/// LISA's environment for one start (T11 §4.2.3): T05's `LisaModelEnv`
-/// resolved with a token issued for this start, and the kernel secret
-/// `lisa_web_token`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LisaEnv {
-    pub set: Vec<(String, String)>,
-    pub unset: Vec<String>,
-    pub web_token: String,
-}
-
-/// Steps 10–11's part for step 13.
-pub trait LisaEnvSource: Send + Sync + 'static {
-    /// Before **every** start of `lisa`: a new gateway token (the previous
-    /// one revoked) and the model environment resolved with it.
-    ///
-    /// # Errors
-    /// The gateway cannot issue one now: that start waits (not a crash).
-    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>>;
-}
-
-/// Until steps 10–11 land: no gateway, so LISA does not start.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoGateway;
-
-impl LisaEnvSource for NoGateway {
-    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>> {
-        Box::pin(async { Err("the model gateway is not started (steps 10–11)".into()) })
-    }
-}
-
-/// Steps 10–11's result for step 13.
-#[derive(Clone)]
-pub struct GatewayStart {
-    pub lisa: Arc<dyn LisaEnvSource>,
-}
-
-impl std::fmt::Debug for GatewayStart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GatewayStart").finish_non_exhaustive()
-    }
-}
-
-impl GatewayStart {
-    #[must_use]
-    pub fn unavailable() -> Self {
-        Self {
-            lisa: Arc::new(NoGateway),
-        }
-    }
-}
 
 /// The built-in `lisa` service (T11 §4.2.2): `serve --web` from the
 /// installed package, in the workspace, critical, ready when

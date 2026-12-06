@@ -1366,10 +1366,10 @@ struct Tokens {
     extra: Vec<(String, String)>,
 }
 
-impl andromeda_daemon::start::LisaEnvSource for Tokens {
+impl andromeda_daemon::gateway::LisaEnvSource for Tokens {
     fn for_next_start(
         &self,
-    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<andromeda_daemon::start::LisaEnv, String>>
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<andromeda_daemon::gateway::LisaEnv, String>>
     {
         let n = self
             .issued
@@ -1378,7 +1378,7 @@ impl andromeda_daemon::start::LisaEnvSource for Tokens {
         let mut set = vec![("ANTHROPIC_API_KEY".to_owned(), format!("token-{n}"))];
         set.extend(self.extra.iter().cloned());
         Box::pin(async move {
-            Ok(andromeda_daemon::start::LisaEnv {
+            Ok(andromeda_daemon::gateway::LisaEnv {
                 set,
                 unset: vec!["OPENAI_ORG_ID".into()],
                 web_token: "ab".repeat(32),
@@ -1418,9 +1418,9 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
     let source = tokens(&[]);
-    kernel.gateway = andromeda_daemon::start::GatewayStart {
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
         lisa: std::sync::Arc::clone(&source)
-            as std::sync::Arc<dyn andromeda_daemon::start::LisaEnvSource>,
+            as std::sync::Arc<dyn andromeda_daemon::gateway::LisaEnvSource>,
     };
     let helper = StepHelper::new(50);
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
@@ -1455,7 +1455,7 @@ async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
     fs::write(f.kernel().join("stopped"), b"{}").unwrap();
     let mut kernel = f.boot().await.unwrap();
     let helper = StepHelper::new(50);
-    kernel.gateway = andromeda_daemon::start::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     assert!(kernel.supervisor.is_none(), "stopped");
     kernel.stop("test").await;
@@ -1469,7 +1469,7 @@ async fn step_13_starts_nothing_without_a_helper_during_a_stop_or_held() {
     )
     .unwrap();
     let mut kernel = f.boot().await.unwrap();
-    kernel.gateway = andromeda_daemon::start::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     let supervisor = kernel.supervisor.clone().unwrap();
     assert!(supervisor.status().iter().all(|s| s.name != "lisa"), "held");
@@ -1509,7 +1509,7 @@ async fn lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment(
     kernel.stop("test").await;
 
     let mut kernel = f.boot().await.unwrap();
-    kernel.gateway = andromeda_daemon::start::GatewayStart {
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
         lisa: tokens(&[("NODE_OPTIONS", "--require /tmp/x.js")]),
     };
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
@@ -1553,7 +1553,7 @@ async fn step_13_starts_the_generations_services() {
     );
     let mut kernel = f.boot().await.unwrap();
     assert!(f.home().join("harness/services/web.toml").exists());
-    kernel.gateway = andromeda_daemon::start::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
     let helper = StepHelper::new(60_000);
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
     wait_until("both", || helper.spawned().len() >= 2).await;
