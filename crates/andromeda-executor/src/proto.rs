@@ -1068,7 +1068,7 @@ pub enum HelperMessage {
 // Decoding
 // ---------------------------------------------------------------------------
 
-const CLIENT_TYPES: &[&str] = &[
+pub(crate) const CLIENT_TYPES: &[&str] = &[
     "hello",
     "capabilities",
     "list",
@@ -1082,7 +1082,7 @@ const CLIENT_TYPES: &[&str] = &[
     "resize",
     "hangup",
 ];
-const HELPER_TYPES: &[&str] = &[
+pub(crate) const HELPER_TYPES: &[&str] = &[
     "hello_ok",
     "capabilities_ok",
     "capabilities_changed",

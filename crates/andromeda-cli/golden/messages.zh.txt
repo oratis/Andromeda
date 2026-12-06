@@ -268,6 +268,27 @@
 [Session::ClosedNow] 会话 7c3e0000 已关闭；andromedad 没有说明是否由这次请求关闭。
 [Session::MessageTooLong] 说明最多 200 个字符
 [Session::NoSession] 无法读取 andromedad 的应答：其中没有 `session` 对象
+[Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
+[Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
+[Ops::Restarting] 正在重启 lisa（starting）
+[Ops::StopOn] 紧急停止已启用（自 2026-12-03 15:04 UTC，由 operator 触发）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopOn] 紧急停止已启用。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopEffects] 待确认事项在停止期间只能拒绝。恢复：`andromeda resume`
+[Ops::ReasonDropped] 理由超过 256 个字符，没有记录；停止已照常生效
+[Ops::ReasonDropped] andromedad 没有接受理由；停止已照常生效，理由未记录
+[Ops::NotStopped] 系统不在紧急停止状态，无需恢复。
+[Ops::ResumePrompt] 输入确认码 K7Q2 解除紧急停止，直接回车取消: 
+[Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
+[Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
+[Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
+[Ops::StopIncomplete] 紧急停止已生效（自 2026-12-03 15:02 UTC 起，由 operator 发起），但有步骤没有完成：kill_agents: 2 processes did not end。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopIncomplete] 紧急停止已生效，但有步骤没有完成。用 `andromeda doctor` 检查；可以再运行一次 `andromeda stop`。
+[Ops::StopNotOn] 紧急停止没有生效：the state volume cannot be written
+[Ops::StopNotOn] andromedad 已应答，但说紧急停止没有生效。
+[Ops::StillStopped] 仍处于紧急停止（自 2026-12-03 15:02 UTC 起，由 operator 发起）：the state volume cannot be written。
+[Ops::StillStopped] 仍处于紧急停止。
+[Ops::ResumeIncomplete] 紧急停止已解除，但有步骤没有完成：the lisa service did not start within 30 s。用 `andromeda services list` 检查。
+[Ops::BadService] 这不是服务名；参见 `andromeda services list`。
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

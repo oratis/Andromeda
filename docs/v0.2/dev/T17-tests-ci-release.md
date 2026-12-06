@@ -148,6 +148,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查在 Containerfile 的 `lisa-build` 阶段，构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3、G-S1 要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
 
 ### 4.3 模拟的模型上游
 
@@ -665,7 +666,7 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
 - **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
-  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `GENERATION`：第 8 步的 `harness` 链接，等 T04-4 第三部分；`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
+  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在没有条目：`GENERATION` 随 T04-4 第三部分清空，`DAEMON` 随 T04-7 后续清空；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
   `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过；其余各项照常判定，任一失败就以 1 退出。全部通过而有 pending 项时，最后一行是 `ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL`
   （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不算一项，不重复报告。
   脚本保证这些条目不会比步骤活得更久，也不会掩盖别的失败，见 T12 §6.2 的现状。

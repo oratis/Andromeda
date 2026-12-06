@@ -48,7 +48,8 @@ struct Cli {
     /// Do not print notes on stderr; errors are still printed.
     #[arg(short, long, global = true)]
     quiet: bool,
-    /// Answer yes to confirmations: replace or delete without asking.
+    /// Answer yes to confirmations: replace or delete keys, and lift an
+    /// emergency stop (`resume`), without asking.
     #[arg(long, global = true)]
     yes: bool,
     /// Language of human-readable text: `zh` or `en`. Defaults to the
@@ -121,6 +122,20 @@ enum Command {
         #[command(subcommand)]
         command: cmd::session::SessionCommand,
     },
+    /// The supervised processes: list them, restart one (operator).
+    Services {
+        #[command(subcommand)]
+        command: cmd::control::ServicesCommand,
+    },
+    /// Emergency stop: end every agent process, stop lisa and the services,
+    /// refuse every model request. Takes effect at once, without asking.
+    Stop {
+        /// Why, for the audit log.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
+    Resume,
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -597,6 +612,9 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Gen { command } => cmd::generation::run(&context, &command),
         Command::Change { command } => cmd::change::run(&context, &command),
         Command::Session { command } => cmd::session::run(&context, &command),
+        Command::Services { command } => cmd::control::services(&context, &command),
+        Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
+        Command::Resume => cmd::control::resume(&context),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(

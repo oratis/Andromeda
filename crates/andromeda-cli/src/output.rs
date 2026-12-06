@@ -119,6 +119,12 @@ fn stdout(bytes: &[u8]) -> Result<(), CliError> {
         .map_err(|error| CliError::runtime(format!("could not write to stdout: {error}")))
 }
 
+/// `2026-12-03T15:02:11Z` as `2026-12-03 15:02 UTC` (rule 5).
+pub(crate) fn when(value: &serde_json::Value) -> Option<String> {
+    let at: chrono::DateTime<chrono::Utc> = value.as_str()?.parse().ok()?;
+    Some(at.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
 /// Display width: East Asian wide characters take two columns.
 pub(crate) fn width(text: &str) -> usize {
     text.chars()
@@ -197,6 +203,23 @@ pub(crate) fn sanitize(text: &str) -> String {
     escape(text, &['\n', '\t'])
 }
 
+/// `text` on one line with nothing hidden or reordered, for a line that is
+/// stored and shown elsewhere (an approval's summary, a line for the
+/// model): controls and [`is_invisible`] characters, bidirectional
+/// overrides included, become spaces (#227 review: U+202E could make an
+/// approval read as another command).
+pub(crate) fn flatten(text: &str) -> String {
+    text.chars()
+        .map(|c| if shown_plainly(c) { c } else { ' ' })
+        .collect()
+}
+
+/// Whether `c` is neither a control nor an invisible or reordering
+/// character.
+pub(crate) fn shown_plainly(c: char) -> bool {
+    !c.is_control() && !is_invisible(u32::from(c))
+}
+
 /// [`sanitize`] for a single-line field (a principal, a listener, an error
 /// message): newline and tab are escaped too, so the text cannot forge an
 /// extra output line.
@@ -207,6 +230,14 @@ pub(crate) fn sanitize_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines stored and shown elsewhere lose what hides or reorders text.
+    #[test]
+    fn flattened_lines_hide_nothing() {
+        assert_eq!(flatten("a\u{202e}b\u{2028}c\x1bd\u{feff}e"), "a b c d e");
+        assert_eq!(flatten("plain: ünïcødé 中文"), "plain: ünïcødé 中文");
+        assert!(shown_plainly('é') && !shown_plainly('\u{2067}') && !shown_plainly('\t'));
+    }
 
     #[test]
     fn terminal_controls_become_visible() {
