@@ -389,6 +389,8 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 方向判定（供 T08 计算 `ChangeClassification.direction`）：`force_kind` 由 `""` 改为 `"personal"` = 收紧，反之 = 放宽；`not_personal` 增加条目 = 放宽，删除 = 收紧；`assume_boundary` 由空改为有值 = 放宽，反之 = 收紧。与 T02 §4.10 “姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽”一致。
 
+实现（T07-8）：[`overrides.rs`](../../../crates/andromeda-env/src/overrides.rs) 的 `DeployPosture::from_config(personal_mounts, force_kind)` 与 `HarnessPosture::from_manifest(force_kind, not_personal, assume_boundary)` 把两张 `[posture]` 表变成 `determine` 的输入：`force_kind` 只能是 `""` 或 `"personal"`，路径必须是绝对路径，`assume_boundary` 只能是 `""`、`"container"` 或 `"vm"`，其余一律报错（`OverrideError`），不悄悄当作缺省。只接受普通值，`andromeda-env` 不依赖守护进程或 harness 的类型；守护进程在第 7 步与代际激活时调用它们（T07-9 的接线）。
+
 `principal_separation`、`egress_control`、`sandbox_features`、限额是事实，**没有任何覆盖入口**。T10 §9 第 4 问（`setup` 里“选姿态”）的答案：`setup` 以 operator 身份提交一个把 `harness.toml` 的 `force_kind` 设为 `"personal"` 的变更，属于 Ring 1 收紧，自动生效，不需要新端点。
 
 ### 4.8 重新评估、审计与信封失效

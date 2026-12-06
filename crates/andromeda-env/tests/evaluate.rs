@@ -256,3 +256,60 @@ fn the_mount_watch_sees_each_change_once() {
     assert!(watch.changed(&fs));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// T07-8: the two `[posture]` tables become the overrides `determine`
+/// takes; what T07 §4.7 refuses is an error, never a quiet default.
+#[test]
+fn the_posture_tables_become_overrides() {
+    use andromeda_core::MachineBoundary;
+    use andromeda_env::overrides::HarnessPosture;
+    let deploy = DeployPosture::from_config(&[PathBuf::from("/home/me")], "personal").unwrap();
+    assert_eq!(
+        deploy,
+        DeployPosture {
+            personal_mounts: vec![PathBuf::from("/home/me")],
+            force_personal: true,
+        }
+    );
+    assert_eq!(
+        DeployPosture::from_config(&[], "").unwrap(),
+        DeployPosture::default()
+    );
+    for (mounts, kind, key) in [
+        (vec![PathBuf::from("home")], "", "personal_mounts"),
+        (vec![], "disposable", "force_kind"),
+    ] {
+        assert_eq!(
+            DeployPosture::from_config(&mounts, kind).unwrap_err().key,
+            key
+        );
+    }
+    let harness = HarnessPosture::from_manifest("", &[PathBuf::from("/srv/data")], "vm").unwrap();
+    assert_eq!(
+        harness,
+        HarnessPosture {
+            force_personal: false,
+            not_personal: vec![PathBuf::from("/srv/data")],
+            assume_boundary: Some(MachineBoundary::Vm),
+        }
+    );
+    assert_eq!(
+        HarnessPosture::from_manifest("", &[], "container")
+            .unwrap()
+            .assume_boundary,
+        Some(MachineBoundary::Container)
+    );
+    for (kind, paths, boundary, key) in [
+        ("disposable", vec![], "", "force_kind"),
+        ("", vec![PathBuf::from("data")], "", "not_personal"),
+        ("", vec![], "none", "assume_boundary"),
+        ("", vec![], "jail", "assume_boundary"),
+    ] {
+        assert_eq!(
+            HarnessPosture::from_manifest(kind, &paths, boundary)
+                .unwrap_err()
+                .key,
+            key
+        );
+    }
+}

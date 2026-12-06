@@ -43,3 +43,83 @@ pub struct PostureConfig {
     /// profiles, so `determine` does not read it (T07 §4.5).
     pub profile: DeployProfile,
 }
+
+/// An override value the rules refuse (T07 §4.7).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("[posture] {key}: {why}")]
+pub struct OverrideError {
+    pub key: &'static str,
+    pub why: String,
+}
+
+fn force_personal(key: &'static str, force_kind: &str) -> Result<bool, OverrideError> {
+    match force_kind {
+        "" => Ok(false),
+        "personal" => Ok(true),
+        other => Err(OverrideError {
+            key,
+            why: format!(
+                "only \"\" or \"personal\" (an override can only tighten the kind), found \"{other}\""
+            ),
+        }),
+    }
+}
+
+fn absolute(key: &'static str, paths: &[PathBuf]) -> Result<Vec<PathBuf>, OverrideError> {
+    match paths.iter().find(|p| !p.is_absolute()) {
+        Some(p) => Err(OverrideError {
+            key,
+            why: format!("{} is not an absolute path", p.display()),
+        }),
+        None => Ok(paths.to_vec()),
+    }
+}
+
+impl DeployPosture {
+    /// From `/etc/andromeda/andromedad.toml` `[posture]` (T04 §4.2):
+    /// `personal_mounts` and `force_kind`.
+    ///
+    /// # Errors
+    /// A relative mount, or a `force_kind` other than `""` or `"personal"`.
+    pub fn from_config(
+        personal_mounts: &[PathBuf],
+        force_kind: &str,
+    ) -> Result<Self, OverrideError> {
+        Ok(Self {
+            personal_mounts: absolute("personal_mounts", personal_mounts)?,
+            force_personal: force_personal("force_kind", force_kind)?,
+        })
+    }
+}
+
+impl HarnessPosture {
+    /// From the current generation's `harness.toml` `[posture]` (T08-2's
+    /// `PostureOverrides`): `force_kind`, `not_personal`, `assume_boundary`.
+    ///
+    /// # Errors
+    /// A `force_kind` other than `""` or `"personal"`, a relative path in
+    /// `not_personal`, or an `assume_boundary` other than `""`,
+    /// `"container"` or `"vm"`.
+    pub fn from_manifest(
+        force_kind: &str,
+        not_personal: &[PathBuf],
+        assume_boundary: &str,
+    ) -> Result<Self, OverrideError> {
+        let assume_boundary = match assume_boundary {
+            "" => None,
+            "container" => Some(MachineBoundary::Container),
+            "vm" => Some(MachineBoundary::Vm),
+            other => {
+                return Err(OverrideError {
+                    key: "assume_boundary",
+                    why: format!("only \"\", \"container\" or \"vm\", found \"{other}\""),
+                });
+            }
+        };
+        Ok(Self {
+            force_personal: force_personal("force_kind", force_kind)?,
+            not_personal: absolute("not_personal", not_personal)?,
+            assume_boundary,
+        })
+    }
+}
