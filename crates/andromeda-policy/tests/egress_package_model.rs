@@ -367,14 +367,57 @@ fn taint_never_reaches_model_calls() {
     assert_eq!(f.one(model("anthropic", "claude-x")).effect, Effect::Allow);
 }
 
+/// T02 §9 item 9 (with T02-11): rules that would deny every model call
+/// without asking anyone are refused when compiled: a confirmation rule on
+/// `model_call`, and a grant set with a model resource that asks.
 #[test]
-fn a_confirmation_rule_on_model_calls_denies_without_asking() {
-    let f = Fixture {
-        rules: rules_with(
-            "schema = 1\nconfirm = [{ id = \"models\", actions = [\"model_call\"], policy = \"always\" }]",
-        ),
-        ..fixture()
+fn rules_that_would_deny_every_model_call_do_not_compile() {
+    let compile = |extra: &str| {
+        let vars = andromeda_policy::PathVars {
+            andromeda_home: "/vol".into(),
+            workspace: "/workspace".into(),
+            lisa_home: "/vol/lisa".into(),
+            aliases: vec![],
+        };
+        andromeda_policy::RuleSet::compile(
+            andromeda_policy::RuleSource {
+                name: "builtin",
+                text: include_str!("../builtin/builtin.toml"),
+            },
+            &[andromeda_policy::RuleSource {
+                name: "60",
+                text: extra,
+            }],
+            &vars,
+        )
     };
+    let e = compile(
+        "schema = 1\nconfirm = [{ id = \"models\", actions = [\"model_call\"], policy = \"always\" }]",
+    )
+    .unwrap_err();
+    assert_eq!(e.table, "confirm", "{e:?}");
+    for policy in ["once_per_session", "always"] {
+        let e = compile(&format!(
+            "schema = 1\n[grant_set.m]\nresources = [{{type=\"model\", provider=\"anthropic\", models=[\"claude-*\"]}}]\nconfirmation = \"{policy}\"\n"
+        ))
+        .unwrap_err();
+        assert_eq!(e.table, "grant_set", "{e:?}");
+    }
+    assert!(
+        compile("schema = 1\n[grant_set.m]\nresources = [{type=\"model\", provider=\"anthropic\", models=[\"claude-*\"]}]\n")
+            .is_ok()
+    );
+    // A grant that asks anyway (issued otherwise) still denies, never asks.
+    let f = with(
+        without_models(fixture()),
+        confirmation(
+            grant(
+                95,
+                json!({"type":"model","provider":"anthropic","models":["claude-*"]}),
+            ),
+            "always",
+        ),
+    );
     let v = f.one(model("anthropic", "claude-x"));
     assert_eq!((v.effect, codes(&v)), (Effect::Deny, vec!["no_grant"]));
 }
