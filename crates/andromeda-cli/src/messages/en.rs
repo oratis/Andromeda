@@ -739,7 +739,9 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::Tainted { sources } => {
             let mut text = "TAINTED: this session read untrusted content".to_owned();
-            if !sources.is_empty() {
+            if sources.is_empty() {
+                text.push_str(" (sources not reported)");
+            } else {
                 let _ = write!(text, " — {}", sources.join("; "));
             }
             text
@@ -748,6 +750,16 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::OperationsTitle => "Files the change touches:".to_owned(),
         ApprovalsMsg::ActionsTitle => "Actions the kernel resolved:".to_owned(),
         ApprovalsMsg::Reasons { reasons } => format!("Why it asks: {}", reasons.join("; ")),
+        ApprovalsMsg::Tool { name } => format!("Tool: {name}"),
+        ApprovalsMsg::SessionGrants { grants } => format!(
+            "--scope session would also allow, for the rest of this session: {}",
+            grants.join("; ")
+        ),
+        ApprovalsMsg::ConfirmsGrants => {
+            "Approving also confirms this session's grants: later calls under them are not asked."
+                .to_owned()
+        }
+        ApprovalsMsg::Binds { text } => format!("Also bound by the digest: {text}"),
         ApprovalsMsg::Scopes { scopes } => format!("Scopes offered: {}", scopes.join(" | ")),
         ApprovalsMsg::Digest { short } => format!("Digest: sha256 {short}"),
         ApprovalsMsg::AskStats {

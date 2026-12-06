@@ -165,12 +165,16 @@
 [Approvals::Facts] 种类 call · 风险 L3 · 会话 7979a783（interactive） · 代际 17
 [Approvals::Facts] 种类 change · 风险 L2
 [Approvals::Tainted] 污点：该会话读入过不可信内容 —— web https://example.com/post (15:01:12Z)
-[Approvals::Tainted] 污点：该会话读入过不可信内容
+[Approvals::Tainted] 污点：该会话读入过不可信内容（来源未报告）
 [Approvals::Untrusted] harness 自述（不可信）  git push origin main
 [Approvals::OperationsTitle] 变更涉及的文件：
 [Approvals::ActionsTitle] 内核解析出的动作：
 [Approvals::Reasons] 需要确认的原因  needs_confirmation: github.com:443 is not on the allowlist
 [Approvals::Scopes] 可选范围        once | session
+[Approvals::Tool] 工具            bash
+[Approvals::SessionGrants] 选 --scope session 时本会话内还将允许  {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
+[Approvals::ConfirmsGrants] 批准同时确认本会话的授权：之后在这些授权下的调用不再询问。
+[Approvals::Binds] 摘要还绑定了    {"call":"7979a783-3202-4c37-81e0-5504bb5f6051","generation":17}
 [Approvals::Digest] 摘要            sha256 9f2c41d7a0e35b1c…b7e1
 [Approvals::AskStats] 本会话最近 60 分钟内被询问 3 次，拒绝 1 次。
 [Approvals::NotPending] 该事项已不是待确认状态（现在是 expired）；没有发出任何决定。

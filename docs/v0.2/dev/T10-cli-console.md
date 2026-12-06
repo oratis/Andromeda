@@ -397,13 +397,17 @@ $ andromeda approvals approve 0b6f2c1e --scope once
 种类 call · 风险 L3 · 会话 7979a783（interactive）· 代际 17
 污点 是 —— web https://example.com/post（15:01:12Z）
 
-harness 自述（不可信）  git push origin main
+工具            bash
 内核解析出的动作
   1  execute   /usr/bin/git push origin main
-               cwd /workspace/repo · env minimal · network allowlist · 限时 120 s
+               cwd /workspace/repo · network allowlist
+               env minimal
+               limits output_bytes 1048576 · wall_seconds 120
   2  network   github.com:443
+选 --scope session 时本会话内还将允许  {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
+harness 自述（不可信）  git push origin main
 需要确认的原因  needs_confirmation：出网目标 github.com:443 不在白名单内
-可选范围        once | session（本会话内允许访问 github.com:443）
+可选范围        once | session
 摘要            sha256 9f2c41d7a0e35b1c…b7e1
 
 该会话读入过不可信内容。输入确认码 K7Q2 批准，直接回车取消: K7Q2
@@ -414,20 +418,27 @@ harness 自述（不可信）  git push origin main
 
 - `list` 发 `GET /v2/approvals?state=…[&session=…]`，表格列为 ID 前 8 位、种类、风险（`l3_…` 写成 `L3`）、污点、剩余（待确认的按 `expires_at` 算，一小时内 `08:41`，以上 `23:58h`；其他状态写状态名）、
   会话前 8 位、摘要（转义，截到 60 字符），末行是 `counts.pending`。`--session` 要完整 ID。`--watch` 先取一次，再以响应的 `rev` 做 `since_rev` 长轮询；`rev` 变了就带时间戳重印，
-  待确认数增加时向 stderr 响铃；没变化又立即返回时至少隔 1 秒再问；守护进程重启时按 1、2、5、10 秒重试。`--json` 原样输出（`--watch` 时每次变化一行）。
-- `show` 按 F04 §3.2 的次序：标题与剩余时间、种类与风险与会话（来源）与代际、**污点来源在前**、harness 自述标为不可信、内核解析出的动作（`execute` 写程序与参数，次行是 cwd、env、network、限时；
-  `network_request` 写主机与端口；其他种类写规范化 JSON）、原因、可选范围、摘要前 16 位与后 4 位、本会话最近一小时的询问与拒绝次数。变更事项列出 `details.operations`。所有守护进程文本都转义。
+  出现新的待确认事项（按 ID 比较，不按数量：一个被处理、一个新到时数量不变也响，#280 评审后）时向 stderr 响铃；没变化又立即返回时至少隔 1 秒再问；守护进程重启时按 1、2、5、10 秒重试。`--json` 原样输出（`--watch` 时每次变化一行）。
+- `show` 按 F04 §3.2 第 1 条的次序：标题与剩余时间、种类与风险与会话（来源）与代际、**污点来源在前**（以核对过的 `subject.tainted` 为准；带污点而守护进程没给来源时写“来源未报告”）、
+  然后是摘要绑定的全部内容：工具（`subject.tool`）、内核解析出的动作——`execute` 写程序与参数（空参数、含空格或引号等的参数按 JSON 加引号，`["push origin"]` 不会看成两个参数），
+  其后各行为 cwd 与 network、env 模式、**每个环境变量一行**（`NAME=值`）、每个 `write_roots`、全部非空的 limit，动作里本 CLI 不认识的字段以规范化 JSON 列出；
+  `network_request` 写主机与端口；其他种类写规范化 JSON——`--scope session` 会加的授权（`subject.offered_grants`）、`details.confirms_session_grants` 的提示，
+  主题里其余字段（`call`、`envelope`、`input_digest`、代际、姿态摘要……）以规范化 JSON 列为“摘要还绑定了”，以后新增的字段也不会漏显示；
+  **最后**才是 harness 自述，标为不可信（变更事项先列 `details.operations`，再列自述与理由）。之后是原因、可选范围、摘要前 16 位与后 4 位、本会话最近一小时的询问与拒绝次数。所有守护进程文本都转义（#280 评审后）。
 - ID 可给完整 ID，或至少前 8 个字符（§4.4 第 6 条）：在最近 200 个事项（`state=all`）里唯一匹配才用，没有匹配退出 7，多个匹配退出 2。
 - 决定之前本地核对（F04 §3.2 第 5 条）：事项必须是 `pending`（否则退出 6）；给了 `--digest` 必须与事项的一致（退出 6）；调用事项按 F04 §5.3 从 `subject` 重算摘要
   （`sha256("andromeda.approval.v2\n" + canonical_json(subject))`，与 `andromeda_policy::approval_digest` 对同一主题相同，有测试），不符即退出 1、不发送。
   变更的摘要（T08 §4.5）本 CLI 还算不出，所以**不在这里批准变更**（退出 1，提示到 console 批准）；拒绝变更照常发送它显示的摘要。`--scope` 必须在事项的 `scopes` 里（退出 2）。
-- 交互式批准：打印与 `show` 相同的详情（`--json` 时写到 stderr），清掉已键入的输入后提示 4 位确认码（与 `resume` 同一个生成器与提示函数，F04 §6.2.3），带污点时前面加一句提醒；
+- 交互式批准：打印与 `show` 相同的详情，**一律写到 stderr**、紧挨提示（stdout 被重定向时也看得到要批准的内容，#280 评审后），清掉已键入的输入后提示 4 位确认码（与 `resume` 同一个生成器与提示函数，F04 §6.2.3），带污点时前面加一句提醒；
   输入别的（含提前键入的）即取消，退出 1。拒绝打印详情后要一次回车，输入结束（Ctrl-D）取消。没有终端时两者都必须给完整 ID 与 `--digest`（退出 2），`--yes` 不能代替。
 - 决定请求为 `{"decision","digest","scope"（仅批准）,"surface":"cli","note"}`，`--reason` 即 `note`（至多 500 字符，否则退出 2）。成功打印“已批准（once）。审计序号 N。”；
-  409 `revision_conflict` 说明事项已不是待确认（退出 6），`approval_digest_mismatch` 说明事项在显示后变了（退出 6），403 `agent_surface` 说明这是 agent 桌面的终端并附上证据（退出 4）。
+  409 `revision_conflict` 说明事项已不是待确认（退出 6），`approval_digest_mismatch` 说明事项在显示后变了（退出 6；§4.10 写的是重新获取后再问一次，这里没有做，请重新运行），403 `agent_surface` 说明这是 agent 桌面的终端并附上证据（退出 4）。
 - 设置了 `ANDROMEDA_SESSION` 时 `approve` 不运行（退出 4，什么都不发）。
 - 测试：[`tests/approvals.rs`](../../../crates/andromeda-cli/tests/approvals.rs)，脚本化守护进程 + 伪终端：列表转义、`show` 的次序与短 ID、确认码批准与回传内容、输错与提前键入、
-  无终端的完整 ID 与摘要要求、五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）、变更只拒不批、两种拒绝的说明、`--watch` 的长轮询与响铃。
+  无终端的完整 ID 与摘要要求、五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）、变更只拒不批、两种拒绝的说明、`--watch` 的长轮询与按 ID 响铃，
+  以及对抗性的“摘要绑定的每个字段都显示”（环境变量、写入根、各项 limit、工具、会话授权、不认识的字段、转义）与“来源未报告”。
+- 尚未（#280 评审的 NOTE）：`surface` 固定为 `cli`（打包进 macOS 应用时 broker 只收 `macos`，v0.3）；确认码没有 bracketed paste 的取消（F04 §6.2.1，`resume` 同样）；
+  `list` 不带 `--watch` 时只取守护进程缺省的 50 条，不跟 `next_before_rev` 翻页；`--watch` 在守护进程不在时静默重试。
 - 尚未：`andromedad` 的 `/v2/approvals` 路由随 T04-10 第 2 部分（Track A，#273 之后）；在那之前对真守护进程得到 404（退出 7）。
 
 #### 4.6.4 `gen`、`harness`、`change`

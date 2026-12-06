@@ -637,7 +637,9 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::Tainted { sources } => {
             let mut text = "污点：该会话读入过不可信内容".to_owned();
-            if !sources.is_empty() {
+            if sources.is_empty() {
+                text.push_str("（来源未报告）");
+            } else {
                 let _ = write!(text, " —— {}", sources.join("；"));
             }
             text
@@ -646,6 +648,14 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::OperationsTitle => "变更涉及的文件：".to_owned(),
         ApprovalsMsg::ActionsTitle => "内核解析出的动作：".to_owned(),
         ApprovalsMsg::Reasons { reasons } => format!("需要确认的原因  {}", reasons.join("；")),
+        ApprovalsMsg::Tool { name } => format!("工具            {name}"),
+        ApprovalsMsg::SessionGrants { grants } => {
+            format!("选 --scope session 时本会话内还将允许  {}", grants.join("；"))
+        }
+        ApprovalsMsg::ConfirmsGrants => {
+            "批准同时确认本会话的授权：之后在这些授权下的调用不再询问。".to_owned()
+        }
+        ApprovalsMsg::Binds { text } => format!("摘要还绑定了    {text}"),
         ApprovalsMsg::Scopes { scopes } => format!("可选范围        {}", scopes.join(" | ")),
         ApprovalsMsg::Digest { short } => format!("摘要            sha256 {short}"),
         ApprovalsMsg::AskStats {

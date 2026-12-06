@@ -2,10 +2,13 @@
 //! that ask a person, from `GET /v2/approvals`, and the decision
 //! (`POST /v2/approvals/{id}/decide`).
 //!
-//! - **What is shown** (F04 §3.2): the taint first, then the actions the
-//!   kernel resolved (`subject.actions`), then the harness's own words,
+//! - **What is shown** (F04 §3.2): the taint first, then everything the
+//!   digest binds (the tool, each action in full: arguments, environment
+//!   variables, write roots, every limit; the grants a session scope would
+//!   add; any other field as canonical JSON), then the harness's own words,
 //!   marked untrusted; why it asks, the scopes offered, the digest (first
 //!   16 and last 4), the time left and how often this session was asked.
+//!   Before a decision it goes to stderr, beside the prompt.
 //!   Every daemon string is escaped (T10 §4.4 rule 7).
 //! - **The digest is checked here** before a decision is sent (F04 §3.2
 //!   rule 5): a call's is recomputed from its `subject`; one that differs
@@ -320,12 +323,12 @@ fn list(context: &Context, args: &ListArgs) -> Result<(), CliError> {
     }
     let mut answer = context.request(&client, Method::Get, &base(None), None)?;
     let mut shown_rev = None;
-    let mut pending_before = u64::MAX;
+    let mut pending_before: Option<std::collections::BTreeSet<String>> = None;
     let mut failures = 0_usize;
     loop {
         let rev = answer["rev"].as_u64().unwrap_or(0);
         if shown_rev != Some(rev) {
-            let pending = answer["counts"]["pending"].as_u64().unwrap_or(0);
+            let pending = pending_ids(&answer);
             if output.json {
                 print_lines(&[answer.to_string()])?;
             } else {
@@ -336,11 +339,14 @@ fn list(context: &Context, args: &ListArgs) -> Result<(), CliError> {
                 print_lines(&lines)?;
                 // A new item asks: ring the terminal's bell (stderr, so a
                 // pipe of stdout stays text).
-                if pending > pending_before {
+                if pending_before
+                    .as_ref()
+                    .is_some_and(|before| pending.iter().any(|id| !before.contains(id)))
+                {
                     let _ = std::io::stderr().write_all(b"\x07");
                 }
             }
-            pending_before = pending;
+            pending_before = Some(pending);
             shown_rev = Some(rev);
         }
         let since = rev.to_string();
@@ -372,44 +378,137 @@ fn print_lines(lines: &[String]) -> Result<(), CliError> {
     Output::raw(text.as_bytes())
 }
 
-/// One action of `subject.actions`, as lines.
+/// The IDs of the pending items listed: a new one rings the bell, even when
+/// another was decided meanwhile and the count stayed the same (#280
+/// review).
+fn pending_ids(answer: &Value) -> std::collections::BTreeSet<String> {
+    answer["approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["state"] == "pending")
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// An argument as it would be typed: quoted (JSON-style) when it is empty
+/// or has spaces, quotes or anything unusual, so `["push origin"]` never
+/// looks like two arguments (#280 review).
+fn word(value: &Value) -> String {
+    let Some(text) = value.as_str() else {
+        return sanitize_line(&value.to_string());
+    };
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
+    if plain {
+        text.to_owned()
+    } else {
+        sanitize_line(&Value::String(text.to_owned()).to_string())
+    }
+}
+
+/// What is left of `object` once `shown` keys are taken out, as canonical
+/// JSON; `None` when nothing is left. Fields this CLI does not render on
+/// their own are shown this way, so a field added later is never hidden.
+fn rest(object: &Value, shown: &[&str]) -> Option<String> {
+    let mut rest = object.clone();
+    let map = rest.as_object_mut()?;
+    map.retain(|key, _| !shown.contains(&key.as_str()));
+    (!map.is_empty()).then(|| sanitize_line(&canonical_json::to_string(&rest)))
+}
+
+/// One action of `subject.actions`, as lines: everything the digest binds
+/// (F04 §3.2 rule 1, §5.3), each daemon string escaped.
 fn action_lines(index: usize, action: &Value) -> Vec<String> {
     let kind = sanitize_line(action["kind"].as_str().unwrap_or("?"));
     let text = |value: &Value| sanitize_line(value.as_str().unwrap_or("?"));
+    let pad = format!("     {:<9} ", "");
     match action["kind"].as_str() {
         Some("execute") => {
-            let mut words = vec![text(&action["program"])];
-            words.extend(action["args"].as_array().into_iter().flatten().map(text));
-            let mut details = vec![
-                format!("cwd {}", text(&action["cwd"])),
-                format!("env {}", text(&action["env"]["mode"])),
-                format!("network {}", text(&action["network"])),
-            ];
-            if let Some(wall) = action["limits"]["wall_seconds"].as_u64() {
-                details.push(format!("{wall} s"));
-            }
-            vec![
+            let mut words = vec![word(&action["program"])];
+            words.extend(action["args"].as_array().into_iter().flatten().map(word));
+            let mut lines = vec![
                 format!("  {index}  {kind:<9} {}", words.join(" ")),
-                format!("     {:<9} {}", "", details.join(" · ")),
-            ]
-        }
-        Some("network_request") => vec![format!(
-            "  {index}  {kind:<9} {}:{}",
-            text(&action["host"]),
-            action["port"]
-                .as_u64()
-                .map_or_else(|| "?".to_owned(), |port| port.to_string())
-        )],
-        _ => {
-            let mut rest = action.clone();
-            if let Some(object) = rest.as_object_mut() {
-                object.remove("kind");
+                format!(
+                    "{pad}cwd {} · network {}",
+                    text(&action["cwd"]),
+                    text(&action["network"])
+                ),
+                format!("{pad}env {}", text(&action["env"]["mode"])),
+            ];
+            match &action["env"]["vars"] {
+                Value::Object(vars) => {
+                    for (name, value) in vars {
+                        lines.push(format!(
+                            "{pad}  {}={}",
+                            sanitize_line(name),
+                            value
+                                .as_str()
+                                .map_or_else(|| sanitize_line(&value.to_string()), sanitize_line)
+                        ));
+                    }
+                }
+                Value::Null => {}
+                other => lines.push(format!("{pad}  {}", sanitize_line(&other.to_string()))),
             }
-            vec![format!(
-                "  {index}  {kind:<9} {}",
-                sanitize_line(&canonical_json::to_string(&rest))
-            )]
+            if let Some(env_rest) = rest(&action["env"], &["mode", "vars"]) {
+                lines.push(format!("{pad}  {env_rest}"));
+            }
+            for root in action["write_roots"].as_array().into_iter().flatten() {
+                lines.push(format!("{pad}write {}", text(root)));
+            }
+            let limits: Vec<String> = action["limits"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(name, value)| {
+                    format!(
+                        "{} {}",
+                        sanitize_line(name),
+                        sanitize_line(&value.to_string())
+                    )
+                })
+                .collect();
+            if !limits.is_empty() {
+                lines.push(format!("{pad}limits {}", limits.join(" · ")));
+            }
+            if let Some(other) = rest(
+                action,
+                &[
+                    "kind",
+                    "program",
+                    "args",
+                    "cwd",
+                    "env",
+                    "network",
+                    "write_roots",
+                    "limits",
+                ],
+            ) {
+                lines.push(format!("{pad}{other}"));
+            }
+            lines
         }
+        Some("network_request") => {
+            let mut lines = vec![format!(
+                "  {index}  {kind:<9} {}:{}",
+                text(&action["host"]),
+                action["port"]
+                    .as_u64()
+                    .map_or_else(|| "?".to_owned(), |port| port.to_string())
+            )];
+            if let Some(other) = rest(action, &["kind", "host", "port"]) {
+                lines.push(format!("{pad}{other}"));
+            }
+            lines
+        }
+        _ => vec![format!(
+            "  {index}  {kind:<9} {}",
+            rest(action, &["kind"]).unwrap_or_default()
+        )],
     }
 }
 
@@ -438,18 +537,14 @@ fn taint_sources(details: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What the item would do: a change's files, a call's actions; each after
-/// the harness's own words, marked untrusted.
+/// What the item would do (F04 §3.2 rule 1): a change's files, or a call's
+/// tool, actions, the grants a session scope would add and the rest of
+/// what the digest binds; then the harness's own words, marked untrusted.
 fn body_lines(output: Output, item: &Value) -> Vec<String> {
     let render = |message: ApprovalsMsg| output.render(&Msg::Approvals(message));
     let details = &item["details"];
-    let mut lines = vec![render(ApprovalsMsg::Untrusted {
-        text: text(&item["summary"]).unwrap_or_default(),
-    })];
+    let mut lines = Vec::new();
     if item["kind"] == "change" {
-        if let Some(rationale) = text(&details["rationale"]) {
-            lines.push(render(ApprovalsMsg::Untrusted { text: rationale }));
-        }
         lines.push(render(ApprovalsMsg::OperationsTitle));
         for operation in details["operations"].as_array().into_iter().flatten() {
             lines.push(format!(
@@ -464,8 +559,12 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
             ));
         }
     } else {
+        let subject = &item["subject"];
+        lines.push(render(ApprovalsMsg::Tool {
+            name: text(&subject["tool"]).unwrap_or_else(|| "?".to_owned()),
+        }));
         lines.push(render(ApprovalsMsg::ActionsTitle));
-        for (index, action) in item["subject"]["actions"]
+        for (index, action) in subject["actions"]
             .as_array()
             .into_iter()
             .flatten()
@@ -473,6 +572,39 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
         {
             lines.extend(action_lines(index + 1, action));
         }
+        let grants: Vec<String> = subject["offered_grants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|grant| sanitize_line(&canonical_json::to_string(grant)))
+            .collect();
+        if !grants.is_empty() {
+            lines.push(render(ApprovalsMsg::SessionGrants { grants }));
+        }
+        if details["confirms_session_grants"] == true {
+            lines.push(render(ApprovalsMsg::ConfirmsGrants));
+        }
+        // What else the digest binds, so nothing bound goes unseen.
+        if let Some(other) = rest(
+            subject,
+            &[
+                "tool",
+                "actions",
+                "offered_grants",
+                "tainted",
+                "reason_codes",
+            ],
+        ) {
+            lines.push(render(ApprovalsMsg::Binds { text: other }));
+        }
+    }
+    lines.push(render(ApprovalsMsg::Untrusted {
+        text: text(&item["summary"]).unwrap_or_default(),
+    }));
+    if item["kind"] == "change"
+        && let Some(rationale) = text(&details["rationale"])
+    {
+        lines.push(render(ApprovalsMsg::Untrusted { text: rationale }));
     }
     lines
 }
@@ -524,7 +656,8 @@ fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
             generation: item["generation"].as_u64(),
         }),
     ];
-    if item["tainted"] == true {
+    // The checked subject's taint, as the digest binds it (#280 review).
+    if item["subject"]["tainted"] == true || item["tainted"] == true {
         lines.push(render(ApprovalsMsg::Tainted {
             sources: taint_sources(details),
         }));
@@ -699,17 +832,15 @@ fn unattended(output: Output, id: &str, digest: Option<&str>) -> Result<bool, Cl
     Ok(true)
 }
 
-/// Prints the item where the person deciding reads it: stdout, or stderr
-/// with `--json` (stdout keeps the answer).
+/// Prints the item where the person deciding reads it: stderr, beside the
+/// prompt, so a redirected stdout cannot hide what is approved (#280
+/// review).
 fn present(output: Output, item: &Value) {
     let mut text = show_lines(output, item, Utc::now()).join("\n");
     text.push('\n');
-    if output.json {
-        let _ = std::io::stderr().write_all(text.as_bytes());
-    } else {
-        let _ = std::io::stdout().write_all(text.as_bytes());
-        let _ = std::io::stdout().flush();
-    }
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
 }
 
 /// `andromeda approvals approve <ID> [--scope once|session] [--digest HEX]`.

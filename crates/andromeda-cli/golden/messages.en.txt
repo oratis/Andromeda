@@ -165,12 +165,16 @@
 [Approvals::Facts] kind call · risk L3 · session 7979a783 (interactive) · generation 17
 [Approvals::Facts] kind change · risk L2
 [Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z)
-[Approvals::Tainted] TAINTED: this session read untrusted content
+[Approvals::Tainted] TAINTED: this session read untrusted content (sources not reported)
 [Approvals::Untrusted] The harness says (untrusted): git push origin main
 [Approvals::OperationsTitle] Files the change touches:
 [Approvals::ActionsTitle] Actions the kernel resolved:
 [Approvals::Reasons] Why it asks: needs_confirmation: github.com:443 is not on the allowlist
 [Approvals::Scopes] Scopes offered: once | session
+[Approvals::Tool] Tool: bash
+[Approvals::SessionGrants] --scope session would also allow, for the rest of this session: {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
+[Approvals::ConfirmsGrants] Approving also confirms this session's grants: later calls under them are not asked.
+[Approvals::Binds] Also bound by the digest: {"call":"7979a783-3202-4c37-81e0-5504bb5f6051","generation":17}
 [Approvals::Digest] Digest: sha256 9f2c41d7a0e35b1c…b7e1
 [Approvals::AskStats] This session was asked 3 times in the last 60 minutes, 1 denied.
 [Approvals::NotPending] This approval is no longer pending (it is expired); nothing was sent.

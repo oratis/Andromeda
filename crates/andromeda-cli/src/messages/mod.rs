@@ -316,6 +316,20 @@ pub(crate) enum ApprovalsMsg {
     Tainted {
         sources: Vec<String>,
     },
+    /// The tool the call is for.
+    Tool {
+        name: String,
+    },
+    /// The grants `--scope session` would add (`offered_grants`).
+    SessionGrants {
+        grants: Vec<String>,
+    },
+    /// Approving confirms the session's grants (F04 §3.3).
+    ConfirmsGrants,
+    /// The rest of what the digest binds, canonical JSON.
+    Binds {
+        text: String,
+    },
     Untrusted {
         text: String,
     },
@@ -924,6 +938,10 @@ mod tests {
                 ApprovalsMsg::ActionsTitle => "Approvals::ActionsTitle",
                 ApprovalsMsg::Reasons { .. } => "Approvals::Reasons",
                 ApprovalsMsg::Scopes { .. } => "Approvals::Scopes",
+                ApprovalsMsg::Tool { .. } => "Approvals::Tool",
+                ApprovalsMsg::SessionGrants { .. } => "Approvals::SessionGrants",
+                ApprovalsMsg::ConfirmsGrants => "Approvals::ConfirmsGrants",
+                ApprovalsMsg::Binds { .. } => "Approvals::Binds",
                 ApprovalsMsg::Digest { .. } => "Approvals::Digest",
                 ApprovalsMsg::AskStats { .. } => "Approvals::AskStats",
                 ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
@@ -1079,7 +1097,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 116] = [
+    const VARIANTS: [&str; 120] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1177,6 +1195,10 @@ mod tests {
         "Approvals::ActionsTitle",
         "Approvals::Reasons",
         "Approvals::Scopes",
+        "Approvals::Tool",
+        "Approvals::SessionGrants",
+        "Approvals::ConfirmsGrants",
+        "Approvals::Binds",
         "Approvals::Digest",
         "Approvals::AskStats",
         "Approvals::NotPending",
@@ -1486,6 +1508,19 @@ mod tests {
                 },
                 ApprovalsMsg::Scopes {
                     scopes: vec!["once".into(), "session".into()],
+                },
+                ApprovalsMsg::Tool {
+                    name: "bash".into(),
+                },
+                ApprovalsMsg::SessionGrants {
+                    grants: vec![
+                        "{\"host\":{\"host\":\"github.com\",\"match\":\"exact\"},\"port\":443,\"type\":\"network\"}"
+                            .into(),
+                    ],
+                },
+                ApprovalsMsg::ConfirmsGrants,
+                ApprovalsMsg::Binds {
+                    text: "{\"call\":\"7979a783-3202-4c37-81e0-5504bb5f6051\",\"generation\":17}".into(),
                 },
                 ApprovalsMsg::Digest {
                     short: "9f2c41d7a0e35b1c…b7e1".into(),
