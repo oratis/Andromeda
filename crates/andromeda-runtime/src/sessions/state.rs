@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use andromeda_core::{
-    CallId, CapabilityId, Decision, Effect, Envelope, GenerationId, PermissionMode, Principal,
-    SessionId, SessionOrigin, TaintState, Usage,
+    ApprovalId, CallId, CapabilityId, Decision, Effect, Envelope, GenerationId, PermissionMode,
+    Principal, Resource, SessionId, SessionOrigin, TaintState, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,12 @@ pub struct CallEntry {
     /// When that execution started (the `executed` record's time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_at: Option<DateTime<Utc>>,
+    /// The approval that allowed the call, and what it gave for the rest of
+    /// the session (the `call` record's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_approval: Option<ApprovalId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_grants: Vec<Resource>,
 }
 
 /// The most recent calls, oldest first; a call decided again (an `Ask`
@@ -322,6 +328,8 @@ impl SessionState {
                 posture_digest: self.envelope.posture_digest.clone(),
                 consumed_by: None,
                 executed_at: None,
+                used_approval: call.used_approval,
+                session_grants: call.session_grants.clone(),
             },
         );
     }

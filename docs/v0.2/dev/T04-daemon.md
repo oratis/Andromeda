@@ -617,6 +617,8 @@ impl ApprovalBroker {
   - **启动时补齐**：broker 与会话服务都起来后，先把过了时限的待定事项置为 `expired`（标为启动时发现），再取消已不可能被决定或使用的事项：会话已不在打开状态的（停机期间关闭）记 `session_closed`，
     在别的代际或姿态下询问的调用记 `generation_changed`、`posture_changed`（它们的摘要再也对不上）。失败只记日志。运行中代际或姿态变化时的同一调用随 T04-11 第二部分与 T07 接上（`ApprovalBroker::cancel_stale`）。
   - **定时维护**：服务期间每 60 秒（`MAINTAIN_EVERY`）跑一次 `Booted::maintain`：会话的 `maintain`（T03 §4.9.4），再是确认事项的过期与保留；各部分互不影响，失败记日志。
+  - **T03-16**：确认代理答复 `for_session(id)`（批准人选了 `session` 范围），并列出已批准、未标已用的调用类事项（`approved_unused`）；签发器的 `sign_grants` 把按会话批准的资源签成 `source = Approval` 的授权。
+    启动时先由会话服务补完这些事项（T03 §4.9.2 的现状），再做过期与 `cancel_stale`：用过的批准不会被当作过期或因代际、姿态不同被取消。
   - 未做（第二部分 c）：变更类事项的决定推进变更（T08-7 第二部分）、文件同步移出异步运行时。
   测试：`tests/approvals.rs` 的 `an_item_carries_the_kernels_account`、`stale_items_are_cancelled_with_their_cause`；`andromeda-runtime` 的 `an_asked_call_carries_the_kernels_account`、
   `closing_a_session_ends_its_approvals`；`tests/boot.rs` 的 `approvals_are_caught_up_by_maintenance_and_at_start`。

@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use andromeda_core::{
-    Budget, CapabilityId, DegradedReason, EgressControl, Envelope, EnvelopeId, GenerationId, Grant,
-    Keyring, MachineBoundary, Posture, PostureKind, PrincipalSeparation, ProviderId, SigningKey,
-    sign, verify,
+    ApprovalId, Budget, CapabilityId, DegradedReason, EgressControl, Envelope, EnvelopeId,
+    GenerationId, Grant, Keyring, MachineBoundary, Posture, PostureKind, PrincipalSeparation,
+    ProviderId, Resource, SessionId, SigningKey, sign, verify,
 };
 use andromeda_policy::{
     BrokerFacts, EnvelopeRequest, ParentFacts, RuleSet, TemplateError, envelope_spec,
@@ -241,6 +241,30 @@ impl EnvelopeIssuer for KernelIssuer {
             allocation: spec.allocation,
             lendings,
         })
+    }
+
+    fn sign_grants(
+        &self,
+        session: SessionId,
+        approval: ApprovalId,
+        resources: &[Resource],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Grant>, IssueError> {
+        let placeholder = json!({"key_id": "pending", "sig": "00".repeat(64)});
+        resources
+            .iter()
+            .map(|r| {
+                let mut grant: Grant = serde_json::from_value(json!({
+                    "id": CapabilityId::new(), "resource": r, "issued_to": "harness",
+                    "session": session, "issued_at": now, "expires_at": null,
+                    "confirmation": "never", "budget": null,
+                    "source": {"from": "approval", "approval": approval},
+                    "signature": placeholder}))
+                .map_err(|e| IssueError::Other(format!("grant: {e}")))?;
+                grant.signature = self.signed(&grant)?;
+                Ok(grant)
+            })
+            .collect()
     }
 
     fn verify_envelope(&self, env: &Envelope) -> bool {

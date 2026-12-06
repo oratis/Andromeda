@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use andromeda_core::{
     ApprovalId, CallId, CapabilityId, Envelope, GenerationId, Grant, IsolationAttestation,
-    PermissionMode, Posture, ProviderId, RiskLevel, SessionId, SessionOrigin, Usage,
+    PermissionMode, Posture, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, Usage,
 };
 use andromeda_policy::{ApprovalFacts, ApprovalSubject, BrokerFacts, ReasonCode, RuleSet};
 use chrono::{DateTime, Utc};
@@ -95,6 +95,21 @@ pub trait EnvelopeIssuer: Send + Sync + 'static {
     /// What T02 `envelope_spec` refuses, or a signing failure.
     fn issue(&self, req: &IssueRequest<'_>) -> Result<Issued, IssueError>;
 
+    /// `resources` signed as grants a person gave `session` for the rest
+    /// of it (T03 §4.9.2 step ⑨, F04 §3.3 `scope = session`): `source =
+    /// Approval`, issued to the harness, confirmed `never`, no budget of
+    /// their own, valid as long as the envelope they are added to.
+    ///
+    /// # Errors
+    /// A signing failure.
+    fn sign_grants(
+        &self,
+        session: SessionId,
+        approval: ApprovalId,
+        resources: &[Resource],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Grant>, IssueError>;
+
     /// The envelope and each of its grants carry this kernel's signature
     /// (T02 §4.6: T03 checks once when it loads a session).
     fn verify_envelope(&self, envelope: &Envelope) -> bool;
@@ -158,6 +173,13 @@ pub trait ApprovalPort: Send + Sync + 'static {
 
     /// The current facts of an earlier request, if it is known.
     fn view(&self, id: ApprovalId) -> Option<ApprovalFacts>;
+
+    /// Whether `id` was approved for the rest of the session (F04 §3.3
+    /// `scope = session`), not only for its call.
+    fn for_session(&self, id: ApprovalId) -> bool {
+        let _ = id;
+        false
+    }
 
     /// Mark an approval used. Idempotent.
     ///

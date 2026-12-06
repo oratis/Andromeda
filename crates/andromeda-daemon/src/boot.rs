@@ -397,6 +397,17 @@ impl SessionsStart<'_> {
         )
         .await
         .map_err(|e| fail("the session service", e.to_string()))?;
+        // Approvals that allowed their call before the kernel stopped, not
+        // yet marked used (T03-16): finished first, so they are neither
+        // expired nor cancelled as stale below.
+        match service
+            .settle_approvals(broker.approved_unused(), now)
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
+            Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
+        }
         // Items that cannot be decided any more (T04-10 part 2b): those past
         // their time, those of sessions closed while the kernel was down,
         // and calls asked under another generation or posture. They could

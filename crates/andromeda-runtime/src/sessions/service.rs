@@ -2774,6 +2774,14 @@ impl SessionService {
                 .iter()
                 .any(|r| r.code == ReasonCode::Approved.as_str());
         let details = Self::call_details(&snap.rules, state, &req, &ectx, &verdict);
+        // Approved for the rest of the session: the resources the person
+        // saw offered, as the kernel computes them for this very digest.
+        let session_grants = match prior_approval.zip(facts.as_ref()) {
+            Some((a, f)) if approved && i.ports.approvals.for_session(a) => {
+                Self::offered(&snap.rules, state, &req, &ectx, &f.digest)
+            }
+            _ => vec![],
+        };
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
         let (verdict, approval) = self
@@ -2806,20 +2814,154 @@ impl SessionService {
         if let Some(a) = used {
             event.data["approval"] = serde_json::json!(a);
         }
-        let rec = Self::call_record(&req, digest, &verdict, &decision, execute, sync);
+        let rec = Self::call_record(
+            &req,
+            digest,
+            &verdict,
+            &decision,
+            execute,
+            sync,
+            used,
+            session_grants.clone(),
+        );
         let durability = if sync {
             Durability::Sync
         } else {
             Durability::Batched
         };
         decision.audit_seq = self.append(state, event, rec, durability, now).await?;
-        if let Some(a) = used
-            && let Err(e) = i.ports.approvals.consume(a).await
-        {
-            // The decision is on disk; T03-16 consumes it again at start.
-            tracing::warn!(approval = %a, error = %e, "could not mark an approval used");
+        if let Some(a) = used {
+            self.finish_approval(state, &snap, a, &session_grants, now)
+                .await;
         }
         Ok(decision)
+    }
+
+    /// What the approval `id` would add for the rest of the session: the
+    /// `offered_grants` of the subject T02 computes for this call when no
+    /// approval is assumed, provided its digest is the approved `digest`
+    /// (it is: an approval is only used for its exact digest).
+    fn offered(
+        rules: &andromeda_policy::RuleSet,
+        state: &SessionState,
+        req: &CallRequest,
+        ectx: &EvalContext<'_>,
+        digest: &str,
+    ) -> Vec<Resource> {
+        let mut asked = *ectx;
+        asked.approval = None;
+        match evaluate(rules, &state.envelope, req, &asked).approval {
+            Some((subject, d)) if d == digest => subject.offered_grants,
+            _ => vec![],
+        }
+    }
+
+    /// Step ⑨ (T03 §4.9.2), once the call an approval allowed is on disk:
+    /// the grants a person gave for the rest of the session, signed and
+    /// added by a re-issue (`approval_grants`) unless the envelope holds
+    /// them already, then the approval marked used. Failures are logged:
+    /// the decision stands; one that leaves the approval unused is done
+    /// again at the next start ([`Self::settle_approvals`]).
+    async fn finish_approval(
+        &self,
+        state: &mut SessionState,
+        snap: &ContextSnapshot,
+        approval: andromeda_core::ApprovalId,
+        resources: &[Resource],
+        now: DateTime<Utc>,
+    ) {
+        let i = &self.inner;
+        let held =
+            state.envelope.grants.iter().any(
+                |g| matches!(g.source, GrantSource::Approval { approval: a } if a == approval),
+            );
+        let valid = state.envelope.issued_at <= now && now < state.envelope.expires_at;
+        if !resources.is_empty() && !held && valid && state.closed.is_none() {
+            let added = match i
+                .ports
+                .issuer
+                .sign_grants(state.id, approval, resources, now)
+            {
+                Ok(grants) => {
+                    self.resign(state, snap, ResignReason::ApprovalGrants, &grants, now)
+                        .await
+                }
+                Err(e) => Err(SessionError::Issue(e.to_string())),
+            };
+            match added {
+                Ok(Ok(())) => {}
+                // Not re-issued (no template, too deep): the grants cannot
+                // be added; the approval is used all the same.
+                Ok(Err(refused)) => {
+                    tracing::warn!(session = %state.id, approval = %approval, error = %refused, "the grants approved for the session were not added");
+                }
+                // Storage or signing: left unused, so the next start adds them.
+                Err(e) => {
+                    tracing::warn!(session = %state.id, approval = %approval, error = %e, "the grants approved for the session could not be added now");
+                    return;
+                }
+            }
+        }
+        if let Err(e) = i.ports.approvals.consume(approval).await {
+            tracing::warn!(approval = %approval, error = %e, "could not mark an approval used");
+        }
+    }
+
+    /// T03-16, at start: approvals approved but not marked used, each with
+    /// the session and call it was asked for. One that allowed its call
+    /// (the call's record names it) is finished as step ⑨ would have:
+    /// the grants it gave for the session added, then marked used. Any
+    /// other is left alone: it may still be used, or it expires. Sessions
+    /// not open are skipped (their approvals are cancelled). The number
+    /// finished.
+    ///
+    /// # Errors
+    /// A session cannot be loaded.
+    pub async fn settle_approvals(
+        &self,
+        items: Vec<(andromeda_core::ApprovalId, SessionId, CallId)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize, SessionError> {
+        self.detached(move |s| async move { s.settle_approvals_inner(items, now).await })
+            .await
+    }
+
+    async fn settle_approvals_inner(
+        &self,
+        items: Vec<(andromeda_core::ApprovalId, SessionId, CallId)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize, SessionError> {
+        let snap = self.inner.ports.ctx.snapshot();
+        let mut finished = 0;
+        for (approval, id, call) in items {
+            let Some((slot, _)) = self.slot(id) else {
+                continue;
+            };
+            let mut guard = slot.lock().await;
+            match self.ready(id, &mut guard).await {
+                Ok(()) => {}
+                Err(SessionError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            }
+            let Some(live) = guard.as_mut() else {
+                continue;
+            };
+            let state = &mut live.state;
+            let Some(entry) = state.recent.get(call) else {
+                continue;
+            };
+            if state.closed.is_some()
+                || entry.decision.effect != Effect::Allow
+                || entry.used_approval != Some(approval)
+            {
+                continue;
+            }
+            let resources = entry.session_grants.clone();
+            self.finish_approval(state, &snap, approval, &resources, now)
+                .await;
+            finished += 1;
+        }
+        Ok(finished)
     }
 
     /// The verdict with the approval it names: an `Ask` the broker took, or
@@ -2950,6 +3092,7 @@ impl SessionService {
         event
     }
 
+    #[allow(clippy::too_many_arguments)] // the call record's fields
     fn call_record(
         req: &CallRequest,
         digest: String,
@@ -2957,6 +3100,8 @@ impl SessionService {
         decision: &Decision,
         execute: Option<AuthorizedExec>,
         sync: bool,
+        used_approval: Option<andromeda_core::ApprovalId>,
+        session_grants: Vec<Resource>,
     ) -> SessionRec {
         SessionRec::Call(Box::new(CallRec {
             tool: req.tool.clone(),
@@ -2978,6 +3123,8 @@ impl SessionService {
             newly_confirmed: verdict.newly_confirmed.clone(),
             decision: decision.clone(),
             execute,
+            used_approval,
+            session_grants,
         }))
     }
 

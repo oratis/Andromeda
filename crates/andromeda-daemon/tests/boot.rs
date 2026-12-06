@@ -1381,3 +1381,141 @@ async fn approvals_are_caught_up_by_maintenance_and_at_start() {
     assert_eq!(item.cancel_cause.as_deref(), Some("session_closed"));
     kernel.stop("test").await;
 }
+
+/// An isolated, disposable posture, as step 7 will report one.
+fn isolated(kernel: &Booted) {
+    let posture: andromeda_core::Posture = serde_json::from_value(serde_json::json!({
+        "kind":"disposable","boundary":"vm","principal_separation":"full",
+        "egress_control":"enforced","sandbox_backend":"linux","sandbox_features":[],
+        "personal_mounts":[],"cpu_limit_millis":null,"memory_limit_bytes":null,
+        "degraded":[],"determined_at":Utc::now()}))
+    .unwrap();
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    kernel
+        .context
+        .replace(andromeda_runtime::sessions::ContextSnapshot {
+            posture_digest: posture.digest().unwrap(),
+            posture: std::sync::Arc::new(posture),
+            ..(*snap).clone()
+        });
+}
+
+/// The operator approves `approval` for the rest of its session.
+async fn approve_for_session(kernel: &Booted, approval: andromeda_core::ApprovalId) {
+    use andromeda_daemon::approvals::{Decide, DecidedBy, Decision, Scope};
+    let digest = kernel.approvals.get(approval).unwrap().digest;
+    kernel
+        .approvals
+        .decide(
+            approval,
+            Decide {
+                decision: Decision::Approve,
+                digest,
+                scope: Some(Scope::Session),
+                note: None,
+                by: DecidedBy {
+                    principal: andromeda_core::Principal::Operator,
+                    surface: "console".into(),
+                    uid: Some(1001),
+                    listener: Some("control".into()),
+                },
+                stopped: false,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+}
+
+/// T03-16 at start: an approval that allowed its call, whose mark of use
+/// was lost (the kernel stopped first), is marked used by the next start
+/// before the stale items are cancelled: the restart's posture is another
+/// one, and a live item asked under the old posture would be cancelled as
+/// `posture_changed`. The grants it gave the session are not added twice.
+#[tokio::test]
+async fn an_approval_used_before_a_stop_is_settled_by_the_next_start() {
+    use andromeda_core::{CallRequest, GrantSource, Principal, SessionOrigin};
+    use andromeda_daemon::approvals::State;
+    use andromeda_runtime::sessions::{CreateSession, SessionView};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    isolated(&kernel);
+    let svc = kernel.session_service.clone().unwrap();
+    let created = svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let call: CallRequest = serde_json::from_value(serde_json::json!({
+        "call": andromeda_core::CallId::new(), "tool": "fetch", "summary": "fetch",
+        "input_digest": "e".repeat(64),
+        "actions": [{"kind":"network_request","host":"api.example.com","port":443}]}))
+    .unwrap();
+    let asked = svc
+        .authorize(Principal::Harness, view.id, call.clone(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, andromeda_core::Effect::Ask, "{asked:?}");
+    let approval = asked.approval.unwrap();
+    approve_for_session(&kernel, approval).await;
+    let allowed = svc
+        .authorize(Principal::Harness, view.id, call, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, andromeda_core::Effect::Allow, "{allowed:?}");
+    let sid = view.id;
+    let person = |svc: &andromeda_runtime::sessions::SessionService| {
+        let svc = svc.clone();
+        async move {
+            let SessionView::Full(v) = svc.get(Principal::Operator, sid, 0).await.unwrap() else {
+                panic!("not a full view");
+            };
+            v.envelope
+                .grants
+                .iter()
+                .filter(|g| g.source == GrantSource::Approval { approval })
+                .count()
+        }
+    };
+    assert_eq!(person(&svc).await, 1);
+    assert!(
+        kernel
+            .approvals
+            .get(approval)
+            .unwrap()
+            .consumed_at
+            .is_some()
+    );
+    let file = kernel
+        .paths
+        .approvals_dir()
+        .join(format!("{approval}.json"));
+    drop(svc);
+    kernel.stop("test").await;
+
+    // The mark is lost.
+    let mut item: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    item["consumed_at"] = serde_json::Value::Null;
+    std::fs::write(&file, serde_json::to_vec(&item).unwrap()).unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    let item = kernel.approvals.get(approval).unwrap();
+    assert_eq!(item.state, State::Approved, "{item:?}");
+    assert!(item.consumed_at.is_some());
+    assert_eq!(item.cancel_cause, None);
+    let svc = kernel.session_service.clone().unwrap();
+    assert_eq!(person(&svc).await, 1);
+    drop(svc);
+    kernel.stop("test").await;
+}

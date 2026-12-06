@@ -191,7 +191,7 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 | `type` | 何时写 | 字段（全部必填，可空的写 `null`） | 持久性 |
 |---|---|---|---|
 | `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq`；接续已关闭 Web 会话（任何关闭原因）的另有 `predecessor` 与 `inherited_dropped`（§4.8，没有时省略） | 同步 |
-| `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[]`、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`） | 见 §4.11 |
+| `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[]`、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`）；经批准放行时另有 `used_approval`（所用的批准）与 `session_grants`（按会话批准时追加的资源，§4.9.2 第 ⑨ 步，T03-16），没有时省略 | 见 §4.11 |
 | `outcome` | 结果上报 | `call`、`status`、`authorized`、`started_at`、`finished_at`、`exec`、`exit_code`、`output_bytes`、`output_digest`、`evidence[]`（v1 `Evidence`，清洗后）、`error`、`audit_seq` | 见 §4.11 |
 | `tainted` | 标记污点 | `sources[]`（T01 `TaintSource`）、`via_child`、`dropped_total`、`audit_seq`；由已关闭前任（或其子代理）的迟到污点转来的另有 `via_predecessor`（§4.8，没有时省略） | 同步 |
 | `resigned` | 重签 | `reason`（`generation` / `posture` / `approval_grants`）、`envelope`、`usage_carry[{from,to}]`（本内核写空表：同一资源的授权沿用原 ID，§4.9.3）、`audit_seq` | 同步 |
@@ -611,7 +611,7 @@ pub enum SessionError {
 `authorize`、`record_outcome`、`model_call`、`exec_started` 与执行器的 `CallStore` 适配随第二部分。与上文接口的差别：
 
 - `EnvelopeIssuer::issue` 返回 `Issued { envelope, allocation, lendings }`：子代理从父会话与各父授权划走的量（Q14 (b)）。`lendings` 把 T02 的 `GrantSpec.allocated_from` 对上签发器分配的子授权 ID，
-  只有签发器知道这个对应。`IssueRequest.parent` 为 `ParentUsage { envelope, usage, grant_usage, depth }`（父方用量含打开的子会话占着的划拨）。`verify_envelope` 返回 `bool`；`sign_grants` 随 T03-16。
+  只有签发器知道这个对应。`IssueRequest.parent` 为 `ParentUsage { envelope, usage, grant_usage, depth }`（父方用量含打开的子会话占着的划拨）。`verify_envelope` 返回 `bool`；`sign_grants` 见 T03-16 的现状（§4.9.2）。
 - `SessionService::start(dirs, writer, audit, usage, issuer, ctx, cfg, index, now)` 取代 `new(storage, …)`，在 `SessionDirs::recover` 与 `UsageStore::recover` 之后调用，
   并按 §4.5 对账：子会话已不打开的划拨，已关闭的按其实际用量、损坏的按划拨量、从未存在的按账本里的量结算（`reconciled`）。各方法多一个 `now` 参数，便于测试。
 - **创建子代理**：父会话必须打开且由 harness 创建，请求方也必须是 harness；父会话在签发与划拨之间一直锁着，所以父方用量在两者之间不会变。
@@ -644,7 +644,7 @@ pub enum SessionError {
   ① 同一 `call` 已放行且摘要相同返回存下的 `Decision`（不写、不计费），摘要不同 409；上次为 `Ask` 时取其批准的现状。④ `evaluate` 的上下文全部来自内核：
   调用计数加账本用量、已确认的授权、污点、当前代际与姿态；T08 的变更事实与 T06 的程序解析尚未接入，所以 `HarnessChange` 按分类不符拒绝、裸程序名不解析（fail closed）。
   ⑤ `Ask` 时若上次的批准仍待定且摘要相同就沿用，否则新建一项（摘要变了 T02 给出 `approval_stale`）。批准后的放行按 T01 不在 `Decision.approval` 里写批准 ID，
-  所用的批准记在 `call.authorized` 审计的 `data.approval`，判定落盘后 `consume`（失败只告警，留给 T03-16 的启动对账）。⑥ 持久性按 §4.11。
+  所用的批准记在 `call.authorized` 审计的 `data.approval` 与 `call` 记录的 `used_approval`，判定落盘后 `consume`（失败只告警，下次启动对账，T03-16）。⑥ 持久性按 §4.11。
   放行且含 `Execute` 的调用在 `call` 记录里存下 `execute`：放行的动作本身、`allowlist` 执行的 `egress_hosts` 快照（T02 §4.11，按批准这次调用的同一上下文）、
   所用授权里来源为 `Approval` 或 `Operator` 的文件根（`granted_personal`）。已关闭的会话：200 `Deny envelope_expired`，只写审计，不写进已关闭的日志。
   ② 的重签见 §4.9.3 的现状（T03-8 第三部分）。
@@ -975,6 +975,15 @@ LISA 钩子            T04 api            SessionService                    T02 
  ◄────────────── 200 Decision ◄──────────
 ```
 
+**现状（T03-16）**：第 ⑨ 步在 [`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs) 的 `finish_approval`，测试在 [`tests/session_service.rs`](../../../crates/andromeda-runtime/tests/session_service.rs)。与上文接口的差别：
+
+- **按会话批准**：`ApprovalPort` 不返回 `ApprovalView`，只多一个 `for_session(id)`（批准人选了 `session` 范围）。追加的资源不取确认代理存的主体，而由内核在同一上下文里不带批准再判定一次、取 T02 主体的 `offered_grants`，且只在其摘要正是被批准的摘要时才取。
+  它们与所用的批准一起写进 `call` 记录（`used_approval`、`session_grants`），所以先落盘的是判定，追加在后。
+- **追加**：`EnvelopeIssuer::sign_grants` 把这些资源签成 `source = Approval` 的授权（发给 harness、确认 `never`、无自己的预算、随信封到期），再以 `approval_grants` 重签（§4.9.3 的同一路径，经 `carry_grants` 带入）；
+  信封里已有该批准的授权时不再追加。重签被拒（无模板、过深）时授权加不上，批准照样标为已用；签名或存储失败时不标已用，留给启动对账。之后同一资源上的调用不再询问，代际变化后的重签照样带着它们。
+- **启动对账**：确认代理列出已批准、未标已用的调用类事项（`approved_unused`），`SessionService::settle_approvals` 逐个核对：`call` 记录的 `used_approval` 正是它、且该调用已放行的，按第 ⑨ 步补完（追加授权、标已用），其余不动（可能还会被用，或到期）。
+  T04 启动时在事项的过期与 `cancel_stale` **之前**做（[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)）：用过的批准不会被当作过期，也不会因重启后姿态不同被取消为 `posture_changed`。
+
 第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留。
 写入失败时写者进入失败态、拒绝全部后续写入（§4.10），并把失败事务连同排在它后面已应答的 `Batched` 记录一起截掉；探测成功后写者会在进程内恢复，
 所以内存里可能留着磁盘上已经没有的状态（例如 `recent[call] = Allow`，重试会直接返回缓存而不再写审计）。为此写者暴露 `Writer::epoch()`，
@@ -1189,7 +1198,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-13 | 基准：在 M0 测量环境跑并写回 §4.12 | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
-| T03-16 | 按会话追加批准的授权、启动时的 consume 对账 | T03-8、T04-10 | M2 | 1.5 人日 |
+| T03-16 | 按会话追加批准的授权、启动时的 consume 对账（已做，§4.9.2 现状） | T03-8、T04-10 | M2 | 1.5 人日 |
 
 合计约 44 人日。
 

@@ -1218,3 +1218,46 @@ async fn stale_items_are_cancelled_with_their_cause() {
     assert_eq!(cause(old_generation).as_deref(), Some("generation_changed"));
     assert_eq!(cause(old_posture).as_deref(), Some("posture_changed"));
 }
+
+/// T03-16: the broker tells the session service which approvals a person
+/// gave for the rest of the session, and which call items were approved
+/// but never marked used (what the next start settles).
+#[tokio::test]
+async fn session_scope_and_unused_approvals_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let s = SessionId::new();
+    let (c1, c2, c3) = (CallId::new(), CallId::new(), CallId::new());
+    let session = asked(
+        b.request(request(s, c1, &["one"], false), now())
+            .await
+            .unwrap(),
+    );
+    let once = asked(
+        b.request(request(s, c2, &["two"], false), now())
+            .await
+            .unwrap(),
+    );
+    let pending = asked(
+        b.request(request(s, c3, &["three"], false), now())
+            .await
+            .unwrap(),
+    );
+    for (id, scope) in [(session, Scope::Session), (once, Scope::Once)] {
+        let digest = b.get(id).unwrap().digest;
+        b.decide(id, decide(Decision::Approve, &digest, Some(scope)), now())
+            .await
+            .unwrap();
+    }
+    assert!(b.for_session(session));
+    assert!(!b.for_session(once));
+    assert!(!b.for_session(pending));
+    let unused = b.approved_unused();
+    assert_eq!(unused.len(), 2, "{unused:?}");
+    assert!(unused.contains(&(session, s, c1)));
+    assert!(unused.contains(&(once, s, c2)));
+    b.consume(once).await.unwrap();
+    assert_eq!(b.approved_unused(), [(session, s, c1)]);
+    assert!(!b.for_session(ApprovalId::new()));
+}
