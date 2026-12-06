@@ -10,8 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::{
     Account, AptOperation, AptOutcome, AptPhase, IntegrityFinding, PreflightFinding,
-    PrivilegedFile, ProfileName, Signal, SignalTarget, SpawnId,
+    PrivilegedFile, ProfileName, PtySize, Signal, SignalTarget, SpawnId,
 };
+
+/// A terminal's size when the request names none.
+pub const DEFAULT_TTY_SIZE: PtySize = PtySize { rows: 24, cols: 80 };
+
+/// Most keyboard input one `POST /v2/exec/{id}/stdin` carries: one frame.
+pub const MAX_INPUT_BYTES: usize = crate::proto::MAX_DATA_PAYLOAD;
 
 /// Execution ids share the spawn id: one execution is one spawn.
 pub type ExecId = SpawnId;
@@ -39,7 +45,13 @@ pub struct ExecRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileName>,
     pub stdin: StdinMode,
+    /// A terminal instead of pipes (T06-18): `operator` only. Output then
+    /// arrives as `pty` events, input through `ExecService::input`.
     pub tty: bool,
+    /// The terminal's first size; [`DEFAULT_TTY_SIZE`] when absent. Only
+    /// with `tty`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty_size: Option<PtySize>,
 }
 
 /// How network access is enforced for one execution (T06 §4.9.2).
@@ -69,11 +81,17 @@ pub struct LimitsApplied {
     pub cpu_seconds: Option<u32>,
 }
 
+/// Where output past the budget goes: `stdout` and `stderr`, or `pty`
+/// for an execution with a terminal (one merged stream).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpillPaths {
-    pub stdout: PathBuf,
-    pub stderr: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty: Option<PathBuf>,
 }
 
 /// Why an execution ended (T06 §4.12.6).
@@ -120,6 +138,10 @@ pub struct ExitEvent {
     pub leftovers_killed: u32,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+    /// Terminal output, for an execution with a terminal (its stdout and
+    /// stderr bytes are then 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_bytes: Option<u64>,
     pub truncated: bool,
     pub spill_bytes: u64,
     pub spill_dropped_bytes: u64,
@@ -157,10 +179,15 @@ pub enum ExecEvent {
         attestation: IsolationAttestation,
         network_enforcement: NetworkEnforcement,
         limits_applied: LimitsApplied,
+        /// The terminal's size, for an execution with one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty: Option<PtySize>,
         audit_seq: Option<u64>,
     },
     Stdout(OutputEvent),
     Stderr(OutputEvent),
+    /// Terminal output (stdout and stderr merged by the terminal).
+    Pty(OutputEvent),
     Keepalive {
         exec: ExecId,
         elapsed_ms: u64,
@@ -249,6 +276,8 @@ pub enum ExecState {
     Exited,
 }
 
+/// The answer of `/signal`, and of `/stdin` and `/resize` (T06-18):
+/// `delivered` means handed to the execution's helper connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalResponse {

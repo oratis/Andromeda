@@ -19,8 +19,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::api::{
-    ErrorBody, ExecEvent, ExecId, ExecRequest, ExecState, ExitError, ExitEvent, ExitReason,
-    LimitMechanism, LimitsApplied, NetworkEnforcement, OutputEvent, SignalResponse, SpillPaths,
+    DEFAULT_TTY_SIZE, ErrorBody, ExecEvent, ExecId, ExecRequest, ExecState, ExitError, ExitEvent,
+    ExitReason, LimitMechanism, LimitsApplied, MAX_INPUT_BYTES, NetworkEnforcement, OutputEvent,
+    SignalResponse,
 };
 use crate::attest;
 use crate::backend::{BackendError, SandboxBackend};
@@ -30,8 +31,8 @@ use crate::output::{Chunk, OutputBudget, Stream, Utf8Splitter};
 use crate::profile::{MemoryFallback, Profile, ProfileSet, related, within};
 use crate::proto::{
     Account, Applied, HelperCapabilities, InetRule, KillAllOk, LandlockStatus, OnDisconnect,
-    ProfileName, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest, Started,
-    StdioMode, StdioPlan,
+    ProfileName, PtySize, Requirements, Signal, SignalTarget, SpawnKind, SpawnLimits, SpawnRequest,
+    Started, StdioMode, StdioPlan,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::{
@@ -247,17 +248,33 @@ struct InflightFile {
     execs: Vec<InflightEntry>,
 }
 
+/// What `/signal`, `/stdin` and `/resize` hand to an execution's driver.
+#[derive(Debug)]
+enum Control {
+    Signal(Signal, SignalTarget),
+    /// Keyboard input for the terminal (T06-18).
+    Input(Vec<u8>),
+    /// A new terminal size.
+    Resize(PtySize),
+}
+
+/// Input and resizes the driver takes in while its helper connection is
+/// busy; more wait in the channel, and so the caller waits.
+const CONTROL_BACKLOG: usize = 16;
+
 #[allow(clippy::struct_excessive_bools)] // independent flags of one execution's life
 struct Running {
     principal: Principal,
     session: Option<SessionId>,
-    /// Signals for the driver, which forwards them once the process exists.
-    control: Option<mpsc::Sender<(Signal, SignalTarget)>>,
+    /// For the driver, which forwards it once the process exists.
+    control: Option<mpsc::Sender<Control>>,
     exited: bool,
     killed: bool,
     stopped: bool,
     /// A run of the root apt channel (`ExecService::apt`).
     apt: bool,
+    /// The execution has a terminal (operator, `tty: true`).
+    tty: bool,
 }
 
 struct Inner {
@@ -304,6 +321,8 @@ struct Job {
     /// Hosts in the credential's snapshot for `exec.started`; `None` when
     /// it may reach any host (`full`) or is decided live.
     allow_hosts: Option<usize>,
+    /// The terminal's first size, for an execution with one (T06-18).
+    tty: Option<PtySize>,
 }
 
 /// A proxy credential issued by `prepare`; revoked on drop, so a request
@@ -583,9 +602,20 @@ impl ExecService {
         request: ExecRequest,
     ) -> Result<Job, ExecError> {
         let inner = &self.inner;
-        if request.tty {
-            return Err(ExecError::BadRequest("tty is not supported".into()));
-        }
+        // A terminal is the operator's (T06-18, D7): `exec -t` and the
+        // LISA REPL. The harness and the kernel never get one.
+        let tty = match (request.tty, request.tty_size, origin) {
+            (false, None, _) => None,
+            (false, Some(_), _) => {
+                return Err(ExecError::BadRequest("tty_size requires tty".into()));
+            }
+            (true, size, ExecOrigin::Operator) => Some(size.unwrap_or(DEFAULT_TTY_SIZE)),
+            (true, _, _) => {
+                return Err(ExecError::BadRequest(
+                    "only the operator may ask for a terminal".into(),
+                ));
+            }
+        };
         if inner.ctx.stopped() {
             return Err(ExecError::Stopped);
         }
@@ -778,6 +808,7 @@ impl ExecService {
                     killed: false,
                     stopped: false,
                     apt: false,
+                    tty: tty.is_some(),
                 },
             );
             Reservation {
@@ -888,11 +919,14 @@ impl ExecService {
                 memory_bytes: limits.memory_bytes,
                 max_processes: limits.max_processes,
             },
-            stdio: StdioPlan {
-                stdin: StdioMode::Null,
-                stdout: StdioMode::Pipe,
-                stderr: StdioMode::Pipe,
-            },
+            stdio: tty.map_or(
+                StdioPlan {
+                    stdin: StdioMode::Null,
+                    stdout: StdioMode::Pipe,
+                    stderr: StdioMode::Pipe,
+                },
+                StdioPlan::pty,
+            ),
             on_disconnect: OnDisconnect::Kill,
             require: Requirements {
                 landlock: caps.landlock.fs && caps.landlock.abi.is_some(),
@@ -918,6 +952,7 @@ impl ExecService {
         Ok(Job {
             proxy,
             allow_hosts,
+            tty,
             id,
             principal,
             session,
@@ -969,7 +1004,80 @@ impl ExecService {
             entry.control.clone()
         };
         let delivered = match control {
-            Some(control) => control.send((signal, target)).await.is_ok(),
+            Some(control) => control.send(Control::Signal(signal, target)).await.is_ok(),
+            None => false,
+        };
+        Ok(SignalResponse {
+            exec: id,
+            delivered,
+            state: ExecState::Running,
+        })
+    }
+
+    /// `POST /v2/exec/{id}/stdin` (T06-18): keyboard input for the
+    /// terminal of an operator execution, at most [`MAX_INPUT_BYTES`]. Only
+    /// the operator; anything else is `not_found`, as for `/signal`.
+    ///
+    /// # Errors
+    /// [`ExecError::NotFound`]; [`ExecError::BadRequest`] when the
+    /// execution has no terminal or `bytes` is too long.
+    pub async fn input(
+        &self,
+        id: ExecId,
+        by: Principal,
+        bytes: Vec<u8>,
+    ) -> Result<SignalResponse, ExecError> {
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(ExecError::BadRequest(format!(
+                "at most {MAX_INPUT_BYTES} bytes of input per request"
+            )));
+        }
+        self.terminal_control(id, by, Control::Input(bytes)).await
+    }
+
+    /// `POST /v2/exec/{id}/resize` (T06-18): a new size for the terminal of
+    /// an operator execution; the program gets `SIGWINCH`.
+    ///
+    /// # Errors
+    /// As for [`ExecService::input`].
+    pub async fn resize(
+        &self,
+        id: ExecId,
+        by: Principal,
+        size: PtySize,
+    ) -> Result<SignalResponse, ExecError> {
+        PtySize::new(size.rows, size.cols).map_err(|e| ExecError::BadRequest(e.to_string()))?;
+        self.terminal_control(id, by, Control::Resize(size)).await
+    }
+
+    async fn terminal_control(
+        &self,
+        id: ExecId,
+        by: Principal,
+        message: Control,
+    ) -> Result<SignalResponse, ExecError> {
+        let control = {
+            let running = lock(&self.inner.running);
+            let entry = running.get(&id).ok_or(ExecError::NotFound)?;
+            if by != Principal::Operator || entry.principal != Principal::Operator {
+                return Err(ExecError::NotFound);
+            }
+            if !entry.tty {
+                return Err(ExecError::BadRequest(
+                    "the execution has no terminal".into(),
+                ));
+            }
+            if entry.exited {
+                return Ok(SignalResponse {
+                    exec: id,
+                    delivered: false,
+                    state: ExecState::Exited,
+                });
+            }
+            entry.control.clone()
+        };
+        let delivered = match control {
+            Some(control) => control.send(message).await.is_ok(),
             None => false,
         };
         Ok(SignalResponse {
@@ -1206,7 +1314,8 @@ fn exit_reason(
 struct Flow {
     outbox: Outbox,
     budget: OutputBudget,
-    splitters: [Utf8Splitter; 2],
+    /// One per [`Stream`] (`Stream::index`).
+    splitters: [Utf8Splitter; 3],
     seq: u64,
     pid: u32,
     timed_out: bool,
@@ -1216,7 +1325,7 @@ impl Flow {
     /// Route output through the budget and the splitter into the outbox.
     fn output(&mut self, stream: Stream, bytes: &[u8], exec: ExecId) {
         let routed = self.budget.route(stream, bytes);
-        let splitter = &mut self.splitters[usize::from(stream == Stream::Stderr)];
+        let splitter = &mut self.splitters[stream.index()];
         if !routed.stream.is_empty()
             && let Some(chunk) = splitter.push(&routed.stream)
         {
@@ -1225,24 +1334,20 @@ impl Flow {
                 .push(output_line(stream, output_event(exec, self.seq, chunk)));
         }
         if routed.truncated_now {
-            let spill = self
-                .budget
-                .spill_paths()
-                .map(|(stdout, stderr)| SpillPaths { stdout, stderr });
             self.outbox.push(ExecEvent::Truncated {
                 exec,
                 streamed_bytes: self.budget.streamed(),
-                spill,
+                spill: self.budget.spill_paths(),
             });
         }
     }
 }
 
 fn output_line(stream: Stream, event: OutputEvent) -> ExecEvent {
-    if stream == Stream::Stdout {
-        ExecEvent::Stdout(event)
-    } else {
-        ExecEvent::Stderr(event)
+    match stream {
+        Stream::Stdout => ExecEvent::Stdout(event),
+        Stream::Stderr => ExecEvent::Stderr(event),
+        Stream::Pty => ExecEvent::Pty(event),
     }
 }
 
@@ -1354,6 +1459,7 @@ async fn on_started(
         attestation,
         network_enforcement: enforcement,
         limits_applied,
+        tty: job.tty,
         audit_seq: Some(start_seq),
     });
     None
@@ -1391,18 +1497,10 @@ async fn on_process_event(
         }
         ProcessEvent::Stdout(bytes) => flow.output(Stream::Stdout, &bytes, id),
         ProcessEvent::Stderr(bytes) => flow.output(Stream::Stderr, &bytes, id),
-        // No execution asks for a terminal yet, so its connection is a
-        // pipe one: the codec refuses terminal frames, and the client
-        // answers `pty_written` there as a lost connection.
-        ProcessEvent::Pty(_) | ProcessEvent::PtyWritten(_) => {
-            return Some(Outcome::failed(
-                ExitReason::HelperLost,
-                None,
-                "helper_lost",
-                None,
-                "terminal output on a connection without a terminal".into(),
-            ));
-        }
+        // Only a connection with a terminal carries these (the codec
+        // refuses them on any other).
+        ProcessEvent::Pty(bytes) => flow.output(Stream::Pty, &bytes, id),
+        ProcessEvent::PtyWritten(_) => {}
         ProcessEvent::Exit(exit) => {
             return Some(Outcome {
                 reason: exit_reason(inner, id, flow.timed_out, &exit),
@@ -1467,7 +1565,7 @@ async fn supervise(
     job: &Job,
     flow: &mut Flow,
     tx: &mpsc::Sender<ExecEvent>,
-    signals: &mut mpsc::Receiver<(Signal, SignalTarget)>,
+    signals: &mut mpsc::Receiver<Control>,
 ) -> Outcome {
     let spawn_started = Instant::now();
     let launch_digest = match job.request.launch_digest() {
@@ -1552,8 +1650,14 @@ async fn supervise(
                 }
                 Err(_) => control.clear(),
             },
-            Some((signal, target)) = signals.recv() => {
-                control.push_back(ProcessControl::Signal(signal, target));
+            // Bounded: input waits in the channel (and its sender with it)
+            // while the helper connection is busy.
+            Some(message) = signals.recv(), if control.len() < CONTROL_BACKLOG => {
+                control.push_back(match message {
+                    Control::Signal(signal, target) => ProcessControl::Signal(signal, target),
+                    Control::Input(bytes) => ProcessControl::Pty(bytes),
+                    Control::Resize(size) => ProcessControl::Resize(size),
+                });
             }
             () = &mut wall, if !flow.timed_out => {
                 flow.timed_out = true;
@@ -1618,6 +1722,7 @@ async fn record_exit(
         leftovers_killed: outcome.leftovers,
         stdout_bytes: flow.budget.stdout_bytes,
         stderr_bytes: flow.budget.stderr_bytes,
+        pty_bytes: job.tty.map(|_| flow.budget.pty_bytes),
         truncated: flow.budget.truncated(),
         spill_bytes: flow.budget.spill_bytes,
         spill_dropped_bytes: flow.budget.spill_dropped_bytes,
@@ -1675,7 +1780,7 @@ async fn drive(
     inner: Arc<Inner>,
     job: Job,
     tx: mpsc::Sender<ExecEvent>,
-    mut signals: mpsc::Receiver<(Signal, SignalTarget)>,
+    mut signals: mpsc::Receiver<Control>,
 ) {
     let id = job.id;
     let started = Instant::now();
@@ -1686,8 +1791,9 @@ async fn drive(
             inner.config.spill_max_bytes,
             inner.config.spill_dir.join(id.to_string()),
         )
-        .with_group(inner.config.spill_gid),
-        splitters: [Utf8Splitter::default(), Utf8Splitter::default()],
+        .with_group(inner.config.spill_gid)
+        .with_terminal(job.tty.is_some()),
+        splitters: Default::default(),
         seq: 0,
         pid: 0,
         timed_out: false,
@@ -1700,8 +1806,8 @@ async fn drive(
     });
     let outcome = supervise(&inner, &job, &mut flow, &tx, &mut signals).await;
     let gone = outcome.reason == ExitReason::ClientDisconnected;
-    for stream in [Stream::Stdout, Stream::Stderr] {
-        if let Some(chunk) = flow.splitters[usize::from(stream == Stream::Stderr)].finish() {
+    for stream in [Stream::Stdout, Stream::Stderr, Stream::Pty] {
+        if let Some(chunk) = flow.splitters[stream.index()].finish() {
             flow.seq += 1;
             flow.outbox
                 .push(output_line(stream, output_event(id, flow.seq, chunk)));
@@ -1769,6 +1875,7 @@ fn started_data(
         "write_roots": r.write_roots, "limits": job.limits, "limits_applied": limits_applied,
         "attestation": attestation, "action_digest": job.action_digest, "launch_digest": applied.launch_digest,
         "pid": pid, "spawn_ms": u64::try_from(spawn.as_millis()).unwrap_or(u64::MAX),
+        "tty": job.tty.is_some(),
     })
 }
 

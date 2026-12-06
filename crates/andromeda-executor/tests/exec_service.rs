@@ -18,7 +18,7 @@ use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
     Account, Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, Exit, ExitUsage,
     HelperCapabilities, HelperMessage, InetRule, KillAllOk, LandlockStatus, LiveSpawn, ProfileName,
-    Signal, SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
+    PtySize, Signal, SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started,
 };
 use andromeda_executor::service::action_digest;
 use andromeda_executor::spawner::{ControlEvent, ProcessConnection, ProcessControl, ProcessEvent};
@@ -60,6 +60,45 @@ struct FakeBackend {
 struct FakeLog {
     signals: Mutex<Vec<Signal>>,
     closed: AtomicBool,
+    /// Terminal input and sizes, in order (T06-18).
+    input: Mutex<Vec<u8>>,
+    resizes: Mutex<Vec<PtySize>>,
+}
+
+/// A terminal program: a prompt, then every line of input echoed until
+/// `exit\r`. Signals end it as for the other programs.
+async fn terminal(
+    id: SpawnId,
+    events: &mpsc::Sender<ProcessEvent>,
+    control: &mut mpsc::Receiver<ProcessControl>,
+    log: &FakeLog,
+) {
+    let _ = events.send(ProcessEvent::Pty(b"$ ".to_vec())).await;
+    loop {
+        match control.recv().await {
+            Some(ProcessControl::Pty(bytes)) => {
+                log.input.lock().unwrap().extend_from_slice(&bytes);
+                if bytes == b"exit\r" {
+                    let _ = events.send(exit(id, Some(0), None, false)).await;
+                    return;
+                }
+                let _ = events.send(ProcessEvent::Pty(bytes)).await;
+            }
+            Some(ProcessControl::Resize(size)) => log.resizes.lock().unwrap().push(size),
+            Some(ProcessControl::Signal(signal, _)) => {
+                log.signals.lock().unwrap().push(signal);
+                let _ = events
+                    .send(exit(id, None, Some(signal.as_str()), false))
+                    .await;
+                return;
+            }
+            Some(_) => {}
+            None => {
+                log.closed.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
 }
 
 fn applied(request: &SpawnRequest) -> Applied {
@@ -201,6 +240,14 @@ async fn script(
             let _ = events.send(exit(id, Some(0), None, false)).await;
         }
         "stubborn" => wait_for_signal(id, &events, &mut control, &log, true).await,
+        "term" => terminal(id, &events, &mut control, &log).await,
+        // A terminal that prints past the response budget.
+        "termbig" => {
+            for _ in 0..3 {
+                let _ = events.send(ProcessEvent::Pty(vec![b't'; 8])).await;
+            }
+            let _ = events.send(exit(id, Some(0), None, false)).await;
+        }
         _ => wait_for_signal(id, &events, &mut control, &log, false).await,
     }
 }
@@ -547,6 +594,7 @@ fn request(action: Action, call: Option<(SessionId, CallId)>) -> ExecRequest {
         profile: None,
         stdin: StdinMode::None,
         tty: false,
+        tty_size: None,
     }
 }
 
@@ -628,6 +676,7 @@ async fn an_operator_command_runs_and_is_audited() {
             ExecEvent::Started { .. } => "started",
             ExecEvent::Stdout(_) => "stdout",
             ExecEvent::Stderr(_) => "stderr",
+            ExecEvent::Pty(_) => "pty",
             ExecEvent::Keepalive { .. } => "keepalive",
             ExecEvent::Truncated { .. } => "truncated",
             ExecEvent::Exit(_) => "exit",
@@ -835,11 +884,12 @@ async fn stop_sandbox_and_concurrency_refusals() {
         ),
         ("sandbox_unavailable", Some("nope"))
     );
+    // A terminal is the operator's alone (T06-18).
     let mut tty = request(execute(&w, "echo", &[]), None);
     tty.tty = true;
     assert_eq!(
         w.service
-            .start(ExecOrigin::Operator, tty)
+            .start(ExecOrigin::Kernel, tty)
             .await
             .err()
             .unwrap()
@@ -955,8 +1005,15 @@ async fn output_over_the_budget_is_truncated_and_spilled() {
         .unwrap();
     assert_eq!(truncated.0, 10);
     let spill = truncated.1.unwrap();
-    assert_eq!(std::fs::read(&spill.stdout).unwrap(), vec![b'x'; 14]);
-    assert_eq!(std::fs::read(&spill.stderr).unwrap(), vec![0xff, 0xfe]);
+    assert_eq!(spill.pty, None);
+    assert_eq!(
+        std::fs::read(spill.stdout.unwrap()).unwrap(),
+        vec![b'x'; 14]
+    );
+    assert_eq!(
+        std::fs::read(spill.stderr.unwrap()).unwrap(),
+        vec![0xff, 0xfe]
+    );
     let exit = last_exit(&events);
     assert!(exit.truncated);
     assert_eq!(
@@ -1715,7 +1772,7 @@ async fn spills_get_the_harness_group_and_expire() {
             _ => None,
         })
         .unwrap();
-    let meta = std::fs::metadata(&spill.stdout).unwrap();
+    let meta = std::fs::metadata(spill.stdout.as_ref().unwrap()).unwrap();
     assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o640));
     // An old spill directory goes when the service opens.
     let spill_dir = w.root.join("home/cache/exec");
@@ -1740,10 +1797,11 @@ async fn spills_get_the_harness_group_and_expire() {
     .await
     .unwrap();
     assert!(!old.exists());
-    assert!(spill.stdout.exists());
+    assert!(spill.stdout.unwrap().exists());
 }
 
 /// Every wire shape of `/v2/exec` and `/signal`, byte for byte (00 §8).
+#[allow(clippy::too_many_lines)] // one literal per wire shape
 fn every_wire_line() -> Vec<String> {
     use andromeda_executor::api::{
         ExecState, ExitError, ExitEvent, LimitMechanism, LimitsApplied, NetworkEnforcement,
@@ -1782,6 +1840,7 @@ fn every_wire_line() -> Vec<String> {
                 processes: LimitMechanism::Cgroup,
                 cpu_seconds: Some(60),
             },
+            tty: None,
             audit_seq: Some(7),
         },
         ExecEvent::Stdout(OutputEvent {
@@ -1794,8 +1853,9 @@ fn every_wire_line() -> Vec<String> {
             exec: id,
             streamed_bytes: 1_048_576,
             spill: Some(SpillPaths {
-                stdout: "/var/lib/andromeda/cache/exec/x/stdout".into(),
-                stderr: "/var/lib/andromeda/cache/exec/x/stderr".into(),
+                stdout: Some("/var/lib/andromeda/cache/exec/x/stdout".into()),
+                stderr: Some("/var/lib/andromeda/cache/exec/x/stderr".into()),
+                pty: None,
             }),
         },
         ExecEvent::Exit(Box::new(ExitEvent {
@@ -1811,6 +1871,7 @@ fn every_wire_line() -> Vec<String> {
             leftovers_killed: 0,
             stdout_bytes: 0,
             stderr_bytes: 0,
+            pty_bytes: None,
             truncated: false,
             spill_bytes: 0,
             spill_dropped_bytes: 0,
@@ -1842,6 +1903,78 @@ fn every_wire_line() -> Vec<String> {
         )
         .unwrap(),
     );
+    lines.extend(terminal_wire_lines(id, at));
+    lines
+}
+
+/// The terminal's wire shapes (T06-18): `started` with its size, `pty`
+/// output, the one spill file, `pty_bytes`, and the `/resize` body.
+fn terminal_wire_lines(id: SpawnId, at: DateTime<Utc>) -> Vec<String> {
+    use andromeda_executor::api::{
+        ExitEvent, LimitMechanism, LimitsApplied, NetworkEnforcement, OutputEvent, SpillPaths,
+    };
+    let events = [
+        ExecEvent::Started {
+            exec: id,
+            pid: 4243,
+            program: "/usr/bin/bash".into(),
+            started_at: at,
+            attestation: andromeda_core::IsolationAttestation {
+                level: andromeda_core::IsolationLevel::Sandbox,
+                features: [andromeda_core::SandboxFeature::UidSeparation]
+                    .into_iter()
+                    .collect(),
+                boundary: MachineBoundary::Container,
+                backend: "linux-uid".into(),
+            },
+            network_enforcement: NetworkEnforcement::Kernel,
+            limits_applied: LimitsApplied {
+                memory: LimitMechanism::Cgroup,
+                processes: LimitMechanism::Cgroup,
+                cpu_seconds: None,
+            },
+            tty: Some(PtySize::new(24, 80).unwrap()),
+            audit_seq: Some(9),
+        },
+        ExecEvent::Pty(OutputEvent {
+            exec: id,
+            seq: 1,
+            data: Some("$ \u{1b}[1mls\u{1b}[0m\r\n".into()),
+            data_b64: None,
+        }),
+        ExecEvent::Truncated {
+            exec: id,
+            streamed_bytes: 1_048_576,
+            spill: Some(SpillPaths {
+                stdout: None,
+                stderr: None,
+                pty: Some("/var/lib/andromeda/cache/exec/x/pty".into()),
+            }),
+        },
+        ExecEvent::Exit(Box::new(ExitEvent {
+            exec: id,
+            reason: ExitReason::Exited,
+            exit_code: Some(0),
+            signal: None,
+            wall_ms: 61_000,
+            cpu_user_ms: Some(40),
+            cpu_sys_ms: Some(20),
+            memory_peak_bytes: Some(4_194_304),
+            oom_killed: false,
+            leftovers_killed: 0,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            pty_bytes: Some(1_050_000),
+            truncated: true,
+            spill_bytes: 1424,
+            spill_dropped_bytes: 0,
+            error: None,
+            audit_seq: Some(10),
+        })),
+    ];
+    let mut lines: Vec<String> = events.iter().map(|e| e.to_line().unwrap()).collect();
+    let resize: PtySize = serde_json::from_str(r#"{"rows":50,"cols":132}"#).unwrap();
+    lines.push(serde_json::to_string(&resize).unwrap());
     lines
 }
 
@@ -1900,6 +2033,7 @@ async fn audit_records_have_a_fixed_shape() {
             "program_resolved",
             "session",
             "spawn_ms",
+            "tty",
             "write_roots"
         ]
     );
@@ -2180,6 +2314,340 @@ async fn a_cwd_linked_into_a_deny_root_is_refused() {
         );
     }
     assert!(w.backend.spawned.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Terminals (T06-18)
+// ---------------------------------------------------------------------------
+
+fn tty_request(w: &World, program: &str, size: Option<PtySize>) -> ExecRequest {
+    let mut r = request(execute(w, program, &[]), None);
+    r.tty = true;
+    r.tty_size = size;
+    r
+}
+
+/// The next event that is not a keepalive.
+async fn next_event(stream: &mut andromeda_executor::ExecStream) -> ExecEvent {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if !matches!(event, ExecEvent::Keepalive { .. }) {
+            return event;
+        }
+    }
+}
+
+/// An operator's terminal: the helper gets one terminal of the requested
+/// size for all three streams, its output comes back as `pty` events,
+/// keyboard input and a resize reach the helper in order, `started` and
+/// `exec.started` say so, and the exit counts `pty_bytes`.
+#[tokio::test]
+async fn an_operator_terminal_carries_input_resize_and_output() {
+    let w = world().await;
+    let size = PtySize::new(30, 100).unwrap();
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "term", Some(size)))
+        .await
+        .unwrap();
+    let id = stream.id;
+    assert!(matches!(
+        next_event(&mut stream).await,
+        ExecEvent::Accepted { .. }
+    ));
+    let ExecEvent::Started { tty, .. } = next_event(&mut stream).await else {
+        panic!("started")
+    };
+    assert_eq!(tty, Some(size));
+    let ExecEvent::Pty(prompt) = next_event(&mut stream).await else {
+        panic!("prompt")
+    };
+    assert_eq!((prompt.seq, prompt.data.as_deref()), (1, Some("$ ")));
+
+    let new_size = PtySize::new(40, 120).unwrap();
+    let answer = w
+        .service
+        .resize(id, Principal::Operator, new_size)
+        .await
+        .unwrap();
+    assert!(answer.delivered);
+    let answer = w
+        .service
+        .input(id, Principal::Operator, b"ls\r".to_vec())
+        .await
+        .unwrap();
+    assert!(answer.delivered);
+    let ExecEvent::Pty(echo) = next_event(&mut stream).await else {
+        panic!("echo")
+    };
+    assert_eq!(echo.data.as_deref(), Some("ls\r"));
+    w.service
+        .input(id, Principal::Operator, b"exit\r".to_vec())
+        .await
+        .unwrap();
+    let ExecEvent::Exit(exit) = next_event(&mut stream).await else {
+        panic!("exit")
+    };
+    assert_eq!(exit.exit_code, Some(0));
+    assert_eq!(
+        (exit.pty_bytes, exit.stdout_bytes, exit.stderr_bytes),
+        (Some(5), 0, 0)
+    );
+    assert_eq!(*w.backend.log.input.lock().unwrap(), b"ls\rexit\r");
+    assert_eq!(*w.backend.log.resizes.lock().unwrap(), [new_size]);
+
+    let spawned = w.backend.spawned.lock().unwrap()[0].clone();
+    assert_eq!(
+        spawned.stdio,
+        andromeda_executor::proto::StdioPlan::pty(size)
+    );
+    assert_eq!(
+        spawned.on_disconnect,
+        andromeda_executor::proto::OnDisconnect::Kill
+    );
+    let events = w.audit.events.lock().unwrap().clone();
+    let started = events.iter().find(|e| e.kind == "exec.started").unwrap();
+    assert_eq!(started.data["tty"], true);
+    let finished = events.iter().find(|e| e.kind == "exec.finished").unwrap();
+    assert_eq!(finished.data["pty_bytes"], 5);
+
+    // Once it ended, input is not delivered.
+    let late = w
+        .service
+        .input(id, Principal::Operator, b"x".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        (late.delivered, late.state),
+        (false, andromeda_executor::api::ExecState::Exited)
+    );
+}
+
+/// D7: only the operator gets a terminal. The harness's request is refused
+/// (and audited, as every refusal of a harness execution), so is the
+/// kernel's, and a size without `tty`. Without a size the terminal is
+/// 24×80. Pipe executions' output, spill and audit stay as they were.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn only_the_operator_gets_a_terminal() {
+    let w = world().await;
+    let action = execute(&w, "echo", &["x"]);
+    let ids = authorize(&w, &action, Utc::now());
+    let mut harness = request(action, Some(ids));
+    harness.tty = true;
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            harness,
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, ExecError::BadRequest(m) if m.contains("operator")),
+        "{refused:?}"
+    );
+    assert_eq!(w.audit.kinds(), ["exec.rejected"]);
+    let refused = w
+        .service
+        .start(ExecOrigin::Kernel, tty_request(&w, "term", None))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(refused, ExecError::BadRequest(_)), "{refused:?}");
+    let mut sized = request(execute(&w, "echo", &["x"]), None);
+    sized.tty_size = Some(PtySize::new(24, 80).unwrap());
+    let refused = w
+        .service
+        .start(ExecOrigin::Operator, sized)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, ExecError::BadRequest(m) if m.contains("tty_size")),
+        "{refused:?}"
+    );
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "term", None))
+        .await
+        .unwrap();
+    let id = stream.id;
+    assert!(matches!(
+        next_event(&mut stream).await,
+        ExecEvent::Accepted { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut stream).await,
+        ExecEvent::Started {
+            tty: Some(PtySize { rows: 24, cols: 80 }),
+            ..
+        }
+    ));
+    assert_eq!(
+        w.backend.spawned.lock().unwrap()[0].stdio.terminal(),
+        Some(PtySize::new(24, 80).unwrap())
+    );
+    // Only the operator reaches the terminal; others do not learn it
+    // exists. Unknown ids, oversized input and bad sizes are refused.
+    for by in [Principal::Harness, Principal::Kernel] {
+        let err = w.service.input(id, by, b"x".to_vec()).await.unwrap_err();
+        assert!(matches!(err, ExecError::NotFound), "{by:?}: {err:?}");
+        let err = w
+            .service
+            .resize(id, by, PtySize::new(1, 1).unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::NotFound), "{by:?}: {err:?}");
+    }
+    let err = w
+        .service
+        .input(SpawnId::new(), Principal::Operator, b"x".to_vec())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::NotFound));
+    let err = w
+        .service
+        .input(
+            id,
+            Principal::Operator,
+            vec![b'x'; andromeda_executor::api::MAX_INPUT_BYTES + 1],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::BadRequest(_)));
+    let err = w
+        .service
+        .resize(id, Principal::Operator, PtySize { rows: 0, cols: 80 })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExecError::BadRequest(_)));
+    w.service
+        .signal(id, Principal::Operator, Signal::Term, SignalTarget::Group)
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert_eq!(last_exit(&events).signal.as_deref(), Some("TERM"));
+
+    // A pipe execution has no terminal to type into.
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "sleepy", &[]), None),
+        )
+        .await
+        .unwrap();
+    let id = stream.id;
+    let err = w
+        .service
+        .input(id, Principal::Operator, b"x".to_vec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ExecError::BadRequest(m) if m.contains("no terminal")),
+        "{err:?}"
+    );
+    w.service
+        .signal(id, Principal::Operator, Signal::Kill, SignalTarget::Group)
+        .await
+        .unwrap();
+    let events = collect(&mut stream).await;
+    assert!(!events.iter().any(|e| matches!(e, ExecEvent::Pty(_))));
+    assert_eq!(last_exit(&events).pty_bytes, None);
+    let started = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "exec.started")
+        .map(|e| e.data["tty"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(started, [serde_json::json!(true), serde_json::json!(false)]);
+}
+
+/// A terminal's output past the budget goes to one spill file, `pty`.
+#[tokio::test]
+async fn terminal_output_spills_to_one_file() {
+    let w = world().await;
+    let mut action = execute(&w, "termbig", &[]);
+    if let Action::Execute { limits, .. } = &mut action {
+        limits.output_bytes = 10;
+    }
+    let mut r = request(action, None);
+    r.tty = true;
+    let mut stream = w.service.start(ExecOrigin::Operator, r).await.unwrap();
+    let events = collect(&mut stream).await;
+    let shown: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Pty(out) => out.data.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, "t".repeat(10));
+    let spill = events
+        .iter()
+        .find_map(|e| match e {
+            ExecEvent::Truncated { spill, .. } => spill.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((spill.stdout.as_ref(), spill.stderr.as_ref()), (None, None));
+    assert_eq!(std::fs::read(spill.pty.unwrap()).unwrap(), vec![b't'; 14]);
+    let exit = last_exit(&events);
+    assert_eq!(
+        (exit.pty_bytes, exit.spill_bytes, exit.truncated),
+        (Some(24), 14, true)
+    );
+}
+
+/// `tty_size` decodes only with rows and cols in 1..=4096.
+#[test]
+fn a_terminal_size_outside_its_range_does_not_decode() {
+    let action = Action::Execute {
+        program: "bash".into(),
+        args: vec![],
+        cwd: "/workspace".into(),
+        env: EnvPolicy::Minimal,
+        network: NetworkNeed::None,
+        write_roots: vec![],
+        limits: ExecLimits {
+            wall_seconds: 60,
+            cpu_seconds: None,
+            memory_bytes: None,
+            max_processes: None,
+            output_bytes: 1 << 20,
+        },
+    };
+    let mut value = serde_json::to_value(request(action, None)).unwrap();
+    assert!(value.get("tty_size").is_none());
+    value["tty"] = serde_json::json!(true);
+    value["tty_size"] = serde_json::json!({"rows": 24, "cols": 80});
+    let decoded: ExecRequest = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(decoded.tty_size, Some(PtySize::new(24, 80).unwrap()));
+    for bad in [
+        serde_json::json!({"rows": 0, "cols": 80}),
+        serde_json::json!({"rows": 24, "cols": 4097}),
+        serde_json::json!({"rows": 24}),
+        serde_json::json!({"rows": 24, "cols": 80, "x": 1}),
+    ] {
+        value["tty_size"] = bad.clone();
+        assert!(
+            serde_json::from_value::<ExecRequest>(value.clone()).is_err(),
+            "{bad}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
