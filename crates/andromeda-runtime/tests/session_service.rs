@@ -21,7 +21,7 @@ use andromeda_runtime::audit::AUDIT_LOG;
 use andromeda_runtime::sessions::{
     ApprovalPort, ApprovalRequest, CloseReason, ContextSnapshot, CreateSession, EnvelopeIssuer,
     GrantLending, IssueError, IssueRequest, Issued, KernelContext, Ports, SessionConfig,
-    SessionDirs, SessionError, SessionService, SessionView, TaintInput, log_id,
+    SessionDirs, SessionError, SessionService, SessionView, TaintAck, TaintInput, log_id,
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
@@ -2090,6 +2090,7 @@ async fn a_lost_outcome_holds_a_subagent_only_for_its_time_limit() {
 }
 
 const NONE: [SessionId; 0] = [];
+const NO_SOURCES: [&str; 0] = [];
 
 fn hours(h: i64) -> DateTime<Utc> {
     now() + TimeDelta::hours(h)
@@ -2103,65 +2104,391 @@ fn sources(view: &andromeda_runtime::sessions::FullView) -> Vec<String> {
         .collect()
 }
 
-/// T03 §4.9.4 step 1: an expired session is closed by the kernel
-/// (`expired`) with its descendants. A Web root session (a `client_ref`
-/// and no parent) is kept and reported instead: closing it would let the
-/// next request under its reference start a new, untainted session. Its
-/// calls are refused while its envelope is expired.
+async fn create_ref_at(
+    k: &Kernel,
+    client_ref: &str,
+    at: DateTime<Utc>,
+) -> Result<(SessionId, bool), SessionError> {
+    let created = k
+        .svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: Some(client_ref.into()),
+            },
+            at,
+        )
+        .await?;
+    Ok((full(&created.view).id, created.new))
+}
+
+async fn taint_at(k: &Kernel, id: SessionId, reference: &str, at: DateTime<Utc>) -> TaintAck {
+    k.svc
+        .taint(Principal::Harness, id, vec![web_taint(reference)], at)
+        .await
+        .unwrap()
+}
+
+fn audit_records(vol: &Volume) -> Vec<serde_json::Value> {
+    std::fs::read_dir(vol.audit_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && !p.ends_with("anchors.jsonl"))
+        .flat_map(|p| {
+            fs_read(&p)
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn links_dir(vol: &Volume) -> PathBuf {
+    vol.paths.open_sessions().parent().unwrap().join("links")
+}
+
+/// Option B (T03 §4.8, §4.9.4 step 1): an expired Web session (a
+/// `client_ref`, no parent) is closed by the kernel with its subagents
+/// first; the next `POST /v2/sessions` under the same reference creates a
+/// successor that starts with all of its taint, names it, and inherits no
+/// budget, grants or children. Both sides are in the audit.
 #[tokio::test]
-async fn maintain_closes_expired_sessions_but_keeps_web_roots() {
+async fn an_expired_web_session_is_continued_with_all_its_taint() {
     let vol = Volume::new();
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
-    let root = k.create(SessionOrigin::Interactive).await.unwrap();
-    let child = k.create(sub(root)).await.unwrap();
-    let (web, _) = k
-        .create_ref(SessionOrigin::Interactive, "web:conv_1")
-        .await
-        .unwrap();
-    k.svc
-        .taint(
-            Principal::Harness,
-            web,
-            vec![web_taint("https://a.test/")],
-            now(),
-        )
-        .await
-        .unwrap();
+    let (web, _) = create_ref_at(&k, "web:conv_1", now()).await.unwrap();
+    let child = k.create(sub(web)).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    taint_at(&k, web, "https://b.test/", now()).await;
+    // Reaches `web` through upward propagation.
+    taint_at(&k, child, "https://c.test/", now()).await;
     let report = k.svc.maintain(minutes(5)).await.unwrap();
-    assert_eq!(
-        report,
-        andromeda_runtime::sessions::MaintainReport::default()
-    );
+    assert_eq!(report.expired, NONE);
     // Interactive envelopes last 12 hours.
     let report = k.svc.maintain(hours(13)).await.unwrap();
-    assert!(report.expired.contains(&root), "{report:?}");
-    assert_eq!(report.expired_kept, [web]);
-    assert_eq!(report.idle_closed, NONE);
-    // The kept session left memory (step 5) and loads again below.
-    assert_eq!(report.evicted, [web]);
-    assert_eq!(k.svc.open_sessions(), BTreeSet::from([web]));
-    let r = k.view(root).await;
-    assert_eq!(r.closed.unwrap().reason, CloseReason::Expired);
+    assert!(report.expired.contains(&web), "{report:?}");
+    assert_eq!(k.svc.open_sessions(), BTreeSet::new());
     assert_eq!(k.view(child).await.state, "closed");
-    let decision = k
-        .svc
-        .authorize(
-            Principal::Harness,
-            web,
-            request(CallId::new(), json!([execute(&["test"], "none")])),
-            hours(13),
-        )
+    assert_eq!(
+        k.view(web).await.closed.unwrap().reason,
+        CloseReason::Expired
+    );
+    let (next, new) = create_ref_at(&k, "web:conv_1", hours(13)).await.unwrap();
+    assert!(new);
+    assert_ne!(next, web);
+    let (fresh, _) = create_ref_at(&k, "web:other", hours(13)).await.unwrap();
+    let n = k.view(next).await;
+    let f = k.view(fresh).await;
+    assert_eq!(
+        sources(&n),
+        ["https://a.test/", "https://b.test/", "https://c.test/"]
+    );
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.children, NONE);
+    // A new conversation's budget and grants, nothing carried over.
+    assert_eq!(n.budget, f.budget);
+    assert_eq!(n.envelope.grants.len(), f.envelope.grants.len());
+    assert_eq!((n.usage.clone(), n.calls_total), (Usage::default(), 0));
+    assert_eq!(f.predecessor, None);
+    assert_eq!(sources(&f), NO_SOURCES);
+    assert_eq!(k.view(web).await.successor, Some(next));
+    // The reference names the successor now.
+    assert_eq!(
+        create_ref_at(&k, "web:conv_1", hours(13)).await.unwrap(),
+        (next, false)
+    );
+    k.stop().await;
+    let audit = audit_records(&vol);
+    let created = audit
+        .iter()
+        .find(|r| r["kind"] == "session.created" && r["session"] == json!(next))
+        .unwrap();
+    assert_eq!(created["data"]["predecessor"], json!(web));
+    assert_eq!(created["data"]["inherited_taint"], 3);
+    let closed = audit
+        .iter()
+        .find(|r| r["kind"] == "session.closed" && r["session"] == json!(web))
+        .unwrap();
+    assert_eq!(closed["data"]["reason"], "expired");
+    assert_eq!(closed["data"]["client_ref"], "web:conv_1");
+    // Everything is read back from the logs after a restart.
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(sources(&n).len(), 3);
+    k.stop().await;
+}
+
+/// The link is written before the predecessor's `closed` record and
+/// outlives its log: a restart, and the retention that deletes the closed
+/// session, change nothing; the successor still starts tainted.
+#[tokio::test]
+async fn the_link_is_written_first_and_outlives_the_closed_log() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_2", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    // The `closed` write fails: the link is already there, the session
+    // is still open (and still holds its reference).
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|f| f.step == "expire" && f.session == Some(web)),
+        "{report:?}"
+    );
+    let link = k.dirs.read_link("web:conv_2").unwrap().unwrap();
+    assert_eq!(link.predecessor, Some(web));
+    assert!(k.svc.open_sessions().contains(&web));
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let r = k.svc.maintain(hours(13)).await.unwrap();
+            if r.failed.is_empty() {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
+    assert_eq!(report.expired, [web]);
+    k.stop().await;
+    // Eight days later the closed session is gone; its link is not.
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let later = hours(13) + TimeDelta::days(8);
+    assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [web]);
+    let (next, new) = create_ref_at(&k, "web:conv_2", later).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(sources(&n), ["https://a.test/"]);
+    assert_eq!(n.predecessor, Some(web));
+    k.stop().await;
+}
+
+/// Fail closed: a link that cannot be read (garbage, or no permission)
+/// refuses the successor with a storage error (503) and creates nothing;
+/// a reference with no link at all is a new conversation and starts clean.
+#[tokio::test]
+async fn a_link_that_cannot_be_read_refuses_the_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_3", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc.maintain(hours(13)).await.unwrap();
+    let link = std::fs::read_dir(links_dir(&vol))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let good = std::fs::read(&link).unwrap();
+    std::fs::write(&link, b"{\"v\":1,").unwrap();
+    assert!(matches!(
+        create_ref_at(&k, "web:conv_3", hours(13)).await,
+        Err(SessionError::Store(_))
+    ));
+    assert_eq!(k.svc.open_sessions(), BTreeSet::new());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(&link, &good).unwrap();
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway; everyone else gets an I/O error.
+        if std::fs::read(&link).is_err() {
+            assert!(matches!(
+                create_ref_at(&k, "web:conv_3", hours(13)).await,
+                Err(SessionError::Store(_))
+            ));
+            assert_eq!(k.svc.open_sessions(), BTreeSet::new());
+        }
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(&link, &good).unwrap();
+    let (next, _) = create_ref_at(&k, "web:conv_3", hours(13)).await.unwrap();
+    assert_eq!(sources(&k.view(next).await), ["https://a.test/"]);
+    let (other, _) = create_ref_at(&k, "web:conv_4", hours(13)).await.unwrap();
+    let o = k.view(other).await;
+    assert_eq!(sources(&o), NO_SOURCES);
+    assert_eq!(o.predecessor, None);
+    k.stop().await;
+}
+
+/// Late taint of an expired session is never dropped: before a successor
+/// exists the link takes it, after that the successor gets it too
+/// (`via_predecessor`); when the successor expires in turn, the next one
+/// starts with everything.
+#[tokio::test]
+async fn late_taint_of_an_expired_session_reaches_its_successors() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_5", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc.maintain(hours(13)).await.unwrap();
+    taint_at(&k, web, "https://late1.test/", hours(13)).await;
+    let (next, _) = create_ref_at(&k, "web:conv_5", hours(13)).await.unwrap();
+    assert_eq!(
+        sources(&k.view(next).await),
+        ["https://a.test/", "https://late1.test/"]
+    );
+    let ack = taint_at(&k, web, "https://late2.test/", hours(14)).await;
+    assert_eq!(ack.propagated_to, [next]);
+    assert_eq!(
+        sources(&k.view(next).await),
+        [
+            "https://a.test/",
+            "https://late1.test/",
+            "https://late2.test/"
+        ]
+    );
+    let log = fs_read(&k.dirs.open_dir(next).join("events.jsonl"));
+    assert!(
+        log.contains(&format!("\"via_predecessor\":\"{web}\"")),
+        "{log}"
+    );
+    // The successor expires too; its own successor gets the whole chain.
+    let report = k.svc.maintain(hours(26)).await.unwrap();
+    assert_eq!(report.expired, [next]);
+    taint_at(&k, web, "https://late3.test/", hours(26)).await;
+    let (third, _) = create_ref_at(&k, "web:conv_5", hours(26)).await.unwrap();
+    let t = k.view(third).await;
+    assert_eq!(t.predecessor, Some(next));
+    assert_eq!(
+        sources(&t),
+        [
+            "https://a.test/",
+            "https://late1.test/",
+            "https://late2.test/",
+            "https://late3.test/"
+        ]
+    );
+    k.stop().await;
+}
+
+/// Coordinator (review of option B): a `client_ref` names one
+/// conversation, so whatever closed its session (the harness, the
+/// operator, expiry), the next session under it inherits all of the
+/// taint. Only a new reference starts clean.
+#[tokio::test]
+async fn any_close_hands_the_taint_on() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _) = create_ref_at(&k, "web:conv_6", now()).await.unwrap();
+    taint_at(&k, first, "https://a.test/", now()).await;
+    k.svc
+        .close(Principal::Harness, first, None, now())
         .await
         .unwrap();
-    assert_eq!(decision.effect, Effect::Deny);
-    assert_eq!(codes(&decision), ["envelope_expired"]);
-    // The reference still names the tainted session.
-    let (again, new) = k
-        .create_ref(SessionOrigin::Interactive, "web:conv_1")
+    let (second, new) = create_ref_at(&k, "web:conv_6", now()).await.unwrap();
+    assert!(new);
+    let s2 = k.view(second).await;
+    assert_eq!(s2.predecessor, Some(first));
+    assert_eq!(sources(&s2), ["https://a.test/"]);
+    taint_at(&k, second, "https://b.test/", now()).await;
+    k.svc
+        .close(Principal::Operator, second, None, now())
         .await
         .unwrap();
-    assert_eq!((again, new), (web, false));
-    assert_eq!(sources(&k.view(web).await), ["https://a.test/"]);
+    // Late taint after a harness close still reaches the conversation.
+    taint_at(&k, first, "https://late.test/", now()).await;
+    let (third, _) = create_ref_at(&k, "web:conv_6", now()).await.unwrap();
+    let s3 = k.view(third).await;
+    assert_eq!(s3.predecessor, Some(second));
+    assert_eq!(
+        sources(&s3),
+        ["https://a.test/", "https://b.test/", "https://late.test/"]
+    );
+    assert_eq!(
+        k.view(first).await.closed.unwrap().reason,
+        CloseReason::Harness
+    );
+    let (other, _) = create_ref_at(&k, "web:conv_6b", now()).await.unwrap();
+    assert_eq!(sources(&k.view(other).await), NO_SOURCES);
+    k.stop().await;
+}
+
+/// Fail closed: a Web session whose log fails a check cannot hand on its
+/// taint, so the next session under its reference starts with an
+/// `unknown` source naming it, never clean.
+#[tokio::test]
+async fn a_corrupt_web_session_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_7", now()).await.unwrap();
+    k.stop().await;
+    // Another key: the envelope no longer verifies, the session is corrupt.
+    let k = vol.run(Issuer::new(8), SessionConfig::default()).await;
+    let (next, new) = create_ref_at(&k, "web:conv_7", now()).await.unwrap();
+    assert!(new);
+    assert!(matches!(
+        k.svc.get(Principal::Operator, web, 20).await.unwrap(),
+        SessionView::Corrupt { .. }
+    ));
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.taint.sources.len(), 1);
+    assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown);
+    assert!(n.taint.sources[0].reference.contains(&web.to_string()));
+    k.stop().await;
+}
+
+/// A create under the reference of an expired session never gets that
+/// session back: it closes it (with its link) and creates the successor.
+/// Creates racing each other and `maintain` make exactly one successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creates_racing_an_expiry_make_one_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    for round in 0..4 {
+        let r = format!("web:race{round}");
+        let (web, _) = create_ref_at(&k, &r, now()).await.unwrap();
+        let child = k.create(sub(web)).await.unwrap();
+        taint_at(&k, child, "https://a.test/", now()).await;
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let svc = k.svc.clone();
+            let r = r.clone();
+            tasks.push(tokio::spawn(async move {
+                let created = svc
+                    .create(
+                        Principal::Harness,
+                        CreateSession {
+                            origin: SessionOrigin::Interactive,
+                            requested_mode: None,
+                            client_ref: Some(r),
+                        },
+                        hours(13),
+                    )
+                    .await
+                    .unwrap();
+                (full(&created.view).id, created.new)
+            }));
+        }
+        if round % 2 == 0 {
+            k.svc.maintain(hours(13)).await.unwrap();
+        }
+        let mut got = Vec::new();
+        for t in tasks {
+            got.push(t.await.unwrap());
+        }
+        let ids: BTreeSet<SessionId> = got.iter().map(|g| g.0).collect();
+        assert_eq!(ids.len(), 1, "round {round}: {got:?}");
+        let next = *ids.first().unwrap();
+        assert_ne!(next, web);
+        assert_eq!(got.iter().filter(|g| g.1).count(), 1, "round {round}");
+        assert_eq!(
+            k.view(web).await.closed.unwrap().reason,
+            CloseReason::Expired
+        );
+        assert_eq!(k.view(child).await.state, "closed");
+        assert_eq!(sources(&k.view(next).await), ["https://a.test/"]);
+        assert!(!k.svc.open_sessions().contains(&web));
+    }
     k.stop().await;
 }
 
@@ -2400,5 +2727,219 @@ async fn retention_skips_a_log_the_writer_still_holds() {
     k.writer.remove_log(log_id(id)).await.unwrap();
     assert_eq!(k.svc.maintain(later).await.unwrap().deleted_closed, [id]);
     assert!(!k.dirs.closed_dir(id).exists());
+    k.stop().await;
+}
+
+/// Review blocker 1 (#208): a subagent closed with its expired Web root
+/// still receives late taint (a tool result after the close); it reaches
+/// the link before a successor exists and the successor afterwards.
+#[tokio::test]
+async fn late_taint_on_a_closed_child_reaches_the_successor() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    let child = k.create(sub(web)).await.unwrap();
+    k.svc.maintain(hours(13)).await.unwrap();
+    assert_eq!(k.view(child).await.state, "closed");
+    taint_at(&k, child, "https://late-child.test/", hours(13)).await;
+    let (next, _) = create_ref_at(&k, "web:conv_9", hours(13)).await.unwrap();
+    assert_eq!(sources(&k.view(next).await), ["https://late-child.test/"]);
+    let ack = taint_at(&k, child, "https://late-child2.test/", hours(14)).await;
+    assert!(ack.propagated_to.contains(&next), "{ack:?}");
+    assert_eq!(
+        sources(&k.view(next).await),
+        ["https://late-child.test/", "https://late-child2.test/"]
+    );
+    k.stop().await;
+}
+
+/// Review blocker 2 (#208): a Web session whose log fails its chain at
+/// startup, or whose directory is gone without a closed copy, gives its
+/// reference an `unknown` source before the reference is free: the next
+/// session there never starts clean.
+#[tokio::test]
+async fn a_web_session_lost_at_startup_or_at_load_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_10", now()).await.unwrap();
+    for host in ["a", "b", "c"] {
+        taint_at(&k, web, &format!("https://{host}.test/"), now()).await;
+    }
+    let log = k.dirs.open_dir(web).join("events.jsonl");
+    k.stop().await;
+    // A changed record in the middle: the chain fails from there on.
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("https://b.test/", "https://x.test/", 1)).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(!k.svc.open_sessions().contains(&web));
+    let (next, new) = create_ref_at(&k, "web:conv_10", now()).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown, "{:?}", n.taint);
+
+    // At load: the directory of an evicted Web session vanished.
+    let (gone, _) = create_ref_at(&k, "web:conv_11", now()).await.unwrap();
+    assert_eq!(k.svc.maintain(minutes(11)).await.unwrap().evicted.len(), 2);
+    std::fs::remove_dir_all(k.dirs.open_dir(gone)).unwrap();
+    let (after, new) = create_ref_at(&k, "web:conv_11", minutes(12)).await.unwrap();
+    assert!(new);
+    let a = k.view(after).await;
+    assert_eq!(a.predecessor, Some(gone));
+    assert_eq!(a.taint.sources[0].kind, TaintKind::Unknown);
+    // The view names both sides (T03-10 locks the whole DTO).
+    let shown = serde_json::to_value(&a).unwrap();
+    assert!(shown.get("predecessor").is_some() && shown.get("successor").is_some());
+    k.stop().await;
+}
+
+/// Re-review (#208): a Web session lost without any record left to name
+/// its reference still never frees it clean. With its log gone and its
+/// checkpoint left, startup reads the reference from the checkpoint; with
+/// its whole directory gone, the holder marker its link got before its
+/// first record catches it at the next creation.
+#[tokio::test]
+async fn a_web_session_lost_with_its_log_or_its_directory_leaves_its_reference_tainted() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (logless, _) = create_ref_at(&k, "web:conv_12", now()).await.unwrap();
+    let (traceless, _) = create_ref_at(&k, "web:conv_13", now()).await.unwrap();
+    // The first session under a reference is its link's holder already.
+    let marker = k.dirs.read_link("web:conv_13").unwrap().unwrap();
+    assert_eq!(
+        (marker.predecessor, marker.successor),
+        (None, Some(traceless))
+    );
+    assert_eq!(marker.taint, andromeda_core::TaintState::default());
+    let dir = k.dirs.open_dir(logless);
+    let gone = k.dirs.open_dir(traceless);
+    k.stop().await;
+    // A start leaves a checkpoint at each open session's head.
+    vol.run(Issuer::new(7), SessionConfig::default())
+        .await
+        .stop()
+        .await;
+    assert!(dir.join("checkpoint.json").exists());
+    std::fs::remove_file(dir.join("events.jsonl")).unwrap();
+    std::fs::remove_dir_all(gone).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // The checkpoint named the reference: tainted at startup already.
+    let link = k.dirs.read_link("web:conv_12").unwrap().unwrap();
+    assert_eq!((link.predecessor, link.successor), (Some(logless), None));
+    for (r, lost) in [("web:conv_12", logless), ("web:conv_13", traceless)] {
+        let (next, new) = create_ref_at(&k, r, now()).await.unwrap();
+        assert!(new);
+        let n = k.view(next).await;
+        assert_eq!(n.predecessor, Some(lost), "{r}");
+        assert_eq!(n.taint.sources.len(), 1, "{r}: {:?}", n.taint);
+        assert_eq!(n.taint.sources[0].kind, TaintKind::Unknown, "{r}");
+        assert!(n.taint.sources[0].reference.contains(&lost.to_string()));
+    }
+    k.stop().await;
+}
+
+/// Re-review (#208): a creation that fails before its first record puts
+/// the link back as it was, so a failed attempt taints nothing.
+#[tokio::test]
+async fn a_failed_creation_leaves_its_reference_as_it_was() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let wait_for_writer = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while k.writer.failure().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the writer recovers");
+    };
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(create_ref_at(&k, "web:conv_14", now()).await.is_err());
+    assert_eq!(k.dirs.read_link("web:conv_14").unwrap(), None);
+    wait_for_writer().await;
+    // And with a link: it keeps its holder and its taint.
+    let (web, _) = create_ref_at(&k, "web:conv_14", now()).await.unwrap();
+    taint_at(&k, web, "https://a.test/", now()).await;
+    k.svc
+        .close(Principal::Harness, web, None, now())
+        .await
+        .unwrap();
+    let before = k.dirs.read_link("web:conv_14").unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(create_ref_at(&k, "web:conv_14", now()).await.is_err());
+    assert_eq!(k.dirs.read_link("web:conv_14").unwrap(), before);
+    wait_for_writer().await;
+    let (next, _) = create_ref_at(&k, "web:conv_14", now()).await.unwrap();
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert_eq!(sources(&n), ["https://a.test/"]);
+    k.stop().await;
+}
+
+/// Re-review (#208): a closed Web session whose log fails at startup (its
+/// chain broken, or the log lost with its checkpoint left) adds an
+/// `unknown` source to its reference's link, which keeps naming the real
+/// last session and its successor: the lineage is not rewritten.
+#[tokio::test]
+async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    for host in ["a", "b", "c"] {
+        taint_at(&k, first, &format!("https://{host}.test/"), now()).await;
+    }
+    k.svc
+        .close(Principal::Harness, first, None, now())
+        .await
+        .unwrap();
+    let (second, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    k.svc
+        .close(Principal::Harness, second, None, now())
+        .await
+        .unwrap();
+    let (third, _) = create_ref_at(&k, "web:conv_15", now()).await.unwrap();
+    let (broken, lost) = (k.dirs.closed_dir(first), k.dirs.closed_dir(second));
+    k.stop().await;
+    // Startup checks a closed log after its checkpoint: without one, from
+    // genesis, where a changed record breaks the chain.
+    std::fs::remove_file(broken.join("checkpoint.json")).unwrap();
+    let log = broken.join("events.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("https://b.test/", "https://x.test/", 1)).unwrap();
+    assert!(lost.join("checkpoint.json").exists());
+    std::fs::remove_file(lost.join("events.jsonl")).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(k.dirs.is_corrupt(first) && k.dirs.is_corrupt(second));
+    let link = k.dirs.read_link("web:conv_15").unwrap().unwrap();
+    assert_eq!(
+        (link.predecessor, link.successor),
+        (Some(second), Some(third))
+    );
+    let unknown: Vec<_> = link
+        .taint
+        .sources()
+        .iter()
+        .filter(|s| s.kind == TaintKind::Unknown)
+        .map(|s| s.reference.clone())
+        .collect();
+    assert_eq!(unknown.len(), 2, "{:?}", link.taint);
+    for id in [first, second] {
+        assert!(
+            unknown.iter().any(|r| r.contains(&id.to_string())),
+            "{unknown:?}"
+        );
+    }
+    // The third session holds the reference still.
+    assert!(k.svc.open_sessions().contains(&third));
+    // Another start does not add the source again.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(k.dirs.read_link("web:conv_15").unwrap().unwrap(), link);
     k.stop().await;
 }

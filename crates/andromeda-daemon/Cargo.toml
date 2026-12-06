@@ -18,9 +18,10 @@ path = "src/bin/andromeda-init.rs"
 
 [dependencies]
 andromeda-core.workspace = true
-# The executor's call store over the session service (`src/calls.rs`).
+# The executor's call store over the session service (`src/calls.rs`) and
+# the supervisor, which spawns services through the privileged helper (T04-6).
 andromeda-executor.workspace = true
-# `packages.toml` for `andromeda-init --apply-apt` (T04 §4.11).
+# Service manifests (T04 §4.6); `packages.toml` for `andromeda-init --apply-apt` (T04 §4.11).
 andromeda-harness.workspace = true
 # The secret store and its endpoints at startup step 10 (T05-3).
 andromeda-gateway.workspace = true
@@ -46,8 +47,9 @@ serde_json.workspace = true
 # Condenses the kernel signing key's seed (startup step 5). Already locked.
 sha2.workspace = true
 thiserror.workspace = true
-# `sync` and `time`: the listener's connection cap and idle timeout.
-tokio = { workspace = true, features = ["sync", "time"] }
+# `sync` and `time`: the listener's connection cap and idle timeout, and
+# the supervisor's timers and channels; `io-util`: its readiness probes.
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 # Deployment configuration (`src/config.rs`); same version and features as
 # `andromeda-policy`, so this adds no lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
