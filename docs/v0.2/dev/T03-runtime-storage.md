@@ -190,11 +190,12 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 | `type` | 何时写 | 字段（全部必填，可空的写 `null`） | 持久性 |
 |---|---|---|---|
 | `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq` | 同步 |
-| `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[]`、`decision`（完整 T01 `Decision`，含 `audit_seq`） | 见 §4.11 |
+| `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[]`、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`） | 见 §4.11 |
 | `outcome` | 结果上报 | `call`、`status`、`authorized`、`started_at`、`finished_at`、`exec`、`exit_code`、`output_bytes`、`output_digest`、`evidence[]`（v1 `Evidence`，清洗后）、`error`、`audit_seq` | 见 §4.11 |
 | `tainted` | 标记污点 | `sources[]`（T01 `TaintSource`）、`via_child`、`dropped_total`、`audit_seq` | 同步 |
 | `resigned` | 重签 | `reason`（`generation` / `posture` / `approval_grants`）、`envelope`、`usage_carry[{from,to}]`、`audit_seq` | 同步 |
 | `closed` | 关闭 | `reason`（`harness` / `operator` / `expired` / `parent_closed` / `resign_failed`；`corrupt` 只出现在审计里，见 §4.3.4）、`by`、`message`、`cascade[]`、`audit_seq` | 同步 |
+| `executed` | 执行器开始运行放行的 `Execute`（`consume_execute`） | `call`、`exec`；没有自己的审计记录（执行器写 `exec.started`），恢复按审计截断时视为 0 | 同步 |
 
 `request_digest = sha256_hex("andromeda.call.v2\n" + canonical_json(CallRequest))`，用于幂等重放（§4.9.2）。
 每条 `call` 记录与对应的 `call.authorized` 审计行均保留 T01 的显式 `risk`。未评级的拒绝写 `null`，按 call ID 重放时返回同一值。
@@ -620,6 +621,36 @@ pub enum SessionError {
 - **留给 T03-8**：重签带 `usage_carry` 时，子代理授权的新 ID 要接上它的划拨（结算时按搬移后的授权取用量）；`maintain` 的过期关闭用 `close(Principal::Kernel, …)`（原因 `expired`）；
   `maintain` 第 3 步按保留期删除 `closed/` 下的目录时，要先取得该会话的迟到追加锁，不删除正被追加的日志。
 
+**现状（T03-7 第二部分）**：同一文件，测试同上。
+
+- **端口**：`SessionService::start` 的协作者合成 `Ports { issuer, approvals, ctx }`。`ApprovalPort` 为 `request(ApprovalRequest) -> ApprovalId`、`view(id) -> Option<ApprovalFacts>`、
+  `consume(id)`（幂等）；`ApprovalRequest` 带 `session`、`call`、`summary`、T02 `ApprovalSubject` 与摘要、`risk`、`tainted`、`ttl_seconds`（`[sessions] call_approval_ttl_seconds`）。
+- **`authorize`**（§4.9.2）：只接受 harness；`summary` ≤ 200 字符、`input_digest` 为 64 位小写十六进制，否则 400。`request_digest` 按 §4.3.2 计算。
+  ① 同一 `call` 已放行且摘要相同返回存下的 `Decision`（不写、不计费），摘要不同 409；上次为 `Ask` 时取其批准的现状。④ `evaluate` 的上下文全部来自内核：
+  调用计数加账本用量、已确认的授权、污点、当前代际与姿态；T08 的变更事实与 T06 的程序解析尚未接入，所以 `HarnessChange` 按分类不符拒绝、裸程序名不解析（fail closed）。
+  ⑤ `Ask` 时若上次的批准仍待定且摘要相同就沿用，否则新建一项（摘要变了 T02 给出 `approval_stale`）。批准后的放行按 T01 不在 `Decision.approval` 里写批准 ID，
+  所用的批准记在 `call.authorized` 审计的 `data.approval`，判定落盘后 `consume`（失败只告警，留给 T03-16 的启动对账）。⑥ 持久性按 §4.11。
+  放行且含 `Execute` 的调用在 `call` 记录里存下 `execute`：放行的动作本身、`allowlist` 执行的 `egress_hosts` 快照（T02 §4.11，按批准这次调用的同一上下文）、
+  所用授权里来源为 `Approval` 或 `Operator` 的文件根（`granted_personal`）。已关闭的会话：200 `Deny envelope_expired`，只写审计，不写进已关闭的日志。
+  ② 的重签随 T03-8；在那之前，代际或姿态一变，`evaluate` 判 `envelope_stale`。
+- **`record_outcome`**（§4.8）：同一调用只收一条结果，内容相同返回同一应答，不同 409；未放行的调用照收、`authorized = false`、同步写入；已关闭的会话经 `reopen_closed` 照收，
+  在该会话的迟到追加锁内进行，并且一律同步写入（关闭后的日志写完即释放，审计行必须先落盘）。
+  证据 ≤ 16 条，`kind` ≤ 64、`summary` ≤ 200 字符，属性 ≤ 16 对、键 ≤ 64、值 ≤ 256 字符；`exec`、`output_digest` ≤ 128 字符；`error` ≤ 2000 字符、落盘截到 512。
+  `error` 与证据的各文本落盘前去掉控制字符（§4.13；与已存密钥值的比对随 T05 的匹配器由 T04 接入）。只查内存里最近的 1024 次调用，更早的返回 `CallNotFound`（冷路径扫盘留给 T03-12）。
+- **已有结果的调用不再判定**：同一 `call` 已有 outcome（例如先 `Ask`、harness 照样执行并上报了 `authorized = false`），再次 authorize 返回 409，不会再发确认请求、也不会变成放行。
+- **已关闭但仍在内存里的会话**（关闭在 `closed` 落盘之后失败，会话留在打开的表里）：authorize 与已关闭的会话一样以 `envelope_expired` 拒绝（只写审计），
+  `model_call`、`exec_started` 返回 `NotFound`，`consume_execute` 返回 `false`，所以 `closed` 之后不会写出 `call` 记录；再次关闭即可完成。
+- **`model_call`**：在会话锁内调 `evaluate_model_call`，放行则以 `reserve_if` 同步写预留（`grant` 取判定里的模型授权）后返回票据；返回 `ModelCallGrant::{Allowed, Denied}`。
+  预留在账本锁内检查会话预算（调用计数 + 账本，含其他未结的预留）与所计授权的预算仍能容下整个上界，容不下返回 `OverBudget`（429 `budget_exhausted`，`dimension = "session"`），什么都不占。
+  **`exec_started`**：调用必须是放行的执行，按给出的上界（墙钟、CPU）为会话预留，同样检查预算。
+- **请求跑完为止**：`authorize`、`record_outcome`、`model_call`、`exec_started`、`consume_execute` 也在自己的任务里运行（同 `create`、`close`、`taint`）。
+- **测试的推迟**：§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试随 T03-12（§7）；`call` 记录非空 `execute` 字段的字面 golden 随 T03-10 的 DTO golden。
+  已有：批准请求被拒（503、不写判定）、跨会话的执行器查找、`authorized = false` 的 outcome 的审计记录、`executed` 记录的 golden。
+- **执行器的查找**：`authorized_execute(session, call, now) -> ExecLookup::{NotFound, NotAllowed, NoExecute, Found(AuthorizedCall)}`，`AuthorizedCall` 带放行的动作、`constraints`、
+  判定时刻、判定时信封的代际与姿态摘要、`consumed_by`、`granted_personal`、`egress_hosts`，`envelope_valid` 要求会话打开且信封此刻有效（已关闭的会话照样能查到，但 `envelope_valid = false`）。
+  `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
+  `andromedad` 的 [`calls.rs`](../../../crates/andromeda-daemon/src/calls.rs) 用它们实现执行器的 `CallStore`（T06 §4.12.3）；执行器的 `AuthorizedExecute` 加上 `egress_hosts`（T06 #158）后由适配器一并传过去。
+
 #### 4.7.3 错误到 HTTP 的映射
 
 | 错误 | HTTP | 码 |
@@ -628,6 +659,8 @@ pub enum SessionError {
 | `Forbidden`（主体对、但资源不属于它） | 403 | `forbidden` |
 | `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`（`details.reason` 区分） |
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
+| `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`（确认事项写不进去时调用不能放行，按存储不可用处理） |
+| `OverBudget`（预留容不下上界） | 429 | `budget_exhausted`，`details.dimension = "session"`（放不下的也可能是所计授权的预算；`model_call` 在策略已看到预算用完时返回 `Denied`，T05 两种都按预算用完处理） |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
 | `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
 | `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
@@ -839,7 +872,7 @@ LISA 钩子            T04 api            SessionService                    T02 
 | 检查点损坏 | 丢弃，从头重放 |
 | 审计中段断裂 | §4.4.3 |
 | 写者队列满（1024） | 调用方最多等待 1 秒，仍满则 `Backpressure`（503 `storage_unavailable`）。T04 的按 UID 限速先挡住洪水 |
-| `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 本次判定改为 `Deny`，原因码沿用 T04 给出的 `too_many_pending`（§10 请 T02 登记） |
+| `ApprovalPort::request` 失败（如 T04 的 `too_many_pending`） | 不写判定，返回 `SessionError::Approval`（503 `storage_unavailable`，§4.7.3）；harness 稍后重试。原设计的“改判 `Deny too_many_pending`”不采用：确认代理暂时拒收不是策略拒绝，记成 Deny 会让重放返回一个永久的拒绝 |
 | 时钟回拨 | `ts` 照实记录，`seq` 单调；过期判断用 T04 提供的单调时钟换算 |
 
 ### 4.11 并发与持久化

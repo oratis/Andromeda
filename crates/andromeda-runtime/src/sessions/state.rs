@@ -4,13 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use andromeda_core::{
-    CallId, CapabilityId, Decision, Envelope, PermissionMode, Principal, SessionId, SessionOrigin,
-    TaintState, Usage,
+    CallId, CapabilityId, Decision, Effect, Envelope, GenerationId, PermissionMode, Principal,
+    SessionId, SessionOrigin, TaintState, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::record::{CallRec, CloseReason, OpenedRec, OutcomeRec, SessionLine, SessionRec};
+use super::record::{
+    AuthorizedExec, CallRec, CloseReason, ExecutedRec, OpenedRec, OutcomeRec, SessionLine,
+    SessionRec,
+};
 
 /// How many calls a session keeps in memory for replay and `GET`.
 pub const RECENT_CALLS: usize = 1024;
@@ -23,6 +26,12 @@ pub struct CallEntry {
     pub decision: Decision,
     pub at: DateTime<Utc>,
     pub outcome: Option<OutcomeRec>,
+    pub execute: Option<AuthorizedExec>,
+    /// The envelope the call was decided under.
+    pub generation: GenerationId,
+    pub posture_digest: String,
+    /// The execution that ran this call's `Execute`, once started.
+    pub consumed_by: Option<String>,
 }
 
 /// The most recent calls, oldest first; a call decided again (an `Ask`
@@ -75,6 +84,22 @@ impl RecentCalls {
         if let Some(entry) = self.entries.get_mut(&outcome.call) {
             entry.outcome = Some(outcome.clone());
         }
+    }
+
+    /// A call older than the kept calls cannot be checked here; its
+    /// authorization is stale for the executor anyway (T06 §4.12.3).
+    fn set_executed(&mut self, executed: &ExecutedRec) -> Result<(), String> {
+        let Some(entry) = self.entries.get_mut(&executed.call) else {
+            return Ok(());
+        };
+        if entry.decision.effect != Effect::Allow || entry.execute.is_none() {
+            return Err("`executed` for a call that may not run".into());
+        }
+        if entry.consumed_by.is_some() {
+            return Err("a call executed twice".into());
+        }
+        entry.consumed_by = Some(executed.exec.clone());
+        Ok(())
     }
 }
 
@@ -193,6 +218,7 @@ impl SessionState {
             SessionRec::Opened(_) => return Err("a second `opened` record".into()),
             SessionRec::Call(call) => self.call(call, at),
             SessionRec::Outcome(outcome) => self.recent.set_outcome(outcome),
+            SessionRec::Executed(e) => self.recent.set_executed(e)?,
             SessionRec::Tainted(t) => {
                 for source in &t.sources {
                     self.taint
@@ -246,6 +272,10 @@ impl SessionState {
                 decision: call.decision.clone(),
                 at,
                 outcome: None,
+                execute: call.execute.clone(),
+                generation: self.envelope.generation,
+                posture_digest: self.envelope.posture_digest.clone(),
+                consumed_by: None,
             },
         );
     }
