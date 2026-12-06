@@ -24,6 +24,7 @@ use crate::paths::path_starts_with;
 use crate::reason::ReasonCode;
 use crate::rules::schema::{Access, ActionKind, Confirm, ExecEffect, OnUncovered, Origin};
 use crate::rules::{Compiled, RuleSet};
+use crate::session_confirm::{ConfirmKey, ConfirmOrigin};
 
 /// Default sandbox profile when neither a tool manifest nor `[exec]` names one (dev README A7).
 pub const DEFAULT_PROFILE: &str = "workspace";
@@ -84,8 +85,9 @@ pub struct EvalContext<'a> {
     pub taint: &'a TaintState,
     pub session_usage: &'a Usage,
     pub grant_usage: &'a BTreeMap<CapabilityId, Usage>,
-    /// `once_per_session` grants already confirmed in this session.
-    pub confirmed_grants: &'a BTreeSet<CapabilityId>,
+    /// What this session confirmed once (T02 §9 item 12): each key covers
+    /// one origin, action kind and target ([`ConfirmKey`]).
+    pub confirmed: &'a BTreeSet<ConfirmKey>,
     pub approval: Option<&'a ApprovalFacts>,
     pub change: Option<&'a ChangeFacts<'a>>,
     /// `requires.profile` of the tool manifest in the current generation (T08 §4.3).
@@ -123,8 +125,11 @@ pub struct Verdict {
     pub approval: Option<(ApprovalSubject, String)>,
     /// Allow only.
     pub charges: Vec<Charge>,
-    /// Allow after an approval: grants to add to the session's confirmed set.
-    pub newly_confirmed: Vec<CapabilityId>,
+    /// Allow after an approval: keys to add to the session's confirmed set.
+    pub newly_confirmed: Vec<ConfirmKey>,
+    /// Ask only: the keys approving this call would confirm for the
+    /// session (empty when it asks every time), for the approval card.
+    pub confirms: Vec<ConfirmKey>,
 }
 
 impl Verdict {
@@ -137,6 +142,7 @@ impl Verdict {
             approval: None,
             charges: vec![],
             newly_confirmed: vec![],
+            confirms: vec![],
         }
     }
 }
@@ -361,6 +367,10 @@ struct Outcome<'g> {
     offered: Vec<Resource>,
     /// The confirmation requirement this action reached in steps 2–8.
     need: Option<ConfirmationPolicy>,
+    /// What made the need `once_per_session` (mode, grants, rules).
+    once: Vec<ConfirmOrigin>,
+    /// The keys of that need (`once` × the action's targets).
+    keys: Vec<ConfirmKey>,
 }
 
 impl Outcome<'_> {
@@ -509,11 +519,23 @@ impl<'a> Evaluator<'a> {
         true
     }
 
-    fn confirm_policy(&self, action: &Action) -> (ConfirmationPolicy, Option<&'a str>) {
-        self.rules
+    /// The strictest matching `[[confirm]]` rule (its policy and id), and
+    /// every matching `once_per_session` rule (each a key's origin).
+    fn confirm_policy(
+        &self,
+        action: &Action,
+    ) -> (ConfirmationPolicy, Option<&'a str>, Vec<&'a str>) {
+        let mut once = Vec::new();
+        let (need, id) = self
+            .rules
             .confirm
             .iter()
             .filter(|rule| self.confirm_hit(action, rule))
+            .inspect(|rule| {
+                if rule.policy == ConfirmationPolicy::OncePerSession {
+                    once.push(rule.id.as_str());
+                }
+            })
             .fold((ConfirmationPolicy::Never, None), |(need, id), rule| {
                 let next = need.stricter(rule.policy);
                 if next == need {
@@ -521,7 +543,39 @@ impl<'a> Evaluator<'a> {
                 } else {
                     (next, Some(rule.id.as_str()))
                 }
+            });
+        (need, id, once)
+    }
+
+    /// The keys of a `once_per_session` need: each origin with each target.
+    fn keys(&self, action: &Action, once: &[ConfirmOrigin]) -> Vec<ConfirmKey> {
+        let path = |p: &Path| {
+            self.policy_path(p)
+                .unwrap_or_else(|| p.to_owned())
+                .display()
+                .to_string()
+        };
+        let program = |name: &str| {
+            self.ctx
+                .resolve_program
+                .and_then(|r| (r.0)(name))
+                .map_or_else(|| name.to_owned(), |p| p.display().to_string())
+        };
+        let kind = crate::session_confirm::kind(action);
+        let targets = crate::session_confirm::targets(action, &path, &program);
+        let mut keys: Vec<ConfirmKey> = once
+            .iter()
+            .flat_map(|origin| {
+                targets.iter().map(|target| ConfirmKey {
+                    origin: origin.clone(),
+                    kind: kind.clone(),
+                    target: target.clone(),
+                })
             })
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     /// Whether the action reaches a personal mount: a path inside one, or a
@@ -761,6 +815,9 @@ impl<'a> Evaluator<'a> {
             }
             PermissionMode::AskMutating if mutating => {
                 need = need.stricter(ConfirmationPolicy::OncePerSession);
+                out.once.push(ConfirmOrigin::Rule(
+                    crate::session_confirm::MODE_RULE.into(),
+                ));
                 out.note(
                     ReasonCode::ModeAskMutating,
                     "the session asks before changes",
@@ -833,6 +890,17 @@ impl<'a> Evaluator<'a> {
         let session_charge = charge_of(action);
         let personal = self.in_personal_mount(action);
         let resolve = |name: &str| self.ctx.resolve_program.and_then(|r| (r.0)(name));
+        let egress_action = matches!(action, Action::NetworkRequest { .. })
+            || matches!(
+                action,
+                Action::Execute {
+                    network: NetworkNeed::Allowlist | NetworkNeed::Full,
+                    ..
+                }
+            );
+        let source_decides = egress_action
+            && ((self.ctx.taint.is_tainted() && matches!(action, Action::NetworkRequest { .. }))
+                || self.ctx.posture.egress_control != EgressControl::Enforced);
         if !matches!(action, Action::Reason) {
             for unit in action.coverage_units() {
                 let (cands, expired) = self.candidates(&unit, personal);
@@ -864,9 +932,26 @@ impl<'a> Evaluator<'a> {
                             .is_none_or(|b| relevant(action, b).exhausted_by(&used).is_none())
                     })
                     .collect();
+                // Where a grant's source decides (the taint floor of a network
+                // request, egress the kernel does not enforce), a generation
+                // grant comes first: one more grant from a person never makes
+                // the call stricter (P3, T02 §9 item 15).
+                let source =
+                    |g: &Grant| u8::from(!matches!(g.source, GrantSource::Generation { .. }));
                 let Some(chosen) = live.into_iter().min_by(|a, b| {
-                    rank(a.confirmation)
-                        .cmp(&rank(b.confirmation))
+                    let (first, then) = if source_decides {
+                        (
+                            source(a).cmp(&source(b)),
+                            rank(a.confirmation).cmp(&rank(b.confirmation)),
+                        )
+                    } else {
+                        (
+                            rank(a.confirmation).cmp(&rank(b.confirmation)),
+                            source(a).cmp(&source(b)),
+                        )
+                    };
+                    first
+                        .then(then)
                         .then(a.issued_at.cmp(&b.issued_at))
                         .then(a.id.to_string().cmp(&b.id.to_string()))
                 }) else {
@@ -877,6 +962,9 @@ impl<'a> Evaluator<'a> {
                     continue;
                 };
                 need = need.stricter(chosen.confirmation);
+                if chosen.confirmation == ConfirmationPolicy::OncePerSession {
+                    out.once.push(ConfirmOrigin::Grant(chosen.id));
+                }
                 out.chosen.push(chosen);
             }
             // A grant chosen for several units of one action is charged once.
@@ -998,8 +1086,13 @@ impl<'a> Evaluator<'a> {
                 None => ConfirmationPolicy::Never,
             };
         }
-        let (confirm, rule) = self.confirm_policy(action);
+        let (confirm, rule, once_rules) = self.confirm_policy(action);
         need = need.stricter(confirm);
+        out.once.extend(
+            once_rules
+                .into_iter()
+                .map(|r| ConfirmOrigin::Rule(r.into())),
+        );
         // A change is never confirmed once for the session (§4.10): whatever
         // asked once (the mode, the harness grant, a rule) asks every time.
         if matches!(action, Action::HarnessChange { .. })
@@ -1022,13 +1115,10 @@ impl<'a> Evaluator<'a> {
                 ReasonCode::NoGrant,
                 "a model call cannot ask, and its grant or a rule requires confirmation",
             );
-        } else if need == ConfirmationPolicy::OncePerSession
-            && !out.chosen.is_empty()
-            && out
-                .chosen
-                .iter()
-                .all(|g| self.ctx.confirmed_grants.contains(&g.id))
-        {
+        } else if need == ConfirmationPolicy::OncePerSession && {
+            out.keys = self.keys(action, &out.once);
+            !out.keys.is_empty() && out.keys.iter().all(|k| self.ctx.confirmed.contains(k))
+        } {
             out.note(
                 ReasonCode::ConfirmedThisSession,
                 "confirmed earlier in this session",
@@ -1376,6 +1466,7 @@ fn compose(
         approval: None,
         charges: vec![],
         newly_confirmed: vec![],
+        confirms: vec![],
     };
     match effect {
         Effect::Deny => {}
@@ -1436,6 +1527,7 @@ fn compose(
                 None => {}
             }
             verdict.approval = Some((subject, digest));
+            verdict.confirms = session_keys(outcomes);
         }
         Effect::Allow => allow(ev, request, outcomes, false, &mut verdict),
     }
@@ -1456,6 +1548,9 @@ fn allow(
     approved: bool,
     verdict: &mut Verdict,
 ) {
+    if approved {
+        verdict.newly_confirmed = session_keys(outcomes);
+    }
     for (action, outcome) in request.actions.iter().zip(outcomes) {
         let usage = charge_of(action);
         verdict.charges.push(Charge {
@@ -1467,17 +1562,23 @@ fn allow(
                 grant: Some(g.id),
                 usage: usage.clone(),
             });
-            if approved
-                && outcome.need == Some(ConfirmationPolicy::OncePerSession)
-                && !verdict.newly_confirmed.contains(&g.id)
-            {
-                verdict.newly_confirmed.push(g.id);
-            }
         }
         if verdict.constraints.is_none() {
             verdict.constraints = ev.constraints(action, &outcome.chosen, approved);
         }
     }
+}
+
+/// Every key the call's `once_per_session` needs name (deduplicated).
+fn session_keys(outcomes: &[Outcome<'_>]) -> Vec<ConfirmKey> {
+    let mut keys: Vec<ConfirmKey> = outcomes
+        .iter()
+        .filter(|o| o.need == Some(ConfirmationPolicy::OncePerSession))
+        .flat_map(|o| o.keys.clone())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// Fixed call ID of the model-call fast path. Model calls never ask, so the

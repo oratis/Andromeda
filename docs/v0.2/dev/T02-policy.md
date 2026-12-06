@@ -338,7 +338,7 @@ pub struct EvalContext<'a> {
     pub now: DateTime<Utc>, pub principal: Principal, pub stopped: bool, pub generation: GenerationId,
     pub posture: &'a Posture, pub isolation: IsolationFacts<'a>, pub brokers: BrokerFacts,
     pub taint: &'a TaintState, pub session_usage: &'a Usage, pub grant_usage: &'a BTreeMap<CapabilityId, Usage>,
-    pub confirmed_grants: &'a BTreeSet<CapabilityId>,     // 本会话已确认过的 once_per_session 授权
+    pub confirmed: &'a BTreeSet<ConfirmKey>,              // 本会话确认过的 (来源, 动作种类, 目标)，§9 第 12 条
     pub approval: Option<&'a ApprovalFacts>, pub change: Option<&'a ChangeFacts<'a>>,
     pub tool_profile: Option<&'a str>,                    // T08 requires.profile（T02-5）
     pub resolve_program: Option<ProgramResolver<'a>>,     // 执行器可信的 PATH 解析（T06，T02-5）
@@ -350,7 +350,8 @@ pub struct Verdict {
     pub constraints: Option<ExecConstraints>,                              // Allow 且含 Execute
     pub approval: Option<(ApprovalSubject, String)>,                       // Ask：确认对象及其摘要
     pub charges: Vec<Charge>,                                              // Allow：应记的用量
-    pub newly_confirmed: Vec<CapabilityId>,                                // Allow 且经批准：记入 confirmed_grants
+    pub newly_confirmed: Vec<ConfirmKey>,                                  // Allow 且经批准：记入 confirmed
+    pub confirms: Vec<ConfirmKey>,                                         // Ask：批准后会记入的键（确认卡片用）
 }
 /// 全函数：任何输入都返回判定，非法输入得到 Deny(invalid_action)，不 panic、不返回 Err。
 pub fn evaluate(rules: &RuleSet, envelope: &Envelope, request: &CallRequest, ctx: &EvalContext<'_>) -> Verdict;
@@ -398,7 +399,9 @@ evaluate(rules, env, req, ctx):
                 否则                                          → Deny no_grant（有仅因过期落选的授权时为 grant_expired）
  6  预算
     cands 去掉 budget.exhausted_by(ctx.grant_usage[g.id]) 非空者；为空 → Deny budget_exhausted
-    chosen = cands 中 (confirmation, issued_at, id) 最小者；need = max(need, chosen.confirmation)
+    chosen = cands 中 (confirmation, 来源, issued_at, id) 最小者，代际来源在前；来源决定结果时（污点会话的 NetworkRequest、
+             egress_control != Enforced 的出网类动作）来源排在 confirmation 之前（§9 第 15 条）；need = max(need, chosen.confirmation)；
+             chosen.confirmation == OncePerSession → once += Grant(chosen.id)
     env.budget.exhausted_by(ctx.session_usage + 本次调用已累计的 charges) 非空 → Deny budget_exhausted
  7  隔离与姿态：provided = channel_attestation(action, ctx)（下表）
     not isolation_satisfied(risk.minimum_isolation(), provided, ctx.posture) → Deny posture_violation
@@ -409,7 +412,8 @@ evaluate(rules, env, req, ctx):
     need = max(need, rules.confirm(action))
  9  确认
     ModelCall 且 need != Never（授权或确认规则要求确认）            → Deny no_grant（模型调用永不询问，§4.11）
-    need == OncePerSession 且 chosen 都在 ctx.confirmed_grants 里 → 不需确认，记 confirmed_this_session
+    need == OncePerSession 且 once × 动作的目标 的每个键都在 ctx.confirmed 里 → 不需确认，记 confirmed_this_session
+      （once 由第 2 步的 Rule(mode_ask_mutating)、第 5 步的 Grant(id)、第 8 步每条 once_per_session 确认规则的 Rule(id) 组成；§9 第 12 条）
     need != Never（其余情况）                                 → Ask needs_confirmation
     env.mode == ReadOnly 且 v == Ask 且 class != read          → Deny mode_read_only
 10  合成：任一 Deny → Deny；否则任一 Ask → Ask；否则 Allow。存在 Ring 0 或评级前拒绝时 risk=null；其余为各动作最高等级
@@ -479,7 +483,7 @@ evaluate(rules, env, req, ctx):
   换来一个范围很窄的确认（`a_self_reported_ring_is_never_trusted`）。`ApprovalSubject.change_digest` 取 `ctx.change.content_digest`。
 - **第 8 步的污点下限已实现**（原属 T02-9，按评审提前）：会话有污点时，`taint_floor` 列出的动作一律确认，原因 `tainted_session`。
 - `tool_profile` 为空串时按缺省处理，保证 `ExecConstraints.profile` 非空。
-- `HarnessChange` 判定表已由 T02-10 实现（§4.10 现状）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按授权记账，确认规则与授权共用这一记录（已知限制，T02-8 再议）。
+- `HarnessChange` 判定表已由 T02-10 实现（§4.10 现状）。批准复核见 §4.12 现状（T02-7）。`once_per_session` 的确认按 (来源, 动作种类, 目标) 记账（§9 第 12 条，T02-8 第二部分）。
 
 ### 4.8 原因码注册表
 
@@ -697,7 +701,8 @@ pub struct ApprovalSubject {
 **现状（T02-7）**：复核在 `evaluate` 第 10 步（[`evaluate.rs`](../../../crates/andromeda-policy/src/evaluate.rs) 的 `compose`）。摘要先按本次请求与上下文算出，只在本会是 `Ask` 时才看 `ctx.approval`：
 摘要相等时 `Approved` → `Allow`（原因 `approved`），`Denied` → `approval_denied`，`Expired`、`Cancelled`、`Consumed` → `approval_expired`，`Pending` → 保持 `Ask` 并加 `approval_pending`；
 摘要不等 → 保持 `Ask`，加 `approval_stale`，并给出当前摘要供重新登记。`approval_pending`、`approval_stale` 在摘要算完之后才加入原因，不影响摘要本身。
-经批准放行时，`need` 恰为 `once_per_session` 的动作所选授权进入 `newly_confirmed`（由 T03 记入本会话的已确认集合）；`always` 永不记住。
+经批准放行时，`need` 恰为 `once_per_session` 的动作的全部键进入 `newly_confirmed`（由 T03 记入本会话的已确认集合，§9 第 12 条）；`always` 永不记住。
+`Ask` 的 `confirms` 列出批准后会记入的键，确认卡片据此告诉人“之后不再询问什么”。
 “仅此一次”批准了未覆盖的 `Execute` 时，没有被选中的执行授权，`ExecConstraints.network` 取请求值（即摘要里 `offered_grants` 展示给人的值）再受姿态上限约束；没有执行授权可记，只记会话用量与覆盖默认可写根的文件授权。
 [`tests/approvals.rs`](../../../crates/andromeda-policy/tests/approvals.rs) 锁定两组规范化字节与摘要（其一含中文参数、控制字符、显式环境变量、限额、非空 `change_digest` 与污点），与 Python 独立核对。
 自行重算摘要的实现（CLI、console、审批设备，F04 §3.2、§5.3）须写成 `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`：
@@ -845,7 +850,10 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | 模板授予 `kernel/` 下的路径 | `compiled_rules.rs` `denied_roots_apply_after_variables_and_aliases_are_normalized`；P10 |
 | 子代理请求比父会话宽的模式 | `templates.rs` `child_follows_the_verified_parent_scope_and_borrows_finite_allowances`、`child_grants_are_a_narrowed_subset_of_live_parent_grants` |
 
-第二部分（待协调会话决定）：§9 第 12 条“同类调用”的确认键，与第 15 条的授权选择一起改。
+**现状（T02-8 第二部分）**：§9 第 12 条的确认键（[`session_confirm.rs`](../../../crates/andromeda-policy/src/session_confirm.rs)）与第 15 条 (a)(b) 的修正。
+`tests/session_confirm.rs`：决定里点名的回归（确认一次 `git_hooks` 写入后，`ask_mutating` 下工作区里别的写入仍要询问；两条规则的键都要有）、
+各种类的目标（解析后的程序、带端口的主机、带操作的每个包、移动的两端）、`always` 的需要（污点下限）不看确认、给人看的说法与存储形式、换代际时规则的键只在规则不变时保留。
+P3 现在带着已确认的键与人签发的授权一起检查（`tests/properties.rs`），只排除第 15 条的 (c)。
 
 对应验收门：G-E2（映射表）、G-S3（污点规则）、G-S4（Ring 0）。
 
@@ -899,9 +907,18 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    崩溃恢复时退回已不存在的子会话的划拨（T03 §4.5）。孙会话从其父会话（即子会话）的预算里再划拨；子会话用完后，父会话可以再派生，没有共享计数。
 9. **会让模型调用全部被拒的配置**：授权集里 `confirmation` 不是 `never` 的 `model` 资源、`[[confirm]].actions` 里的 `model_call`。它们按收紧处理、无需人确认就会生效，倾向在编译期拒绝（随 T02-11 的方向判定一起做）。已做（T02-11，#241）：两者编译时拒绝。
 10. **`ModelCall.model` 在 T01 里没有约束**（空串、NUL、`*`、`/`、`..` 都能通过，`*` 授权还覆盖空串）。网关拼上游 URL 前必须校验（Gemini 把模型名放在路径里）；倾向在 T01 增加不含 `*` 的模型名规则，改 T01 需要架构评审。
-11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
-12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
-   T02-8 第一部分未改；“同类调用”的键（倾向 `(授权或确认规则, 动作种类, 目标)`）已提交协调会话决定，随第 15 条在第二部分做。
+11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断（F04 §3.3 的 `details.confirms_for_session` 已由 `Verdict.confirms` 给出，§9 第 12 条）。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
+12. **会话级确认的键。** 已决定（协调会话，2026-12-06，用户“按建议继续”）；T02-8 第二部分实现。原先批准一次 `once_per_session` 的命中就确认了整条授权：
+   确认一次 `git_hooks` 写入会把所选的 `workspace_rw` 记为已确认，于是 `ask_mutating` 下工作区里之后的每次写入都不再询问。现在按 **(来源, 动作种类, 目标)** 记：
+   - 来源：使需要成为 `once_per_session` 的东西：所选授权自身的 `confirmation` 记 `Grant(id)`；`[[confirm]]` 规则或模式规则（`mode_ask_mutating`）记 `Rule(id)`。几个都适用时各记一个键，缺一不可。
+   - 目标：执行取可信解析器解析出的程序路径（解析不了时取原写法；摘要里是原写法）；写入、删除取规范化的绝对路径；移动取 (源, 目的) 一对；出网取小写主机加请求里的端口；
+     软件包取 `管理器 操作 名称`，每个包一个键（确认安装不覆盖删除）；模型调用取 `服务商/模型`（模型调用从不询问，只为完整）。
+   - 一次调用中每个动作的每个 `once_per_session` 需要的每个键都已确认，才不询问。污点下限（`always`）与 `HarnessChange`（恒为 `always`）不受影响。
+   - 换代际（T03 §4.9.3 的用量迁移）：`Grant(id)` 的键随 `usage_carry` 换成新 ID；`Rule(id)` 的键只在该规则编译后的定义在新代际里不变时保留（`kept_confirm_rules`），否则丢弃。
+   - 界面：`Verdict.confirms` 的说法（`ConfirmKey::describe`，例如“program /usr/bin/cargo (rule mode_ask_mutating)”）经 T03 的 `ApprovalRequest.confirms`
+     交给 T04，F04 §3.3 的 `details.confirms_for_session` 列出它们。
+   - 格式：v0.2 未发布，不迁移；`EvalContext.confirmed`、`Verdict.newly_confirmed` 与 T03 `call` 记录的 `newly_confirmed` 都换成键。
+   - 不采用：只按 (授权, 种类)：几乎不收窄，跨规则的泄漏仍在。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
 14. **harness 自己的出网跳过个人姿态的逐会话确认。** 已决定（review session 受仓库所有者委托，#163 合并后）：个人姿态下，harness 的出网只有
    **经批准的 harness 清单里声明的主机**可以不经确认；其他主机与工具一样须确认。实现为 `harness_egress_hosts(rules, posture, manifest)`（§4.11）：
@@ -912,8 +929,8 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
    (a) `ask_mutating` 下，已确认的 `once_per_session` 授权本可放行，却选中了未确认的 `never` 授权，于是询问；
    (b) 污点会话里，同一主机既有代际授权又有人签发的授权，选中后者（id 更小）触发 `taint_floor`；
    (c) 协作式出网下，信封里任何人签发的网络授权都让带网络的执行询问（有意为之，T06）。都只会**更严**，不会更宽。
-   修正 (a)(b) 要按整次动作的最终结果在各单元间选授权（满足 `once` 的已确认授权、来源合适的授权优先），这会让这些情形从询问变为放行；
-   与第 12 条的确认键一起在 T02-8 第二部分做。(c) 保留，P3 的陈述随之限定。
+   T02-8 第二部分：(a) 随第 12 条的确认键消失（模式的确认不再取决于覆盖它的是哪条授权）；(b) 改为来源决定结果时代际授权优先（第 5 步）。
+   两者都从询问变为放行，测试 `a_confirmed_write_passes_whichever_grant_covers_it`、`a_person_issued_grant_does_not_trip_the_taint_floor`。(c) 保留，P3 的陈述随之限定。
 
 ## 10. 对共享约定的修改建议
 

@@ -76,7 +76,9 @@ pub struct CallRec {
     pub input_digest: String,
     pub durability: RecordDurability,
     pub charges: Vec<ChargeRec>,
-    pub newly_confirmed: Vec<CapabilityId>,
+    /// What the approval confirmed for the session (T02 §9 item 12): keys
+    /// of origin, action kind and target.
+    pub newly_confirmed: Vec<andromeda_policy::ConfirmKey>,
     /// The full T01 decision, with its `audit_seq`.
     pub decision: Decision,
     /// Set for an allowed call with an `Execute` action.
@@ -147,6 +149,9 @@ pub struct ResignedRec {
     pub reason: ResignReason,
     pub envelope: Envelope,
     pub usage_carry: Vec<UsageCarry>,
+    /// The rule ids whose confirmations stay (T02 `kept_confirm_rules`):
+    /// a `[[confirm]]` rule changed by the new generation loses them.
+    pub kept_rules: Vec<String>,
     pub audit_seq: u64,
 }
 

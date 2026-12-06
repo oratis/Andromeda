@@ -19,6 +19,7 @@ use andromeda_core::{
 
 use crate::evaluate::{EvalContext, deny_host_hit, normalize_host};
 use crate::rules::RuleSet;
+use crate::session_confirm::ConfirmOrigin;
 
 /// The answer for one destination (the executor's `egress::Decision`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,14 +109,27 @@ pub fn egress_hosts(envelope: &Envelope, ctx: &EvalContext<'_>) -> Vec<String> {
                 b.exhausted_by(ctx.grant_usage.get(&grant.id).unwrap_or(&unused))
                     .is_none()
             })
-            && match grant.confirmation {
-                ConfirmationPolicy::Never => true,
-                ConfirmationPolicy::OncePerSession => ctx.confirmed_grants.contains(&grant.id),
-                ConfirmationPolicy::Always => false,
-            }
+            && grant.confirmation != ConfirmationPolicy::Always
             && (!tainted || matches!(grant.source, GrantSource::Generation { .. }));
-        if let (true, Resource::Network { host, port }) = (usable, &grant.resource)
-            && let Some(text) = entry(host, *port)
+        let Resource::Network { host, port } = &grant.resource else {
+            continue;
+        };
+        if !usable {
+            continue;
+        }
+        if grant.confirmation == ConfirmationPolicy::OncePerSession {
+            // Confirmed once: only the hosts a person confirmed under this
+            // grant (T02 §9 item 12), never the whole grant.
+            for key in ctx.confirmed.iter().filter(|k| {
+                k.kind == "network_request" && k.origin == ConfirmOrigin::Grant(grant.id)
+            }) {
+                if !hosts.contains(&key.target) {
+                    hosts.push(key.target.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(text) = entry(host, *port)
             && !hosts.contains(&text)
         {
             hosts.push(text);

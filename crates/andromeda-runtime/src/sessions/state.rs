@@ -148,8 +148,8 @@ pub struct SessionState {
     /// Call counts charged to the session; the ledger adds resource usage.
     pub usage: Usage,
     pub grant_usage: BTreeMap<CapabilityId, Usage>,
-    /// `once_per_session` grants confirmed in this session.
-    pub confirmed: BTreeSet<CapabilityId>,
+    /// What this session confirmed once (T02 §9 item 12).
+    pub confirmed: BTreeSet<andromeda_policy::ConfirmKey>,
     pub recent: RecentCalls,
     pub calls_total: u64,
 }
@@ -280,10 +280,25 @@ impl SessionState {
                         let to = self.grant_usage.entry(carry.to).or_default();
                         *to = to.saturating_add(&usage);
                     }
-                    if self.confirmed.remove(&carry.from) {
-                        self.confirmed.insert(carry.to);
-                    }
                 }
+                // A grant's keys move with its usage (a grant carried as it is
+                // keeps its ID and its keys); a rule's stay only if the rule
+                // is unchanged (T02 `kept_confirm_rules`).
+                self.confirmed = std::mem::take(&mut self.confirmed)
+                    .into_iter()
+                    .filter_map(|mut key| {
+                        use andromeda_policy::ConfirmOrigin;
+                        match &key.origin {
+                            ConfirmOrigin::Grant(from) => {
+                                if let Some(c) = r.usage_carry.iter().find(|c| c.from == *from) {
+                                    key.origin = ConfirmOrigin::Grant(c.to);
+                                }
+                                Some(key)
+                            }
+                            ConfirmOrigin::Rule(id) => r.kept_rules.contains(id).then_some(key),
+                        }
+                    })
+                    .collect();
                 self.envelope = r.envelope.clone();
             }
             SessionRec::Closed(c) => {
@@ -308,7 +323,7 @@ impl SessionState {
             };
             *slot = slot.saturating_add(&charge.usage);
         }
-        self.confirmed.extend(call.newly_confirmed.iter().copied());
+        self.confirmed.extend(call.newly_confirmed.iter().cloned());
         self.recent.put(
             call.decision.call,
             CallEntry {

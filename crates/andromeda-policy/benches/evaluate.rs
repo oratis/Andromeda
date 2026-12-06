@@ -225,7 +225,7 @@ fn bench(c: &mut Criterion) {
         taint: &taint,
         session_usage: &usage,
         grant_usage: &grant_usage,
-        confirmed_grants: &confirmed,
+        confirmed: &confirmed,
         approval: None,
         change: None,
         tool_profile: None,

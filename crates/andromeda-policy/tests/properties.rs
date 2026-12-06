@@ -154,6 +154,14 @@ fn pool() -> Vec<andromeda_core::Grant> {
         v["budget"] = budget;
         serde_json::from_value(v).unwrap()
     };
+    let mut person: andromeda_core::Grant = extra(
+        0,
+        json!({"type":"network","host":{"match":"exact","host":"github.com"},"port":443}),
+        "never",
+        json!(null),
+    );
+    person.source = serde_json::from_value(json!({"from":"operator"})).unwrap();
+    grants.push(person);
     grants.extend([
         extra(
             30,
@@ -201,6 +209,40 @@ fn pool() -> Vec<andromeda_core::Grant> {
     grants
 }
 
+/// Keys a session may have confirmed: the mode's and grants', on targets
+/// the generated calls reach.
+fn key_pool() -> Vec<andromeda_policy::ConfirmKey> {
+    let pool = pool();
+    let id = |n: u32| -> andromeda_core::CapabilityId {
+        format!("7979a783-3202-4c37-81e0-{n:012x}").parse().unwrap()
+    };
+    assert!(pool.iter().any(|g| g.id == id(30)) && pool.iter().any(|g| g.id == id(34)));
+    let (root, curl) = (id(30), id(34));
+    let mut keys = Vec::new();
+    for path in [
+        "/workspace/a",
+        "/workspace",
+        "/tmp/a",
+        "/workspace/b",
+        "/home/u/a",
+    ] {
+        keys.push(rule_key("mode_ask_mutating", "write_file", path));
+        keys.push(grant_key(root, "write_file", path));
+    }
+    keys.push(rule_key("mode_ask_mutating", "delete_file", "/workspace/a"));
+    for program in ["git", "cargo", "/usr/bin/make", "sh"] {
+        keys.push(rule_key("mode_ask_mutating", "execute", program));
+    }
+    keys.push(grant_key(curl, "package_change", "apt install curl"));
+    keys.push(rule_key(
+        "mode_ask_mutating",
+        "package_change",
+        "apt install curl",
+    ));
+    keys.push(grant_key(root, "read_file", "/etc"));
+    keys
+}
+
 fn web_source(n: u8) -> TaintSource {
     serde_json::from_value(
         json!({"kind":"web","reference":format!("https://t{n}.test/"),"call":null,"at":now()}),
@@ -240,7 +282,7 @@ fn session() -> impl Strategy<Value = Session> {
         select(&[Principal::Harness, Principal::Tool, Principal::Operator][..]),
         0..4u8,
         prop::collection::vec(prop::bool::weighted(0.6), n),
-        prop::collection::vec(prop::bool::weighted(0.2), n),
+        prop::collection::vec(prop::bool::weighted(0.3), key_pool().len()),
         prop::bool::weighted(0.05),
         select(&[0u64, 1, 99, 100][..]),
     )
@@ -293,11 +335,11 @@ fn build(s: &Session) -> Fixture {
         .filter(|(_, on)| **on)
         .map(|(g, _)| g.clone())
         .collect();
-    f.confirmed = pool
-        .iter()
+    f.confirmed = key_pool()
+        .into_iter()
         .zip(&s.confirmed)
         .filter(|(_, on)| **on)
-        .map(|(g, _)| g.id)
+        .map(|(k, _)| k)
         .collect();
     if s.tainted {
         f.taint.record(web_source(0)).unwrap();
@@ -342,17 +384,16 @@ proptest! {
     }
 
     /// P3: without any one of its grants a session decides no call more
-    /// widely, for sessions with nothing confirmed yet and generation
-    /// grants (enforced egress). Outside that, an extra grant can make a
-    /// decision stricter: `extra_grants_can_make_a_decision_stricter`.
+    /// widely, confirmations included (keyed by origin, kind and target,
+    /// T02 §9 item 12), for generation grants under enforced egress.
+    /// Outside that, an extra grant can make a decision stricter:
+    /// `extra_grants_can_make_a_decision_stricter`.
     #[test]
     fn p3_removing_a_grant_never_widens(s in session(), a in actions(), i in any::<Index>()) {
-        let mut f = build(&s);
-        f.confirmed.clear();
+        let f = build(&s);
         prop_assume!(!f.env.grants.is_empty());
         let was = verdict(&f, &a);
         let mut g = build(&s);
-        g.confirmed.clear();
         g.env.grants.remove(i.index(f.env.grants.len()));
         not_wider(&was, &verdict(&g, &a))?;
     }
@@ -418,35 +459,36 @@ proptest! {
     }
 }
 
-/// Where P3 does not hold yet (T02 §9 item 15): a covering grant is chosen
-/// per unit by `(confirmation, issued_at, id)` (§4.7 step 5), without
-/// looking at what the session confirmed, the grant's source or the other
-/// units. So one more grant can make a decision stricter (never looser):
-/// removing it then widens. Each case is pinned here until T02-8 part 2.
+/// T02 §9 item 15's case (a), which keyed confirmations fixed: the mode's
+/// confirmation of a write does not depend on which grant covers it, so
+/// one more covering grant no longer makes the write ask.
 #[test]
-fn extra_grants_can_make_a_decision_stricter() {
-    // (a) `ask_mutating`: the confirmed `/` grant would do, but the
-    // unconfirmed `never` grant on the workspace is preferred, and asks.
+fn a_confirmed_write_passes_whichever_grant_covers_it() {
     let mut f = fixture();
     f.env.mode = PermissionMode::AskMutating;
-    let root = pool()[9].clone();
+    let root = pool()
+        .into_iter()
+        .find(|g| g.id.to_string().ends_with("00000000001e"))
+        .unwrap();
     f.env.grants = vec![root.clone()];
-    f.confirmed.insert(root.id);
+    f.confirmed
+        .insert(rule_key("mode_ask_mutating", "write_file", "/workspace/a"));
+    f.confirmed
+        .insert(grant_key(root.id, "write_file", "/workspace/a"));
     let call = write("/workspace/a");
     assert_eq!(f.one(call.clone()).effect, Effect::Allow);
     f.env.grants.push(grant(
         41,
         json!({"type":"files","root":"/workspace","access":"read_write"}),
     ));
-    let v = f.one(call);
-    assert_eq!(
-        (v.effect, codes(&v)),
-        (Effect::Ask, vec!["mode_ask_mutating", "needs_confirmation"])
-    );
+    assert_eq!(f.one(call).effect, Effect::Allow);
+}
 
-    // (b) A tainted session: a person-issued grant for a host a generation
-    // grant also covers is chosen first (smaller id), and the taint floor
-    // asks.
+/// T02 §9 item 15's case (b), fixed: in a tainted session a person-issued
+/// grant for a host a generation grant also covers (smaller id, chosen
+/// first before) no longer trips the taint floor.
+#[test]
+fn a_person_issued_grant_does_not_trip_the_taint_floor() {
     let mut f = fixture();
     f.taint.record(web_source(0)).unwrap();
     let call = net("github.com", Some(443));
@@ -457,12 +499,25 @@ fn extra_grants_can_make_a_decision_stricter() {
     );
     person.source = serde_json::from_value(json!({"from":"operator"})).unwrap();
     f.env.grants.push(person);
+    assert_eq!(f.one(call.clone()).effect, Effect::Allow);
+    // Alone, the person's grant still asks in a tainted session.
+    f.env.grants.retain(|g| {
+        !matches!(&g.resource, andromeda_core::Resource::Network { .. })
+            || !matches!(g.source, andromeda_core::GrantSource::Generation { .. })
+    });
     let v = f.one(call);
     assert_eq!(
         (v.effect, codes(&v)),
         (Effect::Ask, vec!["tainted_session", "needs_confirmation"])
     );
+}
 
+/// Where P3 does not hold (T02 §9 item 15, case (c), by design): under
+/// cooperative egress any person-issued network grant in the envelope is
+/// reachable through an execution's allowlist, so its presence alone makes
+/// executions with network ask; removing it then widens.
+#[test]
+fn extra_grants_can_make_a_decision_stricter() {
     // (c) Cooperative egress, by design (T06): any person-issued network
     // grant in the envelope is reachable through an execution's allowlist,
     // so executions with network ask while it is there.

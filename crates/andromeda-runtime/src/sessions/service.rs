@@ -2366,7 +2366,7 @@ impl SessionService {
             taint: &state.taint,
             session_usage,
             grant_usage,
-            confirmed_grants: &state.confirmed,
+            confirmed: &state.confirmed,
             approval,
             // T08's capability store and T06's program resolver are not
             // wired yet: a harness change is refused (classification
@@ -2536,6 +2536,11 @@ impl SessionService {
                 risk: verdict.risk,
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
+                confirms: verdict
+                    .confirms
+                    .iter()
+                    .map(andromeda_policy::ConfirmKey::describe)
+                    .collect(),
             })
             .map(Some)
             .map_err(SessionError::Approval)
