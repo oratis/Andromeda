@@ -1287,4 +1287,33 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
     // The facts are optional on the wire: absent stays absent.
     let json = serde_json::to_value(&capable().sandbox).unwrap();
     assert!(json.get("package_channel").is_none());
+    // Present, they have the shape of T06-17's `root_package_manager`
+    // report (`PackageManagerReport`), both ways (#188 review).
+    let on = with(PackageChannelMode::On, true);
+    let json = serde_json::to_value(&on.sandbox).unwrap();
+    assert_eq!(
+        json["package_channel"],
+        serde_json::json!({"mode": "on", "available": true})
+    );
+    for (wire, mode) in [
+        ("off", PackageChannelMode::Off),
+        ("auto", PackageChannelMode::Auto),
+        ("on", PackageChannelMode::On),
+    ] {
+        let facts: PackageChannelFacts =
+            serde_json::from_value(serde_json::json!({"mode": wire, "available": false})).unwrap();
+        assert_eq!(
+            facts,
+            PackageChannelFacts {
+                mode,
+                available: false
+            }
+        );
+    }
+    assert!(
+        serde_json::from_value::<PackageChannelFacts>(
+            serde_json::json!({"mode": "on", "available": true, "extra": 1})
+        )
+        .is_err()
+    );
 }
