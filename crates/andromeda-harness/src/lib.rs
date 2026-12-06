@@ -1,0 +1,11 @@
+//! Harness scaffold and capability store (T08).
+//!
+//! This first part defines the manifests the store validates (T08 §4.3).
+//! Generations, the change pipeline and drift handling build on them.
+
+pub mod manifest;
+
+pub use manifest::harness::{BudgetWindow, Budgets, HarnessToml, PostureOverrides, Warning};
+pub use manifest::packages::{PackageDiff, PackageEntry, PackagesToml};
+pub use manifest::tool::{RESERVED_PREFIX, ToolFacts, ToolManifest};
+pub use manifest::{ManifestError, ManifestErrorKind};

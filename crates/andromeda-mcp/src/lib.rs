@@ -14,6 +14,7 @@
 mod protocol;
 mod result;
 mod server;
+mod session;
 
 pub use protocol::{PROTOCOL_VERSIONS, negotiate};
 pub use result::{
@@ -21,6 +22,7 @@ pub use result::{
     cap_diffs, failure, redact,
 };
 pub use server::{CallContext, Config, Handler, Tool, serve};
+pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;
 
