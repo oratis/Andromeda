@@ -736,6 +736,10 @@ if command == "inspect":
         say(env("FAKE_HEALTH", "healthy") + "\n")
     if "Running" in fmt:
         say("true\n" if HELPER else "false\n")
+    if "ExitCode" in fmt:
+        # andromeda-init's status on docker stop (T04 §4.11): andromedad's,
+        # or 143 (128 + TERM) when it never ran.
+        say(env("FAKE_STOP_EXIT", "0" if DAEMON else "143") + "\n")
     say("0\n")
 if command == "diff":
     if env("FAKE_DIFF_FAIL"):
@@ -871,6 +875,21 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("T04-7", result.stderr)
         self.assertFalse([call for call in self.calls() if call.startswith(("volume create", "run --detach"))])
 
+    def test_the_stop_status_matches_whether_andromedad_ran(self):
+        # #214 re-review: init exits with andromedad's status, or 128 + TERM
+        # (143) when andromedad never ran (T04 §4.11). While DAEMON waits,
+        # 143 is expected and exit 0 is pending; 0 then hides a failure.
+        # Once step 5 lands, only 0 passes.
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_STOP_EXIT_PENDING reason=T06-15:no-andromedad", result.stdout)
+        for env, mode in [({"FAKE_STOP_EXIT": "0"}, {}), ({"FAKE_STOP_EXIT": "143"}, self.complete)]:
+            with self.subTest(env=env, complete=bool(mode)):
+                self.forget()
+                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env, **mode)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"exited with status {env['FAKE_STOP_EXIT']} on docker stop", result.stderr)
+
     def test_boot_asserts_init_and_the_helper_while_later_steps_wait(self):
         # Today's image (#214): init steps 1-4 and the helper, no andromedad
         # until T06-15 lands. What waits is pending with its reason, never OK,
@@ -886,6 +905,7 @@ class ScriptTests(unittest.TestCase):
             "STARTUP": "T06-15:no-andromedad", "HEALTH": "T06-15:health-check-asks-andromedad",
             "DAEMON": "T06-15:init-step-5", "STATE_LAYOUT_DAEMON": "T06-15:no-andromedad",
             "RESTART_GENERATION": "T06-15:no-andromedad", "AUDIT_VERIFY": "T06-15:no-andromedad",
+            "STOP_EXIT": "T06-15:no-andromedad",
             "STOP_AUDIT": "T06-15:no-andromedad",
         }
         for item, reason in pending.items():
@@ -895,7 +915,7 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
                                         r"pending=STARTUP,HEALTH,DAEMON,STATE_LAYOUT_DAEMON,RESTART_GENERATION,"
-                                        r"AUDIT_VERIFY,STOP_AUDIT$")
+                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT$")
         calls = self.calls()
         # Nothing asks andromedad while it waits, but doctor (offline).
         asked = [c.split(maxsplit=2)[2] for c in calls if c.startswith("exec") and c.split()[2:3] == ["andromeda"]]
