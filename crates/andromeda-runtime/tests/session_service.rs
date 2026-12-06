@@ -3878,7 +3878,7 @@ async fn the_audit_follows_with_after_seq_and_a_long_poll() {
     assert!(at.elapsed() >= Duration::from_millis(900));
     // A record arriving during the wait ends it early.
     let writer = Arc::clone(&k);
-    tokio::spawn(async move {
+    let writing = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
         writer.create(SessionOrigin::Interactive).await.unwrap();
     });
@@ -3893,6 +3893,9 @@ async fn the_audit_follows_with_after_seq_and_a_long_poll() {
     assert!(at.elapsed() < Duration::from_secs(5));
     assert_eq!(got["records"][0]["seq"], json!(tail + 1));
     assert_eq!(got["records"][0]["kind"], json!("session.created"));
+    // The poll answers once the record is published, which can be before
+    // `create` returns: the writing task still holds its clone until then.
+    writing.await.unwrap();
     Arc::try_unwrap(k).ok().unwrap().stop().await;
 }
 
