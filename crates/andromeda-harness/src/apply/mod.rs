@@ -33,7 +33,10 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
-pub use drift::{Adopted, Drift, Found, Reverted, Reverts, adopt, repair_view, revert, scan};
+pub use drift::{
+    Adopted, Drift, Found, Reverted, Reverts, UnnamedEntry, adopt, remove_unnamed, repair_view,
+    revert, scan,
+};
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
     mark_observed, observation, rollback, set_pin,

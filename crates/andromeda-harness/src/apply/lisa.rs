@@ -394,10 +394,22 @@ fn remove_tree(parent: &OwnedFd, name: &CStr, path: &str, closed: Closed) -> Res
         closed,
     };
     remover.remove(parent, name, path, 0)?;
-    while let Some(parked) = remover.parked.pop() {
+    // A bound on the parked directories too: `lisa` nesting new ones into
+    // them as fast as they go would otherwise keep the lock held (#250
+    // re-review NOTE).
+    for _ in 0..MAX_SCAN_ENTRIES {
+        let Some(parked) = remover.parked.pop() else {
+            return Ok(());
+        };
         remover.remove(parent, &parked, path, 0)?;
     }
-    Ok(())
+    if remover.parked.is_empty() {
+        return Ok(());
+    }
+    Err(LisaError::Unsafe {
+        path: path.to_owned(),
+        why: "keeps growing while it is removed".into(),
+    })
 }
 
 struct Remover<'a> {
@@ -956,22 +968,61 @@ fn raw_names(dir: &OwnedFd, limit: usize) -> Result<(Vec<CString>, bool), Errno>
 
 /// At most `limit` names in `dir`, sorted, without `.` and `..`, and
 /// whether there are more. A name that is not UTF-8 (so not a path T11
-/// classifies) comes as `Err`, shown lossily.
+/// classifies) comes as `Err`, as its bytes.
 pub(crate) fn names(
     dir: &OwnedFd,
     path: &str,
     limit: usize,
-) -> Result<(Vec<Result<String, String>>, bool), LisaError> {
+) -> Result<(Vec<Result<String, CString>>, bool), LisaError> {
     let (raw, more) = raw_names(dir, limit).map_err(io_err(path))?;
-    let mut out: Vec<Result<String, String>> = raw
+    let mut out: Vec<Result<String, CString>> = raw
         .into_iter()
         .map(|name| {
             name.into_string()
-                .map_err(|err| err.into_cstring().to_string_lossy().into_owned())
+                .map_err(std::ffi::IntoStringError::into_cstring)
         })
         .collect();
     out.sort();
     Ok((out, more))
+}
+
+/// Whether `name` in `dir` is a directory with nothing in it.
+pub(crate) fn empty_dir(dir: &OwnedFd, name: &str, path: &str) -> bool {
+    match open_dir_at(dir, name, path) {
+        Ok(Some(sub)) => matches!(raw_names(&sub, 1), Ok((names, false)) if names.is_empty()),
+        _ => false,
+    }
+}
+
+/// Remove the entry `name` (raw bytes: a name that is not UTF-8) in the
+/// directory `parent` of `LISA_HOME` (`skills` or `skills/<slug>`), and
+/// all below it, never following a link (#250 re-review: such names only
+/// took the scan's budget, and nothing removed them).
+pub(crate) fn remove_raw(root: &Path, parent: &str, name: &CStr) -> Result<bool, LisaError> {
+    match parent.strip_prefix("skills/") {
+        None if parent == "skills" => {}
+        Some(slug) if !slug.contains('/') => check_revertable(parent)?,
+        _ => {
+            return Err(LisaError::Unsafe {
+                path: parent.to_owned(),
+                why: "only skills/ and a skill's directory are cleared of names that are not UTF-8"
+                    .into(),
+            });
+        }
+    }
+    let shown = format!("{parent}/{}", name.to_string_lossy());
+    let Reach::Reached(walk) = walk(root, &format!("{parent}/x"), WalkMode::Look)? else {
+        return Ok(false);
+    };
+    let dir = walk.parent();
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(false),
+        Err(err) => return Err(io_err(&shown)(err)),
+        Ok(_) => {}
+    }
+    remove_tree(dir, name, &shown, Closed::Fail)?;
+    rustix::fs::fsync(dir).map_err(io_err(&shown))?;
+    Ok(true)
 }
 
 /// A regular file's content, or why it was not read.

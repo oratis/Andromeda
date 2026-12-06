@@ -44,6 +44,7 @@
 //! generation's files, and reads only what may equal the generation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -97,8 +98,12 @@ pub struct Drift {
     /// The materialized view, when it is not the generation's.
     pub view: Option<ViewDamage>,
     /// Names that are not UTF-8, shown lossily: no path T11 classifies,
-    /// and LISA (Node) cannot open them by name. For the audit only.
+    /// and LISA (Node) cannot open them by name. For the audit.
     pub unnamed: Vec<String>,
+    /// Those of them directly in `skills/` or a `skills/<slug>/`, by their
+    /// bytes, for [`remove_unnamed`]: they only take the scan's budget, and
+    /// the rest of a skill is reported whole (#250 re-review).
+    pub unnamed_entries: Vec<UnnamedEntry>,
     /// Where the scan's budget ([`lisa::MAX_SCAN_ENTRIES`] entries on top
     /// of the generation's files) ran out: `skills/`, `plugins/`, or a
     /// directory below them. What lies past it was not looked at, and
@@ -111,11 +116,26 @@ pub struct Drift {
     pub truncated: Vec<String>,
 }
 
+/// A name that is not UTF-8, in `skills/` or a `skills/<slug>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnnamedEntry {
+    /// `skills` or `skills/<slug>`.
+    pub parent: String,
+    /// The name's bytes.
+    pub name: Vec<u8>,
+}
+
 impl Drift {
-    /// Nothing to adopt, revert or repair.
+    /// Nothing to adopt, revert or repair, and nothing left unseen: a
+    /// truncated scan is never empty (#250 re-review: taken for clean, it
+    /// would hide what it did not look at, ADR 0007).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.free.is_empty() && self.protected.is_empty() && self.view.is_none()
+        self.free.is_empty()
+            && self.protected.is_empty()
+            && self.view.is_none()
+            && self.unnamed_entries.is_empty()
+            && self.truncated.is_empty()
     }
 
     /// The scan looked at everything it tracks (`truncated` is empty).
@@ -408,6 +428,7 @@ pub fn scan(store: &GenerationStore, layout: &ApplyLayout) -> Result<Drift, Appl
         free: BTreeSet::new(),
         protected: BTreeSet::new(),
         unnamed: Vec::new(),
+        unnamed_entries: Vec::new(),
         truncated: Vec::new(),
         seen: BTreeSet::new(),
         whole: Vec::new(),
@@ -425,6 +446,7 @@ pub fn scan(store: &GenerationStore, layout: &ApplyLayout) -> Result<Drift, Appl
         protected: report.protected,
         view,
         unnamed: report.unnamed,
+        unnamed_entries: report.unnamed_entries,
         truncated: report.truncated,
     })
 }
@@ -434,6 +456,7 @@ struct Walked {
     free: Vec<String>,
     protected: Vec<String>,
     unnamed: Vec<String>,
+    unnamed_entries: Vec<UnnamedEntry>,
     truncated: Vec<String>,
 }
 
@@ -446,6 +469,7 @@ struct Walker<'a> {
     free: BTreeSet<String>,
     protected: BTreeSet<String>,
     unnamed: Vec<String>,
+    unnamed_entries: Vec<UnnamedEntry>,
     truncated: Vec<String>,
     /// Tracked files found on disk.
     seen: BTreeSet<String>,
@@ -518,7 +542,16 @@ impl Walker<'_> {
             match name {
                 Ok(name) => self.visit(dir, &format!("{path}/{name}"), &name, depth + 1)?,
                 // Not UTF-8: no path T11 tracks, and none LISA can open.
-                Err(lossy) => self.unnamed.push(format!("{path}/{lossy}")),
+                Err(raw) => {
+                    self.unnamed
+                        .push(format!("{path}/{}", raw.to_string_lossy()));
+                    if depth <= 2 && path.starts_with("skills") {
+                        self.unnamed_entries.push(UnnamedEntry {
+                            parent: path.to_owned(),
+                            name: raw.into_bytes(),
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -571,6 +604,17 @@ impl Walker<'_> {
         match node {
             Node::Absent => {}
             Node::Directory if file_only || depth >= lisa::MAX_DEPTH => self.report_whole(path),
+            // Below a skill's directory, a directory with nothing of the
+            // generation in it holds only drift: reported whole, not looked
+            // into (#250 re-review: empty ones took the budget, unreported).
+            Node::Directory
+                if depth >= 3
+                    && path.starts_with("skills/")
+                    && !lisa::system_skill(path)
+                    && below(self.want, path).is_empty() =>
+            {
+                self.report_whole(path);
+            }
             Node::Directory => match lisa::open_dir_at(dir, name, path) {
                 Ok(Some(sub)) => self.children(&sub, path, depth)?,
                 Ok(None) => {}
@@ -670,6 +714,7 @@ impl Walker<'_> {
             free: self.free.into_iter().collect(),
             protected: self.protected.into_iter().collect(),
             unnamed: self.unnamed,
+            unnamed_entries: self.unnamed_entries,
             truncated: self.truncated,
         }
     }
@@ -922,6 +967,48 @@ pub fn revert(
     Ok(out)
 }
 
+/// Remove the names that are not UTF-8 a scan found in `skills/` or a
+/// `skills/<slug>/` ([`Drift::unnamed_entries`]), by their bytes, never
+/// following a link (#250 re-review: nothing removed them, and enough of
+/// them truncated every scan). Each goes whole; one that cannot is in
+/// `failed`, for the daemon to escalate like any revert.
+///
+/// # Errors
+/// An apply's journal is pending, or the store cannot be read.
+pub fn remove_unnamed(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    entries: &[UnnamedEntry],
+) -> Result<Reverts, ApplyError> {
+    let _lock = store.lock()?;
+    unfinished(layout)?;
+    let mut out = Reverts::default();
+    for entry in entries {
+        let shown = format!("{}/{}", entry.parent, String::from_utf8_lossy(&entry.name));
+        let removed = CString::new(entry.name.clone())
+            .map_err(|_| LisaError::Unsafe {
+                path: shown.clone(),
+                why: "has a NUL byte".into(),
+            })
+            .and_then(|name| lisa::remove_raw(&layout.lisa_home, &entry.parent, &name));
+        match removed {
+            Ok(true) => out.reverted.push(Reverted {
+                path: shown,
+                found: Found::Other,
+                restored: false,
+                metadata_only: false,
+                reason: Some(NOT_UTF8),
+            }),
+            Ok(false) => {}
+            Err(err) => out.failed.push((shown, err.into())),
+        }
+    }
+    Ok(out)
+}
+
+/// Why a name that is not UTF-8 goes.
+const NOT_UTF8: &str = "a name that is not UTF-8: no path T11 classifies, and LISA cannot open it";
+
 struct Revert<'a> {
     store: &'a GenerationStore,
     layout: &'a ApplyLayout,
@@ -973,6 +1060,17 @@ impl Revert<'_> {
             // A deleted directory's files are entries of their own, and so
             // are those of one the kernel can list.
             (true, Node::Absent) => return Ok(None),
+            // An empty `skills/<slug>` the generation has nothing in: a
+            // truncated scan reports it, and it goes (#250 re-review). One
+            // with something in it now is left to the next scan.
+            (true, Node::Directory)
+                if class.category == Category::Structural
+                    && path.starts_with("skills/")
+                    && under.is_empty()
+                    && lisa::empty_dir(&dir, &name, path) =>
+            {
+                Found::Directory
+            }
             (true, Node::Directory)
                 if lisa::listable(&dir, &name, path, lisa::MAX_SCAN_ENTRIES) =>
             {
