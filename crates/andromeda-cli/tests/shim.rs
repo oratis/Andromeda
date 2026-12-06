@@ -645,13 +645,21 @@ fn passthroughs_run_the_real_program_without_credentials() {
         );
     }
 
-    // Version probes run in `/`, where no project file is read.
-    let output = shim(&socket, "yarn", &["--version"], &env, &cwd)
+    // git's version probe runs in `/`, even when LISA asks from inside
+    // LISA_HOME (#134 re-review: the probe is checked first).
+    let output = shim(&socket, "git", &["--version"], &env_home, &cwd)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.starts_with("ARGS:--version\nCWD:/\n"), "{text}");
+    // yarn reads user configuration even for --version: not passed through
+    // (here the daemon is absent, so the shim refuses).
+    let (_elsewhere_dir, elsewhere) = workdir();
+    let output = shim(&socket, "yarn", &["--version"], &env, &elsewhere)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(126), "{}", stderr(&output));
 }
 
 /// Outside `LISA_HOME` a program shim goes through the kernel and executor.
@@ -777,8 +785,9 @@ fn a_claim_from_another_session_is_not_taken() {
     }
 }
 
-/// The gate authorized the same argv in another directory: the claim names
-/// this conversation and no call, so the shim authorizes in that session.
+/// The gate authorized the same argv in another directory: in a
+/// single-session process (`ANDROMEDA_SESSION`), the claim names that session
+/// and no call, so the shim authorizes in it.
 #[test]
 fn an_unclaimed_cwd_is_authorized_in_the_claims_session() {
     let claim = json!({"session": SESSION, "call": null, "client_ref": "lisa:s1"});
@@ -788,7 +797,7 @@ fn an_unclaimed_cwd_is_authorized_in_the_claims_session() {
         &server.path,
         &cwd,
         "make test",
-        &[("LISA_SESSION_ID", "s1")],
+        &[("ANDROMEDA_SESSION", SESSION)],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let seen = server.seen.lock().unwrap();
@@ -915,5 +924,59 @@ fn spawn_failures_and_truncation_are_reported() {
         1,
         "{}",
         stderr(&output)
+    );
+}
+
+/// Adversarial (#134 re-review): a sub-agent shares the Web session's
+/// `LISA_SESSION_ID`. An answer naming that session without a call is not
+/// borrowed: the command is authorized in the sub-agent's own tainted
+/// session.
+#[test]
+fn a_subagent_does_not_borrow_the_web_session() {
+    let claim = json!({"session": SESSION, "call": null, "client_ref": "lisa:web-1"});
+    let server = serve(daemon(Some(claim), finished(0)));
+    let (_dir, cwd) = workdir();
+    let output = bash(
+        &server.path,
+        &cwd,
+        "npm install",
+        &[("LISA_SESSION_ID", "web-1")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let seen = server.seen.lock().unwrap();
+    let authorize = seen
+        .iter()
+        .find(|(line, _)| line.ends_with("/authorize"))
+        .unwrap();
+    assert!(
+        authorize.1["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("[unhooked] "),
+        "{authorize:?}"
+    );
+    let subagent = seen.iter().find(|(line, body)| {
+        line == "POST /v2/sessions" && body["client_ref"] == "lisa:web-1:subagent"
+    });
+    assert!(subagent.is_some(), "the sub-agent's own session: {seen:?}");
+}
+
+/// #134 re-review: with neither `ANDROMEDA_SESSION` nor `LISA_SESSION_ID` the
+/// shim cannot check a claim answer, so it does not ask (asking would
+/// consume another session's call).
+#[test]
+fn an_unverifiable_claim_is_not_requested() {
+    let claim = json!({"session": SESSION, "call": CALL, "client_ref": "lisa:web-1"});
+    let server = serve(daemon(Some(claim), finished(0)));
+    let (_dir, cwd) = workdir();
+    let output = bash(&server.path, &cwd, "ls", &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        !server
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(line, _)| line.ends_with("/claim"))
     );
 }

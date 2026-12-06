@@ -199,13 +199,20 @@ fn lisa_home() -> PathBuf {
 /// authorize themselves. Inside `LISA_HOME` only `git` in LISA's own
 /// repositories (`soul/`, `kb/`: `src/soul/git.ts`, `src/kb/git.ts`) runs
 /// directly; anything else there, the task engine's `task-workspaces/`
-/// included, is refused like the `bwrap` path. `--version` probes run in
-/// `/`, so no project file (`.yarnrc`, `.npmrc`) is read.
+/// included, is refused like the `bwrap` path. `--version` of git and gh
+/// runs directly in `/`, before any other check.
 fn program_shim(client: &Client, program: &str, args: &[String]) -> ! {
     let cwd = std::env::current_dir()
         .map_err(|error| error.to_string())
         .and_then(|dir| hook::physical(&dir))
         .unwrap_or_else(|reason| refuse(&reason));
+    // Version probes first, wherever LISA runs them (its own cwd may be
+    // LISA_HOME), and only for git and gh: npm, pnpm and yarn read user
+    // configuration (`~/.npmrc`, `~/.yarnrc` with `yarnPath`) even for
+    // `--version`, so theirs go through the executor like any command.
+    if args == ["--version"] && matches!(program, "git" | "gh") {
+        run::exec_real(program, args, Some(Path::new("/")));
+    }
     let home = lisa_home();
     if cwd.starts_with(&home) {
         let own_repository = cwd.starts_with(home.join("soul")) || cwd.starts_with(home.join("kb"));
@@ -216,9 +223,6 @@ fn program_shim(client: &Client, program: &str, args: &[String]) -> ! {
             "{program} inside LISA_HOME: only git in LISA's own repositories (soul/, kb/) runs \
              there; the task engine's directories need LISA's configurable task root (upstream L9)"
         ));
-    }
-    if args == ["--version"] {
-        run::exec_real(program, args, Some(Path::new("/")));
     }
     let mut command = vec![program.to_owned()];
     command.extend(args.iter().cloned());

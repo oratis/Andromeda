@@ -115,6 +115,12 @@ pub(super) fn through_executor(
 fn claim(client: &Client, command: &Command, cwd: &Path) -> Option<Value> {
     let session = andromeda_session();
     let hint = lisa_session_id();
+    // A claim consumes the call on the daemon. With nothing to check the
+    // answer against, asking would only take another session's call away
+    // from it.
+    if session.is_none() && hint.is_none() {
+        return None;
+    }
     let mut body = json!({"match": {"exec": {"argv": command.argv(), "cwd": cwd}}});
     if let Some(hint) = &hint {
         body["lisa_session_hint"] = json!(hint);
@@ -131,11 +137,19 @@ fn claim(client: &Client, command: &Command, cwd: &Path) -> Option<Value> {
 }
 
 /// Whether a claim answer belongs to this conversation (see [`claim`]).
+///
+/// `LISA_SESSION_ID` is a process-wide pointer in `serve --web` (T11 F14):
+/// sub-agents and the task engine inherit the Web session's value. So with
+/// only the hint, an answer counts only when it names an actual call that
+/// matched this exact argv and cwd; a session without a call (the
+/// `[unclaimed cwd]` case) is not taken, or a sub-agent would authorize
+/// itself in the untainted Web session instead of its own tainted one.
 pub(super) fn claim_is_ours(value: &Value, session: Option<&str>, hint: Option<&str>) -> bool {
     match (session, hint) {
         (Some(session), _) => value.get("session").and_then(Value::as_str) == Some(session),
         (None, Some(hint)) => {
             value.get("client_ref").and_then(Value::as_str) == Some(format!("lisa:{hint}").as_str())
+                && value.get("call").is_some_and(|call| !call.is_null())
         }
         (None, None) => false,
     }
@@ -583,6 +597,11 @@ mod tests {
         );
         assert!(claim_is_ours(&ours, Some(session), None));
         assert!(claim_is_ours(&ours, None, Some("s1")));
+        // Adversarial (#134 re-review): with only the hint, a session
+        // without a call is not borrowed (a sub-agent shares the hint).
+        let no_call = json!({"session": session, "call": null, "client_ref": "lisa:s1"});
+        assert!(!claim_is_ours(&no_call, None, Some("s1")));
+        assert!(claim_is_ours(&no_call, Some(session), Some("s1")));
         assert!(!claim_is_ours(&ours, None, Some("s2")));
         assert!(!claim_is_ours(
             &json!({"session": session, "call": "c"}),
