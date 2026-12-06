@@ -4,4 +4,4 @@
 schema = 1
 
 # [routes]
-# chat = "anthropic/claude-sonnet-5-5"
+# chat = { provider = "anthropic", model = "claude-sonnet-5-5" }

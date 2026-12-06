@@ -1030,7 +1030,6 @@ ANDROMEDA_VM_E2E_OK
 | 缺口 | 所属 | 现在镜像里是什么 |
 |---|---|---|
 | `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
-| `/usr/lib/andromeda/defaults/harness/**`（`crates/andromeda-harness/defaults/`） | T08-1 | `harness.toml`（写明内置默认值）、`packages.toml` 与 `models/` 两个占位文件（T08-1），加 T02 的五个出厂策略文件（`policy/`） |
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
 | `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 
