@@ -995,3 +995,24 @@ async fn release_only_settles_a_held_allocation_once() {
         .unwrap();
     writer.shutdown().unwrap();
 }
+
+/// Re-review (#178): releasing more than an allocation holds in a
+/// dimension it holds is flagged; the flag is not just always false.
+#[tokio::test]
+async fn releasing_past_a_held_dimension_is_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let ids = allocate(&store, vec![f.session_part(tokens(500))], day(0)).await;
+    store
+        .release(&ids[0], &tokens(600), SettledBy::Released, day(0))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    let settle = lines(dir.path(), "2026-12-04.jsonl")
+        .into_iter()
+        .find(|l| l["rec"]["type"] == "settle")
+        .unwrap();
+    assert_eq!(settle["rec"]["exceeded_reservation"], true);
+}
